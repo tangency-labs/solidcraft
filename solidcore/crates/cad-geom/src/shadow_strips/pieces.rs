@@ -10,8 +10,10 @@
 //! The work is bounded: [`COLUMNS`] columns are each halved at most [`MOST_HALVINGS`] times, by
 //! an explicit stack of no more than the sum of the two, so a face has at most 32,769 lines; and
 //! each span of a line has at most [`MOST_STEPS`] steps. The caller says how many triangles it
-//! takes at most. How many the lines give is worked out before any is made, and before a line is
-//! read finer, so about five corners at most are held for each triangle allowed.
+//! takes at most. All lines held, those still waiting included, have no more spans between them
+//! than that, of five corners each at first. How many triangles the lines give is worked out
+//! before any is made, and before a line is read finer, so no more than about five corners are
+//! held for each triangle allowed.
 //!
 //! Not upstream. Deviations: none (no upstream counterpart). No recursion.
 
@@ -22,7 +24,7 @@ use cad_values::Vec3;
 use super::strips::SAME_LIMIT;
 use super::{Halt, Patch, Poll, Shape, around, finite};
 use crate::det;
-use crate::vec_geom::Vec3Geom as _;
+use crate::vec_geom::{EPS, Vec3Geom as _};
 
 /// The columns a face is cut into at first.
 const COLUMNS: u32 = 8;
@@ -224,6 +226,8 @@ struct Surface<'a> {
     usual: f64,
     /// The most triangles it may take.
     most: usize,
+    /// The spans of all lines held, those that wait to be looked at included.
+    held: usize,
 }
 
 impl<'a> Surface<'a> {
@@ -242,6 +246,7 @@ impl<'a> Surface<'a> {
             bounds,
             usual: 0.0,
             most,
+            held: 0,
         };
         // Off the middle and off each other, or a surface that repeats could hide itself.
         for along_u in [0.21, 0.5, 0.83] {
@@ -316,7 +321,8 @@ impl<'a> Surface<'a> {
                 break;
             }
         }
-        if inside.len() > self.most {
+        self.held = self.held.saturating_add(inside.len());
+        if self.held > self.most {
             return Err(End::Unreadable);
         }
         let mut spans = Vec::new();
@@ -353,9 +359,8 @@ impl<'a> Surface<'a> {
             };
             stack.push((self.line(u, if last { -1.0 } else { 0.0 }, poll)?, 0));
         }
-        // The columns so far, and the spans of all the lines kept.
+        // The columns so far.
         let mut found = 0_usize;
-        let mut held = lines.iter().map(|line| line.spans.len()).sum::<usize>();
         while let (Some(left), Some((mut right, halved))) = (lines.last(), stack.pop()) {
             let middle = if halved == MOST_HALVINGS {
                 None
@@ -368,6 +373,7 @@ impl<'a> Surface<'a> {
                     stack.push((middle, halved + 1));
                     continue;
                 }
+                self.held = self.held.saturating_sub(middle.spans.len());
             } else {
                 right.apart = !beside(left, &right, flat.chord);
             }
@@ -375,9 +381,8 @@ impl<'a> Surface<'a> {
             if spans == left.spans.len() {
                 found = found.saturating_add(spans);
             }
-            held = held.saturating_add(spans);
             // Each column gives two triangles at least.
-            if held > self.most || found.saturating_mul(2) > self.most {
+            if found.saturating_mul(2) > self.most {
                 return Err(End::Unreadable);
             }
             lines.push(right);
@@ -514,7 +519,12 @@ pub fn patches(
     let level = up.normalized();
     for corners in triangles {
         let [a, b, c] = corners;
-        let shares = corners.map(|corner| (corner.at, corner.normal.dot(up)));
+        // Next to nothing is the rounding of a normal that is level.
+        let share = |normal: Vec3| {
+            let share = level.map_or(f64::NAN, |up| normal.dot(up));
+            if share.abs() <= EPS { 0.0 } else { share }
+        };
+        let shares = corners.map(|corner| (corner.at, share(corner.normal)));
         let across = (b.at - a.at).cross(c.at - a.at);
         let told = level.is_some()
             && across.len().is_finite()
@@ -1036,6 +1046,40 @@ mod tests {
         let (got, used) = at_most(face, 100);
         // The places for the scale, and the spans of the first line, asked for twice.
         assert!(got.is_none() && used <= 9 + 2, "{used}");
+    }
+
+    /// The lines still to be looked at hold as much as those that are kept.
+    #[test]
+    fn lines_that_wait_count_too() {
+        let mut face = square(|_| Some((0..1000).map(f64::from).map(|v| [v, v + 0.5]).collect()));
+        face.bounds[1] = [0.0, 1000.0];
+        let (got, used) = at_most(face, 4000);
+        // Each of the first 4 lines has 1000 spans of 5 places. The 5th is asked for its spans only.
+        // The places for the scale, 5 lines, and again the two on the ends, twice at most.
+        assert!(got.is_none() && used <= 9 + 5 + 4 + 4 * 5000, "{used}");
+    }
+
+    /// A turned part's upright wall has normals that are level but for rounding.
+    #[test]
+    fn a_normal_level_but_for_rounding_faces_neither_way() {
+        let at = |x: f64, z: f64, noise: f64| Corner {
+            at: v(x, 0.0, z),
+            normal: v(0.0, 1.0, noise),
+        };
+        let triangle = [
+            at(0.0, 0.0, 1e-16),
+            at(10.0, 0.0, -1e-16),
+            at(0.0, 10.0, 2e-16),
+        ];
+        // However long the direction is.
+        for up in [v(0.0, 0.0, 1.0), v(0.0, 0.0, 1e12)] {
+            let got = patches(0, 0, &[triangle], up, CHORD);
+            assert_eq!(got.len(), 1);
+            let Shape::Piece { faces, .. } = got[0].shape else {
+                panic!("no piece")
+            };
+            assert!(faces.dist(v(0.0, 1.0, 0.0)) < 1e-12, "{faces:?}");
+        }
     }
 
     #[test]

@@ -591,6 +591,43 @@ fn a_ball_is_never_undercut() {
     }
 }
 
+/// The coarser pass cuts these into few pieces, which must still add up to them.
+#[test]
+fn small_curved_faces_are_checked_too() {
+    for radius in [0.05, 0.3, 0.5, 1.0, 2.0] {
+        let half = TAU * radius * radius;
+        for pull in [Z, [1.0, 2.0, 3.0]] {
+            about(&check(&sphere(v(0.0, 0.0, 0.0), radius).unwrap(), pull), [half, half, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        }
+    }
+}
+
+/// The coarser pass cuts a small round outline into so few pieces that they don't cover the face. That
+/// says nothing against what the finer pass found, of the dome or of the plate round it.
+#[test]
+fn a_shallow_dome_comes_free() {
+    for rim in [2.5f64, 3.0, 4.0, 6.0] {
+        // A ball of radius 10 that stands out of the top by h, with a rim of this radius.
+        let deep = (100.0 - rim * rim).sqrt();
+        let body = join(&block([-10.0, -10.0, -20.0], [20.0, 20.0, 20.0]), &sphere(v(0.0, 0.0, -deep), 10.0).unwrap());
+        let report = check(&body, Z);
+        // The top less the rim's circle, and the dome, 2π × 10 h.
+        about(&report, [400.0 - PI * rim * rim + 20.0 * PI * (10.0 - deep), 400.0, 1600.0, 0.0, 0.0, 0.0, 0.0]);
+    }
+}
+
+/// The wall of an oval post is straight, also where the turn of the part leaves its normals a
+/// rounding error off level.
+#[test]
+fn a_turned_oval_post_is_straight() {
+    // Half axes 6 and 4: girth 31.731, as below, times 20, and π × 6 × 4 on each end.
+    let (end, wall) = (24.0 * PI, 31.731 * 20.0);
+    for angle in [0.0f64, 0.7, 2.0] {
+        let post = transform(&oval(6.0, 4.0, [0.0, 20.0]), v(3.0, -4.0, 5.0), v(1.0, 2.0, 3.0), Vec3::X, angle).unwrap();
+        about(&check(&post, [0.0, -angle.det_sin(), angle.det_cos()]), [end, end, wall, 0.0, 0.0, 0.0, 0.0]);
+    }
+}
+
 /// Pulled along its axis a ring has a free half each way, 2π² × 20 × 5.
 #[test]
 fn a_ring_lying_flat_comes_free() {
@@ -623,9 +660,9 @@ fn a_ball_on_a_post_shades_the_plate() {
     let ball = faces(&report, |f| f.undercut > 0.0 && f.error.is_none());
     let [ball] = ball[..] else { panic!("{report:#?}") };
     near(report.faces[ball].undercut, 599.38, 5.99);
-    // The plate's top is near the ball; its underside and its sides have nothing over or under them.
+    // The plate's top and its underside lie over or under the ball; its sides have nothing near them.
     assert_eq!(report.faces[plate].free_tolerance, 0.2);
-    assert_eq!(faces(&report, |f| f.free_tolerance == 0.004).len(), 5);
+    assert_eq!(faces(&report, |f| f.free_tolerance == 0.004).len(), 4);
 }
 
 #[test]

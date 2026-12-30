@@ -544,19 +544,73 @@ impl Cover<'_> {
         sum.rough(wall.error, &near);
         let free = sum.add(found);
         // The plane of a piece may run along the view where the face itself doesn't: then the
-        // face's own normals say which way it is free.
+        // face's own normals say which side it is on. All that is known so far is that it is free
+        // one way or the other, so only what is free on that side counts there.
         let side = match wall.shape {
             Shape::Piece { faces, .. } => faces.dot(self.view.up),
             _ => 0.0,
         };
         if side > EPS {
-            sum.up += free;
+            let ahead = self.free_ahead(wall, 1.0, &over(-1.0), &rect, poll)?;
+            let [there, rest] = split(free, ahead);
+            sum.up += there;
+            sum.edge_on += rest;
         } else if side < -EPS {
-            sum.down += free;
+            let ahead = self.free_ahead(wall, -1.0, &over(1.0), &rect, poll)?;
+            let [there, rest] = split(free, ahead);
+            sum.down += there;
+            sum.edge_on += rest;
         } else {
             sum.edge_on += free;
         }
         Ok(true)
+    }
+
+    /// The area of a wall that nothing of `ahead` covers on the way to `side`, whatever lies the
+    /// other way. `rect` holds the place in the picture that it is looked up from.
+    fn free_ahead(
+        &self,
+        wall: &Patch,
+        side: f64,
+        ahead: &[&Seen],
+        rect: &Rect,
+        poll: &mut Poll<'_>,
+    ) -> Result<f64, Halt> {
+        // With all of it covered from behind, what is stuck is what is covered ahead.
+        let View { up, x, y } = self.view;
+        let heights = wall.rings.iter().flatten().map(|p| p.dot(up) * side);
+        let height = (heights.fold(f64::INFINITY, f64::min) - 1.0) * side;
+        let [low, high] = *rect;
+        let at = |a: f64, b: f64| x * a + y * b + up * height;
+        let ring = vec![
+            at(low[0] - 1.0, low[1] - 1.0),
+            at(high[0] + 1.0, low[1] - 1.0),
+            at(high[0] + 1.0, high[1] + 1.0),
+            at(low[0] - 1.0, high[1] + 1.0),
+        ];
+        let behind = Patch {
+            shape: Shape::Plane {
+                normal: up * side,
+                on: at(low[0], low[1]),
+            },
+            rings: vec![ring],
+            ..wall.clone()
+        };
+        let Ok(Some(behind)) = Seen::new(&behind, &self.view, side) else {
+            return Ok(0.0);
+        };
+        let behind = [&behind];
+        let (above, below) = if side > 0.0 {
+            (ahead, behind.as_slice())
+        } else {
+            (behind.as_slice(), ahead)
+        };
+        let found = stuck(wall, &self.view, above, below, &self.tol, poll)?;
+        Ok(if readable(&found) {
+            (found.total - found.blocked - found.unsure).max(0.0)
+        } else {
+            0.0
+        })
     }
 
     /// Adds the regions of a patch to `sum`; `false` when one can't be used.
@@ -564,18 +618,20 @@ impl Cover<'_> {
         for region in self.blockers.get(own).into_iter().flatten() {
             let side = region.seen.side;
             let near = self.near(&[region.seen.min, region.seen.max], poll)?;
-            let near = near.into_iter().filter(|b| {
+            let may = |b: &&Blocker<'_>| {
+                b.boxed() || b.seen.solid != region.seen.solid || b.seen.side != side
+            };
+            let mut near: Vec<&Blocker<'_>> = near.into_iter().filter(may).collect();
+            // Also what is left out next: it may lie its own error further.
+            sum.rough(region.seen.error, &near);
+            near.retain(|b| {
                 let height = self.tol.height_of(&region.seen, &b.seen);
-                let may = b.boxed() || b.seen.solid != region.seen.solid || b.seen.side != side;
-                let further = if side > 0.0 {
+                if side > 0.0 {
                     b.seen.high > region.seen.low + height
                 } else {
                     b.seen.low < region.seen.high - height
-                };
-                may && further
+                }
             });
-            let near: Vec<&Blocker<'_>> = near.collect();
-            sum.rough(region.seen.error, &near);
 
             let found = if matches!(region.seen.shape, Shape::Cylinder { .. }) {
                 // Seen again across the axis, with what may cover it.
@@ -614,6 +670,16 @@ impl Cover<'_> {
             }
         }
         Ok(true)
+    }
+}
+
+/// A free area as the part of it that is free ahead, and the rest. Two sums of one area differ by
+/// rounding, which is no rest.
+fn split(free: f64, ahead: f64) -> [f64; 2] {
+    if ahead >= free * (1.0 - 1e-9) {
+        [free, 0.0]
+    } else {
+        [ahead, free - ahead]
     }
 }
 
@@ -2072,6 +2138,19 @@ mod tests {
         }
     }
 
+    /// A curved face so close over a flat one that it isn't taken to cover it still makes "free"
+    /// coarser there.
+    #[test]
+    fn a_piece_within_its_height_still_tells_its_error() {
+        let parts = [
+            exact(0, rect(0.0, 0.0, 10.0, 0.0, 10.0, true)),
+            Part::Pieces(vec![tile(0.0, 0.004, false)]),
+        ];
+        let got = run(&parts, z());
+        let floor = measured(&got, 0);
+        assert_eq!((floor.blocked, floor.error), (0.0, 0.05));
+    }
+
     /// The pieces of a round wall cut its corners: just off one of them is inside the post still.
     #[test]
     fn a_wall_in_pieces_is_looked_up_clear_of_its_own_error() {
@@ -2102,6 +2181,39 @@ mod tests {
         let got = run(&parts, z());
         let errors: Vec<f64> = (0..5).map(|i| measured(&got, i).error).collect();
         assert_eq!(errors, [0.05, 0.05, SAG, 0.05, SAG]);
+    }
+
+    /// A piece on edge whose face looks up, under a lid over 4 of its 10 and with nothing below:
+    /// what is under the lid comes free downwards only, which is not the side its face is on.
+    #[test]
+    fn a_piece_on_edge_is_not_free_on_the_side_it_is_covered_from() {
+        for side in [1.0, -1.0] {
+            let wall = piece(upright_wall(0.0, 10.0, 0.0, 3.0), z() * side);
+            let lid = |to: f64| {
+                let height = if side > 0.0 { 5.0 } else { -2.0 };
+                exact(1, rect(height, 5.0, 20.0, -1.0, to, side < 0.0))
+            };
+            let on = |lid: Part| run(&[Part::Pieces(vec![wall.clone()]), lid], z());
+            let sides = |free: f64, edge_on: f64| {
+                if side > 0.0 {
+                    [free, 0.0, edge_on, 0.0, 0.0]
+                } else {
+                    [0.0, free, edge_on, 0.0, 0.0]
+                }
+            };
+            areas(&on(lid(11.0)), 0, sides(0.0, 30.0), 1e-9);
+            areas(&on(lid(4.0)), 0, sides(18.0, 12.0), 1e-9);
+            // With a floor as well it is covered there.
+            let height = if side > 0.0 { -2.0 } else { 5.0 };
+            let parts = [
+                Part::Pieces(vec![wall.clone()]),
+                lid(4.0),
+                exact(2, rect(height, 5.0, 20.0, -1.0, 11.0, side > 0.0)),
+            ];
+            let got = run(&parts, z());
+            let [a, b, ..] = sides(18.0, 0.0);
+            areas(&got, 0, [a, b, 0.0, 12.0, 0.0], 1e-9);
+        }
     }
 
     /// Where a curved face turns over, a piece may stand on edge while its face still looks up.

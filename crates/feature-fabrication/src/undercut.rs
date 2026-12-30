@@ -61,8 +61,10 @@ const COARSE_TURN: f64 = 2.0 * PIECE_TURN;
 /// How much further along the pull a face must lie to block another where one of them is a piece,
 /// as a part of how far the pieces may lie off.
 const PIECE_HEIGHT: f64 = 0.1;
-/// The most pieces a curved face is read in, about 38 MB of them. A ball takes 4,096.
+/// The most pieces a curved face is read in, about 38 MB of corners. A ball takes 4,096.
 const MOST_PIECES: usize = 262_144;
+/// The most pieces of all curved faces of a body together, which are held at once.
+const MOST_PIECES_BODY: usize = 1_048_576;
 /// The steps that a line across a curved face counts as. The kernel takes 0.1 to 0.6 ms to cut
 /// one to the face's outline, where a million steps take 3 to 6 ms.
 const LINE_STEPS: u32 = 50_000;
@@ -336,10 +338,11 @@ fn stand_in(f: usize, face: &Face, boxes: &[Aabb3]) -> Part {
 fn read(body: &Body, faces: &mut [Face], boxes: &[Aabb3], up: Vec3, poll: &mut Poll<'_>) -> std::result::Result<Vec<Part>, Halt> {
     let mut edges = Edges::new(body, SAG);
     let mut parts = Vec::with_capacity(faces.len());
+    let mut cutter = Cutter::fine(up);
     for (f, face) in faces.iter_mut().enumerate().filter(|(_, face)| !face.sealed) {
         poll.tick(1)?;
         let found = match face.area {
-            Some(area) => read_face(body, f, face.solid, area, up, &mut edges, poll)?,
+            Some(area) => read_face(body, f, face.solid, area, &mut cutter, &mut edges, poll)?,
             None => Err(Reason::Unreadable),
         };
         parts.push(match found {
@@ -404,7 +407,7 @@ type Read<T> = std::result::Result<std::result::Result<T, Reason>, Halt>;
 
 /// Face `f` as a patch whose outline agrees with its surface and its area, or as pieces that add
 /// up to it, and whether it is flat with straight edges only; or why there is none.
-fn read_face(body: &Body, f: usize, solid: usize, area: f64, up: Vec3, edges: &mut Edges<'_>, poll: &mut Poll<'_>) -> Read<(Part, bool)> {
+fn read_face(body: &Body, f: usize, solid: usize, area: f64, cutter: &mut Cutter, edges: &mut Edges<'_>, poll: &mut Poll<'_>) -> Read<(Part, bool)> {
     let surface = face_surface(body, f);
     if surface.is_some_and(|s| !s.well_formed()) {
         return Ok(Err(Reason::Unreadable));
@@ -413,7 +416,7 @@ fn read_face(body: &Body, f: usize, solid: usize, area: f64, up: Vec3, edges: &m
         Some(FaceSurface::Plane { normal, point }) => Shape::Plane { normal: normal.vec(), on: point },
         // Which way it faces is found out further down.
         Some(FaceSurface::Cylinder { origin, axis, radius }) => Shape::Cylinder { origin, axis: axis.vec(), radius, outward: 1.0 },
-        _ => return Ok(read_curved(body, f, solid, area, up, poll)?.map(|part| (part, false))),
+        _ => return Ok(cutter.read(body, f, solid, area, poll)?.map(|part| (part, false))),
     };
     let Some(mut outline) = edges.outline(f, poll)? else { return Ok(Err(Reason::Unreadable)) };
     let shape = match shape {
@@ -468,33 +471,48 @@ impl Trimmed for Opened<'_> {
     }
 }
 
-/// The flat pieces of face `f`, no further than `chord` from it and turning by no more than `turn`
-/// degrees; `None` when the kernel can't read it or it takes too many.
-fn pieces(
-    body: &Body,
-    f: usize,
-    solid: usize,
+/// Cuts the curved faces of a body into flat pieces.
+struct Cutter {
     up: Vec3,
-    [chord, turn]: [f64; 2],
-    poll: &mut Poll<'_>,
-) -> std::result::Result<Option<Vec<Patch>>, Halt> {
-    let found = body.with_trimmed_face(f, |surface| triangles(&mut Opened(surface), chord, turn.to_radians(), MOST_PIECES, poll));
-    let Ok(Some(found)) = found else { return Ok(None) };
-    Ok(found?.map(|found| patches(f, solid, &found, up, chord)))
+    /// How far, in mm, a piece may lie from its face.
+    chord: f64,
+    /// How far, in degrees, a face may turn over one piece.
+    turn: f64,
+    /// The pieces that the rest of the body may still take.
+    left: usize,
 }
 
-/// Face `f`, neither a plane nor a cylinder, as pieces that add up to its area.
-fn read_curved(body: &Body, f: usize, solid: usize, area: f64, up: Vec3, poll: &mut Poll<'_>) -> Read<Part> {
-    let Some(pieces) = pieces(body, f, solid, up, [PIECE_CHORD, PIECE_TURN], poll)? else { return Ok(Err(Reason::Unreadable)) };
-    let mut found = 0.0;
-    for piece in &pieces {
-        // One without an area adds nothing, so that the face comes out uncovered if it matters.
-        found += outline_area(piece, poll)?.unwrap_or(0.0);
+impl Cutter {
+    /// For the pass whose outlines are the finest.
+    fn fine(up: Vec3) -> Cutter {
+        Cutter { up, chord: PIECE_CHORD, turn: PIECE_TURN, left: MOST_PIECES_BODY }
     }
-    if pieces.is_empty() || uncovered(found, area) {
-        return Ok(Err(Reason::NotCovered));
+
+    /// For the pass that tells how far off the areas are.
+    fn coarse(up: Vec3) -> Cutter {
+        Cutter { up, chord: COARSER * PIECE_CHORD, turn: COARSE_TURN, left: MOST_PIECES_BODY }
     }
-    Ok(Ok(Part::Pieces(pieces)))
+
+    /// Face `f`, neither a plane nor a cylinder, as pieces that add up to its area. One that takes
+    /// more than are left, or than [`MOST_PIECES`], is unreadable.
+    fn read(&mut self, body: &Body, f: usize, solid: usize, area: f64, poll: &mut Poll<'_>) -> Read<Part> {
+        let most = MOST_PIECES.min(self.left);
+        let found = body.with_trimmed_face(f, |surface| triangles(&mut Opened(surface), self.chord, self.turn.to_radians(), most, poll));
+        let Ok(Some(found)) = found else { return Ok(Err(Reason::Unreadable)) };
+        let Some(found) = found? else { return Ok(Err(Reason::Unreadable)) };
+        let pieces = patches(f, solid, &found, self.up, self.chord);
+        // One cut where the face turns over makes two.
+        self.left = self.left.saturating_sub(pieces.len());
+        let mut found = 0.0;
+        for piece in &pieces {
+            // One without an area adds nothing, so that the face comes out uncovered if it matters.
+            found += outline_area(piece, poll)?.unwrap_or(0.0);
+        }
+        if pieces.is_empty() || uncovered(found, area) {
+            return Ok(Err(Reason::NotCovered));
+        }
+        Ok(Ok(Part::Pieces(pieces)))
+    }
 }
 
 /// Whether a round face's outline lies too far off its surface for [`mismatch`], both as a boss
@@ -752,6 +770,7 @@ fn coarser(body: &Body, parts: &[Part], faces: &[Face], boxes: &[Aabb3], up: Vec
     let sag = COARSER * SAG;
     let mut edges = Edges::new(body, sag);
     let mut coarse = Vec::with_capacity(parts.len());
+    let mut cutter = Cutter::coarse(up);
     for part in parts {
         poll.tick(1)?;
         coarse.push(match part {
@@ -760,13 +779,19 @@ fn coarser(body: &Body, parts: &[Part], faces: &[Face], boxes: &[Aabb3], up: Vec
                 (Some(outline), _) => Part::Exact(Patch { rings: outline.rings, error: sag, ..patch.clone() }),
                 (None, None) => part.clone(),
             },
-            Part::Pieces(fine) => {
-                let Some((f, face)) = face_of(part).and_then(|f| Some((f, faces.get(f)?))) else {
-                    coarse.push(Part::Pieces(fine.clone()));
+            Part::Pieces(_) => {
+                let found = face_of(part).and_then(|f| Some((f, faces.get(f)?)));
+                let Some((f, face, area)) = found.and_then(|(f, face)| Some((f, face, face.area?))) else {
+                    coarse.push(part.clone());
                     continue;
                 };
-                let found = pieces(body, f, face.solid, up, [COARSER * PIECE_CHORD, COARSE_TURN], poll)?;
-                found.filter(|found| !found.is_empty()).map_or_else(|| stand_in(f, face, boxes), Part::Pieces)
+                match cutter.read(body, f, face.solid, area, poll)? {
+                    Ok(pieces) => pieces,
+                    // So few pieces miss too much of a small round outline. The finer ones were
+                    // found to cover it, and a stand-in would leave its neighbours unchecked.
+                    Err(Reason::NotCovered) => part.clone(),
+                    Err(_) => stand_in(f, face, boxes),
+                }
             }
             Part::Unread { .. } => part.clone(),
         });
@@ -1048,6 +1073,32 @@ mod tests {
         weigh(&mut got, 3.0);
         doubt(&mut got);
         assert_eq!([got.undercut, got.possible], [0.0, 2.0]);
+    }
+
+    /// All curved faces of a body share one count of pieces, and one that is over it isn't read.
+    #[test]
+    fn the_pieces_of_a_body_are_counted_together() -> Result<()> {
+        let ball = solidcraft_kernel::sphere(v(0.0, 0.0, 0.0), 10.0)?;
+        let area = 400.0 * std::f64::consts::PI;
+        let stopped = || false;
+        let read = |cutter: &mut Cutter| match cutter.read(&ball, 0, 0, area, &mut Poll::new(&stopped, None)) {
+            Ok(Ok(Part::Pieces(pieces))) => Ok(pieces.len()),
+            Ok(Err(reason)) => Err(reason),
+            other => panic!("{other:?}"),
+        };
+        let mut cutter = Cutter::fine(Vec3::Z);
+        let one = read(&mut cutter).unwrap_or_default();
+        assert!(one > 0 && cutter.left == MOST_PIECES_BODY - one);
+        // Room for two, and a little more: those too narrow to keep are counted before they go.
+        cutter.left = 2 * one + 500;
+        assert_eq!([read(&mut cutter), read(&mut cutter), read(&mut cutter)], [Ok(one), Ok(one), Err(Reason::Unreadable)]);
+        assert_eq!(cutter.left, 500);
+        // Pieces that don't add up to the face are not taken, in either pass.
+        for mut cutter in [Cutter::fine(Vec3::Z), Cutter::coarse(Vec3::Z)] {
+            let off = cutter.read(&ball, 0, 0, 1.05 * area, &mut Poll::new(&stopped, None));
+            assert!(matches!(off, Ok(Err(Reason::NotCovered))));
+        }
+        Ok(())
     }
 
     #[test]
