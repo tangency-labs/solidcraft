@@ -45,6 +45,8 @@ pub struct DocSlot {
     forms: Option<Box<crate::forms_prototype::State>>,
     pub(crate) pending_feature_edit: Option<crate::feature_edit::PendingFeatureEdit>,
     pre_sketch_cam: Option<crate::PreSketchView>,
+    /// The view its open Extrude turns back to when it closes (#9176).
+    pre_extrude_cam: Option<Camera>,
     pub(crate) sketch_last_views: crate::SketchLastViews,
     pre_sketch_component: Option<crate::PreSketchComponent>,
     pre_edit_component: Option<crate::PreEditComponent>,
@@ -261,6 +263,7 @@ impl DocSlot {
             forms: None,
             pending_feature_edit: None,
             pre_sketch_cam: None,
+            pre_extrude_cam: None,
             sketch_last_views: Default::default(),
             pre_sketch_component: None,
             pre_edit_component: None,
@@ -745,6 +748,11 @@ fn swap_in_shown(app: &mut SolveApp, mut slot: DocSlot, presenting: bool) -> Doc
     }
     let shared_chat = app.preferences.agent_shared_session;
     let reveals = crate::browser::take_reveals(app);
+    // A playing filter stops with its tab, unwritten: on the way back it would jump on by the
+    // whole time away.
+    if !presenting && let Some(card) = app.tree.cloud_panel.as_mut() {
+        card.play = None;
+    }
     let picks = crate::browser::take_picks(app);
     let stand_up = crate::stand_up::take_offer(app, presenting);
     let mut shared_follow_held = Vec::new();
@@ -873,6 +881,7 @@ fn swap_in_shown(app: &mut SolveApp, mut slot: DocSlot, presenting: bool) -> Doc
         forms: Some(std::mem::take(&mut app.forms_prototype)),
         pending_feature_edit: std::mem::replace(&mut app.pending_feature_edit, slot.pending_feature_edit),
         pre_sketch_cam: std::mem::replace(&mut app.pre_sketch_cam, slot.pre_sketch_cam),
+        pre_extrude_cam: std::mem::replace(&mut app.pre_extrude_cam, slot.pre_extrude_cam),
         sketch_last_views: std::mem::replace(&mut app.sketch_last_views, slot.sketch_last_views),
         pre_sketch_component: std::mem::replace(&mut app.pre_sketch_component, slot.pre_sketch_component),
         pre_edit_component: std::mem::replace(&mut app.pre_edit_component, slot.pre_edit_component),
@@ -4126,6 +4135,7 @@ pub(crate) fn release_panels(app: &mut SolveApp) {
 pub(crate) fn forget_sketch_views(app: &mut SolveApp) {
     app.sketch_last_views = Default::default();
     app.pre_sketch_cam = None;
+    app.pre_extrude_cam = None;
     app.pre_sketch_component = None;
 }
 

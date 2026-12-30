@@ -12,6 +12,9 @@
 //! (SolidCraft #19967).
 //! And rounds on both edges of a boss's side wall as high as the radius, each band the whole
 //! wall, refused and not built open (SolidCraft #20532).
+//! And the lower edge of a box's chamfer rounded with the upright edge under its end, wider
+//! than the chamfer, the upright round's rail running past the chamfer onto the top: the two
+//! rounds built in turns, mitred where they cross (SolidCraft #37670).
 #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)] // test helpers
 use solidcore::math::det;
 
@@ -2963,6 +2966,240 @@ fn a_sloped_low_step_beside_a_hole_is_refused_not_built_foot_first() {
                 volume(&part)
             );
             assert!(rel(volume(&out), volume(&part)) < 1e-12, "w={w} r={r}");
+        }
+    }
+}
+
+/// False `BandsOverlap` refusal when a convex circular arc in a tangent chain shares a planar
+/// face with a disjoint concave circular arc well clear of both bands: sequential chamfers build
+/// cleanly, and the combined chamfer must build to the exact same volume and area.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's pick of an edge, not ops computing geometry
+fn disjoint_concave_arc_clear_of_tangent_chain_chamfers_together() {
+    all_fixes();
+    let s = std::f64::consts::FRAC_1_SQRT_2;
+    let r_outer = 20.0;
+    let r_neck = 25.0;
+    let cx = (r_outer + r_neck) * s;
+    let cy = cx;
+    let neck_x = cx - r_neck;
+    let pi = std::f64::consts::PI;
+    let profile = vec![
+        // Outer convex arc centered at origin from 135 deg through -90 deg to 45 deg
+        Curve::Arc {
+            center: [0.0, 0.0, 0.0],
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: r_outer,
+            start: 0.75 * pi,
+            end: 2.25 * pi,
+        },
+        // Right concave neck arc tangent to outer arc at 45 deg, going to (neck_x, cy)
+        Curve::Arc {
+            center: [cx, cy, 0.0],
+            axis: [0.0, 0.0, -1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: r_neck,
+            start: 0.75 * pi,
+            end: pi,
+        },
+        // Top flat
+        Curve::Line {
+            start: [neck_x, cy, 0.0],
+            end: [-neck_x, cy, 0.0],
+        },
+        // Left concave neck arc tangent to outer arc at 135 deg
+        Curve::Arc {
+            center: [-cx, cy, 0.0],
+            axis: [0.0, 0.0, -1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: r_neck,
+            start: 0.0,
+            end: 0.25 * pi,
+        },
+    ];
+    let base = extrude(
+        &profile,
+        [0.0, 0.0, 1.0],
+        20.0,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    // Cut a central slot capped by a radius-21 cylinder around the origin
+    let tunnel = built(|k| {
+        let mut c = create_cylinder(k, Vec3::ZERO, 6.0, 50.0)?;
+        api_translate(
+            k,
+            Some(TransformObject::Brep(&mut c)),
+            Vec3::new(0.0, 0.0, -25.0),
+        )?;
+        api_rotate(
+            k,
+            Some(TransformObject::Brep(&mut c)),
+            Vec3::ZERO,
+            Vec3::new(1.0, 0.0, 0.0),
+            -90.0,
+        )?;
+        Ok(c)
+    });
+    let cap = make_cylinder([0.0, 0.0, -15.0], 21.0, 30.0).unwrap();
+    let cutter = boolean(tunnel, cap, BooleanOp::Intersect).unwrap().unwrap();
+    let part = boolean(base, cutter, BooleanOp::Subtract).unwrap().unwrap();
+
+    let e0 = edge_at(&part, [r_outer, 0.0, 0.0]);
+    let mid_ang = 0.875 * pi;
+    let e1 = edge_at(
+        &part,
+        [
+            cx + r_neck * det::cos(mid_ang),
+            cy - r_neck * det::sin(mid_ang),
+            0.0,
+        ],
+    );
+    let e2 = edge_at(&part, [0.0, 21.0, 0.0]);
+    let d = 1.0;
+
+    // Reference: sequential chamfers build cleanly
+    let seq = part.copy().unwrap();
+    blend(&seq, Blend::Chamfer, &[e0, e1], &[d], &[], Corners::Filled).unwrap();
+    let seq_e2 = edge_at(&seq, [0.0, 21.0, 0.0]);
+    blend(&seq, Blend::Chamfer, &[seq_e2], &[d], &[], Corners::Filled).unwrap();
+    assert!(seq.check(CheckLevel::All).unwrap().is_valid());
+    let want_vol = volume(&seq);
+    let want_area = seq.area(1e-9).unwrap();
+
+    // Combined: must build to the exact same volume and area
+    let out = part.copy().unwrap();
+    if let Err(err) = blend(
+        &out,
+        Blend::Chamfer,
+        &[e0, e1, e2],
+        &[d],
+        &[],
+        Corners::Filled,
+    ) {
+        panic!("combined chamfer failed: {err:#?}");
+    }
+    assert!(out.check(CheckLevel::All).unwrap().is_valid());
+    assert!(
+        rel(volume(&out), want_vol) < 1e-8,
+        "vol {} vs {want_vol}",
+        volume(&out)
+    );
+    assert!(
+        rel(out.area(1e-9).unwrap(), want_area) < 1e-7,
+        "area {} vs {want_area}",
+        out.area(1e-9).unwrap()
+    );
+}
+
+/// SolidCraft #37670: the 37.5 x 12.5 x 22.5 box with its top front edge (y = 0, z = 22.5)
+/// chamfered `d`, its chamfer's lower edge (y = 0, z = 22.5 - d) and the upright front-left
+/// edge (x = 0, y = 0) under that edge's end rounded together, R`r`.
+fn chamfered_box(d: f64) -> (Body, [usize; 2]) {
+    let b = make_box([0.0; 3], [37.5, 12.5, 22.5]).unwrap();
+    let top = edge_at(&b, [18.75, 0.0, 22.5]);
+    blend(&b, Blend::Chamfer, &[top], &[d], &[], Corners::Filled).unwrap();
+    let edges = [
+        edge_at(&b, [18.75, 0.0, 22.5 - d]),
+        edge_at(&b, [0.0, 0.0, 10.0]),
+    ];
+    (b, edges)
+}
+
+/// The volume of [`chamfered_box`] rounded R`r` on both edges: the chamfered box less what
+/// each round takes off its wedge, along its whole edge, less what the two take off together
+/// where they cross (the mitre is the union of the two rounds' prisms, `docs/generic-blend.md`
+/// §3.2).
+///
+/// - The upright round's section, `r^2 (1 - pi / 4)`, up to the chamfer (`z = 22.5 - d`);
+///   above it the chamfer's plane `z - y = 22.5 - d` cuts the section at `y = t`, `t = z -
+///   (22.5 - d)`, leaving `A(t) = r (r - t) - F(r - t)` up to `t = min(d, r)`, `F(a) = (a
+///   sqrt(r^2 - a^2) + r^2 asin(a / r)) / 2`. Where `r > d` the section keeps `A(d) > 0` up to
+///   the top: the round runs on past the chamfer onto the top face.
+/// - The chamfer edge's round, between faces 135 degrees apart: `r^2 (tan(pi / 8) - pi / 8)`
+///   along the box's 37.5.
+/// - Both: over the chamfer round's section (`y` from 0 to `r (1 - 1 / sqrt 2)`, between its
+///   arc and the chamfer), the upright round's depth `r - sqrt(r^2 - (r - y)^2)` along x.
+///   With `u = r - y` and `s = sqrt(r^2 - u^2)` that is `int (r - s) (r sqrt 2 - u - s) du`
+///   from `r / sqrt 2` to `r`, in closed form below.
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn chamfered_box_rounded(d: f64, r: f64) -> f64 {
+    let (l, w, h) = (37.5, 12.5, 22.5);
+    let s2 = 2.0_f64.sqrt();
+    let s = |u: f64| (r * r - u * u).max(0.0).sqrt();
+    let pi = std::f64::consts::PI;
+    let f = |a: f64| (a * s(a) + r * r * det::asin((a / r).min(1.0))) / 2.0;
+    // an antiderivative of f
+    let int_f = |a: f64| {
+        (-det::powi(s(a), 3) / 3.0 + r * r * (a * det::asin((a / r).min(1.0)) + s(a))) / 2.0
+    };
+    let m = d.min(r);
+    let upright = (h - d) * r * r * (1.0 - pi / 4.0)
+        + ((r * r * r / 2.0 - int_f(r)) - (r * (r - m) * (r - m) / 2.0 - int_f(r - m)));
+    let lower = r * r * (s2 - 1.0 - pi / 8.0) * l;
+    // an antiderivative of (r - s)(r sqrt 2 - u - s) = r^2 sqrt 2 - r u - (1 + sqrt 2) r s
+    // + u s + s^2
+    let p = |u: f64| {
+        r * r * s2 * u - r * u * u / 2.0 - (1.0 + s2) * r * f(u) - det::powi(s(u), 3) / 3.0
+            + r * r * u
+            - det::powi(u, 3) / 3.0
+    };
+    let both = p(r) - p(r / s2);
+    l * w * h - d * d / 2.0 * l - (upright + lower - both)
+}
+
+/// SolidCraft #37670: [`chamfered_box`]'s two edges rounded together. Up to R = d the upright
+/// round's rail on the left face (y = r) ends on the edge between that face and the chamfer,
+/// which reaches y = d, and the Mitre Turn at their shared vertex builds them in one session.
+/// Past it the rail runs past that edge's end onto the top face, where the round's end is cut
+/// by the chamfer and the top both: no side face holds the mitre's end there (a bare status
+/// 1001, `CalcFilletIntSideFace`, before). The session still fails there, and notes the two
+/// blends as a pair of bands crossing past an end of the side edge, so the two rounds are
+/// built in turns. Each order builds the same solid, the closed form of
+/// [`chamfered_box_rounded`], and so does the session up to R = d: the volume runs on
+/// continuously across R = d.
+#[test]
+fn a_chamfer_s_lower_edge_rounded_with_the_upright_edge_under_it_past_the_chamfer_builds() {
+    all_fixes();
+    for (d, r) in [
+        (2.0, 1.0),
+        (2.0, 2.0),
+        (2.0, 2.01),
+        (2.0, 2.5),
+        (2.0, 3.0),
+        (1.0, 0.9),
+        (1.0, 1.5),
+        (3.0, 2.5),
+        (3.0, 3.1),
+    ] {
+        let want = chamfered_box_rounded(d, r);
+        let (b, edges) = chamfered_box(d);
+        blend(&b, Blend::Round, &edges, &[r], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("d {d}, R{r}: {e:?}"));
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "d {d}, R{r}");
+        let got = volume(&b);
+        assert!(
+            (got - want).abs() < 1e-6,
+            "d {d}, R{r}: volume {got}, want {want}"
+        );
+        // one round after the other, either way, builds the same solid
+        let at = [[18.75, 0.0, 22.5 - d], [0.0, 0.0, 10.0]];
+        for order in [[0, 1], [1, 0]] {
+            let (b, _) = chamfered_box(d);
+            for i in order {
+                // the edge picked again: the first round renumbers the part's edges
+                let edge = edge_at(&b, at[i]);
+                blend(&b, Blend::Round, &[edge], &[r], &[], Corners::Filled)
+                    .unwrap_or_else(|e| panic!("d {d}, R{r}, order {order:?}: {e:?}"));
+            }
+            let got = volume(&b);
+            assert!(
+                (got - want).abs() < 1e-6,
+                "d {d}, R{r}, order {order:?}: volume {got}, want {want}"
+            );
         }
     }
 }

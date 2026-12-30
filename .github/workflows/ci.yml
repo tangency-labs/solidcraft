@@ -1419,10 +1419,9 @@ jobs:
         # HEAD~1, the code a pull request or merge-queue group lands on.
         with:
           fetch-depth: 2
-      - uses: ./.github/actions/merge-main
       # A batch (or merge group) lands several PRs on main: HEAD~1 is only the last of them. Fetch
       # main's history so `cargo xtask app-geometry` and the kernel-coupling ratchet in
-      # `cargo xtask layers` take the merge base with origin/main, the batch's base (#24159). Pull requests are untouched (merge-main below has main already). A
+      # `cargo xtask layers` take the merge base with origin/main, the batch's base (#24159). Pull requests are untouched (merge-main below fetches main). A
       # failed fetch falls back to --deepen, then to the depth-2 clone and HEAD~1.
       - name: Fetch main for the batch's base
         if: github.event_name == 'merge_group' || startsWith(github.ref, 'refs/heads/batch/')
@@ -1451,6 +1450,28 @@ jobs:
           key: ${{ github.repository }}-${{ env.WARM_TARGET }}-tests
           path: ${{ github.workspace }}/target
           commit: ${{ github.ref == 'refs/heads/main' && 'on-change' || 'false' }}
+      # As in the Clippy job: a pull request is merged onto the main commit that wrote this disk, so that
+      # only its own changes compile. What landed since is tested with it in the merge batch. No disk, too
+      # old, a conflict, or a pull request that has a newer main already: today's main.
+      - name: The main commit of the build directory
+        id: disk
+        if: github.event_name == 'pull_request'
+        run: echo "sha=$(head -c 40 target/.warm-base 2>/dev/null || true)" >> "$GITHUB_OUTPUT"
+      - uses: ./.github/actions/merge-main
+        id: merged
+        with:
+          try-base-sha: ${{ steps.disk.outputs.sha }}
+      # A failure that main has repaired since is then easy to tell from the pull request's own.
+      - name: Say which main the tests run on
+        if: github.event_name == 'pull_request'
+        env:
+          BASE: ${{ steps.merged.outputs.base }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+        run: |
+          behind=$(git rev-list --first-parent --count "$BASE..origin/$BASE_REF")
+          line="This pull request, merged onto $BASE_REF $BASE ($(git log -1 --format=%cI "$BASE")), $behind landings behind today's. The merge batch tests it on the $BASE_REF it lands on."
+          echo "::notice title=Tests base::$line"
+          echo "$line" >> "$GITHUB_STEP_SUMMARY"
       - name: Mark what changed since the build directory's tree
         id: target
         run: python3 -I scripts/ci/warm_target.py prepare --target target ${{ github.ref == 'refs/heads/main' && '--writer' || '' }}
