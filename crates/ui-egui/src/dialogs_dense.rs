@@ -2994,7 +2994,12 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
                 "feature_options",
                 "Options",
                 true,
-                vec![Field::toggle("hatch", "section.hatch_lines", hatch), Field::toggle("show_planes", "ui.showPlanes", &mut planes)],
+                vec![
+                    Field::toggle("hatch", "section.hatch_lines", hatch),
+                    Field::toggle("show_planes", "ui.showPlanes", &mut planes),
+                    Field::toggle("section_faces_view", "section.face_view", &mut app.preferences.section_faces_view)
+                        .with_help(tr!("section.face_view_tip")),
+                ],
             ));
             enter |= render(host, fields);
             (*flip, *slice) = (keep == 1, keep == 2);

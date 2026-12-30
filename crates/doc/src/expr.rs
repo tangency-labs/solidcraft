@@ -1098,6 +1098,35 @@ pub fn with_unit_on_added_numbers(s: &str, unit: &str, scale: f64, lookup: &dyn 
     DESIGN_UNIT_SCALES.iter().all(|len| read(&out, *len).is_some_and(same)).then_some(out)
 }
 
+/// Length `s` with `unit` (`scale` mm) written after as few of its bare numbers as it takes for it to mean the
+/// same in every unit a design can be in, whatever its parameters are ([`eval_with_units_given`]): `max(w, 1)`
+/// as `max(w, 1 in)`, `w + 2 * 3` as `w + 2 in * 3`. `None` when no choice of them does (`w % n`), and for
+/// more than six bare numbers, as every choice is tried.
+pub fn with_unit_on_bare_lengths(s: &str, unit: &str, scale: f64, lookup: &dyn Fn(&str) -> Result<Value, DocError>) -> Option<String> {
+    let spans = lex_spans(s).ok()?;
+    let has_unit = |i: usize| matches!(spans.get(i + 1), Some((Tok::Id(id), ..)) if unit_info(id).is_some());
+    let bare: Vec<usize> = spans.iter().enumerate().filter(|(i, (t, ..))| matches!(t, Tok::Num(_)) && !has_unit(*i)).map(|(_, x)| x.2).collect();
+    if bare.len() > 6 {
+        return None;
+    }
+    let read = Defaults { len: scale, area: scale * scale, vol: scale * scale * scale, ..Defaults::default() };
+    let was = eval_with_defaults(s, lookup, read).and_then(|v| v.to_kind_in(Kind::Length, read)).ok()?;
+    let mut choices: Vec<u32> = (1..1 << bare.len()).collect();
+    choices.sort_by_key(|choice| choice.count_ones());
+    choices.into_iter().find_map(|choice| {
+        let (mut out, mut last) = (String::with_capacity(s.len() + 24), 0);
+        for (_, end) in bare.iter().enumerate().filter(|(i, _)| (choice >> i) & 1 == 1) {
+            out.push_str(s.get(last..*end)?);
+            out.push(' ');
+            out.push_str(unit);
+            last = *end;
+        }
+        out.push_str(s.get(last..)?);
+        let now = eval_with_units_given(&out, lookup).filter(|v| v.kind() == Some(Kind::Length))?.v;
+        ((now - was).abs() <= 1e-9 * was.abs().max(1.0)).then_some(out)
+    })
+}
+
 /// Is `s` shaped like a parameter name: a letter or `_`, then letters, digits and `_`? The shape
 /// only; whether the name is free or reserved is `Document::param_name_problem`'s business.
 pub(crate) fn is_name_shaped(s: &str) -> bool {
@@ -2208,6 +2237,34 @@ mod tests {
             "round(w)",
         ] {
             assert_eq!(eval_with_units_given(e, &look), None, "{e}");
+        }
+    }
+
+    /// The unit goes where a bare number is a length: into an argument, a product and a branch, and nowhere when
+    /// no place makes it mean the same in every unit.
+    #[test]
+    fn a_unit_is_written_on_the_bare_numbers_that_are_lengths() {
+        let look = |name: &str| match name {
+            "w" => Ok(Value::length(10.0)),
+            "n" => Ok(Value::num(3.0)),
+            _ => Err(DocError::Expr(format!("unknown parameter `{name}`"))),
+        };
+        for (e, want) in [
+            ("max(w, 1)", Some("max(w, 1 in)")),
+            ("w + 2*3", Some("w + 2 in*3")),
+            ("w*2+1/2", Some("w*2+1 in/2")),
+            ("w + 1/4/2", Some("w + 1 in/4/2")),
+            ("if(gt(w, 1), w, 2)", Some("if(gt(w, 1 in), w, 2 in)")),
+            ("if(gt(n, 2), 4, w)", Some("if(gt(n, 2), 4 in, w)")),
+            ("max(w, 3 mm) + 1", Some("max(w, 3 mm) + 1 in")),
+            ("w + n", None),
+            ("round(w)", None),
+            ("sqrt(w * w + 1)", None),
+            ("w * w + 1", None),
+            ("(1/4)", Some("(1 in/4)")),
+            ("w + 1*1*1*1*1*1*1", None),
+        ] {
+            assert_eq!(with_unit_on_bare_lengths(e, "in", INCH_MM, &look).as_deref(), want, "{e}");
         }
     }
 

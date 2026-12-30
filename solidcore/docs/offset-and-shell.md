@@ -734,11 +734,23 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   offset are no corner, nor is the place where the extension of another neighbour stops, one on
   the plane of one of the edge's faces (`a_post_barely_proud_of_a_blocks_side_shells`,
   `solidcore-ops/src/offset/tests.rs`). Under a sloping top the faces carry the vertex past the
-  touch, by the distance times the sine of the slope, and the end is found as anywhere else.
+  touch, by the distance times the sine of the slope. Where they carry it to none, the curve ends
+  at the touch nearest the old vertex's drop onto it, which lies the distance times the tangent of
+  the slope along the curve from the drop; past 45 degrees the end is found as anywhere else
+  (`touch_at_vertex`; `a_post_barely_proud_of_a_side_under_a_sloping_top_shells`, in the same
+  tests). Where the neighbour's stretches hold none, it is looked for beside the places the solve
+  gives: one crossing of a dip alone, or where the curve comes near the offset without reaching it
+  (`touch_beside`). A neighbour
+  one of the edge's own faces runs into smoothly at the vertex is not looked at there
+  (`runs_on_smoothly`): two lofts tangent at the end of the crease between them have offsets that
+  part there too, and the corner is where the three offsets meet
+  (`hood_corner_thickened_out_is_a_checked_solid_of_its_volume`,
+  `solidcore/tests/issue_1502_thicken_rim_halves.rs`).
   A dip the curve solve gives only as its two crossings holds such a touch too, as deep as the
   tolerance and no deeper. The merge of the offset faces keeps to the same corner: where two
   edges share an end within the tolerance and their bend brings them across each other further
-  on, that crossing splits neither (`crosses_beside_a_touch` in the kernel's `edge_touch.rs`;
+  on, that crossing splits neither (`crosses_beside_a_touch` in the kernel's `edge_touch.rs`, which
+  takes ends their vertices hold together for shared too, as fitted curves give them;
   `a_post_that_parts_a_blocks_top_shells_with_one_part_open`, in the same tests).
   Faces tangent only within the tangency angle θ (a Form's patches beside a star point) have
   offsets whose own edges agree where the normals do and lie up to 2 d sin(θ/2) apart between.

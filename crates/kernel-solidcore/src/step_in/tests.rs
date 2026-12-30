@@ -4190,12 +4190,7 @@ fn product(pd: u64, name: &str) -> String {
     )
 }
 
-/// A surface model of a closed shell and an open one beside it (Poppy Humanoid's thighs: the
-/// part, and a sheet of two faces on it) comes in as two bodies: the closed shell a solid of its
-/// own, the open one a surface body, each in the model's colour. It once came in as one body,
-/// open for its sheet's edges.
-#[test]
-fn a_surface_models_closed_shell_beside_a_sheet_is_a_solid_of_its_own() {
+fn solid_beside_sheet_step() -> String {
     let mut t = String::from(HEAD);
     t += &cube_entities();
     // A unit square sheet at z = 5.
@@ -4219,7 +4214,16 @@ fn a_surface_models_closed_shell_beside_a_sheet_is_a_solid_of_its_own() {
     t += "#60=MANIFOLD_SURFACE_SHAPE_REPRESENTATION('',(#110),#20);\n";
     t += "#70=STYLED_ITEM('',(#71),#110);\n#71=PRESENTATION_STYLE_ASSIGNMENT((#72));\n#72=SURFACE_STYLE_USAGE(.BOTH.,#73);\n#73=SURFACE_SIDE_STYLE('',(#74));\n#74=SURFACE_STYLE_FILL_AREA(#75);\n#75=FILL_AREA_STYLE('',(#76));\n#76=FILL_AREA_STYLE_COLOUR('',#77);\n#77=COLOUR_RGB('',1.,0.5,0.);\n";
     t += TAIL;
-    let imp = step_import(&t).unwrap();
+    t
+}
+
+/// A surface model of a closed shell and an open one beside it (Poppy Humanoid's thighs: the
+/// part, and a sheet of two faces on it) comes in as two bodies: the closed shell a solid of its
+/// own, the open one a surface body, each in the model's colour. It once came in as one body,
+/// open for its sheet's edges.
+#[test]
+fn a_surface_models_closed_shell_beside_a_sheet_is_a_solid_of_its_own() {
+    let imp = step_import(&solid_beside_sheet_step()).unwrap();
     assert_eq!(imp.bodies.len(), 2, "{:?}", imp.warnings);
     let (solid, sheet) = (&imp.bodies[0], &imp.bodies[1]);
     assert!(solid.closed && solid.refused.is_none() && !solid.body.is_surface(), "{:?}", imp.warnings);
@@ -4228,6 +4232,20 @@ fn a_surface_models_closed_shell_beside_a_sheet_is_a_solid_of_its_own() {
     assert!(!sheet.closed && sheet.body.is_surface() && sheet.body.face_count() == 1);
     assert_eq!((sheet.source_item, sheet.name.as_str()), (110, "Thigh"));
     assert!(imp.bodies.iter().all(|b| b.color == Some([1.0, 0.5, 0.0])));
+}
+
+#[test]
+fn uncertainty_shared_by_a_solid_and_a_sheet_stays_on_the_file() {
+    let text = solid_beside_sheet_step()
+        .replace("AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }", &crate::Ap242Edition::Fourth.schema())
+        .replace("GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#21))", "GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#21,#24))")
+        .replace("DATA;", "DATA;\n#24=UNCERTAINTY_MEASURE_WITH_UNIT(PLANE_ANGLE_MEASURE(0.1),#23,'','');");
+    let imp = step_import(&text).unwrap();
+    assert_eq!(imp.bodies.iter().map(|b| b.source_item).collect::<Vec<_>>(), [100, 110]);
+    let finding = imp.report.issues.iter().find(|i| i.detail.contains("WR1 failed: context #20 gives measures #21 and #24")).unwrap();
+    assert_eq!(finding.kind, IssueKind::File);
+    assert_eq!(finding.item, None);
+    assert!(finding.part.is_empty() && finding.paths.is_empty());
 }
 
 /// A part the file declares a surface (a surface model of open shells, as PCB exports write
@@ -7654,6 +7672,21 @@ impl crate::watch::Watch for TestWatch {
         self.reports.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         *self.last.lock().unwrap() = (stage, done, total);
     }
+}
+
+#[test]
+fn uncertainty_check_stops_when_the_last_reading_callback_cancels() {
+    let edition = crate::Ap242Edition::Fourth;
+    let text = format!(
+        "ISO-10303-21;HEADER;FILE_SCHEMA(('{}'));ENDSEC;DATA;{}{TAIL}",
+        edition.schema(),
+        context(20, "(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))")
+    );
+    let watch = Arc::new(TestWatch { cancel_after: 1, reports: Default::default(), last: std::sync::Mutex::new(("", 0, 0)) });
+    let error = crate::watch::watching(watch.clone(), || crate::step_check_uncertainty(&text, edition)).unwrap_err();
+    assert_eq!(watch.last.lock().unwrap().0, "reading");
+    assert!(error.to_string().contains("cancelled"), "{error}");
+    crate::step_check_uncertainty(&text, edition).unwrap();
 }
 
 #[test]
