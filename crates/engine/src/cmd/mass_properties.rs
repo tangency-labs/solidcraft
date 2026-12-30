@@ -188,13 +188,25 @@ impl Groups {
 }
 
 /// World transform and canonical occurrence path (top down), as `joints::occurrence_world` walks them.
-fn occurrence_world_and_path(occ: u64, occ_by_id: &HashMap<u64, &Occurrence>, first_occ_by_comp: &HashMap<u64, &Occurrence>) -> (Mat, Vec<u64>) {
+fn occurrence_world_and_path(
+    doc: &Document,
+    occ: u64,
+    occ_by_id: &HashMap<u64, &Occurrence>,
+    first_occ_by_comp: &HashMap<u64, &Occurrence>,
+) -> (Mat, Vec<u64>) {
     let mut world = IDENTITY;
     let mut path = Vec::new();
+    let mut posed = Vec::new();
     let mut cur = occ_by_id.get(&occ).copied();
     for _ in 0..1000 {
         let Some(o) = cur else { break };
-        world = mat_mul(&o.transform, &world);
+        if doc.assembly.poses.is_empty() {
+            world = mat_mul(&o.transform, &world);
+        } else if path.len() <= MAX_PLACEMENT_DEPTH {
+            // With poses the solver composes from the top down, over at most this many
+            // ancestors. Keep the actual occurrences: even two with the same id can differ.
+            posed.push(o);
+        }
         path.push(o.id);
         if o.parent == 0 {
             break;
@@ -202,6 +214,10 @@ fn occurrence_world_and_path(occ: u64, occ_by_id: &HashMap<u64, &Occurrence>, fi
         cur = first_occ_by_comp.get(&o.parent).copied();
     }
     path.reverse();
+    let chain = path.get(path.len().saturating_sub(posed.len())..).unwrap_or_default();
+    for (i, o) in posed.into_iter().rev().enumerate() {
+        world = mat_mul(&world, &doc.posed_local(chain.get(..=i).unwrap_or_default(), o));
+    }
     (world, path)
 }
 
@@ -291,9 +307,10 @@ pub fn assembly(doc: &Document, state: &ModelState, every_placement: bool) -> Re
     // The path each occurrence is listed at (through the first occurrence of each component above
     // it, where joints place it) and where the world shows it, a flexible occurrence's copies
     // included.
-    let mut paths: Vec<Vec<u64>> =
-        ids.iter().map(|id| if *id == 0 { Vec::new() } else { occurrence_world_and_path(*id, &occ_by_id, &first_occ_by_comp).1 }).collect();
-    let mut worlds: Vec<Mat> = ids.iter().map(|id| if *id == 0 { IDENTITY } else { joints::occurrence_world(doc, *id) }).collect();
+    let (mut worlds, mut paths): (Vec<Mat>, Vec<Vec<u64>>) = ids
+        .iter()
+        .map(|&id| if id == 0 { (IDENTITY, Vec::new()) } else { occurrence_world_and_path(doc, id, &occ_by_id, &first_occ_by_comp) })
+        .unzip();
     let mut further: HashMap<Vec<u64>, usize> = HashMap::new();
     if every_placement && doc.occurrences.iter().any(|o| o.parent != 0) {
         for (_, path, world) in all_placements(doc)? {
@@ -336,7 +353,7 @@ pub fn assembly(doc: &Document, state: &ModelState, every_placement: bool) -> Re
             joints::Inside::Outside => index.get(&side.occurrence).copied(),
             joints::Inside::With { top } => index.get(&top).copied(),
             joints::Inside::Moved { inner, .. } => {
-                let mut full = occurrence_world_and_path(side.occurrence, &occ_by_id, &first_occ_by_comp).1;
+                let mut full = occurrence_world_and_path(doc, side.occurrence, &occ_by_id, &first_occ_by_comp).1;
                 full.extend(&side.inside);
                 let cut = full.iter().position(|id| *id == inner)?;
                 entry(&paths, full.get(..=cut)?)
