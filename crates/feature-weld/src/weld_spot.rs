@@ -811,7 +811,7 @@ pub fn spot_site(sheets: &[&Body], picked: usize, face: usize, point: [f64; 3], 
 
 /// Something off in a stack that still takes the spot, past the zone tolerance; sheets by their
 /// place in the list given to [`spot_site_as_found`].
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum SpotNotice {
     /// Along the spot's line, sheet `sheet` starts `gap` past the end of the sheet before it.
     Gap { sheet: usize, gap: f64 },
@@ -1124,7 +1124,7 @@ fn largest_that(size: f64, mut works: impl FnMut(f64) -> Result<bool>) -> Result
 /// sides together, and `d` more.
 pub fn reach(b: &Body, d: f64) -> Result<f64> {
     let bb = b.exact_bounds()?;
-    Ok((bb.max.x - bb.min.x) + (bb.max.y - bb.min.y) + (bb.max.z - bb.min.z) + d)
+    Ok(cad_geom::space_points::sides(bb.min, bb.max) + d)
 }
 
 /// A length past which the line from any point among `bodies`, both ways, leaves every one of
@@ -1147,7 +1147,7 @@ pub fn along(p: [f64; 3], u: [f64; 3], s: f64) -> [f64; 3] {
 }
 
 /// Record face `face` of `b` as a sheet of its own, to cut footprints from: its offset by `0`
-/// (the face itself, at a fitting tolerance the zone tolerance `tol`, kept in the call's range).
+/// (the face itself, at a fitting tolerance the zone tolerance `tol`, kept in the call's range), a round one whole ([`whole_face`]).
 pub fn face_sheet(b: &Body, face: usize, tol: f64) -> Result<Body> {
     let _span = solidcraft_profile::span("weld", "spot_face_sheet");
     Ok(offset_surface(b, &[face], 0.0, tol.clamp(1e-6, 10.0))?)
