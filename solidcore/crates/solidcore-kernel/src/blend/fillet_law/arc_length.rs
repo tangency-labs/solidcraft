@@ -651,12 +651,12 @@ impl FilletLaw {
         let mut law = self.clone();
         // the law's value and derivatives by T at the share T, from the left of T or its right
         let mut read = |share: f64, from_left: bool| -> Result<Node> {
-            let node = nodes.iter().find(|(at, _)| *at == share);
+            let node = stored_at(&nodes, share);
             let t = node.map_or_else(|| t_of(share), |&(_, t)| t);
             let t_side = if reverse { !from_left } else { from_left };
             let [u, du, ddu] = map.values_side(t, t_side);
             // (the law's flag, as the curve's, picks the span above a knot when set)
-            let knot = law_knots.iter().find(|(at, _)| *at == share);
+            let knot = stored_at(&law_knots, share);
             let [r, ru, ruu] = match (&self.kind, knot) {
                 (FilletLawKind::BSpline { law_curve, .. }, Some(&(_, knot))) => super::law_values(
                     law_curve,
@@ -822,6 +822,13 @@ const MAX_REFINE: u32 = 12;
 
 /// The share of the arc length a piece of the table is held to ([`refine`]).
 const TABLE_FIT: f64 = 1.0e-12;
+
+/// The entry of `stored`, ascending by share, at exactly `share`.
+fn stored_at(stored: &[(f64, f64)], share: f64) -> Option<&(f64, f64)> {
+    stored
+        .get(stored.partition_point(|&(at, _)| at < share))
+        .filter(|&&(at, _)| at == share)
+}
 
 /// The table's piece from `a` to `b` (`a.s` set): the nodes after `a` up to `b`, their `s`
 /// set, the piece halved until on each part the Gauss-Legendre length agrees with its halves'
