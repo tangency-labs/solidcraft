@@ -3475,6 +3475,8 @@ mod tests {
         // A Cable body's default name (`feature_name.Cable`) keeps its number, so Cable1 and Cable2
         // read apart, and a right-to-left one is put in display order once, as Extrude1 is.
         assert_eq!(fr.given_name("Cable2"), "Câble2");
+        // A move that makes a copy (#41276), apart from one that doesn't.
+        assert_eq!([de.given_name("Copy/Move2"), de.given_name("Move2")], ["Kopieren/Verschieben 2", "Verschieben 2"]);
         assert_eq!(de.given_name("Cable2"), "Kabel 2");
         assert_eq!(Locale::for_language("ja").given_name("Cable2"), "ケーブル2");
         assert_eq!(Locale::for_language("ar").given_name("Cable2"), "2 كابل");

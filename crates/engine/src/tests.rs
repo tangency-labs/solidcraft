@@ -3373,6 +3373,7 @@ mod chamfer_groove_chain_saved;
 mod chamfer_hair_past_step_saved;
 mod chamfer_on_a_shelled_rings_open_end;
 mod chamfer_open_rim_saved;
+mod chamfer_post_seam_saved;
 mod chamfer_round_rim_saved;
 mod chamfer_seam_slid_saved;
 mod chamfer_slanted_rim_width_saved;
@@ -3390,6 +3391,7 @@ mod copied_feature_materials;
 mod copied_hole_wall_piece_saved;
 mod counterbore_on_bore_saved;
 mod countersink_seat_saved;
+mod cove_round_past_strip_saved;
 mod crossing_cylinders_touching_saved;
 mod crowned_patch_walls;
 mod cube_hair_notch_saved;
@@ -3434,6 +3436,7 @@ mod groove_a_hair_beside_a_disc;
 mod grown_dome_flat_cap_saved;
 mod hole_across_two_breaks_saved;
 mod hole_touches_bore_saved;
+mod hole_wider_than_pocket_saved;
 mod hollow_ball_trimmed_block_saved;
 mod hopper_corner_one_fillet_saved;
 mod import_component;
@@ -3500,6 +3503,7 @@ mod offset_over_a_piece_saved;
 mod offset_over_features;
 mod offset_part_turn_saved;
 mod offset_part_turn_twice;
+mod offset_pieces_that_touch;
 mod offset_side_beside_foot_round;
 mod offset_two_bosses_saved;
 mod old_body_picks_saved;
@@ -4644,6 +4648,7 @@ fn hostile_params_never_panic() {
         "delete",
         "density",
         "depth",
+        "design_units",
         "detail",
         "diameter",
         "dir",
