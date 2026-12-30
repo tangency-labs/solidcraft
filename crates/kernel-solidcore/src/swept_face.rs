@@ -115,7 +115,7 @@ pub(crate) fn settled(op: &str, body: &Body, faces: &[usize], along: Option<f64>
         }
         // (another distance loses a solid that touches the moved one as well)
         let way = if body.material_region_count() > 1 {
-            "move the face before its solid is put into one body with the others"
+            "split the body where its solids touch, move the face, then join them again"
         } else {
             "try another distance or angle"
         };

@@ -267,19 +267,20 @@ fn finish_run(name: &str, b: &Body, sb: &Brep, ob: Option<Order>, r: Brep) -> Re
     Ok((body, history))
 }
 
-/// Whether the check of `body` that [`finish_run`] left to the feature's end will refuse it, for a
-/// result of `name` on `b` that can be made another way.
+/// `moved`, the faces `faces` of `b` moved by `along`; or, for a body of several solids where the
+/// check left to the feature's end will refuse it, the body with each solid moved on its own
+/// ([`crate::swept_face::each_solid_alone`]), if that can be made. `sb` is the SMLib form `b` keeps.
 ///
 /// # Errors
 /// A stop.
-fn check_left_refuses(name: &str, b: &Body, sb: &Brep, body: &Body, history: &Option<History>) -> Result<bool> {
-    if crate::validation::step() != crate::validation::Step::Defer {
-        return Ok(false);
-    }
-    match check_result(name, b, sb, body, history) {
-        Ok(()) => Ok(false),
+fn passing_or_alone(name: &str, b: &Body, sb: &Brep, moved: Body, faces: &[usize], along: Option<f64>) -> Result<Body> {
+    let Some(along) = along.filter(|_| b.material_region_count() > 1 && crate::validation::step() == crate::validation::Step::Defer) else {
+        return Ok(moved);
+    };
+    match check_result(name, b, sb, &moved, &moved.history().cloned()) {
         Err(e) if stopped() => Err(e),
-        Err(e) => Ok(crate::validation::is_result_only_check_refusal(&e)),
+        Err(e) if crate::validation::is_result_only_check_refusal(&e) => Ok(crate::swept_face::each_solid_alone(b, faces, along)?.unwrap_or(moved)),
+        _ => Ok(moved),
     }
 }
 
@@ -1038,19 +1039,12 @@ fn offset_picked(b: &Body, (sb, order): (&Brep, Option<Order>), picked: PickedFa
             };
             let moved = moved.ok_or(e)?;
             one_meant(&moved)?;
+            let moved = passing_or_alone(NAME, b, sb, moved, &picked.input, Some(distance))?;
             return Ok((moved, picked.input));
         }
     };
     let (r, h) = match finish_run(NAME, b, sb, order, r) {
-        Ok((r, h)) => {
-            if b.material_region_count() > 1
-                && check_left_refuses(NAME, b, sb, &r, &h)?
-                && let Some(alone) = crate::swept_face::each_solid_alone(b, &picked.input, distance)?
-            {
-                return Ok((alone, picked.input));
-            }
-            (r, h)
-        }
+        Ok(made) => made,
         Err(e) if crate::validation::is_result_only_check_refusal(&e) => {
             let alone = crate::swept_face::each_solid_alone(b, &picked.input, distance)?.ok_or(e)?;
             return Ok((alone, picked.input));
@@ -1062,6 +1056,7 @@ fn offset_picked(b: &Body, (sb, order): (&Brep, Option<Order>), picked: PickedFa
         one_meant(&settled)?;
         moved = settled;
     }
+    moved = passing_or_alone(NAME, b, sb, moved, &picked.input, Some(distance))?;
     // (on the settled body too: the same faces moved, beside the same rounds)
     moved.rounds_extended = (!extended.is_empty()).then(|| std::sync::Arc::new(extended));
     Ok((moved, picked.input))
@@ -1121,7 +1116,7 @@ pub fn transform_face(b: &Body, at: Vec3, translate: Vec3, origin: Vec3, axis: V
                 Some(along) => crate::swept_face::each_solid_alone(b, &[chosen], along)?,
                 None => past,
             };
-            let past = past.ok_or_else(|| refused(NAME, None, e))?;
+            let past = passing_or_alone(NAME, b, &sb, past.ok_or_else(|| refused(NAME, None, e))?, &[chosen], along)?;
             return Ok(past.with_split_lines(b.splits.clone()).inherit_regularization_protection(b));
         }
     };
@@ -1139,6 +1134,7 @@ pub fn transform_face(b: &Body, at: Vec3, translate: Vec3, origin: Vec3, axis: V
         }
         moved = settled;
     }
+    let moved = passing_or_alone(NAME, b, &sb, moved, &[chosen], along)?;
     Ok(moved.with_split_lines(b.splits.clone()).inherit_regularization_protection(b))
 }
 
