@@ -666,10 +666,11 @@ fn measure(
     }
     // The face the hole starts on still starts it, just outside its widest rim (the counterbore's
     // or countersink's): a later cut, press-pull or boss there keeps the hole's faces at the old
-    // depth. A ray along the hole from above the rim, on either side where the bore's wall faces,
-    // meets the start face first among the bodies with the hole's faces (a split hole is in two),
-    // as far down as it did just after the hole. It starts twice the rim's radius up, above a
-    // start face curved round the hole (a hole in a cylinder).
+    // depth. A ray along the hole from above the rim, beside a point of the bore's wall or a quarter
+    // turn on, meets the start face first among the bodies with the hole's faces (a split hole is in
+    // two), as far down as it did just after the hole. It starts twice the rim's radius up, above a
+    // start face curved round the hole (a hole in a cylinder). One such place is enough, since the
+    // depth is from that face: a later hole or step may take it away on another side of the rim.
     let rim = match form {
         Form::Counterbore { diameter, .. } | Form::Countersink { diameter, .. } => diameter / 2.0,
         Form::Simple | Form::Drilled { .. } => 0.0,
@@ -679,15 +680,19 @@ fn measure(
     let start_hit = |st: &ModelState, from: Vec3, along: Vec3| {
         first_face(st, &bore, &[], from, along).filter(|(_, name)| !start_face.is_empty() && *name == start_face).map(|(hit, _)| hit)
     };
-    let beside = made
+    let mut beside = made
         .outward
         .into_iter()
-        .flat_map(|u| [1.0, -1.0].map(|side| at + u * (side * rim) - dir * (2.0 * rim)))
-        .find_map(|from| start_hit(&own, from, dir).map(|hit| (from, hit)));
-    let Some((from, hit)) = beside else {
+        .filter_map(|u| affine::frame_axes(dir.into(), u.into()).ok())
+        .flat_map(|[across, out]| [out, across].map(Vec3::from).into_iter().flat_map(|u| [u, -u]))
+        .map(|out| at + out * rim - dir * (2.0 * rim))
+        .filter_map(|from| start_hit(&own, from, dir).map(|hit| (from, hit)))
+        .peekable();
+    if beside.peek().is_none() {
         return Ok(Resolution::Failed { reason: "could not check the face the hole starts on: it is not just outside the hole's rim".into() });
-    };
-    let still = start_hit(after, crate::apply_point(&m, from), direction).is_some_and(|now| (now - hit).abs() <= 1e-4 * (1.0 + hit));
+    }
+    let still = beside
+        .any(|(from, hit)| start_hit(after, crate::apply_point(&m, from), direction).is_some_and(|now| (now - hit).abs() <= 1e-4 * (1.0 + hit)));
     if !still {
         return Ok(Resolution::Failed { reason: "a later feature moved or covered the face the hole starts on".into() });
     }
@@ -802,7 +807,7 @@ struct Bore {
     /// Its wall is not of the feature's diameter, or its flat floor not at the feature's depth: a
     /// later feature changed it and kept its faces' names (an offset face, a scale).
     changed: bool,
-    /// The unit direction from the axis out to a spot on its wall, across the axis.
+    /// The unit direction from the axis out to a point of its wall, across the axis.
     outward: Option<Vec3>,
 }
 
@@ -1217,7 +1222,7 @@ fn bore_floor(st: &ModelState, prefix: &str, at: Vec3, dir: Vec3, (r, sized): (f
         }
         // One pass over the body's triangles for all its faces, not one per bore face.
         let spots = crate::naming::face_spots(b);
-        for (name, spot) in names.iter().zip(spots.iter()) {
+        for (face, (name, spot)) in names.iter().zip(spots.iter()).enumerate() {
             // A copy a pattern or mirror made (`…@F<pattern>.<instance>`) is another hole, even
             // where it lies on this one's axis: it is read by `count_copies`, not as this one's floor.
             let Some(spot) = spot.filter(|_| name.starts_with(prefix) && !name.contains('@')) else { continue };
@@ -1256,9 +1261,13 @@ fn bore_floor(st: &ModelState, prefix: &str, at: Vec3, dir: Vec3, (r, sized): (f
                 floor = true;
             } else {
                 wall = true;
-                // Out from the axis towards this spot of the wall.
-                if off > r * 0.5 {
-                    outward.get_or_insert((v - dir * along) * (1.0 / off));
+                // Out from the axis towards a point of the wall itself: the spot is on a triangle of
+                // the display mesh, and lies in another direction in another mesh (#42580).
+                if outward.is_none()
+                    && let Ok(p) = b.body.point_inside_face(face)
+                {
+                    let out = p - at - dir * affine::distance_along(at.into(), dir.into(), p.into());
+                    outward = Some(out * (1.0 / out.len())).filter(|u| u.is_finite());
                 }
             }
             body.get_or_insert_with(|| b.name.clone());
