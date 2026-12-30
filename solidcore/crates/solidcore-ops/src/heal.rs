@@ -980,6 +980,61 @@ pub fn heal_curve_cusps(
     heal_curve_cusps_beside(body, order, None)
 }
 
+/// Whether the failure `e` of the cusp heal's edit is the caller's to know as it is: a stop, or a
+/// fault of the kernel, which said in words alone read as a body that the heal could not better
+/// (#39522 review). Pinned by `a_defect_of_the_cusp_heals_edit_goes_out`.
+fn goes_out(e: &solidcore::SolidError) -> bool {
+    e.is_cancelled() || e.is_defect()
+}
+
+/// The answer of the run for the failure `e` that [`goes_out`]: a fault of the kernel as the broken
+/// invariant it is, in the words of the step that met it, with the kind and the operation the kernel
+/// gave it, which its failure code keeps too. A typed failure of the topology came out as a bare
+/// status, and the adapter took it for a heal that could not run (#39522 review).
+///
+/// # Errors
+///
+/// `e` itself where it is a stop.
+fn as_it_goes_out(e: solidcore::SolidError) -> solidcore::Result<Error> {
+    use solidcore::error::topology::TopologyFailure;
+    if e.is_cancelled() {
+        return Err(e);
+    }
+    if !e.is_defect() || matches!(e, solidcore::SolidError::PortInvariant { .. }) {
+        return Ok(crate::error::status(e));
+    }
+    let reason =
+        std::iter::successors(Some(&e), |e| e.cause()).find_map(|e| match e.topology_failure() {
+            Some(TopologyFailure::Defect { why }) => Some(*why),
+            _ => None,
+        });
+    let told = Error::Invariant {
+        class: e.kind(),
+        defect: true,
+        operation: e.operation(),
+        reason: reason.unwrap_or("the heal of a curve's cusps met a defect of the kernel"),
+    };
+    Ok(crate::session::noted(&e, told))
+}
+
+/// The run's answer for `edit`, the outcome of the cusp heal's edit: what it healed, the failure that
+/// [`goes_out`] as it is, or any other one in words, as a heal that could not run. It is one function
+/// so that a test takes the heal's own branch: no body is known whose edit meets a defect (#40645
+/// review). Pinned by `a_defect_is_the_answer_of_the_cusp_heals_run`.
+///
+/// # Errors
+///
+/// A stop, as it is.
+fn healed_or_why<T>(
+    edit: solidcore::Result<T>,
+) -> solidcore::Result<Result<std::result::Result<T, String>>> {
+    match edit {
+        Ok(healed) => Ok(Ok(Ok(healed))),
+        Err(e) if goes_out(&e) => as_it_goes_out(e).map(Err),
+        Err(e) => Ok(Ok(Err(format!("the cusp heal failed: {e}")))),
+    }
+}
+
 /// [`heal_curve_cusps`], with the body's check and the proof of what its result must be worked
 /// out beside the heal's own edit, as [`heal_tolerance_defects_beside`] works them out.
 ///
@@ -1042,12 +1097,13 @@ pub fn heal_curve_cusps_beside(
                 }
                 (a, expect_copy, copies, tolerances, max_orig_tol)
             };
-            let healed = match edit_brep(k, &mut a, |k, b, scope| {
+            let edit = edit_brep(k, &mut a, |k, b, scope| {
                 kernel_heal_curve_cusps(k, b, scope.env)
-            }) {
-                Ok(h) => h,
-                Err(e) if e.is_cancelled() => return Err(e),
-                Err(e) => return Ok(Ok(Err(format!("the cusp heal failed: {e}")))),
+            });
+            let healed = match healed_or_why(edit)? {
+                Ok(Ok(healed)) => healed,
+                Ok(Err(why)) => return Ok(Ok(Err(why))),
+                Err(e) => return Ok(Err(e)),
             };
             Ok(Ok(Ok((
                 a,
@@ -1645,6 +1701,74 @@ mod tests {
     use solidcore::primitive::api_primitives::create_box;
     use solidcore::topology::edgeuse::p1 as eu1;
     use solidcore::{Kernel, Point3, Vec3};
+
+    /// #39522 (review): an invariant of the kernel that did not hold in the edit of the cusp heal
+    /// reaches the caller, and as a defect; a refusal of the body does not.
+    #[test]
+    fn a_defect_of_the_cusp_heals_edit_goes_out() {
+        use solidcore::error::topology::TopologyFailure;
+        use solidcore::SolidError;
+        let (operation, reason) = ("test", "a trim lost its edge");
+        let defect = SolidError::PortInvariant { operation, reason };
+        assert!(super::goes_out(&defect));
+        assert!(crate::error::status(defect).is_own_defect());
+        // and so does a typed failure of the topology that is the kernel's own, also as a cause
+        let why = "a loop lost its edge";
+        let typed = SolidError::topology("test", TopologyFailure::Defect { why });
+        let caused = SolidError::failed_after("test", "the edit failed", typed.clone());
+        for defect in [typed, caused] {
+            assert!(super::goes_out(&defect));
+            let (kind, by) = (defect.kind(), defect.operation());
+            let said = super::as_it_goes_out(defect).unwrap();
+            assert!(
+                said.is_own_defect() && said.to_string().contains(why),
+                "{said}"
+            );
+            // (as the kernel classed it, and not as a broken invariant of the conversion)
+            assert!(
+                matches!(said, crate::Error::Invariant { class, operation, .. } if (class, operation) == (kind, by)),
+                "{said:?}"
+            );
+        }
+        let stop = SolidError::cancelled("test");
+        assert_eq!(super::as_it_goes_out(stop.clone()).unwrap_err(), stop);
+        assert!(super::goes_out(&SolidError::cancelled("test")));
+        assert!(!super::goes_out(&SolidError::InvalidInput {
+            operation,
+            reason
+        }));
+    }
+
+    /// #40645 (review): the branch the heal takes for the outcome of its edit. With only a stop let
+    /// out there, the defect comes back as the words of a heal that could not run.
+    #[test]
+    fn a_defect_is_the_answer_of_the_cusp_heals_run() {
+        use super::healed_or_why;
+        use solidcore::error::topology::TopologyFailure;
+        use solidcore::SolidError;
+        let why = "a loop lost its edge";
+        let defect = SolidError::topology("test", TopologyFailure::Defect { why });
+        let said = healed_or_why::<()>(Err(defect)).unwrap().unwrap_err();
+        assert!(
+            said.is_own_defect() && said.to_string().contains(why),
+            "{said}"
+        );
+        // a refusal of the body is a heal that could not run, said in words
+        let refusal = SolidError::InvalidInput {
+            operation: "test",
+            reason: "no such edge",
+        };
+        let words = healed_or_why::<()>(Err(refusal)).unwrap().unwrap();
+        assert!(
+            words
+                .as_ref()
+                .is_err_and(|w| w.starts_with("the cusp heal failed: ")),
+            "{words:?}"
+        );
+        let stop = SolidError::cancelled("test");
+        assert_eq!(healed_or_why::<()>(Err(stop.clone())).unwrap_err(), stop);
+        assert_eq!(healed_or_why(Ok(3)).unwrap().unwrap(), Ok(3));
+    }
 
     #[test]
     fn missing_trim_on_unrelated_edge_does_not_reject_heal_as_grown_tolerance() {

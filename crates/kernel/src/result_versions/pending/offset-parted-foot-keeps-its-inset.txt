@@ -1,0 +1,1 @@
+offset: a foot parted in two or more faces with one wall above them all keeps its faces in the hollow where that wall leans out, up to the corner of the two insets, so a shell that left that corner filled since #38694 has the wall asked for there again (#39522)

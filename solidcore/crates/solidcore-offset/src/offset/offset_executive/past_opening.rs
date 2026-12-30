@@ -61,6 +61,7 @@
 
 use super::cancel::privately;
 use super::clip::{cutter_beyond, edge_hull, face_hull, projection};
+use super::closing_strips::Splits;
 use super::consumed::{plane, Plane};
 use super::p2::{inset_surface, OffsetNotifications, ShellOptions};
 use super::step_gaps::LoopGaps;
@@ -366,11 +367,12 @@ fn sides(k: &mut Kernel, b: &Brep, p: Plane) -> Result<Option<[Side; 2]>> {
 }
 
 /// `r` where it is made, `None` where its step is refused for a reason of its own: the
-/// construction declines then. A cancellation, or an unported step, stays an error.
+/// construction declines then. A cancellation, an unported step or a defect of the kernel (#39522
+/// review) stays an error. Pinned by `a_fault_among_the_tries_with_seams_turned_is_kept`.
 pub(super) fn declined(r: Result<Brep>) -> Result<Option<Brep>> {
     match r {
         Ok(made) => Ok(Some(made)),
-        Err(e) if e.is_unported_or_cancelled() => Err(e),
+        Err(e) if e.is_unported_or_cancelled() || e.is_defect() => Err(e),
         Err(_) => Ok(None),
     }
 }
@@ -385,12 +387,17 @@ pub(super) fn declined(r: Result<Brep>) -> Result<Option<Brep>> {
 /// the body's side of solidcore#3454's part (a cylinder joined across a notch's end wall) was
 /// refused at walls 0.375 to 0.62 mm ("the offset of face 4 leaves a gap"); with its own it
 /// builds. The turned faces are the side's, from which only the cavity is made, so nothing is
-/// turned back.
+/// turned back. `mated` is set where a parted tangent edge was mated ([`isolated`]).
 ///
 /// # Errors
 ///
 /// A refusal of the inset or of the turn, a cancellation or an unported step.
-pub(super) fn side_cavity(k: &mut Kernel, side: Side, options: ShellOptions) -> Result<Brep> {
+pub(super) fn side_cavity(
+    k: &mut Kernel,
+    side: Side,
+    options: ShellOptions,
+    mated: &mut bool,
+) -> Result<Brep> {
     let Side { mut part, open } = side;
     k.check_cancelled(OP)?;
     // privately, as the cut that made the side: a turn is an edit (`p3::edit_brep`), and no
@@ -401,7 +408,16 @@ pub(super) fn side_cavity(k: &mut Kernel, side: Side, options: ShellOptions) -> 
         seams_clear_of_loops(k, &mut part, &open, Clearance::Features)
     })?;
     as_it_came(k, |k| {
-        isolated::private_cavity(k, &mut part, options, &open, false, LoopGaps::default())
+        isolated::private_cavity(
+            k,
+            &mut part,
+            options,
+            &open,
+            false,
+            &Splits::default(),
+            LoopGaps::default(),
+            mated,
+        )
     })
 }
 
@@ -419,6 +435,7 @@ pub(super) fn cavity(
     source: &Brep,
     open: &[FaceId],
     options: ShellOptions,
+    mated: &mut bool,
     caller: &mut OffsetNotifications<'_>,
 ) -> Result<Option<Brep>> {
     let wall = -options.offset.distance;
@@ -436,7 +453,7 @@ pub(super) fn cavity(
     };
     let mut united: Option<Brep> = None;
     for side in parts {
-        let Some(mut made) = declined(side_cavity(k, side, options))? else {
+        let Some(mut made) = declined(side_cavity(k, side, options, mated))? else {
             return Ok(None);
         };
         made.refresh_cached_topology();

@@ -276,6 +276,8 @@ pub struct OffsetExecutive {
 
     /// (not upstream, solidcraft#37182) Which gaps in the offset faces' loops are closed.
     pub(super) loop_gaps: super::step_gaps::LoopGaps,
+    /// (not upstream, #34749) Whether a tangent edge whose offset copies part was mated.
+    pub(super) parted_edge_mated: bool,
     offset_brep: Option<Brep>,
     closing_faces: Vec<FaceId>,
     pub(super) faceuse_to_faces: Relation<FaceuseId, FaceId>,
@@ -384,6 +386,9 @@ pub struct OffsetExecutive {
     /// Not upstream (solidcraft#40879): the original edges at the ends of the parts of a flat that
     /// close beside an open face, whose offsets have no length left ([`super::crossing_loops`]).
     pub(super) closed_ends: BTreeSet<EdgeId>,
+    /// Not upstream (solidcraft#34749): the vertices of the original where a strip was split
+    /// (`closing_strips`), each with the corner of the three offsets beside it.
+    pub(super) strip_corners: BTreeMap<VertexId, crate::math::Point3>,
     /// Not upstream (solidcraft#33240): where those mitres end on the floor's offset.
     pub(super) mitre_feet: Vec<crate::math::Point3>,
     /// Extra rail edges from seam-split rails on eliminated spherical strips (`#34026`),
@@ -643,6 +648,7 @@ impl OffsetExecutive {
             shell_cavity: false,
 
             loop_gaps: super::step_gaps::LoopGaps::default(),
+            parted_edge_mated: false,
             offset_brep: None,
             closing_faces: Vec::new(),
             faceuse_to_faces: Relation::default(),
@@ -684,6 +690,7 @@ impl OffsetExecutive {
             eliminated_strips: BTreeMap::new(),
             known_ends: BTreeMap::new(),
             closed_ends: BTreeSet::new(),
+            strip_corners: BTreeMap::new(),
             mitre_feet: Vec::new(),
             eliminated_strip_extras: Vec::new(),
             eliminated_bands: Vec::new(),
@@ -928,6 +935,20 @@ impl OffsetExecutive {
                 self.band_opposites.insert(b, a);
             }
         }
+    }
+
+    /// Not upstream (solidcraft#34749): the strips whose inset is closed along their whole
+    /// length (`closing_strips`), each with its rails: they join [`Self::collapsed_faces`],
+    /// get no offset face, and the faces beside them are mated across them.
+    /// The edges at a split's ends end at the corner worked out for it.
+    pub(super) fn set_closed_strips(&mut self, splits: &super::closing_strips::Splits) {
+        for &(face, rails) in &splits.closed {
+            if !self.collapsed_faces.contains(&face) {
+                self.collapsed_faces.push(face);
+            }
+            self.eliminated_strips.insert(face, rails);
+        }
+        self.strip_corners.extend(splits.corners.iter().copied());
     }
 
     /// Not upstream: in a local operation, records the edges of `original` that keep their
@@ -6639,7 +6660,7 @@ fn rim_vertex_move_fits(
 /// An enclosure of `curve`'s true point at `t`: the evaluated point widened on each
 /// coordinate by the curve's bound on its evaluation error ([`Curve::point_error_bound`]);
 /// `None` for a kind without that bound.
-fn curve_point_enclosure(k: &Kernel, curve: &Curve, t: f64) -> Result<Option<[Ivl; 3]>> {
+pub(super) fn curve_point_enclosure(k: &Kernel, curve: &Curve, t: f64) -> Result<Option<[Ivl; 3]>> {
     let Some(error) = curve
         .point_error_bound(t)
         .filter(|e| e.is_finite() && *e >= 0.0)
@@ -6655,7 +6676,7 @@ fn point_intervals(p: Vec3) -> [Ivl; 3] {
     [p.x, p.y, p.z].map(Ivl::from)
 }
 
-fn point_gap_upper(point: Vec3, other: [Ivl; 3]) -> f64 {
+pub(super) fn point_gap_upper(point: Vec3, other: [Ivl; 3]) -> f64 {
     let [x, y, z] = point_intervals(point);
     let [a, b, c] = other;
     let square = |d: Ivl| {

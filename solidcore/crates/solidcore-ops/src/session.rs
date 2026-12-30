@@ -51,7 +51,7 @@ use solidcore::blend::fillet_section::definition::StationMemo;
 use solidcore::kernel::{
     AddedCrossings, CancelToken, ContactReading, ContactReadings, CornerEnds, DifferencedSpans,
     Dip, GapClosing, Grazes, HookTurns, KeptShort, Kernel, KernelOptions, Meetings, NodeEnds,
-    PoleReading, PoleReadings, UpstreamFixes,
+    OffsetEdges, PoleReading, PoleReadings, UpstreamFixes,
 };
 pub use solidcore::surface::sphere::BallTurn;
 use solidcore::topology::brep::p3::{brep_copy, brep_copy_mapped};
@@ -381,6 +381,7 @@ fn reading_contacts<R>(readings: ContactReadings, f: impl FnOnce() -> R) -> R {
     let readings = readings
         .with_poles(own.poles().clone())
         .with_kept_short(own.kept_short().clone())
+        .with_offset_edges(own.offset_edges().clone())
         .with_meetings(own.meetings().clone());
     with_readings(readings, f)
 }
@@ -1013,6 +1014,28 @@ pub(crate) fn gap_closing() -> GapClosing {
 /// Notes that a shell of this thread was refused with its narrow gaps left open.
 pub(crate) fn note_narrow_gaps() {
     GAPS.with(|g| g.set((g.get().0, true)));
+}
+
+/// Runs `attempt`, an offset, and again where its answer does not stand (`stands`) and an edge
+/// or a corner came from tangency-labs/solidcraft#34749's rules for them: then as the intersection
+/// gives them ([`OffsetEdges`]). A wall close to
+/// what its corners may leave open can build either way, and not the other. Where neither stands it
+/// is the first answer, with its failure's words and code. `stands` is as for [`settling_by`].
+///
+/// Inside a try of its own that is already made as traced, `attempt` runs once.
+pub fn settling_offset_edges<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) -> bool) -> T {
+    let own = CONTACTS.with(|c| c.borrow().clone());
+    if own.offset_edges().are_as_traced() {
+        return attempt();
+    }
+    let edges = OffsetEdges::default();
+    let first = with_readings(own.clone().with_offset_edges(edges.clone()), &mut attempt);
+    if !edges.changed() {
+        return first;
+    }
+    own.offset_edges().note_changed();
+    let again = own.with_offset_edges(OffsetEdges::as_traced());
+    settling_by(first, || with_readings(again, &mut attempt), stands)
 }
 
 /// `first`, an operation's answer, or where it does not stand (`stands`) the answer of `second`,

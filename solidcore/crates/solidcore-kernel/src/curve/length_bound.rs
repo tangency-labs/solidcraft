@@ -512,6 +512,13 @@ pub(crate) fn raw_knots_exact(raw: &[f64]) -> bool {
     true
 }
 
+#[cfg(test)]
+std::thread_local! {
+    /// How many spans were looked for by a scan of all the curve's knots on this thread
+    /// ([`Span::of`]).
+    pub(crate) static SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The knot span `j` of a B-spline of degree `p` (rational or not): its control points in
 /// homogeneous difference form, `w_s (P_s - P_0)` and `w_s`, its local knots, and the
 /// rounding of the points and weights read off it by blossoming.
@@ -563,6 +570,8 @@ impl Span {
 
     /// The knot span of `c` that holds `mid`.
     pub(crate) fn of(c: &BSplineCurve, mid: f64) -> Result<Self> {
+        #[cfg(test)]
+        SCANS.set(SCANS.get() + 1);
         let nurb = c.nurb_ref()?;
         let p = nurb.degree();
         let cpts = nurb.cpts();

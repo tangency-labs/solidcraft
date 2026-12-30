@@ -73,6 +73,11 @@ use crate::topology::face::p2::faceuses;
 use crate::topology::{edge, edgeuse::p1 as eu1, loopuse, Brep, EdgeuseId, FaceId, ShellId};
 use crate::{EntityRef, Result, SolidError};
 
+mod clearance;
+mod own_inset;
+mod parts;
+pub use clearance::{Clear, FaceClearance, FaceInside};
+
 const OP: &str = "query::contact::meets";
 const SOLID_GAP: &str = "query::contact::solid_gap";
 
@@ -309,6 +314,8 @@ struct FacePieces {
     /// Its form's certified distance from its definition, lost from every bound.
     slack: f64,
     pieces: Vec<Piece>,
+    /// The bound of their weights alone ([`BezierPatches::weight_err`]).
+    weight_err: f64,
     /// The decomposition reused for the many interior-point bounds in a depth query.
     depth_patches: Option<BezierPatches>,
     /// The parts of its own UV trim curves; `None` when a trim curve or its box is missing
@@ -444,30 +451,46 @@ fn trim_nurb(c: &Curve) -> Option<&crate::nurbs::crv_basic::Curve> {
 /// The homogeneous control points of each Bézier segment of a UV trim curve's NURBS form; `None`
 /// for a curve without one, or with weights that are not positive (no hull).
 pub fn trim_segments(c: &Curve) -> Result<Option<Vec<Vec<[f64; 3]>>>> {
+    Ok(trim_segments_polled(c, || Ok(()))?.map(|(segments, _)| segments))
+}
+
+/// Bezier segments' homogeneous control points, and how far the rounding of their extraction may
+/// put each coordinate off.
+type RoundedSegments = (Vec<Vec<[f64; 3]>>, f64);
+
+/// [`trim_segments`], stopped by the error of `poll`, which is asked at every segment.
+fn trim_segments_polled(
+    c: &Curve,
+    poll: impl Fn() -> Result<()>,
+) -> Result<Option<RoundedSegments>> {
     match trim_nurb(c) {
-        Some(nurb) => nurb_segments(nurb, || Ok(())),
+        Some(nurb) => nurb_segments(nurb, poll),
         None => Ok(None),
     }
 }
 
 /// The homogeneous control points of each Bézier segment of a NURBS form ([`trim_segments`]),
-/// polling once per segment after the extraction's own polls.
+/// polling once per segment after the extraction's own polls, with a bound on its rounding.
+///
+/// Each span is cut off by fewer insertions of its end knot than the degree, and hands points on to
+/// the next one: a point of the last span went through at most `degree` of them a span before it.
+/// Each is a convex combination `a x + (1 - a) y`, `a` a quotient of two knot differences (within
+/// `gamma(3)` of itself), and so is off by less than `gamma(10)` of the largest coordinate.
+/// Pinned by `the_rounding_of_a_trims_segments_is_bounded`.
 fn nurb_segments(
     c: &crate::nurbs::crv_basic::Curve,
     poll: impl Fn() -> Result<()>,
-) -> Result<Option<Vec<Vec<[f64; 3]>>>> {
+) -> Result<Option<RoundedSegments>> {
     use crate::nurbs::math::NOW;
     let mut out = Vec::new();
+    let of_point = |q: &crate::nurbs::math::CPoint| {
+        let w = if q.w == NOW { 1.0 } else { q.w };
+        [q.x, q.y, w]
+    };
+    let size = (c.cpts().iter().flat_map(of_point)).fold(0.0_f64, |m, v| m.max(v.abs()));
     for seg in c.decompose_bez_with_poll(&poll)? {
         poll()?;
-        let pts: Vec<[f64; 3]> = seg
-            .cpts()
-            .iter()
-            .map(|q| {
-                let w = if q.w == NOW { 1.0 } else { q.w };
-                [q.x, q.y, w]
-            })
-            .collect();
+        let pts: Vec<[f64; 3]> = seg.cpts().iter().map(of_point).collect();
         if pts
             .iter()
             .any(|q| !(q[2] > 0.0 && q.iter().all(|v| v.is_finite())))
@@ -476,7 +499,8 @@ fn nurb_segments(
         }
         out.push(pts);
     }
-    Ok(Some(out))
+    let insertions = c.degree() * out.len().saturating_sub(1);
+    Ok(Some((out, gamma(10 * insertions) * size)))
 }
 
 /// The boxes, `[u0, u1, v0, v1]`, of a UV trim curve's NURBS form. An axis-aligned line
@@ -487,16 +511,17 @@ fn nurb_parts(
     c: &crate::nurbs::crv_basic::Curve,
     poll: impl Fn() -> Result<()>,
 ) -> Result<Option<Vec<TrimPart>>> {
-    let Some(segments) = nurb_segments(c, &poll)? else {
+    let Some((segments, extraction)) = nurb_segments(c, &poll)? else {
         return Ok(None);
     };
-    segment_parts(segments, &poll).map(Some)
+    segment_parts(segments, extraction, &poll).map(Some)
 }
 
-/// The boxes, `[u0, u1, v0, v1]`, of Bézier segments' homogeneous points ([`nurb_parts`]),
-/// with the parts they box, polling once per box.
+/// The boxes, `[u0, u1, v0, v1]`, of Bézier segments' homogeneous points ([`nurb_parts`]), each
+/// coordinate within `extraction` of its own, with the parts they box, polling once per box.
 fn segment_parts(
     segments: Vec<Vec<[f64; 3]>>,
+    extraction: f64,
     poll: impl Fn() -> Result<()>,
 ) -> Result<Vec<TrimPart>> {
     let mut out = Vec::new();
@@ -531,7 +556,7 @@ fn segment_parts(
             _ => TRIM_PARTS,
         };
         // At most `parts` levels of convex combinations: their rounding, of the size.
-        let err = gamma(3 * degree * parts + 3) * size;
+        let err = gamma(3 * degree * parts + 3) * size + extraction;
         let mut rest = pts;
         for i in 0..parts {
             poll()?;
@@ -733,6 +758,125 @@ fn planar_trim_box(
     Ok(any.then_some((lo, hi)))
 }
 
+/// The surface of face `f` of `b`.
+fn surface_of(b: &Brep, f: FaceId) -> Result<Surface> {
+    let surface = b.face(f)?.surface.clone();
+    surface.ok_or_else(|| SolidError::invalid_input(OP, "a face without a surface"))
+}
+
+/// How far a face may lie from the net of its surface, for the proof of a wall: the certified bound of
+/// the definition its net is fitted to, a swept wall's too, which the pieces' own slack does not count
+/// (#39522 review). 0 for an offset sheet: every point and normal of one is read off its net, so the
+/// wall is the one its net has. Pinned by `a_swept_walls_net_counts_its_distance_from_the_wall`.
+///
+/// # Errors
+///
+/// `Unsupported` for a net fitted to a definition whose bound is not known.
+fn fitted_slack(surface: &Surface) -> Result<f64> {
+    use crate::surface::procedural_sweep::DefinitionRef;
+    let bound = match surface.procedural_definition() {
+        Some(DefinitionRef::Offset(_)) => 0.0,
+        Some(definition) => definition.bound(),
+        None if surface.net_is_fitted() => f64::NAN,
+        None => 0.0,
+    };
+    if bound.is_finite() {
+        return Ok(bound);
+    }
+    Err(SolidError::Unsupported {
+        operation: clearance::OP,
+        reason: "a net fitted to a surface it has no bound from",
+    })
+}
+
+/// What a face's pieces are made for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PiecesFor {
+    /// Whether two bodies meet.
+    Meeting,
+    /// How far apart two solids are: the pieces of `Meeting`, polling the kernel's work limit.
+    Gap,
+    /// A depth query: it keeps the patches and polls the kernel's work limit.
+    Depth,
+    /// The proof of a wall ([`clearance`]): the weights' error apart
+    /// ([`BezierPatches::weights_apart`]). It polls the kernel's work limit.
+    Wall,
+}
+
+impl PiecesFor {
+    /// The operation whose work limit the making polls, if it polls one.
+    fn poll_op(self) -> Option<&'static str> {
+        match self {
+            Self::Gap => Some(SOLID_GAP),
+            Self::Depth => Some("query::contact::penetration"),
+            Self::Wall => Some(clearance::OP),
+            Self::Meeting => None,
+        }
+    }
+}
+
+impl FacePieces {
+    /// Face `f` of `b`, with the pieces about `origin` of `surface`: its own, or one with the same
+    /// parameters.
+    fn of(
+        k: &Kernel,
+        b: &Brep,
+        f: FaceId,
+        surface: Surface,
+        origin: Point3,
+        purpose: PiecesFor,
+    ) -> Result<Self> {
+        let keep_patches = purpose == PiecesFor::Depth;
+        let poll_op = purpose.poll_op();
+        let poll = || {
+            if let Some(op) = poll_op {
+                k.check_cancelled(op)?;
+            }
+            Ok(())
+        };
+        poll()?;
+        let fitted = match purpose {
+            PiecesFor::Wall => fitted_slack(&surface)?,
+            _ => 0.0,
+        };
+        let mut patches = BezierPatches::of_with_poll(k, &surface, poll)?;
+        if purpose == PiecesFor::Wall {
+            patches = patches.weights_apart();
+        }
+        let (pieces, slack) =
+            patches.pieces_about_with_poll(Some(&b.face(f)?.uv_domain), origin, poll)?;
+        let slack = slack.max(fitted);
+        let trims = trim_parts(k, b, f, keep_patches, poll)?;
+        let planar_box = if keep_patches {
+            None
+        } else {
+            planar_trim_box(b, f, &surface, origin, poll)?
+        };
+        Ok(Self {
+            planar_box,
+            face: f,
+            surface,
+            slack,
+            pieces,
+            weight_err: patches.weight_err(),
+            depth_patches: keep_patches.then_some(patches),
+            trims,
+        })
+    }
+
+    /// Whether a part of a trim curve may meet the piece's rectangle ([`TrimPart::may_meet`]); so it
+    /// counts where the parts are missing.
+    fn trimmed_in(&self, p: &Piece) -> bool {
+        self.crossed(p.around())
+    }
+
+    /// The same of any rectangle of the parameters.
+    fn crossed(&self, uv: [f64; 4]) -> bool {
+        let parts = self.trims.as_ref();
+        parts.is_none_or(|parts| parts.iter().any(|t| t.may_meet(uv)))
+    }
+}
+
 impl Prepared {
     /// Body `b`'s faces' pieces about `origin`.
     ///
@@ -741,53 +885,18 @@ impl Prepared {
     /// `InvalidInput` for a body without faces or a face without a surface; those of the
     /// pieces ([`crate::query::distance_bound`]) and the trim curves' boxes.
     pub fn new(k: &Kernel, b: &Brep, origin: Point3) -> Result<Self> {
-        Self::prepare(k, b, origin, false, None)
+        Self::prepare(k, b, origin, PiecesFor::Meeting)
     }
 
     fn for_depth(k: &Kernel, b: &Brep, origin: Point3) -> Result<Self> {
-        Self::prepare(k, b, origin, true, Some("query::contact::penetration"))
+        Self::prepare(k, b, origin, PiecesFor::Depth)
     }
 
-    fn prepare(
-        k: &Kernel,
-        b: &Brep,
-        origin: Point3,
-        keep_patches: bool,
-        poll_op: Option<&'static str>,
-    ) -> Result<Self> {
-        let poll = || {
-            if let Some(op) = poll_op {
-                k.check_cancelled(op)?;
-            }
-            Ok(())
-        };
+    fn prepare(k: &Kernel, b: &Brep, origin: Point3, purpose: PiecesFor) -> Result<Self> {
         let mut faces = Vec::new();
         for &f in b.face_list() {
-            poll()?;
-            let face = b.face(f)?;
-            let surface = face
-                .surface
-                .as_ref()
-                .ok_or_else(|| SolidError::invalid_input(OP, "a face without a surface"))?
-                .clone();
-            let patches = BezierPatches::of_with_poll(k, &surface, poll)?;
-            let (pieces, slack) =
-                patches.pieces_about_with_poll(Some(&face.uv_domain), origin, poll)?;
-            let trims = trim_parts(k, b, f, keep_patches, poll)?;
-            let planar_box = if keep_patches {
-                None
-            } else {
-                planar_trim_box(b, f, &surface, origin, poll)?
-            };
-            faces.push(FacePieces {
-                planar_box,
-                face: f,
-                surface,
-                slack,
-                pieces,
-                depth_patches: keep_patches.then_some(patches),
-                trims,
-            });
+            let surface = surface_of(b, f)?;
+            faces.push(FacePieces::of(k, b, f, surface, origin, purpose)?);
         }
         if faces.is_empty() {
             return Err(SolidError::invalid_input(OP, "a body without faces"));
@@ -827,9 +936,10 @@ fn pair_lower(
     // its bore), the hulls' extents along it close in on the gap quadratically as the pieces
     // shrink, where the boxes, tilted against the surfaces, close in only linearly. Any
     // direction bounds the distance, so the normals need not be exact.
-    let by_normals = gap_along(a, b, chord_normal(a))?.max(gap_along(a, b, chord_normal(b))?);
+    let by_normals =
+        pieces_gap_along(a, b, chord_normal(a))?.max(pieces_gap_along(a, b, chord_normal(b))?);
     let by_axis = match axis {
-        Some(u) => gap_along(a, b, u)?,
+        Some(u) => pieces_gap_along(a, b, u)?,
         None => 0.0,
     };
     Ok(by_box.max(by_normals).max(by_axis))
@@ -853,18 +963,26 @@ fn chord_normal(p: &Piece) -> [f64; 3] {
     ]
 }
 
-/// The gap between two pieces' hulls along the direction `u` (any length), rounded down:
-/// a lower bound of their distance; 0 for a direction not finite and nonzero.
-fn gap_along(a: &Piece, b: &Piece, u: [f64; 3]) -> Result<f64> {
-    let len = (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt() * (1.0 + gamma(4));
-    if !(len > 0.0 && len.is_finite()) {
+/// [`gap_along`] of two pieces' hulls along the direction `u` (any length): a lower bound of their
+/// distance; 0 for a direction not finite and nonzero.
+fn pieces_gap_along(a: &Piece, b: &Piece, u: [f64; 3]) -> Result<f64> {
+    if !u.iter().all(|x| x.is_finite()) {
         return Ok(0.0);
     }
-    let ((a0, a1), (b0, b1)) = (a.extent_along(u)?, b.extent_along(u)?);
+    Ok(gap_along(u, a.extent_along(u)?, b.extent_along(u)?))
+}
+
+/// The gap between two hulls' extents along the direction `u` over its length, rounded down: no
+/// more than the hulls' distance, whatever the direction. 0 for one without a length.
+fn gap_along(u: [f64; 3], (a0, a1): (f64, f64), (b0, b1): (f64, f64)) -> f64 {
+    let len = (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt() * (1.0 + gamma(4));
+    if !(len > 0.0 && len.is_finite()) {
+        return 0.0;
+    }
     let gap = (b0 - a1).max(a0 - b1).max(0.0);
     // (the difference rounded down by gamma_1 of its terms, then over the length)
     let gap = (gap - gamma(1) * (a0.abs() + a1.abs() + b0.abs() + b1.abs())).max(0.0);
-    Ok(gap / len * (1.0 - gamma(2)))
+    gap / len * (1.0 - gamma(2))
 }
 
 /// The distance of two boxes, each its low and high corner, rounded down: the length of their
@@ -897,11 +1015,17 @@ const SQUARES_ROUND_BY_SHARE: f64 = f64::MIN_POSITIVE / f64::EPSILON;
 /// at its centre, `Some(false)` proved off it (no trim curve's box meets its rectangle and
 /// its centre is outside), `None` not decided.
 fn piece_on_face(k: &Kernel, b: &mut Brep, fp: &FacePieces, p: &Piece) -> Result<Option<bool>> {
-    let [u0, u1, v0, v1] = p.uv;
-    let crosses = match &fp.trims {
-        None => true,
-        Some(parts) => parts.iter().any(|t| t.may_meet([u0, u1, v0, v1])),
-    };
+    uv_classified(k, b, fp, p.uv, fp.trimmed_in(p))
+}
+
+/// [`piece_on_face`], for a rectangle `uv` a trim curve may cross (`crosses`) or is proved not to.
+fn uv_classified(
+    k: &Kernel,
+    b: &mut Brep,
+    fp: &FacePieces,
+    [u0, u1, v0, v1]: [f64; 4],
+    crosses: bool,
+) -> Result<Option<bool>> {
     let centre = Point2::new(0.5 * (u0 + u1), 0.5 * (v0 + v1));
     let class = match face_classify_uv(k, b, fp.face, centre) {
         Ok(c) => c,
@@ -1639,8 +1763,8 @@ fn solid_gap_unlocked(
         cutoff
     };
     let origin = box_pair_origin(a_box, b_box);
-    let pa = Prepared::prepare(k, a, origin, false, Some(SOLID_GAP))?;
-    let pb = Prepared::prepare(k, b, origin, false, Some(SOLID_GAP))?;
+    let pa = Prepared::prepare(k, a, origin, PiecesFor::Gap)?;
+    let pb = Prepared::prepare(k, b, origin, PiecesFor::Gap)?;
     let planar = planar_separation(k, a, &pa, b, &pb)?;
     let floor = planar.map_or(box_floor, |(gap, _)| box_floor.max(gap));
     if beyond(floor) {
@@ -4145,6 +4269,41 @@ fn analytic_separating_cylinder_certifies_disjoint(
 mod tests {
     use super::*;
     use crate::primitive::api_primitives::{create_box, create_cone};
+
+    /// #39522 (review): the net of a screw-swept wall lies within a bound of the wall, not on it. The
+    /// proof of a wall counts that bound, and refuses a copy of the net that has lost it. An offset
+    /// sheet is its net.
+    #[test]
+    fn a_swept_walls_net_counts_its_distance_from_the_wall() {
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::surface::offset_definition::OffsetDefinition;
+        use crate::surface::procedural_sweep::{ProceduralSweep, ScrewMotion};
+        let k = Kernel::default();
+        let (from, to) = (Point3::new(4.0, 0.0, 0.0), Point3::new(5.0, 0.0, 1.0));
+        let line = BSplineCurve::create_line_segment(3, from, to).unwrap();
+        let motion = ScrewMotion::new(Point3::ZERO, Vec3::Z, 1.5, None).unwrap();
+        let sweep =
+            ProceduralSweep::create(&line, motion, &[0.0, 0.5, 1.0], &[0.25, 0.25]).unwrap();
+        let bound = sweep.bound();
+        assert!(bound > 0.0);
+        let mut b = create_box(&mut Kernel::default(), Point3::ZERO, 1.0, 1.0, 1.0).unwrap();
+        let face = *b.face_list().first().unwrap();
+        let own = surface_of(&b, face).unwrap();
+        let plain = crate::blend::fillet_section::station::as_b_spline(&k, &own);
+        let plain = Surface::from(plain.unwrap().unwrap().into_owned());
+        let slack = |b: &Brep, surface: &Surface| {
+            let made = FacePieces::of(&k, b, face, surface.clone(), Point3::ZERO, PiecesFor::Wall);
+            made.map(|made| made.slack)
+        };
+        assert_eq!(slack(&b, &plain).unwrap(), 0.0);
+        let mut swept = plain.clone();
+        swept.set_sweep_definition(sweep);
+        b.face_mut(face).unwrap().surface = Some(swept.clone());
+        assert_eq!(slack(&b, &swept).unwrap(), bound);
+        let mut sheet = plain.clone();
+        sheet.set_offset_definition(OffsetDefinition::new(plain, 0.5, 1e-3).unwrap());
+        assert_eq!(slack(&b, &sheet).unwrap(), 0.0);
+    }
 
     #[test]
     fn a_gap_ignores_locked_boxes_and_preserves_the_lock() {

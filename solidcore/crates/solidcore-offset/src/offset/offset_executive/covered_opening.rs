@@ -391,20 +391,26 @@ pub(super) fn solid(mut made: Brep) -> Result<Brep> {
 }
 
 /// The inset of `part`, its ribs that the wall fills taken out first
-/// ([`super::consumed::regularize`]).
-pub(super) fn hollow(k: &mut Kernel, part: Side, options: ShellOptions) -> Result<Brep> {
+/// ([`super::consumed::regularize`]). `mated` is set where a parted tangent edge was mated.
+pub(super) fn hollow(
+    k: &mut Kernel,
+    part: Side,
+    options: ShellOptions,
+    mated: &mut bool,
+) -> Result<Brep> {
     let wall = -options.offset.distance;
     let part = match regularize(k, &part.part, &part.open, wall)? {
         Some((filled, open)) => Side { part: filled, open },
         None => part,
     };
-    solid(side_cavity(k, part, options)?)
+    solid(side_cavity(k, part, options, mated)?)
 }
 
 /// The cavity of the inset shell of `source` (`open` kept, `options` inward) where the wall
 /// covers a part of an opening at least: the inset with that opening closed and the one of the
 /// body's side of it united, registered with `caller` as the offset's result (module
-/// docs). `None` where it declines; `source` is then as it came.
+/// docs). `None` where it declines; `source` is then as it came. `mated` is set where a parted
+/// tangent edge was mated.
 ///
 /// # Errors
 ///
@@ -415,6 +421,7 @@ pub(super) fn cavity(
     source: &Brep,
     open: &[FaceId],
     options: ShellOptions,
+    mated: &mut bool,
     caller: &mut OffsetNotifications<'_>,
 ) -> Result<Option<Brep>> {
     // a query the decision cannot answer declines it
@@ -438,8 +445,8 @@ pub(super) fn cavity(
         part: source.clone_standing_for_self_keeping_definitions()?,
         open: others.into_iter().flat_map(|o| o.faces).collect(),
     };
-    let closed = hollow(k, whole, options)?;
-    let added = hollow(k, near, options)?;
+    let closed = hollow(k, whole, options, mated)?;
+    let added = hollow(k, near, options, mated)?;
     let united = solid(as_it_came(k, |k| {
         privately(k, |k| boolean_union(k, closed, added))
     })?)?;

@@ -938,6 +938,24 @@ impl Error {
         matches!(self, Error::Status(INVALID_INPUT))
     }
 
+    /// True where the kernel broke a statement of its own: no fact of the input, so no other try of the
+    /// same operation may stand for it, and it is to be reported.
+    #[must_use]
+    pub const fn is_own_defect(&self) -> bool {
+        match self {
+            Error::Invariant { defect, .. } => *defect,
+            Error::OffsetRefused { why, .. } => match why {
+                OffsetRefusal::Phrase { defect, .. } => *defect,
+                // a joined offset that stopped on the kernel's own fault, its cause (#40645 review)
+                OffsetRefusal::SheetNotJoined {
+                    cause: Some(kind), ..
+                } => kind.is_defect(),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
     /// True where the error stands for status 1001 (`SM_ERR`): the operation failed, as a bare
     /// status, as a kernel failure that names where the kernel stopped
     /// ([`Error::NoSectorForNewEdgeuse`]) or as a blend failure that keeps the kernel's statement
@@ -4955,6 +4973,28 @@ mod remedy_tests {
             unproved: false,
         }
         .is_no_room());
+    }
+
+    /// (solidcraft#40645 review) A joined offset that stopped on the kernel's own fault is a defect, as
+    /// its remedy says: no other try may stand for it. One that stopped on a refusal, or that names no
+    /// cause, is none.
+    #[test]
+    fn a_joined_offset_that_stopped_on_a_defect_is_one() {
+        use solidcore::error::ErrorKind;
+        let refused = |cause| Error::OffsetRefused {
+            face: None,
+            why: OffsetRefusal::SheetNotJoined {
+                defect: "a mitre line collapsed",
+                stage: "the raw offset surface (S2)",
+                cause,
+                edge: None,
+                unextended: None,
+                unextended_operation: None,
+            },
+        };
+        assert!(refused(Some(ErrorKind::StageFailed)).is_own_defect());
+        assert!(!refused(Some(ErrorKind::Unsupported)).is_own_defect());
+        assert!(!refused(None).is_own_defect());
     }
 
     /// A variant that carries the kernel's kind has that kind's remedy, whatever the kind.

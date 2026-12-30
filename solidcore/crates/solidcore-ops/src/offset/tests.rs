@@ -2324,6 +2324,43 @@ fn a_plate_with_a_cone_boss_as_high_as_the_wall_is_hollowed() {
     }
 }
 
+/// #39522 review: a foot 3 mm high under a cone that leans out by 45 degrees, its cylinder of radius 20
+/// parted in two halves, hollowed from the top past the wall at which the hollow loses its cylinder,
+/// `3 / (1 - tan(22.5)) = 5.121` mm. The halves are left out by points of their edges, so the hollow's
+/// wall is proved, here beside a cone. The volumes are worked out by hand.
+#[test]
+fn a_parted_foot_the_inset_passes_under_a_cone_is_left_out_with_its_wall_proved() {
+    use crate::sweep::{revolve, Curve};
+    all_fixes();
+    let corners = [
+        [0.0; 3],
+        [20.0, 0.0, 0.0],
+        [20.0, 0.0, 3.0],
+        [40.0, 0.0, 23.0],
+        [0.0, 0.0, 23.0],
+    ];
+    let profile: Vec<Curve> = corners
+        .iter()
+        .zip(corners.iter().cycle().skip(1))
+        .map(|(&start, &end)| Curve::Line { start, end })
+        .collect();
+    let frustum = |a: f64, b: f64, h: f64| PI * h * (a * a + a * b + b * b) / 3.0;
+    let solid = PI * 400.0 * 3.0 + frustum(20.0, 40.0, 20.0);
+    for t in [5.13_f64, 5.2, 6.0] {
+        let cup = revolve(&profile, [0.0; 3], [0.0, 0.0, 1.0], 2.0 * PI, true).unwrap();
+        let cup = split_by_plane(
+            &cup,
+            [0.0, 20.0, 1.5],
+            ([0.0; 3], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+        );
+        let open = face(&cup, &order(&cup), |x| (x.min.z - 23.0).abs() < 1e-6);
+        // the cone's inset has the radius `z + lean` at the height `z`
+        let lean = 17.0 - t * std::f64::consts::SQRT_2;
+        let want = solid - frustum(t + lean, 23.0 + lean, 23.0 - t);
+        shells_to(&cup, &[open], t, want, &format!("a wall of {t}"));
+    }
+}
+
 /// solidcraft#37004: a 60 x 60 x 12 plate with a hole of radius 8 and a rectangular one, x 7.1 to
 /// 14.1 and y `from` to 13.1, that runs into it and leaves less than 1.7 of its side x = 7.1
 /// below it, shelled 3.6 with the top open. Moved in, that side is empty: its ends have
@@ -13664,6 +13701,35 @@ fn every_other_offset_refusal_says_why_and_where() {
             },
         }
     );
+}
+
+/// (#39522 review) A shell refused for a gap at a corner, whose try with the strips split then met a
+/// defect of the kernel: the error is a defect, which ends a search for a wall that builds, and says
+/// both. Beside a retry that was only refused too it stays the refusal it is.
+#[test]
+fn a_defect_met_in_a_retry_is_told_as_a_defect() {
+    use solidcore::error::offset::OffsetFailure as O;
+    use solidcore::error::Failure;
+    let refused = || Failure::new("shell", O::ExactCurveUncut).into_error();
+    let why = "a statement of the kernel does not hold";
+    let fault = Failure::new("shell", O::Defect { why }).into_error();
+    assert!(fault.is_defect() && !refused().is_defect());
+    let met = refused().with_retry("with its closing strips split", fault.clone());
+    let told = super::refusal(&met).unwrap();
+    assert!(told.is_own_defect(), "{told:?}");
+    let words = told.to_string();
+    assert!(words.contains(why), "{words}");
+    assert!(words.contains(&refused().to_string()), "{words}");
+    // (and noted as that defect: the call's failure code is the defect's, #40645 review)
+    let call = || -> crate::Result<()> {
+        run("shell", |_| Ok(Err(super::status(met.clone(), &|_| None))))?
+    };
+    assert!(call().unwrap_err().is_own_defect());
+    let code = session::take_failure_code().unwrap();
+    assert_eq!(code.kind, fault.kind().code(), "{code:?}");
+    let other = Failure::new("shell", O::InvalidValue("another refusal")).into_error();
+    let beside = refused().with_retry("with its closing strips split", other);
+    assert_eq!(super::refusal(&beside), super::refusal(&refused()));
 }
 
 /// A reason ops does not name yet (one the kernel adds later) is said by its class and in the

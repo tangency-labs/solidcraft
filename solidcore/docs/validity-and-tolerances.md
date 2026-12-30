@@ -494,6 +494,31 @@ records the growth on the
 body, and the general intersection curve carries no δ, so the bound is the two tolerances' sum
 (§10).
 
+An inward or outward shell raises a tolerance at two places after its faces are cut, each with a
+proof of the gap and of the clearance. A gap between the ends of two offset edges at one corner is
+taken by the corner's vertex where its ball reaches no other vertex or edge of the body
+(`tolerance_gap` in `offset_executive/step_gaps.rs`); the copies of that vertex which the
+neighbouring offset faces hold until they are merged are told by the corner of the input body they
+come from, not by how near they lie. A bridge over a sharp place of a trim
+(`heal/curve_cusps/bridges.rs`) raises the edge's tolerance to the gap proved between the trim's
+image and the edge's curve, and its two vertices' with it, where no other vertex or edge of the
+shell lies within that tube (`raise_is_clear`). Without a caller that proves the clearance, a
+bridge has to keep within the edge's own tolerance.
+
+These two raises go past `δ + ε`, and are an exception to what is said above of a construction. What
+that rule guards against is a wrong curve passed off by a wide tolerance. Here the curve is made
+anew, and its gap is no sample: an enclosure over the whole bridge proves it. It is also small: at
+most 64 tolerances of the body for the gap at the corner, whose vertex takes twice the gap, so 128 at
+most, and for the bridge 64 tolerances of the body or 64 times the edge's own, whichever is more. Past
+that, or without the clearance, no tolerance is raised: the gap is then closed by a bridge that is
+proved to lie on the face, and where there is none the shell is refused.
+
+The gap of a bridge is proved to the face's net. Where the net is fitted to an exact offset, how far
+it lies from the offset is the face's own bound, the same for the trim the bridge takes the place of,
+so the edge's tolerance states no more and no less about the exact surface than it did before. A
+proof about the exact offset itself, as that a wall keeps its thickness, has to add the face's
+bound (`FaceClearance`).
+
 ## 9. Invariants
 
 A reviewer can check each of these on a change to the topology, the check, the healer or a
@@ -516,7 +541,8 @@ tolerance.
 8. A solid result is one closed manifold, valid at level 0, facing out (positive volume); a
    boolean's may be closed solids that touch along an edge or at a vertex.
 9. A constructed result's tolerances come from its certificates (§8); a measured gap past them is a
-   refusal or a recomputed curve, never a larger tolerance.
+   refusal or a recomputed curve, never a larger tolerance. The two raises of a shell that §8 names
+   are the exception: each to a gap that is proved, within a set most, where the tube stays clear.
 10. Imported data may be given larger tolerances only to an enclosed gap, recorded.
 11. A check is a function of the body: running it twice gives the same report, and the
     validate-only pass changes nothing (`validate_only`).

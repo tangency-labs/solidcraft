@@ -110,7 +110,8 @@ fn ring_failed(e: Error) -> Option<Error> {
 /// for the call's failure detail ([`crate::session::keep_words`]) where that is a bare status.
 fn status(e: SolidError, index: &dyn Fn(EntityRef) -> Option<RecordEntity>) -> Error {
     match typed(&e, index) {
-        Some(r) => crate::session::noted(&e, r),
+        // (a refusal told as the defect its retry met is noted as that defect, #40645 review)
+        Some(r) => crate::session::noted(defect_of_its_retry(&e).unwrap_or(&e), r),
         None => match e {
             SolidError::ExtendRefused {
                 refusal, distance, ..
@@ -345,13 +346,32 @@ pub fn diagnostic(e: &SolidError) -> Diagnostic {
     Diagnostic { refusal, detail }
 }
 
+/// The defect of the kernel that a retry beside the refusal `e` met, `None` where there is none.
+fn defect_of_its_retry(e: &SolidError) -> Option<&SolidError> {
+    let (_, fault) = e.failure()?.retry.as_ref()?;
+    fault.is_defect().then_some(fault)
+}
+
 /// The offset refusal a kernel error is, the one routing [`status`] and [`refusal`] share: a
 /// refusal the kernel gives a reason for by that reason ([`offset_refused`]), its entity through
 /// `index`; one without by its kind ([`by_kind`]); else the first offset reason in the chain of
 /// its causes, where a stage wrapped it in a failure of its own (the executive's "the offset
 /// could not be built" over a vertex moved past an edge's end, #27107: it read as a bare
-/// status); `None` for any other error.
+/// status); `None` for any other error. A refusal whose retry met a defect of the kernel is told
+/// as that defect, in the words of both: as the refusal alone, a caller went on to look for a
+/// thinner wall that builds (#39522 review). Pinned by
+/// `a_defect_met_in_a_retry_is_told_as_a_defect`.
 fn typed(e: &SolidError, index: &dyn Fn(EntityRef) -> Option<RecordEntity>) -> Option<Error> {
+    if let Some(fault) = defect_of_its_retry(e) {
+        return Some(Error::OffsetRefused {
+            face: None,
+            why: OffsetRefusal::Phrase {
+                class: fault.kind(),
+                defect: true,
+                phrase: e.to_string(),
+            },
+        });
+    }
     if let Some(Reason::Offset(o)) = e.failure().map(|f| &f.reason) {
         return Some(offset_refused(*o, e.entity(), index));
     }
@@ -856,6 +876,10 @@ pub fn shell(body: &Body, order: &Order, open: &[usize], thickness: f64) -> Resu
 /// caller that checks the result itself (SolidCraft checks every wall it tries once): the proof
 /// is not made a second time.
 ///
+/// A refused shell with an edge or a corner made by the rules of solidcraft#34749 for them is made
+/// once more without those rules ([`crate::session::settling_offset_edges`]). Pinned by
+/// `shell_keeps_the_wall_of_a_hole_at_the_rim_beside_a_second_hole`.
+///
 /// A shell the validity check refuses that left a hair of an offset closing to a point is made once
 /// more with it carried on ([`ShellRules::ClosingHairs`], solidcraft#40953): the pole there is found
 /// by that check alone, so a caller under [`Contract::Closed`] asks for it itself. A
@@ -865,6 +889,8 @@ pub fn shell(body: &Body, order: &Order, open: &[usize], thickness: f64) -> Resu
 /// once more by the usual rules with the marches going on there
 /// ([`crate::session::stepping_over_meetings`], solidcraft#41868). Where that is refused as well,
 /// the first refusal is the answer.
+/// A try that was cancelled, ran out of fuel or failed inside the kernel ([`Error::Internal`]) ends
+/// them all and is the answer itself.
 ///
 /// # Errors
 /// Those of [`shell`], the result's under `contract`; under [`Contract::Closed`] a closed
@@ -876,25 +902,50 @@ pub fn shell_with(
     thickness: f64,
     contract: Contract,
 ) -> Result<()> {
-    let by = |rules| shell_with_walls(body, order, open, thickness, contract, rules).map(|_| ());
-    let stands = |r: &Result<()>| matches!(r, Ok(()) | Err(Error::Cancelled));
-    let (first, turned_aside) = crate::session::noting_meetings(|| {
-        let left = shells_leaving_a_closing_hair();
-        let mut first = by(ShellRules::Usual);
-        let invalid = matches!(
-            first,
-            Err(Error::NotSolidBecause(crate::SolidTest::Invalid))
-        );
-        if invalid && shells_leaving_a_closing_hair() != left {
-            first = crate::session::settling_by(first, || by(ShellRules::ClosingHairs), stands);
-        }
-        crate::session::settling_by(first, || by(ShellRules::TouchingWalls), stands)
-    });
+    by_every_rule(|rules| {
+        shell_with_walls(body, order, open, thickness, contract, rules).map(|_| ())
+    })
+}
+
+/// The shell `by` makes by the rules it is given: the usual ones, then those for a closing hair and
+/// for touching walls where they apply ([`shell_with`]), and only after all of them the same once
+/// more as traced, where an edge or a corner came from the rules of solidcraft#34749 (#40645 review);
+/// last, over the points where two branches of a crossing curve meet (solidcraft#41868).
+/// Pinned by `a_shell_is_made_as_traced_after_every_other_rule`.
+pub(crate) fn by_every_rule(by: impl Fn(ShellRules) -> Result<()>) -> Result<()> {
+    let traced = || crate::session::settling_offset_edges(|| by_each_rule(&by), is_the_answer);
+    let (first, turned_aside) = crate::session::noting_meetings(traced);
     if !turned_aside {
         return first;
     }
     let over = || crate::session::stepping_over_meetings(|| by(ShellRules::Usual));
-    crate::session::settling_by(first, over, stands)
+    crate::session::settling_by(first, over, is_the_answer)
+}
+
+/// [`by_every_rule`], with the edges and corners read one way.
+fn by_each_rule(by: &impl Fn(ShellRules) -> Result<()>) -> Result<()> {
+    let stands = is_the_answer;
+    let left = shells_leaving_a_closing_hair();
+    let mut first = by(ShellRules::Usual);
+    let invalid = matches!(
+        first,
+        Err(Error::NotSolidBecause(crate::SolidTest::Invalid))
+    );
+    if invalid && shells_leaving_a_closing_hair() != left {
+        first = crate::session::settling_by(first, || by(ShellRules::ClosingHairs), stands);
+    }
+    crate::session::settling_by(first, || by(ShellRules::TouchingWalls), stands)
+}
+
+/// Whether no other try of a shell is made after `made`: it built, was cancelled, ran out of fuel (no
+/// refusal of the wall either: more fuel may build it), or failed inside
+/// the kernel, which is no refusal of the wall and is not to be hidden behind an earlier one (#39522
+/// review). Pinned by `an_internal_failure_of_a_second_try_is_the_answer`.
+pub(crate) const fn is_the_answer(made: &Result<()>) -> bool {
+    matches!(
+        made,
+        Ok(()) | Err(Error::Cancelled | Error::OutOfFuel { .. } | Error::Internal(_))
+    ) || matches!(made, Err(e) if e.is_own_defect())
 }
 
 std::thread_local! {

@@ -57067,6 +57067,75 @@ fn a_chamfer_fill_stops_a_picked_run_at_the_last_touching_hole() {
     );
 }
 
+/// #39522 (review): the same at a wall thicker than the round's radius less a hair, and in a small
+/// block with a peak close to the round's end. The rule for a foot under a leaning wall, which reads
+/// the corner of two insets, was asked for here too and kept the round's last piece, whose inset has
+/// closed to nothing: 36 of 116 such shells were refused, these two among them. The piece runs on
+/// smoothly into the round before it and goes by its normal alone.
+///
+/// The first volume is the block's less the cavity's, integrated as in
+/// `a_part_with_a_dip_in_a_variable_round_shells`. In the second the radius changes by 0.15 within
+/// 0.75 mm, so the round is no longer a circle's section across the edge. The same integral gives
+/// 1272.175, and is off by the square of that slope at most, 0.04, of what the rounds take off over
+/// those 1.5 mm, `(1 - pi / 4) (2.024^2 + 1.248^2) 1.5 = 1.8`: 0.07. The third block has a dip near both
+/// ends of the edge; its volume is the one worked out in the review.
+#[test]
+fn a_shell_passes_the_last_piece_of_a_varying_round() {
+    all_fixes();
+    for (size, at, radii, wall, closed, want) in [
+        (
+            [100.0, 60.0, 40.0],
+            &[0.05][..],
+            &[3.301, 3.3, 3.301][..],
+            3.15,
+            true,
+            70_292.045,
+        ),
+        (
+            [24.0, 15.0, 18.0],
+            &[0.05],
+            &[1.874, 2.024, 1.874],
+            0.776,
+            false,
+            1272.175,
+        ),
+        (
+            [78.3143, 127.5568, 61.2786],
+            &[0.0232, 0.9451],
+            &[4.04, 3.9971, 4.4119, 4.04],
+            3.462,
+            true,
+            143_572.675,
+        ),
+    ] {
+        let b = make_box([0.0; 3], size).unwrap();
+        let e = edge_at(&b, [0.0, size[1] / 2.0, size[2]]);
+        let start = vertex_at(&b, [0.0, 0.0, size[2]]);
+        let knots = [&[0.0, 0.0], at, &[1.0, 1.0]].concat();
+        fillet_variable(&b, e, start, 1, &knots, radii).unwrap();
+        // The third as the app holds it between two operations, by its record. Shelled as the round leaves
+        // it, with no record between, a corner of its cavity stays 0.0018 mm open and it is refused.
+        let (b, order) = if knots.len() == 6 {
+            Body::from_record(&b.to_record().unwrap().0, true).unwrap()
+        } else {
+            let order = b.own_order();
+            (b, order)
+        };
+        let boxes = b.face_boxes(&order).unwrap();
+        let below = boxes.iter().position(|[_, high]| high[2] < 0.1);
+        let open: Vec<usize> = below.filter(|_| !closed).into_iter().collect();
+        solidcore_ops::session::settling_node_ends(
+            || solidcore_ops::offset::shell(&b, &order, &open, -wall),
+            Result::is_ok,
+        )
+        .unwrap();
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{size:?}");
+        let got = volume(&b);
+        let within = if closed { 2e-3 } else { 0.07 };
+        assert!((got - want).abs() < within, "{size:?}: {got}, want {want}");
+    }
+}
+
 /// tangency-labs/solidcraft#41435: a round only just too large for a wall touched the wall's plane up
 /// to half a degree past its top edge, and the kernel refused it; the application then ended it beside the
 /// edge, up to 0.1 mm³ too large. The ball rolls on the edge as soon as it is off the wall: at walls

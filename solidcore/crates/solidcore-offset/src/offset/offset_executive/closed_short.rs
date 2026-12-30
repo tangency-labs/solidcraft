@@ -305,7 +305,7 @@ pub(super) fn staying_closed(
 /// The cavity of the inset shell of `source` (`open` kept, `options` inward) where it closes
 /// before it reaches an opening: the inset of the body completed past that opening, registered
 /// with `caller` as the offset's result (module docs). `None` where it declines; `source` is
-/// then as it came.
+/// then as it came. `mated` is set where a parted tangent edge was mated.
 ///
 /// # Errors
 ///
@@ -315,6 +315,7 @@ pub(super) fn cavity(
     source: &Brep,
     open: &[FaceId],
     options: ShellOptions,
+    mated: &mut bool,
     caller: &mut OffsetNotifications<'_>,
 ) -> Result<Option<Brep>> {
     // a query the decision cannot answer declines it
@@ -344,7 +345,7 @@ pub(super) fn cavity(
             }
         }
     }
-    let made = hollow(k, Side { part, open: kept }, options)?;
+    let made = hollow(k, Side { part, open: kept }, options, mated)?;
     for Unreached {
         round, plane, end, ..
     } in &ends

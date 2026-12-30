@@ -1359,6 +1359,59 @@ impl Cone {
             .is_some_and(|bound| bound > tolerance + 1.0e-9 * size)
     }
 
+    /// Not upstream (solidcraft#39522): whether every point of `other` at a height in `heights` lies
+    /// farther than `distance` from this cone carried on past its domain
+    /// ([`Self::distance_lower_bound`]), past the margin [`Self::misses_by`] allows for rounding. The
+    /// heights are those along this cone's axis, from its origin. `false` for two that are not about
+    /// one axis, up to that margin, and for heights at which either of them runs through its apex.
+    ///
+    /// Such a point lies at a height `h` and `|R'(h)|` from the axis, so by that bound it is at least
+    /// `||R'(h)| - |R(h)|| cos α` from this cone. Where neither radius passes zero, the difference of
+    /// the two is linear in `h`: it is least at an end of the heights, or zero between two ends of
+    /// other signs. Two cones that lean alike keep one distance, so an inset held as a cone is told
+    /// from its own face at once, up to the wall itself.
+    #[must_use]
+    pub fn clears_about_its_axis(
+        &self,
+        other: &Self,
+        (from, to): (f64, f64),
+        distance: f64,
+    ) -> bool {
+        let (Some((_, _, z)), Some((_, _, other_z))) =
+            (self.orthonormal_axes(), other.orthonormal_axes())
+        else {
+            return false;
+        };
+        let way = if other_z.dot(z) < 0.0 { -1.0 } else { 1.0 };
+        let apart = other.rev.position.origin() - self.rev.position.origin();
+        let up = apart.dot(z);
+        // the radii at those heights, and a little past them
+        let size = 1.0
+            + apart.length()
+            + from.abs().max(to.abs())
+            + self.base_radius.abs()
+            + other.base_radius.abs();
+        let margin = 1.0e-9 * size;
+        let [(own_a, a), (own_b, b)] =
+            [from - margin, to + margin].map(|h| (self.radius(h), other.radius(way * (h - up))));
+        let short_of_apexes = own_a * own_b > 0.0 && a * b > 0.0;
+        if !short_of_apexes {
+            return false;
+        }
+        // how far a point of `other` moves when that is turned and moved onto this axis
+        let reach = (from - up).abs().max((to - up).abs()) + a.abs().max(b.abs());
+        let off = (apart - z * up).length() + (other_z * way - z).length() * reach;
+        let (at_a, at_b) = (a.abs() - own_a.abs(), b.abs() - own_b.abs());
+        let least = if at_a * at_b > 0.0 {
+            at_a.abs().min(at_b.abs())
+        } else {
+            0.0
+        };
+        let slope = self.tan_semi_angle();
+        // (a NaN clears nothing)
+        off <= margin && least / det::sqrt(1.0 + slope * slope) > distance + 2.0 * margin
+    }
+
     /// Where the line through `origin` along unit `direction` crosses this cylinder, in closed
     /// form, as distances along it, nearest first: `Some(vec![])` when the line passes farther
     /// than `reach` from the whole cylinder, `Some([s, t])` when it crosses its side at two clearly
@@ -2917,6 +2970,47 @@ mod tests {
         assert!((c.distance_lower_bound(Point3::ZERO).unwrap() - cos).abs() < 1e-12);
         assert!(c.misses_by(Point3::ZERO, 0.9 * cos));
         assert!(!c.misses_by(Point3::ZERO, cos));
+    }
+
+    /// Two cones that lean alike keep the distance of their lines, whichever way each axis points;
+    /// others are nearest at an end of the heights. Nothing is told of two axes, or through an apex.
+    #[test]
+    fn cones_about_one_axis_keep_the_distance_of_their_lines() {
+        let frame = |origin: Vec3, up: f64| {
+            Axis2Placement::new(origin, Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, up, 0.0))
+        };
+        let cone = |origin: Vec3, up: f64, bottom: f64, top: f64, height: f64| {
+            let frame = frame(origin, up);
+            Cone::create_canonical(&k(), &frame, bottom, top, height, false, false).unwrap()
+        };
+        let at = |x: f64, z: f64| Vec3::new(x, 0.0, z);
+        let own = cone(at(0.0, 0.0), 1.0, 20.0, 40.0, 20.0);
+        // its inset by 6: the same line, 6 sqrt(2) nearer to the axis
+        let inner = 20.0 - 6.0 * 2.0_f64.sqrt();
+        let whole = (0.0, 20.0);
+        for inset in [
+            cone(at(0.0, 0.0), 1.0, inner, inner + 20.0, 20.0),
+            cone(at(0.0, 20.0), -1.0, inner + 20.0, inner, 20.0),
+        ] {
+            assert!(own.clears_about_its_axis(&inset, whole, 5.999_999));
+            assert!(!own.clears_about_its_axis(&inset, whole, 6.0));
+            assert!(inset.clears_about_its_axis(&own, whole, 5.999_999));
+            // down to its apex, and past it, where the far side comes nearer
+            assert!(own.clears_about_its_axis(&inset, (0.1 - inner, 20.0), 5.999_999));
+            assert!(!own.clears_about_its_axis(&inset, (-0.1 - inner, 20.0), 1.0));
+        }
+        // a cylinder of radius 16 beside it is nearest at the bottom, by 4 cos 45
+        let round = cone(at(0.0, 0.0), 1.0, 16.0, 16.0, 20.0);
+        assert!(own.clears_about_its_axis(&round, whole, 2.828));
+        assert!(!own.clears_about_its_axis(&round, whole, 2.829));
+        // one of radius 30 crosses it halfway up
+        let across = cone(at(0.0, 0.0), 1.0, 30.0, 30.0, 20.0);
+        assert!(!own.clears_about_its_axis(&across, whole, 0.0));
+        assert!(own.clears_about_its_axis(&across, (0.0, 9.0), 0.7));
+        // a thousandth beside the axis, and none told for a height that is not a number
+        let beside = cone(at(1e-3, 0.0), 1.0, inner, inner + 20.0, 20.0);
+        assert!(!own.clears_about_its_axis(&beside, whole, 1.0));
+        assert!(!own.clears_about_its_axis(&round, (f64::NAN, 20.0), 1.0));
     }
 
     #[test]
