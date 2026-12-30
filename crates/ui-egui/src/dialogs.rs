@@ -15759,13 +15759,19 @@ pub(crate) fn face_sel(s: &Session, p0: Vec3) -> Option<Sel> {
 /// The pick of the saved position `p` of hole `f`, and its place in the model shown: the face there
 /// of a body the hole cuts. The position is in that body's own frame, where a body of another part
 /// can have a face at the same place: with no face there on its own bodies (an opening), it is the
-/// place alone, not that part's face.
+/// place alone, not that part's face. Where several of its bodies touch there, it is the face the
+/// hole goes into, not the first body's (#44853).
 fn hole_place_sel(s: &Session, f: &solidcraft_engine::doc::Feature, p: Vec3) -> (Sel, Vec3) {
     let cut = solidcraft_engine::doc::hole_target_names(&s.model.state(), f);
     let world = crate::open_meshing::session_world(s);
     let own: Vec<&str> = world.bodies.iter().filter(|b| cut.iter().any(|name| name == b.definition_name())).map(|b| b.name.as_str()).collect();
     let found = match own.first() {
-        Some(_) => own.iter().find_map(|&name| face_sel_on(s, Some(name), p)),
+        Some(_) => {
+            let mut hits = own.iter().filter_map(|&name| face_sel_on(s, Some(name), p));
+            let first = hits.next();
+            let enters = |hit: &Sel| hole_enters(s, f, p, hit);
+            if first.as_ref().is_some_and(|hit| !enters(hit)) { hits.find(enters).or(first) } else { first }
+        }
         None => face_sel(s, p),
     };
     if let Some(Sel::Face { body, index, point }) = found {
@@ -15773,6 +15779,17 @@ fn hole_place_sel(s: &Session, f: &solidcraft_engine::doc::Feature, p: Vec3) -> 
     }
     let point = own.first().map_or(p, |&name| stored_on(&stored_frames(s), name, p));
     (Sel::Face { body: String::new(), index: 0, point }, point)
+}
+
+/// Whether hole `f`, placed at `p` in its body's own frame, goes into the face `hit`: against the
+/// normal there. The face of a body touching that one faces the other way.
+fn hole_enters(s: &Session, f: &solidcraft_engine::doc::Feature, p: Vec3, hit: &Sel) -> bool {
+    let (FeatureKind::Hole { direction, .. }, Sel::Face { body, index, .. }) = (&f.kind, hit) else { return false };
+    let world = crate::open_meshing::session_world(s);
+    let st = s.model.state();
+    let own = world.body(body).and_then(|b| st.body(b.definition_name()));
+    let normal = own.and_then(|b| b.body.face_normal_at(*index, p).ok().flatten());
+    normal.zip(axis_now(s, &pt_expr(direction))).is_some_and(|(n, d)| n.dot(d) < 0.0)
 }
 
 /// Where the model shows the sketch point the Single hole `f` follows, while its sketch has it.

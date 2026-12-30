@@ -10101,8 +10101,10 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
     };
     // Into the face of the body the position was picked on (#44853). Its faces alone are looked at:
     // over an opening in it, another body's face can pass through the same point.
-    let supplied_direction = match body.as_deref().or(face_body) {
-        Some(name) if supplied_direction.is_none() && points.is_none() && !from_position => own_face_direction(s, p, cmd, position, name)?,
+    let supplied_direction = match face_body {
+        Some(name) if supplied_direction.is_none() && (points.is_none() || onto_face) && !from_position => {
+            own_face_direction(s, p, cmd, position, name)?
+        }
         _ => supplied_direction,
     };
     let (direction_exprs, direction) = match (supplied_direction, &points) {
@@ -10431,7 +10433,8 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
                 if !shown.is_empty()
                     && (points.is_none() || onto_face)
                     && !position_in_component
-                    && let Some(body) = hidden_body_picked_at(s, position, &shown)
+                    && let Some(body) =
+                        face_body.filter(|b| !shown.iter().any(|n| n == b)).map(str::to_string).or_else(|| hidden_body_picked_at(s, position, &shown))
                 {
                     shown.push(body);
                 }
@@ -10518,8 +10521,9 @@ pub(super) fn check_hole_tip_angle_on(s: &Session, kind: &FeatureKind, cmd: &str
 }
 
 /// The way a hole at `position` goes into the body `name` it was picked on: into that body's own
-/// face there. `None` where it has no face near, or where the bodies to drill leave it out: then
-/// one of theirs decides.
+/// face there. `None` where it has no face near or the point lies outside its box (a far face's
+/// plane can still pass through it), and where the bodies to drill leave it out: then the rule for
+/// a hole that names no such body decides.
 fn own_face_direction(s: &Session, p: &Value, cmd: &str, position: Vec3, name: &str) -> Result<Option<(solidcraft_doc::DirExpr, Vec3)>> {
     let named = match string_list(cmd, p, "participants")? {
         v if v.is_empty() => string_list(cmd, p, "targets")?,
@@ -10531,6 +10535,13 @@ fn own_face_direction(s: &Session, p: &Value, cmd: &str, position: Vec3, name: &
         return Ok(None);
     }
     let mut st = s.model.state();
+    let in_its_box = |b: &solidcraft_doc::ModelBody| {
+        let reach = b.display_tol().max(b.body.size() * 1e-4);
+        b.body.exact_bounds().is_ok_and(|bounds| bounds.inflated(reach).contains(position))
+    };
+    if !st.body(name).is_some_and(in_its_box) {
+        return Ok(None);
+    }
     std::sync::Arc::make_mut(&mut st).bodies.retain(|b| b.name == name);
     Ok(solidcraft_doc::hole_direction_at(&st, position, &[]).map(|d| (solidcraft_doc::dir_expr(d), d)))
 }

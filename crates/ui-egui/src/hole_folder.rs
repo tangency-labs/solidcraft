@@ -142,6 +142,9 @@ pub(crate) fn commands(app: &SolveApp, d: &Dialog, edited: Vec<(String, Value)>)
                 None => json!([position.0.x, position.0.y, position.0.z]),
             };
             params.insert("position".into(), place);
+            // The body under that pick is no body the place was picked on: with the hole's mouth
+            // open in this model, it can be the one touching the hole's body there.
+            params.remove("face_body");
         }
         for (key, value) in &changed {
             match value {

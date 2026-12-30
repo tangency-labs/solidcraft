@@ -4306,43 +4306,56 @@ fn edit_face_features_in_a_moved_component_refill_on_their_own_body() {
     }
 }
 
-/// A hole picked on a face that another part touches goes into the part picked, new and when it is
-/// edited: the place alone lies on both, and the part first in the model took the hole (#44853).
+/// A hole picked on a face that another body touches goes into the body picked, new and when it is
+/// edited: the place alone lies on both, and the body first in the model took the hole (#44853).
+/// Two equal blocks, as parts (the lid moved onto the block, or both made in place, the hole made
+/// with its part active or the root) or as two bodies of the root.
 #[test]
-fn a_hole_in_a_face_that_another_part_touches_stays_in_the_part_picked() {
-    let mut h = crate::scenario::Harness::new();
-    // The lid is lower than the block, so only in the assembly has it a face at the hole's place.
-    for (part, height) in [("Lid", 12), ("Block", 20)] {
-        h.app.run("component.create", json!({"name": part, "grounded": false})).unwrap();
-        h.app.run("solid.box", json!({"length": 40, "width": 30, "height": height, "operation": "new", "body_name": part})).unwrap();
-        h.app.run("component.activate", json!({"component": "root"})).unwrap();
-        if part == "Lid" {
-            let lid = occ(&h.app, "Lid");
-            h.app.run("occurrence.move", json!({"occurrence": lid, "translate": [0, 0, 20]})).unwrap();
+fn a_hole_in_a_face_that_another_body_touches_stays_in_the_body_picked() {
+    for (parts, moved, active) in [(true, true, false), (true, true, true), (true, false, false), (true, false, true), (false, false, false)] {
+        let case = format!("parts {parts}, moved {moved}, active {active}");
+        let mut h = crate::scenario::Harness::new();
+        for body in ["Lid", "Block"] {
+            let z = if body == "Lid" && !moved { 20 } else { 0 };
+            let block = json!({"corner": [0, 0, z], "length": 40, "width": 30, "height": 20, "operation": "new", "body_name": body});
+            if parts {
+                h.app.run("component.create", json!({"name": body, "grounded": false})).unwrap();
+            }
+            h.app.run("solid.box", block).unwrap();
+            if parts {
+                h.app.run("component.activate", json!({"component": "root"})).unwrap();
+            }
+            if body == "Lid" && moved {
+                let lid = occ(&h.app, "Lid");
+                h.app.run("occurrence.move", json!({"occurrence": lid, "translate": [0, 0, 20]})).unwrap();
+            }
         }
-    }
-    h.settle();
-    let holes = |h: &mut crate::scenario::Harness| {
-        let found = h.app.run("inspect.holes", json!({})).unwrap();
-        let of = |hole: &Value| (hole["body"].as_str().unwrap().to_string(), hole["diameter"].as_f64().unwrap());
-        found["holes"].as_array().unwrap().iter().map(of).collect::<Vec<_>>()
-    };
-    let top = crate::dialogs::face_sel_on(&h.app.session, Some("Block"), Vec3::new(12.0, 9.0, 20.0)).expect("the block's top");
-    h.app.session.selection = vec![top];
-    h.app.start("solid.hole");
-    h.frames(4);
-    for (typed, edit) in [("6", false), ("8", true)] {
-        if edit {
-            let id = h.app.session.doc.features.last().expect("the hole").id;
-            h.app.edit_feature(id);
-            h.frames(4);
+        if active {
+            h.app.run("component.activate", json!({"component": "Block"})).unwrap();
         }
-        let Kind::Hole { diameter, .. } = &mut h.app.dialog.as_mut().expect("the hole dialog").kind else { panic!("the hole dialog") };
-        *diameter = typed.into();
-        h.step(&json!({"key": "Enter"})).unwrap();
-        h.frames(2);
-        assert!(h.app.dialog.is_none(), "OK closed the dialog: {:?}", h.app.dialog.as_ref().map(|d| &d.error));
-        assert_eq!(holes(&mut h), [("Block".to_string(), typed.parse().unwrap())], "edited: {edit}");
+        h.settle();
+        let holes = |h: &mut crate::scenario::Harness| {
+            let found = h.app.run("inspect.holes", json!({})).unwrap();
+            let of = |hole: &Value| (hole["body"].as_str().unwrap().to_string(), hole["diameter"].as_f64().unwrap());
+            found["holes"].as_array().unwrap().iter().map(of).collect::<Vec<_>>()
+        };
+        let top = crate::dialogs::face_sel_on(&h.app.session, Some("Block"), Vec3::new(12.0, 9.0, 20.0)).expect("the block's top");
+        h.app.session.selection = vec![top];
+        h.app.start("solid.hole");
+        h.frames(4);
+        for (typed, edit) in [("6", false), ("8", true)] {
+            if edit {
+                let id = h.app.session.doc.features.last().expect("the hole").id;
+                h.app.edit_feature(id);
+                h.frames(4);
+            }
+            let Kind::Hole { diameter, .. } = &mut h.app.dialog.as_mut().expect("the hole dialog").kind else { panic!("the hole dialog") };
+            *diameter = typed.into();
+            h.step(&json!({"key": "Enter"})).unwrap();
+            h.frames(2);
+            assert!(h.app.dialog.is_none(), "{case}: OK closed the dialog: {:?}", h.app.dialog.as_ref().map(|d| &d.error));
+            assert_eq!(holes(&mut h), [("Block".to_string(), typed.parse().unwrap())], "{case}, edited: {edit}");
+        }
     }
 }
 
