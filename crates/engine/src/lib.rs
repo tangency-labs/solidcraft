@@ -2750,6 +2750,13 @@ pub fn section_cuts(planes: &[SectionPlane], slices: &std::collections::BTreeMap
     cuts
 }
 
+/// The box `planes` keep, where they are its three slices, one square to each world axis
+/// (`inspect.section`'s `box`, or three slices added one by one).
+pub fn section_box(planes: &[SectionPlane], slices: &std::collections::BTreeMap<u64, f64>) -> Option<geom::Aabb3> {
+    let slabs = planes.iter().map(|c| Some((c.origin, c.normal, slices.get(&c.id)?.max(SLICE_MIN_MM)))).collect::<Option<Vec<_>>>()?;
+    cad_geom::plane_geom::box_of_slabs(&slabs)
+}
+
 impl SectionPlane {
     /// The plane as (normal, d): what lies where normal·p > d is hidden.
     pub fn clip(&self) -> (Vec3, f64) {
@@ -2827,6 +2834,12 @@ impl Session {
     /// The half-spaces the section cuts with now: [`section_cuts`] of the planes on show.
     pub fn section_cuts(&self) -> Vec<SectionPlane> {
         section_cuts(&self.section, &self.section_slices)
+    }
+
+    /// The box the section is, its hidden planes counted: [`section_box`] of every plane it has.
+    pub fn section_box(&self) -> Option<geom::Aabb3> {
+        let planes: Vec<SectionPlane> = self.section.iter().chain(&self.section_hidden).copied().collect();
+        section_box(&planes, &self.section_slices)
     }
 
     pub fn set_section_state(&mut self, state: SectionState) {
@@ -5415,18 +5428,7 @@ impl Session {
         // Welds sized by expressions take the parameters' values before their beads are laid.
         self.follow_weld_expressions();
         self.model.set_background_checks(self.background_checks && !self.is_copy);
-        let evaluated = if let Some(inputs) = self.captured_drag_inputs() {
-            // Run every feature and resolve the recorded move, including its parameters.
-            // The settled joints are the only inputs left out of this evaluation. No feature
-            // reads a joint value or starts a joint here, so all fingerprints carry over.
-            let evaluated = self.model.evaluate_shared(&inputs);
-            if evaluated && self.model.fingerprinted_for(&inputs) {
-                self.model.refingerprint_shared(&self.doc, self.doc.features.len());
-            }
-            evaluated
-        } else {
-            self.model.evaluate_shared(&self.doc)
-        };
+        let evaluated = self.evaluate_with_drag();
         self.model.set_background_checks(false);
         if evaluated {
             self.evaluations = self.evaluations.saturating_add(1);
@@ -5629,13 +5631,12 @@ impl Session {
     /// find every occurrence where it is.
     fn solve_joints(&mut self) -> Option<solidcraft_doc::joints::Solution> {
         let state = self.model.state();
-        // Capture Position can produce a new model state. The free drag checked that its
-        // joints read only explicit frames. Any subsequent write (including capture sync or
-        // a changed placement) detaches the document and invalidates that proof.
+        // A capture must have verified its geometry during evaluation. A subsequent
+        // write (including capture sync) detaches the document and invalidates the proof.
         if let Some(placed) = &self.joints_settled
-            && matches!(placed.drag, DragProof::Moved | DragProof::Captured)
+            && placed.drag == DragProof::Moved
             && Arc::ptr_eq(&placed.doc, &self.doc)
-            && (placed.model.as_ptr() == Arc::as_ptr(&state) || (placed.drag == DragProof::Captured && self.assembling()))
+            && placed.model.as_ptr() == Arc::as_ptr(&state)
             && self.can_keep_drag_solution()
         {
             self.remember_placement(DragProof::Unchanged);

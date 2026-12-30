@@ -621,6 +621,7 @@ pub(super) fn occlusion_snapshot(app: &SolveApp) -> Option<(Arc<Mesh>, Arc<solid
 }
 fn accept(app: &mut SolveApp, tolerance: f64, mut source: solidcraft_engine::doc::forms::Definition, result: WorkerOutcome) {
     let profile_context = context::key(app);
+    let runs_on = app.session.doc.runs_on.clone();
     let Some(form) = app.session.forms_prototype.as_mut() else { return };
     let mut placed = false;
     let mut fixed_perimeter = Vec::new();
@@ -632,7 +633,7 @@ fn accept(app: &mut SolveApp, tolerance: f64, mut source: solidcraft_engine::doc
             form.refresh_match_preview(resolved, report).map_err(|e| e.to_string())?;
             source = form.definition();
         } else if source.placement != form.placement {
-            computed.exact = computed.exact.relocated(&form.placement)?;
+            computed.exact = runs_on.run(|| computed.exact.relocated(&form.placement))?;
             place_mesh(Arc::make_mut(&mut computed.mesh), &source.placement, &form.placement);
             computed.index = Arc::new(solidcraft_engine::geom::MeshIndex::new(&computed.mesh));
             source.placement = form.placement.clone();
@@ -746,7 +747,7 @@ pub(super) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
         && previous.1 == requested.1
         && same_shape(form, source)
     {
-        let relocated = live.exact.as_ref().map(|(_, exact)| exact.relocated(&form.placement)).transpose();
+        let relocated = live.exact.as_ref().map(|(_, exact)| app.session.doc.runs_on.run(|| exact.relocated(&form.placement))).transpose();
         let relocated = match relocated {
             Ok(relocated) => relocated,
             Err(error) => {
@@ -845,9 +846,10 @@ pub(super) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
     #[cfg(not(target_arch = "wasm32"))]
     {
         let (tx, rx) = std::sync::mpsc::channel();
+        let runs_on = app.session.doc.runs_on.clone();
         match std::thread::Builder::new().name("form-cad-preview".into()).spawn(move || {
             let _permit = permit;
-            let result = compute_context(definition, tolerance, context);
+            let result = runs_on.run(|| compute_context(definition, tolerance, context));
             let _ = tx.send(result);
         }) {
             Ok(_) => live.pending = Some(Pending { key, source, identity, done: rx }),
@@ -855,7 +857,10 @@ pub(super) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
         }
     }
     #[cfg(target_arch = "wasm32")]
-    accept(app, tolerance, source, compute_context(definition, tolerance, context));
+    {
+        let runs_on = app.session.doc.runs_on.clone();
+        accept(app, tolerance, source, runs_on.run(|| compute_context(definition, tolerance, context)));
+    }
 }
 #[cfg(test)]
 pub(super) fn install_occlusion_for_test(app: &mut SolveApp, mesh: Mesh) {
@@ -1105,6 +1110,28 @@ mod tests {
         assert_eq!(app.forms_prototype.live.source.as_ref().unwrap().as_ref(), &expected);
         assert_eq!(app.session.forms_prototype.as_ref().unwrap().inspect(), before);
         assert!(Arc::ptr_eq(&app.session.doc, &document));
+    }
+
+    /// The preview of a Form is built on the design's own kernel: the probe makes no such sheet, so
+    /// it says so, and solidcore's is not shown in its place.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn the_preview_of_a_form_is_built_on_the_designs_own_kernel() {
+        use solidcraft_engine::doc::kernel_stamp::RunsOn;
+        use solidcraft_engine::kernel::held_kernel::WorkKernel;
+        let preview = |runs_on: RunsOn| {
+            let mut app = SolveApp::new(solidcraft_engine_app::session(), crate::Services::default());
+            Arc::make_mut(&mut app.session.doc).runs_on = runs_on;
+            app.session.execute("form.prototype.create", &json!({"primitive":"face","segments":[1,1,1],"levels":0})).unwrap();
+            app.forms_prototype.controls.tolerance = "0.02 mm".into();
+            app.forms_prototype.live.worker_gate = Arc::default();
+            tick(&mut app, &egui::Context::default());
+            let pending = app.forms_prototype.live.pending.take().expect("the preview's worker");
+            pending.done.recv().unwrap().map(|computed| computed.exact.body.face_count())
+        };
+        assert_eq!(preview(RunsOn::default()), Ok(1));
+        let refused = preview(RunsOn::only(WorkKernel::only(Arc::new(solidcraft_kernel_probe::ProbeKernel)))).unwrap_err();
+        assert!(refused.contains(solidcraft_kernel_probe::NAME), "{refused}");
     }
 
     #[cfg(not(target_arch = "wasm32"))]
