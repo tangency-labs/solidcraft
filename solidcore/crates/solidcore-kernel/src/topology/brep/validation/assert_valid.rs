@@ -23,6 +23,7 @@
 //! | `edge::edge`, `edge::edgeuse`, `edge::curve` (private) | `SmEdge::AssertValid`, `sm_AssertTestEdge14`, `SmEdgeuse::AssertValid`, the virtual `SmCurve::AssertValid` |
 //! | `vertex::vertex`, `vertex::vertexuse` (private) | `SmVertex::AssertValid`, `SmVertexuse::AssertValid` |
 //! | [`curve_assert_valid`] | the virtual `SmCurve::AssertValid` of a free-standing curve |
+//! | [`edge_curve_assert_valid`] | none (the same check of a curve or a UV trim an edge is about to be given, with the edge's ends) |
 //! | `curves` (private) | `SmOffsetCurve`, `SmProjectedCurve`, `SmHermiteCurve`, `SmCrvOnSurf`, `SmCrvInVolume::AssertValid` |
 //! | `seams` (private) | the callees other packages port (see that module) |
 //!
@@ -1098,6 +1099,30 @@ pub fn curve_assert_valid(
     edge::curve_in_walk(
         k, curve, reports, level, key, polar_key, None, None, &mut walk,
     )
+}
+
+/// Whether the check of `b` would pass `curve` as the 3D curve of its edge `e`, or with
+/// `trim_surface` as a UV trim of `e` on that surface (not upstream): the virtual curve check
+/// as the edge and edge-use checks run it on their own curves, at [`CheckLevel::Level2`] with
+/// the edge's ends ([`edge_ends`], WR-668). For a caller that chooses an edge's curve before it
+/// puts it in the body.
+///
+/// # Errors
+///
+/// As [`curve_assert_valid`], and the arena lookups of the edge's ends.
+pub fn edge_curve_assert_valid(
+    k: &Kernel,
+    b: &Brep,
+    e: crate::topology::EdgeId,
+    curve: &mut crate::curve::curve::Curve,
+    trim_surface: Option<&crate::surface::surface::Surface>,
+) -> Result<bool> {
+    let ends = edge_ends(k, b, e)?;
+    let key = ObjectKey(0);
+    let polar_key = curves::Walk::new(key).next_key()?;
+    let level = CheckLevel::Level2.code();
+    let ends = Some(&ends);
+    edge::curve(k, curve, None, level, key, polar_key, trim_surface, ends)
 }
 
 /// Per-run upper bounds computed via certified B-spline nets during a validate-only

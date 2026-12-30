@@ -23,7 +23,7 @@ use super::by_id::Record;
 use super::{Drawing, SheetComponent, require};
 use crate::assembly::BomType;
 use crate::bom::{self, Bom, Group, Mass, Quantity, Request, View};
-use crate::display_units::{DecimalMarker, NumberFormat, format_length, format_number};
+use crate::display_units::{DecimalMarker, NumberFormat, format_length, format_number, legible_mass};
 use crate::hardware_catalog::HardwareKind;
 use crate::{DocError, Result, ids};
 
@@ -238,12 +238,13 @@ impl MassFormat {
     /// A mass as this format shows it, without its unit: the column's heading says that.
     fn text(self, mass: Mass) -> Option<String> {
         let Mass::Grams(grams) = mass else { return None };
-        let in_grams = match self.unit {
-            MassUnit::G => 1.0,
-            MassUnit::Kg => 1000.0,
-            MassUnit::Lb => 453.592_37,
+        let (unit, in_grams) = match self.unit {
+            MassUnit::G => ("g", 1.0),
+            MassUnit::Kg => ("kg", 1000.0),
+            MassUnit::Lb => ("lb", 453.592_37),
         };
-        format_number(grams / in_grams, self.decimals, &NumberFormat::default()).ok().map(|shown| shown.text)
+        let shown = format_number(grams / in_grams, self.decimals, &NumberFormat::default()).ok()?.text;
+        Some(legible_mass(shown, grams, unit, self.decimals))
     }
 }
 
