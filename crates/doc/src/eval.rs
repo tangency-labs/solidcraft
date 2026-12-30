@@ -42197,11 +42197,21 @@ fn converted_body(record: solidcraft_kernel::api::record::brep::Brep) -> Result<
 /// The centre of the exact bounding box of the bodies a Scale or a Move turns about, as the
 /// features before it leave them.
 pub fn bodies_centre(st: &ModelState, bodies: &[crate::BodyName], turn: Option<&crate::Mat>) -> Result<Vec3> {
+    let bb = bodies_box(st, bodies, turn)?;
+    let c = (bb.min + bb.max) * 0.5;
+    Some(turn.map_or(c, |t| crate::apply_point(t, c)))
+        .filter(|c| c.is_finite())
+        .ok_or_else(|| DocError::Invalid("the bodies have no centre to scale or turn about".into()))
+}
+
+/// The exact box around `bodies` as `st` has them, along the axes `turn` turns the bodies' own to
+/// (their own without one): its corners are in those axes, so `turn` puts them on the bodies.
+pub fn bodies_box(st: &ModelState, bodies: &[crate::BodyName], turn: Option<&crate::Mat>) -> Result<solidcraft_geom::Aabb3> {
     let square = match turn {
         Some(t) => Some(crate::mat_inverse(t).ok_or_else(|| DocError::Invalid("the scale's `turn` is not a rotation".into()))?),
         None => None,
     };
-    let mut bb: Option<(Vec3, Vec3)> = None;
+    let mut bb: Option<solidcraft_geom::Aabb3> = None;
     for n in bodies {
         let b = st.bodies.iter().find(|b| &b.name == n).ok_or_else(|| DocError::Unknown(format!("body `{n}`")))?;
         let x = match &square {
@@ -42209,14 +42219,11 @@ pub fn bodies_centre(st: &ModelState, bodies: &[crate::BodyName], turn: Option<&
             None => b.body.exact_bounds()?,
         };
         bb = Some(match bb {
-            None => (x.min, x.max),
-            Some((lo, hi)) => (lo.min(x.min), hi.max(x.max)),
+            None => x,
+            Some(all) => all.union(&x),
         });
     }
-    bb.map(|(lo, hi)| (lo + hi) * 0.5)
-        .map(|c| turn.map_or(c, |t| crate::apply_point(t, c)))
-        .filter(|c| c.is_finite())
-        .ok_or_else(|| DocError::Invalid("the bodies have no centre to scale or turn about".into()))
+    bb.ok_or_else(|| DocError::Invalid("the bodies have no centre to scale or turn about".into()))
 }
 
 /// What Convert Mesh says when parts of its mesh may still run through each other in the body.

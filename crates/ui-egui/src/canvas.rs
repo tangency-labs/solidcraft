@@ -708,7 +708,7 @@ pub(crate) fn owns_pointer(app: &SolveApp, proj: &Proj, p: Pos2) -> bool {
         || crate::place_gizmo::contains_pointer(app, p)
         || crate::place_gizmo::frame_anchor::contains_pointer(app, p)
         || app.dialog.as_ref().is_some_and(|d| matches!(&d.kind, Kind::Measure { labels, .. } if labels.contains(p)))
-        || app.dialog.as_ref().is_some_and(|d| crate::loft_handles::owns_pointer(d, p))
+        || app.dialog.as_ref().is_some_and(|d| crate::loft_handles::owns_pointer(d, p) || crate::scale_handles::owns_pointer(d, p))
         || app.dialog.as_ref().and_then(|d| d.path_plane_grip).is_some_and(|grip| grip.contains(p))
         || app.dialog.as_ref().is_some_and(|d| matches!(&d.kind, Kind::Weld(state) if state.extent_grips.iter().any(|grip| grip.contains(p))))
         || weld_section_at(app, proj, p)
@@ -967,6 +967,10 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
     // Loft and Surface Loft: the connectors' dots and the end arrows (#16528).
     if crate::loft_handles::applies(&d) {
         crate::loft_handles::show(app, ui, painter, proj, &mut d);
+    }
+    // Scale: the box around the bodies and the grips that pull its factors (#41269).
+    if crate::scale_handles::applies(&d) {
+        crate::scale_handles::show(app, ui, painter, proj, &mut d);
     }
     if matches!(d.kind, Kind::Section { .. }) {
         section_references(app, &d, painter, proj);
@@ -1461,6 +1465,7 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
     }
     // A box is placed after all arrows are drawn, so it clears the other direction too.
     let mut handles = crate::place_gizmo::value_box_obstacles(app, d);
+    handles.extend_from_slice(crate::scale_handles::obstacles(d));
     handles.extend(crate::dialogs::section_triad(app, d).and_then(|t| crate::gizmo::handles_region(proj, &t)));
     let mut secondary_boxes = Vec::new();
     // Two sides: the second distance gets its own arrow, the other way from the first side.
@@ -2944,7 +2949,7 @@ fn past_arrow(from: Pos2, ts: Pos2, size: egui::Vec2) -> egui::Rect {
 
 /// Take a press that lands on a newly registered handle before egui has its rectangle.
 /// A finger or a pen without hover first supplies its position with the press itself.
-fn take_press(ui: &egui::Ui, r: egui::Response, hit: bool) -> egui::Response {
+pub(crate) fn take_press(ui: &egui::Ui, r: egui::Response, hit: bool) -> egui::Response {
     let fresh = ui.input(|i| i.pointer.primary_pressed() && i.pointer.primary_down());
     let origin_visible =
         ui.input(|i| i.pointer.press_origin()).is_some_and(|p| ui.clip_rect().contains(p) && ui.ctx().layer_id_at(p) == Some(ui.layer_id()));

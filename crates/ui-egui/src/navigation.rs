@@ -5879,7 +5879,7 @@ mod tests {
     /// primary button.
     #[test]
     fn view_handles_drag_only_by_the_primary_button() {
-        const HANDLE_FILES: [&str; 18] = [
+        const HANDLE_FILES: [&str; 19] = [
             "body_gizmo.rs",
             "brush_3d.rs",
             "canvas.rs",
@@ -5894,6 +5894,7 @@ mod tests {
             "place_gizmo.rs",
             "place_gizmo/frame_anchor.rs",
             "plane_resize.rs",
+            "scale_handles.rs",
             "sketch3d.rs",
             "sketch_text_handles.rs",
             "sketch_transform_ui.rs",

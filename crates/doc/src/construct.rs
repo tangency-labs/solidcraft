@@ -1349,6 +1349,12 @@ pub fn model_axis_in(doc: Option<&Document>, st: &ModelState, g: &GeoRef, compon
     }
 }
 
+/// The point a Scale in `component` that keeps the reference `at` grows its bodies about, in the
+/// model state `st` before it: what its window shows the fixed point by.
+pub fn scale_base(doc: &Document, st: &ModelState, component: u64, at: &GeoRef) -> Result<Vec3> {
+    scale_point(&Ctx { doc, vals: &doc.param_values().0, st, depth: 0, component }, at)
+}
+
 /// The line a measurement is taken about, now: [`model_axis_in`] at the top of the design, except
 /// that a plain edge or face pick is the edge or face the point lies on (within
 /// [`crate::name_lookup::pick_reach`], on its exact curve or trimmed surface). A feature takes the

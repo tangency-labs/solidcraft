@@ -79,7 +79,7 @@ pub const MODIFIERS: &[ToolModifiers] = &[
     ToolModifiers { tool: "construct.plane.along_path", scopes: SELECT_MANIP, bindings: &[], audit: Audit::VerifiedNoOp },
     ToolModifiers { tool: "construct.plane.at_angle", scopes: SELECT_ONLY, bindings: &[], audit: Audit::VerifiedNoOp },
     ToolModifiers { tool: "solid.split_body", scopes: SELECT_ONLY, bindings: &[], audit: Audit::VerifiedNoOp },
-    ToolModifiers { tool: "solid.scale", scopes: SELECT_ONLY, bindings: &[], audit: Audit::VerifiedNoOp },
+    ToolModifiers { tool: "solid.scale", scopes: SELECT_MANIP, bindings: &[], audit: Audit::VerifiedNoOp },
     ToolModifiers { tool: "solid.offset_face", scopes: SELECT_MANIP, bindings: &[], audit: Audit::VerifiedNoOp },
     ToolModifiers { tool: "solid.transform_face", scopes: SELECT_MANIP, bindings: &[], audit: Audit::VerifiedNoOp },
     ToolModifiers { tool: "solid.thread", scopes: SELECT_ONLY, bindings: &[], audit: Audit::VerifiedNoOp },
@@ -1205,6 +1205,8 @@ pub struct Dialog {
     /// Loft and Surface Loft: the shape handles the engine last gave and the one being dragged
     /// (#16528). UI state only, never saved or sent with a command.
     pub(crate) loft_shape: crate::loft_handles::LoftShape,
+    /// Scale: the box's grips and the one being pulled (#41269).
+    pub(crate) scale_grips: crate::scale_handles::ScaleGrips,
     /// Plane Along Path: the handle's grip as this frame draws it, so a press there drags the
     /// handle rather than navigating or picking, and where its position box last stood
     /// (#26900). UI state only, never saved or sent.
@@ -1356,6 +1358,9 @@ fn adopt_dialog(app: &mut SolveApp, mut prepared: solidcraft_engine::ComputedCom
     } else if d.align_matches.is_some() {
         // Each selected occurrence gets its own placement in the same Align transaction.
         prepared.coalesce_undo("Align");
+    } else if matches!(d.kind, Kind::Scale { .. }) && d.extra.contains_key(crate::scale_handles::PARAMETERS) {
+        // The factor's parameter is set with the Scale.
+        prepared.coalesce_undo("Scale");
     } else if d.editing.is_none() && matches!(d.kind, Kind::Surface(crate::dialogs_surface::Surf::SplitFace { .. })) {
         prepared.coalesce_undo("Split Face");
     } else if matches!(d.kind, Kind::SketchModify(crate::sketch_modify_ui::Mod::Move { .. }))
@@ -1702,6 +1707,7 @@ impl Dialog {
             legacy_closed_sheet: false,
             drag_undo: Default::default(),
             loft_shape: Default::default(),
+            scale_grips: Default::default(),
             path_plane_grip: None,
             path_plane_box: None,
             opened: next_opened(),
@@ -3797,6 +3803,10 @@ impl Dialog {
     /// single picks and ordinary multi selections are left for the next Esc, as everywhere else.
     /// True when it emptied something, which is how the two callers above let the press stop here.
     pub(crate) fn cancel_pending_places(&mut self) -> bool {
+        // A Scale grip being pulled: the factor from before the pull (#41269).
+        if crate::scale_handles::cancel_drag(self) {
+            return true;
+        }
         // the Weld panel's picked length or Instances to skip: back to the whole row (6d)
         if let Kind::Weld(state) = &mut self.kind
             && (state.panel.section_picked.is_some() || state.panel.skipping)
@@ -9481,8 +9491,16 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                         apply_again = false;
                     }
                     crate::ui_kit::Action::Cancel => {
-                        if (!app.esc_handled && escape_routed_here) || !ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        if !ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
                             cancel = true;
+                        } else if !app.esc_handled && escape_routed_here {
+                            // Also with the keyboard in the value box: a pull or the places picked
+                            // so far go first, as below.
+                            if app.applying.is_none() && d.cancel_pending_places() {
+                                app.esc_handled = true;
+                            } else {
+                                cancel = true;
+                            }
                         }
                     }
                     crate::ui_kit::Action::Apply => {
@@ -12262,8 +12280,10 @@ fn commands_for_apply(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(
         if let Some(name) = rename {
             cmds.push(("timeline.rename".into(), json!({"feature": id, "name": name})));
         }
+        crate::scale_handles::add_parameters(d, &mut cmds);
         return Ok(cmds);
     }
+    crate::scale_handles::add_parameters(d, &mut cmds);
     Ok(cmds)
 }
 
@@ -14443,7 +14463,8 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             if k == "size_by" || k == "coil_height" || k == "height_measure" {
                 continue;
             }
-            if k == crate::dialogs_move::FROM_MOVE {
+            // Parameters a Scale's grips changed go as their own command (`scale_handles`).
+            if k == crate::dialogs_move::FROM_MOVE || k == crate::scale_handles::PARAMETERS {
                 continue;
             }
             // Edit state of a Revolve's face To Object, sent as `to` above.
