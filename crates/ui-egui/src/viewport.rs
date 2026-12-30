@@ -1842,6 +1842,7 @@ fn sketch_scene_keys(app: &SolveApp, proj: &Proj, model_key: u64) -> (u64, Optio
         app.session.doc.units.hash(&mut h);
     }
     app.preferences.grid_subdivisions.hash(&mut h);
+    app.preferences.grid_covers_below.hash(&mut h);
     app.preferences.sketch_halo.hash(&mut h);
     app.preferences.dimension_rim.hash(&mut h);
     // Sketches of other components fade while one is active, when the preference says so.
@@ -1861,12 +1862,15 @@ fn sketch_scene_keys(app: &SolveApp, proj: &Proj, model_key: u64) -> (u64, Optio
     let has_failed = app.session.model.results.iter().any(|r| r.lost_projections.is_some() && !r.skipped && !r.stale);
     let lost_guide = crate::sketch_attachment_ui::lost_guide(app).is_some();
     let view_dependent_sketches = sketch_plane.is_some() || !st.sketches.is_empty() || has_failed || lost_guide;
+    // A ground grid that covers what lies below it has its lines a little behind the ground as this
+    // view sees it (#36848): from another direction they would stand beside their places.
+    let covering_grid = app.preferences.grid_covers_below && app.ui.show_grid && !hide_grid;
     let mut held = None;
     if view_dependent_sketches {
         true.hash(&mut h);
-        // An open sketch, the plane Create Sketch would take and a failure's feedback are
-        // worked on while the view moves: they follow it exactly.
-        if sketch_plane.is_none() && !has_failed && !lost_guide {
+        // An open sketch, the plane Create Sketch would take, a failure's feedback and a covering
+        // ground grid are worked on, or drawn for this view alone: they follow it exactly.
+        if sketch_plane.is_none() && !has_failed && !lost_guide && !covering_grid {
             let mut coarse = h.clone();
             coarse_view_key(proj, app.viewport.pixels_per_point()).hash(&mut coarse);
             // A held scene is drawn again where the dashes change length, or a selected curve's
@@ -1878,6 +1882,9 @@ fn sketch_scene_keys(app: &SolveApp, proj: &Proj, model_key: u64) -> (u64, Optio
     } else if app.ui.show_grid && !hide_grid {
         false.hash(&mut h);
         ground_grid_key(app, proj).hash(&mut h);
+        if covering_grid {
+            crate::sketch_display::projection_key(proj, app.viewport.pixels_per_point()).hash(&mut h);
+        }
     }
     (h.finish(), held)
 }
@@ -5938,6 +5945,15 @@ pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
         // now drawn in pieces, each as faint as the fade makes it there, and the grid is gone
         // before its own edge, which is therefore never seen.
         let fade = GridFade::new(app.cam.half_height(), slant, ext, far_reach);
+        // The ground's grid, not one on an upright plane, may cover what lies below it (#36848).
+        // Its lines are sunk by two pixels of the view, so a face lying on the ground hides them:
+        // faces are drawn about a pixel further away than they are (`FACE_BIAS`).
+        let ground = app.cam.from_frame(Vec3::Z);
+        let covers = app.preferences.grid_covers_below && sketch_plane.is_none() && (u, v) == (Vec3::X, Vec3::Y);
+        let sunk = |p: [f32; 3]| {
+            let p = Vec3::new(f64::from(p[0]), f64::from(p[1]), f64::from(p[2]));
+            app.cam.sunk_behind_plane(p, ground, 4.0 / viewport_px).to_f32()
+        };
         let (grid, grid_major) = (c4(tk.grid), c4(tk.grid_major));
         // Near a switch of the spacing the outgoing and incoming levels cross-fade (#9570), each
         // line on its own place on the plane: the grid's centre on each axis, from the plane's
@@ -5971,7 +5987,12 @@ pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
                 let base = c + across * t;
                 fade.for_each_piece(t, |s0, s1, alpha| {
                     let col = grid_color(&mut sc, col, line.major, alpha * line.weight);
-                    sc.under_line(w3(base + along * s0), w3(base + along * s1), col, wd);
+                    let (a, b) = (w3(base + along * s0), w3(base + along * s1));
+                    if covers {
+                        sc.guide_line(sunk(a), sunk(b), col, wd);
+                    } else {
+                        sc.under_line(a, b, col, wd);
+                    }
                 });
             }
         }
@@ -32268,6 +32289,42 @@ mod grid_plane_tests {
         assert!(grid(&app).is_empty(), "no preview grid with the Grid switch off");
     }
 
+    /// #36848: the ground's grid covers what lies below it only when asked to: its lines are then
+    /// drawn over the faces behind them, a little below the ground as the view sees it. The grid on
+    /// an upright plane, and a sketch's, stay under the model.
+    #[test]
+    fn the_ground_grid_covers_what_lies_below_it_only_when_asked() {
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        app.ui.show_grid = true;
+        app.cam.pitch = 40.0_f64.to_radians();
+        let scene = |app: &SolveApp| build_sketch_scene(app, &projection(app, rect));
+        let key = |app: &SolveApp| sketch_scene_key(app, &projection(app, rect));
+        let (before, plain) = (key(&app), scene(&app));
+        assert!(!plain.under.is_empty() && plain.guide_lines.is_empty(), "under everything unless asked");
+        app.preferences.grid_covers_below = true;
+        assert_ne!(key(&app), before, "the kept grid is drawn again");
+        for pitch in [40.0_f64, -40.0] {
+            app.cam.pitch = pitch.to_radians();
+            let covering = scene(&app);
+            assert!(covering.under.is_empty() && !covering.guide_lines.is_empty());
+            let heights = covering.guide_lines.as_chunks::<32>().0.iter().flat_map(|l| [&l[8..12], &l[20..24]]);
+            for z in heights.map(|b| f32::from_le_bytes(b.try_into().unwrap())) {
+                let behind = f64::from(z) * -pitch.signum();
+                assert!(behind > 0.0 && behind < app.cam.half_height() * 0.1, "pitch {pitch}: {behind} mm behind the ground");
+            }
+        }
+        app.cam.pitch = 40.0_f64.to_radians();
+        assert_eq!(scene(&app).guide_lines.len(), plain.under.len(), "the same lines");
+        app.preferences.grid_follows_view = true;
+        app.cam.pitch = 0.0;
+        assert!(scene(&app).guide_lines.is_empty() && !scene(&app).under.is_empty(), "an upright plane's grid");
+        app.preferences.grid_follows_view = false;
+        app.cam.pitch = 40.0_f64.to_radians();
+        app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        assert!(scene(&app).guide_lines.is_empty() && !scene(&app).under.is_empty(), "a sketch's grid");
+    }
+
     /// #10804: a plane selected in the view, before Create Sketch, is the plane it would use, so
     /// the grid lies on it until it is deselected.
     #[test]
@@ -33315,6 +33372,22 @@ mod grid_plane_tests {
         app.viewport.sketch_hold.build_ms = 100.0;
         app.cam.yaw += 0.1;
         assert_eq!(frame(&mut app, 0.58), 7, "the open sketch and its grid follow the camera exactly");
+    }
+
+    /// #36848: a ground grid that covers what lies below it is drawn for one view alone, so a slow
+    /// sketch scene that holds it is not kept while the camera moves.
+    #[test]
+    fn a_covering_ground_grid_follows_the_camera_beside_finished_sketches() {
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        app.run("sketch.rectangle.two_point", json!({"p0": [-10, -10], "p1": [10, 10]})).unwrap();
+        app.run("sketch.finish", json!({})).unwrap();
+        for (shown, covers, kept) in [(true, true, false), (true, false, true), (false, true, true)] {
+            app.ui.show_grid = shown;
+            app.preferences.grid_covers_below = covers;
+            assert_eq!(sketch_scene_keys(&app, &projection(&app, rect), 0).1.is_some(), kept, "shown {shown}, covers {covers}");
+        }
     }
 
     /// The capacity hint only reserves room: the scene's bytes are those of one built without it.

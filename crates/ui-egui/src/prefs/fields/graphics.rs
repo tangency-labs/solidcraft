@@ -35,6 +35,9 @@ macro_rules! graphics_preferences {
             graphics_adapter: String = String::new(), PAGE_GRAPHICS;
             /// Graphics API for the next start; Automatic preserves the platform startup order.
             graphics_backend: String = "auto".into(), PAGE_GRAPHICS;
+            /// The ground grid's lines are drawn over what lies below the ground (#36848). Off: they
+            /// are drawn first, under every body, as before.
+            grid_covers_below: bool = false, PAGE_GRAPHICS => check_id("prefs.grid_covers_below");
             /// Restore the shadow plane at the lowest visible body, including above the origin (#9838).
             ground_shadow_follows_model: bool = false, PAGE_GRAPHICS => check_id("prefs.ground_shadow_follows_model");
             ground_shadow_style: GroundShadowStyle = GroundShadowStyle::Ellipse, PAGE_GRAPHICS;

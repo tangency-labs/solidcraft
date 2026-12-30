@@ -1055,7 +1055,9 @@ pub struct GpuScene {
     /// hides the model).
     pub under: Vec<u8>,
     /// Origin and construction planes (translucent, like `trans`) and their axes (lines, like
-    /// `lines`): reference geometry, never cut away by a section (#1229).
+    /// `lines`): reference geometry, never cut away by a section (#1229). In the sketch scene,
+    /// the lines of a ground grid that covers what lies below it, drawn over the opaque faces
+    /// behind them (#36848).
     pub guide_trans: Vec<u8>,
     pub guide_lines: Vec<u8>,
     /// Opaque bodies drawn from their plans on the GPU, like `tris`.
@@ -6561,6 +6563,10 @@ impl Renderer {
         // body is.
         tris(pass, &res.tri_hl_hover_built, &h.hover_faces);
         tinted_instanced(pass, &res.tri_hl_hover_instanced, &res.tri_hl_hover_instanced_flat, &h.hover_face_instanced);
+        // A ground grid that covers what lies below it: over the faces behind its lines, before
+        // the edges and the see-through bodies, which are blended over it as over the other grid.
+        pass.set_bind_group(0, scene_bind(sk, &res.bind), &[]);
+        lines(pass, &res.guide_line, &sk.guide_lines);
         // Hidden edges before the visible ones, so a visible edge is drawn over them. An edge
         // within a pixel of a nearer face's outline (a face seen edge on beside it) is hidden
         // under part of its own width; drawn after, its light hidden copy covered the visible
@@ -9023,6 +9029,91 @@ mod glass_tests {
         assert_eq!(pixel(None), pixel(preview(false)), "the body alone looks the same");
     }
 
+    /// #36848: a sketch scene's grid that covers what lies below it is drawn over an opaque face
+    /// behind it and hidden by one in front, and a see-through face in front is blended over it.
+    /// The grid drawn under everything shows over neither. Skipped without a GPU.
+    #[test]
+    fn a_grid_that_covers_what_lies_below_it_is_hidden_only_by_what_is_in_front() {
+        // The eye looks down from +z on a face at z 0, opaque or see-through.
+        let model = |glass: bool| {
+            let mut sc = GpuScene::default();
+            let c = sc.color(if glass { [128, 128, 128, 100] } else { [128, 128, 128, 255] });
+            for (a, b) in [([9.0, -9.0], [9.0, 9.0]), ([9.0, 9.0], [-9.0, 9.0])] {
+                for p in [[-9.0, -9.0], a, b].map(|[x, y]| [x, y, 0.0]) {
+                    if glass { sc.glass_tri(p, [0.0, 0.0, 1.0], c) } else { sc.tri(p, [0.0, 0.0, 1.0], c) }
+                }
+            }
+            sc
+        };
+        // A wide red line across the middle.
+        let grid = |z: f32, covers: bool| {
+            let mut sc = GpuScene::default();
+            let red = sc.color([255, 0, 0, 255]);
+            let (a, b) = ([-9.0, 0.0, z], [9.0, 0.0, z]);
+            if covers {
+                sc.guide_line(a, b, red, 12.0)
+            } else {
+                sc.under_line(a, b, red, 12.0)
+            }
+            sc
+        };
+        for oit in [true, false] {
+            let pixel = |glass: bool, grid: GpuScene| {
+                middle_pixel_with_layers(wgpu::TextureFormat::Rgba8Unorm, None, model(glass), grid, [None, None], oit, 1, [0.0; 4])
+            };
+            let Some(face) = pixel(false, GpuScene::default()) else {
+                eprintln!("skipping: no GPU adapter");
+                return;
+            };
+            assert_eq!(pixel(false, grid(5.0, true)), Some([255, 0, 0, 255]), "oit {oit}: over a face behind it");
+            assert_eq!(pixel(false, grid(-5.0, true)), Some(face), "oit {oit}: under a face in front of it");
+            assert_eq!(pixel(false, grid(5.0, false)), Some(face), "oit {oit}: the other grid is under every face");
+            assert_eq!(pixel(true, grid(-5.0, true)), pixel(true, grid(-5.0, false)), "oit {oit}: a see-through face is blended over both alike");
+        }
+    }
+
+    /// #36848: a face lying on the ground hides the grid that covers what lies below it, also seen
+    /// at a tenth of a degree, where the renderer draws the face far behind its place. Without the
+    /// face the grid is there. Skipped without a GPU.
+    #[test]
+    fn a_face_on_the_ground_hides_the_covering_grid_at_very_flat_angles() {
+        use cad_values::Vec3;
+        use solidcraft_viewport::Camera;
+        const SIZE: u32 = 1024;
+        // The picture is 20 units high and looks along -z, so the ground is tilted instead.
+        let cam = Camera { pitch: 90_f64.to_radians(), distance: 25.0, fov: 0.0, ..Default::default() };
+        assert!((cam.half_height() - 10.0).abs() < 1e-9 && (cam.back().z - 1.0).abs() < 1e-9);
+        for angle in [8.0_f64, 1.0, 0.1] {
+            let (rise, run) = angle.to_radians().sin_cos();
+            let ground = Vec3::new(0.0, -run, rise);
+            let up = |s: f64| Vec3::new(0.0, rise, run) * s;
+            let pixel = |face: bool| {
+                let mut model = GpuScene::default();
+                let grey = model.color([128, 128, 128, 255]);
+                let corner = |x: f64, s: f64| (Vec3::new(x, 0.0, 0.0) + up(s)).to_f32();
+                if face {
+                    for (a, b) in [((9.0, -9.0), (9.0, 9.0)), ((9.0, 9.0), (-9.0, 9.0))] {
+                        for (x, s) in [(-9.0, -9.0), a, b] {
+                            model.tri(corner(x, s), ground.to_f32(), grey);
+                        }
+                    }
+                }
+                let mut grid = GpuScene::default();
+                let red = grid.color([255, 0, 0, 255]);
+                let [a, b] = [-9.0, 9.0].map(|x| cam.sunk_behind_plane(Vec3::new(x, 0.0, 0.0), ground, 4.0 / f64::from(SIZE)).to_f32());
+                grid.guide_line(a, b, red, 1.5);
+                middle_pixel_of(SIZE, wgpu::TextureFormat::Rgba8Unorm, None, model, grid, [None, None], true, 1, [0.0; 4])
+            };
+            let Some(bare) = pixel(false) else {
+                eprintln!("skipping: no GPU adapter");
+                return;
+            };
+            assert!(bare[0] == 255 && bare[1] < 200, "{angle}: the grid is drawn, {bare:?}");
+            let covered = pixel(true).unwrap();
+            assert!(covered[0] == covered[1] && covered[1] == covered[2], "{angle}: the face hides it, {covered:?}");
+        }
+    }
+
     /// A picked profile drawn through the bodies covering it (x-ray) shows over a body in front
     /// of it, but not over the preview of the feature grown from it: there the preview's own
     /// face is drawn, as it is with nothing picked. Skipped without a GPU.
@@ -9725,12 +9816,27 @@ mod glass_tests {
         depth_override: Option<wgpu::TextureFormat>,
         scene: GpuScene,
         sketch: GpuScene,
+        layers: [Option<GpuScene>; 2],
+        oit: bool,
+        samples: u32,
+        clip: [f32; 4],
+    ) -> Option<[u8; 4]> {
+        middle_pixel_of(64, format, depth_override, scene, sketch, layers, oit, samples, clip)
+    }
+
+    /// [`middle_pixel_with_layers`] of a picture `size` pixels wide and high.
+    #[allow(clippy::too_many_arguments)]
+    fn middle_pixel_of(
+        size: u32,
+        format: wgpu::TextureFormat,
+        depth_override: Option<wgpu::TextureFormat>,
+        scene: GpuScene,
+        sketch: GpuScene,
         [highlight, preview]: [Option<GpuScene>; 2],
         oit: bool,
         samples: u32,
         clip: [f32; 4],
     ) -> Option<[u8; 4]> {
-        const SIZE: u32 = 64;
         let (_, device, queue) = crate::open_headless(crate::test_env::policy()).ok()?;
         let depth = depth_override.unwrap_or_else(|| crate::depth_format(&device, true));
         let mut r = Renderer::new(&device, GpuTarget { format, depth: Some(depth), samples, tess: false, oit: false, edges: false }, None);
@@ -9756,7 +9862,7 @@ mod glass_tests {
             view_proj: [[0.1, 0.0, 0.0, 0.0], [0.0, 0.1, 0.0, 0.0], [0.0, 0.0, -0.01, 0.0], [0.0, 0.0, 0.5, 1.0]],
             turned_depth: None,
             back: [0.0, 0.0, 1.0],
-            size_px: [SIZE as f32; 2],
+            size_px: [size as f32; 2],
             clip: {
                 let mut planes = [[0.0; 4]; super::MAX_SECTION_PLANES];
                 planes[0] = clip;
@@ -9789,7 +9895,7 @@ mod glass_tests {
         let texture = |format, usage, sample_count| {
             device.create_texture(&wgpu::TextureDescriptor {
                 label: None,
-                size: wgpu::Extent3d { width: SIZE, height: SIZE, depth_or_array_layers: 1 },
+                size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
                 mip_level_count: 1,
                 sample_count,
                 dimension: wgpu::TextureDimension::D2,
@@ -9832,11 +9938,11 @@ mod glass_tests {
                     multiview_mask: None,
                 })
                 .forget_lifetime();
-            r.paint(&frame, &mut pass, [0.0, 0.0, SIZE as f32, SIZE as f32]);
+            r.paint(&frame, &mut pass, [0.0, 0.0, size as f32, size as f32]);
         }
         let read = device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
-            size: u64::from(SIZE * SIZE * 4),
+            size: u64::from(size * size * 4),
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -9844,15 +9950,15 @@ mod glass_tests {
             color.as_image_copy(),
             wgpu::TexelCopyBufferInfo {
                 buffer: &read,
-                layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(SIZE * 4), rows_per_image: Some(SIZE) },
+                layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(size * 4), rows_per_image: Some(size) },
             },
-            wgpu::Extent3d { width: SIZE, height: SIZE, depth_or_array_layers: 1 },
+            wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
         );
         queue.submit([encoder.finish()]);
         read.slice(..).map_async(wgpu::MapMode::Read, |_| {});
         device.poll(wgpu::PollType::wait_indefinitely()).ok()?;
         let bytes = read.slice(..).get_mapped_range().ok()?.to_vec();
-        let at = ((SIZE / 2 * SIZE + SIZE / 2) * 4) as usize;
+        let at = ((size / 2 * size + size / 2) * 4) as usize;
         bytes.get(at..at + 4).and_then(|p| p.try_into().ok())
     }
 
