@@ -59,7 +59,7 @@ use super::p3::{
     BandFit, BrepCreationAccess, CornerAdjustmentAccess, CornerEdgeAccess, CornerVertexAccess,
     CornerView, ErrorInfo, FaceConstructionAccess, FaceShrinkAccess, FaceStitchAccess,
     FilletExecutive, OpenEnd, RailClassificationAccess, RailTrimAccess, SolverGeometryAccess,
-    StitchAttempt, VertexEntry,
+    StitchAttempt, UprightOpenings, VertexEntry,
 };
 use crate::blend::fillet_corner::p1::{EndRibDrop, LawIntervalSolvers};
 use crate::blend::fillet_corner::p3::{
@@ -125,7 +125,7 @@ mod tangent_rollover;
 mod touching_rails;
 mod trace_reach;
 mod trim_at_creases;
-pub(in crate::blend) use trim_at_creases::straight_seam;
+pub(in crate::blend) use trim_at_creases::{planar_openings, straight_seam};
 mod two_offsets;
 pub(in crate::blend) use two_offsets::edge_section;
 
@@ -4628,6 +4628,23 @@ impl<'target> FilletSession<'target> {
     #[must_use]
     pub fn passed_end_rim(&self) -> bool {
         self.executive.passed_end_rim
+    }
+
+    /// Not the fork's (solidcraft#42115): how the walls round an opening, where all of them stand
+    /// square on the face, cut a round that runs over it. [`UprightOpenings::WallByWall`] by default.
+    /// A caller asks for [`UprightOpenings::Whole`] only to build again a blend that failed after
+    /// [`Self::passed_an_opening`], so every blend that builds without it keeps its faces. Set it
+    /// before [`Self::do_filleting`].
+    pub fn set_upright_openings(&mut self, cut: UprightOpenings) {
+        self.executive.upright_openings = cut;
+    }
+
+    /// Whether a rail of this session's blends ran over an opening whose walls all stand square on
+    /// its face, whatever the session's outcome. Never with [`UprightOpenings::WallByWall`], which
+    /// doesn't look.
+    #[must_use]
+    pub fn passed_an_opening(&self) -> bool {
+        self.executive.passed_an_opening
     }
 
     /// Not upstream (#16948): whether a concave round whose rail leaves its face partway across

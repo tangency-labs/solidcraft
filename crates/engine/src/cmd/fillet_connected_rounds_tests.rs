@@ -3450,3 +3450,513 @@ fn a_round_wider_than_a_notchs_chamfer_on_a_spline_side_builds() {
         assert!((v - 13_968.616_885).abs() < 1e-4, "{v}");
     });
 }
+
+/// How far the difference of a body's volumes before and after may be off: each is integrated to
+/// `solidcraft_smlib::MEASURE_ACCURACY`, 1e-8 of itself, and `volume` is the larger.
+fn two_measures(volume: f64) -> f64 {
+    2.0e-8 * volume
+}
+
+/// A wall and a boss on it, both drafted by `degrees` from the parting plane x = 0, so that the
+/// wall's front, y = 4 - t|x|, and the boss's top, z = 12 - t|x|, are folded there. The boss ends at
+/// x = 10 and at x = -`short`.
+fn drafted_wall_with_boss(degrees: f64, short: f64) -> Session {
+    let mut s = Session::default();
+    let taper = format!("-{degrees} deg");
+    let wall = json!([[0, 0], [4, 0], [4, 20], [0, 20]]);
+    let boss = json!([[2, 4], [10, 4], [10, 12], [2, 12]]);
+    for (points, distance, direction, operation) in [
+        (&wall, 20.0, "positive", "new_body"),
+        (&wall, 20.0, "negative", "join"),
+        (&boss, 10.0, "positive", "join"),
+        (&boss, short, "negative", "join"),
+    ] {
+        run(&mut s, "sketch.create", json!({"plane": "YZ"}));
+        run(&mut s, "sketch.line", json!({"points": points, "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        let mut extrude = json!({"distance": distance, "direction": direction, "operation": operation, "taper": taper});
+        if operation == "new_body" {
+            extrude["body_name"] = json!("Block");
+        } else {
+            extrude["targets"] = json!(["Block"]);
+        }
+        run(&mut s, "solid.extrude", extrude);
+    }
+    s
+}
+
+/// #43883: the round between a drafted wall and the top of a drafted boss crosses the fold at the
+/// parting plane, or ends there square to its edge. Either way no foot is missing, and it
+/// builds as in 0.76.0.
+///
+/// By hand, with t = tan(draft): the two planes' normals are (t, 1, 0) and (t, 0, 1) over
+/// sqrt(1 + t^2), so their angle is 2f = acos(t^2 / (1 + t^2)). The round's section is
+/// A = r^2 (tan f - f), and its edge runs sqrt(1 + 2 t^2) for each unit of x. Between the parallel
+/// planes x = 0 and x = 10 one half takes 10 A sqrt(1 + 2 t^2), and the other half is its mirror
+/// image. A half that ends square to its edge is shorter by the x of the section's centroid. That
+/// lies `rho` from the edge on the angle's bisector: the kite of the edge, the two contacts, and the
+/// centre, less the sector. For a radius of 1 mm that is 4.291602 mm^3 over both sides of a draft of
+/// 0.5 degrees, 4.285088 over both sides of one of 2 degrees, and 2.139212 on one side of it.
+#[test]
+fn a_round_across_a_draft_s_fold_or_up_to_it_builds() {
+    for (degrees, r) in [(0.5, 1.0), (1.0, 1.0), (2.0, 1.0), (2.0, 0.5), (3.0, 1.0)] {
+        let slope = f64::to_radians(degrees);
+        let t = slope.det_sin() / slope.det_cos();
+        let dot = t * t / (1.0 + t * t);
+        let f = 0.5 * dot.det_acos();
+        let (sin, cos) = (f.det_sin(), f.det_cos());
+        let tan = sin / cos;
+        let area = r * r * (tan - f);
+        let run_length = (1.0 + 2.0 * t * t).sqrt();
+        let centre = r / cos;
+        let kite = r * r * tan * (r * tan * sin + centre) / 3.0;
+        let sector = r * r * f * (centre - 2.0 * r * sin / (3.0 * f));
+        let rho = (kite - sector) / area;
+        let lean = 2.0 * t / (1.0 + t * t).sqrt() / (2.0 + 2.0 * dot).sqrt();
+        let half = area * run_length * 10.0;
+        let square = area * run_length * (10.0 - rho * lean);
+        let on = |x: f64| json!([x, 4.0 - t * x.abs(), 12.0 - t * x.abs()]);
+        // a fold this slight is tangent: the pick of one side takes the other with it
+        let one = if degrees < 1.0 { 2.0 * half } else { square };
+        for (edges, want) in [(json!([on(5.0), on(-5.0)]), 2.0 * half), (json!([on(5.0)]), one)] {
+            let mut s = drafted_wall_with_boss(degrees, 10.0);
+            let before = volume(&mut s);
+            run(&mut s, "solid.fillet", json!({"edges": edges, "radius": r}));
+            assert!(s.model.results.iter().all(|x| x.error.is_none()), "{degrees}, {r}: {:?}", s.model.results);
+            let after = volume(&mut s);
+            let added = after - before;
+            assert!((added - want).abs() < two_measures(after), "{degrees} degrees, radius {r}: {added}, by hand {want}");
+        }
+    }
+}
+
+/// #25684: the same round over the end of an outside round whose edge lies beside the fold. 0.76.0
+/// builds it. The part's outer size is untouched by both rounds.
+#[test]
+fn a_round_across_a_draft_s_fold_and_over_an_outside_round_builds() {
+    for r in [0.5, 1.0, 1.2] {
+        let mut s = drafted_wall_with_boss(2.0, 0.5);
+        run(&mut s, "solid.fillet", json!({"radius": 0.5, "edges": [[-0.5, 7, 11.98254], [-0.5, 9.98254, 8]]}));
+        let before = volume(&mut s);
+        run(&mut s, "solid.fillet", json!({"radius": r, "edges": [[5, 3.825396, 11.825396], [-0.5, 3.98254, 7.5]]}));
+        assert!(s.model.results.iter().all(|x| x.error.is_none()), "{r}: {:?}", s.model.results);
+        assert!(volume(&mut s) > before, "{r}");
+        let state = s.model.state();
+        let bounds = state.body("Block").unwrap().body.exact_bounds().unwrap();
+        let got = [bounds.min.x, bounds.min.y, bounds.min.z, bounds.max.x, bounds.max.y, bounds.max.z];
+        for (got, want) in got.into_iter().zip([-20.0, 0.0, 0.0, 20.0, 10.0, 20.0]) {
+            assert!((got - want).abs() < 1e-6, "{r}: {got}, not {want}");
+        }
+    }
+}
+
+type Point = [f64; 3];
+
+/// A point of a plane and its normal: a wall's points into the air, a foot's either way, and an
+/// opening's walls' into the opening.
+type Flat = [Point; 2];
+
+fn dot(a: Point, b: Point) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross(a: Point, b: Point) -> Point {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+/// `a + k b`.
+fn plus(a: Point, k: f64, b: Point) -> Point {
+    [a[0] + k * b[0], a[1] + k * b[1], a[2] + k * b[2]]
+}
+
+fn unit(a: Point) -> Point {
+    a.map(|x| x / dot(a, a).sqrt())
+}
+
+/// The point three planes share, by Cramer's rule.
+fn shared([a, b, c]: [Flat; 3]) -> Point {
+    let (bc, ca, ab) = (cross(b[1], c[1]), cross(c[1], a[1]), cross(a[1], b[1]));
+    let sum = plus(plus(bc.map(|x| x * dot(a[0], a[1])), dot(b[0], b[1]), ca), dot(c[0], c[1]), ab);
+    sum.map(|x| x / dot(a[1], bc))
+}
+
+/// How close [`Corner::round_adds`] comes to its integral. Twice as many steps each way moved the
+/// sum by at most 4.7e-5 (3 mm round, slot at 3 degrees), by 1.5e-5 or less without a slot.
+const SUM: f64 = 1e-4;
+
+/// An inside corner's edge for the volume its round adds, by hand.
+struct Corner {
+    walls: [Flat; 2],
+    /// The two flats the round ends on at one end. It runs on to the further of them.
+    feet: [Flat; 2],
+    /// The flat at its other end.
+    far: Flat,
+    /// The walls of an opening the round runs over, if there is one.
+    opening: Vec<Flat>,
+}
+
+impl Corner {
+    /// The edge's direction and the cosine of half the angle between the walls' normals.
+    fn edge(&self) -> (Point, f64) {
+        let [n, m] = self.walls.map(|w| unit(w[1]));
+        (unit(cross(n, m)), ((1.0 + dot(n, m)) / 2.0).sqrt())
+    }
+
+    /// The radius whose round leaves the second wall where the two feet cross on it: a round of
+    /// radius r touches a wall r tan(f) from the edge, 2 f the angle between the normals.
+    fn crossing(&self) -> f64 {
+        let (e, cos) = self.edge();
+        let from_edge = plus(shared([self.walls[1], self.feet[0], self.feet[1]]), -1.0, shared([self.walls[0], self.walls[1], self.far]));
+        let away = plus(from_edge, -dot(from_edge, e), e);
+        dot(away, away).sqrt() * cos / (1.0 - cos * cos).sqrt()
+    }
+
+    /// What a round of radius `r` adds. Square to the edge its section lies between the two walls
+    /// and the arc: seen from the arc's centre, at the angle `a` from the bisector, from r out to
+    /// r / cos(f - a). Over each point of it the round is as long as from the far flat to the
+    /// further of the two feet, less what of that line lies in the opening. Beside the edge the
+    /// flat that goes further also closes the tetrahedron between the two walls and the two feet.
+    /// The sum is within [`SUM`] of the integral.
+    fn round_adds(&self, r: f64) -> f64 {
+        let (e, cos) = self.edge();
+        let half = cos.det_acos();
+        let [n, m] = self.walls.map(|w| unit(w[1]));
+        let bisector = unit(plus(n, 1.0, m));
+        let centre = plus(shared([self.walls[0], self.walls[1], self.far]), r / cos, bisector);
+        let (turns, steps) = (1_600, 120);
+        let mut sum = 0.0;
+        for wall in [n, m] {
+            let across = unit(plus(bisector.map(|x| x * cos), -1.0, wall));
+            for i in 0..turns {
+                let a = (f64::from(i) + 0.5) * half / f64::from(turns);
+                let ray = plus(across.map(|x| x * a.det_sin()), -a.det_cos(), bisector);
+                let deep = r / (half - a).det_cos() - r;
+                for j in 0..steps {
+                    let s = r + (f64::from(j) + 0.5) * deep / f64::from(steps);
+                    sum += self.length(plus(centre, s, ray), e) * s * deep / f64::from(steps) * half / f64::from(turns);
+                }
+            }
+        }
+        let [w, v] = self.walls;
+        let [f, g] = self.feet;
+        let tip = shared([w, v, f]);
+        let [p, q, s] = [[w, v, g], [w, f, g], [v, f, g]].map(|at| plus(shared(at), -1.0, tip));
+        sum + dot(p, cross(q, s)).abs() / 6.0
+    }
+
+    /// How long the round is on the line through `p` along `e`.
+    fn length(&self, p: Point, e: Point) -> f64 {
+        let to = |flat: Flat| dot(plus(flat[0], -1.0, p), flat[1]) / dot(e, flat[1]);
+        let far = to(self.far);
+        let [f, g] = self.feet.map(to);
+        let foot = if (f - far).abs() > (g - far).abs() { f } else { g };
+        let (low, high) = (far.min(foot), far.max(foot));
+        if self.opening.is_empty() {
+            return high - low;
+        }
+        let (mut from, mut until) = (low, high);
+        for &wall in &self.opening {
+            let (turn, off) = (dot(e, wall[1]), dot(plus(wall[0], -1.0, p), wall[1]));
+            if turn.abs() > 1e-12 {
+                if turn > 0.0 {
+                    from = from.max(off / turn);
+                } else {
+                    until = until.min(off / turn);
+                }
+            } else if off > 0.0 {
+                return high - low;
+            }
+        }
+        high - low - (until - from).max(0.0)
+    }
+}
+
+/// How a part is turned from the way it is described: where its x, y, and z axes point.
+#[derive(Clone, Copy)]
+struct Place {
+    name: &'static str,
+    axes: [Point; 3],
+}
+
+const PLACES: [Place; 5] = [
+    Place { name: "as drawn", axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]] },
+    Place { name: "mirrored", axes: [[0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]] },
+    Place { name: "turned on its side", axes: [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]] },
+    Place { name: "mirrored and on its side", axes: [[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, -1.0, 0.0]] },
+    Place { name: "turned by a 3-4-5 angle", axes: [[0.6, 0.8, 0.0], [-0.8, 0.6, 0.0], [0.0, 0.0, 1.0]] },
+];
+
+impl Place {
+    fn at(&self, p: Point) -> Point {
+        let [x, y, z] = self.axes;
+        plus(plus(x.map(|c| c * p[0]), p[1], y), p[2], z)
+    }
+
+    /// A closed outline on the plane through `plane[0]` with the axes `plane[1]` and `plane[2]`.
+    fn draw(&self, s: &mut Session, plane: [Point; 3], points: &Value) {
+        let [origin, x_dir, y_dir] = plane.map(|p| self.at(p));
+        run(s, "sketch.create", json!({"plane": {"origin": origin, "x_dir": x_dir, "y_dir": y_dir}}));
+        run(s, "sketch.line", json!({"points": points, "closed": true}));
+        run(s, "sketch.finish", json!({}));
+    }
+
+    /// The outline of [`Self::draw`] extruded by `distance` along the plane's normal, against it
+    /// where negative, its sides leaning in by `draft` degrees.
+    fn extrude(&self, s: &mut Session, plane: [Point; 3], points: &Value, distance: f64, operation: &str, draft: f64) {
+        self.draw(s, plane, points);
+        // a mirrored pair of axes has its normal on the other side
+        let mirrored = dot(cross(self.axes[0], self.axes[1]), self.axes[2]) < 0.0;
+        let direction = if (distance > 0.0) == mirrored { "negative" } else { "positive" };
+        let mut params = json!({"distance": distance.abs(), "direction": direction, "operation": operation});
+        if draft != 0.0 {
+            params["taper"] = json!(format!("-{draft} deg"));
+        }
+        if operation == "new_body" {
+            params["body_name"] = json!("Block");
+        } else {
+            params["targets"] = json!(["Block"]);
+        }
+        run(s, "solid.extrude", params);
+    }
+
+    /// The volume that a round of the edge at `pick` adds, with that of the body, or why there is
+    /// none.
+    fn round(&self, s: &mut Session, pick: Point, r: f64) -> std::result::Result<[f64; 2], String> {
+        let before = volume(s);
+        let made = s.execute("solid.fillet", &json!({"body": "Block", "edges": [self.at(pick)], "radius": r}));
+        made.map_err(|e| e.to_string())?;
+        if let Some(e) = s.model.results.iter().find_map(|x| x.error.as_ref()) {
+            return Err(format!("{e:?}"));
+        }
+        let after = volume(s);
+        Ok([after - before, after])
+    }
+}
+
+/// What is wrong with a round made as `made` that should add `want`; nothing is where it does.
+fn unlike_by_hand(row: &str, made: std::result::Result<[f64; 2], String>, want: f64) -> Option<String> {
+    match made {
+        Ok([added, after]) if (added - want).abs() < two_measures(after) + SUM => None,
+        Ok([added, _]) => Some(format!("{row}: {added}, by hand {want}")),
+        Err(e) => Some(format!("{row}: {e}")),
+    }
+}
+
+/// Every place undrafted, and every draft as drawn and in one place that is mirrored and turned.
+fn places_and_drafts() -> Vec<(Place, f64)> {
+    let mut all: Vec<_> = PLACES.iter().map(|&place| (place, 0.0)).collect();
+    for draft in [0.5, 1.0, 2.0, 3.0] {
+        all.extend([(PLACES[0], draft), (PLACES[3], draft)]);
+    }
+    all
+}
+
+/// The tangent of `degrees`.
+fn slope_of(degrees: f64) -> f64 {
+    let a = degrees.to_radians();
+    a.det_sin() / a.det_cos()
+}
+
+/// #42115: a slot across an inside corner's round whose foot stands on two chamfers, 1 and `lower`.
+/// The slot is 3 x 2 at its mouth, 1.5 from the corner, in the wall x = 0 or y = 0, and its sides lean
+/// in by `draft` degrees from there. A 3 mm round adds 20.544303 mm^3 between the unlike chamfers and
+/// 20.332913 between equal ones. A round of 1.5 mm leaves the wall where the slot starts.
+#[test]
+fn a_slot_across_an_inside_corner_s_round_over_two_unlike_chamfers_leaves_the_round_whole() {
+    let mut wrong = Vec::new();
+    for (place, draft) in places_and_drafts() {
+        let t = slope_of(draft);
+        for in_x in [true, false] {
+            for (lower, r) in [(0.8, 1.49), (0.8, 1.5), (0.8, 1.51), (0.8, 3.0), (1.0, 3.0)] {
+                // along the wall, out of it, and up
+                let turned = |[along, out, up]: Point| if in_x { [out, along, up] } else { [along, out, up] };
+                let corner = Corner {
+                    walls: [[[0.0; 3], [0.0, 1.0, 0.0]], [[0.0; 3], [1.0, 0.0, 0.0]]],
+                    feet: [[[0.0, 0.0, 1.0], [0.0, -1.0, 1.0]], [[0.0, 0.0, lower], [-1.0, 0.0, 1.0]]],
+                    far: [[0.0, 0.0, 12.0], [0.0, 0.0, 1.0]],
+                    opening: [
+                        [[1.5, 0.0, 0.0], [1.0, t, 0.0]],
+                        [[4.5, 0.0, 0.0], [-1.0, t, 0.0]],
+                        [[0.0, 0.0, 4.0], [0.0, t, 1.0]],
+                        [[0.0, 0.0, 6.0], [0.0, t, -1.0]],
+                    ]
+                    .map(|wall| wall.map(turned))
+                    .to_vec(),
+                };
+                let want = corner.round_adds(r);
+                if draft == 0.0 && r == 3.0 {
+                    let known = if lower == 1.0 { 20.332_913_471 } else { 20.544_303_243 };
+                    assert!((want - known).abs() < SUM, "{want}, not {known}");
+                }
+                let mut s = Session::default();
+                let ell = json!([[0, 0], [30, 0], [30, -10], [-10, -10], [-10, 30], [0, 30]]);
+                place.extrude(&mut s, [[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], &ell, 12.0, "new_body", 0.0);
+                for (at, d) in [([15.0, 0.0, 0.0], 1.0), ([0.0, 15.0, 0.0], lower)] {
+                    run(&mut s, "solid.chamfer", json!({"edges": [place.at(at)], "distance": d}));
+                }
+                // y x z points out of the wall x = 0, and x x z into the wall y = 0
+                let depth = if in_x { -11.0 } else { 11.0 };
+                let mouth = [[0.0; 3], turned([1.0, 0.0, 0.0]), [0.0, 0.0, 1.0]];
+                place.extrude(&mut s, mouth, &json!([[1.5, 4], [4.5, 4], [4.5, 6], [1.5, 6]]), depth, "cut", draft);
+                let row = format!("{}, {draft} degrees, in x = 0: {in_x}, chamfers 1 and {lower}, radius {r}", place.name);
+                wrong.extend(unlike_by_hand(&row, place.round(&mut s, [0.0, 0.0, 11.0], r), want));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// #43883: two walls, 12 high, in an inside corner, each leaning back by `draft` degrees. The foot of
+/// the first slopes back 3 over its lowest 3, the foot of the second 2 over its lowest 5. The two
+/// feet cross 2 mm from the edge on the second wall (undrafted), and rounds that leave that wall
+/// just before the crossing, at it, and just past it build as in 0.76.0: what one foot has past the
+/// other there is a sliver. By hand: 7.804178 mm^3 at 1.99 and 8.019184 at 2.02.
+#[test]
+fn a_round_that_leaves_the_wall_where_two_sloped_feet_cross_builds() {
+    let mut wrong = Vec::new();
+    for (place, draft) in places_and_drafts() {
+        let t = slope_of(draft);
+        let corner = Corner {
+            walls: [[[0.0, 0.0, 3.0], [0.0, 1.0, t]], [[0.0, 0.0, 5.0], [1.0, 0.0, t]]],
+            feet: [[[0.0, 0.0, 3.0], [0.0, -1.0, 1.0]], [[0.0, 0.0, 5.0], [-2.5, 0.0, 1.0]]],
+            far: [[0.0, 0.0, 12.0], [0.0, 0.0, 1.0]],
+            opening: Vec::new(),
+        };
+        let crossing = corner.crossing();
+        for part in [0.995, 1.0, 1.0005, 1.0025, 1.01] {
+            let r = crossing * part;
+            let want = corner.round_adds(r);
+            if draft == 0.0 && part == 0.995 {
+                assert!((want - 7.804_178).abs() < SUM, "{want}");
+            }
+            let mut s = Session::default();
+            let first = json!([[0.0, 3.0], [-9.0 * t, 12.0], [-25.0, 12.0], [-25.0, 0.0], [-3.0, 0.0]]);
+            let second = json!([[0.0, 5.0], [-7.0 * t, 12.0], [-25.0, 12.0], [-25.0, 0.0], [-2.0, 0.0]]);
+            let up = [0.0, 0.0, 1.0];
+            place.extrude(&mut s, [[-25.0, 0.0, 0.0], [0.0, 1.0, 0.0], up], &first, 55.0, "new_body", 0.0);
+            place.extrude(&mut s, [[0.0, 30.0, 0.0], [1.0, 0.0, 0.0], up], &second, 55.0, "join", 0.0);
+            let row = format!("{}, {draft} degrees, radius {r}, {part} of the crossing", place.name);
+            wrong.extend(unlike_by_hand(&row, place.round(&mut s, [-6.8 * t, -8.8 * t, 11.8], r), want));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// #43929: two walls with sloped feet of different height and slope, and one round on both the upright
+/// edge and the edge between the two feet. 0.76.0 builds it with the upright round's whole foot; a
+/// build that left 3.465 mm^3 of it out said nothing.
+///
+/// What the upright round adds alone is worked out by hand. Of it the part in the open quarter
+/// x > 0, y > 0 is 12.336 mm^3, the rest the tetrahedron between the walls and the feet. None of that
+/// part may be missing where both edges are rounded.
+#[test]
+fn a_round_on_an_upright_edge_and_on_the_edge_between_its_two_feet_has_the_whole_foot() {
+    let (first, second) = ([2.439_716_9, 3.488_995_7], [4.187_124_8, 1.920_744_4]);
+    let r = 2.503_850_2;
+    let foot = |[up, along]: [f64; 2]| -up / along;
+    let corner = Corner {
+        walls: [[[0.0; 3], [0.0, 1.0, 0.0]], [[0.0; 3], [1.0, 0.0, 0.0]]],
+        feet: [[[0.0, 0.0, first[0]], [0.0, foot(first), 1.0]], [[0.0, 0.0, second[0]], [foot(second), 0.0, 1.0]]],
+        far: [[0.0, 0.0, 12.0], [0.0, 0.0, 1.0]],
+        opening: Vec::new(),
+    };
+    let alone = corner.round_adds(r);
+    let gap = second[0] - first[0];
+    let quarter = alone - gap * gap * gap / (6.0 * foot(first) * foot(second));
+    assert!((quarter - 12.336).abs() < 1e-3, "{quarter}");
+
+    let part = |edges: &[Point]| {
+        let place = PLACES[0];
+        let up = [0.0, 0.0, 1.0];
+        let mut s = Session::default();
+        let one = json!([[0.0, first[0]], [0.0, 12.0], [-25.0, 12.0], [-25.0, 0.0], [-first[1], 0.0]]);
+        let two = json!([[0.0, second[0]], [0.0, 12.0], [-25.0, 12.0], [-25.0, 0.0], [-second[1], 0.0]]);
+        place.extrude(&mut s, [[-25.0, 0.0, 0.0], [0.0, 1.0, 0.0], up], &one, 55.0, "new_body", 0.0);
+        place.extrude(&mut s, [[0.0, 30.0, 0.0], [1.0, 0.0, 0.0], up], &two, 55.0, "join", 0.0);
+        let before = volume(&mut s);
+        run(&mut s, "solid.fillet", json!({"body": "Block", "edges": edges, "radius": r}));
+        assert!(s.model.results.iter().all(|x| x.error.is_none()), "{edges:?}: {:?}", s.model.results);
+        let after = volume(&mut s);
+        (s, after - before, after)
+    };
+    let upright = [0.0, 0.0, 11.8];
+    let (one, added, after) = part(&[upright]);
+    assert!((added - alone).abs() < two_measures(after) + SUM, "{added}, by hand {alone}");
+    let (both, _, _) = part(&[upright, [-1.361_163_2, -1.744_497_9, 1.219_858_4]]);
+
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 10, "width": 10, "height": 12, "body_name": "Quarter"}));
+    let size = |body: &solidcraft_kernel::Body| solidcraft_kernel::measure(body).unwrap().volume;
+    let (one, both, open) = (one.model.state(), both.model.state(), s.model.state());
+    let foot =
+        solidcraft_kernel::boolean(&one.body("Block").unwrap().body, &open.body("Quarter").unwrap().body, solidcraft_kernel::BoolOp::Intersect);
+    let foot = foot.unwrap().unwrap();
+    assert!((size(&foot) - quarter).abs() < SUM, "{}, by hand {quarter}", size(&foot));
+    let missing = solidcraft_kernel::boolean(&foot, &both.body("Block").unwrap().body, solidcraft_kernel::BoolOp::Cut).unwrap();
+    let missing = missing.map_or(0.0, |left| size(&left));
+    assert!(missing < SUM, "{missing} mm^3 of the foot is missing");
+}
+
+/// #43921: a round on the upright corner of a funnel's square outlet alone runs on to both sloping
+/// walls, which cross on the edge itself. The outlet, itself an opening in the block's underside,
+/// doesn't cut it off. Its walls lean in by `draft` degrees on the way down. By hand it adds 28.813978
+/// mm^3 at a radius of 3 for the funnel of the issue.
+#[test]
+fn a_round_in_a_funnel_s_square_outlet_reaches_both_sloping_walls() {
+    let mut wrong = Vec::new();
+    for (place, draft) in places_and_drafts() {
+        let t = slope_of(draft);
+        for (wide, narrow, outlet, height, r) in
+            [(20.0, 12.0, 16.0, 48.0, 3.0), (20.0, 12.0, 16.0, 48.0, 1.0), (30.0, 15.0, 20.0, 50.0, 4.0), (20.0, 14.0, 10.0, 40.0, 1.5)]
+        {
+            let run_over_rise = (wide - narrow) / (height - outlet);
+            let rim = [narrow, narrow, outlet];
+            let corner = Corner {
+                walls: [[rim, [-1.0, 0.0, t]], [rim, [0.0, -1.0, t]]],
+                feet: [[rim, [1.0, 0.0, -run_over_rise]], [rim, [0.0, 1.0, -run_over_rise]]],
+                far: [[0.0; 3], [0.0, 0.0, 1.0]],
+                opening: Vec::new(),
+            };
+            let want = corner.round_adds(r);
+            if draft == 0.0 && r == 3.0 {
+                assert!((want - 28.813_978).abs() < SUM, "{want}");
+            }
+            let mut s = Session::default();
+            let square = |q: f64| json!([[q, q], [-q, q], [-q, -q], [q, -q]]);
+            let level = |z: f64| [[0.0, 0.0, z], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+            place.extrude(&mut s, level(0.0), &square(wide + 4.0), height, "new_body", 0.0);
+            place.draw(&mut s, level(height), &square(wide));
+            place.draw(&mut s, level(outlet), &square(narrow));
+            run(&mut s, "solid.loft", json!({"sections": [{"sketch": "Sketch2"}, {"sketch": "Sketch3"}], "operation": "cut", "targets": ["Block"]}));
+            place.extrude(&mut s, level(outlet), &square(narrow), -outlet, "cut", draft);
+            let halfway = narrow - 0.5 * outlet * t;
+            let row = format!("{}, {draft} degrees, outlet {narrow}, radius {r}", place.name);
+            wrong.extend(unlike_by_hand(&row, place.round(&mut s, [halfway, halfway, 0.5 * outlet], r), want));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A square hole with a chamfered rim, one sloping corner rounded and then the upright one below it
+/// with a smaller radius. The second round runs into the first from wall to wall, so nothing is
+/// missing at its foot. By hand the first adds 1.424492 mm^3 and both add 18.206110.
+#[test]
+fn a_round_that_runs_into_the_larger_one_above_it_lacks_no_foot() {
+    let (h, top, c) = (0.5 * 17.764_473_946_683_5, 21.771_904_880_095_313, 1.713_608_688_198_001_5);
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-35, -35, 0], "length": 70, "width": 70, "height": top, "operation": "new", "body_name": "Block"}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"corner": [-h, -h, 0], "length": 2.0 * h, "width": 2.0 * h, "height": top, "operation": "cut", "targets": ["Block"]}),
+    );
+    run(&mut s, "solid.chamfer", json!({"edges": [[h, 0, top], [-h, 0, top], [0, h, top], [0, -h, top]], "distance": c}));
+    let before = volume(&mut s);
+    let m = h + 0.5 * c;
+    for (at, r, want) in [([m, m, top - 0.5 * c], 3.160_318_976_478_205, 1.424_492), ([h, h, 10.0], 1.964_596_914_108_036_2, 18.206_110)] {
+        run(&mut s, "solid.fillet", json!({"edges": [at], "radius": r}));
+        assert!(s.model.results.iter().all(|x| x.error.is_none()), "{r}: {:?}", s.model.results);
+        let added = volume(&mut s) - before;
+        assert!((added - want).abs() < 1e-5, "{r}: {added}, by hand {want}");
+    }
+}

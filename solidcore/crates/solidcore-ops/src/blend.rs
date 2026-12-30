@@ -79,7 +79,7 @@ use solidcore::blend::contact_crossings::{
 use solidcore::blend::definition_check::{BlendFaceKind, BlendFaceLog, MadeBlendFace};
 use solidcore::blend::fillet_executive::api::fillet_edges;
 use solidcore::blend::fillet_executive::p3::{
-    ErrorInfo, FitKind as KernelFit, FitSize as KernelFitSize, NoRoomReason,
+    ErrorInfo, FitKind as KernelFit, FitSize as KernelFitSize, NoRoomReason, UprightOpenings,
 };
 pub use solidcore::blend::fillet_executive::session::take_narrow_rim_chamfer;
 use solidcore::blend::fillet_executive::session::{
@@ -2863,6 +2863,7 @@ fn pass_at_its_tolerance(
         s.set_mark_corner_patches(p.patches);
         s.set_concave_overflow_trim(p.trim.on);
         s.set_end_rim_trim(END_RIMS.with(std::cell::Cell::get) == EndRims::Trimmed);
+        s.set_upright_openings(upright_openings());
         s.set_ride_edges(p.trim.ride_edges);
         let call = SessionCall {
             corner,
@@ -2933,6 +2934,9 @@ fn pass_at_its_tolerance(
         }
         if s.passed_end_rim() && END_RIMS.with(std::cell::Cell::get) != EndRims::Off {
             END_RIMS.with(|c| c.set(EndRims::Watching(true)));
+        }
+        if s.passed_an_opening() {
+            note_an_opening_passed();
         }
         if s.left_an_edge_ride() {
             RIDES_LEFT.with(|n| n.set(n.get().wrapping_add(1)));
@@ -4909,7 +4913,7 @@ fn blend_impl(
             || then_at_end_rims(tried, ends_the_work),
         )
     } else {
-        then_at_end_rims(tried, ends_the_work)
+        then_over_openings(|| then_at_end_rims(tried, ends_the_work), ends_the_work)
     };
     if wider && made.is_ok() && FAR_EDGES_KEPT.with(std::cell::Cell::get) == kept_at.get() {
         CHAMFERS_CUT_PAST.with(|n| n.set(n.get().wrapping_add(1)));
@@ -5270,6 +5274,7 @@ fn blend_impl_tried(
     } else {
         None
     };
+    let _over_two_flats = OverTwoFlats::enter(to_mitres.is_some());
     let given = body;
     let (body, order) = match (&past_flats, &to_mitres) {
         (Some(planned), _) => (&planned.body, planned.order.as_ref()),
@@ -5555,6 +5560,9 @@ fn blend_impl_tried(
         return Ok(made);
     }
     if let (Ok(blended), Some(planned)) = (&made, &to_mitres) {
+        if upright_openings() == UprightOpenings::Whole {
+            return planned.finish_whole(given, blended, options);
+        }
         return planned.finish(given, blended.clone(), options);
     }
     // (not upstream, tangency-labs/solidcraft#38459) rounds of one chord length that the kernel
@@ -6712,6 +6720,114 @@ pub fn then_at_end_rims<T, E>(
     }
     let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
     END_RIMS.with(|c| c.set(EndRims::Trimmed));
+    match run() {
+        Err(e) if !stops(&e) => {
+            crate::session::note_back(note);
+            crate::session::failure_back(failed);
+            Err(refused)
+        }
+        done => done,
+    }
+}
+
+/// (not upstream, solidcraft#42115) Which try at a blend this thread is in, by how the walls round
+/// an opening, all square on its face, cut a round that runs over it ([`then_over_openings`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OpeningTry {
+    /// Outside [`then_over_openings`]: each on its own.
+    Outside,
+    /// The first: each on its own; `true` once a round that ends on two flats ran over such an
+    /// opening.
+    First(bool),
+    /// The second: together.
+    Second,
+}
+
+thread_local! {
+    static OPENING_TRY: std::cell::Cell<OpeningTry> =
+        const { std::cell::Cell::new(OpeningTry::Outside) };
+    /// [`OverTwoFlats`].
+    static OVER_TWO_FLATS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While it lives, whether the blend this thread makes has a round that ends on two flats
+/// ([`fill_to_mitre`]). Only such a blend asks for more than [`UprightOpenings::WallByWall`].
+struct OverTwoFlats(bool);
+
+impl OverTwoFlats {
+    fn enter(on: bool) -> Self {
+        Self(OVER_TWO_FLATS.with(|c| c.replace(on)))
+    }
+}
+
+impl Drop for OverTwoFlats {
+    fn drop(&mut self) {
+        let before = self.0;
+        let _ = OVER_TWO_FLATS.try_with(|c| c.set(before));
+    }
+}
+
+/// How the walls of an upright opening cut the blend this thread makes now.
+fn upright_openings() -> UprightOpenings {
+    if !OVER_TWO_FLATS.with(std::cell::Cell::get) {
+        return UprightOpenings::WallByWall;
+    }
+    match OPENING_TRY.with(std::cell::Cell::get) {
+        OpeningTry::Outside => UprightOpenings::WallByWall,
+        OpeningTry::First(_) => UprightOpenings::Noted,
+        OpeningTry::Second => UprightOpenings::Whole,
+    }
+}
+
+/// Notes that a blend of the first try of [`then_over_openings`] ran over an upright opening.
+fn note_an_opening_passed() {
+    OPENING_TRY.with(|c| {
+        if matches!(c.get(), OpeningTry::First(_)) {
+            c.set(OpeningTry::First(true));
+        }
+    });
+}
+
+/// `run` as it is, each wall of an opening whose walls all stand square on its face cutting a round
+/// that runs over it on its own. Only where all of that is refused, and a round that ends on the two
+/// flats at an inside corner's foot ran over such an opening, `run` again with those walls cutting
+/// it together: on their own the opening's floor and roof each take away the round past them, the
+/// whole of it between them (solidcraft#42115). A round of the second try must be shown to lack
+/// nothing at its foot. Where that isn't built either, the first refusal stands. A caller with ways of
+/// its own past a blend's refusal runs them all inside this, as with [`then_at_end_rims`], so that a
+/// blend any of them builds stays the one it was. `stops`: whether an error is no refusal but the end
+/// of the work.
+///
+/// # Errors
+/// `run`'s.
+pub fn then_over_openings<T, E>(
+    run: impl Fn() -> std::result::Result<T, E>,
+    stops: impl Fn(&E) -> bool,
+) -> std::result::Result<T, E> {
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let _ = OPENING_TRY.try_with(|c| c.set(OpeningTry::Outside));
+        }
+    }
+    // inside another way's tries, those that are left come first: only the outermost asks
+    if OPENING_TRY.with(std::cell::Cell::get) != OpeningTry::Outside
+        || END_RIMS.with(std::cell::Cell::get) != EndRims::Off
+        || in_a_last_try()
+    {
+        return run();
+    }
+    let _restore = Restore;
+    OPENING_TRY.with(|c| c.set(OpeningTry::First(false)));
+    let refused = match run() {
+        Err(e) if !stops(&e) => e,
+        done => return done,
+    };
+    if OPENING_TRY.with(std::cell::Cell::get) != OpeningTry::First(true) {
+        return Err(refused);
+    }
+    let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
+    OPENING_TRY.with(|c| c.set(OpeningTry::Second));
     match run() {
         Err(e) if !stops(&e) => {
             crate::session::note_back(note);

@@ -250,6 +250,7 @@ pub use blend::tangent_chain;
 pub use blend::tangent_chain_with;
 pub use blend::tangent_chains_with;
 pub use blend::then_at_end_rims;
+pub use blend::then_over_openings;
 pub use blend::with_bores_unread;
 pub use blend::with_searched_sizes;
 pub use blend::with_voids_kept;

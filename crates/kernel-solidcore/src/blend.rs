@@ -396,7 +396,7 @@ pub fn fillet_removing(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTur
     op.note("radius", &radius);
     op.note("turn", &format_args!("{turn:?}"));
     let out = or_hole_named(body, edges, ("fillet", radius), |b| {
-        let out = then_at_end_rims(|| fillet_or_in_turn(b, edges, radius, turn));
+        let out = then_over_openings(|| then_at_end_rims(|| fillet_or_in_turn(b, edges, radius, turn)));
         unless_overlapping(b, edges, radius, out)
     });
     op.end(&out);
@@ -448,16 +448,31 @@ fn fillet_or_in_turn(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn)
 /// every way the application has past SMLib's refusal, so a round one of them builds stays the
 /// one it was. Refused both times: the first refusal, with its code.
 pub(crate) fn then_at_end_rims<T>(build: impl Fn() -> Result<T>) -> Result<T> {
-    let coded = || {
-        build().map_err(|e| {
-            let code = crate::failure::code_for(&e);
-            Box::new((e, code))
-        })
-    };
-    solidcore_ops::then_at_end_rims(coded, |_| cancelled()).map_err(|refused| {
-        let (e, code) = *refused;
-        crate::failure::remember(e, code)
+    solidcore_ops::then_at_end_rims(|| with_code(build()), |_| cancelled()).map_err(|refused| coded_again(*refused))
+}
+
+/// `build`, and only where all of it is refused, `build` again with the walls of an opening that
+/// all stand square on its face cutting a round over an inside corner's foot together
+/// ([`solidcore_ops::then_over_openings`], #42115). Outside [`then_at_end_rims`], so that a round
+/// anything there builds stays the one it was. Refused both times: the first refusal, with its code.
+fn then_over_openings<T>(build: impl Fn() -> Result<T>) -> Result<T> {
+    solidcore_ops::then_over_openings(|| with_code(build()), |_| cancelled()).map_err(|refused| coded_again(*refused))
+}
+
+/// A refusal with the code it had.
+type Coded = (KernelError, Option<crate::failure::ErrorCode>);
+
+/// `made`, a refusal with the code it has now: what is tried after it notes codes of its own.
+fn with_code<T>(made: Result<T>) -> std::result::Result<T, Box<Coded>> {
+    made.map_err(|e| {
+        let code = crate::failure::code_for(&e);
+        Box::new((e, code))
     })
+}
+
+/// The refusal of [`with_code`], its code noted again.
+fn coded_again((e, code): Coded) -> KernelError {
+    crate::failure::remember(e, code)
 }
 
 /// Two equal rounds on the edges of a step that use up its riser and meet along one edge

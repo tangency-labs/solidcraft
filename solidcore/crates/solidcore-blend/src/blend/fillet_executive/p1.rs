@@ -510,6 +510,8 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
             concave_overflow_trim: true,
             end_rim_trim: false,
             passed_end_rim: false,
+            upright_openings: crate::blend::fillet_executive::p3::UprightOpenings::WallByWall,
+            passed_an_opening: false,
             keep_edges: false,
             rolled_past_a_rim: false,
             split_ends_at_notches: false,

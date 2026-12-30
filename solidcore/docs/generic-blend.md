@@ -1079,7 +1079,14 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   opening that breaks out over a face's own outline, or takes all that is missing, keeps the End as
   it is, and so do flats whose line does not run up into the part (an end under an overhang,
   `a_blend_on_one_edge_under_an_overhanging_tapered_block_ends_on_the_faces_beyond`,
-  `solidcore-ops/tests/blend.rs`).
+  `solidcore-ops/tests/blend.rs`). Where such a round runs over an upright slot or pocket and all of
+  that is refused, it is made once more with the opening's walls cutting it as one void
+  (solidcraft#42115). There each piece is taken for missing by what is left of it, not by its middle,
+  and the round is made only where every piece is then there, up to a sliver
+  (`FillToMitre::is_sliver`) and to what lies wholly in the void of an opening in one of the edge's
+  own walls (`fill_to_mitre::in_opening`); else the first refusal stands
+  (`an_inside_corner_s_round_over_unlike_feet_is_whole_round_an_opening_across_it`,
+  `solidcore-ops/tests/blend_chamfer_corner.rs`).
 
 - **A convex and a concave chamfer at a vertex of three edges, the third sharp.** Two of the
   three edges are of one convexity and the odd one of the other (an L block's inner top corner,
@@ -1419,7 +1426,11 @@ rim tangentially where its planar support ends. Its strips share their section o
 support. Where a rail crosses that rim into free space, the continued wall cuts the strip at the
 crease. Where the rim bounds a slot or pocket with straight rims and flat walls, one of them leaning, all
 its walls are continued and cut the strip together, so its ends lie on the leaning ones too (`blend.rs`
-`a_foot_round_over_a_slot_ends_on_its_leaning_sides`). The crease and the crossed rim edges bound the extension of the wall. A closed strip
+`a_foot_round_over_a_slot_ends_on_its_leaning_sides`). Walls that all stand square on the face cut
+one by one, the round past each wall's plane taken away. For a round that comes down on two flats
+that takes too much: under the slot's floor it lies past the roof's plane, and over the roof past the
+floor's. Such a round, once refused, is made again with these walls as one void too
+(`then_over_openings`, `blend.rs`). The crease and the crossed rim edges bound the extension of the wall. A closed strip
 is divided at an interior section before cutting it at the tangent rim, so the two creases
 keep their separate parameters at the seam. The pieces are sewn together on the same surface.
 The Roll-over's second pass (§3.2) also trims its added material at the crease.

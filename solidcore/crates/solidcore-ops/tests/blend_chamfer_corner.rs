@@ -4842,6 +4842,164 @@ fn an_inside_corner_s_round_ends_on_both_chamfers_beside_a_duct_past_its_contact
     assert!((added - want).abs() < 1e-6, "{added} vs {want}");
 }
 
+/// What an opening `along` one wall and `high`, square to that wall, takes of the round of
+/// [`round_down_to_both`] with the feet `a` and `b` at 45 degrees: its void carried on across the
+/// round's section. `t` is the distance along the wall from the corner and `v` the one off it, so
+/// the round reaches `X(t) = r - sqrt(r^2 - (r - t)^2)` there, and it is as deep as the opening's
+/// roof lies over the higher of its floor and the round's foot, `min(own + v, other + t)`, where
+/// `own` is the foot of the wall the opening is in: `a` on the wall `y = 0` (`first`), else `b`.
+fn taken_by_an_opening(
+    r: f64,
+    [a, b]: [f64; 2],
+    first: bool,
+    along: [f64; 2],
+    high: [f64; 2],
+) -> f64 {
+    let (own, other) = if first { (a, b) } else { (b, a) };
+    let (from, to) = (along[0], along[1].min(r));
+    // where the foot crosses the floor in a strip, the sum is off by less than (wide / m)^2 / 8
+    let (n, m) = (2_000, 1_000);
+    let mut taken = 0.0;
+    for i in 0..n {
+        let t = from + (f64::from(i) + 0.5) * (to - from).max(0.0) / f64::from(n);
+        let wide = r - (r * r - (r - t) * (r - t)).sqrt();
+        for j in 0..m {
+            let v = (f64::from(j) + 0.5) * wide / f64::from(m);
+            let foot = (own + v).min(other + t);
+            taken += (high[1] - high[0].max(foot)).max(0.0) * wide / f64::from(m);
+        }
+    }
+    taken * (to - from).max(0.0) / f64::from(n)
+}
+
+/// SolidCraft #42115: an inside corner's round over two unlike foot chamfers, `a` on the wall
+/// `y = 0` and `b` on `x = 0`, with an upright slot or pocket across it. The opening stays open
+/// through the round, and the round is whole above it, below it, and beside it, down to both
+/// chamfers. Each wall of the opening on its own cut the round away past the opening's floor and its
+/// roof alike, so all of it.
+///
+/// First the issue's slot, in either wall (20.544303 mm^3 by the closed form of its planes and its
+/// cylinder), and the same between equal chamfers, which built before (20.332913). Then pockets whose
+/// floor lies a little above and below where the round's end on one chamfer alone meets its wall.
+/// Then pockets that come down to the round's foot: there it may be refused, but the part must stay
+/// as it was, and a round that is made must be whole. Each as drawn, mirrored, turned over, and both.
+#[test]
+fn an_inside_corner_s_round_over_unlike_feet_is_whole_round_an_opening_across_it() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+    all_fixes();
+    let issue = |b: f64, first: bool| {
+        round_down_to_both(12.0, 3.0, [1.0; 2], [b; 2])
+            - taken_by_an_opening(3.0, [1.0, b], first, [1.5, 4.5], [4.0, 6.0])
+    };
+    for first in [false, true] {
+        assert!((issue(0.8, first) - 20.544_303_243).abs() < 1e-6);
+        assert!((issue(1.0, first) - 20.332_913_471).abs() < 1e-6);
+    }
+    let mut rows = Vec::new();
+    for b in [0.8, 1.0] {
+        for first in [false, true] {
+            rows.push(([1.0, b], 3.0, first, [1.5, 4.5], [4.0, 6.0], 11.0, true));
+        }
+    }
+    for gap in [0.08, -0.08, -0.7] {
+        for (first, junction) in [(false, 3.3), (true, 3.0)] {
+            // under the junction on `x = 0` the pocket takes the rail that the round's foot hangs on
+            let must = first || gap > 0.0;
+            let high = [junction + gap, junction + gap + 2.0];
+            rows.push(([0.9, 0.6], 2.4, first, [2.0, 4.4], high, 4.0, must));
+        }
+    }
+    for (feet, r, along, high) in [
+        ([1.131, 0.977], 1.367, [0.606, 3.079], [1.305, 4.53]),
+        ([0.579, 0.501], 1.646, [1.25, 3.667], [2.205, 4.03]),
+        ([0.565, 0.308], 2.429, [0.248, 2.597], [0.67, 4.04]),
+        ([0.93, 0.71], 1.62, [0.68, 3.4], [1.12, 3.82]),
+        ([1.0, 0.8], 3.0, [1.5, 3.1], [1.3, 1.7]),
+    ] {
+        for first in [false, true] {
+            rows.push((feet, r, first, along, high, 5.4, false));
+        }
+    }
+    let ways = [
+        (
+            "as drawn",
+            [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        ),
+        (
+            "mirrored",
+            [[0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
+        ),
+        (
+            "turned",
+            [[-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, -1.0]],
+        ),
+        (
+            "both",
+            [[0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, -1.0]],
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (feet, r, first, along, high, depth, must) in rows {
+        let want = round_down_to_both(12.0, r, [feet[0]; 2], [feet[1]; 2])
+            - taken_by_an_opening(r, feet, first, along, high);
+        for (way, [x, y, z]) in ways {
+            let row = format!("{feet:?} {r} first={first} {along:?} {high:?} {way}");
+            let b = ell_with_chamfered_feet([feet[0]; 2], [feet[1]; 2]);
+            let (wide, tall) = (along[1] - along[0], high[1] - high[0]);
+            let (low, size) = if first {
+                ([along[0], -depth, high[0]], [wide, depth + 1.0, tall])
+            } else {
+                ([-depth, along[0], high[0]], [depth + 1.0, wide, tall])
+            };
+            let tool = make_box(low, size).unwrap();
+            let b = boolean(b, tool, BooleanOp::Subtract).unwrap().unwrap();
+            let [i, j, k] = [x, y, z].map(|[p, q, s]| [p, q, s, 0.0]);
+            b.transform(&[i, j, k, [0.0, 0.0, 0.0, 1.0]]).unwrap();
+            let (before, record) = (b.volume(1e-12).unwrap(), b.to_record().unwrap().0);
+            let e = [edge_at(&b, z.map(|c| 11.5 * c))];
+            if let Err(e) = blend(&b, Blend::Round, &e, &[r], &[], Corners::Filled) {
+                if must {
+                    wrong.push(format!("{row}: {e}"));
+                }
+                if b.to_record().unwrap().0 != record {
+                    wrong.push(format!("{row}: refused, and the part changed"));
+                }
+                continue;
+            }
+            let report = b.check(CheckLevel::All).unwrap();
+            if !report.is_valid() {
+                wrong.push(format!("{row}: {report}"));
+            }
+            let added = b.volume(1e-12).unwrap() - before;
+            if (added - want).abs() > 2e-6 {
+                wrong.push(format!("{row}: {added} vs {want}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The duct between the two chamfers' planes, with a slot that the round runs over in the other
+/// wall: the slot lets the round through no more than the duct alone does.
+#[test]
+fn a_slot_in_the_other_wall_does_not_let_a_round_past_a_duct_between_its_foot_chamfers() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+    all_fixes();
+    let b = ell_with_a_duct([1.5, 1.9], [1.3, 1.7], false);
+    let slot = make_box([1.5, -11.0, 5.0], [3.0, 12.0, 2.0]).unwrap();
+    let b = boolean(b, slot, BooleanOp::Subtract).unwrap().unwrap();
+    let before = b.to_record().unwrap().0;
+    let e = [edge_at(&b, [0.0, 0.0, 11.0])];
+    let refused = blend(&b, Blend::Round, &e, &[3.0], &[], Corners::Filled).unwrap_err();
+    assert!(
+        refused.to_string().contains("then cut the opening"),
+        "{refused}"
+    );
+    assert_eq!(b.to_record().unwrap().0, before);
+}
+
 /// Requesting `ChamferCorner::Facet` on a 6x6x6 cube's 12 edges at `d = 3.0` (the limit that
 /// consumes all 6 original faces) must never silently return the 12-face mitred rhombic
 /// dodecahedron via `taken_whole::at_limit_apart` — at `d = 3.0`, the eight facet planes

@@ -615,6 +615,20 @@ impl<O: ClassObject + SolutionObject + Ord, A: ExecutiveAccess<O>> OriginalSurfa
     }
 }
 
+/// How the walls round an opening with straight rims, all of them square on the face it opens in,
+/// cut a round that runs over it (not upstream, solidcraft#42115). Walls of which one leans always
+/// cut it together.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum UprightOpenings {
+    /// Each wall on its own.
+    #[default]
+    WallByWall,
+    /// Each wall on its own, and that such an opening was passed is noted.
+    Noted,
+    /// Together, as one void: for a blend refused wall by wall.
+    Whole,
+}
+
 /// Executive member state consumed by p3, co-ported from p1. This is not the
 /// constructor: p1 must supply its constructor/setup defaults and intersector.
 #[derive(Debug, Clone)]
@@ -718,6 +732,14 @@ pub struct FilletExecutive<O> {
     /// Not upstream (`false` from the constructor): a rail left its face across such a rim with
     /// [`Self::end_rim_trim`] off (`FilletSession::passed_end_rim`).
     pub passed_end_rim: bool,
+    /// Not upstream (solidcraft#42115; [`UprightOpenings::WallByWall`] from the constructor): how
+    /// the walls round an opening, all square on its face, cut a round that runs over it
+    /// (`FilletSession::set_upright_openings`).
+    pub upright_openings: UprightOpenings,
+    /// Not upstream (`false` from the constructor): a rail ran over such an opening
+    /// (`FilletSession::passed_an_opening`), noted unless [`Self::upright_openings`] is
+    /// [`UprightOpenings::WallByWall`].
+    pub passed_an_opening: bool,
     /// A lone round bigger than a face beside its edge keeps that face's far edge, ending on
     /// it, where it rolled past it on the face continued and swallowed it (#30466); off (the
     /// default, so a session nobody asks rolls past, as designs saved before the option do):

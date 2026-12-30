@@ -37,7 +37,8 @@ use crate::eval::vec::VecExt;
 use crate::math::det;
 use crate::query::api_queries::face_get_boundary_loops;
 use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
-use crate::topology::{edge, vertex, EdgeId, FaceId, VertexId};
+use crate::surface::surface::SurfaceKind;
+use crate::topology::{edge, face, vertex, EdgeId, FaceId, VertexId};
 use crate::{Brep, Kernel, Point3, Result, Vec3};
 
 use super::carried_face::plane_normal;
@@ -66,8 +67,24 @@ pub struct FillToMitre {
     pub wall: Option<[Vec3; 2]>,
     /// The two walls of the corner, each as a point and its outward unit normal.
     pub walls: [[Vec3; 2]; 2],
+    /// How far from the edge the round leaves each wall.
+    pub leaves: f64,
     /// The rims of the openings in those walls and the two flats, each edge as points along it.
     pub rims: Vec<Vec<Point3>>,
+}
+
+/// The part of the cube over the round's width that [`FillToMitre::is_sliver`] takes for nothing: a
+/// hundredth of a layer [`LEAST`] thick.
+const SLIVER: f64 = 1e-2 * LEAST;
+
+impl FillToMitre {
+    /// Whether a rest of `volume` is too small to be a part of the piece that was left out. The two
+    /// flats can cross almost where the round leaves a wall, and what one of them has past the other
+    /// there is thinner than a boolean tells apart.
+    #[must_use]
+    pub fn is_sliver(&self, volume: f64) -> bool {
+        volume.abs() <= self.leaves * self.leaves * self.leaves * SLIVER
+    }
 }
 
 /// How many points stand for an edge of a rim, its ends with them.
@@ -584,6 +601,7 @@ fn piece(section: Section, own: Wall, other: Wall, tol: f64) -> Option<FillToMit
         end: [over.at, over.normal],
         wall,
         walls: [own, other].map(|w| [at, w.normal]),
+        leaves,
         rims: Vec::new(),
     })
 }
@@ -686,4 +704,154 @@ pub fn faces_of(k: &Kernel, piece: &Brep, fill: &FillToMitre) -> Result<[Vec<usi
         }
     }
     Ok([round, hidden])
+}
+
+/// An opening with straight rims in a plane and flat walls that make a convex void.
+#[derive(Debug)]
+pub struct Opening {
+    /// Planes facing into the continued void.
+    pub(in crate::blend) walls: Vec<[Vec3; 2]>,
+    /// A point of the plane the rim lies in, and that face's outward normal.
+    pub(in crate::blend) rim: [Vec3; 2],
+}
+
+/// The [`Opening`]s of `original`, whose void, carried on, may take a planned piece: the ones the trim
+/// of an overflowing round cuts with.
+///
+/// # Errors
+/// The kernel's errors from reading the opening loops and their walls.
+pub fn openings(k: &Kernel, original: &Brep) -> Result<Vec<Opening>> {
+    super::fillet_executive::session::planar_openings(k, original)
+}
+
+/// Whether all of `missing`, a part of `fill`'s piece, lies in the void of one of `openings`, carried
+/// on out of its face: that opening would take it again, so the round lacks nothing there.
+///
+/// Only an opening in one of the edge's two walls counts. One in another face can have the piece in
+/// line with it and never reach it, and the channel the round itself stands in, as the outlet below a
+/// funnel is, opens at its ends: the piece is material the round adds inside it.
+///
+/// Every face, edge, and vertex of `missing` is held against every wall of the same opening. A flat
+/// face lies in its boundary's hull; a curved one needs a certified hull of its surface over its
+/// whole trimmed domain. Where the opening cut `missing` off the rest the two share the wall, so
+/// contact counts as inside, to the tolerance `missing`'s own vertices carry. Where a bound isn't known
+/// the answer is no; no point is sampled.
+///
+/// # Errors
+/// The kernel's errors from topology, hulls and surface evaluation.
+pub fn in_opening(
+    k: &Kernel,
+    missing: &Brep,
+    openings: &[Opening],
+    fill: &FillToMitre,
+) -> Result<bool> {
+    if missing.face_list().is_empty() || missing.edge_list().is_empty() {
+        return Ok(false);
+    }
+    let mut hull = Vec::new();
+    let mut contact = 0.0_f64;
+    for &e in missing.edge_list() {
+        k.check_cancelled(OP)?;
+        let Some(curve) = edge::curve(missing, e)? else {
+            return Ok(false);
+        };
+        let Some(points) = curve.piece_hull_points(&edge::interval(missing, e)?) else {
+            return Ok(false);
+        };
+        if points.is_empty() {
+            return Ok(false);
+        }
+        hull.extend(points);
+        let (Some(a), Some(b)) = edge::start_end_vertices(missing, e)? else {
+            return Ok(false);
+        };
+        for v in [a, b] {
+            hull.push((vertex::point(missing, v)?, 0.0));
+            contact = contact.max(vertex::tolerance(missing, v)?);
+        }
+    }
+    for &f in missing.face_list() {
+        k.check_cancelled(OP)?;
+        let Some(surface) = face::p2::surface(missing, f)? else {
+            return Ok(false);
+        };
+        if surface.net_is_fitted() {
+            return Ok(false);
+        }
+        if matches!(surface.kind(), SurfaceKind::Plane(_)) {
+            // Extrema of a linear functional over a bounded planar face lie on its boundary.
+            if crate::query::api_queries::face_get_boundary_loops(missing, f)?
+                .edges
+                .is_empty()
+            {
+                return Ok(false);
+            }
+        } else {
+            let domain = face::p2::uv_domain(missing, f)?;
+            let Some((points, error)) = surface.certified_hull(k, &domain)? else {
+                return Ok(false);
+            };
+            let mut any = false;
+            for p in points.into_iter().flatten() {
+                any = true;
+                hull.push((p, error));
+            }
+            if !any {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(openings.iter().any(|opening| {
+        opening.walls.len() >= 3
+            && fill
+                .walls
+                .iter()
+                .any(|&wall| same_plane(opening.rim, wall, contact))
+            && opening.walls.iter().all(|&[at, normal]| {
+                hull.iter().all(|&(p, error)| {
+                    let scale = p.length() + at.length();
+                    let slack = error * (normal.x.abs() + normal.y.abs() + normal.z.abs())
+                        + 64.0 * f64::EPSILON * scale * normal.length();
+                    p.is_finite()
+                        && at.is_finite()
+                        && normal.is_finite()
+                        && error.is_finite()
+                        && error >= 0.0
+                        && slack.is_finite()
+                        && (p - at).dot(normal) > slack - contact * normal.length()
+                })
+            })
+    }))
+}
+
+/// Whether two planes `[point, outward normal]` are one, facing the same way: neither's point is
+/// further off the other than `tol`, what the normals' own error makes over the distance between the
+/// points, and the rounding of the points themselves.
+fn same_plane([a, m]: [Vec3; 2], [b, n]: [Vec3; 2], tol: f64) -> bool {
+    let least = tol + 1e-9 * (b - a).length() + 64.0 * f64::EPSILON * (a.length() + b.length());
+    m.dot(n) > 0.0
+        && m.cross(n).length() <= CORNER * m.length() * n.length()
+        && (b - a).dot(m).abs() <= least * m.length()
+        && (b - a).dot(n).abs() <= least * n.length()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::same_plane;
+    use crate::Vec3;
+
+    /// Two walls a thousandth apart are two walls, and one wall given by two of its points is one,
+    /// wherever the part lies.
+    #[test]
+    fn walls_are_told_apart_the_same_way_far_from_the_origin() {
+        let normal = Vec3::new(1.0, 0.0, 0.0);
+        for far in [0.0, 1e3, 1e6] {
+            let at = Vec3::new(far, far, 0.0);
+            let beside = Vec3::new(far + 1e-3, far + 5.0, 2.0);
+            let along = Vec3::new(far, far + 5.0, 2.0);
+            assert!(!same_plane([at, normal], [beside, normal], 1e-6), "{far}");
+            assert!(same_plane([at, normal], [along, normal], 1e-6), "{far}");
+            assert!(!same_plane([at, normal], [along, -normal], 1e-6), "{far}");
+        }
+    }
 }
