@@ -160,9 +160,11 @@ fn beads_follow(scratch: &mut Session, features: &mut Vec<u64>, cmd: &str) -> Re
     scratch.refresh();
     let beads = crate::cmd::weld::bodies_to_follow(scratch)?;
     let frames = unique_frames(scratch, cmd)?;
+    // (what is measured on a bead follows it too, as on any other body)
+    let measured = measurements::standing(scratch);
     for (bead, component) in beads {
         let bead = Named { given: bead.clone(), own: bead, at: None };
-        features.push(transfer(scratch, &bead, component, &frames, cmd)?);
+        features.push(transfer(scratch, &bead, component, &frames, &measured, cmd)?);
     }
     Ok(())
 }
