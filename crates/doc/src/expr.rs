@@ -1297,6 +1297,16 @@ struct Parser<'a, N> {
     members: Option<&'a dyn Fn(&str, &str) -> Result<N, DocError>>,
     depth: usize,
     defaults: Defaults,
+    /// An operand read as inches after feet that is not a length: where it starts, its value and
+    /// where it ends. It is read next as a factor, and reading it afresh doubled the work at each
+    /// level of `0 ft 1 in^(…) / 1 ft`: minutes for a few hundred characters.
+    not_inches: Option<(usize, N, usize)>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many operands [`Parser::power`] has read on this thread: a test counts them.
+    static OPERANDS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl<N: Number> Parser<'_, N> {
@@ -1375,6 +1385,15 @@ impl<N: Number> Parser<'_, N> {
         }
     }
     fn power(&mut self, glue: bool) -> Result<N, DocError> {
+        if let Some((start, value, end)) = self.not_inches
+            && glue
+            && start == self.pos
+        {
+            self.pos = end;
+            return Ok(value);
+        }
+        #[cfg(test)]
+        OPERANDS_READ.with(|n| n.set(n.get() + 1));
         let number = matches!(self.peek(), Some(Tok::Num(_)));
         let at = self.pos;
         let mut base = self.atom()?;
@@ -1425,6 +1444,7 @@ impl<N: Number> Parser<'_, N> {
         let inches = self.power(true)?;
         if !matches!(inches.dims(), [1, 0, _]) {
             // `3 in^2` and the like: not inches to add.
+            self.not_inches = Some((start, inches, self.pos));
             self.pos = start;
             return Ok(feet);
         }
@@ -1875,7 +1895,7 @@ fn parse<N: Number>(
         }
         return Err(DocError::Expr("empty expression".into()));
     }
-    let mut p = Parser { toks, spans, pos: 0, lookup, members, depth: 0, defaults };
+    let mut p = Parser { toks, spans, pos: 0, lookup, members, depth: 0, defaults, not_inches: None };
     let v = p.expr()?;
     if p.pos < p.toks.len() {
         return Err(DocError::Expr(format!("unexpected input in `{s}`")));
@@ -3450,6 +3470,34 @@ mod tests {
         ] {
             assert!((rem(e) - want).abs() < 1e-9 * want.abs().max(1.0), "{e} gave {}", rem(e));
         }
+    }
+
+    /// Feet followed by inches that come to no length are read once more as a product. Nested,
+    /// each level did both readings afresh, so the work doubled with every level.
+    #[test]
+    fn nested_feet_and_inches_are_read_once_a_level() {
+        let no_names = |_: &str| Err(DocError::Expr("no names".into()));
+        let nested = |levels: usize| (0..levels).fold("0".to_string(), |s, _| format!("0 ft 1 in^({s}) / 1 ft"));
+        let operands = |levels: usize| {
+            OPERANDS_READ.with(|n| n.set(0));
+            assert!(eval_with(&nested(levels), &no_names).unwrap().unitless());
+            OPERANDS_READ.with(|n| n.get())
+        };
+        // The small sizes first: read twice a level, 28 levels would not end.
+        let (few, some) = (operands(7), operands(14));
+        assert!(few > 0 && some <= 2 * few && operands(28) <= 4 * few, "{few}, {some}");
+        // As before: a power of an inch multiplies, a length adds.
+        for (text, value) in [("5 ft 3 in", 1600.2), ("5 ft 3 1/2 in", 1612.9), ("2 ft 3 in^2 / 1 in^2", 1828.8), ("-1 ft 6 in", -457.2)] {
+            assert!((eval_with(text, &no_names).unwrap().v - value).abs() < 1e-9, "{text}");
+        }
+        // The operand after the feet is read once, so a name in it is looked up once.
+        let asked = std::cell::Cell::new(0);
+        let two = |_: &str| {
+            asked.set(asked.get() + 1);
+            Ok(Value::num(2.0))
+        };
+        assert!(eval_with("1 ft 1 in^w", &two).is_ok());
+        assert_eq!(asked.get(), 1);
     }
 
     #[test]
