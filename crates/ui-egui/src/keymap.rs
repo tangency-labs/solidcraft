@@ -86,6 +86,8 @@ pub struct Keymap {
     recording_level: bool,
     /// The Keep level key that is down, when it is not a modifier (`level_key::track`).
     pub(crate) level_down: Option<egui::Key>,
+    /// The X, Y and Z keys pressed during an orbit drag (`axis_orbit::track`).
+    pub(crate) axis_keys: crate::prefs::axis_orbit::Keys,
     /// Why that row refused the last key pressed.
     pub(crate) level_error: Option<String>,
 }
