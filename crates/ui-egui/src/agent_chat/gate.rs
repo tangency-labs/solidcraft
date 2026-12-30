@@ -266,6 +266,8 @@ fn reads_only(id: &str) -> bool {
                 | "library.entry.picks"
                 | "motion.load_case"
                 | "canvas.check_dimensions"
+                | "tolerance.study.evaluate"
+                | "tolerance.study.simulate"
         )
 }
 
