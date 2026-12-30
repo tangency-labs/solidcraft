@@ -65,6 +65,11 @@ impl Range {
         if high > self.high { self } else { Range { high, ends: [low, reached && (high < self.high || was)], ..self } }
     }
 
+    /// The range with both ends `by` further up.
+    pub(crate) fn shifted(self, by: f64) -> Range {
+        Range { low: self.low + by, high: self.high + by, ..self }
+    }
+
     /// The range whose ends that may not be reached a pull stops at least `short` of.
     pub(crate) fn short(self, short: f64) -> Range {
         Range { short, ..self }

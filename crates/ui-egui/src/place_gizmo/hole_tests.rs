@@ -742,6 +742,47 @@ fn the_wall_of_a_hole_stops_above_zero_and_at_its_recess() {
     }
 }
 
+/// Gives the open Hole window a print allowance.
+fn allow(h: &mut Harness, allowance: &str) {
+    let Some(Kind::Hole { opts, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("the Hole window") };
+    opts.allowance = allowance.into();
+    h.settle();
+}
+
+/// The arrow stands at the wall as it is cut, with the print allowance, and the field keeps the
+/// diameter without it: 2 mm allowed on 6 mm is 8 mm, and pulled 2 mm outwards 10 + 2 mm.
+#[test]
+fn the_wall_of_a_hole_with_an_allowance_is_where_it_is_cut() {
+    use std::f64::consts::PI;
+    let mut h = holed(|_| ());
+    let way = right(&h);
+    let before = handle_at("size:diameter").expect("the arrow");
+    allow(&mut h, "2 mm");
+    h.frames(1);
+    let after = handle_at("size:diameter").expect("the arrow");
+    let (from, to) = (screen(&mut h, MIDDLE), screen(&mut h, MIDDLE + way));
+    assert!((f64::from(after.x - before.x) - (to[0] - from[0])).abs() < 0.5, "1 mm to the right: {before:?} to {after:?}");
+    assert_eq!(size(&mut h, "diameter"), "6 mm");
+    pull(&mut h, "diameter", way * 2.0);
+    assert_eq!(size(&mut h, "diameter"), "10 mm");
+    ok(&mut h);
+    // 12 mm through 10 mm of plate.
+    assert!((volume(&mut h) - (16_000.0 - 360.0 * PI)).abs() < 0.05, "{}", volume(&mut h));
+
+    // The bore as cut stays narrower than a counterbore of 11 mm, and above zero.
+    let counterbore = |k: &mut Kind| {
+        let Kind::Hole { kind, cb_diameter, cb_depth, .. } = k else { return };
+        (*kind, *cb_diameter, *cb_depth) = (1, "11 mm".into(), "4 mm".into());
+    };
+    for (allowance, by, stops) in [("2 mm", 30.0, "8 mm"), ("-2 mm", 30.0, "12 mm"), ("2 mm", -30.0, "1 mm"), ("-2 mm", -30.0, "3 mm")] {
+        let mut h = holed(counterbore);
+        allow(&mut h, allowance);
+        pull(&mut h, "diameter", way * by);
+        assert_eq!(size(&mut h, "diameter"), stops, "{allowance} allowed, pulled by {by}");
+        ok(&mut h);
+    }
+}
+
 /// The size of a tapped or a clearance hole comes from the list, and a formula is not replaced.
 #[test]
 fn a_hole_sized_by_a_list_or_a_formula_has_no_diameter_arrow() {

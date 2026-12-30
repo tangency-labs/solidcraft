@@ -17,7 +17,7 @@ use solidcraft_engine::geom::PlaneGeom as _;
 
 use super::{SHORTEST, Stand, arrow_id, first_inks, pull, pulling, side, wall};
 use crate::SolveApp;
-use crate::canvas::{ARROW_STUB, ARROW_TIP, BoxPlace, arrow_ends, arrow_grab, field_takes_keyboard, px_length, second_inks};
+use crate::canvas::{ARROW_SHORTEST, ARROW_TIP, BoxPlace, arrow_ends, arrow_grab, arrow_scale, field_takes_keyboard, px_length, second_inks};
 use crate::dialogs::{Dialog, Kind};
 use crate::place_gizmo::hole::sizes::{CB_DEPTH, CB_DIAMETER, CS_ANGLE, CS_DIAMETER, DIAMETER, Seen, Sides, label, sizes, text, text_mut};
 use crate::place_gizmo::primitive::sizes::Size;
@@ -27,7 +27,8 @@ use crate::viewport::Proj;
 /// the window's main one.
 const RECESS: [&str; 4] = [CB_DIAMETER, CB_DEPTH, CS_DIAMETER, CS_ANGLE];
 
-/// Grips nearer to each other than this (logical points) cannot be told apart.
+/// Grips nearer to each other than this (logical points) cannot be told apart, or than this times
+/// their scale where arrows are drawn larger.
 const APART: f32 = 24.0;
 
 /// How far past the upper edge of a countersink the grip of its angle is (logical points): a step
@@ -83,13 +84,14 @@ pub(in crate::canvas) fn show(
     let sight = proj.to_screen(centre).map_or(-back, |p| proj.ray(p).1);
     let sizes = sizes(app, d, centre, out, Seen { side: way, sight, up });
     let ctx = ui.ctx().clone();
+    let scale = arrow_scale(&ctx);
     let stands: Vec<_> = sizes.walls.iter().map(|size| stand(app, &ctx, proj, d, size)).collect();
     let grip = sizes.sides.and_then(|sides| Grip::new(app, proj, sides));
-    let depth = depth_line(app, proj, d, centre, out);
+    let depth = depth_line(app, proj, d, centre, out, scale);
     // The handles that would be drawn, by their tips.
     let mut tips: Vec<(&str, Pos2)> = sizes.walls.iter().zip(&stands).filter_map(|(size, s)| Some((size.key, s.as_ref()?.1))).collect();
     tips.extend(grip.as_ref().map(|grip| (CS_ANGLE, grip.tip)));
-    let only = alone(&tips, depth.map(|(_, tip)| tip), || held(&ctx).or_else(|| focused(&ctx)));
+    let only = alone(&tips, depth.map(|(_, tip)| tip), APART * scale.max(1.0), || held(&ctx).or_else(|| focused(&ctx)));
     let shown = |key: &str| match only {
         Alone::No => true,
         Alone::Hole => key == DIAMETER,
@@ -97,7 +99,7 @@ pub(in crate::canvas) fn show(
     };
     drawn.no_depth = matches!(only, Alone::Size(_));
     if !drawn.no_depth {
-        drawn.covered.extend(depth.map(|(tail, tip)| arrow_grab(tail, tip)));
+        drawn.covered.extend(depth.map(|(tail, tip)| arrow_grab(tail, tip, scale)));
     }
     let id = Id::unique("sc_hole_size_pulled");
     let before = ctx.data(|m| m.get_temp::<Pulled>(id)).filter(|p| p.opened == d.opened);
@@ -109,7 +111,7 @@ pub(in crate::canvas) fn show(
             let ink = if size.key == DIAMETER { first_inks() } else { second_inks() };
             keep_parameter(app, d, size.key, ValueKind::Length, |d| pull(app, ui, painter, proj, d, size, stand, ink, grid_ctx))
         });
-        drawn.covered.extend(line.map(|(tail, tip)| arrow_grab(tail, tip)));
+        drawn.covered.extend(line.map(|(tail, tip)| arrow_grab(tail, tip, scale)));
         if size.key == DIAMETER {
             drawn.bore_tip = line.map(|(_, tip)| tip);
         }
@@ -177,7 +179,8 @@ fn keep_parameter<R>(app: &SolveApp, d: &mut Dialog, key: &str, kind: ValueKind,
 /// to its wall it had.
 fn stand(app: &SolveApp, ctx: &egui::Context, proj: &Proj, d: &Dialog, size: &Size) -> Option<(Stand, Pos2)> {
     let l = size.mm.filter(|_| size.plain)?;
-    let min = |clear: f32| px_length(proj, app.cam.half_height(), ARROW_STUB + clear);
+    let shortest = ARROW_SHORTEST * arrow_scale(ctx);
+    let min = |clear: f32| px_length(proj, app.cam.half_height(), shortest + clear);
     let held = crate::motion::primary_dragging(ctx, arrow_id(size.key));
     if size.key == CB_DEPTH {
         let (tail, tip) = arrow_ends(size.wall.base, size.wall.dir, l, min(0.0), false);
@@ -200,9 +203,9 @@ fn stand(app: &SolveApp, ctx: &egui::Context, proj: &Proj, d: &Dialog, size: &Si
 
 /// The Depth arrow the window has beside these (`canvas::draw`): its tail and its tip, unless it
 /// points at the viewer.
-fn depth_line(app: &SolveApp, proj: &Proj, d: &Dialog, centre: Vec3, out: Vec3) -> Option<(Pos2, Pos2)> {
+fn depth_line(app: &SolveApp, proj: &Proj, d: &Dialog, centre: Vec3, out: Vec3, scale: f32) -> Option<(Pos2, Pos2)> {
     let l = crate::hole_params::depth(&app.session.doc, &d.kind)?;
-    let (tail, tip) = arrow_ends(centre, -out, l, px_length(proj, app.cam.half_height(), ARROW_STUB), false);
+    let (tail, tip) = arrow_ends(centre, -out, l, px_length(proj, app.cam.half_height(), ARROW_SHORTEST * scale), false);
     let (tail, tip) = (proj.to_screen(tail)?, proj.to_screen(tip)?);
     ((tip - tail).length() >= SHORTEST).then_some((tail, tip))
 }
@@ -218,16 +221,16 @@ enum Alone {
     Size(&'static str),
 }
 
-/// Whether two of the grips at `tips`, and Depth's at `depth`, are nearer than [`APART`], and which
+/// Whether two of the grips at `tips`, and Depth's at `depth`, are nearer than `apart`, and which
 /// then stay: that of the size `wanted` names, if it is a recess's that has one.
-fn alone(tips: &[(&str, Pos2)], depth: Option<Pos2>, wanted: impl FnOnce() -> Option<&'static str>) -> Alone {
+fn alone(tips: &[(&str, Pos2)], depth: Option<Pos2>, apart: f32, wanted: impl FnOnce() -> Option<&'static str>) -> Alone {
     let mut all: Vec<Pos2> = tips.iter().map(|(_, tip)| *tip).collect();
     // A simple hole's two arrows, and the Depth arrow alone, are as they are.
     if !tips.iter().any(|(key, _)| *key != DIAMETER) {
         return Alone::No;
     }
     all.extend(depth);
-    let near = all.iter().enumerate().any(|(i, a)| all.iter().skip(i + 1).any(|b| (*a - *b).length() < APART));
+    let near = all.iter().enumerate().any(|(i, a)| all.iter().skip(i + 1).any(|b| (*a - *b).length() < apart));
     if !near {
         return Alone::No;
     }
@@ -295,11 +298,12 @@ fn value_box(
 ) -> Option<egui::Rect> {
     use crate::canvas::{box_place, box_size, clear_of_dialog, keep_in_view, past_arrow, value_box_in};
     let ids = box_ids(pulled.key);
+    let scale = arrow_scale(ui.ctx());
     let label = label(&d.kind, pulled.key);
     let mut obstacles = crate::place_gizmo::value_box_obstacles(app, d);
     obstacles.extend_from_slice(covered);
-    let place = BoxPlace { handles: Some(arrow_grab(tail, tip)), handle_obstacles: &obstacles, ..box_place(app, proj) };
-    let rect = keep_in_view(past_arrow(tail, tip, box_size(ui, ids.0, label, None)), place.view);
+    let place = BoxPlace { handles: Some(arrow_grab(tail, tip, scale)), handle_obstacles: &obstacles, ..box_place(app, proj) };
+    let rect = keep_in_view(past_arrow(tail, tip, box_size(ui, ids.0, label, None), scale), place.view);
     let rect = crate::place_gizmo::yield_box_in(ui, ids.0, tip, clear_of_dialog(rect, place));
     let text = text_mut(&mut d.kind, pulled.key)?;
     let field = value_box_in(ui, ids, label, text, (rect.min, egui::Align2::LEFT_TOP), pulled.held, false, BoxPlace { dialog: None, ..place })?;
@@ -394,15 +398,15 @@ mod tests {
         let at = |x: f32, y: f32| Pos2::new(x, y);
         let depth = Some(at(0.0, 40.0));
         let far = [(DIAMETER, at(50.0, 0.0)), (CB_DIAMETER, at(0.0, -50.0)), (CB_DEPTH, at(-24.0, 40.0))];
-        assert_eq!(alone(&far, depth, || Some(CB_DEPTH)), Alone::No, "24 apart is enough");
+        assert_eq!(alone(&far, depth, APART, || Some(CB_DEPTH)), Alone::No, "24 apart is enough");
         let mut near = far;
         near[2].1.x = -23.0;
-        assert_eq!(alone(&near, depth, || None), Alone::Hole);
-        assert_eq!(alone(&near, depth, || Some(CB_DEPTH)), Alone::Size(CB_DEPTH));
-        assert_eq!(alone(&near, depth, || Some(CS_ANGLE)), Alone::Hole, "a value without a handle here");
+        assert_eq!(alone(&near, depth, APART, || None), Alone::Hole);
+        assert_eq!(alone(&near, depth, APART, || Some(CB_DEPTH)), Alone::Size(CB_DEPTH));
+        assert_eq!(alone(&near, depth, APART, || Some(CS_ANGLE)), Alone::Hole, "a value without a handle here");
         // Without the Depth arrow (seen along the hole) nothing meets.
-        assert_eq!(alone(&near, None, || None), Alone::No);
+        assert_eq!(alone(&near, None, APART, || None), Alone::No);
         // A simple hole keeps both of its arrows, however near they come.
-        assert_eq!(alone(&[(DIAMETER, at(0.0, 30.0))], depth, || None), Alone::No);
+        assert_eq!(alone(&[(DIAMETER, at(0.0, 30.0))], depth, APART, || None), Alone::No);
     }
 }

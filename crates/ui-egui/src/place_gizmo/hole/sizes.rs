@@ -16,7 +16,7 @@ use solidcraft_engine::{Sel, Session};
 use crate::SolveApp;
 use crate::dialogs::targets::TARGETS;
 use crate::dialogs::{Dialog, Kind, TO_OBJECT, resolve_sel_body_names, sels, to_object_on};
-use crate::dialogs_hole::{Dim, bore_diameter, far_side_offered};
+use crate::dialogs_hole::{Dim, allowance_mm, bore_diameter, far_side_offered, recess_diameter};
 use crate::place_gizmo::primitive::sizes::{Range, Size};
 
 /// The sizes: the bore's diameter, then those of a counterbore and of a countersink.
@@ -203,6 +203,7 @@ pub(crate) fn sizes(app: &SolveApp, d: &Dialog, centre: Vec3, out: Vec3, seen: S
     let mut add = |key: &'static str, text: &str, mm: Option<f64>, wall: SizeWall, range: Range| {
         sizes.walls.push(Size { key, wall, range, mm, plain: mm.is_some() && plain(text, ValueKind::Length) });
     };
+    // As it is cut, with its print allowance (#36051); so are the recess's.
     let wide = bore_diameter(doc, diameter, opts, &eval);
     let bore = Bore { centre, out, side: seen.side, diameter: wide.unwrap_or(0.0) };
     let to_object = to_object_on(&d.inputs);
@@ -232,7 +233,7 @@ pub(crate) fn sizes(app: &SolveApp, d: &Dialog, centre: Vec3, out: Vec3, seen: S
     let mut near = None;
     match *kind {
         1 => {
-            let (top, deep) = (length(cb_diameter), length(cb_depth));
+            let (top, deep) = (recess_diameter(doc, opts, 1, cb_diameter, &eval), length(cb_depth));
             let (edge, reached) = if layers > 0.0 { (BRIDGED, true) } else { (0.0, false) };
             add(CB_DIAMETER, cb_diameter, top, bore.edge(seen.sight, seen.up), Range::ABOVE_ZERO.from(bore.diameter + edge, reached));
             // The hole goes on below its counterbore, under the two layers of a bridge.
@@ -245,7 +246,7 @@ pub(crate) fn sizes(app: &SolveApp, d: &Dialog, centre: Vec3, out: Vec3, seen: S
             }
         }
         2 => {
-            let top = length(cs_diameter);
+            let top = recess_diameter(doc, opts, 2, cs_diameter, &eval);
             let pocket = length(&opts.head_clearance).unwrap_or(0.0);
             let angle = eval(cs_angle, ValueKind::Angle);
             let seat = angle.and_then(|angle| Seat::cone(&bore, top?, angle, pocket));
@@ -283,7 +284,13 @@ pub(crate) fn sizes(app: &SolveApp, d: &Dialog, centre: Vec3, out: Vec3, seen: S
     }
     // A tapped hole's diameter comes from its thread, a clearance hole's from its bolt.
     if !opts.tapped && !opts.clearance {
-        add(DIAMETER, diameter, wide, bore.wall(from), range);
+        // The field holds the diameter without the allowance: the wall stands past it by the
+        // allowance, and the ends of its range are as much lower.
+        let allowance = allowance_mm(doc, opts);
+        let mut wall = bore.wall(from);
+        wall.base = wall.at(allowance);
+        let typed = wide.and_then(|_| length(diameter));
+        add(DIAMETER, diameter, typed, wall, range.shifted(-allowance).from(0.0, false));
     }
     sizes.sides = sides;
     sizes
