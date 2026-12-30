@@ -34,8 +34,8 @@ fn the_check_takes_what_the_schema_allows() {
     }
 }
 
-/// `inspect.undercuts` replies with `Undercuts`: a part with an undercut, one that is clear, one
-/// with a curved face and one the limit ends. In Warn, without warnings.
+/// `inspect.undercuts` replies with `Undercuts`: a part with an undercut, one that is clear, a
+/// curved one and one the limit ends. In Warn, without warnings.
 #[test]
 fn undercuts_replies_match_its_output_schema() {
     let schema = output_schema_for::<Undercuts>();
@@ -46,7 +46,7 @@ fn undercuts_replies_match_its_output_schema() {
     for (parts, p, filled) in [
         (vec![block.clone(), hole], json!({}), "undercuts"),
         (vec![block.clone()], json!({"pull": [1, 1, 1], "body": "Block"}), ""),
-        (vec![ball], json!({}), "unchecked"),
+        (vec![ball], json!({}), "coarser_faces"),
         (vec![block], json!({"max_steps": 1}), "unchecked"),
     ] {
         let mut s = crate::schema::tests::session_at(ParamCheck::Warn);

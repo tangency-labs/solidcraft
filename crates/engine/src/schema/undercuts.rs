@@ -36,7 +36,8 @@ pub struct UndercutAreas {
     pub straight: f64,
     /// Can't come free.
     pub undercut: f64,
-    /// An undercut no larger than the method's own error: it may be real or not.
+    /// An undercut no larger than the method's own error, or under 1% of a face that is neither
+    /// flat nor a round cylinder: it may be real or not.
     pub possible_undercut: f64,
     /// Lies in a hollow without a way out.
     pub sealed: f64,
@@ -62,7 +63,8 @@ pub struct UndercutFace {
     /// Whether the face's areas are approximate.
     pub approximate: bool,
     /// An estimate, not a bound, of how far off `area_mm2` is, in mm²: 0 when it is exact,
-    /// `null` when it could not be worked out.
+    /// `null` when it could not be worked out, and on every face that is neither flat nor a round
+    /// cylinder.
     pub error_estimate_mm2: Option<f64>,
 }
 
@@ -70,12 +72,10 @@ pub struct UndercutFace {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum UncheckedReason {
-    /// It is neither flat nor a round cylinder. One in a hollow without a way out is listed
-    /// under `sealed` instead.
-    CurvedFace,
     /// The face or one of its edges can't be read, or its outline has a gap.
     Unreadable,
-    /// Its outline doesn't match its surface or its area.
+    /// Its outline doesn't match its surface or its area, or what could be read of a curved face
+    /// doesn't add up to it.
     NotCovered,
     /// A face that is itself unchecked may block it.
     BehindUnchecked,
@@ -94,6 +94,15 @@ pub struct UncheckedFace {
     pub reason: UncheckedReason,
 }
 
+/// A face where "free" is coarser than usual.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct CoarserFace {
+    /// The face's index, as in `model.faces`.
+    pub face: usize,
+    /// "Free" means free down to this size on this face, in mm.
+    pub free_tolerance_mm: f64,
+}
+
 /// `inspect.undercuts`'s reply.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct Undercuts {
@@ -107,14 +116,17 @@ pub struct Undercuts {
     pub undercuts: Vec<UndercutFace>,
     /// The faces to look at: the area found may be a real undercut or the method's own error.
     pub possible_undercuts: Vec<UndercutFace>,
-    /// The faces of hollows without a way out, by index, curved ones too.
+    /// The faces of hollows without a way out, by index.
     pub sealed: Vec<usize>,
     /// The faces, or parts of faces, that could not be judged.
     pub unchecked: Vec<UncheckedFace>,
-    /// "Free" means free down to this size, in mm. It is 0.004, and more where a tall wall
-    /// leans a little off the pull. Beside a sharp inner corner or a round face a wider strip
-    /// of a wall can be missed.
+    /// "Free" means free down to this size, in mm: 0.004, but on the faces in `coarser_faces`.
+    /// Beside a sharp inner corner or a round face a wider strip of a wall can be missed.
     pub free_tolerance_mm: f64,
+    /// The faces where "free" is coarser than that: cones, balls, rings and free-form faces
+    /// with 0.2 or a little more, what lies near them, and tall walls that lean a little off the
+    /// pull.
+    pub coarser_faces: Vec<CoarserFace>,
     /// The steps the check took.
     pub steps: u64,
     /// The limit on the work ran out. `unchecked` may still be empty, when only the work on the

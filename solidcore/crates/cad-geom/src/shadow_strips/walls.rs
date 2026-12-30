@@ -16,8 +16,9 @@ use super::{Halt, Patch, Poll, Shape, Tolerances, View, around};
 use crate::det;
 use crate::vec_geom::{EPS, Vec3Geom as _};
 
-/// How many of a blocker's outline errors off the wall it is looked up. Closer, a blocker that
-/// ends at the wall could be missed.
+/// How many outline errors off the wall a blocker is looked up: its own, or the wall's where that
+/// is the larger. Closer, a blocker that ends at the wall could be missed, or the place could lie
+/// inside a round wall that is made of flat pieces.
 pub(super) const OFF: f64 = 3.0;
 
 /// A box is looked up here as well, in the wall's own outline errors. Its bounds are exact, and
@@ -93,7 +94,7 @@ fn stuck_by(
         tol.overlap
     };
     out.lean = wall.lean;
-    let mut near = wall.near(view.up, above, below, tol.height);
+    let mut near = wall.near(view.up, above, below, tol, piece);
     for blocker in &mut near {
         let edges = &blocker.seen.edges;
         poll.tick(count(edges.len()))?;
@@ -192,7 +193,7 @@ fn stuck_by(
                 run: [from, to],
                 scale: wall.course.scale(),
                 spans: &spans,
-                height: tol.height,
+                height: tol.height_if(piece || over.iter().any(|b| b.seen.piece)),
                 sure: stepped && long > tol.overlap,
             };
             known.add(&part, &read, poll)?;
@@ -396,11 +397,7 @@ struct Wall {
 impl Wall {
     /// `None` when the wall, the view or a tolerance can't be used.
     fn of(patch: &Patch, view: &View, tol: &Tolerances) -> Option<Wall> {
-        let finite = view.is_finite()
-            && patch.is_finite()
-            && [tol.angle, tol.height, tol.overlap]
-                .iter()
-                .all(|t| t.is_finite());
+        let finite = view.is_finite() && patch.is_finite() && tol.is_finite();
         let short = patch.rings.is_empty() || patch.rings.iter().any(|ring| ring.len() < 2);
         if !finite || short || patch.error < 0.0 || !is_wall(&patch.shape, view.up, tol.angle) {
             return None;
@@ -506,7 +503,8 @@ impl Wall {
         up: Vec3,
         above: &[&'a Seen],
         below: &[&'a Seen],
-        height: f64,
+        tol: &Tolerances,
+        piece: bool,
     ) -> Vec<Near<'a>> {
         let blockers = above
             .iter()
@@ -514,15 +512,16 @@ impl Wall {
             .chain(below.iter().map(|&seen| (seen, false)));
         blockers
             .flat_map(|(seen, above)| {
+                let error = self.error.max(0.0);
                 if matches!(seen.shape, Shape::Box) {
-                    let error = self.error.max(0.0);
                     [Some(OFF * error), Some(BOX_OFF * error)].map(|off| (seen, above, off))
                 } else {
-                    [Some(OFF * seen.error.max(0.0)), None].map(|off| (seen, above, off))
+                    [Some(OFF * seen.error.max(error)), None].map(|off| (seen, above, off))
                 }
             })
             .filter_map(|(seen, above, off)| {
                 let off = off?;
+                let height = tol.height_if(piece || seen.piece);
                 let reaches = if above {
                     seen.high > self.low + height
                 } else {

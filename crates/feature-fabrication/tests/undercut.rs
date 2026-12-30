@@ -1,18 +1,19 @@
 //! Undercut checks of whole bodies, against areas worked out by hand (mm²).
 #![allow(clippy::unwrap_used)]
 
-use std::f64::consts::PI;
+use std::f64::consts::{PI, TAU};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use cad_geom::det::DetMath;
 use cad_geom::vec_geom::Vec3Geom;
-use cad_values::Vec3;
-use solidcraft_feature_fabrication::undercut::{FaceUndercut, Reason, Undercuts, report_body};
+use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
+use solidcraft_feature_fabrication::undercut::{FREE_TOLERANCE, FaceUndercut, Reason, Undercuts, report_body};
 use solidcraft_kernel::ops::transform;
 use solidcraft_kernel::query::Query;
 use solidcraft_kernel::{
-    Body, BoolOp, FaceSurface, KernelError, Stop, as_surface, boolean, box_solid, cylinder, face_surface, join_apart, mesh_body, sphere, step_import,
+    Body, BoolOp, FaceSurface, KernelError, Stop, as_surface, boolean, box_solid, cylinder, extrude, face_surface, join_apart, mesh_body, revolve,
+    sphere, step_import, torus,
 };
 use solidcraft_kernel_api::watch::{Watch, watching};
 
@@ -48,7 +49,6 @@ fn groups(f: &FaceUndercut) -> [f64; 7] {
 /// negative or not finite, blockers are in order, and a place is given with every undercut.
 fn sound(body: &Body, report: &Undercuts) {
     assert_eq!(report.faces.len(), body.face_count());
-    assert_eq!(report.free_tolerance, 0.004);
     for (i, f) in report.faces.iter().enumerate() {
         assert!(groups(f).iter().chain(&f.error).chain(&f.area).chain(f.at.iter().flatten()).all(|n| n.is_finite()), "face {i}: {f:?}");
         assert!(groups(f).iter().chain(&f.error).all(|n| *n >= 0.0), "face {i}: {f:?}");
@@ -60,6 +60,8 @@ fn sound(body: &Body, report: &Undercuts) {
         assert_eq!((f.at.is_some(), !f.blocked_by.is_empty()), (found, found), "face {i}: {f:?}");
         assert_eq!(f.reason.is_some(), f.unchecked > 0.0 || f.area.is_none(), "face {i}: {f:?}");
         assert!(f.approximate || f.error.is_none_or(|e| e == 0.0), "face {i}: {f:?}");
+        // What is free says down to what size.
+        assert!(f.free_tolerance >= 0.004 || f.side_a + f.side_b + f.straight == 0.0, "face {i}: {f:?}");
     }
 }
 
@@ -346,7 +348,8 @@ fn the_coarser_pass_does_not_confirm_a_sliver() {
 #[test]
 fn a_tall_wall_that_leans_makes_free_coarser() {
     let tall = block([0.0; 3], [10.0, 10.0, 3400.0]);
-    let free = |body: &Body, pull: [f64; 3]| report_body(body, pull, None).unwrap().free_tolerance;
+    let free = |body: &Body, pull: [f64; 3]| check(body, pull).faces.iter().map(|f| f.free_tolerance).fold(0.0, f64::max);
+    assert_eq!(FREE_TOLERANCE, 0.004);
     // 0.004 + 0.9e-6 × 3400.
     near(free(&tall, [0.9e-6, 0.0, 1.0]), 0.00706, 1e-8);
     assert_eq!(free(&tall, Z), 0.004);
@@ -416,15 +419,19 @@ fn an_arm_is_free_along_its_side() {
     assert_eq!(totals(&report)[3..], [0.0; 4]);
 }
 
-/// A ball over a plate leaves only what its box covers unchecked, however small that is.
+/// A ball over a plate shades only what lies under it, however small that is.
 #[test]
-fn a_small_curved_face_leaves_its_shadow_unchecked() {
+fn a_small_ball_shades_only_what_lies_under_it() {
     let body = join_apart(&[block([0.0; 3], [100.0, 100.0, 5.0]), sphere(v(50.0, 50.0, 10.0), 1.0).unwrap()]).unwrap().unwrap();
     let report = check(&body, Z);
-    let behind = faces(&report, |f| f.reason == Some(Reason::BehindUnchecked));
-    // The plate's top: the ball isn't in the way of its underside.
-    let [top] = behind[..] else { panic!("{report:#?}") };
-    near(report.faces[top].unchecked, 4.0, 0.05);
+    // The plate's top, π × 1², and the ball's lower half, 2π × 1²: nothing is in the way of the
+    // plate's underside.
+    let stuck = faces(&report, |f| f.undercut > 0.0);
+    assert_eq!(stuck.len(), 2, "{report:#?}");
+    let top = &report.faces[*stuck.iter().max_by(|a, b| report.faces[**a].area.unwrap().total_cmp(&report.faces[**b].area.unwrap())).unwrap()];
+    near(top.undercut, PI, 0.02 * PI);
+    near(totals(&report)[3], 3.0 * PI, 0.02 * 3.0 * PI);
+    assert_eq!(totals(&report)[4..], [0.0; 3]);
 }
 
 #[test]
@@ -436,10 +443,11 @@ fn one_solid_shades_another() {
 
 #[test]
 fn moving_the_body_changes_nothing() {
-    let body = jar();
-    let moved = transform(&body, v(1e4, -2e4, 5e3), Vec3::ZERO, Vec3::Z, 0.0).unwrap();
-    for (got, want) in totals(&check(&moved, Z)).iter().zip(totals(&check(&body, Z))) {
-        near(*got, want, 1e-3 * want);
+    for body in [jar(), ball_on_a_post()] {
+        let moved = transform(&body, v(1e4, -2e4, 5e3), Vec3::ZERO, Vec3::Z, 0.0).unwrap();
+        for (got, want) in totals(&check(&moved, Z)).iter().zip(totals(&check(&body, Z))) {
+            near(*got, want, 1e-3 * want);
+        }
     }
 }
 
@@ -524,25 +532,151 @@ fn an_outline_with_a_gap_is_unreadable() {
     assert_eq!(totals(&report)[3..6], [0.0; 3]);
 }
 
-#[test]
-fn a_curved_face_is_unchecked_not_fine() {
+/// Plate 60 × 60 × 5, a post of radius 3 on it and a ball of radius 10 at the post's top end.
+fn ball_on_a_post() -> Body {
     let plate = join(&block([0.0; 3], [60.0, 60.0, 5.0]), &rod(30.0, 30.0, [4.0, 30.0], 3.0));
-    let body = join(&plate, &sphere(v(30.0, 30.0, 30.0), 10.0).unwrap());
+    join(&plate, &sphere(v(30.0, 30.0, 30.0), 10.0).unwrap())
+}
+
+/// The section with these corners `[x, z]`, turned round the axis Z.
+fn turned(corners: &[[f64; 2]]) -> Body {
+    let corners: Vec<Vec2> = corners.iter().map(|&[x, z]| Vec2::new(x, z)).collect();
+    let section = Region2 { outer: Loop2::polygon(&corners), holes: Vec::new() };
+    let plane = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+    revolve(&plane, &[section], Vec2::ZERO, Vec2::new(0.0, 1.0), TAU).unwrap().remove(0)
+}
+
+/// Box 40 × 40 × 20 with a round cavity, 10 wide at its floor z = 5 and 5 at the top (radii).
+fn tapered_cavity() -> Body {
+    // Cut 5 further up than the top: the radius falls by 1 for each 3 up.
+    let tool = turned(&[[0.0, 5.0], [10.0, 5.0], [5.0 - 5.0 / 3.0, 25.0], [0.0, 25.0]]);
+    cut(&block([-20.0, -20.0, 0.0], [40.0, 40.0, 20.0]), &tool)
+}
+
+/// An upright cylinder with an ellipse of half axes `a` and `b` for its section.
+fn oval(a: f64, b: f64, z: [f64; 2]) -> Body {
+    let quarter = |from: [f64; 2], apex: [f64; 2], to: [f64; 2]| {
+        let [a, apex, b] = [from, apex, to].map(|[x, y]| Vec2::new(x, y));
+        Seg2::Conic { a, apex, b, w: 0.5f64.sqrt() }
+    };
+    let segs = vec![
+        quarter([a, 0.0], [a, b], [0.0, b]),
+        quarter([0.0, b], [-a, b], [-a, 0.0]),
+        quarter([-a, 0.0], [-a, -b], [0.0, -b]),
+        quarter([0.0, -b], [a, -b], [a, 0.0]),
+    ];
+    let section = Region2 { outer: Loop2 { segs }, holes: Vec::new() };
+    let plane = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Y };
+    extrude(&plane, &[section], z[0], z[1]).unwrap().remove(0)
+}
+
+/// The areas against `want`, within 1% of each and nothing at all where 0 is wanted: what is
+/// asked of parts with curved faces.
+fn about(report: &Undercuts, want: [f64; 7]) {
+    let got = totals(report);
+    for (g, w) in got.iter().zip(want) {
+        assert!((g - w).abs() <= 0.01 * w, "{got:?}, not {want:?}");
+    }
+}
+
+#[test]
+fn a_ball_is_never_undercut() {
+    let ball = sphere(v(0.0, 0.0, 0.0), 10.0).unwrap();
+    for pull in [Z, [1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [1.0, 2.0, 3.0], [0.3, -0.2, 1.0]] {
+        let report = check(&ball, pull);
+        // 2π × 10² each way.
+        about(&report, [628.32, 628.32, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        // 4 × 0.05.
+        assert!(report.faces.iter().all(|f| f.approximate && (f.free_tolerance - 0.2).abs() < 1e-3), "{pull:?}: {report:#?}");
+    }
+}
+
+/// Pulled along its axis a ring has a free half each way, 2π² × 20 × 5.
+#[test]
+fn a_ring_lying_flat_comes_free() {
+    let report = check(&torus(v(0.0, 0.0, 0.0), 20.0, 5.0).unwrap(), Z);
+    about(&report, [1973.92, 1973.92, 0.0, 0.0, 0.0, 0.0, 0.0]);
+}
+
+#[test]
+fn a_ball_on_a_post_shades_the_plate() {
+    let body = ball_on_a_post();
     let report = check(&body, Z);
-    let [a, b, _, undercut, possible, sealed, _] = totals(&report);
-    near(a, 3200.0, 1.6);
+    // The ball meets the post √(10² - 3²) = 9.539 under its middle. Stuck are the ball's lower half
+    // less the cap in the post, 2π × 10 × 9.539 = 599.38; the plate under it, π (10² - 3²) = 285.88;
+    // and the post between them, 2π × 3 × (25 - 9.539) = 291.43.
+    let [a, b, straight, undercut, possible, sealed, unchecked] = totals(&report);
+    near(undercut, 1176.69, 11.77);
+    assert_eq!([possible, sealed, unchecked], [0.0; 3]);
+    // The upper half of the ball, 2π × 10², and the plate's top less 10²π. Its underside. Its sides.
+    near(a, 3600.0 + 100.0 * PI, 39.1);
     near(b, 3600.0, 1.8);
-    assert_eq!([undercut, possible, sealed], [0.0; 3]);
-    // The plate under the ball's box 20 × 20, less the post.
-    let plate = faces(&report, |f| f.side_a > 0.0 && f.unchecked > 0.0);
-    let [plate] = plate[..] else { panic!("{plate:?}") };
-    assert_eq!(report.faces[plate].reason, Some(Reason::BehindUnchecked));
-    near(report.faces[plate].unchecked, 400.0 - 9.0 * PI, 0.2);
-    assert_eq!(faces(&report, |f| wholly(f, Reason::CurvedFace)).len(), 1);
-    // The post's wall, 6π (25 - √91) … up to the ball.
-    let wall = faces(&report, |f| wholly(f, Reason::BehindUnchecked));
-    let [wall] = wall[..] else { panic!("{wall:?}") };
-    near(report.faces[wall].unchecked, 6.0 * PI * (25.0 - 91f64.sqrt()), 0.01);
+    near(straight, 1200.0, 1e-6);
+    assert!(report.faces.iter().any(|f| f.approximate && f.undercut > 0.0));
+    let plate = faces(&report, |f| f.side_a > 0.0 && f.undercut > 0.0 && f.side_a > 1000.0);
+    let [plate] = plate[..] else { panic!("{report:#?}") };
+    assert!(report.faces[plate].approximate, "{:?}", report.faces[plate]);
+    near(report.faces[plate].undercut, 285.88, 2.86);
+    // How far off the flat face is can be told, and is told: the shadow is π (10² - 3²). Of the ball it can't.
+    let error = report.faces[plate].error.unwrap();
+    assert!((report.faces[plate].undercut - 91.0 * PI).abs() <= error && error < 2.86, "{error}");
+    let ball = faces(&report, |f| f.undercut > 0.0 && f.error.is_none());
+    let [ball] = ball[..] else { panic!("{report:#?}") };
+    near(report.faces[ball].undercut, 599.38, 5.99);
+    // The plate's top is near the ball; its underside and its sides have nothing over or under them.
+    assert_eq!(report.faces[plate].free_tolerance, 0.2);
+    assert_eq!(faces(&report, |f| f.free_tolerance == 0.004).len(), 5);
+}
+
+#[test]
+fn a_tapered_cavity_is_undercut() {
+    let report = check(&tapered_cavity(), Z);
+    // Its wall, π (10 + 5) √(15² + 5²) = 745.10, and its floor less the mouth, π (10² - 5²) = 235.62.
+    near(totals(&report)[3], 980.71, 9.81);
+    assert_eq!(totals(&report)[4..], [0.0; 3]);
+}
+
+/// The same wall widening upwards has nothing in its way.
+#[test]
+fn a_tapered_hole_that_widens_comes_free() {
+    let tool = turned(&[[0.0, 5.0], [5.0, 5.0], [10.0 + 5.0 / 3.0, 25.0], [0.0, 25.0]]);
+    let report = check(&cut(&block([-20.0, -20.0, 0.0], [40.0, 40.0, 20.0]), &tool), Z);
+    // The top less π 10², the floor π 5² and the wall 745.10.
+    about(&report, [1600.0 - 75.0 * PI + 745.10, 1600.0, 3200.0, 0.0, 0.0, 0.0, 0.0]);
+}
+
+/// A curved wall is made of flat pieces that cut its corners: looked up closer than they lie from
+/// the surface, it finds itself inside the post, and nothing over it.
+#[test]
+fn an_oval_post_under_a_cap_is_stuck() {
+    let plate = join(&block([-20.0, -20.0, 0.0], [40.0, 40.0, 5.0]), &oval(6.0, 4.0, [4.0, 21.0]));
+    let body = join(&plate, &rod(0.0, 0.0, [20.0, 25.0], 10.0));
+    let report = check(&body, Z);
+    // The post's girth is π (3 (6 + 4) - √((3 × 6 + 4) (6 + 3 × 4))) = 31.731, times 15 of height. Under the cap
+    // and on the plate π (10² - 6 × 4) each.
+    let want = 31.731 * 15.0 + 2.0 * 76.0 * PI;
+    near(totals(&report)[3], want, 0.01 * want);
+    assert_eq!(totals(&report)[4..], [0.0; 3]);
+}
+
+/// The coarser "free" of a curved face is for what lies near it, and not for the whole part.
+#[test]
+fn a_small_lip_beside_a_dome_is_still_found() {
+    let dome = join(&block([0.0; 3], [20.0; 3]), &sphere(v(10.0, 10.0, 20.0), 3.0).unwrap());
+    let lip = |z: f64| block([19.0, 0.0, z], [1.1, 20.0, 1.0]);
+    let body = join(&join(&dome, &lip(2.0)), &lip(10.0));
+    let report = check(&body, Z);
+    // Between the lips 20 × 7 of the wall, and the sides of the lips that face each other, 20 × 0.1.
+    near(totals(&report)[3], 144.0, 0.5);
+    let wall = faces(&report, |f| f.undercut > 100.0);
+    let [wall] = wall[..] else { panic!("{report:#?}") };
+    near(report.faces[wall].undercut, 140.0, 0.4);
+    assert_eq!(report.faces[wall].free_tolerance, 0.004);
+    let lips = faces(&report, |f| f.undercut > 0.0 && f.undercut < 100.0);
+    assert_eq!(lips.len(), 2, "{report:#?}");
+    for lip in lips {
+        near(report.faces[lip].undercut, 2.0, 0.02);
+    }
 }
 
 #[test]
@@ -670,12 +804,31 @@ fn a_spent_limit_leaves_whole_faces_unchecked() {
 /// Why a face isn't measured is known as soon as it is looked at, whatever ends the check later.
 #[test]
 fn a_limit_keeps_the_reasons_already_found() {
-    let body = join_apart(&[sphere(v(0.0, 0.0, 0.0), 5.0).unwrap(), block([20.0, 0.0, 0.0], [10.0; 3])]).unwrap().unwrap();
-    assert!(wholly(&check(&body, Z).faces[0], Reason::CurvedFace));
-    // One step is enough to look at the ball, the first face, and not at the next.
-    let report = checked(&body, Z, Some(1));
-    assert!(report.limit_reached && wholly(&report.faces[0], Reason::CurvedFace), "{report:#?}");
-    assert!(report.faces[1..].iter().all(|f| wholly(f, Reason::WorkLimit)));
+    let body = import(&fixture("tests/step-regressions/block_edge_off_its_face.step"));
+    let gapped = faces(&check(&body, Z), |f| wholly(f, Reason::Unreadable));
+    // Reading six faces takes a few hundred steps. Somewhere on the way one of the two is known to
+    // have a gap, and the rest isn't looked at.
+    let mut early = false;
+    for limit in 0..1000 {
+        let report = checked(&body, Z, Some(limit));
+        let known = faces(&report, |f| wholly(f, Reason::Unreadable));
+        assert!(known.iter().all(|f| gapped.contains(f)), "limit {limit}: {report:#?}");
+        let rest = faces(&report, |f| wholly(f, Reason::WorkLimit)).len();
+        early |= !known.is_empty() && known.len() + rest == body.face_count();
+    }
+    assert!(early);
+}
+
+/// While the ball is cut into pieces nobody knows yet what it covers, so no face is judged.
+#[test]
+fn a_limit_spent_on_the_pieces_leaves_everything_unchecked() {
+    let body = ball_on_a_post();
+    // A line across the ball counts as 50,000 steps, and it takes over a hundred lines.
+    for limit in [100_000, 500_000, 5_000_000] {
+        let report = checked(&body, Z, Some(limit));
+        assert!(report.limit_reached && report.steps == limit, "{limit}");
+        assert!(report.faces.iter().all(|f| wholly(f, Reason::WorkLimit)), "{limit}: {report:#?}");
+    }
 }
 
 /// A sealed face needs no work, so a limit takes nothing from it.

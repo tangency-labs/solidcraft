@@ -58,6 +58,11 @@ pub trait Trimmed {
     /// The surface at `[u, v]`, anywhere within the bounds, outside the outline too. `None` where
     /// it can't be read.
     fn read(&self, uv: [f64; 2]) -> Option<Reading>;
+    /// The steps that asking for the spans of one line counts as, where that takes much longer
+    /// than reading a place.
+    fn line_steps(&self) -> u32 {
+        1
+    }
 }
 
 /// A corner of a piece: a point of the surface, and the surface's own normal there, of length
@@ -77,13 +82,14 @@ pub struct Corner {
 ///
 /// `Ok(None)` when the face answered `None` anywhere, or gave a number that can't be used: it is
 /// unreadable, not smaller. So it is when `chord` or `turn` is not a finite number above 0.
-/// Where two neighbouring lines, as close as they get, still differ in their number of spans,
-/// what lies between them is left out: compare the area with the face's own.
+/// Where two neighbouring lines, as close as they get, still differ in their number of spans, or
+/// lie further than `chord` apart, what lies between them is left out: compare the area with the
+/// face's own.
 ///
 /// `Ok(None)` too when it would take more than `most` triangles, or lines with more than `most`
 /// spans between them: such a face can't be told. It is never cut short.
 ///
-/// It counts one step for each line and for each place read.
+/// It counts one step for each place read, and [`Trimmed::line_steps`] for each line.
 ///
 /// # Errors
 ///
@@ -175,6 +181,8 @@ impl Flat {
 struct Line {
     u: f64,
     spans: Vec<Span>,
+    /// Nothing is made between it and the line before it.
+    apart: bool,
 }
 
 /// A part of a line inside the outline.
@@ -189,7 +197,7 @@ struct Span {
 fn columns(lines: &[Line]) -> impl Iterator<Item = (&Span, &Span)> {
     let pairs = lines.iter().zip(lines.iter().skip(1));
     pairs
-        .filter(|(left, right)| left.spans.len() == right.spans.len())
+        .filter(|(left, right)| !right.apart && left.spans.len() == right.spans.len())
         .flat_map(|(left, right)| left.spans.iter().zip(&right.spans))
 }
 
@@ -301,7 +309,7 @@ impl<'a> Surface<'a> {
         };
         let mut inside = Vec::new();
         for by in further {
-            poll.tick(1)?;
+            poll.tick(self.face.line_steps())?;
             let at = u + inward * by * (to - from);
             inside = self.face.spans(at).ok_or(End::Unreadable)?;
             if !inside.is_empty() {
@@ -323,7 +331,11 @@ impl<'a> Surface<'a> {
             }
             spans.push(Span { from, to, row });
         }
-        Ok(Line { u, spans })
+        Ok(Line {
+            u,
+            spans,
+            apart: false,
+        })
     }
 
     /// The lines across the face, in order of `u`, each close enough to the next.
@@ -344,16 +356,20 @@ impl<'a> Surface<'a> {
         // The columns so far, and the spans of all the lines kept.
         let mut found = 0_usize;
         let mut held = lines.iter().map(|line| line.spans.len()).sum::<usize>();
-        while let (Some(left), Some((right, halved))) = (lines.last(), stack.pop()) {
+        while let (Some(left), Some((mut right, halved))) = (lines.last(), stack.pop()) {
             let middle = if halved == MOST_HALVINGS {
                 None
             } else {
                 Some(self.line(part([left.u, right.u], 0.5), 0.0, poll)?)
             };
-            if let Some(middle) = middle.filter(|middle| !between(left, middle, &right, flat)) {
-                stack.push((right, halved + 1));
-                stack.push((middle, halved + 1));
-                continue;
+            if let Some(middle) = middle {
+                if !between(left, &middle, &right, flat) {
+                    stack.push((right, halved + 1));
+                    stack.push((middle, halved + 1));
+                    continue;
+                }
+            } else {
+                right.apart = !beside(left, &right, flat.chord);
             }
             let spans = right.spans.len();
             if spans == left.spans.len() {
@@ -448,6 +464,16 @@ impl<'a> Surface<'a> {
 /// The place `way` of the way from one end of a range to the other.
 fn part([from, to]: [f64; 2], way: f64) -> f64 {
     from + (to - from) * way
+}
+
+/// Whether two lines lie side by side: no two places of theirs that belong together are further
+/// than `chord` apart. As close in `u` as lines get, those of one outline do. A line that just
+/// meets a tip may come back whole, and triangles between it and the tip would fill the hollow of
+/// its arc.
+fn beside(left: &Line, right: &Line, chord: f64) -> bool {
+    let rows = left.spans.iter().zip(&right.spans);
+    let mut places = rows.flat_map(|(a, b)| a.row.iter().zip(&b.row));
+    places.all(|(a, b)| a.at.dist(b.at) <= chord)
 }
 
 /// Whether the surface between two lines is flat enough, as told by the line in their middle.
@@ -760,6 +786,41 @@ mod tests {
         near(area(&read(ring(20.0, 5.0)).unwrap()), 3947.842, 39.47);
     }
 
+    /// Where the outline runs to a tip, a line that only just meets it may come back whole, from
+    /// one end of the range to the other. The narrow column beside it would fill the hollow of
+    /// that arc with triangles.
+    #[test]
+    fn a_line_that_is_cut_wrong_at_a_tip_adds_nothing() {
+        // The quarter tube of a ring that lies past the plane x = 24: its line at an angle a from
+        // the middle starts where (20 + 5 cos b) cos a = 24, and at the tip cos a = 24 / 25.
+        let tip = det::acos(24.0 / 25.0);
+        let mut face = ring(20.0, 5.0);
+        face.bounds = [[-tip, 0.0], [-det::acos(0.8), 0.0]];
+        face.spans = |a| {
+            let tip = det::acos(24.0 / 25.0);
+            if a < -tip * (1.0 - 1.5e-5) {
+                return Some(if a < -tip * (1.0 - 5e-6) {
+                    Vec::new()
+                } else {
+                    vec![[-det::acos(0.8), 0.0]]
+                });
+            }
+            let cos = (24.0 / det::cos(a) - 20.0) / 5.0;
+            Some(vec![[-det::acos(cos.min(1.0)), 0.0]])
+        };
+        // ∫ 5 (20 b + 5 sin b) da over 0..tip, b = acos((24 / cos a - 20) / 5), in 1,000,000
+        // steps by its middles.
+        let steps = 1_000_000;
+        let width = tip / f64::from(steps);
+        let line = |i: u32| {
+            let a = width * (f64::from(i) + 0.5);
+            let b = det::acos(((24.0 / det::cos(a) - 20.0) / 5.0).min(1.0));
+            5.0 * (20.0 * b + 5.0 * det::sin(b)) * width
+        };
+        let want: f64 = (0..steps).map(line).sum();
+        near(area(&read(face).unwrap()), want, 0.01 * want);
+    }
+
     #[test]
     fn a_piece_edge_on_to_the_view_is_a_wall() {
         let up = v(0.0, 0.0, 1.0);
@@ -860,6 +921,45 @@ mod tests {
         );
         assert!(run(&mut Poll::new(&running, Some(used))).is_ok());
         assert_eq!(run(&mut Poll::new(&stopped, None)), Err(Halt::Stopped));
+    }
+
+    /// The level square, whose lines take long to tell.
+    struct Slow(Face);
+
+    impl Trimmed for Slow {
+        fn bounds(&self) -> [[f64; 2]; 2] {
+            self.0.bounds()
+        }
+        fn spans(&mut self, u: f64) -> Option<Vec<[f64; 2]>> {
+            self.0.spans(u)
+        }
+        fn read(&self, uv: [f64; 2]) -> Option<Reading> {
+            self.0.read(uv)
+        }
+        fn line_steps(&self) -> u32 {
+            1000
+        }
+    }
+
+    #[test]
+    fn a_line_counts_as_many_steps_as_the_face_says() {
+        let running = || false;
+        let used = |face: &mut dyn Trimmed| {
+            let mut poll = Poll::new(&running, None);
+            assert!(
+                triangles(face, CHORD, TURN, MOST, &mut poll)
+                    .unwrap()
+                    .is_some()
+            );
+            poll.used()
+        };
+        let level = || square(|_| Some(vec![[0.0, 10.0]]));
+        // 9 lines and the 8 between them; the two on the ends are asked for twice.
+        let lines = 9 + 8 + 2;
+        assert_eq!(
+            used(&mut Slow(level())) - used(&mut level()),
+            lines * (1000 - 1)
+        );
     }
 
     #[test]

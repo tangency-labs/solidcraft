@@ -11,7 +11,7 @@ use solidcraft_kernel::KernelError;
 
 use super::CommandSpec;
 use crate::params::bad;
-use crate::schema::undercuts::{UncheckedFace, UncheckedReason, UndercutAreas, UndercutFace, Undercuts, UndercutsParams};
+use crate::schema::undercuts::{CoarserFace, UncheckedFace, UncheckedReason, UndercutAreas, UndercutFace, Undercuts, UndercutsParams};
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
 
@@ -34,21 +34,23 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Find Undercuts", 
         "body?: name (default: the only visible solid body); pull?: [x,y,z] (default [0,0,1]; the part is pulled both ways along it); max_steps?: whole number above 0 \
          → body, pull, areas_mm2: {side_a, side_b, straight, undercut, possible_undercut, sealed, unchecked, approximate}, \
          undercuts: [{face (as in model.faces), area_mm2, face_area_mm2, at: [x,y,z] (picks the face), blocked_by: [faces], approximate, error_estimate_mm2}], \
-         possible_undercuts: [the same], sealed: [faces], unchecked: [{face, area_mm2 (null: not known), reason: curved_face | unreadable | not_covered | \
-         behind_unchecked | work_limit}], free_tolerance_mm, steps, limit_reached, complete, clear. \
+         possible_undercuts: [the same], sealed: [faces], unchecked: [{face, area_mm2 (null: not known), reason: unreadable | not_covered | \
+         behind_unchecked | work_limit}], free_tolerance_mm, \
+         coarser_faces: [{face, free_tolerance_mm}], steps, limit_reached, complete, clear. \
          Reports what no parting surface can release. A part can be free here and still lock in a mold split at a flat plane. \
-         Free means free down to `free_tolerance_mm`; it is not a proof. Beside a sharp inner corner or a round face a wider strip of a wall can be missed. \
+         Free means free down to `free_tolerance_mm`, and on each face in `coarser_faces` only down to the size given there: these are cones, balls, rings and free-form faces, \
+         what lies near them, and tall walls that lean a little. It is not a proof. Beside a sharp inner corner or a round face a wider strip of a wall can be missed. \
          A face counts as running along the pull only within 0.000001 radians, so with a pull slightly off, one side of an upright wall can be an undercut: \
          give `pull` with all its digits. \
          The part is free of undercuts only when `clear` is true. Look at every place in `possible_undercuts`: it may be a real undercut or the method's own error. \
+         An undercut under 1% of a cone, ball, ring or free-form face is listed there too, as the areas of such a face are always approximate. \
          `approximate` areas come with `error_estimate_mm2`, an estimate and not a bound. \
-         It is null when it could not be worked out. \
+         It is null when it could not be worked out, and on every cone, ball, ring and free-form face: beside the line where such a face turns over, a few percent of it can be told as free where they are stuck. \
          `max_steps` ends a long check early and lists the rest under `unchecked`. Use it from a script, where nobody can press Stop. The faces' own areas and boxes are read first and are not counted, \
          so a body of many thousand faces can take some seconds whatever the limit. \
-         A cone, ball, ring or free-form face is listed under `unchecked`, and so is what it may block. In the browser, and when the check runs on the window's own \
-         thread, a long check ends early and lists the rest there too. \
+         In the browser, and when the check runs on the window's own thread, a long check ends early and lists the rest there too. \
          When `limit_reached` is true `unchecked` may still be empty, because the limit can also end the work on the errors: read `complete`. \
-         A curved face in a hollow without a way out is listed under `sealed`.",
+         Every face of a hollow without a way out is listed under `sealed`.",
     )];
 
 /// The lower of the two, where both are given.
@@ -60,7 +62,6 @@ fn work_limit(asked: Option<NonZeroU64>, held: bool) -> Option<u64> {
 
 fn reason(r: fabrication::Reason) -> UncheckedReason {
     match r {
-        fabrication::Reason::CurvedFace => UncheckedReason::CurvedFace,
         fabrication::Reason::Unreadable => UncheckedReason::Unreadable,
         fabrication::Reason::NotCovered => UncheckedReason::NotCovered,
         fabrication::Reason::BehindUnchecked => UncheckedReason::BehindUnchecked,
@@ -81,6 +82,7 @@ fn reply(name: &str, pull: [f64; 3], found: &fabrication::Undercuts) -> Undercut
         approximate: false,
     };
     let (mut undercuts, mut possible, mut sealed, mut unchecked) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut coarser_faces = Vec::new();
     for (face, f) in found.faces.iter().enumerate() {
         areas.side_a += f.side_a;
         areas.side_b += f.side_b;
@@ -89,6 +91,9 @@ fn reply(name: &str, pull: [f64; 3], found: &fabrication::Undercuts) -> Undercut
         areas.approximate |= f.approximate;
         if f.sealed > 0.0 {
             sealed.push(face);
+        }
+        if f.free_tolerance > fabrication::FREE_TOLERANCE {
+            coarser_faces.push(CoarserFace { face, free_tolerance_mm: f.free_tolerance });
         }
         let mut unknown = f.unchecked;
         for (area, list, total) in [(f.undercut, &mut undercuts, &mut areas.undercut), (f.possible, &mut possible, &mut areas.possible_undercut)] {
@@ -127,7 +132,8 @@ fn reply(name: &str, pull: [f64; 3], found: &fabrication::Undercuts) -> Undercut
         possible_undercuts: possible,
         sealed,
         unchecked,
-        free_tolerance_mm: found.free_tolerance,
+        free_tolerance_mm: fabrication::FREE_TOLERANCE,
+        coarser_faces,
         steps: found.steps,
         limit_reached: found.limit_reached,
         complete,
@@ -194,11 +200,11 @@ mod tests {
 
     /// A report of these faces.
     fn found(faces: Vec<fabrication::FaceUndercut>, limit_reached: bool) -> fabrication::Undercuts {
-        fabrication::Undercuts { faces, free_tolerance: 0.004, steps: 7, limit_reached }
+        fabrication::Undercuts { faces, steps: 7, limit_reached }
     }
 
     fn free(area: f64) -> fabrication::FaceUndercut {
-        fabrication::FaceUndercut { side_a: area, area: Some(area), ..Default::default() }
+        fabrication::FaceUndercut { side_a: area, area: Some(area), free_tolerance: 0.004, ..Default::default() }
     }
 
     #[test]
@@ -219,6 +225,15 @@ mod tests {
         let [only] = &r.possible_undercuts[..] else { panic!("{r:?}") };
         assert_eq!((only.face, only.area_mm2, only.face_area_mm2, only.error_estimate_mm2), (1, 0.5, 2.0, Some(0.6)));
         assert_eq!((r.areas_mm2.possible_undercut, r.areas_mm2.undercut), (0.5, 0.0));
+    }
+
+    #[test]
+    fn only_faces_with_a_coarser_free_are_named() {
+        let coarse = fabrication::FaceUndercut { free_tolerance: 0.2, ..free(2.0) };
+        let sealed = fabrication::FaceUndercut { side_a: 0.0, sealed: 3.0, free_tolerance: 0.0, ..free(3.0) };
+        let r = reply("Block", [0.0, 0.0, 1.0], &found(vec![free(4.0), coarse, sealed], false));
+        assert_eq!(r.free_tolerance_mm, 0.004);
+        assert_eq!(serde_json::to_value(&r.coarser_faces).ok(), Some(json!([{"face": 1, "free_tolerance_mm": 0.2}])));
     }
 
     #[test]

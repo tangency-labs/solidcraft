@@ -58,7 +58,7 @@ pub(super) fn covered(
     poll: &mut Poll<'_>,
 ) -> Result<Covered, Halt> {
     let mut out = Covered::default();
-    if !(view.is_finite() && tol.height.is_finite() && tol.overlap.is_finite()) {
+    if !(view.is_finite() && tol.is_finite()) {
         out.open = true;
         return Ok(out);
     }
@@ -68,7 +68,7 @@ pub(super) fn covered(
     let mut near: Vec<&Seen> = blockers
         .iter()
         .copied()
-        .filter(|b| may_cover(b, region, tol.height))
+        .filter(|b| may_cover(b, region, tol.height_of(region, b)))
         .collect();
     near.sort_by(|a, b| a.min[0].total_cmp(&b.min[0]));
     let limits = limits(region, &near, poll)?;
@@ -129,7 +129,7 @@ pub(super) fn covered(
                             blocker.low
                         };
                         let nearest = nearest(region, piece, shared, view, tol, strip);
-                        if region.side * end - nearest > tol.height {
+                        if region.side * end - nearest > tol.height_of(region, blocker) {
                             any.push(Shared::new(shared, blocker));
                         }
                         continue;
@@ -179,6 +179,7 @@ fn reaches_further(
     tol: &Tolerances,
     strip: Strip,
 ) -> bool {
+    let least = tol.height_of(region, blocker);
     let middle = [strip.middle, shared.middle()];
     let on_surfaces =
         |at: [f64; 2]| region.side * (blocker.height(view, at) - region.height(view, at));
@@ -189,17 +190,17 @@ fn reaches_further(
         // lie the wrong way round.
         return std::iter::once(middle)
             .chain(shared.beside(strip, 0.0))
-            .any(|at| on_surfaces(at) > tol.height);
+            .any(|at| on_surfaces(at) > least);
     }
     let there = region.side
         * (height(blocker, held, view, tol, middle) - height(region, piece, view, tol, middle));
     // A height told by an outline goes with the middle of the strip only.
-    there > tol.height
+    there > least
         || told == [false; 2]
-            && there >= -tol.height
+            && there >= -least
             && shared
                 .beside(strip, 4.0 * region.error.max(blocker.error))
-                .any(|at| on_surfaces(at) > tol.height)
+                .any(|at| on_surfaces(at) > least)
 }
 
 /// Whether two faces are cylinders whose axes run the same way.
@@ -731,6 +732,7 @@ pub(super) mod tests {
         Tolerances {
             angle: 1e-6,
             height: 1e-6,
+            piece_height: 5e-3,
             overlap: 2e-3,
             steps: 16,
         }
