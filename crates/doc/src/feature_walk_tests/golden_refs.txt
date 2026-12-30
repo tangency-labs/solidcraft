@@ -252,6 +252,8 @@ sheet_surface_convert
 sheet_recognize
   remap_bodies: body
 boss
+  sketches: [3]
+  remap_refs: points.sketch
   remap_bodies: body
 lip
   remap_bodies: body

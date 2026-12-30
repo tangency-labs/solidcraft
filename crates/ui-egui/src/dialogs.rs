@@ -2287,7 +2287,7 @@ impl Dialog {
         // Multiple placement with the points, as a click on a point with no face under it does (#3634).
         let hole_points = hole_preselected_points(s, &d, &s.selection);
         if !hole_points.is_empty() {
-            set_hole_placement(&mut d, true);
+            place_at_sketch_points(&mut d);
         }
         let preselection: Vec<Sel> = if matches!(d.kind, Kind::Text(_)) {
             Vec::new()
@@ -3526,7 +3526,8 @@ impl Dialog {
             // the point as Multiple does (`Dialog::pick` switches the placement) instead of
             // ignoring the click (#3634). With a face under it, the face is picked as before.
             let Some(snap) = snap else {
-                return single_hole_takes_free_points(self).then(|| Sel::SketchPoint { id: format!("{sketch}:{id}") });
+                return (single_hole_takes_free_points(self) || crate::dialogs_plastic::takes_free_points(self))
+                    .then(|| Sel::SketchPoint { id: format!("{sketch}:{id}") });
             };
             return snap.place_at(crate::open_meshing::session_world(s).sketch(*sketch)?.plane.to_world(*at));
         }
@@ -3853,10 +3854,10 @@ impl Dialog {
             section::pick(s, self, sel);
             return;
         }
-        // A Single hole takes a face place; a sketch point picked as itself had no face under the
+        // A Single hole or boss takes a face place; a sketch point picked as itself had no face under the
         // cursor (`candidate_on`), so the hole goes to Multiple placement and takes it there (#3634).
-        if matches!(sel, Sel::SketchPoint { .. }) && single_hole_takes_free_points(self) {
-            set_hole_placement(self, true);
+        if matches!(sel, Sel::SketchPoint { .. }) && (single_hole_takes_free_points(self) || crate::dialogs_plastic::takes_free_points(self)) {
+            place_at_sketch_points(self);
         }
         if self.active_input().is_some_and(|i| i.rejects(&sel)) {
             return;
@@ -6180,8 +6181,8 @@ fn align_object_type_row(d: &mut Dialog, host: &mut impl tool_body::ToolBody) {
     }
 }
 
-/// Rows above the selection inputs: the pattern type and object type, the Hole placement (one
-/// face point, or sketch points).
+/// Rows above the selection inputs: the pattern type and object type, the Hole's or Boss's
+/// placement (on a face, or at sketch points).
 fn placement_row(d: &mut Dialog, host: &mut impl tool_body::ToolBody, app: &SolveApp) {
     let session = &app.session;
     if let Kind::Appearance(k) = &mut d.kind {
@@ -6217,6 +6218,10 @@ fn placement_row(d: &mut Dialog, host: &mut impl tool_body::ToolBody, app: &Solv
     }
     if crate::hole_folder::active(d) {
         crate::hole_folder::note(app, d, host);
+        return;
+    }
+    if matches!(d.kind, Kind::Plastic(_)) {
+        crate::dialogs_plastic::placement_row(app, d, host);
         return;
     }
     let Kind::Hole { opts, .. } = &mut d.kind else { return };
@@ -6369,11 +6374,21 @@ fn set_hole_placement(d: &mut Dialog, multiple: bool) {
     d.list_hover = None;
 }
 
-/// The sketch points a new Single Hole opens on, as a Multiple placement's Points input takes them
+/// Switch a Hole or a Boss dialog to placement at sketch points.
+fn place_at_sketch_points(d: &mut Dialog) {
+    set_hole_placement(d, true);
+    let snaps = d.inputs.first().is_some_and(|i| i.accept & selection::POINTS != 0);
+    crate::dialogs_plastic::set_placement(d, crate::dialogs_plastic::Placement::SketchPoints, snaps);
+}
+
+/// The sketch points a new Single Hole or Boss opens on, as a Multiple placement's Points input takes them
 /// (`sketch:id`): every selected sketch point, when the selection holds no face (a face keeps
 /// Single placement on it). Empty for any other dialog.
 fn hole_preselected_points(s: &Session, d: &Dialog, selection: &[Sel]) -> Vec<Sel> {
-    if !single_hole_takes_free_points(d) || d.editing.is_some() || selection.iter().any(|x| matches!(x, Sel::Face { .. })) {
+    if !(single_hole_takes_free_points(d) || crate::dialogs_plastic::takes_free_points(d))
+        || d.editing.is_some()
+        || selection.iter().any(|x| matches!(x, Sel::Face { .. }))
+    {
         return Vec::new();
     }
     selection
@@ -9050,7 +9065,8 @@ pub(crate) fn sync_feature_edit(app: &mut SolveApp) {
         | FeatureKind::SheetBase { sketch, .. }
         | FeatureKind::SheetContour { sketch, .. }
         | FeatureKind::SheetTab { sketch, .. }
-        | FeatureKind::Hole { points: Some(solidcraft_engine::doc::SketchPoints { sketch, single: false, .. }), .. } => Some(**sketch),
+        | FeatureKind::Hole { points: Some(solidcraft_engine::doc::SketchPoints { sketch, single: false, .. }), .. }
+        | FeatureKind::Boss { points: Some(solidcraft_engine::doc::SketchPoints { sketch, .. }), .. } => Some(**sketch),
         _ => None,
     });
     // A new Extrude or Revolve remembers the sketch of the first profile picked in it (#27727).
@@ -10351,6 +10367,14 @@ fn recall(app: &SolveApp, dialog: &mut Dialog) {
         }
         (Kind::Plastic(crate::dialogs_plastic::Pl::SnapFit { hook, .. }), Kind::Plastic(crate::dialogs_plastic::Pl::SnapFit { hook: fresh, .. })) => {
             *hook = *fresh;
+        }
+        // A new boss starts at a single place, with none of the last one's picks.
+        (
+            Kind::Plastic(crate::dialogs_plastic::Pl::Boss { placement, other_picks, .. }),
+            Kind::Plastic(crate::dialogs_plastic::Pl::Boss { placement: fresh, other_picks: fresh_picks, .. }),
+        ) => {
+            *placement = *fresh;
+            other_picks.clone_from(fresh_picks);
         }
         // The Plate and the Bend axis follow the new area, so the next dialog starts from its own.
         (Kind::LivingHinge(previous), Kind::LivingHinge(fresh)) => {

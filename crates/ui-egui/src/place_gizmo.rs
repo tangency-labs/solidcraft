@@ -107,7 +107,7 @@ impl Spec {
     /// The places the handles stand at.
     fn places(&self, app: &SolveApp, d: &Dialog) -> Vec<Place> {
         match self.place {
-            PlaceSource::Input(i) => one(input_frame(app, d, i)),
+            PlaceSource::Input(i) => one(input_frame(app, d, i, 0)),
             PlaceSource::Own { places, .. } => places(app, d),
         }
     }
@@ -130,10 +130,10 @@ impl Spec {
     }
 }
 
-/// The place of a tool kept in its input `i`: the face item's point and the direction the
+/// The place of a tool kept in its input `i`: the point of its face item `key` and the direction the
 /// feature grows, the face's normal, else the stored `direction`.
-fn input_frame(app: &SolveApp, d: &Dialog, i: usize) -> Option<(Vec3, Vec3)> {
-    let Sel::Face { body, index, point } = d.inputs.get(i)?.items.first()? else { return None };
+fn input_frame(app: &SolveApp, d: &Dialog, i: usize, key: usize) -> Option<(Vec3, Vec3)> {
+    let Sel::Face { body, index, point } = d.inputs.get(i)?.items.get(key)? else { return None };
     let n = crate::dialogs::planar_face(&app.session, body, *index)
         .map(|(_, n)| n)
         .or_else(|| d.extra.get("direction").and_then(vec3_of))
@@ -146,7 +146,7 @@ fn input_frame(app: &SolveApp, d: &Dialog, i: usize) -> Option<(Vec3, Vec3)> {
 /// `direction` and in-face `along` carried onto the new face. False when nothing there can take it.
 fn input_move(app: &SolveApp, d: &mut Dialog, hits: &[Hit], i: usize) -> bool {
     let s = &app.session;
-    let turned = input_frame(app, d, i).and_then(|(_, n)| d.extra.get("along").and_then(vec3_of).map(|a| angle_of(a, n)));
+    let turned = input_frame(app, d, i, 0).and_then(|(_, n)| d.extra.get("along").and_then(vec3_of).map(|a| angle_of(a, n)));
     let Some(to) = face_pick(app, d, hits) else { return false };
     if let Sel::Face { body, index, .. } = &to
         && let Some((_, nn)) = crate::dialogs::planar_face(s, body, *index)
@@ -240,6 +240,7 @@ pub(crate) struct Turn {
 #[rustfmt::skip]
 static TOOLS: &[&Spec] = &[
     &boss::SPEC,
+    &boss::SEVERAL,
     &emboss::SPEC,
     &hole::SPEC,
     &primitive::SPEC,

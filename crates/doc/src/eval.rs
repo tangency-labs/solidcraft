@@ -12715,6 +12715,14 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
             frame = doc.feature(sp.sketch.0).map(|s| doc.component_transform(s.component));
             reads.drawn_targets(st, f);
         }
+        // Bosses at sketch points stand on their body where the sketch is drawn (#25078).
+        FeatureKind::Boss { points: Some(sp), body, .. } => {
+            frame = doc.feature(sp.sketch.0).map(|s| doc.component_transform(s.component));
+            match body {
+                Some(body) => reads.placed_body(st, &body.0),
+                None => reads.all = true,
+            }
+        }
         // And a rib, which is built against the bodies where its sketch is drawn (#17655).
         FeatureKind::Rib { sketch, .. } => {
             frame = doc.feature(sketch.0).map(|s| doc.component_transform(s.component));
@@ -23984,11 +23992,16 @@ fn in_hole_scope(scope: &[String], b: &ModelBody) -> bool {
 fn hole_points_gone<'a>(st: &ModelState, f: &'a Feature) -> Vec<&'a str> {
     let FeatureKind::Hole { points: Some(sp), .. } = &f.kind else { return Vec::new() };
     let Some(ss) = st.sketch(sp.sketch.0).filter(|_| !sp.single) else { return Vec::new() };
-    sp.ids.iter().filter(|id| ss.sketch.point_by_ref(id).is_none()).map(String::as_str).collect()
+    points_gone(sp, ss)
+}
+
+/// The ids of `points` that their sketch no longer has.
+pub(crate) fn points_gone<'a>(points: &'a crate::SketchPoints, sketch: &SolvedSketch) -> Vec<&'a str> {
+    points.ids.iter().filter(|id| sketch.sketch.point_by_ref(id).is_none()).map(String::as_str).collect()
 }
 
 /// Ids in backticks, comma-separated.
-fn backticked<S: AsRef<str>>(ids: &[S]) -> String {
+pub(crate) fn backticked<S: AsRef<str>>(ids: &[S]) -> String {
     ids.iter().map(|id| format!("`{}`", id.as_ref())).collect::<Vec<_>>().join(", ")
 }
 
@@ -23998,7 +24011,7 @@ pub(crate) struct HoleSpot<'a> {
     pub(crate) point: Option<&'a str>,
 }
 
-fn sketch_hole_spots<'a>(points: &'a crate::SketchPoints, sketch: &crate::SolvedSketch, limit: usize) -> Vec<HoleSpot<'a>> {
+pub(crate) fn sketch_hole_spots<'a>(points: &'a crate::SketchPoints, sketch: &crate::SolvedSketch, limit: usize) -> Vec<HoleSpot<'a>> {
     // Two ids of one point (a point merged into another keeps its id through its curve, #24862)
     // drill one hole, in the place of the first id. It is named after the point's own id when the
     // list holds it, as before such ids were read, so references to its faces still find them.
@@ -43332,7 +43345,7 @@ fn eval_feature_kind(
             crate::sheet_surface_through::watched(f, st, warning, |st, warning| more::sheet_eval(doc, vals, f, st, warning))
         }
         FeatureKind::Boss { .. } | FeatureKind::Lip { .. } | FeatureKind::SnapFit { .. } | FeatureKind::Rest { .. } => {
-            more::plastic_eval(doc, vals, f, st)
+            more::plastic_eval(doc, vals, f, st, warning)
         }
         FeatureKind::Stitch { form_seam: Some(_), .. } => surface::eval_refined_weld(doc, vals, f, st, history.results),
         FeatureKind::Patch { .. }
@@ -47176,6 +47189,19 @@ fn body_world(doc: &Document, mb: &ModelBody) -> Mat {
 }
 
 impl Document {
+    /// The move that takes a point of `sketch`, in the frame it is drawn in, into the frame
+    /// `body`'s geometry is kept in, so that it stays where the sketch is shown beside the body.
+    /// `None` where the two are one frame, an error where the body's placement can't be undone.
+    pub fn sketch_into_body(&self, sketch: u64, body: &ModelBody) -> Result<Option<Mat>> {
+        let drawn = self.component_transform(self.feature(sketch).map_or(0, |s| s.component));
+        let world = body_world(self, body);
+        if world == drawn {
+            return Ok(None);
+        }
+        let inverse = crate::mat_inverse(&world).ok_or_else(|| DocError::Invalid(format!("body `{}` has no usable placement", body.name)))?;
+        Ok(Some(crate::mat_mul(&inverse, &drawn)))
+    }
+
     /// The design's +Z seen from the frame `body`'s geometry is kept in (its component's, through
     /// its first placement, then its offset), as a Surface Chamfer saves it: `None` where the two
     /// are the same to rounding.

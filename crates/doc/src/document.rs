@@ -4116,7 +4116,21 @@ pub enum FeatureKind {
     },
     /// Plastic boss: a round post on a face (draft, root fillet, hole, ribs).
     Boss {
+        /// Where the boss stands. With `points`, any place on the face the bosses stand on.
         position: FacePick,
+        /// The places of more bosses like it, on faces of the same body that look the same way
+        /// (#25078).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        positions: Vec<FacePick>,
+        /// The number of the boss at `position`, then of each of `positions`, that its faces are
+        /// named with. An edit keeps them, so what was picked on one boss stays on it when another
+        /// is removed. Empty: 1, 2, 3 and so on.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        place_ids: Vec<u32>,
+        /// The points of a sketch the bosses stand at, in place of `position` alone: each moved
+        /// along `direction` onto the plane of the face at `position`. Both are followed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        points: Option<SketchPoints>,
         /// Out of the face (the boss grows along it).
         #[serde(default = "z_axis")]
         direction: Dir,

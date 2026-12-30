@@ -13,14 +13,17 @@ use solidcraft_engine::doc::plastic::PlasticRule;
 use solidcraft_engine::geom::prelude::*;
 
 use crate::SolveApp;
-use crate::dialogs::{Kind, saved_face_sel, shown_expr};
-use crate::selection::{FACES, PLANAR_FACES, SelInput, point_value as pt};
+use crate::dialogs::{Dialog, Kind, saved_face_sel, shown_expr};
+use crate::selection::{FACES, PLANAR_FACES, POINTS, SelInput, point_value as pt};
 
 crate::dialog_descriptor::dialog_descriptors! {
     #[derive(Clone, Debug)]
     pub enum Pl {
         Boss("plastic.boss", "BOSS", [("Position", PLANAR_FACES, false)],
-            FeatureKind::Boss { diameter, height, hole_diameter, hole_depth, draft, fillet, ribs, rib_thickness, rib_length, rib_offset, .. }) {
+            FeatureKind::Boss { positions, points, diameter, height, hole_diameter, hole_depth, draft, fillet, ribs, rib_thickness, rib_length, rib_offset, .. }) {
+            placement: Placement = Placement::Single => Placement::of(positions, points),
+            // The picks of the other kind of placement (faces or sketch points), for a switch back.
+            other_picks: Vec<Sel> = Vec::new() => Vec::new(),
             diameter: String = "6 mm".into() => shown_expr(diameter, ValueKind::Length),
             height: String = "10 mm".into() => shown_expr(height, ValueKind::Length),
             hole_diameter: String = "3 mm".into() => shown_expr(&s(hole_diameter), ValueKind::Length),
@@ -74,6 +77,110 @@ crate::dialog_descriptor::dialog_descriptors! {
             },
         }
     }
+}
+
+/// How a Boss dialog places its bosses.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Placement {
+    /// One place on a face; another click moves it there.
+    #[default]
+    Single,
+    /// A boss at each place clicked, all on faces that look the same way.
+    Several,
+    /// A boss at each picked point of a sketch, which it follows.
+    SketchPoints,
+}
+
+impl Placement {
+    const ALL: [Placement; 3] = [Placement::Single, Placement::Several, Placement::SketchPoints];
+    const LABELS: [&'static str; 3] = ["ui.single", "ui.boss_several_places", "ui.boss_sketch_points"];
+
+    fn of(positions: &[solidcraft_engine::doc::FacePick], points: &Option<solidcraft_engine::doc::SketchPoints>) -> Placement {
+        match (points, positions) {
+            (Some(_), _) => Placement::SketchPoints,
+            (None, []) => Placement::Single,
+            (None, _) => Placement::Several,
+        }
+    }
+
+    /// The inputs of a Boss dialog placed this way, empty.
+    fn inputs(self, app: &SolveApp) -> Vec<SelInput> {
+        self.inputs_with(crate::place_gizmo::snaps_to_points(app, "plastic.boss"))
+    }
+
+    /// The same, the places on faces snapping to sketch points when `snaps`.
+    fn inputs_with(self, snaps: bool) -> Vec<SelInput> {
+        let faces = if snaps { PLANAR_FACES | POINTS } else { PLANAR_FACES };
+        match self {
+            Placement::Single => vec![SelInput::new("Position", faces, false)],
+            Placement::Several => vec![SelInput::new("Position", faces, true).places()],
+            Placement::SketchPoints => {
+                vec![SelInput::new("Points", POINTS, true), SelInput::new("Face", PLANAR_FACES, false).tip("ui.boss_face_tip")]
+            }
+        }
+    }
+}
+
+/// The Boss dialog's Placement row, above its selections.
+pub(crate) fn placement_row(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) {
+    let Kind::Plastic(Pl::Boss { placement, .. }) = &d.kind else { return };
+    let was = Placement::ALL.iter().position(|p| p == placement).unwrap_or_default();
+    let mut now = was;
+    render(host, [Field::choice("boss_place", "Placement", &mut now, &Placement::LABELS)]);
+    if now != was
+        && let Some(to) = Placement::ALL.get(now)
+    {
+        set_placement(d, *to, crate::place_gizmo::snaps_to_points(app, "plastic.boss"));
+    }
+}
+
+/// Switch a Boss dialog to placement `to`: places on faces are kept between Single (the first
+/// one) and Several, and either's come back after a look at Sketch Points, as its points do.
+pub(crate) fn set_placement(d: &mut Dialog, to: Placement, snaps: bool) {
+    let Kind::Plastic(Pl::Boss { placement, other_picks, .. }) = &mut d.kind else { return };
+    if *placement == to {
+        return;
+    }
+    let held = d.inputs.first_mut().map(|i| std::mem::take(&mut i.items)).unwrap_or_default();
+    let mut items =
+        if (*placement == Placement::SketchPoints) == (to == Placement::SketchPoints) { held } else { std::mem::replace(other_picks, held) };
+    if to == Placement::Single {
+        items.truncate(1);
+    }
+    *placement = to;
+    d.inputs = to.inputs_with(snaps);
+    if let Some(first) = d.inputs.first_mut() {
+        first.items = items;
+    }
+    d.active = 0;
+    d.listed = None;
+    d.list_hover = None;
+    d.error = None;
+}
+
+/// Does a click on a sketch point with no face under it switch a new Boss to Sketch Points, as it
+/// does a new Hole? Only while it has no place yet.
+pub(crate) fn takes_free_points(d: &Dialog) -> bool {
+    d.active == 0
+        && d.editing.is_none()
+        && matches!(&d.kind, Kind::Plastic(Pl::Boss { placement: Placement::Single, .. }))
+        && d.inputs.first().is_some_and(|i| i.items.is_empty())
+}
+
+/// The sketch the points of a Boss dialog are in and their ids; an error where there are none, or
+/// where they are in several sketches.
+fn sketch_points(inputs: &[SelInput]) -> Result<(u64, Vec<String>), String> {
+    let mut found: Option<(u64, Vec<String>)> = None;
+    for item in crate::selection::items(inputs, 0) {
+        let Sel::SketchPoint { id } = item else { continue };
+        let Some((sketch, point)) = id.split_once(':').and_then(|(sketch, point)| Some((sketch.parse::<u64>().ok()?, point))) else { continue };
+        let (first, ids) = found.get_or_insert_with(|| (sketch, Vec::new()));
+        if *first != sketch {
+            return Err(solidcraft_ui_text::tr_label("ui.boss_one_sketch").to_string());
+        }
+        ids.push(point.to_string());
+    }
+    found.ok_or_else(|| "select sketch points first".to_string())
 }
 
 impl Pl {
@@ -162,7 +269,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Pl, inputs: &[
     let unit = crate::length_input::unit(&app.session.doc);
     let inherited = |unit: &str, fallback: &str| format!("{unit}, {}", solidcraft_ui_text::tr_label(fallback));
     match k {
-        Pl::Boss { diameter, height, hole_diameter, hole_depth, draft, fillet, ribs, rib_thickness, rib_length, rib_offset } => {
+        Pl::Boss { diameter, height, hole_diameter, hole_depth, draft, fillet, ribs, rib_thickness, rib_length, rib_offset, .. } => {
             let hole_hint = inherited(unit, "no hole");
             let depth_hint = inherited(unit, "to the face");
             let draft_hint = inherited("deg", "from the rule");
@@ -351,8 +458,40 @@ pub fn commands(app: &SolveApp, k: &Pl, inputs: &[SelInput], extra: &Map<String,
         Ok(json!({"position": pt(at), "body": body}))
     };
     let (cmd, mut p): (&str, Value) = match k {
-        Pl::Boss { hole_diameter, hole_depth, draft, fillet, ribs, rib_thickness, rib_length, rib_offset, .. } => {
-            let mut p = placed("a point on a face")?;
+        Pl::Boss { placement, hole_diameter, hole_depth, draft, fillet, ribs, rib_thickness, rib_length, rib_offset, .. } => {
+            let mut p = match placement {
+                Placement::Single => placed("a point on a face")?,
+                Placement::Several => {
+                    let mut p = placed("points on a face")?;
+                    let body = p["body"].clone();
+                    let first = face_normal(app, inputs);
+                    let mut more = Vec::new();
+                    for item in crate::selection::items(inputs, 0).iter().skip(1) {
+                        let Sel::Face { body: on, index, point } = item else { continue };
+                        let turned = first
+                            .zip(crate::dialogs::planar_face(&app.session, on, *index))
+                            .is_some_and(|(first, (_, normal))| normal.dist(first) > 1e-6);
+                        if body != on.as_str() || turned {
+                            return Err(solidcraft_ui_text::tr_label("ui.boss_same_way").to_string());
+                        }
+                        more.push(pt(*point));
+                    }
+                    if !more.is_empty() {
+                        p["positions"] = json!(more);
+                    }
+                    p
+                }
+                Placement::SketchPoints => {
+                    let (sketch, ids) = sketch_points(inputs)?;
+                    let mut p = match crate::selection::items(inputs, 1).first() {
+                        Some(Sel::Face { body, point, .. }) => json!({"position": pt(*point), "body": body}),
+                        _ => json!({}),
+                    };
+                    p["sketch"] = json!(sketch);
+                    p["points"] = json!(ids);
+                    p
+                }
+            };
             put(&mut p, &[("hole_diameter", hole_diameter), ("hole_depth", hole_depth), ("draft", draft), ("fillet", fillet)]);
             if app.session.doc.eval(ribs, ValueKind::Unitless).is_ok_and(|n| n >= 1.0) {
                 put(&mut p, &[("ribs", ribs), ("rib_thickness", rib_thickness), ("rib_length", rib_length), ("rib_offset", rib_offset)]);
@@ -429,8 +568,11 @@ pub fn commands(app: &SolveApp, k: &Pl, inputs: &[SelInput], extra: &Map<String,
         }
     };
     k.fill_simple_params(&mut p);
+    // Bosses at sketch points with no face chosen: the command finds the face, its body and the
+    // way out of it, so none of the edited boss's are kept.
+    let finds_face = p.get("sketch").is_some() && p.get("position").is_none();
     if let Value::Object(m) = &mut p {
-        for (key, v) in extra {
+        for (key, v) in extra.iter().filter(|(key, _)| !(finds_face && matches!(key.as_str(), "direction" | "body"))) {
             m.entry(key.clone()).or_insert_with(|| v.clone());
         }
     }
@@ -509,6 +651,27 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec<SelI
         _ => return None,
     };
     let (_, mut inputs) = start(app, id)?;
+    if let (Pl::Boss { placement, .. }, FeatureKind::Boss { positions, points, .. }) = (&pl, kind)
+        && *placement != Placement::Single
+    {
+        inputs = placement.inputs(app);
+        let body = extra.get("body").and_then(Value::as_str);
+        let face =
+            |at: Vec3| saved_face_sel(ss, body, at).unwrap_or_else(|| Sel::Face { body: body.unwrap_or_default().to_string(), index: 0, point: at });
+        let picks: [Vec<Sel>; 2] = match points {
+            Some(sp) => {
+                // Points gone from the sketch are left out, so OK drops them.
+                let st = crate::open_meshing::session_world(ss);
+                let kept = |id: &&String| st.sketch(sp.sketch.0).is_none_or(|sketch| sketch.sketch.point_by_ref(id).is_some());
+                [sp.ids.iter().filter(kept).map(|id| Sel::SketchPoint { id: format!("{}:{id}", sp.sketch) }).collect(), vec![face(at)]]
+            }
+            None => [std::iter::once(at).chain(positions.iter().map(|p| p.0)).map(face).collect(), Vec::new()],
+        };
+        for (input, items) in inputs.iter_mut().zip(picks) {
+            input.items = items;
+        }
+        return Some((Kind::Plastic(pl), inputs, extra));
+    }
     if let Some(i) = inputs.first_mut() {
         // On the feature's own body: OK saves the body of this pick.
         i.items = saved_face_sel(ss, extra.get("body").and_then(Value::as_str), at).into_iter().collect();

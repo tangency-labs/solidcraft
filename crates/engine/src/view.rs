@@ -2278,6 +2278,7 @@ fn consumed_sketches(doc: &solidcraft_doc::Document) -> impl Iterator<Item = u64
         | FeatureKind::SheetTab { sketch, .. }
         | FeatureKind::SheetBead { sketch, .. }
         | FeatureKind::Hole { points: Some(SketchPoints { sketch, single: false, .. }), .. }
+        | FeatureKind::Boss { points: Some(SketchPoints { sketch, .. }), .. }
         | FeatureKind::SheetPerforate { sketch: Some(sketch), .. }
         | FeatureKind::SheetFlange { profile: Some(sketch), .. } => Some(sketch.0),
         _ => None,

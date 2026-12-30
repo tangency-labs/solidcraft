@@ -288,7 +288,7 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
             ("keep_name_at", BodyPoint),
         ],
         "plastic.boss" | "plastic.snap_fit" | "plastic.rest" => {
-            &[("position", Pick), ("direction", Dir), ("hook", Dir), ("along", Dir), ("body", Body)]
+            &[("position", Pick), ("positions", Picks), ("direction", Dir), ("hook", Dir), ("along", Dir), ("body", Body)]
         }
         "plastic.lip" => &[("face", Pick), ("body", Body)],
         "sheet.convert" => &[("face", Pick), ("faces", Picks), ("skip", Picks), ("engrave", Picks), ("bends", Picks), ("body", Body)],

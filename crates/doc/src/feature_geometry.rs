@@ -108,7 +108,8 @@ impl FeatureKind {
             FeatureKind::SurfaceTrim { .. } => &["tool"],
             FeatureKind::SurfaceFillet { .. } | FeatureKind::SurfaceChamfer { .. } => &["a", "b"],
             FeatureKind::Hole { .. } => &["position", "to"],
-            FeatureKind::Boss { .. } | FeatureKind::SnapFit { .. } | FeatureKind::Rest { .. } => &["position"],
+            FeatureKind::Boss { .. } => &["position", "positions"],
+            FeatureKind::SnapFit { .. } | FeatureKind::Rest { .. } => &["position"],
             FeatureKind::Thread { .. } => &["face", "up_to"],
             FeatureKind::ShaftSpline { .. } => &["shaft", "shaft_start", "bore", "bore_start"],
             FeatureKind::SheetConvert { .. } | FeatureKind::Lip { .. } | FeatureKind::SurfaceUntrim { .. } | FeatureKind::SurfaceRuled { .. } => {

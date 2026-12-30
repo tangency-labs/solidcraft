@@ -5932,7 +5932,108 @@ fn plastic_size(feature: &str, what: &str, v: f64) -> Result<f64> {
     }
 }
 
-pub(super) fn plastic_eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &mut ModelState) -> Result<()> {
+/// How many bosses one feature makes at most.
+const MAX_BOSSES: usize = 1_000;
+
+/// Where a boss stands, in the frame of the body it joins, and what tells the names of its faces
+/// from the other bosses' of the feature.
+struct BossSpot {
+    at: Vec3,
+    /// `None` for a feature's first boss, whose faces keep the names a single boss's have.
+    mark: Option<String>,
+}
+
+impl BossSpot {
+    /// The name of the boss's part `part` (its post, a rib, its hole), for [`crate::lineage::part_tool`].
+    fn part(&self, part: &str) -> String {
+        self.mark.as_ref().map_or_else(|| part.to_owned(), |mark| format!("{mark}:{part}"))
+    }
+}
+
+/// The bosses at the picked places: `first`'s, then one at each of `more`, numbered by `ids` (see
+/// [`FeatureKind::Boss`]). A place picked twice gives one boss.
+fn boss_spots(
+    st: &ModelState,
+    body: &Option<crate::BodyName>,
+    target: &str,
+    first: Vec3,
+    more: &[crate::FacePick],
+    ids: &[u32],
+) -> Result<Vec<BossSpot>> {
+    if more.len() >= MAX_BOSSES {
+        return Err(DocError::Invalid(format!("a Boss feature makes at most {MAX_BOSSES} bosses")));
+    }
+    let distinct: std::collections::BTreeSet<u32> = ids.iter().copied().collect();
+    let numbered = ids.len() == more.len() + 1 && distinct.len() == ids.len();
+    let mark = |k: usize| {
+        let id = ids.get(k).filter(|_| numbered).map_or(k + 1, |id| *id as usize);
+        (id != 1).then(|| format!("place:{id}"))
+    };
+    let mut spots = vec![BossSpot { at: first, mark: mark(0) }];
+    for (k, pick) in more.iter().enumerate() {
+        if body_under(st, body, pick.0)? != target {
+            return Err(DocError::Invalid("the bosses of one feature stand on one body: use another Boss for another body".into()));
+        }
+        if spots.iter().all(|spot| spot.at.dist(pick.0) > 1e-6) {
+            spots.push(BossSpot { at: pick.0, mark: mark(k + 1) });
+        }
+    }
+    Ok(spots)
+}
+
+/// The bosses at the points of a sketch: each point, as the sketch is shown beside body `target`,
+/// moved along `z` onto the face picked at `on`, the one the bosses stand on. A point gone from
+/// the sketch leaves out its own boss and says so; with none left the feature fails.
+fn sketch_boss_spots(
+    doc: &Document,
+    st: &ModelState,
+    target: &str,
+    points: &crate::SketchPoints,
+    on: Vec3,
+    z: Vec3,
+    warning: &mut Option<String>,
+) -> Result<Vec<BossSpot>> {
+    let sketch = require_sketch(doc, st, points.sketch.0, "sketch")?;
+    let found = sketch_hole_spots(points, sketch, MAX_BOSSES + 1);
+    if found.is_empty() {
+        return Err(DocError::Unknown(format!("sketch point(s) {} (none of the boss's points is left in its sketch)", backticked(&points.ids))));
+    }
+    if found.len() > MAX_BOSSES {
+        return Err(DocError::Invalid(format!("a Boss feature makes at most {MAX_BOSSES} bosses")));
+    }
+    let body = st.bodies.iter().find(|b| b.name == target).ok_or_else(|| DocError::Invalid("boss body".into()))?;
+    let into_body = doc.sketch_into_body(points.sketch.0, body)?;
+    // The face is looked for on this body only, in its own frame.
+    let alone = ModelState { bodies: vec![body.clone()], ..ModelState::default() };
+    let mut spots = Vec::with_capacity(found.len());
+    for spot in found {
+        let id = spot.point.unwrap_or_default();
+        let p = into_body.as_ref().map_or(spot.at, |m| apply_point(m, spot.at));
+        let at = match onto_picked_face(&alone, on, p, z) {
+            Landing::On(at) => at,
+            Landing::Along => return Err(DocError::Invalid("the boss's direction runs along the face it stands on".into())),
+            Landing::Past => {
+                return Err(DocError::Invalid(format!(
+                    "sketch point `{id}` is not over the face the bosses stand on: move the point, leave it out or pick another face"
+                )));
+            }
+        };
+        spots.push(BossSpot { at, mark: Some(hole_point_role(id)) });
+    }
+    let gone = points_gone(points, sketch);
+    if !gone.is_empty() {
+        append_warning(warning, format!("sketch point(s) {} no longer in the sketch: no boss there (edit the Boss to drop them)", backticked(&gone)));
+    }
+    Ok(spots)
+}
+
+pub(super) fn plastic_eval(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    f: &Feature,
+    st: &mut ModelState,
+    warning: &mut Option<String>,
+) -> Result<()> {
     let len = |e: &str| val(vals, e, Kind::Length);
     // The plastic rule of the body a feature goes on gives its defaults (draft, clearance).
     let rule = |target: &str| -> Result<Option<crate::plastic::PlasticValues>> {
@@ -5942,6 +6043,9 @@ pub(super) fn plastic_eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &F
     match &f.kind {
         FeatureKind::Boss {
             position,
+            positions,
+            place_ids,
+            points,
             direction,
             diameter,
             height,
@@ -5975,18 +6079,25 @@ pub(super) fn plastic_eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &F
                 return Err(DocError::Invalid("the draft closes the boss before its top".into()));
             }
             let (x, y, z) = local_frame(direction.0, None)?;
-            // The post: a (tapered) cylinder standing on the face.
-            let base = Plane::new(position.0, x, z.cross(x)).ok_or_else(|| DocError::Invalid("boss frame".into()))?;
-            let disc = Region2 { outer: Loop2::circle(Vec2::ZERO, r0), holes: Vec::new() };
-            let post = if dr.abs() > 1e-12 {
-                vec![kernel::extrude_tapered(&base, &disc, h, 1.0, -dr, kernel::DraftCorner::default())?]
-            } else {
-                kernel::extrude(&base, &[disc], 0.0, h)?
+            let spots = match points {
+                Some(sp) => sketch_boss_spots(doc, st, &target, sp, position.0, z, warning)?,
+                None => boss_spots(st, body, &target, position.0, positions, place_ids)?,
             };
-            let mut tools: Vec<Traced> = post.into_iter().map(|b| crate::lineage::part_tool(b, "post")).collect();
+            // The post: a (tapered) cylinder standing on the face.
+            let mut tools: Vec<Traced> = Vec::new();
+            for spot in &spots {
+                let base = Plane::new(spot.at, x, z.cross(x)).ok_or_else(|| DocError::Invalid("boss frame".into()))?;
+                let disc = Region2 { outer: Loop2::circle(Vec2::ZERO, r0), holes: Vec::new() };
+                let post = if dr.abs() > 1e-12 {
+                    vec![kernel::extrude_tapered(&base, &disc, h, 1.0, -dr, kernel::DraftCorner::default())?]
+                } else {
+                    kernel::extrude(&base, &[disc], 0.0, h)?
+                };
+                tools.extend(post.into_iter().map(|b| crate::lineage::part_tool(b, &spot.part("post"))));
+            }
             // The root circle's pieces between the ribs, by a point half way between two: the
             // first rib stands on the circle at angle 0.
-            let mut root = vec![position.0 + x * r0];
+            let mut root: Vec<Vec3> = spots.iter().map(|spot| spot.at + x * r0).collect();
             if let Some(n) = ribs {
                 let n = val(vals, n, Kind::Unitless)?.round();
                 if !(0.0..=64.0).contains(&n) {
@@ -6013,17 +6124,20 @@ pub(super) fn plastic_eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &F
                     plastic_size("boss", "rib_thickness", t)?;
                     plastic_size("boss", "rib_length", l)?;
                     plastic_size("boss", "rib height (height less rib_offset)", hr)?;
-                    root = (0..n as usize)
-                        .map(|k| {
-                            let a = std::f64::consts::TAU * (k as f64 + 0.5) / n;
-                            position.0 + (x * a.det_cos() + y * a.det_sin()) * r0
+                    root = spots
+                        .iter()
+                        .flat_map(|spot| {
+                            (0..n as usize).map(move |k| {
+                                let a = std::f64::consts::TAU * (k as f64 + 0.5) / n;
+                                spot.at + (x * a.det_cos() + y * a.det_sin()) * r0
+                            })
                         })
                         .collect();
                 }
-                for k in 0..n as usize {
+                for (spot, k) in spots.iter().flat_map(|spot| (0..n as usize).map(move |k| (spot, k))) {
                     let a = std::f64::consts::TAU * k as f64 / n;
                     let (u, v) = (x * a.det_cos() + z.cross(x) * a.det_sin(), z.cross(x) * a.det_cos() - x * a.det_sin());
-                    let rp = Plane::new(position.0, u, v).ok_or_else(|| DocError::Invalid("rib frame".into()))?;
+                    let rp = Plane::new(spot.at, u, v).ok_or_else(|| DocError::Invalid("rib frame".into()))?;
                     let rect = Region2 {
                         outer: Loop2::polygon(&[
                             Vec2::new(inner, -t / 2.0),
@@ -6033,7 +6147,9 @@ pub(super) fn plastic_eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &F
                         ]),
                         holes: Vec::new(),
                     };
-                    tools.extend(kernel::extrude(&rp, &[rect], 0.0, hr)?.into_iter().map(|b| crate::lineage::part_tool(b, &format!("rib{k}"))));
+                    tools.extend(
+                        kernel::extrude(&rp, &[rect], 0.0, hr)?.into_iter().map(|b| crate::lineage::part_tool(b, &spot.part(&format!("rib{k}")))),
+                    );
                 }
             }
             apply_traced(doc, st, f, tools, Operation::Join, std::slice::from_ref(&target))?;
@@ -6060,10 +6176,13 @@ pub(super) fn plastic_eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &F
                 if !(rh > 0.0 && rh < r_top && rh < bottom && depth > 0.0) {
                     return Err(DocError::Invalid("the boss hole must fit inside the boss".into()));
                 }
-                let hp = Plane::new(position.0, x, z.cross(x)).ok_or_else(|| DocError::Invalid("hole frame".into()))?;
-                let tool = kernel::extrude(&hp, &[Region2 { outer: Loop2::circle(Vec2::ZERO, rh), holes: Vec::new() }], h - depth, h)?;
-                let tool = tool.into_iter().map(|b| crate::lineage::part_tool(b, "hole")).collect();
-                apply_traced(doc, st, f, tool, Operation::Cut, std::slice::from_ref(&target))?;
+                let mut holes = Vec::new();
+                for spot in &spots {
+                    let hp = Plane::new(spot.at, x, z.cross(x)).ok_or_else(|| DocError::Invalid("hole frame".into()))?;
+                    let tool = kernel::extrude(&hp, &[Region2 { outer: Loop2::circle(Vec2::ZERO, rh), holes: Vec::new() }], h - depth, h)?;
+                    holes.extend(tool.into_iter().map(|b| crate::lineage::part_tool(b, &spot.part("hole"))));
+                }
+                apply_traced(doc, st, f, holes, Operation::Cut, std::slice::from_ref(&target))?;
             }
             Ok(())
         }
