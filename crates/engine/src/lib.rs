@@ -9125,10 +9125,10 @@ impl Session {
         if prepared.computed.plugin_state.panels != prepared.source.plugin_state.panels {
             self.plugin_state.panels.clone_from(&prepared.computed.plugin_state.panels);
         }
-        if prepared.computed.plugin_state.timers != prepared.source.plugin_state.timers
-            && self.plugin_state.timers == prepared.source.plugin_state.timers
-        {
-            self.plugin_state.timers.clone_from(&prepared.computed.plugin_state.timers);
+        // Timers may have come due or gone with their panel meanwhile, so only what these commands
+        // changed is applied to the live list.
+        if prepared.computed.plugin_state.timers != prepared.source.plugin_state.timers {
+            plugin::merge_panel_timers(&mut self.plugin_state.timers, &prepared.source.plugin_state.timers, &prepared.computed.plugin_state.timers);
             plugin::prune_panel_timers(self);
         }
         // Disk checks and no-op source reads may finish after a newer live observation.

@@ -4876,6 +4876,32 @@ fn bodies_of_another_design_paste_off_the_window_thread_into_a_group() {
     assert!(groups.len() == 1 && groups.iter().all(|group| group.has_item("Alpha")), "{groups:?}");
 }
 
+/// A waiting timer costs no frame: the window looks again when the earliest one is due.
+#[test]
+fn a_waiting_panel_timer_lets_the_window_rest() {
+    use std::time::Duration;
+    let timer = |entry: &str, due_ms| solidcraft_engine::plugin::PanelTimer {
+        plugin: "sample".into(),
+        entry: entry.into(),
+        approval: "approved".into(),
+        due_ms,
+        interval_ms: None,
+        running: false,
+        lost: 0,
+    };
+    let mut state = solidcraft_engine::plugin::AppState { timer_now_ms: 1000, ..Default::default() };
+    assert_eq!(crate::plugin_events::next_tick(false, &state), None);
+    state.timers = vec![timer("later", 91_000), timer("first", 61_000)];
+    assert_eq!(crate::plugin_events::next_tick(false, &state), Some(Duration::from_secs(60)));
+    assert_eq!(crate::plugin_events::next_tick(true, &state), Some(Duration::from_millis(50)), "a job under way is looked at soon");
+    state.timer_now_ms = 70_000;
+    assert_eq!(
+        crate::plugin_events::next_tick(false, &state),
+        Some(Duration::from_millis(50)),
+        "one already due never asks for frames without a pause"
+    );
+}
+
 #[test]
 fn panel_timers_are_cancelled_before_dispatch_when_the_panel_is_closed() {
     let mut app = crate::SolveApp::new(solidcraft_engine::Session::default(), Default::default());
@@ -4888,6 +4914,8 @@ fn panel_timers_are_cancelled_before_dispatch_when_the_panel_is_closed() {
         approval: "approved".into(),
         due_ms: 250,
         interval_ms: Some(250),
+        running: false,
+        lost: 0,
     });
     app.now = 1.0;
     crate::plugin_events::tick_with_spawner_for_test(&mut app, &ctx, |_, _| {

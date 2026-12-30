@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, mpsc};
 
-use solidcraft_engine::plugin::{AppState, DesignToken, LinkChange};
+use solidcraft_engine::plugin::{AppState, DesignToken, LinkChange, TimerRun};
 
 use crate::SolveApp;
 
@@ -189,10 +189,13 @@ fn completed(app: &mut SolveApp, job: Job, mut state: AppState) {
     }
     let open = open_plugins(app);
     let Some(candidate) = panel_candidate(app, &state, &open) else {
+        // Too much retained data can stay so: a few tries, not one after another without end.
+        solidcraft_engine::plugin::settle_panel_timers(&mut app.session, TimerRun::Lost);
         app.plugins.events.retry(job.notification, app.now);
         return;
     };
     app.session.plugin_state.panels = candidate.plugin_state.panels;
+    solidcraft_engine::plugin::settle_panel_timers(&mut app.session, TimerRun::Delivered);
     let ids: std::collections::BTreeSet<_> =
         app.session.plugin_state.listener_failures.keys().chain(state.listener_failures.keys()).cloned().collect();
     for id in ids {
@@ -333,10 +336,16 @@ fn tick_with_spawner(
             Err(mpsc::TryRecvError::Disconnected) => {
                 log::error!("design-changed command worker disconnected");
                 if job.uid == app.session.uid {
+                    solidcraft_engine::plugin::settle_panel_timers(&mut app.session, TimerRun::Lost);
                     app.plugins.events.retry(job.notification, app.now);
                 }
             }
         }
+    }
+    // A callback runs only in this session's job. Without one its result was thrown away, here or
+    // when the tab was left, and it is due again.
+    if app.plugins.events.job.as_ref().is_none_or(|job| job.uid != app.session.uid) {
+        solidcraft_engine::plugin::settle_panel_timers(&mut app.session, TimerRun::Discarded);
     }
     // The live design remains owned by the window. Evaluation and file loads still under way
     // are not committed changes; their latest invalidation waits for the finished action.
@@ -344,7 +353,7 @@ fn tick_with_spawner(
         observe(app);
         if app.plugins.events.job.is_none()
             && let Some(notification) = app.plugins.events.take_notification(app.now).or_else(|| {
-                app.session.plugin_state.timers.iter().any(|timer| timer.due_ms <= app.session.plugin_state.timer_now_ms).then(|| Notification {
+                app.session.plugin_state.timers.iter().any(|timer| timer.is_due(app.session.plugin_state.timer_now_ms)).then(|| Notification {
                     token: Some(app.session.design_token()),
                     design_changed: false,
                     links: BTreeMap::new(),
@@ -357,8 +366,8 @@ fn tick_with_spawner(
             scratch.plugin_state.listener_open_plugins = Some(open_plugins(app));
             let retry = notification.clone();
             if let Some(done) = spawn(scratch, notification) {
-                // Consume the dispatch independently of its output: a stale result or a
-                // disconnected worker must never make a one-shot entry run twice.
+                // A one-time timer stays listed as running until its result is in: a stale result
+                // or a lost worker makes it due again, unless it was stopped meanwhile.
                 let now_ms = app.session.plugin_state.timer_now_ms;
                 let _ = solidcraft_engine::plugin::advance_panel_timers(&mut app.session, now_ms);
                 app.plugins.events.job = Some(Job {
@@ -374,7 +383,20 @@ fn tick_with_spawner(
             }
         }
     }
-    if app.plugins.events.pending.is_some() || app.plugins.events.job.is_some() || !app.session.plugin_state.timers.is_empty() {
-        ctx.request_repaint_after(std::time::Duration::from_millis(50));
+    let working = app.plugins.events.pending.is_some() || app.plugins.events.job.is_some();
+    if let Some(wait) = next_tick(working, &app.session.plugin_state) {
+        ctx.request_repaint_after(wait);
     }
+}
+
+/// When the window next has to look: soon while a change or a callback is under way, otherwise
+/// when the earliest timer is due. Until then a waiting timer costs no frame.
+pub(crate) fn next_tick(working: bool, state: &AppState) -> Option<std::time::Duration> {
+    const SOON: std::time::Duration = std::time::Duration::from_millis(50);
+    if working {
+        return Some(SOON);
+    }
+    // One already due waits for work in the way of it, which is looked at as often.
+    let due = state.timers.iter().map(|timer| timer.due_ms).min()?;
+    Some(std::time::Duration::from_millis(due.saturating_sub(state.timer_now_ms)).max(SOON))
 }

@@ -2663,6 +2663,78 @@ mod native {
         assert!(session.plugin_state.timers.is_empty(), "stopping a plugin cancels timers");
     }
 
+    /// An entry has one timer: another call replaces it and `cancel` ends it, also while its
+    /// callback runs. Only a run whose result was thrown away is repeated.
+    #[test]
+    fn panel_timers_are_replaced_cancelled_and_repeated_only_when_their_result_is_lost() {
+        let fixture = panel_fixture();
+        let mut session = Session::default();
+        fixture.install(&mut session, json!({}));
+        sync_panels(&mut session);
+        session.plugin_state.ui_caller = Some("sample".into());
+        session.plugin_state.timer_open_plugins = Some(BTreeSet::from(["sample".into()]));
+        for n in 0..7 {
+            events::register_timer(&mut session, 250, &format!("other-{n}"), true).unwrap();
+        }
+        events::register_timer(&mut session, 250, "make", false).unwrap();
+        events::register_timer(&mut session, 1000, "make", true).unwrap();
+        assert_eq!(session.plugin_state.timers.len(), 8, "the new timer takes the old one's place");
+        let make = session.plugin_state.timers.iter().find(|timer| timer.entry == "make").unwrap();
+        assert_eq!((make.due_ms, make.interval_ms), (1000, Some(1000)));
+        assert!(events::register_timer(&mut session, 250, "ninth", false).unwrap_err().to_string().contains("8 timers"));
+
+        events::cancel_timer(&mut session, "make").unwrap();
+        events::cancel_timer(&mut session, "make").unwrap();
+        assert_eq!(session.plugin_state.timers.len(), 7);
+        assert!(session.plugin_state.timers.iter().all(|timer| timer.entry != "make"));
+
+        // Thrown away: due again at once, as often as that happens.
+        session.plugin_state.timers.clear();
+        events::register_timer(&mut session, 250, "make", false).unwrap();
+        for _ in 0..5 {
+            assert_eq!(advance_panel_timers(&mut session, 250).len(), 1);
+            assert!(advance_panel_timers(&mut session, 250).is_empty(), "a running callback isn't called a second time");
+            settle_panel_timers(&mut session, TimerRun::Discarded);
+        }
+        // Stopped while its callback runs: a lost result doesn't bring it back.
+        assert_eq!(advance_panel_timers(&mut session, 250).len(), 1);
+        events::cancel_timer(&mut session, "make").unwrap();
+        settle_panel_timers(&mut session, TimerRun::Discarded);
+        assert!(session.plugin_state.timers.is_empty());
+        // Set again while its callback runs: that run's end leaves the new timer alone.
+        events::register_timer(&mut session, 250, "make", false).unwrap();
+        advance_panel_timers(&mut session, 250);
+        events::register_timer(&mut session, 5000, "make", false).unwrap();
+        settle_panel_timers(&mut session, TimerRun::Delivered);
+        assert_eq!(session.plugin_state.timers[0].due_ms, 5000);
+        // A worker that always stops without an answer is tried three times.
+        for left in [1, 1, 0] {
+            assert_eq!(advance_panel_timers(&mut session, 5000).len(), 1);
+            settle_panel_timers(&mut session, TimerRun::Lost);
+            assert_eq!(session.plugin_state.timers.len(), left);
+        }
+    }
+
+    /// Another plugin's panel closes, and a repeating timer fires, while an action runs: the
+    /// action's own timer changes still arrive, and nothing else comes back.
+    #[test]
+    fn a_panel_action_changes_only_its_own_timers() {
+        let timer = |plugin: &str, entry: &str, due_ms| PanelTimer {
+            plugin: plugin.into(),
+            entry: entry.into(),
+            approval: "approved".into(),
+            due_ms,
+            interval_ms: Some(1000),
+            running: false,
+            lost: 0,
+        };
+        let source = vec![timer("closed", "tick", 100), timer("sample", "tick", 200), timer("sample", "old", 300), timer("sample", "hint", 400)];
+        let mut live = vec![timer("sample", "tick", 1200), timer("sample", "old", 300), timer("sample", "hint", 400)];
+        let computed = vec![timer("closed", "tick", 100), timer("sample", "tick", 200), timer("sample", "hint", 900), timer("sample", "new", 500)];
+        merge_panel_timers(&mut live, &source, &computed);
+        assert_eq!(live, [timer("sample", "tick", 1200), timer("sample", "hint", 900), timer("sample", "new", 500)]);
+    }
+
     /// A run that starts two seconds after the last frame still gets its whole delay.
     #[test]
     fn panel_timer_counts_from_the_run_not_from_the_last_frame() {
@@ -9957,8 +10029,15 @@ fn panel_timer_limits_and_open_panel_authority_are_plain_errors() {
     host.begin_transaction().unwrap();
     assert!(host.schedule_timer(249, &entry, false).unwrap_err().to_string().contains("250"));
     assert!(host.schedule_timer(250, "missing", false).unwrap_err().to_string().contains("read entry"));
-    for _ in 0..8 {
-        host.schedule_timer(250, &entry, true).unwrap();
+    // A second timer for one entry replaces the first, so eight need eight entries.
+    let entries = &mut host.form_source.as_mut().unwrap().1;
+    for n in 0..8 {
+        let mut other = entries[0].clone();
+        other.name = format!("other-{n}");
+        entries.push(other);
+    }
+    for n in 0..8 {
+        host.schedule_timer(250, &format!("other-{n}"), true).unwrap();
     }
     assert!(host.schedule_timer(250, &entry, true).unwrap_err().to_string().contains("8 timers"));
     host.rollback_transaction().unwrap();

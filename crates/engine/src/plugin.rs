@@ -84,6 +84,11 @@ pub struct PanelTimer {
     pub approval: String,
     pub due_ms: u64,
     pub interval_ms: Option<u64>,
+    /// A one-time timer whose callback is running. It leaves the list once its result is in, so
+    /// a result that is thrown away leaves it due again.
+    pub running: bool,
+    /// How often its callback's answer was lost.
+    pub lost: u8,
 }
 
 /// The consent and per-user settings half of [`AppState`], behind a box.
@@ -1177,7 +1182,10 @@ fn run_package(
 pub mod check;
 mod events;
 mod export;
-pub use events::{LinkChange, advance_panel_timers, design_changed, design_notifications, prune_panel_timers, timer_notifications};
+pub(crate) use events::merge_panel_timers;
+pub use events::{
+    LinkChange, TimerRun, advance_panel_timers, design_changed, design_notifications, prune_panel_timers, settle_panel_timers, timer_notifications,
+};
 pub(crate) use events::{record_changed_link_reads, record_link_change, record_link_reads};
 pub mod folders;
 mod form;
@@ -1316,12 +1324,18 @@ pub const EVALUATE_COMMANDS: &[&str] = &["document.inspect", "inspect.measure", 
 impl PluginHost for SolidCraftHost {
     fn schedule_timer(&mut self, ms: u64, entry: &str, repeating: bool) -> craft_plugin::Result<()> {
         let entries = self.form_source.as_ref().map(|(_, entries)| entries.as_slice()).unwrap_or_default();
-        if !entries.iter().any(|e| e.name == entry && e.effect == craft_plugin::Effect::Read) {
+        if !entries.iter().any(|e| e.name == entry && e.effect == Effect::Read) {
             return Err(HostError::InvalidInput { field: "timer.entry".into(), reason: "timers need a declared read entry".into() });
         }
         let session =
             self.transaction.as_mut().ok_or_else(|| HostError::PermissionDenied { permission: "timer outside a panel invocation".into() })?;
         events::register_timer(session, ms, entry, repeating)
+    }
+
+    fn cancel_timer(&mut self, entry: &str) -> craft_plugin::Result<()> {
+        let session =
+            self.transaction.as_mut().ok_or_else(|| HostError::PermissionDenied { permission: "timer outside a panel invocation".into() })?;
+        events::cancel_timer(session, entry)
     }
 
     fn importer_stage(&mut self, plugin: &str, preparing: bool) {

@@ -241,20 +241,27 @@ fn since_clock_read(session: &Session) -> u64 {
     session.plugin_state.timer_clock.map_or(0, |read| u64::try_from(read.elapsed().as_millis()).unwrap_or(u64::MAX))
 }
 
+/// The plugin whose timers this call may change. A callback's own changes would be lost with its
+/// scratch state, so a listener is refused rather than ignored.
+fn timer_caller(session: &Session) -> craft_plugin::Result<String> {
+    if session.plugin_state.listener_design.is_some() {
+        return Err(HostError::PermissionDenied { permission: "scheduling timers from a listener".into() });
+    }
+    session.plugin_state.ui_caller.clone().ok_or_else(|| HostError::PermissionDenied { permission: "timer needs an open panel".into() })
+}
+
+/// Set the entry's timer, in place of the one it may already have.
 pub(super) fn register_timer(session: &mut Session, ms: u64, entry: &str, repeating: bool) -> craft_plugin::Result<()> {
     if ms < 250 {
         return Err(HostError::InvalidInput { field: "timer.ms".into(), reason: "timers need at least 250 ms".into() });
     }
-    if session.plugin_state.listener_design.is_some() {
-        return Err(HostError::PermissionDenied { permission: "scheduling timers from a listener".into() });
-    }
-    let id = session.plugin_state.ui_caller.clone().ok_or_else(|| HostError::PermissionDenied { permission: "timer needs an open panel".into() })?;
+    let id = timer_caller(session)?;
     if !session.plugin_state.timer_open_plugins.as_ref().is_some_and(|open| open.contains(&id)) {
         return Err(HostError::PermissionDenied { permission: "timer needs an open panel".into() });
     }
     let package =
         session.plugin_state.panels.get(&id).ok_or_else(|| HostError::PermissionDenied { permission: "timer needs a panel plugin".into() })?;
-    if session.plugin_state.timers.iter().filter(|timer| timer.plugin == id).count() >= 8 {
+    if session.plugin_state.timers.iter().filter(|timer| timer.plugin == id && timer.entry != entry).count() >= 8 {
         return Err(HostError::LimitExceeded { limit: "at most 8 timers per plugin".into() });
     }
     let late = since_clock_read(session);
@@ -264,14 +271,77 @@ pub(super) fn register_timer(session: &mut Session, ms: u64, entry: &str, repeat
         .checked_add(late)
         .and_then(|now| now.checked_add(ms))
         .ok_or_else(|| HostError::InvalidInput { field: "timer.ms".into(), reason: "timer delay is too large".into() })?;
-    session.plugin_state.timers.push(PanelTimer {
+    let timer = PanelTimer {
         plugin: id,
         entry: entry.into(),
         approval: package.approval.clone(),
         due_ms,
         interval_ms: repeating.then_some(ms),
-    });
+        running: false,
+        lost: 0,
+    };
+    set_timer(&mut session.plugin_state.timers, timer);
     Ok(())
+}
+
+/// Stop the entry's timer. One whose callback is running doesn't come back when its result is lost.
+pub(super) fn cancel_timer(session: &mut Session, entry: &str) -> craft_plugin::Result<()> {
+    let id = timer_caller(session)?;
+    session.plugin_state.timers.retain(|timer| timer.plugin != id || timer.entry != entry);
+    Ok(())
+}
+
+impl PanelTimer {
+    /// Whether its callback waits to be called at `now_ms`.
+    pub fn is_due(&self, now_ms: u64) -> bool {
+        !self.running && self.due_ms <= now_ms
+    }
+}
+
+fn same_timer(a: &PanelTimer, b: &PanelTimer) -> bool {
+    a.plugin == b.plugin && a.entry == b.entry
+}
+
+fn set_timer(timers: &mut Vec<PanelTimer>, timer: PanelTimer) {
+    timers.retain(|old| !same_timer(old, &timer));
+    timers.push(timer);
+}
+
+/// Apply to the `live` timers what a run changed between `source`, the list it started from, and
+/// `computed`: the timers it set, replaced or cancelled. The rest stay as they are now.
+pub(crate) fn merge_panel_timers(live: &mut Vec<PanelTimer>, source: &[PanelTimer], computed: &[PanelTimer]) {
+    let has = |timers: &[PanelTimer], timer: &PanelTimer| timers.iter().any(|other| same_timer(other, timer));
+    live.retain(|timer| !has(source, timer) || has(computed, timer));
+    for timer in computed.iter().filter(|timer| !source.contains(timer)) {
+        set_timer(live, timer.clone());
+    }
+}
+
+/// How the run of the due callbacks ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TimerRun {
+    /// Its result is in, or its failure is.
+    Delivered,
+    /// Its result was thrown away: the state it read had changed.
+    Discarded,
+    /// The worker stopped without an answer, or its answer can't be shown.
+    Lost,
+}
+
+/// How often a one-time timer is tried when its answers are lost.
+const LOST_RUNS: u8 = 3;
+
+/// End the one-time timers whose callbacks ran, or make them due again. Callbacks can't edit
+/// anything, so calling one twice is harmless, and a hint that is never shown isn't.
+pub fn settle_panel_timers(session: &mut Session, run: TimerRun) {
+    session.plugin_state.timers.retain_mut(|timer| {
+        if !timer.running {
+            return true;
+        }
+        timer.running = false;
+        timer.lost = timer.lost.saturating_add(u8::from(run == TimerRun::Lost));
+        run != TimerRun::Delivered && timer.lost < LOST_RUNS
+    });
 }
 
 /// Closing the last panel or stopping/replacing a plugin revokes its timers immediately.
@@ -302,7 +372,7 @@ pub fn timer_notifications(session: &mut Session, now_ms: u64) {
                 return Err(error("timer plugin needs re-approval"));
             }
             let entry = package.manifest.runtime.as_ref().and_then(|rt| rt.entries.iter().find(|e| e.name == timer.entry));
-            if !entry.is_some_and(|e| e.effect == craft_plugin::Effect::Read) {
+            if !entry.is_some_and(|e| e.effect == Effect::Read) {
                 return Err(error("timer needs a declared read entry"));
             }
             let design = Some(session.design_token());
@@ -328,22 +398,20 @@ pub fn timer_notifications(session: &mut Session, now_ms: u64) {
             }
         }
     }
+    settle_panel_timers(session, TimerRun::Delivered);
 }
 
-/// Consume due slots once dispatch starts; missed intervals are skipped.
+/// The timers due now. A repeating one starts its next interval as it is dispatched, so missed
+/// intervals are skipped; a one-time one is marked as running until [`settle_panel_timers`].
 pub fn advance_panel_timers(session: &mut Session, now_ms: u64) -> Vec<PanelTimer> {
-    let due: Vec<_> = session.plugin_state.timers.iter().filter(|timer| timer.due_ms <= now_ms).cloned().collect();
     let started = now_ms.saturating_add(since_clock_read(session));
-    session.plugin_state.timers.retain_mut(|timer| {
-        if timer.due_ms > now_ms {
-            return true;
+    let mut due = Vec::new();
+    for timer in session.plugin_state.timers.iter_mut().filter(|timer| timer.is_due(now_ms)) {
+        due.push(timer.clone());
+        match timer.interval_ms {
+            Some(ms) => timer.due_ms = started.saturating_add(ms),
+            None => timer.running = true,
         }
-        if let Some(next) = timer.interval_ms.and_then(|ms| started.checked_add(ms)) {
-            timer.due_ms = next;
-            true
-        } else {
-            false
-        }
-    });
+    }
     due
 }

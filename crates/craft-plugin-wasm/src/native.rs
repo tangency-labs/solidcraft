@@ -654,9 +654,13 @@ impl<H: PluginHost> timer::Host for State<H> {
     fn every(&mut self, ms: u64, entry: String) -> std::result::Result<(), PluginError> {
         self.schedule_timer(ms, entry, true)
     }
+    fn cancel(&mut self, entry: String) -> std::result::Result<(), PluginError> {
+        self.check_timer()?;
+        self.host.cancel_timer(&entry).map_err(|error| self.fail(error))
+    }
 }
 impl<H: PluginHost> State<H> {
-    fn schedule_timer(&mut self, ms: u64, entry: String, repeating: bool) -> std::result::Result<(), PluginError> {
+    fn check_timer(&mut self) -> std::result::Result<(), PluginError> {
         self.check()?;
         if !self.granted_capabilities.iter().any(|capability| {
             capability.split_once('@').is_some_and(|(name, version)| name == "timer" && craft_plugin::capability_version(version) == Some((0, 1)))
@@ -664,6 +668,10 @@ impl<H: PluginHost> State<H> {
         {
             return Err(self.fail(HostError::PermissionDenied { permission: "timer@0.1 is not declared".into() }));
         }
+        Ok(())
+    }
+    fn schedule_timer(&mut self, ms: u64, entry: String, repeating: bool) -> std::result::Result<(), PluginError> {
+        self.check_timer()?;
         if ms < 250 || !craft_plugin::valid_id(&entry) {
             return Err(
                 self.fail(HostError::InvalidInput { field: "timer".into(), reason: "timers need at least 250 ms and a valid read entry".into() })

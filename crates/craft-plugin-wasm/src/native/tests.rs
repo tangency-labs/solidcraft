@@ -3781,6 +3781,8 @@ fn timer_import_checks_capability_delay_and_host_call_budget() {
     closed.granted_capabilities.push("timer@0.1".into());
     closed.panels = panel_manifest().runtime.unwrap().ui;
     assert!(matches!(timer::Host::every(&mut closed, 250, "make".into()), Err(PluginError::PermissionDenied(_))));
+    let mut undeclared = state(App::default());
+    assert!(matches!(timer::Host::cancel(&mut undeclared, "make".into()), Err(PluginError::PermissionDenied(_))));
 }
 
 #[test]

@@ -421,6 +421,11 @@ pub trait PluginHost {
         Err(HostError::PermissionDenied { permission: "timers require an open plugin panel".into() })
     }
 
+    /// Stop this plugin's timer for an entry; an entry without one is fine.
+    fn cancel_timer(&mut self, _entry: &str) -> Result<()> {
+        Err(HostError::PermissionDenied { permission: "timers require an open plugin panel".into() })
+    }
+
     /// Request a populated form. Programs refuse; interactive hosts defer opening until success.
     fn open_form(&mut self, entry: &str, _params: &Value) -> Result<()> {
         Err(HostError::InteractiveRequired { entry: entry.into() })
