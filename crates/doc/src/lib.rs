@@ -143,6 +143,8 @@ mod points;
 mod profile_refs;
 pub mod progress;
 mod refused_faces;
+pub mod relief_groove;
+pub mod relief_groove_sizes;
 pub mod round_names;
 pub use round_names::RenamedFaces;
 pub mod routes;

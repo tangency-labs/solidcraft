@@ -1,0 +1,3 @@
+| File | Author | Source | Licence |
+|---|---|---|---|
+| crates/doc/src/relief_groove_sizes.rs | SolidCraft contributors | Relief groove sizes of forms E, F, G and H, the shaft diameters each is for under normal and under higher fatigue loads, their radius series, and the least chamfer of the mating hub (facts from a published standard: ISO 18388:2016, tables 1 and 3, the same forms and sizes as DIN EN ISO 18388 and the withdrawn DIN 509:2006), typed from the printed standard and checked against the groove's own shape: the face height of form F, the width and face height of forms G and H, and the hub's chamfer of every form (docs/relief-grooves.md); no CAD product's library used | MIT OR Apache-2.0 |
