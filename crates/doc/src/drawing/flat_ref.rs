@@ -270,7 +270,7 @@ impl FlatFeatures {
         };
         out.bend_makers = out.bends.iter().map(|(index, _)| made_by(*index)).collect();
         // What cut each round cut-out, read through the flat's layout.
-        if !sheet.holes.is_empty()
+        if sheet.holes.iter().any(|h| !h.tab)
             && let Ok(dev) = sheet.develop()
         {
             out.hole_makers = out.holes.iter().map(|(c, r)| Self::hole_maker(sheet, &dev.placements, *c, *r)).collect();
@@ -345,7 +345,7 @@ impl FlatFeatures {
     /// What cut the round cut-out at `centre` of `radius` on `sheet`'s flat as shown, where the
     /// sheet records it (see `HoleRecord`): the one cut every recorded piece of whose loop lies on
     /// the circle, the hole's panel's chart moved into the flat ([`SurfaceSheet::develop`]). None
-    /// where no record or two disagree.
+    /// where no record or two disagree. A round opening in a tab's own profile is no cut.
     fn hole_maker(
         sheet: &SurfaceSheet,
         placements: &[Option<solidcraft_feature_sheet_metal::Rigid2>],
@@ -354,7 +354,7 @@ impl FlatFeatures {
     ) -> Option<SheetPart> {
         let small = (sheet.sheet.thickness * 1e-3).max(1e-6);
         let mut found: Option<SheetPart> = None;
-        for h in &sheet.holes {
+        for h in sheet.holes.iter().filter(|h| !h.tab) {
             let Some(Some(at)) = sheet.sheet.panels.iter().position(|p| p.name == h.panel).and_then(|k| placements.get(k)) else { continue };
             // Shown, the flat is mirrored across its x axis ([`SurfaceSheet::shown`]).
             let shown = |p: Vec2| {

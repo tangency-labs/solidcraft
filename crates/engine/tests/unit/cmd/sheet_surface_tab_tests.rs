@@ -589,3 +589,325 @@ fn a_tab_across_an_open_corner_rip_touching_the_neighbouring_flange_in_the_flat_
     run(&mut s, "sketch.finish", json!({}));
     refused(&mut s, json!({"sketch": "OpenOverlapFlat"}), solidcraft_doc::sheet::TAB_OVERLAPS);
 }
+
+/// Regression for #40861: a small flange on a tab's tip stays on that tip when the tab moves.
+#[test]
+fn an_edge_flange_on_a_tab_tip_stays_on_the_tab_when_the_tab_moves() {
+    let mut s = crate::session();
+    run(&mut s, "sheet.manage_rules", json!({"name": "S2", "thickness": "2 mm", "bend_radius": "2 mm", "k_factor": "0.4", "active": true}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [200, 200]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Base"}));
+    run(&mut s, "sheet.flange", json!({"type": "edge", "edges": [[100, 200, 2]], "height": 60}));
+    let b = bbox(&mut s);
+    let (y0, top) = (b["max"][1].as_f64().unwrap_or(f64::NAN), b["max"][2].as_f64().unwrap_or(f64::NAN));
+    // 30 mm wide, 15 mm past the wall's free edge, in the plane of its outer face (issue #40861). Drawn on
+    // the face itself, the sketch would hold the face's outline too, which cannot be moved.
+    let outer = json!({"origin": [0, y0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]});
+    run(&mut s, "sketch.create", json!({"plane": outer, "name": "Tab"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [85.0, top - 5.0], "p1": [115.0, top + 15.0]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.tab", json!({"sketch": "Tab"}));
+    run(&mut s, "sheet.flange", json!({"type": "edge", "edges": [[100.0, y0, top + 15.0]], "height": 15}));
+    let before = volume(&mut s);
+    // The tab ends at `top` + 15 and the flange, 2 mm thick below that, reaches y0 + 13.
+    let on_tip = |x: f64| [x, y0 + 7.0, top + 14.0];
+    assert!(contains(&s, on_tip(100.0)), "tip flange should stand on the tab, not the wall");
+    run(&mut s, "sketch.edit", json!({"sketch": "Tab"}));
+    run(&mut s, "sketch.move", json!({"entities": ["l1", "l2", "l3", "l4"], "translate": [-60, 0]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let after = volume(&mut s);
+    assert!((after - before).abs() < 0.1, "moving the tab must not jump the tip flange onto the wall: before {before} mm³, after {after} mm³");
+    assert!(contains(&s, on_tip(40.0)), "after the tab moves −60 mm in X the tip flange should follow the tab");
+}
+
+/// A plate 130 x 40 mm with three tabs of one sketch (`Tabs`), 16 mm wide, over its back edge, and a
+/// flange 20 mm high on the middle one's end (#43503).
+fn three_tabs(s: &mut Session) {
+    run(s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [130, 40]}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "sheet.flange", json!({"sketch": "Base"}));
+    run(s, "sketch.create", json!({"plane": "XY", "name": "Tabs"}));
+    for x in [12, 56, 100] {
+        outline(s, x, 16);
+    }
+    run(s, "sketch.finish", json!({}));
+    run(s, "sheet.tab", json!({"sketch": "Tabs"}));
+    run(s, "sheet.flange", json!({"edges": [[64, 52, 2.5]], "height": 20, "angle": 90}));
+}
+
+fn outline(s: &mut Session, x: i32, w: i32) {
+    run(s, "sketch.line", json!({"points": [[x, 38], [x + w, 38], [x + w, 52], [x, 52]], "closed": true}));
+}
+
+/// Where the faces higher than 6 mm stand, along the plate: the flange's wall.
+fn flange_at(s: &mut Session) -> [f64; 2] {
+    let b = bbox(s);
+    assert!(b["max"][2].as_f64().is_some_and(|z| z > 15.0), "no flange stands: {b}");
+    let body = s.model.state().bodies[0].name.clone();
+    let faces = run(s, "model.faces", json!({"body": body}));
+    let xs: Vec<f64> = faces["faces"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|f| f["centroid"][2].as_f64().is_some_and(|z| z > 6.0))
+        .filter_map(|f| f["centroid"][0].as_f64())
+        .collect();
+    [xs.iter().copied().fold(f64::MAX, f64::min), xs.iter().copied().fold(f64::MIN, f64::max)]
+}
+
+fn errors(s: &Session) -> Vec<(String, String)> {
+    s.model.results.iter().filter_map(|r| Some((r.name.clone(), r.error.clone()?.to_string()))).collect()
+}
+
+/// The names of the walls feature `F4` (the tab) made.
+fn tab_walls(s: &Session) -> std::collections::BTreeSet<String> {
+    let state = s.model.state();
+    let body = state.bodies.first().unwrap_or_else(|| panic!("no body"));
+    solidcraft_doc::naming::face_names(body).iter().filter(|n| n.starts_with("F4:")).cloned().collect()
+}
+
+/// #43503: a flange on one of three tabs stays on it, whichever other outline of the tabs' sketch goes,
+/// comes or is drawn anew; and it goes nowhere else when its own outline goes.
+#[test]
+fn a_flange_on_a_tab_stays_there_when_another_outline_of_the_sketch_changes() {
+    type Edit = fn(&mut Session);
+    let edits: [(&str, Edit); 4] = [
+        ("the first goes", |s| drop(run(s, "sketch.delete", json!({"entities": ["l1", "l2", "l3", "l4"]})))),
+        ("the last goes", |s| drop(run(s, "sketch.delete", json!({"entities": ["l9", "l10", "l11", "l12"]})))),
+        ("one more comes", |s| outline(s, 80, 10)),
+        ("the first is drawn last", |s| {
+            run(s, "sketch.delete", json!({"entities": ["l1", "l2", "l3", "l4"]}));
+            outline(s, 12, 16);
+        }),
+    ];
+    for (what, edit) in edits {
+        let mut s = crate::session();
+        three_tabs(&mut s);
+        let at = flange_at(&mut s);
+        assert!(at[0] >= 56.0 && at[1] <= 72.0, "the flange stands on the middle tab: {at:?}");
+        run(&mut s, "sketch.edit", json!({"sketch": "Tabs"}));
+        edit(&mut s);
+        run(&mut s, "sketch.finish", json!({}));
+        assert_eq!(errors(&s), [], "{what}");
+        let now = flange_at(&mut s);
+        assert!((now[0] - at[0]).abs() < 1e-6 && (now[1] - at[1]).abs() < 1e-6, "{what}: the flange went from {at:?} to {now:?}");
+    }
+    let mut s = crate::session();
+    three_tabs(&mut s);
+    run(&mut s, "sketch.edit", json!({"sketch": "Tabs"}));
+    run(&mut s, "sketch.delete", json!({"entities": ["l5", "l6", "l7", "l8"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    assert_eq!(errors(&s).len(), 1, "the flange whose tab is gone says so, and stands on no other: {:?}", errors(&s));
+}
+
+/// A flange on the end of a wall beside a tab at the wall's corner stays on its side of the tab when the
+/// tab moves in from the corner and parts that end in two.
+#[test]
+fn a_flange_beside_a_tab_stays_on_its_side_when_the_tab_parts_the_edge() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [300, 300]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"type": "base", "sketch": "Base"}));
+    run(&mut s, "sheet.flange", json!({"type": "edge", "edges": [[120, 300, 0]], "height": 90}));
+    let wall = json!({"origin": [0, 300, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]});
+    run(&mut s, "sketch.create", json!({"plane": wall, "name": "Tab"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, -80], "p1": [40, -107.5]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.tab", json!({"sketch": "Tab"}));
+    run(&mut s, "sheet.flange", json!({"type": "edge", "edges": [[170, 300, -87.5]], "height": 8}));
+    let far = |s: &mut Session| {
+        let body = s.model.state().bodies[0].name.clone();
+        let r = run(s, "model.faces", json!({"body": body}));
+        let faces = r["faces"].as_array().cloned().unwrap_or_default();
+        faces
+            .iter()
+            .filter(|f| f["name"].as_str() == Some("F6:far"))
+            .filter_map(|f| f["centroid"][0].as_f64())
+            .map(|x| x.round() as i64)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!((errors(&s), far(&mut s)), (vec![], vec![170]), "from the tab's side at 40 to the plate's at 300");
+    run(&mut s, "sketch.edit", json!({"sketch": "Tab"}));
+    run(&mut s, "sketch.move", json!({"entities": ["l1", "l2", "l3", "l4"], "translate": [60, 0]}));
+    run(&mut s, "sketch.finish", json!({}));
+    assert_eq!((errors(&s), far(&mut s)), (vec![], vec![200]), "from the tab's side at 100 to the plate's at 300");
+}
+
+/// What stands on the flange of a tab stays too: its faces are named after the line of the tab it stands
+/// on, not after the first of the lines in one row.
+#[test]
+fn a_flange_on_a_tabs_flange_stays_when_another_outline_of_the_sketch_goes() {
+    let mut s = crate::session();
+    three_tabs(&mut s);
+    run(&mut s, "sheet.flange", json!({"edges": [[64, 52, 20]], "height": 10, "angle": 90}));
+    let (at, was) = (flange_at(&mut s), bbox(&mut s));
+    // 10 mm out from the first flange's inner side, which is 2.5 mm inside the tab's end at 52.
+    assert!(was["max"][1].as_f64().is_some_and(|y| (y - 59.5).abs() < 1e-6), "the second flange stands out from the first: {was}");
+    run(&mut s, "sketch.edit", json!({"sketch": "Tabs"}));
+    run(&mut s, "sketch.delete", json!({"entities": ["l1", "l2", "l3", "l4"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    assert_eq!(errors(&s), []);
+    assert_eq!((flange_at(&mut s), bbox(&mut s)), (at, was));
+}
+
+/// A tab pasted with its sketch and its flange: the copy's walls carry the copy's number, and its flange
+/// stays on its tab when another outline of the copied sketch goes.
+#[test]
+fn a_pasted_tab_names_its_walls_after_its_own_sketch() {
+    let mut s = crate::session();
+    three_tabs(&mut s);
+    let all: Vec<String> = s.doc.features.iter().map(|f| f.name.clone()).collect();
+    run(&mut s, "timeline.copy", json!({"features": all}));
+    let reply = run(&mut s, "timeline.paste", json!({"translate": [0, 100, 0]}));
+    assert_eq!(errors(&s), [], "{reply}");
+    let tabs: Vec<u64> = s
+        .doc
+        .features
+        .iter()
+        .filter(|f| matches!(f.kind, solidcraft_doc::FeatureKind::SheetTab { named_by_sketch: true, .. }))
+        .map(|f| f.id)
+        .collect();
+    assert_eq!(tabs.len(), 2, "{reply}");
+    let stands_on = |s: &Session| {
+        let wall = format!(":far:F{}:side:l7", tabs[1]);
+        s.model.state().bodies.iter().any(|b| solidcraft_doc::naming::face_names(b).iter().any(|n| n.ends_with(&wall)))
+    };
+    assert!(stands_on(&s), "the copy's flange stands on the copy's tab");
+    let before = volume(&mut s);
+    let sketch = reply["pasted"].as_array().into_iter().flatten().filter_map(|p| p["name"].as_str()).find(|n| n.contains("Tabs")).map(str::to_string);
+    run(&mut s, "sketch.edit", json!({"sketch": sketch}));
+    run(&mut s, "sketch.delete", json!({"entities": ["l1", "l2", "l3", "l4"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    assert_eq!(errors(&s), []);
+    assert!(stands_on(&s), "and stays there");
+    // The first tab stood 16 x 12 mm out of the plate, 2.5 mm thick.
+    assert!((before - volume(&mut s) - 16.0 * 12.0 * 2.5).abs() < 1e-6);
+}
+
+/// Each wall a tab adds is named after its sketch's curve, a round one too, and keeps that name when
+/// another outline goes.
+#[test]
+fn a_tabs_walls_are_named_after_the_curves_of_its_sketch() {
+    let mut s = crate::session();
+    three_tabs(&mut s);
+    // The line inside the plate makes no wall, and the flange stands where the one of `l7` was.
+    let walls = |ks: &[u32]| ks.iter().map(|k| format!("F4:side:l{k}")).collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(tab_walls(&s), walls(&[2, 3, 4, 6, 8, 10, 11, 12]));
+    run(&mut s, "sketch.edit", json!({"sketch": "Tabs"}));
+    run(&mut s, "sketch.delete", json!({"entities": ["l1", "l2", "l3", "l4"]}));
+    run(&mut s, "sketch.circle.center", json!({"center": [30, 40], "radius": 8}));
+    run(&mut s, "sketch.finish", json!({}));
+    let now = tab_walls(&s);
+    assert!(now.is_superset(&walls(&[6, 8, 10, 11, 12])), "{now:?}");
+    let round: Vec<&String> = now.iter().filter(|n| !walls(&[6, 8, 10, 11, 12]).contains(*n)).collect();
+    assert!(!round.is_empty() && round.iter().all(|n| n.starts_with("F4:side:")), "{now:?}");
+}
+
+/// The plate's sketch and the sketches of two tabs all have an `l3`: each wall has a name of its own.
+#[test]
+fn tabs_of_two_sketches_with_the_same_ids_keep_their_walls_apart() {
+    let mut s = crate::session();
+    three_tabs(&mut s);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "More"}));
+    run(&mut s, "sketch.line", json!({"points": [[20, 2], [60, 2], [60, -10], [20, -10]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.tab", json!({"sketch": "More"}));
+    let state = s.model.state();
+    let names = solidcraft_doc::naming::face_names(&state.bodies[0]);
+    let mut sorted: Vec<&String> = names.iter().collect();
+    sorted.sort();
+    sorted.dedup();
+    assert_eq!(sorted.len(), names.len(), "{names:?}");
+    assert!(names.iter().any(|n| n == "F7:side:l3") && names.iter().any(|n| n == "F4:side:l3"), "{names:?}");
+    assert!(names.iter().all(|n| !n.contains(":face:")), "{names:?}");
+}
+
+/// A tab saved before its walls were named after its sketch opens and rebuilds with the names later
+/// steps were saved with.
+#[test]
+fn a_tab_saved_without_the_field_keeps_the_names_it_had() {
+    let mut s = crate::session();
+    three_tabs(&mut s);
+    let want = volume(&mut s);
+    let at = flange_at(&mut s);
+    let mut doc = solidcraft_doc::Document::from_json(s.doc.to_json().as_str()).unwrap();
+    for f in doc.features.iter().map(|f| f.id).collect::<Vec<_>>() {
+        if let solidcraft_doc::FeatureKind::SheetTab { named_by_sketch, .. } = &mut doc.feature_mut(f).unwrap().kind {
+            assert!(*named_by_sketch, "a new tab is named after its sketch");
+            *named_by_sketch = false;
+        }
+        // The flange's edge as 0.76.0 saves it.
+        for name in &mut doc.feature_mut(f).unwrap().edge_names {
+            *name = name.replace("F4:side:l7", "F4:face:8");
+        }
+    }
+    let mut old = crate::session_new(doc);
+    assert_eq!(errors(&old), []);
+    assert!((volume(&mut old) - want).abs() < 1e-6);
+    assert_eq!(flange_at(&mut old), at);
+    assert!(tab_walls(&old).iter().all(|n| n.starts_with("F4:face:")), "{:?}", tab_walls(&old));
+}
+
+/// `sheet-tab-flanges-0.76.0.sc` was saved by the released SolidCraft 0.76.0: a plate of
+/// 130 × 40 × 2.5 mm with three tabs of 16 × 14 mm from one sketch, then flanges on the middle tab, on
+/// the first tab and on two edges of the plate. Editing its Tab and pressing OK without a change
+/// leaves every face with its name, in its place. With the middle tab made 20 mm long, 3 mm of it past
+/// where it ended, that tab's flange goes 3 mm out, no other flange moves, and the sheet has
+/// 16 × 3 × 2.5 = 120 mm³ more.
+#[test]
+fn editing_a_tab_saved_by_0_76_0_leaves_the_flanges_after_it() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-tab-flanges-0.76.0.sc");
+    let ok = |s: &mut Session| drop(run(s, "timeline.redefine", json!({"feature": "Tab", "command": "sheet.tab", "params": {"sketch": "Tabs"}})));
+    let faces = |s: &mut Session| -> std::collections::BTreeMap<String, [f64; 3]> {
+        let faces = run(s, "model.faces", json!({"body": "Plate"}));
+        let at = |f: &Value, k: usize| f["centroid"][k].as_f64().unwrap();
+        faces["faces"].as_array().unwrap().iter().map(|f| (f["name"].as_str().unwrap().to_string(), [at(f, 0), at(f, 1), at(f, 2)])).collect()
+    };
+    let near = |a: [f64; 3], b: [f64; 3]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-6);
+    let mut s = crate::session();
+    run(&mut s, "doc.open", json!({"path": path}));
+    let (before, solid) = (faces(&mut s), volume(&mut s));
+    let ends = ["F5:far", "F6:far", "F7:far:F2:side:l1", "F8:far:F2:side:l4"];
+    assert!(ends.iter().all(|end| before.contains_key(*end)), "{:?}", before.keys());
+
+    ok(&mut s);
+    assert_eq!(errors(&s), []);
+    let after = faces(&mut s);
+    assert_eq!(after.keys().collect::<Vec<_>>(), before.keys().collect::<Vec<_>>());
+    assert!(after.iter().all(|(name, at)| near(*at, before[name])), "{after:?}, not {before:?}");
+    assert!((volume(&mut s) - solid).abs() < 1e-6);
+
+    run(&mut s, "parameters.change", json!({"name": "tab_depth", "expression": "20 mm"}));
+    ok(&mut s);
+    assert_eq!(errors(&s), []);
+    let after = faces(&mut s);
+    for end in ends {
+        let [x, y, z] = before[end];
+        let out = if end == "F5:far" { 3.0 } else { 0.0 };
+        assert!(near(after[end], [x, y + out, z]), "{end}: {:?}, was {:?}", after[end], before[end]);
+    }
+    let grown = volume(&mut s) - solid;
+    assert!((grown - 120.0).abs() < 1e-6, "{grown} mm³ more, not 120");
+}
+
+/// An edge flange keeps its edge when the base sketch moves; the saved name must decide, not the pick point.
+#[test]
+fn an_edge_flange_on_a_base_plate_stays_on_its_edge_when_the_sketch_moves() {
+    let mut s = crate::session();
+    run(&mut s, "sheet.manage_rules", json!({"name": "S2", "thickness": "2 mm", "bend_radius": "2 mm", "k_factor": "0.4", "active": true}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({ "p0": [0, 0], "p1": [300, 200] }));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({ "sketch": "Base" }));
+    run(&mut s, "sheet.flange", json!({ "type": "edge", "edges": [[150, 200, 0]], "height": 20 }));
+    let before = volume(&mut s);
+    run(&mut s, "sketch.edit", json!({ "sketch": "Base" }));
+    run(&mut s, "sketch.move", json!({ "entities": ["l1", "l2", "l3", "l4"], "translate": [150, 100] }));
+    run(&mut s, "sketch.finish", json!({}));
+    let after = volume(&mut s);
+    assert!((after - before).abs() < 0.1, "moving the base sketch must not jump the back-edge flange: before {before} mm³, after {after} mm³");
+}

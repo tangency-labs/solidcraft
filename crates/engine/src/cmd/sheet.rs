@@ -1537,7 +1537,8 @@ fn tab(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sheet.tab";
     let sketch = feature_sketch(s, p, cmd)?;
     let profiles = super::feature_sketch_profiles(s, p, sketch, cmd)?;
-    add_feature(s, p, FeatureKind::SheetTab { sketch: SketchId(sketch), profiles, body: str_(p, "body").map(BodyName::from) })
+    let body = str_(p, "body").map(BodyName::from);
+    add_feature(s, p, FeatureKind::SheetTab { sketch: SketchId(sketch), profiles, body, named_by_sketch: true })
 }
 
 fn unfold(s: &mut Session, p: &Value) -> Result<Value> {

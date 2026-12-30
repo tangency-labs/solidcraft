@@ -3990,6 +3990,11 @@ pub enum FeatureKind {
         profiles: ProfileSel,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         body: Option<BodyName>,
+        /// Whether the tab's walls are named after the curves of its sketch (`F4:side:l7`), so that a
+        /// step on one stays there when the sketch changes. Off for a tab saved before that, whose
+        /// walls keep the names later steps were saved with.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        named_by_sketch: bool,
     },
     /// Formed beads (stiffening ribs): a bead pressed into a planar panel of a sheet along each of
     /// `curves` (straight sketch lines on one of its faces), standing out of that face (the other

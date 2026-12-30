@@ -6136,6 +6136,14 @@ fn keep_match_side(before: &FeatureKind, after: &mut FeatureKind) {
     }
 }
 
+/// A Tab saved before its walls were named after its sketch (`named_by_sketch`, #43503) goes on
+/// numbering them, whatever a redefine changes: the steps after it hold those names.
+fn keep_tab_names(before: &FeatureKind, after: &mut FeatureKind) {
+    if let (FeatureKind::SheetTab { named_by_sketch: was, .. }, FeatureKind::SheetTab { named_by_sketch, .. }) = (before, after) {
+        *named_by_sketch = *was;
+    }
+}
+
 /// A surface loft keeps whether it builds construction curves while its editing handles are drawn,
 /// when `params` leave that choice out. An explicit true or false wins. A new loft has no stored
 /// feature, so it keeps the default, which leaves construction curves out.
@@ -7582,6 +7590,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     keep_loft_spacing(&old.kind, &mut new.kind);
     keep_rebuild_directions(&old.kind, &mut new.kind);
     keep_match_side(&old.kind, &mut new.kind);
+    keep_tab_names(&old.kind, &mut new.kind);
     keep_pick_clamped_for_the_same_picks(&old, &mut new);
     let resized = keep_saved_radii_for_the_same_round(s, &old, &mut new);
     keep_to_snapped_face_on_the_same_pick(&old, &mut new);

@@ -2330,10 +2330,17 @@ fn no_flange_edge(
 
 /// Where the model's edge name `name` finds the edge of sheet `sk`'s body nearest `near` (see
 /// [`named_free_edge`]): the edge's middle, where the body's edge of that index passes through
-/// the point the name found, and that point.
+/// the point the name found, and that point. On a sheet whose tabs name their walls (see
+/// [`crate::SurfaceSheet::names_tabs`]), a tab moved into an edge parts it, and a name no longer
+/// one edge's is the nearest of its pieces ([`crate::name_lookup::nearest_edge_piece`]): on a sheet
+/// saved before, one piece kept the whole edge's name.
 fn named_edge_at(st: &ModelState, sk: &crate::SurfaceSheet, name: &str, near: Vec3) -> Option<(Option<Vec3>, Vec3)> {
     let body = st.body(&sk.body)?;
-    let hit = crate::naming::locate_edge(body, name, near).ok()?;
+    let hit = match crate::naming::locate_edge(body, name, near) {
+        Ok(hit) => hit,
+        Err(_) if sk.names_tabs() => crate::name_lookup::nearest_edge_piece(body, name, near)?,
+        Err(_) => return None,
+    };
     let reach = crate::name_lookup::pick_reach(body);
     let on_it = solidcraft_kernel::edge_distance(&body.body, hit.edge, hit.point).ok().flatten().is_some_and(|d| d <= reach);
     let mid = on_it.then(|| solidcraft_kernel::edge_middle(&body.body, hit.edge).ok().flatten()).flatten();
@@ -4680,7 +4687,7 @@ fn sheet_eval_ending(
             front.sheet.add_jog(a, b, step, stays, &mut made)?;
             front.build(st)
         }
-        FeatureKind::SheetTab { sketch, profiles, body } => {
+        FeatureKind::SheetTab { sketch, profiles, body, named_by_sketch } => {
             let ss = st.sketch(sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {sketch}")))?.clone();
             let regions = solidcraft_sketch::merge_regions(&select_profiles(&ss, profiles)?);
             // The named sheet, else the one sheet with a face that takes the profile: which is never
@@ -4699,7 +4706,12 @@ fn sheet_eval_ending(
             for i in candidates {
                 let Some(mut sk) = st.surface_sheets.get(i).cloned() else { continue };
                 match sk.add_tab(&ss.plane, &regions) {
-                    Ok(_) => took.push((i, sk)),
+                    Ok(panel) => {
+                        if *named_by_sketch {
+                            sk.name_tab(panel, f.id, &ss, &regions)?;
+                        }
+                        took.push((i, sk));
+                    }
                     Err(e) => {
                         first_error.get_or_insert(e);
                     }
@@ -5481,6 +5493,7 @@ pub(super) fn surface_hole_cut(f: &Feature, st: &mut ModelState, tools: &[super:
                         segs: circle.outer.segs.iter().map(|seg| (*seg, String::new(), Some(*seg))).collect(),
                         drill_role: Some(format!("{role}:side:0")),
                         unnamed_before: false,
+                        tab: false,
                     });
                 }
                 if sheet::FlatWork::new().charge_history(
@@ -6361,12 +6374,13 @@ fn tag_panels(sk: &mut crate::SurfaceSheet, before: Option<&crate::SurfaceSheet>
                     JointKind::Bend(bend) => 2.0 * (bend.radius + sk.thickness) + past,
                     _ => 0.0,
                 };
-                let (on, edge) = match before.and_then(|b| b.rim_part_along(j.a.panel, j.a.origin, j.a.dir, band)) {
+                let middle = if let JointKind::Bend(bend) = &j.kind { bend.length * 0.5 } else { 0.0 };
+                let (on, edge) = match before.and_then(|b| b.rim_part_along(j.a.panel, j.a.origin, j.a.dir, band, middle)) {
                     Some(rim @ SheetPart::Rim { edge: RimEdge::Converted { .. }, .. }) => (None, Some(rim)),
                     on => (on, None),
                 };
                 let key = match &on {
-                    Some(SheetPart::Rim { panel, edge }) => format!("F{feature}/{panel}/{}", edge.role().replace(':', ".")),
+                    Some(SheetPart::Rim { panel, edge }) => format!("F{feature}/{panel}/{}", edge.key()),
                     _ => format!("F{feature}/{on_key}/?"),
                 };
                 made.push((p, PanelMade::Bend { feature, on, edge }, key, stands));
