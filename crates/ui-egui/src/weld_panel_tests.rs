@@ -718,6 +718,7 @@ fn weld_panel_type_defaults_and_filtered_process_tables() {
         assert!(sections::look::named(typ).iter().all(|(_, name)| !name.starts_with("ui.")));
         assert_ne!(tr(&format!("{}.desc", typ.info().label)), format!("{}.desc", typ.info().label));
     }
+    state.pick_type(WeldType::Tack);
     state.tack_mode = 2;
     assert_eq!(state.where_kind(), WhereKind::Point);
     state.tack_mode = 0;
@@ -787,6 +788,20 @@ fn weld_symbol_spans_use_length_count_and_centre_pitch_only_when_supported() {
     // every weld laid in lengths writes them n × l (e), not only a fillet (ISO 2553:2019 5.3.2)
     (state.span_count, state.span_length, state.span_pitch, state.weld_type) = ("3".into(), "10".into(), "40".into(), WeldType::Butt);
     assert_eq!(symbol::record(&state).unwrap().arrow_side.unwrap().intermittent.and_then(|i| i.count), Some(3));
+}
+
+/// B9-U3: From/To ticked while the chain of a bent sheet's foot was still being built (38 + a quarter
+/// turn at radius 4 + 38) takes the whole path once that is told; one typed shorter stays.
+#[test]
+fn weld_from_to_over_the_whole_path_follows_the_chain() {
+    let mut state = WeldPanelState { extent: true, path_length: Some(38.0), ..Default::default() };
+    state.cover_length(38.0, 38.0);
+    let chain = 76.0 + 4.0 * std::f64::consts::FRAC_PI_2;
+    state.path_told(Some(chain));
+    assert_eq!((state.extent_start.as_str(), state.extent_length.as_str()), ("0", "82.283185"));
+    state.extent_length = "20".into();
+    state.path_told(Some(38.0));
+    assert_eq!((state.path_length, state.extent_length.as_str()), (Some(38.0), "20"));
 }
 
 /// 6b: with no count typed, intermittent lengths are as many whole ones as fit along the path told

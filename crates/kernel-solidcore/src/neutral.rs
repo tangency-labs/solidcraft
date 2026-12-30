@@ -9,18 +9,48 @@
 //! farther off its definition than the body's tolerance. Pcurves cross where the model's chart is
 //! the record's own (u, v) up to an affine map: on planes and NURBS surfaces.
 //!
+//! A round, chamfer, offset, ball patch or screw wall crosses as its net with its definition
+//! beside it: the supports, the side of each it is on, the spine, the size and the section; the
+//! surface and the distance; the centre and the radius; the profile and its screw. The net is the
+//! record's to the bit, its points multiplied by their weights, and so are its pcurves.
+//! [`write::definition`] is the place that knows such a face, [`define`] states it and
+//! [`rebuild`] reads it. A varying round's ball at the spine's parameter t has the radius its law
+//! has at that same t, and the round is the envelope of those balls. A definition read is the
+//! kernel's only once the net is proved to be it over the whole of it ([`rebuild`], [`prove`]),
+//! within a tolerance of the reader's own, whatever bound the model states. One that says too
+//! little for solidcore, contradicts itself or is not its net leaves the face on that net, and is
+//! named with the reason; so is a round or an offset made from one that is lost.
+//!
+//! Over the net's whole range along the spine, taken through the map, the spine and the law are
+//! defined, and each support is defined where the section meets it. A closed curve or a surface
+//! direction that is periodic is defined everywhere. Where that fails the definition is lost by
+//! name; the net still builds the face. The spine's ends are not the edge's ends; the face's trims
+//! say what is used. The writer makes the last pieces of solidcore's longer where they end short
+//! of that ([`cover`]).
+//!
+//! What a face is, is known from its record on. A face the record holds on a net alone is written
+//! as one, and what it was before cannot be told.
+//!
 //! What crosses as its geometry alone, named in [`NeutralBody::not_kept`] or
-//! [`HandedOver::not_kept`]: a round, chamfer, offset, ball patch or screw wall is its net (the
-//! model has no definition for one: [`write::definition`] is the place that knows them); a torus
-//! whose tube reaches its axis is its net; a traced intersection curve is the curve it is held on,
-//! within its tolerance. An extrusion read from a model is its exact spline, the record having no
-//! such kind.
+//! [`HandedOver::not_kept`]:
+//! - a chamfer whose setbacks are held from the edge at each station, and a round whose ball
+//!   stands off its two supports by different amounts: the model has no such size;
+//! - an offset of a round, as read: the model states it and solidcore writes it, but the kernel
+//!   does not read its own record of one back;
+//! - the line a thread's flank was offset from: the wall crosses, with its profile as fitted;
+//! - as read, a varying round swept by its balls' great circles and not their envelope, a chamfer
+//!   without the sizes it was asked by or in a wedge too narrow to tell its offsets' sides, and a
+//!   plane, cylinder, cone, sphere or torus held on a net: the record has none of them;
+//! - a torus whose tube reaches its axis is its net; a traced intersection curve is the curve it
+//!   is held on, within its tolerance; an extrusion read from a model is its exact spline.
 //!
 //! An edge the record holds on a NURBS form of its circle, ellipse or line crosses as that curve,
-//! its interval stated on it; the form, with the interval and pcurves over it, does not, the model
-//! having no curve on a form, and each such edge is named
-//! ([`FormParameters`](solidcraft_kernel_api::NotKeptReason::FormParameters)). The same is so of
-//! every round face, revolution included: its NURBS form, its (u, v) box and its pcurves are made
+//! its interval stated on it; the form, with the interval and pcurves over it, does not, and each
+//! such edge is named ([`FormParameters`](solidcraft_kernel_api::NotKeptReason::FormParameters)).
+//! Its pcurves are then stated over the curve's own parameter or not at all.
+//! An edge read on a net the model says is a circle, an ellipse or a line is on that curve where
+//! the net is it all the way and runs along it one way, and is named the same way; else it is on
+//! its net, and that is named. The same is so of every round face, revolution included: its NURBS form, its (u, v) box and its pcurves are made
 //! again by the reader. That is always so of these kinds, so the faces are not listed one by one.
 //!
 //! What this crossing cannot name, because the record it starts from already holds no definition
@@ -37,8 +67,13 @@
 //! [`HandedOver::not_kept`]: solidcraft_kernel_api::HandedOver::not_kept
 //! [`NeutralBody::not_kept`]: solidcraft_kernel_api::NeutralBody::not_kept
 
+mod cover;
+mod define;
 mod loose;
+mod prove;
 mod read;
+mod rebuild;
+mod starts;
 mod write;
 
 pub use read::from_neutral;

@@ -42,6 +42,9 @@ pub enum SurfaceDirection {
     Sketch,
     /// The normal of the sketch the projected curve is drawn in.
     Curve,
+    /// The face's own normal: each point of the curve goes to its foot on the face's surface,
+    /// its nearest point there.
+    FaceNormal,
 }
 
 impl SurfaceDirection {
