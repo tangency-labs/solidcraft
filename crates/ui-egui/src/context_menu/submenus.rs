@@ -34,7 +34,7 @@ const SELECT: Blocks = &[
 
 const MODIFY: Blocks = &[
     &["construct.plane.offset", "solid.transform_face", "form.edit_face", "solid.shell", "solid.dome", "occurrence.move"],
-    &["ui.editSketch", "ui.editDimensions", "parts.resize", "gear.edit"],
+    &["ui.editSketch", crate::sketch_from_section::CMD, "ui.editDimensions", "parts.resize", "gear.edit"],
     &["mesh.convert", "mesh.reduce", crate::refused_part::REPAIR],
     &["ui.material", "ui.appearance", "appearance.identification_color", "ui.opacity", "body.print_face"],
     &["component.from_bodies", "body.collision", "occurrence.enable", "ui.lock"],
@@ -72,6 +72,15 @@ fn append(list: &mut Vec<Item>, block: Vec<Item>) {
         list.push(Item::sep());
     }
     list.extend(block);
+}
+
+/// A menu without the submenus above, as that of a cut face with nothing selected: Create Sketch
+/// from Section is in Modify there too, where the row stood.
+pub(super) fn section_sketch_in_modify(mut rows: Vec<Item>) -> Vec<Item> {
+    if let Some(row) = rows.iter_mut().find(|row| row.id == crate::sketch_from_section::CMD) {
+        *row = Item::submenu("ui.menu.modify", tr!("ui.menu.modify"), "edit", vec![row.clone()]);
+    }
+    rows
 }
 
 /// `rows`, a face's, an edge's or a body's, with the submenus.
@@ -196,6 +205,38 @@ mod tests {
         h.app.run("browser.isolate", json!({"bodies": ["A"]})).unwrap();
         let menu = check(&h, &Target::Viewport, "a face while isolated");
         assert!(top(&menu).contains(&"ui.unisolate"));
+    }
+
+    /// Create Sketch from Section is in Modify over a section's cut face: beside Edit Sketch with a
+    /// face selected, and in a Modify of its own with nothing selected, where the menu has no other
+    /// submenu (#40164). Without a cut face under the pointer that menu has none.
+    #[test]
+    fn a_cut_faces_menu_has_create_sketch_from_section_in_modify() {
+        let mut h = Harness::new();
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[10,10]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("solid.extrude", json!({"distance":10,"operation":"new_body","body_name":"A"})).unwrap();
+        h.app.run("inspect.section", json!({"plane":"XZ","at":5})).unwrap();
+        let cut = h.app.session.section[0];
+        h.app.menu.over_geometry = true;
+        let rows_of = |menu: &[Item]| menu.iter().find(|row| row.id == "ui.menu.modify").map(|row| row.children.clone());
+
+        h.app.run("select.set", json!({"items":[]})).unwrap();
+        assert_eq!(rows_of(&shown(&h.app, &Target::Viewport)), None, "no cut face, no Modify");
+        (h.app.menu.section_plane, h.app.menu.section_cut) = (Some(cut.id), Some(cut));
+        let menu = shown(&h.app, &Target::Viewport);
+        assert_eq!(top(&rows_of(&menu).unwrap()), ["sketch.from_section"]);
+        let ids = top(&menu);
+        let at = ids.iter().position(|id| *id == "ui.menu.modify").unwrap();
+        assert_eq!(ids[at - 1], "ui.sectionViewOff", "with the section's other rows: {ids:?}");
+        assert!(!ids.contains(&"sketch.from_section"), "once: {ids:?}");
+
+        h.app.run("select.set", json!({"items":[{"type":"face","body":"A","point":[5,5,10]}]})).unwrap();
+        let modify = rows_of(&check(&h, &Target::Viewport, "a face and a cut face")).unwrap();
+        let ids = top(&modify);
+        let at = ids.iter().position(|id| *id == "ui.editSketch").unwrap_or_else(|| panic!("{ids:?}"));
+        assert_eq!(ids[at + 1], "sketch.from_section", "{ids:?}");
     }
 
     /// The top of a flat face's menu, in order: Press Pull stands there once.

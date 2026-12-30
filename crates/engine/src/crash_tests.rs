@@ -175,6 +175,27 @@ fn child() {
             assert_eq!(replay.doc.sketch(id).ok(), s.doc.sketch(id).ok(), "the replay drags the sketch to the same place");
             println!("SKETCH_DRAG_JOURNAL_OK");
         }
+        // A section leaves no trace in the journal, so a sketch from one is recorded with its plane.
+        "section_sketch" => {
+            s.execute("inspect.section", &json!({"plane": "XZ", "at": 15})).unwrap();
+            s.execute("inspect.section", &json!({"plane": "YZ", "at": 5, "add": true})).unwrap();
+            let by_id = s.execute("sketch.from_section", &json!({"section": 2})).unwrap();
+            s.execute("inspect.section", &json!({"hide": 2})).unwrap();
+            let only_one = s.execute("sketch.from_section", &json!({})).unwrap();
+            let journal = read_live_journal(STATE.get().unwrap());
+            let ids: Vec<&str> = journal.replay.iter().filter_map(|c| c["command"].as_str()).collect();
+            assert_eq!(ids, ["solid.box", "sketch.from_section", "sketch.from_section"]);
+            let mut replay = Session::default();
+            for command in &journal.replay {
+                replay.execute(command["command"].as_str().unwrap(), &command["params"]).unwrap();
+            }
+            for made in [by_id, only_one] {
+                let id = made["sketch"].as_u64().unwrap();
+                assert!(s.doc.sketch(id).is_ok(), "a sketch on the cut");
+                assert_eq!(replay.doc.sketch(id).ok(), s.doc.sketch(id).ok(), "the replay makes the same sketch");
+            }
+            println!("SECTION_SKETCH_JOURNAL_OK");
+        }
         // A drag's frames run on a copy of the design and folded into one step: each frame says
         // where to go from where the one before left the part, so the journal keeps them all.
         "reach_frames" => {
@@ -439,6 +460,16 @@ fn live_sketch_drag_frames_keep_the_replay() {
     let directory = fresh_dir("sketch-drag");
     let (output, ok) = run_child(&directory, "sketch_drag");
     assert!(ok && output.contains("SKETCH_DRAG_JOURNAL_OK"), "{output}");
+    let _ = fs::remove_dir_all(directory);
+}
+
+/// Create Sketch from Section run without its plane, by `{}` or a plane's id, replays without the
+/// section (#40164).
+#[test]
+fn a_sketch_from_a_section_replays_without_the_section() {
+    let directory = fresh_dir("section-sketch");
+    let (output, ok) = run_child(&directory, "section_sketch");
+    assert!(ok && output.contains("SECTION_SKETCH_JOURNAL_OK"), "{output}");
     let _ = fs::remove_dir_all(directory);
 }
 

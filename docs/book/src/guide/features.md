@@ -826,6 +826,12 @@ turned a quarter round where needed, so bodies whose cuts touch never look alike
   way. **Flip** hides the other side of the plane being edited and leaves it where it is.
   With a section on show, the toolbar button turns the section off instead (unless
   Preferences › Interface › **Show viewport section status** is off).
+- **Create Sketch from Section** makes one sketch with the cut of the selected bodies, or of every
+  visible solid body when none is selected: under **Modify** in the menu of a cut face, or in the Section Analysis
+  dialog on the plane it shows. The curves are Intersect's, so they are exact and follow the
+  bodies, and the material is closed profiles ready for Extrude. A sketch always has the whole cut
+  of one plane, whatever the section's other planes hide, and moving or deleting the section
+  leaves it alone. Mesh bodies are left out: use **Fit Curves to Mesh Section** for them.
 - While a plane is on show, the view's status shows the section: the first plane on show and
   whether it is hatched. Click it to edit that plane; its × removes every plane.
 - Right-click a planar face and choose **Inspect › Section View**: the dialog starts on the face's plane,
@@ -869,6 +875,10 @@ along `x_axis` and `y_axis`. `x_axis` is the world's X as seen on the plane (its
 to X). `bodies` names the bodies to measure; without it, every visible
 body the plane cuts is measured. Mesh bodies, open bodies and sections that can't be read exactly
 are listed in `unmeasured` with the reason, and are not part of the total.
+
+`sketch.from_section` makes the sketch: `section` is the id of a plane of the section (without it,
+the only plane on show), or `plane` gives a plane with no section needed. `bodies` names the bodies
+to cut and `name` the sketch. `skipped` lists the bodies left out, with the reason.
 
 To keep two cuts together, pick the first plane in **Section Analysis** and press **Apply**.
 Pick the second plane and press **Apply** again. Under **Saved sections**, enter a name and

@@ -20,7 +20,8 @@
 //! open and evaluate again on the window thread (#37964). Its worker hands back the finished
 //! commands instead ([`computes_whole`]), and the window takes them as a dialog's OK does. So does
 //! Auto Constrain, whose time goes into solving the sketch and not into features (#40053). A paste of
-//! components does the same: its checks of the copy would run here again ([`crate::paste_job`]).
+//! components does the same: its checks of the copy would run here again ([`crate::paste_job`]). So
+//! does Create Sketch from Section, whose cuts of the bodies no evaluation keeps.
 //!
 //! A delete first checks what it takes with it and what it would make fail (#2678): the
 //! timeline's Delete asks `timeline.dependents`, Delete on the selection runs `selection.delete`
@@ -390,8 +391,8 @@ fn replaced_by_a_later_one(id: &str) -> bool {
 
 /// Commands whose worker hands back the finished result, taken as it is, rather than what it
 /// evaluated for the command to run again here (see the module notes).
-fn computes_whole(id: &str) -> bool {
-    id == crate::break_links::COMMAND || crate::paste_job::runs(id) || auto_constrains(id)
+pub(crate) fn computes_whole(id: &str) -> bool {
+    id == crate::break_links::COMMAND || id == crate::sketch_from_section::CMD || crate::paste_job::runs(id) || auto_constrains(id)
 }
 
 /// The Auto Constrain commands: their time goes into solving the sketch, which running them again
@@ -740,7 +741,10 @@ impl SolveApp {
         }
     }
 
-    fn heavy_finished(&mut self, serial: u64, result: &Result<Value, String>) {
+    fn heavy_finished(&mut self, id: &str, serial: u64, result: &Result<Value, String>) {
+        if id == crate::sketch_from_section::CMD {
+            crate::sketch_from_section::finished(self, result);
+        }
         crate::dim_view::heavy_finished(self, serial, result);
         crate::break_links::finished(self, serial, result);
         crate::paste_job::finished(self, serial, result);
@@ -769,7 +773,7 @@ impl SolveApp {
         let params = crate::joint_drag::params_now(self, serial, params);
         let evaluated = job.evaluated.take().flatten().filter(|_| job.revision == self.session.revision);
         let r = self.run_evaluated(&id, params, evaluated.as_ref(), job.kept.take());
-        self.heavy_finished(serial, &r);
+        self.heavy_finished(&id, serial, &r);
         let outcome = match r {
             Ok(_) => crate::operations::Outcome::Done,
             Err(e) => crate::operations::Outcome::Failed(crate::friendly_error(&id, &e)),
@@ -793,7 +797,7 @@ impl SolveApp {
         if self.heavy_waiting(serial) {
             return false;
         }
-        self.heavy_finished(serial, &r);
+        self.heavy_finished(&id, serial, &r);
         crate::paste_job::runs(&id)
     }
 
@@ -854,7 +858,7 @@ impl SolveApp {
                     let r = self.run_heavy_as(&id, params, job.serial);
                     if !self.heavy_waiting(job.serial) {
                         crate::joint_drag::hide_released(self);
-                        self.heavy_finished(job.serial, &r);
+                        self.heavy_finished(&id, job.serial, &r);
                     }
                 } else if !superseded {
                     // This is playback's own completed step, not a manual history edit.
@@ -871,7 +875,7 @@ impl SolveApp {
                     if let Some(params) = param_changes {
                         crate::params_dialog::deferred_change_finished(self, &params, r.as_ref().err().map(String::as_str));
                     }
-                    self.heavy_finished(job.serial, &r);
+                    self.heavy_finished(&id, job.serial, &r);
                     if let Ok(out) = &r
                         && id == "body.remove_history"
                     {
