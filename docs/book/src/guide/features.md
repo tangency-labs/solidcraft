@@ -92,8 +92,9 @@ to clear the colour. For a body or component, add `"uniform": true` to show one 
 
 **Body Colors** (Inspect › Check) gives each separate body in the viewport its own muted colour so
 multi-body parts and unjoined Boolean results stand out at a glance. Turning it on leaves physical
-materials, appearances, renders and exports unchanged, and each view keeps its own setting. Scripts
-and agents use `inspect.colored_bodies` to turn it on or off.
+materials, appearances, the Render workspace and exports unchanged, while viewport captures
+(`ui.render`) follow the view setting; each view keeps its own setting. Scripts and agents use
+`inspect.colored_bodies` to turn it on or off.
 
 **Surface Types** (Solid › Inspect) colours every face by the surface the kernel stores it on, in
 the same colours as Component Colors: a plane keeps the body grey, and a cylinder, cone, sphere,

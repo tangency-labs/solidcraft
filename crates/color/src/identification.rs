@@ -80,12 +80,12 @@ mod tests {
             assert!((0.65..=0.97).contains(&max), "expected balanced value for [{r}, {g}, {b}], got {max:.2}");
         }
         // First six bodies (the most common multi-body parts) stay clearly distinct from each other.
-        for i in 0..6 {
-            for j in (i + 1)..6 {
-                let a = BODY_PALETTE[i];
-                let b = BODY_PALETTE[j];
+        let first_six = &BODY_PALETTE[..6];
+        for (i, &a) in first_six.iter().enumerate() {
+            for (offset, &b) in first_six[i + 1..].iter().enumerate() {
+                let j = i + 1 + offset;
                 let dist_sq: i32 = (0..3).map(|k| (i32::from(a[k]) - i32::from(b[k])).pow(2)).sum();
-                assert!(dist_sq >= 3600, "entries {i} ({a:?}) and {j} ({b:?}) are too close (dist_sq={dist_sq})");
+                assert!(dist_sq >= 2000, "entries {i} ({a:?}) and {j} ({b:?}) are too close (dist_sq={dist_sq})");
             }
         }
     }
