@@ -1198,14 +1198,20 @@ pub fn noting_grazes<T>(attempt: impl FnOnce() -> T) -> (T, bool) {
 /// ([`ContactReadings::along_all_over`], tangency-labs/solidcraft#41541): a box's side can stop a
 /// hair inside a bore. Not in a later try either.
 ///
+/// Where all that gives no answer that stands, and two points of an intersection were a little
+/// farther apart than their tolerances or one farther off a surface than its own, it is done once
+/// more with points read by their tolerances ([`ContactReadings::points_by_tolerance`],
+/// tangency-labs/solidcraft#42578): two walls can cross 0.00005 mm from their seams. Not in a later
+/// try either.
+///
 /// Where all that gives no answer that stands, and two flat faces touched along a strip thinner than
 /// the tolerance, it is done once more with the two as one patch ([`ContactReadings::one_patch`],
 /// tangency-labs/solidcraft#40612). That comes last of these, as it leaves out a thin wedge that
 /// another of them may keep; tries that callers make around this one come after it. It is not tried in a later try either.
 ///
 /// `stands` and `whole` are asked only where a contact was in doubt, an edge was split so, a
-/// vertex was moved so, such a crossing was kept, two faces were taken so, two faces touched so or a
-/// wall's own curve was taken.
+/// vertex was moved so, such a crossing was kept, two faces were taken so, a point was so, two faces
+/// touched so or a wall's own curve was taken.
 /// Both are to be `true` for stopped work, which is then passed on and not tried again.
 pub fn settling_splits<T>(
     attempt: impl FnMut() -> T,
@@ -1229,6 +1235,7 @@ pub fn settling_splits_held<T>(
     let left_edge = Cell::new(false);
     let line_beside = Cell::new(false);
     let in_part = Cell::new(false);
+    let past = Cell::new(false);
     let strip = Cell::new(false);
     let own_curve = Cell::new(false);
     let first = settling_contacts_held(
@@ -1240,6 +1247,7 @@ pub fn settling_splits_held<T>(
                 left_edge.set(left_edge.get() || readings.left_a_loose_edge());
                 line_beside.set(line_beside.get() || readings.had_line_beside());
                 in_part.set(in_part.get() || readings.along_in_part());
+                past.set(past.get() || readings.point_past_tolerance());
                 strip.set(strip.get() || readings.touched_along_a_strip());
                 own_curve.set(own_curve.get() || readings.took_a_walls_own_curve());
             });
@@ -1254,6 +1262,7 @@ pub fn settling_splits_held<T>(
         &left_edge,
         &line_beside,
         &in_part,
+        &past,
         &strip,
         &own_curve,
     ];
@@ -1306,6 +1315,12 @@ pub fn settling_splits_held<T>(
         let (apart, stands) = again(ContactReadings::along_all_over);
         if stands {
             return apart;
+        }
+    }
+    if past.get() && !stood && !TRYING_AGAIN.with(Cell::get) && !grazes().are_shared() {
+        let (by_tolerance, stands) = again(ContactReadings::points_by_tolerance);
+        if stands {
+            return by_tolerance;
         }
     }
     if strip.get() && !stood && !TRYING_AGAIN.with(Cell::get) && !grazes().are_shared() {
@@ -2045,6 +2060,7 @@ plain!(
     Vec<u8>,
     Vec<usize>,
     Vec<solidcore::query::brep::FaceHit>,
+    Vec<solidcore::mass::loop_area::LoopArea>,
     Vec<Vec<[f64; 3]>>,
     Brep,
 );
