@@ -3021,7 +3021,7 @@ impl ReadDesign {
             link_warning: super::design_link::component_link_open_warning(&doc, path),
         };
         let which = super::component_link::LinkedRead::read(p, "doc.open")?;
-        let mut linked = restore_linked_inputs(&mut doc, Some(path), s.validation(), which);
+        let linked = restore_linked_inputs(&mut doc, Some(path), s.validation(), which);
         let kept = OpenedEvaluation::find(path, file.content.as_deref(), has_model, windowed, &mut doc, s.validation());
         let kept_current = kept.as_ref().is_some_and(|k| k.model.is_some() && k.current);
         // The file's cache from another build is used below only when this build kept no model for
