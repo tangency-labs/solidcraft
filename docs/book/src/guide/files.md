@@ -34,7 +34,7 @@ design · **3** Save · **4** Export: meshes, STEP, a DXF of the view, URDF, JSO
 **File → Export GLB…** (`file.export` with a `.glb` path) writes one binary glTF file for web viewers,
 renderers such as Blender, and game engines. Each body is a node named after it, where the design places
 it. Its colour, metallic and roughness become a glTF material, and a face with a look of its own gets that
-look. A body with no colour gets the Render workspace's grey. The file is in metres with Y up, as glTF
+look. A look's glow becomes the material's emission. A body with no colour gets the Render workspace's grey. The file is in metres with Y up, as glTF
 requires, through one root node. A transparent body or face, and a body that a render setup gives an
 image texture or optics, are refused with a message that names the body, since the file would show it
 wrongly; leave such a body out with `bodies`. A refused export leaves a file already at the path as it was.
@@ -130,10 +130,11 @@ body's colour and each face's own colour, but without the bodies' names, and IGE
 named and in its colour, as cadmpeg's IGES writer writes no assemblies. The reply's warnings say what
 the file leaves out.
 
-A STEP file says which edition of AP242 it follows, and SolidCraft writes Edition 1 (2014). When the
-receiver asks for a later one, choose Edition 3 (2022) or 4 (2025) under File › Export › CAD & 2D ›
-STEP options, or pass `"ap242_edition": 3` or `4` to `file.export_step`. SolidCraft's own writer then
-writes the file, with the same model and PMI: only the schema identifier and year it declares change.
+SolidCraft writes AP242 Edition 1 (2014) by default. If the receiver asks for Edition 2 (2020),
+3 (2022) or 4 (2025), choose it under File › Export › CAD & 2D › STEP options. In a script, pass
+`"ap242_edition": 2`, `3` or `4` to `file.export_step`. The reply includes the edition you requested.
+SolidCraft's STEP writer changes only the schema identifier and protocol year. The model and PMI
+records stay the same.
 
 A STEP export by SolidCraft's own writer warns about each body with edges shorter than 0.001 mm. The file
 holds the exact shape, but a slicer that meshes it may leave gaps beside edges that short. For 3D
@@ -170,7 +171,7 @@ splines, are written as short straight `LINE` segments, and construction curves 
 A sketch with nothing else to write is not saved: the export says so instead of making an
 empty file.
 To export one flat face of a body, for laser cutting for example, right-click the face in the
-canvas and choose **Export Face as DXF…** (`file.export_face_dxf`). The file holds the face's
+canvas and choose **Export › Export Face as DXF…** (`file.export_face_dxf`). The file holds the face's
 outline and its holes at real size in millimetres, seen from outside the body, and no sketch is
 added to the design. Curved faces, surface bodies and mesh bodies do not offer it.
 **File → Export Current View as DXF…** instead writes a projected drawing made of straight
@@ -312,7 +313,7 @@ Studio's `Metadata/model_settings.config`), else Mesh1, Mesh2, … Other slicer-
 negative volumes come in as ordinary solid geometry.
 
 **File → Export STL…** and **File → Export 3MF…** (also **Save As Mesh** on the Insert tab's Files
-panel, and in the right-click menu of a body) open the same dialog with that format chosen; it saves
+panel, and under **Export** in the right-click menu of a body) open the same dialog with that format chosen; it saves
 the selected bodies as STL, 3MF or 3MF with face tags (below) to a file you name, and you can change
 the format there.
 
@@ -333,8 +334,8 @@ name that places the same mesh, so the file grows with the number of different p
 in another colour, a mirrored body, an imported mesh, a body laid on its print face, and every body
 of a 3MF with face tags or a file sent with **Send to Slicer** keep a mesh of their own.
 
-**File → Send to Slicer** (also on the Insert tab's Files panel, and in the right-click menu of a
-body) is the short way: it saves the selected bodies as a 3MF in millimetres, without face tags,
+**File → Send to Slicer** (also on the Insert tab's Files panel, and under **Export** in the right-click
+menu of a body) is the short way: it saves the selected bodies as a 3MF in millimetres, without face tags,
 and sends it to a slicer. It always asks which one and pre-selects the slicer you used last time,
 so the usual case is one click or Enter. The list shows the slicers found on the computer with their
 icons; **Custom…** adds any other program to the top of the list (kept between runs; hover an entry
@@ -360,7 +361,7 @@ there, because the sandbox has no FUSE, even though SolidCraft says the file was
 lies, not turned onto its print face (below), so orient those bodies in the slicer.
 
 A body can have a **print face**: the flat face it should lie on in the slicer. Select the face
-and press **Ctrl+B** (or **Print Face** in the face's right-click menu); press it again to clear
+and press **Ctrl+B** (or **Modify › Print Face** in the face's right-click menu); press it again to clear
 it. The Send to Slicer window shows the print face of each body being sent in its **Print
 face** row. A face you pick there in the viewport becomes the print face of its body, in place
 of the one it had; take a face out of the row to clear its body's. Each send then turns a
@@ -493,7 +494,7 @@ Coordinates are millimetres by default; `units` can specify `mm`, `cm`, `m`, `in
 `tolerance` defaults to `0.05 mm`. The input must be a closed mesh that can be converted; an
 import or conversion failure leaves the open design and output file unchanged.
 
-To see how a mesh body is triangulated, right-click it and choose **Show Triangle Edges**. Each
+To see how a mesh body is triangulated, right-click it and choose **Inspect › Show Triangle Edges**. Each
 side of its triangles is drawn as a faint, thin line under its outlines, in every visual style and
 even with its edge lines hidden, and the setting is saved with the design. **Hide Triangle Edges** turns it off.
 Other bodies keep their look. Meshes of more than 400,000 triangles draw only their outlines.
@@ -735,7 +736,7 @@ The control channel sets the same preference with `ui.prefs {"max_step_file_mb":
 ## Export file names
 
 **Preferences → Design → Export file name** sets the name that **File → Export**, **Save As Mesh**
-and a body's right-click **Export…** offer in the save dialog. The setting is a template. Each
+and a body's right-click **Export › Export…** offer in the save dialog. The setting is a template. Each
 placeholder in it is replaced:
 
 | Placeholder | Replaced with |
@@ -916,9 +917,13 @@ Drive) can be open on two computers at once. The desktop app watches for two wri
 - **Read-only on disk.** A design whose file is read-only on disk (a PDM marks a checked-in file
   that way: no write permission on Linux and macOS, the read-only attribute on Windows) opens
   read-only, the same as **Open Read-Only** and `solidcraft --read-only`, and SolidCraft says
-  why. Save asks for a new file, and nothing replaces the read-only one. If the file becomes
-  read-only after you opened it, Save stops before writing anything and says so: use **Save As**
-  to keep your changes in another file.
+  why. Save asks for a new file, and nothing replaces the read-only one. When the file is writable
+  again, the open design is too: Save writes to it, and you don't have to close and open the
+  design. SolidCraft looks at the file when you save, when you open it again and when you come
+  back to the window. A design you opened with **Open Read-Only** or `--read-only` stays
+  read-only, and so does one that another SolidCraft has open. If the file becomes read-only after
+  you opened it, Save stops before writing anything and says so: use **Save As** to keep your
+  changes in another file.
 - **Changed on disk.** If a sync service changes only the file's modification time, SolidCraft
   checks the contents and saves normally when they match. If another program edits the file,
   Save offers **Save a Copy** (the default), **Overwrite** and **Cancel**. SolidCraft
@@ -930,6 +935,7 @@ and reports `open_elsewhere` in its result (`read_only: true` opens it read-only
 read-only on disk opens read-only too, with `read_only_on_disk: true` in the result), and
 `file.save` over a file that changed on disk fails with an error until it is given
 `overwrite: true`. `file.save` and `file.save_as` never replace a file that is read-only on disk.
+`file.save` works again as soon as the file is writable.
 
 `solidcraft-cli run SCRIPT --save FILE` still saves when a fresh lock shows the design is open
 in another SolidCraft window. It prints a warning to standard error, even with `--quiet`.
@@ -1032,7 +1038,7 @@ its centre, width and angle. If **Edit Canvas** is greyed out, the canvas is loc
 and choose **Unlock**.
 
 **To see an image that is behind a body**, make the body see-through instead: right-click the body,
-open **Opacity** and choose a percentage.
+open **Modify › Opacity** and choose a percentage.
 
 To give the image its true size, right-click it, choose **Calibrate**, click two points on it,
 enter the real distance between them and click **Calibrate**.

@@ -334,6 +334,10 @@ pub struct OffsetExecutive {
     /// Not upstream (#36429, #37284): the tori and other revolved arcs that stay which a local
     /// operation carries on round their tubes ([`super::reach::carries_round`]).
     pub(super) carries_round: super::reach::Rounds,
+    /// Not upstream (solidcraft#39008): [`Self::set_turned_over`].
+    pub(super) turned_over: bool,
+    /// Not upstream (solidcraft#39008): [`Self::set_moved_whole`].
+    pub(super) moved_whole: bool,
     /// Not upstream (#38089): whether a local operation's reach reads a face held as a net that is
     /// a torus, or another revolved arc, as that ([`Self::read_tori`]).
     reads_tori: bool,
@@ -353,6 +357,10 @@ pub struct OffsetExecutive {
     /// and of an inset shell's edges where a wall tangent to an open face has an offset that
     /// crosses the open face ([`Self::record_open_face_crossings`]).
     crossing_edgeuses: BTreeSet<EdgeuseId>,
+    /// Not upstream (solidcraft#38166): the original vertices that open into two in a local
+    /// operation beside a crossing edge, joined by the section of its curved face by a face
+    /// beside it (`offset_geometry_creation.rs`, `opening_corner`).
+    pub(super) opened_corners: BTreeSet<VertexId>,
     /// Not upstream (WR-346): the original faces of an inset whose offset collapses (a
     /// convex round thinner than the wall), mated across instead of offset
     /// (`m_sCollapsedFaces`).
@@ -434,6 +442,11 @@ pub struct OffsetExecutive {
     /// Not upstream (#22792): the original edge-use pairs left unmated only because a seam
     /// end waited ([`OffsetExecutive::periodic_pending`]), mated again after every other edge.
     pub(super) pending_periodic_mates: Vec<(EdgeuseId, EdgeuseId)>,
+    /// Not upstream (#39008): an edge with one branch left through a seam that disappears waited
+    /// for its far corner ([`OffsetExecutive::mate_pending_periodic_edges`]).
+    pub(super) far_corner_awaited: bool,
+    /// Not upstream (#39008): such an edge takes that branch now, no corner being left to wait for.
+    pub(super) takes_lone_branch: bool,
     /// Source uses whose paired edge curves were successfully installed.
     pub(super) mated_edgeuses: BTreeSet<EdgeuseId>,
     /// Not upstream (#26099): in a local operation, the original edge uses whose offset
@@ -656,12 +669,15 @@ impl OffsetExecutive {
             closed_a_recess: false,
             moved_faces: Vec::new(),
             carries_round: super::reach::Rounds::default(),
+            turned_over: false,
+            moved_whole: false,
             reads_tori: false,
             not_followed: BTreeSet::new(),
             kept_edges: BTreeSet::new(),
             kept_edgeuses: BTreeSet::new(),
             kept_faceuses: BTreeSet::new(),
             crossing_edgeuses: BTreeSet::new(),
+            opened_corners: BTreeSet::new(),
             collapsed_faces: Vec::new(),
             collapsed_displacements: Vec::new(),
             open_collapsed_faces: Vec::new(),
@@ -684,6 +700,8 @@ impl OffsetExecutive {
             parted_edges: BTreeSet::new(),
             periodic_pending: false,
             pending_periodic_mates: Vec::new(),
+            far_corner_awaited: false,
+            takes_lone_branch: false,
             mated_edgeuses: BTreeSet::new(),
             closed_edgeuses: BTreeMap::new(),
             unreached_edgeuses: BTreeSet::new(),
@@ -1313,6 +1331,7 @@ impl OffsetExecutive {
         self.left_recesses.clear();
         self.closed_a_recess = false;
         self.crossing_edgeuses.clear();
+        self.opened_corners.clear();
         self.periodic_boundary_ends.clear();
         self.mated_edgeuses.clear();
         self.closed_edgeuses.clear();
@@ -1402,6 +1421,7 @@ impl OffsetExecutive {
                 &mut self.edge_bounds,
                 &self.carries_round,
                 self.reads_tori,
+                self.turned_over,
                 &self.not_followed,
             )?;
             for &e in found.iter().flat_map(|r| &r.crossing) {
@@ -1432,6 +1452,20 @@ impl OffsetExecutive {
             self.faceuse_extension_runs.insert(faceuse, runs.clone());
         }
         Ok(())
+    }
+
+    /// Not upstream (solidcraft#39008): a local operation turns a face by a right angle or more.
+    /// A direction before the move and the same one after it may then be opposite, so which way
+    /// two faces cross, or an edge runs, is not told by comparing them.
+    pub(crate) fn set_turned_over(&mut self) {
+        self.turned_over = true;
+    }
+
+    /// Not upstream (solidcraft#39008): each moved face's surface is its own moved as a whole, so
+    /// that a corner of three faces is where the three surfaces meet after the move too, and is not
+    /// closed by a face of its own (`cap_vertex_gaps`).
+    pub(crate) fn set_moved_whole(&mut self) {
+        self.moved_whole = true;
     }
 
     pub(crate) fn set_thread_reach(

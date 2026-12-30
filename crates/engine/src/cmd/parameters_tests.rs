@@ -1486,6 +1486,47 @@ fn a_dimension_between_two_free_points_driven_to_zero_and_back_keeps_its_sides()
     }
 }
 
+/// #39568: a sketch's driven angle between a base and a slanted edge, `right` tall at one end and
+/// 60 mm at the other, reads the angle between them whichever way the edge leans: in the solved
+/// sketch, in the stored one and by its parameter, after each edit and after undoing them.
+#[test]
+fn a_driven_angle_keeps_its_angle_when_a_parameter_leans_its_edge_the_other_way() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "right", "expression": "100 mm"}));
+    let feature = run(&mut s, "sketch.create", json!({"plane": "XZ"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [60, 0], [60, 100], [0, 60]], "closed": true}));
+    run(&mut s, "sketch.constraint.horizontal", json!({"line": "l1"}));
+    for (line, length) in [("l2", json!("right")), ("l4", json!(60))] {
+        run(&mut s, "sketch.constraint.vertical", json!({"line": line}));
+        run(&mut s, "sketch.dimension", json!({"entities": [line], "value": length}));
+    }
+    run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "value": 60}));
+    let made = run(&mut s, "sketch.dimension", json!({"entities": ["l1", "l3"], "type": "angle", "driven": true, "name": "tilt"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let slope = |right: f64| ((right - 60.0).abs() / 60.0).det_atan().to_degrees();
+    assert!((made["measured"].as_f64().unwrap() - slope(100.0)).abs() < 1e-6, "{made}");
+    let reads = |s: &Session, right: f64| {
+        let solved = s.model.state().sketch(feature).unwrap().sketch.clone();
+        for sk in [&solved, s.doc.sketch(feature).unwrap()] {
+            let c = sk.constraints.iter().find(|c| c.driven).unwrap();
+            for angle in [c.kind.value(), solidcraft_sketch::measure_dimension(sk, &c.kind)] {
+                assert!((angle.unwrap().to_degrees() - slope(right)).abs() < 1e-6, "right {right}: {c:?}");
+            }
+        }
+        let tilt = s.model.state().driven_params()["tilt"].to_kind(solidcraft_doc::expr::Kind::Angle).unwrap();
+        assert!((tilt.to_degrees() - slope(right)).abs() < 1e-6, "right {right}: tilt {tilt}");
+    };
+    let edits = [20.0, 100.0, 60.0, 20.0, 140.0, 30.0];
+    for right in edits {
+        run(&mut s, "parameters.change", json!({"name": "right", "expression": format!("{right} mm")}));
+        reads(&s, right);
+    }
+    for right in edits.into_iter().rev().skip(1).chain([100.0]) {
+        run(&mut s, "edit.undo", json!({}));
+        reads(&s, right);
+    }
+}
+
 #[test]
 fn an_unsolvable_value_edit_is_refused_and_changes_nothing() {
     let (mut s, feature, params) = linkage_session();
@@ -2206,6 +2247,42 @@ fn a_dimension_change_a_fixed_line_blocks_names_the_line() {
     assert!(((start.x * start.x + start.y * start.y).sqrt() - 13.0).abs() < 1e-6, "{start:?}");
 }
 
+/// #17289: a rectangle's corners snapped to the origin and to a projected corner of a body hold
+/// its width, and the refusal listed bare ids that did not say so. Both joins are named, with
+/// what they join; deleting one of them lets the value be taken.
+#[test]
+fn a_width_held_by_the_origin_and_a_projected_corner_names_both() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 8, "height": 5, "center": [30, 4, 2.5]}));
+    run(&mut s, "sketch.create", json!({"plane": {"face": [30, 4, 5]}, "name": "Lid"}));
+    let of = |s: &Session| s.model.state().sketch(s.active_sketch.unwrap()).unwrap().sketch.clone();
+    // The face's outline comes in projected: its corner at (60, 8) from the origin.
+    let sk = of(&s);
+    let at = |x: f64, y: f64| {
+        let near = |p: &&solidcraft_sketch::SPoint| p.link.is_some() && (p.pos.x - x).abs() < 1e-9 && (p.pos.y - y).abs() < 1e-9;
+        sk.points.iter().find(near).unwrap().id.clone()
+    };
+    let (near, far) = (at(0.0, 0.0), at(60.0, 8.0));
+    let r = run(&mut s, "sketch.rectangle.two_point", json!({"p0": [1, 1], "p1": [50, 7]}));
+    let (bottom, low, high) = (r["sides"]["bottom"].clone(), r["corners"]["bottom_left"].clone(), r["corners"]["top_right"].clone());
+    let width = run(&mut s, "sketch.dimension", json!({"entities": [bottom], "value": 60}));
+    let join = |s: &mut Session, a: &Value, b: &str| {
+        run(s, "sketch.constraint.coincident", json!({"a": a, "b": b}))["created"]["constraints"][0].as_str().unwrap().to_string()
+    };
+    let (first, second) = (join(&mut s, &low, "origin"), join(&mut s, &high, &far));
+    let change = json!({"name": width["param"], "expression": "30"});
+    let e = err(&mut s, "parameters.change", change.clone());
+    let (low, high) = (low.as_str().unwrap(), high.as_str().unwrap());
+    let want = format!(
+        "; {first} joins `{low}` to the sketch origin and {second} joins `{high}` to projected `{far}`, which cannot move: \
+         delete one of them to free its point; the values were not changed"
+    );
+    assert!(e.contains("its constraints would conflict (k") && e.contains(&want), "{e}");
+    assert!(!e.contains(&format!("`{near}`")), "{e}: the outline's other corner holds nothing");
+    run(&mut s, "sketch.delete", json!({"entities": [second]}));
+    run(&mut s, "parameters.change", change);
+}
+
 /// A length held by both another dimension and a fixed line gets both causes in one refusal. The
 /// 40 and 20 long lines run end to end to `wall` at x = 60: with `wall` fixed, 50 for the first
 /// needs the second to be 10 while its dimension says 20.
@@ -2253,7 +2330,7 @@ fn a_length_held_by_an_equal_dimension_and_a_fixed_line_is_not_told_to_equal_it(
 
 /// The same two lines of 25 up to a projected edge at x = 50 (#34371 review): an edge that stays
 /// with its source holds the ends as a fixed line does, but Fix/Unfix cannot release it, so it is
-/// not named. Setting one length to the other is refused there too, so it is not suggested.
+/// named with the join that can be deleted instead (#17289). Setting one length to the other is refused there too, so it is not suggested.
 #[test]
 fn a_length_held_by_an_equal_dimension_and_a_projected_edge_is_not_told_to_equal_it() {
     let mut s = Session::default();
@@ -2266,10 +2343,11 @@ fn a_length_held_by_an_equal_dimension_and_a_projected_edge_is_not_told_to_equal
     // Last, as the lengths already end there: with the edge first, the second would be refused as
     // already determined.
     let edge = run(&mut s, "sketch.project", json!({"refs": [{"body": "Block", "edge": [50, 15, 0]}]}))["links"][0]["curves"][0].clone();
-    run(&mut s, "sketch.constraint.coincident", json!({"a": "l2.end", "b": edge}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "l2.end", "b": &edge}));
     let e = refusal_naming_the_other(&mut s, "35");
     assert!(!e.contains("to keep them equal"), "{e}: 35 and 35 do not make 50");
     assert!(!e.contains("Fix/Unfix"), "{e}: nothing here can be released");
+    assert!(e.contains(&format!("joins `l2.end` to projected `{}`, which cannot move", edge.as_str().unwrap())), "{e}: names what holds the end");
 }
 
 /// A conflict that is there without the fixed line does not blame it: the parallel lines' angles
