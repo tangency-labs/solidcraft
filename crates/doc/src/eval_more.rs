@@ -11,6 +11,7 @@ use cad_geom::extrude::WallSection;
 use cad_geom::panel_drill;
 use cad_geom::plane_geom::FaceOntoPlane;
 use cad_geom::profile::Region2Geom;
+use cad_geom::sheet_gain::{Gain, area_gained, gain, weighs_the_same};
 use cad_values::{Loop2, Seg2};
 use solidcraft_feature_sheet_metal::Rigid3;
 use solidcraft_geom::{Aabb3, ArcMap, Ring};
@@ -5477,7 +5478,7 @@ pub(super) fn surface_sheet_join(
         // every other piece in the flat.
         let mut out = sk.clone();
         let mut placed = 0usize;
-        let mut added = 0.0;
+        let mut gained = 0.0;
         for region in &regions {
             let mut found = None;
             for (p, frame, own) in &panels {
@@ -5501,7 +5502,7 @@ pub(super) fn surface_sheet_join(
                     continue;
                 };
                 let [whole] = joined.as_slice() else { continue };
-                let grows = whole.area() - own.area();
+                let gains = area_gained(own, whole);
                 let Some(Some(at)) = dev.placements.get(*p) else { continue };
                 let flat = at.region(&mapped);
                 let others: Vec<Region2> =
@@ -5511,11 +5512,11 @@ pub(super) fn surface_sheet_join(
                 if !overlap.is_ok_and(|a| a <= 1e-9) {
                     return Ok(Vec::new());
                 }
-                found = Some((*p, mapped, grows));
+                found = Some((*p, mapped, gains));
                 break;
             }
-            let Some((p, mapped, grows)) = found else { break };
-            added += grows;
+            let Some((p, mapped, gains)) = found else { break };
+            gained += gains;
             let origins = out.panel_origins(p);
             let Some(panel) = out.sheet.panels.get(p) else { return Ok(Vec::new()) };
             let grown = crate::sheet_surface::compose_regions(
@@ -5545,16 +5546,16 @@ pub(super) fn surface_sheet_join(
         }
         // The flat grows by what was joined, or the sheet can't hold it (a tab beside a bend
         // that its zone's trim would take back).
-        let area = |rs: &[Region2]| rs.iter().map(Region2::area).sum::<f64>();
         let mut built = out.clone();
         let solid = built.build()?;
-        let drawn = area(&regions);
-        if added <= 1e-6 * drawn || ((area(&built.regions) - area(&sk.regions)) - added).abs() > 1e-6 * added.max(1.0) {
-            return Ok(Vec::new());
-        }
         // Where some of it lies on the sheet, it may fill a pocket or a hole there, which the outline
         // doesn't show: the sheet built again must weigh what the two solids joined do.
-        if drawn - added > 1e-6 * drawn && !weighs_joined(st, &sk.body, tools, &solid)? {
+        let joins = match gain(&sk.regions, &built.regions, &regions, gained) {
+            Gain::Nothing => false,
+            Gain::Whole => true,
+            Gain::Part => weighs_joined(st, &sk.body, tools, &solid)?,
+        };
+        if !joins {
             return Ok(Vec::new());
         }
         let body = out.body.clone();
@@ -5572,8 +5573,7 @@ fn weighs_joined(st: &ModelState, body: &str, tools: &[Body], built: &Body) -> R
         let Some(next) = kernel::boolean(&joined, tool, BoolOp::Union)? else { return Ok(false) };
         joined = next;
     }
-    let (want, have) = (kernel::measure_mass(&joined)?.volume, kernel::measure_mass(built)?.volume);
-    Ok((have - want).abs() <= 1e-8 * want.abs().max(1.0))
+    Ok(weighs_the_same(kernel::measure_mass(built)?.volume, kernel::measure_mass(&joined)?.volume))
 }
 
 /// The letters `f` cut, where it is an extrude cut from a sketch with text: the sketch's plane

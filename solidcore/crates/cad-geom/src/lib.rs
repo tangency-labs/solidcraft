@@ -128,6 +128,7 @@ pub mod run;
 pub mod runs_along;
 pub mod shadow_strips;
 pub mod sheet_crossing;
+pub mod sheet_gain;
 pub mod sheet_round;
 pub mod sheet_section;
 pub mod sheet_tear;
