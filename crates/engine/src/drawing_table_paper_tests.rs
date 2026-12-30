@@ -24,8 +24,8 @@ fn a_tables_place_gives_its_corner() {
         (Place::At([20.0, 200.0]), [120.0, 200.0]),
     ] {
         let [x, y] = top_right;
-        assert_eq!(corner_of(place, Heading::Top, size, ROOM), Vec2::new(x, y), "{place:?}");
-        assert_eq!(corner_of(place, Heading::Bottom, size, ROOM), Vec2::new(x, y - 50.0), "{place:?}");
+        assert_eq!(corner_of(&place, None, Heading::Top, size, ROOM), Vec2::new(x, y), "{place:?}");
+        assert_eq!(corner_of(&place, None, Heading::Bottom, size, ROOM), Vec2::new(x, y - 50.0), "{place:?}");
     }
 }
 
@@ -51,8 +51,8 @@ fn a_tables_corner_goes_on_the_title_blocks() {
     ] {
         let place = Place::OnTitleBlock { point, corner, offset_mm };
         let [x, y] = right_top;
-        assert_eq!(corner_of(place, Heading::Top, size, room), Vec2::new(x, y), "{place:?} {room:?}");
-        assert_eq!(corner_of(place, Heading::Bottom, size, room), Vec2::new(x, y - 50.0), "{place:?} {room:?}");
+        assert_eq!(corner_of(&place, None, Heading::Top, size, room), Vec2::new(x, y), "{place:?} {room:?}");
+        assert_eq!(corner_of(&place, None, Heading::Bottom, size, room), Vec2::new(x, y - 50.0), "{place:?} {room:?}");
     }
 }
 

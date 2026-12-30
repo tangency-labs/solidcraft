@@ -104,8 +104,11 @@ pub struct TableSet {
     pub overrides: Option<Value>,
     /// `{anchor: {corner: top_left | top_right | bottom_left | bottom_right, offset_mm?: [x, y]}}`,
     /// `{on_title_block: {point?: top_right (default) | bottom_left, corner?: bottom_right (default) | ...,
-    /// offset_mm?}}`, its `corner` on that corner of the title block, or
-    /// `{at: [x, y]}`, its outline's top left from the sheet's lower-left corner.
+    /// offset_mm?}}`, its `corner` on that corner of the title block,
+    /// `{on_point: {on: {table: {table, corner}} | {sketch_point: {sketch, point}}, corner, offset_mm?}}`,
+    /// its `corner` on a corner of another table on its sheet or on a point of one of its sheet's
+    /// own sketches (`p3`, `l1.end`), following it, or `{at: [x, y]}`, its outline's top left from
+    /// the sheet's lower-left corner.
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     pub place: Option<Value>,
 }
@@ -173,6 +176,9 @@ pub struct DeleteResult {
     /// The balloons that named it, which name no list now.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub balloons: Vec<String>,
+    /// The tables anchored to it, which stay where they were.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// What `drawing.table.inspect` takes.

@@ -566,7 +566,7 @@ fn file_template_preserves_notes_and_revision_table_on_their_respective_sheets()
     assert_eq!(made.sheet_of(&note.anchor), Some(0));
     let old_table = &before.tables[0];
     let table = &made.tables[0];
-    assert_eq!((&table.kind, &table.table, table.place), (&old_table.kind, &old_table.table, old_table.place));
+    assert_eq!((&table.kind, &table.table, &table.place), (&old_table.kind, &old_table.table, &old_table.place));
     assert_eq!(table.sheet, made.sheets[1].id);
     assert_ne!(before.sheets[1].id, made.sheets[1].id);
 }

@@ -110,6 +110,7 @@ mod drawing_sheet;
 mod drawing_sketch;
 mod drawing_symbol;
 mod drawing_table;
+pub use drawing_table::new_parts_list_size;
 mod drawing_template_import;
 mod drawing_ui;
 mod drawing_view;

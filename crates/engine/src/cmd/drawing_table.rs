@@ -84,7 +84,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(
             "table: its id; set: {sheet?, list?: {component?, levels?, group_by?, group_children?, show_purchased_contents?, press_in_hardware?: a row for each kind of press-in hardware, true on a new list, mass?: \
              {unit: g|kg|lb, decimals}}, columns?, heading?: top|bottom, row_height_mm?, cap_mm?, filter?, overrides?, place?: \
-             {anchor: {corner, offset_mm?}}, {on_title_block: {point?, corner?, offset_mm?}} or {at: [x, y]}}, columns, filter ({only?, ballooned?: sheet|drawing: only the rows \
+             {anchor: {corner, offset_mm?}}, {on_title_block: {point?, corner?, offset_mm?}}, {on_point: {on: {table: {table, corner}} or {sketch_point: {sketch, point}}, corner, offset_mm?}} or {at: [x, y]}}, columns, filter ({only?, ballooned?: sheet|drawing: only the rows \
              a balloon there reads, text?}) and overrides as a drawing saves them → as \
              drawing.table.add. One undo step, none when nothing changes.",
         ),
@@ -204,13 +204,15 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
 fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     let request: DeleteParams = crate::schema::read(DELETE, p)?;
     let id = request.table.0;
+    let open = s.drawing(DELETE)?.clone();
     let balloons = s.edit_drawing(DELETE, |d| {
         d.tables.by_id(id).ok_or_else(|| bad(DELETE, format!("the drawing has no table {}", ids::encode(id))))?;
         let named = d.balloons.iter().filter(|b| b.parts_list == Some(id)).map(|b| ids::encode(b.id)).collect();
         d.remove_objects(&OnSheet { tables: vec![id], ..Default::default() });
         Ok(named)
     })?;
-    serde_json::to_value(DeleteResult { table: ids::encode(id), balloons }).map_err(|e| EngineError::Other(e.to_string()))
+    let warnings = crate::drawing_table_paper::freed_tables(&open, s.drawing(DELETE)?);
+    serde_json::to_value(DeleteResult { table: ids::encode(id), balloons, warnings }).map_err(|e| EngineError::Other(e.to_string()))
 }
 
 /// Renumber is offered while the open drawing has a parts list on any sheet (`in_drawing` refuses
@@ -388,6 +390,19 @@ fn clear_default_place(s: &Session, d: &Drawing, table: &mut SheetTable) {
     {
         table.place = Place::Anchor { corner, offset_mm: [dx + shift.x, dy + shift.y] };
     }
+}
+
+/// The size a parts list `drawing.table.add` would make on `sheet` of the open drawing has: what the
+/// Parts List tool outlines while placing one. None when the list can't be made or laid out yet,
+/// as while a word's font is still being looked for.
+pub fn new_parts_list_size(s: &Session, sheet: u64) -> Option<Vec2> {
+    let d = s.drawing(ADD).ok()?;
+    let kind = Kind::PartsList(new_list(s, d, sheet).ok()?);
+    let table = SheetTable { id: 0, sheet, table: kind.default_table(), place: Place::At([0.0, 0.0]), kind };
+    let record = d.sheets.iter().find(|one| one.id == sheet)?;
+    let sheet = d.resolved_sheet(record).ok()?;
+    let placed = place(s, d, &table, room(&sheet), &PaperFonts::new(&d.font, &d.language, false)).ok()?;
+    Some(placed.layout.outline.size())
 }
 
 /// The list a parts list on `sheet` starts with: what its sheet documents, else the design the

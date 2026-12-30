@@ -281,6 +281,7 @@ fn delete_in_drawing(s: &mut Session, p: &Value, items: &[Sel]) -> Result<Value>
         d.remove_objects(&gone);
         Ok(())
     })?;
+    let warnings = crate::drawing_table_paper::freed_tables(&open, s.drawing(cmd)?);
     let listed = |objects: &[u64]| objects.iter().map(|id| ids::encode(*id)).collect::<Vec<_>>();
     let reply = SelectionDeleteResult {
         deleted: also,
@@ -307,7 +308,7 @@ fn delete_in_drawing(s: &mut Session, p: &Value, items: &[Sel]) -> Result<Value>
         sketches: Some(listed(&gone.sketches)),
         fills: Some(listed(&gone.fills)),
         images: (!gone.images.is_empty()).then(|| listed(&gone.images)),
-        warnings: Vec::new(),
+        warnings,
         param_warnings: Vec::new(),
     };
     serde_json::to_value(reply).map_err(|e| bad(cmd, e.to_string()))

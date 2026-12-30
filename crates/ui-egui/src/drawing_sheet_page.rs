@@ -901,7 +901,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
         let band = 2.0 * HOVER_BAND / at.scale;
         // Its corners are those of the sheet as drawn, zone strip included (#26830).
         let resolved = drawing.resolved_sheet(record).map(std::borrow::Cow::into_owned).unwrap_or_else(|_| record.as_ref().clone());
-        crate::drawing_workspace::parts_list::on_sheet(app, &placement_painter, at, &resolved, point, band, response.clicked());
+        crate::drawing_workspace::parts_list::on_sheet(app, &placement_painter, at, &view.objects, &resolved, point, band, response.clicked());
     }
     // A GD&T tool picks what it controls, then places it; an open editor draws its changes.
     let gdt_open = owns_tools && crate::drawing_workspace::gdt_open(app);

@@ -6,13 +6,15 @@ use serde_json::{Map, Value, json};
 use solidcraft_engine::{
     doc::{
         drawing::{
-            Sheet,
-            table::{BlockPoint, Corner, Kind, Place},
+            Drawing, Owner, Sheet,
+            table::{AnchorPoint, BlockPoint, Corner, Kind, Place},
         },
         ids,
     },
+    drawing_scene::SheetObject,
     geom::{
         Aabb2,
+        paper::ObjectKind,
         table::{BALLOONED, Heading, Table},
     },
 };
@@ -30,7 +32,7 @@ use crate::{
 
 /// The panel's fields for one list, as typed.
 pub(super) struct Draft {
-    table: u64,
+    pub(super) table: u64,
     /// The list as saved when the fields were filled: a change made elsewhere, such as an undo,
     /// fills them again.
     saved: Table,
@@ -46,6 +48,8 @@ pub(super) struct Draft {
     columns: Vec<ColumnDraft>,
     /// The definition the fields make, or why they make none.
     checked: Result<Table, String>,
+    /// Whether the next click on the sheet puts the list on a new anchor (Pick anchor).
+    pub(super) picking: bool,
 }
 
 #[derive(Clone, PartialEq)]
@@ -63,10 +67,11 @@ impl Draft {
             saved: saved.clone(),
             heading: usize::from(saved.heading == Heading::Bottom),
             row_height: saved.row_height_mm.to_string(),
+            corner: corner_of(&place).map(|corner| CORNERS.iter().position(|one| *one == corner).unwrap_or(0)),
             place,
-            corner: corner_of(place).map(|corner| CORNERS.iter().position(|one| *one == corner).unwrap_or(0)),
             columns,
             checked: Ok(saved.clone()),
+            picking: false,
         }
     }
 
@@ -113,7 +118,7 @@ impl Draft {
         if table.columns != self.saved.columns {
             set.insert("columns".into(), json!(table.columns));
         }
-        let place = self.corner.and_then(|at| CORNERS.get(at)).map_or(self.place, |corner| with_corner(self.place, *corner));
+        let place = self.corner.and_then(|at| CORNERS.get(at)).map_or_else(|| self.place.clone(), |corner| with_corner(&self.place, *corner));
         if place != self.place {
             set.insert("place".into(), json!(place));
         }
@@ -125,9 +130,9 @@ impl Draft {
 const CORNERS: [Corner; 4] = [Corner::TopLeft, Corner::TopRight, Corner::BottomLeft, Corner::BottomRight];
 
 /// The corner of the list on its anchor: none when it is placed free.
-fn corner_of(place: Place) -> Option<Corner> {
-    match place {
-        Place::Anchor { corner, .. } | Place::OnTitleBlock { corner, .. } => Some(corner),
+fn corner_of(place: &Place) -> Option<Corner> {
+    match *place {
+        Place::Anchor { corner, .. } | Place::OnTitleBlock { corner, .. } | Place::OnPoint { corner, .. } => Some(corner),
         Place::At(_) => None,
     }
 }
@@ -135,7 +140,7 @@ fn corner_of(place: Place) -> Option<Corner> {
 /// `place` with the list's `corner` on its anchor; a free place as it is. The offset keeps its
 /// gap: along each axis where the new corner is on the other side, it turns round, so a list 30 mm
 /// down from the top right stands 30 mm up from the bottom right.
-fn with_corner(place: Place, corner: Corner) -> Place {
+fn with_corner(place: &Place, corner: Corner) -> Place {
     // Whether a corner is on the left, and on the top.
     let sides = |corner| match corner {
         Corner::TopLeft => (true, true),
@@ -148,10 +153,40 @@ fn with_corner(place: Place, corner: Corner) -> Place {
         [if left == now_left { dx } else { -dx }, if top == now_top { dy } else { -dy }]
     };
     match place {
-        Place::Anchor { corner: was, offset_mm } => Place::Anchor { corner, offset_mm: kept(was, offset_mm) },
-        Place::OnTitleBlock { point, corner: was, offset_mm } => Place::OnTitleBlock { point, corner, offset_mm: kept(was, offset_mm) },
-        Place::At(_) => place,
+        Place::Anchor { corner: was, offset_mm } => Place::Anchor { corner, offset_mm: kept(*was, *offset_mm) },
+        Place::OnTitleBlock { point, corner: was, offset_mm } => Place::OnTitleBlock { point: *point, corner, offset_mm: kept(*was, *offset_mm) },
+        Place::OnPoint { on, corner: was, offset_mm } => Place::OnPoint { on: on.clone(), corner, offset_mm: kept(*was, *offset_mm) },
+        Place::At(_) => place.clone(),
     }
+}
+
+/// What a list placed at `place` in `drawing` is anchored to, as its card names it: another table's
+/// corner, or a point of one of its sheet's sketches. None for any other place.
+fn anchor_name(drawing: &Drawing, place: &Place) -> Option<String> {
+    let Place::OnPoint { on, .. } = place else { return None };
+    Some(match on {
+        AnchorPoint::Table { table, corner } => {
+            let corner = match corner {
+                Corner::TopLeft => tr!("ui.top_left"),
+                Corner::TopRight => tr!("ui.top_right"),
+                Corner::BottomLeft => tr!("ui.bottom_left"),
+                Corner::BottomRight => tr!("ui.bottom_right"),
+            };
+            let lists = drawing.tables.iter().filter(|one| matches!(one.kind, Kind::PartsList(_)));
+            match lists.map(|one| one.id).position(|one| one == *table) {
+                Some(at) => tr!("ui.drawing_parts_list.on_parts_list", number = (at + 1).to_string().as_str(), corner = corner),
+                None => tr!("ui.drawing_parts_list.on_revision_table", corner = corner),
+            }
+        }
+        // "Sketch 1 · Point (line 1 end)", as the selection names a sketch's point.
+        AnchorPoint::SketchPoint { sketch, point } => match drawing.sheet_sketch(*sketch) {
+            Some(record) => {
+                let id = record.sketch.point_by_ref(point).map_or(point.as_str(), |found| found.id.as_str());
+                format!("{} · {}", record.name, crate::select_other::point_label(&record.sketch, id))
+            }
+            None => point.clone(),
+        },
+    })
 }
 
 /// A typed length in millimetres ("9" or "9 mm"): a finite number only. The revision tag's card
@@ -173,9 +208,10 @@ pub(super) fn card(app: &mut SolveApp, ctx: &egui::Context, selected: Option<u64
         let table = drawing.tables.by_id(id)?;
         let Kind::PartsList(list) = &table.kind else { return None };
         let sheet = drawing.sheets.iter().find(|sheet| sheet.id == table.sheet).cloned();
-        Some((id, table.table.clone(), table.place, list.hardware, sheet))
+        let anchor = anchor_name(drawing, &table.place);
+        Some((id, table.table.clone(), table.place.clone(), list.hardware, sheet, anchor))
     });
-    let Some((id, saved, place, hardware, sheet)) = saved else {
+    let Some((id, saved, place, hardware, sheet, anchor)) = saved else {
         // Placing, or an undo took the list away: nothing to edit, and the fields typed for it are
         // forgotten, so a redo that brings it back shows it as saved.
         app.drawing_workspace.parts_list = None;
@@ -197,6 +233,7 @@ pub(super) fn card(app: &mut SolveApp, ctx: &egui::Context, selected: Option<u64
     // undo step, outside Cancel, Apply and OK.
     let mut ticked = hardware;
     let mut renumber = false;
+    let mut pick_anchor = false;
     let clash = sheet.and_then(|sheet| draft.clash(&sheet)).map(|clash| match clash {
         Clash::Block => tr!("ui.drawing_parts_list.corner_over_block"),
         Clash::Edge => tr!("ui.drawing_parts_list.corner_past_border"),
@@ -212,16 +249,22 @@ pub(super) fn card(app: &mut SolveApp, ctx: &egui::Context, selected: Option<u64
         model: &model,
         heading: &mut draft.heading,
         row_height: &mut draft.row_height,
+        anchor: anchor.as_deref(),
         corner: draft.corner.as_mut(),
         columns,
         hardware: &mut ticked,
         renumber: &mut renumber,
+        pick_anchor: &mut pick_anchor,
+        picking: draft.picking,
         clash,
         refused: draft.checked.as_ref().err().map(String::as_str),
     };
     let answer = drawing_parts_list_tool_panel::editing(app, ctx, title, list);
     if draft.typed() != typed {
         draft.checked = draft.definition();
+    }
+    if pick_anchor {
+        draft.picking = !draft.picking;
     }
     if ticked != hardware
         && let Err(error) = app.run("drawing.table.edit", json!({"table": ids::encode(id), "set": {"list": {"press_in_hardware": ticked}}}))
@@ -253,20 +296,50 @@ pub(super) fn card(app: &mut SolveApp, ctx: &egui::Context, selected: Option<u64
     }
 }
 
-/// The placing tool at paper point `point` of `sheet`: a mark where the list's corner goes, on a
-/// corner of the sheet's drawing space, or on the top right or bottom left corner of its title block,
-/// when the point is within `band` millimetres of one. A click places the list there, anchored to that
-/// corner or free, and opens its panel.
-pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen, sheet: &Sheet, point: Vec2, band: f64, clicked: bool) {
+/// The placing tool at paper point `point` of `sheet`, or the card's Pick anchor for a placed
+/// list: a mark where the list's corner goes, on a
+/// corner of the sheet's drawing space, on the top right or bottom left corner of its title block,
+/// on a corner of another table among `objects` (the sheet's, as drawn) or on a point of one of the
+/// sheet's own sketches, when the point is within `band` millimetres of one, and the list's outline
+/// from it. A click places the list there, anchored to that point or free, and opens its panel; for
+/// Pick anchor, it moves the list there.
+pub(crate) fn on_sheet(
+    app: &mut SolveApp,
+    painter: &egui::Painter,
+    at: OnScreen,
+    objects: &[SheetObject],
+    sheet: &Sheet,
+    point: Vec2,
+    band: f64,
+    clicked: bool,
+) {
+    // The list whose anchor Pick anchor is picking, if it is: it can't stand on its own corners.
+    let picking = app.drawing_workspace.parts_list.as_ref().filter(|draft| draft.picking).map(|draft| draft.table);
     // The space anchored lists sit in: the drawing border's inside, or the paper without one.
     let block = sheet.title_block_outline().ok().flatten();
-    let snapped = sheet.drawing_space().ok().and_then(|space| snap(space, block, point, band));
-    let (corner, mark) = snapped.map_or((Corner::TopLeft, point), |(_, corner, at)| (corner, at));
+    let mut points = sheet_points(app, sheet.id, objects);
+    points.retain(|(on, _)| !matches!(on, AnchorPoint::Table { table, .. } if Some(*table) == picking));
+    let snapped = sheet.drawing_space().ok().and_then(|space| snap(space, block, &points, point, band));
+    let (corner, mark) = snapped.as_ref().map_or((Corner::TopLeft, point), |(_, corner, at)| (*corner, *at));
+    let size = match picking {
+        Some(list) => objects.iter().find(|object| object.object == list).map(|object| object.bounds_mm.size()),
+        None => new_size(app, sheet.id),
+    };
+    if let Some(size) = size {
+        paint_outline(painter, at, mark, corner, size);
+    }
     paint_mark(painter, at.screen(mark), corner, snapped.is_some());
     if !clicked {
         return;
     }
     let place = snapped.map_or(Place::At([point.x, point.y]), |(place, ..)| place);
+    if let Some(list) = picking {
+        // One edit, one undo step; the card fills again from the list as it now is.
+        if let Err(error) = app.run("drawing.table.edit", json!({"table": ids::encode(list), "set": {"place": place}})) {
+            app.set_status(error, true);
+        }
+        return;
+    }
     match app.run("drawing.table.add", json!({"sheet": ids::encode(sheet.id), "kind": "parts_list", "set": {"place": place}})) {
         Ok(reply) => match reply["table"].as_str().and_then(ids::decode) {
             Some(id) => super::edit_object(app, "parts_list", id),
@@ -276,6 +349,45 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
         },
         Err(error) => app.set_status(error, true),
     }
+}
+
+/// The points of sheet `sheet` a list can be anchored to besides the drawing space's and title
+/// block's corners: each corner of each table among `objects`, then each point of each of the
+/// sheet's own sketches, where it was last solved.
+fn sheet_points(app: &SolveApp, sheet: u64, objects: &[SheetObject]) -> Vec<(AnchorPoint, Vec2)> {
+    let tables = objects
+        .iter()
+        .filter(|object| matches!(object.kind, ObjectKind::PartsList | ObjectKind::RevisionTable))
+        .flat_map(|object| CORNERS.map(|corner| (AnchorPoint::Table { table: object.object, corner }, corner_of_box(object.bounds_mm, corner))));
+    let Ok(drawing) = app.session.drawing("drawing.inspect") else { return tables.collect() };
+    let sketches = drawing.sketches.iter().filter(|record| record.owner == Owner::Sheet(sheet)).flat_map(|record| {
+        record.sketch.points.iter().map(|point| (AnchorPoint::SketchPoint { sketch: record.id, point: point.id.clone() }, point.pos))
+    });
+    tables.chain(sketches).collect()
+}
+
+/// Corner `corner` of `outline`.
+fn corner_of_box(outline: Aabb2, corner: Corner) -> Vec2 {
+    match corner {
+        Corner::TopLeft => Vec2::new(outline.min.x, outline.max.y),
+        Corner::TopRight => outline.max,
+        Corner::BottomLeft => outline.min,
+        Corner::BottomRight => Vec2::new(outline.max.x, outline.min.y),
+    }
+}
+
+/// The size of the list the tool would place on `sheet`, measured once while the tool is on that
+/// sheet: none until it can be ([`solidcraft_engine::cmd::new_parts_list_size`]).
+fn new_size(app: &mut SolveApp, sheet: u64) -> Option<Vec2> {
+    let drawing = app.session.drawing("drawing.inspect").ok()?.id;
+    if let Some((on, of, size)) = app.drawing_workspace.parts_list_size
+        && (on, of) == (drawing, sheet)
+    {
+        return Some(size);
+    }
+    let size = solidcraft_engine::cmd::new_parts_list_size(&app.session, sheet)?;
+    app.drawing_workspace.parts_list_size = Some((drawing, sheet, size));
+    Some(size)
 }
 
 /// How near an edge of the drawing space a corner of the title block is on it, in millimetres.
@@ -317,13 +429,14 @@ fn clash(space: Aabb2, point_of: BlockPoint, at: Vec2, (right, up): (bool, bool)
 }
 
 /// The place nearest `point` within `band`, with the list's corner that goes there: a corner of
-/// `space`, which the list's same corner goes on, or the top right or bottom left corner of title
-/// block `block`, which the list's corner on the far side from `point` goes on, so the list lies on
-/// the pointer's side. A side that would lay the list over the block, or out of the space past an
-/// edge the block's corner is on, gives way to the nearest that doesn't, turning up or down first.
-/// A corner the two share is the space's. The distance is the kernel's
+/// `space`, which the list's same corner goes on; the top right or bottom left corner of title
+/// block `block`, or one of the sheet's `points`, which the list's corner on the far side from
+/// `point` goes on, so the list lies on the pointer's side. On the block, a side that would lay
+/// the list over it, or out of the space past an edge the block's corner is on, gives way to the
+/// nearest that doesn't, turning up or down first. Of points in the same place the first wins: the
+/// space's, then the block's, then the sheet's in their order. The distance is the kernel's
 /// ([`point_distance`] in the sheet's plane); a point it refuses is near none.
-fn snap(space: Aabb2, block: Option<Aabb2>, point: Vec2, band: f64) -> Option<(Place, Corner, Vec2)> {
+fn snap(space: Aabb2, block: Option<Aabb2>, points: &[(AnchorPoint, Vec2)], point: Vec2, band: f64) -> Option<(Place, Corner, Vec2)> {
     let anchor = |corner, at| (Place::Anchor { corner, offset_mm: [0.0, 0.0] }, corner, at);
     // A list lies right of (up from) its corner when it is a left (bottom) one.
     let lying = |right: bool, up: bool| match (right, up) {
@@ -338,6 +451,10 @@ fn snap(space: Aabb2, block: Option<Aabb2>, point: Vec2, band: f64) -> Option<(P
         let corner = lying(side.0, side.1);
         Some((Place::OnTitleBlock { point: point_of, corner, offset_mm: [0.0, 0.0] }, corner, at))
     };
+    let on_point = |(on, at): &(AnchorPoint, Vec2)| {
+        let corner = lying(point.x > at.x, point.y >= at.y);
+        (Place::OnPoint { on: on.clone(), corner, offset_mm: [0.0, 0.0] }, corner, *at)
+    };
     [
         anchor(Corner::TopLeft, Vec2::new(space.min.x, space.max.y)),
         anchor(Corner::TopRight, space.max),
@@ -346,11 +463,24 @@ fn snap(space: Aabb2, block: Option<Aabb2>, point: Vec2, band: f64) -> Option<(P
     ]
     .into_iter()
     .chain(block.into_iter().flat_map(|block| [on_block(BlockPoint::TopRight, block.max), on_block(BlockPoint::BottomLeft, block.min)]).flatten())
+    .chain(points.iter().map(on_point))
     .filter_map(|(place, corner, at)| Some((place, corner, at, point_distance([at.x, at.y, 0.0], [point.x, point.y, 0.0]).ok()?.value)))
     .filter(|(.., distance)| *distance <= band)
     // The first of equals: a corner of the space before a corner of the block on it.
     .min_by(|a, b| a.3.total_cmp(&b.3))
     .map(|(place, corner, at, _)| (place, corner, at))
+}
+
+/// The outline of a list of `size` with its `corner` on paper point `mark`, thin, as the list
+/// will lie there.
+fn paint_outline(painter: &egui::Painter, at: OnScreen, mark: Vec2, corner: Corner, size: Vec2) {
+    let t = Tokens::get();
+    // The list laid from the origin, moved so its corner is on the mark.
+    let laid = Aabb2 { min: Vec2::ZERO, max: size };
+    let shift = mark - corner_of_box(laid, corner);
+    let outline = Aabb2 { min: laid.min + shift, max: laid.max + shift };
+    let rect = egui::Rect::from_two_pos(at.screen(outline.min), at.screen(outline.max));
+    painter.rect_stroke(rect, 0.0, egui::Stroke::new(1.0, t.accent), egui::StrokeKind::Middle);
 }
 
 /// Two short lines from `at` along the edges a list grows along from its `corner`; thicker, with a

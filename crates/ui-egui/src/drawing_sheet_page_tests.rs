@@ -3945,10 +3945,7 @@ fn every_placed_annotation_drags_like_a_note() {
     let datum_at: Place2 = |d, id| d.datum_feature(id).unwrap().at;
     let frame_at: Place2 = |d, id| d.feature_frame(id).unwrap().at;
     let tag_at: Place2 = |d, id| d.revisions.tags().iter().find(|tag| tag.id == id).unwrap().at;
-    let table_at: Place2 = |d, id| match d.tables.by_id(id).unwrap().place {
-        Place::Anchor { offset_mm, .. } | Place::OnTitleBlock { offset_mm, .. } => offset_mm,
-        Place::At(at) => at,
-    };
+    let table_at: Place2 = |d, id| d.tables.by_id(id).unwrap().place.offset_mm();
     let label_at: Place2 = |d, id| d.view(id).unwrap().label.as_ref().unwrap().offset.unwrap_or([f64::NAN; 2]);
     let by = Vec2::new(12.0, 8.0);
     for (object, kind, at) in [
@@ -3963,7 +3960,7 @@ fn every_placed_annotation_drags_like_a_note() {
         let to = read(&h);
         assert!((to - (from + by)).len() < 1.0, "{kind:?} followed the pointer: {from:?} -> {to:?}");
         if kind == ObjectKind::RevisionTable {
-            let place = h.app.session.drawing("drawing.inspect").unwrap().tables.by_id(table).unwrap().place;
+            let place = &h.app.session.drawing("drawing.inspect").unwrap().tables.by_id(table).unwrap().place;
             assert!(matches!(place, Place::Anchor { .. }), "the table keeps its anchor: {place:?}");
         }
         h.app.run("edit.undo", json!({})).unwrap();
@@ -8176,6 +8173,49 @@ fn parts_list_tool_puts_a_list_on_the_title_block() {
     assert_eq!(table_of(&h, table.id).place, on_block(Corner::BottomLeft));
     let moved = outline(&mut h);
     assert!((moved[0] - block.max.x).abs() < 1e-9 && (moved[1] - block.max.y).abs() < 1e-9, "{moved:?} on {block:?}");
+}
+
+/// #3874: near a corner of another table, with the pointer up and right of it, the parts list tool
+/// puts the list's bottom left on that corner, anchored to it; its card's Pick anchor puts it on a
+/// new one.
+#[test]
+fn parts_list_tool_puts_a_list_on_another_tables_corner() {
+    use solidcraft_engine::doc::drawing::table::{AnchorPoint, Corner, Place};
+
+    let mut h = assembly_sheet();
+    let sheet = active_sheet(&h.app).unwrap();
+    let place = json!({"at": [150.0, 200.0]});
+    let reply = h
+        .app
+        .run("drawing.table.add", json!({"sheet": solidcraft_engine::doc::ids::encode(sheet), "kind": "revision", "set": {"place": place}}))
+        .unwrap();
+    let revision = reply["table"].as_str().and_then(solidcraft_engine::doc::ids::decode).unwrap();
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.parts_list"));
+    h.frames(4);
+    // A point two screen points up and right of the revision table's top left.
+    let corner = Vec2::new(150.0, 200.0);
+    let (_, per_point) = paper_point(&mut h, corner);
+    let (point, _) = paper_point(&mut h, corner + Vec2::new(1.0, 1.0) * (2.0 * per_point));
+    assert!(!crate::shell::covered(&h.app, pos2(point[0], point[1])), "the table's corner is in sight");
+    h.step(&json!({"move": point})).unwrap();
+    h.step(&json!({"click": point})).unwrap();
+    h.frames(4);
+    let drawing = h.app.session.drawing("drawing.inspect").unwrap().clone();
+    let list = drawing.tables.iter().find(|table| table.id != revision).unwrap();
+    let on = AnchorPoint::Table { table: revision, corner: Corner::TopLeft };
+    assert_eq!(list.place, Place::OnPoint { on: on.clone(), corner: Corner::BottomLeft, offset_mm: [0.0, 0.0] });
+
+    // Its card opened: Pick anchor, then a click down and left of the same corner, puts the list's
+    // top right there, in one step.
+    let (id, steps) = (list.id, h.app.session.undo.len());
+    h.step(&json!({"click": {"handle": "drawing:parts_list:pick_anchor"}})).unwrap();
+    h.frames(2);
+    let (point, _) = paper_point(&mut h, corner + Vec2::new(-1.0, -1.0) * (2.0 * per_point));
+    h.step(&json!({"move": point})).unwrap();
+    h.step(&json!({"click": point})).unwrap();
+    h.frames(4);
+    assert_eq!(h.app.session.undo.len(), steps + 1, "one step");
+    assert_eq!(table_of(&h, id).place, Place::OnPoint { on, corner: Corner::TopRight, offset_mm: [0.0, 0.0] });
 }
 
 /// A new Anchor corner keeps the list's gap from its anchor: 30 mm down from the border's top right

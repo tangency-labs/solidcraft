@@ -1,0 +1,66 @@
+{
+  "ar": {
+    "ui.drawing_parts_list.anchored_to": "مثبتة على",
+    "ui.drawing_parts_list.on_parts_list": "قائمة الأجزاء {number} · {corner}",
+    "ui.drawing_parts_list.on_revision_table": "جدول المراجعات · {corner}",
+    "ui.drawing_parts_list.pick_anchor": "اختيار نقطة الربط",
+    "ui.drawing_parts_list.pick_anchor_hint": "انقر زاوية الإطار أو جدول العنوان أو جدول آخر، أو نقطة رسم، لتضع عليها زاوية القائمة.",
+    "ui.drawing_parts_list.place_on_points": "وبالقرب من زاوية جدول آخر أو نقطة رسم على الورقة، توضع القائمة عليها بالطريقة نفسها وتتبعها."
+  },
+  "de": {
+    "ui.drawing_parts_list.anchored_to": "Verankert an",
+    "ui.drawing_parts_list.on_parts_list": "Stückliste {number} · {corner}",
+    "ui.drawing_parts_list.on_revision_table": "Revisionstabelle · {corner}",
+    "ui.drawing_parts_list.pick_anchor": "Anker wählen",
+    "ui.drawing_parts_list.pick_anchor_hint": "Klicken Sie auf eine Ecke des Rahmens, des Schriftfelds oder einer anderen Tabelle oder auf einen Skizzenpunkt, um die Ecke der Liste daraufzusetzen.",
+    "ui.drawing_parts_list.place_on_points": "Nahe einer Ecke einer anderen Tabelle oder einem Punkt einer Blattskizze steht sie ebenso darauf und folgt ihr."
+  },
+  "en": {
+    "ui.drawing_parts_list.anchored_to": "Anchored to",
+    "ui.drawing_parts_list.on_parts_list": "Parts list {number} · {corner}",
+    "ui.drawing_parts_list.on_revision_table": "Revision table · {corner}",
+    "ui.drawing_parts_list.pick_anchor": "Pick anchor",
+    "ui.drawing_parts_list.pick_anchor_hint": "Click a corner of the border, the title block or another table, or a sketch point, to put the list's corner on it.",
+    "ui.drawing_parts_list.place_on_points": "Near a corner of another table or a point of a sheet sketch, the list stands on it the same way and follows it."
+  },
+  "he": {
+    "ui.drawing_parts_list.anchored_to": "מעוגנת אל",
+    "ui.drawing_parts_list.on_parts_list": "רשימת חלקים {number} · {corner}",
+    "ui.drawing_parts_list.on_revision_table": "טבלת מהדורות · {corner}",
+    "ui.drawing_parts_list.pick_anchor": "בחירת עוגן",
+    "ui.drawing_parts_list.pick_anchor_hint": "לחצו על פינה של המסגרת, של טבלת הכותרת או של טבלה אחרת, או על נקודת סקיצה, כדי להציב עליה את פינת הרשימה.",
+    "ui.drawing_parts_list.place_on_points": "ליד פינה של טבלה אחרת או נקודה של סקיצת גיליון, הרשימה מוצבת עליה באותו אופן ועוקבת אחריה."
+  },
+  "ja": {
+    "ui.drawing_parts_list.anchored_to": "固定先",
+    "ui.drawing_parts_list.on_parts_list": "部品表 {number} · {corner}",
+    "ui.drawing_parts_list.on_revision_table": "改訂表 · {corner}",
+    "ui.drawing_parts_list.pick_anchor": "アンカーを選択",
+    "ui.drawing_parts_list.pick_anchor_hint": "枠、表題欄、別の表の角、またはスケッチ点をクリックすると、部品表の角をそこに置きます。",
+    "ui.drawing_parts_list.place_on_points": "別の表の角やシートのスケッチ点の近くでも、同じように部品表がそこに置かれ、その点に追従します。"
+  },
+  "ko": {
+    "ui.drawing_parts_list.anchored_to": "고정 위치",
+    "ui.drawing_parts_list.on_parts_list": "부품 목록 {number} · {corner}",
+    "ui.drawing_parts_list.on_revision_table": "개정 표 · {corner}",
+    "ui.drawing_parts_list.pick_anchor": "고정점 선택",
+    "ui.drawing_parts_list.pick_anchor_hint": "테두리, 표제란 또는 다른 표의 모서리나 스케치 점을 클릭하면 목록의 모서리를 그곳에 둡니다.",
+    "ui.drawing_parts_list.place_on_points": "다른 표의 모서리나 시트 스케치의 점 근처에서도 같은 방식으로 목록이 그 위에 놓이고 따라 움직입니다."
+  },
+  "vi": {
+    "ui.drawing_parts_list.anchored_to": "Neo vào",
+    "ui.drawing_parts_list.on_parts_list": "Danh sách chi tiết {number} · {corner}",
+    "ui.drawing_parts_list.on_revision_table": "Bảng sửa đổi · {corner}",
+    "ui.drawing_parts_list.pick_anchor": "Chọn điểm neo",
+    "ui.drawing_parts_list.pick_anchor_hint": "Nhấp vào một góc của khung, khung tên hoặc bảng khác, hoặc một điểm phác thảo, để đặt góc của danh sách lên đó.",
+    "ui.drawing_parts_list.place_on_points": "Gần một góc của bảng khác hoặc một điểm của phác thảo trên tờ, danh mục cũng đặt lên đó như vậy và đi theo nó."
+  },
+  "zh": {
+    "ui.drawing_parts_list.anchored_to": "锚定到",
+    "ui.drawing_parts_list.on_parts_list": "零件清单 {number} · {corner}",
+    "ui.drawing_parts_list.on_revision_table": "修订表 · {corner}",
+    "ui.drawing_parts_list.pick_anchor": "选择锚点",
+    "ui.drawing_parts_list.pick_anchor_hint": "单击图框、标题栏或其他表格的角点，或草图点，将清单的角放在该处。",
+    "ui.drawing_parts_list.place_on_points": "在其他表格的角点或图纸草图点附近，清单也会以同样方式放在该处并随之移动。"
+  }
+}

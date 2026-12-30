@@ -266,7 +266,7 @@ fn a_parts_list_stands_on_the_title_block() {
     s.execute("drawing.sheet.set", &json!({"sheet": sheet, "size": {"standard": "a1"}})).unwrap();
     assert!(block(&s).max.x > was.max.x, "{:?} {was:?}", block(&s));
     assert!(near(foot(on_sheet(&s, table).1.unwrap()), block(&s).max + Vec2::new(-5.0, 2.0)), "it stays on the block");
-    let record = s.drawing("test").unwrap().tables.by_id(table).unwrap().place;
+    let record = s.drawing("test").unwrap().tables.by_id(table).unwrap().place.clone();
     assert_eq!(record, Place::OnTitleBlock { point: BlockPoint::TopRight, corner: Corner::BottomRight, offset_mm: [-5.0, 2.0] });
 }
 
@@ -1785,4 +1785,57 @@ fn a_revision_table_with_its_first_row_stacks_clear_of_the_others() {
     let shared = a.intersection(&b).size();
     assert!(shared.x <= 1e-6 || shared.y <= 1e-6, "tables must not overlap: {a:?} vs {b:?}");
     assert!((b.min.y - a.max.y - TABLE_GAP_MM).abs() < 1e-6, "the second stacks a gap above the first: {a:?} vs {b:?}");
+}
+
+/// #3874: a table on a corner of another table stands there and follows it as it grows. Tables
+/// anchored to each other round a loop are refused. Deleting the other sets it free where it stood,
+/// and the delete says so.
+#[test]
+fn a_table_stands_on_another_tables_corner_and_stays_when_it_goes() {
+    let mut s = assembly();
+    let sheet = sheet_of(&s);
+    let revision = id_of(&run(&mut s, ADD, json!({"sheet": sheet, "kind": "revision"})));
+    let on = |table: u64| json!({"on_point": {"on": {"table": {"table": ids::encode(table), "corner": "top_left"}}, "corner": "bottom_left"}});
+    let list = id_of(&run(&mut s, ADD, json!({"sheet": sheet, "kind": "parts_list", "set": {"place": on(revision)}})));
+    let top_left = |b: Aabb2| Vec2::new(b.min.x, b.max.y);
+    let (rev, ours) = (on_sheet(&s, revision).1.unwrap(), on_sheet(&s, list).1.unwrap());
+    assert!(near(ours.min, top_left(rev)), "{ours:?} on {rev:?}");
+
+    run(&mut s, EDIT, json!({"table": ids::encode(revision), "set": {"row_height_mm": 12}}));
+    let (taller, ours) = (on_sheet(&s, revision).1.unwrap(), on_sheet(&s, list).1.unwrap());
+    assert!(taller.max.y > rev.max.y && near(ours.min, top_left(taller)), "it follows: {ours:?} on {taller:?}");
+
+    let why = refused(&mut s, EDIT, json!({"table": ids::encode(revision), "set": {"place": on(list)}}));
+    assert!(why.contains("loop"), "{why}");
+
+    let reply = s.execute(DELETE, &json!({"table": ids::encode(revision)})).unwrap();
+    assert!(reply["warnings"][0].as_str().is_some_and(|w| w.starts_with("Parts list 1 stays where it was")), "{reply}");
+    let Place::At([x, y]) = s.drawing("test").unwrap().tables.by_id(list).unwrap().place else { panic!("it is set free") };
+    assert!(near(Vec2::new(x, y), top_left(ours)) && near(on_sheet(&s, list).1.unwrap().min, ours.min), "it doesn't jump");
+}
+
+/// #3874: a table on a point of one of its sheet's own sketches stands there; a point the sketch
+/// hasn't is refused. A sketch edit that takes the point away sets the table free where it stood.
+#[test]
+fn a_table_stands_on_a_sheet_sketch_point_and_stays_when_it_goes() {
+    let mut s = assembly();
+    let sheet = sheet_of(&s);
+    let made = s.execute("drawing.sketch.create", &json!({"owner": sheet})).unwrap();
+    let sketch = ids::decode(made["sketch"].as_str().unwrap()).unwrap();
+    s.execute("sketch.line", &json!({"points": [[100, 150], [180, 150]], "infer": false})).unwrap();
+    s.execute("sketch.finish", &json!({})).unwrap();
+    let line = s.drawing("test").unwrap().sheet_sketch(sketch).unwrap().sketch.curves[0].id.clone();
+    let on = |point: &str| json!({"on_point": {"on": {"sketch_point": {"sketch": ids::encode(sketch), "point": point}}, "corner": "top_left"}});
+    let why = refused(&mut s, ADD, json!({"sheet": sheet, "kind": "parts_list", "set": {"place": on("p999")}}));
+    assert!(why.contains("doesn't have"), "{why}");
+    let list = id_of(&run(&mut s, ADD, json!({"sheet": sheet, "kind": "parts_list", "set": {"place": on(&format!("{line}.end"))}})));
+    let ours = on_sheet(&s, list).1.unwrap();
+    let end = Vec2::new(180.0, 150.0);
+    assert!(near(Vec2::new(ours.min.x, ours.max.y), end), "{ours:?}");
+
+    s.execute("drawing.sketch.edit", &json!({"sketch": ids::encode(sketch)})).unwrap();
+    s.execute("sketch.delete", &json!({"entities": [line]})).unwrap();
+    s.execute("sketch.finish", &json!({})).unwrap();
+    let Place::At(at) = s.drawing("test").unwrap().tables.by_id(list).unwrap().place else { panic!("it is set free") };
+    assert!(near(Vec2::new(at[0], at[1]), end), "{at:?}");
 }

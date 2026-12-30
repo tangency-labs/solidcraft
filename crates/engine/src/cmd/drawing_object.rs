@@ -153,11 +153,10 @@ fn move_objects(s: &mut Session, p: &Value) -> Result<Value> {
             way(placed.anchor.view())
                 .is_none_or(|way| nudge(&mut d.placed_symbols, original.placed_symbols.index_of(id), |p| p.at = shifted(p.at, way)))
         } else if original.tables.by_id(id).is_some() {
-            nudge(&mut d.tables, original.tables.index_of(id), |table| {
-                table.place = match table.place {
-                    Place::At(at) => Place::At(shifted(at, by)),
-                    Place::Anchor { corner, offset_mm } => Place::Anchor { corner, offset_mm: shifted(offset_mm, by) },
-                    Place::OnTitleBlock { point, corner, offset_mm } => Place::OnTitleBlock { point, corner, offset_mm: shifted(offset_mm, by) },
+            nudge(&mut d.tables, original.tables.index_of(id), |table| match &mut table.place {
+                Place::At(at) => *at = shifted(*at, by),
+                Place::Anchor { offset_mm, .. } | Place::OnTitleBlock { offset_mm, .. } | Place::OnPoint { offset_mm, .. } => {
+                    *offset_mm = shifted(*offset_mm, by)
                 }
             })
         } else if original.sheet_images.by_id(id).is_some() {

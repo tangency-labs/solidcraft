@@ -23,8 +23,9 @@ use std::collections::HashMap;
 use cad_values::Vec2;
 use solidcraft_doc::bom::{self, Tree};
 use solidcraft_doc::drawing::balloon::balloons_by_row;
-use solidcraft_doc::drawing::table::{BlockPoint, Corner, Kind, Place, SheetTable};
+use solidcraft_doc::drawing::table::{AnchorPoint, BlockPoint, Corner, Kind, Place, SheetTable};
 use solidcraft_doc::drawing::{Drawing, Sheet};
+use solidcraft_doc::ids;
 use solidcraft_geom::Aabb2;
 use solidcraft_geom::cell::{HAlign, Part};
 use solidcraft_geom::paper::text::Font;
@@ -69,8 +70,11 @@ pub(crate) struct SheetTables {
 pub(crate) fn sheet_tables(s: &Session, d: &Drawing, sheet: &Sheet, lettering: &PaperFonts) -> SheetTables {
     let room = room(sheet);
     let mut out = SheetTables::default();
+    let mut placing = Placing::default();
     for record in d.tables.iter().filter(|t| t.sheet == sheet.id) {
-        match place(s, d, record, room, lettering).map(|placed| placed.paper(record.id, kind_of(record), record.table.cap_mm, lettering)) {
+        // One another table stands on was placed first, with it.
+        let placed = placing.ahead.remove(&record.id).map_or_else(|| place_among(s, d, record, room, lettering, &mut placing), Ok);
+        match placed.map(|placed| placed.paper(record.id, kind_of(record), record.table.cap_mm, lettering)) {
             Ok(on_paper) => out.tables.push((record.id, Ok(on_paper))),
             Err(Unplaced::Pending) => out.pending = true,
             Err(Unplaced::Failed(why)) => out.tables.push((record.id, Err(why))),
@@ -101,17 +105,89 @@ pub(crate) fn room(sheet: &Sheet) -> Room {
 
 /// `record` of `d` placed in `room`, its words measured in `lettering`.
 pub(crate) fn place(s: &Session, d: &Drawing, record: &SheetTable, room: Room, lettering: &PaperFonts) -> std::result::Result<Placed, Unplaced> {
+    place_among(s, d, record, room, lettering, &mut Placing::default())
+}
+
+/// The tables of a sheet placed so far: a table anchored to another's corner reads that table's
+/// outline here, placing it first when it isn't.
+#[derive(Default)]
+struct Placing {
+    /// Each table placed, by id.
+    outlines: HashMap<u64, Aabb2>,
+    /// The tables placed ahead of their turn because another stands on them, by id.
+    ahead: HashMap<u64, Placed>,
+}
+
+/// [`place`], among the tables `placing` has placed so far; it adds `record`.
+fn place_among(
+    s: &Session,
+    d: &Drawing,
+    record: &SheetTable,
+    room: Room,
+    lettering: &PaperFonts,
+    placing: &mut Placing,
+) -> std::result::Result<Placed, Unplaced> {
     let rows = rows_of(s, d, record).map_err(Unplaced::Failed)?;
     let table = &record.table;
     let words = Words::default();
     let measure = |text: &str, cap_mm: f64| words.width(lettering, text, cap_mm);
     let sized = table.layout(&rows, Vec2::ZERO, &measure).map_err(|e| Unplaced::Failed(e.to_string()))?;
-    let corner = corner_of(record.place, table.heading, sized.outline.size(), room);
+    let on = anchor_point(s, d, &record.place, room, lettering, placing)?;
+    let corner = corner_of(&record.place, on, table.heading, sized.outline.size(), room);
     let layout = table.layout(&rows, corner, &measure).map_err(|e| Unplaced::Failed(e.to_string()))?;
     if words.pending.get() {
         return Err(Unplaced::Pending);
     }
+    placing.outlines.insert(record.id, layout.outline);
     Ok(Placed { rows, layout, words })
+}
+
+/// Where the point a table placed at `place` stands on is on paper, when it is a point of its sheet
+/// ([`Place::OnPoint`]): a corner of another table, placed ahead if `placing` hasn't placed it, or a
+/// point of one of the sheet's sketches as the sketch solves. None for any other place.
+fn anchor_point(
+    s: &Session,
+    d: &Drawing,
+    place: &Place,
+    room: Room,
+    lettering: &PaperFonts,
+    placing: &mut Placing,
+) -> std::result::Result<Option<Vec2>, Unplaced> {
+    let Place::OnPoint { on, .. } = place else { return Ok(None) };
+    match on {
+        AnchorPoint::Table { table, corner } => {
+            let outline = match placing.outlines.get(table) {
+                Some(outline) => *outline,
+                None => {
+                    let other = d
+                        .tables
+                        .by_id(*table)
+                        .ok_or_else(|| Unplaced::Failed(format!("table {}, which it is anchored to, is gone", ids::encode(*table))))?;
+                    // A drawing refuses tables anchored to each other round a loop, so this ends.
+                    match place_among(s, d, other, room, lettering, placing) {
+                        Ok(placed) => {
+                            let outline = placed.layout.outline;
+                            placing.ahead.insert(other.id, placed);
+                            outline
+                        }
+                        Err(Unplaced::Failed(why)) => {
+                            return Err(Unplaced::Failed(format!("table {}, which it is anchored to, can't be placed: {why}", ids::encode(*table))));
+                        }
+                        Err(Unplaced::Pending) => return Err(Unplaced::Pending),
+                    }
+                }
+            };
+            Ok(Some(corner_of_box(outline, *corner)))
+        }
+        AnchorPoint::SketchPoint { sketch, point } => {
+            let solved = d.solve_sheet_sketch(&s.doc, *sketch).map_err(|e| Unplaced::Failed(e.to_string()))?;
+            let at = solved
+                .sketch
+                .point_by_ref(point)
+                .ok_or_else(|| Unplaced::Failed(format!("point `{point}` of sketch {}, which it is anchored to, is gone", ids::encode(*sketch))))?;
+            Ok(Some(at.pos))
+        }
+    }
 }
 
 impl Placed {
@@ -190,39 +266,92 @@ fn widest(lines: &PaperLines) -> f64 {
     lines.lines.iter().map(|(_, width)| *width).fold(0.0, f64::max)
 }
 
-/// The point [`Table::layout`] takes for a table of `size` placed at `place`: the right end of its
-/// heading's outer edge.
-fn corner_of(place: Place, heading: Heading, size: Vec2, room: Room) -> Vec2 {
+/// Set free where it stood each table of `now` anchored to a point of its sheet `now` no longer has
+/// ([`Drawing::anchor_is_lost`]) but `was` had: placed as `was` placed it, so it doesn't jump, or on
+/// its own corner of the drawing space when `was` can't place it. A place the edit itself names is
+/// left for the drawing's rules to judge.
+pub(crate) fn free_lost_anchors(s: &Session, was: &Drawing, now: &mut Drawing) {
+    let held = |t: &SheetTable| was.tables.by_id(t.id).is_some_and(|before| before.place == t.place && !was.anchor_is_lost(before));
+    let lost: Vec<u64> = now.tables.iter().filter(|t| now.anchor_is_lost(t) && held(t)).map(|t| t.id).collect();
+    for id in lost {
+        let stood = was.tables.by_id(id).and_then(|t| {
+            let sheet = was.resolved_sheet(was.sheets.iter().find(|one| one.id == t.sheet)?).ok()?;
+            place(s, was, t, room(&sheet), &PaperFonts::new(&was.font, &was.language, true)).ok()
+        });
+        let Some(table) = now.tables.index_of(id).and_then(|at| now.tables.get_mut(at)) else { continue };
+        let table = std::sync::Arc::make_mut(table);
+        table.place = match (stood, &table.place) {
+            (Some(placed), _) => Place::At(corner_of_box(placed.layout.outline, Corner::TopLeft).into()),
+            (None, Place::OnPoint { corner, .. }) => Place::Anchor { corner: *corner, offset_mm: [0.0, 0.0] },
+            (None, other) => other.clone(),
+        };
+    }
+}
+
+/// What a command tells of the tables [`free_lost_anchors`] set free between `was` and `now`.
+pub(crate) fn freed_tables(was: &Drawing, now: &Drawing) -> Vec<String> {
+    was.tables
+        .iter()
+        .filter(|t| matches!(t.place, Place::OnPoint { .. }))
+        .filter(|t| now.tables.by_id(t.id).is_some_and(|after| !matches!(after.place, Place::OnPoint { .. })))
+        .map(|t| format!("{} stays where it was, because what it was anchored to is gone.", table_name(was, t)))
+        .collect()
+}
+
+/// `t` as a person finds it on its sheet: "Parts list 2" by its place among `d`'s parts lists, or
+/// "The revision table".
+fn table_name(d: &Drawing, t: &SheetTable) -> String {
+    match t.kind {
+        Kind::PartsList(_) => {
+            let lists = d.tables.iter().filter(|one| matches!(one.kind, Kind::PartsList(_)));
+            format!("Parts list {}", lists.map(|one| one.id).position(|one| one == t.id).map_or(1, |at| at + 1))
+        }
+        Kind::Revision => "The revision table".to_string(),
+    }
+}
+
+/// The point [`Table::layout`] takes for a table of `size` placed at `place`, `on` the point of its
+/// sheet it stands on when it is anchored to one ([`anchor_point`]): the right end of its heading's
+/// outer edge.
+fn corner_of(place: &Place, on: Option<Vec2>, heading: Heading, size: Vec2, room: Room) -> Vec2 {
     let space = room.space;
-    // Where each corner of the table is from its outline's top left, and each corner of the space.
+    // Where each corner of the table is from its outline's top left.
     let from_top_left = |corner| match corner {
         Corner::TopLeft => Vec2::ZERO,
         Corner::TopRight => Vec2::new(size.x, 0.0),
         Corner::BottomLeft => Vec2::new(0.0, -size.y),
         Corner::BottomRight => Vec2::new(size.x, -size.y),
     };
-    let of_space = |corner| match corner {
-        Corner::TopLeft => Vec2::new(space.min.x, space.max.y),
-        Corner::TopRight => space.max,
-        Corner::BottomLeft => space.min,
-        Corner::BottomRight => Vec2::new(space.max.x, space.min.y),
-    };
     // The outline's top left, whichever way it is named: the table's corner on the space's same
-    // corner, or on a corner of the title block (on the space's, without one).
-    let top_left = match place {
+    // corner, on a corner of the title block (on the space's, without one), or on a point of the
+    // sheet (the space's same corner until that point is known).
+    let top_left = match *place {
         Place::At([x, y]) => Vec2::new(x, y),
-        Place::Anchor { corner, offset_mm: [dx, dy] } => of_space(corner) - from_top_left(corner) + Vec2::new(dx, dy),
+        Place::Anchor { corner, offset_mm: [dx, dy] } => corner_of_box(space, corner) - from_top_left(corner) + Vec2::new(dx, dy),
         Place::OnTitleBlock { point, corner, offset_mm: [dx, dy] } => {
             let at = match (room.block, point) {
                 (Some(block), BlockPoint::TopRight) => block.max,
                 (Some(block), BlockPoint::BottomLeft) => block.min,
-                (None, _) => of_space(corner),
+                (None, _) => corner_of_box(space, corner),
             };
             at - from_top_left(corner) + Vec2::new(dx, dy)
+        }
+        Place::OnPoint { corner, offset_mm: [dx, dy], .. } => {
+            on.unwrap_or_else(|| corner_of_box(space, corner)) - from_top_left(corner) + Vec2::new(dx, dy)
         }
     };
     let edge = if heading == Heading::Top { top_left.y } else { top_left.y - size.y };
     Vec2::new(top_left.x + size.x, edge)
+}
+
+/// Corner `corner` of `outline`.
+fn corner_of_box(outline: Aabb2, corner: Corner) -> Vec2 {
+    match corner {
+        Corner::TopLeft => Vec2::new(outline.min.x, outline.max.y),
+        Corner::TopRight => outline.max,
+        Corner::BottomLeft => outline.min,
+        Corner::BottomRight => Vec2::new(outline.max.x, outline.min.y),
+    }
 }
 
 /// `record`'s rows: a revision table's from the drawing's revisions; a parts list's from the design

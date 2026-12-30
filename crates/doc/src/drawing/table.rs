@@ -20,7 +20,7 @@ use solidcraft_geom::paper::MAX_SIDE_MM;
 use solidcraft_geom::table::{self, BALLOONED, Column, Filter, Heading, Table};
 
 use super::by_id::Record;
-use super::{Drawing, SheetComponent, require};
+use super::{Drawing, Owner, SheetComponent, require};
 use crate::assembly::BomType;
 use crate::bom::{self, Bom, Group, Mass, Quantity, Request, View};
 use crate::display_units::{NumberFormat, format_length, format_number};
@@ -112,7 +112,7 @@ pub enum MassUnit {
 }
 
 /// Where a table sits.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Place {
     /// The table's `corner` at that corner of the sheet's drawing space, moved by `offset_mm`.
@@ -135,6 +135,46 @@ pub enum Place {
         #[serde(default)]
         offset_mm: [f64; 2],
     },
+    /// Its `corner` on point `on` of its sheet (#3874): a corner of another table, or a point of
+    /// one of the sheet's own sketches, moved by `offset_mm`. It follows the point when the other
+    /// table grows or moves, or the sketch changes. When the point goes, the table is set free
+    /// where it stood (`Place::At`), so it doesn't jump.
+    OnPoint {
+        on: AnchorPoint,
+        corner: Corner,
+        #[serde(default)]
+        offset_mm: [f64; 2],
+    },
+}
+
+/// A point of a sheet a table can be anchored to ([`Place::OnPoint`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum AnchorPoint {
+    /// Corner `corner` of table `table`, on the same sheet.
+    Table {
+        #[serde(with = "crate::ids")]
+        table: u64,
+        corner: Corner,
+    },
+    /// Point `point` of sketch `sketch`, one of the same sheet's own sketches (not a view's), by
+    /// the id the sketch keeps for it through edits ([`solidcraft_sketch::Sketch::resolve_point`]:
+    /// `p3`, `l1.end`).
+    SketchPoint {
+        #[serde(with = "crate::ids")]
+        sketch: u64,
+        point: String,
+    },
+}
+
+impl Place {
+    /// Its offset from its anchor, or its outline's top left for a free place.
+    pub fn offset_mm(&self) -> [f64; 2] {
+        match self {
+            Place::Anchor { offset_mm, .. } | Place::OnTitleBlock { offset_mm, .. } | Place::OnPoint { offset_mm, .. } => *offset_mm,
+            Place::At(at) => *at,
+        }
+    }
 }
 
 /// The corners of a title block a table can be placed on: those that face the drawing.
@@ -348,12 +388,63 @@ impl Drawing {
         } else {
             require(t.table.filter.ballooned.is_none(), || "only a parts list has rows a balloon reads".to_string())?;
         }
-        let [x, y] = match t.place {
-            Place::Anchor { offset_mm, .. } | Place::OnTitleBlock { offset_mm, .. } => offset_mm,
-            Place::At(at) => at,
-        };
-        require(is_paper_coordinate(x) && is_paper_coordinate(y), || format!("its place is at most {MAX_SIDE_MM} mm on paper"))
+        let [x, y] = t.place.offset_mm();
+        require(is_paper_coordinate(x) && is_paper_coordinate(y), || format!("its place is at most {MAX_SIDE_MM} mm on paper"))?;
+        let Place::OnPoint { on, .. } = &t.place else { return Ok(()) };
+        match on {
+            AnchorPoint::Table { table, .. } => {
+                let other = self
+                    .tables
+                    .by_id(*table)
+                    .ok_or_else(|| invalid_anchor(format!("table {}, which the drawing doesn't have", ids::encode(*table))))?;
+                require(other.sheet == t.sheet, || format!("it is anchored to table {}, which is on another sheet", ids::encode(*table)))?;
+                // Each table along the chain is anchored to the next; one that comes back round
+                // would have no place to start from.
+                let mut seen = vec![t.id];
+                let mut next = Some(other);
+                while let Some(at) = next {
+                    require(!seen.contains(&at.id), || {
+                        format!("it is anchored to table {} round a loop of tables anchored to each other", ids::encode(*table))
+                    })?;
+                    seen.push(at.id);
+                    next = match &at.place {
+                        Place::OnPoint { on: AnchorPoint::Table { table, .. }, .. } => self.tables.by_id(*table),
+                        _ => None,
+                    };
+                }
+                Ok(())
+            }
+            AnchorPoint::SketchPoint { sketch, point } => {
+                let record = self
+                    .sheet_sketch(*sketch)
+                    .ok_or_else(|| invalid_anchor(format!("sketch {}, which the drawing doesn't have", ids::encode(*sketch))))?;
+                require(record.owner == Owner::Sheet(t.sheet), || {
+                    format!("it is anchored to sketch {}, which is not one of its sheet's own sketches", ids::encode(*sketch))
+                })?;
+                require(record.sketch.resolve_point(point).is_some(), || {
+                    format!("it is anchored to point `{point}` of sketch {}, which the sketch doesn't have", ids::encode(*sketch))
+                })
+            }
+        }
     }
+
+    /// Whether `t` is anchored to a point of its sheet ([`Place::OnPoint`]) that this drawing no
+    /// longer has there: a table gone or on another sheet, a sketch gone or not its sheet's own,
+    /// or a point its sketch no longer has.
+    pub fn anchor_is_lost(&self, t: &SheetTable) -> bool {
+        let Place::OnPoint { on, .. } = &t.place else { return false };
+        match on {
+            AnchorPoint::Table { table, .. } => self.tables.by_id(*table).is_none_or(|other| other.sheet != t.sheet),
+            AnchorPoint::SketchPoint { sketch, point } => {
+                self.sheet_sketch(*sketch).is_none_or(|record| record.owner != Owner::Sheet(t.sheet) || record.sketch.resolve_point(point).is_none())
+            }
+        }
+    }
+}
+
+/// A table anchored to something the drawing doesn't have.
+fn invalid_anchor(what: String) -> DocError {
+    DocError::Invalid(format!("it is anchored to {what}"))
 }
 
 #[cfg(test)]

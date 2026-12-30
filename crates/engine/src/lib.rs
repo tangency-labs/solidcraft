@@ -3517,6 +3517,8 @@ impl Session {
             }
             d.refresh_fill_regions(&self.doc, &affected).map_err(|error| params::bad(cmd, error.to_string()))?;
         }
+        // A table anchored to a point that went stays where it stood (#3874).
+        crate::drawing_table_paper::free_lost_anchors(self, open, &mut d);
         d.validate().map_err(|e| params::bad(cmd, e.to_string()))?;
         if d != **open {
             self.doc_mut().put_drawing(Arc::new(d));

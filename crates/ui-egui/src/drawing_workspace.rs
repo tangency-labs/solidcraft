@@ -74,6 +74,9 @@ pub struct State {
     /// The Center Line tool's overshoot and the holes it has picked (#19942).
     centre_line: Option<centre_line::Draft>,
     parts_list: Option<parts_list::Draft>,
+    /// The size of the parts list the Parts List tool would place on a drawing's sheet, by drawing
+    /// and sheet: it outlines it while placing.
+    parts_list_size: Option<(u64, u64, Vec2)>,
     /// The object whose options the panel shows because it was selected (it alone), and the one
     /// thing selected when that was last looked at: see [`follow_selection`].
     shown_for: Option<u64>,
@@ -419,8 +422,14 @@ pub(crate) fn placing_dimension(app: &SolveApp) -> bool {
     app.drawing_workspace.options == Some(Tool::Dimension(None))
 }
 
+/// Whether the Parts List tool takes the sheet's clicks: placing a new list, or picking a placed
+/// one's new anchor (its card's Pick anchor).
 pub(crate) fn placing_parts_list(app: &SolveApp) -> bool {
-    app.drawing_workspace.options == Some(Tool::PartsList(None))
+    match app.drawing_workspace.options {
+        Some(Tool::PartsList(None)) => true,
+        Some(Tool::PartsList(Some(list))) => app.drawing_workspace.parts_list.as_ref().is_some_and(|draft| draft.picking && draft.table == list),
+        _ => false,
+    }
 }
 
 pub(crate) fn placing_revision_tag(app: &SolveApp) -> bool {
