@@ -113,6 +113,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&SNAP_STEP_CONTRACT)
         .output(output_schema_for::<SnapStep>)
         .params("no parameters → step: -1; as sketch.snap.next, the other way round. Never edits the design"),
+    CommandSpec::new("sketch.snap.hold", "Hold Snap", crate::checked!("sketch.snap.hold", snap_hold)).in_sketch_part().icon("snap")
+        .key("Backslash")
+        .enabled(in_sketch)
+        .noundo().doc_only()
+        .contract(&SNAP_STEP_CONTRACT)
+        .output(output_schema_for::<SnapStep>)
+        .params("no parameters → step: 0; while a sketch tool places a point, the window holds the snap it has taken, as sketch.snap.next holds the next one. Its key holds it only while it is down. Never edits the design"),
 ];
 
 fn snap_next(_s: &mut Session, _p: &Value) -> Result<Value> {
@@ -121,6 +128,10 @@ fn snap_next(_s: &mut Session, _p: &Value) -> Result<Value> {
 
 fn snap_previous(_s: &mut Session, _p: &Value) -> Result<Value> {
     reply("sketch.snap.previous", SnapStep { step: -1, param_warnings: Vec::new() })
+}
+
+fn snap_hold(_s: &mut Session, _p: &Value) -> Result<Value> {
+    reply("sketch.snap.hold", SnapStep { step: 0, param_warnings: Vec::new() })
 }
 
 fn c_smooth(s: &mut Session, p: &Value) -> Result<Value> {
