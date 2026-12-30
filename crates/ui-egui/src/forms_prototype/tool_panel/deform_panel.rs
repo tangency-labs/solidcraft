@@ -221,15 +221,18 @@ mod tests {
         assert_eq!(app.session.forms_prototype.as_ref().unwrap().inspect()["undo"], steps + 1);
     }
 
-    /// How far down the panel shows `text`.
-    fn height(app: &mut SolveApp, state: &mut State, text: &str) -> f32 {
+    /// Whether the panel shows `upper` above the help of Twist.
+    fn above_help(app: &mut SolveApp, state: &mut State, upper: &str) -> bool {
         let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(300.0, 3000.0))), ..Default::default() };
         let shown = crate::fonts::test_context().run_ui(input, |ui| show_body(app, ui, state)).shapes;
-        let found = shown.iter().find_map(|shape| match &shape.shape {
-            egui::Shape::Text(shape) if shape.galley.text() == text => Some(shape.pos.y),
-            _ => None,
-        });
-        found.unwrap_or_else(|| panic!("{text} is not shown"))
+        let height = |text: &str| {
+            let found = shown.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(shape) if shape.galley.text() == text => Some(shape.pos.y),
+                _ => None,
+            });
+            found.unwrap_or_else(|| panic!("{text} is not shown"))
+        };
+        height(upper) < height(tr!(app, "forms.deform.twist_help"))
     }
 
     /// 15 degrees for each of the two rows a side say nothing, 15.5 do. That and a refusal stand above
@@ -248,11 +251,10 @@ mod tests {
             assert_eq!(line.is_some(), said.is_some(), "{line:?}");
             if let (Some(line), Some(turn)) = (line, said) {
                 assert!(line.contains(turn) && line.contains("at least 3 rows") && line.contains(tr!(app, "forms.prototype.insert_edge")), "{line}");
-                let help = tr!(app, "forms.deform.twist_help").to_owned();
-                assert!(height(&mut app, &mut state, &line) < height(&mut app, &mut state, &help));
+                assert!(above_help(&mut app, &mut state, &line));
                 state.deform.as_mut().unwrap().angle = "abc".into();
                 let refused = tr!(app, "forms.prototype.invalid_number").to_owned();
-                assert!(height(&mut app, &mut state, &refused) < height(&mut app, &mut state, &help));
+                assert!(above_help(&mut app, &mut state, &refused));
             }
             app.forms_prototype.tool_panel = Some(state);
             cancel(&mut app);

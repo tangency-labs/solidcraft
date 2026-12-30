@@ -463,7 +463,11 @@ mod tests {
         // two copies by its original.
         let past = stretch(-60.0, -50.0);
         let pairs = Some((&partners[..], &mirror));
-        assert_eq!(most(&past, &[0, 2], Some(Vec3::Z), pairs), 2.0);
+        let apart = turning(&past, &[0, 2], Some(Vec3::Z), pairs);
+        assert_eq!(
+            apart.iter().map(|edge| edge.apart).collect::<Vec<_>>(),
+            [2.0; 3]
+        );
         assert_eq!(turning(&out, &[2, 3], Some(Vec3::Z), pairs).len(), 3);
         // Three arms: an edge between two of them turns, but about no single axis.
         let side = 3.0_f64.sqrt() / 2.0;
