@@ -1348,7 +1348,7 @@ fn a_kernel_failure_in_a_closer_build_leaves_the_face_as_built() {
             Err(fails())
         };
         let seam = Seam {
-            near: (&sheet, 0, &far),
+            near: (&sheet, crate::bridge::Beside::Face(0), &far),
             hold: Some(-1.0),
             leave: (far_mid - near_mid).normalized().unwrap(),
             order: Continuity::G1,
