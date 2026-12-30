@@ -43278,7 +43278,7 @@ fn a_curvature_round_is_cut_at_the_wall_of_a_taller_boss_at_any_part_size() {
         let boss = || {
             let foot = [200.0 * s, y * s, 100.0 * s];
             if cone {
-                solidcore_ops::make_cone(foot, 1.1 * pin * s, 0.8 * pin * s, 38.0 * s).unwrap()
+                make_cone(foot, 1.1 * pin * s, 0.8 * pin * s, 38.0 * s).unwrap()
             } else {
                 make_cylinder(foot, pin * s, 38.0 * s).unwrap()
             }
