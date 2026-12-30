@@ -4160,9 +4160,15 @@ impl FilletSession<'_> {
                     Some((curves, wall)) => (Some(curves), Some(wall)),
                     None => (certified, None),
                 };
+                let searched_past_its_rim = match cliffs.get(&f).copied().flatten() {
+                    None if s_adds && certified.is_none() => {
+                        wall_standing_on(k, self.objects.target, f, &supports)?
+                    }
+                    wall => wall,
+                };
                 let found = match certified {
                     Some(found) => found,
-                    None => match cliffs.get(&f).copied().flatten() {
+                    None => match searched_past_its_rim {
                         Some(ContinuedWall::Cone {
                             origin,
                             axis,
@@ -5472,6 +5478,34 @@ fn piece_in_a_bore(
         let inside = |q: &Point3| bore.signed_outward_distance(*q);
         points.iter().all(|q| inside(q) >= -tol) && points.iter().any(|q| inside(q) > tol)
     }))
+}
+
+/// The round or conical wall `f` of `target` where it stands on one of `supports`, the faces a
+/// blend rolls on (tangency-labs/solidcraft#39095). Such a wall ends in the plane of the blend's
+/// rail, so its crease with the sheet ends in a corner of both surfaces' domains, and searched
+/// over the wall's own domain the crease could stop short of the rail: the sheet was then not
+/// split, and stood whole inside the boss. The wall is searched continued past its foot, so the
+/// crease ends on the sheet's boundary alone; what of it lies in the wall is told after.
+fn wall_standing_on(
+    k: &Kernel,
+    target: &Brep,
+    f: FaceId,
+    supports: &BTreeSet<FaceId>,
+) -> Result<Option<ContinuedWall>> {
+    if supports.contains(&f) {
+        return Ok(None);
+    }
+    let mut stands = false;
+    for e in face::p4::edges(target, f, None, false, None)? {
+        stands = stands
+            || edge::faces(target, e, None)?
+                .iter()
+                .any(|g| supports.contains(g));
+    }
+    if !stands {
+        return Ok(None);
+    }
+    ContinuedWall::of(k, target, f)
 }
 
 /// The middle of edge `e`'s curve over its interval.

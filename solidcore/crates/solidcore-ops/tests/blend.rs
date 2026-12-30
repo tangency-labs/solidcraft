@@ -43246,6 +43246,73 @@ fn a_wide_round_over_a_short_boss_loses_nothing_of_itself() {
     }
 }
 
+/// #39095: a curvature-continuous round of a step's foot over a pin or a cone that stands higher
+/// than the round. The crease of the round and the boss's wall ends on the round's rail, in the
+/// plane the wall itself ends in, and stopped short of it at some lengths of the part: the round
+/// then ran on whole inside the boss, whose volume there was counted twice (539 mm³ too much and a
+/// face too many at the first size, with no error). The part is the one made with the round first
+/// and the boss after, which joins them with a boolean; the first size's volume is the report's.
+/// The 200 long part was right before.
+#[test]
+fn a_curvature_round_is_cut_at_the_wall_of_a_taller_boss_at_any_part_size() {
+    all_fixes();
+    let union = |a: Body, b: Body| {
+        solidcore_ops::boolean::boolean(a, b, solidcore_ops::BooleanOp::Union)
+            .unwrap()
+            .unwrap()
+    };
+    for (s, r, pin, y, cone) in [
+        (1.0, 30.0, 13.0, -125.0, false),
+        (1.0, 40.0, 15.0, -130.0, false),
+        (1.0, 35.0, 20.0, -140.0, true),
+        (2.5, 30.0, 13.0, -125.0, false),
+        (2.5, 40.0, 15.0, -130.0, true),
+        (0.5, 30.0, 13.0, -125.0, false),
+    ] {
+        let what = format!("scale {s}, round {r}, boss {pin} at {y}, cone {cone}");
+        let boss = || {
+            let foot = [200.0 * s, y * s, 100.0 * s];
+            if cone {
+                solidcore_ops::make_cone(foot, 1.1 * pin * s, 0.8 * pin * s, 38.0 * s).unwrap()
+            } else {
+                make_cylinder(foot, pin * s, 38.0 * s).unwrap()
+            }
+        };
+        let step = || {
+            union(
+                make_box([0.0, -300.0 * s, 0.0], [400.0 * s, 300.0 * s, 120.0 * s]).unwrap(),
+                make_box(
+                    [0.0, -100.0 * s, 120.0 * s],
+                    [400.0 * s, 100.0 * s, 140.0 * s],
+                )
+                .unwrap(),
+            )
+        };
+        let round = |b: &Body| {
+            let foot = edge_at(b, [8.0 * s, -100.0 * s, 120.0 * s]);
+            blend(b, Blend::Curvature, &[foot], &[r * s], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        };
+        let first = step();
+        round(&first);
+        let want = union(first, boss());
+        let b = union(step(), boss());
+        round(&b);
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+        assert_eq!(b.solid_count().unwrap(), 1, "{what}");
+        let faces = |b: &Body| b.to_record().unwrap().0.faces.len();
+        assert_eq!((faces(&b), faces(&want)), (11, 11), "{what}");
+        let (made, want) = (volume(&b), volume(&want));
+        assert!(
+            (made - want).abs() < 1e-9 * want,
+            "{what}: {made} for {want}"
+        );
+        if (s, r) == (1.0, 30.0) {
+            assert!((made - 20_086_274.386).abs() < 0.01, "{what}: {made}");
+        }
+    }
+}
+
 /// [`stepped_block`] with a boss of radius 0.5 and `height` on its floor, its axis 1 from the
 /// wall.
 fn short_boss(height: f64) -> Body {
