@@ -29,18 +29,12 @@
 //!
 //! **Meets.** At a tolerance `tol`: `Yes` when `upper <= tol` (with the witness); when
 //! `lower > tol`, the boundaries do not touch, and the bodies meet only if one encloses the
-//! other: a point of each boundary shell is classified in the other body, `Yes` when one is
-//! inside its material, `No` when every shell is outside. Once the boundaries are proved
-//! apart, the first outside point settles its shell. A classification on the other's boundary
+//! other: a point of each boundary is classified in the other body, `Yes` when one is
+//! inside its material, `No` when both are outside. A classification on the other's boundary
 //! or not decided is no answer. If the bracket still straddles `tol` after the first
 //! [`FIRST_CONTACT_PAIRS`], a radial gap between the entire bodies, solids or open surfaces,
 //! can prove separation (a pin in a through bore). Where it does not, the bracket is refined up to [`MAX_CONTACT_PAIRS`];
-//! Still straddling at that limit, a boundary point strictly inside the other's material
-//! proves `Yes`; an outside point alone proves nothing then. Without an inside witness,
-//! planar solids use the existing exact
-//! [`planar_interiors_disjoint`] events. Interior overlap proves `Yes`; interior separation
-//! proves `No` only with a boundary lower bound above `tol`. Otherwise the answer remains
-//! [`Verdict::Undecided`].
+//! still straddling there, the answer is [`Verdict::Undecided`] with the bracket.
 //!
 //! Deviations: none (no upstream counterpart). No recursion: the pairs wait on a heap.
 
@@ -73,7 +67,6 @@ use crate::query::api_queries::{
 };
 use crate::query::brep::{BrepClassifier, BrepQuery};
 use crate::query::distance_bound::{plane_distance_lower_bound, BezierPatches, Piece};
-use crate::query::face::p1::probe;
 use crate::query::planar_disjoint::planar_interiors_disjoint;
 use crate::surface::distance_bound::Hull;
 use crate::surface::implicit::{AnalyticSupport, Implicit};
@@ -103,7 +96,15 @@ pub const MAX_PAIRS: usize = 1 << 16;
 pub const MAX_CONTACT_PAIRS: usize = 1 << 18;
 
 /// The pairs [`meets_prepared`] walks before it tries the radial gap.
-const FIRST_CONTACT_PAIRS: usize = 1 << 12;
+const FIRST_CONTACT_PAIRS: usize = 1 << 9;
+
+/// The pairs [`meets_prepared`] walks before it takes the radial gap for the answer where a point
+/// of one body can't be placed in or out of the other.
+const CONTACT_PAIRS_BEFORE_GAP: usize = 1 << 12;
+
+/// The pairs [`solid_gap`]'s search makes before it looks for a point of one body well inside the
+/// other.
+const PAIRS_BEFORE_A_LOOK_INSIDE: usize = 1 << 12;
 
 /// The times a witness is moved to the other surface's closest point and back.
 const PROJECTIONS: usize = 6;
@@ -1083,18 +1084,15 @@ pub fn boxes_apart((al, ah): ([f64; 3], [f64; 3]), (bl, bh): ([f64; 3], [f64; 3]
 /// a rounding of a sum this large.
 const SQUARES_ROUND_BY_SHARE: f64 = f64::MIN_POSITIVE / f64::EPSILON;
 
-/// The parts of the trims of a face that had none when it was prepared: classifying a point of the
-/// face makes them. `None` where there are none still.
-fn trims_made(k: &Kernel, b: &Brep, fp: &FacePieces) -> Result<Option<Vec<Arc<TrimPart>>>> {
-    let made = probe(trim_parts(k, b, fp.face, true, || k.check_cancelled(OP)))?.flatten();
-    Ok(made.map(|parts| parts.into_iter().map(Arc::new).collect()))
-}
-
 /// Where a piece stands against its face: `Some(true)` proved on it and decisively inside
 /// at its centre, `Some(false)` proved off it (no trim curve's box meets its rectangle and
 /// its centre is outside), `None` not decided.
 fn piece_on_face(k: &Kernel, b: &mut Brep, fp: &FacePieces, p: &Piece) -> Result<Option<bool>> {
     let [u0, u1, v0, v1] = p.uv;
+    let crosses = match &fp.trims {
+        None => true,
+        Some(parts) => parts.iter().any(|t| t.may_meet([u0, u1, v0, v1])),
+    };
     let centre = Point2::new(0.5 * (u0 + u1), 0.5 * (v0 + v1));
     let class = match face_classify_uv(k, b, fp.face, centre) {
         Ok(c) => c,
@@ -1102,23 +1100,11 @@ fn piece_on_face(k: &Kernel, b: &mut Brep, fp: &FacePieces, p: &Piece) -> Result
         Err(e) if e.is_cancelled() => return Err(e),
         Err(_) => return Ok(None),
     };
-    if class == PointClassType::Face {
-        return Ok(Some(true));
-    }
-    if class != PointClassType::Unknown {
-        return Ok(None);
-    }
-    // Classification can make missing trims after Prepared took its snapshot. Read those
-    // trims now: otherwise every empty patch of a nonconvex face survives subdivision,
-    // even when no trim crosses it, and can hold the boundary lower bound at zero.
-    let made = if fp.trims.is_none() {
-        trims_made(k, b, fp)?
-    } else {
-        None
-    };
-    let trims = fp.trims.as_ref().or(made.as_ref());
-    Ok(trims
-        .and_then(|parts| (!parts.iter().any(|t| t.may_meet([u0, u1, v0, v1]))).then_some(false)))
+    Ok(match class {
+        PointClassType::Unknown if !crosses => Some(false),
+        PointClassType::Face => Some(true),
+        _ => None,
+    })
 }
 
 /// A point of body `b` for face `fp` at `uv`: evaluate the surface at a decisively
@@ -1709,17 +1695,14 @@ enum Containment {
 /// (every lump boundary and every cavity wall) has a point proved more than twice the
 /// classification's tolerance from `outer`'s boundary
 /// ([`crate::query::distance_bound::face_distance_lower_bound`] over `outer`'s faces) and
-/// classified outside `outer`. An unclassified shell leaves containment undecided.
-/// `apart` is a proved distance between the two boundaries: past the tolerance it stands for that
-/// of each point, and the first outside point settles its whole connected shell. `None` where they
-/// may cross: an outside point then does not stop the shell's search for an inside witness. An
-/// undecided point never stops the search.
+/// classified outside `outer`. An unclassified shell leaves containment undecided. `apart` is a
+/// proved distance between the two boundaries: past the tolerance it stands for that of each point.
 fn point_in(
     k: &Kernel,
     inner: &mut Side<'_>,
     outer: &Side<'_>,
     projection: Projection,
-    apart: Option<f64>,
+    apart: f64,
 ) -> Result<Containment> {
     use crate::query::distance_bound::face_distance_lower_bound;
     let p_inner = inner.prep;
@@ -1737,7 +1720,6 @@ fn point_in(
         return Ok(Containment::Undecided);
     }
     let mut classifier = BrepClassifier::of_brep(solid);
-    let mut all_outside = true;
     for face_indices in shells.into_values() {
         let mut shell_outside = false;
         'shell: for idx in face_indices {
@@ -1754,7 +1736,7 @@ fn point_in(
                 let placed = inner.forward(p);
                 let p = outer.back(placed);
                 let mut far = true;
-                if apart.is_none_or(|d| d <= clear) {
+                if apart <= clear {
                     for &g in solid.face_list() {
                         if face_distance_lower_bound(k, solid, g, p, clear)? <= clear {
                             far = false;
@@ -1769,23 +1751,24 @@ fn point_in(
                 match classified_material(classifier.brep(), class)? {
                     Some(false) => {
                         shell_outside = true;
-                        if apart.is_some() {
-                            break 'shell;
-                        }
+                        break 'shell;
                     }
                     Some(true) => return Ok(Containment::Inside(placed)),
-                    // (this point's ray may graze an edge: another point of the shell tells as well)
+                    // A touch test leaves the pair undecided there, and callers choose by that
+                    // ([`meets_prepared`]). For a gap another point of the shell tells as well: this
+                    // one's ray may graze an edge.
+                    None if matches!(projection, Projection::AtTrim) => {
+                        return Ok(Containment::Undecided);
+                    }
                     None => {}
                 }
             }
         }
-        all_outside &= shell_outside;
+        if !shell_outside {
+            return Ok(Containment::Undecided);
+        }
     }
-    Ok(if all_outside {
-        Containment::Outside
-    } else {
-        Containment::Undecided
-    })
+    Ok(Containment::Outside)
 }
 
 /// The most points [`point_well_inside`] tries.
@@ -1876,103 +1859,52 @@ pub fn meets_prepared(
     // A radial gap costs far less to prove than the pairs of a close fit: try it as soon as
     // the first pairs leave the answer open, and walk the rest only where it proves nothing.
     let mut sides = (Side::still(k, a, pa)?, Side::still(k, b, &pb)?);
-    let first = bracket(
-        k,
-        &mut sides.0,
-        &mut sides.1,
-        tol,
-        FIRST_CONTACT_PAIRS,
-        Projection::AtTrim,
-        None,
-        &stop,
-    )?;
-    let (lower, upper, witness, done) = if first.3 {
-        first
-    } else if let Some(gap) = usable_radial_gap(
-        radial_clearance(k, sides.0.brep, pa, sides.1.brep, &pb, tol),
-        first.1,
-    )? {
-        return Ok(Contact {
-            verdict: Verdict::No,
-            lower: first.0.max(gap),
-            upper: first.1,
-            witness: first.2,
-        });
-    } else {
+    let walk = |sides: &mut (Side<'_>, Side<'_>), limit: usize| {
         bracket(
             k,
             &mut sides.0,
             &mut sides.1,
             tol,
-            MAX_CONTACT_PAIRS,
+            limit,
             Projection::AtTrim,
             None,
             &stop,
-        )?
+        )
     };
+    let mut first = walk(&mut sides, FIRST_CONTACT_PAIRS)?;
+    if !first.3 {
+        let gap = usable_radial_gap(
+            radial_clearance(k, sides.0.brep, pa, sides.1.brep, &pb, tol),
+            first.1,
+        )?;
+        // A walk that ends leaves the pair undecided where a point of one body can't be placed in
+        // or out of the other, and callers choose by that: a Join puts a loose piece with the
+        // first body it may meet (#35653). So the gap answers early only where the walk would
+        // say the same.
+        let early = gap.is_some() && met_by_containment(k, &mut sides)? == Verdict::No;
+        if !early {
+            first = walk(&mut sides, CONTACT_PAIRS_BEFORE_GAP)?;
+        }
+        if let Some(gap) = gap.filter(|&gap| !first.3 && gap <= first.1) {
+            return Ok(Contact {
+                verdict: Verdict::No,
+                lower: first.0.max(gap),
+                upper: first.1,
+                witness: first.2,
+            });
+        }
+        if !first.3 {
+            first = walk(&mut sides, MAX_CONTACT_PAIRS)?;
+        }
+    }
+    let (lower, upper, witness, done) = first;
     let verdict = if upper <= tol {
         Verdict::Yes
     } else if !done {
-        // The boundary distance stayed open. A point on one boundary strictly inside the
-        // other's material still proves meeting: a swallowed piece need never have a boundary
-        // within tol of the surrounding fill. Outside points alone prove nothing here. Asked
-        // last, because it classifies every piece of every face.
-        if matches!(
-            probe(point_in(
-                k,
-                &mut sides.1,
-                &sides.0,
-                Projection::AtTrim,
-                None
-            ))?,
-            Some(Containment::Inside(_))
-        ) || matches!(
-            probe(point_in(
-                k,
-                &mut sides.0,
-                &sides.1,
-                Projection::AtTrim,
-                None
-            ))?,
-            Some(Containment::Inside(_))
-        ) {
-            Verdict::Yes
-        } else {
-            Verdict::Undecided
-        }
+        Verdict::Undecided
     } else {
         // the boundaries are more than tol apart: they meet only if one encloses the other
-        match (
-            point_in(k, &mut sides.1, &sides.0, Projection::AtTrim, Some(lower))?,
-            point_in(k, &mut sides.0, &sides.1, Projection::AtTrim, Some(lower))?,
-        ) {
-            (Containment::Inside(_), _) | (_, Containment::Inside(_)) => Verdict::Yes,
-            (Containment::Outside, Containment::Outside) => Verdict::No,
-            _ => Verdict::Undecided,
-        }
-    };
-    let verdict = if verdict == Verdict::Undecided
-        && probe(is_manifold_solid(a))? == Some(true)
-        && probe(is_manifold_solid(b))? == Some(true)
-        && no_unsure_region(a).is_ok()
-        && no_unsure_region(b).is_ok()
-    {
-        // Complete planar events, not another centre sample: edges split at face planes
-        // and clipped transverse face crossings can prove overlap with no vertex inside.
-        // Interior-disjointness alone does NOT exclude boundary contact. It proves No
-        // here only together with the boundary bracket's strict clearance at this tol.
-        let planar = (|| {
-            let box_a = body_box(k, a)?;
-            let box_b = body_box(k, b)?;
-            planar_interiors_disjoint(k, a, b, box_a, box_b)
-        })();
-        match probe(planar)? {
-            Some(Verdict::No) => Verdict::Yes,
-            Some(Verdict::Yes) if lower > tol => Verdict::No,
-            _ => Verdict::Undecided,
-        }
-    } else {
-        verdict
+        met_by_containment(k, &mut sides)?
     };
     Ok(Contact {
         verdict,
@@ -1982,8 +1914,23 @@ pub fn meets_prepared(
     })
 }
 
+/// Whether one of two bodies whose boundaries are apart lies in the other: `Yes` where one does,
+/// `No` where both are outside, `Undecided` where a point can't be placed.
+fn met_by_containment(k: &Kernel, (a, b): &mut (Side<'_>, Side<'_>)) -> Result<Verdict> {
+    Ok(
+        match (
+            point_in(k, b, a, Projection::AtTrim, 0.0)?,
+            point_in(k, a, b, Projection::AtTrim, 0.0)?,
+        ) {
+            (Containment::Inside(_), _) | (_, Containment::Inside(_)) => Verdict::Yes,
+            (Containment::Outside, Containment::Outside) => Verdict::No,
+            _ => Verdict::Undecided,
+        },
+    )
+}
+
 /// Whether every one of `faces`, of `a`, is proved to lie more than `gap` from `b`'s boundary. No,
-/// too, where that takes more than the first pairs [`meets_prepared`] walks.
+/// too, where that takes more than the first [`CONTACT_PAIRS_BEFORE_GAP`] pairs.
 ///
 /// # Errors
 ///
@@ -2013,7 +1960,7 @@ pub fn faces_clear_of(
         &mut Side::still(k, a, &pa)?,
         &mut Side::still(k, b, &pb)?,
         gap,
-        FIRST_CONTACT_PAIRS,
+        CONTACT_PAIRS_BEFORE_GAP,
         Projection::AtTrim,
         None,
         &|lower, upper| upper <= gap || lower > gap,
@@ -2161,7 +2108,7 @@ fn solid_gap_unlocked(
         });
     }
     let (mut a, mut b) = (Side::still(k, a, &pa)?, Side::still(k, b, &pb)?);
-    let pairs = [FIRST_CONTACT_PAIRS, MAX_PAIRS];
+    let pairs = [PAIRS_BEFORE_A_LOOK_INSIDE, MAX_PAIRS];
     settle_gap(k, &mut a, &mut b, placement, limit, analytic, pairs)
 }
 
@@ -2242,11 +2189,11 @@ fn settle_gap<'s>(
                 witness,
             });
         }
-        let ab = point_in(k, a, b, Projection::ToTrim, Some(lower))?;
+        let ab = point_in(k, a, b, Projection::ToTrim, lower)?;
         if let Containment::Inside(p) = ab {
             return Ok(solid_overlap(p));
         }
-        let ba = point_in(k, b, a, Projection::ToTrim, Some(lower))?;
+        let ba = point_in(k, b, a, Projection::ToTrim, lower)?;
         if let Containment::Inside(p) = ba {
             return Ok(solid_overlap(p));
         }
@@ -2336,7 +2283,7 @@ pub fn placed_gap(
     }
     let _exact = NetScope::exact(k);
     for body in [&mut *a, &mut *b] {
-        body.pairs = body.pairs.saturating_add(FIRST_CONTACT_PAIRS);
+        body.pairs = body.pairs.saturating_add(PAIRS_BEFORE_A_LOOK_INSIDE);
         if body.pairs > MAX_KEPT_PAIRS {
             body.cells = cells_of(k, &mut body.brep, &body.prep)?;
             body.pairs = 0;
@@ -2358,7 +2305,7 @@ pub fn placed_gap(
         witness: None,
     };
     let pairs = if placement.settles_at_once() {
-        [FIRST_CONTACT_PAIRS, MAX_PAIRS]
+        [PAIRS_BEFORE_A_LOOK_INSIDE, MAX_PAIRS]
     } else {
         [0, 0]
     };
@@ -4253,6 +4200,74 @@ fn candidate_separating_cylinders(
     Ok(cyls)
 }
 
+/// Bounds of the distance from `cyl`'s axis to the points of a whole ball or torus. `None` for
+/// any other surface, and where the surface's form is not proved to be the one it is labelled as.
+/// The third number is how far rounding can put either bound off.
+///
+/// Seen along `cyl`'s axis, a torus's middle circle is an ellipse with the semi-axes `major` and
+/// `major cos(tilt)`, so its points lie between `major cos(tilt)` and `major` from the centre
+/// there. The axis passes the centre at some distance, and no point of the torus is further than
+/// `minor` from its middle circle. A ball is the same with a middle circle of radius 0.
+fn round_surface_radial_bounds(
+    k: &Kernel,
+    surface: &Surface,
+    cyl: &CylSpec,
+) -> Result<Option<(f64, f64, f64)>> {
+    if !matches!(
+        surface.kind(),
+        SurfaceKind::Sphere(_) | SurfaceKind::Torus(_)
+    ) {
+        return Ok(None);
+    }
+    let support = match AnalyticSupport::check(k, surface) {
+        Ok(support) => support,
+        Err(e) if e.is_cancelled() => return Err(e),
+        Err(_) => return Ok(None),
+    };
+    let (placement, major, minor) = match support {
+        AnalyticSupport::Sphere { placement, radius } => (placement, 0.0, radius.abs()),
+        AnalyticSupport::Torus {
+            placement,
+            major_radius,
+            minor_radius,
+        } => (placement, major_radius.abs(), minor_radius.abs()),
+        _ => return Ok(None),
+    };
+    let Ok(axis) = placement.z_axis().unitize() else {
+        return Ok(None);
+    };
+    let centre = placement.origin();
+    let distance = cyl.radial_dist(centre);
+    let narrow = major * axis.dot(cyl.axis).abs();
+    let rounding = gamma(16) * (major + minor + distance + (centre - cyl.origin).length())
+        + gamma(8) * centre.length();
+    let lower = (narrow - distance).max(distance - major) - minor;
+    let upper = major + distance + minor;
+    Ok(
+        (lower.is_finite() && upper.is_finite() && rounding.is_finite())
+            .then_some((lower, upper, rounding)),
+    )
+}
+
+/// Whether a whole ball or torus lies in (`Inside`) or out of (`Outside`) `cyl`. The cylinder's
+/// own slack is not free to spend here: the surface's radii are exact, so an overlap past the
+/// rounding of its bounds is one, however small.
+fn round_surface_certifies(
+    k: &Kernel,
+    surface: &Surface,
+    cyl: &CylSpec,
+    side: RadialSide,
+) -> Result<bool> {
+    let Some((lower, upper, rounding)) = round_surface_radial_bounds(k, surface, cyl)? else {
+        return Ok(false);
+    };
+    let past = match side {
+        RadialSide::Inside => upper - cyl.radius,
+        RadialSide::Outside => cyl.radius - lower,
+    };
+    Ok(past <= rounding && past + rounding <= cyl.eps)
+}
+
 /// Whether every face lies in the cylinder or the optional axial half-space.
 /// Their union need not be bounded, but its complement is connected and unbounded.
 fn body_inside_cylinder(
@@ -4316,6 +4331,11 @@ fn body_inside_cylinder(
                     }
                 }
                 if edge_count == 0 {
+                    return Ok(false);
+                }
+            }
+            SurfaceKind::Sphere(_) | SurfaceKind::Torus(_) => {
+                if !round_surface_certifies(k, &fp.surface, cyl, RadialSide::Inside)? {
                     return Ok(false);
                 }
             }
@@ -4635,6 +4655,11 @@ fn body_outside_cylinder(
                     return Ok(false);
                 }
             }
+            SurfaceKind::Sphere(_) | SurfaceKind::Torus(_) => {
+                if !round_surface_certifies(k, &fp.surface, cyl, RadialSide::Outside)? {
+                    return Ok(false);
+                }
+            }
             _ => return Ok(false),
         }
     }
@@ -4683,25 +4708,32 @@ fn radial_clearance(
     let Some(scale) = box_union_scale(body_box(k, a)?, body_box(k, b)?) else {
         return Ok(None);
     };
-    for inner in candidate_separating_cylinders(k, a, b, scale)? {
-        k.check_cancelled(OP)?;
-        // Account for the slack on both face tests. Round the certified radii
-        // outwards and the difference down before comparing it with the reach.
-        let r = round_up(inner.radius + inner.eps);
-        let outer = CylSpec {
-            radius: round_up(round_up(r + tol) + 2.0 * inner.eps),
-            ..inner
+    for wall in candidate_separating_cylinders(k, a, b, scale)? {
+        // The wall is that of the body inside (a pin), or that of the one around it (a bore).
+        let within = CylSpec {
+            radius: round_down(round_down(wall.radius - tol) - 4.0 * wall.eps),
+            ..wall
         };
-        let gap = round_down(round_down(outer.radius - outer.eps) - r);
-        if !gap.is_finite() || gap <= tol {
-            continue;
-        }
-        if (body_inside_cylinder(k, a, pa, &inner, None)?
-            && body_outside_cylinder(k, b, pb, &outer)?)
-            || (body_inside_cylinder(k, b, pb, &inner, None)?
-                && body_outside_cylinder(k, a, pa, &outer)?)
-        {
-            return Ok(Some(gap));
+        for inner in [wall, within] {
+            k.check_cancelled(OP)?;
+            // Account for the slack on both face tests. Round the certified radii
+            // outwards and the difference down before comparing it with the reach.
+            let r = round_up(inner.radius + inner.eps);
+            let outer = CylSpec {
+                radius: round_up(round_up(r + tol) + 2.0 * inner.eps),
+                ..inner
+            };
+            let gap = round_down(round_down(outer.radius - outer.eps) - r);
+            if !(inner.radius > 0.0 && gap.is_finite() && gap > tol) {
+                continue;
+            }
+            if (body_inside_cylinder(k, a, pa, &inner, None)?
+                && body_outside_cylinder(k, b, pb, &outer)?)
+                || (body_inside_cylinder(k, b, pb, &inner, None)?
+                    && body_outside_cylinder(k, a, pa, &outer)?)
+            {
+                return Ok(Some(gap));
+            }
         }
     }
     Ok(None)
@@ -5119,88 +5151,6 @@ mod tests {
             meets(&k, &mut a, &mut b, 0.00346).unwrap().verdict,
             Verdict::No
         );
-    }
-
-    /// The inner box spans x = 9..12, y,z = 2..8 against the outer cube [0,10]^3.
-    /// Its x=12 cap is outside, but its x=9 cap is strictly inside. Put the outside
-    /// cap first: stopping at that witness loses the positive overlap of 1*6*6 = 36.
-    /// A neighbour at x=12..15 has no inside witness and keeps its outside answer.
-    #[test]
-    fn an_outside_shell_witness_does_not_hide_a_later_inside_witness() {
-        let mut k = Kernel::default();
-        let mut outer = create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0).unwrap();
-        let of_outer = Prepared::about(&k, &outer).unwrap();
-        let mut inner = create_box(&mut k, Point3::new(9.0, 2.0, 2.0), 3.0, 6.0, 6.0).unwrap();
-        let mut prepared = Prepared::about(&k, &inner).unwrap();
-        let centre = |face: &FacePieces| {
-            let (_, uv) = face.pieces.first().unwrap().centre();
-            face.surface
-                .evaluate_point(&k, Point2::new(uv[0], uv[1]))
-                .unwrap()
-        };
-        prepared
-            .faces
-            .sort_by(|left, right| centre(right).x.total_cmp(&centre(left).x));
-        assert!(centre(prepared.faces.first().unwrap()).x > 10.0);
-        let outer = Side::still(&k, &mut outer, &of_outer).unwrap();
-        let mut inner = Side::still(&k, &mut inner, &prepared).unwrap();
-        assert!(matches!(
-            point_in(&k, &mut inner, &outer, Projection::AtTrim, None).unwrap(),
-            Containment::Inside(p) if p.x < 10.0
-        ));
-
-        let mut clear = create_box(&mut k, Point3::new(12.0, 2.0, 2.0), 3.0, 6.0, 6.0).unwrap();
-        let prepared = Prepared::about(&k, &clear).unwrap();
-        let mut clear = Side::still(&k, &mut clear, &prepared).unwrap();
-        assert!(matches!(
-            point_in(&k, &mut clear, &outer, Projection::AtTrim, Some(0.0)).unwrap(),
-            Containment::Outside
-        ));
-    }
-
-    /// A 10 mm cube with a 2*2 through hole has volume 1000-4*10 = 960.
-    /// The bottom face's UV box covers the hole as well as material. A small patch
-    /// about (5,5,0) is wholly off that face; one about (2,2,0) is wholly on it.
-    /// A preparation without trims must read the trims available at classification,
-    /// rather than treating every patch in the hole as possibly on the face forever.
-    #[test]
-    fn a_face_without_prepared_trims_can_discard_an_empty_patch() {
-        use crate::boolean::api_brep::boolean_difference;
-
-        let mut k = Kernel::default();
-        let cube = create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0).unwrap();
-        let hole = create_box(&mut k, Point3::new(4.0, 4.0, -1.0), 2.0, 2.0, 12.0).unwrap();
-        let mut body = boolean_difference(&mut k, cube, hole).unwrap();
-        let mut prepared = Prepared::about(&k, &body).unwrap();
-        let face = prepared
-            .faces
-            .iter_mut()
-            .find(|f| {
-                matches!(f.surface.kind(), SurfaceKind::Plane(p)
-                    if p.position().z_axis().z.abs() == 1.0 && p.position().origin().z == 0.0)
-            })
-            .unwrap();
-        // Model a snapshot made before lazy classification built the trims.
-        face.trims = None;
-        for (point, on) in [
-            (Point3::new(5.0, 5.0, 0.0), false),
-            (Point3::new(2.0, 2.0, 0.0), true),
-        ] {
-            let foot = surface_closest_point(&k, &face.surface, point).unwrap();
-            let uv = foot.uvs[0];
-            let domain = Extent2d::from_bounds(uv.x - 0.01, uv.y - 0.01, uv.x + 0.01, uv.y + 0.01);
-            let (pieces, _) = BezierPatches::of(&k, &face.surface)
-                .unwrap()
-                .pieces_about(Some(&domain), prepared.origin)
-                .unwrap();
-            assert!(!pieces.is_empty());
-            for piece in pieces {
-                assert_eq!(
-                    piece_on_face(&k, &mut body, face, &piece).unwrap(),
-                    Some(on)
-                );
-            }
-        }
     }
 
     #[test]

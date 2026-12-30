@@ -10,7 +10,7 @@ use std::sync::{Arc, OnceLock};
 
 use cad_geom::affine::Matrix;
 
-use super::{chord_normal, gap_along, trims_made, FacePieces, Prepared, TrimPart, OP};
+use super::{chord_normal, gap_along, FacePieces, Prepared, TrimPart, OP};
 use crate::error::query::QueryFailure;
 use crate::geom::certified::gamma;
 use crate::geom::vector2d::Point2;
@@ -698,26 +698,21 @@ pub(super) fn cell_of(
     piece: Piece,
     within: Option<&FaceCell>,
 ) -> Result<Option<FaceCell>> {
-    let [u0, u1, v0, v1] = piece.uv;
-    let centre = Point2::new(0.5 * (u0 + u1), 0.5 * (v0 + v1));
-    let known = within
-        .and_then(|c| c.crossing.as_ref())
-        .or(fp.trims.as_ref());
-    let made = if known.is_none() {
-        // (a face whose trims were missing has them once a point of it is classified)
-        off_face(k, b, fp, centre)?;
-        trims_made(k, b, fp)?
-    } else {
-        None
-    };
-    let crossing = match known.or(made.as_ref()) {
-        Some(parts) => Some(trims_across(k, parts, piece.uv)?),
+    let crossing = match &fp.trims {
+        Some(parts) => {
+            let known = within.and_then(|c| c.crossing.as_ref()).unwrap_or(parts);
+            Some(trims_across(k, known, piece.uv)?)
+        }
         None => None,
     };
     // (a quarter of a piece that no trim crosses is on the face as that piece is)
     let settled = within.is_some_and(|c| c.crossing.as_ref().is_some_and(Vec::is_empty));
-    if !settled && crossing.as_ref().is_some_and(Vec::is_empty) && off_face(k, b, fp, centre)? {
-        return Ok(None);
+    if !settled && crossing.as_ref().is_some_and(Vec::is_empty) {
+        let [u0, u1, v0, v1] = piece.uv;
+        let centre = Point2::new(0.5 * (u0 + u1), 0.5 * (v0 + v1));
+        if off_face(k, b, fp, centre)? {
+            return Ok(None);
+        }
     }
     let hull = match &crossing {
         Some(parts) if !parts.is_empty() => trimmed_hull(k, b, fp, &piece, parts)?,

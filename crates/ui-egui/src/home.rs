@@ -739,6 +739,7 @@ fn checked_thumbnail(bytes: Vec<u8>) -> Result<PreviewImage, String> {
 
 /// Imported STEP/mesh files open as unsaved designs, with no session path. Cache their
 /// pictures under the source file identity too, so Home need not reimport them on each launch.
+#[cfg(any(test, target_arch = "wasm32"))]
 pub(crate) fn remember_file(s: &Session, key: &str) -> Option<PreviewImage> {
     #[cfg(not(target_arch = "wasm32"))]
     let identity = cache_path(key);
@@ -774,14 +775,19 @@ fn draw_at(
     let _ = key;
     let Some(drawn) = render(s)? else { return Ok(None) };
     #[cfg(not(target_arch = "wasm32"))]
+    store_picture(key, identity, &drawn);
+    Ok(Some(preview_image(&drawn)))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn store_picture(key: &str, identity: Option<std::path::PathBuf>, drawn: &solidcraft_engine::thumbnail::Picture) {
     if let Some(path) = identity.filter(|p| cache_path(key).as_ref() == Some(p))
-        && let Some(bytes) = solidcraft_engine::thumbnail::encode(&drawn)
+        && let Some(bytes) = solidcraft_engine::thumbnail::encode(drawn)
         && let Some(dir) = path.parent()
         && std::fs::create_dir_all(dir).is_ok()
     {
         let _ = solidcraft_engine::io::write_atomic(&path, &bytes, false);
     }
-    Ok(Some(preview_image(&drawn)))
 }
 
 /// Tells the threads drawing Home pictures to stop, without waiting for them, and has the mark of a recent design cut
@@ -881,18 +887,38 @@ pub(crate) fn install(h: &mut HomeState, ctx: &egui::Context, key: &str, img: Op
     }
 }
 
+/// A thumbnail only needs the final visible state. Read it view-only, without
+/// replaying the timeline or starting a background rebuild for a saved design.
+#[cfg(not(target_arch = "wasm32"))]
+fn picture_session(key: &str) -> Option<Session> {
+    if solidcraft_engine::io::is_design_container_path(std::path::Path::new(key))
+        && !past_the_size_limit(key)
+        && let Ok(file) = solidcraft_engine::io::read_design_file_once(key, None::<fn(_)>, false)
+        && let Some(saved) = file.model.as_ref().or(file.stale.as_ref())
+        && let Some(view) = Session::provisional_showing(file.doc, saved)
+    {
+        return Some(view);
+    }
+    // Imports and designs with no usable saved state still need an ordinary open.
+    let mut s = Session::default();
+    s.set_answers_import_checks(false);
+    s.execute("doc.open", &serde_json::json!({ "path": key })).ok()?;
+    Some(s)
+}
+
 /// A file's picture for the parts library (on a worker thread): the one it already has, or,
 /// for a file without one, drawn by opening it.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn part_picture(key: &str) -> Option<PreviewImage> {
+    let identity = cache_path(key);
     if let Some(img) = picture(key) {
         return Some(img);
     }
-    let mut s = Session::default();
-    // A picture shows the parts as read: it does not wait for the check of them.
-    s.set_answers_import_checks(false);
-    s.execute("doc.open", &serde_json::json!({ "path": key })).ok()?;
-    remember_file(&s, key)
+    let s = picture_session(key)?;
+    solidcraft_engine::capture::wait_for_renderer(std::time::Duration::from_secs(60));
+    let drawn = solidcraft_engine::thumbnail::library_picture(&s, placed_bodies(&s), crate::file_load::preview_work_fits)?;
+    store_picture(key, identity, &drawn);
+    Some(preview_image(&drawn))
 }
 
 /// Upload a picture into a texture map (the parts library's).
@@ -1996,6 +2022,13 @@ mod tests {
         s.execute("solid.pattern.rectangular", &pattern).unwrap();
         assert!(placed_bodies(&s) > PICTURE_MAX_BODIES);
         assert!(thumbnail(&s).is_none());
+        // The parts library can still draw a bounded sample of this same pattern.
+        let picture = solidcraft_engine::thumbnail::library_picture(&s, placed_bodies(&s), |scene, _| {
+            assert!((2..=96).contains(&scene.meshes.len()));
+            true
+        })
+        .unwrap();
+        assert!(picture.rgba.as_chunks::<4>().0.iter().any(|p| p[3] != 0));
     }
 
     use super::*;
@@ -2264,6 +2297,7 @@ mod tests {
         let (_, cached_image, session) = make(&key);
         assert!(session.is_none());
         assert_eq!(cached_image.unwrap(), image);
+        assert_eq!(part_picture(&key).unwrap(), image);
         std::fs::write(&path, b"changed file identity").unwrap();
         assert!(cached(&key).is_none());
         std::fs::remove_file(path).unwrap();
