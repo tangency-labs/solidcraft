@@ -2241,8 +2241,10 @@ fn rivalries(pairs: &mut [Pair], tol: f64) -> Result<Vec<(usize, Vec<usize>)>> {
         }
     }
     for ((across, _), round_it) in hollows {
-        // Going in from one point of the face, the first hollow lies behind one wall only, and
-        // where that is filled over it is not counted: the areas add up.
+        // Going in from one point of the face, the first hollow lies behind one wall, and where that
+        // is filled over it is not counted, so the areas are added up. A place counts twice only
+        // where a wall has another's hollow in it that its `blocked` test missed; those two walls
+        // compete with each other.
         let hidden: f64 = round_it.iter().map(|(_, area, _)| area).sum();
         if pairs.get(across).is_some_and(|p| hidden >= p.overlap_area * HOLLOW_SHARE * (1.0 - 1e-6)) {
             for (wall, _, said) in round_it {
@@ -6218,8 +6220,8 @@ mod tests {
         assert_eq!(settled(&analyze(&tube, &opts(limit)).unwrap()), [vec![3.0; 4], vec![]]);
     }
 
-    /// Two hollows side by side, 47 x 36 each behind 2 mm walls: either one's wall is less than half
-    /// of the pair 40 apart, both together are more.
+    /// Two hollows side by side, 47 x 36 each behind 2 mm walls: either one's wall is less than two
+    /// thirds of the pair 40 apart, both together are more.
     #[test]
     fn the_walls_of_two_hollows_side_by_side_do_not_compete_with_the_pair_across_both() {
         let bar = cuboid([0.0, 0.0, 0.0], [200.0, 100.0, 40.0]);
@@ -6267,15 +6269,15 @@ mod tests {
         }
     }
 
-    /// A closed channel round a solid core in a 100 x 100 x 10 plate, 80 x 80 outside and 60 x 60
-    /// inside: the skins over it are filled over the core, and hide a hollow over 2800 of the plate's
-    /// 10000 mm² only.
+    /// A closed channel round a solid core in a 100 x 100 x 10 plate, 86 x 86 outside and 60 x 60
+    /// inside: the skins over it reach over 7396 of the plate's 10000 mm² with the core, but hide a
+    /// hollow over 3796 only.
     #[test]
     fn the_skins_over_a_channel_round_a_solid_core_still_compete_with_the_plate() {
-        let ring = less(&cuboid([10.0, 10.0, 2.0], [90.0, 90.0, 8.0]), &cuboid([20.0, 20.0, 1.0], [80.0, 80.0, 9.0]));
+        let ring = less(&cuboid([7.0, 7.0, 2.0], [93.0, 93.0, 8.0]), &cuboid([20.0, 20.0, 1.0], [80.0, 80.0, 9.0]));
         let a = analyze(&less(&cuboid([0.0, 0.0, 0.0], [100.0, 100.0, 10.0]), &ring), &opts(12.0)).unwrap();
-        // The plate, and its four sides 10 from the channel's.
-        assert_eq!(settled(&a), [vec![], [vec![2.0; 2], vec![10.0; 5]].concat()], "{:?}", a.pairs);
+        // The skins, the plate's four sides 7 from the channel's, and the plate.
+        assert_eq!(settled(&a), [vec![], [vec![2.0; 2], vec![7.0; 4], vec![10.0]].concat()], "{:?}", a.pairs);
     }
 
     /// A 50 x 50 pocket in a 60 x 60 x 10 plate, its floor 2 mm thick: open on one side, so the
