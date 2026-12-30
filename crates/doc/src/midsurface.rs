@@ -7460,6 +7460,16 @@ pub fn facing_as_saved(solid: &Body, sides: &[SheetSide], mut built: Built, made
     if unread > 0 {
         built.notes.push(format!("the side saved for {unread} of its {} sheets could not be read: check which way they face", sides.len()));
     }
+    // A pair a damaged file lists twice has one sheet, which the first of the two sides decides.
+    let mut said_of: HashMap<[usize; 2], SheetSide> = HashMap::new();
+    for (&[a, b], side) in made.asked.iter().zip(sides).filter(|(_, side)| side.is_said()) {
+        let (pair, side) = if a <= b { ([a, b], *side) } else { ([b, a], side.other()) };
+        if *said_of.entry(pair).or_insert(side) != side {
+            built
+                .notes
+                .push(format!("the pair of faces {pair:?} is there twice, with sides that contradict each other: check which way its sheet faces"));
+        }
+    }
     let mut shown: Vec<Option<SheetSide>> = vec![None; sides.len()];
     // The pairs of closed bodies.
     let mut outward: HashSet<usize> = HashSet::new();
