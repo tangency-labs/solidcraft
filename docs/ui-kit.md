@@ -712,6 +712,8 @@ with `TableRow::span`; give it the row's selection and act on a click on either.
 the report is `Control::Results`: a row with a `pick` can be selected, `note` is its extra line, and
 a `folded` group starts closed. Interference pairs, contact collision depths and unconstrained sketch entities
 use this path, with flexible columns and the table's horizontal overflow in narrow windows.
+In a form that scrolls, as Measure's, `report_list_in_form` keeps the table as high as its rows up
+to the height given: the form scrolls to it, however much stands above.
 `report_header(ui, table, key, title, actions)` is a summary/action row on that same grid.
 Measurement item descriptions wrap above the table so complete coordinate triples stay visible.
 Single-unit results use named value rows, preserving distance selection and copy;

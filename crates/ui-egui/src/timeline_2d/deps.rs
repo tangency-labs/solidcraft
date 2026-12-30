@@ -649,6 +649,12 @@ fn collect_plane_prereqs(plane: &PlaneRef, prereqs: &mut BTreeSet<u64>, name_to_
         PlaneRef::Offset { base, .. } | PlaneRef::Flipped { base, .. } => {
             collect_plane_prereqs(base, prereqs, name_to_id, body_producers);
         }
+        PlaneRef::Attached { base, attachment } => {
+            collect_plane_prereqs(base, prereqs, name_to_id, body_producers);
+            for point in attachment.refs() {
+                collect_geo_prereqs(point, prereqs, name_to_id, body_producers);
+            }
+        }
         PlaneRef::ThroughPoint { base, point } => {
             collect_plane_prereqs(base, prereqs, name_to_id, body_producers);
             collect_geo_prereqs(point, prereqs, name_to_id, body_producers);
@@ -855,6 +861,24 @@ mod tests {
         assert!(graph.is_prerequisite(c, a) && graph.is_prerequisite(c, b), "the edge names both features");
         let corridor = graph.corridor_for(b).unwrap();
         assert_eq!((corridor.min_slot, corridor.max_slot), (1, 1));
+    }
+
+    #[test]
+    fn an_attachment_snapped_to_a_curve_requires_its_sketch() {
+        use solidcraft_engine::doc::construct::{PlaneAttachment, SnapAt};
+        let origin = GeoRef::Snap {
+            of: Box::new(GeoRef::SketchCurve { sketch: 12, curve: "c1".into() }),
+            kind: SnapAt::Centre,
+            at: cad_values::Vec3::ZERO,
+            end: None,
+        };
+        let plane = PlaneRef::Attached {
+            base: Box::new(PlaneRef::Origin { name: "XY".into() }),
+            attachment: Box::new(PlaneAttachment { origin: Some(origin), direction: None, align_y: false, offset: None, rotation: None }),
+        };
+        let mut prereqs = BTreeSet::new();
+        collect_plane_prereqs(&plane, &mut prereqs, &HashMap::new(), &HashMap::new());
+        assert_eq!(prereqs, BTreeSet::from([12]));
     }
 
     #[test]
