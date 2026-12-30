@@ -4299,6 +4299,50 @@ fn an_older_midsurface_keeps_the_side_saved_through_edits_before_its_rebuild_end
     crate::wait_for_kept_designs();
 }
 
+/// A file thinned to its last state shows a Midsurface's sheets only as the design ends. The first of two plates'
+/// sheets is saved facing the other way: it opens so. Moved since to where the second was made, it is not
+/// compared, and the second keeps its side. Plates 2 thick at z = 0 and z = 20, joined by a post.
+#[test]
+fn a_sheet_moved_since_gives_no_other_sheet_its_side() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Session::default();
+    s.execute("solid.box", &json!({"length": 40, "width": 30, "height": 2, "corner": [0, 0, 0], "body_name": "Part"})).unwrap();
+    for (size, corner) in [([10, 10, 20], [0, 0, 1]), ([40, 30, 2], [0, 0, 20])] {
+        let p = json!({"length": size[0], "width": size[1], "height": size[2], "corner": corner, "operation": "join", "targets": ["Part"]});
+        s.execute("solid.box", &p).unwrap();
+    }
+    let pairs = json!([[[30, 20, 0], [30, 20, 2]], [[30, 20, 20], [30, 20, 22]]]);
+    let p = json!({"body": "Part", "max_thickness": "5 mm", "pairs": pairs, "stitch": false, "body_name": "Mid", "name": "Halfway"});
+    s.execute("surface.midsurface", &p).unwrap();
+    let mut sheets: Vec<String> = s.model.state().bodies.iter().filter(|b| b.name.starts_with("Mid")).map(|b| b.name.clone()).collect();
+    sheets.sort_by(|a, b| level(&s, a).total_cmp(&level(&s, b)));
+    let faces_up = |s: &Session, name: &str| {
+        let state = s.model.state();
+        let sheet = &state.body(name).unwrap().body;
+        sheet.face_normal_at(0, sheet.point_inside_face(0).unwrap()).unwrap().unwrap().z > 0.0
+    };
+    let made = [faces_up(&s, &sheets[0]), faces_up(&s, &sheets[1])];
+    for moved in [false, true] {
+        if moved {
+            s.execute("solid.move", &json!({"bodies": [sheets[0]], "translate": [0, 0, 20]})).unwrap();
+        }
+        let mut saved = s.model.saved(&s.doc).unwrap();
+        let first = s.model.state().body(&sheets[0]).unwrap().body.clone();
+        for body in saved.bodies.iter_mut().filter(|b| b.same(&first)) {
+            *body = solidcraft_kernel::reverse_faces(body, &[Vec3::new(30.0, 20.0, level(&s, &sheets[0]))]).unwrap();
+        }
+        let pieces: Vec<_> = (0..saved.bodies.len()).map(|i| vec![(i, 1)]).collect();
+        let (thinned, _, _) = saved.thinned(&pieces, 0).unwrap();
+        assert_eq!(thinned.records["states"].as_array().unwrap().len(), 1, "the final state only");
+        let path = with_stale_model(dir.path(), &format!("moved-{moved}.sc"), &without_sides(&s), &thinned);
+        let mut opened = Session::default();
+        opened.execute("doc.open", &json!({"path": path})).unwrap();
+        let now = [faces_up(&opened, &sheets[0]), faces_up(&opened, &sheets[1])];
+        assert_eq!(now, if moved { made } else { [!made[0], made[1]] }, "moved {moved}");
+    }
+    crate::wait_for_kept_designs();
+}
+
 /// What the check costs an open: a design whose midsurface came out as it was saved is built once, with
 /// no feature built again, and stays without saved sides. One without a Midsurface isn't asked.
 #[test]

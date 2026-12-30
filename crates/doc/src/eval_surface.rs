@@ -354,7 +354,8 @@ pub fn midsurface_kept_sides(doc: &Document, before: &ModelState, was: &Feature,
 
 /// The bodies the Midsurface `feature` made in `now` whose sheets face another way than `was` shows them, a
 /// state another build saved, each with a point inside every sheet turned over. `now` is the same state of
-/// `model`, this build's. A body is compared where `same` says it has the shape it was saved with.
+/// `model`, this build's. A body is compared where `same` says it has the shape it was saved with, and no later
+/// step changed it: one moved since may lie where another sheet was made.
 ///
 /// # Errors
 /// Stopped work.
@@ -365,10 +366,9 @@ pub fn midsurface_turned_over<'a>(
     same: impl Fn(&ModelBody, &ModelBody) -> bool,
 ) -> Result<Vec<(&'a ModelBody, Vec<Vec3>)>> {
     let mut over = Vec::new();
-    if model.result(feature).is_none_or(|r| r.error.is_some() || r.skipped) {
-        return Ok(over);
-    }
-    for body in now.bodies.iter().filter(|b| b.feature == feature && b.body.is_surface()) {
+    let Some(result) = model.result(feature).filter(|r| r.error.is_none() && !r.skipped) else { return Ok(over) };
+    let as_made = |b: &ModelBody| result.state.body(&b.name).is_some_and(|made| made.body.same(&b.body));
+    for body in now.bodies.iter().filter(|b| b.feature == feature && b.body.is_surface() && as_made(b)) {
         let Some(saved) = was.body(&body.name).filter(|b| b.feature == feature) else { continue };
         let points = crate::midsurface::turned_over(&saved.body, &body.body)?;
         if !points.is_empty() && same(saved, body) {
