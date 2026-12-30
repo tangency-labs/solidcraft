@@ -1959,7 +1959,7 @@ pub(crate) fn folds_from_prefs(v: &Value) -> (BTreeSet<String>, BTreeSet<String>
 #[derive(Default)]
 pub(crate) struct Actions {
     pub(crate) session: Option<u64>,
-    menu: Option<(Pos2, Target)>,
+    pub(crate) menu: Option<(Pos2, Target)>,
     pub(crate) hover_bodies: Vec<String>,
     pub(crate) hovered: bool,
     /// The plane whose row is under the pointer, lit in the view (#6975).

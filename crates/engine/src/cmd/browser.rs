@@ -26,8 +26,8 @@ use crate::schema::browser::{
     Isolated, MAX_FOLD_KEY_BYTES, MAX_FOLD_KEYS, OccurrenceEnableParams, OccurrenceEnableResult, OpacityState, PlaneFrame, PlaneSizeParams,
     PlaneSized, RedefineAttachment, RedefineSketchParams, RedefineSketchResult, RenamedBody, RepairDone, RepairFace, RepairHole, RepairParams,
     RepairResult, RepairSewn, ShowHiddenAtParams, ShownHiddenBody, ViewApplied, ViewApplyParams, ViewDeleteParams, ViewDeleted, ViewFrameParams,
-    ViewFrameResult, ViewHome, ViewListParams, ViewListResult, ViewPmiAddParams, ViewPmiChanged, ViewPmiKept, ViewPmiRemoveParams, ViewPmiShown, ViewRenameParams, ViewRenamed, ViewResetHomeParams, ViewSaveParams,
-    ViewSaved, ViewSetHomeParams, VisibilityState,
+    ViewFrameResult, ViewHome, ViewListParams, ViewListResult, ViewPmiAddParams, ViewPmiChanged, ViewPmiKept, ViewPmiRemoveParams, ViewPmiShown,
+    ViewRenameParams, ViewRenamed, ViewResetHomeParams, ViewSaveParams, ViewSaved, ViewSetHomeParams, VisibilityState,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session};

@@ -6,7 +6,8 @@ use super::{
     BrowserMoveParams, BrowserMoved, BrowserOrderParams, BrowserOrdered, BrowserRenameGroupParams, BrowserUngroupParams, BrowserUngrouped,
     BrowserVisibilityParams, BrowserVisibilityResult, DocumentUnitsParams, DocumentUnitsResult, FindParams, FindResult, RedefineSketchParams,
     RedefineSketchResult, RepairParams, RepairResult, ViewApplied, ViewApplyParams, ViewDeleteParams, ViewDeleted, ViewFrameParams, ViewFrameResult,
-    ViewHome, ViewListParams, ViewListResult, ViewPmiAddParams, ViewPmiChanged, ViewRenameParams, ViewRenamed, ViewSaveParams, ViewSaved, VisibilityState,
+    ViewHome, ViewListParams, ViewListResult, ViewPmiAddParams, ViewPmiChanged, ViewRenameParams, ViewRenamed, ViewSaveParams, ViewSaved,
+    VisibilityState,
 };
 use crate::Session;
 use crate::browser_find::MAX_PATTERN_CHARS;
@@ -868,7 +869,9 @@ fn the_pmi_of_a_view_matches_the_schemas() {
     }
     matches(output_schema_for::<ViewListResult>(), &run("view.list", json!({})));
     let input = input_schema_for::<ViewPmiAddParams>();
-    for (command, items) in [("view.pmi.remove", json!([a])), ("view.pmi.add", json!([{"plane": plane}])), ("view.pmi.remove", json!([{"kind": "datum"}]))] {
+    for (command, items) in
+        [("view.pmi.remove", json!([a])), ("view.pmi.add", json!([{"plane": plane}])), ("view.pmi.remove", json!([{"kind": "datum"}]))]
+    {
         let params = json!({"views": ["Datums"], "items": items});
         assert!(conforms(input.as_value(), input.as_value(), &params), "{params}");
         matches(output_schema_for::<ViewPmiChanged>(), &run(command, params));
