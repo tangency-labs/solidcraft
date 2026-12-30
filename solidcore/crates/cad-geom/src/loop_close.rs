@@ -413,12 +413,12 @@ pub fn parted_by_runs(
     let mut parted = false;
     for seg in &chain.segs {
         let Seg2::Line { a, b } = *seg else {
-            part.push(seg.clone());
+            part.push(*seg);
             continue;
         };
         let length = a.dist(b);
         if length <= tol {
-            part.push(seg.clone());
+            part.push(*seg);
             continue;
         }
         let way = (b - a) * (1.0 / length);
@@ -431,7 +431,7 @@ pub fn parted_by_runs(
             .filter(|[from, to]| to - from > tol)
             .collect();
         if runs.is_empty() {
-            part.push(seg.clone());
+            part.push(*seg);
             continue;
         }
         parted = true;
