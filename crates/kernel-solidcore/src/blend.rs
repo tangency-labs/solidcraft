@@ -13,6 +13,7 @@ use std::collections::BTreeSet;
 use cad_geom::opposite_rounds;
 use solidcore_ops::PastTurn;
 use solidcore_ops::attempts;
+use solidcore_ops::blend::in_closed_rim_retry;
 use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_ops::eval_surface::ExactSurface;
 use solidcore_record::Vec3;
@@ -782,13 +783,6 @@ pub(crate) fn or_refused<T>(e: KernelError, instead: impl FnOnce() -> Result<Opt
         Err(failed) => Err(failed),
         Ok(None) => Err(crate::failure::remember(e, code)),
     }
-}
-
-/// Whether the whole blend is making its one extra closed-rim attempt. Its ordinary
-/// refusal routes already ran in the first attempt, so they are not repeated inside this one.
-fn in_closed_rim_retry() -> bool {
-    use solidcore::blend::fillet_executive::session::{ClosedRimJoins, closed_rim_joins};
-    closed_rim_joins() == ClosedRimJoins::Tight
 }
 
 /// What a blend made with a face carried on does with the holes in the bosses beside its edge.

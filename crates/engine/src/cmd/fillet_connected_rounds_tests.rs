@@ -3596,3 +3596,42 @@ fn a_round_wider_than_a_notchs_chamfer_on_a_spline_side_builds() {
         assert!((v - 13_968.616_885).abs() < 1e-4, "{v}");
     });
 }
+
+/// #40673: the review's part. A hole of 0.2 mm radius in the chamfer's band, halfway round a closed
+/// spline whose ends meet at 5 degrees, is still there after the chamfer, or the chamfer is refused.
+/// 13,806.216_55 mm3 is the review's volume with the hole cut last; without the hole it is
+/// 13,806.782_02.
+#[test]
+fn a_chamfer_round_a_spline_rim_with_a_corner_never_fills_a_hole_opposite_it() {
+    let mut s = Session::default();
+    let points = [
+        [20.0, 0.0],
+        [19.694664288, 6.993337551],
+        [15.239191899, 15.132085117],
+        [5.577931368, 21.153775596],
+        [-6.017161853, 22.119701422],
+        [-16.439191899, 16.54629868],
+        [-20.817123267, 5.926956133],
+        [-20.817123267, -5.668137088],
+        [-16.439191899, -15.132085117],
+        [-6.017161853, -21.153775596],
+        [5.577931368, -22.119701422],
+        [15.239191899, -16.54629868],
+        [19.694664288, -6.993337551],
+        [20.0, 0.0],
+    ];
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.spline.control_point", json!({"sketch": "S", "points": points}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "profiles": "all", "distance": 10, "operation": "new", "body_name": "P"}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"base": [-20.134709, 0.15348, 5], "radius": 0.2, "height": 9, "axis": [0, 0, 1], "operation": "cut", "targets": ["P"]}),
+    );
+    let before = volume(&mut s);
+    let made = s.execute("solid.chamfer", &json!({"edges": [[-15.935128, 15.1264328, 10]], "distance": 1}));
+    let left = volume(&mut s);
+    let want = if made.is_ok() { 13_806.216_55 } else { before };
+    assert!((left - want).abs() < 1e-3, "{left}, not {want}: {made:?}");
+}

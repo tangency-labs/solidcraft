@@ -167,6 +167,7 @@ mod sized_cut;
 mod strip_under_round;
 mod taken_whole;
 mod wall_carried_down;
+use band_features::{keeping_islands, BandReach};
 pub use band_features::{lost_beside, with_bores_unread, BandFeatureKind};
 pub use bore_cone::chamfer_size_estimate;
 pub use carry_on::{
@@ -5468,7 +5469,20 @@ fn blend_impl_tried(
     let turns = TurnsNoted::from_here();
     let made = or_size_carried_past(|| {
         if in_closed_rim_retry() {
-            return build(body, order, sizes);
+            let reaches: Vec<(usize, BandReach)> = (0..edges.len())
+                .filter_map(|i| {
+                    let size = *sizes.get(if sizes.len() == 1 { 0 } else { i })?;
+                    let reach = match kind {
+                        Blend::Chamfer => BandReach::Setbacks(ChamferSize::Distances([size; 2])),
+                        Blend::Chord => BandReach::Chord(size),
+                        _ => BandReach::Radius(size),
+                    };
+                    Some((*edges.get(i)?, reach))
+                })
+                .collect();
+            return keeping_islands(body, order, &reaches, |body, order| {
+                build(body, order, sizes)
+            });
         }
         if let Some(made) = past_slight_turn()? {
             return Ok(made);
@@ -6904,8 +6918,11 @@ pub fn then_with_closed_rim_corners<T, E: std::fmt::Debug>(
     }
 }
 
-/// Whether the whole blend is making its one extra closed-rim attempt.
-fn in_closed_rim_retry() -> bool {
+/// Whether the whole blend is making its one extra closed-rim attempt
+/// ([`then_with_closed_rim_corners`]). Its caller's own ways past a refusal ran in the first
+/// attempt, and are not repeated inside this one.
+#[must_use]
+pub fn in_closed_rim_retry() -> bool {
     closed_rim_joins() == ClosedRimJoins::Tight
 }
 
@@ -16796,8 +16813,14 @@ pub fn fillet_two_distances(
     distances: [f64; 2],
     flip: bool,
 ) -> Result<()> {
+    let reach = BandReach::Setbacks(ChamferSize::Distances(distances));
+    let reaches: Vec<_> = edges.iter().map(|&e| (e, reach)).collect();
     then_with_closed_rim_corners(
-        || fillet_two_distances_tried(body, edges, distances, flip),
+        || {
+            keeping_islands(body, None, &reaches, |body, _| {
+                fillet_two_distances_tried(body, edges, distances, flip)
+            })
+        },
         ends_the_work,
     )
 }
@@ -17079,7 +17102,9 @@ fn chamfer_sides_tried(
         })
     };
     if in_closed_rim_retry() {
-        return executives(body, order);
+        let reach = BandReach::Setbacks(side_size(distance, second));
+        let reaches: Vec<_> = edges.iter().map(|&e| (e, reach)).collect();
+        return keeping_islands(body, order, &reaches, executives);
     }
     // (not upstream) beside a round face, at the size asked wherever it fits
     let sized = in_turn == InTurn::No && sides_ok(edges, along, distance, second);
@@ -18224,8 +18249,15 @@ fn fillet_variable_chains_impl(
     (degree, knots, radii): (usize, &[f64], &[f64]),
     with: &dyn Fn(FilletLaw) -> solidcore::Result<FilletLaw>,
 ) -> Result<()> {
+    let reach = BandReach::Radius(radii.iter().copied().fold(0.0, f64::max));
+    let picked = chains.iter().flat_map(|chain| chain.iter());
+    let reaches: Vec<_> = picked.map(|&e| (e, reach)).collect();
     then_with_closed_rim_corners(
-        || fillet_variable_chains_tried(body, chains, start, (degree, knots, radii), with),
+        || {
+            keeping_islands(body, None, &reaches, |body, _| {
+                fillet_variable_chains_tried(body, chains, start, (degree, knots, radii), with)
+            })
+        },
         ends_the_work,
     )
 }
@@ -18517,11 +18549,14 @@ fn fillet_variable_impl(
     contract: Contract,
     section: RoundSection,
 ) -> Result<()> {
+    let reach = BandReach::Radius(radii.iter().copied().fold(0.0, f64::max));
     then_with_closed_rim_corners(
         || {
-            fillet_variable_tried(
-                body, order, edge, start, degree, knots, radii, contract, section,
-            )
+            keeping_islands(body, order, &[(edge, reach)], |body, order| {
+                fillet_variable_tried(
+                    body, order, edge, start, degree, knots, radii, contract, section,
+                )
+            })
         },
         ends_the_work,
     )
