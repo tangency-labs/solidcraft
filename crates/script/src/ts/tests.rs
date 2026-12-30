@@ -187,6 +187,18 @@ fn async_functions_and_then_callbacks_run_and_their_failures_fail_the_run() {
         ScriptError::Runtime { message, .. } => assert!(message.contains("null"), "{message}"),
         other => panic!("{other:?}"),
     }
+    // `reject` under another name.
+    match error(&r, "new Promise((ok, fail) => fail(null)); 1") {
+        ScriptError::Runtime { message, .. } => assert!(message.contains("null"), "{message}"),
+        other => panic!("{other:?}"),
+    }
+    // One more than are kept, and the kept ones handled afterwards: the extra one still fails.
+    let many = "const all = [];\nfor (let i = 0; i <= 10000; i++) all.push(Promise.reject(new Error('x')));\n\
+                all.slice(0, 10000).reverse().forEach((p) => p.catch(() => {}));\n1";
+    match error(&r, many) {
+        ScriptError::Runtime { message, .. } => assert!(message.contains("10000 rejected"), "{message}"),
+        other => panic!("{other:?}"),
+    }
     // A rejection still kept when something else ends the run goes with the run.
     match error(&r, "Promise.reject(new Error('first'));\nthrow new Error('second');") {
         ScriptError::Runtime { message, .. } => assert!(message.contains("second"), "{message}"),

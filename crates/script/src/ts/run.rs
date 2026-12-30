@@ -23,14 +23,22 @@ pub const SCRIPT_FILE: &str = "script.ts";
 /// The deepest value that crosses as JSON (serde_json's parsing limit).
 const JSON_DEPTH: u64 = 128;
 const BOOTSTRAP_FILE: &str = "runtime.js";
-/// The most rejected promises without a handler kept at once; the first one left is the run's error.
+/// The most rejected promises without a handler kept at once; one more fails the run.
 const REJECTIONS: usize = 10_000;
 
-/// The promises rejected with no handler so far, oldest first: `(promise, reason)`.
-type Rejections = Rc<RefCell<Vec<(Persistent<rquickjs::Value<'static>>, Persistent<rquickjs::Value<'static>>)>>>;
+/// The promises rejected with no handler so far.
+#[derive(Default)]
+struct Unhandled {
+    /// `(promise, reason)`, oldest first.
+    list: Vec<(Persistent<rquickjs::Value<'static>>, Persistent<rquickjs::Value<'static>>)>,
+    /// One came when the list was full: nothing can say later whether it was handled.
+    overflowed: bool,
+}
+
+type Rejections = Rc<RefCell<Unhandled>>;
 
 fn track<'js>(rejected: &Rejections, ctx: &Ctx<'js>, promise: rquickjs::Value<'js>, reason: rquickjs::Value<'js>, handled: bool) {
-    let mut list = rejected.borrow_mut();
+    let Unhandled { list, overflowed } = &mut *rejected.borrow_mut();
     if handled {
         // A handler usually comes right after its rejection, so look from the newest.
         let found = list.iter().rposition(|(p, _)| p.clone().restore(ctx).is_ok_and(|p| p == promise));
@@ -39,6 +47,8 @@ fn track<'js>(rejected: &Rejections, ctx: &Ctx<'js>, promise: rquickjs::Value<'j
         }
     } else if list.len() < REJECTIONS {
         list.push((Persistent::save(ctx, promise), Persistent::save(ctx, reason)));
+    } else {
+        *overflowed = true;
     }
 }
 
@@ -195,7 +205,7 @@ impl TsRuntime {
         let result = self.evaluate(&ctx, &state, &rejected, js, run);
         // The kept values belong to the runtime: they go before it does.
         rt.set_host_promise_rejection_tracker(None);
-        rejected.borrow_mut().clear();
+        rejected.borrow_mut().list.clear();
         if result.is_err()
             && let Some(kept) = &run.failed_output
         {
@@ -228,7 +238,11 @@ impl TsRuntime {
             if let Some(f) = lock(&state.fatal).take() {
                 return Err(f.into_error());
             }
-            let first = rejected.borrow().first().map(|(_, reason)| reason.clone());
+            if rejected.borrow().overflowed {
+                let message = format!("more than {REJECTIONS} rejected promises had no handler at once");
+                return Err(ScriptError::Runtime { line: None, column: None, message });
+            }
+            let first = rejected.borrow().list.first().map(|(_, reason)| reason.clone());
             let reason = match (first, broken) {
                 (Some(reason), _) => Some(reason.restore(&ctx).map_err(|e| internal(e.to_string()))?),
                 (None, Some(job)) => Some(job.into_value(&ctx).map_err(|e| internal(e.to_string()))?),
@@ -237,9 +251,14 @@ impl TsRuntime {
             if let Some(reason) = reason {
                 let error = match reason.as_object().cloned().and_then(Exception::from_object) {
                     Some(e) => CaughtError::Exception(e),
-                    // `reject(null)` is the script's own, not the engine out of memory.
-                    None if reason.is_null() && js.contains("reject") => {
-                        return Err(ScriptError::Runtime { line: None, column: None, message: "unhandled rejection: null".into() });
+                    // A null the script could have made itself (`reject(null)`, under any name)
+                    // is not surely the engine out of memory, so both are said.
+                    None if reason.is_null() && (js.contains("null") || can_throw_null(js)) => {
+                        let message = format!(
+                            "unhandled rejection: null (the script's own, or it ran out of its {} MB of memory)",
+                            self.limits.memory_bytes >> 20
+                        );
+                        return Err(ScriptError::Runtime { line: None, column: None, message });
                     }
                     None => CaughtError::Value(reason),
                 };
