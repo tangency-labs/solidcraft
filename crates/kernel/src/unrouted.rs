@@ -10,6 +10,8 @@
 
 #![allow(clippy::wildcard_imports)]
 
+use cad_geom::plane_geom::PlaneGeom as _;
+use cad_geom::vec_geom::Vec3Geom as _;
 use solidcraft_kernel_api::{Loop2, Mesh, OpKind, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel_solidcore::history::History;
 use solidcraft_kernel_solidcore::*;
@@ -777,6 +779,22 @@ pub fn bridge(a: &[Frame], b: &[Frame], orders: [Continuity; 2], crown: [f64; 2]
     solidcraft_kernel_solidcore::bridge(a, b, orders, crown)
 }
 
+/// [`solidcraft_kernel_solidcore::fillet_max_each_removing`]. On a body another kernel holds no
+/// smaller radius is found, so the fillet's own refusal stands: the search builds solidcore's rounds.
+#[allow(clippy::type_complexity)]
+pub fn fillet_max_each_removing(
+    body: &Body,
+    edges: &[Vec3],
+    radius: f64,
+    turn: FilletTurn,
+    hint: Option<f64>,
+) -> Result<Option<(Vec<f64>, Body, Vec<Vec3>)>> {
+    if crate::held_kernel::only_solidcore(&[body], OpKind::Fillet.name()).is_err() {
+        return Ok(None);
+    }
+    solidcraft_kernel_solidcore::fillet_max_each_removing(body, edges, radius, turn, hint)
+}
+
 /// [`solidcraft_kernel_solidcore::chamfer_max_why`], refused on a body another kernel holds: the
 /// sizes solidcore builds there are not that kernel's.
 pub fn chamfer_max_why(body: &Body, edges: &[Vec3], distance: f64, hint: Option<f64>) -> Result<FitSearch> {
@@ -785,7 +803,13 @@ pub fn chamfer_max_why(body: &Body, edges: &[Vec3], distance: f64, hint: Option<
 }
 
 /// [`solidcraft_kernel_solidcore::chamfer_sides_max_why`], refused as [`chamfer_max_why`].
-pub fn chamfer_sides_max_why(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, first: impl Into<FirstFace>) -> Result<FitSearch> {
+pub fn chamfer_sides_max_why(
+    body: &Body,
+    edges: &[Vec3],
+    d1: f64,
+    side: ChamferSide,
+    first: impl Into<solidcraft_kernel_api::FirstFace>,
+) -> Result<FitSearch> {
     crate::held_kernel::only_solidcore(&[body], "largest chamfer")?;
     solidcraft_kernel_solidcore::chamfer_sides_max_why(body, edges, d1, side, first)
 }

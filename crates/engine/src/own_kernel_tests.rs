@@ -93,3 +93,43 @@ fn a_cut_faces_sheet_is_made_on_the_designs_kernel() {
     let refused = sheet(on_the_probe().doc.runs_on.clone()).unwrap_err();
     assert!(refused.contains("probe"), "{refused}");
 }
+
+/// Shell to the outside on a kernel without the shell that ends in a step where a wall runs smoothly
+/// into the opened face: it refuses where the wall would run out thin or stand over the opening, and
+/// the design stays as it was. A smaller round, whose wall is whole without that shell, builds. The
+/// parts are those of `shell_opening_regressions.rs`; the loopback stands in for the other kernel, so
+/// this runs only in a build with it.
+#[cfg(feature = "kernel-loopback")]
+#[test]
+fn a_shell_that_would_leave_a_wall_thin_is_refused_on_another_kernel() {
+    let shelled = |commands: &[(&str, Value)], shell: Value| {
+        let mut s = Session::default();
+        let loopback = WorkKernel::only(std::sync::Arc::new(solidcraft_kernel::loopback::LoopbackKernel));
+        std::sync::Arc::make_mut(&mut s.doc).runs_on = RunsOn::only(loopback);
+        for (id, params) in commands {
+            run(&mut s, id, params.clone());
+        }
+        let before = s.doc.to_json();
+        let refused = s.execute("solid.shell", &shell).err().map(|e| e.to_string());
+        assert_eq!(s.doc.to_json() == before, refused.is_some(), "only a shell that builds changes the design");
+        refused.unwrap_or_default()
+    };
+    let rounded = |[l, w, h]: [f64; 3], radius: f64| {
+        [("solid.box", json!({"length": l, "width": w, "height": h})), ("solid.fillet", json!({"edges": [[l / 2.0, 0, h]], "radius": radius}))]
+    };
+    let shell = |face: [f64; 3], thickness: f64| json!({"faces": [face], "thickness": thickness, "direction": "outside"});
+    let block = [100.0, 75.0, 40.0];
+    let thin = shelled(&rounded(block, 12.0), shell([50.0, 40.0, 40.0], 2.0));
+    assert!(thin.contains("run out thin toward the opening") && thin.contains("can't build it whole yet"), "{thin}");
+    assert_eq!(shelled(&rounded(block, 4.0), shell([50.0, 40.0, 40.0], 2.0)), "");
+    let near = 2.4 * (1.0 - 0.5_f64.sqrt());
+    let over = shelled(&rounded([30.0, 22.5, 12.0], 2.4), shell([15.0, near, 12.0 - near], 0.6));
+    assert!(over.contains("stand over the opening") && over.contains("can't build it whole yet"), "{over}");
+    let boss = [
+        ("solid.box", json!({"length": 30, "width": 22.5, "height": 6})),
+        ("solid.cylinder", json!({"base": [15, 11.25, 6], "radius": 5.25, "height": 9, "axis": [0, 0, 1], "operation": "join"})),
+        ("solid.fillet", json!({"edges": [[20.25, 11.25, 6]], "radius": 2.25})),
+    ];
+    let over = shelled(&boss, shell([2.0, 2.0, 6.0], 1.5));
+    assert!(over.contains("can't build it whole yet"), "{over}");
+}
