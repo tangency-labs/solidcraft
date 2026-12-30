@@ -195,35 +195,72 @@ fn a_g2_fillet_beside_a_plain_hole_is_built() {
     assert_eq!(run(&mut s, "inspect.measure", json!({}))["bodies"][0]["faces"], 11);
 }
 
-/// The step's wall is `h` high and stands `w` back from the block's front, and both its long edges
-/// are rounded by `r` at once, 2 `r` being more than `h`: the top edge's round takes the wall's
-/// upper part away, and the round at its foot rolls onto that round, behind the wall's plane. The
-/// two circles touch halfway up, their centres 2 `r` apart. The foot's round runs past the block's
-/// front, which cuts it off. SolidCraft 0.70.0 built these; main refused them for the material
-/// behind the wall's plane.
+/// The volume of a block 30 x 20 x 10 with a step on it, 30 long, `h` high and `w` back from the block's front, both
+/// long edges of the step's wall rounded by `r`, 2 `r` being more than `h` and `r` more than `w`: the floor is too
+/// narrow for the foot's ball to touch, so it rests on the floor's front edge and touches the wall's plane, its centre
+/// `w - r` along and `sqrt(r² - (w - r)²)` up. The top's ball touches the step's top and that ball, 2 `r` from its
+/// centre, and the two rounds meet halfway between the centres.
+fn low_step_with_its_foot_at_rest(w: f64, h: f64, r: f64) -> f64 {
+    let square = |x: f64| x * x;
+    let (foot, up) = (w - r, (square(r) - square(w - r)).sqrt());
+    let top = foot + (square(2.0 * r) - square(h - r - up)).sqrt();
+    // the section over the floor in strips up the wall: where its front is, from the block's front
+    let strips = 200_000_u32;
+    let section: f64 = (0..strips)
+        .map(|i| {
+            let z = h * (f64::from(i) + 0.5) / f64::from(strips);
+            let front =
+                if z < (up + h - r) / 2.0 { foot + (square(r) - square(z - up)).sqrt() } else { top - (square(r) - square(z - (h - r))).sqrt() };
+            (20.0 - front) * h / f64::from(strips)
+        })
+        .sum();
+    30.0 * (200.0 + section)
+}
+
+/// A low step whose wall is `h` high and stands `w` back from the block's front, both its long edges rounded by `r` at
+/// once: the rounds meet on the wall, and the foot's is wider than its floor. It rests on the floor's front edge, as it
+/// does alone, the top's round moves to meet it, and the fillet says so.
+///
+/// Test change (behaviour decision 267, scx D165 and PF10632): main builds the foot's round past the block's front,
+/// which cuts it off: 10111.3153 and 9425.8233 mm³ for 10073.1105 and 9452.9901.
 #[test]
 fn both_edges_of_a_low_step_are_rounded_where_the_rounds_meet() {
     for (w, h, r) in [(1.742_f64, 7.558_f64, 4.355_f64), (2.409, 6.598, 4.818)] {
         let mut s = Session::default();
         run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 30, "width": 20, "height": 10, "body_name": "A"}));
         run(&mut s, "solid.box", json!({"corner": [0, w, 10], "length": 30, "width": 20.0 - w, "height": h, "operation": "join", "targets": ["A"]}));
-        run(&mut s, "solid.fillet", json!({"edges": [[5, w, 10], [5, w, 10.0 + h]], "radius": r}));
-        // the section over the floor in strips up the wall: where its front is, `y` from the
-        // block's front
-        let square = |x: f64| x * x;
-        let top = w + r;
-        let foot = top - (square(2.0 * r) - square(h - 2.0 * r)).sqrt();
-        let strips = 200_000_u32;
-        let section: f64 = (0..strips)
-            .map(|i| {
-                let z = h * (f64::from(i) + 0.5) / f64::from(strips);
-                let front = if z < h / 2.0 { foot + (square(r) - square(z - r)).sqrt() } else { top - (square(r) - square(z - (h - r))).sqrt() };
-                (20.0 - front.max(0.0)) * h / f64::from(strips)
-            })
-            .sum();
-        let expected = 30.0 * (200.0 + section);
-        let built = volume(&mut s);
+        let made = run(&mut s, "solid.fillet", json!({"edges": [[5, w, 10], [5, w, 10.0 + h]], "radius": r}));
+        let said = made["warning"].as_str().unwrap_or_default();
+        assert!(said.contains(&format!("is {w} mm wide")) && said.contains("so that round kept its place"), "{w}: {made}");
+        let (built, expected) = (volume(&mut s), low_step_with_its_foot_at_rest(w, h, r));
         assert!((built - expected).abs() < 1e-3, "{built} against {expected}");
+    }
+}
+
+/// `low-step-rounds-0.77.0.sc`, saved by SolidCraft 0.77.0, and `low-step-rounds-0.77.0-scx-0.4.0.sc`, saved by a build
+/// on scx 0.4.0 (both `solidcraft-cli run --save`): the two steps above, First and Second (50 further along x), with
+/// the foot's round cut off at the block's front. The bodies stay as saved and the design says they came out
+/// differently; Undo shows the rebuild, whose fillets say what they did (behaviour decision 267).
+#[test]
+fn low_steps_saved_with_the_foot_s_round_cut_off_are_kept_and_said() {
+    for file in ["low-step-rounds-0.77.0.sc", "low-step-rounds-0.77.0-scx-0.4.0.sc"] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path}));
+        let of = |s: &mut Session, body: &str| run(s, "inspect.measure", json!({"bodies": [body]}))["total"]["volume_mm3"].as_f64().unwrap();
+        let said = s.settle_recheck(true).join(" ");
+        for (body, saved) in [("First", 10_111.315_336), ("Second", 9_425.823_258)] {
+            assert!(said.contains(body) && said.contains("came out differently"), "{file}: {said}");
+            assert!((of(&mut s, body) - saved).abs() < 1e-5, "{file}: {body} is kept as saved");
+        }
+        run(&mut s, "edit.undo", json!({}));
+        for (body, w, h, r) in [("First", 1.742, 7.558, 4.355), ("Second", 2.409, 6.598, 4.818)] {
+            let (built, expected) = (of(&mut s, body), low_step_with_its_foot_at_rest(w, h, r));
+            assert!((built - expected).abs() < 1e-3, "{file}: {body} {built} against {expected}");
+            let name = format!("{body} Rounds");
+            let warning = s.model.results.iter().find(|r| r.name == name).and_then(|r| r.warning.clone()).unwrap_or_default();
+            assert!(warning.contains("so that round kept its place"), "{file}: {name}: {warning}");
+        }
     }
 }
 
@@ -664,12 +701,28 @@ fn blends_at_the_foot_of_a_low_step_roll_on_over_its_top_round() {
 
 /// The part above, its step longer than the plate and its top round reached by a hole of radius 0.02
 /// with its axis 0.03 behind the wall: it comes out 5 + 3 - sqrt(9 - 2.97^2) = 5.42 up, on the way of a
-/// round or chamfer of 10 that rolls on up to 5 + 3 / 13 * 5 = 6.15. Whichever of the two bodies is
-/// made first, and mirrored too, that is refused and the part stays as it was: the direction the
-/// foot's edge is kept in decided whether it was, or was cut off at the end of the flat wall instead,
-/// with a ledge and no message.
+/// round of 10 that rolls on up to 5 + 3 / 13 * 5 = 6.15. Whichever of the two bodies is made first, and mirrored
+/// too, the round is built whole and leaves the hole open: its ball's centre is 9 before the wall and 10 up, 13 from
+/// the top round's axis, and the hole takes what of it stands in the way. A curvature round and a chamfer that
+/// large, which have no place there without the hole either, are refused, and the part stays as it was.
+///
+/// Test change (behaviour decision 266): main refuses the round as well. With the hole made after it, it is this body.
 #[test]
 fn a_foot_s_blend_a_hole_stops_is_refused_however_the_part_was_made() {
+    // between the round's front, 9 before the wall and 10 up, and the wall, flat to 5 and then on the top's round
+    let front = |z: f64| -9.0 + (100.0 - (z - 10.0) * (z - 10.0)).sqrt();
+    let wall = |z: f64| if z < 5.0 { 0.0 } else { 3.0 - (9.0 - (z - 5.0) * (z - 5.0)).sqrt() };
+    let sum = |from: f64, to: f64, f: &dyn Fn(f64) -> f64| -> f64 {
+        let n = 200_000_u32;
+        (0..n).map(|i| f(from + (to - from) * (f64::from(i) + 0.5) / f64::from(n))).sum::<f64>() * (to - from) / f64::from(n)
+    };
+    let round = 30.0 * (sum(0.0, 5.0, &|z| wall(z) - front(z)) + sum(5.0, 5.0 + 15.0 / 13.0, &|z| wall(z) - front(z)));
+    // the hole through it, `y` behind the wall, from the top's round up to the new one
+    let hole = sum(0.01, 0.05, &|y| {
+        let across = 2.0 * (0.02_f64 * 0.02 - (y - 0.03) * (y - 0.03)).max(0.0).sqrt();
+        across * ((10.0 - (100.0 - (y + 9.0) * (y + 9.0)).sqrt()) - (5.0 + (9.0 - (3.0 - y) * (3.0 - y)).sqrt()))
+    });
+    let expected = round - hole;
     for mirrored in [false, true] {
         for step_first in [false, true] {
             let y = |from: f64, to: f64| if mirrored { [-to, -from] } else { [from, to] };
@@ -707,7 +760,6 @@ fn a_foot_s_blend_a_hole_stops_is_refused_however_the_part_was_made() {
             );
             let before = volume(&mut s);
             for (command, params) in [
-                ("solid.fillet", json!({"edges": [[5, 0, 0]], "radius": 10})),
                 ("solid.fillet", json!({"edges": [[5, 0, 0]], "radius": 10, "type": "curvature"})),
                 ("solid.chamfer", json!({"edges": [[5, 0, 0]], "distance": 10})),
             ] {
@@ -715,6 +767,9 @@ fn a_foot_s_blend_a_hole_stops_is_refused_however_the_part_was_made() {
                 assert!(s.execute(command, &params).is_err(), "{what}: adds {}", volume(&mut s) - before);
                 assert!((volume(&mut s) - before).abs() < 1e-9, "{what}: the part is as it was");
             }
+            run(&mut s, "solid.fillet", json!({"edges": [[5, 0, 0]], "radius": 10}));
+            let added = volume(&mut s) - before;
+            assert!((added - expected).abs() < 1e-5, "mirrored {mirrored}, the step first {step_first}: adds {added} against {expected}");
         }
     }
 }

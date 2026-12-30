@@ -2148,3 +2148,20 @@ Each entry says:
 - **Two bodies from a join:** a ring and a rod that stand in each other by less than 0.00001 mm come out as two bodies that share a point (scx's `Pinched`). No new words are needed: the join says "These bodies only touch at a point, so they were kept as separate bodies."
 - **Decided:** the port coordinator, 2026-12-30.
 - **Tests:** kernel `a_sweep_that_runs_into_itself_says_which_pieces_meet_and_where`, `a_refused_piece_of_a_path_is_counted_from_one`, `a_top_that_leaves_a_strip_too_narrow_says_how_wide_and_what_to_do`, `a_gap_that_does_not_close_says_what_and_between_which_faces`; engine `a_ring_and_a_rod_that_overlap_by_a_hair_stay_two_bodies_and_say_so`.
+
+### 266. A round at a wall's foot that a hole in the wall's top round reaches is built, with the hole open
+- **The case:** a wall 5 high runs on into a round of 3 at its top, and a hole of radius 0.02 comes out of that round 0.03 behind the wall. A round of 10 at the wall's foot rolls on over the top's round and across the hole.
+- **SolidCraft on solidcore:** refuses the round. Which way the foot's edge was kept once decided whether it was refused, or cut off at the flat wall's end without a word.
+- **Now:** scx 0.5.0 builds it whole and leaves the hole open, whichever body was made first, mirrored too: it adds 432.695028 mm³, which is 432.695388 for the round less what the hole takes. The hole made after the round gives the same body (as decision 222). scx 0.4.0 refused it.
+- **Still refused:** a curvature round of 10 and a chamfer of 10 there, which don't build without the hole either.
+- **Decided:** the port coordinator, 2026-12-30.
+- **Tests:** engine `a_foot_s_blend_a_hole_stops_is_refused_however_the_part_was_made`.
+
+### 267. Both edges of a low step whose floor is narrower than the round: the foot's round keeps its place, and says so (scx D165, PF10632)
+- **The case:** a step's wall is lower than its two rounds together, and the floor in front of it is narrower than the foot's round. In a block 30 x 20 x 10 the step stands 1.742 back and is 7.558 high, both edges rounded by 4.355.
+- **SolidCraft on solidcore:** with both edges in one fillet the foot's round runs past the block's front and is cut off there (10111.3153 mm³; 9425.8233 for a step 2.409 back and 6.598 high, rounded by 4.818). The foot's edge alone, or first, rests on the floor's front edge instead. scx 0.4.0 did the same.
+- **Now (scx 0.5.0):** the foot's round rests on the floor's front edge in one fillet too, and the top's round moves to meet it: 10073.1105 and 9452.9901 mm³, as with the foot's edge first and the top's after it. The fillet says how wide the floor is, how much the round needs and that it kept its place. With the top's edge first, both programs still cut the foot's round off.
+- **Where the rounds don't meet** (a step 9 high): the foot's round rests on the edge as on solidcore (10862.3783 mm³). scx 0.4.0 cut it off.
+- **Saved designs:** keep the body they were saved with, and say that it came out differently.
+- **Decided:** Brett (scx D165); the port coordinator for these two bodies, 2026-12-30.
+- **Tests:** engine `both_edges_of_a_low_step_are_rounded_where_the_rounds_meet`, `low_steps_saved_with_the_foot_s_round_cut_off_are_kept_and_said`; the short check's `low_step_...` parts.
