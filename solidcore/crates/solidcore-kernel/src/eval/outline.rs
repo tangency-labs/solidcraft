@@ -68,6 +68,15 @@ pub struct Stretch {
     pub whole: bool,
 }
 
+/// How far a surface with normal `normal` leans toward a viewer in the direction `view` (away where
+/// negative): the cosine of the angle between the two, so 0 where the surface is seen edge-on. Either
+/// may have any length. `None` where one is zero or not finite.
+#[must_use]
+pub fn lean(normal: Vec3, view: Vec3) -> Option<f64> {
+    let lean = normal.normalized()?.dot(view.normalized()?);
+    lean.is_finite().then_some(lean)
+}
+
 /// The stretches of `q`'s edges on the body's outline seen along `view`, edge by edge in the
 /// record's order and along each edge in the order of its parameter (an approximation: see the
 /// module docs). `view` is a unit vector pointing toward the viewer: a face faces the viewer where
@@ -222,4 +231,26 @@ pub fn stretches(q: &Query, view: Vec3, size: f64, tolerance: &[f64]) -> Result<
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The lean is the cosine of the angle, whatever the lengths: a wall tilted by `a` from the view
+    /// leans by sin a, a face square to it by 1, one behind it by -1.
+    #[test]
+    fn a_lean_is_the_cosine_of_the_normal_with_the_view() {
+        let up = Vec3::new(0.0, 0.0, 2.0);
+        assert_eq!(lean(Vec3::new(3.0, 0.0, 0.0), up), Some(0.0));
+        assert_eq!(lean(Vec3::new(0.0, 0.0, 5.0), up), Some(1.0));
+        assert_eq!(lean(Vec3::new(0.0, 0.0, -5.0), up), Some(-1.0));
+        let a = 0.4_f64.to_radians();
+        let tilted = lean(Vec3::new(a.cos(), 0.0, a.sin()), up).unwrap();
+        assert!((tilted - a.sin()).abs() < 1e-15, "{tilted}");
+        assert!(tilted > EDGE_ON);
+        assert_eq!(lean(Vec3::ZERO, up), None);
+        assert_eq!(lean(up, Vec3::ZERO), None);
+        assert_eq!(lean(up, Vec3::new(f64::NAN, 0.0, 1.0)), None);
+    }
 }

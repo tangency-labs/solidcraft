@@ -301,7 +301,7 @@ fn lines_with(
 }
 
 /// Marks the tangent edges among `lines` that lie on the view's outline: those where the surface is
-/// seen side on all along the edge. There the edge and the outline are one line on paper and only the
+/// seen side on at every station measured along the edge. There the edge and the outline are one line on paper and only the
 /// edge is kept, exact or from the mesh, so without the mark the outline would take the tangent
 /// edges' weight. `lines` are in the shown set's order, as `placed` is.
 fn mark_outline(lines: &mut [ViewLine], placed: &[Placed<'_>], frame: &ViewFrame) {
@@ -1483,6 +1483,42 @@ mod tests {
             assert_eq!(widths(35.0), [0.1], "{kind}: inside the outline");
             assert_eq!(widths(40.0), [0.5], "{kind}: on the outline");
         }
+    }
+
+    /// The top edge of a wall drafted by 0.4 degrees is inside the outline, which is at the wall's foot,
+    /// so it keeps the tangent weight from the top: a 200 mm high box, its right wall leaning in by the
+    /// draft from the base and its top right edge rounded 5, has the edge 1.36 mm inside the foot.
+    #[test]
+    fn a_tangent_edge_on_a_slightly_drafted_wall_keeps_the_tangent_weight() {
+        use serde_json::json;
+        use solidcraft_geom::drawing_view::NamedView::Top;
+        use solidcraft_geom::paper::line::LineWeights;
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 200, "body_name": "Drafted"}));
+        run(&mut s, "solid.draft", json!({"faces": [[40, 15, 100]], "angle": 0.4, "neutral": "XY"}));
+        let slope = 0.4_f64.to_radians().tan();
+        run(&mut s, "solid.fillet", json!({"edges": [[40.0 - 200.0 * slope, 15, 200]], "radius": 5, "body": "Drafted"}));
+        let (set, frame, request) = asked(&s, Top, true);
+        let lines = lines(&s, &set, &frame, &request, &PreparedBodies::default(), "test").unwrap();
+        let weights: LineWeights = serde_json::from_value(json!({"visible": 0.5, "tangent": 0.1})).unwrap();
+        let group = paper_group(&lines, 7, Pens::new(LineGroup::DEFAULT, weights));
+        // The visible strokes that run up the sheet, as their distance inside the foot and their width.
+        let foot = frame.to_paper(Vec3::new(40.0, 0.0, 0.0)).x;
+        let scale = frame.scale().factor();
+        let up = |item: &Item| match item {
+            Item::Stroke { path, width_mm, pattern: None, .. } => {
+                let x = path.first()?.start().x;
+                let straight = path.iter().all(|seg| (seg.start().x - x).abs() < 1e-6 && (seg.end().x - x).abs() < 1e-6);
+                straight.then_some(((foot - x) / scale, *width_mm))
+            }
+            _ => None,
+        };
+        let near: Vec<(f64, f64)> = group.items.iter().filter_map(up).filter(|(inside, _)| inside.abs() < 3.0).collect();
+        // The round starts about 5 mm below the top, where the wall has leaned in by 195 * tan 0.4 degrees.
+        let edge = |inside: f64| (inside - 1.36).abs() < 0.01;
+        assert!(near.iter().any(|(inside, width)| edge(*inside) && *width == 0.1), "{near:?}");
+        assert!(near.iter().all(|(inside, width)| if edge(*inside) { *width == 0.1 } else { *width == 0.5 }), "{near:?}");
+        assert!(near.iter().any(|(inside, width)| inside.abs() < 1e-6 && *width == 0.5), "the foot: {near:?}");
     }
 
     /// Stretches of one source in any order and either way round join into one run per visibility

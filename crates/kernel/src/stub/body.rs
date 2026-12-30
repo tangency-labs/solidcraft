@@ -885,8 +885,8 @@ impl Body {
         Vec::new()
     }
 
-    /// Per edge of `edges`, whether a view looking along `toward` sees the surface side on all along
-    /// it: none, as where the geometry can't be measured.
+    /// Per edge of `edges`, whether a view looking along `toward` sees the surface side on at every
+    /// station along it: none, as where the geometry can't be measured.
     #[must_use]
     pub fn edges_seen_side_on(&self, edges: &[usize], _toward: Vec3) -> Vec<bool> {
         vec![false; edges.len()]

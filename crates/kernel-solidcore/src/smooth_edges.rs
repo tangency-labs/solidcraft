@@ -25,6 +25,7 @@ use std::collections::BTreeMap;
 use cad_geom::det::DetMath;
 use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_ops::eval_surface::ExactSurface;
+use solidcore_ops::outline::{EDGE_ON, lean};
 use solidcore_record::Vec3;
 use solidcore_record::brep::{Brep, Loop, Shell, Surface};
 use solidcraft_geom::Mesh;
@@ -225,17 +226,20 @@ pub(crate) fn runs_down_its_face(record: &Brep, e: usize) -> bool {
     points.is_some_and(|points| solidcore_ops::axial_section::runs_down(&face.surface, &points, edge.tolerance)) && closes_smoothly(record, e)
 }
 
-/// Per edge of `edges` (indices in the record's order): whether its surface is seen side on all along
-/// it by a viewer looking along `toward`, one of its faces' normals square to that direction within
-/// [`ANGLE`] at every station. Such an edge lies on the outline the view draws there. An end where
-/// the normal is undefined says nothing; an edge that can't be measured is not on the outline.
+/// Per edge of `edges` (indices in the record's order): whether its surface is seen side on by a
+/// viewer looking along `toward` at every station along it: one of its faces' normals square to that
+/// direction within solidcore's [`EDGE_ON`], which covers rounding only. [`ANGLE`] would not do: a
+/// wall drafted by less than it reads as side on, while the outline is at the wall's foot, well away
+/// from the edge. Such an edge is taken to lie on the outline the view draws there. This is sampling
+/// ([`STATIONS`]): a surface that turns from the view only between stations reads side on. An end
+/// where the normal is undefined says nothing; an edge that can't be measured is not on the outline.
 pub(crate) fn seen_side_on(body: &Body, edges: &[usize], toward: Vec3) -> Vec<bool> {
     crate::guard("outline edges", || Ok(side_on(body, edges, toward, WORK))).unwrap_or_else(|_| vec![false; edges.len()])
 }
 
 fn side_on(body: &Body, edges: &[usize], toward: Vec3, mut work: usize) -> Vec<bool> {
     let mut found = vec![false; edges.len()];
-    let (Ok(record), Some(toward)) = (crate::native::shared_brep_record(body), toward.normalized()) else { return found };
+    let Ok(record) = crate::native::shared_brep_record(body) else { return found };
     // Only the faces beside the edges asked for are made ready.
     let mut faces: BTreeMap<u32, Option<FaceEval>> = BTreeMap::new();
     for (slot, e) in found.iter_mut().zip(edges) {
@@ -258,7 +262,7 @@ fn side_on(body: &Body, edges: &[usize], toward: Vec3, mut work: usize) -> Vec<b
                 let Some(left) = work.checked_sub(1) else { return false };
                 work = left;
                 match solidcore_ops::pcurve::eval(&on_face.pcurve, t).and_then(|uv| station(eval, uv)) {
-                    Some(Some(at)) if at.normal.dot(toward).abs() <= ANGLE => measured = true,
+                    Some(Some(at)) if lean(at.normal, toward).is_some_and(|lean| lean.abs() <= EDGE_ON) => measured = true,
                     Some(Some(_)) => return false,
                     Some(None) => {}
                     None if end => {}
@@ -655,7 +659,8 @@ mod tests {
 
     /// A round's two long edges on a 20 mm box, its edge along y at x 20, z 10 rounded 3: the edge on
     /// the top (x 17, z 10) is seen side on along x, the one on the side (x 20, z 7) along z, and
-    /// neither along the diagonal between them. An index past the body's edges, or no direction, is
+    /// neither along the diagonal between them. From 0.4 degrees off z, as with a wall drafted that much,
+    /// the side leans to the view and its edge is not on the outline. An index past the body's edges, or no direction, is
     /// never on the outline.
     #[test]
     fn a_rounds_edges_are_seen_side_on_along_the_face_they_meet() {
@@ -670,6 +675,8 @@ mod tests {
         assert_eq!(rounded.edges_seen_side_on(&edges, Vec3::X), [true, false, false]);
         assert_eq!(rounded.edges_seen_side_on(&edges, Vec3::Z * -2.), [false, true, false]);
         assert_eq!(rounded.edges_seen_side_on(&edges, Vec3::new(1., 0., 1.)), [false; 3]);
+        let drafted = 0.4_f64.to_radians();
+        assert_eq!(rounded.edges_seen_side_on(&edges, Vec3::new(drafted.sin(), 0., drafted.cos())), [false; 3]);
         assert_eq!(rounded.edges_seen_side_on(&edges, Vec3::ZERO), [false; 3]);
     }
 
