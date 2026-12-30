@@ -614,7 +614,7 @@ fn a_box_breaks_lines_between_words_and_aligns_them_inside_it() {
 #[test]
 fn the_widest_box_survives_a_groups_rounding() {
     let scaled = crate::text::scaled_box_width;
-    assert!(1e6 / 30.0 * 30.0 > 1e6, "the rounding this is about");
+    assert!(std::hint::black_box(1e6) / 30.0 * 30.0 > 1e6, "the rounding this is about");
     assert_eq!(scaled(1e6 / 30.0, 30.0), Some(1e6));
     assert_eq!((scaled(0.0, 30.0), scaled(4.0, 10.0)), (Some(0.0), Some(40.0)));
     assert_eq!((scaled(1e6, 1.0 + 1e-6), scaled(-1.0, 1.0), scaled(f64::NAN, 1.0)), (None, None, None));
