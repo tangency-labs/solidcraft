@@ -2023,6 +2023,8 @@ pub struct WorkCounters {
     contact_stretch_certifications: Cell<u64>,
     uv_trim_builds: Cell<u64>,
     moved_edges_unproved: Cell<u64>,
+    geodesics_integrated: Cell<u64>,
+    geodesics_unrolled: Cell<u64>,
     trim_deviation_bounds: Cell<u64>,
     split_face_classifications: Cell<u64>,
     split_face_definitions: Cell<u64>,
@@ -2555,6 +2557,21 @@ impl WorkCounters {
         self.moved_edges_unproved.get()
     }
 
+    /// Geodesics marched along a surface by its differential equation
+    /// (`curve::geodesic_offset`), some hundreds of the surface's evaluations each: one per
+    /// station, middle or quarter point asked for. Not the fork's.
+    #[must_use]
+    pub fn geodesics_integrated(&self) -> u64 {
+        self.geodesics_integrated.get()
+    }
+
+    /// Geodesics of a plane, a cylinder or a cone had in closed form
+    /// (`curve::geodesic_offset::unrolled`), with no evaluation of the surface. Not the fork's.
+    #[must_use]
+    pub fn geodesics_unrolled(&self) -> u64 {
+        self.geodesics_unrolled.get()
+    }
+
     /// Certified bounds on a new UV trim's distance from its edge
     /// (`topology::edgeuse::p3::trim_deviation_bound`, and its same-parameter form
     /// `trim_same_parameter_deviation_bound` that gates a boolean's carried trims): each
@@ -3066,6 +3083,8 @@ impl WorkCounters {
         self.contact_stretch_certifications.set(0);
         self.uv_trim_builds.set(0);
         self.moved_edges_unproved.set(0);
+        self.geodesics_integrated.set(0);
+        self.geodesics_unrolled.set(0);
         self.trim_deviation_bounds.set(0);
         self.split_face_classifications.set(0);
         self.split_face_definitions.set(0);
@@ -3322,6 +3341,18 @@ impl WorkCounters {
     pub(crate) fn add_moved_edge_unproved(&self) {
         self.moved_edges_unproved
             .set(self.moved_edges_unproved.get().saturating_add(1));
+    }
+
+    /// Counts one geodesic marched by its differential equation.
+    pub(crate) fn add_geodesic_integrated(&self) {
+        self.geodesics_integrated
+            .set(self.geodesics_integrated.get().saturating_add(1));
+    }
+
+    /// Counts one geodesic had in closed form.
+    pub(crate) fn add_geodesic_unrolled(&self) {
+        self.geodesics_unrolled
+            .set(self.geodesics_unrolled.get().saturating_add(1));
     }
 
     /// Counts one certified bound on a trim's distance from its edge.
@@ -3689,6 +3720,8 @@ impl WorkCounters {
             contact_stretch_certifications,
             uv_trim_builds,
             moved_edges_unproved,
+            geodesics_integrated,
+            geodesics_unrolled,
             trim_deviation_bounds,
             split_face_classifications,
             split_face_definitions,
@@ -3804,6 +3837,8 @@ impl WorkCounters {
             contact_stretch_certifications,
             uv_trim_builds,
             moved_edges_unproved,
+            geodesics_integrated,
+            geodesics_unrolled,
             trim_deviation_bounds,
             split_face_classifications,
             split_face_definitions,

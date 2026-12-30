@@ -67,9 +67,24 @@ use crate::EntityRef;
 /// Those of the box query, `new_brep` and `CreateFaceFromSurface`.
 pub fn sheet_on(k: &mut Kernel, surface: Surface, tolerance: f64) -> Result<(Brep, FaceId)> {
     let bx = surface.natural_uv_domain_with_nurb(k)?;
+    sheet_on_box(k, surface, &bx, tolerance)
+}
+
+/// A one-face sheet over the rectangle `bx` on `surface`, retaining the support outside
+/// the face's trims. Its parameters are those of `surface`.
+///
+/// # Errors
+///
+/// Those of `new_brep` and [`face_on`].
+pub fn sheet_on_box(
+    k: &mut Kernel,
+    surface: Surface,
+    bx: &Extent2d,
+    tolerance: f64,
+) -> Result<(Brep, FaceId)> {
     let mut b = new_brep(k, USE_DEFAULT, USE_DEFAULT)?;
     b.set_tolerance(tolerance);
-    let f = face_on(k, &mut b, surface, &bx)?;
+    let f = face_on(k, &mut b, surface, bx)?;
     b.refresh_cached_topology();
     Ok((b, f))
 }

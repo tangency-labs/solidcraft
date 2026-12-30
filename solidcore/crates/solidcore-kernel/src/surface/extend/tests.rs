@@ -4770,6 +4770,43 @@ fn a_side_is_uniform_where_one_step_makes_one_distance_on_every_row() {
     assert!((low - high).abs() > 1e-3, "{low} and {high}");
 }
 
+/// Shortening the parabola's extrusion changes neither its perpendicular parameter
+/// lines nor their continuation. Shortening along the parabola does: an interior
+/// trim must follow the existing surface, not extrapolate from its cut span.
+#[test]
+fn a_rectangular_trim_only_uses_box_growth_at_the_supports_own_ends() {
+    let kk = k();
+    let s = parabola();
+    let short = Extent2d::from_bounds(0.0, 0.2, 1.0, 0.8);
+    for side in [BoxSide::UMin, BoxSide::UMax] {
+        assert!(s
+            .can_extend_rectangular_side(&kk, &short, side, Continuity::Natural)
+            .unwrap_or_else(|e| panic!("{side:?}: {e:?}")));
+        for how in [
+            Continuity::Tangent,
+            Continuity::Curvature,
+            Continuity::Ruled,
+        ] {
+            assert!(!s
+                .can_extend_rectangular_side(&kk, &short, side, how)
+                .unwrap_or_else(|e| panic!("{side:?}, {how:?}: {e:?}")));
+        }
+    }
+    for side in [BoxSide::VMin, BoxSide::VMax] {
+        assert!(!s
+            .can_extend_rectangular_side(&kk, &short, side, Continuity::Natural)
+            .unwrap_or_else(|e| panic!("{side:?}: {e:?}")));
+    }
+    let along = Extent2d::from_bounds(0.2, 0.0, 1.0, 1.0);
+    assert!(!s
+        .can_extend_rectangular_side(&kk, &along, BoxSide::UMax, Continuity::Natural)
+        .unwrap());
+    let extended = Extent2d::from_bounds(-2.0, -1.0, 3.0, 2.0);
+    let bx = BoxSide::UMin.extended_box(&short, &extended);
+    assert_eq!(bx.min(), Vec2::new(-2.0, 0.2));
+    assert_eq!(bx.max(), Vec2::new(1.0, 0.8));
+}
+
 /// A torus carried on once is a B-spline with no label (solidcraft#38230). [`TorusForm`] reads the
 /// torus off it and carries it on again on the torus, round its tube past the quarter of the open
 /// turn a B-spline is given: a quarter turn of a tube of radius 2 about a circle of radius 6 leaves
@@ -5106,4 +5143,207 @@ fn distance_is_uniform_on_every_kind_and_side() {
         false,
     );
     assert!(!uniform(&off, BoxSide::UMax, Continuity::Natural));
+}
+
+/// The part of a face's trims on the surface: the parabola's box is 0 to 1 both ways, so trims from
+/// -0.5 to 0.4 and 0.2 to 1.5 leave 0 to 0.4 and 0.2 to 1, and trims beside it leave nothing.
+#[test]
+fn trims_are_taken_where_the_surface_is() {
+    let kk = k();
+    let s = parabola();
+    let on = |a: f64, b: f64, c: f64, d: f64| {
+        s.trims_on_own_box(&kk, &Extent2d::from_bounds(a, b, c, d))
+            .unwrap()
+    };
+    let part = Extent2d::from_bounds(0.0, 0.2, 0.4, 1.0);
+    assert_eq!(on(-0.5, 0.2, 0.4, 1.5), Some(part));
+    assert_eq!(on(1.5, 0.2, 2.0, 0.8), None);
+}
+
+/// No side is put through a point where the surface does not tell its parameters: a wall whose
+/// rows all lie on one line has no width there.
+#[test]
+fn no_side_is_put_through_a_point_of_a_surface_without_width() {
+    let row = |x: f64| vec![[x, 0.0, 0.0, 1.0], [x + 1.0, 0.0, 0.0, 1.0]];
+    let ends = [0.0, 0.0, 1.0, 1.0];
+    let flat = spline(&[row(0.0), row(1.0)], 1, 1, &ends, &ends, false);
+    let rect = Extent2d::from_bounds(0.0, 0.0, 1.0, 0.5);
+    let put = flat.side_through(&k(), &rect, BoxSide::VMax, Vec3::new(1.0, 0.0, 0.0));
+    assert_eq!(put.unwrap(), None);
+}
+
+/// A side of a rectangle put on the point an edge has beside it. The wall is the cubic of control
+/// points (0, -80), (250, 260), (350, -330), (600, -40), 300 high at a millimetre a unit of v, tilted
+/// 3-4-5 about x. At u = 1/2 the curve is at the sum of 1, 3, 3 and 1 eighths of them,
+/// (300, -41.25), and at u = 1/4 at that of 27, 27, 9 and 1 sixty-fourths, (164.0625, 28.90625). So
+/// the side v = 150.00001 or 140, put through the point 150 up at u = 1/2, is v = 150, and the side
+/// u = 0.3, put through the one at u = 1/4, is u = 0.25; the other sides stay.
+#[test]
+fn a_side_is_put_through_the_point_beside_it() {
+    let kk = k();
+    let place = |x: f64, y: f64, z: f64| [x, 0.6 * y - 0.8 * z, 0.8 * y + 0.6 * z, 1.0];
+    let row = |x: f64, y: f64| vec![place(x, y, 0.0), place(x, y, 300.0)];
+    let wall = spline(
+        &[
+            row(0.0, -80.0),
+            row(250.0, 260.0),
+            row(350.0, -330.0),
+            row(600.0, -40.0),
+        ],
+        3,
+        1,
+        &[0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        &[0.0, 0.0, 300.0, 300.0],
+        false,
+    );
+    let on = |x: f64, y: f64, z: f64| {
+        let [x, y, z, _] = place(x, y, z);
+        Vec3::new(x, y, z)
+    };
+    let put = |rect: [f64; 4], side: BoxSide, p: Vec3, want: [f64; 4]| {
+        let of = |[a, b, c, d]: [f64; 4]| Extent2d::from_bounds(a, b, c, d);
+        let made = wall.side_through(&kk, &of(rect), side, p).unwrap();
+        let made = made.unwrap_or_else(|| panic!("{rect:?}: no side"));
+        assert!(made.are_equal(&of(want), 1e-9), "{rect:?}: {made:?}");
+    };
+    for top in [150.00001, 140.0] {
+        put(
+            [0.0, 0.0, 1.0, top],
+            BoxSide::VMax,
+            on(300.0, -41.25, 150.0),
+            [0.0, 0.0, 1.0, 150.0],
+        );
+    }
+    put(
+        [0.0, 0.0, 0.3, 150.0],
+        BoxSide::UMax,
+        on(164.0625, 28.90625, 75.0),
+        [0.0, 0.0, 0.25, 150.0],
+    );
+}
+
+/// `p` turned 0.7 about an odd axis and moved: a motion that rounds every point it places.
+fn turned(p: Vec3) -> Vec3 {
+    let axis = Vec3::new(0.36, -0.07, 0.93);
+    let axis = axis * (1.0 / axis.length());
+    let (sin, cos) = (det::sin(0.7), det::cos(0.7));
+    let along = axis * (axis.dot(p) * (1.0 - cos));
+    p * cos + axis.cross(p) * sin + along + Vec3::new(3.0, -7.0, 11.0)
+}
+
+/// A cubic extruded 300, a millimetre a unit of v, and [`turned`]: its curve rising by `climb` and
+/// its rulings leaning along x by `lean`, both a unit; its four rows with these `weights`, or none.
+fn turned_wall(climb: f64, lean: f64, weights: Option<[f64; 4]>) -> Surface {
+    let points = [
+        [0.0, -80.0],
+        [250.0, 260.0],
+        [350.0, -330.0],
+        [600.0, -40.0],
+    ];
+    let rows: Vec<Vec<[f64; 4]>> = points
+        .iter()
+        .zip(weights.unwrap_or([1.0; 4]))
+        .map(|(&[x, y], w)| {
+            [0.0, 300.0]
+                .iter()
+                .map(|&z| {
+                    let p = turned(Vec3::new(x + lean * z, y, z + climb * x));
+                    [w * p.x, w * p.y, w * p.z, w]
+                })
+                .collect()
+        })
+        .collect();
+    spline(
+        &rows,
+        3,
+        1,
+        &[0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        &[0.0, 0.0, 300.0, 300.0],
+        weights.is_some(),
+    )
+}
+
+/// A drawn wall turned about an odd axis by an odd angle is square only to the rounding of its
+/// points, so the exact proof says no; it may still grow from inside, and does: its side at
+/// v = 150 moved 30 is v = 180, and moved 200 is v = 350, past the end at 300 (a millimetre a unit
+/// of v). So whether its net has no weights or one on every point. A wall whose curve climbs, or
+/// whose rulings lean, 1e-3 of its length may not and does not, nor one whose weights differ.
+#[test]
+fn a_turned_wall_may_grow_from_inside_and_a_leaning_one_may_not() {
+    let kk = k();
+    let within = 1e-7;
+    let rect = Extent2d::from_bounds(0.0, 0.0, 1.0, 150.0);
+    let grown = |s: &Surface, by: f64| {
+        s.grown_from_inside(&kk, &rect, BoxSide::VMax, by, within)
+            .unwrap()
+    };
+    for weights in [None, Some([1.0; 4]), Some([2.0; 4])] {
+        let square = turned_wall(0.0, 0.0, weights);
+        for side in [BoxSide::UMin, BoxSide::VMin] {
+            let exact = square.distance_is_uniform(&kk, side, Continuity::Natural);
+            assert!(!exact.unwrap(), "{weights:?} {side:?}");
+        }
+        assert!(
+            square.may_grow_from_inside(&kk, within).unwrap(),
+            "{weights:?}"
+        );
+        for (by, end, past) in [(30.0, 180.0, false), (200.0, 350.0, true)] {
+            let made = grown(&square, by);
+            let made = made.unwrap_or_else(|| panic!("{weights:?} {by}"));
+            let want = Extent2d::from_bounds(0.0, 0.0, 1.0, end);
+            assert!(made.rect.are_equal(&want, 1e-6), "{by}: {:?}", made.rect);
+            assert_eq!(made.past.is_some(), past, "{weights:?} {by}");
+        }
+        for (climb, lean) in [(1e-3, 0.0), (0.0, 1e-3)] {
+            let off = turned_wall(climb, lean, weights);
+            let row = format!("{weights:?} {climb} {lean}");
+            assert!(!off.may_grow_from_inside(&kk, within).unwrap(), "{row}");
+            assert!(grown(&off, 30.0).is_none(), "{row}");
+        }
+    }
+    let rational = turned_wall(0.0, 0.0, Some([1.0, 1.5, 1.0, 1.0]));
+    assert!(!rational.may_grow_from_inside(&kk, within).unwrap());
+    assert!(grown(&rational, 30.0).is_none());
+}
+
+/// A turned wall with one weight on every point is told as one without weights is, also once it was
+/// carried on: extended down by 50 it is still a drawn wall, and a side of it moved 40 along its
+/// curve is one distance to a tenth of a tolerance, which a wall that leans is not. Carried up by
+/// 50, to 350, it has left the plane 320 up for good, and not the one 400 up, ahead of it. A wall
+/// whose weights differ is told neither.
+#[test]
+fn a_wall_with_one_weight_is_read_as_one_without() {
+    let kk = k();
+    let natural = Continuity::Natural;
+    let carried = |s: &Surface, side: BoxSide| {
+        let made = s.extended_by_distance(&kk, &dom(s), side, natural, 50.0);
+        made.unwrap().unwrap()
+    };
+    let one_distance = |s: &Surface| {
+        s.can_extend_rectangular_side_within(&kk, &dom(s), BoxSide::UMin, natural, 40.0, 1e-7)
+            .unwrap()
+    };
+    let up = turned(Vec3::Z) - turned(Vec3::ZERO);
+    let passed = |s: &Surface, height: f64| {
+        let plane = Behind::Plane {
+            origin: turned(Vec3::new(0.0, 0.0, height)),
+            normal: up,
+        };
+        carried(s, BoxSide::VMax)
+            .runs_clear_of(&kk, BoxSide::VMax, plane, 1e-5, 1000.0)
+            .unwrap()
+    };
+    for weights in [None, Some([1.0; 4]), Some([2.0; 4])] {
+        let wall = turned_wall(0.0, 0.0, weights);
+        assert!(one_distance(&wall), "{weights:?}");
+        let down = carried(&wall, BoxSide::VMin).surface;
+        assert!(one_distance(&down), "{weights:?}: carried on");
+        let leans = turned_wall(1e-3, 0.0, weights);
+        assert!(!one_distance(&leans), "{weights:?}: leaning");
+        assert!(passed(&wall, 320.0), "{weights:?}");
+        assert!(!passed(&wall, 400.0), "{weights:?}");
+    }
+    let rational = turned_wall(0.0, 0.0, Some([1.0, 1.5, 1.0, 1.0]));
+    assert!(!one_distance(&rational));
+    assert!(!passed(&rational, 320.0));
 }

@@ -9,6 +9,8 @@ use crate::math::det;
 use crate::math::Vec3;
 use crate::nurbs::b_spline_curve::{BSplineCurve, BSplineCurveForm, CanonicalData, KnotType};
 use crate::primitive::api_primitives::{create_cylinder, create_plane, create_sphere};
+use crate::surface::extend::Continuity;
+use crate::surface::side::BoxSide;
 use crate::topology::Brep;
 
 /// The surface and parameter box of `b`'s face whose surface `on` accepts a point of.
@@ -1051,6 +1053,627 @@ fn an_arc_about_a_point_on_a_sphere_is_the_small_circle() {
         "{:?}",
         ends[1]
     );
+}
+
+/// The surface of the cone of radius `15 - z / 2` about z, z from 0 to `h` (its apex at z = 30),
+/// over `turn` degrees; as its B-spline form with `spline`.
+fn cone(k: &Kernel, turn: f64, h: f64, spline: bool) -> (Surface, Extent2d) {
+    cone_to(k, turn, (h, 15.0 - 0.5 * h), spline)
+}
+
+/// The cone of radius 15 at z = 0 and `top` at z = `h`, over `turn` degrees (its B-spline form with
+/// `spline`), and its box.
+fn cone_to(k: &Kernel, turn: f64, (h, top): (f64, f64), spline: bool) -> (Surface, Extent2d) {
+    use crate::geom::axis2_placement::Axis2Placement;
+    use crate::surface::cone::Cone;
+    let pl = Axis2Placement::new(Vec3::ZERO, Vec3::X, Vec3::Y);
+    let mut c = Cone::create_canonical(k, &pl, 15.0, top, h, false, false).unwrap();
+    c.adjust_step_uv_domain(k, &Extent2d::from_bounds(0.0, 0.0, turn, h))
+        .unwrap();
+    let mut s = Surface::from(c);
+    if spline {
+        s = Surface::from(
+            crate::blend::fillet_section::station::as_b_spline(k, &s)
+                .unwrap()
+                .unwrap()
+                .into_owned(),
+        );
+    }
+    let dom = s.natural_uv_domain_with_nurb(k).unwrap();
+    (s, dom)
+}
+
+/// On the cone of radius `15 - z / 2` (half angle a, sin a = 1 / sqrt 5, a ruling sqrt(5) / 2 long
+/// per unit of height) the geodesic from (15, 0, 0) leaving square to the ruling there is, unrolled
+/// about the apex, the tangent of the circle of radius `L = 15 sqrt 5`: `s` along, it is
+/// `L' = sqrt(L^2 + s^2)` from the apex, at radius `L' / sqrt 5` and the angle
+/// `atan(s / L) sqrt 5`. It runs down the cone, out of a surface that starts at z = 0, so it is
+/// taken from (10, 0, 10) (`L = 10 sqrt 5`) here, 12 long: 2.7 down. None is marched for it,
+/// also on the B-spline form.
+#[test]
+fn a_geodesic_of_a_cone_is_the_unrolled_line() {
+    let root5 = 5.0_f64.sqrt();
+    for spline in [false, true] {
+        let k = Kernel::default();
+        let (s, dom) = cone(&k, 180.0, 20.0, spline);
+        let from = Vec3::new(10.0, 0.0, 10.0);
+        let g = geodesic_from(&k, &s, &dom, from, Vec3::Y, 12.0, 1e-7).unwrap();
+        assert_eq!(k.work_counters.geodesics_integrated(), 0, "{spline}");
+        assert!(k.work_counters.geodesics_unrolled() > 0, "{spline}");
+        let slant = 10.0 * root5;
+        for i in 0..=48 {
+            let run = 12.0 * f64::from(i) / 48.0;
+            let r = det::hypot(slant, run) / root5;
+            let th = det::atan(run / slant) * root5;
+            let want = Vec3::new(r * det::cos(th), r * det::sin(th), 30.0 - 2.0 * r);
+            let p = g.curve.evaluate_point(&k, run).unwrap();
+            assert!(
+                p.distance(want) <= 1e-6,
+                "{spline} {run}: {p:?} vs {want:?}"
+            );
+        }
+    }
+}
+
+/// The half cylinder of radius 10 about z, z from 0 to 20, on the side y > 0, as its B-spline
+/// form.
+fn half_cylinder(k: &Kernel) -> Surface {
+    use crate::geom::axis2_placement::Axis2Placement;
+    use crate::surface::cone::Cone;
+    let pl = Axis2Placement::new(Vec3::ZERO, Vec3::X, Vec3::Y);
+    let mut c = Cone::create_canonical(k, &pl, 10.0, 10.0, 20.0, false, false).unwrap();
+    c.adjust_step_uv_domain(k, &Extent2d::from_bounds(0.0, 0.0, 180.0, 20.0))
+        .unwrap();
+    let form = crate::blend::fillet_section::station::as_b_spline(k, &Surface::from(c))
+        .unwrap()
+        .unwrap()
+        .into_owned();
+    Surface::from(form)
+}
+
+/// A cylinder kept as a B-spline and carried on 4 past its sides along its rulings, round its axis,
+/// and both, as the sheet a trim is grown on is: it has a joint where each side was, and is still
+/// unrolled (#43241). From (0, 10, 10), on a knot of the circle, the geodesic leaving at
+/// 30 degrees to it is the helix `(-10 sin(s c / 10), 10 cos(s c / 10), 10 + s / 2)`,
+/// `c = cos 30`: 10 long it turns by 0.87, of the 1.57 the half circle has left there, and climbs 5
+/// of the 10 left. No geodesic is marched for it.
+#[test]
+fn a_cylinder_carried_on_as_a_spline_is_still_unrolled() {
+    let c = det::cos(std::f64::consts::FRAC_PI_6);
+    let (along, round) = (
+        [BoxSide::VMin, BoxSide::VMax],
+        [BoxSide::UMin, BoxSide::UMax],
+    );
+    for sides in [&along[..], &round[..], &BoxSide::ALL[..]] {
+        let k = Kernel::default();
+        let grown = half_cylinder(&k)
+            .extended_sides(&k, sides, Continuity::Natural, 4.0)
+            .unwrap()
+            .surface;
+        let dom = grown.natural_uv_domain_with_nurb(&k).unwrap();
+        k.work_counters.reset();
+        let from = Vec3::new(0.0, 10.0, 10.0);
+        let way = Vec3::new(-c, 0.0, 0.5);
+        let g = geodesic_from(&k, &grown, &dom, from, way, 10.0, 1e-7).unwrap();
+        assert_eq!(k.work_counters.geodesics_integrated(), 0, "{sides:?}");
+        assert!(k.work_counters.geodesics_unrolled() > 0, "{sides:?}");
+        for i in 0..=40 {
+            let run = f64::from(i) / 4.0;
+            let (sin, cos) = det::sin_cos(run * c / 10.0);
+            let want = Vec3::new(-10.0 * sin, 10.0 * cos, 10.0 + 0.5 * run);
+            let p = g.curve.evaluate_point(&k, run).unwrap();
+            assert!(
+                p.distance(want) <= 1e-6,
+                "{sides:?} {run}: {p:?} vs {want:?}"
+            );
+        }
+    }
+}
+
+/// The same for a cone kept as a B-spline, its radius `15 - z / 2`: from (0, 10, 10), `10 sqrt 5`
+/// from the apex, the geodesic leaving square to the ruling is `s` along at
+/// `L' = sqrt(500 + s^2)` from it, so at radius `r = L' / sqrt 5`, height `30 - 2 r` and turned
+/// `atan(s / (10 sqrt 5)) sqrt 5`: after 12 at radius 11.35 and height 7.3, turned 1.10 of the 1.57
+/// left.
+#[test]
+fn a_cone_carried_on_as_a_spline_is_still_unrolled() {
+    let root5 = 5.0_f64.sqrt();
+    let slant = 10.0 * root5;
+    let (along, round) = (
+        [BoxSide::VMin, BoxSide::VMax],
+        [BoxSide::UMin, BoxSide::UMax],
+    );
+    for sides in [&along[..], &round[..], &BoxSide::ALL[..]] {
+        let k = Kernel::default();
+        let (s, _) = cone(&k, 180.0, 20.0, true);
+        let grown = s
+            .extended_sides(&k, sides, Continuity::Natural, 4.0)
+            .unwrap()
+            .surface;
+        let dom = grown.natural_uv_domain_with_nurb(&k).unwrap();
+        k.work_counters.reset();
+        let from = Vec3::new(0.0, 10.0, 10.0);
+        let g = geodesic_from(&k, &grown, &dom, from, -Vec3::X, 12.0, 1e-7).unwrap();
+        assert_eq!(k.work_counters.geodesics_integrated(), 0, "{sides:?}");
+        assert!(k.work_counters.geodesics_unrolled() > 0, "{sides:?}");
+        for i in 0..=48 {
+            let run = f64::from(i) / 4.0;
+            let r = det::hypot(slant, run) / root5;
+            let (sin, cos) = det::sin_cos(det::atan(run / slant) * root5);
+            let want = Vec3::new(-r * sin, r * cos, 30.0 - 2.0 * r);
+            let p = g.curve.evaluate_point(&k, run).unwrap();
+            assert!(
+                p.distance(want) <= 1e-6,
+                "{sides:?} {run}: {p:?} vs {want:?}"
+            );
+        }
+    }
+}
+
+/// A cone kept as a B-spline and carried on 14 along its rulings runs through its apex, as the sheet
+/// a trim near the top is grown on does: the part on this side of the apex is still unrolled. The
+/// cones are 15 wide at the bottom and 5 at the top, 20 and 5 high, so the radius falls by
+/// `t` = 1/2 and 2 a unit of height; the apex is `5 / sin a` past the top along a ruling,
+/// `tan a = t`: 11.2 and 5.6. From the radius 10, `L = 10 / sin a` from the apex, the geodesic
+/// leaving square to the ruling is `s` along at `L' = sqrt(L^2 + s^2)`, at radius `L' sin a` and
+/// turned `atan(s / L) / sin a`: after 12 by 1.10 and 0.92, of the 1.57 left. A point past the apex
+/// is not on that part, though the one of this side's ruling nearest it can be: on the wide cone
+/// 6.6 up, for a point 9 up and 3 from the axis (taken in the half turn the sheet has here, where
+/// only its height tells; past the apex the sheet runs on in the opposite one).
+#[test]
+fn a_cone_carried_on_through_its_apex_is_unrolled_on_its_own_side() {
+    for (h, past) in [(20.0, 31.0), (5.0, 9.0)] {
+        let t = 10.0 / h;
+        let sin_a = t / det::hypot(1.0, t);
+        let slant = 10.0 / sin_a;
+        let along = [BoxSide::VMin, BoxSide::VMax];
+        let k = Kernel::default();
+        let (s, _) = cone_to(&k, 180.0, (h, 5.0), true);
+        let grown = s
+            .extended_sides(&k, &along, Continuity::Natural, 14.0)
+            .unwrap()
+            .surface;
+        let dom = grown.natural_uv_domain_with_nurb(&k).unwrap();
+        k.work_counters.reset();
+        let from = Vec3::new(0.0, 10.0, 0.5 * h);
+        let g = geodesic_from(&k, &grown, &dom, from, -Vec3::X, 12.0, 1e-7).unwrap();
+        assert_eq!(k.work_counters.geodesics_integrated(), 0, "{h}");
+        assert!(k.work_counters.geodesics_unrolled() > 0, "{h}");
+        for i in 0..=48 {
+            let run = f64::from(i) / 4.0;
+            let r = det::hypot(slant, run) * sin_a;
+            let (sin, cos) = det::sin_cos(det::atan(run / slant) / sin_a);
+            let want = Vec3::new(-r * sin, r * cos, (15.0 - r) / t);
+            let p = g.curve.evaluate_point(&k, run).unwrap();
+            assert!(p.distance(want) <= 1e-6, "{h} {run}: {p:?} vs {want:?}");
+        }
+        let shoot = Shoot::new(&k, &grown, &dom, None, 1.0, Side::Left, 1e-7).unwrap();
+        let chart = shoot.unrolled.as_ref().unwrap();
+        assert!(chart.start(from).is_some(), "{h}");
+        let beyond = Vec3::new(0.0, t * past - 15.0, past);
+        assert!(chart.start(beyond).is_none(), "{h}");
+    }
+}
+
+/// The other side of the apex of those two cones is unrolled too. A height `z` past it the radius is
+/// `t z - 15`: 1/2 and 3 at 31 and 9 up, where the ruling in the sheet's middle runs on at -y. A
+/// geodesic leaving square to it is, `s` along, at the radius `r = sqrt(L^2 + s^2) sin a`,
+/// `L` the start's radius over `sin a`, the height `(15 + r) / t`, and turned `atan(s / L) / sin a`:
+/// after 0.8 by 1.39 and 0.26 of the 1.57 left. The normal is the surface's own on both sides (the
+/// apex is 0.94 and 0.79 of the way up the sheet). A box that has its middle past the apex, and only
+/// its low end on the near side, answers there as well.
+#[test]
+fn a_cone_is_unrolled_on_the_far_side_of_its_apex_too() {
+    for (h, past, low, near) in [(20.0, 31.0, 0.92, 0.93), (5.0, 9.0, 0.6, 0.65)] {
+        let t = 10.0 / h;
+        let sin_a = t / det::hypot(1.0, t);
+        let along = [BoxSide::VMin, BoxSide::VMax];
+        let k = Kernel::default();
+        let (s, _) = cone_to(&k, 180.0, (h, 5.0), true);
+        let grown = s
+            .extended_sides(&k, &along, Continuity::Natural, 14.0)
+            .unwrap()
+            .surface;
+        let dom = grown.natural_uv_domain_with_nurb(&k).unwrap();
+        let start = t * past - 15.0;
+        let slant = start / sin_a;
+        k.work_counters.reset();
+        let from = Vec3::new(0.0, -start, past);
+        let g = geodesic_from(&k, &grown, &dom, from, -Vec3::X, 0.8, 1e-7).unwrap();
+        assert_eq!(k.work_counters.geodesics_integrated(), 0, "{h}");
+        assert!(k.work_counters.geodesics_unrolled() > 0, "{h}");
+        for i in 0..=16 {
+            let run = 0.8 * f64::from(i) / 16.0;
+            let r = det::hypot(slant, run) * sin_a;
+            let (sin, cos) = det::sin_cos(det::atan(run / slant) / sin_a);
+            let want = Vec3::new(-r * sin, -r * cos, (15.0 + r) / t);
+            let p = g.curve.evaluate_point(&k, run).unwrap();
+            assert!(p.distance(want) <= 1e-6, "{h} {run}: {p:?} vs {want:?}");
+        }
+        let (ui, vi) = (dom.u_interval(), dom.v_interval());
+        let high_box = Extent2d::from_bounds(ui.min(), vi.evaluate(low), ui.max(), vi.max());
+        for (dom, up) in [
+            (&dom, 0.1),
+            (&dom, 0.98),
+            (&high_box, near),
+            (&high_box, 0.98),
+        ] {
+            let shoot = Shoot::new(&k, &grown, dom, None, 1.0, Side::Left, 1e-7).unwrap();
+            let chart = shoot.unrolled.as_ref().unwrap();
+            let at = Point2::new(ui.evaluate(0.3), vi.evaluate(up));
+            let d = shoot.derivs(at, (0.0, 0.0)).unwrap();
+            let normal = d.su.cross(d.sv).unitize().unwrap();
+            let on = chart.start(d.p).unwrap();
+            assert!(on.p.distance(d.p) <= 1e-9, "{h} {up}: {:?}", on.p);
+            assert!(on.normal.distance(normal) <= 1e-9, "{h} {up}: {on:?}");
+        }
+    }
+}
+
+/// The half cylinder of radius 10 as a B-spline whose rows round the axis are moved up by
+/// `a x + b y` lies on the cylinder still (the move is linear, so it takes the control points with
+/// it), but its ends are slanted ellipses: its box is no range of heights, and it is not unrolled. Moved by
+/// `0.3 y` the circle's middle is level, so the directions there alone would not tell.
+#[test]
+fn a_cylinder_between_slanted_ends_is_not_unrolled() {
+    use crate::nurbs::b_spline_surface::BSplineSurface;
+    use crate::nurbs::math::CPoint;
+    use crate::nurbs::srf_basic::Surface as Net;
+    let half = std::f64::consts::FRAC_1_SQRT_2;
+    for (a, b, unrolled) in [(0.0, 0.0, true), (0.3, 0.0, false), (0.0, 0.3, false)] {
+        let rows = [
+            (10.0, 0.0, 1.0),
+            (10.0, 10.0, half),
+            (0.0, 10.0, 1.0),
+            (-10.0, 10.0, half),
+            (-10.0, 0.0, 1.0),
+        ]
+        .iter()
+        .map(|&(x, y, w)| {
+            let up = a * x + b * y;
+            let at = |z: f64| CPoint::new(x * w, y * w, (z + up) * w, w);
+            vec![at(0.0), at(20.0)]
+        })
+        .collect();
+        let round = vec![0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 2.0];
+        let net = Net::new(rows, 2, 1, round, vec![0.0, 0.0, 1.0, 1.0]).unwrap();
+        let k = Kernel::default();
+        let s = Surface::from(BSplineSurface::from_gw_nurb(&net));
+        let dom = s.natural_uv_domain_with_nurb(&k).unwrap();
+        let shoot = Shoot::new(&k, &s, &dom, None, 1.0, Side::Left, 1e-7).unwrap();
+        assert_eq!(shoot.unrolled.is_some(), unrolled, "{a} {b}");
+    }
+}
+
+/// A box whose middle is a rounding off a knot of the circle: the first angle read from it is a
+/// rounding too, of either sign, and says nothing of the way round. The half cylinder's box, its
+/// high end round the axis taken in by some units in the last place, is still unrolled.
+#[test]
+fn a_box_whose_middle_is_a_rounding_off_a_knot_is_unrolled() {
+    let k = Kernel::default();
+    let s = half_cylinder(&k);
+    let whole = s.natural_uv_domain_with_nurb(&k).unwrap();
+    let round_u = {
+        let (_, su, _) = s
+            .evaluate_1st_derivatives(&k, whole.mid(), false, false)
+            .unwrap();
+        su.z.abs() < 1e-9 * su.length()
+    };
+    for ulps in 0..8 {
+        let less = 1.0 - f64::from(ulps) * f64::EPSILON;
+        let (lo, mut hi) = (whole.min(), whole.max());
+        if round_u {
+            hi.x *= less;
+        } else {
+            hi.y *= less;
+        }
+        let dom = Extent2d::from_bounds(lo.x, lo.y, hi.x, hi.y);
+        let shoot = Shoot::new(&k, &s, &dom, None, 1.0, Side::Left, 1e-7).unwrap();
+        assert!(shoot.unrolled.is_some(), "{ulps}");
+    }
+}
+
+/// A march that starts a rounding short of a knot line, or comes to one after whole turns, reads
+/// the span it runs into from its first stage on; reading the span behind there, it ended 2e-4 off.
+/// And the last stage of the step that ends on the line reads the span it comes from, also past the
+/// seam, where the line's copy taken back a period can lie a rounding past the line: reading the
+/// span ahead there, the long one below ended 0.0134 short. By hand its end is good to 2e-10: a
+/// circle's quarter takes 538 of the 4096 steps, of a rule of the fourth order.
+/// Against the helix, which with `R` the radius turns by `s cos a / R` and climbs `s sin a` over a
+/// run `s` at the angle `a` to the circle, `a` = 5 degrees either way up and both ways round: on the
+/// half cylinder (`R` = 10) from its middle knot and some units in the last place to either side,
+/// 12 long (1.2 of the 1.57 left, 1 up); and on the whole one (`R` = 5, 10 high) 60 long from off a
+/// knot (11.95, nearly two turns, over its seam; 5.2 up, so from 2 above its foot).
+#[test]
+fn a_march_from_a_knot_reads_the_span_it_runs_into() {
+    let k = Kernel::default();
+    let (whole, whole_dom) = {
+        let mut k = Kernel::default();
+        wall(&mut k)
+    };
+    let half = half_cylinder(&k);
+    let half_dom = half.natural_uv_domain_with_nurb(&k).unwrap();
+    let check = |s: &Surface, dom: &Extent2d, at: Point2, up: &[f64], length: f64| {
+        let shoot = Shoot::new(&k, s, dom, None, length, Side::Left, 1e-7).unwrap();
+        let d = shoot.derivs(at, (0.0, 0.0)).unwrap();
+        let out = Vec3::new(d.p.x, d.p.y, 0.0);
+        let radius = out.length();
+        for &climb in up {
+            for way in [1.0, -1.0] {
+                let round = Vec3::Z.cross(out) * (way / radius);
+                let (sin, cos) = det::sin_cos(climb.to_radians());
+                let w = round * cos + Vec3::Z * sin;
+                let (a, b) = Shoot::parameter_direction(&d, w).unwrap();
+                let (end, _, stopped) = shoot
+                    .integrate_over([at.x, at.y, a, b], 4096, length)
+                    .unwrap();
+                assert!(stopped.is_none(), "{at:?} {climb} {way}");
+                let p = shoot.derivs(end, (0.0, 0.0)).unwrap().p;
+                let (turn_sin, turn_cos) = det::sin_cos(length * cos / radius);
+                let want =
+                    out * turn_cos + round * (radius * turn_sin) + Vec3::Z * (d.p.z + length * sin);
+                assert!(
+                    p.distance(want) <= 1e-7,
+                    "{at:?} {climb} {way}: {p:?} vs {want:?}"
+                );
+            }
+        }
+    };
+    let mid = half_dom.mid();
+    let round_u = {
+        let (_, su, _) = half
+            .evaluate_1st_derivatives(&k, mid, false, false)
+            .unwrap();
+        su.z.abs() < 1e-9 * su.length()
+    };
+    for ulps in -3..=3 {
+        let by = 1.0 + f64::from(ulps) * f64::EPSILON;
+        let at = if round_u {
+            Point2::new(mid.x * by, mid.y)
+        } else {
+            Point2::new(mid.x, mid.y * by)
+        };
+        check(&half, &half_dom, at, &[5.0, -5.0], 12.0);
+    }
+    let low = |t: f64| {
+        let at = |u: f64, v: f64| {
+            Point2::new(
+                whole_dom.u_interval().evaluate(u),
+                whole_dom.v_interval().evaluate(v),
+            )
+        };
+        let (_, su, _) = whole
+            .evaluate_1st_derivatives(&k, at(t, 0.5), false, false)
+            .unwrap();
+        if su.z.abs() < 1e-9 * su.length() {
+            at(t, 0.2)
+        } else {
+            at(0.2, t)
+        }
+    };
+    check(&whole, &whole_dom, low(0.47), &[5.0], 60.0);
+}
+
+/// A step's later stage at a knot of the whole cylinder's circle, turns past the seam, reads the span
+/// the step comes from: on the knot's copy and some units in the last place to either side, both ways
+/// round. There the rate of the round parameter's speed is what it is just short of the knot inside
+/// that span, and not what it is just past it: a circle's rational quarters speed up and slow down
+/// about their middles, so at a knot the two are of opposite signs.
+#[test]
+fn a_stage_at_a_knot_turns_past_the_seam_reads_the_span_it_comes_from() {
+    let mut k = Kernel::default();
+    let (s, dom) = wall(&mut k);
+    let shoot = Shoot::new(&k, &s, &dom, None, 1.0, Side::Left, 1e-7).unwrap();
+    let round_u = {
+        let (_, su, _) = s
+            .evaluate_1st_derivatives(&k, dom.mid(), false, false)
+            .unwrap();
+        su.z.abs() < 1e-9 * su.length()
+    };
+    let (knots, period) = if round_u {
+        (&shoot.knots.0, shoot.periods.0)
+    } else {
+        (&shoot.knots.1, shoot.periods.1)
+    };
+    assert!(period > 0.0 && !knots.is_empty());
+    let round = if round_u {
+        dom.u_interval()
+    } else {
+        dom.v_interval()
+    };
+    // the state at `x` round, going round at `speed`, and the rate of that speed there
+    let state = |x: f64, speed: f64| {
+        if round_u {
+            [x, dom.v_interval().evaluate(0.3), speed, 0.0]
+        } else {
+            [dom.u_interval().evaluate(0.3), x, 0.0, speed]
+        }
+    };
+    let rate = |x: f64, from: f64, speed: f64| {
+        let [_, _, a, b] = shoot
+            .rate(state(x, speed), state(from, speed), None)
+            .unwrap()
+            .unwrap();
+        if round_u {
+            a
+        } else {
+            b
+        }
+    };
+    for &knot in knots {
+        for way in [1.0, -1.0] {
+            let speed = 0.1 * way * period;
+            let beside = |by: f64| {
+                // (a whole turn on where it lies beside the box: a hair outside reads as inside)
+                let x = knot + by * way * period;
+                let x = if x < round.min() {
+                    x + period
+                } else if x > round.max() {
+                    x - period
+                } else {
+                    x
+                };
+                rate(x, x, speed)
+            };
+            let (want, wrong) = (beside(-1e-7), beside(1e-7));
+            assert!((want - wrong).abs() > 1e-2 * period, "{knot} {way}");
+            for turns in [-3.0, -2.0, -1.0, 1.0, 2.0, 3.0] {
+                let copy = knot + turns * period;
+                for ulps in -2..=2 {
+                    let x = copy * (1.0 + f64::from(ulps) * f64::EPSILON);
+                    let got = rate(x, copy - 0.01 * way * period, speed);
+                    assert!(
+                        (got - want).abs() <= 1e-5 * period,
+                        "{knot} {way} {turns} {ulps}: {got} vs {want}, {wrong} past it"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// The unrolled ends against the marched ones, on the same cone and cylinder: one shot each way
+/// round from the same point, the chart taken away for the second. They agree to the settling, the
+/// carried tangent too; also a length that stops at the box, across its top and at its side.
+///
+/// On the cylinder a long one goes round over many knots of the circle, with too few steps here to
+/// settle. Its end is held against the helix instead: with `R` the radius, a run `s` at the
+/// angle `a` to the circle turns by `s cos a / R` and climbs `s sin a`.
+#[test]
+fn an_unrolled_geodesic_is_the_marched_one() {
+    let k = Kernel::default();
+    let cylinder = {
+        let mut k = Kernel::default();
+        wall(&mut k)
+    };
+    for (round, (s, dom)) in [
+        (false, cone(&k, 150.0, 20.0, false)),
+        (false, cone(&k, 150.0, 20.0, true)),
+        (true, cylinder),
+    ] {
+        // (off the middle, a knot of the circle:
+        // [`a_march_from_a_knot_reads_the_span_it_runs_into`])
+        let mid = Point2::new(dom.u_interval().evaluate(0.47), dom.mid().y);
+        let start = s.evaluate_point(&k, mid).unwrap();
+        let mut shoot = Shoot::new(&k, &s, &dom, None, 1.0, Side::Left, 1e-7).unwrap();
+        let d = shoot.derivs(mid, (0.0, 0.0)).unwrap();
+        let (eu, ev) = (d.su.unitize().unwrap(), d.sv.unitize().unwrap());
+        let chart = shoot.unrolled.take().unwrap();
+        let from = chart.start(start).unwrap();
+        for i in 0..12 {
+            // (kept off the circle by 5 degrees: round the whole cylinder it never leaves)
+            let turn = (5.0 + 30.0 * f64::from(i)).to_radians();
+            let w = eu * det::cos(turn) + ev * det::sin(turn);
+            let (a, b) = Shoot::parameter_direction(&d, w).unwrap();
+            for length in [2.0, 100.0] {
+                let marched = shoot
+                    .integrate_over([mid.x, mid.y, a, b], 512, length)
+                    .unwrap();
+                let there = shoot
+                    .derivs(marched.0, (-(marched.1).0, -(marched.1).1))
+                    .unwrap();
+                let along = there.su * (marched.1).0 + there.sv * (marched.1).1;
+                let (end, ran) = shoot
+                    .unrolled_to_side(&chart, &from, w, length)
+                    .unwrap()
+                    .unwrap();
+                if round {
+                    let run = ran.unwrap_or(length);
+                    let (sin, cos) = det::sin_cos(run * w.dot(eu) / 5.0);
+                    let out = Vec3::new(start.x, start.y, 0.0);
+                    let want = out * cos + eu * (5.0 * sin) + Vec3::Z * (start.z + run * w.z);
+                    assert!(
+                        end.p.distance(want) <= 1e-9,
+                        "{i} {length}: {end:?} vs {want:?}"
+                    );
+                    assert!(ran.is_none() || ((want.z - 5.0).abs() - 5.0).abs() <= 1e-9);
+                    continue;
+                }
+                assert_eq!(ran.is_some(), marched.2.is_some(), "{i} {length}");
+                if let (Some(x), Some(y)) = (ran, marched.2) {
+                    assert!((x - y).abs() <= 1e-6, "{i}: {x} vs {y}");
+                }
+                assert!(
+                    end.p.distance(there.p) <= 1e-6,
+                    "{i} {length}: {end:?} vs {:?}, {:?} from {mid:?}",
+                    there.p,
+                    marched.0
+                );
+                assert!(end.along.distance(along) <= 1e-6, "{i} {length}: {end:?}");
+                let n = there.su.cross(there.sv).unitize().unwrap();
+                assert!(end.normal.distance(n) <= 1e-6, "{i} {length}: {end:?}");
+            }
+        }
+    }
+}
+
+/// Straight up a cone whose box runs to a hundredth of its apex, a geodesic asked past it stops at
+/// the box's top. One that would pass the apex, or a surface that is no plane, cylinder or cone, is
+/// not answered in closed form.
+#[test]
+fn an_apex_or_another_surface_is_left_to_the_march() {
+    let k = Kernel::default();
+    let (s, dom) = cone(&k, 180.0, 29.99, false);
+    let shoot = Shoot::new(&k, &s, &dom, None, 1.0, Side::Left, 1e-3).unwrap();
+    let chart = shoot.unrolled.as_ref().unwrap();
+    let from = chart.start(Vec3::new(0.0, 10.0, 10.0)).unwrap();
+    let up = Vec3::new(0.0, -0.5, 1.0);
+    let hyp = 0.5 * 5.0_f64.sqrt();
+    let (run, _) = chart.exit(&from, up).unwrap();
+    assert!((run - 19.99 * hyp).abs() <= 1e-9, "{run}");
+    assert!(chart.end(&from, up, 20.0 * hyp).is_none());
+    assert!(chart.end(&from, up, 19.0 * hyp).is_some());
+    let mut k = Kernel::default();
+    let b = create_sphere(&mut k, Point3::ZERO, 10.0).unwrap();
+    let (s, dom) = face_of(&b, |_, _| true);
+    let shoot = Shoot::new(&k, &s, &dom, None, 1.0, Side::Left, 1e-7).unwrap();
+    assert!(shoot.unrolled.is_none());
+}
+
+/// Close by the apex and round it (#43241). On the whole cone of radius `15 - z / 2` the geodesic
+/// from (10, 0, 10), `10 sqrt 5` from the apex, that passes the apex 2 off is nearest it after
+/// `n = sqrt(500 - 4)`. After 50 it is `sqrt(4 + (50 - n)^2)` from the apex and has turned, unrolled,
+/// `atan(n / 2) + atan((50 - n) / 2)`, times sqrt 5 round the axis: 6.66, more than a full turn. The
+/// cone's bottom, `15 sqrt 5` from the apex, it meets after `n + sqrt(1125 - 4)`. Where the box ends
+/// at z = 20, `5 sqrt 5` from the apex, it leaves across that end after `n - 11`, however near the
+/// box its end would lie again.
+#[test]
+fn a_geodesic_close_by_the_apex_turns_more_than_once_round() {
+    let k = Kernel::default();
+    let root5 = 5.0_f64.sqrt();
+    let near = 496.0_f64.sqrt();
+    // up the ruling there, toward the apex, is (-1, 0, 2) / sqrt 5
+    let up = Vec3::new(-1.0, 0.0, 2.0) * (1.0 / root5);
+    let w = up * (near / (10.0 * root5)) + Vec3::Y * (2.0 / (10.0 * root5));
+    let (s, dom) = cone(&k, 360.0, 29.0, false);
+    let shoot = Shoot::new(&k, &s, &dom, None, 50.0, Side::Left, 1e-6).unwrap();
+    let chart = shoot.unrolled.as_ref().unwrap();
+    let from = chart.start(Vec3::new(10.0, 0.0, 10.0)).unwrap();
+    let end = chart.end(&from, w, 50.0).unwrap();
+    let past = 50.0 - near;
+    let r = det::hypot(2.0, past) / root5;
+    let turn = (det::atan(near / 2.0) + det::atan(past / 2.0)) * root5;
+    assert!(turn > std::f64::consts::TAU, "{turn}");
+    let want = Vec3::new(r * det::cos(turn), r * det::sin(turn), 30.0 - 2.0 * r);
+    assert!(end.p.distance(want) <= 1e-9, "{end:?} vs {want:?}");
+    assert!((end.along.length() - 1.0).abs() <= 1e-12, "{end:?}");
+    let (run, _) = chart.exit(&from, w).unwrap();
+    assert!((run - (near + 1121.0_f64.sqrt())).abs() <= 1e-9, "{run}");
+
+    let (s, dom) = cone(&k, 360.0, 20.0, false);
+    let shoot = Shoot::new(&k, &s, &dom, None, 50.0, Side::Left, 1e-6).unwrap();
+    let chart = shoot.unrolled.as_ref().unwrap();
+    let from = chart.start(Vec3::new(10.0, 0.0, 10.0)).unwrap();
+    assert!(chart.end(&from, w, 50.0).is_none());
+    let (end, ran) = shoot
+        .unrolled_to_side(chart, &from, w, 50.0)
+        .unwrap()
+        .unwrap();
+    assert!(
+        ran.is_some_and(|ran| (ran - (near - 11.0)).abs() <= 1e-9),
+        "{ran:?}"
+    );
+    assert!((end.p.z - 20.0).abs() <= 1e-9, "{end:?}");
 }
 
 /// Directions the same or opposite have no short way round; a radius or tolerance that is not

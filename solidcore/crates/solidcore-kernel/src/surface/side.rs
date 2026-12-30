@@ -93,6 +93,19 @@ impl BoxSide {
             Self::VMax => dom.max().y,
         }
     }
+
+    /// The rectangle `face` with only this boundary moved to the corresponding end of
+    /// `extended`. The other three boundaries stay where the face's trims put them.
+    #[must_use]
+    pub fn extended_box(self, face: &Extent2d, extended: &Extent2d) -> Extent2d {
+        let (lo, hi) = (face.min(), face.max());
+        match self {
+            Self::UMin => Extent2d::from_bounds(extended.min().x, lo.y, hi.x, hi.y),
+            Self::UMax => Extent2d::from_bounds(lo.x, lo.y, extended.max().x, hi.y),
+            Self::VMin => Extent2d::from_bounds(lo.x, extended.min().y, hi.x, hi.y),
+            Self::VMax => Extent2d::from_bounds(lo.x, lo.y, hi.x, extended.max().y),
+        }
+    }
 }
 
 /// A length across a side ([`Surface::length_across_side`]): its certified enclosure, and

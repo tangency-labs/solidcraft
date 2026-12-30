@@ -4077,7 +4077,7 @@ fn kept_cells<'a>(shown: &Traced, picks: &'a [Vec3], tools: &[(&Traced, &'a [Vec
     };
     if picks.len() <= 1 {
         let cells = vec![(cut_through(keep_of(picks))?, keep_of(picks))];
-        return Ok(KeptCells { drawn, shown, tools, cells });
+        return Ok(KeptCells { drawn, shown, tools, cells, changes: 0 });
     }
     // Within a few millionths of the surface's size, a point lies on a piece already kept.
     let tolerance = 4e-6 * shown.body.size().max(1e-9);
@@ -4090,7 +4090,7 @@ fn kept_cells<'a>(shown: &Traced, picks: &'a [Vec3], tools: &[(&Traced, &'a [Vec
             cells.push((cut_through(keep)?, keep));
         }
     }
-    Ok(KeptCells { drawn, shown, tools, cells })
+    Ok(KeptCells { drawn, shown, tools, cells, changes: 0 })
 }
 
 /// What the cuts of a [`several_trim`] kept of one of its surfaces ([`kept_cells`]).
@@ -4103,6 +4103,8 @@ struct KeptCells<'a> {
     tools: Vec<(Traced, &'a [Vec3])>,
     /// The pieces, each with what it was kept by.
     cells: Vec<(Traced, kernel::TrimKeep<'a>)>,
+    /// How often a piece was changed since: pieces with the same count are the same pieces.
+    changes: usize,
 }
 
 impl KeptCells<'_> {
@@ -4125,7 +4127,10 @@ impl KeptCells<'_> {
         for (cell, own) in &mut self.cells {
             let again = kernel::mutual_trim_part(&cell.body, &self.shown.body, tool, *own, keep, false, kernel::ShortSides::Nearest);
             match again.map_err(DocError::from) {
-                Ok((made, ..)) => *cell = Traced::step(made, &[&*cell]),
+                Ok((made, ..)) => {
+                    *cell = Traced::step(made, &[&*cell]);
+                    self.changes += 1;
+                }
                 Err(e) if stopped(&e) => return Err(e),
                 Err(e) => refused = Some(e),
             }
@@ -4150,6 +4155,7 @@ impl KeptCells<'_> {
         }
         if let Some(slot) = self.cells.get_mut(cell) {
             slot.0 = cut;
+            self.changes += 1;
         }
         Ok(None)
     }
@@ -4159,13 +4165,29 @@ impl KeptCells<'_> {
 /// to each other surface it no longer reaches ([`kernel::kept_ends_to_meet`], #42906): the whole
 /// surface reached it, by an end that was cut away, and the end that is kept stops short. Each pair
 /// of pieces is asked, and once more while pieces are still extended, as one extended can be what
-/// another comes down on. An end that can't be extended is said, not left short in silence.
+/// another comes down on; a pair none of whose pieces changed since it was asked has the same answer
+/// (what each was cut from never changes here), so it isn't asked again (#43241). An end that can't
+/// be extended is said, not left short in silence.
 fn meet_with_kept_ends(kept: &mut [KeptCells], names: &[&str], sides: &SeamSides) -> Result<()> {
+    // For each pair, in the order asked: how often its pieces had changed when it was last asked,
+    // and what was said of its ends.
+    let mut asked: Vec<Option<([usize; 2], Vec<String>)>> = vec![None; kept.len() * kept.len()];
     for turn in 1..=kept.len() {
-        let (mut extended, mut short) = (false, Vec::new());
+        let (mut extended, mut short) = (false, Vec::<String>::new());
         for a in 0..kept.len() {
             for b in a + 1..kept.len() {
-                extended |= pair_with_kept_ends(kept, [a, b], names, &mut short)?;
+                let now = [a, b].map(|k| kept.get(k).map_or(0, |x| x.changes));
+                let Some(before) = asked.get_mut(a * kept.len() + b) else { continue };
+                if before.as_ref().is_none_or(|(then, _)| *then != now) {
+                    let mut said = Vec::new();
+                    extended |= pair_with_kept_ends(kept, [a, b], names, &mut said)?;
+                    *before = Some((now, said));
+                }
+                for note in before.iter().flat_map(|(_, said)| said) {
+                    if !short.contains(note) {
+                        short.push(note.clone());
+                    }
+                }
             }
         }
         if !extended || turn == kept.len() {

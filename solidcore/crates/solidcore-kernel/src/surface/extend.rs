@@ -279,6 +279,152 @@ impl Surface {
             && n.max().x == dom.max().x
             && n.max().y == dom.max().y)
     }
+
+    /// Whether a rectangular subface can grow naturally past `side` by the whole-box
+    /// construction. Only shortening perpendicular to the growth is allowed: both ends
+    /// along the growth must still be the support's ends. On an orthogonal translation
+    /// product, the parameter lines are geodesics square to the boundary, so this is
+    /// also the constant-distance trim construction. The caller must establish that
+    /// the face really is the rectangle `dom`, without holes.
+    ///
+    /// # Errors
+    ///
+    /// Those of the natural box and exact uniform-distance queries.
+    pub fn can_extend_rectangular_side(
+        &self,
+        k: &Kernel,
+        dom: &Extent2d,
+        side: BoxSide,
+        how: Continuity,
+    ) -> Result<bool> {
+        Ok(self.spans_to_its_ends(k, dom, side, how)? && self.distance_is_uniform(k, side, how)?)
+    }
+
+    /// [`Surface::can_extend_rectangular_side`] for the one extension by `distance`, on a
+    /// surface that may be off the exact product by rounding: its extension is no more than
+    /// `within` from what the exact one's would be ([`Surface::extends_uniformly`]).
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Surface::can_extend_rectangular_side`] and [`Surface::extends_uniformly`].
+    pub fn can_extend_rectangular_side_within(
+        &self,
+        k: &Kernel,
+        dom: &Extent2d,
+        side: BoxSide,
+        how: Continuity,
+        distance: f64,
+        within: f64,
+    ) -> Result<bool> {
+        Ok(self.spans_to_its_ends(k, dom, side, how)?
+            && self.extends_uniformly(k, dom, side, how, distance, within)?)
+    }
+
+    /// Whether [`Surface::can_extend_rectangular_side_within`] can hold for some distance, told
+    /// without making an extension: the rectangle spans to the surface's ends, and the surface is
+    /// uniform there or a drawn wall ([`Surface::is_drawn_wall`]).
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Surface::can_extend_rectangular_side`].
+    pub fn may_extend_rectangular_side(
+        &self,
+        k: &Kernel,
+        dom: &Extent2d,
+        side: BoxSide,
+        how: Continuity,
+    ) -> Result<bool> {
+        Ok(self.spans_to_its_ends(k, dom, side, how)?
+            && (self.is_drawn_wall(k)? || self.distance_is_uniform(k, side, how)?))
+    }
+
+    /// Whether the surface's net is polynomial and straight in one direction, as a curve drawn
+    /// in a sketch and extruded is: the nets [`Extended::uniform_within`] reads. One weight on
+    /// every point says nothing, so such a net is polynomial too ([`Local::unweighted`]).
+    ///
+    /// # Errors
+    ///
+    /// Those of reading the surface's B-spline form.
+    fn is_drawn_wall(&self, k: &Kernel) -> Result<bool> {
+        if !self.is_free_or_extruded() {
+            return Ok(false);
+        }
+        let form = crate::blend::fillet_section::station::as_b_spline(k, self)?;
+        Ok(form
+            .as_ref()
+            .and_then(|f| f.gw_nurb())
+            .is_some_and(|net| net.p().min(net.q()) == 1 && has_one_weight(net)))
+    }
+
+    /// Whether `distance` past side `side` of the face box `dom` is met all along the side by
+    /// one parameter: exactly ([`Surface::distance_is_uniform`]), or, for a drawn wall
+    /// continued naturally whose net was rounded where it was placed, to `within`, read off that
+    /// extension ([`Extended::uniform_within`]). An extension that cannot be made is not.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Surface::distance_is_uniform`] and of reading the extension; a stop asked for
+    /// while the extension is made.
+    pub fn extends_uniformly(
+        &self,
+        k: &Kernel,
+        dom: &Extent2d,
+        side: BoxSide,
+        how: Continuity,
+        distance: f64,
+        within: f64,
+    ) -> Result<bool> {
+        if self.distance_is_uniform(k, side, how)? {
+            return Ok(true);
+        }
+        if how != Continuity::Natural || !self.is_drawn_wall(k)? {
+            return Ok(false);
+        }
+        match self.extended_by_distance(k, dom, side, how, distance) {
+            Ok(Some(made)) => made.uniform_within(k, side, within),
+            Err(e) if e.is_cancelled() => Err(e),
+            // (its refusal is said by whoever makes it for the result)
+            Ok(None) | Err(_) => Ok(false),
+        }
+    }
+
+    /// Whether the surface is a B-spline or an extrusion: the kinds a rectangle on which is
+    /// grown by [`Surface::can_extend_rectangular_side`].
+    #[must_use]
+    pub fn is_free_or_extruded(&self) -> bool {
+        matches!(
+            self.kind(),
+            SurfaceKind::BSpline(_) | SurfaceKind::SurfOfExtrusion(_)
+        )
+    }
+
+    /// Whether the rectangle `dom` lies in the surface's box and reaches both its ends in the
+    /// direction it would grow past `side`: what [`Surface::can_extend_rectangular_side`] asks
+    /// of the rectangle.
+    fn spans_to_its_ends(
+        &self,
+        k: &Kernel,
+        dom: &Extent2d,
+        side: BoxSide,
+        how: Continuity,
+    ) -> Result<bool> {
+        if how != Continuity::Natural || !self.is_free_or_extruded() {
+            return Ok(false);
+        }
+        let n = self.natural_uv_domain_with_nurb(k)?;
+        let inside = n.min().x <= dom.min().x
+            && n.min().y <= dom.min().y
+            && dom.max().x <= n.max().x
+            && dom.max().y <= n.max().y
+            && dom.min().x < dom.max().x
+            && dom.min().y < dom.max().y;
+        let full = if side.is_u() {
+            dom.min().x == n.min().x && dom.max().x == n.max().x
+        } else {
+            dom.min().y == n.min().y && dom.max().y == n.max().y
+        };
+        Ok(inside && full)
+    }
 }
 
 impl Surface {
@@ -1338,6 +1484,15 @@ fn about(h: &H, centre: &H) -> (H, H) {
     (moved, [lost[0], lost[1], lost[2], 0.0])
 }
 
+/// Whether `net` stores no weights, or one positive weight on every point: a polynomial surface.
+fn has_one_weight(net: &Net) -> bool {
+    let mut weights = net.rows().flatten().map(|c| c.w);
+    !net.is_rational()
+        || weights
+            .next()
+            .is_some_and(|w| w > 0.0 && w.is_finite() && weights.all(|x| x == w))
+}
+
 fn op_err() -> SolidError {
     SolidError::port_invariant(OP, "an index past the net")
 }
@@ -1399,6 +1554,34 @@ impl Local {
             ));
         }
         Ok(l)
+    }
+
+    /// The rows as a polynomial net's, where their weights say nothing: none stored, or one
+    /// positive weight on every point but the last `new` of each row (a net written with every
+    /// weight 1, as a turned copy's is). Those `new` are the points a Natural continuation made
+    /// (0 for a surface as it is): they are linear in the source's homogeneous points
+    /// ([`Self::natural`]), so their exact weight is that one too, and what theirs was rounded
+    /// by is in the continuation's own bound ([`Self::bound`]). `None` for a net whose weights
+    /// differ: a rational surface.
+    fn unweighted(mut self, new: usize) -> Option<Self> {
+        if !self.rational {
+            return Some(self);
+        }
+        let weight = self.rows.first()?.first()?[3];
+        let source = |row: &Vec<H>| {
+            row.iter()
+                .take(row.len().saturating_sub(new))
+                .all(|h| h[3] == weight)
+        };
+        if !(self.is_positive() && self.rows.iter().all(source)) {
+            return None;
+        }
+        for h in self.rows.iter_mut().flatten() {
+            let w = h[3];
+            *h = [h[0] / w, h[1] / w, h[2] / w, 1.0];
+        }
+        self.rational = false;
+        Some(self)
     }
 
     fn reverse(&mut self) {
@@ -2983,12 +3166,16 @@ pub fn keeps(net: &Net, out: &Net, side: BoxSide) -> Result<bool> {
 mod analytic;
 mod ball;
 mod blend;
+mod clear;
+mod inside;
 pub mod local_iso;
 mod measure;
 mod sides;
 mod uniform;
 mod zone;
 pub use analytic::{ConeForm, TorusForm};
+pub use clear::Behind;
+pub use inside::GrownInside;
 pub use sides::round_the_axis;
 pub use sides::{AxisRun, ExtendedSides, SideExtension};
 

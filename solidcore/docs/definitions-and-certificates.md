@@ -513,6 +513,16 @@ is worked on its homogeneous net, one row along the extended direction at a time
 | `Curvature` | the Tangent mirror with its second row solved from the C2 condition, in closed form | C2: curvature continuous |
 | `Ruled` | each row continued by the homogeneous line H_n + sD, one ρ for every row, degree-elevated to one span; past the reach of rows whose end weight ratios differ, the ruled surface S + s S_u in the form (HW + s(H_u W − H W_u), W²) | C1, straight in s |
 
+A wall drawn as a curve and extruded square to it is flat when unrolled, so one of its sides moved
+one distance is again a line of the surface. Where the net proves that, exactly or to a tenth of the
+body's tolerance (`surface/extend/uniform.rs`), a face cut to a smaller rectangle of the wall is
+extended the same way and no geodesic is marched: past the surface's own end
+(`Surface::can_extend_rectangular_side_within`), or first back over what a cut left of it
+(`Surface::grown_from_inside`). A net with one weight on every point is read as one without
+weights: a wall turned out of the axes is often written so. `Extended::runs_clear_of`
+(`surface/extend/clear.rs`) proves that a `Natural` extension has left a target behind for good:
+past its end every row only moves away from it.
+
 ### 6.2 The joint
 
 The source's net and knots are kept bit for bit. The end knot stays at multiplicity p as the joint,

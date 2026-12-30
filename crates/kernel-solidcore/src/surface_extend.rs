@@ -126,6 +126,12 @@ const FIRST_ROOM: f64 = 1.25;
 /// a target the edges already reach, or nearly, is not searched for from nothing.
 const FIRST_REACH: f64 = 0.1;
 
+#[cfg(test)]
+thread_local! {
+    /// For tests: how many lengths [`up_to`] built an extension at on this thread.
+    static LENGTHS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub use solidcraft_kernel_api::op_values::{ExtendMode, ExtendNote};
 
 /// The largest law-extension angle (radians, either way) short of a right angle: at 90° the
@@ -2575,6 +2581,10 @@ pub(crate) fn was_stopped(_e: &KernelError) -> bool {
 /// extension's): only a target the extension reaches before it is too long is accepted, the
 /// target cutting it all along. Even at the longest length, a piece of the far boundary left
 /// by the split means the extension fell short. A side run on free is checked after the cut.
+/// An extension the target misses altogether is not lengthened once it has passed all of the target
+/// and is proved never to come back ([`passed_for_good`]): the target is never met, and is said to be
+/// at once. That holds for every length, the shorter ones being part of the one that missed, so no
+/// other is built, also where the search was between a length too short and one too long.
 /// The sheet itself stays whole: a target that crosses it is taken where it meets the extension again
 /// past the picked edge, and refused, saying so, where no length has that (#38413). Only where the
 /// target crosses the picked edge itself does the sheet end on it there, longer on one side and
@@ -2595,11 +2605,18 @@ fn up_to(body: &Body, at: &[Vec3], picked: &[(usize, usize)], tool: &SplitTool, 
     let mut crosses = None;
     // the length at which the extension closes on the sheet itself, once the kernel names it
     let mut closes: Option<f64> = None;
+    // the refusal, once no length is known to meet the target
+    let mut never: Option<KernelError> = None;
     let mut reached = Vec::new();
     let attempt = |length: f64| -> Attempted<_> {
+        if let Some(why) = &never {
+            return Err(why.clone().into());
+        }
         if closes.is_some_and(|turn| length >= turn * (1.0 - CLOSING)) {
             return Err(Refusal::TooFar { at: None, distance: length, why: ExtendRefusal::OverATurn, largest: None });
         }
+        #[cfg(test)]
+        LENGTHS.set(LENGTHS.get() + 1);
         // built long to be cut back to the target: no distance to say anything about
         let (long, grown, free, _, _) = continued_open(body, at, picked, length, mode).inspect_err(|r| {
             if let (Refusal::TooFar { why: ExtendRefusal::OverATurn, largest: Some(turn), .. }, [_]) = (r, picked) {
@@ -2613,6 +2630,15 @@ fn up_to(body: &Body, at: &[Vec3], picked: &[(usize, usize)], tool: &SplitTool, 
                 return Ok(None);
             }
             Ok(CutBack::CutsAnother) => return Err(KernelError::Invalid(CUTS_ANOTHER_PART.into()).into()),
+            Ok(CutBack::NeverMet(apart)) => {
+                let why = missed.get_or_insert_with(never_met).clone();
+                // no longer one meets it either: the search is over, with what it would say at the end
+                if passed_for_good(body, &long, &grown, [length, longest], mode, tool, &apart)? {
+                    never = Some(why.clone());
+                    return Err(why.into());
+                }
+                return Ok(None);
+            }
             Err(e @ KernelError::Invalid(_)) => {
                 missed.get_or_insert(e);
                 return Ok(None);
@@ -2658,6 +2684,55 @@ fn up_to(body: &Body, at: &[Vec3], picked: &[(usize, usize)], tool: &SplitTool, 
     let out = crate::record::after(cut, &long, &crate::record::counts(&[body]));
     crosses_nothing_now(&out, &free)?;
     Ok(out)
+}
+
+/// Whether `long`, the one-face `body` continued naturally by `length` past one edge (`grown`), which
+/// the target face or plane `tool` misses altogether (it had to part `apart`), has left the target
+/// behind, so that none longer, up to `longest`, meets it either. Two things are asked:
+/// - the tool was taken as it is, not continued ([`crate::splitface::taken_as_it_is`]): one that
+///   touches the extension nowhere is not, at this length or a longer one, so what a longer one has
+///   to meet is the tool's own surface, over its own box;
+/// - past the end of `long`, the surface continued as far as the search goes stays clear of all of that
+///   ([`solidcore_ops::extend::runs_clear`]: exact, on the extension's own polynomials).
+///
+/// A longer extension is `long` and that rest, the tool meets neither, so its cut would find nothing:
+/// a target some longer length is cut at is never given up here. Where either is not proved, `false`,
+/// and the search goes on as it always did.
+fn passed_for_good(
+    body: &Body,
+    long: &Body,
+    grown: &GrownPast,
+    [length, longest]: [f64; 2],
+    mode: ExtendMode,
+    tool: &SplitTool,
+    apart: &FarPoints,
+) -> Result<bool> {
+    use solidcore_ops::extend::{Behind, runs_clear};
+    if mode != ExtendMode::Natural || body.face_count() != 1 {
+        return Ok(false);
+    }
+    let mut edges = grown.values().flatten().copied();
+    let (Some(edge), None) = (edges.next(), edges.next()) else { return Ok(false) };
+    let Some(form) = body.ops_body() else { return Ok(false) };
+    let (sheet, order) = &*form;
+    let a3 = |p: Vec3| [p.x, p.y, p.z];
+    let clear = match tool {
+        SplitTool::Plane(plane) => {
+            runs_clear(sheet, order, edge, length, longest, Behind::Plane { origin: a3(plane.origin), normal: a3(plane.normal()) })
+        }
+        SplitTool::Face { body: target, face } => {
+            let Some(whole) = crate::splitface::whole_tool(target, *face)? else { return Ok(false) };
+            runs_clear(sheet, order, edge, length, longest, Behind::Surface(&whole))
+        }
+        _ => return Ok(false),
+    };
+    match clear {
+        Ok(true) => crate::splitface::taken_as_it_is(tool, long, &grown_shells(long, grown)?, apart),
+        Ok(false) => Ok(false),
+        Err(e) if crate::body::ops_stopped(&e) => Err(crate::body::ops_failure("extending up to a target", e)),
+        // a question that has no answer proves nothing
+        Err(_) => Ok(false),
+    }
 }
 
 /// Why an extension is refused up to a target that crosses the edge it grows past, where that edge
@@ -2755,6 +2830,9 @@ enum CutBack {
     Crosses(usize),
     /// The target crosses an edge the sheet grows past that is not plain ([`CUTS_ANOTHER_PART`]).
     CutsAnother,
+    /// The target crosses no face an extension grew ([`never_met`]), a face target having had to part
+    /// what this names.
+    NeverMet(FarPoints),
 }
 
 /// `long` (`body` with its faces `grown` continued past their edges, [`continued`]) cut where the
@@ -2767,7 +2845,8 @@ enum CutBack {
 /// inside the face as it was is kept ([`crate::surface_untrim::face_point`]), or, past a side that
 /// ends on the one beside it ([`ended_on`]), the region holding the middle of that side as it was
 /// (the face goes on past the target there, on the far side of its neighbour, and a point inside it
-/// can lie there); of one it misses, the face whole. Refused where the tool misses a grown face's
+/// can lie there); of one it misses, the face whole. A tool that misses them all is told
+/// ([`CutBack::NeverMet`]). Refused where the tool misses a grown face's
 /// extension, wholly or in part (every piece of that face is kept, its extension with them), or
 /// runs along it (a piece kept still reaches a corner the extension added, or holds part of a moved
 /// side that ends on the side beside it, whose ends are no such corners: [`sides_ending_on`]).
@@ -2791,7 +2870,9 @@ fn cut_back(body: &Body, long: &Body, grown: &GrownPast, picked: &[(usize, usize
         let inside: &[Vec3] = points.insert(crate::surface_untrim::face_points(body)?);
         apart = parted_by_a_face(body, long, grown, &ended, inside)?;
     }
-    let (split, map, made) = crate::splitface::split_apart_if_crossed(long, &faces, tool, &apart)?.ok_or_else(never_met)?;
+    let Some((split, map, made)) = crate::splitface::split_apart_if_crossed(long, &faces, tool, &apart)? else {
+        return Ok(CutBack::NeverMet(apart));
+    };
     let cut: Vec<usize> = faces.iter().zip(&made).filter(|(_, m)| **m != 0).map(|(f, _)| *f).collect();
     let points = match points {
         Some(points) => points,
@@ -7405,6 +7486,75 @@ mod tests {
             let out = extend_surface(&sheet, &at, &with(mode, ExtendLimit::UpTo(&tool), true)).unwrap();
             let want = 40.0 * 21.0 + 2.0 * width;
             assert!((area(&out) - want).abs() < 1e-5, "{mode:?} width {width}: {}", area(&out));
+        }
+    }
+
+    /// #43241: the wall through (0, 0), (10, 4), (20, 0), 10 high, and a straight one at x = −14, in a
+    /// frame's (u, v, height): as drawn, mirrored, and turned and tilted. The first, a natural cubic,
+    /// is x = 10t, y = 6t − 2t³ over its first half and that mirrored over its second.
+    ///
+    /// Extended down 3 to a floor and cut there, its side then extended up to the other wall, it ends
+    /// at t = −1.4 (y = −2.912, which that wall's y = −10…15 holds): 13 high along the arc from
+    /// t = −1.4 to 1 and once more from 0 to 1, by Simpson's rule on the speed √(100 + 36 (1 − t²)²).
+    ///
+    /// With the other wall at y = 5…30 the curve passes below it, turns up at x = −10 and climbs on
+    /// beyond it: it is never met, which is said in those words, and by the kernel's proof at the
+    /// first length that has passed it.
+    ///
+    /// How many lengths are built, at most: the first is 1¼ times the distance from the side's middle
+    /// to the other wall's box. As drawn and mirrored that is 17.5 and 18.6, which end at x = −15.9
+    /// and −16.7, past x = −14: one length each. Turned, the box is a larger one and may be nearer,
+    /// but the first length is never under a tenth of the sheet's size, √(20² + 13²) = 23.9: from
+    /// 2.39, doubled, the fourth is 19.1, past the 15.1 to the near wall, and the sixth 76, past the
+    /// 60 where the other is proved behind. Without the proof the search would go on to 50 sizes.
+    #[test]
+    fn a_wall_cut_at_the_floor_meets_another_or_is_told_it_never_does() {
+        let (sin, cos) = 30.0_f64.to_radians().det_sin_cos();
+        let (s, c) = 17.3_f64.to_radians().det_sin_cos();
+        let tilt = |v: Vec3| Vec3::new(v.x, v.y * c, v.y * s);
+        let turned = Plane { origin: Vec3::new(3.0, -2.0, 1.0), x: tilt(Vec3::new(cos, sin, 0.0)), y: tilt(Vec3::new(-sin, cos, 0.0)) };
+        let mirrored = Plane { origin: Vec3::ZERO, x: Vec3::new(-1.0, 0.0, 0.0), y: Vec3::Y };
+        let speed = |t: f64| (100.0 + 36.0 * (1.0 - t * t).det_powi(2)).sqrt();
+        let arc = |from: f64, to: f64| {
+            let (n, step) = (2000, (to - from) / 2000.0);
+            let weight = |i: i32| if i == 0 || i == n { 1.0 } else { f64::from(2 + 2 * (i % 2)) };
+            (0..=n).map(|i| weight(i) * speed(from + step * f64::from(i))).sum::<f64>() * step / 3.0
+        };
+        let third = 10.0 / 3.0;
+        let curve = [(0.0, 0.0), (third, 2.0), (2.0 * third, 4.0), (10.0, 4.0), (10.0 + third, 4.0), (10.0 + 2.0 * third, 2.0), (20.0, 0.0)];
+        for (name, plane) in [("as drawn", Plane::XY), ("mirrored", mirrored), ("turned", turned)] {
+            let wall = spline_wall(plane, &curve, vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 2.0], 5.0);
+            let at = |x: f64, y: f64, height: f64| [plane.offset(height).to_world(Vec2::new(x, y))];
+            let floor = SplitTool::Plane(plane.offset(-8.0));
+            let down = extend_surface(&wall, &at(10.0, 4.0, -5.0), &with(ExtendMode::Natural, ExtendLimit::UpTo(&floor), true)).unwrap();
+            assert!(rel(area(&down), 13.0 * 2.0 * arc(0.0, 1.0)) < 1e-6, "{name}: {}", area(&down));
+            let straight = |low: f64, high: f64| {
+                let row: Vec<(f64, f64)> = (0..4).map(|i| (-14.0, low + (high - low) * f64::from(i) / 3.0)).collect();
+                spline_wall(plane, &row, vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], 12.0)
+            };
+            let side = at(0.0, 0.0, -1.5);
+            let [most_met, most_never] = if name == "turned" { [4, 6] } else { [1, 1] };
+            let near = straight(-10.0, 15.0);
+            let near = SplitTool::Face { body: &near, face: 0 };
+            LENGTHS.set(0);
+            let out = extend_surface(&down, &side, &with(ExtendMode::Natural, ExtendLimit::UpTo(&near), true)).unwrap();
+            assert!((1..=most_met).contains(&LENGTHS.get()), "{name}: {} lengths", LENGTHS.get());
+            let want = 13.0 * (arc(-1.4, 1.0) + arc(0.0, 1.0));
+            assert!(rel(area(&out), want) < 1e-6, "{name}: {} against {want}", area(&out));
+
+            let above = straight(5.0, 30.0);
+            let above = SplitTool::Face { body: &above, face: 0 };
+            LENGTHS.set(0);
+            let why = extend_surface(&down, &side, &with(ExtendMode::Natural, ExtendLimit::UpTo(&above), true)).unwrap_err();
+            assert!((1..=most_never).contains(&LENGTHS.get()), "{name}: {} lengths", LENGTHS.get());
+            assert!(matches!(&why, KernelError::Invalid(why) if why.contains("the target never meets the extension")), "{name}: {why:?}");
+            // 60 out the wall is about 38 up and climbing; 8 out it is still falling
+            let (picked, longest) = (picked_edges(down.record(), down.size(), &side).unwrap(), down.size() * REACH);
+            for (length, passed) in [(60.0, true), (8.0, false)] {
+                let (long, grown, ..) = continued(&down, &side, &picked, length, ExtendMode::Natural, false).unwrap();
+                let got = passed_for_good(&down, &long, &grown, [length, longest], ExtendMode::Natural, &above, &FarPoints::default()).unwrap();
+                assert_eq!(got, passed, "{name}, {length}");
+            }
         }
     }
 
