@@ -67,7 +67,7 @@ use solidcraft_kernel_solidcore::occt_exchange;
 #[cfg(feature = "solidcore")]
 #[allow(unused_imports, hidden_glob_reexports)]
 use solidcraft_kernel_solidcore::{
-    adopt, behind_planes_with, body_from_smlib, build, carried_section, chamfer_max, convex_polyhedron, decode_native_body_with,
+    adopt, behind_planes_with, body_from_smlib, build, carried_section, chamfer_max, convex_polyhedron, decode_native_body_with, exact,
     fillet_g2_with_g2_corners, fillet_max, fillet_max_each, foot_blend_body, half_space_body_sized_with, half_space_part_with, half_space_with,
     heal_curve_cusps, heal_tolerance_defects, loft_regions_joined, loft_sheet_space_with_rails, loft_sheet_with_rails_joined,
     loft_sheet_with_rails_legacy_sides, loft_with_rails_joined, match_surface_with_warning, native, neutral, offset_solid, patch_edges_crowned,
