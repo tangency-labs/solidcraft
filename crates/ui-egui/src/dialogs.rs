@@ -11665,8 +11665,12 @@ pub(crate) fn run_dialog(app: &mut SolveApp, d: &Dialog) -> Result<(), String> {
     if let Kind::Section { placement, .. } = &d.kind {
         placement.coordinates(&app.session)?;
     }
-    if let Kind::Sheet(crate::dialogs_sheet::Sm::ExportDxf { body, options }) = &d.kind {
-        crate::dialogs_sheet::export_flat(app, body, Some(*options));
+    if let Kind::Sheet(crate::dialogs_sheet::Sm::ExportDxf { body, every, options }) = &d.kind {
+        if *every {
+            crate::dialogs_sheet::export_every_flat(app, *options);
+        } else {
+            crate::dialogs_sheet::export_flat(app, body, Some(*options));
+        }
         return Ok(());
     }
     if let Kind::UrdfExport(f) = &d.kind {
