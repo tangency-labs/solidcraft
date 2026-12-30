@@ -2214,3 +2214,90 @@ fn a_drafted_rounded_rectangle_a_hair_off_xy_has_cone_corners_and_shells() {
     assert_eq!(surface_kinds(&b), surface_kinds(&b_xy));
     close(volume(&b), volume(&b_xy), 1e-9, "holed housing");
 }
+
+/// #43932: a path whose start lies in the profile's plane may still cross that plane nearer the
+/// profile (on the leg listed last, on a longer leg extending past the profile, or on the middle
+/// leg of a three-leg S-path). `at_path_start` must carry the profile back from the nearest
+/// crossing (including segment endpoints within tolerance even without a sign change), and leave
+/// `plane` unchanged when `start` itself is nearest.
+#[test]
+fn a_sweep_whose_path_starts_in_the_profile_plane_starts_at_the_nearest_crossing() {
+    let disc = region(Loop2::circle(Vec2::ZERO, 6.0));
+    let pieces = pieces_of(&disc);
+    let area = PI * 36.0;
+    let profile_plane = |y: f64| Plane { origin: Vec3::new(65.0, y, 0.0), x: Vec3::Y, y: Vec3::Z };
+    let u_path = |x_first: f64, x_last: f64| {
+        vec![
+            crate::PathSeg::Line { a: Vec3::new(x_first, 20.0, 0.0), b: Vec3::new(50.0, 20.0, 0.0) },
+            crate::PathSeg::Arc { a: Vec3::new(50.0, 20.0, 0.0), center: Vec3::new(50.0, 0.0, 0.0), axis: Vec3::Z, angle: PI },
+            crate::PathSeg::Line { a: Vec3::new(50.0, -20.0, 0.0), b: Vec3::new(x_last, -20.0, 0.0) },
+        ]
+    };
+    let rev_path = |path: &[crate::PathSeg]| path.iter().rev().map(crate::PathSeg::reversed).collect::<Vec<_>>();
+
+    // Equal-leg U (both ends at x = 65), checked from either leg and in either path order.
+    let eq_u = u_path(65.0, 65.0);
+    let eq_vol = area * (30.0 + 20.0 * PI);
+    for (label, path, y) in [
+        ("equal U, profile on first leg", eq_u.clone(), 20.0),
+        ("equal U, profile on last leg", eq_u.clone(), -20.0),
+        ("reversed equal U, profile on last leg", rev_path(&eq_u), 20.0),
+        ("reversed equal U, profile on first leg", rev_path(&eq_u), -20.0),
+    ] {
+        let b = smlib_sweeps::sweep(&profile_plane(y), &pieces, &path, false).unwrap();
+        let m = crate::measure(&b).unwrap();
+        close(m.volume, eq_vol, 1e-3, label);
+        assert!((m.bbox.min.x - 24.0).abs() < 0.05 && (m.bbox.max.x - 65.0).abs() < 0.05, "{label}: x bounds {:?}", m.bbox);
+    }
+
+    // Profile at start stays bit-for-bit unchanged (no round-trip through carried_through).
+    let start_plane = profile_plane(20.0);
+    let kept = smlib_sweeps::at_path_start(&start_plane, pieces.iter().map(|p| &p.seg), &eq_u, false).unwrap();
+    assert_eq!(kept, start_plane);
+
+    // Second leg extended to x = 80 and x = 250; profile stays at x = 65 on that leg.
+    for x_last in [80.0, 250.0] {
+        let path = u_path(65.0, x_last);
+        let want = area * (15.0 + 20.0 * PI + (x_last - 50.0));
+        for (label, p) in [("forward", path.clone()), ("reversed", rev_path(&path))] {
+            let b = smlib_sweeps::sweep(&profile_plane(-20.0), &pieces, &p, false).unwrap();
+            let m = crate::measure(&b).unwrap();
+            close(m.volume, want, 1e-3, &format!("x={x_last} {label}"));
+            assert!((m.bbox.min.x - 24.0).abs() < 0.05 && (m.bbox.max.x - x_last).abs() < 0.05, "x={x_last} {label}: {:?}", m.bbox);
+        }
+    }
+
+    // Endpoint slightly short of x = 65 within tolerance (no sign change on leg 2).
+    let rounded_u = u_path(65.0 + 1e-12, 65.0 - 1e-12);
+    let b = smlib_sweeps::sweep(&profile_plane(-20.0), &pieces, &rounded_u, false).unwrap();
+    let m = crate::measure(&b).unwrap();
+    close(m.volume, eq_vol, 1e-3, "rounded endpoint U");
+    assert!((m.bbox.min.x - 24.0).abs() < 0.05 && (m.bbox.max.x - 65.0).abs() < 0.05, "rounded endpoint U: {:?}", m.bbox);
+
+    // Three legs at y = 60, 20 and -20 with both ends at x = 65; profile on the middle leg.
+    let s_path = [
+        crate::PathSeg::Line { a: Vec3::new(65.0, 60.0, 0.0), b: Vec3::new(50.0, 60.0, 0.0) },
+        crate::PathSeg::Arc { a: Vec3::new(50.0, 60.0, 0.0), center: Vec3::new(50.0, 40.0, 0.0), axis: Vec3::Z, angle: PI },
+        crate::PathSeg::Line { a: Vec3::new(50.0, 20.0, 0.0), b: Vec3::new(80.0, 20.0, 0.0) },
+        crate::PathSeg::Arc { a: Vec3::new(80.0, 20.0, 0.0), center: Vec3::new(80.0, 0.0, 0.0), axis: -Vec3::Z, angle: PI },
+        crate::PathSeg::Line { a: Vec3::new(80.0, -20.0, 0.0), b: Vec3::new(65.0, -20.0, 0.0) },
+    ];
+    let b = smlib_sweeps::sweep(&profile_plane(20.0), &pieces, &s_path, false).unwrap();
+    let m = crate::measure(&b).unwrap();
+    close(m.volume, 2.0 * eq_vol, 1e-3, "three-leg path, profile on middle leg");
+    assert!((m.bbox.min.x - 24.0).abs() < 0.05 && (m.bbox.max.x - 106.0).abs() < 0.05, "three-leg path: {:?}", m.bbox);
+
+    // Controlled sweep (parallel/twist caller) on equal-leg U with profile on the last leg.
+    let ctl = crate::SweepOptions::default();
+    let b = smlib_sweeps::sweep_controlled(&profile_plane(-20.0), &numbered(&disc), &eq_u, &ctl).unwrap();
+    let m = crate::measure(&b).unwrap();
+    close(m.volume, eq_vol, 1e-3, "controlled sweep, profile on last leg");
+    assert!((m.bbox.min.x - 24.0).abs() < 0.05 && (m.bbox.max.x - 65.0).abs() < 0.05, "controlled sweep: {:?}", m.bbox);
+
+    // Surface sweep on equal-leg U with profile on the last leg (area matches by chance; check X bounds).
+    let chains = vec![disc.outer.segs.clone()];
+    let sheet = crate::surfaces::sweep_sheet_with(&profile_plane(-20.0), &chains, &eq_u, &ctl).unwrap();
+    let sm = crate::measure(&sheet).unwrap();
+    close(sm.area, TAU * 6.0 * (30.0 + 20.0 * PI), 1e-3, "surface sweep area");
+    assert!((sm.bbox.min.x - 24.0).abs() < 0.05 && (sm.bbox.max.x - 65.0).abs() < 0.05, "surface sweep: {:?}", sm.bbox);
+}

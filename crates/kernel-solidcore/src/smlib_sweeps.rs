@@ -2577,7 +2577,7 @@ mod imp {
     }
 
     /// The profile's `plane` where the sweep along `path` starts. A profile drawn part way along
-    /// the path (its plane missing the path's start but crossing the path) is carried back from
+    /// the path (even when the path's start also lies in the profile's plane) is carried back from
     /// the crossing nearest it to the start, the way the sweep would carry it forward (moved
     /// only, when `translate`), so the swept body follows the whole path and passes through the
     /// profile where it lies. SMLib sweeps from the path's start only. A profile whose plane misses
@@ -2588,19 +2588,38 @@ mod imp {
         let Some(start) = path.first().map(crate::PathSeg::start) else { return Ok(*plane) };
         let lens: Vec<f64> = path.iter().map(seg_len).collect();
         let total: f64 = lens.iter().sum();
-        if !(total > 0.0 && total.is_finite()) || plane.height(start).abs() <= (total * 1e-9).max(1e-9) {
+        if !(total > 0.0 && total.is_finite()) {
             return Ok(*plane);
         }
+        let tol = (total * 1e-9).max(1e-9);
+        let start_on_plane = plane.height(start).abs() <= tol;
         let mids: Vec<Vec3> = segs.map(|s| plane.to_world(s.point_at(0.5))).collect();
+        if mids.is_empty() && start_on_plane {
+            return Ok(*plane);
+        }
         let centre = mids.iter().fold(Vec3::ZERO, |s, q| s + *q) * (1.0 / mids.len().max(1) as f64);
         // Each crossing as (its point, the length along the path to it).
+        // Endpoints within tolerance are recorded explicitly because floating-point rounding
+        // can leave an endpoint slightly on one side of the plane without a sign change.
         let mut crossings: Vec<(Vec3, f64)> = Vec::new();
+        if start_on_plane {
+            crossings.push((start, 0.0));
+        }
         let mut before = 0.0;
-        for (s, len) in path.iter().zip(&lens) {
+        for (seg_idx, (s, len)) in path.iter().zip(&lens).enumerate() {
+            if seg_idx > 0 {
+                let seg_start = s.start();
+                if plane.height(seg_start).abs() <= tol {
+                    crossings.push((seg_start, before));
+                }
+            }
             let height = |f: f64| seg_at(s, f).map(|(q, _)| plane.height(q));
             for i in 0..CROSSING_SAMPLES {
                 let (mut lo, mut hi) = (i as f64 / CROSSING_SAMPLES as f64, (i + 1) as f64 / CROSSING_SAMPLES as f64);
                 let (Some(h_lo), Some(h_hi)) = (height(lo), height(hi)) else { continue };
+                if (i == 0 && h_lo.abs() <= tol) || (i + 1 == CROSSING_SAMPLES && h_hi.abs() <= tol) {
+                    continue;
+                }
                 if h_lo * h_hi > 0.0 || (h_lo == 0.0 && i > 0) {
                     continue;
                 }
@@ -2618,12 +2637,19 @@ mod imp {
                     crossings.push((q, before + f * len));
                 }
             }
+            let seg_end = s.end();
+            if plane.height(seg_end).abs() <= tol {
+                crossings.push((seg_end, before + len));
+            }
             before += len;
         }
         let nearest = crossings.into_iter().min_by(|a, b| a.0.dist(centre).total_cmp(&b.0.dist(centre)));
         let Some((at, along)) = nearest.or_else(|| nearest_on_path(path, &lens, centre)) else {
             return Ok(*plane);
         };
+        if start_on_plane && (along == 0.0 || at.dist(centre) + tol >= start.dist(centre)) {
+            return Ok(*plane);
+        }
         let forward = if translate {
             affine_moved(&IDENTITY, at - start)
         } else {
