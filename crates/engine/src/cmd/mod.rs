@@ -57,6 +57,7 @@ macro_rules! planned {
 
 pub mod also_export;
 pub(crate) mod annotation;
+mod annotation_audit;
 pub(crate) mod annotation_check;
 pub(crate) mod annotation_mode;
 mod annotation_review;
@@ -312,6 +313,7 @@ pub use shaft_spline::SplinePart;
 pub use shaft_spline::SplinePreview;
 pub use shaft_spline::SplineRefusal;
 pub use shaft_spline::shaft_spline_preview;
+pub use sheet::body_paths as flat_pattern_files;
 pub use sketch::dimension_roles;
 pub(crate) use sketch::face::face_pick_form;
 pub(crate) use sketch::{finish_model_edit, qualify_selected_sketch_points};
@@ -353,6 +355,7 @@ pub(crate) mod config;
 mod design_link;
 mod documents;
 mod file;
+pub use file::check_export_path;
 #[cfg(test)]
 pub(crate) use file::split_step::{test_fail_after_saves, test_fail_clear};
 pub use file::{save_all_failure, save_all_skip_reason};
@@ -1152,6 +1155,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(bend_notes::COMMANDS.iter());
     v.extend(design_notes::COMMANDS.iter());
     v.extend(annotation::COMMANDS.iter());
+    v.extend(annotation_audit::COMMANDS.iter());
     v.extend(annotation_check::COMMANDS.iter());
     v.extend(annotation_mode::COMMANDS.iter());
     v.extend(annotation_review::COMMANDS.iter());

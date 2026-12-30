@@ -605,6 +605,62 @@ fn update_links_and_open_linked_design_ask_before_a_network_location() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Open This Component's Design on a plate that a linked unit links in its turn opens the plate's
+/// own file in a tab, asks first when the unit names it on another computer, and says so when it
+/// is gone (#26482, #33740).
+#[cfg(unix)]
+#[test]
+fn a_part_of_a_linked_design_opens_from_its_own_file() {
+    use crate::network_prompt::{Answer, answer};
+    let dir = scratch("nested-part");
+    let (plate, unit, case) = (dir.join("plate.sc"), dir.join("unit.sc"), dir.join("case.sc"));
+    let save_unit = |link: Option<&str>| {
+        let mut s = solidcraft_engine_app::session();
+        let part = s.execute("component.insert_design", &json!({"path": plate})).unwrap()["component"].as_u64().unwrap();
+        s.execute("file.save", &json!({"path": unit})).unwrap();
+        if let Some(link) = link {
+            s.doc_mut().links.get_mut(&part).unwrap().path = link.into();
+            s.execute("file.save", &json!({"path": unit})).unwrap();
+        }
+    };
+    let mut s = solidcraft_engine_app::session();
+    s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 5})).unwrap();
+    s.execute("file.save", &json!({"path": plate})).unwrap();
+    save_unit(None);
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.run("component.insert_design", json!({"path": unit, "structure": true})).unwrap();
+    h.app.run("file.save", json!({"path": case})).unwrap();
+    let doc = &h.app.session.doc;
+    let kept = doc.components.iter().find(|c| doc.link_keeping_component(c.id).is_some()).map(|c| c.id).unwrap();
+    let target = crate::context_menu::Target::Component { id: kept };
+    let row = crate::context_menu::entries(&h.app, &target).into_iter().find(|i| i.id == "ui.openComponentDesign").unwrap();
+    let pick = |h: &mut crate::scenario::Harness| crate::context_menu::run_item(&mut h.app, &row, egui::Pos2::ZERO);
+
+    // On another computer: it asks, and nothing is read until it is allowed.
+    save_unit(Some(r"\\evil.example\share\plate.sc"));
+    pick(&mut h);
+    assert_eq!(h.app.network_prompt.as_ref().map(|p| p.hosts.clone()), Some(vec!["evil.example".to_string()]));
+    assert!(h.app.file_load.idle(), "nothing is opened while it asks");
+    answer(&mut h.app, Answer::Cancel);
+    // Gone.
+    save_unit(Some("gone.sc"));
+    pick(&mut h);
+    assert!(h.app.file_load.idle() && h.app.status.as_ref().is_some_and(|s| s.0.contains("gone.sc")), "{:?}", h.app.status);
+    // There: it opens, and the assembly keeps its tab.
+    save_unit(None);
+    pick(&mut h);
+    let began = std::time::Instant::now();
+    while !h.app.file_load.idle() {
+        assert!(began.elapsed() < std::time::Duration::from_secs(120), "opening went on");
+        h.frames(1);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    h.frames(3);
+    assert_eq!(h.app.session.path.as_deref().map(std::path::Path::new), Some(plate.as_path()), "{:?}", h.app.status);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A pending network question belongs to the design it was asked for: switching designs drops it,
 /// so its component ids are never applied to another design.
 #[test]

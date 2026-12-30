@@ -1690,12 +1690,18 @@ fn design_format_tag<'de, D: serde::Deserializer<'de>>(input: D) -> std::result:
     <String as serde::Deserialize>::deserialize(input).map(Some)
 }
 
+/// Whether a document with this format tag is a design. The design reader also accepts untagged
+/// format 1 documents.
+fn check_design_format(tag: Option<&str>) -> Result<()> {
+    if tag.is_some_and(|tag| solidcraft_doc::format::version_of(tag).is_none_or(|n| n == 0)) {
+        return Err(invalid("this file is not a SolidCraft design"));
+    }
+    Ok(())
+}
+
 impl ComponentLinks {
     fn checked(self) -> Result<Self> {
-        // The design reader also accepts untagged format 1 documents.
-        if self.format.as_deref().is_some_and(|tag| solidcraft_doc::format::version_of(tag).is_none_or(|n| n == 0)) {
-            return Err(invalid("this file is not a SolidCraft design"));
-        }
+        check_design_format(self.format.as_deref())?;
         Ok(self)
     }
 
@@ -1704,7 +1710,8 @@ impl ComponentLinks {
     }
 }
 
-fn read_package_component_links(reader: &mut PackageReader<impl Read + Seek>) -> Result<ComponentLinks> {
+/// What `T` takes of a package's document; serde skips the rest.
+fn read_package_document_part<T: serde::de::DeserializeOwned>(reader: &mut PackageReader<impl Read + Seek>) -> Result<T> {
     reader.read_part_with("document.json", max_design(), |part, _| serde_json::from_reader(BufReader::new(part)).map_err(invalid))
 }
 
@@ -1717,7 +1724,7 @@ pub fn read_design_link_paths_bytes(bytes: &[u8]) -> Result<Vec<String>> {
 fn component_links_bytes(bytes: &[u8]) -> Result<ComponentLinks> {
     crate::limits::check(crate::limits::Kind::Design, bytes.len() as u64).map_err(invalid)?;
     if is_design_container(bytes) {
-        read_package_component_links(&mut PackageReader::new(Cursor::new(bytes))?)
+        read_package_document_part(&mut PackageReader::new(Cursor::new(bytes))?)
     } else {
         serde_json::from_slice(bytes).map_err(invalid)
     }
@@ -1783,34 +1790,94 @@ pub fn inspect_design_links_and_content_sha256(bytes: &[u8]) -> (Result<Vec<Stri
 /// container payloads. Paths a design names must pass the design-path policy first. Skip a
 /// document that would exceed the remaining scan budget and return `None`.
 pub fn read_design_link_paths_file(path: &str, from: Option<&str>, scan_left: &mut u64) -> Result<Option<Vec<String>>> {
-    let mut charge = |length| {
+    let links: Option<ComponentLinks> = read_document_part_file(path, from, |length| {
         let Some(left) = scan_left.checked_sub(length) else { return false };
         *scan_left = left;
         true
-    };
+    })?;
+    links.map(ComponentLinks::paths).transpose()
+}
+
+/// What `T` takes of the document of the design file at `path`, which the design at `from` names,
+/// with nothing else of the file read. `None`: `charge`, asked with the document's length, said
+/// no.
+fn read_document_part_file<T: serde::de::DeserializeOwned>(path: &str, from: Option<&str>, mut charge: impl FnMut(u64) -> bool) -> Result<Option<T>> {
     crate::vfs::check_design_path(path, from).map_err(invalid)?;
     let mut source = open_regular_file(path)?;
-    let links: ComponentLinks = if is_container_source(&mut source)? {
+    if is_container_source(&mut source)? {
         let mut reader = PackageReader::new(source)?;
         if !charge(reader.part_length("document.json")?) {
             return Ok(None);
         }
-        read_package_component_links(&mut reader)?
-    } else {
-        let length = source.seek(SeekFrom::End(0)).map_err(invalid)?;
-        crate::limits::check(crate::limits::Kind::Design, length).map_err(invalid)?;
-        if !charge(length) {
-            return Ok(None);
-        }
-        source.seek(SeekFrom::Start(0)).map_err(invalid)?;
-        let mut source = source.take(length + 1);
-        let links = serde_json::from_reader(BufReader::new(&mut source)).map_err(invalid)?;
-        if source.limit() != 1 {
-            return Err(invalid("design length changed while checking links"));
-        }
-        links
-    };
-    links.paths().map(Some)
+        return read_package_document_part(&mut reader).map(Some);
+    }
+    let length = source.seek(SeekFrom::End(0)).map_err(invalid)?;
+    crate::limits::check(crate::limits::Kind::Design, length).map_err(invalid)?;
+    if !charge(length) {
+        return Ok(None);
+    }
+    source.seek(SeekFrom::Start(0)).map_err(invalid)?;
+    let mut source = source.take(length + 1);
+    let part = serde_json::from_reader(BufReader::new(&mut source)).map_err(invalid)?;
+    if source.limit() != 1 {
+        return Err(invalid("design length changed while checking links"));
+    }
+    Ok(Some(part))
+}
+
+/// A component of a design that is a link, as [`read_design_linked_components_file`] reads it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkedComponent {
+    /// The file the link names, as the design stores it (relative to its own folder once saved).
+    /// Empty for a design that came from the session and has no file.
+    pub path: String,
+    /// The file is a design, not a STEP file or one an importer read.
+    pub design: bool,
+    /// The selected row of that design's configurations, by id.
+    pub configuration: Option<u64>,
+    /// The components the link keeps for the ones of its design: the component in this design,
+    /// by the linked design's component id. `None`: the link keeps no components.
+    pub components: Option<std::collections::BTreeMap<u64, u64>>,
+}
+
+/// The linked components of the design file at `path`, which the design at `from` names, by
+/// component id. Only the links are read, no geometry, as in [`read_design_link_paths_file`].
+pub fn read_design_linked_components_file(path: &str, from: Option<&str>) -> Result<std::collections::BTreeMap<u64, LinkedComponent>> {
+    #[derive(serde::Deserialize)]
+    struct Tree {
+        #[serde(default)]
+        components: std::collections::BTreeMap<u64, u64>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Link {
+        path: String,
+        #[serde(default)]
+        step_names: Option<serde::de::IgnoredAny>,
+        #[serde(default)]
+        importer: Option<serde::de::IgnoredAny>,
+        #[serde(default)]
+        configuration: Option<u64>,
+        #[serde(default)]
+        tree: Option<Tree>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Links {
+        #[serde(default, deserialize_with = "design_format_tag")]
+        format: Option<String>,
+        #[serde(default)]
+        links: std::collections::BTreeMap<u64, Link>,
+    }
+    let read: Option<Links> = read_document_part_file(path, from, |_| true)?;
+    let read = read.ok_or_else(|| invalid("the design's links were not read"))?;
+    check_design_format(read.format.as_deref())?;
+    Ok(read
+        .links
+        .into_iter()
+        .map(|(id, link)| {
+            let design = link.step_names.is_none() && link.importer.is_none();
+            (id, LinkedComponent { path: link.path, design, configuration: link.configuration, components: link.tree.map(|tree| tree.components) })
+        })
+        .collect())
 }
 
 pub(super) fn read(bytes: &[u8]) -> Result<Document> {

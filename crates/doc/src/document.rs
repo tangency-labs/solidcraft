@@ -905,6 +905,15 @@ pub struct Extent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[walk(length = "To offset 2")]
     pub to_offset2: Option<Expr>,
+    /// Profile Offset (#36512): every side of the profile moved by this before it is extruded,
+    /// outwards when positive (its islands shrink) and into the material when negative, so a part
+    /// and the pocket it goes into are drawn once and the play is kept in one of them (expression;
+    /// [`solidcraft_sketch::offset_regions`]). Each side keeps the name of the curve it was drawn
+    /// as. Not for a thin wall or a surface extrude. Declared after the other inputs: a build
+    /// without it pairs the saved input names by their order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[walk(length = "Profile offset")]
+    pub profile_offset: Option<Expr>,
     /// From Object on a face at a slant to the extrusion starts on a plane parallel to the
     /// sketch, at the level where the face meets the middle of the profiles, instead of on the
     /// face. Designs saved before From Object followed a slanted face open with it set, so they
@@ -6125,6 +6134,38 @@ impl ComponentNameSplit {
     }
 }
 
+/// The saved visual style of a body that overrides the 3D view's style.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BodyVisualStyle {
+    ShadedWithEdges,
+    Shaded,
+    Wireframe,
+    ShadedWithHiddenEdges,
+}
+
+impl BodyVisualStyle {
+    /// The index used by the viewport's visual style menu.
+    pub fn index(self) -> u8 {
+        match self {
+            Self::ShadedWithEdges => 0,
+            Self::Shaded => 1,
+            Self::Wireframe => 2,
+            Self::ShadedWithHiddenEdges => 3,
+        }
+    }
+
+    /// The style name used by commands and the saved design.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::ShadedWithEdges => "shaded_with_edges",
+            Self::Shaded => "shaded",
+            Self::Wireframe => "wireframe",
+            Self::ShadedWithHiddenEdges => "shaded_with_hidden_edges",
+        }
+    }
+}
+
 /// What a body looks like to a simulator.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -6920,6 +6961,19 @@ mod opt_point_expr {
 }
 
 impl FeatureKind {
+    /// Whether this is a Pattern or Mirror of features, as bodies of their own or as changes to
+    /// others: only an evaluation tells which body each new body is a copy of
+    /// ([`crate::ModelBody::copied_from`]).
+    pub fn repeats_features(&self) -> bool {
+        match self {
+            FeatureKind::Pattern { features, bodies, components, occurrences, faces, .. } => {
+                !features.is_empty() && bodies.is_empty() && components.is_empty() && occurrences.is_empty() && faces.is_empty()
+            }
+            FeatureKind::Mirror { features, bodies, .. } => !features.is_empty() && bodies.is_empty(),
+            _ => false,
+        }
+    }
+
     /// A plastic part feature: a boss, lip, snap fit or rest (its result depends on the plastic
     /// rules).
     pub fn is_plastic(&self) -> bool {
@@ -8124,6 +8178,11 @@ impl Feature {
         matches!(&self.kind, FeatureKind::Move { copy: true, body_features, .. } if !body_features.is_empty())
     }
 
+    /// [`FeatureKind::repeats_features`].
+    pub fn repeats_features(&self) -> bool {
+        self.kind.repeats_features()
+    }
+
     /// Upstream features whose live bodies are dynamically targeted by this feature's boolean or
     /// hole operation (`FeatureKind::target_features` plus `Feature::participant_features`).
     pub fn all_target_features(&self) -> Vec<FeatureId> {
@@ -8970,10 +9029,12 @@ pub struct Document {
     /// them (Use Rebuilt Body), by id. Never saved: the file then keeps this build's beads.
     #[serde(skip)]
     pub beads_rebuilt: std::collections::BTreeSet<u64>,
-    /// Per Move with Copy that picks features, the bodies it copied, in the order of its copies, as
-    /// the last evaluation found them (#41327): the timeline alone cannot tell which bodies a feature
-    /// changed, nor the pieces a join left apart. A copy has its source's material by it. Never saved:
-    /// the session notes it after each evaluation, on opening too.
+    /// Per Move with Copy, Pattern or Mirror that picks features, the bodies it copied, in the order
+    /// of its copies, as the last evaluation found them (#41327, #41598): the timeline alone cannot
+    /// tell which bodies a feature changed, nor the pieces a join left apart. A copy has its source's
+    /// material by it. A Pattern's or Mirror's list goes by the places of its `body_names`, empty for
+    /// a body that is a copy of no one body. Never saved: the session notes it after each
+    /// evaluation, on opening too.
     #[serde(skip)]
     pub copied_bodies: std::sync::Arc<std::collections::BTreeMap<u64, Vec<String>>>,
     /// Named image intent and immutable embedded HDR sources. Active jobs and device state are not saved.
@@ -9120,6 +9181,9 @@ pub struct Document {
     /// What a body looks like to a simulator, by body name; a body not listed is `Auto`.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub collision_shapes: std::collections::BTreeMap<String, CollisionShape>,
+    /// Visual style overrides by body name. Unlisted bodies follow the 3D view's style.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub body_visual_styles: std::collections::BTreeMap<String, BodyVisualStyle>,
     /// Bodies drawn without their edge lines (by body name), whatever the visual style: an
     /// overlay such as a thin label on a plate. Every other body draws them as the style says.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
@@ -9905,6 +9969,7 @@ impl Document {
             materials: Default::default(),
             file_materials: Default::default(),
             collision_shapes: Default::default(),
+            body_visual_styles: Default::default(),
             edgeless_bodies: Default::default(),
             triangle_edge_bodies: Default::default(),
             massless_bodies: Default::default(),
@@ -10027,6 +10092,7 @@ impl Document {
         remap_body_map(&mut self.materials, pairs);
         remap_body_map(&mut self.file_materials, pairs);
         remap_body_map(&mut self.collision_shapes, pairs);
+        remap_body_map(&mut self.body_visual_styles, pairs);
         remap_body_set(&mut self.edgeless_bodies, pairs);
         remap_body_set(&mut self.triangle_edge_bodies, pairs);
         remap_body_set(&mut self.massless_bodies, pairs);
@@ -10472,6 +10538,7 @@ impl Document {
             print_faces,
             plugin_screens,
             collision_shapes,
+            body_visual_styles,
             edgeless_bodies,
             triangle_edge_bodies,
             massless_bodies,
@@ -10573,6 +10640,7 @@ impl Document {
             && *print_faces == other.print_faces
             && *plugin_screens == other.plugin_screens
             && *collision_shapes == other.collision_shapes
+            && *body_visual_styles == other.body_visual_styles
             && *edgeless_bodies == other.edgeless_bodies
             && *triangle_edge_bodies == other.triangle_edge_bodies
             && *massless_bodies == other.massless_bodies
@@ -10880,13 +10948,13 @@ impl Document {
         if initial.is_empty() {
             return Vec::new();
         }
-        let is_copy = |f: &Feature| match &f.kind {
-            FeatureKind::Pattern { bodies, components, occurrences, .. } => !bodies.is_empty() && components.is_empty() && occurrences.is_empty(),
-            FeatureKind::Mirror { bodies, .. } => !bodies.is_empty(),
+        let makes_copies = |f: &Feature| match &f.kind {
+            FeatureKind::Pattern { bodies, components, occurrences, .. } if !bodies.is_empty() => components.is_empty() && occurrences.is_empty(),
+            FeatureKind::Mirror { bodies, .. } if !bodies.is_empty() => true,
             FeatureKind::Move { bodies, body_features, copy: true, .. } => !bodies.is_empty() || !body_features.is_empty(),
-            _ => false,
+            _ => f.repeats_features(),
         };
-        if !self.features.iter().any(is_copy) {
+        if !self.features.iter().any(makes_copies) {
             return Vec::new();
         }
 
@@ -10894,7 +10962,7 @@ impl Document {
             let creators = BodyCreators::with_inactive(self);
             let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
             let mut links = Vec::new();
-            for f in self.features.iter().filter(|f| is_copy(f)) {
+            for f in self.features.iter().filter(|f| makes_copies(f)) {
                 for name in &f.body_names {
                     // Two features can hold one name while one of them is off: the name is the one's
                     // that `creators` finds.
@@ -13002,9 +13070,29 @@ impl<'a> BodyCreators<'a> {
                     seed.filter(|s| *s != body).map(CopyMaterialSources::Single)
                 }
             }
+            FeatureKind::Pattern { features, .. } | FeatureKind::Mirror { features, .. } if f.repeats_features() => {
+                let seed = match self.copied_bodies.get(&f.id) {
+                    Some(copied) => copied.get(idx).map(String::as_str).filter(|s| !s.is_empty()),
+                    None => self.only_body_of(features),
+                };
+                seed.filter(|s| *s != body).map(CopyMaterialSources::Single)
+            }
             _ => None,
         };
         sources.unwrap_or(CopyMaterialSources::None)
+    }
+
+    /// The body `features` made, when the timeline has one body for all of them: what each body a
+    /// Pattern or Mirror made from them is a copy of, for a design no evaluation has told it for
+    /// ([`Document::copied_bodies`]). With more than one, the timeline does not tell which copy is of
+    /// which, so none is given rather than another's.
+    fn only_body_of(&self, features: &[FeatureId]) -> Option<&'a str> {
+        // A copier that is off made its copies when what is off now may have been on.
+        let counts = |g: &Feature| self.inactive_from.is_some() || !g.suppressed;
+        let listed = self.features.iter().filter(|g| counts(g) && features.iter().any(|id| id.0 == g.id));
+        let mut made = listed.flat_map(|g| g.body_names.iter().chain(&g.kept_names)).map(String::as_str).filter(|name| !name.is_empty());
+        let first = made.next()?;
+        made.next().is_none().then_some(first)
     }
 
     /// What the timeline tells of the bodies a `Move` copy that references `body_features` copied, for a

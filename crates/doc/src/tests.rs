@@ -1676,6 +1676,7 @@ fn plate_doc() -> (Document, u64) {
                 to_snapped_face: false,
                 to_guessed_end: false,
                 to_next: false,
+                profile_offset: None,
             },
             operation: Operation::NewBody,
             targets: vec![],
@@ -1908,6 +1909,7 @@ fn an_outline_closed_by_point_on_curve_tangent_joints_extrudes() {
                 to_snapped_face: false,
                 to_guessed_end: false,
                 to_next: false,
+                profile_offset: None,
             },
             operation: Operation::NewBody,
             targets: vec![],
@@ -4460,6 +4462,7 @@ fn box_fillet_cut_timeline() {
                 to_snapped_face: false,
                 to_guessed_end: false,
                 to_next: false,
+                profile_offset: None,
             },
             operation: Operation::Cut,
             targets: vec![],
@@ -6377,6 +6380,7 @@ fn split_body_plane_trim_selects_one_of_two_disconnected_pieces_on_the_same_side
                 to_snapped_face: false,
                 to_guessed_end: false,
                 to_next: false,
+                profile_offset: None,
             },
             operation: Operation::NewBody,
             targets: vec![],
@@ -6991,6 +6995,7 @@ fn an_extruded_ellipse_or_spline_is_one_wall_named_by_its_curve() {
             to_snapped_face: false,
             to_guessed_end: false,
             to_next: false,
+            profile_offset: None,
         },
         operation: Operation::NewBody,
         targets: vec![],
@@ -8636,7 +8641,7 @@ fn capture_position_walk_and_parameter_references_cover_moves_and_joints() {
     }
     doc.params.push(Param { name: "model_keep".into(), expr: "1 mm".into(), unit: "mm".into(), comment: String::new(), model: true });
 
-    let origin = crate::joints::JointOrigin::new(0, crate::joints::Snap::Point { point: Vec3::ZERO, z: None, x: None });
+    let origin = crate::joints::JointOrigin::new(0, crate::joints::Snap::Point { point: Vec3::ZERO, z: None, x: None, slot_faces: None });
     doc.assembly.joints.push(crate::joints::Joint {
         id: 77,
         name: "Rev1".into(),
@@ -9019,7 +9024,7 @@ fn capture_position_world_space_nested_path_rotation_and_adjust_base() {
     let ob = rot_doc.occurrences.iter().find(|o| o.component == cb).unwrap().id;
     rot_doc.occurrences.iter_mut().find(|o| o.id == ob).unwrap().base_transform = Some(IDENTITY);
     rot_doc.add_user_param("j_theta", "30 deg", Some("deg"), None).unwrap();
-    let origin = crate::joints::JointOrigin::new(0, crate::joints::Snap::Point { point: Vec3::ZERO, z: None, x: None });
+    let origin = crate::joints::JointOrigin::new(0, crate::joints::Snap::Point { point: Vec3::ZERO, z: None, x: None, slot_faces: None });
     rot_doc.assembly.joints.push(crate::joints::Joint {
         id: 11,
         name: "Rev".into(),
@@ -9351,7 +9356,7 @@ fn capture_position_is_current_saved_adopt_and_adopt_solved_sketches() {
     doc.add_user_param("dx", "25 mm", Some("mm"), None).unwrap();
     doc.add_user_param("j_ang", "30 deg", Some("deg"), None).unwrap();
 
-    let origin = crate::joints::JointOrigin::new(0, crate::joints::Snap::Point { point: Vec3::ZERO, z: None, x: None });
+    let origin = crate::joints::JointOrigin::new(0, crate::joints::Snap::Point { point: Vec3::ZERO, z: None, x: None, slot_faces: None });
     doc.assembly.joints.push(crate::joints::Joint {
         id: 1,
         name: "Rev".into(),
@@ -9847,6 +9852,7 @@ fn capture_position_20644_isolation_for_to_object_mirror_pattern_plane_and_joint
                     to_snapped_face: false,
                     to_guessed_end: false,
                     to_next: false,
+                    profile_offset: None,
                 },
                 operation: Operation::NewBody,
                 targets: Vec::new(),
@@ -9973,19 +9979,19 @@ fn capture_position_20644_isolation_for_to_object_mirror_pattern_plane_and_joint
     doc.feature_mut(box_j).unwrap().component = comp_j;
     doc.feature_mut(box_j).unwrap().body_names = vec!["BodyJ".into()];
 
-    let j_origin = crate::joints::JointOrigin::new(0, crate::joints::Snap::Point { point: Vec3::ZERO, z: None, x: None });
+    let j_origin = crate::joints::JointOrigin::new(0, crate::joints::Snap::Point { point: Vec3::ZERO, z: None, x: None, slot_faces: None });
     doc.assembly.joints.push(crate::joints::Joint {
         id: 88,
         name: "SlideJ".into(),
         kind: crate::joints::JointKind::Slider,
         a: crate::joints::JointOrigin {
             occurrence: occ_a,
-            snap: crate::joints::Snap::Point { point: Vec3::new(0.0, 40.0, 0.0), z: None, x: None },
+            snap: crate::joints::Snap::Point { point: Vec3::new(0.0, 40.0, 0.0), z: None, x: None, slot_faces: None },
             ..j_origin.clone()
         },
         b: crate::joints::JointOrigin {
             occurrence: occ_j,
-            snap: crate::joints::Snap::Point { point: Vec3::new(0.0, 40.0, 0.0), z: None, x: None },
+            snap: crate::joints::Snap::Point { point: Vec3::new(0.0, 40.0, 0.0), z: None, x: None, slot_faces: None },
             ..j_origin
         },
         values: vec![20.0],
@@ -10075,8 +10081,8 @@ fn capture_position_hostile_format_decode_bounds_rejected() {
         id: 1,
         name: "J1".into(),
         kind: crate::joints::JointKind::Slider,
-        a: crate::joints::JointOrigin::new(0, crate::joints::Snap::Point { point: Vec3::ZERO, z: None, x: None }),
-        b: crate::joints::JointOrigin::new(occ, crate::joints::Snap::Point { point: Vec3::ZERO, z: None, x: None }),
+        a: crate::joints::JointOrigin::new(0, crate::joints::Snap::Point { point: Vec3::ZERO, z: None, x: None, slot_faces: None }),
+        b: crate::joints::JointOrigin::new(occ, crate::joints::Snap::Point { point: Vec3::ZERO, z: None, x: None, slot_faces: None }),
         values: vec![0.0],
         limits: vec![None],
         dynamics: Vec::new(),
@@ -10219,6 +10225,7 @@ fn extrude_start_offset_caps_are_named_consistently_across_rotations() {
                         to_snapped_face: false,
                         to_guessed_end: false,
                         to_next: false,
+                        profile_offset: None,
                     },
                     operation: Operation::NewBody,
                     targets: vec![],
@@ -11778,6 +11785,51 @@ pub(crate) mod copy_lineage {
     }
 }
 
+/// #42154: a Both shell opens the face that was picked, wherever on it the pick lies, on a drawn
+/// block and on an imported one. The inside half's face ends half a wall short of the body's
+/// edges, so a pick nearer an edge found no face there, or the wall beside it, which was then left
+/// out without a message.
+#[test]
+fn a_both_shell_opens_the_face_picked_near_its_edge() {
+    let block = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(112.0, 85.6, 34.0)).unwrap();
+    let step = solidcraft_kernel::step_export(&[&block], "block").unwrap();
+    let drawn = FeatureKind::Box {
+        corner: crate::point_expr(Vec3::ZERO),
+        length: "112 mm".into(),
+        width: "85.6 mm".into(),
+        height: "34 mm".into(),
+        operation: Operation::NewBody,
+        centred: false,
+        turn: None,
+    };
+    let imported =
+        FeatureKind::Import { file: "p.step".into(), step: step.into(), components: Vec::new(), skip: Vec::new(), records: None, body_index: None };
+    // the block 2 mm larger but at its open front, less its space 2 mm inside the other faces
+    let want = 116.0 * 87.6 * 38.0 - 108.0 * 83.6 * 30.0;
+    for kind in [drawn, imported] {
+        for pick in
+            [[43.07, 0.0, 0.01], [43.07, 0.0, 1.6], [43.07, 0.0, 1.9], [43.07, 0.0, 32.1], [1.9, 0.0, 17.0], [111.9, 0.0, 33.9], [56.0, 0.0, 17.0]]
+        {
+            let mut doc = Document::new("both");
+            let part = doc.add_feature(kind.clone(), Some("P")).unwrap();
+            doc.feature_mut(part).unwrap().body_names = vec!["P".into()];
+            let shell = FeatureKind::Shell {
+                faces: vec![crate::FacePick(Vec3::from(pick))],
+                thickness: "4 mm".into(),
+                body: Some("P".into()),
+                direction: "both".into(),
+                tangent_chain: false,
+            };
+            doc.add_feature(shell, Some("Walls")).unwrap();
+            let mut m = Model::new();
+            m.evaluate(&doc);
+            no_errors(&m);
+            let volume = solidcraft_kernel::measure(&m.state().bodies[0].body).unwrap().volume;
+            assert!((volume - want).abs() < want * 1e-9, "picked at {pick:?}: {volume}, want {want}");
+        }
+    }
+}
+
 /// A normal-direction rib with default ("to the next face") depth on a shelled, rounded tub
 /// stops cleanly at the inner cavity surface instead of poking through the outer rounded walls
 /// (#29467), while an explicit depth keeps its requested depth.
@@ -12191,6 +12243,33 @@ fn a_patterned_hole_that_cuts_every_body_keeps_its_run_on_clear() {
     let want = block - 2.0 * std::f64::consts::PI * 2.1 * 2.1 * 10.0;
     let got = built_volume(&doc, "Block");
     assert!((got - want).abs() < 1e-6 * want, "block {got}, want {want}: its roof is kept");
+}
+
+#[test]
+fn body_visual_styles_round_trip_and_follow_body_names() {
+    use BodyVisualStyle::{Shaded, ShadedWithEdges, ShadedWithHiddenEdges, Wireframe};
+
+    let mut doc = Document::new("Styles");
+    let plain = doc.to_json();
+    assert!(!plain.contains(r#""body_visual_styles""#));
+    assert!(Document::from_json(&plain).unwrap().body_visual_styles.is_empty());
+
+    let styles = [("Plate", ShadedWithEdges), ("Pin", Shaded), ("Cover", Wireframe), ("Bolt", ShadedWithHiddenEdges)];
+    let before = doc.clone();
+    for (index, (body, style)) in styles.into_iter().enumerate() {
+        assert_eq!(style.index() as usize, index);
+        assert_eq!(serde_json::to_value(style).unwrap(), style.name());
+        doc.body_visual_styles.insert(body.into(), style);
+    }
+    assert_ne!(before, doc);
+    let mut reopened = Document::from_json(&doc.to_json()).unwrap();
+    assert_eq!(reopened.body_visual_styles, doc.body_visual_styles);
+    reopened.rename_body_keys_batch(&[("Pin".into(), "Cover".into()), ("Cover".into(), "Pin".into())]);
+    assert_eq!(reopened.body_visual_styles["Cover"], Shaded);
+    assert_eq!(reopened.body_visual_styles["Pin"], Wireframe);
+    reopened.forget_bodies(&["Pin".into()].into());
+    assert!(!reopened.body_visual_styles.contains_key("Pin"));
+    assert_eq!(reopened.body_visual_styles.len(), 3);
 }
 
 #[test]

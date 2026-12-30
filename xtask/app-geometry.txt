@@ -578,7 +578,7 @@ crates/engine/src/cmd/measure_sel.rs:sketch_wire cross=1,dot=2,normalized=3
 crates/engine/src/cmd/measure_shape.rs:bulge dot=1,normalized=2
 crates/engine/src/cmd/measure_shape.rs:coverage cross=1,dot=3
 crates/engine/src/cmd/measure_shape.rs:cylinder dot=1
-crates/engine/src/cmd/measure_shape.rs:from_round dot=11,normalized=1
+crates/engine/src/cmd/measure_shape.rs:from_round dot=7,normalized=1
 crates/engine/src/cmd/measure_shape.rs:line_line dot=4
 crates/engine/src/cmd/measure_shape.rs:parallel cross=1
 crates/engine/src/cmd/measure_shape.rs:plane_plane components=1,cross=2,dot=4
@@ -844,7 +844,6 @@ crates/feature-contact/src/pair.rs:FlatPair::new cross=1,dot=1
 crates/feature-contact/src/pair.rs:enters normalized=1
 crates/feature-contact/src/segments.rs:carriers_meet cross=3,dot=1,normalized=2
 crates/feature-contact/src/segments.rs:distance normalized=1
-crates/feature-contact/src/segments.rs:inside cross=1,dot=1
 crates/feature-drawing/src/arc_span.rs:arc_spans cross=1,distance=1,dot=2
 crates/feature-drawing/src/arc_span.rs:arcs_span_across distance=1,dot=1
 crates/feature-drawing/src/drawing_centre_mark.rs:obstacle_index cross=1
@@ -2036,7 +2035,6 @@ crates/ui-egui/src/canvas.rs:nearest_on_polyline dot=2
 crates/ui-egui/src/canvas.rs:offset_plane_quad cross=2,normalized=1
 crates/ui-egui/src/canvas.rs:past_arrow normalized=1
 crates/ui-egui/src/canvas.rs:pick_number_rects normalized=1
-crates/ui-egui/src/canvas.rs:poly_mid normalized=1
 crates/ui-egui/src/canvas.rs:radius_spline_handles components=1,distance=1,dot=3
 crates/ui-egui/src/canvas.rs:revolve_axis normalized=1
 crates/ui-egui/src/canvas.rs:rotation_handle dot=4
@@ -2061,7 +2059,7 @@ crates/ui-egui/src/dialogs.rs:facing dot=1
 crates/ui-egui/src/dialogs.rs:feature_commands dot=1
 crates/ui-egui/src/dialogs.rs:feature_of_face triangles=1
 crates/ui-egui/src/dialogs.rs:fill_cells_between components=3
-crates/ui-egui/src/dialogs.rs:flip_toward_viewer dot=3
+crates/ui-egui/src/dialogs.rs:flip_toward_viewer dot=1
 crates/ui-egui/src/dialogs.rs:is_straight_edge cross=1,normalized=1
 crates/ui-egui/src/dialogs.rs:near_plane dot=1
 crates/ui-egui/src/dialogs.rs:object_target dot=1

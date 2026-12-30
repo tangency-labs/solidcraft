@@ -151,6 +151,7 @@ pub(super) fn local_geometry(f: &Feature, components: &HashMap<u64, u64>) -> boo
                 through_all_by_direction: _,
                 taper: _,
                 taper2: _,
+                profile_offset: _,
                 to,
                 to_offset: _,
                 through_all2,
@@ -643,6 +644,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
                 second_follows_first: _,
                 taper: _,
                 taper2: _,
+                profile_offset: _,
                 corner: _,
                 to,
                 to_offset: _,
@@ -1391,6 +1393,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         // Read only by robot exports: no feature's geometry depends on it.
         collision_shapes: _,
         // Display only: no feature's geometry depends on it.
+        body_visual_styles: _,
         edgeless_bodies: _,
         triangle_edge_bodies: _,
         // Read only where mass is worked out: no feature's geometry depends on it.

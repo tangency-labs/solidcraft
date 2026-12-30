@@ -297,6 +297,17 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
             // A link on a network server not allowed yet asks first.
             crate::network_prompt::open_linked(app, link);
         }
+        // The file a component inside a linked design is made in, found through that design.
+        "ui.openComponentDesign" => {
+            let Some(component) = id_of(p, "component") else { return true };
+            match app.session.execute("component.links", &json!({ "component": component })) {
+                Ok(found) => match found["links"].get(0) {
+                    Some(link) => crate::network_prompt::open_linked(app, link),
+                    None => app.set_status("This component is no longer linked to a design", true),
+                },
+                Err(e) => app.set_status(e.to_string(), true),
+            }
+        }
         "ui.moveOccurrence" => {
             if let Some(o) = id_of(p, "occurrence") {
                 // Move/Copy on the components: the panel, on a jointed part too (its Joint Handles
@@ -456,10 +467,8 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
         }
         "ui.newGroup" | "ui.ungroup" | "ui.groupSelected" => crate::browser::group_action(app, &item.id, p),
         "mesh.convert" | "mesh.reduce" if item.params.is_some() => {
-            if let Some(body) = p.get("body").and_then(Value::as_str)
-                && app.run("select.set", json!({ "items": [{"type": "body", "name": body}] })).is_ok()
-            {
-                app.start(&item.id);
+            if let Some(body) = p.get("body").and_then(Value::as_str) {
+                crate::mesh_refusal::open_on(app, &item.id, body);
             }
         }
         // A plane's Create Sketch is the toolbar's with that plane picked first: it replaces a
