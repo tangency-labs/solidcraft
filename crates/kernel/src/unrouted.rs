@@ -739,10 +739,12 @@ mod tests {
     /// history. The volume is the thickness's integral over the 20 by 20 sheet. From 1 at x = 0 to 3
     /// at x = 20 it is 1 + x/10, 2 on average: 800, along the normal, against it and half each way.
     /// From corner to corner it is 1 + (x + y)/20, again 2 on average. A hole over x, y from 5 to 10
-    /// takes 25 · 1.75 = 43.75. The front skin is the sheet's offset, the one behind the sheet.
+    /// takes 25 · 1.75 = 43.75. To one side the skin away from the sheet is its offset, and the one
+    /// on it the sheet; half each way the upper is the offset and the lower the sheet.
     #[cfg(feature = "backend-loopback")]
     #[test]
     fn a_registered_kernel_makes_the_tapered_thicken() {
+        use cad_geom::plane_geom::PlaneGeom as _;
         use solidcraft_kernel_api::history::FaceOrigin;
         use solidcraft_kernel_solidcore::loopback::{LoopbackKernel, NAME, hold};
         let v = solidcraft_kernel_api::record::Vec3::new;
@@ -771,9 +773,15 @@ mod tests {
                 assert_eq!(body.edge_count(), want.edge_count(), "{what}");
                 assert_eq!(body.history(), want.history(), "{what}: solidcore's history, renumbered");
                 let history = &body.history().expect("a history").faces;
-                let from = |origin: FaceOrigin| history.iter().filter(|f| f.origins == [origin.clone()]).count();
-                let skins = (from(FaceOrigin::Offset { operand: 0, face: 0 }), from(FaceOrigin::Face { operand: 0, face: 0 }));
-                assert_eq!(skins, (1, 1), "{what}: one skin the sheet's offset, one the sheet");
+                // Whether each face from `origin` alone faces up, out of the solid.
+                let up = |f: usize| body.planar_face(f).is_some_and(|p| p.normal().z > 0.0);
+                let from = |origin: FaceOrigin| {
+                    let faces = history.iter().enumerate().filter(|(_, f)| f.origins == [origin.clone()]);
+                    faces.map(|(f, _)| up(f)).collect::<Vec<_>>()
+                };
+                let offset_up = z[1] > 0.0;
+                assert_eq!(from(FaceOrigin::Offset { operand: 0, face: 0 }), [offset_up], "{what}: the sheet's offset");
+                assert_eq!(from(FaceOrigin::Face { operand: 0, face: 0 }), [!offset_up], "{what}: the sheet");
             }
             // Its reach along an axis is its kernel's own box; along a slanted line solidcore measures it.
             let read = held.held_record_reads().is_some_and(|(made, _)| made);
@@ -852,7 +860,7 @@ mod tests {
     /// Inputs of a tapered Thicken that solidcore refuses are refused in the same words before a
     /// registered kernel is asked, or handed the sheet: a ramp with no line, a thickness that
     /// changes sign or reaches zero at the sheet's edge, a solid, a mesh, a curved sheet, faces on
-    /// two planes, and faces turned opposite ways.
+    /// two planes, and faces turned opposite ways. A sheet it takes is handed to the kernel.
     #[cfg(feature = "backend-loopback")]
     #[test]
     fn a_registered_kernel_is_asked_only_for_tapered_thickens_solidcore_takes() {
@@ -884,6 +892,34 @@ mod tests {
             let ours = run();
             assert!(ours.as_ref().is_err_and(|e| e.contains(words)), "{words}: {ours:?}");
             assert_eq!(OneThickness::asked(run), (ours, [0, 0]), "{words}: refused alike, the kernel not asked");
+        }
+        let run = || thicken_tapered(&square, Vec3::ZERO, 1.0, end, 3.0, false).map(drop).map_err(|e| e.to_string());
+        assert_eq!(OneThickness::asked(run), (Ok(()), [1, 0]), "a sheet solidcore takes is handed to the kernel");
+    }
+
+    /// What the registered kernel fails to make goes to solidcore, whose own refusal is given, or
+    /// is refused naming that kernel in a run that takes no fallback. Both inputs pass the checks
+    /// and fail as they are built: no slope over a profile with a hole, and a slab past the 1000 m
+    /// a Thicken takes.
+    #[cfg(feature = "backend-loopback")]
+    #[test]
+    fn a_registered_kernels_failed_tapered_operations_are_solidcores_or_refused() {
+        use solidcraft_kernel_api::asked::{Fallback, with_fallback};
+        use solidcraft_kernel_solidcore::loopback::{LoopbackKernel, NAME};
+        let holed = [holed_square_and_disc()[0].clone()];
+        let square = flat_sheet([0.0, 0.0], [20.0, 20.0], None);
+        let end = solidcraft_kernel_api::record::Vec3::new(20.0, 0.0, 0.0);
+        let sheet = || extrude_sheet_tapered(&Plane::XY, &holed, &[DraftCorner::Round], 0.0, 4.0, 0.0);
+        let thick = || thicken_tapered(&square, Vec3::ZERO, 1.0, end, 6e5, false);
+        let cases: [(&str, &dyn Fn() -> Result<Body>); 2] = [("needs a taper", &sheet), ("at most 1000000 mm", &thick)];
+        for (words, make) in cases {
+            let refused = || make().map(drop).expect_err("neither kernel makes it");
+            let ours = refused().to_string();
+            assert!(ours.contains(words), "{ours}");
+            let with = |fallback| crate::held_kernel::with(std::sync::Arc::new(LoopbackKernel), || with_fallback(fallback, refused));
+            assert_eq!(with(Fallback::Solidcore).to_string(), ours, "solidcore's own refusal");
+            let named = with(Fallback::Refuse);
+            assert!(matches!(&named, crate::KernelError::Refused { kernel, .. } if kernel == NAME), "{words}: {named}");
         }
     }
 
