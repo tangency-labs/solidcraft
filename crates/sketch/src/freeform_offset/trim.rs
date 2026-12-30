@@ -1969,8 +1969,13 @@ impl Sketch {
                 crossings(raw, us, &pts)?
             }
         };
+        // Nothing to trim: no point is deeply nearer than the distance, and no free end folds
+        // back over the source (a fold too shallow for `is_clear`, which no fit certifies, #33927).
         if crossings.is_empty() && require_crossing && is_clear(raw)? {
-            return Err(Trim::NothingToTrim);
+            let src = us.iter().map(|u| raw.source(*u)).collect::<Result<Vec<_>>>()?;
+            if free_ends(raw, us, &src, &crossings).is_none() {
+                return Err(Trim::NothingToTrim);
+            }
         }
         let fitted = match self.kept_curves(raw, us, &crossings, Fit::Exact, &[], !raw.closed) {
             Ok(fitted) => fitted,
@@ -2055,7 +2060,22 @@ impl Sketch {
         let src = us.iter().map(|u| raw.source(*u)).collect::<Result<Vec<_>>>()?;
         if clear && !raw.closed {
             let pts = us.iter().map(|u| raw.point(*u)).collect::<Result<Vec<_>>>()?;
-            return self.fit_arcs(raw, &clear_arcs(raw, crossings, us, &pts, &src)?, crossings, mode, held);
+            let mut arcs = clear_arcs(raw, crossings, us, &pts, &src)?;
+            return match self.fit_arcs(raw, &arcs, crossings, mode, held) {
+                Ok(fitted) => Ok(fitted),
+                // As below: a fold at a free end too shallow to count as nearer is still cut back.
+                Err(error) => match free_ends(raw, us, &src, crossings) {
+                    Some((lo, hi)) => {
+                        for arc in &mut arcs {
+                            arc.a = if arc.start == End::Free { arc.a.max(lo) } else { arc.a };
+                            arc.b = if arc.end == End::Free { arc.b.min(hi) } else { arc.b };
+                        }
+                        arcs.retain(|arc| arc.b - arc.a > SLIVER);
+                        if arcs.is_empty() { Err(error) } else { self.fit_arcs(raw, &arcs, crossings, mode, held).map_err(|_| error) }
+                    }
+                    None => Err(error),
+                },
+            };
         }
         match self.kept_curves_between(raw, us, &src, crossings, mode, held, (0.0, raw.span())) {
             Ok(fitted) => Ok(fitted),
@@ -3557,6 +3577,27 @@ mod tests {
             let (measured, before) = (NEAR_DISTS.with(|n| n.get()), 200 * src.len());
             println!("#28654: {measured} distances measured for 200 tests ({found} candidates), {before} before");
             assert!(measured * 10 < before, "{measured} distances measured, {before} before");
+        }
+    }
+
+    #[test]
+    fn a_shallow_fold_at_a_splines_free_end_is_cut_from_its_offset() {
+        // #35967 review: a bend of radius 1.286 at the spline's end. At distances a little over
+        // it the offset's tail folds back, too little to count as nearer than the distance, and
+        // the whole offset could not be certified: it was refused.
+        const TIGHT_END: [(f64, f64); 7] = [(0., 0.), (18., 0.), (30., 6.), (28., 15.), (18., 14.), (15., 8.), (14.8, 7.3)];
+        for d in [1.35, 1.5, 1.6, 1.7021, 1.8, 1.85] {
+            let (mut sk, source) = over(&TIGHT_END);
+            let exact = sk.exact_segs(source).unwrap();
+            let curves = recorded(&mut sk, source, d);
+            check_offset(&sk, &exact, &curves, d, false);
+            // Only the end is trimmed, and a rebuild gives the same points.
+            let made = sk.clone();
+            sk.refresh_offsets().unwrap();
+            assert_eq!(sk.points.len(), made.points.len(), "d {d}");
+            for (p, q) in sk.points.iter().zip(&made.points) {
+                assert!(p.pos.dist(q.pos) < 1e-9, "d {d}: {} moved", p.id);
+            }
         }
     }
 }
