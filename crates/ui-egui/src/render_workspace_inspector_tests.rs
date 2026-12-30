@@ -414,6 +414,35 @@ fn numerical_editor_saves_before_switch_and_keeps_navigation_camera_explicit() {
 }
 
 #[test]
+fn translated_draft_choices_fit_and_keep_the_current_shot() {
+    for language in ["es", "de", "fr"] {
+        let mut h = fixture();
+        h.call("ui.prefs", json!({"language":language}));
+        h.call("ui.resize", json!({"width":900,"height":560}));
+        h.app.render_workspace.view.name = "A".into();
+        setups::save(&mut h.app).unwrap();
+        h.app.run("render.settings.set", json!({"name":"B","set":{"width":321,"job":{"method":"raster"}}})).unwrap();
+        h.app.render_workspace.view.draft.width = 777;
+        request_action(&mut h.app, PendingAction::Switch("B".into()));
+        h.frames(3);
+        let rect = |name| crate::scenario::rect_of(name).unwrap();
+        let message = rect("dialog:report:render-pending-shot");
+        let discard = rect("dialog:apply");
+        let keep = rect("dialog:cancel");
+        let save = rect("dialog:ok");
+        assert!(message.bottom() <= discard.top() && discard.left() >= 0.0 && save.right() <= 900.0);
+        assert!(discard.right() <= keep.left() && keep.right() <= save.left() && save.bottom() <= 560.0);
+        if language == "es" {
+            assert!(discard.width() > 170.0, "Spanish discard label clipped: {discard:?}");
+        }
+        h.step(&json!({"click":{"handle":"dialog:cancel"}})).unwrap();
+        assert_eq!(h.app.render_workspace.view.name, "A");
+        assert_eq!(h.app.render_workspace.view.draft.width, 777);
+        assert!(!confirmation_open(&h.app));
+    }
+}
+
+#[test]
 fn legacy_shot_switch_confirms_transient_inputs_and_current_shot_focus_preserves_them() {
     use solidcraft_engine::render::job::ReflectionMode;
     for kind in ["glass", "maps", "cpu", "camera"] {

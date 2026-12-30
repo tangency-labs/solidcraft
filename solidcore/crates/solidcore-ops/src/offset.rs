@@ -87,6 +87,7 @@ use crate::trim::{cut_edges, KernelCutAt};
 use crate::{EdgeCloses, Error, OffsetRefusal, RecordEntity, Result, Unsoundness};
 
 use solidcore::offset::draft::drafted_through;
+use solidcore::offset::flat_ends::rest_of_flat_ends;
 
 /// The largest offset distance or wall the operations take.
 const MAX_DISTANCE: f64 = 1e6;
@@ -160,6 +161,30 @@ impl Body {
         read_body("curved_wall_at_four_face_corner", self, |_, b| {
             curved_wall_at_four_face_corner(b)
         })
+    }
+
+    /// The parts of the flat ends a shell opens at record faces `open` (through `order`) that are
+    /// not open themselves, as record faces, and whether an inward wall of `wall` can hold no lid
+    /// over them ([`rest_of_flat_ends`], solidcraft#40915).
+    ///
+    /// # Errors
+    /// [`Error::Argument`] for an index past the faces, repeated or naming a face the body does not
+    /// have; the kernel's error; [`Error::Internal`] for a body a panic left unfinished.
+    pub fn rest_of_flat_ends(
+        &self,
+        order: &Order,
+        open: &[usize],
+        wall: f64,
+    ) -> Result<(Vec<usize>, bool)> {
+        let rest = read_body("rest_of_flat_ends", self, |k, b| {
+            let open = match faces_of(b, order, open) {
+                Ok(open) => open,
+                Err(e) => return Ok(Err(e)),
+            };
+            rest_of_flat_ends(k, b, &open, wall).map(Ok)
+        })??;
+        let index = |f: &FaceId| order.faces.iter().position(|o| o == f);
+        Ok((rest.faces.iter().filter_map(index).collect(), rest.no_lid))
     }
 }
 
@@ -2556,8 +2581,9 @@ fn sheet_status(e: SolidError, index: &dyn Fn(EntityRef) -> Option<RecordEntity>
 ///
 /// # Errors
 /// [`Error::Argument`] for a distance not finite, zero or past 1e6, or a body that is not a
-/// closed manifold solid; the kernel's refusals; those of [`finish_closed`];
-/// [`Error::Refused`] for a grown body that does not contain `body`.
+/// closed manifold solid; [`Error::Empty`] for a body moved in so far that nothing of it is left;
+/// the kernel's refusals; those of [`finish_closed`]; [`Error::Refused`] for a grown body that
+/// does not contain `body`.
 pub fn offset_solid(body: &Body, distance: f64, round: bool) -> Result<()> {
     if !distance_ok(distance) {
         return Err(Error::Argument);
@@ -2590,16 +2616,20 @@ pub fn offset_solid(body: &Body, distance: f64, round: bool) -> Result<()> {
             Err(e) => Err(e),
         };
         // (solidcore#3762) a sharp inset refused where a neck narrower than two insets joins
-        // two heads: each head's inset, the neck cut out first
-        let made = match made {
-            Err(e) if !e.is_cancelled() && !round && distance < 0.0 => {
-                match inset_cutting_necks(k, b, options) {
-                    Ok(Some(inset)) => Ok(inset),
-                    Err(again) if again.is_cancelled() => Err(again),
-                    _ => Err(e),
-                }
+        // two heads: each head's inset, the neck cut out first. So too where nothing was left
+        // (solidcraft#39494): the merge can close the neck, turned inside out, and not the heads
+        let nothing_made = match &made {
+            Err(e) => !e.is_cancelled(),
+            Ok(inset) => inset.face_list().is_empty(),
+        };
+        let made = if nothing_made && !round && distance < 0.0 {
+            match inset_cutting_necks(k, b, options) {
+                Ok(Some(inset)) => Ok(inset),
+                Err(again) if again.is_cancelled() => Err(again),
+                _ => made,
             }
-            made => made,
+        } else {
+            made
         };
         match made {
             Ok(mut made) => {
