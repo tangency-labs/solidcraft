@@ -164,7 +164,7 @@ use crate::curve::curve::p2::CurveKind;
 use crate::curve::curve::Curve;
 use crate::error::topology::TopologyFailure;
 use crate::error::{
-    EntityRef, Failure, Result, SolidError, SM_ERR, SM_ERR_NULL_POINTER, SM_FALSE, SM_TRUE,
+    ignored, EntityRef, Failure, Result, SolidError, SM_ERR, SM_ERR_NULL_POINTER, SM_FALSE, SM_TRUE,
 };
 use crate::geom::a_object;
 use crate::geom::extent1d::Extent1d;
@@ -241,15 +241,6 @@ pub const fn is_kind_of(t: i64) -> bool {
 
 fn null(reason: &'static str) -> SolidError {
     SolidError::invalid_input(OP, reason)
-}
-
-/// Ignores a status upstream ignores, keeping [`SolidError::Unported`].
-fn ignored<T>(r: Result<T>) -> Result<Option<T>> {
-    match r {
-        Ok(v) => Ok(Some(v)),
-        Err(e) if e.is_unported_or_cancelled() => Err(e),
-        Err(_) => Ok(None),
-    }
 }
 
 // ---- simple data access ---------------------------------------------------------------------
@@ -4421,7 +4412,7 @@ fn turned_at_a_pole(k: &Kernel, surface: &Surface, before: &Curve, after: &Curve
 /// A trim the edit left as it was (its geometry the same, bit for bit) at a tolerance not
 /// lowered is not bounded at all: it is covered after the edit exactly where it was before.
 ///
-/// The trim before the edit is bounded only where the edited one would raise: on a dense
+/// The trim before the edit is bounded only where the edited one may raise: on a dense
 /// net a trim just within its tolerance costs a deep bisection each time (the
 /// `crashes/2992` rig case bounds over a thousand such trims, all still covered). But where
 /// the trim before the edit is seen past its tolerance
@@ -4430,6 +4421,11 @@ fn turned_at_a_pole(k: &Kernel, surface: &Surface, before: &Curve, after: &Curve
 /// That bound is past the tolerance as well, so it is cut as far as the bisection goes (an
 /// imported part whose trims lie 2.5e-4 from their edges, which cover them by less, bisected
 /// each of a few hundred trims into some two thousand pieces for nothing).
+///
+/// Where it is not seen past it, it is asked about as soon as the edited trim's bisection finds
+/// a point past the tolerance, and the edited trim is bounded no further where the trim before
+/// was not covered (on an imported part two such bounds, of trims out of their tolerance only
+/// between the samples, took most of the time its file took to open, and raised nothing).
 ///
 /// The edited trim's bound has a budget of [`KEEP_COVERED_PIECES`] pieces, which holds only
 /// while the bound may still show the trim within its tolerance: a trim lying within 2% of
@@ -4441,7 +4437,7 @@ fn turned_at_a_pole(k: &Kernel, surface: &Surface, before: &Curve, after: &Curve
 /// largest end value (`bisect` in `query::curve_surface_gap`): the raise then covers the trim
 /// (#18166, `crashes/stitched_corner`: three edges left uncovered by a budget for all
 /// pieces). The trim before the edit is bounded without a budget: it is bounded only where
-/// the edited trim raises.
+/// the edited trim is past the tolerance.
 fn keep_trim_covered(
     k: &Kernel,
     b: &mut Brep,
@@ -4518,31 +4514,41 @@ fn raise_to_cover(
         }
     }
     let fit = crate::topology::edgeuse::p3::fit_tolerance(k, b, e)?;
-    // (whether the tolerance before the edit provably covered the trim before it)
-    let was_covered = |b: &Brep| {
-        crate::topology::edgeuse::p3::trim_deviation_within(
+    let b = &*b;
+    // (whether the tolerance before the edit provably covered the trim before it, worked out
+    // once)
+    let answer = std::cell::Cell::new(None);
+    let was_covered = || -> Result<bool> {
+        if let Some(covered) = answer.get() {
+            return Ok(covered);
+        }
+        let covered = crate::topology::edgeuse::p3::trim_deviation_within(
             k,
             b,
             eu,
             &before.trim,
             before.fit,
             before.tolerance,
-        )
+        )?;
+        answer.set(Some(covered));
+        Ok(covered)
     };
     let seen_past =
         crate::topology::edgeuse::p3::trim_seen_past(k, b, eu, &before.trim, before.tolerance)?;
-    if seen_past && !was_covered(b)? {
+    if seen_past && !was_covered()? {
         return Ok(None);
     }
-    // (a bound within the tolerance raises nothing)
-    let bound = crate::topology::edgeuse::p3::trim_deviation_bound(
+    // (a bound within the tolerance raises nothing, nor does any where the trim before was not
+    // covered)
+    let bound = crate::topology::edgeuse::p3::trim_deviation_bound_if_needed(
         k,
         b,
         eu,
         trim,
         fit,
-        [tolerance, f64::INFINITY],
-        Some(KEEP_COVERED_PIECES),
+        tolerance,
+        KEEP_COVERED_PIECES,
+        &was_covered,
     )?;
     let Some(bound) = bound else {
         return Ok(None);
@@ -4550,12 +4556,10 @@ fn raise_to_cover(
     if !(bound.is_finite() && bound > tolerance) {
         return Ok(None);
     }
-    // (a trim seen past its tolerance was found covered above)
-    let covered = seen_past || was_covered(b)?;
     // UNPROVED fallback (#18166): a bound the B-rep check refuses as an edge tolerance is the
     // enclosure's limit; the tolerance stays, as `trim_raise_distance` keeps upstream's raise
     // there, and the edge is not proved to cover the edited trim.
-    if covered && crate::topology::edgeuse::p3::within_edge_tolerance_limit(b, bound) {
+    if was_covered()? && crate::topology::edgeuse::p3::within_edge_tolerance_limit(b, bound) {
         return Ok(Some(bound));
     }
     Ok(None)
@@ -5755,6 +5759,86 @@ mod tests {
             let raised_to = kept.edited.0.filter(|_| raised).unwrap_or(tol);
             assert_eq!(after.to_bits(), raised_to.to_bits(), "{at}");
             assert_eq!(kept.bounds, if raised { 2 } else { 1 }, "{at}");
+        }
+    }
+
+    /// A trim off its edge only between the 33 even samples is not seen past the edge's
+    /// tolerance before its end moves, though it is past it. The moved trim is then not bounded
+    /// past the tolerance, whether its end moved past it or within it: the trim before was not
+    /// covered, so nothing is raised, in fewer pieces than the moved trim's bound alone takes.
+    /// (Two such bounds took most of the time an imported part took to open.) Where the bound is
+    /// needed, it is the same number, in as many pieces.
+    #[test]
+    fn a_trim_past_its_tolerance_between_the_samples_is_not_bounded_after() {
+        use crate::nurbs::math::CPoint;
+        let k = &mut Kernel::default();
+        let (mut b, eu, _) = box_trims(k);
+        let ivl = held_curve(&b, eu).unwrap().natural_interval();
+        let (t0, t1) = (ivl.min(), ivl.max());
+        let start = held_curve(&b, eu).unwrap().evaluate_point(k, t0).unwrap();
+        let end = held_curve(&b, eu).unwrap().evaluate_point(k, t1).unwrap();
+        let along = (end - start) * (1.0 / end.distance(start));
+        let aside = Point3::new(-along.y, along.x, 0.0);
+        // (a bump between the 10th and the 11th of the 32 even pieces, a quadratic span each)
+        let trim = |miss: f64| {
+            let at = [0.0, 5.0, 10.0, 10.5, 11.0, 21.5, 32.0].map(|i| i / 32.0);
+            let off = [miss, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+            let bump = [0.0, 0.0, 0.0, 4e-3, 0.0, 0.0, 0.0];
+            let pw: Vec<CPoint> = at
+                .iter()
+                .zip(off.iter().zip(bump))
+                .map(|(&s, (&o, h))| start + (end - start) * s + along * o + aside * h)
+                .map(|p| CPoint::new(p.x, p.y, 0.0, 1.0))
+                .collect();
+            let u = [0.0, 0.0, 0.0, 10.0, 10.0, 11.0, 11.0, 32.0, 32.0, 32.0]
+                .map(|i| t0 + (t1 - t0) * i / 32.0);
+            Curve::from(BSplineCurve::from_data(2, 6, 9, 2, &pw, &u).unwrap())
+        };
+        let e = eu1::edge(&b, eu).unwrap().unwrap();
+        let tol = b.edge(e).unwrap().tolerance;
+        *held_curve_mut(&mut b, eu).unwrap() = trim(0.0);
+        let before = trim_before(k, &mut b, eu, eu).unwrap();
+        let seen = crate::topology::edgeuse::p3::trim_seen_past;
+        assert!(!seen(k, &b, eu, &trim(0.0), tol).unwrap());
+        for miss in [1e-3, 0.25 * tol] {
+            let moved = trim(miss);
+            *held_curve_mut(&mut b, eu).unwrap() = moved.clone_for_evaluation().unwrap();
+            let fit = crate::topology::edgeuse::p3::fit_tolerance(k, &mut b, e).unwrap();
+            let (alone, asked) = (Kernel::default(), Kernel::default());
+            let limits = [tol, f64::INFINITY];
+            let most = KEEP_COVERED_PIECES;
+            let bound = crate::topology::edgeuse::p3::trim_deviation_bound(
+                &alone,
+                &b,
+                eu,
+                &moved,
+                fit,
+                limits,
+                Some(most),
+            )
+            .unwrap()
+            .unwrap();
+            assert!(bound > tol && bound < 0.01, "{bound:e}");
+            let whole = alone.work_counters.trim_bisection_pieces();
+            let needed = crate::topology::edgeuse::p3::trim_deviation_bound_if_needed(
+                &asked,
+                &b,
+                eu,
+                &moved,
+                fit,
+                tol,
+                most,
+                &|| Ok(true),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(needed.to_bits(), bound.to_bits());
+            assert_eq!(asked.work_counters.trim_bisection_pieces(), whole);
+            let pieces = k.work_counters.trim_bisection_pieces();
+            keep_trim_covered(k, &mut b, eu, eu, before.as_ref()).unwrap();
+            let pieces = k.work_counters.trim_bisection_pieces() - pieces;
+            assert_eq!(b.edge(e).unwrap().tolerance.to_bits(), tol.to_bits());
+            assert!(pieces < whole, "{pieces} of {whole}");
         }
     }
 
