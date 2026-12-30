@@ -129,6 +129,8 @@ macro_rules! layout_preferences {
             layout: crate::ui_kit::LayoutMode = Default::default(), PAGE_LAYOUT;
             /// Restore the former Surface Create and Convert sections.
             legacy_surface_toolbar: bool = false, PAGE_LAYOUT => check_id("prefs.legacy_surface_toolbar");
+            /// The Parts Library remembers which files and folders to show even when filtering is off.
+            library_filter: crate::parts_library::LibraryFilter = Default::default(), PAGE_LAYOUT;
             /// The parts library panel (`library`, shown and hidden by the app bar's documents button):
             /// its folder (a local folder or a server share; empty: none chosen), whether it shows, the
             /// card size and the subfolder last browsed into
