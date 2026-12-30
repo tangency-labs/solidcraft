@@ -23203,9 +23203,8 @@ pub(crate) fn revolve_axis(
 /// surface Revolve's, and that of a Form Revolve which follows its source.
 fn turned_about(kind: &FeatureKind) -> Option<&AxisRef> {
     match kind {
-        FeatureKind::Revolve { axis, .. } | FeatureKind::SurfaceRevolve { axis, .. } => Some(axis),
-        FeatureKind::Form { definition, .. } => definition.pipe.as_deref().filter(|pipe| pipe.follow_path).and_then(crate::forms::Pipe::axis),
-        _ => None,
+        FeatureKind::Coil { .. } => None,
+        _ => kind.turning_axis(),
     }
 }
 
@@ -26653,13 +26652,44 @@ fn plane_frame(plane: &Plane) -> Mat {
 }
 
 /// The frame of the profile sketch that revolve or coil `f` turns, as `f` sees it when it is
-/// evaluated in `st`. `None` for a feature that turns no sketch, or while the sketch has no result.
+/// evaluated in `st`. For a Form Revolve of a body's edges, of the sketch the first of them was made
+/// from, by the last feature that made a face beside it from one: the edge goes where that sketch
+/// goes, and a body or edge that changes its size leaves the sketch where it is. `None` for a feature
+/// that turns neither, such as the edge of a box, or while the sketch has no result.
 pub fn turned_profile_frame(doc: &Document, st: &ModelState, f: &Feature) -> Option<Mat> {
-    let (FeatureKind::Revolve { sketch, .. } | FeatureKind::SurfaceRevolve { sketch, .. } | FeatureKind::Coil { sketch: Some(sketch), .. }) = &f.kind
-    else {
+    let seen_by =
+        |sketch: u64, reader: &Feature| constructor_profile_in_frame(doc, st.sketch(sketch)?, reader).ok().map(|seen| plane_frame(&seen.plane));
+    if let Some(sketch) = f.kind.turned_sketch() {
+        return seen_by(sketch.0, f);
+    }
+    let FeatureKind::Form { definition, .. } = &f.kind else { return None };
+    let crate::forms::PipeSource::Edges { body, edges } = &definition.pipe.as_deref()?.source else { return None };
+    let makers = crate::drawing::coverage::edge_makers(&edges.first()?.name);
+    let made = |m: &&Feature| makers.iter().any(|id| id.0 == m.id);
+    let (maker, sketch) = doc.features.iter().rev().filter(made).find_map(|m| Some((m, m.kind.constructor_profile_sketch()?)))?;
+    // The body is where its maker put it, or where a transfer took it from there.
+    let (carried, owner) = crate::carried_between(doc, maker.id, f.id, &[body.to_string()]);
+    let placed = crate::mat_mul(&doc.component_transform(owner.unwrap_or(maker.component)), &carried);
+    let into = crate::mat_mul(&crate::mat_inverse(&doc.component_transform(f.component))?, &placed);
+    Some(crate::mat_mul(&into, &seen_by(sketch, maker)?))
+}
+
+/// The line revolve, coil or Form Revolve `f` finds its axis on when it is evaluated in `st`, where
+/// a copy can find it otherwise than its original: a component's origin axis, which does not go
+/// with the profile, and, for a Form Revolve of a profile not drawn in a sketch plane, which turns
+/// right-handed about its axis, an edge or line of the model, which can point the other way in
+/// another component's frame. `None` for any other axis and feature.
+pub fn turned_axis_line(doc: &Document, st: &ModelState, f: &Feature) -> Option<(Vec3, Vec3)> {
+    let axis @ AxisRef::Model { geo } = f.kind.turning_axis()? else { return None };
+    if matches!(geo, crate::construct::GeoRef::Datum { .. }) {
+        return crate::construct::model_axis_in(Some(doc), st, geo, f.component).ok();
+    }
+    let FeatureKind::Form { definition, .. } = &f.kind else { return None };
+    let source = state_in_frame(doc, st, f.component).ok()?;
+    if definition.pipe.as_ref()?.source.drawn_in(&source).is_some() {
         return None;
-    };
-    constructor_profile_in_frame(doc, st.sketch(sketch.0)?, f).ok().map(|seen| plane_frame(&seen.plane))
+    }
+    form_revolve_axis(&crate::forms::SourceModel::new(doc, f.component, &source, st), None, axis).ok()
 }
 
 /// How far a thin extrude's wall reaches either side of its curves: (inside, outside).
