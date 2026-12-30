@@ -684,6 +684,62 @@ fn a_step_xml_part_file_with_an_alternative_mesh_gives_one_body_and_lists_both_s
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Two parts use the same file. A third has the same file name and STEP numbers in another folder.
+#[test]
+fn step_tasks_in_xml_keep_the_selected_part_file_with_each_reference() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let placed = [
+        ("Left", "left.1", cartesian(NO_TURN, "0 0 0")),
+        ("Spare", "spare.1", cartesian(NO_TURN, "10 0 0")),
+        ("Right", "right.1", cartesian(NO_TURN, "20 0 0")),
+    ];
+    let parts: [(&str, &str, &[_]); 4] =
+        [("Assembly", "", &placed), ("Left", "left/part.stp", &[]), ("Spare", "./left/part.stp", &[]), ("Right", "right/part.stp", &[])];
+    let path = written(dir, "top.stpx", &step_xml("milli metre", &parts, ""));
+    let cube = box_solid(Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0)).unwrap();
+    let body = ExportBody { name: "Cube".into(), body: &cube, color: None };
+    let header = StepHeader { edition: solidcraft_kernel::Ap242Edition::Fourth, ..Default::default() };
+    let step = solidcraft_kernel::step_export_bodies(&[body], &header).unwrap();
+    for folder in ["left", "right"] {
+        std::fs::create_dir(dir.join(folder)).unwrap();
+        written(dir, &format!("{folder}/part.stp"), &step);
+    }
+    let commands = ["file.insert_step", "doc.open"];
+    for cmd in commands {
+        let reply = run(&mut Session::default(), cmd, json!({"path": path}));
+        assert!(reply.get("step_tasks").is_none());
+        assert!(warnings(&reply).is_empty());
+    }
+    let cases = [("left/part.stp", "Inspect", 90002), ("right/part.stp", "Finish", 90001)];
+    for (file, name, target) in cases {
+        let start = if target == 90002 { 90001 } else { 90002 };
+        let records = format!(
+            "DATA;
+#90001=TASK_STEP('Prepare',$,'','');
+#90002=TASK_STEP('{name}',$,'','');
+#90003=SERIAL_ACTION_METHOD('before',$,#{start},#{target});"
+        );
+        written(dir, file, &step.replacen("DATA;", &records, 1));
+    }
+    for cmd in commands {
+        let mut session = Session::default();
+        let reply = run(&mut session, cmd, json!({"path": path}));
+        assert!(warnings(&reply).is_empty(), "{reply}");
+        assert_eq!(shown_boxes(&session).len(), 3);
+        let rows = reply["step_tasks"].as_array().unwrap();
+        assert_eq!(rows.len(), 6, "{reply}");
+        for (file, name, target) in cases {
+            let from_file: Vec<_> = rows.iter().filter(|row| row["source_file"] == file).collect();
+            assert_eq!(from_file.len(), 3, "{file}");
+            assert_eq!(from_file[1]["id"], 90002);
+            assert_eq!(from_file[1]["text"]["name"], name);
+            assert_eq!(from_file[2]["id"], 90003);
+            assert_eq!(from_file[2]["references"]["related_method"], json!([target]));
+        }
+    }
+}
+
 /// What can't be read is told by file and part, and the rest comes in.
 #[test]
 fn a_step_xml_part_file_that_is_missing_or_elsewhere_is_told_and_the_rest_opens() {

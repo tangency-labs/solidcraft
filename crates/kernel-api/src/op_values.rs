@@ -5,6 +5,7 @@
 
 use crate::record::Vec3;
 use crate::record::brep;
+use crate::sweep::SpaceBezier;
 
 /// Why a delete grown past the pick (`delete_faces_grown`) deleted faces beyond it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -769,10 +770,21 @@ pub enum SpaceLoftSection {
     Space(crate::PointPath),
 }
 
+/// What pairs the sections of a surface loft in space ([`SpaceLoftSection`]) beside the order of
+/// their curves.
+#[derive(Clone, Copy, Debug)]
+pub enum SpaceLoftGuides<'a> {
+    /// Guide rails (polylines from the first section to the last), `fit` saying how they reshape
+    /// the sections between; none: the plain loft.
+    Rails { rails: &'a [Vec<Vec3>], fit: crate::RailFit },
+    /// Connectors, each a point on every section, in the sections' order.
+    Connectors(&'a [Vec<SpaceLoftPoint>]),
+}
+
 /// A section of a loft through closed sections, one of them at least a body's edges. `B` is the
 /// kernel's body.
 #[derive(Debug)]
-pub enum ClosedLoftSection<'a, B> {
+pub enum ClosedLoftSection<'a, B: ?Sized> {
     /// A closed chain of `body`'s edges, each picked by a point on it.
     Edges { body: &'a B, edges: &'a [crate::record::Vec3] },
     /// A closed chain of sketch curves, and which segments of a planar one are the chord after the
@@ -1715,6 +1727,8 @@ pub enum EdgeSpec {
         degree: usize,
         ctrl: std::sync::Arc<[Vec3]>,
     },
+    /// One rational Bézier piece: of degree 2, any conic (an ellipse's arc, exactly).
+    Rational(Box<SpaceBezier>),
 }
 
 impl EdgeSpec {
@@ -1724,6 +1738,7 @@ impl EdgeSpec {
             EdgeSpec::Line { a, b } => EdgeSpec::Line { a: *b, b: *a },
             EdgeSpec::Arc { a, b, mid } => EdgeSpec::Arc { a: *b, b: *a, mid: *mid },
             EdgeSpec::Chain { degree, ctrl } => EdgeSpec::Chain { degree: *degree, ctrl: ctrl.iter().rev().copied().collect() },
+            EdgeSpec::Rational(s) => EdgeSpec::Rational(Box::new(s.reversed())),
         }
     }
 }
@@ -1741,9 +1756,18 @@ pub enum SurfSpec {
     /// same number of pieces, `a` and `b` running the same way; both chains lie on it as
     /// boundary edges.
     Ruled { a: EdgeSpec, b: EdgeSpec },
+    /// The rational Bézier patch of these control rows (2 to 10, all of one degree), which may bend
+    /// both ways. The face is the whole of it: its one loop is the patch's own sides (the first and
+    /// the last row, and the curves of the rows' first and of their last control points), each an
+    /// [`EdgeSpec::Rational`] of the side's control points and weights (the weights to a common
+    /// factor), or an [`EdgeSpec::Line`] where a side is two points of one weight. One side may be
+    /// a single point; the loop then leaves it out. The way the loop runs tells the outward side:
+    /// no probe is needed.
+    Patch { rows: Vec<SpaceBezier> },
 }
 
-/// A face: boundary loops, surface, and a point on it with its outward normal (curved faces).
+/// A face: boundary loops, surface, and a point on it with its outward normal (curved faces other
+/// than a [`SurfSpec::Patch`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct FaceSpec {
     pub loops: Vec<Vec<EdgeSpec>>,

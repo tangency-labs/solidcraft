@@ -189,6 +189,21 @@ pub fn gusset_prepare([a, b]: [&SupportData; 2], dimensions: Dimensions, placeme
     gusset::prepare([&a, &b], dimensions, placement)
 }
 
+/// `wanted` with each leg and the thickness made no larger than fits on `supports`; `None` when
+/// smaller ones don't help.
+///
+/// # Errors
+/// A support that isn't one.
+pub fn gusset_largest_sizes(
+    [a, b]: [&SupportData; 2],
+    wanted: Dimensions,
+    placement: Placement,
+) -> Result<Option<Dimensions>, GussetFailure<KernelError>> {
+    let a = gusset::Support::from_data(a)?;
+    let b = gusset::Support::from_data(b)?;
+    Ok(gusset::largest_sizes([&a, &b], wanted, placement))
+}
+
 /// A saved support pick `at` put back on `plane`.
 pub fn gusset_support_pick(plane: &Plane, at: Vec3) -> Vec3 {
     gusset::support_pick(plane, at)
