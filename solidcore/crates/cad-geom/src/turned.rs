@@ -10,7 +10,7 @@
 
 use std::f64::consts::{PI, TAU};
 
-use cad_values::{Vec2, Vec3};
+use cad_values::{Plane, Vec2, Vec3};
 
 use crate::vec_geom::Vec3Geom;
 
@@ -195,7 +195,75 @@ pub struct HalfSection {
     /// The closed outline, each point's radius (x) and place along the axis (y), once round with
     /// the material on its left.
     pub outline: Vec<Vec2>,
+    /// What each edge of the outline is, from its point to the next.
+    pub edges: Vec<Edge>,
     pub unresolved: Vec<(usize, Why)>,
+}
+
+/// An edge of the outline: a land or a shoulder by its index, or the stretch along the axis of a
+/// part with no bore there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Edge {
+    Land(usize),
+    Shoulder(usize),
+    Axis,
+}
+
+/// Which of two compared sections has a land or shoulder the other lacks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Only {
+    First,
+    Second,
+}
+
+impl HalfSection {
+    /// The plane the outline is drawn in, its x away from the axis and its y along it, with the
+    /// outline's lowest point at y = 0. Its x runs along world x, or y for an axis along x.
+    #[must_use]
+    pub fn plane(&self) -> Option<Plane> {
+        let d = self.axis.direction;
+        let [low, _] = reach(self.outline.iter().map(|p| p.y))?;
+        let away = [Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0)];
+        let x = away
+            .into_iter()
+            .find(|a| a.cross(d).len() > 0.5)
+            .and_then(|a| (a - d * a.dot(d)).normalized())?;
+        Some(Plane {
+            origin: self.axis.origin + d * low,
+            x,
+            y: d,
+        })
+    }
+
+    /// The lands and shoulders one of two sections about one axis has and the other does not:
+    /// another radius, place, side or reach.
+    #[must_use]
+    pub fn unmatched(&self, other: &HalfSection, tol: f64) -> Vec<(Only, Edge)> {
+        let near =
+            |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).abs() <= tol && (a[1] - b[1]).abs() <= tol;
+        let land = |a: &Land, b: &Land| {
+            a.outward == b.outward && (a.radius - b.radius).abs() <= tol && near(a.span, b.span)
+        };
+        let shoulder = |a: &Shoulder, b: &Shoulder| {
+            a.up == b.up && (a.at - b.at).abs() <= tol && near(a.radii, b.radii)
+        };
+        let mut out = Vec::new();
+        for (side, a, b) in [(Only::First, self, other), (Only::Second, other, self)] {
+            let lands = a
+                .lands
+                .iter()
+                .enumerate()
+                .filter(|(_, x)| !b.lands.iter().any(|y| land(x, y)));
+            out.extend(lands.map(|(k, _)| (side, Edge::Land(k))));
+            let shoulders = a
+                .shoulders
+                .iter()
+                .enumerate()
+                .filter(|(_, x)| !b.shoulders.iter().any(|y| shoulder(x, y)));
+            out.extend(shoulders.map(|(k, _)| (side, Edge::Shoulder(k))));
+        }
+        out
+    }
 }
 
 /// Why no section could be made.
@@ -287,12 +355,13 @@ pub fn half_section(faces: &[Face], axis: Axis, tol: &Tolerance) -> Result<HalfS
         partial(&mut unresolved, &s.faces, s.covered, tol.area);
     }
     unresolved.sort_by_key(|u| u.0);
-    let outline = outline(&lands, &shoulders, tol.length)?;
+    let (outline, edges) = outline(&lands, &shoulders, tol.length)?;
     Ok(HalfSection {
         axis,
         lands,
         shoulders,
         outline,
+        edges,
         unresolved,
     })
 }
@@ -378,44 +447,53 @@ fn joined<T: Ring>(
 }
 
 /// The outline the lands and shoulders bound, walked from one to the next that starts where it ends.
-fn outline(lands: &[Land], shoulders: &[Shoulder], tol: f64) -> Result<Vec<Vec2>, Refused> {
+fn outline(
+    lands: &[Land],
+    shoulders: &[Shoulder],
+    tol: f64,
+) -> Result<(Vec<Vec2>, Vec<Edge>), Refused> {
     // Each runs with the material on its left: a shaft's land up, a bore's down; a shoulder facing
     // up from the outside in, one facing down from the inside out.
-    let mut runs: Vec<[Vec2; 2]> = Vec::new();
-    for l in lands {
+    let mut runs: Vec<([Vec2; 2], Edge)> = Vec::new();
+    for (k, l) in lands.iter().enumerate() {
         let [lo, hi] = l.span.map(|y| Vec2::new(l.radius, y));
-        runs.push(if l.outward { [lo, hi] } else { [hi, lo] });
+        runs.push((if l.outward { [lo, hi] } else { [hi, lo] }, Edge::Land(k)));
     }
-    for s in shoulders {
+    for (k, s) in shoulders.iter().enumerate() {
         let [inner, outer] = s.radii.map(|x| Vec2::new(x, s.at));
-        runs.push(if s.up { [outer, inner] } else { [inner, outer] });
+        runs.push((
+            if s.up { [outer, inner] } else { [inner, outer] },
+            Edge::Shoulder(k),
+        ));
     }
     // A part with no bore through an end closes along the axis, from the disc on top to the one below.
     let on_axis = |k: usize| {
         runs.iter()
-            .map(|r| r[k])
+            .map(|r| r.0[k])
             .filter(|p| p.x == 0.0)
             .collect::<Vec<_>>()
     };
     match (on_axis(1).as_slice(), on_axis(0).as_slice()) {
         ([], []) => {}
-        ([top], [bottom]) if top.y > bottom.y => runs.push([*top, *bottom]),
+        ([top], [bottom]) if top.y > bottom.y => runs.push(([*top, *bottom], Edge::Axis)),
         _ => return Err(Refused::Open),
     }
     let near = |a: Vec2, b: Vec2| (a.x - b.x).abs() <= tol && (a.y - b.y).abs() <= tol;
-    let Some(mut run) = runs.pop() else {
+    let Some((mut run, edge)) = runs.pop() else {
         return Err(Refused::Open);
     };
     let first = run[0];
-    let mut points = vec![corner(run[0], run)];
+    let mut points = vec![run[0]];
+    let mut edges = vec![edge];
     while !near(run[1], first) {
         let next: Vec<usize> = (0..runs.len())
-            .filter(|&i| runs.get(i).is_some_and(|r| near(r[0], run[1])))
+            .filter(|&i| runs.get(i).is_some_and(|r| near(r.0[0], run[1])))
             .collect();
         let [k] = next.as_slice() else {
             return Err(Refused::Open);
         };
-        let to = runs.swap_remove(*k);
+        let (to, edge) = runs.swap_remove(*k);
+        edges.push(edge);
         points.push(corner(to[0], run));
         run = to;
     }
@@ -424,7 +502,7 @@ fn outline(lands: &[Land], shoulders: &[Shoulder], tol: f64) -> Result<Vec<Vec2>
         *p = corner(*p, run);
     }
     if runs.is_empty() {
-        Ok(points)
+        Ok((points, edges))
     } else {
         Err(Refused::Several)
     }

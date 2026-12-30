@@ -214,3 +214,47 @@ fn an_outline_that_does_not_close_is_refused() {
         None
     );
 }
+
+/// Each edge of the outline is the land or shoulder it runs along, and the plane it is drawn in has
+/// its lowest point at y = 0, the axis its y.
+#[test]
+fn the_outline_names_its_edges_and_its_plane() {
+    let s = about(&shaft());
+    for (k, e) in s.edges.iter().enumerate() {
+        let (a, b) = (s.outline[k], s.outline[(k + 1) % s.outline.len()]);
+        match e {
+            Edge::Land(l) => assert!(a.x == s.lands[*l].radius && b.x == a.x, "{k}"),
+            Edge::Shoulder(l) => assert!(a.y == s.shoulders[*l].at && b.y == a.y, "{k}"),
+            Edge::Axis => panic!("the bore runs through"),
+        }
+    }
+    let p = s.plane().unwrap();
+    assert_eq!(
+        (p.origin, p.x, p.y),
+        (
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0)
+        )
+    );
+}
+
+/// 5 in place of 4 for the short land's radius moves that land and the two shoulders beside it.
+#[test]
+fn a_changed_land_is_found_on_both_sides() {
+    let a = about(&shaft());
+    assert_eq!(a.unmatched(&a, 1e-6), Vec::new());
+    let mut other = shaft();
+    other[2] = land(5.0, [10.0, 18.0], true, ROUND);
+    other[5] = shoulder(10.0, [5.0, 6.0], true, ROUND);
+    other[6] = shoulder(18.0, [2.0, 5.0], true, ROUND);
+    let b = about(&other);
+    assert!((turned_volume(&b.outline) - 488.0 * PI).abs() < 1e-9);
+    let found = a.unmatched(&b, 1e-6);
+    let count = |side| found.iter().filter(|f| f.0 == side).count();
+    assert_eq!(
+        (count(Only::First), count(Only::Second)),
+        (3, 3),
+        "{found:?}"
+    );
+}
