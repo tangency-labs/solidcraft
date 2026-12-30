@@ -22,8 +22,6 @@
 
 use serde::{Deserialize, Serialize};
 use solidcraft_kernel::{Body, Result};
-use solidcraft_math::Vec3;
-use solidcraft_math::prelude::*;
 
 use crate::symbol_drawing::Weld;
 use crate::symbol_place as place;
@@ -176,15 +174,11 @@ pub fn weld_tie(settings: &WeldSettings, parts: &[(&str, &Body)]) -> Result<Opti
     Ok(Tie::new(joint.path, side).and_then(|tie| tie.facing(faces.unwrap_or(joint.air))))
 }
 
-/// The way the face of the part standing in an inside corner looks: the way `joint.air` leans
-/// into the corner, with its part along the face the standing part's edge lies against taken out.
-/// None when that face is not flat, or `air` points straight off it.
+/// The way the face of the part standing in an inside corner looks: out of the face rising from
+/// the edge, into the corner. None when that face is not flat or the kernel can't say.
 fn standing_face(parts: [&Body; 2], joint: &FoundJoint) -> Option<[f64; 3]> {
-    let on = joint.faces[0];
-    let plane = parts.get(on.part)?.planar_face(on.face)?;
-    let n = plane.x.cross(plane.y).normalized()?;
-    let air = Vec3::from(joint.air);
-    place::unit_side((air - n * n.dot(air)).into())
+    let rising = joint.faces[1];
+    parts.get(rising.part)?.face_plane_normal(rising.face).ok().flatten().map(|n| n.value)
 }
 
 /// `symbol` as a view reads it: with its arrow and other sides swapped when the view's arrow is on

@@ -6,6 +6,7 @@
 //! wherever its elbow sits, and from the picked corner for a weld on the other side.
 
 use cad_values::Vec3;
+use solidcraft_geom::prelude::*;
 use solidcraft_kernel::{affine, box_solid, transform_matrix};
 
 use super::*;
