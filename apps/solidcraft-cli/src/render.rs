@@ -118,6 +118,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
         return Err("render timeout must be 1..3600 seconds".into());
     }
     let out = out.ok_or("render requires --out FILE.png")?;
+    // The export refuses an existing file too, but only once the whole image is rendered.
+    if !overwrite && std::fs::symlink_metadata(&out).is_ok() {
+        return Err(format!("{out} already exists: pass --overwrite to replace it"));
+    }
     let mut session = crate::load(input)?;
     let mut settings = if let Some(name) = setup.as_deref() {
         session.doc.render.setups.get(name).cloned().ok_or("no saved render setup with that name")?
@@ -193,5 +197,5 @@ fn render(session: &mut Session, mut params: Value, fit_camera: bool, out: &str,
         return Err(status.error.map_or_else(|| "render cancelled".into(), |e| e.to_string()));
     }
     let exported = session.execute("render.export", &json!({"job":id,"path":out,"overwrite":overwrite})).map_err(|e| e.to_string())?;
-    crate::print_line(&crate::pretty(&json!({"preflight":preflight,"export":exported})))
+    crate::print_picture_reply(session, json!({"preflight":preflight,"export":exported}))
 }
