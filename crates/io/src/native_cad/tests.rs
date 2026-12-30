@@ -1494,6 +1494,8 @@ fn rhino_export_keeps_colours_and_writes_a_sphere_as_its_mesh() {
         let sf = read(&bytes, "parts.3dm", reader);
         let mut got = solids(&sf);
         if reader == crate::StepReader::Cadmpeg {
+            // Straight from the file, a Rhino object's colour is not taken: it is often its layer's.
+            assert!(sf.import.bodies.iter().all(|b| b.color.is_none() && b.body.paint().is_none()), "a Rhino file's colours");
             let mesh = sf.import.bodies.iter().position(|b| b.body.is_mesh()).unwrap_or_else(|| panic!("no mesh body: {got:?}"));
             let m = solidcraft_kernel::measure(&sf.import.bodies[mesh].body).unwrap();
             let bb = [m.bbox.min.x, m.bbox.min.y, m.bbox.min.z, m.bbox.max.x, m.bbox.max.y, m.bbox.max.z];
@@ -1935,8 +1937,8 @@ fn listed_colour(face: &serde_json::Value) -> Option<[f32; 3]> {
     Some(serde_json::from_value::<[u8; 3]>(face.get("colour")?.clone()).unwrap().map(|c| f32::from(c) / 255.0))
 }
 
-/// Why face `i` of `body` is not the listed `face`: its surface, area, centre or colour, or a
-/// listed point it does not run through.
+/// Why face `i` of `body` is not the listed `face`: its surface, area, centre, colour or opacity
+/// (1 where the list has none), or a listed point it does not run through.
 fn face_misses(body: &solidcraft_kernel::Body, i: usize, face: &serde_json::Value) -> Option<String> {
     use solidcraft_geom::prelude::*;
     use solidcraft_kernel::FaceSurface;
@@ -1976,12 +1978,18 @@ fn face_misses(body: &solidcraft_kernel::Body, i: usize, face: &serde_json::Valu
             return Some(format!("does not run through {p:?}"));
         }
     }
-    let painted = body.paint().and_then(|p| p.faces.iter().find(|f| f.face == i)).map(|f| f.color).or_else(|| body.color());
+    let own = body.paint().and_then(|p| p.faces.iter().find(|f| f.face == i));
+    let painted = own.map(|f| f.color).or_else(|| body.color());
+    let opacity = own.map(|f| f.opacity).or_else(|| body.paint().map(|p| p.opacity)).unwrap_or(1.0);
     let same = match (painted, listed_colour(face)) {
         (Some(got), Some(want)) => got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1.0 / 510.0),
         (got, want) => got == want,
     };
-    (!same).then(|| format!("colour {painted:?}"))
+    if !same {
+        return Some(format!("colour {painted:?}"));
+    }
+    let listed = face["opacity"].as_f64().unwrap_or(1.0);
+    ((f64::from(opacity) - listed).abs() > 1e-6).then(|| format!("opacity {opacity}"))
 }
 
 /// The ways in which `bodies` are not the listed ones: a volume, a face more or less, and every
@@ -2048,6 +2056,7 @@ fn read_differences(listed: &ListedFile, reader: crate::StepReader) -> Vec<Strin
     differences(listed, &bodies)
 }
 
+const COLOURED_PARTS: ListedFile = listed!("coloured_parts");
 const WINDOWED_PLATE: ListedFile = listed!("windowed_plate");
 const HALF_ROUND: ListedFile = listed!("half_round");
 const DISH: ListedFile = listed!("dish");
@@ -2061,7 +2070,7 @@ const STALE_HOLES: ListedFile = listed!("stale_holes");
 /// their place, and in a part and two instances of it an orange, a black and four blue faces.
 #[test]
 fn freecad_comparison_files_come_in_over_step_as_listed() {
-    for listed in [&PAINTED_BOX, &WINDOWED_PLATE, &HALF_ROUND, &DISH, &TROUGH, &TURNED_HOLES, &STALE_HOLES] {
+    for listed in [&PAINTED_BOX, &COLOURED_PARTS, &WINDOWED_PLATE, &HALF_ROUND, &DISH, &TROUGH, &TURNED_HOLES, &STALE_HOLES] {
         assert_eq!(read_differences(listed, crate::StepReader::SolidCraft), Vec::<String>::new(), "{}", listed.file);
     }
 }
@@ -2092,10 +2101,13 @@ fn a_face_only_the_step_route_can_hold_is_left_out_with_a_warning() {
     }
 }
 
-/// #42580: the painted box has its colours without STEP too.
+/// #44766: FreeCAD's colours come in without STEP too: a part's, its faces' own, black, a
+/// transparent part's, a new part's and those of turned instances.
 #[test]
 fn a_freecad_parts_colours_come_in_without_step() {
-    assert_eq!(read_differences(&PAINTED_BOX, crate::StepReader::Cadmpeg), Vec::<String>::new());
+    for listed in [&PAINTED_BOX, &COLOURED_PARTS] {
+        assert_eq!(read_differences(listed, crate::StepReader::Cadmpeg), Vec::<String>::new());
+    }
 }
 
 /// #42580: holes drawn on a turned sketch are rebuilt where FreeCAD has them, not a quarter turn

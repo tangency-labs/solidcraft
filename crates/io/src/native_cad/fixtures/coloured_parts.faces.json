@@ -1,0 +1,45 @@
+{
+  "about": "Lengths in mm, colours as sRGB bytes, opacity 1 where none is listed (1 less the transparency). Worked out by hand from the script's numbers, not read from an import. In order: the part in FreeCAD's own colour, the one with six face colours, the glass one, the black one, and the turned instance of the glass one.",
+  "bodies": [
+    {"volume": 6000, "by_hand": "10·20·30", "faces": [
+      {"surface": "plane", "normal": [-1, 0, 0], "area": 600, "centre": [0, 10.0, 15.0], "colour": [173, 181, 189]},
+      {"surface": "plane", "normal": [1, 0, 0], "area": 600, "centre": [10, 10.0, 15.0], "colour": [173, 181, 189]},
+      {"surface": "plane", "normal": [0, -1, 0], "area": 300, "centre": [5.0, 0, 15.0], "colour": [173, 181, 189]},
+      {"surface": "plane", "normal": [0, 1, 0], "area": 300, "centre": [5.0, 20, 15.0], "colour": [173, 181, 189]},
+      {"surface": "plane", "normal": [0, 0, -1], "area": 200, "centre": [5.0, 10.0, 0], "colour": [173, 181, 189]},
+      {"surface": "plane", "normal": [0, 0, 1], "area": 200, "centre": [5.0, 10.0, 30], "colour": [173, 181, 189]}
+    ]},
+    {"volume": 6000, "by_hand": "10·20·30", "faces": [
+      {"surface": "plane", "normal": [-1, 0, 0], "area": 600, "centre": [20, 10.0, 15.0], "colour": [255, 0, 0], "opacity": 0.7},
+      {"surface": "plane", "normal": [1, 0, 0], "area": 600, "centre": [30, 10.0, 15.0], "colour": [0, 255, 0], "opacity": 0.7},
+      {"surface": "plane", "normal": [0, -1, 0], "area": 300, "centre": [25.0, 0, 15.0], "colour": [0, 0, 255], "opacity": 0.7},
+      {"surface": "plane", "normal": [0, 1, 0], "area": 300, "centre": [25.0, 20, 15.0], "colour": [255, 255, 0], "opacity": 0.7},
+      {"surface": "plane", "normal": [0, 0, -1], "area": 200, "centre": [25.0, 10.0, 0], "colour": [0, 255, 255], "opacity": 0.7},
+      {"surface": "plane", "normal": [0, 0, 1], "area": 200, "centre": [25.0, 10.0, 30], "colour": [0, 0, 0], "opacity": 0.7}
+    ]},
+    {"volume": 6000, "by_hand": "10·20·30", "faces": [
+      {"surface": "plane", "normal": [-1, 0, 0], "area": 600, "centre": [40, 10.0, 15.0], "colour": [0, 102, 204], "opacity": 0.4},
+      {"surface": "plane", "normal": [1, 0, 0], "area": 600, "centre": [50, 10.0, 15.0], "colour": [0, 102, 204], "opacity": 0.4},
+      {"surface": "plane", "normal": [0, -1, 0], "area": 300, "centre": [45.0, 0, 15.0], "colour": [0, 102, 204], "opacity": 0.4},
+      {"surface": "plane", "normal": [0, 1, 0], "area": 300, "centre": [45.0, 20, 15.0], "colour": [0, 102, 204], "opacity": 0.4},
+      {"surface": "plane", "normal": [0, 0, -1], "area": 200, "centre": [45.0, 10.0, 0], "colour": [0, 102, 204], "opacity": 0.4},
+      {"surface": "plane", "normal": [0, 0, 1], "area": 200, "centre": [45.0, 10.0, 30], "colour": [0, 102, 204], "opacity": 0.4}
+    ]},
+    {"volume": 6000, "by_hand": "10·20·30", "faces": [
+      {"surface": "plane", "normal": [-1, 0, 0], "area": 600, "centre": [60, 10.0, 15.0], "colour": [0, 0, 0]},
+      {"surface": "plane", "normal": [1, 0, 0], "area": 600, "centre": [70, 10.0, 15.0], "colour": [0, 0, 0]},
+      {"surface": "plane", "normal": [0, -1, 0], "area": 300, "centre": [65.0, 0, 15.0], "colour": [0, 0, 0]},
+      {"surface": "plane", "normal": [0, 1, 0], "area": 300, "centre": [65.0, 20, 15.0], "colour": [0, 0, 0]},
+      {"surface": "plane", "normal": [0, 0, -1], "area": 200, "centre": [65.0, 10.0, 0], "colour": [0, 0, 0]},
+      {"surface": "plane", "normal": [0, 0, 1], "area": 200, "centre": [65.0, 10.0, 30], "colour": [0, 0, 0]}
+    ]},
+    {"volume": 6000, "by_hand": "10·20·30", "faces": [
+      {"surface": "plane", "normal": [-1, 0, 0], "area": 300, "centre": [80, 5.0, 15.0], "colour": [0, 102, 204], "opacity": 0.4},
+      {"surface": "plane", "normal": [1, 0, 0], "area": 300, "centre": [100, 5.0, 15.0], "colour": [0, 102, 204], "opacity": 0.4},
+      {"surface": "plane", "normal": [0, -1, 0], "area": 600, "centre": [90.0, 0, 15.0], "colour": [0, 102, 204], "opacity": 0.4},
+      {"surface": "plane", "normal": [0, 1, 0], "area": 600, "centre": [90.0, 10, 15.0], "colour": [0, 102, 204], "opacity": 0.4},
+      {"surface": "plane", "normal": [0, 0, -1], "area": 200, "centre": [90.0, 5.0, 0], "colour": [0, 102, 204], "opacity": 0.4},
+      {"surface": "plane", "normal": [0, 0, 1], "area": 200, "centre": [90.0, 5.0, 30], "colour": [0, 102, 204], "opacity": 0.4}
+    ]}
+  ]
+}
