@@ -1243,7 +1243,7 @@ fn feature_row_body(
         dim: rolled && crate::timeline::editing_feature(app) != Some(id),
         suppressed: *suppressed,
         error: error.is_some(),
-        warning: warning.is_some(),
+        warning: warning.is_some() || crate::kernel_notice::marks_step(app, id),
         reference,
         ink: matches!(kind, TimelineKind::Sketch).then(|| rows.sketch_states.ink(app, id, &t)).flatten(),
         accent: crate::workspace::tab_accent(&t, if dragged { "SKETCH" } else { &app.ui.tab }),
@@ -1269,7 +1269,8 @@ fn feature_row_body(
         let doc = &app.session.doc;
         let transfer = doc.feature(id).and_then(|f| crate::timeline::transfer_tip(doc, &f.kind)).or_else(|| crate::timeline::kept_tip(doc, id));
         let label = doc.feature(id).map(|f| crate::timeline::type_label(f.kind.default_name_kind())).unwrap_or_default();
-        crate::timeline::feature_tooltip(name, &label, app.session.model.result(id), rolled, sketch_state, transfer).show(ui);
+        let tip = crate::timeline::feature_tooltip(name, &label, app.session.model.result(id), rolled, sketch_state, transfer);
+        crate::kernel_notice::add_step_warning(app, id, tip).show(ui);
         // Where the sketch is listed gets a row of its own, under the shared tooltip.
         if let Some(host) = listed_under.filter(|_| reference) {
             let host = crate::i18n::tr_name(host);

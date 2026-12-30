@@ -792,6 +792,23 @@ pub fn begin(app: &mut SolveApp, ctx: &egui::Context, dialog: Option<&dialogs::D
     capture(app, ctx, dialog);
 }
 
+/// Open a report about how the design opened ([`crate::kernel_notice`]): `label` is its subject and
+/// `error` what failed. Whether it opened: not while another report is being written.
+pub(crate) fn begin_opened(app: &mut SolveApp, ctx: &egui::Context, label: &str, error: &str) -> bool {
+    if refused(app) || keep_open_draft(app, true) {
+        return false;
+    }
+    app.issue_report.cad_focus = ctx.memory(|m| m.focused());
+    cancel_capture(app);
+    let mut draft = window_draft(app, ctx, None, Some(error));
+    draft.title = label.to_string();
+    draft.opened_with.title.clone_from(&draft.title);
+    draft.title_prefix = format!("{label}: ");
+    app.issue_report.draft = Some(draft);
+    capture(app, ctx, None);
+    true
+}
+
 /// The organization's policy turns problem reports off (`AllowProblemReports` = 0): no report
 /// opens, to the ticket server or GitHub, and the status bar says where the details are instead.
 pub(crate) fn refused(app: &mut SolveApp) -> bool {
@@ -1237,6 +1254,27 @@ mod tests {
         h.app.policy = crate::policy::Policy::from_json(r#"{"AllowProblemReports": 1}"#);
         begin(&mut h.app, &ctx, None, Some("Fillet failed"));
         assert!(h.app.issue_report.draft.is_some());
+    }
+
+    /// A report about how a design opened (#42580) says which step failed and with what, and leaves
+    /// the design out until the person ticks it. As in every report, their last choice is kept.
+    #[test]
+    fn a_report_about_an_opened_design_is_filled_in_and_leaves_the_design_out() {
+        let ctx = crate::fonts::test_context();
+        let (mut app, _, _, _) = ticket_app(true, None);
+        app.home.open = false;
+        app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        assert!(begin_opened(&mut app, &ctx, "Opened with the old geometry kernel", "Fillet2: no round fits here"));
+        let draft = app.issue_report.draft.take().unwrap();
+        let ticket = ticket::new_ticket(&mut app, &draft, None);
+        assert_eq!(ticket.form.title, "Opened with the old geometry kernel: Fillet2: no round fits here");
+        assert!(ticket.form.description.contains("Fillet2: no round fits here"), "{}", ticket.form.description);
+        assert_eq!(ticket.evidence.app_version, crate::help::VERSION);
+        assert!(ticket.evidence.design.is_some() && !ticket.ticks.design, "offered, and not ticked");
+        app.preferences.report_include_design = true;
+        assert!(begin_opened(&mut app, &ctx, "Opened with the old geometry kernel", "Fillet2: no round fits here"));
+        let draft = app.issue_report.draft.take().unwrap();
+        assert!(ticket::new_ticket(&mut app, &draft, None).ticks.design, "ticked in the report before");
     }
 
     /// With problem reports turned off, a failed operation's toast offers no Report… (#10260).

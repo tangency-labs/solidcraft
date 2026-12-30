@@ -232,6 +232,8 @@ pub(super) struct Cache {
     colors: [Color32; 2],
     /// The interface language the defect tips are worded in.
     language: &'static str,
+    /// The marks of what the new geometry kernel said ([`crate::kernel_notice::State::revision`]).
+    kernel_marks: u64,
     components: BTreeMap<u64, Component>,
     ids: BTreeMap<u64, usize>,
     /// The linked component that keeps an occurrence for its linked design, by the occurrence:
@@ -259,6 +261,7 @@ impl Cache {
             && self.form == form
             && self.colors == colors
             && self.language == language
+            && self.kernel_marks == app.kernel_notices.revision()
             && ((std::ptr::eq(self.doc.as_ptr(), Arc::as_ptr(&app.session.doc)) && std::ptr::eq(self.model.as_ptr(), Arc::as_ptr(&state)))
                 || self.follow_body_rename(app, &state))
         {
@@ -306,6 +309,7 @@ impl Cache {
         self.form = form;
         self.colors = colors;
         self.language = language;
+        self.kernel_marks = app.kernel_notices.revision();
     }
 
     fn follow_body_rename(&mut self, app: &SolveApp, state: &Arc<ModelState>) -> bool {

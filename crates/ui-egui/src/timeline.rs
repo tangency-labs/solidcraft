@@ -1121,7 +1121,10 @@ pub(crate) fn status_at<'a>(app: &SolveApp, index: usize, result: impl FnOnce() 
         return None;
     }
     let result = result()?;
-    if result.error.is_some() { Some(Status::Error) } else { result.warning.as_ref().map(|_| Status::Warning) }
+    if result.error.is_some() {
+        return Some(Status::Error);
+    }
+    (result.warning.is_some() || crate::kernel_notice::marks_step(app, feature.id)).then_some(Status::Warning)
 }
 
 /// The worst mark among `ids`, with the message of the first feature that has it.
@@ -1153,11 +1156,12 @@ pub(crate) fn worst_status(app: &SolveApp, ids: &[u64]) -> (Option<Status>, Opti
 /// when it has neither.
 pub(crate) fn feature_tip(app: &SolveApp, id: u64) -> Option<StatusTip> {
     let result = app.session.model.result(id)?;
-    if result.error.is_none() && result.warning.is_none() {
+    if result.error.is_none() && result.warning.is_none() && !crate::kernel_notice::marks_step(app, id) {
         return None;
     }
     let feature = app.session.doc.features.iter().find(|f| f.id == id)?;
-    let mut tip = feature_status_tip(&feature.name, &type_label(feature.kind.default_name_kind()), Some(result));
+    let tip = feature_status_tip(&feature.name, &type_label(feature.kind.default_name_kind()), Some(result));
+    let mut tip = crate::kernel_notice::add_step_warning(app, id, tip);
     if let Some(report) = result.import_report.as_ref().filter(|r| !r.issues.is_empty()) {
         // A blank line before the details.
         tip.tail.push('\n');
@@ -2159,7 +2163,7 @@ impl history_bar::Contents for BarSteps<'_> {
             };
             let tip = || {
                 let label = app.session.doc.feature(*id).map(|f| type_label(f.kind.default_name_kind())).unwrap_or_default();
-                feature_tooltip(name, &label, res, rolled, sketch_state, transfer())
+                crate::kernel_notice::add_step_warning(app, *id, feature_tooltip(name, &label, res, rolled, sketch_state, transfer()))
             };
             let display_name = crate::i18n::tr_name(name);
             let rect = s.step(&history_bar::Step {
@@ -2179,7 +2183,7 @@ impl history_bar::Contents for BarSteps<'_> {
                     last_done: at + 1 == self.marker,
                 },
                 error: res.is_some_and(|r| r.error.is_some()),
-                warning: res.is_some_and(has_warning),
+                warning: res.is_some_and(has_warning) || crate::kernel_notice::marks_step(app, *id),
                 ink: matches!(kind, TimelineKind::Sketch).then(|| sketch_states.ink(app, *id, &t)).flatten(),
                 tip: &tip,
                 handle: self.rows.handles.get(at),

@@ -85,6 +85,24 @@ impl Notices {
                 n.dismiss();
             });
         }
+        if let Some(opened) = crate::kernel_notice::current(app) {
+            add(&format!("kernel:{}", app.session.uid), crate::kernel_notice::text(opened), Persistent, &|n| {
+                n.severity = Severity::Warning;
+                if matches!(opened, crate::kernel_notice::Opened::OtherShape { .. }) {
+                    n.respond("open_old", message("kernel_notice.open_old"), None, Some(message("kernel_notice.open_old_tip")));
+                }
+                if crate::kernel_notice::offers_rebuilt(app) {
+                    n.respond("use_rebuilt", message("cmd.timeline.use_rebuilt"), None, Some(message("kept_body.use_rebuilt_tip")));
+                }
+                if crate::kernel_notice::offers_report(app) {
+                    n.respond("report", message("Create Issue…"), primary, Some(message("kernel_notice.report_tip")));
+                }
+                if crate::kernel_notice::first_step(app).is_some() {
+                    n.respond("show", message("ui.findInTimeline"), None, None);
+                }
+                n.dismiss();
+            });
+        }
         if let Some(label) = crate::stand_up::note_message(app) {
             add(&format!("stand_up:{}", app.session.uid), message(label), timed(crate::stand_up::NOTE_SECONDS), &|n| {
                 let [stand, never] = crate::stand_up::NOTE_LABELS;
@@ -145,6 +163,7 @@ impl Notices {
         }
         if let Some((text, at, error)) = &app.status
             && (*error || !app.status_is_tool_hint || (app.preferences.sketch_tool_hints && crate::workspace::tool_receives_input(app)))
+            && !crate::kernel_notice::replaces_status(app)
         {
             let lifetime = if app.status_sticky_at == Some(*at) { Persistent } else { Lifetime::Timed { ms: crate::notice_host::STATUS_MS } };
             let key = format!("status:{}:{}:{}", app.session.uid, frame.status_revision, at.to_bits());
@@ -265,6 +284,11 @@ fn respond(app: &mut SolveApp, id: &NodeId, button: &str) -> Outcome {
         ("safe_graphics", "respond") => {
             if let Some(line) = crate::safe_graphics::line(app) {
                 crate::safe_graphics::act(app, line);
+            }
+        }
+        ("kernel", key) => {
+            if crate::kernel_notice::respond(app, key) {
+                undo = UndoClass::Document;
             }
         }
         ("stand_up", "stand") => {

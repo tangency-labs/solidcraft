@@ -117,18 +117,20 @@ pub fn stack<'a>(
 ) -> (Vec<Painted<'a>>, bool) {
     let NodeKind::Feed { entries } = &module.root.kind else { return (Vec::new(), false) };
     let mut cards = Vec::new();
-    for name in ["safe_graphics", "stand_up", "usage_stats", "space_mouse_offer", "pen_offer", "wheel_hint", "placement", "status", "computing"] {
+    for name in
+        ["safe_graphics", "kernel", "stand_up", "usage_stats", "space_mouse_offer", "pen_offer", "wheel_hint", "placement", "status", "computing"]
+    {
         if only.is_some_and(|one| one != name) {
             continue;
         }
         let Some(node) = entries.iter().find(|node| source(&node.id) == name) else { continue };
         let NodeKind::Notice { actions, text, severity, lifetime } = &node.kind else { continue };
         let close = actions.iter().find(|a| leaf(&a.id) == "dismiss" && !matches!(name, "placement" | "computing"));
-        let card = actions.iter().find(|a| leaf(&a.id) == "messages");
+        let card = actions.iter().find(|a| matches!(leaf(&a.id), "messages" | "show"));
         let card_hint = card.and_then(action).map(|a| resolve(&a.label));
         let close_handle = close.map(|_| format!("toast:{name}:close"));
         let buttons: Vec<_> =
-            actions.iter().filter(|n| !matches!(leaf(&n.id), "dismiss" | "messages")).filter_map(|n| Some((n, action(n)?))).collect();
+            actions.iter().filter(|n| !matches!(leaf(&n.id), "dismiss" | "messages" | "show")).filter_map(|n| Some((n, action(n)?))).collect();
         let labels = buttons
             .iter()
             .map(|(n, a)| {

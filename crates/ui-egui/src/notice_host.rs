@@ -78,7 +78,7 @@ pub(crate) fn record(app: &mut SolveApp, ctx: &Context, card: notices::Painted<'
             }
             crate::stand_up::note_keep(app, ctx, r);
         }
-        "space_mouse_offer" | "pen_offer" | "usage_stats" => {
+        "space_mouse_offer" | "pen_offer" | "usage_stats" | "kernel" => {
             for (i, b) in toast.buttons.iter().enumerate() {
                 publish_rect(&format!("toast:{name}:button:{i}"), *b);
             }

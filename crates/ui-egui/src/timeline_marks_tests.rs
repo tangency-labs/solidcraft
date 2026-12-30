@@ -95,6 +95,109 @@ fn a_failed_feature_is_marked_in_the_history_grid() {
     assert_eq!(got, want, "an error mark on each failed feature and on no other");
 }
 
+/// The sample, its fillet's body picked by name, with `names` marked as steps the new geometry kernel
+/// can't build (#42580).
+fn sample_with_the_old_kernel(names: &[&str]) -> SolveApp {
+    use crate::kernel_notice::{Finding, Opened, SavedWith, say};
+    crate::i18n::install();
+    let mut s = solidcraft_engine_app::session();
+    let mut script = solidcraft_engine::sample::script();
+    let commands = script["commands"].as_array_mut().unwrap();
+    commands.iter_mut().find(|c| c["command"] == "solid.fillet").unwrap()["params"]["body"] = json!("Plate");
+    s.run_script(&script).unwrap();
+    let mut app = SolveApp::new(s, crate::Services::default());
+    let step = |name: &&str| {
+        let feature = app.session.doc.find_feature(name).unwrap().id;
+        Finding { feature, name: name.to_string(), detail: format!("no {name} fits here") }
+    };
+    let steps: Vec<Finding> = names.iter().map(step).collect();
+    let uid = app.session.uid;
+    say(&mut app, uid, SavedWith::OldKernel, Opened::WithOldKernel { steps, why: String::new() });
+    app
+}
+
+#[test]
+fn a_step_the_new_kernel_cant_build_has_the_warning_mark_wherever_a_failed_one_has_its_mark() {
+    let mut app = sample_with_the_old_kernel(&["Extrude1", "Fillet1"]);
+    let ids: Vec<u64> = ["Extrude1", "Fillet1"].iter().map(|n| app.session.doc.find_feature(n).unwrap().id).collect();
+    let results = |app: &SolveApp| app.session.model.results.iter().map(|r| (r.error.clone(), r.warning.clone())).collect::<Vec<_>>();
+    assert!(results(&app).iter().all(|r| *r == (None, None)), "the steps built: nothing that reads the results counts them");
+    // The mark outlasts the message.
+    for _ in 0..2 {
+        let want: Vec<(String, bool)> = app.session.doc.features.iter().map(|f| (f.name.clone(), ids.contains(&f.id))).collect();
+        let bar = marked(&mut app, crate::timeline::panel_inline, |item, d| (d.x - (item.x + 9.0)).abs() < 1.5 && (d.y - (item.y - 9.0)).abs() < 1.5);
+        assert_eq!(bar, want, "bottom timeline");
+        let list = marked(&mut app, crate::timeline_left::panel_contents, |item, d| (d.y - item.y).abs() < 1.5 && d.x > item.x);
+        assert_eq!(list, want, "Feature History");
+        let grid = marked_by(&mut app, crate::timeline_2d::panel_contents, "timeline_2d:", |chip, d| {
+            (d.x - (chip.x + 14.0)).abs() < 1.5 && (d.y - (chip.y - 11.0)).abs() < 1.5
+        });
+        assert_eq!(grid, want, "History grid");
+        crate::kernel_notice::respond(&mut app, "dismiss");
+        assert!(crate::kernel_notice::current(&app).is_none(), "closed");
+    }
+    for id in &ids {
+        assert_eq!(crate::timeline::feature_status(&app, *id), Some(crate::ui_kit::Status::Warning), "not an error");
+    }
+    // A folder of steps carries the mark of what it holds.
+    assert_eq!(crate::timeline::worst_status(&app, &ids).0, Some(crate::ui_kit::Status::Warning));
+    let tip = crate::timeline::feature_tip(&app, ids[1]).unwrap();
+    assert_eq!(tip.error, None);
+    assert_eq!(tip.warning.as_deref(), Some("Warning: The new geometry kernel can't build this: no Fillet1 fits here"));
+}
+
+#[test]
+fn a_step_loses_the_new_kernels_mark_when_it_is_edited_or_builds_and_keeps_it_by_its_id() {
+    let mut app = sample_with_the_old_kernel(&["Extrude1", "Fillet1"]);
+    let [extrude, fillet] = ["Extrude1", "Fillet1"].map(|n| app.session.doc.find_feature(n).unwrap().id);
+    let marks = |app: &SolveApp| [extrude, fillet].map(|id| crate::timeline::feature_status(app, id).is_some());
+    // The sketch of the first takes the second's name; the marks stay where they were.
+    app.run("timeline.rename", json!({"feature": fillet, "name": "Rim"})).unwrap();
+    app.run("timeline.rename", json!({"feature": "Base", "name": "Fillet1"})).unwrap();
+    assert_eq!(marks(&app), [true, true]);
+    let base = app.session.doc.find_feature("Fillet1").unwrap().id;
+    assert_eq!(crate::timeline::feature_status(&app, base), None, "the other step of that name");
+    // Suppressed it isn't built, and no such step has a mark.
+    app.run("timeline.suppress", json!({"feature": fillet, "suppressed": true})).unwrap();
+    assert_eq!(marks(&app), [true, false]);
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(marks(&app), [true, true]);
+    app.run("timeline.edit", json!({"feature": extrude, "set": {"extent.distance": "15 mm"}})).unwrap();
+    assert_eq!(marks(&app), [false, true], "edited: what was said of it no longer holds");
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(marks(&app), [true, true], "and holds again");
+    let uid = app.session.uid;
+    crate::kernel_notice::builds(&mut app, uid, fillet);
+    assert_eq!(marks(&app), [true, false], "the new kernel builds it after all");
+}
+
+/// Renaming a body or a parameter writes the new name into the steps that use it. That is no edit of
+/// them, and neither is taking it back.
+#[test]
+fn a_rename_of_what_a_step_uses_keeps_the_new_kernels_mark() {
+    let mut app = sample_with_the_old_kernel(&["Extrude1", "Fillet1"]);
+    let ids = ["Extrude1", "Fillet1"].map(|n| app.session.doc.find_feature(n).unwrap().id);
+    let marks = |app: &SolveApp| ids.map(|id| crate::timeline::feature_status(app, id).is_some());
+    let kinds = |app: &SolveApp| ids.map(|id| app.session.doc.feature(id).unwrap().kind.clone());
+    let before = kinds(&app);
+    app.run("parameters.rename", json!({"name": "thickness", "new_name": "plate_height"})).unwrap();
+    assert_ne!(kinds(&app)[0], before[0], "the extrude's distance has the new name");
+    assert_eq!(marks(&app), [true, true]);
+    let between = kinds(&app);
+    app.run("body.rename", json!({"body": "Plate", "name": "Base plate"})).unwrap();
+    assert_ne!(kinds(&app)[1], between[1], "the fillet's body has the new name");
+    assert_eq!(marks(&app), [true, true]);
+    for command in ["edit.undo", "edit.undo", "edit.redo", "edit.redo"] {
+        app.run(command, json!({})).unwrap();
+        assert_eq!(marks(&app), [true, true], "{command}");
+    }
+    app.run("timeline.edit", json!({"feature": ids[1], "set": {"radius": "5 mm"}})).unwrap();
+    assert_eq!(marks(&app), [true, false], "an edit still takes it away");
+    // A rename after the edit doesn't bring it back.
+    app.run("body.rename", json!({"body": "Base plate", "name": "Plate"})).unwrap();
+    assert_eq!(marks(&app), [true, false]);
+}
+
 /// Three sketches, one in each state (#7245): Guide is under constrained, Fixed is fully
 /// constrained, and Reach's constraints conflict once `w` moves Guide's line out of its 12 mm
 /// line's reach.

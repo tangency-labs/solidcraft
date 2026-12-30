@@ -5530,7 +5530,7 @@ impl Entry {
             sel: Some(Sel::Body { name: world.clone() }),
             target: Some(Target::Body { name: world.clone() }),
             bodies: vec![world],
-            defect: crate::browser_defects::body_tip(&app.session.model, b),
+            defect: crate::browser_defects::body_row_tip(app, b),
         }
     }
 
