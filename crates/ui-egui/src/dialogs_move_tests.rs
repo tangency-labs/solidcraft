@@ -5974,3 +5974,127 @@ fn zero_fields_keeps_a_parameter_from_a_change_of_direction() {
         assert_eq!(x == typed, !changes, "{x}");
     }
 }
+
+/// #24379: Create Copy's Operation joins, cuts or intersects the copies with one Target Body.
+mod copies_with_an_operation {
+    use super::*;
+    use crate::move_copy_operation::{OPERATION, TARGET};
+
+    /// A plate of 50 × 30 × 5 mm and a peg of 5 × 5 × 8 mm that goes 3 mm into it.
+    fn plate_and_peg() -> crate::scenario::Harness {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length": 50, "width": 30, "height": 5, "body_name": "Plate"})).unwrap();
+        h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 8, "corner": [5, 5, 2], "operation": "new", "body_name": "Peg"})).unwrap();
+        let mut names: Vec<_> = h.app.session.model.state().bodies.iter().map(|b| b.name.to_string()).collect();
+        names.sort();
+        assert_eq!(names, ["Peg", "Plate"]);
+        h
+    }
+
+    /// Point to Point on the peg with To points 15, 25 and 35 mm along the plate.
+    fn copy_to_three(h: &mut crate::scenario::Harness) {
+        h.app.start("solid.move");
+        let d = h.app.dialog.as_mut().unwrap();
+        d.kind = kind(POINT_TO_POINT, &h.app.session.doc);
+        d.inputs = inputs(POINT_TO_POINT);
+        d.inputs[0].items = vec![Sel::Body { name: "Peg".into() }];
+        let at = |x: f64| Sel::Vertex { body: String::new(), point: Vec3::new(x, 5.0, 5.0) };
+        d.inputs[1].items = vec![at(5.0)];
+        d.inputs[2].items = vec![at(15.0), at(25.0), at(35.0)];
+        h.settle();
+    }
+
+    fn choose(h: &mut crate::scenario::Harness, operation: &str) {
+        h.app.dialog.as_mut().unwrap().extra.insert(OPERATION.into(), json!(operation));
+        h.settle();
+    }
+
+    fn target(h: &crate::scenario::Harness) -> Option<usize> {
+        h.app.dialog.as_ref().unwrap().inputs.iter().position(|i| i.label == TARGET)
+    }
+
+    fn volume(h: &crate::scenario::Harness, name: &str) -> f64 {
+        h.app.session.model.state().bodies.iter().find(|b| b.name == name).and_then(|b| b.volume()).unwrap()
+    }
+
+    fn close(a: f64, b: f64) {
+        assert!((a - b).abs() < 1e-6 * b, "{a} is not {b}");
+    }
+
+    /// The plate has 7500 mm³. A peg fills 5 × 5 × 3 = 75 mm³ of it and stands 5 × 5 × 5 = 125 mm³
+    /// out of it. One Undo takes the copies and the Combine back.
+    #[test]
+    fn act_on_the_target_body_in_one_undo() {
+        for (operation, expected) in [("join", 7500.0 + 3.0 * 125.0), ("cut", 7500.0 - 3.0 * 75.0)] {
+            let mut h = plate_and_peg();
+            let before = h.app.session.doc.features.len();
+            copy_to_three(&mut h);
+            choose(&mut h, operation);
+            let at = target(&h).unwrap();
+            let d = h.app.dialog.as_mut().unwrap();
+            assert_eq!((at, d.active), (3, 3), "the Target Body is the next pick");
+            assert_eq!(crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap_err(), "select the target body first");
+            h.app.dialog.as_mut().unwrap().inputs[at].items = vec![Sel::Body { name: "Plate".into() }];
+            crate::dialogs::confirm(&mut h.app);
+            h.settle();
+            assert!(h.app.dialog.is_none(), "{operation}: OK ran");
+            assert_eq!(h.app.session.model.state().bodies.len(), 2, "{operation}: the plate and the first peg");
+            close(volume(&h, "Plate"), expected);
+            close(volume(&h, "Peg"), 200.0);
+            assert_eq!(h.app.session.doc.features.len(), before + 4, "{operation}: three copies and one Combine");
+            h.app.run("edit.undo", json!({})).unwrap();
+            assert_eq!(h.app.session.doc.features.len(), before, "{operation}: one Undo");
+            close(volume(&h, "Plate"), 7500.0);
+        }
+    }
+
+    /// New Body is the default and asks for nothing: the copies are bodies, as ever.
+    #[test]
+    fn stay_new_bodies_unless_told_otherwise() {
+        let mut h = plate_and_peg();
+        copy_to_three(&mut h);
+        assert_eq!(target(&h), None);
+        crate::dialogs::confirm(&mut h.app);
+        h.settle();
+        assert_eq!(h.app.session.model.state().bodies.len(), 5);
+        close(volume(&h, "Plate"), 7500.0);
+    }
+
+    /// The Target Body stays the last pick, with its body, as the move's own picks change, and
+    /// goes with Create Copy or the operation. A move never takes it for one of its own picks.
+    #[test]
+    fn the_target_stays_after_the_picks_of_every_type() {
+        let mut h = plate_and_peg();
+        h.app.start("solid.move");
+        h.app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::Body { name: "Peg".into() }];
+        h.app.dialog.as_mut().unwrap().extra.insert("copy".into(), json!(true));
+        choose(&mut h, "join");
+        let plate = vec![Sel::Body { name: "Plate".into() }];
+        let at = target(&h).unwrap();
+        h.app.dialog.as_mut().unwrap().inputs[at].items = plate.clone();
+        for mode in [TRANSLATE, ROTATE, POINT_TO_POINT, POINT_TO_POSITION, FREE] {
+            let mut d = h.app.dialog.take().unwrap();
+            switch_type(&h.app, &mut d, mode);
+            h.app.dialog = Some(d);
+            h.settle();
+            let d = h.app.dialog.as_ref().unwrap();
+            assert_eq!(target(&h), Some(inputs(mode).len()), "type {mode}");
+            assert_eq!(d.inputs.last().unwrap().items, plate, "type {mode}");
+            assert_eq!(items(d, inputs(mode).len()), [], "type {mode}");
+        }
+        let mut d = h.app.dialog.take().unwrap();
+        switch_direction(&h.app, &mut d, true);
+        assert!(along_picked(&d.kind, &d.inputs), "the direction comes before the target");
+        assert_eq!(d.inputs.last().unwrap().items, plate);
+        switch_type(&h.app, &mut d, ROTATE);
+        begin_directions(&h.app, &mut d);
+        assert_eq!(d.inputs.iter().position(|i| i.label == TARGET), Some(5));
+        clear_directions(&mut d);
+        assert_eq!(d.inputs.iter().position(|i| i.label == TARGET), Some(3));
+        d.extra.insert("copy".into(), json!(false));
+        h.app.dialog = Some(d);
+        h.settle();
+        assert_eq!(target(&h), None, "a move without a copy has no target");
+        assert_eq!(h.app.dialog.as_ref().unwrap().inputs.len(), 3);
+    }
+}

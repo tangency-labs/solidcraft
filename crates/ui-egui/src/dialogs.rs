@@ -1309,6 +1309,8 @@ struct DialogComputation {
     cmds: Vec<(String, Value)>,
     marker: Option<Option<usize>>,
     editing: Option<EditingState>,
+    /// Move/Copy's Join, Cut or Intersect of the copies, once they are made.
+    combine: Option<crate::move_copy_operation::Combine>,
 }
 
 impl DialogComputation {
@@ -1342,11 +1344,12 @@ impl DialogComputation {
                 .filter(|_| d.previews())
                 .and(app.editing_state.as_ref())
                 .map(|state| EditingState { source: state.source.scratch(), original: state.original.scratch() }),
+            combine: crate::move_copy_operation::combine(d)?,
         })
     }
 
     fn compute(mut self) -> Result<solidcraft_engine::ComputedCommands, String> {
-        let prepared = match self.editing {
+        let mut prepared = match self.editing {
             Some(state) => {
                 let revolves = |p: &Value| matches!(p.get("command").and_then(Value::as_str), Some("solid.revolve" | "surface.revolve"));
                 for (_, params) in self.cmds.iter_mut().filter(|(command, params)| command == "timeline.redefine" && revolves(params)) {
@@ -1361,6 +1364,9 @@ impl DialogComputation {
         .map_err(|e| e.to_string())?;
         if let Some(corner) = &self.line_corner {
             corner.check(&prepared.preview_visible_world().map_err(|e| e.to_string())?)?;
+        }
+        if let Some(combine) = &self.combine {
+            combine.run(&mut prepared)?;
         }
         Ok(prepared)
     }
@@ -10007,7 +10013,9 @@ fn complete_dialog(app: &mut SolveApp, ctx: &egui::Context, mut d: Dialog, compl
             if d.extra.contains_key(crate::dialogs_move::FROM_PIVOT) {
                 d.inputs = crate::dialogs_move::inputs(crate::dialogs_move::POINT_TO_POINT);
             }
-            d.extra.retain(|key, _| matches!(key.as_str(), "object" | "copy" | "capture" | "keep_axes" | "order"));
+            d.extra.retain(|key, _| {
+                matches!(key.as_str(), "object" | "copy" | "capture" | "keep_axes" | "order" | crate::move_copy_operation::OPERATION)
+            });
         }
         // The next section starts square to its plane, turning about the view's centre.
         if let Kind::Section { rx, ry, placement, .. } = &mut d.kind {
@@ -14077,7 +14085,13 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             }
             ("inspect.section", p)
         }
-        Kind::Move { .. } => return crate::dialogs_move::commands_for(app, d, preview),
+        Kind::Move { .. } => {
+            let cmds = crate::dialogs_move::commands_for(app, d, preview)?;
+            if !preview {
+                crate::move_copy_operation::combine(d)?;
+            }
+            return Ok(cmds);
+        }
         Kind::Hole { diameter, depth, kind, cb_diameter, cb_depth, cs_diameter, cs_angle, opts } => {
             let folder = crate::hole_folder::active(d);
             let position_start = d.extra.get("from_position").and_then(Value::as_bool);

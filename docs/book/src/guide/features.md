@@ -68,6 +68,11 @@ To move the same part again, select it again. **Done** applies the last move and
 window. **Cancel** discards the current preview and keeps moves and copies already applied. In the
 History, a step made with **Create Copy** is named Copy/Move1, one without it Move1.
 
+With **Create Copy** on, **Operation** says what the copies of bodies become: new bodies, or
+material joined to, cut from or intersected with one **Target Body**. In **Point to Point**, pick
+several **To** points to do that at all of them at once. The History shows the copies and then one
+Combine, which you edit to change the operation or the target; one Undo takes all of them back.
+
 **Identification Color** lets you mark machining steps. Right-click the stock body in the
 Browser and choose **Identification Color** to make it grey. On the timeline or in the Browser,
 right-click the feature that cut the pocket and give it a red colour. Setting a colour turns on

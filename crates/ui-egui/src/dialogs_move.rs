@@ -200,7 +200,9 @@ fn switch_direction(app: &SolveApp, d: &mut Dialog, picked: bool) {
     }
     switch_type(app, d, TRANSLATE);
     if picked {
+        let target = crate::move_copy_operation::take_target(d);
         d.inputs.push(SelInput::direction("move.translate_along").tip("move.translate_direction_needed"));
+        d.inputs.extend(target);
         d.active = usize::from(!bodies_empty(d));
         d.awaiting_pick = true;
     }
@@ -352,6 +354,7 @@ fn switch_type(app: &SolveApp, d: &mut Dialog, m: usize) {
         (*x, *y, *z) = (cx, cy, cz);
     }
     clear_directions(d);
+    let target = crate::move_copy_operation::take_target(d);
     d.inputs = inputs(m);
     if let Some(i) = d.inputs.first_mut() {
         i.items = bodies;
@@ -361,6 +364,7 @@ fn switch_type(app: &SolveApp, d: &mut Dialog, m: usize) {
         d.extra.remove(key);
     }
     d.active = if bodies_empty(d) { 0 } else { 1.min(d.inputs.len() - 1) };
+    d.inputs.extend(target);
 }
 
 /// Free Move's X, Y and Z as typed, when it turns nothing: no angle that is or could become
@@ -638,7 +642,7 @@ fn bodies_of(app: &SolveApp, d: &Dialog) -> Vec<String> {
 }
 
 /// Whether Create Copy is ticked. A move opened on a pasted component never copies it.
-fn copies(d: &Dialog) -> bool {
+pub(crate) fn copies(d: &Dialog) -> bool {
     !pasted(d) && d.extra.get("copy").and_then(Value::as_bool).unwrap_or(false)
 }
 
@@ -1576,6 +1580,10 @@ pub(crate) fn sel_point(app: &SolveApp, d: &Dialog, s: Option<&Sel>) -> Option<V
 }
 
 fn items(d: &Dialog, i: usize) -> &[Sel] {
+    // The copies' Target Body comes after the move's own picks, in any place.
+    if d.inputs.get(i).is_some_and(|input| input.label == crate::move_copy_operation::TARGET) {
+        return &[];
+    }
     crate::selection::items(&d.inputs, i)
 }
 
@@ -2377,8 +2385,10 @@ const TURN_REVERSE: &str = "move_turn_reverse";
 const TURN_MODEL: &str = "move_turn_model";
 
 fn begin_directions(app: &SolveApp, d: &mut Dialog) {
+    let target = crate::move_copy_operation::take_target(d);
     d.inputs.push(SelInput::new("move.direction_from", EDGES, false).tip("move.direction_from_tip"));
     d.inputs.push(SelInput::new("move.direction_to", EDGES, false).tip("move.direction_to_tip"));
+    d.inputs.extend(target);
     d.extra.insert(TURN_MODEL.into(), json!(app.session.model_revision()));
     d.extra.insert(TURN_REVERSE.into(), json!(false));
     d.active = 3;
@@ -2390,7 +2400,9 @@ fn begin_directions(app: &SolveApp, d: &mut Dialog) {
 
 pub(crate) fn clear_directions(d: &mut Dialog) {
     if d.extra.remove(TURN_MODEL).is_some() {
+        let target = crate::move_copy_operation::take_target(d);
         d.inputs.truncate(3);
+        d.inputs.extend(target);
         d.extra.remove(TURN_PICKS);
         d.extra.remove(TURN_REVERSE);
         if d.active >= 3 {
