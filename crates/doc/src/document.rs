@@ -9813,11 +9813,9 @@ impl Document {
         let mut view = std::mem::take(&mut self.visibility);
         view.hidden_sketch_copies.append(&mut self.hidden_sketch_copies);
         // Up to 0.77.0 the browser hid one weld's symbol by a folder key of its own.
-        for id in view.hidden_folders.extract_if(.., |key| weld_symbol_key(key).is_some()).filter_map(|key| weld_symbol_key(&key)) {
-            if !view.hidden_weld_symbols.contains(&id) {
-                view.hidden_weld_symbols.push(id);
-            }
-        }
+        let mut hidden: std::collections::HashSet<u64> = view.hidden_weld_symbols.iter().copied().collect();
+        let old = view.hidden_folders.extract_if(.., |key| weld_symbol_key(key).is_some());
+        view.hidden_weld_symbols.extend(old.filter_map(|key| weld_symbol_key(&key)).filter(|id| hidden.insert(*id)));
         view
     }
 
