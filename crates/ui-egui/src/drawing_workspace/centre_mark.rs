@@ -81,7 +81,7 @@ fn align_on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen, mar
                     Ok(_) => {
                         close_panel(app);
                     }
-                    Err(error) => app.set_status(error, true),
+                    Err(error) => super::say_refused(app, "drawing.center_mark.align", &error),
                 }
                 return;
             }
@@ -165,6 +165,6 @@ fn mark(app: &mut SolveApp, view: u64, edge: &Picked) {
         params["slot"] = json!(true);
     }
     if let Err(error) = app.run("drawing.center_mark.add", params) {
-        app.set_status(error, true);
+        super::say_refused(app, "drawing.center_mark.add", &error);
     }
 }
