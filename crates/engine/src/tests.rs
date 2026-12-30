@@ -16022,25 +16022,6 @@ fn tangent_chain_stops_at_the_mitre_of_a_bent_bar() {
     assert!(said[0].contains("no longer meet at their corner") && said[0] == said[1], "{said:?}");
 }
 
-/// The rounds along a bar's top edge and round the boss it runs into meet in a corner patch of 7 mm2
-/// that lies on the boss's round in part, where a point names that round (the kernel case
-/// `1207-fillet-bar-top-edge-and-boss-arc-together`). Both are of the tangent chain from the bar's
-/// top, and a Shell opens the patch too: left closed, its wall would fold. Of the boss (radius 20)
-/// the flat top is left, 0.5 mm thick.
-#[test]
-fn tangent_chain_takes_a_corner_patch_that_lies_on_the_round_beside_it() {
-    let mut s = Session::default();
-    run(&mut s, "solid.box", json!({"length": 100, "width": 30, "height": 10, "corner": [0, -15, 0], "body_name": "Arm"}));
-    run(&mut s, "solid.cylinder", json!({"diameter": 40, "height": 20, "base": [0, 0, 0], "operation": "join", "targets": ["Arm"]}));
-    run(&mut s, "solid.fillet", json!({"edges": [[60, -15, 10], [16, 12, 10]], "radius": 2}));
-    run(&mut s, "solid.shell", json!({"body": "Arm", "faces": [[70, 0, 10]], "thickness": 0.5, "tangent_chain": true}));
-    let m = run(&mut s, "inspect.measure", json!({}));
-    let bodies = m["bodies"].as_array().unwrap();
-    assert!(bodies.len() == 2 && bodies.iter().all(|b| b["closed"] == json!(true)), "{m}");
-    let top = bodies.iter().find(|b| b["bbox"]["min"][2].as_f64().unwrap() > 19.0).unwrap();
-    assert!(rel(top["volume_mm3"].as_f64().unwrap(), PI * 400.0 * 0.5) < 1e-9, "{top}");
-}
-
 /// Tangent Chain still goes round a smooth edge: a 40 x 30 x 20 box with a 4 mm round on one long
 /// top edge, offset 2 mm out from its top. The sheet is the top (40 x 26), the round grown to 6 mm
 /// and the side below it (40 x 16).

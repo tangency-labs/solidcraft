@@ -49083,6 +49083,28 @@ mod chain_tests {
         assert!(walls_moved(&mesh, &Default::default(), false, 1.0).is_err());
     }
 
+    /// Each face of a chain has a point that names it, as a Shell opens the faces its points name. The
+    /// rounds along a bar's top edge and round the boss it runs into meet in a corner patch that lies
+    /// on the boss's round in part, and the kernel's point inside the patch names that round (the kernel
+    /// case `1207-fillet-bar-top-edge-and-boss-arc-together`): the patch stayed closed, and the Shell was
+    /// refused.
+    #[test]
+    fn each_point_of_a_tangent_chain_names_its_face() {
+        let bar = kernel::box_solid(Vec3::new(0.0, -15.0, 0.0), Vec3::new(100.0, 15.0, 10.0)).unwrap();
+        let boss = kernel::cylinder(Vec3::ZERO, Vec3::Z, 20.0, 20.0).unwrap();
+        let arm = kernel::boolean(&bar, &boss, BoolOp::Union).unwrap().unwrap();
+        let arm = kernel::fillet(&arm, &[Vec3::new(60.0, -15.0, 10.0), Vec3::new(16.0, 12.0, 10.0)], 2.0).unwrap();
+        let arm = ModelBody::new("Arm".into(), arm, 1);
+        let chain = tangent_face_chain(&arm, &[Vec3::new(70.0, 0.0, 10.0)]);
+        // the bar's top and front, the round between them, the boss's wall, the round at its foot on
+        // either side of the bar, and the patch
+        assert_eq!(chain.len(), 7, "{chain:?}");
+        for (face, p) in chain {
+            assert_eq!(arm.body.nearest_face(p).map(|(_, f)| f), Some(face), "{p:?}");
+            assert_eq!(crate::appearance::face_index_at(&arm, p), Some(face), "{p:?}");
+        }
+    }
+
     /// Faces are joined where they meet within 2°: a prism whose sides turn by 1.9°, 1.9° and 2.1° chains
     /// the first three from any of them, and neither the fourth nor the ends.
     #[test]
