@@ -35,7 +35,7 @@ use crate::sew::{PartEdge, PartFace, PartUse, Parts, assemble};
 use crate::surfaces::nearest_rim_edge;
 use crate::{KernelError, Result};
 use solidcore_nurbs::form_fill::ring::RingEdge;
-use solidcore_nurbs::loop_bulge::{past_patches, past_sheet, turning_joints};
+use solidcore_nurbs::loop_bulge::{PastLoop, past_patches, past_sheet, turning_joints};
 use solidcore_nurbs::loop_dome::{dome_loop, dome_loop_again, opens_inward};
 use solidcore_nurbs::loop_shape::LoopShape;
 pub use solidcraft_kernel_api::op_values::{PatchReport, PatchSpec};
@@ -767,7 +767,10 @@ pub(crate) fn patch_loop(body: &Body, at: &[Vec3], crown: f64) -> Result<Body> {
 /// edges: its surface is the same for two bodies that cut the loop into the same edges. A traced edge
 /// has no spline form to read, and is refused by name ([`iso_edge`]); a circle or ellipse always has one
 /// in a record.
-pub(crate) fn patch_edge_loop(body: &Body, edges: &[usize]) -> Result<(Body, Option<f64>)> {
+///
+/// A surface that runs too far past the loop's own heights ([`too_far`]) is not given:
+/// the answer ([`LoopEnd`]) is then how far it would.
+pub(crate) fn patch_edge_loop(body: &Body, edges: &[usize]) -> Result<LoopEnd> {
     let record = crate::native::brep_record(body)?;
     let mut chain = closed_chain(&record, edges.to_vec())?;
     let shape = loop_shape(&record, &chain)?;
@@ -786,10 +789,10 @@ pub(crate) fn patch_edge_loop(body: &Body, edges: &[usize]) -> Result<(Body, Opt
     let size = solidcraft_geom::Ball::enclosing(&points).map_or(0.0, |ball| ball.diameter());
     let tol = fitted_tolerance(size);
     let curves = chain.iter().map(|&(e, _)| Some(&record.edges.get(e)?.curve)).collect::<Option<Vec<_>>>();
-    let plane = curves.and_then(|curves| FlatLoop::through(points, &curves, flat_tolerance(size))?.surface());
+    let plane = curves.and_then(|curves| FlatLoop::through(points.clone(), &curves, flat_tolerance(size))?.surface());
     if let Some(plane) = plane {
         let made = patch_body(body, &record, &chain, &[chain.len()], plane, Facing { ccw: true, sheet: None }, &Pcurves::Computed, tol)?;
-        return Ok((made, None));
+        return Ok(Ok((made, None)));
     }
     // As many pieces as the loop's length needs, and no more than the fill takes.
     let most = u32::try_from(MAX_LOOP_SIDES.saturating_sub(shape.sides())).unwrap_or(0);
@@ -802,21 +805,46 @@ pub(crate) fn patch_edge_loop(body: &Body, edges: &[usize]) -> Result<(Body, Opt
     let rule = FillRule { tol, loosest: looser.into_iter().fold(tol, f64::max), alike: solidcore_nurbs::loop_shape::ALIKE };
     match solidcraft_geom::fill::fill_loop_by(pieces.len(), &mut point, rule, 0.0) {
         Ok(fill) => {
+            if let Some(past) = too_far(past_sheet(&points, &fill, PATCH_ANGLE_TOL_DEG.to_radians()), size) {
+                return Ok(Err(past));
+            }
             // The edges hold the gap that was needed.
             let tol = [tol].into_iter().chain(looser).find(|t| fill.deviation <= *t).unwrap_or(rule.loosest);
             let projection = Projection { origin: fill.origin, axes: fill.axes };
             let facing = Facing { ccw: fill.counter_clockwise, sheet: None };
             let surface = crate::surfaces::spline_surface(&fill.surface);
             let made = patch_body(body, &record, &chain, &[chain.len()], surface, facing, &Pcurves::Projected(&projection), tol)?;
-            Ok((made, Some(fill.deviation)))
+            Ok(Ok((made, Some(fill.deviation))))
         }
         // Not a height field over its plane.
         Err(SplineError::Unsupported(_)) => {
             let orders = vec![Continuity::G0; chain.len()];
-            general_fill(body, &record, &chain, &orders, &[], 0.0, tol, 1).map(|(b, _)| (b, None))
+            let (made, report) = general_fill(body, &record, &chain, &orders, &[], 0.0, tol, 1)?;
+            Ok(too_far(report.past, size).map_or(Ok((made, None)), Err))
         }
         Err(e) => Err(spline_error(e)),
     }
+}
+
+/// What [`patch_edge_loop`] finds for a loop: the face or faces over it, and how far one surface fitted through it
+/// lies off its points; or that a smooth surface through it would run so far past its heights.
+pub(crate) type LoopEnd = std::result::Result<(Body, Option<f64>), PastLoop>;
+
+/// How far past its loop's heights an end may run whatever those are, as a share of the loop's size.
+const HARMLESS: f64 = 0.002;
+
+/// `past`, where a surface that runs so far past a loop of the size `size` is no end for a solid.
+///
+/// What is told of a patch is over a tenth of its loop's height, and at least what 0.05 degrees make over its
+/// reach (`solidcore_nurbs::loop_bulge`). The tenth is the line here too: an end that rises by less is never
+/// refused for it. The least distance is too strict to refuse by: over a loop 190 across and 0.28 high, nearly
+/// flat, an end that rises 0.17 past it is nearly flat too. So up to [`HARMLESS`] of the size, 0.38 there,
+/// passes whatever the height is.
+///
+/// Both lines are the loop's own, as the one surface fitted through it is, so two lofts on one loop get one
+/// answer. Patches depend on how the loop is cut into edges, and so does how far they run.
+fn too_far(past: Option<PastLoop>, size: f64) -> Option<PastLoop> {
+    past.filter(|past| past.distance > HARMLESS * size)
 }
 
 /// How many times looser than its first tolerance a loop's end may be fitted, one after another, where

@@ -526,7 +526,7 @@ fn last_says(s: &Session) -> (Option<String>, Option<String>) {
 }
 
 /// A loft whose end can only be fitted loosely is made and says so: over a jagged loop of twelve
-/// corners, about 194 across, the end lies about 0.0034 mm off, more than the 0.001 mm by which curves
+/// corners, about 195 across, the end lies about 0.0026 mm off, more than the 0.001 mm by which curves
 /// may miss each other and still meet. So does one over five corners about 2860 across, whose end lies
 /// about 0.0022 mm off, less than a millionth of its size. Between bent squares nothing is said.
 #[test]
@@ -540,18 +540,18 @@ fn a_loft_says_when_its_end_lies_off_a_jagged_loop() {
 
     let mut s = crate::session();
     let low = [
-        [99.0, 6.0, 1.0],
-        [98.94, 6.08, 1.0],
-        [75.0, 34.0, -3.0],
-        [41.0, 84.0, -20.0],
-        [0.0, 91.0, 29.0],
-        [-60.0, 70.0, 13.0],
-        [-92.0, 22.0, -28.0],
-        [-81.0, -29.0, -7.0],
-        [-46.0, -63.0, 25.0],
-        [-5.0, -96.0, 25.0],
-        [31.0, -84.0, 24.0],
-        [78.0, -49.0, -24.0],
+        [99.0, 6.0, -15.0],
+        [98.94, 6.08, -15.0],
+        [75.0, 34.0, -12.0],
+        [41.0, 84.0, -1.0],
+        [0.0, 91.0, 5.0],
+        [-60.0, 70.0, 7.0],
+        [-92.0, 22.0, -6.0],
+        [-81.0, -29.0, -17.0],
+        [-46.0, -63.0, -2.0],
+        [-5.0, -96.0, 15.0],
+        [31.0, -84.0, -14.0],
+        [78.0, -49.0, -9.0],
     ];
     loops_sketch(&mut s, "Lo", &[&low], &[]);
     loops_sketch(&mut s, "Hi", &[&low.map(|[x, y, _]| [x, y, 60.0])], &[]);
@@ -570,6 +570,19 @@ fn a_loft_says_when_its_end_lies_off_a_jagged_loop() {
     assert_eq!(error, None);
     let warning = warning.unwrap();
     assert!(warning.contains("end over section 1 lies about 0.00") && !warning.contains("section 2"), "{warning}");
+}
+
+/// A loft whose end would run far past its loop is refused and says which section, how far and what to do. The six corners are 28 high, and a smooth surface through them
+/// rises about 3 past them, over a tenth of that.
+#[test]
+fn a_loft_whose_end_would_run_far_past_its_loop_is_refused() {
+    let mut s = crate::session();
+    let low = [[75.0, 46.0, -16.0], [-5.0, 93.0, -14.0], [-47.0, 48.0, 14.0], [-73.0, -23.0, -16.0], [18.0, -95.0, -18.0], [52.0, -49.0, -6.0]];
+    loops_sketch(&mut s, "Lo", &[&low], &[]);
+    loops_sketch(&mut s, "Hi", &[&low.map(|[x, y, _]| [x, y, 60.0])], &[]);
+    let sections = json!([{ "sketch": "Lo" }, { "sketch": "Hi" }]);
+    let said = s.execute("solid.loft", &json!({ "sections": sections, "operation": "new" })).unwrap_err().to_string();
+    assert!(said.contains("end over section 1 would run 3.0") && said.contains("make the section flatter or give it fewer turns"), "{said}");
 }
 
 /// A parameter that raises one corner of a loft's first section by b takes the loop from flat to

@@ -57,9 +57,9 @@ pub type LoftedSolid = (Body, Vec<Vec<usize>>, Vec<(usize, f64)>);
 /// # Errors
 /// [`KernelError::Invalid`] for fewer than 2 or more than 50 sections, one that is open, has no
 /// curves or encloses no area, and ends that meet or pass through each other;
-/// [`KernelError::Failed`] where an end cannot be closed (the section is named), two corners of the walls,
-/// or two of their edges that share none, are nearer than the ends are sewn across, or the solid would pass
-/// through itself; [`KernelError::Stopped`] where the work was stopped, whichever step it was at; else the
+/// [`KernelError::Failed`] where an end cannot be closed or would run far past its section's own
+/// heights (the section is named), two corners of the walls, or two of their edges that share none, are
+/// nearer than the ends are sewn across, or the solid would pass through itself; [`KernelError::Stopped`] where the work was stopped, whichever step it was at; else the
 /// walls' own refusals ([`crate::loft_sheet_space_with_rails`]).
 pub fn loft_space_solid(sections: &[SpaceLoftSection], joins: &[Vec<bool>], homogeneous_spacing: bool) -> Result<LoftedSolid> {
     solid_through(sections, joins, homogeneous_spacing).map_err(|e| match e {
@@ -131,15 +131,22 @@ fn start_of(section: &SpaceLoftSection) -> Result<Option<Vec3>> {
 }
 
 /// The face over the free edges `edges` of `walls`, the end at section `section` (from 1), and how far
-/// off them it is where it is one surface fitted through them ([`crate::fill::patch_edge_loop`]).
+/// off them it is where it is one surface fitted through them ([`crate::fill::patch_edge_loop`]). An end
+/// that would run far past the section's heights is refused: the solid would be closed, and not the part.
 fn closed_end(walls: &Body, edges: &[usize], section: usize) -> Result<(Body, Option<f64>)> {
     let unclosed = |why: &str| {
         KernelError::Failed(format!("the loft's end over section {section} could not be closed, whose loop is not flat ({why}): {INSTEAD}"))
     };
-    let (cap, off) = crate::fill::patch_edge_loop(walls, edges).map_err(|e| match e {
+    let end = crate::fill::patch_edge_loop(walls, edges).map_err(|e| match e {
         // work that was stopped, or a fault of the kernel's own, says nothing about the loop
         e @ (KernelError::Stopped(_) | KernelError::Internal(_)) => e,
         e => unclosed(&e.failed_words().unwrap_or_else(|| e.to_string())),
+    })?;
+    let (cap, off) = end.map_err(|past| {
+        KernelError::Failed(format!(
+            "the loft's end over section {section} would run {:.3} mm past that section, which is {:.3} mm high, as a smooth surface can where a loop goes up and down from corner to corner: make the section flatter or give it fewer turns, or end the loft on a flat section there",
+            past.distance, past.height
+        ))
     })?;
     let faces = cap.smlib()?;
     if !holds_its_edges(cap.record(), &faces)? {

@@ -317,7 +317,7 @@ fn a_curved_end_is_proved_to_run_along_its_whole_loop() {
         let [start, _] = caps(&b);
         let around: Vec<usize> = (0..b.record().edges.len()).filter(|e| b.record().edges[*e].uses.iter().any(|u| u.face as usize == start)).collect();
         assert_eq!(around.len(), 4, "{what}");
-        let (end, _) = crate::fill::patch_edge_loop(&b, &around).unwrap();
+        let (end, _) = crate::fill::patch_edge_loop(&b, &around).unwrap().unwrap();
         let faces = end.smlib().unwrap();
         let mut record = end.record().clone();
         assert!(crate::loft_space_solid::holds_its_edges(&record, &faces).unwrap(), "{what}");
@@ -556,8 +556,8 @@ fn a_loop_on_the_edge_of_a_choice_has_one_end_from_every_corner() {
 fn a_loop_of_eight_corners_is_closed_in_a_short_loft_as_in_a_long_one() {
     let first = [[93.0, 0.0, 29.0], [62.0, 43.0, -22.0], [4.0, 89.0, 15.0], [-66.0, 74.0, -30.0]];
     let first = [first, [[-80.0, -11.0, 23.0], [-82.0, -56.0, 16.0], [17.0, -88.0, -19.0], [71.0, -49.0, -25.0]]].concat();
-    let second = [[98.0, -19.0, -24.0], [61.0, 62.0, 29.0], [-8.0, 99.0, 24.0], [-54.0, 57.0, -21.0]];
-    let second = [second, [[-98.0, -8.0, 10.0], [-67.0, -60.0, 9.0], [-9.0, -92.0, -18.0], [43.0, -63.0, -1.0]]].concat();
+    let second = [[98.0, -19.0, 2.0], [61.0, 62.0, 30.0], [-8.0, 99.0, 12.0], [-54.0, 57.0, -19.0]];
+    let second = [second, [[-98.0, -8.0, -19.0], [-67.0, -60.0, 19.0], [-9.0, -92.0, -21.0], [43.0, -63.0, -21.0]]].concat();
     for (corners, area) in [(first, 21939.5), (second, 22763.0)] {
         let on = |z: f64| loft(&[ring(&corners, 0, false), flat(&corners, z)]).unwrap_or_else(|e| panic!("{z}: {e}")).0;
         let (low, high) = (on(60.0), on(2000.0));
@@ -567,9 +567,9 @@ fn a_loop_of_eight_corners_is_closed_in_a_short_loft_as_in_a_long_one() {
     }
 }
 
-/// A loop of twelve corners, about 194 across, with a side of 0.1 (0.06 by 0.08, level): no grid follows
+/// A loop of twelve corners, about 195 across, with a side of 0.1 (0.06 by 0.08, level): no grid follows
 /// it within 1e-5 of its size (0.0019), so its end is held to a twentieth of that side, 0.005, and lies
-/// about 0.0034 off it (by a separate reckoning of the fit), which the loft says. Its edges hold twice the
+/// about 0.0026 off it (by a separate reckoning of the fit), which the loft says. Its edges hold twice the
 /// tolerance, 0.01, and it closes: twelve walls and two ends on 36 edges, each between two faces, the
 /// side of 0.1 still there at both ends with its two corners apart. Under the loop's flat shadow at 60 and
 /// at 260 the walls are upright, so the second loft is the first and a prism 200 high of the shadow's
@@ -578,9 +578,9 @@ fn a_loop_of_eight_corners_is_closed_in_a_short_loft_as_in_a_long_one() {
 /// Another such loop, which no grid follows within 0.005 (0.012 at best), is refused.
 #[test]
 fn a_loose_end_beside_a_short_side_still_meets_the_walls() {
-    let held = [[99.0, 6.0, 1.0], [98.94, 6.08, 1.0], [75.0, 34.0, -3.0], [41.0, 84.0, -20.0], [0.0, 91.0, 29.0], [-60.0, 70.0, 13.0]];
+    let held = [[99.0, 6.0, -15.0], [98.94, 6.08, -15.0], [75.0, 34.0, -12.0], [41.0, 84.0, -1.0], [0.0, 91.0, 5.0], [-60.0, 70.0, 7.0]];
     let held =
-        [held, [[-92.0, 22.0, -28.0], [-81.0, -29.0, -7.0], [-46.0, -63.0, 25.0], [-5.0, -96.0, 25.0], [31.0, -84.0, 24.0], [78.0, -49.0, -24.0]]];
+        [held, [[-92.0, 22.0, -6.0], [-81.0, -29.0, -17.0], [-46.0, -63.0, -2.0], [-5.0, -96.0, 15.0], [31.0, -84.0, -14.0], [78.0, -49.0, -9.0]]];
     let held: Vec<[f64; 3]> = held.concat();
     let made = |z: f64| {
         let (b, _, loose) = loft_space_solid(&[ring(&held, 0, false), flat(&held, z)], &[vec![], vec![]], false).unwrap();
@@ -622,11 +622,26 @@ fn an_end_within_the_tolerance_of_a_large_loop_says_how_far_off_it_is() {
     assert!(off > 0.001 && off < 0.0029, "{off}");
 }
 
-/// Eleven corners, about 203 across, that no grid follows closer than about 0.0126 (0.0141 with the
-/// first corner rounded), by a separate reckoning of the fit: the end is taken at 1e-4 of the size, about
-/// 0.02, and sewn across ten times that. The shadow's area is 24254.5 by the shoelace formula. The heights
-/// change so much from corner to corner that the smooth end rises to between 610 and 690 inside the loop,
-/// by the same reckoning, also with the corner rounded or a notch cut: a flat section over it is at 800.
+/// Eleven corners, about 201 across, that no grid follows closer than about 0.0006 (0.0009 with the notches of
+/// the tests cut), by a separate reckoning of the fit: the end is taken at 1e-5 of the size, about 0.002, and
+/// sewn across ten times that. It stays within the loop's own heights. The shadow's area is 24254.5 by the shoelace
+/// formula.
+const WAVY: [[f64; 3]; 11] = [
+    [92.0, -13.0, -16.0],
+    [78.0, 55.0, 8.0],
+    [50.0, 86.0, 15.0],
+    [-13.0, 90.0, 23.0],
+    [-52.0, 77.0, 17.0],
+    [-86.0, 27.0, -22.0],
+    [-93.0, -15.0, 24.0],
+    [-67.0, -73.0, -20.0],
+    [-20.0, -73.0, -3.0],
+    [37.0, -66.0, 21.0],
+    [85.0, -44.0, 4.0],
+];
+
+/// [`WAVY`] seen from above, but its heights go up and down so much from corner to corner that a smooth surface
+/// through it rises to about 640 inside, by the same reckoning.
 const JAGGED: [[f64; 3]; 11] = [
     [92.0, -13.0, 5.0],
     [78.0, 55.0, -14.0],
@@ -641,21 +656,122 @@ const JAGGED: [[f64; 3]; 11] = [
     [85.0, -44.0, 26.0],
 ];
 
+/// Six corners about 189 across, the first at the height `z`. A smooth surface through them rises past them by a
+/// share of their height that grows as `z` falls: 0.085 at -14, 0.096 at -15, 0.109 at -16, by the same reckoning.
+/// Seen from above it is 16697.5 by the shoelace formula.
+fn rising(z: f64) -> [[f64; 3]; 6] {
+    [[75.0, 46.0, z], [-5.0, 93.0, -14.0], [-47.0, 48.0, 14.0], [-73.0, -23.0, -16.0], [18.0, -95.0, -18.0], [52.0, -49.0, -6.0]]
+}
+
+/// `corners` with one more, off the middle of the side from corner 1 to 2 by a tenth of its length in plan.
+fn one_more(corners: &[[f64; 3]]) -> Vec<[f64; 3]> {
+    let (p, q) = (corners[1], corners[2]);
+    let mut more = corners.to_vec();
+    more.insert(2, [0.5 * (p[0] + q[0]) + 0.1 * (q[1] - p[1]), 0.5 * (p[1] + q[1]) - 0.1 * (q[0] - p[0]), 0.5 * (p[2] + q[2])]);
+    more
+}
+
+/// What a loft refused for its end over section `section` says from there on, and how far that end would run past
+/// the section and how high the section is.
+fn runs_past(sections: &[SpaceLoftSection], section: usize, what: &str) -> (String, [f64; 2]) {
+    let refused = loft(sections).map(|(b, _)| measure(&b).unwrap().volume).unwrap_err();
+    let KernelError::Failed(said) = &refused else { panic!("{what}: {refused:?}") };
+    let start = format!("the loft's end over section {section} would run ");
+    let said = said.strip_prefix(&start).unwrap_or_else(|| panic!("{what}: {said}"));
+    assert!(said.contains("make the section flatter or give it fewer turns"), "{what}: {said}");
+    let (distance, rest) = said.split_once(" mm past that section, which is ").unwrap();
+    let (height, _) = rest.split_once(" mm high").unwrap();
+    (said.to_string(), [distance, height].map(|n| n.parse().unwrap()))
+}
+
+/// An end that would run far past its loop is refused by name, not made into a closed solid that is not the part:
+/// over [`JAGGED`] it would rise about 607 past a loop 63.5 high. The answer is the loop's alone: the same from other
+/// corners and either way round, as first or last section, in a short loft as in a long one, and under a polygon of
+/// twelve corners, for which the loft cuts one of the loop's lines in two.
+#[test]
+fn an_end_that_would_run_far_past_its_loop_is_refused() {
+    let (said, [distance, height]) = runs_past(&[ring(&JAGGED, 0, false), flat(&JAGGED, 800.0)], 1, "jagged");
+    assert!(close(distance, 607.0, 0.02) && close(height, 63.51, 1e-3), "{said}");
+    for from in [0, 4, 9] {
+        for back in [false, true] {
+            let what = format!("from {from}, back {back}");
+            assert_eq!(runs_past(&[ring(&JAGGED, from, back), flat(&JAGGED, 800.0)], 1, &what).0, said, "{what}");
+        }
+    }
+    let cut = one_more(&JAGGED);
+    for (sections, section, what) in [
+        ([ring(&JAGGED, 0, false), flat(&JAGGED, 60.0)], 1, "a short loft"),
+        ([ring(&JAGGED, 0, false), flat(&cut, 800.0)], 1, "a side cut in two"),
+        ([flat(&JAGGED, -60.0), ring(&JAGGED, 0, false)], 2, "the last section"),
+    ] {
+        assert_eq!(runs_past(&sections, section, what).0, said, "{what}");
+    }
+}
+
+/// The line is a tenth of the loop's height. [`rising`] at -15 stays just under it and is made, from every corner and
+/// either way round, 200 more of height adding the shadow's area times 200; at -16 it is just over, and refused
+/// alike from every corner, either way round and with a side cut in two.
+///
+/// A nearly flat loop is made whatever the share is: at a hundredth of its heights the same loop is 0.28 high, and
+/// its end rises about 0.17 past it, under 0.002 of the loop's size. At a tenth, 2.8 high, it would rise about 1.07.
+#[test]
+fn an_end_may_run_past_its_loop_by_a_tenth_of_its_height() {
+    let area = 16697.5;
+    let (under, over) = (rising(-15.0), rising(-16.0));
+    let made =
+        |corners: &[[f64; 3]], from: usize, back: bool, z: f64| volume(&loft(&[ring(corners, from, back), flat(corners, z)]).unwrap().0, "under");
+    let low = made(&under, 0, false, 60.0);
+    let between = made(&under, 0, false, 260.0) - low;
+    assert!(close(between, area * 200.0, 1e-6), "{between}");
+    let (said, [distance, height]) = runs_past(&[ring(&over, 0, false), flat(&over, 60.0)], 1, "over");
+    assert!(close(distance, 3.04, 0.02) && close(height, 28.014, 1e-3), "{said}");
+    for from in 0..6 {
+        for back in [false, true] {
+            let what = format!("from {from}, back {back}");
+            assert!(close(made(&under, from, back, 60.0), low, 1e-7), "{what}");
+            assert_eq!(runs_past(&[ring(&over, from, back), flat(&over, 60.0)], 1, &what).0, said, "{what}");
+        }
+    }
+    loft(&[ring(&under, 0, false), flat(&one_more(&under), 60.0)]).unwrap();
+    assert_eq!(runs_past(&[ring(&over, 0, false), flat(&one_more(&over), 60.0)], 1, "cut").0, said);
+
+    let lower = |by: f64| over.map(|[x, y, z]| [x, y, z * by]);
+    let between = made(&lower(0.01), 0, false, 260.0) - made(&lower(0.01), 0, false, 60.0);
+    assert!(close(between, area * 200.0, 1e-6), "nearly flat: {between}");
+    let (said, [distance, _]) = runs_past(&[ring(&lower(0.1), 0, false), flat(&lower(0.1), 60.0)], 1, "a tenth");
+    assert!(close(distance, 1.07, 0.02), "{said}");
+}
+
+/// Only a solid's end is refused. Surface Loft makes the six walls on the loop a solid loft refuses, and Patch
+/// closes them over it as before: by patches about a middle, or by the one surface, and then it says how far that
+/// runs past the loop.
+#[test]
+fn a_patch_over_a_loop_no_loft_ends_on_is_still_made() {
+    let over = rising(-16.0);
+    let sections = [ring(&over, 0, false), flat(&over, 60.0)];
+    runs_past(&sections, 1, "the solid");
+    let walls = crate::loft_sheet_space_with_rails(&sections, &[], crate::RailFit::Scale).unwrap();
+    assert_eq!((walls.is_surface(), walls.face_count()), (true, 6));
+    let sides: Vec<Vec3> = (0..6).map(|k| (Vec3::from(over[k]) + Vec3::from(over[(k + 1) % 6])) * 0.5).collect();
+    let (patch, report) = crate::patch_edges_report(&walls, &sides, &crate::PatchSpec::default()).unwrap();
+    assert!(patch.is_surface() && (report.general || report.past.is_some()), "{report:?}");
+}
+
 fn too_near(sections: &[SpaceLoftSection], apart: &str) {
     let refused = loft(sections).unwrap_err();
     assert!(matches!(&refused, KernelError::Failed(m) if m.starts_with(&format!("the loft has two corners only {apart} mm apart"))), "{refused:?}");
 }
 
 /// A small round in a loop has no corners, so it does not hold the end's fit back, but it has two ends
-/// that must not be sewn into one. The first corner of [`JAGGED`] is rounded by an arc that leaves both
+/// that must not be sewn into one. The first corner of [`WAVY`] is rounded by an arc that leaves both
 /// its lines `d` from it. With u and v the lines' unit directions from the corner, the arc's ends are
-/// d |u - v| apart: 0.0969 for d = 0.05, half of what the ends are sewn across, which is refused by name.
-/// For d = 5 they are 9.7 apart, and the loft to the same loop 60 up is the shadow's area times 60:
+/// d |u - v| apart: 0.0088 for d = 0.005, less than half of what the ends are sewn across, which is refused by name.
+/// For d = 5 they are 8.8 apart, and the loft to the same loop 60 up is the shadow's area times 60:
 /// 24254.5 less what the round cuts off, d r - r² (π - θ) / 2 in the lines' plane, θ the angle between
 /// them and r = d tan(θ / 2), times the slope of that plane's normal to the vertical.
 #[test]
 fn a_round_shorter_than_the_ends_are_sewn_across_is_refused() {
-    let corner = |k: usize| Vec3::from(JAGGED[k]);
+    let corner = |k: usize| Vec3::from(WAVY[k]);
     let c = corner(0);
     let (u, v) = ((corner(10) - c).normalized().unwrap(), (corner(1) - c).normalized().unwrap());
     let angle = u.cross(v).len().det_atan2(u.dot(v));
@@ -676,80 +792,80 @@ fn a_round_shorter_than_the_ends_are_sewn_across_is_refused() {
     let cut = (5.0 * r - 0.5 * r * r * (PI - angle)) * u.cross(v).normalized().unwrap().z.abs();
     let got = volume(&b, "rounded by 5");
     assert!(close(got, (24254.5 - cut) * 60.0, 1e-6), "{got}");
-    too_near(&[rounded(0.05, 0.0), rounded(0.05, 60.0)], "0.0969");
+    too_near(&[rounded(0.005, 0.0), rounded(0.005, 60.0)], "0.0088");
 }
 
-/// The ends' sewing reaches the whole body, so a short edge at the other end counts too: [`JAGGED`] is
-/// lofted to its flat shadow at 800 and 1000 (200 more of height add its area times 200), but not to the shadow with its first
-/// corner cut by a side of 0.1 (0.06 by 0.08).
+/// The ends' sewing reaches the whole body, so a short edge at the other end counts too: [`WAVY`] is
+/// lofted to its flat shadow at 60 and 260 (200 more of height add its area times 200), but not to the shadow with its first
+/// corner cut by a side of 0.01 (0.006 by 0.008).
 #[test]
 fn a_short_side_at_the_other_end_from_a_loose_one_is_refused() {
-    let on = |z: f64| volume(&loft(&[ring(&JAGGED, 0, false), flat(&JAGGED, z)]).unwrap().0, "jagged");
-    let between = on(1000.0) - on(800.0);
+    let on = |z: f64| volume(&loft(&[ring(&WAVY, 0, false), flat(&WAVY, z)]).unwrap().0, "wavy");
+    let between = on(260.0) - on(60.0);
     assert!(close(between, 24254.5 * 200.0, 1e-6), "{between}");
-    let mut cut = JAGGED.to_vec();
-    cut.insert(1, [91.94, -12.92, 5.0]);
-    too_near(&[ring(&JAGGED, 0, false), flat(&cut, 800.0)], "0.1000");
-    too_near(&[flat(&cut, -60.0), ring(&JAGGED, 0, false)], "0.1000");
+    let mut cut = WAVY.to_vec();
+    cut.insert(1, [91.994, -12.992, -16.0]);
+    too_near(&[ring(&WAVY, 0, false), flat(&cut, 60.0)], "0.0100");
+    too_near(&[flat(&cut, -60.0), ring(&WAVY, 0, false)], "0.0100");
 }
 
 /// Two corners of one loop with no side between them are kept apart as well. A notch in the side of
-/// [`JAGGED`] from (37, -66, 17) to (85, -44, 26) is 10 deep, square to the side in plan, 10 wide at its
-/// bottom and `mouth` wide where it opens, about the side's middle (61, -55, 21.5), widths along the side.
-/// Its shortest side is 10, and no grid follows the loop within a tenth of the loosest tolerance. A
-/// mouth of 0.1 is refused by name: nearest are its corners in the flat shadow, 0.1 s = 0.0986 apart, s the
+/// [`WAVY`] from (37, -66, 21) to (85, -44, 4) is 10 deep, square to the side in plan, 10 wide at its
+/// bottom and `mouth` wide where it opens, about the side's middle (61, -55, 12.5), widths along the side.
+/// Its shortest side is 10, and no grid follows the loop within the first tolerance. A mouth of 0.01 is
+/// refused by name: nearest are its corners in the flat shadow, 0.01 s = 0.0095 apart, s the
 /// side's length in plan over its length. With a mouth of 10, 200 more of height add the shadow's area
 /// times 200: 24254.5 less the notch's 10 s · 10.
 #[test]
 fn a_notch_with_a_mouth_narrower_than_the_ends_are_sewn_across_is_refused() {
-    let along = Vec3::new(48.0, 22.0, 9.0).normalized().unwrap();
+    let along = Vec3::new(48.0, 22.0, -17.0).normalized().unwrap();
     let s = Vec3::new(along.x, along.y, 0.0).len();
     let inwards = Vec3::new(-along.y, along.x, 0.0) * (10.0 / s);
     let notched = |mouth: f64| {
-        let middle = Vec3::new(61.0, -55.0, 21.5);
+        let middle = Vec3::new(61.0, -55.0, 12.5);
         let notch = [middle - along * (0.5 * mouth), middle + inwards - along * 5.0, middle + inwards + along * 5.0, middle + along * (0.5 * mouth)];
-        let mut corners = JAGGED.to_vec();
+        let mut corners = WAVY.to_vec();
         corners.splice(10..10, notch.map(|p| [p.x, p.y, p.z]));
         corners
     };
     let wide = notched(10.0);
     let on = |z: f64| volume(&loft(&[ring(&wide, 0, false), flat(&wide, z)]).unwrap().0, "a wide mouth");
-    let between = on(1000.0) - on(800.0);
+    let between = on(260.0) - on(60.0);
     assert!(close(between, (24254.5 - 100.0 * s) * 200.0, 1e-6), "{between}");
-    let narrow = notched(0.1);
-    too_near(&[ring(&narrow, 0, false), flat(&narrow, 800.0)], "0.0986");
+    let narrow = notched(0.01);
+    too_near(&[ring(&narrow, 0, false), flat(&narrow, 60.0)], "0.0095");
 }
 
 /// A corner near the middle of a side it does not end is kept off it as well, though no two corners are
-/// near: the sewing would split the side there. A notch in the same side of [`JAGGED`], widths t along the
+/// near: the sewing would split the side there. A notch in the same side of [`WAVY`], widths t along the
 /// side from its middle and w square to it in plan, runs (4, 0), (4, 4), (-10, `off`), (-10, 10), (14, 10),
-/// (14, 0): its third corner is `off` from the side, which runs on from t = -26.8 to 4 there, and 8 or more
-/// from every other corner. The fit follows the loop within 0.014 (by the separate reckoning), so it is
-/// taken at 1e-4 of the size and sewn across about 0.2.
+/// (14, 0): its third corner is `off` from the side, which runs on from t = -27.7 to 4 there, and 8 or more
+/// from every other corner. The fit follows the loop within 0.0007 (by the separate reckoning), so it is
+/// taken at 1e-5 of the size and sewn across about 0.02.
 ///
-/// `off` = 0.1 is refused by name, at the other end from the loose one too. With `off` = 2, 200 more of height
+/// `off` = 0.01 is refused by name, at the other end from the loose one too. With `off` = 2, 200 more of height
 /// add the shadow's area times 200: 24254.5 less the notch's 24 · 10 - 14 (2 + 4) / 2 = 198, times s, the
 /// side's length in plan over its length.
 #[test]
 fn a_corner_near_the_middle_of_another_side_is_refused() {
-    let along = Vec3::new(48.0, 22.0, 9.0).normalized().unwrap();
+    let along = Vec3::new(48.0, 22.0, -17.0).normalized().unwrap();
     let s = Vec3::new(along.x, along.y, 0.0).len();
     let inwards = Vec3::new(-along.y, along.x, 0.0) * (1.0 / s);
     let hooked = |off: f64| {
-        let at = |t: f64, w: f64| Vec3::new(61.0, -55.0, 21.5) + along * t + inwards * w;
+        let at = |t: f64, w: f64| Vec3::new(61.0, -55.0, 12.5) + along * t + inwards * w;
         let notch = [at(4.0, 0.0), at(4.0, 4.0), at(-10.0, off), at(-10.0, 10.0), at(14.0, 10.0), at(14.0, 0.0)];
-        let mut corners = JAGGED.to_vec();
+        let mut corners = WAVY.to_vec();
         corners.splice(10..10, notch.map(|p| [p.x, p.y, p.z]));
         corners
     };
     let clear = hooked(2.0);
     let on = |z: f64| volume(&loft(&[ring(&clear, 0, false), flat(&clear, z)]).unwrap().0, "2 off the side");
-    let between = on(1000.0) - on(800.0);
+    let between = on(260.0) - on(60.0);
     assert!(close(between, (24254.5 - 198.0 * s) * 200.0, 1e-6), "{between}");
-    let near = hooked(0.1);
-    for sections in [[ring(&near, 0, false), flat(&near, 800.0)], [flat(&near, -60.0), ring(&near, 0, false)]] {
+    let near = hooked(0.01);
+    for sections in [[ring(&near, 0, false), flat(&near, 60.0)], [flat(&near, -60.0), ring(&near, 0, false)]] {
         let refused = loft(&sections).unwrap_err();
-        let want = "the loft has a corner or side only 0.1000 mm from another side it does not meet";
+        let want = "the loft has a corner or side only 0.0100 mm from another side it does not meet";
         assert!(matches!(&refused, KernelError::Failed(m) if m.starts_with(want)), "{refused:?}");
     }
 }
