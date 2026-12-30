@@ -331,7 +331,7 @@ fn joint_glyph_plan_skips_cold_bodies_while_open_meshing_is_active() {
     let ctx = crate::fonts::test_context();
     let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
         let painter = ui.painter().clone();
-        crate::dialogs_assembly::joint_glyphs(&app, &painter, &proj);
+        crate::dialogs_assembly::joint_glyphs(&app, &painter, &proj, &crate::dialogs_assembly::world_frames(&app.session));
     });
     out.textures_delta.clear();
 

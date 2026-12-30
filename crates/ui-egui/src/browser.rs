@@ -96,7 +96,9 @@ pub(crate) fn close_shared_panel(app: &mut SolveApp, name: &str) {
         return;
     }
     let mutation = Mutation::Close { instance: panel.id.clone() };
-    let _ = app.dispatch_panel_layout(LayoutAction::Apply { expected_revision: None, mutations: vec![mutation] });
+    if app.dispatch_panel_layout(LayoutAction::Apply { expected_revision: None, mutations: vec![mutation] }).is_ok() {
+        app.tree.content.panel_closed(name);
+    }
 }
 
 /// Find in Browser for a body: show the Browser and find the body there ([`find_in_tree`]). It
@@ -581,15 +583,16 @@ pub(crate) fn take_picks(app: &mut SolveApp) -> BrowserPicks {
     }
 }
 
-/// Lets go of the canvases, joints, motion links and section picked in the Browser. They are no part of the
-/// selection, so a click that replaces the selection calls this too: Delete then takes what was
-/// clicked last, and only that. A picked component is left to the caller: the History bar follows it.
+/// Lets go of the canvases, joints, motion links, section and History folders picked. They are no
+/// part of the selection, so a click that replaces the selection calls this too: Delete then takes
+/// what was clicked last, and only that. A picked component is left to the caller: the History bar follows it.
 pub(crate) fn let_go_of_picks(app: &mut SolveApp) {
     let t = &mut app.tree;
     t.picked_canvases.clear();
     t.picked_joints.clear();
     t.picked_links.clear();
     t.picked_section = None;
+    t.picked_timeline_groups.clear();
 }
 
 /// Puts back the picks parked with the design now shown; picks parked with another session (the
@@ -1623,6 +1626,46 @@ pub(crate) fn node_row(rows: &mut Rows<'_>, spec: Spec<'_>, mut row: Row<'_>) ->
     hit
 }
 
+/// Whether the rows take the keyboard at all: Preferences › Navigation says so, and the app's own
+/// name editor, which needs Enter, F2 and the arrows itself, is not open.
+fn takes_keyboard(app: &SolveApp) -> bool {
+    app.preferences.navigation.browser_arrow_keys && app.menu.rename.is_none()
+}
+
+/// Whether Enter opens the row under the keyboard. With a form open (Redefine Sketch Plane's too),
+/// Enter is its OK, as after a pick in the view: a row clicked into it is not opened, which would
+/// drop the form. A Form tool under way takes Enter the same way.
+fn enter_opens(app: &SolveApp) -> bool {
+    app.dialog.is_none() && app.tree.redefine.is_none() && !crate::forms_prototype::owns_key(app, egui::Key::Enter)
+}
+
+/// The rows (the Browser's, or the History's Bodies and Origin) holding the keyboard in the window
+/// `ctx` is drawing: the main window's, or a view window's own panels.
+fn keyboard_holder<'a>(app: &'a SolveApp, ctx: &egui::Context) -> Option<&'a panel::BrowserState> {
+    if !takes_keyboard(app) || panel::keyboard_elsewhere(ctx) {
+        return None;
+    }
+    let window = ctx.viewport_id();
+    app.tree.content.keyboard_in(window).or_else(|| app.panel_runtime.as_ref()?.pop_out_keyboard(window))
+}
+
+/// Whether the Browser holds the keyboard in this window, so the arrows are not the view's.
+pub(crate) fn has_keyboard(app: &SolveApp, ctx: &egui::Context) -> bool {
+    keyboard_holder(app, ctx).is_some()
+}
+
+/// Whether `key` is for the Browser alone, whatever modifiers are held: it takes the arrows (Shift
+/// extends the selection) and the Enter that opens a row later in the frame, so no view key and no
+/// shortcut may act on them too.
+pub(crate) fn takes_key(app: &SolveApp, ctx: &egui::Context, key: egui::Key) -> bool {
+    use egui::Key;
+    match key {
+        Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown => has_keyboard(app, ctx),
+        Key::Enter => enter_opens(app) && keyboard_holder(app, ctx).is_some_and(|rows| rows.enter_opens_row(ctx)),
+        _ => false,
+    }
+}
+
 /// The Browser's rows for the presentation being drawn, through the panel: in a scroll area
 /// (`scroll`) or in `ui`'s own layout, each row's events handled as it is drawn. The rows drawn are
 /// recorded for the presentation.
@@ -1647,12 +1690,8 @@ pub(crate) fn present(
         .scroll(scroll)
         .shrink(shrink)
         .events_per_row(true)
-        // Not while the app's own name editor is open: it needs Enter, F2 and the arrows itself.
-        .keyboard(app.preferences.navigation.browser_arrow_keys && app.menu.rename.is_none())
-        // With a form open (Redefine Sketch Plane's too), Enter is its OK, as after a pick in the
-        // view: a row clicked into it is not opened, which would drop the form. The arrows still
-        // move through the rows.
-        .enter_opens(app.dialog.is_none() && app.tree.redefine.is_none())
+        .keyboard(takes_keyboard(app))
+        .enter_opens(enter_opens(app))
         .show(ui, |rows| draw(app, rows, acts));
     app.tree.content.current_mut().browser = state;
     crate::semantic_content::record_drawn(ui, &output);
@@ -2516,6 +2555,8 @@ fn rows_scrolling(app: &mut SolveApp, ui: &mut egui::Ui, acts: &mut Actions, shr
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
             .show(ui, |ui| crate::browser_search::results(app, ui));
         if app.tree.search.hits().is_some_and(|h| h.total() == 0) {
+            // No rows are drawn, so no click outside them would hand the keyboard back.
+            app.tree.content.current_mut().browser.release_keyboard();
             return;
         }
     }
@@ -3468,7 +3509,8 @@ fn occurrence_rows_inner(
         }
     }
     if rename_here {
-        start_inline_rename(app, crate::context_menu::RenameWhat::Component(placement.component), r.name_at());
+        let what = crate::context_menu::placement_rename(app, placement.component, placement.occurrence);
+        start_inline_rename(app, what, r.name_at());
     }
     inline_rename(app, rows.ui(), r.name_at(), &placement.label);
     if r.hovered {
@@ -3672,7 +3714,7 @@ fn doc_settings(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize) {
     )
     .clicked
     {
-        if app.design_properties.is_some() {
+        if app.design_properties.as_ref().is_some_and(|d| !d.edits_component()) {
             app.design_properties = None;
         } else {
             app.start("document.metadata");
@@ -3832,14 +3874,14 @@ fn origin_rows_at(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &
             acts.hover_plane = Some(name.clone());
         }
         if r.hovered && app.preferences.browser_hover_shows_origin {
-            acts.hover_origin = Some(name);
+            acts.hover_origin = Some(name.clone());
         }
         if r.clicked {
             if app.dialog.is_some() {
                 if let Some(x) = sel {
                     pick_from_browser(app, x, r.how.as_ref());
                 }
-            } else {
+            } else if !(r.double && icon == "plane" && crate::dialogs::sketch_on_double_click(app, &name)) {
                 let _ = click_select(app, r.how.as_ref(), sel);
             }
         }
@@ -3847,11 +3889,13 @@ fn origin_rows_at(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &
 }
 
 /// A named joint origin is selected by name, independently of any body or joint of the same name.
-pub(crate) fn joint_origin_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, names: Vec<String>, hidden: Option<&str>) {
+pub(crate) fn joint_origin_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, names: Vec<String>) {
     for name in names {
         let key = format!("joint-origin:{name}");
         app.tree.remember(&key);
         let visible = app.session.joint_origin_visible(&name);
+        // The Joints folder of the subassembly it sits on hides it too, not only the design's.
+        let hidden = crate::dialogs_assembly::joint_eye_note(app.session.joint_origin_folders_shown(&name));
         let sel = Sel::JointOrigin { name: name.clone() };
         let selected = app.session.selection.contains(&sel);
         let r = node_row(
@@ -3865,7 +3909,7 @@ pub(crate) fn joint_origin_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: 
                 name: true,
                 selected,
                 dim: !visible || hidden.is_some(),
-                eye_note: hidden.filter(|_| visible),
+                eye_note: hidden.as_deref().filter(|_| visible),
                 emphasis: app.tree.search.hits().and_then(|h| h.span(&name)),
                 ..Default::default()
             },
@@ -4949,11 +4993,24 @@ fn analysis_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &m
     }
 }
 
-/// Whether a saved section is on show: the section has its planes, and they cut (or come back
-/// with the hidden Analysis folder).
+/// The eye is on only if every plane saved as visible cuts now or returns with
+/// the Analysis folder. A removed plane is absent from both live lists.
 pub fn saved_section_shown(app: &SolveApp, name: &str) -> bool {
-    let planes = crate::dialogs::saved_section_planes(app, name);
-    !planes.is_empty() && planes.iter().all(|c| section_plane_shown(app, c.id))
+    let s = &app.session;
+    let Some(saved) = s.doc.saved_sections.iter().find(|x| x.name == name) else { return false };
+    let mut visible = saved.planes.iter().filter(|p| !p.hidden).peekable();
+    visible.peek().is_some()
+        && visible.all(|p| {
+            s.section.iter().chain(&s.section_hidden).any(|c| {
+                // A slot can be reused. Attached planes follow their source even when
+                // the view moves a part away from its position in the design.
+                let matches = match s.section_sources.get(&c.id) {
+                    Some(&source) => p.attachment.is_some() && source == (saved.id, p.id) && s.section_slices.get(&c.id).copied() == p.slice,
+                    None => p.attachment.is_none() && crate::dialogs::same_plane(app, c, p),
+                };
+                matches && section_plane_shown(app, c.id)
+            })
+        })
 }
 
 /// Show a saved section beside the planes on show, or take its planes out of the section.
@@ -5391,9 +5448,9 @@ fn pick_from_browser(app: &mut SolveApp, x: Sel, how: Option<&How>) {
         app.dialog = Some(d);
         return;
     }
-    if let Sel::Axis { name, .. } = &x
+    if let Sel::Axis { name, feature } = &x
         && app.dialog.is_none()
-        && crate::tools::pick_axis_from_browser(app, name)
+        && crate::tools::pick_axis_from_browser(app, name, *feature)
     {
         return;
     }
@@ -6535,7 +6592,8 @@ fn apply_drop(app: &mut SolveApp, d: DropAction) {
 /// panels and the ribbon over the viewport cover them (#16846). A double-click on a value edits
 /// it in place without editing the sketch (`crate::dim_view::model_double_click`).
 pub fn dims_overlay(app: &SolveApp, painter: &egui::Painter, proj: &crate::viewport::Proj) {
-    crate::dim_view::set_model_drawn(Vec::new());
+    let window = painter.ctx().viewport_id();
+    crate::dim_view::set_model_drawn_in(window, app.viewport.tile, Vec::new());
     let shown = &app.session.visibility.shown_dimensions;
     // Edit Dimensions' sketch is usually one a feature used up, so hidden: its dimensions show anyway.
     let edit = app.viewport.edit_dimensions;
@@ -6568,7 +6626,7 @@ pub fn dims_overlay(app: &SolveApp, painter: &egui::Painter, proj: &crate::viewp
     if annotations {
         crate::model_annotations::draw_dims(app, painter, proj, &mut drawn);
     }
-    crate::dim_view::set_model_drawn(drawn);
+    crate::dim_view::set_model_drawn_in(window, app.viewport.tile, drawn);
 }
 
 /// A hidden sketch's lines (`sk`, on `plane`) under the dimensions Edit Dimensions shows for it
@@ -6631,19 +6689,25 @@ pub(crate) fn sketch_dims(
     let doc = &app.session.doc;
     let asme = doc.annotations.standard_in_use(doc.sketch_component(id), units) == solidcraft_engine::geom::gdt::Standard::AsmeY14_5_2018;
     for c in sk.constraints.iter().filter(|c| !hidden.contains(c.id.as_str())) {
-        let Some(frame) = crate::dim_view::shown_frame(app.preferences.ellipse_axes, sk, &c.kind, c.text) else { continue };
+        let expr = c.param.as_ref().and_then(|p| app.session.doc.param(p)).map(|p| p.expr.as_str());
+        let ratio = crate::dim_view::taper_ratio(doc, sk, &c.id, expr);
+        let reversed = crate::dim_view::reversed_taper(&c.kind, ratio.as_deref());
+        let expr = ratio.as_deref().or(expr);
+        let shown = reversed.as_ref().unwrap_or(&c.kind);
+        let Some(frame) = crate::dim_view::shown_frame(app.preferences.ellipse_axes, sk, shown, c.text) else { continue };
         let anchor = match frame {
             DimFrame::Linear { p0, p1, .. } => (p0 + p1) * 0.5,
             DimFrame::Radial { center, .. } | DimFrame::ArcLength { center, .. } | DimFrame::HalfAxis { center, .. } => center,
             DimFrame::Angular { vertex, .. } => vertex,
         };
         let Some(px) = crate::dim_view::mm_per_pixel(to, anchor) else { continue };
-        let expr = c.param.as_ref().and_then(|p| app.session.doc.param(p)).map(|p| p.expr.as_str());
         // An auxiliary dimension reads in parentheses as a reference one does; an exact (basic) one
         // is boxed below.
         let reference = (c.driven && !annotation) || c.role == solidcraft_engine::sketch::DimensionRole::Auxiliary;
         let basic = c.role == solidcraft_engine::sketch::DimensionRole::Exact;
-        let col = if failing.contains(&c.id) {
+        let col = if annotation && crate::model_gdt::dimension_picked(app, id, &c.id) {
+            tk.accent
+        } else if failing.contains(&c.id) {
             crate::viewport::Conflict::glyph_colour(app, &tk)
         } else {
             crate::prefs::dimension_colour(&app.preferences, reference)
@@ -6662,7 +6726,7 @@ pub(crate) fn sketch_dims(
         );
         let size = crate::dim_view::model_value_size(&galley);
         let half = Vec2::new(f64::from(size.x) * 0.5 * px, f64::from(size.y) * 0.5 * px);
-        let lay = dim_layout_reaching(&frame, c.text.or_else(|| default_text(&frame, middle, px, half)), px, half, dim_reach(sk, &c.kind));
+        let lay = dim_layout_reaching(&frame, c.text.or_else(|| default_text(&frame, middle, px, half)), px, half, dim_reach(sk, shown));
         for line in &lay.lines {
             painter.add(egui::Shape::line(line.iter().filter_map(|q| to(*q)).collect(), Stroke::new(crate::dim_view::MODEL_LINE_PX, col)));
         }

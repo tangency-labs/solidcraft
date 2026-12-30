@@ -2966,3 +2966,245 @@ fn a_sloped_low_step_beside_a_hole_is_refused_not_built_foot_first() {
         }
     }
 }
+
+/// The section of a low rib over its plate, `w` wide and `h` high, its top edge on one side rounded
+/// by `r > w` and its foot on the other by `foot`. The top round is wider than the rib and ends on
+/// the rib's far top edge, `s` over its own axis there. The foot's round starts on the wall under
+/// that edge, or where the wall is lower than `foot`, on the edge itself.
+#[allow(clippy::disallowed_methods)] // closed-form test expectation, not kernel geometry
+fn low_rib_section(r: f64, foot: f64, w: f64, h: f64) -> f64 {
+    let pi = std::f64::consts::PI;
+    let s = (r * r - (r - w) * (r - w)).sqrt();
+    let under_the_arc = 0.5 * (r * r * ((r - w) / r).acos() - (r - w) * s);
+    // the foot's contact on the wall, and its axis `foot` over the plate, `out` from the wall
+    let on_the_wall = h.min(foot);
+    let out = (foot * foot - (foot - on_the_wall) * (foot - on_the_wall)).sqrt();
+    // the foot, the plate's contact, the axis and the wall's contact, less the arc's sector
+    let four = 0.5 * out * (foot + on_the_wall);
+    let sector = 0.5 * foot * foot * (0.5 * pi - ((foot - on_the_wall) / foot).asin());
+    w * (h - s) + under_the_arc + four - sector
+}
+
+/// A plate 40 x 30 x 8 with a rib on it, `length` x `w` x `h`.
+fn plate_with_a_rib(length: f64, w: f64, h: f64) -> Body {
+    let plate = make_box([0.0, 0.0, 0.0], [40.0, 30.0, 8.0]).unwrap();
+    let rib = make_box([1.5, 4.0, 8.0], [length, w, h]).unwrap();
+    boolean(plate, rib, BooleanOp::Union).unwrap().unwrap()
+}
+
+/// `edges` of `part` rounded by `radii` in one blend: right, or refused with the part as it was.
+/// Whether it was built.
+fn right_or_refused(part: &Body, edges: &[usize], radii: &[f64], want: f64, case: &str) -> bool {
+    let before = volume(part);
+    match blend(part, Blend::Round, edges, radii, &[], Corners::Filled) {
+        Ok(_) => {
+            assert!(part.check(CheckLevel::All).unwrap().is_valid(), "{case}");
+            let got = volume(part);
+            assert!(rel(got, want) < 1e-7, "{case}: {got}, want {want}");
+            true
+        }
+        Err(e) => {
+            assert_eq!(volume(part), before, "{case}: {e}");
+            false
+        }
+    }
+}
+
+/// What ribs `w` wide and `h` high gain by rounds of `r` on their outer top edges and at their
+/// inner feet, all in one blend of several top edges. These roll past the ribs' far top edges, also
+/// where `r > w`, and leave the inner walls lower. The foot's round is as large as that wall
+/// allows: it rests on the wall's new top edge where the wall is lower than `r`. The top edges are
+/// `outer` long and the feet `inner`, and both sections get shorter by `mitres` times their
+/// distance from the wall's face there: 2 for an L, 8 for a frame, 0 for straight ribs.
+#[allow(clippy::disallowed_methods)] // the closed form of a test, not kernel geometry
+fn rolled_past(r: f64, [w, h]: [f64; 2], [outer, inner]: [f64; 2], mitres: f64) -> f64 {
+    // under the arc of `r`, `u` from where it ends upright
+    let taken = |u: f64| r - (r * r - (r - u) * (r - u)).sqrt();
+    let strips = 20_000_u32;
+    let across = |width: f64, strip: &dyn Fn(f64) -> f64| -> f64 {
+        let step = width / f64::from(strips);
+        let middles = (0..strips).map(|i| (f64::from(i) + 0.5) * step);
+        middles.map(|at| strip(at) * step).sum()
+    };
+    let top = across(w.min(r), &|u| taken(u) * (outer - mitres * u));
+    let wall = if w < r { h - taken(w) } else { h };
+    let on_the_wall = wall.min(r);
+    let out = (r * r - (r - on_the_wall) * (r - on_the_wall)).sqrt();
+    let foot = |v: f64| r - (r * r - (out - v) * (out - v)).sqrt();
+    across(out, &|v| foot(v) * (inner - mitres * v)) - top
+}
+
+/// solidcraft#43194: a low rib's top edge and its foot on the other side, rounded in one blend
+/// with a radius near the rib's height. Built in turns the top round rolled past the rib's far top
+/// edge, though the caller keeps edges, the foot's round rolled onto the lower edge it left, and the
+/// rib came out too low without a word. Whether it did changed with the rib's length and place, by
+/// the rounding of its coordinates, so many are tried. The kernel may refuse the blend: SolidCraft
+/// then rounds one edge after the other.
+#[test]
+fn a_low_ribs_top_and_foot_rounded_together_are_never_built_too_low() {
+    all_fixes();
+    let turn = rotation([3.0, -2.0, 1.0], [0.36, 0.48, 0.8], 0.61).unwrap();
+    for (r, w, h) in [
+        (2.0, 1.0, 2.0),
+        (2.0, 1.5, 2.0),
+        (3.0, 2.5, 3.0),
+        (5.0, 3.0, 5.0),
+        // the rib higher than the radius, and lower
+        (3.27, 1.18, 3.67),
+        (4.29, 0.8, 2.88),
+    ] {
+        for length in [8.0, 18.0, 20.0, 21.0, 22.05, 30.0] {
+            let want = 9600.0 + length * low_rib_section(r, r, w, h);
+            for turned in [false, true] {
+                let case = format!("r={r} w={w} h={h} length={length} turned={turned}");
+                let part = plate_with_a_rib(length, w, h);
+                let top = edge_at(&part, [1.5 + length / 2.0, 4.0, 8.0 + h]);
+                let foot = edge_at(&part, [1.5 + length / 2.0, 4.0 + w, 8.0]);
+                if turned {
+                    part.transform(&turn).unwrap();
+                }
+                right_or_refused(&part, &[top, foot], &[r], want, &case);
+            }
+        }
+    }
+}
+
+/// The same where the two radii differ a little. It came out too low; before #40901 it was refused.
+#[test]
+fn a_low_rib_rounded_by_two_radii_is_never_built_too_low() {
+    all_fixes();
+    for length in [18.0, 20.0, 21.0, 30.0] {
+        let part = plate_with_a_rib(length, 1.5, 2.0);
+        let top = edge_at(&part, [1.5 + length / 2.0, 4.0, 10.0]);
+        let foot = edge_at(&part, [1.5 + length / 2.0, 5.5, 8.0]);
+        let case = format!("two radii, length={length}");
+        let want = 9600.0 + length * low_rib_section(2.0, 2.001, 1.5, 2.0);
+        right_or_refused(&part, &[top, foot], &[2.0, 2.001], want, &case);
+    }
+}
+
+/// Only a lone round keeps the far edge of a rib it is wider than. Round a frame the top rounds
+/// roll past it in any blend, so the foot's rounds start on the lower edge they leave, as when the
+/// feet are rounded in a second blend.
+#[test]
+fn a_low_frames_feet_never_start_on_an_edge_its_top_rounds_take() {
+    all_fixes();
+    let boxes = || {
+        [
+            make_box([0.0, 0.0, 0.0], [60.0, 50.0, 8.0]).unwrap(),
+            make_box([21.57, 17.15, 8.0], [16.86, 15.7, 1.28]).unwrap(),
+            make_box([22.28, 17.86, 8.0], [15.44, 14.28, 2.28]).unwrap(),
+        ]
+    };
+    let picks = [
+        [30.0, 17.15, 9.28],
+        [30.0, 32.85, 9.28],
+        [21.57, 25.0, 9.28],
+        [38.43, 25.0, 9.28],
+        [30.0, 17.86, 8.0],
+        [30.0, 32.14, 8.0],
+        [22.28, 25.0, 8.0],
+        [37.72, 25.0, 8.0],
+    ];
+    let bare = 24_000.0 + 1.28 * (16.86 * 15.7 - 15.44 * 14.28);
+    let along = [2.0 * (16.86 + 15.7), 2.0 * (15.44 + 14.28)];
+    let want = bare + rolled_past(1.23, [0.71, 1.28], along, 8.0);
+    assert!((want - 24_055.782_79).abs() < 1e-4, "{want}");
+    // Whether the kernel builds this frame in one blend changes with the order of the picks and with
+    // how the part was made, not with its shape, so it may refuse. A wrong volume it may not give.
+    let [plate, outer, inner] = boxes();
+    let block = boolean(plate, outer, BooleanOp::Union).unwrap().unwrap();
+    let cut = boolean(block, inner, BooleanOp::Subtract).unwrap().unwrap();
+    let edges = picks.map(|at| edge_at(&cut, at));
+    let reversed = cut.copy().unwrap();
+    right_or_refused(&cut, &edges, &[1.23], want, "frame cut out");
+    let mut backwards = edges;
+    backwards.reverse();
+    let case = "frame cut out, picks reversed";
+    right_or_refused(&reversed, &backwards, &[1.23], want, case);
+    let [plate, outer, inner] = boxes();
+    let frame = boolean(outer, inner, BooleanOp::Subtract).unwrap().unwrap();
+    let joined = boolean(plate, frame, BooleanOp::Union).unwrap().unwrap();
+    let edges = picks.map(|at| edge_at(&joined, at));
+    right_or_refused(&joined, &edges, &[1.23], want, "frame joined whole");
+}
+
+/// The same for an L-shaped rib: its two outer top edges meet, so their rounds roll past the far
+/// edges, and the two feet inside the L start on the lower edges. The first part is from the
+/// review of #43441.
+#[test]
+fn an_l_shaped_ribs_feet_start_on_the_edges_its_top_rounds_leave() {
+    all_fixes();
+    // the outer corner, the inner corner, the far ends of the legs, the height, the radius, and
+    // what the blend adds
+    let cases = [
+        (
+            [-2.306_421_111_028_907, -0.242_833_625_593_020_13],
+            [-0.528_523_691_546_421_8, 1.535_063_793_889_465],
+            [16.828_622_920_236_743, 27.684_217_557_495_593],
+            9.135_716_878_101_274,
+            8.508_105_073_905_17,
+            101.436_2,
+        ),
+        (
+            [3.271, 4.191],
+            [6.245, 7.165],
+            [41.451, 34.835],
+            5.071,
+            4.922,
+            -16.916_3,
+        ),
+    ];
+    for ([x, y], [xi, yi], [xe, ye], h, r, adds) in cases {
+        let corners = [[x, y], [xe, y], [xe, yi], [xi, yi], [xi, ye], [x, ye]];
+        let sides: Vec<Curve> = corners
+            .iter()
+            .zip(corners.iter().cycle().skip(1))
+            .map(|(a, b)| Curve::Line {
+                start: [a[0], a[1], 0.0],
+                end: [b[0], b[1], 0.0],
+            })
+            .collect();
+        let up = [0.0, 0.0, 1.0];
+        let rib = extrude(&sides, up, h, 0.0, DraftCorner::default(), true).unwrap();
+        let plate = make_box([-60.0, -60.0, -20.0], [120.0, 120.0, 20.0]).unwrap();
+        let part = boolean(plate, rib, BooleanOp::Union).unwrap().unwrap();
+        let (mx, my) = (0.5 * (xi + xe), 0.5 * (yi + ye));
+        let edges =
+            [[mx, y, h], [x, my, h], [mx, yi, 0.0], [xi, my, 0.0]].map(|p| edge_at(&part, p));
+        let outer = (xe - x) + (ye - y);
+        let inner = (xe - xi) + (ye - yi);
+        let change = rolled_past(r, [xi - x, h], [outer, inner], 2.0);
+        assert!((change - adds).abs() < 1e-3, "r={r}: {change} by hand");
+        let want = volume(&part) + change;
+        let case = format!("r={r}");
+        assert!(right_or_refused(&part, &edges, &[r], want, &case));
+    }
+}
+
+/// And for two straight ribs apart from each other, all four edges in one blend: neither top round
+/// is a lone one, so both roll past, though no two of the edges meet.
+#[test]
+fn two_ribs_feet_start_on_the_edges_their_top_rounds_leave() {
+    all_fixes();
+    let (r, w, h) = (3.0, 2.5, 3.0);
+    for length in [8.0, 18.0, 20.0, 21.0, 30.0] {
+        let mut part = make_box([0.0, 0.0, 0.0], [60.0, 60.0, 8.0]).unwrap();
+        for y in [4.0, 30.0] {
+            let rib = make_box([1.5, y, 8.0], [length, w, h]).unwrap();
+            part = boolean(part, rib, BooleanOp::Union).unwrap().unwrap();
+        }
+        let mid = 1.5 + 0.5 * length;
+        let edges = [
+            [mid, 4.0, 8.0 + h],
+            [mid, 30.0, 8.0 + h],
+            [mid, 4.0 + w, 8.0],
+            [mid, 30.0 + w, 8.0],
+        ]
+        .map(|p| edge_at(&part, p));
+        let along = 2.0 * length;
+        let want = 28_800.0 + along * w * h + rolled_past(r, [w, h], [along, along], 0.0);
+        // the kernel may refuse the feet: SolidCraft then rounds them one after the other
+        right_or_refused(&part, &edges, &[r], want, &format!("length={length}"));
+    }
+}
