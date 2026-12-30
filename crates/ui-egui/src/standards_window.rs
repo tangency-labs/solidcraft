@@ -1340,6 +1340,30 @@ mod tests {
         assert_eq!(follows(&h), "automatic", "Show changes nothing");
     }
 
+    /// The choice is the design's own: opened by a person with other preferences, the design reads the
+    /// same, and a new weld takes its standard, not theirs.
+    #[test]
+    fn a_chosen_standard_opens_the_same_with_other_preferences() {
+        let mut h = iso_design();
+        h.app.run("document.standards", json!({"standard": "asme"})).unwrap();
+        let path = h.dir.join("chosen.sc");
+        h.app.run("doc.save", json!({"path": path})).unwrap();
+        let mut seen = Vec::new();
+        for (units, welds) in [("mm", "iso2553_2019_a"), ("in", "iso2553_2019_b")] {
+            let mut other = Harness::new();
+            other.app.home.open = false;
+            other.app.preferences.default_units = units.into();
+            other.app.preferences.weld_symbol_standard = welds.into();
+            other.app.run("doc.open", json!({"path": path})).unwrap();
+            other.step(&json!({"start": "document.standards"})).unwrap();
+            settle(&mut other);
+            assert_eq!(listed(&other).design_standard.id, "asme");
+            assert_eq!(other.app.session.doc.weld_standard_in_use(), Some("aws_a2_4_2020"));
+            seen.push((serde_json::to_value(listed(&other)).unwrap(), other.app.session.doc.to_json()));
+        }
+        assert_eq!(seen[0], seen[1]);
+    }
+
     /// A standard a newer SolidCraft saved is shown by its name, not as one of these.
     #[test]
     fn a_newer_standard_is_shown_by_its_name() {

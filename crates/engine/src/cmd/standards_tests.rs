@@ -599,6 +599,7 @@ fn welds_follow_or_stay_behind() {
     assert_eq!(preview.changes, r.changes);
     let welds = changed(&r, DesignArea::WeldSymbols);
     assert_eq!((welds.outcome, &welds.welds), (AreaOutcome::Refused, &Vec::new()));
+    assert_eq!(welds.before.as_deref(), Some("ISO 2553:2019"), "the welds' own, as the design has none");
     let refused = welds.refused.as_ref().unwrap();
     assert_eq!(refused.weld, s.doc.welds[0].id);
     assert!(refused.why.contains("W1 has no symbol under aws_a2_4_2020"), "{}", refused.why);

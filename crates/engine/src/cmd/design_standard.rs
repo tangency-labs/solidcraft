@@ -226,7 +226,15 @@ fn newly_refused(was: &Drawing, now: &Drawing, id: &str) -> Vec<StandardAttentio
 }
 
 fn welds(before: &Document, after: &Document) -> StandardChange {
-    let edition = |doc: &Document| Some(symbols_edition(doc.weld_standard_in_use()?).to_owned());
+    // The design's, or the one of all its welds, when it is one.
+    let edition = |doc: &Document| {
+        let of_welds = || {
+            let mut all = doc.welds.iter().map(|w| symbols_edition(&w.settings.symbol_standard));
+            let first = all.next()?;
+            all.all(|edition| edition == first).then_some(first)
+        };
+        doc.weld_standard_in_use().map(symbols_edition).or_else(of_welds).map(str::to_owned)
+    };
     let symbols = |doc: &Document| -> Vec<(u64, String)> { doc.welds.iter().map(|w| (w.id, w.settings.symbol_standard.clone())).collect() };
     let was = symbols(before);
     let new = symbols(after).into_iter().filter(|weld| !was.contains(weld)).map(|(id, _)| id);
