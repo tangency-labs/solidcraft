@@ -227,6 +227,7 @@ fn all_same(a: &[Body], b: &[Body]) -> bool {
 impl Shared {
     /// Weld `id`'s `beads` without what earlier welds lay; `None` where they are drawn whole: nothing is shared, or
     /// the cut is not made yet.
+    #[expect(dead_code, reason = "called from the later weld parts")]
     pub(super) fn left_of(&self, id: u64, beads: &[ModelBody]) -> Option<Vec<ModelBody>> {
         let (of, cut) = self.left.get(&id)?;
         let left = cut.left.as_ref()?;
@@ -246,11 +247,13 @@ impl Shared {
 
     /// What is told of weld `id`, drawn as `beads`: where the kernel could not cut it at an earlier one, and where it
     /// turns a corner to one of another size.
+    #[expect(dead_code, reason = "called from the later weld parts")]
     pub(super) fn told(&self, id: u64, beads: &[ModelBody]) -> Vec<WeldNotice> {
         self.left.get(&id).filter(|(of, _)| same(&of.own, beads)).map(|(_, cut)| told_of(cut)).unwrap_or_default()
     }
 
     /// The cut kept for weld `id`, where it is `against`'s.
+    #[expect(dead_code, reason = "called from the later weld parts")]
     fn kept(&self, id: u64, against: &Against) -> Option<LessShared> {
         self.left.get(&id).filter(|(of, _)| of.is(against)).map(|(_, cut)| cut.clone())
     }

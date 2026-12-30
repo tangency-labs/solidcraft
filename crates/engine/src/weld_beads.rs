@@ -539,6 +539,7 @@ fn region(settings: &WeldSettings, model: &ModelState, beads: &Result<Vec<ModelB
 /// the weld of `settings` is picked on, and of each of its `beads`, lie in one box of it. One that says
 /// less would keep the beads as good with their part moved away. (By the corners: measuring the exact boxes again
 /// would hold the window thread.)
+#[expect(dead_code, reason = "called from the later weld parts")]
 fn covers(region: &[Aabb3], settings: &WeldSettings, model: &ModelState, beads: &[ModelBody]) -> bool {
     let mut picked = settings.picks.values().flatten().filter_map(|pick| pick.body.as_deref());
     let in_one = |body: &Body| {
@@ -1205,6 +1206,7 @@ fn start_building(shared: &Arc<Mutex<WeldBeads>>, world: &Arc<ModelState>, model
 struct Looking<'a>(&'a Mutex<WeldBeads>);
 
 impl<'a> Looking<'a> {
+    #[expect(dead_code, reason = "called from the later weld parts")]
     fn begin(shared: &'a Mutex<WeldBeads>) -> Self {
         if let Ok(mut held) = shared.lock() {
             held.looking = true;
