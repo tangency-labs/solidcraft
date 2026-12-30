@@ -586,16 +586,16 @@ fn rebuilt_beside_the_reference_and_undone_at_once() {
     let mut s = as_mesh(&mut made, dir.path());
     at_an_angle(&mut s);
     run(&mut s, "parameters.add", json!({"name": "depth", "expression": "4 mm"}));
-    let (bodies, features, params) = (s.world_state().unwrap().bodies.len(), s.doc.features.len(), s.doc.params.len());
+    let (bodies, before) = (s.world_state().unwrap().bodies.len(), s.doc.clone());
     assert!(s.execute("import.rebuild_timeline", &json!({"here": true, "values": {"corner_1": 5}})).is_err(), "it differs");
     assert!(s.execute("import.rebuild_timeline", &json!({"here": true, "path": "x.solidcraft"})).is_err());
-    assert_eq!((s.doc.features.len(), s.doc.params.len(), s.doc.components.len()), (features, params, 1 + usize::from(s.doc.components.len() > 1)));
+    assert_eq!(s.doc, before, "refused: nothing is left behind");
     let active = s.active_component;
     let reply = run(&mut s, "import.rebuild_timeline", json!({"here": true}));
     assert_eq!(s.active_component, active);
     assert!(reply["component"].is_u64() && reply["parameters"].as_array().unwrap().contains(&json!("depth_2")), "{reply}");
     let state = s.world_state().unwrap();
-    assert_eq!((state.bodies.len(), s.doc.features.len()), (bodies + 1, features + 2));
+    assert_eq!((state.bodies.len(), s.doc.features.len()), (bodies + 1, before.features.len() + 2));
     // It lies on the reference, and is edited where it stands.
     let name = reply["body"].as_str().unwrap().to_owned();
     let of = |s: &mut Session| run(s, "inspect.measure", json!({"body": name}))["total"]["volume_mm3"].as_f64().unwrap();
@@ -604,7 +604,7 @@ fn rebuilt_beside_the_reference_and_undone_at_once() {
     assert!((of(&mut s) - plate_volume(24.0, 5.0, 6.0)).abs() < 1e-3);
     run(&mut s, "edit.undo", json!({}));
     run(&mut s, "edit.undo", json!({}));
-    assert_eq!((s.world_state().unwrap().bodies.len(), s.doc.features.len(), s.doc.params.len()), (bodies, features, params));
+    assert_eq!((s.world_state().unwrap().bodies.len(), &s.doc), (bodies, &before));
 }
 
 /// Other profiles: a slot, a bracket with a notch and two holes, and a wedge no wall of which but
