@@ -1,0 +1,29 @@
+{
+  "en": {
+    "scale.to_size": "To size"
+  },
+  "ar": {
+    "scale.to_size": "إلى مقاس"
+  },
+  "de": {
+    "scale.to_size": "Auf Maß"
+  },
+  "fr": {
+    "scale.to_size": "À la taille"
+  },
+  "he": {
+    "scale.to_size": "לפי מידה"
+  },
+  "ja": {
+    "scale.to_size": "寸法指定"
+  },
+  "ko": {
+    "scale.to_size": "크기 지정"
+  },
+  "vi": {
+    "scale.to_size": "Theo kích thước"
+  },
+  "zh": {
+    "scale.to_size": "按尺寸"
+  }
+}
