@@ -112,7 +112,9 @@ geometry. It does not edit the design or history.
 
 Invalid sizes, missing settings or unknown shot names stop explicit outputs
 before the first enqueue. Admission and resource checks still run per job.
-A later failure stops the queue without removing prior completed results.
+A failed row stops the queue. The session retains only the eight most recent
+completed results across jobs. For longer sequences, export each group of up to
+eight explicit outputs by full job ID before submitting the next group.
 
 `render.status {}` advances an explicitly started queue and returns
 `{queue:{running,waiting,job,shot,error}}`; a status call with a job also includes
