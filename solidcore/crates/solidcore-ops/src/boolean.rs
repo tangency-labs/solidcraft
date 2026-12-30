@@ -14,9 +14,7 @@
 //! the result valid and facing out, refuses a result it cannot prove, and keeps the proof on
 //! the result for the next proved operation that takes it (#14830).
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 
 use solidcore::boolean::apart::{same_volume, union_if_apart, Apart};
 use solidcore::boolean::api_brep::{self as sm, Boolean2dOutcome};
@@ -58,7 +56,7 @@ use solidcore::topology::edge;
 use solidcore::topology::face::p4::at_faces_between_voids;
 use solidcore::topology::proto_topology::p1::CopyBrepMap;
 use solidcore::Result as KernelResult;
-use solidcore::{Brep, EntityRef, FaceId, SolidError};
+use solidcore::{Brep, EntityRef, SolidError};
 use solidcore_convert::brep::{to_record, Unsupported};
 
 use crate::body::{
@@ -1908,6 +1906,10 @@ impl Witnesses {
     /// point behind a wall of a very small body as outside it, and a right answer there keeps
     /// that point (a cube held against a tiny tube's chamfer).
     ///
+    /// Reading a point can take a ray along the whole of a long wall, and a volume takes a pass
+    /// over every face, so a result that lost a vertex of the operand is let through before either
+    /// ([`can_be_whole`]).
+    ///
     /// # Errors
     /// A cancellation or a spent work budget.
     fn refute_whole(&self, k: &mut Kernel, done: Done) -> KernelResult<Done> {
@@ -1920,6 +1922,13 @@ impl Witnesses {
                 && c.shells == result.shells().ids().count()
                 && c.counts.iter().zip(of_result).all(|(&of, r)| r >= of)
         }) {
+            // (the vertices come first among the points, [`held_points`])
+            let [_, _, vertices] = check.counts;
+            if !can_be_whole(k, &result, check.points.get(..vertices).unwrap_or_default())? {
+                continue;
+            }
+            #[cfg(test)]
+            tests::asked(0);
             // Well outside only: an operand that comes out by about its tolerance can be within
             // that of the right result.
             let wide: Vec<([f64; 3], f64)> = check
@@ -1947,19 +1956,21 @@ impl Witnesses {
             }
             // (the operand itself is what the other check is held against)
             let operand = self.0.iter().enumerate().find(|(m, _)| *m != n);
-            let another_volume =
-                || operand.is_some_and(|(_, c)| !hold_the_same(k, &result, &c.against));
+            let another_volume = || match operand {
+                Some((_, c)) => hold_the_same(k, &result, &c.against).map(|same| !same),
+                None => Ok(false),
+            };
             // Whichever costs less is asked first: two volumes cost far less than hundreds of
             // points against hundreds of faces, and more than a small body's few points.
             let volumes_first = outside.len() > POINTS_ASKED_FIRST;
-            if volumes_first && another_volume() {
+            if volumes_first && another_volume()? {
                 continue;
             }
             // Kept is a point on a face of the result: a right result can have as many faces,
             // edges and vertices as the operand (a ring round a chamfered end), and none of the
             // operand's points outside the other. A read that fails is no evidence.
             if let Ok(Some(i)) = sm::first_on_boundary(k, &result, &outside) {
-                if !volumes_first && another_volume() {
+                if !volumes_first && another_volume()? {
                     continue;
                 }
                 if let Some((at, _)) = outside.get(i) {
@@ -1971,6 +1982,25 @@ impl Witnesses {
         }
         Ok(Done::Body(result, outward))
     }
+}
+
+/// Not upstream: whether `result` can be the operand with `vertices` whole: `false` only where
+/// one of them lies well off every face of it ([`sm::can_hold_all`]). The faces of an operand that
+/// comes back whole are where they were, so its vertices still lie on them. The vertices
+/// themselves need not be there: the merge deletes an edge it does not need between two faces of
+/// one surface, and a vertex a grazing cut left wide is moved to the middle of its edges' ends
+/// ([`after_boolean`]).
+///
+/// # Errors
+/// A cancellation; a read of the B-rep.
+fn can_be_whole(k: &Kernel, result: &Brep, vertices: &[([f64; 3], f64)]) -> KernelResult<bool> {
+    #[cfg(test)]
+    tests::asked(2);
+    let vertices: Vec<(Point3, f64)> = vertices
+        .iter()
+        .map(|&(p, tol)| (p.into(), well_off_tol3d(tol)))
+        .collect();
+    sm::can_hold_all(k, result, &vertices)
 }
 
 /// Not upstream (#35905): the vertices of a union's solid operands, and the middles of their
@@ -2367,566 +2397,6 @@ fn union_step(
     Ok(r)
 }
 
-/// The input's region boxes and contact verdicts, including unresolved relationships.
-#[derive(Debug)]
-struct MaterialInput {
-    bounds: Vec<Option<solidcore::geom::extent3d::Extent3d>>,
-    contacts: BTreeMap<(usize, usize), solidcore::geom::certified::Verdict>,
-}
-
-/// A source material region, carried by its surviving faces through sessions and copies.
-#[derive(Debug, Clone)]
-struct MaterialOrigin {
-    index: usize,
-    input: Arc<MaterialInput>,
-}
-
-impl PartialEq for MaterialOrigin {
-    fn eq(&self, other: &Self) -> bool {
-        self.index == other.index && Arc::ptr_eq(&self.input, &other.input)
-    }
-}
-
-impl solidcore::geom::attribute::AttributeHandlers for MaterialOrigin {}
-
-const MATERIAL_ORIGIN_ID: u64 = solidcore::geom::attribute::ids::USER_1 - 14;
-
-/// A material piece's whole boundary, including cavity shells, and its certified enclosure.
-struct MaterialPiece {
-    faces: Vec<FaceId>,
-    bounds: Option<solidcore::geom::extent3d::Extent3d>,
-}
-
-fn material_regions(k: &Kernel, b: &Brep) -> KernelResult<Vec<MaterialPiece>> {
-    let mut regions = Vec::new();
-    for (id, region) in b.regions().iter().filter(|(_, r)| r.is_void() == 0) {
-        let mut faces = BTreeSet::new();
-        for shell in region.get_shells(None, |_, _| Ok(false))? {
-            for fu in b.shell(shell)?.get_faceuses()? {
-                if let Some(face) = b.faceuse(fu)?.face {
-                    faces.insert(face);
-                }
-            }
-        }
-        regions.push(MaterialPiece {
-            faces: faces.into_iter().collect(),
-            bounds: solidcore::boolean::apart::certified_region_box(k, b, id)?,
-        });
-    }
-    Ok(regions)
-}
-
-/// Whether this blend began with separate material pieces. A one-piece input must not
-/// enter the repair even if the construction temporarily creates more regions.
-pub(crate) fn has_material_contacts(b: &Brep) -> bool {
-    b.face_list().iter().any(|&f| {
-        b.entity_attributes(EntityRef::Face(f))
-            .into_iter()
-            .any(|(_, a)| a.attribute_id() == MATERIAL_ORIGIN_ID)
-    })
-}
-
-/// Boundaries of the original pieces after blending, before using result region nesting.
-/// A swallowed loose shell can already be filed inside the filled piece's region. Taking
-/// that region's shells would then copy the ball into both operands, or read it as a cavity.
-/// Edges connect the new blend faces to their supports; common input provenance also keeps
-/// a piece's cavity walls with its outside. An edge shared only by old faces does not weld
-/// their input pieces. The exact contact query sees each whole fill.
-fn blended_material_pieces(k: &Kernel, b: &Brep) -> KernelResult<Vec<MaterialPiece>> {
-    let mut links: BTreeMap<FaceId, Vec<FaceId>> = BTreeMap::new();
-    let mut origins: BTreeMap<usize, (MaterialOrigin, FaceId)> = BTreeMap::new();
-    let mut sourced = BTreeSet::new();
-    for &face in b.face_list() {
-        k.check_cancelled("blend::material_boundaries")?;
-        for (_, attr) in b.entity_attributes(EntityRef::Face(face)) {
-            if attr.attribute_id() != MATERIAL_ORIGIN_ID {
-                continue;
-            }
-            let Some(origin) = attr.application_value::<MaterialOrigin>() else {
-                continue;
-            };
-            sourced.insert(face);
-            match origins.get(&origin.index) {
-                Some((first, other)) if Arc::ptr_eq(&first.input, &origin.input) => {
-                    links.entry(face).or_default().push(*other);
-                    links.entry(*other).or_default().push(face);
-                }
-                Some(_) => {}
-                None => {
-                    origins.insert(origin.index, (origin.clone(), face));
-                }
-            }
-        }
-    }
-    for &edge in b.edge_list() {
-        k.check_cancelled("blend::material_boundaries")?;
-        let faces = edge::faces(b, edge, None)?;
-        if let Some(&fresh) = faces.iter().find(|f| !sourced.contains(*f)) {
-            for &face in &faces {
-                if face != fresh {
-                    links.entry(fresh).or_default().push(face);
-                    links.entry(face).or_default().push(fresh);
-                }
-            }
-        }
-    }
-    let mut seen = BTreeSet::new();
-    let mut regions = Vec::new();
-    for &root in b.face_list() {
-        if seen.contains(&root) {
-            continue;
-        }
-        let mut todo = vec![root];
-        let mut faces = BTreeSet::new();
-        while let Some(face) = todo.pop() {
-            k.check_cancelled("blend::material_boundaries")?;
-            if !seen.insert(face) {
-                continue;
-            }
-            faces.insert(face);
-            todo.extend(links.get(&face).into_iter().flatten().copied());
-        }
-        let faces: Vec<_> = faces.into_iter().collect();
-        regions.push(MaterialPiece {
-            bounds: solidcore::boolean::apart::certified_faces_box(k, b, &faces)?,
-            faces,
-        });
-    }
-    Ok(regions)
-}
-
-/// Copy only a piece's boundary, with the existing attribute-carrying face copy. No copy
-/// of the other pieces is made. Alternating flags retain the enclosed voids as voids.
-/// A cut may have divided an original piece into several closed material regions.
-fn material_region_copy(
-    k: &mut Kernel,
-    b: &mut Brep,
-    region: &MaterialPiece,
-) -> KernelResult<Brep> {
-    use solidcore::geom::tol::USE_DEFAULT;
-    use solidcore::topology::brep::p3::new_brep;
-    use solidcore::topology::brep::p7::copy_faces_carrying_checked;
-
-    let mut part = new_brep(k, USE_DEFAULT, USE_DEFAULT)?;
-    // The destination is empty: retain even a source tolerance below the context default.
-    // CopyFaces only grows tolerances and must not widen this region's on construction.
-    part.set_tolerance(b.tolerance());
-    copy_faces_carrying_checked(k, b, &region.faces, &mut part, |_, cause| cause)?;
-    solidcore::topology::brep::p5::set_alternating_void_flags(&mut part)?;
-    if !part.regions().iter().any(|(_, r)| r.is_void() == 0) || !is_manifold_solid(&part)? {
-        return Err(SolidError::invalid_input(
-            "blend::material_region_copy",
-            "the selected boundary does not enclose closed material",
-        ));
-    }
-    Ok(part)
-}
-
-/// Each region needed for a contact query is copied once, not once per pair. The query is
-/// read-only except for the kernel's cached trims. An undecided query proves neither
-/// contact nor separation; the result finalizer may try the exact union without making
-/// its failure a reason to refuse the blend.
-fn material_contact(
-    k: &mut Kernel,
-    b: &mut Brep,
-    regions: &[MaterialPiece],
-    cache: &mut BTreeMap<usize, Brep>,
-    pair: (usize, usize),
-) -> KernelResult<solidcore::geom::certified::Verdict> {
-    use solidcore::geom::certified::Verdict;
-    let (i, j) = pair;
-    for index in [i, j] {
-        if let std::collections::btree_map::Entry::Vacant(slot) = cache.entry(index) {
-            let region = regions.get(index).ok_or_else(|| {
-                SolidError::invalid_input("blend::material_contact", "missing material region")
-            })?;
-            slot.insert(material_region_copy(k, b, region)?);
-        }
-    }
-    let mut a = cache.remove(&i).ok_or_else(|| {
-        SolidError::invalid_input("blend::material_contact", "missing copied material region")
-    })?;
-    let contact = match cache.get_mut(&j) {
-        Some(other) => {
-            let tol = brep_zone_tol_3d(k, b, SmallTopoType::NormalSize);
-            solidcore::query::contact::meets(k, &mut a, other, tol).map(|c| c.verdict)
-        }
-        None => Ok(Verdict::Undecided),
-    };
-    cache.insert(i, a);
-    match contact {
-        Err(e) if e.is_cancelled() => Err(e),
-        // A failed optional query is no separation proof. The copies are ready for Join.
-        Err(_) => Ok(Verdict::Undecided),
-        Ok(verdict) => {
-            #[cfg(test)]
-            if MATERIAL_UNION_TEST.with(std::cell::Cell::get) == Some(MaterialUnionTest::Unproved) {
-                return Ok(Verdict::Undecided);
-            }
-            Ok(verdict)
-        }
-    }
-}
-
-/// Remember the input's contacts for a helper without an edge selection. Most blends call
-/// [`remember_material_contacts_at`] at their picked edges first, so this is then a no-op.
-pub(crate) fn remember_material_contacts(k: &mut Kernel, b: &mut Brep) -> KernelResult<()> {
-    if b.regions().iter().filter(|(_, r)| r.is_void() == 0).count() < 2 {
-        return Ok(());
-    }
-    let faces = b.face_list().to_vec();
-    remember_material_contacts_at(k, b, &faces)
-}
-
-/// Remember the input's contacts beside the selected faces, before geometry changes.
-/// Certified-disjoint regions need no copies or exact queries. Unselected box-overlapping
-/// pairs stay unresolved; only a proved input contact may suppress a later union request.
-/// Nested passes keep the outer input's marks.
-pub(crate) fn remember_material_contacts_at(
-    k: &mut Kernel,
-    b: &mut Brep,
-    selected: &[FaceId],
-) -> KernelResult<()> {
-    use solidcore::boolean::apart::boxes_meet;
-    use solidcore::geom::attribute::{Attribute, Behavior};
-    use solidcore::geom::certified::Verdict;
-
-    if b.regions().iter().filter(|(_, r)| r.is_void() == 0).count() < 2
-        || b.face_list().iter().any(|&f| {
-            b.entity_attributes(EntityRef::Face(f))
-                .into_iter()
-                .any(|(_, a)| a.attribute_id() == MATERIAL_ORIGIN_ID)
-        })
-    {
-        return Ok(());
-    }
-    let regions = match material_regions(k, b) {
-        Ok(regions) => regions,
-        Err(e) if e.is_cancelled() => return Err(e),
-        // A failed selection/provenance read is no reason to refuse a blend that builds.
-        Err(_) => return Ok(()),
-    };
-    let selected: BTreeSet<_> = selected.iter().copied().collect();
-    let mut pairs = BTreeSet::new();
-    for (i, a) in regions
-        .iter()
-        .enumerate()
-        .filter(|(_, r)| r.faces.iter().any(|f| selected.contains(f)))
-    {
-        for (j, other) in regions.iter().enumerate() {
-            k.check_cancelled("blend::remember_material_contacts")?;
-            if i != j && boxes_meet(a.bounds.as_ref(), other.bounds.as_ref()) {
-                pairs.insert((i.min(j), i.max(j)));
-            }
-        }
-    }
-    let mut cache = BTreeMap::new();
-    let mut contacts = BTreeMap::new();
-    for pair in pairs {
-        let contact = match material_contact(k, b, &regions, &mut cache, pair) {
-            Ok(verdict) => verdict,
-            Err(e) if e.is_cancelled() => return Err(e),
-            Err(_) => Verdict::Undecided,
-        };
-        contacts.insert(pair, contact);
-    }
-    let input = Arc::new(MaterialInput {
-        bounds: regions.iter().map(|r| r.bounds).collect(),
-        contacts,
-    });
-    for (index, region) in regions.iter().enumerate() {
-        for &face in &region.faces {
-            b.add_attribute(
-                EntityRef::Face(face),
-                Attribute::application(
-                    MATERIAL_ORIGIN_ID,
-                    Behavior::Copy,
-                    MaterialOrigin {
-                        index,
-                        input: Arc::clone(&input),
-                    },
-                ),
-            )?;
-        }
-    }
-    Ok(())
-}
-
-/// The input relationship that controls a result pair's treatment.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum MaterialRelationship {
-    /// All source pairs were proved separate.
-    Apart,
-    /// At least one source pair already met: preserve that input decomposition.
-    ExistingContact,
-    /// Missing provenance or an undecided input query is no separation certificate.
-    /// Check the result and try Join; a failed attempt cannot prove overlap.
-    UnresolvedInput,
-}
-
-/// Classify all source pairs. A known input contact takes precedence; otherwise any
-/// unresolved source pair keeps the relationship explicitly unresolved.
-fn material_relationship(
-    b: &Brep,
-    a: &MaterialPiece,
-    other: &MaterialPiece,
-) -> MaterialRelationship {
-    use solidcore::geom::certified::Verdict;
-
-    let origins = |r: &MaterialPiece| {
-        r.faces
-            .iter()
-            .flat_map(|&f| {
-                b.entity_attributes(EntityRef::Face(f))
-                    .into_iter()
-                    .filter(|(_, attr)| attr.attribute_id() == MATERIAL_ORIGIN_ID)
-                    .filter_map(|(_, attr)| attr.application_value::<MaterialOrigin>())
-            })
-            .collect::<Vec<_>>()
-    };
-    let (ours, theirs) = (origins(a), origins(other));
-    let mut relationship = if ours.is_empty() || theirs.is_empty() {
-        MaterialRelationship::UnresolvedInput
-    } else {
-        MaterialRelationship::Apart
-    };
-    for a in &ours {
-        for b in &theirs {
-            if !Arc::ptr_eq(&a.input, &b.input) {
-                relationship = MaterialRelationship::UnresolvedInput;
-                continue;
-            }
-            if a.index == b.index {
-                return MaterialRelationship::ExistingContact;
-            }
-            let pair = (a.index.min(b.index), a.index.max(b.index));
-            if !solidcore::boolean::apart::boxes_meet(
-                a.input.bounds.get(a.index).and_then(Option::as_ref),
-                a.input.bounds.get(b.index).and_then(Option::as_ref),
-            ) {
-                continue;
-            }
-            match a.input.contacts.get(&pair) {
-                Some(Verdict::Yes) => return MaterialRelationship::ExistingContact,
-                Some(Verdict::No) => {}
-                Some(Verdict::Undecided) | None => {
-                    relationship = MaterialRelationship::UnresolvedInput;
-                }
-            }
-        }
-    }
-    relationship
-}
-
-/// Remove the temporary input provenance before returning the blend to its caller.
-pub(crate) fn forget_material_contacts(b: &mut Brep) -> KernelResult<()> {
-    let mut marks = Vec::new();
-    for &face in b.face_list() {
-        for (handle, attr) in b.entity_attributes(EntityRef::Face(face)) {
-            if attr.attribute_id() == MATERIAL_ORIGIN_ID {
-                marks.push((face, handle));
-            }
-        }
-    }
-    for (face, handle) in marks {
-        b.remove_attribute(EntityRef::Face(face), handle)?;
-    }
-    Ok(())
-}
-
-/// Unite only material regions newly reached by faces this blend made. First select candidate
-/// pairs on the body itself using certified boundary boxes; no candidate means no copy/union.
-/// Known input contacts keep their decomposition; unresolved input relationships must
-/// be checked in the result. An exact result separation proof needs no union.
-/// An undecided contact goes through Join's exact union, which also handles containment
-/// and crossings missed by the contact query's bounded witness search. Only proved contacts
-/// make a failed union a refusal; an unproved pair whose copy or union fails stays as given.
-/// Proved pairs unite first, so an optional union cannot prevent their repair.
-/// The other regions keep their topology and attributes, outside the union.
-///
-/// # Errors
-/// Cancellation; a proved contact's union error, or failure to reinsert its result.
-pub(crate) fn unite_material_regions(
-    k: &mut Kernel,
-    b: &mut Brep,
-    changed: &[FaceId],
-) -> KernelResult<bool> {
-    use solidcore::boolean::apart::boxes_meet;
-    use solidcore::geom::certified::Verdict;
-
-    if changed.is_empty() || !has_material_contacts(b) {
-        return Ok(false);
-    }
-    let regions = match blended_material_pieces(k, b) {
-        Ok(regions) => regions,
-        Err(e) if e.is_cancelled() => return Err(e),
-        // No exact contact has been established, so this cannot introduce a new refusal.
-        Err(_) => return Ok(false),
-    };
-    let changed: BTreeSet<_> = changed.iter().copied().collect();
-    let mut candidates = BTreeSet::new();
-    // Only changed regions seed the search. With one fillet this compares n boxes, rather
-    // than walking every pair of the n untouched pieces and then discarding those pairs.
-    for (i, a) in regions
-        .iter()
-        .enumerate()
-        .filter(|(_, r)| r.faces.iter().any(|f| changed.contains(f)))
-    {
-        for (j, other) in regions.iter().enumerate() {
-            if i == j || !boxes_meet(a.bounds.as_ref(), other.bounds.as_ref()) {
-                continue;
-            }
-            match material_relationship(b, a, other) {
-                MaterialRelationship::ExistingContact => {}
-                MaterialRelationship::Apart | MaterialRelationship::UnresolvedInput => {
-                    candidates.insert((i.min(j), i.max(j)));
-                }
-            }
-        }
-    }
-    let mut cache = BTreeMap::new();
-    let mut contacts = BTreeMap::new();
-    for pair in candidates {
-        k.check_cancelled("blend::unite_material_regions")?;
-        match material_contact(k, b, &regions, &mut cache, pair) {
-            Ok(Verdict::No) => {}
-            Ok(contact) => {
-                contacts.insert(pair, contact);
-            }
-            Err(e) if e.is_cancelled() => return Err(e),
-            // No contact was proved, including when a piece cannot be copied as closed
-            // material. Its original boundary must stay in the blend unchanged.
-            Err(_) => {}
-        }
-    }
-    if contacts.is_empty() {
-        return Ok(false);
-    }
-    let mut owners: BTreeMap<_, _> = regions.iter().enumerate().map(|(i, _)| (i, i)).collect();
-    let mut reached = BTreeSet::new();
-    let mut proved = false;
-    for certainty in [Verdict::Yes, Verdict::Undecided] {
-        for (&(left, right), &contact) in &contacts {
-            if contact != certainty {
-                continue;
-            }
-            k.check_cancelled("blend::unite_material_regions")?;
-            let i = owners.get(&left).copied().unwrap_or(left);
-            let j = owners.get(&right).copied().unwrap_or(right);
-            if i == j {
-                continue;
-            }
-            let united = match (cache.get(&i), cache.get(&j)) {
-                (Some(a), Some(b)) => material_union(k, a, b),
-                _ => Err(SolidError::invalid_input(
-                    "blend::unite_material_regions",
-                    "a union candidate has no material region",
-                )),
-            };
-            let united = match united {
-                Ok(united) => united,
-                Err(e) if e.is_cancelled() || contact == Verdict::Yes => return Err(e),
-                Err(_) => continue,
-            };
-            proved |= contact == Verdict::Yes;
-            cache.insert(i, united);
-            cache.remove(&j);
-            for (index, owner) in &mut owners {
-                if *owner == i || *owner == j {
-                    reached.insert(*index);
-                    *owner = i;
-                }
-            }
-        }
-    }
-    if reached.is_empty() {
-        return Ok(false);
-    }
-    let removed: Vec<_> = regions
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| reached.contains(i))
-        .flat_map(|(_, r)| r.faces.iter().copied())
-        .collect();
-    let roots: BTreeSet<_> = reached
-        .iter()
-        .filter_map(|i| owners.get(i).copied())
-        .collect();
-    let assembled: KernelResult<Brep> = (|| {
-        // Reinsertion can fail after deleting faces. Commit it only as a whole, with the
-        // same ids, attributes and definitions on every untouched piece.
-        let mut result = b.clone_for_trial_keeping_definitions()?;
-        let mut groups = roots.into_iter().filter_map(|i| cache.remove(&i));
-        if reached.len() == regions.len() {
-            if let Some(first) = groups.next() {
-                result = first;
-            }
-        } else {
-            touching::without(k, &mut result, &removed)?;
-        }
-        // As gather does, insert topology without globally relabelling nesting.
-        for mut group in groups {
-            use solidcore::topology::brep::p3::{
-                merge_brep, notify_serial, topology_ref, with_kernel_callbacks,
-            };
-            if group.tolerance() < result.tolerance() {
-                result.set_tolerance(group.tolerance());
-            }
-            let serial = notify_serial(&mut k.context, &mut group)?;
-            let source_key = move |e| topology_ref(serial, e);
-            with_kernel_callbacks(k, &mut result, |k, target, env| {
-                merge_brep(k, env, target, &group, &source_key, None, None, false)
-            })?;
-        }
-        result.refresh_cached_topology();
-        Ok(result)
-    })();
-    match assembled {
-        Ok(result) => {
-            *b = result;
-            Ok(true)
-        }
-        Err(e) if e.is_cancelled() || proved => Err(e),
-        Err(_) => Ok(false),
-    }
-}
-
-/// One candidate union on copies: failure never consumes a previously united group.
-fn material_union(k: &mut Kernel, a: &Brep, b: &Brep) -> KernelResult<Brep> {
-    let a = brep_copy(k, a)?;
-    let b = brep_copy(k, b)?;
-    #[cfg(test)]
-    if MATERIAL_UNION_TEST.with(std::cell::Cell::take).is_some() {
-        // Simulate an attempt that changed an operand before failing. Neither the saved
-        // group nor the blend may receive these partial edits.
-        let mut a = a;
-        let face = a.face_list().first().copied();
-        if let Some(face) = face {
-            a.face_mut(face)?.surface = None;
-        }
-        return Err(SolidError::invalid_input(
-            "blend::material_union",
-            "the test's candidate union failed",
-        ));
-    }
-    union_step(k, a, b, &AtomicBool::new(false))
-}
-
-/// The unit-test failure seam used for blend construction steps: fail one candidate union
-/// with either its measured contact or an unresolved query. Never compiled into the library.
-#[cfg(test)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum MaterialUnionTest {
-    Unproved,
-    Proved,
-}
-
-#[cfg(test)]
-thread_local! {
-    pub(crate) static MATERIAL_UNION_TEST: std::cell::Cell<Option<MaterialUnionTest>> =
-        const { std::cell::Cell::new(None) };
-}
-
 /// `a` op `b` for sheets of planar faces on one plane (`SmApiBoolean2d`): `None` when either has
 /// no face (where the kernel succeeds without a result) or the result is empty.
 ///
@@ -3092,15 +2562,25 @@ fn boolean2d_as_given(a: Body, b: Body, op: BooleanOp) -> Result<Option<Body>> {
 
 /// Not upstream (#37969): whether `a` and `b` hold the same volume ([`same_volume`]). `true`
 /// where that cannot be told.
-fn hold_the_same(k: &Kernel, a: &Brep, b: &Brep) -> bool {
+///
+/// # Errors
+/// A cancellation.
+fn hold_the_same(k: &Kernel, a: &Brep, b: &Brep) -> KernelResult<bool> {
+    #[cfg(test)]
+    tests::asked(1);
     let of = |b: &Brep| {
-        let mut b = b.clone_for_trial_keeping_definitions()?;
-        brep_volume_default(k, &mut b, 1e-6)
+        let volume = b
+            .clone_for_trial_keeping_definitions()
+            .and_then(|mut b| brep_volume_default(k, &mut b, 1e-6));
+        match volume {
+            Err(stop) if stop.is_cancelled() => Err(stop),
+            volume => Ok(volume.ok()),
+        }
     };
-    match (of(a), of(b)) {
-        (Ok(a), Ok(b)) => same_volume(a, b),
-        _ => true,
-    }
+    let (Some(a), Some(b)) = (of(a)?, of(b)?) else {
+        return Ok(true);
+    };
+    Ok(same_volume(a, b))
 }
 
 /// The topology counts an imprint can change: faces, edges, vertices.
@@ -3192,6 +2672,95 @@ mod tests {
     use crate::session::{self, set_failure_hook, Failure};
     use crate::{make_cylinder, CheckLevel};
     use solidcore_record::brep::Brep as Record;
+
+    std::thread_local! {
+        static ASKED: std::cell::Cell<[usize; 3]> = const { std::cell::Cell::new([0; 3]) };
+    }
+
+    /// Counts what [`Witnesses::refute_whole`] asks on this thread: 0 for an operand's points
+    /// read against the other body, 1 for a pair of volumes measured, 2 for an operand's vertices
+    /// looked for in the result.
+    pub(super) fn asked(what: usize) {
+        ASKED.with(|a| {
+            let mut n = a.get();
+            n[what] += 1;
+            a.set(n);
+        });
+    }
+
+    /// `a` and `b` intersected: the volume, and what [`asked`] counted.
+    fn shared(a: Body, b: Body) -> (f64, [usize; 3]) {
+        ASKED.set([0; 3]);
+        let r = boolean(a, b, BooleanOp::Intersect).unwrap().unwrap();
+        (r.volume(1e-8).unwrap(), ASKED.get())
+    }
+
+    fn cut(a: Body, b: Body) -> Body {
+        boolean(a, b, BooleanOp::Subtract).unwrap().unwrap()
+    }
+
+    /// A 40 x 40 x 5 plate with 3 x 3 round holes of radius 2.
+    fn holed_plate() -> Body {
+        let mut plate = make_box([0.0; 3], [40.0, 40.0, 5.0]).unwrap();
+        for (x, y) in (0..9).map(|n| (n / 3, n % 3)) {
+            let at = [10.0 + 10.0 * f64::from(x), 10.0 + 10.0 * f64::from(y), -1.0];
+            plate = cut(plate, make_cylinder(at, 2.0, 7.0).unwrap());
+        }
+        plate
+    }
+
+    /// An intersection as rich in faces as an operand that lost a vertex of it is let through
+    /// with no point read against the other body and no volume measured: a plate with holes
+    /// trimmed along one side, whose points are many, and a rod laid along the wall of a round
+    /// body, beside which one point's ray is long. One that holds the whole operand reads its
+    /// points, and measures no volume where none of them lies outside.
+    #[test]
+    fn an_intersection_that_lost_a_vertex_reads_no_point_and_measures_no_volume() {
+        all_fixes();
+        let trimmed = make_box([-5.0, -5.0, -5.0], [43.0, 50.0, 15.0]).unwrap();
+        let (v, [points, volumes, looked]) = shared(holed_plate(), trimmed);
+        let holes = 9.0 * std::f64::consts::PI * 4.0 * 5.0;
+        assert!((v - (38.0 * 40.0 * 5.0 - holes)).abs() < 1e-6 * v, "{v}");
+        assert_eq!((points, volumes), (0, 0));
+        assert!(looked > 0, "the result has faces enough to be the plate");
+
+        let round = make_cylinder([0.0; 3], 300.0, 100.0).unwrap();
+        let rod = make_cylinder([-300.0, 0.0, -3.0], 10.0, 106.0).unwrap();
+        let (_, [points, volumes, looked]) = shared(round, rod);
+        assert_eq!((points, volumes), (0, 0));
+        assert!(looked > 0, "the result has faces enough to be the rod");
+
+        let around = make_box([-5.0; 3], [50.0, 50.0, 15.0]).unwrap();
+        let (v, [points, volumes, _]) = shared(holed_plate(), around);
+        assert!((v - (8000.0 - holes)).abs() < 1e-6 * v, "{v}");
+        assert_eq!((points, volumes), (1, 0));
+    }
+
+    /// A vertex that the merge took away with an edge it did not need is still on the faces of a
+    /// result that is the operand whole, so it does not tell that the result is not; one cut off
+    /// does.
+    #[test]
+    fn a_vertex_merged_away_does_not_tell_that_an_operand_is_not_whole() {
+        all_fixes();
+        let result = make_box([0.0; 3], [10.0, 20.0, 30.0]).unwrap();
+        run_on("test", &[("result", &result)], |k| {
+            read_locked(&result, |b| {
+                let mut all = vertices(k, b)?;
+                assert!(can_be_whole(k, b, &all)?);
+                let tol = all[0].1;
+                let merged = [([4.0, 0.0, 0.0], tol), ([4.0, 7.0, 30.0], tol)];
+                all.extend(merged);
+                assert!(can_be_whole(k, b, &all)?);
+                for off in [2.0 * tol, 0.01] {
+                    let gone = [([4.0, 0.0, -off], tol)];
+                    let whole = off < well_off_tol3d(tol);
+                    assert_eq!(can_be_whole(k, b, &gone)?, whole, "{off} off");
+                }
+                Ok(())
+            })
+        })
+        .unwrap();
+    }
 
     fn all_fixes() {
         session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied()).unwrap();

@@ -22,6 +22,7 @@ use solidcraft_kernel::api::topology::TopoLoop;
 use solidcraft_kernel::threads as kernel_threads;
 
 use super::CommandSpec;
+use super::component_link::references::{BodyNow, BuiltAnew, follow_faces};
 use crate::params::{bad, direction3, num, str_, vec3};
 use crate::schema::parts::{
     BoreOrigin, BorePick, BorePickKind, BoreSeat, InsertedPart, PartFamily, PartsHoleSize, PartsHoleSizeParams, PartsInsertParams, PartsLibrary,
@@ -765,9 +766,12 @@ const BEARING_RECESS: f64 = 0.2;
 /// chamfer on each face, and how wide the land around the bore and the outside is).
 ///
 /// The 600, 6000 and 6200 series come first, as they always have (Insert Part opens on the first
-/// row). The thin-section 68 series follows: bore, outside diameter and width are ISO 15's
+/// row). From a 25 mm bore up (6005 and 6205) their chamfer and land are taken as for the 68 series;
+/// the smaller ones have lands of their own, 0.19 to 0.26 of the ring section and 0.22 on average.
+///
+/// The thin-section 68 series follows: bore, outside diameter and width are ISO 15's
 /// dimension series 18 (its table 2, diameter series 8), the chamfer its smallest permissible
-/// r_s min, and the land 0.22 of the ring section, the share the older rows have. A shielded (`ZZ`) 68
+/// r_s min, and the land 0.22 of the ring section, the average of those smaller rows. A shielded (`ZZ`) 68
 /// bearing below a 10 mm bore is wider than the open one, so it has its own row: its width is
 /// ISO 15's wider dimension series of the same bore and outside diameter (table 2 again), 38 up
 /// to 685ZZ and 28 from 686ZZ, as the shielded ones are sold. Elsewhere a shielded bearing has the open one's
@@ -786,11 +790,23 @@ const BEARINGS: &[(&str, f64, f64, f64, f64, f64, f64)] = &[
     ("6002", 15.0, 32.0, 9.0, 0.3, 0.3, 1.9),
     ("6003", 17.0, 35.0, 10.0, 0.3, 0.3, 1.9),
     ("6004", 20.0, 42.0, 12.0, 0.6, 0.6, 2.41),
+    ("6005", 25.0, 47.0, 12.0, 0.6, 0.6, 2.42),
+    ("6006", 30.0, 55.0, 13.0, 1.0, 1.0, 2.75),
+    ("6007", 35.0, 62.0, 14.0, 1.0, 1.0, 2.97),
+    ("6008", 40.0, 68.0, 15.0, 1.0, 1.0, 3.08),
+    ("6009", 45.0, 75.0, 16.0, 1.0, 1.0, 3.3),
+    ("6010", 50.0, 80.0, 16.0, 1.0, 1.0, 3.3),
     ("6200", 10.0, 30.0, 9.0, 0.6, 0.6, 2.64),
     ("6201", 12.0, 32.0, 10.0, 0.6, 0.6, 2.33),
     ("6202", 15.0, 35.0, 11.0, 0.6, 0.6, 2.25),
     ("6203", 17.0, 40.0, 12.0, 0.6, 0.6, 2.51),
     ("6204", 20.0, 47.0, 14.0, 1.0, 1.0, 3.21),
+    ("6205", 25.0, 52.0, 15.0, 1.0, 1.0, 2.97),
+    ("6206", 30.0, 62.0, 16.0, 1.0, 1.0, 3.52),
+    ("6207", 35.0, 72.0, 17.0, 1.1, 1.1, 4.07),
+    ("6208", 40.0, 80.0, 18.0, 1.1, 1.1, 4.4),
+    ("6209", 45.0, 85.0, 19.0, 1.1, 1.1, 4.4),
+    ("6210", 50.0, 90.0, 20.0, 1.1, 1.1, 4.4),
     ("681", 1.0, 3.0, 1.0, 0.05, 0.05, 0.22),
     ("682", 2.0, 5.0, 1.5, 0.08, 0.08, 0.33),
     ("683", 3.0, 7.0, 2.0, 0.1, 0.1, 0.44),
@@ -4523,11 +4539,79 @@ pub(super) fn outlines(s: &Session, ids: &[u64]) -> Vec<Outline> {
         .collect()
 }
 
+/// Features a command deleted and built again: which stands in for which, by id (every other for itself),
+/// and the sides of an outline drawn otherwise, whose names mean another face now.
+struct BuiltAgain {
+    features: std::collections::BTreeMap<u64, u64>,
+    sides: Vec<String>,
+    /// The world with the new features, where a placement's copy is called as it was.
+    world: std::sync::Arc<solidcraft_doc::ModelState>,
+    state: std::sync::Arc<solidcraft_doc::ModelState>,
+}
+
+impl BuiltAgain {
+    /// What the face or edge `name` is called now. An edge is named after both its faces, so the side of an outline
+    /// may come second.
+    fn name(&self, name: &str) -> Option<String> {
+        if self.sides.iter().any(|side| name.contains(side.as_str())) {
+            return None;
+        }
+        super::component_clone_assembly::face_name(name, &self.features, &std::collections::BTreeMap::new())
+    }
+}
+
+impl BuiltAnew for BuiltAgain {
+    fn world(&self) -> &solidcraft_doc::ModelState {
+        &self.world
+    }
+
+    /// Its name can have changed with its feature: Edit Gear makes a new body.
+    fn body(&self, body: &str, maker: Option<u64>) -> Option<BodyNow> {
+        let maker = maker.or_else(|| self.state.body(body).map(|b| b.feature))?;
+        let now = *self.features.get(&maker)?;
+        if now == maker {
+            return Some((body.to_string(), now));
+        }
+        let mut made = self.state.bodies.iter().filter(|b| b.feature == now).map(|b| &b.name);
+        let name = match (made.next(), made.next()) {
+            (Some(only), None) => only.clone(),
+            _ => body.to_string(),
+        };
+        Some((name, now))
+    }
+
+    fn face(&self, body: &str, maker: Option<u64>, name: &str, _near: Vec3) -> Option<(BodyNow, String)> {
+        let name = self.name(name)?;
+        // An edge's and a corner's faces stand in the order of their names, which the new ids can change.
+        let name = match solidcraft_doc::persistent_name::EdgeName::parse(&name) {
+            Ok(edge) if edge.faces.len() > 1 => {
+                let mut faces: Vec<String> = edge.faces.iter().map(ToString::to_string).collect();
+                faces.sort();
+                let tie = edge.tie.map(|k| format!("~{k}")).unwrap_or_default();
+                format!("{}{tie}", faces.join("|"))
+            }
+            _ => name,
+        };
+        Some((self.body(body, maker)?, name))
+    }
+
+    /// By its name alone, so no other edge that ends where it ends can be taken for it.
+    fn edge(&self, body: &str, maker: Option<u64>, name: &str, _picked: Option<Vec3>) -> Option<(BodyNow, String)> {
+        self.face(body, maker, name, Vec3::ZERO)
+    }
+
+    /// Named by its faces, as an edge is.
+    fn vertex(&self, body: &str, name: &str) -> Option<(BodyNow, String)> {
+        self.face(body, None, name, Vec3::ZERO)
+    }
+}
+
 /// Joints, named joint origins and coupling radii picked on the faces of features a command
-/// deleted and built again (`old` for `new`, each in timeline order) go to the new faces, whose
-/// names carry the new feature ids. Faces starting with `renumbered` are left as they are (and so
-/// reported as gone): what they were is now another face's name. Nothing moves over when the
-/// features are not built the same way, since the n-th of a kind is then another solid.
+/// deleted and built again (`old` for `new`, each in timeline order), and the face colours, named
+/// selections and annotations on them, go to the new faces, whose names carry the new feature ids.
+/// Faces starting with `renumbered` are left as they are (and so reported as gone): what they were
+/// is now another face's name. Nothing moves over when the features are not built the same way,
+/// since the n-th of a kind is then another solid.
 pub(super) fn follow_rebuilt_faces(s: &mut Session, old: &[(u64, &'static str)], new: &[(u64, &'static str)], drawn: &[Outline]) {
     use solidcraft_doc::joints::{Coupling, JointOrigin, Size};
     if !old.iter().zip(new).all(|(a, b)| a.1 == b.1) {
@@ -4536,7 +4620,6 @@ pub(super) fn follow_rebuilt_faces(s: &mut Session, old: &[(u64, &'static str)],
     let rebuilt = same_kinds_map(old, new);
     let mut features: std::collections::BTreeMap<u64, u64> = s.doc.features.iter().map(|f| (f.id, f.id)).collect();
     features.extend(rebuilt.iter().map(|(a, b)| (*a, *b)));
-    let none = std::collections::BTreeMap::new();
     // An outline drawn otherwise (another tooth count, a screw too short for its dog) gives its
     // curve and point ids other meanings: what names them is left to be reported as lost.
     let made: Vec<u64> = rebuilt.values().copied().collect();
@@ -4550,6 +4633,8 @@ pub(super) fn follow_rebuilt_faces(s: &mut Session, old: &[(u64, &'static str)],
         sketches.remove(&old.sketch);
         sides.extend(old.users.iter().map(|u| format!("F{u}:side")));
     }
+    let state = s.model.state();
+    let again = BuiltAgain { features, sides, world: s.world_state().unwrap_or_else(|_| state.clone()), state };
     let follow = |o: &mut JointOrigin| {
         if let Some(sketch) = o.snap.sketch_feature_mut() {
             *sketch = sketches.get(sketch).copied().unwrap_or(*sketch);
@@ -4558,11 +4643,7 @@ pub(super) fn follow_rebuilt_faces(s: &mut Session, old: &[(u64, &'static str)],
             *feature = sketches.get(feature).copied().unwrap_or(*feature);
         }
         for face in o.snap.face_names_mut() {
-            // An edge is named after both its faces, so the side may come second.
-            if sides.iter().any(|side| face.contains(side.as_str())) {
-                continue;
-            }
-            if let Some(name) = super::component_clone_assembly::face_name(face, &features, &none) {
+            if let Some(name) = again.name(face) {
                 *face = name;
             }
         }
@@ -4590,6 +4671,17 @@ pub(super) fn follow_rebuilt_faces(s: &mut Session, old: &[(u64, &'static str)],
     if assembly != s.doc.assembly {
         s.doc_mut().assembly = assembly;
     }
+    let mut faces = s.doc.appearances.faces.clone();
+    for look in &mut faces {
+        if let Some((_, name)) = look.name.as_ref().and_then(|name| again.face(&look.body, None, name, look.point)) {
+            look.name = Some(name);
+            look.certificate = None;
+        }
+    }
+    if faces != s.doc.appearances.faces {
+        s.doc_mut().appearances.faces = faces;
+    }
+    follow_faces(s, &again);
 }
 
 /// A countersunk screw's seats follow a change of its size (#35494). Its seat joint holds it at
@@ -7038,6 +7130,14 @@ mod tests {
         // The envelope the standard tables, unchanged by the chamfers.
         let (lo, hi) = bbox(&s, "Bearing");
         assert!((hi.x - 11.0).abs() < 1e-6 && (lo.z).abs() < 1e-6 && (hi.z - 7.0).abs() < 1e-6, "{lo:?} {hi:?}");
+        // The machine-building sizes, worked out the same way: 6010 is 50 x 80 x 16 with a 1 chamfer
+        // and a 3.3 land, 6205 is 25 x 52 x 15 with 1 and 2.97, 6210 is 50 x 90 x 20 with 1.1 and 4.4.
+        for (size, expected) in [("6010", 47914.3145), ("6205", 23884.9823), ("6210", 86447.2050)] {
+            let mut s = Session::default();
+            run(&mut s, "parts.insert", json!({"family": "bearing", "size": size}));
+            let got = volume(&mut s);
+            assert!((got - expected).abs() < 1e-2, "bearing {size}: {got} against {expected}");
+        }
     }
 
     /// ISO 7045 pan head screws and the thin-section 68 series bearings. The volumes are

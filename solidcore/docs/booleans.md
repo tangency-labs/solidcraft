@@ -858,7 +858,9 @@ Still on the intersection tolerance:
   the other is past it, the curve may cross the edge at their closest approach. Each curve of
   a crossing is asked on its own, and askew or near an edge's end their answers differ, so an
   operation reads it so only on a second try, after the first failed or its result did not
-  pass the check (`session::settling_short_lines`). A curve that stays 1.5e-5 beside the edge,
+  pass the check (`session::settling_short_lines`), or after a union whose first result is
+  sound but joins nothing (`session::settling_short_lines_that_join`): there the edges were
+  read as touching, and a second result that joins the bodies is taken instead. A curve that stays 1.5e-5 beside the edge,
   both ends past the rule, is still along it, and so is a longer one that leaves the edge at a
   smaller angle.
 - a vertex of one operand on a line edge of the other (`split_edges_at_vertices`,
@@ -895,6 +897,16 @@ edge (placed midway), is 1e-5 from where the seam crosses the bar's face beside 
 where to look. Upstream merges everything within it, and points 1.4e-4 to 1.7e-4 apart (a box edge
 crossing a 0.3 mm sphere twice, each crossing fixed to 5e-6) became one vertex: the arc between them
 a loop, the boolean the sphere alone or "no radial sector of the edge takes the new edge use".
+
+On curved edges upstream makes two points one up to five times their summed tolerances apart, and it
+takes a point farther off a face than its tolerance for one outside the face. Both fail beside a
+cylinder's seam (tangency-labs/solidcraft#42578): two walls that cross midway between their seams,
+0.00005 mm from each, had the crossing made one with one seam, within reach of the other, and a seam
+vertex imprinted on the other wall stands off it by just its tolerance, or by a rounding more, and
+went to the wrong half when that wall was split. An operation that is refused after either is done
+once more with points read by their tolerances: two points one only within the sum, and a point past
+its tolerance read at its foot on the surface (`ContactReadings::points_by_tolerance`). The first
+try stays as it is: with the foot read at once, three intersections that were right were refused.
 
 Two intersection curves of one tool face can end at one point that a third runs through. A hole's
 flat floor touches the wall of a bore along a line, and that line is an edge of the floor but not of
@@ -1248,6 +1260,12 @@ that comes out as everything is checked a little way along the edges, where they
 (`cusp_is_sliver`, `intersect/curve_class/p4.rs`): joining or cutting two rings, one touching the
 other's seam, was refused with "Face crosses Seam" at some positions and not at others
 (tangency-labs/solidcraft#41230).
+
+Where the face's edges run on through that vertex along the seam and then bend away from it, the
+seam's side is read from the gap between a point on an edge and one on the seam. The two are taken at
+one distance from the vertex: at different distances the gap is mostly the way between them along the
+seam, and its side says nothing of the seam's. The common of two rings, one touching the other's
+seam, was refused there with "Face crosses Seam" (tangency-labs/solidcraft#18804).
 
 A proto vertex can also stand on a seam that no curve meets. Near a tangent touch a crossing is
 known along an edge only to tolerance / sin θ, so one proto vertex (one point, "One point or two")
@@ -1628,8 +1646,15 @@ What the port does today:
   sector (`kernel-solidcore` `tests.rs`,
   `a_hole_along_a_pocket_wall_leaning_a_hair_into_it_at_an_exact_round_cuts`, and
   `solidcore-ops` `boolean.rs`,
-  `a_hole_whose_wall_dips_a_hair_into_a_crossing_hole_cuts_as_touching`). Walls overlapping
-  past the tolerance are still met by the marching intersection.
+  `a_hole_whose_wall_dips_a_hair_into_a_crossing_hole_cuts_as_touching`). Where that point
+  lies off a face (outside its domain, or past the end of its wall's sweep), the walls touch
+  at the face's point nearest it instead, kept only where it lies within the contact
+  tolerance of the other wall too: a round that starts a hair off its wall's direction (a
+  kink of 0.0005° or 0.01°) has the walls nearest just before its start, and they touch at
+  its start, where the round meets its wall; the marching loop there left a face in the
+  wrong sector, or every region void (`solidcore-ops` `boolean.rs`,
+  `a_cylinder_cut_along_a_pocket_wall_that_meets_its_fillet_at_a_kink_is_valid`). Walls
+  overlapping past the tolerance are still met by the marching intersection.
 - **A contact at the tolerance.** Each site decides the contact from its own copy of the two
   curves (an edge's circle, a face pair's intersection curve, an osculating circle), the same
   curves by different constructions, a few roundings of their coordinates apart. A boss placed

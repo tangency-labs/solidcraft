@@ -1,1 +1,0 @@
-blend: A round on the rim of a tilted bore through a ball can come out with other faces and the same volume (#41978).
