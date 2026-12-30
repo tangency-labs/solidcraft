@@ -29,8 +29,12 @@ pub struct BomPanel {
     pub by_definition: bool,
     /// A part with a part number keeps its sub-parts (a bolt's washers and nut) in its row.
     pub group_children: bool,
-    /// The rows for (design revision, view, by_definition, group_children).
-    cache: Option<(u64, (View, bool, bool), Rc<Value>)>,
+    /// In All levels, include the parts inside a purchased assembly.
+    pub show_purchased_contents: bool,
+    /// List suppressed parts as placed.
+    pub show_suppressed_parts: bool,
+    /// The rows for the design revision and the full report scope.
+    cache: Option<(u64, Scope, Rc<Value>)>,
     /// The picked row's index, its fields as edited (one for each of [`edit_keys`]), and what each of
     /// its components holds as far as Apply knows: the row's fields when it was picked, then what
     /// Apply last wrote to that component (by component id). A row grouped by part number shows the
@@ -47,7 +51,13 @@ pub struct BomPanel {
     refused: Option<(u64, Option<usize>, Vec<String>)>,
 }
 
+type Scope = (View, bool, bool, bool, bool);
+
 impl BomPanel {
+    fn scope(&self) -> Scope {
+        (self.view, self.by_definition, self.group_children, self.show_purchased_contents, self.show_suppressed_parts)
+    }
+
     /// Pick row `i` (as a click on its item does): what it lists is its target, its fields what it says.
     fn pick_row(&mut self, i: usize, row: &Value) {
         self.picked = Some(i);
@@ -86,13 +96,14 @@ impl BomPanel {
 
     fn params(&self) -> Value {
         json!({"levels": self.view.as_str(), "group_by": [if self.by_definition { "definition" } else { "part_number" }],
-            "group_children": self.group_children})
+            "group_children": self.group_children, "show_purchased_contents": self.show_purchased_contents,
+            "show_suppressed_parts": self.show_suppressed_parts})
     }
 
     /// The bill of materials for the design as it is now (computed again only after a change).
     fn rows(&mut self, app: &mut SolveApp) -> Rc<Value> {
         let revision = app.session.revision;
-        let key = (self.view, self.by_definition, self.group_children);
+        let key = self.scope();
         if let Some((r, k, v)) = &self.cache
             && (*r, *k) == (revision, key)
         {
@@ -296,7 +307,7 @@ fn actions(ui: &mut egui::Ui, selected: bool) -> Option<Action> {
 }
 
 fn options(ui: &mut egui::Ui, d: &mut BomPanel) {
-    let was = (d.view, d.by_definition, d.group_children);
+    let was = d.scope();
     let available = ui.available_width().min((ui.clip_rect().right() - ui.cursor().left()).max(0.0));
     ui.horizontal_wrapped(|ui| {
         let mut used = 0.0;
@@ -334,12 +345,18 @@ fn options(ui: &mut egui::Ui, d: &mut BomPanel) {
         d.by_definition = group_selected == 1;
         ui.separator();
     });
-    ui.push_id("bom-group-children", |ui| {
-        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
-        let response = crate::ui_kit::checkbox(ui, tr!("bom.group_children"), &mut d.group_children);
-        crate::panel_runtime::register_content_focus(ui.ctx(), &response);
-    });
-    if was != (d.view, d.by_definition, d.group_children) {
+    for (id, label, value) in [
+        ("bom-group-children", tr!("bom.group_children"), &mut d.group_children),
+        ("bom-purchased", tr!("bom.show_purchased_contents"), &mut d.show_purchased_contents),
+        ("bom-suppressed", tr!("bom.show_suppressed_parts"), &mut d.show_suppressed_parts),
+    ] {
+        ui.push_id(id, |ui| {
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+            let response = ui_kit::checkbox(ui, label, value);
+            crate::panel_runtime::register_content_focus(ui.ctx(), &response);
+        });
+    }
+    if was != d.scope() {
         d.clear_pick();
     }
 }
