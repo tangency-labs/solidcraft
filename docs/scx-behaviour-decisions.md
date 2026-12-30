@@ -2162,3 +2162,10 @@ these ends only, where Run on was refused.
 - **Not covered:** a file saved without its model, a signed one, and one an earlier build of this port has already saved again. There the index is taken, as before. Edits made on scx are unchanged.
 - **Decided:** this port, 2026-12-30.
 - **Tests:** doc `a_triangles_corner_is_raised_wherever_its_net_starts`, `a_quadrilaterals_corner_is_raised_wherever_its_net_starts`, `the_corners_an_edit_was_made_at_are_read_from_the_edited_body`; engine `an_edit_face_saved_by_0_77_0_raises_the_corner_it_was_made_at`, `an_edit_face_of_a_triangle_saved_by_0_70_0_opens_the_same`.
+
+### 261. A side merged from several sketch lines is looked for under the name it was saved with (APP-199)
+- **The case:** sketch lines that meet a hair off straight give one side. Since SolidCraft's main #35622 a new design names it by those lines; an older design keeps the name guessed before (`F2:side:l7#1`).
+- **Before (round 53):** as an older design opened, the port checked its numbered names on a model that already had the new names. It found none of the old ones there and left the picks to be made again: in `merged-side-round-both-0.69.0.sc` the round was lost (36963 mm³ for 36943.686). Rounds 51 and 52 kept it.
+- **Now:** that check reads the design with the names it was saved with.
+- **Decided:** this port, 2026-12-30.
+- **Tests:** doc `a_step_that_evaluates_a_design_names_merged_sides_as_it_was_saved`; engine `a_round_on_a_side_0_69_0_named_after_the_line_between_its_two_lines_is_rebuilt`, `a_round_of_0_69_0_on_a_merged_side_is_made_again_when_the_side_is_named_after_another_line`.

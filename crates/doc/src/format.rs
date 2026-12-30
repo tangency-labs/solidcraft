@@ -1251,6 +1251,10 @@ fn mark_as_saved(d: &mut Document, version: u32, applied: Option<&[String]>) {
 /// The change that has the copies of a pattern of a Combine keep the names they were saved with.
 const PATTERN_COPIES_NAMED: &str = "pattern-combine-names";
 
+/// The change since which a side merged from several sketch lines is named by them: see
+/// [`crate::Feature::guessed_side_names`].
+const SIDES_NAMED_BY_LINES: &str = "merged-side-names-by-their-lines";
+
 /// The document of a design's text a step is about to evaluate, as the design will be once read:
 /// a design of format `version` with the changes `applied`, marked as reading marks it, with the
 /// one later step that names bodies done ([`PATTERN_COPIES_NAMED`]). Version 0, where none was
@@ -1268,6 +1272,13 @@ pub(crate) fn typed_for_upgrade(text: &str, version: u32, applied: Option<&[Stri
     }
     let mut d = typed(named.as_deref().unwrap_or(text))?;
     mark_as_saved(&mut d, version, applied);
+    // That change's own step comes after the steps that evaluate the design. Without its mark they would
+    // find none of the names saved for such a side, and leave each to be picked again (APP-199).
+    if DESIGN.predates_change(version, applied, SIDES_NAMED_BY_LINES) {
+        for f in &mut d.features {
+            f.guessed_side_names |= matches!(&f.kind, crate::FeatureKind::Sketch { sketch, .. } if !sketch.curves.is_empty());
+        }
+    }
     Ok(d)
 }
 
@@ -2256,6 +2267,25 @@ mod tests {
         let report = opened.newer_file.as_ref().unwrap();
         assert!(report.not_understood.iter().any(|note| note.contains("Future")), "{:?}", report.not_understood);
         assert!(!report.not_understood.iter().any(|note| note.contains("Attached")), "{:?}", report.not_understood);
+    }
+
+    /// A step that evaluates an older design reads the names its merged sides had then, as the opened
+    /// design does (APP-199); one of a design with that change saved in it reads the names of today.
+    #[test]
+    fn a_step_that_evaluates_a_design_names_merged_sides_as_it_was_saved() {
+        let sketch = |curves: serde_json::Value| {
+            serde_json::json!({"id": 1, "name": "S", "type": "sketch", "plane": {"type": "origin", "name": "XY"},
+                "sketch": {"points": [{"pos": [0.0, 0.0], "fixed": true}, {"pos": [5.0, 0.0]}], "curves": curves}})
+        };
+        let line = serde_json::json!([{"id": "l1", "type": "line", "a": 0, "b": 1}]);
+        let guessed = |curves: &serde_json::Value, applied: Option<&[String]>| {
+            let mut design = serde_json::to_value(Document::new("A")).unwrap();
+            design["features"] = serde_json::json!([sketch(curves.clone())]);
+            typed_for_upgrade(&design.to_string(), if applied.is_some() { FORMAT } else { 98 }, applied).unwrap().features[0].guessed_side_names
+        };
+        assert!(guessed(&line, None));
+        assert!(!guessed(&serde_json::json!([]), None), "a sketch of points makes no side");
+        assert!(!guessed(&line, Some(&pending_names())), "saved with today's names");
     }
 
     /// A pending change that records that its step ran, in `trace`.
