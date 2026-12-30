@@ -1307,6 +1307,33 @@ fn feature_error(s: &Session, name: &str) -> Option<String> {
     s.model.results.iter().find(|r| r.id == id).and_then(|r| r.error.clone())
 }
 
+/// #44195: `round-past-flat-floor-0.77.0.sc` was saved by SolidCraft 0.77.0 (`solidcraft-cli run --save`):
+/// a 9.5 x 12 x 10 block against a wall whose foot is rounded 2.5, one side leaning by 4 degrees, with a
+/// 3.5 round on its upright edge that reaches 1.5 past the flat floor. The release left a thin strip of the
+/// side there, a 16th face. The part is 30 x 30 x 4 + 8 x 30 x 14 + (1 - pi/4) 2.5² x 30 for plate, wall and
+/// foot, and integral[0..4.5] of (12 - g)(10 - f) - tan 4° (10² - f²)/2 for the block in front of the wall,
+/// with the foot's height f = 2.5 - sqrt(2.5² - (2.5 - x)²) up to x = 2.5 and the round's setback
+/// g = (3.5 - sqrt(3.5² - (x - 1)²))/cos 4° from x = 1: 7482.1161815 mm³ in all. Opened now, the part is
+/// shown as saved, the rebuild says it came out differently and keeps it, and Undo shows it without the strip.
+#[test]
+fn a_round_past_the_flat_floor_saved_by_0_77_0_with_a_strip_is_said_and_made_again() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/round-past-flat-floor-0.77.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let faces = |s: &Session| s.model.state().body("Plate").unwrap().body.face_count();
+    let saved = volume(&mut opened);
+    assert!((saved - 7_482.108_628_8).abs() < 1e-4, "shown as 0.77.0 saved it: {saved}");
+    assert_eq!(faces(&opened), 16);
+    assert!(opened.rechecking(), "the saved round must be rechecked");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Plate came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
+    assert!((volume(&mut opened) - saved).abs() < 1e-9, "kept as 0.77.0 saved it");
+    run(&mut opened, "edit.undo", json!({}));
+    let rebuilt = volume(&mut opened);
+    assert!((rebuilt - 7_482.116_181_5).abs() < 1e-4, "{rebuilt}");
+    assert_eq!(faces(&opened), 15);
+}
+
 /// #33635: SolidCraft 0.67.1 saved `rounded-rim-over-a-hole-0.67.1.sc` from the design above
 /// when the round dropped the hole's void without a word: its volume then was the rounded disc's
 /// with no hole at all, `4000 pi - 2 pi (20 - k r) (1 - pi/4) r^2` at r 3, k the spandrel's
