@@ -1796,7 +1796,8 @@ impl Document {
     /// (#43496). Empty when `path` is the first placement, or differs from it only above a
     /// component that holds both `author` and the axis (`author` itself, for an axis of its own):
     /// those have the axis alike whatever is moved. Two placements that have it alike only for now,
-    /// as they stand, are told apart.
+    /// as they stand, are told apart. A path that no longer leads from such a component down to
+    /// `author` is kept, so that the axis is asked for again.
     pub fn axis_author_path(&self, axis: crate::FeatureId, author: u64, path: &[u64]) -> Vec<u64> {
         let holders = self.component_ancestors(self.feature(axis.0).map_or(0, |f| f.component));
         let (mut at, mut below) = (author, path.len());
@@ -1805,7 +1806,7 @@ impl Document {
         {
             (at, below) = (o.parent, below - 1);
         }
-        let same = path.get(below..).is_some_and(|below| self.first_path(author).ends_with(below));
+        let same = holders.contains(&at) && path.get(below..).is_some_and(|below| self.first_path(author).ends_with(below));
         if same { Vec::new() } else { path.to_vec() }
     }
 

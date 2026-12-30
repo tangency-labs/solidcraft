@@ -2261,6 +2261,45 @@ fn a_turn_whose_placement_is_deleted_asks_for_its_axis_again() {
     }
 }
 
+/// The placement the axis was picked in is deleted: an edit of only the angle is refused, as the axis
+/// is to be picked again, with a profile of the part and with one of the design. Picked again, axis
+/// and profile are both read in the placement active then.
+#[test]
+fn an_edit_after_the_placement_is_deleted_reads_axis_and_profile_in_the_same_one() {
+    for tool in ["solid.revolve", "surface.revolve"] {
+        for of_design in [false, true] {
+            let what = format!("{tool}, profile of the design: {of_design}");
+            let (mut s, part, first, second) = pole_and_part_in_its_second_placement();
+            if of_design {
+                run(&mut s, "component.activate", json!({"component": 0}));
+            }
+            draw(&mut s, tool, "Profile", if of_design { 110 } else { 10 });
+            run(&mut s, "component.activate", json!({"component": part, "occurrence": second}));
+            run(&mut s, tool, turn_params(tool, "Profile", "Pole"));
+            assert_turned_about(&mut s, tool, 0.0, &[0.0, 100.0]);
+            run(&mut s, "component.activate", json!({"component": 0}));
+            run(&mut s, "selection.delete", json!({"occurrences": [second]}));
+            let edited = s.execute("timeline.edit", &json!({"feature": "Turn", "set": {"angle": "180 deg"}}));
+            let error = edited.map_err(|e| e.to_string());
+            assert!(error.as_ref().is_err_and(|e| e.contains("the reference `Pole`")), "{what}: {error:?}");
+            assert_eq!(turn_path(&s), [second], "{what}");
+            let mut again = reopened(&s);
+            run(&mut again, "component.activate", json!({"component": part, "occurrence": first}));
+            edit_turn(&mut again, tool, turn_params(tool, "Profile", "Pole"));
+            assert_eq!(turn_path(&again), [0u64; 0], "{what}");
+            let (at, placed) = if of_design { (0.0, [100.0]) } else { (100.0, [0.0]) };
+            assert_turned_about(&mut again, tool, at, &placed);
+            // A new placement 200 mm along X, not where the deleted one was.
+            let third = run(&mut s, "occurrence.copy", json!({"occurrence": first, "translate": [200, 0, 0]}))["occurrence"].as_u64().unwrap();
+            run(&mut s, "component.activate", json!({"component": part, "occurrence": third}));
+            edit_turn(&mut s, tool, turn_params(tool, "Profile", "Pole"));
+            assert_eq!(turn_path(&s), [third], "{what}");
+            let (at, placed) = if of_design { (0.0, [-100.0, 100.0]) } else { (-100.0, [0.0, 200.0]) };
+            assert_turned_about(&mut s, tool, at, &placed);
+        }
+    }
+}
+
 /// The part and the axis in an assembly that is placed twice: each placement of the assembly
 /// has the axis beside the part alike. A part in it once is right without a path, and stays so
 /// without the assembly's second placement. One in it twice is turned about the axis as its own

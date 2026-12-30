@@ -3988,6 +3988,15 @@ fn axis_author_path(s: &Session, kind: &FeatureKind, axis: solidcraft_doc::Featu
     }
 }
 
+/// Whether the placement `f` keeps with its construction axis is gone. An edit then reads both the
+/// axis and the profile in the active one.
+pub(super) fn axis_placement_gone(doc: &solidcraft_doc::Document, f: &solidcraft_doc::Feature) -> bool {
+    f.kind.placed_axis().is_some_and(|(axis, path)| {
+        let owner = doc.feature(axis.0).map_or(0, |axis| axis.component);
+        !path.is_empty() && doc.placed_beside(owner, f.component, path).is_none()
+    })
+}
+
 /// Whether two captured frames are the same but for the rounding.
 fn same_frame(a: Option<solidcraft_doc::Mat>, b: Option<solidcraft_doc::Mat>) -> bool {
     let inverse = a.as_ref().and_then(solidcraft_doc::mat_inverse);

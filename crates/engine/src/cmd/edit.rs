@@ -7703,7 +7703,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some((names, _)) = cap_names {
             slot.body_names = names;
         }
-        if !old.kind.same_frame_inputs(&new.kind) {
+        if !old.kind.same_frame_inputs(&new.kind) || super::features::axis_placement_gone(&s.doc, &old) {
             slot.profile_frame =
                 solidcraft_doc::fill_frame_after_edit(&s.placed_document(), &s.model.state_before(id), &old, &new.kind).unwrap_or(new.profile_frame);
         }
