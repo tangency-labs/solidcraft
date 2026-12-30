@@ -13,6 +13,7 @@ mod drawing;
 mod import_cache;
 mod native_cache;
 mod provenance;
+mod repeats;
 mod text;
 mod thumbnail;
 pub use drawing::{FileKind, file_kind, read_drawing, read_drawing_file, write_drawing_container};
@@ -322,6 +323,13 @@ impl PackageWriter {
             Ok(self.0.part(name, bytes, true)?)
         }
     }
+    /// [`Self::model_part`] for the packed bodies ([`repeats::pack`]), counted as long as they are
+    /// unpacked, so the parts after them leave the reader room to unpack them.
+    fn model_bodies(&mut self, name: &str, packed: &[u8]) -> Result<()> {
+        self.model_part(name, packed)?;
+        self.0.count_unpacked(packed.len(), repeats::unpacked_length(packed).unwrap_or(packed.len()));
+        Ok(())
+    }
     fn finish(self) -> Result<Vec<u8>> {
         Ok(self.0.finish()?)
     }
@@ -394,13 +402,72 @@ pub fn write_design_container_as_is(doc: &Document) -> Result<Vec<u8>> {
     write_container(doc, DesignCompression::Fast, None, None, None, max_design(), ContainerContents::AsIs, None)
 }
 
+/// How container payload blobs are validated when reading a design back.
+///
+/// External opens (`read_design`, `open`) always use [`Self::Full`]: every blob is inflated,
+/// SHA-256 verified against its content-addressed `blobs/<sha256>.<ext>` name, and decoded.
+/// [`reopens`] — the self-check immediately after [`write_container`] — uses
+/// [`Self::WrittenStructureOnly`]: `write_container` just serialized, SHA-256-hashed, and
+/// compressed (or verified byte-for-byte in `copy_part` when reusing) every `step_blob`,
+/// `records_blob`, and `mesh_blob` in the same call, so re-inflating and re-hashing those
+/// compressed payloads seconds later is redundant. Structure-only mode still parses and validates
+/// the full ZIP directory, local headers, `container.json`, `document.json` (and every
+/// `Document` schema/validation rule), `drawings/`, and every blob reference's existence,
+/// `blobs/<sha256>.<ext>` name, part limit, and resolved budget.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BlobReadMode {
+    Full,
+    WrittenStructureOnly,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Count of `step_blob`, `records_blob`, and `mesh_blob` payloads inflated from the ZIP on
+    /// this thread during `read_document` / `reopens` (used by unit tests).
+    static REOPENS_BLOBS_INFLATED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn reset_reopens_blobs_inflated() {
+    REOPENS_BLOBS_INFLATED.with(|count| count.set(0));
+}
+
+#[cfg(test)]
+fn reopens_blobs_inflated() -> usize {
+    REOPENS_BLOBS_INFLATED.with(std::cell::Cell::get)
+}
+
+/// Verify local ZIP headers for optional sidecar entries (`provenance`, `preview`, `thumbnail`,
+/// `saved_model`) when present, without inflating compressed payloads.
+fn check_written_container_parts<R: Read + Seek>(reader: &mut PackageReader<R>) -> Result<()> {
+    for name in [provenance::ENTRY, "cache/preview.json", "cache/preview.bin", "cache/thumbnail.json", "cache/thumbnail.png"]
+        .into_iter()
+        .chain(native_cache::ENTRIES)
+    {
+        if reader.has_part(name) {
+            reader.check_part_header(name, part_limit(name))?;
+        }
+    }
+    Ok(())
+}
+
 /// Design file bytes, refused when this build would not open them again (a value a command let
 /// through that the reader refuses): the save says why instead of writing a file that will not
-/// reopen. They are read as opening the file reads them, but without the size limits for opening
-/// a file: a save is never refused for its size (#18686).
+/// reopen. They are read without the open-size limits (#18686), and for a container just written
+/// by [`write_container`], blob inflation/re-hashing of `step_blob`, `records_blob`, and
+/// `mesh_blob` is skipped while keeping full ZIP directory, manifest, `document.json`, and blob
+/// reference checks.
 pub(crate) fn reopens(bytes: Vec<u8>) -> Result<Vec<u8>> {
-    crate::limits::reading_back(|| crate::read_design(&bytes))
-        .map_err(|e| IoError::Invalid(format!("this design would not open again, so it was not written: {e}")))?;
+    crate::limits::reading_back(|| {
+        if is_design_container(&bytes) {
+            let mut reader = DesignContainerReader::new(Cursor::new(bytes.as_slice()))?;
+            check_written_container_parts(&mut reader.reader)?;
+            read_document_within(&mut reader.reader, MAX_RECORD_BODIES, BlobReadMode::WrittenStructureOnly)
+        } else {
+            crate::read_design(&bytes)
+        }
+    })
+    .map_err(|e| IoError::Invalid(format!("this design would not open again, so it was not written: {e}")))?;
     Ok(bytes)
 }
 
@@ -501,6 +568,9 @@ fn write_container(
     if matches!(contents, ContainerContents::Signed(_)) {
         writer.track_parts(provenance::is_authoritative);
     }
+    let enforce_record_limits = !matches!(contents, ContainerContents::AsIs);
+    let mut record_bodies = 0usize;
+    let mut seen_record_blobs = std::collections::BTreeSet::<String>::new();
     // Each feature's record goes to text as it is made: as JSON values the features of a large design
     // take many times their text. A newer build's file is put back together from their values.
     let whole = doc.newer_file.is_some();
@@ -515,9 +585,26 @@ fn write_container(
                 let mut replaced = fields([("step", Value::String(String::new())), ("step_blob", blob)]);
                 // An import kept as records: they go in a part of their own, compressed as STEP.
                 if let Some(r) = records {
+                    if enforce_record_limits && r.bodies.len() > solidcraft_kernel::IMPORT_MAX_BODIES {
+                        return Err(invalid(format!("import has more than {} bodies", solidcraft_kernel::IMPORT_MAX_BODIES)));
+                    }
                     let text = solidcraft_kernel::records_text(r)?;
+                    let (rec_blob, copied) = blob_reusing_copied(&mut writer, reuse.as_mut(), text.as_bytes(), "records", true)?;
+                    if enforce_record_limits
+                        && let Some(name) = rec_blob.as_str()
+                        && seen_record_blobs.insert(name.to_owned())
+                    {
+                        record_bodies = record_bodies.saturating_add(r.bodies.len());
+                        if record_bodies > MAX_RECORD_BODIES {
+                            return Err(invalid(format!("imports of more than {} bodies in all", MAX_RECORD_BODIES)));
+                        }
+                        if !copied {
+                            let _: solidcraft_kernel::ImportRecords =
+                                serde_json::from_str(&text).map_err(|e| invalid(format!("import records would not open again: {e}")))?;
+                        }
+                    }
                     replaced.insert("records".into(), Value::Null);
-                    replaced.insert("records_blob".into(), blob_reusing(&mut writer, reuse.as_mut(), text.as_bytes(), "records", true)?);
+                    replaced.insert("records_blob".into(), rec_blob);
                 }
                 replaced
             }
@@ -701,7 +788,7 @@ fn write_container(
         // Deflated whatever the policy: the encoded bodies shrink about fourfold to tenfold, faster
         // than the extra bytes would be written and read.
         writer.model_part(manifest_entry, &manifest)?;
-        writer.model_part(payload_entry, &data)?;
+        writer.model_bodies(payload_entry, &data)?;
     }
     if let Some((manifest, data)) = preview.and_then(|p| encode_preview(p, &metadata).ok())
         && writer.room(2, manifest.len().saturating_add(data.len()), budget)
@@ -995,6 +1082,16 @@ fn blob_reusing(
     compressed: bool,
 ) -> Result<Value> {
     writer.blob_reusing(bytes, extension, compressed, reuse.map(|r| &mut r.0)).map_err(IoError::from)
+}
+
+fn blob_reusing_copied(
+    writer: &mut PackageWriter,
+    reuse: Option<&mut PackageReader<Cursor<&[u8]>>>,
+    bytes: &[u8],
+    extension: &str,
+    compressed: bool,
+) -> Result<(Value, bool)> {
+    writer.blob_reusing_copied(bytes, extension, compressed, reuse.map(|r| &mut r.0)).map_err(IoError::from)
 }
 
 impl<R: Read + Seek> PackageReader<R> {
@@ -1936,7 +2033,7 @@ impl UnreadStale {
 /// Another handle on the open file `source`, to read a stale cache later from ([`UnreadStale`]).
 #[cfg(not(target_arch = "wasm32"))]
 fn spare_handle(source: &FileSource) -> Option<FileSource> {
-    source.try_clone().ok()
+    source.0.try_clone().ok().map(crate::vfs::NotedFile)
 }
 
 /// None in a browser, which reads a stale cache at once.
@@ -1983,7 +2080,7 @@ fn read_design_file_for(
     let _span = solidcraft_profile::span("io", "read_design_file");
     let mut source = open_regular_file(path)?;
     #[cfg(not(target_arch = "wasm32"))]
-    let disk = crate::design_lock::FileStamp::from_file(&source);
+    let disk = crate::design_lock::FileStamp::from_file(&source.0);
     #[cfg(target_arch = "wasm32")]
     let disk: Option<crate::design_lock::FileStamp> = None;
     if !is_container_source(&mut source)? {
@@ -2039,12 +2136,12 @@ fn read_design_file_for(
     // Read the same open file, after notifying the caller of its preview. The container
     // reader seeks between entries, so the bytes it visits need not cover the whole file.
     #[cfg(not(target_arch = "wasm32"))]
-    let disk = disk.map(|stamp| stamp.with_file_digest(&mut source));
+    let disk = disk.map(|stamp| stamp.with_file_digest(&mut source.0));
     Ok(DesignFile { doc, disk, model, signed, chain, report, stale, shown, content })
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-type FileSource = std::fs::File;
+type FileSource = crate::vfs::NotedFile;
 #[cfg(target_arch = "wasm32")]
 type FileSource = Cursor<Vec<u8>>;
 
@@ -2054,16 +2151,16 @@ fn open_regular_file(path: &str) -> Result<FileSource> {
     #[cfg(not(target_arch = "wasm32"))]
     let mut source = {
         crate::vfs::check(path).map_err(invalid)?;
-        let metadata = std::fs::metadata(path).map_err(invalid)?;
+        let metadata = std::fs::metadata(path).inspect_err(crate::vfs::unread).map_err(invalid)?;
         if !metadata.is_file() {
             return Err(invalid("not a regular file"));
         }
         crate::limits::check(crate::limits::Kind::Design, metadata.len()).map_err(invalid)?;
-        let file = std::fs::File::open(path).map_err(invalid)?;
+        let file = std::fs::File::open(path).inspect_err(crate::vfs::unread).map_err(invalid)?;
         if !file.metadata().map_err(invalid)?.is_file() {
             return Err(invalid("not a regular file"));
         }
-        file
+        crate::vfs::NotedFile(file)
     };
     #[cfg(target_arch = "wasm32")]
     let mut source = Cursor::new(crate::vfs::read(path, max_design()).map_err(invalid)?);
@@ -2120,21 +2217,77 @@ struct RecordsParts {
     newer: bool,
 }
 
+/// Inflate and SHA-256-verify a `step`, `records`, or `mesh` blob, recording actual inflations
+/// in tests so `reopens()` can assert zero redundant payload decompression.
+fn read_inflated_blob<'a, R: Read + Seek>(reader: &'a mut PackageReader<R>, name: &str, extension: &str) -> Result<&'a [u8]> {
+    #[cfg(test)]
+    let was_cached = reader.has_cached_blob(name);
+    let bytes = reader.blob_named(name, extension)?;
+    #[cfg(test)]
+    if !was_cached {
+        REOPENS_BLOBS_INFLATED.with(|count| count.set(count.get() + 1));
+    }
+    Ok(bytes)
+}
+
+fn resolve_import_blobs<R: Read + Seek>(
+    reader: &mut PackageReader<R>,
+    records_parts: &mut RecordsParts,
+    step: &mut Arc<str>,
+    records: &mut Option<solidcraft_kernel::SharedRecords>,
+    step_name: Option<&str>,
+    records_name: Option<Option<&str>>,
+    mode: BlobReadMode,
+) -> Result<()> {
+    if !step.is_empty() {
+        return Err(invalid("ambiguous embedded STEP and blob"));
+    }
+    let step_name = step_name.ok_or_else(|| invalid("missing `step_blob` reference"))?;
+    match mode {
+        BlobReadMode::Full => {
+            *step = std::str::from_utf8(read_inflated_blob(reader, step_name, "step")?).map_err(invalid)?.into();
+        }
+        BlobReadMode::WrittenStructureOnly => {
+            reader.check_blob_named(step_name, "step")?;
+        }
+    }
+    if let Some(opt) = records_name {
+        if records.is_some() {
+            return Err(invalid("ambiguous embedded import records and blob"));
+        }
+        let rec_name = opt.ok_or_else(|| invalid("missing `records_blob` reference"))?;
+        match mode {
+            BlobReadMode::Full => {
+                *records = Some(solidcraft_kernel::SharedRecords::from(records_parts.get_named(reader, rec_name)?));
+            }
+            BlobReadMode::WrittenStructureOnly => {
+                reader.check_blob_named(rec_name, "records")?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn resolve_mesh_blob<R: Read + Seek>(reader: &mut PackageReader<R>, mesh: &mut MeshData, mesh_name: Option<&str>, mode: BlobReadMode) -> Result<()> {
+    let mesh_name = mesh_name.ok_or_else(|| invalid("missing `mesh_blob` reference"))?;
+    match mode {
+        BlobReadMode::Full => decode_mesh(read_inflated_blob(reader, mesh_name, "mesh")?, mesh),
+        BlobReadMode::WrittenStructureOnly => {
+            reader.check_blob_named(mesh_name, "mesh")?;
+            Ok(())
+        }
+    }
+}
+
 impl RecordsParts {
     fn new(newer: bool, limit: usize) -> Self {
         Self { read: BTreeMap::new(), bodies: 0, limit, newer }
     }
 
-    /// The records of the part the feature `value` names in its `records_blob`.
-    fn get<R: Read + Seek>(&mut self, reader: &mut PackageReader<R>, value: &Value) -> Result<Arc<solidcraft_kernel::ImportRecords>> {
-        let name = value.get("records_blob").and_then(Value::as_str).ok_or_else(|| invalid("missing `records_blob` reference"))?;
-        self.get_named(reader, name)
-    }
-
     /// The records of the part named `name`.
     fn get_named<R: Read + Seek>(&mut self, reader: &mut PackageReader<R>, name: &str) -> Result<Arc<solidcraft_kernel::ImportRecords>> {
         // Every reference still counts against what a design may expand to.
-        let text = reader.blob_named(name, "records")?;
+        let text = read_inflated_blob(reader, name, "records")?;
         if let Some(read) = self.read.get(name) {
             return read.clone().map_err(IoError::Invalid);
         }
@@ -2171,6 +2324,7 @@ fn hydrate_newer<R: Read + Seek>(
     container: Value,
     reader: &mut PackageReader<R>,
     records: &mut RecordsParts,
+    mode: BlobReadMode,
 ) -> Result<()> {
     let file = Arc::make_mut(doc.newer_file.as_mut().ok_or_else(|| invalid("not a newer design"))?);
     for (index, feature) in doc.features.iter_mut().enumerate() {
@@ -2180,22 +2334,35 @@ fn hydrate_newer<R: Read + Seek>(
             // records may hold, or the import is kept as the file has it rather than failing the
             // whole design when it is hydrated, or losing on save what this build does not read of
             // them. The records read here are the ones the import is given below.
-            FeatureKind::Import { .. } => reader.blob(value, "step_blob", "step").map(|_| ()).map_err(IoError::from).and_then(|()| {
-                if value.get("records_blob").is_some() {
-                    return records.get(reader, value).map(|_| ());
-                }
-                // Records a newer build wrote inline are held to the same reading: saving would
-                // move them to a part of their own, without what this build does not read.
-                match value.get("records").filter(|r| !r.is_null()) {
-                    Some(inline) => records_read_whole(&serde_json::to_vec(inline).map_err(invalid)?),
-                    None => Ok(()),
-                }
-            }),
+            FeatureKind::Import { .. } => {
+                let step_name = value.get("step_blob").and_then(Value::as_str).ok_or_else(|| invalid("missing `step_blob` reference"));
+                step_name
+                    .and_then(|name| match mode {
+                        BlobReadMode::Full => read_inflated_blob(reader, name, "step").map(|_| ()),
+                        BlobReadMode::WrittenStructureOnly => reader.check_blob_named(name, "step").map(|_| ()).map_err(IoError::from),
+                    })
+                    .and_then(|()| {
+                        if let Some(rec_val) = value.get("records_blob") {
+                            let rec_name = rec_val.as_str().ok_or_else(|| invalid("missing `records_blob` reference"))?;
+                            return match mode {
+                                BlobReadMode::Full => records.get_named(reader, rec_name).map(|_| ()),
+                                BlobReadMode::WrittenStructureOnly => reader.check_blob_named(rec_name, "records").map(|_| ()).map_err(IoError::from),
+                            };
+                        }
+                        // Records a newer build wrote inline are held to the same reading: saving would
+                        // move them to a part of their own, without what this build does not read.
+                        match value.get("records").filter(|r| !r.is_null()) {
+                            Some(inline) => records_read_whole(&serde_json::to_vec(inline).map_err(invalid)?),
+                            None => Ok(()),
+                        }
+                    })
+            }
             FeatureKind::MeshImport { meshes, .. } => {
                 let mut check = meshes.clone();
                 check.iter_mut().enumerate().try_for_each(|(i, mesh)| {
-                    let value = value.get("meshes").and_then(|v| v.get(i)).ok_or_else(|| invalid("missing mesh metadata"))?;
-                    decode_mesh(reader.blob(value, "mesh_blob", "mesh")?, mesh)
+                    let mesh_entry = value.get("meshes").and_then(|v| v.get(i)).ok_or_else(|| invalid("missing mesh metadata"))?;
+                    let mesh_name = mesh_entry.get("mesh_blob").and_then(Value::as_str);
+                    resolve_mesh_blob(reader, mesh, mesh_name, mode)
                 })
             }
             _ => Ok(()),
@@ -2335,12 +2502,12 @@ fn older_format(document: &[u8]) -> bool {
 }
 
 fn read_document<R: Read + Seek>(reader: &mut PackageReader<R>) -> Result<Document> {
-    read_document_within(reader, MAX_RECORD_BODIES)
+    read_document_within(reader, MAX_RECORD_BODIES, BlobReadMode::Full)
 }
 
 /// [`read_document`] with at most `record_bodies` bodies in the import records parts it keeps
 /// (tests read with fewer than [`MAX_RECORD_BODIES`]).
-fn read_document_within<R: Read + Seek>(reader: &mut PackageReader<R>, record_bodies: usize) -> Result<Document> {
+fn read_document_within<R: Read + Seek>(reader: &mut PackageReader<R>, record_bodies: usize, mode: BlobReadMode) -> Result<Document> {
     if drawing::container_kind(reader)? == FileKind::Drawing {
         return Err(IoError::Invalid(crate::design::DRAWING_NOT_A_DESIGN.into()));
     }
@@ -2369,9 +2536,9 @@ fn read_document_within<R: Read + Seek>(reader: &mut PackageReader<R>, record_bo
         Ok(())
     };
     let mut doc = if newer {
-        read_newer_document(reader, &bytes, container, newer_container, unknown_parts, record_bodies, &check_empty_mesh)?
+        read_newer_document(reader, &bytes, container, newer_container, unknown_parts, record_bodies, &check_empty_mesh, mode)?
     } else {
-        read_known_document(reader, &bytes, text, record_bodies, &check_empty_mesh)?
+        read_known_document(reader, &bytes, text, record_bodies, &check_empty_mesh, mode)?
     };
     doc.container_generator = generator;
     let (drawings, kept) = drawing::read(reader)?;
@@ -2408,6 +2575,7 @@ fn read_known_document<R: Read + Seek>(
     text: &str,
     record_bodies: usize,
     check_empty_mesh: &impl Fn(&MeshData) -> Result<()>,
+    mode: BlobReadMode,
 ) -> Result<Document> {
     check_hdr_manifest(bytes)?;
     check_texture_manifest(bytes)?;
@@ -2428,25 +2596,18 @@ fn read_known_document<R: Read + Seek>(
         let fref = refs.features.get(&index);
         match &mut feature.kind {
             FeatureKind::Import { step, records, .. } => {
-                if !step.is_empty() {
-                    return Err(invalid("ambiguous embedded STEP and blob"));
-                }
-                let step_name = fref.and_then(|r| r.step_blob.as_deref()).ok_or_else(|| invalid("missing `step_blob` reference"))?;
-                *step = std::str::from_utf8(reader.blob_named(step_name, "step")?).map_err(invalid)?.into();
-                if let Some(BlobField::Present(opt)) = fref.map(|r| &r.records_blob) {
-                    if records.is_some() {
-                        return Err(invalid("ambiguous embedded import records and blob"));
-                    }
-                    let rec_name = opt.as_deref().ok_or_else(|| invalid("missing `records_blob` reference"))?;
-                    *records = Some(solidcraft_kernel::SharedRecords::from(records_parts.get_named(reader, rec_name)?));
-                }
+                let step_name = fref.and_then(|r| r.step_blob.as_deref());
+                let records_name = match fref.map(|r| &r.records_blob) {
+                    Some(BlobField::Present(opt)) => Some(opt.as_deref()),
+                    Some(BlobField::Absent) | None => None,
+                };
+                resolve_import_blobs(reader, &mut records_parts, step, records, step_name, records_name, mode)?;
             }
             FeatureKind::MeshImport { meshes, .. } => {
                 for (mi, mesh) in meshes.iter_mut().enumerate() {
                     check_empty_mesh(mesh)?;
-                    let mesh_name =
-                        fref.and_then(|r| r.meshes.get(&mi)).map(String::as_str).ok_or_else(|| invalid("missing `mesh_blob` reference"))?;
-                    decode_mesh(reader.blob_named(mesh_name, "mesh")?, mesh)?;
+                    let mesh_name = fref.and_then(|r| r.meshes.get(&mi)).map(String::as_str);
+                    resolve_mesh_blob(reader, mesh, mesh_name, mode)?;
                 }
             }
             _ => {}
@@ -2479,6 +2640,7 @@ fn read_newer_document<R: Read + Seek>(
     unknown_parts: bool,
     record_bodies: usize,
     check_empty_mesh: &impl Fn(&MeshData) -> Result<()>,
+    mode: BlobReadMode,
 ) -> Result<Document> {
     let mut metadata: Value =
         solidcraft_doc::json_budget::from_slice_bounded(bytes, solidcraft_doc::json_budget::MAX_VALUE_MEMORY_BYTES).map_err(invalid)?;
@@ -2527,7 +2689,7 @@ fn read_newer_document<R: Read + Seek>(
     let mut clouds: Vec<(usize, &Value)> = records.filter(|(at, _)| !left_out.contains(at)).collect();
     let mut records_parts = RecordsParts::new(doc.newer_file.is_some(), record_bodies);
     if doc.newer_file.is_some() {
-        hydrate_newer(&mut doc, &metadata, &mut clouds, container, reader, &mut records_parts)?;
+        hydrate_newer(&mut doc, &metadata, &mut clouds, container, reader, &mut records_parts, mode)?;
     }
     hydrate_plugin_data(&mut doc, reader);
     hydrate_markup_images(&mut doc, reader);
@@ -2535,22 +2697,16 @@ fn read_newer_document<R: Read + Seek>(
         let value = metadata.get("features").and_then(|v| v.get(index)).ok_or_else(|| invalid("missing feature metadata"))?;
         match &mut feature.kind {
             FeatureKind::Import { step, records, .. } => {
-                if !step.is_empty() {
-                    return Err(invalid("ambiguous embedded STEP and blob"));
-                }
-                *step = std::str::from_utf8(reader.blob(value, "step_blob", "step")?).map_err(invalid)?.into();
-                if value.get("records_blob").is_some() {
-                    if records.is_some() {
-                        return Err(invalid("ambiguous embedded import records and blob"));
-                    }
-                    *records = Some(solidcraft_kernel::SharedRecords::from(records_parts.get(reader, value)?));
-                }
+                let step_name = value.get("step_blob").and_then(Value::as_str);
+                let records_name = value.get("records_blob").map(Value::as_str);
+                resolve_import_blobs(reader, &mut records_parts, step, records, step_name, records_name, mode)?;
             }
             FeatureKind::MeshImport { meshes, .. } => {
                 for (index, mesh) in meshes.iter_mut().enumerate() {
                     check_empty_mesh(mesh)?;
-                    let value = value.get("meshes").and_then(|v| v.get(index)).ok_or_else(|| invalid("missing mesh metadata"))?;
-                    decode_mesh(reader.blob(value, "mesh_blob", "mesh")?, mesh)?;
+                    let mesh_entry = value.get("meshes").and_then(|v| v.get(index)).ok_or_else(|| invalid("missing mesh metadata"))?;
+                    let mesh_name = mesh_entry.get("mesh_blob").and_then(Value::as_str);
+                    resolve_mesh_blob(reader, mesh, mesh_name, mode)?;
                 }
             }
             _ => {}
@@ -3948,7 +4104,7 @@ mod tests {
         let tree: Value = serde_json::from_slice(manifest).unwrap();
         assert_eq!(serde_json::to_vec(&tree).unwrap(), *manifest);
         assert_eq!(tree["model"], model.records);
-        assert_eq!(tree.as_object().unwrap().len(), 12, "{:?}", tree.as_object().unwrap().keys().collect::<Vec<_>>());
+        assert_eq!(tree.as_object().unwrap().len(), 13, "{:?}", tree.as_object().unwrap().keys().collect::<Vec<_>>());
     }
 
     /// An import kept as B-rep records (a FreeCAD or Rhino file read through cadmpeg) is saved in
@@ -4093,15 +4249,18 @@ mod tests {
         // cache miss or another mesh, never a crash.
         let range = |i: usize| manifest["slices"][1][i].as_u64().unwrap() as usize;
         let (start, length) = (range(0), range(1));
-        let payload = entries["cache/bodies.bin"].clone();
+        let unpacked = manifest["unpacked"].as_u64().unwrap() as usize;
+        let payload = repeats::unpack(&entries["cache/bodies.bin"], unpacked).unwrap();
         assert_eq!(payload.len(), start + length, "the mesh slice is the last");
         let with = |payload: &[u8], length: usize| {
             let mut entries = entries.clone();
             let mut manifest = manifest.clone();
-            manifest["payload"] = json!(digest(payload));
+            let packed = repeats::pack(payload);
+            manifest["payload"] = json!(digest(&packed));
+            manifest["unpacked"] = json!(payload.len());
             manifest["slices"][1][1] = json!(length);
             entries.insert("cache/model.json".into(), serde_json::to_vec(&manifest).unwrap());
-            entries.insert("cache/bodies.bin".into(), payload.to_vec());
+            entries.insert("cache/bodies.bin".into(), packed);
             package(&entries)
         };
         assert!(read_design_geometry(&with(&payload, length)).is_some(), "signed again as it was, it reads");
@@ -4673,6 +4832,13 @@ mod tests {
         }
     }
 
+    /// How long the bodies of a cache are unpacked, or its payload where that is longer: what the
+    /// budgets count, as opening the design takes that much.
+    fn bodies_len(manifest: &[u8], payload: &[u8]) -> usize {
+        let unpacked = serde_json::from_slice::<Value>(manifest).unwrap()["unpacked"].as_u64().unwrap() as usize;
+        unpacked.max(payload.len())
+    }
+
     /// A model cache too big for the file keeps fewer states rather than none (#3220): the final
     /// state and as many of the slowest others as fit, then the final state only, and nothing
     /// only when not even that fits.
@@ -4682,7 +4848,7 @@ mod tests {
         let document = b"{}";
         let states = |space| {
             let (manifest, payload) = native_cache::encode_model(&model, document, space).ok()?;
-            assert!(manifest.len() + payload.len() <= space);
+            assert!(manifest.len() + bodies_len(&manifest, &payload) <= space);
             Some(kept_states(&serde_json::from_slice::<Value>(&manifest).unwrap()["model"]))
         };
         // The cache of the states room for so many bodies picks, at its own size.
@@ -4690,7 +4856,7 @@ mod tests {
         let cache = |bodies: usize| {
             let (thin, _, _) = model.thinned(&pieces, bodies * BODY + BODY / 2).unwrap();
             let (manifest, payload) = native_cache::encode_model(&thin, document, usize::MAX).unwrap();
-            (manifest.len(), payload.len())
+            (manifest.len(), bodies_len(&manifest, &payload))
         };
         let encoded = |i: usize| solidcraft_kernel::encode_native_body(&model.bodies[i]).unwrap().len();
         // What a state's own bodies add: more than the records of the caches below, so the sizes
@@ -4716,7 +4882,8 @@ mod tests {
         // What the bodies take of the states room for so many picks.
         let bodies = |count: usize| {
             let (thin, _, _) = model.thinned(&pieces, count * BODY + BODY / 2).unwrap();
-            native_cache::encode_model(&thin, document, usize::MAX).unwrap().1.len()
+            let (manifest, payload) = native_cache::encode_model(&thin, document, usize::MAX).unwrap();
+            bodies_len(&manifest, &payload)
         };
         let (all, three, two) = (bodies(40), bodies(32), bodies(24));
         // The last: a file with about as much room as the limit, as one without other large parts has.
@@ -4734,7 +4901,8 @@ mod tests {
             let tries = native_cache::tries::take();
             crate::limits::test_cap::set(None);
             let (manifest, payload) = cache.unwrap();
-            assert!(payload.len() <= limit && manifest.len() + payload.len() <= file_space, "{} bytes, limit {limit}", payload.len());
+            let bodies = bodies_len(&manifest, &payload);
+            assert!(bodies <= limit && manifest.len() + payload.len() <= file_space, "{bodies} bytes, limit {limit}");
             assert_eq!(kept_states(&serde_json::from_slice::<Value>(&manifest).unwrap()["model"]), states, "limit {limit} of {all}");
             assert_eq!(tries, (1, 0), "made once, nothing packed to measure it: limit {limit} of {all}");
         }
@@ -4753,7 +4921,7 @@ mod tests {
         let pieces: Vec<Vec<(usize, usize)>> = (0..40).map(|i| vec![(i, BODY)]).collect();
         let (two, _, _) = timeline_model().thinned(&pieces, 24 * BODY + BODY / 2).unwrap();
         let (manifest, payload) = native_cache::encode_model(&two, document, usize::MAX).unwrap();
-        let space = manifest.len() + payload.len();
+        let space = manifest.len() + bodies_len(&manifest, &payload);
         let mut model = timeline_model();
         for save in 0..4 {
             let (manifest, _) = native_cache::encode_model(&model, document, space).unwrap();
@@ -4805,7 +4973,10 @@ mod tests {
         let document = b"{}";
         let size = |m: &solidcraft_doc::SavedModel| {
             let (manifest, payload) = native_cache::encode_model(m, document, usize::MAX).unwrap();
-            (manifest.len() + payload.len(), serde_json::from_slice::<Value>(&manifest).unwrap()["slices"].as_array().unwrap().len())
+            (
+                manifest.len() + bodies_len(&manifest, &payload),
+                serde_json::from_slice::<Value>(&manifest).unwrap()["slices"].as_array().unwrap().len(),
+            )
         };
         let pieces: Vec<Vec<(usize, usize)>> = (0..40).map(|i| vec![(i, BODY)]).collect();
         let (last, _, _) = model.thinned(&pieces, 16 * BODY + BODY / 2).unwrap();
@@ -4828,7 +4999,7 @@ mod tests {
         let model = timeline_model();
         let doc_bytes = b"{}";
         let (full_manifest, full_payload) = native_cache::encode_model(&model, doc_bytes, usize::MAX).unwrap();
-        let raw = full_manifest.len() + full_payload.len();
+        let raw = full_manifest.len() + bodies_len(&full_manifest, &full_payload);
         let [manifest_entry, payload_entry] = native_cache::ENTRIES;
         let compressed =
             native_cache::deflated_len(&full_manifest, manifest_entry).unwrap() + native_cache::deflated_len(&full_payload, payload_entry).unwrap();
@@ -4837,7 +5008,7 @@ mod tests {
         let file_space = compressed + (raw - compressed) / 2;
         assert!(compressed < file_space && file_space < raw);
         let (kept_manifest, kept_payload) = native_cache::encode_model_with_budget(&model, doc_bytes, file_space, raw).unwrap();
-        assert_eq!(kept_manifest.len() + kept_payload.len(), raw, "all states fit once compressed");
+        assert_eq!(kept_manifest.len() + bodies_len(&kept_manifest, &kept_payload), raw, "all states fit once compressed");
         assert_eq!(kept_states(&serde_json::from_slice::<Value>(&kept_manifest).unwrap()["model"]), vec![true; 4]);
 
         // When even the compressed final state exceeds `file_space`, it is dropped with a clear refusal.
@@ -4850,7 +5021,7 @@ mod tests {
         let pieces: Vec<Vec<(usize, usize)>> = (0..40).map(|i| vec![(i, BODY)]).collect();
         let (last_only, _, _) = model.thinned(&pieces, 16 * BODY + BODY / 2).unwrap();
         let (one_manifest, one_payload) = native_cache::encode_model(&last_only, doc_bytes, usize::MAX).unwrap();
-        let one_raw = one_manifest.len() + one_payload.len();
+        let one_raw = one_manifest.len() + bodies_len(&one_manifest, &one_payload);
         take_last_cache_refusal();
         assert!(native_cache::encode_model_with_budget(&model, doc_bytes, raw, one_raw - 1).is_err());
         let refusal = take_last_cache_refusal().expect("unpacked-size refusal recorded");
@@ -5411,11 +5582,86 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// The bodies of a cache are packed since format /12 ([`repeats`]), /13 with an inclined wall: a
+    /// file of /10 or /11, whose bodies are not, still opens from its cache. A number that says
+    /// otherwise than the file, and a packed one whose length is wrong or past the limit, is a miss.
+    #[test]
+    fn a_model_cache_reads_with_its_bodies_packed_or_not() {
+        let doc = document();
+        let bytes = write_design_container_with_cache(&doc, DesignCompression::Fast, None, Some(&native_geometry())).unwrap();
+        let original = parts(&bytes);
+        let manifest: Value = serde_json::from_slice(&original["cache/model.json"]).unwrap();
+        assert_eq!(manifest["format"], "solidcraft-model-cache/12");
+        let faces = |bytes: &[u8]| read_design_geometry(bytes).map(|state| state.bodies[0].body.face_count());
+        let expected = faces(&bytes);
+        assert!(expected.is_some());
+        let length = manifest["unpacked"].as_u64().unwrap() as usize;
+        let bodies = repeats::unpack(&original["cache/bodies.bin"], length).unwrap();
+        for (inclined, packed_name, plain_name) in [(false, 12, 10), (true, 13, 11)] {
+            let mut packed = manifest.clone();
+            if inclined {
+                packed["model"]["rib_growth_records"] = json!(1);
+            }
+            let mut plain = packed.clone();
+            plain["payload"] = json!(digest(&bodies));
+            plain.as_object_mut().unwrap().remove("unpacked");
+            for (manifest, payload, name) in [(packed, &original["cache/bodies.bin"], packed_name), (plain, &bodies, plain_name)] {
+                for number in 10..=13 {
+                    let mut manifest = manifest.clone();
+                    manifest["format"] = json!(format!("solidcraft-model-cache/{number}"));
+                    let mut entries = original.clone();
+                    entries.insert("cache/model.json".into(), serde_json::to_vec(&manifest).unwrap());
+                    entries.insert("cache/bodies.bin".into(), payload.clone());
+                    assert_eq!(faces(&package(&entries)), expected.filter(|_| number == name), "/{number} for /{name}");
+                }
+            }
+        }
+        for wrong in [json!(length - 1), json!(length + 1), json!(max_design() + 1), json!(u64::MAX), json!(-1), json!("long")] {
+            let mut damaged = manifest.clone();
+            damaged["unpacked"] = wrong.clone();
+            let mut entries = original.clone();
+            entries.insert("cache/model.json".into(), serde_json::to_vec(&damaged).unwrap());
+            let bytes = package(&entries);
+            assert!(read_design_geometry(&bytes).is_none(), "{wrong}");
+            assert_eq!(crate::read_design(&bytes).unwrap().to_json(), doc.to_json());
+        }
+    }
+
+    /// The bodies of a cache count against the expanded budget of the whole file as large as they
+    /// are unpacked, as the writer counts them: the ZIP directory only knows them packed.
+    #[test]
+    fn a_model_cache_counts_unpacked_against_the_whole_files_budget() {
+        let doc = document();
+        let bytes = write_design_container_with_cache(&doc, DesignCompression::Fast, None, Some(&native_geometry())).unwrap();
+        let mut entries = parts(&bytes);
+        let mut manifest: Value = serde_json::from_slice(&entries["cache/model.json"]).unwrap();
+        let bodies = vec![7; 100_000];
+        let packed = repeats::pack(&bodies);
+        let more = (bodies.len() - packed.len()) as u64;
+        assert!(more > 0);
+        manifest["unpacked"] = json!(bodies.len());
+        manifest["payload"] = json!(digest(&packed));
+        entries.insert("cache/model.json".into(), serde_json::to_vec(&manifest).unwrap());
+        entries.insert("cache/bodies.bin".into(), packed);
+        let bytes = package(&entries);
+        let mut reader = PackageReader::new(Cursor::new(&bytes)).unwrap();
+        assert_eq!(reader.expanded, entries.values().map(|part| part.len() as u64).sum::<u64>());
+        let (payload, unpacked) = (&manifest["payload"], &manifest["unpacked"]);
+        reader.expanded = max_expanded() as u64 - more;
+        assert_eq!(native_cache::read_bodies(&mut reader, payload, unpacked).unwrap(), bodies);
+        reader.expanded += 1;
+        assert!(native_cache::read_bodies(&mut reader, payload, unpacked).is_err());
+        let mut writer = PackageWriter::new();
+        let before = writer.expanded_space(1);
+        writer.model_bodies("cache/bodies.bin", &entries["cache/bodies.bin"]).unwrap();
+        assert_eq!(before - writer.expanded_space(1), bodies.len(), "a preview gets the room that is left");
+    }
+
     #[test]
     fn native_cache_marks_inclined_walls_even_for_stale_recovery() {
         let doc = document();
         let mut model = native_geometry();
-        for (inclined, expected) in [(false, "solidcraft-model-cache/10"), (true, "solidcraft-model-cache/11")] {
+        for (inclined, expected) in [(false, "solidcraft-model-cache/12"), (true, "solidcraft-model-cache/13")] {
             if inclined {
                 model.records["rib_growth_records"] = json!(1);
             }
@@ -5427,7 +5673,7 @@ mod tests {
             entries.insert("cache/model.json".into(), serde_json::to_vec(&manifest).unwrap());
             assert!(read_design_with_stale_model(&package(&entries)).is_some());
             if inclined {
-                manifest["format"] = json!("solidcraft-model-cache/10");
+                manifest["format"] = json!("solidcraft-model-cache/12");
                 entries.insert("cache/model.json".into(), serde_json::to_vec(&manifest).unwrap());
                 assert!(read_design_with_stale_model(&package(&entries)).is_none());
             }
@@ -6176,7 +6422,7 @@ mod tests {
         let metadata: Value = serde_json::from_slice(&written["document.json"]).unwrap();
         let last = metadata["features"][parts_count - 1]["records_blob"].as_str().unwrap().to_string();
         let open = |entries: &BTreeMap<String, Vec<u8>>, limit: usize| {
-            read_document_within(&mut PackageReader::new(Cursor::new(package(entries))).unwrap(), limit)
+            read_document_within(&mut PackageReader::new(Cursor::new(package(entries))).unwrap(), limit, BlobReadMode::Full)
         };
         for newer in [false, true] {
             let mut entries = written.clone();
@@ -8488,6 +8734,200 @@ mod tests {
         assert!(design_content_sha256(untagged).is_err());
     }
 
+    struct ReopensTestSigner(ed25519_dalek::SigningKey);
+
+    impl Signer for ReopensTestSigner {
+        fn public_key(&self) -> [u8; 32] {
+            self.0.verifying_key().to_bytes()
+        }
+        fn sign(&self, message: &[u8]) -> Result<[u8; 64]> {
+            use ed25519_dalek::Signer as _;
+            Ok(self.0.sign(message).to_bytes())
+        }
+    }
+
+    fn doc_with_step_records_and_mesh() -> Document {
+        let mut doc = Document::new("Reopens blobs");
+        doc.add_feature(
+            FeatureKind::Import {
+                file: "part.step".into(),
+                step: "ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\nENDSEC;\nEND-ISO-10303-21;\n".repeat(16).into(),
+                components: Vec::new(),
+                skip: Vec::new(),
+                records: None,
+                body_index: None,
+            },
+            None,
+        )
+        .unwrap();
+        let records = Arc::new(tiny_records(3, "FreeCAD"));
+        doc.add_feature(records_import(&records), Some("Records import")).unwrap();
+        doc.add_feature(FeatureKind::MeshImport { file: "part.obj".into(), meshes: vec![mesh()] }, None).unwrap();
+        doc
+    }
+
+    fn test_thumbnail_png() -> Vec<u8> {
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        for side in crate::THUMBNAIL_SIZE {
+            png.extend((side as u32).to_be_bytes());
+        }
+        png
+    }
+
+    #[test]
+    fn reopens_skips_blob_inflation_for_step_records_and_mesh_while_round_tripping() {
+        let doc = doc_with_step_records_and_mesh();
+        let preview = DesignPreview { meshes: vec![mesh()], ..Default::default() };
+        let png = test_thumbnail_png();
+
+        for compression in [DesignCompression::Fast, DesignCompression::Compact] {
+            reset_reopens_blobs_inflated();
+            let written = write_design_container_with_thumbnail(&doc, compression, Some(&preview), None, Some(&png)).unwrap();
+            assert_eq!(reopens_blobs_inflated(), 0, "write_design_container_with_thumbnail ({compression:?}) must not inflate blobs");
+
+            // Container bytes remain byte-for-byte identical to `write_container`.
+            let raw = write_container(&doc, compression, Some(&preview), None, Some(&png), max_design(), ContainerContents::Design, None).unwrap();
+            assert_eq!(written, raw);
+
+            reset_reopens_blobs_inflated();
+            let reused = write_design_container_reusing(&doc, compression, Some(&preview), None, Some(&png), &written).unwrap();
+            assert_eq!(reopens_blobs_inflated(), 0, "write_design_container_reusing ({compression:?}) must not inflate blobs in reopens");
+            assert_eq!(reused, written);
+
+            let signer = ReopensTestSigner(ed25519_dalek::SigningKey::from_bytes(&[19; 32]));
+            let save = ProvenanceSave {
+                source: Some(SignatureSource::Cose(&signer)),
+                chain: &ProvenanceChain::default(),
+                author: Some("Ada"),
+                tool: Some("test"),
+                note: None,
+                created: Some(1_700_000_000),
+            };
+            reset_reopens_blobs_inflated();
+            let signed = write_design_container_with_provenance(&doc, compression, Some(&preview), None, Some(&png), &save).unwrap();
+            assert_eq!(reopens_blobs_inflated(), 0, "write_design_container_with_provenance ({compression:?}) must not inflate blobs");
+
+            // Full read_design on saved bytes still inflates, verifies, and round-trips identically.
+            for saved in [&written, &reused, &signed] {
+                reset_reopens_blobs_inflated();
+                let restored = crate::read_design(saved).unwrap();
+                assert_eq!(reopens_blobs_inflated(), 4, "full read_design must inflate STEP, records, and mesh blobs");
+                assert_eq!(restored, doc);
+            }
+        }
+
+        // Newer-format containers also skip blob inflation during `reopens` while full `read_design` still inflates.
+        let mut newer_entries = parts(&write_design_container(&doc).unwrap());
+        mark_newer(&mut newer_entries);
+        let newer_bytes = package(&newer_entries);
+        reset_reopens_blobs_inflated();
+        let checked = reopens(newer_bytes.clone()).unwrap();
+        assert_eq!(reopens_blobs_inflated(), 0);
+        assert_eq!(checked, newer_bytes);
+        reset_reopens_blobs_inflated();
+        let reopened = crate::read_design(&checked).unwrap();
+        assert_eq!(reopens_blobs_inflated(), 4);
+        assert!(reopened.newer_file.is_some());
+    }
+
+    #[test]
+    fn reopens_still_rejects_malformed_document_and_missing_or_invalid_blobs() {
+        let mut bad_doc = doc_with_step_records_and_mesh();
+        let valid_bytes = write_design_container(&bad_doc).unwrap();
+        bad_doc.named_views.push(solidcraft_doc::NamedView {
+            name: "TooFar".into(),
+            target: cad_values::Vec3::new(1e12, 0.0, 0.0),
+            distance: 1.0,
+            ..Default::default()
+        });
+
+        let signer = ReopensTestSigner(ed25519_dalek::SigningKey::from_bytes(&[23; 32]));
+        let save = ProvenanceSave {
+            source: Some(SignatureSource::Cose(&signer)),
+            chain: &ProvenanceChain::default(),
+            author: Some("Ada"),
+            tool: Some("test"),
+            note: None,
+            created: Some(1_700_000_000),
+        };
+        assert!(write_design_container_with_thumbnail(&bad_doc, DesignCompression::Fast, None, None, None).is_err());
+        assert!(write_design_container_reusing(&bad_doc, DesignCompression::Fast, None, None, None, &valid_bytes).is_err());
+        assert!(write_design_container_with_provenance(&bad_doc, DesignCompression::Fast, None, None, None, &save).is_err());
+
+        let original = parts(&valid_bytes);
+
+        // Malformed document.json is still rejected.
+        let mut bad_json = original.clone();
+        bad_json.insert("document.json".into(), b"{not valid json".to_vec());
+        assert!(reopens(package(&bad_json)).is_err());
+
+        // Malformed container.json is still rejected.
+        let mut bad_container = original.clone();
+        bad_container.insert("container.json".into(), br#"{"format":"bad"}"#.to_vec());
+        assert!(reopens(package(&bad_container)).is_err());
+
+        // Removing any required STEP, records, or mesh blob entry is rejected.
+        for ext in [".step", ".records", ".mesh"] {
+            let mut missing = original.clone();
+            let key = missing.keys().find(|name| name.ends_with(ext)).unwrap().clone();
+            missing.remove(&key);
+            assert!(reopens(package(&missing)).is_err(), "missing {ext} blob must be rejected");
+        }
+
+        // Missing or invalid blob reference in document.json is rejected.
+        let metadata: Value = serde_json::from_slice(&original["document.json"]).unwrap();
+        for (idx, field, bad_val) in [
+            (0usize, "step_blob", Value::Null),
+            (0usize, "step_blob", json!("blobs/not-a-sha.step")),
+            (1usize, "records_blob", Value::Null),
+            (1usize, "records_blob", json!("blobs/not-a-sha.records")),
+        ] {
+            let mut changed = metadata.clone();
+            if bad_val.is_null() && field == "step_blob" {
+                changed["features"][idx].as_object_mut().unwrap().remove(field);
+            } else {
+                changed["features"][idx][field] = bad_val;
+            }
+            let mut entries = original.clone();
+            entries.insert("document.json".into(), serde_json::to_vec(&changed).unwrap());
+            assert!(reopens(package(&entries)).is_err(), "invalid {field} reference must be rejected");
+        }
+        let mut changed_mesh = metadata;
+        changed_mesh["features"][2]["meshes"][0].as_object_mut().unwrap().remove("mesh_blob");
+        let mut missing_mesh_ref = original;
+        missing_mesh_ref.insert("document.json".into(), serde_json::to_vec(&changed_mesh).unwrap());
+        assert!(reopens(package(&missing_mesh_ref)).is_err(), "missing mesh_blob reference must be rejected");
+
+        // Corrupting only the compressed payload of step_blob leaves headers intact: `reopens`
+        // skips inflating it, while external `read_design` still inflates and rejects it.
+        let mut corrupted = valid_bytes.clone();
+        let (start, length) = {
+            let mut zip = zip::ZipArchive::new(Cursor::new(corrupted.as_slice())).unwrap();
+            let step_name = (0..zip.len())
+                .find_map(|i| zip.name_for_index(i).and_then(|n| n.ok()).filter(|n| n.ends_with(".step")).map(std::borrow::Cow::into_owned))
+                .unwrap();
+            let part = zip.by_name(&step_name).unwrap();
+            (part.data_start().unwrap() as usize, part.compressed_size() as usize)
+        };
+        for byte in &mut corrupted[start..start + length] {
+            *byte ^= 0x5a;
+        }
+        reset_reopens_blobs_inflated();
+        assert!(reopens(corrupted.clone()).is_ok());
+        assert_eq!(reopens_blobs_inflated(), 0);
+        assert!(crate::read_design(&corrupted).is_err());
+    }
+
+    #[test]
+    fn write_design_rejects_import_records_above_body_limit() {
+        let max = solidcraft_kernel::IMPORT_MAX_BODIES;
+        let records = Arc::new(tiny_records(max + 1, "oversized"));
+        let mut doc = Document::new("Records");
+        doc.add_feature(records_import(&records), Some("Too many")).unwrap();
+        let err = write_design_container(&doc).unwrap_err().to_string();
+        assert!(err.contains(&format!("more than {max} bodies")), "{err}");
+    }
+
     /// An autosave copies an import's STEP from the copy it replaces instead of deflating it again,
     /// and writes the same bytes (#29329). Another import, or a copy that cannot be read, is not
     /// copied from: the copy is written as with nothing to copy from.
@@ -8540,6 +8980,136 @@ mod tests {
         assert_eq!(stored(&copied), stored(&planted), "the part was copied, not deflated again");
         let (back, back_draft) = read_recovery_container(&copied).unwrap();
         assert_eq!((back.to_json(), back_draft.as_deref()), (doc.to_json(), draft));
+    }
+
+    #[test]
+    fn write_design_container_reusing_recovers_from_damaged_step_and_records_parts() {
+        fn le_u16(b: &[u8], at: usize) -> u16 {
+            u16::from_le_bytes([b[at], b[at + 1]])
+        }
+        fn le_u32(b: &[u8], at: usize) -> u32 {
+            u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
+        }
+        fn put_u32(b: &mut [u8], at: usize, v: u32) {
+            b[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        #[derive(Clone, Copy)]
+        enum Damage {
+            BytesChanged,
+            PartCutShort,
+            UncompressedSize(i64),
+            CompressedSize(i64),
+        }
+        fn damage_zip_part(bytes: &[u8], suffix: &str, damage: Damage) -> Vec<u8> {
+            let mut out = bytes.to_vec();
+            let eocd = out.windows(4).rposition(|w| w == b"PK\x05\x06").expect("EOCD");
+            let cd_size = le_u32(&out, eocd + 12) as usize;
+            let cd_offset = le_u32(&out, eocd + 16) as usize;
+            let mut cur = cd_offset;
+            let mut entries = Vec::new();
+            while cur < cd_offset + cd_size {
+                assert_eq!(&out[cur..cur + 4], b"PK\x01\x02");
+                let comp = le_u32(&out, cur + 20) as usize;
+                let uncomp = le_u32(&out, cur + 24) as usize;
+                let nlen = le_u16(&out, cur + 28) as usize;
+                let elen = le_u16(&out, cur + 30) as usize;
+                let clen = le_u16(&out, cur + 32) as usize;
+                let lfh = le_u32(&out, cur + 42) as usize;
+                let name = std::str::from_utf8(&out[cur + 46..cur + 46 + nlen]).unwrap().to_owned();
+                entries.push((cur, comp, uncomp, lfh, name));
+                cur += 46 + nlen + elen + clen;
+            }
+            let &(cd_pos, comp, uncomp, lfh, _) = entries.iter().find(|e| e.4.ends_with(suffix)).expect("target part");
+            assert_eq!(&out[lfh..lfh + 4], b"PK\x03\x04");
+            let lfh_nlen = le_u16(&out, lfh + 26) as usize;
+            let lfh_elen = le_u16(&out, lfh + 28) as usize;
+            let data_start = lfh + 30 + lfh_nlen + lfh_elen;
+            assert!(comp >= 8, "compressed part must be non-trivial ({comp})");
+
+            match damage {
+                Damage::BytesChanged => {
+                    out[data_start + comp / 2] ^= 0x5A;
+                }
+                Damage::PartCutShort => {
+                    let kept = (comp / 2).max(1);
+                    let cut = comp - kept;
+                    put_u32(&mut out, lfh + 18, kept as u32);
+                    put_u32(&mut out, cd_pos + 20, kept as u32);
+                    for &(pos, _, _, other_lfh, _) in &entries {
+                        if other_lfh > lfh {
+                            put_u32(&mut out, pos + 42, (other_lfh - cut) as u32);
+                        }
+                    }
+                    put_u32(&mut out, eocd + 16, (cd_offset - cut) as u32);
+                    out.drain(data_start + kept..data_start + comp);
+                }
+                Damage::UncompressedSize(delta) => {
+                    let edited = u32::try_from((uncomp as i64 + delta).max(1)).unwrap();
+                    put_u32(&mut out, cd_pos + 24, edited);
+                }
+                Damage::CompressedSize(delta) => {
+                    let edited = u32::try_from((comp as i64 + delta).max(1)).unwrap();
+                    put_u32(&mut out, cd_pos + 20, edited);
+                }
+            }
+            out
+        }
+
+        let mut doc = Document::new("Damaged reuse");
+        let step: String = (0..64).map(|i| format!("#{i}=CARTESIAN_POINT('',({i}.0,1.5,0.0));\n")).collect();
+        doc.add_feature(
+            FeatureKind::Import {
+                file: "part.step".into(),
+                step: step.into(),
+                components: Vec::new(),
+                skip: Vec::new(),
+                records: None,
+                body_index: None,
+            },
+            None,
+        )
+        .unwrap();
+        let records = Arc::new(tiny_records(8, "FreeCAD"));
+        doc.add_feature(records_import(&records), Some("Records import")).unwrap();
+
+        let saved = write_design_container(&doc).unwrap();
+        let fresh = write_design_container_reusing(&doc, DesignCompression::Fast, None, None, None, &[]).unwrap();
+        assert_eq!(fresh, saved);
+
+        let damages = [
+            ("bytes changed", Damage::BytesChanged, true),
+            ("cut short", Damage::PartCutShort, true),
+            ("uncompressed size too small", Damage::UncompressedSize(-1), true),
+            ("uncompressed size too large", Damage::UncompressedSize(1), true),
+            ("compressed size too small", Damage::CompressedSize(-4), false),
+            ("compressed size too large", Damage::CompressedSize(4), false),
+        ];
+
+        for suffix in [".step", ".records"] {
+            for (label, damage, exact_match) in damages {
+                let corrupted = damage_zip_part(&saved, suffix, damage);
+                let resaved = write_design_container_reusing(&doc, DesignCompression::Fast, None, None, None, &corrupted)
+                    .unwrap_or_else(|e| panic!("{suffix} / {label}: save failed: {e}"));
+                assert_eq!(crate::read_design(&resaved).unwrap(), doc, "{suffix} / {label}: reopened design differs");
+                if exact_match {
+                    assert_eq!(resaved, fresh, "{suffix} / {label}: expected byte-for-byte match with fresh save");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn non_finite_import_record_placement_is_refused_on_save() {
+        let mut records = tiny_records(1, "FreeCAD");
+        records.bodies[0].placement = Some([[f64::NAN, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]);
+        let records = Arc::new(records);
+        let mut doc = Document::new("NaN placement");
+        doc.add_feature(records_import(&records), Some("NaN import")).unwrap();
+
+        let valid_reuse = write_design_container(&doc_with_step_records_and_mesh()).unwrap();
+        let err = write_design_container_reusing(&doc, DesignCompression::Fast, None, None, None, &valid_reuse).unwrap_err().to_string();
+        assert!(err.contains("import records") || err.contains("would not open again"), "{err}");
+        assert!(write_design_container(&doc).is_err());
     }
 
     /// The model an open keeps for a design is named by what its file holds
