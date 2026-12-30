@@ -548,7 +548,7 @@ assembly's joints, so the parts move in the simulator as they do in SolidCraft. 
 written as STL files next to the `.urdf`. See [`docs/urdf.md`](https://github.com/tangency-labs/solidcraft/blob/main/docs/urdf.md).
 
 Saves are atomic: a crash at any moment leaves either the old file or the new one, and the
-replaced version is kept as `<file>.bak`. If the file on disk is empty or cut short, for example after
+replaced version is kept as `<file>.bak`. If the file on disk is empty, or is a `.sc` cut short, for example after
 a power cut, a save over it leaves a good `<file>.bak` as it is. A save keeps the file's permissions, and a design
 opened through a symbolic link (a synced folder linked into a project) is saved into the file the
 link points to, so the link stays. Unsaved changes in every open tab are autosaved to separate

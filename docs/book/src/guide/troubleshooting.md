@@ -71,7 +71,7 @@ so the kept result is tested again.
 - **Open the previous save.** Every save keeps the version it replaced next to it as
   `<file>.bak` (see [Files](files.md)). Copy it to a new name ending in `.sc`, for
   example `bracket-previous.sc`, and open that. Work saved after the previous save is
-  not in it.
+  not in it. A save over an empty or cut-short `.sc` leaves a good `<file>.bak` as it is.
 - **Check the crash reports.** If SolidCraft crashed while the design was open, the newest report
   in the `crashes` folder (see the table below) usually holds a `design.sc` with the
   design as it was. `solidcraft-cli crashes` lists the reports.
