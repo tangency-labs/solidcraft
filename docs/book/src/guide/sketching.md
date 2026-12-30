@@ -2,7 +2,9 @@
 
 A sketch lies on a plane: an origin plane, a construction plane or a planar face. Start one with
 **Create Sketch** (`sketch.create`) and click a plane, or pick a face first. Right-clicking a
-plane, in the view or on its browser row, offers **Create Sketch** on that plane too.
+plane, in the view or on its browser row, offers **Create Sketch** on that plane too. In a design
+that holds nothing yet, double-click an origin plane, in the view or on its browser row, to start
+the first sketch on it.
 While Create Sketch waits for its plane, the origin planes are shown, and the plane under the
 pointer (in the view, or its row in the browser) lights up and takes the grid, so you see which
 plane the sketch will lie on before you click.
