@@ -358,34 +358,54 @@ fn anchor(row: &Value, proj: &crate::viewport::Proj) -> Option<Pos2> {
     proj.to_screen(at).filter(|p| p.is_finite() && proj.rect.contains(*p))
 }
 
+#[derive(Clone, Copy, Default)]
+enum CalloutDrag {
+    #[default]
+    Pressed,
+    Moving(egui::Vec2),
+    Cancelled,
+}
+
+/// Keep the pointer captured until release. A repeated Escape belongs to the
+/// same drag, and release in the very frame of Escape must not save a move.
+pub(crate) fn cancel_drag(ctx: &egui::Context) -> bool {
+    let Some(id) = ctx.dragged_id().or_else(|| ctx.drag_stopped_id()) else { return false };
+    ctx.data_mut(|d| {
+        if d.get_temp::<CalloutDrag>(id).is_none() {
+            return false;
+        }
+        d.insert_temp(id, CalloutDrag::Cancelled);
+        true
+    })
+}
+
 /// Drag in view coordinates. Preview only until release, so a drag is one undo.
 /// The grab belongs to this document, revision, tile and measurement.
-fn place(ui: &egui::Ui, id: egui::Id, bounds: Rect, rect: &mut Rect) -> Option<[f32; 2]> {
+fn place(ui: &egui::Ui, id: egui::Id, travel: Rect, rect: &mut Rect) -> Option<[f32; 2]> {
     let r = crate::motion::handle(ui, *rect, id, egui::Sense::click_and_drag());
-    let grab = id.with("grab");
     if r.dragged() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
     } else if r.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
     }
-    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-        ui.data_mut(|d| d.remove::<egui::Vec2>(grab));
-        return None;
+    // Global shortcuts run before this panel, even on the first frame of a drag.
+    if r.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_pressed()) {
+        ui.data_mut(|d| d.insert_temp(id, CalloutDrag::Pressed));
     }
-    let offset = if r.drag_stopped() {
-        ui.data_mut(|d| {
-            let offset = d.get_temp::<egui::Vec2>(grab);
-            d.remove::<egui::Vec2>(grab);
-            offset
-        })
+    let drag = if r.drag_stopped() || r.clicked() {
+        ui.data_mut(|d| d.remove_temp::<CalloutDrag>(id))
+    } else if !r.dragged() || ui.data(|d| matches!(d.get_temp::<CalloutDrag>(id), Some(CalloutDrag::Cancelled))) {
+        return None;
     } else {
-        crate::motion::grab(ui, grab, &r, |p| Some(rect.min - p))
-    }?;
+        crate::motion::grab(ui, id, &r, |p| Some(CalloutDrag::Moving(rect.min - p)))
+    };
+    let CalloutDrag::Moving(offset) = drag? else { return None };
     let at = r.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.interact_pos())).filter(|p| p.is_finite())? + offset;
-    let travel = (bounds.size() - rect.size()).max(egui::Vec2::ZERO);
-    let xy = (at - bounds.min).clamp(egui::Vec2::ZERO, travel);
-    *rect = Rect::from_min_size(bounds.min + xy, rect.size());
-    (r.drag_stopped() && ui.input(|i| i.pointer.primary_released())).then(|| [xy.x / travel.x.max(1.0), xy.y / travel.y.max(1.0)])
+    *rect = Rect::from_min_size(travel.clamp(at), rect.size());
+    (r.drag_stopped() && ui.input(|i| i.pointer.primary_released())).then(|| {
+        let unit = Rect::from_min_size(Pos2::ZERO, egui::Vec2::splat(1.0));
+        egui::emath::RectTransform::from_to(travel, unit).transform_pos_clamped(rect.min).into()
+    })
 }
 
 /// Unplaced callouts fill columns beside the part. Placed ones stay in the
@@ -401,7 +421,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, p
     }
     let t = solidcraft_theme::Tokens::get();
     let model = measured_design(&app.session);
-    let mut corner = bounds.min + vec2(bounds.width() * 0.82, bounds.height() * 0.12);
+    let mut corner = bounds.lerp_inside([0.82, 0.12]);
     let mut width = 0.0_f32;
     let mut moved = None;
     let measured = current(app);
@@ -416,25 +436,21 @@ pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, p
         let wrap = crate::viewport::NOTE_WRAP_WIDTH.min((bounds.width() - 12.0).max(1.0));
         let galley = painter.layout(text, egui::FontId::proportional(t.font_small), t.text, wrap);
         let size = galley.size() + vec2(12.0, 8.0);
-        let travel = (bounds.size() - size).max(egui::Vec2::ZERO);
+        let travel = Rect::from_min_max(bounds.min, (bounds.max - size).max(bounds.min));
         // Reserve the original slot even after a drag so its neighbour
         // does not jump under the pointer when the button is released.
-        if corner.y + size.y > bounds.bottom() {
-            corner.x -= width + 6.0;
-            corner.y = bounds.top();
+        let mut slot = egui::Align2::RIGHT_TOP.anchor_size(corner, size);
+        if slot.bottom() > bounds.bottom() {
+            corner = egui::pos2(corner.x - width - 6.0, bounds.top());
+            slot = egui::Align2::RIGHT_TOP.anchor_size(corner, size);
             width = 0.0;
         }
-        width = width.max(size.x);
-        let slot = corner - vec2(size.x, 0.0);
-        corner.y += size.y + 4.0;
-        let min = if let Some([x, y]) = kept.callout_position {
-            bounds.min + vec2(x.clamp(0.0, 1.0) * travel.x, y.clamp(0.0, 1.0) * travel.y)
-        } else {
-            slot.clamp(bounds.min, bounds.min + travel)
-        };
-        let mut rect = Rect::from_min_size(min, size);
+        width = width.max(slot.width());
+        corner = slot.right_bottom() + vec2(0.0, 4.0);
+        let min = kept.callout_position.map_or(slot.min, |at| travel.lerp_inside(at));
+        let mut rect = Rect::from_min_size(travel.clamp(min), size);
         let id = egui::Id::unique(("kept_callout", &model, app.viewport.tile, kept.id));
-        if let Some(position) = place(ui, id, bounds, &mut rect) {
+        if let Some(position) = place(ui, id, travel, &mut rect) {
             moved = Some((kept.id, position));
         }
         crate::scenario::publish_target(&format!("measure:callout:{}", kept.id), rect);

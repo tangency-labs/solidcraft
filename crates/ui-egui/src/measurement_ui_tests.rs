@@ -1245,6 +1245,50 @@ fn kept_callout_placement_is_one_undo_and_saves_no_number() {
     assert_painted(&mut h, &["Pin gap · 0.100 mm"], &["Updating"]);
 }
 
+/// Escape belongs to the drag before it belongs to Measure, even when the
+/// button is released in the same frame. A later Escape still closes Measure.
+#[test]
+fn escape_cancels_only_the_kept_callout_drag_until_release() {
+    let mut h = plate_pin_and_stop();
+    keep_the_three(&mut h);
+    let id = h.app.session.doc.measurements[0].id;
+    h.app.run("measurement.callout", json!({"measurement":id, "visible":true, "position":[0.45,0.3]})).unwrap();
+    crate::kept_measurements::settle(&mut h);
+    let key = format!("measure:callout:{id}");
+    let rect = || crate::scenario::rect_of(&key).unwrap();
+    let original = rect();
+    let undo = h.app.session.undo.len();
+    let before = h.app.session.doc.measurements[0].clone();
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    let escape = |pressed| egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed, repeat: false, modifiers: Default::default() };
+    for release_with_escape in [false, true] {
+        let from = original.center();
+        let to = from + egui::vec2(-80.0, 60.0);
+        h.frame_with(vec![egui::Event::PointerMoved(from)]);
+        h.frame_with(vec![button(from, true)]);
+        h.frame_with(vec![egui::Event::PointerMoved(to)]);
+        assert_ne!(rect(), original, "the preview moved");
+        assert!(!h.ctx.egui_wants_keyboard_input());
+        if release_with_escape {
+            h.frame_with(vec![escape(true), button(to, false)]);
+        } else {
+            h.frame_with(vec![escape(true)]);
+            assert_eq!(rect(), original);
+            let farther = to + egui::vec2(-40.0, 30.0);
+            h.frame_with(vec![egui::Event::PointerMoved(farther)]);
+            assert_eq!(rect(), original, "moving while held must not restart the drag");
+            h.frame_with(vec![button(farther, false)]);
+        }
+        h.frame_with(vec![escape(false)]);
+        assert!(matches!(h.app.dialog.as_ref().map(|d| &d.kind), Some(Kind::Measure { .. })));
+        assert_eq!(rect(), original);
+        assert_eq!(h.app.session.doc.measurements[0], before);
+        assert_eq!(h.app.session.undo.len(), undo);
+    }
+    h.frame_with(vec![escape(true)]);
+    assert!(h.app.dialog.is_none());
+}
+
 /// The table and callouts cannot leak the last numbers while a replacement
 /// measurement is in flight, even when the list is no longer on the screen.
 #[test]
