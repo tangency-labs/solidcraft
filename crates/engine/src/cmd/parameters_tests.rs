@@ -3810,6 +3810,37 @@ fn a_parameter_change_that_leaves_a_mate_in_conflict_says_which_and_by_how_much(
     assert_eq!(many["mate_warnings"].as_array().map(Vec::len), Some(1), "{many}");
 }
 
+/// A mate that was saved failing or in conflict is no news of the first change after the design is
+/// opened, whose joints nothing has solved yet (#43993); one that this change breaks is.
+#[test]
+fn the_first_change_after_opening_names_only_the_mates_it_breaks() {
+    let mut s = Session::default();
+    plate_and_block(&mut s, "5 mm");
+    second_mate(&mut s, "10 mm - G");
+    run(&mut s, "parameters.add", json!({"name": "other", "expression": "1 mm"}));
+    let reopened = |s: &Session| Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let first_changes = [
+        ("parameters.change", json!({"name": "other", "expression": "2 mm"})),
+        ("parameters.change", json!({"changes": {"other": "2 mm"}})),
+        ("parameters.import", json!({"text": "name,expression\nother,2 mm\n"})),
+    ];
+    let broke = run(&mut reopened(&s), "parameters.change", json!({"name": "G", "expression": "8 mm"}));
+    assert_eq!(broke["mate_warnings"].as_array().map(Vec::len), Some(1), "{broke}");
+    let mut in_conflict = reopened(&s);
+    run(&mut in_conflict, "parameters.change", json!({"name": "G", "expression": "8 mm"}));
+    assert!(!in_conflict.joint_issues().conflicts.is_empty());
+    let mut failing = reopened(&s);
+    let plate = failing.doc.features[0].id;
+    run(&mut failing, "timeline.suppress", json!({"feature": plate, "suppressed": true}));
+    assert!(!failing.joint_issues().errors.is_empty());
+    for saved in [&in_conflict, &failing] {
+        for (command, params) in &first_changes {
+            let r = run(&mut reopened(saved), command, params.clone());
+            assert!(r.get("mate_warnings").is_none(), "{command} {params}: {r}");
+        }
+    }
+}
+
 #[test]
 fn a_parameter_change_that_keeps_every_mate_is_silent() {
     let mut s = Session::default();
@@ -4438,4 +4469,65 @@ fn a_diameter_saved_without_a_unit_can_be_sent_with_the_design_unit_only() {
             assert!(why.contains("write the digits without a space"), "{cmd} {other}: {why}");
         }
     }
+}
+
+/// #41635: a plate with a dimensioned bevel at each end of its top line. Making that line shorter
+/// turned both bevels over, so the top sank into the plate, with no message. By hand the volume is
+/// `thick * ((L + 2 c) r - c^2)`. The length is a user parameter, or the line's own dimension.
+#[test]
+fn a_shorter_line_keeps_the_bevels_at_its_ends() {
+    let (r, c, thick) = (40.0, 8.0, 6.0);
+    // `tied`: to the origin; else the profile is free to move as a whole.
+    for (own, tied) in [(false, true), (true, true), (false, false), (true, false)] {
+        for to in [70.0, 40.0, 20.0, 160.0] {
+            let mut s = Session::default();
+            for (name, value) in [("r", r), ("c", c), ("L", 80.0)] {
+                run(&mut s, "parameters.add", json!({"name": name, "expression": format!("{value} mm")}));
+            }
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "P"}));
+            let points = [[0, 0], [0, 32], [8, 40], [88, 40], [96, 32], [96, 0]].map(|[x, y]| if tied { [x, y] } else { [x + 5, y + 7] });
+            run(&mut s, "sketch.line", json!({"points": points, "closed": true, "infer": false}));
+            if tied {
+                run(&mut s, "sketch.constraint.coincident", json!({"a": "l1.start", "b": "origin"}));
+            }
+            for (line, mode) in [("l1", "vertical"), ("l3", "horizontal"), ("l5", "vertical"), ("l6", "horizontal")] {
+                run(&mut s, "sketch.constraint.horizontal_vertical", json!({"line": line, "mode": mode}));
+            }
+            for (line, value) in [("l1", "r-c"), ("l2", "c*sqrt(2)"), ("l4", "c*sqrt(2)"), ("l5", "r-c")] {
+                run(&mut s, "sketch.dimension", json!({"entities": [line], "value": value}));
+            }
+            let top = run(&mut s, "sketch.dimension", json!({"entities": ["l3"], "value": if own { "80 mm" } else { "L" }}));
+            let length = if own { top["param"].as_str().unwrap().to_string() } else { "L".to_string() };
+            run(&mut s, "sketch.dimension", json!({"entities": ["l6"], "value": format!("{length}+2*c")}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"sketch": "P", "distance": thick, "operation": "new", "body_name": "Q"}));
+            let by_hand = |l: f64| thick * ((l + 2.0 * c) * r - c * c);
+            assert!(rel(volume(&mut s), by_hand(80.0)) < 1e-9);
+            run(&mut s, "parameters.change", json!({"name": length, "expression": format!("{to} mm")}));
+            let got = volume(&mut s);
+            assert!(rel(got, by_hand(to)) < 1e-9, "own {own}, tied {tied}, 80 to {to}: {got}, not {}", by_hand(to));
+        }
+    }
+}
+
+/// #6070 with a corner that has to turn (#41635): the side of a stepped contour that nothing ties down
+/// goes from 20 to 8 mm, below the step beside it at 12. Its first point stays where it is.
+#[test]
+fn a_dimensions_first_point_stays_when_the_edit_turns_the_step_beside_it() {
+    let mut s = Session::default();
+    let id = run(&mut s, "sketch.create", json!({"plane": "XY", "name": "P"}))["sketch"].as_u64().unwrap();
+    let points = json!([[5, 5], [35, 5], [35, 25], [15, 25], [15, 17], [5, 17]]);
+    run(&mut s, "sketch.line", json!({"points": points, "closed": true, "infer": false}));
+    for (line, mode) in [("l1", "horizontal"), ("l2", "vertical"), ("l3", "horizontal"), ("l4", "vertical"), ("l5", "horizontal"), ("l6", "vertical")]
+    {
+        run(&mut s, "sketch.constraint.horizontal_vertical", json!({"line": line, "mode": mode}));
+    }
+    let side = run(&mut s, "sketch.dimension", json!({"entities": ["l2"], "value": 20}))["param"].clone();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "parameters.change", json!({"name": side, "expression": "8 mm"}));
+    let Some(solidcraft_doc::FeatureKind::Sketch { sketch, .. }) = s.doc.feature(id).map(|f| &f.kind) else { panic!("the sketch") };
+    let (a, b) = sketch.curves[sketch.curve_index("l2").unwrap()].kind.ends().unwrap();
+    let (a, b) = (sketch.points[a].pos, sketch.points[b].pos);
+    assert!((a.x - 35.0).abs() < 1e-6 && (a.y - 5.0).abs() < 1e-6, "{a:?}");
+    assert!((b.x - 35.0).abs() < 1e-6 && (b.y - 13.0).abs() < 1e-6, "{b:?}");
 }
