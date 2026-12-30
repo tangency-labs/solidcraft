@@ -1685,9 +1685,10 @@ struct IOut {
 fn vs_img(@location(0) p: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) a: f32, @location(3) s: u32) -> IOut {
     var o: IOut;
     // On a face it shows over it: the face is pushed back (`FACE_BIAS`). Moved with its body and
-    // placed like its scene, as the face is (`placed_by`).
+    // placed like its scene, as the face is (`placed_by`). The projected ground shadow is pushed
+    // back further than the faces (`GROUND_BIAS`).
     let w = placed_by(placement_motion(s, vec2<u32>(0u)), p);
-    o.pos = u.vp * vec4<f32>(w, 1.0);
+    o.pos = face_pushed(u.vp * vec4<f32>(w, 1.0));
     o.uv = uv;
     o.a = a;
     o.wp = w;
