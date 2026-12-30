@@ -118,6 +118,10 @@ CommandSpec::new("view.zoom_mode", "Zoom Mode", crate::checked!("view.zoom_mode"
     .icon("zoom").noundo().doc_only()
     .contract(&DISPLAY_TOGGLE_CONTRACT).output(output_schema_for::<DisplayToggleResult>)
     .params("on?: bool (omitted: toggle) → on?; moving the pointer up over the view zooms in and down zooms out, no button held, until turned off, another mode or Esc"),
+CommandSpec::new("view.look_around", "Look Around", crate::checked!("view.look_around", look_around))
+    .icon("camera").noundo().doc_only()
+    .contract(&DISPLAY_TOGGLE_CONTRACT).output(output_schema_for::<DisplayToggleResult>)
+    .params("on?: bool (omitted: toggle) → on?; a drag turns the model view from where the camera stands, W/S move it forward and back, A/D left and right, E/Q up and down (Shift: faster), until turned off, another navigation tool or Esc"),
 CommandSpec::new("view.spin", "Continuous Orbit", crate::checked!("view.spin", spin))
     .icon("spin").noundo().doc_only()
     .contract(&DISPLAY_TOGGLE_CONTRACT).output(output_schema_for::<DisplayToggleResult>)
@@ -507,6 +511,10 @@ fn orbit_mode(_s: &mut Session, p: &Value) -> Result<Value> {
 
 fn zoom_mode(_s: &mut Session, p: &Value) -> Result<Value> {
     view_toggle(p, "view.zoom_mode", "on")
+}
+
+fn look_around(_s: &mut Session, p: &Value) -> Result<Value> {
+    view_toggle(p, "view.look_around", "on")
 }
 
 fn spin(_s: &mut Session, p: &Value) -> Result<Value> {
@@ -934,6 +942,7 @@ mod tests {
             ("view.pan_mode", "on"),
             ("view.orbit_mode", "on"),
             ("view.zoom_mode", "on"),
+            ("view.look_around", "on"),
             ("view.spin", "on"),
             ("view.wireframe", "on"),
             ("view.grid", "on"),
@@ -960,6 +969,7 @@ mod tests {
             "view.pan_mode",
             "view.orbit_mode",
             "view.zoom_mode",
+            "view.look_around",
             "view.spin",
             "view.visual_style",
             "view.wireframe",

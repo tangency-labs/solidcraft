@@ -3142,7 +3142,9 @@ impl SolveApp {
                 "view.fit" | "view.home" => self.frame_view(id == "view.home"),
                 "view.level" => crate::navigation::level(self),
                 "sketch.snap.next" | "sketch.snap.previous" => crate::snap_cycle::step(self, if id == "sketch.snap.next" { 1 } else { -1 }),
+                "view.look_around" => crate::navigation::look_around(self, v.get("on").and_then(Value::as_bool)),
                 "view.tool" => {
+                    self.viewport.look_around = false;
                     self.viewport.nav = match v.get("tool").and_then(Value::as_str) {
                         Some("orbit") => Some(viewport::NavMode::Orbit),
                         Some("pan") => Some(viewport::NavMode::Pan),
@@ -3162,6 +3164,7 @@ impl SolveApp {
                     let mode = navigation::toggle_mode(mode_id);
                     let active = self.viewport.nav_toggle == mode;
                     if v.get("on").and_then(Value::as_bool).unwrap_or(!active) {
+                        crate::navigation::look_around(self, Some(false));
                         self.viewport.nav_toggle = mode;
                     } else if active {
                         self.viewport.nav_toggle = None;
@@ -4229,6 +4232,7 @@ impl SolveApp {
                 | "view.pan_mode"
                 | "view.orbit_mode"
                 | "view.zoom_mode"
+                | "view.look_around"
                 | "view.spin"
                 | "view.wireframe"
                 | "view.grid"
@@ -5756,6 +5760,10 @@ impl SolveApp {
         // keep their projection even while a sketch is open in the editing view.
         if self.viewport.selection_preview_centre.is_some() || crate::sketch_view::active_sketch(self).is_some() {
             return false;
+        }
+        // In a parallel view the camera has no place to look from.
+        if crate::navigation::looking_around(self) {
+            return true;
         }
         if self.ui.auto_ortho_faces {
             return self.cam.aligned_standard_view(ORTHO_FACE_TOLERANCE).is_none();

@@ -227,7 +227,8 @@ impl ViewState {
             own_pick: own_pick(app),
             sheet_percent: has_sheet.then(|| drawing_sheet_page::navigation_percent(app)),
             line_width_ideal: drawing_sheet_page::line_width_is_ideal(app),
-            nav: app.viewport.nav,
+            // Look Around is its own tool: Orbit isn't lit, and a click on it goes over to Orbit.
+            nav: app.viewport.nav.filter(|_| !crate::navigation::looking_around(app)),
             spin: app.viewport.spin,
             pick_mode: app.ui.pick_mode,
             drag_scope: app.ui.drag_scope,

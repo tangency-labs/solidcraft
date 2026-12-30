@@ -1454,6 +1454,7 @@ mod tests {
             "view.isometric",
             "view.left",
             "view.level",
+            "view.look_around",
             "view.navigate",
             "view.navigation_bar",
             "view.next_tab",
