@@ -120,6 +120,7 @@ impl Field {
             |ui| {
                 crate::expression_complete::begin_frame(ui.ctx());
                 configure(ui.ctx(), self.on, self.app.preferences.wheel_focused_only);
+                set_fine_key(ui.ctx(), self.app.preferences.fine_step_key);
                 crate::params_dialog::publish(&mut self.app, ui.ctx());
                 self.scroll = egui::ScrollArea::vertical()
                     .max_height(200.0)
@@ -142,13 +143,11 @@ impl Field {
     }
 
     fn wheel(&mut self, at: egui::Pos2, unit: MouseWheelUnit, dy: f32) {
-        let wheel = Event::MouseWheel {
-            source: egui::MouseWheelSource::Unknown,
-            unit,
-            delta: vec2(0.0, dy),
-            modifiers: Modifiers::NONE,
-            phase: TouchPhase::Move,
-        };
+        self.wheel_with(at, unit, dy, Modifiers::NONE);
+    }
+
+    fn wheel_with(&mut self, at: egui::Pos2, unit: MouseWheelUnit, dy: f32, modifiers: Modifiers) {
+        let wheel = Event::MouseWheel { source: egui::MouseWheelSource::Unknown, unit, delta: vec2(0.0, dy), modifiers, phase: TouchPhase::Move };
         self.frame(vec![Event::PointerMoved(at), wheel]);
     }
 
@@ -893,4 +892,84 @@ fn focused_only_steps_a_drag_or_type_number_only_during_its_edit() {
     ctx.memory_mut(|m| m.surrender_focus(field.id));
     run(&mut length, notch());
     assert_eq!(length, 10.5);
+}
+
+/// `fine_step_key` chooses the key for tenths (#37117). Shift makes tens, and Alt does where Shift
+/// makes tenths; a key left without a meaning leaves the value, as Ctrl does by default.
+#[test]
+fn the_fine_step_key_is_a_choice() {
+    use crate::prefs::FineStepKey;
+    let ctrl = Modifiers { ctrl: true, command: !cfg!(target_os = "macos"), ..Modifiers::NONE };
+    // From 20 mm: one Up with Alt, with Shift, with Ctrl.
+    for (key, after) in [
+        (FineStepKey::Alt, ["20.1 mm", "30 mm", "20 mm"]),
+        (FineStepKey::Shift, ["30 mm", "20.1 mm", "20 mm"]),
+        (FineStepKey::Ctrl, ["20 mm", "30 mm", "20.1 mm"]),
+    ] {
+        for (held, expected) in [Modifiers::ALT, Modifiers::SHIFT, ctrl].into_iter().zip(after) {
+            let mut f = Field::new("20 mm");
+            f.app.preferences.fine_step_key = key;
+            f.frame(Vec::new());
+            f.key(Key::ArrowUp, held);
+            assert_eq!(f.text, expected, "{key:?} makes fine steps, {held:?} held for Up");
+            let mut f = Field::hover("20 mm", true);
+            f.app.preferences.fine_step_key = key;
+            f.frame(Vec::new());
+            let over = f.rect.center();
+            f.wheel_with(over, MouseWheelUnit::Line, 1.0, held);
+            assert_eq!(f.text, expected, "{key:?} makes fine steps, {held:?} held for the wheel");
+        }
+        let mut f = Field::new("20 mm");
+        f.app.preferences.fine_step_key = key;
+        f.key(Key::ArrowUp, Modifiers::NONE);
+        assert_eq!(f.text, "21 mm", "no key steps by one");
+    }
+}
+
+/// The key's row shows on Preferences › Design, in a small window and with stepping off too; the
+/// choice is saved, and a value the row doesn't offer is refused.
+#[test]
+fn the_fine_step_key_is_chosen_on_the_design_page() {
+    use crate::prefs::FineStepKey;
+    let mut h = Harness::new();
+    assert_eq!(h.app.preferences.fine_step_key, FineStepKey::Alt, "Alt as before");
+    h.call("ui.resize", json!({"width":900,"height":600}));
+    h.call("ui.prefs", json!({"open":"Design","language":"en","step_values":false}));
+    h.frames(5);
+    for (target, expected) in [
+        ("prefs:fine_step_key:ctrl", FineStepKey::Ctrl),
+        ("prefs:fine_step_key:alt", FineStepKey::Alt),
+        ("prefs:fine_step_key:shift", FineStepKey::Shift),
+    ] {
+        crate::prefs::reveal_preference(&mut h, target);
+        h.step(&json!({"click":{"handle":target}})).unwrap();
+        h.frames(2);
+        assert_eq!(h.app.preferences.fine_step_key, expected);
+    }
+    h.call("ui.prefs", json!({"button":"apply"}));
+    let saved = h.app.prefs();
+    let mut other = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+    other.load_prefs(&saved);
+    assert_eq!(other.preferences.fine_step_key, FineStepKey::Shift);
+    assert!(crate::prefs::set(&mut h.app, &json!({"fine_step_key": "tab"})).is_err());
+    assert_eq!(h.app.preferences.fine_step_key, FineStepKey::Shift);
+}
+
+/// With Ctrl as the fine key, Ctrl+wheel over the Height box in the view steps the height by a
+/// tenth and the view keeps its zoom, which Ctrl+wheel off the box still changes.
+#[test]
+fn ctrl_and_the_wheel_step_a_value_box_and_do_not_zoom() {
+    let mut h = edge_flange(true);
+    h.call("ui.prefs", json!({"fine_step_key":"ctrl"}));
+    h.frames(4);
+    let at = h.ctx.read_response(egui::Id::unique("sc_canvas_value")).unwrap().rect.center();
+    let cam = h.app.cam;
+    h.call("ui.scroll", json!({"x":at.x,"y":at.y,"delta":40.0,"ctrl":true}));
+    h.frames(4);
+    assert_eq!(flange(&h).1, "10.1 mm");
+    assert_eq!(h.app.cam, cam, "the view did not zoom");
+    h.call("ui.scroll", json!({"x":at.x - 300.0,"y":at.y + 150.0,"delta":40.0,"ctrl":true}));
+    h.frames(4);
+    assert_eq!(flange(&h).1, "10.1 mm");
+    assert_ne!(h.app.cam, cam, "off the box it zooms");
 }

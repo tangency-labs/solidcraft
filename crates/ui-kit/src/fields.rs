@@ -654,8 +654,17 @@ pub fn multiline_text_field(ui: &mut Ui, label: &str, id: egui::Id, value: &mut 
 /// A short text typed in place on the canvas (a model note at its callout): it wraps at
 /// `width` and grows with its lines up to `max_height`, then scrolls (the caret stays in sight).
 /// Shift+Enter starts a new line; a plain Enter, returned with the response, is the caller's (it
-/// commits the text). Tokens: `control_fill`, `form_ink`, `font_small`, `form_inset`, `space_4`.
-pub fn note_field(ui: &mut Ui, id: egui::Id, value: &mut String, hint: &str, width: f32, max_height: f32) -> (Response, bool) {
+/// commits the text). `look` is the fill and the ink of a note with its own colour; without it the
+/// field looks as every other. Tokens: `control_fill`, `form_ink`, `font_small`, `form_inset`, `space_4`.
+pub fn note_field(
+    ui: &mut Ui,
+    id: egui::Id,
+    value: &mut String,
+    hint: &str,
+    look: Option<(egui::Color32, egui::Color32)>,
+    width: f32,
+    max_height: f32,
+) -> (Response, bool) {
     let t = Tokens::get();
     let focused = ui.memory(|m| m.has_focus(id));
     let enter = focused
@@ -672,6 +681,12 @@ pub fn note_field(ui: &mut Ui, id: egui::Id, value: &mut String, hint: &str, wid
         .max_height(dimension(max_height).max(t.control_height))
         .auto_shrink([false, true])
         .show(ui, |ui| {
+            let (fill, ink) = look.unwrap_or((t.input_fill(), t.form_ink));
+            if look.is_some() {
+                // The theme's own caret and hint may not show on the note's colour.
+                ui.visuals_mut().weak_text_color = Some(ink);
+                ui.visuals_mut().text_cursor.stroke.color = ink;
+            }
             ui.add(
                 egui::TextEdit::multiline(value)
                     .id(id)
@@ -680,8 +695,8 @@ pub fn note_field(ui: &mut Ui, id: egui::Id, value: &mut String, hint: &str, wid
                     .desired_width(dimension(width))
                     .desired_rows(1)
                     .margin(vec2(t.form_inset, t.space_4))
-                    .text_color(t.form_ink)
-                    .background_color(t.input_fill())
+                    .text_color(ink)
+                    .background_color(fill)
                     .return_key(egui::KeyboardShortcut::new(egui::Modifiers::SHIFT, egui::Key::Enter)),
             )
         })
@@ -2031,6 +2046,17 @@ pub fn compact_dropdown_menu(ui: &mut Ui, id: impl egui::AsIdSalt, current: &str
     dropdown_menu_width(ui, id, current, None, true, egui::PopupCloseBehavior::CloseOnClick, add)
 }
 
+/// [`compact_dropdown_menu`] with explicit dismissal behavior, as [`dropdown_menu_with_close_behavior`].
+pub fn compact_dropdown_menu_with_close_behavior(
+    ui: &mut Ui,
+    id: impl egui::AsIdSalt,
+    current: &str,
+    close_behavior: egui::PopupCloseBehavior,
+    add: impl FnOnce(&mut Ui),
+) -> Response {
+    dropdown_menu_width(ui, id, current, None, true, close_behavior, add)
+}
+
 fn dropdown_menu_width(
     ui: &mut Ui,
     id: impl egui::AsIdSalt,
@@ -2096,10 +2122,17 @@ pub struct Selection {
 }
 
 /// Three looks: the active input in accent, a filled one in a quiet neutral tint, an empty one plain.
+/// Tab reaches it, and the focus ring goes around any of the three. Enter or Space clicks it and
+/// leaves it the keyboard; a pointer click does not, as on the icon buttons.
 pub fn selection_field(ui: &mut Ui, text: &str, options: Selection) -> Response {
     let Selection { active, filled } = options;
     let t = Tokens::get();
-    let (rect, response) = ui.allocate_exact_size(vec2(dimension(ui.available_width()), row_height()), egui::Sense::CLICK);
+    let sense = if crate::value_focus::tab_passes_pick_fields(ui.ctx()) { egui::Sense::CLICK } else { egui::Sense::click() };
+    let (rect, response) = ui.allocate_exact_size(vec2(dimension(ui.available_width()), row_height()), sense);
+    crate::value_focus::note_pick_field(&response);
+    if response.clicked_by(egui::PointerButton::Primary) {
+        response.surrender_focus();
+    }
     // A separate action fill lets two-colour palettes reserve the focus accent for inverted ink.
     let inverted = t.form_primary_fill != t.form_primary;
     if active && !filled && !inverted {
@@ -2143,6 +2176,9 @@ pub fn selection_field(ui: &mut Ui, text: &str, options: Selection) -> Response 
         },
         false,
     );
+    if response.has_focus() {
+        crate::app_bar::paint_focus(ui.painter(), rect, t.control_radius);
+    }
     publish(ui, &response, egui::Role::Button);
     solidcraft_ui_registry::publish_rect(&format!("dialog:field:{}", label(ui)), rect);
     solidcraft_ui_registry::publish_count(&format!("dialog:selection:{}:filled", label(ui)), f64::from(filled));

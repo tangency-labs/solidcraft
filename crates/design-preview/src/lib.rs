@@ -19,6 +19,7 @@ use std::io::{Read, Seek};
 use std::path::Path;
 
 use serde::Deserialize;
+use solidcraft_format::zip_list;
 
 mod model;
 
@@ -85,10 +86,16 @@ fn open(path: &Path) -> Option<zip::ZipArchive<File>> {
     if !meta.is_file() || meta.len() > MAX_FILE {
         return None;
     }
-    let mut archive = zip::ZipArchive::new(file).ok()?;
-    if archive.len() > MAX_ENTRIES {
-        return None;
-    }
+    container(file)
+}
+
+/// The container `source` holds. Its list of entries is checked before it is read, by the same rule
+/// as when the app opens the design.
+fn container<R: Read + Seek>(mut source: R) -> Option<zip::ZipArchive<R>> {
+    zip_list::listed(&mut source, MAX_ENTRIES).ok()?;
+    // A container is a ZIP with nothing in front of it, so there is no prefix to search for.
+    let config = zip::read::Config { archive_offset: zip::read::ArchiveOffset::Known(0) };
+    let mut archive = zip::ZipArchive::with_config(config, source).ok()?;
     let container: Container = serde_json::from_slice(&part(&mut archive, "container.json", MAX_CONTAINER_JSON)?).ok()?;
     CONTAINERS.contains(&container.format.as_str()).then_some(archive)
 }

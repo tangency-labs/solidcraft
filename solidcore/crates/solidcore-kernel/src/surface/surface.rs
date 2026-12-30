@@ -10,8 +10,10 @@
 pub mod approximate;
 pub mod assert_valid;
 pub mod certified_line;
+pub(crate) mod composed_trim_gap;
 pub mod exact_pieces;
 pub mod fold_certificate;
+mod lift_residual;
 pub mod p1;
 pub mod p10;
 pub mod p11;
