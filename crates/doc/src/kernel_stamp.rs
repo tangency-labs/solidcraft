@@ -410,6 +410,25 @@ mod tests {
         assert!(BodiesBefore::of(&[]).none_changed_hands(f, &probes).is_ok(), "no kernel of its own: the program's route decides");
     }
 
+    /// Whether two bodies meet decides what a Join or a pattern of faces makes: in a design that
+    /// runs on one kernel it is not asked of bodies of two. Two of one kernel's are asked.
+    #[test]
+    fn bodies_of_two_kernels_are_not_asked_whether_they_meet() {
+        use solidcraft_kernel::KernelError;
+        let corner = cad_values::Vec3 { x: 10.0, y: 20.0, z: 5.0 };
+        let probe = WorkKernel::only(std::sync::Arc::new(solidcraft_kernel_probe::ProbeKernel));
+        let make = || solidcraft_kernel::box_solid(cad_values::Vec3 { x: 0.0, y: 0.0, z: 0.0 }, corner).unwrap();
+        let (ours, probes) = (WorkKernel::solidcore().run(make), probe.run(make));
+        assert!(ours.held_body().is_none() && probes.held_body().is_some());
+        for work in [probe, WorkKernel::solidcore()] {
+            for (a, b) in [(&ours, &probes), (&probes, &ours)] {
+                let refused = work.run(|| crate::eval::meets_on_one_kernel(a, b));
+                assert!(matches!(refused, Err(KernelError::Refused { .. })), "{}: {refused:?}", work.name());
+            }
+            assert!(work.run(|| crate::eval::meets_on_one_kernel(&ours, &ours)).unwrap());
+        }
+    }
+
     /// The field reads back as saved, and a design without it saves none.
     #[test]
     fn a_design_reads_its_kernel_back_and_one_without_saves_none() {

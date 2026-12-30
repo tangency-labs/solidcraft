@@ -20167,10 +20167,17 @@ struct PendingJoin {
     all_missed: bool,
 }
 
+/// Whether the bodies meet, for a feature that joins, cuts or leaves them by the answer: refused,
+/// in a design that runs on one kernel, where they are of two.
+pub(crate) fn meets_on_one_kernel(target: &Body, tool: &Body) -> kernel::Result<bool> {
+    kernel::held_kernel::one_kernel(&[target, tool], "contact test")?;
+    target.meets(tool)
+}
+
 /// Keep undecided pairs as candidates for modelling operations. The boolean still decides
 /// which material to keep.
 fn meets_for_modelling(target: &Body, tool: &Body) -> kernel::Result<bool> {
-    match target.meets(tool) {
+    match meets_on_one_kernel(target, tool) {
         Err(kernel::KernelError::ContactUndecided(_)) => Ok(true),
         result => result,
     }
@@ -20179,7 +20186,7 @@ fn meets_for_modelling(target: &Body, tool: &Body) -> kernel::Result<bool> {
 /// Contact for picking join targets: `Some(true)` proved, `Some(false)` proved apart, `None`
 /// undecided. Only proved contact may merge one target into another.
 fn meets_for_join(target: &Body, tool: &Body) -> kernel::Result<Option<bool>> {
-    match target.meets(tool) {
+    match meets_on_one_kernel(target, tool) {
         Err(kernel::KernelError::ContactUndecided(_)) => Ok(None),
         result => result.map(Some),
     }

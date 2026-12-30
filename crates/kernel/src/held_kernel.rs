@@ -350,13 +350,25 @@ fn runner(bodies: &[&crate::Body], what: &str) -> crate::Result<Runner> {
 }
 
 /// Refuses operation `what` on bodies of two kernels in work that runs on one ([`runner`]), for an
-/// operation that asks a kernel for one of `bodies` and reads the others beside it.
+/// operation that asks a kernel for one of `bodies` and reads the others beside it, or for a
+/// question about them whose answer decides what a feature makes. A question that only measures
+/// ([`crate::penetration_at`], a clearance) needs no such check: solidcore answers it from both
+/// bodies' records.
 ///
 /// # Errors
 /// As [`runner`].
 #[cfg(feature = "solidcore")]
-pub(crate) fn one_kernel(bodies: &[&crate::Body], what: &str) -> crate::Result<()> {
+pub fn one_kernel(bodies: &[&crate::Body], what: &str) -> crate::Result<()> {
     runner(bodies, what).map(drop)
+}
+
+/// As the solidcore build's: this build has no kernel, so no bodies of two.
+///
+/// # Errors
+/// None.
+#[cfg(not(feature = "solidcore"))]
+pub fn one_kernel(_bodies: &[&crate::Body], _what: &str) -> crate::Result<()> {
+    Ok(())
 }
 
 /// Whether operation `what` on `bodies` is work of a kernel other than solidcore, which holds them.
