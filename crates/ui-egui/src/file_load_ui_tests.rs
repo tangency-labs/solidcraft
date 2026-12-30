@@ -2231,6 +2231,23 @@ fn an_older_design_with_many_areas_to_check_says_so_once() {
     assert!(!status.contains(&format!("`{}`", all.steps[3])), "{status}");
 }
 
+/// The same design placed in another one: its name comes before the steps, and the status line names three of
+/// them as well.
+#[test]
+fn an_older_design_placed_with_many_areas_to_check_is_said_as_shortly() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../engine/src/tests/fixtures/equal-areas-0.40.0.sc");
+    let mut window = Win::new();
+    let reply = window.app.session.execute("component.insert_design", &json!({"path": path.to_string_lossy()})).unwrap();
+    let warnings: Vec<&str> = reply["warnings"].as_array().unwrap().iter().filter_map(serde_json::Value::as_str).collect();
+    let [all] = warnings[..] else { panic!("{warnings:?}") };
+    let steps = all.split_once(": check which areas").unwrap().0.matches("`, `").count() + 1;
+    // The design has no name of its own.
+    assert!(all.starts_with("Untitled: `") && steps > 50, "{all}");
+    let status = crate::timeline::import_warning_status(&window.app, &reply).unwrap();
+    assert!(status.contains("Untitled: `") && status.contains(&format!("` and {} more: check which areas", steps - 3)), "{status}");
+    assert_eq!(status.matches("`, `").count(), 2, "{status}");
+}
+
 /// An OBJ file with a line that can't be read opens with a warning. The web's open
 /// (`open_path_with`, which reads the file before it returns) says it on the status line as the
 /// desktop's staged open does: before, only the desktop said it.

@@ -53,16 +53,19 @@ fn area_differed(profile: &Profile, version: u32) -> bool {
 }
 
 /// Whether `sel` picks some of a run of `unsure` by place, but not all of it: picked together, their order
-/// says nothing.
+/// says nothing. The picks of a mixed selection are built together, so they count as one.
 fn is_unsure(sel: &ProfileSel, unsure: &[Range<usize>]) -> bool {
-    match sel {
-        ProfileSel::Indices { indices } => unsure.iter().any(|run| {
-            let picked = run.clone().filter(|place| indices.contains(place)).count();
-            picked > 0 && picked < run.len()
-        }),
-        ProfileSel::Mixed { picks } => picks.iter().any(|pick| is_unsure(pick, unsure)),
-        _ => false,
+    fn picks(sel: &ProfileSel, place: usize) -> bool {
+        match sel {
+            ProfileSel::Indices { indices } => indices.contains(&place),
+            ProfileSel::Mixed { picks: all } => all.iter().any(|pick| picks(pick, place)),
+            _ => false,
+        }
     }
+    unsure.iter().any(|run| {
+        let picked = run.clone().filter(|place| picks(sel, *place)).count();
+        picked > 0 && picked < run.len()
+    })
 }
 
 /// The runs of profiles of `sketch` whose order in a build that saved format `version` can't be told.
@@ -88,6 +91,33 @@ const CHECK_PICKS: &str = ": check which areas these steps use: they may not be 
 /// How many steps [`PicksToCheck::short`] names.
 const NAMED: usize = 3;
 
+/// `name` between backticks, as Markdown quotes text that has some itself: between more of them in a row than
+/// it has anywhere, and a space inside where it starts or ends with one. So any name can be read back.
+fn quoted(name: &str) -> String {
+    let longest = name.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+    let marks = "`".repeat(longest + 1);
+    let space = if name.starts_with('`') || name.ends_with('`') { " " } else { "" };
+    format!("{marks}{space}{name}{space}{marks}")
+}
+
+/// The name [`quoted`] at the start of `text`, and what follows it.
+fn read_quoted(text: &str) -> Option<(&str, &str)> {
+    let marks = |text: &str| text.len() - text.trim_start_matches('`').len();
+    let around = marks(text);
+    let inside = text.get(around..).filter(|_| around > 0)?;
+    let mut from = 0;
+    loop {
+        let end = from + inside.get(from..)?.find('`')?;
+        from = end + marks(inside.get(end..)?);
+        if from - end == around {
+            let name = inside.get(..end)?;
+            let spaced = name.strip_prefix(' ').and_then(|name| name.strip_suffix(' '));
+            let spaced = spaced.filter(|name| name.starts_with('`') || name.ends_with('`'));
+            return Some((spaced.unwrap_or(name), inside.get(from..)?));
+        }
+    }
+}
+
 /// The steps with a pick that may mean another profile than it did ([`crate::Document::unsure_picks`]), as the one
 /// message an open says of them names them.
 #[derive(Debug, PartialEq, Eq)]
@@ -100,15 +130,21 @@ pub struct PicksToCheck<'a> {
 impl<'a> PicksToCheck<'a> {
     /// The steps a message is about, if it is one of these.
     pub fn read(message: &'a str) -> Option<Self> {
-        let named = message.strip_suffix(CHECK_PICK).or_else(|| message.strip_suffix(CHECK_PICKS))?.strip_prefix('`')?;
-        let (named, more) = match named.strip_suffix('`') {
-            Some(named) => (named, 0),
-            None => {
-                let (named, more) = named.rsplit_once("` and ")?;
-                (named, more.strip_suffix(" more")?.parse().ok()?)
-            }
-        };
-        Some(PicksToCheck { steps: named.split("`, `").collect(), more })
+        let (first, mut rest) = read_quoted(message.strip_suffix(CHECK_PICK).or_else(|| message.strip_suffix(CHECK_PICKS))?)?;
+        let mut steps = vec![first];
+        while let Some(next) = rest.strip_prefix(", ") {
+            let (step, after) = read_quoted(next)?;
+            steps.push(step);
+            rest = after;
+        }
+        let more = if rest.is_empty() { 0 } else { rest.strip_prefix(" and ")?.strip_suffix(" more")?.parse().ok()? };
+        Some(PicksToCheck { steps, more })
+    }
+
+    /// [`Self::read`] of a message that may have the name of a placed design before it (`Plate: `), with that.
+    pub fn read_of_design(message: &'a str) -> Option<(&'a str, Self)> {
+        let starts = std::iter::once(0).chain(message.match_indices(": `").map(|(at, _)| at + 2));
+        starts.filter_map(|at| message.split_at_checked(at)).find_map(|(design, said)| Some((design, Self::read(said)?)))
     }
 
     /// These with only the first few by name, where there is little room.
@@ -120,7 +156,7 @@ impl<'a> PicksToCheck<'a> {
     }
 
     pub fn message(&self) -> String {
-        let named = format!("`{}`", self.steps.join("`, `"));
+        let named = self.steps.iter().map(|step| quoted(step)).collect::<Vec<_>>().join(", ");
         match self.more {
             0 if self.steps.len() == 1 => format!("{named}{CHECK_PICK}"),
             0 => format!("{named}{CHECK_PICKS}"),
@@ -159,6 +195,9 @@ mod tests {
         }
         assert!(is_unsure(&ProfileSel::Mixed { picks: vec![ProfileSel::All, by_place(&[6])] }, &runs));
         assert!(!is_unsure(&ProfileSel::Mixed { picks: vec![ProfileSel::All, by_place(&[3, 4])] }, &runs));
+        // The picks of a mixed selection are built together: a run they share out among them is picked whole.
+        assert!(!is_unsure(&ProfileSel::Mixed { picks: vec![by_place(&[4]), ProfileSel::All, by_place(&[3])] }, &runs));
+        assert!(is_unsure(&ProfileSel::Mixed { picks: vec![by_place(&[4, 5]), by_place(&[3, 7])] }, &runs));
     }
 
     #[test]
@@ -168,6 +207,14 @@ mod tests {
             let all = PicksToCheck { steps, more: 0 };
             let message = all.message();
             assert_eq!(PicksToCheck::read(&message), Some(all));
+        }
+        // Names that read like the words between names, and with backticks at their ends.
+        for name in ["Extrude1`, `Extrude2", "A``, ``B", "A` and 2 more", "`", "`A", "A``"] {
+            for (steps, more) in [(vec![name], 0), (vec![name, "Extrude3", name], 0), (vec!["Extrude3", name], 2)] {
+                let all = PicksToCheck { steps, more };
+                let message = all.message();
+                assert_eq!(PicksToCheck::read(&message), Some(all), "{message}");
+            }
         }
         assert_eq!(PicksToCheck::read("`Extrude2` failed"), None);
     }

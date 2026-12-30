@@ -1269,7 +1269,8 @@ pub(crate) fn import_warning_status(app: &SolveApp, reply: &Value) -> Option<Str
         let w = reply.get("warnings").and_then(Value::as_array).filter(|w| !w.is_empty())?;
         let first = w.first().and_then(Value::as_str).unwrap_or("");
         // Of many steps to check only the first few are named here; Messages has them all.
-        let short = solidcraft_engine::doc::old_profile_places::PicksToCheck::read(first).map(|picks| picks.short().message());
+        let short = solidcraft_engine::doc::old_profile_places::PicksToCheck::read_of_design(first)
+            .map(|(design, picks)| format!("{design}{}", picks.short().message()));
         Some(tr!(
             language,
             "ui.import_warning_status",

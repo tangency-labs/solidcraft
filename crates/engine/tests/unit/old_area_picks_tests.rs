@@ -257,6 +257,26 @@ fn a_step_that_is_not_built_is_named_whatever_model_the_design_has() {
     assert_eq!(open(&again).1, [""; 0]);
 }
 
+/// A body that a later Remove takes away is in neither the model 0.61.0 saved nor the rebuild, so comparing the
+/// two says nothing of the step that made it: the open names that step. The wall that stays is compared, and not
+/// named. The two walls are round the lobes on both sides of three circles in a row.
+#[test]
+fn a_step_whose_body_is_removed_later_is_named_whatever_model_the_design_has() {
+    let path = fixture("removed-wall-with-model-0.61.0.sc");
+    let (s, check, opened) = open(&path);
+    assert_eq!(s.model.state().bodies.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["Kept"]);
+    assert!((lobe_x(&s, 0) - 3.6).abs() < 0.01, "{}", lobe_x(&s, 0));
+    assert_eq!(check, ["Removed wall"], "{opened}");
+    // In a window, which takes the saved model and rebuilds the design beside it.
+    let mut window = crate::session();
+    window.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    let opened = window.execute("doc.open", &json!({"path": path.to_string_lossy(), "reuse_import": false})).unwrap();
+    let said: Vec<_> = opened["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).filter(|w| w.contains("check which")).collect();
+    assert!(matches!(said[..], [one] if one.starts_with("`Removed wall`: ")), "{opened}");
+    let (_dir, again) = saved_again(&s);
+    assert_eq!(open(&again).1, [""; 0]);
+}
+
 /// Such a design says nothing when the picked area has no other of its size to be taken for: here the lens of
 /// two circles, r 10 round (0, 0) and r 8 round (12, 0), saved by 0.40.0 with its model.
 #[test]

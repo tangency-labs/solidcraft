@@ -802,9 +802,10 @@ impl LocaleNames for Locale {
         if let Some(message) = revolve_axis_hint(self, text) {
             return message;
         }
-        if let Some(picks) = solidcraft_engine::doc::old_profile_places::PicksToCheck::read(text) {
+        if let Some((design, picks)) = solidcraft_engine::doc::old_profile_places::PicksToCheck::read_of_design(text) {
             let named: Vec<String> = picks.steps.iter().map(|step| format!("`{}`", self.given_name(step))).collect();
-            let named = named.join(", ");
+            // Said with the steps, so that it also comes first in a language written from the right.
+            let named = format!("{design}{}", named.join(", "));
             return match picks.more {
                 0 if picks.steps.len() == 1 => tr!(self, "diagnostic.check_picked_area", steps = &named),
                 0 => tr!(self, "diagnostic.check_picked_areas", steps = &named),
@@ -2039,6 +2040,16 @@ mod tests {
                 assert_ne!(translated, message, "{language}");
                 assert!(steps.iter().all(|step| translated.contains(step)), "{language}: {translated}");
                 assert_eq!(translated.contains("225"), more > 0, "{language}: {translated}");
+                // Of a design placed in another one, its name comes with the steps, whatever it is.
+                for design in ["Plate 0.40.0", "Plate: `b"] {
+                    let placed = Locale::for_language(language).diagnostic(&format!("{design}: {message}"));
+                    assert!(!placed.contains("check which") && placed.contains("Plate"), "{language}: {placed}");
+                    assert!(steps.iter().all(|step| placed.contains(step)), "{language}: {placed}");
+                    // Arabic and Hebrew are in the order they are shown in, from the right.
+                    if !["ar", "he"].contains(&language) {
+                        assert_eq!(placed, format!("{design}: {translated}"), "{language}");
+                    }
+                }
             }
         }
     }
