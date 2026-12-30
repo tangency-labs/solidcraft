@@ -839,9 +839,18 @@ pub struct PlaneNow {
     /// The ids of the plane's dimensions with a link that finds nothing now (its name does, or the
     /// placed part it was picked on is gone), and of those no longer in `sketch`.
     pub lost: Vec<String>,
+    /// The bodies each of the plane's dimensions measures, as the view names them, by the
+    /// dimension's id. See [`PlaneNow::bodies`].
+    bodies: Vec<(String, Vec<String>)>,
 }
 
 impl PlaneNow {
+    /// The bodies dimension `constraint` measures, as the view names them. Empty when it measures
+    /// none, or one the model no longer has.
+    pub fn bodies(&self, constraint: &str) -> &[String] {
+        self.bodies.iter().find(|(id, _)| id == constraint).map_or(&[][..], |(_, bodies)| &bodies[..])
+    }
+
     /// Dimension `constraint` measures geometry the model no longer has.
     pub fn is_lost(&self, constraint: &str) -> bool {
         self.lost.iter().any(|c| c == constraint)
@@ -887,7 +896,37 @@ pub fn plane_now(s: &Session, plane: &AnnotationPlane) -> PlaneNow {
         None => true,
     };
     let lost = plane.sketch.constraints.iter().filter(|c| c.kind.is_dimension() && is_lost(c)).map(|c| c.id.clone()).collect();
-    PlaneNow { sketch, lost }
+    let state = s.model.state();
+    let bodies = |saved: &solidcraft_sketch::Constraint| {
+        let now = sketch.constraints.iter().find(|c| c.id == saved.id);
+        let links = now.map_or_else(|| dimension_links(&plane.sketch, saved), |c| dimension_links(&sketch, c));
+        let placed = |link: &solidcraft_sketch::Link| {
+            let path = link.placement.as_ref().map_or(&[][..], |p| &p.source[..]);
+            link.source.bodies().into_iter().map(|body| shown_name(&s.doc, &state, body, path)).collect::<Option<Vec<_>>>()
+        };
+        links.into_iter().map(placed).collect::<Option<Vec<_>>>().unwrap_or_default().concat()
+    };
+    let bodies = plane.sketch.constraints.iter().filter(|c| c.kind.is_dimension()).map(|c| (c.id.clone(), bodies(c))).collect();
+    PlaneNow { sketch, lost, bodies }
+}
+
+/// The view's name of body `body` as placed through `path` (empty: the design's own, or its
+/// component's first placement). None: the model has no such body.
+fn shown_name(doc: &Document, state: &solidcraft_doc::ModelState, body: &str, path: &[u64]) -> Option<String> {
+    let found = state.body(body)?;
+    Some(if path.is_empty() { body.to_owned() } else { doc.world_body_name(state, body, doc.model_body_component(found), path) })
+}
+
+/// The bodies a frame or datum with `controls` is on, as the view names them: its face's or edge's,
+/// or those its dimension measures (`now`: its plane as the model is now). Empty when it is on none,
+/// or on one the model no longer has.
+pub fn controlled_bodies(s: &Session, now: Option<&PlaneNow>, controls: &ModelControls) -> Vec<String> {
+    let (body, path) = match controls {
+        ModelControls::Face { face, .. } => (&face.body, &face.path),
+        ModelControls::Edge { edge, .. } => (&edge.body, &edge.path),
+        ModelControls::Dimension { constraint } => return now.map_or_else(Vec::new, |n| n.bodies(constraint).to_vec()),
+    };
+    shown_name(&s.doc, &s.model.state(), body, path).into_iter().collect()
 }
 
 /// The links (projected model geometry) dimension `c` of `sketch` measures.

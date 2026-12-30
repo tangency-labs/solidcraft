@@ -148,6 +148,7 @@ mod tab_slot;
 mod terminals;
 mod thread_engagement;
 pub use annotation::PlaneNow;
+pub use annotation::controlled_bodies as annotation_bodies;
 pub use annotation::plane_now as annotation_plane_now;
 pub use annotation::view_plane as annotation_view_plane;
 pub(crate) use bom::SAME_AS_COMPONENT;

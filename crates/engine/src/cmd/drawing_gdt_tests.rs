@@ -5096,3 +5096,47 @@ fn a_plane_dimensions_text_reads_in_the_designs_unit_as_the_window_does() {
     assert_eq!(text("mm").as_deref(), Some("⌀12 ±0.05"));
     assert_eq!(text("in").as_deref(), Some("⌀0.4724 ±0.05"));
 }
+
+/// #44662: what the view leaves out with a hidden body: a dimension when every body it measures is
+/// hidden, a frame or datum with the body of its face, each placement of a part on its own.
+#[test]
+fn an_annotation_goes_with_the_last_shown_body_it_is_on() {
+    let mut s = Session::default();
+    let part = run(&mut s, "component.create", json!({"name": "Part"}));
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 10, "body_name": "Plate"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "solid.box", json!({"corner": [100, 0, 0], "length": 20, "width": 20, "height": 30, "body_name": "Block"}));
+    let copy = run(&mut s, "occurrence.copy", json!({"occurrence": part["occurrence"], "translate": [200, 0, 0]}))["occurrence"].clone();
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    let plate = json!({"edge": [60, 0, 5], "body": "Plate", "path": [part["occurrence"]]});
+    let block = json!({"edge": [100, 0, 15], "body": "Block"});
+    let copied = json!({"edge": [230, 0, 0], "body": "Plate", "path": [copy]});
+    for (entities, kind) in [(json!([plate]), "length"), (json!([block]), "length"), (json!([plate, block]), "distance"), (json!([copied]), "length")]
+    {
+        run(&mut s, "sketch.dimension", json!({"sketch": plane, "entities": entities, "type": kind}));
+    }
+    let on_copy = json!({"plane": plane, "controls": {"face": {"point": [230, 0, 5], "path": [copy]}}, "at": [230, -10]});
+    run(&mut s, "annotation.datum.add", on_copy);
+    // Which stay: Plate's height, Block's height, the gap between them, the copy's length, the copy's datum.
+    let stay = |s: &Session| {
+        let plane = &s.doc.annotations.planes[0];
+        let now = crate::annotation_plane_now(s, plane);
+        let dimensions = plane.sketch.constraints.iter().filter(|c| c.kind.is_dimension());
+        let mut stay: Vec<bool> = dimensions.map(|c| !s.bodies_all_hidden(now.bodies(&c.id))).collect();
+        stay.push(!s.bodies_all_hidden(&crate::annotation_bodies(s, Some(&now), &plane.datums[0].controls)));
+        stay
+    };
+    let copy_name = s.doc.world_body_name(&s.model.state(), "Plate", part["component"].as_u64().unwrap(), &[copy.as_u64().unwrap()]);
+    assert_eq!(stay(&s), [true; 5], "all bodies shown");
+    let eye = |s: &mut Session, body: &str, visible: bool| {
+        run(s, "browser.visibility", json!({"items": [body], "visible": visible}));
+    };
+    eye(&mut s, "Plate", false);
+    assert_eq!(stay(&s), [false, true, true, true, true], "the gap still measures Block");
+    eye(&mut s, "Block", false);
+    assert_eq!(stay(&s), [false, false, false, true, true]);
+    eye(&mut s, "Plate", true);
+    assert_eq!(stay(&s), [true, false, true, true, true]);
+    eye(&mut s, &copy_name, false);
+    assert_eq!(stay(&s), [true, false, true, false, false], "the copy alone");
+}

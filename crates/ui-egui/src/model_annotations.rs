@@ -88,6 +88,8 @@ pub(crate) struct Placed {
     component: u64,
     /// Drawn: its plane is shown and has a place (now, or when it was last found).
     shown: bool,
+    /// The bodies it is on: it goes from the view when all of them are hidden.
+    bodies: Vec<String>,
     /// Its plane, for the edge-on fade.
     plane: cad_values::Plane,
 }
@@ -178,7 +180,8 @@ fn worked(app: &SolveApp) -> Arc<Worked> {
             let at = to_world(Vec2::new(at[0], at[1]));
             let plane = frame.unwrap_or(cad_values::Plane::XY);
             let on_face = matches!(controls, ModelControls::Face { .. });
-            all.push(Placed { id, kind, layout, at, end, on_face, lost, component: plane_component, shown, plane });
+            let bodies = solidcraft_engine::annotation_bodies(&app.session, now.as_deref(), controls);
+            all.push(Placed { id, kind, layout, at, end, on_face, lost, component: plane_component, shown, bodies, plane });
         };
         for datum in &plane.datums {
             let identifier = gdt::DatumIdentifier { standard, letters: datum.letters.clone() };
@@ -443,13 +446,16 @@ pub(crate) fn kind_key(component: u64, kind: &str) -> String {
     format!("c{component}/annotations/{kind}")
 }
 
-/// Whether `p` is drawn: neither its component's Annotations folder nor its kind is hidden.
+/// Whether `p` is drawn: neither its component's Annotations folder nor its kind is hidden, nor every
+/// body it is on.
 fn shown_kind(app: &SolveApp, p: &Placed) -> bool {
     let kind = match p.kind {
         Kind::Frame => FRAMES,
         Kind::Datum => DATUMS,
     };
-    !app.session.folder_hidden(&folder_key(p.component)) && !app.session.folder_hidden(&kind_key(p.component, kind))
+    !app.session.folder_hidden(&folder_key(p.component))
+        && !app.session.folder_hidden(&kind_key(p.component, kind))
+        && !app.session.bodies_all_hidden(&p.bodies)
 }
 
 /// The Annotations folder's menu: show or hide each kind of annotation (dimensions, frames, datums),
@@ -814,7 +820,8 @@ fn frame_label(f: &solidcraft_engine::doc::annotations::ModelFrame, standard: gd
 
 /// The dimensions of every shown annotation plane (RFC 0025: they are sketch dimensions), drawn as
 /// a finished sketch's shown dimensions are, on the plane where the model has it now. The
-/// component's Annotations folder eye and each plane's own eye hide them.
+/// component's Annotations folder eye and each plane's own eye hide them, and a dimension goes when
+/// every body it measures is hidden.
 pub(crate) fn draw_dims(app: &SolveApp, painter: &egui::Painter, proj: &Proj, drawn: &mut Vec<crate::dim_view::ModelDim>) {
     if crate::sketch_view::active_sketch(app).is_some() {
         return;
@@ -832,7 +839,8 @@ pub(crate) fn draw_dims(app: &SolveApp, painter: &egui::Painter, proj: &Proj, dr
         // Where the model has it now; a dimension whose geometry is gone stays where it was, in
         // the colour a failing dimension has.
         let (sketch, lost) = view.now.as_ref().map_or((&p.sketch, &[][..]), |n| (&n.sketch, &n.lost[..]));
-        crate::browser::sketch_dims(app, painter, proj, view.id, sketch, plane, lost, true, drawn);
+        let gone = |id: &str| view.now.as_ref().is_some_and(|n| app.session.bodies_all_hidden(n.bodies(id)));
+        crate::browser::sketch_dims(app, painter, proj, view.id, sketch, plane, lost, Some(&gone), drawn);
     }
 }
 

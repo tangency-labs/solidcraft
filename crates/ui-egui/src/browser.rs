@@ -6562,7 +6562,7 @@ pub fn dims_overlay(app: &SolveApp, painter: &egui::Painter, proj: &crate::viewp
         if !feature_values && !sketch_visible(app, id) {
             sketch_shadow(app, painter, proj, &ss.sketch, &ss.plane);
         }
-        sketch_dims(app, painter, proj, id, &ss.sketch, &ss.plane, &ss.report.failing, false, &mut drawn);
+        sketch_dims(app, painter, proj, id, &ss.sketch, &ss.plane, &ss.report.failing, None, &mut drawn);
     }
     // A model annotation plane's dimensions (RFC 0025) are sketch dimensions: drawn the same way.
     if annotations {
@@ -6600,6 +6600,7 @@ fn sketch_shadow(
 /// measure the model, but they are the part's dimensions, so they read as normal ones: no
 /// parentheses, the normal dimension colour. Their text lies along the plane, never upside down,
 /// and they fade as the view turns the plane edge-on (RFC 0025, §5.3); a drag moves their text.
+/// `annotation` says which of them, by id, are left out because the bodies they measure are hidden.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn sketch_dims(
     app: &SolveApp,
@@ -6609,7 +6610,7 @@ pub(crate) fn sketch_dims(
     sk: &solidcraft_engine::sketch::Sketch,
     plane: &cad_values::Plane,
     failing: &[String],
-    annotation: bool,
+    annotation: Option<&dyn Fn(&str) -> bool>,
     drawn: &mut Vec<crate::dim_view::ModelDim>,
 ) {
     use cad_values::Vec2;
@@ -6622,6 +6623,8 @@ pub(crate) fn sketch_dims(
     let n = centres.len().max(1) as f64;
     let middle = centres.iter().fold(Vec2::ZERO, |a, p| a + *p) * (1.0 / n);
     let hidden = crate::sketch_group_canvas::hidden_set(sk);
+    let gone = annotation;
+    let annotation = gone.is_some();
     let units = &app.session.doc.units;
     let unit_scale = solidcraft_engine::doc::display_units::unit_scale(units).0;
     let fade = if annotation { crate::model_annotations::edge_on_fade(proj, plane) } else { 1.0 };
@@ -6630,7 +6633,7 @@ pub(crate) fn sketch_dims(
     }
     let doc = &app.session.doc;
     let asme = doc.annotations.standard_in_use(doc.sketch_component(id), units) == solidcraft_engine::geom::gdt::Standard::AsmeY14_5_2018;
-    for c in sk.constraints.iter().filter(|c| !hidden.contains(c.id.as_str())) {
+    for c in sk.constraints.iter().filter(|c| !hidden.contains(c.id.as_str()) && !gone.is_some_and(|gone| gone(&c.id))) {
         let Some(frame) = crate::dim_view::shown_frame(app.preferences.ellipse_axes, sk, &c.kind, c.text) else { continue };
         let anchor = match frame {
             DimFrame::Linear { p0, p1, .. } => (p0 + p1) * 0.5,

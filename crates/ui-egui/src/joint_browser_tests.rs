@@ -2149,6 +2149,48 @@ fn dragging_a_datum_moves_it_on_its_plane_in_one_step() {
     assert_eq!(h.app.session.doc.annotations.planes[0].datums[0].at, [40.0, -10.0]);
 }
 
+/// #44662: a plane's dimensions and datums are drawn while a body they are on is shown: one body's
+/// size goes with it, the distance between two bodies with the second, and they come back.
+#[test]
+fn a_hidden_bodys_annotations_leave_the_view() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length": 60, "width": 40, "height": 10, "body_name": "Plate"})).unwrap();
+    h.app.run("solid.box", json!({"corner": [100, 0, 0], "length": 20, "width": 20, "height": 30, "body_name": "Block"})).unwrap();
+    let plane = h.app.run("annotation.plane.add", json!({"on": {"view": "front"}})).unwrap()["plane"].as_u64().unwrap();
+    let plate = json!({"edge": [60, 0, 5], "body": "Plate"});
+    let block = json!({"edge": [100, 0, 15], "body": "Block"});
+    for (entities, kind, at) in [
+        (json!([{"edge": [30, 0, 0], "body": "Plate"}]), "length", [30, -10]),
+        (json!([block]), "length", [130, 15]),
+        (json!([plate, block]), "distance", [80, 40]),
+    ] {
+        h.app.run("sketch.dimension", json!({"sketch": plane, "entities": entities, "type": kind, "text_at": at})).unwrap();
+    }
+    let datum = json!({"plane": plane, "controls": {"face": [10, 0, 5]}, "at": [10, 25]});
+    let datum = h.app.run("annotation.datum.add", datum).unwrap()["id"].as_u64().unwrap();
+    h.call("ui.view", json!({"view": "front"}));
+    h.app.cam.distance = 400.0;
+    h.app.cam.target = cad_values::Vec3::new(60.0, 0.0, 15.0);
+    let ids: Vec<String> =
+        h.app.session.doc.annotations.planes[0].sketch.constraints.iter().filter(|c| c.kind.is_dimension()).map(|c| c.id.clone()).collect();
+    let mut drawn = |hidden: &[&str]| {
+        for body in ["Plate", "Block"] {
+            h.app.run("browser.visibility", json!({"items": [body], "visible": !hidden.contains(&body)})).unwrap();
+        }
+        h.settle();
+        let dims = crate::dim_view::model_drawn();
+        let mut on: Vec<bool> = ids.iter().map(|id| dims.iter().any(|(_, d, _)| d == id)).collect();
+        on.push(crate::model_annotations::drawn_rect(datum).is_some());
+        on
+    };
+    assert_eq!(drawn(&[]), [true; 4]);
+    assert_eq!(drawn(&["Plate"]), [false, true, true, false], "the distance still measures Block");
+    assert_eq!(drawn(&["Plate", "Block"]), [false; 4]);
+    assert_eq!(drawn(&["Block"]), [true, false, true, true]);
+    assert_eq!(drawn(&[]), [true; 4], "they come back");
+}
+
 /// RFC 0025 §4.6 (S1W): a weld's symbol is drawn on the model at its joint, from the weld's own
 /// record, and listed under Weld Symbols in the root's Annotations folder; that group's eye hides
 /// them all, one undo step.

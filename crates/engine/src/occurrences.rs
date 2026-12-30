@@ -1692,6 +1692,12 @@ impl Session {
         self.shows_every_body() || self.body_shown_among_hidden(name)
     }
 
+    /// Whether the view shows none of `bodies`, so an annotation on them goes with them. An
+    /// annotation on no body stays.
+    pub fn bodies_all_hidden(&self, bodies: &[String]) -> bool {
+        !bodies.is_empty() && bodies.iter().all(|body| !self.body_visible(body))
+    }
+
     /// Nothing can hide a body: no body, placement or folder is hidden and no sketch is open
     /// (an open sketch's model leaves out bodies that later features remove).
     #[inline]
