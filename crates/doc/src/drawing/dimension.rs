@@ -112,7 +112,7 @@ use super::centre_mark::MarkCircle;
 use super::coverage::{edge_makers, face_maker, measures_sketched};
 use super::flat_ref::{self, FlatFeatures, FlatPlace, FlatRef};
 use super::length_format::{LengthFormat, fractional_inches, rounded_to_fraction};
-use super::view::{MAX_BODY_BYTES, ResolvedView, ViewKind};
+use super::view::{MAX_BODY_BYTES, ReadViews, ResolvedView, ViewKind};
 use super::{Drawing, Units, add_by_id, in_id_order, require};
 use crate::config::MAX_REFERENCE_NAME_BYTES;
 use crate::construct::{MAX_VERTEX_EDGES, point_tolerance, shared_ends};
@@ -2923,12 +2923,13 @@ impl Document {
         let units = self.drawing_units(drawing);
         let number = drawing.dimension_number_format(units);
         let mut lookup = Lookup::new(self, model);
+        let mut views = ReadViews::new(drawing);
         wanted
             .iter()
             .map(|id| {
                 let d = drawing.dimension(*id).ok_or_else(|| DocError::Unknown(format!("dimension {}", ids::encode(*id))))?;
-                let view = drawing.resolve_view(d.view)?;
-                Ok(lookup.resolve(drawing, d, &view, units, d.length_format.unwrap_or(drawing.length_format), number))
+                let view = views.get(d.view)?;
+                Ok(lookup.resolve(drawing, d, view, units, d.length_format.unwrap_or(drawing.length_format), number))
             })
             .collect()
     }

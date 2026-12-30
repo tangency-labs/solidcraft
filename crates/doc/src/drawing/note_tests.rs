@@ -64,6 +64,17 @@ fn noted() -> (Drawing, [u64; 3]) {
     (d, added)
 }
 
+#[test]
+fn reading_notes_together_keeps_order_and_repeated_ids() {
+    let (d, [a, b, c]) = noted();
+    let (doc, model) = (Document::default(), Model::default());
+    let read = |ids: &[u64]| doc.resolve_notes(&model, &d, ids);
+    let ids = [c, b, b, a, c];
+    let separate: Vec<_> = ids.iter().flat_map(|id| read(&[*id]).unwrap()).collect();
+    assert_eq!(read(&ids).unwrap(), separate);
+    assert!(read(&[a, b, 0, c]).is_err());
+}
+
 fn file(d: &Drawing) -> Value {
     serde_json::from_str(&d.to_json().unwrap()).unwrap()
 }

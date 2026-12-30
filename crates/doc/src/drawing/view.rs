@@ -38,7 +38,7 @@
 
 use cad_geom::det::DetMath;
 use std::borrow::Cow;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use cad_values::{Plane, Vec2, Vec3};
@@ -988,6 +988,27 @@ fn inherited<T>(chain: &[&View], field: impl Fn(&ViewOverrides) -> Option<T>) ->
 /// [`inherited`], or the default `value` when no view of the chain sets it.
 fn or_default<T>(chain: &[&View], field: impl Fn(&ViewOverrides) -> Option<T>, value: T) -> Setting<T> {
     inherited(chain, field).unwrap_or(Setting { value, set_by: SetBy::Default })
+}
+
+/// Dimensions and leaders on one view share its basis and inherited settings. Resolve
+/// each view once for a batch, while the drawing is borrowed unchanged.
+pub(super) struct ReadViews<'a> {
+    drawing: &'a Drawing,
+    views: BTreeMap<u64, Box<ResolvedView>>,
+}
+
+impl<'a> ReadViews<'a> {
+    pub(super) fn new(drawing: &'a Drawing) -> Self {
+        Self { drawing, views: BTreeMap::new() }
+    }
+
+    pub(super) fn get(&mut self, id: u64) -> Result<&ResolvedView> {
+        use std::collections::btree_map::Entry;
+        Ok(match self.views.entry(id) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => entry.insert(Box::new(self.drawing.resolve_view(id)?)),
+        })
+    }
 }
 
 impl Drawing {

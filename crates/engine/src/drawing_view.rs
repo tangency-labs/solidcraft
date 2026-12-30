@@ -615,6 +615,24 @@ pub struct ViewSessions<'a> {
     copies: BTreeMap<Choice, std::result::Result<ViewCopy, Unmeasured>>,
 }
 
+/// Resolve each view once, even when its dimensions and notes alternate with another's.
+/// Views of the same state share the key, which can hold many joint values.
+fn records_by_state(records: &[(u64, u64)], mut choice: impl FnMut(u64) -> Choice) -> BTreeMap<Arc<Choice>, Vec<usize>> {
+    let mut views = BTreeMap::new();
+    let mut states: BTreeMap<Arc<Choice>, Vec<usize>> = BTreeMap::new();
+    for (at, &(_, view)) in records.iter().enumerate() {
+        let key = views.entry(view).or_insert_with(|| {
+            let state = choice(view);
+            match states.get_key_value(&state) {
+                Some((known, _)) => Arc::clone(known),
+                None => Arc::new(state),
+            }
+        });
+        states.entry(Arc::clone(key)).or_default().push(at);
+    }
+    states
+}
+
 impl<'a> ViewSessions<'a> {
     /// The views' sessions, where `placed` is the design as it places its parts.
     pub fn new(placed: &'a Session) -> ViewSessions<'a> {
@@ -694,11 +712,7 @@ impl<'a> ViewSessions<'a> {
         records: &[(u64, u64)],
         read: impl Fn(&solidcraft_doc::Document, &solidcraft_doc::Model, &Drawing, &[u64]) -> solidcraft_doc::Result<Vec<T>>,
     ) -> solidcraft_doc::Result<Vec<T>> {
-        let mut states: BTreeMap<Choice, Vec<usize>> = BTreeMap::new();
-        for (at, (_, view)) in records.iter().enumerate() {
-            let choice = d.resolve_view(*view).map(|view| self.choice(&view)).unwrap_or_default();
-            states.entry(choice).or_default().push(at);
-        }
+        let states = records_by_state(records, |id| d.resolve_view(id).map(|view| self.choice(&view)).unwrap_or_default());
         let mut out: Vec<Option<T>> = records.iter().map(|_| None).collect();
         let placed = self.placed;
         for (choice, ats) in states {
@@ -1683,6 +1697,19 @@ pub fn leaves(sheet: &Sheet, placed: &OnSheet, cmd: &str) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn consecutive_records_share_their_view_choice() {
+        let records = [(7, 3), (8, 3), (4, 9), (5, 9), (7, 3), (2, 0), (1, 0), (6, 4)];
+        let mut asked = Vec::new();
+        let groups = records_by_state(&records, |view| {
+            asked.push(view);
+            Choice { configuration: (view == 9).then_some(42), ..Choice::default() }
+        });
+        assert_eq!(asked, [3, 9, 0, 4]);
+        assert_eq!(groups[&Choice::default()], [0, 1, 4, 5, 6, 7]);
+        assert_eq!(groups[&Choice { configuration: Some(42), ..Choice::default() }], [2, 3]);
+    }
 
     /// A `source` path takes everything under it, `[]` only the design's own bodies, and a `hide`
     /// path wins over a `source` path above it.

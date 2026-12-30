@@ -42,7 +42,7 @@ use solidcraft_geom::paper::MAX_SIDE_MM;
 use super::by_id::Record;
 use super::dimension::{CentreEnd, Lookup, ModelEdge, ModelPoint, Reference, Status, check_edge, check_point};
 use super::hardware_callout::{self, HardwareRef};
-use super::view::kept_turn;
+use super::view::{ReadViews, kept_turn};
 use super::{Drawing, require};
 use crate::{DocError, Document, Model, Result, ids};
 
@@ -413,11 +413,12 @@ impl Document {
     pub fn resolve_notes(&self, model: &Model, drawing: &Drawing, wanted: &[u64]) -> Result<Vec<Resolved>> {
         let mut lookup = Lookup::new(self, model);
         let state = model.state();
+        let mut views = ReadViews::new(drawing);
         wanted
             .iter()
             .map(|id| {
                 let n = drawing.notes.by_id(*id).ok_or_else(|| DocError::Unknown(format!("note {}", ids::encode(*id))))?;
-                let basis = n.anchor.view().and_then(|v| drawing.resolve_view(v).ok().map(|r| r.basis));
+                let basis = n.anchor.view().and_then(|v| views.get(v).ok().map(|r| r.basis));
                 let anchor = n.anchor.end(&mut lookup, drawing, basis.as_ref());
                 let mut branch = |branch: &Branch| match branch {
                     Branch::Edge(edge) => End::edge(&mut lookup, edge, None),
