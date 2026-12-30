@@ -59,6 +59,38 @@ fn lofts_between_a_circle_and_a_polygon_shell_to_the_volumes_of_0_69_0() {
     ]);
 }
 
+/// #13701: a 40 mm square lofted over 40 mm to a circle of radius 10, shelled to 0.5 mm with the
+/// circle open. It was refused once ("Bad CurveCusp").
+///
+/// The volume is a quadrature without the kernel. Each side of the loft is ruled from a side of
+/// the square to a rational quarter circle, and the inside of the wall is that surface moved in by
+/// 0.5 along its normals, up to the planes through the axis and the square's corners. The rulings run
+/// on past the circle, by up to 0.5 % of their length, so that the inside reaches z = 40. The hollow is the
+/// integral of its r^2 / 2 round the axis and over z from 0.5 to 40, 32076.164866 mm3 with 20, 40
+/// and 80 Gauss points each way, and the loft 35080.725116. The kernel fits the inside by splines and
+/// comes out 0.0005 mm3 above this. The bound, 0.002 mm3, is a mean of 5e-7 mm of wall over the
+/// 4340 mm2 of the four inner sides.
+///
+/// Faces: four sides outside and four inside, two floors and the rim.
+#[test]
+fn a_square_lofted_to_a_circle_shells_thin_to_its_quadrature() {
+    let mut s = crate::session();
+    sketch(&mut s, &Rectangle(20.0, 20.0), 0.0);
+    sketch(&mut s, &Circle(10.0), 40.0);
+    run(&mut s, "solid.loft", json!({"sections": [{"sketch": "Sketch1"}, {"sketch": "Sketch2"}]}));
+    run(&mut s, "solid.shell", json!({"faces": [[0, 0, 40]], "thickness": 0.5}));
+    let said = run(&mut s, "inspect.measure", json!({}));
+    assert_eq!(said["bodies"].as_array().unwrap().len(), 1, "{said}");
+    let body = &said["bodies"][0];
+    let got = body["volume_mm3"].as_f64().unwrap();
+    let want = 35080.725116 - 32076.164866;
+    assert!((got - want).abs() < 0.002, "{got} mm³, not {want}");
+    assert_eq!(body["closed"], Value::Bool(true), "{said}");
+    assert_eq!([&body["faces"], &body["edges"], &body["vertices"]], [&json!(11), &json!(24), &json!(16)], "{said}");
+    let valid = solidcraft_kernel::validity(&s.model.state().bodies[0].body);
+    assert!(valid.ok(), "{valid:?}");
+}
+
 /// Walls 0.69.0 refused: here the halves pointing different ways are the ones that build, so
 /// what #36869 needs may not be asked of every shell.
 #[test]
@@ -274,18 +306,18 @@ fn a_slice_of_a_low_cone_shells_at_every_wall() {
 
 /// `loft-shell-wall-refused-0.70.0.sc` was saved by the SolidCraft 0.70.0 release CLI: the first
 /// loft above, its wall the parameter `wall`, built at 0.5 mm and then changed to 2 mm, which
-/// 0.70.0 refused. Opened, the part is shown as saved, unshelled; the rebuild says it came out
-/// differently, and Undo shows the wall.
+/// 0.70.0 refused. Opened, the part is shown with its wall, the note naming the step that builds
+/// now, and Undo shows it as saved, unshelled.
 #[test]
 fn a_wall_refused_by_0_70_0_builds_when_its_design_is_opened() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/loft-shell-wall-refused-0.70.0.sc");
     let mut s = crate::session();
     let said = run(&mut s, "doc.open", json!({"path": path})).to_string();
     let volume = |s: &mut crate::Session| run(s, "inspect.measure", json!({}))["bodies"][0]["volume_mm3"].as_f64().unwrap();
+    crate::tests::rebuilt_then_undone(&mut s, &said, "Body1");
     let unshelled = volume(&mut s);
     assert!((unshelled - 2285.1128).abs() < 2e-4, "{unshelled}");
-    assert!(said.contains("came out differently") && said.contains("Undo"), "{said}");
-    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.redo", json!({}));
     let walled = volume(&mut s);
     assert!((walled - 901.3672).abs() < 2e-4, "{walled}");
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);

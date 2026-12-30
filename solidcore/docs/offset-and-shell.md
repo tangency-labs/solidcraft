@@ -333,8 +333,10 @@ extension the kernel names as working, where it reaches the operation unwrapped 
 symmetric thicken, a refusal `offset_brep` returns before its executive runs (such as
 `DistanceUnresolved`) and the
 merge check's `Unsound` reach ops with their reasons; what the executive itself fails with is
-wrapped in a failure of its own (`collapse_offset_status`), so ops sees no offset reason there and
-passes the kernel's status. That mapping is open.
+wrapped in a failure of its own (`collapse_offset_status`); ops types it by the first offset
+reason in that failure's chain of causes (`typed`), so a whole-body offset that moves a vertex past
+an edge's end is refused as `EdgeVanishes`, not as a bare `SM_ERR` (solidcraft#27107). A wrapped
+failure with no offset reason in its causes still passes the kernel's status.
 
 ### 4.3 Room for an inward wall
 
@@ -455,8 +457,23 @@ radius, so once it is negative at the sunk root it is negative at every radius o
 (`section_order.rs`, `Band::closed_at_inner_land`). The mitred cavity is then the inset of the
 rod's core, the cylinder of the root radius between the same caps, and the offset is made from that
 core; the shell's outer operand keeps the thread. The scope is a rod of one single-start thread on
-a coordinate direction that runs from one flat cap to the other. A thread on part of a rod or on a
-larger body, or a wall that leaves some of the ridge, takes the ordinary offset.
+a coordinate direction that runs from one flat cap to the other.
+
+A thread that stands on a flat face of a larger body, or whose free end has a chamfer, is taken off
+the same way (`screw_reach/thread_off.rs`): the body is closed over its foot, the core is put there,
+cut by the chamfer where that reaches into the root, and the offset is made from the result. That
+nothing of the ridge is left is read off its width there. With `g` the width at the root's radius
+and `m1`, `m2` the slopes at which its two flanks close in outwards, a wall `t` leaves nothing once
+`g < t (sqrt(1 + m1^2) - m1 + sqrt(1 + m2^2) - m2)`, for an axis in any direction and for a wall
+that nearly fills the root. A thread that ends in a shank or lines a hole, or a wall that leaves some
+of the ridge, takes the ordinary offset.
+
+A round pocket that breaks out through the rim of a curved face, such as a notch down the side of a
+dome, can break through further on in the inset than on the body: the inset then has edges the body
+has not. Where the offset is refused for that, the shell fills the pocket, hollows what is left, and
+cuts the pocket, grown by the wall, out of that hollow (`broken_pocket.rs`). The filled body less
+the pocket must have the body's volume again, and no wall of the result may be thinner than asked;
+otherwise the refusal stands.
 
 The rod may hold other faces, such as a socket, slots or a bore in an end. None of them may lie
 beside a flank, and each must lie inside the root land's cylinder, which is proved on the face's
@@ -774,10 +791,26 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   on the plane along the mated edge, so it crosses the plane a second time away from it (the
   far side of a cylinder lying through the plane), and the merge finds that cut
   (`opening_cuts_again`, `p1.rs`). When it leaves two or more finite regions,
-  an inset solid offset keeps those `cavity::is_cavity_region` finds cavity: a region with a face
+  an inset solid offset keeps those `cavity::region_sides` finds cavity: a region with a face
   that has the input's face one wall behind it and none with it one wall ahead (a point solve
   along the normal). If all or none are cavity, every region is kept. This is a local test, not
-  S4's winding number.
+  S4's winding number. The inset of a whole solid (no open face) also drops every region turned
+  inside out, a lone one too: past half the body's thickness its two sides' offsets pass through
+  each other and close one. A face of such a region has the input's face one wall ahead, so the
+  points of the region beside it are nearer the input than the wall, which no point of an inset
+  is. With no other region the inset is empty.
+- **A wall carried on past its floor** (`crossing_loops.rs`, `extend_walls_across`). Two pockets
+  with floors at different heights overlap, and a corner c of the deeper one stands on the higher
+  one's floor just short of that pocket's wall W. The insets of the two walls at c meet at a mitre,
+  which moves out by more than the wall t, and can pass W's inset W'. The floor's inset is
+  then cut there, and W' runs on below it as a strip, to cut the corner off. The strip was t wide,
+  so with the deeper floor more than about t lower the cavity stayed open below its end and the
+  shell was refused. It is now as wide as the corner needs: down to where the insets of the
+  corner's two walls meet that of the face their edge ends on (`reach/deep_corner.rs`, solved
+  from the input's planes; only planes are read). The piece cut off lies beyond W', which is
+  farther than t from the deeper pocket too, c being on W's open side, so no wall comes out
+  thinner than t (`a_deeper_pockets_corner_that_passes_the_wall_beside_it_is_cut_off_to_its_floor`,
+  `solidcore-ops/tests/shell_slots_meet.rs`).
 - **A corner of four faces** opens in the offset into two corners and an edge between them
   (`corner_split` for four planes with their edges all convex, `curved_corner_split` where a face
   is curved, `step_gaps.rs`). Which two faces that edge joins, the offsets decide: each end is
@@ -834,6 +867,19 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   are asked only until one lies in the hollow), and one so narrow beside the wall that some wall
   run on holds every point in it
   (`a_shell_never_comes_out_without_its_main_hollow`, `solidcore-ops/src/offset/tests.rs`).
+- **A ledge narrower than the wall, beside an opening** (`offset_executive/narrow_ledge.rs`).
+  Where an open face stands on a flat ledge and a side turns down from the
+  ledge's other end, nearer than the wall, the side's inset passes the opening, and the piece of the
+  ledge's inset between them winds round the other way. It is under the opening, so it was kept
+  as a floor of the hollow, and left the hollow nearer to the side than the wall. The hollow
+  ends at the ledge's own level there: the piece is moved back to it, and the side's inset is
+  carried on up to it. Where two such ledges meet, as at a rib flush with the side, both move,
+  with the line they share. Only planes square on the ledge are read, and only where the side's
+  wall runs straight on: a rib whose front stands elsewhere than the side makes a corner no
+  straight piece closes, and is left as it was. `wall_room::wall_kept` lets the hollow be as near to
+  the side as the ledge is wide, at the edge the two share and nowhere else
+  (`a_lid_opened_beside_a_window_keeps_its_wall_over_the_ledge_between_them`,
+  `solidcore-ops/tests/shell_leg_beside_slot.rs`).
 - **The loop gaps** (`offset_executive/step_gaps.rs`, `close_loop_gaps`): where an input vertex's
   faces' offsets do not meet in one point, a face's loop has a gap between its two edges at the
   vertex. Where the gap's end lies on the other edge, that edge is trimmed to it and the vertex
@@ -947,7 +993,32 @@ cardinal axis is), the cut is on the kept face's side: the kept round is not con
 its old edge, and the moved one runs on to meet it. Any other pair of curved faces, or a step
 of the proof that fails, stays refused (`OffsetFailure::TangentBranchUncertified`). An edge mated next to such a tangent edge, once that one is
 mated, ends at its new vertex (a lamina edge still ends at its vertex's image); where that vertex
-is not on the edge's curve, the mate is refused (`OffsetFailure::TangentEndOffCurve`).
+is not on the edge's curve, the mate is refused (`OffsetFailure::TangentEndOffCurve`), unless
+the corner opens there.
+
+**A corner that opens beside a crossing tangent edge.** Four faces meet in one point where a rib
+as long as the flat it stands on ends on the line where the flat runs into a round: the flat, the
+round, the rib's side and its end. With the flat kept and the round grown they no longer do, and
+the vertex opens into two with an edge between them (`opening_corner`,
+`offset_geometry_creation.rs`). The crossing edge ends on the rib's side, the new edge is an arc
+of the round on that side, and the edges of the rib's end stop where the round meets the side.
+
+Both corners have to go back to the old vertex as the move goes to nothing. The plane and the
+round cross at a distance d from the old edge that goes with the root of the move, and the other
+faces move with the move itself. A face with normal n through the vertex so cuts the crossing
+edge d |n·w| / |n·t| along the old edge from the vertex, with w across the old edge and t along
+it. The corner opens this way where that is less for the face beside the flat than for the face
+beside the round. The choice depends on the input alone, not on the angle or the hinge.
+
+It opens only where the crossing edge and the edge across the vertex are both convex and the other
+two concave, or the other way round (a slot in the wall of a pocket). A groove in the rib's place
+has its side facing the other way: it cannot cover the step between the two corners, and the draft
+stays refused. The old edge has to be straight. The loops of the two faces along the new edge are
+closed on their section, not its chord (`close_loop_gap`, `step_gaps.rs`).
+
+A plane parallel to a cone's axis cuts it along one hyperbola, on both sides of the old edge. A
+neighbour's surface cuts that curve once on each side, equally far from the old vertex. Beside a
+straight old edge the mate takes the cut on the side the edge lies on (`trim_extended_edge_ends`).
 
 **A face that slides along its walls.** A half ball that ends a pin, or the half-round bottom of a
 slot, touches its walls along their common edges, so those edges cannot be found again as
@@ -1189,6 +1260,19 @@ the move keeps one step. Nor is any closing at or beyond the height where anothe
 a face that stays (a step's lower top raised with the floor reaches the upper top as the chamfer
 closes): moved there first, the two tops would merge and the next pass would carry the upper top
 on.
+
+**A chamfer that ends on the moved face** (`chamfers_ending_on`, `offset_faces.rs`). A chamfer that
+holds its setback along an edge whose angle changes (the rim of a hole in a slope) lies on a net
+fitted between its two ends. Its definition holds at each station of its edge, and past its end there
+is no edge to go by: carried on, the net runs on straight and leaves the size it was made to. So
+where a flat face it ends on, and does not roll on, moves away from it, and no other blend follows
+the face, the chamfer is taken off, the sharp edge grows with the faces beside it, and the chamfer
+is put back at the setback its definition states, not one measured off its face. Its supports are
+told by its edges' distance to the definition's supports. Each face put back must hold that setback
+again (`held_setback`); where it does not, or the chamfer does not come off or go back, the move is
+made with the net carried on, as before. A move towards the chamfer trims it, which needs none of
+this, and takes it off only where the trim is refused. Two setbacks that differ, or a distance and
+an angle, are not taken off yet.
 
 **A hole the moved face's wall passes through** (#24675). A cone's top raised with a hole in it
 or in its round: the narrowing wall reaches inside the hole on the way, so the hole's rim and the
@@ -1483,6 +1567,23 @@ whole rim leaves the cavity closed, as in a rib the wall fills
 runs, where a face beyond P that does not stand on O comes nearer to P than the wall: the second
 inset does not know it and could leave less than the wall below it.
 
+**A hollow that closes before it reaches an opening** (`offset_executive/closed_short.rs`). The
+open face O is a disc on a plane P, and the face N round it is a sphere of radius R or a cone that
+narrows towards P. N's inset ends `R - t` from the ball's centre, or in a tip that lies
+`t / sin α` before the cone's own, α its semi-angle. Once that end lies on the body's side of P,
+the hollow has no point on O, but an offset that keeps N's loops still gave its inset a rim there
+and was refused. The event is decided from those two lengths, once the ordinary offset was refused
+(many such cones build without this, and stay as they are). The body is then completed past O with the rest of the ball or the cone, and its inset is the cavity: past
+P the completed body has no wall but N's own, whose inset ends below P. O stays whole, and the
+hollow is closed unless another opening reaches it. The check that every opening is open
+(`wall_room::opening_lost`) leaves out a face with this proof. The construction declines, and the
+shell stays refused, where N's inset only touches P (no wall is left in that point) and where the
+body reaches past P. So it stays where the inset lost the point it ends in (`wall_room::hollow_ends_at`):
+the wall of a hole across the body can part that end from the rest of the hollow. Flat faces round O need none of this: their insets are mated across it
+(`a_ball_opened_where_its_hollow_does_not_reach_is_shelled`,
+`a_cone_opened_past_the_tip_of_its_hollow_is_shelled`,
+`solidcore-ops/tests/shell_narrow_faces.rs`).
+
 **A strip beside an opening that its inset runs backwards** (`eliminated_strip::beside_opening`).
 A plane strip P has a reflex edge with an open face N2, which stays, and a convex edge with a face
 N1, which is inset. From some wall on, P' meets N2's plane past N1', and the cavity built from it
@@ -1611,6 +1712,25 @@ face it stands on is kept. A feature on an open face leaves the refusal as it wa
 Under a feature taken off, the wall may not come out thicker than asked (`thicker_under_a_cap`).
 That is measured to the faces that stay closed only: an open face is no outside of the wall
 (solidcraft#43217).
+
+Round bosses that overlap keep their hollows joined only while the wall leaves their insets
+crossing. Past that each boss holds a column of its own, and a shared top would need a disc for
+each, which the offset cannot make: it keeps every face's loops. For bosses in a row or a tree,
+`shell_with_parted_columns` takes them off, shells the rest, joins them back on solid and cuts the
+columns out. `parted_row` first proves that every point of a column is at least the wall from every
+face. It leaves alone a ring of bosses, insets that just touch, and a body that is no manifold
+solid because two bosses only touch along a line (`bosses_whose_insets_part_get_a_hollow_each`,
+`solidcore-ops/src/offset/tests.rs`).
+
+**The parts of an opened flat end** (`offset/flat_ends.rs`, `Body::rest_of_flat_ends`). Two bars
+from one point that still overlap at their far ends each pass through the other's flat end, so each
+end is two flat faces on one plane that meet at two corners only. Opened at the large faces alone,
+the shell would keep the small ones, and the narrow strips between them, as a lid that touches the
+other walls at corners only. The query gives the faces that lie on the plane of an opened face,
+face the same way and touch it at corners only. It also says when no lid can be made: every closed
+face joined to them across edges stands on an opened face, flat or ruled, and rises over it by no
+more than the wall takes off the height of a level face there. Under such a face the wall holds
+nothing. The query changes no shell; a caller uses it to say which faces to open as well.
 
 **An edge through a point where its two offset faces touch** (`ContactReadings::keeping_edges_whole`,
 solidcraft#37302). Two sides of a loft can turn from meeting convexly to meeting concavely along
@@ -1796,7 +1916,7 @@ local operation.
   one that only touches its side, is the cause. A local operation uses its fixed bound instead.
 - **Check the side and the regions.** A face use opposite its surface negates the distance
   (`faceuse_offset_with_backend`). An inset that keeps a sliver region: check
-  `cavity::is_cavity_region`'s verdict for each finite region of the merge (asked only with two
+  `cavity::region_sides`' verdict for each finite region of the merge (a shell asks only with two
   or more finite regions, §5.2).
 - **Look at the tolerances.** Edge tolerances far above the body's after an offset mean a face
   was built across a collapse or a fold; run `cargo run --release -p diagnostics -- FILE.smb --out
