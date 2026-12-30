@@ -1,1 +1,1 @@
-blend: a chamfer or round wider than the flat face beside its edge builds on a long part, 593 mm and more, where it was refused or went on to the edge's other face (#41439)
+blend: a chamfer or round wider than the flat face beside its edge builds on a long part, 593 mm and more, where it was refused or went on to the edge's other face; not beside a hole or a wall that stands at an angle to that face, where it stays as it was (#41439)
