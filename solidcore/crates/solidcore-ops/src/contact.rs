@@ -21,7 +21,7 @@ use solidcore::topology::brep::p3::brep_copy;
 use solidcore::topology::Brep;
 use solidcore::Point3;
 
-use crate::body::Body;
+use crate::body::{Body, BodyStamp};
 use crate::order::Order;
 use crate::session::{run_on, with_body, Answer};
 use crate::{Error, Result};
@@ -43,19 +43,20 @@ pub struct Gap {
 }
 
 /// What the kernel made ready of a body for its gaps at many placements ([`Body::placed_gap`]),
-/// kept from one measurement to the next. Empty until the first; one that is in use elsewhere is
-/// made again.
+/// kept from one measurement to the next. Empty until the first; one that is in use elsewhere, or
+/// was made of another body or of this one before a change, is made again.
 #[derive(Default)]
-pub struct GapReady(Mutex<Option<GapBody>>);
+pub struct GapReady(Mutex<Option<(BodyStamp, GapBody)>>);
 
 impl GapReady {
-    fn take(&self) -> Option<GapBody> {
-        self.0.lock().ok()?.take()
+    fn take(&self, now: &BodyStamp) -> Option<GapBody> {
+        let (of, body) = self.0.lock().ok()?.take()?;
+        (of == *now).then_some(body)
     }
 
-    fn keep(&self, body: Option<GapBody>) {
+    fn keep(&self, now: BodyStamp, body: Option<GapBody>) {
         if let Ok(mut held) = self.0.lock() {
-            *held = body;
+            *held = body.map(|body| (now, body));
         }
     }
 }
@@ -271,9 +272,8 @@ impl Body {
     }
 
     /// [`Body::solid_gap`] with what was made ready of the two bodies at other placements. The two
-    /// stay in their own frames, so nothing of them is moved or made again. Where the last digit is
-    /// asked for first ([`GapPlacement::settles_at_once`] is false) and this does not have it,
-    /// [`Body::solid_gap`] goes on.
+    /// stay in their own frames, so nothing of them is moved or made again. A gap this does not
+    /// decide is left to [`Body::solid_gap`], which has the closed forms and moves both bodies.
     ///
     /// # Errors
     /// Those of [`Body::solid_gap`].
@@ -286,7 +286,8 @@ impl Body {
     ) -> Result<Option<PlacedGap>> {
         const CALL: &str = "contact::placed_gap";
         poisoned(&[self, other])?;
-        let (mut a, mut b) = (ready.take(), other_ready.take());
+        let (now, other_now) = (self.stamp(), other.stamp());
+        let (mut a, mut b) = (ready.take(&now), other_ready.take(&other_now));
         let contact = with_contact_fuel(CALL, remaining, || {
             run_on(CALL, &[("a", self), ("b", other)], |k| {
                 for (body, made) in [(self, &mut a), (other, &mut b)] {
@@ -301,14 +302,10 @@ impl Body {
                 }
             })
         });
-        ready.keep(a);
-        other_ready.keep(b);
+        ready.keep(now, a);
+        other_ready.keep(other_now, b);
         let contact = match contact? {
-            Some(contact)
-                if placement.settles_at_once() || contact.verdict != Verdict::Undecided =>
-            {
-                contact
-            }
+            Some(contact) if contact.verdict != Verdict::Undecided => contact,
             _ => return self.solid_gap(other, placement, remaining),
         };
         placement

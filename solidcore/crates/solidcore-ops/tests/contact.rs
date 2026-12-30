@@ -35,6 +35,38 @@ fn boxes_one_apart_do_not_meet_and_their_distance_is_one() {
 }
 
 #[test]
+fn a_gap_after_a_body_moved_is_not_read_from_what_was_kept_of_it() {
+    use solidcore_ops::contact::{GapPlacement, GapReady};
+    all_fixes();
+    let still = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    let mut moved = still;
+    moved[3][0] = 2.0;
+    let a = make_box([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]).unwrap();
+    let b = make_sphere([3.0, 0.5, 0.5], 1.0).unwrap(); // 1 from the box
+    let near = make_sphere([2.5, 0.5, 0.5], 1.0).unwrap(); // 0.5 from it
+    let (of_a, of_b) = (GapReady::default(), GapReady::default());
+    let placement = GapPlacement::new(&still, &still, 1e-6, f64::INFINITY)
+        .unwrap()
+        .settling_for(1e-3, 0);
+    let gap = |b: &solidcore_ops::Body| {
+        a.placed_gap(&of_a, (b, &of_b), &placement, &mut 1_000_000)
+            .unwrap()
+            .unwrap()
+            .into_parts()
+            .0
+    };
+    assert!((gap(&b) - 1.0).abs() <= 1e-3);
+    b.transform(&moved).unwrap();
+    assert!((gap(&b) - 3.0).abs() <= 1e-3, "{}", gap(&b));
+    assert!((gap(&near) - 0.5).abs() <= 1e-3, "{}", gap(&near));
+}
+
+#[test]
 fn a_body_meets_itself_and_one_it_encloses() {
     all_fixes();
     let a = make_box([0.0, 0.0, 0.0], [3.0, 3.0, 3.0]).unwrap();

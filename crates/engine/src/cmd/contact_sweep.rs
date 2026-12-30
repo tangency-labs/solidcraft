@@ -27,7 +27,7 @@ const MAX_PLACEMENTS: usize = 4096;
 const MAX_BODIES: usize = 256;
 const MAX_TRIANGLES: usize = 50_000;
 const MAX_WORK: usize = 50_000_000;
-/// How long the search for a pair's gap goes for the last digit before it settles
+/// How many steps the search for a pair's gap goes for the last digit before it settles
 /// for a wider tolerance ([`ContactGeometry::gaps`]).
 const SOLID_GAP_POLLS: usize = 512;
 /// Bound the sum of those searches across the sweep.
