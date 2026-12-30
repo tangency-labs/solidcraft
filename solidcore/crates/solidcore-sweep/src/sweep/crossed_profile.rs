@@ -5,6 +5,8 @@
 //! wrong side. A crossing cuts the profile into two lobes that run opposite ways round, and the
 //! sweep's volume is the one less the other: right to within twice the smaller. Where that is next
 //! to nothing the profile sweeps to what it is drawn round; where it is not, no solid is meant.
+//! A lobe hardly wider than the tolerance is next to nothing too, however small the rest is: beside
+//! a corner of a small area it is the same hair.
 
 use crate::curve::curve::p2::CurveKind;
 use crate::curve::curve::Curve;
@@ -17,6 +19,9 @@ use super::skin_flat_walls::SidesMet;
 /// The share of the larger lobe up to which the smaller one is next to nothing.
 const SLIGHT: f64 = 1e-4;
 
+/// How wide, in tolerances, a lobe is on average that is next to nothing beside any other.
+const THIN: f64 = 10.0;
+
 /// The fewest chords a stretch of a curve is measured by; a spline has as many again for each of
 /// its knots.
 const CHORDS: u32 = 64;
@@ -26,7 +31,7 @@ const CHORDS: u32 = 64;
 pub(super) enum Crossed {
     /// They do not.
     No,
-    /// Each crossing cuts off a lobe next to nothing beside the rest ([`SLIGHT`]), or is of curves
+    /// Each crossing cuts off a lobe next to nothing beside the rest ([`SLIGHT`], [`THIN`]), or is of curves
     /// that close no loop, which have no lobes.
     Slightly,
     /// Some crossing leaves two lobes that both count.
@@ -39,6 +44,8 @@ pub(super) struct Loops {
     of: Vec<Option<(usize, bool)>>,
     /// Each loop's area times its normal.
     areas: Vec<Vec3>,
+    /// Within which two ends are one.
+    tol: f64,
 }
 
 impl Loops {
@@ -91,7 +98,7 @@ impl Loops {
             }
             areas.push(area);
         }
-        Ok(Self { of, areas })
+        Ok(Self { of, areas, tol })
     }
 
     fn area(&self, of: (usize, bool)) -> Vec3 {
@@ -126,6 +133,8 @@ impl Loops {
             };
             let from = point(k, a, a0)?;
             let lobe = swept_from(k, a, a0, a1, from)? + swept_from(k, b, b1, b0, from)?;
+            let across = from.distance(point(k, a, a1)?);
+            let thin = lobe.length() <= THIN * self.tol * across;
             let (smaller, larger) = if of_a.0 != of_b.0 {
                 let [of_a, of_b] = [self.area(of_a), self.area(of_b)].map(Vec3::length);
                 (lobe.length(), of_a.min(of_b))
@@ -138,7 +147,7 @@ impl Loops {
                 let (lobe, rest) = (lobe.length(), rest.length());
                 (lobe.min(rest), lobe.max(rest))
             };
-            slight.push(smaller <= SLIGHT * larger);
+            slight.push(thin || smaller <= SLIGHT * larger);
         }
         let is_slight = |i: usize| slight.get(i).copied().unwrap_or(false);
         let clear = (shared.iter().enumerate())

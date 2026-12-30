@@ -24051,3 +24051,22 @@ fn splines_that_cross_beside_their_corner_and_again_extrude_to_both_areas() {
     let v = volume(&mut s);
     assert!(rel(v, 411.0933) < 1e-4, "{v}");
 }
+
+/// The same where the second area is a sliver, 0.00014 mm² beside 2.24448 mm², both by the integrals of
+/// the curves: the hair cut off at the corner is a ten-thousandth of the sliver, and it is extruded too.
+#[test]
+fn a_sliver_beside_a_crossed_corner_is_extruded_with_the_rest() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane":"XY","name":"S"}));
+    for points in [
+        [[0.0, 0.0], [0.014837, 0.019921], [4.188773, 1.835583], [6.981288, 0.0]],
+        [[6.981288, 0.0], [4.188773, 0.629988], [0.257716, 0.199514], [0.0, 0.0]],
+    ] {
+        run(&mut s, "sketch.spline.control_point", json!({"points":points,"degree":3}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch":"S","distance":12.343,"body_name":"B","operation":"new"}));
+    // Without the sliver it is 27.703660, 6.4e-5 less.
+    let v = volume(&mut s);
+    assert!(rel(v, 27.705_434) < 1e-6, "{v}");
+}
