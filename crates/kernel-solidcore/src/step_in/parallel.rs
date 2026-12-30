@@ -419,8 +419,18 @@ fn prepare_certified(ex: &Exchange, job: &Job) -> Prepared {
             Source::Item { item, .. } | Source::LegacyItem { item, .. } => span.arg("item", format_args!("#{item}")),
             Source::Oriented(_) => span,
         };
-        let missing = body.unmeshed_display_faces();
+        // The check plans the part within the import's token, which the mesher asks in its long
+        // loops: Cancel stops it there. A check the token stopped counted nothing, so the part is
+        // the import's stop, as a part the workers never started is.
+        let stop = solidcraft_smlib::stop::token();
+        let missing = match &stop {
+            Some(token) => solidcore_tess::cancel::within(token, || body.unmeshed_display_faces()),
+            None => body.unmeshed_display_faces(),
+        };
         drop(_span);
+        if stop.is_some_and(|token| token.is_cancelled()) {
+            return Err(Failure { read: true, msg: "STEP import cancelled".into() });
+        }
         (body, missing)
     } else {
         (body, 0)

@@ -29,6 +29,7 @@
 //! Library code never panics, unwraps or indexes on input-derived data: a face the planner
 //! cannot mesh is named in its [`PlanStats`], and the rest of the body is meshed.
 
+pub mod cancel;
 mod curve;
 pub mod eval;
 #[cfg(test)]
@@ -131,6 +132,11 @@ pub enum TessError {
         /// The vertices numbered or asked for so far (more than `u32::MAX`).
         vertices: usize,
     },
+    /// The token the plan was made within ([`cancel::within`]) stopped it before it was made:
+    /// cancelled, or its fuel spent. Not a defect of the record: nothing of the plan is kept, and
+    /// the same call made again outside the token plans the body in full.
+    #[error("the operation failed: {0}")]
+    Stopped(String),
 }
 
 /// The mesher's result.

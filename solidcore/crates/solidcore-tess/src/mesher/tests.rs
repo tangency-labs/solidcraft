@@ -250,6 +250,107 @@ fn a_weld_on_one_face_leaves_another_face_crossing_itself_to_be_split() {
     assert!(refused.is_empty(), "{refused:?}");
 }
 
+/// The square [-3, 3] x [-3, 3] of the plane z = 0 less two round holes of radius 0.5 about
+/// (0, 0) and (1 - `overlap`, 0): for `overlap` > 0 the holes' circles cross each other at two
+/// points a hair apart, where they meet at an angle of about 2 sqrt(overlap) radians, so their
+/// loops cross (a face whose loops cross, as a file whose holes overlap by less than its
+/// accuracy gives). Each circle starts at its point on +x and turns counter-clockwise, as the
+/// quadratic rational curve on nine control points (the side midpoints of its box at weight 1,
+/// the corners at weight 1/sqrt 2), used clockwise by its hole.
+fn circle_holes_crossing(overlap: f64) -> brep::Brep {
+    let tol = 1e-5;
+    let knots = vec![0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0];
+    let outer = [[-3.0, -3.0], [3.0, -3.0], [3.0, 3.0], [-3.0, 3.0]];
+    let mut vertices: Vec<brep::Vertex> = outer.iter().map(|p| brep::Vertex { point: [p[0], p[1], 0.0], tolerance: tol }).collect();
+    let mut edges = Vec::new();
+    let mut sides = Vec::new();
+    for (position, (a, b)) in (0u32..).zip(outer.iter().zip(outer.iter().cycle().skip(1))) {
+        edges.push(brep::Edge {
+            curve: Curve::Line { start: [a[0], a[1], 0.0], end: [b[0], b[1], 0.0] },
+            nurbs: None,
+            interval: [0.0, 1.0],
+            vertices: [position, (position + 1) % 4],
+            tolerance: tol,
+            uses: vec![brep::EdgeUseRef { face: 0, r#loop: 0, position, upper: false }],
+        });
+        sides.push(brep::OrientedEdge { edge: position, forward: true, pcurve: brep::Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![*a, *b] }.into() });
+    }
+    let mut loops = vec![Loop::Edges { edges: sides }];
+    // Right, top, left, bottom, right again: the side midpoints in the circle's turning order.
+    let dirs = [[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0], [0.0, -1.0], [1.0, 0.0]];
+    for (hole, centre) in (1u32..).zip([[0.0, 0.0], [1.0 - overlap, 0.0]]) {
+        let control: Vec<[f64; 3]> = (0..9)
+            .map(|i| {
+                let (p, q) = (dirs[i / 2], dirs[i.div_ceil(2)]);
+                let w = if i % 2 == 0 { 1.0 } else { std::f64::consts::FRAC_1_SQRT_2 };
+                let (x, y) = if i % 2 == 0 { (p[0], p[1]) } else { (p[0] + q[0], p[1] + q[1]) };
+                [(centre[0] + 0.5 * x) * w, (centre[1] + 0.5 * y) * w, w]
+            })
+            .collect();
+        let vertex = u32::try_from(vertices.len()).unwrap();
+        vertices.push(brep::Vertex { point: [centre[0] + 0.5, centre[1], 0.0], tolerance: tol });
+        edges.push(brep::Edge {
+            curve: Curve::Circle { frame: brep::Frame { origin: [centre[0], centre[1], 0.0], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] }, radius: 0.5 },
+            nurbs: Some(Curve::RationalSpline { knots: knots.clone(), homogeneous: control.iter().map(|c| [c[0], c[1], 0.0, c[2]]).collect() }.into()),
+            interval: [0.0, 1.0],
+            vertices: [vertex, vertex],
+            tolerance: tol,
+            uses: vec![brep::EdgeUseRef { face: 0, r#loop: hole, position: 0, upper: true }],
+        });
+        let edge = u32::try_from(edges.len() - 1).unwrap();
+        loops.push(Loop::Edges { edges: vec![brep::OrientedEdge { edge, forward: false, pcurve: brep::Curve2::RationalSpline { knots: knots.clone(), homogeneous: control }.into() }] });
+    }
+    brep::Brep {
+        version: brep::VERSION,
+        tolerance: 2.0 * tol,
+        regions: vec![brep::Region { shells: vec![0], void: false }],
+        shells: vec![Shell::Faces { faces: vec![brep::OrientedFace { face: 0, forward: true }], wires: Vec::new() }],
+        faces: vec![brep::Face {
+            surface: brep::Surface::Plane { origin: [0.0; 3], u_axis: [1.0, 0.0, 0.0], v_axis: [0.0, 1.0, 0.0] },
+            nurbs: None,
+            domain: [[-3.0, 3.0], [-3.0, 3.0]],
+            loops,
+        }],
+        edges,
+        vertices,
+    }
+}
+
+/// A plan made within a cancel token ([`crate::cancel::within`]) asks it in its long loops, and
+/// a token cancelled at any one of its asks stops the plan at that very ask: the plan is the stop,
+/// and the token is asked no more. Two bodies whose plans untangle a face: the lune beside the
+/// touching holes ([`circle_holes_touching_and_a_lune`]), whose chords cross and are parted by
+/// splitting them, and the holes whose circles cross ([`circle_holes_crossing`] by 1e-6, far
+/// within the chord 5e-4), which splitting cannot part: their untangling runs all its rounds and
+/// then snaps the touches, asking before it searches the face's nodes for each crossing chord. A
+/// token that only counts its asks ([`CancelToken::after_polls`] at `u64::MAX`) leaves each plan
+/// as it is without one.
+#[test]
+fn a_plan_stops_at_the_ask_its_token_is_cancelled_at() {
+    use crate::cancel::{CancelToken, within};
+    let t = crate::MeshTolerance::display(5e-4);
+    for (name, b, loops) in [
+        ("the lune", circle_holes_touching_and_a_lune(-1e-9), &["untangle"][..]),
+        ("the crossing holes", circle_holes_crossing(1e-6), &["untangle", "snap_touches"][..]),
+    ] {
+        let free = plan(&b, &t, 1.0);
+        let counting = CancelToken::after_polls(u64::MAX);
+        assert_eq!(within(&counting, || plan(&b, &t, 1.0)), free, "{name}: asking changes nothing");
+        let asks = counting.polls().unwrap_or(0);
+        let mut seen: Vec<&str> = Vec::new();
+        for n in 1..=asks {
+            let token = CancelToken::after_polls(n);
+            let stopped = within(&token, || plan(&b, &t, 1.0));
+            let Err(TessError::Stopped(why)) = &stopped else { panic!("{name}: cancelled at ask {n} of {asks}: {stopped:?}") };
+            assert_eq!(token.polls(), Some(n), "{name}: cancelled at ask {n} ({why}), asked again after it");
+            seen.extend(loops.iter().copied().filter(|l| why.ends_with(&format!("solidcore_tess::{l}"))));
+        }
+        for l in loops {
+            assert!(seen.contains(l), "{name}: none of the {asks} asks is in {l}");
+        }
+    }
+}
+
 /// A face meeting itself along a line (a hole's wall tangent inside the wall round it, cut from
 /// the boss side's top rim down to the hole's bottom): its loop runs up the slit and back down
 /// it, with the face on both sides. The iso-line grid's band beside the slit is the face on

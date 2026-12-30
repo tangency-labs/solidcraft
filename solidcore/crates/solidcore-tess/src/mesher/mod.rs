@@ -79,6 +79,7 @@ use solidcore::Vec3;
 use solidcore::eval::plan::EvalSurface;
 use solidcore_record::brep::{self, Curve, Loop, Shell};
 
+use crate::cancel::Stop;
 use crate::tolerance::ToleranceRules;
 use crate::{Result, TessError};
 
@@ -266,9 +267,10 @@ const MAX_UNTANGLE: u32 = 16;
 /// An error's own words, without its kind's prefix, for a message that names where it happened.
 fn detail(e: &TessError) -> std::borrow::Cow<'_, str> {
     match e {
-        TessError::Invalid(m) | TessError::Failed(m) | TessError::Internal(m) => {
-            std::borrow::Cow::Borrowed(m)
-        }
+        TessError::Invalid(m)
+        | TessError::Failed(m)
+        | TessError::Internal(m)
+        | TessError::Stopped(m) => std::borrow::Cow::Borrowed(m),
         TessError::TooManyVertices { .. } => std::borrow::Cow::Owned(e.to_string()),
     }
 }
@@ -392,6 +394,9 @@ fn plan_with_stations(
     stations: &[Vec<f64>],
 ) -> Result<(TessPlan, PlanStats)> {
     let faces = &b.faces;
+    // The caller's cancel token, asked between the rounds below and in the untangling: a plan
+    // it stops is an error, never a plan with faces left out ([`crate::cancel`]).
+    let stop = Stop::current();
     let Prepared {
         rules,
         forward,
@@ -497,6 +502,7 @@ fn plan_with_stations(
     let mut todo: Vec<usize> = (0..faces.len()).collect();
     // One round past the last that splits sides: for the faces found there to want their columns.
     for round in 0..=MAX_SPLIT_ROUNDS + 1 {
+        stop.check("solidcore_tess::plan")?;
         let whole = round >= MAX_SPLIT_ROUNDS;
         let last = round > MAX_SPLIT_ROUNDS;
         let done = crate::par::map(
@@ -741,6 +747,7 @@ fn plan_with_stations(
                 &face_boundary,
                 &mut left,
                 Some(&moved),
+                &stop,
             )?;
             for (e, n) in nodes.iter().enumerate() {
                 if before.get(e).map(Vec::as_slice) != Some(n.points.as_slice()) {
@@ -800,6 +807,7 @@ fn plan_with_stations(
         })
         .collect();
     if !pinched.is_empty() {
+        stop.check("solidcore_tess::plan")?;
         let mut left: Vec<Option<TessError>> = (0..faces.len())
             .map(|fi| match slots.get(fi) {
                 Some(Some(Err(e))) => Some(e.clone()),
@@ -870,6 +878,7 @@ fn plan_with_stations(
                 &face_boundary,
                 &crossing_faces,
                 &left,
+                &stop,
             )?;
             for (fi, c) in still {
                 let mut es: Vec<u32> = c.iter().map(|(e, _)| *e).collect();
@@ -924,6 +933,9 @@ fn plan_with_stations(
             }
         }
     }
+    // A plan the token was cancelled during is the stop, even where its faces were all planned:
+    // the caller never has to ask whether the plan came before the stop.
+    stop.check("solidcore_tess::plan")?;
     let planned: Vec<Result<(FacePlan, PlanStats)>> = slots
         .into_iter()
         .enumerate()
@@ -1165,6 +1177,8 @@ pub(crate) fn prepare(
     stations: &[Vec<f64>],
 ) -> Result<Prepared> {
     let faces = &b.faces;
+    // The caller's cancel token ([`crate::cancel`]), asked between the stages below.
+    let stop = Stop::current();
     let forward = forward_faces(b);
     // The faces each edge bounds, each once, in the order of the edge's uses.
     let edge_faces: Vec<Vec<usize>> = b
@@ -1246,6 +1260,7 @@ pub(crate) fn prepare(
         .iter()
         .filter(|e| !matches!(***e, EvalSurface::Plane { .. }))
         .count();
+    stop.check("solidcore_tess::prepare")?;
     let sizes: Vec<(f64, [f64; 2])> =
         crate::par::map("face sizes", &evals, curved >= PARALLEL_SIZES, |s| {
             Ok(size::face_size(s, &uv::domain(s), &rules.outside()))
@@ -1297,6 +1312,7 @@ pub(crate) fn prepare(
     // nodes in the plan; one that bounds no face is named in the stats on its own.
     let mut unsampled_edges: Vec<crate::RefusedEdge> = Vec::new();
     let mut nodes: Vec<edges::Nodes> = Vec::with_capacity(jobs.len());
+    stop.check("solidcore_tess::prepare")?;
     for (ei, r) in crate::par::map(
         "edge nodes",
         &jobs,
@@ -1370,6 +1386,7 @@ pub(crate) fn prepare(
     };
     let skip: Vec<bool> = why.iter().map(Option::is_some).collect();
     let mut boundaries: Vec<Boundary> = Vec::with_capacity(faces.len());
+    stop.check("solidcore_tess::prepare")?;
     for (fi, r) in crate::par::map(
         "face boundaries",
         &indexed,
@@ -1404,6 +1421,7 @@ pub(crate) fn prepare(
         &face_boundary,
         &mut why,
         None,
+        &stop,
     )?;
     if !stations.is_empty() && nodes.iter().any(|nodes| !nodes.snapped.is_empty()) {
         return Err(unsupported(
@@ -2021,7 +2039,9 @@ struct Boundary {
 /// point first (see [`touching_nodes`]). Boundaries that still cross after [`MAX_UNTANGLE`]
 /// rounds, or would put more than [`edges::MAX_EDGE_NODES`] on an edge, are an error naming the face and edges.
 /// `only`: the faces looked at first (every face where `None`); every face of an edge split is
-/// looked at again, whichever it is.
+/// looked at again, whichever it is. `stop` is asked at each round and before each face's
+/// boundary is built again (a face of a large body has a hundred thousand nodes); a stop is the
+/// error.
 #[allow(clippy::too_many_arguments)]
 fn untangle(
     b: &brep::Brep,
@@ -2033,6 +2053,7 @@ fn untangle(
     face_boundary: &(dyn Fn(usize, &[edges::Nodes]) -> Result<Boundary> + Sync),
     why: &mut [Option<TessError>],
     only: Option<&[usize]>,
+    stop: &Stop,
 ) -> Result<Vec<(usize, String)>> {
     // An edge that cannot be split further (it has all the nodes an edge may have) leaves out
     // the faces it bounds, each naming it; so does a face whose boundary cannot then be read.
@@ -2095,6 +2116,7 @@ fn untangle(
         if tangled.is_empty() {
             return Ok(Vec::new());
         }
+        stop.check("solidcore_tess::untangle")?;
         if round == MAX_UNTANGLE {
             // Refinement cannot part two curves that touch or cross: where they come within the chord
             // tolerance of each other, they share nodes.
@@ -2108,6 +2130,7 @@ fn untangle(
                 face_boundary,
                 &faces,
                 why,
+                stop,
             )?;
             // Each face still crossing, with why: planned leniently, and named (`plan_or_fill`).
             return Ok(tangled
@@ -2170,6 +2193,7 @@ fn untangle(
             if why.get(fi).is_some_and(Option::is_some) {
                 continue;
             }
+            stop.check("solidcore_tess::untangle")?;
             let fb = match face_boundary(fi, nodes) {
                 Ok(fb) => fb,
                 Err(err) => {
@@ -2353,7 +2377,10 @@ const MAX_SNAP: u32 = 8;
 /// pinch would turn part of its loop inside out by more than the tolerance (two curves crossing
 /// at an angle: the boundary is wrong there, not within the tolerance). Every face of a changed
 /// edge has its boundary built again, except one already left out (`why`). Returns the faces whose boundaries still cross, with the
-/// crossing segments.
+/// crossing segments. `stop` is asked at each round, before each crossing chord's search of the
+/// face's nodes ([`touch`]: a face of a large body has a hundred thousand), and before each
+/// face's boundary is built again; a stop is the error. It is not asked inside the search, whose
+/// loop is the planner's hottest.
 #[allow(clippy::too_many_arguments)]
 fn snap_touches(
     evals: &[poles::Face],
@@ -2364,6 +2391,7 @@ fn snap_touches(
     face_boundary: &(dyn Fn(usize, &[edges::Nodes]) -> Result<Boundary> + Sync),
     faces: &[usize],
     why: &[Option<TessError>],
+    stop: &Stop,
 ) -> Result<Vec<(usize, Vec<(u32, u32)>)>> {
     let crossing = |fi: usize, fb: &Boundary| -> Vec<(usize, usize)> {
         let Some(s) = evals.get(fi) else {
@@ -2373,6 +2401,7 @@ fn snap_touches(
     };
     let mut tangled: Vec<usize> = faces.to_vec();
     for _ in 0..MAX_SNAP {
+        stop.check("solidcore_tess::snap_touches")?;
         // In edge order, so the first edge that cannot take its nodes is the same every run.
         let mut add: std::collections::BTreeMap<u32, Vec<(f64, Vec3)>> =
             std::collections::BTreeMap::new();
@@ -2384,6 +2413,7 @@ fn snap_touches(
                 let Some(&(e, j)) = fb.segments.get(l).and_then(|s| s.get(k)) else {
                     continue;
                 };
+                stop.check("solidcore_tess::snap_touches")?;
                 if let Some((t, p)) = touch(fb, nodes, (l, k), (e, j), tol) {
                     add.entry(e).or_default().push((t, p));
                 }
@@ -2418,6 +2448,7 @@ fn snap_touches(
             if why.get(fi).is_some_and(Option::is_some) {
                 continue;
             }
+            stop.check("solidcore_tess::snap_touches")?;
             let fb = face_boundary(fi, nodes)?;
             let crosses = !crossing(fi, &fb).is_empty();
             if let Some(slot) = boundaries.get_mut(fi) {
