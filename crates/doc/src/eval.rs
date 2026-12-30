@@ -36465,8 +36465,8 @@ pub use copy_places::copy_places_to_keep;
 mod pattern_faces;
 #[path = "eval_pattern_follow.rs"]
 mod pattern_follow;
-pub use pattern_follow::{can_follow_pattern, follow_pattern};
 pub(crate) use pattern_faces::takes_face_of;
+pub use pattern_follow::{can_follow_pattern, follow_pattern};
 #[path = "eval_pattern_markers.rs"]
 mod pattern_markers;
 #[path = "eval_pattern_members.rs"]
