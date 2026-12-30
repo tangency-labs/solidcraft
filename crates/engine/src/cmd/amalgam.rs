@@ -13,6 +13,7 @@ use solidcraft_doc::{AlignFrame, BodyName, FeatureKind};
 const TAG_CONTRACT: TypedContract<AmalgamTagParams> = TypedContract::new();
 
 pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("solid.amalgam_tag", "Amalgam Tag", crate::checked!("solid.amalgam_tag", amalgam_tag))
+    .icon("amalgam_tag")
     .contract(&TAG_CONTRACT)
     .output(output_schema_for::<FeatureResult>)
     .enabled(not_in_sketch)
