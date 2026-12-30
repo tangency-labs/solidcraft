@@ -2008,11 +2008,10 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
     }
 
     /// The closed solid with the faces `faces`, which may touch itself. Where four faces meet along a
-    /// straight edge, each two of them around one wedge of material get an edge of their own. Where
-    /// faces meet at a point in groups that share no edge, each group gets a vertex of its own. A face
-    /// whose loops meet at a vertex has them as one loop through it. Held by this kernel, without a
-    /// history: [`HeldSewn::from`] says what its faces were made from. `None`: the router runs
-    /// solidcore's.
+    /// straight edge, they are listed as [`HeldTopology`] says. Where faces meet at a point in groups
+    /// that share no edge, each group gets a vertex of its own. A face whose loops meet at a vertex has
+    /// them as one loop through it. Held by this kernel, without a history: [`HeldSewn::from`] says
+    /// what its faces were made from. `None`: the router runs solidcore's.
     fn sew_touching(&self, _faces: &[crate::op_values::FaceSpec]) -> Option<Result<HeldSewn, BackendError>> {
         None
     }
