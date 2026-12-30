@@ -7275,7 +7275,13 @@ fn pattern_rect(s: &mut Session, p: &Value) -> Result<Value> {
     // Timeline edits call the constructor directly. Its directions and picks are still in
     // world coordinates because this command has no frame mapping table entry.
     let _world = crate::frames::world_geometry();
-    finish_pattern(s, p, features, pattern, bodies)
+    let second = matches!(pattern, solidcraft_doc::PatternKind::Rectangular { dir2: Some(_), .. });
+    let mut reply = finish_pattern(s, p, features, pattern, bodies)?;
+    // Copies asked for in a second direction that isn't given are left out: say so.
+    if !second && expr(p, "count2").is_some_and(|c| solidcraft_doc::expr::eval_count(&c, &s.doc.param_values().0).is_ok_and(|n| n > 1.0)) {
+        append_reply_warning(&mut reply, "`count2` not used: it needs `dir2`, as [x, y, z], so the pattern repeats in one direction");
+    }
+    Ok(reply)
 }
 
 const RECTANGULAR_PATTERN: &str = "solid.pattern.rectangular";
