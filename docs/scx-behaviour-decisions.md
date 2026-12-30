@@ -2023,6 +2023,14 @@ Each entry says:
 - **Decided:** the port coordinator, 2026-12-29.
 - **Tests:** doc `the_edge_where_two_tori_cross_is_found_where_their_seams_end`.
 
+### 242. Three more saved picks are found where exactly one thing fits
+- **An edge that a feature moved a little:** an edge is told from the one before the feature by whether an edge was at the saved point already. That looked as far as a pick reaches (2/1000 of the part's size), so an edge moved by less than that was lost. A point that is on today's edge within a saved point's rounding is now compared that closely before the feature too. A projection of the edge takes the new name in both places it is kept.
+- **A profile that runs along one curve twice** (a circle between two chords): where a spline in it is now cut into another number of pieces, it is the profile whose curves follow each other in the same order. It must fit exactly one profile in exactly one way, and none the other way round.
+- **A section saved as lines fitted to the display mesh** (before sections were exact, #40999): this version draws another mesh, so other lines come out, and an offset or a profile that needs a saved one was lost. The saved lines are kept where they are still the section: their corners and middles are on the exact section, and all of that is on them, within the display mesh's tolerance (1/1000 of the body's size: 0.0736 mm on the lofted wing this came from, 73.56 mm corner to corner, whose saved lines leave the exact section by at most 0.0491 mm). Once the body has changed they are read again as before.
+- **Otherwise:** the pick stays lost with its message.
+- **Decided:** the port coordinator, 2026-12-29.
+- **Tests:** doc `an_edge_a_feature_moved_by_less_than_a_picks_reach_is_told_from_the_edge_before`; engine `a_loop_along_a_circle_twice_is_found_with_another_number_of_spline_pieces`, `a_section_of_lines_this_build_does_not_draw_is_kept_while_it_is_the_section`.
+
 ### 245. Delete Face never takes a chamfer, round or wall that keeps a closed rim (APP-172)
 - **SolidCraft's main:** where the picked faces alone can't go, Delete Face may take more faces along. One rule adds each face that borders the pick and meets at most one other face. It was made for the last side of a wall whose top, ends and other side are picked (#23699). For a chamfered hole main seldom gets there, as it carries the chamfer's cone on to its point.
 - **Before (the port, up to scx 0.4.0):** scx didn't carry that cone on to its point, so this rule took the chamfer, the countersink or the hole's rounded mouth along and filled the whole hole, unasked. The same with a pin: with only its top picked, the whole pin went.

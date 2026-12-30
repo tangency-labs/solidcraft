@@ -9,8 +9,8 @@
 
 use super::{
     CacheKind, CacheLookup, CacheQueryRef, LinkGeom, LinkKind, LinkSource, ModelState, Plane, Resolved, SectionFaces, Sketch,
-    axial_pieces_to_link_geom, axial_section, cache_get, cache_insert, intersect_face_names, merge_split_circles, outline_drawn_once,
-    plane_bits, revolved_section, section_with_faces,
+    axial_pieces_to_link_geom, axial_section, cache_get, cache_insert, intersect_face_names, merge_split_circles, outline_drawn_once, plane_bits,
+    revolved_section, section_with_faces,
 };
 use solidcraft_sketch::{Link, SectionReading};
 
@@ -73,7 +73,9 @@ pub(super) fn read(
     let sampled = || sampled_section(st, plane, exact, by_name);
     match link.section {
         SectionReading::Exact => (SectionReading::Exact, None),
-        SectionReading::Sampled => (SectionReading::Sampled, sampled()),
+        SectionReading::Sampled => {
+            (SectionReading::Sampled, held_section(doc, sketch_id, st, plane, sk, link, exact, by_name, &sampled).or_else(sampled))
+        }
         SectionReading::Unsettled => {
             if tally(&exact.geom) == tally(&held_curves(sk, link)) {
                 return (SectionReading::Exact, None);
@@ -91,6 +93,60 @@ pub(super) fn read(
             }
         }
     }
+}
+
+/// The section `link` holds, kept as it was saved, where an offset or a picked profile needs one of
+/// its curves that reading the display mesh again does not give: this build draws another mesh of the
+/// same faces, so the lines fitted to its cut are others (a lofted wing's 72 are 253 here). Only
+/// while the held lines are still the section: their corners and middles on the exact one, and all
+/// of that on them, within the mesh's own tolerance ([`crate::ModelBody::display_tol`]), which is as
+/// near as the old reading ever was. `None` otherwise, so a body that changed is read again.
+#[allow(clippy::too_many_arguments)]
+fn held_section(
+    doc: &crate::Document,
+    sketch_id: Option<u64>,
+    st: &ModelState,
+    plane: &Plane,
+    sk: &Sketch,
+    link: &Link,
+    exact: &Resolved,
+    by_name: bool,
+    sampled: &dyn Fn() -> Option<Resolved>,
+) -> Option<Resolved> {
+    use solidcraft_math::Vec2Geom as _;
+    use solidcraft_values::Vec2;
+    let mut needed = sk.offset_sources();
+    needed.extend(sketch_id.map(|id| picked_curves(doc, id)).unwrap_or_default());
+    needed.retain(|id| curve_ids(sk, link).contains(id));
+    let gives = |section: &Resolved| {
+        let kept = kept_curves(sk, link, section);
+        needed.iter().all(|id| kept.contains(id))
+    };
+    if link.placement.is_some() || needed.is_empty() || sampled().is_some_and(|section| gives(&section)) {
+        return None;
+    }
+    let (LinkSource::Body { body } | LinkSource::Face { body, .. }) = &exact.source else { return None };
+    let body = st.body(body)?;
+    let reach = body.display_tol();
+    let held = held_curves(sk, link);
+    let lines: Vec<[Vec2; 2]> = held.iter().map(|g| if let LinkGeom::Line(a, b) = g { Some([*a, *b]) } else { None }).collect::<Option<_>>()?;
+    let section: Vec<Vec<Vec2>> = exact.geom.iter().map(crate::project3d::link_polyline).collect();
+    let pieces: Vec<[Vec2; 2]> = section.iter().flat_map(|line| line.windows(2)).filter_map(|w| <[Vec2; 2]>::try_from(w).ok()).collect();
+    let near = |p: Vec2, of: &[[Vec2; 2]]| {
+        of.iter().any(|[a, b]| {
+            let along = *b - *a;
+            let len2 = along.dot(along);
+            let t = if len2 > 0.0 { ((p - *a).dot(along) / len2).clamp(0.0, 1.0) } else { 0.0 };
+            (*a + along * t).dist(p) <= reach
+        })
+    };
+    let on_section = lines.iter().all(|[a, b]| near(*a, &pieces) && near((*a + *b) * 0.5, &pieces) && near(*b, &pieces));
+    if lines.is_empty() || !on_section || !section.iter().flatten().all(|p| near(*p, &lines)) {
+        return None;
+    }
+    let edge_names = if by_name { Vec::new() } else { intersect_face_names(body, plane, &held) };
+    let kept = Resolved { geom: held, edge_names, section_mesh_faces: 0, ..exact.clone() };
+    gives(&kept).then_some(kept)
 }
 
 /// The curves of sketch `id` that a profile some step picked must have to be found again.

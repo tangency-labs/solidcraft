@@ -735,7 +735,7 @@ fn tri_dist(p: Vec3, t: &[Vec3; 3]) -> f64 {
 }
 
 /// Sample a fitted planar curve.
-fn link_polyline(g: &solidcraft_sketch::LinkGeom) -> Vec<Vec2> {
+pub(crate) fn link_polyline(g: &solidcraft_sketch::LinkGeom) -> Vec<Vec2> {
     use solidcraft_sketch::LinkGeom;
     match *g {
         LinkGeom::Line(a, b) => vec![a, b],

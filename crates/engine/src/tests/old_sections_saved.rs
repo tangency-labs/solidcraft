@@ -263,3 +263,82 @@ fn a_section_frozen_in_0_73_0_follows_exactly_once_resumed() {
     run(&mut s, "sketch.resume_link", json!({"sketch": "Sec", "entities": ["c1"]}));
     plate_is(&mut s, 4000.0 * std::f64::consts::PI / cos, 1e-2, "resumed");
 }
+
+/// A rod of radius 4 leaning 5 degrees, cut across. An old release drew it so that its section is 24
+/// lines, corners on the exact ellipse, and the design offsets them 1 outwards into a plate 2 thick.
+/// This build draws the rod another way, so its own fit gives none of those lines: the sketch keeps
+/// the saved ones, which leave the ellipse by less than the display's tolerance (decision 242). The plate is the
+/// polygon moved out side by side: its area, its length times 1, and a mitre at each corner. Made
+/// a rod of radius 6, the saved lines are no section of it any more: the sketch says that they are
+/// gone, and builds no plate of the old size.
+#[test]
+fn a_section_of_lines_this_build_does_not_draw_is_kept_while_it_is_the_section() {
+    use solidcraft_math::det::DetMath;
+    const SIDES: usize = 24;
+    let (sin, cos) = (5f64.to_radians().det_sin(), 5f64.to_radians().det_cos());
+    let corner = |i: usize| {
+        let t = std::f64::consts::TAU * (i % SIDES) as f64 / SIDES as f64;
+        [4.0 / cos * t.det_cos(), 4.0 * t.det_sin()]
+    };
+    let side = |i: usize| {
+        let (a, b) = (corner(i), corner(i + 1));
+        let (x, y) = (b[0] - a[0], b[1] - a[1]);
+        let length = x.det_hypot(y);
+        ([x / length, y / length], length)
+    };
+    let (mut area, mut moved) = (0.0, Vec::new());
+    for i in 0..SIDES {
+        let (a, b) = (corner(i), corner(i + 1));
+        let ((before, _), (after, length)) = (side(i + SIDES - 1), side(i));
+        // The mitre of the two sides moved out by 1: half its two triangles is the tangent of half the turn.
+        let half = (before[0] * after[1] - before[1] * after[0]) / (1.0 + before[0] * after[0] + before[1] * after[1]);
+        area += (a[0] * b[1] - b[0] * a[1]) / 2.0 + length + half;
+        moved.push([a[0] + after[1] - after[0] * half, a[1] - after[0] - after[1] * half]);
+    }
+    let (held, outside) = (|i: usize| format!("l{}", i % SIDES + 1), |i: usize| format!("l{}", i % SIDES + SIDES + 1));
+    let point = |i: usize, pos: [f64; 2], link: bool| {
+        let mut p = json!({"id": format!("p{i}"), "pos": pos, "fixed": link});
+        if link {
+            p["link"] = json!("j1");
+        }
+        p
+    };
+    let mut points = vec![json!({"id": "origin", "fixed": true, "pos": [0.0, 0.0]})];
+    points.extend((0..SIDES).map(|i| point(i + 1, corner(i), true)));
+    points.extend((0..SIDES).map(|i| point(i + SIDES + 1, moved[i], false)));
+    let mut curves: Vec<Value> = (0..SIDES)
+        .map(|i| json!({"id": held(i), "type": "line", "a": i + 1, "b": (i + 1) % SIDES + 1, "construction": true, "link": "j1"}))
+        .collect();
+    curves.extend(
+        (0..SIDES).map(|i| json!({"id": outside(i), "type": "line", "a": i + SIDES + 1, "b": (i + 1) % SIDES + SIDES + 1, "construction": false})),
+    );
+    let mut constraints: Vec<Value> = (0..SIDES).map(|i| json!({"id": format!("k{}", i + 1), "type": "parallel", "a": i, "b": i + SIDES})).collect();
+    constraints.push(json!({"id": format!("k{}", SIDES + 1), "type": "offset_distance", "output": outside(0), "reverse": true, "value": 1.0}));
+    let sources: Vec<Value> = (0..SIDES).map(|i| json!([held(i), true])).collect();
+    let outputs: Vec<String> = (0..SIDES).map(outside).collect();
+    let design = json!({"format": "solidcraft/96", "name": "lines", "next_id": 4, "params": [], "units": "mm", "features": [
+        {"id": 1, "name": "Cylinder1", "type": "cylinder", "axis": [sin, 0.0, cos], "base": [-50.0 * sin, 0.0, -50.0 * cos], "height": "100",
+            "radius": "4", "operation": "new_body", "body_names": ["Rod"], "suppressed": false},
+        {"id": 2, "name": "Sketch1", "type": "sketch", "plane": {"name": "XY", "type": "origin"}, "suppressed": false, "sketch": {
+            "points": points, "curves": curves, "constraints": constraints, "counters": {"j": 1, "k": SIDES + 1, "l": 2 * SIDES, "p": 2 * SIDES},
+            "links": [{"id": "j1", "kind": "intersect", "source": {"body": "Rod", "type": "body"}}],
+            "offsets": [{"closed": true, "distance": -1.0, "sources": sources, "outputs": outputs}]}},
+        {"id": 3, "name": "Extrude1", "type": "extrude", "sketch": 2, "profiles": {"type": "all"}, "operation": "new_body", "body_names": ["Plate"],
+            "extent": {"convention": "total_distance", "direction": "positive", "distance": "2"}, "suppressed": false},
+    ]});
+    let mut s = Session::new(solidcraft_doc::Document::from_json(&design.to_string()).unwrap());
+    plate_is(&mut s, 2.0 * area, 1e-6, "as saved");
+    let kept: Vec<String> = (0..SIDES).map(held).collect();
+    assert!(kept.iter().all(|id| curve_ids(&s).contains(id)), "{:?}", curve_ids(&s));
+    run(&mut s, "timeline.edit", json!({"feature": 3, "set": {"extent": {"distance": "3"}}}));
+    plate_is(&mut s, 3.0 * area, 1e-6, "3 thick");
+    if let Some(rod) = s.doc_mut().feature_mut(1)
+        && let solidcraft_doc::FeatureKind::Cylinder { radius, .. } = &mut rod.kind
+    {
+        *radius = "6".into();
+    }
+    s.refresh();
+    let sketch = s.model.result(2).and_then(|r| r.error.as_ref()).expect("the lines are no section of the wider rod").to_string();
+    assert!(sketch.contains("vanished"), "{sketch}");
+    assert!(!s.model.state().bodies.iter().any(|b| b.name == "Plate"), "no plate of the old size");
+}
