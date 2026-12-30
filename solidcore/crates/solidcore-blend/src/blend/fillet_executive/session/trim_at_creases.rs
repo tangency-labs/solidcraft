@@ -13,9 +13,9 @@
 //! | `open_setback_springs` (private)    | `TrimAtCreases`' open setback corners' spring curves and hole edges (ef57570) |
 //!
 //! Deviations:
-//! - **Bounded planar openings.** The planar walls around a convex polygonal opening
-//!   continue together: their outward half-spaces intersect in its void. Every wall
-//!   splits the sheet, also where only the floor and roof cross a contact rail.
+//! - **Openings with leaning walls.** The planar walls around a convex polygonal opening
+//!   continue together where one of them leans: their outward half-spaces intersect in its
+//!   void. Every wall splits the sheet, also one that no contact rail crosses.
 //! - **Bounded sheets before sewing.** Open ends are cut and capped before the first
 //!   stitch, so independent sheets never sew their coincident continuations together.
 //! - **The sheet leaves the session.** As in the removed `subtract_removal_region`, the
@@ -117,7 +117,7 @@ use crate::surface::procedural_blend::NetScope;
 use crate::surface::recognise::analytic_of;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
-use crate::surface::surface::{Surface, SurfaceKind};
+use crate::surface::surface::Surface;
 use crate::topology::brep::p3::{self, delete_face, with_kernel_callbacks, DeleteFaceOptions};
 use crate::topology::brep::trim_extend::is_straight;
 use crate::topology::brep_cache::CacheObject;
@@ -153,12 +153,17 @@ impl CliffOpening {
 /// half-space, with at least one strictly inside it: this proves the polygon is convex
 /// and the normals point into its hole, rather than out of a boss. Endpoints certify the
 /// whole straight boundary. Other boundaries retain their individual cliff construction.
+///
+/// So do walls that all stand square on the support: a round's ends over such an opening stand
+/// upright either way. Only where a wall leans, by more than `tol` over `reach` (the sheet's
+/// size), does the round have to follow walls its contact rail never crosses.
 fn cliff_opening(
     k: &Kernel,
     target: &Brep,
     rim: EdgeId,
     wall: FaceId,
     tol: f64,
+    reach: f64,
 ) -> Result<Option<CliffOpening>> {
     let faces = edge::faces(target, rim, None)?;
     let support = match faces.as_slice() {
@@ -169,9 +174,9 @@ fn cliff_opening(
     let Some(surface) = face::p2::surface(target, support)? else {
         return Ok(None);
     };
-    if plane_of(k, surface)?.is_none() {
+    let Some((_, normal)) = plane_of(k, surface)? else {
         return Ok(None);
-    }
+    };
     let loops = crate::query::api_queries::face_get_boundary_loops(target, support)?;
     let mut edges = loops.edges.into_iter();
     for count in loops.edge_counts {
@@ -217,62 +222,16 @@ fn cliff_opening(
                 return Ok(None);
             }
         }
+        let leans = |wall: &ContinuedWall| {
+            matches!(wall, ContinuedWall::Plane { outward, .. }
+                if outward.dot(normal).abs() * reach > tol)
+        };
+        if !walls.iter().any(|(_, _, wall)| leans(wall)) {
+            return Ok(None);
+        }
         return Ok(Some(CliffOpening { walls }));
     }
     Ok(None)
-}
-
-/// The bounded planar openings of `target`, using the same convex-loop proof as the trim.
-/// Zero tolerance here admits no vertex on the material side of an opening wall.
-/// The planes face into the void; all of them, including both ends, bound one opening.
-pub(in crate::blend) fn planar_openings(
-    k: &Kernel,
-    target: &Brep,
-) -> Result<Vec<crate::blend::fill_to_mitre::Opening>> {
-    let mut found = Vec::new();
-    let mut seen = BTreeSet::new();
-    for &rim in target.edge_list() {
-        k.check_cancelled(OP)?;
-        if seen.contains(&rim) {
-            continue;
-        }
-        for wall in edge::faces(target, rim, None)? {
-            let Some(opening) = cliff_opening(k, target, rim, wall, 0.0)? else {
-                continue;
-            };
-            // The trim also accepts surfaces recognized planar within its tolerance. A
-            // containment certificate requires actual planes and actual straight rims.
-            let Some(support) = crate::blend::fill_past_flat::across(target, rim, wall)? else {
-                continue;
-            };
-            let mut exact = matches!(
-                face::p2::surface(target, support)?.map(Surface::kind),
-                Some(SurfaceKind::Plane(_))
-            );
-            for &(e, f, _) in &opening.walls {
-                exact &= matches!(
-                    edge::curve(target, e)?.map(Curve::kind),
-                    Some(CurveKind::Line(_))
-                ) && matches!(
-                    face::p2::surface(target, f)?.map(Surface::kind),
-                    Some(SurfaceKind::Plane(_))
-                );
-            }
-            if !exact {
-                continue;
-            }
-            let mut planes = Vec::new();
-            for (_, _, geom) in &opening.walls {
-                if let ContinuedWall::Plane { origin, outward } = geom {
-                    planes.push([*origin, *outward]);
-                }
-            }
-            seen.extend(opening.walls.iter().map(|&(edge, _, _)| edge));
-            found.push(crate::blend::fill_to_mitre::Opening { walls: planes });
-            break;
-        }
-    }
-    Ok(found)
 }
 
 /// Whether a face of `gone` (faces of `target` the trim takes off) reaches past the box round
@@ -3962,6 +3921,7 @@ impl FilletSession<'_> {
             let mut sheet_box =
                 crate::query::face::p1::calculate_bounding_box(k, &sheet, s, false)?;
             sheet_box.expand_absolute(on_tol);
+            let reach = (sheet_box.max - sheet_box.min).length();
             let sheet_edges = face::p4::edges(&sheet, s, None, false, None)?;
             let mut cliffs: BTreeMap<FaceId, Option<ContinuedWall>> = BTreeMap::new();
             let mut openings: Vec<CliffOpening> = Vec::new();
@@ -3981,7 +3941,7 @@ impl FilletSession<'_> {
                     continue;
                 };
                 for &(rim, wall) in crossings {
-                    // Opposite rims of one opening bound one void. Split at *every* wall,
+                    // Opposite rims of a leaning opening bound one void. Split at *every* wall,
                     // including sides the contact rail never crosses, before classifying
                     // pieces against that void. Treating the roof as an independent cliff
                     // deletes the valid round below the floor (and conversely above it).
@@ -3998,7 +3958,9 @@ impl FilletSession<'_> {
                         }
                         continue;
                     }
-                    if let Some(opening) = cliff_opening(k, self.objects.target, rim, wall, tol)? {
+                    if let Some(opening) =
+                        cliff_opening(k, self.objects.target, rim, wall, tol, reach)?
+                    {
                         for &(edge, face, geom) in &opening.walls {
                             continued_walls.entry(face).or_default().insert(edge);
                             continued_wall_geoms.insert(face, geom);
@@ -5680,14 +5642,10 @@ mod tests {
     use crate::nurbs::crv_basic::Curve as NlCurve;
     use crate::nurbs::math::{CPoint, NOW};
 
-    /// The slot's void is `1.5 < y < 4.5`, `4 < z < 6`, continued along x.
-    /// Below its floor the roof's outward distance is positive, and above its roof the
-    /// floor's is positive. The old independent-wall OR therefore deletes both good
-    /// pieces. Inside the slot all four distances are positive. Beside it the side wall
-    /// rules it out, even between the floor and roof. Swapping the crossing rim keeps
-    /// the same four walls; the outer rectangular boundary is never an opening.
+    /// A slot whose four walls stand square on the face keeps its individual cliffs: a round's
+    /// ends over it stand upright either way, and a tube beside it keeps its hole.
     #[test]
-    fn a_slot_s_opposite_cliffs_bound_one_void_and_keep_the_round_beside_it() {
+    fn a_slot_with_upright_walls_is_cut_wall_by_wall() {
         use crate::boolean::api_brep::boolean_difference;
         use crate::primitive::api_primitives::create_box;
 
@@ -5695,40 +5653,12 @@ mod tests {
         let block = create_box(&mut k, Point3::new(-10.0, -10.0, 0.0), 10.0, 40.0, 12.0).unwrap();
         let tool = create_box(&mut k, Point3::new(-11.0, 1.5, 4.0), 12.0, 3.0, 2.0).unwrap();
         let b = boolean_difference(&mut k, block, tool).unwrap();
-        let support = b
-            .face_list()
-            .iter()
-            .copied()
-            .find(|&f| {
-                matches!(
-                    ContinuedWall::of(&k, &b, f).unwrap(),
-                    Some(ContinuedWall::Plane { origin, outward })
-                    if origin.x.abs() < 1e-9 && outward.dot(Vec3::X) > 1.0 - 1e-9
-                )
-            })
-            .unwrap();
-        let mut found = 0;
-        for rim in face::p4::edges(&b, support, None, false, None).unwrap() {
-            let wall = edge::faces(&b, rim, None)
-                .unwrap()
-                .into_iter()
-                .find(|&f| f != support)
-                .unwrap();
-            if let Some(opening) = cliff_opening(&k, &b, rim, wall, 1e-9).unwrap() {
-                found += 1;
-                assert_eq!(opening.walls.len(), 4);
-                assert!(opening.contains(Point3::new(0.1, 2.0, 5.0), 1e-9));
-                for p in [
-                    Point3::new(0.1, 2.0, 3.5),
-                    Point3::new(0.1, 2.0, 6.5),
-                    Point3::new(0.1, 1.0, 5.0),
-                    Point3::new(0.1, 5.0, 5.0),
-                ] {
-                    assert!(!opening.contains(p, 1e-9), "{p:?}");
-                }
+        for &rim in b.edge_list() {
+            for wall in edge::faces(&b, rim, None).unwrap() {
+                let found = cliff_opening(&k, &b, rim, wall, 1e-9, 10.0).unwrap();
+                assert!(found.is_none());
             }
         }
-        assert_eq!(found, 4, "only the four inner rims bound an opening");
     }
 
     /// The trim tolerance the end-construction tests pass.

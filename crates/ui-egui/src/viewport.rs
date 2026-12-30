@@ -14082,6 +14082,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     let rect = ui.max_rect();
     app.viewport.rect = Some(rect);
     crate::ui_kit::set_viewport_half_height(ui.ctx(), app.cam.half_height());
+    crate::canvas::set_arrow_scale(ui.ctx(), app.preferences.drag_arrow_scale);
     // Before anything reads the world shown: a joint drag drawn by moving its bodies shows the one
     // it began on. A component's Move triad draws no layer of its own meanwhile.
     joint_motions::follow(app);
@@ -14576,6 +14577,11 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // The notices and legends belong to the window, not to a view: a card leaves them to the focused one.
     let card = app.viewport.card;
     let notice = app.viewport.window.unwrap_or(rect);
+    if app.session.visibility.swapped {
+        let content = crate::shell::content_rect(app, notice);
+        let workspace = crate::shell::workspace_content(app, content);
+        crate::ui_kit::present::viewport_overlay::swapped_visibility(&painter, rect.intersect(workspace));
+    }
     let overlay_rect = crate::shell::bottom_readout_rect(app, notice);
     let mut legends = Vec::new();
     if !card {
@@ -15506,6 +15512,17 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                 app.viewport.hover.clone()
         {
             app.edit_construction(id);
+        }
+        // Double-click an origin plane of an empty design: start the first sketch on it.
+        if resp.double_clicked()
+            && hover_glyph.is_none()
+            && !pen_select
+            && !held
+            && !dim_edit
+            && mods.is_none()
+            && let Some(Hit::Plane { name, feature: None, .. }) = app.viewport.hover.clone()
+        {
+            crate::dialogs::sketch_on_double_click(app, &name);
         }
         // Double-click empty space with a component active: go back to its parent, as the
         // ribbon's Activate Parent does. The same preference as a double-click on a face.

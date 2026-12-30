@@ -2,7 +2,9 @@
 
 A sketch lies on a plane: an origin plane, a construction plane or a planar face. Start one with
 **Create Sketch** (`sketch.create`) and click a plane, or pick a face first. Right-clicking a
-plane, in the view or on its browser row, offers **Create Sketch** on that plane too.
+plane, in the view or on its browser row, offers **Create Sketch** on that plane too. In a design
+that holds nothing yet, double-click an origin plane, in the view or on its browser row, to start
+the first sketch on it.
 While Create Sketch waits for its plane, the origin planes are shown, and the plane under the
 pointer (in the view, or its row in the browser) lights up and takes the grid, so you see which
 plane the sketch will lie on before you click.
@@ -186,6 +188,15 @@ last point, bring it back and hold it still for about a third of a second: a lab
 pointer says Tangent Arc, and the next click ends an arc tangent to the last segment. The same
 gesture goes back to lines. Arcs and lines join into one chain, each click is one undo step, and a
 right-click or Esc ends the chain as usual.
+
+While the **Line** chain is still active, choose **Round last corner** in **Feature Options**.
+This option appears when the last two segments are ordinary straight lines. Enter the radius in
+**Fillet**. The preview marks the part of each line to trim. Choose **OK** to round the corner
+and keep drawing from the same endpoint. **Esc** leaves the corner sharp. **Undo** restores
+the sharp corner in one step.
+
+Closing the outline ends the chain. To round a corner on a closed outline, choose **Fillet**
+on the **Sketch** tab and pick the corner.
 
 To start an arc square to the last line as well, turn on **Arc start follows the pointer** under
 Feature Options in the Sketch Palette while the Line tool runs. A **Draw** row appears there: with
@@ -900,8 +911,16 @@ selected points. Shift-click to add the remaining points before choosing the con
 
 For Parallel, Perpendicular, Equal, Tangent, Concentric and Collinear, select exactly two
 sketch curves (Shift-click to add the second) and choose the constraint to apply it immediately.
-You can also start the constraint first and then pick its curves. An incomplete or mixed
+You can also start the constraint first and then pick its curves. An incomplete or incompatible
 selection leaves the tool ready for ordinary picking.
+
+In a 2D sketch, pick a line and a circular arc in either order and choose **Equal** to
+match the line to the length along the arc. For example, a fixed semicircle of radius
+5 mm makes a free line about 15.708 mm long. Fix the line instead and the arc adjusts.
+Picking two arcs, two circles, or a circle and an arc still matches their radii.
+If you copy just the line and paste it back into the same sketch, the copy stays
+equal to the original arc. If you delete the arc or replace it with a full circle
+before pasting, the line pastes without that constraint.
 
 Coincident accepts an exact selection of two points or a point and a curve. Midpoint
 accepts one point and one line, in either selection order, or two lines: the second line
