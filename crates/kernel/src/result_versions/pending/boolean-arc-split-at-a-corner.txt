@@ -1,1 +1,0 @@
-boolean: a cut whose tool passes a corner within the tolerance and crosses the sides beside it is made instead of refused (#42529)
