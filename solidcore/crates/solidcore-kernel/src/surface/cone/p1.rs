@@ -157,6 +157,7 @@ use crate::nurbs::b_spline_surface::{
     BSplineSurface, BSplineSurfaceForm, IsoCurveOptions, LocationType, SurfParamType,
 };
 use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
+use crate::nurbs::cone_section::ConeSection;
 use crate::surface::surf_of_revolution::p1::gen_max_analytic_domain;
 use crate::surface::surf_of_revolution::{RevolutionIsoCurve, SurfOfRevolution};
 use crate::surface::surface::p2::{scale_step_angular_derivatives, CONE_TYPE, CYLINDER_TYPE};
@@ -1741,6 +1742,26 @@ impl Cone {
         })
     }
 
+    /// Not upstream (tangency-labs/solidcraft#32271): the conic in which the plane through
+    /// `point` square to the unit `normal` cuts this cone. `None` for a cylinder and for a plane
+    /// through the apex, whose section is no conic but lines.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::apex`].
+    pub fn section(&self, k: &Kernel, point: Point3, normal: Vec3) -> Result<Option<ConeSection>> {
+        let apex = self.apex(k)?;
+        if apex.is_cylinder {
+            return Ok(None);
+        }
+        let away = (apex.point - point).dot(normal).abs();
+        // (the difference rounds with the coordinates it is taken from)
+        let rounding = EFF_ZERO * (1.0 + apex.point.length() + point.length());
+        let tan = self.tan_semi_angle().abs();
+        Ok((away > rounding)
+            .then(|| ConeSection::new(apex.point, self.rev.position.z_axis(), tan, normal, away)))
+    }
+
     /// The height (`GetHeight`): the STEP domain's height span without NURB, else the
     /// height difference along the axis of the points at the NURB domain's top and
     /// bottom corners (swapped when inside out).
@@ -2880,6 +2901,77 @@ mod tests {
             }
         }
         assert!(counts[0] > 5 && counts[2] > 50, "{counts:?}");
+    }
+
+    /// The smallest radius of a cone's plane sections against each conic's own form, for a cone
+    /// of half angle 45 degrees with its apex at the origin (x² + y² = z²): square to the axis at
+    /// a height `c`, a circle of radius `c`; along the axis, `c` beside it, the hyperbola
+    /// z² = x² + c², of radius `c` at its vertex; along a generator, z = y + c, the parabola
+    /// x² = 2 c y + c², whose own plane stretches y by √2, so of radius c / √2; and leaning by 1
+    /// in 2, z = y / 2 + c, an ellipse of half axes (4 c / 3) √(5) / 2 and 2 c / √3, its square
+    /// over the other 2 c / √5. Through the apex there is no conic.
+    #[test]
+    fn a_plane_section_of_a_cone_turns_no_tighter_than_its_semi_latus_rectum() {
+        let k = k();
+        let cone = Cone::create_canonical(&k, &std_placement(), 1.0, 2.0, 1.0, false, false);
+        let cone = cone.unwrap();
+        assert!((cone.tan_semi_angle().abs() - 1.0).abs() < 1e-15);
+        let apex = cone.apex(&k).unwrap().point;
+        for c in [3e-5, 0.2, 40.0] {
+            let root = |x: f64| x.sqrt();
+            for (point, normal, radius) in [
+                (Vec3::Z * c, Vec3::Z, c),
+                (Vec3::X * c, Vec3::X, c),
+                (Vec3::Z * c, Vec3::new(0.0, -1.0, 1.0), c / root(2.0)),
+                (Vec3::Z * c, Vec3::new(0.0, -0.5, 1.0), 2.0 * c / root(5.0)),
+            ] {
+                let normal = normal / normal.length();
+                let conic = cone.section(&k, apex + point, normal).unwrap();
+                let got = conic.unwrap().least_radius();
+                assert!(
+                    (got - radius).abs() < 1e-11 * (1.0 + c),
+                    "{got} for {radius}"
+                );
+            }
+        }
+        for normal in [Vec3::X, Vec3::Z] {
+            assert_eq!(cone.section(&k, apex, normal).unwrap(), None);
+        }
+    }
+
+    /// The exact radius of the same sections away from their tips, `s` to one side: a circle's
+    /// own everywhere, and `r (1 + (s / r)²)^(3/2)` on a parabola of radius `r` at its vertex;
+    /// on the hyperbola z² = s² + c², `(z² + s²)^(3/2) / c²`.
+    #[test]
+    fn a_plane_section_of_a_cone_has_its_conics_radius_at_each_point() {
+        let k = k();
+        let cone = Cone::create_canonical(&k, &std_placement(), 1.0, 2.0, 1.0, false, false);
+        let cone = cone.unwrap();
+        let apex = cone.apex(&k).unwrap().point;
+        let to_three_halves = |x: f64| x * x.sqrt();
+        for (c, s) in [(3e-5, 1e-3), (0.2, 0.15), (40.0, 7.0)] {
+            let (r, z) = (c / 2.0_f64.sqrt(), (s * s + c * c).sqrt());
+            let y = (s * s - c * c) / (2.0 * c);
+            let half = Vec3::new(0.6 * c, 0.8 * c, c);
+            for (on, normal, radius) in [
+                (half, Vec3::Z, c),
+                (
+                    Vec3::new(c, s, z),
+                    Vec3::X,
+                    to_three_halves(z * z + s * s) / (c * c),
+                ),
+                (
+                    Vec3::new(s, y, y + c),
+                    Vec3::new(0.0, -1.0, 1.0),
+                    r * to_three_halves(1.0 + (s / r) * (s / r)),
+                ),
+            ] {
+                let normal = normal / normal.length();
+                let conic = cone.section(&k, apex + on, normal).unwrap().unwrap();
+                let got = conic.radius_at(apex + on);
+                assert!((got / radius - 1.0).abs() < 1e-7, "{got} for {radius}");
+            }
+        }
     }
 
     /// Cylinders of radius 3 about the z axis, their form 10 or 1000 high, against written ones
