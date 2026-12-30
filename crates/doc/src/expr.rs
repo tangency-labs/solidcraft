@@ -405,7 +405,7 @@ impl Value {
     }
 }
 
-fn kind_word(k: Kind) -> &'static str {
+pub(crate) fn kind_word(k: Kind) -> &'static str {
     match k {
         Kind::Length => "a length",
         Kind::Angle => "an angle",
@@ -1120,6 +1120,42 @@ pub fn definition(s: &str) -> Option<(&str, &str)> {
     let name = name.strip_prefix('#').unwrap_or(name);
     // `w == 3` is not a definition: a second `=` would read as a formula marker (#4681).
     (parameter_path(name) && !rhs.starts_with('=')).then_some((name, rhs))
+}
+
+/// A sketch diameter taper is the change in diameter over the axial run. Store it as an
+/// ordinary angle expression, so older versions also solve it with the correct half-slope.
+/// Keep the two numbers separate so the editor can show the ratio as entered.
+pub fn diametral_taper_expression(text: &str) -> Option<String> {
+    if text.len() > MAX_LEN {
+        return None;
+    }
+    let (diameter, run) = text.split_once(':')?;
+    let (diameter, run) = (diameter.trim().replace('−', "-"), run.trim());
+    let number = |text: &str| {
+        if text.contains(',') {
+            // Use the lexer's decimal comma rules, including a leading comma but not a trailing one.
+            is_bare_number(text).then_some(())?;
+            text.replace(',', ".").parse::<f64>().ok()
+        } else {
+            text.parse::<f64>().ok()
+        }
+    };
+    let change = number(&diameter)?;
+    let length = number(run)?;
+    let slope = (change / 2.0) / length;
+    if !length.is_finite() || length <= 0.0 || !slope.is_finite() || slope == 0.0 {
+        return None;
+    }
+    let expression = format!("atan2(({diameter}) / 2; ({run}))");
+    (expression.len() <= MAX_LEN).then_some(expression)
+}
+
+/// Only the literal form written by [`diametral_taper_expression`] is a ratio. Leave general
+/// angle formulas, including those with references, editable as formulas.
+pub fn diametral_taper_ratio(expression: &str) -> Option<String> {
+    let (diameter, run) = expression.strip_prefix("atan2((")?.strip_suffix("))")?.split_once(") / 2; (")?;
+    let ratio = format!("{diameter}:{run}");
+    (diametral_taper_expression(&ratio)? == expression).then_some(ratio)
 }
 
 /// A diameter typed as a definition and kept as a radius, `(name = expression) / 2` (#34233):

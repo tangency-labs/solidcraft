@@ -611,6 +611,15 @@ fn matches_named_test(name: &str, list: &[&str]) -> bool {
     list.iter().any(|t| name.strip_prefix(t).is_some_and(|rest| rest.is_empty() || rest.starts_with(':')))
 }
 
+/// The test of an edge's tolerance against the body's: it fails an edge that lies too far off its
+/// faces for the part.
+const EDGE_TOLERANCE_TESTS: &[&str] = &["SmBrep::Test #59 Tolerance"];
+
+/// Whether `failure` refuses the body for the tolerance of an edge ([`EDGE_TOLERANCE_TESTS`]).
+pub(crate) fn fails_edge_tolerance(failure: &CheckFailure) -> bool {
+    failure.tests.iter().any(|t| matches_named_test(&t.name, EDGE_TOLERANCE_TESTS))
+}
+
 /// Whether `failure` fails a test that makes the body unusable: one that is neither a warning
 /// about a curve's shape ([`WARNING_TESTS`]) nor about how a curve is stored ([`STORAGE_TESTS`]).
 /// Those alone leave a valid edge (a boolean takes a part that comes in with them), so a body
@@ -1015,15 +1024,20 @@ fn edge_fails_curve_shape_test(body: &Body, e: usize) -> std::result::Result<Opt
 /// operands' checks count a fault on it twice where the result counts it once; per curve, a
 /// near-kink the stitch itself made cannot ride on the count the merge leaves spare. A history
 /// the stitch could not prove, an edge whose near-kink verdict cannot be had, an operand whose
-/// check could not run: all refuse (`Ok(false)`); a cancelled local check is passed up as one.
+/// check could not run: all refuse (`Ok(false)`); a cancelled check is passed up as one.
 pub(crate) fn carried_curve_faults_of_stitch(
     sewn: &Record,
     h: Option<&crate::history::History>,
     operands: &[&Record],
     detail: &str,
 ) -> std::result::Result<bool, solidcraft_smlib::Error> {
-    let checks: Vec<solidcraft_smlib::Result<solidcraft_smlib::CheckReport>> =
-        operands.iter().map(|r| operand_check(Judged::Record(r), detail)).collect();
+    let mut checks: Vec<solidcraft_smlib::Result<solidcraft_smlib::CheckReport>> = Vec::new();
+    for r in operands {
+        match operand_check(Judged::Record(r), detail) {
+            Err(cancelled @ solidcraft_smlib::Error::Cancelled(_)) => return Err(cancelled),
+            check => checks.push(check),
+        }
+    }
     if !carried_curve_faults(detail, &checks) {
         return Ok(false);
     }

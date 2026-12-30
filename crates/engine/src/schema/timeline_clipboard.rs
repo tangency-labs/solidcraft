@@ -266,7 +266,9 @@ impl JsonSchema for RecordedFeature {
         json_schema!({
             "description": "A feature as the design file and timeline.inspect hold it: {type, name?, id?, …}. \
                 The name is kept even when another feature has it; the id is kept, and refused when another \
-                feature has it. Whether the rest is a feature is the command's to check.",
+                feature has it. `design_units` (mm, cm, m, in or ft, as timeline.inspect gives it) says what \
+                arithmetic without a unit was typed in: `1/4` from a design in inches keeps its size in a \
+                design with other units. Without it, it is read in this design's units. Whether the rest is a feature is the command's to check.",
             "type": "object"
         })
     }
