@@ -7849,6 +7849,31 @@ fn move_face_carries_a_flank_that_offset_face_moved() {
     }
 }
 
+/// A flank that Offset Face has moved, carried 3/8 of the pitch past the rod's end, is refused with little
+/// work and the rod left as it was. The end's plane meets the flank's surface, continued, 137 m away there,
+/// and bounding that took over 400 s. The kernel checks for a stop about 75 times a second meanwhile: at
+/// 3000 it is stopped.
+#[cfg(feature = "solidcore")]
+#[test]
+fn a_flank_carried_past_the_rods_end_is_refused_with_little_work() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 16.339, "body_name": "Rod"}));
+    run(&mut s, "solid.thread", json!({"face": [10, 0, 8.1695], "designation": "M20x2.5", "modeled": true}));
+    let face = {
+        let state = s.model.state();
+        let rod = state.body("Rod").unwrap();
+        let i = rod.body.record().faces.iter().position(|f| matches!(f.surface, Surface::Sweep { .. })).unwrap();
+        solidcraft_doc::naming::face_names(rod)[i].clone()
+    };
+    run(&mut s, "solid.offset_face", json!({"body": "Rod", "faces": [face], "distance": -0.0422}));
+    let before = exact_volume(&s, "Rod");
+    let carry = json!({"body": "Rod", "face": face, "translate": [0, 0, 0.9375]});
+    let (carried, stopped) = solidcraft_kernel::within_polls(3000, || s.execute("solid.transform_face", &carry));
+    assert!(!stopped, "far more work than a refusal takes");
+    assert!(carried.is_err(), "{carried:?}");
+    assert_eq!(exact_volume(&s, "Rod"), before);
+}
+
 /// #16875: a pattern that repeats an Offset Face moves the copied faces as Offset Face does, and
 /// says so in the same way when a copy's flank is moved approximately. An M10 rod threaded along
 /// Z is copied as a body by a first pattern. An Offset Face moves the rod's first flank exactly,
