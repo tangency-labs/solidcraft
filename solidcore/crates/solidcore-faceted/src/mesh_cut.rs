@@ -9,6 +9,7 @@
 
 pub mod cap;
 
+use crate::faceted_exchange::{mesh::Refusal, winding::orient_like_source};
 use crate::mesh_reduce::{difference, grow, orient2, product, LEAST_EXACT_PRODUCT};
 use crate::{Result, SolidError, Vec3};
 use std::collections::HashMap;
@@ -34,6 +35,16 @@ pub struct Piece {
     pub triangles: Vec<[u32; 3]>,
     /// Independent shading normals when present on the source.
     pub normals: Vec<[[f64; 3]; 3]>,
+}
+
+impl Piece {
+    /// Whether every edge has two triangles and they are wound opposite ways along it. The
+    /// triangles keep the winding they have.
+    pub fn is_closed(&self) -> std::result::Result<bool, Refusal> {
+        let mut turned = false;
+        let closed = orient_like_source(&mut self.triangles.clone(), |_| turned = true)?;
+        Ok(closed && !turned)
+    }
 }
 
 /// Connected contours created by the cut, counted once even when both sides are kept.

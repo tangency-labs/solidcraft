@@ -215,26 +215,19 @@ pub fn cut_mesh(body: &Body, origin: Vec3, normal: Vec3, keep: MeshCutKeep, cap:
         }
     }
     let made = |piece: Piece| -> Result<Body> {
-        // The triangles keep the winding they have: only whether they close is read.
-        let mut turned = false;
-        let closed = solidcore_ops::faceted_exchange::winding::orient_like_source(&mut piece.triangles.clone(), |_| turned = true)
-            .map_err(|e| KernelError::Invalid(e.to_string()))?;
+        let closed = piece.is_closed().map_err(|e| KernelError::Invalid(e.to_string()))?;
+        let Piece { positions, triangles, normals } = piece;
         Ok(Body::of_mesh(TriMesh {
-            positions: piece.positions.into_iter().map(Vec3::from).collect(),
-            triangles: piece.triangles,
-            corner_normals: piece.normals.into_iter().map(|t| t.map(Vec3::from)).collect(),
+            positions: positions.into_iter().map(Vec3::from).collect(),
+            triangles,
+            corner_normals: normals.into_iter().map(|t| t.map(Vec3::from)).collect(),
             // The cut numbers the vertices anew: a marked diagonal no longer names one of its sides.
             fan_diagonals: Vec::new(),
-            closed: closed && !turned,
+            closed,
         })
         .with_color(body.color()))
     };
-    Ok(MeshCut {
-        positive: cut.positive.map(made).transpose()?,
-        negative: cut.negative.map(made).transpose()?,
-        rims,
-        cap_triangles: capped.triangles,
-    })
+    Ok(MeshCut { positive: cut.positive.map(made).transpose()?, negative: cut.negative.map(made).transpose()?, rims, cap_triangles: capped.added })
 }
 
 /// A mesh with optional independent, finite nonzero shading normals per triangle corner.

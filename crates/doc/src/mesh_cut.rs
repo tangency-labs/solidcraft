@@ -24,7 +24,7 @@ pub struct MeshCutReport {
     /// The mesh body cut.
     pub source: String,
     /// How many triangles it has.
-    pub triangles: usize,
+    pub source_triangles: usize,
     /// The body of the side the plane's normal points to, when kept.
     pub positive: Option<String>,
     /// The body of the other side, when kept.
@@ -157,7 +157,8 @@ pub(crate) fn evaluate(
             *point = crate::apply_point(offset, *point);
         }
     }
-    st.mesh_cuts.insert(f.id, Arc::new(MeshCutReport { source: body.to_string(), triangles, positive, negative, normal, rims, caps }));
+    st.mesh_cuts
+        .insert(f.id, Arc::new(MeshCutReport { source: body.to_string(), source_triangles: triangles, positive, negative, normal, rims, caps }));
     Ok(())
 }
 

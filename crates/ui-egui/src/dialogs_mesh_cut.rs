@@ -3,7 +3,8 @@
 //! faces and the contours that can't be filled. The cut itself is `mesh.cut`'s
 //! (`engine/cmd/mesh.rs`), worked out beside the window like every preview.
 
-use cad_values::Vec3;
+use cad_geom::label_place::{direction, polar};
+use cad_values::{Vec2, Vec3};
 use egui::{Color32, Painter, Shape, Stroke};
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::{Document, FeatureKind, MeshCutKeep, apply_point, apply_vector};
@@ -273,7 +274,8 @@ pub(crate) fn draw(app: &SolveApp, painter: &Painter, proj: &crate::viewport::Pr
         let along = ahead - from;
         // Seen along the plane's normal there is no way to point.
         if along.length() > 1e-3 {
-            painter.arrow(from, along.normalized() * ARROW, Stroke::new(2.0, t.sel_edge));
+            let shown = polar(direction(Vec2::new(along.x.into(), along.y.into())), ARROW);
+            painter.arrow(from, egui::vec2(shown.x as f32, shown.y as f32), Stroke::new(2.0, t.sel_edge));
         }
     }
 }
@@ -302,24 +304,17 @@ pub(crate) fn cap_shapes(triangles: &[[egui::Pos2; 3]], color: Color32) -> Vec<S
 }
 
 /// The arrow's length on the screen.
-const ARROW: f32 = 44.0;
+const ARROW: f64 = 44.0;
 
 /// A contour's lines on the screen, broken where it leaves the view, without the points a scan has
 /// closer together than a pixel shows.
 fn screen_lines(points: &[Vec3], closed: bool, proj: &crate::viewport::Proj) -> Vec<Vec<egui::Pos2>> {
-    let mut lines = vec![Vec::new()];
-    let ring = points.iter().chain(points.first().filter(|_| closed));
-    let last = points.len() + usize::from(closed).min(points.len());
-    for (k, point) in ring.enumerate() {
-        match (proj.to_screen(*point), lines.last_mut()) {
-            (Some(p), Some(line)) => {
-                if k == last || line.last().is_none_or(|q: &egui::Pos2| q.distance(p) > 0.75) {
-                    line.push(p);
-                }
-            }
-            _ => lines.push(Vec::new()),
-        }
-    }
-    lines.retain(|line| line.len() > 1);
-    lines
+    let ring: Vec<_> = points.iter().chain(points.first().filter(|_| closed)).map(|p| proj.to_screen(*p)).collect();
+    ring.split(Option::is_none)
+        .map(|run| {
+            let run: Vec<_> = run.iter().flatten().map(|p| Vec2::new(p.x.into(), p.y.into())).collect();
+            cad_geom::polyline::thinned(&run, 0.75).into_iter().map(|p| egui::pos2(p.x as f32, p.y as f32)).collect::<Vec<_>>()
+        })
+        .filter(|line| line.len() > 1)
+        .collect()
 }

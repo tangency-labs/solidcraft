@@ -25,7 +25,7 @@ pub enum Uncapped {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Capped {
     /// How many triangles each kept piece gained: its last ones.
-    pub triangles: usize,
+    pub added: usize,
     /// The contours left open, by their index in [`Cut::rims`].
     pub open: Vec<(usize, Uncapped)>,
 }
@@ -335,7 +335,7 @@ pub fn cap(
             let facing = if runs_along == along { up } else { down };
             add(piece, &triangles, &ids, flip, facing, limit)?;
         }
-        capped.triangles += triangles.len();
+        capped.added += triangles.len();
     }
     capped.open.sort_by_key(|&(rim, _)| rim);
     Ok(capped)

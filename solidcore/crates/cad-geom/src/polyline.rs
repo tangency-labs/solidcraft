@@ -90,6 +90,19 @@ pub fn smooth_runs(line: &[Vec3], turn: f64) -> Vec<Vec<Vec3>> {
     runs
 }
 
+/// `line` without the points no farther than `gap` from the last one kept before them, for a line
+/// drawn on a screen that can't show them apart. Its two ends always stay.
+#[must_use]
+pub fn thinned(line: &[Vec2], gap: f64) -> Vec<Vec2> {
+    let mut kept: Vec<Vec2> = Vec::new();
+    for (k, p) in line.iter().enumerate() {
+        if k + 1 == line.len() || kept.last().is_none_or(|q| (*p - *q).len() > gap) {
+            kept.push(*p);
+        }
+    }
+    kept
+}
+
 /// The distance from `p` to the segment from `a` to `b`.
 #[must_use]
 pub fn point_segment_distance(p: Vec2, a: Vec2, b: Vec2) -> f64 {
@@ -363,12 +376,25 @@ pub fn square_onto(q: Vec3, p: Vec3, t: Vec3) -> Option<Vec3> {
 mod tests {
     use super::{
         Measured, point_segment_distance, polyline_fraction_at, polyline_point_at, segment_side,
-        smooth_runs,
+        smooth_runs, thinned,
     };
     use crate::Aabb2;
     use crate::det::DetMath;
     use crate::vec_geom::Vec3Geom;
     use cad_values::{Vec2, Vec3};
+
+    #[test]
+    fn a_thinned_line_keeps_its_ends_and_the_points_a_gap_apart() {
+        let line = |xs: &[f64]| xs.iter().map(|x| Vec2::new(*x, 0.0)).collect::<Vec<_>>();
+        let thin = |xs: &[f64]| thinned(&line(xs), 1.0);
+        // Measured from the last point kept, so many small steps still add up to one.
+        assert_eq!(
+            thin(&[0.0, 0.6, 1.2, 1.8, 2.4, 5.0, 5.1]),
+            line(&[0.0, 1.2, 2.4, 5.0, 5.1])
+        );
+        assert_eq!(thin(&[3.0, 3.0]), line(&[3.0, 3.0]));
+        assert!(thin(&[]).is_empty());
+    }
 
     /// #38663: how far a point is from a segment and on which side of it, and the distance to a
     /// box that tells a run of segments is farther off.

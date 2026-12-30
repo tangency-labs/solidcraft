@@ -724,7 +724,7 @@ fn cut_reply(s: &Session, mut result: Value) -> Result<Value> {
         .filter(|rim| rim.open.is_some() || !rim.closed)
         .map(|rim| MeshCutOpenContour { closed: rim.closed, points: rim.points.len(), reason: rim.open.map(MeshCutReason::from) })
         .collect();
-    result["source_triangles"] = report.triangles.into();
+    result["source_triangles"] = report.source_triangles.into();
     result["loops"] = report.rims.iter().filter(|rim| rim.closed).count().into();
     result["cap_triangles"] = report.caps.len().into();
     if !open.is_empty() {
