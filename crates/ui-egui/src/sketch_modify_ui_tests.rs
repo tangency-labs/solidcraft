@@ -1672,7 +1672,7 @@ fn a_pattern_spacing_saved_without_a_unit_keeps_its_length_through_the_window() 
 
 /// #44106: every length typed in the window in an inch design is in inches, `p + 1/8` too: both
 /// spacings, both extents and both lists. One in which the unit has no place is refused, unless the
-/// distance type doesn't use it. The command itself reads a formula's numbers in mm, as scripts rely on.
+/// distance type doesn't use it. The command reads a script's text the same way.
 #[test]
 fn pattern_lengths_typed_in_the_window_are_in_the_designs_unit() {
     use solidcraft_engine::sketch::PatternDistance;
@@ -1726,7 +1726,7 @@ fn pattern_lengths_typed_in_the_window_are_in_the_designs_unit() {
     let state = h.app.session.world_state().unwrap();
     let sk = &state.sketch(sid).unwrap().sketch;
     let at = sk.point(sk.resolve_point(&format!("{copy}.center")).unwrap()).unwrap();
-    assert!((at.x - 25.525).abs() < 1e-6, "a script: {at:?}");
+    assert!((at.x - 28.575).abs() < 1e-6, "a script: {at:?}");
 }
 
 #[test]

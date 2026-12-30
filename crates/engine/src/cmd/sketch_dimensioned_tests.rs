@@ -564,14 +564,13 @@ fn driving(s: &Session, kind: fn(&ConstraintKind) -> bool) -> String {
     s.doc.param(c.param.as_deref().unwrap()).unwrap().expr.clone()
 }
 
-/// In an inch design the commands read a formula that names no parameter in mm, where a number alone is
-/// in inches, and a fillet's radius in mm in both cases (#43711). Scripts rely on it, so that waits for
-/// the versioned rule (#23215): each is what it was.
+/// In an inch design the commands read a formula that names no parameter in inches, as a number alone,
+/// and a fillet's radius too (#43711). They were in mm.
 #[test]
-fn a_scripts_sketch_size_without_a_unit_reads_as_before_in_an_inch_design() {
+fn a_scripts_sketch_size_without_a_unit_is_in_the_designs_unit() {
     let radius =
         |s: &Session| sketch(s).constraints.iter().find_map(|c| if let ConstraintKind::Radius { value, .. } = c.kind { Some(value) } else { None });
-    for (text, number, formula) in [("0.25", 6.35, 0.25), ("1/4", 0.25, 0.25), ("1/4 in", 6.35, 6.35)] {
+    for (text, mm) in [("0.25", 6.35), ("1/4", 6.35), ("1/4 in", 6.35), ("(1/4) * 1 mm", 0.25)] {
         let inch = || {
             let mut s = session();
             run(&mut s, "document.units", json!({"units":"in"}));
@@ -582,8 +581,8 @@ fn a_scripts_sketch_size_without_a_unit_reads_as_before_in_an_inch_design() {
         let sk = sketch(&s);
         let circle = sk.curve_index(out["curves"][0].as_str().unwrap()).unwrap();
         let solidcraft_sketch::CurveKind::Circle { c, r } = sk.curves[circle].kind else { panic!("a circle") };
-        close(r, number);
-        close(sk.points[c].pos.x, number);
+        close(r, mm);
+        close(sk.points[c].pos.x, mm);
         for command in [
             ("sketch.rectangle.rounded", json!({"p0":[0,0],"p1":[90,90],"radius":text})),
             ("sketch.fillet", json!({"points":["l1.end"],"radius":text})),
@@ -593,7 +592,7 @@ fn a_scripts_sketch_size_without_a_unit_reads_as_before_in_an_inch_design() {
                 run(&mut s, "sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[90,90]}));
             }
             run(&mut s, command.0, command.1);
-            close(radius(&s).unwrap(), formula);
+            close(radius(&s).unwrap(), mm);
         }
     }
 }

@@ -1429,6 +1429,117 @@ mod weld_tests {
         assert!(butt.root_gap.is_some_and(|g| (g - 2.54).abs() < 1e-9) && (butt.size["h"] - 1.0).abs() < 1e-9, "{:?} {:?}", butt.root_gap, butt.size);
         assert!((settings(&s, json!({"weld_type":"fillet"})).size["a"] - 3.0).abs() < 1e-9);
     }
+
+    /// #43694: a number with no unit in a formula is in the design's unit too, in every length of a
+    /// weld and in its symbol; a unit typed wins, and spans' `_mm` keys stay mm. A thousands separator
+    /// is refused as before. In millimetres nothing changes.
+    #[test]
+    fn a_weld_size_typed_as_a_formula_is_read_in_the_design_unit() {
+        use solidcraft_feature_weld::symbol_drawing::Size;
+
+        let mut s = Session::default();
+        s.execute("parameters.add", &json!({"name": "w", "expression": "1/8 in"})).unwrap();
+        let settings = |s: &Session, p: Value| crate::cmd::weld::settings_of(s, &p);
+        let leg = |s: &Session, z: &str| settings(s, json!({"weld_type":"fillet","size":{"z":z}})).unwrap().size["z"];
+        let is = |mm: f64, expected: f64| assert!((mm - expected).abs() < 1e-9, "{mm} is not {expected}");
+        for (typed, mm) in [("1/4", 0.25), ("w + 1/8", 3.3), ("1/4 in", 6.35), ("6 mm + 1/8", 6.125)] {
+            is(leg(&s, typed), mm);
+        }
+        let kept = settings(&s, json!({"weld_type":"fillet","size":{"z":"w + 1/8"}})).unwrap().expressions;
+        assert_eq!(kept["size.z"], "w + 1/8", "kept as typed");
+        s.doc_mut().units = "in".into();
+        for (typed, mm) in [("0.25", 6.35), ("1/4", 6.35), ("w + 1/8", 6.35), ("w * 2", 6.35), ("1/4 in", 6.35), ("6 mm + 1/8", 9.175)] {
+            is(leg(&s, typed), mm);
+        }
+        let butt = json!({"weld_type":"butt","root_gap":"1/10","pass_height":"1/8","extent":["1/2","1 + 1"]});
+        let butt = settings(&s, butt).unwrap();
+        for (mm, inches) in [(butt.root_gap, 0.1), (butt.pass_height, 0.125)] {
+            is(mm.unwrap(), inches * 25.4);
+        }
+        let [start, length] = butt.extent.unwrap();
+        is(start, 12.7);
+        is(length, 50.8);
+        let row =
+            settings(&s, json!({"weld_type":"fillet","size":{"a":"1/5"},"spans":{"count":2,"length_mm":"40 + 10","pitch_mm":"200/2"}})).unwrap();
+        let spans = row.spans.clone().unwrap();
+        assert_eq!((spans.count, spans.length_mm, spans.pitch_mm), (2, 50.0, 100.0), "their keys say mm");
+        let size = row.symbol().unwrap().arrow_side.unwrap().size;
+        assert!(matches!(size, Some(Size::Throat(a)) if (a - 5.08).abs() < 1e-9), "{size:?}");
+        assert!(settings(&s, json!({"weld_type":"fillet","size":{"z":"1 000"}})).is_err());
+    }
+
+    /// #43694: a weld in an inch design that keeps a formula follows its parameter at the size it was
+    /// made with, also saved and opened, and when the design's unit changes. A weld an older release
+    /// saved keeps the size it was built with. A formula with no place for its unit is refused.
+    #[test]
+    fn a_weld_that_keeps_a_formula_keeps_the_unit_it_was_typed_in() {
+        let mut s = Session::default();
+        s.execute("parameters.add", &json!({"name": "w", "expression": "1/8 in"})).unwrap();
+        let [first, second, third] =
+            [(0, "w + 1/8"), (1, "w"), (2, "max(w, 1/8)")].map(|(n, z)| crate::tests::tee_weld(&mut s, n, json!({"size":{"z":z}})));
+        s.execute("document.units", &json!({"units": "in"})).unwrap();
+        for weld in [first, second] {
+            s.execute("weld.create", &weld).unwrap();
+        }
+        let legs = |s: &Session| -> Vec<f64> { s.doc.welds.iter().map(|w| w.settings.size["z"]).collect() };
+        let are = |s: &Session, expected: [f64; 2]| {
+            let legs = legs(s);
+            assert!(legs.iter().zip(expected).all(|(mm, expected)| (mm - expected).abs() < 1e-9), "{legs:?} are not {expected:?}");
+        };
+        are(&s, [6.35, 3.175]);
+        let kept = |s: &Session, n: usize| s.doc.welds[n].settings.expressions["size.z"].clone();
+        assert_eq!((kept(&s, 0), kept(&s, 1)), ("w + 1/8 in".to_owned(), "w".to_owned()));
+        s.execute("parameters.change", &json!({"name": "w", "expression": "1/4 in"})).unwrap();
+        are(&s, [9.525, 6.35]);
+        let back = solidcraft_doc::format::read(&serde_json::to_string(&s.doc).unwrap()).unwrap();
+        assert_eq!(back.welds, s.doc.welds);
+        s.execute("document.units", &json!({"units": "mm"})).unwrap();
+        s.execute("parameters.change", &json!({"name": "w", "expression": "1/8 in"})).unwrap();
+        are(&s, [6.35, 3.175]);
+
+        // what 0.76.0 saved for `w + 1/8`: 0.125 is mm there
+        s.execute("document.units", &json!({"units": "in"})).unwrap();
+        let saved = &mut s.doc_mut().welds[0].settings;
+        saved.expressions.insert("size.z".into(), "w + 1/8".into());
+        saved.size.insert("z".into(), 3.3);
+        s.follow_weld_expressions();
+        are(&s, [3.3, 3.175]);
+        s.execute("parameters.change", &json!({"name": "w", "expression": "1/4 in"})).unwrap();
+        are(&s, [6.475, 6.35]);
+
+        let before = s.doc.welds.clone();
+        let why = s.execute("weld.create", &third).unwrap_err().to_string();
+        assert!(why.contains("size.z: write the unit of each length in `max(w, 1/8)`"), "{why}");
+        assert_eq!(s.doc.welds, before);
+        let mut given = third;
+        given["size"]["z"] = json!("max(w, 1/8 in)");
+        s.execute("weld.create", &given).unwrap();
+        assert!((s.doc.welds[2].settings.size["z"] - 6.35).abs() < 1e-9);
+    }
+
+    /// A formula whose bare number comes to 0 at its parameters' values now would be a length in inches
+    /// at others and in millimetres when it is worked out again (#43789's review), so it asks for the unit.
+    /// With the unit it follows, and formulas in which a bare number only scales or counts are taken.
+    #[test]
+    fn a_weld_formula_that_needs_no_unit_only_now_is_refused() {
+        let mut s = Session::default();
+        for (name, value) in [("w", "1/8 in"), ("v", "1/8 in"), ("n", "1")] {
+            s.execute("parameters.add", &json!({"name": name, "expression": value, "unit": if name == "n" { "" } else { "in" }})).unwrap();
+        }
+        let weld = crate::tests::tee_weld(&mut s, 0, json!({"size":{"z":"w + (n - 1) / 8 * 1 in"}}));
+        s.execute("document.units", &json!({"units": "in"})).unwrap();
+        let read = |s: &Session, z: &str| crate::cmd::weld::settings_of(s, &json!({"weld_type":"fillet","size":{"z":z}}));
+        for z in ["w + (n - 1) / 8", "w + (w / v - 1)", "w + floor(n / 4) / 8", "w - (1 - n)", "w + if(gt(n, 100), 1, 0)"] {
+            let why = read(&s, z).unwrap_err().to_string();
+            assert!(why.contains(&format!("size.z: write the unit of each length in `{z}`")), "{z}: {why}");
+        }
+        for z in ["w * 2", "w + 0", "n * w", "w * n / 2", "w / v * w", "max(w, 0)", "w + (n - 1) * v", "if(n - 1, v, w)", "w + 1/8"] {
+            assert!(read(&s, z).is_ok_and(|settings| settings.expressions.contains_key("size.z")), "{z}");
+        }
+        s.execute("weld.create", &weld).unwrap();
+        s.execute("parameters.change", &json!({"name": "n", "expression": "2"})).unwrap();
+        assert!((s.doc.welds[0].settings.size["z"] - 6.35).abs() < 1e-9, "{:?}", s.doc.welds[0].settings.size);
+    }
 }
 
 // The helpers other modules' tests use: one file, also built by tests/integration.rs.
@@ -6650,17 +6761,16 @@ fn section_lengths_are_in_the_design_units() {
     assert!((only_cut(&s).0.z - 5.0).abs() < 1e-9, "{:?}", only_cut(&s));
 }
 
-/// In an inch design the commands read a formula's bare numbers in mm, where a bare number alone is in
-/// inches (#43834, #43694). Scripts rely on both, so that waits for the versioned rule (#23215): a
-/// section, a Thickness limit, an inserted profile and a weld are what they were.
+/// In an inch design the commands read a formula's bare numbers in inches, as a bare number alone:
+/// a section, a Thickness limit, an inserted profile and a weld (#43834, #43694). They were in mm.
 #[test]
-fn a_scripts_formula_without_a_unit_reads_as_before_in_an_inch_design() {
+fn a_scripts_formula_without_a_unit_is_in_the_designs_unit() {
     let mut s = Session::default();
     run(&mut s, "document.units", json!({"units": "in"}));
     run(&mut s, "parameters.add", json!({"name": "p", "expression": "1/8"}));
     run(&mut s, "solid.box", json!({"length": "4", "width": "2", "height": "1"}));
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
-    for (i, (text, mm)) in [("0.25", 6.35), ("1/4", 0.25), ("p + 1/8", 3.3), ("1/4 in", 6.35)].into_iter().enumerate() {
+    for (i, (text, mm)) in [("0.25", 6.35), ("1/4", 6.35), ("p + 1/8", 6.35), ("1/4 in", 6.35), ("(1/4) * 1 mm", 0.25)].into_iter().enumerate() {
         run(&mut s, "inspect.section", json!({"plane": "XY", "at": text, "slice": text}));
         assert!((only_cut(&s).0.z - mm).abs() < 1e-9, "{text}: {:?}", only_cut(&s));
         assert!(s.section_slices.values().all(|t| (t - mm).abs() < 1e-9), "{text}: {:?}", s.section_slices);
@@ -6682,15 +6792,14 @@ fn a_scripts_formula_without_a_unit_reads_as_before_in_an_inch_design() {
         let weld = json!({"weld_type": "fillet", "size": {"z": text}, "extent": [text, "3 in"]});
         let weld = crate::cmd::weld::settings_of(&s, &weld).unwrap();
         assert!((weld.size["z"] - mm).abs() < 1e-9 && (weld.extent.unwrap()[0] - mm).abs() < 1e-9, "{text}: {weld:?}");
-        assert_eq!(weld.expressions.get("size.z").map(String::as_str), (text == "p + 1/8").then_some(text));
+        assert_eq!(weld.expressions.get("size.z").map(String::as_str), (text == "p + 1/8").then_some("p + 1/8 in"));
     }
 }
 
 /// A section that follows a plane keeps its offset as text and reads it again at every rebuild, with
-/// its bare numbers in mm. The window sends what is typed in an inch design with its unit
-/// (`typed_length_text`), so the cut stays a quarter of an inch from the plane: after another change, a
-/// change of `p` and of the design's units, and when the design is opened again. An offset given
-/// without a unit, by a script or in an older design, stays in mm.
+/// its bare numbers in mm. In an inch design the text is kept with its unit, so the cut stays a
+/// quarter of an inch from the plane: after another change, a change of `p` and of the design's
+/// units, and when the design is opened again. An offset kept before without a unit stays in mm.
 #[test]
 fn a_followed_sections_offset_keeps_its_length_in_an_inch_design() {
     let design = || {
@@ -6724,8 +6833,7 @@ fn a_followed_sections_offset_keeps_its_length_in_an_inch_design() {
         ("max(p, 0)", "max(p, 0)", 3.175, 12.7),
     ] {
         let mut s = design();
-        assert_eq!(s.typed_length_text(offset).as_deref(), Some(text), "{offset}");
-        run(&mut s, "inspect.section", follow(text));
+        run(&mut s, "inspect.section", follow(offset));
         assert_eq!(kept(&s), text, "{offset}");
         at(&s, first, offset);
         run(&mut s, "solid.box", json!({"corner": [200, 0, 0], "length": "1", "width": "1", "height": "1"}));
@@ -6740,25 +6848,25 @@ fn a_followed_sections_offset_keeps_its_length_in_an_inch_design() {
         at(&opened, then, &format!("{offset} in a millimetre design"));
     }
 
-    // No place for the unit, now or at another `n`.
+    // No place for the unit, now or at another `n`: refused, and nothing is saved.
     let mut s = design();
     for offset in ["max(p, 1/4)", "p + (n - 2) / 8", "p + if(gt(n, 100), 1, 0)"] {
-        assert_eq!(s.typed_length_text(offset), None, "{offset}");
+        let e = s.execute("inspect.section", &follow(offset)).expect_err(offset).to_string();
+        assert!(e.contains("write the unit of each length"), "{offset}: {e}");
+        assert!(s.doc.saved_sections.is_empty(), "{offset}");
     }
 
-    // Without a unit: in mm, now and later, given by a script or saved by an older version.
+    // Kept without a unit, as 0.76.0 wrote it: in mm, now and later.
     for (offset, first, then, typed) in
         [("1/4", 0.25, 0.25, "(1/4) * 1 mm"), ("p + 1/8", 3.3, 12.825, "p + 1/8 mm"), ("max(p, 21/4)", 5.25, 12.7, "(max((p / 1 mm), 21/4)) * 1 mm")]
     {
-        run(&mut s, "inspect.section", follow(offset));
-        assert_eq!(kept(&s), offset);
-        at(&s, first, &format!("a script's {offset}"));
+        run(&mut s, "inspect.section", follow("0.25 mm"));
+        s.doc_mut().saved_sections[0].planes[0].attachment.as_mut().unwrap().offset = offset.into();
         let mut old = Session::new(Document::from_json(&s.doc.to_json()).unwrap());
         run(&mut old, "inspect.section.show", json!({"section": "S"}));
         at(&old, first, &format!("an old {offset}"));
         // Typed again as the dialog shows it, it is where it was.
         assert_eq!(old.kept_length_text(offset, "mm"), typed);
-        assert_eq!(old.typed_length_text(typed).as_deref(), Some(typed));
         run(&mut old, "inspect.section", follow(typed));
         at(&old, first, &format!("an old {offset} saved again"));
         run(&mut old, "parameters.change", json!({"name": "p", "expression": "1/2"}));
@@ -6768,7 +6876,6 @@ fn a_followed_sections_offset_keeps_its_length_in_an_inch_design() {
     // A millimetre design keeps the text as it was typed.
     let mut s = design();
     run(&mut s, "document.units", json!({"units": "mm"}));
-    assert_eq!(s.typed_length_text("p + 1/8").as_deref(), Some("p + 1/8"));
     run(&mut s, "inspect.section", follow("p + 1/8"));
     assert_eq!(kept(&s), "p + 1/8");
     at(&s, 3.3, "a millimetre design");

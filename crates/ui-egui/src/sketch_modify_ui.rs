@@ -1994,7 +1994,7 @@ pub fn commands(app: &SolveApp, k: &Mod, inputs: &[SelInput], extra: &Map<String
             if n1.saturating_mul(n2) > MAX_COPIES as u64 {
                 return Err(format!("Quantity and Quantity 2 together must make at most {MAX_COPIES:.0} instances"));
             }
-            // The command reads a formula's bare numbers in mm; typed here they are in the design's unit.
+            // A formula's bare numbers typed here are in the design's unit: sent so, whatever the command reads.
             // A direction's values that its distance type doesn't use are not sent, so not checked.
             let paper = app.session.sheet_sketching();
             let in_unit = |label: &str, text: &str| -> Result<String, String> {
