@@ -1,1 +1,0 @@
-boolean: coincident curved faces take a boundary edge as in 0.75.0 again (#39449)
