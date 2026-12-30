@@ -8,10 +8,15 @@
 //! On Windows the app is a window program (no console of its own), so this launcher stays running:
 //! it starts `solidcraft.exe --cli …` with the same standard input, output and error, lets Ctrl+C
 //! reach the app (which attaches to this console; see `cli_console` in the app) instead of ending
-//! this launcher first, and exits with the app's exit code. The app loads OpenGL only when its window draws with it (a delay-loaded import), so
-//! this also works on Windows Server Core, which has no opengl32.dll.
+//! this launcher first, and exits with the app's exit code. When this launcher is ended from
+//! outside, the app ends with it (bundle_job.rs). The app loads OpenGL only when its window draws
+//! with it (a delay-loaded import), so this also works on Windows Server Core, which has no
+//! opengl32.dll.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
+
+#[cfg(windows)]
+mod bundle_job;
 
 use std::process::ExitCode;
 
@@ -64,6 +69,8 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // Held until this launcher ends.
+    let _job = bundle_job::holding(&child);
     match child.wait() {
         // The app's own code, also an NTSTATUS such as STATUS_CONTROL_C_EXIT after Ctrl+C.
         Ok(status) => std::process::exit(status.code().unwrap_or(1)),
