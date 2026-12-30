@@ -316,10 +316,14 @@ pub(super) fn accept(s: &Session, d: &mut Dialog, items: Vec<Sel>) {
 /// afterwards leave the side as it is. Seen edge-on, the plane keeps its own side. Whether the
 /// kept side changed.
 pub(super) fn face_view(app: &SolveApp, d: &mut Dialog) -> bool {
+    // A box has no side to turn. The plane it stands in for stays the one already turned.
+    if super::section_box::on(&d.kind) {
+        return false;
+    }
     let on = app.preferences.section_faces_view;
     let Kind::Section { add, edit, offset, placement, .. } = &d.kind else { return false };
     let faced = placement.faced;
-    if !on || !*add || edit.is_some() || super::section_box::on(&d.kind) {
+    if !on || !*add || edit.is_some() {
         if faced.is_some()
             && let Kind::Section { placement, .. } = &mut d.kind
         {

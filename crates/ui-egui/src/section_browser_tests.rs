@@ -2749,6 +2749,37 @@ fn a_section_box_does_not_offer_face_the_view() {
     assert!(h.widget("Face the View").is_some());
 }
 
+/// With Face the View on, the side chosen by hand for a plane stands after a look at the box.
+#[test]
+fn a_section_box_leaves_the_side_chosen_for_the_plane() {
+    use crate::dialogs::Kind;
+    let mut h = harness();
+    h.app.run("solid.box", json!({"length":60,"width":40,"height":30})).unwrap();
+    h.app.preferences.section_faces_view = true;
+    h.call("ui.view", json!({"view":"bottom"}));
+    h.app.cam = h.app.settled_cam();
+    h.app.start("inspect.section");
+    h.frames(3);
+    let flipped = |h: &Harness| match h.app.dialog.as_ref().map(|d| &d.kind) {
+        Some(Kind::Section { flip, .. }) => *flip,
+        _ => panic!("no section window"),
+    };
+    let d = h.app.dialog.as_mut().unwrap();
+    d.pick(&h.app.session, solidcraft_engine::Sel::Plane { name: "XY".into(), feature: None });
+    h.frames(2);
+    assert!(flipped(&h), "seen from below, the lower side is cut away");
+    if let Some(Kind::Section { flip, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        *flip = false;
+    }
+    h.frames(2);
+    for (name, boxed) in [("Box", true), ("Plane", false)] {
+        h.step(&json!({"widget":name})).unwrap();
+        h.frames(3);
+        assert_eq!(box_form(&h).0, boxed, "{name}");
+        assert!(!flipped(&h), "{name}: the side chosen by hand stands");
+    }
+}
+
 #[test]
 fn a_section_box_starts_five_millimetres_from_the_part_in_an_inch_design() {
     let mut h = harness();
