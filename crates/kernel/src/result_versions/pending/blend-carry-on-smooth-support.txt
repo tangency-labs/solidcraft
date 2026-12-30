@@ -1,0 +1,1 @@
+blend: a round refused on a low wall with a sloped rounded top keeps the core's refusal instead of extending the wall and returning a different round (#42288)

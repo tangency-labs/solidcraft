@@ -1,0 +1,1 @@
+blend: a flat wall held as a B-spline surface is read by its plane where a round or chamfer runs out past its end

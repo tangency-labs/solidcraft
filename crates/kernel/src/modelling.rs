@@ -584,6 +584,19 @@ pub fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Result<(Body
     }
 }
 
+/// The body hollowed with walls of `thickness` grown out of its faces, open at the faces nearest
+/// `open`. Its history is over the body twice: the walls' outside and what is left of the opened
+/// faces come from the first, the walls' inside from the second. With each place where a feature of
+/// a hollow it left solid leaves the wall thicker than asked. `None` from a kernel without such a shell.
+///
+/// # Errors
+/// The kernel's refusal (walls that cannot be offset that far).
+pub fn shell_outward(b: &Body, open: &[Vec3], thickness: f64) -> Result<Option<(Body, Vec<ThickWall>)>> {
+    match which(OpKind::Shell) {
+        Which::Solidcore => crate::held_kernel::reran(OpKind::Shell.name(), || Solidcore.shell_outward(b, open, thickness)),
+    }
+}
+
 /// A sheet thickened to `thickness`, to both sides when `symmetric`.
 ///
 /// # Errors
@@ -1056,6 +1069,65 @@ fn held_mutual_trim(a: &Body, b: &Body, keep_a: TrimKeep, keep_b: TrimKeep, exte
     Some(made.and_then(|(ta, tb)| Ok((adopt::made_from(ta, a)?, adopt::made_from(tb, b)?))))
 }
 
+/// As [`mutual_trim_noted`], except `b` is extended only when its gap all along its nearest boundary
+/// edge(s) is at most `max_second_gap` mm (`0.0` never extends `b`). Returns
+/// [`crate::SecondTrim::Short`] with the measured gap when `b` stops short past `max_second_gap`.
+/// Routed here so that it is marked a split ([`crate::result_versions`]).
+///
+/// # Errors
+/// The kernel's refusal (a solid, surfaces that don't meet, a point to keep on the cut).
+pub fn mutual_trim_extending_first(
+    a: &Body,
+    b: &Body,
+    keep_a: TrimKeep,
+    keep_b: TrimKeep,
+    extend_a: bool,
+    max_second_gap: f64,
+    sides: ShortSides,
+) -> Result<crate::SecondTrim> {
+    if let Some(made) = held_mutual_trim_extending_first(a, b, keep_a, keep_b, extend_a, max_second_gap) {
+        return made;
+    }
+    match which(OpKind::Split) {
+        Which::Solidcore => crate::held_kernel::reran(OpKind::Split.name(), || {
+            solidcraft_kernel_solidcore::mutual_trim_extending_first(a, b, keep_a, keep_b, extend_a, max_second_gap, sides)
+        }),
+    }
+}
+
+/// [`mutual_trim_extending_first`] made by the kernel the route asks for splits, when it holds
+/// both surfaces or imports the other; `None` when no kernel is asked or it does not take it. One
+/// that may extend a surface is solidcore's, as in [`held_mutual_trim`].
+fn held_mutual_trim_extending_first(
+    a: &Body,
+    b: &Body,
+    keep_a: TrimKeep,
+    keep_b: TrimKeep,
+    extend_a: bool,
+    max_second_gap: f64,
+) -> Option<Result<crate::SecondTrim>> {
+    crate::result_versions::mark(OpKind::Split);
+    let what = OpKind::Split.name();
+    let operands = match crate::held_kernel::holds_all(&[a, b], what)? {
+        Ok(operands) => operands,
+        Err(e) => return Some(Err(e)),
+    };
+    let [oa, ob] = &operands[..] else { return None };
+    let made = crate::held_kernel::ask(what, |k| {
+        if extend_a || max_second_gap > 0.0 {
+            None
+        } else {
+            k.mutual_trim_extending_first(oa.held(), ob.held(), keep_a, keep_b, extend_a, max_second_gap)
+        }
+    })?;
+    Some(made.and_then(|trim| match trim {
+        solidcraft_kernel_api::op_values::SecondTrim::Trimmed { a: ta, b: tb, further, extended_second } => {
+            Ok(crate::SecondTrim::Trimmed { a: adopt::made_from(ta, a)?, b: adopt::made_from(tb, b)?, further, extended_second })
+        }
+        solidcraft_kernel_api::op_values::SecondTrim::Short { gap } => Ok(crate::SecondTrim::Short { gap }),
+    }))
+}
+
 /// Sweep a planar region along a chain of path segments, keeping the profile perpendicular to
 /// the path; at sharp corners the walls meet in mitres.
 ///
@@ -1406,6 +1478,44 @@ mod tests {
         let refused = with_fallback(Fallback::Refuse, || crate::held_kernel::with(probe(), || sphere(o, 4.0)));
         assert_eq!(refused.unwrap_err(), crate::KernelError::Refused { op: "sphere".into(), kernel: NAME.into(), why: "does not take it".into() });
         assert!(!held_by_probe(&box_solid(o, Vec3::new(1.0, 1.0, 1.0)).unwrap()));
+    }
+
+    /// Two pieces of work side by side, each on its own kernel, on their own threads and on the
+    /// worker threads they start: every box is held by the kernel of its work.
+    /// What the probe does not take is refused in its work and never solidcore's.
+    #[test]
+    fn two_pieces_of_work_run_side_by_side_each_on_its_own_kernel() {
+        use crate::held_kernel::WorkKernel;
+        use solidcraft_kernel_probe::{NAME, ProbeKernel};
+        let o = Vec3::new(0.0, 0.0, 0.0);
+        let sizes: Vec<f64> = (1..=24).map(f64::from).collect();
+        let boxes = || -> Vec<Body> {
+            let one = |s: &f64| {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                box_solid(o, Vec3::new(*s, 2.0, 3.0)).unwrap()
+            };
+            let mut made = vec![one(&1.0)];
+            made.extend(crate::map_on_threads(&sizes, 4, one).into_iter().map(Option::unwrap));
+            made
+        };
+        let holders = |made: &[Body]| made.iter().map(|b| b.held_body().map(|h| h.backend().0)).collect::<Vec<_>>();
+        std::thread::scope(|threads| {
+            threads.spawn(|| {
+                WorkKernel::only(std::sync::Arc::new(ProbeKernel)).run(|| {
+                    assert_eq!(holders(&boxes()), vec![Some(NAME); 25]);
+                    let refused = crate::map_on_threads(&[4.0], 1, |r| sphere(o, *r).unwrap_err());
+                    let want = crate::KernelError::Refused { op: "sphere".into(), kernel: NAME.into(), why: "does not take it".into() };
+                    assert_eq!(refused, [Some(want)]);
+                });
+            });
+            threads.spawn(|| {
+                WorkKernel::solidcore().run(|| {
+                    assert_eq!(holders(&boxes()), vec![None; 25]);
+                    assert!(sphere(o, 4.0).is_ok(), "solidcore makes its own sphere");
+                });
+            });
+        });
+        assert!(box_solid(o, Vec3::new(1.0, 1.0, 1.0)).unwrap().held_body().is_none(), "outside both, the program's kernel");
     }
 
     /// With the loopback registered, its primitives carry the history and construction sources

@@ -1,0 +1,1 @@
+offset: a cut with a rounded clearance that runs past a pipe's end is made at the first try, where a second try with the pipe's seam turned made it with fewer faces (#42128)

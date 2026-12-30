@@ -64,17 +64,20 @@ fn match_surface(s: &mut Session, p: &Value) -> Result<Value> {
         None => Continuity::G2,
         Some(v) => crate::params::continuity(cmd, Some(v), "`order`", Construction::Match)?,
     };
-    // The target is met as it is modelled in the body's frame, so the picks are taken there only
-    // where the two are shown as one.
-    let at_body = pick_on_body(s, &body, cmd)?;
-    if let Some(m) = at_body
-        && pick_on_body(s, &target, cmd)? == at_body
-    {
-        for point in faces.iter_mut().chain(&mut edges) {
+    // Each operand's picks are stored in that operand's own frame; `eval_surface` moves the target
+    // and its edge picks into `body`'s frame where `target` is shown from `body` (#36313). The
+    // mirror plane is kept on `body`, with the faces.
+    if let Some(m) = pick_on_body(s, &body, cmd)? {
+        for point in &mut faces {
             *point = solidcraft_doc::apply_point(&m, *point);
         }
         if let Some(plane) = mirror.as_mut().and_then(|side| side.plane.as_mut()) {
             super::surface_mirror::onto_body(s, plane, &m, cmd)?;
+        }
+    }
+    if let Some(m) = pick_on_body(s, &target, cmd)? {
+        for point in &mut edges {
+            *point = solidcraft_doc::apply_point(&m, *point);
         }
     }
     let kind = FeatureKind::SurfaceMatch {
@@ -1311,5 +1314,137 @@ mod tests {
             run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [3, 0, 0], "space": "world"}));
             assert!((area(&mut s) - want).abs() < 1e-9 * want, "{plane}: moved again");
         }
+    }
+
+    #[cfg(feature = "solidcore")]
+    /// #40202, #36313: the mirror plane lies on the sheet, also where the target is in a component
+    /// moved another way.
+    #[test]
+    fn a_mirrored_match_keeps_its_plane_on_the_sheet() {
+        let area = |s: &mut Session| run(s, "model.faces", json!({"body": "Cap"}))["faces"][0]["area"].as_f64().unwrap();
+        // `Wall` in the plane x = `off`, its top edge at z = 20 − `down`.
+        let wall = |s: &mut Session, off: f64, down: f64| {
+            run(s, "sketch.create", json!({"plane": {"origin": [off, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "Middle"}));
+            run(s, "sketch.rectangle.two_point", json!({"p0": [0, 10.0 - down], "p1": [30, 20.0 - down]}));
+            run(s, "sketch.finish", json!({}));
+            run(s, "surface.patch", json!({"sketch": "Middle", "body_name": "Wall"}));
+        };
+        let mut home = flat_cap(1.0);
+        wall(&mut home, 0.0, 0.0);
+        let plane = json!({"origin": [0, 0, 0], "normal": [-1, 0, 0]});
+        run(&mut home, "surface.match", json!({"body": "Cap", "target": "Wall", "edges": [[0, 15, 20]], "order": "mirror", "plane": plane}));
+        let want = area(&mut home);
+
+        // The cap's part is moved by (50, 0, 7), the wall's by (20, 0, 12): the edge is at (50, y, 27).
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Part", "activate": true, "grounded": false}));
+        sketch_flat_cap(&mut s, 1.0);
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "component.create", json!({"name": "Other", "activate": true, "grounded": false}));
+        wall(&mut s, 30.0, 5.0);
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [50, 0, 7], "space": "world"}));
+        run(&mut s, "occurrence.move", json!({"occurrence": "Other:1", "translate": [20, 0, 12], "space": "world"}));
+        let plane = json!({"origin": [50, 0, 0], "normal": [-1, 0, 0]});
+        run(&mut s, "surface.match", json!({"body": "Cap", "target": "Wall", "edges": [[50, 15, 27]], "order": "mirror", "plane": plane}));
+        assert!((area(&mut s) - want).abs() < 1e-9 * want, "two parts: {} for {want}", area(&mut s));
+    }
+
+    #[cfg(feature = "solidcore")]
+    /// #36313: Surface Match reads its target where it is shown from the sheet's frame and takes
+    /// each operand's picks in that operand's own frame, regardless of which component is active.
+    #[test]
+    fn surface_match_reads_target_in_a_moved_component_where_it_is_shown() {
+        let setup = |active_part: bool| {
+            let mut s = Session::default();
+            run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "ST"}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 20]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.patch", json!({"sketch": "ST", "body_name": "T"}));
+            run(&mut s, "component.activate", json!({"component": "root"}));
+            run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "space": "world", "translate": [25, 0, 0]}));
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "SS"}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 20]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.patch", json!({"sketch": "SS", "body_name": "S"}));
+            if active_part {
+                run(&mut s, "component.activate", json!({"component": "Part"}));
+            }
+            s
+        };
+        let area_of_s = |s: &mut Session| {
+            let m = run(s, "inspect.measure", json!({}));
+            m["bodies"].as_array().and_then(|b| b.iter().find(|b| b["name"] == "S")).and_then(|b| b["area_mm2"].as_f64()).expect("body S")
+        };
+
+        // Root active: picking the target where it was modelled (x = 10) is refused; picking
+        // where it is shown (x = 25) grows S from 400 mm² to 500 mm² (25 x 20), survives reopen,
+        // and follows the target when its component moves again.
+        let mut s = setup(false);
+        assert!(
+            s.execute("surface.match", &json!({"body": "S", "target": "T", "faces": [[10, 10, 0]], "edges": [[10, 10, 0]], "order": "g1"})).is_err()
+        );
+        run(&mut s, "surface.match", json!({"body": "S", "target": "T", "faces": [[10, 10, 0]], "edges": [[25, 10, 0]], "order": "g1"}));
+        let area = area_of_s(&mut s);
+        assert!((area - 500.0).abs() < 1e-3, "root active: expected 500 mm², got {area}");
+        let b = s.world_state().unwrap().body("S").unwrap().body.outline_bounds();
+        assert!((b.min.x - 0.0).abs() < 1e-3 && (b.max.x - 25.0).abs() < 1e-3, "{b:?}");
+
+        let mut cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert!((area_of_s(&mut cold) - 500.0).abs() < 1e-3, "cold reopen keeps 500 mm²");
+
+        run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "space": "world", "translate": [5, 0, 0]}));
+        let moved_area = area_of_s(&mut s);
+        assert!((moved_area - 600.0).abs() < 1e-3, "moving target further updates match: {moved_area}");
+
+        // Target's own component active (the silent no-op case): S still reaches T at x = 25.
+        let mut s = setup(true);
+        let match_id = run(
+            &mut s,
+            "surface.match",
+            json!({"body": "S", "target": "T", "faces": [[10, 10, 0]], "edges": [[25, 10, 0]], "order": "g1"}),
+        )["feature"]
+            .as_u64()
+            .unwrap();
+        let area = area_of_s(&mut s);
+        assert!((area - 500.0).abs() < 1e-3, "Part active: expected 500 mm², got {area}");
+        let b = s.world_state().unwrap().body("S").unwrap().body.outline_bounds();
+        assert!((b.min.x - 0.0).abs() < 1e-3 && (b.max.x - 25.0).abs() < 1e-3, "{b:?}");
+
+        // Edit Feature (timeline.redefine) and Move to Component keep the picks on their own bodies.
+        run(
+            &mut s,
+            "timeline.redefine",
+            json!({"feature": match_id, "command": "surface.match", "params": {"body": "S", "target": "T", "faces": [[10, 10, 0]], "edges": [[25, 10, 0]], "order": "g1"}}),
+        );
+        assert!((area_of_s(&mut s) - 500.0).abs() < 1e-3, "redefine keeps 500 mm²");
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "component.move_features", json!({"features": [match_id], "component": "root"}));
+        assert!((area_of_s(&mut s) - 500.0).abs() < 1e-3, "moving match feature to root keeps 500 mm²");
+
+        // Sheet and target in two separately moved and rotated components, with the root active:
+        // PartA turned +90 deg about Z and shifted +100 X so (0..20, 0..20) shows at (80..100, 0..20);
+        // PartB shifted to (105..115, 0..20) so its edge at x = 105 meets PartA's x = 100 edge across a 5 mm gap.
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "PartA", "grounded": false}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "SA"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 20]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.patch", json!({"sketch": "SA", "body_name": "S"}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "component.create", json!({"name": "PartB", "grounded": false}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "SB"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 20]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.patch", json!({"sketch": "SB", "body_name": "T"}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "occurrence.move", json!({"occurrence": "PartA:1", "matrix": [[0, -1, 0, 100], [1, 0, 0, 0], [0, 0, 1, 0]]}));
+        run(&mut s, "occurrence.move", json!({"occurrence": "PartB:1", "space": "world", "translate": [105, 0, 0]}));
+        run(&mut s, "surface.match", json!({"body": "S", "target": "T", "faces": [[90, 10, 0]], "edges": [[105, 10, 0]], "order": "g1"}));
+        let area = area_of_s(&mut s);
+        assert!((area - 500.0).abs() < 1e-3, "two moved parts: expected 500 mm², got {area}");
+        let b = s.world_state().unwrap().body("S").unwrap().body.outline_bounds();
+        assert!((b.min.x - 80.0).abs() < 1e-3 && (b.max.x - 105.0).abs() < 1e-3, "{b:?}");
     }
 }

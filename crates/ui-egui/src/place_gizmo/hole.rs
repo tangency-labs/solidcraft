@@ -16,7 +16,7 @@ use cad_values::Vec3;
 use solidcraft_engine::Sel;
 use solidcraft_engine::geom::prelude::*;
 
-use super::{Freedom, Place, PlaceSource, Spec, circle, face_pick, vec3_of};
+use super::{Freedom, Place, PlaceSource, Spec, circle, face_pick_hit, vec3_of};
 use crate::SolveApp;
 use crate::dialogs::{Dialog, Kind};
 use crate::viewport::Hit;
@@ -81,7 +81,8 @@ fn places(app: &SolveApp, d: &Dialog) -> Vec<Place> {
 /// refused with why.
 fn move_to(app: &SolveApp, d: &mut Dialog, hits: &[Hit], key: usize) -> bool {
     let s = &app.session;
-    let Some(to) = face_pick(d, s, hits) else { return false };
+    let Some((hit, to)) = face_pick_hit(app, d, hits) else { return false };
+    crate::dialogs::keep_picked_point(d, &hit, &to);
     match crate::hole_refs::freedom(s, d, key) {
         Freedom::Plane if crate::hole_place::several(app, d) => crate::hole_place::several_change_item(s, d, key, Some(to)),
         Freedom::Plane => crate::hole_place::move_place(d, s, key, to),

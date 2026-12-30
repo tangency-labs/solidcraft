@@ -1,0 +1,1 @@
+sketch: an offset of an outline with very short curve pieces leaves them out, where it kept them before (#44426)

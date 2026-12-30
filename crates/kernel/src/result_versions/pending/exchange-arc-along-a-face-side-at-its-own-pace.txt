@@ -1,0 +1,1 @@
+exchange: an arc along a spline face's side at a pace of its own, such as a loft's end circle written by SolidCraft, gets the side's line at its own pace, proved, where the kernel's trim lies farther off and would raise the edge's tolerance more; a trim the edge's tolerance holds stays, and the part no longer needs repair (#38593)

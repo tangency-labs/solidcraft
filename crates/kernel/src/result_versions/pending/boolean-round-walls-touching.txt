@@ -1,0 +1,1 @@
+boolean: a body whose round walls touch along a line (a hole beside a round cut) is two solids once a cut or an intersect separates its sides there, not one (#41061)

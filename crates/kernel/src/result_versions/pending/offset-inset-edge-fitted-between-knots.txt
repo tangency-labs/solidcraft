@@ -1,0 +1,1 @@
+offset: Inset Surface along an edge that is a circle, an ellipse or a spline fits its curve piece by piece between the edge's own knots, nearer the true offset, so its last digits move (#41333)

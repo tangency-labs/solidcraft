@@ -4091,7 +4091,7 @@ fn a_drag_moves_the_picked_copy_and_its_datum_through_pending_placements() {
     let leaf = doc.add_component(Some("Part"), assembly).unwrap();
     let inner = doc.occurrence_of(leaf).unwrap().id;
     let copy = doc.add_occurrence(assembly, 0, translation(0.0, 20.0)).unwrap();
-    let part_point = JointOrigin { occurrence: copy, inside: vec![inner], snap: Snap::Point { point: Vec3::X, z: None, x: None } };
+    let part_point = JointOrigin { occurrence: copy, inside: vec![inner], snap: Snap::Point { point: Vec3::X, z: None, x: None, slot_faces: None } };
     let plane = PlaneRef::Datum { datum: DatumRef { path: vec![copy, inner], item: DatumItem::XY } };
     let root_datum = JointOrigin::new(0, Snap::Plane { plane: Box::new(plane), pick: None, x: None });
     for (name, origin) in [("On the part", part_point), ("Datum on the copy", root_datum)] {
@@ -5019,6 +5019,25 @@ fn inch_joint_offsets_limits_and_drive_values_keep_their_units() {
     assert_eq!((f.limits[0].1.as_str(), f.limits[0].2.as_str()), ("0 in", "0.5 in"));
 }
 
+/// Move history along starts off; ticked, OK asks for it, and the box's own feature goes into the
+/// new component with no body transfer (#37135).
+#[test]
+fn components_from_bodies_dialog_moves_the_history_along() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Block"})).unwrap();
+    h.step(&json!({"start":"component.from_bodies"})).unwrap();
+    h.step(&json!({"widget":solidcraft_ui_text::tr_by_id("ui.select_all")})).unwrap();
+    h.step(&json!({"widget":solidcraft_ui_text::tr_by_id("ui.components_from_bodies_history")})).unwrap();
+    let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(commands, vec![("component.from_bodies".into(), json!({"bodies":["Block"],"history":true}))]);
+    h.step(&json!({"key":"Enter"})).unwrap();
+    h.frames(4);
+    assert!(h.app.dialog.is_none());
+    let doc = &h.app.session.doc;
+    assert_eq!(doc.features.len(), 1, "no body transfer");
+    assert_eq!(doc.features[0].component, doc.components.last().unwrap().id);
+}
+
 /// The Assemble ribbon must open a body picker, without executing the JSON command yet.
 #[test]
 fn components_from_bodies_dialog_select_all_cancel_and_ok() {
@@ -5030,7 +5049,7 @@ fn components_from_bodies_dialog_select_all_cancel_and_ok() {
     let names: Vec<_> = h.app.session.model.state().bodies.iter().map(|body| body.name.to_string()).collect();
     h.step(&json!({"start":"component.from_bodies"})).unwrap();
     let d = h.app.dialog.as_ref().expect("From Bodies opens a dialog");
-    assert!(matches!(d.kind, Kind::Assembly(Asm::FromBodies)));
+    assert!(matches!(d.kind, Kind::Assembly(Asm::FromBodies { history: false })));
     assert!(apply_commands(&h.app, d).is_err(), "OK requires at least one body");
     assert_eq!(h.app.session.doc, before);
     h.step(&json!({"widget":solidcraft_ui_text::tr_by_id("ui.select_all")})).unwrap();
@@ -5791,6 +5810,163 @@ fn a_faces_corner_picked_from_the_face_lies_on_it() {
     let a = &j["joints"][0]["a"];
     assert_eq!(a["resolves"], true, "{j}");
     assert!(v3(&a["frame"]["origin"]).dist(at) < 1e-6 && v3(&a["frame"]["z"]).dist(-Vec3::Y) < 1e-9, "{j}");
+}
+
+fn joint_over_slot(z: f64) -> (SolveApp, String, Vec3) {
+    slot_picker(two_boxes(), z, "joint.create")
+}
+
+fn slot_picker(mut app: SolveApp, z: f64, command: &str) -> (SolveApp, String, Vec3) {
+    for (name, expression) in [("slot_start", "4 mm"), ("slot_end", "14 mm"), ("slot_y", "6 mm"), ("slot_d", "4 mm")] {
+        app.run("parameters.add", json!({"name":name,"expression":expression})).unwrap();
+    }
+    app.run("component.activate", json!({"component":"A"})).unwrap();
+    app.run("sketch.create", json!({"plane":"XY","offset":10})).unwrap();
+    app.run("sketch.slot.center_to_center", json!({"p0":["slot_start","slot_y"],"p1":["slot_end","slot_y"],"width":"slot_d"})).unwrap();
+    app.run("sketch.finish", json!({})).unwrap();
+    app.run("solid.extrude", json!({"distance":10,"direction":"negative","operation":"cut","profiles":"all"})).unwrap();
+    app.run("component.activate", json!({"component":"root"})).unwrap();
+    app.start(command);
+    let Some(Sel::Face { body, index, point }) = face_sel(&app.session, Vec3::new(3.0, 15.0, z)) else { panic!("A's rim face") };
+    let hit = crate::viewport::Hit::Face { body: body.clone(), index, point };
+    app.viewport.hover = Some(hit.clone());
+    crate::snap_wake::update(&mut app, &[hit], false, None);
+    let at = Vec3::new(9.0, 6.0, z);
+    let proj = crate::viewport::projection(&app, egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0)));
+    let hits = crate::snap_wake::hits(&app, &proj, proj.to_screen(at).unwrap());
+    let Some((_, crate::viewport::Hit::Vertex { point, .. }, solidcraft_engine::snap::SnapKind::Middle)) = hits.first() else {
+        panic!("the slot middle should be the nearest pick: {hits:?}");
+    };
+    assert!(point.dist(at) < 1e-9);
+    (app, body, *point)
+}
+
+#[test]
+fn joint_slot_middle_follows_the_sketch_when_the_length_changes() {
+    let (mut app, body, point) = joint_over_slot(10.0);
+    let pick = woken_pick(&app, true, Sel::Vertex { body: body.clone(), point });
+    assert!(matches!(pick, Sel::SketchPoint { .. }), "{pick:?}");
+    crate::viewport::dialog_pick(&mut app, &crate::viewport::Hit::Vertex { body, point }, pick);
+    let mut d = app.dialog.clone().unwrap();
+    d.pick(&app.session, face_sel(&app.session, Vec3::new(40.0, 10.0, 0.0)).unwrap());
+    for (id, p) in apply_commands(&app, &d).unwrap() {
+        app.run(&id, p).unwrap();
+    }
+    app.run("parameters.change", json!({"name":"slot_end","expression":"16 mm"})).unwrap();
+    let joint = app.session.execute("joint.inspect", &json!({})).unwrap();
+    let a = &joint["joints"][0]["a"];
+    assert_eq!(a["snap"]["type"], "sketch_point", "{joint}");
+    assert_eq!(a["component_name"], "A", "{joint}");
+    assert!(v3(&a["frame"]["origin"]).dist(Vec3::new(10.0, 6.0, 10.0)) < 1e-6, "{joint}");
+}
+
+/// On the far rim, the sketch point would put the joint on the wrong side of the plate.
+#[test]
+fn joint_slot_middle_picks_the_rim_normal_and_stays_on_its_component() {
+    let (mut app, body, picked) = joint_over_slot(0.0);
+    let at = Vec3::new(9.0, 6.0, 0.0);
+    let sel = Sel::Vertex { body: body.clone(), point: picked };
+    assert_eq!(woken_pick(&app, true, sel.clone()), sel);
+    assert!(face_point_source(&app, false, &sel).is_none());
+    assert!(app.viewport.woken.slot(&Sel::Vertex { body: "other".into(), point: picked }).is_none());
+    let hovered = snap_hovered(&app, &sel).unwrap();
+    assert!(hovered.z.dist(-Vec3::Z) < 1e-9 && v3(&hovered.param["point"]).dist(at) < 1e-9, "{hovered:?}");
+    crate::viewport::dialog_pick(&mut app, &crate::viewport::Hit::Vertex { body, point: picked }, sel.clone());
+    let mut d = app.dialog.clone().unwrap();
+    let snap = snap_in(&app, &d.inputs[0], &sel).unwrap();
+    assert_eq!(snap.param, hovered.param);
+    d.pick(&app.session, face_sel(&app.session, Vec3::new(40.0, 10.0, 10.0)).unwrap());
+    for (id, p) in apply_commands(&app, &d).unwrap() {
+        app.run(&id, p).unwrap();
+    }
+    let joint = app.session.execute("joint.inspect", &json!({})).unwrap();
+    let a = &joint["joints"][0]["a"];
+    assert_eq!(a["resolves"], true, "{joint}");
+    assert!(v3(&a["frame"]["origin"]).dist(at) < 1e-6 && v3(&a["frame"]["z"]).dist(-Vec3::Z) < 1e-9, "{joint}");
+
+    // Only the far end moves, from 14 to 16. The middle moves from 9 to 10 on the bottom rim.
+    let saved = app.session.doc.to_json();
+    let mut reopened = Session::new(solidcraft_engine::doc::Document::from_json(&saved).unwrap());
+    reopened.execute("parameters.change", &json!({"name":"slot_end","expression":"16 mm"})).unwrap();
+    let joint = reopened.execute("joint.inspect", &json!({})).unwrap();
+    let a = &joint["joints"][0]["a"];
+    assert_eq!(a["resolves"], true, "{joint}");
+    assert_eq!(a["component_name"], "A", "{joint}");
+    assert!(v3(&a["frame"]["origin"]).dist(Vec3::new(10.0, 6.0, 0.0)) < 1e-6, "{joint}");
+    assert!(v3(&a["frame"]["z"]).dist(-Vec3::Z) < 1e-9, "{joint}");
+    assert_eq!(a["snap"]["slot_faces"].as_array().unwrap().len(), 3);
+}
+
+#[test]
+fn joint_slot_middle_switches_to_the_hovered_copy_at_the_same_place() {
+    let (mut app, body, point) = joint_over_slot(0.0);
+    let Some(Sel::Face { index, point: on, .. }) = app.viewport.woken.item.clone() else { panic!("rim face") };
+    app.dialog = None;
+    let copy = app.run("occurrence.copy", json!({"occurrence":"A:1"})).unwrap()["occurrence"].as_u64().unwrap();
+    let world = app.session.world_state().unwrap();
+    let other = world.bodies.iter().find(|b| placement_of_body(&app.session, &b.name) == Some(vec![copy])).unwrap().name.clone();
+    app.start("joint.origin");
+    for name in [body, other.clone()] {
+        let hit = crate::viewport::Hit::Face { body: name, index, point: on };
+        app.viewport.hover = Some(hit.clone());
+        crate::snap_wake::update(&mut app, &[hit], false, None);
+    }
+    let sel = Sel::Vertex { body: other, point };
+    let picked = snap_hovered(&app, &sel).unwrap();
+    assert_eq!(picked.param["occurrence"], copy);
+    assert!(picked.param["slot_faces"].is_array(), "{picked:?}");
+}
+
+/// A pin placed by a named Joint Origin on the underside must travel with the opening.
+#[test]
+fn joint_slot_middle_moves_a_pin_with_a_named_origin_on_the_back() {
+    let mut app = SolveApp::new(solidcraft_engine_app::session(), Services::default());
+    for (id, params) in [
+        ("component.create", json!({"name":"A","grounded":true})),
+        ("solid.box", json!({"length":20,"width":20,"height":10,"body_name":"Plate"})),
+        ("component.activate", json!({"component":"root"})),
+        ("component.create", json!({"name":"Pin","grounded":false})),
+        ("solid.cylinder", json!({"radius":1.5,"height":5,"base":[40,10,0],"body_name":"PinBody"})),
+        ("component.activate", json!({"component":"root"})),
+    ] {
+        app.run(id, params).unwrap();
+    }
+    let (mut app, body, point) = slot_picker(app, 0.0, "joint.origin");
+    let sel = woken_pick(&app, true, Sel::Vertex { body: body.clone(), point });
+    crate::viewport::dialog_pick(&mut app, &crate::viewport::Hit::Vertex { body, point }, sel);
+    let d = app.dialog.take().unwrap();
+    for (id, p) in apply_commands(&app, &d).unwrap() {
+        app.run(&id, p).unwrap();
+    }
+    let name = app.session.doc.assembly.origins[0].name.clone();
+    app.run("joint.create", json!({"type":"rigid","a":name,"b":{"occurrence":"Pin","circle":[40,10,5]},"flip":false})).unwrap();
+    for (end, mid) in [(14, 9.0), (16, 10.0), (10, 7.0)] {
+        if end != 14 {
+            app.run("parameters.change", json!({"name":"slot_end","expression":format!("{end} mm")})).unwrap();
+        }
+        let joint = app.session.execute("joint.inspect", &json!({})).unwrap();
+        for side in ["a", "b"] {
+            let frame = &joint["joints"][0][side]["frame"];
+            assert!(v3(&frame["origin"]).dist(Vec3::new(mid, 6.0, 0.0)) < 1e-6, "{joint}");
+        }
+        assert!(v3(&joint["joints"][0]["a"]["frame"]["z"]).dist(-Vec3::Z) < 1e-9, "{joint}");
+        if let Some(dir) = std::env::var_os("SOLIDCRAFT_SLOT_EVIDENCE") {
+            use solidcraft_engine::view::{Guides, home_camera, scene_with_guides};
+            let path = std::path::Path::new(&dir);
+            let mut cam = home_camera(&app.session).unwrap().looking_from(Vec3::new(0.18, -0.42, -1.0));
+            cam.target = Vec3::new(10.0, 9.0, 3.0);
+            cam.distance = 38.0;
+            let guides = Guides { grid: false, axes: false, ..Default::default() };
+            let mut scene = scene_with_guides(&app.session, &cam, &[], guides).unwrap();
+            if let Some(pin) = scene.meshes.get_mut(1) {
+                pin.color = solidcraft_viewport::Rgb(30, 132, 210);
+            }
+            let png = solidcraft_viewport::render_png(&scene, &cam, 1280, 720).unwrap();
+            std::fs::write(path.join(format!("slot-{end}.png")), png).unwrap();
+            std::fs::write(path.join(format!("slot-{end}.json")), serde_json::to_vec_pretty(&joint).unwrap()).unwrap();
+            app.session.execute("file.save", &json!({"path":path.join(format!("slot-{end}.sc"))})).unwrap();
+        }
+    }
 }
 
 /// A hole's centre offered by the face it opens onto is a `circle` origin with the face's
@@ -7825,6 +8001,65 @@ mod motion_trace_preview {
     }
 }
 
+/// #39277: Interference with one body selected, which makes no pair, says that nothing was checked
+/// and not "no interference", though the body overlaps another. With both selected it lists the
+/// overlap, which can be marked intended, and with two bodies apart it says there is none.
+#[test]
+fn interference_with_one_body_selected_says_nothing_was_checked() {
+    let nothing = "Nothing was checked: this takes two solid bodies. Select another one, or none to check them all.";
+    for (picked, shown) in [(&["Plate"][..], nothing), (&["Plate", "Clash"][..], "Mark intended"), (&["Plate", "Apart"][..], "no interference")] {
+        let mut h = crate::scenario::Harness::new();
+        for (name, x) in [("Plate", 0), ("Clash", 5), ("Apart", 40)] {
+            h.app
+                .run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0], "operation": "new", "body_name": name}))
+                .unwrap();
+        }
+        h.app.session.selection = picked.iter().map(|body| Sel::Body { name: body.to_string() }).collect();
+        h.app.start("inspect.interference");
+        h.settle();
+        h.step(&json!({"widget": "Compute"})).unwrap();
+        h.settle();
+        for text in [nothing, "Mark intended", "no interference"] {
+            assert_eq!(h.widget(text).is_some(), text == shown, "{picked:?}: {text}");
+        }
+    }
+}
+
+/// #39277 review: with a box and a mesh body, selected or not, no pair is left to check either. The
+/// window says so and still lists the mesh as a body it could not check.
+#[test]
+fn interference_lists_a_mesh_it_could_not_check_when_nothing_was_checked() {
+    use solidcraft_engine::doc::{Document, FeatureKind, MeshData};
+    let cube = solidcraft_engine::kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    let mesh = cube.mesh(&solidcraft_engine::kernel::MeshTolerance::chord(0.01)).unwrap();
+    let data = MeshData {
+        name: "Scan".into(),
+        positions: mesh.positions.iter().flat_map(|p| [p.x, p.y, p.z]).collect(),
+        triangles: mesh.triangles.iter().flatten().copied().collect(),
+        color: None,
+        corner_normals: Default::default(),
+        fan_diagonals: Default::default(),
+    };
+    for picked in [&["Plate", "Scan"][..], &[]] {
+        let mut doc = Document::default();
+        doc.add_feature(FeatureKind::MeshImport { file: "scan.stl".into(), meshes: vec![data.clone()] }, None).unwrap();
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.session = solidcraft_engine::Session::new(doc);
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "operation": "new", "body_name": "Plate"})).unwrap();
+        h.app.session.selection = picked.iter().map(|body| Sel::Body { name: body.to_string() }).collect();
+        h.app.start("inspect.interference");
+        h.settle();
+        h.step(&json!({"widget": "Compute"})).unwrap();
+        h.settle();
+        let nothing = "Nothing was checked: this takes two solid bodies. Select another one, or none to check them all.";
+        assert!(h.widget(nothing).is_some() && h.widget("no interference").is_none(), "{picked:?}");
+        let Some(Kind::Assembly(Asm::Interference { result: Some(r), .. })) = h.app.dialog.as_ref().map(|d| &d.kind) else { panic!() };
+        assert_eq!((r["unchecked"][0]["a"].as_str(), r["unchecked"][0]["reason"].as_str()), (Some("Scan"), Some("mesh body: not checked")), "{r}");
+        assert!(crate::scenario::rect_of("dialog:row:Scan").is_some(), "{picked:?}: the mesh is listed");
+    }
+}
+
 /// #32248: an overlap Compute found is marked intended in the window, with why. The design saves
 /// the pair, the check runs again and lists it under Intended instead of as a clash, and Unmark
 /// takes it back.
@@ -7943,6 +8178,33 @@ fn interference_window_drops_its_result_after_undo() {
     };
     assert!(result.is_none(), "the stale result is dropped: {result:?}");
     assert!(h.widget("Compute").is_some(), "Compute runs the check again");
+}
+
+/// A move not yet captured leaves the saved design as it was but not where the parts are: the
+/// clashes found before it are dropped, as after an edit.
+#[test]
+fn interference_window_drops_its_result_after_a_part_moves() {
+    let mut h = crate::scenario::Harness::new();
+    crate::test_support::grounded_boxes(&[("A", 0), ("B", 10)], |id, p| h.app.run(id, p).unwrap());
+    h.app.start("inspect.interference");
+    h.settle();
+    h.step(&json!({"widget": "Compute"})).unwrap();
+    h.settle();
+    let found = |h: &crate::scenario::Harness| match h.app.dialog.as_ref().map(|d| &d.kind) {
+        Some(Kind::Assembly(Asm::Interference { result, overlaps, .. })) => (result.is_some(), overlaps.len()),
+        _ => panic!("the window stays open"),
+    };
+    assert_eq!(found(&h), (true, 1), "A and B overlap");
+    h.app.run("occurrence.move", json!({"occurrence": "B:1", "translate": [100, 0, 0]})).unwrap();
+    h.settle();
+    assert_eq!(found(&h), (false, 0), "B is no longer where the check found it");
+    // Found again with B beside A still moved apart, then put back.
+    h.step(&json!({"widget": "Compute"})).unwrap();
+    h.settle();
+    assert_eq!(found(&h), (true, 0), "apart, nothing overlaps");
+    h.app.run("component.revert_position", json!({})).unwrap();
+    h.settle();
+    assert_eq!(found(&h), (false, 0), "B is back where it overlaps A");
 }
 
 /// #32248 review: a check with more clashes than the Pair choice offers still offers its

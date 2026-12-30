@@ -1489,6 +1489,29 @@ fn an_operation_with_a_short_line_in_doubt_is_tried_with_it_crossing() {
     assert_eq!(run(false, [false, true]), (1, 1));
 }
 
+/// solidcraft#29806: an answer that stands but keeps apart what the short line would join is given
+/// up only for one that stands and joins.
+#[test]
+fn an_answer_that_joins_nothing_is_tried_with_the_short_line_crossing() {
+    let run = |stands: [bool; 2], joins: [bool; 2]| {
+        let mut ran = 0_usize;
+        settling_short_lines_that_join(
+            || {
+                ran += 1;
+                CONTACTS.with(|c| c.borrow().note_short_line());
+                ran
+            },
+            |&r| stands[r - 1],
+            |&r| joins[r - 1],
+        )
+    };
+    assert_eq!(run([true, true], [false, true]), 2);
+    assert_eq!(run([true, true], [false, false]), 1);
+    assert_eq!(run([true, false], [false, true]), 1);
+    assert_eq!(run([true, true], [true, true]), 1);
+    assert_eq!(run([false, true], [false, false]), 2);
+}
+
 /// #27209 with #36862: a cut whose edge is split at a vertex the tolerance off it, in an operation
 /// that also added a crossing and whose answer is wrong at a dip beside it. Made again without the
 /// crossing it is as wrong, for the split is still there, and that refusal is to lead to the cut

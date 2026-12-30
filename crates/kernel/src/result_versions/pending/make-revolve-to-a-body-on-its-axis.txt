@@ -1,0 +1,1 @@
+make: a Revolve To a body that touches its axis no longer keeps the piece behind that body, or builds one when the profile starts inside it (#42580)

@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use solidcore_record::brep::history::{EdgeOrigin, FaceProv};
 use solidcore_record::brep::{Curve, Surface};
 
-use crate::body_values::Penetration;
+use crate::body_values::{Penetration, UseCurveInfo};
 use crate::{BackendError, BackendId, ClassifiedPoint, Exported, FaceHit};
 
 /// A held body's triangles ([`HeldBody::tessellate`]): what a viewport draws and picks. A
@@ -284,6 +284,13 @@ pub trait HeldQueries {
     /// As [`HeldQueries::ray`], answering what it can: every meeting it is sure of, nearest
     /// first, and the first face it could not test, if any.
     fn ray_known(&self, origin: [f64; 3], direction: [f64; 3], accept: f64, reach: f64) -> (Vec<(f64, u64, [f64; 3])>, Option<u64>);
+
+    /// As [`HeldQueries::ray_known`], for a short ray through a wall: a kernel that can enclose
+    /// where the ray meets a face it cannot meet exactly may answer more. Every meeting given is
+    /// certain here too. By default [`HeldQueries::ray_known`]'s answer.
+    fn ray_known_in_segment(&self, origin: [f64; 3], direction: [f64; 3], accept: f64, reach: f64) -> (Vec<(f64, u64, [f64; 3])>, Option<u64>) {
+        self.ray_known(origin, direction, accept, reach)
+    }
 
     /// Whether cylinder face `face`'s parameters put the angle round its axis in `v` and its
     /// axial coordinate in `u`. `None` when `face` is not a cylinder or cannot be read.
@@ -632,6 +639,13 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// What a pick at `point` within `tolerance` of an edge means for an extrusion along
+    /// `direction` ([`crate::points::EdgeEnd`]). Name the face as [`HeldBody::ray`] does.
+    /// `None` lets the record answer. A refusal stands, as does a pick on no edge.
+    fn edge_end(&self, _point: [f64; 3], _direction: [f64; 3], _tolerance: f64) -> Option<Result<crate::points::EdgeEnd, BackendError>> {
+        None
+    }
+
     /// Where `point` is, without naming a face: in the material, outside it, or within the
     /// body's tolerance of its boundary. What a test of which side a point lies on asks
     /// (`Body::classify_point`) when [`HeldBody::classify`] gives no answer. `None`: the router
@@ -764,6 +778,23 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// The UV curve of one edge use, by face id and zero-based loop and use positions in
+    /// [`HeldBody::topology`] order. `None` if unavailable, without exporting the body.
+    fn use_curve_info(&self, _face: u64, _loop_index: usize, _use_index: usize) -> Option<UseCurveInfo> {
+        None
+    }
+
+    /// The same use as [`HeldBody::use_curve_info`], evaluated at the edge's parameter
+    /// regardless of loop direction. `None` if unavailable, without exporting the body.
+    ///
+    /// The answer is in the (u, v) the face is parameterised on: of `form` where
+    /// [`HeldBody::face_exact`] gives one, else of `surface`. The two can differ, as an angle and
+    /// a spline parameter do round a cylinder. It stays on this use's own branch, so the two uses
+    /// of a seam lie a period apart; it is not folded back into one period.
+    fn use_curve_uv(&self, _face: u64, _loop_index: usize, _use_index: usize, _parameter: f64) -> Option<[f64; 2]> {
+        None
+    }
+
     /// The body in the kernel's own serialised form, for the model cache: what the same version
     /// of the kernel reads back as this body exactly, its faces, edges and vertices numbered as
     /// they are. `None`: the router stores the body's record.
@@ -774,6 +805,16 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
     /// The surface face `face` (its id in [`HeldBody::topology`]) lies on, exactly, in the
     /// exchange form. `None`: the router reads the record's.
     fn face_exact(&self, _face: u64) -> Option<Result<FaceExact, BackendError>> {
+        None
+    }
+
+    /// A box `[[u0, u1], [v0, v1]]` on the parameters of face `face` (its id in
+    /// [`HeldBody::topology`]) that holds the whole face, each side in ascending order. The
+    /// parameters are those of the surface [`HeldBody::face_exact`] gives ([`FaceExact::form`]
+    /// where there is one, else [`FaceExact::surface`]). The box may be larger than the face, or
+    /// fit it tightly: a caller that needs the tight size works it out from the face's edges.
+    /// `None`: the router reads the record's.
+    fn face_domain(&self, _face: u64) -> Option<Result<[[f64; 2]; 2], BackendError>> {
         None
     }
 
@@ -1778,6 +1819,22 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         _keep_b: crate::TrimKeep<'_>,
         _extend: bool,
     ) -> Option<Result<(std::sync::Arc<dyn HeldBody>, std::sync::Arc<dyn HeldBody>), BackendError>> {
+        None
+    }
+
+    /// As [`Self::mutual_trim`], except `b` is extended only when its gap all along the nearest
+    /// boundary edge(s) is at most `max_second_gap` mm (`0.0` never extends it). Returns
+    /// [`crate::op_values::SecondTrim::Short`] with the measured gap when `b` stops short beyond
+    /// that limit. `None`: the router runs solidcore's.
+    fn mutual_trim_extending_first(
+        &self,
+        _a: &dyn HeldBody,
+        _b: &dyn HeldBody,
+        _keep_a: crate::TrimKeep<'_>,
+        _keep_b: crate::TrimKeep<'_>,
+        _extend_a: bool,
+        _max_second_gap: f64,
+    ) -> Option<Result<crate::op_values::SecondTrim<std::sync::Arc<dyn HeldBody>>, BackendError>> {
         None
     }
 

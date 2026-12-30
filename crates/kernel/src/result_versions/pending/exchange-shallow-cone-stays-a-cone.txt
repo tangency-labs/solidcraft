@@ -1,0 +1,1 @@
+exchange: a cone of a STEP or IGES file is read as a cylinder only where its own shape differs from it by a rounding, not by up to the accuracy the file states (#42542)

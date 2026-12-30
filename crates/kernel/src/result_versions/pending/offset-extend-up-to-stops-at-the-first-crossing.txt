@@ -1,0 +1,1 @@
+offset: a Surface Extend up to a plane, a face or a body that came round to a full turn on the way no longer keeps a second piece on the far side of the axis, nor most of the turn where the target crosses only part of it (#41326)

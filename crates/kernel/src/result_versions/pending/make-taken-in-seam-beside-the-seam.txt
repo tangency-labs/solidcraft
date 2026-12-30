@@ -1,0 +1,1 @@
+make: the joins inside a sweep replace a seam a hair beside the kept face's seam (#40674)

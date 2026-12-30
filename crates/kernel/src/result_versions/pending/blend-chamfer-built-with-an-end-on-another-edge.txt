@@ -1,0 +1,1 @@
+blend: a chamfer along an edge whose faces' angle changes, built with its size held but with an end on another edge of the same two faces, is tried again with its trace ended at the edge's end, instead of leaving only the cut-off chip (#41907)

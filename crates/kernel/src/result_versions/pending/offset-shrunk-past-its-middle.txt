@@ -1,0 +1,1 @@
+offset: a solid shrunk with round edges by more than half its thickness is refused as leaving nothing, and a closed hollow the same growth fills is gone, where both came back turned inside out (#39494)

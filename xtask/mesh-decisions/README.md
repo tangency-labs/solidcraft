@@ -34,10 +34,13 @@ value a mesh gave.
 | `a_filleted_corner_virtual_sharp_recovers_original_size_updates_and_repairs` | the dimension repair finds "no edge at [20, 40, 30]" |
 | `emboss_on_a_cylinder_wall_keeps_the_cap_attachable` | the cylinder emboss result changes |
 | `cylinder_emboss_edit_retains_second_source_and_author_paths_and_all_profiles` | as above |
-| `a_copy_that_only_notches_the_part_or_merges_with_the_hole_is_not_a_hole` | the hole callout reads "a later feature moved or covered the face" |
 | `a_closed_contour_extrudes_to_its_body_within_the_tolerance` | the sketch-fit extrude gives 523.41 instead of 1570.80 mm³ |
 | `control_point_spline_takes_the_degree_it_is_drawn_at` | the degree-9 control-point spline's volume changes (2999.96 mm³) |
 | `a_curve_pick_with_sides_cut_into_pieces_builds_its_pieces` | the profile fallback gives 255.2225 instead of 255.2186 mm³ |
 | `fillet_a_rolling_ball_chain` | the history origin changes |
+
+On 2026-12-30, on main at 4698eb9155, all of these were run with the reference mesh about four times
+finer and about four times coarser, and passed both times. That is not the other tessellation mode the
+table is about.
 
 A fix that makes one of these exact removes its row here, along with the site's file above.
