@@ -202,9 +202,11 @@ pub struct MotorSample {
     pub speed_rad_s: f64,
     pub torque_nm: f64,
     /// What the voltage and the peak current allow at this speed, in the direction asked for.
-    pub available_torque_nm: f64,
+    /// null: no current in that direction, not even 0, keeps both.
+    pub available_torque_nm: Option<f64>,
     pub current_a: f64,
-    pub available_current_a: f64,
+    /// null as for the torque.
+    pub available_current_a: Option<f64>,
     pub voltage_v: f64,
     /// Torque times speed; negative while the mechanism drives the motor.
     pub mechanical_power_w: f64,

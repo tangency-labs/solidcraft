@@ -74,7 +74,8 @@ pub(crate) static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Motor and 
          within_continuous?, peak_torque_nm, peak_speed_rad_s, peak_current_a, peak_voltage_v, peak_mechanical_power_w: {value, time_s}, rms_torque_nm, rms_current_a, \
          energy: {joint_work_j, driving_work_j, braking_work_j, copper_loss_j, converter_loss_j, drawn_j, returned_j}, \
          heat: {motor, occurrence?, duty_period_s, average_loss_w, peak_loss_w, energy_j} (the winding's), infeasible: [interval], overloads: [interval] (past the continuous current), \
-         samples?: [{time, joint_effort (N·m or N), joint_velocity (deg/s or mm/s), speed_rad_s, torque_nm, available_torque_nm, current_a, available_current_a, voltage_v, \
+         samples?: [{time, joint_effort (N·m or N), joint_velocity (deg/s or mm/s), speed_rad_s, torque_nm, available_torque_nm|null, current_a, available_current_a|null (null: no current in \
+         the direction asked for keeps both the voltage and the peak current), voltage_v, \
          mechanical_power_w, copper_loss_w, converter_loss_w, supply_power_w}]}], \
          supply: {voltage_v, feasible, within_continuous?, peak_current_a, rms_current_a, peak_power_w, drawn_j, returned_j, rejected_j, shared_j, infeasible, overloads, \
          regeneration: [interval] (power comes back that it doesn't take), samples?: [{time, power_w, current_a, rejected_w}]}, \
@@ -471,6 +472,17 @@ fn axis_result(axis: &Axis, times: &[f64], demands: &[Demand], states: &[State],
     }
 }
 
+/// Says from when to when no current at all is possible in the direction asked for, if ever.
+fn no_current(axis: &Axis, times: &[f64], states: &[State]) -> Option<String> {
+    let mut none = times.iter().zip(states).filter(|(_, s)| s.available_current.is_none()).map(|(t, _)| *t);
+    let first = none.next()?;
+    let when = none.next_back().map_or_else(|| format!("at {first} s"), |last| format!("between {first} s and {last} s"));
+    Some(format!(
+        "motor `{}`: {when} it turns too fast for its voltage: no current in the direction asked for keeps both the voltage and the peak current, so it has no available torque there",
+        axis.name
+    ))
+}
+
 /// The limits of the supply, checked.
 struct Supply {
     voltage: f64,
@@ -503,11 +515,13 @@ fn supply_result(supply: &Supply, times: &[f64], states: &[Vec<State>], duty_per
         })
         .collect();
     let (drawn, back) = motor::integral(times, sums.iter().map(|s| s.power));
-    let rejected = motor::integral(times, sums.iter().map(|s| s.rejected)).0;
+    // The signed power is integrated: cut off at 0 first, a change of sign between two instants
+    // would count as fed back over the whole step.
+    let takes = supply.accepts == Some(true);
+    let (returned, rejected) = if takes { (back, 0.0) } else { (0.0, back) };
     // What the axes feed back, less what is left of it once the others are served.
-    let fed_back =
-        motor::integral(times, (0..times.len()).map(|i| states.iter().filter_map(|a| a.get(i)).map(|s| (-s.supply_power).max(0.0)).sum())).0;
-    let regeneration = stretches(times, &sums, (MotorLimit::Regeneration, 0.0), |s| s.rejected, |s| s.rejected);
+    let fed_back: f64 = states.iter().map(|axis| motor::integral(times, axis.iter().map(|s| s.supply_power)).1).sum();
+    let regeneration = if takes { Vec::new() } else { stretches(times, &sums, (MotorLimit::Regeneration, 0.0), |s| -s.power, |s| s.rejected) };
     if supply.accepts.is_none() && !regeneration.is_empty() {
         notes.unchecked.push(
             "whether the supply takes back the power the axes return (`supply.accepts_regeneration` is not given): it is counted as not taken"
@@ -521,8 +535,11 @@ fn supply_result(supply: &Supply, times: &[f64], states: &[Vec<State>], duty_per
     }
     let rms_current = motor::rms(times, sums.iter().map(|s| s.current), duty_period);
     // The limits are of what it gives; what it takes back has none here.
-    let given = |s: &SupplyState| s.current.max(0.0);
-    let infeasible = over_current(times, &sums, MotorLimit::PeakCurrent, supply.peak_current, given);
+    let over = |limit, most: Option<f64>| {
+        let given = |s: &SupplyState| s.power / supply.voltage;
+        most.map_or_else(Vec::new, |most| stretches(times, &sums, (limit, most), |s| given(s) / most - 1.0, given))
+    };
+    let infeasible = over(MotorLimit::PeakCurrent, supply.peak_current);
     SupplyResult {
         voltage_v: supply.voltage,
         feasible: infeasible.is_empty(),
@@ -531,11 +548,11 @@ fn supply_result(supply: &Supply, times: &[f64], states: &[Vec<State>], duty_per
         rms_current_a: rms_current,
         peak_power_w: peak(times, &sums, |s| s.power),
         drawn_j: drawn,
-        returned_j: if supply.accepts == Some(true) { back } else { 0.0 },
+        returned_j: returned,
         rejected_j: rejected,
         shared_j: (fed_back - back).max(0.0),
         infeasible,
-        overloads: over_current(times, &sums, MotorLimit::ContinuousCurrent, supply.continuous_current, given),
+        overloads: over(MotorLimit::ContinuousCurrent, supply.continuous_current),
         regeneration,
         samples: times
             .iter()
@@ -545,13 +562,17 @@ fn supply_result(supply: &Supply, times: &[f64], states: &[Vec<State>], duty_per
     }
 }
 
-/// The first line of a CSV file; `motor` is "supply" on the supply's rows, which leave the
+/// The supply's name among the motors'.
+const SUPPLY: &str = "supply";
+
+/// The first line of a CSV file; `motor` is [`SUPPLY`] on the supply's rows, which leave the
 /// motor's own columns empty.
 const CSV_HEADER: &str = "time_s,motor,joint_effort,joint_velocity,speed_rad_s,torque_nm,available_torque_nm,current_a,available_current_a,voltage_v,mechanical_power_w,copper_loss_w,converter_loss_w,supply_power_w,rejected_w";
 
 /// The check as CSV text: the instants of one axis together, then those of the supply.
 fn csv(result: &MotorCheckResult) -> String {
     let mut out = format!("{CSV_HEADER}\n");
+    let or_empty = |v: Option<f64>| v.map(|v| v.to_string()).unwrap_or_default();
     for axis in &result.axes {
         let name = load_case::field(&axis.name);
         for s in &axis.samples {
@@ -563,9 +584,9 @@ fn csv(result: &MotorCheckResult) -> String {
                 s.joint_velocity,
                 s.speed_rad_s,
                 s.torque_nm,
-                s.available_torque_nm,
+                or_empty(s.available_torque_nm),
                 s.current_a,
-                s.available_current_a,
+                or_empty(s.available_current_a),
                 s.voltage_v,
                 s.mechanical_power_w,
                 s.copper_loss_w,
@@ -575,7 +596,7 @@ fn csv(result: &MotorCheckResult) -> String {
         }
     }
     for s in &result.supply.samples {
-        let _ = writeln!(out, "{},supply,,,,,,{},,{},,,,{},{}", s.time, s.current_a, result.supply.voltage_v, s.power_w, s.rejected_w);
+        let _ = writeln!(out, "{},{SUPPLY},,,,,,{},,{},,,,{},{}", s.time, s.current_a, result.supply.voltage_v, s.power_w, s.rejected_w);
     }
     out
 }
@@ -598,13 +619,29 @@ fn left_out(model: &Model, map: &Mapping, taken: &BTreeSet<(usize, usize)>) -> V
         .collect()
 }
 
+/// Refuses two motors of one name, and one named as the supply is: the reply and the file's
+/// `motor` column tell them apart by name only.
+fn named_apart(axes: &[Axis]) -> Result<()> {
+    let mut names = std::collections::BTreeMap::new();
+    for (i, axis) in axes.iter().enumerate() {
+        let name = &axis.name;
+        if name == SUPPLY {
+            return Err(bad(CMD, format!("`axes[{i}]`: a motor can't be named `{SUPPLY}`, as the supply is: give it another `motor.name`")));
+        }
+        if let Some(other) = names.insert(name, i) {
+            return Err(bad(CMD, format!("`axes[{other}]` and `axes[{i}]` are both named `{name}`: give each a `motor.name` of its own")));
+        }
+    }
+    Ok(())
+}
+
 /// The earliest stretch that voltage or a peak current makes impossible.
 fn first_infeasible(axes: &[MotorAxisResult], supply: &SupplyResult) -> Option<FirstInfeasible> {
     let of_axes = axes
         .iter()
         .enumerate()
         .flat_map(|(i, a)| a.infeasible.first().map(|v| FirstInfeasible { axis: Some(i), name: a.name.clone(), interval: v.clone() }));
-    let of_supply = supply.infeasible.first().map(|v| FirstInfeasible { axis: None, name: "supply".to_string(), interval: v.clone() });
+    let of_supply = supply.infeasible.first().map(|v| FirstInfeasible { axis: None, name: SUPPLY.to_string(), interval: v.clone() });
     of_axes.chain(of_supply).min_by(|a, b| a.interval.start_s.total_cmp(&b.interval.start_s))
 }
 
@@ -665,6 +702,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(CMD, format!("two axes are on value {} of joint `{}`", axis.at.dof, axis.joint_name)));
         }
     }
+    named_apart(&axes)?;
     if !numbers.missing.is_empty() {
         return Err(bad(CMD, format!("the check needs {}", numbers.missing.join(", "))));
     }
@@ -687,6 +725,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
         if !of.iter().all(|s| s.supply_power.is_finite() && s.voltage.is_finite()) {
             return Err(bad(CMD, format!("motor `{}`: its numbers give no finite power", axis.name)));
         }
+        warnings.extend(no_current(axis, &times, &of));
         reports.push(axis_result(axis, &times, &asked, &of, duty_period));
         states.push(of);
     }

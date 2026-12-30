@@ -82,10 +82,11 @@ pub struct State {
     /// V, at the motor's terminals.
     pub voltage: f64,
     /// The largest current the voltage and the peak current allow in the direction of `torque`,
-    /// with that sign, A.
-    pub available_current: f64,
+    /// with that sign, A. `None` when no current in that direction, not even 0, keeps both: turned
+    /// faster than the voltage can hold, a motor carries at least a braking current.
+    pub available_current: Option<f64>,
     /// The torque it makes, N·m.
-    pub available_torque: f64,
+    pub available_torque: Option<f64>,
     /// `torque · speed`, W.
     pub shaft_power: f64,
     /// `R · I²`, W: the winding's heat.
@@ -120,8 +121,11 @@ pub fn state(motor: &Motor, gearing: &Gearing, converter: &Converter, demand: &D
     let back_emf = motor.back_emf_constant * speed;
     let voltage = motor.resistance * current + back_emf;
     let way = if torque < 0.0 || (torque == 0.0 && speed < 0.0) { -1.0 } else { 1.0 };
-    let from_voltage = (converter.voltage() - way * back_emf) / motor.resistance;
-    let available_current = way * motor.peak_current.map_or(from_voltage, |peak| from_voltage.min(peak)).max(0.0);
+    // In that direction the voltage holds from the first of these currents to the second.
+    let [least, most] = [-1.0, 1.0].map(|end| (end * converter.voltage() - way * back_emf) / motor.resistance);
+    let (least, most) = (least.max(0.0), motor.peak_current.map_or(most, |peak| most.min(peak)));
+    let rounding = ROUNDING * converter.voltage() / motor.resistance;
+    let available_current = (least - most <= rounding).then_some(way * most.max(least));
     let terminal_power = voltage * current;
     let through = if terminal_power < 0.0 { terminal_power * converter.efficiency } else { terminal_power / converter.efficiency };
     State {
@@ -130,7 +134,7 @@ pub fn state(motor: &Motor, gearing: &Gearing, converter: &Converter, demand: &D
         current,
         voltage,
         available_current,
-        available_torque: motor.torque_constant * available_current,
+        available_torque: available_current.map(|i| motor.torque_constant * i),
         shaft_power: torque * speed,
         copper_loss: motor.resistance * current * current,
         terminal_power,
