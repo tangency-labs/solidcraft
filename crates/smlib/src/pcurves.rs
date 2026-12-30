@@ -88,7 +88,7 @@ fn trims(face: &TrimFace<'_>, sampled: bool) -> Result<Vec<Vec<Curve2>>, String>
             // How far each end may move: within its vertex's tolerance where the caller covers the
             // gap ([`TrimFace::vertex_tolerances`]), else within the edge's.
             let reach = ours.vertices.map(|v| face.vertex_tolerances.get(v as usize).copied().unwrap_or(0.0));
-            pcs.push(on_our_interval(pc, ours, edge.interval, tolerance, reach)?);
+            pcs.push(on_our_interval(pc.into_inner(), ours, edge.interval, tolerance, reach)?);
         }
         result.push(pcs);
     }
@@ -206,7 +206,7 @@ fn sheet(face: &TrimFace<'_>) -> Result<(b::Brep, HashSet<(u32, u32, u32)>), Str
         .iter()
         .map(|e| b::Edge {
             curve: e.curve.clone(),
-            nurbs: e.nurbs.cloned(),
+            nurbs: e.nurbs.cloned().map(Into::into),
             interval: e.interval,
             vertices: e.vertices,
             tolerance: e.tolerance,
@@ -230,7 +230,7 @@ fn sheet(face: &TrimFace<'_>) -> Result<(b::Brep, HashSet<(u32, u32, u32)>), Str
                     Curve2::Spline { knots: vec![edge.interval[0], edge.interval[0], edge.interval[1], edge.interval[1]], points: vec![[0.0; 2]; 2] }
                 }
             };
-            uses.push(OrientedEdge { edge: u.edge, forward: u.forward, pcurve });
+            uses.push(OrientedEdge { edge: u.edge, forward: u.forward, pcurve: pcurve.into() });
         }
         loops.push(Loop::Edges { edges: uses });
     }
@@ -240,7 +240,7 @@ fn sheet(face: &TrimFace<'_>) -> Result<(b::Brep, HashSet<(u32, u32, u32)>), Str
         tolerance: face.tolerance,
         regions: vec![Region { shells: vec![0], void: false }],
         shells: vec![Shell::Faces { faces: vec![OrientedFace { face: 0, forward: true }], wires: Vec::new() }],
-        faces: vec![b::Face { surface: face.surface.clone(), nurbs: face.nurbs.cloned(), domain: face.domain, loops }],
+        faces: vec![b::Face { surface: face.surface.clone(), nurbs: face.nurbs.cloned().map(Into::into), domain: face.domain, loops }],
         edges,
         vertices,
     };
