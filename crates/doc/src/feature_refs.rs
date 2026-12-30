@@ -20,52 +20,22 @@ pub(crate) enum Ref<S, F, N, B> {
     Body(B),
 }
 
-/// How a feature that has the whole of a sketch line is left with one piece of it when a Break or
-/// Trim cuts the line ([`Document::left_on_one_piece`]).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum LeftOn {
-    /// A Frame Member that lists the line: its member there (`body`, where the member has a name of
-    /// its own) ends at the cut.
-    ListedLine { body: Option<String> },
-    /// A Frame Member on every line of the sketch: the same, and each other piece gets a new member.
-    /// `turned`: the line's member has a turn of its own, which the new ones don't get.
-    EveryLine { body: Option<String>, turned: bool },
-    /// An edge flange or a hem on the side of a sheet that the line draws.
-    SheetSide,
-}
-
 impl Document {
-    /// The features, by name, that a cut of the line `curve` of sketch `sketch` in several pieces
-    /// leaves on the one that keeps its id, where [`Self::follow_split_curve`] gives the pieces to
-    /// others. A flange with a profile of its own is left out: it need not run along the whole side.
-    /// So is one whose edge isn't named by the line, as on a sheet recognized in a solid, where the
-    /// pieces stay one side.
-    pub fn left_on_one_piece(&self, sketch: u64, curve: &str) -> Vec<(String, LeftOn)> {
+    /// The edge flanges and hems, by name, that a cut of the line `curve` of sketch `sketch`, which draws
+    /// their side of a sheet, leaves on the piece that keeps its id. A flange with a profile of its own is
+    /// left out: it need not run along the whole side. So is one whose edge isn't named by the line, as on a
+    /// sheet recognized in a solid, where the pieces stay one side.
+    pub fn left_on_one_piece(&self, sketch: u64, curve: &str) -> Vec<String> {
         let active = || self.features.iter().filter(|f| !f.suppressed);
         let sides: Vec<String> = active()
             .filter(|f| matches!(&f.kind, FeatureKind::SheetBase { sketch: s, .. } if s.0 == sketch))
             .map(|f| format!("F{}:side:{curve}", f.id))
             .collect();
         let on_side = |edges: &[String]| edges.iter().any(|name| name.split('|').any(|face| sides.iter().any(|side| side == face)));
-        let turned_by_a_step = |frame: u64| {
-            active().any(|f| matches!(&f.kind, FeatureKind::FrameMemberTurn { member, .. } if member.feature.0 == frame && member.line == curve))
+        let on_it = |f: &&crate::Feature| {
+            matches!(&f.kind, FeatureKind::SheetFlange { profile: None, .. } | FeatureKind::SheetHem { .. }) && on_side(&f.edge_names)
         };
-        let left = |f: &crate::Feature| match &f.kind {
-            FeatureKind::FrameMember { path_sketch: Some(s), continuous: false, names, turns, .. } if s.0 == sketch => {
-                let groups = crate::frame::member_groups(&f.kind);
-                let body = names.get(curve).cloned();
-                if groups.iter().any(|g| g.lines.iter().any(|l| l == curve)) {
-                    Some(LeftOn::ListedLine { body })
-                } else if groups.iter().all(|g| g.lines.is_empty()) {
-                    Some(LeftOn::EveryLine { body, turned: turns.contains_key(curve) || turned_by_a_step(f.id) })
-                } else {
-                    None
-                }
-            }
-            FeatureKind::SheetFlange { profile: None, .. } | FeatureKind::SheetHem { .. } => on_side(&f.edge_names).then_some(LeftOn::SheetSide),
-            _ => None,
-        };
-        active().filter_map(|f| Some((f.name.clone(), left(f)?))).collect()
+        active().filter(on_it).map(|f| f.name.clone()).collect()
     }
 
     /// A Break or Trim cut curve `curve` of sketch `sketch` into `pieces`: every feature that

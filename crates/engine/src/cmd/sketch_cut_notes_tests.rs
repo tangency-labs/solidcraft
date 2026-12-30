@@ -1,5 +1,5 @@
-//! The replies of Break and Trim name the features that a cut leaves on one piece of the line
-//! (#42978, #43215), and say nothing where none is.
+//! Break and Trim keep the Frame Members on every piece of the line they cut (#42978). Their replies name
+//! the flanges and hems that a cut leaves on one piece of it (#43215), and say nothing where none is.
 
 use serde_json::Value;
 use solidcraft_derive::json;
@@ -73,70 +73,283 @@ fn added(reply: &Value) -> String {
     curves[0].as_str().unwrap().to_string()
 }
 
-fn body_names(s: &Session) -> Vec<String> {
-    s.model.state().bodies.iter().map(|b| b.name.clone()).collect()
+/// A body as `inspect.measure` gives it: its material, its extent along Y and its centre across the line, to 0.01 mm.
+#[derive(Clone, Debug, PartialEq)]
+struct Shown {
+    name: String,
+    material: String,
+    y: [f64; 2],
+    x: f64,
 }
 
-/// #42978: a listed line's member ends at the cut and nothing stands on the rest; where the frame
-/// takes every line, the rest gets a new member, without the turn of the line's own.
-#[test]
-fn a_break_names_the_frame_member_that_keeps_one_piece() {
-    let mut s = Session::default();
-    uprights(&mut s, "Listed");
-    frame(&mut s, "Listed", "Post frame", "Post", json!({"turns": {"p2": 180}, "lines": ["p1", "p2"]}));
-    uprights(&mut s, "All");
-    frame(&mut s, "All", "Column frame", "Column", json!({"turns": {"p2": 180}}));
-
-    let reply = run(&mut s, "sketch.break", json!({"sketch": "Listed", "curve": "p2", "points": [[200, 200]]}));
-    let new = added(&reply);
-    let want = format!("Frame Member `Post frame`: `Post (2)` stands only on `p2`, now 200 mm long (was 300 mm); it has no member on `{new}`");
-    assert_eq!(warnings(&reply), [want]);
-    assert_eq!(body_names(&s), ["Post", "Post (2)", "Column", "Column (2)"]);
-
-    let reply = run(&mut s, "sketch.break", json!({"sketch": "All", "curve": "p2", "points": [[200, 200]]}));
-    let new = added(&reply);
-    let want = format!(
-        "Frame Member `Column frame`: `Column (2)` stands only on `p2`, now 200 mm long (was 300 mm); a new member stands on `{new}`, without the turn of `Column (2)`"
-    );
-    assert_eq!(warnings(&reply), [want]);
-    assert_eq!(body_names(&s).len(), 5, "the new member: {:?}", body_names(&s));
-
-    // A line whose member has no turn: only the new member is said. Two cuts make two pieces.
-    let reply = run(&mut s, "sketch.break", json!({"sketch": "All", "curve": "p1", "points": [[0, 100], [0, 250]]}));
-    let said = warnings(&reply);
-    assert_eq!(said.len(), 1, "{said:?}");
-    assert!(said[0].contains("`Column` stands only on `p1`, now 100 mm long (was 300 mm); new members stand on `"), "{said:?}");
-    assert!(!said[0].contains("turn"), "{said:?}");
+fn shown(s: &mut Session) -> Vec<Shown> {
+    let round = |v: &Value| (v.as_f64().unwrap() * 100.0).round() / 100.0 + 0.0;
+    let bodies = run(s, "inspect.measure", json!({}));
+    let one = |b: &Value| Shown {
+        name: b["name"].as_str().unwrap().to_string(),
+        material: b["material"].as_str().unwrap().to_string(),
+        y: [round(&b["bbox"]["min"][1]), round(&b["bbox"]["max"][1])],
+        x: round(&b["center_of_mass"][0]),
+    };
+    bodies["bodies"].as_array().unwrap().iter().map(one).collect()
 }
 
-/// A Trim in the middle of a line leaves a piece on each side of the gap; one at its end leaves one
-/// piece, which is what was asked for. A stroke of Trim says the same, also as a dry run.
+/// The body `name`.
+fn body(s: &mut Session, name: &str) -> Shown {
+    let all = shown(s);
+    all.iter().find(|b| b.name == name).unwrap_or_else(|| panic!("no body {name}: {all:?}")).clone()
+}
+
+/// The face of `name` through `point` facing along `normal`, as the view picks it.
+fn face(s: &Session, name: &str, point: [f64; 3], normal: [f64; 3]) -> Value {
+    let [at, n] = [point, normal].map(|v| cad_values::Vec3::new(v[0], v[1], v[2]));
+    let st = s.model.state();
+    let b = &st.body(name).unwrap().body;
+    let on = |i: &usize| b.planar_face(*i).is_some_and(|p| p.normal().dot(n) > 0.999 && (p.origin - at).dot(n).abs() < 1e-6);
+    json!({"body": name, "index": (0..b.face_count()).find(on).unwrap(), "face": point})
+}
+
+fn break_at(s: &mut Session, sketch: &str, curve: &str, at: [i32; 2]) -> Value {
+    run(s, "sketch.break", json!({"sketch": sketch, "curve": curve, "points": [at]}))
+}
+
+/// No feature of the design failed.
+fn all_built(s: &Session) {
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results.iter().filter_map(|r| r.error.clone()).collect::<Vec<_>>());
+}
+
+/// #42978, with its script: a member's line broken at 200 of 300 mm is two members that are what the one was: steel,
+/// turned by 180 degrees, and as long together. The same whether the frame lists its lines or takes all of them, whether
+/// the sketch is open for an edit or not, and after it is saved and opened. One Undo takes it back.
 #[test]
-fn a_trim_in_the_middle_names_the_frame_member_and_one_at_the_end_does_not() {
+fn a_break_keeps_both_pieces_of_a_frame_member() {
+    for lines in [json!({"lines": ["p1", "p2"]}), json!({})] {
+        for open in [false, true] {
+            let mut s = Session::default();
+            uprights(&mut s, "S");
+            let mut more = lines.clone();
+            more["turns"] = json!({"p2": 180});
+            frame(&mut s, "S", "Post frame", "Post", more);
+            run(&mut s, "material.assign", json!({"bodies": ["Post", "Post (2)"], "material": "Steel"}));
+            let before = shown(&mut s);
+            assert!((before[0].x + before[1].x - 200.0).abs() < 0.1 && before[0].x.abs() > 1.0, "turned about the middle: {before:?}");
+            if open {
+                run(&mut s, "sketch.edit", json!({"sketch": "S"}));
+            }
+            let reply = break_at(&mut s, "S", "p2", [200, 200]);
+            assert!(warnings(&reply).is_empty(), "{reply}");
+            if open {
+                run(&mut s, "sketch.finish", json!({}));
+            }
+            all_built(&s);
+            let whole = &before[1];
+            let want = |name: &str, y| Shown { name: name.into(), y, ..whole.clone() };
+            let after = shown(&mut s);
+            assert_eq!(after.len(), 3, "{lines} open {open}: {after:?}");
+            assert_eq!(body(&mut s, "Post"), before[0]);
+            assert_eq!(body(&mut s, "Post (2)"), want("Post (2)", [0.0, 200.0]));
+            assert_eq!(body(&mut s, "Post (3)"), want("Post (3)", [200.0, 300.0]));
+
+            let mut opened = Session::opened((*s.doc).clone(), Some(&s.model.saved(&s.doc).unwrap()));
+            assert_eq!(shown(&mut opened), after);
+            run(&mut s, "edit.undo", json!({}));
+            assert_eq!(shown(&mut s), before, "{lines} open {open}: undone");
+            run(&mut s, "edit.redo", json!({}));
+            assert_eq!(shown(&mut s), after, "{lines} open {open}: done again");
+        }
+    }
+}
+
+/// A Trim in the middle leaves a member on each side of the gap; so does a stroke of Trim, which can cut a line in
+/// several places, also as a dry run. One at the end leaves one shorter member. A line can be cut again.
+#[test]
+fn a_trim_keeps_the_member_on_each_piece_left() {
     let cut = || {
         let mut s = Session::default();
-        lines(&mut s, "S", &[("p", [0.0, 0.0], [300.0, 0.0]), ("a", [100.0, -20.0], [100.0, 20.0]), ("b", [180.0, -20.0], [180.0, 20.0])]);
+        let across = |x: f64| ([-20.0, x], [20.0, x]);
+        let [a, b, c, d] = [60.0, 100.0, 180.0, 240.0].map(across);
+        lines(&mut s, "S", &[("p", [0.0, 0.0], [0.0, 300.0]), ("a", a.0, a.1), ("b", b.0, b.1), ("c", c.0, c.1), ("d", d.0, d.1)]);
         frame(&mut s, "S", "Rail frame", "Rail", json!({"lines": ["p"]}));
+        run(&mut s, "material.assign", json!({"bodies": ["Rail"], "material": "Steel"}));
         s
     };
-    let want = |new: &str| format!("Frame Member `Rail frame`: `Rail` stands only on `p`, now 100 mm long (was 300 mm); it has no member on `{new}`");
+    let steel = |s: &mut Session| -> Vec<[f64; 2]> {
+        all_built(s);
+        let mut all = shown(s);
+        assert!(all.iter().all(|b| b.material == "Steel"), "{all:?}");
+        all.sort_by(|a, b| a.y[0].total_cmp(&b.y[0]));
+        all.into_iter().map(|b| b.y).collect()
+    };
+    let mut s = cut();
+    let reply = run(&mut s, "sketch.trim", json!({"sketch": "S", "curve": "p", "at": [0, 140]}));
+    assert!(warnings(&reply).is_empty(), "{reply}");
+    assert_eq!(steel(&mut s), [[0.0, 100.0], [180.0, 300.0]]);
+    let piece = added(&reply);
+    break_at(&mut s, "S", &piece, [0, 270]);
+    assert_eq!(steel(&mut s), [[0.0, 100.0], [180.0, 270.0], [270.0, 300.0]]);
 
     let mut s = cut();
-    let reply = run(&mut s, "sketch.trim", json!({"sketch": "S", "curve": "p", "at": [140, 0]}));
-    assert_eq!(warnings(&reply), [want(&added(&reply))]);
-
-    let mut s = cut();
-    let stroke = json!({"sketch": "S", "points": [[140, -5], [140, 5]]});
+    let stroke = json!({"sketch": "S", "points": [[-5, 80], [5, 80], [5, 210], [-5, 210]]});
     let mut dry = stroke.clone();
     dry["dry_run"] = json!(true);
     let dry = run(&mut s, "sketch.trim.path", dry);
-    let reply = run(&mut s, "sketch.trim.path", stroke);
-    assert_eq!(warnings(&reply), [want(&added(&reply))]);
-    assert_eq!(warnings(&dry), warnings(&reply));
+    assert!(warnings(&dry).is_empty(), "{dry}");
+    assert_eq!(steel(&mut s), [[0.0, 300.0]]);
+    run(&mut s, "sketch.trim.path", stroke);
+    assert_eq!(steel(&mut s), [[0.0, 60.0], [100.0, 180.0], [240.0, 300.0]]);
 
     let mut s = cut();
-    let reply = run(&mut s, "sketch.trim", json!({"sketch": "S", "curve": "p", "at": [250, 0]}));
+    run(&mut s, "sketch.trim", json!({"sketch": "S", "curve": "p", "at": [0, 270]}));
+    assert_eq!(steel(&mut s), [[0.0, 240.0]]);
+}
+
+/// Two rails of 1000 and 500 mm that meet at (0, 1000): `l1` along Y from the origin, `l2` along X.
+fn corner_of_rails(more: Value) -> Session {
+    let mut s = Session::default();
+    lines(&mut s, "S", &[("l1", [0.0, 0.0], [0.0, 1000.0]), ("l2", [0.0, 1000.0], [500.0, 1000.0])]);
+    let mut p = json!({"sketch": "S", "profile": {"kind": "rect_tube", "width": 40, "height": 40, "wall": 3}, "name": "Rails", "body_name": "Rail"});
+    for (key, value) in more.as_object().unwrap() {
+        p[key.as_str()] = value.clone();
+    }
+    run(&mut s, "frame.member", p);
+    s
+}
+
+/// A corner's own setting goes to the piece that reaches the corner, whichever end of the line that is; the whole
+/// frame failed before.
+#[test]
+fn a_corners_setting_goes_to_the_piece_that_reaches_it() {
+    let corners = json!({"lines": ["l1", "l2"], "corner": "mitre", "corners": [{"members": ["l2", "l1"], "kind": "butt"}]});
+    let mut s = corner_of_rails(corners);
+    // `l2` runs through: `l1` ends at its near side.
+    assert_eq!(body(&mut s, "Rail").y, [0.0, 980.0]);
+    let through = body(&mut s, "Rail (2)");
+    let reply = break_at(&mut s, "S", "l1", [0, 500]);
     assert!(warnings(&reply).is_empty(), "{reply}");
+    all_built(&s);
+    assert_eq!(body(&mut s, "Rail").y, [0.0, 500.0]);
+    assert_eq!(body(&mut s, "Rail (3)").y, [500.0, 980.0]);
+    assert_eq!(body(&mut s, "Rail (2)"), through);
+    // The other line, whose start is at the corner: the setting stays with the piece that has its id.
+    break_at(&mut s, "S", "l2", [200, 1000]);
+    all_built(&s);
+    assert_eq!(body(&mut s, "Rail (3)").y, [500.0, 980.0]);
+    assert_eq!(shown(&mut s).len(), 4);
+}
+
+/// A Rotate Member step turns every piece: each new one has a step of its own right after, suppressed with it in the
+/// configurations. The rolled back end of the timeline stays where it was, also for a sketch open for an edit.
+#[test]
+fn a_rotate_step_turns_every_piece() {
+    for open in [false, true] {
+        let mut s = Session::default();
+        uprights(&mut s, "S");
+        frame(&mut s, "S", "Post frame", "Post", json!({"lines": ["p1", "p2"]}));
+        let plain = body(&mut s, "Post (2)");
+        let end = face(&s, "Post (2)", [212.5, 300.0, 0.0], [0.0, 1.0, 0.0]);
+        let step = run(&mut s, "frame.rotate_member", json!({"face": end, "angle": "180 deg", "name": "Turn"}))["feature"].clone();
+        let turned = body(&mut s, "Post (2)");
+        assert!((turned.x - plain.x).abs() > 1.0, "{plain:?} {turned:?}");
+        run(
+            &mut s,
+            "solid.box",
+            json!({"length": 5, "width": 5, "height": 5, "corner": [500, 0, 0], "operation": "new", "body_name": "Later", "name": "Later"}),
+        );
+        run(&mut s, "config.configure", json!({"features": [step]}));
+        run(&mut s, "timeline.rollback", json!({"position": 3}));
+        let steps = |s: &Session| s.doc.features.iter().map(|f| f.name.clone()).collect::<Vec<_>>();
+        let before = (steps(&s), s.doc.marker);
+        if open {
+            run(&mut s, "sketch.edit", json!({"sketch": "S"}));
+        }
+        break_at(&mut s, "S", "p2", [200, 200]);
+        if open {
+            run(&mut s, "sketch.finish", json!({}));
+        }
+        all_built(&s);
+        assert_eq!((body(&mut s, "Post (2)").x, body(&mut s, "Post (3)").x), (turned.x, turned.x), "open {open}");
+        assert_eq!((steps(&s).len(), s.doc.marker), (5, Some(4)), "open {open}: {:?}", steps(&s));
+        assert_eq!(steps(&s)[2], "Turn");
+        let columns = &s.doc.configs.columns;
+        assert_eq!(columns.len(), 2, "{columns:?}");
+        assert!(s.doc.configs.rows.iter().all(|r| r.cells.len() == 2 && r.cells[0] == r.cells[1]));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!((steps(&s), s.doc.marker), before, "open {open}: undone");
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!((steps(&s).len(), s.doc.marker), (5, Some(4)), "open {open}: done again");
+    }
+}
+
+/// An End Cap stays on the end it was put on, and so does one at the other end.
+#[test]
+fn an_end_cap_stays_on_the_far_end() {
+    for open in [false, true] {
+        let mut s = corner_of_rails(json!({"lines": ["l1"]}));
+        let near = face(&s, "Rail", [0.0, 0.0, 18.5], [0.0, -1.0, 0.0]);
+        let far = face(&s, "Rail", [0.0, 1000.0, 18.5], [0.0, 1.0, 0.0]);
+        run(&mut s, "frame.end_cap", json!({"faces": [far, near], "thickness": 5}));
+        let caps = |s: &mut Session| shown(s).into_iter().filter(|b| b.name.contains("Cap")).map(|b| b.y).collect::<Vec<_>>();
+        let before = caps(&mut s);
+        assert_eq!(before, [[1000.0, 1005.0], [-5.0, 0.0]]);
+        if open {
+            run(&mut s, "sketch.edit", json!({"sketch": "S"}));
+        }
+        break_at(&mut s, "S", "l1", [0, 500]);
+        if open {
+            run(&mut s, "sketch.finish", json!({}));
+        }
+        all_built(&s);
+        assert_eq!(caps(&mut s), before, "open {open}");
+        // Each cap follows its own piece from here.
+        break_at(&mut s, "S", "l1", [0, 200]);
+        all_built(&s);
+        assert_eq!(caps(&mut s), before, "open {open}: cut again");
+    }
+}
+
+/// A Trim/Extend that runs a member out to another one goes to the piece with that end.
+#[test]
+fn a_trim_of_a_member_goes_to_the_piece_with_that_end() {
+    let mut s = Session::default();
+    lines(&mut s, "S", &[("p", [0.0, 0.0], [0.0, 300.0]), ("r", [-200.0, 350.0], [200.0, 350.0])]);
+    let tube = json!({"kind": "rect_tube", "width": 40, "height": 40, "wall": 3});
+    run(&mut s, "frame.member", json!({"sketch": "S", "profile": tube, "name": "Frame", "body_name": "Post", "lines": ["p", "r"]}));
+    run(&mut s, "frame.trim", json!({"members": ["Post"], "to": ["Post (2)"], "name": "Fit"}));
+    assert_eq!(body(&mut s, "Post").y, [0.0, 330.0]);
+    let reply = break_at(&mut s, "S", "p", [0, 200]);
+    assert!(warnings(&reply).is_empty(), "{reply}");
+    all_built(&s);
+    assert_eq!((body(&mut s, "Post").y, body(&mut s, "Post (3)").y), ([0.0, 200.0], [200.0, 330.0]));
+}
+
+/// Two frames on one line both take its pieces, and a pasted one, which names its bodies by place, keeps the names of
+/// its other members. In a component, and with a material of its own in a configuration, the pieces are what the
+/// member was there.
+#[test]
+fn every_frame_on_the_line_takes_its_pieces() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Rack"}));
+    uprights(&mut s, "S");
+    frame(&mut s, "S", "Post frame", "Post", json!({"lines": ["p1", "p2"]}));
+    run(&mut s, "material.assign", json!({"bodies": ["Post"], "material": "Steel"}));
+    run(&mut s, "timeline.copy", json!({"features": ["Post frame"]}));
+    let copy = run(&mut s, "timeline.paste", json!({}))["pasted"][0]["id"].as_u64().unwrap();
+    let copied = s.doc.feature(copy).unwrap().body_names.clone();
+    assert_eq!(copied.len(), 2);
+    run(&mut s, "config.configure", json!({"materials": ["Post"]}));
+    let other = body(&mut s, &copied[1]);
+    break_at(&mut s, "S", "p1", [0, 200]);
+    all_built(&s);
+    let names = s.doc.feature(copy).unwrap().body_names.clone();
+    assert_eq!((names.len(), &names[0], &names[2]), (3, &copied[0], &copied[1]), "{names:?}");
+    assert_eq!(body(&mut s, &copied[1]), other);
+    assert_eq!((body(&mut s, &names[0]).y, body(&mut s, &names[1]).y), ([0.0, 200.0], [200.0, 300.0]));
+    let all = shown(&mut s);
+    let steel: Vec<[f64; 2]> = all.iter().filter(|b| b.material == "Steel").map(|b| b.y).collect();
+    assert_eq!((all.len(), steel), (6, vec![[0.0, 200.0], [200.0, 300.0]]), "{all:?}");
+    let table = &s.doc.configs;
+    assert_eq!(table.columns.len(), 2, "{:?}", table.columns);
+    assert!(table.rows.iter().all(|r| r.cells == ["Steel", "Steel"]), "{:?}", table.rows);
 }
 
 /// #43215: an edge flange and a hem run along the piece that keeps the side's id, whether the sketch

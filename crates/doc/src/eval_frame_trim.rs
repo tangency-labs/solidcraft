@@ -1792,7 +1792,7 @@ fn split_moved_back(member: &Body, target: &Body, out: Vec3, keep: Vec3, gap: f6
 
 /// A plane a member is trimmed to, where it is now: a body face's plane follows the face, as a
 /// sketch on that face does.
-fn target_plane(
+pub(super) fn target_plane(
     doc: &Document,
     vals: &BTreeMap<String, Value>,
     f: &Feature,
