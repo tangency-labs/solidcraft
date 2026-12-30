@@ -996,6 +996,10 @@ fn residuals(s: &State, k: &ConstraintKind, out: &mut Vec<f64>) {
     use ConstraintKind::*;
     #[cfg(test)]
     crate::tests::count_constraint_check();
+    let length_residual = |l, value: f64| {
+        let (a, b) = s.line(l);
+        a.dist(b) - value
+    };
     match *k {
         PatternPoint { p, q, center, angle, mut offset, directions } => {
             for (l, distance) in directions.into_iter().flatten() {
@@ -1124,6 +1128,7 @@ fn residuals(s: &State, k: &ConstraintKind, out: &mut Vec<f64>) {
                 out.push(s.round(a).1 - s.round(b).1);
             }
         }
+        EqualLineArc { a, b } => out.push(length_residual(a, s.arc_length(b))),
         Concentric { a, b } => {
             let d = s.round(a).0 - s.round(b).0;
             out.extend([d.x, d.y]);
@@ -1202,10 +1207,7 @@ fn residuals(s: &State, k: &ConstraintKind, out: &mut Vec<f64>) {
             let (a, b) = s.line(l);
             out.extend([b.x - a.x, b.y - a.y]);
         }
-        Length { l, value } => {
-            let (a, b) = s.line(l);
-            out.push(a.dist(b) - value);
-        }
+        Length { l, value } => out.push(length_residual(l, value)),
         LineAngle { l, value } => {
             let (a, b) = s.line(l);
             // A dimension with no typed length must not satisfy its angle by collapsing
@@ -1766,6 +1768,7 @@ fn block_refs(sk: &Sketch, b: &Block) -> Vec<Ref> {
             }
             Parallel { a, b } | Perpendicular { a, b } | Collinear { a, b } | Angle { a, b, .. } => vec![L(a), L(b)],
             Equal { a, b } if line(a) => vec![L(a), L(b)],
+            EqualLineArc { a, b } => vec![L(a), C(b)],
             // Two ellipses compare their centres, major-axis ends and minor radii.
             Equal { a, b } if ellipse(a) => vec![C(a), C(b)],
             Equal { a, b } | Concentric { a, b } | SlotOverallLength { a, b, .. } => vec![R(a), R(b)],
@@ -1786,30 +1789,33 @@ fn block_refs(sk: &Sketch, b: &Block) -> Vec<Ref> {
 /// A positive distance edited from zero needs an opening direction: central differences
 /// of its magnitude cancel at coincidence. Use a unit radial subgradient there, or the
 /// signed line normal. Once separated, ordinary central differences apply again.
-fn distance_opening_slope(s: &State, b: &Block, v: usize) -> Option<f64> {
+fn distance_opening_slope(s: &State, b: &Block, v: usize, numerical: f64) -> Option<f64> {
     let point = |p: usize, gradient: Vec2| match s.lay.pvar.get(p).copied().flatten() {
         Some(first) if v == first => gradient.x,
         Some(first) if v == first + 1 => gradient.y,
         _ => 0.0,
     };
+    let radial = |p, q| {
+        let d = s.p(q) - s.p(p);
+        if d.len() > TOL {
+            return None;
+        }
+        // Unequal nonzero components avoid symmetry with axes and 45-degree guides.
+        let direction = d.normalized().unwrap_or(Vec2::new(0.6, 0.8));
+        Some(point(q, direction) - point(p, direction))
+    };
+    let line = |l: usize| match s.sk.curves.get(l)?.kind {
+        CurveKind::Line { a, b } => radial(a, b),
+        _ => None,
+    };
     match b {
-        // A line's length is the distance between its two ends.
-        Block::User(_, k) if matches!(**k, ConstraintKind::Distance { value, .. } | ConstraintKind::Length { value, .. } if value > TOL) => {
-            let (p, q) = match **k {
-                ConstraintKind::Distance { p, q, .. } => (p, q),
-                ConstraintKind::Length { l, .. } => match s.sk.curves.get(l).map(|c| &c.kind) {
-                    Some(CurveKind::Line { a, b }) => (*a, *b),
-                    _ => return None,
-                },
-                _ => return None,
-            };
-            let d = s.p(q) - s.p(p);
-            if d.len() > TOL {
-                return None;
-            }
-            // Unequal nonzero components avoid symmetry with axes and 45-degree guides.
-            let direction = d.normalized().unwrap_or(Vec2::new(0.6, 0.8));
-            Some(point(q, direction) - point(p, direction))
+        Block::User(_, ConstraintKind::Distance { p, q, value }) if *value > TOL => radial(*p, *q),
+        Block::User(_, ConstraintKind::Length { l, value }) if *value > TOL => line(*l),
+        Block::User(_, ConstraintKind::EqualLineArc { a, b }) => {
+            // Only the collapsed line loses its slope. Keep the arc's numerical
+            // contribution, including when the line and arc share a point.
+            let opening = line(*a)?;
+            (s.arc_length(*b) > TOL).then_some(numerical + opening)
         }
         // The same for a horizontal or vertical distance: the magnitude has no slope where the
         // two points line up, so open towards `q` being past `p` along the axis.
@@ -1974,7 +1980,6 @@ fn system(sk: &Sketch, lay: &Layout, blocks: &[(Block, Vec<usize>)], x: &mut [f6
         let rows = base.len();
         for &v in vars {
             let Some(x0) = x.get(v).copied() else { continue };
-            let opening = distance_opening_slope(&State { sk, lay, x }, b, v);
             let h = direction_difference_step(&State { sk, lay, x }, b, v, x0);
             if let Some(xv) = x.get_mut(v) {
                 *xv = x0 + h;
@@ -1991,7 +1996,7 @@ fn system(sk: &Sketch, lay: &Layout, blocks: &[(Block, Vec<usize>)], x: &mut [f6
             }
             for k in 0..rows {
                 let d = difference_quotient(b, k, &base, &plus, &minus, h);
-                j.set(row + k, v, if k == 0 { opening.unwrap_or(d) } else { d });
+                j.set(row + k, v, if k == 0 { distance_opening_slope(&State { sk, lay, x }, b, v, d).unwrap_or(d) } else { d });
             }
         }
         row += rows;
@@ -2037,7 +2042,6 @@ fn local_system(
         for &v in vars {
             let Some(c) = col.get(v).copied().filter(|c| *c < ncols) else { continue };
             let Some(x0) = x.get(v).copied() else { continue };
-            let opening = distance_opening_slope(&State { sk, lay, x }, b, v);
             let h = direction_difference_step(&State { sk, lay, x }, b, v, x0);
             if let Some(xv) = x.get_mut(v) {
                 *xv = x0 + h;
@@ -2054,7 +2058,7 @@ fn local_system(
             }
             for k in 0..rows {
                 let d = difference_quotient(b, k, &base, &plus, &minus, h);
-                j.set(row + k, c, if k == 0 { opening.unwrap_or(d) } else { d });
+                j.set(row + k, c, if k == 0 { distance_opening_slope(&State { sk, lay, x }, b, v, d).unwrap_or(d) } else { d });
             }
         }
         row += rows;
@@ -2139,7 +2143,6 @@ impl SparseSystem {
                 self.jac.resize(rows * m, 0.0);
                 for (i, &(v, _)) in cols.vars.iter().enumerate() {
                     let Some(x0) = x.get(v).copied() else { continue };
-                    let opening = distance_opening_slope(&State { sk, lay, x }, b, v);
                     let h = direction_difference_step(&State { sk, lay, x }, b, v, x0);
                     if let Some(xv) = x.get_mut(v) {
                         *xv = x0 + h;
@@ -2157,7 +2160,7 @@ impl SparseSystem {
                     for k in 0..rows {
                         let d = difference_quotient(b, k, &base, &plus, &minus, h);
                         if let Some(slot) = self.jac.get_mut(k * m + i) {
-                            *slot = if k == 0 { opening.unwrap_or(d) } else { d };
+                            *slot = if k == 0 { distance_opening_slope(&State { sk, lay, x }, b, v, d).unwrap_or(d) } else { d };
                         }
                     }
                 }
@@ -2225,7 +2228,7 @@ fn direction_difference_step(s: &State<'_>, block: &Block<'_>, variable: usize, 
 fn difference_quotient(block: &Block<'_>, k: usize, base: &[f64], plus: &[f64], minus: &[f64], h: f64) -> f64 {
     let (p, m) = (plus.get(k).copied().unwrap_or(0.0), minus.get(k).copied().unwrap_or(0.0));
     let central = (p - m) / (2.0 * h);
-    if !matches!(block, Block::User(_, ConstraintKind::ArcLength { .. })) || (p - m).abs() <= 40.0 * h {
+    if !matches!(block, Block::User(_, ConstraintKind::ArcLength { .. } | ConstraintKind::EqualLineArc { .. })) || (p - m).abs() <= 40.0 * h {
         return central;
     }
     let Some(&r0) = base.get(k) else { return central };
@@ -5246,6 +5249,7 @@ fn solve_sensed(
         return report;
     }
     let mut turns = settle(sk, &before, false);
+    let mut mirrored = false;
     let mirrors: Vec<(usize, usize, usize)> =
         turns.iter().filter_map(|(arc, t)| if let Turn::Mirror { p, across } = t { Some((*arc, *p, *across)) } else { None }).collect();
     if !mirrors.is_empty() {
@@ -5258,9 +5262,12 @@ fn solve_sensed(
         let again = solve_inner(sk, hold, reference, analysis, old_values, budget);
         let again_turns = if again.ok() { settle(sk, &before, true) } else { Vec::new() };
         if again.ok() && again_turns.iter().all(|(_, t)| matches!(t, Turn::Swap)) {
-            return again;
+            report = again;
+            turns = again_turns;
+            mirrored = true;
+        } else {
+            *sk = solved;
         }
-        *sk = solved;
     }
     let over: Vec<usize> = turns
         .iter_mut()
@@ -5276,17 +5283,20 @@ fn solve_sensed(
         .flat_map(|(arc, _)| before.iter().find(|b| b.arc == *arc).map(|b| b.lines.iter().map(|l| l.2).collect::<Vec<_>>()).unwrap_or_default())
         .collect();
     let mut folded: Vec<String> = over.into_iter().chain(mirrored_still).filter_map(|ci| sk.constraints.get(ci).map(|c| c.id.clone())).collect();
-    // A swap puts the arc on the other side of its chord: a point held at its middle would now sit
-    // at the opposite end of the circle while the solve reported success. Read it again.
+    // A swap changes the length that Equal sees, even after solving a mirrored corner again.
+    // Keep the midpoint check on the first solve only. Applying it to the mirrored solution
+    // can stop a drag short of the cursor in existing sketches.
     for (arc, t) in &turns {
         if !matches!(t, Turn::Swap) {
             continue;
         }
         for (ci, c) in sk.constraints.iter().enumerate() {
-            if matches!(c.kind, ConstraintKind::Midpoint { l, .. } if l == *arc)
-                && constraint_residual(sk, ci).is_some_and(|r| r > 1e-6)
-                && !folded.contains(&c.id)
-            {
+            let measures = match c.kind {
+                ConstraintKind::Midpoint { l, .. } => !mirrored && l == *arc,
+                ConstraintKind::EqualLineArc { b, .. } => b == *arc,
+                _ => false,
+            };
+            if measures && constraint_residual(sk, ci).is_some_and(|r| r > 1e-6) && !folded.contains(&c.id) {
                 folded.push(c.id.clone());
             }
         }

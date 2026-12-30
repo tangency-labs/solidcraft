@@ -3,6 +3,7 @@
 
 use std::f64::consts::PI;
 
+use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
 
@@ -68,7 +69,7 @@ fn a_cones_wall_is_its_ring_sector() {
     let mut s = crate::session();
     run(&mut s, "solid.cone", json!({"radius": 25, "top_radius": 15, "height": 30, "base": [0, 0, 0], "body_name": "Part"}));
     let (_, area) = flat_area(&mut s, json!({"face": [20, 0, 15]}));
-    near(area, PI * (25.0 + 15.0) * f64::hypot(30.0, 10.0), 1e-4);
+    near(area, PI * (25.0 + 15.0) * f64::det_hypot(30.0, 10.0), 1e-4);
 }
 
 /// The area a drill of radius `r` straight through the axis takes out of the wall of a bar of radius
@@ -77,8 +78,8 @@ fn a_cones_wall_is_its_ring_sector() {
 fn drilled(bar: f64, r: f64) -> f64 {
     let n = 20_000;
     let strip = |i: i32| {
-        let sin = (PI * (f64::from(i) + 0.5) / f64::from(n)).sin();
-        2.0 * bar * (r * sin / bar).asin() * r * sin * PI / f64::from(n)
+        let sin = (PI * (f64::from(i) + 0.5) / f64::from(n)).det_sin();
+        2.0 * bar * (r * sin / bar).det_asin() * r * sin * PI / f64::from(n)
     };
     (0..n).map(strip).sum()
 }
@@ -108,12 +109,12 @@ fn a_hole_through_the_wall_is_cut_out_and_inside_mirrors_it() {
 fn a_hole_through_a_cones_wall_is_cut_out() {
     let mut s = crate::session();
     run(&mut s, "solid.cone", json!({"radius": 25, "top_radius": 15, "height": 30, "base": [0, 0, 0], "body_name": "Part"}));
-    let whole = PI * 40.0 * f64::hypot(30.0, 10.0);
+    let whole = PI * 40.0 * f64::det_hypot(30.0, 10.0);
     run(&mut s, "solid.cylinder", json!({"base": [0, 0, 15], "axis": "X", "radius": 4, "height": 40, "operation": "cut", "targets": ["Part"]}));
     let (_, area) = flat_area(&mut s, json!({"face": [-20, 0, 15]}));
     // At the wall's radius of about 20 the hole is close to the drill's own circle, on the slope.
     let hole = whole - area;
-    let slope = f64::hypot(30.0, 10.0) / 30.0;
+    let slope = f64::det_hypot(30.0, 10.0) / 30.0;
     near(hole, drilled(20.0, 4.0) * slope, 0.05);
 }
 
@@ -126,7 +127,7 @@ fn a_notched_wall_is_one_closed_outline() {
     run(&mut s, "solid.box", json!({"length": 40, "width": 6, "height": 10, "corner": [-20, -3, 32], "operation": "cut", "targets": ["Bar"]}));
     let (_, area) = flat_area(&mut s, json!({"face": [0, 10, 20], "direction": [0, 0, 1]}));
     // The wall keeps both sides of the notch: one face, cut 8 deep over the two arcs 6 wide.
-    near(area, 20.0 * PI * 40.0 - 2.0 * 8.0 * 20.0 * (0.3f64).asin(), 1e-3);
+    near(area, 20.0 * PI * 40.0 - 2.0 * 8.0 * 20.0 * (0.3f64).det_asin(), 1e-3);
 }
 
 #[test]
@@ -154,10 +155,11 @@ fn an_extruded_oval_unrolls_to_its_length() {
     let (_, area) = flat_area(&mut s, json!({"face": [0, 10, 7]}));
     // The ellipse's circumference by the trapezium rule, exact to rounding for a smooth closed curve.
     let n = 4000;
-    let round = (0..n).map(|k| (2.0 * PI * f64::from(k) / f64::from(n)).sin_cos()).map(|(sin, cos)| f64::hypot(20.0 * sin, 10.0 * cos)).sum::<f64>()
-        * 2.0
-        * PI
-        / f64::from(n);
+    let round =
+        (0..n).map(|k| (2.0 * PI * f64::from(k) / f64::from(n)).det_sin_cos()).map(|(sin, cos)| f64::det_hypot(20.0 * sin, 10.0 * cos)).sum::<f64>()
+            * 2.0
+            * PI
+            / f64::from(n);
     near(area, round * 15.0, 0.05);
 }
 
