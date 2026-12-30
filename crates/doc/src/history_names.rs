@@ -236,10 +236,10 @@ pub(crate) fn derive(b: &ModelBody, o: &NamingOrigin, lineage: &Lineage) -> Opti
     // Every face's name as builds before gave it, where they named some of these from geometry.
     let then = (!unnamed_before.is_empty()).then(|| {
         // Geometry lent them the names the faces before had then, not those they have now.
-        let (geometric, _) = crate::naming::geometric_names_from(b, o, named.len(), &names_before);
+        let geometric = crate::naming::geometric_names_from(b, o, named.len(), &names_before);
         let mut then: Vec<Named> = named.iter().map(|n| Named { name: n.former.clone().unwrap_or_else(|| n.name.clone()), ..n.clone() }).collect();
         for &fi in unnamed_before {
-            let (Some(slot), Some(name)) = (then.get_mut(fi), geometric.get(fi)) else { continue };
+            let (Some(slot), Some(name)) = (then.get_mut(fi), geometric.0.get(fi)) else { continue };
             *slot = Named { name: crate::naming::strip_piece(name).to_string(), ..Named::default() };
         }
         let parents: Vec<(String, bool)> = then.iter().map(|n| (n.name.clone(), n.verified)).collect();
