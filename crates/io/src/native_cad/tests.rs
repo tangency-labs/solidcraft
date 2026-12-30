@@ -2115,3 +2115,53 @@ fn a_rebuilt_history_with_the_holes_elsewhere_is_refused() {
         assert_eq!(differences(&STALE_HOLES, &design::evaluate(&d.doc).unwrap()), Vec::<String>::new());
     }
 }
+
+/// #44767: solids with the same volume, extent and centroid are told apart by where their faces
+/// lie: holes a quarter turn off, a pocket turned about its middle, a pocket's mirror image. The
+/// same solid with a cylinder's seam elsewhere, its holes cut in another order, or listed after
+/// another, is still the same.
+#[cfg(feature = "solidcore")]
+#[test]
+fn a_rebuilt_solid_is_told_by_where_its_faces_lie() {
+    use cad_values::Vec3;
+    use solidcraft_geom::prelude::*;
+    use solidcraft_kernel::{Body, BoolOp, boolean, box_solid, cylinder, transform};
+    use std::f64::consts::FRAC_PI_2;
+    let cut = |a: &Body, b: &Body| boolean(a, b, BoolOp::Cut).unwrap().unwrap();
+    let plate = || box_solid(Vec3::new(-30.0, -20.0, 0.0), Vec3::new(30.0, 20.0, 10.0)).unwrap();
+    let hole = |x: f64, y: f64| cylinder(Vec3::new(x, y, -1.0), Vec3::Z, 2.0, 12.0).unwrap();
+    let slot = |x: [f64; 2], y: [f64; 2]| box_solid(Vec3::new(x[0], y[0], 6.0), Vec3::new(x[1], y[1], 11.0)).unwrap();
+    let turned = |b: &Body, angle: f64| transform(b, Vec3::ZERO, Vec3::ZERO, Vec3::Z, angle).unwrap();
+
+    let across = cut(&cut(&plate(), &hole(-12.0, 0.0)), &hole(12.0, 0.0));
+    let along = cut(&cut(&plate(), &hole(0.0, -12.0)), &hole(0.0, 12.0));
+    // The same holes, the other first, each cut by a rod turned 1 rad about its own axis.
+    let spun = |x: f64| transform(&hole(x, 0.0), Vec3::ZERO, Vec3::new(x, 0.0, 0.0), Vec3::Z, 1.0).unwrap();
+    let across_again = cut(&cut(&plate(), &spun(12.0)), &spun(-12.0));
+
+    let pocket = slot([-9.0, 9.0], [-3.0, 3.0]);
+    let (lying, standing) = (cut(&plate(), &pocket), cut(&plate(), &turned(&pocket, FRAC_PI_2)));
+
+    // An S of three slots and its mirror image in x = 0, both even under a half turn.
+    let s_of = |side: f64| {
+        let ends = [slot([4.0, 14.0], [2.0, 6.0]), slot([-14.0, -4.0], [-6.0, -2.0])];
+        let ends = if side > 0.0 { ends } else { [slot([-14.0, -4.0], [2.0, 6.0]), slot([4.0, 14.0], [-6.0, -2.0])] };
+        cut(&cut(&cut(&plate(), &slot([-4.0, 4.0], [-6.0, 6.0])), &ends[0]), &ends[1])
+    };
+    let (s, mirrored) = (s_of(1.0), s_of(-1.0));
+
+    for (a, b) in [(&across, &along), (&lying, &standing), (&s, &mirrored)] {
+        let (m, n) = (solidcraft_kernel::measure(a).unwrap(), solidcraft_kernel::measure(b).unwrap());
+        assert!((m.volume - n.volume).abs() < 1e-6 && (m.centroid - n.centroid).len() < 1e-9, "the case is one the figures cannot tell");
+        for (rebuilt, file) in [(a, b), (b, a)] {
+            let why = design::check_against(std::slice::from_ref(rebuilt), std::slice::from_ref(file)).unwrap_err();
+            assert!(why.contains("its faces lie elsewhere"), "{why}");
+        }
+    }
+    for (a, b) in [(&across, &across_again), (&across_again, &across), (&lying, &lying), (&s, &s)] {
+        assert_eq!(design::check_against(std::slice::from_ref(a), std::slice::from_ref(b)), Ok(Vec::new()));
+    }
+    // Two solids the figures cannot tell, in either order; and the same one twice is not both.
+    assert_eq!(design::check_against(&[across.clone(), along.clone()], &[along.clone(), across_again.clone()]), Ok(Vec::new()));
+    assert!(design::check_against(&[across.clone(), across_again], &[along, across]).is_err());
+}

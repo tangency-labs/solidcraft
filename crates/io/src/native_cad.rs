@@ -651,12 +651,12 @@ pub fn cadmpeg_iges_records(bytes: &[u8], file: &str) -> Result<RecordsRead, Str
 
 /// A FreeCAD file's design history rebuilt as features (sketches, Pad and Pocket, Revolution and
 /// Groove, Fillet and Chamfer), checked against the file's own solids: each rebuilt body has the
-/// volume and extent of one of them. The error says why the history was not rebuilt; the file's
+/// volume and extent of one of them, and its faces where that one has them. The error says why the history was not rebuilt; the file's
 /// solids then import as before ([`native_cad_to_step`], or [`native_cad_records`] with the
 /// cadmpeg reader). Rhino files carry no such history.
 pub fn native_cad_design(bytes: &[u8], file: &str) -> Result<NativeDesign, String> {
     let name = std::path::Path::new(file).file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| file.to_string());
-    let design = solidcraft_kernel::guard("cadmpeg design", || convert::design(&name, bytes).map_err(solidcraft_kernel::KernelError::Invalid))
+    let mut design = solidcraft_kernel::guard("cadmpeg design", || convert::design(&name, bytes).map_err(solidcraft_kernel::KernelError::Invalid))
         .map_err(|e| match e {
             solidcraft_kernel::KernelError::Invalid(m) => m,
             e => e.to_string(),
@@ -668,7 +668,7 @@ pub fn native_cad_design(bytes: &[u8], file: &str) -> Result<NativeDesign, Strin
         _ => Vec::new(),
     };
     let theirs: Vec<_> = file_solids.import.bodies.iter().zip(0u64..).filter(|(_, i)| !skip.contains(i)).map(|(b, _)| b.body.clone()).collect();
-    design::check_against(&rebuilt, &theirs)?;
+    design.warnings.extend(design::check_against(&rebuilt, &theirs)?);
     Ok(design)
 }
 
