@@ -5767,6 +5767,8 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // Which bodies those are is the model's to say, not the document's, so every hole is
         // rebuilt; a pattern or mirror of one follows it in the chain.
         "hole-run-on-cut-31891".hash(&mut h);
+        // And those centred on the edge a wall stands on (#44742): the wall is left whole.
+        "hole-wall-at-entry-44742".hash(&mut h);
     }
     if matches!(f.kind, FeatureKind::Scale { .. }) && doc.features.iter().any(|x| matches!(x.kind, FeatureKind::SheetPerforate { .. })) {
         // Saved scales predating a perforated sheet keeping the scale for its holes rebuild once:
@@ -23986,7 +23988,9 @@ const RUN_ON_CLEAR: f64 = 0.2;
 /// half its gap; material nearer is returned, to be cut out of the tools, with the height above
 /// the face of its lowest point (the exact box's, in the hole's frame). The body the hole
 /// enters rises above the face's plane around the entry when the face is curved or slants across
-/// the axis: those parts of it, touching the entry point, are drilled as before. Exact: a body
+/// the axis: those parts of it, touching the entry point, are drilled as before. Where the entry
+/// point lies on the edge of a flat face square to the axis, what rises there is a wall standing
+/// on that edge, left like any other (#44742). Exact: a body
 /// that may reach above the face is intersected with the run-on's column; one whose exact box
 /// lies wholly below the face (the part being drilled, as a rule) costs nothing more. Best
 /// effort: where the kernel cannot answer for a body (or for the column), that body keeps the
@@ -24098,6 +24102,11 @@ fn hole_run_on_clearing(st: &ModelState, plane: &Plane, reach: f64, top: f64, ri
                     }
                 } else {
                     entry_lumps.push(piece);
+                }
+                // On a face square to the axis nothing of the face itself rises: a wall standing on
+                // the edge the hole is centred on is left whole, as beside any other hole.
+                if rise <= slack && !entry_lumps.is_empty() && solidcraft_feature_holes::entry_rise_body::enters_square(&b.body, o, n, slack) {
+                    pieces.append(&mut entry_lumps);
                 }
                 for lump in entry_lumps {
                     let reentry = solidcraft_feature_holes::entry_rise_body::entry_lump_reentry(&lump, o, n, reach, top, slack);

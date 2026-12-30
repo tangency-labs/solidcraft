@@ -172,6 +172,18 @@ fn curved_entry_rise(
     if total.is_finite() { total.max(0.0) } else { 0.0 }
 }
 
+/// Whether `body` has a flat face square to the hole axis (facing `normal`) that holds `position`
+/// within `tol`, on its edge included. Material rising from the entry point is then a wall that
+/// stands there, never the entry face's own rise.
+#[must_use]
+pub fn enters_square(body: &Body, position: Vec3, normal: Vec3, tol: f64) -> bool {
+    let near = body.faces_near(position, tol);
+    (0..body.face_count()).filter(|&face| near.as_ref().and_then(|n| n.get(face)).is_none_or(|near| *near)).any(|face| {
+        body.planar_face(face).is_some_and(|plane| k::dot_greater(arr(plane.normal()), arr(normal), 1.0 - 1e-9))
+            && matches!(body.point_lies_on_face(face, position, tol), Ok(Some(_)))
+    })
+}
+
 #[cfg(test)]
 thread_local! {
     /// The faces [`body_entry_rise`] looked at past the box cull, on this thread.
