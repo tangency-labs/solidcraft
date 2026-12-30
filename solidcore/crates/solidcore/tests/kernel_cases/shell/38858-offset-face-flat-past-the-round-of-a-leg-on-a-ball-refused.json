@@ -1,0 +1,96 @@
+{
+  "area": "shell",
+  "bodies": {
+    "b23": {
+      "keeping_splines": false,
+      "trusted": true
+    }
+  },
+  "calls": [
+    {
+      "inputs": [
+        "b23"
+      ],
+      "op": "tagged",
+      "outputs": [
+        "b24"
+      ],
+      "params": {
+        "operand": 0
+      }
+    },
+    {
+      "code": {
+        "call": "OffsetFaces",
+        "kind": 202,
+        "operation": "offset::offset_executive::crossing_loops::resolve_crossing_loops"
+      },
+      "error": "the offset is refused at face 0: its offset's loops cross in a way the offset cannot resolve: a round beside the moved face would run on past its edge; remove the round, move the face, then add the round again",
+      "inputs": [
+        "b24"
+      ],
+      "op": "offset_faces",
+      "params": {
+        "distance": -5.0,
+        "faces": {
+          "kind": "face",
+          "picked": [
+            {
+              "at": [],
+              "index": 4
+            }
+          ]
+        }
+      },
+      "refused_as": "a round beside the moved face would run on past its edge"
+    }
+  ],
+  "case": "38858-offset-face-flat-past-the-round-of-a-leg-on-a-ball-refused",
+  "expected": {
+    "method": "In the plane x = 0, above the leg: the round's centre is 4.585 above the leg's top (z = -3.156625), at z = 1.428375, and 38.22 + 4.585 = 42.805 from the ball's centre, so it touches the ball at z = 1.428375 * 38.22 / 42.805 = 1.275377. That is below the flat (3.602) and above the moved flat (-1.398): the moved edge crosses the rail",
+    "outcome": "refused",
+    "refusal": "a round beside the moved face would run on past its edge",
+    "source": "analytic",
+    "sources": [
+      "tangency-labs/solidcraft#38858"
+    ],
+    "what": "Offset Face -5 on the flat of a ball (radius 38.22 about the origin, cut flat at z = 3.602) with a leg (radius 3.324 along Y, axis at z = -6.4806) on its side and a round of 4.585 at the leg's foot: the flat's edge moves to z = -1.398, past the round's rail on the ball, where the round is tangent to the ball. Refused: left whole, the round would thin to nothing along that rail; cutting it with the flat isn't built."
+  },
+  "expressible": true,
+  "operation_expressible": true,
+  "outcome": {
+    "engine_error": "step 5 (solid.offset_face): invalid input: offset faces: its offset's loops cross in a way the offset cannot resolve: a round beside the moved face would run on past its edge; remove the round, move the face, then add the round again; a smaller distance may work",
+    "kernel_error": "the offset is refused at face 0: its offset's loops cross in a way the offset cannot resolve: a round beside the moved face would run on past its edge; remove the round, move the face, then add the round again",
+    "ran": false
+  },
+  "records": "38858-offset-face-flat-past-the-round-of-a-leg-on-a-ball-refused.bodies.json.gz",
+  "result": [],
+  "rig": {
+    "error": null,
+    "known_failing": null,
+    "measured": null,
+    "refused_with": "step 5 (solid.offset_face): invalid input: offset faces: its offset's loops cross in a way the offset cannot resolve: a round beside the moved face would run on past its edge; remove the round, move the face, then add the round again; a smaller distance may work",
+    "status": "pass"
+  },
+  "sources": [
+    "tangency-labs/solidcraft#38858"
+  ],
+  "traced_ops": [
+    "make_sphere",
+    "extrude",
+    "boolean_tagged",
+    "copy",
+    "extrude",
+    "boolean_tagged",
+    "copy",
+    "tagged",
+    "blend_dropping",
+    "tagged",
+    "merge_faces_keeping_edges",
+    "tagged",
+    "offset_faces"
+  ],
+  "ungraded": [],
+  "what": "Offset Face -5 on the flat of a ball (radius 38.22 about the origin, cut flat at z = 3.602) with a leg (radius 3.324 along Y, axis at z = -6.4806) on its side and a round of 4.585 at the leg's foot: the flat's edge moves to z = -1.398, past the round's rail on the ball, where the round is tangent to the ball. Refused: left whole, the round would thin to nothing along that rail; cutting it with the flat isn't built.",
+  "why_not": []
+}
