@@ -568,7 +568,7 @@ pub use loft_blend::closed_loft;
 pub use loft_blend::{loft_blend, loft_blend_strips};
 pub use loft_centerline::loft_along_centerline;
 pub use loft_centerline::loft_rail_runs_through_middles;
-pub use loft_centerline::loft_sheet_along_centerline;
+pub use loft_centerline::{loft_sheet_along_centerline, walls_of_loft};
 pub use loft_rails::loft_rails_meet;
 pub use loft_shape::{
     LoftArrowsGiven, LoftEndFrame, LoftLeave, LoftPoint, LoftShape, LoftShown, loft_arrow_angle, loft_end_arrows, loft_outline_lengths,

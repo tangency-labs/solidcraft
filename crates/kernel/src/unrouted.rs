@@ -4,7 +4,8 @@
 //! family, and a release that changed what they make never reached a design saved before it. Each
 //! facade marks its operation's family used ([`crate::result_versions`]) and runs solidcore's.
 //! Those made of operations the router asks a kernel for run on the kernel that holds the bodies,
-//! step by step ([`by_its_kernel`], and the cuts at a plane). Nothing asks a kernel for the others
+//! step by step ([`by_its_kernel`], and the cuts at a plane), and the lofts ask the kernel for the
+//! loft itself ([`lofted`]). Nothing asks a kernel for the others
 //! yet, so work that runs on another kernel ([`crate::held_kernel::WorkKernel`]) is refused them,
 //! but for a body solidcore holds.
 //! Queries, helpers and placement maths stay unnumbered, as [`crate::result_versions::Family::of`]
@@ -12,11 +13,31 @@
 
 #![allow(clippy::wildcard_imports)]
 
-use solidcraft_kernel_api::{Loop2, Mesh, OpKind, Plane, Region2, Seg2, Vec3};
+use solidcraft_kernel_api::op_values::SpaceLoftGuides;
+use solidcraft_kernel_api::{BackendError, HeldBody, HeldKernel, Loop2, Mesh, OpKind, Plane, Region2, Seg2, Vec3};
+use solidcraft_kernel_solidcore::adopt;
 use solidcraft_kernel_solidcore::history::History;
 use solidcraft_kernel_solidcore::*;
 
 use crate::which;
+
+/// A loft from no bodies: made by the kernel the route asks first (`ask`), and adopted, or by
+/// solidcore (`run`) where none is asked or it doesn't take it, as every routed loft.
+///
+/// # Errors
+/// The refusal of whichever makes it, or [`crate::KernelError::Refused`] in work on another kernel
+/// that didn't make it.
+fn lofted(
+    ask: impl FnOnce(&dyn HeldKernel) -> Option<std::result::Result<std::sync::Arc<dyn HeldBody>, BackendError>>,
+    run: impl FnOnce() -> Result<Body>,
+) -> Result<Body> {
+    let op = OpKind::Loft;
+    let _ = which(op);
+    if let Some(made) = crate::held_kernel::ask(op.name(), ask) {
+        return made.and_then(adopt::made_from_nothing);
+    }
+    crate::held_kernel::reran(op.name(), run)
+}
 
 /// Whether an operation made of routed ones (`op` names it) runs through the router on `bodies`,
 /// so that the kernel holding them makes each step: where another kernel holds one of them. Else
@@ -36,24 +57,28 @@ fn by_its_kernel(bodies: &[&Body], op: OpKind) -> Result<bool> {
 /// [`solidcraft_kernel_solidcore::loft_along_centerline`], marking the Loft operation's family used.
 #[allow(clippy::too_many_arguments)]
 pub fn loft_along_centerline(sections: &[(Plane, Loop2)], centerline: &[PathSeg], homogeneous_spacing: bool) -> Result<Body> {
-    let _ = which(OpKind::Loft);
-    crate::held_kernel::only_solidcore(&[], OpKind::Loft.name())?;
-    solidcraft_kernel_solidcore::loft_along_centerline(sections, centerline, homogeneous_spacing)
+    lofted(
+        |k| k.loft_along_centerline(sections, &adopt::sweep_path(centerline), homogeneous_spacing),
+        || solidcraft_kernel_solidcore::loft_along_centerline(sections, centerline, homogeneous_spacing),
+    )
 }
 
 /// [`solidcraft_kernel_solidcore::loft_sheet_along_centerline`], marking the Loft operation's family used.
 pub fn loft_sheet_along_centerline(sections: &[(Plane, Loop2)], centerline: &[PathSeg], homogeneous_spacing: bool) -> Result<Body> {
-    let _ = which(OpKind::Loft);
-    crate::held_kernel::only_solidcore(&[], OpKind::Loft.name())?;
-    solidcraft_kernel_solidcore::loft_sheet_along_centerline(sections, centerline, homogeneous_spacing)
+    let solid = loft_along_centerline(sections, centerline, homogeneous_spacing)?;
+    if by_its_kernel(&[&solid], OpKind::Loft)? {
+        return solidcraft_kernel_solidcore::walls_of_loft(&solid, crate::remove_faces);
+    }
+    solidcraft_kernel_solidcore::walls_of_loft(&solid, solidcraft_kernel_solidcore::remove_faces)
 }
 
 /// [`solidcraft_kernel_solidcore::loft_blend`], marking the Loft operation's family used.
 #[allow(clippy::too_many_arguments)]
 pub fn loft_blend(sections: &[Vec<Frame>], orders: [Continuity; 2], crown: [f64; 2], samples: usize) -> Result<Body> {
-    let _ = which(OpKind::Loft);
-    crate::held_kernel::only_solidcore(&[], OpKind::Loft.name())?;
-    solidcraft_kernel_solidcore::loft_blend(sections, orders, crown, samples)
+    lofted(
+        |k| k.loft_blend(&[sections.to_vec()], orders, crown, samples),
+        || solidcraft_kernel_solidcore::loft_blend(sections, orders, crown, samples),
+    )
 }
 
 /// [`solidcraft_kernel_solidcore::closed_loft`], marking the Loft operation's family used.
@@ -65,33 +90,31 @@ pub fn closed_loft(sections: &[ClosedLoftSection<'_, Body>], orders: [Continuity
 
 /// [`solidcraft_kernel_solidcore::loft_blend_strips`], marking the Loft operation's family used.
 pub fn loft_blend_strips(strips: &[Vec<Vec<Frame>>], orders: [Continuity; 2], crown: [f64; 2], samples: usize) -> Result<Body> {
-    let _ = which(OpKind::Loft);
-    crate::held_kernel::only_solidcore(&[], OpKind::Loft.name())?;
-    solidcraft_kernel_solidcore::loft_blend_strips(strips, orders, crown, samples)
+    lofted(|k| k.loft_blend(strips, orders, crown, samples), || solidcraft_kernel_solidcore::loft_blend_strips(strips, orders, crown, samples))
 }
 
 /// [`solidcraft_kernel_solidcore::loft_regions_shaped`], marking the Loft operation's family used.
 #[allow(clippy::too_many_arguments)]
 pub fn loft_regions_shaped(sections: &[(Plane, Region2)], joins: &[bool], shape: &LoftShape) -> Result<Body> {
-    let _ = which(OpKind::Loft);
-    crate::held_kernel::only_solidcore(&[], OpKind::Loft.name())?;
-    solidcraft_kernel_solidcore::loft_regions_shaped(sections, joins, shape)
+    lofted(|k| k.loft_regions_shaped(sections, joins, shape), || solidcraft_kernel_solidcore::loft_regions_shaped(sections, joins, shape))
 }
 
 /// [`solidcraft_kernel_solidcore::loft_with_rails_shaped`], marking the Loft operation's family used.
 #[allow(clippy::too_many_arguments)]
 pub fn loft_with_rails_shaped(sections: &[(Plane, Loop2)], joins: &[bool], rails: &[Vec<Vec3>], fit: RailFit, shape: &LoftShape) -> Result<Body> {
-    let _ = which(OpKind::Loft);
-    crate::held_kernel::only_solidcore(&[], OpKind::Loft.name())?;
-    solidcraft_kernel_solidcore::loft_with_rails_shaped(sections, joins, rails, fit, shape)
+    lofted(
+        |k| k.loft_shaped(sections, joins, rails, fit, shape),
+        || solidcraft_kernel_solidcore::loft_with_rails_shaped(sections, joins, rails, fit, shape),
+    )
 }
 
 /// [`solidcraft_kernel_solidcore::loft_sheet_planar_g1`], marking the Loft operation's family used.
 #[allow(clippy::too_many_arguments)]
 pub fn loft_sheet_planar_g1(sections: &[(Plane, Vec<Seg2>); 2], tangent_at: usize, crown: f64, faced: bool) -> Result<Body> {
-    let _ = which(OpKind::Loft);
-    crate::held_kernel::only_solidcore(&[], OpKind::Loft.name())?;
-    solidcraft_kernel_solidcore::loft_sheet_planar_g1(sections, tangent_at, crown, faced)
+    lofted(
+        |k| k.loft_sheet_planar_g1(sections, tangent_at, crown, faced),
+        || solidcraft_kernel_solidcore::loft_sheet_planar_g1(sections, tangent_at, crown, faced),
+    )
 }
 
 /// [`solidcraft_kernel_solidcore::loft_sheet_shaped`], marking the Loft operation's family used.
@@ -104,9 +127,10 @@ pub fn loft_sheet_shaped(
     faced: bool,
     shape: &LoftShape,
 ) -> Result<Body> {
-    let _ = which(OpKind::Loft);
-    crate::held_kernel::only_solidcore(&[], OpKind::Loft.name())?;
-    solidcraft_kernel_solidcore::loft_sheet_shaped(sections, joins, rails, fit, faced, shape)
+    lofted(
+        |k| k.loft_sheet_shaped(sections, joins, rails, fit, faced, shape),
+        || solidcraft_kernel_solidcore::loft_sheet_shaped(sections, joins, rails, fit, faced, shape),
+    )
 }
 
 /// [`solidcraft_kernel_solidcore::loft_sheet_space_with_rails_joined`], marking the Loft operation's family used.
@@ -119,9 +143,10 @@ pub fn loft_sheet_space_with_rails_joined(
     homogeneous_spacing: bool,
     steady: bool,
 ) -> Result<Body> {
-    let _ = which(OpKind::Loft);
-    crate::held_kernel::only_solidcore(&[], OpKind::Loft.name())?;
-    solidcraft_kernel_solidcore::loft_sheet_space_with_rails_joined(sections, joins, rails, fit, homogeneous_spacing, steady)
+    lofted(
+        |k| k.loft_sheet_space(sections, joins, SpaceLoftGuides::Rails { rails, fit }, true, homogeneous_spacing, steady),
+        || solidcraft_kernel_solidcore::loft_sheet_space_with_rails_joined(sections, joins, rails, fit, homogeneous_spacing, steady),
+    )
 }
 
 /// [`solidcraft_kernel_solidcore::loft_sheet_space_connected`], marking the Loft operation's family used.
@@ -133,9 +158,10 @@ pub fn loft_sheet_space_connected(
     homogeneous_spacing: bool,
     steady: bool,
 ) -> Result<Body> {
-    let _ = which(OpKind::Loft);
-    crate::held_kernel::only_solidcore(&[], OpKind::Loft.name())?;
-    solidcraft_kernel_solidcore::loft_sheet_space_connected(sections, joins, connectors, faced, homogeneous_spacing, steady)
+    lofted(
+        |k| k.loft_sheet_space(sections, joins, SpaceLoftGuides::Connectors(connectors), faced, homogeneous_spacing, steady),
+        || solidcraft_kernel_solidcore::loft_sheet_space_connected(sections, joins, connectors, faced, homogeneous_spacing, steady),
+    )
 }
 
 /// [`solidcraft_kernel_solidcore::loft_sheet_space_with_rails_legacy_sides`], marking the Loft operation's family used.
@@ -148,16 +174,20 @@ pub fn loft_sheet_space_with_rails_legacy_sides(
     homogeneous_spacing: bool,
     steady: bool,
 ) -> Result<Body> {
-    let _ = which(OpKind::Loft);
-    crate::held_kernel::only_solidcore(&[], OpKind::Loft.name())?;
-    solidcraft_kernel_solidcore::loft_sheet_space_with_rails_legacy_sides(sections, joins, rails, fit, homogeneous_spacing, steady)
+    lofted(
+        |k| k.loft_sheet_space(sections, joins, SpaceLoftGuides::Rails { rails, fit }, false, homogeneous_spacing, steady),
+        || solidcraft_kernel_solidcore::loft_sheet_space_with_rails_legacy_sides(sections, joins, rails, fit, homogeneous_spacing, steady),
+    )
 }
 
 /// [`solidcraft_kernel_solidcore::loft_sheet_relimited`], marking the Loft operation's family used.
 pub fn loft_sheet_relimited(body: &Body, sections: &[SpaceLoftSection], keep: [usize; 2]) -> Result<Body> {
+    let ask = |k: &dyn HeldKernel, h: &dyn HeldBody| k.loft_sheet_relimited(h, sections, keep);
+    if let Some(made) = crate::modelling::held_as(body, OpKind::Loft, ask, |made| adopt::made_on(made, body)) {
+        return made;
+    }
     let _ = which(OpKind::Loft);
-    crate::held_kernel::only_solidcore(&[body], OpKind::Loft.name())?;
-    solidcraft_kernel_solidcore::loft_sheet_relimited(body, sections, keep)
+    crate::held_kernel::reran(OpKind::Loft.name(), || solidcraft_kernel_solidcore::loft_sheet_relimited(body, sections, keep))
 }
 
 /// [`solidcraft_kernel_solidcore::loft_sheet_square_ends`], marking the Loft operation's family used.
@@ -172,9 +202,22 @@ pub fn loft_sheet_square_ends(
     control_point_ends: bool,
     steady: bool,
 ) -> Result<Body> {
-    let _ = which(OpKind::Loft);
-    crate::held_kernel::only_solidcore(&[], OpKind::Loft.name())?;
-    solidcraft_kernel_solidcore::loft_sheet_square_ends(sections, joins, faced, continuity, crown, homogeneous_spacing, control_point_ends, steady)
+    let shape = LoftShape { continuity, homogeneous_spacing, control_point_ends, steady_halves: steady, ..LoftShape::default() };
+    lofted(
+        |k| k.loft_sheet_square_ends(sections, joins, faced, crown, &shape),
+        || {
+            solidcraft_kernel_solidcore::loft_sheet_square_ends(
+                sections,
+                joins,
+                faced,
+                continuity,
+                crown,
+                homogeneous_spacing,
+                control_point_ends,
+                steady,
+            )
+        },
+    )
 }
 
 /// [`solidcraft_kernel_solidcore::boundary_join`], marking the Loft operation's family used.
@@ -901,5 +944,135 @@ mod tests {
                 assert!(words.contains("mesh bodies can only be moved"), "{words:?}");
             }
         });
+    }
+
+    /// The segments of a `side` mm square from `at`, in order round it.
+    fn square_at(at: f64, side: f64) -> Loop2 {
+        let p = |x: f64, y: f64| solidcraft_kernel_api::Vec2::new(at + x * side, at + y * side);
+        Loop2::polygon(&[p(0.0, 0.0), p(1.0, 0.0), p(1.0, 1.0), p(0.0, 1.0)])
+    }
+
+    /// A loft of each kind through sections 10 mm wide and 10 mm apart up z, with the volume, or
+    /// the area of a surface, and the faces it has by hand.
+    fn lofts() -> Vec<(&'static str, f64, usize, Body)> {
+        use solidcraft_kernel_api::op_values::SpaceLoftPoint;
+        let v = |x: f64, y: f64, z: f64| solidcraft_kernel_api::record::Vec3::new(x, y, z);
+        let up = |z: f64| Plane { origin: v(0.0, 0.0, z), ..Plane::XY };
+        let line = |x0: f64, x1: f64| vec![Seg2::Line { a: solidcraft_kernel_api::Vec2::new(x0, 0.0), b: solidcraft_kernel_api::Vec2::new(x1, 0.0) }];
+        let plain = LoftShape::default();
+        let square = square_at(0.0, 10.0);
+        let squares = [(up(0.0), square.clone()), (up(10.0), square.clone())];
+        let chains = [(up(0.0), square.segs.clone()), (up(10.0), square.segs.clone())];
+        let holed = Region2 { outer: square.clone(), holes: vec![square_at(3.0, 4.0)] };
+        let lines = [(up(0.0), line(0.0, 10.0)), (up(10.0), line(0.0, 10.0))];
+        let apart = [vec![false], vec![false]];
+        // Two sides of the square: a single line has no plane for an end to be square to.
+        let corner: Vec<Seg2> = square.segs.iter().take(2).cloned().collect();
+        let corners = [(up(0.0), corner.clone()), (up(10.0), corner)];
+        let middle = [PathSeg::Line { a: v(5.0, 5.0, 0.0), b: v(5.0, 5.0, 10.0) }];
+        let rail = [vec![v(0.0, 0.0, 0.0), v(0.0, 0.0, 10.0)]];
+        let space = |z: f64| SpaceLoftSection::Planar { plane: up(z), segs: line(0.0, 10.0) };
+        let in_space = [space(0.0), space(10.0)];
+        // The same two sides in space, and a connector up the edge between them.
+        let bent = [0.0, 10.0].map(|z| SpaceLoftSection::Planar { plane: up(z), segs: square.segs.iter().take(2).cloned().collect() });
+        let connector = [[0.0, 10.0].map(|z| SpaceLoftPoint { at: v(10.0, 0.0, z), piece: 0, fraction: 1.0 }).to_vec()];
+        // Five stations along a line 10 mm long from `x`, the surface leaving straight up or down.
+        let stations = |x: f64, z: f64, leave: f64| -> Vec<Frame> {
+            let still = v(0.0, 0.0, 0.0);
+            (0..5).map(|i| Frame { p: v(x + 2.5 * f64::from(i), 0.0, z), leave: v(0.0, 0.0, leave), bend: still, bend_change: still }).collect()
+        };
+        let strip = |x: f64| vec![stations(x, 0.0, 1.0), stations(x, 10.0, -1.0)];
+        let (g0, g1) = ([Continuity::G0; 2], [Continuity::G1; 2]);
+        let scale = RailFit::Scale;
+        let three = [space(0.0), space(10.0), space(20.0)];
+        let long =
+            loft_sheet_space_with_rails_joined(&three, &[vec![false], vec![false], vec![false]], &[], scale, false, true).expect("a long loft");
+        vec![
+            ("loft_along_centerline", 1000.0, 6, loft_along_centerline(&squares, &middle, false).expect("a loft along a line")),
+            ("loft_sheet_along_centerline", 400.0, 4, loft_sheet_along_centerline(&squares, &middle, false).expect("its walls")),
+            ("loft_with_rails_shaped", 1000.0, 6, loft_with_rails_shaped(&squares, &[false; 8], &rail, scale, &plain).expect("a railed loft")),
+            (
+                "loft_regions_shaped",
+                840.0,
+                10,
+                loft_regions_shaped(&[(up(0.0), holed.clone()), (up(10.0), holed)], &[false; 16], &plain).expect("a holed loft"),
+            ),
+            ("loft_sheet_shaped", 100.0, 1, loft_sheet_shaped(&lines, &apart, &[], scale, true, &plain).expect("a sheet")),
+            (
+                "loft_sheet_square_ends",
+                200.0,
+                2,
+                loft_sheet_square_ends(&corners, &[vec![false; 2], vec![false; 2]], true, g1, [0.0; 2], false, false, true).expect("square ends"),
+            ),
+            ("loft_sheet_planar_g1", 400.0, 4, loft_sheet_planar_g1(&chains, 0, 0.0, true).expect("a tangent end")),
+            (
+                "loft_sheet_space_with_rails_joined",
+                100.0,
+                1,
+                loft_sheet_space_with_rails_joined(&in_space, &apart, &rail, scale, false, true).expect("in space"),
+            ),
+            (
+                "loft_sheet_space_with_rails_legacy_sides",
+                100.0,
+                1,
+                loft_sheet_space_with_rails_legacy_sides(&in_space, &apart, &[], scale, false, true).expect("legacy sides"),
+            ),
+            (
+                "loft_sheet_space_connected",
+                200.0,
+                2,
+                loft_sheet_space_connected(&bent, &[vec![false; 2], vec![false; 2]], &connector, true, false, true).expect("connected"),
+            ),
+            ("loft_blend", 100.0, 1, loft_blend(&strip(0.0), g1, [0.0; 2], 5).expect("a blend")),
+            ("loft_blend_strips", 200.0, 2, loft_blend_strips(&[strip(0.0), strip(10.0)], g0, [0.0; 2], 5).expect("two strips")),
+            ("loft_sheet_relimited", 100.0, 1, loft_sheet_relimited(&long, &three, [0, 1]).expect("cut back")),
+        ]
+    }
+
+    /// On solidcore the lofts give the shapes worked out by hand.
+    #[test]
+    fn lofts_give_solidcores_shapes() {
+        let made = lofts();
+        measures(&made);
+        assert!(made.iter().all(|(.., b)| b.held_body().is_none()), "solidcore's own");
+    }
+
+    /// In work on another kernel that kernel makes every loft and holds it, with solidcore's
+    /// faces and history: nothing falls back, which such work refuses.
+    #[cfg(feature = "backend-loopback")]
+    #[test]
+    fn lofts_run_on_the_kernel_the_work_is_on() {
+        use solidcraft_kernel_solidcore::loopback::{LoopbackKernel, NAME};
+        let want = lofts();
+        let got = crate::held_kernel::WorkKernel::only(std::sync::Arc::new(LoopbackKernel)).run(lofts);
+        measures(&got);
+        for ((what, .., got), (.., want)) in got.iter().zip(&want) {
+            assert!(got.held_body().is_some_and(|b| b.backend().0 == NAME), "{what}: the kernel of the work holds it");
+            assert_eq!((got.face_count(), got.edge_count()), (want.face_count(), want.edge_count()), "{what}");
+            if what.starts_with("loft_blend") {
+                // Made from stations, which name nothing (solidcore's strips keep their sewing's).
+                assert!(got.history().is_none(), "{what}: names no faces");
+                continue;
+            }
+            assert!(want.history().is_some(), "{what}: solidcore names its faces");
+            assert_eq!(got.history(), want.history(), "{what}");
+        }
+    }
+
+    /// A kernel that takes none of the lofts: work on it is refused each, and solidcore makes none.
+    #[test]
+    fn lofts_a_kernel_does_not_take_are_refused_in_its_work() {
+        #[derive(Debug)]
+        struct Takes;
+        impl HeldKernel for Takes {
+            fn backend(&self) -> solidcraft_kernel_api::BackendId {
+                solidcraft_kernel_api::BackendId("takes-none")
+            }
+        }
+        let up = |z: f64| Plane { origin: solidcraft_kernel_api::record::Vec3::new(0.0, 0.0, z), ..Plane::XY };
+        let squares = [(up(0.0), square_at(0.0, 10.0)), (up(10.0), square_at(0.0, 10.0))];
+        let work = crate::held_kernel::WorkKernel::only(std::sync::Arc::new(Takes));
+        let refused = work.run(|| loft_with_rails_shaped(&squares, &[false; 8], &[], RailFit::Scale, &LoftShape::default()));
+        assert!(matches!(refused, Err(crate::KernelError::Refused { .. })), "{refused:?}");
     }
 }

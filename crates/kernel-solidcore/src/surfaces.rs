@@ -4447,6 +4447,14 @@ pub fn loft_sheet_square_ends(
 /// order does not tell which of several lines is theirs: all refused as invalid input, naming the
 /// reason. Stopped work is [`KernelError::Stopped`].
 pub fn loft_sheet_relimited(body: &Body, sections: &[SpaceLoftSection], keep: [usize; 2]) -> Result<Body> {
+    // A loft through sketch sections is made from no operand bodies: its history names profile
+    // segments, which the composed history keeps.
+    Ok(record::after(loft_sheet_cut_back(body, sections, keep)?, body, &[]))
+}
+
+/// [`loft_sheet_relimited`] with its history over `[body]`, not carried back to what `body` was
+/// made from.
+pub(crate) fn loft_sheet_cut_back(body: &Body, sections: &[SpaceLoftSection], keep: [usize; 2]) -> Result<Body> {
     let curves = sections.iter().map(section_curves).collect::<Result<Vec<_>>>()?;
     // A section's curves by `steps` steps along each.
     let sample = |section: usize, steps: usize| {
@@ -4463,10 +4471,7 @@ pub fn loft_sheet_relimited(body: &Body, sections: &[SpaceLoftSection], keep: [u
     // loft runs out and back through one place) would be sewn to itself there, which is refused.
     let sew = walls.len() > 1;
     let pieces = walls.into_iter().enumerate().map(|(i, wall)| (wall, vec![record::from_face(0, i, Change::Modified)])).collect();
-    let step = sheet_of(pieces, sew, &[body])?;
-    // A loft through sketch sections is made from no operand bodies: its history names profile
-    // segments, which the composed history keeps.
-    Ok(record::after(step, body, &[]))
+    sheet_of(pieces, sew, &[body])
 }
 
 /// solidcore's error at [`loft_sheet_relimited`]: a loft that cannot stop at the sections is
