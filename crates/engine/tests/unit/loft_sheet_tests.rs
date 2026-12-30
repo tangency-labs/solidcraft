@@ -193,6 +193,39 @@ fn a_surface_loft_kept_between_a_whole_line_and_one_drawn_in_pieces_builds() {
     }
 }
 
+/// Sections that share a side on the line their planes meet in (#25582), through the command.
+/// The issue's half discs of radius 10 at 90° hold a quarter of the ball between them if swept
+/// round; lofted they hold 2/3 · 10³: a triangle of ½ h² at every place along the side. Two equal
+/// 10 by 10 squares with G1 at both ends leave their planes square, each point as fast as its
+/// straight row: the far side is the cubic with Bézier points (1, 0), (1, k), (k, 1), (0, 1),
+/// k = √2/3, whose sector is (10 + 12k − 3k²)/20, so 1000 times that. Both failed with "status
+/// 1001".
+#[test]
+fn a_loft_between_sections_that_share_a_side_closes_along_it() {
+    let mut s = crate::session();
+    for (name, y_dir) in [("Flat", [0, 1, 0]), ("Up", [0, 0, 1])] {
+        let plane = json!({"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": y_dir});
+        run(&mut s, "sketch.create", json!({"plane": plane, "name": name}));
+        run(&mut s, "sketch.line", json!({"points": [[-10, 0], [10, 0]], "infer": false}));
+        run(&mut s, "sketch.arc.three_point", json!({"start": [10, 0], "through": [0, 10], "end": [-10, 0]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create", json!({"plane": plane, "name": format!("{name}Square")}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0], [10, 10], [0, 10]], "infer": false, "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    let k = 2f64.sqrt() / 3.0;
+    for (body, sections, continuity, volume) in [
+        ("Wedge", ["Flat", "Up"], ["g0", "g0"], 2000.0 / 3.0),
+        ("Bend", ["FlatSquare", "UpSquare"], ["g1", "g1"], 50.0 * (10.0 + 12.0 * k - 3.0 * k * k)),
+    ] {
+        let sections: Vec<Value> = sections.iter().map(|n| json!({"sketch": n})).collect();
+        run(&mut s, "solid.loft", json!({"sections": sections, "continuity": continuity, "operation": "new", "body_name": body}));
+        let made = run(&mut s, "inspect.measure", json!({"bodies": [body]}))["bodies"][0].clone();
+        assert_eq!(made["closed"], json!(true), "{made}");
+        assert!((made["volume_mm3"].as_f64().unwrap() - volume).abs() < 1e-6 * volume, "{made} vs {volume}");
+    }
+}
+
 /// Three five-sided sections, corners typed to two decimals, whose short side (5.8, 0.05 and 0.39
 /// long) turns round on the way: near the turn the sides next to it cross by less than 0.001 mm.
 /// Nobody sees that, and SolidCraft 0.72.0 built a sound body, so it builds, and can be filleted.
