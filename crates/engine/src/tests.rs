@@ -1054,6 +1054,10 @@ mod weld_tests {
         s.execute("explode.show", &json!({"view":"Apart"})).unwrap();
         assert!(!s.exploded.is_empty() && s.weld_beads().is_empty());
         assert!(s.weld_problem(id).is_none() && s.weld_beads_in_error().is_empty());
+        // (saved like this the file keeps the bead where the design has it, for the next opening to compare)
+        let kept = s.beads_to_save();
+        let room = kept[0].bodies[0].exact_bounds().unwrap();
+        assert!((kept.len(), kept[0].weld, kept[0].as_saved) == (1, id, false) && room.max.z < 10.0, "{room:?}");
         let r = s.execute("weld.status", &json!({})).unwrap();
         assert_eq!(r["welds"][0]["status"], "built", "{r}");
         s.execute("explode.show", &json!({})).unwrap();
@@ -1095,6 +1099,29 @@ mod weld_tests {
         let picks = &s.doc.welds[0].settings.picks["line"];
         assert_eq!((s.doc.welds.len(), picks.len()), (1, 3));
         assert!(whole.is_some() && picks[1..].iter().all(|pick| pick.name == whole), "{picks:?}");
+    }
+    /// A weld taken in by another leaves the configuration table and the weld sequence with it: a row can still be activated.
+    #[test]
+    fn a_weld_taken_in_leaves_the_configurations_and_the_sequence() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length":60,"width":60,"height":8,"corner":[-30,-30,-8],"operation":"new","body_name":"Plate"})).unwrap();
+        s.execute("solid.box", &json!({"length":20,"width":20,"height":30,"corner":[-10,-10,0],"operation":"new","body_name":"Post"})).unwrap();
+        let post = s.world_state().unwrap().body("Post").unwrap().body.clone();
+        let foot = |at: [f64; 3]| json!({"body":"Post","index":post.nearest_edge(at.into(), 1e-6).unwrap().unwrap().0,"edge":at});
+        let weld = |line: Value| json!({"weld_type":"fillet","size":{"a":3},"picks":{"line":line}});
+        let feet = [[0.0, -10.0, 0.0], [10.0, 0.0, 0.0]].map(foot);
+        let ids = feet.clone().map(|at| s.execute("weld.create", &weld(json!([at]))).unwrap()["id"].as_u64().unwrap());
+        s.execute("config.configure", &json!({"welds": ids})).unwrap();
+        s.doc_mut().weld_sequence = vec![ids[1], ids[0]];
+        let mut asked = weld(json!(feet));
+        (asked["replace"], asked["fuse"]) = (json!(ids[0]), json!([ids[1]]));
+        s.execute("weld.create", &asked).unwrap();
+        assert_eq!(s.doc.configs.columns, [solidcraft_doc::config::Column::SuppressWeld(ids[0])]);
+        assert_eq!(s.doc.weld_sequence, [ids[0]]);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!((s.doc.welds.len(), s.doc.configs.columns.len(), s.doc.weld_sequence.len()), (2, 2, 2));
+        s.execute("edit.redo", &json!({})).unwrap();
+        s.execute("config.activate", &json!({"row": "Default"})).unwrap();
     }
     /// W566: of a plate's top that a later Split Face put in two, the right piece is taken out of the weld: it stays
     /// out, the picks sent without their names, as the Weld panel does, or with them, as saved. The surfacing layer

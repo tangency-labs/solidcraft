@@ -1,6 +1,7 @@
 {
   "ar": {
     "ui.weld.news_as_saved": "ظهر {weld} بشكل مختلف عندما أعاد هذا الإصدار من SolidCraft بناء التصميم ({why}). تم الاحتفاظ بالدرزة كما حُفظت.",
+    "ui.weld.news_built_again": "أُعيد بناء درزة {weld} بهذا الإصدار من SolidCraft لأن شيئًا عندها تغيّر، وهي تختلف عن المحفوظة ({why}).",
     "ui.weld.news_failed": "لا توجد درزة لـ {weld}: {why}. حرره أو احذفه في مجلد اللحامات.",
     "ui.weld.news_placed": "لا يزال {weld} قيد الحساب. سينتهي في الخلفية.",
     "ui.weld.news_ready": "أصبح {weld} جاهزًا.",
@@ -105,6 +106,7 @@
   },
   "de": {
     "ui.weld.news_as_saved": "{weld} ist anders ausgefallen, als diese Version von SolidCraft das Design neu berechnet hat ({why}). Die gespeicherte Raupe bleibt erhalten.",
+    "ui.weld.news_built_again": "Die Raupe von {weld} wurde mit dieser Version von SolidCraft neu berechnet, da sich dort etwas geändert hat, und weicht von der gespeicherten ab ({why}).",
     "ui.weld.news_failed": "{weld} hat keine Raupe: {why}. Im Ordner Schweißnähte bearbeiten oder löschen.",
     "ui.weld.news_placed": "{weld} wird noch berechnet. Das läuft im Hintergrund zu Ende.",
     "ui.weld.news_ready": "{weld} ist fertig.",
@@ -209,6 +211,7 @@
   },
   "en": {
     "ui.weld.news_as_saved": "{weld} came out differently when this version of SolidCraft rebuilt the design ({why}). The bead as it was saved is kept.",
+    "ui.weld.news_built_again": "The bead of {weld} was built again by this version of SolidCraft, as something at it changed, and differs from the saved one ({why}).",
     "ui.weld.news_failed": "{weld} has no bead: {why}. Edit it or delete it in the Welds folder.",
     "ui.weld.news_placed": "{weld} is still being calculated. It finishes in the background.",
     "ui.weld.news_ready": "{weld} is ready.",
@@ -313,6 +316,7 @@
   },
   "he": {
     "ui.weld.news_as_saved": "{weld} יצא שונה כשגרסה זו של SolidCraft בנתה מחדש את התכנון ({why}). התפר נשאר כפי שנשמר.",
+    "ui.weld.news_built_again": "התפר של {weld} נבנה מחדש בגרסה זו של SolidCraft כי משהו לידו השתנה, והוא שונה מזה שנשמר ({why}).",
     "ui.weld.news_failed": "אין תפר ל-{weld}: {why}. ערכו או מחקו אותו בתיקיית הריתוכים.",
     "ui.weld.news_placed": "עדיין מחושב {weld}. החישוב יסתיים ברקע.",
     "ui.weld.news_ready": "הריתוך {weld} מוכן.",
@@ -417,6 +421,7 @@
   },
   "ja": {
     "ui.weld.news_as_saved": "このバージョンの SolidCraft でデザインを再構築すると、{weld} の形状が変わりました（{why}）。保存時のビードを保持しています。",
+    "ui.weld.news_built_again": "{weld} の周辺が変更されたため、このバージョンの SolidCraft でビードを再構築しました。保存時のビードとは異なります（{why}）。",
     "ui.weld.news_failed": "{weld} にビードがありません: {why}。溶接フォルダーで編集または削除してください。",
     "ui.weld.news_placed": "{weld} はまだ計算中です。バックグラウンドで完了します。",
     "ui.weld.news_ready": "{weld} の準備ができました。",
@@ -521,6 +526,7 @@
   },
   "ko": {
     "ui.weld.news_as_saved": "이 버전의 SolidCraft가 디자인을 다시 만들 때 {weld}이(가) 다르게 나왔습니다({why}). 저장된 비드를 유지합니다.",
+    "ui.weld.news_built_again": "{weld} 주변이 변경되어 이 버전의 SolidCraft가 비드를 다시 만들었으며, 저장된 비드와 다릅니다({why}).",
     "ui.weld.news_failed": "{weld}에 비드가 없습니다: {why}. 용접 폴더에서 편집하거나 삭제하십시오.",
     "ui.weld.news_placed": "{weld}을(를) 아직 계산하는 중입니다. 백그라운드에서 완료됩니다.",
     "ui.weld.news_ready": "{weld}이(가) 준비되었습니다.",
@@ -625,6 +631,7 @@
   },
   "vi": {
     "ui.weld.news_as_saved": "{weld} cho kết quả khác khi phiên bản SolidCraft này dựng lại thiết kế ({why}). Đường hàn đã lưu được giữ lại.",
+    "ui.weld.news_built_again": "Đường hàn của {weld} được phiên bản SolidCraft này dựng lại vì có thay đổi tại đó, và khác với đường hàn đã lưu ({why}).",
     "ui.weld.news_failed": "{weld} không có đường hàn: {why}. Hãy sửa hoặc xóa nó trong thư mục mối hàn.",
     "ui.weld.news_placed": "{weld} vẫn đang được tính. Nó sẽ hoàn tất trong nền.",
     "ui.weld.news_ready": "{weld} đã sẵn sàng.",
@@ -729,6 +736,7 @@
   },
   "zh": {
     "ui.weld.news_as_saved": "此版本的 SolidCraft 重建设计时，{weld} 的结果不同（{why}）。已保留保存时的焊道。",
+    "ui.weld.news_built_again": "{weld} 处有更改，此版本的 SolidCraft 已重建其焊道，与保存的焊道不同（{why}）。",
     "ui.weld.news_failed": "{weld} 没有焊道：{why}。请在焊缝文件夹中编辑或删除它。",
     "ui.weld.news_placed": "{weld} 仍在计算中。将在后台完成。",
     "ui.weld.news_ready": "{weld} 已就绪。",

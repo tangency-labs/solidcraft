@@ -296,8 +296,8 @@ impl Document {
         self.gears.retain(|c, _| !removed_components.contains(c));
         self.links.retain(|c, _| !removed_components.contains(c));
         // A weld-on part's weld is round its feet alone: it goes with the part.
-        let welds: BTreeSet<u64> = removed_components.iter().filter_map(|c| self.weld_parts.remove(c)?.weld).collect();
-        self.welds.retain(|w| !welds.contains(&w.id));
+        let welds: Vec<u64> = removed_components.iter().filter_map(|c| self.weld_parts.remove(c)?.weld).collect();
+        self.remove_welds(&welds);
         self.remove_configuration_components(&components);
         let mut removed =
             RemovedTree { components, features, deleted, occurrences: occurrences.into_iter().collect(), joints: joints.into_iter().collect() };

@@ -177,7 +177,10 @@ pub(super) fn split(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<(WeldSe
         one.picks.remove("start");
         one
     };
-    Some((rest, rounds.iter().map(along).collect()))
+    let along: Vec<WeldSettings> = rounds.iter().map(along).collect();
+    // (each has fewer picks than `s`: one with all of them would be split the same way again, without end)
+    let fewer = |one: &WeldSettings| one.picks.get("line").is_some_and(|picks| picks.len() < group.len());
+    (fewer(&rest) && along.iter().all(fewer)).then_some((rest, along))
 }
 
 /// Tells in `built`, the fillet `s`, of the joints along round parts ([`lies`]) that were picked with others and have no bead, with

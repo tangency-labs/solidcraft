@@ -213,10 +213,10 @@ fn take_away(s: &mut Session, before: &Document, parts: &BTreeSet<&str>) {
         let mut picked = w.settings.picks.values().flatten().filter_map(|p| p.body.as_deref()).peekable();
         picked.peek().is_some() && picked.all(|b| parts.contains(b))
     };
-    let lost: BTreeSet<u64> = before.welds.iter().filter(on_them).map(|w| w.id).collect();
+    let lost: Vec<u64> = before.welds.iter().filter(on_them).map(|w| w.id).collect();
     if s.doc.welds.iter().any(|w| lost.contains(&w.id)) {
         let was = s.doc.clone();
-        s.doc_mut().welds.retain(|w| !lost.contains(&w.id));
+        super::weld::remove(s, &lost);
         s.refresh_render(&was);
     }
 }
@@ -244,11 +244,11 @@ fn follow_renamed(s: &mut Session, was: &Feature, f: &Feature) {
         let copy = pick.name.as_deref().and_then(number);
         copy.is_some() && !made.bodies.iter().any(|b| face_names(b).iter().any(|n| number(n) == copy))
     };
-    let (mut lost, mut renamed) = (BTreeSet::new(), Vec::new());
+    let (mut lost, mut renamed) = (Vec::new(), Vec::new());
     for weld in &s.doc.welds {
         let picks: Vec<&WeldPick> = weld.settings.picks.values().flatten().collect();
         if !picks.is_empty() && picks.iter().copied().all(|pick| on_copy(pick) && not_made(pick)) {
-            lost.insert(weld.id);
+            lost.push(weld.id);
             continue;
         }
         let other = |pick: &WeldPick| -> Option<(String, String)> {
@@ -267,8 +267,10 @@ fn follow_renamed(s: &mut Session, was: &Feature, f: &Feature) {
         return;
     }
     let before = s.doc.clone();
+    if !lost.is_empty() {
+        super::weld::remove(s, &lost);
+    }
     let doc = s.doc_mut();
-    doc.welds.retain(|w| !lost.contains(&w.id));
     for (id, names) in renamed {
         let Some(weld) = doc.welds.iter_mut().find(|w| w.id == id) else { continue };
         for pick in weld.settings.picks.values_mut().flatten() {

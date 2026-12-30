@@ -12,6 +12,7 @@ use solidcraft_doc::{
     Document, MAX_FEATURES, Mat, ModelBody, ModelState, TimelineGroup, apply_point, apply_vector, mat_inverse, mat_mul, non_contiguous_timeline_group,
 };
 
+use solidcraft_doc::weld::WeldPick;
 use solidcraft_doc::weld_follow::sketch_point_went;
 
 use super::place_sketch::{self, Drawn};
@@ -212,16 +213,28 @@ pub(super) fn in_each_other(s: &Session, comp: u64) -> Result<Option<String>> {
 
 /// The feet of `comp` that weld `weld` holds, each on the face the weld has for it.
 pub(super) fn welded_seats(s: &Session, comp: u64, weld: u64) -> Vec<Seat> {
+    held_feet(s, comp, weld).into_iter().map(|foot| foot.seat).collect()
+}
+
+/// A foot a weld holds: its seat, and the weld's picks of the foot's edge and of the face beside it.
+struct Held {
+    seat: Seat,
+    ring: WeldPick,
+    area: WeldPick,
+}
+
+fn held_feet(s: &Session, comp: u64, weld: u64) -> Vec<Held> {
     let Some((now, _)) = s.weld_to_edit(weld) else { return Vec::new() };
     let picks = |group: &str| now.picks.get(group).cloned().unwrap_or_default();
     let feet: BTreeMap<String, Vec3> = frames(s, comp).into_iter().collect();
-    let faces: Vec<(String, usize, Vec3)> =
-        picks("area").into_iter().filter_map(|area| Some((area.body?, area.index?, Vec3::from(area.face?)))).collect();
-    let ring = picks("ring").into_iter().filter_map(|ring| feet.get(&ring.body?).copied());
+    let seat = |at: Vec3, area: &WeldPick| Some(Seat { at, body: area.body.clone()?, face: area.index?, beside: Vec3::from(area.face?) });
+    let faces = picks("area");
+    let ring = picks("ring").into_iter().filter_map(|ring| Some((*feet.get(ring.body.as_ref()?)?, ring)));
     // (by nearness: a foot whose edge is gone leaves its face behind)
-    ring.filter_map(|at| {
-        let (body, face, beside) = faces.iter().min_by(|a, b| a.2.dist(at).total_cmp(&b.2.dist(at)))?;
-        Some(Seat { at, body: body.clone(), face: *face, beside: *beside })
+    ring.filter_map(|(at, ring)| {
+        let seats = faces.iter().filter_map(|area| Some((seat(at, area)?, area)));
+        let (seat, area) = seats.min_by(|(a, _), (b, _)| a.beside.dist(at).total_cmp(&b.beside.dist(at)))?;
+        Some(Held { seat, ring, area: area.clone() })
     })
     .collect()
 }
@@ -401,7 +414,7 @@ pub(crate) struct Welded {
     weld: Option<u64>,
     /// How often the part was placed.
     placed: usize,
-    seats: Vec<Seat>,
+    feet: Vec<Held>,
     /// The points it stands at that were made for weld-on parts.
     points: Vec<Drawn>,
 }
@@ -414,8 +427,8 @@ fn placed(s: &Session, comp: u64) -> usize {
 pub(crate) fn welded(s: &Session) -> Vec<Welded> {
     let state = s.model.state();
     let part = |(&comp, record): (&u64, &solidcraft_doc::weld_on::WeldPart)| {
-        let seats = record.weld.map(|weld| welded_seats(s, comp, weld)).unwrap_or_default();
-        Welded { comp, weld: record.weld, placed: placed(s, comp), seats, points: place_sketch::drawn_at(&state, &record.at) }
+        let feet = record.weld.map(|weld| held_feet(s, comp, weld)).unwrap_or_default();
+        Welded { comp, weld: record.weld, placed: placed(s, comp), feet, points: place_sketch::drawn_at(&state, &record.at) }
     };
     s.doc.weld_parts.iter().map(part).collect()
 }
@@ -472,7 +485,7 @@ pub(crate) fn trim(s: &mut Session, before: &Document) -> Result<()> {
         let ring = s.weld_to_edit(*weld).and_then(|(mut now, _)| now.picks.remove("ring")).unwrap_or_default();
         ring.iter().filter_map(|p| p.body.as_ref()).any(|body| !there.contains(body))
     });
-    let part = |(comp, weld)| Welded { comp, weld: Some(weld), placed: 0, seats: welded_seats(s, comp, weld), points: Vec::new() };
+    let part = |(comp, weld)| Welded { comp, weld: Some(weld), placed: 0, feet: held_feet(s, comp, weld), points: Vec::new() };
     let lost: Vec<Welded> = lost.map(part).collect();
     if lost.is_empty() { Ok(()) } else { lay_again(s, lost) }
 }
@@ -649,13 +662,25 @@ fn drawn_elsewhere(s: &Session, was: &ModelState, world: &ModelState) -> bool {
 }
 
 /// What to say after a command that changed the design from `before`, its model then `was`: of the placements of weld-on parts
-/// made since that no weld holds, copied by hand, and of studs that were moved over those of another weld, by their placement or
+/// made since that no weld holds, copied by hand, of welds kept though a part they stand on is not there now
+/// ([`lay_again`]), and of studs that were moved over those of another weld, by their placement or
 /// by their own features, which no weld command looked at.
 pub(crate) fn told_since(s: &Session, before: &Document, was: Option<&ModelState>) -> Vec<String> {
     let count = |doc: &Document, comp: u64| doc.occurrences.iter().filter(|o| o.component == comp).count();
     let there = |id: u64| s.doc.welds.iter().any(|w| w.id == id);
     let mut told = Vec::new();
     for (comp, record) in &s.doc.weld_parts {
+        if before.weld_parts.contains_key(comp)
+            && count(&s.doc, *comp) < count(before, *comp)
+            && let Some(weld) = s.doc.welds.iter().find(|w| Some(w.id) == record.weld && !w.suppressed)
+            && let Ok(world) = s.world_state()
+        {
+            let on: BTreeSet<&str> = weld.settings.picks.get("area").into_iter().flatten().filter_map(|p| p.body.as_deref()).collect();
+            let gone: Vec<&str> = on.into_iter().filter(|name| world.body(name).is_none()).collect();
+            if !gone.is_empty() {
+                told.push(format!("{} is kept without beads there, as {} is not in the design now.", weld.name(), gone.join(", ")));
+            }
+        }
         let more = before.weld_parts.contains_key(comp) && count(&s.doc, *comp) > count(before, *comp);
         if !(more && record.weld.is_some_and(there)) {
             continue;
@@ -680,14 +705,30 @@ pub(crate) fn told_since(s: &Session, before: &Document, was: Option<&ModelState
     told
 }
 
-/// Lays the weld of each of `parts` round the feet it has left, or takes it away with the last one.
+/// Lays the weld of each of `parts` round the feet it has left, or takes it away with the last one. Where it cannot be laid
+/// now (its plate is suppressed) it is kept on the feet that are left, and has its beads again once it can ([`told_since`]).
 fn lay_again(s: &mut Session, parts: Vec<Welded>) -> Result<()> {
     for part in parts {
+        let Some(weld) = part.weld else { continue };
         let world = s.world_state()?;
-        let seats: Vec<Seat> = part.seats.into_iter().filter_map(|seat| on_host(&world, seat)).collect();
-        let laid = built(s, part.comp).and_then(|(k, m)| super::weld::lay(s, part.comp, &seats, k, &m, part.weld));
-        if laid.is_err() {
-            crate::cmd::weld::remove(s, &part.weld.into_iter().collect::<Vec<_>>());
+        let stand = frames(s, part.comp);
+        let here = |foot: &Held| stand.iter().find(|(_, at)| at.dist(foot.seat.at) < TOUCH).map(|(name, _)| name.clone());
+        let feet: Vec<(String, Held)> = part.feet.into_iter().filter_map(|foot| Some((here(&foot)?, foot))).collect();
+        if feet.is_empty() {
+            crate::cmd::weld::remove(s, &[weld]);
+            continue;
+        }
+        let seats: Vec<Seat> = feet.iter().filter_map(|(_, foot)| on_host(&world, foot.seat.clone())).collect();
+        let laid =
+            seats.len() == feet.len() && built(s, part.comp).and_then(|(k, m)| super::weld::lay(s, part.comp, &seats, k, &m, Some(weld))).is_ok();
+        if laid {
+            continue;
+        }
+        // (the placements that are left may have other names now)
+        let (ring, area) = feet.into_iter().map(|(name, foot)| (WeldPick { body: Some(name), ..foot.ring }, foot.area)).unzip();
+        if let Some(saved) = s.doc_mut().welds.iter_mut().find(|w| w.id == weld) {
+            saved.settings.picks.insert("ring".into(), ring);
+            saved.settings.picks.insert("area".into(), area);
         }
     }
     s.refresh();
@@ -760,13 +801,34 @@ mod tests {
         assert_eq!(feet(&s), [0.0, 30.0]);
     }
 
-    /// The component deleted takes its weld, and the weld's id out of the hidden symbols.
+    /// The first of three placements deleted while the plate is suppressed: nothing can be welded then, but the weld stays
+    /// on the two that are left, which is said, and holds them once the plate is back. With the last two deleted it goes.
+    #[test]
+    fn weld_on_a_suppressed_plate_keeps_its_weld_when_a_stud_goes() {
+        let (mut s, made) = three();
+        let weld = s.doc.welds[0].id;
+        run(&mut s, "timeline.suppress", json!({"feature": "Plate", "suppressed": true}));
+        let told = run(&mut s, "selection.delete", json!({"occurrences": [made["occurrences"][0].to_string()]}));
+        assert!(told.to_string().contains("is kept without beads there, as Plate"), "{told}");
+        assert_eq!((s.doc.welds.len(), s.doc.welds[0].id), (1, weld));
+        run(&mut s, "timeline.suppress", json!({"feature": "Plate", "suppressed": false}));
+        assert_eq!(feet(&s), [0.0, 30.0]);
+        assert!(s.weld_problem(weld).is_none(), "{:?}", s.weld_problem(weld));
+        run(&mut s, "timeline.suppress", json!({"feature": "Plate", "suppressed": true}));
+        let left = json!({"occurrences": [made["occurrences"][1].to_string(), made["occurrences"][2].to_string()]});
+        run(&mut s, "selection.delete", left);
+        assert!(s.doc.welds.is_empty() && s.doc.weld_parts.is_empty());
+    }
+
+    /// The component deleted takes its weld, the weld's id out of the hidden symbols and its configuration column.
     #[test]
     fn weld_on_a_deleted_part_takes_its_weld_w911() {
         let (mut s, made) = three();
         s.visibility.hidden_weld_symbols.push(s.doc.welds[0].id);
+        run(&mut s, "config.configure", json!({"welds": [s.doc.welds[0].id]}));
         run(&mut s, "component.delete", json!({"component": made["component"]}));
         assert!(s.doc.welds.is_empty() && s.doc.weld_parts.is_empty() && s.visibility.hidden_weld_symbols.is_empty());
+        assert!(s.doc.configs.columns.is_empty(), "{:?}", s.doc.configs.columns);
     }
 
     /// The weld deleted: the part stands, its record without a weld. An edit with nothing in it welds all three again.

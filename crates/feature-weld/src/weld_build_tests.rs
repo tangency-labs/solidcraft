@@ -7717,6 +7717,29 @@ fn a_from_to_is_laid_on_a_rod_and_the_curved_joint_picked_with_it_w919b() {
     assert!(!got.notices.iter().any(|n| matches!(n, WeldNotice::PicksSkipped { .. })), "{what}");
 }
 
+/// A round rod standing on a plate along a wall that stands there too, the three picked with From 0 To 20: every pick names one
+/// of the joints on the plate, so the weld of those is the whole weld again. It was split so without end, and the stack ran
+/// over. Whatever is not laid is told.
+#[test]
+fn a_from_to_on_a_rod_standing_along_a_wall_on_one_plate_comes_to_an_end() {
+    let rod = solidcraft_kernel::cylinder([0.0, 0.0, 0.0].into(), UP.into(), 10.0, 60.0).unwrap();
+    let wall = block([10.0, -40.0, 0.0], [18.0, 40.0, 60.0]);
+    let plate = block([-40.0, -60.0, -8.0], [40.0, 60.0, 0.0]);
+    let line = vec![
+        pick_by_ray("rod", &rod, [-50.0, 0.0, 30.0], [1.0, 0.0, 0.0]),
+        face_pick_at(&wall, "wall", [10.0, 25.0, 30.0]),
+        face_pick_at(&plate, "plate", [-20.0, -25.0, 0.0]),
+    ];
+    let s = saved("fillet", &[("z", 5.0)], vec![("line", line)], |s| (s.face, s.extent) = ("flat".into(), Some([0.0, 20.0])));
+    let got = build_weld(&s, &[("rod", &rod), ("wall", &wall), ("plate", &plate)]).unwrap_or_else(|e| panic!("{e}"));
+    let what = format!("{} bodies, {:?}", got.bodies.len(), got.notices);
+    let told = |n: &WeldNotice| {
+        matches!(n, WeldNotice::PicksSkipped { .. } | WeldNotice::JointsTooNarrow { .. })
+            || matches!(n, WeldNotice::Curved(why) if why.contains("round part"))
+    };
+    assert!(!got.bodies.is_empty() && (got.bodies.len() >= 3 || got.notices.iter().any(told)), "{what}");
+}
+
 /// W919b: rods of diameter 20 along y 0 and -60 on a plate that ends right at the first's side, y 10, z5 on both sides: the first
 /// has its bead on the other side only, to y -15, and the user is told which side is left out, not that the joint is.
 #[test]

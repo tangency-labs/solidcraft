@@ -233,10 +233,7 @@ fn create_one(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     if !fuse.is_empty() {
-        s.doc_mut().welds.retain(|w| !fuse.contains(&w.id));
-        s.visibility.hidden_weld_symbols.retain(|h| !fuse.contains(h));
-        let beads: Vec<String> = fuse.iter().map(|id| Session::weld_bead_key(*id)).collect();
-        s.visibility.hidden_folders.retain(|k| !beads.contains(k));
+        remove(s, &fuse);
     }
     Ok(made)
 }
@@ -1907,15 +1904,7 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
 }
 /// Takes the welds `ids` out of the design. A weld-on part keeps standing without its weld.
 pub(super) fn remove(s: &mut Session, ids: &[u64]) {
-    let doc = s.doc_mut();
-    doc.welds.retain(|w| !ids.contains(&w.id));
-    // A deleted weld's configuration column goes with it (#24180 W36).
-    doc.remove_configuration_welds(ids);
-    // Deleted welds leave the sequence; the welds after them move up.
-    doc.weld_sequence.retain(|id| !ids.contains(id));
-    for part in doc.weld_parts.values_mut().filter(|part| part.weld.is_some_and(|w| ids.contains(&w))) {
-        part.weld = None;
-    }
+    s.doc_mut().remove_welds(ids);
     forget_hidden(s, ids);
 }
 /// The deleted welds' ids leave the hidden lists, as a deleted joint's does.

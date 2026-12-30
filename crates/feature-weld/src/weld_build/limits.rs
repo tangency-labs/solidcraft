@@ -23,6 +23,8 @@ const NEVER: WeldBuildRefusal =
     WeldBuildRefusal::Picks("the From or To limit runs beside the weld's path and never meets it: pick one across the path");
 const NOTHING_LEFT: WeldBuildRefusal =
     WeldBuildRefusal::Picks("nothing is left to weld between the From and To limits: pick others, or make their offsets smaller");
+const TOO_FAR: WeldBuildRefusal =
+    WeldBuildRefusal::Picks("the From or To limit lies more than 100000 mm along the weld's path: pick one nearer its start");
 const NOT_READ: WeldBuildRefusal = WeldBuildRefusal::Picks("the plane of the From or To limit is not there: pick another");
 const BEHIND_AS_LONG: &str =
     "The From and To picks could not be measured on the other side: its weld starts as far along and is as long as this side's.";
@@ -319,7 +321,7 @@ fn between_beside(
         }
         let start = (from + left).rem_euclid(length);
         // (at the path's start, whichever side of it rounding put it)
-        return Ok(([if length - start <= TOUCH { 0.0 } else { start }, run.min(length)], None));
+        return Ok((saveable([if length - start <= TOUCH { 0.0 } else { start }, run.min(length)])?, None));
     }
     let [low, high] = match (from, to) {
         (Some((a, gap)), Some((b, other))) if a <= b => [a + gap, b - other],
@@ -332,7 +334,7 @@ fn between_beside(
     if to - from <= TOUCH {
         return Err(NOTHING_LEFT);
     }
-    Ok(([from, to - from], (low < -TOUCH || high > length + TOUCH).then_some(length)))
+    Ok((saveable([from, to - from])?, (low < -TOUCH || high > length + TOUCH).then_some(length)))
 }
 
 /// [`between`] along the other side's path `far`: round the same part of a ring as on the arrow side's `path`, though its edges
@@ -344,7 +346,13 @@ fn behind_between(limits: &WeldLimits, typed: Option<[f64; 2]>, parts: &[(&str, 
     }
     let turned: Vec<Along> = far.iter().rev().map(|&(s, p)| (length - s, p)).collect();
     let (extent, _) = between_beside(limits, typed, parts, &turned, Some(path))?;
-    Ok(turned_back(extent, length))
+    saveable(turned_back(extent, length))
+}
+
+/// `extent` as measured, where a design can keep it: past the longest From/To a weld may have ([`WeldSettings::validate`]) its
+/// file would not open again.
+fn saveable(extent: [f64; 2]) -> Result<[f64; 2]> {
+    if extent.iter().all(|mm| *mm <= MAX_DIMENSION_MM) { Ok(extent) } else { Err(TOO_FAR) }
 }
 
 /// Whether `path` ends where it starts.
@@ -439,6 +447,15 @@ mod tests {
     /// offset at its own; one alone runs to the end, or as long as typed, or from the start typed. A plane
     /// at 130 is past the end: the weld ends at 100, told; from there nothing is left. One the path runs
     /// beside is never met.
+    /// A From/To a design cannot keep is refused where it is measured: saved, its file would not open again.
+    #[test]
+    fn a_limit_past_the_longest_from_to_is_refused() {
+        let straight = |long: f64| vec![(0.0, [0.0; 3]), (long, [long, 0.0, 0.0])];
+        let whole = |long: f64| between(&WeldLimits { from: None, to: None, to_end: true, last: None }, None, &[], &straight(long));
+        assert_eq!(whole(90_000.0).unwrap().0, [0.0, 90_000.0]);
+        assert!(whole(110_000.0).unwrap_err().to_string().contains("100000 mm"));
+    }
+
     #[test]
     fn a_weld_lies_between_its_limits_on_an_open_path() {
         let path = [(0.0, [0.0; 3]), (100.0, [100.0, 0.0, 0.0])];

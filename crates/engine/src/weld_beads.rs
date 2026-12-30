@@ -502,6 +502,8 @@ pub enum WeldNews {
     NotCopied(String, String, usize),
     /// Its bead is shown as it was saved: how the one this version builds differs.
     AsSaved(String, String),
+    /// A bead another version saved is this one's now, as something at the weld changed: how it differs from the saved one.
+    BuiltAgain(String, String),
 }
 
 /// A weld's boxes ([`region`]) and the parts its beads touch ([`touched`]).
@@ -631,15 +633,29 @@ fn beads_differ(saved: &[ModelBody], built: &Result<Vec<ModelBody>, String>) -> 
 }
 
 /// The beads of `weld` as its file keeps them, where this build makes others (`built`) on the same parts (`now`): they
-/// stay, as a body that came out differently does ([`crate::cmd::open_saved_model`]). Compared without the lock.
-fn kept_as_saved(shared: &Mutex<WeldBeads>, weld: &Stale, built: &Result<Vec<ModelBody>, String>, now: &ModelState) -> Option<Built> {
+/// stay, as a body that came out differently does ([`crate::cmd::open_saved_model`]). Where its parts are others now, or one
+/// came near it, this build's take their place, which is told. Compared without the lock.
+fn kept_as_saved(shared: &Mutex<WeldBeads>, weld: &Stale, built: &Result<Vec<ModelBody>, String>, now: &ModelState) -> Option<Saved> {
     let held = shared.lock().ok()?.built.get(&weld.id).filter(|b| b.as_saved.is_some() && b.settings == weld.settings).cloned()?;
     let saved = held.as_saved.clone()?;
-    if weld.as_rebuilt || cut_short() || !saved.same_parts(now) {
+    if weld.as_rebuilt || cut_short() {
+        return None;
+    }
+    let same_parts = saved.same_parts(now);
+    // (only shown elsewhere the saved ones come back with the parts; one that does not build now is told as such)
+    if !same_parts && (weld.shown_elsewhere || built.is_err()) {
         return None;
     }
     let why = beads_differ(held.beads.as_deref().ok()?, built)?;
-    Some(Built { as_saved: Some(AsSaved { why: Some(why), ..saved }), ..held })
+    Some(if same_parts { Saved::Stays(Box::new(Built { as_saved: Some(AsSaved { why: Some(why), ..saved }), ..held })) } else { Saved::Goes(why) })
+}
+
+/// What becomes of beads kept as another build saved them ([`kept_as_saved`]).
+enum Saved {
+    /// They stay, with how this build's differ.
+    Stays(Box<Built>),
+    /// This build's take their place: how those differ.
+    Goes(String),
 }
 
 impl Built {
@@ -1876,6 +1892,8 @@ struct Stale {
     measured: Option<[[f64; 2]; 2]>,
     /// Its beads are to be this build's, whatever its file keeps ([`Document::beads_rebuilt`]).
     as_rebuilt: bool,
+    /// Its parts are only shown where they stand now ([`Session::shows_parts_elsewhere`]).
+    shown_elsewhere: bool,
 }
 
 impl Stale {
@@ -1912,12 +1930,15 @@ fn keep_rebuilt(
     (mut beads, mut notices): (Result<Vec<ModelBody>, String>, Arc<[WeldNotice]>),
     mut touches: BTreeSet<String>,
     [mut tried, elsewhere]: [Tried; 2],
-    saved: Option<Built>,
+    saved: Option<Saved>,
     model: &Arc<ModelState>,
 ) {
     let mut failed = None;
     let mut as_saved = None;
-    if let Some(saved) = saved {
+    if let Some(Saved::Goes(why)) = &saved {
+        held.news.push(WeldNews::BuiltAgain(weld.name.clone(), why.clone()));
+    }
+    if let Some(Saved::Stays(saved)) = saved {
         let told = held.built.get(&weld.id).and_then(|b| b.as_saved.as_ref()).is_some_and(|s| s.why.is_some());
         if let Some(why) = saved.as_saved.as_ref().and_then(|s| s.why.clone()).filter(|_| !told) {
             held.news.push(WeldNews::AsSaved(weld.name.clone(), why));
@@ -2143,13 +2164,21 @@ fn look_elsewhere(shared: &Arc<Mutex<WeldBeads>>, left_out: &LeftOut) {
 }
 
 impl Session {
+    /// Whether parts are only shown elsewhere than the design has them: a move not captured, a motion, a drag, an
+    /// exploded view.
+    fn shows_parts_elsewhere(&self) -> bool {
+        !self.pending_moves.is_empty() || self.pending_poses.is_some() || !self.drag_moves().is_empty()
+    }
+
     /// The finished beads a save keeps with the model (W206): those that stand on the design's parts
-    /// as they are now. None while the parts are only shown elsewhere (a move not captured, a motion, a
-    /// drag, an exploded view): opening places them where the design has them. Nothing is placed or
-    /// built for a save.
+    /// as they are now. Nothing is placed or built for a save, but while the parts are only shown elsewhere
+    /// ([`Session::beads_where_designed`]).
     pub(crate) fn beads_to_save(&self) -> Vec<SavedBeads> {
-        if self.doc.welds.is_empty() || !self.pending_moves.is_empty() || self.pending_poses.is_some() || !self.drag_moves().is_empty() {
+        if self.doc.welds.is_empty() {
             return Vec::new();
+        }
+        if self.shows_parts_elsewhere() {
+            return self.beads_where_designed().unwrap_or_default();
         }
         let converted = self.converted_welds();
         let Some(world) = self.cached_world_state() else { return Vec::new() };
@@ -2178,6 +2207,51 @@ impl Session {
             })
         };
         self.doc.welds.iter().filter_map(finished).collect()
+    }
+
+    /// [`Session::beads_to_save`] while parts are only shown elsewhere: the beads each weld has, or had before, that stand
+    /// on the parts where the design has them, which are placed there for it. (Without them the next opening would build
+    /// all anew, and not see that one came out differently.)
+    fn beads_where_designed(&self) -> Option<Vec<SavedBeads>> {
+        let moves = Default::default();
+        let state = self.model.state();
+        let placed = solidcraft_doc::world_state_moved_reusing_keeping_forms(&self.doc, &state, &moves, &mut Default::default()).ok()?;
+        let world = Arc::new(self.authored_sketches_with(placed, &moves).ok()?);
+        let converted = self.converted_welds();
+        let held = self.weld_beads.lock().ok()?;
+        let of = |weld: &solidcraft_doc::weld::WeldRecord| {
+            if weld.suppressed || converted.contains(&weld.id) || held.early.contains(&weld.id) {
+                return None;
+            }
+            let earlier = held.before.iter().rev().filter(|(id, _)| *id == weld.id).map(|(_, b)| b);
+            let mut all =
+                held.built.get(&weld.id).into_iter().chain(earlier).filter(|b| {
+                    b.failed.is_none() && b.settings == weld.settings && b.beads.is_ok() && self.in_its_unit(b) && self.shows(b, weld.id)
+                });
+            all.find_map(|b| {
+                let uncompared = b.as_saved.as_ref().filter(|s| s.why.is_none());
+                let on = match (uncompared, &b.region) {
+                    (Some(saved), _) => saved.clone(),
+                    (None, Some(region)) => AsSaved { on: b.model.clone(), region: region.clone(), why: None },
+                    (None, None) => return None,
+                };
+                let there = solidcraft_doc::weld_path::same_float_path(&b.settings, &on.on, &world) && on.same_parts(&world);
+                // (moved along whole with its parts: back with them)
+                let back = if there { b.clone() } else { carry(b, &world, held.standard)? };
+                let region = if there { on.region } else { back.region.clone()? };
+                let over = self.seams_beside(&weld.settings, None, &world);
+                let alike = back.over.len() == over.len() && back.over.iter().zip(&over).all(|(a, b)| same_but_place(a, b));
+                (back.over == over || (alike && !there) || uncompared.is_some()).then(|| SavedBeads {
+                    weld: weld.id,
+                    bodies: back.beads.iter().flatten().map(|bead| bead.body.clone()).collect(),
+                    notices: back.notices.to_vec(),
+                    region,
+                    touches: back.touches.clone(),
+                    as_saved: back.as_saved.is_some(),
+                })
+            })
+        };
+        Some(self.doc.welds.iter().filter_map(of).collect())
     }
 
     /// Take the finished beads kept with `saved`, the model this design was just opened with (W206).
@@ -2896,6 +2970,7 @@ impl Session {
             // (solids are told apart by their addresses: a measure goes with the beads it was of)
             // An edited weld's own beads, shown as they are (W120), were measured when they were placed.
             let same = |b: &&Built| b.beads.as_ref().is_ok_and(|beads| beads.iter().map(|b| b.body.solid_id()).eq(of.iter().copied()));
+            // (known by their solids' addresses, which a later bead may be given again: what was measured before goes)
             let known = held.built.values().find(same).map(|b| (of.clone(), (b.region.clone(), b.touches.clone())));
             held.measured = known.filter(|_| many);
             if held.measured.is_some() {
@@ -2906,8 +2981,6 @@ impl Session {
             held.drafted = None;
             held.refused = None;
             held.measuring = long.as_ref().map(|_| of.clone());
-            // (known by their solids' addresses, which a later bead may be given again)
-            held.measured = None;
         }
         let Some((settings, beads)) = long else { return };
         // (with no thread to be had, the guard dropped with the closure says it is over)
@@ -3492,6 +3565,7 @@ impl Session {
             | WeldNews::Failed(name, _)
             | WeldNews::Hidden(name, _)
             | WeldNews::AsSaved(name, _)
+            | WeldNews::BuiltAgain(name, _)
             | WeldNews::NotCopied(name, ..)) = news;
             self.doc.welds.iter().any(|w| w.name() == *name)
         });
@@ -3896,6 +3970,7 @@ impl Session {
                     name,
                     measured,
                     as_rebuilt,
+                    shown_elsewhere: self.shows_parts_elsewhere(),
                 })
             })
             .collect();
@@ -4570,6 +4645,16 @@ fn a_bead_that_comes_out_differently_stays_as_it_was_saved() {
         is(&opened, 360.0);
     }
 
+    // a part put beside it, clear of the bead: this version's bead takes its place, which is said
+    let mut beside = open(&theirs, false);
+    is(&beside, 640.0);
+    beside.take_weld_news();
+    let near = json!({"length":4,"width":10,"height":4,"corner":[14,-5,8],"operation":"new","body_name":"Near"});
+    beside.execute("solid.box", &near).unwrap();
+    is(&beside, 360.0);
+    let news = beside.take_weld_news();
+    assert!(matches!(&news[..], [WeldNews::BuiltAgain(name, _)] if name == "W1"), "{news:?}");
+
     // an edit of the weld builds it here: throat 5, 5 x 5 x 40
     let mut edited = open(&theirs, false);
     is(&edited, 640.0);
@@ -4780,6 +4865,7 @@ fn beads_placed_while_older_ones_build_stay() {
         name: s.doc.welds[0].name(),
         measured: None,
         as_rebuilt: false,
+        shown_elsewhere: false,
     };
     older.settings.size.insert("a".into(), 3.0);
     let built_size = |s: &Session| {
@@ -5341,8 +5427,16 @@ fn beads_built_for_a_command_hold_up_no_view_w563() {
     assert!(!s.weld_beads_building() && has_bead());
     {
         let (held, weld) = (s.weld_beads.lock().unwrap(), &s.doc.welds[0]);
-        let mut stale =
-            Stale { id, settings: weld.settings.clone(), over: Vec::new(), inches: false, name: weld.name(), measured: None, as_rebuilt: false };
+        let mut stale = Stale {
+            id,
+            settings: weld.settings.clone(),
+            over: Vec::new(),
+            inches: false,
+            name: weld.name(),
+            measured: None,
+            as_rebuilt: false,
+            shown_elsewhere: false,
+        };
         assert!(built_meanwhile(&held, &stale, &world, 0), "a second build takes it");
         assert!(!built_meanwhile(&held, &stale, &Arc::new((*world).clone()), 0), "built on another world");
         stale.inches = true;
@@ -5367,7 +5461,16 @@ fn beads_built_for_a_command_hold_up_no_view_w563() {
         held.newer.clear();
     }
     let weld = &s.doc.welds[0];
-    let stale = Stale { id, settings: weld.settings.clone(), over: Vec::new(), inches: false, name: weld.name(), measured: None, as_rebuilt: false };
+    let stale = Stale {
+        id,
+        settings: weld.settings.clone(),
+        over: Vec::new(),
+        inches: false,
+        name: weld.name(),
+        measured: None,
+        as_rebuilt: false,
+        shown_elsewhere: false,
+    };
     assert!(start_building(&s.weld_beads, &Arc::new(LeftOut::of(&s, 0)), &world, &world, &[stale]));
     for _ in 0..12_000 {
         if !s.weld_beads_building() {

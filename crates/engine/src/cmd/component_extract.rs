@@ -1486,12 +1486,14 @@ fn keep_own_welds(part: &mut Document, s: &Session, bodies: &BTreeSet<String>) {
     let there = |b: &&solidcraft_doc::weld::WeldBody| state.bodies.iter().any(|body| body.feature == b.feature);
     let converted: BTreeSet<u64> = part.weld_bodies.iter().filter(there).map(|b| b.weld).collect();
     let ties = s.doc.weld_touches.lock().map(|ties| ties.clone()).unwrap_or_default();
-    part.welds.retain(|w| {
+    let stays = |w: &solidcraft_doc::weld::WeldRecord| {
         let picked = w.settings.picks.values().flatten().filter_map(|p| p.body.as_ref());
         let parts: BTreeSet<&String> = picked.chain(ties.get(&w.id).into_iter().flatten()).collect();
         let placed = w.settings.path.as_ref().map_or(!parts.is_empty(), |path| made.contains(&path.sketch));
         converted.contains(&w.id) || (placed && parts.iter().all(|b| bodies.contains(*b)))
-    });
+    };
+    let gone: Vec<u64> = part.welds.iter().filter(|w| !stays(w)).map(|w| w.id).collect();
+    part.remove_welds(&gone);
     // (a copied design shares this one's: what its beads touch is its own)
     part.weld_touches = Default::default();
 }
@@ -1541,7 +1543,7 @@ fn clear_history(s: &mut Session, sc: &Scope) -> WeldsGone {
     let beads: Vec<String> = leaving.iter().map(|id| Session::weld_bead_key(*id)).collect();
     s.visibility.hidden_folders.retain(|key| !beads.contains(key));
     let d = s.doc_mut();
-    d.welds.retain(|w| !leaving.contains(&w.id));
+    d.remove_welds(&leaving.iter().copied().collect::<Vec<_>>());
     d.weld_bodies.retain(|b| !sc.inside.contains(&b.feature));
     // An inserted import owns its component tree. Detach imports on the extracted component
     // and those pulled in from outside so deleting their history keeps the components they own.

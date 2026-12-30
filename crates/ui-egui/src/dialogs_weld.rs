@@ -1992,9 +1992,11 @@ pub(crate) fn in_words_of(text: &str, language: solidcraft_ui_text::Locale) -> S
 pub(crate) fn tell_news(app: &mut SolveApp) {
     use solidcraft_engine::weld_beads::WeldNews;
     let mut kept: Vec<(String, String)> = Vec::new();
+    let mut again: Vec<String> = Vec::new();
     for news in app.session.take_weld_news() {
         match news {
             WeldNews::AsSaved(weld, why) => kept.push((weld, why)),
+            WeldNews::BuiltAgain(weld, why) => again.push(tr!("ui.weld.news_built_again", weld = &weld, why = &why).to_string()),
             WeldNews::Placed(weld) => app.set_localized_status(tr!("ui.weld.news_placed", weld = &weld).to_string(), false),
             WeldNews::Ready(weld) => app.set_localized_status(tr!("ui.weld.news_ready", weld = &weld).to_string(), false),
             WeldNews::Hidden(weld, why) => {
@@ -2017,9 +2019,13 @@ pub(crate) fn tell_news(app: &mut SolveApp) {
             }
         }
     }
+    if !again.is_empty() {
+        app.set_localized_status_sticky(again.join(" "));
+    }
     // (last, all in one: the status line shows one message, with the button for the welds it names)
     if !kept.is_empty() {
-        let said: Vec<String> = kept.iter().map(|(weld, why)| tr!("ui.weld.news_as_saved", weld = weld, why = why).to_string()).collect();
+        let mut said: Vec<String> = kept.iter().map(|(weld, why)| tr!("ui.weld.news_as_saved", weld = weld, why = why).to_string()).collect();
+        said.extend(again);
         app.set_localized_status_sticky(said.join(" "));
         app.status_rebuilt_bodies = kept.into_iter().map(|(weld, _)| weld).collect();
         app.status_use_rebuilt = true;
