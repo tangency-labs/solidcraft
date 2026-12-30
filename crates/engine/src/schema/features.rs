@@ -178,6 +178,10 @@ pub struct ExtrudeParams {
     /// meets a solid body's material, or, where it starts inside it, until it leaves it.
     #[serde(default)]
     pub to_next: Option<bool>,
+    /// With `to_next`: the names of the bodies that stop it. Every other body is passed, so each
+    /// region of the profile ends where it first meets one of these. Default: any solid body.
+    #[serde(default)]
+    pub next_bodies: Option<StringList>,
     /// Draft angle of the side walls (positive: outward, so the far end is larger along the
     /// extrusion direction; negative: inward, so the far end is smaller). With `direction:
     /// symmetric` it drafts both halves from the start plane; with `distance2`, the first side.

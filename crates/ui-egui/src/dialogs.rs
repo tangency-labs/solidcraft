@@ -10601,6 +10601,8 @@ pub(crate) fn roll_marker(app: &mut SolveApp, marker: Option<usize>) -> Result<(
 
 /// The pick input an extent of To Object adds (a face, vertex or point to go to).
 pub(crate) const TO_OBJECT: &str = "To Object";
+/// The bodies an Extrude To Next stops at (#24404); none picked: the first body it meets.
+pub(crate) const NEXT_BODIES: &str = "ui.extrude_next_bodies";
 /// `Dialog::extra` key: an edited Revolve's To Object shown as a point, and the `to` that keeps it.
 const REVOLVE_TO_FACE: &str = "revolve_to_face";
 const FROM_OBJECT: &str = "From Object";
@@ -10687,6 +10689,17 @@ impl ModeDrafts {
 
     pub(crate) fn object(&mut self, inputs: &mut Vec<SelInput>, active: &mut usize, label: &'static str, on: bool) {
         self.pick(inputs, active, label, FACES | selection::VERTICES | selection::SNAP_POINTS, on);
+    }
+}
+
+/// Shows the bodies an Extrude To Next stops at while the extent is To Next (`on`). They are
+/// optional, so the next click still goes where it went.
+pub(crate) fn show_next_bodies(drafts: &mut ModeDrafts, inputs: &mut Vec<SelInput>, active: &mut usize, on: bool) {
+    let was = inputs.get(*active).map(|i| i.label);
+    let fresh = || SelInput::new(NEXT_BODIES, selection::BODIES, true).tip("ui.extrude_next_bodies_tip").follows_control();
+    drafts.pick_as(inputs, active, NEXT_BODIES, fresh, on);
+    if let Some(at) = was.and_then(|label| inputs.iter().position(|i| i.label == label)) {
+        *active = at;
     }
 }
 
@@ -12805,6 +12818,10 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             }
             if *all {
                 common["through_all"] = json!(true);
+            }
+            // To Next stops at the bodies picked for it, or at any when none is.
+            if let Some(input) = d.inputs.iter().find(|i| i.label == NEXT_BODIES && !i.items.is_empty()) {
+                common["next_bodies"] = json!(input.items.as_slice().body_names());
             }
             if to_object_on(&d.inputs) {
                 common["to"] = object_point(&d.inputs, TO_OBJECT).ok_or("select the object to extrude to")?;
@@ -16624,6 +16641,10 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             }
             if extent.to_next {
                 d.extra.insert("to_next".into(), json!(true));
+                show_next_bodies(&mut d.mode_drafts, &mut d.inputs, &mut d.active, true);
+                if let Some(input) = d.inputs.iter_mut().find(|i| i.label == NEXT_BODIES) {
+                    input.items = extent.next_bodies.iter().map(|name| Sel::Body { name: name.0.clone() }).collect();
+                }
             }
             // Extent references belong to the extrude's authoring frame, including free
             // points. They are not body-local picks (a reference may be on another body).

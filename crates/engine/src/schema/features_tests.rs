@@ -87,6 +87,7 @@ fn schemas_and_the_key_check_agree() {
             "keep_removed",
             "name",
             "new_component",
+            "next_bodies",
             "operation",
             "participants",
             "profiles",

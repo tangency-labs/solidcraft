@@ -3319,6 +3319,38 @@ fn extent_type_to_next_is_kept_on_an_edit() {
     assert!(extent(&h).to_next, "OK keeps To Next");
 }
 
+/// #24404: under To Next, Extrude has a row for the bodies it stops at. The body clicked for it ends
+/// the extrusion past the one in front; reopened the row shows it, and another extent takes it off.
+#[test]
+fn an_extrude_to_next_stops_at_the_body_picked_for_it() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length":20,"width":20,"height":2,"corner":[-5,-5,20],"body_name":"Front"})).unwrap();
+    h.app.run("solid.box", json!({"length":20,"width":20,"height":2,"corner":[-5,-5,40],"body_name":"Back"})).unwrap();
+    let mut h = make_in(h, json!({"to_next":true}));
+    open(&mut h);
+    h.frames(3);
+    let at = |h: &Harness| h.app.dialog.as_ref().unwrap().inputs.iter().position(|i| i.label == crate::dialogs::NEXT_BODIES);
+    let row = at(&h).expect("the row under To Next");
+    let d = h.app.dialog.as_mut().unwrap();
+    assert!(d.active != row && d.inputs[row].items.is_empty(), "optional, and not the next click's");
+    d.inputs[row].items = vec![solidcraft_engine::Sel::Body { name: "Back".into() }];
+    h.frames(3);
+    let (_, p) = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0);
+    assert_eq!(p["params"]["next_bodies"], json!(["Back"]), "{p}");
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert!(h.app.dialog.is_none());
+    let named = |h: &Harness| extent(h).next_bodies.iter().map(|b| b.0.clone()).collect::<Vec<_>>();
+    assert_eq!(named(&h), ["Back"]);
+    open(&mut h);
+    let row = at(&h).unwrap();
+    assert!(matches!(&h.app.dialog.as_ref().unwrap().inputs[row].items[..], [solidcraft_engine::Sel::Body { name }] if name == "Back"));
+    h.app.dialog.as_mut().unwrap().extra.remove("to_next");
+    h.frames(3);
+    assert!(at(&h).is_none(), "no such row for a distance");
+    let (_, p) = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0);
+    assert!(p["params"].get("next_bodies").is_none(), "{p}");
+}
+
 /// The texts in the value box in the view, left to right: its label, then its value.
 fn view_box_texts(h: &Harness) -> Vec<String> {
     fn walk(shape: &egui::Shape, area: egui::Rect, out: &mut Vec<(f32, String)>) {

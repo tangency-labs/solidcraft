@@ -82,6 +82,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(concat!(
             "distance: expr (or through_all: true, or to_next: true); ",
             "to_next?: bool (To Next, or extent: to_next: each part of the profile runs on, one way as `direction` says, until it first meets a solid body's material, or, where it starts inside it, until it leaves it; a part that meets no body, or runs on past the side of a body covering only part of it, is refused; a profile partly inside a body and partly outside is refused too, except for a Cut, which cuts from the part that starts inside; a Cut that starts wholly outside every body is refused; not with to, through_all, a second side, symmetric, a taper or a thin wall); ",
+            "next_bodies?: [names] (with to_next: only these bodies stop it, every other body is passed, so each region of the profile ends where it first meets one of them; default: any solid body); ",
             "taper?: angle expr (positive: outward, so the far end is larger along the extrusion direction; negative: inward, so the far end is smaller; with direction: symmetric it drafts both halves from the start plane, with distance2 the first side); ",
             "taper2?: angle expr (with distance2: the second side's taper, drafted from the start plane the same way; default: taper; a second side through_all2 or to2 takes no taper yet, refused); ",
             "corner?: preserve_curvature|tangent|round (how a taper closes a sharp corner its offset opens: each wall continues as itself, a line's plane or an arc's cone, until it meets its neighbour; each continues straight along its end tangent; or an arc about the corner. Without it, each profile preserves curvature where every curve is a line or an arc and takes tangent where another curve has a corner, and the feature's warning says so; a corner rule given is kept, and refused where the kernel cannot build it); ",
@@ -915,6 +916,16 @@ fn to_next_param(p: &Value, cmd: &str) -> Result<bool> {
         Some(key) => Err(bad(cmd, format!("{key} does not go with `to_next`: each part of the profile runs on until it meets a body"))),
         None => Ok(true),
     }
+}
+
+/// The bodies a To Next stops at ([`solidcraft_doc::Extent::next_bodies`]), a placed copy's name
+/// read as its body's own. A name that is no solid body there is refused as the extrude is built.
+fn next_bodies_param(s: &Session, p: &Value, cmd: &str) -> Result<Vec<BodyName>> {
+    let names = string_list(cmd, p, "next_bodies")?;
+    if !names.is_empty() && !to_next_given(p) {
+        return Err(bad(cmd, "`next_bodies` needs `to_next: true`: they are the bodies it stops at"));
+    }
+    Ok(s.own_body_names(names).into_iter().map(BodyName).collect())
 }
 
 pub(super) fn operation(p: &Value, cmd: &str) -> Result<Operation> {
@@ -2659,6 +2670,7 @@ fn extrude_from(s: &mut Session, p: &Value, grouped: Option<FaceProfile>) -> Res
     };
     let mut extent = extent_param(s, p, cmd)?;
     extent.to_next = to_next_param(p, cmd)?;
+    extent.next_bodies = next_bodies_param(s, p, cmd)?;
     // A thin extrude of `profiles` walls their outline (#29484); one of `curves`, the curves.
     let mut outline = None;
     let thin = match bool_(p, "thin") {
@@ -3501,6 +3513,7 @@ pub(super) fn extent_param(s: &Session, p: &Value, cmd: &str) -> Result<Extent> 
         extend_to_face: extend,
         to_snapped_face: false,
         to_next: false,
+        next_bodies: Vec::new(),
     })
 }
 

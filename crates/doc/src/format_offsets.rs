@@ -461,6 +461,7 @@ mod tests {
                             extend_to_face: false,
                             to_snapped_face: false,
                             to_next: false,
+                            next_bodies: Vec::new(),
                         },
                         operation: crate::Operation::NewBody,
                         targets: vec![],

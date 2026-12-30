@@ -1304,7 +1304,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                     Field::choice("ex_dir", "Direction", &mut new_mode, &["One Side", "Two Sides", "Symmetric"]),
                     Field::pick_choice("ex_ext", "Extent Type", &mut extent, &["Distance", "To Object", "All", "To Next"], &mut picked_extent)
                         .with_help(&extrude_tip("Extent Type", tr!("ui.extrude_extent_tip")))
-                        .reveals(&[TO_OBJECT]),
+                        .reveals(&[TO_OBJECT, super::NEXT_BODIES]),
                 ],
             );
             if name != old_name {
@@ -1329,6 +1329,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 d.extra.remove("to_next");
             }
             d.mode_drafts.object(&mut d.inputs, &mut d.active, TO_OBJECT, extent == 1);
+            super::show_next_bodies(&mut d.mode_drafts, &mut d.inputs, &mut d.active, extent == 3);
             if picked_extent
                 && extent == 1
                 && let Some(at) = d.inputs.iter().position(|i| i.label == TO_OBJECT)

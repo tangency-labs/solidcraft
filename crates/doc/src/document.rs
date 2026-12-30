@@ -970,6 +970,11 @@ pub struct Extent {
     /// design saved before it (`format/v85/extrude-to-next.rs`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub to_next: bool,
+    /// With `to_next`: the bodies that can end it; every other body is passed as if it were not
+    /// there. Empty: any solid body ends it, as in every design saved before the field
+    /// (`format/pending/extrude-next-bodies.rs`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub next_bodies: Vec<BodyName>,
 }
 
 impl Extent {

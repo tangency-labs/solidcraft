@@ -40656,7 +40656,8 @@ fn to_next_bodies(st: &ModelState) -> Vec<usize> {
 
 /// An extrude To Next ([`crate::Extent::to_next`]) of `regions` from the level `start`, one way
 /// (`toward`: 1 along the sketch normal, -1 against it): each region's prism, run past every body
-/// of `st` and cut where it first meets their material, or, where it starts inside, where it
+/// of `st` and cut where it first meets their material (that of [`crate::Extent::next_bodies`]
+/// alone where it names any), or, where it starts inside, where it
 /// leaves it ([`kernel::extrude_to_next`]). The bodies it ends on go in `to_body` for a Join.
 #[allow(clippy::too_many_arguments)]
 fn extrude_to_next(
@@ -40689,7 +40690,16 @@ fn extrude_to_next(
     if let Some(with) = with {
         return Err(DocError::Invalid(format!("not supported yet: To Next with {with}")));
     }
-    let picked = to_next_bodies(st);
+    let mut picked = to_next_bodies(st);
+    if !extent.next_bodies.is_empty() {
+        let is_named = |i: &usize, name: &str| st.bodies.get(*i).is_some_and(|b| b.name == name);
+        if let Some(gone) = extent.next_bodies.iter().find(|name| !picked.iter().any(|i| is_named(i, &name.0))) {
+            return Err(DocError::Invalid(format!("To Next cannot stop at `{}`: no solid body has that name at this step", gone.0)));
+        }
+        picked.retain(|i| extent.next_bodies.iter().any(|name| is_named(i, &name.0)));
+    }
+    // The bodies it was told to stop at, for the messages.
+    let chosen = extent.next_bodies.iter().map(|name| format!("`{}`", name.0)).collect::<Vec<_>>().join(", ");
     if picked.is_empty() {
         return Err(DocError::Invalid("To Next needs a solid body in the extrude's way, and the model has none; use a Distance".into()));
     }
@@ -40730,6 +40740,15 @@ fn extrude_to_next(
                             }
                         }
                     }
+                }
+                kernel::ToNextEnd::Missed { near } if !chosen.is_empty() => {
+                    return refused(format!(
+                        "part of {which} does not meet {chosen} (it runs on past ({:.3}, {:.3}, {:.3})); choose another body to stop at, or none",
+                        near.x, near.y, near.z
+                    ));
+                }
+                kernel::ToNextEnd::NoBody if !chosen.is_empty() => {
+                    return refused(format!("{which} does not meet {chosen}; choose another body to stop at, or none"));
                 }
                 kernel::ToNextEnd::Missed { near } => {
                     return refused(format!(
