@@ -656,17 +656,32 @@ fn settled_by<T>(
 ///
 /// `stands` is asked only where there was such a line. It is to be `true` for stopped work, which
 /// is then passed on and not tried again.
-pub fn settling_short_lines<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) -> bool) -> T {
+pub fn settling_short_lines<T>(attempt: impl FnMut() -> T, stands: impl Fn(&T) -> bool) -> T {
+    settling_short_lines_that_join(attempt, stands, |_| true)
+}
+
+/// [`settling_short_lines`], where an answer that stands may still show that the short line was
+/// read wrong: `joins` is `false` for one that keeps apart two bodies the line would join. Such a
+/// first answer is given up only for a second that stands and joins.
+pub fn settling_short_lines_that_join<T>(
+    mut attempt: impl FnMut() -> T,
+    stands: impl Fn(&T) -> bool,
+    joins: impl Fn(&T) -> bool,
+) -> T {
     let readings = CONTACTS.with(|c| c.borrow().clone());
     // (an operation before this one may have noted into the same record)
     readings.forget_short_lines();
     let first = reading_contacts(readings.clone(), &mut attempt);
-    if !readings.had_short_line() || readings.crosses_short_lines() || stands(&first) {
+    if !readings.had_short_line() || readings.crosses_short_lines() {
+        return first;
+    }
+    let first_stands = stands(&first);
+    if first_stands && joins(&first) {
         return first;
     }
     let (words, code) = (take_failure_detail(), take_failure_code());
     let second = reading_contacts(readings.crossing_short_lines(), &mut attempt);
-    if stands(&second) {
+    if stands(&second) && (!first_stands || joins(&second)) {
         return second;
     }
     DETAIL.with(|d| d.replace(words));
