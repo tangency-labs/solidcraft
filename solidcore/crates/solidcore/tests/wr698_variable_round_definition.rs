@@ -333,6 +333,7 @@ fn generator_round(k: &Kernel, has_edgeuse: bool) -> Surface {
             span: None,
         }),
         keeps_own_offset: false,
+        proof_work: None,
     };
     let mut g = FilletSurfaceGenerator::circular(false, 0.05, false, false);
     g.create_surface_replacing_uv(
