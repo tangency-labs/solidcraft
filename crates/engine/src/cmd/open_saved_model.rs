@@ -1299,21 +1299,31 @@ fn differing_and_unsaved<'a, 'b>(
 type Differing<'a, 'b> = (Vec<(&'a ModelBody, Option<String>, bool)>, Vec<&'b ModelBody>);
 
 /// The bodies of the design `doc`, built as `model`, that have another shape than `saved` has them
-/// with, that it no longer makes or that it makes besides: each with the feature that makes it and how
-/// it differs. None where the saved model can't be compared.
-pub(super) fn other_shapes(saved: &SavedModel, model: &solidcraft_doc::Model, doc: &Document) -> Vec<solidcraft_doc::kernel_stamp::Finding> {
+/// with ([`shapes_other_than`]). `None` where the saved model can't be compared.
+pub(super) fn other_shapes(saved: &SavedModel, model: &solidcraft_doc::Model, doc: &Document) -> Option<Vec<solidcraft_doc::kernel_stamp::Finding>> {
     let reads = !saved.is_unchecked()
         && saved.supports_wall_directions(doc)
         && saved.supports_rib_draft(doc)
         && saved.supports_rib_new_body(doc)
         && saved.reads_own_distances(doc);
-    let Some(state) = reads.then(|| saved.final_state().ok()).flatten() else { return Vec::new() };
-    let (built, now) = (saved.built_features(), model.state());
-    let spent = all_used_up(doc, refused_ids(&model.results, &built), &state, &now);
-    let (changes, unsaved) = differing_and_unsaved(&state, (model, &now), doc, &built, &spent);
+    let state = reads.then(|| saved.final_state().ok()).flatten()?;
+    Some(shapes_other_than((&state, &saved.built_features()), model, doc))
+}
+
+/// The bodies of the design `doc`, built as `model`, that have another shape than in the state `was`,
+/// in which the features `built` built, that it no longer makes or that it makes besides: each with the
+/// feature that makes it and how it differs.
+pub(super) fn shapes_other_than(
+    (was, built): (&ModelState, &BTreeSet<u64>),
+    model: &solidcraft_doc::Model,
+    doc: &Document,
+) -> Vec<solidcraft_doc::kernel_stamp::Finding> {
+    let now = model.state();
+    let spent = all_used_up(doc, refused_ids(&model.results, built), was, &now);
+    let (changes, unsaved) = differing_and_unsaved(was, (model, &now), doc, built, &spent);
     let finding = |body: &ModelBody, why: String| solidcraft_doc::kernel_stamp::Finding { feature: body.feature, name: body.name.clone(), why };
     let changed = changes.into_iter().map(|(body, why, _)| finding(body, why.unwrap_or_default()));
-    changed.chain(unsaved.into_iter().map(|body| finding(body, "the saved model does not have it".to_owned()))).collect()
+    changed.chain(unsaved.into_iter().map(|body| finding(body, "solidcore does not make it".to_owned()))).collect()
 }
 
 /// The bodies the rebuild makes that the saved model lacks, by the step that made `body`: a step

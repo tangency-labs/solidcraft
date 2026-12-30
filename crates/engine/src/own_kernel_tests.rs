@@ -170,6 +170,117 @@ fn a_body_of_another_shape_opens_the_design_on_solidcore() {
     }
 }
 
+/// `bytes`, a design file, as a signed save writes it as far as opening goes: with a provenance entry.
+fn with_a_provenance_entry(bytes: &[u8]) -> Vec<u8> {
+    use std::io::{Read as _, Write as _};
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+    let mut out = std::io::Cursor::new(Vec::new());
+    let mut zip = zip::ZipWriter::new(&mut out);
+    let plain = zip::write::SimpleFileOptions::default;
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).unwrap();
+        let mut data = Vec::new();
+        entry.read_to_end(&mut data).unwrap();
+        zip.start_file(entry.name().unwrap().to_string(), plain()).unwrap();
+        zip.write_all(&data).unwrap();
+    }
+    zip.start_file("provenance/log.cbor", plain()).unwrap();
+    zip.write_all(b"unverified").unwrap();
+    zip.finish().unwrap();
+    out.into_inner()
+}
+
+/// The design in the file at `path`, opened in each of three ways where designs run on `kernel`.
+fn opened_each_way(path: &str, kernel: std::sync::Arc<dyn solidcraft_kernel::api::HeldKernel>) -> [Session; 3] {
+    solidcraft_kernel::held_kernel::with_for_designs(kernel, || {
+        let mut by_command = Session::default();
+        run(&mut by_command, "doc.open", json!({"path": path}));
+        let mut in_steps = Session::default();
+        let steps = crate::OpenSteps::start(&json!({"path": path}), in_steps.validation()).unwrap().unwrap();
+        steps.finish(&mut in_steps).unwrap();
+        let bytes = std::fs::read(path).unwrap();
+        [by_command, in_steps, Session::opened_container_at(&bytes, path, Default::default(), true).unwrap().0]
+    })
+}
+
+/// Where the file has no model to compare with, solidcore builds the design too, and the two are
+/// compared: a kernel that makes the block 1 mm too high (31 for 30: 6200 for 6000 mm³) is found out, one
+/// that makes it right keeps the design. A signed file's saved model is outside its signature and is
+/// no measure: here it has the wrong height, 31, and nothing of that shows. Recovery has no saved model.
+#[test]
+fn a_design_with_no_model_to_compare_with_is_compared_with_solidcores_build() {
+    use solidcraft_kernel_probe::{ProbeKernel, TallKernel};
+    let block = |height: f64| {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 20, "height": height, "body_name": "Block"}));
+        s
+    };
+    let (right, tall) = (block(30.0), block(31.0));
+    let model = tall.model.saved(&tall.doc).unwrap();
+    let with_the_wrong_model =
+        solidcraft_io::write_design_container_with_cache(&right.doc, solidcraft_io::DesignCompression::Fast, None, Some(&model)).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let check = |s: &Session, wrong: bool, what: &str| {
+        let bodies = s.doc.runs_on.instead_of().map(|of| of.bodies.iter().map(|b| b.name.clone()).collect::<Vec<_>>());
+        let expected = if wrong { (Some("solidcore"), Some(vec!["Block".to_owned()])) } else { (Some("probe"), None) };
+        assert_eq!((s.doc.runs_on.name(), bodies), expected, "{what}, wrong: {wrong}");
+        let bounds = s.model.state().bodies[0].body.exact_bounds().unwrap();
+        assert!((bounds.max.z - bounds.min.z - 30.0).abs() < 1e-6, "{what}, wrong: {wrong}: {bounds:?}");
+    };
+    for (what, bytes) in
+        [("no saved model", solidcraft_io::write_design_container(&right.doc).unwrap()), ("signed", with_a_provenance_entry(&with_the_wrong_model))]
+    {
+        let path = dir.path().join(format!("{what}.sc")).to_string_lossy().into_owned();
+        std::fs::write(&path, bytes).unwrap();
+        for s in opened_each_way(&path, std::sync::Arc::new(TallKernel(1.0))) {
+            check(&s, true, what);
+        }
+        for s in opened_each_way(&path, std::sync::Arc::new(ProbeKernel)) {
+            check(&s, false, what);
+        }
+    }
+    let recovered = |kernel| {
+        solidcraft_kernel::held_kernel::with_for_designs(kernel, || {
+            crate::recovery::restore_validating((*right.doc).clone(), None, None, Default::default()).unwrap()
+        })
+    };
+    check(&recovered(std::sync::Arc::new(TallKernel(1.0))), true, "recovered");
+    check(&recovered(std::sync::Arc::new(ProbeKernel)), false, "recovered");
+}
+
+/// An open in steps whose file is gone when solidcore is to read it fails, as `doc.open` does: the design
+/// does not stay on the kernel that can't build its cylinder.
+#[test]
+fn an_open_in_steps_fails_where_the_file_cant_be_read_for_solidcore() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("gone.sc").to_string_lossy().into_owned();
+    let mut from = Session::default();
+    run(&mut from, "solid.box", a_block());
+    run(&mut from, "solid.cylinder", json!({"base": [50, 0, 0], "radius": 5, "height": 10}));
+    std::fs::write(&path, solidcraft_io::write_design_container(&from.doc).unwrap()).unwrap();
+    solidcraft_kernel::held_kernel::with_for_designs(std::sync::Arc::new(solidcraft_kernel_probe::ProbeKernel), || {
+        let mut s = Session::default();
+        let steps = crate::OpenSteps::start(&json!({"path": path}), s.validation()).unwrap().unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(steps.finish(&mut s).is_err());
+        assert!(s.doc.features.is_empty(), "the session keeps the design it had");
+    });
+}
+
+/// A cancelled open shows what was built so far and stays open, so it says nothing of the designs'
+/// kernel: the design runs on solidcore, with nothing noted against that kernel.
+#[test]
+fn a_cancelled_open_leaves_the_design_on_solidcore() {
+    let mut from = Session::default();
+    run(&mut from, "solid.box", a_block());
+    let progress = std::sync::Arc::new(solidcraft_doc::progress::Progress::default());
+    progress.cancel();
+    let s = solidcraft_kernel::held_kernel::with_for_designs(std::sync::Arc::new(solidcraft_kernel_probe::ProbeKernel), || {
+        solidcraft_doc::progress::watch(progress, || Session::opened_at((*from.doc).clone(), None, None))
+    });
+    assert_eq!((s.doc.runs_on.name(), s.doc.runs_on.instead_of()), (Some("solidcore"), None));
+}
+
 /// A design stays on the designs' kernel with a step that fails there if it was saved on it, or if the
 /// step fails on solidcore as well: the cylinder without a height does.
 #[test]
