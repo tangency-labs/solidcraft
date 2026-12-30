@@ -46,6 +46,8 @@ pub(crate) struct Written {
     /// The shapes of the parts the file gives alternatives of, as `file.insert_step` replies list
     /// them (`representations`); empty when it names none.
     pub representations: Vec<Value>,
+    /// Original STEP ids, never the ids of the split components.
+    pub step_tasks: Vec<Value>,
     /// False when the STEP was a single leaf (one part file). Insert of that root must not pass
     /// `structure: true`: the part file has one Import component, and keeping it would nest it.
     pub assembly: bool,
@@ -98,6 +100,7 @@ pub(super) fn write(path: &str, options: &StepOptions, folder: &Path, overwrite:
         content_sha256: content_sha256.clone(),
         surface_bodies: surface_bodies.clone(),
         representations: representations.clone(),
+        step_tasks: imported["step_tasks"].as_array().cloned().unwrap_or_default(),
         assembly: false,
     };
 
@@ -821,6 +824,9 @@ pub(super) fn annotate(reply: &mut Value, written: &Written) {
     reply["split_files"] = json!(written.files.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>());
     if !written.surface_bodies.is_empty() {
         reply["surface_bodies"] = json!(written.surface_bodies);
+    }
+    if !written.step_tasks.is_empty() {
+        reply["step_tasks"] = json!(written.step_tasks);
     }
     if !written.representations.is_empty() {
         reply["representations"] = json!(written.representations);

@@ -1,0 +1,23 @@
+{
+  "ar": {
+    "document.old_links_not_read": "قد تكون أرقام القطع والكميات قديمة: تعذّرت إعادة قراءة بعض التصاميم المرتبطة عند فتح هذا التصميم. أصلح المشكلة ثم استخدم «تحديث الروابط». {links}"
+  },
+  "de": {
+    "document.old_links_not_read": "Teilenummern und Mengen sind möglicherweise veraltet: Beim Öffnen dieser Konstruktion konnten nicht alle verknüpften Konstruktionen erneut gelesen werden. Beheben Sie das Problem und verwenden Sie dann „Verknüpfungen aktualisieren“. {links}"
+  },
+  "he": {
+    "document.old_links_not_read": "ייתכן שמספרי החלקים והכמויות אינם עדכניים: לא ניתן היה לקרוא מחדש את כל התכנונים המקושרים בעת פתיחת התכנון הזה. יש לתקן את הבעיה ואז להשתמש ב„עדכון קישורים”. {links}"
+  },
+  "ja": {
+    "document.old_links_not_read": "部品番号と数量が古い可能性があります。このデザインを開くときに、リンクされたデザインの一部を再度読み込めませんでした。問題を解決してから「リンクを更新」を使用してください。{links}"
+  },
+  "ko": {
+    "document.old_links_not_read": "부품 번호와 수량이 최신이 아닐 수 있습니다. 이 설계를 열 때 연결된 설계 일부를 다시 읽지 못했습니다. 문제를 해결한 다음 '링크 업데이트'를 사용하세요. {links}"
+  },
+  "vi": {
+    "document.old_links_not_read": "Mã số chi tiết và số lượng có thể đã cũ: không đọc lại được một số thiết kế được liên kết khi mở thiết kế này. Hãy khắc phục sự cố rồi dùng Cập nhật liên kết. {links}"
+  },
+  "zh": {
+    "document.old_links_not_read": "零件号和数量可能不是最新的：打开此设计时，部分链接的设计无法重新读取。请先解决问题，然后使用“更新链接”。{links}"
+  }
+}
