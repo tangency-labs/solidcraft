@@ -10901,6 +10901,20 @@ impl Document {
         self.propagate_to_copies(changed, Self::mass_choice, Self::set_mass_choice, |_| MassChoice::default())
     }
 
+    /// [`Self::propagate_copy_masses`] for the collision shape (`(body_name, previous_shape)`).
+    pub fn propagate_copy_collision_shapes(&mut self, changed: &[(&str, CollisionShape)]) -> Vec<String> {
+        self.propagate_to_copies(changed, Self::collision_shape, Self::set_collision_shape, |_| CollisionShape::Auto)
+    }
+
+    /// Set what [`Self::collision_shape`] reads.
+    pub fn set_collision_shape(&mut self, body: &str, shape: CollisionShape) {
+        if shape == CollisionShape::Auto {
+            self.collision_shapes.remove(body);
+        } else {
+            self.collision_shapes.insert(body.to_string(), shape);
+        }
+    }
+
     /// Passes a changed property of the bodies `changed` (with its previous value) on to their
     /// copies, and the copies of those. `get` and `set` read and write a body's own value;
     /// `joined` gives the value a body joined from several seeds takes from theirs.

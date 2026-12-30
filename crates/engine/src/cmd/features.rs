@@ -8353,7 +8353,7 @@ fn face_look_point(body: &solidcraft_kernel::Body, index: usize) -> Result<Optio
 
 /// Copies are made of what the bodies they were made from are: each takes its source's body and
 /// face appearances, unless it has its own (kept under its name from before), and what `body.mass`
-/// says of its source, as a pattern's copies do. Physical material is
+/// and `body.collision` say of its source, as a pattern's copies do. Physical material is
 /// inherited dynamically via [`solidcraft_doc::Document::resolved_body_material`]. The copies are
 /// the bodies feature `reply` made, in the order of `sources`, as
 /// [`super::print_face::copies_keep_print_faces`] takes them.
@@ -8417,6 +8417,9 @@ pub(super) fn copies_keep_looks(s: &mut Session, reply: &Value, sources: &[Strin
         let mass = s.doc.mass_choice(from);
         if s.doc.mass_choice(copy) != mass {
             s.doc_mut().set_mass_choice(copy, mass);
+        }
+        if let Some(shape) = s.doc.collision_shapes.get(from).copied() {
+            s.doc_mut().collision_shapes.insert(copy.clone(), shape);
         }
     }
     let needs = |copy: &str, from: &str| {

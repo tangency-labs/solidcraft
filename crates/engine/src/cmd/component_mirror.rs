@@ -216,7 +216,8 @@ fn source_occurrence(s: &Session, key: &str) -> solidcraft_doc::Result<Option<u6
 }
 
 /// A new component `<part> (mirror)` in `parent`, holding a Mirror feature of `component`'s own
-/// bodies in plane `mid` of its own frame: its feature's id with the new component's.
+/// bodies in plane `mid` of its own frame, and the mirror image of its mass override: its feature's
+/// id with the new component's.
 fn opposite_hand(
     s: &mut Session,
     st: &solidcraft_doc::ModelState,
@@ -241,7 +242,11 @@ fn opposite_hand(
         }
         name = format!("{part} (mirror {k})");
     }
+    let given = s.doc.components.iter().find(|c| c.id == component).and_then(|c| c.physical_override);
     let id = s.doc_mut().add_component(Some(&name), parent)?;
+    if let Some(c) = s.doc_mut().components.iter_mut().find(|c| c.id == id) {
+        c.physical_override = given.and_then(|o| occurrence_mirror::mirrored_override(&o, &occurrence_mirror::reflection(&mid)));
+    }
     let kind = FeatureKind::Mirror { features: Vec::new(), plane: PlaneRef::Custom { plane: mid }, bodies, combine: false, placements: Vec::new() };
     let doc = s.doc_mut();
     let feature = doc.add_feature(kind, None)?;
