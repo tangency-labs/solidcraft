@@ -71,7 +71,8 @@ fn closed_turns_change_to_the_coils_pitch_beside_them() {
     assert!((closed.climb(8.0, 5.0, 2.0) - area).abs() < 1e-12, "{area}");
     // The expression the height is worked out with counts the same turns: 2 + 1/2 + (1 + 1/2) / 2.
     let text = ClosedTurns::closed_text("2", "0.5");
-    assert_eq!(crate::expr::eval_count(&text, &Default::default()).unwrap(), 3.25);
+    let counted = crate::expr::eval_with(&text, &|_| Err(crate::DocError::Expr("no names".into()))).unwrap();
+    assert_eq!((counted.v, counted.len), (3.25, 0));
     // The two changes may meet in the middle, but not overlap.
     let both = ClosedTurns { start: 1.0, end: 1.0 };
     assert_eq!(both.pitches(4.0, 5.0, 2.0).unwrap(), [(0.0, 2.02), (1.0, 2.02), (2.0, 5.0), (3.0, 2.02), (4.0, 2.02)]);

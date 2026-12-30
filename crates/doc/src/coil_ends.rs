@@ -63,8 +63,10 @@ impl ClosedTurns {
         }
         let closed = CLOSED_PITCH * size;
         if !(pitch > closed) {
+            // Rounded, or a 3 mm section's would read 3.0300000000000002.
+            let shown = (closed * 1e6).round() / 1e6;
             return Err(DocError::Invalid(format!(
-                "a coil with closed ends needs a pitch of more than {closed} mm, a closed turn's (it was given {pitch} mm)"
+                "a coil with closed ends needs a pitch of more than {shown} mm, a closed turn's (it was given {pitch} mm)"
             )));
         }
         let from = self.start + Self::transition(self.start);
