@@ -3974,7 +3974,7 @@ fn a_cut_leaves_an_open_scans_own_openings_and_says_what_it_cannot_cap() {
 #[test]
 fn a_cut_that_misses_the_mesh_changes_nothing() {
     let mut s = subdivided_box();
-    let before = (s.doc.to_json(), s.can_undo());
+    let before = (s.doc.to_json(), s.undo.len());
     // Past the box, and on its lid, which it only touches.
     for z in [40.0, 12.0] {
         let plane = json!({"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]});
@@ -3991,7 +3991,7 @@ fn a_cut_that_misses_the_mesh_changes_nothing() {
         let err = s.execute("mesh.cut", &params).unwrap_err().to_string();
         assert!(err.contains(why), "{params}: {err}");
     }
-    assert_eq!((s.doc.to_json(), s.can_undo()), before);
+    assert_eq!((s.doc.to_json(), s.undo.len()), before);
 }
 
 #[test]

@@ -172,6 +172,7 @@ impl StraightPreview {
             axes: Vec::new(),
             placed: None,
             centrelines: Vec::new(),
+            mesh_cut: None,
             routes: None,
             evaluated: None,
             report: None,

@@ -497,6 +497,15 @@ crate::dialog_descriptor::dialog_descriptors! {
                 /// The reduced mesh takes the source body's place.
                 replace_source: bool,
             },
+            /// A mesh body cut by a plane into mesh bodies beside it (`dialogs_mesh_cut`).
+            MeshCut {
+                /// The index in [`crate::dialogs_mesh_cut::KEEP`].
+                keep: usize,
+                /// The plane faces the other way.
+                flip: bool,
+                /// Fill the loops of the cut.
+                cap: bool,
+            },
             /// A row of parallel planes through a mesh body, a fitted sketch on each, and the
             /// slabs between them when `extrude` (#2698). An empty `from` or `to` is left to the
             /// command: the body's reach along the plane's normal.
@@ -1961,6 +1970,7 @@ impl Dialog {
                 Kind::MeshReduce { mode: 0, count: String::new(), percentage: "50".into(), replace_source: false },
                 vec![SelInput::new("Mesh body", BODIES, false)],
             ),
+            "mesh.cut" => crate::dialogs_mesh_cut::dialog(),
             "mesh.section_stack" => Dialog::new(
                 Kind::MeshSectionStack { from: String::new(), to: String::new(), spacing: length_default(s, "1"), extrude: false },
                 vec![SelInput::new("Mesh body", BODIES, false), SelInput::new("Plane", PLANES | PLANAR_FACES, false)],
@@ -2867,6 +2877,7 @@ impl Dialog {
                 | Kind::Draft { .. }
                 | Kind::Mirror
                 | Kind::Split { .. }
+                | Kind::MeshCut { .. }
                 | Kind::Rib { .. }
                 | Kind::Emboss { .. }
                 | Kind::ReplaceFace
@@ -5626,6 +5637,7 @@ fn title(k: &Kind) -> &'static str {
         Kind::Material { .. } => "PHYSICAL MATERIAL",
         Kind::Midplane { .. } => "MIDPLANE",
         Kind::MeshConvert { .. } => "CONVERT MESH",
+        Kind::MeshCut { .. } => "CUT MESH",
         Kind::MeshReduce { .. } => "REDUCE MESH",
         Kind::MeshSectionStack { .. } => "SECTION STACK",
         Kind::Construct { title, .. } => title,
@@ -6537,7 +6549,7 @@ fn stored_input_reference_key(d: &Dialog, index: usize) -> Option<&'static str> 
     {
         return keys.get(index).copied();
     }
-    if matches!(d.kind, Kind::Mirror) && index == 1 {
+    if matches!(d.kind, Kind::Mirror | Kind::MeshCut { .. }) && index == 1 {
         return Some("plane");
     }
     if matches!(d.kind, Kind::PartingDraft { .. }) && index == 0 {
@@ -13223,6 +13235,21 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             }
             ("mesh.reduce", params)
         }
+        Kind::MeshCut { keep, flip, cap } => {
+            need(0, "the mesh body")?;
+            let body = match sels(d, 0).first() {
+                Some(Sel::Body { name }) => name.clone(),
+                _ => return Err("pick the mesh body to cut".into()),
+            };
+            let plane = match d.extra.get("plane") {
+                Some(saved) => saved.clone(),
+                None => {
+                    need(1, "the cutting plane")?;
+                    plane_arg(app, sels(d, 1).first())?
+                }
+            };
+            ("mesh.cut", crate::dialogs_mesh_cut::params(&body, plane, *keep, *flip, *cap))
+        }
         Kind::MeshSectionStack { from, to, spacing, extrude } => {
             need(0, "the mesh body")?;
             need(1, "the first plane")?;
@@ -18049,6 +18076,15 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                     }
                 }
             }
+            d
+        }
+        FeatureKind::MeshCut { plane, flip, keep, cap, .. } => {
+            let mut d = start("mesh.cut")?;
+            d.kind = crate::dialogs_mesh_cut::kind_of(*keep, *flip, *cap);
+            if let Some(inp) = d.inputs.first_mut() {
+                inp.items = crate::dialogs_mesh_cut::body_of(&f.kind).into_iter().collect();
+            }
+            refill_plane_input(s, &mut d, f.component, plane, 1, "plane");
             d
         }
         FeatureKind::Split { body, plane_trim: Some(trim), .. } => {

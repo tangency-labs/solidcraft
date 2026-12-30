@@ -397,7 +397,8 @@ pub fn cut_mesh(
     fill: Option<impl mesh_cut::cap::Fill>,
 ) -> Result<(mesh_cut::Cut, mesh_cut::cap::Capped)> {
     let stop = cancel::is_cancelled;
-    let mut cut = mesh_cut::cut(source, origin, normal, keep, limit, stop).map_err(error::status)?;
+    let mut cut =
+        mesh_cut::cut(source, origin, normal, keep, limit, stop).map_err(error::status)?;
     let capped = match fill {
         Some(fill) => {
             mesh_cut::cap::cap(&mut cut, normal, limit, stop, fill).map_err(error::status)?

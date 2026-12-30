@@ -244,6 +244,8 @@ pub struct Built {
     pub casts: Option<Vec<Aabb3>>,
     /// The members of a previewed Frame Member (`dialogs_frame::centrelines`).
     pub centrelines: Vec<crate::dialogs_frame::Centreline>,
+    /// What a previewed Cut Mesh found (`dialogs_mesh_cut::found`).
+    pub(crate) mesh_cut: Option<crate::dialogs_mesh_cut::Found>,
     /// The cable routes of the solved pose; `None` leaves the model's own lines in view.
     pub routes: Option<Vec<(String, Vec<Vec3>)>>,
     /// The model the preview evaluated, with the commands it ran and the design's revision: OK
@@ -506,6 +508,8 @@ pub struct PreviewState {
     pub mirror_ok_set: Option<(u64, bool)>,
     /// The members of the previewed Frame Member, for Remove Tube in its dialog.
     pub centrelines: Vec<crate::dialogs_frame::Centreline>,
+    /// What a previewed Cut Mesh found (`dialogs_mesh_cut::found`).
+    pub(crate) mesh_cut: Option<crate::dialogs_mesh_cut::Found>,
     /// The sampled lines of a joint preview (including an empty set if none resolve).
     pub routes: Option<Vec<(String, Vec<Vec3>)>>,
     /// Flange corners from the successful preview of the current inputs only.
@@ -776,6 +780,7 @@ impl PreviewState {
         self.directions.clear();
         self.axes.clear();
         self.centrelines.clear();
+        self.mesh_cut = None;
         self.flange_corners.clear();
         self.sketches.clear();
         self.busy = false;
@@ -919,6 +924,7 @@ impl PreviewState {
                 self.axes = b.axes;
                 self.set_pose(b.joints);
                 self.centrelines = b.centrelines;
+                self.mesh_cut = b.mesh_cut;
                 self.flange_corners = if self.error.is_none() { b.flange_corners } else { Vec::new() };
                 self.flange_faces = if self.error.is_none() { b.flange_faces } else { Vec::new() };
                 self.hovered_corner = None;
@@ -978,6 +984,7 @@ impl PreviewState {
                 self.axes.clear();
                 self.pose = None;
                 self.centrelines.clear();
+                self.mesh_cut = None;
             }
         }
     }
@@ -1998,6 +2005,7 @@ fn compute_whole_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors, 
         b.grown = Some(grown.clone());
     }
     b.centrelines = crate::dialogs_frame::centrelines(&p);
+    crate::dialogs_mesh_cut::note(&mut b, &shown, &p);
     b.placed = combine_freedom(cmds, &p);
     b.align_motion = crate::dialogs_align::world_motion(s, &p, cmds);
     if let Some((command, params)) = cmds.first() {
@@ -2300,6 +2308,7 @@ fn preview_scene(sc: GpuScene) -> Built {
         align_motion: None,
         casts: None,
         centrelines: Vec::new(),
+        mesh_cut: None,
         routes: None,
         evaluated: None,
     }
@@ -2933,6 +2942,7 @@ fn build_scene(
         align_motion: None,
         casts: Some(casts),
         centrelines: Vec::new(),
+        mesh_cut: None,
         routes: None,
         evaluated: None,
     }
@@ -3710,6 +3720,7 @@ mod tests {
             align_motion: None,
             casts: None,
             centrelines: Vec::new(),
+            mesh_cut: None,
             routes: None,
             evaluated: None,
         }

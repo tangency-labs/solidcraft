@@ -1271,6 +1271,8 @@ fn control_role(command: &str, label: &str) -> Option<egui::accesskit::Role> {
         "Animate" => Role::Button,
         "Ratio" if command.starts_with("joint.") && command != "joint.motion_link" => return None,
         "Method" if command == "mesh.convert" => Role::ComboBox,
+        "ui.mesh_cut.keep" => Role::ComboBox,
+        "ui.mesh_cut.flip" | "ui.mesh_cut.cap" => Role::CheckBox,
         "Chamfer Type" | "ui.trim" | "ui.surface_chamfer_reference" if matches!(command, "surface.fillet" | "surface.chamfer") => Role::ComboBox,
         _ => Role::TextInput,
     })
@@ -1616,6 +1618,7 @@ form_case!(offset_plane, "construct.plane.offset", ["Distance"]);
 form_case!(midplane, "construct.plane.midplane", []);
 form_case!(mesh_convert, "mesh.convert", ["Method", "Tolerance"]);
 form_case!(mesh_reduce, "mesh.reduce", ["Target", "Retained percentage"]);
+form_case!(mesh_cut, "mesh.cut", ["ui.mesh_cut.keep", "ui.mesh_cut.flip", "ui.mesh_cut.cap"]);
 
 #[test]
 fn mesh_reduce_builds_exactly_one_valid_target() {

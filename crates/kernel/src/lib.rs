@@ -295,10 +295,10 @@ pub use solidcraft_kernel_api::{DomeRefusal, DomeShape};
 pub use solidcraft_kernel_api::{
     FileMaterial, ImportCheckProgress, ImportCheckStage, ImportCheckWait, ImportIssue, IssueKind, LeftOut, PartShape, StepMetadata, StepNode,
 };
-/// A mesh cut's sides, contours and what stays open, as values, in every build.
-pub use solidcraft_kernel_api::{MeshCut, MeshCutKeep, MeshCutOpen, MeshCutRim};
 /// An import kept as records, its bodies and the cache of its digest, as values, in every build.
 pub use solidcraft_kernel_api::{ImportRecords, RecordBody, RecordMesh, RecordsDigest, SharedRecords, StepReadMode};
+/// A mesh cut's sides, contours and what stays open, as values, in every build.
+pub use solidcraft_kernel_api::{MeshCut, MeshCutKeep, MeshCutOpen, MeshCutRim};
 /// A sweep path through 3D sketch curves and its pieces, kernel-api's, in every build.
 pub use solidcraft_kernel_api::{PATH_JOIN, PointPath, PointPiece};
 /// What an import made of the file's parts, over this build's check of them.

@@ -102,6 +102,7 @@ pub mod dialogs_insert_design;
 pub mod dialogs_insert_drawing;
 pub mod dialogs_library;
 pub mod dialogs_living_hinge;
+mod dialogs_mesh_cut;
 pub mod dialogs_midsurface;
 pub mod dialogs_motion;
 pub mod dialogs_move;
@@ -3101,6 +3102,13 @@ impl SolveApp {
                         );
                     }
                 }
+                // The dialog said why; the piece is there, open where it could not be filled.
+                "mesh.cut" => {
+                    if let Some(open) = v.get("open").and_then(Value::as_array).filter(|open| !open.is_empty()) {
+                        let language = solidcraft_ui_text::Locale::for_language(&self.preferences.language);
+                        self.set_status(language.format("ui.mesh_cut.left_open", &[("count", &open.len().to_string())]), false);
+                    }
+                }
                 // Sections left without a slab are drawn like the others: say so, and why.
                 "mesh.section_stack" => {
                     let mut left = v
@@ -5251,6 +5259,7 @@ impl SolveApp {
                         FeatureKind::Import { .. } => language.text("ui.feature_kind.import"),
                         FeatureKind::MeshImport { .. } => language.text("ui.feature_kind.mesh_import"),
                         FeatureKind::MeshConvert { .. } => language.text("ui.feature_kind.mesh_convert"),
+                        FeatureKind::MeshCut { .. } => language.text("ui.feature_kind.mesh_cut"),
                         FeatureKind::MeshReduce { .. } => language.text("ui.feature_kind.mesh_reduce"),
                         FeatureKind::Repair { .. } => language.text("ui.feature_kind.repair"),
                         FeatureKind::Align { .. } => language.text("ui.feature_kind.align"),

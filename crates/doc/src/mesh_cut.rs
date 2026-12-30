@@ -41,8 +41,9 @@ impl MeshCutReport {
     /// The middle of the cut's longest contour, where its direction is shown.
     pub fn middle(&self) -> Option<Vec3> {
         let points = &self.rims.iter().max_by_key(|rim| rim.points.len())?.points;
-        let bounds = points.iter().fold(None, |all: Option<(Vec3, Vec3)>, p| Some(all.map_or((*p, *p), |(lo, hi)| (lo.min(*p), hi.max(*p)))));
-        bounds.map(|(lo, hi)| (lo + hi) / 2.0)
+        let mut bounds = cad_geom::Aabb3::EMPTY;
+        points.iter().for_each(|p| bounds.add(*p));
+        (!bounds.is_empty()).then(|| bounds.center())
     }
 }
 

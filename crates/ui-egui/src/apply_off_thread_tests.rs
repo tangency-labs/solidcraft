@@ -864,6 +864,44 @@ fn a_section_stack_is_computed_beside_the_window() {
     assert_eq!(sketches, 4, "0.001, 10.001, 20.001 and 29.999");
 }
 
+/// #37755: OK works out a mesh cut beside the window, which goes on drawing. Cancel while it does
+/// leaves the design as it was; let through, the cut is one undo step.
+#[test]
+fn a_mesh_cut_is_computed_beside_the_window_and_can_be_cancelled() {
+    let mut h = crate::preselect_tests::mesh_conversion_harness();
+    h.app.home.open = false;
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    let level = h.app.run("construct.plane.offset", json!({"plane": "XY", "offset": 10, "name": "Level"})).unwrap()["feature"].as_u64();
+    let (design, undo) = (h.app.session.doc.to_json(), h.app.session.undo.len());
+    for cancel in [true, false] {
+        h.app.session.selection = vec![solidcraft_engine::Sel::Body { name: "Mesh".into() }];
+        h.app.start("mesh.cut");
+        h.frames(2);
+        h.app.dialog.as_mut().expect("the Cut Mesh dialog").inputs[1].items =
+            vec![solidcraft_engine::Sel::Plane { name: "Level".into(), feature: level }];
+        let (finish, gate) = std::sync::mpsc::channel();
+        h.app.apply_gate = Some(std::sync::Arc::new(std::sync::Mutex::new(gate)));
+        h.step(&json!({"click":{"handle":"dialog:OK"}})).unwrap();
+        assert!(h.app.applying.is_some(), "computing beside the window");
+        h.frames(3);
+        if cancel {
+            h.step(&json!({"click":{"handle":"dialog:Cancel"}})).unwrap();
+        }
+        finish.send(()).unwrap();
+        until_applied(&mut h);
+        h.app.apply_gate = None;
+        if cancel {
+            crate::dialogs::cancel(&mut h.app);
+            h.frames(2);
+            assert_eq!((h.app.session.doc.to_json(), h.app.session.undo.len()), (design.clone(), undo));
+        } else {
+            assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+            assert_eq!(h.app.session.undo.len(), undo + 1);
+            assert_eq!(h.app.session.model.state().bodies.len(), 3);
+        }
+    }
+}
+
 /// An imported 10 × 20 × 30 box mesh, selected, with the Convert Mesh dialog open on it.
 fn imported_mesh_for_conversion() -> Harness {
     use solidcraft_engine::doc::{Document, FeatureKind, MeshData};

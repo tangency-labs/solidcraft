@@ -9006,8 +9006,8 @@ fn mesh_context_menu_opens_tools_on_the_named_mesh() {
     h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5, "body_name": "Solid"})).unwrap();
     let mesh = Target::Body { name: "Mesh".into() };
     let solid = Target::Body { name: "Solid".into() };
-    assert!(!items(&h.app, &solid).iter().any(|i| matches!(i.id.as_str(), "mesh.convert" | "mesh.reduce")));
-    for id in ["mesh.convert", "mesh.reduce"] {
+    assert!(!items(&h.app, &solid).iter().any(|i| matches!(i.id.as_str(), "mesh.convert" | "mesh.reduce" | "mesh.cut")));
+    for id in ["mesh.convert", "mesh.reduce", "mesh.cut"] {
         // A menu opened on a browser row uses that row, not an unrelated selection.
         h.app.session.selection = vec![Sel::Body { name: "Solid".into() }];
         let menu = items(&h.app, &mesh);
@@ -9020,7 +9020,7 @@ fn mesh_context_menu_opens_tools_on_the_named_mesh() {
     }
     h.app.session.selection = vec![Sel::Body { name: "Mesh".into() }];
     let viewport = items(&h.app, &Target::Viewport);
-    for id in ["mesh.convert", "mesh.reduce"] {
+    for id in ["mesh.convert", "mesh.reduce", "mesh.cut"] {
         assert!(viewport.iter().any(|i| i.id == id && i.enabled), "{id}");
     }
 }
@@ -9047,6 +9047,140 @@ fn convert_mesh_asks_for_the_body_and_converts_the_selected_one() {
     assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
     let state = h.app.session.model.state();
     assert!(!state.body("Mesh").unwrap().body.is_mesh(), "rebuilt as faces");
+}
+
+/// #37755: Cut Mesh takes the selected mesh body and a plane. Its preview finds the loop of the cut
+/// and, with Fill the cut, the triangles that close it, hides the mesh body its pieces lie in, and
+/// follows the plane, the side kept and the way the plane faces. OK makes the pieces in one undo
+/// step and leaves the mesh body. Edit Feature opens with what was saved and changes it.
+#[test]
+fn cut_mesh_previews_the_cut_and_makes_the_kept_sides() {
+    use solidcraft_engine::doc::{FeatureKind, MeshCutKeep};
+    let settle = |h: &mut crate::scenario::Harness| {
+        let ctx = egui::Context::default();
+        let stuck = std::time::Instant::now() + std::time::Duration::from_secs(300);
+        loop {
+            crate::preview::update(&mut h.app, &ctx);
+            if !h.app.preview.busy {
+                break;
+            }
+            assert!(std::time::Instant::now() < stuck, "no preview");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    };
+    let set = |h: &mut crate::scenario::Harness, keep: usize, flip: bool, cap: bool| {
+        h.app.dialog.as_mut().unwrap().kind = Kind::MeshCut { keep, flip, cap };
+    };
+    let mut h = mesh_conversion_harness();
+    let level = h.app.run("construct.plane.offset", json!({"plane": "XY", "offset": 10, "name": "Level"})).unwrap()["feature"].as_u64();
+    let before = (h.app.session.doc.to_json(), h.app.session.undo.len());
+    h.app.session.selection = vec![Sel::Body { name: "Mesh".into() }];
+    h.app.start("mesh.cut");
+    h.frames(1);
+    let d = h.app.dialog.as_mut().expect("the Cut Mesh dialog");
+    assert_eq!(d.inputs[0].items, vec![Sel::Body { name: "Mesh".into() }]);
+    assert!(matches!(d.kind, Kind::MeshCut { keep: 0, flip: false, cap: false }), "{:?}", d.kind);
+    assert!(d.previews());
+    // OK with no plane is refused in the dialog, and nothing is made.
+    h.step(&json!({"key":"Enter"})).unwrap();
+    assert!(h.app.dialog.is_some(), "no plane yet");
+    h.app.dialog.as_mut().unwrap().inputs[1].items = vec![Sel::Plane { name: "Level".into(), feature: level }];
+    settle(&mut h);
+    let found = h.app.preview.mesh_cut.clone().expect("what the cut found");
+    assert_eq!((found.loops, found.cap_triangles, found.open), (1, 0, [0; 4]));
+    // The sides' two triangles each, divided into three by the cut.
+    assert_eq!((found.positive, found.negative), (Some(14), Some(14)));
+    assert!(found.rims.iter().all(|rim| rim.closed && rim.points.iter().all(|p| (p.z - 10.0).abs() < 1e-9)));
+    assert_eq!(found.facing, [(Vec3::new(5.0, 10.0, 10.0), Vec3::Z)]);
+    assert!(h.app.preview.replaced.contains(&"Mesh".to_string()), "the mesh body would cover its pieces");
+    // Drawn with its summary, in a frame of the window.
+    h.frames(2);
+    set(&mut h, 1, false, true);
+    settle(&mut h);
+    let found = h.app.preview.mesh_cut.clone().unwrap();
+    assert_eq!((found.positive.is_some(), found.negative), (true, None));
+    let fill: f64 = found.caps.iter().map(|[a, b, c]| (*b - *a).cross(*c - *a).length() / 2.0).sum();
+    assert!((fill - 200.0).abs() < 1e-9 && found.caps.len() == found.cap_triangles, "{fill}");
+    let (lines, open) = crate::dialogs_mesh_cut::report_lines(&found, true);
+    assert_eq!(lines.iter().map(|(id, _)| *id).collect::<Vec<_>>(), ["ui.mesh_cut.loops", "ui.mesh_cut.fill", "ui.mesh_cut.positive_triangles"]);
+    assert!(open.is_empty());
+    set(&mut h, 1, true, true);
+    settle(&mut h);
+    assert_eq!(h.app.preview.mesh_cut.as_ref().unwrap().facing[0].1, -Vec3::Z, "turned round");
+    // Cancelled, nothing is left of it.
+    crate::dialogs::cancel(&mut h.app);
+    settle(&mut h);
+    assert!(h.app.preview.mesh_cut.is_none());
+    assert_eq!((h.app.session.doc.to_json(), h.app.session.undo.len()), before);
+
+    h.app.session.selection = vec![Sel::Body { name: "Mesh".into() }];
+    h.app.start("mesh.cut");
+    h.frames(1);
+    h.app.dialog.as_mut().unwrap().inputs[1].items = vec![Sel::Plane { name: "Level".into(), feature: level }];
+    set(&mut h, 0, false, true);
+    settle(&mut h);
+    h.step(&json!({"key":"Enter"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+    assert_eq!(h.app.session.undo.len(), before.1 + 1);
+    let heights = |h: &crate::scenario::Harness| {
+        let state = h.app.session.model.state();
+        let height = |b: &solidcraft_engine::doc::ModelBody| b.mesh().bounds().max.z - b.mesh().bounds().min.z;
+        state.bodies.iter().map(|b| (b.name.clone(), height(b).round())).collect::<Vec<_>>()
+    };
+    let named = |rows: [(&str, f64); 3]| rows.map(|(name, z)| (name.to_string(), z)).to_vec();
+    assert_eq!(heights(&h), named([("Mesh", 30.0), ("Mesh Positive Side", 20.0), ("Mesh Negative Side", 10.0)]));
+
+    let id = h.app.session.doc.features.last().unwrap().id;
+    h.app.edit_feature(id);
+    h.frames(1);
+    let d = h.app.dialog.as_ref().expect("Edit Feature");
+    assert!(matches!(d.kind, Kind::MeshCut { keep: 0, flip: false, cap: true }), "{:?}", d.kind);
+    assert_eq!(d.inputs[0].items, vec![Sel::Body { name: "Mesh".into() }]);
+    assert_eq!(d.inputs[1].items, vec![Sel::Plane { name: "Level".into(), feature: level }]);
+    set(&mut h, 2, true, true);
+    settle(&mut h);
+    assert_eq!(h.app.preview.mesh_cut.as_ref().unwrap().facing[0].1, -Vec3::Z, "the preview of an edit too");
+    h.step(&json!({"key":"Enter"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+    assert_eq!(heights(&h).iter().map(|(_, z)| *z).collect::<Vec<_>>(), [30.0, 20.0]);
+    let saved = &h.app.session.doc.feature(id).unwrap().kind;
+    assert!(matches!(saved, FeatureKind::MeshCut { keep: MeshCutKeep::Negative, flip: true, cap: true, .. }), "{saved:?}");
+}
+
+/// A cut that runs out at an opening of the mesh can't be filled there: the dialog counts such
+/// contours and says why, and so does the status line once the pieces are made.
+#[test]
+fn cut_mesh_says_which_contours_it_cannot_fill() {
+    let mut h = mesh_conversion_harness();
+    // The box without the wall at x = 10.
+    if let solidcraft_engine::doc::FeatureKind::MeshImport { meshes, .. } = &mut h.app.session.doc_mut().features[0].kind {
+        let mesh = &mut meshes[0];
+        let open = |t: &[u32]| t.iter().all(|i| mesh.positions[3 * *i as usize] == 10.0);
+        let kept: Vec<u32> = mesh.triangles.chunks_exact(3).filter(|t| !open(t)).flatten().copied().collect();
+        mesh.triangles = kept.into();
+    }
+    h.app.session.refresh();
+    let level = h.app.run("construct.plane.offset", json!({"plane": "XY", "offset": 10, "name": "Level"})).unwrap()["feature"].as_u64();
+    h.app.session.selection = vec![Sel::Body { name: "Mesh".into() }];
+    h.app.start("mesh.cut");
+    h.frames(1);
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs[1].items = vec![Sel::Plane { name: "Level".into(), feature: level }];
+    d.kind = Kind::MeshCut { keep: 0, flip: false, cap: true };
+    let stuck = std::time::Instant::now() + std::time::Duration::from_secs(300);
+    while h.app.preview.mesh_cut.is_none() {
+        assert!(std::time::Instant::now() < stuck, "no preview: {:?}", h.app.preview.error);
+        h.frames(1);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let found = h.app.preview.mesh_cut.clone().unwrap();
+    assert_eq!((found.loops, found.cap_triangles, found.open), (0, 0, [1, 0, 0, 0]));
+    let (_, open) = crate::dialogs_mesh_cut::report_lines(&found, true);
+    assert_eq!(open, ["Contours that end at an opening of the mesh: 1"]);
+    h.step(&json!({"key":"Enter"})).unwrap();
+    let status = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+    assert_eq!(status, "Cut Mesh: contours of the cut that cannot be filled: 1");
+    assert_eq!(h.app.session.model.state().bodies.len(), 3);
 }
 
 /// #2698: Section Stack opens a dialog that takes the selected mesh body and a plane, and OK

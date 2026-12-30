@@ -211,5 +211,6 @@ construction = [
 ]
 mesh = [
   "mesh_body",
+  "mesh_cut",
   "mesh_reduce",
 ]

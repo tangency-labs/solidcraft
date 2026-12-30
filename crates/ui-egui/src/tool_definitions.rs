@@ -221,6 +221,7 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
         | Kind::Sweep { .. }
         | Kind::ConstructAuto { .. }
         | Kind::Split { .. }
+        | Kind::MeshCut { .. }
         | Kind::Thread { .. }
         | Kind::BoundaryFill { .. }
         | Kind::Align { .. }
