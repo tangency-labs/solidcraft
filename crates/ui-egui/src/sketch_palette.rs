@@ -57,9 +57,10 @@ impl SketchOpenView {
 thread_local! {
     /// The drawing line type (0 normal, 1 construction, 2 centerline) and the sketch it is for.
     static MODE: Cell<(u8, Option<u64>)> = const { Cell::new((0, None)) };
-    /// The line new curves are mirrored about, as `sketch.mirror` names it, and the sketch it is
-    /// in; `None` while Mirror while drawing is off.
-    static MIRROR: RefCell<Option<(u64, String)>> = const { RefCell::new(None) };
+    /// The line new curves are mirrored about, as `sketch.mirror` names it, with the design
+    /// ([`solidcraft_engine::Session::uid`]) and the sketch it is in; `None` while Mirror while
+    /// drawing is off.
+    static MIRROR: RefCell<Option<(u64, u64, String)>> = const { RefCell::new(None) };
 }
 
 /// Option keys and existing localized labels. The primary design rows are selected below;
@@ -256,10 +257,28 @@ fn is_straight(app: &SolveApp, id: &str) -> bool {
 }
 
 /// The line new curves are mirrored about in the sketch being edited (#15341), while Mirror while
-/// drawing is on. A line deleted since, or another sketch, leaves it off.
+/// drawing is on.
 pub fn drawing_mirror(app: &SolveApp) -> Option<String> {
-    let (sketch, line) = MIRROR.with(|c| c.borrow().clone())?;
-    (app.session.active_sketch == Some(sketch) && is_straight(app, &line)).then_some(line)
+    let (design, sketch, line) = MIRROR.with(|c| c.borrow().clone())?;
+    (app.session.uid == design && app.session.active_sketch == Some(sketch) && is_straight(app, &line)).then_some(line)
+}
+
+/// Mirror while drawing ends when its sketch is left, its line is deleted or another design comes to
+/// the front, and stays off when they come back. Asked after each command and in each frame.
+pub fn end_left_mirror(app: &SolveApp) {
+    if MIRROR.with(|c| c.borrow().is_some()) && drawing_mirror(app).is_none() {
+        MIRROR.with(|c| c.replace(None));
+    }
+}
+
+/// Does a command given `sketch` (none: the sketch being edited) draw in the sketch being edited?
+fn draws_here(app: &SolveApp, sketch: Option<&Value>) -> bool {
+    let Some(active) = app.session.active_sketch else { return false };
+    match sketch {
+        None | Some(Value::Null) => true,
+        Some(Value::String(name)) => *name == active.to_string() || app.session.doc.feature(active).is_some_and(|f| f.name == *name),
+        Some(id) => id.as_u64() == Some(active),
+    }
 }
 
 /// Switch Mirror while drawing on, about the one line or sketch axis selected, or off.
@@ -283,18 +302,18 @@ pub fn toggle_drawing_mirror(app: &mut SolveApp) {
         app.set_status(tr!(app, "sketch.mirror_drawing_needs_line"), false);
         return;
     };
-    MIRROR.with(|c| c.replace(Some((sketch, line.clone()))));
+    MIRROR.with(|c| c.replace(Some((app.session.uid, sketch, line.clone()))));
     app.set_status(tr!(app, "sketch.mirror_drawing_on"), false);
 }
 
 /// Curves and points a drawing command just made are mirrored about the chosen line, in the
 /// drawing's own undo step. Text and geometry that follows a source, such as a projected edge,
-/// are left out.
-pub fn apply_mirror(app: &mut SolveApp, id: &str, result: &Value) {
+/// are left out, and so is what a script draws in another sketch, which it names as `sketch`.
+pub fn apply_mirror(app: &mut SolveApp, id: &str, sketch: Option<&Value>, result: &Value) {
     if id == "sketch.text" || !solidcraft_engine::find_command(id).is_some_and(|c| c.tab == "SKETCH" && c.panel == "CREATE") {
         return;
     }
-    let Some(line) = drawing_mirror(app) else { return };
+    let Some(line) = drawing_mirror(app).filter(|_| draws_here(app, sketch)) else { return };
     let made = |key: &str| result["created"][key].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>();
     let entities: Vec<String> = {
         let st = crate::open_meshing::session_world(&app.session);
@@ -1776,6 +1795,56 @@ mod tests {
         toggle_drawing_mirror(&mut h.app);
         h.app.run("sketch.delete", json!({"entities":["ax"]})).unwrap();
         assert_eq!(drawing_mirror(&h.app), None, "it ends with its line");
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(drawing_mirror(&h.app), None, "and stays off when the line comes back");
+    }
+
+    /// #15341: Mirror while drawing is off in every sketch until someone turns it on: finishing the
+    /// sketch ends it, and another design's sketch of the same number never has it.
+    #[test]
+    fn mirror_while_drawing_ends_with_its_sketch_and_stays_in_its_design() {
+        let mut h = crate::scenario::Harness::new();
+        let start = |h: &mut crate::scenario::Harness| {
+            h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+            h.app.session.active_sketch.unwrap()
+        };
+        let turn_on = |h: &mut crate::scenario::Harness| {
+            h.app.session.selection = vec![Sel::Axis { name: "Y".into(), feature: None }];
+            toggle_drawing_mirror(&mut h.app);
+            h.app.session.selection.clear();
+            assert_eq!(drawing_mirror(&h.app).as_deref(), Some("y"));
+        };
+        let line = json!({"points":[[5,0],[20,0]],"infer":false});
+        // Not the axis, which the sketch keeps as a construction line once it is mirrored about.
+        let curves =
+            |h: &crate::scenario::Harness, sketch| h.app.session.doc.sketch(sketch).unwrap().curves.iter().filter(|c| !c.construction).count();
+        let first = start(&mut h);
+        turn_on(&mut h);
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("sketch.edit", json!({"sketch":first})).unwrap();
+        assert_eq!(drawing_mirror(&h.app), None, "off when the sketch is edited again");
+        h.app.run("sketch.line", line.clone()).unwrap();
+        assert_eq!(curves(&h, first), 1);
+        // What a script draws in another sketch leaves this one as it is.
+        h.app.run("sketch.finish", json!({})).unwrap();
+        let second = start(&mut h);
+        turn_on(&mut h);
+        h.app.run("sketch.line", json!({"points":[[5,0],[20,0]],"infer":false,"sketch":first})).unwrap();
+        assert_eq!((curves(&h, first), curves(&h, second)), (2, 0));
+        h.app.run("sketch.line", json!({"points":[[5,0],[20,0]],"infer":false,"sketch":second})).unwrap();
+        assert_eq!(curves(&h, second), 2, "named, the sketch being edited is mirrored as before");
+        // Another design, with a sketch of the same number.
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("sketch.edit", json!({"sketch":first})).unwrap();
+        turn_on(&mut h);
+        crate::documents::new_tab(&mut h.app);
+        assert_eq!(start(&mut h), first, "sketch numbers start again in each design");
+        assert_eq!(drawing_mirror(&h.app), None, "it stays in its own design");
+        h.app.run("sketch.line", line).unwrap();
+        assert_eq!(curves(&h, first), 1);
+        crate::documents::switch(&mut h.app, 0);
+        assert_eq!(h.app.session.active_sketch, Some(first));
+        assert_eq!(drawing_mirror(&h.app), None, "and has ended there too");
     }
 
     #[test]

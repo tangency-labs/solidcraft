@@ -968,8 +968,9 @@ Select a straight line or a sketch axis, then turn on **Mirror while drawing** u
 the Sketch Palette. Every curve and point you draw next also appears on the other side of that
 line, tied to the original by symmetry as Mirror ties it, and one undo takes both away. Lines
 drawn one after another join up on the other side too. A curve that is its own mirror image, such
-as a circle on the line, is not doubled. Text and projected edges are not mirrored. Turn the option
-off to draw on one side only; it is off in every sketch until you turn it on.
+as a circle on the line, is not doubled. Text, projected edges and 3D lines and points are not
+mirrored. Turn the option off to draw on one side only. It ends when you finish the sketch, delete the
+line or go to another design, and is off in every sketch until you turn it on.
 
 ### Reviewing mirror, pattern, and offset results
 

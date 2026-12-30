@@ -9678,8 +9678,95 @@ fn curves_mirrored_one_after_another_join_up_on_the_other_side() {
     let out = run(&mut s, "sketch.mirror", json!({"entities": [circle, "across"], "line": "ax", "join": true}));
     assert_eq!(out["curves"], json!([]), "{out}");
     assert_eq!(sketch(&s).curves.len(), count + 2);
+    // They are held as they were seen: the circle's middle on the line, the line's ends as a pair,
+    // so a line drawn on from one end has its copy start at the other.
+    let end_to_end = run(&mut s, "sketch.line", json!({"points": ["across.end", [20, 40]]}))["curves"].clone();
+    let up = run(&mut s, "sketch.mirror", json!({"entities": end_to_end, "line": "ax", "join": true}))["curves"][0].as_str().unwrap().to_string();
+    let sk = sketch(&s);
+    assert_eq!(sk.resolve_point(&format!("{up}.end")), sk.resolve_point("across.start"), "the copy starts at the line's other end");
+    let on_line = |x: &solidcraft_sketch::Constraint| matches!(x.kind, ConstraintKind::PointOnCurve { p, .. } if Some(p) == sk.resolve_point(&format!("{}.center", circle.as_str().unwrap())));
+    assert!(sk.constraints.iter().any(on_line), "the circle's middle is held on the line");
+    let report = run(&mut s, "sketch.inspect", json!({}));
+    assert_eq!(report["redundant"].as_array().map_or(0, Vec::len), 0, "{report}");
     // Mirror itself still copies whatever it is given.
     assert_eq!(run(&mut s, "sketch.mirror", json!({"entities": [circle], "line": "ax"}))["curves"].as_array().unwrap().len(), 1);
+}
+
+/// #15341: with `join`, a curve of any kind that is its own mirror image is not drawn twice, one
+/// that isn't is copied, and a curve copied once isn't copied again.
+#[test]
+fn a_joined_mirror_draws_no_curve_twice_whatever_its_kind() {
+    for (what, command, own, beside) in [
+        (
+            "conic",
+            "sketch.conic",
+            json!({"start": [-10, 0], "end": [10, 0], "apex": [0, 10], "rho": 0.5}),
+            json!({"start": [-10, 0], "end": [10, 0], "apex": [1, 10], "rho": 0.5}),
+        ),
+        (
+            "fit spline",
+            "sketch.spline.fit_point",
+            json!({"points": [[-10, 0], [-4, 6], [4, 6], [10, 0]]}),
+            json!({"points": [[-10, 0], [-4, 6], [4, 7], [10, 0]]}),
+        ),
+        (
+            "control spline",
+            "sketch.spline.control_point",
+            json!({"points": [[-10, 0], [-4, 6], [4, 6], [10, 0]]}),
+            json!({"points": [[-10, 0], [-4, 6], [4, 7], [10, 0]]}),
+        ),
+        (
+            "ellipse",
+            "sketch.ellipse",
+            json!({"center": [0, 0], "major": [20, 0], "minor_radius": 5}),
+            json!({"center": [1, 0], "major": [20, 0], "minor_radius": 5}),
+        ),
+    ] {
+        for (params, copies) in [(own, 0), (beside, 1)] {
+            let mut s = new_sketch();
+            run(&mut s, "sketch.line", json!({"points": [[0, -20], [0, 40]], "ids": ["ax"], "construction": true}));
+            let made = run(&mut s, command, params)["created"]["curves"][0].clone();
+            for copies in [copies, 0] {
+                let out = run(&mut s, "sketch.mirror", json!({"entities": [made], "line": "ax", "join": true}));
+                assert_eq!(out["curves"].as_array().unwrap().len(), copies, "{what}: {out}");
+            }
+        }
+    }
+}
+
+/// #15341: a rectangle drawn across the mirror line is tied to itself with nothing redundant, and
+/// what is drawn on from one of its corners is copied to the corner opposite.
+#[test]
+fn a_joined_mirror_ties_a_rectangle_across_the_line_without_redundancy() {
+    let mut s = new_sketch();
+    let sides = run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-15, 0], "p1": [15, 10]}))["created"]["curves"].clone();
+    let before = run(&mut s, "sketch.inspect", json!({}))["dof"].as_u64().unwrap();
+    let out = run(&mut s, "sketch.mirror", json!({"entities": sides, "line": "y", "join": true}));
+    assert_eq!(out["curves"], json!([]), "{out}");
+    let after = run(&mut s, "sketch.inspect", json!({}));
+    assert_eq!(after["dof"].as_u64().unwrap() + 1, before, "it can no longer slide sideways: {after}");
+    assert_eq!(after["redundant"].as_array().map_or(0, Vec::len), 0, "{after}");
+    let points = sketch(&s).points.len();
+    // The pair of corners whose tie would be redundant is used all the same.
+    for corner in [[15, 0], [15, 10]] {
+        let leg = run(&mut s, "sketch.line", json!({"points": [corner, [25, 5]]}))["curves"].clone();
+        run(&mut s, "sketch.mirror", json!({"entities": leg, "line": "y", "join": true}));
+    }
+    assert_eq!(sketch(&s).points.len(), points + 2, "one new corner on either side");
+}
+
+/// #15341: a point tied to its copy keeps it when it is put on the mirror line later.
+#[test]
+fn a_joined_mirror_keeps_the_copy_of_a_point_moved_onto_the_line() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, -20], [0, 40]], "ids": ["ax"], "construction": true}));
+    run(&mut s, "sketch.line", json!({"points": [[5, 0], [20, 0]], "ids": ["a"], "infer": false}));
+    let first = run(&mut s, "sketch.mirror", json!({"entities": ["a"], "line": "ax", "join": true}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "a.start", "b": "ax"}));
+    run(&mut s, "sketch.line", json!({"points": ["a.start", [20, 20]], "ids": ["b"]}));
+    let second = run(&mut s, "sketch.mirror", json!({"entities": ["b"], "line": "ax", "join": true}))["curves"][0].as_str().unwrap().to_string();
+    let sk = sketch(&s);
+    assert_eq!(sk.resolve_point(&format!("{second}.end")), sk.resolve_point(&format!("{first}.end")), "both copies start at one point");
 }
 
 #[test]

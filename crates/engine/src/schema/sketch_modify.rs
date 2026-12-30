@@ -971,8 +971,8 @@ pub struct MirrorParams {
     #[schemars(with = "MirrorLine")]
     pub line: Option<MirrorLine>,
     /// For curves mirrored one after another across one line: a point already tied to its copy
-    /// across it keeps that copy, so the copies meet as their sources do, and a line, circle, arc
-    /// or ellipse whose mirror image is already in the sketch is not copied again.
+    /// across it keeps that copy, so the copies meet as their sources do, and a curve whose mirror
+    /// image is already in the sketch is tied to it, not copied again.
     #[serde(default)]
     pub join: Option<bool>,
     /// The sketch (default: the one being edited).
