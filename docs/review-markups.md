@@ -49,6 +49,8 @@ Which face a point lies on is decided with exact geometry, the B-rep's own faces
 
 A body renamed since is found again by the feature that made it, and a face or an edge by its name among that feature's bodies, or where it was marked once its body is joined into another. A body another feature made, given a deleted body's name, does not take over its markups.
 
+[Kept measurements](kept-measurements.md) find their faces, edges and bodies with the same code.
+
 On a regenerated import, a face number can refer to a different hole. SolidCraft looks for a unique match within the identified body. It checks the saved point and available geometry (plane normal, cone, circle, arc or line). For a resized cylindrical wall it checks axis, wall side, trimmed centre and area divided by radius. For a full cylindrical wall, the current radius can differ by up to 25% from the saved one. A resized partial wall may need reattachment. Older face and edge picks without geometry require the saved name and a point still on the target. Keep the same coordinate system when replacing the model.
 
 ## Pin history

@@ -60,6 +60,11 @@ await app.request("document.saved", {document: kept.document_id, revision: kept.
 await app.request("document.import", {text: kept.text, name: "Bracket"});
 ```
 
+While several designs are open and the one shown has unsaved changes, `document.import` is not run
+unless it names that design in `document`: it would drop those changes. `file.new` and `doc.recover`
+are not run over unsaved changes at all: save the design first, or close it with `document.close` and
+`discard: true`.
+
 The 16 MiB limit on parameters applies to `document.import`'s `text`. A design that links other
 design files keeps those links as paths; the files themselves are not in `text`.
 

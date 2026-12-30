@@ -22,6 +22,9 @@ pub struct Threads;
 impl Workers for Threads {
     #[cfg(not(target_arch = "wasm32"))]
     fn run(&self, count: usize, work: &(dyn Fn() + Sync)) -> bool {
+        // The kernels the caller asks, on its threads too.
+        let kernels = solidcraft_kernel_api::asked::thread_kernels();
+        let work = || kernels.within(work);
         std::thread::scope(|scope| {
             let started: Vec<_> =
                 (0..count).filter_map(|_| std::thread::Builder::new().name("solidcraft-hlr".into()).spawn_scoped(scope, work).ok()).collect();

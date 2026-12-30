@@ -19,7 +19,7 @@
 use cad_geom::det::DetMath;
 use std::cell::OnceCell;
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use cad_values::{Seg2, Vec2, Vec3};
 use solidcraft_doc::ModelState;
@@ -104,10 +104,23 @@ impl Group {
 /// when the first view that shows it asks, and lent to the views after it that treat tangent edges
 /// alike (a view hiding them leaves them out of the body, so none covers a line on it). A view of another model
 /// state prepares its own and lends nothing. A cancelled prepare leaves nothing behind.
+///
+/// Views drawn at the same time share them (#43319): a view holds the lock while it prepares or meshes,
+/// so a body is prepared once, and never while `hlr` works out its lines.
 #[derive(Default)]
 pub struct PreparedBodies {
+    /// The state they were carried to last ([`Self::carry`]), read without the lock: the window asks
+    /// while a view prepares.
+    carried_to: Option<Arc<ModelState>>,
+    bodies: Mutex<Bodies>,
+}
+
+/// What [`PreparedBodies`] keeps.
+#[derive(Default)]
+struct Bodies {
     state: Option<Arc<ModelState>>,
-    defs: Vec<hlr::Prepared>,
+    /// Shared with the views drawing from them, so a body is only added while none is.
+    defs: Arc<Vec<hlr::Prepared>>,
     /// Per body, by its index among the state's bodies and whether its views hide tangent edges: its
     /// edge flags and its optional index in `defs`, or why it can't be drawn exact.
     bodies: BTreeMap<(usize, bool), std::result::Result<Group, Fallback>>,
@@ -236,17 +249,96 @@ impl PreparedBodies {
     /// well under a count of 200,000 kept about 7.5 GB.
     pub(crate) const KEPT_BYTES: usize = 256 << 20;
 
+    fn lock(&self) -> MutexGuard<'_, Bodies> {
+        self.bodies.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn get(&mut self) -> &mut Bodies {
+        self.bodies.get_mut().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Whether these are, or can now become, the bodies of `state`.
-    pub(super) fn serves(&mut self, state: &Arc<ModelState>) -> bool {
+    pub(super) fn serves(&self, state: &Arc<ModelState>) -> bool {
+        self.lock().serves(state)
+    }
+
+    /// What `read` reads of the projection kept for `of`.
+    pub(super) fn projection<R>(&self, of: &ProjectionOf, read: impl FnOnce(&Projection) -> R) -> Option<R> {
+        self.lock().projection(of).map(read)
+    }
+
+    /// [`Bodies::keep_projection`].
+    pub(super) fn keep_projection(&self, view: Projection) {
+        self.lock().keep_projection(view);
+    }
+
+    /// [`Bodies::meshes`]: a view that asks while another makes them waits, and draws from the same ones.
+    pub(super) fn meshes(
+        &self,
+        state: &Arc<ModelState>,
+        of: MeshesOf,
+        make: impl FnOnce(&mut KeptMeshes) -> crate::Result<(Scene, Index)>,
+    ) -> crate::Result<(Scene, Arc<Index>)> {
+        self.lock().meshes(state, of, make)
+    }
+
+    /// [`Bodies::rest`].
+    pub fn rest(&mut self) {
+        self.get().rest();
+    }
+
+    /// [`Bodies::kept_bytes`].
+    pub(crate) fn kept_bytes(&self, kind: KeptKind) -> usize {
+        self.lock().kept_bytes(kind)
+    }
+
+    /// [`Bodies::shrink`].
+    pub(crate) fn shrink(&mut self, kind: KeptKind, most: usize) {
+        self.get().shrink(kind, most);
+    }
+
+    /// [`Bodies::retained_hlr`].
+    pub(crate) fn retained_hlr(&self) -> (usize, usize) {
+        self.lock().retained_hlr()
+    }
+
+    /// [`Bodies::carry`].
+    pub fn carry(&mut self, state: &Arc<ModelState>) {
+        self.get().carry(state);
+        self.carried_to = Some(state.clone());
+    }
+
+    /// Whether they were carried to `state` last. Never waits for a view that prepares.
+    pub(crate) fn carried_to(&self, state: &Arc<ModelState>) -> bool {
+        self.carried_to.as_ref().is_some_and(|carried| Arc::ptr_eq(carried, state))
+    }
+
+    /// Runs `f` as if a view were preparing bodies on another thread, for a test of what doesn't wait.
+    #[cfg(test)]
+    pub(crate) fn while_preparing<R>(&self, f: impl FnOnce() -> R) -> R {
+        let _held = self.lock();
+        f()
+    }
+
+    /// Whether the meshes of a view's mesh projection are kept.
+    #[cfg(test)]
+    pub fn holds_meshes(&self) -> bool {
+        self.lock().meshes.is_some()
+    }
+}
+
+impl Bodies {
+    /// Whether these are, or can now become, the bodies of `state`.
+    fn serves(&mut self, state: &Arc<ModelState>) -> bool {
         Arc::ptr_eq(self.state.get_or_insert_with(|| state.clone()), state)
     }
 
-    pub(super) fn projection(&self, of: &ProjectionOf) -> Option<&Projection> {
+    fn projection(&self, of: &ProjectionOf) -> Option<&Projection> {
         self.projections.iter().find(|view| view.of == *of)
     }
 
     /// At most four views together, also charged to the sheet's overall limit.
-    pub(super) fn keep_projection(&mut self, view: Projection) {
+    fn keep_projection(&mut self, view: Projection) {
         const MAX_VIEWS: usize = 4;
         const MAX_BYTES: usize = 64 << 20;
         if view.bytes().saturating_add(MAX_VIEWS * size_of::<Projection>()) > MAX_BYTES {
@@ -277,7 +369,7 @@ impl PreparedBodies {
     /// meshes kept so far: the last view's when it asked for the same ones of `state`, and kept for
     /// the next view. The meshing is the same for every view of one scale, and on freeform bodies it
     /// is most of a view's work (#25781).
-    pub(super) fn meshes(
+    fn meshes(
         &mut self,
         state: &Arc<ModelState>,
         of: MeshesOf,
@@ -297,18 +389,18 @@ impl PreparedBodies {
     }
 
     /// Lets go of what only a view still to draw is worth keeping for: the meshes as a scene (each
-    /// body's stays, [`KeptMeshes`]), and the prepared bodies when they hold more than [`Self::KEPT_BYTES`]. What stays serves the next view of this model
+    /// body's stays, [`KeptMeshes`]), and the prepared bodies when they hold more than [`PreparedBodies::KEPT_BYTES`]. What stays serves the next view of this model
     /// state without preparing a body again or asking `hlr` for a scene it drew: a view whose scale
     /// or style changes, or a view added to the sheet.
-    pub fn rest(&mut self) {
-        self.rest_within(Self::KEPT_BYTES);
+    fn rest(&mut self) {
+        self.rest_within(PreparedBodies::KEPT_BYTES);
     }
 
-    /// [`PreparedBodies::rest`], keeping the prepared bodies while they hold at most `most` bytes.
+    /// [`Bodies::rest`], keeping the prepared bodies while they hold at most `most` bytes.
     fn rest_within(&mut self, most: usize) {
         self.meshes = None;
         if self.retained_body_bytes() > most {
-            self.defs = Vec::new();
+            self.defs = Arc::default();
             // Edge flags can serve projections that outlive their expensive trim data.
             let mut left = most;
             self.bodies.retain(|_, body| match body {
@@ -332,7 +424,7 @@ impl PreparedBodies {
     }
 
     /// The heap what is kept of `kind` holds once these rest.
-    pub(crate) fn kept_bytes(&self, kind: KeptKind) -> usize {
+    fn kept_bytes(&self, kind: KeptKind) -> usize {
         match kind {
             KeptKind::Index => self.body_meshes.index.bytes().saturating_add(self.projection_bytes()),
             KeptKind::Meshes => self.body_meshes.bytes(),
@@ -343,8 +435,8 @@ impl PreparedBodies {
 
     /// Lets go of what is kept of `kind` until it holds at most `most` bytes: the oldest meshes,
     /// indexes and scenes first, and the prepared bodies all at once (their edge flags stay while
-    /// they fit, as [`PreparedBodies::rest`] keeps them).
-    pub(crate) fn shrink(&mut self, kind: KeptKind, most: usize) {
+    /// they fit, as [`Bodies::rest`] keeps them).
+    fn shrink(&mut self, kind: KeptKind, most: usize) {
         match kind {
             KeptKind::Index => {
                 self.body_meshes.index.trim(most.saturating_sub(self.projection_bytes()));
@@ -362,18 +454,18 @@ impl PreparedBodies {
     }
 
     /// Retained HLR work, counted across the section caches as well as within each one.
-    pub(crate) fn retained_hlr(&self) -> (usize, usize) {
+    fn retained_hlr(&self) -> (usize, usize) {
         let bytes = self.retained_body_bytes();
         let lines = self.found.iter().map(|(_, drawing)| drawing.lines.len()).fold(0, usize::saturating_add);
         (bytes, lines)
     }
 
-    /// Keeps `drawing` as what `hlr` drew for `of`, within [`Self::KEPT_LINES`].
+    /// Keeps `drawing` as what `hlr` drew for `of`, within [`PreparedBodies::KEPT_LINES`].
     fn keep_found(found: &mut Vec<(FoundOf, Arc<hlr::Drawing>)>, of: FoundOf, drawing: Arc<hlr::Drawing>) {
         found.retain(|(kept, _)| *kept != of);
         found.push((of, drawing));
         let mut lines = found.iter().map(|(_, d)| d.lines.len()).fold(0usize, usize::saturating_add);
-        while lines > Self::KEPT_LINES && found.len() > 1 {
+        while lines > PreparedBodies::KEPT_LINES && found.len() > 1 {
             lines -= found.remove(0).1.lines.len();
         }
     }
@@ -384,7 +476,7 @@ impl PreparedBodies {
     /// stays prepared, or stays known as one `hlr` can't draw. A scene stays as `hlr` drew it when
     /// every body in it does. The meshes go as a scene, and so does what was prepared or meshed of
     /// bodies that changed.
-    pub fn carry(&mut self, state: &Arc<ModelState>) {
+    fn carry(&mut self, state: &Arc<ModelState>) {
         let Some(old) = self.state.clone().filter(|old| !Arc::ptr_eq(old, state)) else { return };
         self.meshes = None;
         self.projections = Vec::new();
@@ -400,7 +492,8 @@ impl PreparedBodies {
         };
         let mut defs = Vec::new();
         let mut moved: BTreeMap<usize, usize> = BTreeMap::new();
-        let mut taken: Vec<Option<hlr::Prepared>> = std::mem::take(&mut self.defs).into_iter().map(Some).collect();
+        let mut taken: Vec<Option<hlr::Prepared>> =
+            Arc::try_unwrap(std::mem::take(&mut self.defs)).unwrap_or_default().into_iter().map(Some).collect();
         self.bodies = std::mem::take(&mut self.bodies)
             .into_iter()
             .filter_map(|((index, hides), def)| {
@@ -425,7 +518,7 @@ impl PreparedBodies {
                 Some(((now, hides), def))
             })
             .collect();
-        self.defs = defs;
+        self.defs = Arc::new(defs);
         self.found = std::mem::take(&mut self.found)
             .into_iter()
             .filter_map(|(mut of, drawing)| {
@@ -434,12 +527,6 @@ impl PreparedBodies {
             })
             .collect();
         self.state = Some(state.clone());
-    }
-
-    /// Whether the meshes of a view's mesh projection are kept.
-    #[cfg(test)]
-    pub fn holds_meshes(&self) -> bool {
-        self.meshes.is_some()
     }
 }
 
@@ -467,16 +554,16 @@ pub(super) fn lines(
     request: &LineRequest,
     opts: &hlr::Options,
     edges: &Edges,
-    prepared: &mut PreparedBodies,
+    prepared: &PreparedBodies,
 ) -> Option<Exact> {
     let started = web_time::Instant::now();
     let stage = Stage::new("hidden_lines", placed.len());
     let cancel = || stage.check().is_err();
-    let mut own = PreparedBodies::default();
-    let prepared = if prepared.serves(&shown.state) { prepared } else { &mut own };
+    let own = PreparedBodies::default();
+    let prepared = if prepared.serves(&shown.state) { prepared } else { &own };
     let draw = |groups: &[std::result::Result<Group, Fallback>],
                 defs: Option<&[hlr::Prepared]>,
-                found: &mut Vec<(FoundOf, Arc<hlr::Drawing>)>,
+                prepared: &PreparedBodies,
                 made|
      -> std::result::Result<Exact, DrawError> {
         let prepare_ms = started.elapsed().as_secs_f64() * 1000.;
@@ -528,7 +615,7 @@ pub(super) fn lines(
             placed,
             indices: &indices,
             firsts: &firsts,
-            found,
+            prepared,
             reference: &reference,
             frame,
             request,
@@ -556,15 +643,21 @@ pub(super) fn lines(
     stage.check().ok()?;
     let hides = !request.tangent_edges;
     // Try the retained model-space projections before rebuilding any evicted trim data.
-    if let Some(groups) = placed
-        .iter()
-        .enumerate()
-        .filter(|(_, item)| item.first)
-        .map(|(i, _)| prepared.bodies.get(&(shown.bodies.get(i)?.index, hides)).cloned())
-        .collect::<Option<Vec<_>>>()
-    {
-        let defs = groups.iter().all(|g| !matches!(g, Ok(Group { def: None, .. }))).then_some(prepared.defs.as_slice());
-        match draw(&groups, defs, &mut prepared.found, 0) {
+    let kept = {
+        let kept = prepared.lock();
+        let groups = placed
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| item.first)
+            .map(|(i, _)| kept.bodies.get(&(shown.bodies.get(i)?.index, hides)).cloned())
+            .collect::<Option<Vec<_>>>();
+        groups.map(|groups| {
+            let defs = groups.iter().all(|g| !matches!(g, Ok(Group { def: None, .. }))).then(|| kept.defs.clone());
+            (groups, defs)
+        })
+    };
+    if let Some((groups, defs)) = kept {
+        match draw(&groups, defs.as_ref().map(|defs| defs.as_slice()), prepared, 0) {
             Ok(exact) => {
                 stage.advance(placed.len()).ok()?;
                 return Some(exact);
@@ -574,21 +667,38 @@ pub(super) fn lines(
         }
     }
 
-    let made = prepared.defs.len();
-    let groups = prepare(
-        placed,
-        shown,
-        opts,
-        hides,
-        edges,
-        &cancel,
-        &|| {
-            let _ = stage.advance(1);
-        },
-        prepared,
-    )?;
-    let made = prepared.defs.len() - made;
-    let exact = draw(&groups, Some(&prepared.defs), &mut prepared.found, made).ok()?;
+    let prepare_in = |bodies: &mut Bodies| {
+        let before = bodies.defs.len();
+        let groups = prepare(
+            placed,
+            shown,
+            opts,
+            hides,
+            edges,
+            &cancel,
+            &|| {
+                let _ = stage.advance(1);
+            },
+            bodies,
+        )?;
+        Some((groups, bodies.defs.clone(), bodies.defs.len() - before))
+    };
+    let shared = {
+        let mut bodies = prepared.lock();
+        // Another view may have prepared them all while this one waited. While one draws from them none
+        // can be added: a view that shows other bodies prepares its own, and waits for nobody.
+        let ready = |i: usize| {
+            let body = shown.bodies.get(i).and_then(|b| bodies.bodies.get(&(b.index, hides)));
+            body.is_some_and(|body| !matches!(body, Ok(Group { def: None, .. })))
+        };
+        let complete = placed.iter().enumerate().filter(|(_, item)| item.first).all(|(i, _)| ready(i));
+        if complete || Arc::get_mut(&mut bodies.defs).is_some() { Some(prepare_in(&mut bodies)?) } else { None }
+    };
+    let (prepared, (groups, defs, made)) = match shared {
+        Some(made) => (prepared, made),
+        None => (&own, prepare_in(&mut own.lock())?),
+    };
+    let exact = draw(&groups, Some(&defs), prepared, made).ok()?;
     stage.advance(placed.len()).ok()?;
     Some(exact)
 }
@@ -608,8 +718,8 @@ struct Calls<'a> {
     /// Per placement group, the index among the state's bodies of its first body, whose geometry
     /// the group shares.
     firsts: &'a [usize],
-    /// What `hlr` drew before of scenes of these bodies, and what this view has it draw.
-    found: &'a mut Vec<(FoundOf, Arc<hlr::Drawing>)>,
+    /// Keeps what `hlr` drew before of scenes of these bodies, and what this view has it draw.
+    prepared: &'a PreparedBodies,
     /// Per shown body, whether it is a reference part.
     reference: &'a [bool],
     frame: &'a ViewFrame,
@@ -667,7 +777,7 @@ impl Calls<'_> {
             axes: [self.view.x, self.view.y].map(|v| [v.x, v.y, v.z].map(f64::to_bits)).concat().try_into().unwrap_or_default(),
             opts: format!("{:?}", self.opts),
         };
-        let kept = self.found.iter().find(|(kept, _)| *kept == of).map(|(_, drawing)| drawing.clone());
+        let kept = self.prepared.lock().found.iter().find(|(kept, _)| *kept == of).map(|(_, drawing)| drawing.clone());
         let found = match kept {
             Some(found) => found,
             None => {
@@ -694,7 +804,7 @@ impl Calls<'_> {
                 exact.projection_ms += traced + crossed;
                 exact.occlusion_ms += classified + covered;
                 exact.scenes += 1;
-                PreparedBodies::keep_found(self.found, of, found.clone());
+                Bodies::keep_found(&mut self.prepared.lock().found, of, found.clone());
                 found
             }
         };
@@ -918,7 +1028,7 @@ fn prepare(
     edges: &Edges,
     cancel: &(dyn Fn() -> bool + Sync),
     done: &(dyn Fn() + Sync),
-    prepared: &mut PreparedBodies,
+    prepared: &mut Bodies,
 ) -> Option<Vec<std::result::Result<Group, Fallback>>> {
     let firsts: Vec<(usize, &Placed)> = placed.iter().enumerate().filter(|(_, item)| item.first).collect();
     let index_of = |i: usize| shown.bodies.get(i).map(|b| (b.index, hides));
@@ -1015,8 +1125,13 @@ fn prepare(
         };
         let group = match made.next().flatten() {
             Some(Some(Made::Def(def))) if def.report.edges == drawn.len() => {
-                prepared.defs.push(*def);
-                Ok(Group { def: Some(prepared.defs.len() - 1), drawn, tangent })
+                // Nothing draws from them now ([`lines`]).
+                let Some(defs) = Arc::get_mut(&mut prepared.defs) else {
+                    groups.push(Err(Fallback::Unread));
+                    continue;
+                };
+                defs.push(*def);
+                Ok(Group { def: Some(defs.len() - 1), drawn, tangent })
             }
             Some(Some(Made::Fallback(why))) => Err(why),
             Some(None) => {
@@ -1132,7 +1247,7 @@ fn in_front(reference: &[bool], hide_model: bool, boxes: &[ViewBox], drawn: &mut
 /// (a shaft's end circle in a side view) is the line it covers ([`edge_on`], #29148); another conic (a
 /// circle seen at an angle) is cut into chords within `chord` on paper, a proven bound. Anything else
 /// is chords of its polyline, sampled, as is geometry already `chorded` by [`clipped`].
-fn on_paper(geometry: &[Seg2], accuracy: CurveAccuracy, frame: &ViewFrame, chord: f64, chorded: bool) -> (Vec<Seg2>, CurveAccuracy) {
+pub(super) fn on_paper(geometry: &[Seg2], accuracy: CurveAccuracy, frame: &ViewFrame, chord: f64, chorded: bool) -> (Vec<Seg2>, CurveAccuracy) {
     let mut path: Vec<Seg2> = Vec::with_capacity(geometry.len());
     let (mut flattened, mut proven) = (chorded, !chorded);
     for seg in geometry {
@@ -1297,7 +1412,7 @@ mod tests {
         let placed = mesh_lines::placed(&s, &shown.state, |_| true, "test").unwrap();
         let ask = mesh_lines::Ask { tangent_edges: false, sources: true, tangent_joins: true };
         let edges = |item: &Placed| mesh_lines::drawn_edges(&item.body.body, &item.body.mesh(), ask);
-        let mut prepared = PreparedBodies::default();
+        let mut prepared = Bodies::default();
         assert!(prepare(&placed, &shown, &options(), true, &edges, &|| true, &|| {}, &mut prepared).is_none());
         assert!(prepared.defs.is_empty() && prepared.bodies.is_empty());
         let groups = prepare(&placed, &shown, &options(), true, &edges, &|| false, &|| {}, &mut prepared).unwrap();
@@ -1317,7 +1432,7 @@ mod tests {
         let shown = crate::drawing_view::shown(&s).unwrap();
         let placed = mesh_lines::placed(&s, &shown.state, |_| true, "test").unwrap();
         let lost = |_: &Placed| -> (Vec<bool>, Vec<bool>) { panic!("classifying lost") };
-        let mut prepared = PreparedBodies::default();
+        let mut prepared = Bodies::default();
         let groups = prepare(&placed, &shown, &options(), true, &lost, &|| false, &|| {}, &mut prepared).unwrap();
         assert!(matches!(groups.as_slice(), [Err(Fallback::Unread)]));
         assert!(prepared.defs.is_empty() && prepared.bodies.is_empty());
@@ -1342,7 +1457,7 @@ mod tests {
         let ask = mesh_lines::Ask { tangent_edges: false, sources: true, tangent_joins: true };
         let edges = |item: &Placed| mesh_lines::drawn_edges(&item.body.body, &item.body.mesh(), ask);
         let prepare_once = || {
-            let mut prepared = PreparedBodies::default();
+            let mut prepared = Bodies::default();
             prepare(&placed, &shown, &options(), false, &edges, &|| false, &|| {}, &mut prepared).unwrap();
             prepared.bodies.insert((usize::MAX, false), Err(Fallback::MeshBody));
             prepared
@@ -1387,8 +1502,8 @@ mod tests {
         let first = draw(NamedView::IsoFrontRight, "1:1", &mut prepared);
         assert_eq!((first.prepared, first.scenes), (1, 1));
         // Use a small retention budget to exercise the same eviction as a large imported body.
-        prepared.rest_within(64);
-        assert!(prepared.defs.is_empty());
+        prepared.get().rest_within(64);
+        assert!(prepared.get().defs.is_empty());
         let scaled = draw(NamedView::IsoFrontRight, "1:2", &mut prepared);
         assert_eq!((scaled.prepared, scaled.scenes), (0, 0), "scaling should do no HLR preparation or solve");
         let fresh = draw(NamedView::IsoFrontRight, "1:2", &mut PreparedBodies::default());
@@ -1399,6 +1514,48 @@ mod tests {
         let top = draw(NamedView::Top, "1:2", &mut prepared);
         assert_eq!((top.prepared, top.scenes), (1, 1));
         assert_eq!(top.drawn, draw(NamedView::Top, "1:2", &mut PreparedBodies::default()).drawn);
+    }
+
+    /// While a view draws from the prepared bodies none is added to them (#43319): a view that shows one
+    /// more prepares its own, without waiting, and draws the same lines. Once nothing draws from them
+    /// it adds the body.
+    #[test]
+    fn a_view_of_other_bodies_waits_for_no_other_view() {
+        use solidcraft_geom::drawing_view::NamedView;
+
+        let mut s = crate::Session::default();
+        for (name, x) in [("One", 0), ("Two", 50)] {
+            let p = serde_json::json!({"length": 20, "width": 20, "height": 20, "corner": [x, 0, 0], "body_name": name, "operation": "new"});
+            s.execute("solid.box", &p).unwrap();
+        }
+        let all = crate::drawing_view::shown(&s).unwrap();
+        let mut one = all.clone();
+        one.bodies.truncate(1);
+        let ask = mesh_lines::Ask { tangent_edges: false, sources: true, tangent_joins: true };
+        let edges = |item: &Placed| mesh_lines::drawn_edges(&item.body.body, &item.body.mesh(), ask);
+        let basis = NamedView::Front.basis();
+        let extents = crate::drawing_view::measure(&all, &basis).unwrap();
+        let frame = ViewFrame::new(basis, "1:1".parse().unwrap(), extents.model.center(), Vec2::ZERO).unwrap();
+        let request = LineRequest {
+            shows: extents.model,
+            hidden: true,
+            reference_hidden: false,
+            reference_hides_model: false,
+            tangent_edges: false,
+            chord_mm: super::super::CHORD_MM,
+        };
+        let draw = |shown: &ShownSet, prepared: &PreparedBodies| {
+            let placed = mesh_lines::placed(&s, &shown.state, |body| shown.bodies.len() > 1 || body.name == "One", "test").unwrap();
+            super::lines(&placed, shown, &frame, &request, &options(), &edges, prepared).unwrap()
+        };
+        let prepared = PreparedBodies::default();
+        assert_eq!(draw(&one, &prepared).prepared, 1);
+        let drawing = prepared.lock().defs.clone();
+        let beside = draw(&all, &prepared);
+        assert_eq!((beside.prepared, prepared.lock().defs.len()), (2, 1), "its own two, and the shared one stays alone");
+        assert_eq!(beside.drawn, draw(&all, &PreparedBodies::default()).drawn);
+        drop(drawing);
+        assert_eq!((draw(&all, &prepared).prepared, prepared.lock().defs.len()), (1, 2));
     }
 
     /// A view's meshes are made once for the views of one state that ask for the same ones (#25781):
@@ -1421,7 +1578,7 @@ mod tests {
             tangent_edges: true,
         };
         let (state, other) = (Arc::new(ModelState::default()), Arc::new(ModelState::default()));
-        let mut prepared = PreparedBodies::default();
+        let mut prepared = Bodies::default();
         let first = prepared.meshes(&state, of(0.05), make).unwrap().1;
         let again = prepared.meshes(&state, of(0.05), make).unwrap().1;
         assert!(made.get() == 1 && Arc::ptr_eq(&first, &again));
@@ -1452,7 +1609,7 @@ mod tests {
         let placed = mesh_lines::placed(&s, &shown.state, |_| true, "test").unwrap();
         let ask = mesh_lines::Ask { tangent_edges: false, sources: true, tangent_joins: true };
         let edges = |item: &Placed| mesh_lines::drawn_edges(&item.body.body, &item.body.mesh(), ask);
-        let mut prepared = PreparedBodies::default();
+        let mut prepared = Bodies::default();
         let reported = AtomicUsize::new(0);
         let groups = prepare(
             &placed,
@@ -1731,9 +1888,9 @@ mod tests {
         let ask = mesh_lines::Ask { tangent_edges: false, sources: true, tangent_joins: true };
         let edges = |item: &Placed| mesh_lines::drawn_edges(&item.body.body, &item.body.mesh(), ask);
 
-        let parallel = super::lines(&placed, &shown, &frame, &request, &options(), &edges, &mut PreparedBodies::default()).unwrap();
+        let parallel = super::lines(&placed, &shown, &frame, &request, &options(), &edges, &PreparedBodies::default()).unwrap();
         let serial_opts = hlr::Options { threads: 1, ..options() };
-        let serial = super::lines(&placed, &shown, &frame, &request, &serial_opts, &edges, &mut PreparedBodies::default()).unwrap();
+        let serial = super::lines(&placed, &shown, &frame, &request, &serial_opts, &edges, &PreparedBodies::default()).unwrap();
 
         assert_eq!(parallel.drawn.len(), 24);
         assert!(parallel.drawn.iter().all(Result::is_ok));
