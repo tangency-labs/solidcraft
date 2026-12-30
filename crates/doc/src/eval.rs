@@ -45101,21 +45101,23 @@ fn eval_feature_kind(
                             }
                         }
                         if !cut {
-                            return Err(DocError::Invalid(format!("`{name}` does not cut `{body}` through")));
+                            let why = LeftWhole::of(&mb.body, &tool.body, None)?.why(doc);
+                            return Err(DocError::Invalid(format!("`{name}` does not cut `{body}` through{why}")));
                         }
                         pieces = next;
                         continue;
                     }
                     // A surface body to split is cut by a solid along the solid's faces.
                     let shown = if in_frame { tool.body.clone() } else { body_in_body_frame(tool)? };
-                    let tool = if shown.is_surface() { shown } else { kernel::as_surface(&shown)? };
+                    let sheet = if shown.is_surface() { None } else { Some(kernel::as_surface(&shown)?) };
+                    let tool = sheet.as_ref().unwrap_or(&shown);
                     for piece in pieces {
                         // Every piece of a surface body is one too; a closed
                         // sheet's shells close, so the body's kind decides.
                         let parts = if mb.is_surface() {
-                            kernel::split_sheet_where_it_cuts(&piece.body, &tool)?
+                            kernel::split_sheet_where_it_cuts(&piece.body, tool)?
                         } else {
-                            kernel::split_body_by_sheet_where_it_cuts(&piece.body, &tool, side)?.map(given)
+                            kernel::split_body_by_sheet_where_it_cuts(&piece.body, tool, side)?.map(given)
                         };
                         match parts {
                             Some(parts) => {
@@ -45128,7 +45130,8 @@ fn eval_feature_kind(
                         }
                     }
                     if !cut {
-                        return Err(DocError::Invalid(format!("`{name}` does not cut `{body}` through")));
+                        let why = LeftWhole::of(&mb.body, &shown, None)?.why(doc);
+                        return Err(DocError::Invalid(format!("`{name}` does not cut `{body}` through{why}")));
                     }
                     pieces = next;
                 }
@@ -45226,18 +45229,27 @@ fn eval_feature_kind(
                                         "the tool face ends inside the body, and its surface can't be continued past that edge: {why}"
                                     )));
                                 }
+                                if parts.len() < 2 {
+                                    // the faces the split tried: the whole sheet the face belongs to
+                                    let tried = kernel::whole_sheet(&shown, face)?;
+                                    let why = LeftWhole::of(&mb.body, &shown, Some(&tried))?.why(doc);
+                                    return Err(DocError::Invalid(format!("the tool face does not cut `{body}` through, even extended{why}")));
+                                }
                                 traced(parts)?
                             }
                             // The picked faces as they are, never extended (#9305).
                             crate::SplitSheet::Faces => {
-                                let faces = tool_faces
+                                let mut faces = tool_faces
                                     .iter()
                                     .map(|p| {
                                         crate::appearance::face_index_at(tb, p.0)
                                             .ok_or_else(|| DocError::Invalid(format!("no face of `{}` at a tool point", t.body)))
                                     })
                                     .collect::<Result<Vec<_>>>()?;
-                                traced(kernel::split_body_by_faces(&mb.body, &body_in_body_frame(tb)?, face, &faces)?)?
+                                faces.push(face);
+                                let shown = body_in_body_frame(tb)?;
+                                let parts = kernel::split_body_by_faces(&mb.body, &shown, face, &faces);
+                                traced(or_why_left_whole(doc, parts, &mb.body, &shown, &faces)?)?
                             }
                             // Every face of a surface body as it is (#9305). A surface body to
                             // split, a closed one too, takes the arm below, which splits a sheet
@@ -45246,7 +45258,9 @@ fn eval_feature_kind(
                                 if tool_bodies.is_empty() && tool_body_features.is_empty() && !mb.is_surface() && tb.body.is_surface() =>
                             {
                                 let faces: Vec<usize> = (0..tb.body.face_count()).collect();
-                                traced(kernel::split_body_by_faces(&mb.body, &body_in_body_frame(tb)?, face, &faces)?)?
+                                let shown = body_in_body_frame(tb)?;
+                                let parts = kernel::split_body_by_faces(&mb.body, &shown, face, &faces);
+                                traced(or_why_left_whole(doc, parts, &mb.body, &shown, &faces)?)?
                             }
                             // A solid (#2588), or several bodies, each whole and as it is (#13303): each in
                             // turn cuts the pieces it crosses into closed solids and leaves the others,
@@ -50664,6 +50678,82 @@ fn split_by_plane_traced(input: &Traced, plane: &Plane) -> Result<Vec<Traced>> {
     }
     Ok(parts)
 }
+
+/// How a splitting tool that leaves a body whole lies to it (#36522).
+enum LeftWhole {
+    /// This far from the body, in mm.
+    Clear(f64),
+    /// Inside it, away from its faces.
+    Within,
+    /// Round it, away from its faces.
+    Around,
+    /// A sheet that reaches it, but not all the way through.
+    Stops,
+    /// A solid that touches it, with all of the body on one side of its faces.
+    Touches,
+    /// Their distance can't be told.
+    Unknown,
+}
+
+impl LeftWhole {
+    /// `faces` of `tool`, or all of them, against `body`. Faces are a sheet, whatever body they are of.
+    fn of(body: &Body, tool: &Body, faces: Option<&[usize]>) -> Result<LeftWhole> {
+        let all = |b: &Body| (0..b.face_count()).collect::<Vec<_>>();
+        let sheet = faces.is_some() || tool.is_surface();
+        let of_tool = faces.map_or_else(|| all(tool), <[usize]>::to_vec);
+        Ok(match kernel::faces_closest(body, &all(body), tool, &of_tool) {
+            Ok(Some(near)) if near.distance < TOUCHING_MM => {
+                if sheet {
+                    LeftWhole::Stops
+                } else {
+                    LeftWhole::Touches
+                }
+            }
+            Ok(Some(near)) if !body.is_surface() && body.contains(near.to) => LeftWhole::Within,
+            Ok(Some(near)) if !sheet && tool.contains(near.from) => LeftWhole::Around,
+            Ok(Some(near)) => LeftWhole::Clear(near.distance),
+            Err(e @ kernel::KernelError::Stopped(_)) => return Err(e.into()),
+            Ok(None) | Err(_) => LeftWhole::Unknown,
+        })
+    }
+
+    /// The end of the message that says the tool does not cut the body through.
+    fn why(&self, doc: &Document) -> String {
+        match self {
+            LeftWhole::Clear(by) => format!(": the tool misses the body by {}", length_shown(doc, *by, || format!("{by:.3} mm"))),
+            LeftWhole::Within => ": the tool lies inside the body and reaches none of its faces".into(),
+            LeftWhole::Around => ": the whole body lies inside the tool".into(),
+            LeftWhole::Stops => ": the tool reaches the body, but does not go all the way through".into(),
+            LeftWhole::Touches => ": the tool touches the body, but the whole body is on one side of its faces".into(),
+            LeftWhole::Unknown => String::new(),
+        }
+    }
+}
+
+/// `parts` of a split by `faces` of `sheet`, or, where they were refused, the reason if it can be told: the
+/// sheet misses the body or lies inside it, or an open edge of the faces lies inside it (#36522). Any other
+/// refusal is passed on.
+fn or_why_left_whole(doc: &Document, parts: kernel::Result<Vec<Body>>, body: &Body, sheet: &Body, faces: &[usize]) -> Result<Vec<Body>> {
+    let refused = match parts {
+        Ok(parts) => return Ok(parts),
+        Err(e @ kernel::KernelError::Stopped(_)) => return Err(e.into()),
+        Err(e) => e,
+    };
+    let left = LeftWhole::of(body, sheet, Some(faces))?;
+    let why = match left {
+        LeftWhole::Clear(_) | LeftWhole::Within => left.why(doc),
+        LeftWhole::Stops => match kernel::sheet_ends_inside(body, sheet, faces) {
+            Ok(true) => ": the tool ends inside the body".into(),
+            Err(e @ kernel::KernelError::Stopped(_)) => return Err(e.into()),
+            Ok(false) | Err(_) => return Err(refused.into()),
+        },
+        _ => return Err(refused.into()),
+    };
+    Err(DocError::Invalid(format!("the tool faces do not cut the body through{why}")))
+}
+
+/// A tool nearer the body than this touches it, in mm.
+const TOUCHING_MM: f64 = 1e-5;
 
 /// [`split_by_plane_traced`] for Split Body, refused where the whole of `body` is on one side of
 /// the plane: the plane misses the body, or only touches it (it lies on one of its faces), so

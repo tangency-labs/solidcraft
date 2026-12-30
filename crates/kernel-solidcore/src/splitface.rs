@@ -1737,6 +1737,16 @@ pub fn split_body_not_continued(body: &Body, sheet: &Body, face: usize) -> Resul
     not_continued_into(&SplitTool::Face { body: sheet, face }, body, true)
 }
 
+/// Whether the sheet that faces `faces` of `sheet` make ends inside the solid `body`, so that it can't
+/// part it: an edge of its rim runs through the solid's inside
+/// ([`solidcore_ops::split::sheet_ends_inside`]).
+pub fn sheet_ends_inside(body: &Body, sheet: &Body, faces: &[usize]) -> Result<bool> {
+    body.require_brep(SPLIT_BODY)?;
+    let mesh = || KernelError::Invalid(format!("{SPLIT_BODY}: the part is a mesh body"));
+    let (form, tool) = (body.ops_body_result(SPLIT_BODY, mesh)?, sheet.ops_body_result(SPLIT_BODY, mesh)?);
+    solidcore_ops::split::sheet_ends_inside(&form.0, &tool.0, &tool.1, faces).map_err(|e| crate::body::ops_failure(SPLIT_BODY, e))
+}
+
 /// Where `plane` crosses a place at which `body` touches itself, so that it has no thickness (or
 /// no gap) there: the first such point, or `None` ([`solidcore_ops::split::touch_on_plane`]).
 pub fn touch_on_plane(body: &Body, plane: &Plane) -> Result<Option<Vec3>> {
@@ -2076,7 +2086,7 @@ fn smooth_sheet(sheet: &Body, face: usize) -> Result<Vec<usize>> {
 /// The faces of the surface body `sheet` joined to its face `face`, edge to edge, and through
 /// those faces' neighbours in turn: the whole sheet the face is part of, in face order, however
 /// its faces meet (smoothly or at a crease, #17250). Only `face` for a closed body.
-fn whole_sheet(sheet: &Body, face: usize) -> Result<Vec<usize>> {
+pub fn whole_sheet(sheet: &Body, face: usize) -> Result<Vec<usize>> {
     sheet.require_brep("a split tool")?;
     let r = sheet.record();
     if r.faces.get(face).is_none() {

@@ -1766,6 +1766,22 @@ pub fn split_body_not_continued(_body: &Body, _sheet: &Body, _face: usize) -> Re
     Ok(None)
 }
 
+/// Whether the sheet some faces make ends inside a solid: never asked in the stub build.
+///
+/// # Errors
+/// None: `false` in the stub build.
+pub fn sheet_ends_inside(_body: &Body, _sheet: &Body, _faces: &[usize]) -> Result<bool> {
+    Ok(false)
+}
+
+/// The faces of the sheet a face belongs to: the face alone in the stub build.
+///
+/// # Errors
+/// None in the stub build.
+pub fn whole_sheet(_sheet: &Body, face: usize) -> Result<Vec<usize>> {
+    Ok(vec![face])
+}
+
 /// Where a plane crosses a place at which a body touches itself: never asked in the stub build.
 ///
 /// # Errors
