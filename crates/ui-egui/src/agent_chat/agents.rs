@@ -428,6 +428,7 @@ pub const OPENAI_PRESETS: &[ApiPreset] = &[
     ApiPreset { name: "Mammouth AI", base_url: "https://api.mammouth.ai/v1" },
     ApiPreset { name: "Mistral AI", base_url: "https://api.mistral.ai/v1" },
     ApiPreset { name: "Morse", base_url: "https://inference.trymorse.ai/v1" },
+    ApiPreset { name: "Nodecode", base_url: "https://api.nodecode.ai/v1" },
     ApiPreset { name: "OpenAI", base_url: OPENAI_API_BASE },
     ApiPreset { name: "OpenClaw", base_url: "http://localhost:18789/v1" },
     ApiPreset { name: "OpenCode Go", base_url: "https://opencode.ai/zen/go/v1" },
@@ -650,6 +651,9 @@ mod tests {
         );
         assert!(!presets(Protocol::Anthropic).iter().any(|p| p.name == "Verda"));
         assert!(presets(Protocol::OpenAi).iter().any(|p| p.name == "AIGROW" && p.base_url == "https://aigrow.gg/v1" && key_safe_for(p.base_url)));
+        assert!(
+            presets(Protocol::OpenAi).iter().any(|p| p.name == "Nodecode" && p.base_url == "https://api.nodecode.ai/v1" && key_safe_for(p.base_url))
+        );
         // #11816: Google's OpenAI-compatible endpoint, with the key sent only over HTTPS.
         assert!(presets(Protocol::OpenAi).iter().any(|p| p.name == "Google Gemini"
             && p.base_url == "https://generativelanguage.googleapis.com/v1beta/openai"

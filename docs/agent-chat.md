@@ -420,10 +420,11 @@ Grok Build also supports `XAI_API_KEY` for users who choose API authentication.
   `https://generativelanguage.googleapis.com/v1beta/openai`, Hopscotch `https://api.hopscotchlabs.ai/v1`,
   LLMTR `https://llmtr.com/v1`, LM Studio `http://localhost:1234/v1`, Mammouth AI
   `https://api.mammouth.ai/v1`, Mistral AI `https://api.mistral.ai/v1`, Morse
-  `https://inference.trymorse.ai/v1`, OpenAI, OpenClaw `http://localhost:18789/v1`, OpenCode Go
-  `https://opencode.ai/zen/go/v1`, OpenRouter `https://openrouter.ai/api/v1`, Qwen
-  `https://dashscope-intl.aliyuncs.com/compatible-mode/v1`, Rapid-MLX `http://localhost:8000/v1`,
-  UnoRouter `https://api.unorouter.com/v1`, Verda `https://inference.verda.com/v1`) or a custom URL, the model name, and an optional key.
+  `https://inference.trymorse.ai/v1`, Nodecode `https://api.nodecode.ai/v1`, OpenAI, OpenClaw
+  `http://localhost:18789/v1`, OpenCode Go `https://opencode.ai/zen/go/v1`, OpenRouter
+  `https://openrouter.ai/api/v1`, Qwen `https://dashscope-intl.aliyuncs.com/compatible-mode/v1`,
+  Rapid-MLX `http://localhost:8000/v1`, UnoRouter `https://api.unorouter.com/v1`, Verda
+  `https://inference.verda.com/v1`) or a custom URL, the model name, and an optional key.
   For OpenAI models that need function tools with reasoning, turn on **Use OpenAI Responses API**
   in the agent's settings. This routes requests to `/responses` and lets the model continue
   reasoning after a tool call. Keep the base URL at `https://api.openai.com/v1` and choose a
