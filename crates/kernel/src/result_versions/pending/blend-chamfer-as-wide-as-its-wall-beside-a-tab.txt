@@ -1,1 +1,0 @@
-blend: a chamfer in an inside corner exactly as wide as the wall beside it builds where the wall's face goes on past the edge's end into a tab, where it was refused (#42144)

@@ -290,6 +290,36 @@ fn rounding_the_upright_between_unequal_rims_matches_its_mirror() {
     }
 }
 
+/// #43664. A 30 x 20 x 12 block with a 4 mm hole, its top rim rounded 5 and its bottom rim 2.5, and
+/// then its uprights rounded 5 one Fillet after another, each of which blends the earlier rounds
+/// again. The rims take what the closed form at solidcore-ops' `uprights_between_rims` gives, and
+/// every upright the same 52.881904 mm3 more, whichever comes first and however many stand already.
+#[test]
+fn uprights_between_unequal_rims_one_fillet_after_another() {
+    use std::f64::consts::PI;
+    let (k, t) = (1.0 - PI / 4.0, 5.0 / 3.0 - PI / 2.0);
+    let rims = |a: f64, b: f64| 12.0 * (600.0 - 4.0 * PI) - 100.0 * k * (a * a + b * b) + 4.0 * t * (a * a * a + b * b * b);
+    let zone = |r: f64| 25.0 * r - 10.0 * k * r * r + t * r * r * r;
+    let corner = k * (zone(5.0) + zone(2.5) + 25.0 * 4.5);
+    assert!((corner - 52.881904).abs() < 1e-6, "{corner}");
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner":[0,0,0],"length":30,"width":20,"height":12,"body_name":"P"}));
+    run(&mut s, "solid.cylinder", json!({"base":[15,10,-1],"radius":2,"height":14,"operation":"cut","targets":["P"]}));
+    for (z, radius) in [(12.0, 5.0), (0.0, 2.5)] {
+        let edges = [[15.0, 0.0, z], [30.0, 10.0, z], [15.0, 20.0, z], [0.0, 10.0, z]];
+        run(&mut s, "solid.fillet", json!({"body":"P","edges":edges,"radius":radius,"tangent_chain":false}));
+    }
+    let mut want = rims(5.0, 2.5);
+    let got = valid_volume(&mut s, "P");
+    assert!((got - want).abs() < 1e-6, "{got} against {want}");
+    for [x, y] in [[30, 20], [0, 0], [0, 20], [30, 0]] {
+        run(&mut s, "solid.fillet", json!({"body":"P","edges":[[x,y,4.75]],"radius":5,"tangent_chain":true}));
+        want -= corner;
+        let got = valid_volume(&mut s, "P");
+        assert!((got - want).abs() < 1e-6, "{x} {y}: {got} against {want}");
+    }
+}
+
 /// The equal-area G2 section has a 2 mm footprint but a minimum curvature radius
 /// about 1.2072 mm. The top loop's rolling ball cannot fit at r2; its refusal
 /// must retain that bound without offering it as a size that builds.
@@ -2869,6 +2899,29 @@ fn rounded_pocket_plate() -> Session {
 
 /// The mitre seam where the Rim's two rounds meet, at the pocket's inside corner.
 const POCKET_SEAM: [f64; 3] = [9.121320343559642, 9.121320343559642, 19.121320343559642];
+
+/// #11335: the reported steps. A 100 x 60 plate, 20 mm high, its four top edges rounded 10 mm, then
+/// its four bottom ones, then the corner 2 mm at the three places picked in the report: on its
+/// upper mitre, just below where the mitres meet, and on its lower mitre. The corner is rounded all
+/// the way up (10.942129 mm³ less, worked out in the kernel's test of it).
+#[test]
+fn the_corner_of_a_plate_with_fully_rounded_sides_takes_a_round() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-10, -450, 0], "length": 100, "width": 60, "height": 20, "body_name": "Block"}));
+    let rim = |z: f64| json!([[40, -450, z], [90, -420, z], [40, -390, z], [-10, -420, z]]);
+    for (z, name) in [(20.0, "Top"), (0.0, "Bottom")] {
+        run(&mut s, "solid.fillet", json!({"edges": rim(z), "radius": "10 mm", "body": "Block", "name": name}));
+    }
+    let before = volume(&mut s);
+    let picks = json!([
+        [-6.417231970900403, -446.41723197090045, 17.500542662473794],
+        [-10.0, -450.0, 9.95],
+        [-6.453059651191413, -446.4530596511914, 2.474462764150937]
+    ]);
+    run(&mut s, "solid.fillet", json!({"edges": picks, "radius": "2 mm", "body": "Block", "name": "Corner"}));
+    let taken = before - volume(&mut s);
+    assert!((taken - 10.942129).abs() < 2e-5, "{taken}");
+}
 
 /// #34474 review: the pocket's mitre seam picked alone, rounded 1 mm without its tangent chain.
 /// On the plate the Rim made it is refused, as in 0.69.0 and main (it has no round of its own).

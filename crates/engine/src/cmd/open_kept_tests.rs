@@ -351,6 +351,43 @@ fn a_drafted_midsurface_0_76_0_saved_with_a_window_too_small_is_kept_and_told() 
     crate::wait_for_kept_designs();
 }
 
+/// `midsurface-drafted-extruded-taper-0.76.0.sc`, saved by SolidCraft 0.76.0 (`solidcraft-cli run
+/// --save`): a 100 x 6 x 80 wall drafted 3 degrees on one side, a square window cut through it by
+/// an extrude whose taper widens it by 0.2 mm a side for each mm (16 mm wide 2 mm before the flat
+/// side, 20 mm wide 8 mm past there), and its Midsurface `Mid`. 0.76.0 cut out only what both faces
+/// show open and called the rest filled over. It opens as saved, says that Mid came out
+/// differently, and Undo shows this build's sheet with the whole window and nothing filled over.
+///
+/// The halfway plane is `y = (6 / tan 3 - z) t` with `t = tan 1.5`, `y` measured from the flat side,
+/// and the window there is the square `|x - 50|, |z - 40| <= 8 + 0.2 (y + 2)`.
+/// With `c = 8.4 + 1.2 t / tan 3` its half width at height `z` is `h(z) = c - 0.2 t z`, so it runs from
+/// `z0 = (40 - c) / (1 - 0.2 t)` to `z1 = (40 + c) / (1 + 0.2 t)`, and the sheet's area is
+/// `(100 x 80 - (z1 - z0) (h(z0) + h(z1))) / cos 1.5`.
+#[test]
+fn a_drafted_midsurface_0_76_0_saved_with_an_extruded_taper_too_small_is_kept_and_told() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/midsurface-drafted-extruded-taper-0.76.0.sc");
+    let sheet = |s: &Session| {
+        let state = s.model.state();
+        let body = &state.body("Mid").unwrap().body;
+        (solidcraft_kernel::measure(body).unwrap().area, body.edge_count())
+    };
+    let filled = |s: &Session| s.model.results.iter().filter_map(|r| r.warning.as_deref()).any(|w| w.contains("filled over"));
+    // The formula above.
+    let want = 7_693.555_918;
+    let mut window = windowed();
+    window.execute("doc.open", &json!({"path": path})).unwrap();
+    let saved = sheet(&window);
+    assert!((saved.0 - 7_720.599_057).abs() < 1e-3 && saved.1 == 8, "shown as saved: {saved:?}");
+    let said = window.settle_recheck(true).join(" ");
+    assert!(said.contains("Mid, the midsurface of Midsurface1, came out differently"), "{said}");
+    assert!((sheet(&window).0 - saved.0).abs() < 1e-9, "kept as saved");
+    window.execute("edit.undo", &json!({})).unwrap();
+    let rebuilt = sheet(&window);
+    assert!((rebuilt.0 - want).abs() < 1e-3 && rebuilt.1 == 8, "Undo shows the whole window: {rebuilt:?}");
+    assert!(!filled(&window), "nothing of the window is left to fill: {:?}", window.model.results.iter().map(|r| &r.warning).collect::<Vec<_>>());
+    crate::wait_for_kept_designs();
+}
+
 /// A 10 x 20 x 30 `Block` (`w` long) beside a 5 mm cube `Other`, saved by a build that made `Block`
 /// 40 tall: an open here keeps that one. Its path.
 fn block_saved_taller(dir: &std::path::Path) -> std::path::PathBuf {
@@ -1100,6 +1137,13 @@ fn an_edit_that_names_the_body_leaves_one_body_and_says_so() {
         // 20 mm more of the 40 x 10 section.
         assert!((volume(&s, "Slab") - (15079.545 + 8000.0)).abs() < 1e-2, "{:?}", volumes(&s));
     }
+    // Rolled back to before the feature, which makes no body then.
+    let mut s = Session::default();
+    s.execute("doc.open", &json!({"path": path})).unwrap();
+    s.execute("timeline.rollback", &json!({"position": 0})).unwrap();
+    s.execute("timeline.redefine", &plate(70.0, "Plate")).unwrap();
+    s.execute("timeline.rollback", &json!({"position": "end"})).unwrap();
+    one(&s, "Plate");
     // The reply of the command itself says it.
     let mut s = Session::default();
     s.execute("doc.open", &json!({"path": path})).unwrap();
@@ -1446,6 +1490,107 @@ fn the_remove_of_a_kept_body_takes_what_is_there() {
     crate::wait_for_kept_designs();
 }
 
+/// A piece cut off a body kept as it was saved stays when it takes another name, by Rename Body or by
+/// an edit of the cut (#44280). A 30 x 10 x 10 block cut in two by a slit from x = 18 to 20, the longer
+/// part with a notch 5 wide and 2 deep: `A`, 1800 - 100, and `A (1)`, 1000. Saved by a build that cut
+/// the notch 3 deep: `A` is kept with 1800 - 150. The piece stays through Undo and Redo, a second new
+/// name and later edits, and in the saved file. One that an edit then splits off the hidden body,
+/// called `A (1)` as that name is free again, is still hidden.
+#[test]
+fn a_piece_beside_a_kept_body_stays_under_a_new_name() {
+    let design = |depth: i32| {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"body_name": "A", "length": 30, "width": 10, "height": 10, "corner": [0, 0, 0]})).unwrap();
+        for (name, x, length, z) in [("Slit", 18, 2, -1), ("Notch", 0, 5, 10 - depth)] {
+            let (corner, size) = ([x, -1, z], [length, 12, 20]);
+            let cut =
+                json!({"name": name, "corner": corner, "length": size[0], "width": size[1], "height": size[2], "operation": "cut", "targets": ["A"]});
+            s.execute("solid.box", &cut).unwrap();
+        }
+        s
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let (now, older) = (design(2), design(3));
+    let path = with_stale_model(dir.path(), "notched.sc", &now.doc, &older.model.saved(&older.doc).unwrap());
+    let both = |s: &Session, piece: &str, when: &str| {
+        let mut bodies: Vec<_> = volumes(s).into_iter().map(|(name, v)| (name, v.round() as i64)).collect();
+        bodies.sort_by_key(|(_, v)| *v);
+        assert_eq!(bodies, [(piece.to_string(), 1000), ("A".to_string(), 1650)], "{when}");
+    };
+    let ways: [(&str, fn(&str, &str) -> Value); 2] = [
+        ("body.rename", |from, to| json!({"body": from, "name": to})),
+        ("timeline.edit", |_, to| json!({"feature": "Slit", "set": {"body_names": [to]}})),
+    ];
+    for (command, renamed) in ways {
+        let mut s = Session::default();
+        s.execute("doc.open", &json!({"path": path})).unwrap();
+        both(&s, "A (1)", command);
+        let reply = s.execute(command, &renamed("A (1)", "Offcut")).unwrap();
+        both(&s, "Offcut", command);
+        assert!(!warnings(&reply).contains("kept as it was saved"), "nothing of the kept body changed: {reply}");
+        s.execute("edit.undo", &json!({})).unwrap();
+        both(&s, "A (1)", "undone");
+        s.execute("edit.redo", &json!({})).unwrap();
+        both(&s, "Offcut", "redone");
+        s.execute(command, &renamed("Offcut", "End")).unwrap();
+        both(&s, "End", "named once more");
+
+        let saved = dir.path().join("renamed.sc");
+        s.execute("file.save_as", &json!({"path": saved})).unwrap();
+        let mut again = Session::default();
+        again.execute("doc.open", &json!({"path": saved})).unwrap();
+        both(&again, "End", "opened again");
+
+        // The notch right through the block leaves nothing at x = 0 to 5; from x = 5 on it cuts the
+        // hidden body in two.
+        for (x, pieces) in [(0, 2), (5, 3)] {
+            s.execute("timeline.edit", &json!({"feature": "Notch", "set": {"corner": [x, -1, -1]}})).unwrap();
+            let remove = s.kept_as_saved()[0].remove.unwrap();
+            assert_eq!(s.model.state_before(remove).bodies.len(), pieces, "{command}: {x}");
+            both(&s, "End", "the notch cut through");
+        }
+        let notch = s.doc.features.iter().find(|f| f.name == "Notch").unwrap().id;
+        let remove = s.kept_as_saved()[0].remove.unwrap();
+        let before = s.model.state_before(remove);
+        let new = &before.bodies.iter().find(|b| b.feature == notch).unwrap().name;
+        let Some(solidcraft_doc::FeatureKind::Remove { bodies, .. }) = s.doc.feature(remove).map(|f| &f.kind) else { panic!("Remove") };
+        assert!(new == "A (1)" && bodies.iter().any(|b| b.0 == *new), "{command}: {new}, {bodies:?}");
+    }
+    crate::wait_for_kept_designs();
+}
+
+/// Two pieces of one cut, one given a new name and the other its old one in one edit, both stay
+/// (#44280). A 30 x 10 x 10 block with a slot from x = 10 to 12 above z = 4, cut level from z = 4 to 5:
+/// the plate `A`, 1200, and on it `A (1)`, 18 x 10 x 5, and `A (2)`, 10 x 10 x 5. A notch 5 wide takes
+/// 100 of `A` from below, 50 when it was saved.
+#[test]
+fn two_pieces_beside_a_kept_body_stay_when_one_takes_the_others_name() {
+    let design = |depth: i32| {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"body_name": "A", "length": 30, "width": 10, "height": 10, "corner": [0, 0, 0]})).unwrap();
+        for (name, [x, z], [length, height]) in [("Slot", [10, 4], [2, 7]), ("Level", [-1, 4], [32, 1]), ("Notch", [0, -1], [5, 1 + depth])] {
+            let cut =
+                json!({"name": name, "corner": [x, -1, z], "length": length, "width": 12, "height": height, "operation": "cut", "targets": ["A"]});
+            s.execute("solid.box", &cut).unwrap();
+        }
+        s
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let (now, older) = (design(2), design(1));
+    let path = with_stale_model(dir.path(), "posts.sc", &now.doc, &older.model.saved(&older.doc).unwrap());
+    let three = |s: &Session, [longer, shorter]: [&str; 2], when: &str| {
+        let mut bodies: Vec<_> = volumes(s).into_iter().map(|(name, v)| (name, v.round() as i64)).collect();
+        bodies.sort_by_key(|(_, v)| *v);
+        assert_eq!(bodies, [(shorter.to_string(), 500), (longer.to_string(), 900), ("A".to_string(), 1150)], "{when}");
+    };
+    let mut s = Session::default();
+    s.execute("doc.open", &json!({"path": path})).unwrap();
+    three(&s, ["A (1)", "A (2)"], "opened");
+    s.execute("timeline.edit", &json!({"feature": "Level", "set": {"body_names": ["Long", "A (1)"]}})).unwrap();
+    three(&s, ["Long", "A (1)"], "renamed");
+    crate::wait_for_kept_designs();
+}
+
 /// The base feature Remove History leaves is no body kept as saved, though it is built the same way.
 #[test]
 fn a_base_body_from_remove_history_is_not_a_kept_one() {
@@ -1749,7 +1894,7 @@ fn a_joint_on_a_merged_face_keeps_the_saved_body() {
 
     for (face, at) in [("F5:face:11", [32.25, 20.0, 3.2]), ("F5:face:9", [32.42, 20.0, 3.06])] {
         let snap = Snap::FaceCenter { pick: Vec3::new(at[0], at[1], at[2]), face: Some(face.into()), x: None, mesh_centre: false };
-        let other = Snap::Point { point: Vec3::new(0.0, 0.0, 0.0), z: None, x: None };
+        let other = Snap::Point { point: Vec3::new(0.0, 0.0, 0.0), z: None, x: None, slot_faces: None };
         let (a, b) = (JointOrigin::new(0, snap), JointOrigin::new(0, other));
         let (faces, said) = open_rib_with(dir.path(), "joint.sc", |doc, _| {
             let joint: Joint = serde_json::from_value(json!({"id": doc.next_id, "name": "Hold", "kind": "rigid", "a": a, "b": b})).unwrap();
@@ -1820,7 +1965,7 @@ fn a_joint_on_a_divided_edge_keeps_the_saved_body() {
         (at(15.0, 0.0), None, at(15.0, 0.0), 6),
     ] {
         let snap = edge_snap(&cut.doc, &cut.model.state(), 0, pick, Some(front), corner).unwrap();
-        let other = Snap::Point { point: Vec3::new(0.0, 0.0, 0.0), z: None, x: None };
+        let other = Snap::Point { point: Vec3::new(0.0, 0.0, 0.0), z: None, x: None, slot_faces: None };
         let (a, b) = (JointOrigin::new(0, snap), JointOrigin::new(0, other));
         let mut doc = (*whole.doc).clone();
         let joint: Joint = serde_json::from_value(json!({"id": doc.next_id, "name": "Hold", "kind": "rigid", "a": a, "b": b})).unwrap();
@@ -4039,4 +4184,96 @@ fn a_window_shows_a_design_as_saved_while_left_out_features_are_evaluated() {
             opened.execute("solid.box", &json!({"corner": [50, 0, 0], "length": 1, "width": 1, "height": 1})).unwrap();
         }
     }
+}
+
+/// What the features of `s` say on their timeline rows, beside warnings: each feature's name with it.
+fn said_by_features(s: &mut Session) -> Vec<(String, String)> {
+    let reply = s.execute("document.inspect", &json!({"bodies": false, "timeline": "summary"})).unwrap();
+    let rows = reply["timeline"].as_array().or_else(|| reply["timeline"]["features"].as_array()).unwrap_or_else(|| panic!("{reply}"));
+    let texts = |f: &Value| {
+        [&f["note"], &f["notice"]["message"], &f["notice"]["action"]["label"]].map(|v| v.as_str().unwrap_or_default().to_string()).join("|")
+    };
+    rows.iter().map(|f| (f["name"].as_str().unwrap_or_default().to_string(), texts(f))).filter(|(_, said)| said != "||").collect()
+}
+
+/// The design of #44107: a Plate the Slot cuts in two, a Block the Second only touches along an edge, and a
+/// Pad with a Hole that starts 10 mm above it.
+fn design_that_says_three_things() -> Session {
+    let mut s = Session::default();
+    for (command, params) in [
+        ("solid.box", json!({"length": 60, "width": 40, "height": 20, "operation": "new", "body_name": "Plate", "name": "Plate"})),
+        (
+            "solid.box",
+            json!({"length": 5, "width": 60, "height": 40, "corner": [20, -5, -5], "operation": "cut", "targets": ["Plate"], "name": "Slot"}),
+        ),
+        (
+            "solid.box",
+            json!({"length": 20, "width": 20, "height": 20, "corner": [100, 0, 0], "operation": "new", "body_name": "Block", "name": "Block"}),
+        ),
+        (
+            "solid.box",
+            json!({"length": 20, "width": 20, "height": 20, "corner": [120, 20, 0], "operation": "join", "targets": ["Block"], "name": "Second"}),
+        ),
+        ("solid.box", json!({"length": 30, "width": 30, "height": 20, "corner": [200, 0, 0], "operation": "new", "body_name": "Pad", "name": "Pad"})),
+        ("solid.hole", json!({"position": [215, 15, 30], "direction": [0, 0, -1], "diameter": 5, "depth": 4, "name": "Hole"})),
+    ] {
+        s.execute(command, &params).unwrap_or_else(|e| panic!("{command}: {e}"));
+    }
+    s
+}
+
+/// #44107: a design opened with its saved model says what it said before it was saved: that a cut split a
+/// body, that a join kept bodies apart with the action that joins them, and that a hole's start moved. So
+/// does one whose file kept the final state only; Compute All changes none of it. A model saved without the
+/// list opens as before, and one with a damaged list is refused.
+#[test]
+fn an_opened_design_says_what_its_features_said_when_it_was_saved() {
+    let mut s = design_that_says_three_things();
+    let said = said_by_features(&mut s);
+    assert_eq!(said.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["Slot", "Second", "Hole"], "{said:?}");
+    assert!(said[0].1.contains("split `Plate` into 2 bodies") && said[1].1.ends_with("|Make one body") && said[2].1.contains("10 mm"), "{said:?}");
+
+    let saved = s.model.saved(&s.doc).unwrap();
+    let mut opened = Session::opened((*s.doc).clone(), Some(&saved));
+    assert_eq!(opened.model.last_recomputed, 0, "taken from the file");
+    assert_eq!(said_by_features(&mut opened), said);
+    // Saved again without a rebuild between, it is the same model.
+    assert_eq!(opened.model.saved(&opened.doc).unwrap().records["feature_notes"], saved.records["feature_notes"]);
+    opened.execute("timeline.compute_all", &json!({})).unwrap();
+    assert_eq!(said_by_features(&mut opened), said);
+    let mut thinned = Session::opened((*s.doc).clone(), Some(&final_state_only(&saved)));
+    assert_eq!(said_by_features(&mut thinned), said);
+
+    // As a model saved before.
+    let mut older = s.model.saved(&s.doc).unwrap();
+    older.records.as_object_mut().unwrap().remove("feature_notes");
+    for state in older.records["states"].as_array_mut().unwrap() {
+        state.as_object_mut().unwrap().remove("feature_notes");
+    }
+    let mut opened = Session::opened((*s.doc).clone(), Some(&older));
+    assert_eq!((opened.model.last_recomputed, said_by_features(&mut opened)), (0, Vec::new()));
+    // Notes of a list that isn't there, and one feature's twice.
+    let mut lost = s.model.saved(&s.doc).unwrap();
+    lost.records.as_object_mut().unwrap().remove("feature_notes");
+    assert!(solidcraft_doc::Model::adopt(&s.doc, &lost).is_err());
+    let mut twice = s.model.saved(&s.doc).unwrap();
+    let first = twice.records["feature_notes"][0].clone();
+    twice.records["feature_notes"][1] = first;
+    assert!(solidcraft_doc::Model::adopt(&s.doc, &twice).is_err());
+}
+
+/// #44107: a piece of a cut that was renamed stays one in the cut's note, by its new name and with its
+/// volume: at once, in the design opened with its saved model, and after a rebuild, which finds it by the
+/// body it was split off and not by its name.
+#[test]
+fn a_cuts_note_names_a_renamed_piece_now_opened_and_rebuilt() {
+    let mut s = design_that_says_three_things();
+    let piece = s.model.state().bodies.iter().map(|b| b.name.clone()).find(|name| name.starts_with("Plate (")).unwrap();
+    s.execute("body.rename", &json!({"body": piece, "name": "Offcut"})).unwrap();
+    let renamed = said_by_features(&mut s);
+    assert!(renamed[0].1.contains("`Offcut` (") && !renamed[0].1.contains('?') && !renamed[0].1.contains(&piece), "{renamed:?}");
+    let mut opened = Session::opened((*s.doc).clone(), Some(&s.model.saved(&s.doc).unwrap()));
+    assert_eq!(said_by_features(&mut opened), renamed);
+    opened.execute("timeline.compute_all", &json!({})).unwrap();
+    assert_eq!(said_by_features(&mut opened), renamed);
 }

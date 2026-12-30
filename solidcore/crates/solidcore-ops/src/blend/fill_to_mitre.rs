@@ -41,7 +41,7 @@ impl Planned {
     ///
     /// # Errors
     /// [`Error::ChangedMeanwhile`], `body` untouched, where another call changed it meanwhile.
-    fn install(&self, body: &Body) -> Result<()> {
+    pub(super) fn install(&self, body: &Body) -> Result<()> {
         if body.take_from_unchanged(&self.body, self.seen) {
             Ok(())
         } else {
@@ -62,18 +62,35 @@ impl Planned {
         blended: Blended,
         options: BlendOptions,
     ) -> Result<Blended> {
+        let made = self.filled_on(&self.body, body, blended, options)?;
+        self.install(body)?;
+        Ok(made)
+    }
+
+    /// [`Self::finish`] without putting the copy in the place of `original`, for rounds made on
+    /// `rounded`: [`Self::body`], or another copy of `original` that a pick's other pieces are
+    /// made on too.
+    ///
+    /// # Errors
+    /// As [`Self::finish`].
+    pub(super) fn filled_on(
+        &self,
+        rounded: &Body,
+        original: &Body,
+        blended: Blended,
+        options: BlendOptions,
+    ) -> Result<Blended> {
         let filled = if self.fills.iter().all(|(_, must)| *must) {
             None
         } else {
-            self.try_all(&blended, options)?
+            self.try_all(rounded, &blended, options)?
         };
         let made = if let Some(filled) = filled {
             filled
         } else if self.fills.iter().any(|(_, must)| *must) {
             let must = self.fills.iter().filter(|(_, must)| *must);
-            let Some(filled) = join(&self.body, &blended, must.map(|(fill, _)| fill), options)?
-            else {
-                self.check_openings(body, options)?;
+            let Some(filled) = join(rounded, &blended, must.map(|(fill, _)| fill), options)? else {
+                self.check_openings(original, rounded, options)?;
                 return Err(Error::Unsupported(
                     "a round of an inside corner ends on two faces, and its end cannot be run on to both",
                 ));
@@ -82,43 +99,46 @@ impl Planned {
         } else {
             blended
         };
-        self.check_openings(body, options)?;
-        self.install(body)?;
+        self.check_openings(original, rounded, options)?;
         Ok(made)
     }
 
-    /// [`Self::finish`] of rounds that were refused with each wall of an opening cutting on its own,
-    /// and are made with those walls cutting together ([`super::then_over_openings`]): with every
-    /// piece they lack joined on, or not at all. What an opening in a wall takes of a piece is not
-    /// lacking.
+    /// [`Self::filled_on`] of rounds that were refused with each wall of an opening cutting on its
+    /// own, and are made with those walls cutting together ([`super::then_over_openings`]): with
+    /// every piece they lack joined on, or not at all. What an opening in a wall takes of a piece is
+    /// not lacking.
     ///
     /// # Errors
-    /// A stop; the refusal where a piece is lacking and can't be joined on; and
-    /// [`Error::ChangedMeanwhile`] where another call changed `body` meanwhile; `body` is untouched.
-    pub(super) fn finish_whole(
+    /// A stop, and the refusal where a piece is lacking and can't be joined on; `original` is
+    /// untouched.
+    pub(super) fn filled_whole_on(
         &self,
-        body: &Body,
+        rounded: &Body,
+        original: &Body,
         blended: &Blended,
         options: BlendOptions,
     ) -> Result<Blended> {
         let fills: Vec<&FillToMitre> = self.fills.iter().map(|(fill, _)| fill).collect();
         let made = crate::attempts::run_opt("ops.blend.fill_to_mitre_whole", || {
-            join_whole(body, &self.body, blended, &fills, options)
+            join_whole(original, rounded, blended, &fills, options)
         })?;
-        let made = made.ok_or(Error::Unsupported(OPENING))?;
-        self.install(body)?;
-        Ok(made)
+        made.ok_or(Error::Unsupported(OPENING))
     }
 
     /// [`join`] of every piece, or `None` where that fails, what it failed with forgotten.
     ///
     /// # Errors
     /// A stop.
-    fn try_all(&self, blended: &Blended, options: BlendOptions) -> Result<Option<Blended>> {
+    fn try_all(
+        &self,
+        rounded: &Body,
+        blended: &Blended,
+        options: BlendOptions,
+    ) -> Result<Option<Blended>> {
         let failed = crate::session::failed_so_far();
         match crate::attempts::run_opt("ops.blend.fill_to_mitre", || {
             join(
-                &self.body,
+                rounded,
                 blended,
                 self.fills.iter().map(|(fill, _)| fill),
                 options,
@@ -135,7 +155,7 @@ impl Planned {
         }
     }
 
-    /// Refuses the rounds made on [`Self::body`] where an opening of a face at the corner kept them
+    /// Refuses the rounds made on `rounded` where an opening of a face at the corner kept them
     /// from ending on both flats, and they are short for certain: the opening's rim comes into the
     /// piece, part of the piece is missing, and that part lies against a wall of `original`, the
     /// body before the rounds, that is there. Where only the opening's own room is missing, the
@@ -143,11 +163,11 @@ impl Planned {
     ///
     /// # Errors
     /// A stop, and the refusal; `original` is unchanged.
-    fn check_openings(&self, original: &Body, options: BlendOptions) -> Result<()> {
+    fn check_openings(&self, original: &Body, rounded: &Body, options: BlendOptions) -> Result<()> {
         for (fill, _) in self.fills.iter().filter(|(fill, _)| !fill.rims.is_empty()) {
             let failed = crate::session::failed_so_far();
             match crate::attempts::run("ops.blend.short_at_opening", || {
-                short_at_opening(original, &self.body, fill, options)
+                short_at_opening(original, rounded, fill, options)
             }) {
                 Ok(true) => return Err(Error::Unsupported(OPENING)),
                 Ok(false) => {}

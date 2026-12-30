@@ -95,6 +95,18 @@ impl DimensionOrientation {
         }
     }
 
+    /// The axis a linear dimension measures along under this choice: Auto's is `auto`'s, which reads
+    /// where the text is; the others are the one chosen. The sketch's and the drawing's Dimension
+    /// tools share it, so a choice means the same in both (#32740).
+    pub fn axis(self, auto: impl FnOnce() -> LinearAxis) -> LinearAxis {
+        match self {
+            Self::Auto => auto(),
+            Self::Aligned => LinearAxis::Aligned,
+            Self::Horizontal => LinearAxis::Horizontal,
+            Self::Vertical => LinearAxis::Vertical,
+        }
+    }
+
     /// The message id of the choice's label.
     pub fn label_id(self) -> &'static str {
         match self {
@@ -1176,6 +1188,9 @@ thread_local! {
     /// The same by view (its window and its tile), as `DRAWN_IN` keeps the edited sketch's: a view
     /// reads its pointer before it paints, when `MODEL` holds what the view painted last drew.
     static MODEL_IN: RefCell<Vec<(egui::ViewportId, Option<u64>, Vec<ModelDim>)>> = const { RefCell::new(Vec::new()) };
+    /// The view whose values a click, a drag or a menu is about: the one being drawn, or the one drawn
+    /// last between frames. None on a sheet or a render, which show no model dimensions.
+    static MODEL_VIEW: std::cell::Cell<Option<(egui::ViewportId, Option<u64>)>> = const { std::cell::Cell::new(None) };
     /// The value box of the dimension being placed or typed, as drawn this frame.
     static DRAFT_TEXT: std::cell::Cell<Option<Rect>> = const { std::cell::Cell::new(None) };
     /// The same box when Automatic placement chose it (the Dimension tool's draft, the option
@@ -1366,9 +1381,17 @@ pub(crate) struct ModelDim {
     pub on_plane: Option<Box<(solidcraft_kernel::api::record::Plane, Vec2)>>,
 }
 
-/// Remember the finished sketches' dimensions the model view drew this frame.
+/// Remember the finished sketches' dimensions the model view drew this frame; none where a sheet or a
+/// render is shown instead of a model view.
 pub(crate) fn set_model_drawn(dims: Vec<ModelDim>) {
     MODEL.with(|m| *m.borrow_mut() = dims);
+    MODEL_VIEW.with(|v| v.set(None));
+}
+
+/// From here on the pointer is read for window `window`, painted as `tile` of it (`None` untiled):
+/// what lies under it is looked for among the values that view drew (#41118).
+pub(crate) fn read_model_view(window: egui::ViewportId, tile: Option<u64>) {
+    MODEL_VIEW.with(|v| v.set(Some((window, tile))));
 }
 
 /// Remember the finished sketches' dimensions that window `window`, painted as `tile` of it (`None`
@@ -1386,11 +1409,23 @@ pub(crate) fn set_model_drawn_in(window: egui::ViewportId, tile: Option<u64>, di
         }
     });
     set_model_drawn(dims);
+    read_model_view(window, tile);
 }
 
-/// The finished sketch's shown dimension whose value text is under a screen position.
+/// The finished sketch's shown dimension whose value text is under a screen position of the view being
+/// read ([`read_model_view`]).
 fn model_hit(pos: Pos2) -> Option<ModelDim> {
-    MODEL.with(|m| m.borrow().iter().rev().find(|x| x.text.expand(2.0).contains(pos)).cloned())
+    let (window, tile) = MODEL_VIEW.with(std::cell::Cell::get)?;
+    model_hit_in(window, tile, pos)
+}
+
+/// The one under a position of window `window`, painted as `tile` of it.
+fn model_hit_in(window: egui::ViewportId, tile: Option<u64>, pos: Pos2) -> Option<ModelDim> {
+    MODEL_IN.with(|m| {
+        let m = m.borrow();
+        let (_, _, dims) = m.iter().find(|(w, t, _)| *w == window && *t == tile)?;
+        dims.iter().rev().find(|d| d.text.expand(2.0).contains(pos)).cloned()
+    })
 }
 
 /// The annotation plane's dimension whose value text is under a screen position: (plane, id).
@@ -1401,12 +1436,7 @@ pub(crate) fn plane_dimension_at(pos: Pos2) -> Option<(u64, String)> {
 /// The annotation plane's dimension whose value text is under a position of window `window`, painted
 /// as `tile` of it: (plane, id), and where the text was drawn.
 pub(crate) fn plane_dimension_in(window: egui::ViewportId, tile: Option<u64>, pos: Pos2) -> Option<(u64, String, Rect)> {
-    MODEL_IN.with(|m| {
-        let m = m.borrow();
-        let (_, _, dims) = m.iter().find(|(w, t, _)| *w == window && *t == tile)?;
-        let d = dims.iter().rev().find(|d| d.text.expand(2.0).contains(pos)).filter(|d| d.on_plane.is_some())?;
-        Some((d.sketch, d.id.clone(), d.text))
-    })
+    model_hit_in(window, tile, pos).filter(|d| d.on_plane.is_some()).map(|d| (d.sketch, d.id, d.text))
 }
 
 /// Where each Model tile shown drew the value of dimension `id` of finished sketch or annotation
@@ -1948,12 +1978,15 @@ struct Drag {
     /// The undo history before the drag, whose steps fold into one.
     start: crate::undo_merge::GestureStart,
     press: Vec2,
-    /// How far a drawing's objects have moved (`drawing.object.move` goes by steps); in a preview
-    /// drag, the pointer's whole way.
+    /// How far a drawing's objects have moved, snapped (`drawing.object.move` goes by steps): what the
+    /// sheet shows and the release moves. In a preview drag, the whole way.
     moved: Vec2,
-    /// Shown where it goes ([`begin_preview_drag`]): `moved` is then the pointer's whole way, of
-    /// which `applied` has moved so far, while the pointer rested ([`PAUSE`]). The rest moves on
-    /// release.
+    /// The pointer's own way so far, unsnapped: [`Drag::still`] counts by it, since a snap can hold
+    /// a table on a line while the pointer goes on moving.
+    pointer: Vec2,
+    snap: Option<TableSnap>,
+    /// Shown where it goes ([`begin_preview_drag`]): of `moved`, `applied` has moved so far, while
+    /// the pointer rested ([`PAUSE`]). The rest moves on release.
     preview: bool,
     /// Whether a drag shown where it goes moves there while the pointer rests: one that shows a
     /// dimension laid out where it goes doesn't, and moves only on release.
@@ -2164,6 +2197,17 @@ impl Drag {
     }
 }
 
+/// A dragged table's snap: the lines it snaps to and its box when the drag began, both worked out
+/// once ([`snap_drag`]), so each step is a few comparisons and nothing on the sheet is rebuilt.
+#[derive(Clone, Debug)]
+struct TableSnap {
+    lines: cad_geom::EdgeSnap,
+    moving: cad_geom::Aabb2,
+    reach: f64,
+    /// The suppress-snap keys are held ([`hold_snap`]).
+    off: bool,
+}
+
 /// The undo depth, and which step is on top (by the design it keeps).
 fn undo_top(app: &SolveApp) -> (usize, usize) {
     let undo = &app.session.undo;
@@ -2298,6 +2342,8 @@ fn begin(app: &SolveApp, items: Vec<(Dragged, Vec2)>, press: Vec2, preview: bool
             start,
             press,
             moved: Vec2::ZERO,
+            pointer: Vec2::ZERO,
+            snap: None,
             preview,
             rests,
             applied: Vec2::ZERO,
@@ -2309,6 +2355,25 @@ fn begin(app: &SolveApp, items: Vec<(Dragged, Vec2)>, press: Vec2, preview: bool
             relaid: false,
             screen: None,
         })
+    });
+}
+
+/// Snap the drag just begun, of a table whose box is `moving`, onto `lines` (the drawing border's
+/// inside, the title block, the other tables), within `reach` millimetres.
+pub(crate) fn snap_drag(lines: cad_geom::EdgeSnap, moving: cad_geom::Aabb2, reach: f64) {
+    DRAG.with(|g| {
+        if let Some(drag) = g.borrow_mut().as_mut() {
+            drag.snap = Some(TableSnap { lines, moving, reach, off: false });
+        }
+    });
+}
+
+/// Whether the table being dragged leaves its lines alone for now: the suppress-snap keys are held.
+pub(crate) fn hold_snap(off: bool) {
+    DRAG.with(|g| {
+        if let Some(snap) = g.borrow_mut().as_mut().and_then(|drag| drag.snap.as_mut()) {
+            snap.off = off;
+        }
     });
 }
 
@@ -2352,11 +2417,14 @@ pub(crate) fn dragged() -> Option<Dragged> {
 /// drawing's sheet); one undo step for the whole drag.
 pub fn drag_to(app: &mut SolveApp, to: Vec2) {
     let Some(drag) = DRAG.with(|g| g.borrow().clone()) else { return };
-    let by = to - drag.press;
+    let way = to - drag.press;
+    // Back where it was pressed, nothing has moved, however near a line the table lay.
+    let snap = drag.snap.as_ref().filter(|s| !s.off && way != Vec2::ZERO);
+    let by = snap.map_or(way, |s| s.lines.snap(s.moving, way, s.reach).by);
     if drag.preview {
         // While the pointer moves, only the way: the sheet shows it. Once it rests, the way so far
         // moves, in the drag's one undo step, unless the drag doesn't rest.
-        let still = if by == drag.moved { drag.still.saturating_add(1) } else { 0 };
+        let still = if way == drag.pointer { drag.still.saturating_add(1) } else { 0 };
         let mut drag = drag;
         // A provisional design (its tab still rebuilding) queues commands to run after the
         // rebuild, where Esc can't take them back: only the release moves it, once.
@@ -2365,7 +2433,8 @@ pub fn drag_to(app: &mut SolveApp, to: Vec2) {
         }
         DRAG.with(|g| {
             if let Some(going) = g.borrow_mut().as_mut() {
-                (going.moved, going.still, going.applied, going.owned, going.stepped) = (by, still, drag.applied, drag.owned, drag.stepped);
+                (going.moved, going.pointer, going.still, going.applied, going.owned, going.stepped) =
+                    (by, way, still, drag.applied, drag.owned, drag.stepped);
             }
         });
         return;
@@ -3383,6 +3452,13 @@ fn edit_anchor_in(at: Pos2, drawable: Option<egui::Rect>, usable: Option<&crate:
     edit_anchor(at, drawable, size)
 }
 
+/// Where a box of `size` opens for a pointer at `at`: clear of the pointer and, where there is room,
+/// of every panel, as the dimension value box is. It stays in `within`, whose free part is `usable`.
+pub(crate) fn beside_pointer(at: Pos2, size: egui::Vec2, within: Rect, usable: Option<&crate::panel_runtime::HostUsableRegion>) -> Rect {
+    let opens = edit_anchor_in(at, Some(within), usable, size);
+    Rect::from_min_size(kept_in_usable(opens, size, Some(within), usable), size)
+}
+
 /// How far the dimension value box or window was dragged. Kept only while it stays open, so the
 /// next opens beside its own dimension.
 fn moved_id() -> egui::Id {
@@ -3936,16 +4012,13 @@ fn point_circle_choice(
     let circle = picks.curve(sk, c);
     let click = circle.and_then(|pick| pick.at);
     let far_along = |axis| click.is_some_and(|click| solidcraft_engine::sketch::picked_far_edge_from_point(sk, c, p, click, axis));
-    let axis = match (orientation, at) {
-        (DimensionOrientation::Horizontal, _) => LinearAxis::Horizontal,
-        (DimensionOrientation::Vertical, _) => LinearAxis::Vertical,
-        (DimensionOrientation::Auto, Some(at)) => {
+    let axis = orientation.axis(|| {
+        at.map_or(LinearAxis::Aligned, |at| {
             let far = far_along(LinearAxis::Aligned);
             let aligned = ConstraintKind::PointCircleDistance { p, c, value: 0.0, inside: false, far, axis: LinearAxis::Aligned };
             solidcraft_engine::sketch::circles_axis(sk, &aligned, at)
-        }
-        _ => LinearAxis::Aligned,
-    };
+        })
+    });
     let far = far_along(axis);
     (far || axis != tried).then(|| (circle.filter(|_| far).map(|pick| pick.entity.clone()).into_iter().collect(), axis))
 }
