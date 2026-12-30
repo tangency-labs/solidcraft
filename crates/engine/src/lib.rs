@@ -1736,6 +1736,19 @@ impl ComputedCommands {
         }
     }
 
+    /// Make these commands one undo step, named after the last of them: the first one's, which
+    /// takes the design back to before them all. In an edit that is the whole design, where the
+    /// source [`Self::coalesce_undo`] goes back to is rolled back to the edited feature.
+    pub fn one_undo_step(&mut self) {
+        let undo = &mut self.computed.undo;
+        let steps = undo.iter().map(|step| step.steps).sum();
+        let Some(label) = undo.last().map(|step| step.label.clone()) else { return };
+        undo.truncate(1);
+        if let Some(first) = undo.first_mut() {
+            (first.label, first.steps) = (label, steps);
+        }
+    }
+
     /// Whether the source design and authoring context still match this result.
     pub fn is_current(&self, session: &Session) -> bool {
         let source = &self.source;
@@ -2737,6 +2750,13 @@ pub fn section_cuts(planes: &[SectionPlane], slices: &std::collections::BTreeMap
     cuts
 }
 
+/// The box `planes` keep, where they are its three slices, one square to each world axis
+/// (`inspect.section`'s `box`, or three slices added one by one).
+pub fn section_box(planes: &[SectionPlane], slices: &std::collections::BTreeMap<u64, f64>) -> Option<geom::Aabb3> {
+    let slabs = planes.iter().map(|c| Some((c.origin, c.normal, slices.get(&c.id)?.max(SLICE_MIN_MM)))).collect::<Option<Vec<_>>>()?;
+    cad_geom::plane_geom::box_of_slabs(&slabs)
+}
+
 impl SectionPlane {
     /// The plane as (normal, d): what lies where normal·p > d is hidden.
     pub fn clip(&self) -> (Vec3, f64) {
@@ -2814,6 +2834,12 @@ impl Session {
     /// The half-spaces the section cuts with now: [`section_cuts`] of the planes on show.
     pub fn section_cuts(&self) -> Vec<SectionPlane> {
         section_cuts(&self.section, &self.section_slices)
+    }
+
+    /// The box the section is, its hidden planes counted: [`section_box`] of every plane it has.
+    pub fn section_box(&self) -> Option<geom::Aabb3> {
+        let planes: Vec<SectionPlane> = self.section.iter().chain(&self.section_hidden).copied().collect();
+        section_box(&planes, &self.section_slices)
     }
 
     pub fn set_section_state(&mut self, state: SectionState) {
@@ -5402,18 +5428,7 @@ impl Session {
         // Welds sized by expressions take the parameters' values before their beads are laid.
         self.follow_weld_expressions();
         self.model.set_background_checks(self.background_checks && !self.is_copy);
-        let evaluated = if let Some(inputs) = self.captured_drag_inputs() {
-            // Run every feature and resolve the recorded move, including its parameters.
-            // The settled joints are the only inputs left out of this evaluation. No feature
-            // reads a joint value or starts a joint here, so all fingerprints carry over.
-            let evaluated = self.model.evaluate_shared(&inputs);
-            if evaluated && self.model.fingerprinted_for(&inputs) {
-                self.model.refingerprint_shared(&self.doc, self.doc.features.len());
-            }
-            evaluated
-        } else {
-            self.model.evaluate_shared(&self.doc)
-        };
+        let evaluated = self.evaluate_with_drag();
         self.model.set_background_checks(false);
         if evaluated {
             self.evaluations = self.evaluations.saturating_add(1);
@@ -5616,13 +5631,12 @@ impl Session {
     /// find every occurrence where it is.
     fn solve_joints(&mut self) -> Option<solidcraft_doc::joints::Solution> {
         let state = self.model.state();
-        // Capture Position can produce a new model state. The free drag checked that its
-        // joints read only explicit frames. Any subsequent write (including capture sync or
-        // a changed placement) detaches the document and invalidates that proof.
+        // A capture must have verified its geometry during evaluation. A subsequent
+        // write (including capture sync) detaches the document and invalidates the proof.
         if let Some(placed) = &self.joints_settled
-            && matches!(placed.drag, DragProof::Moved | DragProof::Captured)
+            && placed.drag == DragProof::Moved
             && Arc::ptr_eq(&placed.doc, &self.doc)
-            && (placed.model.as_ptr() == Arc::as_ptr(&state) || (placed.drag == DragProof::Captured && self.assembling()))
+            && placed.model.as_ptr() == Arc::as_ptr(&state)
             && self.can_keep_drag_solution()
         {
             self.remember_placement(DragProof::Unchanged);
@@ -7164,7 +7178,14 @@ impl Session {
     /// the model ([`CommandSpec::reads_model`]) first evaluates a stale model in full, so the
     /// gesture's end (`sketch.drag_end`, or whatever runs next after an abandoned gesture) brings
     /// the model up to date before anything reads it.
+    ///
+    /// It runs on the design's own kernel ([`solidcraft_doc::kernel_stamp::RunsOn`]).
     pub fn execute(&mut self, id: &str, params: &Value) -> Result<Value> {
+        let runs_on = self.doc.runs_on.clone();
+        runs_on.run(|| self.execute_on_its_kernel(id, params))
+    }
+
+    fn execute_on_its_kernel(&mut self, id: &str, params: &Value) -> Result<Value> {
         if let Some(call) = plugin::resolve_call(self, id, params)? {
             return self.execute("plugin.run", &call);
         }
@@ -10226,6 +10247,8 @@ mod format_test_util;
 #[cfg(test)]
 mod measure_centre_tests;
 #[cfg(test)]
+mod own_kernel_tests;
+#[cfg(test)]
 mod refresh_pattern_tests;
 #[cfg(test)]
 mod snap_tests;
@@ -10666,6 +10689,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         name,
         units,
         certify_geometry,
+        runs_on,
         metadata,
         params,
         text_params,
@@ -10751,6 +10775,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         && *name == b.name
         && *units == b.units
         && *certify_geometry == b.certify_geometry
+        && *runs_on == b.runs_on
         && *metadata == b.metadata
         && *params == b.params
         && *text_params == b.text_params

@@ -31,6 +31,7 @@ pub mod feature_executive;
 pub mod fill_past_flat;
 pub mod fill_past_rim;
 pub mod fill_to_mitre;
+pub mod fill_up_rise;
 pub use solidcore_kernel::blend::fillet_classification;
 pub use solidcore_kernel::blend::fillet_cliff_overflow;
 pub mod fillet_corner;
