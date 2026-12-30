@@ -4427,8 +4427,9 @@ fn matched_pieces(
 const MAX_HALVINGS: usize = 256;
 
 /// [`same_curve_within`]'s bound on one pair of pieces: the largest distance between paired control
-/// points of [`common_pieces`], plus their rounding. `None` where they cannot be brought to one
-/// basis.
+/// points of [`common_pieces`], plus their rounding: a coordinate off by `r` moves a distance by at
+/// most `2 r` (`√3 r`), and the distance itself rounds by `γ_8` (#35649 review). `None` where they
+/// cannot be brought to one basis.
 ///
 /// # Errors
 ///
@@ -4448,17 +4449,26 @@ fn piece_bound(
         let (dx, dy, dz) = (p.x - q.x, p.y - q.y, p.z - q.z);
         worst = worst.max((dx * dx + dy * dy + dz * dz).sqrt());
     }
-    Ok(Some(worst + rounding))
+    Ok(Some((worst + 2.0 * rounding) * (1.0 + gamma(8))))
 }
 
 /// `a` on `[t0, t1]` and `b` on `[s0, s1]` (run the other way round when `reversed`) brought to one
-/// basis ([`make_compatible_exact`]), and the rounding of the difference of two of their paired
-/// control points: that of the move into the curves' own frame ([`same_curve_within`]), the
-/// extraction, the refinement and the subtraction
-/// (`γ` of `8 p + 17` operations plus four per inserted control point, of the coordinates' size
-/// in that frame: the source curves' poles as well as the pieces', since the extraction and the
-/// refinement round at the size of the poles they combine, which can be far larger than the
-/// pieces they give, #34749 review). `None` where the two cannot be brought to one basis.
+/// basis ([`make_compatible_exact`]), and the rounding of one coordinate of the difference of two of
+/// their paired control points, which is no less than that of either.
+///
+/// It is counted as `crv_deviation` counts it, with `M` the largest coordinate in the curves' own
+/// frame: the source curves' poles as well as the pieces', since the extraction and the refinement
+/// round at the size of the poles they combine, which can be far larger than the pieces they give
+/// (#34749 review). For each of the two curves (#35649 review):
+///
+/// - the move into that frame ([`same_curve_within`]): `γ_2 M`;
+/// - `I` knots inserted, at most `p` at each end by the extraction and the rest by the refinement:
+///   `γ_(12 (I + 1))` of `2 M`;
+/// - the elevation to degree `q`, where the curve is of a lower one: `γ_(8 q) M`. That is the count
+///   for a Bézier piece, so the knots inside such a curve are first inserted until it is made of
+///   them, and the elevation neither inserts nor removes any.
+///
+/// The subtraction rounds by `γ_1` of `2 M`. `None` where the two cannot be brought to one basis.
 ///
 /// # Errors
 ///
@@ -4476,8 +4486,24 @@ fn common_pieces(
     } else {
         b.extract_seg(s0, s1)?
     };
-    let before = piece_a.cpts().len() + piece_b.cpts().len();
+    let q = piece_a.degree().max(piece_b.degree());
+    let mut inserted = [2 * a.degree(), 2 * b.degree()];
     let mut pair = [piece_a, piece_b];
+    for (piece, inserted) in pair.iter_mut().zip(&mut inserted) {
+        if piece.degree() < q {
+            let missing = knots_short_of_pieces(piece);
+            if !missing.is_empty() {
+                *piece = piece.refine(&missing)?;
+                *inserted += missing.len();
+            }
+        }
+    }
+    let raised = pair.each_ref().map(|piece| piece.degree() < q);
+    // a curve of Bézier pieces gains one point a piece with each degree
+    let before = pair.each_ref().map(|piece| {
+        let (p, n) = (piece.degree(), piece.cpts().len());
+        n + (q - p) * n.saturating_sub(1).checked_div(p).unwrap_or(0)
+    });
     if crate::nurbs::crv_tool::p2::make_compatible_exact(&mut pair).is_err() {
         return Ok(None);
     }
@@ -4485,18 +4511,41 @@ fn common_pieces(
     if pa.cpts().len() != pb.cpts().len() {
         return Ok(None);
     }
-    // each control point the refinement adds is a convex combination of two others, a few
-    // roundings more on the points it moves (#34749 review)
-    let inserted = (2 * pa.cpts().len()).saturating_sub(before);
-    let ops = 8 * pa.degree() + 17 + 4 * inserted;
     let all = [a, b, pa, pb]
         .into_iter()
         .flat_map(crate::nurbs::crv_basic::Curve::cpts);
     let size = all.fold(0.0_f64, |m, p| {
         m.max(p.x.abs()).max(p.y.abs()).max(p.z.abs())
     });
-    let rounding = gamma(ops) * size;
+    let after = pa.cpts().len();
+    let mut rounding = 2.0 * gamma(1) * size;
+    for ((inserted, before), raised) in inserted.into_iter().zip(before).zip(raised) {
+        let inserted = inserted + after.saturating_sub(before);
+        let mut err = gamma(12 * (inserted + 1)) * 2.0 * size;
+        if raised {
+            err += gamma(8 * q) * (size + err);
+        }
+        rounding += err + gamma(2) * size;
+    }
     Ok(Some((pair, rounding)))
+}
+
+/// The interior knots of `c`, each as often as it is short of the degree: with them inserted, `c` is
+/// made of Bézier pieces.
+fn knots_short_of_pieces(c: &crate::nurbs::crv_basic::Curve) -> Vec<f64> {
+    let (Some(&lo), Some(&hi)) = (c.knots().first(), c.knots().last()) else {
+        return Vec::new();
+    };
+    let inside = c.knots().iter().filter(|&&t| lo < t && t < hi);
+    let inside: Vec<f64> = inside.copied().collect();
+    let runs = inside.chunk_by(|x, y| x == y);
+    runs.flat_map(|run| {
+        let short = c.degree().saturating_sub(run.len());
+        run.iter()
+            .take(1)
+            .flat_map(move |&t| std::iter::repeat_n(t, short))
+    })
+    .collect()
 }
 
 /// Not upstream (#34749): whether two rails of a cap run over one interval: their ends are the
@@ -17174,6 +17223,35 @@ mod tests {
         assert!(far(0.0).are_same(&far(0.5)));
         assert!(!one_interval(&far(0.0), &far(0.5)));
         assert!(one_interval(&far(0.0), &far(0.0)));
+    }
+
+    /// (#35649 review) The bound of two pieces counts every rounding: for a curve and itself, and for a
+    /// curve of a lower degree with knots inside and the same one raised, it is no less than what
+    /// `crv_deviation` certifies for the pieces, which counts the extraction in neither. Both are the
+    /// same curve, so the bound is rounding alone. The count before came to less than half of it.
+    #[test]
+    fn the_bound_of_two_pieces_counts_every_rounding() {
+        use crate::nurbs::crv_basic::Curve as NlCurve;
+        use crate::nurbs::crv_deviation::certified_distance;
+        let points = [
+            [0.0, 0.0, 0.0],
+            [10.0, 7.0, -3.0],
+            [20.0, -5.0, 4.0],
+            [30.0, 9.0, 1.0],
+            [40.0, 0.0, 0.0],
+        ];
+        let points = points.map(|[x, y, z]| CPoint::new(x, y, z, NOW));
+        let knots = vec![0.0, 0.0, 0.0, 0.3, 0.6, 1.0, 1.0, 1.0];
+        let low = NlCurve::new(points.to_vec(), 2, knots).unwrap();
+        let high = low.elevate_degree(1).unwrap();
+        for (a, b) in [(&high, &high), (&high, &low), (&low, &high)] {
+            let over = [0.1, 0.9];
+            let piece = |c: &NlCurve| c.extract_seg(0.1, 0.9).unwrap();
+            let certified = certified_distance(&piece(a), &piece(b)).unwrap();
+            let bound = piece_bound(a, b, over, over, false).unwrap().unwrap();
+            assert!(bound >= certified, "{bound:e}, certified {certified:e}");
+            assert!(bound < 1e-11, "{bound:e}");
+        }
     }
 
     /// Two curves from `(0, 0, 0)` to `(10, 0, 0)` that bow to either side of the line between

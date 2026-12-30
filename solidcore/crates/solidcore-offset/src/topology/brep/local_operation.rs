@@ -2768,6 +2768,9 @@ fn sound_or_healed(
             Some((B_SPLINE_CURVE_TYPE, 13)) if !trims => {
                 trims = true;
                 edit_brep(k, b, |k, b, scope| {
+                    // the gate makes the trims a body lacks on its own copy: they are made here
+                    // too, or the sharp ones among them are found there alone (#35649 review)
+                    p2::create_missing_uv_trim_curves(k, b)?;
                     // 0: an edge gets no more than the leave each has by its own tolerance
                     // (`bridges::MOST_GROWTH`), taken only for a proved gap and where clear.
                     Ok(!heal_trims_where_clear(k, b, 0.0, scope.env)?.is_empty())
@@ -8226,6 +8229,58 @@ mod tests {
             ),
             "{e}"
         );
+    }
+
+    /// (#35649 review) A sharp trim is healed also where the body does not hold it: an edge of a box
+    /// steps sideways by less than its tolerance and has no trims, so the gate makes them on its copy
+    /// and refuses their turn. The healing makes them too, and bridges them with the edge. Without
+    /// that it finds nothing to heal, and the box is refused.
+    #[test]
+    fn a_sharp_trim_the_body_lacks_is_healed() {
+        use crate::curve::curve::Curve;
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::crv_basic::Curve as Net;
+        use crate::topology::brep::p3::edit_brep;
+        use crate::topology::edge;
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0).unwrap();
+        let mut input = InputStanding::of(&b).unwrap();
+        let e = b.edge_list()[0];
+        let (curve, ivl, tolerance) = {
+            let edge = b.edge(e).unwrap();
+            let curve = edge.curve.as_ref().unwrap().clone_for_evaluation().unwrap();
+            (curve, edge.interval, edge.tolerance)
+        };
+        let line = |t: f64| curve.evaluate_point(&k, t).unwrap();
+        let (t0, t1) = (ivl.min(), ivl.max());
+        let at = 0.5 * (t0 + t1);
+        // (towards the middle of the box, square to the edge: into both its faces)
+        let along = (line(t1) - line(t0)).unitize().unwrap();
+        let inward = Vec3::new(5.0, 5.0, 5.0) - line(at);
+        let inward = (inward - along * inward.dot(along)).unitize().unwrap();
+        let near = [-2.0, -1.0, 0.0, 1.0, 2.0].map(|n| at + n * 1e-6 * (t1 - t0));
+        let knots = [&[t0; 4][..], &near, &[t1; 4]].concat();
+        let points = (0..9).map(|i| {
+            let g = (knots[i + 1] + knots[i + 2] + knots[i + 3]) / 3.0;
+            let share = [0.0, 0.0, 0.0, 0.0, 0.5].get(i).copied();
+            let share = share.unwrap_or((t1 - g) / (t1 - at));
+            let p = line(g) + inward * (0.5 * tolerance * share);
+            CPoint::new(p.x, p.y, p.z, NOW)
+        });
+        let stepped = Net::new(points.collect(), 3, knots.clone()).unwrap();
+        let stepped = Curve::from(BSplineCurve::from_nurb(stepped, 3, false));
+        edit_brep(&mut k, &mut b, |_, b, scope| {
+            edge::replace_3d_curve(b, e, Some(stepped), scope.env)
+        })
+        .unwrap();
+        for eu in edge::edgeuses(&b, e, None, None).unwrap() {
+            assert!(b.edgeuse(eu).unwrap().uv_trim_curve.is_none());
+        }
+        let refused = refuse_unsound(&mut k, &mut b, &mut input).unwrap_err();
+        let first = first_failed_test(&refused).map(|(_, test)| test);
+        assert_eq!(first, Some(13), "{refused}");
+        sound_or_healed(&mut k, &mut b, &mut input, &Cell::new(false)).unwrap();
+        assert_eq!(b.edge(e).unwrap().tolerance, tolerance);
     }
 
     /// A body whose pointer check fails is not checked further (`AssertValid` is skipped):

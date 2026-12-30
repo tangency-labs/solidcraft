@@ -146,6 +146,7 @@ struct Trims {
     of_splines: Vec<Trim>,
     /// Whether that is all of them. One of another kind (a line, a conic) turns nowhere too sharply
     /// and stands as it is beside the edge's own curve, but it cannot follow a bridge of that curve.
+    /// Nor is a bridge of that curve proved on a face whose trim is missing.
     all: bool,
 }
 
@@ -402,6 +403,8 @@ fn trims_of(k: &Kernel, b: &Brep, e: EdgeId, ends: &EdgeEnds) -> Result<Option<T
     let mut seen = BTreeSet::new();
     for eu in edge::edgeuses(b, e, None, None)? {
         let (Some(trim), Some(holder)) = eu1::uv_trim_curve(b, eu)? else {
+            // no gap would be proved on this side: the edge's own curve stays (#35649 review)
+            trims.all = false;
             continue;
         };
         if !seen.insert(holder) {
@@ -1025,6 +1028,33 @@ mod tests {
             .filter(|(now, was)| now != was);
         let wider: Vec<f64> = wider.map(|(now, _)| now).collect();
         assert_eq!(wider, [proved; 3], "the edge and its two vertices");
+        assert_eq!(s.failed(), clean);
+    }
+
+    /// (#35649 review) An edge's own curve is bridged only against the trims of all its faces. With one
+    /// of them missing its gap on that face would not be proved, so the body is left as it is; made
+    /// first, as the callers do, that trim steps like the edge, and all three are bridged. Without
+    /// this the edge took the bridge proved on the one side alone.
+    #[test]
+    fn an_edge_that_lacks_a_trim_keeps_its_own_curve() {
+        let mut s = Stepped::cube();
+        let clean = s.failed();
+        let [t0, t1] = s.range();
+        let place = 0.5 * (t0 + t1);
+        let step = (s.along(0) + s.along(1)) * (0.4 * s.tolerance());
+        s.step_edge(place, step);
+        s.step_trim(0, place, step);
+        let none = eu1::UvTrimCurveArg::Null;
+        eu1::set_uv_trim_curve(&mut s.b, s.trims[1].0, none, 0.0, true, None).unwrap();
+
+        let curve = |s: &Stepped| format!("{:?}", s.b.edge(s.e).unwrap().curve);
+        let before = curve(&s);
+        assert!(heal(&mut s).is_empty());
+        assert_eq!(curve(&s), before);
+
+        crate::topology::brep::p2::create_missing_uv_trim_curves(&s.k, &mut s.b).unwrap();
+        assert_eq!(heal(&mut s).len(), 2);
+        assert_ne!(curve(&s), before);
         assert_eq!(s.failed(), clean);
     }
 

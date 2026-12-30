@@ -494,9 +494,9 @@ records the growth on the
 body, and the general intersection curve carries no δ, so the bound is the two tolerances' sum
 (§10).
 
-A shell raises a tolerance at four places after its faces are cut, each with a proof of the
-clearance: the loop close, the trimmed edge end, the bridge over a sharp trim, and the healing
-before the final gate.
+A shell raises a tolerance at five places after its faces are cut, each with a proof of the
+clearance: the loop close, the trimmed edge end, the bridge over a sharp trim, the ends of a wide
+seam, and the healing before the final gate.
 
 The offset's loop close (`close_loop_gap` in `solidcore-offset`) is a measured
 growth of the same kind, listed here so it is not taken for a certified one. Where an offset
@@ -524,6 +524,15 @@ a bridge, the edge takes the tolerance of that move. It is installed only where 
 keeps the edited curve within it on every face of the edge, where the curve crosses no other edge
 of those faces, and where the wider tube reaches nothing but what is named here (`raise_is_clear`).
 
+A seam that the stitch welded wider than the body allows (1000 body tolerances, the check's
+largest) gets one curve midway between its two faces, and its edge the certified distance of that
+curve from both (`mate_wide_seams` in `offset_executive/wide_seams.rs`), which lowers the edge's
+tolerance. The vertices at its ends move to the middle of the curve ends that meet there, and each
+takes a little over twice the enclosed distance to them, or the edge's tolerance where that is more.
+That can be more than the vertex had, so it is kept only under the same 1000 body tolerances, and
+only where the moved ball reaches no vertex or edge of the body that it did not reach before
+(`moved_ball_is_clear`). Otherwise the seam is left as the stitch made it, which the check refuses.
+
 These clearance checks ask what a growth newly takes in. They pass over the edges that end at the
 grown vertex or edge, what its ball or tube reached before it grew, and the copies of the same corner
 or edge of the input that the neighbouring offset faces hold until they are merged. So they do not say
@@ -540,9 +549,10 @@ outward shells of a loft from a square with cut corners into a circle it is 0.00
 tolerance of 0.00002; without it they are refused. The edge's curve with its own δ, carried from
 where the two moved faces were intersected, would replace it (§10).
 
-These two raises go past `δ + ε`, and are an exception to what is said above of a construction. What
-that rule guards against is a wrong curve passed off by a wide tolerance. Here the curve is made
-anew, and its gap is no sample: an enclosure over the whole bridge proves it. It is also small: at
+The loop close's raise and the bridge's go past `δ + ε`, and are an exception to what is said above
+of a construction. What that rule guards against is a wrong curve passed off by a wide tolerance.
+Here the curve is made anew, and its gap is no sample: an enclosure over the whole bridge proves it.
+It is also small: at
 most 64 tolerances of the body for the gap at the corner, whose vertex takes twice the gap, so 128 at
 most, and for the bridge 64 tolerances of the body or 64 times the edge's own, whichever is more. Past
 that, or without the clearance, the shell is refused.
@@ -575,8 +585,10 @@ tolerance.
 8. A solid result is one closed manifold, valid at level 0, facing out (positive volume); a
    boolean's may be closed solids that touch along an edge or at a vertex.
 9. A constructed result's tolerances come from its certificates (§8); a measured gap past them is a
-   refusal or a recomputed curve, never a larger tolerance. The two raises of a shell that §8 names
-   are the exception: each to a gap that is proved, within a set most, where the tube stays clear.
+   refusal or a recomputed curve, never a larger tolerance. The raises of a shell that §8 names (the
+   loop close, the bridge over a sharp trim, the ends of a wide seam, the healing before the final
+   gate) are the exception: each to a gap that is proved, within a set most, where the grown tube or
+   ball stays clear.
 10. Imported data may be given larger tolerances only to an enclosed gap, recorded.
 11. A check is a function of the body: running it twice gives the same report, and the
     validate-only pass changes nothing (`validate_only`).
