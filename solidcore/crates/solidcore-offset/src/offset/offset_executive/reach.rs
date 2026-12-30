@@ -69,12 +69,15 @@ use crate::topology::edgeuse::{p1 as eu, p2 as eu2, p3 as eu3};
 use crate::topology::{edge, loopuse, Brep, EdgeuseId, FaceId, FaceuseId};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod crossing;
+mod deep_corner;
 mod net;
 mod opening;
 mod opening_sides;
 mod quadric;
 mod turns;
 
+pub(in crate::offset) use deep_corner::walls_past_deep_corners;
 pub(in crate::offset) use opening::{opening_crossing, smooth_openings, Held};
 
 const OP: &str = "offset::offset_executive::reach::extension_reach";
@@ -3557,6 +3560,23 @@ struct Trace {
     x0: Dv,
     foot2: Di,
     u: Dv,
+    /// Whether the quadric's function rises along `u` at the meeting before the move, where
+    /// that is told ([`crossing`]): the meeting taken is one where it does too.
+    rises: Option<bool>,
+}
+
+/// Reads a face's surface as it stands before a move, where it is told.
+type StandingOf<'a> = dyn FnMut(&Brep, Option<FaceId>) -> Result<Option<Implicit>> + 'a;
+
+/// A face's surface before a move, where it is told, and whether it stays there.
+type Stood = (Option<Implicit>, bool);
+
+impl Trace {
+    /// The same line, its meeting with a quadric taken where the quadric's function rises along
+    /// it or falls, as `rises` says.
+    fn rising(self, rises: Option<bool>) -> Self {
+        Self { rises, ..self }
+    }
 }
 
 /// The trace of the plane `(o, ν)` in the normal section of the edge at `p`, the plane
@@ -3587,6 +3607,7 @@ fn section_trace(p: Dv, t: Dv, nu: Dv, h: Di) -> Option<Trace> {
         x0,
         foot2: h * h * s / dd,
         u: d.scale(Di::constant(1.0) / length),
+        rises: None,
     })
 }
 
@@ -3629,6 +3650,7 @@ fn line_of(
         x0: pv.add(off),
         foot2: off.dot(off),
         u: d.scale(Di::constant(1.0) / det.sqrt()),
+        rises: None,
     })
 }
 
@@ -3645,6 +3667,8 @@ struct AlongLine {
     rd: Di,
     cone: bool,
     disc: Di,
+    /// [`Trace::rises`].
+    rises: Option<bool>,
 }
 
 impl AlongLine {
@@ -3658,7 +3682,21 @@ impl AlongLine {
             rd,
             cone,
             disc,
+            rises: None,
         }
+    }
+
+    /// Whether the function rises at root `i` of the formula of `positive` ([`roots`]): there it
+    /// has the slope `2 A τ + B`, which is `−sign(B) √disc` at `w / A` and `sign(B) √disc` at
+    /// `C / w`, and `±√disc` at `(−B ± √disc) / 2A`.
+    fn rises_at(positive: Option<bool>, i: usize) -> bool {
+        (positive == Some(true)) == (i == 1)
+    }
+
+    /// Whether root `i` is told to be another crossing than the one before the move.
+    fn turned(&self, positive: Option<bool>, i: usize) -> bool {
+        self.rises
+            .is_some_and(|rises| rises != Self::rises_at(positive, i))
     }
 
     /// The same over a piece, its discriminant's value enclosed by its mean-value form
@@ -3725,19 +3763,25 @@ fn along_line(q: &Implicit, line: &Trace) -> Option<AlongLine> {
                 b = b + two * defect * z0 * zd;
                 c = c + defect * z0 * z0;
             }
-            Some(AlongLine::new(a, b, c, r0, rd, true))
+            Some(AlongLine {
+                rises: line.rises,
+                ..AlongLine::new(a, b, c, r0, rd, true)
+            })
         }
         Implicit::Sphere { centre, radius } => {
             let v = line.x0.sub(Dv::constant(centre));
             let r = Di::constant(radius);
-            Some(AlongLine::new(
-                line.u.dot(line.u),
-                two * v.dot(line.u),
-                v.dot(v) - r * r,
-                Di::constant(0.0),
-                Di::constant(0.0),
-                false,
-            ))
+            Some(AlongLine {
+                rises: line.rises,
+                ..AlongLine::new(
+                    line.u.dot(line.u),
+                    two * v.dot(line.u),
+                    v.dot(v) - r * r,
+                    Di::constant(0.0),
+                    Di::constant(0.0),
+                    false,
+                )
+            })
         }
         _ => None,
     }
@@ -3851,6 +3895,11 @@ fn plan_of(line: &Trace, q: &AlongLine, quadric: &Implicit, tolerance: f64) -> P
                 _ => {}
             }
         }
+        // (solidcraft#39008) of two meetings, the one that crosses as the surfaces did; the one
+        // there is where only the other is left, which the edge's mate then refuses
+        if valid.iter().any(|&i| !q.turned(positive, i)) {
+            valid.retain(|&i| !q.turned(positive, i));
+        }
         return if !valid.is_empty() {
             Plan::Roots {
                 positive,
@@ -3959,16 +4008,18 @@ fn mean_value(over: Di, mid: Di, dt: Ivl) -> Ivl {
 
 /// The certified upper bound of the reach over a piece where a plane `(o, ν)` and a
 /// quadric meet in the edge's normal sections ([`local_extension_reach`]): the nearest root
-/// in each section, its squared distance enclosed by its mean-value form over the piece.
+/// in each section (of those that cross as `rises` says, [`Trace::rises`]), its squared distance
+/// enclosed by its mean-value form over the piece.
 fn plane_quadric_piece(
     over: (Dv, Dv),
     mid: (Dv, Dv),
     dt: Ivl,
-    plane: Tangent,
+    (plane, rises): (Tangent, Option<bool>),
     quadric: &Implicit,
     tolerance: f64,
 ) -> PieceBound {
-    let trace = |p: Dv, t: Dv| plane_trace(p, t, plane.point, plane.raw);
+    let trace =
+        |p: Dv, t: Dv| plane_trace(p, t, plane.point, plane.raw).map(|line| line.rising(rises));
     trace_quadric_piece(over, mid, dt, &trace, quadric, tolerance)
 }
 
@@ -4554,6 +4605,7 @@ fn touching_before(
 /// the nearer), so the larger bound is taken, with the larger middle value and a crossing
 /// only where every plane's is one; a plane apart adds nothing; apart where every plane is,
 /// and not decided where any plane is not.
+#[cfg(test)]
 fn radical_piece(
     over: (Dv, Dv),
     mid: (Dv, Dv),
@@ -4561,9 +4613,22 @@ fn radical_piece(
     planes: &[quadric::Radical],
     tolerance: f64,
 ) -> PieceBound {
+    radical_piece_rising(over, mid, dt, planes, None, tolerance)
+}
+
+/// [`radical_piece`], the meeting on each plane one where the quadric crosses the plane's trace
+/// as `rises` says ([`Trace::rises`]).
+fn radical_piece_rising(
+    over: (Dv, Dv),
+    mid: (Dv, Dv),
+    dt: Ivl,
+    planes: &[quadric::Radical],
+    rises: Option<bool>,
+    tolerance: f64,
+) -> PieceBound {
     let mut found = PieceBound::Apart;
     for radical in planes {
-        let piece = radical_plane_piece(over, mid, dt, radical, tolerance);
+        let piece = radical_plane_piece(over, mid, dt, (radical, rises), tolerance);
         found = match (found, piece) {
             (PieceBound::Unknown, _) | (_, PieceBound::Unknown) => PieceBound::Unknown,
             (
@@ -4601,13 +4666,13 @@ fn radical_plane_piece(
     over: (Dv, Dv),
     mid: (Dv, Dv),
     dt: Ivl,
-    radical: &quadric::Radical,
+    (radical, rises): (&quadric::Radical, Option<bool>),
     tolerance: f64,
 ) -> PieceBound {
     let piece = |half: f64| {
         let trace = |p: Dv, t: Dv| {
             let (nu, h) = radical.widened(p, half);
-            section_trace(p, t, nu, h)
+            section_trace(p, t, nu, h).map(|line| line.rising(rises))
         };
         trace_quadric_piece(over, mid, dt, &trace, radical.quadric(), tolerance)
     };
@@ -4971,7 +5036,21 @@ fn quadric_pair_piece(
     a: &Implicit,
     b: &Implicit,
 ) -> Result<PieceBound> {
-    let (over, mid) = (quadric::Section::edge(over), quadric::Section::edge(mid));
+    quadric_pair_piece_turning(k, over, mid, dt, [a, b], None)
+}
+
+/// [`quadric_pair_piece`], its meeting one where the two cross as `turn` says
+/// ([`crossing::edge_turn`]).
+fn quadric_pair_piece_turning(
+    k: &Kernel,
+    over: (Dv, Dv),
+    mid: (Dv, Dv),
+    dt: Ivl,
+    [a, b]: [&Implicit; 2],
+    turn: Option<crossing::Sense>,
+) -> Result<PieceBound> {
+    let section = |at| quadric::Section::edge(at).turning(turn);
+    let (over, mid) = (section(over), section(mid));
     let Some(meeting) = quadric::meet(k, a, b, over, mid, dt)? else {
         return Ok(PieceBound::Unknown);
     };
@@ -5005,7 +5084,7 @@ fn attained(line: &Trace, q: &AlongLine, quadric: &Implicit, tolerance: f64) -> 
         } => roots(q, *positive)
             .into_iter()
             .enumerate()
-            .all(|(i, tau)| listed.contains(&i) || off_nappe(tau)),
+            .all(|(i, tau)| listed.contains(&i) || off_nappe(tau) || q.turned(*positive, i)),
         Plan::Touch => true,
         Plan::Apart | Plan::Cover | Plan::Unknown => false,
     };
@@ -5478,6 +5557,7 @@ impl EdgeBounds {
         tangency_tol_radians: f64,
         round: &Rounds,
         tori: bool,
+        turned_over: bool,
         not_followed: &BTreeSet<crate::topology::EdgeId>,
     ) -> Self {
         let mut bounds = Self {
@@ -5497,6 +5577,7 @@ impl EdgeBounds {
             &mut bounds,
             round,
             tori,
+            turned_over,
             not_followed,
         );
         bounds
@@ -5835,11 +5916,12 @@ fn corner_with_quadric(
     p: Vec3,
     a: Tangent,
     b: Tangent,
-    q: &Implicit,
+    (q, rises): (&Implicit, Option<bool>),
     tangent_sine: f64,
     tolerance: f64,
 ) -> CornerMeeting {
-    line_with_quadric(planes_line(p, a, b, tangent_sine), q, tolerance)
+    let line = planes_line(p, a, b, tangent_sine).map(|line| line.rising(rises));
+    line_with_quadric(line, q, tolerance)
 }
 
 /// Where the plane `a` and two cylinders on one axis direction, `q` and another (or a
@@ -5853,6 +5935,7 @@ fn corner_with_quadric(
 /// A skewed plane ([`quadric::Radical::is_skewed`]) is widened as [`radical_plane_piece`]
 /// widens it, its meeting kept only within that reach, and nowhere is not decided for it
 /// ([`corner_missed_near`] proves it within a ball).
+#[cfg(test)]
 fn corner_with_cylinders(
     p: Vec3,
     a: Tangent,
@@ -5860,11 +5943,23 @@ fn corner_with_cylinders(
     q: &Implicit,
     tolerance: f64,
 ) -> CornerMeeting {
+    corner_with_cylinders_rising(p, a, radical, (q, None), tolerance)
+}
+
+/// [`corner_with_cylinders`], its meeting one where `q` crosses the line of the two planes as
+/// `rises` says ([`Trace::rises`]).
+fn corner_with_cylinders_rising(
+    p: Vec3,
+    a: Tangent,
+    radical: &quadric::Radical,
+    (q, rises): (&Implicit, Option<bool>),
+    tolerance: f64,
+) -> CornerMeeting {
     let pv = Dv::constant(p);
     let na = Dv::constant(a.raw);
     let ha = Dv::constant(a.point).sub(pv).dot(na);
     let meeting = |half: f64| match line_of(pv, (na, ha), radical.widened(pv, half), None) {
-        Some(line) => line_with_quadric(Some(line), q, tolerance),
+        Some(line) => line_with_quadric(Some(line.rising(rises)), q, tolerance),
         None => CornerMeeting::Uncertified,
     };
     let bare = meeting(0.0);
@@ -6496,6 +6591,7 @@ pub fn local_extension_reach(
         bounds,
         &Rounds::ALL,
         false,
+        false,
         &BTreeSet::new(),
     )
 }
@@ -6506,6 +6602,8 @@ pub fn local_extension_reach(
 /// directly once the band is gone (solidcraft#19904). `round`: the tori and other revolved arcs
 /// the operation carries on round their tubes ([`carries_round`]). `tori`: whether a face held as
 /// a net that is a torus, or another revolved arc, is read as that ([`exact_class_reading`]).
+/// `turned_over`: whether a face is turned by a right angle or more, so that how the faces crossed
+/// before tells nothing.
 /// `not_followed`: the edges where a wall may not be built to the meeting found on its net
 /// ([`walls_not_followed`]).
 ///
@@ -6524,6 +6622,7 @@ pub fn local_extension_reach_across(
     bounds: &mut EdgeBounds,
     round: &Rounds,
     tori: bool,
+    turned_over: bool,
     not_followed: &BTreeSet<crate::topology::EdgeId>,
 ) -> Result<Option<LocalReach>> {
     let tangent_sine = det::sin(tangency_tol_radians.abs().min(crate::math::PI / 2.0));
@@ -6576,6 +6675,28 @@ pub fn local_extension_reach_across(
         };
         classes.push((face, c.clone()));
         c.ok_or_else(uncertified)
+    };
+    // (solidcraft#39008) each face's surface as it stands, before the move, where it is a plane,
+    // a quadric or a torus, read once
+    let mut stood: Vec<(FaceId, Option<Implicit>)> = Vec::new();
+    let mut standing = |b: &Brep, face: Option<FaceId>| -> Result<Option<Implicit>> {
+        let Some(face) = face.filter(|_| !turned_over) else {
+            return Ok(None);
+        };
+        if let Some((_, was)) = stood.iter().find(|(f, _)| *f == face) {
+            return Ok(*was);
+        }
+        let class = match crate::topology::face::p2::surface(b, face)? {
+            Some(s) => exact_class_reading(k, s, tolerance, tori)?,
+            None => None,
+        };
+        let was = match class {
+            Some(Exact::Plane(t)) => Some(crossing::plane_of(&t)),
+            Some(Exact::Quadric(q) | Exact::Torus(q)) => Some(q),
+            Some(Exact::Net(_)) | None => None,
+        };
+        stood.push((face, was));
+        Ok(was)
     };
     // A face with no neighbour (every edge a seam or a lamina edge) meets no other surface:
     // nothing is bounded for it, whatever its class, so it is decided before any bound is
@@ -6654,6 +6775,7 @@ pub fn local_extension_reach_across(
                     &at,
                     &is_moved,
                     &mut class_of,
+                    &mut standing,
                     &uncertified,
                     &mut found,
                     &mut horizons,
@@ -6867,6 +6989,42 @@ pub fn local_extension_reach_across(
                 // a length to extend by ([`Slack::Part`]), not recorded
                 pieces_to(&piece, Slack::Part, bounds, pair, None).map(Some)
             };
+            // (solidcraft#39008) the two as they stand, where one is curved and neither a net, a
+            // plane's normal turned as its new one's: which way they cross along the edge names
+            // the meeting to reach
+            let was = match (&own, &other) {
+                (Exact::Plane(_), Exact::Plane(_)) | (Exact::Net(_), _) | (_, Exact::Net(_)) => {
+                    None
+                }
+                // (across a band the move leaves out, the two do not meet at the edge)
+                _ if !bands.is_empty() => None,
+                _ => standing(b, own_face)?
+                    .zip(standing(b, other_face)?)
+                    .map(|(first, second)| {
+                        let as_new = |was: Implicit, new: &Exact| match new {
+                            Exact::Plane(t) => crossing::turned_as(was, t),
+                            _ => was,
+                        };
+                        [as_new(first, &own), as_new(second, &other)]
+                    }),
+            };
+            // of own's gradient and the other's, in that order
+            let turn = match was {
+                Some(was) => crossing::edge_turn(b, e, was, tangent_sine)?,
+                None => None,
+            };
+            let own_first = own_face <= other_face;
+            // the sense of two of them, `own` the first or the second
+            let sense = |turn: Option<bool>, own_is_first: bool| {
+                turn.map(|turn| crossing::Sense {
+                    turn: turn == own_is_first,
+                    stays: if own_is_first {
+                        [!own_moved, !other_moved]
+                    } else {
+                        [!other_moved, !own_moved]
+                    },
+                })
+            };
             let (reach, apart, crosses) = match (&own, &other) {
                 (&Exact::Plane(a), &Exact::Plane(c)) => {
                     match plane_pair(a, c, tangent_sine, tolerance) {
@@ -6919,9 +7077,11 @@ pub fn local_extension_reach_across(
                     let closed = coaxial_circle(b, e, q)?
                         .map(|circle| coaxial_plane_meeting(circle, plane, q))
                         .filter(|bound| *bound != PieceBound::Unknown);
+                    // along the trace `ν × t` the quadric rises by `∇q·(ν × t) = −(ν × ∇q)·t`
+                    let rises = turn.map(|turn| turn != matches!(own, Exact::Plane(_)));
                     let piece = |over: (Dv, Dv), mid: (Dv, Dv), dt: Ivl| {
                         Ok(closed.unwrap_or_else(|| {
-                            plane_quadric_piece(over, mid, dt, plane, q, tolerance)
+                            plane_quadric_piece(over, mid, dt, (plane, rises), q, tolerance)
                         }))
                     };
                     let pair =
@@ -6996,11 +7156,12 @@ pub fn local_extension_reach_across(
                         origin: plane.point,
                         normal: plane.raw,
                     };
+                    let flat_first = sense(turn, matches!(own, Exact::Plane(_)));
                     let piece = |over: (Dv, Dv), mid: (Dv, Dv), dt: Ivl| {
                         if plane_torus_root(mid, plane, torus).is_some() {
                             Ok(plane_torus_piece(over, mid, dt, plane, torus, tolerance))
                         } else {
-                            quadric_pair_piece(k, over, mid, dt, &flat, torus)
+                            quadric_pair_piece_turning(k, over, mid, dt, [&flat, torus], flat_first)
                         }
                     };
                     let pair =
@@ -7040,7 +7201,8 @@ pub fn local_extension_reach_across(
                         if q == r {
                             Ok(quadric_distance_piece(over.0, mid.0, dt, q))
                         } else {
-                            quadric_pair_piece(k, over, mid, dt, q, r)
+                            let turn = sense(turn, own_first);
+                            quadric_pair_piece_turning(k, over, mid, dt, [q, r], turn)
                         }
                     };
                     let pair =
@@ -7217,8 +7379,15 @@ pub fn local_extension_reach_across(
                                 // a skewed plane's piece it does not decide goes to the
                                 // certificate, as the pair would without the plane
                                 let skewed = planes.iter().any(quadric::Radical::is_skewed);
-                                let piece = |over, mid, dt| match radical_piece(
-                                    over, mid, dt, &planes, tolerance,
+                                let rises = match was {
+                                    Some([x, y]) => {
+                                        let was = if own_first { [x, y] } else { [y, x] };
+                                        crossing::radical_rises(b, e, was, tangent_sine)?
+                                    }
+                                    None => None,
+                                };
+                                let piece = |over, mid, dt| match radical_piece_rising(
+                                    over, mid, dt, &planes, rises, tolerance,
                                 ) {
                                     PieceBound::Unknown if skewed => {
                                         quadric_pair_piece(k, over, mid, dt, a, c)
@@ -7246,8 +7415,10 @@ pub fn local_extension_reach_across(
                                     (reach, apart, crosses)
                                 }
                             } else {
-                                let piece =
-                                    |over, mid, dt| quadric_pair_piece(k, over, mid, dt, a, c);
+                                let piece = |over, mid, dt| {
+                                    let turn = sense(turn, true);
+                                    quadric_pair_piece_turning(k, over, mid, dt, [a, c], turn)
+                                };
                                 match pieces(&piece, bounds, pair, surfaces.as_deref()) {
                                     Err(err) if reach_uncertified(&err) => {
                                         return Err(misses(err)?);
@@ -8001,6 +8172,7 @@ fn corner(
     at: &Corner,
     is_moved: &dyn Fn(Option<FaceId>) -> bool,
     class_of: &mut dyn FnMut(&Brep, Option<FaceId>) -> Result<Exact>,
+    standing: &mut StandingOf<'_>,
     refuse: &dyn Fn() -> SolidError,
     found: &mut LocalReach,
     horizons: &mut Vec<Horizon>,
@@ -8101,6 +8273,36 @@ fn corner(
             if !(is_moved(at.own) || is_moved(Some(*fc)) || is_moved(Some(*fd))) {
                 continue;
             }
+            // (solidcraft#39008) the three as they stand, in the order of the new ones above, a
+            // plane's normal turned as its new one's
+            let mut were_planes = Vec::new();
+            let mut were_quadrics = Vec::new();
+            let mut were_tori = Vec::new();
+            if nets.is_empty() && planes.len() < 3 {
+                for (f, x) in [at.own, Some(*fc), Some(*fd)].into_iter().zip(three) {
+                    let was = standing(b, f)?;
+                    let stays = !is_moved(f);
+                    match x {
+                        Exact::Plane(t) => {
+                            let was = was.map(|was| crossing::turned_as(was, t));
+                            were_planes.push((was, stays));
+                        }
+                        Exact::Quadric(_) => were_quadrics.push((was, stays)),
+                        Exact::Torus(_) => were_tori.push((was, stays)),
+                        Exact::Net(_) => {}
+                    }
+                }
+            }
+            let stood = |of: &[Stood], i: usize| of.get(i).copied().unwrap_or((None, false));
+            let was = |of: &[Stood], i: usize| stood(of, i).0;
+            let turn = |three| crossing::corner_turn(p, three, at.tangent_sine);
+            // of the first two in a section on the third
+            let sense = |[(a, first), (c, second), (e, _)]: [Stood; 3]| {
+                turn([a, c, e]).map(|turn| crossing::Sense {
+                    turn,
+                    stays: [first, second],
+                })
+            };
             let reach = match (planes.as_slice(), quadrics.as_slice(), nets.as_slice()) {
                 (&[x, y, z], [], []) => corner_of(x, y, z, at.tangent_sine)
                     .map(|meeting| corner_distance(p, meeting, [x, y, z])),
@@ -8111,7 +8313,12 @@ fn corner(
                     let [t] = tori.as_slice() else {
                         return Err(refuse());
                     };
-                    let section = quadric::Section::corner(p, plane.point, plane.raw);
+                    let section =
+                        quadric::Section::corner(p, plane.point, plane.raw).turning(sense([
+                            stood(&were_tori, 0),
+                            stood(&were_quadrics, 0),
+                            stood(&were_planes, 0),
+                        ]));
                     match quadric::meet(k, t, q, section, section, Ivl::from(0.0))? {
                         Some(meeting) => Some(meeting.distance.hi),
                         None => return Err(refuse()),
@@ -8132,7 +8339,11 @@ fn corner(
                             origin: x.point,
                             normal: x.raw,
                         };
-                        let section = quadric::Section::corner(p, y.point, y.raw);
+                        let section = quadric::Section::corner(p, y.point, y.raw).turning(sense([
+                            stood(&were_tori, 0),
+                            stood(&were_planes, 0),
+                            stood(&were_planes, 1),
+                        ]));
                         match quadric::meet(k, t, &flat, section, section, Ivl::from(0.0))? {
                             Some(meeting) => Some(meeting.distance.hi),
                             None => return Err(refuse()),
@@ -8145,7 +8356,12 @@ fn corner(
                     let [t, u] = tori.as_slice() else {
                         return Err(refuse());
                     };
-                    let section = quadric::Section::corner(p, plane.point, plane.raw);
+                    let section =
+                        quadric::Section::corner(p, plane.point, plane.raw).turning(sense([
+                            stood(&were_tori, 0),
+                            stood(&were_tori, 1),
+                            stood(&were_planes, 0),
+                        ]));
                     match quadric::meet(k, t, u, section, section, Ivl::from(0.0))? {
                         Some(meeting) => Some(meeting.distance.hi),
                         None => return Err(refuse()),
@@ -8172,7 +8388,13 @@ fn corner(
                     }
                 }
                 (&[x, y], [q], []) => {
-                    let meeting = corner_with_quadric(p, x, y, q, at.tangent_sine, at.tolerance);
+                    let rises = turn([
+                        was(&were_quadrics, 0),
+                        was(&were_planes, 0),
+                        was(&were_planes, 1),
+                    ]);
+                    let meeting =
+                        corner_with_quadric(p, x, y, (q, rises), at.tangent_sine, at.tolerance);
                     match meeting {
                         CornerMeeting::Within(reach) => Some(reach),
                         // (solidcraft#18252) the planes' line apart from the quadric at a
@@ -8345,16 +8567,23 @@ fn corner(
                                 let skewed = planes.as_ref().is_some_and(|planes| {
                                     planes.iter().any(quadric::Radical::is_skewed)
                                 });
+                                let pair = [was(&were_quadrics, 0), was(&were_quadrics, 1)];
+                                let rises = match was(&were_planes, 0) {
+                                    Some(Implicit::Plane { normal, .. }) => {
+                                        crossing::radical_rises_at(p, normal, pair, at.tangent_sine)
+                                    }
+                                    _ => None,
+                                };
                                 let decided = planes.as_ref().map(|planes| {
                                     planes
                                         .iter()
                                         .map(|radical| {
                                             let on = radical.quadric();
-                                            corner_with_cylinders(
+                                            corner_with_cylinders_rising(
                                                 p,
                                                 plane,
                                                 radical,
-                                                on,
+                                                (on, rises),
                                                 at.tolerance,
                                             )
                                         })
@@ -8370,7 +8599,12 @@ fn corner(
                                     // no plane, or a skewed plane's meeting not decided: the
                                     // certificate, as the pair would go without the plane
                                     let section =
-                                        quadric::Section::corner(p, plane.point, plane.raw);
+                                        quadric::Section::corner(p, plane.point, plane.raw)
+                                            .turning(sense([
+                                                stood(&were_quadrics, 0),
+                                                stood(&were_quadrics, 1),
+                                                stood(&were_planes, 0),
+                                            ]));
                                     let meeting =
                                         quadric::meet(k, a, c, section, section, Ivl::from(0.0))?;
                                     // (solidcraft#18252) none: the corner's own reason,
@@ -9523,7 +9757,14 @@ mod tests {
                         "{radius} {tan_angle} {z} {zp}: {closed}"
                     );
                     let halved = |over: (Dv, Dv), mid: (Dv, Dv), dt: Ivl| {
-                        Ok(plane_quadric_piece(over, mid, dt, plane(zp), &q, tol))
+                        Ok(plane_quadric_piece(
+                            over,
+                            mid,
+                            dt,
+                            (plane(zp), None),
+                            &q,
+                            tol,
+                        ))
                     };
                     if let Some((found, was_apart, was_crossing)) = search(e, &halved) {
                         assert!(
@@ -9850,7 +10091,8 @@ mod tests {
         };
         let floor = plane(Vec3::ZERO, Vec3::Z);
         let cut = |x: f64| plane(Vec3::new(x, 0.0, 0.0), Vec3::X);
-        let at = |a: Tangent| corner_with_quadric(Vec3::ZERO, floor, a, &sphere, 1e-3, 1e-9);
+        let at =
+            |a: Tangent| corner_with_quadric(Vec3::ZERO, floor, a, (&sphere, None), 1e-3, 1e-9);
         let CornerMeeting::Within(r) = at(cut(0.2)) else {
             panic!("no corner");
         };
@@ -10236,6 +10478,7 @@ mod tests {
                 x0: Dv::constant(Vec3::new(0.0, 0.0, 0.0)),
                 foot2: Di::constant(f * f),
                 u: Dv::constant(Vec3::new(2.0, 0.0, 0.0)),
+                rises: None,
             };
             let q = along_line(&sphere, &line).unwrap();
             let plan = plan_of(&line, &q, &sphere, 1e-5);
@@ -11645,7 +11888,7 @@ mod tests {
                 CornerMeeting::Within(r) => assert!(corner <= r && r < corner + 1e-6, "{r}"),
                 other => panic!("{axis:?}: {other:?}"),
             }
-            match radical_plane_piece(edge, edge, Ivl::from(0.0), &radical, 1e-6) {
+            match radical_plane_piece(edge, edge, Ivl::from(0.0), (&radical, None), 1e-6) {
                 PieceBound::Value { upper, .. } => {
                     assert!(along <= upper && upper < along + 1e-6, "{axis:?}: {upper}");
                 }
@@ -11687,6 +11930,7 @@ mod tests {
             x0: Dv::constant(Vec3::new(1.0, 2.0, 3.0)),
             u: Dv::constant(Vec3::new(1.0, 2.0, -1.0)),
             foot2: Di::constant(0.0),
+            rises: None,
         };
         for (cone, expected_b, expected_c) in [(&a, -3.875, -9.0625), (&b, -2.25, -2.25)] {
             let polynomial = along_line(cone, &line).unwrap();
@@ -11943,7 +12187,7 @@ mod tests {
                 assert!(radical.is_skewed());
                 let half = radical.allowance(edge.0, 2.0 * far).unwrap();
                 assert!(0.0 < half && half < 1e-12, "{half}");
-                match radical_plane_piece(edge, edge, Ivl::from(0.0), &radical, 1e-6) {
+                match radical_plane_piece(edge, edge, Ivl::from(0.0), (&radical, None), 1e-6) {
                     PieceBound::Value { upper, .. } => {
                         assert!(far - 1e-12 <= upper && upper < far + 1e-6, "{upper}");
                     }
@@ -12485,6 +12729,7 @@ mod tests {
                     &[],
                     1e-3,
                     round,
+                    false,
                     false,
                     &BTreeSet::new(),
                 );

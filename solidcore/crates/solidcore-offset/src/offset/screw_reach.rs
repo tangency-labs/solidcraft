@@ -10,6 +10,7 @@ pub(in crate::offset) use round_end::cap_contact;
 pub(super) mod rounded_seam;
 pub(super) mod thread_core;
 mod thread_extent;
+pub(super) mod thread_off;
 
 pub(super) use chamfer_slide::ChamferSlides;
 use chamfer_slide::Slide;
