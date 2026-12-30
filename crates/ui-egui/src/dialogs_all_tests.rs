@@ -524,6 +524,20 @@ fn extrude_recall_keeps_a_from_object_offset_visible_without_reusing_its_pick() 
     }
 }
 
+/// The next component mirror starts with the Copy As and Keep Mirrored of the one applied before.
+#[test]
+fn component_mirror_dialog_remembers_its_options() {
+    let mut h = Harness::new();
+    h.app.preferences.remember_dialog_values = true;
+    let mut mirror = Dialog::for_command(&h.app, "solid.mirror").unwrap();
+    mirror.extra.insert("as".into(), json!("opposite_hand"));
+    mirror.extra.insert("follow".into(), json!(false));
+    remember(&mut h.app, &mirror);
+    let next = Dialog::for_command(&h.app, "solid.mirror").unwrap();
+    assert_eq!(next.extra.get("as"), Some(&json!("opposite_hand")));
+    assert_eq!(next.extra.get("follow"), Some(&json!(false)));
+}
+
 /// A remembered Combine brings back whether to place the tool and the next rule's values, not the
 /// rules it added: those were picked on that Combine's bodies (#23542).
 #[test]
@@ -1408,6 +1422,61 @@ fn mirror_object_type_switch_back_restores_preselected_feature() {
     assert_eq!(crate::open_meshing::session_world(&h.app.session).bodies.len(), 2);
 }
 
+/// The last cut crossed two bodies. Only one has a draft, and the spare is hidden.
+/// The shortcut must repeat both steps on the picked plate alone, using the midplane.
+#[test]
+fn mirror_cut_keeps_the_draft_plane_and_picked_body() {
+    let mut h = Harness::new();
+    for body in ["Plate", "Spare"] {
+        h.app.run("solid.box", json!({"length":100,"width":40,"height":10,"corner":[-50,-20,0],"body_name":body})).unwrap();
+    }
+    h.app.run("solid.box", json!({"operation":"cut","length":12,"width":22,"height":14,"corner":[-52,-2,-2],"name":"Notch"})).unwrap();
+    h.app.run("solid.draft", json!({"body":"Plate","faces":[[-45,-2,5]],"angle":20,"neutral":"XY","name":"Side draft"})).unwrap();
+    let plane = h.app.run("construct.plane.offset", json!({"base":"YZ","offset":0,"name":"Mid"})).unwrap()["feature"].as_u64().unwrap();
+    h.app.run("browser.visibility", json!({"items":["Spare"],"visible":false})).unwrap();
+    let before = h.app.session.model.state();
+    let plate = Sel::Body { name: "Plate".into() };
+    h.app.session.selection = vec![plate.clone(), Sel::Feature { id: plane }];
+    h.app.start("solid.mirror");
+    h.frames_after_preview(8);
+    let commands = |h: &Harness| apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0).1;
+    assert_eq!(commands(&h)["combine"], true);
+    h.step(&json!({"click":{"handle":"dialog:action:mirror_cut"}})).unwrap();
+    h.frames_after_preview(5);
+    let params = commands(&h);
+    assert_eq!(params["plane"], plane.to_string());
+    assert_eq!(params["features"], json!(["Notch", "Side draft"]));
+    assert_eq!(params["participants"], json!(["Plate"]));
+    assert!(params.get("bodies").is_none() && params.get("combine").is_none());
+    let draft = h.app.dialog.as_mut().unwrap().inputs[0].items.pop().unwrap();
+    assert_eq!(commands(&h)["participants"], json!(["Plate"]), "dropping the draft must not cut the hidden spare");
+    let extra = Sel::Feature { id: h.app.session.doc.features[0].id };
+    h.app.dialog.as_mut().unwrap().inputs[0].items.push(extra);
+    assert_eq!(commands(&h)["participants"], json!(["Plate"]), "adding a feature must not widen the cut either");
+    let picks = &mut h.app.dialog.as_mut().unwrap().inputs[0].items;
+    let notch = picks.remove(0);
+    assert!(commands(&h).get("participants").is_none(), "an unrelated selection has its own scope");
+    h.app.dialog.as_mut().unwrap().inputs[0].items = vec![notch, draft];
+    mirror_object_type(&mut h, "Bodies");
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, [plate]);
+    assert!(commands(&h).get("participants").is_none());
+    mirror_object_type(&mut h, "Features");
+    h.frames_after_preview(5);
+    assert_eq!(commands(&h), params);
+    h.step(&json!({"click":{"handle":"dialog:OK"}})).unwrap();
+    h.step(&json!({"until":{"dialog":null,"features":6}})).unwrap();
+    let after = h.app.session.model.state();
+    assert_eq!(after.bodies.len(), 2);
+    assert!(before.body("Spare").unwrap().body.same(&after.body("Spare").unwrap().body));
+    let solid = &after.body("Plate").unwrap().body;
+    for x in [-45.0, 45.0] {
+        assert_eq!(solid.classify_point(Vec3::new(x, 10.0, 5.0)).unwrap(), solidcraft_engine::kernel::PointClass::Outside);
+        // The drafted wall recedes between these two heights on both sides.
+        assert_eq!(solid.classify_point(Vec3::new(x, -3.0, 2.0)).unwrap(), solidcraft_engine::kernel::PointClass::Inside);
+        assert_eq!(solid.classify_point(Vec3::new(x, -3.0, 8.0)).unwrap(), solidcraft_engine::kernel::PointClass::Outside);
+    }
+}
+
 /// A construction plane picked for Mirror goes to the command by its feature id, and the mirror
 /// keeps that plane (#28984).
 #[test]
@@ -1611,9 +1680,9 @@ fn scale_takes_a_factor_per_axis() {
     let body = h.app.session.model.state().bodies[0].name.clone();
     let mut d = Dialog::for_command(&h.app, "solid.scale").unwrap();
     d.inputs[0].items = vec![Sel::Body { name: body.clone() }];
-    let Kind::Scale { factor_x, per_axis, factor_y, factor_z, .. } = &mut d.kind else { panic!("not the Scale dialog") };
-    assert!(!*per_axis, "Scale opens uniform");
-    *per_axis = true;
+    let Kind::Scale { factor_x, by, factor_y, factor_z, .. } = &mut d.kind else { panic!("not the Scale dialog") };
+    assert_eq!(*by, 0, "Scale opens uniform");
+    *by = SCALE_PER_AXIS;
     (*factor_x, *factor_y, *factor_z) = ("2".into(), "1".into(), "0.5".into());
     for (command, params) in apply_commands(&h.app, &d).unwrap() {
         assert!(params.get("factor").is_none(), "{params}");
@@ -1626,7 +1695,7 @@ fn scale_takes_a_factor_per_axis() {
     assert!((size(&h) - Vec3::new(20.0, 10.0, 5.0)).len() < 1e-6, "{:?}", size(&h));
     let mut d = crate::dialogs::for_feature(&h.app, scale, None).unwrap();
     assert!(
-        matches!(&d.kind, Kind::Scale { factor_x, per_axis: true, factor_y, factor_z, .. } if [factor_x, factor_y, factor_z] == ["2", "1", "0.5"]),
+        matches!(&d.kind, Kind::Scale { factor_x, by: SCALE_PER_AXIS, factor_y, factor_z, .. } if [factor_x, factor_y, factor_z] == ["2", "1", "0.5"]),
         "{:?}",
         d.kind
     );
@@ -1634,14 +1703,115 @@ fn scale_takes_a_factor_per_axis() {
         h.app.run(&command, params).unwrap();
     }
     assert_eq!(kind(&h)["factors"], json!(["2", "1", "0.5"]), "OK keeps the three factors");
-    if let Kind::Scale { per_axis, factor, .. } = &mut d.kind {
-        (*per_axis, *factor) = (false, "3".into());
+    if let Kind::Scale { by, factor, .. } = &mut d.kind {
+        (*by, *factor) = (0, "3".into());
     }
     for (command, params) in apply_commands(&h.app, &d).unwrap() {
         h.app.run(&command, params).unwrap();
     }
     assert!(kind(&h).get("factors").is_none(), "{}", kind(&h));
     assert!((size(&h) - Vec3::new(30.0, 30.0, 30.0)).len() < 1e-6, "{:?}", size(&h));
+}
+
+/// Scale To size (#41676): the X, Y and Z rows open at the size of the picked box, 40 x 20 x 10,
+/// and picking another adds it to every size nobody typed. The size typed is reached, the others
+/// stay exactly; reopened, the Scale shows what was typed beside the size from before it, so OK
+/// again changes nothing.
+#[test]
+fn scale_to_size_starts_at_the_picked_bodies_size_and_reopens_as_typed() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length": 40, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "B"})).unwrap();
+    h.app.run("solid.box", json!({"length": 20, "width": 30, "height": 5, "corner": [60, 0, 0], "body_name": "C"})).unwrap();
+    let sizes = |h: &Harness| match h.app.dialog.as_ref().map(|d| &d.kind) {
+        Some(Kind::Scale { by: SCALE_TO_SIZE, size, .. }) => size.clone(),
+        other => panic!("not Scale to a size: {other:?}"),
+    };
+    let mut d = Dialog::for_command(&h.app, "solid.scale").unwrap();
+    d.inputs[0].items = vec![Sel::Body { name: "B".into() }];
+    let Kind::Scale { by, .. } = &mut d.kind else { panic!("not the Scale dialog") };
+    *by = SCALE_TO_SIZE;
+    h.app.dialog = Some(d);
+    h.frames(3);
+    assert_eq!(sizes(&h), ["40 mm", "20 mm", "10 mm"]);
+    if let Some(Kind::Scale { size, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        size[0] = "100".into();
+    }
+    h.app.dialog.as_mut().unwrap().inputs[0].items.push(Sel::Body { name: "C".into() });
+    h.frames(3);
+    assert_eq!(sizes(&h), ["100", "30 mm", "10 mm"], "the typed size stays, the others are those of both");
+    h.app.dialog.as_mut().unwrap().inputs[0].items.pop();
+    h.frames(3);
+    let sent = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(sent[0].1["size"], json!(["100", null, null]), "{sent:?}");
+    h.app.dialog = None;
+    for (command, params) in sent {
+        h.app.run(&command, params).unwrap();
+    }
+    let size = |h: &Harness| h.app.session.model.state().body("B").unwrap().body.exact_bounds().unwrap().size();
+    assert!((size(&h) - Vec3::new(100.0, 20.0, 10.0)).len() < 1e-6, "{:?}", size(&h));
+    let scale = h.app.session.doc.features.last().unwrap().id;
+    h.app.dialog = crate::dialogs::for_feature(&h.app, scale, None);
+    h.frames(3);
+    assert_eq!(sizes(&h), ["100 mm", "20 mm", "10 mm"], "reopened");
+    let again = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    h.app.dialog = None;
+    for (command, params) in again {
+        h.app.run(&command, params).unwrap();
+    }
+    assert!((size(&h) - Vec3::new(100.0, 20.0, 10.0)).len() < 1e-6, "OK again: {:?}", size(&h));
+}
+
+/// A size typed in Scale's To size stays through every pick: 100, typed for a box 40 long, is also the
+/// length of the next one picked, and stays when one 60 long follows. The sizes nobody typed follow.
+#[test]
+fn a_size_typed_for_a_scale_stays_when_a_picked_body_has_it() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    for (name, length, y) in [("A", 40, 0), ("B", 100, 40), ("C", 60, 80)] {
+        h.app.run("solid.box", json!({"length": length, "width": length / 2, "height": 10, "corner": [0, y, 0], "body_name": name})).unwrap();
+    }
+    let mut d = Dialog::for_command(&h.app, "solid.scale").unwrap();
+    let Kind::Scale { by, .. } = &mut d.kind else { panic!("not the Scale dialog") };
+    *by = SCALE_TO_SIZE;
+    h.app.dialog = Some(d);
+    let mut shown = |name: &str, typed: Option<&str>| {
+        let d = h.app.dialog.as_mut().unwrap();
+        d.inputs[0].items = vec![Sel::Body { name: name.into() }];
+        h.frames(3);
+        let Some(Kind::Scale { size, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("no Scale") };
+        if let Some(typed) = typed {
+            size[0] = typed.into();
+        }
+        size.clone()
+    };
+    assert_eq!(shown("A", Some("100 mm")), ["100 mm", "20 mm", "10 mm"]);
+    assert_eq!(shown("B", None), ["100 mm", "50 mm", "10 mm"]);
+    assert_eq!(shown("C", None), ["100 mm", "30 mm", "10 mm"]);
+    let sent = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(sent[0].1["size"], json!(["100 mm", null, null]), "{sent:?}");
+}
+
+/// A Scale by the factor (100 mm) / (40 mm) = 2.5 whose box has grown from 40 to 80 opens with that
+/// factor, not as the size 100: OK leaves the box at 80 x 2.5 = 200.
+#[test]
+fn a_scale_by_an_older_factor_opens_with_it_after_the_body_changed() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("parameters.add", json!({"name": "w", "expression": "40 mm"})).unwrap();
+    h.app.run("solid.box", json!({"length": "w", "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "B"})).unwrap();
+    h.app.run("solid.scale", json!({"bodies": ["B"], "factors": ["(100 mm) / (40 mm)", "1", "1"]})).unwrap();
+    let scale = h.app.session.doc.features.last().unwrap().id;
+    h.app.run("parameters.change", json!({"name": "w", "expression": "80 mm"})).unwrap();
+    h.app.dialog = crate::dialogs::for_feature(&h.app, scale, None);
+    h.frames(3);
+    let sent = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    h.app.dialog = None;
+    for (command, params) in sent {
+        h.app.run(&command, params).unwrap();
+    }
+    let size = h.app.session.model.state().body("B").unwrap().body.exact_bounds().unwrap().size();
+    assert!((size - Vec3::new(200.0, 20.0, 10.0)).len() < 1e-6, "{size:?}");
 }
 
 /// Scale's base point: with none picked, a new Scale grows the bodies about their centre, not the
@@ -4571,6 +4741,7 @@ fn picked_geometry_list_resolves_only_visible_labels() {
                     missing: 0,
                     lit: None,
                     turn: None,
+                    flip: false,
                     rows: None,
                 }),
                 colour: None,
@@ -6468,7 +6639,7 @@ fn fields_of_one_purpose_take_the_same_picks() {
     const EXCEPTIONS: [&str; 2] = ["construct.plane.axis_point: Axis", "solid.living_hinge: Anchor"];
     let kinds = |purpose| match purpose {
         Purpose::Other => None,
-        Purpose::Axis => Some(selection::AXIS_PICKS),
+        Purpose::Axis | Purpose::Direction => Some(selection::AXIS_PICKS),
         Purpose::Point => Some(selection::POINT_PICKS),
     };
     let h = fixture();

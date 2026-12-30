@@ -1280,6 +1280,10 @@ pub struct PatchReport {
     pub jumps: [f64; solidcore_nurbs::form_fill::linkage::MAX_CONTINUITY + 1],
     /// The farthest point from the surface.
     pub point_gap: f64,
+    /// The corners near which the patch is only tangent (G1) where curvature (G2) or more was
+    /// asked: an edge asked only for position (G0) curves differently there from the face beside
+    /// the other edge, and no surface meets both.
+    pub tangent_corners: usize,
     /// How far a patch that only has to meet its edges (G0, no points) leaves the heights of its
     /// loop, where that is worth telling and more than its crown asks for.
     pub past: Option<PastLoop>,

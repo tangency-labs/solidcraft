@@ -22,6 +22,7 @@ annotation.frame.add              model annotations: no geometry, tested in crat
 annotation.frame.delete           model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.frame.edit             model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.frame.inspect          model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
+annotation.graphics.read          drawn annotation text: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.list                   model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.plane.add              model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.plane.delete           model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
@@ -30,6 +31,7 @@ annotation.plane.list             model annotations: no geometry, tested in crat
 annotation.standard               model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.zone                   model annotations: builds no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.zone.check             model annotations: builds no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
+annotation.zone.save_check        model annotations: saves a measurement, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 appearance.assign                 appearance only: colours and textures
 appearance.chain                  appearance only: colours and textures
 appearance.copy                   appearance only: colours and textures
@@ -86,6 +88,7 @@ browser.toggle_reference          the browser: crates/engine/src/cmd/browser.rs 
 browser.ungroup                   the browser tree: order, groups and folding
 browser.unisolate                 visibility only: crates/engine/src/cmd/browser.rs tests
 canvas.calibrate                  reference images, and sketches traced from them (sketch only)
+canvas.check_dimensions           compares manually confirmed readings only; crates/engine/src/cmd/sketch_canvas.rs tests
 canvas.decal                      reference images, and sketches traced from them (sketch only)
 canvas.delete                     reference images, and sketches traced from them (sketch only)
 canvas.edit                       reference images, and sketches traced from them (sketch only)
@@ -255,6 +258,7 @@ drawing.sketch.create             sheet sketch lifecycle: its tests in crates/en
 drawing.sketch.edit               sheet sketch lifecycle: its tests in crates/engine/src/cmd/drawing_tests.rs
 drawing.sketch.fill               a drawing fill: crates/engine/src/cmd/drawing_tests.rs and solidcore hatch tests
 drawing.sketch.inspect            sheet sketch lifecycle: its tests in crates/engine/src/cmd/drawing_tests.rs
+drawing.sketch.line_weight        line weights on the sheet: its test in crates/engine/src/drawing_scene_tests.rs
 drawing.status                    a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.symbol.define             a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.symbol.delete             a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
@@ -302,6 +306,7 @@ expr.evaluate                     expression evaluation
 file.apps                         a listing of user-added apps: tested in crates/engine/src/apps.rs
 file.copy                        file operations: tested in crates/engine/src/cmd/file_library.rs tests
 file.export_mjcf                 writes a MuJoCo model and its STL meshes: tested in crates/engine/src/cmd/mjcf_tests.rs
+file.export_parts                 writes the parts as they are, one STEP file each: tested in crates/engine/src/cmd/export_parts_tests.rs
 file.export_sdf                  writes a robot model folder from the meshes: tested in crates/io/src/sdf.rs and crates/engine/src/tests.rs
 file.export_urdf_options          the URDF export with its options dialog first: tested in crates/engine/src/cmd/urdf_tests.rs
 file.gerber_files                 a listing of a board's files: crates/engine/src/cmd/board_import_tests.rs
@@ -429,6 +434,7 @@ inspect.terminals                 read-only terminal faces: tested in crates/eng
 inspect.thickness                 display analysis: shading, and a read-only query tested in crates/engine/src/cmd/surface_analysis.rs
 inspect.tolerance_stack           read-only 1D statistical tolerance stackup: tested in crates/engine/tests/unit/cmd/tolerance_stack_tests.rs
 inspect.undercuts                 read-only query: tested in crates/engine/tests/unit/cmd/undercuts_tests.rs, crates/engine/tests/unit/schema/undercuts_tests.rs and crates/feature-fabrication/tests/undercut.rs
+inspect.value_at                  exact read query: tested in crates/engine/src/schema/inspect_tests.rs
 inspect.where_used                reads the link information of designs on disk, no geometry: crates/engine/src/cmd/where_used_tests.rs
 inspect.zebra                     display analysis: shading
 joint.dynamics                    URDF joint dynamics: no geometry built (crates/engine/src/cmd/urdf_tests.rs)
@@ -500,6 +506,7 @@ note.list                         notes anchored to the model; crates/engine/tes
 note.update                       notes anchored to the model; crates/engine/tests/unit/cmd/notes_tests.rs::add_update_delete_and_list_round_trip
 occurrence.bom_type               the bill of materials: its tests in crates/engine/src/cmd/bom_tests.rs
 occurrence.enable                 turns a placement off and on, its geometry unchanged; crates/engine/src/cmd/occurrence_tests.rs::disabling_a_placement_keeps_it_in_the_assembly_and_undoes
+occurrence.rename                 names one placement, its geometry unchanged; crates/engine/src/cmd/occurrence_tests.rs::occurrence_rename_names_one_placement
 panel.action                      controller actions; no geometry (crates/engine/tests/unit/panels/tests.rs and crates/ui-egui/src/panel_runtime/tests.rs)
 panel.activate                    application panel layout; no geometry (engine/UI/MCP tests)
 panel.close                       application panel layout; no geometry (engine/UI/MCP tests)

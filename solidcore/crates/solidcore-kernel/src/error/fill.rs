@@ -122,6 +122,8 @@ impl FillFailure {
 }
 
 impl core::fmt::Display for FillFailure {
+    #[cold]
+    #[inline(never)]
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let name = |side: FillSide| match side {
             FillSide::Face => "face",
