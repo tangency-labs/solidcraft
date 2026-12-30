@@ -14,6 +14,9 @@
 //! face: in a hole's void, in a boss's material, where no round on the face its rim is on
 //! reaches. The round is made as before; a probe that changed side means the island was lost.
 //!
+//! An island on a face the round's faces run on into smoothly, as far as its band reaches, is
+//! watched too: the round rolls on over that face ([`islands_rolled_onto`], solidcraft#38739).
+//!
 //! A round of concave edges watches a solid boss by more probes round its far face's own rim, on
 //! it and a little inside, since it can cover the middle of a short boss and not its far side
 //! (solidcraft#36825). Such a round only adds material, so where one of those reads outside
@@ -33,7 +36,10 @@
 
 use std::cell::Cell;
 
-use solidcore::blend::band_islands::{chord_radius, holds_more, islands_in_band, BandIsland};
+use solidcore::blend::band_islands::{
+    chord_radius, holds_more, islands_in_band, islands_rolled_onto, left_open,
+    may_roll_onto_islands, BandIsland,
+};
 use solidcore::blend::fillet_executive::session::with_features_kept_in_fills;
 use solidcore::blend::fillet_solver::p5::is_concave_edge;
 use solidcore::geom::attribute::{Attribute, AttributeHandle, Behavior};
@@ -60,7 +66,8 @@ thread_local! {
 }
 
 /// `f`, with a round it makes that fills a hole in a boss's top built all the same, and one that
-/// loses a boss refused at once, not made again with the boss kept.
+/// loses a boss refused at once, not made again with the boss kept. A tube that the round can't keep
+/// is left out of it (`FilletSession::set_tubes_left_to_caller`).
 /// For the round of [`super::carry_on()`], which opens the bores through a tube again: the caller
 /// reads the finished body for them ([`lost_beside`]).
 pub fn with_bores_unread<T>(f: impl FnOnce() -> T) -> T {
@@ -79,6 +86,11 @@ pub fn with_bores_unread<T>(f: impl FnOnce() -> T) -> T {
 /// refused. For a caller whose round was refused over them (solidcraft#40807).
 pub fn with_features_kept<T>(f: impl FnOnce() -> T) -> T {
     with_features_kept_in_fills(f)
+}
+
+/// Whether [`with_bores_unread`] is running on this thread.
+pub(super) fn bores_unread() -> bool {
+    BORES_UNREAD.with(Cell::get)
 }
 
 /// The hole or boss of `body` beside its edge `edge` (an index in `order.edges`) that `made`,
@@ -165,6 +177,15 @@ fn side(read: Option<Result<PointClass>>) -> Result<Option<PointClass>> {
         Some(Err(e @ (Error::Cancelled | Error::OutOfFuel { .. }))) => Err(e),
         Some(Err(_)) | None => Ok(None),
     }
+}
+
+/// Whether a point read by [`side`] lies in the material: `None` where it cannot be told.
+fn in_material(read: Option<Result<PointClass>>) -> Result<Option<bool>> {
+    Ok(match side(read)? {
+        Some(PointClass::Inside) => Some(true),
+        Some(PointClass::Outside) => Some(false),
+        _ => None,
+    })
 }
 
 /// The probes of `islands` on `body`, each on the side it must stay on: a hole's in its void, a
@@ -282,9 +303,8 @@ fn lost(made: &Body, watch: &Watch) -> Result<Vec<Watched>> {
     Ok(lost)
 }
 
-/// The first of `watch`'s bosses with a hole in its top that `made`'s round has left open over: it
-/// covers most of the points beside the boss, and over most of those none over the boss itself (a
-/// boss that stands partly out of the round differs only where the round meets its top).
+/// The first of `watch`'s bosses with a hole in its top that `made`'s round has left open over
+/// ([`left_open`]).
 ///
 /// # Errors
 /// A classification's cancellation, and running out of fuel.
@@ -296,15 +316,11 @@ fn pitted(made: &Body, watch: &Watch) -> Result<Option<Watched>> {
             Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
             Err(_) => continue,
         };
-        let (mut covered, mut open) = (0_usize, 0_usize);
+        let mut sides = Vec::new();
         for _ in brim {
-            let (beside, over) = (side(read.next())?, side(read.next())?);
-            if beside == Some(PointClass::Inside) {
-                covered += 1;
-                open += usize::from(over == Some(PointClass::Outside));
-            }
+            sides.push([in_material(read.next())?, in_material(read.next())?]);
         }
-        if covered * 2 > brim.len() && open * 2 > covered {
+        if left_open(&sides) {
             return Ok(Some(Watched {
                 part: Part::Bore,
                 ..*boss
@@ -353,7 +369,7 @@ pub(super) fn round_over(
                 faces
                     .iter()
                     .any(|&f| face_get_boundary_loops(b, f).is_ok_and(|l| holds_more(&l)))
-            })
+            }) || may_roll_onto_islands(b, e).unwrap_or(false)
         })
     });
     if !inner {
@@ -393,7 +409,8 @@ pub(super) fn round_over(
         let concave = picked
             .iter()
             .all(|&(e, _)| is_concave_edge(k, b, e).unwrap_or(false));
-        let found = islands_in_band(k, b, &picked)?;
+        let mut found = islands_in_band(k, b, &picked)?;
+        found.extend(islands_rolled_onto(k, b, &picked, &found)?);
         Ok((!found.is_empty()).then_some((found, concave)))
     });
     let (islands, concave) = match islands {
@@ -422,7 +439,7 @@ pub(super) fn round_over(
     if let Some(w) = gone.iter().find(|w| w.part == Part::Whole && !w.bored) {
         return Err(refused(w));
     }
-    let bores_unread = BORES_UNREAD.with(Cell::get);
+    let bores_unread = bores_unread();
     if bores_unread {
         gone.retain(|w| w.part != Part::Bore);
     }

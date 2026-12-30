@@ -84,7 +84,16 @@ const NEEDLE_AT: [u64; 2] = [11, 12];
 fn galvanometer(frame: &solidcraft_kernel::Body, needle: &solidcraft_kernel::Body, hidden: &[usize], hidden_in: usize) -> ExportModel {
     let paths: Vec<Vec<u64>> = NEEDLE_AT.iter().map(|n| vec![FRAME_AT, *n]).collect();
     let shown_needles: Vec<Vec<u64>> = paths.iter().enumerate().filter(|(k, _)| !hidden.contains(k)).map(|(_, p)| p.clone()).collect();
-    let part = |b: ExportBody, component, hidden_in| Part { body: b, frame_error: None, component, hidden_in, mass: None };
+    let part = |b: ExportBody, component, hidden_in| Part {
+        body: b,
+        frame_error: None,
+        component,
+        hidden_in,
+        mass: None,
+        collision: Default::default(),
+        contact: None,
+        closed: true,
+    };
     let structure = Structure {
         components: vec![Component { id: FRAME, name: "Frame".into() }, Component { id: NEEDLE, name: "Needle".into() }],
         placements: vec![
@@ -189,7 +198,16 @@ fn placements_are_written_as_deep_as_the_design_walks_them() {
     let structure = Structure {
         components: (1..=levels).map(|k| Component { id: k, name: format!("Level {}", k - 1) }).collect(),
         placements: (1..=levels).map(|k| placement(k, k, k - 1, &format!("Level {}:1", k - 1))).collect(),
-        parts: vec![Part { body: body("Body1", &one), frame_error: None, component: 0, hidden_in: 0, mass: None }],
+        parts: vec![Part {
+            body: body("Body1", &one),
+            frame_error: None,
+            component: 0,
+            hidden_in: 0,
+            mass: None,
+            collision: Default::default(),
+            contact: None,
+            closed: true,
+        }],
         walked: walked.clone(),
         complete: false,
         shown: HashMap::new(),
@@ -286,7 +304,7 @@ fn physics_grounds_every_placement_and_makes_each_placement_a_rigid_body() {
     structure.walked.insert(vec![second_frame_at]);
     let mass = BodyMass { mass: 1.0, centre: Vec3::ZERO, inertia: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]] };
     structure.parts.iter_mut().for_each(|p| p.mass = Some(Ok(Some(mass))));
-    model.physics = Some(ExportPhysics { joints: Vec::new(), links: Vec::new() });
+    model.physics = Some(ExportPhysics { joints: Vec::new(), links: Vec::new(), base_frame: None });
     let options = ExportOptions { physics: true, ..options("design.usda") };
     let built = export_build::design_for(&model, &options, &[], &[], "design", Writes::USD).unwrap();
     let grounded = built.ir.design.features.iter().filter(|j| j.name.as_deref().is_some_and(|r| r.ends_with(" grounded"))).count();
@@ -480,7 +498,16 @@ fn component_bodies_keep_their_whole_names_through_open_usd() {
     let mut model = galvanometer(&solid, &solid, &[], 0);
     let structure = model.structure.as_mut().unwrap();
     structure.parts[0].body = body("Frame, left", &solid);
-    let second = Part { body: body("Frame, right", &solid), frame_error: None, component: FRAME, hidden_in: 0, mass: None };
+    let second = Part {
+        body: body("Frame, right", &solid),
+        frame_error: None,
+        component: FRAME,
+        hidden_in: 0,
+        mass: None,
+        collision: Default::default(),
+        contact: None,
+        closed: true,
+    };
     structure.parts.insert(1, second);
     structure.parts[2].body = body("Needle tip", &solid);
     let usda = export(&model, Format::Usd, &options("design.usda")).unwrap().bytes;
@@ -615,6 +642,56 @@ fn a_hidden_body_of_a_meshes_only_export_stays_hidden() {
     }
 }
 
+/// In a meshes-only physics file each collider is on its body's mesh, as beside an exact shape:
+/// the frame's hull and the needle's box, the needle's once for its two placements; a body that
+/// collides as nothing has none.
+#[test]
+fn a_meshes_only_export_keeps_its_colliders_on_the_meshes() {
+    let (frame, needle) = (block(Vec3::ZERO), block(Vec3::new(5.0, 0.0, 0.0)));
+    let mut model = galvanometer(&frame, &needle, &[], 0);
+    model.structure.as_mut().unwrap().parts[1].collision = solidcraft_doc::CollisionShape::Box;
+    model.physics = Some(ExportPhysics { joints: Vec::new(), links: Vec::new(), base_frame: None });
+    let options = ExportOptions { physics: true, meshes_only: true, ..options("design.usda") };
+    let written = |model: &ExportModel| {
+        let out = export(model, Format::Usd, &options).unwrap();
+        assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+        String::from_utf8(out.bytes).unwrap()
+    };
+    let usda = written(&model);
+    let mesh = |name: &str| {
+        let at = usda.find(&format!("def Mesh \"{name}\"")).unwrap_or_else(|| panic!("{name}: {usda}"));
+        usda[at..].split("def ").nth(1).unwrap().to_string()
+    };
+    for (name, shape) in [("frame", "convexHull"), ("needle", "boundingCube")] {
+        let mesh = mesh(name);
+        assert!(mesh.contains("\"PhysicsCollisionAPI\"") && mesh.contains("\"PhysicsMeshCollisionAPI\""), "{usda}");
+        assert!(mesh.contains(&format!("physics:approximation = \"{shape}\"")), "{usda}");
+    }
+    assert_eq!(usda.matches("\"PhysicsCollisionAPI\"").count(), 2, "{usda}");
+    model.structure.as_mut().unwrap().parts[1].collision = solidcraft_doc::CollisionShape::None;
+    assert_eq!(written(&model).matches("\"PhysicsCollisionAPI\"").count(), 1);
+}
+
+/// An open surface that no shape was chosen for has no collider, with a warning saying so: its
+/// hull would fill the space it stands around. A box chosen for it stays.
+#[test]
+fn an_open_surface_collides_only_as_a_shape_chosen_for_it() {
+    use solidcraft_doc::CollisionShape as Shape;
+    let (frame, needle) = (block(Vec3::ZERO), block(Vec3::new(5.0, 0.0, 0.0)));
+    let mut model = galvanometer(&frame, &needle, &[], 0);
+    model.physics = Some(ExportPhysics { joints: Vec::new(), links: Vec::new(), base_frame: None });
+    let options = ExportOptions { physics: true, ..options("design.usda") };
+    for (shape, colliders) in [(Shape::Auto, 1), (Shape::Mesh, 1), (Shape::Box, 2), (Shape::Sphere, 2), (Shape::Cylinder, 2), (Shape::None, 1)] {
+        let part = &mut model.structure.as_mut().unwrap().parts[1];
+        (part.collision, part.closed) = (shape, false);
+        let out = export(&model, Format::Usd, &options).unwrap();
+        let usda = String::from_utf8(out.bytes).unwrap();
+        assert_eq!(usda.matches("\"PhysicsCollisionAPI\"").count(), colliders, "{shape:?}: {usda}");
+        let said = out.warnings.iter().any(|w| w.starts_with("needle: not a closed solid: it has no collision"));
+        assert_eq!(said, matches!(shape, Shape::Auto | Shape::Mesh), "{shape:?}: {:?}", out.warnings);
+    }
+}
+
 /// A body with an exact B-rep whose display mesh cannot be made is written as its B-rep alone,
 /// with a warning naming it; the meshes' size cap stays fatal, and so does a failed mesh of a body
 /// with no exact shape, which has nothing else to be written as.
@@ -741,7 +818,7 @@ fn a_grounded_part_is_fixed_where_it_is_placed() {
     }
     let mass = BodyMass { mass: 1.0, centre: Vec3::ZERO, inertia: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]] };
     structure.parts.iter_mut().for_each(|p| p.mass = Some(Ok(Some(mass))));
-    model.physics = Some(ExportPhysics { joints: Vec::new(), links: Vec::new() });
+    model.physics = Some(ExportPhysics { joints: Vec::new(), links: Vec::new(), base_frame: None });
     let options = ExportOptions { physics: true, ..options("design.usda") };
     let built = export_build::design_for(&model, &options, &[], &[], "design", Writes::USD).unwrap();
     let joint = built.ir.design.features.iter().find(|j| j.name.as_deref().is_some_and(|r| r.ends_with(" grounded"))).unwrap();

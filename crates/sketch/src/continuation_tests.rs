@@ -382,6 +382,52 @@ fn an_edit_solved_in_steps_is_the_same_with_repeated_runs_taken_again() {
     assert_eq!(format!("{report:?}"), format!("{plain_report:?}"));
 }
 
+/// #39568: the edit above, and with it a ray turned from -170° to 170° beside a line fixed at
+/// -20°. The steps take the ray through 0°, and what the driven angles between the two read there
+/// must not decide which way round they read at the end.
+#[test]
+fn an_edit_solved_in_steps_reads_driven_angles_from_its_start() {
+    let new = [54.0, 59.0, 72.0, 31.0, 78.0, 76.0, 33.0, 61.0, 82.0];
+    let mut rng = Lcg(1);
+    let (mut sk, _) = linkage(&mut rng, 1.0, 1.0, false);
+    let from = Vec2::new(200.0, 0.0);
+    let ray_at = |deg: f64| from + Vec2::from_angle(deg.to_radians()) * 30.0;
+    let fixed = sk.add_line(from, ray_at(-20.0), None, None, None).unwrap();
+    let ray = sk.add_line(from, ray_at(-170.0), None, None, None).unwrap();
+    let ((f0, f1), (r0, _)) = (sk.curves[fixed].kind.ends().unwrap(), sk.curves[ray].kind.ends().unwrap());
+    for p in [f0, f1, r0] {
+        sk.points[p].fixed = true;
+    }
+    sk.add_constraint(ConstraintKind::Length { l: ray, value: 30.0 }, None).unwrap();
+    sk.add_constraint(ConstraintKind::LineAngle { l: ray, value: (-170.0_f64).to_radians() }, None).unwrap();
+    let turned = sk.constraints.len() - 1;
+    // An angle is the direction of `b` less that of `a`. From the fixed line to the ray:
+    // -170 + 20 = -150, which is 210, at the start, 0 + 20 = 20 half way, 170 + 20 = 190 at the
+    // end. It was asked for above half a turn and stays there.
+    let above = sk.constraints.len();
+    sk.add_constraint(ConstraintKind::Angle { a: fixed, b: ray, value: 210.0_f64.to_radians(), flip: false }, None).unwrap();
+    // From the ray to the fixed line: -20 + 170 = 150 at the start, -20 - 0 = -20, which is 340,
+    // half way, -20 - 170 = -190, which is 170, at the end. Its lines keep their order.
+    let below = sk.constraints.len();
+    sk.add_constraint(ConstraintKind::Angle { a: ray, b: fixed, value: 150.0_f64.to_radians(), flip: false }, None).unwrap();
+    for c in [above, below] {
+        sk.constraints[c].driven = true;
+    }
+    let old = sk.driving_values();
+    set_distances(&mut sk, &new);
+    sk.constraints[turned].kind.set_value(170.0_f64.to_radians());
+    let mut jump = sk.clone();
+    assert!(!switch::without_differential(|| solve(&mut jump)).ok());
+    let mut edit = sk.clone();
+    let report = switch::without_differential(|| solve_after_value_edit(&mut edit, &old));
+    assert!(report.keeps_orientation(), "{report:?}");
+    for (c, lines, want) in [(above, (fixed, ray), 190.0), (below, (ray, fixed), 170.0)] {
+        let ConstraintKind::Angle { a, b, value, .. } = edit.constraints[c].kind else { panic!("not an angle") };
+        assert_eq!((a, b), lines, "{want}");
+        assert!((value.to_degrees() - want).abs() < 1e-5, "{} for {want}", value.to_degrees());
+    }
+}
+
 /// #15766: a horizontal and a vertical distance from a fixed point to a free one drawn on their
 /// negative sides, each edited to zero and back. At zero the two points are level; the next
 /// value puts the free point back on the side it was drawn on, not on the mirrored one.
@@ -611,6 +657,60 @@ fn a_small_edit_on_a_large_sketch_still_solves() {
         for (&(a, b), d) in PAIRS.iter().zip(new) {
             let measured = sk.points[base + a].pos.dist(sk.points[base + b].pos);
             assert!((measured - d).abs() < 1e-6, "k={k} {a}-{b}: {measured} for {d}");
+        }
+    }
+}
+
+/// A level line from the origin into an arc of radius 10, and that into an arc of radius 30
+/// turning the same way, both joints tangent; the line's length and the far end (30, 35) are
+/// dimensioned. Solved for a length of 30, with the line, the arcs and the length's constraint.
+fn line_into_two_arcs() -> (Sketch, [usize; 3], usize) {
+    let mut sk = Sketch::new();
+    let line = sk.add_line(Vec2::new(0.0, 0.0), Vec2::new(30.0, 0.0), Some(0), None, None).unwrap();
+    let (_, line_end) = sk.curves[line].kind.ends().unwrap();
+    let small = sk.add_arc(Vec2::new(30.0, 10.0), Vec2::new(30.0, 0.0), Vec2::new(40.0, 10.0), [None, Some(line_end), None], None).unwrap();
+    let (_, joint) = sk.curves[small].kind.ends().unwrap();
+    let large = sk.add_arc(Vec2::new(10.0, 10.0), Vec2::new(40.0, 10.0), Vec2::new(26.2091, 35.2441), [None, Some(joint), None], None).unwrap();
+    let (_, far) = sk.curves[large].kind.ends().unwrap();
+    sk.add_constraint(ConstraintKind::Horizontal { l: line }, None).unwrap();
+    sk.add_constraint(ConstraintKind::Tangent { a: line, b: small }, None).unwrap();
+    sk.add_constraint(ConstraintKind::Tangent { a: small, b: large }, None).unwrap();
+    sk.add_constraint(ConstraintKind::Radius { c: small, value: 10.0 }, None).unwrap();
+    sk.add_constraint(ConstraintKind::Radius { c: large, value: 30.0 }, None).unwrap();
+    sk.add_constraint(ConstraintKind::DistanceX { p: 0, q: far, value: 30.0 }, None).unwrap();
+    sk.add_constraint(ConstraintKind::DistanceY { p: 0, q: far, value: 35.0 }, None).unwrap();
+    let length = sk.constraints.len();
+    sk.add_constraint(ConstraintKind::Length { l: line, value: 30.0 }, None).unwrap();
+    let report = switch::without_differential(|| solve(&mut sk));
+    assert!(report.ok(), "{report:?}");
+    (sk, [line, small, large], length)
+}
+
+fn arc_centre(sk: &Sketch, arc: usize) -> Vec2 {
+    let CurveKind::Arc { c, .. } = sk.curves[arc].kind else { panic!("an arc") };
+    sk.points[c].pos
+}
+
+/// #39655: an arc of radius 10 runs smoothly into one of radius 30 turning the same way where the
+/// centres are 30 - 10 = 20 apart; 30 + 10 = 40 apart, the second doubles back at the joint. One
+/// large change of the line's length went to the second solution, the same change in steps did not.
+#[test]
+fn two_tangent_arcs_stay_smooth_through_a_large_edit_and_come_back() {
+    for length in [20.0, 15.0, 12.0, 10.0, 8.0, 5.0] {
+        let (mut sk, [_, small, large], k) = line_into_two_arcs();
+        let drawn: Vec<Vec2> = sk.points.iter().map(|p| p.pos).collect();
+        for value in [length, 30.0] {
+            let old = sk.driving_values();
+            sk.constraints[k].kind.set_value(value);
+            let report = switch::without_differential(|| solve_after_value_edit(&mut sk, &old));
+            assert!(report.keeps_orientation(), "{length}, {value}: {report:?}");
+            let centre = arc_centre(&sk, small);
+            assert!(centre.dist(Vec2::new(value, 10.0)) < 1e-6, "{length}, {value}: {centre:?}");
+            let apart = centre.dist(arc_centre(&sk, large));
+            assert!((apart - 20.0).abs() < 1e-6, "{length}, {value}: the centres are {apart} apart");
+        }
+        for (p, was) in sk.points.iter().zip(&drawn) {
+            assert!(p.pos.dist(*was) < 1e-6, "{length}: {} is at {:?}, was at {was:?}", p.id, p.pos);
         }
     }
 }

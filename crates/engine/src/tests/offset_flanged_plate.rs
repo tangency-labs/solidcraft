@@ -231,8 +231,8 @@ fn a_lug_s_tip_follows_its_side_however_it_was_made() {
 /// `offset-flanged-plate-hole-0.70.0.sc`, saved by SolidCraft 0.70.0: a 3 mm sheet drawn bent with
 /// 3 mm inside, a 3 mm hole drilled down through the bend where the flat top meets it, and the top
 /// moved in by 2 mm, which was refused ("its contact line in pieces"). It opens as saved, without
-/// the move, and says that it now comes out differently. Undo shows the rebuild: the hole lies
-/// within the 57 mm from the far edge to the flange's inside, so the move takes off
+/// the move, then with it, the note naming the step that builds now, and Undo shows it as saved. In
+/// the rebuild the hole lies within the 57 mm from the far edge to the flange's inside, so the move takes off
 /// `(50 * 57 - pi 1.5^2) d`. Another distance builds too, and so does a hole drilled sideways
 /// through the bend, as if it were drilled after the move. A fillet on the hole's rim finds it
 /// there, also once the distance is edited.
@@ -244,9 +244,9 @@ fn the_top_of_a_flanged_plate_with_a_hole_through_its_bend_moves() {
     let (saved, faces) = sheet(&mut s);
     assert_eq!(faces, 11);
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("differently"), "{said}");
+    super::rebuilt_then_undone(&mut s, &said, "B");
     assert!(rel(sheet(&mut s).0, saved) < 1e-9, "kept as saved");
-    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.redo", json!({}));
     let at = |s: &mut Session, d: f64| {
         let (volume, faces) = sheet(s);
         let want = saved - (50.0 * 57.0 - std::f64::consts::PI * 2.25) * d;
@@ -467,6 +467,20 @@ fn a_lost_bore_is_seen_where_another_holes_outline_makes_up_for_it() {
     let hole = (1.202, [-88.976188028, -24.738708456], [0.982111565, 0.188299955]);
     let mut s = drilled_lug(&outline, 20.68, [tip, corner], [6.674, 3.79], (2.212, 0.0), hole);
     run(&mut s, "solid.offset_face", json!({"faces": [[-20.829312727, -19.498224177, 1.4476]], "distance": -1.402}));
+    let (volume, _) = sheet(&mut s);
+    assert!((volume - 20876.989907).abs() < 1e-3, "{volume}");
+}
+
+/// The same lug, saved by the SolidCraft 0.70.0 release: it rebuilds as saved, bore and all.
+#[test]
+fn a_lug_saved_with_its_bore_keeps_it() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/src/tests/fixtures/lug-side-in-keeps-its-bore-0.70.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert!(s.recheck.is_some(), "the saved body is shown and its rebuild waits");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(s.recheck.is_none() && !said.contains("differently"), "{said}");
+    assert!(s.kept_as_saved().is_empty(), "the body shown is the rebuilt one");
     let (volume, _) = sheet(&mut s);
     assert!((volume - 20876.989907).abs() < 1e-3, "{volume}");
 }

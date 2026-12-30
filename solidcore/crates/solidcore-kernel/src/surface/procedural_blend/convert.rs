@@ -39,7 +39,7 @@ use crate::error::surface::SurfaceFailure;
 use crate::error::{EntityRef, Failure, Result, SolidError, SM_ERR};
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::certificates::{self, Proof};
-use crate::geom::content::ContentId;
+use crate::geom::content::{Content, ContentId};
 use crate::geom::vector2d::Point2;
 use crate::kernel::Kernel;
 use crate::math::Point3;
@@ -992,7 +992,7 @@ pub fn face_definition(k: &Kernel, surface: &Surface) -> Result<Option<FaceDefin
     };
     if let SurfaceKind::ProceduralBlend(pb) = surface.kind() {
         return match to_record(k, pb) {
-            Ok(rec) => {
+            Ok(mut rec) => {
                 // a blend on a face is certified within its bound (docs/definitions-and-certificates.md
                 // §7 inv. 1), and its record rebuilds bit for bit (inv. 9): the proof a reader of this
                 // record would run again on this kernel is kept as finished
@@ -1001,6 +1001,14 @@ pub fn face_definition(k: &Kernel, surface: &Surface) -> Result<Option<FaceDefin
                     proof_key(k, PROOF_PROCEDURAL, &rec).filter(|_| !pb.is_uncertified())
                 {
                     remember_proof(k, key, pb.def.bound);
+                    // the body's arrays weigh every point, so a net without weights is read back
+                    // with weights of 1: another key, for the same net (#38239)
+                    if pb.def.proved_with_room && rec.net.weights.is_none() {
+                        rec.net.weights = Some(vec![1.0; rec.net.points.len()]);
+                        if let Some(key) = proof_key(k, PROOF_PROCEDURAL, &rec) {
+                            remember_proof(k, key, pb.def.bound);
+                        }
+                    }
                 }
                 Ok(Some(FaceDefinition::Procedural(Box::new(rec.definition))))
             }
@@ -1059,11 +1067,18 @@ fn is_circle_round_torus(k: &Kernel, rec: &ExactRoundRecord, net: &Surface) -> R
     if rec.class != ExactClassRecord::Circle || rec.order != 1 || rec.chamfer.is_some() {
         return Ok(false);
     }
-    match labelled(k, SupportKind::Torus, revolution.base().copy()) {
-        Ok(torus) => Ok(matches!(torus.kind(), SurfaceKind::Torus(_))),
-        Err(e @ (SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })) => Err(e),
-        Err(_) => Ok(false),
-    }
+    // the recognisers read the kernel's tolerances, so the key holds them
+    let form = revolution.base();
+    let key = certificates::key(k, Proof::TorusForm, true, |d| form.content(d));
+    let verdict =
+        certificates::proved_once(k, key, certificates::Rigor::Proved, || {
+            match labelled(k, SupportKind::Torus, form.copy()) {
+                Ok(torus) if matches!(torus.kind(), SurfaceKind::Torus(_)) => Ok(1.0),
+                Err(e @ (SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })) => Err(e),
+                Ok(_) | Err(_) => Ok(0.0),
+            }
+        })?;
+    Ok(verdict == 1.0)
 }
 
 /// The surface a face's definition makes on its net `net` (the face's surface as built from its
@@ -1702,6 +1717,8 @@ pub fn corner_to_record(k: &Kernel, surface: &Surface) -> Result<CornerRecord> {
             }))
         }
         CornerDefinition::TightCorner(d) => {
+            // Wall curvature is already carried by SupportRecord. Keep the same
+            // fields and stored frame numbers for planar and cylindrical walls.
             let Some(form) = as_b_spline(k, surface)? else {
                 return Err(SolidError::surface(
                     OP_CORNER_TO,
@@ -1855,6 +1872,8 @@ pub fn corner_from_record(k: &Kernel, rec: &CornerRecord) -> Result<Surface> {
             return Ok(net);
         }
         CornerRecord::TightCorner(r) => {
+            // The support kinds select the exact construction during recertification;
+            // no new record tag or replacement of the stored planar frame is needed.
             use crate::blend::blend_corner::tight_spec::TightCornerSpec;
             let base = corner_surface_of(k, &r.base)?;
             let cylinder = corner_surface_of(k, &r.cylinder)?;
@@ -2116,6 +2135,7 @@ pub fn section_blend_to_record(surface: &Surface) -> Result<SectionBlendRecord> 
                 scale: m.scale.map(xyz),
             })
             .collect(),
+        closed: blend.closed(),
         net: surface_record(form)?,
     })
 }
@@ -2164,7 +2184,8 @@ pub fn section_blend_from_record(rec: &SectionBlendRecord) -> Result<Surface> {
         .collect();
     let [o0, o1] = rec.orders;
     let definition =
-        SectionBlendDefinition::from_parts(sections, [order(o0), order(o1)], rec.crown, motions);
+        SectionBlendDefinition::from_parts(sections, [order(o0), order(o1)], rec.crown, motions)
+            .closing(rec.closed);
     let mut net = Surface::from(surface_of(&rec.net)?);
     net.set_section_blend_definition(definition);
     Ok(net)
@@ -2634,6 +2655,43 @@ mod tests {
         );
         k.memoize_curve_caches = false;
         assert_eq!(proof_key(&k, PROOF_PROCEDURAL, &[1.0_f64, 2.0]), None);
+    }
+
+    /// tangency-labs/solidcraft#38239: a blend whose net has no weights and was proved with room
+    /// is not proved again where its record is read, though the body's arrays give each point a
+    /// weight of 1 on the way. Proved without room, or on another kernel, or with a point moved or
+    /// a weight that is not 1, it is. The net is a stand-in that no proof passes, so a read let
+    /// through took the proof the writer kept.
+    #[test]
+    fn a_net_read_back_with_weights_of_one_is_proved_again_only_without_room() {
+        let (_, mut pb) = crate::surface::extend::test_support::round_blend(2, false);
+        for room in [true, false] {
+            pb.def.proved_with_room = room;
+            let plain = surface_record(&pb.net).unwrap();
+            assert_eq!(plain.weights, None, "the net as made has no weights");
+            let surface = Surface::from(pb.clone());
+            let k = Kernel::default();
+            let definition = face_definition(&k, &surface).unwrap().unwrap();
+            let proofs = |k: &Kernel, net: &NurbsSurfaceRecord| {
+                let before = k.work_counters.blends_recertified();
+                let net = Surface::from(surface_of(net).unwrap());
+                let made = definition_surface(k, &definition, &net).is_ok_and(|s| s.is_ok());
+                (made, k.work_counters.blends_recertified() - before)
+            };
+            let mut ones = plain.clone();
+            ones.weights = Some(vec![1.0; ones.points.len()]);
+            assert_eq!(proofs(&k, &plain), (true, 0), "room {room}: as made");
+            let read = if room { (true, 0) } else { (false, 1) };
+            assert_eq!(proofs(&k, &ones), read, "room {room}: weights of 1");
+            assert_eq!(proofs(&Kernel::default(), &ones), (false, 1), "elsewhere");
+            let mut moved = ones.clone();
+            moved.points[0][0] += 1e-9;
+            assert_eq!(proofs(&k, &moved), (false, 1), "room {room}: moved");
+            if let Some(w) = ones.weights.as_mut().and_then(|w| w.first_mut()) {
+                *w = 1.0 + f64::EPSILON;
+            }
+            assert_eq!(proofs(&k, &ones), (false, 1), "room {room}: heavier");
+        }
     }
 
     /// solidcore#3551: a record whose text is megabytes long (a dense offset sheet's) is proved
