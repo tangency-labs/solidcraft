@@ -3801,7 +3801,7 @@ impl OffsetExecutive {
     /// (not in the fork, solidcraft#25317) Drops `orig_e` (and its edge uses) from the kept
     /// edge sets: once an offset edge is split or cut away, its input edge is no longer kept
     /// whole by `restore_kept_edges`.
-    fn unkeep_original_edge(&mut self, original: &Brep, orig_e: EdgeId) -> Result<()> {
+    pub(super) fn unkeep_original_edge(&mut self, original: &Brep, orig_e: EdgeId) -> Result<()> {
         if self.kept_edges.remove(&orig_e) {
             for u in edge::edgeuses(original, orig_e, None, None)? {
                 self.kept_edgeuses.remove(&u);
