@@ -369,6 +369,12 @@ fn base_is_dirty(s: &Session) -> bool {
 /// stored instead of deflated again; the bytes are the same either way.
 fn encode(doc: &Document, draft: Option<Draft>, previous: Option<&[u8]>) -> Result<Vec<u8>> {
     let draft = draft.map(Draft::encode).transpose()?;
+    let mut doc = std::borrow::Cow::Borrowed(doc);
+    if let Some((kernel, kept)) = solidcraft_doc::kernel_stamp::of_a_copy(&doc) {
+        let copy = doc.to_mut();
+        (copy.kernel, copy.kept_on_solidcore) = (kernel, kept);
+    }
+    let doc = &*doc;
     Ok(match previous {
         Some(previous) => solidcraft_io::write_recovery_container_reusing(doc, draft.as_deref(), previous)?,
         None => solidcraft_io::write_recovery_container(doc, draft.as_deref())?,

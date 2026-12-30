@@ -3323,6 +3323,12 @@ impl Session {
         Self::opened_healing_mode(doc, saved, validation, None, false, None)
     }
 
+    /// A design given as text, on the kernel it is to run on. No file it names is read: a linked
+    /// design kept without its bodies has none here.
+    pub fn opened_from_text(doc: Document, validation: solidcraft_kernel::Validation) -> Self {
+        cmd::opened_from_text(doc, validation)
+    }
+
     /// [`Self::opened_validating`] for read-only linked-design loads: adopts a thinned cache's
     /// kept final state without re-evaluating omitted intermediate states when all soundness
     /// checks pass ([`Model::adopt_final_only`]).
