@@ -1,0 +1,1 @@
+blend: three convex chamfers around a cylindrical wall can close with a triangular facet (#35976)
