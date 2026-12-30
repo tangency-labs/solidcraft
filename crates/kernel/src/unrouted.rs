@@ -10,7 +10,7 @@
 
 #![allow(clippy::wildcard_imports)]
 
-use solidcraft_kernel_api::{Loop2, Mesh, OpKind, Plane, Region2, Seg2, Vec3};
+use solidcraft_kernel_api::{Loop2, Mesh, OpKind, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel_solidcore::history::History;
 use solidcraft_kernel_solidcore::*;
 
@@ -777,14 +777,34 @@ pub fn bridge(a: &[Frame], b: &[Frame], orders: [Continuity; 2], crown: [f64; 2]
     solidcraft_kernel_solidcore::bridge(a, b, orders, crown)
 }
 
-/// [`solidcraft_kernel_solidcore::revolve_about_axis`]: none in work that runs on another kernel,
-/// as for a profile that makes nothing.
+/// [`solidcraft_kernel_solidcore::chamfer_max_why`], refused on a body another kernel holds: the
+/// sizes solidcore builds there are not that kernel's.
+pub fn chamfer_max_why(body: &Body, edges: &[Vec3], distance: f64, hint: Option<f64>) -> Result<FitSearch> {
+    crate::held_kernel::only_solidcore(&[body], "largest chamfer")?;
+    solidcraft_kernel_solidcore::chamfer_max_why(body, edges, distance, hint)
+}
+
+/// [`solidcraft_kernel_solidcore::chamfer_sides_max_why`], refused as [`chamfer_max_why`].
+pub fn chamfer_sides_max_why(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, first: impl Into<FirstFace>) -> Result<FitSearch> {
+    crate::held_kernel::only_solidcore(&[body], "largest chamfer")?;
+    solidcraft_kernel_solidcore::chamfer_sides_max_why(body, edges, d1, side, first)
+}
+
+/// [`solidcraft_kernel_solidcore::revolve_about_axis`]. In work that runs on another kernel that
+/// kernel turns the same profile, as [`crate::revolve`] asks it.
 #[must_use]
 pub fn revolve_about_axis(at: Vec3, dir: Vec3, pts: &[[f64; 2]]) -> Vec<Body> {
-    if crate::held_kernel::only_solidcore(&[], OpKind::Revolve.name()).is_err() {
-        return Vec::new();
+    if crate::held_kernel::held_to().is_none_or(|work| work.name() == solidcraft_kernel_api::route::SOLIDCORE) {
+        return solidcraft_kernel_solidcore::revolve_about_axis(at, dir, pts);
     }
-    solidcraft_kernel_solidcore::revolve_about_axis(at, dir, pts)
+    let up = -dir;
+    let Some(plane) = Plane::new(at, up.any_perp(), up) else { return Vec::new() };
+    let pts: Vec<Vec2> = pts.iter().map(|p| Vec2::new(p[0], p[1])).collect();
+    let region = Region2 { outer: Loop2::polygon(&pts), holes: Vec::new() };
+    crate::revolve(&plane, &[region], Vec2::ZERO, Vec2::Y, std::f64::consts::TAU).unwrap_or_else(|e| {
+        log::warn!("a profile turned about an axis: {e}");
+        Vec::new()
+    })
 }
 
 /// [`solidcraft_kernel_solidcore::seam_ends_set_apart`], refused on a body another kernel holds.
