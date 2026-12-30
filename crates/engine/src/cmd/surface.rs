@@ -61,7 +61,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_patch")
         .contract(&PATCH_CONTRACT)
         .output(output_schema_for::<PatchResult>)
-        .params(concat!("sketch?: id|name and profiles? (planar patches of sketch regions) or profiles_3d: [indices] (the sketch's closed 3D-sketch loops as listed by sketch.inspect: a planar one patched in its own plane, one that lies in no plane with one smooth B-spline face on its curves, after the planar ones; the patch keeps that loop by its curves, however the list is numbered later) | edges: [[x,y,z]] (points on a closed loop of a body's edges: one face on them, planar when the loop is, else a smooth B-spline surface) and body?; continuity?: g0|g1|g2|g3|g4 (edges only, default g0: how the patch meets the faces beside the loop — g1 their tangent planes, g2 also their curvature across the edges, g3 also its rate of change, g4 the change of that rate) or [{edge: [x,y,z], g: g0|g1|g2|g3|g4}] (those edges so, the rest g0) or {all, edges}; points?: [[x,y,z]] (edges only, up to 64: points the patch passes through); crown?: number −0.9…3 (default 0: only a fitted patch, whose middle becomes fuller by this many times the loop's size — the bump vanishes on the loop, so the face still meets the picked edges and the continuity across them; a loop that is planar and g0 is the exact plane whatever the crown; with points, crown needs a g1 or higher edge). The reply's `continuity` is what was asked; where an edge asked only g0 curves differently from the face beside its neighbour, so that no surface is g2 to both, the patch may be only tangent near that corner: `tangent_corners` counts such corners (left out when there are none) and `warning` says so", feature_common_doc!())),
+        .params(concat!("sketch?: id|name and profiles? (planar patches of sketch regions) or profiles_3d: [indices] (the sketch's closed 3D-sketch loops as listed by sketch.inspect: a planar one patched in its own plane, one that lies in no plane with one smooth B-spline face on its curves, after the planar ones; the patch keeps that loop by its curves, however the list is numbered later) | edges: [[x,y,z]] (points on a closed loop of a body's edges: one face on them, planar when the loop is, else a smooth B-spline surface; points on several loops apart from each other make a patch, and a body, for each) and body?; continuity?: g0|g1|g2|g3|g4 (edges only, default g0: how the patch meets the faces beside the loop — g1 their tangent planes, g2 also their curvature across the edges, g3 also its rate of change, g4 the change of that rate) or [{edge: [x,y,z], g: g0|g1|g2|g3|g4}] (those edges so, the rest g0) or {all, edges}; points?: [[x,y,z]] (edges of one loop only, up to 64: points the patch passes through); crown?: number −0.9…3 (default 0: only a fitted patch, whose middle becomes fuller by this many times the loop's size — the bump vanishes on the loop, so the face still meets the picked edges and the continuity across them; a loop that is planar and g0 is the exact plane whatever the crown; with points, crown needs a g1 or higher edge). The reply's `continuity` is what was asked; where an edge asked only g0 curves differently from the face beside its neighbour, so that no surface is g2 to both, the patch may be only tangent near that corner: `tangent_corners` counts such corners (left out when there are none) and `warning` says so", feature_common_doc!())),
     CommandSpec::new("surface.stitch", "Stitch", crate::checked!("surface.stitch", stitch)).begins_edit()
         .at("SURFACE", "EDIT")
         .icon("surface_stitch")
@@ -7021,6 +7021,43 @@ mod tests {
             let st = s.world_state().unwrap();
             assert!(!st.body("Corner").unwrap().body.is_surface(), "{name}");
         }
+    }
+
+    /// Several holes patched in one step (#15922): edges on loops apart from each other are a patch
+    /// each, whatever order they are picked in, in the order of the loops' first picks. A loop that
+    /// is not whole refuses the step, and so do points to pass through, which name no loop.
+    #[test]
+    fn a_patch_on_the_edges_of_several_holes_fills_each() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [60, 30]}));
+        run(&mut s, "sketch.circle.center", json!({"center": [10, 15], "radius": 5}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [20, 10], "p1": [28, 20]}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [40, 10], "p1": [52, 14]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.patch", json!({"profiles": [0], "body_name": "Plate"}));
+        let areas = |s: &mut Session| -> Vec<(String, f64)> {
+            let measured = run(s, "inspect.measure", json!({}));
+            let bodies = measured["bodies"].as_array().unwrap().iter();
+            bodies.map(|b| (b["name"].as_str().unwrap().to_string(), b["area_mm2"].as_f64().unwrap())).filter(|(name, _)| name != "Plate").collect()
+        };
+        assert_eq!(s.world_state().unwrap().body("Plate").unwrap().body.edges(0.1).unwrap().len(), 13);
+
+        let mut edges = json!([[20, 15, 0], [40, 12, 0], [24, 20, 0], [15, 15, 0], [52, 12, 0], [28, 15, 0], [46, 10, 0], [24, 10, 0], [46, 14, 0]]);
+        let with_points = json!({"body": "Plate", "edges": edges, "points": [[24, 15, 1]]});
+        let said = s.execute("surface.patch", &with_points).unwrap_err().to_string();
+        assert!(said.contains("one loop of edges"), "{said}");
+        let made = run(&mut s, "surface.patch", json!({"body": "Plate", "edges": edges, "body_names": ["Square", "Slot", "Round"]}));
+        assert_eq!(made["created_bodies"], json!(["Square", "Slot", "Round"]));
+        for ((name, got), (want, area)) in areas(&mut s).into_iter().zip([("Square", 80.0), ("Slot", 48.0), ("Round", 25.0 * std::f64::consts::PI)]) {
+            assert_eq!(name, want);
+            assert!((got - area).abs() < 1e-9 * area, "{name}: {got}, not {area}");
+        }
+
+        edges.as_array_mut().unwrap().pop();
+        let said = s.execute("surface.patch", &json!({"body": "Plate", "edges": edges})).unwrap_err().to_string();
+        assert!(said.contains("do not form a closed loop"), "{said}");
+        assert_eq!(areas(&mut s).len(), 3);
     }
 
     /// Halfway along the wide plate's side over x's crown, clear of the capped corner, the patch

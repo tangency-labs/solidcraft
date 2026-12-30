@@ -129,7 +129,8 @@ pub(super) fn eval(
     match &f.kind {
         FeatureKind::Patch { sketch, profiles, profiles_3d, loops_3d, spatial_loops, body, edges, crown, continuity, points, shown_pick } => {
             let mut made = Vec::new();
-            let mut tangent_corners = 0;
+            // The tangent corners of each patch of `made`, none past its end.
+            let mut tangent_corners = Vec::new();
             if let Some(sk) = sketch {
                 let ss = super::require_sketch(doc, st, sk.0, "sketch")?;
                 // An empty index list means the caller asked only for 3D loops (#741).
@@ -160,7 +161,7 @@ pub(super) fn eval(
                 for g in std::iter::once(continuity.all).chain(continuity.edges.iter().map(|e| e.g)) {
                     kernel::built_by(g, kernel::Construction::Patch).map_err(kernel::KernelError::from)?;
                 }
-                let (patch, report) = from_shown(doc, st, f, *shown_pick, |st| {
+                let patches = from_shown(doc, st, f, *shown_pick, |st| {
                     let i = body_at(st, body, &crate::plain(edges))?;
                     let b = st.bodies.get(i).ok_or_else(|| DocError::Invalid("body".into()))?;
                     // The picks where their edges are now (#33103): the loop's, then the edges
@@ -178,15 +179,19 @@ pub(super) fn eval(
                         crown: *crown,
                     };
                     // The loop's picks may also lie on the other surfaces (#23659): the kernel
-                    // sews the ones they lie on to the named body for the fill.
+                    // sews the ones they lie on to the named body for the fill. Loops apart from
+                    // each other are a patch each (#15922).
                     let others = st.bodies.iter().enumerate().filter(|(k, o)| *k != i && o.body.is_surface()).map(|(_, o)| &o.body);
                     let bodies: Vec<&kernel::Body> = std::iter::once(&b.body).chain(others).collect();
-                    Ok(kernel::patch_edges_across(&bodies, &edges, &spec)?)
+                    Ok(kernel::patch_loops_across(&bodies, &edges, &spec)?)
                 })?;
-                tangent_corners = report.tangent_corners;
-                say_tangent_corners(tangent_corners, warning);
-                note_past_loop(warning, "patch", &report);
-                made.push(patch);
+                say_tangent_corners(patches.iter().map(|(_, report)| report.tangent_corners).sum(), warning);
+                tangent_corners.resize(made.len(), 0);
+                for (patch, report) in patches {
+                    tangent_corners.push(report.tangent_corners);
+                    note_past_loop(warning, "patch", &report);
+                    made.push(patch);
+                }
             }
             if made.is_empty() {
                 return Err(DocError::Invalid("a patch needs a sketch region, a 3D sketch loop, or a loop of edges".into()));
@@ -194,7 +199,7 @@ pub(super) fn eval(
             for (k, b) in made.into_iter().enumerate() {
                 let name = new_name(st, f, k);
                 let mut body = ModelBody::traced_new(name, numbered(b), f.id);
-                body.tangent_corners = tangent_corners;
+                body.tangent_corners = tangent_corners.get(k).copied().unwrap_or(0);
                 st.bodies.push(body);
             }
             Ok(())

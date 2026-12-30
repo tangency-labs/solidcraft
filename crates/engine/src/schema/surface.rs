@@ -1573,7 +1573,7 @@ fn patch_crown_schema(_: &mut SchemaGenerator) -> Schema {
     })
 }
 
-/// A patch's `edges`: points on a closed loop of a body's edges, at most 10 000, with the
+/// A patch's `edges`: points on closed loops of a body's edges, at most 10 000, with the
 /// handler's message for too many. The handler refuses an item that isn't a point and reads an
 /// `edges` that isn't a list as left out; the contract refuses both (`null` reads as left out,
 /// as the handler reads it).
@@ -1588,7 +1588,7 @@ fn patch_edges<'de, D: Deserializer<'de>>(d: D) -> Result<Option<FacePoints>, D:
 
 fn patch_edges_schema(generator: &mut SchemaGenerator) -> Schema {
     json_schema!({
-        "description": "Points on a closed loop of a body's edges: one face on them, planar when the loop is, else a smooth B-spline surface. Up to 10 000. With `edges`, `sketch`, `profiles` and `profiles_3d` do nothing.",
+        "description": "Points on a closed loop of a body's edges: one face on them, planar when the loop is, else a smooth B-spline surface. Points on several loops apart from each other make a patch, and a body, for each. Up to 10 000. With `edges`, `sketch`, `profiles` and `profiles_3d` do nothing.",
         "anyOf": [
             {"type": "array", "items": point_schema(generator), "maxItems": MAX_PICKS},
             {"type": "null"}

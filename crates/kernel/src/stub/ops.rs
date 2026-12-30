@@ -2793,6 +2793,18 @@ pub fn patch_edges_across(
     refused("patch edges across")
 }
 
+/// A patch on each closed loop of the edges at `at`, as `spec` asks, with what each fill achieved.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn patch_loops_across(
+    _bodies: &[&Body],
+    _at: &[Vec3],
+    _spec: &solidcraft_kernel_api::op_values::PatchSpec,
+) -> Result<Vec<(Body, solidcraft_kernel_api::op_values::PatchReport)>> {
+    refused("patch loops across")
+}
+
 /// A patch on the loop of edges at `at` as `spec` asks, with what the general fill achieved.
 ///
 /// # Errors
