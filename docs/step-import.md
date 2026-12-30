@@ -141,6 +141,37 @@ colours remain the fallback under explicit design appearances and materials; fac
 colours follow persistent face names. A removed face has no colour assignment to
 display on the resulting body.
 
+## Inspect work instructions
+
+When SolidCraft reads an AP242 Edition 4 text file with task records, `doc.open` and
+`file.insert_step` return a `step_tasks` list. Each record has its STEP number (`id`),
+entity type (`kind`), literal attributes (`text`), named links (`references`) and any
+`issues`. Links contain one number or the members of a set in number order. The numbers
+belong to the source file, including when you split an assembly into separate designs.
+
+For a STEP XML assembly, each selected STEP text file contributes its records once,
+even when several parts use it. Each record includes `source_file`, the path relative to
+the assembly. Look up a reference by that same path and the referenced number. For example,
+record 42 in `left/part.stp` is separate from record 42 in `right/part.stp`. A standalone
+STEP file omits `source_file`.
+
+Follow `relating_method` and `related_method` to see which steps a relationship joins.
+A condition names the relationships it applies to. For example, two checks can share
+a predecessor and a successor. Listing check A first adds no dependency on A to check B.
+The record type distinguishes concurrent and simultaneous groups. Task assignments can
+lead through a property to a particular hole occurrence, even if another hole looks identical.
+
+On a link in a cycle, `cycle` is `loop_return` when the link leads from an explicit
+loop element back into the cycle. A cycle that remains without loop elements is
+`unmarked` and carries a warning. Check the issues on individual records for missing
+targets and unreadable conditions. The reader keeps condition text as supplied, never
+runs instructions and makes no decision about whether a plan is safe to use.
+
+The report is for inspection during import. It does not create editable design history
+or write instructions on export. Other editions, ambiguous task record numbers and reports
+over the limits (4,096 candidate records or reported records, 16,384 links or 1 MiB of
+text) give a warning and omit the report. The geometry is still read.
+
 ## STEP XML
 
 An AP242 Domain Model XML file (`.stpx`, ISO/TS 10303-4442) holds an assembly without its shapes: the parts, their placements, and the names of the files the geometry is in. The file's extension comes first: `doc.open` and `file.insert_step` take the extensions of the solid formats (`.stpx`, `.step`, `.stp` and the others on this page), so an `.xml` file does not get here. Of a file they take, the bytes say whether it is STEP XML, whichever of those extensions it has. It is read with `crates/io/src/step_xml.rs`, written from the MBx-IF recommended practices "AP242 Domain Model XML Product & Assembly Structure" 4.0 (and 3.1, for Edition 3). That module turns the XML into plain values and opens no file; `crates/engine/src/cmd/file_step_xml.rs` finds the part files, reads each once with the STEP import, and makes the components.
