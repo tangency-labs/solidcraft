@@ -10122,6 +10122,21 @@ impl Session {
     /// the steps before it, the timings of those and of the failing one, and the failure. Only a
     /// script that is not a list of steps is an error.
     pub fn run_script_kept(&mut self, script: &Value, profile: Option<bool>, each: &mut dyn FnMut(usize, &Value)) -> Result<ScriptRun> {
+        self.run_script_checked(script, profile, &mut |_, i, r| {
+            each(i, r);
+            Ok(())
+        })
+    }
+
+    /// [`Session::run_script_kept`], where `each` also gets the session and can refuse a step that
+    /// worked: its error is the step's failure, which ends the run as a failing command does. The
+    /// command line stops on a warning of a file a script imports with it (#45012).
+    pub fn run_script_checked(
+        &mut self,
+        script: &Value,
+        profile: Option<bool>,
+        each: &mut dyn FnMut(&mut Session, usize, &Value) -> Result<()>,
+    ) -> Result<ScriptRun> {
         let list = script_steps(script)?;
         let mut results = Vec::new();
         let mut steps = Vec::new();
@@ -10141,11 +10156,8 @@ impl Session {
                 }
                 None => run(),
             };
-            match r {
-                Ok(r) => {
-                    each(i, &r);
-                    results.push(r);
-                }
+            match r.and_then(|r| each(self, i, &r).map(|()| r)) {
+                Ok(r) => results.push(r),
                 Err(error) => {
                     failure = Some(StepFailure { index: i, command: Some(id.to_string()), error });
                     break;
