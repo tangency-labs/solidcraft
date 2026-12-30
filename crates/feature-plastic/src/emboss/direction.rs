@@ -140,13 +140,11 @@ pub fn deboss_goes_through(body: &Body, made: &Body, faces: &[(usize, Vec3)], de
             let kind = kind_of(&old, *face)?;
             picked.push((*face, kind));
             // Profiles that run off a plane are carried on round the outside wall tangent to it.
-            if let FaceKind::Plane { normal, offset } = kind {
+            if matches!(kind, FaceKind::Plane { .. }) {
                 let edges = face_edges(&old, *face);
                 for f in (0..old.faces.len()).filter(|f| f != face && face_edges(&old, *f).iter().any(|e| edges.contains(e))) {
                     let beside = kind_of(&old, f)?;
-                    if matches!(beside, FaceKind::Cylinder { origin, axis, radius, convex: true }
-                        if normal.dot(axis).abs() < 1e-9 && (normal.dot(origin) + radius - offset).abs() < tol)
-                    {
+                    if ops::rolls_onto(&kind, &beside, tol) {
                         picked.push((f, beside));
                     }
                 }
@@ -155,29 +153,16 @@ pub fn deboss_goes_through(body: &Body, made: &Body, faces: &[(usize, Vec3)], de
         for f in 0..new.faces.len() {
             let kind = kind_of(&new, f)?;
             for (face, from) in &picked {
-                let below = match (from, &kind) {
-                    (FaceKind::Plane { normal, offset }, FaceKind::Plane { normal: n, offset: d }) => {
-                        normal.dot(*n) > 1.0 - 1e-9 && (offset - depth - d).abs() < tol
-                    }
-                    (FaceKind::Cylinder { origin, axis, radius, convex }, FaceKind::Cylinder { origin: o, axis: a, radius: r, convex: c }) => {
-                        let sunk = if *convex { radius - depth } else { radius + depth };
-                        let apart = *o - *origin;
-                        convex == c && axis.dot(*a).abs() > 1.0 - 1e-9 && (sunk - r).abs() < tol && (apart - *axis * apart.dot(*axis)).length() < tol
-                    }
-                    (FaceKind::Sphere { centre, radius, convex }, FaceKind::Sphere { centre: at, radius: r, convex: c }) => {
-                        let sunk = if *convex { radius - depth } else { radius + depth };
-                        convex == c && (sunk - r).abs() < tol && (*at - *centre).length() < tol
-                    }
-                    // Any other face: the line up from a point of the floor meets it at the depth,
-                    // squarely. Its offset is a fit, so neither is held to the body's tolerance. Of the
-                    // line's meetings the one nearest that depth counts, not the face's far side.
-                    (FaceKind::Other, _) => {
-                        let p = made.point_inside_face(f)?;
-                        let Some(n) = made.face_normal_at(f, p)? else { continue };
-                        let Some(hit) = body.face_line_hit(*face, p + n * depth, n)? else { continue };
-                        ((hit - p).dot(n) - depth).abs() < depth * 0.01 && body.face_normal_at(*face, hit)?.is_some_and(|up| up.dot(n) > 0.999)
-                    }
-                    _ => false,
+                let below = if *from == FaceKind::Other {
+                    // The line up from a point of the floor meets the picked face at the depth,
+                    // squarely. Of its meetings the one nearest that depth counts, not the face's
+                    // far side.
+                    let p = made.point_inside_face(f)?;
+                    let Some(n) = made.face_normal_at(f, p)? else { continue };
+                    let Some(hit) = body.face_line_hit(*face, ops::raised(p, n, depth), n)? else { continue };
+                    body.face_normal_at(*face, hit)?.is_some_and(|up| ops::stands_under((p, n), (hit, up), depth))
+                } else {
+                    ops::sunk_from(from, &kind, depth, tol)
                 };
                 if below && body.classify_point(made.point_inside_face(f)?)? != PointClass::Outside {
                     return Ok(false);

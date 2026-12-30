@@ -15703,12 +15703,12 @@ fn a_deboss_with_a_direction_or_a_stop_says_so_when_it_goes_through() {
     let mut wrong = Vec::new();
     for (part, depths) in [
         ("tube", &[1.9, 2.0, 3.0][..]),
-        ("plate", &[1.9, 2.0]),
-        ("steps", &[1.0, 3.0]),
-        ("ball", &[3.0]),
-        ("cone", &[3.0]),
-        ("hollow ball", &[1.0, 3.0]),
-        ("hollow cone", &[1.0, 3.0]),
+        ("plate", &[1.9, 2.0][..]),
+        ("steps", &[1.0, 3.0][..]),
+        ("ball", &[3.0][..]),
+        ("cone", &[3.0][..]),
+        ("hollow ball", &[1.0, 3.0][..]),
+        ("hollow cone", &[1.0, 3.0][..]),
     ] {
         for (direction, stop) in ways {
             for &depth in depths {

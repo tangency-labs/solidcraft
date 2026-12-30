@@ -12,8 +12,10 @@ use cad_geom::emboss_direction as k;
 use cad_values::{Plane, Region2, Vec2, Vec3};
 
 use cad_geom::lay_frame::{
-    LaySurface, central_reach, central_shrink, crossing_side, lay_frame, lay_frame_at, line_step, projected_stretch, roll_frame, toward,
+    LaySurface, central_reach, central_shrink, crossing_side, lay_frame, lay_frame_at, line_step, projected_stretch, roll_frame, same_cylinder,
+    toward,
 };
+use cad_geom::vector::{directions_aligned, distance_along, dot};
 
 pub use cad_geom::emboss_direction::SIZE_TOLERANCE;
 pub use solidcraft_kernel::api::EmbossRefusal;
@@ -304,6 +306,52 @@ pub fn curved_sides(anchor: Vec3, normal: Vec3, regions: &[Region2], mid: Vec2, 
 #[must_use]
 pub fn slab_reach(depth: f64, exact: bool) -> (f64, f64) {
     k::slab_reach(depth, exact)
+}
+
+/// Whether `floor` is the face `from` sunk by `depth` into the material, facing as it does, within
+/// `tol`. Never for a face of another kind ([`FaceKind::Other`]), whose offset is a fit
+/// ([`stands_under`]).
+#[must_use]
+pub fn sunk_from(from: &FaceKind, floor: &FaceKind, depth: f64, tol: f64) -> bool {
+    let sunk = |radius: f64, convex: bool| k::offset_radii(radius, (-depth, -depth), convex).0;
+    match (*from, *floor) {
+        (FaceKind::Plane { normal, offset }, FaceKind::Plane { normal: n, offset: d }) => {
+            directions_aligned(arr(normal), arr(n), 1.0 - 1e-9, false) && (offset - depth - d).abs() < tol
+        }
+        (FaceKind::Cylinder { origin, axis, radius, convex }, FaceKind::Cylinder { origin: o, axis: a, radius: r, convex: c }) => {
+            same_cylinder((arr(origin), arr(axis), sunk(radius, convex), convex), (arr(o), arr(a), r, c), tol)
+        }
+        (FaceKind::Sphere { centre, radius, convex }, FaceKind::Sphere { centre: o, radius: r, convex: c }) => {
+            convex == c && (sunk(radius, convex) - r).abs() < tol && distance(centre, o) < tol
+        }
+        _ => false,
+    }
+}
+
+/// Whether the plane face `plane` touches the outside wall `beside`, within `tol`, so that a
+/// profile running off it is carried on round the wall.
+#[must_use]
+pub fn rolls_onto(plane: &FaceKind, beside: &FaceKind, tol: f64) -> bool {
+    match (*plane, *beside) {
+        (FaceKind::Plane { normal, offset }, FaceKind::Cylinder { origin, axis, radius, convex: true }) => {
+            dot(arr(normal), arr(axis)).abs() < 1e-9 && (dot(arr(normal), arr(origin)) + radius - offset).abs() < tol
+        }
+        _ => false,
+    }
+}
+
+/// The point `depth` from `p` along the unit direction `n`.
+#[must_use]
+pub fn raised(p: Vec3, n: Vec3, depth: f64) -> Vec3 {
+    vec(k::along(arr(p), arr(n), depth))
+}
+
+/// Whether the point `p` of a face with normal `n` lies `depth` under the point `hit` of a face
+/// with normal `up`, squarely. A freeform face's offset is a fit, so the depth is held to a
+/// hundredth and the normals to some 2.5 degrees.
+#[must_use]
+pub fn stands_under((p, n): (Vec3, Vec3), (hit, up): (Vec3, Vec3), depth: f64) -> bool {
+    (distance_along(arr(hit), arr(p), arr(n)) - depth).abs() < depth * 0.01 && directions_aligned(arr(up), arr(n), 0.999, false)
 }
 
 /// How thick a slab reaching `reach` below and above a face is.
