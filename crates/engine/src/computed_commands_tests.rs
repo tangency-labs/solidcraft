@@ -387,6 +387,39 @@ fn extrusion_editor() -> (Session, Session, Session, Vec<(String, serde_json::Va
     (session, source, original, commands)
 }
 
+/// A joined Pattern the editor's rollback takes past the marker records its pieces (#40123),
+/// which is no change to the design: OK on the Pattern, or on a feature before it, is applied.
+#[test]
+fn editor_ok_applies_when_the_rollback_passes_a_joined_pattern() {
+    for (kind, params) in [
+        ("solid.pattern.rectangular", json!({"bodies":["Body1"],"dir1":[1,0,0],"count1":2,"spacing1":10,"join":true})),
+        ("solid.pattern.circular", json!({"bodies":["Body1"],"axis":"Z","count":2,"join":true})),
+    ] {
+        for edited in ["the box", "the pattern"] {
+            let mut session = Session::default();
+            let block = session.execute("solid.box", &json!({"corner":[0,0,0],"length":10,"width":4,"height":2})).unwrap()["feature"].clone();
+            let pattern = session.execute(kind, &params).unwrap()["feature"].clone();
+            let original = session.scratch();
+            let undo = std::mem::take(&mut session.undo);
+            session.execute("timeline.roll_to", &json!({"position": if edited == "the box" { 0 } else { 1 }})).unwrap();
+            session.undo = undo;
+            let source = session.scratch();
+            let command = if edited == "the box" {
+                let params = json!({"corner":[0,0,0],"length":10,"width":4,"height":4});
+                json!({"feature":block,"command":"solid.box","params":params})
+            } else {
+                let mut params = params.clone();
+                params["join"] = json!(true);
+                json!({"feature":pattern,"command":kind,"params":params})
+            };
+            let prepared = session.scratch().compute_editor_commands(&[("timeline.redefine".into(), command)], &source, original);
+            session.accept_commands(prepared.unwrap_or_else(|e| panic!("{kind}, {edited}: {e}"))).unwrap();
+            // Two 10 x 4 x 2 boxes joined; twice as tall once the box is.
+            assert_editor_volume(&mut session, if edited == "the box" { 320.0 } else { 160.0 });
+        }
+    }
+}
+
 fn assert_editor_volume(session: &mut Session, volume: f64) {
     assert_eq!(session.doc.marker, None, "visibility history must not restore the editor's temporary rollback");
     let actual = session.execute("inspect.measure", &json!({})).unwrap()["total"]["volume_mm3"].as_f64().unwrap();

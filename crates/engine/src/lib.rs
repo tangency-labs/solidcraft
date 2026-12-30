@@ -8902,6 +8902,16 @@ impl Session {
                 }
             }
         }
+        // ...and notes the pieces of a joined Pattern it takes past the marker (#40123).
+        if expected.features.len() == source.doc.features.len() {
+            for (i, s) in source.doc.features.iter().enumerate() {
+                if expected.features.get(i).is_some_and(|e| e.id == s.id && e.inactive_pattern_pieces != s.inactive_pattern_pieces)
+                    && let Some(e) = expected.features.get_mut(i)
+                {
+                    e.inactive_pattern_pieces.clone_from(&s.inactive_pattern_pieces);
+                }
+            }
+        }
         if expected != *source.doc {
             return Err(EngineError::Other("the original editor model does not match its source design".into()));
         }
