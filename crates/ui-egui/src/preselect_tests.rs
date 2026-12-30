@@ -9177,7 +9177,7 @@ fn cut_mesh_says_which_contours_it_cannot_fill() {
     if let solidcraft_engine::doc::FeatureKind::MeshImport { meshes, .. } = &mut h.app.session.doc_mut().features[0].kind {
         let mesh = &mut meshes[0];
         let open = |t: &[u32]| t.iter().all(|i| mesh.positions[3 * *i as usize] == 10.0);
-        let kept: Vec<u32> = mesh.triangles.chunks_exact(3).filter(|t| !open(t)).flatten().copied().collect();
+        let kept: Vec<u32> = mesh.triangles.as_chunks::<3>().0.iter().filter(|t| !open(t.as_slice())).flatten().copied().collect();
         mesh.triangles = kept.into();
     }
     h.app.session.refresh();

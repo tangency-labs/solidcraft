@@ -182,3 +182,30 @@ impl From<MeshCutKeep> for kernel::MeshCutKeep {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The arrow of the plate's cut stands in the middle of its outline of 4 points, not in the
+    /// bore, whose circle has 64.
+    #[test]
+    fn a_cuts_direction_is_shown_in_the_middle_of_its_outline_not_of_a_bore() {
+        let rim = |points: Vec<Vec3>| MeshCutRim { points, closed: true, open: None };
+        let outline = [[0.0, 0.0], [40.0, 0.0], [40.0, 24.0], [0.0, 24.0]].map(|[x, y]| Vec3::new(x, y, 5.0));
+        let bore = (0..64).map(|i| {
+            let (sin, cos) = cad_geom::det::sin_cos(f64::from(i) * std::f64::consts::TAU / 64.0);
+            Vec3::new(12.0 + 3.0 * cos, 12.0 + 3.0 * sin, 5.0)
+        });
+        let report = MeshCutReport {
+            source: "Plate".into(),
+            source_triangles: 0,
+            positive: None,
+            negative: None,
+            normal: Vec3::new(0.0, 0.0, 1.0),
+            rims: vec![rim(outline.to_vec()), rim(bore.collect())],
+            caps: Vec::new(),
+        };
+        assert_eq!(report.middle(), Some(Vec3::new(20.0, 12.0, 5.0)));
+    }
+}
