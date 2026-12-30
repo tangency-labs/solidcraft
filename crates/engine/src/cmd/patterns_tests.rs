@@ -18795,6 +18795,12 @@ fn screws_follow_the_pattern_of_their_holes() {
     assert_eq!(copies.len(), 3, "{made}");
     assert_eq!(stands_at(&s, screw), [10.0, 40.0, 70.0, 100.0]);
     assert_eq!(screws_in_bom(&mut s), 4);
+    // Its count and spacing are the holes' pattern's: no value of its own to pull in the model (#41262).
+    let Some(solidcraft_doc::FeatureKind::Pattern { pattern, features, bodies, placements, .. }) = s.doc.features.last().map(|f| &f.kind) else {
+        panic!("a pattern: {made}")
+    };
+    let guide = solidcraft_doc::pattern_guide_within(&s.doc, &s.model.state(), 0, pattern, features, bodies, placements, None).unwrap();
+    assert_eq!(guide, None);
     assert_fits(&mut s, "four holes");
 
     let undo = s.undo.len();
