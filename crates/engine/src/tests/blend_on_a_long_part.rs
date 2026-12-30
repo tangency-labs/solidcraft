@@ -156,6 +156,110 @@ fn a_chamfer_beside_a_low_boss_with_a_leaning_bore_on_a_long_part_is_right_or_re
     }
 }
 
+/// #41439, beside a slot with flat walls that leans and breaks through the floor's end: its walls
+/// stand on the floor's outer loop, and what the chamfer adds may not be kept straight over the
+/// floor's outline there, since the slot is open along its own walls. Such a chamfer was refused,
+/// but only because the floor's sheet could not be thickened; with that sheet thickened it came
+/// out too heavy, by up to 30 mm³ on the first part here. It stays refused.
+///
+/// The part with the chamfer made before the slot holds what is right.
+#[test]
+fn a_chamfer_beside_a_leaning_slot_through_the_end_of_a_long_part_is_right_or_refused() {
+    let third = 33.3333_f64;
+    let (hx, hy) = (31.8210 / 2.0, 3.3860 / 2.0);
+    for (length, lean) in [(1200.0_f64, 4.0_f64), (1200.0, 1.5), (800.0, 4.0), (2000.0, 0.5)] {
+        let (sin, cos) = lean.to_radians().det_sin_cos();
+        let chamfer = ("solid.chamfer", json!({"edges": [[length / 2.0, -third, third]], "distance": 13.9212}));
+        // half of the slot lies outside the part's end at x = 0
+        let slot = [
+            ("sketch.create", json!({"plane": {"origin": [0.0, -40.3188, 25.6237], "x_dir": [1, 0, 0], "y_dir": [0, cos, -sin]}, "name": "H"})),
+            ("sketch.line", json!({"points": [[-hx, -hy], [hx, -hy], [hx, hy], [-hx, hy]], "closed": true})),
+            ("sketch.finish", json!({})),
+            ("solid.extrude", json!({"sketch": "H", "distance": 60, "operation": "cut", "targets": ["S"]})),
+        ];
+        let part = |steps: &[(&str, serde_json::Value)]| {
+            let mut s = Session::default();
+            run(
+                &mut s,
+                "solid.box",
+                json!({"corner": [0, -100, 0], "length": length, "width": 100, "height": third, "operation": "new", "body_name": "S"}),
+            );
+            run(&mut s, "solid.box", json!({"corner": [0, -third, third], "length": length, "width": third, "height": 40, "operation": "join"}));
+            for (id, params) in steps {
+                if let Err(e) = s.execute(id, params) {
+                    assert_eq!(*id, chamfer.0, "{length} long, {lean} degrees: {e}");
+                    return None;
+                }
+            }
+            Some(volume(&mut s))
+        };
+        let mut first = vec![chamfer.clone()];
+        first.extend(slot.clone());
+        let want = part(&first).expect("the chamfer alone builds");
+        // (the slot takes some of what the chamfer adds, and of the floor)
+        let whole = length * (100.0 * third + third * 40.0 + 13.9212 * 13.9212 / 2.0);
+        assert!(want < whole - 100.0 && want > whole - 2000.0, "chamfer first, {length} long, {lean} degrees: {want} against {whole}");
+        let mut last = slot.to_vec();
+        last.push(chamfer.clone());
+        if let Some(got) = part(&last) {
+            assert!(rel(got, want) < 1e-8, "{length} long, {lean} degrees: {got} against {want}");
+        }
+    }
+}
+
+/// #41439, round the whole foot of a rib with a pocket that leans in the floor beside it: the round is
+/// wider than the floor behind the rib, so it is made with the floor carried on and kept over the
+/// floor's faces, where the pocket is open along its own walls and not straight up. Such a round was
+/// refused, but only because the faces' sheet could not be thickened; with that sheet thickened it
+/// came out too heavy, by 0.0244 mm³ on the first part here. It stays refused. Beside a pocket that
+/// runs straight up it builds.
+///
+/// The part with the round made before the pocket holds what is right.
+#[test]
+fn a_round_of_a_rib_s_foot_beside_a_leaning_pocket_on_a_long_part_is_right_or_refused() {
+    let (hx, hy, deep) = (1.4796, 1.000_45, 2.4442);
+    for (length, lean) in [(600.0_f64, 3.0_f64), (600.0, 1.0), (1000.0, 3.0), (600.0, 0.0)] {
+        let (sin, cos) = lean.to_radians().det_sin_cos();
+        let origin = [30.6449 + hx, -10.0 - 1.9733 - hy - deep * sin, 10.0 - deep * cos];
+        let round = ("solid.fillet", json!({"edges": [[length / 2.0, -10, 10], [length / 2.0, 0, 10], [0, -5, 10], [length, -5, 10]], "radius": 4}));
+        let pocket = [
+            ("sketch.create", json!({"plane": {"origin": origin, "x_dir": [1, 0, 0], "y_dir": [0, cos, -sin]}, "name": "H"})),
+            ("sketch.line", json!({"points": [[-hx, -hy], [hx, -hy], [hx, hy], [-hx, hy]], "closed": true})),
+            ("sketch.finish", json!({})),
+            ("solid.extrude", json!({"sketch": "H", "distance": 10, "operation": "cut", "targets": ["S"]})),
+        ];
+        let part = |steps: &[(&str, serde_json::Value)]| {
+            let mut s = Session::default();
+            run(
+                &mut s,
+                "solid.box",
+                json!({"corner": [-10, -30, 0], "length": length + 20.0, "width": 31.5, "height": 10, "operation": "new", "body_name": "S"}),
+            );
+            run(&mut s, "solid.box", json!({"corner": [0, -10, 10], "length": length, "width": 10, "height": 12, "operation": "join"}));
+            for (id, params) in steps {
+                if let Err(e) = s.execute(id, params) {
+                    assert_eq!(*id, round.0, "{length} long, {lean} degrees: {e}");
+                    return None;
+                }
+            }
+            Some(volume(&mut s))
+        };
+        let mut first = vec![round.clone()];
+        first.extend(pocket.clone());
+        let want = part(&first).expect("the round alone builds");
+        // (the round adds to the boxes, and the pocket takes less than its own box away)
+        let boxes = (length + 20.0) * 31.5 * 10.0 + length * 10.0 * 12.0;
+        assert!(want > boxes && want < boxes + 16.0 * (2.0 * length + 20.0), "round first, {length} long, {lean} degrees: {want} against {boxes}");
+        let mut last = pocket.to_vec();
+        last.push(round.clone());
+        let got = part(&last);
+        assert!(got.is_some() || lean > 0.0, "{length} long: refused beside a pocket that runs straight up");
+        if let Some(got) = got {
+            assert!((got - want).abs() < 1e-3, "{length} long, {lean} degrees: {got} against {want}");
+        }
+    }
+}
+
 /// The same fault in Thicken itself: a small patch made into a long bar, and a plate with a narrow slit in
 /// it thickened by 2 mm, were refused as not a closed solid (#41439).
 #[test]
