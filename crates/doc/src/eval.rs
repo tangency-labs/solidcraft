@@ -41464,27 +41464,29 @@ pub(crate) fn tangent_faces(b: &ModelBody, picked: &[usize]) -> Result<Vec<usize
 }
 
 /// An exact point of face `f` of `b`, of the tangent chain `chain`, that names it: one inside it,
-/// or, where another face lies as near (the inside point of a small corner patch can lie at its
-/// edge), one as clear of its edges as a face found again by its name is picked
-/// (`FaceHit::pick_point`). Where neither names it, the inside one, if the face it names is of the
-/// chain too.
+/// or, where another face lies there too (a small corner patch can lie on the round beside it), the
+/// first of the kernel's points over it that does ([`kernel::Body::area_samples`]). Where none does,
+/// the one inside, if the face it names is of the chain as well.
 ///
 /// # Errors
 /// The kernel's, for a face it can place no point in; a point that names a face off the chain.
 fn point_naming(b: &ModelBody, f: usize, chain: &[usize]) -> kernel::Result<Vec3> {
+    /// The points over the body for each side of its box, and the most of them.
+    const ACROSS: f64 = 64.0;
+    const MOST: usize = 4096;
     // (the kernel takes the nearest exact face, the document's lookup a display triangle's first)
     let named = |p: Vec3| [b.body.nearest_face(p).map(|(_, g)| g), crate::appearance::face_index_at(b, p)];
-    let p = b.body.point_inside_face(f)?;
-    let beside = named(p);
+    let inside = b.body.point_inside_face(f)?;
+    let beside = named(inside);
     if beside == [Some(f); 2] {
-        return Ok(p);
+        return Ok(inside);
     }
-    let clear = b.body.face_point_clear_of_edges(f, p, 4.0 * (b.body.size() * 1e-3).max(1e-3))?;
-    match clear.filter(|p| named(*p) == [Some(f); 2]) {
-        Some(clear) => Ok(clear),
-        None if beside.iter().all(|g| g.is_some_and(|g| chain.contains(&g))) => Ok(p),
+    let over = b.body.area_samples(b.body.size() / ACROSS, MOST, kernel::api::AreaPart::ALL)?;
+    match over.points.iter().filter(|p| p.face == f).map(|p| Vec3::from(p.point)).find(|p| named(*p) == [Some(f); 2]) {
+        Some(p) => Ok(p),
+        None if beside.iter().all(|g| g.is_some_and(|g| chain.contains(&g))) => Ok(inside),
         None => Err(kernel::KernelError::Invalid(format!(
-            "Tangent Chain reaches a face at {p} that a point can't tell from the face beside it; turn it off and pick the faces to take"
+            "Tangent Chain reaches a face at {inside} that a point can't tell from the face beside it; turn it off and pick the faces to take"
         ))),
     }
 }

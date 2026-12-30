@@ -15931,9 +15931,10 @@ fn tangent_chain_stops_at_the_mitre_of_a_bent_bar() {
 }
 
 /// The rounds along a bar's top edge and round the boss it runs into meet in a corner patch of 7 mm2
-/// that lies on the boss's round, so an exact point on it names that round (the kernel case
+/// that lies on the boss's round in part, where a point names that round (the kernel case
 /// `1207-fillet-bar-top-edge-and-boss-arc-together`). Both are of the tangent chain from the bar's
-/// top, and a Shell with it builds: of the boss (radius 20) its flat top is left, 0.5 mm thick.
+/// top, and a Shell opens the patch too: left closed, its wall would fold. Of the boss (radius 20)
+/// the flat top is left, 0.5 mm thick.
 #[test]
 fn tangent_chain_takes_a_corner_patch_that_lies_on_the_round_beside_it() {
     let mut s = Session::default();

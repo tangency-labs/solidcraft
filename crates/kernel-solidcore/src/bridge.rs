@@ -212,7 +212,7 @@ pub fn tangent_face_chain_of_faces(body: &Body, faces: &[usize], angle: f64) -> 
 /// face joined to one of them across an edge smooth all along it ([`smooth_all_along`]), and so on.
 /// [`tangent_face_chain_of_faces`] takes only edges proved smooth, so it stops at a round whose ball
 /// rolls on a curved face, after tens of seconds spent on its edges: here a pipe, the round at its
-/// foot and the pipe below it are one chain.
+/// foot and the pipe below it are one chain, at once.
 pub fn smooth_face_chain_of_faces(body: &Body, faces: &[usize], angle: f64) -> Result<Vec<usize>> {
     body.require_brep("a face chain")?;
     if faces.is_empty() || faces.len() > 10_000 || faces.iter().any(|&f| f >= body.face_count()) {
@@ -253,26 +253,54 @@ pub fn smooth_face_chain_of_faces(body: &Body, faces: &[usize], angle: f64) -> R
     Ok(chain)
 }
 
-/// Which of `edges` have their two faces meeting smoothly all along them. At a round with its
-/// definition kept, the blend's own test decides ([`crate::blend::found_smooth`]): it knows the edge
-/// where the ball touches, and the proof would spend its whole budget there, tens of seconds, and
-/// often leave the edge undecided. Any other edge is smooth where its faces are proved to meet within
-/// `angle` radians ([`crate::blend::edges_within`]); one left undecided goes by the blend's test too,
-/// as [`crate::smooth_picks`] reads it.
+/// Which of `edges` have their two faces meeting within `angle` radians all along them. Between planes,
+/// cylinders, cones, spheres and tori that is proved ([`crate::blend::edges_within`]). At a round that
+/// keeps its definition or a spline face the proof can spend its whole budget, up to minutes an edge,
+/// and then leave it undecided: there the faces' exact normals are compared at [`PLACES`] places along
+/// the edge. An edge neither decides goes by the blend's own test, as [`crate::smooth_picks`] reads it.
 fn smooth_all_along(body: &Body, edges: &[usize], angle: f64) -> Result<std::collections::BTreeSet<usize>> {
+    use solidcore_record::brep::Surface as S;
+    /// Evenly spread, the first and the last near the edge's ends, where faces tend to part.
+    const PLACES: usize = 24;
     let (topology, faces) = (body.topology(), &body.record().faces);
-    let round = |f: &usize| faces.get(*f).is_some_and(|f| matches!(f.surface, solidcore_record::brep::Surface::Blend { .. }));
-    let (mut tested, others): (Vec<usize>, Vec<usize>) = edges.iter().copied().partition(|&e| topology.edge_faces(e).iter().any(round));
-    let mut smooth = std::collections::BTreeSet::new();
-    for (&e, proved) in others.iter().zip(crate::blend::edges_within(body, &others, angle)?) {
-        match proved {
-            Some(true) => smooth.extend([e]),
-            Some(false) => {}
-            None => tested.push(e),
+    let simple = |f: &usize| {
+        let of = faces.get(*f).map(|f| &f.surface);
+        matches!(
+            of,
+            Some(
+                S::Plane { .. }
+                    | S::PlaneThrough { .. }
+                    | S::Cylinder { .. }
+                    | S::Cone { .. }
+                    | S::Sphere { .. }
+                    | S::Torus { .. }
+                    | S::BallPatch { .. }
+            )
+        )
+    };
+    let (mut prove, others): (Vec<usize>, Vec<usize>) = edges.iter().copied().partition(|&e| topology.edge_faces(e).iter().all(simple));
+    let mut places = Vec::new();
+    for &e in &others {
+        let (Some(curve), &[f, g]) = (body.edge_curve(e), topology.edge_faces(e).as_slice()) else { continue };
+        let [from, to] = curve.interval();
+        let at = |i: usize| curve.point(from + (to - from) * (i as f64 + 0.5) / PLACES as f64);
+        places.extend((0..PLACES).filter_map(at).flat_map(|p| [(e, (f, p)), (e, (g, p))]));
+    }
+    let normals = body.face_normals_at(&places.iter().map(|&(_, of)| of).collect::<Vec<_>>())?;
+    let mut meet = std::collections::BTreeMap::new();
+    let least = angle.det_cos();
+    for (place, normals) in places.chunks_exact(2).zip(normals.chunks_exact(2)) {
+        if let (Some((e, _)), &[Some(n), Some(m)]) = (place.first(), normals) {
+            *meet.entry(*e).or_insert(true) &= n.dot(m) > least;
         }
     }
-    let found = crate::blend::found_smooth(body, &tested)?;
-    smooth.extend(tested.into_iter().zip(found).filter(|(_, smooth)| *smooth).map(|(e, _)| e));
+    prove.extend(others.iter().filter(|e| !meet.contains_key(e)));
+    let mut smooth: std::collections::BTreeSet<usize> = meet.into_iter().filter(|&(_, meet)| meet).map(|(e, _)| e).collect();
+    let proved = crate::blend::edges_within(body, &prove, angle)?;
+    let open: Vec<usize> = prove.iter().zip(&proved).filter(|(_, p)| p.is_none()).map(|(&e, _)| e).collect();
+    let found = crate::blend::found_smooth(body, &open)?;
+    smooth.extend(prove.into_iter().zip(proved).filter(|(_, p)| *p == Some(true)).map(|(e, _)| e));
+    smooth.extend(open.into_iter().zip(found).filter(|(_, found)| *found).map(|(e, _)| e));
     Ok(smooth)
 }
 
