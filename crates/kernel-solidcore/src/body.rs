@@ -3244,7 +3244,8 @@ impl Body {
     pub(crate) fn spun_profile(&self, origin: Vec3, direction: Vec3, plane: &Plane, intervals: u16) -> Result<Option<Vec<Vec<Vec2>>>> {
         let Some(place) = cad_geom::axis_geom::spun_in_plane(plane, origin, direction) else { return Ok(Some(Vec::new())) };
         if let Some(mesh) = &self.mesh {
-            let points = cad_geom::axis_geom::spun_mesh_samples(&mesh.to_mesh(), origin, direction, intervals);
+            let points = cad_geom::axis_geom::spun_mesh_samples(&mesh.to_mesh(), origin, direction, intervals, crate::watch::stopped)
+                .ok_or_else(|| KernelError::Stopped("Spun Profile: cancelled".into()))?;
             return Ok(Some(vec![points.into_iter().map(place).collect()]));
         }
         let form = self.exact_form("Spun Profile")?;

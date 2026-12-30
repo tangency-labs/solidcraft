@@ -595,10 +595,10 @@ pub(crate) fn spun_outline(body: &crate::ModelBody, origin: Vec3, dir: Vec3, pla
     let Some(runs) = crate::kernel::axes::spun_profile(&body.body, origin, dir, plane, INTERVALS)? else {
         if let Some(place) = spun_in_plane(plane, origin, dir) {
             let mesh = body.mesh();
-            let points: Vec<_> = spun_mesh_samples(&mesh, origin, dir, INTERVALS).into_iter().map(place).collect();
-            if crate::kernel::stop_token().is_some_and(|stop| stop.is_cancelled()) {
-                return Err(crate::kernel::KernelError::Stopped("Spun Profile: cancelled".into()).into());
-            }
+            let stop = crate::kernel::stop_token();
+            let samples = spun_mesh_samples(&mesh, origin, dir, INTERVALS, || stop.as_ref().is_some_and(|token| token.is_cancelled()))
+                .ok_or_else(|| crate::kernel::KernelError::Stopped("Spun Profile: cancelled".into()))?;
+            let points: Vec<_> = samples.into_iter().map(place).collect();
             let tolerance = mesh.bounds().diagonal().max(1e-9) * 2e-3;
             crate::project::fit_chain(&points, Some(tolerance), &mut out);
         }

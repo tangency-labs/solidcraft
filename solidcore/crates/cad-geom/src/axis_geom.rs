@@ -55,20 +55,33 @@ pub fn spun_in_plane(plane: &Plane, origin: Vec3, axis: Vec3) -> Option<impl Fn(
 
 /// Sample the radial envelope of a triangle mesh.
 /// The norm is convex on each triangle's section segment, so an endpoint has the greatest radius.
-pub fn spun_mesh_samples(mesh: &Mesh, origin: Vec3, axis: Vec3, intervals: u16) -> Vec<[f64; 2]> {
+/// Returns `None` if the caller stops the work.
+pub fn spun_mesh_samples(
+    mesh: &Mesh,
+    origin: Vec3,
+    axis: Vec3,
+    intervals: u16,
+    mut stopped: impl FnMut() -> bool,
+) -> Option<Vec<[f64; 2]>> {
+    if stopped() {
+        return None;
+    }
     let Some([lo, hi]) = span_along_axis(&mesh.positions, origin, axis) else {
-        return Vec::new();
+        return Some(Vec::new());
     };
     let Some(axis) = axis.normalized() else {
-        return Vec::new();
+        return Some(Vec::new());
     };
     if intervals == 0 || !lo.is_finite() || hi <= lo {
-        return Vec::new();
+        return Some(Vec::new());
     }
     let height = |p: Vec3| (p - origin).dot(axis);
     let radius = |p: Vec3| (p - origin - axis * height(p)).len();
     let mut samples = Vec::new();
     for i in 0..=intervals {
+        if stopped() {
+            return None;
+        }
         let z = lo + (hi - lo) * f64::from(i) / f64::from(intervals);
         let mut r = f64::NEG_INFINITY;
         for triangle in &mesh.triangles {
@@ -89,7 +102,7 @@ pub fn spun_mesh_samples(mesh: &Mesh, origin: Vec3, axis: Vec3, intervals: u16) 
             samples.push([z, r]);
         }
     }
-    samples
+    (!stopped()).then_some(samples)
 }
 
 /// How far the run of points `points` turns round the axis through `on_axis` along `axis`, in
@@ -176,6 +189,27 @@ mod tests {
     use super::*;
 
     use crate::plane_geom::PlaneGeom;
+
+    #[test]
+    fn spun_mesh_samples_can_stop_between_stations() {
+        let mesh = Mesh {
+            positions: vec![Vec3::X, Vec3::Y, Vec3::new(1.0, 0.0, 1.0)],
+            triangles: vec![[0, 1, 2]],
+            ..Mesh::default()
+        };
+        assert_eq!(
+            spun_mesh_samples(&mesh, Vec3::ZERO, Vec3::Z, 4, || false)
+                .unwrap()
+                .len(),
+            5
+        );
+        let mut polls = 0;
+        let samples = spun_mesh_samples(&mesh, Vec3::ZERO, Vec3::Z, 4, || {
+            polls += 1;
+            polls == 3
+        });
+        assert_eq!(samples, None);
+    }
 
     /// Directions within the slack of square are square; (1, 0, 0) and (1, 1e-6, 0)/|..| are not.
     #[test]
