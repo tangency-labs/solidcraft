@@ -12945,6 +12945,29 @@ fn scale_pick(s: &Session, x: &Sel) -> Option<Value> {
     })
 }
 
+/// The point a saved Scale grows about, as its Base point pick: the corner, face, edge or point it
+/// kept, or the fixed point of an older design. `None` for one about the bodies' centre, and for a
+/// corner or face that is no longer there.
+fn scale_base_sel(s: &Session, f: &solidcraft_engine::doc::Feature) -> Option<Sel> {
+    use solidcraft_engine::doc::construct::GeoRef;
+    let FeatureKind::Scale { about, origin, .. } = &f.kind else { return None };
+    let fixed = |point: Vec3| Sel::Vertex { body: String::new(), point };
+    let mut pick = match about {
+        Some(solidcraft_engine::doc::ScaleAbout::Centre) => return None,
+        Some(solidcraft_engine::doc::ScaleAbout::Pick { at }) => match at {
+            GeoRef::Face { at, .. } => face_sel(s, *at)?,
+            GeoRef::Edge { at, .. } => edge_sel_on(s, None, *at)?,
+            other => point_sel(s, other)?,
+        },
+        None => fixed(origin.0),
+    };
+    // A fixed point is shown where it is in the design; lookups above take stored coordinates.
+    if let Sel::Vertex { point, .. } = &mut pick {
+        *point = solidcraft_engine::doc::apply_point(&feature_frame(s, f.component), *point);
+    }
+    Some(pick)
+}
+
 /// A Pipe's or a Pattern on Path's path into its command's parameters (#16084): a chain of a
 /// body's edges (`path_body`, `path_edges`), or the curves of one sketch (`path_sketch`, `path`).
 fn put_path(app: &SolveApp, picks: &[Sel], p: &mut Value) -> Result<(), String> {
@@ -14222,13 +14245,27 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             // them in place, not away from the origin. A face stands for its centre: a hole's or
             // shaft's round end, a flat face's middle. A pick that gives no point (a sphere's or
             // torus's face) is refused, not swapped for another point the user didn't pick.
+            // The saved point Edit Feature shows: left as it is, its saved reference stands (#44231).
+            let saved = {
+                // Looked up as the field was filled, so a moved component's face is found again.
+                let _refill = Refill::start();
+                d.editing.and_then(|(id, _)| s.doc.feature(id)).and_then(|f| scale_base_sel(s, f))
+            };
             match sels(d, 1).first() {
+                Some(x) if saved.as_ref() == Some(x) => {}
                 Some(x) => {
                     if matches!(x, Sel::Face { .. }) && crate::dialogs_assembly::snap_of(s, x).is_none() {
                         return Err("This face has no centre to scale about: pick a flat or round face, a vertex or a point".into());
                     }
                     p["about"] = scale_pick(s, x).ok_or("Pick a vertex, a face or a point to scale about")?;
                     // An edited Scale from before kept a fixed point: the pick replaces it.
+                    if d.extra.contains_key("origin") {
+                        p["origin"] = Value::Null;
+                    }
+                }
+                // The saved point taken away with the field's cross: about the bodies' centre.
+                None if saved.is_some() => {
+                    p["about"] = json!("centre");
                     if d.extra.contains_key("origin") {
                         p["origin"] = Value::Null;
                     }
@@ -18805,6 +18842,9 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             d.kind = Kind::simple_restore(&f.kind)?;
             if let Some(inp) = d.inputs.first_mut() {
                 inp.items = body_and_feature_sels(bodies, body_features);
+            }
+            if let Some(inp) = d.inputs.get_mut(1) {
+                inp.items = scale_base_sel(s, &f).into_iter().collect();
             }
             // It keeps what it scales about: the bodies' centre, its reference, or a fixed point.
             match about {
