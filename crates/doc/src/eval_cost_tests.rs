@@ -4184,6 +4184,7 @@ fn an_extension_finds_the_sheets_beside_it_without_searching_the_timeline() {
             stays_surface: true,
             extend_target: false,
             picks_on_bodies: true,
+            numbered_edges: false,
         };
         let id = doc.add_feature(kind, None).unwrap();
         let digest = |doc: &Document| placement_digest(doc, doc.feature(id).unwrap(), Some(&st), &super::FeatureComponents::new(doc));
@@ -15559,6 +15560,33 @@ fn an_edge_flange_on_a_sheet_with_a_cut_across_a_bend_is_salted_and_one_before_t
     assert!(Model::adopt(&doc, &saved).is_err(), "an edge flange saved under the old fingerprint is evaluated again");
 }
 
+/// A Mirror of an edge flange is salted, and the flange itself is not. A design saved by a build of
+/// the same kernel result numbers, whose Mirror kept set-backs and segments at their own length on an
+/// edge that leans, has the old fingerprint: its Mirror is evaluated again.
+#[test]
+fn a_saved_mirror_of_an_edge_flange_rebuilds_once_and_the_flange_keeps_its_result() {
+    let mut doc = Document::new("mirrored flange");
+    flat_sheet(&mut doc, Vec2::new(-50.0, -30.0), 100.0, 60.0);
+    let flange = doc.add_feature(edge_flange(Vec3::new(50.0, 0.0, 2.5), "20 mm"), None).unwrap();
+    let mirror = FeatureKind::Mirror {
+        features: vec![crate::FeatureId(flange)],
+        plane: PlaneRef::Origin { name: "YZ".into() },
+        bodies: Vec::new(),
+        combine: false,
+        placements: Vec::new(),
+    };
+    let copy = doc.add_feature(mirror, None).unwrap();
+    let model = built(&doc);
+    assert_eq!(model.result(flange).unwrap().fingerprint, fingerprint_before_salts(&doc, flange, &model), "the flange keeps its key");
+    let old = fingerprint_before_salts(&doc, copy, &model);
+
+    let mut saved = model.saved(&doc).unwrap();
+    assert!(Model::adopt(&doc, &saved).is_ok(), "a copy saved with the salt is kept");
+    saved.records["features"].as_array_mut().unwrap().last_mut().unwrap()["fingerprint"] = serde_json::json!(format!("{old:016x}"));
+    assert!(Model::adopt(&doc, &saved).is_err(), "a copy saved under the old fingerprint is evaluated again");
+    assert_eq!(model.result(copy).unwrap().fingerprint, old ^ super::copy_flange_ends_salt());
+}
+
 /// The rectangle removes a corner of the base and crosses its bend. Only its bottom
 /// and left sides (l1 and l4) meet sheet material; the other two lie beyond the sheet.
 fn refolded_notch_curve_names(zero_taper: bool, other_component: bool) {
@@ -23461,7 +23489,7 @@ fn a_drive_keeps_a_modelled_thread_on_a_screw_standing_in_a_plate() {
     block(&mut crowded, fixed, Vec3::new(318.0, -2.0, 6.0), [6.0, 4.0, 2.0], "Washer");
     // Before the thread, so that the thread has it to read.
     let at = crowded.features.iter().position(|f| f.id == screw).unwrap() + 1;
-    let moved = crowded.features.remove(crowded.features.len() - 1);
+    let moved = crowded.features.pop().unwrap();
     crowded.features.insert(at, moved);
     let work = counted(|| model.evaluate(&crowded));
     assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()));

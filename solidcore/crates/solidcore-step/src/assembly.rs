@@ -1831,6 +1831,12 @@ impl<'t> Assembly<'t> {
                 self.tol
             ));
         }
+        // A closed spline has an outside as a sphere does. Settle it before making faces
+        // ahead: completing it adds a seam edge and can reuse a boundary's pole vertex.
+        let spline_outsides = self.complete_spline_outsides(&shells)?;
+        if spline_outsides > 0 {
+            notes.push(format!("{spline_outsides} faces on closed spline surfaces given their outside seams"));
+        }
         // Each face's pcurves; a face whose loops disagree with its same_sense is turned over.
         let mut pcs: Vec<Vec<Vec<Curve2>>> = Vec::with_capacity(self.faces.len());
         let mut face_forms: Vec<Option<BSurface>> = Vec::with_capacity(self.faces.len());
