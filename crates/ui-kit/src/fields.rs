@@ -784,6 +784,11 @@ pub enum SearchRowPaint {
 /// Optional custom row painter for a searchable dropdown (for example, rendering font names in
 /// their own typeface). Invoked only for rows inside or near the scroll viewport.
 pub trait SearchRowPainter {
+    /// Does `query`, in lower case, find `option` by something other than its label (for example,
+    /// a font's name in another language)?
+    fn also_found(&self, _option: &SearchOption<'_>, _query: &str) -> bool {
+        false
+    }
     /// Called once per frame while the popup is open, before visible rows paint.
     fn begin(&mut self, _ui: &Ui, _row_size: egui::Vec2) {}
     /// Paint `option` inside `rect` using `ink`.
@@ -904,6 +909,11 @@ struct SearchMenu<'a> {
     painter: Option<&'a mut dyn SearchRowPainter>,
 }
 
+/// Does `query`, in lower case, find `option` in a search list?
+fn search_finds(painter: Option<&dyn SearchRowPainter>, option: &SearchOption<'_>, query: &str) -> bool {
+    option.label.to_lowercase().contains(query) || painter.is_some_and(|painter| painter.also_found(option, query))
+}
+
 fn searchable_dropdown_with(
     ui: &mut Ui,
     id: &str,
@@ -929,7 +939,7 @@ fn searchable_dropdown_with(
     let state = ui.make_persistent_id(egui::IdSalt::new(id)).with("search_keyboard");
     if fit_contents {
         let query = filter.to_lowercase();
-        let layout = (options.iter().filter(|option| option.label.to_lowercase().contains(&query)).count(), pending.is_some());
+        let layout = (options.iter().filter(|option| search_finds(painter.as_deref(), option, &query)).count(), pending.is_some());
         let changed = ui.data_mut(|data| {
             let previous = data.get_temp::<(usize, bool)>(state.with("layout"));
             data.insert_temp(state.with("layout"), layout);
@@ -1014,7 +1024,7 @@ fn searchable_dropdown_with(
             return;
         }
         let query = filter.to_lowercase();
-        let visible: Vec<_> = options.iter().filter(|o| o.label.to_lowercase().contains(&query)).collect();
+        let visible: Vec<_> = options.iter().filter(|option| search_finds(painter.as_deref(), option, &query)).collect();
         let cursor_id = state.with("cursor");
         let initial = if query.is_empty() { visible.iter().position(|option| option.label == current) } else { None };
         // Only deliberate arrow navigation is stored. Until then, discovery can add the

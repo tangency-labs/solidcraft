@@ -53,12 +53,18 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, control: Accessory<'_>, control_
             );
         }
         Accessory::FilteredChoice { label, value, placeholder, options, pending, font_preview, highlighted } => {
-            let options: Vec<_> =
-                options.into_iter().map(|(name, target)| kit::SearchOption { label: name, value: name, handle: Some(target) }).collect();
+            fn shown(name: &str, font: bool) -> &str {
+                if font { crate::sketch_text::shown_family(name) } else { name }
+            }
+            let fonts = font_preview.is_some();
+            let options: Vec<_> = options
+                .into_iter()
+                .map(|(name, target)| kit::SearchOption { label: shown(name, fonts), value: name, handle: Some(target) })
+                .collect();
             let response = kit::row(ui, label, |ui| {
                 let state = ui.make_persistent_id(egui::IdSalt::new(id)).with("filter");
                 let mut filter = ui.data(|data| data.get_temp::<String>(state)).unwrap_or_default();
-                let current = if value.is_empty() { placeholder } else { value.as_str() };
+                let current = if value.is_empty() { placeholder } else { shown(value.as_str(), fonts) };
                 let chosen = match font_preview {
                     Some(kind) => {
                         let builtin = match kind {

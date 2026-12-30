@@ -213,7 +213,10 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, control: Control<'_>, scoped: Op
             return enter;
         }
         Control::Search { id, label, current, filter, options, custom, pending, font_preview, chosen } => {
-            let options: Vec<_> = options.into_iter().map(|(value, label, handle)| ui_kit::SearchOption { value, label, handle }).collect();
+            let shown = |name| if font_preview.is_some() { crate::sketch_text::shown_family(name) } else { name };
+            let options: Vec<_> =
+                options.into_iter().map(|(value, label, handle)| ui_kit::SearchOption { value, label: shown(label), handle }).collect();
+            let current = shown(current);
             *chosen = ui_kit::row(ui, label, |ui| match font_preview {
                 Some(kind) => {
                     let builtin = match kind {

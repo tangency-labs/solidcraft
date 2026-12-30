@@ -881,7 +881,7 @@ pub(crate) fn rows(host: &mut impl ToolBody, k: &mut Tx, doc: &Document, inputs:
 struct InstalledFontIndex {
     names: Arc<Vec<String>>,
     #[cfg(not(target_arch = "wasm32"))]
-    faces: std::collections::HashMap<String, (std::path::PathBuf, u32)>,
+    faces: std::collections::HashMap<String, solidcraft_engine::sketch::InstalledFamily>,
 }
 
 static INSTALLED_FONT_INDEX: OnceLock<InstalledFontIndex> = OnceLock::new();
@@ -897,12 +897,8 @@ fn start_family_scan(ctx: &egui::Context) {
             let ctx = ctx.clone();
             let spawned = std::thread::Builder::new().name("font list".into()).spawn(move || {
                 let entries = solidcraft_engine::sketch::installed_family_faces();
-                let mut names = Vec::with_capacity(entries.len());
-                let mut faces = std::collections::HashMap::with_capacity(entries.len());
-                for entry in entries {
-                    faces.insert(entry.name.clone(), (entry.path, entry.index));
-                    names.push(entry.name);
-                }
+                let names = entries.iter().map(|entry| entry.name.clone()).collect();
+                let faces = entries.into_iter().map(|entry| (entry.name.clone(), entry)).collect();
                 let _ = INSTALLED_FONT_INDEX.set(InstalledFontIndex { names: Arc::new(names), faces });
                 ctx.request_repaint();
             });
@@ -925,11 +921,22 @@ pub(crate) fn families(ctx: &egui::Context) -> Option<Arc<Vec<String>>> {
     INSTALLED_FONT_INDEX.get().map(|index| index.names.clone())
 }
 
-/// O(1) lookup of an installed family's preferred upright regular `(path, face_index)` captured
-/// during [`families`]'s single background scan.
+/// O(1) lookup of an installed family and its preferred upright regular face, captured during
+/// [`families`]'s single background scan.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn family_face(name: &str) -> Option<(std::path::PathBuf, u32)> {
-    INSTALLED_FONT_INDEX.get()?.faces.get(name).cloned()
+pub(crate) fn installed_family(name: &str) -> Option<&'static solidcraft_engine::sketch::InstalledFamily> {
+    INSTALLED_FONT_INDEX.get()?.faces.get(name)
+}
+
+/// How the font lists show `family`: by the font's own name in the app's language when it has one
+/// (`SimSun` is 宋体 in Chinese). Anything that isn't an installed family is shown as it is, and
+/// designs and settings always keep the name given here, so they read the same everywhere.
+pub(crate) fn shown_family(family: &str) -> &str {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(installed) = installed_family(family) {
+        return installed.name_in(solidcraft_ui_text::language());
+    }
+    family
 }
 
 /// Does the font search name a font file rather than filter the list?
