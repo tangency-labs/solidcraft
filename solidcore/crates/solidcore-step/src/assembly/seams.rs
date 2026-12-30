@@ -2295,15 +2295,12 @@ impl Assembly<'_> {
                 continue;
             }
             // Ask the one pcurve implementation which patch this rim bounds. Nothing that
-            // construction writes (including a turned face or raised tolerances) is retained.
-            let mut patch = self.clone();
-            let Some(patch_face) = patch.faces.get_mut(fi) else { continue };
-            patch_face.loops = loops.iter().cloned().map(Bound::Edges).collect();
-            patch_face.outer = Some(0);
-            patch_face.extent = None;
-            patch_face.given = None;
-            let Ok((pcs, _, true, _)) = patch.face_pcurves(fi) else { continue };
-            let Some(patch_face) = patch.faces.get(fi) else { continue };
+            // construction writes (including a turned face or raised tolerances) is retained. It
+            // reads and writes this one face, so only that is copied, however many the part has.
+            let Some(mut patch) = self.face_alone(fi, &loops) else { continue };
+            let Some(rim) = patch.record.faces.first().map(|f| f.loops.clone()) else { continue };
+            let Ok((pcs, _, true, _)) = patch.record.face_pcurves(0) else { continue };
+            let Some(patch_face) = patch.record.faces.first() else { continue };
             let Some(patch_loops) = edge_bounds(patch_face) else { continue };
             let measured = patch_loops.iter().zip(&pcs).all(|(l, pc)| {
                 super::loop_area(l, pc, [false; 2])
@@ -2337,16 +2334,14 @@ impl Assembly<'_> {
             if vertices.len() > 1 {
                 continue;
             }
-            let bounds: Vec<Bound> = vertices.into_iter().map(Bound::Vertex).collect();
-            let edge_count = self.edges.len();
-            let vertex_count = self.vertices.len();
-            let Ok((mut seam, repaired)) = patch.whole_spline(&surface, &bounds) else { continue };
-            seam.extend(loops.iter().cloned().map(Bound::Edges));
+            let Some(bounds) = vertices.into_iter().map(|v| patch.vertex(v).map(Bound::Vertex)).collect::<Option<Vec<_>>>() else { continue };
+            let Ok((mut seam, repaired)) = patch.record.whole_spline(&surface, &bounds) else { continue };
+            seam.extend(rim);
             if !bounds.is_empty() {
                 let starts: R<Vec<Vec<u32>>> = seam
                     .iter()
                     .map(|l| match l {
-                        Bound::Edges(es) => es.iter().map(|&u| patch.start(u)).collect(),
+                        Bound::Edges(es) => es.iter().map(|&u| patch.record.start(u)).collect(),
                         Bound::Vertex(_) => Err("a spline seam's edge loop".into()),
                     })
                     .collect();
@@ -2366,8 +2361,9 @@ impl Assembly<'_> {
                 seam = vec![Bound::Edges(joined)];
             }
             // Only the new seam topology is taken, not the patch's orientation or tolerances.
-            self.edges.extend(patch.edges.into_iter().skip(edge_count));
-            self.vertices.extend(patch.vertices.into_iter().skip(vertex_count));
+            let Ok((seam, edges, vertices)) = patch.written(seam) else { continue };
+            self.edges.extend(edges);
+            self.vertices.extend(vertices);
             let face = self.faces.get_mut(fi).ok_or("face reference")?;
             face.loops = seam;
             face.surface = repaired.unwrap_or(surface);

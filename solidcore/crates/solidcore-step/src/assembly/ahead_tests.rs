@@ -1,6 +1,7 @@
 //! Faces' pcurves made ahead ([`Assembly::faces_ahead`]): the record is the one made face by face,
 //! whatever runs the faces ahead, and a face whose numbers moved after it was made ahead is made
-//! again in order.
+//! again in order. And a face copied apart from the rest ([`Assembly::face_alone`]) is made as it
+//! is on a copy of them all.
 
 use super::super::{Assembly, Bound, Kind, Solid};
 use crate::read::R;
@@ -311,4 +312,81 @@ fn without_a_beside_no_face_is_made_ahead() {
     let (mut asm, _) = box_parts(None).unwrap();
     asm.faces_ahead();
     assert!(asm.ahead.done.is_empty());
+}
+
+/// A face copied with its own edges and vertices alone ([`Assembly::face_alone`]) gives, bit for
+/// bit, what a copy of the whole assembly gives: its pcurves, its side, its loops, the numbers of
+/// its edges and vertices and the gaps noted, and then, in the assembly's own numbers, a whole
+/// spline's seam from one of its corners. The box has 8 vertices and 12 edges, so what the seam
+/// adds is vertex 8 and edge 12 in both. Two planes lie off, so tolerances move on the way, and
+/// each face starts from what the faces before it raised.
+#[test]
+fn a_face_copied_alone_is_made_as_on_a_copy_of_the_whole_assembly() {
+    let (mut asm, _) = box_parts(None).unwrap();
+    for (fi, axis, off) in [(1, 2, 1e-4), (5, 0, 3e-4)] {
+        let BSurface::Plane { origin, .. } = &mut asm.faces[fi].surface else { panic!("a plane") };
+        origin[axis] += off;
+    }
+    for fi in 0..6 {
+        let Bound::Edges(rim) = asm.faces[fi].loops[0].clone() else { panic!("face {fi}: an edge loop") };
+        let mut whole = asm.clone();
+        let face = &mut whole.faces[fi];
+        (face.outer, face.extent, face.given) = (Some(0), None, None);
+        // The copy of one face starts without the distance the faces before it left.
+        whole.off_a_face = 0.0;
+        let mut alone = asm.face_alone(fi, std::slice::from_ref(&rim)).unwrap_or_else(|| panic!("face {fi}: a copy"));
+        assert_eq!([alone.record.faces.len(), alone.record.edges.len(), alone.record.vertices.len()], [1, 4, 4], "face {fi}");
+        assert_eq!(format!("{:?}", alone.record.face_pcurves(0)), format!("{:?}", whole.face_pcurves(fi)), "face {fi}: pcurves");
+        assert_eq!(alone.record.faces[0].forward, whole.faces[fi].forward, "face {fi}: side");
+        assert_eq!(alone.record.off_a_face.to_bits(), whole.off_a_face.to_bits(), "face {fi}: farthest edge");
+
+        // The copy's items stand in the order of the assembly's numbers.
+        let mut edges: Vec<u32> = rim.iter().map(|u| u.0).collect();
+        edges.sort_unstable();
+        let mut vertices: Vec<u32> = edges.iter().flat_map(|&e| asm.edges[e as usize].vertices).collect();
+        vertices.sort_unstable();
+        vertices.dedup();
+        for (i, &e) in edges.iter().enumerate() {
+            let (a, w) = (&alone.record.edges[i], &whole.edges[e as usize]);
+            assert_eq!(a.vertices.map(|v| vertices[v as usize]), w.vertices, "face {fi}: edge {e}");
+            let bits = [a.tolerance, a.pcurve_tolerance].map(f64::to_bits);
+            assert_eq!(bits, [w.tolerance, w.pcurve_tolerance].map(f64::to_bits), "face {fi}: edge {e}");
+            let raised = alone.record.raised_edges.get(&(i as u32)).map(|gap| gap.to_bits());
+            assert_eq!(raised, whole.raised_edges.get(&e).map(|gap| gap.to_bits()), "face {fi}: edge {e}");
+        }
+        for (i, &v) in vertices.iter().enumerate() {
+            let (a, w) = (&alone.record.vertices[i], &whole.vertices[v as usize]);
+            assert_eq!(a.point, w.point, "face {fi}: vertex {v}");
+            assert_eq!(a.tolerance.to_bits(), w.tolerance.to_bits(), "face {fi}: vertex {v}");
+        }
+
+        // A closed patch between a pole at the face's highest corner and one 2 mm above it.
+        let corner = *vertices.last().unwrap_or_else(|| panic!("face {fi}: a corner"));
+        let [x, y, z] = asm.vertices[corner as usize].point;
+        let patch = BSurface::Spline {
+            u_knots: vec![0.0, 0.0, 1.0, 2.0, 3.0, 3.0],
+            v_knots: vec![0.0, 0.0, 1.0, 2.0, 2.0],
+            points: [[1.0, 0.0], [-1.0, 1.0], [-1.0, -1.0], [1.0, 0.0]]
+                .into_iter()
+                .map(|[dx, dy]: [f64; 2]| vec![[x, y, z], [x + dx, y + dy, z + 1.0], [x, y, z + 2.0]])
+                .collect(),
+        };
+        let at = alone.vertex(corner).unwrap_or_else(|| panic!("face {fi}: its corner"));
+        let (mut ours, _) = alone.record.whole_spline(&patch, &[Bound::Vertex(at)]).unwrap_or_else(|e| panic!("face {fi}: alone: {e}"));
+        let (mut theirs, _) = whole.whole_spline(&patch, &[Bound::Vertex(corner)]).unwrap_or_else(|e| panic!("face {fi}: whole: {e}"));
+        assert_eq!(theirs, [Bound::Edges(vec![(12, true), (12, false)])], "face {fi}");
+        ours.extend(alone.record.faces[0].loops.iter().cloned());
+        theirs.extend(whole.faces[fi].loops.iter().cloned());
+        let (ours, new_edges, new_vertices) = alone.written(ours).unwrap_or_else(|e| panic!("face {fi}: written: {e}"));
+        assert_eq!(ours, theirs, "face {fi}: bounds");
+        assert_eq!([new_edges.len(), new_vertices.len()], [1, 1], "face {fi}");
+        let (a, w) = (&new_edges[0], &whole.edges[12]);
+        assert_eq!((&a.curve, a.interval, a.vertices, a.origin), (&w.curve, w.interval, w.vertices, w.origin), "face {fi}: seam");
+        assert_eq!(w.vertices, [corner, 8], "face {fi}: seam");
+        assert_eq!((a.tolerance, a.pcurve_tolerance), (w.tolerance, w.pcurve_tolerance), "face {fi}: seam");
+        assert_eq!((new_vertices[0].point, new_vertices[0].tolerance), (whole.vertices[8].point, whole.vertices[8].tolerance), "face {fi}: pole");
+
+        asm.face_pcurves(fi).unwrap_or_else(|e| panic!("face {fi}: {e}"));
+    }
+    assert_eq!(asm.raised_edges.len(), 7, "the edges of the two faces that lie off");
 }
