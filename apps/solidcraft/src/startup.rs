@@ -175,7 +175,9 @@ impl Launch {
 /// How this launch went is known, or it ends (before it starts the next one): it is no longer one
 /// that is still starting.
 pub fn launch_over() {
-    LAUNCH.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+    if let Some(lock) = LAUNCH.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
+        let _ = lock.unlock();
+    }
 }
 
 /// The window is up: this launch did not fail to start.
@@ -263,6 +265,17 @@ pub(super) fn backend_reverted_note(requested: &str, previous: &str) -> String {
 /// started marker reaches disk; any I/O error must make the caller avoid the requested API.
 pub fn prepare_backend_start(path: &Path, allow_trial: bool) -> Result<BackendLaunch, String> {
     prepare_backend_launch(read_backend_settings(path)?, allow_trial, |graphics| write_backend_settings(path, graphics))
+}
+
+/// The backend for a launch beside one that is still starting. A choice not confirmed yet is the
+/// other launch's to try, so this one takes the API before it; the settings stay as they are.
+pub fn backend_beside(path: &Path) -> Result<BackendLaunch, String> {
+    let mut graphics = read_backend_settings(path)?;
+    if let Some(trial) = graphics.get_mut(BACKEND_TRIAL).and_then(serde_json::Value::as_object_mut) {
+        trial.insert("started".into(), serde_json::Value::Bool(true));
+    }
+    let launch = prepare_backend_launch(graphics, true, |_| Ok(()))?;
+    Ok(BackendLaunch { backend: launch.backend, ..Default::default() })
 }
 
 /// Separate the state transition from persistence so a refused marker write is testable
@@ -475,11 +488,12 @@ impl SafeGraphics {
     }
 
     /// Why a launch beside one that is still starting is in safe graphics mode, or `None` for full
-    /// graphics. The record is the other launch's and stays as it is.
+    /// graphics. The record is the other launch's and stays as it is: when a failure put that launch
+    /// in safe graphics mode, the same failure puts this one there.
     pub fn beside(&self, previous_failed: bool, forced: bool) -> Option<SafeGraphicsReason> {
         if self.sticky {
             Some(SafeGraphicsReason::Sticky)
-        } else if previous_failed {
+        } else if previous_failed || (self.last_safe && self.failures > 0) {
             Some(SafeGraphicsReason::Failed)
         } else {
             forced.then_some(SafeGraphicsReason::Asked)
@@ -1657,6 +1671,38 @@ mod tests {
         assert_eq!(record.beside(false, true), Some(SafeGraphicsReason::Asked));
         record.sticky = true;
         assert_eq!(record.beside(false, false), Some(SafeGraphicsReason::Sticky));
+    }
+
+    /// A launch that died after its window was up leaves no marker, only its trial, which the next
+    /// launch takes. A start beside that one must not go back to the driver that failed.
+    #[test]
+    fn safe_graphics_beside_a_launch_put_there_by_a_failure_is_safe_too() {
+        let mut record = SafeGraphics::default();
+        assert_eq!(record.begin(false, true, false), None);
+        assert_eq!(record.begin(false, true, false), Some(SafeGraphicsReason::Failed));
+        assert_eq!(record.beside(false, false), Some(SafeGraphicsReason::Failed));
+        // Safe graphics only asked for, with no failure behind it, is for that one launch.
+        let mut asked = SafeGraphics { next: true, ..Default::default() };
+        assert_eq!(asked.begin(false, true, false), Some(SafeGraphicsReason::Asked));
+        assert_eq!(asked.beside(false, false), None);
+    }
+
+    #[test]
+    fn a_launch_beside_one_trying_a_graphics_api_takes_the_one_before_and_changes_nothing() {
+        let d = scratch("backend-beside");
+        let path = d.join("graphics.json");
+        std::fs::write(&path, pending_backend("dx12").to_string()).unwrap();
+        for _ in 0..2 {
+            let before = std::fs::read(&path).unwrap();
+            let launch = backend_beside(&path).unwrap();
+            assert_eq!(launch, BackendLaunch { backend: Some("dx12".into()), ..Default::default() });
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+            // Then with the first launch's attempt under way.
+            let _ = prepare_backend_start(&path, true).unwrap();
+        }
+        std::fs::write(&path, r#"{"backend":"gl"}"#).unwrap();
+        assert_eq!(backend_beside(&path).unwrap().backend.as_deref(), Some("gl"), "a settled choice is used");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// Closing the window from the starting page twice is not two failed starts (#1210); a close

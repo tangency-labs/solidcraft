@@ -2281,8 +2281,11 @@ pub fn run() -> eframe::Result {
     // Recovery launches and explicit overrides must not consume a pending UI choice.
     let backend_override = std::env::var(startup::WGPU_BACKEND_ENV).is_ok_and(|v| !v.trim().is_empty());
     let backend_path = settings.as_ref().map(|dir| dir.join("graphics.json"));
-    let may_try = !cpu_renderer && !backend_override && !beside;
-    let backend_launch = match backend_path.as_ref().map(|path| startup::prepare_backend_start(path, may_try)).transpose() {
+    let may_try = !cpu_renderer && !backend_override;
+    let prepare = |path: &std::path::PathBuf| {
+        if beside && may_try { startup::backend_beside(path) } else { startup::prepare_backend_start(path, may_try) }
+    };
+    let backend_launch = match backend_path.as_ref().map(prepare).transpose() {
         Ok(launch) => launch.unwrap_or_default(),
         Err(reason) => {
             // A choice that could not be guarded must not load the requested driver.
@@ -2319,16 +2322,24 @@ pub fn run() -> eframe::Result {
     // graphics driver again (#24655).
     let tracked = control_port.is_none() && !beside;
     let previous_failed = failed_starts > 0 || after_driver_loss;
+    let failed_here = previous_failed && control_port.is_none();
     let safe_build = format!("{} {}|{}", solidcraft_ui_egui::help::VERSION, solidcraft_ui_egui::help::commit(), gpu_probe::drivers_fingerprint());
     let safe_graphics = match backend_path_for_safe.as_ref() {
         Some(path) if beside => match startup::read_safe_graphics(path) {
             Ok(mut record) => {
                 record.for_build(&safe_build);
-                record.beside(previous_failed, safe_mode)
+                let reason = record.beside(failed_here, safe_mode);
+                if let Some(reason) = reason {
+                    log::warn!(
+                        "graphics: {}; drawing on the software renderer",
+                        startup::safe_graphics_why(reason, record.failures, failed_starts, after_driver_loss)
+                    );
+                }
+                reason
             }
             Err(reason) => {
                 log::warn!("graphics: safe graphics record not read: {reason}");
-                (safe_mode || previous_failed).then_some(startup::SafeGraphicsReason::Failed)
+                (safe_mode || failed_here).then_some(startup::SafeGraphicsReason::Failed)
             }
         },
         Some(path) => match startup::update_safe_graphics(path, |record| {
