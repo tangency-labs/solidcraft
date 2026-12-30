@@ -8,6 +8,9 @@
 use std::sync::{Arc, OnceLock};
 
 use cad_geom::det::DetMath;
+use solidcraft_kernel_api::body_values::UseCurveInfo;
+use solidcraft_kernel_api::curves::Curve;
+use solidcraft_kernel_api::exchange::Surface;
 use solidcraft_kernel_api::points::{ClassifiedPoint, UnitNormal};
 use solidcraft_kernel_api::record::{Plane, Region2, Vec2, Vec3};
 use solidcraft_kernel_api::topology::{BodyTopology, Numbering, Topology, canonical};
@@ -171,6 +174,20 @@ impl EdgeCurve {
     #[must_use]
     pub fn kind(&self) -> EdgeCurveKind {
         EdgeCurveKind::from_held(self.0.kind())
+    }
+
+    /// The point of a curved edge that lies farthest along a direction, where the curve turns back
+    /// along it: this build has no kernel to find it.
+    #[must_use]
+    pub fn farthest_turn(&self, _way: Vec3) -> Option<Vec3> {
+        unanswered("farthest_turn", None)
+    }
+
+    /// Which of the curve's two turns along a direction is the one picked along another: this
+    /// build has no kernel to tell.
+    #[must_use]
+    pub fn turn_side(&self, _way: Vec3, _picked: Vec3) -> Option<std::cmp::Ordering> {
+        unanswered("turn_side", None)
     }
 }
 
@@ -456,6 +473,23 @@ impl Body {
     #[must_use]
     pub fn nearest_distances(&self, points: &[Vec3]) -> Vec<f64> {
         unanswered("Body::nearest_distances", vec![f64::INFINITY; points.len()])
+    }
+
+    /// The distances of many points to the nearest face: refused, the stub has no kernel to
+    /// measure them.
+    ///
+    /// # Errors
+    /// Always: the stub's refusal.
+    pub fn surface_distances(&self, _points: &[Vec3], _slack: f64) -> Result<Vec<Option<(f64, Option<bool>)>>> {
+        refused("Body::surface_distances")
+    }
+
+    /// Whether many points lie in the material: refused, the stub has no kernel to tell.
+    ///
+    /// # Errors
+    /// Always: the stub's refusal.
+    pub fn material_at_points(&self, _points: &[Vec3], _clear: &[f64]) -> Result<Vec<Option<bool>>> {
+        refused("Body::material_at_points")
     }
 
     /// The face's plane, when it is planar; none (counted) in the stub build.
@@ -1359,7 +1393,7 @@ impl Body {
     ///
     /// # Errors
     /// Always: the stub's refusal.
-    pub fn area_samples(&self, _spacing: f64, _max: usize) -> Result<solidcraft_kernel_api::AreaSamples> {
+    pub fn area_samples(&self, _spacing: f64, _max: usize, _part: solidcraft_kernel_api::AreaPart) -> Result<solidcraft_kernel_api::AreaSamples> {
         refused("Body::area_samples")
     }
 
@@ -1407,6 +1441,35 @@ impl Body {
         self.edge_curve(edge).map_or_else(|| unanswered("Body::edge_curve_kind", EdgeCurveKind::Other), |c| c.kind())
     }
 
+    /// Inspect the curve, optional parameter form and interval given by the kernel.
+    pub fn with_edge_exact<T>(&self, edge: usize, read: impl FnOnce(&Curve, Option<&Curve>, [f64; 2]) -> T) -> Option<T> {
+        let exact = self.edge_exact(edge)?;
+        Some(read(&exact.curve, exact.form.as_ref(), exact.interval))
+    }
+
+    /// Inspect the surface and optional parameter form given by the kernel.
+    pub fn with_face_exact<T>(&self, face: usize, read: impl FnOnce(&Surface, Option<&Surface>) -> T) -> Option<T> {
+        let exact = self.face_exact(face)?;
+        Some(read(&exact.surface, exact.form.as_ref()))
+    }
+
+    /// The kernel's description of one UV curve in face topology order, if available.
+    #[must_use]
+    pub fn use_curve_info(&self, face: usize, loop_index: usize, use_index: usize) -> Option<UseCurveInfo> {
+        let id = self.numbered()?.1.face_id(face)?;
+        guard("edge use curve", || Ok(self.held.use_curve_info(id, loop_index, use_index))).ok()?
+    }
+
+    /// The kernel's UV point for this use at the supplied edge parameter, if available.
+    #[must_use]
+    pub fn use_curve_uv(&self, face: usize, loop_index: usize, use_index: usize, parameter: f64) -> Option<[f64; 2]> {
+        if !parameter.is_finite() {
+            return None;
+        }
+        let id = self.numbered()?.1.face_id(face)?;
+        guard("edge use UV", || Ok(self.held.use_curve_uv(id, loop_index, use_index, parameter))).ok()?
+    }
+
     /// Face `face`'s loops with each use's pcurve: no kernel gives pcurves, so the stub build
     /// refuses.
     ///
@@ -1426,6 +1489,21 @@ impl Body {
     #[must_use]
     pub fn vertex_tolerance(&self, _vertex: usize) -> Option<f64> {
         unanswered("Body::vertex_tolerance", None)
+    }
+
+    /// A box on the parameters of face `face`'s surface (canonical index) that holds the whole face,
+    /// as its kernel gives it; `None` past the faces, or (counted) where its kernel gives none.
+    #[must_use]
+    pub fn face_domain(&self, face: usize) -> Option<[[f64; 2]; 2]> {
+        let id = self.numbered()?.1.face_id(face)?;
+        match self.held.face_domain(id) {
+            Some(Ok(domain)) => Some(domain),
+            Some(Err(e)) => {
+                log::warn!("the body {} holds gives no parameter box for face {face} ({e})", self.held.backend());
+                None
+            }
+            None => unanswered("Body::face_domain", None),
+        }
     }
 
     /// Whether face `face`'s (canonical index) normal out of the material is its surface's own
@@ -1476,7 +1554,7 @@ impl Body {
     /// Whether blends made in one call on `before` kept to their copies: never in the stub
     /// build, so the copies are blended one by one.
     #[must_use]
-    pub fn blends_kept_apart_from(&self, _before: &Body, _copies: &[Vec<Vec3>]) -> bool {
+    pub fn blends_kept_apart_from(&self, _before: &Body, _copies: &[Vec<Vec3>], _reach: Option<f64>) -> bool {
         unanswered("Body::blends_kept_apart_from", false)
     }
 
@@ -1498,6 +1576,14 @@ impl Body {
     /// Always: the stub build numbers no faces.
     pub fn point_inside_face(&self, _face: usize) -> Result<Vec3> {
         refused("Body::point_inside_face")
+    }
+
+    /// A point inside each of `faces`, with the outward normal there.
+    ///
+    /// # Errors
+    /// Always: the stub build numbers no faces.
+    pub fn points_inside_faces(&self, _faces: &[usize]) -> Result<Vec<Option<(Vec3, Vec3)>>> {
+        refused("Body::points_inside_faces")
     }
 
     /// The polylines of face `face`'s edges: none in the stub build.
@@ -1778,6 +1864,19 @@ impl Body {
     /// # Errors
     /// Always, in the stub build: it plans no face.
     pub fn mesh_plan_and_mesh(&self, _t: &MeshTolerance) -> Result<(Arc<solidcraft_kernel_api::TessPlan>, Mesh)> {
+        refused("a tessellation plan")
+    }
+
+    /// [`Body::mesh_plan_and_mesh`], finer within a box.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it plans no face.
+    pub fn mesh_plan_and_mesh_finer_in(
+        &self,
+        _t: &MeshTolerance,
+        _finer: &MeshTolerance,
+        _within: &cad_geom::Aabb3,
+    ) -> Result<(Arc<solidcraft_kernel_api::TessPlan>, Mesh)> {
         refused("a tessellation plan")
     }
 
@@ -2557,6 +2656,30 @@ pub fn segment_closest(_start: Vec3, _end: Vec3, _body: &Body, _to: Members) -> 
     refused("closest point")
 }
 
+/// The points of `path` and of `body`'s members `to` closest to each other.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn path_closest(_path: &[crate::PathSeg], _body: &Body, _to: Members) -> Result<Option<BodyDistance>> {
+    refused("closest point")
+}
+
+/// The points of two paths closest to each other.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn paths_closest(_a: &[crate::PathSeg], _b: &[crate::PathSeg]) -> Result<BodyDistance> {
+    refused("closest point")
+}
+
+/// The point of `path` closest to `p`.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn path_point_closest(_path: &[crate::PathSeg], _p: Vec3) -> Result<BodyDistance> {
+    refused("closest point")
+}
+
 /// `body`'s faces seen along `plane`'s normal.
 ///
 /// # Errors
@@ -3025,6 +3148,9 @@ mod tests {
         fn face_exact(&self, face: u64) -> Option<std::result::Result<solidcraft_kernel_api::FaceExact, BackendError>> {
             Some(Ok(flat(face as f64)))
         }
+        fn face_domain(&self, face: u64) -> Option<std::result::Result<[[f64; 2]; 2], BackendError>> {
+            Some(Ok([[0.0, face as f64], [0.0, 1.0]]))
+        }
         fn face_sense(&self, _face: u64) -> Option<std::result::Result<bool, BackendError>> {
             Some(Ok(false))
         }
@@ -3047,6 +3173,7 @@ mod tests {
         // Face 0 is the kernel's 70; edge 1 its 11.
         assert_eq!((body.face_exact(0), body.face_sense(0)), (Some(flat(70.0)), Some(false)));
         assert_eq!((body.face_exact(1), body.face_sense(1)), (None, None));
+        assert_eq!((body.face_domain(0), body.face_domain(1)), (Some([[0.0, 70.0], [0.0, 1.0]]), None));
         let edge = body.edge_exact(1).unwrap();
         assert_eq!((edge.curve, edge.interval), (Curve::Line { start: [0.0; 3], end: [11.0, 0.0, 0.0] }, [0.0, 1.0]));
         assert!(body.edge_exact(3).is_none());
