@@ -41,9 +41,10 @@ f 1 2 3
 
 ## Named boundary groups (`solids: "named"`)
 
-Pass `solids: "named"` together with `named_selections` (`true` for every face-only named
-selection touching the exported bodies, or an ordered list `["inlet", "outlet"]`) and/or explicit
-`face_names` (`{"Channel": {"F1:+x": "inlet"}}`), matching `docs/formats/step-face-names.md`:
+Pass `solids: "named"` (or omit `solids` when passing `named_selections` or `face_names`) together
+with `named_selections` (`true` for every face-only named selection touching the exported bodies,
+or an ordered list `["inlet", "outlet"]`) and/or explicit `face_names`
+(`{"Channel": {"F1:+x": "inlet"}}`), matching `docs/formats/step-face-names.md`:
 
 - **Merged patches:** all faces sharing a label merge into a single `g <name>` (OBJ) or
   `solid <name>` (ASCII STL) block.

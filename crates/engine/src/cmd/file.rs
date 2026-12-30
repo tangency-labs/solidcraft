@@ -6898,8 +6898,13 @@ fn mesh_group_plan(
     let require_named_faces = export_require_named_faces(p.get("require_named_faces"), format).map_err(|e| bad(cmd, e))?.unwrap_or(false);
     let has_named_selections = named_selections.as_ref().is_some_and(|n| !matches!(n, NamedSelectionsParam::Flag(false)));
     let has_unnamed_solid = unnamed_solid.as_deref().is_some_and(|u| !u.trim().is_empty());
+    let effective_solids = match solids_choice {
+        Some(choice) => choice,
+        None if has_named_selections || !face_names.is_empty() => SolidsParam::Named,
+        None => SolidsParam::Body,
+    };
 
-    match solids_choice.unwrap_or(SolidsParam::Body) {
+    match effective_solids {
         SolidsParam::Body => {
             if has_named_selections {
                 return Err(bad(cmd, "`named_selections` on a mesh export requires `solids: \"named\"` or `solids: \"face\"`"));
@@ -9440,7 +9445,38 @@ Shape { geometry Box { size 2 2 2 } }",
             "{verified}"
         );
 
-        // `file.save_mesh` on STL with `solids: "named"` promotes to ASCII STL automatically.
+        // `named_selections` or `face_names` without `solids` infers `solids: "named"`.
+        let inferred_obj = at("cavity_inferred.obj");
+        let inferred_reply = s.execute("file.export_obj", &json!({"path": inferred_obj, "named_selections": true})).unwrap();
+        let inferred_groups = inferred_reply["solid_groups"].as_array().unwrap();
+        assert_eq!(inferred_groups.len(), 3, "{inferred_reply}");
+        assert_eq!(
+            (inferred_groups[0]["name"].as_str(), inferred_groups[1]["name"].as_str(), inferred_groups[2]["name"].as_str()),
+            (Some("inlet"), Some("outlet"), Some("Channel")),
+            "{inferred_reply}"
+        );
+
+        let face_ref = {
+            let st = s.world_state().unwrap();
+            let b = st.body("Channel").unwrap();
+            solidcraft_doc::naming::face_names(b)[0].clone()
+        };
+        let by_map_obj = at("cavity_by_map.obj");
+        let by_map_reply =
+            s.execute("file.export_obj", &json!({"path": by_map_obj, "face_names": {"Channel": {face_ref.clone(): "patch_a"}}})).unwrap();
+        assert_eq!(by_map_reply["solid_groups"][0]["name"], "patch_a", "{by_map_reply}");
+
+        // Binary STL with `named_selections` or `face_names` (and no `solids`) refuses with the ASCII STL message.
+        for bad_stl in [
+            json!({"path": at("bin_ns.stl"), "named_selections": true}),
+            json!({"path": at("bin_fn.stl"), "face_names": {"Channel": {face_ref: "patch_a"}}}),
+        ] {
+            let err = s.execute("file.export_stl", &bad_stl).unwrap_err().to_string();
+            assert!(err.contains("ASCII STL"), "{bad_stl}: {err}");
+        }
+
+        // `file.save_mesh` on STL with `solids: "named"` promotes to ASCII STL automatically,
+        // while an explicit `ascii: false` is respected and refused even when STL comes from `path`.
         let stl_path = at("cavity_saved.stl");
         let saved_stl = s
             .execute(
@@ -9459,6 +9495,27 @@ Shape { geometry Box { size 2 2 2 } }",
         assert_eq!(saved_stl["units"], "m");
         assert_eq!(saved_stl["solid_groups"].as_array().map(Vec::len), Some(3));
         assert_eq!(saved_stl["solid_groups"][2]["name"], "Channel", "unnamed faces default to body name");
+
+        for refused_save in [
+            json!({"path": at("no_promote_face.stl"), "solids": "face", "ascii": false}),
+            json!({"path": at("no_promote_named.stl"), "named_selections": true, "ascii": false}),
+        ] {
+            let err = s.execute("file.save_mesh", &refused_save).unwrap_err().to_string();
+            assert!(err.contains("ASCII STL"), "{refused_save}: {err}");
+            assert!(!std::path::Path::new(refused_save["path"].as_str().unwrap()).exists());
+        }
+
+        // Stamped OBJ whose design name holds `<svg` still verifies as OBJ, not SVG.
+        let mut svg_s = Session::default();
+        svg_s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        svg_s.execute("file.save_as", &json!({"path": at("cavity_svg.sc")})).unwrap();
+        svg_s.doc_mut().name = "Cavity <svg>".into();
+        svg_s.execute("file.save", &json!({})).unwrap();
+        let svg_name_obj = at("cavity_svg_name.obj");
+        svg_s.execute("file.export_obj", &json!({"path": svg_name_obj, "stamp": true})).unwrap();
+        assert!(std::fs::read_to_string(&svg_name_obj).unwrap().contains("# solidcraft:design=Cavity <svg>\n"));
+        let verified_svg_name = svg_s.execute("file.verify_export", &json!({"path": svg_name_obj})).unwrap();
+        assert_eq!((verified_svg_name["kind"].as_str(), verified_svg_name["status"].as_str()), (Some("obj"), Some("match")), "{verified_svg_name}");
 
         // Refusal checks leave zero files behind.
         for (cmd, bad_params) in [

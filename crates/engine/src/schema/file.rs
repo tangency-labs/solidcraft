@@ -371,16 +371,19 @@ pub struct ExportMeshParams {
     /// Output coordinate length unit: `mm` (the default), `cm`, `m`, `in` or `ft`. `chord` remains in mm.
     #[serde(default)]
     pub units: Option<MeshUnitsParam>,
-    /// `body` (the default) writes one object per body with its `.mtl`; `face` writes one `g <name>`
-    /// group per B-rep face; `named` merges faces sharing a name from `named_selections` / `face_names`
-    /// into one `g <name>` group, omitting `.mtl`.
+    /// `body` (the default unless `named_selections` or `face_names` is given) writes one object
+    /// per body with its `.mtl`; `face` writes one `g <name>` group per B-rep face; `named`
+    /// (inferred when `solids` is omitted and `named_selections` or `face_names` is given) merges
+    /// faces sharing a name into one `g <name>` group, omitting `.mtl`.
     #[serde(default)]
     pub solids: Option<SolidsParam>,
-    /// With `solids: "named"` or `"face"`: true for all saved face-only selections on the exported
-    /// bodies, or an ordered list of selection names. Default: false.
+    /// Infers `solids: "named"` when `solids` is omitted (and overrides per-face labels with
+    /// `solids: "face"`): true for all saved face-only selections on the exported bodies, or an
+    /// ordered list of selection names. Default: false.
     #[serde(default)]
     pub named_selections: Option<NamedSelectionsParam>,
-    /// With `solids: "named"` or `"face"`: explicit per-body persistent-face-reference → group-name map.
+    /// Infers `solids: "named"` when `solids` is omitted (and overrides per-face labels with
+    /// `solids: "face"`): explicit per-body persistent-face-reference → group-name map.
     #[serde(default)]
     pub face_names: solidcraft_io::FaceNames,
     /// With `solids: "named"`: catch-all group name for faces not named by `named_selections` or
@@ -440,17 +443,20 @@ pub struct ExportStlParams {
     /// True writes ASCII STL instead of binary. Default: false.
     #[serde(default)]
     pub ascii: Option<bool>,
-    /// `body` (the default) writes one solid for the file; `face` writes one `solid <name>` block
-    /// for each B-rep face; `named` merges faces sharing a name from `named_selections` / `face_names`
-    /// into one `solid <name>` block (docs/formats/stl-face-solids.md). `face` and `named` need
-    /// `ascii: true`.
+    /// `body` (the default unless `named_selections` or `face_names` is given) writes one solid
+    /// for the file; `face` writes one `solid <name>` block for each B-rep face; `named` (inferred
+    /// when `solids` is omitted and `named_selections` or `face_names` is given) merges faces
+    /// sharing a name into one `solid <name>` block (docs/formats/stl-face-solids.md). `face` and
+    /// `named` need `ascii: true`.
     #[serde(default)]
     pub solids: Option<SolidsParam>,
-    /// With `ascii: true` and `solids: "named"` or `"face"`: true for all saved face-only selections
-    /// on the exported bodies, or an ordered list of selection names. Default: false.
+    /// With `ascii: true` (infers `solids: "named"` when `solids` is omitted; also overrides
+    /// per-face labels with `solids: "face"`): true for all saved face-only selections on the
+    /// exported bodies, or an ordered list of selection names. Default: false.
     #[serde(default)]
     pub named_selections: Option<NamedSelectionsParam>,
-    /// With `ascii: true` and `solids: "named"` or `"face"`: explicit per-body persistent-face-reference → group-name map.
+    /// With `ascii: true` (infers `solids: "named"` when `solids` is omitted; also overrides
+    /// per-face labels with `solids: "face"`): explicit per-body persistent-face-reference → group-name map.
     #[serde(default)]
     pub face_names: solidcraft_io::FaceNames,
     /// With `ascii: true` and `solids: "named"`: catch-all solid name for faces not named by
@@ -1047,19 +1053,22 @@ pub struct ExportParams {
     #[serde(default)]
     pub instance_suffix: Option<bool>,
     /// ASCII STL (`stla`) and OBJ only: `face` writes one named solid or `g` group for each B-rep
-    /// face; `named` merges faces sharing a name from `named_selections` / `face_names` into one
-    /// solid or `g` group (OBJ omits `.mtl` when grouped). Refused for the other formats. Default: body.
+    /// face; `named` (inferred when `solids` is omitted and `named_selections` or `face_names` is
+    /// given) merges faces sharing a name into one solid or `g` group (OBJ omits `.mtl` when
+    /// grouped). Refused for the other formats. Default: body.
     #[serde(default)]
     pub solids: Option<SolidsParam>,
     /// STL (`stl`, `stla`) and OBJ only: output coordinate length unit, `mm` (the default), `cm`,
     /// `m`, `in` or `ft`. `chord` stays in mm. Refused for self-describing formats.
     #[serde(default)]
     pub units: Option<MeshUnitsParam>,
-    /// ASCII STL (`stla`) and OBJ with `solids: "named"` or `"face"`: true for every saved
-    /// face-only selection on the exported bodies, or an ordered list of selection names. Default: false.
+    /// ASCII STL (`stla`) and OBJ (infers `solids: "named"` when `solids` is omitted; also
+    /// overrides per-face labels with `solids: "face"`): true for every saved face-only selection
+    /// on the exported bodies, or an ordered list of selection names. Default: false.
     #[serde(default)]
     pub named_selections: Option<NamedSelectionsParam>,
-    /// ASCII STL (`stla`) and OBJ with `solids: "named"` or `"face"`: explicit per-body
+    /// ASCII STL (`stla`) and OBJ (infers `solids: "named"` when `solids` is omitted; also
+    /// overrides per-face labels with `solids: "face"`): explicit per-body
     /// persistent-face-reference → group-name map.
     #[serde(default)]
     pub face_names: solidcraft_io::FaceNames,

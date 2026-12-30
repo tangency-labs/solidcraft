@@ -92,17 +92,19 @@ impl FormatWriter for Stl {
         let sel = what.selected()?;
         let (items, notes) = crate::per_placed_body(&sel, MeshFailures::KeepSuccessfulBodies, |b, body| {
             let (m, mut n) = crate::body_mesh(b, body, what.quality)?;
-            let raw_tris = &m.triangles;
-            let (positions, triangles, note) = if self.binary && what.mm_per_unit != 1.0 {
-                let scaled = cad_geom::export_mesh::scaled_positions(&m.positions, what.mm_per_unit);
-                crate::weld_body_mesh_at(&b.body, &scaled, raw_tris, crate::weld_eps(&b.body) / what.mm_per_unit, true)
-            } else {
-                crate::weld_body_mesh(&b.body, &m.positions, raw_tris, self.binary)
-            };
+            let (positions, triangles, note) = crate::weld_body_mesh(&b.body, &m.positions, &m.triangles, self.binary);
             if let Some(note) = note {
                 n.push(format!("{}: {note}", b.name));
-            } else if self.binary && !crate::has_surviving_facets(&positions, &triangles, true) {
-                n.push(format!("{}: every triangle collapsed at 32-bit float precision; no facets written", b.name));
+            } else if self.binary {
+                let survives = if what.mm_per_unit == 1.0 {
+                    crate::has_surviving_facets(&positions, &triangles, true)
+                } else {
+                    let scaled = cad_geom::export_mesh::scaled_positions(&positions, what.mm_per_unit);
+                    crate::has_surviving_facets(&scaled, &triangles, true)
+                };
+                if !survives {
+                    n.push(format!("{}: every triangle collapsed at 32-bit float precision; no facets written", b.name));
+                }
             }
             Ok((Mesh { positions, triangles, ..Mesh::default() }, n))
         })?;
@@ -110,7 +112,7 @@ impl FormatWriter for Stl {
         if !self.binary {
             return Ok((crate::stl_ascii_in(&meshes, what.name, what.mm_per_unit).into_bytes(), notes));
         }
-        let bytes = crate::stl_binary(&meshes, what.name);
+        let bytes = crate::stl_binary_in(&meshes, what.name, what.mm_per_unit);
         if crate::stl_binary_facet_count(&bytes) == 0 {
             return Err(IoError::Invalid("STL export produced no triangles at 32-bit float precision".into()));
         }

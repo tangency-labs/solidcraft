@@ -1830,6 +1830,44 @@ pub fn stl_binary(meshes: &[Mesh], name: &str) -> Vec<u8> {
     out
 }
 
+/// [`stl_binary`] scaled to a target length unit (`mm_per_unit` millimetres per unit).
+///
+/// Normals come from the millimetre vertices before scaling so small facets keep their unit
+/// normals in metres or feet, while `f32` vertex-collapse checks run on the scaled coordinates.
+pub fn stl_binary_in(meshes: &[Mesh], name: &str, mm_per_unit: f64) -> Vec<u8> {
+    if mm_per_unit == 1.0 {
+        return stl_binary(meshes, name);
+    }
+    let n: usize = meshes.iter().map(|m| cad_geom::export_mesh::mesh_triangles(m).len()).sum();
+    let mut out = Vec::with_capacity(84 + n * 50);
+    let mut header = format!("SolidCraft STL {name}").into_bytes();
+    header.resize(80, b' ');
+    out.extend_from_slice(&header);
+    out.extend_from_slice(&0u32.to_le_bytes());
+    let f32_bits = |v: Vec3| v.to_f32().map(|c| (c + 0.0).to_bits());
+    let mut written = 0u32;
+    for m in meshes {
+        for facet in cad_geom::export_mesh::scaled_mesh_facets(m, mm_per_unit) {
+            let [a, b, c] = facet.vertices;
+            let (ka, kb, kc) = (f32_bits(a), f32_bits(b), f32_bits(c));
+            if ka == kb || kb == kc || kc == ka {
+                continue;
+            }
+            for v in [facet.normal, a, b, c] {
+                for x in v.to_f32() {
+                    out.extend_from_slice(&x.to_le_bytes());
+                }
+            }
+            out.extend_from_slice(&[0, 0]);
+            written = written.saturating_add(1);
+        }
+    }
+    if let Some(count) = out.get_mut(80..84) {
+        count.copy_from_slice(&written.to_le_bytes());
+    }
+    out
+}
+
 /// ASCII STL.
 pub fn stl_ascii(meshes: &[Mesh], name: &str) -> String {
     let name: String = name.chars().filter(|c| c.is_ascii_graphic()).collect();
@@ -7929,6 +7967,52 @@ ENDSEC;END-ISO",
             MeshGrouping::Named { face_names: &collide_names, preferred_order: &[], unnamed_solid: Some("walls"), require_named_faces: false };
         let err = export_obj_grouped(&state, &[], &colliding, opts, 1000.0).unwrap_err().to_string();
         assert!(err.contains("port_1"), "{err}");
+    }
+
+    #[test]
+    fn binary_stl_in_metres_keeps_unit_normal_for_hundredths_of_a_millimetre_triangle() {
+        let tiny = Mesh {
+            positions: vec![Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.02, 0.0, 0.0), Vec3::new(0.0, 0.02, 0.0)],
+            triangles: vec![[0, 1, 2]],
+            ..Mesh::default()
+        };
+        let bytes = stl_binary_in(std::slice::from_ref(&tiny), "Tiny", 1000.0);
+        assert_eq!(stl_binary_facet_count(&bytes), 1);
+        let read_f32 = |at: usize| f32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+        let normal = [read_f32(84), read_f32(88), read_f32(92)];
+        assert_eq!(normal, [0.0, 0.0, 1.0], "normal comes from millimetre vertices before metre scaling");
+        let v1 = [read_f32(108), read_f32(112), read_f32(116)];
+        let v2 = [read_f32(120), read_f32(124), read_f32(128)];
+        assert_eq!(v1, [2.0e-5_f32, 0.0, 0.0]);
+        assert_eq!(v2, [0.0, 2.0e-5_f32, 0.0]);
+
+        // Also exercise the Format::STL_BINARY writer end-to-end on a mesh body holding that triangle.
+        let mesh_body = solidcraft_kernel::Body::from_packed_mesh(&[[0.0, 0.0, 0.0], [0.02, 0.0, 0.0], [0.0, 0.02, 0.0]], &[[0, 1, 2]], &[]).unwrap();
+        let body = solidcraft_doc::ModelBody::new("Tiny".into(), mesh_body, 1);
+        let mut state = ModelState::default();
+        state.bodies.push(body);
+        let meta = Metadata::default();
+        let req = formats::WriteRequest {
+            state: &state,
+            bodies: &[],
+            curves: &[],
+            parts: &[],
+            parts_as: PartsAs::default(),
+            name: "Tiny",
+            meta: &meta,
+            quality: MeshOptions::default(),
+            mm_per_unit: 1000.0,
+            thumbnail: None,
+        };
+        let (written, notes) = formats::Format::STL_BINARY.write(&req).unwrap();
+        assert!(notes.is_empty(), "{notes:?}");
+        assert_eq!(stl_binary_facet_count(&written), 1);
+        let written_normal = [
+            f32::from_le_bytes(written[84..88].try_into().unwrap()),
+            f32::from_le_bytes(written[88..92].try_into().unwrap()),
+            f32::from_le_bytes(written[92..96].try_into().unwrap()),
+        ];
+        assert_eq!(written_normal, [0.0, 0.0, 1.0]);
     }
 }
 

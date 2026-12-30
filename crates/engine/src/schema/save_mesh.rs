@@ -92,12 +92,14 @@ pub struct SaveMeshKeys {
     /// STL and OBJ only: output coordinate length unit, `mm` (the default), `cm`, `m`, `in` or `ft`.
     #[serde(default)]
     pub units: Option<super::file::MeshUnitsParam>,
-    /// STL and OBJ only: `body` (the default), `face` (one block per B-rep face; writes ASCII STL
-    /// for `stl`) or `named` (one block per named face group from `named_selections`).
+    /// STL and OBJ only: `body` (the default unless `named_selections` is given), `face` (one block
+    /// per B-rep face; writes ASCII STL for `stl` unless `ascii: false`) or `named` (one block per
+    /// named face group from `named_selections`, inferred when `solids` is omitted).
     #[serde(default)]
     pub solids: Option<super::file::SolidsParam>,
-    /// STL and OBJ with `solids: "named"` or `"face"`: true for every saved face-only selection on
-    /// the saved bodies, or an ordered list of selection names. Default: false.
+    /// STL and OBJ (infers `solids: "named"` when `solids` is omitted; also overrides per-face
+    /// labels with `solids: "face"`): true for every saved face-only selection on the saved bodies,
+    /// or an ordered list of selection names. Default: false.
     #[serde(default)]
     pub named_selections: Option<super::file::NamedSelectionsParam>,
 }

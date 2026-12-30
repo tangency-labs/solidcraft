@@ -403,8 +403,8 @@ pub fn read(bytes: &[u8]) -> Option<(StampedKind, Option<ExportStamp>)> {
             text.find("FILE_DESCRIPTION((").and_then(|at| strings(&text[at + "FILE_DESCRIPTION((".len()..])).map(|(list, _)| from_step(&list));
         return Some((StampedKind::Step, found.flatten()));
     }
-    let head = &bytes[..bytes.len().min(4096)];
-    if find(head, b"<svg").is_some() {
+    let head = crate::without_byte_order_mark(&bytes[..bytes.len().min(4096)]);
+    if head.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'<') && find(head, b"<svg").is_some() {
         let text = String::from_utf8_lossy(bytes);
         let block = text.find("<metadata>").and_then(|start| text[start..].find("</metadata>").map(|end| &text[start..start + end]));
         return Some((StampedKind::Svg, block.and_then(from_elements)));
@@ -655,6 +655,11 @@ mod tests {
         assert!(!safe.contains("\nv 9 9 9"), "{safe}");
         let (_, parsed) = read(safe.as_bytes()).expect("recognised as OBJ");
         assert_eq!(parsed.expect("stamped").design, "Manifold v 9 9 9 f 1 1 1");
+
+        let mut svg_named = stamp();
+        svg_named.design = "Panel <svg> frame".into();
+        let svg_in_comment = svg_named.into_obj(obj);
+        assert_eq!(read(svg_in_comment.as_bytes()), Some((StampedKind::Obj, Some(svg_named))));
 
         // Non-OBJ text and binary payloads are never misclassified as OBJ.
         assert_eq!(read(b"# solidcraft:design-hash=0123456789abcdef\n# comment only\n"), None);
