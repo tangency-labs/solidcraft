@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use solidcraft_doc::bom;
 use solidcraft_doc::drawing::{self, Drawing};
 use solidcraft_doc::ids::ObjectId;
-use solidcraft_doc::{Document, Feature, FeatureKind, Operation};
+use solidcraft_doc::{Document, EdgeRef, Feature, FeatureKind, Operation};
 use solidcraft_kernel::api::topology::TopoLoop;
 
 use super::CommandSpec;
@@ -277,7 +277,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&INSPECT_CONTRACT)
         .output(crate::schema::output_schema_for::<TimelineInspectResult>)
         .params(
-        "group: folder id → group, name, parent, features, joints; or feature: id|name → type, definition (the fields timeline.edit's set changes, with their current values; \
+        "group: folder id → group, name, parent, features, joints; or feature: id|name → type, design_units (the design's units: arithmetic without a unit, 1/4, is read in them), definition (the fields timeline.edit's set changes, with their current values; \
          a fillet's and a chamfer's always give tangent_chain), position_now?: [x,y,z] (a hole placed by expressions or at one sketch point: where they place it now; definition's position keeps the point it was made at), \
          pick_names?: {edge_names?, edge_refs?, face_names?} (the names the feature follows its picked edges and faces by, \
          as the design file stores them and timeline.export_script writes them; left out when it stores none), \
@@ -2722,6 +2722,7 @@ fn feature_info(s: &Session, f: &Feature, rolled_back: bool) -> Result<FeatureIn
         type_name: f.kind.type_name().to_string(),
         suppressed: f.suppressed,
         rolled_back,
+        design_units: s.doc.units.clone(),
         definition: def,
         position_now,
         pick_names: has_pick_names.then_some(pick_names),
@@ -3357,13 +3358,10 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             lists.flat_map(|(list, (body, points))| points.iter().map(move |p| (list, (body.clone(), *p)))).collect()
         };
         let (now_flat, was_flat) = (flat(&now), flat(&was));
-        // The name a pick has from before the edit, when the edit left the pick as it was.
+        // The name a pick has from before the edit, when the edit left the pick as it was. With each
+        // name goes where its edge was when it was named (#37158).
         let kept = |pick: &(Option<String>, cad_values::Vec3)| {
-            (now.0 == was.0)
-                .then(|| was_flat.iter().position(|(_, w)| w == pick))
-                .flatten()
-                .and_then(|k| f.edge_names.get(k))
-                .filter(|n| !n.is_empty())
+            (now.0 == was.0).then(|| was_flat.iter().position(|(_, w)| w == pick)).flatten().and_then(|k| f.edge_pick(k))
         };
         // Before the marker nothing can be named anew: only the names kept stay.
         let before = if unbuilt_before {
@@ -3372,12 +3370,13 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             s.flush_deferred_edits();
             Some(s.model.state_before(id))
         };
-        let named =
-            |exact: bool| before.as_ref().map(|st| solidcraft_doc::surface_edge_names(&s.doc, st, nf.component, &nf.kind, exact)).unwrap_or_default();
-        let fresh = named(nf.exact_box_pick);
+        let named = |exact: bool| {
+            before.as_ref().map(|st| solidcraft_doc::surface_edge_picks(&s.doc, st, nf.component, &nf.kind, exact, None)).unwrap_or_default()
+        };
+        let (fresh_refs, fresh) = named(nf.exact_box_pick);
         // Picks sent again with no body named may take a saved feature to another body
         // (`exact_box_pick`): there they are named anew.
-        let same_body = nf.exact_box_pick == f.exact_box_pick || named(f.exact_box_pick) == fresh;
+        let same_body = nf.exact_box_pick == f.exact_box_pick || named(f.exact_box_pick).1 == fresh;
         // Whether a pick sent is a saved one whose edge is still there. A Patch's loop and its edges
         // with a continuity of their own are apart, and its picks may lie on several bodies.
         let patch = matches!(nf.kind, FeatureKind::Patch { .. });
@@ -3389,21 +3388,24 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
                     on.any(|m| solidcraft_doc::naming::locate_edge(m, name, *point).is_ok())
                 })
         };
-        let names: Vec<String> = now_flat
+        let picks: Vec<(EdgeRef, String)> = now_flat
             .iter()
             .enumerate()
             .map(|(k, (list, pick))| {
-                let new = fresh.get(k).filter(|n| !n.is_empty());
+                let new = || {
+                    let name = fresh.get(k).filter(|n| !n.is_empty())?;
+                    Some((fresh_refs.get(k).cloned().unwrap_or(EdgeRef::NONE), name.clone()))
+                };
                 let old = kept(pick);
                 // A new point of a list the caller sent is named where it is now, if an edge is
                 // there. A saved point, sent or left alone, keeps its pick's edge.
                 let sent = sent_lists.get(*list).copied().unwrap_or(false);
-                let anew = sent && !old.is_some_and(|name| on_its_edge(*list, pick, name));
-                let (first, second) = if anew { (new, old) } else { (old, new) };
-                first.or(second).cloned().unwrap_or_default()
+                let anew = sent && !old.as_ref().is_some_and(|(_, name)| on_its_edge(*list, pick, name));
+                let pick = if anew { new().or(old) } else { old.or_else(new) };
+                pick.unwrap_or((EdgeRef::NONE, String::new()))
             })
             .collect();
-        nf.edge_names = if names.iter().all(String::is_empty) { Vec::new() } else { names };
+        (nf.edge_refs, nf.edge_names) = solidcraft_doc::picks_to_keep(picks);
     }
     // New or reordered flange edges (or edges re-sent at the same coordinates): their names now, so
     // each edge's own angle and height stay with the edge they were given for. On another sheet the
@@ -3642,6 +3644,8 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             nf.plain_face_names = false;
             nf.piece_face_names = solidcraft_doc::offset_face_names_one_piece(&before, &nf.kind, &nf.face_names);
         }
+    } else {
+        name_morph_references_on_their_new_bodies(s, &f, &mut nf, unbuilt_before)?;
     }
     // Hole edits refuse out-of-range drill tip angles (#9088), matching `solid.hole` while leaving
     // saved designs untouched when evaluated directly.
@@ -5386,7 +5390,7 @@ fn with_ahead(mut broken: Vec<(String, String)>, ahead: &[(String, Vec<String>)]
 }
 
 /// The edges a patch on edges, a boundary surface or an extension picks, each list with the body it is given
-/// on, in the order their names are kept (`solidcraft_doc::surface_edge_names`), after whether
+/// on, in the order their names are kept (`solidcraft_doc::surface_edge_picks`), after whether
 /// they are picked where the bodies are shown. `None` for every other kind.
 type SurfaceEdgePicks = (bool, Vec<(Option<String>, Vec<cad_values::Vec3>)>);
 
@@ -5893,6 +5897,37 @@ fn keep_from_curved_level_on_the_same_face(s: &Session, before: &Feature, after:
     if let FeatureKind::Extrude { extent, .. } = &mut after.kind {
         extent.from_curved_level = keep;
     }
+}
+
+/// A Morph edited to another base or target body, with its face points as they were: the saved name
+/// is of a face of the body it had, so the face at the point on the new body is named instead. It is
+/// left to its point where the model before the Morph isn't built, and where it had no name.
+fn name_morph_references_on_their_new_bodies(s: &mut Session, before: &Feature, after: &mut Feature, unbuilt: bool) -> Result<()> {
+    if !matches!(after.kind, FeatureKind::SurfaceMorph { .. }) {
+        return Ok(());
+    }
+    let moved: Vec<usize> = (0..after.face_names.len())
+        .filter(|&slot| {
+            let named = after.face_names.get(slot).is_some_and(|name| !name.is_empty());
+            named && after.kind.face_slot_body(slot) != before.kind.face_slot_body(slot)
+        })
+        .collect();
+    if moved.is_empty() {
+        return Ok(());
+    }
+    let names = if unbuilt {
+        Vec::new()
+    } else {
+        s.flush_deferred_edits();
+        let state = s.model.state_before(after.id);
+        solidcraft_doc::face_point_names(&s.doc, &state, &after.kind, after.component)?
+    };
+    for slot in moved {
+        if let Some(name) = after.face_names.get_mut(slot) {
+            *name = names.get(slot).cloned().unwrap_or_default();
+        }
+    }
+    Ok(())
 }
 
 /// A Scale keeps its thread-record marker through an edit or a redefine, in both directions: the
@@ -6508,6 +6543,13 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         parameters.entry("whole_curves").or_insert_with(|| json!(whole_curves));
         parameters.entry("omit_construction").or_insert_with(|| json!(omit_construction));
     }
+    // A midsurface keeps how it treats its root fillets: the steps made from its sheets rely on it.
+    if let FeatureKind::SurfaceMidsurface { bridge_root_fillets, .. } = &old.kind
+        && cid == "surface.midsurface"
+        && let Some(parameters) = params.as_object_mut()
+    {
+        parameters.entry("bridge_root_fillets").or_insert_with(|| json!(bridge_root_fillets));
+    }
     if let FeatureKind::SurfaceSweep { whole_curves, omit_construction, .. } = &old.kind
         && cid == "surface.sweep"
         && let Some(parameters) = params.as_object_mut()
@@ -7057,7 +7099,16 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     };
     trial.construct_only = false;
     trial.redefining = None;
-    let r = r?;
+    // The plane being edited is not built in the trial: asking for it as its own base fails there
+    // before the check below is reached (#3567).
+    let r = r.map_err(|e| {
+        if matches!(old.kind, FeatureKind::ConstructionPlane { .. })
+            && e.to_string().contains(&format!("construction plane `{}` is on a face", old.name))
+        {
+            return bad(cmd, format!("{} can't be built on itself: pick another plane or face", old.name));
+        }
+        e
+    })?;
     let made = r.get("feature").and_then(Value::as_u64).ok_or_else(|| match r.get("occurrences") {
         // A pattern of picked placements adds them again once and keeps no feature (#22942).
         Some(_) => bad(
@@ -7521,9 +7572,10 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         // Every edit made this way sends the picks: the same ones keep a saved feature on its body.
         slot.exact_box_pick = old.exact_box_pick && old.kind.finds_body_as(&slot.kind);
         if slot.exact_box_pick {
-            let names = solidcraft_doc::surface_edge_names(&s.doc, &s.model.state_before(id), slot.component, &slot.kind, true);
+            let before = s.model.state_before(id);
+            let (refs, names) = solidcraft_doc::surface_edge_picks(&s.doc, &before, slot.component, &slot.kind, true, Some(&old));
             if !names.is_empty() {
-                slot.edge_names = names;
+                (slot.edge_refs, slot.edge_names) = (refs, names);
             }
         }
         slot.param_names = param_names;

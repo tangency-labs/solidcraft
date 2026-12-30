@@ -16,6 +16,10 @@
 //! when several edges bound the same faces, the one between its ends' vertices. Anything those do
 //! not decide is left out and listed, never guessed.
 
+mod review;
+
+pub use review::step_read_callout_text;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use solidcore_step::p21::{self, Entity, Exchange, Param};
@@ -457,6 +461,27 @@ fn is_tolerance(e: &Entity) -> bool {
     })
 }
 
+fn is_occurrence(kind: &str) -> bool {
+    matches!(
+        kind,
+        "ANNOTATION_OCCURRENCE"
+            | "ANNOTATION_CURVE_OCCURRENCE"
+            | "ANNOTATION_FILL_AREA_OCCURRENCE"
+            | "ANNOTATION_POINT_OCCURRENCE"
+            | "ANNOTATION_SUBFIGURE_OCCURRENCE"
+            | "ANNOTATION_SYMBOL_OCCURRENCE"
+            | "ANNOTATION_TEXT_OCCURRENCE"
+            | "ANNOTATION_PLACEHOLDER_OCCURRENCE"
+            | "ANNOTATION_PLACEHOLDER_OCCURRENCE_WITH_LEADER_LINE"
+            | "DRAUGHTING_ANNOTATION_OCCURRENCE"
+            | "TESSELLATED_ANNOTATION_OCCURRENCE"
+    )
+}
+
+fn is_requirement(e: &Entity) -> bool {
+    is_tolerance(e) || is_dimension(e) || is_datum_target(e) || e.has("DATUM_FEATURE") || e.has("DATUM")
+}
+
 /// One line counting the text notes, and one counting the callouts that are only drawn: linked to
 /// no datum, tolerance or dimension, which have lines of their own.
 fn notes_and_drawings(ex: &Exchange) -> Vec<String> {
@@ -482,7 +507,7 @@ fn notes_and_drawings(ex: &Exchange) -> Vec<String> {
                     if let (Some(what), Some(drawing)) = (ref_at(2), ref_at(4))
                         && let Some(w) = ex.get(what)
                     {
-                        if is_tolerance(w) || is_dimension(w) || is_datum_target(w) || w.has("DATUM_FEATURE") || w.has("DATUM") {
+                        if is_requirement(w) {
                             semantic.insert(drawing);
                         } else if w.has("PROPERTY_DEFINITION") {
                             texts.entry(drawing).or_default().push(what);
@@ -494,17 +519,7 @@ fn notes_and_drawings(ex: &Exchange) -> Vec<String> {
                     contents.entry(*id).or_default().extend(parts);
                     drawings.push(*id);
                 }
-                "ANNOTATION_OCCURRENCE"
-                | "ANNOTATION_CURVE_OCCURRENCE"
-                | "ANNOTATION_FILL_AREA_OCCURRENCE"
-                | "ANNOTATION_POINT_OCCURRENCE"
-                | "ANNOTATION_SUBFIGURE_OCCURRENCE"
-                | "ANNOTATION_SYMBOL_OCCURRENCE"
-                | "ANNOTATION_TEXT_OCCURRENCE"
-                | "ANNOTATION_PLACEHOLDER_OCCURRENCE"
-                | "ANNOTATION_PLACEHOLDER_OCCURRENCE_WITH_LEADER_LINE"
-                | "DRAUGHTING_ANNOTATION_OCCURRENCE"
-                | "TESSELLATED_ANNOTATION_OCCURRENCE" => drawings.push(*id),
+                kind if is_occurrence(kind) => drawings.push(*id),
                 _ => {}
             }
         }

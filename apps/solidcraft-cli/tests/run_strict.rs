@@ -194,10 +194,10 @@ fn fail_on_import_warnings_stops_before_scripts_exports_and_reports() {
     assert!(control.status.success() && marker.exists(), "{}", String::from_utf8_lossy(&control.stderr));
 }
 
-/// SMLib's check of the imported parts ends after the read, so the reader's reply has no warning
-/// for a part that check fails. The strict gate waits for it and stops all the same, on a first
-/// read and on a reused import alike. The reader takes this block as it is, and the check fails
-/// the corner written 0.0005 mm off its edges (tests/step-regressions/README.md).
+/// SMLib's check of the imported parts ends after the read, so the reader itself has no warning
+/// for a part that check fails. The command waits for it and says so, and the strict gate stops,
+/// on a first read and on a reused import alike. The reader takes this block as it is, and the
+/// check fails the corner written 0.0005 mm off its edges (tests/step-regressions/README.md).
 #[test]
 fn fail_on_import_warnings_stops_on_a_part_the_import_check_fails() {
     let dir = Scratch::new();
@@ -215,18 +215,24 @@ fn fail_on_import_warnings_stops_on_a_part_the_import_check_fails() {
         Err(_) => 0,
     };
 
-    // The reader has no warning for the block: its reply alone lets the import through.
+    // The reader has no warning for the block: its reply alone, given without waiting for the
+    // check, lets the import through.
     let mut session = solidcraft_engine::Session::default();
     session.set_answers_import_checks(false);
     let opened = session.execute("doc.open", &json!({"path": part, "reuse_import": false})).unwrap();
     assert_eq!(opened["warnings"], json!([]), "{opened}");
     assert_eq!(opened["bodies"], json!(["GapVertex_b01"]), "{opened}");
 
-    // By default the command goes on with the part, and keeps the import for the next run.
+    // By default the command says so once, goes on with the part, and keeps the import for the
+    // next run, which says the same.
     let kept = dir.0.join("kept-imports");
-    let control = cli().arg("eval").arg(&part).env("SOLIDCRAFT_IMPORT_CACHE_DIR", &kept).output().unwrap();
-    assert!(control.status.success(), "{}", String::from_utf8_lossy(&control.stderr));
-    assert_eq!(kept_imports(&kept), 1, "the import is kept for the reused case");
+    for mode in ["eval", "run", "inspect"] {
+        let control = cli().arg(mode).arg(&part).env("SOLIDCRAFT_IMPORT_CACHE_DIR", &kept).output().unwrap();
+        let stderr = String::from_utf8_lossy(&control.stderr);
+        assert!(control.status.success(), "{mode}: {stderr}");
+        assert_eq!(stderr.matches(needs_repair).count(), 1, "{mode}: {stderr}");
+        assert_eq!(kept_imports(&kept), 1, "{mode}: the import is kept for the reused case");
+    }
 
     for mode in ["run", "eval", "inspect"] {
         for with_script in [false, true] {
