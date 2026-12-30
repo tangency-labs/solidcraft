@@ -19,7 +19,7 @@ use solidcraft_engine::geom::Mesh;
 use solidcraft_engine::geom::prelude::*;
 
 use crate::SolveApp;
-use crate::dialogs::{Dialog, Kind};
+use crate::dialogs::{Dialog, Kind, PointedRow};
 use crate::viewport::{Proj, projected_polygon};
 use solidcraft_theme::Tokens;
 
@@ -4142,9 +4142,9 @@ pub struct MeasureLabels {
     gap_drawn: Vec<Option<egui::Rect>>,
     /// The dragged label's offset when the button went down (while it is held).
     grab: Option<egui::Vec2>,
-    /// The offset the pointer is on in the panel (X, Y or Z as 0, 1, 2): the view then draws
-    /// only that one of the three.
-    pub(crate) hovered_axis: Option<usize>,
+    /// The row the pointer is on in the panel: the view then draws that distance alone, or the
+    /// distance with that one of its three offsets.
+    pub(crate) pointed: Option<PointedRow>,
 }
 
 impl MeasureLabels {
@@ -4257,6 +4257,10 @@ fn measure_line(
         measure_spacing(app, ui, painter, proj, sp, labels, dual);
         return;
     }
+    let show = match labels.pointed {
+        Some(PointedRow::Distance(which)) => Some(which),
+        _ => show,
+    };
     let Some((_, d, a, b)) = crate::dialogs::shown_distance(r, show) else { return };
     if !a.is_finite() || !b.is_finite() || !d.is_finite() {
         return;
@@ -4279,8 +4283,13 @@ fn measure_line(
     let rect = moved_label(proj, own, labels.offset(0));
     pick_numbers(painter, sa, sb, rect);
     crate::scenario::publish_target("measure:label", rect);
-    if app.preferences.measure_axis_distances {
-        measure_components(app, ui, painter, proj, a, b, rect, labels, dual);
+    let axes = match labels.pointed {
+        Some(PointedRow::Distance(_)) => [false; 3],
+        Some(PointedRow::Offset(axis)) => std::array::from_fn(|i| i == axis),
+        None => [app.preferences.measure_axis_distances; 3],
+    };
+    if axes.contains(&true) {
+        measure_components(app, ui, painter, proj, (a, b), rect, labels, dual, axes);
     }
     if rect != own {
         painter.line_segment([mid, rect.clamp(mid)], Stroke::new(1.0, t.manipulator));
@@ -4398,31 +4407,31 @@ fn pick_number_rects(sa: Pos2, sb: Pos2, size: egui::Vec2, label: egui::Rect) ->
 
 /// A world-axis-aligned chain between the same two measured points. Zero-length and
 /// view-aligned legs still get a label; labels move apart when their projections coincide, and
-/// the user can drag each away (`labels` 1 to 3).
+/// the user can drag each away (`labels` 1 to 3). Only the legs of `axes` are drawn; the others
+/// keep their places, so no label jumps when the pointer leaves a row of the panel.
 #[allow(clippy::too_many_arguments)]
 fn measure_components(
     app: &SolveApp,
     ui: &mut egui::Ui,
     painter: &egui::Painter,
     proj: &Proj,
-    a: Vec3,
-    b: Vec3,
+    (a, b): (Vec3, Vec3),
     total: egui::Rect,
     labels: &mut MeasureLabels,
     dual: bool,
+    axes: [bool; 3],
 ) {
     let t = Tokens::get();
     let x = Vec3::new(b.x, a.y, a.z);
     let y = Vec3::new(b.x, b.y, a.z);
     let mut occupied = vec![total];
-    for (i, (axis, start, end, color)) in [("x", a, x, t.axis_x), ("y", x, y, t.axis_y), ("z", y, b, t.axis_z)].into_iter().enumerate() {
+    let legs = [("x", a, x, t.axis_x), ("y", x, y, t.axis_y), ("z", y, b, t.axis_z)];
+    for (i, ((axis, start, end, color), shown)) in legs.into_iter().zip(axes).enumerate() {
         let color = color.lerp_to_gamma(t.text, 0.25);
         let distance = start.dist(end);
         if !distance.is_finite() {
             continue;
         }
-        // Another offset is hovered in the panel: this one keeps its place but is not drawn.
-        let shown = labels.hovered_axis.is_none_or(|hovered| hovered == i);
         let screen =
             proj.to_screen(start).zip(proj.to_screen(end)).filter(|(sa, sb)| sa.is_finite() && sb.is_finite() && (*sb - *sa).length_sq().is_finite());
         let (at, offset) = if let Some((sa, sb)) = screen {

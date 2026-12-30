@@ -117,6 +117,11 @@ holes measure together: the gap between each neighbouring pair in order along th
 whether the spacing is even (and the gap that differs when a hole is left out), and for a bolt
 circle its pitch-circle diameter and the angle between holes.
 
+Point at a row of a distance in Measure to see only that in the view: **Distance**, **Center distance**, **Min** or
+**Max** without its offsets, or the distance with just **ΔX**, **ΔY** or **ΔZ**. **Show offsets in view** hides the three
+offsets in the view until you point at one; it is the same setting as
+**Preferences › Tools › Axis distances in Measure**.
+
 Press **Keep** next to a result in Measure to keep it with the design. **Kept** below the results
 lists what the design keeps and measures it again after every change, so you need not pick the same
 faces twice. Click a row to see what it measures, rename it or pick something else. A value that

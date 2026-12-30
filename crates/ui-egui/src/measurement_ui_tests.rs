@@ -212,8 +212,9 @@ fn a_datum_plane_and_a_point_measure_their_distance() {
     assert!((d - 10.0).abs() < 1e-9, "{d}");
 }
 
-#[test]
-fn measurement_axis_distances_follow_the_upstream_centre_min_and_max_choices() {
+/// Measure of two circles on XY, radius 3 at the origin and radius 5 at (30, 40): 50 mm between the
+/// centres, 42 mm at the closest and 58 mm at the farthest.
+fn two_circles_measured() -> Harness {
     let mut h = Harness::new();
     h.app.preferences.language = "en".into();
     h.app.home.open = false;
@@ -228,6 +229,12 @@ fn measurement_axis_distances_follow_the_upstream_centre_min_and_max_choices() {
     h.app.session.selection = items;
     h.app.start("inspect.measure");
     h.call("ui.view", json!({"view":"fit"}));
+    h
+}
+
+#[test]
+fn measurement_axis_distances_follow_the_upstream_centre_min_and_max_choices() {
+    let mut h = two_circles_measured();
     let measured = result(&h).clone();
     assert!((measured["center_distance"].as_f64().unwrap() - 50.).abs() < 1e-8);
     // 50 - 3 - 5 and 50 + 3 + 5 along the line through the centres, (0.6, 0.8): the components shown
@@ -247,6 +254,8 @@ fn measurement_axis_distances_follow_the_upstream_centre_min_and_max_choices() {
     ] {
         let [x, y] = h.widget(label).unwrap_or_else(|| panic!("missing upstream distance choice: {label}"));
         h.call("ui.click", json!({"x":x,"y":y}));
+        // Under the pointer a distance is shown without its offsets (#44920).
+        h.call("ui.move", json!({"x":5,"y":5}));
         let texts = painted_text(&mut h);
         for (axis, index) in [("X", 0), ("Y", 1), ("Z", 2)] {
             let delta = measured[to][index].as_f64().unwrap() - measured[from][index].as_f64().unwrap();
@@ -554,6 +563,87 @@ fn hovering_an_offset_row_draws_only_that_offset() {
         h.frames(3);
         assert_eq!(drawn(), [true; 3]);
     }
+}
+
+/// The labels in the view: the distance's, then X, Y and Z's.
+fn drawn_labels() -> [Option<egui::Rect>; 4] {
+    ["measure:label", "measure:label:x", "measure:label:y", "measure:label:z"].map(crate::scenario::rect_of)
+}
+
+/// Puts the pointer on a row of the panel, or away from all of them, and returns the labels then
+/// drawn in the view.
+fn point_at(h: &mut Harness, row: Option<&str>) -> [Option<egui::Rect>; 4] {
+    let at = row.map_or(egui::pos2(5., 5.), |row| crate::scenario::rect_of(&format!("dialog:report:{row}")).unwrap().center());
+    h.call("ui.move", json!({"x": at.x, "y": at.y}));
+    h.frames(3);
+    drawn_labels()
+}
+
+/// With the pointer on Distance the view shows the distance alone (#44920); every label is back in
+/// its place, a dragged one too, when the pointer leaves.
+#[test]
+fn hovering_the_distance_row_hides_its_offsets_until_the_pointer_leaves() {
+    let mut h = vertex_measurement([0., 0., 0.], [3., 4., 12.]);
+    h.frames(4);
+    let from = drawn_labels()[2].unwrap().left_top() + egui::vec2(6., 4.);
+    h.call("ui.drag", json!({"x0": from.x, "y0": from.y, "x1": from.x + 90., "y1": from.y - 70., "steps": 6}));
+    let all = point_at(&mut h, None);
+    assert!(all.iter().all(Option::is_some), "{all:?}");
+    assert_eq!(point_at(&mut h, Some("distance")), [all[0], None, None, None]);
+    let texts = painted_text(&mut h);
+    assert!(!texts.iter().any(|t| ["X: ", "Y: ", "Z: "].iter().any(|axis| t.starts_with(axis))), "{texts:?}");
+    assert_eq!(point_at(&mut h, Some("ΔY")), [all[0], None, all[2], None]);
+    assert_eq!(point_at(&mut h, None), all);
+}
+
+/// Pointing at Center distance, Min or Max shows that distance alone without choosing it (#44920).
+#[test]
+fn hovering_a_distance_of_two_circles_shows_it_while_another_stays_chosen() {
+    let mut h = two_circles_measured();
+    let [x, y] = h.widget("Min").unwrap();
+    h.call("ui.click", json!({"x": x, "y": y}));
+    let chosen = |h: &Harness| match &h.app.dialog.as_ref().unwrap().kind {
+        Kind::Measure { show, .. } => *show,
+        _ => panic!("expected the Measure dialog"),
+    };
+    let own = |h: &mut Harness| {
+        let texts = painted_text(h);
+        // The view's label is painted with the panel's rows, so count what is painted twice.
+        [50., 42., 58.].map(|mm| texts.iter().filter(|t| **t == crate::prefs::show_mm(&h.app, mm, 1)).count())
+    };
+    let all = point_at(&mut h, None);
+    assert!(all.iter().all(Option::is_some));
+    assert_eq!(own(&mut h), [1, 2, 1], "Min is chosen and in the view");
+    for (row, painted) in [("center_distance", [2, 1, 1]), ("distance_mm", [1, 2, 1]), ("max", [1, 1, 2])] {
+        let drawn = point_at(&mut h, Some(row));
+        assert!(drawn[0].is_some() && drawn[1..].iter().all(Option::is_none), "{row}: {drawn:?}");
+        assert_eq!(own(&mut h), painted, "{row}");
+        assert_eq!(chosen(&h), Some(crate::dialogs::Shown::Min), "{row}: pointing chooses nothing");
+    }
+    assert_eq!(point_at(&mut h, None), all);
+}
+
+/// The switch in Measure is the one in Preferences (#44920): it hides the three offsets in the view,
+/// not their rows, and a row still shows its own while the pointer is on it.
+#[test]
+fn the_offsets_switch_in_measure_is_the_preference_and_keeps_the_rows() {
+    let mut h = vertex_measurement([0., 0., 0.], [3., 4., 12.]);
+    let all = point_at(&mut h, None);
+    press(&mut h, "measure:axis_distances");
+    assert!(!h.app.preferences.measure_axis_distances);
+    assert_eq!(point_at(&mut h, None), [all[0], None, None, None]);
+    assert_eq!(point_at(&mut h, Some("ΔZ")), [all[0], None, None, all[3]], "the rows stay, and Z shows in its own place");
+    assert_eq!(point_at(&mut h, Some("distance")), [all[0], None, None, None]);
+    assert_eq!(point_at(&mut h, None), [all[0], None, None, None]);
+    let mut restarted = crate::SolveApp::new(Default::default(), Default::default());
+    restarted.load_prefs(&h.app.prefs());
+    assert!(!restarted.preferences.measure_axis_distances, "the choice is remembered");
+    // Turned on in Preferences, it is on in Measure, where the next click turns it off again.
+    h.call("ui.prefs", json!({"open": "Tools", "measure_axis_distances": true}));
+    h.call("ui.prefs", json!({"button": "ok"}));
+    assert_eq!(point_at(&mut h, None), all);
+    press(&mut h, "measure:axis_distances");
+    assert!(!h.app.preferences.measure_axis_distances);
 }
 
 /// STL outlines are real distances even though they are not B-rep operands.
@@ -1120,6 +1210,12 @@ fn keep_saves_the_value_of_its_row_with_the_design() {
         ("max", "max_distance", "Farthest distance 1", &r["max"]),
     ];
     for (i, (row, value, name, number)) in rows.into_iter().enumerate() {
+        if row == "max" {
+            // The last row of the distances' own list is reached by scrolling it.
+            let at = crate::scenario::handle_at("measure:keep:distance_mm").unwrap();
+            h.call("ui.scroll", json!({"x":at[0],"y":at[1],"delta":-200}));
+            h.frames(28);
+        }
         press(&mut h, &format!("measure:keep:{row}"));
         assert_eq!(kept_in_design(&h).last(), Some(&(name.to_owned(), value.to_owned())), "{row}: {:?}", h.app.status);
         assert_eq!(h.app.session.undo.len(), undo + i + 1, "one undo step each");

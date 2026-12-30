@@ -2977,10 +2977,10 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             if quick != app.preferences.quick_measure {
                 let _ = app.run("view.quick_measure", json!({"on":quick}));
             }
-            let drawn = labels.hovered_axis;
-            let kept = measure_rows(app, host, result.as_ref(), of, show, (dual_units, part_axes), (spacing, enclosed), &mut labels.hovered_axis);
+            let drawn = labels.pointed;
+            let kept = measure_rows(app, host, result.as_ref(), of, show, (dual_units, part_axes), (spacing, enclosed), &mut labels.pointed);
             // The view was painted before these rows: paint it again for the new hover.
-            if labels.hovered_axis != drawn {
+            if labels.pointed != drawn {
                 host.request_repaint();
             }
             if let Some(params) = kept {
@@ -3316,16 +3316,16 @@ fn area_moment_rows(app: &SolveApp, host: &mut impl ToolBody, moments: &Value, d
 /// closed flat loop, the area inside and the perimeter. `picks`: what `r` measured.
 /// `measurement.add`'s parameters for a Keep button pressed.
 fn measure_rows(
-    app: &SolveApp,
+    app: &mut SolveApp,
     host: &mut impl ToolBody,
     r: Option<&Value>,
     picks: &[Sel],
     show: &mut Option<Shown>,
     (dual, part_axes): (&mut bool, &mut bool),
     (spacing, enclosed): (&mut bool, &mut bool),
-    hovered_axis: &mut Option<usize>,
+    pointed: &mut Option<PointedRow>,
 ) -> Option<Value> {
-    *hovered_axis = None;
+    *pointed = None;
     let before = (*spacing, *enclosed);
     let distance = r.and_then(|result| shown_distance(result, *show));
     let part = r.zip(distance).and_then(|(result, (which, ..))| shown_part_offsets(result, which));
@@ -3337,10 +3337,15 @@ fn measure_rows(
         host,
         [
             Field::toggle("dual_units", tr!("measure.dual_units"), dual).target("measure:dual_units"),
+            // The preference itself, so this switch and the one in Preferences always agree (#44920).
+            Field::toggle("axis_distances", tr!("measure.offsets_in_view"), &mut app.preferences.measure_axis_distances)
+                .with_help(tr!("settings.measure_axis_distances_help"))
+                .target("measure:axis_distances"),
             Field::toggle("spacing", tr!("measure.spacing_option"), spacing).target("measure:spacing"),
             Field::toggle("enclosed", tr!("measure.enclosed_option"), enclosed).target("measure:enclosed"),
         ],
     );
+    let app = &*app;
     // The one just turned on turns the other off.
     if *spacing && *enclosed {
         *spacing = !before.0;
@@ -3495,7 +3500,11 @@ fn measure_rows(
     if items_last {
         kept = measured_item_rows(app, host, &keep, items, *dual, false);
     }
-    *hovered_axis = hovered.and_then(|i| rows.get(i)).and_then(|row| offset_axis(&row.0));
+    *pointed = hovered.and_then(|i| rows.get(i)).and_then(|(key, .., choice, _)| match choice {
+        Some(which) => Some(PointedRow::Distance(*which)),
+        None if key == "distance" => current.map(PointedRow::Distance),
+        None => offset_axis(key).map(PointedRow::Offset),
+    });
     kept.or_else(|| keep.params(kept_as(&acted.and_then(|i| rows.get(i))?.0)?, None))
 }
 
@@ -3529,6 +3538,15 @@ pub(crate) const AXIS_OFFSETS: [&str; 3] = ["ΔX", "ΔY", "ΔZ"];
 pub(crate) fn axis_offsets(a: Vec3, b: Vec3) -> [f64; 3] {
     let delta = b - a;
     [delta.x.abs(), delta.y.abs(), delta.z.abs()]
+}
+
+/// The row of a pair the pointer is on in the Measure panel: the view then shows only that.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PointedRow {
+    /// This distance, without its offsets.
+    Distance(Shown),
+    /// The offset along this axis (0, 1, 2), beside the distance.
+    Offset(usize),
 }
 
 /// The axis (0, 1, 2) whose offset a Measure row with this key shows.
