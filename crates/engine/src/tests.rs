@@ -21149,6 +21149,36 @@ fn a_revolve_to_a_cylinder_across_its_start_goes_round_to_it() {
     assert!(rel(made, want) < 1e-6, "{made} {want}");
 }
 
+/// A revolve To a cylinder turns the same with everything leaning by the 3-4-5 triangle as upright
+/// (#42580). The cylinder, of radius 10, has its centre 30 from the axis and 90° on, so it reaches
+/// 90° + asin(10/30). The profile, 10 to 50 from the axis and 4 high, passes beside it and ends 0.05 rad
+/// past it: (50² - 10²)/2 · 4 (π/2 + asin(1/3) + 0.05) - 4 · 10² π = 8154.40 mm³.
+#[test]
+fn a_revolve_to_a_leaning_cylinder_turns_as_an_upright_one() {
+    let section = |s: &mut Session, x: [f64; 3], up: [f64; 3]| {
+        run(s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": x, "y_dir": up}, "name": "S"}));
+        run(s, "sketch.line", json!({"points": [[10, 0], [50, 0], [50, 4], [10, 4]], "closed": true}));
+        run(s, "sketch.finish", json!({}));
+    };
+    // Which way a turn about the sketch's own axis goes, from a quarter turn.
+    let mut probe = Session::default();
+    section(&mut probe, [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+    run(&mut probe, "solid.revolve", json!({"sketch": "S", "axis": "y", "angle": "90 deg"}));
+    let m = run(&mut probe, "inspect.measure", json!({}));
+    let side = if m["bodies"][0]["bbox"]["max"][1].as_f64().unwrap() > 1.0 { 1.0 } else { -1.0 };
+    let want = 4800.0 * (0.5 * PI + (1.0_f64 / 3.0).det_asin() + 0.05) - 400.0 * PI;
+    for (x, up) in [([1.0, 0.0, 0.0], [0.0, 0.0, 1.0]), ([0.8, 0.0, -0.6], [0.6, 0.0, 0.8])] {
+        let at = |a: f64, h: f64| [a * x[0] + h * up[0], 30.0 * side, a * x[2] + h * up[2]];
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"base": at(0.0, -10.0), "axis": up, "radius": 10, "height": 30, "body_name": "Round"}));
+        let round = volume(&mut s);
+        section(&mut s, x, up);
+        run(&mut s, "solid.revolve", json!({"sketch": "S", "axis": "y", "to": at(10.0, 2.0), "operation": "new"}));
+        let made = volume(&mut s) - round;
+        assert!(rel(made, want) < 1e-6, "{x:?}: {made} {want}");
+    }
+}
+
 /// A tapered extrude To a curved face ends on that face, as an untapered one does (#15820),
 /// not on a flat cap where the profile's middle meets it. A circle r 4 on XY, with or without a
 /// hole r 1.5, up to a ball R 10 at z 20. A wall r(z) = r₀ + s·z (s = tan of the taper for the

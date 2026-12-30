@@ -84,14 +84,16 @@ impl AxialTurn {
         det::atan2(self.axis.dot(p.cross(q)), p.dot(q))
     }
 
-    /// Whether the way from `p` to `q` crosses the direction [`SHORT`] of a whole turn.
+    /// Whether the way from `p` to `q` crosses the direction [`SHORT`] of a whole turn: the angle
+    /// from it jumps by more than half a turn, against the way. Two places at one angle but for
+    /// rounding, as along a ruling, can turn one way and have angles that say the other.
     fn crosses(&self, p: Point3, q: Point3) -> bool {
         let (Some(a), Some(b)) = (self.turn_from(self.last, p), self.turn_from(self.last, q))
         else {
             return false;
         };
         let on = self.between(p, q);
-        (on > 0.0 && b < a) || (on < 0.0 && b > a)
+        (on > 0.0 && a - b > PI) || (on < 0.0 && b - a > PI)
     }
 
     /// How far the curve `point` goes between its ends, searched from its places at the parameters
@@ -451,6 +453,35 @@ mod tests {
             &stations([0.0, 5.0], &knots, 2, 4),
             &[0.0, 0.5, 1.0, 3.0, 5.0]
         ));
+    }
+
+    /// Places along a ruling of a leaning cylinder have one angle but for rounding: none of them
+    /// crosses the start. The cylinder, of radius 10 along an axis that leans by the 3-4-5 triangle,
+    /// has its centre 30 off that axis at 90 degrees, so it reaches 90 degrees + asin(10/30).
+    #[test]
+    fn a_ruling_of_a_leaning_cylinder_is_no_crossing() {
+        let (x, axis) = (Vec3::new(0.8, 0.0, -0.6), Vec3::new(0.6, 0.0, 0.8));
+        let y = axis.cross(x);
+        let turn = AxialTurn::new(Vec3::new(0.0, 0.0, 0.0), axis, x).unwrap();
+        for from in 0..40 {
+            let from = f64::from(from) * 0.1;
+            let us = stations([from, from + 2.0 * PI], &[], 16, 256);
+            let vs = stations([-10.0, 10.0], &[], 16, 256);
+            let side = |[u, v]: [f64; 2]| {
+                Some(x * (10.0 * det::cos(u)) + y * (30.0 + 10.0 * det::sin(u)) + axis * v)
+            };
+            let found = turn.over_surface([&us, &vs], side).unwrap();
+            assert!(found.crossings.is_empty(), "{from}: {:?}", found.crossings);
+            let top = found
+                .tops
+                .into_iter()
+                .map(|(angle, _)| angle)
+                .fold(0.0, f64::max);
+            assert!(
+                (top - 0.5 * PI - 0.339_836_909_454_121_9).abs() < 1e-9,
+                "{from}: {top}"
+            );
+        }
     }
 
     /// No angle on the axis, none a hair before the start, and no direction from a point on the axis.
