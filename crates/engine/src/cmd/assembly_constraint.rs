@@ -95,10 +95,12 @@ fn along(s: &Session, a: &JointOrigin, b: &JointOrigin, cmd: &str) -> Result<boo
 
 /// The joint's `flip` for a rule: the way the rule fixes (a mate against, a flush along), or for a
 /// rule that fixes neither, the way the parts face now, so b is not turned over; `turn` turns it.
+/// Two datums (a plane or an axis on each side) lie along each other unless flipped, where two
+/// faces lie against each other ([`solidcraft_doc::joints::flip_of`]).
 fn facing(s: &Session, rule: &Fit, a: &JointOrigin, b: &JointOrigin, turn: bool, cmd: &str) -> Result<bool> {
     let f = match rule.flip {
         Some(f) => f,
-        None => along(s, a, b, cmd)?,
+        None => along(s, a, b, cmd)? != solidcraft_doc::joints::both_datums(&a.snap, &b.snap),
     };
     Ok(f != turn)
 }
