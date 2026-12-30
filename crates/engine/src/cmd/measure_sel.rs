@@ -72,10 +72,13 @@ fn edge_index(b: &solidcraft_doc::ModelBody, m: &Mesh, index: Option<usize>, poi
     if off < tol || b.body.is_mesh() {
         return Some(nearest);
     }
-    // A drawn line lies within the display tolerance of its curve: no edge further off is nearer.
+    // A drawn line lies within the display tolerance of its curve: no edge further off is nearer,
+    // and an exact distance larger than that allows is a nearest point missed: the drawn one stands.
     let reach = off + 2.0 * b.display_tol();
     let near = drawn.iter().copied().enumerate().filter(|(_, d)| *d <= reach);
-    near.map(|(edge, d)| (edge, exact(edge).unwrap_or(d))).min_by(|(_, x), (_, y)| x.total_cmp(y)).map(|(edge, _)| edge)
+    near.map(|(edge, d)| (edge, exact(edge).filter(|x| *x <= d + b.display_tol()).unwrap_or(d)))
+        .min_by(|(_, x), (_, y)| x.total_cmp(y))
+        .map(|(edge, _)| edge)
 }
 
 fn face_tris(m: &Mesh, f: usize) -> Vec<[Vec3; 3]> {
