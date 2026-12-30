@@ -395,6 +395,8 @@ struct OwnEndsOnly {
     key: usize,
     /// How many times its B-rep had been open to change when the watch began.
     edits: u64,
+    /// Whether every change of it is refused ([`would_change`]).
+    every: bool,
     /// Whether a blend of it was refused.
     refused: bool,
 }
@@ -446,6 +448,21 @@ pub(crate) fn refusing_ends_elsewhere<T>(
     let of = OwnEndsOnly {
         key: body_key(body),
         edits,
+        every: false,
+        refused: false,
+    };
+    watching_ends(Some(of), f)
+}
+
+/// Whether `f`, an operation on `body`, would change it; and what `f` answers. Nothing `f` makes of
+/// `body` is kept: it is put back as by [`refusing_ends_elsewhere`], and `f` is answered
+/// [`Error::ChangedMeanwhile`]. Only while the body is as it was when it had been open to change
+/// `edits` times, as there.
+pub(crate) fn would_change<T>(body: &Body, edits: u64, f: impl FnOnce() -> T) -> (T, bool) {
+    let of = OwnEndsOnly {
+        key: body_key(body),
+        edits,
+        every: true,
         refused: false,
     };
     watching_ends(Some(of), f)
@@ -480,7 +497,9 @@ pub(crate) fn refused_for_its_ends(body: &Body, edits: u64) -> bool {
         };
         let refused = of.key == body_key(body)
             && of.edits == edits
-            && (of.refused || solidcore::blend::fillet_executive::session::ends_elsewhere());
+            && (of.every
+                || of.refused
+                || solidcore::blend::fillet_executive::session::ends_elsewhere());
         if refused {
             c.set(Some(OwnEndsOnly {
                 refused: true,

@@ -209,6 +209,7 @@ use std::borrow::Cow;
 use super::p1::SplitHints;
 use crate::blend::fillet_corner::p3::FilletCorner;
 use crate::blend::fillet_custom_solver::ConstantRadiusAssistedFs;
+use crate::blend::fillet_executive::session::corners_sought_from_setbacks;
 use crate::blend::fillet_solver::edge_section::edge_section;
 use crate::blend::fillet_solver::p1::{
     FilletSolver, FilletSolverOps, FilletSolverType, FilletSurfaceGeneratorType, SeamDomain,
@@ -4264,14 +4265,15 @@ fn second_order_rail_guess(
     const OP: &str = OP_RAIL_RAIL;
     let common = face_surface(target, face, OP)?;
     let rails = rails_at_vertex(k, target, common, pairs, ends, OP)?;
-    let along = if closing.is_none() && osculating_rails_miss(rails) {
-        ignored(rails_crossing_along_edges(
-            k, target, pairs, ends, rails, OP,
-        ))?
-        .flatten()
-    } else {
-        None
-    };
+    let along =
+        if corners_sought_from_setbacks() && closing.is_none() && osculating_rails_miss(rails) {
+            ignored(rails_crossing_along_edges(
+                k, target, pairs, ends, rails, OP,
+            ))?
+            .flatten()
+        } else {
+            None
+        };
     let guess = along.unwrap_or_else(|| rails_crossing(rails, closing));
     foot_uv(k, common, guess, OP)
 }
@@ -4319,9 +4321,7 @@ fn rails_crossing_along_edges(
         let far = if from_min { ivl.max() } else { ivl.min() };
         let curve =
             edge::curve(target, e)?.ok_or_else(|| edge_without_curve_status(op, e, SM_ERR))?;
-        let held = fs
-            .station_setbacks()
-            .and_then(|setbacks| setbacks.get(index).copied());
+        let held = sought_setback(fs, index);
         for i in 0..=RAIL_GUESS_STATIONS {
             k.check_cancelled(op)?;
             let part = f64::from(i) / f64::from(RAIL_GUESS_STATIONS);
@@ -4450,9 +4450,21 @@ fn foot_uv(k: &Kernel, srf: &Surface, p: Point3, op: &'static str) -> Result<Poi
     Ok(dropped.result_uv)
 }
 
+/// How far from its edge the chamfer of `fs` stands on side `index`, where it is held at every
+/// station and corners are sought from that ([`with_corners_sought_from_setbacks`]).
+///
+/// [`with_corners_sought_from_setbacks`]: crate::blend::fillet_executive::session::with_corners_sought_from_setbacks
+fn sought_setback(fs: &FilletSolver, index: usize) -> Option<f64> {
+    if !corners_sought_from_setbacks() {
+        return None;
+    }
+    fs.station_setbacks()?.get(index).copied()
+}
+
 /// How far off `at`, a point of the edge, the ball's centre lies on side `index` of `fs`: that
 /// side's normal at `at`, as long as its offset. A chamfer held at every station sets its offsets
-/// only once it is solved: before, the normal alone, a unit long, towards the ball.
+/// only once it is solved: before, where its corners are sought from its setbacks
+/// ([`sought_setback`]), the normal alone, a unit long, towards the ball.
 ///
 /// # Errors
 /// Those of the drop and the evaluations.
@@ -4466,7 +4478,7 @@ fn ball_side(
     let side = solver_surface(fs, index, op)?;
     let base = side.base_surface();
     let uv = foot_uv(k, base, at, op)?;
-    if side.offset_distance() == 0.0 && fs.station_setbacks().is_some() {
+    if side.offset_distance() == 0.0 && sought_setback(fs, index).is_some() {
         let normal = base.evaluate_normal(k, uv, Side::Left, Side::Left)?;
         return Ok(normal * fs.orientation(index)?);
     }
@@ -4526,9 +4538,7 @@ fn rails_at_vertex(
         let in_face = side_offset - common_normal * side_offset.dot(common_normal);
         let binormal = in_face.unitize()?;
         // a chamfer held at every station stands its setback off the edge
-        let held = fs
-            .station_setbacks()
-            .and_then(|setbacks| setbacks.get(index).copied());
+        let held = sought_setback(fs, index);
         // the edge's curvature towards the rail side (either direction of travel)
         let curvature = (d2 - unit * d2.dot(unit)).dot(binormal) / d1.dot(d1);
         *slot = RailAtVertex {
@@ -4740,12 +4750,9 @@ impl FilletBrep {
             .zip(pairs)
         {
             let mut offset_distance = solver_surface(fs, index, OP)?.offset_distance().abs();
-            // Not upstream (solidcraft#43029): a chamfer held at every station has no offset until
-            // it is solved, and twice nothing along the edge is the vertex itself
             if offset_distance == 0.0 {
-                if let Some(setbacks) = fs.station_setbacks() {
-                    offset_distance = setbacks.get(index).copied().unwrap_or(0.0);
-                }
+                // twice nothing along the edge is the vertex itself
+                offset_distance = sought_setback(fs, index).unwrap_or(0.0);
             }
             let eu = solver_edgeuse(fs, index, OP)?;
             let e = eu1::edge(target, eu)?.ok_or_else(|| edge_use_without_edge(OP, eu))?;

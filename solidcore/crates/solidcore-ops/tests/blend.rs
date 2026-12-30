@@ -39853,6 +39853,16 @@ fn loft_from_circle_aside(corners: &[[f64; 2]], aside: f64) -> (Body, Vec<usize>
 
 /// [`loft_from_circle_aside`] with the polygon `height` above the circle.
 fn loft_from_circle_at(corners: &[[f64; 2]], aside: f64, height: f64) -> (Body, Vec<usize>) {
+    loft_from_circle_of(10.0, corners, [aside, 0.0], height)
+}
+
+/// [`loft_from_circle_at`] from a circle of `radius`, the polygon moved `aside` in x and y.
+fn loft_from_circle_of(
+    radius: f64,
+    corners: &[[f64; 2]],
+    aside: [f64; 2],
+    height: f64,
+) -> (Body, Vec<usize>) {
     let n = corners.len();
     let mut ends: Vec<f64> = corners.iter().map(|c| det::atan2(c[1], c[0])).collect();
     for i in 1..n {
@@ -39867,7 +39877,7 @@ fn loft_from_circle_at(corners: &[[f64; 2]], aside: f64, height: f64) -> (Body, 
             center: [0.0; 3],
             axis: [0.0, 0.0, 1.0],
             reference: [1.0, 0.0, 0.0],
-            radius: 10.0,
+            radius,
             start: a[0],
             end: a[1],
         })
@@ -39876,8 +39886,8 @@ fn loft_from_circle_at(corners: &[[f64; 2]], aside: f64, height: f64) -> (Body, 
         .map(|i| {
             let ([x0, y0], [x1, y1]) = (corners[i], corners[(i + 1) % n]);
             Curve::Line {
-                start: [x0 + aside, y0, height],
-                end: [x1 + aside, y1, height],
+                start: [x0 + aside[0], y0 + aside[1], height],
+                end: [x1 + aside[0], y1 + aside[1], height],
             }
         })
         .collect();
@@ -39886,7 +39896,7 @@ fn loft_from_circle_at(corners: &[[f64; 2]], aside: f64, height: f64) -> (Body, 
         .windows(2)
         .map(|a| {
             let (sin, cos) = det::sin_cos((a[0] + a[1]) / 2.0);
-            edge_at(&loft, [10.0 * cos, 10.0 * sin, 0.0])
+            edge_at(&loft, [radius * cos, radius * sin, 0.0])
         })
         .collect();
     (loft, foot)
@@ -40047,6 +40057,40 @@ fn the_feet_of_the_other_circle_to_polygon_lofts_chamfer() {
         assert!(
             (removed - held).abs() < held / 100.0,
             "moved hexagon by {d}: {removed} removed, not {held}"
+        );
+    }
+}
+
+/// #39098: lofts from a circle to a square beside it, whose wall on the far side is nearly upright.
+/// A chamfer round the whole foot is as wide as asked all round, on both faces, and no width is
+/// noted. With its corners sought from the setbacks alone (solidcraft#43029) the first was not
+/// closed, and one offset took 15.06, 0.27 wide at its narrowest where 1.248 was asked.
+///
+/// The wall leans in by `u = r - Q . n` over the loft's height at a foot point of normal `n`
+/// whose ruling ends at `Q`, so the triangle taken there has two sides `d` at the angle
+/// `w = atan2(height, u)`: an area `d^2 sin(w) / 2`, its centroid `d (1 + cos w) / 3` inside the
+/// foot. Summed round the foot (Pappus) that is 40.516 and 8.942; the walls' bend across the
+/// foot is within 3 in 100 of it.
+#[test]
+fn the_feet_of_lofts_with_an_upright_wall_chamfer_as_wide_as_asked() {
+    use solidcore_ops::blend::take_narrow_rim_chamfer;
+
+    all_fixes();
+    for (radius, side, aside, height, d, taken) in [
+        (10.112, 11.98, [-3.51, 4.949], 8.094, 1.248, 40.516),
+        (9.599, 7.318, [5.759, 0.0], 22.039, 0.563, 8.942),
+    ] {
+        let h = side / 2.0;
+        let square = [[h, -h], [h, h], [-h, h], [-h, -h]];
+        let (loft, foot) = loft_from_circle_of(radius, &square, aside, height);
+        let _ = take_narrow_rim_chamfer();
+        let made = chamfered_copy(&loft, &foot, d).unwrap();
+        assert_eq!(take_narrow_rim_chamfer(), None, "radius {radius}");
+        assert!(made.check(CheckLevel::All).unwrap().is_valid());
+        let removed = volume(&loft) - volume(&made);
+        assert!(
+            (removed - taken).abs() < 0.03 * taken,
+            "radius {radius}: {removed} removed, not {taken}"
         );
     }
 }
