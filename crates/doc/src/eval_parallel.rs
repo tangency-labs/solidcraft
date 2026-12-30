@@ -713,6 +713,7 @@ fn eval_component_chain(
             repair,
             lost_projections: None,
             refused_faces: None,
+            tries_cut: false,
             ms,
             state: change,
             unchecked: None,

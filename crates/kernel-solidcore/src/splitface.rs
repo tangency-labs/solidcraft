@@ -24,6 +24,7 @@ use std::f64::consts::TAU;
 
 use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_ops::eval_surface::ExactSurface;
+use solidcore_ops::eval_surface::Form;
 use solidcore_ops::eval_surface::Starts;
 use solidcore_record::brep::{self, Frame, Surface};
 use solidcore_record::{Plane, Seg2, Vec2, Vec3};
@@ -962,8 +963,10 @@ impl Measured {
     /// How far `p` is from the nearest point of the patch (its parameters kept in the patch's box,
     /// a periodic one taken round to it), and `p`'s offset along the patch's side there. A curve's
     /// wall is measured square to its `sweep`: on a wall leaning to the sweep, the point kept in
-    /// the box is on the right end line but not at the height nearest `p`.
-    fn near(&self, p: Vec3, sweep: Option<Vec3>) -> Option<(f64, f64)> {
+    /// the box is on the right end line but not at the height nearest `p`. Past a cone's tip the
+    /// nearest point is on the ruling run on through the tip, where the surface's own normal is
+    /// turned round: the side is the cone's own (`ends_at_tip`), or as the surface runs on.
+    fn near(&self, p: Vec3, sweep: Option<Vec3>, ends_at_tip: bool) -> Option<(f64, f64)> {
         let uv = self.eval.project_with(&self.starts, p, None, f64::INFINITY)?;
         let period = self.eval.domain().period;
         let mut q = [0.0; 2];
@@ -979,10 +982,27 @@ impl Measured {
             }
             q[k] = x.clamp(lo.min(hi), hi.max(lo));
         }
-        let (at, su, sv) = self.eval.derivs(q[0], q[1])?;
+        let (at, mut su, mut sv) = self.eval.derivs(q[0], q[1])?;
+        if let Some(height) = self.short_of_tip(q[1]).filter(|_| ends_at_tip) {
+            (_, su, sv) = self.eval.derivs(q[0], height)?;
+        }
         let n = su.cross(sv).normalized()?;
         let far = sweep.map_or_else(|| (p - at).len(), |s| solidcore_ops::measure::distance_to_line(a3(at), a3(s), a3(p)));
         Some((far, (p - at).dot(n) * self.sign))
+    }
+
+    /// Where height `v` of a cone is at its tip or past it: a height on the cone itself (its
+    /// radius there is 1 mm), to read the normal at, which is one all along a ruling. `None`
+    /// elsewhere, and on any other surface.
+    fn short_of_tip(&self, v: f64) -> Option<f64> {
+        // A radius no longer than this gives no normal (`normalized` refuses it).
+        const AT_TIP: f64 = 1e-9;
+        match self.eval.form() {
+            Form::Cone { radius_at_origin, slope, .. } if slope != 0.0 && radius_at_origin + v * slope <= AT_TIP => {
+                Some((1.0 - radius_at_origin) / slope)
+            }
+            _ => None,
+        }
     }
 }
 
@@ -1035,7 +1055,8 @@ impl ToolSide {
     }
 
     /// The side of `p`: its sign says which, zero on the tool (NaN where it can't be told): the
-    /// offset from the nearest patch along its side.
+    /// offset from the nearest patch along its side. A cone ends at its tip, as it cuts
+    /// ([`smlib_tools`]), so a point past the tip is outside it (#38589).
     ///
     /// Past a corner of a curve the walls meeting there are equally near, and their offsets can
     /// have opposite signs: the largest one is right. All walls run along one sweep, so seen along
@@ -1049,7 +1070,7 @@ impl ToolSide {
     /// space, which no tool has: the pieces of a continued face join smoothly, with one normal at a
     /// join.
     pub(crate) fn at(&self, p: Vec3) -> f64 {
-        let near: Vec<(f64, f64)> = self.patches.iter().filter_map(|m| m.near(p, self.sweep)).collect();
+        let near: Vec<(f64, f64)> = self.patches.iter().filter_map(|m| m.near(p, self.sweep, true)).collect();
         let least = near.iter().fold(f64::INFINITY, |d, (far, _)| d.min(*far));
         // The joint's gap, and rounding.
         let tied = least + JOINT_GAP + least * 1e-12;
@@ -1059,14 +1080,15 @@ impl ToolSide {
     /// The side of `p` that names a piece of Split Face: the offset from the first of the patches
     /// nearest `p`, a corner's walls not weighed against each other as [`ToolSide::at`] does. A
     /// saved design finds a split's pieces again by these names, so they stay what they were made
-    /// with: past a sharp corner the name can be the other side's, but always the same one.
+    /// with: past a sharp corner the name can be the other side's, but always the same one. For the
+    /// same reason a point past a cone's tip is on the side of the cone run on through it.
     fn naming(&self, p: Vec3) -> f64 {
-        self.patches.iter().filter_map(|m| m.near(p, None)).min_by(|a, b| a.0.total_cmp(&b.0)).map_or(f64::NAN, |(_, side)| side)
+        self.patches.iter().filter_map(|m| m.near(p, None, false)).min_by(|a, b| a.0.total_cmp(&b.0)).map_or(f64::NAN, |(_, side)| side)
     }
 
     /// Whether `p` lies on one of the tool's patches, within `tol` (not where it can't be told).
     fn holds(&self, p: Vec3, tol: f64) -> bool {
-        self.patches.iter().filter_map(|m| m.near(p, None)).any(|(d, _)| d <= tol)
+        self.patches.iter().filter_map(|m| m.near(p, None, true)).any(|(d, _)| d <= tol)
     }
 }
 

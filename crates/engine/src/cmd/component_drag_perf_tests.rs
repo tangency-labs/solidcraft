@@ -137,7 +137,7 @@ impl Rng {
 }
 
 fn joint(id: u64, a: u64, b: u64, suppressed: bool) -> Joint {
-    let at = |o| JointOrigin::new(o, Snap::Point { point: Vec3::ZERO, z: None, x: None });
+    let at = |o| JointOrigin::new(o, Snap::Point { point: Vec3::ZERO, z: None, x: None, slot_faces: None });
     Joint {
         id,
         name: format!("J{id}"),
