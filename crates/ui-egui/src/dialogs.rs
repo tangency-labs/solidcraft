@@ -2245,6 +2245,7 @@ impl Dialog {
         // text it edits, not its path.)
         // A new Hole opened on selected sketch points (and no face) places at them: it starts in
         // Multiple placement with the points, as a click on a point with no face under it does (#3634).
+        // A selected sketch stands for the points it is drilled at (#18118).
         let hole_points = hole_preselected_points(s, &d, &s.selection);
         if !hole_points.is_empty() {
             set_hole_placement(&mut d, true);
@@ -3666,6 +3667,9 @@ impl Dialog {
             self.pick(s, Sel::Feature { id });
             return true;
         }
+        if self.pick_hole_sketch(s, id) {
+            return true;
+        }
         use crate::dialogs_surface::Surf;
         let sections = matches!(self.kind, Kind::Loft { .. } | Kind::Surface(Surf::Loft { .. }));
         let one_sketch = matches!(
@@ -3749,6 +3753,33 @@ impl Dialog {
         self.focus = true;
         self.error = None;
         self.sync_thread(s);
+        true
+    }
+
+    /// A sketch clicked in the Browser or History while a Hole waits for its place gives it the
+    /// sketch's points and circle centres, in Multiple placement (#18118), as a sketch selected
+    /// before the command does. Points already picked stay. False when the hole takes none.
+    fn pick_hole_sketch(&mut self, s: &Session, id: u64) -> bool {
+        let multiple = self.active == 0 && self.editing.is_none() && matches!(&self.kind, Kind::Hole { opts, .. } if opts.multiple);
+        if !multiple && (self.editing.is_some() || !single_hole_takes_free_points(self)) {
+            return false;
+        }
+        let points = hole_points_of_sketch(s, id);
+        if points.is_empty() {
+            return false;
+        }
+        set_hole_placement(self, true);
+        let Some(input) = self.inputs.first_mut() else { return false };
+        for point in points {
+            if !input.items.contains(&point) {
+                input.items.push(point);
+            }
+        }
+        self.drag_undo.picked();
+        self.awaiting_pick = false;
+        self.pick_refused = None;
+        self.focus = true;
+        self.error = None;
         true
     }
 
@@ -6137,21 +6168,34 @@ fn set_hole_placement(d: &mut Dialog, multiple: bool) {
 }
 
 /// The sketch points a new Single Hole opens on, as a Multiple placement's Points input takes them
-/// (`sketch:id`): every selected sketch point, when the selection holds no face (a face keeps
-/// Single placement on it). Empty for any other dialog.
+/// (`sketch:id`): every selected sketch point, and the points and circle centres of every selected
+/// sketch, when the selection holds no face (a face keeps Single placement on it). Empty for any
+/// other dialog.
 fn hole_preselected_points(s: &Session, d: &Dialog, selection: &[Sel]) -> Vec<Sel> {
     if !single_hole_takes_free_points(d) || d.editing.is_some() || selection.iter().any(|x| matches!(x, Sel::Face { .. })) {
         return Vec::new();
     }
-    selection
-        .iter()
-        .filter(|x| !is_wire_point(s, x))
-        .filter_map(|x| match x {
-            Sel::SketchPoint { id } if id.contains(':') => Some(x.clone()),
-            Sel::ExternalSketchPoint { sketch, id } => Some(Sel::SketchPoint { id: format!("{sketch}:{id}") }),
-            _ => None,
-        })
-        .collect()
+    let mut points: Vec<Sel> = Vec::new();
+    for x in selection.iter().filter(|x| !is_wire_point(s, x)) {
+        let taken = match x {
+            Sel::SketchPoint { id } if id.contains(':') => vec![x.clone()],
+            Sel::ExternalSketchPoint { sketch, id } => vec![Sel::SketchPoint { id: format!("{sketch}:{id}") }],
+            Sel::Feature { id } => hole_points_of_sketch(s, *id),
+            _ => Vec::new(),
+        };
+        for point in taken {
+            if !points.contains(&point) {
+                points.push(point);
+            }
+        }
+    }
+    points
+}
+
+/// The Points picks a whole sketch `id` stands for in a Multiple hole: what `solid.hole` drills at
+/// when it is given the sketch alone. None when it is no sketch.
+fn hole_points_of_sketch(s: &Session, id: u64) -> Vec<Sel> {
+    solidcraft_engine::cmd::sketch_hole_points(s, id).into_iter().map(|point| Sel::SketchPoint { id: format!("{id}:{point}") }).collect()
 }
 
 /// Does a click on a sketch point with no face under the cursor start Multiple placement with

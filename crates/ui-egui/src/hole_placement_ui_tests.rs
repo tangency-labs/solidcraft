@@ -646,6 +646,59 @@ fn a_hole_opened_on_a_selected_sketch_point_starts_in_multiple_placement_at_it()
     assert!(matches!(&d.kind, Kind::Hole { opts, .. } if !opts.multiple), "a selected face keeps Single placement: {:?}", d.kind);
 }
 
+/// A sketch selected before Hole starts, or clicked in the Browser while the hole waits for its
+/// place, gives the hole its points and circle centres (#18118). Each can be taken out again, and
+/// the holes follow the sketch.
+#[test]
+fn a_hole_takes_the_points_of_a_selected_sketch() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+    h.app.run("sketch.create", json!({"plane": "XY", "offset": 20, "name": "Bolts"})).unwrap();
+    h.app.run("sketch.point", json!({"point": [8, 8]})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center": [32, 8], "radius": 2, "id": "a"})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center": [32, 22], "radius": 2, "id": "b"})).unwrap();
+    h.app.run("sketch.line", json!({"points": [[4, 25], [12, 25]]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let sketch = h.app.session.doc.find_feature("Bolts").unwrap().id;
+    let picks = |h: &Harness| -> Vec<String> {
+        let d = h.app.dialog.as_ref().unwrap();
+        assert!(matches!(&d.kind, Kind::Hole { opts, .. } if opts.multiple), "{:?}", d.kind);
+        d.inputs[0].items.iter().map(|x| if let Sel::SketchPoint { id } = x { id.clone() } else { panic!("{x:?}") }).collect()
+    };
+    let centre = |id: &str| format!("{sketch}:{id}.center");
+
+    // Started with nothing selected, a click on the sketch in the Browser or History gives the
+    // points; a second click adds none twice.
+    h.app.session.selection.clear();
+    h.app.start("solid.hole");
+    for _ in 0..2 {
+        assert!(h.app.dialog.as_mut().unwrap().pick_sketch(&h.app.session, sketch));
+        assert_eq!(picks(&h).len(), 3, "{:?}", picks(&h));
+    }
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.step(&json!({"key": "Escape"})).unwrap();
+    assert!(h.app.dialog.is_none());
+
+    h.app.session.selection = vec![Sel::Feature { id: sketch }];
+    h.app.start("solid.hole");
+    h.frames(2);
+    let all = picks(&h);
+    assert!(all.len() == 3 && all.contains(&centre("a")) && all.contains(&centre("b")), "the line's ends are no places for holes: {all:?}");
+    // The dialog waits for its next pick, so the points are made the active row again.
+    let d = h.app.dialog.as_mut().unwrap();
+    d.active = 0;
+    d.pick(&h.app.session, Sel::SketchPoint { id: centre("b") });
+    assert_eq!(picks(&h).len(), 2, "one point is taken out");
+    h.step(&json!({"key": "Enter"})).unwrap();
+    assert!(h.app.dialog.is_none(), "OK closed the dialog: {:?}", h.app.dialog.as_ref().map(|d| &d.error));
+    let open = |h: &Harness| [[8.0, 8.0], [32.0, 8.0], [32.0, 22.0], [25.0, 15.0]].map(|[x, y]| !solid_at(h, Vec3::new(x, y, 15.0)));
+    assert_eq!(open(&h), [true, true, false, false]);
+    h.app.run("sketch.edit", json!({"sketch": sketch})).unwrap();
+    h.app.run("sketch.move", json!({"entities": ["a"], "translate": [-7, 7]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    assert_eq!(open(&h), [true, false, false, true], "the hole follows its circle");
+}
+
 #[test]
 fn select_other_offers_the_centre_and_the_face_as_picked() {
     let (mut h, centre) = block_with_circle();

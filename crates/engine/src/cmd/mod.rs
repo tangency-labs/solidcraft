@@ -244,6 +244,7 @@ pub(crate) use features::profiles as feature_profiles;
 pub use features::root_placements;
 pub use features::shown_scope;
 pub use features::shown_scope_for;
+pub use features::sketch_hole_points;
 pub use features::sketch_join_target;
 pub(crate) use features::sketch_key;
 pub(crate) use features::sketch_profiles as feature_sketch_profiles;
