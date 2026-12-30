@@ -218,6 +218,7 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         "solid.fillet" => &[("edges", Picks), ("faces", Picks), ("between_faces", Picks), ("start", Plane), ("setbacks", Picks), ("body", Body)],
         "solid.chamfer" => &[("edges", Picks), ("body", Body)],
         "solid.vertex_chamfer" => &[("vertices", Picks), ("body", Body)],
+        "solid.move_edge" => &[("edges", Picks), ("translate", Delta), ("body", Body)],
         // Press-in hardware drills its mounting hole as a hole does (`features::hole_with`).
         "solid.hole" | "sheet.hardware" => {
             &[("position", Pick), ("references", Picks), ("direction", PrimitiveAxis), ("body", Body), ("targets", Body), ("participants", Body)]
@@ -2873,6 +2874,7 @@ fn world_vectors(cmd: &str) -> &'static [(&'static str, &'static str, bool)] {
         }
         "solid.draft" | "solid.rib" | "solid.web" => &[("/pull", "/pull", false)],
         "solid.dogbone" => &[("/along", "/along", false)],
+        "solid.move_edge" => &[("/translate", "/translate", false)],
         "plastic.boss" | "plastic.snap_fit" | "plastic.rest" => {
             &[("/direction", "/direction", false), ("/hook", "/hook", false), ("/along", "/along", false)]
         }

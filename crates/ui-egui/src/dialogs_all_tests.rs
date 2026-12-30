@@ -1285,6 +1285,15 @@ form_case!(revolve, "solid.revolve", ["Angle", "Direction", "Type"]);
 form_case!(shell, "solid.shell", ["Thickness", "Direction"]);
 form_case!(draft, "solid.draft", ["Angle"]);
 form_case!(dogbone, "solid.dogbone", ["Bit diameter", "Style", "Largest angle"]);
+/// The window starts with three distances of 0, which move nothing: one is typed first.
+#[test]
+fn move_edge() {
+    check_form_with("solid.move_edge", &["X Distance", "Y Distance", "Z Distance"], &[], |d| {
+        if let Kind::MoveEdge(k) = &mut d.kind {
+            k.translate[0] = "0.2".into();
+        }
+    });
+}
 form_case!(
     living_hinge,
     "solid.living_hinge",
@@ -8871,4 +8880,46 @@ fn command_registry_requires_classified_tool_modes_and_inputs() {
     for note in report {
         eprintln!("Viewport registration: {note}");
     }
+}
+
+/// Move Edge from a picked edge: the typed distances reach the command in the design's unit, and
+/// Edit Feature brings the edge and the distances back. The 40 x 24 x 10 mm block's end face leans
+/// out by 0.2 in = 5.08 mm over its 10 mm: 5.08 x 10 x 24 / 2 mm³ more.
+#[test]
+fn move_edge_takes_a_picked_edge_and_comes_back_for_editing() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length":40,"width":24,"height":10})).unwrap();
+    h.app.run("document.units", json!({"units":"in"})).unwrap();
+    h.app.start("solid.move_edge");
+    let edge = crate::dialogs::edge_sel_on(&h.app.session, None, Vec3::new(40.0, 12.0, 10.0)).unwrap();
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs[0].items = vec![edge];
+    // No distance yet: OK waits, and nothing is sent that could be refused.
+    let waiting = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap_err();
+    assert_eq!(waiting, "Type how far the edge moves");
+    let d = h.app.dialog.as_mut().unwrap();
+    let crate::dialogs::Kind::MoveEdge(k) = &mut d.kind else { panic!("no Move Edge window") };
+    k.translate[0] = "0.2".into();
+    for (command, params) in apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap() {
+        assert_eq!(command, "solid.move_edge");
+        h.app.run(&command, params).unwrap();
+    }
+    crate::dialogs::cancel(&mut h.app);
+    let volume = |h: &mut Harness| h.app.run("inspect.measure", json!({})).unwrap()["total"]["volume_mm3"].as_f64().unwrap();
+    let made = volume(&mut h);
+    assert!((made - (9600.0 + 609.6)).abs() < 1e-6, "{made}");
+    let id = h.app.session.doc.features.last().unwrap().id;
+    h.app.edit_feature(id);
+    let d = h.app.dialog.as_mut().unwrap();
+    assert_eq!(d.inputs[0].items.len(), 1);
+    let crate::dialogs::Kind::MoveEdge(k) = &mut d.kind else { panic!("no Move Edge window") };
+    // Up 4 mm instead: the top rises over 40 mm, 40 x 24 x 4 / 2 mm³ more.
+    k.translate = ["0 mm".into(), "0 mm".into(), "4 mm".into()];
+    let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    crate::dialogs::roll_marker(&mut h.app, None).unwrap();
+    for (command, params) in commands {
+        h.app.run(&command, params).unwrap();
+    }
+    let edited = volume(&mut h);
+    assert!((edited - (9600.0 + 1920.0)).abs() < 1e-6, "{edited}");
 }

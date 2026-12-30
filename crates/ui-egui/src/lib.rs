@@ -105,6 +105,7 @@ pub mod dialogs_living_hinge;
 pub mod dialogs_midsurface;
 pub mod dialogs_motion;
 pub mod dialogs_move;
+pub mod dialogs_move_edge;
 mod dialogs_new_component;
 pub mod dialogs_offset_curve;
 pub mod dialogs_package;

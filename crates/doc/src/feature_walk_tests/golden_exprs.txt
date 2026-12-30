@@ -84,6 +84,12 @@ dogbone
     Gap = dogbone.gap (Length)
     Largest Angle = dogbone.max_angle (Angle)
   expressions: dogbone.diameter, dogbone.gap, dogbone.max_angle
+move_edge
+  inputs:
+    X distance = move_edge.x (Length)
+    Y distance = move_edge.y (Length)
+    Z distance = move_edge.z (Length)
+  expressions: move_edge.x, move_edge.y, move_edge.z
 frame_gusset
   inputs:
     Angle = gusset1.angle (Angle)

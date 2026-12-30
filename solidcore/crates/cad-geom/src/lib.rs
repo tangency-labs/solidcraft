@@ -53,6 +53,7 @@ pub mod dimension_snap;
 pub mod disjoint;
 pub mod drawing_break;
 pub mod edge_ends;
+pub mod edge_move;
 pub mod edge_sides;
 pub mod eigen;
 pub mod ellipse_distance;

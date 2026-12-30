@@ -20,6 +20,8 @@ surface_tspline_replace
   remap_bodies: sewn.body
 dogbone
   remap_bodies: body
+move_edge
+  remap_bodies: body
 frame_gusset
   remap_refs: supports[0].member.feature, supports[0].plane.base.base.feature, supports[1].plane.base.base.feature
 frame_joint_plate

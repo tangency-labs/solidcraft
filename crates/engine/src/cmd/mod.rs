@@ -400,6 +400,7 @@ mod model_selection;
 pub(crate) mod motion;
 mod motion_simulate;
 pub mod motion_warm;
+mod move_edge;
 mod named_selection;
 mod net_edits;
 mod notes;
@@ -1070,6 +1071,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(dogbone::COMMANDS.iter());
     v.extend(parting_draft::COMMANDS.iter());
     v.extend(vertex_chamfer::COMMANDS.iter());
+    v.extend(move_edge::COMMANDS.iter());
     v.extend(features_more::COMMANDS.iter());
     v.extend(family("cam"));
     v.extend(cell_grid::COMMANDS.iter());

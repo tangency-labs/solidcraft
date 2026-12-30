@@ -1871,6 +1871,16 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         body: Option<BodyName>,
     },
+    /// A straight edge between two flat faces moved parallel to itself, the faces tilting with it.
+    /// See `crate::move_edge`.
+    MoveEdge {
+        /// A reference point on the edge (it re-finds the nearest edge); one.
+        edges: Vec<Position>,
+        #[walk(length = ["X distance", "Y distance", "Z distance"])]
+        translate: [Expr; 3],
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        body: Option<BodyName>,
+    },
     Box {
         /// The box's lowest corner, or its centre when `centred` is set.
         #[serde(with = "point_expr")]
@@ -7014,6 +7024,7 @@ impl FeatureKind {
             FeatureKind::Chamfer { .. } => "ChamferFeature",
             FeatureKind::VertexChamfer { .. } => "VertexChamferFeature",
             FeatureKind::Dogbone { .. } => "DogboneFeature",
+            FeatureKind::MoveEdge { .. } => "MoveEdgeFeature",
             FeatureKind::Box { .. } => "BoxFeature",
             FeatureKind::Cylinder { .. } => "CylinderFeature",
             FeatureKind::Sphere { .. } => "SphereFeature",
@@ -7140,6 +7151,7 @@ impl FeatureKind {
             FeatureKind::Chamfer { .. } => "chamfer",
             FeatureKind::VertexChamfer { .. } => "vertex_chamfer",
             FeatureKind::Dogbone { .. } => "dogbone",
+            FeatureKind::MoveEdge { .. } => "move_edge",
             FeatureKind::Box { .. } => "box",
             FeatureKind::Cylinder { .. } => "cylinder",
             FeatureKind::Sphere { .. } => "sphere",
@@ -7261,6 +7273,7 @@ impl FeatureKind {
             "FilletFeature" => "fillet",
             "ChamferFeature" => "chamfer",
             "VertexChamferFeature" => "vertex_chamfer",
+            "MoveEdgeFeature" => "move_edge",
             "DogboneFeature" => "dogbone",
             "BoxFeature" => "box",
             "CylinderFeature" => "cylinder",
@@ -7393,6 +7406,7 @@ impl FeatureKind {
             FeatureKind::Chamfer { .. } => DefaultFeatureKind::Chamfer,
             FeatureKind::VertexChamfer { .. } => DefaultFeatureKind::VertexChamfer,
             FeatureKind::Dogbone { .. } => DefaultFeatureKind::Dogbone,
+            FeatureKind::MoveEdge { .. } => DefaultFeatureKind::MoveEdge,
             FeatureKind::Box { .. } => DefaultFeatureKind::Box,
             FeatureKind::Cylinder { .. } => DefaultFeatureKind::Cylinder,
             FeatureKind::Sphere { .. } => DefaultFeatureKind::Sphere,
@@ -7666,6 +7680,7 @@ define_default_feature_kinds!(
     Chamfer => ("Chamfer", "feature_name.Chamfer", Some("ui.chamfer")),
     VertexChamfer => ("VertexChamfer", "feature_name.VertexChamfer", None),
     Dogbone => ("Dogbone", "feature_name.Dogbone", Some("cmd.solid_dogbone")),
+    MoveEdge => ("MoveEdge", "feature_name.MoveEdge", Some("cmd.solid_move_edge")),
     Box => ("Box", "feature_name.Box", Some("ui.box")),
     Cylinder => ("Cylinder", "feature_name.Cylinder", Some("ui.cylinder")),
     Sphere => ("Sphere", "feature_name.Sphere", Some("ui.sphere")),

@@ -51,6 +51,7 @@ fn classify_kind_mode(kind: &FeatureKind) -> Option<KindFrameMode> {
         | FeatureKind::DeleteFace { .. }
         | FeatureKind::Dome { .. }
         | FeatureKind::Dogbone { .. }
+        | FeatureKind::MoveEdge { .. }
         | FeatureKind::TransformFace { .. }
         | FeatureKind::Boss { .. }
         | FeatureKind::Lip { .. }
@@ -105,6 +106,7 @@ pub(super) fn feature_body_field(kind: &FeatureKind) -> Option<&BodyName> {
         | FeatureKind::DeleteFace { body, .. }
         | FeatureKind::Dome { body, .. }
         | FeatureKind::Dogbone { body, .. }
+        | FeatureKind::MoveEdge { body, .. }
         | FeatureKind::Draft { body, .. }
         | FeatureKind::ReplaceFace { body, .. }
         | FeatureKind::Boss { body, .. }
@@ -804,6 +806,7 @@ pub(super) fn prepare_brought_kind(kind: &mut FeatureKind, info: &BroughtExterna
         | FeatureKind::DeleteFace { body, .. }
         | FeatureKind::Dome { body, .. }
         | FeatureKind::Dogbone { body, .. }
+        | FeatureKind::MoveEdge { body, .. }
         | FeatureKind::Draft { body, .. }
         | FeatureKind::ReplaceFace { body, .. }
         | FeatureKind::Boss { body, .. }

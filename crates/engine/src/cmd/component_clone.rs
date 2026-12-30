@@ -767,6 +767,7 @@ fn picked_face_body(kind: &mut FeatureKind) -> Option<&mut Option<BodyName>> {
         | FeatureKind::Dome { body, .. }
         | FeatureKind::Draft { body, .. }
         | FeatureKind::Dogbone { body, .. }
+        | FeatureKind::MoveEdge { body, .. }
         | FeatureKind::OffsetFace { body, .. }
         | FeatureKind::DeleteFace { body, .. }
         | FeatureKind::ReplaceFace { body, .. }
@@ -790,7 +791,7 @@ pub(crate) fn edited_body_live(model: &solidcraft_doc::Model, id: u64) -> Option
 
 /// The body a fillet, chamfer or dogbone that names none rounded, where it changed only that one.
 fn edited_blend_body(origin: &Source<'_>, f: &Feature) -> Option<String> {
-    matches!(f.kind, FeatureKind::Fillet { .. } | FeatureKind::Chamfer { .. } | FeatureKind::Dogbone { .. })
+    matches!(f.kind, FeatureKind::Fillet { .. } | FeatureKind::Chamfer { .. } | FeatureKind::Dogbone { .. } | FeatureKind::MoveEdge { .. })
         .then(|| origin.model.edited_body(f.id))
         .flatten()
 }

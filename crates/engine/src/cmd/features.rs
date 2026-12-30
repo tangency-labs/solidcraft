@@ -1706,7 +1706,10 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     stable_patch_loops(s, &mut kind);
     // Blends remember where their edges sat, to find them again after upstream edits.
     let (refs, names) = match &kind {
-        FeatureKind::Fillet { edges, body, .. } | FeatureKind::Chamfer { edges, body, .. } | FeatureKind::Dogbone { edges, body, .. }
+        FeatureKind::Fillet { edges, body, .. }
+        | FeatureKind::Chamfer { edges, body, .. }
+        | FeatureKind::Dogbone { edges, body, .. }
+        | FeatureKind::MoveEdge { edges, body, .. }
             if !edges.is_empty() =>
         {
             let st = s.model.state();
@@ -4295,6 +4298,7 @@ pub(super) fn edge_points(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks
     let verb = match cmd {
         "solid.chamfer" => "chamfer",
         "solid.dogbone" => "relieve",
+        "solid.move_edge" => "move",
         _ => "round",
     };
     // A fillet or chamfer with tangent propagation blends each picked edge's whole tangent chain,

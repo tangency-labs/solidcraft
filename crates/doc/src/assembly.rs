@@ -901,6 +901,7 @@ impl FeatureKind {
             self,
             FeatureKind::EditFace { .. }
                 | FeatureKind::TransformFace { .. }
+                | FeatureKind::MoveEdge { .. }
                 | FeatureKind::Draft { .. }
                 | FeatureKind::OffsetFace { .. }
                 | FeatureKind::Split { .. }
@@ -921,7 +922,8 @@ impl FeatureKind {
             | FeatureKind::EditFace { body, .. }
             | FeatureKind::TransformFace { body, .. }
             | FeatureKind::Draft { body: Some(body), .. }
-            | FeatureKind::OffsetFace { body: Some(body), .. } => {
+            | FeatureKind::OffsetFace { body: Some(body), .. }
+            | FeatureKind::MoveEdge { body: Some(body), .. } => {
                 vec![body.as_ref()]
             }
             FeatureKind::Split { body, tool, .. } => std::iter::once(body.as_ref()).chain(tool.iter().map(|t| t.body.as_ref())).collect(),
@@ -1231,6 +1233,11 @@ impl FeatureKind {
             if linear_determinant(m) < 0.0 {
                 rotate_axis.0 = -rotate_axis.0;
             }
+        }
+        if let FeatureKind::MoveEdge { translate, .. } = self
+            && m[..3] != IDENTITY[..3]
+        {
+            map_vector_expr(m, translate);
         }
         // So does a Move of bodies: its `translate` is how far the bodies go, in the frame it is
         // in, not a point.
