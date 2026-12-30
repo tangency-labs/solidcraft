@@ -1831,6 +1831,29 @@ mod tests {
     }
 
     #[test]
+    fn a_submenu_that_fits_the_window_shows_every_row_at_its_bottom_edge() {
+        let ctx = crate::test_support::context();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(640.0, 300.0));
+        let id = egui::Id::unique("submenu-at-the-bottom");
+        let children: Vec<_> = ["a", "b", "c", "d"].map(|name| Item::action(name, name, "")).into();
+        let items = [Item::submenu("more", "More", "", children.clone())];
+        let frame = |events| {
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                Menu::popup(ui.ctx(), id, MenuAnchor::Point(screen.right_bottom()), &items, false);
+            });
+            output.textures_delta.clear();
+        };
+        frame(vec![]);
+        Menu::set_cursor(&ctx, id, 0, Some(0));
+        frame(key(egui::Key::ArrowRight));
+        frame(vec![]);
+        frame(vec![]);
+        let shown = Menu::level_rect(&ctx, id, 1).unwrap();
+        assert!(screen.contains_rect(shown), "{shown:?}");
+        assert!(shown.height() >= Menu::height(&children) - 0.5, "{} of {} points", shown.height(), Menu::height(&children));
+    }
+
+    #[test]
     fn flyouts_open_right_of_their_row_and_flip_left_only_without_room() {
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 600.0));
         let size = vec2(200.0, 100.0);
