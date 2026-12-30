@@ -826,9 +826,48 @@ pub const STATION_STEP: f64 = 1.0e-12;
 pub const STATION_ROUNDING_ULPS: f64 = 64.0;
 
 /// The Newton steps a station's solve takes at most: once with the supports' partials as their
-/// nets give them and, where those are spent and a support is a sphere, once more with the
-/// sphere's own ([`on_sphere`]).
-const STATION_STEPS: usize = 50;
+/// nets give them; where those are spent and a support is a sphere, once more with the sphere's
+/// own ([`on_sphere`]); and where the residual is then within the tolerance, the last step no more
+/// than [`STATION_WANDER`] and still no stop met, once more with the nets' derivatives from the
+/// differences of their control points ([`DifferencedSpans::Every`]).
+///
+/// The last is for a ball almost as large as the hollow it rolls in. Its centre is then near the
+/// support's focal curve, where the feet move `1 / (1 - r k)` times as far as the centre does (`k`
+/// the support's curvature), and so does whatever rounding the support's normal has. The basis
+/// functions' derivatives on a span of length `h` round the slope by the rounding of the
+/// coordinates over `h`: beside a corner of 63 spans of 0.058, 24 from the origin and of radius 2,
+/// a ball of 1.98 has a residual of 2e-13 and steps that wander at 1e-11 for ever, though the feet
+/// are found. The control points' differences have no such rounding, and the solve goes on to a
+/// stop of its own, so the feet's error stays the one
+/// [`super::recertify::precision_floor`] counts. A station that meets a stop before keeps its feet.
+pub(super) const STATION_STEPS: usize = 50;
+
+/// The last step, relative as [`STATION_STEP`], of a station that stands at its root and only
+/// wanders at its rounding. One that has no root within the tolerance takes steps the size of the
+/// square root of what it misses by, above this for a miss past rounding, and is refused at once.
+/// It decides only whether the solve goes on, not where it stops.
+const STATION_WANDER: f64 = 1.0e-7;
+
+/// [`STATION_WANDER`] of a station a round is built on. The stations between, where the round is
+/// read later, wander up to ten times as far: a round is built on its stations only with that
+/// room left, and otherwise as where one of them does not solve.
+const STATION_WANDER_BUILT: f64 = 5.0e-10;
+
+/// The largest knot, as an absolute value, of each foot parameter on the supports' nets (0 where
+/// a support has none).
+fn knot_reach(k: &Kernel, faces: [&Surface; 2]) -> Result<[f64; 4]> {
+    let mut reach = [0.0_f64; 4];
+    for (f, two) in faces.iter().zip(reach.chunks_exact_mut(2)) {
+        let Some(b) = as_b_spline(k, f)? else {
+            continue;
+        };
+        let n = Nurbs::of(&b)?;
+        for (far, knots) in two.iter_mut().zip([&n.u, &n.v]) {
+            *far = knots.iter().fold(0.0_f64, |a, &x| smax(a, x.abs()));
+        }
+    }
+    Ok(reach)
+}
 
 /// The centre and radius of a support that is a sphere.
 fn sphere_of(s: &Surface) -> Option<(Vec3, f64)> {
@@ -972,6 +1011,20 @@ pub fn surface_partials_pinned(
     lk: usize,
     sides: [i32; 2],
 ) -> Result<Partials<f64>> {
+    surface_partials_by(k, s, uv, pin, lk, sides, k.contact_readings().differenced())
+}
+
+/// [`surface_partials_pinned`], a net's derivatives from the differences of its control points on
+/// the spans `spans`.
+fn surface_partials_by(
+    k: &Kernel,
+    s: &Surface,
+    uv: Point2,
+    pin: Point2,
+    lk: usize,
+    sides: [i32; 2],
+    spans: DifferencedSpans,
+) -> Result<Partials<f64>> {
     if lk > MAX_K {
         return Err(SolidError::blend(
             OP,
@@ -988,19 +1041,10 @@ pub fn surface_partials_pinned(
         let at = |x: f64, p: f64, side: i32| if side == 0 { x } else { p };
         let ku = sided_span(&n.u, n.p, n.nu, at(uv.x, pin.x, sides[0]), sides[0]);
         let kv = sided_span(&n.v, n.q, n.nv, at(uv.y, pin.y, sides[1]), sides[1]);
-        let readings = k.contact_readings();
         if lk > 0 && on_sliver_span(&n, ku, kv) {
-            readings.note_sliver();
+            k.contact_readings().note_sliver();
         }
-        return Ok(nurbs_partials_by(
-            &n,
-            readings.differenced(),
-            ku,
-            kv,
-            uv.x,
-            uv.y,
-            lk,
-        ));
+        return Ok(nurbs_partials_by(&n, spans, ku, kv, uv.x, uv.y, lk));
     }
     // Evaluate(crUV, lK, lK, lSideU >= 0, lSideV >= 0, TRUE, sD, FALSE): a side, the upper
     // interval of a parameter (FromLeft TRUE) or the lower one (c5b6bb7)
@@ -2979,6 +3023,21 @@ impl GnStation {
     }
 }
 
+/// What a station is solved for, which decides how a solve goes on that wanders at its rounding
+/// ([`STATION_STEPS`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StationPurpose {
+    /// A station a round is built on: it goes on only up to [`STATION_WANDER_BUILT`].
+    Build,
+    /// A round's certificate, and everything not named here.
+    #[default]
+    Certify,
+    /// A point of a round that is built: it also stops at a step of [`STATION_STEP`] relative to
+    /// the parameters' largest knots, the feet's error [`super::recertify::precision_floor`]
+    /// counts.
+    Read,
+}
+
 /// The options of `sm_GnSolveStation` past its station (3bc54a4 and 014f66f): `pR`
 /// (a radius law as a series in sigma), `lTop` (the section's order: its jets of that
 /// order and up are the face curve's normal parts, [`gn_top_jets`]; 0 none), `pSides`
@@ -2999,6 +3058,8 @@ pub struct StationOptions<'a> {
     pub pin: Option<[f64; 4]>,
     /// `bBefore`.
     pub before: bool,
+    /// What the station is solved for.
+    pub purpose: StationPurpose,
 }
 
 /// What `sm_GnSolveStation` hands back through `pC` and `pN`: the face curves C (the feet
@@ -3095,8 +3156,9 @@ pub fn leader_series_sided(
 /// # Errors
 ///
 /// `SM_ERR` when Newton does not converge in 50 steps (50 more on a sphere's own normal, where a
-/// support is one), nor stands at its feet's rounding once they are spent ("the feet of a station
-/// did not converge"), the system is singular, or an evaluation fails.
+/// support is one, and 50 more on the differences of the nets' control points, where only its
+/// rounding keeps it from a stop: [`STATION_STEPS`]), nor stands at its feet's rounding once they
+/// are spent ("the feet of a station did not converge"), the system is singular, or an evaluation fails.
 #[allow(clippy::too_many_arguments)]
 pub fn gn_solve_station(
     k: &Kernel,
@@ -3199,23 +3261,25 @@ fn solve_station_body(
     // (a side names a piece at the seed, on the knot line: every iterate keeps it)
     // `own`: a support that is a sphere with the sphere's own normal ([`on_sphere`])
     let spheres = [sphere_of(f0), sphere_of(f1)];
-    let partials_at = |x: &[f64; 4], order: usize, own: bool| -> Result<[Partials<f64>; 2]> {
+    let partials_at = |x: &[f64; 4], order: usize, own: bool, spans: DifferencedSpans| {
         let mut pp = [
-            surface_partials_pinned(
+            surface_partials_by(
                 k,
                 f0,
                 Point2::new(x[0], x[1]),
                 Point2::new(pin[0], pin[1]),
                 order,
                 [sides[0], sides[1]],
+                spans,
             )?,
-            surface_partials_pinned(
+            surface_partials_by(
                 k,
                 f1,
                 Point2::new(x[2], x[3]),
                 Point2::new(pin[2], pin[3]),
                 order,
                 [sides[2], sides[3]],
+                spans,
             )?,
         ];
         if own {
@@ -3225,7 +3289,7 @@ fn solve_station_body(
                 }
             }
         }
-        Ok(pp)
+        Result::Ok(pp)
     };
 
     // the feet at tau = 1, by Newton (the leader at sigma = 0 only)
@@ -3235,12 +3299,17 @@ fn solve_station_body(
     // the steps are spent on the nets' normals, and go on with a sphere's own (only then: a
     // station that meets a stop before keeps its feet)
     let mut own = false;
+    // and then, for a station that only wanders at its rounding, with the nets' derivatives from
+    // the differences of their control points ([`STATION_STEPS`])
+    let mut spans = k.contact_readings().differenced();
+    // the largest knot of each parameter then, for a station that is read ([`StationPurpose`])
+    let mut reach: Option<[f64; 4]> = None;
     let mut most = STATION_STEPS;
     // the last iteration's residual and step, for a station that does not converge
     let mut last: Option<(f64, f64)> = None;
     while it < most && !converged {
         *steps += 1;
-        let pp = partials_at(&x, 2, own)?;
+        let pp = partials_at(&x, 2, own, spans)?;
         let [p0, p1] = &pp;
         let (g, jac) = gn_linearize_ref([p0, p1], &x, &l, &t, r, side, law, rule)?;
         let mut b = [0.0_f64; 4];
@@ -3265,6 +3334,13 @@ fn solve_station_body(
         if res <= tol && (step <= STATION_STEP || smax(move0, move1) <= rounding) {
             converged = true;
         }
+        if let Some(reach) = reach {
+            let stands = dx
+                .iter()
+                .zip(&reach)
+                .all(|(dq, far)| dq.abs() <= STATION_STEP * (1.0 + far));
+            converged = converged || (res <= tol && stands);
+        }
         last = Some((res, step));
         it += 1;
         if it < most || converged {
@@ -3275,6 +3351,19 @@ fn solve_station_body(
             most += STATION_STEPS;
         } else if res <= tol && at_rounding([p0, p1], [move0, move1]) {
             converged = true;
+        } else if res <= tol
+            && step
+                <= match opts.purpose {
+                    StationPurpose::Build => STATION_WANDER_BUILT,
+                    _ => STATION_WANDER,
+                }
+            && spans != DifferencedSpans::Every
+        {
+            spans = DifferencedSpans::Every;
+            if opts.purpose == StationPurpose::Read {
+                reach = Some(knot_reach(k, [f0, f1])?);
+            }
+            most += STATION_STEPS;
         }
     }
     if !converged {
@@ -3291,7 +3380,7 @@ fn solve_station_body(
     }
 
     // the series, order by order: each coefficient of G is J x[i][k] plus the lower ones'
-    let pp = partials_at(&x, lk, own)?;
+    let pp = partials_at(&x, lk, own, spans)?;
     let [p0, p1] = &pp;
     let sys = GnSystem {
         p: [p0, p1],

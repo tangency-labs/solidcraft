@@ -49,6 +49,7 @@ use super::series::{Ser, Trunc, VSer, MAX_E, MAX_K, MAX_S};
 use super::shared_profile::StationRule;
 use super::station::{
     feet_on_knots, foot_pieces, gn_solve_station_with, may_kink, FootPiece, StationOptions,
+    StationPurpose,
 };
 use super::station_memo::{self, Feet};
 use super::tay::{gn_half_angle, gn_invert, gn_target, gn_wedge_cos, Ring, Tay, TAY};
@@ -746,6 +747,7 @@ pub fn evaluate_definition(
             sides: pinned.then_some(seeded),
             pin: Some(pin),
             before,
+            purpose: StationPurpose::Read,
         };
         let (solved, steps) =
             gn_solve_station_with(k, faces, &def.leader, s, seed, r, def.sides, tr, tol, opts);
@@ -780,6 +782,7 @@ pub fn evaluate_definition(
                 sides: Some(sides),
                 pin: Some(again),
                 before,
+                purpose: StationPurpose::Read,
             };
             let (solved, steps) =
                 gn_solve_station_with(k, faces, &def.leader, s, on, r, def.sides, tr, tol, opts);

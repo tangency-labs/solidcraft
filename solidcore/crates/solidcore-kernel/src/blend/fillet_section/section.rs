@@ -34,7 +34,7 @@ use super::series::{Trunc, VSer};
 use super::shared_profile::SharedProfile;
 use super::station::{
     feet_on_knots, gn_solve_station_with, knot_line_turns, may_kink, smax, surface_partials, vec3,
-    GnStation, Nurbs, StationOptions,
+    GnStation, Nurbs, StationOptions, StationPurpose, STATION_STEPS,
 };
 use super::tay::{
     acos_clamped, gn_area_sum, gn_half_angle, gn_invert, gn_target, gn_wedge_cos, GnAreaCells,
@@ -397,6 +397,7 @@ fn solve_top(
         sides,
         pin: None,
         before,
+        purpose: StationPurpose::Certify,
     };
     gn_solve_station_with(k, faces, center, s, seed, r, side, tr, tol, opts)
         .0
@@ -2030,6 +2031,8 @@ impl GnSectionFsg {
             if n >= 2 { n } else { 0 },
         )?;
         let mut stations: Vec<GnStation> = Vec::new();
+        // one of them met its stop only on the steps past the first [`STATION_STEPS`]
+        let mut hard = false;
         for (j, &s) in ss.iter().enumerate() {
             k.check_cancelled(OP_BUILD)?;
             let seed = if law_round.is_some() {
@@ -2061,9 +2064,11 @@ impl GnSectionFsg {
                 sides: None,
                 pin: None,
                 before: false,
+                purpose: StationPurpose::Build,
             };
             let solved =
                 gn_solve_station_with(k, faces, leader, s, seed, r, side, tr, solve_tol, opts);
+            hard = hard || solved.1 as usize > STATION_STEPS;
             let st = match solved.0 {
                 Ok((st, _)) => st,
                 // a cancel (#2136) is not a refused ball: it ends the operation
@@ -2122,7 +2127,24 @@ impl GnSectionFsg {
             &mut pieces,
         );
         self.pieces = pieces;
-        let (mut stations, bound, spans, [certifications, halvings], with_room) = certified?;
+        let (mut stations, bound, spans, [certifications, halvings], with_room) = match certified {
+            // the ball is almost as large as the hollow it rolls in: its first stations solved only
+            // just, and one the certificate adds between them does not. The caller builds the round
+            // otherwise, as where one of the first does not solve. (Not for every such station: a
+            // ball too large is refused here, before the caller's longer way finds the same)
+            Err(e)
+                if hard
+                    && feet_check
+                    && law_round.is_none()
+                    && matches!(
+                        e.blend_failure(),
+                        Some(BlendFailure::StationDidNotConverge { .. })
+                    ) =>
+            {
+                return Ok(None)
+            }
+            other => other?,
+        };
         self.certified_bound = bound;
         self.certified_spans = spans;
         self.certifications = certifications;
@@ -3200,6 +3222,7 @@ impl GnSectionFsg {
             sides: None,
             pin: None,
             before: false,
+            purpose: StationPurpose::Certify,
         };
         let (at, curves) = gn_solve_station_with(
             k,

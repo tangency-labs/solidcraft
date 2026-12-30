@@ -361,7 +361,8 @@ fn derivative_bounds(n: &Nurbs) -> (f64, f64) {
 /// - D, the stations: Newton stops after a step of at most `STATION_STEP (1 + |x|)` in each
 ///   foot parameter ([`STATION_STEP`]), which bounds the feet's error in the parameters;
 ///   in space a foot is then within `L_u eta_u + L_v eta_v` of its root, `L` the support's
-///   derivative bounds and `eta = STATION_STEP (1 + max |knot|)`, the worse support; or
+///   derivative bounds and `eta = STATION_STEP (1 + max |knot|)`, the worse support (a point read
+///   of a round that goes on with its nets' differences stops at `eta` itself); or
 ///   (#25627) after a step that moves each foot by at most `STATION_ROUNDING_ULPS` units in
 ///   the last place of its coordinates ([`STATION_ROUNDING_ULPS`]), which bounds its error in
 ///   space by `STATION_ROUNDING_ULPS * EPSILON * max(1, M_abs)`, `M_abs` the net's largest
