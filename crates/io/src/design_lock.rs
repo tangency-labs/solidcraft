@@ -441,6 +441,17 @@ pub fn held_elsewhere(path: &Path, now: u64) -> Option<Lock> {
     read(path).filter(|l| !l.is_mine() && !l.is_stale(now) && !matches!(l.status(now), LockStatus::Stale(_)))
 }
 
+/// Whether a design that is read-only because its file was read-only on disk can be saved to `path`
+/// again: the file is there, is no longer marked read-only, and no other SolidCraft has the design
+/// open (whoever has it open is the one writing it). Always false in the browser. It can wait on a
+/// slow share, like every look at a file.
+pub fn writable_again(path: &Path, now: u64) -> bool {
+    if cfg!(target_arch = "wasm32") {
+        return false;
+    }
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && !m.permissions().readonly()) && held_elsewhere(path, now).is_none()
+}
+
 /// The stale lock next to the design at `path` at `now`, with why it is stale. Nothing is changed.
 pub fn stale_lock(path: &Path, now: u64) -> Option<(Lock, StaleReason)> {
     let lock = read(path)?;

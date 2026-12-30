@@ -59,7 +59,7 @@
 //! `contraction`, `start_minus_y` and `plus_c_times`, over [`Ft`]), in the order this
 //! module's own copies had (tangency-labs/solidcraft#15140).
 
-use super::certificate::{inverse4, Enclosure, GnLaw, NurbsCurve, SpanAt};
+use super::certificate::{inverse4, Enclosure, GnLaw, NurbsCurve, OneRoot, SpanAt};
 use super::definition_box::{definition_partials_tm, GnDefFace};
 use super::form::binom;
 use super::interval::{cmax, round_down, round_up, Ivl};
@@ -674,6 +674,19 @@ pub fn gn_enclose_tm(
             return Ok(None);
         }
     }
+    // what is handed out ([`OneRoot`]): the tube at the middle, rounded inward
+    let mut within = [IZ; 4];
+    for ((w, pc), &ri) in within.iter_mut().zip(&p0).zip(&rr) {
+        let c = pc.c.first().copied().unwrap_or_else(Ivl::whole);
+        *w = Ivl::new(round_up(c.hi - ri), round_down(c.lo + ri));
+    }
+    let root = OneRoot {
+        at: SpanAt {
+            s: Ivl::from(mid),
+            ..*at
+        },
+        within,
+    };
     // the root, for every t: p0(t) plus K's remainder (within R)
     let mut x0 = p0;
     for ((xc, &ki), &ri) in x0.iter_mut().zip(&kk).zip(&rr) {
@@ -803,5 +816,6 @@ pub fn gn_enclose_tm(
         ds,
         ds_lo,
         v: range_vser(&v),
+        root,
     }))
 }
