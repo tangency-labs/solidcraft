@@ -645,8 +645,9 @@ fn farthest_off_the_twist(twist: f64) -> f64 {
 
 /// solidcraft#16145: past four turns, each wall of a twisted square turns the way and by the angle
 /// asked, all the way up. A cubic through sections `h` radians apart strays from a circle of
-/// radius `r` by at most `5/384 r h^4`, and by up to twice that beside its two ends. The 2048
-/// sections of 50 turns, the most taken, leave 2e-5 of the profile's reach.
+/// radius `r` by at most `5/384 r h^4`; twice that is allowed here for the two ends, where up to
+/// 1.5 times was measured. The 2048 sections of 50 turns, the most taken, leave 2e-5 of the
+/// profile's reach.
 #[test]
 fn walls_of_many_turns_follow_the_twist() {
     let reach = 2.0_f64.sqrt();
