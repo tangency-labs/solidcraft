@@ -66,6 +66,9 @@ pub const TABLE: &[(&str, Class)] = &[
     ("design-preview", Class::Layer(0)),
     // a picture file's header and EXIF orientation, for doc and render alike (no workspace dependencies)
     ("image-orientation", Class::Standalone),
+    // the memory a program can still take, a container's file cache counted as free, for the kernel and render
+    // alike (no workspace dependencies; #44748)
+    ("host-memory", Class::Standalone),
     ("sketch", Class::Layer(1)),
     // one crate a feature area: SolidCraft's own code on plain values and the shared maths, reaching the
     // kernel only through the adapter's router (above it in the same layer, INTRA_LAYER_ORDER)

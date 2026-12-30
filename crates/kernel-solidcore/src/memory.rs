@@ -1,8 +1,9 @@
 //! Host memory headroom probe for memory-bounded kernel and inspection workloads.
 //!
-//! Uses `sysinfo` on native platforms (accounting for Windows commit headroom when commit charge
-//! exceeds physical RAM, and container cgroup limits on Linux) and returns `None` on wasm32 or
-//! whenever the host does not report memory figures.
+//! Uses `sysinfo` on Windows (accounting for commit headroom when commit charge exceeds physical
+//! RAM) and `solidcraft_host_memory` elsewhere (accounting for a container's limit, with its file
+//! cache counted as free, on Linux), and returns `None` on wasm32 or whenever the host does not
+//! report memory figures.
 
 use std::cell::Cell;
 
@@ -23,11 +24,9 @@ pub fn available_memory_bytes() -> Option<u64> {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let Ok(mut system) = sysinfo::System::new() else {
-            return None;
-        };
         #[cfg(target_os = "windows")]
         {
+            let mut system = sysinfo::System::new().ok()?;
             system.refresh_memory_specifics(sysinfo::MemoryRefreshKind::nothing().with_ram().with_swap());
             if system.total_memory() == 0 {
                 return None;
@@ -36,20 +35,7 @@ pub fn available_memory_bytes() -> Option<u64> {
         }
         #[cfg(not(target_os = "windows"))]
         {
-            system.refresh_memory_specifics(sysinfo::MemoryRefreshKind::nothing().with_ram());
-            if system.total_memory() == 0 {
-                return None;
-            }
-            #[cfg(target_os = "linux")]
-            let cgroup = {
-                let pid = sysinfo::Pid::from_u32(std::process::id());
-                system.refresh_processes_specifics(sysinfo::ProcessesToUpdate::Some(&[pid]), false, sysinfo::ProcessRefreshKind::nothing());
-                system.process(pid).and_then(sysinfo::Process::cgroup_limits).or_else(|| system.cgroup_limits())
-            };
-            #[cfg(not(target_os = "linux"))]
-            let cgroup = system.cgroup_limits();
-            let cgroup_free = cgroup.map(|limits| limits.free_memory.min(limits.total_memory));
-            Some(system.available_memory().min(cgroup_free.unwrap_or(u64::MAX)))
+            solidcraft_host_memory::read()?.headroom()
         }
     }
     #[cfg(target_arch = "wasm32")]

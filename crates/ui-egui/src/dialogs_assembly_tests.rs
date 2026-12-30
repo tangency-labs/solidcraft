@@ -8025,6 +8025,30 @@ fn interference_with_one_body_selected_says_nothing_was_checked() {
     }
 }
 
+/// #44748: with too little memory left, the window says how much there is and what helps, and blames
+/// no parameters, which its user never gave. With memory again, Compute finds the overlap.
+#[test]
+fn interference_window_says_what_helps_when_memory_is_short() {
+    use solidcraft_engine::kernel::with_available_memory_for_test as with_memory;
+    let short = "not enough available memory to check the bodies: 1 MiB available, at least 256 MiB needed. Close designs or programs you do not \
+                 need, raise the memory limit if this runs in a container";
+    let mut h = crate::scenario::Harness::new();
+    for (name, x) in [("Plate", 0), ("Clash", 5)] {
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0], "operation": "new", "body_name": name})).unwrap();
+    }
+    h.app.start("inspect.interference");
+    h.settle();
+    let mut compute = |bytes: u64| {
+        with_memory(Some(bytes), || {
+            h.step(&json!({"widget": "Compute"})).unwrap();
+            h.settle();
+        });
+        (h.widget(short).is_some(), h.widget("Mark intended").is_some())
+    };
+    assert_eq!(compute(1 << 20), (true, false));
+    assert_eq!(compute(16 << 30), (false, true));
+}
+
 /// #39277 review: with a box and a mesh body, selected or not, no pair is left to check either. The
 /// window says so and still lists the mesh as a body it could not check.
 #[test]

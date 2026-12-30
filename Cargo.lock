@@ -7243,6 +7243,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "solidcraft-host-memory"
+version = "0.77.0"
+dependencies = [
+ "sysinfo",
+]
+
+[[package]]
 name = "solidcraft-icon-svg"
 version = "0.77.0"
 dependencies = [
@@ -7388,6 +7395,7 @@ dependencies = [
  "solidcore-tess",
  "solidcraft-feature-forms",
  "solidcraft-geom",
+ "solidcraft-host-memory",
  "solidcraft-kernel-api",
  "solidcraft-kernel-probe",
  "solidcraft-kernel-services",
@@ -7502,9 +7510,9 @@ dependencies = [
  "sha2 0.10.9",
  "solidcraft-color",
  "solidcraft-geom",
+ "solidcraft-host-memory",
  "solidcraft-image-orientation",
  "solidcraft-viewport",
- "sysinfo",
  "web-time",
  "weezl",
 ]

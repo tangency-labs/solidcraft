@@ -128,23 +128,30 @@ fn shape_cache_budget(avail_bytes: Option<u64>) -> usize {
     }
 }
 
+/// The check ran out of memory: nothing is wrong with what it was asked, so not [`bad`].
+fn out_of_memory(why: impl Into<String>) -> crate::EngineError {
+    crate::EngineError::Other(why.into())
+}
+
 /// Refuses to start or continue a clearance batch when host memory or commit headroom has fallen
 /// below [`MIN_HEADROOM_BYTES`], returning an actionable error instead of letting a subsequent
 /// allocation abort the server process.
-fn check_memory_headroom(cmd: &str, avail_bytes: Option<u64>, remaining_pairs: usize, total_pairs: usize) -> Result<()> {
+fn check_memory_headroom(avail_bytes: Option<u64>, remaining_pairs: usize, total_pairs: usize) -> Result<()> {
     if let Some(avail) = avail_bytes
         && avail < MIN_HEADROOM_BYTES
     {
         let avail_mib = avail / (1024 * 1024);
         let need_mib = MIN_HEADROOM_BYTES / (1024 * 1024);
-        let detail = if total_pairs > 0 { format!(" ({remaining_pairs} of {total_pairs} pairs remaining)") } else { String::new() };
-        return Err(bad(
-            cmd,
-            format!(
-                "not enough available memory ({avail_mib} MiB available, need at least {need_mib} MiB) to continue inspect.clearance{detail}; \
-                 reduce the number of bodies/pairs or close other sessions"
-            ),
-        ));
+        // Before the first pair, no choice of bodies helps: the check needs this much for any two.
+        let (detail, fewer) = if total_pairs > 0 {
+            (format!(" ({remaining_pairs} of {total_pairs} pairs remaining)"), ", or check fewer bodies at a time")
+        } else {
+            (String::new(), "")
+        };
+        return Err(out_of_memory(format!(
+            "not enough available memory to check the bodies{detail}: {avail_mib} MiB available, at least {need_mib} MiB needed. Close designs or \
+             programs you do not need, raise the memory limit if this runs in a container{fewer}"
+        )));
     }
     Ok(())
 }
@@ -613,7 +620,7 @@ pub(super) fn clearance(s: &Session, p: &Value, cmd: &str, pairs_asked: Option<&
     let idx: Vec<usize> = (0..n).filter(|&i| flag(&used, i)).collect();
     let avail_start = solidcraft_kernel::available_memory_bytes();
     if !idx.is_empty() {
-        check_memory_headroom(cmd, avail_start, 0, 0)?;
+        check_memory_headroom(avail_start, 0, 0)?;
     }
     let placed_meshes: Vec<Option<PlacedSource>> = {
         let threads = clearance_worker_limit(idx.len(), avail_start);
@@ -681,9 +688,8 @@ pub(super) fn clearance(s: &Session, p: &Value, cmd: &str, pairs_asked: Option<&
         let (Some(b), Some((m, mat))) = (solid.get(i), placed_meshes.get(i).and_then(Option::as_ref)) else {
             return Ok(None);
         };
-        let set = TriangleSet::try_from_indexed(&m.positions, &m.triangles, &m.tri_face, mat.as_ref()).map_err(|_| {
-            bad(cmd, format!("not enough memory to index body `{}` for inspect.clearance; reduce the number of bodies/pairs", b.name))
-        })?;
+        let set = TriangleSet::try_from_indexed(&m.positions, &m.triangles, &m.tri_face, mat.as_ref())
+            .map_err(|_| out_of_memory(format!("not enough memory to index body `{}`; check fewer bodies at a time", b.name)))?;
         Ok(Some(set))
     };
 
@@ -730,7 +736,7 @@ pub(super) fn clearance(s: &Session, p: &Value, cmd: &str, pairs_asked: Option<&
     let mut results: Vec<Option<solidcraft_kernel::Result<PairResult>>> = Vec::new();
     results
         .try_reserve_exact(close.len())
-        .map_err(|_| bad(cmd, "not enough memory to allocate pair results for inspect.clearance; reduce the number of bodies/pairs"))?;
+        .map_err(|_| out_of_memory("not enough memory for the results of all pairs; check fewer bodies at a time"))?;
     {
         let cache = s.clearance_cache.lock().ok();
         for &(i, j) in &close {
@@ -788,7 +794,7 @@ pub(super) fn clearance(s: &Session, p: &Value, cmd: &str, pairs_asked: Option<&
     let mut offset = 0usize;
     while offset < todo.len() {
         let avail = solidcraft_kernel::available_memory_bytes();
-        check_memory_headroom(cmd, avail, todo.len() - offset, todo.len())?;
+        check_memory_headroom(avail, todo.len() - offset, todo.len())?;
         let chunk_len = chunk_size_for_memory(avail);
         let end = (offset + chunk_len).min(todo.len());
         let chunk = todo.get(offset..end).unwrap_or(&[]);
@@ -984,13 +990,13 @@ pub(super) fn clearance(s: &Session, p: &Value, cmd: &str, pairs_asked: Option<&
         resolve_nearest(asked, kept_cache, distance_key, |pairs| {
             let mut out: Vec<solidcraft_kernel::Result<Option<f64>>> = Vec::new();
             if out.try_reserve_exact(pairs.len()).is_err() {
-                nearest_oom = Some(bad(cmd, "not enough memory to compute nearest neighbours in inspect.clearance; reduce the number of bodies"));
+                nearest_oom = Some(out_of_memory("not enough memory to find the nearest bodies; check fewer bodies at a time"));
                 return None;
             }
             let mut pos = 0usize;
             while pos < pairs.len() {
                 let avail = solidcraft_kernel::available_memory_bytes();
-                if let Err(err) = check_memory_headroom(cmd, avail, pairs.len() - pos, pairs.len()) {
+                if let Err(err) = check_memory_headroom(avail, pairs.len() - pos, pairs.len()) {
                     nearest_oom = Some(err);
                     return None;
                 }

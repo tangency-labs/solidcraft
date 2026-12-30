@@ -1420,10 +1420,15 @@ fn memory_policy_scales_concurrency_chunks_and_refuses_below_headroom_floor() {
     assert_eq!(shape_cache_budget(Some(64 * MB)), MIN_SHAPE_CACHE_BYTES);
 
     // Above the headroom floor succeeds; below it returns a clear error instead of risking OOM abort.
-    assert!(check_memory_headroom("inspect.clearance", None, 100, 100).is_ok());
-    assert!(check_memory_headroom("inspect.clearance", Some(MIN_HEADROOM_BYTES), 100, 100).is_ok());
-    let err = check_memory_headroom("inspect.clearance", Some(MIN_HEADROOM_BYTES - 1), 42, 200).unwrap_err().to_string();
-    assert!(err.contains("not enough available memory") && err.contains("42 of 200 pairs remaining"), "{err}");
+    assert!(check_memory_headroom(None, 100, 100).is_ok());
+    assert!(check_memory_headroom(Some(MIN_HEADROOM_BYTES), 100, 100).is_ok());
+    let err = check_memory_headroom(Some(MIN_HEADROOM_BYTES - 1), 42, 200).unwrap_err().to_string();
+    // 256 MiB less a byte are 255 whole MiB. The message blames no parameter (#44748).
+    assert!(err.starts_with("not enough available memory to check the bodies (42 of 200 pairs remaining): 255 MiB available, at least 256"), "{err}");
+    assert!(err.ends_with("or check fewer bodies at a time"), "{err}");
+    // Before the first pair fewer bodies would not help: two need as much as any number.
+    let err = check_memory_headroom(Some(MIN_HEADROOM_BYTES - 1), 0, 0).unwrap_err().to_string();
+    assert!(err.starts_with("not enough available memory to check the bodies: 255 MiB") && !err.contains("fewer"), "{err}");
 }
 
 #[cfg(feature = "solidcore")]
@@ -1532,8 +1537,10 @@ fn low_host_memory_returns_error_and_preserves_session() {
     cube(&mut s, "B", 10.0, [11.0, 0.0, 0.0]);
 
     let low = solidcraft_kernel::with_available_memory_for_test(Some(64 << 20), || s.execute("inspect.clearance", &json!({"clearance": 2.0})));
-    let err = low.unwrap_err().to_string();
-    assert!(err.contains("not enough available memory"), "{err}");
+    let err = low.unwrap_err();
+    // Nothing is wrong with the parameters, and nothing in the message says so (#44748).
+    assert!(!matches!(err, crate::EngineError::BadParams { .. }), "{err:?}");
+    assert!(err.to_string().starts_with("not enough available memory to check the bodies"), "{err}");
 
     // Once memory headroom recovers, the session and design are intact and the same call succeeds.
     let ok =
