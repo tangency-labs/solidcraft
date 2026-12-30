@@ -127,24 +127,53 @@ exact face history.
 
 `crates/doc/src/name_lookup.rs`, in order:
 
-1. the face with that name;
-2. the one face answering to it: merged into it (the feature says it was merged), or the named
-   piece, which the faces listed in its name still bound;
-3. the pieces of it (it was split, or it is on several bodies): the one nearest the reference's
-   point, and the feature says it was split;
+1. the face with that name, or with that name as one of its own (a face made from several roles, a
+   pushed face);
+2. the one piece that is left of it, or the named piece, which the faces listed in its name still
+   bound;
+3. where the very face is on several bodies (a body and its copies), the one the reference's point
+   lies on;
 4. for a sphere face numbered in an older boolean result, the one side of that sphere under the
    saved point. The same rule applies to an old edge or vertex pick that names that face.
    A missing or ambiguous pick leaves the reference unresolved.
-5. nothing: the feature falls back to the geometry it recorded and says the face no longer exists.
+5. nothing: the feature fails and asks for the face to be picked again (`DocError::Reselect`).
+
+A face that was split into several pieces on one body finds nothing: the reference's point never
+chooses between them. Nor does a face that was merged into another, which has the name only as an
+alias; when the two part again, the reference finds its face.
 
 An edge name is found as the edge between the two faces it names, each found as above: when
-exactly one edge runs between them it is that edge, even after a split of one of its faces.
+exactly one edge runs between them it is that edge, even after a split of one of its faces. Where
+one of the faces is gone, or has other faces around it now, the rest of the name and the
+reference's point can still find the edge (`renamed_edge`, `resuffixed_edge`). Otherwise the
+feature asks for it again.
+
+Some features can follow a change that this refuses:
+
+- **Fillet, Chamfer and Dogbone.** An edge that was split is all its pieces, when they join end to
+  end in one chain and no other edge runs between the two faces (`recover_split_edge`). Where the
+  two faces are still there but no longer meet, the nearest straight edge that runs the same way,
+  between one of them and another face of the same feature, takes the edge's place, if it is within
+  a quarter of the body's size (`successor_edge`). An edge whose maker is suppressed is skipped
+  while the feature has others. The feature warns of each.
+- **Offset Faces** that picked every piece of a split face keeps the face's own name, and follows
+  it to whatever pieces it has (`whole_split_face_points`).
+- **Delete Face** takes the one face its point lies on, with a note (`deleted_face_at_point`).
+- **A sketch attached to a face by its history name** takes every piece of the face while they lie in
+  one plane, or the face it was merged into (`lineage_face_indices`; see `docs/face-attachments.md`).
+- **A sketch without an attachment** whose face has another name now stays where it is, with a note,
+  when its point still lies on a flat face in exactly the same plane (`face_plane`).
+
+A face that only says where a surface lies (an extrude's From or To, a hole's start) may be split
+without a word: the piece under the point stands for it (`locate_level_face_on_body`). Names that
+older versions saved differently have recoveries of their own (`recover_…`), each with its own
+conditions.
 
 A sketch's link to a projected edge (`sketch.project {ref: {edge: [x, y, z]}}`, and Intersect and
 Include 3D Geometry of an edge) keeps the edge's name beside its point. The link is that edge
-wherever a change takes it; of an edge that was split it is the piece nearest the link's point,
-and the sketch says so. When no edge has the name any more the link is lost and keeps its last
-geometry, as it does for a face: it does not take whichever edge is nearest now. The sketch then
+wherever a change takes it. When no edge has the name any more, or the edge was split into several
+pieces, the link is lost and keeps its last geometry, as it does for a face: it does not take
+whichever edge is nearest now. The sketch then
 fails, naming every such link by its source and curves (`DocError::LostProjections`), never by
 the persistent name. `Model::failed_sketch_shown` builds it with those links marked lost, for
 its editor, Redefine Sketch Plane's check that they are its only failure and the viewport; no
@@ -216,8 +245,9 @@ the cap of the same solid extrude at the same end, from the same sketch and on t
 that shares the most (at least half) of its curves stands for it, unless the exact cap is still
 on another body (`Document::anchored_face_indices`).
 
-A hole placed by a position on a face is the exception to "the point nearest the reference's
-point": its position is a place, not a pick. The hole follows its face along its own axis, so it
+When a face moves off its reference's point, most features take a point of the face near the old
+one. A hole placed by a position on a face is the exception: its position is a place, not a pick.
+The hole follows its face along its own axis, so it
 moves with the face when the face moves, and when the face no longer reaches the position it stays
 where it was placed and the feature says so, instead of sliding to the face's edge and drilling
 half a hole there. (Holes at sketch points follow their sketch.)
@@ -226,9 +256,9 @@ half a hole there. (Holes at sketch points follow their sketch.)
 
 Designs saved before format 14 stored names worked out from geometry, and a few of them name a
 face that history names differently (a tube's outer wall was named after the sketch curve nearest
-its centre, its inner circle). Migrating such a design marks those names (`?F2:top#2`), and they
-are found among the names geometry gives, as the build that saved them found them: an older design
-evaluates as it was saved. Picking the face again stores its exact name.
+its centre, its inner circle). Migrating such a design marks those names (`?F2:top#2`), and a
+marked name finds no face or edge: the feature that uses it fails and asks for its reference to be
+picked again, which stores the exact name.
 
 Their features also keep naming the pieces they split a body into in the kernel's shell order
 (`Feature::shell_piece_order`, set by the migration): the body names stored after them (fillet and

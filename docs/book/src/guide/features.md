@@ -766,7 +766,9 @@ The reply lists the body's faces by what was done with each: `kept`, `drafted`, 
 
 Feature references to faces and edges are stored by name, so an upstream edit that moves geometry
 keeps them on the right face (see [Persistent naming](../dev/naming.md)). When a reference can't
-be found, the feature warns instead of silently picking another face.
+be found, the feature fails and asks you to reselect it, instead of silently picking another face.
+A fillet or chamfer can sometimes go on, for example when its edge was split in two pieces that
+still join: it then shows a warning, so check that it is on the right edges.
 
 **Plane Along Path** accepts one sketch curve (including a drawn 3D wire) or model edge.
 Pick the path in the viewport and enter **Position (0 to 1)**: 0 starts the path, 1 ends it,

@@ -135,18 +135,21 @@ These are in how the engine stores, numbers and finds names, and sheets meet eac
 2. **Pieces nothing around them tells apart are numbered by place on the display mesh**, or by
    origin face index for older features. A hole's two halves can swap `#1` and `#2` when the part
    is mirrored. The definition ordinal above fixes this for faces that report one.
-3. **A split pick resolves to the nearest piece, or is refused.** A sketch on a flange's top that a
-   later slot cuts in two attaches to one piece by its stored point; #7990 change 5 resolves to
-   all pieces.
+3. **A split pick is refused.** A feature on a face or edge that a slot cuts in two asks for it to
+   be picked again; #7990 change 5 resolves to all pieces. An attached sketch already does: on a
+   flange's top cut in two, both pieces are its face while they share a plane
+   (`lineage_face_indices` in `crates/doc/src/config_certificates.rs`).
 4. **Body identity follows the least face name.** A cut that parts a sheet into two bodies gives
    the first body's name to whichever piece's least face name sorts first.
 5. **A face with no history falls back to geometry on the display mesh** (`F<k>:face:<i>`), which
    changes with sizes. That is a mesh read where exact history belongs.
 6. **Names are text, re-parsed, and grow.** A return flange on a return flange embeds the whole
-   chain and can pass the 512-byte limit on names that commands accept; a reorder can change which
-   name a piece qualifier belongs to. #7990 change 3 (structured, one level deep) fixes both.
+   chain and can pass the 512-byte limit on names that commands accept; in a name saved in the older
+   form (`F5:blend:A|B`), a reorder can change which name a piece qualifier belongs to. #7990 change 3
+   (structured, one level deep) fixes both.
 7. **A reference to an alias finds nothing.** After a join merges a tab into a panel's cap, a
-   sketch on the tab is lost rather than following the merged face.
+   feature on the tab's face asks for it to be picked again. An attached sketch follows the merged
+   face, which it also looks up by the names merged into it (`lineage_face_indices`).
 
 We are not fixing these in the sheet work. Each change touches every feature, one changes the save
 format, and others are working in the same code now (#5861, #11359, #11658, #13147). They get one
