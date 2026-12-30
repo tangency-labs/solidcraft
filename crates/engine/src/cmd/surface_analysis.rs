@@ -36,7 +36,11 @@ pub static COMMANDS: &[CommandSpec] = &[
         .at("SKETCH", "INSPECT")
         .icon("zebra")
         .noundo()
-        .params("stripes?: number across the view (default 12); clear?: true turns the analysis off"),
+        .params(
+            "stripes?: number across the view (default 12); pattern?: reflection (default: light bars mirrored to the viewer, so the stripes move \
+             over the model as the view turns) or isophote (bands of equal angle to the light, which stay where they are on the model); \
+             light?: {direction: X, Y, Z or [x,y,z]} for isophote only (default +Z); clear?: true turns the analysis off",
+        ),
     CommandSpec::new("inspect.draft", "Draft Analysis", crate::checked!("inspect.draft", draft))
         .contract(&DRAFT)
         .output(output_schema_for::<contract::AnalysisResult>)
@@ -237,7 +241,10 @@ fn turn_on(s: &mut Session, p: &Value, a: SurfaceAnalysis) -> Option<contract::A
     s.refresh_display();
     let vector = |v: Vec3| [v.x, v.y, v.z];
     s.analysis.map(|a| match a {
-        SurfaceAnalysis::Zebra { stripes } => contract::Analysis::Zebra { stripes },
+        SurfaceAnalysis::Zebra { stripes, light } => {
+            let (pattern, light) = contract::ZebraLight::shown(light);
+            contract::Analysis::Zebra { stripes, pattern, light }
+        }
         SurfaceAnalysis::Draft { pull, angle } => contract::Analysis::Draft { pull: vector(pull), angle },
         SurfaceAnalysis::Overhang { direction, angle, angle_tolerance_deg } => {
             contract::Analysis::Overhang { direction: vector(direction), angle, angle_tolerance_deg }
@@ -250,11 +257,21 @@ fn turn_on(s: &mut Session, p: &Value, a: SurfaceAnalysis) -> Option<contract::A
 }
 
 fn zebra(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "inspect.zebra";
     let stripes = num_any(p, "stripes").unwrap_or(12.0);
     if !(stripes.is_finite() && (1.0..=200.0).contains(&stripes)) {
-        return Err(bad("inspect.zebra", "`stripes` must be 1…200"));
+        return Err(bad(cmd, "`stripes` must be 1…200"));
     }
-    set(s, p, SurfaceAnalysis::Zebra { stripes })
+    // Only these two are read by the contract: the older keys keep their looser reading.
+    let lines: contract::ZebraParams = crate::schema::read(cmd, &json!({"pattern": p.get("pattern"), "light": p.get("light")}))?;
+    let light = match lines.pattern.unwrap_or_default() {
+        contract::ZebraPattern::Isophote => Some(lines.light.map_or(Vec3::Z, |light| light.direction.into())),
+        contract::ZebraPattern::Reflection if lines.light.is_some() => {
+            return Err(bad(cmd, "`light` needs `pattern`: \"isophote\"; a reflection has no light to place"));
+        }
+        contract::ZebraPattern::Reflection => None,
+    };
+    set(s, p, SurfaceAnalysis::Zebra { stripes, light })
 }
 
 fn draft(s: &mut Session, p: &Value) -> Result<Value> {
@@ -589,9 +606,11 @@ pub(crate) const THICKNESS_GENERAL_RAYS: usize = 96;
 /// Rays measured by every hit along them (tens of milliseconds each): those whose general ray
 /// would start on the surface.
 pub(crate) const THICKNESS_SLOW_RAYS: usize = 16;
-/// Closed-form rays tried on a body before it is taken as one whose every ray meets a face the
-/// closed form cannot answer for (a body with a blend): when all of these did, the rest go
-/// straight to the general ray fire, whose share decides how many are measured.
+/// Fewest closed-form rays tried on a body before it is taken as one whose every ray meets a face
+/// the closed form cannot answer for (a body with a blend): when all of these did, the rest go
+/// straight to the general ray fire, whose share decides how many are measured. A body with more
+/// faces has one ray tried from each, up to a [`THICKNESS_BATCH`]: its first faces can all be
+/// splines, with flat and round walls after them (#36377).
 const THICKNESS_PROBE_RAYS: usize = 16;
 /// Points whose way into the material is worked out at once, before they are measured.
 const THICKNESS_BATCH: usize = 256;
@@ -655,6 +674,16 @@ thread_local! {
     static SHARED_BODIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// How often a ray of body `b` may be asked in closed form: twice where the body has a face the
+/// closed form cannot answer for (the second time only up to the wall found), else once.
+fn closed_form_queries(b: &solidcraft_doc::ModelBody) -> usize {
+    use solidcraft_kernel::FaceKind;
+    let known = |k: &FaceKind| {
+        matches!(k, FaceKind::Plane | FaceKind::PlaneThrough | FaceKind::Cylinder | FaceKind::Cone | FaceKind::Sphere | FaceKind::BallPatch)
+    };
+    if solidcraft_kernel::face_kinds(&b.body).iter().all(known) { 1 } else { 2 }
+}
+
 /// The share of a Thickness analysis's work each of `bodies` (the ones it measures) may do ([`ThicknessBudget::shares`]): a body that is not a closed solid needs
 /// none.
 fn thickness_shares(bodies: &[&solidcraft_doc::ModelBody], method: crate::ThicknessMethod, edge_margin: f64) -> Vec<ThicknessBudget> {
@@ -668,6 +697,7 @@ fn thickness_shares(bodies: &[&solidcraft_doc::ModelBody], method: crate::Thickn
             }
             let faces = b.body.face_count();
             let added = MAX_BALL_SUBDIV_VERTS.max(faces);
+            let closed = closed_form_queries(b) * (faces + THICKNESS_RAY_COST);
             match method {
                 crate::ThicknessMethod::Ray => {
                     let pts = if edge_margin > 0.0 {
@@ -675,14 +705,14 @@ fn thickness_shares(bodies: &[&solidcraft_doc::ModelBody], method: crate::Thickn
                     } else {
                         b.mesh().positions.len()
                     };
-                    pts.saturating_mul(faces + THICKNESS_RAY_COST)
+                    pts.saturating_mul(closed)
                 }
                 crate::ThicknessMethod::Ball => {
                     // Rolling-ball mode subdivides coarse planar faces by up to
                     // `MAX_BALL_SUBDIV_VERTS` (at least one vertex per face) and runs several
                     // closed-form shrinking-ball steps per point.
                     let pts = b.mesh().positions.len().saturating_add(added).min(MAX_THICKNESS_POINTS);
-                    pts.saturating_mul((faces + THICKNESS_RAY_COST) + 6 * (faces + 64))
+                    pts.saturating_mul(closed + 6 * (faces + 64))
                 }
             }
         })
@@ -1359,27 +1389,52 @@ fn measure_thickness(
         let mut answered = 0usize;
         let mut tried = 0usize;
         let mut blended_from: Option<usize> = None;
+        let probes = faces.clamp(THICKNESS_PROBE_RAYS, THICKNESS_BATCH);
+        // Only a body with such a face has the work for a second question ([`thickness_shares`]). Of
+        // flat and round faces, a ray left open (along a hole's wall) is fired like any other.
+        let twice = closed_form_queries(b) > 1;
+        // A ray asked twice costs twice, so the points `affordable` allows are not all reached then.
+        let closed_end = spent[0].saturating_add(ray_face_budget);
         'closed: for (c, batch) in chosen.chunks(THICKNESS_BATCH).enumerate() {
             if solidcraft_doc::progress::cancelled() {
                 break;
             }
             inward.extend(inward_normals(b, &q, near, &mesh.positions, &face, batch));
             for (j, &i) in batch.iter().enumerate() {
-                if tried >= THICKNESS_PROBE_RAYS && answered == 0 {
-                    blended_from = Some(c * THICKNESS_BATCH + j);
+                let at = c * THICKNESS_BATCH + j;
+                if tried >= probes && answered == 0 {
+                    blended_from = Some(at);
+                    break 'closed;
+                }
+                if spent[0].saturating_add(unit_cost) > closed_end {
+                    if answered == 0 {
+                        // A very large body whose rays all meet such a face: as above.
+                        blended_from = Some(at);
+                        break 'closed;
+                    }
+                    over_budget += chosen.len() - at;
                     break 'closed;
                 }
                 let (Some((d, p)), Some(&own)) = (inward.get(&i).copied(), face.get(i)) else { continue };
                 tried += 1;
-                let (meets, untested) = q.ray_known(p, d, accept, f64::INFINITY);
+                let (meets, mut untested) = q.ray_known(p, d, accept, f64::INFINITY);
                 spent[0] += unit_cost;
+                let wall = meets.iter().find(|(s, g, _)| !along(*g, own, p, d, *s)).map(|(s, _, _)| *s);
+                // A face left untested matters only where it could come before the wall found: one
+                // the ray reaches past that wall (a block's curved side behind a hole) does not.
+                if let (true, Some(_), Some(s)) = (twice, untested, wall)
+                    && spent[0].saturating_add(unit_cost) <= closed_end
+                {
+                    untested = q.ray_known(p, d, accept, s).1;
+                    spent[0] += unit_cost;
+                }
                 if untested.is_some() {
                     exact.push(i);
                     continue;
                 }
                 answered += 1;
-                if let (Some((s, _, _)), Some(slot)) = (meets.iter().find(|(s, g, _)| !along(*g, own, p, d, *s)), thickness.get_mut(i)) {
-                    *slot = *s;
+                if let (Some(s), Some(slot)) = (wall, thickness.get_mut(i)) {
+                    *slot = s;
                 }
             }
         }
@@ -2075,7 +2130,7 @@ mod tests {
                 if single {
                     assert_eq!(s.analysis, None, "single-mode successful zero-result replacement retains its existing clear semantics");
                 } else {
-                    assert_eq!(s.analysis, Some(SurfaceAnalysis::Zebra { stripes: 14.5 }), "legacy zero result preserves shading");
+                    assert_eq!(s.analysis, Some(SurfaceAnalysis::Zebra { stripes: 14.5, light: None }), "legacy zero result preserves shading");
                 }
                 let expected = if single { vec![StatusId::Section] } else { vec![StatusId::SurfaceAnalysis, StatusId::Section] };
                 for policy in [true, false, true] {
@@ -2108,7 +2163,7 @@ mod tests {
             let items = status(&mut s);
             let expected = if continuity_first { vec![Continuity, SurfaceAnalysis, Section] } else { vec![SurfaceAnalysis, Continuity, Section] };
             assert_eq!(items.iter().map(|item| item.id).collect::<Vec<_>>(), expected);
-            assert_eq!(s.analysis, Some(crate::SurfaceAnalysis::Zebra { stripes: 14.5 }));
+            assert_eq!(s.analysis, Some(crate::SurfaceAnalysis::Zebra { stripes: 14.5, light: None }));
             assert_eq!(s.continuity.len(), 1);
             let before = (items.clone(), s.status_order.clone(), s.latest_analysis, s.revision, s.continuity.clone());
             for (command, params) in [
@@ -2199,7 +2254,22 @@ mod tests {
         let mut s = Session::default();
         assert!(status(&mut s).is_empty());
         for (command, params, setting, has_key) in [
-            ("inspect.zebra", json!({"stripes": 12.5}), StatusSetting::Zebra { stripes: 12.5 }, false),
+            (
+                "inspect.zebra",
+                json!({"stripes": 12.5}),
+                StatusSetting::Zebra { stripes: 12.5, pattern: contract::ZebraPattern::Reflection, light: None },
+                false,
+            ),
+            (
+                "inspect.zebra",
+                json!({"stripes": 12.5, "pattern": "isophote", "light": {"direction": [0, -2, 0]}}),
+                StatusSetting::Zebra {
+                    stripes: 12.5,
+                    pattern: contract::ZebraPattern::Isophote,
+                    light: Some(contract::ZebraLight { direction: [0.0, -1.0, 0.0] }),
+                },
+                false,
+            ),
             ("inspect.draft", json!({"pull": [0, -2, 0], "angle": 3.25}), StatusSetting::Draft { pull: [0.0, -1.0, 0.0], angle_deg: 3.25 }, true),
             ("inspect.environment_map", json!({}), StatusSetting::Environment, false),
             ("inspect.accessibility", json!({"direction": [-3, 0, 0]}), StatusSetting::Accessibility { direction: [-1.0, 0.0, 0.0] }, true),
@@ -2488,7 +2558,7 @@ mod tests {
         s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
         let undo = s.undo.len();
         s.execute("inspect.zebra", &json!({"stripes": 20})).unwrap();
-        assert_eq!(s.analysis, Some(SurfaceAnalysis::Zebra { stripes: 20.0 }));
+        assert_eq!(s.analysis, Some(SurfaceAnalysis::Zebra { stripes: 20.0, light: None }));
         s.execute("inspect.draft", &json!({"pull": [0, 0, 2], "angle": 3})).unwrap();
         assert!(matches!(s.analysis, Some(SurfaceAnalysis::Draft { angle, .. }) if angle == 3.0));
         s.execute("inspect.curvature_map", &json!({})).unwrap();
@@ -3326,6 +3396,132 @@ mod tests {
         assert!(why.starts_with(&format!("{not} of {} points were not measured on Plate", measured + not)), "{why}");
     }
 
+    /// A 100 x 100 x 30 mm block lofted through three outlines whose sides bulge, `pieces` splines
+    /// to a side.
+    fn lofted_block(pieces: usize) -> Session {
+        let mut s = Session::default();
+        for (k, (z, bulge)) in [(0.0, 10.0), (15.0, 16.0), (30.0, 10.0)].into_iter().enumerate() {
+            s.execute("sketch.create", &json!({"plane": "XY", "offset": z, "name": format!("S{k}")})).unwrap();
+            for side in 0..4 {
+                // `t` runs along the side, from one corner of the square to the next.
+                let at = |step: usize| {
+                    let t = step as f64 / (2 * pieces) as f64;
+                    let (along, out) = (100.0 * t, bulge * 4.0 * t * (1.0 - t));
+                    match side {
+                        0 => [along, -out],
+                        1 => [100.0 + out, along],
+                        2 => [100.0 - along, 100.0 + out],
+                        _ => [-out, 100.0 - along],
+                    }
+                };
+                for piece in 0..pieces {
+                    let points = [at(2 * piece), at(2 * piece + 1), at(2 * piece + 2)];
+                    s.execute("sketch.spline.fit_point", &json!({"points": points})).unwrap();
+                }
+            }
+            s.execute("sketch.finish", &json!({})).unwrap();
+        }
+        let sections = json!([{"sketch": "S0"}, {"sketch": "S1"}, {"sketch": "S2"}]);
+        s.execute("solid.loft", &json!({"sections": sections, "operation": "new", "body_name": "Block"})).unwrap();
+        s
+    }
+
+    /// A block with curved sides is measured as one with flat sides is: a wall between two holes,
+    /// or a floor under a pocket, is found in closed form although the ray would reach a curved
+    /// side further on. Before, 16 points of 38,094 were measured and the thin floor was missed
+    /// (#36377). With five splines to a side the curved faces outnumber the first rays tried.
+    /// An 11 x 11 grid of 4 mm holes goes through the block, and a 5 mm pocket leaves 0.5 mm.
+    #[test]
+    fn a_thin_floor_in_a_block_with_curved_sides_is_found() {
+        let grid = (0..11).flat_map(|i| (0..11).map(move |j| (15.0 + 7.0 * f64::from(i), 15.0 + 7.0 * f64::from(j), 2.0)));
+        let holes: Vec<(f64, f64, f64)> = grid.collect();
+        let pocket = (18.5, 18.5, 2.5);
+        for pieces in [1, 5] {
+            let mut s = lofted_block(pieces);
+            s.execute("solid.hole", &json!({"position": [15, 15, 30], "diameter": 4, "name": "H"})).unwrap();
+            let rows = json!({"features": ["H"], "dir1": [1, 0, 0], "count1": 11, "spacing1": 7, "dir2": [0, 1, 0], "count2": 11, "spacing2": 7});
+            s.execute("solid.pattern.rectangular", &rows).unwrap();
+            let blind = json!({"position": [18.5, 18.5, 30], "diameter": 5, "depth": 29.5, "type": "simple", "tip_angle": 180});
+            s.execute("solid.hole", &blind).unwrap();
+            let out = s.execute("inspect.thickness", &json!({"min": 2, "places": 10})).unwrap();
+            let body = &out["bodies"][0];
+            assert!(body["measured"].as_u64().unwrap() > 500, "{pieces}: {body}");
+            assert!(body["below_min"].as_u64().unwrap() > 0, "{pieces}: {body}");
+            let st = s.world_state().unwrap();
+            let map = s.thickness_kept(st.body("Block").unwrap()).unwrap();
+            assert!(map.spent[0] <= THICKNESS_FACE_TESTS, "{pieces}: {:?}", map.spent);
+            assert!(map.spent[1] <= THICKNESS_GENERAL_RAYS && map.spent[2] <= THICKNESS_SLOW_RAYS, "{pieces}: {:?}", map.spent);
+
+            // The heights each face's points lie at: one for a flat face across Z.
+            let same = |a: f64, b: f64| (a - b).abs() < 1e-6;
+            let mut heights: std::collections::BTreeMap<u32, (f64, f64)> = std::collections::BTreeMap::new();
+            for (f, p) in map.face.iter().zip(&map.mesh.positions) {
+                let h = heights.entry(*f).or_insert((p.z, p.z));
+                *h = (h.0.min(p.z), h.1.max(p.z));
+            }
+            // What a thickness must be, from the holes' circles alone: the floor's 0.5 mm, 30 mm
+            // from one end of the block to the other, and from a hole's wall the next hole.
+            let (mut floors, mut ends, mut walls) = (0, 0, 0);
+            for ((t, f), p) in map.thickness.iter().zip(&map.face).zip(&map.mesh.positions).filter(|((t, _), _)| t.is_finite()) {
+                let (low, high) = heights[f];
+                let at_hole = |c: &(f64, f64, f64)| same((p.x - c.0).det_hypot(p.y - c.1), c.2);
+                let there: Vec<(f64, f64, f64)> = holes.iter().copied().chain((p.z > 1.0).then_some(pocket)).collect();
+                let Some(own) = there.iter().find(|c| at_hole(c)) else {
+                    if same(low, 0.5) && same(high, 0.5) {
+                        floors += 1;
+                        assert!(same(*t, 0.5), "{pieces}: the floor at {p:?}: {t}");
+                    }
+                    continue;
+                };
+                if same(low, high) {
+                    ends += 1;
+                    // Down the pocket's own wall the ray meets the floor's rim first.
+                    let through = if *own == pocket { 29.5 } else { 30.0 };
+                    assert!(same(*t, through), "{pieces}: from end to end at {p:?}: {t}");
+                    continue;
+                }
+                if !(same(p.z, 0.0) || same(p.z, 30.0)) {
+                    continue;
+                }
+                let (ux, uy) = ((p.x - own.0) / own.2, (p.y - own.1) / own.2);
+                let mut next = f64::INFINITY;
+                let mut grazes = false;
+                for c in there.iter().filter(|c| *c != own) {
+                    let (wx, wy) = (c.0 - p.x, c.1 - p.y);
+                    let ahead = wx * ux + wy * uy;
+                    let off = wx * wx + wy * wy - ahead * ahead;
+                    let room = c.2 * c.2 - off;
+                    grazes |= ahead > 0.0 && room.abs() < 0.01;
+                    if ahead > 0.0 && room > 0.0 {
+                        next = next.min(ahead - room.sqrt());
+                    }
+                }
+                if next.is_finite() && !grazes {
+                    walls += 1;
+                    assert!((t - next).abs() < 1e-5, "{pieces}: from the hole at {own:?} at {p:?}: {t}, not {next}");
+                }
+            }
+            assert!(floors > 0 && ends > 0 && walls > 100, "{pieces}: {floors} floor points, {ends} on the ends, {walls} on hole walls");
+        }
+    }
+
+    /// A body with a face the closed form cannot answer for has room for the second time each ray
+    /// may be asked, so a small one is not left incomplete while most of the work is unused; a
+    /// body of flat faces takes no more than it needs (#36377).
+    #[test]
+    fn a_body_with_curved_sides_has_work_for_two_rays_a_point() {
+        let mut flat = Session::default();
+        boxed(&mut flat, 20.0);
+        for (s, queries) in [(flat, 1), (lofted_block(1), 2)] {
+            let st = s.world_state().unwrap();
+            let b = &st.bodies[0];
+            let one = b.mesh().positions.len() * (b.body.face_count() + super::THICKNESS_RAY_COST);
+            assert!(queries * one < THICKNESS_FACE_TESTS, "{one}");
+            let shares = super::thickness_shares(&[b], crate::ThicknessMethod::Ray, 0.0);
+            assert_eq!(shares.iter().map(|s| s.face_tests).collect::<Vec<_>>(), [queries * one]);
+        }
+    }
+
     /// A mesh position no triangle uses is not on the surface, so it does not make a check
     /// incomplete (#36377).
     #[test]
@@ -3443,6 +3639,14 @@ mod tests {
         assert!(measured_no_max.get("above_max").is_none(), "{measured_no_max}");
         let measured_why = measured_no_max["not_measured"].as_str().expect("over_budget explains partial measurement");
         assert!(measured_why.contains("spread over every face"), "{measured_why}");
+        // Faces with no measured point are counted, not passed over (#36377).
+        let mut two_faces = make_map(vec![3.0, f64::NAN, f64::NAN, f64::NAN], 3);
+        two_faces.face = vec![0, 0, 1, u32::MAX];
+        for unsettled in [0, 2] {
+            two_faces.unsettled = unsettled;
+            let why = two_faces.not_measured().unwrap();
+            assert!(why.contains("no point was measured on 1 of the 2 faces") && !why.contains("every face"), "{why}");
+        }
 
         let measured_with_max = serde_json::to_value(super::body_thickness(&some_measured, 4.0, Some(5.0), 3, &[])).unwrap();
         assert_eq!(measured_with_max["below_min"], json!(1));

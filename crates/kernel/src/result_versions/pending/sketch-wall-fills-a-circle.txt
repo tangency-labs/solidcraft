@@ -1,0 +1,1 @@
+sketch: a thin wall that reaches the middle of a circle fills it, where it was refused when the centre lay on the line to its start (#36512)

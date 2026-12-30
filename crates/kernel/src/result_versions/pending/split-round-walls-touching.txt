@@ -1,0 +1,1 @@
+split: a body whose walls touch along a line (a hole beside a round cut) is two solids once a split separates its sides there, not one (#41061)

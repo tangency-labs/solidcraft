@@ -4188,6 +4188,7 @@ pub fn calc_end_edge_geom(
     };
     if end == super::BlendEnd::OnEndFace
         && corner.edges.len() == 3
+        && corner.foot_ribs.is_empty()
         && first_is_side
         && corner.vertices.len() >= 2
     {
@@ -4263,6 +4264,7 @@ pub fn calc_end_edge_geom(
             if cliff_overflow
                 && end == super::BlendEnd::OnEndFace
                 && corner.edges.len() == 3
+                && corner.foot_ribs.is_empty()
                 && first_is_side
                 && (concave_passes_over
                     || mixed_end_rail_in_material(k, target, pseudo, corner, rib)?) =>
@@ -4769,6 +4771,7 @@ fn refuse_mixed_end_past_smooth_side_edge(
     };
     if end != super::BlendEnd::OnEndFace
         || corner.edges.len() != 3
+        || !corner.foot_ribs.is_empty()
         || pseudo.fillet_edge(rib)?.fillet_edge_type() != FilletEdgeType::FilletXSideFace
     {
         return Ok(None);
