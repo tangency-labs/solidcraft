@@ -1270,6 +1270,7 @@ fn a_view_the_sheet_refuses_names_the_line() {
     let drawn = Drawn {
         tessellation_failure: None,
         hatches: Vec::new(),
+        unhatched: Vec::new(),
         group: Some(Arc::new(Group { object: 7, kind: ObjectKind::View, items })),
         status: Status::Drawn,
         stats: None,
@@ -3107,6 +3108,7 @@ fn a_view_past_the_sheets_records_leaves_out_only_itself() {
         Drawn {
             tessellation_failure: None,
             hatches: Vec::new(),
+            unhatched: Vec::new(),
             group: Some(Arc::new(Group { object: n as u64, kind: ObjectKind::View, items })),
             status: Status::Drawn,
             stats: None,
@@ -3513,6 +3515,7 @@ fn a_views_box_is_what_it_draws() {
         let drawn = Drawn {
             tessellation_failure: None,
             hatches: Vec::new(),
+            unhatched: Vec::new(),
             group: Some(Arc::new(Group { object: 7, kind: ObjectKind::View, items })),
             status: Status::Drawn,
             stats: None,
@@ -3778,6 +3781,7 @@ fn overfill(s: &mut Session, view: u64) -> Drawn {
             why: None,
             tessellation_failure: None,
             hatches: Vec::new(),
+            unhatched: Vec::new(),
             chord_mm: None,
             fonts: Vec::new(),
             holes: Holes::default(),
@@ -4141,6 +4145,7 @@ fn a_dimension_past_the_scenes_limits_is_left_out_and_says_why() {
     let view = Drawn {
         tessellation_failure: None,
         hatches: Vec::new(),
+        unhatched: Vec::new(),
         group: Some(Arc::new(group(Vec::new()))),
         status: Status::Drawn,
         stats: None,
@@ -4207,6 +4212,7 @@ fn a_perforated_plate_sheet_fits_all_its_diameter_dimensions() {
         why: None,
         tessellation_failure: None,
         hatches: Vec::new(),
+        unhatched: Vec::new(),
         chord_mm: None,
         fonts: Vec::new(),
         holes: Holes::default(),
@@ -4329,6 +4335,7 @@ fn dimensions_share_one_font_table_and_one_left_out_adds_nothing() {
     let view = Drawn {
         tessellation_failure: None,
         hatches: Vec::new(),
+        unhatched: Vec::new(),
         group: Some(Arc::new(Group { object: front, kind: ObjectKind::View, items: Vec::new() })),
         status: Status::Drawn,
         stats: None,
@@ -9089,6 +9096,7 @@ fn a_views_sketch_holding_anything_but_strokes_is_refused_and_says_why() {
         why: None,
         tessellation_failure: None,
         hatches: Vec::new(),
+        unhatched: Vec::new(),
         chord_mm: None,
         fonts: Vec::new(),
         holes: Holes::default(),
@@ -9289,6 +9297,7 @@ fn sheet_sketch_assembly_budget_names_only_the_excluded_sketch_and_can_recover()
     let view = Drawn {
         tessellation_failure: None,
         hatches: Vec::new(),
+        unhatched: Vec::new(),
         group: Some(Arc::new(group(10, ObjectKind::View, left - 12))),
         status: Status::Drawn,
         stats: None,
@@ -12778,6 +12787,7 @@ fn assemble_compacts_real_views_only_when_sheet_exceeds_record_limit() {
             why: None,
             tessellation_failure: None,
             hatches: Vec::new(),
+            unhatched: Vec::new(),
             chord_mm: Some(CHORD_MM),
             fonts: Vec::new(),
             holes: Holes::default(),
@@ -12847,6 +12857,7 @@ fn a_flat_views_perforation_gives_way_to_the_sheets_other_views() {
         why: None,
         tessellation_failure: None,
         hatches: Vec::new(),
+        unhatched: Vec::new(),
         chord_mm: Some(CHORD_MM),
         fonts: Vec::new(),
         holes,

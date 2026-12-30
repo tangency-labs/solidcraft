@@ -650,15 +650,18 @@ fn find_in_timeline_from_the_popped_out_browser_shows_the_history_tab() {
     let body_menu = |h: &Harness| matches!(h.app.menu.target, crate::context_menu::Target::Body { .. });
     assert!(right_click_rows(&mut h, browser, body_menu), "a body row opens its menu");
     let target = h.app.menu.target.clone();
-    let rows = crate::context_menu::items(&h.app, &target);
-    let row = rows.iter().position(|item| item.id == "ui.findTimeline").expect("the body menu offers Find in Timeline");
+    let rows = crate::context_menu::shown(&h.app, &target);
+    let row = rows.iter().position(|item| item.id == "ui.menu.find_in").expect("the body menu has Find in");
     let steps = rows[..row].iter().filter(|item| item.enabled && !item.is_sep() && !item.is_heading()).count();
+    assert_eq!(rows[row].children.first().map(|item| item.id.as_str()), Some("ui.findTimeline"), "a Browser row is already found there");
     send(browser, type_key(egui::Key::Home, ""));
     frame(&mut h, Vec::new());
     for _ in 0..steps {
         send(browser, type_key(egui::Key::ArrowDown, ""));
         frame(&mut h, Vec::new());
     }
+    send(browser, type_key(egui::Key::ArrowRight, ""));
+    frame(&mut h, Vec::new());
     send(browser, type_key(egui::Key::Enter, ""));
     frame(&mut h, Vec::new());
     frame(&mut h, Vec::new());

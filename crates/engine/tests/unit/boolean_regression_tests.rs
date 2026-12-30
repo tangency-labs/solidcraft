@@ -9758,6 +9758,66 @@ fn joined_ball_pieces_hold_the_whole_ball_or_are_refused() {
     }
 }
 
+/// Two balls of radius 40 on one centre, turned against each other, each less a wedge between two
+/// planes through Z, joined: the ball less what the two wedges have in common, an angle `w` of it,
+/// `2/3 r^3 (2 pi - w)`. In the first the wedges have nothing in common; in the second the first
+/// wedge ends 2.12 round and the other begins at a quarter turn. A piece's outline between its two
+/// poles was put on the ball so that it turned the wrong way, and both joins were refused ("edge
+/// endpoints within face domain") until #42891.
+#[test]
+fn joined_ball_pieces_whose_outlines_run_between_the_poles() {
+    let (r, pi) = (40.0_f64, std::f64::consts::PI);
+    let piece = |name: &str, axis: [f64; 3], x_dir: [f64; 3], from: f64, turn: f64| {
+        let far: Vec<[f64; 2]> = (0..4)
+            .map(|k| {
+                let (sin, cos) = (from + turn * f64::from(k) / 3.0).det_sin_cos();
+                [10.0 * r * cos, 10.0 * r * sin]
+            })
+            .collect();
+        let points: Vec<[f64; 2]> = std::iter::once([0.0, 0.0]).chain(far).chain([[0.0, 0.0]]).collect();
+        let (half, wedge) = (format!("P{name}"), format!("W{name}"));
+        [
+            ("sketch.create", json!({"name": half, "plane": {"origin": [0, 0, 0], "x_dir": x_dir, "y_dir": axis}})),
+            ("sketch.arc.three_point", json!({"start": [0, -r], "end": [0, r], "through": [r, 0]})),
+            ("sketch.line", json!({"points": [[0, r], [0, -r]], "infer": false})),
+            ("sketch.finish", json!({})),
+            (
+                "solid.revolve",
+                json!({"sketch": half, "axis": {"origin": [0, 0, 0], "dir": axis}, "angle": "360 deg", "operation": "new", "body_name": name}),
+            ),
+            ("sketch.create", json!({"name": wedge, "plane": {"origin": [0, 0, -5.0 * r], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}})),
+            ("sketch.line", json!({"points": points, "infer": false})),
+            ("sketch.finish", json!({})),
+            ("solid.extrude", json!({"sketch": wedge, "distance": 12.0 * r, "operation": "cut", "targets": [name]})),
+        ]
+    };
+    let upright = [0.0, 0.0, 1.0];
+    for (case, a, b, common) in [
+        (
+            "nothing in common",
+            piece("A", upright, [0.5269143652613679, -0.8499183794231124, 0.0], 3.5556777209626493, 2.5504692118657735),
+            piece("B", [0.0, 0.6, 0.8], [0.5139462985906663, 0.6862578883958788, -0.5146934162969091], pi / 2.0, pi / 3.0),
+            0.0,
+        ),
+        (
+            "wedges that overlap",
+            piece("A", upright, [0.4848226239535749, -0.8746124989403995, 0.0], 0.0, 2.1203443646676083),
+            piece("B", [0.6, 0.0, 0.8], [-0.6797915707841364, 0.5272028491998426, 0.5098436780881024], pi / 2.0, pi / 3.0),
+            2.1203443646676083 - pi / 2.0,
+        ),
+    ] {
+        let mut s = crate::session();
+        let join = ("solid.combine", json!({"target": "A", "tools": ["B"], "operation": "join"}));
+        for (command, params) in a.into_iter().chain(b).chain([join]) {
+            s.execute(command, &params).unwrap_or_else(|e| panic!("{case}: {command}: {e}"));
+        }
+        assert_eq!(s.model.state().bodies.len(), 1, "{case}");
+        let want = 2.0 / 3.0 * (r * r * r) * (2.0 * pi - common);
+        let got = volume(&s, "A");
+        assert!((got - want).abs() < 1e-6 * want, "{case}: {got} expected {want}");
+    }
+}
+
 /// Joins that hold exactly their largest piece, or all of them, stay joins: a ball inside a
 /// block (the block, 40^3) and inside a larger ball (4/3 pi 10^3), and a half ball standing on a
 /// block's top (40^3 + 2/3 pi 10^3).
@@ -9815,6 +9875,90 @@ fn a_hole_across_two_knots_a_hair_apart_in_an_imported_wall_is_cut() {
     let (volume, valid) = imported_wall_drilled("two-breaks", wall, 20.0, 2.0);
     assert!(valid);
     assert!((volume - (8707.0 - 255.252736)).abs() < 1e-5, "{volume}");
+}
+
+/// #37607: the level faces of a slot run along the wall across both knot lines, where their edges
+/// were the wall's own isocurve, with a piece between the two knots too short to be a curve. The
+/// slot 6 long at x = 17 takes 4 times the area under the wall from x = 17 to x = 23 (the integral
+/// of the file's three cubic Bezier pieces) from the block's 8707 mm³. Everything above z = 5 is
+/// half the block. The slot at x = 28, clear of the knots, takes 4 times the area from 28 to 34. The
+/// flat above z = 4.703 from x = 29.647 on, clear of them too, takes 5.297 times the area from there
+/// to the block's end at x = 40, 228.41596473268794 mm².
+#[test]
+fn a_slot_or_flat_cut_along_two_knots_a_hair_apart_is_cut() {
+    let wall = include_str!("../../../../examples/regressions/spline_wall_two_breaks_a_hair_apart.step");
+    for (corner, size, want) in [
+        ([17.0, -5.0, 3.0], [6, 50, 4], 8217.327126182356),
+        ([-5.0, -5.0, 5.0], [50, 50, 10], 4353.5),
+        ([28.0, -5.0, 3.0], [6, 50, 4], 8169.182045258571),
+        ([29.647, -5.0, 4.703], [60, 50, 10], 7497.080634810952),
+    ] {
+        let path = std::env::temp_dir().join(format!("solidcraft-two-breaks-slot-{}-{}.step", corner[0], std::process::id()));
+        std::fs::write(&path, wall).unwrap();
+        let mut s = crate::session();
+        let opened = s.execute("doc.open", &json!({"path": path.to_string_lossy()}));
+        std::fs::remove_file(&path).unwrap();
+        opened.unwrap();
+        let cut = json!({"corner": corner, "length": size[0], "width": size[1], "height": size[2], "operation": "cut"});
+        s.execute("solid.box", &cut).unwrap();
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), 1);
+        let body = &state.bodies[0].body;
+        let volume = solidcraft_kernel::measure(body).unwrap().volume;
+        assert!((volume - want).abs() < 1e-3, "{corner:?}: {volume} against {want}");
+        assert!(body.validity().is_empty(), "{corner:?}: {:?}", body.validity());
+    }
+}
+
+/// #37607: the slot at x = 17 with the block and its cutter turned 30 degrees about z, and the flat
+/// above z = 4.703 with both turned 30 degrees about x. Turned, the numbers of the wall and of the
+/// cutter's faces are rounded, and `main` refused both. The volumes are the unturned ones.
+#[test]
+fn a_slot_or_flat_along_two_knots_a_hair_apart_is_cut_in_a_turned_block() {
+    let wall = include_str!("../../../../examples/regressions/spline_wall_two_breaks_a_hair_apart.step");
+    let (sin, cos) = (0.5, 0.75_f64.sqrt());
+    let about_z = |[x, y, z]: [f64; 3]| [x * cos - y * sin, x * sin + y * cos, z];
+    let about_x = |[x, y, z]: [f64; 3]| [x, y * cos - z * sin, y * sin + z * cos];
+    let cases: [(&str, &dyn Fn([f64; 3]) -> [f64; 3], [f64; 3], [f64; 3], f64); 2] = [
+        ("slot, about z", &about_z, [17.0, -5.0, 3.0], [6.0, 50.0, 4.0], 8217.327126182356),
+        ("flat, about x", &about_x, [29.647, -5.0, 4.703], [60.0, 50.0, 10.0], 7497.080634810952),
+    ];
+    for (case, turn, corner, [length, width, height], want) in cases {
+        // Each point and direction of the file stands on a line of its own.
+        let turned: String = wall
+            .lines()
+            .map(|line| {
+                let numbers = (line.contains("CARTESIAN_POINT(") || line.contains("DIRECTION("))
+                    .then(|| line.split_once(",(").and_then(|(head, rest)| Some((head, rest.strip_suffix("));")?))))
+                    .flatten();
+                let Some((head, numbers)) = numbers else { return format!("{line}\n") };
+                let at: Vec<f64> = numbers.split(',').map(|n| n.trim().parse().unwrap()).collect();
+                let [x, y, z] = turn([at[0], at[1], at[2]]);
+                format!("{head},({x:.17},{y:.17},{z:.17}));\n")
+            })
+            .collect();
+        assert_ne!(turned, wall, "{case}");
+        let path = std::env::temp_dir().join(format!("solidcraft-two-breaks-turned-{}-{}.step", corner[0], std::process::id()));
+        std::fs::write(&path, turned).unwrap();
+        let mut s = crate::session();
+        let opened = s.execute("doc.open", &json!({"path": path.to_string_lossy()}));
+        std::fs::remove_file(&path).unwrap();
+        opened.unwrap();
+        let mut run = |command: &str, params: Value| {
+            s.execute(command, &params).unwrap_or_else(|e| panic!("{case}: {command}: {e}"));
+        };
+        let plane = json!({"origin": turn(corner), "x_dir": turn([1.0, 0.0, 0.0]), "y_dir": turn([0.0, 1.0, 0.0])});
+        run("sketch.create", json!({"plane": plane, "name": "Cutter"}));
+        run("sketch.line", json!({"points": [[0.0, 0.0], [length, 0.0], [length, width], [0.0, width]], "closed": true}));
+        run("sketch.finish", json!({}));
+        run("solid.extrude", json!({"sketch": "Cutter", "distance": height, "operation": "cut"}));
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), 1, "{case}");
+        let body = &state.bodies[0].body;
+        let volume = solidcraft_kernel::measure(body).unwrap().volume;
+        assert!((volume - want).abs() < 1e-3, "{case}: {volume} against {want}");
+        assert!(body.validity().is_empty(), "{case}: {:?}", body.validity());
+    }
 }
 
 /// #37162: the same kind of wall with the strip between the two knots (8.3e-10 apart, 5.7e-7 mm) far
