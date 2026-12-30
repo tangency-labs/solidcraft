@@ -2940,7 +2940,10 @@ fn fitted_trim_edge_kept(
     let mut trims = Vec::new();
     for x in crate::topology::edge::edgeuses(b, e, None, None)? {
         if let Some(c) = b.edgeuse(x)?.uv_trim_curve.as_ref() {
-            trims.push((x, c.clone()));
+            // (a clone has no owner: it is the use's again once it is put back)
+            let mut kept = c.clone();
+            let _ = kept.set_owner(c.owner(), None);
+            trims.push((x, kept));
         }
     }
     let made = create_uv_trim_curve_fitted(k, b, eu, want_deviation, None, Some(fit));
@@ -3010,8 +3013,8 @@ fn written_trim_gap(
 /// - it lies on the same turn of a closed surface as the old trim, at both ends and the middle, so
 ///   a use of a seam stays on its side;
 /// - its own check passes on the surface;
-/// - its distance from the edge at equal parameters is proved within the zone, or, where nothing
-///   encloses that distance, twice the largest one sampled is.
+/// - its distance from the edge at equal parameters is proved within the zone
+///   ([`trim_same_parameter_deviation_bound`]); one that nothing encloses is not taken.
 ///
 /// A replacement that ends where the old trim ends is tried first: the loop then closes in the
 /// surface's parameters as it did. Where none is taken the old trim stays. The edge, its
@@ -3124,14 +3127,8 @@ fn unslipped_trim(
         if written_trim_gap(k, &surface, curve, &trim, ivl)? > zone {
             continue;
         }
-        let proved = trim_same_parameter_deviation_bound(k, b, eu, &trim, fit, [zone, zone], None)?
-            .filter(|bound| bound.is_finite());
-        let within = match proved {
-            Some(bound) => bound <= zone,
-            None => sampled_same_parameter_gap(k, &surface, curve, &trim, ivl)?
-                .is_some_and(|seen| 2.0 * seen <= zone),
-        };
-        if within {
+        let bound = trim_same_parameter_deviation_bound(k, b, eu, &trim, fit, [zone, zone], None)?;
+        if bound.is_some_and(|bound| bound <= zone) {
             return Ok(Some(trim));
         }
     }
@@ -7392,6 +7389,16 @@ mod tests {
                 .collect();
             (gaps, rec.tolerance, vertices)
         };
+        // whose each other use's trim says it is: put back or left, it stays that use's
+        let owners = |b: &Brep| -> Vec<_> {
+            crate::topology::edge::edgeuses(b, e, None, None)
+                .unwrap()
+                .into_iter()
+                .filter(|&x| x != eu)
+                .filter_map(|x| Some(b.edgeuse(x).unwrap().uv_trim_curve.as_ref()?.owner()))
+                .collect()
+        };
+        let owned = owners(&b);
         let gap_of = |b: &Brep| state(b).0.into_iter().find(|g| g.0 == eu).unwrap().1;
         let sound = state(&b);
         assert!(
@@ -7441,6 +7448,7 @@ mod tests {
                 kept += 1;
                 assert_eq!(state(&b), before);
             }
+            assert_eq!(owners(&b), owned, "a gap of {gap:e}");
             let (gaps, tolerance, vertices) = state(&b);
             assert_eq!((tolerance, &vertices), (sound.1, &sound.2));
             for (now, was) in gaps.iter().zip(&sound.0).filter(|(now, _)| now.0 != eu) {
