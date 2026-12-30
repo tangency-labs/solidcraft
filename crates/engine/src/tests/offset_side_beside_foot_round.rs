@@ -1211,7 +1211,7 @@ fn a_repeated_fillet_and_two_moves_are_refused_where_the_wall_that_holds_the_rou
 /// Face is asked: Transform Face moves such a side by itself.
 #[test]
 fn a_corner_whole_at_one_end_and_cut_through_at_the_other_is_not_left_behind() {
-    let under_rim = 4.0 - (15f64.sqrt() / 2.0 + 8.0 * 0.25f64.asin());
+    let under_rim = 4.0 - (15f64.sqrt() / 2.0 + 8.0 * 0.25f64.det_asin());
     let rims = 2.0 * (4.0 - PI) * 4.0;
     // (whether the top is rounded, whether the part lies upside down, the slot's first y)
     let parts = [
@@ -1266,14 +1266,14 @@ fn a_corner_whole_at_one_end_and_cut_through_at_the_other_is_not_left_behind() {
 /// the slot above it to y = 4.
 #[test]
 fn a_corner_whole_below_a_slit_does_not_clear_the_rest_of_it_above() {
-    let under_rim = 4.0 - (15f64.sqrt() / 2.0 + 8.0 * 0.25f64.asin());
+    let under_rim = 4.0 - (15f64.sqrt() / 2.0 + 8.0 * 0.25f64.det_asin());
     let rims = 2.0 * (4.0 - PI) * 4.0;
     let slit = ([21.0, -1.0, 9.0], [22.0, 5.0, 2.0]);
     let slot = |y: f64| ([21.0, y, 9.0], [22.0, 4.0 - y, 22.0]);
     // a slit from `low` to `high` and a slot above it, both within the height of the top round, and
     // what they take of the section: the area under an arc of 4 from 0 to t is g(t)
-    let g = |t: f64| t / 2.0 * (16.0 - t * t).sqrt() + 8.0 * (t / 4.0).asin();
-    let g_2 = |t: f64| t / 2.0 * (4.0 - t * t).sqrt() + 2.0 * (t / 2.0).asin();
+    let g = |t: f64| t / 2.0 * (16.0 - t * t).sqrt() + 8.0 * (t / 4.0).det_asin();
+    let g_2 = |t: f64| t / 2.0 * (4.0 - t * t).sqrt() + 2.0 * (t / 2.0).det_asin();
     let in_rim = |low: f64, high: f64| vec![([21.0, -1.0, low], [22.0, 5.0, high - low]), ([21.0, 3.0, low], [22.0, 1.0, 31.0 - low])];
     let taken = |low: f64, high: f64| g(high - 26.0) - g(low - 26.0) + g(1.0) - (high - 26.0);
     // (the name, whether the top is rounded, the cuts, a point of the side, the section it ends)
@@ -1388,9 +1388,9 @@ fn a_corner_whole_below_a_slit_does_not_clear_the_rest_of_it_above() {
 /// and the other half stays. The volumes are V = V0 + d A, with A the section of what the moved face ends.
 #[test]
 fn a_corner_whole_but_for_its_far_end_is_followed_to_there() {
-    let g = |t: f64| t / 2.0 * (16.0 - t * t).sqrt() + 8.0 * (t / 4.0).asin();
+    let g = |t: f64| t / 2.0 * (16.0 - t * t).sqrt() + 8.0 * (t / 4.0).det_asin();
     // the half of a disc of 15 past the chord at `a`
-    let past = |a: f64| 225.0 * (PI / 2.0 - (a / 15.0).asin()) - a * (225.0 - a * a).sqrt();
+    let past = |a: f64| 225.0 * (PI / 2.0 - (a / 15.0).det_asin()) - a * (225.0 - a * a).sqrt();
     // the front's top round alone: neither corner at the back is rounded
     let front = 1320.0 - (4.0 - PI) * 4.0;
     let arcs_cut = vec![([15.0, -1.0, 9.0], [28.0, 5.0, 2.0]), ([15.0, 3.0, 9.0], [28.0, 1.0, 22.0])];
@@ -1457,7 +1457,7 @@ fn a_corner_whole_but_for_its_far_end_is_followed_to_there() {
         for (corner, [length, width, height]) in cuts {
             run(&mut s, "solid.box", json!({"corner": corner, "length": length, "width": width, "height": height, "body_name": "T"}));
             if name.starts_with("leaning") {
-                let angle = format!("{} deg", 0.5_f64.atan().to_degrees());
+                let angle = format!("{} deg", 0.5_f64.det_atan().to_degrees());
                 run(&mut s, "solid.move", json!({"bodies": ["T"], "axis": [0, 0, 1], "origin": [0, 0, 0], "angle": angle}));
             }
             run(&mut s, "solid.combine", json!({"target": "P", "tools": ["T"], "operation": "cut"}));
