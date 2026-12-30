@@ -29,6 +29,72 @@ fn curves(h: &Harness) -> usize {
 }
 
 #[test]
+fn line_inference_can_be_switched_off_without_losing_point_snaps() {
+    use solidcraft_engine::sketch::ConstraintKind;
+
+    let mut h = harness("sketch.line");
+    h.app.run("sketch.line", json!({"points":[[-30,12],[0,-18],[30,12]],"construction":true})).unwrap();
+    h.settle();
+    assert!(h.app.preferences.sketch_infer_constraints);
+    let toggle = json!({"click":{"handle":"sketch_palette:toggle:infer_constraints"}});
+    h.step(&toggle).unwrap();
+    assert!(!h.app.preferences.sketch_infer_constraints);
+    let mut other = crate::SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+    other.load_prefs(&h.app.prefs());
+    assert!(!other.preferences.sketch_infer_constraints);
+
+    click_at(&mut h, [-29.8, 12.2]);
+    click_at(&mut h, [30.2, 11.8]);
+    let sk = sketch(&h);
+    assert_eq!(sk.curves.len(), 3);
+    assert_eq!(sk.points.len(), 4, "only the origin and three original points");
+    assert_eq!(sk.resolve_point("l3.start"), sk.resolve_point("l1.start"));
+    assert_eq!(sk.resolve_point("l3.end"), sk.resolve_point("l2.end"));
+    assert!(sk.constraints.is_empty(), "{:?}", sk.constraints);
+
+    h.step(&toggle).unwrap();
+    click_at(&mut h, [30.0, -12.0]);
+    assert!(sketch(&h).constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Vertical { .. })));
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(curves(&h), 3);
+    assert!(sketch(&h).constraints.is_empty());
+}
+
+#[test]
+fn line_without_inference_snaps_to_a_curve_without_keeping_the_parallel_guide() {
+    use solidcraft_engine::sketch::ConstraintKind;
+
+    let mut h = harness("sketch.line");
+    h.app.run("sketch.line", json!({"points":[[0,10],[20,20]]})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[30,-10],[30,30]]})).unwrap();
+    h.call("ui.prefs", json!({"sketch_infer_constraints":false}));
+    click_at(&mut h, [0.0, 0.0]);
+    click_at(&mut h, [30.1, 15.1]);
+    let sk = sketch(&h);
+    assert!(sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::PointOnCurve { .. })));
+    assert!(!sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Parallel { .. })));
+}
+
+#[test]
+fn planar_line_respects_inference_with_3d_sketch_enabled() {
+    use solidcraft_engine::sketch::ConstraintKind;
+
+    for infer in [false, true] {
+        let mut h = harness("sketch.line");
+        h.app.run("sketch.options", json!({"sketch_3d":true})).unwrap();
+        h.app.preferences.sketch_infer_constraints = infer;
+        h.call("ui.view", json!({"view":"top"}));
+        h.settle();
+        click_at(&mut h, [-20.0, 10.0]);
+        click_at(&mut h, [20.0, 10.0]);
+        let sk = sketch(&h);
+        assert_eq!(sk.curves.len(), 1);
+        assert_eq!(sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Horizontal { .. })), infer);
+        h.step(&json!({"key":"Escape"})).unwrap();
+    }
+}
+
+#[test]
 fn clicks_that_move_place_their_points() {
     for (command, points, finish) in [
         ("sketch.slot.center_to_center", vec![[-20.0, 0.0], [20.0, 0.0], [0.0, 8.0]], None),
@@ -827,6 +893,97 @@ fn a_line_chain_that_closes_on_its_first_point_ends_the_chain_and_keeps_the_tool
 fn assert_chain_ended(h: &Harness) {
     let t = h.app.tool.as_ref().expect("the Line tool stays on");
     assert_eq!((t.cmd, t.pts.len()), ("sketch.line", 0), "the closed outline ends the chain");
+}
+
+fn two_lines_to_round(end: [f64; 2]) -> Harness {
+    let mut h = harness("sketch.line");
+    click_at(&mut h, [-10.0, -5.0]);
+    click_at(&mut h, [10.0, -5.0]);
+    assert!(crate::scenario::handle_at("sketch_palette:round_last_corner").is_none());
+    click_at(&mut h, end);
+    h.settle();
+    h
+}
+
+fn type_corner_radius(h: &mut Harness, radius: &str) {
+    h.step(&json!({"click":{"handle":"dialog:Radius"}})).unwrap();
+    h.step(&json!({"key":"A","cmd":true})).unwrap();
+    h.step(&json!({"text":radius})).unwrap();
+    h.frames_after_preview(4);
+}
+
+/// #41400: a quarter turn of radius 3 takes 3 mm off each leg of the 20 by 15 corner.
+#[test]
+fn round_last_corner_keeps_the_line_endpoint_through_undo_and_redo() {
+    for (y, tangent_y) in [(10.0, -2.0), (-20.0, -8.0)] {
+        let mut h = two_lines_to_round([10.0, y]);
+        let end = first_point(&h).unwrap();
+        let sharp = lines(&h);
+        let undo = h.app.session.undo.len();
+        h.step(&json!({"click":{"handle":"sketch_palette:round_last_corner"}})).unwrap();
+        for r in [2.0, 3.0] {
+            type_corner_radius(&mut h, &format!("{r} mm"));
+            let preview = h.app.preview.sketches.first().expect("the fillet preview");
+            assert!((last_arc(&preview.sketch.sketch).1 - r).abs() < 1e-6);
+            assert_eq!(lines(&h), sharp);
+        }
+        h.step(&json!({"widget":"OK"})).unwrap();
+        assert_eq!(h.app.session.undo.len(), undo + 1, "{:?}", h.app.status);
+        assert_eq!(first_point(&h).as_ref(), Some(&end));
+        let sk = sketch(&h);
+        assert!(tangent_between(&sk, 0, 2) && tangent_between(&sk, 1, 2));
+        assert!((last_arc(&sk).1 - 3.0).abs() < 1e-6);
+        let legs = lines(&h);
+        assert_eq!(legs[0][0], sharp[0][0]);
+        assert_eq!(legs[1][1], sharp[1][1]);
+        assert!((legs[0][1].x - 7.0).abs() < 1e-6 && (legs[0][1].y + 5.0).abs() < 1e-6);
+        assert!((legs[1][0].x - 10.0).abs() < 1e-6 && (legs[1][0].y - tangent_y).abs() < 1e-6);
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(curves(&h), 2);
+        assert_eq!(lines(&h), sharp);
+        assert_eq!(first_point(&h).as_ref(), Some(&end));
+        h.app.run("edit.redo", json!({})).unwrap();
+        assert_eq!(first_point(&h).as_ref(), Some(&end));
+        assert_eq!(lines(&h), legs);
+        click_at(&mut h, [-10.0, y]);
+        click_at(&mut h, [-10.0, -5.0]);
+        assert_chain_ended(&h);
+        let sid = h.app.session.active_sketch.unwrap();
+        assert_eq!(h.app.session.model.state().sketch(sid).unwrap().profiles.len(), 1);
+    }
+}
+
+#[test]
+fn round_last_corner_refusals_and_escape_leave_both_lines_intact() {
+    for (end, radii) in [([10.0, 10.0], &["0", "15", "16"][..]), ([25.0, -5.0], &["3"][..])] {
+        let mut h = two_lines_to_round(end);
+        let before = (h.app.session.doc.to_json(), h.app.session.undo.len());
+        let point = first_point(&h).unwrap();
+        h.step(&json!({"click":{"handle":"sketch_palette:round_last_corner"}})).unwrap();
+        for radius in radii {
+            type_corner_radius(&mut h, radius);
+            h.step(&json!({"widget":"OK"})).unwrap();
+            assert!(h.app.dialog.as_ref().is_some_and(|d| d.error.is_some()), "expected a reason for refusing {radius} at {end:?}");
+            assert_eq!((h.app.session.doc.to_json(), h.app.session.undo.len()), before);
+        }
+        h.step(&json!({"key":"Escape"})).unwrap();
+        assert!(h.app.dialog.is_none());
+        assert_eq!(first_point(&h), Some(point));
+        assert_eq!((h.app.session.doc.to_json(), h.app.session.undo.len()), before);
+    }
+}
+
+#[test]
+fn replacing_round_last_corner_gives_the_new_dialog_the_viewport() {
+    let mut h = two_lines_to_round([10.0, 10.0]);
+    h.step(&json!({"click":{"handle":"sketch_palette:round_last_corner"}})).unwrap();
+    // Dialogs such as the export options cancel the old window before opening their own.
+    crate::dialogs::cancel(&mut h.app);
+    assert!(h.app.tool.is_none());
+    h.step(&json!({"start":"sketch.offset"})).unwrap();
+    click_at(&mut h, [0.0, -5.0]);
+    assert!(!h.app.dialog.as_ref().unwrap().inputs[0].items.is_empty());
+    assert_eq!(curves(&h), 2);
 }
 
 /// A line back onto the chain's start only retraces the first line: the chain goes on.
