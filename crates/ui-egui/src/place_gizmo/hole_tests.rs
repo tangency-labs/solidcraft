@@ -373,6 +373,9 @@ fn error(h: &Harness) -> Option<String> {
 #[test]
 fn a_pick_the_held_line_cannot_reach_says_why_and_leaves_the_hole() {
     let mut h = held_on_an_l();
+    // Tall enough for the message and the distances' rows at once.
+    h.call("ui.resize", json!({"width": 1400, "height": 1200}));
+    h.settle();
     let before = places(&h);
     let at = screen(&mut h, Vec3::new(30.0, 25.0, 20.0));
     h.step(&json!({"click": at})).unwrap();

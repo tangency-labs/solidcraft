@@ -24,7 +24,7 @@ use crate::viewport::Hit;
 fn personal_preset_harness() -> Harness {
     let mut h = Harness::new();
     crate::fonts::setup_bundled_fonts(&h.ctx);
-    h.call("ui.resize", json!({"width":1400,"height":1100}));
+    h.call("ui.resize", json!({"width":1400,"height":1200}));
     h.app.run("solid.box", json!({"name":"PresetFixture","length":40,"width":30,"height":20})).unwrap();
     h.app.session.selection = vec![Sel::Face { body: "PresetFixture".into(), index: 5, point: Vec3::new(10.0, 10.0, 20.0) }];
     h.app.start("solid.hole");
@@ -1409,8 +1409,6 @@ fn hole_presets_dirty_legacy_drilled_bottom_is_unchanged_after_recall_and_revert
 #[test]
 fn hole_presets_dirty_invalid_expression_refuses_overwrite_and_cancel_changes_no_data() {
     let mut h = personal_preset_harness();
-    // Tall enough that the message at the top stays in view with the dialog scrolled to its end.
-    h.call("ui.resize", json!({"width": 1400, "height": 1200}));
     dirty_depth(&mut h, "12 mm");
     save_preset(&mut h, "Workshop");
     let saved = serde_json::to_value(&h.app.preferences.hole_presets).unwrap();
