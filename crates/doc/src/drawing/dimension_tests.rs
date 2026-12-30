@@ -582,6 +582,7 @@ fn a_linear_diameter_saves_its_way_and_keeps_its_rules() {
         first_end: None,
         second_end: None,
         extension_from_point: false,
+        extension_beside_round: false,
         role: Default::default(),
     })]);
     d.validate().unwrap();
@@ -624,6 +625,7 @@ fn a_dimensions_own_text_direction_is_saved_and_an_old_one_follows_its_drawing()
         first_end: None,
         second_end: None,
         extension_from_point: false,
+        extension_beside_round: false,
         role: Default::default(),
     })]);
     d.validate().unwrap();
