@@ -2854,11 +2854,30 @@ fn drag_step_snaps_length_and_number_drags_without_restricting_typed_input() {
     assert_eq!(end_big, 1_000_000_001.0);
     assert_eq!(trace_big, [(1_000_000_000.25, false), (1_000_000_000.25, false), (1_000_000_001.0, true)]);
 
-    // Large fractional steps keep their fractional part rather than rounding to an integer.
+    // Large fractional steps and fine distinct steps keep their configured value without rounding.
     let ctx = context();
     let big_frac = |ui: &mut Ui, v: &mut f64| number_field_with_drag_step(ui, v, 0.0..=5_000_000_000.0, 1.0, "", Some(1_000_000_000.5));
     let (end_frac, _) = drag_steps(&ctx, 0.0, "dialog:widget:Value", &[10.0], &big_frac);
     assert_eq!(end_frac, 1_000_000_000.5);
+    let ctx = context();
+    let fine_step = |ui: &mut Ui, v: &mut f64| number_field_with_drag_step(ui, v, 0.0..=10.0, 1.0, "", Some(1.000_000_000_5));
+    let (end_fine, _) = drag_steps(&ctx, 0.0, "dialog:widget:Value", &[10.0], &fine_step);
+    assert_eq!(end_fine, 1.000_000_000_5);
+
+    // Many small moves accumulate the same displacement as one large move even near 2^53.
+    let large_start = 9_007_199_254_740_992.0;
+    let large_field = |ui: &mut Ui, v: &mut f64| number_field_with_drag_step(ui, v, 0.0..=1e16, 1.0, "", Some(1.0));
+    let mut small_moves = vec![7.0_f32];
+    small_moves.resize(94, 1.0_f32);
+    let (end_small, _) = drag_steps(&context(), large_start, "dialog:widget:Value", &small_moves, &large_field);
+    let (end_single, _) = drag_steps(&context(), large_start, "dialog:widget:Value", &[100.0], &large_field);
+    assert_eq!(end_small, large_start + 10.0);
+    assert_eq!(end_small, end_single);
+
+    // Overflowing snap products on an unbounded range never write infinity into the value.
+    let overflow_field = |ui: &mut Ui, v: &mut f64| number_field_with_drag_step(ui, v, f64::NEG_INFINITY..=f64::INFINITY, 1.0, "", Some(1e308));
+    let (end_overflow, _) = drag_steps(&context(), 0.0, "dialog:widget:Value", &[15.0], &overflow_field);
+    assert!(end_overflow.is_finite(), "overflowing snap product must stay finite: {end_overflow}");
 
     // Bounds clamping avoids windup when reversing past the maximum, and off-grid endpoints stay reachable.
     let ctx = context();
@@ -2902,4 +2921,28 @@ fn drag_step_snaps_length_and_number_drags_without_restricting_typed_input() {
         draw_int(events, &mut whole);
     }
     assert_eq!(whole, 13);
+
+    // Holding stationary on an integer above 2^53 preserves the exact value without rounding.
+    let ctx = context();
+    let mut large = 9_007_199_254_740_993_i64;
+    let draw_large = |time: f64, events: Vec<egui::Event>, val: &mut i64| {
+        let mut dragged = false;
+        let mut changed = false;
+        let _ = raw_frame(&ctx, egui::RawInput { time: Some(time), events, ..Default::default() }, |ui| {
+            row(ui, "Large", |ui| {
+                let r = whole_number_field_with_drag_step(ui, val, i64::MIN..=i64::MAX, "", Some(1.0));
+                dragged = r.dragged();
+                changed = r.changed();
+            });
+        });
+        (dragged, changed)
+    };
+    draw_large(0.0, vec![], &mut large);
+    let at = registry::rect_of("dialog:widget:Large").expect("large integer widget").center();
+    draw_large(0.1, pointer(at, true), &mut large);
+    let (dragged, changed) = draw_large(1.5, vec![], &mut large);
+    assert!(dragged, "holding past click timeout enters drag state");
+    assert_eq!((large, changed), (9_007_199_254_740_993_i64, false), "stationary hold must not round exact i64");
+    draw_large(1.6, pointer(at, false), &mut large);
+    assert_eq!(large, 9_007_199_254_740_993_i64);
 }

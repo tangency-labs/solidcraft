@@ -3347,9 +3347,15 @@ fn bounded_number_field<T: egui::emath::Numeric>(
             }
         }
     }
-    let before = value.to_f64();
-    let mut shown = *value;
-    let widget = egui::DragValue::new(&mut shown).range(range.clone()).clamp_existing_to_range(clamp_existing).speed(speed).suffix(suffix);
+    let original = *value;
+    let before = original.to_f64();
+    let mut shown = original;
+    let mut widget = egui::DragValue::new(&mut shown).range(range.clone()).clamp_existing_to_range(clamp_existing).speed(speed).suffix(suffix);
+    if !T::INTEGRAL
+        && let Some(places) = super::drag_step_max_decimals(drag_step, speed)
+    {
+        widget = widget.max_decimals(places);
+    }
     let mut response = if compact {
         let ctx = ui.ctx().clone();
         let format = move |value: f64, decimals| {
@@ -3367,9 +3373,11 @@ fn bounded_number_field<T: egui::emath::Numeric>(
     };
     let snapped = super::apply_drag_snap(ui, &mut response, before, shown.to_f64(), range.start().to_f64()..=range.end().to_f64(), drag_step);
     if response.dragged() && drag_step.is_some_and(|s| s.is_finite() && s > 0.0) {
-        let converted = T::from_f64(snapped);
-        *value = converted;
-        response.flags.set(egui::response::Flags::CHANGED, converted.to_f64() != before);
+        if response.changed() {
+            let converted = T::from_f64(snapped);
+            *value = converted;
+            response.flags.set(egui::response::Flags::CHANGED, converted != original);
+        }
     } else {
         *value = shown;
     }

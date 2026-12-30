@@ -867,7 +867,8 @@ is drawn: input checks, tool schemas and the values the plugin receives stay the
   the built-in tools draw theirs: in the design's units, and it takes typed arithmetic and units
   (`2*3`, `1/4 in`). The plugin still gets millimetres.
 - `x-solidcraft-drag-step` on a `number` or `integer` field snaps mouse drags to multiples of that
-  increment (a positive number for `number`, or a positive whole number for `integer`). For a
+  increment (a positive number for `number`, or a positive whole number up to `9,007,199,254,740,992`
+  (`2^53`) for `integer`). For a
   millimetre length field, the increment is in millimetres while the box displays the design's
   units. Manual text entry stays unrestricted by the drag step, so a user can still type any value
   the field's normal schema limits allow. Omit the annotation to keep the default drag behaviour.
@@ -879,8 +880,9 @@ The manifest is refused when a heading is not text or is longer than 80 characte
 `x-solidcraft-sections` is anything but `"collapsible"`, when `x-solidcraft-section-open` is not a
 boolean or is not on a non-empty `x-solidcraft-section` field of a collapsible schema, when
 `x-solidcraft-unit-from` is not on a number field naming another field that is a string choice, when
-`x-solidcraft-drag-step` is not a positive number on a `number` field or a positive whole number on
-an `integer` field, or when a help link is not an https URL with a domain name.
+`x-solidcraft-drag-step` is not a positive number on a `number` field or a positive whole number up
+to `9,007,199,254,740,992` (`2^53`) on an `integer` field, or when a help link is not an https URL
+with a domain name.
 
 ### Command button label
 
