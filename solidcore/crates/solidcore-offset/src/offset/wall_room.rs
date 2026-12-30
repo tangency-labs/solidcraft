@@ -30,6 +30,7 @@ use crate::math::{Point3, Vec3, EFF_ZERO_SQRT};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
 use crate::nurbs::math::gamma;
+use crate::offset::offset_executive::narrow_ledge::narrow_ledge_sides;
 use crate::offset::offset_executive::reach::smooth_openings;
 use crate::query::api_queries::{face_bounding_box, face_classify_uv, face_closest_point_in_shape};
 use crate::query::brep::{BrepQuery, LiveBrepObjects};
@@ -53,7 +54,7 @@ use crate::topology::face::{
 };
 use crate::topology::topology_traverser::face_edges;
 use crate::topology::trimming_tools::create_uv_trim_curves;
-use crate::topology::{edge, loopuse, Brep, BrepId, EdgeId, EdgeuseId, FaceId};
+use crate::topology::{edge, loopuse, vertex, Brep, BrepId, EdgeId, EdgeuseId, FaceId};
 use crate::{Result, SolidError};
 use solidcore_kernel::{count_apart, Beside};
 use std::collections::{BTreeMap, BTreeSet};
@@ -751,7 +752,8 @@ fn sharp_corners(k: &Kernel, b: &mut Brep, open: &[FaceId], wall: f64) -> Result
 /// [`CLEAR_OF_WALLS`] walls or more from every offset face, and each of them sampled still lies on
 /// `made`. The hollow behind that face was lost on the way, though what is left is a sound solid.
 /// Faces [`under_a_wide_rim`] are not judged, and points in a [`SharpCorner`] of the wall, or
-/// under the rim of one that leans ([`rims`]), show nothing.
+/// under the rim of one that leans ([`rims`]), show nothing. Nor are those of `staying`, which the
+/// hollow is proved not to reach (`closed_short`).
 ///
 /// Samples as [`shell_wall_room`]'s. `false` is no claim that the hollow is whole.
 ///
@@ -763,6 +765,7 @@ pub(crate) fn opening_lost(
     b: &Brep,
     made: &Brep,
     open: &[FaceId],
+    staying: &[FaceId],
     wall: f64,
 ) -> Result<bool> {
     if open.is_empty() || !is_manifold_solid(b)? {
@@ -808,7 +811,7 @@ pub(crate) fn opening_lost(
     let result_objects = LiveBrepObjects::new(&mut result, &result_identity, None)?;
     let mut corners: Option<Vec<SharpCorner>> = None;
     for (i, face) in open.iter().enumerate() {
-        if wide.contains(face) {
+        if wide.contains(face) || staying.contains(face) {
             continue;
         }
         let mut closed = Vec::new();
@@ -876,6 +879,46 @@ pub(crate) fn opening_lost(
     Ok(false)
 }
 
+/// (not upstream, solidcraft#13704) Whether the hollow `cavity` of the inset by `wall` of `b` has
+/// the point `end` on its boundary, where the inset of the faces `round` ends; or whether another
+/// face of `b` that is not in `open` is as near to that point as the wall, and may end the hollow
+/// before it. `false` where the faces cannot be measured.
+///
+/// # Errors
+/// Those of the closest-point solves but operation failures.
+pub(super) fn hollow_ends_at(
+    k: &mut Kernel,
+    b: &Brep,
+    cavity: &Brep,
+    [open, round]: [&[FaceId]; 2],
+    end: Point3,
+    wall: f64,
+) -> Result<bool> {
+    let on = RESOLUTION * cavity.tolerance().max(b.tolerance());
+    let mut clear = |b: &Brep, leave: [&[FaceId]; 2], h: f64| -> Result<Option<bool>> {
+        let mut set = FaceSet::new();
+        for f in brep_p1::faces(b, None)? {
+            k.check_cancelled(OP)?;
+            if !leave.iter().any(|l| l.contains(&f)) && !set.add(k, b, f)? {
+                return Ok(None);
+            }
+        }
+        if set.faces.is_empty() {
+            return Ok(Some(true));
+        }
+        let mut read = b.clone_standing_for_self_keeping_definitions()?;
+        let query = BrepQuery::of_brep(&read);
+        let identity = query.effective_identity();
+        let objects = LiveBrepObjects::new(&mut read, &identity, None)?;
+        set.clear_of(k, &objects, end, h, usize::MAX).map(Some)
+    };
+    Ok(match clear(b, [open, round], wall + on)? {
+        None => false,
+        Some(false) => true,
+        Some(true) => clear(cavity, [&[], &[]], on)? == Some(false),
+    })
+}
+
 /// (not upstream, solidcraft#37233) Whether the inward shell `made` of the solid `b`, the faces
 /// `open` open, has a hollow, and one that nowhere comes nearer than `wall` to a face of `b` that
 /// is not open. A hollow has sharp corners, so each of its points is the wall or more from all
@@ -906,11 +949,28 @@ pub(crate) fn wall_kept(
         }
     }
     let mut read = b.clone_standing_for_self_keeping_definitions()?;
-    let rims = match square_rims(k, &mut read, open) {
+    let mut rims = match square_rims(k, &mut read, open) {
         Ok(found) => found,
         Err(e) if e.is_operation_failure() => return Ok(false),
         Err(e) => return Err(e),
     };
+    // (solidcraft#41714) Past a ledge narrower than the wall the hollow opens over the ledge's
+    // whole width, so it is as near as that to the side that turns down there, at its edge
+    for ledge in rims.iter().map(|rim| rim.0).collect::<BTreeSet<_>>() {
+        let sides = match narrow_ledge_sides(k, &mut read, ledge, open, wall) {
+            Ok(sides) => sides,
+            Err(e) if e.is_operation_failure() => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        for (side, e) in sides {
+            rims.push((side, e));
+            // a wall that meets that edge at an end of it is as near there as the side is
+            let ends = [edge::start_vertex(&read, e)?, edge::end_vertex(&read, e)?];
+            for v in ends.into_iter().flatten() {
+                rims.extend(vertex::faces(&read, v)?.into_iter().map(|f| (f, e)));
+            }
+        }
+    }
     let query = BrepQuery::of_brep(&read);
     let identity = query.effective_identity();
     let objects = LiveBrepObjects::new(&mut read, &identity, None)?;
