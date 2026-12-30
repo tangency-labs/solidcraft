@@ -244,6 +244,42 @@ pub fn same_spot(a: Vec2, b: Vec2, within: f64) -> bool {
     (a.x - b.x).abs() + (a.y - b.y).abs() < within
 }
 
+/// By how many halves of `by` each value moved between `now` and `then`, to the nearest whole one.
+#[must_use]
+pub fn halves_moved(now: &[[f64; 3]], then: &[[f64; 3]], by: f64) -> Vec<[f64; 3]> {
+    let halves = |(a, b): (&[f64; 3], &[f64; 3])| {
+        let mut out = [0.0; 3];
+        for ((o, a), b) in out.iter_mut().zip(a).zip(b) {
+            *o = ((b - a) / by * 2.0).round();
+        }
+        out
+    };
+    now.iter().zip(then).map(halves).collect()
+}
+
+/// The values of `now` moved by each of the `parts`: halves as [`halves_moved`] gives them, times
+/// a length.
+#[must_use]
+pub fn moved_by_halves(now: &[[f64; 3]], parts: &[(&[[f64; 3]], f64)]) -> Vec<[f64; 3]> {
+    let mut out = now.to_vec();
+    for (halves, by) in parts {
+        for (o, h) in out.iter_mut().flatten().zip(halves.iter().flatten()) {
+            *o += h * 0.5 * by;
+        }
+    }
+    out
+}
+
+/// Whether as many values stand on both sides, each within `within` of its own.
+#[must_use]
+pub fn all_near(a: &[[f64; 3]], b: &[[f64; 3]], within: f64) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .flatten()
+            .zip(b.iter().flatten())
+            .all(|(a, b)| (a - b).abs() < within)
+}
+
 /// Whether two boxes share some space; two that only touch do not.
 #[must_use]
 pub fn boxes_overlap([a, b]: [Vec3; 2], [c, d]: [Vec3; 2]) -> bool {
@@ -807,6 +843,27 @@ mod tests {
             1e-9
         ));
         assert!(!same_spot(Vec2::new(1.0, 2.0), Vec2::new(1.0, 2.1), 1e-9));
+    }
+
+    /// Values that move by one, minus a half and none of a length of 8 made 10, then of two lengths
+    /// together; one that moves by a third of it does not land where its nearest half says.
+    #[test]
+    fn values_move_by_halves_of_a_length() {
+        let now = [[8.0, -4.0, 5.0]];
+        let halves = halves_moved(&now, &[[10.0, -5.0, 5.0]], 2.0);
+        assert_eq!(halves, [[2.0, -1.0, 0.0]]);
+        assert_eq!(moved_by_halves(&now, &[(&halves, -8.0)]), [[0.0, 0.0, 5.0]]);
+        let other = [[0.0, 2.0, 1.0]];
+        let both = moved_by_halves(&now, &[(&halves, 2.0), (&other, 6.0)]);
+        assert!(all_near(&both, &[[10.0, 1.0, 8.0]], 1e-9));
+        let third = [[8.0 + 2.0 / 3.0, -4.0, 5.0]];
+        let nearest = halves_moved(&now, &third, 2.0);
+        assert!(!all_near(
+            &moved_by_halves(&now, &[(&nearest, 2.0)]),
+            &third,
+            1e-6
+        ));
+        assert!(!all_near(&now, &[], 1e-6), "as many on both sides");
     }
 
     /// A plate with a hole through it and a post on it: points in the plate, in the hole, in the

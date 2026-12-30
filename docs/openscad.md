@@ -39,9 +39,15 @@ that makes bodies writes each of them as a body of its own: their places follow 
 angle, but there are as many as when the file was written. A step that changes nothing in the design,
 such as a pattern with a count of 1, is not written.
 
-A box, a cylinder or an extrusion that cuts is written 0.01 mm longer on each side where the cut
-comes out of the body, as a hole is. Otherwise the two faces lie in one plane, and OpenSCAD's preview
-(F5) flickers there. The floor of a pocket stays where it is.
+A box placed by its corner, a cylinder or an extrusion without a taper that cuts is written 0.01 mm
+longer on each side where the cut comes out of the body, as a hole is. Otherwise the two faces lie in
+one plane, and OpenSCAD's preview (F5) flickers there. A box placed by its center, an extrusion with a
+taper and a revolve end where they are, so there the preview can still flicker; the rendered part (F6)
+is right.
+
+The floor of a pocket stays where it is. Which sides the cut comes out of is decided for the values
+the design has now: where a changed variable makes a floor of such a side, that floor lies 0.01 mm
+deeper than in the design.
 
 Components stand where the view shows them, also after a move that is not captured yet.
 

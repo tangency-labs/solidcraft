@@ -752,15 +752,21 @@ impl Writer<'_> {
         let place = crate::mat_mul(&moved(values(corner)), turn);
         let size = values(sides);
         let (mut from, mut long, mut out) = (nought(), sides.clone(), Vec::new());
+        // The box as far as it stands out by now: the next side is asked about over all of it, so
+        // that the edge where two sides stand out is looked at too.
+        let (mut least, mut most) = ([0.0; 3], size);
         for k in 0..3 {
             for (upper, [a, b]) in [(false, [-PROUD, -FLUSH]), (true, [size[k] + FLUSH, size[k] + PROUD])] {
-                let (mut low, mut high) = ([0.0; 3], size);
+                let (mut low, mut high) = (least, most);
                 (low[k], high[k]) = (a, b);
                 let there = csg::box_at(&place, [low, high]);
                 if self.open(there) {
                     out.push(there);
                     long[k] = sides[k].clone().plus(if long[k] == sides[k] { PROUD } else { 2.0 * PROUD });
-                    if !upper {
+                    if upper {
+                        most[k] = b;
+                    } else {
+                        least[k] = a;
                         from[k] = Scad::Number(-PROUD);
                     }
                 }
@@ -883,35 +889,29 @@ impl Writer<'_> {
             Ok(solved.ok().filter(solidcraft_sketch::SolveReport::ok).and_then(|_| read(&sketch)))
         };
         let Some(now) = read(sketch) else { return Ok(Places::default()) };
-        let near = |a: f64, b: f64| (a - b).abs() < 1e-6;
         let mut kept: Vec<(&String, f64, Vec<[f64; 3]>)> = Vec::new();
         for (name, value) in tried {
             let (Some(more), Some(less)) = (with(&[(name, 1.25)])?, with(&[(name, 0.8)])?) else { continue };
-            let halves: Vec<[f64; 3]> =
-                now.iter().zip(&more).map(|(a, b)| [0, 1, 2].map(|k| ((b[k] - a[k]) / (0.25 * value) * 2.0).round())).collect();
-            let moves = |to: &[[f64; 3]], by: f64| {
-                now.iter().zip(to).zip(&halves).all(|((a, b), h)| (0..3).all(|k| near(b[k], a[k] + h[k] * 0.5 * by * value)))
-            };
-            if moves(&more, 0.25) && moves(&less, -0.2) && halves.iter().flatten().any(|h| *h != 0.0) {
+            let halves = csg::halves_moved(&now, &more, 0.25 * value);
+            let lands = |to: &[[f64; 3]], by: f64| csg::all_near(&csg::moved_by_halves(&now, &[(&halves, by * value)]), to, 1e-6);
+            if lands(&more, 0.25) && lands(&less, -0.2) && halves.iter().flatten().any(|h| *h != 0.0) {
                 kept.push((name, value, halves));
             }
         }
         let changes: Vec<(&String, f64)> = kept.iter().enumerate().map(|(i, (name, ..))| (*name, if i % 2 == 0 { 1.1 } else { 0.95 })).collect();
         let together = if kept.is_empty() { None } else { with(&changes)? };
         let Some(together) = together else { return Ok(Places::default()) };
-        let sum = |i: usize, k: usize, by: &dyn Fn(usize) -> f64| -> f64 {
-            kept.iter().enumerate().map(|(d, (_, value, halves))| halves[i][k] * 0.5 * value * by(d)).sum()
+        // The marks where the dimensions kept are changed by these parts of themselves.
+        let at = |by: &dyn Fn(usize) -> f64| {
+            let parts: Vec<(&[[f64; 3]], f64)> = kept.iter().enumerate().map(|(d, (_, value, halves))| (halves.as_slice(), value * by(d))).collect();
+            csg::moved_by_halves(&now, &parts)
         };
-        let agrees = (0..now.len()).all(|i| (0..3).all(|k| near(together[i][k], now[i][k] + sum(i, k, &|d| changes[d].1 - 1.0))));
-        if !agrees {
+        if !csg::all_near(&at(&|d| changes[d].1 - 1.0), &together, 1e-6) {
             return Ok(Places::default());
         }
-        let points = marks.iter().enumerate().map(|(i, (at, ..))| {
-            let coordinate = |k: usize| Coordinate {
-                constant: settled(now[i][k] - sum(i, k, &|_| 1.0)),
-                halves: kept.iter().map(|(.., halves)| halves[i][k]).collect(),
-            };
-            (*at, [0, 1, 2].map(coordinate))
+        let points = marks.iter().zip(at(&|_| -1.0)).enumerate().map(|(i, ((mark, ..), rest))| {
+            let coordinate = |k: usize| Coordinate { constant: settled(rest[k]), halves: kept.iter().map(|(.., halves)| halves[i][k]).collect() };
+            (*mark, [0, 1, 2].map(coordinate))
         });
         let points = points.collect();
         Ok(Places { dimensions: kept.iter().map(|(name, value, _)| self.expression(name, Kind::Length, *value)).collect(), points })

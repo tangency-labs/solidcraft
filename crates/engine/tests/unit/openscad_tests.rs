@@ -1121,3 +1121,27 @@ fn a_cut_stands_out_only_where_it_leaves_the_body() {
     assert!(shapes[0]([50.0, 10.0, 4.995]) && !shapes[0]([50.0, 10.0, 5.005]), "the floor under the copy\n{text}");
     assert!(shapes[0]([30.005, 10.0, 2.0]) && shapes[0]([10.0, 3.0, 5.005]), "the walls the cut box leaves\n{text}");
 }
+
+/// A cut that comes out of the body on two sides leaves what lies only past the edge between them:
+/// the tip of an arm 0.002 mm away from both, which either side alone does not reach.
+#[test]
+fn a_cut_leaves_the_tip_past_the_edge_of_two_open_sides() {
+    let mut s = crate::session();
+    let block = |s: &mut Session, corner: Value, size: [f64; 3], operation: &str| {
+        let mut p = json!({"corner": corner, "length": size[0], "width": size[1], "height": size[2]});
+        if !operation.is_empty() {
+            p["operation"] = json!(operation);
+        }
+        run(s, "solid.box", p);
+    };
+    block(&mut s, json!([0, 0, 0]), [20.0, 20.0, 10.0], "");
+    block(&mut s, json!([-5, 4, 0]), [5.0, 12.0, 3.0], "join");
+    block(&mut s, json!([-5, 5, 3]), [3.0, 10.0, 12.0], "join");
+    block(&mut s, json!([-2, 6, 10.002]), [1.998, 8.0, 4.0], "join");
+    block(&mut s, json!([0, 0, 5]), [10.0, 20.0, 5.0], "cut");
+    let (text, reply) = written(&mut s, "arm");
+    assert!(!text.contains("polyhedron") && warnings(&reply).is_empty(), "{reply}\n{text}");
+    let (shapes, _) = Reader::read(&text);
+    assert!(shapes[0]([-0.004, 10.0, 10.005]), "the tip of the arm\n{text}");
+    assert!(!shapes[0]([0.5, 10.0, 7.0]), "the cut itself\n{text}");
+}
