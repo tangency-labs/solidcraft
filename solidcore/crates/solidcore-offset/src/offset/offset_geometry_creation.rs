@@ -122,7 +122,9 @@
 //!   within the tolerance crosses the offset nor the place where another neighbour's extension
 //!   stops is the corner. A curve the solve gives only those two places for, each a touch by
 //!   itself, stays within the tolerance between them, and the touch there counts too (#41702).
-//!   Solidcore-native, no fork commit.
+//!   Where the edge's two faces do not stand square, as under a sloping top, they carry the
+//!   vertex past the touch, and the end is the touch nearest its drop onto the curve
+//!   (`touch_at_vertex`, #40621). Solidcore-native, no fork commit.
 //! - **A collapsed round's end at a tangent edge.** Where a chain of rounds thinner than the
 //!   wall collapses and the face beyond a collapsed round is tangent to one of the curve's
 //!   faces along an original edge T, `trim_extended_edge` ends the curve where T's offset
@@ -276,8 +278,10 @@ mod contact_branches;
 mod net_cells;
 mod thread_cap_rail;
 mod thread_corner;
+pub use contact_branches::faces_touch_at_edge_end;
 use thread_corner::ThreadCornerEnd;
 mod thread_separator;
+mod whole_conics;
 
 use crate::blend::fillet_section::interval::Ivl;
 use crate::blend::fillet_standard_solver::p1::CircularCrossSectionFsg;
@@ -364,10 +368,18 @@ const OP_ANALYTICS_EXACT: &str = "offset::offset_geometry_creation::make_edges_o
 /// rail; a loop longer than this is no round of two supports and has none.
 const MAX_COLLAPSED_ROUND_SIDES: usize = 64;
 
-/// (not upstream, #40370) A stretch of a curve within the tolerance of an extended surface: the
-/// surface, its domain, the tolerance, and both ends of the stretch as the curve's parameter and
-/// the surface's.
-type Stretch<O> = (O, Extent2d, f64, [(f64, Point2); 2]);
+/// (not upstream, #40370) A stretch of a curve within the tolerance of a neighbour's extended
+/// surface.
+struct Stretch<O> {
+    /// The neighbour's offset edge use.
+    neighbour: O,
+    surface: O,
+    domain: Extent2d,
+    tol: f64,
+    /// Both ends as the curve's parameter and the surface's, the same twice for a place to look
+    /// beside.
+    ends: [(f64, Point2); 2],
+}
 
 /// (not upstream, solidcraft#16983) An extended edge's trim interval on its curve, and
 /// whether its offset is inverted: the trim point of the base edge use's start vertex
@@ -937,6 +949,29 @@ fn tangent_gap_samples<B>(
 
 // ---- what the unit needs from the executive and the B-reps --------------------------------
 
+/// Not upstream (tangency-labs/solidcore#3411): for each end of an offset edge use (its start,
+/// then its end), whether it stands for the start and for the end of the original use it was
+/// matched to. The two uses may run opposite ways. An end stands for neither where the offset
+/// use is a piece of the original's offset, and for both where one vertex closes the edge.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MatchedEnds(pub(crate) [[bool; 2]; 2]);
+
+impl MatchedEnds {
+    /// Whether each end of the offset use, its start and then its end, is where the offset meets
+    /// the original's start (`at_start`) or end: an end that stands for it. Where none does, an
+    /// end that stands for neither of the original's: the offset ends there now.
+    pub(crate) fn at(self, at_start: bool) -> [bool; 2] {
+        let there = self
+            .0
+            .map(|[start, end]| if at_start { start } else { end });
+        if there == [false; 2] {
+            self.0.map(|ends| ends == [false; 2])
+        } else {
+            there
+        }
+    }
+}
+
 /// What this unit uses of the offset executive (`SmOffsetExecutive`, ported as
 /// [`crate::offset::offset_executive::p1::OffsetExecutive`]): its stored flags, the
 /// faces to shell, the relation of original edge uses to offset edge uses and its
@@ -1151,6 +1186,13 @@ pub trait OffsetExecutive<O> {
     /// `GetOffsetEdgeuse`: the offset edge use related to `original`, only when exactly
     /// one is (`m_vEUToEU` is a many-to-many `SmRelation`; none or several give `None`).
     fn offset_edgeuse(&self, original: O) -> Option<O>;
+    /// Not upstream (tangency-labs/solidcore#3411): which ends of the offset edge use of
+    /// `original` ([`Self::offset_edgeuse`]) stand for which of its own; `None` where that is
+    /// not known, as always unless the adapter says so.
+    fn matched_ends(&self, original: O) -> Option<MatchedEnds> {
+        let _ = original;
+        None
+    }
     /// Not upstream (WR-344 refinement, tangency-labs/solidcore#1795): `EdgeuseOffset`
     /// could not mate the offsets of `original`'s edge (`MateEdges` failed, which upstream
     /// only reports), so the merge must still intersect them. The default ignores it.
@@ -2943,8 +2985,10 @@ fn mate_intersection<O: SolutionObject + Copy + PartialEq>(
 /// rounding (3.4e-11 in `a_tilted_box_top_meets_its_sides_at_the_exact_plane_meets`)
 /// where the marched piece is on both to 1e-15.
 ///
-/// (not upstream, #17210) Then one curve through a tangent point of the surfaces
-/// ([`join_through_tangent_points`], at the edge's B-rep tolerance `tol`).
+/// (not upstream, #17210) Then the marched pieces are one curve through a tangent point of
+/// the surfaces, at the edge's B-rep tolerance `tol` ([`join_through_tangent_points`]). The
+/// exact arcs are joined by the mate, which knows where its edge ends
+/// ([`whole_conics::join_conic_arcs`]).
 ///
 /// # Errors
 ///
@@ -3454,6 +3498,23 @@ fn piece_ends(
             _ => return Ok(None),
         }
     }
+    ends_of_piece(k, ssi, piece)
+}
+
+/// The ends of piece `piece` of `ssi`; `None` for a piece without its UV curves, one that is a
+/// point, or one with no tangent at an end.
+fn ends_of_piece(
+    k: &Kernel,
+    ssi: &SurfaceIntersection,
+    piece: usize,
+) -> Result<Option<[PieceEnd; 2]>> {
+    let (Some(c3), Some(Some(uv1)), Some(Some(uv2))) = (
+        ssi.curves_3d.get(piece),
+        ssi.surface1_uv_curves.get(piece),
+        ssi.surface2_uv_curves.get(piece),
+    ) else {
+        return Ok(None);
+    };
     if c3.is_degenerate(k, EFF_ZERO, None)? {
         return Ok(None);
     }
@@ -4496,6 +4557,57 @@ fn touch_between(
     Ok(None)
 }
 
+/// Not upstream (#40621): where `curve` touches `surface` beside its point at `t`, which drops
+/// onto the surface at `uv`: one crossing of a dip, or a place the curve comes near and turns
+/// back. The stretch about the point is doubled, from `tol` on, until it holds a touch
+/// ([`touch_between`]). A side stops growing once the curve stands off by eight times `tol`
+/// there: past the crossing of a dip `tol` deep, a bend that is even stands off by that much as
+/// far on as twice the way to its bottom. `None` once both sides have stopped: the curve crosses
+/// the surface there and goes on.
+///
+/// # Errors
+///
+/// Those of [`touch_between`] and of the evaluations.
+fn touch_beside(
+    k: &Kernel,
+    curve: &Curve,
+    (t, uv): (f64, Point2),
+    surface: &Surface,
+    domain: &Extent2d,
+    tol: f64,
+) -> Result<Option<Point3>> {
+    const OP: &str = "offset_geometry_creation::touch_beside";
+    let pv = curve.evaluate(k, t, 1, true, true)?;
+    let speed = pv.get(1).map_or(0.0, |d| d.length());
+    let whole = curve.natural_interval();
+    // (none for a curve that stops, or a step too small to be one: the doubling ends)
+    let mut half = tol / speed;
+    let (mut ends, mut grows) = ([t, t], [true, true]);
+    while half > 0.0 && half < whole.length() && grows.contains(&true) {
+        k.check_cancelled(OP)?;
+        for (end, (grows, half)) in ends.iter_mut().zip(grows.iter().zip([-half, half])) {
+            if *grows {
+                *end = (t + half).max(whole.min()).min(whole.max());
+            }
+        }
+        let touch = touch_between(k, curve, ends.map(|t| (t, uv)), surface, domain, tol)?;
+        if touch.is_some() {
+            return Ok(touch);
+        }
+        for (end, grows) in ends.iter().zip(&mut grows) {
+            let point = curve.evaluate_point(k, *end)?;
+            let options = DropPointOptions {
+                guess_uv: Some(uv),
+                ..DropPointOptions::default()
+            };
+            let dropped = surface.drop_point::<NoObject>(k, point, domain, &options)?;
+            *grows = *grows && dropped.success && dropped.gap <= 8.0 * tol;
+        }
+        half *= 2.0;
+    }
+    Ok(None)
+}
+
 /// Whether a move of `distance` stays within `allowed`: written so that a NaN on either
 /// side refuses.
 fn move_within(distance: f64, allowed: f64) -> bool {
@@ -4766,6 +4878,37 @@ fn is_arc(k: &Kernel, c: &BSplineCurve, num_samples: u64, tol: f64) -> Result<Op
 }
 
 // ---- the geometry creation --------------------------------------------------------------------
+
+/// The vertex edge use `eu` starts at.
+fn start_of<O: ClassObject + SolutionObject>(brep: &impl OffsetBrep<O>, eu: O) -> Result<O> {
+    brep.edgeuse_vertex(eu)?
+        .ok_or(dangling("edge use without vertex"))
+}
+
+/// Not upstream (tangency-labs/solidcore#3411): whether the offset of original edge use `eu`
+/// may meet `corner`, a vertex of `eu`'s edge, at its start and at its end
+/// ([`MatchedEnds::at`]). Both, where that is not known: the uses were not matched, or `eu` has
+/// `corner` at both its ends or at neither.
+pub(crate) fn ends_at_corner<O: ClassObject + SolutionObject>(
+    brep: &impl OffsetBrep<O>,
+    executive: &impl OffsetExecutive<O>,
+    eu: O,
+    corner: Option<O>,
+) -> Result<[bool; 2]> {
+    let Some((ends, corner)) = executive.matched_ends(eu).zip(corner) else {
+        return Ok([true; 2]);
+    };
+    let mate = brep
+        .edgeuse_mate(eu)?
+        .ok_or(dangling("edge use without mate"))?;
+    let at_start = start_of(brep, eu)? == corner;
+    let at_end = start_of(brep, mate)? == corner;
+    Ok(if at_start == at_end {
+        [true; 2]
+    } else {
+        ends.at(at_start)
+    })
+}
 
 /// The face of edge use `eu`.
 ///
@@ -7460,8 +7603,11 @@ impl OffsetGeometryCreation {
             // the neighbours' offset edge uses, each with its original where it lies at the corner
             let mut off_adj_eus: Vec<(O, Option<O>)> = Vec::new();
             let mut collapsed_across: Vec<CollapsedAcross<O>> = Vec::new();
+            // (not upstream, #40621) each of `off_adj_eus` with the edge use it lies across
+            let mut crossed: Vec<(O, O)> = Vec::new();
             let mut tan_eus: Vec<O> = Vec::new(); // list of NextEdgeuses between tangent faces
             let mut tan_uvs: Vec<Option<O>> = Vec::new(); // list of BaseCurve UVTrimCurves when NextEdgeuse is a tangent sector
+            let mut tan_corners: Vec<O> = Vec::new(); // (not upstream) the vertex each of them shares with its base edge use
 
             // the base vertex and the neighbours of each iteration
             let base_vertex: O;
@@ -7485,12 +7631,15 @@ impl OffsetGeometryCreation {
                         base_vertex,
                         base_edge,
                         bcw,
+                        base_vertex,
                         uv_curve_base,
                         tan_tol_deg,
                         curve_faces,
                         &mut tan_eus,
                         &mut tan_uvs,
+                        &mut tan_corners,
                         &mut off_adj_eus,
+                        &mut crossed,
                         &mut collapsed_across,
                     )?;
                 }
@@ -7516,12 +7665,15 @@ impl OffsetGeometryCreation {
                             other_base_vertex,
                             other_base_edge,
                             obccw,
+                            start_of(brep, obccw)?,
                             uv_curve_other_base,
                             tan_tol_deg,
                             curve_faces,
                             &mut tan_eus,
                             &mut tan_uvs,
+                            &mut tan_corners,
                             &mut off_adj_eus,
+                            &mut crossed,
                             &mut collapsed_across,
                         )?;
                     }
@@ -7549,12 +7701,15 @@ impl OffsetGeometryCreation {
                         base_vertex,
                         base_edge,
                         bccw,
+                        start_of(brep, bccw)?,
                         uv_curve_base,
                         tan_tol_deg,
                         curve_faces,
                         &mut tan_eus,
                         &mut tan_uvs,
+                        &mut tan_corners,
                         &mut off_adj_eus,
+                        &mut crossed,
                         &mut collapsed_across,
                     )?;
                 }
@@ -7580,12 +7735,15 @@ impl OffsetGeometryCreation {
                             other_base_vertex,
                             other_base_edge,
                             obcw,
+                            start_of(brep, other_base)?,
                             uv_curve_other_base,
                             tan_tol_deg,
                             curve_faces,
                             &mut tan_eus,
                             &mut tan_uvs,
+                            &mut tan_corners,
                             &mut off_adj_eus,
+                            &mut crossed,
                             &mut collapsed_across,
                         )?;
                     }
@@ -7690,6 +7848,7 @@ impl OffsetGeometryCreation {
             if executive.is_kept_pinch(base_vertex) {
                 tan_eus.clear();
                 tan_uvs.clear();
+                tan_corners.clear();
                 off_adj_eus.clear();
                 collapsed_across.clear();
             }
@@ -7927,6 +8086,7 @@ impl OffsetGeometryCreation {
                     break;
                 }
                 let tan_uv = tan_uvs.get(itry).copied().flatten();
+                let corner = tan_corners.get(itry).copied();
                 let mut uv_curve = brep.edgeuse_uv_trim_curve(tan_eu)?;
 
                 // If this has already been mated then we should just grab the point of the vertex
@@ -7943,16 +8103,22 @@ impl OffsetGeometryCreation {
                         .edgeuse_edge(tan_eu)?
                         .ok_or(dangling("edge use without edge"))?;
                     for eu in brep.edge_edgeuses(tan_edge)? {
-                        if brep.edgeuse_vertex(eu)? != Some(base_vertex) {
+                        if brep.edgeuse_vertex(eu)? != corner {
                             continue;
                         }
                         let Some(off_eu) = executive.offset_edgeuse(eu) else {
                             continue;
                         };
-                        // where its offset's curve starts (its vertex may have been moved to
-                        // the ends of the lens's own offset edges, which go)
+                        // where its offset's curve starts, or ends where the offset use runs
+                        // the other way (its vertex may have been moved to the ends of the
+                        // lens's own offset edges, which go)
+                        let at = match ends_at_corner(brep, executive, eu, corner)? {
+                            [true, _] => 0.0,
+                            [false, true] => 1.0,
+                            [false, false] => continue,
+                        };
                         let point =
-                            edgeuse_normalized_evaluate(k, brep, off_eu, 0.0, false, false, true)?;
+                            edgeuse_normalized_evaluate(k, brep, off_eu, at, false, false, true)?;
                         let sols2 = Self::point_solve(
                             k,
                             brep,
@@ -7992,59 +8158,53 @@ impl OffsetGeometryCreation {
                         let Some(off_eu) = executive.offset_edgeuse(eu) else {
                             continue;
                         };
-                        let mut v = brep
+                        // (not upstream, tangency-labs/solidcore#3411) an end that stands for
+                        // the neighbour's far corner is no end here, though it may lie on
+                        // the curve: mating the edge at one end of a face whose offset is
+                        // empty moves the corner it shares with this neighbour, and the far
+                        // corner is then the one left on the curve. Beside an edge whose new
+                        // surfaces cross, an end off the curve is a refusal (below), so both
+                        // stay candidates.
+                        let [starts, ends_there] = if crossing {
+                            [true; 2]
+                        } else {
+                            ends_at_corner(brep, executive, eu, corner)?
+                        };
+                        let v = brep
                             .edgeuse_vertex(off_eu)?
                             .ok_or(dangling("edge use without vertex"))?;
-
-                        // get point on 3DCurve closest to pOffEu->StartVertex
-                        let tol_3d = self.this_approx_tol_3d * 10.0;
-                        let point = brep.vertex_point(v)?;
-                        let sols2 = Self::point_solve(
-                            k,
-                            brep,
-                            curve_3d,
-                            SolverOperation::Minimize,
-                            point,
-                            tol_3d,
-                            Some(tol_3d),
-                            SolutionRequested::All,
-                        )?;
-
-                        // save solutions
-                        if !sols2.is_empty() {
-                            solutions.append(&sols2);
-                            found_3d_vertex = true;
-                            if let Some(ends) = crossing_ends.as_mut().filter(|_| crossing) {
-                                ends.append(&sols2);
-                            }
-                        } // end found a solution check
-
-                        // not get point on 3DCurve closest to pOffEd0->EndVertex
                         let off_edge = brep
                             .edgeuse_edge(off_eu)?
                             .ok_or(dangling("edge use without edge"))?;
-                        let Some(other_v) = brep.edge_other_vertex(off_edge, v)? else {
-                            continue; // Closed Curve Case
-                        };
-                        v = other_v;
-                        let point = brep.vertex_point(v)?;
-                        let sols2 = Self::point_solve(
-                            k,
-                            brep,
-                            curve_3d,
-                            SolverOperation::Minimize,
-                            point,
-                            tol_3d,
-                            Some(tol_3d),
-                            SolutionRequested::All,
-                        )?;
+                        // (none for a closed curve)
+                        let other_v = brep.edge_other_vertex(off_edge, v)?;
 
-                        // save solutions
-                        if !sols2.is_empty() {
-                            solutions.append(&sols2);
-                            found_3d_vertex = true;
-                            if let Some(ends) = crossing_ends.as_mut().filter(|_| crossing) {
-                                ends.append(&sols2);
+                        // get the points on 3DCurve closest to pOffEu->StartVertex and to
+                        // pOffEd0->EndVertex
+                        for v in [starts.then_some(v), other_v.filter(|_| ends_there)]
+                            .into_iter()
+                            .flatten()
+                        {
+                            let tol_3d = self.this_approx_tol_3d * 10.0;
+                            let point = brep.vertex_point(v)?;
+                            let sols2 = Self::point_solve(
+                                k,
+                                brep,
+                                curve_3d,
+                                SolverOperation::Minimize,
+                                point,
+                                tol_3d,
+                                Some(tol_3d),
+                                SolutionRequested::All,
+                            )?;
+
+                            // save solutions
+                            if !sols2.is_empty() {
+                                solutions.append(&sols2);
+                                found_3d_vertex = true;
+                                if let Some(ends) = crossing_ends.as_mut().filter(|_| crossing) {
+                                    ends.append(&sols2);
+                                }
                             }
                         }
                     }
@@ -8219,6 +8379,13 @@ impl OffsetGeometryCreation {
                 cut_faces.push(f);
                 let mut cuts_of_face = Vec::new();
                 let mut grazes: Vec<(f64, Point2)> = Vec::new();
+                let stretch = |ends| Stretch {
+                    neighbour: off_adj_eu,
+                    surface: ext_surface,
+                    domain: ext_domain,
+                    tol: tol_3d,
+                    ends,
+                };
                 let mut runs_along = false;
                 for sol in sols2.as_slice() {
                     // Not upstream (WR-495): a curve that lies on the surface all the way
@@ -8238,7 +8405,7 @@ impl OffsetGeometryCreation {
                             Ok((end.param(0)?, Point2::new(end.param(1)?, end.param(2)?)))
                         };
                         let ends = [at(&sol.start)?, at(&sol.end)?];
-                        stretches.push((ext_surface, ext_domain, tol_3d, ends));
+                        stretches.push(stretch(ends));
                         // Not upstream (solidcraft#41710): nor is a line that runs along a plane as
                         // far as both reach cut by it
                         if runs_along_plane(
@@ -8361,10 +8528,11 @@ impl OffsetGeometryCreation {
                 grazes.sort_by(|a, b| a.0.total_cmp(&b.0));
                 for apart in [1, 2] {
                     let pairs = grazes.iter().zip(grazes.iter().skip(apart));
-                    stretches.extend(
-                        pairs.map(|(&lo, &hi)| (ext_surface, ext_domain, tol_3d, [lo, hi])),
-                    );
+                    stretches.extend(pairs.map(|(&lo, &hi)| stretch([lo, hi])));
                 }
+                // Not upstream (#40621): a touch may lie beside a place too, where the solve gives
+                // one of the two alone, or where the curve comes near without reaching the surface
+                stretches.extend(grazes.iter().map(|&graze| stretch([graze, graze])));
                 if let Some(&(lo, hi)) = face_solutions.last() {
                     if lo == hi {
                         other_corner |= turned_away;
@@ -8384,7 +8552,9 @@ impl OffsetGeometryCreation {
             // and the curve touches a neighbour's extended surface where the edge's two faces
             // carry the vertex, that touch is the end. The end of a stretch, or a meeting of the
             // three surfaces near it, is one of the two places where a dip within the tolerance
-            // crosses the surface, or where another neighbour's extension stops
+            // crosses the surface, or where another neighbour's extension stops. Where the faces
+            // carry it to none, as under a sloping top, the touch nearest the vertex is the end
+            // (#40621)
             let mut touch = None;
             if !stretches.is_empty()
                 && solutions
@@ -8393,14 +8563,14 @@ impl OffsetGeometryCreation {
                     .all(|sol| sol.solution_type == SolutionType::RangeOfValues)
             {
                 let mut touches = Vec::new();
-                for (surface, domain, tol, ends) in stretches {
+                for stretch in stretches.iter().filter(|s| s.ends[0].0 != s.ends[1].0) {
                     touches.extend(touch_between(
                         k,
                         curve_of(brep, curve_3d)?,
-                        ends,
-                        surface_of(brep, surface)?,
-                        &domain,
-                        tol,
+                        stretch.ends,
+                        surface_of(brep, stretch.surface)?,
+                        &stretch.domain,
+                        stretch.tol,
                     )?);
                 }
                 if !touches.is_empty() {
@@ -8411,6 +8581,30 @@ impl OffsetGeometryCreation {
                         [Some(base_edgeuse), other_base_edgeuse],
                         brep.vertex_point(base_vertex)?,
                         &touches,
+                        brep.brep_tolerance(base_edge)?,
+                    )?;
+                }
+                if touch.is_none() {
+                    // (a neighbour the curve's own face runs into smoothly here is none it touches)
+                    let mut beside = Vec::new();
+                    for stretch in stretches {
+                        let across = crossed.iter().find(|&&(off, _)| off == stretch.neighbour);
+                        let smooth = match across {
+                            Some(&(_, eu)) => {
+                                self.runs_on_smoothly(k, brep, eu, base_vertex, tan_tol_deg)?
+                            }
+                            None => false,
+                        };
+                        if !smooth {
+                            beside.push(stretch);
+                        }
+                    }
+                    touch = self.touch_at_vertex(
+                        k,
+                        brep,
+                        curve_3d,
+                        brep.vertex_point(base_vertex)?,
+                        &beside,
                         brep.brep_tolerance(base_edge)?,
                     )?;
                 }
@@ -9932,6 +10126,126 @@ impl OffsetGeometryCreation {
             .find(|&place| distance(corner, place) <= tol))
     }
 
+    /// Not upstream (#40621): whether the two faces across `edgeuse` run into each other smoothly
+    /// at `vertex`, an end of its edge: their offsets carry the vertex to one place, within the
+    /// distance `tan_tol_deg` moves it. The edge itself may be a crease farther on, as between
+    /// two lofts that part from a common tangent plane: their offsets part there too, on a curve
+    /// through the corner, which is where the three surfaces meet and no touch. `true` too where
+    /// that cannot be measured.
+    ///
+    /// # Errors
+    ///
+    /// An unported or cancelled evaluation.
+    fn runs_on_smoothly<O: ClassObject + SolutionObject>(
+        &self,
+        k: &Kernel,
+        brep: &impl OffsetBrep<O>,
+        edgeuse: O,
+        vertex: O,
+        tan_tol_deg: f64,
+    ) -> Result<bool> {
+        let images = (|| -> Result<_> {
+            let radial = brep
+                .edgeuse_radial(edgeuse)?
+                .ok_or(dangling("edge use without radial"))?;
+            Ok([
+                self.offset_vertex_image(k, brep, edgeuse, vertex)?,
+                self.offset_vertex_image(k, brep, radial, vertex)?,
+            ])
+        })();
+        match images {
+            Ok([a, b]) => {
+                let apart = self.offset_distance().abs() * (tan_tol_deg * PI / 180.0);
+                // (a distance that is no number tells nothing apart)
+                let parted = distance(a, b) > apart;
+                Ok(!parted)
+            }
+            Err(e) if e.is_unported_or_cancelled() => Err(e),
+            Err(_) => Ok(true),
+        }
+    }
+
+    /// Not upstream (#40621): the place where `curve_3d` touches one of the neighbours' offsets
+    /// that `stretches` name, nearest to the drop of the old vertex `point` onto the curve. An
+    /// edge that touches a neighbour at its vertex has an offset that touches the neighbour's
+    /// offset beside it: at the drop where the edge's two faces stand square, and by the distance
+    /// times the tangent of their slant along the curve where they do not. `None` where that is
+    /// farther than the offset distance ([`Self::grazing_end`]'s bound), at a slant of more than 45
+    /// degrees: the end is then found as without a touch.
+    ///
+    /// The touch lies on a stretch ([`touch_between`]) or, where a neighbour's stretches hold none,
+    /// beside one of the places the solve gives for it, which come after them ([`touch_beside`]).
+    /// Where a touch beside a place is the drop itself, within `tol`, the end is the drop.
+    ///
+    /// # Errors
+    ///
+    /// Those of the drop onto the curve, and an unported or cancelled search.
+    fn touch_at_vertex<O: ClassObject + SolutionObject>(
+        &self,
+        k: &Kernel,
+        brep: &mut impl OffsetBrep<O>,
+        curve_3d: O,
+        point: Point3,
+        stretches: &[Stretch<O>],
+        tol: f64,
+    ) -> Result<Option<Point3>> {
+        let mut touches = Vec::new();
+        // (the neighbour a touch is found on already: no place is looked beside for it)
+        let mut held = None;
+        for stretch in stretches {
+            let alone = stretch.ends[0].0 == stretch.ends[1].0;
+            if alone && held == Some(stretch.neighbour) {
+                continue;
+            }
+            let curve = curve_of(brep, curve_3d)?;
+            let surface = surface_of(brep, stretch.surface)?;
+            let (domain, near) = (&stretch.domain, stretch.tol);
+            let [from, to] = stretch.ends;
+            let found = if alone {
+                touch_beside(k, curve, from, surface, domain, near)
+            } else {
+                touch_between(k, curve, [from, to], surface, domain, near)
+            };
+            // (a search that fails finds none: the end is found as without it)
+            let found = match found {
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                found => found.ok().flatten(),
+            };
+            if let Some(touch) = found {
+                touches.push((touch, alone));
+                held = Some(stretch.neighbour);
+            }
+        }
+        if touches.is_empty() {
+            return Ok(None);
+        }
+        let drops = Self::point_solve(
+            k,
+            brep,
+            curve_3d,
+            SolverOperation::Minimize,
+            point,
+            tol,
+            None,
+            SolutionRequested::All,
+        )?;
+        let mut best: Option<(f64, Point3)> = None;
+        for drop in drops.as_slice() {
+            let from = curve_of(brep, curve_3d)?.evaluate_point(k, drop.start.param(0)?)?;
+            for &(touch, alone) in &touches {
+                let moved = distance(touch, from);
+                let nearer = best.is_none_or(|(least, ..)| moved < least);
+                if moved <= self.offset_distance().abs() && nearer {
+                    // (the drop is exact on the curve, where a touch found beside a single place
+                    // is only as sure along it as the root of the solve's error)
+                    let at_drop = alone && moved <= tol;
+                    best = Some((moved, if at_drop { from } else { touch }));
+                }
+            }
+        }
+        Ok(best.map(|(_, touch)| touch))
+    }
+
     /// Not upstream (#3495): the end of an offset edge's curve `curve_3d` at a vertex where
     /// no neighbour's offset cuts it, but where a neighbour's offset meets it at a shallow
     /// angle (`uncut`: the neighbours' extended surfaces and domains whose cuts were taken for
@@ -10333,7 +10647,9 @@ impl OffsetGeometryCreation {
     /// are not tangent at the vertex, the offset of the neighbour's radial edge use
     /// goes to the adjacent list. (Not upstream, WR-346: a neighbour whose radial lies
     /// on a collapsed face gives the offset of the edge use across that face, seen from
-    /// `base_vertex`, instead.)
+    /// `base_vertex`, instead.) `corner` is the vertex the neighbour shares with the edge use
+    /// it is the neighbour of. It goes with it into the tangent lists: `base_vertex` on the base
+    /// edge, but a vertex of the other edge where the curve is mated across a face between two.
     #[allow(clippy::too_many_arguments)]
     fn collect_neighbour<O: ClassObject + SolutionObject>(
         &self,
@@ -10344,12 +10660,15 @@ impl OffsetGeometryCreation {
         vertex: O,
         base_edge: O,
         neighbour: O,
+        corner: O,
         base_uv: Option<O>,
         tan_tol_deg: f64,
         curve_faces: [Option<O>; 2],
         tan_eus: &mut Vec<O>,
         tan_uvs: &mut Vec<Option<O>>,
+        tan_corners: &mut Vec<O>,
         off_adj_eus: &mut Vec<(O, Option<O>)>,
+        crossed: &mut Vec<(O, O)>,
         collapsed_across: &mut Vec<CollapsedAcross<O>>,
     ) -> Result<()> {
         // Not upstream (WR-346): across a collapsed face, trim to the extended surface
@@ -10378,6 +10697,7 @@ impl OffsetGeometryCreation {
         if between_faces(brep, neighbour, curve_faces)? {
             tan_eus.push(neighbour);
             tan_uvs.push(None);
+            tan_corners.push(corner);
             return Ok(());
         }
         let n_edge = brep
@@ -10393,6 +10713,7 @@ impl OffsetGeometryCreation {
             // save it and this baseEdgeuse in the Tan lists
             tan_eus.push(neighbour);
             tan_uvs.push(base_uv);
+            tan_corners.push(corner);
         } else {
             // Look for intersecting surface
             if !brep.vertex_are_edges_tangent(vertex, base_edge, n_edge, 1.0)? {
@@ -10401,6 +10722,7 @@ impl OffsetGeometryCreation {
                     .ok_or(dangling("edge use without radial"))?;
                 if let Some(off_adj_eu) = executive.offset_edgeuse(adj_eu) {
                     off_adj_eus.push((off_adj_eu, Some(adj_eu)));
+                    crossed.push((off_adj_eu, neighbour));
                 }
             }
         }
@@ -11873,6 +12195,22 @@ impl OffsetGeometryCreation {
                 tol,
                 tangency,
             )?,
+        }
+
+        // (not upstream, #40910) the exact arcs of one conic through a point where the offsets
+        // touch are one arc where the edge itself runs on through its faces' touching point.
+        let shared = whole_conics::shared_ends(k, &ssi, tol)?;
+        let through = self.contacts_along(k, brep, &*executive, edge, &shared, tol)?;
+        if !through.is_empty() {
+            let mate = whole_conics::Mate {
+                surfaces: [&s1, other],
+                domains: [&domain1, &domain2],
+                drop_tol: ssi_tol,
+                tol,
+                sine: det::sin(tangency.abs().min(PI / 2.0)),
+                through,
+            };
+            whole_conics::join_conic_arcs(k, &mut ssi, &mate)?;
         }
 
         // (not upstream, solidcore#3776) where the edge's two faces touch at an end of it, so do
@@ -14105,8 +14443,15 @@ impl OffsetGeometryCreation {
 
     /// Projects `c3` onto the extended surface of `eu`'s owning face within `tol`
     /// (`executive.get_create_extended_surface` + `Surface::drop_curve`), requiring a
-    /// certified 3D bound `<= tol` on `||ext_s(uvc(t)) - c3(t)||` over `c3`'s full interval
-    /// ([`crate::surface::surface::exact_pieces::certified_lift`]).
+    /// certified 3D bound `<= 2 * tol` on `||ext_s(uvc(t)) - c3(t)||` over `c3`'s full
+    /// interval ([`crate::surface::surface::exact_pieces::certified_lift`]).
+    ///
+    /// The fit's samples are within `tol`, the edge's tolerance, but a bound proved over the
+    /// whole interval can pass it between them (a cut capsule's rail on its placed sphere,
+    /// sampled 1.31e-5 from the surface against an edge tolerance of 1.32e-5). Twice `tol` is
+    /// what the edge covers once the trim is on it: [`Self::replace_edge_curves`] gives the
+    /// trim's distance as `tol` and `topology::edgeuse::p1::set_uv_trim_curve` raises the edge
+    /// to twice that distance, or to the trim's proved distance where that is enclosed.
     fn drop_curve_onto_extended_face<O: ClassObject + SolutionObject>(
         k: &Kernel,
         brep: &mut impl OffsetBrep<O>,
@@ -14199,7 +14544,14 @@ impl OffsetGeometryCreation {
                 best.ok_or_else(unmatched)?
             }
         };
-        crate::surface::surface::exact_pieces::certified_lift(k, &ext_s, &uvc, c3, c3_ivl, tol)?;
+        crate::surface::surface::exact_pieces::certified_lift(
+            k,
+            &ext_s,
+            &uvc,
+            c3,
+            c3_ivl,
+            2.0 * tol,
+        )?;
         Ok(uvc)
     }
 
@@ -15827,6 +16179,122 @@ mod tests {
         assert_eq!(rational.knots(None).unwrap().0, vec![0.0, 1.0, 2.5]);
     }
 
+    /// solidcraft#40910: two cylinders of radius 5 about x and about z cross in the ellipses
+    /// `(±5 sin a, 5 cos a, 5 sin a)`, which cross at (0, 5, 0) and (0, -5, 0), where the
+    /// cylinders are tangent. Cut there and at both cylinders' seams, the arcs are joined through
+    /// the tangent points and end at seams only: each ellipse whole where both seams run through
+    /// (0, 5, 0), else in two arcs. They still go round each ellipse once, and are on both
+    /// cylinders within the deviation given.
+    #[test]
+    fn exact_arcs_through_a_tangent_point_are_one_arc() {
+        let k = Kernel::default();
+        let tol = 1e-5;
+        for ([turn1, turn2], cut, joined) in [
+            ([0.0, 0.0], 4, 2),
+            ([0.7, 2.0], 8, 4),
+            ([0.0, 2.0], 6, 4),
+            ([PI, PI], 4, 2),
+        ] {
+            // the seam of each: its frame's x axis, turned from y about its axis; each as its
+            // B-spline net, which is what a mate's extended walls are
+            let cylinder = |y: Vec3, turn: f64| {
+                let (s, c) = (det::sin(turn), det::cos(turn));
+                let (x, y) = (c * Vec3::Y + s * y, c * y - s * Vec3::Y);
+                let mut cone = crate::surface::cone::Cone::new_cylinder_bounded(
+                    -20.0 * x.cross(y),
+                    x,
+                    y,
+                    5.0,
+                    0.0,
+                    360.0,
+                    40.0,
+                    false,
+                    false,
+                    true,
+                );
+                cone.make_nurb(&k).unwrap();
+                Surface::from(cone.rev().base().clone())
+            };
+            let (s1, s2) = (cylinder(Vec3::Z, turn1), cylinder(-Vec3::X, turn2));
+            let [d1, d2] = [&s1, &s2].map(|s| s.natural_uv_domain_with_nurb(&k).unwrap());
+            let mut ssi = SurfaceIntersection::default();
+            for side in [1.0, -1.0] {
+                let mut cuts = [0.0, 180.0, turn1.to_degrees(), -side * turn2.to_degrees()]
+                    .map(|a: f64| a.rem_euclid(360.0))
+                    .to_vec();
+                cuts.sort_by(f64::total_cmp);
+                cuts.dedup();
+                cuts.push(cuts[0] + 360.0);
+                for span in cuts.windows(2) {
+                    let arc = Curve::from(
+                        Ellipse::new(
+                            &k,
+                            Point3::ZERO,
+                            Vec3::Y,
+                            Vec3::new(side, 0.0, 1.0) / 2.0_f64.sqrt(),
+                            Extent1d::from_min_max(span[0], span[1]),
+                            5.0,
+                            5.0 * 2.0_f64.sqrt(),
+                            &crate::curve::ellipse::EllipseOptions::default(),
+                        )
+                        .unwrap(),
+                    );
+                    let uvs = [(&s1, &d1), (&s2, &d2)].map(|(s, d)| {
+                        let ivl = arc.natural_interval();
+                        s.drop_curve::<NoObject>(&k, d, &arc, &ivl, 0.25 * tol, true, None, true)
+                            .unwrap()
+                            .uv_curves
+                    });
+                    let [uv1, uv2] = uvs.map(|uv| <[Curve; 1]>::try_from(uv).unwrap());
+                    ssi.curves_3d.push(arc);
+                    ssi.surface1_uv_curves.extend(uv1.map(Some));
+                    ssi.surface2_uv_curves.extend(uv2.map(Some));
+                    ssi.curve_types.push(TsectCurveType::default());
+                    ssi.deviations.push(tol);
+                }
+            }
+            assert_eq!(ssi.curves_3d.len(), cut);
+            let mate = whole_conics::Mate {
+                surfaces: [&s1, &s2],
+                domains: [&d1, &d2],
+                drop_tol: 0.25 * tol,
+                tol,
+                sine: det::sin(0.5_f64.to_radians()),
+                through: vec![5.0 * Vec3::Y, -5.0 * Vec3::Y],
+            };
+            whole_conics::join_conic_arcs(&k, &mut ssi, &mate).unwrap();
+            assert_eq!(ssi.curves_3d.len(), joined, "{turn1} {turn2}");
+            assert_eq!(ssi.surface1_uv_curves.len(), joined);
+            assert_eq!(ssi.surface2_uv_curves.len(), joined);
+            assert_eq!(ssi.curve_types.len(), joined);
+            assert_eq!(ssi.deviations.len(), joined);
+            let mut round = 0.0;
+            for (i, c) in ssi.curves_3d.iter().enumerate() {
+                let CurveKind::Ellipse(e) = c.kind() else {
+                    panic!("not an ellipse");
+                };
+                round += e.step_interval().length();
+                let side = e.position().y_axis().x.signum();
+                let ivl = c.natural_interval();
+                for j in 0..=16 {
+                    let t = ivl.evaluate(f64::from(j) / 16.0);
+                    let at = c.evaluate_point(&k, t).unwrap();
+                    assert!((at.x - side * at.z).abs() < 1e-12, "{at:?}");
+                    assert!((det::hypot(at.y, at.z) - 5.0).abs() < 1e-12, "{at:?}");
+                    for (surface, uvs) in [
+                        (&s1, &ssi.surface1_uv_curves),
+                        (&s2, &ssi.surface2_uv_curves),
+                    ] {
+                        let w = uvs[i].as_ref().unwrap().evaluate_point(&k, t).unwrap();
+                        let lifted = surface.evaluate_point(&k, Point2::new(w.x, w.y)).unwrap();
+                        assert!(lifted.distance(at) <= ssi.deviations[i] + 1e-12, "{at:?}");
+                    }
+                }
+            }
+            assert!((round - 720.0).abs() < 1e-9, "{turn1} {turn2}: {round}");
+        }
+    }
+
     /// solidcraft#37302: the line `y = 0` of the plane `z = 0` and the saddle `z = -x y` comes
     /// in two halves that meet where the surfaces are tangent, one of them marched twice, whole
     /// or in part. It is joined into one line all the same, and the copy is gone; the line
@@ -16225,7 +16693,8 @@ mod tests {
     /// parabola `z = e - x^2 / 6` touches it at x = 0 whether it dips through the plane there
     /// (e > 0), just meets it or stays short of it, wherever the stretch is cut off on either
     /// side, at the dip's crossings too; past x = 0 the stretch holds none. Nor does a line
-    /// in the plane, or one that crosses it at 0.0005 degrees.
+    /// in the plane, or one that crosses it at 0.0005 degrees. The two crossings of a dip
+    /// deeper than the tolerance hold none either (#40621).
     #[test]
     fn a_stretch_holds_a_touch_where_the_curve_turns_back() {
         use crate::surface::plane::Plane;
@@ -16250,10 +16719,30 @@ mod tests {
             }
             assert!(touch(&dip, 1e-3, 9e-3).is_none());
         }
+        // from either crossing of a dip, and from beside the nearest place of a curve that
+        // stays off the plane; not from the crossings of a deeper one
+        let beside = |curve: &Curve, x: f64| {
+            let from = ((1.0 + x) / 2.0, Point2::new(x, 0.0));
+            touch_beside(&k, curve, from, &plane, &domain, 1e-5).unwrap()
+        };
+        for (e, held) in [(9e-6_f64, true), (1.1e-5, false), (1e-3, false)] {
+            let at = (6.0 * e).sqrt();
+            let dip = over_the_plane(e, 1.0 / 3.0, true);
+            assert_eq!(touch(&dip, -at, at).is_some(), held, "{e:e}");
+            for x in [-at, at] {
+                let found = beside(&dip, x);
+                assert_eq!(found.is_some(), held, "{e:e}");
+                assert!(found.is_none_or(|p| p.x.abs() < 1e-12), "{found:?}");
+            }
+        }
+        let short = over_the_plane(-3e-6, 1.0 / 3.0, true);
+        assert!(beside(&short, 1e-4).unwrap().x.abs() < 1e-12);
         let within = over_the_plane(0.0, 0.0, false);
         assert!(touch(&within, -0.4, 0.9).is_none());
         let shallow = over_the_plane(9e-6, 0.0, false);
         assert!(touch(&shallow, -1.0, 1.0).is_none());
+        let steep = over_the_plane(0.1, 0.0, false);
+        assert!(beside(&shallow, 0.0).is_none() && beside(&steep, 0.0).is_none());
     }
 
     /// solidcraft#41702: between the two places where a curve dips through the plane there is a

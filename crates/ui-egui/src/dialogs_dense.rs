@@ -1,6 +1,7 @@
 //! Dense ports of the common feature forms. Commands and parameter construction stay in dialogs.
 use super::tool_body::{PickLayout, ToolBody, picks_range, render};
 use super::*;
+use crate::kept_measurements::Keep;
 use crate::tool_form::Field;
 #[cfg(test)]
 use crate::ui_kit;
@@ -117,8 +118,8 @@ pub(super) fn command(kind: &Kind) -> Option<&'static str> {
         Kind::Part(_) => Some("parts.insert"),
         Kind::PartSize(_) => Some("parts.resize"),
         Kind::SaveMesh(k) => Some(crate::dialogs_save_mesh::command_id(k)),
-        Kind::UrdfExport(_) => Some("file.export"),
-        Kind::SdfExport(_) => Some("file.export"),
+        Kind::UrdfExport(_) => Some("file.export_urdf_options"),
+        Kind::SdfExport(_) => Some("file.export_sdf"),
         Kind::StepExport { .. } => Some("file.export_step"),
         Kind::IgesExport { .. } => Some("file.export"),
         Kind::Package(_) => Some("file.package"),
@@ -1015,7 +1016,9 @@ fn sketch_curves_fields<'a>(app: &SolveApp, on: &'a mut bool) -> [Field<'a>; 2] 
 /// Build the common tool body in the order its values and picks depend on each other.
 pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> bool {
     let mut enter = false;
-    if matches!(d.kind, Kind::Sketch | Kind::SketchModify(_) | Kind::Text(_) | Kind::TextMove(_) | Kind::EditParam { .. }) {
+    if matches!(d.kind, Kind::Sketch | Kind::SketchModify(_) | Kind::Text(_) | Kind::TextMove(_) | Kind::EditParam { .. })
+        && !d.attachment_pick(d.active)
+    {
         let prompt = if let Some(input) = d.active_input() {
             tr(hint(input)).to_owned()
         } else {
@@ -1078,6 +1081,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
     }
     placement_row(d, host, app);
     delete_mode_row(app, d, host);
+    super::section_box::mode_row(app, d, host);
     split_trim::mode(host, d);
     crate::dialogs_sweep::grow_loft_rails(d);
     if crate::hole_refs::takes(d) {
@@ -1092,9 +1096,11 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
         // Object (above), Selection, then the Move Type and its own picks.
         picks_range(host, d, &app.session, 0..1, PickLayout::Inline);
         crate::dialogs_move::type_row(app, d, host);
+        crate::dialogs_move::coordinates::options(app, d, host);
         crate::dialogs_move::direction_row(app, d, host);
         let n = d.inputs.len();
-        picks_range(host, d, &app.session, 1..n, PickLayout::Inline);
+        let start = if crate::dialogs_move::coordinates::pivot_input(d) { 1 } else { 2 };
+        picks_range(host, d, &app.session, start..n, PickLayout::Inline);
     } else if matches!(d.kind, Kind::TransformFace { .. }) {
         picks_range(host, d, &app.session, 0..1, PickLayout::Inline);
         let mode = if transform_face::pivot_input(d).is_some() {
@@ -1150,7 +1156,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
         let range = 0..d.inputs.len();
         picks_range(host, d, &app.session, range, PickLayout::Group);
     } else {
-        let range = 0..d.visible_input_count();
+        let range = 0..d.visible_input_count().min(d.support_count());
         if !range.is_empty() {
             picks_range(host, d, &app.session, range, PickLayout::Group);
         }
@@ -1398,6 +1404,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 render(host, [Field::warning("targets_hidden_joined", &note)]);
             }
             enter |= crate::dialogs_new_component::name_row(d, host);
+            follow_sketch_row(app, d, host);
             let cuts = crate::dialogs::keep_removed_offered(&d.kind);
             // Reborrow the draft after the host has presented the pick role. The shared
             // Field renderer keys Options and Advanced independently of conditional picks.
@@ -1408,6 +1415,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 taper,
                 taper_present,
                 taper2,
+                profile_offset,
                 all2,
                 start,
                 offset_start,
@@ -1472,7 +1480,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             }
             let old_start = if object_on(&d.inputs, FROM_OBJECT) { 2 } else { usize::from(*offset_start) };
             let mut start_mode = old_start;
-            let expanded = old_start != 0 || *taper_present || !taper2.trim().is_empty();
+            let expanded = old_start != 0 || *taper_present || !taper2.trim().is_empty() || !profile_offset.trim().is_empty();
             let taper_tip = extrude_tip("Taper Angle", tr!("ui.extrude_taper_tip"));
             let mut fields =
                 vec![Field::choice("ex_start", "Start", &mut start_mode, &["Profile Plane", "Offset", "From Object"]).reveals(&[FROM_OBJECT])];
@@ -1492,6 +1500,9 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                     fields.push(Field::step("taper2", "ui.taper_angle_2", taper2, &first, "1°", &step_second));
                 }
             }
+            if !*thin {
+                fields.push(Field::expr("profile_offset", "ui.profile_offset", profile_offset, "0").with_help(tr!("ui.profile_offset_tip")));
+            }
             enter |= render(host, [Field::section("extrude_advanced", "Advanced", expanded, fields)]);
             if *taper != first {
                 *taper_present = !taper.trim().is_empty();
@@ -1499,14 +1510,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             if start_mode != old_start {
                 *offset_start = start_mode == 1;
                 d.mode_drafts.object(&mut d.inputs, &mut d.active, FROM_OBJECT, start_mode == 2);
-                // Offset and From Object both show the Offset row: a switch between them keeps
-                // the offset typed there. Profile Plane hides it and gets it back on return.
-                if (old_start == 0) != (start_mode == 0) {
-                    std::mem::swap(start, &mut d.mode_drafts.start_offset);
-                }
-                if start_mode == 1 && start.is_empty() {
-                    *start = length_default(&app.session, "5");
-                }
+                d.mode_drafts.start_changed(start, old_start, start_mode, length_default(&app.session, "5"));
             }
         }
         Kind::Fillet { radius, chamfer, chain, ctype, distance2, angle, flip, setback } => {
@@ -1806,6 +1810,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
     if let Some(picks) = picks.take().or_else(|| host.release_picks()) {
         picks.finish(d, host, &app.session);
     }
+    enter |= super::attachment::rows(app, d, host);
     enter |= edit_name_row(d, host);
     crate::hole_presets::options(app, host, d);
     enter |= body_name_row(d, host);
@@ -1827,6 +1832,20 @@ fn trailing_cut_options(kind: &Kind) -> Option<usize> {
         | Kind::Surface(crate::dialogs_surface::Surf::Thicken { operation, .. }) => Some(*operation),
         Kind::Primitive { cmd, operation, .. } if crate::dialogs::KEEP_REMOVED_PRIMITIVES.contains(cmd) && *cmd != "solid.coil" => Some(*operation),
         _ => None,
+    }
+}
+
+/// Extrude's and Revolve's Follow Sketch, while the picks are profiles of one sketch (#8200).
+fn follow_sketch_row(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) {
+    use crate::follow_sketch as follow;
+    if !follow::offered(d) {
+        return;
+    }
+    let was = follow::on(&app.session, d);
+    let mut now = was;
+    render(host, [Field::toggle(follow::KEY, "ui.follow_sketch", &mut now).with_help(tr!("ui.follow_sketch_tip"))]);
+    if now != was {
+        follow::set(&app.session, d, now);
     }
 }
 
@@ -1985,7 +2004,7 @@ pub(crate) fn primitive_label(key: &str) -> &str {
     match key {
         "length" => "ui.length",
         "width" => "ui.width",
-        "height" => "ui.height",
+        "height" | "coil_height" => "ui.height",
         "top_x_min" => "ui.wedge_top_x_min",
         "top_x_max" => "ui.wedge_top_x_max",
         "top_z_min" => "ui.wedge_top_z_min",
@@ -2280,26 +2299,53 @@ fn align_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> b
     enter
 }
 
-/// Scale's Type was switched (`was_per_axis` is the type before): Uniform is Per axis with the
+/// Scale's Type was switched (`was` is the type before): Uniform is Per axis with the
 /// same factor on X, Y and Z, so the factor typed goes with the switch whenever it says the same
 /// scale (owner, 2026-12-17: a mode switch keeps what was typed). Per axis -> Uniform takes the
-/// factor only when X, Y and Z are equal; three different factors are no uniform one.
-fn scale_type_switched(kind: &mut Kind, was_per_axis: bool) {
-    let Kind::Scale { factor, per_axis, factor_x, factor_y, factor_z } = kind else { return };
-    if *per_axis == was_per_axis {
+/// factor only when X, Y and Z are equal; three different factors are no uniform one. To size has
+/// its own three lengths, and neither takes the other's.
+fn scale_type_switched(kind: &mut Kind, was: usize) {
+    let Kind::Scale { factor, by, factor_x, factor_y, factor_z, .. } = kind else { return };
+    if *by == was || *by == super::SCALE_TO_SIZE || was == super::SCALE_TO_SIZE {
         return;
     }
     let even = factor_x.trim() == factor_y.trim() && factor_y.trim() == factor_z.trim();
     if !even {
         return;
     }
-    if *per_axis {
+    if *by == super::SCALE_PER_AXIS {
         for axis in [factor_x, factor_y, factor_z] {
             axis.clone_from(factor);
         }
     } else {
         factor.clone_from(factor_x);
     }
+}
+
+/// Scale's To size opens at the size the picked bodies have, and follows the picks: a size nobody
+/// changed becomes the new bodies', one that was typed stays.
+fn show_scale_size(app: &SolveApp, d: &mut Dialog) {
+    let Kind::Scale { by: super::SCALE_TO_SIZE, size, present, .. } = &mut d.kind else { return };
+    // A field left empty follows the picks again.
+    for ((typed, size), present) in d.mode_drafts.scale_typed.iter_mut().zip(size.iter()).zip(present.iter()) {
+        *typed = !size.trim().is_empty() && (*typed || size != present);
+    }
+    let picks = selection::items(&d.inputs, 0);
+    if d.mode_drafts.scale_picks.as_deref() == Some(picks) {
+        return;
+    }
+    // Bodies that can't be sized together show no size here; the command says why.
+    let features = super::sel_feature_ids(picks).into_iter().map(solidcraft_engine::doc::FeatureId).collect::<Vec<_>>();
+    let now = solidcraft_engine::cmd::scale_size::present_size(&app.session, &picks.body_names(), &features, d.editing.map(|(id, _)| id))
+        .map(|now| now.map(|mm| if mm > 1e-9 { crate::length_input::model(&app.session.doc, mm) } else { String::new() }))
+        .unwrap_or_default();
+    for (((size, present), now), typed) in size.iter_mut().zip(present.iter_mut()).zip(now).zip(d.mode_drafts.scale_typed) {
+        if !typed {
+            size.clone_from(&now);
+        }
+        *present = now;
+    }
+    d.mode_drafts.scale_picks = Some(picks.to_vec());
 }
 
 /// A construction plane's Reverse normal, or an axis's Reverse direction (#30164), under the
@@ -2324,10 +2370,12 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
     if matches!(d.kind, Kind::Surface(crate::dialogs_surface::Surf::Patch { .. } | crate::dialogs_surface::Surf::Boundary { .. })) {
         d.mode_drafts.kept_shape = crate::dialogs_surface::KeptShape::of(&d.extra, selection::items(&d.inputs, 0).len());
     }
-    let scale_was_per_axis = matches!(d.kind, Kind::Scale { per_axis: true, .. });
+    let scale_was = if let Kind::Scale { by, .. } = &d.kind { *by } else { 0 };
+    show_scale_size(app, d);
     if let Some(fields) = super::tool_definitions::fields(d) {
         let mut enter = render(host, fields);
-        scale_type_switched(&mut d.kind, scale_was_per_axis);
+        scale_type_switched(&mut d.kind, scale_was);
+        show_scale_size(app, d);
         if let Kind::Rib { direction, .. } = &d.kind {
             d.mode_drafts.pick(&mut d.inputs, &mut d.active, "Axis", RIB_AXIS_PICKS, *direction == 2);
         }
@@ -2405,6 +2453,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             }
             crate::op_auto::component_op_row(host, "rv_op", operation, &mut d.op_auto);
             enter |= crate::dialogs_new_component::name_row(d, host);
+            follow_sketch_row(app, d, host);
         }
         Kind::Shell { thickness } => {
             // The direction below says which side the wall grows to; the label stays short enough
@@ -2694,8 +2743,8 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
                 enter |= crate::dialogs_sweep::advanced_rows(host, opts, "sw");
             }
         }
-        k @ Kind::Move { .. } => {
-            enter |= crate::dialogs_move::rows(host, k, &d.inputs, &move_constraint, offers_handles.then_some(&mut handles));
+        Kind::Move { .. } => {
+            enter |= crate::dialogs_move::rows(host, d, &move_constraint, offers_handles.then_some(&mut handles));
             if handles {
                 crate::dialogs_move::ask_handles(d);
             }
@@ -2888,9 +2937,10 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             render(host, [Field::toggle("inverted", "ui.finger_joint_inverted", inverted)]);
         }
         Kind::Surface(k) => {
+            let offset = crate::dialogs::length_default(&app.session, "5");
             enter |= match k {
                 crate::dialogs_surface::Surf::Untrim { .. } => crate::dialogs_surface::untrim_rows(app, host, k, &d.inputs),
-                _ => crate::dialogs_surface::rows(host, k, &mut d.inputs, &mut d.active, &mut d.mode_drafts),
+                _ => crate::dialogs_surface::rows(host, k, &mut d.inputs, &mut d.active, &mut d.mode_drafts, offset),
             };
             if matches!(k, crate::dialogs_surface::Surf::Stitch { .. }) {
                 crate::dialogs_surface::stitch_warning(app, host);
@@ -2934,7 +2984,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         Kind::Gusset(k) => enter |= crate::dialogs_gusset::rows(app, host, k),
         Kind::FramePlate(k) => enter |= crate::dialogs_frame_plate::rows(app, host, k),
         Kind::Assembly(k) => enter |= crate::dialogs_assembly::rows(app, host, k, &mut d.inputs, &mut d.active),
-        Kind::Measure { result, show, dual_units, part_axes, spacing, enclosed, labels, .. } => {
+        Kind::Measure { result, of, show, dual_units, part_axes, spacing, enclosed, labels, .. } => {
             let mut quick = app.preferences.quick_measure;
             render(
                 host,
@@ -2946,28 +2996,39 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
                 let _ = app.run("view.quick_measure", json!({"on":quick}));
             }
             let drawn = labels.hovered_axis;
-            measure_rows(app, host, result.as_ref(), show, (dual_units, part_axes), (spacing, enclosed), &mut labels.hovered_axis);
+            let kept = measure_rows(app, host, result.as_ref(), of, show, (dual_units, part_axes), (spacing, enclosed), &mut labels.hovered_axis);
             // The view was painted before these rows: paint it again for the new hover.
             if labels.hovered_axis != drawn {
                 host.request_repaint();
             }
+            if let Some(params) = kept {
+                crate::kept_measurements::keep(app, d, params);
+            }
+            crate::kept_measurements::rows(app, d, host);
         }
         Kind::Section { .. } => {
-            enter |= section::rows(app, d, host);
+            let boxed = super::section_box::on(&d.kind);
+            enter |= if boxed { super::section_box::rows(app, d, host) } else { section::rows(app, d, host) };
             let Kind::Section { flip, hatch, add, edit, slice, thickness, .. } = &mut d.kind else { return enter };
             // A slice has its own thickness (0: the cut).
             let mut keep = if *slice { 2 } else { usize::from(*flip) };
             let mut planes = d.extra.get("planes_hidden").and_then(Value::as_bool) != Some(true);
-            let mut fields = vec![Field::choice("section_keep", "Keep", &mut keep, &SECTION_KEEP)];
-            if *slice {
+            let mut fields = Vec::new();
+            if !boxed {
+                fields.push(Field::choice("section_keep", "Keep", &mut keep, &SECTION_KEEP));
+            }
+            if *slice && !boxed {
                 fields.push(Field::expr("section_thickness", "Thickness", thickness, ""));
             }
-            fields.push(Field::section(
-                "feature_options",
-                "Options",
-                true,
-                vec![Field::toggle("hatch", "section.hatch_lines", hatch), Field::toggle("show_planes", "ui.showPlanes", &mut planes)],
-            ));
+            let mut options = vec![Field::toggle("hatch", "section.hatch_lines", hatch), Field::toggle("show_planes", "ui.showPlanes", &mut planes)];
+            // A box has no side to turn to the view.
+            if !boxed {
+                options.push(
+                    Field::toggle("section_faces_view", "section.face_view", &mut app.preferences.section_faces_view)
+                        .with_help(tr!("section.face_view_tip")),
+                );
+            }
+            fields.push(Field::section("feature_options", "Options", true, options));
             enter |= render(host, fields);
             (*flip, *slice) = (keep == 1, keep == 2);
             if planes {
@@ -2975,13 +3036,17 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             } else {
                 d.extra.insert("planes_hidden".into(), json!(true));
             }
-            if edit.is_some() {
+            if boxed {
+                // The box is the whole section: what is in its way is said with its sides.
+            } else if edit.is_some() {
                 render(host, [crate::tool_form::Field::hint("section_edit", tr!("section.edit_hint"))]);
             } else if *add && !app.session.section.is_empty() {
                 render(host, [crate::tool_form::Field::hint("section_add", tr!("section.add_hint"))]);
             }
             saved_section_rows(app, d, host);
-            enter |= section::pivot_rows(app, d, host);
+            if super::section_box::by_plane(&d.kind) {
+                enter |= section::pivot_rows(app, d, host);
+            }
         }
         Kind::Rename { name, .. } | Kind::RenameGroup { name, .. } => {
             enter |=
@@ -3181,6 +3246,40 @@ fn measure_spacing_rows(app: &SolveApp, host: &mut impl ToolBody, sp: &Value, du
     render(host, [Field::content("spacing_results", crate::tool_form::Content::Report(&rows))]);
 }
 
+/// The measured items' own sizes, each line with the Keep button of its value (of several holes,
+/// `spacing`: each one's diameter only, since a row's own figures follow). `measurement.add`'s
+/// parameters for the button pressed.
+fn measured_item_rows(app: &SolveApp, host: &mut impl ToolBody, keep: &Keep<'_>, items: &[Value], dual: bool, spacing: bool) -> Option<Value> {
+    let (mut rows, mut of) = (Vec::new(), Vec::new());
+    for (i, item) in items.iter().enumerate() {
+        let lines = crate::quick_measure::item_values(app, item, dual);
+        let none = lines.iter().all(|(_, value)| value.is_none());
+        let shown = if spacing { 1 } else { lines.len() };
+        for (k, (line, value)) in lines.into_iter().take(shown).enumerate() {
+            // A point, a plane or an axis has no value to keep: the button on its first line says so.
+            let action = keep.action(Some(i)).filter(|button| value.is_some() || (none && k == 0 && !button.enabled));
+            // Item descriptions include coordinate triples: keep the complete line wrapping
+            // above the comparable results, without widening their value/action columns.
+            let name = if k == 0 { format!("{}  {line}", tr!("measure.item", number = &(i + 1).to_string())) } else { line };
+            rows.push(solidcraft_ui_intent::form::Readout { key: format!("measure_item_{i}_{k}"), name, action, ..Default::default() });
+            of.push((i, value));
+        }
+    }
+    let (mut chosen, mut hovered, mut acted) = (None, None, None);
+    let lines = crate::tool_form::Accessory::Readouts {
+        namespace: "measure",
+        secondary_label: None,
+        wrapped: true,
+        rows,
+        chosen: &mut chosen,
+        hovered: &mut hovered,
+        acted: &mut acted,
+    };
+    render(host, [Field::accessory("measured_items", lines)]);
+    let (i, value) = of.get(acted?)?;
+    keep.params((*value)?, Some(*i))
+}
+
 /// A flat face's second moments of area, folded away at first: the three moments with their copy
 /// buttons, then the centroid and the two axes they are about.
 fn area_moment_rows(app: &SolveApp, host: &mut impl ToolBody, moments: &Value, dual: bool) {
@@ -3197,13 +3296,12 @@ fn area_moment_rows(app: &SolveApp, host: &mut impl ToolBody, moments: &Value, d
                 value: crate::prefs::show_mm(app, value, 4),
                 secondary: dual.then(|| crate::prefs::show_measure_secondary(app, value, 4)),
                 copy_text: crate::prefs::show_measure(app, value, 4, dual),
-                selected: None,
                 copy: true,
-                flagged: false,
+                ..Default::default()
             })
         })
         .collect();
-    let (mut chosen, mut hovered) = (None, None);
+    let (mut chosen, mut hovered, mut acted) = (None, None, None);
     render(
         host,
         [Field::accessory(
@@ -3218,6 +3316,7 @@ fn area_moment_rows(app: &SolveApp, host: &mut impl ToolBody, moments: &Value, d
                 rows,
                 chosen: &mut chosen,
                 hovered: &mut hovered,
+                acted: &mut acted,
             },
         )],
     );
@@ -3238,16 +3337,18 @@ fn area_moment_rows(app: &SolveApp, host: &mut impl ToolBody, moments: &Value, d
 /// The measurement in the dialog: each item's size, then the distance (a pair of round items
 /// offers centre to centre, closest and farthest), its ΔX/Y/Z and the angle between two items;
 /// for three or more round items, their spacing ([`measure_spacing_rows`]); for the edges of a
-/// closed flat loop, the area inside and the perimeter.
+/// closed flat loop, the area inside and the perimeter. `picks`: what `r` measured.
+/// `measurement.add`'s parameters for a Keep button pressed.
 fn measure_rows(
     app: &SolveApp,
     host: &mut impl ToolBody,
     r: Option<&Value>,
+    picks: &[Sel],
     show: &mut Option<Shown>,
     (dual, part_axes): (&mut bool, &mut bool),
     (spacing, enclosed): (&mut bool, &mut bool),
     hovered_axis: &mut Option<usize>,
-) {
+) -> Option<Value> {
     *hovered_axis = None;
     let before = (*spacing, *enclosed);
     let distance = r.and_then(|result| shown_distance(result, *show));
@@ -3276,46 +3377,26 @@ fn measure_rows(
             _ => tr!("pick one or two vertices, edges or faces"),
         };
         render(host, [crate::tool_form::Field::hint("measure", hint)]);
-        return;
+        return None;
     };
     if let Some(e) = r.get("error").and_then(Value::as_str) {
         render(host, [Field::content("measure_error", crate::tool_form::Content::Error(e))]);
-        return;
+        return None;
     }
+    let items = r["items"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let keep = Keep::new(app, picks, items.len());
     if let Some(sp) = r.get("spacing").filter(|sp| sp.is_object() && !*enclosed) {
-        // Each item's diameter only: a row's own figures follow.
-        for (i, it) in r["items"].as_array().into_iter().flatten().enumerate() {
-            let label = tr!("measure.item", number = &(i + 1).to_string());
-            let size = crate::quick_measure::item_lines_with_units(app, it, *dual).into_iter().next().unwrap_or_default();
-            let rows = [crate::tool_form::Report::line(&format!("measure_item_{i}_0"), format!("{label}  {size}"))];
-            render(host, [Field::content(&format!("measured_item_{i}"), crate::tool_form::Content::Report(&rows))]);
-        }
+        let kept = measured_item_rows(app, host, &keep, items, *dual, true);
         measure_spacing_rows(app, host, sp, *dual);
-        return;
+        return kept;
     }
     let primary_mm = |value: &Value| value.as_f64().map(|value| crate::prefs::show_mm(app, value, 1)).unwrap_or_default();
     let secondary_mm = |value: &Value| (*dual).then(|| value.as_f64().map(|value| crate::prefs::show_measure_secondary(app, value, 1))).flatten();
     let copy_mm = |value: &Value| value.as_f64().map(|value| crate::prefs::show_measure(app, value, 1, *dual)).unwrap_or_default();
     let mut rows = Vec::new();
-    let mut measurements = Vec::new();
-    for (i, item) in r["items"].as_array().into_iter().flatten().enumerate() {
-        for (k, line) in crate::quick_measure::item_lines_with_units(app, item, *dual).into_iter().enumerate() {
-            // Item descriptions include coordinate triples: keep the complete line wrapping
-            // above the comparable results, without widening their value/action columns.
-            let text = if k == 0 {
-                let item = tr!("measure.item", number = &(i + 1).to_string());
-                format!("{item}  {line}")
-            } else {
-                line
-            };
-            measurements.push(crate::tool_form::Report::line(&format!("measure_item_{i}_{k}"), text));
-        }
-    }
     // The area inside a loop is what was asked for: it comes before the length of every edge.
     let items_last = r["enclosed"].is_object();
-    if !items_last {
-        render(host, [Field::content("measured_items", crate::tool_form::Content::Report(&measurements))]);
-    }
+    let mut kept = if items_last { None } else { measured_item_rows(app, host, &keep, items, *dual, false) };
     area_moment_rows(app, host, &r["area_moments"], *dual);
     let current = distance.as_ref().map(|(now, ..)| *now);
     if let Some((_, distance, a, b)) = distance {
@@ -3363,7 +3444,7 @@ fn measure_rows(
             }
         }
     }
-    if let Some(angle) = r["angle_deg"].as_f64().filter(|_| r["items"].as_array().is_some_and(|items| items.len() == 2)) {
+    if let Some(angle) = r["angle_deg"].as_f64().filter(|_| items.len() == 2) {
         let formatted = format!("{angle:.3}°");
         rows.push(("angle".to_owned(), solidcraft_ui_text::tr_label("Angle").to_owned(), formatted.clone(), None, formatted, None, true));
     }
@@ -3381,8 +3462,16 @@ fn measure_rows(
         }
     }
     if rows.is_empty() {
-        return;
+        return kept;
     }
+    // The offsets, and the area inside and the perimeter of several edges, are no values a design keeps.
+    let kept_as = |key: &str| match key {
+        "distance" | "distance_mm" => Some("distance"),
+        "center_distance" => Some("center_distance"),
+        "max" => Some("max_distance"),
+        "angle" => Some("angle"),
+        _ => None,
+    };
     let secondary_label = (*dual && rows.iter().any(|row| row.3.is_some())).then(|| match crate::prefs::dual_measure_unit(app) {
         "mm" => tr!("unit.mm.short"),
         _ => tr!("unit.inch.short"),
@@ -3397,10 +3486,11 @@ fn measure_rows(
             copy_text: copy_text.clone(),
             selected: choice.map(|candidate| Some(candidate) == current),
             copy: *copy,
-            flagged: false,
+            action: kept_as(key).and_then(|_| keep.action(None)),
+            ..Default::default()
         })
         .collect();
-    let (mut chosen, mut hovered) = (None, None);
+    let (mut chosen, mut hovered, mut acted) = (None, None, None);
     render(
         host,
         [Field::accessory(
@@ -3414,6 +3504,7 @@ fn measure_rows(
                 rows: readouts,
                 chosen: &mut chosen,
                 hovered: &mut hovered,
+                acted: &mut acted,
             },
         )],
     );
@@ -3426,9 +3517,10 @@ fn measure_rows(
         *show = Some(*selection);
     }
     if items_last {
-        render(host, [Field::content("measured_items", crate::tool_form::Content::Report(&measurements))]);
+        kept = measured_item_rows(app, host, &keep, items, *dual, false);
     }
     *hovered_axis = hovered.and_then(|i| rows.get(i)).and_then(|row| offset_axis(&row.0));
+    kept.or_else(|| keep.params(kept_as(&acted.and_then(|i| rows.get(i))?.0)?, None))
 }
 
 /// Follow the distance actually shown, even when the previous choice is unavailable.
@@ -3537,8 +3629,8 @@ mod tests {
                         },
                         |ui| {
                             crate::ui_kit::scope(ui, |ui| {
-                                measure_rows(&h.app, ui, Some(&r), &mut None, (&mut true, &mut false), (&mut false, &mut false), &mut None)
-                            })
+                                measure_rows(&h.app, ui, Some(&r), &[], &mut None, (&mut true, &mut false), (&mut false, &mut false), &mut None)
+                            });
                         },
                     );
                     // Nothing is painted: drop the frame's texture changes.
@@ -3606,7 +3698,7 @@ mod tests {
                     |ui| {
                         ui.set_width(520.0);
                         crate::ui_kit::scope(ui, |ui| {
-                            measure_rows(app, ui, Some(result), shown, (&mut dual, &mut false), (&mut false, &mut false), &mut None)
+                            measure_rows(app, ui, Some(result), &[], shown, (&mut dual, &mut false), (&mut false, &mut false), &mut None)
                         });
                     },
                 )
@@ -4827,9 +4919,11 @@ mod tests {
     /// Scale Uniform <-> Per axis keeps the factor while it is one factor for all three axes.
     #[test]
     fn a_scale_type_switch_keeps_the_factor_typed() {
-        let scale = |factor: &str, per_axis: bool, [x, y, z]: [&str; 3]| Kind::Scale {
+        let scale = |factor: &str, by: usize, [x, y, z]: [&str; 3]| Kind::Scale {
+            size: Default::default(),
+            present: Default::default(),
             factor: factor.into(),
-            per_axis,
+            by,
             factor_x: x.into(),
             factor_y: y.into(),
             factor_z: z.into(),
@@ -4838,17 +4932,17 @@ mod tests {
             Kind::Scale { factor, factor_x, factor_y, factor_z, .. } => [factor, factor_x, factor_y, factor_z].map(String::clone),
             _ => Default::default(),
         };
-        let mut kind = scale("2.5", true, ["1", "1", "1"]);
-        scale_type_switched(&mut kind, false);
+        let mut kind = scale("2.5", 1, ["1", "1", "1"]);
+        scale_type_switched(&mut kind, 0);
         assert_eq!(factors(&kind), ["2.5", "2.5", "2.5", "2.5"], "Uniform -> Per axis");
-        let mut kind = scale("2.5", false, ["2.5", "4", "2.5"]);
-        scale_type_switched(&mut kind, true);
+        let mut kind = scale("2.5", 0, ["2.5", "4", "2.5"]);
+        scale_type_switched(&mut kind, 1);
         assert_eq!(factors(&kind)[0], "2.5", "uneven axes give no uniform factor");
-        let mut kind = scale("3", true, ["2.5", "2.5", "2.5"]);
-        scale_type_switched(&mut kind, true);
+        let mut kind = scale("3", 1, ["2.5", "2.5", "2.5"]);
+        scale_type_switched(&mut kind, 1);
         assert_eq!(factors(&kind), ["3", "2.5", "2.5", "2.5"], "no switch, nothing moves");
-        let mut kind = scale("3", false, ["0.5", "0.5", "0.5"]);
-        scale_type_switched(&mut kind, true);
+        let mut kind = scale("3", 0, ["0.5", "0.5", "0.5"]);
+        scale_type_switched(&mut kind, 1);
         assert_eq!(factors(&kind)[0], "0.5", "Per axis -> Uniform");
     }
 

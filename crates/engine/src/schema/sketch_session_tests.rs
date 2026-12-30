@@ -48,7 +48,23 @@ fn messages(id: &str, p: Value) -> Vec<String> {
 fn schemas_and_the_key_check_agree() {
     assert_keys(
         input_schema_for::<CreateParams>(),
-        &["activate_part", "face", "flip", "frame", "name", "offset", "origin", "path", "plane", "project_edges", "t", "view", "x_dir", "y_dir"],
+        &[
+            "activate_part",
+            "attachment",
+            "face",
+            "flip",
+            "frame",
+            "name",
+            "offset",
+            "origin",
+            "path",
+            "plane",
+            "project_edges",
+            "t",
+            "view",
+            "x_dir",
+            "y_dir",
+        ],
     );
     assert_keys(input_schema_for::<ConstructionParams>(), &["curves", "points", "sketch", "value"]);
     assert_keys(input_schema_for::<DeleteParams>(), &["entities", "preserve_projection_link", "sketch"]);
