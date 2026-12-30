@@ -17,6 +17,7 @@
 //! | [`turn_seam_away`] | a cylinder's seam turned opposite a point          |
 //! | [`swept_ruling_split`] | such an edge at an end of both faces' own turns |
 //! | [`turned_by`] | a surface turned about its placement's axis                         |
+//! | [`sphere_placed`] | a sphere placed about another axis through its centre        |
 //! | [`edges_arc`], [`covering_arc`] | the arc of angles edges cover round an axis   |
 //! | [`edge_arcs`] | an edge's arcs, each under half a turn: its own, or its knot spans' |
 //! | [`widest_gap`] | the widest gap arcs leave round the turn                         |
@@ -28,12 +29,14 @@ use crate::error::{EntityRef, Result, SolidError};
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent2d::Extent2d;
 use crate::kernel::Kernel;
-use crate::math::{det, Point3, PI};
+use crate::math::{det, Point3, Vec3, PI};
 use crate::query::face::p1::surface_comparison_extent;
+use crate::surface::sphere::Sphere;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::{p2, p3, p4, p5};
 use crate::topology::edge::NotifyEnv;
 use crate::topology::face::{p1 as face1, p3 as face3, p4 as face4};
+use crate::topology::trimming_tools::fix_trim_loop_order;
 use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, VertexId};
 
 const OP: &str = "topology::brep::seam_turn::turn_seam";
@@ -88,9 +91,11 @@ pub fn store_exact_seam_curves(k: &mut Kernel, b: &mut Brep) -> Result<()> {
 ///    ([`p5::delete_topological_vertex_joining`]): they are pieces of the two faces' one
 ///    intersection curve, which only the seam split. `IsTopologicalVertex` is not asked: it
 ///    wants the two curves' parameters equal at the vertex, and two arcs a seam split are two
-///    curve objects with their own parameters;
+///    curve objects with their own parameters. One that no edge ends at any more (a pole of a
+///    sphere placed about another axis) is deleted;
 /// 5. the face's UV trim curves are made again on the turned parameterisation
-///    ([`face3::create_uv_trim_curves_notified`]).
+///    ([`face3::create_uv_trim_curves_notified`]), and where a vertex was deleted, the face's
+///    loops put in order again ([`fix_trim_loop_order`]): the old seam was the outer one.
 ///
 /// The face keeps its id and its attributes. The caller answers for `turned` being `f`'s
 /// surface turned, or, for a sphere, the same sphere placed about another axis through its
@@ -155,9 +160,23 @@ pub fn turn_seam(k: &mut Kernel, b: &mut Brep, f: FaceId, turned: Surface) -> Re
                 face1::store_imported_seam_curve(k, b, e, scope.env)?;
             }
         }
+        // a sphere placed about another axis leaves the old seam's ends, its poles, in the middle
+        // of the face where that seam met no other edge: they mark nothing now
+        let mut left_alone = false;
+        for &v in &ends {
+            if b.vertex_list().contains(&v) && vertex::edges(b, v, None)?.is_empty() {
+                p4::delete_vertex(k, b, &mut p4::DeleteEnv::from_notify(scope.env), v)?;
+                left_alone = true;
+            }
+        }
         join_at(k, b, scope.env, &ends)?;
         face1::remove_uv_trim_curves_with_notifications(b, f, scope.env)?;
         face3::create_uv_trim_curves_notified(k, b, f, true, None, Some(&mut *scope.env))?;
+        if left_alone {
+            // that seam was the face's outer loop, every other loop a hole in it: the loop the
+            // new seam runs into is the outer one now
+            fix_trim_loop_order(k, b, f)?;
+        }
         Ok(())
     })
 }
@@ -918,6 +937,22 @@ pub fn turned_by(
     let mut placed = surface.clone();
     placed.transform(k, &Axis2Placement::from_to(position, &turned), None)?;
     Ok(placed)
+}
+
+/// `sphere` with its x and y axes along `x` and `y` (unit, square to each other), about the
+/// same centre and facing the same way: the same point set, its poles and its seam elsewhere.
+///
+/// # Errors
+///
+/// Those of making the sphere.
+pub fn sphere_placed(k: &Kernel, sphere: &Sphere, x: Vec3, y: Vec3) -> Result<Surface> {
+    // its normal points out exactly when the flags agree (`Sphere::evaluate_normal`), and the
+    // canonical sphere does not swap
+    let inside_out = sphere.base.swap_uv() != sphere.inside_out();
+    let radius = sphere.radius();
+    let signed = if inside_out { -radius } else { radius };
+    let at = Axis2Placement::new(sphere.base.position().origin(), x, y);
+    Ok(Surface::from(Sphere::create_canonical(k, &at, signed)?))
 }
 
 /// Face `f` of `b`, on a cylinder, with its seam turned to the ruling opposite `from`
