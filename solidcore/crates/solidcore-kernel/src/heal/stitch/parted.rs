@@ -270,7 +270,7 @@ fn lone_pairs(
     let mut pairs = Vec::new();
     for edges in between.into_values() {
         // The edges lying on each one, by their places in the list.
-        let mut on: Vec<Vec<(usize, OrientType)>> = Vec::with_capacity(edges.len());
+        let mut on: Vec<Vec<(usize, OrientType)>> = Vec::new();
         for (i, &e) in edges.iter().enumerate() {
             let mut there = Vec::new();
             for (j, &other) in edges.iter().enumerate().filter(|(j, _)| *j != i) {

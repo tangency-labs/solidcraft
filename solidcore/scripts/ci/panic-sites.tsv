@@ -37,6 +37,7 @@ crates/solidcore-kernel/src/eval/ray_spline.rs	clamp_trim_range	f64::clamp	1	pro
 crates/solidcore-kernel/src/query/path_drop.rs	Onto::drop	int-div	1	proven	div_ceil(2)	constant non-zero divisor
 crates/solidcore-kernel/src/query/path_drop.rs	drop_path	Ord::clamp	1	proven	clamp(4, MOST[0])	constant bounds, 4 <= MOST[0] = 512
 crates/solidcore-kernel/src/query/path_drop.rs	drop_path	int-div	1	proven	MOST[1] / curves	curves is .max(1) on the line above, so at least 1
+crates/solidcore-kernel/src/surface/mid_joint.rs	shared	chunks	1	proven	chunks(HELD_AT_ONCE)	HELD_AT_ONCE is the constant 256, so the chunk size is never zero.
 crates/solidcore-kernel/src/surface/mid_joint.rs	step_side	with_capacity	1	proven	Vec::with_capacity(contacts.len())	corner_count above refuses more than MAX_CORNERS corners, four counted for each contact
 crates/solidcore-step/src/eval.rs	expanded	with_capacity	1	proven	Vec::with_capacity(total)	total == points + degree + 1 with degree < points, checked just above: at most twice the points, already in memory
 crates/solidcore-step/src/eval.rs	de_boor_lazy	with_capacity	1	proven	Vec::with_capacity(count)	count = degree + 1; every caller gets its span from span_and_window, whose validate_knots refuses degree >= the control-point count, so count is at most the control points already in memory

@@ -1111,7 +1111,7 @@ pub fn sewn_first(kernel: &Kernel, sheets: &[(Vec<Point3>, bool)]) -> Result<Vec
             // The pieces two sheets are to be sewn along already.
             let mut taken: Vec<Stretch> = Vec::new();
             for (_, pair, pieces, least) in pairs {
-                let mut left = Vec::with_capacity(pieces.len());
+                let mut left = Vec::new();
                 for piece in pieces {
                     if shared(kernel, &[piece], &taken, zone)?.is_empty() {
                         left.push(piece);
