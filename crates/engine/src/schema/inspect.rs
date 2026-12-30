@@ -77,6 +77,11 @@ pub struct ScriptTypesResult {
 pub struct BodyListParams {
     /// The body, by name.
     pub body: String,
+    /// A feature, by id or name: list the body as it was right after that feature, from the
+    /// state the history holds, without moving the history marker. Not past the history marker.
+    /// Default: the body at the history marker.
+    #[serde(default)]
+    pub at: Option<super::types::IdOrName>,
 }
 
 /// Maximum points in one exact classification or distance request.
@@ -1773,6 +1778,25 @@ pub struct SummaryTotal {
     pub bbox: Option<BoundingBox>,
 }
 
+/// Signed offsets in mm along a placed part's axes. Each offset uses the same
+/// two points, in the same order, as the corresponding world offset.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct PartOffsets {
+    /// The complete occurrence path from the assembly root.
+    pub path: Vec<u64>,
+    /// The displayed name of the occurrence.
+    pub name: String,
+    /// Closest points.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delta: Option<[f64; 3]>,
+    /// Farthest points.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_delta: Option<[f64; 3]>,
+    /// Centres or axes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub center_delta: Option<[f64; 3]>,
+}
+
 /// The picked items measured: each item, then what its shape gives (for one item), what lies
 /// between the two, the spacing of three or more round ones, or the area inside a loop of edges.
 #[derive(Debug, Default, Serialize, JsonSchema)]
@@ -1858,6 +1882,9 @@ pub struct MeasuredItems {
     pub center_distance: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub center_delta: Option<[f64; 3]>,
+    /// Only for two faces on the same occurrence, alongside their world offsets.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub part_offsets: Option<PartOffsets>,
     /// Two items: which distance is the one to read, `center` or `min`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub measure: Option<MeasureKind>,

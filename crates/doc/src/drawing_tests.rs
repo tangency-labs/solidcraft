@@ -52,6 +52,7 @@ pub(crate) fn plate() -> Drawing {
         terminator: None,
         saved_zones: false,
         scale: None,
+        line_weights: Default::default(),
     }));
     Arc::make_mut(&mut d.sheets[0]).documents = Some(SheetComponent { source: plate_id, component: 7 });
     Arc::make_mut(&mut d.properties).set(crate::metadata::Owner::Design, "author", json!("Jane Doe")).unwrap();
@@ -125,6 +126,7 @@ pub(crate) fn plate() -> Drawing {
             from_model: None,
             tolerance_from: None,
             text_height: None,
+            text_direction: None,
             length_format: None,
             alternate_unit: None,
             first_end: None,
@@ -764,6 +766,80 @@ fn a_sheet_goes_with_everything_on_it() {
     assert!(moved.validate().unwrap_err().to_string().contains("parent"), "{:?}", moved.validate());
 }
 
+/// A click selects every kind of record a sheet shows but a sheet sketch and a fill (#32740). A record is
+/// named by the kind of its list, an id no such record has is none, and `has_object` is the two together.
+/// The engine's tests make one record of every kind.
+#[test]
+fn each_record_list_names_its_own_kind() {
+    let selects = |kind: RecordKind| match kind {
+        RecordKind::View
+        | RecordKind::Dimension
+        | RecordKind::Balloon
+        | RecordKind::Note
+        | RecordKind::CentreMark
+        | RecordKind::CentreLine
+        | RecordKind::CentreCircle
+        | RecordKind::PlacedSymbol
+        | RecordKind::SheetImage
+        | RecordKind::RevisionTag
+        | RecordKind::FeatureFrame
+        | RecordKind::DatumFeature
+        | RecordKind::WeldAnnotation
+        | RecordKind::Table => true,
+        RecordKind::Sketch | RecordKind::Fill => false,
+    };
+    let every = [
+        RecordKind::View,
+        RecordKind::Dimension,
+        RecordKind::Balloon,
+        RecordKind::Note,
+        RecordKind::CentreMark,
+        RecordKind::CentreLine,
+        RecordKind::CentreCircle,
+        RecordKind::PlacedSymbol,
+        RecordKind::SheetImage,
+        RecordKind::RevisionTag,
+        RecordKind::FeatureFrame,
+        RecordKind::DatumFeature,
+        RecordKind::WeldAnnotation,
+        RecordKind::Table,
+        RecordKind::Sketch,
+        RecordKind::Fill,
+    ];
+    for kind in every {
+        assert_eq!(kind.selectable(), selects(kind), "{kind:?}");
+    }
+    let d = plate();
+    let balloon = d.balloons.iter().next().unwrap().id;
+    let named = [
+        (d.views[0].id, Some(RecordKind::View)),
+        (d.dimensions[0].id, Some(RecordKind::Dimension)),
+        (balloon, Some(RecordKind::Balloon)),
+        (d.id, None),
+        (d.sheets[0].id, None),
+        (d.sources[0].id, None),
+        (0, None),
+    ];
+    for (id, kind) in named {
+        assert_eq!(d.record_kind(id), kind, "{}", ids::encode(id));
+        assert_eq!(d.has_object(id), kind.is_some(), "{}", ids::encode(id));
+    }
+}
+
+/// What is on a sheet is listed by kind, each list under the kind of record it holds (#32740): the
+/// Browser reads its rows from these.
+#[test]
+fn what_is_on_a_sheet_is_listed_by_kind() {
+    let d = plate();
+    let on = d.on_sheet(d.sheets[0].id);
+    for (kind, ids) in on.by_kind() {
+        assert!(ids.iter().all(|id| d.record_kind(*id) == Some(kind)), "{kind:?}: {ids:?}");
+    }
+    let count = |kind: RecordKind| on.by_kind().iter().find(|(of, _)| *of == kind).map_or(0, |(_, ids)| ids.len());
+    assert_eq!([count(RecordKind::View), count(RecordKind::Dimension), count(RecordKind::Balloon)], [3, 3, 1]);
+    assert_eq!(on.by_kind().iter().map(|(_, ids)| ids.len()).sum::<usize>(), 7, "nothing else: {on:?}");
+}
+
 /// A list edited by number keeps its other items in order, and refuses a number past its end, one
 /// given twice and a count its rule refuses, each before the count is asked when it comes first.
 #[test]
@@ -1293,6 +1369,7 @@ fn a_newer_drawing_refuses_a_sketch_edit_over_the_combined_entity_budget() {
         name: "Editable sketch".into(),
         sketch: Sketch::new(),
         format: false,
+        weights: Default::default(),
     }));
     let mut saved = file(&d);
     saved["format"] = json!(DRAWING.format_string(DRAWING.current() + 1));
@@ -2250,6 +2327,7 @@ fn staged_sheet_sketch_edit_checks_the_cumulative_entity_cap_before_solving() {
             name: format!("Sketch {i}"),
             sketch: payload.clone(),
             format: false,
+            weights: Default::default(),
         }));
     }
     assert_eq!(d.sketches.len(), MAX_SHEET_SKETCHES);
@@ -2299,7 +2377,14 @@ fn sheet_sketch_validation_preserves_the_slot_work_allowance() {
     assert_eq!(sk.constraints.len(), 706);
     assert_eq!(4 * sk.constraints.len().pow(2) + sk.constraints.len() - 1, 1_994_449);
     let mut d = bare();
-    d.sketches.push(Arc::new(SheetSketch { id: 41, owner: Owner::Sheet(d.sheets[0].id), name: "Slot".into(), sketch: sk, format: false }));
+    d.sketches.push(Arc::new(SheetSketch {
+        id: 41,
+        owner: Owner::Sheet(d.sheets[0].id),
+        name: "Slot".into(),
+        sketch: sk,
+        format: false,
+        weights: Default::default(),
+    }));
     // 705 ordinary charges plus 4*706^2 for the one slot: 1,994,449.
     d.validate().unwrap();
     let before = d.clone();
@@ -2704,6 +2789,7 @@ fn sheet_sketch_equations_and_construction_centerlines_are_refused_before_solvin
                 variable_unit: solidcraft_sketch::VariableUnit::Number,
                 radians_trig: false,
                 units: None,
+                coordinates: Default::default(),
             });
             "equations"
         };
