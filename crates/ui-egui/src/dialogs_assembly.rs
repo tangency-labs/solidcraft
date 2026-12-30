@@ -36,6 +36,8 @@ use crate::viewport::Proj;
 
 pub(crate) const ALIGNMENTS: crate::selection::Accept = FACES | EDGES | AXES | PLANES;
 
+#[path = "dialogs_fit_linkage.rs"]
+pub(crate) mod fit_linkage;
 mod markers;
 #[path = "dialogs_trace.rs"]
 mod trace;
@@ -232,6 +234,8 @@ pub enum Asm {
     },
     /// Motion Trace: a picked point's path, previewed; OK keeps it as a 3D sketch spline.
     Trace(Box<TraceForm>),
+    /// Fit Linkage to Points: a four-bar's dimensions for points its marker is to pass; OK sets them.
+    FitLinkage(Box<fit_linkage::FitForm>),
 }
 
 /// The design a check's result is for: the document, and the model's revision, since a move not
@@ -615,6 +619,7 @@ impl Asm {
             Asm::Interference { .. } => "INTERFERENCE",
             Asm::SocketReach { .. } => "SOCKET REACH",
             Asm::Trace(_) => "MOTION TRACE",
+            Asm::FitLinkage(_) => "cmd.motion_fit_linkage",
         }
     }
 
@@ -661,6 +666,10 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
             (Asm::Drive { joint, values: current_values(s, joint), focus: true, drafts: Default::default() }, vec![])
         }
         "motion.trace" => (Asm::Trace(Box::new(trace::form(s, picked_joint(app, false)))), vec![SelInput::new("Point", SNAPS, false)]),
+        "motion.fit_linkage" => {
+            let picked = app.tree.picked_joints.iter().copied().find(|id| fit_linkage::can_drive(s, *id));
+            fit_linkage::open(s, picked, Vec::new())
+        }
         "joint.motion_link" => {
             let moving = movable(s);
             let a = moving.first().copied().unwrap_or_default();
@@ -2741,6 +2750,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
             }
         }
         Asm::Trace(f) => enter |= trace::rows(app, host, f, inputs),
+        Asm::FitLinkage(f) => enter |= fit_linkage::rows(app, host, f, inputs),
     }
     enter
 }
@@ -4468,6 +4478,7 @@ pub fn commands(app: &SolveApp, k: &Asm, inputs: &[SelInput]) -> Result<Vec<(Str
         // The check runs from its Compute button; OK only closes.
         Asm::Interference { .. } | Asm::SocketReach { .. } => Vec::new(),
         Asm::Trace(f) => cmd("motion.trace.keep", trace::params(s, f, inputs)?),
+        Asm::FitLinkage(f) => cmd("motion.set_linkage", f.command(s)?),
     })
 }
 
@@ -4797,6 +4808,9 @@ pub fn overlay(app: &SolveApp, painter: &egui::Painter, proj: &Proj, d: &mut Dia
     if let Asm::Trace(f) = k {
         trace::overlay(painter, proj, f);
     }
+    if let Asm::FitLinkage(f) = k {
+        fit_linkage::overlay(&app.session, painter, proj, f);
+    }
     // A joint and an ordinary constraint name their two picks. In Center or Between Two Faces,
     // a side's wall picks share a colour, and the resolved midplane origin is shown once both
     // faces are picked.
@@ -4825,6 +4839,7 @@ pub fn overlay(app: &SolveApp, painter: &egui::Painter, proj: &Proj, d: &mut Dia
         Asm::Joint(f) => Some(&mut f.hover),
         Asm::JointOrigin { hover, .. } => Some(hover),
         Asm::Trace(f) => Some(&mut f.hover),
+        Asm::FitLinkage(f) => Some(&mut f.hover),
         Asm::Constrain(f) => Some(&mut f.hover),
         _ => None,
     };

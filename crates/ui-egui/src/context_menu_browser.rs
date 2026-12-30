@@ -340,11 +340,12 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
                 app.dialog = Some(dialog);
             }
         }
-        "ui.editJoint" | "ui.editJointLimits" | "ui.driveJoint" | "ui.animateJoint" => {
+        "ui.editJoint" | "ui.editJointLimits" | "ui.driveJoint" | "ui.fitLinkage" | "ui.animateJoint" => {
             if let Some(id) = id_of(p, "joint") {
                 let d = match item.id.as_str() {
                     "ui.editJoint" => crate::dialogs_assembly::open_joint(app, id),
                     "ui.editJointLimits" => crate::dialogs_assembly::edit_joint_limits(app, id),
+                    "ui.fitLinkage" => crate::dialogs_assembly::fit_linkage::on_joint(app, id),
                     "ui.animateJoint" => crate::dialogs_assembly::animate_joint(app, id),
                     _ => crate::dialogs_assembly::drive_joint(app, id),
                 };

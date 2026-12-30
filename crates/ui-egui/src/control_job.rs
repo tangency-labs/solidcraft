@@ -228,6 +228,8 @@ const READ_ON_A_COPY: &[&str] = &[
     // took the window thread minutes, so the window stopped answering and the app was closed
     // as not responding (#15333).
     "motion.interference",
+    // Tries thousands of linkages, and builds the design for each where its parameters say so.
+    "motion.fit_linkage",
     // Both solve every joint of the design and find each one's origins on its parts: 22 s on a
     // tab just opened, of a thousand joints and more among thousands of bodies.
     "joint.list",

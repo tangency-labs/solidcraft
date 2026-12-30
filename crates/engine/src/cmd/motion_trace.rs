@@ -45,17 +45,15 @@ fn motion(s: &Session, p: &Value, cmd: &str) -> Result<TraceMotion> {
     }
 }
 
-pub(super) fn source(s: &Session, p: &Value, cmd: &str) -> Result<MotionTrace> {
-    if s.doc.assembly.traces.len() >= super::MAX_ITEMS {
-        return Err(bad(cmd, "too many motion traces"));
-    }
-    let (occurrence, local) = super::traced_point(s, p, cmd)?;
+/// The point `local` of the part `occurrence` places as a joint origin on that part: the snap
+/// `point_ref` gives, which follows the part's geometry, else the point itself.
+pub(super) fn marked(s: &Session, p: &Value, occurrence: &[u64], local: Vec3, cmd: &str) -> Result<JointOrigin> {
     let point = match p.get("point_ref") {
         Some(v) => {
             // The origin parser uses an occurrence's first placement. A trace can name a
             // different nested instance; convert its world pick to that canonical frame.
-            placed_world(s, &occurrence)?;
-            let mut reference = super::super::joints::in_first_placement(s, v, &occurrence, cmd)?;
+            placed_world(s, occurrence)?;
+            let mut reference = super::super::joints::in_first_placement(s, v, occurrence, cmd)?;
             // The trace's `occurrence` names the placement, and the reference now sits in its
             // part's first placement: a pick's `path` would anchor it on the copy a second time.
             if let Some(m) = reference.as_object_mut() {
@@ -73,6 +71,15 @@ pub(super) fn source(s: &Session, p: &Value, cmd: &str) -> Result<MotionTrace> {
     if referenced.dist(local) > 1e-4 {
         return Err(bad(cmd, "point_ref must resolve to the traced point"));
     }
+    Ok(point)
+}
+
+pub(super) fn source(s: &Session, p: &Value, cmd: &str) -> Result<MotionTrace> {
+    if s.doc.assembly.traces.len() >= super::MAX_ITEMS {
+        return Err(bad(cmd, "too many motion traces"));
+    }
+    let (occurrence, local) = super::traced_point(s, p, cmd)?;
+    let point = marked(s, p, &occurrence, local, cmd)?;
     let motion = motion(s, p, cmd)?;
     let samples = p.get("samples").map(|_| super::sample_count(p, 100, super::MAX_TRACE, cmd)).transpose()?;
     Ok(MotionTrace {

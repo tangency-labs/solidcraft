@@ -2512,6 +2512,9 @@ fn joint_items(app: &SolveApp, id: u64) -> Vec<Item> {
         .with(json!({ "joint": id })),
         act("ui.editJointLimits", "Edit Joint Limits", "joint").with(json!({ "joint": id })).on(!rigid),
         act("ui.driveJoint", "Drive Joint", "drive").with(json!({ "joint": id })).on(!rigid),
+        act("ui.fitLinkage", "cmd.motion_fit_linkage", "trace")
+            .with(json!({ "joint": id }))
+            .on(crate::dialogs_assembly::fit_linkage::can_drive(&app.session, id)),
         act("ui.animateJoint", "Animate Joint", "play").with(json!({ "joint": id })).on(!rigid && !j.suppressed),
         act("ui.findJoint", "Find in Window", "fit").with(json!({ "joint": id })),
         cmd(app, "joint.edit", if j.suppressed { "Unsuppress" } else { "Suppress" }).with(json!({ "joint": id, "suppressed": !j.suppressed })),

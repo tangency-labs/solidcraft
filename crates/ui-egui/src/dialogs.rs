@@ -2871,7 +2871,7 @@ impl Dialog {
                 || ((index == 0 || index >= 3) && matches!(self.kind, Kind::Align { .. }))
                 || (index == 1 && self.attachment.is_some() && matches!(self.kind, Kind::OffsetPlane { .. }))
                 || (index == 2 && matches!(self.kind, Kind::TangentPlane { .. }))
-                || matches!(self.inputs[index].label, "joint.side_1_snap" | "joint.side_2_snap")
+                || matches!(self.inputs[index].label, "fit_linkage.pick_targets" | "joint.side_1_snap" | "joint.side_2_snap")
                 || crate::dialogs_move::optional_pivot(&self.kind, index)
                 || crate::hole_refs::hidden_input(self, index)
                 || (circled && matches!(self.kind, Kind::Hole { .. }) && self.inputs[index].label == targets::TARGETS)
@@ -9400,6 +9400,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     {
         return;
     }
+    crate::dialogs_assembly::fit_linkage::follow_trace(&app.session, &mut d);
     sync_reach(app, &mut d);
     auto_operation(app, &mut d);
     crate::dialogs_cell_grid::sync_direction(app, &mut d);
@@ -9512,6 +9513,8 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         Kind::ScaleInk { .. } | Kind::EditInk(_) => apply_commands(app, &d).is_ok(),
         Kind::Material { editor, .. } => !editor.editing() && apply_commands(app, &d).is_ok(),
         Kind::SaveMesh(k) => crate::dialogs_save_mesh::ready_for(k, &d.inputs),
+        // OK waits for a result of the search whose motion holds.
+        Kind::Assembly(crate::dialogs_assembly::Asm::FitLinkage(f)) => f.ready(app),
         // A study with nothing keyed has nothing to save: OK waits, and the study's rows say why
         // (no joint that moves, or no key yet), so no refusal with Create Issue comes up (#36349).
         // Enter never runs OK here ([`enter_applies`]).

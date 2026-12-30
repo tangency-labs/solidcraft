@@ -51,6 +51,8 @@ mod animation;
 pub(crate) mod associative;
 #[path = "contact_sweep.rs"]
 pub(crate) mod contact_sweep;
+#[path = "motion_fit.rs"]
+pub mod fit;
 #[path = "route_check.rs"]
 mod route_check;
 #[path = "routes.rs"]
@@ -189,6 +191,15 @@ pub static COMMANDS: &[CommandSpec] = &[
          ends there), stopped_by_loop, stopped_by_contact, unmoved?: [{joint, name, reason}] (when the point never moves: the \
          driven joints that can move nothing, as motion.play lists them) (the design is not changed)"
         )),
+    CommandSpec::new("motion.fit_linkage", "Fit Linkage to Points", crate::checked!("motion.fit_linkage", fit::fit_linkage))
+        .noundo()
+        .contract(&TypedContract::<crate::schema::motion_fit::FitLinkageParams>::new())
+        .output(output_schema_for::<crate::schema::motion_fit::LinkageFit>)
+        .params(fit::FIT_DOC),
+    CommandSpec::new("motion.set_linkage", "Set Linkage Dimensions", crate::checked!("motion.set_linkage", fit::set_linkage))
+        .contract(&TypedContract::<crate::schema::motion_fit::SetLinkageParams>::new())
+        .output(output_schema_for::<crate::schema::motion_fit::LinkageSetReply>)
+        .params(fit::SET_DOC),
     CommandSpec::new("motion.trace.keep", "Keep Motion Trace", crate::checked!("motion.trace.keep", keep_trace))
         .icon("trace")
         .contract(&KEEP_TRACE_CONTRACT)

@@ -4861,6 +4861,10 @@ mod motion_analysis;
 #[path = "motion_sweep_tests.rs"]
 mod motion_sweep;
 
+// Four-bars fitted to points their coupler is to pass.
+#[path = "motion_fit_tests.rs"]
+mod motion_fit;
+
 /// A pin through a hole of its own radius whose axis is a hair off the hole's (parts placed from
 /// rounded coordinates): the walls are all but tangent along two lines. Each offset gets a
 /// checked answer: clear on the axis and within the kernel's same-surface tolerance, and

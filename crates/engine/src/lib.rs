@@ -124,6 +124,7 @@ pub use cmd::gusset_largest_sizes;
 pub use cmd::joinable_body;
 pub use cmd::marked_body;
 pub use cmd::motion::AutomaticExplode;
+pub use cmd::motion::fit as linkage_fit;
 pub use cmd::motion::shown_exploded_view;
 pub use cmd::motion_warm::{WarmStart, study_step_copy, warm_start_after};
 pub use cmd::named_view_camera;

@@ -601,6 +601,27 @@ association is detached. Changes and their generated curves undo and redo togeth
 A trace takes 2 to 500
 samples: 100 by default for a joint, one per step for a study.
 
+**Fit Linkage to Points** (`motion.fit_linkage`, in the menu of a revolute joint and at the foot of
+the Motion Trace dialog) finds dimensions of a planar four-bar that take a point on its coupler
+through target points in order. It starts from a linkage that is there: the joint picked turns the
+crank, and the parts and joints from it to the ground are read from the design. Type the targets or
+pick them in the view, in the coordinates of the design or of a part that stands still, each with
+the angle the joint is to have there or none. Then choose which lengths, pivot positions or
+parameters may vary, and from where to where; everything else keeps its value. **Find Dimensions**
+searches on a copy. Each result lists its error at every target and the largest one, and the path
+and the linkage are drawn over the view at any pose. The motion is checked from the start angle
+through every target and not only at the targets: that the loop closes, that no joint passes its
+limits, that the links do not have to change from one way of assembling them to the other, and that
+the transmission angle stays above the least one asked for. What fails is named with the angles it
+fails between, and **Show Pose** goes there. A result that misses the targets, or a search stopped
+before its end, says so. OK sets the dimensions of the result chosen as one step to undo;
+studies stay as they are. Lengths and pivots move the joint points on the parts, whose shape
+stays; where a joint sits on a part's geometry, vary the parameter that builds the part instead.
+Interference between the parts is not part of the check: run `motion.interference` afterwards.
+`motion.fit_linkage {joint, occurrence, point, targets: [{point, angle?}], vary: [{dimensions |
+parameter, min, max}]}` answers the results without changing the design (without `targets` it
+answers the linkage and what can vary), and `motion.set_linkage {joint, set}` sets one.
+
 The [Chebyshev linkage demo](https://github.com/tangency-labs/solidcraft/blob/main/docs/chebyshev-motion-trace.md)
 builds a complete four-joint mechanism, plays a saved study and demonstrates the
 same retained trajectory updating after a link-length or driving-range edit.

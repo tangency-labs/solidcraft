@@ -445,6 +445,7 @@ pub(crate) fn fields<'a>(doc: &Document, kind: &'a mut crate::dialogs::Kind) -> 
             Asm::Interference { clearance, .. } => vec![clearance],
             Asm::SocketReach { diameter, length, .. } => vec![diameter, length],
             Asm::Trace(f) => f.length_fields(doc),
+            Asm::FitLinkage(f) => f.length_fields(),
             _ => vec![],
         },
         // The offset along the holes picked; emptied, it stays so and the part sits on its face (#31199).

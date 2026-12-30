@@ -67,6 +67,8 @@ pub struct TraceForm {
     pub view: Option<(Mat, Mat)>,
     /// The view revision and the trace `view` was read for.
     viewed: Option<(u64, String)>,
+    /// Fit Linkage to Points takes over with this joint and point.
+    pub(super) to_fit: bool,
 }
 
 impl TraceForm {
@@ -100,6 +102,7 @@ pub fn form(s: &Session, joint: usize) -> TraceForm {
         tracing: None,
         view: None,
         viewed: None,
+        to_fit: false,
     }
 }
 
@@ -144,8 +147,9 @@ pub(super) fn placement(s: &Session, inputs: &[SelInput]) -> Option<(Vec<u64>, V
     Some((path, snap.at, shown, placed))
 }
 
-/// The trace's parameters (OK's `motion.trace.keep` and the preview's `motion.trace`).
-pub fn params(s: &Session, f: &TraceForm, inputs: &[SelInput]) -> Result<Value, String> {
+/// The picked point as [`picked_point`] gives it, with the geometry it is on where it is on some:
+/// `point_ref`, which follows the part when it changes.
+pub(super) fn marker(s: &Session, inputs: &[SelInput]) -> Result<Value, String> {
     let mut p = picked_point(s, inputs)?;
     // Retain a geometric snap, rather than just its current world coordinates. Its parameters
     // are where the part is placed, as picked_point's are.
@@ -157,6 +161,12 @@ pub fn params(s: &Session, f: &TraceForm, inputs: &[SelInput]) -> Result<Value, 
         reference["occurrence"] = json!(path.last().copied().unwrap_or(0));
         p["point_ref"] = reference;
     }
+    Ok(p)
+}
+
+/// The trace's parameters (OK's `motion.trace.keep` and the preview's `motion.trace`).
+pub fn params(s: &Session, f: &TraceForm, inputs: &[SelInput]) -> Result<Value, String> {
+    let mut p = marker(s, inputs)?;
     if f.by_study {
         p["study"] = json!(s.doc.assembly.studies.get(f.study).ok_or("no motion study yet")?.id);
     } else {
@@ -346,6 +356,16 @@ pub fn rows(app: &mut crate::SolveApp, host: &mut impl ToolBody, f: &mut TraceFo
             Err(error) => {
                 host.show([Field::error_status("trace_error", solidcraft_ui_text::tr_label(error))]);
             }
+        }
+    }
+    if let Some(j) = s.doc.assembly.joints.get(f.joint).filter(|_| !f.by_study)
+        && super::fit_linkage::can_drive(s, j.id)
+    {
+        host.show([
+            Field::action("trace_fit", tr!("fit_linkage.open_from_trace"), true, &mut f.to_fit).with_help(tr!("fit_linkage.open_from_trace_help"))
+        ]);
+        if f.to_fit {
+            host.request_repaint();
         }
     }
     enter
