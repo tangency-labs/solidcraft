@@ -3785,7 +3785,6 @@
   "sketch_text.formula": "Počnite znakom = da riječi složite iz parametara: ='W' + number(Width)",
   "sketch_text.italic": "Kurziv",
   "sketch_text.loading_fonts": "Traženje instaliranih fontova…",
-  "sketch_text.no_bold": "Ugrađeni font nema podebljanu varijantu: izaberite instalirani font",
   "sketch_text.on_path": "Tekst prati svoju putanju: kriva ga postavlja",
   "sketch_text.path_clear": "Skini tekst s njegove krive",
   "sketch_text.path_hint": "Kriva skice koju tekst prati: kliknite ovdje, a zatim krivu",
