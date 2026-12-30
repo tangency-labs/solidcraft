@@ -23,10 +23,17 @@ const CONFIGURE: &[&str] = &["parameters.change", "config.table", "config.config
 /// itself after every edit, so a Solve button (and the search hit for it) only confuses; drawn 3D
 /// points are moved with the triad that appears when one is clicked, not a Move button. People
 /// reset every toolbar tab from Customize Toolbar, which asks first; the command never asks.
-/// The bulk fit and explicit-knot spline commands need data the Sketch tools cannot collect.
+/// The bulk fit and explicit-knot spline commands need data the Sketch tools cannot collect, and
+/// Restore Checkpoint the id Create Checkpoint answers a script with (people have Undo).
 /// [`destination`] gives none of these a place.
-pub const AGENT_ONLY: &[&str] =
-    &["sketch.solve", "sketch.move3d", "sketch.spline.control_knots", "sketch.spline.fit_tolerance", "view.toolbar_reset_all"];
+pub const AGENT_ONLY: &[&str] = &[
+    "edit.restore_checkpoint",
+    "sketch.solve",
+    "sketch.move3d",
+    "sketch.spline.control_knots",
+    "sketch.spline.fit_tolerance",
+    "view.toolbar_reset_all",
+];
 
 pub const SECTIONS: &[Section] = &[
     Section {
@@ -349,12 +356,7 @@ pub const SECTIONS: &[Section] = &[
         ids: &["material.assign", "appearance.assign", "material.properties.validate", "library.inspect", "library.export", "library.apply"],
     },
     Section { tab: "MANAGE", panel: "RULES", promoted: 3, ids: &["sheet.manage_rules", "plastic.manage_rules", "plastic.assign_rule"] },
-    Section {
-        tab: "MANAGE",
-        panel: "DESIGN",
-        promoted: 2,
-        ids: &["document.units", "timeline.compute_all", "edit.checkpoint", "edit.restore_checkpoint"],
-    },
+    Section { tab: "MANAGE", panel: "DESIGN", promoted: 2, ids: &["document.units", "timeline.compute_all", "edit.checkpoint"] },
     Section {
         tab: "VIEW",
         panel: "VIEWS",

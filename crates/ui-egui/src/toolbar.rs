@@ -10631,9 +10631,9 @@ mod command_start_tab_tests {
             "view.delete",
             "view.navigate",
             "edit.restore_checkpoint",
-            "parameters.move",
-            "library.inspect",
-            // surface.fair and surface.match open their dialogs (#4644), so they start something.
+            "gear.edit",
+            // surface.fair and surface.match open their dialogs (#4644), and parameters.move and
+            // library.inspect the windows they belong to (#39151), so they start something.
             "sheet.export_bend_table",
         ] {
             let mut h = on_model_with_a_box();

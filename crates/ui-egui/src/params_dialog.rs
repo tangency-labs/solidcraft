@@ -2448,6 +2448,24 @@ mod tests {
 
     /// #28815: the export's hint that a design has no user parameters goes as soon as one is
     /// added in the window, before any export.
+    /// #39151: Move Parameter and Import Parameters, started from the ribbon menu or the command
+    /// search, open the window that does both; Import asks for the file at once.
+    #[test]
+    fn move_and_import_parameters_open_the_parameters_window() {
+        let file = std::env::temp_dir().join(format!("solidcraft-params-39151-{}.csv", std::process::id()));
+        std::fs::write(&file, "name,expression\nwall,3 mm\n").unwrap();
+        for command in ["parameters.move", "parameters.import"] {
+            let mut h = crate::scenario::Harness::new();
+            let path = file.to_string_lossy().into_owned();
+            h.app.services.pick_open = Some(Box::new(move |_| Box::pin(std::future::ready(Some(path.clone())))));
+            h.app.start(command);
+            h.frames(3);
+            assert!(is_open(&h.app), "{command}: {:?}", h.app.status);
+            assert_eq!(h.app.session.doc.param("wall").is_some(), command == "parameters.import", "{command}");
+        }
+        std::fs::remove_file(&file).unwrap();
+    }
+
     #[test]
     fn adding_a_parameter_in_the_window_clears_the_export_hint() {
         let mut h = crate::scenario::Harness::new();

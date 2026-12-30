@@ -8060,6 +8060,128 @@ fn interference_lists_a_mesh_it_could_not_check_when_nothing_was_checked() {
     }
 }
 
+/// `Before`, 20 × 10 × 10 mm, `After`, the same but 12 mm high, and a `Spare` box beside them.
+fn before_and_after(spare: bool) -> crate::scenario::Harness {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    for (name, x, height) in [("Before", 0, 10), ("After", 0, 12), ("Spare", 100, 10)] {
+        if name != "Spare" || spare {
+            let p = json!({"corner": [x, 0, 0], "length": 20, "width": 10, "height": height, "operation": "new", "body_name": name});
+            h.app.run("solid.box", p).unwrap();
+        }
+    }
+    h.app.session.selection.clear();
+    h
+}
+
+/// The bodies in Compare Bodies' two inputs.
+fn compared(app: &SolveApp) -> Vec<Vec<String>> {
+    let d = app.dialog.as_ref().expect("Compare Bodies is open");
+    assert!(matches!(d.kind, Kind::Assembly(Asm::Compare(_))), "{:?}", d.kind);
+    d.inputs.iter().map(|i| i.items.body_names()).collect()
+}
+
+/// #39151: started from the menu or the command search, Compare Bodies asks for its bodies. Two
+/// selected ones are filled in as picked, one leaves the other to pick, and with nothing selected
+/// only a design of two bodies fills both.
+#[test]
+fn compare_bodies_asks_for_two_bodies_and_takes_the_selected_ones() {
+    let none = Vec::<String>::new;
+    let named = |name: &str| vec![name.to_string()];
+    for (spare, picked, inputs) in [
+        (true, &["After", "Before"][..], [named("After"), named("Before")]),
+        (true, &["Spare"], [named("Spare"), none()]),
+        (true, &[], [none(), none()]),
+        (false, &[], [named("Before"), named("After")]),
+        (false, &["After"], [named("After"), none()]),
+    ] {
+        let mut h = before_and_after(spare);
+        h.app.session.selection = picked.iter().map(|body| Sel::Body { name: body.to_string() }).collect();
+        h.app.status = None;
+        h.app.start("inspect.compare");
+        h.settle();
+        assert_eq!(compared(&h.app), inputs, "{picked:?}");
+        assert!(h.app.status.is_none(), "{picked:?}: {:?}", h.app.status);
+    }
+    // Compute without the second body says what to pick, in the window's words.
+    let mut h = before_and_after(true);
+    h.app.start("inspect.compare");
+    h.settle();
+    h.step(&json!({"widget": "Compute"})).unwrap();
+    h.settle();
+    assert!(h.widget("Pick two different bodies to compare").is_some());
+}
+
+/// #39151: Compute lists where only one body has material. `After` is `Before` with 2 mm more on
+/// its 20 × 10 mm top: 20 · 10 · 2 = 400 mm³ only in `After`, whose top is 2 mm from `Before`.
+/// OK with Color the faces that differ marks them in one undo step; without it OK changes nothing.
+#[test]
+fn compare_bodies_lists_the_differences_and_ok_colors_them_when_asked() {
+    for off_thread in [None, Some(std::time::Duration::ZERO)] {
+        let mut h = before_and_after(false);
+        h.app.apply_off_thread = off_thread;
+        h.app.start("inspect.compare");
+        h.settle();
+        h.step(&json!({"widget": "Compute"})).unwrap();
+        let result = |app: &SolveApp| match app.dialog.as_ref().map(|d| &d.kind) {
+            Some(Kind::Assembly(Asm::Compare(f))) if f.check.is_none() => f.result.clone(),
+            _ => None,
+        };
+        for _ in 0..3000 {
+            h.frames(1);
+            if result(&h.app).is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        h.settle();
+        let r = result(&h.app).expect("the comparison came back");
+        assert_eq!((r["only_in_a"]["regions"].as_u64(), r["only_in_b"]["regions"].as_u64()), (Some(0), Some(1)), "{r}");
+        assert!((r["only_in_b"]["volume_mm3"].as_f64().unwrap() - 400.0).abs() < 1e-6, "{r}");
+        assert!((r["deviation"]["max_mm"].as_f64().unwrap() - 2.0).abs() < 1e-6, "{r}");
+        let volume = crate::prefs::show_mm(&h.app, 400.0, 3);
+        assert!(crate::scenario::rect_of(&format!("dialog:row:1 · {volume}")).is_some(), "the place is listed with its volume");
+
+        // Another tolerance is another question: the old answer goes.
+        if let Some(Kind::Assembly(Asm::Compare(f))) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+            f.tolerance = "3 mm".into();
+        }
+        h.frames(1);
+        assert!(result(&h.app).is_none(), "a result for another tolerance is dropped");
+    }
+
+    for color in [false, true] {
+        let mut h = before_and_after(false);
+        let design = h.app.session.doc.to_json();
+        h.app.start("inspect.compare");
+        h.settle();
+        if let Some(Kind::Assembly(Asm::Compare(f))) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+            f.color = color;
+        }
+        h.settle();
+        h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
+        h.settle();
+        assert!(h.app.dialog.is_none(), "color {color}: OK closes: {:?}", h.app.status);
+        assert_eq!(h.app.session.doc.to_json() != design, color, "color {color}");
+        if color {
+            h.app.run("edit.undo", json!({})).unwrap();
+            assert_eq!(h.app.session.doc.to_json(), design, "one undo step");
+        }
+    }
+}
+
+/// #39151: a script's or an agent's `inspect.compare` stays as it was: it answers, or refuses with
+/// its own message, and never opens the window.
+#[test]
+fn a_scripted_compare_opens_no_window() {
+    let mut h = before_and_after(true);
+    let r = h.app.run("inspect.compare", json!({"a": "Before", "b": "After"})).unwrap();
+    assert_eq!(r["identical"], false, "{r}");
+    let refused = h.app.run("inspect.compare", json!({})).unwrap_err().to_string();
+    assert!(refused.contains("give `a` and `b` (or select two bodies)"), "{refused}");
+    assert!(h.app.dialog.is_none());
+}
+
 /// #32248: an overlap Compute found is marked intended in the window, with why. The design saves
 /// the pair, the check runs again and lists it under Intended instead of as a clash, and Unmark
 /// takes it back.

@@ -4278,6 +4278,12 @@ impl SolveApp {
             "view.visual_style" => Some(context_menu::Target::VisualStyle),
             crate::drag_scope::COMMAND => Some(context_menu::Target::DragScope),
             "view.apply" => Some(context_menu::Target::RestoreView),
+            "view.rename" | "view.delete" if self.session.doc.named_views.is_empty() => {
+                self.set_status(tr!(self, "ui.no_named_views").to_owned(), false);
+                return;
+            }
+            "view.rename" => Some(context_menu::Target::RenameView),
+            "view.delete" => Some(context_menu::Target::DeleteView),
             "view.frame" => Some(context_menu::Target::SetViewOrientation),
             "view.tool" => Some(context_menu::Target::ViewTool),
             "select.filter" => Some(context_menu::Target::SelectionFilter),
@@ -4326,6 +4332,11 @@ impl SolveApp {
         }
         if id == "library.export" {
             dialogs_library::start_export(self);
+            return;
+        }
+        // A local library is opened, and its entries applied, in Appearance's Local library (#39151).
+        if matches!(id, "library.inspect" | "library.apply") {
+            self.start("appearance.assign");
             return;
         }
         if id == "view.layout" {
@@ -4552,11 +4563,16 @@ impl SolveApp {
             }
             return;
         }
-        if id == "parameters.change" {
+        // Parameters are moved by dragging their rows, and Import is a button, of the same window
+        // (#39151).
+        if matches!(id, "parameters.change" | "parameters.move" | "parameters.import") {
             if self.session.forms_prototype.is_some() {
                 self.set_status(tr!(self, "forms.context.finish_before_parameters").to_owned(), true);
             } else {
                 params_dialog::open(self);
+                if id == "parameters.import" {
+                    self.pick_open_command(id, json!({}), params_dialog::IMPORT_TYPES);
+                }
             }
             return;
         }
@@ -4995,6 +5011,29 @@ impl SolveApp {
         // Change Part Size with no standard part selected (its dialog had nothing to open on).
         if id == "parts.resize" {
             dialogs_part_size::needs_a_part(self);
+            self.restore_command_tab();
+            return;
+        }
+        // Edit Gear with no gear selected (its dialog had nothing to open on).
+        if id == "gear.edit" {
+            dialogs_gear::needs_a_gear(self);
+            self.restore_command_tab();
+            return;
+        }
+        // Infinite Line switches the selected lines of the open sketch, as their menu does (#39151).
+        if id == "sketch.infinite" && self.session.active_sketch.is_some() {
+            let lines = sketch_palette::selected_lines(self);
+            if lines.is_empty() {
+                self.set_status(tr!(self, "sketch.infinite_needs_lines").to_owned(), true);
+                self.restore_command_tab();
+            } else if self.run(id, json!({ "curves": lines })).is_err() {
+                self.restore_command_tab();
+            }
+            return;
+        }
+        // They insert into an open Form (`forms_prototype::start_from_header`); there is none (#39151).
+        if matches!(id, "form.prototype.insert_edge" | "form.prototype.insert_points") {
+            self.set_status(tr!(self, "forms.insert_needs_a_form").to_owned(), true);
             self.restore_command_tab();
             return;
         }

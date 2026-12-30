@@ -101,6 +101,10 @@ pub enum Target {
     DragScope,
     /// Restore Named View started from the toolbar: the views to choose from (#28025).
     RestoreView,
+    /// Rename Named View started from the toolbar or the command search: the saved views (#39151).
+    RenameView,
+    /// Delete Named View started there: the saved views (#39151).
+    DeleteView,
     /// Set View Orientation started from the command search or a shortcut: Set as Front or Top,
     /// or Reset (#29855).
     SetViewOrientation,
@@ -1108,6 +1112,10 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
             .map(|(label, _)| act("ui.restoreView", label, "home").with(json!({"view": label})))
             .chain(app.session.doc.named_views.iter().map(|v| act("ui.restoreView", &v.name, "camera").with(json!({"view": v.name, "saved": true}))))
             .collect(),
+        Target::RenameView => app.session.doc.named_views.iter().map(|v| act("ui.rename", &v.name, "rename").with(json!({"view": v.name}))).collect(),
+        Target::DeleteView => {
+            app.session.doc.named_views.iter().map(|v| act("view.delete", &v.name, "delete").with(json!({"view": v.name}))).collect()
+        }
         Target::SetViewOrientation => vec![set_as_item(app), act("view.frame", tr!(app, "ui.reset"), "home").with(json!({"reset": true}))],
         Target::VisualStyle => {
             let menu = crate::navigation_slots::style_menu(app.ui.visual_style);
@@ -4587,6 +4595,8 @@ pub fn check_target(app: &SolveApp, target: &Target) -> Result<(), String> {
         | Target::VisualStyle
         | Target::DragScope
         | Target::RestoreView
+        | Target::RenameView
+        | Target::DeleteView
         | Target::SetViewOrientation
         | Target::ViewTool
         | Target::SelectionFilter
@@ -5693,6 +5703,65 @@ mod tests {
         // The view turns there: the end of the animation, or the camera itself without one.
         let applied = h.app.cam_anim.map_or(h.app.cam, |a| a.to);
         assert!((applied.yaw - 0.7).abs() < 1e-9 && (applied.pitch - 0.3).abs() < 1e-9, "{applied:?}");
+    }
+
+    /// #39151: Rename and Delete Named View started from the ribbon menu or the command search ask
+    /// which view, or say that there is none, instead of "`view` must be a view name".
+    #[test]
+    fn rename_and_delete_named_view_ask_for_the_view() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        for command in ["view.rename", "view.delete"] {
+            h.app.status = None;
+            h.call("ui.start", json!({"command": command}));
+            let status = h.app.status.clone().map(|(text, _, error)| (text, error));
+            assert_eq!(status, Some((tr!(h.app, "ui.no_named_views").to_owned(), false)), "{command}");
+            assert!(h.app.viewport.context_menu.is_none(), "{command}: nothing to choose from");
+        }
+        for name in ["Photo", "Detail"] {
+            let camera = h.app.cam;
+            h.app.run("view.save", json!({"name": name, "camera": camera})).unwrap();
+        }
+        h.app.status = None;
+        h.call("ui.start", json!({"command": "view.rename"}));
+        assert_eq!(h.app.menu.target, Target::RenameView);
+        assert_eq!(items(&h.app, &Target::RenameView).iter().map(|i| i.label.clone()).collect::<Vec<_>>(), ["Photo", "Detail"]);
+        h.call("ui.menuPick", json!({"item": "Photo"}));
+        let renaming = h.app.menu.rename.as_ref().map(|r| r.what.clone());
+        assert_eq!(renaming, Some(RenameWhat::View("Photo".into())), "its name is open for typing");
+        h.app.menu.rename = None;
+        h.call("ui.start", json!({"command": "view.delete"}));
+        assert_eq!(h.app.menu.target, Target::DeleteView);
+        h.call("ui.menuPick", json!({"item": "Photo"}));
+        assert_eq!(h.app.session.doc.named_views.iter().map(|v| v.name.as_str()).collect::<Vec<_>>(), ["Detail"]);
+        assert!(!h.app.status.as_ref().is_some_and(|s| s.2), "{:?}", h.app.status);
+    }
+
+    /// #39151: Infinite Line started from the ribbon menu or the command search switches the
+    /// selected lines of the sketch, as the lines' own menu does, and asks for them when none is.
+    #[test]
+    fn infinite_line_takes_the_selected_lines_or_asks_for_them() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        let sid = h.app.session.active_sketch.unwrap();
+        let line = h.app.run("sketch.line", json!({"points": [[0, 0], [20, 0]]})).unwrap()["curves"][0].as_str().unwrap().to_owned();
+        let circle = h.app.run("sketch.circle.center", json!({"center": [0, 20], "radius": 5})).unwrap()["curves"][0].as_str().unwrap().to_owned();
+        let infinite = |h: &crate::scenario::Harness| {
+            let state = h.app.session.world_state().unwrap();
+            let sketch = &state.sketch(sid).unwrap().sketch;
+            sketch.curves[sketch.curve_index(&line).unwrap()].infinite
+        };
+        let picked = |id: &str| Sel::SketchCurve { id: id.to_owned(), sketch: Some(sid) };
+        h.app.session.selection = vec![picked(&circle)];
+        h.app.start("sketch.infinite");
+        assert_eq!(h.app.status.clone().map(|s| s.0), Some(tr!(h.app, "sketch.infinite_needs_lines").to_owned()), "a circle is no line");
+        h.app.session.selection = vec![picked(&circle), picked(&line)];
+        h.app.start("sketch.infinite");
+        assert!(infinite(&h), "the selected line is infinite: {:?}", h.app.status);
+        h.app.session.selection = vec![picked(&line)];
+        h.app.start("sketch.infinite");
+        assert!(!infinite(&h), "again switches it back");
     }
 
     /// Set View Orientation started on its own sent `view.frame` with no options and showed its

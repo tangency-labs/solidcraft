@@ -36,6 +36,8 @@ use crate::viewport::Proj;
 
 pub(crate) const ALIGNMENTS: crate::selection::Accept = FACES | EDGES | AXES | PLANES;
 
+#[path = "dialogs_compare.rs"]
+mod compare;
 mod markers;
 #[path = "dialogs_trace.rs"]
 mod trace;
@@ -230,12 +232,15 @@ pub enum Asm {
         asked: (String, String, bool),
         check: Option<Check>,
     },
+    /// Compare Bodies (#39151): where only one of two picked bodies has material.
+    Compare(Box<compare::CompareForm>),
     /// Motion Trace: a picked point's path, previewed; OK keeps it as a 3D sketch spline.
     Trace(Box<TraceForm>),
 }
 
-/// Interference's check off the window thread: where it leaves its reply (the check's and the
-/// shared volumes' meshes), the design and the picks it checked, and when it started.
+/// A check off the window thread (Interference, Socket Reach, Compare Bodies): where it leaves its
+/// reply (the check's, and the meshes to show), the design and the picks it checked, and when it
+/// started.
 #[derive(Clone, Debug)]
 pub struct Check {
     reply: std::sync::Arc<std::sync::Mutex<Option<(Value, Vec<Mesh>)>>>,
@@ -601,6 +606,7 @@ impl Asm {
             Asm::Constrain(_) => "CONSTRAIN",
             Asm::Interference { .. } => "INTERFERENCE",
             Asm::SocketReach { .. } => "SOCKET REACH",
+            Asm::Compare(_) => "COMPARE BODIES",
             Asm::Trace(_) => "MOTION TRACE",
         }
     }
@@ -670,6 +676,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
             },
             vec![SelInput::new("Bodies (all if none)", crate::selection::BODY_OR_FEATURE, true)],
         ),
+        "inspect.compare" => compare::start(app),
         "inspect.socket_reach" => (
             Asm::SocketReach {
                 diameter: crate::length_input::model(&s.doc, 19.0),
@@ -2609,22 +2616,8 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
         Asm::Constrain(f) => enter |= crate::dialogs_constrain::rows(app, host, f, inputs, active),
         Asm::Interference { result, overlaps, of, clearance, check, pick, reason, design } => {
             let picked: Vec<Sel> = inputs.first().map(|i| i.items.clone()).unwrap_or_default();
-            if let Some(c) = check.take() {
-                match c.reply.lock().map(|mut r| r.take()).map_err(|_| ()) {
-                    Ok(None) => {
-                        *check = Some(c);
-                        host.request_frame_after(std::time::Duration::from_millis(100));
-                    }
-                    // Done: shown unless the design changed meanwhile (a script, the control
-                    // channel, undo). A poisoned lock (its thread panicked) leaves nothing.
-                    Ok(Some((r, o))) => {
-                        if c.design.upgrade().is_some_and(|d| std::sync::Arc::ptr_eq(&d, &app.session.doc)) {
-                            (*result, *overlaps, *of, *design) = (Some(r), o, c.of, c.design);
-                        }
-                        host.request_frame_after(std::time::Duration::ZERO);
-                    }
-                    Err(()) => {}
-                }
+            if let Some((r, o, picks, checked)) = finished(app, host, check) {
+                (*result, *overlaps, *of, *design) = (Some(r), o, picks, checked);
             }
             // A result for a design since changed (undo, a script, an agent) is dropped with its
             // shapes, as Socket Reach's: Compute runs it again.
@@ -2674,21 +2667,8 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
         }
         Asm::SocketReach { diameter, length, flip, result, shown, of, design, asked, check } => {
             let picked: Vec<Sel> = inputs.iter().flat_map(|i| i.items.clone()).collect();
-            if let Some(c) = check.take() {
-                match c.reply.lock().map(|mut r| r.take()).map_err(|_| ()) {
-                    Ok(None) => {
-                        *check = Some(c);
-                        host.request_frame_after(std::time::Duration::from_millis(100));
-                    }
-                    // Shown unless the design changed meanwhile, as Interference's.
-                    Ok(Some((r, m))) => {
-                        if c.design.upgrade().is_some_and(|d| std::sync::Arc::ptr_eq(&d, &app.session.doc)) {
-                            (*result, *shown, *of, *design) = (Some(r), m, c.of, c.design);
-                        }
-                        host.request_frame_after(std::time::Duration::ZERO);
-                    }
-                    Err(()) => {}
-                }
+            if let Some((r, m, picks, checked)) = finished(app, host, check) {
+                (*result, *shown, *of, *design) = (Some(r), m, picks, checked);
             }
             enter |= host.show([Field::expr("diameter", "Diameter", diameter, ""), Field::expr("length", "Length", length, "")]);
             enter |= host.show([Field::toggle("flip", "Flip", flip)]);
@@ -2727,9 +2707,27 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
                 socket_reach_rows(app, host, r);
             }
         }
+        Asm::Compare(f) => enter |= compare::rows(app, host, f, inputs),
         Asm::Trace(f) => enter |= trace::rows(app, host, f, inputs),
     }
     enter
+}
+
+/// A check's reply with its meshes, the picks and the design it is for.
+type Finished = (Value, Vec<Mesh>, Vec<Sel>, std::sync::Weak<solidcraft_engine::doc::Document>);
+
+/// What `check` found, once it is there: shown unless the design changed meanwhile (a script, the
+/// control channel, undo). A poisoned lock (its thread panicked) leaves nothing.
+fn finished(app: &SolveApp, host: &mut impl ToolBody, check: &mut Option<Check>) -> Option<Finished> {
+    let c = check.take()?;
+    let reply = c.reply.lock().map(|mut r| r.take()).ok()?;
+    let Some((r, meshes)) = reply else {
+        *check = Some(c);
+        host.request_frame_after(std::time::Duration::from_millis(100));
+        return None;
+    };
+    host.request_frame_after(std::time::Duration::ZERO);
+    c.design.upgrade().is_some_and(|d| std::sync::Arc::ptr_eq(&d, &app.session.doc)).then_some((r, meshes, c.of, c.design))
 }
 
 /// Socket Reach's check for the picked edge, off the window thread as Interference's.
@@ -4455,6 +4453,7 @@ pub fn commands(app: &SolveApp, k: &Asm, inputs: &[SelInput]) -> Result<Vec<(Str
         Asm::Constrain(f) => return crate::dialogs_constrain::commands(app, f, inputs),
         // The check runs from its Compute button; OK only closes.
         Asm::Interference { .. } | Asm::SocketReach { .. } => Vec::new(),
+        Asm::Compare(f) => return compare::commands(app, f, inputs),
         Asm::Trace(f) => cmd("motion.trace.keep", trace::params(s, f, inputs)?),
     })
 }
