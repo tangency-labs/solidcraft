@@ -478,14 +478,29 @@ struct StudyFrames {
 }
 
 #[derive(Clone, Debug)]
-struct StudyFrame {
+pub(crate) struct StudyFrame {
     doc: Arc<Document>,
     world: Arc<ModelState>,
     routes: Vec<(String, Vec<Vec3>)>,
 }
 
+impl StudyFrame {
+    pub(crate) fn from_session(s: &Session) -> Result<Self, String> {
+        let world = s.world_state().map_err(|e| e.to_string())?;
+        Ok(Self { doc: s.doc.clone(), world, routes: s.shown_routes() })
+    }
+
+    pub(crate) fn document(&self) -> &Document {
+        &self.doc
+    }
+}
+
 fn shown_study_frame(app: &SolveApp) -> Option<&StudyFrame> {
-    let Kind::Motion(Mo::MotionStudy { preview, .. }) = &app.dialog.as_ref()?.kind else { return None };
+    let dialog = app.dialog.as_ref()?;
+    if let Kind::Assembly(crate::dialogs_assembly::Asm::Stability(f)) = &dialog.kind {
+        return f.frame(app, &dialog.inputs);
+    }
+    let Kind::Motion(Mo::MotionStudy { preview, .. }) = &dialog.kind else { return None };
     preview.shown.as_ref()
 }
 
@@ -1198,8 +1213,7 @@ fn study_model_preview(
         let id = scratch_study(&mut sc, &pose_req)?;
         sc.execute("motion.play", &json!({"study": id, "step": step})).map_err(|e| e.to_string())?;
     }
-    let world = sc.world_state().map_err(|e| e.to_string())?;
-    Ok(StudyFrame { doc: sc.doc.clone(), world, routes: sc.shown_routes() })
+    StudyFrame::from_session(&sc)
 }
 
 /// Save the study being edited as an animated GIF or APNG, seen from the viewport's camera and

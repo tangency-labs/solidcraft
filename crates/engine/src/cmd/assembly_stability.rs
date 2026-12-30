@@ -27,6 +27,7 @@ const CONTRACT: TypedContract<StabilityParams> = TypedContract::new();
 const MAX_CONTACTS: usize = 16;
 
 pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Stability", crate::checked!("assembly.stability", run))
+    .at("SOLID", "INSPECT")
     .icon("measure")
     .read_only()
     .noundo()
@@ -67,11 +68,25 @@ pub struct Inspection {
     pub frame: Option<Session>,
 }
 
+/// World placement with the same unit axes as the contact and payload coordinates in
+/// the mass report, even for an occurrence with a scale factor.
+pub fn contact_frame(doc: &crate::doc::Document, id: u64) -> crate::doc::Mat {
+    let mut m = crate::doc::joints::occurrence_world(doc, id);
+    let frame = super::mass_properties::frame_of(&m);
+    for (column, axis) in m.iter_mut().zip([frame.x, frame.y, frame.z]) {
+        column[..3].copy_from_slice(&axis);
+    }
+    m
+}
+
 /// Inspect the current pose or one recorded sample without moving the design.
 ///
 /// # Errors
 /// As for `assembly.stability`, or if the requested sample was never reached.
 pub fn inspect(s: &Session, p: &Value, sample: Option<usize>) -> Result<Inspection> {
+    if s.provisional || s.live_drag_open() || s.pending_poses.is_some() || !s.pending_moves.is_empty() || s.drag_preview.is_some() {
+        return Err(bad(CMD, "finish the pending move or rebuild before checking stability"));
+    }
     let mut view = Inspection::default();
     let mut report = evaluate(s, p, Some((&mut view, sample)))?;
     if sample.is_some() {
@@ -83,13 +98,20 @@ pub fn inspect(s: &Session, p: &Value, sample: Option<usize>) -> Result<Inspecti
         }
         let mut shown = evaluate(&frame, &pose, Some((&mut view, None)))?;
         shown.samples = report.samples;
-        shown.warnings.extend(report.warnings);
-        shown.warnings.dedup();
+        for warning in report.warnings {
+            if !shown.warnings.contains(&warning) {
+                shown.warnings.push(warning);
+            }
+        }
         report = shown;
         view.frame = Some(frame);
     }
     view.report = report;
     Ok(view)
+}
+
+fn stale_model(s: &Session) -> bool {
+    s.model.results.iter().any(|r| !r.skipped && (r.stale || r.error.is_some()))
 }
 
 fn evaluate(s: &Session, p: &Value, mut display: Option<(&mut Inspection, Option<usize>)>) -> Result<StabilityResult> {
@@ -146,7 +168,7 @@ fn evaluate(s: &Session, p: &Value, mut display: Option<(&mut Inspection, Option
     let (polygon, margin, stable, nearest) = polygon_and_margin(&contact_points, com);
     append_contact_warnings(&contact_points, &polygon, &mut warnings);
     if let Some((view, _)) = &mut display {
-        view.incomplete |= !warnings.is_empty() || polygon.len() < 3 || payload.as_ref().is_some_and(|(kg, _)| mass_kg <= *kg);
+        view.incomplete |= stale_model(s) || !warnings.is_empty() || polygon.len() < 3 || payload.as_ref().is_some_and(|(kg, _)| mass_kg <= *kg);
         view.edge = None;
         view.foot = None;
         view.contacts.clone_from(&contact_points);
@@ -168,18 +190,25 @@ fn evaluate(s: &Session, p: &Value, mut display: Option<(&mut Inspection, Option
     }
     if params.study.is_some() {
         let raw = s.doc.assembly.studies.get(study_index(s, p, CMD)?).cloned().ok_or_else(|| bad(CMD, "study"))?;
-        if display.is_some() && !raw.has_model_keys() && raw.keys.iter().all(|key| key.points.is_empty() && !key.has_curves() && !key.has_exprs()) {
+        if display.is_some() && !raw.has_model_keys() && raw.keys.iter().all(|key| key.points.is_empty()) {
             return Err(bad(CMD, "the study has no motion keys"));
         }
         let m = if raw.has_model_keys() { raw } else { resolve_study(s, &raw, CMD)? };
         let n = samples(p, &m, 3, CMD)?;
         let mut sample_rows: Vec<StabilitySample> = Vec::with_capacity(n);
-        let stopped = play(s, &m, n, false, CMD, |t, k, _rebuilt| {
+        let stopped = play(s, &m, n, false, CMD, |t, k, rebuilt| {
+            if display.is_some() && t.stop_token().is_stopped() {
+                return Err(bad(CMD, "stability check cancelled"));
+            }
             let (com, mass, points, mut notes) = at_pose(t, &contacts, payload.as_ref())?;
             let (polygon, margin, stable, _) = polygon_and_margin(&points, com);
             if let Some((view, selected)) = &mut display {
                 append_contact_warnings(&points, &polygon, &mut notes);
-                view.incomplete |= polygon.len() < 3 || !notes.is_empty() || payload.as_ref().is_some_and(|(kg, _)| mass <= *kg);
+                let missing_mass = payload.as_ref().is_some_and(|(kg, _)| mass <= *kg);
+                view.incomplete |= polygon.len() < 3 || !notes.is_empty() || missing_mass || (rebuilt && stale_model(t));
+                if !notes.is_empty() && out.warnings.is_empty() {
+                    out.warnings.push(format!("sample {k}: {}", notes.join(", ")));
+                }
                 if *selected == Some(k) {
                     view.frame = Some(t.scratch());
                 }
@@ -193,6 +222,9 @@ fn evaluate(s: &Session, p: &Value, mut display: Option<(&mut Inspection, Option
             Ok(true)
         })?;
         if let Some((view, _)) = &mut display {
+            if !stopped.unmoved.is_empty() {
+                out.warnings.push("one or more keyed joints could not move".into());
+            }
             view.incomplete |= stopped.stop.stopped_at.is_some() || !stopped.unmoved.is_empty() || sample_rows.len() != n;
         }
         if let Some(at) = stopped.stop.stopped_at {

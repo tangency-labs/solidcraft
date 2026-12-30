@@ -307,6 +307,7 @@ pub const SECTIONS: &[Section] = &[
             "inspect.compare",
             "inspect.socket_reach",
             "inspect.thickness",
+            "assembly.stability",
         ],
     },
     Section {

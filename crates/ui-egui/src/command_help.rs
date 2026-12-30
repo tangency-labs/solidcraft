@@ -25,6 +25,7 @@ pub const DOCUMENTED: &[&str] = &[
     "assembly.bom",
     "assembly.constraint.create",
     "assembly.drag_scope",
+    "assembly.stability",
     "canvas.decal",
     "canvas.edit",
     "canvas.insert",

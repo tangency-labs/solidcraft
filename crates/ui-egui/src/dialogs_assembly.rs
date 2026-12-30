@@ -37,9 +37,11 @@ use crate::viewport::Proj;
 pub(crate) const ALIGNMENTS: crate::selection::Accept = FACES | EDGES | AXES | PLANES;
 
 mod markers;
+mod stability;
 #[path = "dialogs_trace.rs"]
 mod trace;
 pub use markers::{WorldFrames, joint_frames_world, origins_world, world_frames};
+pub use stability::Stability;
 pub(crate) use trace::stop_text;
 pub use trace::{TraceForm, picked_point};
 
@@ -230,6 +232,8 @@ pub enum Asm {
         asked: (String, String, bool),
         check: Option<Check>,
     },
+    /// A read-only support check, optionally at a sampled study pose.
+    Stability(Box<Stability>),
     /// Motion Trace: a picked point's path, previewed; OK keeps it as a 3D sketch spline.
     Trace(Box<TraceForm>),
 }
@@ -601,6 +605,7 @@ impl Asm {
             Asm::Constrain(_) => "CONSTRAIN",
             Asm::Interference { .. } => "INTERFERENCE",
             Asm::SocketReach { .. } => "SOCKET REACH",
+            Asm::Stability(_) => tr!("cmd.assembly_stability"),
             Asm::Trace(_) => "MOTION TRACE",
         }
     }
@@ -647,6 +652,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
             let joint = picked_drive_joint(app);
             (Asm::Drive { joint, values: current_values(s, joint), focus: true, drafts: Default::default() }, vec![])
         }
+        "assembly.stability" => (Asm::Stability(Box::default()), vec![SelInput::new(tr!("ui.stability_supports"), SNAPS, true)]),
         "motion.trace" => (Asm::Trace(Box::new(trace::form(s, picked_joint(app, false)))), vec![SelInput::new("Point", SNAPS, false)]),
         "joint.motion_link" => {
             let moving = movable(s);
@@ -2727,6 +2733,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
                 socket_reach_rows(app, host, r);
             }
         }
+        Asm::Stability(f) => stability::rows(app, host, f, inputs),
         Asm::Trace(f) => enter |= trace::rows(app, host, f, inputs),
     }
     enter
@@ -4454,7 +4461,7 @@ pub fn commands(app: &SolveApp, k: &Asm, inputs: &[SelInput]) -> Result<Vec<(Str
         Asm::Cam(f) => return crate::dialogs_coupling::cam::commands(app, f, inputs),
         Asm::Constrain(f) => return crate::dialogs_constrain::commands(app, f, inputs),
         // The check runs from its Compute button; OK only closes.
-        Asm::Interference { .. } | Asm::SocketReach { .. } => Vec::new(),
+        Asm::Interference { .. } | Asm::SocketReach { .. } | Asm::Stability(_) => Vec::new(),
         Asm::Trace(f) => cmd("motion.trace.keep", trace::params(s, f, inputs)?),
     })
 }
@@ -4782,6 +4789,9 @@ pub fn overlay(app: &SolveApp, painter: &egui::Painter, proj: &Proj, d: &mut Dia
         }
         return;
     }
+    if let Asm::Stability(f) = k {
+        stability::overlay(app, painter, proj, f, &d.inputs);
+    }
     if let Asm::Trace(f) = k {
         trace::overlay(painter, proj, f);
     }
@@ -4812,6 +4822,7 @@ pub fn overlay(app: &SolveApp, painter: &egui::Painter, proj: &Proj, d: &mut Dia
     let hover = match k {
         Asm::Joint(f) => Some(&mut f.hover),
         Asm::JointOrigin { hover, .. } => Some(hover),
+        Asm::Stability(f) if !f.previewing() => Some(&mut f.hover),
         Asm::Trace(f) => Some(&mut f.hover),
         Asm::Constrain(f) => Some(&mut f.hover),
         _ => None,
