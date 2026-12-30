@@ -435,7 +435,7 @@ impl Atlas<'_> {
         let record = &self.rec;
         let source_rec = scx_read::rec(source)?;
         let mut native = Vec::new();
-        let mut stations: Vec<(f64, Option<(usize, f64)>)> = rim.stations(logical)?.into_iter().map(|t| (t, None)).collect();
+        let mut stations: Vec<Station> = rim.stations(logical)?.into_iter().map(|t| (t, None)).collect();
         for (id, edge) in record.edges.iter().enumerate().filter(|(_, edge)| edge.uses.len() == 1) {
             let source_id = self.source_edges.get(id).copied().flatten().ok_or_else(|| unsupported("missing outer edge's original source"))?;
             rim.support
@@ -455,17 +455,7 @@ impl Atlas<'_> {
         if stations.len() > 4096 {
             return Err(unsupported("fixed rim station budget exhausted"));
         }
-        stations.sort_by(|a, b| a.0.total_cmp(&b.0));
-        stations.dedup_by(|a, b| {
-            if a.0 == b.0 {
-                if b.1.is_none() {
-                    b.1 = a.1;
-                }
-                true
-            } else {
-                false
-            }
-        });
+        merge_stations(&mut stations, span);
         let coordinate_at = |t: f64| -> Result<(usize, f64)> {
             let fraction = if t == 0.0 {
                 *rim.coordinates.get(&logical[0]).ok_or_else(|| unsupported("missing original rim start control"))?
@@ -695,6 +685,30 @@ pub(in crate::forms) fn rim_parameter(source: &RecEdge<'_>, value: f64, interval
     (alternative.is_finite() && (alternative == interval[0] || alternative == interval[1])).then_some(alternative)
 }
 
+/// A place on a rim arc, 0 to 1 along it, with the original edge and parameter it stands for where
+/// that is known exactly.
+type Station = (f64, Option<(usize, f64)>);
+
+/// Puts the `stations` of an arc over `span` of its rim in order, each place once. The same corner
+/// can come from the drawn rim and from the body's edge, and each is rounded on its own as a share
+/// of the whole rim: two within a few roundings of that are one place, which keeps what is known
+/// exactly. Left apart, they'd leave a segment with no room inside for a point of the edge.
+fn merge_stations(stations: &mut Vec<Station>, span: f64) {
+    let near = 8.0 * f64::EPSILON / span.abs();
+    stations.sort_by(|a, b| a.0.total_cmp(&b.0));
+    stations.dedup_by(|next, kept| {
+        if next.0 - kept.0 > near {
+            return false;
+        }
+        kept.1 = kept.1.or(next.1);
+        // The arc's own end stays its end.
+        if next.0 == 1.0 {
+            kept.0 = 1.0;
+        }
+        true
+    });
+}
+
 /// Coordinate on an already identified pcurve over the edge's `interval`: on a linear one the
 /// projection onto it, which may lie past an end, on any other the nearest inside. This never
 /// chooses an edge.
@@ -756,4 +770,26 @@ fn nearest_parameter(curve: &scx_curve::Curve2, [low, high]: [f64; 2], point: [f
     }
     // At the foot itself the distance is flat and only rounding is left in it.
     Ok(if away(best) <= away(seed) * (1.0 + 1e-9) { best } else { seed })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::merge_stations;
+
+    /// The corner three quarters along an eighth of a rim, once from the drawn rim and once from the
+    /// body's edge: 1.8e-15 apart, which is one rounding of a share of the whole rim (2.2e-16) over
+    /// the arc's eighth. It is one place, and the edge's own parameter stays with it. The arc's ends
+    /// stay 0 and 1, and places a millionth of a millionth apart stay two.
+    #[test]
+    fn a_corner_rounded_two_ways_is_one_station() {
+        let corner = Some((2, 0.0));
+        for span in [0.125, -0.125] {
+            let mut stations = vec![(1.0, None), (0.75, None), (0.0, None), (0.749_999_999_999_998_2, corner), (0.5, None), (0.5 + 1e-12, None)];
+            merge_stations(&mut stations, span);
+            assert_eq!(stations, [(0.0, None), (0.5, None), (0.5 + 1e-12, None), (0.749_999_999_999_998_2, corner), (1.0, None)]);
+            let mut ends = vec![(0.0, None), (1.0, None), (1e-15, Some((0, 0.0))), (1.0 - 1e-15, corner)];
+            merge_stations(&mut ends, span);
+            assert_eq!(ends, [(0.0, Some((0, 0.0))), (1.0, corner)]);
+        }
+    }
 }
