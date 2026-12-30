@@ -14048,8 +14048,11 @@ pub fn sketch_point_at(app: &SolveApp, proj: &Proj, pos: Pos2) -> Option<(Vec2, 
     };
     // The drawn grid's crossing takes the whole cell. A click the point pick did not take
     // (outside the usual reach, and not a woken centre) must not land on that point, or
-    // `connect` joins it (#16346). The cursor's own place stays.
-    if snapped.1.is_none() && on_existing_sketch_point(&ss.sketch, snapped.0) { Some((lp, None)) } else { Some(snapped) }
+    // `connect` joins it (#16346). The cursor's own place stays. A snap to a point of the model does
+    // land there: its place on the plane can lie far from the cursor, as the axis of a round part
+    // on the sketch's origin does when the plane is above the part (#9678).
+    let model_point = crate::sketch_tools::projected_snap_at(snapped.0);
+    if snapped.1.is_none() && !model_point && on_existing_sketch_point(&ss.sketch, snapped.0) { Some((lp, None)) } else { Some(snapped) }
 }
 
 /// Whether `at` is an existing sketch point close enough for `connect` to join a new point to it.
