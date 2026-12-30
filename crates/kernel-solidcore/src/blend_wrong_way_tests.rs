@@ -1,3 +1,4 @@
+use cad_geom::det::DetMath;
 use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 
@@ -118,7 +119,7 @@ fn a_pin_on_a_wall_with_three_edges_goes_on_down_to_the_round() {
     let a = std::f64::consts::PI / f64::from(steps);
     let behind: f64 = (0..steps)
         .map(|i| {
-            let (t, c) = ((f64::from(i) + 0.5) * a - std::f64::consts::FRAC_PI_2).sin_cos();
+            let (t, c) = ((f64::from(i) + 0.5) * a - std::f64::consts::FRAC_PI_2).det_sin_cos();
             2.0 * c * c * (15.0 - (225.0 - (11.5 - t) * (11.5 - t)).sqrt()) * a
         })
         .sum();
