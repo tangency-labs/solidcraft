@@ -160,13 +160,23 @@ pub fn patch_edges_with(body: &Body, at: &[Vec3], spec: &PatchSpec) -> Result<Bo
 /// on that, each edge with a continuity of its own found on the sewn surfaces (#36444); otherwise
 /// on the first. With it, what the fill achieved.
 pub fn patch_edges_across(bodies: &[&Body], at: &[Vec3], spec: &PatchSpec) -> Result<(Body, PatchReport)> {
-    let first = *bodies.first().ok_or_else(|| KernelError::Invalid("a patch needs a body".into()))?;
-    if let Some(owners) = loop_owners(bodies, at) {
-        let parts: Vec<&Body> = owners.iter().filter_map(|k| bodies.get(*k).copied()).collect();
-        let joined = crate::surfaces::stitch(&parts, 0.0)?;
-        return patch_edges_report(&joined, at, spec);
+    match patch_parts(bodies, at)?[..] {
+        [one] => patch_edges_report(one, at, spec),
+        ref parts => patch_edges_report(&crate::surfaces::stitch(parts, 0.0)?, at, spec),
     }
-    patch_edges_report(first, at, spec)
+}
+
+/// The surfaces of `bodies` the loop picked at `at` runs over, as [`patch_edges_across`] takes them:
+/// the first alone, or the first and the others that hold a pick, to be sewn together.
+///
+/// # Errors
+/// [`KernelError::Invalid`] for no body.
+pub fn patch_parts<'a>(bodies: &[&'a Body], at: &[Vec3]) -> Result<Vec<&'a Body>> {
+    let first = *bodies.first().ok_or_else(|| KernelError::Invalid("a patch needs a body".into()))?;
+    Ok(match loop_owners(bodies, at) {
+        Some(owners) => owners.iter().filter_map(|k| bodies.get(*k).copied()).collect(),
+        None => vec![first],
+    })
 }
 
 /// How far from an edge of `body` a pick may lie and still be that edge's: the features before
@@ -207,19 +217,7 @@ fn loop_owners(bodies: &[&Body], at: &[Vec3]) -> Option<Vec<usize>> {
 
 /// [`patch_edges_with`] and what the fill achieved.
 pub fn patch_edges_report(body: &Body, at: &[Vec3], spec: &PatchSpec) -> Result<(Body, PatchReport)> {
-    if at.is_empty() || at.len() > 10_000 {
-        return Err(KernelError::Invalid("pick the edges of a closed loop".into()));
-    }
-    // A range test also throws out NaN.
-    if !(solidcraft_geom::fill::MIN_CROWN..=solidcraft_geom::fill::MAX_CROWN).contains(&spec.crown) {
-        return Err(KernelError::Invalid("a patch's crown must be between -0.9 and 3".into()));
-    }
-    if spec.edges.len() > 10_000 || spec.edges.iter().any(|(p, _)| !p.is_finite()) {
-        return Err(KernelError::Invalid("pick at most 10000 edges, each by a finite point, for their continuity".into()));
-    }
-    if spec.points.len() > MAX_FILL_POINTS || spec.points.iter().any(|p| !p.is_finite()) {
-        return Err(KernelError::Invalid(format!("a patch passes through at most {MAX_FILL_POINTS} finite points")));
-    }
+    crate::checks::patch_edges_with(at, spec)?;
     if spec.is_plain() {
         body.require_brep("patch")?;
         let record = crate::native::shared_brep_record(body)?;

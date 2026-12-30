@@ -1326,6 +1326,19 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// A sheet filling the closed loop of the edges of `body` at the points `at`, on the body's own
+    /// edges, as `spec` asks: how it meets the face beside each edge, the points it passes through,
+    /// how full it is. The sheet alone, without the body's faces, and what the fill achieved. Held by
+    /// this kernel, with its history over `[body]`. `None`: the router runs solidcore's.
+    fn patch_edges_with(
+        &self,
+        _body: &dyn HeldBody,
+        _at: &[crate::Vec3],
+        _spec: &crate::op_values::PatchSpec,
+    ) -> Option<Result<(std::sync::Arc<dyn HeldBody>, crate::op_values::PatchReport), BackendError>> {
+        None
+    }
+
     /// `body` with the faces `faces` (this kernel's ids) taken away and the gap left open, held
     /// by this kernel, with its history over `[body]`. `None`: the router runs solidcore's.
     fn remove_faces(&self, _body: &dyn HeldBody, _faces: &[u64]) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
