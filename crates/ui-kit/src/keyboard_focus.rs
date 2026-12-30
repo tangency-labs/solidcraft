@@ -109,6 +109,12 @@ fn tab_arrival_id() -> egui::Id {
     egui::Id::unique("sc_keyboard_focus_tab_arrival")
 }
 
+/// Whether Tab or Shift+Tab brought the keyboard to the control `id`, not a click on it.
+pub(crate) fn reached_by_tab(ctx: &egui::Context, id: egui::Id) -> bool {
+    ctx.data(|d| d.get_temp::<(egui::ViewportId, u64, egui::Id)>(tab_arrival_id()))
+        .is_some_and(|(viewport, _, tabbed)| viewport == ctx.viewport_id() && tabbed == id)
+}
+
 /// Scroll to the control Tab has just reached in this scrolling part of a window, when it is
 /// outside what shows, `margin` clear of the edges. Called inside the `ScrollArea`, after its
 /// contents. It asks on every pass of the frame after the key, as a pass thrown away drops its

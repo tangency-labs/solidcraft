@@ -609,6 +609,10 @@ fn action_button(ui: &mut Ui, label: &str, kind: Action, look: &ActionLook, padd
         ui.add(button)
     });
     t.button_bevel(ui, &response, false);
+    // The accent outline of a focused button can't be seen on a button filled with the accent.
+    if primary && ok_enabled {
+        painted_button_focus(ui, &response, response.rect, true);
+    }
     pointer_on_hover(ui, &response);
     let key = match kind {
         Action::Ok => "dialog:ok",
@@ -848,7 +852,7 @@ pub fn native_button_focus(ui: &Ui, response: &Response, rect: egui::Rect) -> eg
 /// The outline of a button that paints its own frame while it has the keyboard focus. On a button
 /// filled with the accent (`filled`) it lies inside the edge, in the colour of the label.
 /// Tokens: form_primary, on_accent, control_radius, space_2.
-fn painted_button_focus(ui: &Ui, response: &Response, rect: egui::Rect, filled: bool) {
+pub(super) fn painted_button_focus(ui: &Ui, response: &Response, rect: egui::Rect, filled: bool) {
     if !(response.enabled() && response.has_focus()) {
         return;
     }

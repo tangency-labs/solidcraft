@@ -2,49 +2,49 @@
   "en": {
     "cmd.ui.dialog_reverse": "Reverse in Dialog",
     "cmd.ui.dialog_symmetric": "Symmetric in Dialog",
-    "ui.dialog_reverse_none": "No dialog with Reverse or Flip to change is open.",
-    "ui.dialog_symmetric_none": "No dialog with a Symmetric direction is open."
+    "ui.dialog_reverse_none": "There is no Reverse or Flip to change here.",
+    "ui.dialog_symmetric_none": "There is no Symmetric direction to choose here."
   },
   "ar": {
     "cmd.ui.dialog_reverse": "عكس الاتجاه في مربع الحوار",
     "cmd.ui.dialog_symmetric": "متماثل في مربع الحوار",
-    "ui.dialog_reverse_none": "لا يوجد مربع حوار مفتوح فيه خيار عكس أو قلب يمكن تغييره.",
-    "ui.dialog_symmetric_none": "لا يوجد مربع حوار مفتوح فيه اتجاه متماثل."
+    "ui.dialog_reverse_none": "لا يوجد هنا خيار عكس أو قلب يمكن تغييره.",
+    "ui.dialog_symmetric_none": "لا يوجد هنا اتجاه متماثل يمكن اختياره."
   },
   "he": {
     "cmd.ui.dialog_reverse": "היפוך בתיבת דו-שיח",
     "cmd.ui.dialog_symmetric": "סימטרי בתיבת דו-שיח",
-    "ui.dialog_reverse_none": "אין תיבת דו-שיח פתוחה עם היפוך שניתן לשנות.",
-    "ui.dialog_symmetric_none": "אין תיבת דו-שיח פתוחה עם כיוון סימטרי."
+    "ui.dialog_reverse_none": "אין כאן היפוך שניתן לשנות.",
+    "ui.dialog_symmetric_none": "אין כאן כיוון סימטרי שניתן לבחור."
   },
   "ja": {
     "cmd.ui.dialog_reverse": "ダイアログで反転",
     "cmd.ui.dialog_symmetric": "ダイアログで対称",
-    "ui.dialog_reverse_none": "変更できる反転のあるダイアログが開いていません。",
-    "ui.dialog_symmetric_none": "対称方向のあるダイアログが開いていません。"
+    "ui.dialog_reverse_none": "ここには変更できる反転がありません。",
+    "ui.dialog_symmetric_none": "ここには選択できる対称方向がありません。"
   },
   "vi": {
     "cmd.ui.dialog_reverse": "Đảo chiều trong hộp thoại",
     "cmd.ui.dialog_symmetric": "Đối xứng trong hộp thoại",
-    "ui.dialog_reverse_none": "Không có hộp thoại nào có tùy chọn đảo chiều hoặc lật đang mở.",
-    "ui.dialog_symmetric_none": "Không có hộp thoại nào có hướng đối xứng đang mở."
+    "ui.dialog_reverse_none": "Ở đây không có tùy chọn đảo chiều hoặc lật để thay đổi.",
+    "ui.dialog_symmetric_none": "Ở đây không có hướng đối xứng để chọn."
   },
   "zh": {
     "cmd.ui.dialog_reverse": "在对话框中反向",
     "cmd.ui.dialog_symmetric": "在对话框中对称",
-    "ui.dialog_reverse_none": "没有打开带可更改的反向或翻转选项的对话框。",
-    "ui.dialog_symmetric_none": "没有打开带对称方向的对话框。"
+    "ui.dialog_reverse_none": "此处没有可更改的反向或翻转选项。",
+    "ui.dialog_symmetric_none": "此处没有可选择的对称方向。"
   },
   "de": {
     "cmd.ui.dialog_reverse": "Im Dialog umkehren",
     "cmd.ui.dialog_symmetric": "Im Dialog symmetrisch",
-    "ui.dialog_reverse_none": "Kein Dialog mit einer änderbaren Umkehrung ist geöffnet.",
-    "ui.dialog_symmetric_none": "Kein Dialog mit symmetrischer Richtung ist geöffnet."
+    "ui.dialog_reverse_none": "Hier gibt es keine Umkehrung, die geändert werden kann.",
+    "ui.dialog_symmetric_none": "Hier gibt es keine symmetrische Richtung zur Auswahl."
   },
   "ko": {
     "cmd.ui.dialog_reverse": "대화 상자에서 반전",
     "cmd.ui.dialog_symmetric": "대화 상자에서 대칭",
-    "ui.dialog_reverse_none": "변경할 수 있는 반전 옵션이 있는 대화 상자가 열려 있지 않습니다.",
-    "ui.dialog_symmetric_none": "대칭 방향이 있는 대화 상자가 열려 있지 않습니다."
+    "ui.dialog_reverse_none": "여기에는 변경할 반전 옵션이 없습니다.",
+    "ui.dialog_symmetric_none": "여기에는 선택할 대칭 방향이 없습니다."
   }
 }
