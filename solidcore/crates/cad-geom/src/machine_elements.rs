@@ -110,14 +110,27 @@ pub fn equivalent_stress(bending: f64, shear: f64, hypothesis: StressHypothesis)
     finite((bending * bending + factor * shear * shear).sqrt())
 }
 
-/// The mean pressure of a load across a bushing on its projected area, `|F|/(d·l)`.
+/// The diameter and length of a round part of `radius` that reaches over `along` its axis.
 #[must_use]
-pub fn projected_pressure(force: f64, diameter: f64, length: f64) -> Option<f64> {
+pub fn round_sizes(radius: f64, along: [f64; 2]) -> Option<[f64; 2]> {
+    let [from, to] = along;
+    Some([finite(2.0 * radius)?, finite((to - from).abs())?])
+}
+
+/// The area a bushing shows its load, `d·l`.
+#[must_use]
+pub fn projected_area(diameter: f64, length: f64) -> Option<f64> {
     if diameter > 0.0 && length > 0.0 {
-        finite(force.abs() / diameter / length)
+        finite(diameter * length)
     } else {
         None
     }
+}
+
+/// The mean pressure of a load across a bushing on its [`projected_area`], `|F|/(d·l)`.
+#[must_use]
+pub fn projected_pressure(force: f64, diameter: f64, length: f64) -> Option<f64> {
+    projected_area(diameter, length).and_then(|_| finite(force.abs() / diameter / length))
 }
 
 /// How much of the whole cylinder of `diameter` and `length` a face of this `area` covers: 1 for
@@ -332,6 +345,17 @@ mod tests {
             RoundSection::new(1e-120, 0.0).unwrap().bending_stress(1.0),
             None
         );
+    }
+
+    #[test]
+    fn a_round_part_has_the_sizes_of_its_radius_and_reach() {
+        assert_eq!(round_sizes(10.0, [-5.0, 20.0]), Some([20.0, 25.0]));
+        assert_eq!(round_sizes(10.0, [20.0, -5.0]), Some([20.0, 25.0]));
+        assert_eq!(round_sizes(10.0, [0.0, f64::INFINITY]), None);
+        assert_eq!(projected_area(20.0, 25.0), Some(500.0));
+        for (diameter, length) in [(0.0, 25.0), (20.0, -1.0), (f64::NAN, 25.0), (1e200, 1e200)] {
+            assert_eq!(projected_area(diameter, length), None);
+        }
     }
 
     /// By hand: 30 and 40 N/mm² give √(900 + 4800) and √(900 + 6400).

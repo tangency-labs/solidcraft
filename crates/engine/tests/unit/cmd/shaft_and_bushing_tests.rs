@@ -164,6 +164,9 @@ fn a_standstill_gives_no_hours_and_says_why() {
     assert!(why(&r, "not_calculated", "bushing.running_hours").contains("standstill"));
     let r = bushing(&mut s, json!({"revolutions": 18e6}));
     assert_eq!(why(&r, "not_calculated", "bushing.running_hours"), "not given: `speed`");
+    // A number of turns nobody gave is missed like any other value.
+    let r = bushing(&mut s, json!({"force": 1000, "diameter": 20, "length": 25, "speed": 3000}));
+    assert_eq!(r["not_calculated"], json!([{"what": "bushing.running_hours", "why": "not given: `revolutions`"}]));
     let r = bushing(&mut s, json!({"revolutions": 1e15, "speed": 1e-310}));
     assert_eq!(r["bushing"]["running_hours"], Value::Null);
 }
@@ -255,6 +258,24 @@ fn sizes_measured_on_the_model_follow_it_and_outdate_the_result() {
     let typed = run(&mut s, CMD, typed);
     assert_eq!((&typed["outdated"], &input(&typed, "bushing.length")["given"]), (&json!(false), &json!("l")));
     assert_eq!(input(&typed, "bushing.length")["source"], "typed");
+}
+
+/// Far from zero the span is in the last digits of the places: half of 1000 N on each support, and
+/// three quarters on the first once the second is twice as far away.
+#[test]
+fn a_small_move_of_a_support_far_from_zero_outdates_the_result() {
+    let mut s = crate::session();
+    let mut p = json!({"shaft": {"supports": [1e8, 100_000_000.01], "load": {"at": 100_000_000.005, "force": 1000}}});
+    let first = run(&mut s, CMD, p.clone());
+    p["previous"] = first["basis"].clone();
+    assert_eq!(run(&mut s, CMD, p.clone())["outdated"], false);
+    p["shaft"]["supports"][1] = json!(100_000_000.02);
+    let r = run(&mut s, CMD, p);
+    for (r, share) in [(&first, 500.0), (&r, 750.0)] {
+        let on_first = r["shaft"]["reactions"][0]["force_n"].as_f64().unwrap();
+        assert!((on_first - share).abs() < 0.01, "{on_first} is not {share}");
+    }
+    assert_eq!(r["outdated"], true);
 }
 
 #[test]

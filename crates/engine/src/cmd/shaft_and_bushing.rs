@@ -8,7 +8,8 @@
 //! is ever filled in with a guess.
 
 use cad_geom::machine_elements::{
-    RoundSection, StressHypothesis, equivalent_stress, load_on_two_supports, projected_pressure, running_hours, share_of_cylinder, sliding_speed,
+    RoundSection, StressHypothesis, equivalent_stress, load_on_two_supports, projected_area, projected_pressure, round_sizes, running_hours,
+    share_of_cylinder, sliding_speed,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -219,7 +220,7 @@ impl Sheet<'_> {
         let no_diameter = (diameter.is_none(), "`diameter`");
         match (diameter, length) {
             (Some(diameter), Some(length)) => {
-                out.projected_area_mm2 = Some(diameter * length);
+                out.projected_area_mm2 = Some(projected_area(diameter, length).ok_or_else(too_large)?);
                 out.pressure_mpa = force.map(|force| projected_pressure(force, diameter, length).ok_or_else(too_large)).transpose()?;
             }
             _ => self.left_out("bushing.projected_area_mm2", &[no_diameter, (length.is_none(), "`length`")]),
@@ -231,21 +232,19 @@ impl Sheet<'_> {
             (Some(diameter), Some(speed)) => out.sliding_speed_m_s = Some(sliding_speed(diameter, speed).ok_or_else(too_large)?),
             _ => self.left_out("bushing.sliding_speed_m_s", &[no_diameter, (speed.is_none(), "`speed`")]),
         }
-        if let Some(revolutions) = revolutions {
-            match speed {
-                Some(speed) => {
-                    out.running_hours = running_hours(revolutions, speed);
-                    if out.running_hours.is_none() {
-                        let why = if speed == 0.0 {
-                            "the speed is 0: at a standstill no number of hours gives any revolutions"
-                        } else {
-                            "the speed is so low that the hours are no finite number"
-                        };
-                        self.not_calculated.push(LeftOpen { what: "bushing.running_hours".into(), why: why.into() });
-                    }
+        match (revolutions, speed) {
+            (Some(revolutions), Some(speed)) => {
+                out.running_hours = running_hours(revolutions, speed);
+                if out.running_hours.is_none() {
+                    let why = if speed == 0.0 {
+                        "the speed is 0: at a standstill no number of hours gives any revolutions"
+                    } else {
+                        "the speed is so low that the hours are no finite number"
+                    };
+                    self.not_calculated.push(LeftOpen { what: "bushing.running_hours".into(), why: why.into() });
                 }
-                None => self.left_out("bushing.running_hours", &[(true, "`speed`")]),
             }
+            _ => self.left_out("bushing.running_hours", &[(speed.is_none(), "`speed`"), (revolutions.is_none(), "`revolutions`")]),
         }
         self.compare("bushing.pressure_mpa", out.pressure_mpa, allowable_pressure, "`bushing.allowable_pressure`");
         self.compare("bushing.sliding_speed_m_s", out.sliding_speed_m_s, allowable_speed, "`bushing.allowable_speed`");
@@ -330,7 +329,7 @@ impl Sheet<'_> {
             Reading::Hole if !cylinder.internal => return Err(wrong(format!("{on} is an outside face; pick the wall of the bore"))),
             _ => {}
         }
-        let (diameter, length) = (2.0 * cylinder.radius, extent.range[1] - extent.range[0]);
+        let [diameter, length] = round_sizes(cylinder.radius, extent.range).ok_or_else(too_large)?;
         let share = super::measure_exact::face_area(shape, face).and_then(|area| share_of_cylinder(area, diameter, length));
         if let Some(share) = share.filter(|share| *share < WHOLE) {
             let warning = format!(
@@ -381,12 +380,18 @@ fn too_large() -> EngineError {
 }
 
 /// Stands for the values a result is worked out from: another one as soon as one of them, or the
-/// hypothesis, is another. Ten digits, so that the rounding of a rebuilt model doesn't count.
+/// hypothesis, is another. A typed value counts to its last digit: far from zero a support moves
+/// by the span in few of them. A measured one counts to ten, so that the rounding of a rebuilt
+/// model doesn't.
 fn basis(inputs: &[InputUsed], hypothesis: Option<Hypothesis>) -> String {
     let mut h = Sha256::new();
     h.update(format!("{CMD} 1 {hypothesis:?}\n"));
     for x in inputs {
-        h.update(format!("{} {:.9e} {}\n", x.input, x.value, x.unit));
+        let value = match x.source {
+            ValueSource::Typed => x.value,
+            ValueSource::Measured => format!("{:.9e}", x.value).parse().unwrap_or(x.value),
+        };
+        h.update(format!("{} {value:e} {}\n", x.input, x.unit));
     }
     h.finalize().iter().take(16).map(|b| format!("{b:02x}")).collect()
 }

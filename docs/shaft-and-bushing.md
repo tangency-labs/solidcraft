@@ -38,24 +38,35 @@ measure the sizes once there is. It changes nothing in the design.
 
 ## Results
 
-| Result | Formula |
-|---|---|
-| `reactions` of supports *A* and *B* | `F·(B − at)/(B − A)` and `F·(at − A)/(B − A)` |
-| `max_bending_moment_nm`, load between the supports | `F·a·b/(a + b)` at the load, *a* and *b* its distances to them |
-| `max_bending_moment_nm`, load beyond a support | `−F·c` at that support, *c* its distance to it |
-| `bending_stress_mpa` | `\|M\|·(D/2)/I`, with `I = π(D⁴ − d⁴)/64` |
-| `torsion_stress_mpa` | `\|T\|·(D/2)/(2I)` |
-| `equivalent_stress_mpa` | `√(σ² + 3τ²)`, von Mises, or `√(σ² + 4τ²)`, Tresca, as `hypothesis` says |
-| `pressure_mpa` | `\|F\|/(diameter·length)` |
-| `sliding_speed_m_s` | `π·diameter·speed` |
-| `running_hours` | `revolutions/(60·speed)` |
+The formulas take lengths in mm, forces in N, moments and torques in N·m and speeds in rpm, as
+`inputs` lists them. The factors of 1000 turn N·m into N·mm and back (1 N·m = 1000 N·mm), and
+1 MPa is 1 N/mm².
+
+| Result | Unit | Formula |
+|---|---|---|
+| `reactions` of supports *A* and *B* | N | `F·(B − at)/(B − A)` and `F·(at − A)/(B − A)` |
+| `max_bending_moment_nm`, load between the supports | N·m | `F·a·b/(a + b)/1000` at the load, *a* and *b* its distances to them |
+| `max_bending_moment_nm`, load beyond a support | N·m | `−F·c/1000` at that support, *c* its distance to it |
+| `second_moment_mm4` | mm⁴ | `I = π(D⁴ − d⁴)/64` |
+| `bending_stress_mpa` | MPa | `σ = 1000·\|M\|·(D/2)/I` |
+| `torsion_stress_mpa` | MPa | `τ = 1000·\|T\|·(D/2)/(2I)` |
+| `equivalent_stress_mpa` | MPa | `√(σ² + 3τ²)`, von Mises, or `√(σ² + 4τ²)`, Tresca, as `hypothesis` says |
+| `projected_area_mm2` | mm² | `diameter·length` |
+| `pressure_mpa` | MPa | `\|F\|/(diameter·length)` |
+| `sliding_speed_m_s` | m/s | `π·diameter·\|speed\|/60000`: 1000 mm in a metre, 60 s in a minute |
+| `running_hours` | h | `revolutions/(60·\|speed\|)` |
+
+By hand: 1000 N in the middle of 200 mm is `1000·100·100/200/1000` = 50 N·m, and
+on a 20 mm shaft `1000·50·10/7854` = 63.7 MPa. At 3000 rpm it slides at `π·20·3000/60000` =
+3.14 m/s in its bushing.
 
 A reaction is positive when it pushes against a positive load. Turn the load round and every
-reaction and the moment change their sign.
+reaction and the moment change their sign. The sliding speed and the running hours are the same
+either way round.
 
 What a value is missing for is left out and named in `not_calculated`. A torque or a load that
-is not given is not taken as 0: give 0 when there is none. At a speed of 0 there are no running
-hours, since no time gives any revolutions.
+is not given is not taken as 0: give 0 when there is none. Without `revolutions` there are no
+running hours, and none at a speed of 0 either, since no time gives any revolutions.
 
 ## Allowable values
 
@@ -70,4 +81,5 @@ usually breaks from fatigue at a shoulder or groove, well below its static limit
 ## After the model changes
 
 Send the `basis` of an earlier reply as `previous`. `outdated` is true when a value it was worked
-out from has changed since, in the call or on the measured faces. Nothing is saved in the design.
+out from has changed since, in the call or on the measured faces. Typed values count to their last
+digit, measured ones to ten digits. Nothing is saved in the design.
