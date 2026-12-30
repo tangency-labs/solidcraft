@@ -73,6 +73,26 @@ pub enum SurfaceFailure {
         /// The distance asked for.
         tolerance: f64,
     },
+    /// The surface a cubic approximation was asked for steps: at a point read on a knot
+    /// line, the point nearest to all its sides, or the fitted net, is `off` from one of
+    /// them, more than `limit`, twice the tolerance asked for, which is what the fit and
+    /// its knot removal may be from the surface together. Where it is the step itself, no
+    /// subdivision changes it. The offset of a base whose normal turns at a knot steps so
+    /// ([`ErrorKind::NotWithinTolerance`], `SM_ERR`).
+    StepAtJoint {
+        /// The largest distance read of a side from the point nearest to all of them, or
+        /// from the fitted net.
+        off: f64,
+        /// The distance allowed: twice the tolerance asked for.
+        limit: f64,
+        /// The point's u parameter.
+        u: f64,
+        /// The point's v parameter.
+        v: f64,
+    },
+    /// A point the cubic approximation of a surface reads from it (a control point of a
+    /// patch, or a side of a joint) is not finite. [`ErrorKind::InvalidInput`].
+    ApproximationPointNotFinite,
     /// The surface's NURB is not of the shape extending as itself reads: at least two
     /// control points each way with a weight per point, end knots of full multiplicity,
     /// degree 2 round the axis and 2 (a circle) or 1 (a line) along the generator, and a
@@ -846,6 +866,7 @@ impl SurfaceFailure {
             | Self::NormalsCancel
             | Self::PlanarMaximumDomainInvalid
             | Self::PlanarMaximumDistanceNotFinite
+            | Self::ApproximationPointNotFinite
             | Self::PlaneOffsetDisplacementNotFinite
             | Self::RecordDoesNotRebuild
             | Self::WallTrimRailKnotsIncompatible => SM_ERR_INVALID_INPUT,
@@ -906,6 +927,7 @@ impl SurfaceFailure {
             | Self::OffsetNestedTooDeep
             | Self::PlanarMaximumDomainInvalid
             | Self::PlanarMaximumDistanceNotFinite
+            | Self::ApproximationPointNotFinite
             | Self::ParameterOutsideInterval { .. }
             | Self::PlaneOffsetDisplacementNotFinite
             | Self::RadiusNotPositive
@@ -1027,12 +1049,16 @@ impl SurfaceFailure {
             | Self::ZeroVolumeTangent { .. } => ErrorKind::Degenerate,
             Self::Missing(_) => ErrorKind::Missing,
             Self::NoRoughGuess => ErrorKind::NotFound,
-            Self::OffSurface(_) | Self::PointOffSurface => ErrorKind::NotWithinTolerance,
+            Self::OffSurface(_) | Self::PointOffSurface | Self::StepAtJoint { .. } => {
+                ErrorKind::NotWithinTolerance
+            }
         }
     }
 }
 
 impl core::fmt::Display for SurfaceFailure {
+    #[cold]
+    #[inline(never)]
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::AltCachesFull => {
@@ -1047,6 +1073,10 @@ impl core::fmt::Display for SurfaceFailure {
             } => write!(
                 f,
                 "the approximation is {achieved:e} from the surface after its last pass, above the tolerance {tolerance:e}"
+            ),
+            Self::StepAtJoint { off, limit, u, v } => write!(
+                f,
+                "the surface steps at (u, v) = ({u:e}, {v:e}): a continuous surface fitted to it is {off:e} from one of its sides there, and at most {limit:e} is allowed, twice the tolerance asked for"
             ),
             Self::AsItselfNetUnexpected => f.write_str("the surface's NURB is not of the shape and degree a surface extending as itself has"),
             Self::AsItselfWeightNotPositive => f.write_str("a weight of the extension as itself is not positive"),
@@ -1252,6 +1282,9 @@ impl core::fmt::Display for SurfaceFailure {
             Self::OffsetNestedTooDeep => f.write_str("the base of the offset surface's base is an offset surface"),
             Self::PlanarMaximumDomainInvalid => f.write_str("invalid planar UV domain"),
             Self::PlanarMaximumDistanceNotFinite => f.write_str("nonfinite planar distance"),
+            Self::ApproximationPointNotFinite => f.write_str(
+                "the surface gives a point that is not finite where its cubic approximation reads it",
+            ),
             Self::OperationNotTaken => {
                 f.write_str("the solve operation is not one the routine takes")
             }
@@ -1395,6 +1428,8 @@ impl core::fmt::Display for SurfaceFailure {
 impl crate::SolidError {
     /// [`crate::SolidError::Failed`] for a surface routine that fails with `failure`.
     #[must_use]
+    #[cold]
+    #[inline(never)]
     pub fn surface(operation: &'static str, failure: SurfaceFailure) -> Self {
         Failure::new(operation, failure).into_error()
     }
@@ -1403,6 +1438,8 @@ impl crate::SolidError {
     /// is still missing after `made`, the result of the call that was to make it: its
     /// error, when it failed, is the cause.
     #[must_use]
+    #[cold]
+    #[inline(never)]
     pub(crate) fn surface_nurb_not_made(
         operation: &'static str,
         status: i32,
@@ -1593,6 +1630,21 @@ mod tests {
                 },
                 SM_ERR,
                 K::StageFailed,
+            ),
+            (
+                SurfaceFailure::StepAtJoint {
+                    off: 3e-3,
+                    limit: 2e-3,
+                    u: 0.5,
+                    v: 0.25,
+                },
+                SM_ERR,
+                K::NotWithinTolerance,
+            ),
+            (
+                SurfaceFailure::ApproximationPointNotFinite,
+                SM_ERR_INVALID_INPUT,
+                K::InvalidInput,
             ),
             (
                 SurfaceFailure::ParameterOutsideInterval { param: 2.0 },

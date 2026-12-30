@@ -217,6 +217,7 @@ use crate::topology::brep::p3 as brep_p3;
 use crate::topology::brep::p4 as brep_p4;
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::edgeuse::p3 as eu3;
+use crate::topology::face::kept_loops::KeptLoops;
 use crate::topology::face::p2 as fp2;
 use crate::topology::face::p3 as fp3;
 use crate::topology::face::p4::BrepSeamObjects;
@@ -683,6 +684,36 @@ pub fn calculate_uv_domain_from_uv_trim_curves_into(
     want_2nd_max_gap: bool,
     out: &mut UvDomainFromTrim,
 ) -> Result<()> {
+    uv_domain_from_uv_trim_curves_keeping(
+        k,
+        b,
+        f,
+        limit_domain,
+        want_max_gap,
+        want_2nd_max_gap,
+        out,
+        None,
+    )
+}
+
+/// Not upstream: [`calculate_uv_domain_from_uv_trim_curves_into`], which with `kept` does not
+/// evaluate the loops it remembers and nothing has written since, and remembers the others in
+/// it ([`KeptLoops`]). The outputs are the same with and without it.
+///
+/// # Errors
+///
+/// As [`calculate_uv_domain_from_uv_trim_curves`].
+#[allow(clippy::too_many_arguments)] // upstream's, and what is remembered
+pub(crate) fn uv_domain_from_uv_trim_curves_keeping(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    limit_domain: bool,
+    want_max_gap: bool,
+    want_2nd_max_gap: bool,
+    out: &mut UvDomainFromTrim,
+    mut kept: Option<&mut KeptLoops>,
+) -> Result<()> {
     // Init output
     *out = UvDomainFromTrim {
         domain: fp2::uv_domain(b, f)?,
@@ -704,7 +735,8 @@ pub fn calculate_uv_domain_from_uv_trim_curves_into(
         .unwrap_or_else(|_| Extent2d::new());
 
     // place a UVTrimCurve on each Face->Edgeuse
-    match create_uv_trim_curves(k, b, f) {
+    let made = fp3::create_uv_trim_curves_keeping(k, b, f, kept.as_deref_mut());
+    match made {
         Ok(()) => {}
         Err(e) if e.is_unported_or_cancelled() => return Err(e),
         // Return the default from above.
@@ -717,7 +749,21 @@ pub fn calculate_uv_domain_from_uv_trim_curves_into(
     let mut face_domain = Extent2d::new();
     let mut box_set = false;
     for (ii, &lu) in loopuses.iter().enumerate() {
+        if !want_max_gap {
+            if let Some(boxes) = kept.as_deref().and_then(|kept| kept.boxes(b, lu)) {
+                for (jj, uv_crv_box) in boxes.enumerate() {
+                    face_domain = if ii == 0 && jj == 0 {
+                        *uv_crv_box
+                    } else {
+                        face_domain.union(uv_crv_box)
+                    };
+                    box_set = true;
+                }
+                continue;
+            }
+        }
         let edgeuses = eu1::loopuse_edgeuses(b, lu)?;
+        let mut boxes = Vec::new();
         let mut this_max = 0.0;
         let mut this_2nd_max = 0.0;
 
@@ -740,6 +786,9 @@ pub fn calculate_uv_domain_from_uv_trim_curves_into(
 
             // convert 3d Extent to 2d
             let uv_crv_box = Extent2d::from_extent3d(&uv_box);
+            if kept.is_some() {
+                boxes.push(uv_crv_box);
+            }
 
             // get union of Edgeuse UVTrimCurve BoundingBoxes
             face_domain = if ii == 0 && jj == 0 {
@@ -750,6 +799,9 @@ pub fn calculate_uv_domain_from_uv_trim_curves_into(
             box_set = true;
         }
 
+        if let Some(kept) = kept.as_deref_mut() {
+            kept.set_boxes(b, lu, boxes);
+        }
         if want_max_gap && out.max_uv_loop_gap < this_max {
             out.max_uv_loop_gap = this_max;
         }
@@ -2960,7 +3012,8 @@ pub fn split_at_seam_notified<O: LoopObject>(
 /// and
 /// `SmBrep::RemoveTopologicalEdgesAndVertices`
 /// ([`crate::topology::brep::p5::remove_topological_edges_and_vertices`]) after each one
-/// (#16866).
+/// (#16866). Returns the seam problem `HasSeamProblem` found, before any split (#40674: a
+/// near miss is left as it is here).
 ///
 /// # Errors
 ///
@@ -2971,7 +3024,7 @@ pub fn complete_merged_face_seam(
     b: &mut Brep,
     env: Option<&mut crate::topology::edge::NotifyEnv<'_>>,
     f: FaceId,
-) -> Result<()> {
+) -> Result<SeamProblem> {
     use crate::topology::brep::p1::HealLoopHandle;
     let check = crate::topology::face::p4::has_seam_problem_in_brep_mut::<HealLoopHandle>(
         k,
@@ -2981,7 +3034,7 @@ pub fn complete_merged_face_seam(
     )?;
     let problem = check.problem;
     if problem.crossed == SurfParamType::Neither && problem.missing == SurfParamType::Neither {
-        return Ok(());
+        return Ok(problem);
     }
     let (mut class_u, mut class_v) = (check.class_u, check.class_v);
     split_at_seam_notified(
@@ -2995,7 +3048,7 @@ pub fn complete_merged_face_seam(
         None,
         &|o: HealLoopHandle| o.as_topology(),
     )?;
-    Ok(())
+    Ok(problem)
 }
 
 /// Test-only fault injection for [`complete_imported_face_seams`], compiled out of every
@@ -3284,17 +3337,17 @@ fn period_rounding(period: f64) -> f64 {
 /// `MakeVertexSplitEdge` does with a trim split parameter apart from the edge's
 /// ([`crate::topology::brep::p1::make_vertex_split_uv_trim_curve`]).
 ///
-/// Only a trim with one end across a line and the other end on the line's other side is
-/// cut, which is a trim no whole-period translation fits; every other trim is left as it
-/// is. The cut is the sliver's, and the trim it leaves is the edge's, by proof, not by
-/// samples: the control hull of the part cut away lies on its own side of the line (to the
-/// base period's rounding), so the trim meets the line nowhere before the cut; and the trim as
-/// cut and reparametrised is proved within the edge's tolerance of the edge at every
-/// parameter of the edge's interval (the same-parameter gap enclosed over the whole interval,
-/// [`eu3::trim_same_parameter_deviation_bound`]), which covers the reparametrisation's shift
-/// along the trim as well as the trim's new end. A cut not proved so is not made, and the
-/// translation that follows refuses the trim as before. For B-splines the cut uses the
-/// exact NURBS trim rather than the general trimmer's knot snapping: snapping can retain
+/// Only a trim with one end across a line and the other end on the line's other side is cut, which
+/// is a trim no whole-period translation fits; every other trim is left as it is. A trim round the
+/// whole period that is across at both its ends is cut at both. The cut is the sliver's, and the
+/// trim it leaves is the edge's, by proof, not by samples: the control hull of the part cut away
+/// lies on its own side of the line (to the base period's rounding), so the trim meets the line
+/// nowhere before the cut; and the trim as cut and reparametrised is proved within the edge's
+/// tolerance of the edge at every parameter of the edge's interval (the same-parameter gap
+/// enclosed over the whole interval, [`eu3::trim_same_parameter_deviation_bound`]), which covers
+/// the reparametrisation's shift along the trim as well as the trim's new end. A cut not proved so
+/// is not made, and the translation that follows refuses the trim as before. For B-splines the cut
+/// uses the exact NURBS trim rather than the general trimmer's knot snapping: snapping can retain
 /// precisely the sliver this repair must remove. The whole-edge proof still gates the cut.
 ///
 /// # Errors
@@ -3373,16 +3426,9 @@ fn end_trim_on_seam(k: &Kernel, b: &mut Brep, face: FaceId, eu: EdgeuseId) -> Re
     // Each cut is made only where the trim it leaves is proved on the edge: a cut at the other
     // end of a trim across a line (the rest of it on the line's far side, which the hull test
     // above does not tell from a sliver) leaves a trim far off its edge and is not made.
-    let (mut keep_min, mut keep_max) = (whole.min(), whole.max());
-    let mut kept = None;
-    for (at_start, far) in cuts {
-        let (lo, hi) = if at_start {
-            (keep_min.max(far), keep_max)
-        } else {
-            (keep_min, keep_max.min(far))
-        };
+    let trimmed = |b: &Brep, lo: f64, hi: f64| -> Result<Option<Curve>> {
         if lo.partial_cmp(&hi) != Some(Ordering::Less) {
-            continue;
+            return Ok(None);
         }
         let mut cut = trim.copy(k)?;
         let mut piece = Extent1d::from_min_max(lo, hi);
@@ -3396,9 +3442,38 @@ fn end_trim_on_seam(k: &Kernel, b: &mut Brep, face: FaceId, eu: EdgeuseId) -> Re
         // endpoints to the imported trim's. Mapping back onto the trim's interval can
         // leave an ulp-sized hole at the edge end and make that proof unavailable.
         cut.edit_parameterization_exactly(k, &b.edge(e)?.interval)?;
-        if on_edge_within(k, b, face, eu, &cut, tolerance)? {
+        Ok(on_edge_within(k, b, face, eu, &cut, tolerance)?.then_some(cut))
+    };
+    let (mut keep_min, mut keep_max) = (whole.min(), whole.max());
+    let mut kept = None;
+    for &(at_start, far) in &cuts {
+        let (lo, hi) = if at_start {
+            (keep_min.max(far), keep_max)
+        } else {
+            (keep_min, keep_max.min(far))
+        };
+        if let Some(cut) = trimmed(b, lo, hi)? {
             (keep_min, keep_max) = (lo, hi);
             kept = Some(cut);
+        }
+    }
+    // (#40001) A trim round the whole period can run a sliver across the line at both its ends
+    // (a circle's, on a torus whose axis leans 1e-7 off the circle's). Cut at one end, the other
+    // still lies across, and no translation puts it in the base period: only the two cuts
+    // together leave a trim to prove, and they are made together or not at all.
+    if kept.is_none() {
+        let at = |start: bool| {
+            cuts.iter()
+                .filter(move |(at_start, _)| *at_start == start)
+                .map(|&(_, far)| far)
+        };
+        'both: for lo in at(true) {
+            for hi in at(false) {
+                kept = trimmed(b, lo, hi)?;
+                if kept.is_some() {
+                    break 'both;
+                }
+            }
         }
     }
     let Some(trim) = kept else {
@@ -4981,6 +5056,121 @@ mod seam_completion_fault_tests {
             imported_trim_shift(&k, &b, face, &trim).unwrap().is_some(),
             "seam edit left a trim crossing the base period"
         );
+    }
+
+    /// #40001: a circle round the whole period of a closed wall (radius 5 there, so 7.07 mm to a unit
+    /// of u at the seam), its trim across the seam's line by `before` at its start and by `after`
+    /// at its end and on the circle from u = 0.5 to 3.5, once [`end_trim_on_seam`] has been at
+    /// it: the shift that puts it in the base period, and its u at either end.
+    fn whole_turn_after_the_cut(before: f64, after: f64) -> (Option<Vec3>, [f64; 2]) {
+        use crate::eval::{Curve as RecordCurve, Surface as Record};
+        use crate::nurbs::b_spline_curve::p1::BSplineCurve;
+        use crate::nurbs::crv_basic::Curve as Net;
+        use crate::nurbs::math::{CPoint, NOW};
+        let mut k = Kernel::default();
+        let (mut b, face) = wall_of_a_cylinder(&mut k);
+        let record = Record::PlacedRevolution {
+            profile: Box::new(RecordCurve::Spline {
+                knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                points: vec![[5.0, 0.0, 0.0], [6.0, 0.0, 1.5], [5.0, 0.0, 3.0]],
+            }),
+            origin: [0.0; 3],
+            axis: [0.0, 0.0, 1.0],
+            matrix: [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+            forward: false,
+        };
+        let surface = crate::surface::face_surface::face_surface(
+            &k,
+            &record,
+            None,
+            [[0.0, core::f64::consts::TAU], [0.0, 1.0]],
+            &[],
+        )
+        .unwrap()
+        .surface;
+        let domain = surface.natural_uv_domain_with_nurb(&k).unwrap();
+        let range = domain.u_interval();
+        assert_eq!((range.min(), range.max()), (0.0, 4.0));
+        let v = domain.v_interval().min();
+        let eu = b
+            .edgeuses()
+            .ids()
+            .find(|&eu| eu1::face(&b, eu).unwrap() == Some(face))
+            .unwrap();
+        let e = eu1::edge(&b, eu).unwrap().unwrap();
+        let circle = surface
+            .create_iso_parametric_curve(&k, SurfParamType::V, v, 1e-7, None, false)
+            .unwrap()
+            .curve;
+        b.edge_mut(e).unwrap().curve = Some(circle);
+        b.edge_mut(e).unwrap().interval = range;
+        b.edge_mut(e).unwrap().tolerance = 1e-3;
+        b.face_mut(face).unwrap().surface = Some(surface);
+        // three lines as cubic spans: (0, -before) to (0.5, 0.5) to (3.5, 3.5) to (4, 4 + after)
+        let stops = [-before, 0.5, 3.5, 4.0 + after];
+        let mut controls = vec![CPoint::new(stops[0], v, 0.0, NOW)];
+        for span in stops.windows(2) {
+            controls.extend((1..4).map(|i| {
+                CPoint::new(
+                    span[0] + (span[1] - span[0]) * f64::from(i) / 3.0,
+                    v,
+                    0.0,
+                    NOW,
+                )
+            }));
+        }
+        let knots = vec![
+            0.0, 0.0, 0.0, 0.0, 0.5, 0.5, 0.5, 3.5, 3.5, 3.5, 4.0, 4.0, 4.0, 4.0,
+        ];
+        let trim = Curve::from(BSplineCurve::from_nurb(
+            Net::new(controls, 3, knots).unwrap(),
+            2,
+            false,
+        ));
+        eu1::set_uv_trim_curve(
+            &mut b,
+            eu,
+            eu1::UvTrimCurveArg::New(Box::new(trim)),
+            0.0,
+            true,
+            None,
+        )
+        .unwrap();
+        end_trim_on_seam(&k, &mut b, face, eu).unwrap();
+        let trim = get_or_create_uv_trim_curve(&k, &mut b, eu).unwrap();
+        let ends = [range.min(), range.max()].map(|t| trim.evaluate_point(&k, t).unwrap().x);
+        (imported_trim_shift(&k, &b, face, &trim).unwrap(), ends)
+    }
+
+    /// #40001: a trim across the seam's line at both its ends, by unlike amounts, was cut at
+    /// neither: each cut was judged with the other end still across. Cut at both it runs from line
+    /// to line. Across at one end it is cut there, as before; and where the cuts would leave it
+    /// off its edge (1e-3 of u is 7e-3 mm, the edge holds 1e-3 mm), it is left as it is.
+    #[test]
+    fn a_trim_across_the_seam_at_both_ends_is_cut_at_both() {
+        for (before, after) in [
+            (2.6e-7, 1.9e-7),
+            (1e-5, 1e-7),
+            (1e-7, 1e-5),
+            (0.0, 1.9e-7),
+            (2.6e-7, 0.0),
+        ] {
+            let (shift, [start, end]) = whole_turn_after_the_cut(before, after);
+            assert_eq!(shift, Some(Vec3::ZERO), "{before:e} and {after:e}");
+            assert!(start.abs() < 4e-9, "{before:e} and {after:e}: from {start}");
+            assert!(
+                (end - 4.0).abs() < 4e-9,
+                "{before:e} and {after:e}: to {end}"
+            );
+        }
+        let (shift, ends) = whole_turn_after_the_cut(1e-3, 1e-3);
+        assert_eq!(shift, None);
+        assert!((ends[0] + 1e-3).abs() < 1e-12 && (ends[1] - 4.001).abs() < 1e-12);
     }
 
     #[test]

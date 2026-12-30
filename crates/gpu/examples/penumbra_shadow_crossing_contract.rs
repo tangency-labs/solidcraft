@@ -78,8 +78,9 @@ fn capture(
         add_boundary(&mut triangles, z, 0.0, 0.0, true, true);
     }
     let count = (triangles.len() / 36) as u32;
-    // Exactly the production camera's vec4 layout, with 32 marked mesh slots.
-    let mut camera = [0_u32; (9 + 32 * 9 + 1 + 40) * 4];
+    // Camera reserves all 50 optical volumes even when the low mask alone
+    // marks 32 mesh slots. Leave the upper mask after the aging data clear.
+    let mut camera = [0_u32; (9 + 50 * 9 + 1 + 40 + 1) * 4];
     camera[32..36].copy_from_slice(&[32, 0, 32, u32::MAX]);
     for slot in 0..32 {
         let start = 36 + 36 * slot;

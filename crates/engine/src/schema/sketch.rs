@@ -105,6 +105,12 @@ pub struct FinishResult {
     /// Features that worked when the sketch was opened and fail after finishing the edit.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failing: Vec<super::edit::FailingFeature>,
+    /// The features whose warning the edit gave, changed or ended since the sketch was opened,
+    /// such as a joined wall left floating. The entries that are a text are about the design: a
+    /// body kept as it was saved, or the pieces of a body to check. Absent when there is nothing
+    /// to say, and for a sketch just created.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<super::edit::ReplyWarning>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
@@ -294,7 +300,7 @@ impl JsonSchema for ParallelOperand {
         let model = model_pick_schema(generator);
         let point = generator.subschema_for::<Point3>();
         json_schema!({
-            "description": "A sketch line by its id, or a model edge {\"edge\": [x, y, z], \"body\"?} or vertex {\"vertex\": [x, y, z], \"body\"?}, projected into the sketch first. In a 3D sketch also a plane: xy, yz or xz, a construction plane's name, or a planar model face {\"face\": [x, y, z], \"body\"?}.",
+            "description": "A sketch line by its id, or a model edge {\"edge\": [x, y, z], \"body\"?} or vertex {\"vertex\": [x, y, z], \"body\"?}, projected into the sketch first. In a 3D sketch also an origin axis {\"axis\": \"X\"}, or a plane: xy, yz or xz, a construction plane's name, or a planar model face {\"face\": [x, y, z], \"body\"?}.",
             "anyOf": [
                 {"type": "string"},
                 model,
@@ -816,8 +822,8 @@ two_operands! {
     what: "a curve id"
 }
 
-/// Make two curves equal (two lines the same length, two circles or arcs the same radius, two
-/// ellipses the same size), or each of a list of curves equal to the first, in one undo step.
+/// Match lengths for two lines or a 2D line and circular arc, radii for circles and arcs,
+/// or both half-axes for ellipses. A list matches each curve to the first in one undo step.
 #[derive(Debug, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = equal_required)]
 pub struct EqualParams {
@@ -825,13 +831,15 @@ pub struct EqualParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Operand")]
     pub a: Option<Operand>,
-    /// The other line, circle, arc or ellipse, of the same kind as `a` (a circle and an arc go
-    /// together). Read when `curves` is not given.
+    /// A curve of the same kind as `a`, a circle paired with an arc, or a line paired with
+    /// a circular arc in a 2D sketch. The line matches the length along the arc in either
+    /// pick order. Read when `curves` is not given.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Operand")]
     pub b: Option<Operand>,
     /// 2 to 200 lines, circles or arcs, or ellipses (ids or external edges/curves projected into
-    /// the sketch first), each made equal to the first. When the key is given (`null` too), `a` and
+    /// the sketch first), each made equal to the first. A pair can also be a 2D line and
+    /// circular arc. When the key is given (`null` too), `a` and
     /// `b` are ignored, and so is `if_redundant`.
     #[serde(default)]
     pub curves: Option<EqualCurves>,
@@ -1099,7 +1107,7 @@ impl SymmetryMode {
 #[schemars(deny_unknown_fields, transform = symmetry_required)]
 pub struct SymmetryParams {
     /// The first point or curve (circles and arcs mirror their centres). It stays; the second
-    /// moves onto its mirror image.
+    /// moves onto its mirror image. In 3D, either may move unless it is fixed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Operand")]
     pub a: Option<Operand>,
@@ -1109,9 +1117,10 @@ pub struct SymmetryParams {
     pub b: Option<Operand>,
     /// The symmetry line's id, or `x` / `y` for the sketch's own axis (a curve with that id wins;
     /// an axis becomes a linked construction line, reported in `created`). A point's id (or
-    /// `origin`) instead makes the symmetry about that point. Read when `point` is not given.
+    /// `origin`) instead makes the symmetry about that point. For 3D points and curves, the plane
+    /// they mirror across. Read when `point` is not given.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "Operand")]
+    #[schemars(with = "ParallelOperand")]
     pub line: Option<Operand>,
     /// The point the symmetry is about. When the key is given (`null` too), `line` is ignored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1142,7 +1151,7 @@ impl<'de> Deserialize<'de> for SymmetryParams {
                 // A `null` is a value here, which the handler refuses.
                 point = operand_of(&m, "point", "`point` must be a point reference")?;
             } else {
-                line = operand_of(&m, "line", "`line` must be a curve id, or x / y for a sketch axis")?;
+                line = parallel_operand_of(&m, "line", "`line` must be a curve id, or x / y for a sketch axis")?;
             }
             let a = operand_of(&m, "a", "`a` must be a point or curve")?;
             let b = operand_of(&m, "b", "`b` must be a point or curve")?;
