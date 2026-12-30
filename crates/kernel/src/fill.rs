@@ -211,7 +211,7 @@ fn patched(body: &Body, edges: &[usize], continuity: scx_repair::Continuity, poi
             }
         ),
     );
-    let done = done.map_err(|e| KernelError::Invalid(format!("cannot patch the loop: {e}")))?;
+    let done = done.map_err(|e| KernelError::Invalid(format!("cannot patch the loop: {}", refused_words(&e))))?;
     let mut report = PatchReport::default();
     for hole in &done.holes {
         report.general |= !matches!(hole.fill, scx_repair::Fill::Plane);
@@ -245,6 +245,41 @@ fn patched(body: &Body, edges: &[usize], continuity: scx_repair::Continuity, poi
     // The edges a crease is on are the patch's own, so they are named on what was made.
     crate::scx::warned::say_all("patch", Some(&made), &warnings);
     Ok((made, report))
+}
+
+/// Why scx made no patch, in the user's words: scx's own text of a patch's cause is only its name for the kind
+/// ("patch_iso_rim_corner"), which goes to the log.
+fn refused_words(e: &scx_repair::RepairError) -> String {
+    use scx_make::{PatchError, PatchRefusal, PatchUnsupported};
+    use scx_repair::{PatchCause, RepairCause, RepairError};
+    let RepairError::Cause(RepairCause::Patch(PatchCause::Patch { edges, cause })) = e else { return e.to_string() };
+    log::info!("patch refused: {e}");
+    match cause {
+        PatchError::Refused(PatchRefusal::Count { given }) if *given < 3 => format!(
+            "its {} edges don't lie in one plane, and a patch that only touches them needs at least three: give it a point to pass through",
+            edges.len()
+        ),
+        PatchError::Unsupported(PatchUnsupported::IsoRimCorner { turn }) => format!(
+            "the rim turns by {:.1}° at a corner between two faces that stand up from it, and a patch smooth to both would rise far off the rim: \
+             ask for a patch that only touches the edges (G0), through a point",
+            turn.to_degrees()
+        ),
+        PatchError::Unsupported(PatchUnsupported::IsoStrays { past }) => {
+            format!("a patch smooth to the faces beside it would bulge {past:.3} mm past the rim")
+        }
+        PatchError::Unsupported(PatchUnsupported::IsoSingular) => {
+            "no sound patch was found over this rim: where one side of it is made of several edges and turns out of its plane, the patch can fold over itself. \
+             Leave out the points it passes through, or divide the opening"
+                .into()
+        }
+        PatchError::Unsupported(PatchUnsupported::IsoShort { folded: true, .. }) => "every patch tried folds over itself".into(),
+        PatchError::Unsupported(PatchUnsupported::IsoShort { angle, points, .. }) => format!(
+            "no patch came close enough: the nearest is {:.2}° off the faces beside it and {points:.4} mm off its points",
+            angle.to_degrees()
+        ),
+        PatchError::Refused(_) | PatchError::Unsupported(_) => "this version can't make a patch from these edges with these settings: try another continuity, other points, or divide the opening".into(),
+        _ => e.to_string(),
+    }
 }
 
 /// `warnings` with the largest crease only (scx PF11841): a patch folds at several corners alike, and one place is enough
@@ -323,7 +358,7 @@ pub fn crown_loop_sheet(sheet: &Body, crown: f64, orders: &[Continuity]) -> Resu
         RepairError::Cause(RepairCause::Patch(PatchCause::NotOneLoop { .. })) => {
             KernelError::Invalid("not supported yet: a crown on a sheet that is not one face inside one loop".into())
         }
-        e => KernelError::Invalid(format!("cannot crown the loop: {e}")),
+        e => KernelError::Invalid(format!("cannot crown the loop: {}", refused_words(&e))),
     })?;
     crate::scx::warned::say_all("patch", None, &done.done.report.warnings);
     Ok(Body::held(crate::scx::made(done.done.body, &done.done.changes, &[held]).map_err(KernelError::from)?))

@@ -727,6 +727,38 @@ fn a_box_top_patched_through_a_point_stitches_to_the_open_box() {
     assert!((measure(&solid).unwrap().volume - measure(&patch).unwrap().volume).abs() < 1e-6);
 }
 
+/// A cylinder of radius 10 about z, open at the top, where two planes `z = 20 + rise |y| / 10` cut it.
+fn tube_open_at_a_roof(rise: f64) -> Body {
+    let rod = cylinder(Vec3::ZERO, Vec3::Z, 10.0, 20.0 + 3.0 * rise + 1.0).unwrap();
+    // under the two planes z = 20 + rise |y| / 10
+    let corners = [
+        Vec2::new(-20.0, -1.0),
+        Vec2::new(20.0, -1.0),
+        Vec2::new(20.0, 20.0 + 2.0 * rise),
+        Vec2::new(0.0, 20.0),
+        Vec2::new(-20.0, 20.0 + 2.0 * rise),
+    ];
+    let corners: Vec<Vec2> = corners.into_iter().filter(|c| rise > 0.0 || c.x != 0.0).collect();
+    let roof = extrude(&Plane::YZ, &[Region2 { outer: Loop2::polygon(&corners), holes: vec![] }], -20.0, 20.0).unwrap().pop().unwrap();
+    let solid = boolean(&rod, &roof, BoolOp::Intersect).unwrap().unwrap();
+    let tops: Vec<usize> = (0..solid.face_count())
+        .filter(|&i| matches!(crate::face_surface(&solid, i), Some(crate::FaceSurface::Plane { point, .. }) if point.z > 10.0))
+        .collect();
+    crate::remove_faces(&solid, &tops).unwrap()
+}
+
+/// A patch scx refuses says why in words, not by the name scx has for the kind: over the rim that rises by 1 mm no
+/// patch smooth to the wall is built, and that is said of the rim.
+#[test]
+fn a_refused_patch_says_why_in_words() {
+    let open = tube_open_at_a_roof(1.0);
+    let rim = free_edge_points(&open);
+    for continuity in [Continuity::G1, Continuity::G2] {
+        let said = patch_edges_report(&open, &rim, &spec(continuity)).map(|_| ()).unwrap_err().to_string();
+        assert!(said.contains("cannot patch the loop: the rim turns by ") && !said.contains("patch_"), "{continuity:?}: {said}");
+    }
+}
+
 /// scx PF11841: a patch through a point over a round opening whose rim is two half ellipses rising `rise`
 /// from the corners they share folds beside those corners. It is said; over a flat rim there is no fold.
 /// The angle in the notice is scx's own (`WarningKind::PatchCreased`), read along the edges between the patch's
@@ -735,22 +767,7 @@ fn a_box_top_patched_through_a_point_stitches_to_the_open_box() {
 #[test]
 fn a_patch_through_a_point_that_folds_at_the_rims_corners_says_so() {
     for (rise, folds) in [(0.0, false), (1.0, true)] {
-        let rod = cylinder(Vec3::ZERO, Vec3::Z, 10.0, 20.0 + 3.0 * rise + 1.0).unwrap();
-        // under the two planes z = 20 + rise |y| / 10
-        let corners = [
-            Vec2::new(-20.0, -1.0),
-            Vec2::new(20.0, -1.0),
-            Vec2::new(20.0, 20.0 + 2.0 * rise),
-            Vec2::new(0.0, 20.0),
-            Vec2::new(-20.0, 20.0 + 2.0 * rise),
-        ];
-        let corners: Vec<Vec2> = corners.into_iter().filter(|c| rise > 0.0 || c.x != 0.0).collect();
-        let roof = extrude(&Plane::YZ, &[Region2 { outer: Loop2::polygon(&corners), holes: vec![] }], -20.0, 20.0).unwrap().pop().unwrap();
-        let solid = boolean(&rod, &roof, BoolOp::Intersect).unwrap().unwrap();
-        let tops: Vec<usize> = (0..solid.face_count())
-            .filter(|&i| matches!(crate::face_surface(&solid, i), Some(crate::FaceSurface::Plane { point, .. }) if point.z > 10.0))
-            .collect();
-        let open = crate::remove_faces(&solid, &tops).unwrap();
+        let open = tube_open_at_a_roof(rise);
         // Every edge of the opening: the cylinder's seam may part one half of it.
         let rim = free_edge_points(&open);
         crate::validation::take_feature_notices();
