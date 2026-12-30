@@ -202,7 +202,9 @@ pub(crate) fn drop_items(
     }
     // Crossing the marker rolls the moved features back or forward, in the same step.
     params["active"] = json!(active);
-    let _ = app.run("timeline.move_many", params);
+    // The history after the first feature that moves is rebuilt: off the window thread when that
+    // takes a while (#33072).
+    let _ = app.run_heavy("timeline.move_many", params);
     if let Some(group) = group {
         crate::timeline_folders::set_open(app, group, true);
     }
@@ -260,13 +262,23 @@ fn select_item(app: &mut SolveApp, ui: &egui::Ui, item: TimelineItem, order: &[T
             group_ids.dedup();
         }
         app.tree.picked_timeline_groups = group_ids;
-        let items: Vec<_> = range
-            .iter()
-            .filter_map(|entry| match entry {
-                TimelineItem::Feature(id) => Some(json!({"type": "feature", "id": id})),
-                TimelineItem::Group(_) => None,
-            })
-            .collect();
+        // A folded folder inside the range brings the features it holds, as a range in the bottom
+        // History does. As the range's last row it stands alone: they come after it.
+        let mut ids = Vec::new();
+        for (index, entry) in range.iter().enumerate() {
+            match entry {
+                TimelineItem::Feature(id) => ids.push(*id),
+                TimelineItem::Group(group) if index + 1 < range.len() && !crate::timeline_folders::is_open(app, *group, true) => {
+                    let doc = &app.session.doc;
+                    let shown = |id: &u64| {
+                        app.tree.history_show_hidden || doc.feature(*id).is_some_and(|feature| !doc.component_history_hidden(feature.component))
+                    };
+                    ids.extend(folder_features(app, &[*group]).into_iter().filter(shown));
+                }
+                TimelineItem::Group(_) => {}
+            }
+        }
+        let items: Vec<_> = ids.into_iter().map(|id| json!({"type": "feature", "id": id})).collect();
         if items.is_empty() && !(modifiers.command || modifiers.ctrl) {
             let _ = app.run("select.clear", json!({}));
         } else if !items.is_empty() {
@@ -2558,6 +2570,36 @@ mod tests {
         assert_eq!(feature_names(&h), vec!["Profile", "Block", "Slot", "Cut"]);
         let status = h.app.status.clone().map(|(text, _, error)| (text, error));
         assert!(status.as_ref().is_some_and(|(text, error)| *error && text.contains("breaks")), "the move was refused: {status:?}");
+    }
+
+    /// The window goes on while a drop in the side History rebuilds what moved: it rebuilt it on
+    /// the window thread, which froze a large design (#33072).
+    #[test]
+    fn dropped_features_are_rebuilt_off_the_window_thread() {
+        let mut h = nested_history();
+        square(&mut h, "Profile", 0.0);
+        extrude(&mut h, "Profile", "Block", "new");
+        square(&mut h, "Pocket", 20.0);
+        extrude(&mut h, "Pocket", "Second", "new");
+        h.settle();
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        let (release, gate) = std::sync::mpsc::channel();
+        h.app.apply_gate = Some(std::sync::Arc::new(std::sync::Mutex::new(gate)));
+        let block = handle_at("timeline:Block").unwrap();
+        h.step(&json!({"drag": [{"handle": "timeline:Second"}, [block.x, block.y - 15.0]]})).unwrap();
+        h.frames(3);
+        assert!(h.app.computing_since().is_some(), "the move computes beside the window");
+        assert_eq!(feature_names(&h), vec!["Profile", "Block", "Pocket", "Second"], "the history stays as it is meanwhile");
+        drop(release);
+        for _ in 0..500 {
+            if h.app.deferred.is_none() {
+                break;
+            }
+            h.frames(1);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(feature_names(&h), vec!["Pocket", "Second", "Profile", "Block"]);
+        assert_eq!(h.app.session.model.state().bodies.len(), 2);
     }
 
     #[test]

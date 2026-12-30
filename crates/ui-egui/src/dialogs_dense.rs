@@ -7,6 +7,101 @@ use crate::ui_kit;
 use crate::ui_kit::parse_number;
 use solidcraft_engine::kernel::Continuity;
 
+#[derive(Clone, Debug)]
+pub(super) struct MirrorCut {
+    pub(super) body: String,
+    features: Vec<Sel>,
+}
+
+pub(super) fn selected_mirror_cut(d: &Dialog) -> Option<&MirrorCut> {
+    let cut = d.mirror_cut.as_ref()?;
+    let picked = sels(d, 0);
+    // While the cut is selected, adding another step or removing the optional
+    // draft must not broaden the cut to hidden bodies.
+    picked.contains(cut.features.first()?).then_some(cut)
+}
+
+/// Only suggest the last modelling step, ignoring sketches and construction geometry
+/// such as the midplane just made for Mirror. Include a Draft only if every picked face
+/// belongs to that cut. Never guess from a face's position or a feature's display name.
+fn last_cut(s: &Session, body: &str) -> Option<MirrorCut> {
+    use solidcraft_engine::doc::persistent_name;
+    let mut steps = s
+        .model
+        .results
+        .iter()
+        .rev()
+        .filter(|r| !r.skipped && !r.stale && r.error.is_none())
+        .filter_map(|r| s.doc.feature(r.id))
+        .filter(|f| !f.kind.is_construction() && !matches!(f.kind, FeatureKind::Sketch { .. }));
+    let last = steps.next()?;
+    let cut = if let FeatureKind::Draft { faces, body: target, .. } = &last.kind {
+        let prior = steps.next()?;
+        if target.as_ref().is_some_and(|b| b.0 != body)
+            || faces.is_empty()
+            || last.face_names.len() != faces.len()
+            || !last.face_names.iter().all(|n| persistent_name::made_by(n) == Some(prior.id) && !persistent_name::is_copy(n))
+        {
+            return None;
+        }
+        prior
+    } else {
+        last
+    };
+    // A source's explicit targets take priority over the mirror's participants. Never
+    // offer a single-body shortcut for a cut that deliberately names other targets.
+    if cut.component != s.active_component
+        || last.component != cut.component
+        || cut.has_feature_body_inputs()
+        || cut.participants.iter().any(|n| n != body)
+    {
+        return None;
+    }
+    match &cut.kind {
+        FeatureKind::Extrude { operation: Operation::Cut, targets, .. } | FeatureKind::Revolve { operation: Operation::Cut, targets, .. }
+            if targets.iter().all(|n| n.0 == body) => {}
+        FeatureKind::Box { operation: Operation::Cut, .. } | FeatureKind::Cylinder { operation: Operation::Cut, .. } | FeatureKind::Hole { .. } => {}
+        _ => return None,
+    }
+    let state = s.model.state();
+    if !state.feature_has_body(cut.id, body) || !state.feature_has_body(last.id, body) {
+        return None;
+    }
+    let mut features = vec![Sel::Feature { id: cut.id }];
+    if last.id != cut.id {
+        features.push(Sel::Feature { id: last.id });
+    }
+    Some(MirrorCut { body: body.to_owned(), features })
+}
+
+/// Join across a full body can fill its recess. Offer a feature replay in the same
+/// dialog with the same plane, without replacing any feature picks the user set aside.
+fn offer_mirror_cut(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) {
+    if d.editing.is_some() || !d.other_objects[1].is_empty() {
+        return;
+    }
+    let [Sel::Body { name }] = sels(d, 0) else { return };
+    let Ok(cmds) = preview_commands(app, d) else { return };
+    // A crossing Join has a whole-result preview. A touching half or a separate
+    // copy has only a ghost. Ignore any result left over from earlier picks.
+    if app.preview.evaluated_for(&cmds, app.session.revision).is_none() {
+        return;
+    }
+    let Some(cut) = last_cut(&app.session, name) else { return };
+    let names = pattern_features(&app.session, &cut.features).join(" + ");
+    let note = tr!("mirror.cut_offer", features = &names, body = &cut.body);
+    let mut use_cut = false;
+    // Keep the action next to Operation even when the explanation wraps in a short window.
+    host.show([Field::action("mirror_cut", tr!("mirror.cut"), true, &mut use_cut), Field::hint("mirror_cut_note", &note)]);
+    if use_cut {
+        d.set_pattern_object_type(&app.session, 1);
+        if let Some(objects) = d.inputs.first_mut() {
+            objects.items.clone_from(&cut.features);
+            d.mirror_cut = Some(cut);
+        }
+    }
+}
+
 /// The command whose icon and label head a dialog of `kind`, when it has one.
 pub(super) fn command(kind: &Kind) -> Option<&'static str> {
     match kind {
@@ -139,7 +234,7 @@ pub(super) fn command(kind: &Kind) -> Option<&'static str> {
             _ => k.simple_metadata().map(|(command, _)| command),
         },
         Kind::Assembly(k) => match k {
-            crate::dialogs_assembly::Asm::FromBodies => Some("component.from_bodies"),
+            crate::dialogs_assembly::Asm::FromBodies { .. } => Some("component.from_bodies"),
             crate::dialogs_assembly::Asm::NewComponent { .. } => Some("component.create"),
             crate::dialogs_assembly::Asm::Joint(f) => Some(if f.as_built { "joint.as_built" } else { "joint.create" }),
             crate::dialogs_assembly::Asm::JointOrigin { .. } => Some("joint.origin"),
@@ -928,12 +1023,13 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 Kind::Text(_) => "sketch_panel.text_hint",
                 Kind::TextMove(_) => "sketch_panel.move_hint",
                 Kind::EditParam { .. } => "sketch_panel.dimension_hint",
+                Kind::SketchModify(_) if d.line_corner.is_some() => "sketch_panel.dimension_hint",
                 _ => "dialog.selection_guidance",
             };
             tr(key).to_owned()
         };
         render(host, [Field::hint("tool", &prompt).with_help(&prompt)]);
-        if matches!(&d.kind, Kind::SketchModify(k) if k.previews()) {
+        if !d.inputs.is_empty() && matches!(&d.kind, Kind::SketchModify(k) if k.previews()) {
             let label = d.active_input().map(|input| tr(input.label)).unwrap_or_else(|| tr("Objects"));
             let step = tr!("dialog.selection_step", step = &(d.active + 1).to_string(), total = &d.inputs.len().to_string(), input = label);
             render(host, [Field::hint("step", &step).with_help(tr!("dialog.selection_guidance"))]);
@@ -950,14 +1046,20 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
     // Split Face says why OK cannot take what is picked (a direction with a plane or face tool,
     // curves of two sketches, a curve since deleted) while it is disabled, not only once OK or
     // Enter is pressed. What is still to pick ("select the faces to split first") the waiting
-    // pick field and the disabled OK already say, as before.
-    if matches!(d.kind, Kind::Surface(crate::dialogs_surface::Surf::SplitFace { .. }))
+    // pick field and the disabled OK already say, as before. So does Unstitch, whose one box
+    // takes faces or edges but not both.
+    let refusal = match d.kind {
+        Kind::Surface(crate::dialogs_surface::Surf::SplitFace { .. }) => Some(("split_face_refusal", "dialog:split_face_refusal")),
+        Kind::Surface(crate::dialogs_surface::Surf::Unstitch) => Some(("unstitch_refusal", "dialog:unstitch_refusal")),
+        _ => None,
+    };
+    if let Some((id, target)) = refusal
         && d.error.is_none()
         && app.preview.error.is_none()
         && let Err(reason) = apply_commands(app, d)
         && !crate::dialogs::awaiting_selection(&reason)
     {
-        render(host, [Field::hint("split_face_refusal", &reason).target("dialog:split_face_refusal")]);
+        render(host, [Field::hint(id, &reason).target(target)]);
     }
     let manage_hint = match &d.kind {
         Kind::Appearance(_) => Some("manage.appearance_hint"),
@@ -990,6 +1092,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
         // Object (above), Selection, then the Move Type and its own picks.
         picks_range(host, d, &app.session, 0..1, PickLayout::Inline);
         crate::dialogs_move::type_row(app, d, host);
+        crate::dialogs_move::direction_row(app, d, host);
         let n = d.inputs.len();
         picks_range(host, d, &app.session, 1..n, PickLayout::Inline);
     } else if matches!(d.kind, Kind::TransformFace { .. }) {
@@ -1091,7 +1194,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             };
             fields.push(Field::toggle("pmi", tr!(app, "step_export.pmi"), pmi).enabled(has).target("dialog:step:pmi"));
             fields.push(Field::content("step_pmi_help", crate::tool_form::Content::Note(help)));
-            let editions = ["step_export.edition_1", "step_export.edition_3", "step_export.edition_4"];
+            let editions = ["step_export.edition_1", "step_export.edition_2", "step_export.edition_3", "step_export.edition_4"];
             fields.push(Field::choice("step_edition", tr!(app, "step_export.edition"), edition, &editions).target("dialog:step:edition"));
             fields.push(Field::content("step_edition_help", crate::tool_form::Content::Note(tr!(app, "step_export.edition_help"))));
             fields.extend(sketch_curves_fields(app, sketch_curves));
@@ -1149,7 +1252,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 // Swap the complete role, including chain history. Only the visible role feeds the command.
                 let alternate = d.projection_alternate.get_or_insert_with(|| {
                     let accept = if *bodies {
-                        BODIES
+                        crate::selection::BODY_OR_FEATURE
                     } else if project {
                         super::PROJECT_GEOMETRY
                     } else {
@@ -1522,7 +1625,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 let lone = lone_fillet_edge(&app.session, selection::items(&d.inputs, 0), between);
                 let applies = keep_edges_applies(&d.extra) && lone;
                 let help = if applies { tr!("ui.fillet_keep_edges_tip") } else { tr!("ui.fillet_keep_edges_not_yet") };
-                options.push(Field::toggle("keep_edges", "Keep Edges", &mut keep_edges).enabled(applies).with_help(help));
+                options.push(Field::toggle("keep_edges", "ui.fair_keep_edges", &mut keep_edges).enabled(applies).with_help(help));
             }
             options.push(Field::toggle("preview", "Preview", &mut d.preview_enabled).with_help(tr!("ui.fillet_options_tip")));
             options.push(
@@ -2224,6 +2327,9 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
     if let Some(fields) = super::tool_definitions::fields(d) {
         let mut enter = render(host, fields);
         scale_type_switched(&mut d.kind, scale_was_per_axis);
+        if let Kind::Rib { direction, .. } = &d.kind {
+            d.mode_drafts.pick(&mut d.inputs, &mut d.active, "Axis", RIB_AXIS_PICKS, *direction == 2);
+        }
         if matches!(d.kind, Kind::Pipe { .. }) {
             enter |= crate::dialogs_new_component::name_row(d, host);
         }
@@ -2346,6 +2452,12 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
                 if let Some(note) = crate::preview::mirror_ok_note(app, d) {
                     host.note([Field::hint("mirror_operation_set", note).target("dialog:mirror_operation_set")]);
                 }
+                if selected == 1 {
+                    offer_mirror_cut(app, d, host);
+                }
+            } else if let Some(cut) = selected_mirror_cut(d) {
+                let note = tr!("mirror.cut_target", body = &cut.body);
+                host.show([Field::hint("mirror_cut_target", &note)]);
             }
         }
         Kind::AnglePlane { angle, direction_only, through_axis } => {
@@ -2359,8 +2471,8 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             );
             *through_axis = reference == 1;
             *direction_only = reference == 2;
-            const PIVOT: Accept = selection::VERTICES | selection::POINTS | selection::CONSTRUCTION_POINTS;
-            d.mode_drafts.pick(&mut d.inputs, &mut d.active, "Pivot", PIVOT, *direction_only);
+            let pivot = *direction_only;
+            super::show_angle_pivot(d, pivot);
         }
         // A face tool cuts with that face extended, with the picked faces as they are, or with
         // the whole surface body (#9305). The choice shows once a face is the tool.
@@ -2411,31 +2523,42 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         }
         Kind::PathPattern { count, spacing, start, start_fraction, fraction } => {
             enter |= quantity_row(host, &app.session.doc, "quantity", "Quantity", count);
-            // An evenly spaced pattern works its step out from the path: no step, extent or
-            // straight measure to type, all of which the command would refuse beside it.
-            if !even_path_spacing(&d.extra) {
-                // What the length below is (#32876): the gap from one copy to the next, or the way
-                // from the first copy to the last, which the command takes as `distance` and
-                // divides by the quantity. A pitch is not an extent, so each type keeps the length
-                // typed for it and gets it back on return; the first visit starts at the dialog's
-                // own length (owner, 2026-12-17: a mode switch never relabels a value).
-                let extent = d.extra.contains_key("distance");
-                let mut distance_type = usize::from(extent);
-                render(
-                    host,
-                    [Field::segments("pp_distance_type", "ui.pattern_distance_type", &mut distance_type, &["ui.spacing", "ui.pattern_extent"], &[])],
-                );
+            // What the length below is (#32876): the gap from one copy to the next, or the way
+            // from the first copy to the last, which the command takes as `distance` and
+            // divides by the quantity. A pitch is not an extent, so each type keeps the length
+            // typed for it and gets it back on return; the first visit starts at the dialog's
+            // own length (owner, 2026-12-17: a mode switch never relabels a value). Even (#42920)
+            // has no length: the path gives the step. The pitch waits in `spacing` meanwhile.
+            let extent = d.extra.contains_key("distance");
+            let was = if even_path_spacing(&d.extra) { 2 } else { usize::from(extent) };
+            let mut distance_type = was;
+            render(
+                host,
+                [Field::segments(
+                    "pp_distance_type",
+                    "ui.pattern_distance_type",
+                    &mut distance_type,
+                    &["ui.spacing", "ui.pattern_extent", "ui.pattern_even"],
+                    &[],
+                )],
+            );
+            if distance_type != was {
                 if (distance_type == 1) != extent {
                     d.mode_drafts.path_length_other.get_or_insert_with(|| length_default(&app.session, "20"));
                     if let Some(other) = d.mode_drafts.path_length_other.as_mut() {
                         std::mem::swap(spacing, other);
                     }
-                    if extent {
-                        d.extra.remove("distance");
-                    } else {
-                        d.extra.insert("distance".into(), json!(spacing));
-                    }
                 }
+                d.extra.remove("distance");
+                d.extra.remove(EVEN_SPACING);
+                match distance_type {
+                    1 => drop(d.extra.insert("distance".into(), json!(spacing))),
+                    2 => drop(d.extra.insert(EVEN_SPACING.into(), json!(true))),
+                    _ => {}
+                }
+            }
+            // No step, extent or straight measure to type beside Even: the command refuses them.
+            if !even_path_spacing(&d.extra) {
                 enter |= render(host, [Field::expr("spacing", if d.extra.contains_key("distance") { "Distance" } else { "Spacing" }, spacing, "")]);
                 // Along the path, or in a straight line from one copy's start on the path to the next
                 // one's: links of a chain on their pins, which stay a pitch apart round a bend.
@@ -2571,7 +2694,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             }
         }
         k @ Kind::Move { .. } => {
-            enter |= crate::dialogs_move::rows(host, k, &move_constraint, offers_handles.then_some(&mut handles));
+            enter |= crate::dialogs_move::rows(host, k, &d.inputs, &move_constraint, offers_handles.then_some(&mut handles));
             if handles {
                 crate::dialogs_move::ask_handles(d);
             }
@@ -2764,11 +2887,17 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             render(host, [Field::toggle("inverted", "ui.finger_joint_inverted", inverted)]);
         }
         Kind::Surface(k) => {
-            enter |= crate::dialogs_surface::rows(host, k, &mut d.inputs, &mut d.active, &mut d.mode_drafts);
+            enter |= match k {
+                crate::dialogs_surface::Surf::Untrim { .. } => crate::dialogs_surface::untrim_rows(app, host, k, &d.inputs),
+                _ => crate::dialogs_surface::rows(host, k, &mut d.inputs, &mut d.active, &mut d.mode_drafts),
+            };
+            if matches!(k, crate::dialogs_surface::Surf::Stitch { .. }) {
+                crate::dialogs_surface::stitch_warning(app, host);
+            }
             // Extend's Distance drops a kept plane or face (one the dialog couldn't pick), so
-            // going back to To Object needs a new pick, and a stored Each Other; the null clears
-            // it from the feature.
-            if matches!(k, crate::dialogs_surface::Surf::Extend { to_object: false, each_other: false, .. })
+            // going back to To Object needs a new pick, and a stored Each Other or Back to Bounds;
+            // the null clears it from the feature.
+            if matches!(k, crate::dialogs_surface::Surf::Extend { to_object: false, each_other: false, bounds: false, .. })
                 && d.extra.get("up_to").is_some_and(crate::dialogs_surface::extend_dropped_by_distance)
             {
                 d.extra.insert("up_to".into(), Value::Null);
@@ -2778,6 +2907,11 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             }
             if d.legacy_closed_sheet {
                 keep_as_surface_row(host, &mut d.extra);
+            }
+            // Last, so no row moves when Extend's Options show.
+            if let Kind::Surface(k) = &mut d.kind {
+                enter |= crate::dialogs_surface::offset_advanced(host, k, &d.inputs);
+                crate::dialogs_surface::extend_options(app, host, k, &d.inputs);
             }
         }
         Kind::Sheet(k) => enter |= crate::dialogs_sheet::rows(app, host, k, &mut d.inputs, &d.extra),
@@ -2799,7 +2933,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         Kind::Gusset(k) => enter |= crate::dialogs_gusset::rows(app, host, k),
         Kind::FramePlate(k) => enter |= crate::dialogs_frame_plate::rows(app, host, k),
         Kind::Assembly(k) => enter |= crate::dialogs_assembly::rows(app, host, k, &mut d.inputs, &mut d.active),
-        Kind::Measure { result, show, dual_units, spacing, enclosed, labels, .. } => {
+        Kind::Measure { result, show, dual_units, part_axes, spacing, enclosed, labels, .. } => {
             let mut quick = app.preferences.quick_measure;
             render(
                 host,
@@ -2811,7 +2945,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
                 let _ = app.run("view.quick_measure", json!({"on":quick}));
             }
             let drawn = labels.hovered_axis;
-            measure_rows(app, host, result.as_ref(), show, dual_units, (spacing, enclosed), &mut labels.hovered_axis);
+            measure_rows(app, host, result.as_ref(), show, (dual_units, part_axes), (spacing, enclosed), &mut labels.hovered_axis);
             // The view was painted before these rows: paint it again for the new hover.
             if labels.hovered_axis != drawn {
                 host.request_repaint();
@@ -3109,12 +3243,18 @@ fn measure_rows(
     host: &mut impl ToolBody,
     r: Option<&Value>,
     show: &mut Option<Shown>,
-    dual: &mut bool,
+    (dual, part_axes): (&mut bool, &mut bool),
     (spacing, enclosed): (&mut bool, &mut bool),
     hovered_axis: &mut Option<usize>,
 ) {
     *hovered_axis = None;
     let before = (*spacing, *enclosed);
+    let distance = r.and_then(|result| shown_distance(result, *show));
+    let part = r.zip(distance).and_then(|(result, (which, ..))| shown_part_offsets(result, which));
+    if part.is_some() {
+        render(host, [Field::toggle("part_axes", tr!("measure.part_axes"), part_axes).target("measure:part_axes")]);
+    }
+    let shown_part = part.filter(|_| *part_axes);
     render(
         host,
         [
@@ -3176,7 +3316,6 @@ fn measure_rows(
         render(host, [Field::content("measured_items", crate::tool_form::Content::Report(&measurements))]);
     }
     area_moment_rows(app, host, &r["area_moments"], *dual);
-    let distance = shown_distance(r, *show);
     let current = distance.as_ref().map(|(now, ..)| *now);
     if let Some((_, distance, a, b)) = distance {
         if r.get("center_distance").is_some() {
@@ -3200,16 +3339,27 @@ fn measure_rows(
                 true,
             ));
         }
-        for (label, value) in AXIS_OFFSETS.into_iter().zip(axis_offsets(a, b)) {
+        for (axis, value) in AXIS_OFFSETS.into_iter().zip(axis_offsets(a, b)) {
+            let label = if shown_part.is_some() { tr!("measure.world_offset", axis = axis) } else { axis.to_owned() };
             rows.push((
-                label.to_owned(),
-                label.to_owned(),
+                axis.to_owned(),
+                label,
                 crate::prefs::show_mm(app, value, 1),
                 (*dual).then(|| crate::prefs::show_measure_secondary(app, value, 1)),
                 crate::prefs::show_measure(app, value, 1, *dual),
                 None,
                 true,
             ));
+        }
+        if let Some((name, offsets)) = shown_part {
+            rows.push(("part_frame".to_owned(), tr!("measure.part_frame", name = name), String::new(), None, String::new(), None, false));
+            for ((key, axis), value) in ["part_x", "part_y", "part_z"].into_iter().zip(AXIS_OFFSETS).zip(offsets) {
+                let name = tr!("measure.part_offset", axis = axis);
+                let primary = trim_negative_zero(crate::prefs::show_mm(app, value, 1));
+                let secondary = (*dual).then(|| trim_negative_zero(crate::prefs::show_measure_secondary(app, value, 1)));
+                let copy = secondary.as_ref().map_or_else(|| primary.clone(), |other| format!("{primary} [{other}]"));
+                rows.push((key.to_owned(), name, primary, secondary, copy, None, true));
+            }
         }
     }
     if let Some(angle) = r["angle_deg"].as_f64().filter(|_| r["items"].as_array().is_some_and(|items| items.len() == 2)) {
@@ -3257,7 +3407,9 @@ fn measure_rows(
             crate::tool_form::Accessory::Readouts {
                 namespace: "measure",
                 secondary_label,
-                wrapped: false,
+                // Keep both sets of offsets in the panel's own scroll area. A nested
+                // table below two face reports can shrink to just its column headings.
+                wrapped: shown_part.is_some(),
                 rows: readouts,
                 chosen: &mut chosen,
                 hovered: &mut hovered,
@@ -3276,6 +3428,28 @@ fn measure_rows(
         render(host, [Field::content("measured_items", crate::tool_form::Content::Report(&measurements))]);
     }
     *hovered_axis = hovered.and_then(|i| rows.get(i)).and_then(|row| offset_axis(&row.0));
+}
+
+/// Follow the distance actually shown, even when the previous choice is unavailable.
+fn shown_part_offsets(r: &Value, which: Shown) -> Option<(&str, [f64; 3])> {
+    let part = r.get("part_offsets")?;
+    let key = match which {
+        Shown::Min => "delta",
+        Shown::Max => "max_delta",
+        Shown::Centre => "center_delta",
+    };
+    Some((part.get("name")?.as_str()?, vec3_of(part.get(key)?)?.into()))
+}
+
+/// A rotation can leave a tiny negative residue. Suppress its sign only when
+/// this unit's formatted value has already rounded to zero.
+fn trim_negative_zero(mut text: String) -> String {
+    if let Some((number, _)) = text.strip_prefix('-').and_then(|s| s.split_once(' '))
+        && number.bytes().all(|c| matches!(c, b'0' | b'.'))
+    {
+        text.remove(0);
+    }
+    text
 }
 
 /// The rows of a pair's X, Y and Z offsets, in the Measure tool and in quick measurement.
@@ -3362,7 +3536,7 @@ mod tests {
                         },
                         |ui| {
                             crate::ui_kit::scope(ui, |ui| {
-                                measure_rows(&h.app, ui, Some(&r), &mut None, &mut true, (&mut false, &mut false), &mut None)
+                                measure_rows(&h.app, ui, Some(&r), &mut None, (&mut true, &mut false), (&mut false, &mut false), &mut None)
                             })
                         },
                     );
@@ -3430,7 +3604,9 @@ mod tests {
                     },
                     |ui| {
                         ui.set_width(520.0);
-                        crate::ui_kit::scope(ui, |ui| measure_rows(app, ui, Some(result), shown, &mut dual, (&mut false, &mut false), &mut None));
+                        crate::ui_kit::scope(ui, |ui| {
+                            measure_rows(app, ui, Some(result), shown, (&mut dual, &mut false), (&mut false, &mut false), &mut None)
+                        });
                     },
                 )
             };
@@ -3699,6 +3875,35 @@ mod tests {
         cancel(&mut h.app);
         assert_eq!(serde_json::to_value(h.app.session.doc.feature(id).unwrap()).unwrap(), before);
         assert_eq!(h.app.session.doc.marker, None);
+    }
+
+    #[test]
+    fn feature_body_selection_sketch_project_intersect_dialog() {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"A","operation":"new"})).unwrap();
+        let pat = h.app.run("solid.pattern.rectangular", json!({"bodies":["A"],"dir1":[1,0,0],"count1":2,"spacing1":20})).unwrap()["feature"]
+            .as_u64()
+            .unwrap();
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+
+        for cmd_id in ["sketch.project", "sketch.intersect"] {
+            h.app.session.selection = vec![Sel::Feature { id: pat }];
+            h.app.start(cmd_id);
+            let dialog = h.app.dialog.take().unwrap();
+            assert_eq!(dialog.inputs[0].accept, crate::selection::BODY_OR_FEATURE, "{cmd_id}");
+            assert_eq!(dialog.inputs[0].items, vec![Sel::Feature { id: pat }], "{cmd_id}");
+            let cmds = apply_commands(&h.app, &dialog).unwrap();
+            assert_eq!(cmds[0].0, cmd_id);
+            assert_eq!(cmds[0].1["refs"], json!([{"feature": pat}]));
+        }
+
+        // A non-body feature (sketch) selected in the timeline opens Project in normal Geometry mode.
+        let sk_id = h.app.session.active_sketch.unwrap();
+        h.app.session.selection = vec![Sel::Feature { id: sk_id }];
+        h.app.start("sketch.project");
+        let dialog = h.app.dialog.take().unwrap();
+        assert!(matches!(dialog.kind, Kind::SketchProject { bodies: false, .. }));
+        assert!(crate::tools::projection_preselection(&h.app.session.doc, &[Sel::Feature { id: sk_id }]).is_none());
     }
 
     #[test]
@@ -4582,6 +4787,24 @@ mod tests {
         for fit in ["reduce", "taper"] {
             assert!(!with(&[("fit", fit)]), "{fit}");
         }
+    }
+
+    #[test]
+    fn keep_edges_toggle_uses_the_keep_edges_catalog_label() {
+        crate::i18n::install();
+        let mut h = fillet_harness();
+        {
+            let _german = solidcraft_ui_text::scope("de");
+            h.app.preferences.language = "de".into();
+            scenario::clear_handles();
+            h.frames(3);
+            assert!(scenario::handle_at("dialog:checkbox:Kanten beibehalten").is_some());
+            assert!(scenario::handle_at("dialog:checkbox:Keep Edges").is_none());
+        }
+        h.app.preferences.language = "en".into();
+        scenario::clear_handles();
+        h.frames(3);
+        assert!(scenario::handle_at("dialog:checkbox:Keep edges").is_some());
     }
 
     /// Owner, 2026-12-17: "when you do something then change the mode, it resets the value and

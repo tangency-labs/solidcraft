@@ -139,6 +139,15 @@ and a feature you edit keeps its own. Pipe, Thicken and Boundary Fill start as a
 **Choose the operation automatically** (Preferences › Design, on by default) turns this choice
 off: each window then keeps the operation it opens with, Extrude its own Join or Cut, as before.
 
+A Cut that stays inside a body leaves a closed cavity, which opens on no face. The window says so
+while you make or edit the cut, and names the bodies. That is right for something sealed in, such as
+a magnet; otherwise extend the cut until it goes through a face. A Combine that cuts, and a Pattern
+or Mirror of cuts, say it too. The feature keeps a warning in the timeline. The window finds it out
+from its preview and in the background, and OK does not wait for it: with the preview off, or right
+after a value changed, no note does not mean that the cut is open. SolidCraft in a web
+browser checks no Extrude, Revolve or other cut with a tool of its own before OK, so there only the
+warning in the timeline says it.
+
 Extrude, Revolve, Sweep, Loft, Pipe, Thicken, Boundary Fill, Coil and the solid primitives (Box, Cylinder, Sphere, Torus and Cone) also offer **New Component**, which they never choose by themselves. It makes a New Body in a
 new component under the active one, and the active component stays as it was. Every body the
 feature makes goes into that one component. The **Component** box under Operation names it; left empty, it gets the
@@ -243,8 +252,10 @@ floor or several faces at different heights, and follows them when they move. A 
 starts inside a body runs on until it leaves it instead, which is how a Cut To Next is made. It
 is refused, with the reason, where part of the profile meets no body, where part runs on past
 the side of a body that covers only part of it (split the profile, or use To Object), where the
-profile starts partly inside a body and partly outside, and for a Cut that starts outside every
-body. To Next doesn't yet go with Two Sides, Symmetric, a taper or a thin wall.
+profile of anything but a Cut starts partly inside a body and partly outside, and for a Cut that
+starts wholly outside every body. A Cut whose profile runs past the edge of a body is not refused:
+it cuts from the part of the profile that starts inside, and nothing from the rest. To Next
+doesn't yet go with Two Sides, Symmetric, a taper or a thin wall.
 
 Dragging Extrude's distance arrow stops at flat faces parallel to the profile that lie over it,
 such as the far side of the block a cut goes into: once the arrow's tip comes within a few
@@ -270,7 +281,8 @@ narrower than it) is refused. The refusal says as much as is known of how wide t
 far from the start it closes, a distance that builds and a taper that builds; with two sides,
 several profiles or a profile with holes it also says which part those are for. When an inward
 taper closes the whole profile before the far end, the body ends there and the feature's warning
-says how far it reached. A taper
+says how far it reached. It says the same of a hole that an outward taper closes part way, and
+of a body or a hole that closes before it reaches a slanted or curved To face. A taper
 composes with a start offset (a drafted pocket that starts part way up a part): the offset moves
 the profile along the normal and the sides are drafted from there, so the profile is the section
 at the start whatever the offset. On a symmetric extrude the taper drafts both halves from the
@@ -298,7 +310,12 @@ square to the path. Beside a curve they are still cut on the plane that halves t
 a message, in these cases: an ellipse or a spline, a side whose lines and arcs join slightly out of
 tangent within the profile's reach of the corner, a twisted or scaled sweep, a sweep with guide
 rails, a surface sweep and a profile that reaches the centre of an arc. On the inside of the corner
-such a sweep can lose a little volume.
+such a sweep can lose a little volume. A surface sweep cuts only the walls beside the corner, and
+keeps those further on where the path curves back across that plane. For a profile drawn square
+to the path, along lines and arcs in the corner's plane: where an arc just past the corner bends
+back toward that plane before the whole profile is past it, the walls beside the corner and those
+further on can't be told apart on that plane, so the surface sweep is refused and says where. A
+wider arc there, or Sweep, makes it.
 
 Editing an extrusion retains its signed distances, From/To Object inputs, taper expressions
 and explicit body targets. Revolve edits retain world, sketch, explicit-line and model-edge or face axes, both
@@ -810,7 +827,7 @@ turned a quarter round where needed, so bodies whose cuts touch never look alike
   Preferences › Interface › **Show viewport section status** is off).
 - While a plane is on show, the view's status shows the section: the first plane on show and
   whether it is hatched. Click it to edit that plane; its × removes every plane.
-- Right-click a planar face and choose **Section View**: the dialog starts on the face's plane,
+- Right-click a planar face and choose **Inspect › Section View**: the dialog starts on the face's plane,
   so dragging the arrow inward cuts into the part. With a section on, the face's plane joins it
   as another plane, cutting the same way: at distance 0 it hides nothing more, so the cut on show
   stays as it is, and dragged in it cuts its own side away as well.
@@ -819,9 +836,11 @@ turned a quarter round where needed, so bodies whose cuts touch never look alike
   section off.
 - Click a cut face to select it, together with other faces if you like: the view's corner shows
   its area and perimeter when it shows measurements, **Measure** takes it, and **Look At** faces
-  it. Each separate piece of the cut is a cut face of its own. It is not a face of the body, so
-  tools that change faces don't take it, and it is let go when its plane moves or is hidden. Cut
-  faces of mesh bodies can't be selected.
+  it. Each separate piece of the cut is a cut face of its own. Once the pointer was on a cut face,
+  its edges and corners can be clicked too, so **Measure** gives the distance between two points
+  or edges of the cut. None of these belong to the body, so tools that change faces or edges don't
+  take them, and they are let go when their plane moves or is hidden. Cut faces of mesh bodies
+  can't be selected.
 - **Look At** faces a cut squarely from its open side, centred on what the plane cuts, and from
   the other side when asked again. Click the section's row in the browser and press Ctrl+8 or the
   button, or choose it in the row's menu; in the cut face's menu it is **Look At Section**. A
@@ -843,14 +862,24 @@ so a positive offset cuts more away; `at` is a world coordinate on a named plane
 `inspect.section.measure` takes a `plane` (with `offset` or `at`) and gives the area of the cut
 from the exact faces, without showing a section or changing the one on show. For each body it
 lists the area, the perimeter and the number of separate regions, and each region's area,
-perimeter, centroid and holes. `bodies` names the bodies to measure; without it, every visible
+perimeter, centroid and holes. Each region and each body's whole cut also give their second
+moments of area, for bending: `ixx_mm4`, `iyy_mm4` and `ixy_mm4`, about axes through the centroid
+along `x_axis` and `y_axis`. `x_axis` is the world's X as seen on the plane (its Y on a plane square
+to X). `bodies` names the bodies to measure; without it, every visible
 body the plane cuts is measured. Mesh bodies, open bodies and sections that can't be read exactly
 are listed in `unmeasured` with the reason, and are not part of the total.
 
-A design can keep several named sections and switch between them. In the Section Analysis
-dialog, **Saved sections** lists them: click one to show it in place of the section on show,
-type a name and press **Save as…** to keep the section on show, **Rename** or **×** to rename or
-delete one. They are saved with the design. Scripts use `inspect.section.save` (`name`),
+To keep two cuts together, pick the first plane in **Section Analysis** and press **Apply**.
+Pick the second plane and press **Apply** again. Under **Saved sections**, enter a name and
+press **Save as…**. Save the design to keep the named section for the next time you open it.
+
+In the browser's **Analysis** folder, click the eye beside the name to restore the cuts that
+were visible when you saved the section. If only some are visible, the eye brings back the
+missing cuts alongside the others. Click again to hide the group. To replace the current cuts
+instead, click the name under **Saved sections** in the dialog. Use **Rename** or **×** there
+to rename or delete a section.
+
+Scripts use `inspect.section.save` (`name`),
 `inspect.section.show` and `inspect.section.delete` (each by `section`),
 `inspect.section.rename` (`section` and the new `name`) and `inspect.section.list`.
 
@@ -894,31 +923,40 @@ worst.
 
 Without `a` and `b` it compares the two selected bodies, or the design's only two. Both bodies
 are measured (volume, area, centre of mass and box, and `difference`: b − a of each). Each
-surface is sampled at the corners of its triangles and at points at most `spacing` (0.5 mm)
-apart on larger faces, and every sample measures its distance to the other surface: `deviation`
-gives the largest and the mean distance each way. Samples further than `tolerance` (0.01 mm) form
+surface is sampled at points of its exact faces about `spacing` (0.5 mm) apart, each standing
+for the area around it, and every sample measures its exact distance to the other body's faces:
+`deviation` gives the largest and the mean distance each way. (A mesh body's own triangles are its
+surface: they are sampled at their corners and at points at most `spacing` apart.) Samples further than `tolerance` (0.01 mm) form
 the **regions**: `only_in_a` where `a` has material and `b` has none, `only_in_b` the other way
-round. Each region gives its volume, the deviating surface area, the largest deviation and where
+round. (An open surface body encloses nothing, so what deviates from it is material only the other
+body has.) Each region gives its volume, the deviating surface area (estimated from its samples, so
+less certain on a narrow face), the largest deviation and where
 it is, its centre and box, and the faces of each body it lies on (`faces_a`, `faces_b`, numbered
 as `model.faces` lists them), largest volume first. The volume, centre and box are exact
 (`measured_by: "boolean"`): the pieces of the cut a − b (or b − a) that lie in the region,
-measured as `inspect.measure` measures a body. When the cut cannot be made, the region's volume
-and centre are not measured (`measured_by: "not measured"`, null values, `not_measured` gives the
-cut's error), and never estimated; its deviation, area, faces and box are still given, and the
-side's total is null. `identical` is true when no region is found, and `verdict` says it in one
-line. `warnings` lists what makes the result less certain: a body with faces that do not mesh
-(the comparison reads its surface without them), and a cut that could not be made. With
+measured as `inspect.measure` measures a body. When the cut cannot be made, runs out of time or
+of its work budget, the region's volume and centre are estimated along lines through it, from
+where they cross the two bodies' faces (`measured_by: "sampled"`, with `resolution` naming the
+lines), for at most 30 s for each of `only_in_a` and `only_in_b`. A mesh body cannot be cut, so
+volumes against one are always estimated. Where no estimate can be made either (a cancelled cut, a
+body that encloses no volume), they are not measured (`measured_by: "not measured"`, null values,
+`not_measured` says why), and the side's total is null. `identical` is true when nothing further
+apart than the tolerance is found, every face could be read and every point measured, and
+`verdict` says it in one line. `warnings` lists what makes
+the result less certain: a body with faces that could not be read (the comparison reads its surface
+without them), points that could not be measured or whose side the kernel could not tell, and a cut
+that could not be made. With
 `color`, the faces that hold a region turn
 red where only `a` has material and green where only `b` has, on both bodies: the faces mostly
 beyond the tolerance (a small change on a large face leaves the face alone), or, for a region
 with none, the face with the largest share.
 That is one undo step; without `color` the command changes nothing.
 
-The bodies are meshed within a quarter of the tolerance. The kernel meshes no finer than a
-millionth of a body's size, so keep the tolerance at least twice that (0.02 mm for a part 10 m
-across). Large bodies are sampled more coarsely, at about `max_points` (eight million) points
-each; `sampling.spacing_mm` says what was used, and a larger `max_points` (up to 50 million)
-samples them finer, at the cost of time.
+Large bodies are sampled more coarsely, at about `max_points` (two million, or eight million for a
+mesh body) points each, not counting the points on the edges of the faces, which come on top;
+`sampling.spacing_mm` says what was used and `sampling.points_a` and `points_b` how many points
+each surface was read at, and a larger `max_points` (up to 50 million) samples them finer, at the
+cost of time.
 
 When editing an Extrude in the UI, the Browser's bodies, sketches, construction objects and
 feature rows follow the history marker before that feature. Later objects return when editing
@@ -973,12 +1011,16 @@ edited with the sketch commands. Expressions are text (`"30"`, `"30 mm"`, `"widt
 
 ```json
 {"command": "timeline.inspect", "params": {"feature": "Slab"}}
-→ {"type": "extrude", "type_name": "ExtrudeFeature",
+→ {"type": "extrude", "type_name": "ExtrudeFeature", "design_units": "mm",
    "definition": {"sketch": 1, "profiles": {"type": "all"}, "operation": "new_body",
                   "extent": {"distance": "10", "direction": "positive"}},
    "inputs": [{"label": "Distance", "param": "d1", "expression": "10", "unit": "mm"}], …}
 {"command": "timeline.edit", "params": {"feature": "Slab", "set": {"extent": {"distance": "12"}}}}
 ```
+
+`design_units` is the unit of the design. A length typed as arithmetic without a unit, such as
+`1/4`, is read in it. `timeline.add` reads `design_units` too, so a feature copied into a design
+with other units keeps its size.
 
 `inputs` lists the feature's named inputs. `parameters.change {name: "d1", expression}` sets one
 of those directly. Optional fields that are not set do not appear in the definition; they can
