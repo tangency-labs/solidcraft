@@ -43,7 +43,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<SheetsResult>)
         .params(
             "after?: a sheet (id or name; default the last); name?; size?: {standard: a3} or {custom: {sides_mm: [w, h]}}; \
-             orientation?: landscape|portrait; border?: \"iso\" for the ISO 5457 border or \"gost\" for GOST 2.104's; title_block?: a definition, \"built-in\", \"iso-7200\", \"compact\", \"gost-form-1\", \"gost-form-1-assembly\" or \"gost-form-2a\" (as drawing.sheet.set) or null; a later sheet of a GOST drawing with Form 1 on the GOST frame takes \"gost-form-2a\" unless told otherwise, and copies the typed entries both forms share, apart from the sheet's own number; dpi?: 25..2400; scale?: \"paper:model\" its views follow, or null for none; line_group?: 0.25, 0.35, 0.5, 0.7, 1, 1.4 or 2, or null for the drawing's; terminator?: how its dimension lines and leaders end, filled_arrow, closed_arrow, open_arrow, oblique, dot, open_circle or none, or null for filled_arrow (each defaulting to the sheet it follows); documents?: {source: id, \
+             orientation?: landscape|portrait; border?: \"iso\" for the ISO 5457 border or \"gost\" for GOST 2.104's; title_block?: a definition, \"built-in\", \"iso-7200\", \"compact\", \"gost-form-1\", \"gost-form-1-assembly\" or \"gost-form-2a\" (as drawing.sheet.set) or null; a later sheet of a GOST drawing with Form 1 on the GOST frame takes \"gost-form-2a\" unless told otherwise, and copies the typed entries both forms share, apart from the sheet's own number; dpi?: 25..2400; scale?: \"paper:model\" its views follow, or null for none; line_group?: 0.25, 0.35, 0.5, 0.7, 1, 1.4 or 2, or null for the drawing's; line_weights?: {layer: width or null}, its own over the drawing's; terminator?: how its dimension lines and leaders end, filled_arrow, closed_arrow, open_arrow, oblique, dot, open_circle or none, or null for filled_arrow (each defaulting to the sheet it follows); documents?: {source: id, \
              component: id (0 the design)}; excluded?: {count?, print?}; title_block_overrides?: {cell: text} (none of these unless given) → sheet: the new sheet's id, sheets. \
              One undo step.",
         ),
@@ -57,7 +57,8 @@ pub static COMMANDS: &[CommandSpec] = &[
             "sheet: id or name; name?, size?, orientation?, border?: \"iso\" for the ISO 5457 border or \"gost\" for GOST 2.104's; margins?: {left_mm?, right_mm?, top_mm?, bottom_mm?} on an existing border; filing_margin?: true for a 20 mm left margin or false to use the saved left margin; title_block?: a definition, \"built-in\", \"iso-7200\" (every ISO 7200 cell), \"compact\" (the built-in block's older 49 mm form, without scale, type, status, language, revision, units and department; its general tolerances empty), \"gost-form-1\" (GOST 2.104's Form 1, a part's, for a first sheet), \"gost-form-1-assembly\" (an assembly's Form 1, without the material) or \"gost-form-2a\" (its Form 2a, for a later sheet), or null \
              (a new block keeps the overrides of the text cells it still has), dpi?, scale?: \"paper:model\" such as \"1:2\", which its views with no scale of their own draw at, or null for none \
              (each view then keeps the scale it had as its own), line_group?: the ISO 128 line group its views are drawn in \
-             (0.25, 0.35, 0.5, 0.7, 1, 1.4 or 2), or null for the drawing's; terminator?: how its dimension lines, leaders and \
+             (0.25, 0.35, 0.5, 0.7, 1, 1.4 or 2), or null for the drawing's; line_weights?: {layer: width in mm, text such as \"0.014 in\", or null}, \
+             merged into its own (a layer it doesn't set follows the drawing's), or null to drop them all; terminator?: how its dimension lines, leaders and \
              balloons' leaders end, filled_arrow, closed_arrow, open_arrow, oblique, dot, open_circle or none, or null for filled_arrow, what every drawing had before; \
              documents?: {source: id, component: id (0 the design)} or null; excluded?: {count?, print?}; title_block_overrides?: {cell: text, shown in place of \
              its value, or null to drop it} or null to drop them all; a shared entry also reaches the other GOST sheets whose title block has that cell, except the per-sheet \"sheet\" cell → the drawing's sheets, and after a change of paper, border margins, title block or scale `outside`: the sheet's views, and those the scale redraws on other sheets, whose \
@@ -211,6 +212,9 @@ fn apply(cmd: &str, sheet: &mut Sheet, p: &Value) -> Result<Vec<String>> {
         None => {}
         Some(Value::Null) => sheet.terminator = None,
         Some(style) => sheet.terminator = Some(super::drawing::end_style(cmd, style)?),
+    }
+    if let Some(given) = p.get("line_weights") {
+        super::drawing::line_weights(cmd, &mut sheet.line_weights, given)?;
     }
     if let Some(documents) = documents(cmd, p)? {
         sheet.documents = documents;

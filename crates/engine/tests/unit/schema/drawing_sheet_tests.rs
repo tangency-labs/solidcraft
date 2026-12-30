@@ -13,6 +13,7 @@ fn schemas_and_the_key_check_agree() {
         "dpi",
         "excluded",
         "line_group",
+        "line_weights",
         "name",
         "orientation",
         "scale",
