@@ -448,6 +448,8 @@ pub fn find_surface_extension_dist_at_corner(
 /// law continued past its curve to an unusable radius (the corner may have narrowed the
 /// law to its setback, so the edge's end can be past the law's curve).
 ///
+/// Not upstream: of a chamfer whose two offsets each follow their own law, the larger one there.
+///
 /// [`FilletLaw::fillet_radius`]: crate::blend::fillet_executive::p1::FilletLaw::fillet_radius
 pub fn variable_radius_at_vertex(
     target: &Brep,
@@ -472,9 +474,15 @@ pub fn variable_radius_at_vertex(
     };
     // a copy: the evaluation may build the law's extension (`m_pExtendedLaw`), the solver's
     // own law keeps building it when it evaluates
-    vr.law
+    let radius = vr
+        .law
         .clone()
-        .fillet_radius(parameter, &vr.law_interval, vr.law_orientation)
+        .fillet_radius(parameter, &vr.law_interval, vr.law_orientation)?;
+    if vr.ratio.is_none() {
+        return Ok(radius);
+    }
+    let ([w0, w1], _) = vr.clone().offset_weights(parameter)?;
+    Ok(radius * w0.abs().max(w1.abs()))
 }
 
 /// Not upstream (solidcore-native, [`crate::blend::fillet_tangent_rollover`]): where a rail

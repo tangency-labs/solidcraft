@@ -75,7 +75,10 @@ use solidcore::geom::attribute::{ids, Attribute, AttributeHandle, AttributeHandl
 use solidcore::topology::{edge, EdgeId, VertexId};
 use solidcore::{EntityRef, Vec3};
 
-use super::{blend_expect, blend_impl_in, done, edge_point, Blend, BlendOptions, Corners, InTurn};
+use super::{
+    blend_expect, blend_impl_in, done, edge_point, left_sharp_before, Blend, BlendOptions, Corners,
+    InTurn,
+};
 use crate::body::Expect;
 use crate::session::{read_body, with_body};
 use crate::sweep::Curve;
@@ -95,10 +98,12 @@ pub(super) enum IntoWalls {
     /// the step's blends is refused as too large (the kernel's reason, where it gives one),
     /// the walls carried on take back all that one of the blends on the part without them
     /// made, so none of it is left ([`RoomReason::RunsIntoMaterial`]), or a step of the
-    /// construction gives nothing (no reason). No size is named: none was built.
+    /// construction gives nothing (no reason). Whatever the feet, not built either where the
+    /// walls given back leave a picked edge sharp ([`RoomReason::RunsIntoMaterial`]): there a
+    /// smaller size need not be the answer. No size is named: none was built.
     TooLarge {
-        /// The middle of a picked edge of the blend refused or taken back; of the first
-        /// blend's first edge where a step gives nothing.
+        /// The middle of a picked edge of the blend refused or taken back, or of the edge left
+        /// sharp; of the first blend's first edge where a step gives nothing.
         at: [f64; 3],
         /// Why there is no room.
         why: Option<RoomReason>,
@@ -479,7 +484,8 @@ fn blend_edges(on: &Body, at: &[usize], blend: usize, steps: Steps<'_>) -> Resul
 /// `order`), refused as running into a wall standing on a face beside it, built as the module
 /// says. `body` takes the result ([`IntoWalls::Made`]). [`IntoWalls::TooLarge`], `body`
 /// untouched, where a wall's foot is left open on its cylinder and the step is not built at
-/// this size; [`IntoWalls::Failed`], `body` untouched, where a step of it failed with an error
+/// this size, or the walls given back leave a picked edge sharp; [`IntoWalls::Failed`], `body`
+/// untouched, where a step of it failed with an error
 /// of its own. `None`, `body` untouched, where the kernel plans no wall, or, no foot left open
 /// on a cylinder, a sweep or a boolean gives nothing or fails, the edges are not found again
 /// without the walls, or the blend there is refused.
@@ -948,9 +954,10 @@ enum Built {
     /// (tangency-labs/solidcraft#18424) Not built, a wall's foot left open on its cylinder:
     /// one of the blends is refused as too large (the kernel's reason, where it gives one),
     /// or the walls carried on take back all that one of the blends on the part without them
-    /// made ([`RoomReason::RunsIntoMaterial`]).
+    /// made ([`RoomReason::RunsIntoMaterial`]). Whatever the feet, not built either where the
+    /// walls given back leave a picked edge sharp ([`left_sharp_before`], the same reason).
     TooLarge {
-        /// The middle of a picked edge of that blend.
+        /// The middle of a picked edge of that blend, or of the edge left sharp.
         at: [f64; 3],
         /// Why there is no room.
         why: Option<RoomReason>,
@@ -1021,6 +1028,10 @@ fn carried_into_ball(snapshot: &Body, wall: &SphereWall) -> Result<Option<(Body,
 /// sphere is not carried on, the edges are not found again, a blend is refused, or an edge of
 /// a first blend runs on past [`Steps::ends`], the picked edges' end points
 /// ([`run_no_further`]; not asked where `None`), or where [`Steps::square_only`] says.
+/// [`Built::TooLarge`] where an edge of `first` is left sharp ([`left_sharp_before`]) short of
+/// the walls it runs into ([`WallColumn::ends_before`]): a column holds
+/// whatever the part has within it, a picked edge within the column too, and the material
+/// given back there undoes that edge's blend.
 ///
 /// # Errors
 /// Those of the sweeps, the booleans and the blends, and the check of the body built
@@ -1285,6 +1296,31 @@ fn build(
             }
             Through::Refused => return Ok(None),
         }
+    }
+    // the walls given back have taken back a first blend along a picked edge within their
+    // column: too large there, as where a foot is left open
+    let (places, picked) = with_body("blend_into_walls", snapshot, |_, b| {
+        let native = b.edge_list();
+        let picked = first
+            .iter()
+            .flat_map(|set| set.picked.iter().zip(&set.mids));
+        Ok(Ok::<(Vec<usize>, Vec<(EdgeId, [f64; 3])>), Error>(
+            picked
+                .filter_map(|(&e, &mid)| Some((native.iter().position(|&n| n == e)?, (e, mid))))
+                .unzip(),
+        ))
+    })??;
+    let ends_before = |i: usize, p| {
+        picked
+            .get(i)
+            .is_some_and(|&(e, _)| columns.iter().any(|c| c.ends_before(e, p)))
+    };
+    let sharp = left_sharp_before(snapshot, &places, &out, ends_before)?;
+    if let Some(&(_, at)) = sharp.and_then(|i| picked.get(i)) {
+        return Ok(Some(Built::TooLarge {
+            at,
+            why: Some(RoomReason::RunsIntoMaterial),
+        }));
     }
     let made = with_body("blend_into_walls", &out, |k, b| {
         #[cfg(test)]

@@ -2096,6 +2096,7 @@ impl VariableRadiusFs {
                 law,
                 law_orientation,
                 law_interval,
+                ratio: None,
             };
             // (SE: a failed law evaluation leaves the radius undefined; only Unported
             // propagates)
@@ -2126,6 +2127,7 @@ impl VariableRadiusFs {
             law,
             law_orientation,
             law_interval,
+            ratio: None,
         };
 
         vr.curve_based.solver.orientations = [1.0, 1.0];
@@ -2256,6 +2258,7 @@ impl VariableRadiusFs {
             law,
             law_orientation,
             law_interval,
+            ratio: None,
         })
     }
 
@@ -2567,16 +2570,24 @@ impl VariableRadiusFs {
         }
 
         let [o0, o1] = self.curve_based.solver.orientations;
+        // each rail's offset and its slope along the edge: the law's, but for the rail of a
+        // chamfer whose offset follows its own (`ratio`)
+        let ([w0, w1], [dw0, dw1]) = self.offset_weights(t)?;
+        let (r0, r1) = (offset_distance * w0, offset_distance * w1);
+        let (lp0, lp1) = (
+            lp * w0 + offset_distance * dw0,
+            lp * w1 + offset_distance * dw1,
+        );
         let uv = Point2::new(at(x, surf1_off, OP)?, at(x, plus(surf1_off, 1, OP)?, OP)?);
         let s0 = self.surface_mut(0)?;
-        s0.set_offset_distance(offset_distance * o0);
+        s0.set_offset_distance(r0 * o0);
         let (sf, sduf, sdvf) = offset_evaluate_1st(k, s0, uv)?;
         let mut sn = sduf.cross(sdvf).unitize()?;
         sn *= o0;
 
         let uv2 = Point2::new(at(x, surf2_off, OP)?, at(x, plus(surf2_off, 1, OP)?, OP)?);
         let s1 = self.surface_mut(1)?;
-        s1.set_offset_distance(offset_distance * o1);
+        s1.set_offset_distance(r1 * o1);
         let (sg, sdug, sdvg) = offset_evaluate_1st(k, s1, uv2)?;
         let mut sn2 = sdug.cross(sdvg).unitize()?;
         sn2 *= o1;
@@ -2613,7 +2624,7 @@ impl VariableRadiusFs {
                 put_j(j, i, s1c, b, OP)?;
                 put_j(j, i, surf2_off, -c, OP)?;
                 put_j(j, i, s2c, -d, OP)?;
-                put_j(j, i, last_column, lp * (n - n2), OP)?;
+                put_j(j, i, last_column, lp0 * n - lp1 * n2, OP)?;
                 i = plus(i, 1, OP)?; // Move to next equation
             }
             put_j(j, i, surf1_off, -pv1.dot(sduf), OP)?;
@@ -2624,7 +2635,7 @@ impl VariableRadiusFs {
                 j,
                 i,
                 last_column,
-                pv2.dot(pv0) + pv1.dot(pv1) - pv2.dot(sf) - pv1.dot(sn) * lp,
+                pv2.dot(pv0) + pv1.dot(pv1) - pv2.dot(sf) - pv1.dot(sn) * lp0,
                 OP,
             )?;
         }
@@ -3161,11 +3172,12 @@ impl FilletSolverOps for VariableRadiusFs {
         let Some(&t) = x.get(column) else {
             return Ok(None);
         };
-        let [_, slope, _] = self
+        let [radius, slope, _] = self
             .law
             .evaluate(t, &self.law_interval, self.law_orientation)?;
+        let ([w0, _], [dw0, _]) = self.offset_weights(t)?;
         let [o0, _] = self.curve_based.solver.orientations;
-        Ok(Some((column, slope * o0)))
+        Ok(Some((column, (slope * w0 + radius * dw0) * o0)))
     }
 
     /// `SmVariableRadiusFS::LoadInitialValues` ([`VariableRadiusFs::load_initial_values`]).
@@ -6076,6 +6088,7 @@ mod tests {
             law,
             law_orientation: false,
             law_interval: Extent1d::from_min_max(0.0, 1.0),
+            ratio: None,
         };
         assert!(vr.is_kind_of(VARIABLE_RADIUS_FS_TYPE) && vr.is_kind_of(CURVE_BASED_FS_TYPE));
         assert!(!vr.is_kind_of(CONSTANT_RADIUS_FS_TYPE));
