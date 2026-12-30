@@ -1169,13 +1169,13 @@ fn unsewn_part(ex: &Exchange, solid: (u64, Units, &[u64]), pieces: &[(u64, Body)
 }
 
 /// A piece of a solid's faces in one surface body.
-struct Joined {
-    body: Body,
+pub(super) struct Joined {
+    pub body: Body,
     /// What the read of a piece joined by the file's edges said of it.
-    said: Vec<String>,
+    pub said: Vec<String>,
     /// Why such a piece needs repair: SMLib's check fails it. The sewing gives none the check fails.
-    fails: Option<String>,
-    split_edges: usize,
+    pub fails: Option<String>,
+    pub split_edges: usize,
 }
 
 impl Joined {
@@ -1186,7 +1186,7 @@ impl Joined {
 
 /// The notes on the `pieces` joined by the file's edges, those that need repair first: what is said
 /// of several alike but for its figures is said of the first, with how many more there are.
-fn notes_of_pieces(pieces: &[(Vec<u64>, Joined)]) -> Vec<Note> {
+pub(super) fn notes_of_pieces(pieces: &[(Vec<u64>, Joined)]) -> Vec<Note> {
     let mut found: Vec<(String, String, bool, usize)> = Vec::new();
     let mut say = |text: String, repair: bool| {
         let kind = text.replace(|c: char| c.is_ascii_digit(), "");
@@ -1243,8 +1243,8 @@ fn joined_by_edges(ex: &Exchange, (item, units, all): (u64, Units, &[u64]), piec
 /// one: each piece that hangs together by its edges for itself, one that cannot be sewn as `read`
 /// gives it, and one that cannot be read either once more without the faces on the shell's crowded
 /// edges. So a spot with too many faces on an edge leaves only those round it loose. That is done
-/// too for a piece as read that is not `sound`, where most of its faces come in sound so; else it is
-/// kept as it is. A piece that can be had in no way stays loose as a whole, and faces on edges of
+/// too for a piece as read that is not `sound`, where most of its faces come in sound so and the
+/// faces that leaves loose do not make too many sheets; else it is kept as it is. A piece that can be had in no way stays loose as a whole, and faces on edges of
 /// their own hang together with none.
 ///
 /// `sew` and `read` give the faces they have joined, and their body; `None` where they cannot. Gives
@@ -1266,6 +1266,7 @@ pub(super) fn sewn_apart<T>(
     let mut todo: Vec<Vec<u64>> = pieces_by_edges(ex, &rest);
     // Each piece is one sheet at least, and each face set aside is one.
     few_sheets(held.len() - rest.len() + todo.len())?;
+    // Each piece as joined, with how many faces it has, and the sound ones it can give way to.
     let mut sewn = Vec::new();
     while let Some(piece) = todo.pop() {
         if piece.len() < 2 {
@@ -1275,7 +1276,7 @@ pub(super) fn sewn_apart<T>(
         if piece.len() < rest.len()
             && let Some(part) = sew(&piece)?
         {
-            sewn.push(part);
+            sewn.push((piece.len(), part, Vec::new()));
             continue;
         }
         let clear = without(&piece, &crowded);
@@ -1295,14 +1296,29 @@ pub(super) fn sewn_apart<T>(
                 parts.extend(part.map(|part| (some.len(), part)));
             }
         }
-        if 2 * parts.iter().map(|(faces, _)| faces).sum::<usize>() > piece.len() {
-            sewn.extend(parts.into_iter().map(|(_, part)| part));
+        if 2 * faces_in(&parts) <= piece.len() {
+            parts.clear();
+        }
+        sewn.push((piece.len(), whole, parts));
+    }
+    // Each face in no piece is a sheet of its own.
+    let mut sheets = held.len() - sewn.iter().map(|(faces, ..)| faces).sum::<usize>() + sewn.len();
+    let mut given = Vec::new();
+    for (faces, whole, parts) in sewn.into_iter().rev() {
+        let instead = sheets - 1 + parts.len() + faces - faces_in(&parts);
+        if parts.is_empty() || few_sheets(instead).is_err() {
+            given.push(whole);
         } else {
-            sewn.push(whole);
+            sheets = instead;
+            given.extend(parts.into_iter().map(|(_, part)| part));
         }
     }
-    sewn.reverse();
-    Ok(sewn)
+    Ok(given)
+}
+
+/// How many faces `parts` have, each given with its number.
+fn faces_in<T>(parts: &[(usize, T)]) -> usize {
+    parts.iter().map(|(faces, _)| faces).sum()
 }
 
 /// An error where a surface body would have more shells than a file of it may

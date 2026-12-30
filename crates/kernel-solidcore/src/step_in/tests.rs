@@ -6889,32 +6889,79 @@ fn a_piece_that_cannot_be_sewn_is_tried_without_its_crowded_edge() {
 }
 
 /// A piece the sewing refuses that comes in by the file's edges but fails the check gives way to its
-/// faces without those on the crowded edge, where most of them are sound so, and else is kept
-/// (#43736): the strip of six squares with a wall on the edge between the third and the fourth. A
-/// stop in either way is given on.
+/// faces without those on the crowded edge, where most of them are sound so and there is room for
+/// the loose ones, and else is kept (#43736): a strip of squares with a wall on the edge between the
+/// third and the fourth, which leaves two and those from the fifth on. A stop is given on.
 #[test]
 fn a_joined_piece_that_fails_the_check_gives_way_to_sound_ones() {
     use super::parallel::sewn_apart;
-    let square = |x: i32| -> Flat { (vec![[x, 0, 0], [x + 20, 0, 0], [x + 20, 20, 0], [x, 20, 0]], [0, 0, 1]) };
+    let square = |x: i32, y: i32| -> Flat { (vec![[x, y, 0], [x + 20, y, 0], [x + 20, y + 20, 0], [x, y + 20, 0]], [0, 0, 1]) };
     let wall: Flat = (vec![[60, 0, 0], [60, 20, 0], [60, 20, 20], [60, 0, 20]], [1, 0, 0]);
-    let (solid, ids) = flat_solid(&(0..6).map(|i| square(20 * i)).chain([wall]).collect::<Vec<_>>());
-    let ex = p21::parse(&box_file(&solid)).unwrap();
-    let aside = solidcore_step::topology::faces_crowding_edges(&ex, &ids);
-    // Whether the pieces of two squares can be sewn, and whether the six joined pass the check.
-    for (pairs, passes, expected) in [
-        (true, true, vec![(ids[..6].to_vec(), "joined")]),
-        (true, false, vec![(ids[..2].to_vec(), "sewn"), (ids[4..6].to_vec(), "sewn")]),
-        (false, false, vec![(ids[..6].to_vec(), "joined")]),
+    // The squares of the strip and those alone beside it, how many faces of a piece can be sewn, the
+    // most a joined one can have that passes the check, and the pieces that come in.
+    for (strip, alone, sews, passes, expected) in [
+        (6, 0, 2, 6, vec![(0..6, "joined")]),
+        (6, 0, 2, 0, vec![(0..2, "sewn"), (4..6, "sewn")]),
+        (6, 0, 0, 0, vec![(0..6, "joined")]),
+        // Three are read where they cannot be sewn, and count where they are sound.
+        (7, 0, 2, 3, vec![(0..2, "sewn"), (4..7, "joined")]),
+        (7, 0, 2, 0, vec![(0..7, "joined")]),
+        // Four of eight are not most.
+        (8, 0, 0, 4, vec![(0..8, "joined")]),
+        // With the wall and those alone, two sewn and two loose are 1,024 sheets, and one too many.
+        (6, 1019, 2, 0, vec![(0..2, "sewn"), (4..6, "sewn")]),
+        (6, 1020, 2, 0, vec![(0..6, "joined")]),
     ] {
-        let sew = |faces: &[u64]| Ok((pairs && faces.len() == 2).then(|| (faces.to_vec(), "sewn")));
-        let read = |faces: &[u64]| Ok(Some((faces.to_vec(), "joined")));
-        let mut found = sewn_apart(&ex, &ids, &aside, sew, read, |how| *how == "sewn" || passes).unwrap();
+        let flats = (0..strip).map(|i| square(20 * i, 0)).chain([wall.clone()]).chain((0..alone).map(|i| square(40 * i, 100)));
+        let (solid, ids) = flat_solid(&flats.collect::<Vec<_>>());
+        let ex = p21::parse(&box_file(&solid)).unwrap();
+        let aside = solidcore_step::topology::faces_crowding_edges(&ex, &ids);
+        assert_eq!(aside, HashSet::from([ids[strip as usize]]));
+        let sew = |faces: &[u64]| Ok((faces.len() <= sews).then(|| (faces.to_vec(), (faces.len(), "sewn"))));
+        let read = |faces: &[u64]| Ok(Some((faces.to_vec(), (faces.len(), "joined"))));
+        let found = sewn_apart(&ex, &ids, &aside, sew, read, |(faces, how)| *how == "sewn" || *faces <= passes).unwrap();
+        let mut found: Vec<(Vec<u64>, &str)> = found.into_iter().map(|(faces, (_, how))| (faces, how)).collect();
         found.sort_unstable();
-        assert_eq!(found, expected, "{pairs} {passes}");
+        let expected: Vec<(Vec<u64>, &str)> = expected.into_iter().map(|(at, how)| (ids[at].to_vec(), how)).collect();
+        assert_eq!(found, expected, "{strip} {alone} {sews} {passes}");
     }
+    let (solid, ids) = flat_solid(&[box_flats(0).to_vec(), box_flats(100).to_vec()].concat());
+    let ex = p21::parse(&box_file(&solid)).unwrap();
     let stop = || crate::KernelError::Stopped("stopped".into());
-    let stopped = sewn_apart::<()>(&ex, &ids, &aside, |_| Ok(None), |_| Err(stop()), |()| true);
-    assert_eq!(stopped.err(), Some(stop()));
+    let none = HashSet::new();
+    assert_eq!(sewn_apart::<()>(&ex, &ids, &none, |_| Ok(None), |_| Err(stop()), |()| true).err(), Some(stop()));
+    assert_eq!(sewn_apart::<()>(&ex, &ids, &none, |_| Err(stop()), |_| Ok(None), |()| true).err(), Some(stop()));
+}
+
+/// What is said of several joined pieces alike but for its figures is said once, and what needs repair
+/// comes first (#43736).
+#[test]
+fn the_notes_of_joined_pieces_are_said_once_repair_first() {
+    use super::parallel::{Joined, Note, notes_of_pieces};
+    let piece = |faces: u64, said: &[&str], fails: Option<&str>| {
+        let body = box_solid(Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0)).unwrap();
+        let said = said.iter().map(|s| s.to_string()).collect();
+        ((0..faces).collect::<Vec<u64>>(), Joined { body, said, fails: fails.map(str::to_string), split_edges: 0 })
+    };
+    let pieces = [
+        piece(5, &["read at 0.001 mm"], None),
+        piece(7, &["read at 0.002 mm", "1 faces turned over"], Some("it crosses itself")),
+        piece(9, &[], Some("it crosses itself")),
+    ];
+    let said: Vec<(bool, String)> = notes_of_pieces(&pieces)
+        .into_iter()
+        .map(|note| match note {
+            Note::NeedsRepair(text) => (true, text),
+            Note::Repaired(text) | Note::LeftOut(text) => (false, text),
+        })
+        .collect();
+    let of = |faces: u64, text: &str| format!("a piece of {faces} faces joined by the file's edges{text}");
+    let expected = [
+        (true, of(7, " needs repair before it can be modelled: it crosses itself (and 1 more like it)")),
+        (false, of(5, ": read at 0.001 mm (and 1 more like it)")),
+        (false, of(7, ": 1 faces turned over")),
+    ];
+    assert_eq!(said, expected);
 }
 
 /// A shell with several damaged spots apart from each other, which cannot be sewn in one even

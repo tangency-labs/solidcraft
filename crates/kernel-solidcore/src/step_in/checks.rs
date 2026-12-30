@@ -120,11 +120,16 @@ pub(super) fn check(job: &Job) -> Outcome {
     check_body(&job.body)
 }
 
-/// Why `body` needs repair, as the import's warnings say it: `None` where the check passes it. An error
-/// where the check was stopped.
+/// Why `body`, a piece of a part, needs repair, as the import's warnings say it: `None` where the check
+/// passes it. The edges are not named: their numbers are the piece's, not the part's. An error where
+/// the check was stopped.
 pub(super) fn check_fails(body: &Body) -> crate::Result<Option<String>> {
     match check_body(body) {
         Outcome::Stopped => Err(crate::KernelError::Stopped("STEP import cancelled".into())),
+        Outcome::NeedsRepair(mut failure) => {
+            failure.tests.iter_mut().for_each(|test| test.edges.clear());
+            Ok(Outcome::NeedsRepair(failure).why())
+        }
         found => Ok(found.why()),
     }
 }
