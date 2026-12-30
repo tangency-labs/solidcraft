@@ -115,6 +115,7 @@ fn ruling(p: Dv, cone: &Implicit) -> Option<Trace> {
         x0,
         foot2: foot.dot(foot),
         u: u.scale(one / uu.sqrt()),
+        rises: None,
     })
 }
 

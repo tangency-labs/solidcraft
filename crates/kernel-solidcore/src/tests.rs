@@ -375,6 +375,12 @@ fn a_small_rim_round_builds_on_a_primitive_cylinder_as_on_an_extruded_one() {
 fn hostile_inputs_are_errors() {
     assert!(extrude(&Plane::XY, &[rect(1.0, 1.0)], 0.0, 0.0).is_err());
     assert!(extrude(&Plane::XY, &[rect(1.0, 1.0)], 0.0, f64::NAN).is_err());
+    // a distance within the tolerance leaves no walls: refused with a reason (#42645)
+    for thin in [5e-7, 2.5e-6, 1e-5] {
+        let why = extrude(&Plane::XY, &[rect(20.0, 9.0)], 0.0, thin).unwrap_err().to_string();
+        assert!(why.contains("the extrusion is too thin"), "{thin}: {why}");
+    }
+    assert_eq!(extrude(&Plane::XY, &[rect(20.0, 9.0)], 0.0, 2e-5).unwrap()[0].face_count(), 6);
     assert!(extrude(&Plane::XY, &[], 0.0, 1.0).is_err());
     assert!(extrude(&Plane::XY, &[rect(0.0, 1.0)], 0.0, 1.0).is_err());
     assert!(box_solid(Vec3::ZERO, Vec3::new(1.0, 0.0, 1.0)).is_err());
@@ -791,6 +797,45 @@ fn fillet_max_each_reduces_only_where_the_radius_does_not_fit() {
     let post = box_solid(Vec3::new(14.0, 0.0, 0.0), Vec3::new(28.0, 6.0, 10.0)).unwrap();
     let mids = [Vec3::new(14.0, 0.0, 5.0), Vec3::new(28.0, 0.0, 5.0), Vec3::new(14.0, 6.0, 5.0), Vec3::new(28.0, 6.0, 5.0)];
     assert_eq!(fillet_max_each(&post, &mids, 3.5, FilletTurn::Mitre, None).unwrap().map(|x| x.0), Some(vec![3.0; 4]));
+}
+
+/// A stepped ring, 22 high with a top 4 wide, turned 200 degrees. A round wider than 4 on the top's
+/// inner edge takes the ring's whole top off, and the edge at its end with it: a reduced fillet gives
+/// that pick back, where one edge alone is reduced (the slanted edge at the far end, asked 6) and
+/// where all take one radius (with the lowest upright there, asked 9). The body is the same as
+/// without the end edge picked. The end edge and the slanted one, asked 6, are reduced too, but no
+/// round of theirs takes an edge away at any size that builds: none is given back, whether the search
+/// starts from a size the refusal named or not.
+#[test]
+fn a_reduced_fillet_gives_back_the_edge_its_larger_round_removes() {
+    let section = [(4.0, 0.0), (18.0, 0.0), (18.0, -6.0), (9.0, -14.0), (8.0, -22.0), (4.0, -22.0)];
+    let outer = Loop2::polygon(&section.map(|(x, y)| Vec2::new(x, y)));
+    let turn = 200f64.to_radians();
+    let ring = revolve(&Plane::XZ, &[Region2 { outer, holes: vec![] }], Vec2::ZERO, Vec2::new(0.0, -1.0), turn).unwrap().pop().unwrap();
+    let at = |angle: f64, r: f64, z: f64| Vec3::new(r * angle.det_cos(), r * angle.det_sin(), z);
+    let (top, end) = (at(turn / 2.0, 4.0, 22.0), at(0.0, 6.0, 22.0));
+    let (slanted, upright) = (at(turn, 13.5, 10.0), at(turn, 18.0, 3.0));
+    let led = |picks: &[Vec3], radius: f64, hint: Option<f64>| {
+        let made = fillet_max_each_removing(&ring, picks, radius, FilletTurn::Mitre, hint).unwrap();
+        let (radii, b, gone) = made.unwrap_or_else(|| panic!("{picks:?} at {radius}: nothing builds"));
+        (radii, measure(&b).unwrap().volume, gone)
+    };
+    let reduced = |picks: &[Vec3], radius: f64| led(picks, radius, None);
+    for (far, radius, one_for_all) in [(slanted, 6.0, false), (upright, 9.0, true)] {
+        let (without_radii, without, gone) = reduced(&[top, far], radius);
+        assert_eq!(gone, vec![], "{without_radii:?}");
+        for picks in [[top, end, far], [far, end, top]] {
+            let (radii, v, gone) = reduced(&picks, radius);
+            assert_eq!(gone, vec![end], "{radii:?}");
+            assert!(radii.iter().any(|r| *r < radius) && radii.iter().all(|r| *r > 4.0), "{radii:?}");
+            assert_eq!(radii.iter().all(|r| *r == radii[0]), one_for_all, "{radii:?}");
+            assert!(rel(v, without) < 1e-9, "{v}, without the end edge {without}");
+        }
+    }
+    for hint in [None, Some(1.368)] {
+        let (radii, _, gone) = led(&[end, slanted], 6.0, hint);
+        assert!(radii.iter().any(|r| *r < 6.0) && gone.is_empty(), "{hint:?}: {radii:?}, {gone:?}");
+    }
 }
 
 /// R21 on an edge of a 20 mm cube overflows on its tangent sides, which a round may, taking all
@@ -3930,6 +3975,34 @@ fn a_coil_a_hair_through_a_rods_wall_joins_to_it_and_one_outside_is_never_lost()
     }
 }
 
+/// #38456: a ball inside a coil that reaches 1.6e-5 to 2.4e-5 into its wire, along a sliver of less
+/// than 1e-8 mm³. Only an arc of the sliver's rim is found at some of these depths, and the ball or
+/// the coil came back whole as what the two share. Each combine is right or refused.
+#[test]
+fn a_ball_that_touches_a_coil_never_comes_back_whole_as_what_they_share() {
+    let section = Region2 { outer: Loop2::circle(Vec2::new(-8.870478707027642, 7.406703785568259), 1.6521721908887108), holes: vec![] };
+    let level = Plane { origin: Vec3::Z, x: Vec3::X, y: Vec3::Y };
+    let coil = sweep_helix(&level, &section, Vec3::ZERO, Vec3::Z, 1.7445469970198157, 1.074).unwrap();
+    let volume = |b: &Option<Body>| b.as_ref().map_or(0.0, |b| measure(b).unwrap().volume);
+    let wire = measure(&coil).unwrap().volume;
+    for more in [-4e-6, -2e-6, 0.0, 2e-6, 4e-6] {
+        let radius = 9.904 + more;
+        let ball = sphere(Vec3::new(0.0, 0.0, 1.8171456990830435), radius).unwrap();
+        let round = 4.0 / 3.0 * PI * radius * radius * radius;
+        for (what, a, b, op, want) in [
+            ("shared, ball first", &ball, &coil, BoolOp::Intersect, 0.0),
+            ("shared, coil first", &coil, &ball, BoolOp::Intersect, 0.0),
+            ("ball less coil", &ball, &coil, BoolOp::Cut, round),
+            ("coil less ball", &coil, &ball, BoolOp::Cut, wire),
+        ] {
+            if let Ok(made) = boolean(a, b, op) {
+                let got = volume(&made);
+                assert!((got - want).abs() < 1e-4, "{what}, radius {radius}: {got} for {want}");
+            }
+        }
+    }
+}
+
 /// Issue #23809: a coil whose section has an edge on the axis (a 4 x 2 rectangle from the axis
 /// out, pitch 8, 3 turns) was refused with "SMLib failed (status 1001)". It builds, its walls
 /// meeting along the axis, with Pappus' volume `2 pi * 3 * 8 * 2 = 96 pi` (the geometry is
@@ -4434,6 +4507,48 @@ fn edges_may_reach_never_rules_out_an_edge_within_reach() {
     assert!(ruled_out > checked / 4, "{ruled_out} of {checked} ruled out");
 }
 
+/// #42580: `Body::edges_within` finds an edge by any point on its own curve, that edge alone away
+/// from its ends, and measures it exactly. On a tilted cylinder (its rims and its seam), a cone, a
+/// spring of twelve turns, and a plate whose side is the cubic y = 100 t (t - 1/2)(t - 1) over
+/// x = 100 t: halfway it is back on the line between its ends, and its two ends run the same way,
+/// so neither tells it from a straight edge, but at t = 1/4 it is 4.6875 off that line. The
+/// plate's lower edges lie in z = 0, so a point half a millimetre under one is that far from it.
+#[test]
+fn edges_within_finds_every_edge_by_a_point_on_its_curve() {
+    let v = |x: f64, y: f64| Vec2::new(x, y);
+    let bend = Seg2::Cubic { p0: v(0.0, 0.0), p1: v(100.0 / 3.0, 50.0 / 3.0), p2: v(200.0 / 3.0, -50.0 / 3.0), p3: v(100.0, 0.0) };
+    let sides = [(v(100.0, 0.0), v(100.0, 60.0)), (v(100.0, 60.0), v(0.0, 60.0)), (v(0.0, 60.0), v(0.0, 0.0))].map(|(a, b)| Seg2::Line { a, b });
+    let outer = Loop2 { segs: std::iter::once(bend).chain(sides).collect() };
+    let plate = extrude(&Plane::XY, &[Region2 { outer, holes: vec![] }], 0.0, 5.0).unwrap().pop().unwrap();
+    let quarter = Vec3::new(25.0, 4.6875, 0.0);
+    let [(side, off)] = plate.edges_within(quarter, 1e-6).unwrap()[..] else { panic!("one edge passes through {quarter:?}") };
+    assert!(off < 1e-9, "{off}");
+    let under = plate.edges_within(quarter - Vec3::Z * 0.5, 0.6).unwrap();
+    assert!(matches!(under[..], [(e, off)] if e == side && (off - 0.5).abs() < 1e-9), "{under:?}");
+    assert_eq!(plate.edges_within(quarter - Vec3::Z * 0.5, 0.4).unwrap(), []);
+    let square = Region2 { outer: Loop2::polygon(&[v(18.0, -2.0), v(22.0, -2.0), v(22.0, 2.0), v(18.0, 2.0)]), holes: vec![] };
+    let spring = sweep_helix(&Plane::XZ, &square, Vec3::ZERO, Vec3::Z, 8.0, 12.0).unwrap();
+    let pin = cylinder(Vec3::new(3.0, -2.0, 1.0), Vec3::new(0.3, 0.4, 1.0), 6.0, 15.0).unwrap();
+    let half = Region2 { outer: Loop2::polygon(&[v(0.0, 0.0), v(9.0, 0.0), v(0.0, 12.0)]), holes: vec![] };
+    let cone = revolve(&Plane::XZ, &[half], Vec2::ZERO, Vec2::Y, 2.0 * PI);
+    for (what, body) in [("plate", plate), ("spring", spring), ("cylinder", pin), ("cone", cone.unwrap().pop().unwrap())] {
+        let mut found = 0;
+        for e in 0..body.edge_count() {
+            let Some(curve) = body.edge_curve(e).filter(|c| c.tangent(c.interval()[0]).is_some()) else { continue };
+            let [t0, t1] = curve.interval();
+            for k in 0..23 {
+                let on = curve.point(t0 + (t1 - t0) * (f64::from(k) + 0.6) / 23.0).unwrap();
+                let near = body.edges_within(on, 1e-6).unwrap();
+                assert!(matches!(near[..], [(f, off)] if f == e && off < 1e-8), "{what}: edge {e} at {on:?}: {near:?}");
+                found += 1;
+            }
+        }
+        assert!(found >= 2 * 23, "{what}: {found} points");
+        assert_eq!(body.edges_within(Vec3::new(f64::NAN, 0.0, 0.0), 1.0).unwrap(), [], "{what}");
+        assert_eq!(body.edges_within(Vec3::new(1e3, 1e3, 1e3), 1.0).unwrap(), [], "{what}");
+    }
+}
+
 /// Boolean identities on primitives the robustness runs found failing: cylinders tangent to box
 /// faces from inside and out, crossing cylinders touching along a line (their seams used to lie
 /// exactly where the other body cut them).
@@ -4847,6 +4962,52 @@ fn nearest_distances_in_one_pass_are_each_points_nearest_face() {
     }
     // 3 above the top, 5 from the bore on its axis, 7 off the end
     assert!((batch[0] - 3.0).abs() < 1e-9 && (batch[1] - 5.0).abs() < 1e-9 && (batch[2] - 7.0).abs() < 1e-9, "{batch:?}");
+}
+
+/// Many points at once ([`Body::surface_distances`]), more than one part of them: a block's
+/// 40 × 30 top moved 3 up lies 3 from it, moved 5000 up 5000, in the points' own order. A mesh
+/// body and a slack that is no length are refused, and a stop is a stop.
+#[test]
+fn surface_distances_of_many_points_keep_their_order() {
+    let block = box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 10.0)).unwrap();
+    let up = |i: usize| if i.is_multiple_of(3) { 5000.0 } else { 3.0 };
+    let points: Vec<Vec3> = (0..10_000).map(|i| Vec3::new((i % 40) as f64 + 0.5, (i / 40 % 30) as f64 + 0.5, 10.0 + up(i))).collect();
+    let got = block.surface_distances(&points, 1e-6).unwrap();
+    assert_eq!(got.len(), points.len());
+    for (i, d) in got.iter().enumerate() {
+        let (d, material) = d.unwrap();
+        assert!((d - up(i)).abs() < 1e-5 && material == Some(false), "{i}: {d} ({material:?}), not {}", up(i));
+    }
+    assert!(block.surface_distances(&points, -1.0).is_err());
+    assert!(block.surface_distances(&[], 0.0).unwrap().is_empty());
+    for slack in [-1.0, f64::NAN, f64::INFINITY] {
+        let refused = block.surface_distances(&[], slack);
+        assert!(matches!(refused, Err(KernelError::Invalid(_))), "{slack}: {refused:?}");
+    }
+    let mesh = crate::mesh_body(&[Vec3::ZERO, Vec3::X, Vec3::Y], &[[0, 1, 2]]).unwrap();
+    assert!(mesh.surface_distances(&points, 0.0).is_err());
+    let stop = Stop::new();
+    stop.stop();
+    let stopped = stop.within(|| block.surface_distances(&points, 0.0));
+    assert!(matches!(stopped, Err(KernelError::Stopped(_))), "{stopped:?}");
+}
+
+/// Which side many points lie on ([`Body::material_at_points`]), more than one part of them: every
+/// third 5 inside a 40 × 30 × 10 block, the others 3 above it, each clear of faces by its own
+/// distance; the same with none given. A mesh body and a clear distance too few are refused.
+#[test]
+fn material_at_points_of_many_points_keeps_their_order() {
+    let block = box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 10.0)).unwrap();
+    let within = |i: usize| i.is_multiple_of(3);
+    let points: Vec<Vec3> =
+        (0..10_000).map(|i| Vec3::new((i % 30) as f64 + 5.5, (i / 30 % 20) as f64 + 5.5, if within(i) { 5.0 } else { 13.0 })).collect();
+    let clear: Vec<f64> = (0..points.len()).map(|i| if within(i) { 5.0 } else { 3.0 }).collect();
+    let want: Vec<Option<bool>> = (0..points.len()).map(|i| Some(within(i))).collect();
+    assert_eq!(block.material_at_points(&points, &clear).unwrap(), want);
+    assert_eq!(block.material_at_points(&points[..5000], &vec![0.0; 5000]).unwrap(), want[..5000]);
+    assert!(block.material_at_points(&points, &clear[1..]).is_err());
+    let mesh = crate::mesh_body(&[Vec3::ZERO, Vec3::X, Vec3::Y], &[[0, 1, 2]]).unwrap();
+    assert!(mesh.material_at_points(&points, &clear).is_err());
 }
 
 /// #24180 W6: asked at a growing reach, the nearest face and its distance are those of one ask
@@ -6818,7 +6979,7 @@ struct Before {
 }
 
 /// [`crate::body::edge_points`] before #28211, word for word but for the two counters and the
-/// test that a spline stays within the chord between the three points (#37225). It reads the curve
+/// test that a spline stays within the chord between the three points (#37225), or another curve's piece near its chord. It reads the curve
 /// with the same evaluator (`ExactCurve` since #28560): another one may round a rational curve's
 /// points differently.
 fn edge_points_before(e: &brep::Edge, chord: f64, count: &Before) -> Result<Vec<Vec3>> {
@@ -6843,8 +7004,12 @@ fn edge_points_before(e: &brep::Edge, chord: f64, count: &Before) -> Result<Vec<
         let (first, second) = (pa.dist(pm), pm.dist(pb));
         let across = pa.dist(pb);
         let turns = first.min(second) > 1e-3 && (across * across - first * first - second * second) / (2.0 * first * second) < half_turn;
-        let strays = || spline.as_ref().is_some_and(|(knots, ctrl)| solidcraft_geom::bspline::strays(knots, ctrl, [a, b], [pa, pb], chord));
-        if turns || pm.dist(pa.lerp(pb, 0.5)) > chord || strays() {
+        let spline_strays = || spline.as_ref().is_some_and(|(knots, ctrl)| solidcraft_geom::bspline::strays(knots, ctrl, [a, b], [pa, pb], chord));
+        if turns
+            || pm.dist(pa.lerp(pb, 0.5)) > chord
+            || spline_strays()
+            || (spline.is_none() && crate::body::strays(e.parameters(), [a, b], 2.0 * chord))
+        {
             count.moved.set(count.moved.get() + ts.len() - (k + 1));
             ts.insert(k + 1, m);
         } else {
@@ -7004,6 +7169,27 @@ fn edge_points_edge_cases_give_the_same_points_or_errors() {
     let (_, moved, _, out) = same(&edge(circle(10.0), [0.0, tau]), -1.0, "capped");
     assert_eq!(out.map(|p| p.len()).ok(), Some(4096));
     assert!(moved > 1_000_000, "{moved}");
+}
+
+/// An S whose middle lies on its chord came back as that chord, two points. By hand, for the cubic through (0, 0) and (30, 0) with
+/// (10, 20) and (20, -20) between: x = 30 t, y = 60 t (1 - t) (1 - 2 t), highest 10 / √3 = 5.7735, and 1800 / 32 = 56.25 mm2 under its
+/// first half. The same as a rational curve, and as a polyline through (0, 0), (10, 5), (20, -5), (30, 0).
+#[test]
+fn an_s_shaped_edge_is_no_straight_line() {
+    let s = [[0.0, 0.0, 0.0], [10.0, 20.0, 0.0], [20.0, -20.0, 0.0], [30.0, 0.0, 0.0]];
+    let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+    let rational = Curve::RationalSpline { knots, homogeneous: s.iter().map(|p| [p[0], p[1], p[2], 1.0]).collect() };
+    for (what, curve) in [("spline", spline(3, s.to_vec())), ("rational", rational)] {
+        let points = crate::body::edge_points(&edge(curve, [0.0, 1.0]), 0.01).unwrap();
+        let top = points.iter().map(|p| p.y).fold(0.0, f64::max);
+        let under: f64 = points.windows(2).filter(|w| w[1].x < 15.0 + 1e-9).map(|w| (w[1].x - w[0].x) * (w[0].y + w[1].y) / 2.0).sum();
+        // (each chord within 0.01 of the curve: 15 x 0.01 under the half)
+        assert!((top - 10.0 / 3f64.sqrt()).abs() < 0.01 && (under - 56.25).abs() < 0.15, "{what}: {} points, {top} high, {under}", points.len());
+    }
+    let zigzag = Curve::Polyline { points: vec![[0.0; 3], [10.0, 5.0, 0.0], [20.0, -5.0, 0.0], [30.0, 0.0, 0.0]] };
+    let points = crate::body::edge_points(&edge(zigzag, [0.0, 3.0]), 0.01).unwrap();
+    let top = points.iter().map(|p| p.y).fold(0.0, f64::max);
+    assert!((top - 5.0).abs() < 0.03, "polyline: {} points, {top} high", points.len());
 }
 
 #[test]
@@ -8084,6 +8270,169 @@ fn issue_35263_parallel_cylinders_overlapping_by_2e_5() {
     assert!(failed.is_empty(), "#35263 failures ({}):\n{}", failed.len(), failed.join("\n"));
 }
 
+/// A ring split by a coaxial cylinder's wall that stops 0.00002 or 0.00003 mm short of its outer
+/// equator, by the wall alone and by the whole cylinder: the thin ring outside comes off (#31836).
+/// Its section is the circle's segment of depth d, 4/3 d sqrt(2 r d) to a part in a million.
+#[test]
+fn a_ring_splits_at_a_coaxial_wall_a_hair_inside_its_equator() {
+    let (major, minor) = (30.0, 8.0);
+    let whole = 2.0 * PI * PI * major * minor * minor;
+    for d in [2e-5, 3e-5] {
+        let ring = torus(Vec3::ZERO, major, minor).unwrap();
+        let tool = cylinder(Vec3::new(0.0, 0.0, -16.0), Vec3::Z, major + minor - d, 32.0).unwrap();
+        let wall = tool.faces(0.01).unwrap().iter().position(|f| f.plane_normal.is_none()).unwrap();
+        let thin = 2.0 * PI * (major + minor) * 4.0 / 3.0 * d * (2.0 * minor * d).sqrt();
+        for (by, parts) in [
+            ("the wall", split_body(&ring, &SplitTool::Face { body: &tool, face: wall }).unwrap()),
+            ("the cylinder", split_body_by_faces(&ring, &tool, wall, &[wall]).unwrap()),
+        ] {
+            let mut volumes: Vec<f64> = parts.iter().map(|p| measure(p).unwrap().volume).collect();
+            volumes.sort_by(f64::total_cmp);
+            assert!(parts.iter().all(|p| p.validity().is_empty()), "{d} by {by}");
+            let [small, large] = volumes[..] else { panic!("{d} by {by}: {volumes:?}") };
+            assert!(rel(small, thin) < 1e-2 && (small + large - whole).abs() < 1e-7 * whole, "{d} by {by}: {volumes:?}, not {thin}");
+        }
+    }
+}
+
+/// A ball in a ring's hole that touches it all round within the tolerance has nothing in common
+/// with it, and a ball inside a ring that comes a hair out of its top takes away its own volume at
+/// most: the first came back as ring and ball joined, or the whole ring, the second as the ring
+/// with the ball added to it (#31836). Refused, or right.
+#[test]
+fn a_ball_that_barely_touches_a_ring_adds_nothing_to_a_cut_or_an_intersection() {
+    let turned = (Vec3::new(-0.6313696762399654, -0.6224841973312984, 0.13010688176145155), 134.148_f64.to_radians());
+    for (major, minor, radius, x, turn) in [
+        (84.065, 44.169, 39.89600118147891, 0.0000023539121783706815, None),
+        (178.569, 86.735, 91.8340272332382, 0.00008715952607967293, Some(turned)),
+    ] {
+        let put = |b: Body| match turn {
+            None => b,
+            Some((axis, angle)) => transform(&b, Vec3::ZERO, Vec3::ZERO, axis, angle).unwrap(),
+        };
+        let (ring, ball) = (put(torus(Vec3::ZERO, major, minor).unwrap()), put(sphere(Vec3::new(x, 0.0, 0.0), radius).unwrap()));
+        for (a, b) in [(&ring, &ball), (&ball, &ring)] {
+            match boolean(a, b, BoolOp::Intersect) {
+                Ok(Some(common)) => {
+                    let v = measure(&common).unwrap().volume;
+                    assert!(v < 1.0, "ring {major}: {v} mm3 in common");
+                }
+                Ok(None) => {}
+                Err(e) => println!("ring {major}: refused: {e}"),
+            }
+        }
+    }
+    // the ball comes out of the ring's top by 0.0000028 and by 0.00000011 mm
+    for (major, minor, radius, centre) in [
+        (40.94822558495079, 26.94395671384723, 5.702205865014795, Vec3::new(35.070048570693295, -21.138800150558016, 21.2417536260801)),
+        (4.211913192828581, 0.6380377728321607, 0.5231258681422802, Vec3::new(-1.6648977361336126, 3.8688923831169846, 0.11491201592245659)),
+    ] {
+        let (ring, ball) = (torus(Vec3::ZERO, major, minor).unwrap(), sphere(centre, radius).unwrap());
+        let want = measure(&ring).unwrap().volume - 4.0 / 3.0 * PI * radius * radius * radius;
+        match boolean(&ring, &ball, BoolOp::Cut) {
+            Ok(Some(left)) => {
+                let v = measure(&left).unwrap().volume;
+                assert!(rel(v, want) < 1e-6, "ring {major}: {v}, not {want}");
+            }
+            Ok(None) => panic!("ring {major}: nothing left"),
+            Err(e) => println!("ring {major}: refused: {e}"),
+        }
+    }
+}
+
+/// Half a ball that comes 0.000012 mm out of half a coaxial cone, both cut off in one plane through
+/// the axis and turned together (#31836). A ray from a point just outside the cone passed the thin
+/// band's edges and met nothing, so the band of the ball was taken as inside the cone and nothing
+/// built. The band's section is the circle's segment of depth d, 4/3 d sqrt(2 r d), carried half
+/// round at r cos(slope) from the axis.
+#[test]
+fn half_a_ball_a_hair_out_of_half_a_cone_joins_it_and_is_cut_from_it() {
+    let (radius, depth, height) = (12.0, 1.2e-5, 24.0);
+    let (sin, cos) = 24.23055512646399_f64.to_radians().det_sin_cos();
+    let [low, high] = [-height, height].map(|z| (radius - depth - z * sin) / cos);
+    let cone = revolve_about_axis(Vec3::ZERO, -Vec3::Z, &[[0.0, -height], [low, -height], [high, height], [0.0, height]]).pop().unwrap();
+    let side = box_solid(Vec3::new(0.0, -100.0, -100.0), Vec3::new(100.0, 100.0, 100.0)).unwrap();
+    let axis = Vec3::new(-0.45377875434305803, 0.7626961216648419, 0.46084646912423133);
+    let put = |b: &Body| {
+        let half = boolean(b, &side, BoolOp::Intersect).unwrap().unwrap();
+        transform(&half, Vec3::ZERO, Vec3::ZERO, axis, 1.403775240480222).unwrap()
+    };
+    let (ball, cone) = (put(&sphere(Vec3::ZERO, radius).unwrap()), put(&cone));
+    let (half_ball, half_cone) = (2.0 / 3.0 * PI * radius * radius * radius, PI * height / 3.0 * (low * low + low * high + high * high));
+    let band = PI * radius * cos * 4.0 / 3.0 * depth * (2.0 * radius * depth).sqrt();
+    let left = boolean(&ball, &cone, BoolOp::Cut).unwrap().unwrap();
+    assert!(left.validity().is_empty() && rel(measure(&left).unwrap().volume, band) < 1e-3, "the band");
+    for (what, made, want) in [
+        ("common part", boolean(&ball, &cone, BoolOp::Intersect), half_ball),
+        ("cut", boolean(&cone, &ball, BoolOp::Cut), half_cone - half_ball),
+        ("join", boolean(&ball, &cone, BoolOp::Union), half_cone),
+    ] {
+        let made = made.unwrap_or_else(|e| panic!("{what}: {e}")).unwrap();
+        assert!(made.validity().is_empty(), "{what}");
+        let volume = measure(&made).unwrap().volume;
+        assert!(rel(volume, want) < 1e-8, "{what}: {volume}, not {want}");
+    }
+}
+
+/// A ring whose seam circle runs 0.1 degrees beside the middle of the thin band that a second ring,
+/// of rectangular section and 0.000025 mm inside it there, leaves (#31836). Read by their proof, the
+/// band's pieces met faces read another way: the cut was an open shell and nothing was in common.
+/// Done once more as before, both build. What the rectangle, as wide as 2 w, leaves of its corners
+/// outside the circle is 2 pi times the integral of the distance from the axis over that area.
+#[test]
+fn a_ring_with_its_seam_in_the_thin_band_of_a_square_ring_is_cut_by_it() {
+    let (major, minor, inside, w, deep) = (14.0, 8.0, 2.5e-5, 2.0, 4.0);
+    let (sin, cos) = (-PI / 6.0).det_sin_cos();
+    let (n, t) = (Vec2::new(cos, sin), Vec2::new(-sin, cos));
+    let q = Vec2::new(major, 0.0) + n * (minor - inside);
+    let ring = |outer: Loop2| {
+        let plane = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+        revolve(&plane, &[Region2 { outer, holes: vec![] }], Vec2::ZERO, Vec2::Y, 2.0 * PI).unwrap().pop().unwrap()
+    };
+    let round = ring(Loop2::circle_from(Vec2::new(major, 0.0), minor, (-30.1_f64).to_radians()));
+    let square = ring(Loop2::polygon(&[q - t * w, q + t * w, q + t * w - n * deep, q - t * w - n * deep]));
+    // over s along the rectangle's side, from where it leaves the circle to its corner, the area
+    // lies between sqrt(minor^2 - s^2) and the side, both measured from the circle's centre
+    let side = minor - inside;
+    let half_chord = (minor * minor - side * side).sqrt();
+    let under = |s: f64| 0.5 * (s * (minor * minor - s * s).sqrt() + minor * minor * (s / minor).det_asin());
+    let area = side * (w - half_chord) - (under(w) - under(half_chord));
+    let moment = 0.5 * ((side * side - minor * minor) * (w - half_chord) + (w * w * w - half_chord * half_chord * half_chord) / 3.0);
+    let corners = 2.0 * PI * 2.0 * (major * area + cos * moment);
+    let whole = 2.0 * PI * PI * major * minor * minor;
+    let common = 2.0 * PI * (major + (side - deep / 2.0) * cos) * 2.0 * w * deep - corners;
+    for (what, op, want) in [("cut", BoolOp::Cut, whole - common), ("common part", BoolOp::Intersect, common)] {
+        let (made, _) = validating(Validation::EachFeature, || boolean(&round, &square, op));
+        let made = made.unwrap_or_else(|e| panic!("{what}: {e}")).unwrap();
+        assert!(made.validity().is_empty(), "{what}");
+        let volume = measure(&made).unwrap().volume;
+        assert!(rel(volume, want) < 1e-6, "{what}: {volume}, not {want}");
+    }
+}
+
+/// Cuts of a ring by balls made ahead and judged together, as a pattern makes them: the first ball
+/// comes 0.0000028 mm out of the ring's top, and its cut came back as the ring with the ball added
+/// to it (#31836). No cut may hold more than the one before it.
+#[test]
+fn a_ball_that_barely_leaves_a_ring_adds_nothing_to_cuts_made_ahead() {
+    let ring = torus(Vec3::ZERO, 40.94822558495079, 26.94395671384723).unwrap();
+    let balls = [
+        sphere(Vec3::new(35.070048570693295, -21.138800150558016, 21.2417536260801), 5.702205865014795).unwrap(),
+        sphere(Vec3::new(-68.0, 0.0, 0.0), 4.0).unwrap(),
+        sphere(Vec3::new(0.0, 68.0, 0.0), 4.0).unwrap(),
+    ];
+    let tools: Vec<&Body> = balls.iter().collect();
+    let cut = |a: &Body, b: &Body| boolean(a, b, BoolOp::Cut);
+    let (made, _) = validating(Validation::EachFeature, || cut_in_turn(&ring, &tools, &cut));
+    let Ok(made) = made else { return };
+    let mut before = measure(&ring).unwrap().volume;
+    for (i, left) in made.iter().enumerate() {
+        let volume = measure(left.as_ref().unwrap()).unwrap().volume;
+        assert!(volume < before, "cut {i}: {volume} left of {before}");
+        before = volume;
+    }
+}
+
 /// #29806: two boxes whose edges cross just past the tolerance (1e-5) are joined, cut and
 /// intersected in every quarter turn of the scene, through the application's boolean; and so are
 /// two whose edges cross within 4e-5 of an end of one of them.
@@ -8114,6 +8463,33 @@ fn boxes_whose_edges_cross_by_a_hair_combine_in_every_turn() {
                 });
                 assert!((v - whole).abs() <= 1e-9 * 2000.0, "{row}: {v} for {whole}");
             }
+        }
+    }
+}
+
+/// #29806: two boxes whose edges cross deeper than the tolerance (1e-5) join to one body, whichever
+/// way the scene is turned. From 1.16e-5 to 1.41e-5 the first reading, of the short lines between
+/// the crossings as running along the edges, makes two valid bodies that touch at a point. Up to
+/// the tolerance the edges do only touch.
+#[test]
+fn boxes_whose_edges_cross_by_a_hair_join_to_one_body() {
+    let h = 0.5f64.sqrt();
+    let quarter = [[0.0, 1.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    for (depth, pieces) in [(9e-6, 2), (1.01e-5, 1), (1.1e-5, 1), (1.2e-5, 1), (1.3e-5, 1), (1.41e-5, 1), (1.45e-5, 1), (3e-5, 1)] {
+        let mut a = box_solid(Vec3::new(-5.0, -10.0, -10.0), Vec3::new(5.0, 0.0, 0.0)).unwrap();
+        let b = box_solid(Vec3::new(0.0, 0.0, -10.0), Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        let s = -depth * h;
+        // turned 45 degrees about z, then about x: its edge runs along (0, -1, 1), `depth` inside a
+        let mut b = transform_matrix(&b, [[h, 0.5, 0.5, 0.0], [-h, 0.5, 0.5, 0.0], [0.0, -h, h, 0.0], [0.0, s, s, 1.0]]).unwrap();
+        for quarters in 0..4 {
+            let row = format!("depth {depth:e}, {quarters} quarter turns");
+            for (way, made) in [("boolean", boolean(&a, &b, BoolOp::Union).map(Option::unwrap)), ("union_all", union_all(&[&a, &b]))] {
+                let made = made.map_err(|e| format!("{row}, {way}: {e}")).unwrap();
+                assert!(made.validity().is_empty(), "{row}, {way}: {:?}", made.validity());
+                assert_eq!(made.material_region_count(), pieces, "{row}, {way}");
+                assert!((measure(&made).unwrap().volume - 3000.0).abs() <= 3e-6, "{row}, {way}");
+            }
+            (a, b) = (transform_matrix(&a, quarter).unwrap(), transform_matrix(&b, quarter).unwrap());
         }
     }
 }
