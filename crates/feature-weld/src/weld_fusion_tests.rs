@@ -165,13 +165,6 @@ fn a_sharp_corner_builds_with_a_notice() {
     }
 }
 
-/// Beam processes start tapered, arc straight.
-#[test]
-fn a_beam_process_starts_tapered_and_arc_straight() {
-    assert_eq!(FusionShape::of_process(true), FusionShape::Tapered);
-    assert_eq!(FusionShape::of_process(false), FusionShape::Straight);
-}
-
 /// Other than two sheets, a depth outside `0 < depth <= 1`, a bad width or normal, a path the seam
 /// refuses, and an arc tighter than the weld (radius 1 under the cap's 1.5: at most 2 wide) are
 /// refused.

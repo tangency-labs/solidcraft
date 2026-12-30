@@ -5,7 +5,7 @@
 //! tolerance, or the line, circle or ellipse it is) on its interval. Which edges are new comes from
 //! the imprint's own history: an edge no edge of either operand became.
 
-use solidcore_record::brep::Edge;
+use solidcore_record::brep::{Curve, Edge};
 use solidcraft_geom::Aabb3;
 
 use crate::body::{Body, MeshTolerance};
@@ -172,9 +172,22 @@ fn lies_on(cut: &Body, at: usize, body: &Body, edges: &[usize], tol: f64) -> Res
     if near.is_empty() {
         return Ok(false);
     }
+    // An imprint can copy an edge verbatim (#41870). The same spline on the same trim
+    // is identical at every parameter, even when bounding both curves against their
+    // chords runs out of subdivisions. Compare the parameter curves, including weights,
+    // so the proof never depends on a conic label, a leader or drawing points.
+    let curve = e.parameters();
+    if matches!(curve, Curve::Spline { .. } | Curve::RationalSpline { .. })
+        && near.iter().filter_map(|&i| body.record().edges.get(i)).any(|other| other.interval == e.interval && other.parameters() == curve)
+    {
+        if crate::watch::stopped() {
+            return Err(KernelError::Stopped("intersection curve cancelled".into()));
+        }
+        return Ok(true);
+    }
     let form = body.ops_body_result("SMLib intersection curve", || failed("edges", "the body has no solidcore form"))?;
     let (ops, order) = &*form;
-    ops.curve_on_edges(order, &near, e.parameters(), e.interval, tol).map_err(|e| crate::body::ops_failure("SMLib intersection curve: edges", e))
+    ops.curve_on_edges(order, &near, curve, e.interval, tol).map_err(|e| crate::body::ops_failure("SMLib intersection curve: edges", e))
 }
 
 /// The edges among `edges` of `body` that edge `e` (of any body) may lie on within `tol`, part of
