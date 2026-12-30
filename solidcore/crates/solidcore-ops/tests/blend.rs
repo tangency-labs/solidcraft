@@ -55866,6 +55866,158 @@ fn a_round_s_chain_runs_on_along_the_thin_end_of_an_older_round() {
     }
 }
 
+/// solidcraft#43355: two 50 x 60 x 1 plates joined along the Y axis with a slight turn (0.005°
+/// to 0.2°, plus 2° control) share the flat front plane `y = 0`. Rounding the lower front edge
+/// across both plates (or the upper front edge when turned the other way) must build cleanly in
+/// either join order instead of failing with `CornerEdgesNotComputed` at 0.05–0.1°.
+///
+/// Closed-form removed volume for two 50 mm plates bent by `theta` about the Y axis at height
+/// `0.5` from the rounded edge: each unit of straight edge removes `A = r^2 (1 - pi / 4)` with
+/// centroid `z_bar = (5/6 - pi / 4) r^3 / A` inside the plate, so the overlap at the bend reduces
+/// the swept length by `2 (0.5 - z_bar) tan(theta / 2)`, giving
+/// `V = 100 A - 2 tan(theta / 2) (0.5 A - (5/6 - pi / 4) r^3)`.
+#[test]
+fn a_round_across_a_slight_turn_between_two_plates_builds() {
+    use solidcore::blend::fillet_executive::session::FilletSession;
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+
+    all_fixes();
+    let expected_removed = |r: f64, deg: f64| -> f64 {
+        let th = deg.abs().to_radians();
+        let area = r * r * (1.0 - PI / 4.0);
+        let moment = (5.0 / 6.0 - PI / 4.0) * r * r * r;
+        100.0 * area - 2.0 * det::tan(0.5 * th) * (0.5 * area - moment)
+    };
+    let rot = |deg: f64, x: f64, z: f64| {
+        let th = deg.to_radians();
+        [
+            x * det::cos(th) + z * det::sin(th),
+            0.0,
+            -x * det::sin(th) + z * det::cos(th),
+        ]
+    };
+    let make_joined = |deg: f64, swap_order: bool| -> Body {
+        let b1 = make_box([-50.0, 0.0, -0.5], [50.0, 60.0, 1.0]).unwrap();
+        let pts = [
+            rot(deg, 0.0, -0.5),
+            rot(deg, 50.0, -0.5),
+            rot(deg, 50.0, 0.5),
+            rot(deg, 0.0, 0.5),
+        ];
+        let profile: Vec<Curve> = (0..4)
+            .map(|i| Curve::Line {
+                start: pts[i],
+                end: pts[(i + 1) % 4],
+            })
+            .collect();
+        let b2 = extrude(
+            &profile,
+            [0.0, 1.0, 0.0],
+            60.0,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        if swap_order {
+            boolean(b2, b1, BooleanOp::Union).unwrap().unwrap()
+        } else {
+            boolean(b1, b2, BooleanOp::Union).unwrap().unwrap()
+        }
+    };
+
+    for deg in [0.005_f64, 0.01, 0.03, 0.05, 0.1, 0.15, 0.2, 2.0] {
+        for swap_order in [false, true] {
+            let body = make_joined(deg, swap_order);
+            let before = volume(&body);
+            let e_left = nearest_edge(&body, [-5.0, 0.0, -0.5]);
+            let p_right = rot(deg, 5.0, -0.5);
+            let e_right = nearest_edge(&body, [p_right[0], 0.0, p_right[2]]);
+            if deg <= 0.2 {
+                let chain = tangent_chain(&body, None, &[e_left], &[], PI / 360.0).unwrap();
+                assert_eq!(chain.members.len(), 2, "deg={deg} swap={swap_order}");
+            }
+            let made = blend(
+                &body,
+                Blend::Round,
+                &[e_left, e_right],
+                &[0.2, 0.2],
+                &[],
+                Corners::Filled,
+            )
+            .unwrap_or_else(|e| panic!("deg={deg} swap={swap_order}: {e:?}"));
+            assert_eq!(made.made.len(), 2, "deg={deg} swap={swap_order}");
+            let report = body.check(CheckLevel::All).unwrap();
+            assert!(
+                report.is_valid(),
+                "deg={deg} swap={swap_order}: {}",
+                report.text
+            );
+            let removed = before - volume(&body);
+            let want = expected_removed(0.2, deg);
+            assert!(
+                (removed - want).abs() < 1e-5,
+                "deg={deg} swap={swap_order}: removed {removed:.8} vs {want:.8}"
+            );
+        }
+    }
+
+    // Opposite bend direction (negative turn, rounding the top front edge where the plates
+    // overlap) and other radii also build cleanly with the exact removed volume.
+    for (deg, z_edge, r) in [
+        (-0.05_f64, 0.5_f64, 0.2_f64),
+        (-0.1, 0.5, 0.2),
+        (0.05, -0.5, 0.1),
+        (0.1, -0.5, 0.3),
+    ] {
+        let body = make_joined(deg, false);
+        let before = volume(&body);
+        let e_left = nearest_edge(&body, [-5.0, 0.0, z_edge]);
+        let p_right = rot(deg, 5.0, z_edge);
+        let e_right = nearest_edge(&body, [p_right[0], 0.0, p_right[2]]);
+        let made = blend(
+            &body,
+            Blend::Round,
+            &[e_left, e_right],
+            &[r, r],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap_or_else(|e| panic!("deg={deg} z={z_edge} r={r}: {e:?}"));
+        assert_eq!(made.made.len(), 2, "deg={deg} z={z_edge} r={r}");
+        let report = body.check(CheckLevel::All).unwrap();
+        assert!(
+            report.is_valid(),
+            "deg={deg} z={z_edge} r={r}: {}",
+            report.text
+        );
+        let removed = before - volume(&body);
+        let want = expected_removed(r, deg);
+        assert!(
+            (removed - want).abs() < 1e-5,
+            "deg={deg} z={z_edge} r={r}: removed {removed:.8} vs {want:.8}"
+        );
+    }
+
+    // Direct FilletSession at default tolerance (without ops' looser retry) succeeds on the
+    // first pass across 0.03–0.2 degrees.
+    for deg in [0.03_f64, 0.05, 0.1, 0.2] {
+        let body = make_joined(deg, false);
+        let e_left = nearest_edge(&body, [-5.0, 0.0, -0.5]);
+        let p_right = rot(deg, 5.0, -0.5);
+        let e_right = nearest_edge(&body, [p_right[0], 0.0, p_right[2]]);
+        let (mut k, mut brep) = kernel_copy(&body);
+        let chain = [brep.edge_list()[e_left], brep.edge_list()[e_right]];
+        let mut session = FilletSession::new(&mut k, &mut brep).unwrap();
+        session
+            .prepare_constant_radius_edges(&mut k, &chain, 0.2, 1, 1, 1.0)
+            .unwrap();
+        session
+            .do_fillet(&mut k)
+            .unwrap_or_else(|e| panic!("direct FilletSession deg={deg}: {e:?}"));
+    }
+}
+
 /// tangency-labs/solidcraft#43680: a rib 3 high on a plate's side, between two slots 2.5 beside it that end
 /// above its top. A round at the rib's foot wider than those 2.5 ends on the slot's near side. The ball
 /// can also lie on the slot's end, where that is less than its radius above the foot's lower end, and on
