@@ -109,7 +109,7 @@ pub(super) fn texts(d: &Dialog) -> Vec<&str> {
     let Kind::Primitive { cmd, fields, .. } = &d.kind else { return Vec::new() };
     let coil = *cmd == "solid.coil";
     let by = d.extra.get("size_by").and_then(Value::as_str).filter(|_| coil);
-    let drawn = coil && crate::dialogs::sels(d, 0).profiles().first().is_some();
+    let drawn = coil && !crate::dialogs::sels(d, 0).profiles().is_empty();
     let hidden = |key: &str| match key {
         "pitch" => by == Some("height_revolutions"),
         "revolutions" => by == Some("height_pitch"),
