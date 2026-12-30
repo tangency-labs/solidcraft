@@ -567,6 +567,23 @@ impl HeldKernel for NotingKernel {
     }
 }
 
+/// The probe kernel with a fault, for a test of what notices it: every box it makes is this much (mm)
+/// longer along Z than asked for.
+#[derive(Debug)]
+pub struct TallKernel(pub f64);
+
+impl HeldKernel for TallKernel {
+    fn backend(&self) -> BackendId {
+        BackendId(NAME)
+    }
+
+    fn primitive(&self, p: &Primitive) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        let Primitive::Box { a, b } = p else { return None };
+        let made = ProbeBox::new([a.x, a.y, a.z], [b.x, b.y, b.z + self.0])?;
+        Some(Ok(std::sync::Arc::new(made)))
+    }
+}
+
 impl HeldKernel for ProbeKernel {
     fn backend(&self) -> BackendId {
         BackendId(NAME)

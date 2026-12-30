@@ -61,6 +61,9 @@ pub struct OpenSteps {
     again: Option<(Value, solidcraft_kernel::Validation, WorkKernel)>,
     /// The design as that kernel builds it, and what it can't do of it, while solidcore builds it.
     there: Option<(Box<OpenSteps>, Trial)>,
+    /// Why the design could not be read again for solidcore: the open fails with it, as `doc.open`
+    /// does, and does not leave the design on a kernel that can't build it.
+    failed: Option<crate::EngineError>,
 }
 
 impl OpenSteps {
@@ -212,6 +215,7 @@ impl OpenSteps {
             names,
             again: None,
             there: None,
+            failed: None,
         };
         Ok(Some(steps))
     }
@@ -264,8 +268,7 @@ impl OpenSteps {
         Arc::make_mut(&mut self.doc).marker = Some(self.next);
         self.model.evaluate(&self.doc);
         if let Err(e) = self.settle_kernel() {
-            // Read a moment ago, the file can't be read now: the design stays on the kernel it is on.
-            log::warn!("{}: not opened on solidcore: {e}", self.path);
+            self.failed = Some(e);
         }
         !self.done()
     }
@@ -275,6 +278,9 @@ impl OpenSteps {
     pub fn finish(mut self, s: &mut Session) -> Result<Value> {
         while self.again.is_some() || self.there.is_some() {
             self.step();
+        }
+        if let Some(e) = self.failed.take() {
+            return Err(e);
         }
         let runs_on = self.doc.runs_on.clone();
         runs_on.run(|| self.place(s))

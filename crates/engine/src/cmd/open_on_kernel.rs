@@ -7,9 +7,11 @@ use std::borrow::Borrow;
 use std::collections::BTreeSet;
 
 use solidcraft_doc::kernel_stamp::{Finding, InsteadOf, KeptOnSolidcore, RunsOn};
+use solidcraft_doc::progress::cancelled;
 use solidcraft_doc::{Document, Model, SavedModel};
 use solidcraft_kernel::held_kernel::{WorkKernel, for_designs, route_for_a_cache};
 
+use super::open_saved_model::shapes_other_than;
 use crate::Session;
 
 /// What an open reads and builds of a design, before it takes a session's place.
@@ -31,7 +33,8 @@ impl<T> Built for (Session, T) {
 
 /// `open`, which reads and builds a design on the kernel it is given, on the one the design is to run
 /// on. It is run a second time, on solidcore, where a step fails on the designs' kernel or a body comes
-/// out otherwise than in `saved`, the model solidcore left in the design's file. The design stays on
+/// out otherwise than in `saved`, the model solidcore left in the design's file, or than solidcore builds
+/// it where there is no such model. The design stays on
 /// the designs' kernel all the same if it was last saved there, and a step that fails on both kernels
 /// is no reason to leave it. One the design says it can't be built on (`known`) is not tried.
 ///
@@ -57,34 +60,47 @@ pub(super) fn on_its_kernel<T: Built, E, S: Borrow<SavedModel>>(
     Ok(here)
 }
 
-/// What the designs' kernel can't do of a design: the reason to build it on solidcore.
+/// A design built on the designs' kernel that solidcore has to build too: what that kernel can't do of
+/// it, or nothing where only solidcore's build can tell.
 pub(super) struct Trial(InsteadOf);
 
 impl Trial {
-    /// Of `doc`, built as `model` on `kernel`; `None` where the design stays there.
+    /// Of `doc`, built as `model` on `kernel`; `None` where the design stays there. A design whose
+    /// shapes there is nothing to compare with (no saved model, a signed file, a model too old or saved
+    /// while its checks ran) is built on solidcore as well, and so is one whose open was cancelled.
     pub(super) fn of<S: Borrow<SavedModel>>(kernel: &WorkKernel, doc: &Document, model: &Model, saved: impl Fn() -> Option<S>) -> Option<Trial> {
-        if doc.kernel.as_ref().is_some_and(|saved| saved.is_first(kernel.name())) || solidcraft_doc::progress::cancelled() {
+        if doc.kernel.as_ref().is_some_and(|saved| saved.is_first(kernel.name())) {
             return None;
         }
+        let trial = |steps, bodies| Some(Trial(InsteadOf { kernel: kernel.name(), version: kernel.version(), known: false, steps, bodies }));
+        if cancelled() {
+            return trial(Vec::new(), Vec::new());
+        }
         let steps = failing(model);
-        let bodies = if steps.is_empty() { other_shapes(doc, model, saved) } else { Vec::new() };
-        (!steps.is_empty() || !bodies.is_empty()).then_some(Trial(InsteadOf {
-            kernel: kernel.name(),
-            version: kernel.version(),
-            known: false,
-            steps,
-            bodies,
-        }))
+        if !steps.is_empty() {
+            return trial(steps, Vec::new());
+        }
+        match other_shapes(doc, model, saved) {
+            Some(bodies) if bodies.is_empty() => None,
+            bodies => trial(steps, bodies.unwrap_or_default()),
+        }
     }
 
     /// What the design runs on once solidcore built it, as `here`; `None` where it stays on the
-    /// designs' kernel, on which it is `doc`, built as `there`.
+    /// designs' kernel, on which it is `doc`, built as `there`. Cancelled, neither build is whole and
+    /// nothing is known of the kernel: the design runs on solidcore, and the next open tries again.
     pub(super) fn settle<S: Borrow<SavedModel>>(self, here: &Model, doc: &Document, there: &Model, saved: impl Fn() -> Option<S>) -> Option<RunsOn> {
+        if cancelled() {
+            return Some(RunsOn::only(WorkKernel::solidcore()));
+        }
         let Trial(mut instead) = self;
         let still: BTreeSet<u64> = failing(here).into_iter().map(|step| step.feature).collect();
         instead.steps.retain(|step| !still.contains(&step.feature));
         if instead.steps.is_empty() && instead.bodies.is_empty() {
-            instead.bodies = other_shapes(doc, there, saved);
+            instead.bodies = other_shapes(doc, there, saved).unwrap_or_else(|| {
+                let built = here.results.iter().filter(|r| !r.skipped && r.error.is_none()).map(|r| r.id).collect();
+                WorkKernel::solidcore().run(|| shapes_other_than((&here.state(), &built), there, doc))
+            });
         }
         (!instead.steps.is_empty() || !instead.bodies.is_empty()).then(|| RunsOn::solidcore_instead(instead))
     }
@@ -96,10 +112,11 @@ fn failing(model: &Model) -> Vec<Finding> {
     failed.filter_map(|r| Some(Finding { feature: r.id, name: r.name.clone(), why: r.error.clone()? })).collect()
 }
 
-/// The bodies of `doc`, built as `model`, that solidcore saved with another shape. `saved` is read, and
-/// both are measured, as solidcore's work: it decides no shape.
-fn other_shapes<S: Borrow<SavedModel>>(doc: &Document, model: &Model, saved: impl Fn() -> Option<S>) -> Vec<Finding> {
-    WorkKernel::solidcore().run(|| saved().map(|saved| super::open_saved_model::other_shapes(saved.borrow(), model, doc)).unwrap_or_default())
+/// The bodies of `doc`, built as `model`, that solidcore saved with another shape; `None` where it left
+/// nothing to compare with. `saved` is read, and both are measured, as solidcore's work: it decides no
+/// shape.
+fn other_shapes<S: Borrow<SavedModel>>(doc: &Document, model: &Model, saved: impl Fn() -> Option<S>) -> Option<Vec<Finding>> {
+    WorkKernel::solidcore().run(|| super::open_saved_model::other_shapes(saved()?.borrow(), model, doc))
 }
 
 /// The model solidcore left in the design file at `path`, for [`on_its_kernel`].
