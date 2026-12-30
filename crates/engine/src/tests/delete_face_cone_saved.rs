@@ -66,7 +66,8 @@ fn a_hole_filled_over_its_chamfer_stays_as_saved_and_is_never_filled_again() {
     run(&mut s, "doc.open", json!({"path": path}));
     assert!(rel(of(&mut s, "Plate"), 24000.0) < 1e-6, "shown as saved");
     let said = s.settle_recheck(true).join(" ");
-    let refused = said.contains("DeleteFace1") && said.contains("no longer builds");
+    // A step whose work the kept plate still has is said so.
+    let refused = said.contains("DeleteFace1 can't be rebuilt in this version");
     if refused {
         assert!(said.contains("the conical face at") && said.contains("Select it too if it should go"), "{said}");
     } else {

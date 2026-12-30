@@ -2164,4 +2164,3 @@ these ends only, where Run on was refused.
 - **Now:** that check reads the design with the names it was saved with.
 - **Decided:** this port, 2026-12-30.
 - **Tests:** doc `a_step_that_evaluates_a_design_names_merged_sides_as_it_was_saved`; engine `a_round_on_a_side_0_69_0_named_after_the_line_between_its_two_lines_is_rebuilt`, `a_round_of_0_69_0_on_a_merged_side_is_made_again_when_the_side_is_named_after_another_line`.
-- **Tests:** kernel `a_round_longer_than_both_legs_is_refused_and_names_the_one_that_fits`, `a_round_longer_than_one_leg_builds`, `a_face_level_with_a_leg_elsewhere_does_not_let_a_round_past_both_legs_through`, `a_round_that_rolls_on_from_the_wall_onto_its_rounded_top_builds`, `an_outside_round_past_both_far_edges_still_builds`, `a_chamfer_and_a_chord_round_longer_than_both_legs_are_cut_off_at_both_ends`.
