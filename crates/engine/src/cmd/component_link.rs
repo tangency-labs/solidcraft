@@ -8404,7 +8404,7 @@ fn replace_step_file(s: &mut Session, p: &Value, comp: u64, link: &DesignLink) -
     }
     let geometry_changed = !old.zip(source(s)).is_some_and(|(old, new)| same_import_source(&old, &new));
     if geometry_changed {
-        let built_on = features_on_numbered_faces(s, feature);
+        let built_on = features_on_file_places(s, feature);
         if !built_on.is_empty() {
             warnings.push(format!(
                 "a STEP file names no faces, so {} found the faces by their place in the file, which the new file can list in another order: check what is built on them",
@@ -8441,7 +8441,7 @@ fn replace_step_file(s: &mut Session, p: &Value, comp: u64, link: &DesignLink) -
 
 /// The working features of the design that name a face of Import feature `import`, or an edge of
 /// one, by its place in the file (`F<import>:face:<k>`): the file gave its faces no names.
-fn features_on_numbered_faces(s: &Session, import: u64) -> Vec<String> {
+fn features_on_file_places(s: &Session, import: u64) -> Vec<String> {
     let numbered = format!("F{import}:face:");
     let failing = |id: u64| s.model.result(id).is_some_and(|r| r.error.is_some());
     s.doc
