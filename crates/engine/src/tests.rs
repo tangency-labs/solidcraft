@@ -3825,6 +3825,7 @@ mod surface_offset_far_saved;
 mod surface_pick_near_edge_end_saved;
 mod surface_pick_on_seam_saved;
 mod surface_sweep_corner_saved;
+mod sweep_beside_short_piece_saved;
 mod sweep_into_itself;
 mod tab_slot_moved_saved;
 mod tangent_split_refused_saved;
