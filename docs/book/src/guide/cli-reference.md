@@ -185,6 +185,36 @@ prints a plain array.
 cargo run --release -p solidcraft-cli -- run examples/bracket.json --profile
 ```
 
+### Read a wall at one point
+
+Use `run --results` with this script in a new millimetre design. With MCP, pass each object
+to `execute` in order. The last two calls read the same point on the underside of a 2 mm plate.
+
+```json
+[
+  {"command":"solid.box","params":{"length":10,"width":10,"height":2,"body_name":"Plate"}},
+  {"command":"inspect.value_at","params":{"body":"Plate","at":[5,5,0],"values":["thickness","overhang"]}},
+  {"command":"inspect.value_at","params":{"body":"Plate","at":[5,5,0],"values":["overhang"],"direction":[0,0,-1]}}
+]
+```
+
+The first reading gives `thickness_mm` of 2 and `overhang_deg` of 90. The underside rests
+on the build plate, so `on_build_plate` is true and `overhang` is false. The plate level
+comes from the lowest visible geometry along the build direction. Reversing that direction
+makes the same face point up (−90°). Vertical walls read 0°. Only points off the plate
+and strictly beyond the angle limit plus its allowance count as overhanging.
+
+The command reads the nearest exact face at the supplied world point in mm. It also accepts
+`draft` and `curvature` in the same `values` list. The draft `pull` is independent of the build
+direction. A missing measurement is omitted and explained in `note`. A measured zero stays
+zero, as for a ball touching a sharp convex edge.
+
+Each option overrides the matching active analysis for this call alone. With no matching
+analysis, thickness uses `method: "ray"` along the inward normal and `edge_margin: 0`.
+Use `"ball"` for the inscribed diameter or a margin such as `"0.2 mm"` to exclude points
+near sharp convex edges. Overhang defaults to `direction: "Z"`, `angle: 45` and
+`angle_tolerance_deg: 0`. Both angles are in degrees from 0 to 90.
+
 ## A design as a script
 
 A design's history turns into a script that rebuilds it, which makes a bug that only shows

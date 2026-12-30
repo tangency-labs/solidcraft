@@ -515,6 +515,10 @@ fn copy_session_for_read(session: &solidcraft_engine::Session, id: &'static str)
         copy.pending_poses.clone_from(&session.pending_poses);
         copy.drag_preview.clone_from(&session.drag_preview);
     }
+    // Point measurements default to the active analysis settings, even off the window thread.
+    if id == "inspect.value_at" {
+        copy.analysis = session.analysis;
+    }
     // It measures cut faces of the section on show.
     if id == "inspect.measure" {
         copy.cut_as(session);
@@ -3987,6 +3991,17 @@ mod tests {
         let next = rows[0]["next"].as_array().unwrap();
         assert_eq!(next.len(), 2, "the import and the hole: {next:?}");
         assert!(next.iter().all(|n| n.as_str().is_some_and(|n| !n.is_empty())), "{next:?}");
+    }
+
+    #[test]
+    fn point_reads_keep_the_build_direction_on_a_worker() {
+        let mut s = solidcraft_engine_app::session();
+        s.execute("solid.box", &json!({"length":10,"width":10,"height":2,"body_name":"Plate"})).unwrap();
+        s.execute("inspect.overhang", &json!({"direction":[0,0,-1]})).unwrap();
+        let mut copy = copy_session_for_read(&s, "inspect.value_at");
+        let r = copy.execute("inspect.value_at", &json!({"body":"Plate","at":[5,5,2],"values":["overhang"]})).unwrap();
+        assert_eq!(r["overhang_deg"], 90.0);
+        assert_eq!(r["on_build_plate"], true);
     }
 
     /// A part that a drag or a previewed motion shows elsewhere is read there, on a copy too.

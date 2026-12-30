@@ -72,18 +72,11 @@ pub struct FaceReport {
 /// A mesh body or an invalid build direction, angle, tolerance or plate level.
 pub fn report_body(body: &Body, settings: Settings, plate_level: f64) -> Result<BodyReport> {
     body.require_brep("overhang measurement")?;
-    let Some(direction) = settings.direction.normalized() else {
-        return Err(KernelError::Invalid("overhang requires a finite nonzero build direction".into()));
-    };
-    if !(0.0..=90.0).contains(&settings.angle_deg) || !(0.0..=90.0).contains(&settings.angle_tolerance_deg) || !plate_level.is_finite() {
-        return Err(KernelError::Invalid("overhang requires finite angles in 0…90 degrees and a finite plate level".into()));
-    }
-    let limit = settings.effective_angle_deg().to_radians();
+    let cut = Cut::new(settings, plate_level)?;
     let mut report = BodyReport::default();
-    if limit >= std::f64::consts::FRAC_PI_2 {
+    if cut.limit >= std::f64::consts::FRAC_PI_2 {
         return Ok(report);
     }
-    let cut = Cut { direction, limit, plate_level };
     for face in 0..body.face_count() {
         match report_face(body, face, cut) {
             Ok(Some(row)) => report.faces.push(row),
@@ -102,6 +95,25 @@ struct Cut {
 }
 
 impl Cut {
+    fn new(settings: Settings, plate_level: f64) -> Result<Self> {
+        let Some(direction) = settings.direction.normalized() else {
+            return Err(KernelError::Invalid("overhang requires a finite nonzero build direction".into()));
+        };
+        if !(0.0..=90.0).contains(&settings.angle_deg) || !(0.0..=90.0).contains(&settings.angle_tolerance_deg) || !plate_level.is_finite() {
+            return Err(KernelError::Invalid("overhang requires finite angles in 0…90 degrees and a finite plate level".into()));
+        }
+        let limit = settings.effective_angle_deg().to_radians();
+        Ok(Self { direction, limit, plate_level })
+    }
+
+    fn sample(self, point: [f64; 3], normal: [f64; 3]) -> PointSample {
+        let angle = self.angle(normal);
+        let height = Vec3::new(point[0], point[1], point[2]).dot(self.direction);
+        let angle_margin = angle - (self.limit + ANGLE_ROUNDOFF);
+        let height_margin = (height - self.plate_level) - PLATE_TOLERANCE_MM;
+        PointSample { angle, height, angle_margin, height_margin }
+    }
+
     fn angle(self, normal: [f64; 3]) -> f64 {
         let n = Vec3::new(normal[0], normal[1], normal[2]);
         (-n.dot(self.direction)).det_atan2(n.cross(self.direction).len())
@@ -118,7 +130,47 @@ fn cone_roundoff(body: &Body, face: usize, axis: Vec3, half_angle: f64) -> f64 {
     if width > 0.0 && size.is_finite() { (ANGLE_ROUNDOFF * (1.0 + size / width)).min(MAX_CONE_ROUNDOFF) } else { ANGLE_ROUNDOFF }
 }
 
-fn report_face(body: &Body, face: usize, cut: Cut) -> std::result::Result<Option<FaceReport>, ()> {
+struct PointSample {
+    angle: f64,
+    height: f64,
+    angle_margin: f64,
+    height_margin: f64,
+}
+
+/// A surface point, classified with the same angle and plate cutoffs as the area report.
+#[derive(Debug)]
+pub struct PointReading {
+    pub angle_deg: f64,
+    pub on_build_plate: bool,
+    pub overhang: bool,
+}
+
+/// Read a point and its outward unit normal on the given exact face.
+///
+/// # Errors
+/// Invalid build settings, plate level or non-finite point or normal.
+pub fn read_point(body: &Body, face: usize, point: [f64; 3], normal: [f64; 3], settings: Settings, plate_level: f64) -> Result<PointReading> {
+    let cut = Cut::new(settings, plate_level)?;
+    let PointSample { angle, angle_margin, height_margin, .. } = cut.sample(point, normal);
+    if !(angle_margin.is_finite() && height_margin.is_finite()) {
+        return Err(KernelError::Invalid("overhang requires a finite point and normal".into()));
+    }
+    let coverage = face_coverage(body, face, cut);
+    let on_build_plate = height_margin <= 0.0 || matches!(coverage, Coverage::OnPlate);
+    let overhang = !on_build_plate && angle_margin > 0.0 && !matches!(coverage, Coverage::WithinLimit);
+    Ok(PointReading { angle_deg: angle.to_degrees() + 0.0, on_build_plate, overhang })
+}
+
+enum Coverage {
+    WithinLimit,
+    OnPlate,
+    Entire,
+    Sample,
+}
+
+/// First rule out faces whose normals never exceed the limit. A point on such a face
+/// can still have a measurable angle, even though no part of the face enters the report.
+fn face_coverage(body: &Body, face: usize, cut: Cut) -> Coverage {
     let surface = face_surface(body, face);
     // A cone at the limit is at it all over: it is compared once, by its own angle. Its samples
     // scatter about the limit by the same rounding, so some of them would count (#41974).
@@ -128,11 +180,11 @@ fn report_face(body: &Body, face: usize, cut: Cut) -> std::result::Result<Option
     };
     let bounds = body.face_normal_angle_interval_on_rounds(face, cut.direction).ok().flatten();
     if bounds.is_some_and(|[_, high]| high <= std::f64::consts::FRAC_PI_2 + cut.limit + roundoff) {
-        return Ok(None);
+        return Coverage::WithinLimit;
     }
     let plane = body.face_plane_normal(face).ok().flatten();
     if plane.is_some_and(|normal| cut.angle(normal.value) <= cut.limit + ANGLE_ROUNDOFF) {
-        return Ok(None);
+        return Coverage::WithinLimit;
     }
     // A full cylinder may have no proved normal cone, yet all its normals are perpendicular
     // to its axis. The acute tilt of the axis from the build direction bounds the overhang; a
@@ -147,7 +199,7 @@ fn report_face(body: &Body, face: usize, cut: Cut) -> std::result::Result<Option
     {
         let tilt = axis.cross(cut.direction).len().det_atan2(axis.dot(cut.direction).abs());
         if tilt + half_angle <= cut.limit + roundoff {
-            return Ok(None);
+            return Coverage::WithinLimit;
         }
     }
 
@@ -159,12 +211,19 @@ fn report_face(body: &Body, face: usize, cut: Cut) -> std::result::Result<Option
             Vec3::new(x, y, z).cross(cut.direction).len() <= ANGLE_ROUNDOFF
         })
         .and_then(|_| body.face_square_level(face, cut.direction, Vec3::ZERO).ok().flatten());
-    if let Some(square) = square
-        && square.level - cut.plate_level <= PLATE_TOLERANCE_MM.max(square.tolerance)
-    {
-        return Ok(None);
+    match square {
+        Some(s) if s.level - cut.plate_level <= PLATE_TOLERANCE_MM.max(s.tolerance) => Coverage::OnPlate,
+        Some(_) => Coverage::Entire,
+        None => Coverage::Sample,
     }
-    let full_area = square.and_then(|_| body.face_area(face).ok().flatten());
+}
+
+fn report_face(body: &Body, face: usize, cut: Cut) -> std::result::Result<Option<FaceReport>, ()> {
+    let full_area = match face_coverage(body, face, cut) {
+        Coverage::WithinLimit | Coverage::OnPlate => return Ok(None),
+        Coverage::Entire => body.face_area(face).ok().flatten(),
+        Coverage::Sample => None,
+    };
     let measurement = body.with_trimmed_face(face, |surface| {
         let mut samples = Samples::default();
         let area = if let Some(area) = full_area {
@@ -257,11 +316,8 @@ struct Eval {
 impl Sample {
     fn qualified(surface: &dyn TrimmedFace, cut: Cut, uv: [f64; 2]) -> Option<(Option<Self>, Eval)> {
         let value = surface.sample(uv)?;
-        let angle = cut.angle(value.normal);
         let p = value.point;
-        let height = Vec3::new(p[0], p[1], p[2]).dot(cut.direction);
-        let angle_margin = angle - (cut.limit + ANGLE_ROUNDOFF);
-        let height_margin = (height - cut.plate_level) - PLATE_TOLERANCE_MM;
+        let PointSample { angle, height, angle_margin, height_margin } = cut.sample(p, value.normal);
         let passes = angle_margin > 0.0 && height_margin > 0.0;
         let margin = angle_margin.min(height_margin);
         if !(value.jacobian.is_finite() && margin.is_finite()) {

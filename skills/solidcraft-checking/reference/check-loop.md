@@ -65,6 +65,8 @@ Before the first build call, write a table: what must be true, the command that 
 - `inspect.overhang.report {"angle":45}` for 3D printing; `body.print_faces` before an STL or 3MF export.
 - `inspect.draft {"pull":[0,0,1],"angle":1}` shades the view only and answers no numbers: use it to look, and read a face's draft with `inspect.value_at`.
 - `inspect.value_at {"body":..., "at":[x,y,z], "values":["draft","curvature"], "pull":[0,0,1]}`: the exact `draft_deg` and `curvature` (`min_radius_mm`) of the face at that point.
+- `inspect.value_at {"body":"Plate","at":[5,5,0],"values":["thickness","overhang"],"method":"ray","direction":"Z"}` reads `thickness_mm` and signed `overhang_deg` at the same point. An underside reads +90°. Check `overhang` for the limit test and `on_build_plate` for plate contact. Read `note` when a requested number is absent. A measured zero is valid.
+- Omitted options use the matching active analysis settings. To make a check independent of them, also set `edge_margin`, `angle` and `angle_tolerance_deg`.
 
 Screenshots are for the user to look at. They are not checks: a part can look right and be 0.5 mm off, or collide at one step of 72.
 
