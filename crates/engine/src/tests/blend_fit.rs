@@ -1487,6 +1487,40 @@ fn slot_mouth_rounds_0_69_0_refused_build_when_opened() {
     assert!(rel(volume(&mut s), saved) < 1e-9, "the plate before the rounds is as saved: {}", volume(&mut s));
 }
 
+/// `slot-mouth-rounds-reduced-0.77.0.sc`, saved by SolidCraft 0.77.0 (`solidcraft-cli run --save`): a
+/// plate 20 x 40 x 10 and a wall 20 x 20 x 10 on its back half, both cut off by the plane x = 0,
+/// the side of a slot. The wall's upright edge there is rounded 2. Then the plate's edge at the slot
+/// and the foot of the wall are rounded 3, set to reduce to fit. 0.77.0 could not end the plate's
+/// round on both the upright's round and the wall behind it (tangency-labs/solidcore#3750), and
+/// made both rounds 2.
+///
+/// The plate's round takes `20 (1 - π/4) r²` before the wall and, behind its front, the integral of
+/// its depth times the upright's round's distance from that front: `(5/3 - π/2) 2³` at r = 2 and
+/// 1.375479751 at r = 3 (Simpson's rule). The round along the foot is `20 - r` long and adds
+/// `(1 - π/4) r²` per length. The design opens as saved and, built again, keeps the radius it was
+/// saved with. An edit of the radius says that the rounds now get the size asked for, and at 3
+/// again they do.
+#[test]
+fn slot_mouth_rounds_reduced_by_0_77_0_open_as_saved_and_get_their_radius_once_edited() {
+    let section = 1.0 - PI / 4.0;
+    let part = 12000.0 - section * 4.0 * 10.0;
+    let rounds = |r: f64, behind: f64| section * r * r * 20.0 + behind - section * r * r * (20.0 - r);
+    let saved = part - rounds(2.0, (5.0 / 3.0 - PI / 2.0) * 8.0);
+    let rebuilt = part - rounds(3.0, 1.375_479_751);
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/slot-mouth-rounds-reduced-0.77.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert!(rel(volume(&mut s), saved) < 1e-8, "shown as saved: {} against {saved}", volume(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.is_empty(), "{said}");
+    assert!(rel(volume(&mut s), saved) < 1e-8, "built again: {} against {saved}", volume(&mut s));
+    let edited = run(&mut s, "timeline.edit", json!({"feature": "Mouth rounds", "set": {"radius": "2.5 mm"}}));
+    assert!(edited["note"].as_str().is_some_and(|n| n.contains("had kept the smaller radius it was saved with")), "{edited}");
+    run(&mut s, "timeline.edit", json!({"feature": "Mouth rounds", "set": {"radius": "3 mm"}}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    assert!(rel(volume(&mut s), rebuilt) < 1e-8, "at 3 mm: {} against {rebuilt}", volume(&mut s));
+}
+
 /// What a round of radius `r` along the foot of a square-walled boss adds, the walls `perimeter`
 /// long and meeting at `corners` equal turns: at a distance x from the wall it stands
 /// `h = r - sqrt(r² - (r - x)²)` high along `perimeter + 2 x corners tan(turn / 2)`, so

@@ -1,0 +1,1 @@
+blend: a round whose end runs on smoothly from one face into the next ends on both; it left a sharp wedge there, was reduced to fit or was refused (tangency-labs/solidcore#3750)
