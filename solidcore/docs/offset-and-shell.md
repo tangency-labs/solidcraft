@@ -1462,6 +1462,10 @@ stitch:
    on, `spaces_the_sheet_grows_into` names the wall: the regions on the sheet's thickened side and
    such corner spaces. Where any other space is closed (walls that meet over a hollow), the sheet
    is refused.
+   A sheet refused so is moved by the thickness and thickened back (`thicken_back_from_moved` in
+   ops). The moved sheet has a short free edge at a crease that is not square to its side edges, and
+   the wall on it can stand past the sheet as it was given: `wall_stands_past_sheet` finds the
+   corner that shows it, and that wall is not taken.
 5. **A solid** goes to `shell_difference`: an inset is the input minus the offset, an outset the
    offset minus the input, by the manifold boolean configured with the input's tolerance and 20°
    (`configure_operands`).

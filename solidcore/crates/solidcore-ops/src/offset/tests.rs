@@ -22502,6 +22502,50 @@ fn upright_walls_with_sloping_rims_thicken_to_both_sides() {
     }
 }
 
+/// solidcraft#43956: the first two walls of its sheet, x, z = (0, 14.83), (9.67, 0), (47.54, 0),
+/// moved by 1.86 and thickened back. Cut square, or moved into the fold, the wall stands on the
+/// sheet. Cut at the slant y = -17.61 - 0.19 x - 0.01 z and moved to the outside, the two moved
+/// walls end 0.29 apart at the fold, and the wall made back over that step stands past the fold:
+/// straight back from the taller one's corner is 1.86 tan(56.9 / 2 degrees) = 1.0076 on in its
+/// plane, and 1.0076 sin(56.9 degrees) = 0.844 off the other wall. So just one side of the slanted
+/// sheet is found out, whichever way the sheet faces.
+///
+/// The wall made straight from the sheet has its corners on the sheet and on the moved one alone, so
+/// it is never found out.
+#[test]
+fn a_wall_made_back_from_a_moved_sheet_is_found_past_a_slanted_fold() {
+    all_fixes();
+    let profile = [[0.0, 14.83], [9.67, 0.0], [47.54, 0.0]];
+    for (what, slant, expected) in [("square", 0.0, 0), ("slanted", 1.0, 1)] {
+        let low = profile.map(|[x, z]: [f64; 2]| [x, -35.22, z]);
+        let high = profile.map(|[x, z]: [f64; 2]| [x, -17.61 - slant * (0.19 * x + 0.01 * z), z]);
+        let mut past = Vec::new();
+        for t in [1.86, -1.86] {
+            let sheet = flat_walls(&low, &high);
+            let stands =
+                session::with_body("the wall back from the moved sheet", &sheet, |k, b| {
+                    let mut moved = super::construct_offset_sheet(
+                        k,
+                        b,
+                        t,
+                        &super::ConstructionOptions::default(),
+                    )?;
+                    let direct = super::shell_brep_full(k, b, t, &[])?;
+                    let made = super::shell_brep_full(k, &moved, -t, &[])?;
+                    let wrong = super::wall_stands_past_sheet(k, &direct, &mut moved, b, -t)?;
+                    let stands = super::wall_stands_past_sheet(k, &made, &mut moved, b, -t)?;
+                    Ok([wrong, stands].map(usize::from).to_vec())
+                })
+                .unwrap_or_else(|e| panic!("{what}, by {t}: {e:?}"));
+            assert_eq!(stands[0], 0, "{what}, by {t}: the direct wall");
+            if stands[1] == 1 {
+                past.push(t);
+            }
+        }
+        assert_eq!(past.len(), expected, "{what}: past the sheet by {past:?}");
+    }
+}
+
 /// #38064, the report's loft: from the square of side 20 on z = 0 to the one of side 22 on
 /// z = 20 that shares its corner at the origin. Two walls are upright and two lean by 0.1.
 ///

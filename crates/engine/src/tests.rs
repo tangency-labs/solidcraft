@@ -3830,6 +3830,7 @@ mod sweep_beside_short_piece_saved;
 mod sweep_into_itself;
 mod tab_slot_moved_saved;
 mod tangent_split_refused_saved;
+mod thicken_slanted_trim_saved;
 mod thickened_bent_tube_end;
 mod thickened_large_disc_saved;
 mod thickened_loft_steps_saved;

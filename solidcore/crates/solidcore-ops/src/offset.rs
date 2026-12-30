@@ -34,7 +34,7 @@ use solidcore::heal::curve_cusps::heal_short_ended_trims;
 use solidcore::mass::integrator::properties::brep_volume_default;
 use solidcore::offset::construction::extract::ConstructionOptions;
 use solidcore::offset::construction::extract_sheet::{
-    carry_edge_attributes, construct_offset_sheet,
+    carry_edge_attributes, construct_offset_sheet, wall_stands_past_sheet,
 };
 use solidcore::offset::construction::mitres::sheet_meets_sharply;
 use solidcore::offset::draft::definition::plane_draft;
@@ -2439,7 +2439,8 @@ fn thicken_half(
 /// by as much (tangency-labs/solidcraft#37149: where a sharp seam is not square to the sheet's
 /// side edges, the moved sheet has the short edge at the seam's end that the direct thicken has
 /// no wall on). Only for a sheet that turns sharply. `true` where `b` is now the closed solid;
-/// `false` where this way gives none either, for the caller's own refusal.
+/// `false` where this way gives none either, or one that stands past the sheet at a crease that
+/// turns the other way ([`wall_stands_past_sheet`]), for the caller's own refusal.
 ///
 /// # Errors
 /// Cancellation, and those of the sharpness test's topology and of closing the result.
@@ -2455,7 +2456,7 @@ fn thicken_back_from_moved(
         Err(e) if e.is_cancelled() => return Err(e),
         Ok(false) | Err(_) => return Ok(false),
     }
-    let moved = match construct_offset_sheet(k, b, thickness, &ConstructionOptions::default()) {
+    let mut moved = match construct_offset_sheet(k, b, thickness, &ConstructionOptions::default()) {
         Ok(moved) => moved,
         Err(e) if e.is_cancelled() => return Err(e),
         Err(_) => return Ok(false),
@@ -2467,6 +2468,12 @@ fn thicken_back_from_moved(
     let back = -thickness;
     match shell_brep_full(k, &moved, back, &[]) {
         Ok(mut made) => {
+            // (solidcraft#43956) a closed solid all the same, but not this sheet's wall
+            match wall_stands_past_sheet(k, &made, &mut moved, b, back) {
+                Ok(true) => return Ok(false),
+                Err(e) if e.is_cancelled() => return Err(e),
+                Ok(false) | Err(_) => {}
+            }
             // (the moved sheet's edges are new and carry nothing of `b`'s, so without this
             // the walls would not be known by the edges they stand on)
             carry_edge_attributes(k, b, &mut made)?;

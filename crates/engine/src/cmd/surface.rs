@@ -19660,6 +19660,62 @@ mod tests {
         }
     }
 
+    /// #43956: a sheet of three flat walls, a fold of 56.9 degrees and beside it a turn of 0.18, cut
+    /// at a slant and thickened by `t` = 1.86. It came out 0.1332 mm³ too large on the outside of the
+    /// fold: one wall ran on past the mitre there, over the end of the wall beside it.
+    ///
+    /// By hand, a wall of length `L` along the profile, `w` wide at its start and `w + g L` at its end:
+    /// `s` along it and `h` off it, its part runs from `s = a h` to `s = L + b h` between the mitres,
+    /// `a` and `b` plus or minus the tangent of half the turn at that end (0 at a free end), and
+    /// ends square to the wall, so it is `w + g s` wide at every `h`. Its volume is the integral
+    /// `t (w L + g L²/2) + t²/2 ((w + g L) b - w a) + g t³/6 (b² - a²)`. The width at `(x, z)` is
+    /// `17.61 - 0.19 x - 0.01 z`. The three walls hold 561.9514 + 872.4057 + 93.0627 = 1527.4198
+    /// outside the fold and 532.3895 + 842.8911 + 93.1101 = 1468.3907 inside it.
+    ///
+    /// Mirrored and turned the sheet holds the same. A turn of 5 degrees, one of 0.04 and one of 0.18
+    /// the other way are its neighbours, by the same integral.
+    #[test]
+    fn thicken_a_slanted_sheet_with_a_fold_beside_a_slight_turn() {
+        type Placed = fn([f64; 3]) -> [f64; 3];
+        let same: Placed = |at: [f64; 3]| at;
+        let mirrored: Placed = |[x, y, z]: [f64; 3]| [-x, y, z];
+        let turned: Placed = |[x, y, z]: [f64; 3]| [z, x, y];
+        let cases: [(&str, Placed, f64, [f64; 2]); 6] = [
+            ("as reported", same, -0.02, [1_468.390_724, 1_527.419_829]),
+            ("mirrored", mirrored, -0.02, [1_468.390_724, 1_527.419_829]),
+            ("turned", turned, -0.02, [1_468.390_724, 1_527.419_829]),
+            ("5 degrees", same, -0.55, [1_470.030_403, 1_526.556_136]),
+            ("0.04 degrees", same, -0.004, [1_468.351_474, 1_527.456_303]),
+            ("the other way", same, 0.02, [1_468.293_737, 1_527.512_151]),
+        ];
+        let mut wrong = Vec::new();
+        for (what, placed, end, want) in cases {
+            let mut s = Session::default();
+            let plane = json!({"origin": [0, 0, 0], "x_dir": placed([1.0, 0.0, 0.0]), "y_dir": placed([0.0, 0.0, 1.0])});
+            run(&mut s, "sketch.create", json!({"plane": plane, "name": "S"}));
+            run(&mut s, "sketch.line", json!({"points": [[0, 14.83], [9.67, 0], [47.54, 0], [53.81, end]], "closed": false}));
+            run(&mut s, "sketch.finish", json!({}));
+            // (a mirrored plane's normal is turned round, so the sheet is drawn to the other side)
+            let distance = if what == "mirrored" { -35.22 } else { 35.22 };
+            run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": ["l1", "l2", "l3"], "distance": distance, "body_name": "B"}));
+            let cut = json!({"origin": placed([0.0, -17.61, 0.0]), "normal": placed([0.19, 1.0, 0.01])});
+            run(&mut s, "surface.trim", json!({"body": "B", "plane": cut, "keep": placed([23.77, -31.698, 0.0])}));
+            for (t, name, want) in [(-1.86, "Down", want[0]), (1.86, "Up", want[1])] {
+                // (two of the neighbours are refused, as they were before: a corner of theirs fits its
+                // faces only to 0.012 mm, more than a body's 0.01)
+                if (what, name) == ("mirrored", "Down") || (what, name) == ("the other way", "Up") {
+                    continue;
+                }
+                run(&mut s, "surface.thicken", json!({"bodies": ["B"], "thickness": t, "body_name": name}));
+                let got = volume(&s, name);
+                if (got - want).abs() >= 1e-6 * want {
+                    wrong.push(format!("{what}, {t}: {got}, not {want}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
     /// A spiral wall of one face, 2.5 turns 4 apart and 10 tall, stitched beside a flat sheet far from
     /// it. Thickened by 2.2 to one side the turns stay 1.8 apart, so a turn's moved skin is nearer the
     /// next turn's back than its own face: that is no wall inside out (#39232), and both sheets keep

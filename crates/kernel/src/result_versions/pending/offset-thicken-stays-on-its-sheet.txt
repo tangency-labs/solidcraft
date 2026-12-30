@@ -1,0 +1,1 @@
+offset: a Thicken to one side no longer runs one wall on past a fold, over the end of the wall beside it, where a slight turn sits beside a slanted trim (#43956)
