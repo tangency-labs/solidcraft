@@ -387,7 +387,7 @@ fn a_round_saved_without_a_number_is_found_on_its_piece_of_a_rim() {
     for name in ["P", "P (1)"] {
         run(&mut s, "surface.unstitch", json!({"body": name}));
     }
-    let sheets: Vec<String> = s.state.bodies.iter().map(|b| b.name.clone()).collect();
+    let sheets = run(&mut s, "inspect.measure", json!({}))["bodies"].as_array().unwrap().iter().map(|b| b["name"].clone()).collect::<Vec<_>>();
     run(&mut s, "surface.stitch", json!({"bodies": sheets, "body_name": "Sewn"}));
     let edges = run(&mut s, "model.edges", json!({"body": "Sewn"}));
     let pieces: Vec<(Vec<f64>, String)> = (edges["edges"].as_array().unwrap().iter())
