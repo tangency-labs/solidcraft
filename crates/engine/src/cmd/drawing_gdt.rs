@@ -13,6 +13,7 @@
 
 use std::sync::Arc;
 
+use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_doc::drawing::Drawing;
 use solidcraft_doc::drawing::dimension::Status;
@@ -25,7 +26,7 @@ use super::CommandSpec;
 use super::drawing_dimension::{dimension_lines, status_words};
 use super::drawing_view::check_drawn;
 use crate::drawing_scene::gdt::{Laid, datum_on_sheet, frame_on_sheet};
-use crate::drawing_view::{ViewOnSheet, view_on_sheet};
+use crate::drawing_view::{ViewOnSheet, ViewSessions, view_on_sheet};
 use crate::params::bad;
 use crate::schema::drawing_dimension::ArrowResult;
 use crate::schema::drawing_gdt::{
@@ -92,6 +93,12 @@ fn json(value: impl serde::Serialize) -> Result<Value> {
     serde_json::to_value(value).map_err(EngineError::from)
 }
 
+/// [`solidcraft_doc::Document::resolve_controls`] on the design view `view` of `d` draws.
+fn resolve_on(sessions: &mut ViewSessions, d: &Drawing, view: u64, controls: &Controls) -> (Status, Option<Vec3>) {
+    let from = sessions.of_view(d, view);
+    from.doc.resolve_controls(&from.model, d, controls)
+}
+
 /// `controls` as the record saves it, read on view `view` for a frame of `characteristic` (none for a
 /// datum feature, [`for_characteristic`]): refused when it names nothing, or a part the view doesn't
 /// draw, or a dimension that isn't a size of the same view.
@@ -128,7 +135,7 @@ fn read_controls(
     if let Some(reference) = controls.reference() {
         check_drawn(s, record, view, [reference], cmd)?;
     }
-    let (status, _) = s.doc.resolve_controls(&s.model, record, &controls);
+    let (status, _) = resolve_on(&mut ViewSessions::new(s), record, view, &controls);
     if !matches!(status, Status::Ok) {
         let (word, why, _) = status_words(status);
         return Err(bad(cmd, why.unwrap_or_else(|| format!("the reference is {word}"))));
@@ -322,7 +329,8 @@ fn frame_inspect(s: &mut Session, p: &Value) -> Result<Value> {
 /// first, then [`Drawing::gdt_findings`].
 pub fn attention(s: &Session, d: &Drawing) -> Vec<(u64, String)> {
     let mut out = Vec::new();
-    let reference = |controls: &Controls| match s.doc.resolve_controls(&s.model, d, controls).0 {
+    let mut sessions = ViewSessions::new(s);
+    let mut reference = |view: u64, controls: &Controls| match resolve_on(&mut sessions, d, view, controls).0 {
         Status::Ok | Status::Overridden => None,
         status => {
             let (word, why, _) = status_words(status);
@@ -330,10 +338,10 @@ pub fn attention(s: &Session, d: &Drawing) -> Vec<(u64, String)> {
         }
     };
     for f in &d.feature_frames {
-        out.extend(reference(&f.controls).map(|why| (f.id, why)));
+        out.extend(reference(f.view, &f.controls).map(|why| (f.id, why)));
     }
     for datum in &d.datum_features {
-        out.extend(reference(&datum.controls).map(|why| (datum.id, why)));
+        out.extend(reference(datum.view, &datum.controls).map(|why| (datum.id, why)));
     }
     for finding in d.gdt_findings() {
         out.push(match finding {
@@ -350,7 +358,7 @@ pub fn attention(s: &Session, d: &Drawing) -> Vec<(u64, String)> {
 fn frame_layout(s: &Session, d: &Drawing, frame: &FeatureFrame) -> (Option<GdtLayoutResult>, Option<String>) {
     let laid = view_on_sheet(s, d, frame.view, false, FRAME_INSPECT)
         .map_err(str::to_owned)
-        .and_then(|on| frame_on_sheet(s, d, frame, &on).map(|laid| layout_result(&laid, &on)));
+        .and_then(|on| frame_on_sheet(ViewSessions::new(s).of_view(d, frame.view), d, frame, &on).map(|laid| layout_result(&laid, &on)));
     match laid {
         Ok(layout) => (Some(layout), None),
         Err(why) => (None, Some(why)),
@@ -369,7 +377,7 @@ fn datum_layout(s: &Session, d: &Drawing, datum: &DatumFeature) -> (Option<GdtLa
         Some(Err(why)) => (None, Some(why.unwrap_or_else(|| "the dimension it is on isn't drawn".to_owned()))),
         None => (None, None),
     };
-    match datum_on_sheet(s, d, datum, &on, lines.as_deref()) {
+    match datum_on_sheet(ViewSessions::new(s).of_view(d, datum.view), d, datum, &on, lines.as_deref()) {
         Ok(laid) => (Some(layout_result(&laid, &on)), why),
         Err(why) => (None, Some(why)),
     }
@@ -393,7 +401,7 @@ fn layout_result(laid: &Laid, on: &ViewOnSheet) -> GdtLayoutResult {
 fn frame_reply(s: &Session, d: &Drawing, id: u64) -> Result<FrameResult> {
     let frame = d.feature_frame(id).ok_or_else(|| bad(FRAME_INSPECT, format!("no feature control frame {}", ids::encode(id))))?;
     let standard = d.gdt_standard_in_use();
-    let (status, ..) = status_words(s.doc.resolve_controls(&s.model, d, &frame.controls).0);
+    let (status, ..) = status_words(resolve_on(&mut ViewSessions::new(s), d, frame.view, &frame.controls).0);
     let (layout, layout_why) = frame_layout(s, d, frame);
     Ok(FrameResult {
         frame: ids::encode(id),
@@ -512,7 +520,7 @@ fn datum_inspect(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn datum_reply(s: &Session, d: &Drawing, id: u64) -> Result<DatumResult> {
     let datum = d.datum_feature(id).ok_or_else(|| bad(DATUM_INSPECT, format!("no datum feature {}", ids::encode(id))))?;
-    let (status, ..) = status_words(s.doc.resolve_controls(&s.model, d, &datum.controls).0);
+    let (status, ..) = status_words(resolve_on(&mut ViewSessions::new(s), d, datum.view, &datum.controls).0);
     let (layout, layout_why) = datum_layout(s, d, datum);
     Ok(DatumResult {
         datum: ids::encode(id),

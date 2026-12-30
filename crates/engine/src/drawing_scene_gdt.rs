@@ -30,7 +30,7 @@ use solidcraft_kernel::api::record::Vec2;
 use super::marks::Mark;
 use crate::Session;
 use crate::drawing_dimension_paper::text_box;
-use crate::drawing_view::ViewOnSheet;
+use crate::drawing_view::{ViewOnSheet, ViewSessions};
 
 /// The lettering height of frames and datum boxes, in millimetres of paper: the drawing's text height
 /// (D27), so a frame is 7 mm high.
@@ -223,7 +223,8 @@ fn lay_datum(
 }
 
 /// Frame `f` of `drawing` as its sheet draws it, from the centre of its view, which stands on the
-/// sheet as `on` says: for a command's `layout`. Or why the sheet leaves it out.
+/// sheet as `on` says: for a command's `layout`. `s` is the design the view draws. Or why the sheet
+/// leaves it out.
 pub(crate) fn frame_on_sheet(s: &Session, drawing: &Drawing, f: &FeatureFrame, on: &ViewOnSheet) -> std::result::Result<Laid, String> {
     fits(lay_frame(s, drawing, f, &on.frame, Vec2::ZERO)?, ObjectKind::FeatureFrame, on)
 }
@@ -246,17 +247,27 @@ fn fits(laid: Laid, kind: ObjectKind, on: &ViewOnSheet) -> std::result::Result<L
     Ok(laid)
 }
 
-/// Every frame and datum feature in the views of `frames`, by kind then id.
-pub(super) fn groups(s: &Session, drawing: &Drawing, frames: &BTreeMap<u64, (ViewFrame, Vec2)>, dimensions: &DimensionLines) -> Vec<Mark> {
+/// Every frame and datum feature in the views of `frames`, by kind then id, each read on the design
+/// its view draws: its own of `sessions` (another configuration, position or exploded view), as the
+/// view's dimensions are; with none, `s` is that already.
+pub(super) fn groups(
+    s: &Session,
+    mut sessions: Option<&mut ViewSessions>,
+    drawing: &Drawing,
+    frames: &BTreeMap<u64, (ViewFrame, Vec2)>,
+    dimensions: &DimensionLines,
+) -> Vec<Mark> {
     let mut out = Vec::new();
     for f in &drawing.feature_frames {
         let Some((view, at)) = frames.get(&f.view) else { continue };
-        out.push(mark(f.id, f.view, ObjectKind::FeatureFrame, lay_frame(s, drawing, f, view, *at)));
+        let from = sessions.as_deref_mut().map_or(s, |sessions| sessions.of_view(drawing, f.view));
+        out.push(mark(f.id, f.view, ObjectKind::FeatureFrame, lay_frame(from, drawing, f, view, *at)));
     }
     for d in &drawing.datum_features {
         let Some((view, at)) = frames.get(&d.view) else { continue };
         let lines = d.controls.dimension().and_then(|id| dimensions.get(&id)).map(Vec::as_slice);
-        out.push(mark(d.id, d.view, ObjectKind::DatumFeature, lay_datum(s, drawing, d, view, *at, lines)));
+        let from = sessions.as_deref_mut().map_or(s, |sessions| sessions.of_view(drawing, d.view));
+        out.push(mark(d.id, d.view, ObjectKind::DatumFeature, lay_datum(from, drawing, d, view, *at, lines)));
     }
     out
 }
