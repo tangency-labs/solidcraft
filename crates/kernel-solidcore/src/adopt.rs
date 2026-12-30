@@ -40,6 +40,16 @@ pub fn made_from(made: Arc<dyn HeldBody>, body: &Body) -> Result<Body> {
     .map(|made| made.inherit_split_lines(&[body]))
 }
 
+/// A body the registered kernel made from `body` in a later step of the operation that made `body`
+/// itself from no operands (a loft kept between two of its sections), held, with its history
+/// carried back to what `body` was made from, as solidcore's own step has it.
+///
+/// # Errors
+/// The history the kernel gives does not check.
+pub fn made_on(made: Arc<dyn HeldBody>, body: &Body) -> Result<Body> {
+    Ok(crate::record::after(made_from(made, body)?, body, &[]))
+}
+
 /// A body the registered kernel made from all of `bodies` (a stitch of them, say), held, with its
 /// history renumbered and checked over `bodies`.
 ///
@@ -128,6 +138,16 @@ pub fn shell(body: &Body, open: &[Vec3], thickness: f64, made: Arc<dyn HeldBody>
 /// A piece's history does not check.
 pub fn pieces(made: Vec<Arc<dyn HeldBody>>, body: &Body) -> Result<Vec<Body>> {
     made.into_iter().map(|m| made_from(m, body)).collect()
+}
+
+/// What solidcore's record of `body` does not hold of it, by its own face and edge indices, where its
+/// kernel gives no record and solidcore read it from the neutral model: a round that crossed as its
+/// spline, say. Nothing before the record is first read, and for any other body.
+pub fn record_not_kept(body: &Body) -> &[solidcraft_kernel_api::NotKept] {
+    match &body.record {
+        crate::body::RecordCell::Held(cell) => cell.not_kept(),
+        crate::body::RecordCell::Ready(_) | crate::body::RecordCell::Moved(_) => &[],
+    }
 }
 
 /// A body a kernel took over for an operation the route sends it ([`import`]), from its record or
