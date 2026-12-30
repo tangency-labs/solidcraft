@@ -526,11 +526,14 @@ its rim lies farther from a plane than **Flatness tolerance** (0.1 mm unless you
 has more edges than **Most edges** (300, so that the long outer border of an open scan stays), or when its
 rim branches or crosses itself. The filled area was never measured: over an opening in a curved wall
 the fill is flat, not curved, so keep the tolerance small there. **Convert Mesh** takes the copy once
-every hole is closed; its own **Repair mesh first** closes all of them at once, flat or not, without
-showing them. Scripts call `mesh.fill_holes` with `body` and, if they like, `holes` (a list
-of `{"at": [x, y, z]}`, a point near the middle of each hole to close; without it every flat hole is
-closed), `tolerance` and `max_edges`. The reply lists the closed holes with their area and how far
-the rim was from flat, and those left open with the reason.
+every hole is closed; its own **Repair mesh first** tries to close all of them at once, flat or not,
+without showing them, and the conversion is refused when some stay open, as for a lone flat sheet.
+Scripts call `mesh.fill_holes` with `body` and, if they like, `holes` (a list of
+`{"at": [x, y, z]}`, a point near the middle of each hole to close), `tolerance` and `max_edges`.
+Without `holes` it closes every flat hole of at most `max_edges` edges (300 unless given) that
+nothing else keeps open. The reply lists the closed holes with their area and how far the rim was from
+flat, and those left open with the reason: at most 200 of each, while `filled_count` and
+`left_open_count` count them all.
 
 The **Mesh** section also contains **Convert Mesh**, **Insert Mesh**, and **Save As Mesh**.
 To restore the previous Surface toolbar, enable **Use legacy Surface toolbar** in Layout preferences.

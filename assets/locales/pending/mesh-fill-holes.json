@@ -27,6 +27,7 @@
     "mesh_fill.title": "FILL HOLES",
     "mesh_fill.tolerance": "Flatness tolerance",
     "mesh_fill.tolerance_tip": "How far the rim of a hole may be from flat.",
+    "mesh_fill.too_long": "More edges than the limit",
     "mesh_fill.wound": "Triangles face opposite ways"
   },
   "ar": {
@@ -57,6 +58,7 @@
     "mesh_fill.title": "ملء الثقوب",
     "mesh_fill.tolerance": "تفاوت الاستواء",
     "mesh_fill.tolerance_tip": "مقدار ابتعاد حافة الثقب المسموح به عن الاستواء.",
+    "mesh_fill.too_long": "عدد الحواف أكبر من الحد",
     "mesh_fill.wound": "المثلثات متعاكسة الاتجاه"
   },
   "de": {
@@ -87,6 +89,7 @@
     "mesh_fill.title": "LÖCHER SCHLIESSEN",
     "mesh_fill.tolerance": "Ebenheitstoleranz",
     "mesh_fill.tolerance_tip": "Wie weit der Rand eines Lochs von einer Ebene abweichen darf.",
+    "mesh_fill.too_long": "Mehr Kanten als erlaubt",
     "mesh_fill.wound": "Dreiecke zeigen in Gegenrichtungen"
   },
   "he": {
@@ -117,6 +120,7 @@
     "mesh_fill.title": "מילוי חורים",
     "mesh_fill.tolerance": "סבולת שטיחות",
     "mesh_fill.tolerance_tip": "עד כמה שפת החור יכולה לסטות ממישור.",
+    "mesh_fill.too_long": "יותר צלעות מהמותר",
     "mesh_fill.wound": "משולשים בכיוונים מנוגדים"
   },
   "ja": {
@@ -147,6 +151,7 @@
     "mesh_fill.title": "穴をふさぐ",
     "mesh_fill.tolerance": "平面度の許容差",
     "mesh_fill.tolerance_tip": "穴の縁が平面からどれだけ離れてよいかを指定します。",
+    "mesh_fill.too_long": "エッジ数が上限超過",
     "mesh_fill.wound": "三角形の向きが逆"
   },
   "vi": {
@@ -177,6 +182,7 @@
     "mesh_fill.title": "LẤP LỖ",
     "mesh_fill.tolerance": "Dung sai độ phẳng",
     "mesh_fill.tolerance_tip": "Mép lỗ được phép lệch khỏi mặt phẳng bao nhiêu.",
+    "mesh_fill.too_long": "Nhiều cạnh hơn giới hạn",
     "mesh_fill.wound": "Các tam giác ngược hướng nhau"
   },
   "zh": {
@@ -207,6 +213,7 @@
     "mesh_fill.title": "填补孔洞",
     "mesh_fill.tolerance": "平面度公差",
     "mesh_fill.tolerance_tip": "孔洞边缘允许偏离平面的距离。",
+    "mesh_fill.too_long": "边数超过上限",
     "mesh_fill.wound": "三角形朝向相反"
   }
 }
