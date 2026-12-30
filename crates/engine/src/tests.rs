@@ -1983,7 +1983,7 @@ fn a_later_round_at_a_mitred_corner_is_blended_with_the_rounds_there() {
     let rounds = [cad_values::Vec3::new(20.0 - k, 10.0, 20.0 - k), cad_values::Vec3::new(10.0, k, 20.0 - k)];
     let named = |s: &mut Session, at: cad_values::Vec3| {
         let st = s.model.state();
-        let (d, index) = solidcraft_doc::appearance::nearest_face(st.body("Box").unwrap(), at).unwrap();
+        let (d, index) = solidcraft_doc::appearance::nearest_face(st.body("Box").unwrap(), at, None).unwrap();
         // Found on the display mesh, whose facets lie within its chord of the faces.
         assert!(d < 0.05, "{at:?} is {d} off the nearest face");
         let faces = run(s, "model.faces", json!({"body": "Box"}))["faces"].as_array().cloned().unwrap_or_default();

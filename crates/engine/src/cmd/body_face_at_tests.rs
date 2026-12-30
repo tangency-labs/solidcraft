@@ -40,7 +40,7 @@ fn body_with_face_at_unfiltered(st: &ModelState, p: Vec3, keep: impl Fn(&ModelBo
         .iter()
         .filter(|b| !b.body.is_mesh() && keep(b))
         .filter_map(|b| {
-            let (d, _) = nearest_face(b, p)?;
+            let (d, _) = nearest_face(b, p, None)?;
             (d <= pick_tolerance(b)).then_some((d, b))
         })
         .min_by(|a, b| a.0.total_cmp(&b.0))

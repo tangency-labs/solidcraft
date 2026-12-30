@@ -4347,7 +4347,7 @@ pub fn face_link_edges(
         None => vec![
             match &link.face_name {
                 Some(name) => crate::naming::face_on_body(target, name, *at).map(|(i, ..)| i),
-                None => crate::appearance::nearest_face(target, *at).map(|(_, f)| f),
+                None => crate::appearance::nearest_face(target, *at, None).map(|(_, f)| f),
             }
             .ok_or_else(|| lost("the projected face"))?,
         ],

@@ -945,7 +945,7 @@ fn joined(b: &crate::ModelBody, hits: &[usize], mut group: Vec<usize>) -> Vec<us
 
 /// The B-rep face of a body nearest a point (within 5% of the body's size).
 pub fn face_index_at(b: &crate::ModelBody, p: Vec3) -> Option<usize> {
-    let (d, f) = nearest_face(b, p)?;
+    let (d, f) = nearest_face(b, p, None)?;
     (d <= pick_tolerance(b)).then_some(f)
 }
 
@@ -957,7 +957,7 @@ pub fn face_indices_at(b: &crate::ModelBody, points: &[Vec3]) -> Vec<Option<usiz
     }
     let reach = pick_tolerance(b);
     let exact = b.body.nearest_faces(points);
-    points.iter().zip(exact).map(|(p, exact)| picked_face(b, *p, exact).filter(|(d, _)| *d <= reach).map(|(_, f)| f)).collect()
+    points.iter().zip(exact).map(|(p, exact)| nearest_face(b, *p, Some(exact)).filter(|(d, _)| *d <= reach).map(|(_, f)| f)).collect()
 }
 
 /// The one face of `b` a pick names where it must name exactly one (a face edited in place):
@@ -1017,30 +1017,25 @@ pub fn faces_within(b: &crate::ModelBody, p: Vec3, tolerance: f64) -> Vec<usize>
 /// The face of `b` nearest `p` and how far it is, however far. A click's point lies on a display
 /// triangle, inside a convex wall by the triangle's sag, so the exact far side of a thin wall can
 /// be nearer it or even hold it: the triangle under the point comes first and names its face, at
-/// no less than the body's tolerance. Any other point names the nearest exact face.
-pub fn nearest_face(b: &crate::ModelBody, p: Vec3) -> Option<(f64, usize)> {
-    if b.body.is_mesh() {
-        return nearest_on_triangles(b, p);
-    }
-    picked_face(b, p, b.body.nearest_face(p))
-}
-
-/// The face of the display triangle of `b` nearest `p`, and how far that triangle is.
-fn nearest_on_triangles(b: &crate::ModelBody, p: Vec3) -> Option<(f64, usize)> {
-    let m = b.mesh();
-    let mut best: Option<(f64, usize)> = None;
-    for (t, f) in m.triangles.iter().zip(&m.tri_face) {
-        let Some([a, bb, c]) = m.tri(t) else { continue };
-        let d = cad_geom::simplify::closest_on_triangle(p, a, bb, c).dist(p);
-        if best.is_none_or(|(x, _)| d < x) {
-            best = Some((d, *f as usize));
+/// no less than the body's tolerance. Any other point names the nearest exact face: `exact` where
+/// the kernel was asked already (for many points together), else asked here.
+pub fn nearest_face(b: &crate::ModelBody, p: Vec3, exact: Option<Option<(f64, usize)>>) -> Option<(f64, usize)> {
+    let on_triangles = || {
+        let m = b.mesh();
+        let mut best: Option<(f64, usize)> = None;
+        for (t, f) in m.triangles.iter().zip(&m.tri_face) {
+            let Some([a, bb, c]) = m.tri(t) else { continue };
+            let d = cad_geom::simplify::closest_on_triangle(p, a, bb, c).dist(p);
+            if best.is_none_or(|(x, _)| d < x) {
+                best = Some((d, *f as usize));
+            }
         }
+        best
+    };
+    if b.body.is_mesh() {
+        return on_triangles();
     }
-    best
-}
-
-/// [`nearest_face`] of a body that is no mesh, whose nearest exact face to `p` is `exact`.
-fn picked_face(b: &crate::ModelBody, p: Vec3, exact: Option<(f64, usize)>) -> Option<(f64, usize)> {
+    let exact = exact.unwrap_or_else(|| b.body.nearest_face(p));
     let tolerance = b.body.tolerance();
     // No triangle lies as far off its face as a pick may, so a point further off is no click.
     if exact.is_some_and(|(d, _)| d > pick_tolerance(b)) {
@@ -1049,7 +1044,7 @@ fn picked_face(b: &crate::ModelBody, p: Vec3, exact: Option<(f64, usize)>) -> Op
     let rounding = 1e-9 * (b.body.size() + p.length());
     // How far: as the exact faces say where one holds the point, else no less than the tolerance.
     let held = exact.map(|(d, _)| d).filter(|&d| d <= tolerance);
-    nearest_on_triangles(b, p).filter(|&(d, _)| d <= rounding).map(|(d, face)| (held.unwrap_or(d.max(tolerance)), face)).or(exact)
+    on_triangles().filter(|&(d, _)| d <= rounding).map(|(d, face)| (held.unwrap_or(d.max(tolerance)), face)).or(exact)
 }
 
 /// How far from a face of `b` a picked point may lie and still pick it (`face_index_at`).

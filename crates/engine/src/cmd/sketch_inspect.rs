@@ -836,7 +836,7 @@ fn face_within<'a>(s: &Session, st: &'a solidcraft_doc::ModelState, at: Vec3, fl
         .filter_map(|b| {
             // A B-rep body's face is found by exact distance: a curved face's display mesh lies
             // inside its surface, so another body's mesh can lie nearer a point on the face.
-            let (d, f) = if b.body.is_mesh() { solidcraft_doc::appearance::nearest_face(b, at)? } else { b.body.nearest_face(at)? };
+            let (d, f) = if b.body.is_mesh() { solidcraft_doc::appearance::nearest_face(b, at, None)? } else { b.body.nearest_face(at)? };
             (d <= solidcraft_doc::appearance::pick_tolerance(b).max(floor)).then_some((d, b, f))
         })
         .min_by(|a, b| a.0.total_cmp(&b.0))

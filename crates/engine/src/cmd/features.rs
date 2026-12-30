@@ -10672,7 +10672,7 @@ fn body_with_face_at(
             }
             #[cfg(test)]
             body_face_at_tests::count_scan(b);
-            let (d, _) = solidcraft_doc::appearance::nearest_face(b, p)?;
+            let (d, _) = solidcraft_doc::appearance::nearest_face(b, p, None)?;
             (d <= tolerance).then_some((d, b))
         })
         .min_by(|a, b| a.0.total_cmp(&b.0))
