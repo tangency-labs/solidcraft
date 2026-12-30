@@ -1,0 +1,65 @@
+{
+  "en": {
+    "ui.drawing_centre_line_tool.already": "This view already has this center line.",
+    "ui.drawing_centre_line_tool.holes_or_edges": "Holes or edges",
+    "ui.drawing_centre_line_tool.not_a_length": "Type a length of 0 or more, such as 2 mm.",
+    "ui.drawing_centre_line_tool.start": "Pick holes to join, one side of a hole for its axis, or two edges for the line between them."
+  },
+  "ar": {
+    "ui.drawing_centre_line_tool.already": "خط المركز هذا موجود بالفعل في هذا المسقط.",
+    "ui.drawing_centre_line_tool.holes_or_edges": "ثقوب أو حواف",
+    "ui.drawing_centre_line_tool.not_a_length": "اكتب طولًا من 0 فأكثر، مثل 2 مم.",
+    "ui.drawing_centre_line_tool.start": "اختر ثقوبًا لوصلها،\nأو أحد جانبي ثقب لمحوره،\nأو حافتين للخط بينهما."
+  },
+  "he": {
+    "ui.drawing_centre_line_tool.already": "קו המרכז הזה כבר קיים בתצוגה הזו.",
+    "ui.drawing_centre_line_tool.holes_or_edges": "חורים או קצוות",
+    "ui.drawing_centre_line_tool.not_a_length": "הקלידו אורך של 0 ומעלה, למשל 2 mm.",
+    "ui.drawing_centre_line_tool.start": "בחרו חורים לחיבור,\nצד אחד של חור לציר שלו,\nאו שני קצוות לקו ביניהם."
+  },
+  "ja": {
+    "ui.drawing_centre_line_tool.already": "この中心線はすでにこのビューにあります。",
+    "ui.drawing_centre_line_tool.holes_or_edges": "穴またはエッジ",
+    "ui.drawing_centre_line_tool.not_a_length": "0 以上の長さを 2 mm のように入力してください。",
+    "ui.drawing_centre_line_tool.start": "つなぐ穴、軸を引く穴の片側、または間に線を引く2本のエッジを選択してください。"
+  },
+  "vi": {
+    "ui.drawing_centre_line_tool.already": "Hình chiếu này đã có đường tâm này.",
+    "ui.drawing_centre_line_tool.holes_or_edges": "Lỗ hoặc cạnh",
+    "ui.drawing_centre_line_tool.not_a_length": "Nhập chiều dài từ 0 trở lên, ví dụ 2 mm.",
+    "ui.drawing_centre_line_tool.start": "Chọn các lỗ để nối, một bên của lỗ để tạo trục của nó, hoặc hai cạnh để tạo đường nằm giữa chúng."
+  },
+  "zh": {
+    "ui.drawing_centre_line_tool.already": "此视图中已有这条中心线。",
+    "ui.drawing_centre_line_tool.holes_or_edges": "孔或边",
+    "ui.drawing_centre_line_tool.not_a_length": "请输入大于或等于 0 的长度，例如 2 mm。",
+    "ui.drawing_centre_line_tool.start": "选择要连接的孔、孔的一侧（生成其轴线），或两条边（生成两者之间的线）。"
+  },
+  "en-GB": {
+    "ui.drawing_centre_line_tool.already": "This view already has this centre line."
+  },
+  "de": {
+    "ui.drawing_centre_line_tool.already": "Diese Ansicht hat diese Mittellinie bereits.",
+    "ui.drawing_centre_line_tool.holes_or_edges": "Löcher, Kanten",
+    "ui.drawing_centre_line_tool.not_a_length": "Geben Sie eine Länge ab 0 ein, zum Beispiel 2 mm.",
+    "ui.drawing_centre_line_tool.start": "Wählen Sie Bohrungen zum Verbinden, eine Seite einer Bohrung für ihre Achse oder zwei Kanten für die Linie dazwischen."
+  },
+  "ko": {
+    "ui.drawing_centre_line_tool.already": "이 뷰에는 이 중심선이 이미 있습니다.",
+    "ui.drawing_centre_line_tool.holes_or_edges": "구멍 또는 모서리",
+    "ui.drawing_centre_line_tool.not_a_length": "0 이상의 길이를 2 mm처럼 입력하세요.",
+    "ui.drawing_centre_line_tool.start": "연결할 구멍, 축을 만들 구멍의 한쪽 선, 또는 그 사이에 선을 만들 모서리 두 개를 선택하세요."
+  },
+  "hi": {
+    "ui.drawing_centre_line_tool.already": "इस दृश्य में यह केंद्र रेखा पहले से है।",
+    "ui.drawing_centre_line_tool.holes_or_edges": "छेद या किनारे",
+    "ui.drawing_centre_line_tool.not_a_length": "0 या उससे अधिक की लंबाई लिखें, जैसे 2 mm।",
+    "ui.drawing_centre_line_tool.start": "जोड़ने के लिए छेद चुनें, अक्ष के लिए छेद की एक ओर की रेखा, या बीच की रेखा के लिए दो किनारे।"
+  },
+  "es": {
+    "ui.drawing_centre_line_tool.not_a_length": "Escriba una longitud de 0 o más, por ejemplo 2 mm."
+  },
+  "fr": {
+    "ui.drawing_centre_line_tool.not_a_length": "Saisissez une longueur de 0 ou plus, par exemple 2 mm."
+  }
+}

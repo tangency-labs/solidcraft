@@ -3136,14 +3136,15 @@ pub fn cut_to_next(_prism: &Body, _bodies: &[&Body], _along: Vec3) -> Result<ToN
     refused("the extrude To Next")
 }
 
-/// A straight wall run To Next: the solid between the planes of `wall`, its long sides leaning by
-/// `draft`, cut where each part of it first meets the material of `bodies`.
+/// A straight wall run To Next: the solid `wall` describes, its long sides leaning by `draft`, cut where each part of it first meets the material of `bodies`.
 ///
 /// # Errors
 /// Always, in the stub build.
 pub fn wall_to_next(
-    _wall: &cad_geom::plane_geom::WallPlanes,
-    _draft: Option<(&Plane, Vec3, f64)>,
+    _wall: &cad_geom::plane_geom::DirectedWall,
+    _travel: f64,
+    _thickness: f64,
+    _draft: Option<(Vec3, f64)>,
     _bodies: &[&Body],
 ) -> Result<(Body, Vec<cad_geom::plane_geom::WallFace>, ToNextEnd)> {
     refused("the wall To Next")
