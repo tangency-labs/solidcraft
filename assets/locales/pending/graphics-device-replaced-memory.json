@@ -1,0 +1,29 @@
+{
+  "en": {
+    "graphics.device_replaced_memory": "Graphics or system memory ran out, so SolidCraft made a new graphics device. Your designs are as they were."
+  },
+  "ar": {
+    "graphics.device_replaced_memory": "نفدت ذاكرة الرسومات أو ذاكرة النظام، فأنشأ SolidCraft جهاز رسومات جديدًا. تصاميمك كما كانت."
+  },
+  "de": {
+    "graphics.device_replaced_memory": "Der Grafik- oder Arbeitsspeicher war voll, daher hat SolidCraft ein neues Grafikgerät erstellt. Ihre Konstruktionen sind unverändert."
+  },
+  "fr": {
+    "graphics.device_replaced_memory": "La mémoire graphique ou système était saturée ; SolidCraft a donc créé un nouveau périphérique graphique. Vos conceptions sont intactes."
+  },
+  "he": {
+    "graphics.device_replaced_memory": "הזיכרון הגרפי או זיכרון המערכת אזל, ולכן SolidCraft יצר התקן גרפי חדש. התכנונים שלכם נשארו כפי שהיו."
+  },
+  "ja": {
+    "graphics.device_replaced_memory": "グラフィックスメモリまたはシステムメモリが不足したため、SolidCraft は新しいグラフィックスデバイスを作成しました。設計はそのままです。"
+  },
+  "ko": {
+    "graphics.device_replaced_memory": "그래픽 메모리 또는 시스템 메모리가 부족하여 SolidCraft가 새 그래픽 장치를 만들었습니다. 디자인은 그대로입니다."
+  },
+  "vi": {
+    "graphics.device_replaced_memory": "Bộ nhớ đồ họa hoặc bộ nhớ hệ thống đã hết, nên SolidCraft đã tạo một thiết bị đồ họa mới. Các thiết kế của bạn vẫn như cũ."
+  },
+  "zh": {
+    "graphics.device_replaced_memory": "图形内存或系统内存已耗尽，因此 SolidCraft 创建了新的图形设备。你的设计保持不变。"
+  }
+}

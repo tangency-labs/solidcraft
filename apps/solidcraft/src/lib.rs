@@ -899,6 +899,7 @@ impl App {
         // On our own runner, once the app is up: a new device for the same windows, and the app
         // keeps everything (`device_recovery`).
         if self.up && self.recovery.available() {
+            self.recovery.out_of_memory = oom;
             let software = self.recovery.lost();
             log::error!("graphics: the device was lost ({reason}); making a new one (loss {} this session)", self.recovery.losses);
             solidcraft_engine::note!("SolidCraft graphics: the device was lost ({reason}); making a new one, software requested {software}");
