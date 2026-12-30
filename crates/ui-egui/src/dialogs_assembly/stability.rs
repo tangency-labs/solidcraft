@@ -36,9 +36,7 @@ impl Support {
             let frame = contact_frame(doc, id);
             // The command takes an occurrence id, not a path. Never silently attach a
             // nested pick to another instance of its parent.
-            if snap.param["path"].as_array().is_some_and(|path| path.len() != 1)
-                || !doc.active_occurrences().any(|o| o.id == id && o.parent == 0)
-            {
+            if snap.param["path"].as_array().is_some_and(|path| path.len() != 1) || !doc.active_occurrences().any(|o| o.id == id && o.parent == 0) {
                 return None;
             }
             Some((id, apply_point(&mat_inverse(&frame)?, snap.at)))
@@ -105,16 +103,7 @@ fn evaluate(s: &Session, params: &Value, sample: Option<usize>) -> Result<Answer
         return Err(tr!("ui.stability_invalid").into());
     }
     let frame = v.frame.as_ref().map(StudyFrame::from_session).transpose()?;
-    Ok(Answer {
-        report: v.report,
-        contacts: v.contacts,
-        ground: v.ground,
-        edge: v.edge,
-        foot: v.foot,
-        incomplete: v.incomplete,
-        frame,
-        sample,
-    })
+    Ok(Answer { report: v.report, contacts: v.contacts, ground: v.ground, edge: v.edge, foot: v.foot, incomplete: v.incomplete, frame, sample })
 }
 
 #[derive(Debug)]
@@ -166,9 +155,7 @@ fn placed(s: &Session) -> bool {
 
 impl Stability {
     fn matches(&self, s: &Session, inputs: &[SelInput]) -> bool {
-        placed(s)
-            && self.revision == Some((s.doc_revision(), s.model_revision()))
-            && self.supports.iter().map(|p| &p.pick).eq(sel_items(inputs, 0))
+        placed(s) && self.revision == Some((s.doc_revision(), s.model_revision())) && self.supports.iter().map(|p| &p.pick).eq(sel_items(inputs, 0))
     }
 
     fn answer(&self) -> Option<&Answer> {
@@ -268,9 +255,7 @@ pub(super) fn rows(app: &SolveApp, host: &mut impl ToolBody, f: &mut Stability, 
             host.request_repaint();
         }
         f.shown = false;
-        if preview
-            && let Some(slot) = inputs.first_mut()
-        {
+        if preview && let Some(slot) = inputs.first_mut() {
             slot.items.retain(|pick| f.supports.iter().any(|p| p.pick == *pick));
             host.show([Field::hint("stability_repick", tr!("ui.stability_repick"))]);
         }
