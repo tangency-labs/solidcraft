@@ -108,7 +108,6 @@ mod corner_marks;
 mod ease;
 mod edge_refusals;
 mod end_rib_knees;
-mod end_under_a_ceiling;
 pub(crate) mod finish;
 pub mod fit_size;
 mod keep_features;
@@ -126,7 +125,7 @@ mod tangent_rollover;
 mod touching_rails;
 mod trace_reach;
 mod trim_at_creases;
-pub(in crate::blend) use trim_at_creases::{planar_openings, straight_seam};
+pub(in crate::blend) use trim_at_creases::straight_seam;
 mod two_offsets;
 pub(in crate::blend) use two_offsets::edge_section;
 
@@ -5371,7 +5370,6 @@ impl CornerEdgeAccess<FilletObject> for SessionObjects<'_> {
                 vertex: FilletObject::Topology(FilletBody::Target, EntityRef::Vertex(vertex)),
                 end_face: FilletObject::Topology(FilletBody::Target, EntityRef::Face(end_face)),
                 section,
-                ceiling: None,
             });
             Ok(())
         };
