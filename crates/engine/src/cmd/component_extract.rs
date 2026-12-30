@@ -1101,6 +1101,12 @@ fn scope(s: &Session, comp: u64, cmd: &str) -> Result<Scope> {
     // A sketch drawn on a body that was moved in, or projecting from it, can't stay without that
     // body's history: it leaves with it.
     for id in sketches_on_bodies(source, &inside, &carried, &|b| !owners.contains_key(b) || owned(b)) {
+        // A picture that stays and takes its place from the sketch would jump to its own, unsaid
+        let follows = |c: &&solidcraft_doc::canvas::Canvas| !subtree.contains(&c.component) && c.anchor.as_ref().is_some_and(|a| a.sketch == id);
+        if let Some(picture) = source.canvases.iter().find(follows) {
+            let sketch = source.feature(id).map_or("a sketch", |f| f.name.as_str());
+            return Err(bad(cmd, format!("image {} takes its place from {sketch}, which goes with {name}", picture.name)));
+        }
         carried.remove(&id);
         inside.insert(id);
     }
@@ -4999,6 +5005,35 @@ mod tests {
         let err = s.execute("component.extract", &json!({"component": "Part", "path": file})).unwrap_err().to_string();
         assert!(err.contains("Circle") && err.contains("on the history of Part"), "{err}");
         assert!(s.doc == before && !file.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A picture that stays and takes its place from a sketch on the moved body would lose it, so the
+    /// extraction is refused by the picture's name.
+    #[test]
+    fn a_picture_that_follows_a_moved_bodys_sketch_is_refused_by_name() {
+        let dir = folder("picture-follows-face-sketch");
+        let picture = dir.join("dot.png");
+        image::RgbImage::from_pixel(4, 4, image::Rgb([200, 0, 0])).save(&picture).unwrap();
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Maker"}));
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Plate"}));
+        let sketch = run(&mut s, "sketch.create", json!({"plane": {"face": [20, 15, 10]}, "name": "Pad"}))["sketch"].clone();
+        let corners = run(&mut s, "sketch.rectangle.two_point", json!({"p0": [5, 5], "p1": [15, 15]}))["corners"].clone();
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Pad", "distance": 4, "operation": "join"}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "canvas.insert", json!({"path": picture, "plane": "XZ", "width": 3, "name": "Label"}));
+        let anchor = json!({"sketch": sketch, "bottom_left": corners["bottom_left"], "bottom_right": corners["bottom_right"]});
+        run(&mut s, "canvas.edit", json!({"canvas": "Label", "anchor": anchor}));
+        run(&mut s, "component.create", json!({"name": "Part", "activate": false}));
+        run(&mut s, "component.move_bodies", json!({"bodies": ["Plate"], "component": "Part"}));
+        let extract = json!({"component": "Part", "path": dir.join("part.sc")});
+        let err = s.execute("component.extract", &extract).unwrap_err().to_string();
+        assert!(err.contains("image Label takes its place from Pad, which goes with Part"), "{err}");
+        // Placed by itself, it is no hindrance.
+        run(&mut s, "canvas.edit", json!({"canvas": "Label", "anchor": null}));
+        run(&mut s, "component.extract", extract);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
