@@ -682,7 +682,8 @@ simple root α* = ±√(2c/Δκ), so Newton converges quadratically down to P. T
 first class: curve-dropping and face orientation take the first non-zero derivative there, and the
 model check accepts the s^(−1/2) curvature growth at that vertex only. Where E osculates F (Δκ = 0),
 the end is refused. A round fading to nothing (its two contacts merging) is singular in the round's
-own system and is refused until its own chart is derived.
+own system there: its trace starts at that end, where the ball's contacts are known to be the one
+point, toward the round's next section, and is never marched into it.
 
 **A tangent end at a touch.** The seam T may be one the model holds as a touch within its
 tolerance: an end face a hair inside or outside F's tangent plane, joined to F along one line
@@ -734,7 +735,7 @@ never returns "no kind": a configuration the table does not name is a Setback.
 
 | event | when | construction |
 |---|---|---|
-| **End** | one blend ends at the vertex | the end rib on the end face, S ∩ E; a tangent side is the tangent end of §3.1. At a vertex of mixed convexity the rib and the cap lie on E's surface continued past its side edge there. Round an axis that continuation is first a quarter of the turn E leaves open on each side; once the rails are traced, it goes as far round as the rails' ends, each found on E's surface closed round its axis (the crossing nearest the vertex), and never laps E (`fillet_corner/topology/nx1_end/reach.rs`). Where E is itself a chamfer's face and a constant chamfer between two planes ends on it within E's own length, E is continued only along its chords (`nx1_end/chord_end.rs`). Where the edge runs on smoothly into one not blended, the round is cut square to its edge at the vertex: the rails end on that plane, the end rib is S's section in it and the cap is its planar face. Not where a face of the edge closes to a point at the vertex against a face E that also meets the round's other face there (a chamfer narrowing to nothing where its top edge runs tangent into a cone's circle, E the cone): the rail on the closing face crosses onto E before the plane, and the round ends on E at the crest below. Without such an E (a ball's rim touching the face beyond at a point) the End stays at the smooth vertex. Where a rail never reaches its side edge (the edge dips towards the round and turns back short of the rail, so S ∩ E is an arch that never closes the trim) the round runs on past the vertex trimmed on E as far as the arch's crest, where E's edge is nearest the rail, and is cut square to the rail there: the rib S ∩ E ends at the crest, the rail on that plane, and the cap is the planar face between them and E's edge. The side edge is the one at the vertex, though the rail's end is looked for past its far end too. A run-on of E past that far end ends the round in the global merge only where the rail runs past it. The volume removed is continuous with the End whose rail reaches the edge; an edge that misses the rail by less than the cap can be built from is refused naming the radius whose rail it reaches |
+| **End** | one blend ends at the vertex | the end rib on the end face, S ∩ E; a tangent side is the tangent end of §3.1. At a vertex of mixed convexity the rib and the cap lie on E's surface continued past its side edge there. Round an axis that continuation is first a quarter of the turn E leaves open on each side; once the rails are traced, it goes as far round as the rails' ends, each found on E's surface closed round its axis (the crossing nearest the vertex), and never laps E (`fillet_corner/topology/nx1_end/reach.rs`). Where E is itself a chamfer's face and a constant chamfer between two planes ends on it within E's own length, E is continued only along its chords (`nx1_end/chord_end.rs`). Where the edge runs on smoothly into one not blended, the round is cut square to its edge at the vertex: the rails end on that plane, the end rib is S's section in it and the cap is its planar face. Not where a face of the edge closes to a point at the vertex against a face E that also meets the round's other face there (a chamfer narrowing to nothing where its top edge runs tangent into a cone's circle, E the cone): the rail on the closing face crosses onto E before the plane, and the round ends on E at the crest below. Without such an E (a ball's rim touching the face beyond at a point) the End stays at the smooth vertex. Nor does a face close there whose other edge leaves the vertex tangent to the blended edge and bends away from the face: the face goes all the way round the vertex (a plate's top at a post that touches the wall under its edge along a line, the air between wall and post closing to a point), and where the end face's edge is nearest the rail at the vertex, the round is cut square there. Where a rail never reaches its side edge (the edge dips towards the round and turns back short of the rail, so S ∩ E is an arch that never closes the trim) the round runs on past the vertex trimmed on E as far as the arch's crest, where E's edge is nearest the rail, and is cut square to the rail there: the rib S ∩ E ends at the crest, the rail on that plane, and the cap is the planar face between them and E's edge. The side edge is the one at the vertex, though the rail's end is looked for past its far end too. A run-on of E past that far end ends the round in the global merge only where the rail runs past it. The volume removed is continuous with the End whose rail reaches the edge; an edge that misses the rail by less than the cap can be built from is refused naming the radius whose rail it reaches |
 | **Join** | two blends meeting G1 and continuing each other, or one closed blend meeting itself G1, every other edge at the vertex tangent, its faces meeting so closely that the two balls are one within the corner's tolerance (faces meeting at an angle a put balls of radius r a distance r a apart), so an upright edge a degree or two off tangent between them makes a Turn | one shared section, the first blend's. Where it lies over the second blend (the edges turning towards the face they share), it crosses that blend short of its end, and the blend is cut there, not moved onto it: its trim is the section lifted onto the blend, proved within the corner's tolerance of the section over its whole length, or the Join is refused (`blend_corner/proved_trim.rs`) |
 | **Turn** | two blends sharing a face, turning at a sharp unrounded side edge (a boss base, a pocket's floor or rim; also blends meeting G1 where a side edge between their faces is sharp, such as a ruled loft's side edge at its rim), or at a vertex of four edges where an end face lies between the blends' other faces, or one closed blend meeting itself at an angle (a teardrop's tip) | **Mitre** (default) or **Swept** (option). The mitre ends at the rails' crossing, where the two blends touch and their traced intersection is not determined: two rounds of one radius on one plane, kept as their definitions, their other faces square to that plane, take it section by section, where the spines' offsets by one distance cross; which mitres do is read off the two definitions, and the mitre is proved within the corner's tolerance of both rounds or refused (`blend_corner/section_mitre.rs`) |
 | **Ball** | equal rounds of one convexity on every edge at a vertex without setback. Four or more rounds can share a ball on a ring of planes or a ring of spheres | the corner ball's sphere |
@@ -797,6 +798,22 @@ rollover does not solve that end, the stand-in is dropped and the round is refus
 a smooth edge that ends on the round's own edge, at the end's vertex, where the rail's face has
 no edge with the end face. Tests: `solidcore-ops/tests/tangent_rollover.rs`, module
 `seam_beside_a_slanted_end`.
+
+**An End whose end face runs on into the next face.** A slot through a plate and the wall on it, the
+wall's upright edge rounded: the plate's top S closes to a point between the slot's rim and the foot
+of the upright's round F, and F runs on smoothly into the wall H. A round of the rim that is wide
+enough passes the far end W of F's foot on S, and its rail ends on H's foot, so no one face holds
+the End. F and H are one smooth surface along their seam. The rib runs on F from the tangent end
+(§3.1) to the point where the round cuts the seam's line run on past W, and on H from there to
+the rail's end; the cap is one face on each, split along that line. The point is in closed form: the
+round of a straight edge between two planes is a cylinder, which a line meets in a quadratic. Which
+End it is is read before the trace: W lies on the strip of S the round takes off, by more than the
+corner's tolerance (`fillet_corner/topology/nx1_end/run_on.rs`). At a cusp the Roll-over's second pass
+then runs on along both ribs. Not built: a round of a curved edge or on curved faces, a varying
+radius, a curved seam, and an End whose other rail passes an edge of its own face before it reaches
+the end face. Tests: `solidcore-ops/tests/blend.rs`
+`a_slot_rim_round_ends_on_the_upright_s_round_and_then_on_the_wall` and
+`a_foot_round_follows_a_slot_rim_round_that_ends_on_the_wall`.
 
 **An End at the sharp closing corner of a wall.** The trace runs on past both ends of its edge. Along
 the rim of one wall that closes on itself in a sharp corner it runs round again, so the round and
@@ -1154,6 +1171,16 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   the concave chamfer's rails and nothing else of the part comes near (`blend/fill_past_flat.rs`,
   #38112). An earlier flat too wide for that keeps both Ends as they are. Equal distances and the
   Mitre only.
+- **A concave blend whose end face stops at a rising one.** The End of a round or chamfer lies on
+  the end face E carried on as far as the rails need. Where E stops at an inside edge short of a
+  rail and a flat face Q rises from there (an arm's top, level beside the corner and then sloping
+  up), the fill ended on E's plane beside Q, an open ledge between them. What is missing is the
+  blend's own section, along the edge, between E's plane and Q's: the section's prism within the
+  wedge the two planes make. It is planned before the blends and joined on after them
+  (`blend/fill_up_rise.rs`, #41953), only between flat faces, where three edges meet at both ends
+  of E's edge with the wall, Q's own edge with the wall runs on past the rail, Q stands over E at
+  that contact and not at the other, and nothing else of the part comes near. A top that falls
+  away instead trims the fill without this. Constant radius or equal distances only.
 - **A concave round's End on two flats.** An inside corner's edge whose walls' feet were chamfered
   ends on the two chamfers' flats, and its round leaves one wall onto one flat and the other wall
   onto the other. The End caps the round with one flat, extended, which rises towards the other
@@ -1356,6 +1383,19 @@ bounding planes (at a crossing it lies in one: the ball touches the face too); a
 not hold, or does not build, is refused as the run was before. Tests: `tangent_rollover.rs`
 `a_round_past_a_dipping_arch_partway_rolls_on_its_edge_there`,
 `a_round_rolls_partway_on_an_arch_that_dips_just_under_its_rail`.
+The ride can also end where the round does. Where the face beside a concave round closes to a
+point V at the end of the round's edge E₀, its other edge E there sharp, convex and tangent to E₀,
+no ball rests on the face near V at any radius, but one that rides E fits up to V: the offset of the
+round's other face W and E's pipe meet at V + r n_W, tangent to each other there, so both contacts
+are V, the section shrinks to nothing and the round runs out in the point (§3.1). In the distance s
+from V, with κ the relative curvature of E and E₀ in the face, the ball's centre rises over the
+face by √(rκ) s to first order: the round's contact on W leaves V at that slope. The ride starts at
+the one ball that touches the face, E and W at once, found on E as the zero of the clearance from W
+of the ball resting on the face at E. The round's edge is split at that ball's section, a vertex and
+no geometry; the piece before rolls on the face, the piece after on E's pipe, and they share the
+section, a Join (`blend::ride_to_point`). A round rides so only where its caller asks, as above: a
+wall beyond E that carries on above the face ends the round itself, and keeps doing so. Test:
+`tangent_rollover.rs` `the_reported_cylinder_s_foot_is_rounded_to_both_its_points`.
 A face may have several sharp edges the ball can lie on: beside a slot, the slot's near side, its end and
 its far side. The first in the face's edge order is taken whose contact no other of them lies before, in
 the round's own sections (`reaches_over_an_edge`); where one does for every edge, the first. Test: `blend.rs`
@@ -1700,6 +1740,10 @@ given.
   three quarters of the equal rounds' radius on at some drafts, where the check for a round that
   breaks through a wall looks for the ball past the end of theirs): the Setback would take off more
   than the ball does, without a word.
+  Others are the uprights between two whole rims of unequal radii, square to both faces and rounded
+  no smaller than either rim: the uprights go first, and a rim of the upright's own radius closes
+  the corner with a ball, a smaller one with a torus. Holes in the two faces don't matter. All
+  the uprights picked have to be such, or none is built so.
   One more is built in two passes only where the single pass and every other route refuse the
   selection for a corner they do not build, as where a neighbouring mitre of the same rim cuts
   the Setback's setback off: a smaller round on an edge between two cylinders square to a plane
@@ -1728,7 +1772,10 @@ given.
 - **A boss or cut standing inside a round's band is kept** (its walls carried down to the round),
   as the "keep features" option of common practice; letting the round take it is a future option.
 - **A partly selected tangent chain** rounds exactly the selected edges and ends at the smooth vertex
-  with a real End. A vertex where the edge bends, within the tangency tolerance, is smooth. Where
+  with a real End. A vertex where the edge bends, within the tangency tolerance, is smooth. Not where
+  three straight edges meet there at a flat end face, and the bend and the blended edge's angle with
+  that face are both more than the 2 degrees a tangent chain runs on over: the blend ends on that face,
+  as at a sharper bend, wherever that End fits on the edges (`blend_corner::end::bend`). At a smooth vertex, where
   the edge it runs on into turns towards the blend, the blend runs on past the vertex and out of the
   part instead, ending on the end face. Not where the bend first takes that edge to the far side of
   the blended edge continued, deeper than the face's zone tolerance: the part there stands across

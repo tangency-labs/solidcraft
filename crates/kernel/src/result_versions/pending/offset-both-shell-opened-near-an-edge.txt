@@ -1,1 +1,0 @@
-offset: a Both shell of a part whose opened face was picked near its edge keeps the wall beside that face, in place of leaving it out (#42154)

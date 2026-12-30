@@ -1,1 +1,0 @@
-offset: a round made by an offset with rounded corners that passes a corner of its face by less than about ten times the body's tolerance keeps that short piece as an edge (#41706)

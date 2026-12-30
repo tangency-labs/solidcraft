@@ -1484,8 +1484,9 @@ pub fn refine_snap(
             add_constraints_at_point(sk, prev, &targets, line_tool, mid_only, align_points, true, q, &mut state, &mut lined);
             return finish(state, lined, Some(format!("on:{cid}:{},{}", q.x, q.y)));
         }
+        // Square to the very line the segment ends on: the crossing is the foot on it (#14368).
         if let (Some(mut inf), Some((origin, dir))) = (dir_inf.clone(), dir_line)
-            && inf.curve != cid
+            && (inf.curve != cid || inf.kind == crate::inference::Kind::Perpendicular)
             && let Some(q) = solidcraft_engine::sketch::intersect_curve_with_line(sk, ci, origin, dir, lp, tol * 1.4)
         {
             inf.at = q;
@@ -2992,7 +2993,7 @@ fn run_entities(app: &mut SolveApp, t: &Tool) -> bool {
         "sketch.constraint.curvature" => json!({"a": k[0], "b": k[1]}),
         "sketch.circle.two_tangent" => {
             let r = crate::sketch_dims::locked_expression(t, "Radius")
-                .map_or_else(|| json!(two_tangent_default_radius(app, t)), |expression| json!(expression));
+                .map_or_else(|| json!(two_tangent_default_radius(app, t)), |expression| json!(crate::sketch_dims::sent_length(app, expression)));
             // Between the two clicks: each lies on its curve, so the circle in the corner they
             // span is the one nearest their midpoint (#3141).
             let near = xy(t.pts.iter().fold(Vec2::ZERO, |a, p| a + p.0) / t.pts.len().max(1) as f64);
@@ -4795,6 +4796,42 @@ mod glyph_zoom_tests {
         let sk = &st.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch;
         assert!(sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Parallel { .. })), "Parallel missing");
         assert!(sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::PointOnCurve { .. })), "PointOnCurve missing");
+    }
+
+    /// #14368: a segment that ends on a slanted line at a right angle, or nearly so, lands on the foot
+    /// and gets both constraints. Well away from the right angle it only ends on the line.
+    #[test]
+    fn a_line_that_ends_square_on_a_line_is_perpendicular_to_it() {
+        use cad_values::Vec2;
+        use serde_json::json;
+        use solidcraft_engine::sketch::ConstraintKind;
+        // The slanted line runs through (0, 0) and (40, 30); from (6, 42) the foot is (24, 18).
+        for (to, labels, square) in [([24.2, 18.3], vec!["\u{22a5}", "On"], true), ([32.0, 24.1], vec!["On"], false)] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+            h.app.run("sketch.line", json!({"points": [[0, 0], [40, 30]], "infer": false})).unwrap();
+            h.call("ui.view", json!({"view": "top"}));
+            h.settle();
+            h.step(&json!({"start": "sketch.line"})).unwrap();
+            h.step(&json!({"click": {"sketch": [6.0, 42.0]}})).unwrap();
+            h.step(&json!({"move": {"sketch": to}})).unwrap();
+            h.frames(2);
+            assert_eq!(super::current_snap_labels(), labels, "{to:?}");
+            h.step(&json!({"click": {"sketch": to}})).unwrap();
+            h.step(&json!({"key": "Escape"})).unwrap();
+
+            let st = crate::open_meshing::session_world(&h.app.session);
+            let sk = &st.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch;
+            let has = |f: fn(&ConstraintKind) -> bool| sk.constraints.iter().any(|c| f(&c.kind));
+            assert!(has(|k| matches!(k, ConstraintKind::PointOnCurve { .. })), "{to:?}: the end is held on the line");
+            assert_eq!(has(|k| matches!(k, ConstraintKind::Perpendicular { .. })), square, "{to:?}");
+            if square {
+                let off = |p: Vec2| (p.x - 24.0).abs().max((p.y - 18.0).abs());
+                let nearest = (0..sk.points.len()).filter_map(|i| sk.point(i)).map(off).min_by(f64::total_cmp).unwrap();
+                assert!(nearest < 1e-9, "the end is the foot, not {nearest} off it");
+            }
+        }
     }
 
     #[test]
