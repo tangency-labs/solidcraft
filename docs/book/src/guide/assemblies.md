@@ -1034,6 +1034,16 @@ instances**, keeping their identities and placements. Cancelling or choosing a m
 invalid, empty or self-referencing design leaves the assembly unchanged. The operation is
 one undo step and the new path is saved relative to the assembly when possible.
 
+A component linked to a STEP file takes another STEP file in the same way, for example a newer
+revision under another name, or the same file after it moved. Right-click the component in the
+Browser and choose **Component → Replace File…**, or right-click its Import feature in the
+History and choose **Replace File…**. The Import feature stays where it is, so the features,
+joints and placements that use it stay too, and it is one undo step. Scripts use
+`component.relink {component, path}` with a `.step` or `.stp` file. A STEP file gives its faces
+no names, so a later feature finds its face by the place that face has in the file: the reply
+and the status line name the features to check after a file with other geometry comes in. A
+feature whose face is gone fails and says so.
+
 To swap only one occurrence of a component placed several times, right-click that occurrence
 and choose **Component → Relink Source…**. Only that occurrence shows the chosen design. It
 keeps its position, grounding and joints, which move to the same faces of the new design where

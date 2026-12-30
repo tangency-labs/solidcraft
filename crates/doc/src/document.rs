@@ -8698,7 +8698,7 @@ impl LinkTree {
 
 impl DesignLink {
     /// Whether the source is a design that Insert Design reads (not a STEP file or an importer's
-    /// file): only such a link follows a design's configurations, is edited in place or relinked.
+    /// file): only such a link follows a design's configurations or is edited in place.
     pub fn is_design(&self) -> bool {
         self.step_names.is_none() && self.importer.is_none()
     }

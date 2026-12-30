@@ -124,7 +124,7 @@ impl Solid {
 }
 
 /// Whether two solids are the same (see [`Solid::same`]).
-fn same_solid(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> Result<bool> {
+pub(in crate::cmd) fn same_solid(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> Result<bool> {
     Ok(Solid::of(a)?.same(&Solid::of(b)?))
 }
 
@@ -1013,8 +1013,8 @@ fn scope(s: &Session, comp: u64, cmd: &str) -> Result<Scope> {
     let name = source.components.iter().find(|c| c.id == comp).map(|c| c.name.clone()).ok_or_else(|| bad(cmd, "pick a component, not the design"))?;
     if let Some(link) = source.links.get(&comp) {
         // Replace with Link would swap a link for a link: Relink Source changes its file, for a
-        // design's link only (it refuses an imported file's).
-        let relink = if cmd == "component.replace_with_link" && link.is_design() {
+        // design's or a STEP file's link (it refuses an importer's).
+        let relink = if cmd == "component.replace_with_link" && link.importer.is_none() {
             ": to point it at another file, use Relink Source (component.relink)"
         } else {
             ""

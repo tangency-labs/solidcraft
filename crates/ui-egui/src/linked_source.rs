@@ -54,6 +54,16 @@ pub(crate) fn change_mode(app: &mut SolveApp, params: Value) {
     }
 }
 
+/// Replace File… for Import feature `feature`, when it is the one a component linked to a STEP file
+/// reads (#17044): in the feature's menu, in the History and in the Browser, and in its component's.
+pub(crate) fn replace_file_item(doc: &solidcraft_engine::doc::Document, feature: u64) -> Option<crate::ui_kit::Item> {
+    let (component, _) = doc.links.iter().find(|(_, link)| link.feature == feature && link.step_names.is_some())?;
+    Some(
+        crate::ui_kit::Item::action("ui.replaceFile", solidcraft_ui_text::tr_by_id("ui.replace_file"), "update")
+            .with(json!({"component": component})),
+    )
+}
+
 /// Relink Source for the selection, which must name exactly one linked component, through
 /// its browser rows or placements.
 pub(crate) fn start_selected(app: &mut SolveApp) {
@@ -109,9 +119,13 @@ pub(crate) fn start_with(app: &mut SolveApp, component: u64, occurrence: Option<
         return;
     }
     let document = app.session.doc.clone();
-    // A design of any release, or a plain JSON design: what Insert Design takes.
-    let mut extensions = solidcraft_engine::io::DESIGN_EXTS.to_vec();
-    extensions.push("json");
+    // A design of any release, or a plain JSON design: what Insert Design takes. The link of a
+    // STEP file takes another STEP file.
+    let step = document.links.get(&component).is_some_and(|link| link.step_names.is_some());
+    let mut extensions = if step { vec!["step", "stp"] } else { solidcraft_engine::io::DESIGN_EXTS.to_vec() };
+    if !step {
+        extensions.push("json");
+    }
     app.pick_open_for(&extensions, move |app, path| {
         let Some(path) = path else { return };
         // A host or programmatic caller can replace/edit a design while a native picker is
@@ -131,7 +145,12 @@ pub(crate) fn start_with(app: &mut SolveApp, component: u64, occurrence: Option<
         }
         let relinked = solidcraft_engine::io::vfs::allowing_hosts(&hosts, || app.run("component.relink", params));
         if let Ok(result) = relinked {
-            let done = if occurrence.is_some() { app.tr_label("ui.relink_one_done") } else { app.tr_label("ui.relink_done") }.to_string();
+            let done = match (step, occurrence) {
+                (true, _) => "ui.replace_file_done",
+                (false, Some(_)) => "ui.relink_one_done",
+                (false, None) => "ui.relink_done",
+            };
+            let done = app.tr_label(done).to_string();
             let warnings: Vec<&str> = result["warnings"].as_array().into_iter().flatten().filter_map(|w| w.as_str()).collect();
             if warnings.is_empty() {
                 app.set_status(done, false);
@@ -2028,6 +2047,50 @@ mod tests {
         context_menu::run_item(&mut app, item, egui::Pos2::ZERO);
         crate::file_picker::tick(&mut app, &egui::Context::default());
         assert_eq!(names(&app), ["Plate"]);
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    /// #17044: a component linked to a STEP file, and its Import feature in the History and in the
+    /// Browser, offer Replace File…, which asks for a STEP file and reads it in place of the old one.
+    #[test]
+    fn replace_file_is_offered_for_a_linked_step_file_and_reads_the_chosen_one() {
+        let folder = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-replace-file-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let export = |name: &str, length: u32| {
+            let file = folder.join(name).to_string_lossy().into_owned();
+            let mut part = solidcraft_engine_app::session();
+            part.execute("solid.box", &json!({"length": length, "width": 20, "height": 30})).unwrap();
+            part.execute("file.export_step", &json!({"path": file})).unwrap();
+            file
+        };
+        let (old, new) = (export("rev_a.step", 10), export("rev_b.step", 15));
+        let mut app = SolveApp::new(Session::default(), Default::default());
+        let inserted = app.run("file.insert_step", json!({"path": old})).unwrap();
+        let (component, feature) = (inserted["component"].as_u64().unwrap(), inserted["feature"].as_u64().unwrap());
+        let own = app.run("solid.box", json!({"length": 5, "width": 5, "height": 5})).unwrap()["feature"].as_u64().unwrap();
+        fn find(rows: Vec<crate::ui_kit::Item>) -> Option<crate::ui_kit::Item> {
+            rows.into_iter().find_map(|i| if i.id == "ui.replaceFile" { Some(i) } else { find(i.children) })
+        }
+        for target in [Target::Component { id: component }, Target::Feature { id: feature }] {
+            let item = find(context_menu::entries(&app, &target)).expect("the row");
+            assert_eq!(item.params, Some(json!({"component": component})));
+            assert_eq!(item.label, "Replace File…");
+        }
+        assert!(find(context_menu::entries(&app, &Target::Feature { id: own })).is_none(), "not for a feature that reads no file");
+        assert!(replace_file_item(&app.session.doc, own).is_none());
+
+        let item = find(context_menu::entries(&app, &Target::Component { id: component })).unwrap();
+        let chosen = new.clone();
+        app.services.pick_open = Some(Box::new(move |groups| {
+            assert_eq!(crate::OpenFilter::every(groups), ["step", "stp"], "what a STEP link reads");
+            let chosen = chosen.clone();
+            Box::pin(async move { Some(chosen) })
+        }));
+        context_menu::run_item(&mut app, &item, egui::Pos2::ZERO);
+        crate::file_picker::tick(&mut app, &egui::Context::default());
+        assert_eq!(app.status.clone().map(|(text, _, error)| (text, error)), Some(("File replaced.".to_string(), false)));
+        assert_eq!(app.session.doc.links[&component].path, new);
         let _ = std::fs::remove_dir_all(folder);
     }
 

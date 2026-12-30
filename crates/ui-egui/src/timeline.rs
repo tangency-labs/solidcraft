@@ -978,6 +978,7 @@ pub(crate) fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
     if !rule.many {
         v.extend(convert_blend_items(&feature.kind, id));
         v.extend(transfer_items(&feature.kind, id));
+        v.extend(crate::linked_source::replace_file_item(&app.session.doc, id));
         v.extend(kept_items(&app.session, id));
     }
     v.extend([

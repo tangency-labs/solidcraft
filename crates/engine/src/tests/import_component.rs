@@ -2702,6 +2702,183 @@ fn step_source_link_assembly_update_keeps_repeated_bodies_and_components() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// #17044: `component.relink` puts a newer STEP file, under another name, into the Import feature:
+/// the cut and the joint on it stay, one undo takes the old file back, and the reply names the
+/// feature that found its face by the face's place in the file.
+#[test]
+fn relinking_a_step_component_reads_the_new_file_and_keeps_what_is_built_on_it() {
+    let dir = temp_dir("relink-step");
+    let path = part_file(&dir, "bracket");
+    let saved = dir.join("assembly.sc");
+    let mut s = Session { param_check: crate::schema::ParamCheck::Strict, ..Default::default() };
+    let inserted = run(&mut s, "file.insert_step", json!({"path": path}));
+    let component = inserted["component"].as_u64().unwrap();
+    let feature = inserted["feature"].as_u64().unwrap();
+    let sketch = run(&mut s, "sketch.create", json!({"name": "Seat", "plane": {"face": [5, 5, 10]}}))["sketch"].clone();
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [3, 3], "p1": [7, 7]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let cut = run(&mut s, "solid.extrude", json!({"sketch": sketch, "distance": -20, "operation": "cut"}))["feature"].as_u64().unwrap();
+    run(&mut s, "file.save", json!({"path": saved}));
+    let volume = |s: &Session| s.world_state().unwrap().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).sum::<f64>();
+    assert!((volume(&s) - (6000.0 - 160.0)).abs() < 1e-5);
+    let export = |name: &str, command: &str, size: Value| {
+        let file = dir.join(name).to_string_lossy().to_string();
+        let mut source = Session::default();
+        run(&mut source, command, size);
+        run(&mut source, "file.export", json!({"path": file}));
+        file
+    };
+    let newer = export("bracket_rev_b.stp", "solid.box", json!({"length": 40, "width": 20, "height": 10}));
+
+    let (before, steps) = (s.doc.clone(), s.undo.len());
+    let reply = run(&mut s, "component.relink", json!({"component": component, "path": newer}));
+    assert_eq!(reply["component"], component, "{reply}");
+    assert_eq!(reply["feature"], feature, "{reply}");
+    assert_eq!(reply["previous_path"], "bracket.step", "{reply}");
+    assert_eq!(reply["path"], "bracket_rev_b.stp", "{reply}");
+    assert_eq!(reply["geometry_changed"], true, "{reply}");
+    assert!(reply["warnings"].to_string().contains("Seat found the faces by their place in the file"), "{reply}");
+    assert!((volume(&s) - (8000.0 - 160.0)).abs() < 1e-5, "{} {reply}", volume(&s));
+    assert!(s.model.result(cut).unwrap().error.is_none());
+    assert_eq!(body_names(&s), ["bracket"], "the body keeps its name, though the part has the new file's name there");
+    assert_eq!(s.doc.features.iter().map(|f| f.id).collect::<Vec<_>>(), before.features.iter().map(|f| f.id).collect::<Vec<_>>());
+    assert_eq!(run(&mut s, "component.links", json!({}))["links"][0]["changed"], false);
+    assert_eq!(s.undo.len(), steps + 1);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc, before);
+    assert!((volume(&s) - (6000.0 - 160.0)).abs() < 1e-5);
+    run(&mut s, "edit.redo", json!({}));
+    assert!((volume(&s) - (8000.0 - 160.0)).abs() < 1e-5);
+
+    // The link is the new file's from then on.
+    run(&mut s, "file.save", json!({"path": saved}));
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": saved}));
+    export("bracket_rev_b.stp", "solid.box", json!({"length": 50, "width": 20, "height": 10}));
+    run(&mut opened, "component.update_links", json!({}));
+    assert!((volume(&opened) - (10_000.0 - 160.0)).abs() < 1e-5, "{}", volume(&opened));
+    assert_eq!(body_names(&opened), ["bracket"]);
+
+    // A file without the face: the feature fails, and the reply says why.
+    let ball = export("ball.step", "solid.sphere", json!({"radius": 5}));
+    let lost = run(&mut s, "component.relink", json!({"component": component, "path": ball}));
+    assert!(lost["warnings"].to_string().contains("no longer exists"), "{lost}");
+    assert!(s.model.result(cut).unwrap().error.is_some());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// #17044: a newer file of one part names the part and one of its two bodies otherwise. The body is
+/// the same solid where it was, so it keeps its name and the material it was given here. Another
+/// solid is a new body, also one in exactly the old one's box.
+#[test]
+fn relinking_a_step_part_keeps_a_renamed_body_that_did_not_change() {
+    use solidcraft_kernel::{ExportBody, ExportProduct, StepHeader, box_solid};
+    let dir = temp_dir("relink-step-renamed-body");
+    let block = box_solid(Vec3::new(20.0, 0.0, 0.0), Vec3::new(30.0, 10.0, 10.0)).unwrap();
+    // As wide, deep and high as the block, in its place, with a corner cut out along its height.
+    let corner = box_solid(Vec3::new(25.0, 5.0, -1.0), Vec3::new(31.0, 11.0, 11.0)).unwrap();
+    let angle = solidcraft_kernel::boolean(&block, &corner, solidcraft_kernel::BoolOp::Cut).unwrap().unwrap();
+    let (was, now) = (block.exact_bounds().unwrap(), angle.exact_bounds().unwrap());
+    assert!(was.min.dist(now.min) < 1e-9 && was.max.dist(now.max) < 1e-9, "one box");
+    let file = |name: &str, second: &str, body: &solidcraft_kernel::Body| {
+        let first = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        let part = ExportProduct {
+            part_number: String::new(),
+            revision: String::new(),
+            name: name.into(),
+            bodies: vec![
+                ExportBody { name: "Boss-Extrude1".into(), body: &first, color: None },
+                ExportBody { name: second.into(), body, color: None },
+            ],
+            children: Vec::new(),
+        };
+        let path = dir.join(format!("{name}.step")).to_string_lossy().to_string();
+        std::fs::write(&path, solidcraft_kernel::step_export_products(&[part], 0, &StepHeader::default()).unwrap()).unwrap();
+        path
+    };
+    let mut s = Session::default();
+    let component = run(&mut s, "file.insert_step", json!({"path": file("Bracket", "Boss-Extrude2", &block)}))["component"].clone();
+    let names = body_names(&s);
+    assert_eq!(names.len(), 2);
+    run(&mut s, "material.assign", json!({"material": "Brass", "bodies": [names[1]]}));
+    let given = s.doc.materials.clone();
+
+    let reply = run(&mut s, "component.relink", json!({"component": component, "path": file("BracketRevB", "Fillet1", &block)}));
+    assert_eq!(body_names(&s), names, "{reply}");
+    assert_eq!(s.doc.materials, given, "{reply}");
+    assert_eq!(reply["warnings"], json!([]), "{reply}");
+
+    let reply = run(&mut s, "component.relink", json!({"component": component, "path": file("BracketRevC", "Fillet2", &angle)}));
+    assert_eq!(body_names(&s)[0], names[0], "{reply}");
+    assert_ne!(body_names(&s)[1], names[1], "{reply}");
+    assert_ne!(s.doc.materials, given, "{reply}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// #17044: the linked STEP file was moved to another folder: relinking to it there changes no
+/// body and says nothing to check, and a file that is refused changes nothing at all.
+#[test]
+fn relinking_a_step_component_to_its_moved_file_changes_only_the_link() {
+    let dir = temp_dir("relink-step-moved");
+    let path = part_file(&dir, "bracket");
+    let mut s = Session { param_check: crate::schema::ParamCheck::Strict, ..Default::default() };
+    let component = run(&mut s, "file.insert_step", json!({"path": path}))["component"].as_u64().unwrap();
+    run(&mut s, "solid.chamfer", json!({"edges": [[0, 0, 5]], "distance": 1}));
+    std::fs::create_dir_all(dir.join("suppliers")).unwrap();
+    let moved = dir.join("suppliers").join("bracket.step").to_string_lossy().to_string();
+    std::fs::rename(&path, &moved).unwrap();
+
+    let before = s.doc.clone();
+    let corrupt = dir.join("corrupt.step").to_string_lossy().to_string();
+    std::fs::write(&corrupt, b"ISO-10303-21; hostile incomplete file").unwrap();
+    for (params, why) in [
+        (json!({"component": component, "path": path}), "bracket"),
+        (json!({"component": component, "path": corrupt}), "component.relink"),
+        (json!({"component": component, "path": dir.join("part.sc")}), "choose a STEP file (.step or .stp)"),
+        (json!({"component": component, "path": dir.join("part.igs")}), "choose a STEP file (.step or .stp)"),
+        (json!({"component": component, "path": moved, "names": "sync"}), "`names` is for a linked design"),
+        (json!({"component": component, "path": moved, "structure": true}), "`structure` is for a linked design"),
+    ] {
+        let err = s.execute("component.relink", &params).unwrap_err().to_string();
+        assert!(err.contains(why), "{params}: {err}");
+        assert!(!err.contains("component.update_links"), "{params}: {err}");
+        assert_eq!(s.doc, before, "{params}: nothing changed");
+    }
+
+    let boxes = shown_boxes(&s);
+    let steps = s.undo.len();
+    let reply = run(&mut s, "component.relink", json!({"component": component, "path": moved}));
+    assert_eq!(reply["geometry_changed"], false, "{reply}");
+    assert_eq!(reply["warnings"], json!([]), "{reply}");
+    assert_eq!(shown_boxes(&s), boxes);
+    assert_eq!(s.undo.len(), steps + 1);
+    let link = run(&mut s, "component.links", json!({}))["links"][0].clone();
+    assert_eq!(link["found"], true, "{link}");
+    assert_eq!(link["changed"], false, "{link}");
+    assert_eq!(s.doc.links[&component].path, moved);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc, before);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// #17044: a STEP assembly keeps its components and placements when another file takes its place.
+#[test]
+fn relinking_a_step_assembly_keeps_its_components() {
+    let dir = temp_dir("relink-step-assembly");
+    let path = rig_file(&dir);
+    let mut s = Session::default();
+    let component = run(&mut s, "file.insert_step", json!({"path": path}))["component"].as_u64().unwrap();
+    let (boxes, components, occurrences) = (shown_boxes(&s), s.doc.components.clone(), s.doc.occurrences.clone());
+    let newer = dir.join("rig_rev_b.step");
+    let text = std::fs::read_to_string(&path).unwrap().replace("ISO-10303-21;", "ISO-10303-21;\n/* revision B */");
+    std::fs::write(&newer, text).unwrap();
+    run(&mut s, "component.relink", json!({"component": component, "path": newer}));
+    assert_eq!(shown_boxes(&s), boxes);
+    assert_eq!(s.doc.components, components);
+    assert_eq!(s.doc.occurrences, occurrences);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn step_source_link_update_rebuilds_downstream_features() {
     let dir = temp_dir("link-downstream");

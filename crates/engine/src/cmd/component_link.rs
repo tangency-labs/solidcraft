@@ -140,7 +140,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&RELINK_CONTRACT)
         .output(output_schema_for::<RelinkResult>)
         .params(
-        "component: id or name of a linked component; path: a saved design (.sc or .json); configuration?: row name or id, null to follow the saved source state (omitted: keep the selection for the same file, otherwise follow the new file); parameters?: {name: expression} (omitted: keep the link's for the same file; null clears them) — replaces the source and linked bodies for all its occurrences, preserving identities and placements; names?: \"keep\" (default) leaves the body names as relinking always did (replaced only when the new source has another number of bodies), \"sync\" takes the new source's body names, renames what other features, materials and appearances keep under the old names with them, and gives the linked feature the source design's name when it still has its component's (component and placement names stay yours; only for the whole component, a placement relinked on its own shows a component made from the new source); occurrence?: one of its placements — when it has others, only that placement comes to show the design, as a placement of the component already linked to it or of a new one under the same parent, keeping its position and joints (component is then the one it shows, previous_component the one it showed); structure?: bool (default: as the link is; true keeps the design's own components as components inside the linked one, as component.insert_design does, false puts every body into the linked component itself; with occurrence it is for a link made new, one that is there stays as it is); flexible?: bool (default: each occurrence as it is; see component.insert_design; with occurrence: that occurrence, which comes rigid without it, since its joints and its pose were its old design's; a joint of this design that is on an occurrence inside it stays where it is, as a frame on the occurrence, and is named in warnings); returns path, previous_path, warnings, joint_errors, joint_conflicts, joint_deviations, moved_occurrences, removed_joints and removed_motion_links (each joint and motion link the relink removed, with why)",
+        "component: id or name of a linked component; path: a saved design (.sc or .json), or for a component linked to a STEP file the STEP file (.step or .stp) to read instead, such as a newer revision or the same file in another folder: its Import feature stays, with the features, joints and placements that use it, as when component.update_links finds a changed file, and warnings names the features to check, which found their faces by place in the file; only occurrence (one with no other placement beside it) goes with it; configuration?: row name or id, null to follow the saved source state (omitted: keep the selection for the same file, otherwise follow the new file); parameters?: {name: expression} (omitted: keep the link's for the same file; null clears them) — replaces the source and linked bodies for all its occurrences, preserving identities and placements; names?: \"keep\" (default) leaves the body names as relinking always did (replaced only when the new source has another number of bodies), \"sync\" takes the new source's body names, renames what other features, materials and appearances keep under the old names with them, and gives the linked feature the source design's name when it still has its component's (component and placement names stay yours; only for the whole component, a placement relinked on its own shows a component made from the new source); occurrence?: one of its placements — when it has others, only that placement comes to show the design, as a placement of the component already linked to it or of a new one under the same parent, keeping its position and joints (component is then the one it shows, previous_component the one it showed); structure?: bool (default: as the link is; true keeps the design's own components as components inside the linked one, as component.insert_design does, false puts every body into the linked component itself; with occurrence it is for a link made new, one that is there stays as it is); flexible?: bool (default: each occurrence as it is; see component.insert_design; with occurrence: that occurrence, which comes rigid without it, since its joints and its pose were its old design's; a joint of this design that is on an occurrence inside it stays where it is, as a frame on the occurrence, and is named in warnings); returns path, previous_path, warnings, joint_errors, joint_conflicts, joint_deviations, moved_occurrences, removed_joints and removed_motion_links (each joint and motion link the relink removed, with why)",
     ),
     CommandSpec::new(
         "component.set_link_parameters",
@@ -4935,7 +4935,7 @@ pub(super) fn settle_old_links(s: &mut Session) -> Option<String> {
     let unsaved = s.is_dirty();
     let before = s.before_change();
     let mut failed = Vec::new();
-    let done = update_links_inner(s, &json!({"components": comps}), true, &mut failed);
+    let done = update_links_inner(s, &json!({"components": comps}), true, false, &mut failed);
     if solidcraft_doc::progress::cancelled() {
         s.put_back(before);
         return None;
@@ -6040,6 +6040,8 @@ struct ApplyContext<'a> {
     /// STEP parts keep the reading of units they were saved with: what the user did not ask for
     /// (a design opening, the refresh of changed links) resizes nothing.
     keep_units: bool,
+    /// The link was given another STEP file ([`replace_step_file`]).
+    replaced: bool,
     /// Links whose bodies changed and whose design's components are kept: their placements are
     /// synced once the refresh has the new bodies.
     tree_queue: &'a mut Vec<(usize, u64, u64, tree::SourceTree, tree::Keep, Option<std::sync::Arc<solidcraft_doc::ModelState>>)>,
@@ -6212,6 +6214,12 @@ fn apply_evaluated_link(
         let now = import.as_ref().and_then(|import| import.bodies.get(new));
         was.zip(now).is_some_and(|(was, now)| same_place(&was.body, &now.body))
     };
+    let unmoved = |old: usize, new: usize| {
+        let was = built.as_ref().and_then(|(state, slots)| state.bodies.get(*slots.get(&old)?));
+        let now = import.as_ref().and_then(|import| import.bodies.get(new));
+        was.zip(now).is_some_and(|(was, now)| extract::same_solid(&was.body, &now.body).unwrap_or(false))
+    };
+    let one_part = !ctx.s.doc.components.iter().any(|c| c.parent == comp);
     if let Some(f) = ctx.s.doc_mut().feature_mut(link.feature) {
         if !same {
             if old_names.is_empty() {
@@ -6229,7 +6237,7 @@ fn apply_evaluated_link(
                     &link.source_names
                 };
                 let renamed_source = if link.step_names.is_none() { source_names_as_now(stored, &eval.kind, &eval.body_names) } else { None };
-                let out = realign_linked_bodies_with_records(
+                let mut out = realign_linked_bodies_with_records(
                     renamed_source.as_deref().unwrap_or(&link.source_names),
                     &old.0,
                     old.1.as_deref(),
@@ -6249,6 +6257,14 @@ fn apply_evaluated_link(
                     &eval.faces,
                     link.step_names.is_none().then_some(&same_place),
                 );
+                // A newer file of one part often names it otherwise, and its bodies take the part's
+                // name: they keep the names they have here, which what is built on them goes by.
+                let renamed_part = ctx.replaced && one_part && out.matched_count == 0 && old_names.len() == eval.body_names.len();
+                // Where the file still names some of them as before, one that is the same solid in the
+                // same place keeps its name too: a name alone could be a deleted body's or a new one's.
+                if ctx.replaced && one_part && out.matched_count > 0 {
+                    keep_unmoved_bodies(&mut out, &old_names, &link.inherited, &unmoved);
+                }
                 // A name the body was given here stays, also one that only adds to the design's
                 // (`Pin (left)` for `Pin`).
                 let sources = renamed_source.as_deref().unwrap_or(&link.source_names);
@@ -6258,11 +6274,17 @@ fn apply_evaluated_link(
                     let source = out.old_slots.get(*at).copied().flatten().and_then(|k| sources.get(k));
                     here == source || !here.is_some_and(|here| f.requested_body_names.contains(here))
                 });
-                f.body_names = out.body_names;
-                if !renamed.is_empty() {
-                    ctx.rename_queue.push((slot, link.feature, renamed));
+                if renamed_part {
+                    if f.body_names.is_empty() {
+                        f.body_names.clone_from(&old_names);
+                    }
+                } else {
+                    f.body_names = out.body_names;
+                    if !renamed.is_empty() {
+                        ctx.rename_queue.push((slot, link.feature, renamed));
+                    }
+                    realigned = Some((out.inherited, out.removed));
                 }
-                realigned = Some((out.inherited, out.removed));
             }
             f.kind = eval.kind;
             if !ctx.keep_units {
@@ -6312,12 +6334,13 @@ fn apply_evaluated_link(
 /// bodies, the names of their faces, the properties they inherit and, for a link that keeps its
 /// design's components, where the design has them and what it calls them.
 fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
-    update_links_inner(s, p, false, &mut Vec::new())
+    update_links_inner(s, p, false, false, &mut Vec::new())
 }
 
 /// `failed` takes the links that could not be read, for a caller that gets an error: the reply has
-/// them otherwise.
-fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool, failed: &mut Vec<LinkFailure>) -> Result<Value> {
+/// them otherwise. `replaced`: the link names another STEP file than the one it read
+/// ([`replace_step_file`]).
+fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool, replaced: bool, failed: &mut Vec<LinkFailure>) -> Result<Value> {
     let cmd = "component.update_links";
     let only = match (p.get("component"), p.get("components")) {
         (Some(_), Some(_)) => return Err(bad(cmd, "give `component` or `components`, not both")),
@@ -6809,6 +6832,7 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool, faile
                     step_queue: &mut step_queue,
                     tree_queue: &mut tree_queue,
                     keep_units,
+                    replaced,
                 };
                 let keep = tree::Keep::of(link.tree.as_ref());
                 apply_evaluated_link(
@@ -6986,6 +7010,7 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool, faile
                     step_queue: &mut step_queue,
                     tree_queue: &mut tree_queue,
                     keep_units,
+                    replaced,
                 };
                 apply_evaluated_link(&mut ctx, slot, comp, cname, &link, &old, &file, before, eval, tree::Keep::of(link.tree.as_ref()))?;
             }
@@ -7763,6 +7788,29 @@ fn same_place(was: &solidcraft_kernel::Body, now: &solidcraft_kernel::Body) -> b
     matches!((was.exact_bounds(), now.exact_bounds()), (Ok(a), Ok(b)) if a.meets(&b))
 }
 
+/// Give each body that no name matched the name and baseline (`old_names`, `old_inherited`) of the
+/// one body that went and is `unmoved` in it, when it is the only new one there too.
+fn keep_unmoved_bodies(
+    out: &mut RealignedBodies,
+    old_names: &[String],
+    old_inherited: &[LinkedBodyProperties],
+    unmoved: &dyn Fn(usize, usize) -> bool,
+) {
+    let went: Vec<usize> = (0..old_names.len()).filter(|k| !old_names[*k].is_empty() && !out.old_slots.contains(&Some(*k))).collect();
+    let came: Vec<usize> = (0..out.old_slots.len()).filter(|j| out.old_slots[*j].is_none()).collect();
+    let pairs: Vec<(usize, usize)> = came.iter().flat_map(|j| went.iter().map(|k| (*j, *k))).filter(|(j, k)| unmoved(*k, *j)).collect();
+    for &(j, k) in &pairs {
+        if pairs.iter().filter(|(a, b)| *a == j || *b == k).count() == 1
+            && let (Some(name), Some(inherited), Some(slot)) = (out.body_names.get_mut(j), out.inherited.get_mut(j), out.old_slots.get_mut(j))
+        {
+            name.clone_from(&old_names[k]);
+            *inherited = old_inherited.get(k).cloned().unwrap_or_default();
+            *slot = Some(k);
+            out.removed.retain(|gone| *gone != old_names[k]);
+        }
+    }
+}
+
 /// For each body of `new_faces`, the body of `old_faces` it shares the most face names with, when
 /// each is the other's best match on the names that only one body has on each side.
 fn bodies_sharing_faces(old_faces: &[Vec<String>], new_faces: &[Vec<String>]) -> Vec<Option<usize>> {
@@ -8256,14 +8304,14 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "component.relink";
     let comp = component_key(s, p, "component", cmd)?;
     let link = s.doc.links.get(&comp).cloned().ok_or_else(|| bad(cmd, "that component is not linked to a design"))?;
-    if !link.is_design() {
-        return Err(bad(
-            cmd,
-            "this is the link of an imported file (STEP or an importer plugin's), not of a design: break the link and insert the new file",
-        ));
+    if link.importer.is_some() {
+        return Err(bad(cmd, "this is the link of a file an importer reads, not of a design or a STEP file: break the link and insert the new file"));
     }
     if !matches!(s.doc.feature(link.feature), Some(f) if f.component == comp && matches!(f.kind, FeatureKind::Import { .. })) {
         return Err(bad(cmd, "the linked bodies are gone; break the link or insert the design again"));
+    }
+    if link.step_names.is_some() {
+        return replace_step_file(s, p, comp, &link);
     }
     let given = str_(p, "path").filter(|x| !x.trim().is_empty() && x.len() < 4096).ok_or_else(|| bad(cmd, "`path` is required"))?;
     let sync = match p.get("names") {
@@ -8335,6 +8383,108 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
             param_warnings: Vec::new(),
         },
     )
+}
+
+/// `component.relink` of a component linked to a STEP file: its Import feature reads the STEP file
+/// at `path` instead (#17044). The rest is what Update Links does when the file itself changed, so
+/// the bodies, components, placements and what is built on the faces are matched the same way.
+fn replace_step_file(s: &mut Session, p: &Value, comp: u64, link: &DesignLink) -> Result<Value> {
+    let cmd = "component.relink";
+    for key in ["configuration", "configuration_identity", "parameters", "names", "structure", "flexible"] {
+        if p.get(key).is_some_and(|v| !v.is_null()) {
+            return Err(bad(cmd, format!("`{key}` is for a linked design, and this component is linked to a STEP file")));
+        }
+    }
+    if lone_placement(s, p, comp, cmd)?.is_some() {
+        return Err(bad(cmd, "a STEP file is replaced for all placements of its component: leave out `occurrence`"));
+    }
+    let given = str_(p, "path").filter(|x| !x.trim().is_empty() && x.len() < 4096).ok_or_else(|| bad(cmd, "`path` is required"))?;
+    if !is_step_source(given) {
+        return Err(bad(cmd, "this component is linked to a STEP file: choose a STEP file (.step or .stp)"));
+    }
+    // A network or device path is judged from its text before the disk is asked anything.
+    link_refused(s.path.as_deref(), given).map_err(|e| bad(cmd, e.to_string()))?;
+    let file = absolute(Path::new(given));
+    let feature = link.feature;
+    let previous_path = stored(s.path.as_deref(), &resolve(s.path.as_deref(), &link.path));
+    let source = |s: &Session| s.doc.feature(feature).map(|f| f.kind.clone());
+    let old = source(s);
+    let joints_before = snapshot_relink_joints(s, comp, None);
+    let poses_before = snapshot_occurrence_poses(s);
+    let records_before = RelinkRecords::of(s);
+    let path = file.to_string_lossy().into_owned();
+    if link.path != path {
+        if let Some(kept) = s.doc_mut().links.get_mut(&comp) {
+            kept.path.clone_from(&path);
+        }
+        s.revision += 1;
+    }
+    // Session::execute puts the link back with the rest when the file can't be read.
+    let mut updated = update_links_inner(s, &json!({"component": comp}), false, true, &mut Vec::new()).map_err(|e| match e {
+        _ if is_cancelled() => EngineError::Other(format!("{cmd} cancelled")),
+        EngineError::BadParams { msg, .. } => bad(cmd, msg),
+        e => bad(cmd, e.to_string()),
+    })?;
+    let mut warnings: Vec<String> = match updated.get_mut("warnings").map(Value::take) {
+        Some(Value::Array(said)) => said.into_iter().filter_map(|w| w.as_str().map(str::to_string)).collect(),
+        _ => Vec::new(),
+    };
+    // The same text from another file leaves the feature as it is but for the file it names.
+    if let Some(FeatureKind::Import { file: named, .. }) = s.doc.feature(feature).map(|f| &f.kind)
+        && *named != path
+        && let Some(FeatureKind::Import { file: named, .. }) = s.doc_mut().feature_mut(feature).map(|f| &mut f.kind)
+    {
+        *named = path;
+    }
+    let geometry_changed = !old.zip(source(s)).is_some_and(|(old, new)| same_import_source(&old, &new));
+    if geometry_changed {
+        let built_on = features_on_file_places(s, feature);
+        if !built_on.is_empty() {
+            warnings.push(format!(
+                "a STEP file names no faces, so {} found the faces by their place in the file, which the new file can list in another order: check what is built on them",
+                built_on.join(", ")
+            ));
+        }
+    }
+    let (removed_joints, removed_motion_links) = records_before.removed(s, &mut warnings);
+    // Update Links has said what the solver reports: it is only given as rows here.
+    let (mut joint_errors, joint_conflicts) = joint_diagnostics(s, &mut Vec::new());
+    let joint_deviations = relink_joint_deviations(s, &joints_before, &mut warnings, &mut joint_errors);
+    let moved_occurrences = relink_moved_occurrences(s, &poses_before, &mut warnings);
+    reply(
+        cmd,
+        RelinkResult {
+            component: comp,
+            previous_component: None,
+            occurrence: None,
+            feature,
+            path: stored(s.path.as_deref(), &file),
+            previous_path,
+            geometry_changed,
+            warnings,
+            joint_errors,
+            joint_conflicts,
+            joint_deviations,
+            moved_occurrences,
+            removed_joints,
+            removed_motion_links,
+            param_warnings: Vec::new(),
+        },
+    )
+}
+
+/// The working features of the design that name a face of Import feature `import`, or an edge of
+/// one, by its place in the file (`F<import>:face:<k>`): the file gave its faces no names.
+fn features_on_file_places(s: &Session, import: u64) -> Vec<String> {
+    let numbered = format!("F{import}:face:");
+    let failing = |id: u64| s.model.result(id).is_some_and(|r| r.error.is_some());
+    s.doc
+        .features
+        .iter()
+        .filter(|f| !f.suppressed && !matches!(f.kind, FeatureKind::Import { .. } | FeatureKind::MeshImport { .. }) && !failing(f.id))
+        .filter(|f| serde_json::to_string(&f.kind).is_ok_and(|text| text.contains(&numbered)))
+        .map(|f| f.name.clone())
+        .collect()
 }
 
 /// The joints and motion links of the design before a relink, read so the ones it removes can be
