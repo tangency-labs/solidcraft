@@ -17928,6 +17928,22 @@ fn absorb_sheet_cuts(
     validation: kernel::Validation,
     warning: &mut Option<String>,
 ) -> Result<()> {
+    let (made, notes) = kernel::held_kernel::noting(|| absorb_sheet_cuts_unnoted(doc, vals, before, after, f, validation, warning));
+    made?;
+    notes.into_iter().for_each(|note| append_warning(warning, note.text));
+    Ok(())
+}
+
+/// [`absorb_sheet_cuts`], without what the kernel notes on the bodies it makes.
+fn absorb_sheet_cuts_unnoted(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    before: &ModelState,
+    after: &mut ModelState,
+    f: &Feature,
+    validation: kernel::Validation,
+    warning: &mut Option<String>,
+) -> Result<()> {
     let weigh = validation == kernel::Validation::EachStep;
     // Only a sheet that takes the cut reads its letters: without one they would be worked out and dropped.
     let letters = if after.surface_sheets.is_empty() { None } else { more::cut_letters(vals, after, f) };
@@ -31430,7 +31446,8 @@ fn grown_cut_tools(
 /// copy is named as a copy of what `f` built ([`crate::lineage::Operand::CopiedTool`]).
 fn surface_sheet_tools(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &ModelState) -> Result<Vec<Traced>> {
     let mut scratch = st.clone();
-    surface::eval(doc, vals, f, &mut scratch, &mut None, &surface::SeamSides::new(kernel::ShortSides::Every))?;
+    // What its kernel notes on the sheet is said by `f`, which built it first.
+    kernel::held_kernel::noting(|| surface::eval(doc, vals, f, &mut scratch, &mut None, &surface::SeamSides::new(kernel::ShortSides::Every))).0?;
     let made = scratch.bodies.split_off(st.bodies.len().min(scratch.bodies.len()));
     Ok(made
         .into_iter()
@@ -42584,7 +42601,8 @@ fn eval_finger_joint(
     let anchor = bodies.first().ok_or_else(|| DocError::Invalid("a finger joint needs at least two bodies".into()))?;
     for second in bodies.iter().skip(1) {
         let pair = [anchor.clone(), second.clone()];
-        let result = (|| -> Result<Option<ModelState>> {
+        // The notes of a pair that is not applied go with it.
+        let (result, notes) = kernel::held_kernel::noting(|| -> Result<Option<ModelState>> {
             let a = st.body(&anchor.0).ok_or_else(|| DocError::Unknown(format!("body `{anchor}`")))?;
             let b = st.body(&second.0).ok_or_else(|| DocError::Unknown(format!("body `{second}`")))?;
             let a = kernel::transform_matrix(&a.body, crate::mat_mul(&inverse, &body_world(doc, a)))?;
@@ -42599,9 +42617,10 @@ fn eval_finger_joint(
                 return Err(DocError::Invalid(why));
             }
             Ok(Some(trial))
-        })();
+        });
         match result {
             Ok(Some(trial)) => {
+                kernel::held_kernel::noted(notes);
                 *st = trial;
                 applied += 1;
             }

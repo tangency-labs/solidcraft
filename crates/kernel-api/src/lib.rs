@@ -418,7 +418,8 @@ pub enum BackendError {
         /// The largest size that builds, where the kernel names one.
         largest: Option<f64>,
     },
-    /// No room: an inward offset leaves none, walls touch, a wall folds.
+    /// No room: an inward offset leaves none, walls touch, a wall folds. A round or chamfer too
+    /// large for its faces is [`BackendError::TooLarge`], whose size the user is offered.
     #[error("{why}")]
     NoRoom {
         /// Where there was no room, in words.
