@@ -3849,6 +3849,23 @@ fn combined_meshes_have_the_exact_volume_and_survive_a_reopen() {
     }
 }
 
+/// #37831: Edit Feature turns a cut of one mesh from another into a join in place: the same step under
+/// its name, one undo step.
+#[test]
+fn a_mesh_combination_is_edited_in_the_timeline() {
+    let mut s = mesh_blocks(&[("A", [0.; 3], [10.; 3]), ("B", [5., 2., 2.], [15., 12., 12.])]);
+    let made = run(&mut s, "mesh.combine", json!({"target": "A", "tools": ["B"], "operation": "cut"}));
+    let steps: Vec<_> = s.doc.features.iter().map(|f| (f.id, f.name.clone())).collect();
+    let edit = json!({"feature": made["feature"], "command": "mesh.combine", "params": {"target": "A", "tools": ["B"], "operation": "join"}});
+    run(&mut s, "timeline.redefine", edit);
+    assert_no_errors(&s);
+    assert_eq!(body_names(&s), ["A"]);
+    assert!((mesh_volume(&s, "A") - 1680.).abs() < 1e-9);
+    assert_eq!(s.doc.features.iter().map(|f| (f.id, f.name.clone())).collect::<Vec<_>>(), steps);
+    run(&mut s, "edit.undo", json!({}));
+    assert!((mesh_volume(&s, "A") - 680.).abs() < 1e-9);
+}
+
 /// #37831: a 4 mm cube cut from the middle of a 10 mm block leaves a hollow, 1000 - 64 = 936 mm³. An
 /// STL has loose triangles and no shells, so the hollow must come back by its winding alone: its walls
 /// facing into it take 64 from the 1000 that the outside encloses.
