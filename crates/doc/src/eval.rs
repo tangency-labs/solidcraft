@@ -41514,28 +41514,31 @@ pub(crate) fn tangent_faces(b: &ModelBody, picked: &[usize]) -> Result<Vec<usize
     Ok(kernel::smooth_face_chain_of_faces(&b.body, picked, solidcraft_geom::TANGENT_CHAIN)?)
 }
 
-/// An exact point of face `f` of `b`, of the tangent chain `chain`, that names it: one inside it,
-/// or, where another face lies there too (a small corner patch can lie on the round beside it), the
-/// first of the kernel's points over it that does ([`kernel::Body::area_samples`]). Where none does,
-/// the one inside, if the face it names is of the chain as well.
+/// An exact point of face `f` of `b`, of the tangent chain `chain`, that names it: the kernel's point
+/// inside it. That one can lie off a small corner patch, or where another face lies too: then the
+/// place on the face nearest it, or nearest one of the kernel's points over the face
+/// ([`kernel::Body::area_samples`]), the first that lies on no other face. Where none does, the point
+/// inside, if the face it names is of the chain as well.
 ///
 /// # Errors
 /// The kernel's, for a face it can place no point in; a point that names a face off the chain.
 fn point_naming(b: &ModelBody, f: usize, chain: &[usize]) -> kernel::Result<Vec3> {
+    use crate::appearance::{face_index_at, one_face_at};
     /// The points over the body for each side of its box, and the most of them.
     const ACROSS: f64 = 64.0;
     const MOST: usize = 4096;
-    // (the kernel takes the nearest exact face, the document's lookup a display triangle's first)
-    let named = |p: Vec3| [b.body.nearest_face(p).map(|(_, g)| g), crate::appearance::face_index_at(b, p)];
     let inside = b.body.point_inside_face(f)?;
-    let beside = named(inside);
-    if beside == [Some(f); 2] {
+    // (the kernel takes the nearest exact face, the document's lookup a display triangle's first)
+    if b.body.face_within(inside, b.body.tolerance())? == Some(f) && face_index_at(b, inside) == Some(f) {
         return Ok(inside);
     }
     let over = b.body.area_samples(b.body.size() / ACROSS, MOST, kernel::api::AreaPart::ALL)?;
-    match over.points.iter().filter(|p| p.face == f).map(|p| Vec3::from(p.point)).find(|p| named(*p) == [Some(f); 2]) {
+    let near = std::iter::once(inside).chain(over.points.iter().filter(|p| p.face == f).map(|p| p.point.into()));
+    let mut on = near.filter_map(|p| Some(kernel::point_closest(p, &b.body, kernel::Members::Faces(&[f])).ok()??.to));
+    let alone = |p: &Vec3| one_face_at(b, *p) == Ok(f) && face_index_at(b, *p) == Some(f);
+    match on.find(alone) {
         Some(p) => Ok(p),
-        None if beside.iter().all(|g| g.is_some_and(|g| chain.contains(&g))) => Ok(inside),
+        None if face_index_at(b, inside).is_some_and(|g| chain.contains(&g)) => Ok(inside),
         None => Err(kernel::KernelError::Invalid(format!(
             "Tangent Chain reaches a face at {inside} that a point can't tell from the face beside it; turn it off and pick the faces to take"
         ))),
@@ -49085,9 +49088,9 @@ mod chain_tests {
 
     /// Each face of a chain has a point that names it, as a Shell opens the faces its points name. The
     /// rounds along a bar's top edge and round the boss it runs into meet in a corner patch that lies
-    /// on the boss's round in part, and the kernel's point inside the patch names that round (the kernel
-    /// case `1207-fillet-bar-top-edge-and-boss-arc-together`): the patch stayed closed, and the Shell was
-    /// refused.
+    /// on the boss's round in part (the kernel case `1207-fillet-bar-top-edge-and-boss-arc-together`). The
+    /// kernel's point inside the patch lies off it and names that round: the patch would stay closed, and
+    /// the Shell be refused.
     #[test]
     fn each_point_of_a_tangent_chain_names_its_face() {
         let bar = kernel::box_solid(Vec3::new(0.0, -15.0, 0.0), Vec3::new(100.0, 15.0, 10.0)).unwrap();
@@ -49100,7 +49103,7 @@ mod chain_tests {
         // either side of the bar, and the patch
         assert_eq!(chain.len(), 7, "{chain:?}");
         for (face, p) in chain {
-            assert_eq!(arm.body.nearest_face(p).map(|(_, f)| f), Some(face), "{p:?}");
+            assert_eq!(crate::appearance::one_face_at(&arm, p), Ok(face), "{p:?}");
             assert_eq!(crate::appearance::face_index_at(&arm, p), Some(face), "{p:?}");
         }
     }

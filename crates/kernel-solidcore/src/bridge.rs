@@ -253,22 +253,26 @@ pub fn smooth_face_chain_of_faces(body: &Body, faces: &[usize], angle: f64) -> R
     Ok(chain)
 }
 
-/// Which of `edges` have their two faces meeting within `angle` radians all along them. Between planes,
-/// cylinders, cones, spheres and tori that is proved ([`crate::blend::edges_within`]). At a round that
-/// keeps its definition or a spline face the proof can spend its whole budget, up to minutes an edge,
-/// and then leave it undecided: there the faces' exact normals are compared at [`PLACES`] places along
-/// the edge. An edge without such normals is smooth where the blend's own test finds it so, and is
-/// proved where not; one the proof leaves undecided goes by that test too, as [`crate::smooth_picks`]
-/// reads it.
+/// Which of `edges` have their two faces meeting smoothly all along them, within `angle` radians.
+///
+/// Between planes, cylinders, cones, spheres and tori the kernel decides that
+/// ([`crate::blend::edges_within`]), without every proof whatever the design asks for: this chooses
+/// faces, it builds none. At a spline face or a round that keeps its definition the kernel can spend
+/// minutes on an edge and leave it undecided. So a round's edge is smooth where the blend's own test
+/// finds it so ([`crate::blend::found_smooth`]), as [`crate::smooth_picks`] reads it, and at any other
+/// the faces' exact normals are compared at [`PLACES`] places along it. An edge whose points lie a
+/// little off its faces has no normals there: the blend's test decides, then the kernel.
 fn smooth_all_along(body: &Body, edges: &[usize], angle: f64) -> Result<std::collections::BTreeSet<usize>> {
+    use crate::blend::{edges_within, found_smooth};
     use solidcore_record::brep::Surface as S;
     /// Evenly spread, the first and the last near the edge's ends, where faces tend to part.
     const PLACES: usize = 24;
     let (topology, faces) = (body.topology(), &body.record().faces);
+    let of = |f: &usize| faces.get(*f).map(|f| &f.surface);
+    let round = |f: &usize| matches!(of(f), Some(S::Blend { .. }));
     let simple = |f: &usize| {
-        let of = faces.get(*f).map(|f| &f.surface);
         matches!(
-            of,
+            of(f),
             Some(
                 S::Plane { .. }
                     | S::PlaneThrough { .. }
@@ -280,7 +284,18 @@ fn smooth_all_along(body: &Body, edges: &[usize], angle: f64) -> Result<std::col
             )
         )
     };
-    let (mut prove, others): (Vec<usize>, Vec<usize>) = edges.iter().copied().partition(|&e| topology.edge_faces(e).iter().all(simple));
+    // Those of `asked` the blend's test finds smooth, and the others.
+    let tested = |asked: Vec<usize>| -> Result<(Vec<usize>, Vec<usize>)> {
+        let found = found_smooth(body, &asked)?;
+        let (yes, no): (Vec<_>, Vec<_>) = asked.into_iter().zip(found).partition(|&(_, found)| found);
+        Ok((yes.into_iter().map(|(e, _)| e).collect(), no.into_iter().map(|(e, _)| e).collect()))
+    };
+    let (mut ask, curved): (Vec<usize>, Vec<usize>) = edges.iter().copied().partition(|&e| topology.edge_faces(e).iter().all(simple));
+    let (rounds, mut others): (Vec<usize>, Vec<usize>) = curved.into_iter().partition(|&e| topology.edge_faces(e).iter().any(round));
+    let (found, sharper) = tested(rounds)?;
+    let mut smooth: std::collections::BTreeSet<usize> = found.into_iter().collect();
+    others.extend(sharper);
+
     let mut places = Vec::new();
     for &e in &others {
         let (Some(curve), &[f, g]) = (body.edge_curve(e), topology.edge_faces(e).as_slice()) else { continue };
@@ -298,21 +313,15 @@ fn smooth_all_along(body: &Body, edges: &[usize], angle: f64) -> Result<std::col
             *meet.entry(e).or_insert(true) &= cosine > least;
         }
     }
-    // An edge whose points lie a little off its faces gives no normals.
-    let blind: Vec<usize> = others.into_iter().filter(|e| !meet.contains_key(e)).collect();
-    let mut smooth: std::collections::BTreeSet<usize> = meet.into_iter().filter(|&(_, meet)| meet).map(|(e, _)| e).collect();
-    for (&e, found) in blind.iter().zip(crate::blend::found_smooth(body, &blind)?) {
-        if found {
-            smooth.insert(e);
-        } else {
-            prove.push(e);
-        }
-    }
-    let proved = crate::blend::edges_within(body, &prove, angle)?;
-    let open: Vec<usize> = prove.iter().zip(&proved).filter(|(_, p)| p.is_none()).map(|(&e, _)| e).collect();
-    let found = crate::blend::found_smooth(body, &open)?;
-    smooth.extend(prove.into_iter().zip(proved).filter(|(_, p)| *p == Some(true)).map(|(e, _)| e));
-    smooth.extend(open.into_iter().zip(found).filter(|(_, found)| *found).map(|(e, _)| e));
+    let (found, unsure) = tested(others.into_iter().filter(|e| !meet.contains_key(e)).collect())?;
+    smooth.extend(meet.into_iter().filter(|&(_, meet)| meet).map(|(e, _)| e));
+    smooth.extend(found);
+    ask.extend(unsure);
+
+    let decided = crate::rigor::with_rigor(crate::rigor::Rigor::Fast, || edges_within(body, &ask, angle))?;
+    let open: Vec<usize> = ask.iter().zip(&decided).filter(|(_, d)| d.is_none()).map(|(&e, _)| e).collect();
+    smooth.extend(ask.into_iter().zip(decided).filter(|(_, d)| *d == Some(true)).map(|(e, _)| e));
+    smooth.extend(tested(open)?.0);
     Ok(smooth)
 }
 
