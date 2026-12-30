@@ -328,6 +328,10 @@ fn shade_on(
             for one in patches {
                 placed.push(match one {
                     Alone::Wall(wall) => Judged::Wall(wall),
+                    Alone::Leaning(patch, seen) => {
+                        blockers.push(Blocker { patch, seen });
+                        Judged::Wall(patch)
+                    }
                     Alone::Faces(patch, regions) => {
                         let from = blockers.len();
                         blockers.extend(regions.into_iter().map(|seen| Blocker { patch, seen }));
@@ -402,6 +406,9 @@ fn read_alone<'a>(
 /// A patch as it reads without anything over it.
 enum Alone<'a> {
     Wall(&'a Patch),
+    /// A piece that [leans back](leans_back): looked at as a wall, but it may cover others with
+    /// the region it has on the side its face is on.
+    Leaning(&'a Patch, Seen),
     /// The regions that face up and down, seen along `up`.
     Faces(&'a Patch, Vec<Seen>),
 }
@@ -420,7 +427,18 @@ impl<'a> Alone<'a> {
         }
         if is_wall(&patch.shape, view.up, tol.angle) {
             let found = stuck(patch, view, &[], &[], tol, poll)?;
-            return Ok(readable(&found).then_some(Alone::Wall(patch)));
+            if !readable(&found) {
+                return Ok(None);
+            }
+            if !leans_back(&patch.shape, view.up) {
+                return Ok(Some(Alone::Wall(patch)));
+            }
+            for side in [1.0, -1.0] {
+                if let Ok(Some(seen)) = Seen::new(patch, view, side) {
+                    return Ok(Some(Alone::Leaning(patch, seen)));
+                }
+            }
+            return Ok(None);
         }
         let Some(own) = own_view(patch, view) else {
             return Ok(None);
@@ -2249,6 +2267,31 @@ mod tests {
         // What is only under it is behind its face.
         let floor = exact(1, rect(-1.0, 5.0, 20.0, -1.0, 11.0, true));
         areas(&on(floor), 0, [30.0, 0.0, 0.0, 0.0, 0.0], 1e-9);
+    }
+
+    /// A piece that leans back is looked at as a wall, but in the picture it is no line: it covers
+    /// what lies under it.
+    #[test]
+    fn a_piece_that_leans_back_casts_its_shadow() {
+        let corners = [
+            v(10.5, 0.0, 5.0),
+            v(10.5, 10.0, 5.0),
+            v(10.0, 10.0, 8.0),
+            v(10.0, 0.0, 8.0),
+        ];
+        let leaning = Patch {
+            face: 1,
+            ..piece(flat(v(3.0, 0.0, 0.5), &corners), z() * -1.0)
+        };
+        let parts = [
+            exact(0, rect(0.0, 5.0, 15.0, 0.0, 10.0, true)),
+            Part::Pieces(vec![leaning]),
+        ];
+        let got = run(&parts, z());
+        // 0.5 × 10 of 10 × 10; and the piece, 10 × √(0.5² + 3²) but seen as a wall 3 high, over it.
+        areas(&got, 0, [95.0, 0.0, 0.0, 5.0, 0.0], 1e-9);
+        assert_eq!(measured(&got, 0).blocked_by, [1]);
+        areas(&got, 1, [0.0, 0.0, 0.0, 30.0, 0.0], 1e-9);
     }
 
     /// Where a curved face turns over, a piece may stand on edge while its face still looks up.
