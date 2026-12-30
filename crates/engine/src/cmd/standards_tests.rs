@@ -2,6 +2,7 @@ use solidcraft_derive::json;
 
 use super::*;
 use crate::schema::ParamCheck;
+use crate::schema::standards::{AreaOutcome, DesignArea, DesignStandardInUse, StandardChange};
 use crate::schema::tests::{assert_keys, conforms, session_at};
 
 fn run(s: &mut Session, command: &str, params: Value) -> Value {
@@ -378,12 +379,302 @@ fn new_parts_list_what_their_tools_start_on() {
     assert_eq!(last, [(NewSheetThickness, true), (NewThreads, true), (NewFasteners, true)]);
 }
 
-/// It takes no parameters: an unknown one is refused when they are checked, ignored when not.
+/// An unknown parameter is refused when they are checked, ignored when not. `keep` and `dry_run` are
+/// about a switch, so they need the standard to switch to.
 #[test]
-fn it_takes_no_parameters() {
-    assert_keys(crate::schema::input_schema_for::<StandardsParams>(), &[]);
+fn it_takes_a_standard_to_switch_to() {
+    assert_keys(crate::schema::input_schema_for::<StandardsParams>(), &["dry_run", "keep", "standard"]);
     let mut strict = session_at(ParamCheck::Strict);
-    assert!(strict.execute(STANDARDS, &json!({"component": 0})).is_err());
+    for wrong in [
+        json!({"component": 0}),
+        json!({"standard": "jis"}),
+        json!({"standard": "iso", "keep": ["units"]}),
+        json!({"dry_run": true}),
+        json!({"keep": ["drawings"]}),
+    ] {
+        assert!(strict.execute(STANDARDS, &wrong).is_err(), "{wrong}");
+        assert!(strict.undo.is_empty() && strict.doc.design_standard.is_none());
+    }
     let mut warned = session_at(ParamCheck::Warn);
     assert!(run(&mut warned, STANDARDS, json!({})).get("param_warnings").is_none());
+    // A preview reads and a switch changes, which is what a host asks before it runs one.
+    use crate::control_pending::command_effect;
+    use solidcraft_control::Effect;
+    assert_eq!(command_effect(STANDARDS, &json!({})), Effect::ReadsOnly);
+    assert_eq!(command_effect(STANDARDS, &json!({"standard": "iso", "dry_run": true})), Effect::ReadsOnly);
+    assert_eq!(command_effect(STANDARDS, &json!({"standard": "iso"})), Effect::Changes);
+}
+
+/// Switch, or with `dry_run` ask what it would do. The reply must fit its schema.
+fn switch(s: &mut Session, params: Value) -> StandardsResult {
+    let reply = run(s, STANDARDS, params);
+    let schema = serde_json::to_value(output_schema_for::<StandardsResult>()).unwrap();
+    assert!(conforms(&schema, &schema, &reply), "{reply}");
+    let reply: StandardsResult = serde_json::from_value(reply).unwrap();
+    assert!(reply.standards.is_empty() && reply.findings.is_empty());
+    assert!(s.doc.shares_design_standard(), "every drawing has the design's standard");
+    reply
+}
+
+fn changed(r: &StandardsResult, area: DesignArea) -> &StandardChange {
+    r.changes.iter().find(|c| c.area == area).unwrap()
+}
+
+fn outcomes(r: &StandardsResult) -> Vec<(DesignArea, AreaOutcome)> {
+    r.changes.iter().map(|c| (c.area, c.outcome)).collect()
+}
+
+/// A design in millimetres whose model and drawing each have a datum and a frame, on a size
+/// dimension, that ASME has no form for. The drawing is left open.
+fn iso_design() -> Session {
+    use solidcraft_geom::gdt::Characteristic;
+    let mut s = box_with_a_datum("mm");
+    let plane = s.doc.annotations.planes[0].id;
+    let flat = json!({"plane": plane, "controls": {"face": [40, 20, 30]}, "at": [0, 40], "characteristic": "parallelism", "tolerance_mm": 0.1,
+        "datums": [{"letters": "A"}]});
+    run(&mut s, "annotation.frame.add", flat);
+    let frame = &mut s.doc_mut().annotations.planes[0].frames[0];
+    frame.controls = solidcraft_doc::annotations::ModelControls::Dimension { constraint: "width".into() };
+    frame.characteristic = Characteristic::Symmetry;
+
+    let state = s.model.state();
+    let mesh = state.body("Box").unwrap().mesh();
+    let top = mesh.edges.iter().position(|line| line.iter().all(|p| p.y.abs() < 1e-9 && (p.z - 30.0).abs() < 1e-9)).unwrap();
+    run(&mut s, "drawing.create", json!({"name": "Sheet A"}));
+    let sheet = ids::encode(s.drawing("test").unwrap().sheets[0].id);
+    let view = run(&mut s, "drawing.view.base", json!({"sheet": sheet, "scale": "1:1", "position_mm": [200, 150]}))["view"].clone();
+    let edge = json!({"edge": {"body": "Box", "index": top}});
+    run(&mut s, "drawing.gdt.datum.add", json!({"view": view, "controls": edge, "at": [0, 30]}));
+    let length = json!({"length": {"edge": {"body": "Box", "index": top}, "direction": "horizontal"}});
+    let dimension = run(&mut s, "drawing.dimension.add", json!({"view": view, "kind": length, "line_through_mm": [0, 30]}))["dimension"].clone();
+    let symmetry = json!({"view": view, "controls": {"dimension": dimension}, "at": [20, 20], "characteristic": "symmetry", "tolerance_mm": 0.1,
+        "datums": [{"letters": "A"}]});
+    run(&mut s, "drawing.gdt.frame.add", symmetry);
+    s
+}
+
+/// The whole design follows ASME in one step (#40777): the preview says the same as the switch and
+/// changes nothing, no value is converted, what ASME has no form for is named and stays, and Undo
+/// brings all of it back. Automatic afterwards gives the file as it was before, byte for byte.
+#[test]
+fn a_switch_does_what_its_preview_says_in_one_undo_step() {
+    let mut s = iso_design();
+    let (file, undo) = (s.doc.to_json(), s.undo.len());
+    let preview = switch(&mut s, json!({"standard": "asme", "dry_run": true}));
+    assert_eq!((s.doc.to_json(), s.undo.len()), (file.clone(), undo), "a preview changes nothing");
+
+    let real = switch(&mut s, json!({"standard": "asme"}));
+    assert_eq!((preview.dry_run, real.dry_run), (true, false));
+    assert_eq!((&preview.changes, &preview.design_standard), (&real.changes, &real.design_standard), "the preview names what the switch does");
+    assert_eq!(s.undo.len(), undo + 1, "one step");
+    assert_eq!(real.design_standard, DesignStandardInUse { id: "asme".into(), known: true, unreadable: Vec::new() });
+    use AreaOutcome::Changed;
+    assert_eq!(
+        outcomes(&real),
+        [
+            (DesignArea::ModelTolerances, Changed),
+            (DesignArea::Drawings, Changed),
+            (DesignArea::WeldSymbols, Changed),
+            (DesignArea::FirstChoice, Changed)
+        ]
+    );
+    let model = changed(&real, DesignArea::ModelTolerances);
+    assert_eq!((model.before.as_deref(), model.after.as_deref(), model.tolerances), (ISO, ASME, 2), "a datum and a frame");
+    let frame = s.doc.annotations.planes[0].frames[0].id;
+    assert_eq!(model.needs_attention.iter().map(|a| a.frame).collect::<Vec<_>>(), [Some(frame)], "{model:?}");
+    assert!(model.needs_attention[0].why.contains("ASME"), "{model:?}");
+    let on_sheet = changed(&real, DesignArea::Drawings);
+    let d = s.drawing("test").unwrap();
+    assert_eq!((on_sheet.drawings.as_slice(), on_sheet.tolerances), ([ids::encode(d.id)].as_slice(), 2));
+    let drawn = d.feature_frames.iter().next().unwrap();
+    let named = &on_sheet.needs_attention[0];
+    assert_eq!((named.drawing.as_ref(), named.drawing_frame.as_ref()), (Some(&ids::encode(d.id)), Some(&ids::encode(drawn.id))));
+    assert_eq!((drawn.zone.value_mm, s.doc.annotations.planes[0].frames[0].zone.value_mm), (0.1, 0.1), "no value is converted");
+    let first = changed(&real, DesignArea::FirstChoice);
+    assert_eq!((first.before.as_deref(), first.after.as_deref()), (Some("metric"), Some("inch")));
+
+    let r = read_all(&mut s);
+    use StandardSource::Design;
+    assert_eq!(rows(&r, StandardArea::ModelTolerances), [(Some("asme"), ASME, Design, None)]);
+    assert_eq!(rows(&r, StandardArea::DrawingTolerances), [(Some("asme"), ASME, Design, None)]);
+    assert_eq!(rows(&r, StandardArea::DrawingNumbers), [(Some("asme_y14_5"), ASME, Design, None)]);
+    assert_eq!(rows(&r, StandardArea::WeldSymbols), [(Some("aws_a2_4_2020"), Some("AWS A2.4:2020"), Design, None)]);
+    assert_eq!(rows(&r, StandardArea::WeldLimits), [(Some("aws_d1_1"), Some("AWS D1.1:2025"), StandardSource::Symbols, None)]);
+    assert_eq!(rows(&r, StandardArea::NewFasteners), [(Some("inch"), None, Design, None)]);
+    assert_eq!(kinds(&r), []);
+
+    // The same again changes nothing. One Undo takes it all back and Redo gives it again.
+    let again = switch(&mut s, json!({"standard": "asme"}));
+    assert!(again.changes.iter().all(|c| c.outcome == AreaOutcome::Unchanged), "{again:?}");
+    assert_eq!(s.undo.len(), undo + 1);
+    let asme = s.doc.to_json();
+    run(&mut s, "drawing.close", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.to_json(), file, "one Undo for the model and the drawing");
+    assert!(s.doc.shares_design_standard() && s.doc.drawings[0].check_frame(s.doc.drawings[0].feature_frames.iter().next().unwrap()).is_ok());
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(s.doc.to_json(), asme);
+    assert!(s.doc.shares_design_standard());
+
+    switch(&mut s, json!({"standard": "automatic"}));
+    assert_eq!(s.doc.to_json(), file, "Automatic saves nothing");
+    // Other units than those it was chosen in don't change it.
+    switch(&mut s, json!({"standard": "iso"}));
+    run(&mut s, "document.units", json!({"units": "in"}));
+    let r = read_all(&mut s);
+    assert_eq!(rows(&r, StandardArea::ModelTolerances), [(Some("iso"), ISO, Design, None)]);
+    assert_eq!(rows(&r, StandardArea::NewFasteners), [(Some("metric"), None, Design, None)]);
+}
+
+/// A step of the drawing taken after the switch is undone in the drawing, and one taken before it
+/// too, each without a change to the design's standard.
+#[test]
+fn a_drawings_own_steps_leave_the_designs_standard_alone() {
+    let mut s = iso_design();
+    let d = s.drawing("test").unwrap().id;
+    switch(&mut s, json!({"standard": "asme"}));
+    run(&mut s, "drawing.set", json!({"name": "Renamed"}));
+    for _ in 0..2 {
+        run(&mut s, "edit.undo", json!({}));
+        assert!(s.doc.shares_design_standard());
+        assert_eq!(s.doc.drawing(d).unwrap().gdt_standard_in_use(), Standard::AsmeY14_5_2018);
+    }
+    assert_eq!(s.doc.drawing(d).unwrap().feature_frames.iter().count(), 0, "the frame added before the switch is undone");
+    run(&mut s, "drawing.close", json!({}));
+    run(&mut s, "drawing.create", json!({"name": "Later"}));
+    assert_eq!(s.drawing("test").unwrap().gdt_standard_in_use(), Standard::AsmeY14_5_2018, "a new drawing follows it too");
+    assert!(s.doc.shares_design_standard());
+}
+
+/// What was chosen for one component or one drawing stays, and an area named in `keep` does.
+#[test]
+fn own_choices_and_kept_areas_stay() {
+    let mut s = iso_design();
+    run(&mut s, "drawing.gdt.standard", json!({"standard": "iso"}));
+    run(&mut s, "drawing.close", json!({}));
+    run(&mut s, "annotation.standard", json!({"component": 0, "standard": "iso"}));
+    let r = switch(&mut s, json!({"standard": "asme"}));
+    assert_eq!(changed(&r, DesignArea::ModelTolerances).outcome, AreaOutcome::Unchanged, "the only component has its own");
+    assert_eq!(changed(&r, DesignArea::Drawings).outcome, AreaOutcome::Unchanged);
+    let r = read_all(&mut s);
+    assert_eq!(rows(&r, StandardArea::ModelTolerances), [(Some("iso"), ISO, StandardSource::Chosen, Some(0))]);
+    assert_eq!(rows(&r, StandardArea::DrawingTolerances), [(Some("iso"), ISO, StandardSource::Chosen, None)]);
+
+    let mut s = iso_design();
+    let file = s.doc.to_json();
+    let keep = json!(["model_tolerances", "drawings", "weld_symbols", "first_choice"]);
+    let r = switch(&mut s, json!({"standard": "asme", "keep": keep}));
+    assert!(r.changes.iter().all(|c| c.outcome == AreaOutcome::Kept && c.needs_attention.is_empty() && c.before == c.after), "{r:?}");
+    let read = |s: &mut Session| {
+        let r = read_all(s);
+        [StandardArea::ModelTolerances, StandardArea::DrawingTolerances, StandardArea::NewFasteners, StandardArea::WeldSymbols]
+            .map(|area| rows(&r, area)[0].0.map(str::to_owned))
+    };
+    let iso = [Some("iso".to_owned()), Some("iso".to_owned()), Some("metric".to_owned()), None];
+    assert_eq!(read(&mut s), iso);
+    // What was kept is a choice now: other units don't change it.
+    run(&mut s, "drawing.close", json!({}));
+    run(&mut s, "document.units", json!({"units": "in"}));
+    assert_eq!(read(&mut s), iso);
+    run(&mut s, "document.units", json!({"units": "mm"}));
+    // Back to Automatic, a kept area can stay behind once more; without `keep` nothing is left.
+    switch(&mut s, json!({"standard": "asme"}));
+    switch(&mut s, json!({"standard": "automatic", "keep": ["drawings"]}));
+    assert_eq!(read(&mut s), [Some("iso".to_owned()), Some("asme".to_owned()), Some("metric".to_owned()), None]);
+    assert_eq!(read_all(&mut s).design_standard.id, "automatic");
+    switch(&mut s, json!({"standard": "automatic"}));
+    assert_eq!(s.doc.to_json(), file);
+}
+
+/// The welds follow as `weld.standard` has them, in the same undo step. One that has no symbol in
+/// the new standard is named and holds back the welds alone.
+#[test]
+fn welds_follow_or_stay_behind() {
+    let mut s = Session::default();
+    let deep = crate::tests::tee_weld(&mut s, 0, json!({"size": {"a": "5 mm", "s": "7 mm"}}));
+    run(&mut s, "weld.create", deep);
+    let file = s.doc.to_json();
+    let preview = switch(&mut s, json!({"standard": "asme", "dry_run": true}));
+    let r = switch(&mut s, json!({"standard": "asme"}));
+    assert_eq!(preview.changes, r.changes);
+    let welds = changed(&r, DesignArea::WeldSymbols);
+    assert_eq!((welds.outcome, &welds.welds), (AreaOutcome::Refused, &Vec::new()));
+    let refused = welds.refused.as_ref().unwrap();
+    assert_eq!(refused.weld, s.doc.welds[0].id);
+    assert!(refused.why.contains("W1 has no symbol under aws_a2_4_2020"), "{}", refused.why);
+    assert_eq!(changed(&r, DesignArea::ModelTolerances).outcome, AreaOutcome::Changed, "the rest switches");
+    assert_eq!(rows(&read_all(&mut s), StandardArea::WeldSymbols), [(Some("iso2553_2019_a"), Some("ISO 2553:2019"), StandardSource::Chosen, None)]);
+    assert!(s.execute("weld.standard", &json!({"standard": "aws_a2_4_2020"})).is_err(), "the command itself still refuses");
+    switch(&mut s, json!({"standard": "automatic"}));
+    assert_eq!(s.doc.to_json(), file);
+
+    let mut s = Session::default();
+    let by_throat = crate::tests::tee_weld(&mut s, 0, json!({"size": {"a": "5 mm"}}));
+    run(&mut s, "weld.create", by_throat);
+    let (file, undo) = (s.doc.to_json(), s.undo.len());
+    let r = switch(&mut s, json!({"standard": "asme"}));
+    assert_eq!(changed(&r, DesignArea::WeldSymbols).welds, [s.doc.welds[0].id]);
+    let weld = &s.doc.welds[0].settings;
+    assert_eq!((weld.symbol_standard.as_str(), weld.size_by_leg, s.doc.weld_standard.as_deref()), ("aws_a2_4_2020", true, Some("aws_a2_4_2020")));
+    assert_eq!(s.undo.len(), undo + 1);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.to_json(), file, "the welds go back with the rest");
+}
+
+/// With no weld yet the design's standard gives the first one its symbols, and the design's own weld
+/// standard is not touched: Automatic brings it back. `weld.standard` still changes it by itself.
+#[test]
+fn new_welds_take_the_designs_standard() {
+    let mut s = Session::default();
+    run(&mut s, "weld.standard", json!({"standard": "iso2553_2019_b"}));
+    let file = s.doc.to_json();
+    let r = switch(&mut s, json!({"standard": "iso"}));
+    assert_eq!(changed(&r, DesignArea::WeldSymbols).outcome, AreaOutcome::Unchanged, "either system is ISO 2553");
+    switch(&mut s, json!({"standard": "asme"}));
+    assert_eq!((s.doc.weld_standard_in_use(), s.doc.weld_standard.as_deref()), (Some("aws_a2_4_2020"), Some("iso2553_2019_b")));
+    switch(&mut s, json!({"standard": "automatic"}));
+    assert_eq!(s.doc.to_json(), file);
+
+    switch(&mut s, json!({"standard": "asme"}));
+    let mut weld = crate::tests::tee_weld(&mut s, 0, json!({"size": {"z": "6 mm"}}));
+    if let Some(settings) = weld.as_object_mut() {
+        settings.remove("symbol_standard");
+    }
+    run(&mut s, "weld.create", weld);
+    assert_eq!(s.doc.welds[0].settings.symbol_standard, "aws_a2_4_2020");
+    run(&mut s, "weld.standard", json!({"standard": "iso2553_2019_a"}));
+    assert_eq!((s.doc.weld_standard_in_use(), s.doc.welds[0].settings.symbol_standard.as_str()), (Some("iso2553_2019_a"), "iso2553_2019_a"));
+    assert_eq!(rows(&read_all(&mut s), StandardArea::WeldSymbols)[0].2, StandardSource::Chosen);
+}
+
+/// A standard that a newer SolidCraft saved is listed by its name, not as ISO, and stays in the
+/// file until a person chooses another.
+#[test]
+fn a_newer_standard_is_listed_by_its_name() {
+    let mut s = iso_design();
+    let record = serde_json::json!({"id": "jis", "revision": 2, "areas": {
+        "model_tolerances": "jis_b_0021", "drawing_tolerances": "jis_b_0021", "drawing_numbers": {"id": "jis_z_8317", "version": 1},
+        "weld_symbols": "jis_z_3021", "first_choice": "jis", "surface_texture": "jis_b_0031"}});
+    let doc = s.doc_mut();
+    doc.design_standard = Some(serde_json::from_value(record.clone()).unwrap());
+    doc.share_design_standard();
+    let r = read_all(&mut s);
+    assert_eq!((r.design_standard.id.as_str(), r.design_standard.known), ("jis", false));
+    assert_eq!(
+        r.design_standard.unreadable,
+        ["model_tolerances", "drawing_tolerances", "drawing_numbers", "weld_symbols", "first_choice", "surface_texture"]
+    );
+    use StandardArea::{DrawingNumbers, DrawingTolerances, ModelTolerances, NewFasteners, WeldSymbols};
+    for (area, name) in [
+        (ModelTolerances, "jis_b_0021"),
+        (DrawingTolerances, "jis_b_0021"),
+        (DrawingNumbers, "jis_z_8317"),
+        (WeldSymbols, "jis_z_3021"),
+        (NewFasteners, "jis"),
+    ] {
+        assert_eq!(rows(&r, area), [(Some(name), None, StandardSource::Design, None)]);
+    }
+    assert_eq!(serde_json::to_value(&s.doc.design_standard).unwrap(), record);
+    switch(&mut s, json!({"standard": "iso"}));
+    assert_eq!(read_all(&mut s).design_standard, DesignStandardInUse { id: "iso".into(), known: true, unreadable: Vec::new() });
 }

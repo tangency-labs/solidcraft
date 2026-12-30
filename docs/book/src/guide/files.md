@@ -903,6 +903,23 @@ standard it says where it comes from: set in the design or the drawing, or taken
 units, from the paper size of a drawing's first sheet, or from another line of the list. A component
 with a standard of its own has its own line.
 
+**Standard** at the top is the one the whole design follows. **Automatic**, which every design starts
+with, takes it from the design's units and from the paper size of each drawing. Choose **ISO** or
+**ASME** and the design keeps it when the units change and on a computer with other preferences. The
+window first lists what that changes, and nothing changes until you click **Change**:
+
+- A tick stands before the tolerances on the model, the drawings, the welds and the first choice for
+  new parts. Take a tick away and that part stays as it is.
+- A tolerance the new standard has no form for stays and is listed; **Show** opens it.
+- If a weld has no symbol in the new standard, all welds stay and the window names that weld.
+- A component or a drawing with a standard of its own keeps it. Units, language, paper, projection
+  and every tolerance value stay.
+
+It is one undo step of the design. While a drawing is open, undo takes back the drawing's own steps,
+so go back to the model to undo the switch. A version of SolidCraft from before this choice reads the
+design by its units and paper size: a design in mm that follows ASME shows ISO there. A standard that
+a newer version saved is listed by its name and stays in the file until you choose another.
+
 **First choice for new parts** lists what the tools for new parts start on: the unit system of the
 standard parts Insert Part shows first, which follows the design's units, the series of a new thread
 or tapped hole, which is ISO metric coarse in every design, and the thickness of new sheet metal,
@@ -913,12 +930,13 @@ starts on ISO A3 paper and reads by ISO: with a dimension, a datum or a toleranc
 window says so. It also says when a drawing's number style and its tolerances follow different
 standards, and when a drawing's weld symbols differ from the design's welds.
 
-The window only shows the standards. An underlined value opens the place where it is set: the
+Below that the window only shows the standards. An underlined value opens the place where it is set: the
 design's units, the Standard of a feature control frame, a weld, Sheet Settings, Drawing Settings,
 Sheet Metal Rules or Preferences. A value that isn't underlined has no such place: it is fixed, or
 only a command sets it. **Open Drawing** goes to a drawing; `annotation.standard`,
 `weld.standard`, `drawing.gdt.standard` and `drawing.set` change them. Scripts and agents read the
-same list with `document.standards`. The names and editions say which rules SolidCraft follows; they
+same list with `document.standards`; with `standard` it switches the design, with `keep` it leaves
+areas as they are, and with `dry_run` it only lists what would change. The names and editions say which rules SolidCraft follows; they
 don't certify that a design meets a standard.
 
 ## Designs in shared or synced folders

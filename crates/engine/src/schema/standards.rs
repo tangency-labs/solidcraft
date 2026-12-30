@@ -8,7 +8,6 @@ use serde::{Deserialize, Serialize};
 /// it sets the one the whole design follows instead, in one undo step, or with `dry_run` says what
 /// that would change.
 #[derive(Debug, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct StandardsParams {
     /// The standard for the whole design. A component or a drawing with one of its own keeps it, and

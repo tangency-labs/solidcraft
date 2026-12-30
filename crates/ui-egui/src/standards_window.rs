@@ -1,7 +1,12 @@
 //! The Standards window (#40774): what `document.standards` says about the design, for people.
 //! What doesn't match comes first, then the design's own standards, then each drawing's, then what is
-//! offered first for new parts, each with where it comes from under it. It only shows them: a value
-//! is a link to the place it is set at ([`place`]), and a drawing's button opens the drawing.
+//! offered first for new parts, each with where it comes from under it. A value is a link to the
+//! place it is set at ([`place`]), and a drawing's button opens the drawing.
+//!
+//! At the top is the standard the whole design follows (#40777). Choosing another first shows what
+//! that would change, from the command's own `dry_run`, with a tick for each area that can stay as it
+//! is ([`proposed`]). Only Change changes the design, in one undo step.
+//!
 //! `ui.start` of `document.standards` (its row under Document Settings) opens it;
 //! `engine.execute` still only returns the JSON. The window follows edits, undo and a switch to
 //! another design. A drawing's view of another configuration has the design built in it to say what
@@ -15,13 +20,20 @@ use serde_json::{Value, json};
 use solidcraft_engine::doc::progress::Progress;
 use solidcraft_engine::doc::{Document, ids};
 use solidcraft_engine::occurrences::DesignHidden;
-use solidcraft_engine::schema::standards::{StandardArea, StandardFinding, StandardFindingKind, StandardInUse, StandardSource, StandardsResult};
+use solidcraft_engine::schema::standards::{
+    AreaOutcome, DesignArea, DesignStandardName, StandardArea, StandardAttention, StandardChange, StandardFinding, StandardFindingKind,
+    StandardInUse, StandardSource, StandardsResult,
+};
 
 use crate::ui_kit;
 use crate::{SolveApp, documents};
 
 /// With more drawings than this, only the ones with a finding start unfolded.
 const OPEN_DRAWINGS: usize = 3;
+
+const STANDARDS: &str = "document.standards";
+/// The standards to choose from, in the list's order.
+const CHOICES: [DesignStandardName; 3] = [DesignStandardName::Automatic, DesignStandardName::Iso, DesignStandardName::Asme];
 
 /// The open window: the last `document.standards` result, or why there is none.
 #[derive(Default)]
@@ -34,6 +46,53 @@ pub struct StandardsWindow {
     /// `None` until the design's first reading ends.
     pub result: Option<Result<StandardsResult, String>>,
     reading: Option<Reading>,
+    /// Another standard chosen for the design, before Change.
+    proposal: Option<Proposal>,
+}
+
+/// A standard chosen in the list, and what the switch to it would do.
+struct Proposal {
+    standard: DesignStandardName,
+    /// The areas whose tick was taken away.
+    keep: Vec<DesignArea>,
+    /// The design that `preview` was worked out for; `None` when it has to be worked out again.
+    of: Option<State>,
+    preview: Result<StandardsResult, String>,
+}
+
+impl Proposal {
+    fn new(standard: DesignStandardName) -> Self {
+        Proposal { standard, keep: Vec::new(), of: None, preview: Err(String::new()) }
+    }
+
+    fn params(&self, dry_run: bool) -> Value {
+        json!({"standard": self.standard, "keep": self.keep, "dry_run": dry_run})
+    }
+
+    /// Ask the command what the switch would do to the design as it is now.
+    fn follow(&mut self, app: &mut SolveApp) {
+        let now = state(app);
+        if self.of.as_ref() == Some(&now) || app.session.live_drag_open() {
+            return;
+        }
+        let reply = app.session.execute(STANDARDS, &self.params(true)).map_err(|e| e.to_string());
+        self.preview = reply.and_then(|reply| serde_json::from_value(reply).map_err(|e| e.to_string()));
+        self.of = Some(now);
+    }
+
+    /// Whether Change has anything to do in a design that follows the standard `id`: something
+    /// changes, or the standard is saved for when the units or the paper do.
+    fn changes(&self, id: &str) -> bool {
+        self.preview.as_ref().is_ok_and(|r| {
+            let any = |outcome| r.changes.iter().any(|c| c.outcome == outcome);
+            any(AreaOutcome::Changed) || (r.design_standard.id != id && !any(AreaOutcome::Kept))
+        })
+    }
+
+    /// Whether it is the standard `id` that the design follows already, with nothing left to do.
+    fn is_in_use(&self, id: &str) -> bool {
+        self.standard.id() == id && self.keep.is_empty() && self.preview.is_ok() && !self.changes(id)
+    }
 }
 
 /// A reading that runs beside the window. The last result stays shown until it ends, and a design
@@ -73,7 +132,6 @@ impl StandardsWindow {
     /// Read the design as it is now: beside the window, or here in an app without workers. Only a
     /// window with nothing to show waits for the reply, as long as the app waits for any.
     fn start(&mut self, app: &mut SolveApp) {
-        const STANDARDS: &str = "document.standards";
         let (of, design) = (state(app), app.session.doc.clone());
         let progress = Arc::new(Progress::default());
         if let Some(wait) = app.apply_off_thread
@@ -175,7 +233,7 @@ fn shown(standard: &StandardInUse) -> String {
     };
     match standard.area {
         StandardArea::NewFasteners if value == "inch" => tr!("parts.system.inch").into(),
-        StandardArea::NewFasteners => tr!("parts.system.metric").into(),
+        StandardArea::NewFasteners if value == "metric" => tr!("parts.system.metric").into(),
         StandardArea::NewThreads => {
             let series = serde_json::from_value(json!(value)).map(crate::dialogs_thread::series_label);
             series.map_or_else(|_| value.into(), |label| solidcraft_ui_text::tr_by_id(label).into())
@@ -224,11 +282,12 @@ fn place(app: &SolveApp, design: &Document, all: &[StandardInUse], standard: &St
         (_, StandardSource::Units) => Some(Place::Units),
         (_, StandardSource::Preference) => Some(Place::WeldPreference),
         (_, StandardSource::Paper) => drawing.map(Place::Paper),
-        (_, StandardSource::Fixed) => None,
+        // The design's standard is chosen at the top of this window.
+        (_, StandardSource::Fixed | StandardSource::Design) => None,
         (_, StandardSource::Tolerances) => followed(StandardArea::DrawingTolerances),
         (_, StandardSource::Numbers) => followed(StandardArea::DrawingNumbers),
         // The Weld panel refuses another standard than the design's own, which no window sets.
-        (StandardArea::WeldSymbols, _) | (_, StandardSource::Symbols) => weld().filter(|_| design.weld_standard.is_none()),
+        (StandardArea::WeldSymbols, _) | (_, StandardSource::Symbols) => weld().filter(|_| design.weld_standard_in_use().is_none()),
         (StandardArea::WeldLimits, _) => weld(),
         (StandardArea::ModelTolerances, _) => standard.component.filter(|c| crate::model_gdt::has_standard_field(app, *c)).map(Place::ModelStandard),
         (StandardArea::DrawingTolerances, _) => drawing.map(Place::DrawingStandard),
@@ -285,6 +344,7 @@ fn source(design: &Document, standard: &StandardInUse) -> String {
         // A drawing's template may have set it, so it doesn't say that anyone chose it.
         StandardSource::Chosen if standard.drawing.is_some() => tr!("ui.standards.set_in_drawing").into(),
         StandardSource::Chosen => tr!("ui.standards.set_in_design").into(),
+        StandardSource::Design => tr!("ui.standards.from_design").into(),
         StandardSource::Units => tr!("ui.standards.from_units", units = &design.units),
         StandardSource::Paper => tr!("ui.standards.from_paper").into(),
         StandardSource::Tolerances => tr!("ui.standards.from_tolerances").into(),
@@ -327,6 +387,12 @@ fn finding(design: &Document, all: &[StandardInUse], f: &StandardFinding) -> Str
 
 /// What was clicked in the window.
 enum Clicked {
+    /// A standard in the list at the top, the one shown included.
+    Standard(DesignStandardName),
+    /// Show, beside something that the new standard has no form for.
+    Attention(StandardAttention),
+    /// Show, beside the weld that holds back the welds.
+    Weld(u64),
     /// Open Drawing.
     Drawing(u64),
     /// A value, at its place on screen.
@@ -361,9 +427,171 @@ fn row(app: &SolveApp, design: &Document, ui: &mut egui::Ui, all: &[StandardInUs
     ui_kit::caption(ui, &label, &source(design, standard));
 }
 
+fn choice_name(standard: DesignStandardName) -> &'static str {
+    match standard {
+        DesignStandardName::Automatic => tr!("ui.standards.automatic"),
+        DesignStandardName::Iso => "ISO",
+        DesignStandardName::Asme => "ASME",
+    }
+}
+
+/// What the list shows for the design's standard `id`: its name, or the id of a newer SolidCraft's.
+fn standard_name(id: &str) -> &str {
+    CHOICES.into_iter().find(|standard| standard.id() == id).map_or(id, choice_name)
+}
+
+/// The list at the top: the standard the design follows (`id`), or the one `proposed`.
+fn design_standard(ui: &mut egui::Ui, id: &str, proposed: Option<DesignStandardName>) -> Option<Clicked> {
+    let mut names: Vec<&str> = CHOICES.into_iter().map(choice_name).collect();
+    let shown = proposed.map_or(id, DesignStandardName::id);
+    let mut selected = CHOICES.iter().position(|standard| standard.id() == shown).unwrap_or(CHOICES.len());
+    if selected == CHOICES.len() {
+        names.push(shown);
+    }
+    let picked = ui_kit::row(ui, tr!("ui.standards.standard"), |ui| ui_kit::dropdown_picked(ui, "sc_design_standard", &mut selected, &names));
+    CHOICES.get(selected).filter(|_| picked).map(|standard| Clicked::Standard(*standard))
+}
+
+fn design_area(area: DesignArea) -> &'static str {
+    match area {
+        DesignArea::ModelTolerances => tr!("ui.standards.area_model"),
+        DesignArea::Drawings => tr!("ui.standards.area_drawings"),
+        DesignArea::WeldSymbols => tr!("ui.standards.area_welds"),
+        DesignArea::FirstChoice => tr!("ui.standards.new_parts"),
+    }
+}
+
+/// What an area uses, as a change names it: an edition, or the system that new parts start on.
+fn used(change: &StandardChange, value: Option<&str>) -> Option<String> {
+    let value = value?;
+    Some(match change.area {
+        DesignArea::FirstChoice if value == "inch" => tr!("parts.system.inch").into(),
+        DesignArea::FirstChoice => tr!("parts.system.metric").into(),
+        _ => value.into(),
+    })
+}
+
+/// One thing that the new standard has no form for: what it is and where, with a link to it.
+fn attention(design: &Document, ui: &mut egui::Ui, item: &StandardAttention) -> bool {
+    let id = |id: &Option<String>| id.as_deref().and_then(ids::decode);
+    let (what, place) = match (item.frame, id(&item.drawing).and_then(|d| design.drawing(d)), id(&item.drawing_frame)) {
+        (Some(frame), ..) => {
+            let Some((plane, frame)) = design.annotations.frame(frame) else { return false };
+            (frame.characteristic, plane.name.as_str())
+        }
+        (None, Some(drawing), Some(frame)) => {
+            let Some(frame) = drawing.feature_frame(frame) else { return false };
+            (frame.characteristic, drawing.name.as_str())
+        }
+        _ => return false,
+    };
+    let label = tr!("ui.standards.item_on", item = crate::drawing_workspace::gdt::name(what), place = place);
+    ui_kit::row(ui, &label, |ui| ui_kit::link_cell(ui, tr!("ui.show"), &label, &item.why)).clicked()
+}
+
+/// What choosing the standard of `proposal` would change, with a tick for each area that can stay.
+/// The areas it doesn't touch are left out.
+fn proposed(design: &Document, ui: &mut egui::Ui, proposal: &mut Proposal, before: &str) -> Option<Clicked> {
+    let mut clicked = None;
+    let r = match &proposal.preview {
+        Ok(r) => r,
+        Err(why) => {
+            ui_kit::text(ui, why, ui_kit::Text::Error("error"));
+            return None;
+        }
+    };
+    let title = tr!("ui.standards.what_changes", before = standard_name(before), after = choice_name(proposal.standard));
+    let mut ticked = None;
+    ui_kit::section(ui, "sc_standards_change", &title, true, |ui| {
+        let touched = r.changes.iter().filter(|c| c.outcome != AreaOutcome::Unchanged);
+        if touched.clone().next().is_none() {
+            let text = match proposal.standard {
+                DesignStandardName::Automatic => tr!("ui.standards.follows_again").to_owned(),
+                standard => tr!("ui.standards.saved_for_later", standard = choice_name(standard)),
+            };
+            ui_kit::text(ui, &text, ui_kit::Text::Note("standards_nothing"));
+        }
+        for change in touched {
+            let mut on = change.outcome == AreaOutcome::Changed;
+            let refused = change.outcome == AreaOutcome::Refused;
+            if ui.add_enabled_ui(!refused, |ui| ui_kit::checkbox(ui, design_area(change.area), &mut on)).inner.changed() {
+                ticked = Some(change.area);
+            }
+            for (at, line) in effect(design, change).into_iter().enumerate() {
+                ui_kit::text(ui, &line, ui_kit::Text::Note(&format!("standards_{:?}_{at}", change.area)));
+            }
+            for item in &change.needs_attention {
+                if attention(design, ui, item) {
+                    clicked = Some(Clicked::Attention(item.clone()));
+                }
+            }
+            if let Some(refused) = &change.refused {
+                let weld = design.welds.iter().find(|w| w.id == refused.weld).map_or_else(String::new, |w| w.name());
+                if ui_kit::row(ui, &weld, |ui| ui_kit::link_cell(ui, tr!("ui.show"), &weld, &refused.why)).clicked() {
+                    clicked = Some(Clicked::Weld(refused.weld));
+                }
+            }
+        }
+        ui_kit::text(ui, tr!("ui.standards.not_changed"), ui_kit::Text::Note("standards_not_changed"));
+    });
+    if let Some(area) = ticked {
+        match proposal.keep.iter().position(|kept| *kept == area) {
+            Some(at) => drop(proposal.keep.remove(at)),
+            None => proposal.keep.push(area),
+        }
+        proposal.of = None;
+        ui.ctx().request_repaint();
+    }
+    clicked
+}
+
+/// What a change does to its area, in lines.
+fn effect(design: &Document, change: &StandardChange) -> Vec<String> {
+    let (before, after) = (used(change, change.before.as_deref()), used(change, change.after.as_deref()));
+    let stays = || before.as_ref().map_or_else(|| tr!("ui.standards.stays").to_owned(), |value| tr!("ui.standards.stays_as", value = value));
+    let mut lines = Vec::new();
+    match change.outcome {
+        AreaOutcome::Unchanged => {}
+        AreaOutcome::Kept => lines.push(stays()),
+        AreaOutcome::Refused => {
+            lines.push(stays());
+            lines.push(tr!("ui.standards.welds_cannot_follow").into());
+        }
+        AreaOutcome::Changed => {
+            lines.push(match (&before, &after) {
+                (Some(before), Some(after)) if before != after => tr!("ui.standards.from_to", before = before, after = after),
+                (_, Some(after)) => tr!("ui.standards.becomes", value = after),
+                (_, None) => tr!("ui.standards.becomes_own").into(),
+            });
+            if change.area == DesignArea::Drawings && !change.drawings.is_empty() {
+                let names: Vec<String> = change.drawings.iter().map(|id| drawing_name(design, id)).collect();
+                lines.push(tr!("ui.standards.redrawn", drawings = &names.join(", ")));
+            }
+            if change.tolerances > 0 {
+                lines.push(tr!("ui.standards.tolerances_read", count = change.tolerances));
+            }
+            let welds: Vec<String> = design.welds.iter().filter(|w| change.welds.contains(&w.id)).map(|w| w.name()).collect();
+            if !welds.is_empty() {
+                lines.push(tr!("ui.standards.symbols_change", welds = &welds.join(", ")));
+            }
+        }
+    }
+    if !change.needs_attention.is_empty() {
+        lines.push(match &after {
+            Some(after) => tr!("ui.standards.no_form", standard = after),
+            None => tr!("ui.standards.no_form_there").into(),
+        });
+    }
+    lines
+}
+
 /// The window's rows for the list `r` read from `design`, and what was clicked in them.
 fn body(app: &SolveApp, design: &Document, ui: &mut egui::Ui, r: &StandardsResult) -> Option<Clicked> {
     let mut clicked = None;
+    if !r.design_standard.unreadable.is_empty() || !r.design_standard.known {
+        let newer = tr!("ui.standards.newer", standard = standard_name(&r.design_standard.id));
+        ui_kit::banner(ui, ui_kit::AssistantTone::Warning, |ui| ui_kit::text(ui, &newer, ui_kit::Text::Report("standards_newer", false)));
+    }
     if !r.findings.is_empty() {
         ui_kit::banner(ui, ui_kit::AssistantTone::Warning, |ui| {
             for (at, f) in r.findings.iter().enumerate() {
@@ -401,16 +629,41 @@ fn body(app: &SolveApp, design: &Document, ui: &mut egui::Ui, r: &StandardsResul
     clicked
 }
 
+/// Open the frame that `item` names in its editor, on the model or on its drawing.
+fn show_item(app: &mut SolveApp, item: &StandardAttention) {
+    let id = |id: &Option<String>| id.as_deref().and_then(ids::decode);
+    if let Some(frame) = item.frame {
+        return match crate::drawing_workspace::enter(app, false) {
+            Ok(()) => crate::model_gdt::edit(app, frame),
+            Err(why) => app.set_status(why, true),
+        };
+    }
+    if let (Some(drawing), Some(frame)) = (id(&item.drawing), id(&item.drawing_frame))
+        && crate::drawing_workspace::show_drawing(app, drawing)
+    {
+        crate::drawing_workspace::edit_object(app, "feature_frame", frame);
+    }
+}
+
 /// Draw the window when it is open. Called once per frame.
 pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let Some(mut w) = app.standards_window.take() else { return };
     w.follow(app, ctx);
+    let id = w.result.as_ref().and_then(|r| r.as_ref().ok()).map(|r| r.design_standard.id.clone()).unwrap_or_default();
+    if let Some(proposal) = &mut w.proposal {
+        proposal.follow(app);
+    }
+    if w.proposal.as_ref().is_some_and(|p| p.is_in_use(&id)) {
+        w.proposal = None;
+    }
     let reading = w.says_reading(app);
     let mut clicked = None;
+    let (ok, close) = if w.proposal.is_some() { (tr!("ui.standards.change"), tr!("ui.cancel")) } else { ("", tr!("ui.close")) };
+    let ready = w.proposal.as_ref().is_none_or(|p| p.changes(&id));
     let (closed, action) = ui_kit::Window::new(egui::Id::unique("sc_standards"), "settings", tr!("cmd.document_standards"))
         .fields()
-        .actions("", tr!("ui.close"), None)
-        .show(ctx, true, |ui| {
+        .actions(ok, close, None)
+        .show(ctx, ready, |ui| {
             if reading {
                 ui.horizontal(|ui| {
                     ui.spinner();
@@ -421,15 +674,36 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 Some(Err(e)) => {
                     ui_kit::text(ui, e, ui_kit::Text::Error("error"));
                 }
-                Some(Ok(r)) => clicked = body(app, &w.design, ui, r),
+                Some(Ok(r)) => {
+                    clicked = design_standard(ui, &id, w.proposal.as_ref().map(|p| p.standard));
+                    let rows = match &mut w.proposal {
+                        Some(proposal) => proposed(&app.session.doc, ui, proposal, &id),
+                        None => body(app, &w.design, ui, r),
+                    };
+                    clicked = clicked.take().or(rows);
+                }
                 None => {}
             }
         });
-    if closed || action != ui_kit::Action::None {
-        return;
+    match (&w.proposal, action) {
+        (Some(proposal), ui_kit::Action::Ok) => match app.run(STANDARDS, proposal.params(false)) {
+            Ok(_) => w.proposal = None,
+            Err(why) => app.set_status(why, true),
+        },
+        // Cancel goes back to the list; the header's close leaves the window.
+        (Some(_), ui_kit::Action::Cancel) if !closed => w.proposal = None,
+        _ if closed || action != ui_kit::Action::None => return,
+        _ => {}
+    }
+    if let Some(Clicked::Standard(standard)) = clicked {
+        w.proposal = Some(Proposal::new(standard));
+        ctx.request_repaint();
     }
     app.standards_window = Some(w);
     match clicked {
+        Some(Clicked::Standard(_)) => {}
+        Some(Clicked::Weld(id)) => go(app, Place::Weld(id), egui::Rect::NOTHING),
+        Some(Clicked::Attention(item)) => show_item(app, &item),
         Some(Clicked::Drawing(drawing)) => crate::drawing_workspace::show_drawing_file(app, drawing),
         Some(Clicked::Value(place, link)) => go(app, place, link),
         None => {}
@@ -904,5 +1178,141 @@ mod tests {
         assert!(screen.contains_rect(close), "{close:?}");
         let finding = rect_of("dialog:report:standards_finding_0").unwrap();
         assert!(screen.contains_rect(finding), "{finding:?}");
+    }
+
+    /// A mm design whose symmetry, on the model and on its drawing, has no form in ASME.
+    fn iso_design() -> Harness {
+        use solidcraft_engine::geom::gdt::Characteristic;
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"})).unwrap();
+        let plane = h.app.run("annotation.plane.add", json!({"on": {"view": "front"}})).unwrap()["plane"].clone();
+        h.app.run("annotation.datum.add", json!({"plane": plane, "controls": {"face": [40, 20, 0]}, "at": [0, -10]})).unwrap();
+        let frame = json!({"plane": plane, "controls": {"face": [40, 20, 30]}, "at": [0, 40], "characteristic": "parallelism",
+            "tolerance_mm": 0.1, "datums": [{"letters": "A"}]});
+        h.app.run("annotation.frame.add", frame).unwrap();
+        let frame = &mut h.app.session.doc_mut().annotations.planes[0].frames[0];
+        frame.controls = solidcraft_engine::doc::annotations::ModelControls::Dimension { constraint: "width".into() };
+        frame.characteristic = Characteristic::Symmetry;
+        h.app.run("drawing.create", json!({"name": "Bracket"})).unwrap();
+        h.app.run("drawing.close", json!({})).unwrap();
+        h.settle();
+        h
+    }
+
+    fn choose(h: &mut Harness, standard: &str) {
+        h.step(&json!({"click": {"handle": "dialog:Standard"}})).unwrap();
+        h.frames(2);
+        h.step(&json!({"click": {"handle": format!("dialog:Standard:{standard}")}})).unwrap();
+        h.frames(3);
+    }
+
+    fn click(h: &mut Harness, handle: &str) {
+        h.step(&json!({"click": {"handle": handle}})).unwrap();
+        h.frames(3);
+    }
+
+    fn follows(h: &Harness) -> String {
+        h.app.session.doc.design_standard.as_ref().map_or("automatic", |d| d.id.as_str()).to_owned()
+    }
+
+    /// Choosing a standard shows what `dry_run` lists and changes nothing until Change, which
+    /// switches the design in one undo step. Cancel goes back to the list.
+    #[test]
+    fn a_standard_is_previewed_before_the_design_switches() {
+        let mut h = iso_design();
+        let (saved, undo) = (h.app.session.doc.to_json(), h.app.session.undo.len());
+        h.step(&json!({"start": "document.standards"})).unwrap();
+        settle(&mut h);
+        choose(&mut h, "ASME");
+        let preview = |h: &Harness| h.app.standards_window.as_ref().unwrap().proposal.as_ref().map(|p| p.preview.clone().unwrap());
+        let command = h.app.session.execute("document.standards", &json!({"standard": "asme", "dry_run": true})).unwrap();
+        assert_eq!(serde_json::to_value(preview(&h)).unwrap(), command);
+        assert!(says(&h, "Stays, but ASME Y14.5-2018 has no form for it:"), "the symmetry needs attention");
+        assert!(says(&h, "Redrawn, no value changes: Bracket"));
+        assert_eq!((h.app.session.doc.to_json(), h.app.session.undo.len()), (saved.clone(), undo), "a preview changed the design");
+
+        click(&mut h, "dialog:cancel");
+        assert!(h.app.standards_window.is_some() && preview(&h).is_none(), "Cancel goes back to the list");
+        assert_eq!(h.app.session.doc.to_json(), saved);
+
+        choose(&mut h, "ASME");
+        click(&mut h, "dialog:ok");
+        assert_eq!((follows(&h).as_str(), h.app.session.undo.len()), ("asme", undo + 1));
+        settle(&mut h);
+        assert!(preview(&h).is_none() && listed(&h).design_standard.id == "asme", "the list shows the new standard");
+        h.app.run("edit.undo", json!({})).unwrap();
+        settle(&mut h);
+        assert_eq!((h.app.session.doc.to_json(), listed(&h).design_standard.id.as_str()), (saved, "automatic"));
+    }
+
+    /// An area whose tick is taken away stays as it is, and can be ticked again.
+    #[test]
+    fn an_area_without_its_tick_stays() {
+        let mut h = iso_design();
+        h.step(&json!({"start": "document.standards"})).unwrap();
+        settle(&mut h);
+        choose(&mut h, "ASME");
+        let tick = "dialog:checkbox:Drawings";
+        click(&mut h, tick);
+        assert!(says(&h, "Stays ISO 1101:2017, ISO 5459:2024"));
+        click(&mut h, tick);
+        assert!(!says(&h, "Stays ISO 1101:2017, ISO 5459:2024"));
+        click(&mut h, tick);
+        click(&mut h, "dialog:ok");
+        let doc = &h.app.session.doc;
+        assert_eq!(doc.drawings[0].gdt_standard_in_use(), solidcraft_engine::geom::gdt::Standard::Iso1101_2017Iso5459_2024);
+        assert_eq!(doc.model_standard(), solidcraft_engine::geom::gdt::Standard::AsmeY14_5_2018);
+    }
+
+    /// The standard a design already reads by can be saved, so that new units don't change it.
+    /// The one it follows already has nothing to preview.
+    #[test]
+    fn the_standard_in_use_can_be_saved_and_is_not_previewed_again() {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.step(&json!({"start": "document.standards"})).unwrap();
+        settle(&mut h);
+        choose(&mut h, "Automatic");
+        assert!(h.app.standards_window.as_ref().unwrap().proposal.is_none());
+        choose(&mut h, "ISO");
+        assert!(says(&h, "Nothing changes now. The design stays on ISO when its units or paper size change."));
+        click(&mut h, "dialog:ok");
+        assert_eq!(follows(&h), "iso");
+        h.app.run("document.units", json!({"units": "in"})).unwrap();
+        settle(&mut h);
+        assert_eq!(listed(&h).standards[0].edition.as_deref(), Some("ISO 1101:2017, ISO 5459:2024"));
+    }
+
+    /// Show opens what the new standard has no form for in its editor.
+    #[test]
+    fn show_opens_what_needs_attention() {
+        let mut h = iso_design();
+        let frame = h.app.session.doc.annotations.planes[0].frames[0].id;
+        h.step(&json!({"start": "document.standards"})).unwrap();
+        settle(&mut h);
+        choose(&mut h, "ASME");
+        let item = h.app.standards_window.as_ref().unwrap().proposal.as_ref().unwrap().preview.clone().unwrap();
+        let item = item.changes.iter().flat_map(|c| &c.needs_attention).next().unwrap().clone();
+        assert_eq!(item.frame, Some(frame));
+        click(&mut h, "dialog:cell:Show");
+        assert_eq!(crate::model_gdt::editing(&h.app), Some(frame));
+        assert_eq!(follows(&h), "automatic", "Show changes nothing");
+    }
+
+    /// A standard a newer SolidCraft saved is shown by its name, not as one of these.
+    #[test]
+    fn a_newer_standard_is_shown_by_its_name() {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        let mut saved: serde_json::Value = serde_json::from_str(&h.app.session.doc.to_json()).unwrap();
+        saved["design_standard"] = json!({"id": "gb", "revision": 3, "areas": {"model_tolerances": "gb_1182"}});
+        *h.app.session.doc_mut() = solidcraft_engine::doc::Document::from_json(&saved.to_string()).unwrap();
+        h.step(&json!({"start": "document.standards"})).unwrap();
+        settle(&mut h);
+        h.frames(2);
+        assert!(says(&h, "gb"), "the list shows it");
+        assert!(says(&h, "gb_1182"), "and so does its row");
+        assert_eq!(follows(&h), "gb");
     }
 }

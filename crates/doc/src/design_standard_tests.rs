@@ -1,5 +1,5 @@
 use serde_json::json;
-use solidcraft_geom::cell::{Orientation, PaperSize, Sheet};
+use solidcraft_geom::drawing_sheet::{Orientation, PaperSize, Sheet};
 use solidcraft_geom::gdt::Standard;
 
 use super::*;
@@ -96,7 +96,7 @@ fn units_and_paper_do_not_change_a_chosen_standard() {
     let before = (*doc.drawings[0]).clone();
     let mut letter = before.clone();
     letter.dimensions.clear();
-    std::sync::Arc::make_mut(&mut letter.sheets[0]).sheet = Sheet::standard(PaperSize::A, Orientation::Landscape);
+    std::sync::Arc::make_mut(&mut letter.sheets[0]).sheet = Sheet::standard(PaperSize::Letter, Orientation::Landscape);
     assert_eq!(letter.gdt_standard_in_use(), ISO_FRAMES);
     letter.keep_standard(&before);
     assert_eq!(letter.gdt_standard, None, "nothing to keep: the design's standard doesn't follow the paper");

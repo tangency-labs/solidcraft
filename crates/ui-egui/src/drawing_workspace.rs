@@ -1082,7 +1082,7 @@ pub(crate) fn page_for(drawing: &solidcraft_engine::doc::drawing::Drawing, objec
     }
 }
 
-pub(super) fn edit_object(app: &mut SolveApp, kind: &str, object: u64) {
+pub(crate) fn edit_object(app: &mut SolveApp, kind: &str, object: u64) {
     let (command, receiver) = match kind {
         "view" => ("drawing.view.edit", "view"),
         "dimension" => ("drawing.dimension.edit", "dimension"),
