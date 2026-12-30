@@ -22,6 +22,7 @@ use crate::{Result, Sel, Session};
 use cad_geom::round_reach::{Reach, on_arc};
 use solidcraft_kernel::PathSeg;
 use solidcraft_kernel::api::record::brep::{Curve, Frame};
+use solidcraft_kernel::api::topology::TopoLoop;
 use solidcraft_kernel::curves::{EllipseClosest, EllipseTarget};
 
 /// Geometry of a picked item, as points or triangles.
@@ -446,8 +447,9 @@ pub(crate) fn face_slot(b: &solidcraft_doc::ModelBody, shape: &Shape, pts: &[Vec
     // Within a thousandth of the radius, points along an arc are at most 0.09 rad apart: close enough
     // for a whole turn to count as one.
     let border = |face: usize| {
-        let edges = solidcraft_kernel::face_edge_indices(&b.body, face);
-        edges.into_iter().filter_map(|edge| query.edge_points(edge, radius * 1e-3)).flatten().map(|(_, p)| p).collect()
+        let loops = query.face_loops(face).unwrap_or_default();
+        let edges = loops.iter().filter_map(|l| if let TopoLoop::Edges(edges) = l { Some(edges) } else { None }).flatten();
+        edges.filter_map(|(edge, _)| query.edge_points(*edge as usize, radius * 1e-3)).flatten().map(|(_, p)| p).collect()
     };
     super::measure_shape::slot_from_faces(shape, pts, &surfaces, border)
 }
