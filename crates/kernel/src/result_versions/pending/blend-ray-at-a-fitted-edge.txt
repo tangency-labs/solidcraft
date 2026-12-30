@@ -1,1 +1,0 @@
-blend: a point whose ray meets a fitted edge is no longer read on the wrong side of the body

@@ -2725,6 +2725,10 @@ fn with_body_proof_erased(
 /// edits nothing copies nothing. Everything else is [`with_body`]'s: the proof and the
 /// template dropped, a failure reported as any call's is.
 ///
+/// A point asked on a face ([`Body::point_on_face`], [`Body::point_within_face_outline`]) goes
+/// this way too, without using the slot: its lazy edits are the ones a ray's solve makes, which
+/// the kept structure is checked against before it is used again.
+///
 /// # Errors
 /// As [`with_body`].
 pub(crate) fn with_body_rays<T: Answer>(
