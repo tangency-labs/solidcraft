@@ -722,6 +722,50 @@ fn the_sheet_writes_a_frames_tolerance_in_the_drawings_units() {
     assert_ne!(drawn(0.127, "in"), drawn(0.127, "mm"), "not 0.127");
 }
 
+/// #30321: a frame carries words beside its tolerance: added, edited, taken away, saved and drawn,
+/// while its grammar is checked as before. A frame without them saves as it did.
+#[test]
+fn a_frame_carries_a_text_beside_its_tolerance() {
+    let (mut s, view, top, _) = fixture();
+    let frame = |text: Value, extra: Value| {
+        let mut p =
+            json!({"view": view, "controls": edge(top), "at": [10, 40], "characteristic": "flatness", "tolerance_mm": 0.1, "tolerance_text": text});
+        p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        p
+    };
+    let added = run(&mut s, FRAME_ADD, frame(json!(" TBD "), json!({})));
+    assert_eq!((added["text"].as_str(), &added["record"]["tolerance_text"]), (Some("⏥ | 0.1 TBD"), &json!("TBD")));
+    let id = added["frame"].clone();
+    let width = |reply: &Value| reply["layout"]["text_box"][1][0].as_f64().unwrap() - reply["layout"]["text_box"][0][0].as_f64().unwrap();
+
+    // The view's copy and the saved design keep it.
+    let saved = s.drawing("test").unwrap().to_json().unwrap();
+    assert_eq!(Drawing::from_json(&saved).unwrap().feature_frames.iter().next().unwrap().tolerance_text, "TBD");
+
+    // An edit of something else leaves it; "" takes it away, and the record is as one that never had it.
+    let moved = run(&mut s, FRAME_EDIT, json!({"frame": id, "set": {"tolerance_mm": 0.2}}));
+    assert_eq!(moved["changed"], json!(["zone"]));
+    assert_eq!(run(&mut s, FRAME_INSPECT, json!({"frame": id}))["text"], "⏥ | 0.2 TBD");
+    let cleared = run(&mut s, FRAME_EDIT, json!({"frame": id, "set": {"tolerance_text": ""}}));
+    assert_eq!(cleared["changed"], json!(["tolerance_text"]));
+    assert!(width(&cleared) + 8.0 < width(&moved), "{cleared} {moved}");
+    let plain = run(&mut s, FRAME_INSPECT, json!({"frame": id}));
+    assert_eq!(plain["text"], "⏥ | 0.2");
+    assert!(plain["record"].get("tolerance_text").is_none(), "{plain}");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(run(&mut s, FRAME_INSPECT, json!({"frame": id}))["text"], "⏥ | 0.2 TBD");
+
+    // The standard still refuses what it did, and a text that reads as the number or isn't in the
+    // lettering is refused.
+    let before = s.drawing("test").unwrap().to_json().unwrap();
+    assert!(refused(&mut s, FRAME_ADD, frame(json!("TBD"), json!({"diameter": true}))).contains("diameter zone"));
+    for text in ["5", "tbd", "🦀"] {
+        assert!(refused(&mut s, FRAME_ADD, frame(json!(text), json!({}))).contains("beside the tolerance"), "{text}");
+        assert!(refused(&mut s, FRAME_EDIT, json!({"frame": id, "set": {"tolerance_text": text}})).contains("beside the tolerance"), "{text}");
+    }
+    assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before);
+}
+
 /// A view copied to a sheet brings its feature control frames, as it brings its dimensions, each on
 /// the copy and a frame on a size on the copy's dimension. A datum feature isn't copied: its letter
 /// names one feature on the drawing, and the copied frames still name it.
@@ -1058,6 +1102,166 @@ fn a_model_frame_whose_face_is_lost_is_kept_and_marked_lost_and_a_deleted_datum_
     assert!(s.doc.annotations.planes.is_empty());
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(s.doc.annotations.planes.len(), 1);
+}
+
+const AUDIT: &str = "annotation.check.audit";
+
+/// A shop checklist, independent of the installed checker. Two identical Ø12 ±0.05
+/// bores, a note about the second size only, and a position frame referencing A.
+fn first_bore_report() -> (Session, Value) {
+    let mut s = model_fixture();
+    run(&mut s, "solid.cylinder", json!({"radius":6,"height":42,"base":[60,-1,15],"axis":"Y","operation":"cut","targets":["Box"],"name":"Second"}));
+    let plane = run(&mut s, "annotation.plane.add", json!({"on":{"view":"front"}}))["plane"].as_u64().unwrap();
+    let mut diameter = |x: i32| {
+        run(
+            &mut s,
+            "sketch.dimension",
+            json!({"sketch":plane,"entities":[{"edge":[x,0,15],"body":"Box"}],"type":"diameter","text_at":[x,35],
+            "tolerance":{"plus":0.05,"minus":0.05}}),
+        );
+        let sketch = &s.doc.annotations.plane(plane).unwrap().sketch;
+        sketch.constraints.iter().rev().find(|c| c.kind.is_dimension()).unwrap().id.clone()
+    };
+    let first = diameter(46);
+    let second = diameter(66);
+    assert_ne!(first, second);
+    let datum = datum_on(&mut s, plane, [40.0, 20.0, 0.0]);
+    let frame = run(
+        &mut s,
+        "annotation.frame.add",
+        json!({"plane":plane,"controls":{"dimension":second},"at":[70,40],
+        "characteristic":"position","diameter":true,"tolerance_mm":0.1,"datums":[{"letters":"A"}]}),
+    )["id"]
+        .clone();
+    let scope = json!({"document":"Plate rev A","plane":plane,"catalog_version":"shop-1","edition":"iso1101_2017_iso5459_2024"});
+    let sizes = json!({"rule":"size_pair","target":{"dimension":first}});
+    let exception = json!({"rule":"local_exception","target":{"dimension":second}});
+    let reference = json!({"rule":"datum_scope","target":{"frame":frame}});
+    let catalog = json!({"scope":scope,"obligations":[
+        {"key":sizes,"source":"internal_advice","basis":"Compare the two size limits","applicability":"applicable","dependencies":[{"dimension":second}],
+         "review":{"implementation":"v1","positive_test":"equal","negative_test":"different"}},
+        {"key":exception,"source":"internal_advice","basis":"Shop exception on bore two","applicability":"applicable"},
+        {"key":reference,"source":"internal_advice","basis":"Check the common datum","applicability":"applicable","dependencies":[{"datum":datum}]}
+    ]});
+    let report = json!({"scope":scope,"checks":[
+        {"key":reference,"implementation":"v1","outcome":"passed","evidence":"A found"},
+        {"key":sizes,"implementation":"v1","outcome":"passed","evidence":"Both sizes 11.95 to 12.05"}
+    ]});
+    (s, json!({"catalog":catalog,"report":report}))
+}
+
+fn audit_row<'a>(result: &'a Value, rule: &str) -> &'a Value {
+    result["rows"].as_array().unwrap().iter().find(|row| row["obligation"]["key"]["rule"] == rule).unwrap()
+}
+
+#[test]
+fn annotation_check_audit_finds_the_omission_in_the_first_report() {
+    let (mut s, mut p) = first_bore_report();
+    run(&mut s, "annotation.standard", json!({"standard":"iso"}));
+    let saved = (s.doc.to_json(), s.undo.len(), s.redo.len());
+    let result = run(&mut s, AUDIT, p.clone());
+    let schema = crate::schema::output_schema_for::<crate::schema::annotation_audit::AuditResult>();
+    assert!(crate::schema::tests::conforms(schema.as_value(), schema.as_value(), &result), "{result}");
+    assert_eq!(result["declared"], 3);
+    assert_eq!(result["applicable"], 3);
+    assert_eq!(result["evaluated"], 2);
+    assert_eq!(result["violations"], 0);
+    assert_eq!(result["missing_checks"], 1);
+    let missing = audit_row(&result, "local_exception");
+    assert_eq!(missing["assessment"], "missing_check");
+    assert_eq!(missing["obligation"]["key"], p["catalog"]["obligations"][1]["key"]);
+    assert!(missing["check"].is_null());
+    assert_eq!(audit_row(&result, "size_pair")["review_matches"], true);
+    assert_eq!(audit_row(&result, "datum_scope")["review_matches"], false);
+    assert_eq!(saved, (s.doc.to_json(), s.undo.len(), s.redo.len()));
+    // A check for the other bore cannot discharge this exception, even under the same rule ID.
+    let mut wrong_bore = p.clone();
+    let first = &p["catalog"]["obligations"][0]["key"]["target"];
+    wrong_bore["report"]["checks"].as_array_mut().unwrap().push(json!({
+        "key":{"rule":"local_exception","target":first},"implementation":"v2","outcome":"passed","evidence":"First bore only"
+    }));
+    let wrong = run(&mut s, AUDIT, wrong_bore);
+    assert_eq!(wrong["missing_checks"], 1);
+    assert_eq!(wrong["unmapped"][0]["key"]["target"], *first);
+
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&saved.0).unwrap());
+    p["report"]["checks"].as_array_mut().unwrap().reverse();
+    p["catalog"]["obligations"].as_array_mut().unwrap().reverse();
+    assert_eq!(run(&mut reopened, AUDIT, p), result);
+}
+
+#[test]
+fn annotation_check_audit_keeps_waivers_and_unmapped_checks_out_of_the_count() {
+    let (mut s, mut p) = first_bore_report();
+    let waiver = json!({"accepted_by":"Inspection lead","reason":"Manual review scheduled"});
+    p["catalog"]["obligations"][1]["waiver"] = waiver.clone();
+    let waived = run(&mut s, AUDIT, p.clone());
+    assert_eq!(waived["missing_checks"], 1);
+    assert_eq!(waived["evaluated"], 2);
+    assert_eq!(audit_row(&waived, "local_exception")["obligation"]["waiver"], waiver);
+    let key = p["catalog"]["obligations"][1]["key"].clone();
+    let check = json!({"key":key,"implementation":"v2","outcome":"finding","evidence":"Exception applied to both bores"});
+    p["report"]["checks"].as_array_mut().unwrap().push(check.clone());
+    let checked = run(&mut s, AUDIT, p.clone());
+    assert_eq!(checked["evaluated"], 3);
+    assert_eq!(checked["violations"], 1);
+    assert_eq!(audit_row(&checked, "local_exception")["assessment"], "finding");
+    p["catalog"]["obligations"].as_array_mut().unwrap().remove(1);
+    let unmapped = run(&mut s, AUDIT, p);
+    assert_eq!(unmapped["evaluated"], 2);
+    assert_eq!(unmapped["unmapped"], json!([check]));
+}
+
+#[test]
+fn annotation_check_audit_does_not_count_uncertainty_or_lost_dependencies() {
+    let (mut s, mut p) = first_bore_report();
+    p["catalog"]["obligations"][1]["applicability"] = json!({"uncertain":"Source note illegible"});
+    p["report"]["checks"][1]["outcome"] = json!("missing_geometry");
+    let uncertain = run(&mut s, AUDIT, p.clone());
+    assert_eq!(uncertain["evaluated"], 1);
+    assert_eq!(audit_row(&uncertain, "local_exception")["assessment"], "unknown_applicability");
+    assert_eq!(audit_row(&uncertain, "size_pair")["assessment"], "missing_geometry");
+    p["catalog"]["obligations"][1]["applicability"] = json!({"not_applicable":"Exception withdrawn"});
+    p["report"]["checks"][1]["outcome"] = json!("passed");
+    p["report"]["checks"][1]["implementation"] = json!("v2");
+    let datum = p["catalog"]["obligations"][2]["dependencies"][0].clone();
+    run(&mut s, "annotation.datum.delete", datum.clone());
+    let lost = run(&mut s, AUDIT, p);
+    assert_eq!(lost["evaluated"], 1);
+    assert_eq!(audit_row(&lost, "size_pair")["review_matches"], false);
+    assert_eq!(audit_row(&lost, "local_exception")["assessment"], "not_applicable");
+    assert_eq!(audit_row(&lost, "datum_scope")["assessment"], "missing_geometry");
+    assert_eq!(audit_row(&lost, "datum_scope")["unavailable"], json!([datum]));
+}
+
+#[test]
+fn annotation_check_audit_pins_the_edition_and_rejects_bad_declarations() {
+    let (mut s, mut p) = first_bore_report();
+    assert_eq!(run(&mut s, AUDIT, p.clone())["explicit_standard"], false);
+    run(&mut s, "document.units", json!({"units":"in"}));
+    assert!(refused(&mut s, AUDIT, p.clone()).contains("edition"));
+    run(&mut s, "annotation.standard", json!({"standard":"asme"}));
+    for side in ["catalog", "report"] {
+        p[side]["scope"]["edition"] = json!("asme_y14_5_2018");
+    }
+    run(&mut s, "document.units", json!({"units":"mm"}));
+    let asme = run(&mut s, AUDIT, p.clone());
+    assert_eq!(asme["explicit_standard"], true);
+    assert_eq!(asme["evaluated"], 2);
+    for (field, value) in [
+        ("/catalog/obligations", json!([])),
+        ("/catalog/scope/edition", json!("unknown")),
+        ("/report/scope/catalog_version", json!("other")),
+        ("/report/scope/document", json!("other")),
+        ("/catalog/obligations/1/applicability", json!({"not_applicable":""})),
+        ("/catalog/obligations/0/applicability", json!({"not_applicable":"excluded"})),
+        ("/catalog/obligations/1/key", p["catalog"]["obligations"][0]["key"].clone()),
+        ("/report/checks/0/key", p["report"]["checks"][1]["key"].clone()),
+    ] {
+        let mut bad = p.clone();
+        *bad.pointer_mut(field).unwrap() = value;
+        refused(&mut s, AUDIT, bad);
+    }
 }
 
 /// `annotation.check` (RFC 0025, S5): every finding with its fix, and nothing refused or changed.
