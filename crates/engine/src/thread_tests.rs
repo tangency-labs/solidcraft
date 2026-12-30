@@ -788,6 +788,58 @@ fn a_modelled_thread_turns_its_shaft_to_the_threads_size() {
     }
 }
 
+/// A modelled G hole is made at the middle of ISO 228-1's one internal tolerance in class
+/// `internal`, as a G shaft is at the middle of class A or B, and at the basic size with no class;
+/// another class in the hole is refused naming `internal`, the design left as it was. G 1 (ISO
+/// 228-1 table 1, 11 threads per inch): D = d = 33.249 mm, D1 = 30.291 mm; the internal thread's
+/// minor diameter from D1 to D1 + TD1 = 30.931 mm (TD1 0.640 mm), its pitch diameter from D2 to
+/// D2 + TD2 (TD2 0.180 mm), its major diameter at least D. So in `internal` the hole is 30.611 mm
+/// across its crests, and its roots are at D moved out with the flanks by TD2 / 2 = 0.090 mm, as
+/// the pitch diameter goes to the middle of its limits: 33.339 mm. The external thread's major
+/// diameter runs from d - 2 TD2 = 32.889 mm to d in class A and in class B, so the shaft is 33.069
+/// mm over its crests in either.
+#[test]
+fn a_g_hole_takes_its_one_tolerance_as_class_internal() {
+    let hole = || {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 50, "width": 50, "height": 15, "corner": [-25, -25, 0], "body_name": "Plate"}));
+        run(&mut s, "solid.cylinder", json!({"base": [0, 0, -1], "radius": 16, "height": 17, "operation": "cut"}));
+        s
+    };
+    for (class, crest, root) in [(None, 30.291, 33.249), (Some("internal"), (30.291 + 30.931) / 2.0, 33.249 + 0.180 / 2.0)] {
+        let mut s = hole();
+        let mut ask = json!({"face": [16, 0, 7], "designation": "G 1", "modeled": true});
+        if let Some(class) = class {
+            ask["class"] = json!(class);
+        }
+        run(&mut s, "solid.thread", ask);
+        assert!(s.model.state().body("Plate").unwrap().body.validity().is_empty(), "{class:?}");
+        let across = across_crests(&s, "Plate");
+        assert!((across - crest).abs() < 1e-6, "{class:?}: {across} mm across the crests, not {crest}");
+        let roots = 2.0 * cylinder_radii(&s, "Plate").into_iter().fold(0.0, f64::max);
+        assert!((roots - root).abs() < 1e-6, "{class:?}: {roots} mm across the roots, not {root}");
+    }
+    for class in ["A", "B", "6H"] {
+        let mut s = hole();
+        let saved = s.doc.to_json();
+        let ask = json!({"face": [16, 0, 7], "designation": "G 1", "class": class, "modeled": true});
+        let e = s.execute("solid.thread", &ask).unwrap_err().to_string();
+        assert!(e.contains(&format!("`G 1` in a hole takes class internal, not {class}")), "{class}: {e}");
+        assert_eq!(s.doc.to_json(), saved, "{class}");
+    }
+    for (class, crest) in [(None, 33.249), (Some("A"), 33.249 - 0.180), (Some("B"), 33.249 - 0.180)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": 16.6, "height": 15, "body_name": "Shaft"}));
+        let mut ask = json!({"face": [16.6, 0, 7], "designation": "G 1", "modeled": true});
+        if let Some(class) = class {
+            ask["class"] = json!(class);
+        }
+        run(&mut s, "solid.thread", ask);
+        let over = over_crests(&s, "Shaft");
+        assert!((over - crest).abs() < 1e-6, "{class:?}: {over} mm over the crests, not {crest}");
+    }
+}
+
 /// A modelled tapped hole sets its wall to the thread's minor diameter before the groove is cut:
 /// an M6 hole, drilled with the thread service's 5 mm drill, in class 6H has its crests at the
 /// middle of the class's minor diameter limits (ISO 965-1: D1 4.917 mm and TD1 236 µm, about
@@ -3358,7 +3410,8 @@ fn a_tapped_holes_class_is_saved_and_kept_through_an_edit() {
         // The class goes in `thread_class`, not after the hole's thread size (as before).
         (json!({"position": [40, 30, 12], "depth": 10, "thread": "M8-6H"}), "unknown tapped thread `M8-6H`"),
         (json!({"position": [40, 30, 12], "depth": 10, "thread": "1/4-20 UNC", "thread_class": "2A"}), "class is 1B, 2B or 3B"),
-        (json!({"position": [40, 30, 12], "depth": 10, "thread": "G 1/4", "thread_class": "2B"}), "has no tolerance class"),
+        // ISO 228-1 gives a G hole one tolerance, with no class letter: `internal`.
+        (json!({"position": [40, 30, 12], "depth": 10, "thread": "G 1/4", "thread_class": "2B"}), "`G 1/4` in a hole takes class internal, not 2B"),
     ] {
         let err = s.execute("solid.hole", &params).unwrap_err().to_string();
         assert!(err.contains(why), "{params}: {err}");
