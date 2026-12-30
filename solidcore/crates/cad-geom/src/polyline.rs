@@ -7,10 +7,57 @@ use cad_values::{Vec2, Vec3};
 use crate::affine::distance_along;
 use crate::det::DetMath;
 use crate::vec_geom::{Vec2Geom, Vec3Geom};
+use crate::vector::length_and_unit;
 
 /// The polyline's pieces, each from one point to the next.
 fn pieces(line: &[Vec3]) -> impl Iterator<Item = (Vec3, Vec3)> + '_ {
     line.iter().copied().zip(line.iter().skip(1).copied())
+}
+
+/// A polyline with the arc length of each of its points from the first, measured once to find
+/// any number of points along it.
+pub(crate) struct Measured<'a> {
+    points: &'a [Vec3],
+    /// How far along the polyline each point lies.
+    marks: Vec<f64>,
+}
+
+impl<'a> Measured<'a> {
+    pub(crate) fn new(points: &'a [Vec3]) -> Self {
+        let mut walked = 0.0;
+        let further = pieces(points).map(|(a, b)| {
+            walked += (b - a).len();
+            walked
+        });
+        let first = points.first().map(|_| 0.0);
+        Self {
+            marks: first.into_iter().chain(further).collect(),
+            points,
+        }
+    }
+
+    /// The length of the polyline: zero with fewer than two points.
+    #[cfg(test)]
+    pub(crate) fn length(&self) -> f64 {
+        self.marks.last().copied().unwrap_or(0.0)
+    }
+
+    /// The point at the arc length `length` from the first point: an end beyond either of
+    /// them. `None` without points.
+    pub(crate) fn along(&self, length: f64) -> Option<Vec3> {
+        // The first piece that ends no sooner, and from there the first that has length.
+        let ends = self.marks.get(1..).unwrap_or_default();
+        let reached = ends.partition_point(|end| *end < length);
+        let rest = pieces(self.points).zip(&self.marks).skip(reached);
+        for ((from, to), start) in rest {
+            let long = (to - from).len();
+            if long > 0.0 {
+                let share = ((length - start) / long).max(0.0);
+                return Some(from + (to - from) * share);
+            }
+        }
+        self.points.last().copied()
+    }
 }
 
 /// The stretches of `line` between its corners: where it turns by more than `turn` (radians) from
@@ -66,20 +113,70 @@ pub fn segment_side(p: Vec2, a: Vec2, b: Vec2) -> f64 {
     }
 }
 
-/// The point `t` of the way along polyline `line` (0 its first point, 1 its last), by length; `None`
-/// for a line of no length.
-#[must_use]
-pub fn polyline_point_at(line: &[Vec3], t: f64) -> Option<Vec3> {
-    let total: f64 = pieces(line).map(|(a, b)| a.dist(b)).sum();
-    if !(total > 0.0 && t.is_finite()) {
+fn is_finite(p: Vec3) -> bool {
+    p.x.is_finite() && p.y.is_finite() && p.z.is_finite()
+}
+
+enum Segment {
+    Zero,
+    Finite(f64, Vec3),
+    Overflow,
+}
+
+/// Segment length and unit direction, scaled so large finite segments do not overflow `l * l`.
+fn segment_length_and_unit(a: Vec3, b: Vec3) -> Segment {
+    let d = b - a;
+    if !is_finite(d) {
+        return Segment::Overflow;
+    }
+    match length_and_unit(d.into()) {
+        Some((l, u)) if l.is_finite() => Segment::Finite(l, Vec3::from(u)),
+        Some(_) => Segment::Overflow,
+        None => Segment::Zero,
+    }
+}
+
+fn total_length(line: &[Vec3]) -> Option<f64> {
+    if !line.iter().all(|&p| is_finite(p)) {
         return None;
     }
+    let mut total = 0.0;
+    for (a, b) in pieces(line) {
+        match segment_length_and_unit(a, b) {
+            Segment::Finite(l, _) => total += l,
+            Segment::Zero => {}
+            Segment::Overflow => return None,
+        }
+    }
+    (total > 0.0 && total.is_finite()).then_some(total)
+}
+
+fn scaled_dist(a: Vec3, b: Vec3) -> f64 {
+    let d = b - a;
+    if !is_finite(d) {
+        return f64::INFINITY;
+    }
+    length_and_unit(d.into()).map_or(0.0, |(l, _)| l)
+}
+
+/// The point `t` of the way along polyline `line` (0 its first point, 1 its last), by length; `None`
+/// for a line of no length, infinite length, or non-finite inputs.
+#[must_use]
+pub fn polyline_point_at(line: &[Vec3], t: f64) -> Option<Vec3> {
+    if !t.is_finite() {
+        return None;
+    }
+    let total = total_length(line)?;
     let goal = total * t.clamp(0.0, 1.0);
     let mut acc = 0.0;
     for (a, b) in pieces(line) {
-        let l = a.dist(b);
-        if l > 0.0 && acc + l >= goal {
-            return Some(a + (b - a) * ((goal - acc) / l));
+        let Segment::Finite(l, _) = segment_length_and_unit(a, b) else {
+            continue;
+        };
+        if acc + l >= goal {
+            let frac = ((goal - acc) / l).clamp(0.0, 1.0);
+            let p = a + (b - a) * frac;
+            return is_finite(p).then_some(p);
         }
         acc += l;
     }
@@ -122,25 +219,32 @@ pub fn polyline_stop_between(
 }
 
 /// How far along polyline `line` its point nearest `at` lies, as a part of its length (0 to 1);
-/// `None` when the polyline has no length. A drawing leader picked on an edge keeps this fraction
-/// so it follows the edge when the model changes.
+/// `None` when the polyline has no length, infinite length, or non-finite inputs. A drawing leader
+/// picked on an edge keeps this fraction so it follows the edge when the model changes.
 #[must_use]
 pub fn polyline_fraction_at(line: &[Vec3], at: Vec3) -> Option<f64> {
-    let total: f64 = pieces(line).map(|(a, b)| a.dist(b)).sum();
-    if total.is_nan() || total <= 0.0 {
+    if !is_finite(at) {
         return None;
     }
+    let total = total_length(line)?;
     let (mut acc, mut best) = (0.0, None::<(f64, f64)>);
     for (a, b) in pieces(line) {
+        let Segment::Finite(l, u) = segment_length_and_unit(a, b) else {
+            continue;
+        };
         let d = b - a;
-        let l = a.dist(b);
-        if l > 0.0 {
-            // How far along the segment the pick's foot is.
-            let s = (distance_along(a.into(), d.into(), at.into()) / (l * l)).clamp(0.0, 1.0);
-            let gap = (a + d * s).dist(at);
-            if best.is_none_or(|(g, _)| gap < g) {
-                best = Some((gap, (acc + s * l) / total));
-            }
+        // Project onto the unit direction before dividing by `l` so large finite segments do not
+        // overflow `l * l`.
+        let raw_s = distance_along(a.into(), u.into(), at.into()) / l;
+        if raw_s.is_nan() {
+            acc += l;
+            continue;
+        }
+        let s = raw_s.clamp(0.0, 1.0);
+        let gap = scaled_dist(a + d * s, at);
+        let frac = (acc + s * l) / total;
+        if gap.is_finite() && frac.is_finite() && best.is_none_or(|(g, _)| gap < g) {
+            best = Some((gap, frac));
         }
         acc += l;
     }
@@ -281,7 +385,8 @@ pub fn square_onto(q: Vec3, p: Vec3, t: Vec3) -> Option<Vec3> {
 #[cfg(test)]
 mod tests {
     use super::{
-        point_segment_distance, polyline_fraction_at, polyline_point_at, segment_side, smooth_runs,
+        Measured, point_segment_distance, polyline_fraction_at, polyline_point_at, segment_side,
+        smooth_runs,
     };
     use crate::Aabb2;
     use crate::det::DetMath;
@@ -309,6 +414,39 @@ mod tests {
             assert!((bounds.distance2_to(p) - distance * distance).abs() < 1e-12);
         }
         assert!((point_segment_distance(Vec2::new(3.0, 4.0), a, a) - 5.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn a_point_along_a_measured_polyline_is_found_by_its_arc_length() {
+        // 3 along X, a piece without length, and 4 along Y.
+        let points = [
+            Vec3::ZERO,
+            Vec3::new(3.0, 0.0, 0.0),
+            Vec3::new(3.0, 0.0, 0.0),
+            Vec3::new(3.0, 4.0, 0.0),
+        ];
+        let measured = Measured::new(&points);
+        assert_eq!(measured.length(), 7.0);
+        let at = |length: f64| measured.along(length).unwrap();
+        assert_eq!(at(0.0), Vec3::ZERO);
+        assert_eq!(at(1.5), Vec3::new(1.5, 0.0, 0.0));
+        assert_eq!(at(3.0), Vec3::new(3.0, 0.0, 0.0));
+        assert_eq!(at(5.0), Vec3::new(3.0, 2.0, 0.0));
+        assert_eq!(at(7.0), Vec3::new(3.0, 4.0, 0.0));
+        // Beyond either end it is that end.
+        assert_eq!(at(-1.0), Vec3::ZERO);
+        assert_eq!(at(9.0), Vec3::new(3.0, 4.0, 0.0));
+        assert_eq!(Measured::new(&points[..1]).along(1.0), Some(Vec3::ZERO));
+        assert_eq!(Measured::new(&points[..1]).length(), 0.0);
+        assert_eq!(Measured::new(&[]).along(0.0), None);
+        // A piece without length at the start is passed over.
+        let stalled = [Vec3::ZERO, Vec3::ZERO, Vec3::new(2.0, 0.0, 0.0)];
+        let measured = Measured::new(&stalled);
+        assert_eq!(measured.along(0.0), Some(Vec3::ZERO));
+        assert_eq!(measured.along(1.0), Some(Vec3::new(1.0, 0.0, 0.0)));
+        // The point a share of the way along is the one at that share of its length.
+        let share = polyline_point_at(&points, 5.0 / 7.0).unwrap();
+        assert!(share.dist(Vec3::new(3.0, 2.0, 0.0)) < 1e-12, "{share:?}");
     }
 
     /// #40200: a polyline of samples along an arc is one stretch, and one that turns a square
@@ -355,6 +493,41 @@ mod tests {
         assert_eq!(polyline_fraction_at(&still, Vec3::new(0.0, 0.0, 0.0)), None);
         assert_eq!(polyline_point_at(&still, 0.5), None);
         assert_eq!(polyline_point_at(&line, f64::NAN), None);
+    }
+
+    #[test]
+    fn polyline_rejects_non_finite_queries_or_total_and_handles_large_segments() {
+        let unit = [Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0)];
+        // NaN or infinite query point must return None, never Some(NaN).
+        assert_eq!(
+            polyline_fraction_at(&unit, Vec3::new(f64::NAN, 0.0, 0.0)),
+            None
+        );
+        assert_eq!(
+            polyline_fraction_at(&unit, Vec3::new(f64::INFINITY, 0.0, 0.0)),
+            None
+        );
+
+        // Large finite segment (> 1.34e154) must not overflow l * l into Some(NaN).
+        let huge_seg = [Vec3::ZERO, Vec3::new(1e200, 0.0, 0.0)];
+        let f = polyline_fraction_at(&huge_seg, Vec3::new(0.5e200, 0.0, 0.0)).unwrap();
+        assert!((f - 0.5).abs() < 1e-12, "{f}");
+        let p = polyline_point_at(&huge_seg, 0.5).unwrap();
+        assert!(
+            (p.x - 0.5e200).abs() <= 1e188 && p.y == 0.0 && p.z == 0.0,
+            "{p:?}"
+        );
+
+        // Infinite total length must be rejected by both functions instead of returning
+        // Some(line.last()) or Some(NaN).
+        let inf_line = [
+            Vec3::ZERO,
+            Vec3::new(f64::MAX, 0.0, 0.0),
+            Vec3::new(f64::MAX, f64::MAX, 0.0),
+        ];
+        assert_eq!(polyline_point_at(&inf_line, 0.0), None);
+        assert_eq!(polyline_point_at(&inf_line, 0.5), None);
+        assert_eq!(polyline_fraction_at(&inf_line, Vec3::ZERO), None);
     }
 
     /// #33928: a point between two samples' planes is read linearly between them; one before
