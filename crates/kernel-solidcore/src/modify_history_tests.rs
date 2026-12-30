@@ -1127,11 +1127,11 @@ fn a_move_that_gives_back_one_piece_of_three_is_not_the_body() {
     let alone = crate::record::after(alone, &own, &crate::record::counts(&[&b]));
     assert_eq!(alone.face_count(), 6);
 
-    let whole = crate::swept_face::settled("offset faces", &b, &[top], Some(10.0), &alone).unwrap().unwrap();
+    let whole = crate::swept_face::settled("offset faces", &b, &[top], Some(10.0), &alone, &|| Ok(None)).unwrap().unwrap();
     assert!((volume(&whole) - was - 156.0).abs() < 1e-6, "{} not {}", volume(&whole), was + 156.0);
     assert_eq!(whole.material_region_count(), 3);
     whole.history().unwrap().check(&whole, &[&b]).unwrap();
-    let e = crate::swept_face::settled("offset faces", &b, &[top], None, &alone).map(|_| ()).unwrap_err().to_string();
+    let e = crate::swept_face::settled("offset faces", &b, &[top], None, &alone, &|| Ok(None)).map(|_| ()).unwrap_err().to_string();
     assert!(e.contains("a separate piece of the body would be lost"), "{e}");
 
     let lost = |space: &solidcraft_geom::Aabb3, r: &Body| crate::swept_face::loses_a_piece(&b, &[top], Some(space), r).unwrap();
@@ -1157,10 +1157,42 @@ fn a_tiny_piece_lost_by_a_large_move_is_missed() {
     let own = b.lumps().unwrap().into_iter().find(|p| volume(p) > 1.0).unwrap();
     let alone = crate::offset_faces(&own, &[at], 10.0).unwrap();
     let alone = crate::record::after(alone, &own, &crate::record::counts(&[&b]));
-    let whole = crate::swept_face::settled("offset faces", &b, &[top], Some(10.0), &alone).unwrap().unwrap();
+    let whole = crate::swept_face::settled("offset faces", &b, &[top], Some(10.0), &alone, &|| Ok(None)).unwrap().unwrap();
     assert_eq!((whole.material_region_count(), whole.face_count()), (2, 12));
     assert!((volume(&whole) - 120_000.001).abs() < 1e-6, "{}", volume(&whole));
     whole.history().unwrap().check(&whole, &[&b]).unwrap();
+}
+
+/// #43775: two 10 mm cubes side by side, touching, as one body of two solids. A move of the first
+/// one's top is made on that cube alone: 100 more a millimetre, both solids there, every face with its
+/// origin. A move of the wall they share would run the first into the second, so none is made.
+#[test]
+fn a_face_moved_on_its_own_solid_keeps_the_solid_beside_it() {
+    let cube = |x: f64| box_solid(Vec3::new(x, 0.0, 0.0), Vec3::new(x + 10.0, 10.0, 10.0)).unwrap();
+    let b = crate::ops::join_apart(&[cube(0.0), cube(10.0)]).unwrap().unwrap();
+    assert_eq!(b.material_region_count(), 2);
+    let facing = |n: Vec3| (0..6).find(|&f| b.planar_face(f).unwrap().normal().dot(n) > 0.9).unwrap();
+    let moved = |face: usize, by: f64| {
+        crate::swept_face::each_solid_alone(&b, &[face], |solid, own| {
+            Ok(crate::offset_backend::offset_faces_numbered(solid, own, by)?.map(|(moved, _)| moved))
+        })
+    };
+    let top = facing(Vec3::new(0.0, 0.0, 1.0));
+    for by in [2.5, -2.5] {
+        let r = moved(top, by).unwrap().unwrap();
+        assert!((volume(&r) - 2000.0 - 100.0 * by).abs() < 1e-6, "{by}: {}", volume(&r));
+        assert_eq!((r.material_region_count(), r.face_count()), (2, 12), "{by}");
+        r.history().unwrap().check(&r, &[&b]).unwrap();
+    }
+    let shared = facing(Vec3::new(1.0, 0.0, 0.0));
+    assert!(moved(shared, 2.5).unwrap().is_none());
+    // drawn back it leaves a gap between the two
+    let r = moved(shared, -2.5).unwrap().unwrap();
+    assert!((volume(&r) - 1750.0).abs() < 1e-6, "{}", volume(&r));
+    // a stop is passed on, not taken for a solid that cannot be moved
+    let stop = solidcraft_smlib::stop::Stop::new();
+    stop.stop();
+    assert!(stop.within(|| moved(top, 2.5)).is_err());
 }
 
 /// #41711: a 40 x 20 x 10 block with a 40 x 10 x 5 rib along its whole side, the rib's underside 0.5

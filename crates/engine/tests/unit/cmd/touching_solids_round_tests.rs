@@ -205,3 +205,89 @@ fn solids_that_overlap_are_told_to_be_joined_with_combine() {
     run(&mut s, "solid.combine", json!({"target": "Lower", "tools": ["Upper"], "operation": "join"}));
     assert_volume(&mut s, volume(lower) + volume(upper) - volume([28.0, 24.0, overlap]), "joined");
 }
+
+/// Blocks cut in two by a slanted or a straight plane, both halves stitched to one body, and one flat
+/// face of it moved or turned. The kernel's own move gives back one half alone, which was refused.
+/// What the body holds is what the halves hold with the face moved before the Stitch, and, where the
+/// face is a whole one, what its size says.
+#[test]
+fn a_face_moved_on_one_of_two_stitched_halves_keeps_the_other_half() {
+    // a drilled block with one chamfered corner
+    let drilled = |l: f64, w: f64, h: f64, (x, r): (f64, f64)| {
+        vec![
+            ("solid.box", json!({"corner": [0, 0, 0], "length": l, "width": w, "height": h, "operation": "new", "body_name": "P"})),
+            (
+                "solid.cylinder",
+                json!({"base": [x, w / 2.0, -1.0], "radius": r, "height": h + 2.0, "axis": [0, 0, 1], "operation": "cut", "targets": ["P"]}),
+            ),
+            ("solid.chamfer", json!({"edges": [[l, w, h / 2.0]], "distance": h / 10.0, "body": "P"})),
+        ]
+    };
+    let split = |origin: [f64; 3], normal: [f64; 3]| ("solid.split_body", json!({"body": "P", "plane": {"origin": origin, "normal": normal}}));
+    let offset = |face: [f64; 3], by: f64| ("solid.offset_face", json!({"faces": [face], "distance": by}));
+    let turn = |face: [f64; 3], angle: &str| {
+        ("solid.transform_face", json!({"face": face, "translate": [0, 0, 0], "origin": face, "axis": [0, 0, 1], "angle": angle}))
+    };
+
+    let (l, w, h) = (40.0, 19.79319876155771, 11.156104068396125);
+    let mut small = drilled(l, w, h, (20.266577912627866, 2.1089128256323315));
+    small.push(split([24.42305805883648, 8.848627148217744, 5.947866882357961], [-0.036982045318801005, 0.46901092526288135, -0.1020893731007344]));
+    let chamfered = [39.48144231467866, 19.196146040039437, 10.422752756941884];
+    // the chamfer's two legs `c` shorten by `d` times the root of two: a prism between two triangles
+    let (c, d) = (h / 10.0, 0.22312208136792497);
+    let cut_back = h / 2.0 * (c * c - (c - d * std::f64::consts::SQRT_2).powi(2));
+
+    let (a, b, t) = (100.0, 65.99633263509823, 56.75179680579075);
+    let rounded = vec![
+        ("solid.box", json!({"corner": [0, 0, 0], "length": a, "width": b, "height": t, "operation": "new", "body_name": "P"})),
+        ("solid.fillet", json!({"edges": [[0.0, 0.0, t / 2.0]], "radius": 8.512769520868611, "body": "P"})),
+        ("solid.chamfer", json!({"edges": [[a, b, t / 2.0]], "distance": t / 10.0, "body": "P"})),
+        split([60.0694868693985, 27.314025844249883, 27.87829464710265], [0.5924601885607361, -0.4577285033408849, -0.2845531672299457]),
+    ];
+    // the round goes with the end, so the whole end counts
+    let (end, out) = ([0.0, 48.35881035882146, 28.375898402895373], 1.135035936115823);
+
+    let (l, w, h) = (400.0, 322.7078909234669, 280.92086522364286);
+    let mut slotted = drilled(l, w, h, (263.71319991651956, 67.95324487648418));
+    slotted.push((
+        "solid.box",
+        json!({"corner": [0.35 * l, 0.3 * w, 0.6 * h], "length": 0.3 * l, "width": 0.3 * w, "height": h, "operation": "cut", "targets": ["P"]}),
+    ));
+    slotted.push(split([161.41749135577115, 155.11610118429624, 133.98362008838737], [1.0, 0.0, 0.0]));
+    let top = [267.88781195732975, 41.094905545435346, h];
+
+    let cases = [
+        ("a chamfer moved out", &small, 15, offset(chamfered, d), Some(cut_back)),
+        ("a chamfer turned", &small, 15, turn(chamfered, "1 deg"), None),
+        ("an end moved out", &rounded, 15, offset(end, out), Some(b * t * out)),
+        ("an end turned", &rounded, 15, turn(end, "1 deg"), None),
+        ("a top moved in", &slotted, 21, offset(top, -0.02 * h), None),
+    ];
+    let holds = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    for (what, made, faces, (command, mv), by_hand) in cases {
+        let halves = || {
+            let mut s = crate::session();
+            for (cmd, p) in made {
+                run(&mut s, cmd, p.clone());
+            }
+            s
+        };
+        let on = |s: &mut Session, body: &str| {
+            let mut p = mv.clone();
+            p["body"] = json!(body);
+            run(s, command, p);
+        };
+        let mut before = halves();
+        let was = holds(&mut before);
+        on(&mut before, "P");
+        let want = holds(&mut before);
+        if let Some(more) = by_hand {
+            assert!((want - was - more).abs() < 1e-6 * was, "{what}: {} more, by hand {more}", want - was);
+        }
+        let mut s = halves();
+        sew(&mut s, &["P", "P (1)"], faces);
+        assert_volume(&mut s, was, what);
+        on(&mut s, "Sewn");
+        assert_volume(&mut s, want, what);
+    }
+}

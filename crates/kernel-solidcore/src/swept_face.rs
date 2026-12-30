@@ -64,12 +64,12 @@ pub(crate) fn unless_stopped<T>(r: Result<T>) -> Result<Option<T>> {
 /// faces that are not turned (`along`, how far they moved along their outward normals), and where
 /// that cannot tell, or for a turned one, `moved` as long as no face of it runs through another and
 /// it has every piece of `body`. Solids of `body` that touch stay the solids they are where `moved`
-/// has them right.
+/// has them right. Where a solid is lost and the swept space does not tell, `alone` is asked.
 ///
 /// # Errors
 /// A face ran through another face of `body`, or a piece of `body` is lost in `moved`
 /// ([`loses_a_piece`]), and the space the face swept cannot be trimmed, or a stop.
-pub(crate) fn settled(op: &str, body: &Body, faces: &[usize], along: Option<f64>, moved: &Body) -> Result<Option<Body>> {
+pub(crate) fn settled(op: &str, body: &Body, faces: &[usize], along: Option<f64>, moved: &Body, alone: Alone<'_>) -> Result<Option<Body>> {
     let Some(flat) = faces.iter().map(|&f| Some((f, body.planar_face(f)?))).collect::<Option<Vec<(usize, Plane)>>>() else { return Ok(None) };
     // A move of a body of separate pieces or with a hollow can lose the face it moves (#38145): where
     // the faces beside it run along the move, the way it should have gone counts too.
@@ -108,14 +108,12 @@ pub(crate) fn settled(op: &str, body: &Body, faces: &[usize], along: Option<f64>
         }
     }
     if lost {
-        if let Some(along) = along
-            && let Some(made) = each_solid_alone(body, faces, along)?
-        {
+        if let Some(made) = alone()? {
             return Ok(Some(made));
         }
-        // (another distance loses a solid that touches the moved one as well)
+        // (another distance loses the other solid as well)
         let way = if body.material_region_count() > 1 {
-            "split the body where its solids touch, move the face, then join them again"
+            "split the body into its solids, move the face, then join them again"
         } else {
             "try another distance or angle"
         };
@@ -170,15 +168,18 @@ pub(crate) fn instead(op: &str, body: &Body, faces: &[usize], along: f64) -> Res
     })
 }
 
-/// `body`, of several solids, with its faces `faces` moved out by `along`, where the kernel lost a
-/// solid in the move or refused it (#43775): solids that touch are moved each on its own, and those
-/// with no moved face stay as they are. Taken only where no two of them then share space, which is
-/// proved. `None` for a body of one solid, and where a solid cannot be moved on its own or the proof
-/// is missing.
+/// The body with each of its solids moved on its own ([`each_solid_alone`]), made when it is asked for.
+pub(crate) type Alone<'a> = &'a dyn Fn() -> Result<Option<Body>>;
+
+/// `body`, of several solids, with its faces `faces` moved, where the kernel lost a solid in the
+/// move or refused it (#43775): `on_one` moves the given faces of one solid that has some of them,
+/// and the solids with none stay as they are. Taken only where no two of them then share space,
+/// which is proved. `None` for a body of one solid, and where a solid cannot be moved on its own or
+/// the proof is missing.
 ///
 /// # Errors
 /// A stop.
-pub(crate) fn each_solid_alone(body: &Body, faces: &[usize], along: f64) -> Result<Option<Body>> {
+pub(crate) fn each_solid_alone(body: &Body, faces: &[usize], on_one: impl Fn(&Body, &[usize]) -> Result<Option<Body>>) -> Result<Option<Body>> {
     if faces.is_empty() || body.is_mesh() || body.held_body().is_some() || body.material_region_count() < 2 {
         return Ok(None);
     }
@@ -197,7 +198,7 @@ pub(crate) fn each_solid_alone(body: &Body, faces: &[usize], along: f64) -> Resu
         if crate::offset::with_same_surface(solid, &own).len() != own.len() {
             return Ok(None);
         }
-        let Some(Some((made, _))) = unless_stopped(crate::offset_backend::offset_faces_numbered(solid, &own, along))? else { return Ok(None) };
+        let Some(Some(made)) = unless_stopped(on_one(solid, &own))? else { return Ok(None) };
         *solid = crate::record::after(made, solid, &crate::record::counts(&[body]));
         moved.insert(k);
     }
