@@ -1488,16 +1488,17 @@ impl ModelBody {
     }
 
     /// [`ModelBody::refined_source`] `k` steps finer than `q` only within a box of that frame, and at
-    /// `q` elsewhere: one closed mesh. For a body much longer than the view, whose far ends would
+    /// `rest` elsewhere: one closed mesh. For a body much longer than the view, whose far ends would
     /// otherwise be planned finer for nothing (#7961).
     pub fn refined_source_near(
         &self,
         q: crate::display_quality::DisplayQuality,
         k: u8,
+        rest: crate::display_quality::DisplayQuality,
         within: &solidcraft_geom::Aabb3,
     ) -> Option<(Arc<TessPlan>, Arc<Mesh>)> {
         self.refined_plan(k, |body| {
-            body.mesh_plan_and_mesh_finer_in(&q.refined_tolerance(body.size(), 0), &q.refined_tolerance(body.size(), k), within)
+            body.mesh_plan_and_mesh_finer_in(&rest.refined_tolerance(body.size(), 0), &q.refined_tolerance(body.size(), k), within)
         })
     }
 
