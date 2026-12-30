@@ -4,7 +4,7 @@ use serde_json::Value;
 use solidcraft_derive::json;
 
 use super::{
-    BodyNames, ExportViewDxfParams, ExportViewSvgParams, SilhouetteCamera, SilhouetteParams, SilhouetteResult, ViewDxfResult, ViewSvgResult,
+    BodyNames, ExportViewDxfParams, ExportViewSvgParams, SilhouetteCamera, SilhouetteParams, SilhouetteResult, ViewDxfResult,
 };
 use crate::Session;
 use crate::schema::tests::{assert_keys, assert_strict_keeps_todays_errors, conforms};
