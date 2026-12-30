@@ -1612,6 +1612,27 @@ fn add_zone(
         };
         let sides = (side(&bend.relief.0, u0, -1.0), side(&bend.relief.1, u1, 1.0));
         if let (Tail::Keep, Some((lo, hi))) = (tail, extent) {
+            for (relief, u, end, run_on) in [(&bend.relief.0, u0, lo, u0 - lo), (&bend.relief.1, u1, hi, hi - u1)] {
+                let width = match *relief {
+                    Relief::Slot { width, .. } | Relief::Obround { width, .. } => width,
+                    Relief::Lean { width, .. } if depth > 0.0 => width,
+                    _ => continue,
+                };
+                if !(run_on > EDGE_TOL && width > 0.0 && run_on < width + EDGE_TOL) {
+                    continue;
+                }
+                let stretch = |from: f64, to: f64| {
+                    let corners = [frame.at(u, from), frame.at(end, from), frame.at(end, to), frame.at(u, to)];
+                    Region2 { outer: Loop2::polygon(&corners).ccw(), holes: Vec::new() }
+                };
+                out.corners.push(Trim {
+                    panel,
+                    joint: j,
+                    region: stretch(line, line + depth),
+                    line: [frame.at(u, line), frame.at(end, line)],
+                    slot: Some(stretch(line, line - sign * width)),
+                });
+            }
             let trimmed = |relief: &Relief, run_on: f64, u: f64, out_dir: f64| {
                 run_on > EDGE_TOL && !relieved(relief) && !narrow(relief, run_on) && !supported(relief, u, out_dir)
             };
