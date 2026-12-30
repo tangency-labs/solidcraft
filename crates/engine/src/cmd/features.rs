@@ -1848,7 +1848,9 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
         } else if matches!(kind, FeatureKind::Hole { .. }) {
             hole_face_names(s, p, &kind)?
         } else {
-            solidcraft_doc::face_point_names(&s.doc, &s.model.state(), &kind, s.active_component)?
+            let mut names = solidcraft_doc::face_point_names(&s.doc, &s.model.state(), &kind, s.active_component)?;
+            super::face::name_on_picked_bodies(&s.model.state(), &kind, &mut names);
+            names
         }
     };
     // Primitives have no `targets` of their own: their `targets` are the bodies taking part (#259).
@@ -10930,6 +10932,7 @@ pub(super) fn faces_body(s: &Session, p: &Value, faces: &[Vec3]) -> super::face:
 /// bodies touching flush ([`super::face::FacesBody::warn`]), and a refusal that lost the face
 /// because of that says so ([`super::face::FacesBody::explain`]).
 pub(super) fn add_face_feature(picked: &super::face::FacesBody, s: &mut Session, p: &Value, kind: FeatureKind) -> Result<Value> {
+    picked.refuse_hidden(&kind)?;
     match add_feature(s, p, kind) {
         Ok(out) => Ok(picked.warn(out)),
         Err(e) => Err(picked.explain(s, e)),

@@ -16685,3 +16685,69 @@ fn a_scales_size_that_gives_none_is_refused() {
     let e = s.execute("solid.scale", &json!({"bodies": ["Flat"], "size": [null, null, 5]})).unwrap_err().to_string();
     assert!(e.contains("flat along Z"), "{e}");
 }
+
+/// Two boxes built at one place, each in its own component, and `B` placed 100 mm along X: a pick on
+/// each top is one point in the two components' frames.
+fn two_boxes_placed_apart(size_b: f64) -> Session {
+    let mut s = Session::default();
+    for (name, size) in [("A", 10.0), ("B", size_b)] {
+        let made = run(&mut s, "component.create", json!({"name": name, "grounded": false}));
+        run(&mut s, "solid.box", json!({"length": size, "width": size, "height": 10, "body_name": name}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        if name == "B" {
+            run(&mut s, "occurrence.move", json!({"occurrence": made["occurrence"], "translate": [100, 0, 0], "space": "world"}));
+        }
+    }
+    s
+}
+
+/// Faces picked on two parts that have a face at the same place in their own components: each pick
+/// is on its own part. Both went to the first part, and the second stayed as it was without a word.
+#[test]
+fn faces_picked_on_two_parts_built_at_one_place_stay_on_their_own_part() {
+    // A box less its four top edges rounded at r, by the slices across the height: at `h` below the
+    // top the square is `size - 2 (r - sqrt(r^2 - (r - h)^2))` wide.
+    let rounded = |size: f64, r: f64| {
+        let gone = r * r * (1.0 - std::f64::consts::PI / 4.0);
+        // (the second moment of the corner's square, for the four mitres)
+        let twice = r * r * r * (5.0 / 3.0 - std::f64::consts::PI / 2.0);
+        size * size * 10.0 - 4.0 * size * gone + 4.0 * twice
+    };
+    for size_b in [10.0, 14.0] {
+        let (a, b) = (json!([5, 5, 10]), json!([100.0 + size_b / 2.0, size_b / 2.0, 10]));
+        for faces in [json!([a, b]), json!([b, a])] {
+            let mut s = two_boxes_placed_apart(size_b);
+            let made = run(&mut s, "solid.fillet", json!({"faces": faces, "radius": 1}));
+            let volume = |s: &Session, name: &str| s.model.state().body(name).unwrap().body.volume_at(1e-10).unwrap();
+            let check = |s: &Session, r: f64| {
+                for (name, size) in [("A", 10.0), ("B", size_b)] {
+                    let (got, want) = (volume(s, name), rounded(size, r));
+                    assert!((got - want).abs() < 1e-6 * want, "{name}, {size_b}, {faces}: {got} against {want}");
+                }
+            };
+            check(&s, 1.0);
+            // They stay there in an edit of the radius, in one that sends the saved points again
+            // (in the parts' own frames), and in one from the window, which sends the picks.
+            run(&mut s, "timeline.edit", json!({"feature": made["feature"], "set": {"radius": 1.5}}));
+            check(&s, 1.5);
+            let half = |p: &Value| if p == &a { json!([5, 5, 10]) } else { json!([size_b / 2.0, size_b / 2.0, 10]) };
+            let saved: Vec<Value> = faces.as_array().unwrap().iter().map(half).collect();
+            run(&mut s, "timeline.edit", json!({"feature": made["feature"], "set": {"faces": saved, "radius": 1.8}}));
+            check(&s, 1.8);
+            run(&mut s, "timeline.redefine", json!({"feature": made["feature"], "command": "solid.fillet", "params": {"faces": faces, "radius": 2}}));
+            check(&s, 2.0);
+            // One body at a time: refused, and it names both.
+            let mut s = two_boxes_placed_apart(size_b);
+            let e = s.execute("solid.shell", &json!({"faces": faces, "thickness": 1})).unwrap_err().to_string();
+            assert!(e.contains("more than one body"), "{e}");
+            for (id, p) in [
+                ("solid.offset_face", json!({"faces": faces, "distance": 1})),
+                ("solid.draft", json!({"faces": faces, "angle": "5 deg", "neutral": "XY"})),
+                ("face.delete", json!({"faces": faces})),
+            ] {
+                let e = s.execute(id, &p).unwrap_err().to_string();
+                assert!(e.contains("more than one body"), "{id}: {e}");
+            }
+        }
+    }
+}
