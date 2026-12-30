@@ -5,6 +5,7 @@
 use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_derive::json;
+use solidcraft_geom::prelude::*;
 
 use super::tests::{four_bar, occ, part, pin, place, run};
 use crate::Session;
