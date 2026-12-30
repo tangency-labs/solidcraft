@@ -1030,7 +1030,7 @@ fn pick_boxes_open_under_the_control_that_shows_them() {
         d.op_auto.manual = true;
         super::targets::set_input(&mut d.inputs, &mut d.active, &mut d.extra, 1);
     };
-    let cases: [(&str, &str, &str, Set); 16] = [
+    let cases: [(&str, &str, &str, Set); 17] = [
         ("solid.extrude", "dialog:row:Extent Type", TO_OBJECT, to_object),
         ("solid.extrude", "dialog:row:ui.extrude_extent_type_2", TO_OBJECT2, |d| {
             if let Kind::Extrude { direction, .. } = &mut d.kind {
@@ -1058,6 +1058,7 @@ fn pick_boxes_open_under_the_control_that_shows_them() {
                 *to_object = true;
             }
         }),
+        ("surface.extrude", "dialog:row:Start", FROM_OBJECT, |d| set_object(&mut d.inputs, &mut d.active, FROM_OBJECT, true)),
         ("construct.plane.at_angle", "dialog:plane_axis_relation", "Pivot", |d| {
             if let Kind::AnglePlane { direction_only, through_axis, .. } = &mut d.kind {
                 (*direction_only, *through_axis) = (true, false);
@@ -1855,6 +1856,13 @@ fn scale_about_a_base_point_or_the_bodies_centre() {
     let (_, params) = apply_commands(&h.app, &d).unwrap().into_iter().next().unwrap();
     assert_eq!(params["params"]["about"]["type"], json!("vertex"), "{params}");
     assert!(params["params"].get("origin").is_none_or(serde_json::Value::is_null), "{params}");
+    // Its Base point shows that corner, and OK without a change leaves the box where it is (#44231).
+    assert!(matches!(&d.inputs[1].items[..], [Sel::Vertex { point, .. }] if near(*point, Vec3::new(10.0, 0.0, 0.0))), "{:?}", d.inputs[1].items);
+    // Its cross takes the point away: the Scale is about the box's centre.
+    let mut cleared = d;
+    cleared.inputs[1].items.clear();
+    let (_, params) = apply_commands(&h.app, &cleared).unwrap().into_iter().next().unwrap();
+    assert_eq!(params["params"]["about"], json!("centre"), "{params}");
 
     // About the design origin: the box doubles and moves away from it.
     let (h, _) = scaled(Some(Vec3::ZERO), false);
@@ -1878,6 +1886,14 @@ fn scale_about_a_base_point_or_the_bodies_centre() {
     }
     let b = bounds(&h);
     assert!(near(b.min, Vec3::new(5.0, -5.0, -10.0)) && near(b.max, Vec3::new(25.0, 15.0, 10.0)), "{b:?}");
+    let id = h.app.session.doc.features.last().unwrap().id;
+    let d = crate::dialogs::for_feature(&h.app, id, None).unwrap();
+    assert_eq!(d.inputs[1].items.len(), 1, "the face it scales about is named");
+    for (command, params) in apply_commands(&h.app, &d).unwrap() {
+        h.app.run(&command, params).unwrap();
+    }
+    let again = bounds(&h);
+    assert!(near(again.min, b.min) && near(again.max, b.max), "{again:?}");
 
     // A shaft's side face stands for the centre of its nearer round end: picked near the bottom
     // of a cylinder standing on (10,0,0), that end's centre is the base point.
@@ -1897,6 +1913,32 @@ fn scale_about_a_base_point_or_the_bodies_centre() {
     }
     let b = bounds(&h);
     assert!((b.min.z - 0.0).abs() < 1e-6 && (b.max.z - 20.0).abs() < 1e-6, "the bottom end stays: {b:?}");
+}
+
+/// In a component moved after the Scale, Base point still knows its saved corner or face: OK without
+/// a change sends the saved reference, and the field's cross takes it away (#44231).
+#[test]
+fn a_saved_base_point_is_known_in_a_moved_component() {
+    for on_face in [false, true] {
+        let mut h = Harness::new();
+        h.app.run("component.create", json!({"name": "A"})).unwrap();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [10, 0, 0], "body_name": "Cube"})).unwrap();
+        let about = if on_face { json!({"face": [15, 5, 10]}) } else { json!({"vertex": [10, 0, 0]}) };
+        h.app.run("solid.scale", json!({"bodies": ["Cube"], "factor": "2", "about": about})).unwrap();
+        let id = h.app.session.doc.features.last().unwrap().id;
+        h.app.run("component.activate", json!({"component": 0})).unwrap();
+        h.app.run("occurrence.move", json!({"occurrence": "A:1", "translate": [100, 0, 0], "move_grounded": true})).unwrap();
+        h.app.run("component.capture_position", json!({})).unwrap();
+
+        let mut d = crate::dialogs::for_feature(&h.app, id, None).unwrap();
+        assert_eq!(d.inputs[1].items.len(), 1, "on_face {on_face}");
+        let (_, params) = apply_commands(&h.app, &d).unwrap().into_iter().next().unwrap();
+        let kind = if on_face { "face" } else { "vertex" };
+        assert_eq!(params["params"]["about"]["type"], json!(kind), "{params}");
+        d.inputs[1].items.clear();
+        let (_, params) = apply_commands(&h.app, &d).unwrap().into_iter().next().unwrap();
+        assert_eq!(params["params"]["about"], json!("centre"), "on_face {on_face}: {params}");
+    }
 }
 
 /// What a Scale grows its bodies about follows the features before it: the bodies' centre and a
@@ -3438,9 +3480,9 @@ fn surface_extend_editor_keeps_the_edge_a_parameter_moved() {
     }
 }
 
-/// Made higher than wide, the sheet gives its top edge's number to the right-hand edge, and the
-/// extension warns of it (#37158). The window shows the edge the extension uses, through its middle
-/// (100, 0, 70). OK takes the edge shown as picked, as picking it again would: the sheet, extended
+/// Made higher than wide, the sheet gives its top edge's number to the right-hand edge, and an
+/// extension that holds its pick by that number, as releases up to 0.77.0 saved it, warns
+/// of it (#37158). The window shows the edge the extension uses, through its middle (100, 0, 70). OK takes the edge shown as picked, as picking it again would: the sheet, extended
 /// by 10 mm to x = 110, stays, and the warning goes.
 #[test]
 fn surface_extend_editor_takes_the_edge_it_shows_as_picked() {
@@ -3452,6 +3494,12 @@ fn surface_extend_editor_takes_the_edge_it_shows_as_picked() {
     h.app.run("surface.extrude", json!({"sketch": "S", "curves": ["l1"], "distance": "H", "body_name": "Sheet"})).unwrap();
     let id = h.app.run("surface.extend", json!({"body": "Sheet", "edges": [[50, 0, 60]], "distance": 10})).unwrap()["feature"].as_u64().unwrap();
     h.app.run("parameters.change", json!({"name": "H", "expression": "140 mm"})).unwrap();
+    let mut saved: serde_json::Value = serde_json::from_str(&h.app.session.doc.to_json()).unwrap();
+    let extend = saved["features"].as_array_mut().unwrap().last_mut().unwrap();
+    let name = extend["edge_names"][0].as_str().and_then(|n| n.split_once("#[rim:4:")).unwrap().0.to_string();
+    extend["edge_names"] = json!([format!("{name}~3")]);
+    extend.as_object_mut().unwrap().remove("numbered_edges");
+    h.app.session = solidcraft_engine::Session::new(solidcraft_engine::doc::Document::from_json(&saved.to_string()).unwrap());
     let warning = |h: &Harness| h.app.session.model.result(id).and_then(|r| r.warning.clone()).unwrap_or_default();
     assert!(warning(&h).contains("[50, 0, 60] (now the edge through [100, 0, 70])"), "{}", warning(&h));
     h.app.edit_feature(id);
