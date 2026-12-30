@@ -1960,6 +1960,7 @@ impl Drawing {
             language: _,
             font: _,
             line_group: _,
+            line_weights: _,
             text_height: _,
             tangent_edges: _,
             centre_style: _,
