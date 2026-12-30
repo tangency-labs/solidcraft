@@ -200,7 +200,7 @@ impl RepairedImports {
             let left = kernel::ImportReport { issues, ..(**report).clone() };
             let warning = crate::eval::import_warning(&left.issues.iter().map(|i| i.detail.as_str()).collect::<Vec<_>>());
             // A check still running is kept: it is settled into the import as read.
-            let left = (!left.issues.is_empty() || !left.checks.is_empty()).then(|| Arc::new(left));
+            let left = (!left.is_blank() || !left.checks.is_empty()).then(|| Arc::new(left));
             let was = (std::mem::replace(&mut r.warning, warning), std::mem::replace(&mut r.import_report, left));
             self.read.entry(id).or_insert(was);
         }
@@ -321,6 +321,37 @@ mod tests {
     fn a_stated_value_is_no_flaw_of_a_body() {
         for kind in [IssueKind::StatedDiffers, IssueKind::StatedNotChecked] {
             assert!(!body_kind(kind) && !lost_kind(kind), "{kind:?}");
+        }
+    }
+
+    /// The last note of a repaired import goes. What was found of the values its file states stays,
+    /// and only an import whose file states none is left without a report.
+    #[test]
+    fn a_repaired_import_without_a_note_left_keeps_the_files_stated_values() {
+        let mut doc = Document::new("repaired");
+        doc.add_feature(FeatureKind::Sketch { plane: crate::PlaneRef::Origin { name: "XY".into() }, sketch: Default::default() }, None).unwrap();
+        let mut model = Model::default();
+        model.evaluate(&doc);
+        let id = model.results[0].id;
+        let note = ImportIssue {
+            kind: IssueKind::NeedsRepair,
+            item: Some(1),
+            part: "Part".into(),
+            paths: Vec::new(),
+            faces: 0,
+            times: 1,
+            detail: "solid 'Part': needs repair before it can be modelled".into(),
+        };
+        let stated = kernel::StatedChecks { rows: Vec::new(), not_stated: 1 };
+        for stated in [Some(stated), None] {
+            let report = kernel::ImportReport { parts: 1, solids: 1, issues: vec![note.clone()], stated: stated.clone(), ..Default::default() };
+            (model.results[0].warning, model.results[0].import_report) = (Some(note.detail.clone()), Some(Arc::new(report.clone())));
+            let mut repaired = RepairedImports { parts: BTreeMap::from([((id, 1), true)]), ..Default::default() };
+            repaired.apply(&mut model.results);
+            let left = stated.is_some().then(|| kernel::ImportReport { issues: Vec::new(), ..report.clone() });
+            assert_eq!((&model.results[0].warning, model.results[0].import_report.as_deref()), (&None, left.as_ref()));
+            repaired.restore(&mut model.results);
+            assert_eq!(model.results[0].import_report.as_deref(), Some(&report), "the repair undone");
         }
     }
 
