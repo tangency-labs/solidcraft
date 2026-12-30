@@ -1890,8 +1890,8 @@ fn press_pull_on_a_side_of_a_flanged_sheet_keeps_its_flat_pattern() {
     }
 }
 
-/// Which picks Press Pull moves (#20226): flat faces of one solid. Faces of two bodies (Offset Face
-/// takes one body's), an open body's and a profile are extruded as before.
+/// Which picks Press Pull moves (#20226): flat faces of solids, of one or of several (#36833). An open
+/// body's face and a profile are extruded.
 #[test]
 fn press_pull_moves_only_flat_faces_of_solids() {
     let moves = |app: &mut SolveApp, picks: Vec<Sel>| {
@@ -2038,6 +2038,44 @@ fn press_pull_moves_flat_faces_of_two_bodies_in_one_step() {
     h.app.run("edit.undo", json!({})).unwrap();
     near(volumes(&h.app.session.model.state()), [4000.0, 4000.0]);
     assert_eq!(h.app.session.doc.features.len(), 2, "one Undo takes both back");
+}
+
+/// Two placements of one part are one body (#36833): the top picked on both moves once, by the distance
+/// typed, and the top of one with a side of the other are two faces of one feature. Editing that
+/// feature takes a face picked on either.
+#[test]
+fn press_pull_on_two_placements_of_a_part_moves_each_face_once() {
+    for (side, volume) in [(false, 5200.0), (true, 5980.0)] {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("component.create", json!({"name": "Block"})).unwrap();
+        h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [0, 0, 0]})).unwrap();
+        h.app.run("component.activate", json!({"component": 0})).unwrap();
+        h.app.run("occurrence.copy", json!({"component": "Block", "translate": [40, 0, 0]})).unwrap();
+        h.settle();
+        let pick = |h: &crate::scenario::Harness, p| crate::dialogs::face_sel(&h.app.session, p).unwrap();
+        let on_first = pick(&h, Vec3::new(10.0, 10.0, 10.0));
+        let on_second = pick(&h, if side { Vec3::new(60.0, 10.0, 5.0) } else { Vec3::new(50.0, 10.0, 10.0) });
+        let body = |sel: &Sel| if let Sel::Face { body, .. } = sel { body.clone() } else { panic!("{sel:?}") };
+        assert_ne!(body(&on_first), body(&on_second), "picked on two placements");
+        h.app.session.selection = vec![on_first.clone(), on_second];
+        h.step(&json!({"start": "solid.press_pull"})).unwrap();
+        h.frames(3);
+        type_distance(&mut h, "3 mm");
+        let mut d = h.app.dialog.clone().unwrap();
+        let commands = apply_commands(&h.app, &d).unwrap();
+        assert_eq!(commands.len(), 1, "{commands:?}");
+        assert_eq!(commands[0].1["faces"].as_array().unwrap().len(), if side { 2 } else { 1 });
+        d.editing = h.app.session.doc.features.last().map(|f| (f.id, None));
+        assert!(apply_commands(&h.app, &d).is_ok(), "one body, so one feature can take both");
+        let before = h.app.session.doc.features.len();
+        h.step(&json!({"key": "Enter"})).unwrap();
+        h.settle();
+        assert!(h.app.dialog.is_none(), "{:?}", h.app.preview.error);
+        assert_eq!(h.app.session.doc.features.len(), before + 1);
+        let world = crate::open_meshing::session_world(&h.app.session);
+        let volumes: Vec<f64> = world.bodies.iter().map(|b| solidcraft_engine::doc::kernel::measure(&b.body).unwrap().volume).collect();
+        assert!(volumes.len() == 2 && volumes.iter().all(|v| (v - volume).abs() < 1e-6), "{volumes:?}, not {volume} each");
+    }
 }
 
 /// A distance that names a parameter as it is typed makes it once, and it drives both bodies (#36833).
