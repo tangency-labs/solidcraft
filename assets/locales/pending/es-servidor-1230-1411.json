@@ -1,0 +1,31 @@
+{
+  "es": {
+    "browser.bodies_all_in_component_tip": "Muestra todos los cuerpos ocultos de este componente y de los componentes que contiene. Los cuerpos de otros sitios no cambian; el menú de la fila del propio diseño los muestra todos.",
+    "diagnostic.cutting_line_half_turn": "la línea de corte de una media sección debe girar en sentido contrario a sus flechas",
+    "diagnostic.cutting_line_legs": "cada tramo de una sección desplazada debe ir en el mismo sentido que el primero",
+    "diagnostic.cutting_line_no_other_view": "`show_cutting_line` es de las vistas de sección: ninguna otra vista tiene línea de corte",
+    "diagnostic.cutting_line_none_to_line_up": "solo una vista de sección tiene una línea de corte que alinear",
+    "diagnostic.cutting_line_only_full_lines_up": "por ahora solo se puede alinear la línea de corte recta de una sección completa",
+    "network.look_failed": "No se pudo comprobar dónde están los archivos. Inténtalo de nuevo.",
+    "network.looking": "Comprobando dónde están los archivos…",
+    "ui.drawing_browser_placed_symbol": "Símbolo {number}",
+    "ui.drawing_centre_line_tool.already": "Esta vista ya tiene este eje central.",
+    "ui.drawing_centre_line_tool.holes_or_edges": "Agujeros o aristas",
+    "ui.drawing_centre_line_tool.start": "Selecciona agujeros para unirlos, un lado de un agujero para su eje, o dos aristas para la línea entre ellas.",
+    "ui.drawing_panel.cutting_line": "Línea de corte",
+    "ui.drawing_panel.flip_direction": "Invertir dirección",
+    "ui.drawing_panel.placed_symbol": "Símbolo colocado",
+    "ui.drawing_panel.show_cutting_line": "Mostrar línea de corte",
+    "ui.drawing_panel.symbol": "Símbolo",
+    "ui.drawing_section.out_of_date": "La sección está desactualizada. Su línea de corte se podrá mover cuando se actualice la vista.",
+    "ui.drawing_section.refused": "No se conservó: {why}",
+    "ui.drawing_section.too_short": "cada parte de la línea de corte debe medir al menos 0,5 mm en la hoja",
+    "ui.follow_sketch": "Seguir boceto",
+    "ui.follow_sketch_tip": "Toma todo lo dibujado en el boceto, también lo que dibujes después. Desactivado, o tras elegir un perfil: solo los perfiles elegidos aquí.",
+    "ui.frame_member.profile_standard": "Tamaño estándar",
+    "ui.frame_member.section_summary": "Dimensiones",
+    "ui.frame_member.size_family": "Familia",
+    "ui.frame_member.standard_ref": "Estándar",
+    "ui.frame_member.standard_size": "Tamaño"
+  }
+}
