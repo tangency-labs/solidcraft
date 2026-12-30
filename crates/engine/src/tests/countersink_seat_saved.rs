@@ -38,15 +38,15 @@ fn a_countersinks_seat_saved_by_0_69_0_reopens_and_moves_past_its_tip() {
 }
 
 /// Changed to 2 mm in 0.69.0, whose Offset Face failed and left the seat where it was: opened,
-/// the part is shown as saved, the rebuild says it came out differently, and Undo shows it moved.
+/// the part is shown as saved, the rebuild says so and shows it moved, and Undo shows it as saved.
 #[test]
 fn a_countersinks_seat_refused_by_0_69_0_builds_when_opened() {
     let mut opened = open("countersink-seat-refused-0.69.0.sc");
     seat_moved(&mut opened, 0.0);
     let said = opened.settle_recheck(true).join(" ");
-    assert!(said.contains("came out differently") && said.contains("Undo"), "{said}");
+    crate::tests::rebuilt_then_undone(&mut opened, &said, "B");
     seat_moved(&mut opened, 0.0);
-    run(&mut opened, "edit.undo", json!({}));
+    run(&mut opened, "edit.redo", json!({}));
     seat_moved(&mut opened, 2.0);
     assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
 }

@@ -125,10 +125,10 @@ pub fn set_mode(app: &mut SolveApp, m: u8) {
         *construction = m == 1;
     }
     let hint = match m {
-        1 => "Construction mode: new curves are construction geometry (X or the palette's Normal to leave)",
-        2 => "Centerline mode: new lines are centerlines",
-        3 => "Infinite mode: new lines are infinite construction lines",
-        _ => "Normal mode",
+        1 => tr!(app, "sketch.mode_construction", normal = app.tr_label("Normal")),
+        2 => tr!(app, "sketch.mode_centerline").into(),
+        3 => tr!(app, "sketch.mode_infinite").into(),
+        _ => tr!(app, "sketch.mode_normal").into(),
     };
     app.set_tool_hint(hint);
 }
@@ -147,7 +147,7 @@ pub fn toggle_construction(app: &mut SolveApp) {
         .map(str::to_string)
         .collect();
     if curves.is_empty() && points.is_empty() && app.session.active_sketch.is_none() {
-        app.set_status("Construction mode is for drawing in a sketch: edit a sketch first", false);
+        app.set_status(tr!(app, "sketch.construction_needs_sketch"), false);
     } else if curves.is_empty() && points.is_empty() {
         let m = if mode(app) == 1 { 0 } else { 1 };
         set_mode(app, m);
@@ -292,7 +292,7 @@ fn selected_linetypes(app: &SolveApp) -> [bool; 4] {
 pub fn set_linetype(app: &mut SolveApp, kind: u8) {
     let curves = selected_curves(app);
     if curves.is_empty() {
-        app.set_status("Select sketch curves first", false);
+        app.set_status(tr!(app, "sketch.select_curves_first"), false);
         return;
     }
     let lines: Vec<String> = {
@@ -736,6 +736,7 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     let next_is_arc = app.tool.as_ref().is_some_and(crate::sketch_line_arc::in_arc_mode);
     let next_offered = crate::sketch_line_arc::can_choose_next(app);
     let mut line_arcs_clicked = false;
+    let mut round_last = false;
     let mut chosen_next = None;
     // Whether a shape's key starts the tool listed next to it rather than the one used last
     // (#22247): a mode of the shape tools, so it is here and not in Preferences; kept.
@@ -852,6 +853,12 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
                         line_arcs,
                         tr!(app, "ui.palette_line_arc_by_direction_tip"),
                     );
+                    if crate::sketch_line_arc::can_round(app) {
+                        let button = crate::ui_kit::button(ui, tr!(app, "ui.line_round_last"), crate::ui_kit::Button::Normal);
+                        crate::panel_runtime::register_content_focus(ui.ctx(), &button);
+                        crate::scenario::publish_handle("sketch_palette:round_last_corner", button.rect.center());
+                        round_last = button.clicked();
+                    }
                     if line_arcs {
                         let options = [app.tr_command("sketch.line", "Line"), tr!(app, "ui.arc")];
                         let mut selected = usize::from(next_is_arc);
@@ -1183,6 +1190,9 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     if arc_snap_clicked {
         app.preferences.sketch_arc_tangent_snap = !arc_snap;
     }
+    if round_last {
+        crate::sketch_line_arc::round_last(app);
+    }
     if line_arcs_clicked {
         app.preferences.line_arc_by_direction = !line_arcs;
         crate::sketch_dims::restore_box_focus(app, &ctx);
@@ -1287,6 +1297,10 @@ pub(crate) fn body_inset() -> egui::Margin {
     let t = Tokens::get();
     egui::Margin::symmetric((t.space_12 - t.space_4) as i8, t.space_6 as i8)
 }
+#[cfg(test)]
+#[path = "sketch_status_tests.rs"]
+mod status_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
