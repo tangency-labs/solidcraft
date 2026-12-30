@@ -595,7 +595,10 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&EXTRUDE_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
         .from_selection(super::model_selection::profiles)
-        .params("as solid.extrude; operation?: cut (always: any other operation is refused)"),
+        .params(concat!(
+            "as solid.extrude; operation?: cut (always: any other operation is refused)",
+            feature_common_doc!(all_bodies_touched),
+        )),
     CommandSpec::new("solid.press_pull", "Press Pull", crate::checked!("solid.press_pull", press_pull)).begins_edit()
         .contract(&PRESS_PULL_CONTRACT)
         .output(output_schema_for::<PressPullResult>)
