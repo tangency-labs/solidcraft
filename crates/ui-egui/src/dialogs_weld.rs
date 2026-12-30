@@ -758,7 +758,7 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
                             from: (settings, world),
                         };
                         // (read with what the build left out: a side with no bead is not all around)
-                        let notices = built.beads.as_ref().map_or(&[][..], |preview| &preview.notices);
+                        let notices = built.beads.as_ref().map_or(&[][..], |preview| &preview.told.notices);
                         built.closed = solidcraft_engine::weld_beads::weld_runs_closed(&built.from.0, &built.from.1, notices);
                         built
                     }),
@@ -826,7 +826,7 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
             state.jobs.last = built.beads.as_ref().ok().map(|preview| Arc::new((built.from.0.clone(), built.from.1.clone(), preview.clone())));
             state.jobs.since = None;
             match &built.beads {
-                Ok(preview) => app.session.keep_weld_preview(built.from.0, &built.from.1, preview.beads.clone(), preview.notices.clone()),
+                Ok(preview) => app.session.keep_weld_preview(built.from.0, &built.from.1, preview.beads.clone(), preview.told.clone()),
                 // Done on it is refused with these words, not built again to find them (F9)
                 Err(why) => app.session.keep_weld_refusal(built.from.0, &built.from.1, why.clone()),
             }

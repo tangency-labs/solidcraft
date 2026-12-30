@@ -587,6 +587,85 @@ mod weld_tests {
         let r = s.execute("weld.status", &json!({})).unwrap();
         assert_eq!(r["welds"][0]["status"], "built", "{r}");
     }
+    /// The joints with no weld (#34917): a weld picked on one part only counts for both parts it
+    /// joins, as its builder says, read from the beads the session holds. Each row: the parts
+    /// (corner and size), the weld, and whether it only tacks them.
+    #[test]
+    fn a_weld_picked_on_one_part_counts_for_both_parts_it_joins() {
+        let tee = [("A", [-40.0, -20.0, -8.0], [80.0, 40.0, 8.0]), ("B", [-8.0, -20.0, 0.0], [16.0, 40.0, 32.0])];
+        let plates = [("A", [-60.0, -30.0, 0.0], [60.0, 60.0, 8.0]), ("B", [2.0, -30.0, 0.0], [60.0, 60.0, 8.0])];
+        let sheets = [("A", [-40.0, -20.0, 0.0], [80.0, 40.0, 1.5]), ("B", [-40.0, -20.0, 1.5], [80.0, 40.0, 1.5])];
+        let standing = [("A", [-5.0, -40.0, 0.0], [5.0, 80.0, 50.0]), ("B", [0.0, -40.0, 0.0], [5.0, 80.0, 50.0])];
+        let holed = [("A", [-40.0, -20.0, 0.0], [80.0, 40.0, 10.0]), ("B", [-40.0, -20.0, 10.0], [80.0, 40.0, 6.0])];
+        // (the picks' group, the part, the points picked, on its edges or its faces)
+        type Row<'a> = (&'a str, [(&'a str, [f64; 3], [f64; 3]); 2], serde_json::Value, (&'a str, &'a str, Vec<[f64; 3]>, bool));
+        let rows: Vec<Row> = vec![
+            ("fillet, an edge", tee, json!({"weld_type":"fillet","size":{"z":5}}), ("line", "B", vec![[-8.0, 0.0, 0.0]], true)),
+            ("tack, an edge", tee, json!({"weld_type":"tack","tack_mode":"count","size":{"l":5,"n":2}}), ("line", "B", vec![[-8.0, 0.0, 0.0]], true)),
+            ("butt, an end", plates, json!({"weld_type":"butt","groove":"square"}), ("groove", "A", vec![[0.0, 0.0, 4.0]], false)),
+            ("butt, an edge", plates, json!({"weld_type":"butt","groove":"square"}), ("groove", "A", vec![[0.0, 0.0, 8.0]], true)),
+            (
+                "seam, its two ends",
+                sheets,
+                json!({"weld_type":"seam","size":{"w":4}}),
+                ("line", "B", vec![[-20.0, 0.0, 3.0], [20.0, 0.0, 3.0]], false),
+            ),
+            ("edge, an edge", standing, json!({"weld_type":"edge"}), ("line", "A", vec![[0.0, 0.0, 50.0]], true)),
+            ("plug, its hole", holed, json!({"weld_type":"plug"}), ("hole", "B", vec![[6.0, 0.0, 13.0]], false)),
+        ];
+        for (what, parts, weld, (group, on, at, edge)) in rows {
+            let mut s = Session::default();
+            for (name, corner, size) in parts {
+                let made = json!({"length":size[0],"width":size[1],"height":size[2],"corner":corner,"operation":"new","body_name":name});
+                s.execute("solid.box", &made).unwrap();
+            }
+            if group == "hole" {
+                let drill = json!({"base":[0,0,10],"radius":6,"height":6,"operation":"cut","targets":["B"]});
+                s.execute("solid.cylinder", &drill).unwrap();
+            }
+            let r = s.execute("weld.unwelded", &json!({})).unwrap();
+            assert_eq!(r["unwelded"][0]["parts"], json!(["A", "B"]), "{what}: {r}");
+            let body = s.world_state().unwrap().body(on).unwrap().body.clone();
+            let pick = |q: &[f64; 3]| {
+                if edge {
+                    json!({"body":on,"index":body.nearest_edge((*q).into(), 1e-6).unwrap().unwrap().0,"edge":q})
+                } else {
+                    json!({"body":on,"index":body.nearest_face((*q).into()).unwrap().1,"face":q})
+                }
+            };
+            let mut weld = weld;
+            weld["picks"] = json!({group: at.iter().map(pick).collect::<Vec<_>>()});
+            s.execute("weld.create", &weld).unwrap_or_else(|e| panic!("{what}: {e}"));
+            // read from the beads held since, which keep what each joins
+            let state = s.world_state().unwrap();
+            let held = s.weld_built_on(s.doc.welds[0].id, &state).unwrap_or_else(|| panic!("{what}: no beads held"));
+            let mut joined = held.joins.iter().map(|j| j.parts.clone()).collect::<Vec<_>>().concat();
+            joined.sort();
+            assert_eq!(joined, ["A", "B"], "{what}: {:?}", held.joins);
+            let settings = s.doc.welds[0].settings.clone();
+            let shown = s.standing_weld_preview(s.doc.welds[0].id, &settings, &state).unwrap_or_else(|| panic!("{what}: does not stand"));
+            assert_eq!(shown.told.joins[..], held.joins[..], "{what}");
+            let r = s.execute("weld.unwelded", &json!({})).unwrap();
+            assert_eq!(r["groups"].as_array().map(Vec::len), Some(1), "{what}: {r}");
+            if weld["weld_type"] == "tack" {
+                assert_eq!(r["unwelded"][0]["tacks_only"], true, "{what}: {r}");
+            } else {
+                assert_eq!(r["unwelded"], json!([]), "{what}: {r}");
+            }
+        }
+    }
+    /// A spot at a fixed point names no part, and joins the two sheets it goes through.
+    #[test]
+    fn a_spot_at_a_fixed_point_joins_the_sheets_under_it() {
+        let mut s = Session::default();
+        for (name, z) in [("A", 0.0), ("B", 1.5)] {
+            let sheet = json!({"length":80,"width":40,"height":1.5,"corner":[-40,-20,z],"operation":"new","body_name":name});
+            s.execute("solid.box", &sheet).unwrap();
+        }
+        s.execute("weld.create", &json!({"weld_type":"spot","process":"21","size":{"d":5},"picks":{"point":[{"point":[0,0,3]}]}})).unwrap();
+        let r = s.execute("weld.unwelded", &json!({})).unwrap();
+        assert_eq!((r["unwelded"].clone(), r["groups"].clone()), (json!([]), json!([["A", "B"]])), "{r}");
+    }
     /// BF03 (weld test guide): a butt weld with no groove named takes the groove its plates are
     /// cut to, as the Weld panel reads it: square plates 6 thick and 6 apart build as a square
     /// butt (up to 8 mm), not refused at a single-V's 4 mm (buttgrooveread).
@@ -611,7 +690,7 @@ mod weld_tests {
         let (settings, world) = s.weld_preview_plan(&square).unwrap().expect("a place");
         let beads = s.weld_preview(&square).unwrap();
         assert!(!beads.is_empty());
-        s.keep_weld_preview(settings, &world, beads, Vec::new().into());
+        s.keep_weld_preview(settings, &world, beads, Default::default());
         let before = s.doc.clone();
         let refused =
             s.execute("weld.create", &json!({"weld_type":"butt","groove":"v","picks":{"groove":[{"body":"PlateA","index":end,"face":[-3,0,3]}]}}));
