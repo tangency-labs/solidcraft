@@ -1458,6 +1458,15 @@ fn a_fillet_rounds_an_arc_and_conic_corner_and_both_corners_of_one_conic() {
     let f = run(&mut s, "sketch.fillet", json!({"a": arc, "b": c, "radius": 1}));
     check_round(&s, &before, &curves(&f)[0], [&arc, &c], 1.0);
 
+    // Cutting back the arc would shorten a separate line held equal to it.
+    run(&mut s, "edit.undo", json!({}));
+    let line = curves(&run(&mut s, "sketch.line", json!({"points": [[0, 25], [14, 25]], "infer": false})))[0].clone();
+    run(&mut s, "sketch.constraint.equal", json!({"a": arc, "b": line}));
+    let before = sk(&s);
+    let e = s.execute("sketch.fillet", &json!({"a": arc, "b": c, "radius": 1})).unwrap_err().to_string();
+    assert!(e.contains("measures how far"), "{e}");
+    assert_eq!(sk(&s), before);
+
     let mut s = new_sketch();
     let a = curves(&run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "connect": false})))[0].clone();
     let c = curves(&run(&mut s, "sketch.conic", json!({"start": format!("{a}.end"), "apex": [20, 5], "end": [20, 10], "rho": 0.5})))[0].clone();

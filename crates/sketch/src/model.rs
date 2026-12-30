@@ -184,6 +184,7 @@ fn same_key(k: &ConstraintKind) -> Option<SameKey> {
         Fix { p } => (14, p, 0, 0),
         Smooth { a, b } => (15, pair(a, b).0, pair(a, b).1, 0),
         SymmetricLines { a, b, l } => (16, pair(a, b).0, pair(a, b).1, l),
+        EqualLineArc { a, b } => (17, a, b, 0),
         _ => return None,
     })
 }
@@ -606,6 +607,11 @@ pub enum ConstraintKind {
         a: usize,
         b: usize,
     },
+    /// Line `a` has the length along circular arc `b`. Equal between two arcs still compares radii.
+    EqualLineArc {
+        a: usize,
+        b: usize,
+    },
     Concentric {
         a: usize,
         b: usize,
@@ -857,7 +863,7 @@ impl ConstraintKind {
             Perpendicular { .. } => "Perpendicular",
             Collinear { .. } => "Collinear",
             Tangent { .. } => "Tangent",
-            Equal { .. } => "Equal",
+            Equal { .. } | EqualLineArc { .. } => "Equal",
             Concentric { .. } => "Concentric",
             Midpoint { .. } => "MidPoint",
             Symmetric { .. } | SymmetricLines { .. } => "Symmetry",
@@ -912,7 +918,7 @@ impl ConstraintKind {
             Fix { p } => (vec![p], vec![]),
             // The pierced curve belongs to another sketch: it has no index here.
             Pierce { p, .. } => (vec![p], vec![]),
-            Smooth { a, b } => (vec![], vec![a, b]),
+            Smooth { a, b } | EqualLineArc { a, b } => (vec![], vec![a, b]),
             ArcLength { c, .. } => (vec![], vec![c]),
             LinearDiameter { p, l, .. } => (vec![p], vec![l]),
             OffsetDistance { .. } | PatternSpacing { .. } => (vec![], vec![]),
@@ -999,7 +1005,7 @@ impl ConstraintKind {
             // Only the point of this sketch is renumbered; the pierced curve is another
             // sketch's, named by id.
             Pierce { p, .. } => fp(p),
-            Smooth { a, b } => {
+            Smooth { a, b } | EqualLineArc { a, b } => {
                 fc(a);
                 fc(b);
             }
@@ -1881,9 +1887,12 @@ impl Sketch {
                     }
                 }
             }
-            ArcLength { c, .. } | ArcSweep { c, .. } if !matches!(self.curves.get(c).map(|c| &c.kind), Some(CurveKind::Arc { .. })) => {
+            ArcLength { c, .. } | ArcSweep { c, .. } | EqualLineArc { b: c, .. }
+                if !matches!(self.curves.get(c).map(|c| &c.kind), Some(CurveKind::Arc { .. })) =>
+            {
                 return Err(SketchError::WrongKind(name(c), "arc length needs an arc".into()));
             }
+            EqualLineArc { a, .. } => need_line(a)?,
             Smooth { a, b } => {
                 if self.smooth_ends(a, b).is_none() {
                     return Err(SketchError::Invalid("curvature continuity needs two curves sharing an end point".into()));
@@ -2174,7 +2183,8 @@ impl Sketch {
             // An explicit endpoint or the length of the axis segment does give a size.
             if !axes.is_empty()
                 && (points.iter().copied().any(axis_point)
-                    || matches!(c.kind, ConstraintKind::Equal { .. }) && curves.iter().any(|&i| self.curves.get(i).is_some_and(|c| c.link.is_some())))
+                    || matches!(c.kind, ConstraintKind::Equal { .. } | ConstraintKind::EqualLineArc { .. })
+                        && curves.iter().any(|&i| self.curves.get(i).is_some_and(|c| c.link.is_some())))
             {
                 return None;
             }

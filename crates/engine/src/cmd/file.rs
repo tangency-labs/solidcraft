@@ -38,7 +38,7 @@ use crate::schema::file::{
     RecoveryListResult, SignatureRecord, SignatureReport, VerifyParams, VerifyResult,
 };
 use crate::schema::insert_mesh::{InsertMeshParams, MeshInserted};
-use crate::schema::insert_step::{InsertStepParams, StepImportHeader, StepInserted, SurfaceBody};
+use crate::schema::insert_step::{InsertStepParams, StepImportHeader, StepInserted, StepTask, SurfaceBody};
 use crate::schema::new_design::{NewDesignParams, NewDesignResult};
 use crate::schema::save::{
     PackageParams, PackageResult, SaveAllParams, SaveAllResult, SaveAllSkipped, SaveAsParams, SaveParams, SaveResult, SignedSave,
@@ -101,6 +101,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "units?: for an STL or OBJ file (see file.insert_mesh); ",
             "origin?: bool for a mesh file (see file.insert_mesh); ",
             "folder?: bool for a STEP, IGES, FreeCAD, Rhino or Creo file (see file.insert_step); ",
+            "AP242 Edition 4 text files with work instructions → step_tasks (see file.insert_step); ",
             "pmi?: bool for a STEP file (see file.insert_step; → pmi: {plane?, planes?, datums, tolerances, not_read?}); a STEP file with alternative shapes of a part → representations: [{part, name?, kind, status}] (see file.insert_step); ",
             "split_to_files?: bool for a STEP file (see file.insert_step; opens the written top `.sc`); ",
             "split_folder?: folder path with `split_to_files` (default: the file's directory); ",
@@ -145,7 +146,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&INSERT_STEP_CONTRACT)
         .output(output_schema_for::<crate::schema::insert_step::InsertPartResult>)
         .params(concat!(
-            "path: STEP (.step/.stp, or packed: .stpZ or .step.gz, holding one STEP file), STEP XML .stpx (AP242 Edition 3: an assembly whose .stp/.step part files are read from its folder and below; one component per part, features_added: every Import feature, a part file that is missing or not read is a warning; no link is kept, and flatten, body_index, split_to_files and pmi do not apply), IGES, FreeCAD .FCStd, Rhino .3dm or Creo .prt/.asm file (also a versioned part.prt.3; an assembly's parts are read from its folder), or a file an installed, enabled importer plugin reads (routed to component.insert_design with format?, options?, name?, parent?, translate?, matrix?, tolerance?, axis?, angle?, origin?; importer files require a link and refuse STEP-only options). Built-in files (its bodies join the design as an Import base feature in a new component named after the file, placed in the active component; an assembly's products become nested components, a repeated part one component with an occurrence per placement, all held as one rigid group until component.unlock → path, feature: the Import feature's id, name: its name (a FreeCAD file with only sketches: feature is its first sketch's id, name is the component's name, and history is \"sketches\"), bodies: the bodies it made, by name (created_bodies: the same names), warnings: what the file reader noticed and put right, then each part SMLib's check of the parts finds needs repair (a script's, the CLI's or an agent's call waits for that check; a window's own insert does not), system: the program the file's header names, content_sha256: the SHA-256 of the file's exact bytes, exporter? and exporter_up?: the exporter and which way up its files are, only when the file's header names a program whose up direction is known (SolidCraft's own files: z), transform?: with `matrix` or `translate` and without `split_to_files`, the placement as the design stores it, step_import?: the STEP header (a STEP file read by SolidCraft's own reader), pmi?: with `pmi: true`, what of the file's semantic PMI came in, profile?: while the profiler records, component, component_name, occurrence, subcomponents?, rigid_members?: the occurrences its rigid group holds, group?: the folder, surface_bodies?: [{name, reason?}] the bodies that came in as open surfaces because no closed solid could be made of them (no volume, so clearance and interference checks cannot see them; the reason says why, and the warnings name any face left out; omitted when every body is a solid), representations?: [{part, name?, kind: exact|tessellated, status: used|left_out}] every shape of each part that a STEP file gives several shapes of, naming all but one as alternatives (the bodies come from one of them, exact geometry before a mesh; omitted when the file names none)); ",
+            "path: STEP (.step/.stp, or packed: .stpZ or .step.gz, holding one STEP file), STEP XML .stpx (AP242 Edition 3: an assembly whose .stp/.step part files are read from its folder and below; one component per part, features_added: every Import feature, a part file that is missing or not read is a warning; no link is kept, and flatten, body_index, split_to_files and pmi do not apply), IGES, FreeCAD .FCStd, Rhino .3dm or Creo .prt/.asm file (also a versioned part.prt.3; an assembly's parts are read from its folder), or a file an installed, enabled importer plugin reads (routed to component.insert_design with format?, options?, name?, parent?, translate?, matrix?, tolerance?, axis?, angle?, origin?; importer files require a link and refuse STEP-only options). Built-in files (its bodies join the design as an Import base feature in a new component named after the file, placed in the active component; an assembly's products become nested components, a repeated part one component with an occurrence per placement, all held as one rigid group until component.unlock → path, feature: the Import feature's id, name: its name (a FreeCAD file with only sketches: feature is its first sketch's id, name is the component's name, and history is \"sketches\"), bodies: the bodies it made, by name (created_bodies: the same names), warnings: what the file reader noticed and put right, then each part SMLib's check of the parts finds needs repair (a script's, the CLI's or an agent's call waits for that check; a window's own insert does not), system: the program the file's header names, content_sha256: the SHA-256 of the file's exact bytes, exporter? and exporter_up?: the exporter and which way up its files are, only when the file's header names a program whose up direction is known (SolidCraft's own files: z), transform?: with `matrix` or `translate` and without `split_to_files`, the placement as the design stores it, step_tasks?: work instructions with file-local references (AP242 Edition 4 text files), step_import?: the STEP header (a STEP file read by SolidCraft's own reader), pmi?: with `pmi: true`, what of the file's semantic PMI came in, profile?: while the profiler records, component, component_name, occurrence, subcomponents?, rigid_members?: the occurrences its rigid group holds, group?: the folder, surface_bodies?: [{name, reason?}] the bodies that came in as open surfaces because no closed solid could be made of them (no volume, so clearance and interference checks cannot see them; the reason says why, and the warnings name any face left out; omitted when every body is a solid), representations?: [{part, name?, kind: exact|tessellated, status: used|left_out}] every shape of each part that a STEP file gives several shapes of, naming all but one as alternatives (the bodies come from one of them, exact geometry before a mesh; omitted when the file names none)); ",
             "folder?: bool (default false; true: an assembly's import, which has subcomponents, goes into a new history folder named `Group #N`); ",
             "flatten?: bool (default false; true: every solid comes in as a body of the import's own component, with no subcomponents, occurrences, joints or rigid group: a part placed several times is one body per placement where the file places it, and, as no component says which part a body belongs to, its name is prefixed with the outermost named part holding it (`R63: Terminal`), a placeholder name (empty, a bare number, or an exporter's `… STEP translator …`) giving way to its nearest named product's); refused with `split_to_files`); ",
             "split_to_files?: bool (default false; a STEP `.step`/`.stp` file: true writes each leaf product once as a `.sc` and each assembly node as a `.sc` that links its children, under `split_folder`, then insert the top assembly; mutually exclusive with `flatten` → split_root, split_files); ",
@@ -1071,6 +1072,7 @@ fn add_read_step(
         split_files: None,
         surface_bodies,
         representations: sf.import.representations.iter().map(Into::into).collect(),
+        step_tasks: sf.import.step_tasks.iter().map(|record| StepTask::from_record(record, None)).collect(),
         step_import: matches!(options.reader, solidcraft_io::StepReader::SolidCraft).then(|| StepImportHeader {
             file_name: sf.import.file_name.clone(),
             time_stamp: sf.import.time_stamp.clone(),
@@ -1267,6 +1269,7 @@ fn add_rebuilt(
         split_root: None,
         split_files: None,
         surface_bodies: Vec::new(),
+        step_tasks: Vec::new(),
         representations: Vec::new(),
         step_import: None,
         pmi: None,
@@ -1344,6 +1347,7 @@ fn add_sketches_alone(
         split_root: None,
         split_files: None,
         surface_bodies: Vec::new(),
+        step_tasks: Vec::new(),
         representations: Vec::new(),
         step_import: None,
         pmi: None,
@@ -2838,6 +2842,7 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
             moved_to_origin: r.moved_to_origin,
             content_sha256: r.content_sha256,
             import_reused: r.import_reused,
+            step_tasks: r.step_tasks,
             representations: r.representations,
             pmi: r.pmi,
             history: r.history,
@@ -3585,6 +3590,8 @@ struct ImportedFile {
     import_reused: Option<bool>,
     #[serde(default)]
     representations: Vec<crate::schema::insert_step::StepRepresentation>,
+    #[serde(default)]
+    step_tasks: Vec<StepTask>,
     #[serde(default)]
     pmi: Option<crate::schema::insert_step::PmiRead>,
     /// FreeCAD only: the rebuilt history (`features`) or the sketches (`sketches`) came in.
@@ -8575,6 +8582,37 @@ Shape { geometry Box { size 2 2 2 } }",
         assert_eq!(parse_kicad_color(&json!("#123456")), Some([0x12, 0x34, 0x56]));
         assert_eq!(parse_kicad_color(&json!([1, 2, 3])), Some([1, 2, 3]));
         assert_eq!(parse_kicad_color(&json!("#12")), None);
+    }
+
+    #[test]
+    fn step_tasks_are_data_in_both_import_replies() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("block.step");
+        let mut author = Session::default();
+        author.execute("solid.box", &json!({"length": 20, "width": 10, "height": 5})).unwrap();
+        author.execute("file.export_step", &json!({"path": path, "ap242_edition": 4})).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let commands = ["file.insert_step", "doc.open"];
+        for cmd in commands {
+            let plain = Session::default().execute(cmd, &json!({"path": path})).unwrap();
+            assert!(plain.get("step_tasks").is_none());
+        }
+        let records = "DATA;
+#90001=TASK_STEP('Check',$,'','');
+#90002=TASK_STEP('Finish',$,'','');
+#90003=SERIAL_ACTION_METHOD('before',$,#90001,#90002);
+#90004=RELATIONSHIP_CONDITION('result',(#90003),'solid.box');";
+        std::fs::write(&path, text.replacen("DATA;", records, 1)).unwrap();
+        for cmd in commands {
+            let out = Session::default().execute(cmd, &json!({"path": path})).unwrap();
+            assert_eq!(out["bodies"].as_array().unwrap().len(), 1);
+            let tasks = out["step_tasks"].as_array().unwrap();
+            assert_eq!(tasks.len(), 4);
+            assert!(tasks.iter().all(|task| task.get("source_file").is_none()));
+            assert_eq!(tasks[2]["references"]["related_method"], json!([90002]));
+            assert_eq!(tasks[3]["references"]["applicable_relationships"], json!([90003]));
+            assert_eq!(tasks[3]["text"]["condition_description"], "solid.box");
+        }
     }
 
     /// While the profiler records, a STEP import's reply carries its own profile: the import's

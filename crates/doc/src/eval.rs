@@ -15548,6 +15548,7 @@ impl Model {
                     settle_saved_sheet(&mut next, f);
                     note_join_apart(doc, &state, &next, f, &mut warning);
                     note_cut_cavity(doc, &state, &next, f, &mut warning);
+                    note_history_lost(&state, &next, &mut warning);
                 }
                 // What it cut from a sheet made from surfaces goes into the sheet's records (see
                 // `absorb_sheet_cuts`); a cached result already holds them.
@@ -18280,6 +18281,33 @@ fn note_cut_cavity(doc: &Document, before: &ModelState, after: &ModelState, f: &
         append_warning(warning, format!("{}{removed}{CAVITY_NOTE_END}", cavity_note_start(&now.name)));
     }
 }
+
+/// Says which solid bodies a feature leaves without the exact history of their faces, when they had it:
+/// their faces are named from geometry from here on, so Create Sketch may refuse one and a saved
+/// pick may ask to be checked, long after the feature that caused it (#37227).
+fn note_history_lost(before: &ModelState, after: &ModelState, warning: &mut Option<String>) {
+    if before.bodies.is_empty() {
+        return;
+    }
+    for now in &after.bodies {
+        // A moved copy keeps its source's names, and a mesh has no exact faces to follow. Several
+        // surface features (Stitch, Extend, Fair, Match) never report history: said on each of
+        // them, it would tell nothing.
+        let solid = |b: &ModelBody| !b.body.is_mesh() && !b.is_surface();
+        if !matches!(now.made, crate::lineage::Made::Unknown) || now.names.copy_source().is_some() || !solid(now) {
+            continue;
+        }
+        let Some(was) = before.body(&now.name).filter(|was| solid(was) && !was.body.same_shape(&now.body)) else { continue };
+        // Worked out only here, for the rare feature that reports no history.
+        let names = crate::naming::names(was);
+        if (0..names.faces.len()).any(|face| names.verified(face)) {
+            append_warning(warning, format!("{HISTORY_LOST_START}{}{HISTORY_LOST_END}", now.name));
+        }
+    }
+}
+
+const HISTORY_LOST_START: &str = "this feature can't tell where the faces of ";
+const HISTORY_LOST_END: &str = " came from: a sketch on one may be refused, and picks on them may need checking after an edit";
 
 /// Whether `f` is a Cut or a Combine that cuts, or a Mirror or Pattern that copies one.
 fn cuts_or_copies_a_cut(doc: &Document, f: &Feature) -> bool {

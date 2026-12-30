@@ -660,6 +660,7 @@ fn release_extent(sk: &mut Sketch, ci: usize) {
             None => false,
         },
         ConstraintKind::Equal { a, b } if ends.is_some() && (a == ci || b == ci) => false,
+        ConstraintKind::EqualLineArc { a, b } if a == ci || b == ci => false,
         ConstraintKind::Midpoint { p, l } if l == ci => {
             k.kind = ConstraintKind::PointOnCurve { p, c: ci };
             true
@@ -2943,7 +2944,7 @@ fn constraint_on_the_line(sk: &Sketch, ci: usize) -> Option<&'static str> {
     for c in &sk.constraints {
         let phrase = match c.kind {
             ConstraintKind::Length { l, .. } if l == ci => Some("a length dimension"),
-            ConstraintKind::Equal { a, b } if a == ci || b == ci => Some("an Equal constraint"),
+            ConstraintKind::Equal { a, b } | ConstraintKind::EqualLineArc { a, b } if a == ci || b == ci => Some("an Equal constraint"),
             ConstraintKind::Midpoint { l, .. } if l == ci => Some("a Midpoint constraint"),
             ConstraintKind::LineAngle { l, .. } if l == ci => Some("an angle dimension"),
             _ => None,
@@ -3550,10 +3551,7 @@ fn meet_lines(sk: &mut Sketch, p: &Value, cmd: &str) -> Result<()> {
         if e == 0 || other_curve || positioned || sk.is_linked_curve(l) || held {
             return Err(bad(cmd, format!("`{id}` doesn't reach the other line, and its end that would move there is held by other geometry")));
         }
-        let sized = sk.constraints.iter().any(|k| {
-            matches!(k.kind, ConstraintKind::Length { l: x, .. } | ConstraintKind::Midpoint { l: x, .. } if x == l)
-                || matches!(k.kind, ConstraintKind::Equal { a, b } if a == l || b == l)
-        });
+        let sized = sk.constraints.iter().any(|k| matches!(k.kind, ConstraintKind::Length { l: x, .. } if x == l) || side_relation(&k.kind, l));
         if sized {
             return Err(bad(cmd, format!("`{id}` doesn't reach the other line, and its length is held: extending or cutting it would change that")));
         }
@@ -4102,15 +4100,18 @@ fn reattach(sk: &mut Sketch, l: usize, corner: usize, np: usize) {
     }
 }
 
+/// A relation that measures the whole line before a corner cuts it back.
+pub(super) fn side_relation(k: &ConstraintKind, line: usize) -> bool {
+    matches!(*k, ConstraintKind::Equal { a, b } if a == line || b == line)
+        || matches!(*k, ConstraintKind::Midpoint { l, .. } | ConstraintKind::EqualLineArc { a: l, .. } if l == line)
+}
+
 /// Equal lengths and midpoints describe the original side, not its shortened tangent
 /// segment. Keep that side as construction geometry sharing the original corner points.
 /// Later corner cuts retain those points through `keep_corner`, so this also works when
 /// the other end is rounded in a separate command.
 fn keep_side_relations(sk: &mut Sketch, line: usize) -> Result<Vec<String>> {
-    let affected = |k: &ConstraintKind| {
-        matches!(*k, ConstraintKind::Equal { a, b } if a == line || b == line) || matches!(*k, ConstraintKind::Midpoint { l, .. } if l == line)
-    };
-    if !sk.constraints.iter().any(|k| affected(&k.kind)) {
+    if !sk.constraints.iter().any(|k| side_relation(&k.kind, line)) {
         return Ok(Vec::new());
     }
     let Some(CurveKind::Line { a, b }) = sk.curves.get(line).map(|c| c.kind.clone()) else { return Ok(Vec::new()) };
@@ -4120,7 +4121,7 @@ fn keep_side_relations(sk: &mut Sketch, line: usize) -> Result<Vec<String>> {
     }
     let mut moved = Vec::new();
     for k in &mut sk.constraints {
-        if !affected(&k.kind) {
+        if !side_relation(&k.kind, line) {
             continue;
         }
         match &mut k.kind {
@@ -4132,7 +4133,7 @@ fn keep_side_relations(sk: &mut Sketch, line: usize) -> Result<Vec<String>> {
                     *b = support;
                 }
             }
-            ConstraintKind::Midpoint { l, .. } => *l = support,
+            ConstraintKind::Midpoint { l, .. } | ConstraintKind::EqualLineArc { a: l, .. } => *l = support,
             _ => {}
         }
         moved.push(k.id.clone());
@@ -4655,10 +4656,7 @@ fn fillet_semicircle(sk: &mut Sketch, la: usize, lb: usize, far: bool, cmd: &str
         let id = sk.curves.get(l).map(|c| c.id.clone()).unwrap_or_default();
         let other_curve = sk.curves.iter().enumerate().any(|(i, c)| i != l && c.kind.uses(e));
         let positioned = sk.points.get(e).is_some_and(|q| q.fixed || q.exprs.is_some() || q.link.is_some());
-        let sized = sk.constraints.iter().any(|k| {
-            matches!(k.kind, ConstraintKind::Length { l: y, .. } | ConstraintKind::Midpoint { l: y, .. } if y == l)
-                || matches!(k.kind, ConstraintKind::Equal { a, b } if a == l || b == l)
-        });
+        let sized = sk.constraints.iter().any(|k| matches!(k.kind, ConstraintKind::Length { l: y, .. } if y == l) || side_relation(&k.kind, l));
         if e == 0 || other_curve || positioned || sized || sk.constraints.iter().any(|k| k.kind.refers_to_point(e)) {
             return Err(bad(cmd, format!("`{id}` must be cut back to the half circle, and its end or its length is held by other geometry")));
         }
