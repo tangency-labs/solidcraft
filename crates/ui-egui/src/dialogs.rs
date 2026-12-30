@@ -329,10 +329,21 @@ crate::dialog_descriptor::dialog_descriptors! {
             FeatureKind::Scale { factor, factors, .. }) {
             factor: String = "2".into() => factor.to_string(),
             factor_x: String = "2".into() => factors.as_ref().map_or_else(|| factor.to_string(), |f| f[0].to_string()),
-            per_axis: bool = false => factors.is_some(),
+            // Uniform, Per axis or To size, in the order of `SCALE_TYPES`; `seed_scale_sizes` finds To size.
+            by: usize = 0 => match factors {
+                Some(_) => SCALE_PER_AXIS,
+                None => 0,
+            },
             factor_y: String = "2".into() => factors.as_ref().map_or_else(|| factor.to_string(), |f| f[1].to_string()),
             factor_z: String = "2".into() => factors.as_ref().map_or_else(|| factor.to_string(), |f| f[2].to_string()),
-        } => if *per_axis { json!({"factors": [factor_x, factor_y, factor_z]}) } else { json!({"factor": factor}) };
+            // The sizes typed; one left at what the bodies have now (`present`) keeps it exactly.
+            size: [String; 3] = Default::default() => Default::default(),
+            present: [String; 3] = Default::default() => Default::default(),
+        } => match *by {
+            SCALE_TO_SIZE => json!({"size": typed_scale_sizes(size, present)}),
+            SCALE_PER_AXIS => json!({"factors": [factor_x, factor_y, factor_z]}),
+            _ => json!({"factor": factor}),
+        };
         // `distance2` and `distance3` empty: the same as `distance` (#25827).
         VertexChamfer("solid.vertex_chamfer", "VERTEX CHAMFER", [("Vertices", selection::VERTICES, true)],
             FeatureKind::VertexChamfer { distance, distance2, distance3, .. }) {
@@ -1044,6 +1055,8 @@ pub(crate) struct Preselection {
 #[derive(Clone, Debug)]
 pub struct Dialog {
     pub kind: Kind,
+    /// The Line tool paused for a fillet of its last two segments.
+    pub(crate) line_corner: Option<std::sync::Arc<crate::sketch_line_arc::LineCorner>>,
     /// Preview copies of the dialog share the original selection until Cancel or Apply.
     pub(crate) preselection: Option<std::sync::Arc<Preselection>>,
     /// Selection inputs, in order; clicks in the viewport go to the active one.
@@ -1291,6 +1304,7 @@ pub(crate) struct EditingState {
 }
 
 struct DialogComputation {
+    line_corner: Option<std::sync::Arc<crate::sketch_line_arc::LineCorner>>,
     session: Session,
     cmds: Vec<(String, Value)>,
     marker: Option<Option<usize>>,
@@ -1317,6 +1331,7 @@ impl DialogComputation {
             session.prime_also(previewed);
         }
         Ok(Self {
+            line_corner: d.line_corner.clone(),
             session,
             cmds,
             marker: d.editing.map(|(_, marker)| marker),
@@ -1331,7 +1346,7 @@ impl DialogComputation {
     }
 
     fn compute(mut self) -> Result<solidcraft_engine::ComputedCommands, String> {
-        match self.editing {
+        let prepared = match self.editing {
             Some(state) => {
                 let revolves = |p: &Value| matches!(p.get("command").and_then(Value::as_str), Some("solid.revolve" | "surface.revolve"));
                 for (_, params) in self.cmds.iter_mut().filter(|(command, params)| command == "timeline.redefine" && revolves(params)) {
@@ -1343,7 +1358,11 @@ impl DialogComputation {
             }
             None => self.session.compute_commands(&self.cmds, self.marker),
         }
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+        if let Some(corner) = &self.line_corner {
+            corner.check(&prepared.preview_visible_world().map_err(|e| e.to_string())?)?;
+        }
+        Ok(prepared)
     }
 }
 
@@ -1631,6 +1650,7 @@ impl Dialog {
         let chain_applied = matches!(kind, Kind::Fillet { chain: true, .. });
         Dialog {
             kind,
+            line_corner: None,
             inputs,
             active: 0,
             error: None,
@@ -2987,8 +3007,7 @@ impl Dialog {
             Kind::Pipe { diameter, .. } => ("Diameter", ValueKind::Length, diameter),
             Kind::Stock { margin } => ("Margin", ValueKind::Length, margin),
             Kind::AnglePlane { angle, .. } => ("Angle", ValueKind::Angle, angle),
-            Kind::Scale { per_axis: true, .. } => return None,
-            Kind::Scale { factor, .. } => ("Scale", ValueKind::Unitless, factor),
+            Kind::Scale { by: 0, factor, .. } => ("Scale", ValueKind::Unitless, factor),
             Kind::OffsetFaces { distance } => ("Distance", ValueKind::Length, distance),
             Kind::Sheet(k) => return k.primary(&self.inputs),
             Kind::Surface(k) => return k.primary(),
@@ -7012,7 +7031,7 @@ struct PickEvents {
     /// A row of the saved picks that no longer exist ([`Dialog::remove_missing`]).
     remove_missing: Option<usize>,
     chain_set: Option<(PickAt, bool)>,
-    /// A Path row's own turn set (`dialogs_frame::set_row_turn`): its item and the turn in degrees.
+    /// A Path or Member Ends row's own turn set (`dialogs_frame::set_row_turn`): its item and the turn in degrees.
     turn: Option<(PickAt, Sel, f64)>,
 }
 
@@ -7246,6 +7265,7 @@ pub(crate) fn input_rows_range(d: &mut Dialog, ui: &mut egui::Ui, s: &Session, n
                 missing: gone,
                 lit,
                 turn: Some(&turn_at),
+                flip: matches!(d.kind, Kind::EndPlate(_)),
                 rows: None,
             }),
             colour: None,
@@ -7282,6 +7302,8 @@ struct PickSlot {
     list_tone: Box<dyn Fn(usize) -> solidcraft_ui_intent::form::PickTone>,
     /// Each listed row's own turn, where it has one (`dialogs_frame::row_turn`).
     list_turn: Box<dyn Fn(usize) -> Option<f64>>,
+    /// The rows' turn button flips them (`PickList::flip`).
+    flip: bool,
 }
 
 impl PickSlot {
@@ -7304,6 +7326,7 @@ impl PickSlot {
                 missing: 0,
                 lit: None,
                 turn: Some(&*self.list_turn),
+                flip: self.flip,
                 rows: None,
             }),
             colour: None,
@@ -7392,6 +7415,7 @@ impl PickSlots {
                 chain: inp.chain,
                 single: if inp.multi { None } else { inp.items.first().cloned() },
                 list_turn: Box::new(move |row| turns.get(row).copied().flatten()),
+                flip: matches!(d.kind, Kind::EndPlate(_)),
                 listed,
                 list_label: Box::new(move |row| labels.get(row).cloned().unwrap_or_default()),
                 list_detail: Box::new(move |row| details.get(row).cloned().flatten()),
@@ -8453,7 +8477,11 @@ fn selection_row_parts(
             };
             (name.clone(), detail, tone)
         }
-        _ => (selection_label(s, names, d, inp, item), None, PickTone::Normal),
+        _ => {
+            let label = selection_label(s, names, d, inp, item);
+            let label = if let Kind::EndPlate(k) = &d.kind { crate::dialogs_end_plate::row_label(k, &inp.items, item, label) } else { label };
+            (label, None, PickTone::Normal)
+        }
     }
 }
 
@@ -9261,6 +9289,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     sync_reach(app, &mut d);
     auto_operation(app, &mut d);
     crate::dialogs_cell_grid::sync_direction(app, &mut d);
+    crate::dialogs_gusset::suggest(app, &mut d);
     // Target Bodies as they stand for the operation before it is chosen, so the check below runs
     // the inputs OK sends: a box the window's first pass adds after it would change the check's
     // inputs on its next pass (a first frame run again, #32529), setting that check aside.
@@ -9543,6 +9572,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 d.sync_input_chains(&app.session);
                 // An Enter in this frame applies the mode just chosen with its direction.
                 crate::dialogs_cell_grid::sync_direction(app, d);
+                crate::dialogs_gusset::suggest(app, d);
                 if cell_enter {
                     ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
                 }
@@ -10025,6 +10055,9 @@ fn complete_dialog(app: &mut SolveApp, ctx: &egui::Context, mut d: Dialog, compl
         app.session.feature_edit_sketch = None;
         crate::command_sketch::closed(app, applied);
         crate::dialogs_motion::closed(app, &mut d, applied);
+        if let Some(corner) = d.line_corner.take() {
+            corner.resume(app);
+        }
         if !applied && let Kind::InsertDrawing(p) = &d.kind {
             crate::dialogs_insert_drawing::cancel_open(app, p);
         }
@@ -10239,6 +10272,8 @@ fn recall(app: &SolveApp, dialog: &mut Dialog) {
         (Kind::PathPlane { sketch, .. }, Kind::PathPlane { sketch: fresh, .. }) => *sketch = *fresh,
         // The sizes come back; which ends an edit could not find belonged to that edit.
         (Kind::EndCap(c), Kind::EndCap(_)) => c.unresolved.clear(),
+        // Sizes suggested for the old faces don't come back, typed ones do.
+        (Kind::Gusset(g), Kind::Gusset(_)) => g.start_over(),
         (Kind::Thread { designation, suggested, of, side, .. }, Kind::Thread { suggested: fresh_suggested, of: fresh_of, side: fresh_side, .. }) => {
             // A remembered auto-suggestion belonged to the old face: the new face gets its own,
             // and its side, whose classes the Class row offers. An authored designation stays.
@@ -10499,7 +10534,17 @@ fn pick_first(input: &SelInput) -> String {
     tr!("dialog.right_click_pick", input = tr(input.label))
 }
 
-/// Close the dialog without applying it (Esc, Cancel). An edit puts the timeline marker back.
+/// Escape goes back to the paused Line chain. A replacement command that
+/// closes the same dialog must leave the viewport free for its own picks.
+pub(crate) fn escape(app: &mut SolveApp) {
+    let corner = app.dialog.as_mut().and_then(|d| d.line_corner.take());
+    cancel(app);
+    if let Some(corner) = corner {
+        corner.resume(app);
+    }
+}
+
+/// Close the dialog without applying it. An edit puts the timeline marker back.
 pub fn cancel(app: &mut SolveApp) {
     if let Some(mut d) = app.dialog.take() {
         if let Kind::Appearance(k) = &mut d.kind {
@@ -10591,6 +10636,10 @@ pub(crate) struct ModeDrafts {
     start_offset: String,
     /// Path Pattern: the length of the Distance Type not shown (a pitch or an extent).
     path_length_other: Option<String>,
+    /// Scale To size: the picks `present` was measured for.
+    scale_picks: Option<Vec<Sel>>,
+    /// The axes of Scale's To size whose size was typed: they keep it whatever is picked next.
+    scale_typed: [bool; 3],
     /// Coil: the height of the measure not shown (centre line or overall).
     coil_height_other: Option<String>,
     pub(crate) surface_directions: [Option<usize>; 2],
@@ -10996,6 +11045,29 @@ fn fillet_kind(size: &str, chamfer: bool) -> Kind {
     Kind::Fillet { radius: size.into(), chamfer, chain: true, ctype: 0, distance2: size.into(), angle: "45 deg".into(), flip: false, setback: None }
 }
 
+/// Scale's types, in the order its Type row lists them.
+pub(crate) const SCALE_TYPES: [&str; 3] = ["scale.uniform", "scale.per_axis", "scale.to_size"];
+pub(crate) const SCALE_PER_AXIS: usize = 1;
+pub(crate) const SCALE_TO_SIZE: usize = 2;
+
+/// A saved Scale opens as To size, an axis that keeps its size left empty, where OK would make the
+/// same factors again; any other keeps its factors.
+fn seed_scale_sizes(s: &Session, d: &mut Dialog, id: u64) {
+    if let Kind::Scale { by, size, .. } = &mut d.kind
+        && let Some(sizes) = solidcraft_engine::cmd::scale_size::saved_sizes(s, id)
+    {
+        *by = SCALE_TO_SIZE;
+        *size = sizes.map(Option::unwrap_or_default);
+    }
+}
+
+/// What Scale's To size sends: null for a size left empty or at the one the bodies have, so that
+/// axis is not scaled by the rounding of the number shown.
+fn typed_scale_sizes(size: &[String; 3], present: &[String; 3]) -> Vec<Value> {
+    let kept = |(size, now): (&String, &String)| size.trim().is_empty() || size.trim() == now.trim();
+    size.iter().zip(present).map(|both| if kept(both) { Value::Null } else { json!(both.0) }).collect()
+}
+
 /// A length field's first text: `number` in the design's units, with the unit written out so the
 /// field shows it as the other dialogs show theirs ("20 mm", "20 in"). OK makes the size the bare
 /// number would.
@@ -11147,6 +11219,22 @@ fn hole_defaults(s: &Session) -> Kind {
 /// Start a sketch on a picked plane or planar face and turn the view to face it.
 pub fn start_sketch(app: &mut SolveApp, sel: &Sel) -> Result<(), String> {
     start_sketch_in_view(app, sel, None)
+}
+
+/// Origin plane `name` double-clicked, in the view or on its Browser row: in a design that holds
+/// nothing yet, the first sketch starts on it (#37113), as its menu's Create Sketch does. In any
+/// other design a double-click on it stays two clicks. Whether it started one.
+pub(crate) fn sketch_on_double_click(app: &mut SolveApp, name: &str) -> bool {
+    let doc = &app.session.doc;
+    let empty = doc.features.is_empty() && doc.components.is_empty() && doc.canvases.is_empty() && doc.point_clouds.is_empty();
+    if !empty || app.tool.is_some() || app.dialog.is_some() || app.session.active_sketch.is_some() {
+        return false;
+    }
+    if app.run("select.set", json!({ "items": [{"type": "plane", "name": name}] })).is_err() {
+        return false;
+    }
+    app.start("sketch.create");
+    app.session.active_sketch.is_some()
 }
 
 /// A pen stroke belongs to the view it was pressed in, even before that view takes focus.
@@ -12049,8 +12137,8 @@ pub(crate) fn next_section_name(s: &Session) -> String {
 }
 
 /// Whether a plane of the section is a saved one: the same cut, and the same slice if any.
-fn same_plane(app: &SolveApp, c: &solidcraft_engine::SectionPlane, p: &solidcraft_engine::doc::SavedSectionPlane) -> bool {
-    same_cut((c.origin, c.normal), (p.origin, p.normal)) && app.session.section_slices.get(&c.id).copied() == p.slice
+pub(crate) fn same_plane(app: &SolveApp, c: &solidcraft_engine::SectionPlane, p: &solidcraft_engine::doc::SavedSectionPlane) -> bool {
+    cad_geom::plane_geom::same_half_space((c.origin, c.normal), (p.origin, p.normal)) && app.session.section_slices.get(&c.id).copied() == p.slice
 }
 
 /// The saved section a plane of the section is (one of its planes is that cut), if any.
@@ -14478,7 +14566,13 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
         Kind::Assembly(k) => return crate::dialogs_assembly::commands(app, k, &d.inputs),
         Kind::Sheet(k) => return crate::dialogs_sheet::commands(app, k, &d.inputs, &d.extra),
         Kind::Surface(k) => return crate::dialogs_surface::commands(app, k, &d.inputs, &d.extra),
-        Kind::SketchModify(k) => return crate::sketch_modify_ui::commands(app, k, &d.inputs, &d.extra),
+        Kind::SketchModify(k) => {
+            let inputs = match &d.line_corner {
+                Some(corner) => corner.inputs(app)?,
+                None => &d.inputs,
+            };
+            return crate::sketch_modify_ui::commands(app, k, inputs, &d.extra);
+        }
         Kind::SaveMesh(k) => return crate::dialogs_save_mesh::commands_in(app, k, &d.inputs),
         Kind::UrdfExport(_)
         | Kind::SdfExport(_)
@@ -18633,6 +18727,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
         }
     };
     note_missing_bodies(s, &mut d, &f);
+    seed_scale_sizes(s, &mut d, id);
     // Join, Cut and Intersect show their stored target bodies so the picks can be edited.
     targets::seed_edit(&mut d, &f);
     crate::dialogs_new_component::seed_edit(app, &mut d, id);

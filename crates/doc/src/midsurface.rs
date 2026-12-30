@@ -37,7 +37,7 @@ use cad_geom::stepped_lines::{
 use cad_geom::vector::distance_along;
 use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel::api::record::brep::Loop as Bounds;
+use solidcraft_kernel::api::topology::TopoLoop;
 use solidcraft_kernel::api::{OffsetWall, WallLimits, WallRelation};
 pub use solidcraft_kernel::midsurface::WallsMeet;
 use solidcraft_kernel::midsurface::{
@@ -909,13 +909,14 @@ fn stopped(e: &DocError) -> bool {
 
 /// The faces' edges of face `f`, in its loops' order.
 fn face_edges(q: &Query, f: usize) -> Vec<usize> {
-    let Some(face) = q.record().faces.get(f) else { return Vec::new() };
-    face.loops
-        .iter()
+    q.face_loops(f)
+        .into_iter()
+        .flatten()
         .flat_map(|l| match l {
-            Bounds::Edges { edges } => edges.iter().map(|u| u.edge as usize).collect::<Vec<_>>(),
-            Bounds::Vertex { .. } => Vec::new(),
+            TopoLoop::Edges(edges) => edges,
+            TopoLoop::Vertex(_) => Vec::new(),
         })
+        .map(|(e, _)| e as usize)
         .collect()
 }
 
@@ -973,20 +974,18 @@ type RimOn = (usize, [f64; 2], [f64; 2]);
 /// none: never a loop left out, nor one kept with no area. Also each side of the polygons with
 /// the edge it was read from.
 fn polygon_region(q: &Query, f: usize, frame: &Frame, sag: f64) -> Option<(Region2, Vec<RimOn>)> {
-    let face = q.record().faces.get(f)?;
-    let read_loop = |l: &Bounds, sag: f64| -> Option<Vec<(Vec2, usize)>> {
+    let read_loop = |edges: &[(u32, bool)], sag: f64| -> Option<Vec<(Vec2, usize)>> {
         let mut points: Vec<(Vec2, usize)> = Vec::new();
-        let Bounds::Edges { edges } = l else { return Some(points) };
-        for u in edges {
-            let mut read = q.edge_points(u.edge as usize, sag)?;
-            if !u.forward {
+        for &(e, forward) in edges {
+            let mut read = q.edge_points(e as usize, sag)?;
+            if !forward {
                 read.reverse();
             }
             // Each edge's last point is the next one's first (a closed edge's, its own first).
             let n = read.len().saturating_sub(1);
             for (_, p) in read.into_iter().take(n) {
                 let [x, y] = ms::in_frame(frame, array(p)).ok()?;
-                points.push((Vec2::new(x, y), u.edge as usize));
+                points.push((Vec2::new(x, y), e as usize));
             }
         }
         Some(points)
@@ -994,13 +993,11 @@ fn polygon_region(q: &Query, f: usize, frame: &Frame, sag: f64) -> Option<(Regio
     let polygon = |points: &[(Vec2, usize)]| Loop2::polygon(&points.iter().map(|(p, _)| *p).collect::<Vec<_>>());
     let mut loops: Vec<Loop2> = Vec::new();
     let mut rims: Vec<RimOn> = Vec::new();
-    for l in &face.loops {
-        if !matches!(l, Bounds::Edges { .. }) {
-            continue;
-        }
+    for l in q.face_loops(f)? {
+        let TopoLoop::Edges(edges) = l else { continue };
         let points = std::iter::successors(Some(sag), |s| Some(s * 0.25))
             .take(12)
-            .map(|s| read_loop(l, s))
+            .map(|s| read_loop(&edges, s))
             .find(|p| p.as_ref().is_none_or(|p| p.len() >= 3 && polygon(p).signed_area().abs() > sag * sag * 1e-6))??;
         rims.extend(points.iter().zip(points.iter().cycle().skip(1)).map(|((p, e), (next, _))| (*e, [p.x, p.y], [next.x, next.y])));
         loops.push(polygon(&points));
@@ -1072,13 +1069,13 @@ fn openings_match(look: &Look, faces: [usize; 2], axis_point: [f64; 3], axis: [f
     let q = look.q;
     let borders = |g: usize, other: usize| face_edges(q, g).into_iter().any(|e| q.edge_faces(e).contains(&other));
     let reaches = |f: usize, other: usize| {
-        let Some(face) = q.record().faces.get(f) else { return false };
-        face.loops.iter().all(|l| match l {
-            Bounds::Edges { edges } => {
-                edges.iter().any(|u| q.edge_faces(u.edge as usize).into_iter().any(|g| g == other || (g != f && borders(g, other))))
-                    || edges.iter().all(|u| q.edge_faces(u.edge as usize).into_iter().any(|g| g != f && square_plane(look, g, axis_point, axis)))
+        let Some(loops) = q.face_loops(f) else { return false };
+        loops.iter().all(|l| match l {
+            TopoLoop::Edges(edges) => {
+                edges.iter().any(|&(e, _)| q.edge_faces(e as usize).into_iter().any(|g| g == other || (g != f && borders(g, other))))
+                    || edges.iter().all(|&(e, _)| q.edge_faces(e as usize).into_iter().any(|g| g != f && square_plane(look, g, axis_point, axis)))
             }
-            Bounds::Vertex { .. } => true,
+            TopoLoop::Vertex(_) => true,
         })
     };
     reaches(faces[0], faces[1]) && reaches(faces[1], faces[0])
@@ -1646,10 +1643,20 @@ fn free_ends(look: &Look, faces: [usize; 2], thickness: f64, fit: f64, analytic:
 fn sheet_bound(body: &Body, face: usize, made: &Body, depth: f64, budget: f64) -> std::result::Result<Option<f64>, KernelError> {
     use solidcraft_kernel::api::record::brep::Surface as S;
     let mut most = 0.0_f64;
-    for (i, f) in made.try_record()?.faces.iter().enumerate() {
+    // A mesh body counts as one face, but has no exact one.
+    let faces = if made.is_mesh() { 0 } else { made.face_count() };
+    for i in 0..faces {
         if matches!(
-            f.surface,
-            S::Plane { .. } | S::PlaneThrough { .. } | S::Cylinder { .. } | S::Cone { .. } | S::Sphere { .. } | S::Torus { .. } | S::BallPatch { .. }
+            made.face_exact(i).map(|f| f.surface),
+            Some(
+                S::Plane { .. }
+                    | S::PlaneThrough { .. }
+                    | S::Cylinder { .. }
+                    | S::Cone { .. }
+                    | S::Sphere { .. }
+                    | S::Torus { .. }
+                    | S::BallPatch { .. }
+            )
         ) {
             continue;
         }
@@ -2426,13 +2433,13 @@ fn bridge_root_fillets(look: &Look, flats: &[Option<Flat>], rounds: &Rounds, pai
         // A clean, uninterrupted root fillet face has a single outer loop (no holes/inner loops)
         // composed of two straight tangent edges bordering two planar walls and planar end trims
         // at its two ends.
-        let Some(face_rec) = look.q.record().faces.get(f) else { continue };
-        let [Bounds::Edges { edges: loop_edges }] = face_rec.loops.as_slice() else { continue };
+        let Some(loops) = look.q.face_loops(f) else { continue };
+        let [TopoLoop::Edges(loop_edges)] = loops.as_slice() else { continue };
         let mut straight: Vec<(usize, [[f64; 3]; 2])> = Vec::new();
         let mut end_edges: Vec<usize> = Vec::new();
         let mut topology_ok = true;
-        for u in loop_edges {
-            let e = u.edge as usize;
+        for &(e, _) in loop_edges {
+            let e = e as usize;
             let other: Vec<usize> = look.q.edge_faces(e).into_iter().filter(|g| *g != f).collect();
             let [g] = other.as_slice() else {
                 topology_ok = false;
@@ -4354,15 +4361,14 @@ fn hole_size(h: &Loop2, tol: f64) -> f64 {
 /// every loop is wider than the size, so is every hole, and none is filled. Otherwise, or when a
 /// loop cannot be read, true: the build refuses rather than carry a hole it was asked to fill.
 fn round_hole_filled(body: &Body, outer_face: usize, build: &Build) -> bool {
-    let Ok(record) = body.try_record() else { return true };
-    let q = Query::new(record);
-    let Some(face) = q.record().faces.get(outer_face) else { return true };
+    let q = Query::of(body);
+    let Some(loops) = q.face_loops(outer_face) else { return true };
     let below = build.suppress_holes_below;
-    face.loops.iter().any(|l| {
-        let Bounds::Edges { edges } = l else { return true };
+    loops.iter().any(|l| {
+        let TopoLoop::Edges(edges) = l else { return true };
         let mut points: Vec<Vec3> = Vec::new();
-        for u in edges {
-            let e = u.edge as usize;
+        for &(e, _) in edges {
+            let e = e as usize;
             let Some([t0, t1]) = q.edge_interval(e) else { return true };
             for k in 0..=8 {
                 let Some((p, _)) = q.edge_at(e, t0 + (t1 - t0) * (f64::from(k) / 8.0)) else { return true };
@@ -6218,8 +6224,7 @@ fn curved_meetings(tried: &[(Line, usize, usize)], listed: &[FlatJoint], curved:
 /// `kind`: what [`flat_joints`] lists when the build fails before it joins them, or when the
 /// joint lines it makes cannot be read.
 fn meeting_anywhere(body: &Body, pairs: &[Pair], kind: &FlatJointKind) -> Vec<FlatJoint> {
-    let Ok(record) = body.try_record() else { return Vec::new() };
-    let q = Query::new(record);
+    let q = Query::of(body);
     let mut out: Vec<FlatJoint> = Vec::new();
     let mut face_pairs: Vec<[usize; 2]> = (0..body.edge_count())
         .filter_map(|e| {
@@ -7110,7 +7115,7 @@ fn bodies_and_patches(sheets: &[Sheet], sew: Option<Sew>) -> Result<(Vec<Body>, 
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use cad_geom::det::DetMath;
     use cad_values::{Loop2, Vec2};
@@ -8453,6 +8458,267 @@ mod tests {
         for notes in [notes.clone(), report(&a, &s)] {
             assert_eq!(counted(&notes), others > 0, "{notes:?}");
             assert!(others == 0 || notes.iter().any(|n| n.starts_with(&expected)), "{notes:?}");
+        }
+    }
+
+    #[test]
+    fn a_faces_edges_are_read_loop_by_loop_in_the_records_order() {
+        use solidcraft_kernel::api::record::brep::Loop;
+        // A plate, the plate with two round holes, a tube and a cone.
+        let plate = cuboid([0.0, 0.0, 0.0], [40.0, 30.0, 2.0]);
+        let drill = |x: f64| solidcraft_kernel::cylinder(Vec3::new(x, 15.0, -1.0), Vec3::Z, 3.0, 4.0).unwrap();
+        let cut = |b: &Body, t: &Body| solidcraft_kernel::boolean(b, t, BoolOp::Cut).unwrap().unwrap();
+        let drilled = cut(&cut(&plate, &drill(10.0)), &drill(30.0));
+        let half = Region2 { outer: Loop2::polygon(&[Vec2::ZERO, Vec2::new(5.0, 0.0), Vec2::new(0.0, 10.0)]), holes: vec![] };
+        let cone = solidcraft_kernel::revolve(&Plane::XZ, &[half], Vec2::ZERO, Vec2::Y, std::f64::consts::TAU).unwrap().pop().unwrap();
+        let mut most_loops = 0;
+        for body in [&plate, &drilled, &tube(8.0, 10.0, 0.0, 50.0), &cone] {
+            let q = Query::of(body);
+            let faces = &body.try_record().unwrap().faces;
+            assert_eq!(faces.len(), body.face_count());
+            for (f, face) in faces.iter().enumerate() {
+                let mut want = Vec::new();
+                for l in &face.loops {
+                    match l {
+                        Loop::Edges { edges } => want.extend(edges.iter().map(|u| u.edge as usize)),
+                        Loop::Vertex { .. } => {}
+                    }
+                }
+                most_loops = most_loops.max(face.loops.len());
+                assert_eq!(face_edges(&q, f), want, "face {f}");
+            }
+            assert!(face_edges(&q, faces.len()).is_empty(), "no face past the last");
+        }
+        // The drilled plate's top has its outline and two holes.
+        assert_eq!(most_loops, 3);
+        // A loop of one vertex, put first in a face of the plate, has no edge and is passed over.
+        let mut record = plate.try_record().unwrap().clone();
+        let edges = face_edges(&Query::new(&record), 0);
+        record.faces[0].loops.insert(0, Loop::Vertex { vertex: 0 });
+        assert_eq!((edges.len(), face_edges(&Query::new(&record), 0)), (4, edges));
+    }
+
+    // The stub build has no solidcore to answer the held bodies' queries, nor the helper that holds them.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_held_bodys_loops_are_read_without_its_record() {
+        // Bodies another kernel holds, which answers their queries: the same answers as for the
+        // bodies themselves, and their records are never read.
+        let hold = |b: &Body| crate::sheet_surface_shadow::tests::sampled_once::hold(b, true);
+        let cut = |b: &Body, t: &Body| solidcraft_kernel::boolean(b, t, BoolOp::Cut).unwrap().unwrap();
+        // The tube of radii 8 and 10, 50 long, drilled across through both sides (radius 1).
+        let drill =
+            extrude(&Plane::XZ, &[Region2 { outer: Loop2::circle(Vec2::new(0.0, -25.0), 1.0), holes: vec![] }], -15.0, 30.0).unwrap().pop().unwrap();
+        let part = cut(&tube(8.0, 10.0, 0.0, 50.0), &drill);
+        let held = hold(&part);
+        let (own, q) = (Query::of(&part), Query::of(&held));
+        for f in 0..part.face_count() {
+            let edges = face_edges(&q, f);
+            assert!(!edges.is_empty() && edges == face_edges(&own, f), "face {f}: {edges:?}");
+        }
+        let wall = |r: f64| {
+            let round = |f: &usize| matches!(face_surface(&part, *f), Some(FaceSurface::Cylinder { radius, .. }) if (radius - r).abs() < 1e-9);
+            (0..part.face_count()).find(round).unwrap()
+        };
+        let (inner, outer) = (wall(8.0), wall(10.0));
+        // Every opening of either wall leads through to the other one.
+        let options = opts(5.0);
+        let look = Look { body: &held, q: &q, opts: &options, tol: 1e-6, samples: &[] };
+        assert!(openings_match(&look, [outer, inner], [0.0; 3], [0.0, 0.0, 1.0]));
+        // Each hole is about 2 wide: a size to fill below of 0.01 fills none, 2.5 fills them.
+        let filled = |below: f64| round_hole_filled(&held, outer, &Build { carry_holes: true, suppress_holes_below: below });
+        assert!(!filled(0.01) && filled(2.5));
+        assert_eq!(held.held_record_reads(), Some((false, 0)), "the tube's record");
+        // The top of a plate 40 x 30 with a square opening 10 x 10: 1100 mm², a hole, eight sides.
+        let plate = cut(&block(40.0, 30.0, 2.0), &cuboid([10.0, 10.0, -1.0], [20.0, 20.0, 3.0]));
+        let top = face_at(&plate, [30.0, 5.0, 2.0]).unwrap();
+        let held = hold(&plate);
+        let frame = Frame { origin: [0.0, 0.0, 2.0], x: [1.0, 0.0, 0.0], y: [0.0, 1.0, 0.0] };
+        let (region, sides) = polygon_region(&Query::of(&held), top, &frame, 1e-3).unwrap();
+        assert!((region.area() - 1100.0).abs() < 1e-9, "{region:?}");
+        assert_eq!((region.holes.len(), sides.len()), (1, 8));
+        assert_eq!(held.held_record_reads(), Some((false, 0)), "the plate's record");
+    }
+
+    /// Bodies another kernel holds that have no record to give.
+    // The stub build has no solidcore to answer their queries.
+    #[cfg(feature = "solidcore")]
+    pub(crate) mod no_record {
+        use solidcraft_kernel::api::eval::{CurveEval as _, RecordEval as _};
+        use solidcraft_kernel::api::{BackendError, BackendId, EdgeExact, Exported, HeldBody, HeldCurve, HeldQueries, HeldSurface, HeldTopology};
+        use solidcraft_kernel::{Body, FaceExact, FaceSurface, RecordEvaluator, face_surface};
+
+        use super::array;
+
+        /// It answers its topology, its queries, its surfaces and its edges' curves as `own` does
+        /// (each face's exact surface from `surfaces`), and refuses its record.
+        #[derive(Debug)]
+        struct Held {
+            own: Body,
+            asked: Body,
+            surfaces: Vec<FaceExact>,
+        }
+
+        /// `b`, held without a record.
+        pub(crate) fn hold(b: &Body) -> Body {
+            hold_on(b, (0..b.face_count()).map(|f| b.face_exact(f).unwrap()).collect())
+        }
+
+        /// [`hold`], its faces said to lie on `surfaces`.
+        pub(crate) fn hold_on(b: &Body, surfaces: Vec<FaceExact>) -> Body {
+            let asked = crate::sheet_surface_shadow::tests::sampled_once::hold(b, true);
+            Body::held(std::sync::Arc::new(Held { own: b.clone(), asked, surfaces }))
+        }
+
+        fn ix(id: u64) -> Option<usize> {
+            usize::try_from(id).ok()
+        }
+
+        impl HeldBody for Held {
+            fn backend(&self) -> BackendId {
+                BackendId("no record")
+            }
+            fn export(&self) -> Result<Exported, BackendError> {
+                Err(BackendError::Unsupported("this kernel gives no record".into()))
+            }
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+            fn topology(&self) -> Option<Result<HeldTopology, BackendError>> {
+                self.asked.held_body()?.topology()
+            }
+            fn tolerance(&self) -> Option<f64> {
+                Some(self.own.tolerance())
+            }
+            fn is_sheet(&self) -> Option<bool> {
+                Some(self.own.is_surface())
+            }
+            fn queries(&self) -> Option<Result<Box<dyn HeldQueries + '_>, BackendError>> {
+                self.asked.held_body()?.queries()
+            }
+            fn face_surface(&self, face: u64) -> Option<Result<HeldSurface, BackendError>> {
+                Some(Ok(match face_surface(&self.own, ix(face)?) {
+                    Some(FaceSurface::Plane { normal, point }) => HeldSurface::Plane { point: array(point), normal: array(*normal) },
+                    Some(FaceSurface::Cylinder { origin, axis, radius }) => {
+                        HeldSurface::Cylinder { origin: array(origin), axis: array(*axis), radius }
+                    }
+                    Some(other) => panic!("a surface no test here holds: {other:?}"),
+                    None => HeldSurface::Spline,
+                }))
+            }
+            fn face_exact(&self, face: u64) -> Option<Result<FaceExact, BackendError>> {
+                self.surfaces.get(ix(face)?).cloned().map(Ok)
+            }
+            fn vertex_point(&self, vertex: u64) -> Option<Result<[f64; 3], BackendError>> {
+                self.own.vertex_point(ix(vertex)?).map(|p| Ok(array(p)))
+            }
+            fn edge_curve(&self, edge: u64) -> Option<Result<Box<dyn HeldCurve>, BackendError>> {
+                Some(Ok(Box::new(Along(self.own.edge_exact(ix(edge)?)?))))
+            }
+            fn edge_tolerance(&self, edge: u64) -> Option<Result<f64, BackendError>> {
+                self.own.edge_tolerance(ix(edge)?).map(Ok)
+            }
+        }
+
+        /// The curve of one edge.
+        #[derive(Debug)]
+        struct Along(EdgeExact);
+
+        impl HeldCurve for Along {
+            fn interval(&self) -> [f64; 2] {
+                self.0.interval
+            }
+            fn point(&self, t: f64) -> Option<[f64; 3]> {
+                RecordEvaluator::default().curve(self.0.parameters()).ok()?.point(t).map(array)
+            }
+            fn tangent(&self, _: f64) -> Option<[f64; 3]> {
+                None
+            }
+            fn exact(&self) -> Option<EdgeExact> {
+                Some(self.0.clone())
+            }
+        }
+    }
+
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_sheets_bound_is_read_from_the_kind_of_each_face_and_not_from_a_record() {
+        use solidcraft_kernel::FaceExact;
+        use solidcraft_kernel::api::record::brep::{Frame, Surface as S};
+        // The sheet halfway through a plate 40 x 30 x 2, one flat face: it is exact.
+        let plate = block(40.0, 30.0, 2.0);
+        let sheet = surface_body(&sheets(&plate, &analyze(&plate, &opts(5.0)).unwrap().pairs).unwrap()).unwrap();
+        assert_eq!(sheet.face_count(), 1);
+        let bound = |made: &Body| sheet_bound(&plate, 0, made, 1.0, 0.1);
+        assert_eq!(bound(&sheet).unwrap(), Some(0.0));
+        // The same sheet held by a kernel that gives no record, its face named as each kind of surface.
+        let named = |surface: S| no_record::hold_on(&sheet, vec![FaceExact { surface, form: None }]);
+        let (o, x, y) = ([0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+        let frame = || Frame { origin: o, x_axis: x, y_axis: y };
+        for exact in [
+            S::Plane { origin: o, u_axis: x, v_axis: y },
+            S::PlaneThrough { origin: o, u_point: x, v_point: y },
+            S::Cylinder { frame: frame(), radius: 5.0 },
+            S::Cone { frame: frame(), radius_at_origin: 5.0, half_angle: 0.5 },
+            S::Sphere { frame: frame(), radius: 5.0 },
+            S::Torus { frame: frame(), major_radius: 5.0, minor_radius: 2.0, tube_start: 0.0 },
+            S::BallPatch { center: o, radius: 5.0 },
+        ] {
+            let held = named(exact.clone());
+            assert_eq!(bound(&held).unwrap(), Some(0.0), "{exact:?}");
+            assert_eq!(held.held_record_reads(), Some((false, 0)), "{exact:?}");
+        }
+        // A freeform face is no exact one: it is measured. A block with one bowed side, and that
+        // side's sheet 1 inside it: proved within 0.01 for the depth it was made at, not for 1.5.
+        // A kernel that gives no record can't have it measured, and is no proof that it is exact.
+        let p = |x: f64, y: f64| Vec2::new(x, y);
+        let line = |a: Vec2, b: Vec2| Seg2::Line { a, b };
+        let bow = Seg2::Cubic { p0: p(40.0, 0.0), p1: p(44.0, 10.0), p2: p(44.0, 20.0), p3: p(40.0, 30.0) };
+        let segs = vec![line(p(0.0, 0.0), p(40.0, 0.0)), bow, line(p(40.0, 30.0), p(0.0, 30.0)), line(p(0.0, 30.0), p(0.0, 0.0))];
+        let bowed = extrude(&Plane::XY, &[Region2 { outer: Loop2 { segs }, holes: vec![] }], 0.0, 20.0).unwrap().pop().unwrap();
+        let sides: Vec<usize> = (0..bowed.face_count()).filter(|f| face_surface(&bowed, *f).is_none()).collect();
+        let &[side] = sides.as_slice() else { panic!("one bowed side, not {sides:?}") };
+        let inside = offset_surface(&bowed, &[side], -1.0, 1e-3).unwrap();
+        let proved = sheet_bound(&bowed, side, &inside, 1.0, 0.01).unwrap();
+        assert!(proved.is_some_and(|b| b <= 0.01), "{proved:?}");
+        assert_eq!(sheet_bound(&bowed, side, &inside, 1.5, 0.01).unwrap(), None);
+        assert!(sheet_bound(&bowed, side, &no_record::hold(&inside), 1.0, 0.01).is_err());
+        // Nor is a round about a circle, which is held as a blend, though its shape is a torus.
+        let pin = solidcraft_kernel::cylinder(Vec3::ZERO, Vec3::Z, 10.0, 20.0).unwrap();
+        let rounded = solidcraft_kernel::fillet(&pin, &[Vec3::new(10.0, 0.0, 20.0)], 2.0).unwrap();
+        let blends = (0..rounded.face_count()).filter(|f| matches!(rounded.face_exact(*f).unwrap().surface, S::Blend { .. })).count();
+        assert_eq!((rounded.face_count(), blends), (4, 1));
+        assert!(!matches!(bound(&rounded), Ok(Some(_))), "{:?}", bound(&rounded));
+        // A mesh body has no exact face to measure.
+        let tri = [Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, 1.0)];
+        let mesh = solidcraft_kernel::mesh_body(&tri, &[[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]]).unwrap();
+        assert_eq!(bound(&mesh).unwrap(), Some(0.0));
+    }
+
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn walls_that_meet_are_found_in_a_body_without_a_record() {
+        // An L of two walls, which meet once, and a U of three: each side wall meets the floor
+        // between them, and the two side walls do not meet.
+        let ell = l_bracket();
+        let pts = [(0.0, 0.0), (40.0, 0.0), (40.0, 30.0), (38.0, 30.0), (38.0, 2.0), (2.0, 2.0), (2.0, 30.0), (0.0, 30.0)];
+        let outline = Loop2::polygon(&pts.map(|(x, y)| Vec2::new(x, y)));
+        let channel = extrude(&Plane::XY, &[Region2 { outer: outline, holes: vec![] }], 0.0, 20.0).unwrap().pop().unwrap();
+        let kind = FlatJointKind::Unread("not read".into());
+        for (part, walls) in [(&ell, 2), (&channel, 3)] {
+            let pairs = analyze(part, &opts(5.0)).unwrap().pairs;
+            assert_eq!(pairs.len(), walls);
+            let found = meeting_anywhere(part, &pairs, &kind);
+            // The floor is the wall whose faces lie at y = 0 and y = 2.
+            let floor = pairs.iter().position(|p| p.points.iter().all(|at| at[1] < 2.0 + 1e-6)).unwrap();
+            let mut meeting: Vec<Vec<usize>> = found.iter().map(|j| j.pairs.clone()).collect();
+            meeting.sort();
+            let want: Vec<Vec<usize>> = (0..walls).filter(|w| *w != floor).map(|w| vec![w.min(floor), w.max(floor)]).collect();
+            assert_eq!(meeting, want);
+            // The same joints in the same order, and the record is never asked for.
+            let held = no_record::hold(part);
+            assert_eq!(meeting_anywhere(&held, &pairs, &kind), found);
+            assert_eq!(held.held_record_reads(), Some((false, 0)));
         }
     }
 
