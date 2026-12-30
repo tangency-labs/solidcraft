@@ -1433,6 +1433,90 @@ fn a_restarted_3d_line_tool_keeps_the_axis_snaps_of_its_chain() {
     assert_eq!(held_along(&h, sketch), ids.into_iter().map(|id| (id, Axis::X)).collect::<Vec<_>>());
 }
 
+/// Draws with 3D Line through `path`, each leg along an axis, then clicks `past` px beyond `meets`
+/// as the leg to it runs on screen (short of it when negative), and finishes. Gives the ends of the
+/// segments drawn.
+fn draw_axis_legs(h: &mut crate::scenario::Harness, sketch: u64, path: &[[f64; 3]], meets: [f64; 3], past: f32) -> Vec<[Vec3; 2]> {
+    h.app.start("sketch.line3d");
+    h.frames(2);
+    let at = |h: &crate::scenario::Harness, p: [f64; 3]| {
+        let view = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+        view.to_screen(Vec3::new(p[0], p[1], p[2])).unwrap()
+    };
+    for p in path {
+        let pos = at(h, *p);
+        let _ = click_at(h, pos);
+    }
+    let (from, to) = (at(h, *path.last().unwrap()), at(h, meets));
+    let _ = click_at(h, to + (to - from).normalized() * past);
+    h.step(&json!({"key": "Escape"})).unwrap();
+    let state = crate::open_meshing::session_world(&h.app.session);
+    state.sketch(sketch).unwrap().sketch.wires.iter().map(|w| [w.fit[0], w.fit[1]]).collect()
+}
+
+/// #44778: a 3D Line held to an axis lands on the face it comes back to while the cursor is near
+/// where they meet, short of it or past it, and stays held along the axis. Farther past, it goes on
+/// through the face. The box's front face is y = 0.
+#[test]
+fn a_3d_line_along_an_axis_lands_on_the_face_it_meets() {
+    use solidcraft_engine::sketch::Axis;
+    let path = [[12.5, 0.0, 6.5], [12.5, -4.0, 6.5], [16.5, -4.0, 6.5]];
+    for (past, lands) in [(-6.0, true), (6.0, true), (25.0, false)] {
+        let (mut h, sketch) = box_and_3d_sketch("AxisOntoFace");
+        let legs = draw_axis_legs(&mut h, sketch, &path, [16.5, 0.0, 6.5], past);
+        assert_eq!(legs.len(), 3, "{past} px: {:?}", status(&h));
+        // The first leg leaves the face it starts on.
+        assert!(legs[0][0].y.abs() < 1e-9 && (legs[0][1].y + 4.0).abs() < 1e-3, "{past} px: {:?}", legs[0]);
+        let [from, to] = legs[2];
+        assert!(from.dist(Vec3::new(16.5, -4.0, 6.5)) < 1e-3, "{past} px: {from:?}");
+        assert!((to.x - from.x).abs() < 1e-9 && (to.z - from.z).abs() < 1e-9, "{past} px: {from:?} {to:?}");
+        if lands {
+            assert!(to.y.abs() < 1e-9, "{past} px: {to:?} is not on the face");
+        } else {
+            assert!(to.y > 0.1, "{past} px: {to:?} did not go on through the face");
+        }
+        let held: Vec<Axis> = held_along(&h, sketch).into_iter().map(|(_, axis)| axis).collect();
+        assert_eq!(held, vec![Axis::X, Axis::Y, Axis::Y], "{past} px");
+    }
+}
+
+/// #44778: on a round face the line lands on the exact cylinder, not on a facet of its display
+/// mesh. With radius 10 about Z and the line at x, the front of the cylinder is at
+/// y = -sqrt(100 - x^2). A short first leg off the round face is not pulled back onto it.
+#[test]
+fn a_3d_line_along_an_axis_lands_on_a_round_face_exactly() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.cylinder", json!({"radius":10,"height":20,"base":[0,0,0],"operation":"new"})).unwrap();
+    let sketch = h.app.run("sketch.create", json!({"plane":"XY","name":"AxisOntoRound"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.options", json!({"sketch_3d":true})).unwrap();
+    h.app.session.visibility.origin_hidden = Some(true);
+    h.call("ui.view", json!({"view":"home"}));
+    h.call("ui.view", json!({"view":"fit"}));
+    h.frames(3);
+    let front = |x: f64| -(100.0 - x * x).sqrt();
+    let path = [[2.0, front(2.0), 13.0], [2.0, -16.0, 13.0], [6.0, -16.0, 13.0]];
+    let legs = draw_axis_legs(&mut h, sketch, &path, [6.0, front(6.0), 13.0], 6.0);
+    assert_eq!(legs.len(), 3, "{:?}", status(&h));
+    let [from, to] = legs[2];
+    assert!((to.x - from.x).abs() < 1e-9 && (to.z - from.z).abs() < 1e-9, "{from:?} {to:?}");
+    assert!((to.y - front(to.x)).abs() < 1e-6, "{to:?} is not on the cylinder, whose front is at y = {}", front(to.x));
+
+    // From the same start, a click 8 px out along Y: the leg is as long as it was drawn.
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.app.start("sketch.line3d");
+    h.frames(2);
+    let view = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+    let [start, out] = [path[0], path[1]].map(|p| view.to_screen(Vec3::new(p[0], p[1], p[2])).unwrap());
+    let _ = click_at(&mut h, start);
+    let _ = click_at(&mut h, start + (out - start).normalized() * 8.0);
+    h.step(&json!({"key": "Escape"})).unwrap();
+    let state = crate::open_meshing::session_world(&h.app.session);
+    let wires = &state.sketch(sketch).unwrap().sketch.wires;
+    assert_eq!(wires.len(), 1, "{:?}", status(&h));
+    let [a, b] = [0, 1].map(|k| view.to_screen(wires[0].fit[k]).unwrap());
+    assert!((a.distance(b) - 8.0).abs() < 0.5, "the leg shows {} px long", a.distance(b));
+}
+
 /// Two lines along the box's top, both ending at x = 20 and running on along +X. The ends are
 /// 10 mm apart, so the blend's inner control points are 10/3 mm beyond each end along +X.
 #[test]

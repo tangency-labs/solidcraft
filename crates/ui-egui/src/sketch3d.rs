@@ -9,8 +9,10 @@
 //! YZ and ZX. Until Tab is pressed it is parallel to the sketch plane.
 //! Near the X, Y or Z line through its last point (the axes of the sketch's 3D space), the 3D
 //! Line tool's next point snaps onto that line, and the segment is made with an Along Axis
-//! constraint on it. Points, vertices and edges under the cursor come first, and the
-//! suppress-snap keys turn the axis snap off.
+//! constraint on it. Where that line meets the face under the cursor, the point lands on the face
+//! while the cursor is near the meeting, and goes on along the line past it (#44778). Points,
+//! vertices and edges under the cursor come first, and the suppress-snap keys turn the axis snap
+//! off.
 //! A drawn 3D point drags in the plane of the view (the plane through the point that faces the
 //! camera), as the centre ball of Move/Copy's triad does, so it follows the pointer from every
 //! view direction (#27651); moving along X, Y or Z is Move/Copy's job (its triad, `sketch.move`
@@ -395,12 +397,33 @@ fn axis_point(app: &SolveApp, proj: &Proj, pos: Pos2, last: Vec3) -> Option<(Vec
         .into_iter()
         .filter_map(|(label, axis)| {
             let p = cad_geom::vec_geom::axis_line_nearest_ray(last, axis, o, d, AXIS_END_ON, AXIS_SPAN)?;
-            let s = proj.to_screen(p)?;
-            let gap = cad_geom::dimension::screen_distance([s.x.into(), s.y.into()], [pos.x.into(), pos.y.into()]);
+            let gap = screen_gap(proj, p, pos)?;
             (gap < f64::from(AXIS_REACH) && p != last).then_some((gap, p, label))
         })
         .min_by(|a, b| a.0.total_cmp(&b.0))
         .map(|(_, p, label)| (p, label))
+}
+
+/// How far `p` shows from the screen point `pos` (screen px).
+fn screen_gap(proj: &Proj, p: Vec3, pos: Pos2) -> Option<f64> {
+    let s = proj.to_screen(p)?;
+    Some(cad_geom::dimension::screen_distance([s.x.into(), s.y.into()], [pos.x.into(), pos.y.into()]))
+}
+
+/// Where the axis line through `on`, the point [`axis_point`] found on the axis labelled `label`,
+/// meets the model face under the cursor, on the face's exact surface. None when that is
+/// [`AXIS_REACH`] or more from the cursor, so the line can still be drawn on through the face, and
+/// when it is within [`AXIS_REACH`] of `last`: a line that starts on the face leaves it freely.
+fn axis_meets_face(app: &SolveApp, proj: &Proj, pos: Pos2, last: Vec3, on: Vec3, label: &str) -> Option<Vec3> {
+    let axis = axis_dir(app, label)?;
+    let (body, index) = pick_3d(app, proj, pos).into_iter().find_map(|h| match h {
+        Hit::Face { body, index, .. } => Some((body, index)),
+        _ => None,
+    })?;
+    let st = crate::open_meshing::session_world(&app.session);
+    let at = st.body(&body)?.body.face_line_hit(index, on, axis).ok().flatten()?;
+    let reach = f64::from(AXIS_REACH);
+    (screen_gap(proj, at, pos)? < reach && screen_gap(proj, at, proj.to_screen(last)?)? >= reach).then_some(at)
 }
 
 /// The 3D point under the cursor and what it snapped to: a drawn 3D point, a model vertex, a
@@ -523,7 +546,7 @@ fn last_placed(app: &SolveApp) -> Option<Vec3> {
 
 /// The point `cmd`'s tool takes under the cursor: [`point_at`]'s snap, or where that snaps to
 /// nothing, the point of the tool's [`drawing_plane`]. The 3D Line tool also snaps to an axis
-/// through its last point.
+/// through its last point, and along it to the face under the cursor.
 fn tool_point(app: &SolveApp, cmd: &str, proj: &Proj, pos: Pos2) -> Option<(Vec3, &'static str)> {
     let snapped = point_at(app, proj, pos);
     if !free_tool(cmd) {
@@ -533,9 +556,11 @@ fn tool_point(app: &SolveApp, cmd: &str, proj: &Proj, pos: Pos2) -> Option<(Vec3
     // point; then a face or the drawing plane.
     if cmd == LINE3D
         && snapped.is_none_or(|(_, label)| matches!(label, "Plane" | "Face"))
-        && let Some(on_axis) = chained(cmd).and_then(|last| axis_point(app, proj, pos, last))
+        && let Some(last) = chained(cmd)
+        && let Some((on, axis)) = axis_point(app, proj, pos, last)
     {
-        return Some(on_axis);
+        let face = snapped.filter(|(_, label)| *label == "Face").and_then(|_| axis_meets_face(app, proj, pos, last, on, axis));
+        return Some((face.unwrap_or(on), axis));
     }
     if snapped.is_some_and(|(_, label)| label != "Plane") {
         return snapped;
