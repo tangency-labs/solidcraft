@@ -6147,7 +6147,7 @@ mod tests {
     /// short of the two carried on is the one that rests on both ends. The first four were refused there;
     /// the next five came out up to 0.59 mm³ too large, with the shorter one carried on. The next was too
     /// large by 0.0014 mm³ before, for the block on its end. The last three are short by enough for a ledge
-    /// whichever is carried on, and are refused.
+    /// whichever is carried on: they were refused, and rest on both ends too now (#44976).
     #[test]
     fn a_round_a_hair_too_large_for_both_faces_carries_on_the_less_short_one() {
         // radius, wall, floor, length, whether a block stands on the far end
@@ -6162,9 +6162,11 @@ mod tests {
             (5.0, 4.999_933, 4.981_27, 19.546, true),
             (2.0, 1.999_982_4, 1.993_912_8, 6.143, false),
             (3.9462, 3.930_711_6, 3.945_889_1, 11.309, true),
+            (10.0, 9.99, 9.9, 20.0, false),
+            (10.0, 9.9, 9.99, 20.0, false),
+            (25.0, 24.95, 24.95, 60.0, false),
         ];
-        let refused = [(10.0, 9.99, 9.9, 20.0, false), (10.0, 9.9, 9.99, 20.0, false), (25.0, 24.95, 24.95, 60.0, false)];
-        for (fits, (r, high, wide, long, block)) in built.map(|p| (true, p)).into_iter().chain(refused.map(|p| (false, p))) {
+        for (r, high, wide, long, block) in built {
             let b = 1.5 * r;
             let outline = [(0.0, 0.0), (b + wide, 0.0), (b + wide, b), (b, b), (b, b + high), (0.0, b + high)];
             let outline: Vec<Vec2> = outline.iter().map(|p| Vec2::new(p.0, p.1)).collect();
@@ -6177,15 +6179,63 @@ mod tests {
             let case = format!("radius {r}, wall {high}, floor {wide}, length {long}");
             match fillet_removing(&body, &[Vec3::new(b, b, 0.5 * long)], r, FilletTurn::Mitre) {
                 Ok((out, _)) => {
-                    assert!(fits, "{case}: built");
                     // the triangle of the corner and the two ends, less the ball's segment over it
                     let half = ((high * high + wide * wide).sqrt() / (2.0 * r)).det_asin();
                     let full = long * (0.5 * high * wide - r * r * (half - half.det_sin() * half.det_cos()));
                     let added = crate::measure(&out).unwrap().volume - crate::measure(&body).unwrap().volume;
                     assert!((added - full).abs() < 1e-5, "{case}: added {added} of {full}");
                 }
-                Err(e) => assert!(!fits && matches!(e, KernelError::TooLarge(_)), "{case}: {e:?}"),
+                Err(e) => panic!("{case}: {e:?}"),
             }
+        }
+    }
+
+    /// The L of #44976: the outline (0, 0) (15 + a, 0) (15 + a, 15) (15, 15) (15, 15 + b) (0, 15 + b),
+    /// 20 high, with the inside edge at (15, 15) rounded at 10.
+    fn l_corner_rounded(a: f64, b: f64) -> (Body, Result<Body>) {
+        let outline = [(0.0, 0.0), (15.0 + a, 0.0), (15.0 + a, 15.0), (15.0, 15.0), (15.0, 15.0 + b), (0.0, 15.0 + b)];
+        let outline: Vec<Vec2> = outline.iter().map(|p| Vec2::new(p.0, p.1)).collect();
+        let body =
+            crate::build::extrude(&Plane::XY, &[Region2 { outer: Loop2::polygon(&outline), holes: vec![] }], 0.0, 20.0).unwrap().pop().unwrap();
+        let rounded = fillet_removing(&body, &[Vec3::new(15.0, 15.0, 10.0)], 10.0, FilletTurn::Mitre).map(|(out, _)| out);
+        (body, rounded)
+    }
+
+    /// #44976: a round of 10 in the inside corner of an L whose legs are both shorter than 10, by a
+    /// hair or by half a millimetre, rests on the outer edges of both legs. The volumes are by hand:
+    /// the L less nothing, plus the triangle of the corner and the two edges less the ball's segment
+    /// over it. 0.77.0 built only the first two (with the 9.999 leg carried on, 4e-9 mm³ off), 0.78.0
+    /// left a ledge of 0.001 mm on them, and they were refused after that. Both legs' faces are gone:
+    /// one face fewer than the L has, so nothing is left beside the round, however narrow.
+    #[test]
+    fn a_round_larger_than_both_legs_of_an_l_rests_on_both_their_outer_edges() {
+        let rows = [
+            (9.999, 9.86, 10_886.709_493_037_148),
+            (9.86, 9.999, 10_886.709_493_054_954),
+            (9.5, 9.5, 10_624.594_339_241_44),
+            (9.86, 9.86, 10_844.820_650_883_066),
+            (9.99, 9.999, 10_925.902_663_981_698),
+            (9.999, 9.999, 10_928.603_653_208_891),
+        ];
+        for (a, b, want) in rows {
+            let (body, rounded) = l_corner_rounded(a, b);
+            let out = rounded.unwrap_or_else(|e| panic!("legs {a} and {b}: {e}"));
+            let got = crate::measure(&out).unwrap().volume;
+            assert!((got - want).abs() < 1e-6, "legs {a} and {b}: {got}, want {want}");
+            assert_eq!(out.face_count(), body.face_count() - 1, "legs {a} and {b}: a face is left beside the round");
+            assert!(out.validity().is_empty(), "legs {a} and {b}: {:?}", out.validity());
+        }
+    }
+
+    /// Beside #44976: where one leg of the L is as long as the round or longer, the ball rests on
+    /// the shorter leg's outer edge and on the longer leg's face, as since #43347. By hand.
+    #[test]
+    fn a_round_larger_than_one_leg_of_an_l_still_rests_on_that_leg_s_edge_alone() {
+        for (a, b, want) in [(9.99, 10.0, 10_926.202_673_871_52), (9.999, 10.5, 11_078.903_663_205_77)] {
+            let (_, rounded) = l_corner_rounded(a, b);
+            let out = rounded.unwrap_or_else(|e| panic!("legs {a} and {b}: {e}"));
+            let got = crate::measure(&out).unwrap().volume;
+            assert!((got - want).abs() < 1e-6, "legs {a} and {b}: {got}, want {want}");
         }
     }
 
@@ -9238,11 +9288,12 @@ mod tests {
         crate::chamfer(&body, &pick, named).unwrap_or_else(|e| panic!("{named}: {e}"));
     }
 
-    /// An L-bracket with 35 mm inside legs rounded at r = 36 (past both inside faces) must stay
-    /// refused with SMLib's largest fitting radius (34.9), rather than carrying one face on and
-    /// rolling onto the other's sharp top edge; at r = 35 it fits both faces exactly.
+    /// An L-bracket with 35 mm inside legs rounded at r = 36 (past both inside faces) rests on the
+    /// sharp outer edges of both (#44976), 1.57 degrees past each face: never one face carried on
+    /// and the ball rolled onto the other's edge alone, which left a ledge. It was refused naming
+    /// 34.9 before. At r = 35 it fits both faces exactly.
     #[test]
-    fn an_l_bracket_inside_bend_past_both_faces_is_refused() {
+    fn an_l_bracket_inside_bend_past_both_faces_rests_on_both_outer_edges() {
         let foot = crate::box_solid(Vec3::ZERO, Vec3::new(40.0, 20.0, 5.0)).unwrap();
         let wall = crate::box_solid(Vec3::ZERO, Vec3::new(5.0, 20.0, 40.0)).unwrap();
         let bracket = crate::boolean(&foot, &wall, crate::BoolOp::Union).unwrap().unwrap();
@@ -9250,11 +9301,13 @@ mod tests {
         let (fit, _) = fillet_removing(&bracket, &pick, 35.0, FilletTurn::Mitre).unwrap();
         let want = 7500.0 + 20.0 * (1.0 - std::f64::consts::FRAC_PI_4) * 35.0 * 35.0;
         assert!((crate::measure(&fit).unwrap().volume - want).abs() < 1e-6);
-        let err = fillet_removing(&bracket, &pick, 36.0, FilletTurn::Mitre).unwrap_err();
-        match err {
-            KernelError::TooLarge(why) => assert!(why.contains("34.9"), "{why}"),
-            other => panic!("expected TooLarge naming 34.9, got {other:?}"),
-        }
+        let (past, _) = fillet_removing(&bracket, &pick, 36.0, FilletTurn::Mitre).unwrap();
+        // the triangle of the corner and the two edges, less the ball's segment over it
+        let half = (35.0 * std::f64::consts::SQRT_2 / 72.0).det_asin();
+        let want = 7500.0 + 20.0 * (0.5 * 35.0 * 35.0 - 36.0 * 36.0 * (half - half.det_sin() * half.det_cos()));
+        let got = crate::measure(&past).unwrap().volume;
+        assert!((got - want).abs() < 1e-6, "{got}, want {want}");
+        assert_eq!(past.face_count(), bracket.face_count() - 1);
     }
 
     /// Part of #31631: rounding the foot of the larger of two overlapping `solid.cylinder` bosses
