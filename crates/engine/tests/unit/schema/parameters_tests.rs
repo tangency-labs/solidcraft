@@ -20,7 +20,7 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<ParamMoveParams>(), &["after", "before", "name"]);
     assert_keys(
         input_schema_for::<ParamChangeParams>(),
-        &["changes", "comment", "delete", "expression", "favorite", "name", "new_name", "unit", "value"],
+        &["changes", "comment", "delete", "expression", "favorite", "name", "new_name", "repair", "unit", "value"],
     );
     assert_keys(input_schema_for::<ParamListParams>(), &["favorites", "filter", "include_user_groups"]);
     assert_keys(input_schema_for::<ParamUsersParams>(), &["name"]);

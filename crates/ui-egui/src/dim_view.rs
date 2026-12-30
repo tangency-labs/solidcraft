@@ -2857,9 +2857,7 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
         let failing = source.report.failing.contains(&c.id);
         let col = if failing {
             crate::viewport::Conflict::glyph_colour(app, &tk)
-        } else if is_sel(&c.id) || hover.as_deref() == Some(c.id.as_str()) {
-            tk.accent
-        } else if !is_draft && involved.contains(&c.id) {
+        } else if is_sel(&c.id) || hover.as_deref() == Some(c.id.as_str()) || (!is_draft && involved.contains(&c.id)) {
             tk.accent
         } else if !is_draft && held.contains(c.id.as_str()) {
             // A group holds it: kept, not solved, until the group is ungrouped.
