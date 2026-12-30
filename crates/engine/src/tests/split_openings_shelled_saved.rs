@@ -193,7 +193,8 @@ fn a_shell_builds_where_two_cubics_meet_off_tangent() {
 /// saved the extrusion unshelled: ten times its section, which is 346.5 for the tangent outline
 /// (half the sum of the cross products along it) less the 0.075195 of `loses_between`.
 ///
-/// The design opens as saved, the note says it came out differently, and Undo shows it shelled.
+/// The design opens as saved, then shelled, the note naming the shell and the body, and Undo shows
+/// it as saved.
 #[test]
 fn a_shell_off_tangent_refused_by_0_69_0_builds_when_its_design_is_opened() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/shell-spline-joint-0.69.0.sc");
@@ -205,10 +206,10 @@ fn a_shell_off_tangent_refused_by_0_69_0_builds_when_its_design_is_opened() {
     assert!(refused(&s).is_some(), "0.69.0 refused it");
     let said = s.settle_recheck(true).join(" ");
     assert_eq!(refused(&s), None, "it builds now");
-    assert!(said.contains("Body1 came out differently"), "{said}");
-    holds(&mut s, "kept as saved", &saved);
-    run(&mut s, "edit.undo", json!({}));
+    assert!(said.contains("Shell1 failed when this design was saved") && said.contains("so Body1 is shown as rebuilt"), "{said}");
     let (least, most) = loses_between([20.9869, 7.5174], 2.0);
     let lost = shelled_volume([21.0, 7.5], 2.0) - volume(&mut s);
     assert!(lost > least && lost < most, "rebuilt: lost {lost}, not in {least}..{most}");
+    run(&mut s, "edit.undo", json!({}));
+    holds(&mut s, "Undo: as saved", &saved);
 }
