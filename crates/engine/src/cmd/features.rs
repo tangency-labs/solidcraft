@@ -403,7 +403,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&HOLE_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
         .params(concat!(
-            "position: [x,y,z] (numbers, or length expressions the hole follows) on a face of a body: the hole starts at that face, its depths are measured from it, and material above it (a body over it, a taller wall beside it) is left standing; an outside position with a direction and a depth or to moves along the direction to the first face hit, and depths including cb_depth are measured from that face (the reply says how far it moved); a position on no face is otherwise refused; from_position?: bool (default false; start at position itself, measuring depths from there, with no run-on above it; give a direction, and omit to; refused when position is already on a face) | sketch + points: [sketch point ids] (one hole each, perpendicular to the sketch, into the material on whichever side of the sketch plane it is) | sketch alone (every sketch point: standalone points and circle centres); ",
+            "position: [x,y,z] (numbers, or length expressions the hole follows) on a face of a body: the hole starts at that face, its depths are measured from it, and material above it (a body over it, a taller wall beside it) is left standing; an outside position with a direction and a depth or to moves along the direction to the first face hit, and depths including cb_depth are measured from that face (the reply says how far it moved); a position on no face is otherwise refused; or {point: [x,y,z], face: name, body: name}, a place picked on a named face before a change that moved it: the hole starts straight across from it on the face as it is now; from_position?: bool (default false; start at position itself, measuring depths from there, with no run-on above it; give a direction, and omit to; refused when position is already on a face) | sketch + points: [sketch point ids] (one hole each, perpendicular to the sketch, into the material on whichever side of the sketch plane it is) | sketch alone (every sketch point: standalone points and circle centres); ",
             "flip?: bool (sketch points: drill to the other side); ",
             "single?: bool (with one sketch point: a Single hole that follows the point, drilled into the face there); ",
             "direction?: [x,y,z], each a number or an expression with no unit (\"-sin(t)\") the hole follows as the parameters change (default: into the face, against its outward normal; where faces of several bodies meet there, the face of a body in `targets`; one that leaves the face is kept: the hole removes nothing and says so; ignored with sketch points unless single); ",
@@ -411,9 +411,9 @@ pub static COMMANDS: &[CommandSpec] = &[
             "allowance?: length expr (default none; may be negative: added to the diameter the hole has without it, the given one, the clearance's or the thread's drill, so one parameter can make every hole a printer's allowance larger while it stays an M3 clearance or tapped hole; a recess `head` sizes grows by it too, one given keeps its size; not with modeled); ",
             "head?: \"ISO 4762\" (socket head) | \"ISO 7380-1\" (button head) | \"ISO 10642\" (countersunk head) (with clearance: the recess the screw's head sits in. A cap screw's: a counterbore, so type defaults to counterbore; its diameter is the head's dk plus head_gap each side, its depth the head's k plus head_gap; a cb_diameter or cb_depth given keeps its value. A countersunk head's: a countersink, so type defaults to countersink; 90° unless cs_angle is given, its diameter the head's dk plus head_gap each side, so the head sits head_gap below the face; a cs_diameter given keeps its value; not with a clearance given as a text parameter, which the recess would not follow); ",
             "head_gap?: length (default 0.5 mm; an expression with parameters is kept, so the recess follows them); ",
-            "depth? (default through all; measured from the snapped entry face by default, not from `position`: the face it enters, or for a sketch point inside a body the sketch plane; with measure_from: \"position\", from `position` itself along the hole's axis) | to?: [x,y,z] (To Object: drill to that face or point), or a plane or point the hole follows when it moves: {plane: XY|name} or a plane's name (drills to where the hole's axis meets it; a plane the hole runs along is refused), {construct_point: name} or a sketch point {sketch, point} (drills level with it, along the axis); ",
+            "depth? (default through all; measured from the snapped entry face by default, not from `position`: the face it enters, or for a sketch point inside a body the sketch plane; with measure_from: \"position\", from `position` itself along the hole's axis) | to?: [x,y,z] (To Object: drill to that face or point; or {point: [x,y,z], face|edge|vertex: name, body: name}, a place picked there before a change that moved it), or a plane or point the hole follows when it moves: {plane: XY|name} or a plane's name (drills to where the hole's axis meets it; a plane the hole runs along is refused), {construct_point: name} or a sketch point {sketch, point} (drills level with it, along the axis); ",
             "measure_from?: \"entry_face\" (default) | \"position\" (where `depth`, `cb_depth` start: the face the hole enters, or the explicit `position` along the axis, which may then lie above the face (the depths reach that much less far into the material) or inside the body (that much further), with `direction` given for a position off every face; a depth that would end at or above the entry face is refused; `thread_depth` still counts from the wall's entry; with `to` the hole ends at the To Object and cb_depth is still measured from position; among several bodies the entry is the nearest face the axis meets from the position; not with `references`); ",
-            "references?: [{edge: [x,y,z] on a straight edge of the face, distance: expr}] (at most two; the centre goes that far from each edge's line, in the face's plane, and follows the edges; with a numeric position only), or [{circle: [x,y,z] on a circle or arc edge, offset?: [x,y] lengths}] (the only reference: the centre goes on the circle's centre, put on the hole's face (the circle may lie at another height), moved X and Y square to its axis (X along world X projected, else world Y), and follows the edge); ",
+            "references?: [{edge: [x,y,z] on a straight edge of the face, distance: expr}] (at most two; the centre goes that far from each edge's line, in the face's plane, and follows the edges; with a numeric position only), or [{circle: [x,y,z] on a circle or arc edge, offset?: [x,y] lengths}] (the only reference: the centre goes on the circle's centre, put on the hole's face (the circle may lie at another height), moved X and Y square to its axis (X along world X projected, else world Y), and follows the edge); edge and circle also take {point: [x,y,z], edge: name, body: name}; ",
             "type?: simple|drilled|counterbore|countersink; ",
             "tip_angle?; ",
             "cb_diameter?, cb_depth? (measured from the same place as depth: the snapped entry face by default, `position` with measure_from), bridge?: length (counterbore: two 3D-printing bridge layers this thick below its floor, a slot along X then a square; e.g. 0.2 mm); ",
@@ -422,7 +422,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "thread?: the tapped thread's designation as the thread service reads it, of any of its series: \"M6\", \"M7x0.9\", \"1/4-20 UNC\", \"1/4-32 UNEF\", \"1/4-20 BSW\", \"G 1/4\", \"Rp 1/4\", \"Rc 1/4\", \"1/4-18 NPT\", \"Pg 9\", \"Tr20x4\", \"1/2-10 ACME\", or a custom thread off the standards' lists, \"Custom <d>x<P>x<angle>\" for a V (20 to 90 degrees) or \"Custom <symbol><d>x<P>\" for Tr, Acme, S, Butt or Square, in mm (\"Custom 10x1.5x60\", \"Custom Tr20x2.5\"), drilled to its basic minor diameter (cosmetic unless modeled; a designation without a class suffix: the class is `thread_class`); ",
             "series?: the series the thread is of, by its key (iso_metric_coarse, iso_metric_fine, mj, unc, unf, unef, un_constant_pitch, uns, unj, npt, nptf, npsm, npsl, npsh, bspp_g, bspt_r, pg, acme, stub_acme, trapezoidal, square, buttress_metric, buttress_inch, whitworth_bsw, whitworth_bsf, ba, knuckle, sti_inch, sti_metric, camera_filter, custom) or the catalogue's name for it (\"UNC\", \"Whitworth BSW\", \"Custom\"); with it the designation must name a thread of that series; needs thread; ",
             "hand?: right|left (the tapped thread's hand; default right; needs thread); ",
-            "thread_class?: the tapped thread's tolerance class, saved for drawings, bounding a `diameter` given (within its minor diameter limits) and, with modeled, the size the thread is made at (the middle of its tolerances): one of the internal classes the thread service gives the thread (ISO metric: 4H, 5G, 5H, 6G, 6H, 7G, 7H, 8G or 8H where ISO 965 gives the size them; Unified: 2B and 3B, and 1B for UNC and UNF from 1/4 in; Acme: 2G, 3G, 4G and, from 1/2 in, 2C to 6C); a thread the service gives no class (G, Rp, Rc, NPT, Pg, BA, the knuckle thread) takes none; empty for none; needs thread); thread_depth?: positive length independent of drill depth (default: full useful cylindrical wall; a depth past the wall it reaches threads that whole wall, with a warning); ",
+            "thread_class?: the tapped thread's tolerance class, saved for drawings, bounding a `diameter` given (within its minor diameter limits) and, with modeled, the size the thread is made at (the middle of its tolerances): one of the internal classes the thread service gives the thread (ISO metric: 4H, 5G, 5H, 6G, 6H, 7G, 7H, 8G or 8H where ISO 965 gives the size them; Unified: 2B and 3B, and 1B for UNC and UNF from 1/4 in; Acme: 2G, 3G, 4G and, from 1/2 in, 2C to 6C); a G or Rp hole takes internal, the one tolerance its standard gives it (ISO 228-1, ISO 7-1), with no class letter, made at its middle when modelled; a thread the service gives no class (Rc, NPT, Pg, BA, the knuckle thread) takes none; empty for none; needs thread); thread_depth?: positive length independent of drill depth (default: full useful cylindrical wall; a depth past the wall it reaches threads that whole wall, with a warning); ",
             "modeled?: bool (needs thread: the tapped thread cut into the wall as solid.thread's modelled one, the hole drilled at the thread's minor diameter (the middle of thread_class's limits, else the basic one), its drill point where the tap drill's is (a taper thread's hole stays at its drill), then the groove between its teeth, the thread service's (at the middle of the class with one); a knuckle thread is refused, its round form being no polygon: it is cosmetic only; default false: listed only); ",
             "ease_out?: expr|standard|short (modelled tapped threads: the inner end, towards the bottom, fades out over this length, ISO 3508's runout, standard 2.5 P, short 1.25 P; without it the groove stops square at thread_depth, or clear of a blind hole's bottom); ",
             "targets?: [body] (the bodies to drill; holes at the points of a sketch on a body's face default to that body, found along the holes' direction on it alone; explicit targets or participants override, [\"*\"] every body); ",
@@ -488,7 +488,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "shared options apply to every face, automatic size fits each independently; ",
             "cosmetic replies include threads for faces and retain thread as the first; ",
             "series?: the thread's series, by its key (iso_metric_coarse, iso_metric_fine, mj, unc, unf, unef, un_constant_pitch, uns, unj, npt, nptf, npsm, npsl, npsh, bspp_g, bspt_r, pg, acme, stub_acme, trapezoidal, square, buttress_metric, buttress_inch, whitworth_bsw, whitworth_bsf, ba, knuckle, sti_inch, sti_metric, camera_filter, custom) or the catalogue's name for it (\"UNC\", \"Whitworth BSW\", \"Stub Acme\", \"Custom\"); without a designation the face is sized from the series' catalogue sizes (custom lists none: it needs its designation); with one the designation must name a thread of that series (default: the series the designation names, else iso_metric_coarse); ",
-            "class?: the thread's tolerance class: one the thread service gives the thread on the face's side (a shaft's 6g or 2A, a hole's 6H or 2B); a modelled thread is made at the middle of its tolerances, a cosmetic one carries it for drawings; a class the designation writes after the size (\"1/4-20 UNC-2A\", \"M8x1-6g\") is its class too, and the two must agree; a thread the service gives no class takes none; needs designation; ",
+            "class?: the thread's tolerance class: one the thread service gives the thread on the face's side (a shaft's 6g or 2A, a hole's 6H or 2B); a modelled thread is made at the middle of its tolerances, a cosmetic one carries it for drawings; a class the designation writes after the size (\"1/4-20 UNC-2A\", \"M8x1-6g\") is its class too, and the two must agree; a side whose standard gives it one tolerance with no class letter takes it as internal or external (a G or Rp hole: internal), none for a taper thread; a thread the service gives no class takes none; needs designation; ",
             "designation?: the size, as the thread service reads it, of any series, kept as given: metric \"M8\", \"M8x1\", a custom \"M7x0.9\", \"M16xPh3P1.5\" (lead 3, pitch 1.5), \"M8x1-LH\" (left-handed); Unified \"1/4-20 UNC\", \"1/4-20 UNC-2A\" (with its class), \"#10-32 UNF\", \"0.390-27 UNS\"; Whitworth \"1/4 BSW\" or \"1/4-20 BSW\", \"7/32 BSF\", \"2BA\"; pipe \"G 1/2\", \"R 1/2\" (external taper), \"Rc 1/2\" (internal taper), \"Rp 1/2\" (internal parallel), \"1/2-14 NPT\", \"Pg 9\"; power \"Tr20x4\", \"Tr40x14(P7)\", \"1/2-10 ACME\", \"1/2-10 Stub ACME\", \"S20x4\", \"2.5-8 BUTT\"; the knuckle thread \"Rd 40 x 1/6\" (cosmetic only: its round form is no polygon to cut); a custom thread off the standards' lists, series custom, \"Custom <d>x<P>x<angle>\" in mm and degrees for a V (a symmetric V, ISO 68-1's construction at 20 to 90 degrees), or \"Custom <symbol><d>x<P>\" in mm for Tr (30 degrees, ISO 2904), Acme (29 degrees, ASME B1.5), S (3/30 degree buttress, DIN 513), Butt (7/45 degree buttress) or Square, in any case (\"Custom 10x1.5x60\", \"Custom Tr20x2.5\", \"Custom Acme25.4x5.08\"), no class, its hand and starts this command's — a taper thread starts at a free end (the pipe end or the hole mouth) with its standard diameter there, and an external one runs its standard length unless `length` or `up_to` says otherwise (default: the size of the series that fits the face, from its catalogue sizes: a shaft the size whose major diameter is nearest, a hole the size whose major diameter it is (a 12 mm hole is M12) or else the size whose drill is nearest; a face past the series' largest size takes the sizes its family lists beyond it at their coarsest pitch, ISO 261's for ISO metric (a 100 mm shaft is M100x6, a 150 mm one M150x8, up to M300); a face past every size is refused); ",
             "hand?: right|left|both (default right; both: a right- and a left-handed groove crossing); ",
             "old_auto_size?: bool (an automatic size keeps the rule of designs saved before a hole was sized by its nominal diameter: a 12 mm hole is M14; set on those threads, keeps them as they were when edited); ",
@@ -544,7 +544,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&OFFSET_PLANE_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
         .params(concat!(
-            "base: XY|XZ|YZ|construction plane name or id, a planar face {face: [x,y,z], body?, index?, path?} (the plane's origin at the face's middle), or a sketch {sketch: id or name} (its plane, the origin at the middle of its geometry); ",
+            "attachment?: as sketch.create (applied after reverse); base: XY|XZ|YZ|construction plane name or id, a planar face {face: [x,y,z], body?, index?, path?} (the plane's origin at the face's middle), or a sketch {sketch: id or name} (its plane, the origin at the middle of its geometry); ",
             "offset: expr, or through: a point ref (vertex, sketch point, construction point) the plane goes through, parallel to base; ",
             "centred?: bool (a face base: false keeps the origin where the world origin falls on the face, as older Offset Planes have it); ",
             "reverse?: bool (Reverse normal: the plane faces the other way, in the same place; default false); ",
@@ -556,7 +556,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&PLANE_AT_ANGLE_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
         .params(concat!(
-            "base?: XY|XZ|YZ|construction plane name or id, or a planar face {face: [x,y,z], body?, index?, path?}. Without base the plane goes through the axis. At 0 degrees: XY brought onto an origin, construction or {origin, dir} axis (XZ when the sine of the angle to vertical is at most 1e-6); an adjacent flat face along a straight edge; perpendicular to the sketch for a 2D sketch line. Other picks need base; ",
+            "attachment?: as sketch.create (applied after reverse); base?: XY|XZ|YZ|construction plane name or id, or a planar face {face: [x,y,z], body?, index?, path?}. Without base the plane goes through the axis. At 0 degrees: XY brought onto an origin, construction or {origin, dir} axis (XZ when the sine of the angle to vertical is at most 1e-6); an adjacent flat face along a straight edge; perpendicular to the sketch for a 2D sketch line. Other picks need base; ",
             "axis: X|Y|Z|construction axis name (followed: the plane moves with the axis)|{origin, dir} (origin: [x,y,z] of numbers or length expressions, followed as the parameters change) | {edge|face: [x,y,z]} (a straight or circular edge, or a cylinder, cone or torus face: about its axis, followed as the model changes) | {sketch, curve} (a line of a sketch, followed as the sketch changes); ",
             "angle: expr; ",
             "direction_only?: bool (default false: turn about the axis as a line; true: project the axis direction onto base and turn about the line through pivot, or the base origin); ",
@@ -1729,6 +1729,9 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     // Commands speak world coordinates; the feature is authored in the active component.
     if world {
         super::component::to_active_frame(s, &mut kind);
+    }
+    if let FeatureKind::ConstructionPlane { plane } = &mut kind {
+        super::construct::attach(s, p, UNKNOWN_COMMAND, plane)?;
     }
     super::component::pin_picked_placements(s, &mut kind);
     in_design_units(s, &mut kind);
@@ -7796,6 +7799,51 @@ impl Session {
 
     /// Marker positions for an edited pattern, using the saved path placement rules.
     pub fn pattern_marker_info_for_edit(&self, command: &str, p: &Value, editing: Option<u64>) -> Result<solidcraft_doc::PatternMarkerInfo> {
+        let form = self.pattern_form(command, p, editing)?;
+        let PatternForm { features, pattern, bodies, placements, frame, state, copier } = &form;
+        if features.is_empty() && bodies.is_empty() {
+            return Ok(solidcraft_doc::PatternMarkerInfo::default());
+        }
+        let mut info =
+            solidcraft_doc::pattern_marker_info_within(&self.doc, state, self.active_component, pattern, features, bodies, placements, *copier)?;
+        for marker in &mut info.markers {
+            marker.positions = marker.positions.map(|point| solidcraft_doc::apply_point(frame, point));
+        }
+        Ok(info)
+    }
+
+    /// What a drag handle on a circular pattern's total angle, or on a Pattern on Path's spacing or
+    /// distance, moves on, in world coordinates: the axis or the path as the pattern in `p` builds
+    /// on it, a new one or an edit of `editing`. `None` where that value places no copy by itself
+    /// (one instance, even spacing) and for components on a path.
+    pub fn pattern_guide_for_edit(&self, command: &str, p: &Value, editing: Option<u64>) -> Result<Option<solidcraft_doc::PatternGuide>> {
+        use solidcraft_doc::PatternGuide;
+        let form = self.pattern_form(command, p, editing)?;
+        let PatternForm { features, pattern, bodies, placements, frame, state, copier } = &form;
+        // Copies turn about an axis alike, whatever they are of. Along a path they start where the
+        // original sits, which only features and bodies tell.
+        if command == PATH_PATTERN && features.is_empty() && bodies.is_empty() {
+            return Ok(None);
+        }
+        let guide = solidcraft_doc::pattern_guide_within(&self.doc, state, self.active_component, pattern, features, bodies, placements, *copier)?;
+        Ok(guide.map(|guide| match guide {
+            PatternGuide::Turn(mut turn) => {
+                turn.origin = solidcraft_doc::apply_point(frame, turn.origin);
+                turn.axis = solidcraft_doc::apply_vector(frame, turn.axis);
+                PatternGuide::Turn(turn)
+            }
+            PatternGuide::Run(mut run) => {
+                for (_, point) in &mut run.points {
+                    *point = solidcraft_doc::apply_point(frame, *point);
+                }
+                PatternGuide::Run(run)
+            }
+        }))
+    }
+
+    /// The pattern that `command` makes from `p`, or that it makes of `editing`, as its feature
+    /// holds it. One of components or of faces has no features or bodies.
+    fn pattern_form(&self, command: &str, p: &Value, editing: Option<u64>) -> Result<PatternForm> {
         // The preview of an edit takes a listed body that is left out for now as the edit itself
         // does (#37850), and keeps saved placements as the edit does: a copy to skip is named with
         // the placement it stands at.
@@ -7807,7 +7855,7 @@ impl Session {
             let mut trial = self.scratch();
             trial.redefining = editing;
             if placed || !listed_and_left_out(&trial, &trial.model.state()).is_empty() {
-                return trial.pattern_marker_info_for_edit(command, p, editing);
+                return trial.pattern_form(command, p, editing);
             }
         }
         let (features, mut pattern, ResolvedBodies { bodies, placements, .. }) = match command {
@@ -7816,9 +7864,6 @@ impl Session {
             PATH_PATTERN => path_pattern_input(self, p)?,
             _ => return Err(bad(command, "this command has no selectable pattern copies")),
         };
-        if features.is_empty() && bodies.is_empty() {
-            return Ok(solidcraft_doc::PatternMarkerInfo::default());
-        }
         if let Some(feature) = editing.and_then(|id| self.doc.feature(id)) {
             keep_path_pattern_placement(&feature.kind, &mut pattern);
         }
@@ -7847,7 +7892,7 @@ impl Session {
                 *expr = self.doc.with_design_unit(expr, unit).into();
             }
         }
-        let FeatureKind::Pattern { features, pattern, bodies, placements, .. } = &kind else {
+        let FeatureKind::Pattern { features, pattern, bodies, placements, .. } = kind else {
             return Err(bad(command, "the selection is not a pattern"));
         };
         // An edited Pattern's feature copies are planned on the model as it is just before it, with
@@ -7860,13 +7905,22 @@ impl Session {
             Some(id) if copier.is_some() => self.model.state_before(id),
             _ => self.model.state(),
         };
-        let mut info =
-            solidcraft_doc::pattern_marker_info_within(&self.doc, &state, self.active_component, pattern, features, bodies, placements, copier)?;
-        for marker in &mut info.markers {
-            marker.positions = marker.positions.map(|point| solidcraft_doc::apply_point(&frame, point));
-        }
-        Ok(info)
+        Ok(PatternForm { features, pattern, bodies, placements, frame, state, copier })
     }
+}
+
+/// A pattern as its window gives it, ready to be placed ([`Session::pattern_form`]).
+struct PatternForm {
+    features: Vec<solidcraft_doc::FeatureId>,
+    pattern: solidcraft_doc::PatternKind,
+    bodies: Vec<BodyName>,
+    placements: Vec<Vec<u64>>,
+    /// The active component's place in the world, whose frame the rest is in.
+    frame: solidcraft_doc::Mat,
+    /// The model its sources are read in.
+    state: std::sync::Arc<solidcraft_doc::ModelState>,
+    /// Its place in the timeline, for an edited pattern of features.
+    copier: Option<usize>,
 }
 
 /// One direction of a rectangular pattern as the command gives it (#8523).
@@ -9118,7 +9172,7 @@ fn plane_angle(s: &mut Session, p: &Value) -> Result<Value> {
             solidcraft_doc::PlaneRef::Custom { plane: cad_values::Plane::XY }
         } else if let Some(solidcraft_doc::PlaneRef::AtAngle { base, auto_base: true, .. }) =
             s.redefining.and_then(|id| s.doc.feature(id)).and_then(|f| match &f.kind {
-                FeatureKind::ConstructionPlane { plane } => Some(plane.unreversed().0),
+                FeatureKind::ConstructionPlane { plane } => Some(plane.support().unreversed().0),
                 _ => None,
             })
         {
@@ -9347,6 +9401,17 @@ fn split_body_feature(s: &mut Session, p: &Value) -> Result<Value> {
     if s.model.state().body(&body).is_none() {
         return Err(bad(cmd, format!("no body `{body}`")));
     }
+    // An edit of a split saved with both copies of a solid its tool passes by keeps them, for what is
+    // built on them. A plane passes by nothing, so a split by one has no copies.
+    let passed_by_once = match s.redefining.and_then(|id| s.doc.feature(id)).map(|f| &f.kind) {
+        Some(FeatureKind::Split { passed_by_once: false, sketch: Some(sketch), line: Some(line), curves, extend, .. }) => {
+            *extend && curves.is_empty() && solidcraft_doc::sketch_line_plane(&s.model.state(), sketch.0, line).is_ok()
+        }
+        Some(FeatureKind::Split { passed_by_once: false, tool, tool_plane, tool_body_features, .. }) => {
+            *tool_plane || (tool.is_none() && tool_body_features.is_empty())
+        }
+        _ => true,
+    };
     let keep_name_at = opt_vec3(cmd, p, "keep_name_at")?.map(Position);
     let trim_piece = p.get("trim_piece").filter(|piece| !piece.is_null());
     if let Some(planes) = p.get("trim_planes").filter(|planes| !planes.is_null()) {
@@ -9424,6 +9489,7 @@ fn split_body_feature(s: &mut Session, p: &Value) -> Result<Value> {
                 curves: Vec::new(),
                 extend: true,
                 whole_curves: false,
+                passed_by_once,
             },
         );
     }
@@ -9508,6 +9574,7 @@ fn split_body_feature(s: &mut Session, p: &Value) -> Result<Value> {
                 curves,
                 extend,
                 whole_curves,
+                passed_by_once,
             },
         );
     }
@@ -9579,6 +9646,7 @@ fn split_body_feature(s: &mut Session, p: &Value) -> Result<Value> {
                 curves: Vec::new(),
                 extend: true,
                 whole_curves: false,
+                passed_by_once,
             },
         );
     }
@@ -9614,6 +9682,7 @@ fn split_body_feature(s: &mut Session, p: &Value) -> Result<Value> {
                 curves: Vec::new(),
                 extend: true,
                 whole_curves: false,
+                passed_by_once,
             },
         );
     }
@@ -9640,6 +9709,7 @@ fn split_body_feature(s: &mut Session, p: &Value) -> Result<Value> {
             curves: Vec::new(),
             extend: true,
             whole_curves: false,
+            passed_by_once,
         },
     )
 }

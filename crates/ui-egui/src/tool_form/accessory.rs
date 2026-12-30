@@ -109,8 +109,9 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, control: Accessory<'_>, control_
             return kit::row(ui, label, |ui| if expression { kit::focused_field(ui, text) } else { kit::focused_text_field(ui, text, "") });
         }
         Accessory::GeometryPick(pick, outcome) => super::geometry_pick::show(ui, id, pick, outcome),
-        Accessory::Readouts { namespace, secondary_label, wrapped, rows, chosen, hovered } => {
-            super::readouts::show(ui, id, namespace, secondary_label, wrapped, &rows, chosen, hovered)
+        Accessory::Readouts { namespace, secondary_label, wrapped, rows, chosen, hovered, acted } => {
+            let mut events = super::readouts::Events { chosen, hovered, acted };
+            super::readouts::show(ui, id, namespace, secondary_label, wrapped, &rows, &mut events)
         }
         Accessory::ValidatedExpression { label, value, placeholder, warning, focused } => {
             let (entered, response) = kit::checked_row(ui, label, value, placeholder, warning);
@@ -172,7 +173,9 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, control: Accessory<'_>, control_
                 }
             });
         }
-        Accessory::List { items, selected, chosen, visible_rows } => super::catalog::list(ui, id, &items, selected, chosen, visible_rows),
+        Accessory::List { items, selected, chosen, activated, visible_rows } => {
+            super::catalog::list(ui, id, &items, selected, (chosen, activated), visible_rows)
+        }
         Accessory::SavedChoice { label, display, count, with_caption, active, selected, save } => {
             *control_rect = Some(kit::row(ui, label, |ui| {
                 let mut menu = |ui: &mut egui::Ui| {

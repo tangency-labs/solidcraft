@@ -5388,6 +5388,169 @@ fn a_faceted_brep_of_poly_loops_is_a_closed_solid() {
     faces_away(&s.brep, 0, |_| [2.0, 2.0, 2.0]);
 }
 
+/// A FACETED_BREP of flat faces over `points`, each of the `cycles` counter-clockwise seen from
+/// outside: a CARTESIAN_POINT for each corner, a POLY_LOOP for each face, in a file stating
+/// `uncertainty` (mm). With `planes` each face is a FACE_SURFACE on the plane of its first three
+/// corners, otherwise a FACE, which has no surface of its own.
+fn faceted(points: &[V], cycles: &[&[usize]], planes: bool, uncertainty: f64) -> p21::Exchange {
+    let mut w = W::default();
+    let ids: Vec<u64> = points.iter().map(|&p| w.pt(p)).collect();
+    let mut faces = Vec::new();
+    for cycle in cycles {
+        let corners: Vec<u64> = cycle.iter().map(|&i| ids[i]).collect();
+        let l = w.add(format!("POLY_LOOP('',({}))", list(&corners)));
+        let bound = w.add(format!("FACE_OUTER_BOUND('',#{l},.T.)"));
+        faces.push(if planes {
+            let [p, q, r] = [points[cycle[0]], points[cycle[1]], points[cycle[2]]];
+            let x = sub3(q, p);
+            let plane = w.plane(p, crate::geom::cross(x, sub3(r, q)), x);
+            w.add(format!("FACE_SURFACE('',(#{bound}),#{plane},.T.)"))
+        } else {
+            w.add(format!("FACE('',(#{bound}))"))
+        });
+    }
+    let shell = closed_shell(&mut w, &faces);
+    let solid = w.add(format!("FACETED_BREP('facets',#{shell})"));
+    w.file_with_uncertainty(&[solid], uncertainty)
+}
+
+/// #13795: a 10 mm cube as a FACETED_BREP is one closed solid of 1000 mm³, whether its faces name
+/// their planes or are plain FACEs on the planes of their POLY_LOOPs.
+#[test]
+fn a_faceted_cube_has_the_volume_of_its_edges() {
+    let points = [
+        [0.0, 0.0, 0.0],
+        [10.0, 0.0, 0.0],
+        [10.0, 10.0, 0.0],
+        [0.0, 10.0, 0.0],
+        [0.0, 0.0, 10.0],
+        [10.0, 0.0, 10.0],
+        [10.0, 10.0, 10.0],
+        [0.0, 10.0, 10.0],
+    ];
+    let cycles: [&[usize]; 6] = [&[0, 3, 2, 1], &[4, 5, 6, 7], &[0, 1, 5, 4], &[1, 2, 6, 5], &[2, 3, 7, 6], &[3, 0, 4, 7]];
+    for planes in [true, false] {
+        let s = one_solid(&faceted(&points, &cycles, planes, 1e-7));
+        assert_eq!(counts(&s.brep), [2, 1, 6, 12, 8], "planes {planes}");
+        faces_away(&s.brep, 0, |_| [5.0; 3]);
+        let (volume, check) = volume_and_check(&s);
+        assert!((volume - 1000.0).abs() < 1e-6 && check.is_valid(), "planes {planes}: {volume} {check}");
+    }
+}
+
+/// #13795: a side of a POLY_LOOP shorter than the tolerance the file states is an edge of the
+/// solid, as a short EDGE_CURVE is, and the solid is read at the tolerance that side sets. STEP
+/// Tools' `clip` and `socks` hold sides of 0.055 and 0.0056 mm in files stating 0.1 mm: every
+/// face with one was refused, and each closed solid came in as an open surface.
+///
+/// A 10 mm cube whose top steps up by `step` along y = 5 has 1000 + 50 `step` mm³.
+#[test]
+fn a_faceted_brep_keeps_the_sides_shorter_than_its_files_tolerance() {
+    let cycles: [&[usize]; 8] =
+        [&[0, 3, 2, 1], &[4, 5, 6, 7], &[7, 6, 9, 8], &[8, 9, 10, 11], &[0, 1, 5, 4], &[2, 3, 11, 10], &[1, 2, 10, 9, 6, 5], &[0, 4, 7, 8, 11, 3]];
+    for step in [0.05, 0.002, 0.0002] {
+        let h = 10.0 + step;
+        let points = [
+            [0.0, 0.0, 0.0],
+            [10.0, 0.0, 0.0],
+            [10.0, 10.0, 0.0],
+            [0.0, 10.0, 0.0],
+            [0.0, 0.0, 10.0],
+            [10.0, 0.0, 10.0],
+            [10.0, 5.0, 10.0],
+            [0.0, 5.0, 10.0],
+            [0.0, 5.0, h],
+            [10.0, 5.0, h],
+            [10.0, 10.0, h],
+            [0.0, 10.0, h],
+        ];
+        for planes in [true, false] {
+            let s = one_solid(&faceted(&points, &cycles, planes, 0.1));
+            assert_eq!(counts(&s.brep), [2, 1, 8, 18, 12], "step {step}, planes {planes}: {:?}", s.notes);
+            let (volume, check) = volume_and_check(&s);
+            assert!((volume - (1000.0 + 50.0 * step)).abs() < 1e-6 && check.is_valid(), "step {step}, planes {planes}: {volume} {check}");
+        }
+    }
+}
+
+/// #13795: a facet all of whose sides are shorter than the tolerance the file states is a face of
+/// the solid too. A 10 mm cube less the corner at (10, 10, 10), cut `cut` along each edge, has
+/// 1000 - `cut`³ / 6 mm³.
+#[test]
+fn a_faceted_brep_keeps_a_facet_smaller_than_its_files_tolerance() {
+    let cycles: [&[usize]; 7] = [&[0, 3, 2, 1], &[4, 5, 8, 7, 6], &[0, 1, 5, 4], &[1, 2, 9, 8, 5], &[2, 3, 6, 7, 9], &[3, 0, 4, 6], &[8, 9, 7]];
+    for cut in [0.05, 0.002] {
+        let near = 10.0 - cut;
+        let points = [
+            [0.0, 0.0, 0.0],
+            [10.0, 0.0, 0.0],
+            [10.0, 10.0, 0.0],
+            [0.0, 10.0, 0.0],
+            [0.0, 0.0, 10.0],
+            [10.0, 0.0, 10.0],
+            [0.0, 10.0, 10.0],
+            [near, 10.0, 10.0],
+            [10.0, near, 10.0],
+            [10.0, 10.0, near],
+        ];
+        for planes in [true, false] {
+            let s = one_solid(&faceted(&points, &cycles, planes, 0.1));
+            assert_eq!(counts(&s.brep), [2, 1, 7, 15, 10], "cut {cut}, planes {planes}: {:?}", s.notes);
+            let (volume, check) = volume_and_check(&s);
+            assert!((volume - (1000.0 - cut * cut * cut / 6.0)).abs() < 1e-6 && check.is_valid(), "cut {cut}, planes {planes}: {volume} {check}");
+        }
+    }
+}
+
+/// #13795: two points of a POLY_LOOP closer than any edge the kernel keeps are one corner, and the
+/// loop runs on without the side between them, as an EDGE_LOOP does without a line of no length.
+/// A 10 mm cube whose edge from (10, 0, 10) to (10, 10, 10) has one more point `gap` before its end
+/// is the cube.
+#[test]
+fn a_poly_loop_runs_on_without_a_side_of_no_length() {
+    let cycles: [&[usize]; 6] = [&[0, 3, 2, 1], &[4, 5, 8, 6, 7], &[0, 1, 5, 4], &[1, 2, 6, 8, 5], &[2, 3, 7, 6], &[3, 0, 4, 7]];
+    for gap in [0.0, 5e-13, 1e-9, 4e-8] {
+        let points = [
+            [0.0, 0.0, 0.0],
+            [10.0, 0.0, 0.0],
+            [10.0, 10.0, 0.0],
+            [0.0, 10.0, 0.0],
+            [0.0, 0.0, 10.0],
+            [10.0, 0.0, 10.0],
+            [10.0, 10.0, 10.0],
+            [0.0, 10.0, 10.0],
+            [10.0, 10.0 - gap, 10.0],
+        ];
+        for planes in [true, false] {
+            let s = one_solid(&faceted(&points, &cycles, planes, 0.1));
+            assert_eq!(counts(&s.brep), [2, 1, 6, 12, 8], "gap {gap}, planes {planes}: {:?}", s.notes);
+            let (volume, check) = volume_and_check(&s);
+            assert!((volume - 1000.0).abs() < 3e-6 && check.is_valid(), "gap {gap}, planes {planes}: {volume} {check}");
+        }
+    }
+}
+
+/// #13795's six files of STEP Tools' AP203 set, fetched by `scripts/fetch-steptools-corpus.sh` into
+/// the directory `SOLIDCORE_STEP_CORPUS` names and never committed: each reads as the closed solids
+/// it declares, with every face. No file states a volume. The numbers are each file's own count of
+/// its entities: solids are its FACETED_BREPs and MANIFOLD_SOLID_BREPs, faces its FACE_SURFACEs and
+/// ADVANCED_FACEs. `clip` and `socks` are written in the short names (FCTBR, FCSRF).
+#[test]
+#[ignore = "needs SOLIDCORE_STEP_CORPUS"]
+fn the_faceted_corpus_files_read_as_the_closed_solids_they_declare() {
+    let Ok(dir) = std::env::var("SOLIDCORE_STEP_CORPUS") else { return };
+    for (name, solids, faces) in [("calo", 5, 1244), ("cylcub", 2, 24), ("bernetl", 5, 439), ("cubsomcy", 2, 10), ("clip", 1, 155), ("socks", 1, 768)]
+    {
+        let path = std::path::Path::new(&dir).join("ap203").join(format!("{name}.stp"));
+        let text = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let r = read_solids(&p21::parse(&String::from_utf8_lossy(&text)).unwrap());
+        assert!(r.failures.is_empty(), "{name}: {:?}", r.failures);
+        let closed = r.solids.iter().filter(|s| !s.sheet && s.brep.edges.iter().all(|e| e.uses.len() == 2)).count();
+        let read: usize = r.solids.iter().map(|s| s.brep.faces.len()).sum();
+        assert_eq!((r.solids.len(), closed, read), (solids, solids, faces), "{name}");
+    }
+}
+
 /// A 20 × 20 × 5 plate with a hole of radius 3 through it; with `marked`, its square bounds are
 /// FACE_OUTER_BOUNDs, otherwise every bound is a FACE_BOUND and the hole is listed first.
 fn plate(marked: bool) -> p21::Exchange {
@@ -11021,6 +11184,92 @@ fn a_rational_curve_that_resolves_its_edges_keeps_its_knots() {
     let scale = scaled.last().unwrap() / 1e-7;
     assert_eq!(scale, det::powi(2f64, det::log2(scale).round() as i32), "{scale}");
     assert!(scaled.iter().zip(&fast).all(|(s, f)| *s == f * scale), "{scaled:?}");
+}
+
+/// A short terminal span on a nearly uniform rational spline must not inherit the
+/// speed of the preceding long span. The last three controls are close together,
+/// even though the support of the preceding derivative term extends into that span.
+#[test]
+fn a_short_rational_end_span_does_not_rescale_a_slow_curve() {
+    let knots = vec![0.0, 0.0, 0.0, 0.5, 0.5, 0.5000000001, 0.5000000001, 0.5000000001];
+    let homogeneous =
+        vec![[0.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 1.0], [2.0, 0.0, 0.0, 1.0], [2.0000000001, 0.0, 0.0, 1.0], [2.0000000002, 0.0, 0.0, 1.0]];
+    let mut homogeneous = homogeneous;
+    let w = 1.0 + 1e-12;
+    homogeneous[4] = [2.0000000002 * w, 0.0, 0.0, w];
+    let curve = BCurve::RationalSpline { knots: knots.clone(), homogeneous: homogeneous.clone() };
+    assert_eq!(super::resolvable(curve.clone()).unwrap(), curve);
+
+    // A genuinely fast rational span still needs a change of parameter.
+    let mut fast = homogeneous;
+    fast[3][0] = 2.1;
+    fast[4][0] = 2.2;
+    let BCurve::RationalSpline { knots: scaled, homogeneous: same } =
+        super::resolvable(BCurve::RationalSpline { knots: knots.clone(), homogeneous: fast.clone() }).unwrap()
+    else {
+        panic!("not a rational spline")
+    };
+    assert_eq!(same, fast);
+    let scale = scaled[5] / knots[5];
+    assert!(scale > 1.0 && scaled.iter().zip(&knots).all(|(a, b)| *a == b * scale));
+}
+
+/// A rising weight can be factored about the lighter control. The old bound is
+/// 5 / 0.00011, below the rescale threshold; using the heavier control would
+/// give 7 / 0.00011 and unnecessarily change the file's knots.
+#[test]
+fn rising_and_falling_rational_weights_keep_resolvable_knots() {
+    let knots = vec![0.0, 0.0, 0.00011, 0.00011];
+    for homogeneous in [vec![[0.0, 0.0, 0.0, 1.0], [4.0, 0.0, 0.0, 4.0]], vec![[4.0, 0.0, 0.0, 4.0], [0.0, 0.0, 0.0, 1.0]]] {
+        let curve = BCurve::RationalSpline { knots: knots.clone(), homogeneous };
+        assert_eq!(super::resolvable(curve.clone()).unwrap(), curve);
+    }
+}
+
+/// This quadratic is the line C(t) = (2t / 0.0001, 0, 0). Its speed is
+/// exactly 20000. The previous bound used the whole control box twice and
+/// reported 80000, needlessly rescaling the file's knots.
+#[test]
+fn a_uniform_rational_quadratic_keeps_its_resolvable_parameter() {
+    let curve = BCurve::RationalSpline {
+        knots: vec![0.0, 0.0, 0.0, 0.0001, 0.0001, 0.0001],
+        homogeneous: vec![[0.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 1.0], [2.0, 0.0, 0.0, 1.0]],
+    };
+    assert_eq!(super::resolvable(curve.clone()).unwrap(), curve);
+}
+
+/// A common weight cancels exactly, even when multiplying it by the span
+/// would underflow. The two representations must be rescaled identically.
+#[test]
+fn a_tiny_common_weight_does_not_underflow_the_speed_bound() {
+    let knots = vec![0.0, 0.0, 1e-25, 1e-25];
+    let scaled = |w: f64| {
+        let curve = BCurve::RationalSpline { knots: knots.clone(), homogeneous: vec![[0.0, 0.0, 0.0, w], [w, 0.0, 0.0, w]] };
+        let BCurve::RationalSpline { knots, .. } = super::resolvable(curve).unwrap() else {
+            panic!("not a rational spline");
+        };
+        knots
+    };
+    let unit = scaled(1.0);
+    assert_ne!(unit, knots);
+    assert_eq!(scaled(1e-300), unit);
+}
+
+/// Projecting these stored homogeneous coordinates to ordinary f64 Cartesian
+/// points rounds their separation down to 5.96e-8. The exact separation is
+/// (90000000.00000006 - 90000000) / 0.9, about 6.62e-8, so the speed exceeds
+/// 5e4 and the knots must be rescaled.
+#[test]
+fn a_projected_rational_gap_includes_division_rounding() {
+    let knots = vec![0.0, 0.0, 1.2e-12, 1.2e-12];
+    let homogeneous = vec![[90000000.0, 0.0, 0.0, 0.9], [90000000.00000006, 0.0, 0.0, 0.9]];
+    let BCurve::RationalSpline { knots: scaled, homogeneous: same } =
+        super::resolvable(BCurve::RationalSpline { knots: knots.clone(), homogeneous: homogeneous.clone() }).unwrap()
+    else {
+        panic!("not a rational spline");
+    };
+    assert_eq!(same, homogeneous);
+    assert!(scaled[2] > knots[2]);
 }
 
 /// A kernel that counts the pcurves it is asked for and makes none.

@@ -370,6 +370,19 @@ pub(crate) fn contains_pointer(proj: &Proj, t: &Triad, p: Pos2) -> bool {
     mm_per_px(proj, t.center).and_then(|scale| shapes(proj, t, scale * LEN_PX)).is_some_and(|sh| hit(&sh, p).is_some())
 }
 
+/// How far the triad's handles go to be in reach: nowhere while `centre` shows in the view, else
+/// to the place in `room` (the view free of panels) nearest to it, the arrows clear of its edge.
+pub(crate) fn way_into_view(proj: &Proj, centre: Vec3, room: egui::Rect) -> Vec3 {
+    let at = proj.to_screen(centre).filter(|p| p.is_finite());
+    if at.is_some_and(|p| proj.rect.contains(p)) {
+        return Vec3::ZERO;
+    }
+    let inner = room.shrink2((room.size() * 0.5).min(egui::Vec2::splat(LEN_PX as f32)));
+    let goal = at.map_or(room.center(), |p| p.max(inner.min).min(inner.max));
+    let view = proj.ray(proj.rect.center()).1;
+    on_plane(proj, goal, proj.cam.target, view).map_or(Vec3::ZERO, |q| q - centre)
+}
+
 /// The region the triad's handles occupy on screen: where a press takes one of them. A value
 /// box over it takes the press before the gizmo sees it (#6608).
 pub fn handles_region(proj: &Proj, t: &Triad) -> Option<egui::Rect> {
@@ -715,28 +728,11 @@ pub fn ring_order(angles: [f64; 3], order: [usize; 3], ring: usize) -> Option<[u
 
 /// The axis and angle of a rotation (angle 0 for none).
 pub fn axis_angle(m: &[[f64; 3]; 3]) -> (Vec3, f64) {
-    let tr = m[0][0] + m[1][1] + m[2][2];
-    let angle = ((tr - 1.0) / 2.0).clamp(-1.0, 1.0).det_acos();
-    if angle < 1e-12 {
-        return (Vec3::Z, 0.0);
+    let mut pose = cad_geom::affine::IDENTITY;
+    for (i, axis) in pose[..3].iter_mut().enumerate() {
+        axis[..3].copy_from_slice(&m.map(|r| r[i]));
     }
-    let v = Vec3::new(m[2][1] - m[1][2], m[0][2] - m[2][0], m[1][0] - m[0][1]);
-    if let Some(a) = v.normalized().filter(|_| v.len() > 1e-6) {
-        return (a, angle);
-    }
-    // Half a turn: the axis from the diagonal.
-    let d = [((m[0][0] + 1.0) / 2.0).max(0.0).sqrt(), ((m[1][1] + 1.0) / 2.0).max(0.0).sqrt(), ((m[2][2] + 1.0) / 2.0).max(0.0).sqrt()];
-    let (x, mut y, mut z) = (d[0], d[1], d[2]);
-    if m[0][1] + m[1][0] < 0.0 && x > 1e-6 {
-        y = -y;
-    }
-    if m[0][2] + m[2][0] < 0.0 && x > 1e-6 {
-        z = -z;
-    }
-    if x <= 1e-6 && m[1][2] + m[2][1] < 0.0 {
-        z = -z;
-    }
-    (Vec3::new(x, y, z).normalized().unwrap_or(Vec3::Z), angle)
+    solidcraft_engine::cmd::placement_axis_angle(&pose)
 }
 
 #[cfg(test)]
@@ -826,6 +822,15 @@ mod tests {
         let tau = std::f64::consts::TAU;
         for (a, want) in [(tau, 0.0), (-tau, 0.0), (tau + 0.3, 0.3), (-tau - 0.3, -0.3), (1.0, 1.0), (-1.0, -1.0)] {
             assert!((within_turn(a) - want).abs() < 1e-12, "{a} -> {}", within_turn(a));
+        }
+    }
+
+    #[test]
+    fn small_and_near_half_turns_preserve_the_dragged_axis() {
+        for angle in [1.0e-9, 2.0e-7, std::f64::consts::PI - 1.0e-8] {
+            let (axis, turn) = axis_angle(&rotation(-Vec3::Y, angle));
+            assert!((axis + Vec3::Y).len() < 1e-10);
+            assert!((turn - angle).abs() < 1e-14);
         }
     }
 

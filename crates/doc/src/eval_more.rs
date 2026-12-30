@@ -939,9 +939,10 @@ fn directed_rib_to_next(
     let travel = through_all_distance(st, &wall.start, 0.0, &names)?;
     extrude_within_reach([0.0, travel])?;
     let turn = (draft.angle != 0.0).then(|| draft.turn(&wall.plane, wall.draft_section(), false)).transpose()?;
-    let lean = turn.as_ref().map(|(neutral, pull)| (neutral, *pull, draft.angle));
+    // The kernel works out the neutral plane from the pull, as `turn` does.
+    let lean = turn.map(|(_, pull)| (pull, draft.angle));
     let bodies: Vec<_> = supports.iter().map(|b| &b.body).collect();
-    let (body, faces, end) = kernel::wall_to_next(&wall.planes(travel, thickness), lean, &bodies)?;
+    let (body, faces, end) = kernel::wall_to_next(wall, travel, thickness, lean, &bodies)?;
     // The long sides answer to the names the same wall gives them with a depth.
     let ([low, high], [also_low, also_high]) = if draft.angle == 0.0 {
         extrude_cap_names(CapRoles::ByHeight, -thickness / 2.0, thickness / 2.0, None)
@@ -2267,10 +2268,18 @@ fn in_a_corner(sk: &crate::SurfaceSheet, p: Vec3) -> Option<DocError> {
 /// exact curve, then at the point the name found: a pick at an end of the edge (a corner of the
 /// panel) is as near the edge beside it, and read there it could take that one, whatever the name
 /// said. The middle is read only where the body's edge of that index passes through the point the
-/// name found (the mesh's edges are the B-rep's, in its order).
+/// name found (the mesh's edges are the B-rep's, in its order), and only when it lies between the
+/// ends of the free edge there: at an end (the named edge spans both halves of a doubled sheet,
+/// and the middle is their seam) the picked point picks the half.
 fn named_free_edge(st: &ModelState, sk: &crate::SurfaceSheet, name: &str, near: Vec3) -> Option<crate::sheet_surface_features::FreeEdge> {
     let (mid, at) = named_edge_at(st, sk, name, near)?;
-    mid.and_then(|mid| sk.free_edge_at(mid).ok().flatten()).or_else(|| sk.free_edge_at(at).ok().flatten())
+    if let Some(mid) = mid
+        && let Ok(Some(edge)) = sk.free_edge_at(mid)
+        && !sk.free_edge_end_at(&edge, mid)
+    {
+        return Some(edge);
+    }
+    sk.free_edge_at(at).ok().flatten()
 }
 
 /// Refuses an edge flange's pick at `p`, by its saved `name` where it has one, that is on an edge
@@ -2514,7 +2523,7 @@ fn convert_to_sheet(
     let none = vec![None; source.body.face_count()];
     let before = match &plain {
         Some((p, traced)) => {
-            crate::lineage::SheetBefore { name: &mb.name, body: &p.body, faces: p.body.face_count(), parts: &none, made: Some(traced) }
+            crate::lineage::SheetBefore { name: &mb.name, body: &p.body, model: &mb, faces: p.body.face_count(), parts: &none, made: Some(traced) }
         }
         None => crate::lineage::SheetBefore::found(&mb, &none),
     };
@@ -3288,8 +3297,14 @@ fn copied_ends(
         let (first, last) = if *turned { (b, a) } else { (a, b) };
         // How far inside the edge's start and its end the copied edge has its own.
         let (before, after) = (along(first.at), length - along(last.at));
+        // How long the copied edge is along this one, which may lean against it, and the part of its
+        // own length that is: what the flange stays inside its edge shortens with it.
+        let whole = a.at.dist(b.at);
+        let here = length - before - after;
+        let copied = if (here - whole).abs() > SAME_END { here } else { whole };
+        let shorter = copied / whole;
         let [(s0, e0), (s1, e1)] = [(first, before, start_back, start), (last, after, end_back, end)].map(|(had, gap, bent_back, at)| {
-            let setback = gap + had.inside - bent_back;
+            let setback = gap + had.inside * shorter - bent_back;
             let (setback, off) = if had.setback <= 0.0 {
                 // A corner closed against a bend is the bend's, not the edge's end.
                 (0.0, if bent_back > 0.0 || had.inside > 0.0 { 0.0 } else { gap })
@@ -3314,7 +3329,6 @@ fn copied_ends(
             (setback, had.extension)
         });
         out.push(crate::sheet_surface_features::FlangeEnds { setback: (s0, s1), extension: (e0, e1) });
-        let copied = a.at.dist(b.at);
         if before.abs() <= SAME_END && after.abs() <= SAME_END {
             continue;
         }
@@ -3882,6 +3896,7 @@ fn rebuild_surface_sheet(st: &mut ModelState, i: usize) -> Result<()> {
     let b = st.bodies.iter_mut().find(|b| b.name == sk.body).ok_or_else(|| DocError::Unknown(format!("body `{}`", sk.body)))?;
     let lineage = crate::lineage::SheetBefore::of(b, &prev).and_then(|before| crate::lineage::sheet_lineage(Some(before), &sk, &solid));
     replace_traced_sheet_body(b, solid, lineage, &sk.frames);
+    sk.mirror_join = None;
     st.surface_sheets.set(i, sk);
     Ok(())
 }
@@ -4213,6 +4228,22 @@ fn sheet_eval_ending(
                 }
                 picks.push((edge, runs));
                 place.push(k);
+            }
+            // A named edge of the joined body can span both halves of a doubled sheet, while the
+            // sheet's free edges are each half's own: bending there bends only the half picked.
+            for (k, (edge, _)) in picks.iter().enumerate() {
+                let Some(name) = f.edge_names.get(k).filter(|n| !n.is_empty()) else { continue };
+                let Some((Some(mid), _)) = named_edge_at(st, &before, name, edges[k].point.0) else { continue };
+                if before.free_edge_end_at(edge, mid) {
+                    let at = edges[k].point.0;
+                    append_warning(
+                        warning,
+                        format!(
+                            "the edge at ({:.3}, {:.3}, {:.3}) is shared with the mirrored half: this flange bends only the half it was picked on",
+                            at.x, at.y, at.z
+                        ),
+                    );
+                }
             }
             // The corner relief these flanges ask for in place of the rule's, at the corners
             // their bends make.
@@ -4808,10 +4839,7 @@ fn sheet_eval_ending(
             if let Some(sk) = st.surface_sheets.get_mut(i) {
                 // The panel at `fixed` stays where it is: the flat lies in its plane from now on.
                 if let (Some(at), false) = (fixed, *refold) {
-                    let flat = sk.flat_at(at.0).ok_or_else(|| DocError::Invalid("the fixed point lies on no flat panel of the sheet".into()))?;
-                    let p = flat.inverse().point(at.0);
-                    sk.flat = flat;
-                    sk.held = Some(Vec2::new(p.x, p.y));
+                    sk.hold_flat_at(at.0).ok_or_else(|| DocError::Invalid("the fixed point lies on no flat panel of the sheet".into()))?;
                 }
                 sk.unfolded = !*refold;
             }

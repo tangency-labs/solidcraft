@@ -7188,6 +7188,197 @@ fn a_varying_round_and_a_curved_edge_s_chamfer_end_past_a_ridge_inside_them() {
     assert!((got - want).abs() < 1e-3, "varying: {got} vs {want}");
 }
 
+/// `b` turned by `turn` about the unit axis (2, 3, 6) / 7 through the origin.
+#[allow(clippy::disallowed_methods)] // places a test part, not ops geometry
+fn turned(b: &Body, turn: f64) {
+    let [x, y, z] = [2.0 / 7.0, 3.0 / 7.0, 6.0 / 7.0];
+    let (s, c) = (det::sin(turn), det::cos(turn));
+    let d = 1.0 - c;
+    if turn != 0.0 {
+        b.transform(&[
+            [c + x * x * d, x * y * d - z * s, x * z * d + y * s, 0.0],
+            [y * x * d + z * s, c + y * y * d, y * z * d - x * s, 0.0],
+            [z * x * d - y * s, z * y * d + x * s, c + z * z * d, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ])
+        .unwrap();
+    }
+}
+
+/// A block and an arm that leaves its side `lean` short of square, their tops level at 6: the
+/// arm's top rises by `slope` from `bend` along its side off the inner corner between them, and
+/// with `both` its underside falls alike. Turned by `turn` about an axis through the origin; the
+/// corner's upright edge as an index.
+#[allow(clippy::disallowed_methods)] // places a test part, not ops geometry
+fn arm_that_rises(bend: f64, slope: f64, lean: f64, both: bool, turn: f64) -> (Body, usize) {
+    let block = make_box([-10.0, 0.0, -40.0], [10.0, 6.0, 80.0]).unwrap();
+    let (run, rise) = (12.0, 12.0 * slope);
+    let fall = if both { -rise } else { 0.0 };
+    let mut outline = vec![(-3.0, 0.0), (bend, 0.0), (bend + run, fall)];
+    if !both {
+        outline.remove(1);
+    }
+    outline.extend([(bend + run, 6.0 + rise), (bend, 6.0), (-3.0, 6.0)]);
+    let arm = prism(&outline, 6.0);
+    // about the height's axis, the arm's side through the corner's edge as before
+    let (s, c) = (det::sin(lean), det::cos(lean));
+    arm.transform(&[
+        [c, 0.0, -s, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [s, 0.0, c, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ])
+    .unwrap();
+    let b = boolean::boolean(block, arm, BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    // the edges keep their order as the body is turned
+    let e = edge_at(&b, [0.0, 3.0, 0.0]);
+    turned(&b, turn);
+    (b, e)
+}
+
+/// The arm's top rises within the width of the round or chamfer of the inner corner's edge
+/// (#41953): the fill runs on up to it. With `phi` the open angle between the two walls the
+/// contact lies `l` along the arm's side from the corner, `l = r / tan(phi / 2)` for a round `r`
+/// and `r` for a chamfer. At `x` along that side past the bend the fill reaches
+/// `r - sqrt(r^2 - (l - x)^2)` out square to it, or `(l - x) sin(phi) / (1 - cos(phi))` for a
+/// chamfer, and up to `6 + slope (x - bend)`. So over the level part, `6` times the section
+/// (`r l - r^2 (pi - phi) / 2`, or `r^2 sin(phi) / 2`), it adds that reach times
+/// `slope (x - bend)` integrated from the bend to `l`: by Simpson's rule in
+/// `x = bend + (l - bend) (1 - t^2)`. It adds
+/// one face and no other: it ended on the level top carried on, with a ledge beside the slope.
+#[allow(clippy::disallowed_methods)] // the expected volume, not ops geometry
+#[test]
+fn a_blend_of_an_inner_corner_runs_up_a_top_that_rises_within_it() {
+    all_fixes();
+    let mut wrong = Vec::new();
+    for kind in [Blend::Round, Blend::Chamfer] {
+        for (bend, slope, r, lean, both, turn) in [
+            (6.0, 1.0, 5.0, 0.0, false, 0.0),
+            (3.0, 1.0, 5.0, 0.0, false, 0.0),
+            (3.0, 1.0, 5.0, 0.0, true, 1.0),
+            (3.0, 0.02, 5.0, 0.0, false, 0.0),
+            (3.0, 0.3, 5.0, 0.4, false, 0.0),
+            (3.0, 0.3, 5.0, -0.4, false, 0.0),
+            (3.0, 0.3, 5.0, -0.4, true, 0.7),
+            (3.0, 6.0, 5.0, 0.0, false, 0.0),
+            (1.0, 0.5, 5.0, 0.0, false, 0.0),
+            (0.2, 0.5, 5.0, 0.0, false, 0.0),
+            (4.9, 1.0, 5.0, 0.0, false, 0.0),
+            (0.5, 1.0, 1.0, 0.0, false, 0.7),
+        ] {
+            let phi = std::f64::consts::FRAC_PI_2 - lean;
+            let (sin, cos) = (det::sin(phi), det::cos(phi));
+            let round = kind == Blend::Round;
+            let l = if round { r * sin / (1.0 - cos) } else { r };
+            let depth = |x: f64| {
+                if round {
+                    r - (r * r - (l - x) * (l - x)).max(0.0).sqrt()
+                } else {
+                    (l - x) * sin / (1.0 - cos)
+                }
+            };
+            let level = if round {
+                r * l - r * r * (std::f64::consts::PI - phi) / 2.0
+            } else {
+                r * r * sin / 2.0
+            };
+            let wide = l - bend;
+            let mut more = 0.0;
+            if wide > 0.0 {
+                let n = 2000;
+                for i in 0..=n {
+                    let t = f64::from(i) / f64::from(n);
+                    let up = wide * (1.0 - t * t);
+                    let f = depth(bend + up) * slope * up * 2.0 * wide * t;
+                    let weight = match i {
+                        0 => 1.0,
+                        i if i == n => 1.0,
+                        i if i % 2 == 1 => 4.0,
+                        _ => 2.0,
+                    };
+                    more += weight * f / (3.0 * f64::from(n));
+                }
+            }
+            let want = 6.0 * level + if both { 2.0 * more } else { more };
+            let (b, e) = arm_that_rises(bend, slope, lean, both, turn);
+            let faces = b.to_record().unwrap().0.faces.len();
+            let before = b.volume(1e-11).unwrap();
+            let case = format!(
+                "{kind:?} {r}, bend {bend}, slope {slope}, lean {lean}, both {both}, turned {turn}"
+            );
+            if let Err(e) = blend(&b, kind, &[e], &[r], &[], Corners::Filled) {
+                wrong.push(format!("{case}: refused, {e:?}"));
+                continue;
+            }
+            let report = b.check(CheckLevel::All).unwrap();
+            let added = b.volume(1e-11).unwrap() - before;
+            let now = b.to_record().unwrap().0.faces.len();
+            if !report.is_valid() || (added - want).abs() > 1e-6 || now != faces + 1 {
+                wrong.push(format!(
+                    "{case}: {added}, expected {want}, {now} faces from {faces}, valid {}",
+                    report.is_valid()
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Both upright inner corners of an arm that rises, picked together (#41953): each fill runs up
+/// the slope, however the part is turned and also where the arm is narrower than the round. The
+/// arm is 6 wide; what one corner gets is what it gets alone.
+#[test]
+fn blends_of_both_inner_corners_of_an_arm_run_up_its_rising_top() {
+    all_fixes();
+    for (kind, turn) in [
+        (Blend::Round, 0.0),
+        (Blend::Round, std::f64::consts::FRAC_PI_4),
+        (Blend::Chamfer, 1.0),
+    ] {
+        let added = |both: bool| {
+            let (b, _) = arm_that_rises(3.0, 1.0, 0.0, false, 0.0);
+            let mut edges = vec![edge_at(&b, [0.0, 3.0, 0.0])];
+            if both {
+                edges.push(edge_at(&b, [0.0, 3.0, 6.0]));
+            }
+            turned(&b, turn);
+            let before = b.volume(1e-11).unwrap();
+            blend(&b, kind, &edges, &[5.0], &[], Corners::Filled).unwrap();
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{kind:?} turned {turn}: {report}");
+            b.volume(1e-11).unwrap() - before
+        };
+        let (one, two) = (added(false), added(true));
+        assert!(
+            (two - 2.0 * one).abs() < 1e-6,
+            "{kind:?} turned {turn}: {two}, one alone {one}"
+        );
+    }
+}
+
+/// A hole through the arm's side under the slope, within the round's width (#41953): the fill
+/// would close it, so the round ends on the level top as before.
+#[test]
+fn a_round_of_an_inner_corner_stays_level_where_a_hole_opens_under_the_slope() {
+    all_fixes();
+    let (b, _) = arm_that_rises(3.0, 1.0, 0.0, false, 0.0);
+    let hole = make_cylinder([4.3, 6.6, -1.0], 0.25, 10.0).unwrap();
+    let b = boolean::boolean(b, hole, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let before = b.volume(1e-11).unwrap();
+    let e = edge_at(&b, [0.0, 3.0, 0.0]);
+    blend(&b, Blend::Round, &[e], &[5.0], &[], Corners::Filled).unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    let (added, want) = (
+        b.volume(1e-11).unwrap() - before,
+        150.0 * (1.0 - std::f64::consts::FRAC_PI_4),
+    );
+    assert!((added - want).abs() < 1e-6, "{added}, expected {want}");
+}
+
 /// A block 40 x 20 x 25 whose side at x = 0 is 4 wide and runs on, 2 back over 16, to the far side
 /// y = 20. Below z = 20 both of these faces lean in by 1 in 10, so its edge at the front leans too.
 #[allow(clippy::disallowed_methods)] // places a test part, not ops geometry
@@ -7404,5 +7595,50 @@ fn a_round_wider_than_a_leaning_rib_s_side_ends_on_the_plate_at_its_foot() {
         assert!(b.check(CheckLevel::All).unwrap().is_valid(), "r {r}");
         let got = sharp - b.volume(1e-12).unwrap();
         assert!((got - want).abs() < 1e-6, "r {r}: {got} vs {want}");
+    }
+}
+
+/// #41101: a block made by the taper extrusion with a step 0.8 wide, its top front edge
+/// chamfered by a hair more than the step builds, the same as with the sweep extrusion.
+/// The chamfer takes `d^2 / 2` along the edge's 11.526.
+#[test]
+fn a_chamfer_a_hair_larger_than_the_step_beside_it_builds_on_a_taper_extrusion() {
+    all_fixes();
+    let pts = [
+        (0.0, 0.0),
+        (11.526, 0.0),
+        (11.526, 0.8),
+        (18.197, 0.8),
+        (18.197, 21.282),
+        (0.0, 21.282),
+    ];
+    let block = (18.197 * 21.282 - (18.197 - 11.526) * 0.8) * 14.177;
+    let d = 0.800_113_461_157_395_9;
+    let want = block - 0.5 * d * d * 11.526;
+    for overflow in [EdgeOverflow::KeepEdges, EdgeOverflow::RollPast] {
+        let b = prism(&pts, 14.177);
+        let e = edge_at(&b, [5.763, 0.0, 14.177]);
+        let options = BlendOptions {
+            edge_overflow: overflow,
+            ..BlendOptions::default()
+        };
+        blend_with(
+            &b,
+            Blend::Chamfer,
+            &[e],
+            &[d],
+            &[],
+            Corners::Filled,
+            options,
+        )
+        .unwrap_or_else(|e| panic!("{overflow:?}: {e:?}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{overflow:?}: {report}");
+        assert_eq!(b.solid_count().unwrap(), 1, "{overflow:?}");
+        let got = b.volume(1e-12).unwrap();
+        assert!(
+            (got - want).abs() < 1e-6,
+            "{overflow:?}: volume {got} vs {want}"
+        );
     }
 }

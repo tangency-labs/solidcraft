@@ -7386,25 +7386,25 @@ fn band_rails(
                                         }
                                     }
                                     match across {
-                                        // its plane continued past the face (a crossing
-                                        // with a curved side face is left to that pass)
+                                        // its plane continued past the face, or the side
+                                        // face's own surface (e.g. a cylinder wall meeting
+                                        // the blended edge at a free end)
                                         Some(f) => match crate::topology::face::p2::surface(
                                             this.target,
                                             f,
-                                        )?
-                                        .map(Surface::kind)
-                                        {
-                                            Some(crate::surface::surface::SurfaceKind::Plane(
-                                                pl,
-                                            )) => {
-                                                let (origin, normal, _) = pl.is_planar();
-                                                Some(Surface::from(
-                                                    crate::surface::plane::Plane::from_normal(
-                                                        origin, normal,
-                                                    ),
-                                                ))
-                                            }
-                                            _ => None,
+                                        )? {
+                                            Some(surf) => match surf.kind() {
+                                                crate::surface::surface::SurfaceKind::Plane(pl) => {
+                                                    let (origin, normal, _) = pl.is_planar();
+                                                    Some(Surface::from(
+                                                        crate::surface::plane::Plane::from_normal(
+                                                            origin, normal,
+                                                        ),
+                                                    ))
+                                                }
+                                                _ => Some(surf.clone()),
+                                            },
+                                            None => None,
                                         },
                                         None => None,
                                     }
