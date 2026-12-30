@@ -142,6 +142,13 @@ fn document_id_from_tool_result(result: &Value) -> Option<String> {
     reply_of(result)?.get("document_id")?.as_str().filter(|id| !id.is_empty()).map(str::to_owned)
 }
 
+/// The id of the design a tool's `result` says the app started beside one with unsaved changes, which
+/// it left open (`kept_open`).
+fn opened_beside(result: &Value) -> Option<String> {
+    reply_of(result)?.get("kept_open").filter(|kept| kept.is_object())?;
+    document_id_from_tool_result(result)
+}
+
 /// The reply object in a tool's `result`: a note (an `expect` that did not match) can stand before it.
 fn reply_of(result: &Value) -> Option<Value> {
     let texts = result.get("content")?.as_array()?.iter().filter_map(|c| c.get("text").and_then(Value::as_str));
@@ -985,6 +992,10 @@ impl Tools for Agent {
             // shown, as before.
             let named = name != "batch" && result["isError"] != true && !Self::result_unavailable(&result);
             self.own_document = if named { document_id_from_tool_result(&result) } else { None };
+        } else if let Some(design) = opened_beside(&result).filter(|_| self.own_tabs && !self.backend.in_process()) {
+            // The new design opened beside one with unsaved changes. It is this client's, whichever
+            // tab the person turns to.
+            self.own_document = Some(design);
         } else if on_own {
             // This client's design was replaced or taken back, which gave it another id.
             let rereads = runs(name, args, crate::tools::rereads_design);
