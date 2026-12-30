@@ -32,22 +32,28 @@ const SLIDE_S: f32 = 0.2;
 const WIDTH: f32 = 300.0;
 const ROW: f32 = 30.0;
 
-/// Waiting agent commands the panel shows as rows of their own; those past them are one summary
-/// row. An agent may queue dozens, and a panel taller than the view is not drawn at all.
+/// Waiting agent commands the panel shows as rows of their own, and as many of the history's; those
+/// past them are one summary row each. An agent may queue dozens, and so may one paste of many parts
+/// (#42177 review), and a panel taller than the view is not drawn at all.
 pub(crate) const MAX_WAITING_SHOWN: usize = 4;
 
 /// The key of a waiting agent command's row, followed by its serial; and of the summary row.
 const HELD: &str = "agent:held:";
 const HELD_MORE: &str = "agent:held:more";
+/// The same of the history's commands, computing or waiting.
+const HISTORY: &str = "history:";
+const HISTORY_MORE: &str = "history:more";
+/// Each kind of waiting row with the key of its summary row, and whether it is an agent's.
+const FOLDS: [(&str, &str, bool); 2] = [(HISTORY, HISTORY_MORE, false), (HELD, HELD_MORE, true)];
 
 /// A place in a queue with a name, as the catalog orders them.
 fn numbered(number: usize, name: &str) -> String {
     tr!("operations.numbered", number = &number.to_string(), name = name)
 }
 
-/// The keys of the waiting agent commands past [`MAX_WAITING_SHOWN`], in the order they run.
-fn folded(rows: &[Row]) -> Vec<String> {
-    rows.iter().filter(|r| r.key.starts_with(HELD)).skip(MAX_WAITING_SHOWN).map(|r| r.key.clone()).collect()
+/// The keys of the waiting rows of one kind ([`FOLDS`]) past [`MAX_WAITING_SHOWN`], in the order they run.
+fn folded(rows: &[Row], kind: &str) -> Vec<String> {
+    rows.iter().filter(|r| r.queued && r.key.starts_with(kind)).skip(MAX_WAITING_SHOWN).map(|r| r.key.clone()).collect()
 }
 
 /// The panel's distance from the view's edges and from what is below it.
@@ -128,8 +134,8 @@ enum Cancel {
     DrawingRead,
     /// The request held behind the agent's command that has this [`ControlRequest::serial`].
     AgentQueued(u64),
-    /// The summary row standing for the waiting requests past [`MAX_WAITING_SHOWN`].
-    AgentMore,
+    /// A summary row standing for the waiting ones past [`MAX_WAITING_SHOWN`].
+    More,
 }
 
 impl Row {
@@ -349,7 +355,7 @@ pub fn current(app: &SolveApp) -> Vec<Row> {
     for (n, (id, _, serial)) in app.deferred_queue.iter().enumerate() {
         rows.push(Row { queued: true, cancel: Some(Cancel::HistoryQueued(n)), ..Row::new(format!("history:{serial}"), command_name(id)) });
     }
-    if app.agent_computing().is_some() {
+    if app.agent_computing().is_some() && !app.agent_quiet() {
         let steps = app.agent_steps();
         let label = steps.as_ref().map(|s| s.current()).or_else(|| app.agent_computing().map(|(_, label)| label)).unwrap_or_default();
         // A batch counts its steps; one command, the features it evaluates; a plugin, what it reports.
@@ -367,6 +373,9 @@ pub fn current(app: &SolveApp) -> Vec<Row> {
     // Each design change waiting behind it is an operation of its own, named by its place in the
     // queue (1 runs next).
     for (place, (serial, name)) in app.agent_held().into_iter().enumerate() {
+        if crate::plugin_menu::quiet_panel_run(app, serial) {
+            continue;
+        }
         let label = numbered(place + 1, &name);
         rows.push(Row { queued: true, agent: true, cancel: Some(Cancel::AgentQueued(serial)), ..Row::new(format!("{HELD}{serial}"), label) });
     }
@@ -470,10 +479,14 @@ pub(crate) fn mb(bytes: usize) -> String {
 /// Cancel the operation `key` names (as [`current`] lists it). Its work stops at its next check
 /// and nothing of it is applied; operations queued behind it go on.
 pub fn cancel(app: &mut SolveApp, key: &str) -> Result<(), String> {
-    // The summary row cancels the commands it stands for (each by its own serial, so the ones
+    // A summary row cancels the commands it stands for (each by its own serial, so the ones
     // after it do not shift).
-    if key == HELD_MORE {
-        let keys = folded(&current(app));
+    if let Some((kind, ..)) = FOLDS.iter().find(|(_, more, _)| key == *more) {
+        let rows = current(app);
+        let drawn: Vec<String> = app.operations.folded.extract_if(.., |key| key.starts_with(kind)).collect();
+        // Those still waiting; with no panel drawn (off in Preferences), those past the first few.
+        let keys: Vec<String> =
+            if drawn.is_empty() { folded(&rows, kind) } else { drawn.into_iter().filter(|key| rows.iter().any(|r| r.key == *key)).collect() };
         if keys.is_empty() {
             return Err(format!("no operation `{key}` is under way"));
         }
@@ -481,8 +494,13 @@ pub fn cancel(app: &mut SolveApp, key: &str) -> Result<(), String> {
         for key in keys {
             let _ = cancel(app, &key);
         }
-        // One message for the one action, not the last command's.
-        app.set_status(tr!("operations.more_cancelled", count = &count.to_string()), false);
+        // One message for the one action, not the last command's; with what a paste that was under way
+        // left behind, which nothing would say later.
+        let more = tr!("operations.more_cancelled", count = &count.to_string());
+        match crate::paste_job::dropped(app) {
+            Some(left) => app.set_localized_status(format!("{more}. {left}"), false),
+            None => app.set_status(more, false),
+        }
         return Ok(());
     }
     let row = current(app).into_iter().find(|r| r.key == key).ok_or_else(|| format!("no operation `{key}` is under way"))?;
@@ -575,7 +593,7 @@ pub fn cancel(app: &mut SolveApp, key: &str) -> Result<(), String> {
         }
         Cancel::AgentQueued(serial) => app.cancel_held(serial),
         // Taken above: it is no row of `current`.
-        Cancel::AgentMore => return Ok(()),
+        Cancel::More => return Ok(()),
     }
     record(&mut app.operations, &row.key, row.label.clone(), Outcome::Cancelled);
     app.set_status(tr!("operations.cancelled", name = &row.label), false);
@@ -674,11 +692,14 @@ pub struct Panel {
     /// a file operation when it has not; it reads the last frame's value, because it decides
     /// before the panel is laid out. True until the first frame, which assumes the room is there.
     pub(crate) panel_drew: bool,
+    /// The keys of the waiting commands the summary row stood for when the panel was last drawn:
+    /// its X cancels those, even if the queue has moved since.
+    folded: Vec<String>,
 }
 
 impl Default for Panel {
     fn default() -> Self {
-        Panel { shown: Vec::new(), rect: None, finished: Vec::new(), labels: Vec::new(), panel_drew: true }
+        Panel { shown: Vec::new(), rect: None, finished: Vec::new(), labels: Vec::new(), panel_drew: true, folded: Vec::new() }
     }
 }
 
@@ -712,28 +733,42 @@ impl Panel {
             let (hold, fade) = Outcome::shown_for(s.row.ended.as_ref());
             s.gone_at.is_none_or(|gone| now - gone < hold + fade)
         });
-        for row in &rows {
-            self.labels.retain(|(key, _)| *key != row.key);
-            self.labels.push((row.key.clone(), row.label.clone()));
-        }
-        // Names are kept for the operations still on screen or under way.
-        let shown = &self.shown;
-        self.labels.retain(|(key, _)| shown.iter().any(|s| s.row.key == *key) || rows.iter().any(|r| r.key == *key));
-        if self.labels.len() > 64 {
-            self.labels.drain(..self.labels.len() - 64);
-        }
+        // Quick ones (each part of a paste) end faster than they fade: only the last few are left
+        // to, or their rows alone would make the panel taller than the view.
+        let fades = |s: &Shown| s.gone_at.is_some() && !matches!(s.row.ended, Some(Outcome::Failed(_) | Outcome::Cancelled));
+        let mut extra = self.shown.iter().filter(|s| fades(s)).count().saturating_sub(MAX_WAITING_SHOWN);
+        self.shown.retain(|s| {
+            let goes = extra > 0 && fades(s);
+            extra -= usize::from(goes);
+            !goes
+        });
+        self.name(&rows);
+        // Names are kept for the operations still on screen or under way, those the summary row
+        // stands for too: one that ends there is listed like any other.
+        let kept: std::collections::HashSet<&str> =
+            self.shown.iter().map(|s| &s.row.key).chain(rows.iter().map(|r| &r.key)).chain(&self.folded).map(String::as_str).collect();
+        self.labels.retain(|(key, _)| kept.contains(key.as_str()));
         for row in rows {
             if !self.shown.iter().any(|s| s.row.key == row.key) {
                 self.shown.push(Shown { row, gone_at: None });
             }
         }
-        // The summary row stands above the waiting rows it follows, also when one unfolds after it.
-        let last = self.shown.iter().rposition(|s| s.row.key.starts_with(HELD));
-        if let (Some(at), Some(last)) = (self.shown.iter().position(|s| s.row.key == HELD_MORE), last)
-            && last > at
-        {
-            self.shown[at..=last].rotate_left(1);
+        // A summary row stands above the waiting rows it follows, also when one unfolds after it.
+        for (kind, more, _) in FOLDS {
+            let last = self.shown.iter().rposition(|s| s.row.key.starts_with(kind));
+            if let (Some(at), Some(last)) = (self.shown.iter().position(|s| s.row.key == more), last)
+                && last > at
+            {
+                self.shown[at..=last].rotate_left(1);
+            }
         }
+    }
+
+    /// Keeps the names of `rows` for when they end ([`ended`]).
+    fn name(&mut self, rows: &[Row]) {
+        let named: std::collections::HashSet<&str> = rows.iter().map(|r| r.key.as_str()).collect();
+        self.labels.retain(|(key, _)| !named.contains(key.as_str()));
+        self.labels.extend(rows.iter().map(|r| (r.key.clone(), r.label.clone())));
     }
 
     /// The rows on screen, bottom first, with how opaque each is (fading out: less).
@@ -768,6 +803,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, view: Rect) {
     if !app.preferences.operations_panel {
         // Not shown, but the names are kept for `ui.operations`' list of those that ended.
         app.operations.shown.clear();
+        app.operations.folded.clear();
         app.operations.update(rows, now);
         app.operations.shown.clear();
         app.operations.panel_drew = false;
@@ -780,12 +816,19 @@ pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, view: Rect) {
         rows.retain(|r| !r.key.starts_with("file:"));
         app.operations.shown.retain(|s| !s.row.key.starts_with("file:"));
     }
-    // An agent can queue dozens of commands: those past the first few are one row.
-    let more = folded(&rows);
-    if !more.is_empty() {
-        rows.retain(|r| !more.contains(&r.key));
+    // An agent can queue dozens of commands, and so can a paste: those past the first few are one row.
+    app.operations.name(&rows);
+    app.operations.folded.clear();
+    for (kind, key, agent) in FOLDS {
+        let more = folded(&rows, kind);
+        if more.is_empty() {
+            continue;
+        }
+        let gone: std::collections::HashSet<&str> = more.iter().map(String::as_str).collect();
+        rows.retain(|r| !gone.contains(r.key.as_str()));
         let label = tr!("operations.more_waiting", count = &more.len().to_string());
-        rows.push(Row { queued: true, agent: true, cancel: Some(Cancel::AgentMore), ..Row::new(HELD_MORE.into(), label) });
+        rows.push(Row { queued: true, agent, cancel: Some(Cancel::More), ..Row::new(key.into(), label) });
+        app.operations.folded.extend(more);
     }
     app.operations.update(rows, now);
     if app.operations.is_empty() {
@@ -1064,6 +1107,21 @@ mod tests {
         done.ended = Some(Outcome::Done);
         assert_eq!(done.fraction(), Some(1.0));
         assert_eq!(row("running", None).fraction(), None);
+    }
+
+    /// #42177 (review): a copy that waits behind the summary row keeps its name, however many wait, so
+    /// that it can say how it ended.
+    #[test]
+    fn a_waiting_row_behind_the_summary_keeps_its_name() {
+        let mut panel = Panel::default();
+        let waiting: Vec<Row> = (0..100).map(|n| row(&format!("history:{n}"), None)).collect();
+        panel.name(&waiting);
+        panel.folded = waiting[4..].iter().map(|r| r.key.clone()).collect();
+        panel.update(waiting[..4].to_vec(), 0.0);
+        assert_eq!(panel.labels.len(), 100);
+        panel.folded.clear();
+        panel.update(waiting[..4].to_vec(), 10.0);
+        assert_eq!(panel.labels.len(), 4, "one that is gone keeps none");
     }
 
     /// A new operation goes on top; one that ends shows a full bar, can't be cancelled and fades

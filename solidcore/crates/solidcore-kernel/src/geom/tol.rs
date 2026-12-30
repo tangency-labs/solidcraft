@@ -11,6 +11,7 @@
 //! | [`zone_tol3d`]                         | `SmZoneTol3d(double)`                          |
 //! | [`xsect_tol3d`]                        | `SmXSectTol3d(double)`                         |
 //! | [`approx_tol3d`]                       | `SmApproxTol3d(double)`                        |
+//! | [`approximation_tolerance`]            | none (`cad_values::brep`'s, the tolerance a record's fitted net is made to) |
 //! | [`tol_mul`]                            | `operator*=(SmTol3d&, double)`                 |
 //! | (plain `f64`)                          | `operator double&`, `operator const double&` of every tolerance class |
 //! | [`SmallTopoType`]                      | `SmSmallTopoType`                              |
@@ -27,6 +28,7 @@
 //! | [`within_contact_tol`]                 | not upstream: the one reading of a contact at the tolerance, shared by every contact site |
 //! | [`coincidence_tol_3d`], [`coincidence_reach_3d`], [`within_coincidence_tol`] | not upstream: when two places are one, the larger of the contact tolerance and the two zone tolerances |
 //! | [`zone_reach_3d`]                      | not upstream: when two places are one within a body's own tolerance, no contact floor |
+//! | [`skin_reach_3d`]                      | not upstream: the tolerance that tells a skin a union dropped from material it lost |
 //! | [`ang_tol_rad`]                        | `SmTol::GetAngTolRad()`                        |
 //! | [`lean_sine`], [`leans_within`]        | not upstream: when a face or direction counts as along (or square to) another, from a length tolerance over its reach, not a fixed angle |
 //! | [`model_size_estimate`]                | `SmTol::GetModelSizeEstimate()`                |
@@ -236,6 +238,13 @@ pub fn zone_tol3d(k: &Kernel, d: f64) -> f64 {
     })
 }
 
+/// Not upstream (#37969): ten times the tolerance `d`, how far from a boundary a point has to be
+/// to lie well off it.
+#[must_use]
+pub fn well_off_tol3d(d: f64) -> f64 {
+    10.0 * d
+}
+
 /// `SmXSectTol3d(double)`: [`USE_DEFAULT`] becomes twice the system zone tolerance,
 /// then `fabs`.
 #[must_use]
@@ -257,6 +266,10 @@ pub fn approx_tol3d(k: &Kernel, d: f64) -> f64 {
         d
     })
 }
+
+/// Not upstream: the tolerance a face's fitted net is made to, from the tolerances a record
+/// states for the face and its body (the record's own rule, for the layers above the kernel).
+pub use cad_values::brep::approximation_tolerance;
 
 /// `operator*=(SmTol3d&, double)`: `tol * d` (no `fabs`, as upstream).
 #[must_use]
@@ -561,8 +574,10 @@ pub fn contact_reach(contact: f64, size: f64) -> f64 {
 /// How far a distance read off two copies of the same geometry can stand past the true
 /// one by rounding alone: `γ_32` of `size`, the largest coordinate a point of either copy
 /// has ([`within_contact_tol`] derives it). Shared by the contact and the coincidence rule,
-/// so both read a length at their tolerance the same way.
-fn rounding_of_copies(size: f64) -> f64 {
+/// so both read a length at their tolerance the same way, and by the tolerance update, whose
+/// raise of a vertex has to cover its gap as the check reads it off another copy of the body
+/// (`topology::brep::validation::assert_valid::brep`, `validate_and_update_body`).
+pub(crate) fn rounding_of_copies(size: f64) -> f64 {
     gamma(32) * size.abs()
 }
 
@@ -620,6 +635,16 @@ pub fn coincidence_reach_3d(k: &Kernel, zone1: f64, zone2: f64, size: f64) -> f6
 #[must_use]
 pub fn zone_reach_3d(zone: f64, size: f64) -> f64 {
     zone + rounding_of_copies(size)
+}
+
+/// The tolerance at which a place on an operand's boundary, held to tolerance `zone`, is located in
+/// a union's result to tell a skin the boolean dropped from material it lost: the intersection
+/// tolerance, twice the zone tolerance, up to which the boolean takes two boundaries for one. The
+/// location adds the tolerance of the result's own boundary, so a skin is up to three deep. Not
+/// upstream.
+#[must_use]
+pub fn skin_reach_3d(zone: f64) -> f64 {
+    2.0 * zone
 }
 
 /// Whether two places `distance` apart, on objects with zone tolerances `zone1` and

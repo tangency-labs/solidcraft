@@ -29,6 +29,7 @@ fn schemas_and_the_key_check_agree() {
             "body_names",
             "carry",
             "copy",
+            "follow_bodies",
             "leave",
             "matrix",
             "name",
@@ -55,6 +56,7 @@ fn schemas_and_the_key_check_agree() {
             "new_component",
             "operation",
             "participants",
+            "target_features",
             "targets",
             "touching",
             "width",
@@ -162,6 +164,7 @@ fn schemas_and_the_key_check_agree() {
             "participants",
             "radius",
             "references",
+            "target_features",
             "targets",
         ],
     );
@@ -180,6 +183,7 @@ fn schemas_and_the_key_check_agree() {
             "operation",
             "participants",
             "radius",
+            "target_features",
             "targets",
         ],
     );
@@ -198,6 +202,7 @@ fn schemas_and_the_key_check_agree() {
             "new_component",
             "operation",
             "participants",
+            "target_features",
             "targets",
         ],
     );
@@ -219,6 +224,7 @@ fn schemas_and_the_key_check_agree() {
             "participants",
             "radius",
             "references",
+            "target_features",
             "targets",
             "top_diameter",
             "top_radius",
@@ -715,6 +721,7 @@ fn sweep_schemas_and_the_key_check_agree() {
         "curves",
         "exact_regions",
         "name",
+        "omit_construction",
         "participants",
         "path",
         "path_body",
@@ -1115,6 +1122,7 @@ fn feature_result_serializes_like_the_old_reply() {
             notice: None,
             note: None,
             picks: vec![],
+            error: None,
         };
         assert_eq!(serde_json::to_value(&new).ok(), Some(old));
     }
@@ -1354,7 +1362,7 @@ fn converted_primitives_and_body_commands_reply_with_feature_result() {
     let mut replies = vec![
         run(
             "solid.cylinder",
-            json!({"radius": 2, "diameter": 9, "height": 5, "base": [20, "0 mm", 0], "axis": " x ", "name": "Cyl", "body_name": "Cyl"}),
+            json!({"radius": 2, "diameter": 4, "height": 5, "base": [20, "0 mm", 0], "axis": " x ", "name": "Cyl", "body_name": "Cyl"}),
         ),
         run("solid.cylinder", json!({"diameter": 2, "height": 3, "base": [0, -20, 0], "axis": [0, 1, 0], "operation": "new body"})),
         run(
@@ -1393,7 +1401,7 @@ fn converted_primitives_and_body_commands_reply_with_feature_result() {
     ));
     replies.push(run(
         "solid.cone",
-        json!({"radius": 2, "diameter": 9, "top_radius": 1, "top_diameter": 7, "height": 5, "base": [80, "0 mm", 0], "axis": [0, 1, 0]}),
+        json!({"radius": 2, "diameter": 4, "top_radius": 1, "top_diameter": 2, "height": 5, "base": [80, "0 mm", 0], "axis": [0, 1, 0]}),
     ));
     replies.push(run(
         "solid.cone",
@@ -1816,6 +1824,7 @@ fn pattern_schemas_and_the_key_check_agree() {
             "components",
             "count",
             "distance",
+            "even_spacing",
             "features",
             "flip",
             "name",
@@ -2176,7 +2185,10 @@ fn the_shell_and_draft_schemas_and_the_key_check_agree() {
         input_schema_for::<ShellParams>(),
         &["body", "body_name", "body_names", "direction", "faces", "name", "participants", "tangent_chain", "thickness"],
     );
-    assert_keys(input_schema_for::<DraftParams>(), &["angle", "body", "body_name", "body_names", "faces", "name", "neutral", "participants", "pull"]);
+    assert_keys(
+        input_schema_for::<DraftParams>(),
+        &["angle", "body", "body_name", "body_names", "faces", "name", "neutral", "participants", "pull", "tangent"],
+    );
 }
 
 /// #12752: calls to Shell and Draft that fail today get the same message in strict. The faces
@@ -2307,6 +2319,8 @@ fn the_shell_and_draft_schemas_take_what_the_handlers_take() {
             with_key(&with_key(&draft(), "neutral", json!({"origin": [0, 0, 0], "normal": [0, 0, 1]})), "pull", json!([0, 0, 1])),
         ),
         ("solid.draft", &draft_schema, with_key(&draft(), "angle", json!("3 deg"))),
+        ("solid.draft", &draft_schema, with_key(&draft(), "tangent", json!(false))),
+        ("solid.draft", &draft_schema, with_key(&draft(), "tangent", json!("yes"))),
         ("solid.draft", &draft_schema, with_key(&draft(), "neutral", json!(1.5))),
         ("solid.draft", &draft_schema, json!({"faces": [[0, 10, 10]], "angle": 3})),
     ] {

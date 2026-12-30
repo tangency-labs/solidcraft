@@ -124,6 +124,59 @@ const SIDE_INDEX: &str = "a side or blend index of the Join is past its two side
 const PER_BLEND: &str = "the Join has no solver or geometry for a blend, though the loop that \
      resolves its solvers takes one solver and one geometry for each of its one or two blends";
 
+impl FilletCorner {
+    /// Whether all side seams of a tangent Join lie in both square end-cap planes.
+    /// Such a seam can bound either round independently. Otherwise the contact-line
+    /// transition can move past the cap on inclined supports. If the original split
+    /// refuses, a shared pass can avoid that cap; it need not build every such join.
+    /// The extrema of each seam's exact curve, projected onto each cap normal, bound
+    /// its whole interval; the corner's existing positional tolerance is unchanged.
+    ///
+    /// # Errors
+    /// Missing corner topology, or errors evaluating the exact tangents and curve bounds.
+    pub(crate) fn join_has_square_side_seams(&self, k: &Kernel, target: &Brep) -> Result<bool> {
+        use crate::topology::{edge, vertex};
+
+        let at = self.vertex.ok_or_else(|| invalid("Join without vertex"))?;
+        let point = vertex::point(target, at)?;
+        let (first, second) = self.filleted_edgeuses()?;
+        let first = eu1::edge(target, first)?.ok_or_else(|| invalid("Join use without edge"))?;
+        let second = eu1::edge(target, second)?.ok_or_else(|| invalid("Join use without edge"))?;
+        let sides: Vec<_> = vertex::edges(target, at, None)?
+            .into_iter()
+            .filter(|&e| e != first && e != second)
+            .collect();
+        if sides.is_empty() {
+            return Ok(false);
+        }
+        for blended in [first, second] {
+            let tangent = vertex::edge_end_tangent(
+                k,
+                target,
+                blended,
+                edge::start_vertex(target, blended)? == Some(at),
+            )?;
+            let basis @ [normal, _, _] = tangent.make_unit_ortho_vectors(None)?;
+            let origin = point.dot(normal);
+            for &side in &sides {
+                let curve = edge::curve(target, side)?
+                    .ok_or_else(|| invalid("Join side edge without curve"))?;
+                let bounds =
+                    curve.calculate_tight_pseudo_box(k, &edge::interval(target, side)?, basis)?;
+                let Some(projected) = bounds.interval(0) else {
+                    return Ok(false);
+                };
+                if !((projected.min() - origin).abs() <= self.approx_tol_3d
+                    && (projected.max() - origin).abs() <= self.approx_tol_3d)
+                {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+}
+
 /// The live solver `id` (`NULL`: a reviewed `Defect`, `SM_ERR_NULL_POINTER`).
 fn live(solvers: &[Option<SolverObject>], id: Option<FilletSolverId>) -> Result<&FilletSolver> {
     let id = id.ok_or_else(|| missing_defect(OP, NO_SOLVER_OF_BLENDED_EU))?;
@@ -403,8 +456,8 @@ fn unequal_blends(
         }
         (Some(SolverObject::ConstantDistance(a)), Some(SolverObject::ConstantDistance(b)))
             if cliff_join
-                && a.solver.station_setbacks().is_none()
-                && b.solver.station_setbacks().is_none() =>
+                && a.solver.station_size().is_none()
+                && b.solver.station_size().is_none() =>
         {
             ([a.distance(); 2], [b.distance(); 2], FitKind::Chord)
         }
@@ -1397,7 +1450,7 @@ impl FilletCorner {
             let Some(side_eu) = find_side_edgeuse(target, eu1_, only)? else {
                 continue;
             };
-            if crate::blend::blend_corner::end::side_edgeuse_across_seam_vertex(
+            if crate::blend::blend_corner::end::side_edgeuse_across_seam_or_split_vertex(
                 k,
                 target,
                 side_eu,

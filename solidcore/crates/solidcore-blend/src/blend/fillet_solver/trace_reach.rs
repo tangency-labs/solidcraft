@@ -200,6 +200,22 @@ impl FilletSolver {
         self.trace_along = along;
     }
 
+    /// Not the fork's: raises the reach along the filleted edge
+    /// ([`FilletSolver::set_trace_reach_along`]) to `reach` at least, for a corner that
+    /// finds its rails crossing farther past the edge's end than the reach set so far. The
+    /// directions marked as running along the edge are kept. Where none is marked (no reach
+    /// along the edge was set, so they were not worked out) every direction takes it, as
+    /// the directions of a surface that is not one of the solver's do. A reach that is not
+    /// larger, or not a number, changes nothing.
+    pub fn raise_trace_reach_along(&mut self, reach: f64) {
+        if reach > self.trace_reach_along {
+            self.trace_reach_along = reach;
+            if self.trace_along == [[false; 2]; 2] {
+                self.trace_along = [[true; 2]; 2];
+            }
+        }
+    }
+
     /// How far the trace extends a base surface's domain past `domain`, in each parameter
     /// direction: the fork's `GetDomainExtension` (`FilletSolver::reaching_extension`),
     /// and in a direction the surface turns back on itself in, no further than where its
