@@ -50869,7 +50869,8 @@ impl FlattedCone {
             .unwrap();
             pick = [pick[2], pick[1], -pick[0]];
         }
-        let edge = edge_at(&part, pick);
+        // (the flat cuts the cone in a hyperbola, whose curve may be a fit)
+        let edge = nearest_edge(&part, pick);
         (part, edge, up)
     }
 
