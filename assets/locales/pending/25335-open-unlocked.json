@@ -1,6 +1,9 @@
 {
   "en": {
     "prefs.unlock_opened_assemblies": "Open assemblies with their parts unlocked",
+    "prefs.unlock_opened_assemblies_tip": "The parts of a STEP, IGES or other CAD assembly you open can be dragged at once: it opens in Assemble mode, and Finish Assemble goes back to modeling. Off: they stay locked together until you choose Unlock Contents on the assembly. Files you insert into a design always come in locked."
+  },
+  "en-GB": {
     "prefs.unlock_opened_assemblies_tip": "The parts of a STEP, IGES or other CAD assembly you open can be dragged at once: it opens in Assemble mode, and Finish Assemble goes back to modelling. Off: they stay locked together until you choose Unlock Contents on the assembly. Files you insert into a design always come in locked."
   },
   "ar": {
