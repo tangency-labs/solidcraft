@@ -64,8 +64,12 @@ impl Document {
         let mut next = u64::MAX;
         let mut sources: Option<BTreeMap<u64, u64>> = None;
         let mut out = Vec::new();
-        // A tie joins two chains, which can then lead out of a component further out.
+        // A tie joins two chains, which can then lead out of a component further out. Each pass walks the
+        // two graphs once, and the parts joined inside a component once: what is asked of one of them has
+        // the same answer for all.
         loop {
+            let (chain, one) = (chains(&joined), chains(&rigid));
+            let mut copied: Option<BTreeSet<u64>> = None;
             let mut seen: BTreeSet<(u64, u64)> = BTreeSet::new();
             let mut ties: Vec<(u64, u64)> = Vec::new();
             for &occ in &order {
@@ -74,20 +78,21 @@ impl Document {
                     continue;
                 }
                 let within = reached(&joined, occ, |o| around.inside(o, component));
+                seen.extend(within.iter().map(|&o| (component, o)));
                 let to: Vec<u64> = within.iter().flat_map(|o| joined.get(o).into_iter().chain(fixed.get(o)).flatten().copied()).collect();
                 if to.iter().all(|&o| around.inside(o, component)) {
                     continue;
                 }
-                let one = reached(&rigid, component, |_| true);
-                let on_component = |o: u64| if around.still(o) { around.inside(o, component) || one.contains(&0) } else { one.contains(&o) };
+                let held_to = |o: u64| one.get(&component).is_some_and(|c| one.get(&o) == Some(c));
+                let on_component = |o: u64| if around.still(o) { around.inside(o, component) || held_to(0) } else { o == component || held_to(o) };
                 if to.iter().any(|&o| on_component(o)) {
                     continue;
                 }
                 let sources = sources.get_or_insert_with(|| super::driven_seeds(self));
-                if reached(&joined, occ, |_| true).iter().any(|o| sources.contains_key(o)) {
+                let chain_of = |o: u64| chain.get(&o).copied().unwrap_or(o);
+                if copied.get_or_insert_with(|| sources.keys().map(|&o| chain_of(o)).collect()).contains(&chain_of(occ)) {
                     continue;
                 }
-                seen.extend(within.iter().map(|&o| (component, o)));
                 while !taken.insert(next) {
                     next = next.saturating_sub(1);
                 }
@@ -114,9 +119,22 @@ fn reached(joined: &Joined, from: u64, through: impl Fn(u64) -> bool) -> Vec<u64
     let mut at = 0;
     while let Some(&occ) = out.get(at) {
         at += 1;
+        #[cfg(test)]
+        tests::walked(1 + joined.get(&occ).map_or(0, Vec::len));
         out.extend(joined.get(&occ).into_iter().flatten().copied().filter(|&o| through(o) && seen.insert(o)));
     }
     out
+}
+
+/// The chain each occurrence of `joined` is on, named by the lowest id on it.
+fn chains(joined: &Joined) -> HashMap<u64, u64> {
+    let mut chain = HashMap::new();
+    for &first in joined.keys() {
+        if !chain.contains_key(&first) {
+            chain.extend(reached(joined, first, |_| true).into_iter().map(|o| (o, first)));
+        }
+    }
+    chain
 }
 
 /// A design's occurrences and what each sits in: the first placement of the component it is made in,
@@ -170,5 +188,108 @@ impl<'a> Around<'a> {
 
     fn name(&self, occ: u64) -> &'a str {
         self.at.get(&occ).map_or("", |o| o.name.as_str())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::*;
+    use crate::{Component, IDENTITY, joints::RigidGroup};
+
+    thread_local!(static WALKED: Cell<usize> = const { Cell::new(0) });
+
+    /// Counts the occurrences and joint sides the walks look at.
+    pub(super) fn walked(n: usize) {
+        WALKED.with(|w| w.set(w.get() + n));
+    }
+
+    /// A design of components 1.. with one occurrence each, of the same id: `parents` says what each sits in.
+    fn design(parents: &[u64], joints: &[(u64, u64, JointKind)]) -> Document {
+        let mut doc = Document::default();
+        for (id, &parent) in (1..).zip(parents) {
+            doc.components.push(Component { id, name: format!("C{id}"), parent, ..Default::default() });
+            doc.occurrences.push(Occurrence {
+                id,
+                component: id,
+                parent,
+                name: format!("O{id}"),
+                transform: IDENTITY,
+                base_transform: None,
+                grounded: false,
+                bom_type: None,
+                expressed_moves: Vec::new(),
+            });
+        }
+        for (id, &(a, b, kind)) in (100_000..).zip(joints) {
+            doc.assembly.joints.push(Joint { kind, ..rigid_joint(id, format!("J{id}"), a, &IDENTITY, b) });
+        }
+        doc
+    }
+
+    /// The walks grow with the number of joined parts, not with its square, whether or not they end in a tie.
+    #[test]
+    fn the_walks_grow_with_the_parts_joined() {
+        use JointKind::{Revolute, Rigid};
+        // What `n` parts are, how many ties they get, and the design.
+        type Row = (&'static str, fn(usize) -> usize, fn(u64) -> Document);
+        let rows: [Row; 5] = [
+            (
+                "in a rigid group of a hinged component",
+                |_| 0,
+                |n| {
+                    let mut doc = design(&[&[0][..], &vec![1; n as usize]].concat(), &[(0, 1, Revolute)]);
+                    let members = (2..n + 2).collect();
+                    doc.assembly.rigid_groups.push(RigidGroup { id: 1, name: "Group".into(), component: 1, members });
+                    doc
+                },
+            ),
+            (
+                "hinged in a row inside a hinged component",
+                |_| 0,
+                |n| {
+                    let row = (2..n + 1).map(|o| (o, o + 1, Revolute));
+                    design(&[&[0][..], &vec![1; n as usize]].concat(), &[(0, 1, Revolute)].into_iter().chain(row).collect::<Vec<_>>())
+                },
+            ),
+            (
+                "in such a row that is hinged to the component and to a part outside",
+                |_| 0,
+                |n| {
+                    let row = (2..n + 1).map(|o| (o, o + 1, Revolute));
+                    let ends = [(0, 1, Revolute), (n + 1, n + 2, Rigid), (1, 2, Revolute)];
+                    design(&[&[0][..], &vec![1; n as usize], &[0]].concat(), &ends.into_iter().chain(row).collect::<Vec<_>>())
+                },
+            ),
+            (
+                "in such a row that is fixed to a part outside alone",
+                |_| 1,
+                |n| {
+                    let row = (2..n + 1).map(|o| (o, o + 1, Revolute));
+                    let ends = [(0, 1, Revolute), (n + 1, n + 2, Rigid)];
+                    design(&[&[0][..], &vec![1; n as usize], &[0]].concat(), &ends.into_iter().chain(row).collect::<Vec<_>>())
+                },
+            ),
+            (
+                "each in a hinged component of its own, all fixed to one part",
+                |n| n,
+                |n| {
+                    let parents: Vec<u64> = std::iter::once(0).chain((1..=n).flat_map(|k| [0, 2 * k])).collect();
+                    let joints: Vec<_> = (1..=n).flat_map(|k| [(0, 2 * k, Revolute), (1, 2 * k + 1, Rigid)]).collect();
+                    design(&parents, &joints)
+                },
+            ),
+        ];
+        for (what, ties, make) in rows {
+            for n in [200, 800] {
+                let doc = make(n as u64);
+                let held = doc.rigid_group_joints();
+                WALKED.with(|w| w.set(0));
+                assert_eq!(doc.component_ties(&held).len(), ties(n), "{n} parts {what}");
+                let walked = WALKED.with(Cell::get);
+                assert!(walked <= 30 * n, "{walked} looked at for {n} parts {what}");
+            }
+        }
     }
 }
