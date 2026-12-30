@@ -162,6 +162,14 @@ pub trait PlaneGeom {
     /// The plane turned about its normal by `angle` (radians, from its x axis towards its y axis):
     /// the same origin and normal.
     fn turned(&self, angle: f64) -> Plane;
+    /// Whether `now`, parallel to this plane, shows it turned round: from behind, or turned about
+    /// its normal. Two directions count as one when their cosine is within `near` of 1. A plane
+    /// that looks another way shows other things, and one that only moved is as it was: false.
+    fn shown_turned_round(&self, now: &Plane, near: f64) -> bool;
+    /// Whether `now` shows this plane from the same side, turned about its normal by another angle
+    /// than half round: what is upright on the one is neither upright nor upside down on the other.
+    /// Directions count as one as in [`PlaneGeom::shown_turned_round`].
+    fn shown_turned_part_way(&self, now: &Plane, near: f64) -> bool;
     /// Intersection of the ray `o + t·dir` with the plane (t may be negative).
     fn intersect_ray(&self, o: Vec3, dir: Vec3) -> Option<Vec3>;
 }
@@ -234,6 +242,16 @@ impl PlaneGeom for Plane {
             x: self.x * c + self.y * s,
             y: self.y * c - self.x * s,
         }
+    }
+    fn shown_turned_round(&self, now: &Plane, near: f64) -> bool {
+        let along = 1.0 - near;
+        self.normal().dot(now.normal()).abs() >= along
+            && (self.x.dot(now.x) < along || self.y.dot(now.y) < along)
+    }
+    fn shown_turned_part_way(&self, now: &Plane, near: f64) -> bool {
+        self.shown_turned_round(now, near)
+            && self.normal().dot(now.normal()) > 0.0
+            && self.x.dot(now.x) > near - 1.0
     }
     fn intersect_ray(&self, o: Vec3, dir: Vec3) -> Option<Vec3> {
         let n = self.normal();
@@ -1020,6 +1038,77 @@ mod plane_cut_tests {
         assert!(cut.split_span((12.0, 29.0)).is_none());
         assert!(transverse_cut(&frame, origin, Vec2::X, 12.0, &tool).is_none());
         assert!(transverse_cut(&frame, origin, Vec2::Y, 30.0, &tool).is_none());
+    }
+}
+
+#[cfg(test)]
+mod shown_turned_round_tests {
+    use super::*;
+
+    /// Fuzz (#32741): any plane is shown turned round from behind and turned about its normal, and
+    /// not as it is, moved, turned by less than counts, tilted, or by a plane that isn't a number.
+    #[test]
+    fn a_plane_is_shown_turned_round_from_behind_or_turned_about_its_normal() {
+        let near = 1e-9;
+        let mut rng = crate::test_rng::Rng::new(0x3274_1003);
+        for case in 0..4000 {
+            let n = Vec3::new(
+                rng.range(-1.0, 1.0),
+                rng.range(-1.0, 1.0),
+                rng.range(-1.0, 1.0),
+            );
+            let origin = Vec3::new(rng.range(-1e6, 1e6), rng.range(-1e6, 1e6), 3.0);
+            let Some(was) = Plane::from_normal(origin, n) else {
+                continue;
+            };
+            let was = was.turned(rng.range(-3.0, 3.0));
+            let some = rng.range(1e-3, 3.0);
+            for (what, now, want) in [
+                ("from behind", was.flipped(false), true),
+                ("from behind, the other way", was.flipped(true), true),
+                ("upside down", was.turned(std::f64::consts::PI), true),
+                ("turned", was.turned(some), true),
+                ("as it was", was, false),
+                ("moved", was.offset(some), false),
+                ("hardly turned", was.turned(1e-6), false),
+            ] {
+                assert_eq!(was.shown_turned_round(&now, near), want, "{case}: {what}");
+            }
+            let tilted = Plane {
+                y: was.normal(),
+                ..was
+            };
+            assert!(!was.shown_turned_round(&tilted, near), "{case}: tilted");
+            let lost = Plane {
+                x: Vec3::new(f64::NAN, 0.0, 0.0),
+                ..was
+            };
+            assert!(!was.shown_turned_round(&lost, near), "{case}: no number");
+        }
+    }
+
+    /// Turned by a quarter either way, or by a hundredth of a degree less than half round, a plane is
+    /// turned part way; as it is, half round and from behind it is not.
+    #[test]
+    fn a_plane_is_turned_part_way_by_any_angle_but_half_round() {
+        let was = Plane::from_normal(Vec3::new(4.0, -7.0, 2.0), Vec3::new(1.0, 2.0, 3.0)).unwrap();
+        let turned = |degrees: f64| was.turned(degrees.to_radians());
+        for (what, now, want) in [
+            ("as it was", turned(0.0), false),
+            ("a quarter", turned(90.0), true),
+            ("a quarter the other way", turned(-90.0), true),
+            ("nearly half round", turned(179.99), true),
+            ("half round", turned(180.0), false),
+            ("from behind", was.flipped(false), false),
+            ("from behind, the other way", was.flipped(true), false),
+            (
+                "from behind and a quarter",
+                turned(90.0).flipped(true),
+                false,
+            ),
+        ] {
+            assert_eq!(was.shown_turned_part_way(&now, 1e-9), want, "{what}");
+        }
     }
 }
 
