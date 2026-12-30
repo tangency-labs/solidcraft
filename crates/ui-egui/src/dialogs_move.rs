@@ -637,6 +637,22 @@ fn bodies_of(app: &SolveApp, d: &Dialog) -> Vec<String> {
     out
 }
 
+/// The bodies `d`, a Move/Copy dialog, moves.
+pub(crate) fn moved_bodies_of(app: &SolveApp, d: &Dialog) -> Vec<String> {
+    bodies_of(app, d)
+}
+
+/// A direction in the parts as they were, turned by the move made so far.
+pub(crate) fn turned(app: &SolveApp, d: &Dialog, v: Vec3) -> Vec3 {
+    let v = chain(d).map_or(v, |m| solidcraft_engine::doc::apply_vector(&m, v));
+    made(app, d).map_or(v, |m| solidcraft_engine::doc::apply_vector(&m, v))
+}
+
+/// Whether a joint leaves the moved part its own directions only.
+pub(crate) fn joint_held(app: &SolveApp, d: &Dialog) -> bool {
+    !matches!(constraint(app, d), MoveConstraint::Free)
+}
+
 /// Whether Create Copy is ticked. A move opened on a pasted component never copies it.
 fn copies(d: &Dialog) -> bool {
     !pasted(d) && d.extra.get("copy").and_then(Value::as_bool).unwrap_or(false)
@@ -2799,6 +2815,7 @@ pub fn drag(app: &SolveApp, d: &mut Dialog, g: Drag, grid_ctx: solidcraft_engine
     if g.started || !d.extra.contains_key("drag0") {
         snapshot(d);
         d.extra.remove("ring_set");
+        crate::move_keys::drag_began(d);
     }
     // Once a ring turns, not on the press: a click on a ring changes nothing.
     if let Change::Rotate { axis, angle } = g.change
@@ -2831,8 +2848,10 @@ pub fn drag(app: &SolveApp, d: &mut Dialog, g: Drag, grid_ctx: solidcraft_engine
         }
     };
     let along_direction = along_picked(&d.kind, &d.inputs).then(|| picked_direction(app, d));
+    let own = matches!(g.change, Change::Translate(t) if crate::move_keys::drag_own(app, d, t, fmt_drag));
     let Kind::Move { x, y, z, rx, ry, rz, .. } = &mut d.kind else { return };
     match (g.change, &move_constraint) {
+        _ if own => {}
         (Change::Translate(t), MoveConstraint::Free) if along_direction.is_some() => {
             let delta =
                 along_direction.flatten().map_or(0.0, |direction| cad_geom::affine::distance_along(Vec3::ZERO.into(), direction.into(), t.into()));

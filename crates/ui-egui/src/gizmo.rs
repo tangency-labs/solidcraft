@@ -114,6 +114,10 @@ struct State {
     turned: f64,
     /// A head-on arrow: where the press was, the arrow's screen direction and mm per pixel.
     head_on: Option<(Pos2, egui::Vec2, f64)>,
+    /// Where the press was.
+    from: Pos2,
+    /// Held to this axis by a key ([`hold_axis`]), which runs along this direction.
+    held: Option<(usize, Vec3)>,
 }
 
 const DIRS: [Vec3; 3] = [Vec3::X, Vec3::Y, Vec3::Z];
@@ -343,6 +347,41 @@ pub(crate) fn cancel(ctx: &egui::Context, id: egui::Id) {
     ctx.data_mut(|d| d.remove::<State>(id));
 }
 
+/// Hold the drag under way to axis `axis`, along `dir`, whichever handle began it: it moves as far
+/// as the pointer has gone that way since the press.
+pub(crate) fn hold_axis(ctx: &egui::Context, id: egui::Id, axis: usize, dir: Vec3) {
+    ctx.data_mut(|d| {
+        if let Some(mut state) = d.get_temp::<State>(id) {
+            state.held = Some((axis, dir));
+            d.insert_temp(id, state);
+        }
+    });
+}
+
+/// Whether the drag under way turns a ring.
+pub(crate) fn turning(ctx: &egui::Context, id: egui::Id) -> bool {
+    ctx.data(|d| d.get_temp::<State>(id)).is_some_and(|state| matches!(state.handle, Handle::Ring(_)))
+}
+
+/// How far the pointer has gone from `from` to `p` along the line through `c`, in millimetres. A
+/// line that points at the viewer is measured on the screen, as its arrow is drawn.
+fn travel(proj: &Proj, (from, p): (Pos2, Pos2), c: Vec3, dir: Vec3, l: f64) -> Option<f64> {
+    use solidcraft_kernel::form_maths::pixel_distance;
+    let (a, b) = (proj.to_screen(c)?, proj.to_screen(c + dir * l)?);
+    if f64::from(pixel_distance(a.into(), b.into())) < LEN_PX / 6.0 {
+        return Some(f64::from(solidcraft_kernel::form_maths::pixel_component((p - from).into(), HEAD_ON.into())) * mm_per_px(proj, c)?);
+    }
+    Some(along(proj, p, c, dir)? - along(proj, from, c, dir)?)
+}
+
+/// The line a drag is held to, across the view.
+fn held_line(painter: &egui::Painter, proj: &Proj, c: Vec3, dir: Vec3, l: f64, color: egui::Color32) {
+    let end = |way: f64| [40.0, 10.0, 3.0, 1.0].into_iter().find_map(|far| proj.to_screen(c + dir * (way * far * l)));
+    if let (Some(a), Some(b)) = (end(-1.0), end(1.0)) {
+        painter.line_segment([a, b], Stroke::new(1.0, color));
+    }
+}
+
 /// The centre ball's fill and rim.
 const BALL: Color32 = Color32::from_gray(235);
 const BALL_RIM: Color32 = Color32::from_gray(60);
@@ -486,9 +525,14 @@ fn show_with(
     let yielding = YIELD.with(|y| y.replace(false));
     let hovered =
         if state.is_none() && !yielding { press.or(pointer).filter(|_| ui.rect_contains_pointer(proj.rect)).and_then(|p| hit(&sh, p)) } else { None };
-    let active = state.map(|s| s.handle).or(hovered);
+    // Held to an axis, that arrow is the one lit; the part's own axis has none.
+    let held = state.and_then(|s| s.held);
+    let active = state.map(|s| held.filter(|(i, dir)| t.frame.get(*i) == Some(dir)).map_or(s.handle, |(i, _)| Handle::Axis(i))).or(hovered);
     let hot = |h: Handle| active == Some(h);
     let col = |h: Handle, i: usize| if hot(h) { tk.accent } else { tk.axes()[i.min(2)] };
+    if let Some((i, dir)) = held {
+        held_line(painter, proj, t.center, dir, l, tk.axes().get(i).copied().unwrap_or(tk.accent));
+    }
     for (i, pts) in &sh.rings {
         painter.add(Shape::line(pts.clone(), Stroke::new(if hot(Handle::Ring(*i)) { 3.0 } else { 1.8 }, col(Handle::Ring(*i), *i))));
     }
@@ -558,7 +602,7 @@ fn show_with(
             let h = hovered?;
             let from = ui.input(|i| i.pointer.press_origin()).unwrap_or(p);
             let c = t.center;
-            let mut s = State { handle: h, center: c, grab: c, t0: 0.0, last: 0.0, turned: 0.0, head_on: None };
+            let mut s = State { handle: h, center: c, grab: c, t0: 0.0, last: 0.0, turned: 0.0, head_on: None, from, held: None };
             match h {
                 Handle::Axis(i) => match sh.arrows.iter().find(|a| a.0 == i).and_then(|a| a.3) {
                     Some(dir) => s.head_on = Some((from, dir, mm_per_px(proj, c)?)),
@@ -592,6 +636,13 @@ fn show_with(
     } else {
         p
     };
+    if let Some((i, dir)) = st.held {
+        let v = travel(proj, (st.from, p), st.center, dir, l).unwrap_or(0.0);
+        if done {
+            ui.data_mut(|d| d.remove::<State>(id));
+        }
+        return Some(Drag { handle: Handle::Axis(i), change: Change::Translate(dir * snap(v, step, free)), started, done });
+    }
     let change = match st.handle {
         Handle::Axis(i) => {
             let v = match st.head_on {

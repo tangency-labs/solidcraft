@@ -5974,3 +5974,129 @@ fn zero_fields_keeps_a_parameter_from_a_change_of_direction() {
         assert_eq!(x == typed, !changes, "{x}");
     }
 }
+
+/// A Move of `Body1`, a 20 x 30 x 10 box, whose X arrow has been pressed and dragged 20 mm.
+fn move_dragged_along_x(turned: Option<f64>) -> crate::scenario::Harness {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length": 20, "width": 30, "height": 10})).unwrap();
+    h.app.start("solid.move");
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs[0].items = vec![Sel::Body { name: "Body1".into() }];
+    if let (Some(angle), Kind::Move { rz, .. }) = (turned, &mut d.kind) {
+        *rz = format!("{angle} deg");
+    }
+    h.frames(3);
+    let grip = h.at(&json!({"gizmo": "x"})).unwrap();
+    let to = h.at(&json!({"gizmo": "x", "by": [20.0, 0.0, 0.0]})).unwrap();
+    h.frame_with(vec![egui::Event::PointerMoved(at_pos(grip))]);
+    h.frame_with(vec![primary(grip, true)]);
+    h.frame_with(vec![egui::Event::PointerMoved(at_pos(to))]);
+    h
+}
+
+fn at_pos(p: [f64; 2]) -> egui::Pos2 {
+    egui::pos2(p[0] as f32, p[1] as f32)
+}
+
+fn primary(p: [f64; 2], pressed: bool) -> egui::Event {
+    egui::Event::PointerButton { pos: at_pos(p), button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }
+}
+
+/// A key press with the text it types, as the window sends both.
+fn typed_key(key: egui::Key, text: &str) -> Vec<egui::Event> {
+    let press = |pressed| egui::Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers: Default::default() };
+    vec![press(true), egui::Event::Text(text.into()), press(false)]
+}
+
+fn move_distances(h: &crate::scenario::Harness) -> [f64; 3] {
+    let Kind::Move { x, y, z, .. } = &h.app.dialog.as_ref().unwrap().kind else { panic!("not a move") };
+    [x, y, z].map(|text| {
+        crate::length_input::or_zero(&h.app.session.doc, text, ValueKind::Length)
+            .parse()
+            .unwrap_or_else(|_| crate::length_input::eval(&h.app.session.doc, text, ValueKind::Length).unwrap())
+    })
+}
+
+fn same_distances(a: [f64; 3], b: [f64; 3]) -> bool {
+    a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-6)
+}
+
+/// #18122: Y pressed while the X arrow is dragged holds the move to Y; X goes back to its start.
+/// The keys are used up: no shortcut runs and no letter reaches the box.
+#[test]
+fn an_axis_key_holds_a_drag_to_that_axis() {
+    let mut h = move_dragged_along_x(None);
+    assert!(same_distances(move_distances(&h), [20.0, 0.0, 0.0]), "{:?}", move_distances(&h));
+    h.frame_with(typed_key(egui::Key::Y, "y"));
+    h.frames(1);
+    let to = h.at(&json!({"gizmo": "x", "by": [0.0, 0.0, 0.0]})).unwrap();
+    let way = {
+        let (o, y) = (h.at(&json!({"world": [0, 0, 0]})).unwrap(), h.at(&json!({"world": [0, 10, 0]})).unwrap());
+        [y[0] - o[0], y[1] - o[1]]
+    };
+    h.frame_with(vec![egui::Event::PointerMoved(at_pos([to[0] + 3.0 * way[0], to[1] + 3.0 * way[1]]))]);
+    h.frames(1);
+    let [x, y, z] = move_distances(&h);
+    assert!(x == 0.0 && z == 0.0 && y > 5.0, "moved along Y only: {x} {y} {z}");
+    assert_eq!(h.app.dialog.as_mut().and_then(|d| d.primary()).map(|p| p.0), Some("Y"), "the box shows Y");
+    assert!(h.app.dialog.is_some(), "no shortcut ran");
+}
+
+/// #18122: a number typed while the arrow is dragged takes over from the mouse, an axis key then
+/// takes it to that axis, more digits go on after the button is let go, and Enter applies it.
+#[test]
+fn a_number_typed_while_dragging_replaces_the_mouse() {
+    let mut h = move_dragged_along_x(None);
+    h.frame_with(typed_key(egui::Key::Num2, "2"));
+    h.frames(1);
+    assert!(same_distances(move_distances(&h), [2.0, 0.0, 0.0]), "{:?}", move_distances(&h));
+    let far = h.at(&json!({"gizmo": "x", "by": [40.0, 0.0, 0.0]})).unwrap();
+    h.frame_with(vec![egui::Event::PointerMoved(at_pos(far))]);
+    assert!(same_distances(move_distances(&h), [2.0, 0.0, 0.0]), "the mouse no longer moves it: {:?}", move_distances(&h));
+    h.frame_with(typed_key(egui::Key::Z, "z"));
+    h.frames(1);
+    assert!(same_distances(move_distances(&h), [0.0, 0.0, 2.0]), "Z takes the number: {:?}", move_distances(&h));
+    h.frame_with(vec![primary(far, false)]);
+    h.frames(3);
+    h.frame_with(typed_key(egui::Key::Num5, "5"));
+    h.frames(2);
+    assert!(same_distances(move_distances(&h), [0.0, 0.0, 25.0]), "typing goes on after the button is let go: {:?}", move_distances(&h));
+    h.step(&json!({"key": "Enter"})).unwrap();
+    h.settle();
+    let state = h.app.session.model.state();
+    let bounds = state.body("Body1").unwrap().mesh_bounds();
+    assert!((bounds.min.z - 25.0).abs() < 1e-6 && bounds.min.x.abs() < 1e-6, "25 mm up: {bounds:?}");
+}
+
+/// #18122: the same key again holds the move to the part's own axis. Turned by 30° about Z, 10 mm
+/// along its own X is 8.660 mm along X and 5 mm along Y; the box shows the 10. A third press goes
+/// back to the design's X, and the distance is still the box's after the button is let go.
+#[test]
+fn the_same_axis_key_again_takes_the_parts_own_axis() {
+    let mut h = move_dragged_along_x(Some(30.0));
+    let x = || typed_key(egui::Key::X, "x");
+    h.frame_with(x());
+    h.frame_with(x());
+    h.frames(1);
+    let [a, b, _] = move_distances(&h);
+    assert!(a > 1.0 && (b / a - 30f64.to_radians().tan()).abs() < 1e-6, "along the turned part's X: {a} {b}");
+    h.frame_with([typed_key(egui::Key::Num1, "1"), typed_key(egui::Key::Num0, "0")].concat());
+    h.frames(1);
+    let own = [10.0 * 30f64.to_radians().cos(), 5.0, 0.0];
+    assert!(same_distances(move_distances(&h), own), "{:?}", move_distances(&h));
+    h.frame_with(x());
+    h.frames(1);
+    assert!(same_distances(move_distances(&h), [10.0, 0.0, 0.0]), "back to the design's X: {:?}", move_distances(&h));
+    h.frame_with(x());
+    h.frames(1);
+    let at = h.at(&json!({"gizmo": "x"})).unwrap();
+    h.frame_with(vec![primary(at, false)]);
+    h.frames(3);
+    let d = h.app.dialog.as_mut().unwrap();
+    assert_eq!(crate::move_keys::own_box(d).map(|b| b.1), Some("10".into()), "the box keeps the distance along the part's own axis");
+    assert!(same_distances(move_distances(&h), own), "{:?}", move_distances(&h));
+    h.step(&json!({"key": "Tab"})).unwrap();
+    h.frames(2);
+    let d = h.app.dialog.as_mut().unwrap();
+    assert!(crate::move_keys::own_box(d).is_none() && d.primary().unwrap().0 == "Y", "Tab goes on to Y");
+}

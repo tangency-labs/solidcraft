@@ -1,0 +1,50 @@
+{
+  "en": {
+    "move.hold_axis": "Moving along {axis}. Press {axis} again for the part's own axis, or type a distance.",
+    "move.hold_own": "Moving along the part's own {axis} axis. Press {axis} again for the design's axis, or type a distance.",
+    "move.hold_own_same": "Moving along {axis}. The part's own {axis} axis runs the same way.",
+    "move.own_axis": "Own {axis}"
+  },
+  "ar": {
+    "move.hold_axis": "التحريك على طول {axis}. اضغط {axis} مرة أخرى لاستخدام محور الجزء نفسه، أو اكتب مسافة.",
+    "move.hold_own": "التحريك على طول محور {axis} الخاص بالجزء. اضغط {axis} مرة أخرى لاستخدام محور التصميم، أو اكتب مسافة.",
+    "move.hold_own_same": "التحريك على طول {axis}. محور {axis} الخاص بالجزء له الاتجاه نفسه.",
+    "move.own_axis": "{axis} الخاص بالجزء"
+  },
+  "de": {
+    "move.hold_axis": "Verschieben entlang {axis}. {axis} noch einmal drücken für die eigene Achse des Teils, oder einen Abstand eingeben.",
+    "move.hold_own": "Verschieben entlang der eigenen {axis}-Achse des Teils. {axis} noch einmal drücken für die Achse der Konstruktion, oder einen Abstand eingeben.",
+    "move.hold_own_same": "Verschieben entlang {axis}. Die eigene {axis}-Achse des Teils hat dieselbe Richtung.",
+    "move.own_axis": "Eigenes {axis}"
+  },
+  "he": {
+    "move.hold_axis": "הזזה לאורך {axis}. לחצו שוב על {axis} לציר של החלק עצמו, או הקלידו מרחק.",
+    "move.hold_own": "הזזה לאורך ציר {axis} של החלק עצמו. לחצו שוב על {axis} לציר של התכנון, או הקלידו מרחק.",
+    "move.hold_own_same": "הזזה לאורך {axis}. ציר {axis} של החלק עצמו באותו כיוון.",
+    "move.own_axis": "{axis} של החלק"
+  },
+  "ja": {
+    "move.hold_axis": "{axis} に沿って移動中。もう一度 {axis} を押すと部品自体の軸に切り替わります。距離を入力することもできます。",
+    "move.hold_own": "部品自体の {axis} 軸に沿って移動中。もう一度 {axis} を押すとデザインの軸に戻ります。距離を入力することもできます。",
+    "move.hold_own_same": "{axis} に沿って移動中。部品自体の {axis} 軸も同じ向きです。",
+    "move.own_axis": "部品の {axis}"
+  },
+  "ko": {
+    "move.hold_axis": "{axis} 방향으로 이동 중입니다. {axis} 키를 다시 누르면 부품 자체의 축을 사용합니다. 거리를 입력할 수도 있습니다.",
+    "move.hold_own": "부품 자체의 {axis}축을 따라 이동 중입니다. {axis} 키를 다시 누르면 디자인의 축을 사용합니다. 거리를 입력할 수도 있습니다.",
+    "move.hold_own_same": "{axis} 방향으로 이동 중입니다. 부품 자체의 {axis}축도 같은 방향입니다.",
+    "move.own_axis": "부품 {axis}"
+  },
+  "vi": {
+    "move.hold_axis": "Đang di chuyển theo {axis}. Nhấn {axis} lần nữa để dùng trục riêng của chi tiết, hoặc nhập khoảng cách.",
+    "move.hold_own": "Đang di chuyển theo trục {axis} riêng của chi tiết. Nhấn {axis} lần nữa để dùng trục của thiết kế, hoặc nhập khoảng cách.",
+    "move.hold_own_same": "Đang di chuyển theo {axis}. Trục {axis} riêng của chi tiết có cùng hướng.",
+    "move.own_axis": "{axis} của chi tiết"
+  },
+  "zh": {
+    "move.hold_axis": "正在沿 {axis} 移动。再按一次 {axis} 使用零件自身的轴，或输入距离。",
+    "move.hold_own": "正在沿零件自身的 {axis} 轴移动。再按一次 {axis} 使用设计的轴，或输入距离。",
+    "move.hold_own_same": "正在沿 {axis} 移动。零件自身的 {axis} 轴方向相同。",
+    "move.own_axis": "零件 {axis}"
+  }
+}

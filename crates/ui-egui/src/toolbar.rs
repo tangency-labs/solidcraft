@@ -3825,6 +3825,11 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
     if !popup_owner && !inline_editor && !chat_owner && crate::dialog_drag_undo::keys(app, ctx) {
         return;
     }
+    // X, Y, Z and a number while a handle of Move/Copy is dragged (#18122).
+    if !popup_owner && !inline_editor && !chat_owner && !app.ui.palette_open {
+        let used = crate::move_keys::keys(app, ctx);
+        drop_shortcut_events(ctx, &used, &used);
+    }
     // The Browser search is a view filter, not a design editor, and an unlocked sketch dimension
     // box shows a live preview value with no local text edits yet. Undo and Redo must reach the
     // design even while one of those fields has the keyboard (#24744, #26206).

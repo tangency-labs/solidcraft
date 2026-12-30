@@ -817,7 +817,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
         // or clicked with no drag. The ball and the plane squares drive no one value, so they
         // leave the keyboard where it was.
         let (mut dragged, mut released) = (false, false);
-        let triad_id = egui::Id::unique("sc_move_triad");
+        let triad_id = crate::move_keys::triad_id();
         if let Some(t) = crate::dialogs_move::triad(app, &d) {
             let steps = crate::dialogs_move::increments(app, &d);
             let step = steps.travel(snap_step(app.cam.half_height(), grid_ctx));
@@ -837,7 +837,8 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
         let rotation = draw_move_rotation(app, ui, painter, proj, &mut d);
         dragged |= rotation.is_some_and(|(_, changed)| changed);
         let handled = dragged || released;
-        box_takes_keyboard(ui.ctx(), &mut d, dragged, released);
+        let typing = crate::move_keys::typing(&d);
+        box_takes_keyboard(ui.ctx(), &mut d, dragged || typing, released);
         // The box stays clear of the triad's handles: it is a foreground area, so a box over a
         // handle takes the press and the drag never reaches the model (#6608).
         let mut place = box_place(app, proj);
@@ -853,13 +854,20 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
         let focus = take_focus(ui.ctx(), &mut d);
         if crate::dialogs_move::can_edit_values(app, &d)
             && let Some(bs) = at.and_then(|base| proj.to_screen(base))
-            && let Some((label, _, value)) = d.primary()
         {
             // Clear of the triad: its arrows reach LEN_PX and its rings RING of that, so a box
             // beside the centre would cover the handles the user is reaching for.
             let off = if triad.is_some() { vec2(crate::gizmo::LEN_PX as f32 + 16.0, -12.0) } else { vec2(16.0, -30.0) };
             let box_at = rotation.map_or(bs + off, |(end, _)| end + vec2(16.0, -12.0));
-            value_box_with(ui, label, value, box_at, focus || handled, true, place);
+            if let Some((label, before)) = crate::move_keys::own_box(&mut d) {
+                let mut value = before.clone();
+                value_box_with(ui, &label, &mut value, box_at, focus || handled, true, place);
+                if value != before {
+                    crate::move_keys::own_typed(app, &mut d, value);
+                }
+            } else if let Some((label, _, value)) = d.primary() {
+                value_box_with(ui, label, value, box_at, focus || handled, true, place);
+            }
         }
         app.dialog = Some(d);
         return;
