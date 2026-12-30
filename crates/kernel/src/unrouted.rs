@@ -852,6 +852,40 @@ pub fn reduce_mesh(body: &Body, target: usize) -> Result<(Body, usize)> {
     solidcraft_kernel_solidcore::reduce_mesh(body, target)
 }
 
+/// What the refusal of a Form's sheet calls it.
+const FORM_SHEET: &str = "form sheet";
+
+/// [`solidcraft_kernel_solidcore::nurbs_sheet`], a sheet of a Form. No operation's family is marked used by the
+/// sheets of a Form, as before: marking one would change the tag designs with a Form are saved with.
+pub fn nurbs_sheet(surface: &TensorSurface) -> Result<Body> {
+    crate::held_kernel::only_solidcore(&[], FORM_SHEET)?;
+    solidcraft_kernel_solidcore::nurbs_sheet(surface)
+}
+
+/// [`solidcraft_kernel_solidcore::nurbs_region_sheet`], as [`nurbs_sheet`].
+pub fn nurbs_region_sheet(surface: &TensorSurface, boundaries: &[Vec<[f64; 2]>]) -> Result<Body> {
+    crate::held_kernel::only_solidcore(&[], FORM_SHEET)?;
+    solidcraft_kernel_solidcore::nurbs_region_sheet(surface, boundaries)
+}
+
+/// [`solidcraft_kernel_solidcore::nurbs_region_sheet_with_planar_support`], as [`nurbs_sheet`].
+pub fn nurbs_region_sheet_with_planar_support(surface: &TensorSurface, boundaries: &[Vec<[f64; 2]>]) -> Result<Body> {
+    crate::held_kernel::only_solidcore(&[], FORM_SHEET)?;
+    solidcraft_kernel_solidcore::nurbs_region_sheet_with_planar_support(surface, boundaries)
+}
+
+/// [`solidcraft_kernel_solidcore::fitted_nurbs_sheet`], as [`nurbs_sheet`].
+pub fn fitted_nurbs_sheet(surface: &TensorSurface, tolerance: f64) -> Result<(Body, f64)> {
+    crate::held_kernel::only_solidcore(&[], FORM_SHEET)?;
+    solidcraft_kernel_solidcore::fitted_nurbs_sheet(surface, tolerance)
+}
+
+/// [`solidcraft_kernel_solidcore::fitted_nurbs_region_sheet`], as [`nurbs_sheet`].
+pub fn fitted_nurbs_region_sheet(surface: &TensorSurface, boundaries: &[Vec<[f64; 2]>], tolerance: f64) -> Result<(Body, f64)> {
+    crate::held_kernel::only_solidcore(&[], FORM_SHEET)?;
+    solidcraft_kernel_solidcore::fitted_nurbs_region_sheet(surface, boundaries, tolerance)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

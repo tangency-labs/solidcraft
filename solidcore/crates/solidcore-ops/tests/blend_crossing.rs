@@ -2970,6 +2970,131 @@ fn a_sloped_low_step_beside_a_hole_is_refused_not_built_foot_first() {
     }
 }
 
+/// False `BandsOverlap` refusal when a convex circular arc in a tangent chain shares a planar
+/// face with a disjoint concave circular arc well clear of both bands: sequential chamfers build
+/// cleanly, and the combined chamfer must build to the exact same volume and area.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's pick of an edge, not ops computing geometry
+fn disjoint_concave_arc_clear_of_tangent_chain_chamfers_together() {
+    all_fixes();
+    let s = std::f64::consts::FRAC_1_SQRT_2;
+    let r_outer = 20.0;
+    let r_neck = 25.0;
+    let cx = (r_outer + r_neck) * s;
+    let cy = cx;
+    let neck_x = cx - r_neck;
+    let pi = std::f64::consts::PI;
+    let profile = vec![
+        // Outer convex arc centered at origin from 135 deg through -90 deg to 45 deg
+        Curve::Arc {
+            center: [0.0, 0.0, 0.0],
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: r_outer,
+            start: 0.75 * pi,
+            end: 2.25 * pi,
+        },
+        // Right concave neck arc tangent to outer arc at 45 deg, going to (neck_x, cy)
+        Curve::Arc {
+            center: [cx, cy, 0.0],
+            axis: [0.0, 0.0, -1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: r_neck,
+            start: 0.75 * pi,
+            end: pi,
+        },
+        // Top flat
+        Curve::Line {
+            start: [neck_x, cy, 0.0],
+            end: [-neck_x, cy, 0.0],
+        },
+        // Left concave neck arc tangent to outer arc at 135 deg
+        Curve::Arc {
+            center: [-cx, cy, 0.0],
+            axis: [0.0, 0.0, -1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: r_neck,
+            start: 0.0,
+            end: 0.25 * pi,
+        },
+    ];
+    let base = extrude(
+        &profile,
+        [0.0, 0.0, 1.0],
+        20.0,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    // Cut a central slot capped by a radius-21 cylinder around the origin
+    let tunnel = built(|k| {
+        let mut c = create_cylinder(k, Vec3::ZERO, 6.0, 50.0)?;
+        api_translate(
+            k,
+            Some(TransformObject::Brep(&mut c)),
+            Vec3::new(0.0, 0.0, -25.0),
+        )?;
+        api_rotate(
+            k,
+            Some(TransformObject::Brep(&mut c)),
+            Vec3::ZERO,
+            Vec3::new(1.0, 0.0, 0.0),
+            -90.0,
+        )?;
+        Ok(c)
+    });
+    let cap = make_cylinder([0.0, 0.0, -15.0], 21.0, 30.0).unwrap();
+    let cutter = boolean(tunnel, cap, BooleanOp::Intersect).unwrap().unwrap();
+    let part = boolean(base, cutter, BooleanOp::Subtract).unwrap().unwrap();
+
+    let e0 = edge_at(&part, [r_outer, 0.0, 0.0]);
+    let mid_ang = 0.875 * pi;
+    let e1 = edge_at(
+        &part,
+        [
+            cx + r_neck * det::cos(mid_ang),
+            cy - r_neck * det::sin(mid_ang),
+            0.0,
+        ],
+    );
+    let e2 = edge_at(&part, [0.0, 21.0, 0.0]);
+    let d = 1.0;
+
+    // Reference: sequential chamfers build cleanly
+    let seq = part.copy().unwrap();
+    blend(&seq, Blend::Chamfer, &[e0, e1], &[d], &[], Corners::Filled).unwrap();
+    let seq_e2 = edge_at(&seq, [0.0, 21.0, 0.0]);
+    blend(&seq, Blend::Chamfer, &[seq_e2], &[d], &[], Corners::Filled).unwrap();
+    assert!(seq.check(CheckLevel::All).unwrap().is_valid());
+    let want_vol = volume(&seq);
+    let want_area = seq.area(1e-9).unwrap();
+
+    // Combined: must build to the exact same volume and area
+    let out = part.copy().unwrap();
+    if let Err(err) = blend(
+        &out,
+        Blend::Chamfer,
+        &[e0, e1, e2],
+        &[d],
+        &[],
+        Corners::Filled,
+    ) {
+        panic!("combined chamfer failed: {err:#?}");
+    }
+    assert!(out.check(CheckLevel::All).unwrap().is_valid());
+    assert!(
+        rel(volume(&out), want_vol) < 1e-8,
+        "vol {} vs {want_vol}",
+        volume(&out)
+    );
+    assert!(
+        rel(out.area(1e-9).unwrap(), want_area) < 1e-7,
+        "area {} vs {want_area}",
+        out.area(1e-9).unwrap()
+    );
+}
+
 /// SolidCraft #37670: the 37.5 x 12.5 x 22.5 box with its top front edge (y = 0, z = 22.5)
 /// chamfered `d`, its chamfer's lower edge (y = 0, z = 22.5 - d) and the upright front-left
 /// edge (x = 0, y = 0) under that edge's end rounded together, R`r`.
