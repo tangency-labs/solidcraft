@@ -17,7 +17,7 @@
     "ui.drawing_panel.padding_vertical": "Vertical",
     "ui.drawing_panel.padding_vertical_help": "Espacio entre el texto de una celda y las líneas de arriba y de abajo. Una fila crece cuando su altura deja menos.",
     "ui.save_mesh.curved_faces": "Caras curvas",
-    "ui.save_mesh.curved_faces_tip": "Conformada evita que los triángulos de las caras curvas se vuelvan estrechos. Compacta usa solo los que necesita la tolerancia: un archivo más pequeño con triángulos largos y delgados.",
+    "ui.save_mesh.curved_faces_tip": "Regular evita que los triángulos de las caras curvas se vuelvan estrechos. Compacto usa solo los que necesita la tolerancia: un archivo más pequeño con triángulos largos y delgados.",
     "ui.save_mesh.quality_custom": "Personalizado",
     "ui.save_mesh.tolerance": "Tolerancia",
     "ui.save_mesh.tolerance_range": "La tolerancia debe estar entre {min} y {max}",
