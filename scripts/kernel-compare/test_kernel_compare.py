@@ -120,7 +120,7 @@ class Grading(unittest.TestCase):
         self.assertEqual(compare.finding(answer(9581.4947159), again), "as good", "the case's own tolerance lets it pass")
         self.assertEqual(compare.finding(answer(9581.4947159), answer(9581.6)), "wrong shape")
 
-    def test_a_rule_the_owner_ruled_against_is_listed_apart(self):
+    def test_what_differs_from_the_chosen_behaviour_is_listed_apart(self):
         name = "every-chamfer-pocket-rim-5-5-past-the-floor"
 
         def answer(volume):
@@ -128,7 +128,7 @@ class Grading(unittest.TestCase):
             return compare.graded({"status": "fail", "checks": [check], "measured": {"volume_mm3": volume}, "seconds": 0.1}, name)
 
         groove, floor = answer(19265.666666666668), answer(compare.ALSO_RIGHT[name])
-        self.assertEqual(compare.finding(groove, floor), compare.AGAINST_RULING)
+        self.assertEqual(compare.finding(groove, floor), compare.NOT_CHOSEN)
         self.assertEqual(compare.finding(groove, groove), "as good")
         self.assertEqual(compare.finding(groove, answer(19000.0)), "wrong shape")
 
@@ -136,7 +136,7 @@ class Grading(unittest.TestCase):
             return compare.graded({"status": "fail", "error": "succeeded where the case expects a refusal", "seconds": 0.1}, name)
 
         refused = compare.graded({"status": "pass", "refused_with": "step 3 (solid.fillet): too large", "seconds": 0.1}, "every-l-bracket-inside-bend-r36-refused")
-        self.assertEqual(compare.finding(refused, built("every-l-bracket-inside-bend-r36-refused")), compare.AGAINST_RULING)
+        self.assertEqual(compare.finding(refused, built("every-l-bracket-inside-bend-r36-refused")), compare.NOT_CHOSEN)
         self.assertEqual(compare.finding(refused, built("another")), compare.BUILT)
 
     def test_a_point_where_the_skin_meets_itself_is_no_wrong_shape(self):
