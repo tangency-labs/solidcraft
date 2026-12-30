@@ -42,7 +42,7 @@ pub const SWEEP_DOC: &str = "joint: id|name; from, to: its value the sweep runs 
      pairs (checked), touching_at_start: [[a, b]] (pairs already touching at `from`, such as parts joined face to face or a door \
      on its frame: these stop it only once they pass into each other deeper than they start), touching_parts (where their \
      bodies sit), turning_in_place: [[a, b]] (pairs of touching_at_start with bodies that only turned about their own axis of \
-     revolution, such as a shaft in its bearing: those bodies were not measured, as such a turn cannot take them further into \
+     revolution, such as a shaft in its bearing, or a ball about its centre: those bodies were not measured, as such a turn cannot take them further into \
      each other), intended?: [{a, b, reason}] (pairs of bodies declared intended, for the session with inspect.interference's \
      exclude_pairs [a, b, reason] or saved in the design with assembly.intended_contact.add: not checked, so they never stop it), \
      budget_s, budget_exceeded, budget_ran_out: \"time\" | \"samples\" | \"bisections\" (a contact reported \
