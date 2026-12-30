@@ -6227,10 +6227,8 @@ fn apply_evaluated_link(
     }
     let built = built_link_bodies(ctx.s, link.feature);
     let import = ctx.kept_imports.last().cloned();
-    let old_index = match ctx.s.doc.feature(link.feature).map(|f| &f.kind) {
-        Some(FeatureKind::Import { body_index, .. }) => *body_index,
-        _ => None,
-    };
+    // Taken now: below, the feature gets the new file's settings.
+    let old_read = ctx.s.doc.feature(link.feature).and_then(OldLinkRead::of);
     let same_place = |old: usize, new: usize| {
         let was = built.as_ref().and_then(|(state, slots)| state.bodies.get(*slots.get(&old)?));
         let now = import.as_ref().and_then(|import| import.bodies.get(new));
@@ -6298,7 +6296,7 @@ fn apply_evaluated_link(
     }
     if !same && unnamed {
         let moved = import.as_ref().and_then(|import| {
-            let was = OldLinkBodies::of(ctx.s, link.feature, built.as_ref(), old, old_index)?;
+            let was = OldLinkBodies::of(built.as_ref(), old, old_read.as_ref())?;
             carry_face_numbers(ctx.s, link.feature, &was, old, &old_names, import)
         });
         if moved.is_none()
@@ -7489,6 +7487,24 @@ fn part_within(s: &Session, index: Option<&OccurrenceComponents>, part: u64, com
     }
 }
 
+/// How a design read the version of a linked file it holds.
+struct OldLinkRead {
+    body_index: Option<usize>,
+    mode: solidcraft_kernel::StepReadMode,
+    tree: Vec<solidcraft_kernel::StepNode>,
+}
+
+impl OldLinkRead {
+    fn of(f: &solidcraft_doc::Feature) -> Option<Self> {
+        match &f.kind {
+            FeatureKind::Import { body_index, components, .. } => {
+                Some(Self { body_index: *body_index, mode: f.step_read_mode(), tree: components.clone() })
+            }
+            _ => None,
+        }
+    }
+}
+
 /// The bodies the last version of a linked file made, to match the faces of the new version to.
 enum OldLinkBodies<'a> {
     /// The model has them.
@@ -7499,20 +7515,20 @@ enum OldLinkBodies<'a> {
 
 impl<'a> OldLinkBodies<'a> {
     fn of(
-        s: &Session,
-        feature: u64,
         built: Option<&'a (std::sync::Arc<solidcraft_doc::ModelState>, std::collections::HashMap<usize, usize>)>,
         old: &ImportSource,
-        body_index: Option<usize>,
+        read: Option<&OldLinkRead>,
     ) -> Option<Self> {
         if let Some((state, slots)) = built {
             return Some(Self::Built(state, slots));
         }
-        let closed = s.doc.feature(feature)?.closed_surface_models;
         match &old.1 {
             Some(records) => solidcraft_kernel::records_import_shared(records).ok(),
             None if old.0.is_empty() => None,
-            None => solidcraft_kernel::step_import_selection_shared_mode(&old.0, body_index, closed).ok(),
+            None => {
+                let read = read?;
+                solidcraft_kernel::step_import_of_design(&old.0, None, read.body_index, read.mode, &read.tree).ok()
+            }
         }
         .map(Self::Read)
     }
