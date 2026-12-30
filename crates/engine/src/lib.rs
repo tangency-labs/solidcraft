@@ -7371,6 +7371,11 @@ impl Session {
             }
             value => value,
         };
+        // An old split whose sketch now has planar curves splits by those: a new split from here on,
+        // as opening the design has it, in the same undo step, whichever command drew them (#43373).
+        if r.is_ok() && spec.undoable && !Arc::ptr_eq(&self.doc, &before.doc) && self.doc.has_planar_cuts_off_curve() {
+            self.doc_mut().clear_planar_cuts_off_curve();
+        }
         // Part numbers built from parameters follow them, in the same undo step (#26038).
         if r.is_ok()
             && outermost

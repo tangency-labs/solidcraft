@@ -9694,9 +9694,10 @@ impl Default for Document {
     }
 }
 
-/// Whether `f` is a sketch whose planar curves split a face, not its 3D curves.
+/// Whether `f` is a sketch whose planar curves split a face, not its 3D curves. One with no curves
+/// yet, or none left, splits nothing: its 3D curves may be drawn anew.
 fn splits_by_planar_curves(f: &Feature) -> bool {
-    matches!(&f.kind, FeatureKind::Sketch { sketch, .. } if !sketch.splits_with_wires())
+    matches!(&f.kind, FeatureKind::Sketch { sketch, .. } if sketch.curves.iter().any(|c| !c.construction))
 }
 
 /// Whether `kind` splits faces by the planar curves of its sketch, as `planar` tells of an id.
@@ -11349,15 +11350,21 @@ impl Document {
     /// split alone, and sees no sketch. Kept, it would let the split take a 3D curve later that a
     /// new split refuses. A split whose sketch isn't here keeps it: a step of an exported script is
     /// read as a design with that one feature, and [`Document::insert_feature`] looks again.
-    fn clear_planar_cuts_off_curve(&mut self) {
+    pub fn clear_planar_cuts_off_curve(&mut self) {
         let planar: std::collections::HashSet<u64> = self.features.iter().filter(|f| splits_by_planar_curves(f)).map(|f| f.id).collect();
         for f in &mut self.features {
             clear_planar_cut_off_curve(&mut f.kind, |sketch| planar.contains(&sketch));
         }
     }
 
+    /// Whether a split by a sketch's planar curves has `cuts_off_curve`: an edit of that sketch drew
+    /// its first planar curve, and [`Document::clear_planar_cuts_off_curve`] is due.
+    pub fn has_planar_cuts_off_curve(&self) -> bool {
+        self.features.iter().any(|f| matches!(f.kind, FeatureKind::SplitFace { cuts_off_curve: true, .. }) && self.splits_by_planar_curves(&f.kind))
+    }
+
     /// Whether `kind` splits faces by the planar curves of a sketch of this design. Such a split
-    /// has no `cuts_off_curve`: opening, replaying and editing it all go by this.
+    /// has no `cuts_off_curve`: opening, replaying and editing it or its sketch all go by this.
     pub fn splits_by_planar_curves(&self, kind: &FeatureKind) -> bool {
         is_planar_split(kind, |sketch| self.feature(sketch).is_some_and(splits_by_planar_curves))
     }
