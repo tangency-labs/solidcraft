@@ -818,8 +818,9 @@ own (a parameter whose name the assembly already has comes in as `w_2`), and the
 forgotten. The component keeps its name, every placement, the joints on it, the looks given in
 the assembly, and the named selections, datums and tolerance frames on its faces; links inside the linked design are broken the same way, so nothing stays linked.
 The dimensions, balloons and other annotations of the assembly's drawings stay on the part's
-edges and faces, with Undo and Redo too; one whose edge or face the history doesn't build reads
-lost, and a warning names its drawing. When the file can't be read, the component keeps its bodies without history and a warning names
+edges and faces, with Undo and Redo too; one whose edge or face the history doesn't build, or
+whose body sits in a subcomponent the part places more than once, reads lost, and a warning names
+its drawing. When the file can't be read, the component keeps its bodies without history and a warning names
 the file. A link that keeps a design's components is the exception: they are already components
 here, so they stay as ordinary components with the bodies the link read and the design's history
 is not brought in (it would add its components a second time; the reply's notices say so, and that
