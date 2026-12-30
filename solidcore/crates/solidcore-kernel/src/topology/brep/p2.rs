@@ -118,7 +118,7 @@ use crate::query::face::p1 as qface1;
 use crate::query::face::p2::{curve_on_classify_mut, CurveOnClassifyBrep};
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::surface::trim_srf_cache::TrimSrfCache;
-use crate::topology::brep::p1;
+use crate::topology::brep::{cone_tip, p1};
 use crate::topology::brep_cache::{self, BrepCache, CacheObject, CacheSource};
 use crate::topology::edge::{
     self, AttributeFilter, NotificationStores, NotifyEnv, NotifyState, SetCurveOptions,
@@ -1988,7 +1988,8 @@ fn edgeuse_region(b: &Brep, eu: EdgeuseId) -> Result<Option<RegionId>> {
 /// `SM_ERR` for a hit that is not a face, edge or vertex, for an edge whose sectoring
 /// finds no edge use, and for a vertex use that is neither an edge nor a loop vertex
 /// use; (not upstream) [`QueryFailure::VertexSectorsDisagree`] for a vertex hit whose
-/// votes name more than one region; errors of the curve evaluations and sectoring; [`SolidError::InvalidInput`]
+/// votes name more than one region, or at a cone's tip one of whose edges reads the curve on the
+/// wrong side of the cone (`cone_tip`); errors of the curve evaluations and sectoring; [`SolidError::InvalidInput`]
 /// where upstream dereferences null; [`SolidError::Unported`] from
 /// the sectoring callees.
 ///
@@ -2078,6 +2079,21 @@ pub fn local_curve_sector<'e>(
             let mut regions: Vec<Option<RegionId>> = Vec::new();
             let mut votes: Vec<u64> = Vec::new();
 
+            // Not upstream (#37969): the faces that come to a tip here, whose edges can read the
+            // curve on the wrong side of it (`cone_tip`)
+            let tips = tips_at(k, &b, v)?;
+            let back = test_dir.length_and_unit().map(|(_, d)| d);
+            // one whole cone tells its side itself, and a tip that is not round none
+            if let (&[(f, tip)], 1) = (tips.as_slice(), vertex::faces(&b, v)?.len()) {
+                let Some(outside) = back.and_then(|d| tip.outside(d)) else {
+                    return Err(SolidError::query(OP, QueryFailure::VertexSectorsDisagree));
+                };
+                let side = tip.outward() * if outside { 1.0 } else { -1.0 };
+                let (_dist, region) =
+                    p1::find_sector_of_face(k, b.reborrow(), f, Some(tip.beside), test_pnt, side)?;
+                return Ok(region);
+            }
+
             // for every vertexuse
             for vu in vertex::vertexuses(&b, v)? {
                 if vu1::is_edge_vertexuse(&b, vu)? {
@@ -2092,11 +2108,23 @@ pub fn local_curve_sector<'e>(
                         .edge
                         .ok_or(null_deref("edge use without edge"))?;
                     let ivl = b.edge(e)?.interval;
-                    let edge_t = if b.edgeuse(eu)?.orientation == OrientType::Same {
-                        ivl.min()
-                    } else {
-                        ivl.max()
-                    };
+                    let at_start = b.edgeuse(eu)?.orientation == OrientType::Same;
+                    let mut edge_t = if at_start { ivl.min() } else { ivl.max() };
+                    if !tips.is_empty() {
+                        let ruling = edge_leaves_along(k, &b, e, at_start)?;
+                        // a face has no normal at its tip: the edge's sectors are read beside it
+                        edge_t = ivl.evaluate(if at_start { 1e-3 } else { 1.0 - 1e-3 });
+                        if let (Some(ruling), Some(back)) = (ruling, back) {
+                            // (the other edges there may not know of the cone either, as the
+                            // one between two flat cuts through its axis: no vote is left out)
+                            if tips.iter().any(|(_, tip)| tip.misread_by(ruling, back)) {
+                                return Err(SolidError::query(
+                                    OP,
+                                    QueryFailure::VertexSectorsDisagree,
+                                ));
+                            }
+                        }
+                    }
                     let sector = edge::find_radial_sector_of_curve(
                         k,
                         b.edit()?,
@@ -2152,6 +2180,55 @@ pub fn local_curve_sector<'e>(
         }
         _ => Err(SolidError::topology(OP, TopologyFailure::HitNotOnBoundary)),
     }
+}
+
+/// The faces of `b` whose surface comes to a tip at `v`, each with it ([`cone_tip`]). A face
+/// whose surface does not evaluate has none.
+///
+/// # Errors
+///
+/// Those of the topology reads; port errors of the evaluation.
+fn tips_at(k: &Kernel, b: &Brep, v: VertexId) -> Result<Vec<(FaceId, cone_tip::Tip)>> {
+    let point = vertex::point(b, v)?;
+    let tolerance = vertex::tolerance(b, v)?.max(b.tolerance());
+    let mut tips = Vec::new();
+    for f in vertex::faces(b, v)? {
+        let Some(surface) = face2::surface(b, f)? else {
+            continue;
+        };
+        if matches!(surface.kind(), SurfaceKind::Plane(_)) {
+            continue;
+        }
+        let domain = face2::uv_domain(b, f)?;
+        let tip = cone_tip::tip_of_face(k, surface, &domain, point, tolerance);
+        if let Some(tip) = native_failure(tip)?.flatten() {
+            tips.push((f, tip));
+        }
+    }
+    Ok(tips)
+}
+
+/// The unit direction edge `e` leaves one of its ends along, its start or else its end; `None`
+/// where its curve gives none.
+///
+/// # Errors
+///
+/// Those of the topology reads; port errors of the evaluation.
+fn edge_leaves_along(k: &Kernel, b: &Brep, e: EdgeId, start: bool) -> Result<Option<Vec3>> {
+    let record = b.edge(e)?;
+    let Some(curve) = record.curve.as_ref() else {
+        return Ok(None);
+    };
+    let (t, sign) = if start {
+        (record.interval.min(), 1.0)
+    } else {
+        (record.interval.max(), -1.0)
+    };
+    let along = native_failure(curve.evaluate(k, t, 1, start, true))?;
+    Ok(along
+        .and_then(|d| d.get(1).copied())
+        .and_then(|d| (d * sign).length_and_unit())
+        .map(|(_, unit)| unit))
 }
 
 /// Where a point on faces' common boundary lies: an edge of the faces or a vertex of it.
@@ -2272,7 +2349,8 @@ pub(crate) fn cache_entity(object: CacheObject) -> Result<EntityRef> {
 /// `owner_of` as in [`BrepObjects`](crate::topology::brep_cache::BrepObjects)) and classifies
 /// the start point: the infinite region (or the first region when there is none) when
 /// nothing is hit, else the region [`local_curve_sector`] finds stepping back from the
-/// closest, lowest dimensional hit along the ray. `answer_limit` bounds the distance
+/// closest, lowest dimensional hit along the ray. A hit on a face within the B-rep's tolerance
+/// of its boundary is one on the boundary (not upstream). `answer_limit` bounds the distance
 /// searched (`pOptAnswerLimit`).
 ///
 /// # Errors
@@ -2393,7 +2471,7 @@ fn ray_fire_with_solver<'e>(
     ray_zone_tol_3d: f64,
     answer_limit: Option<f64>,
     split_vote: SplitVertexVote,
-    solve: impl FnOnce(
+    solve: impl FnMut(
         BrepEdit<'_>,
         Point3,
         TopologySolveOptions<'_>,
@@ -2426,7 +2504,7 @@ pub(crate) fn ray_fire_with_bbox_and_solver<'e>(
     direction: Vec3,
     ray_zone_tol_3d: f64,
     answer_limit: Option<f64>,
-    solve: impl FnOnce(
+    solve: impl FnMut(
         BrepEdit<'_>,
         Point3,
         TopologySolveOptions<'_>,
@@ -2454,7 +2532,7 @@ fn ray_fire_split_vote<'e>(
     ray_zone_tol_3d: f64,
     answer_limit: Option<f64>,
     split_vote: SplitVertexVote,
-    solve: impl FnOnce(
+    mut solve: impl FnMut(
         BrepEdit<'_>,
         Point3,
         TopologySolveOptions<'_>,
@@ -2577,12 +2655,47 @@ fn ray_fire_split_vote<'e>(
         }
     }
 
+    // Not upstream: the same boundary where only one of the faces ending there reports the ray.
+    // A ray level with the lowest edge of a leaning wall passes it 1e-10 off: beyond the ray's own
+    // tolerance (1e-12 from a boolean), so the edge is no hit, and off both of its faces, one of
+    // which the solve still takes for met. That face alone says the start is on its material side,
+    // where the edge's sectors say it is beside the wall.
+    let mut hit_tol = ray_zone_tol_3d;
+    if intersection.point_class() == PointClassType::Face {
+        let tolerance_3d = ray_zone_tol_3d.max(b.tolerance());
+        let boundary = solve(
+            b.reborrow(),
+            start + best.start.solution_value * ray,
+            TopologySolveOptions {
+                operation: SolverOperation::Intersect,
+                requested: SolutionRequested::Single,
+                tolerance_3d,
+                best_answer_so_far_sq: 0.0,
+                opt_vectors: &[],
+            },
+        )?;
+        if let Some(on) = boundary.get(0) {
+            let object = cache_entity(on.objects[0].ok_or(null_deref("null solution object"))?)?;
+            if matches!(object, EntityRef::Edge(_) | EntityRef::Vertex(_)) {
+                intersection.load_from_intersection(
+                    ray_zone_tol_3d,
+                    object,
+                    &on.start,
+                    0,
+                    best.start.solution_value,
+                )?;
+                intersection.set_gap_3d(best.start.solution_value);
+                hit_tol = tolerance_3d;
+            }
+        }
+    }
+
     // Not upstream (#22582): a ray that grazes a curved edge says nothing about the edge's
     // sectors, and the next ray is fired instead.
     if let (PointClassType::Edge, Some(EntityRef::Edge(e))) =
         (intersection.point_class(), intersection.object())
     {
-        if ray_grazes_edge(k, &b, e, intersection.t_param(), ray, ray_zone_tol_3d)? {
+        if ray_grazes_edge(k, &b, e, intersection.t_param(), ray, hit_tol)? {
             return Err(SolidError::query(OP, QueryFailure::TangentAlongEdge));
         }
     }
@@ -2622,7 +2735,14 @@ fn ray_fire_split_vote<'e>(
     // the ray point: Orientation is Opposite.
     // (Not upstream) A vertex whose votes name more than one region leaves the start's region
     // unknown, not the hit: a caller that reads the hit alone keeps it.
-    let region = match local_curve_sector(k, b, &line, &ivl, OrientType::Opposite, &intersection) {
+    let region = match local_curve_sector(
+        k,
+        b.reborrow(),
+        &line,
+        &ivl,
+        OrientType::Opposite,
+        &intersection,
+    ) {
         Err(e)
             if split_vote == SplitVertexVote::KeepHit
                 && matches!(e.query_failure(), Some(QueryFailure::VertexSectorsDisagree)) =>
@@ -2631,10 +2751,102 @@ fn ray_fire_split_vote<'e>(
         }
         sectored => sectored?,
     };
+
+    // Not upstream (solidcraft#42130): where two solids of the B-rep lie on each other, the ray
+    // meets a face of both at one place, and the hit is either's. Beside the one is void, and the
+    // start can be in the other all the same: it is, if that one's face has it on its material side.
+    let in_void = match region {
+        Some(r) => b.region(r)?.is_void() == 1,
+        None => false,
+    };
+    if in_void {
+        let of_hit = solids_at(&b, intersection.object())?;
+        let one_place = hit_tol.max(b.tolerance());
+        for ii in 0..solutions.len() {
+            let this = *solutions.get(ii).ok_or(null_deref("solution index"))?;
+            let distance = this.start.solution_value;
+            let object = cache_entity(this.objects[0].ok_or(null_deref("null solution object"))?)?;
+            let EntityRef::Face(face) = object else {
+                continue;
+            };
+            // a face of the solid that was hit is another side of it, met near its edge
+            if (distance - best.start.solution_value).abs() > one_place
+                || solids_at(&b, Some(object))?
+                    .iter()
+                    .any(|r| of_hit.contains(r))
+            {
+                continue;
+            }
+            let at = start + distance * ray;
+            let mut other = PointClassification::new(ray_zone_tol_3d);
+            if qface1::point_inside_face_edit(k, b.reborrow(), face, at, one_place)? {
+                other.load_from_intersection(ray_zone_tol_3d, object, &this.start, 0, distance)?;
+            } else {
+                // on that face's boundary (a tube's seam) the edge's sectors tell the side, not
+                // the face
+                qface1::point_3d_classify_edit(
+                    k,
+                    b.reborrow(),
+                    face,
+                    at,
+                    one_place,
+                    true,
+                    &mut other,
+                    qface1::Point3dClassifyOptions::default(),
+                )?;
+                let (PointClassType::Edge, Some(EntityRef::Edge(e))) =
+                    (other.point_class(), other.object())
+                else {
+                    continue;
+                };
+                if ray_grazes_edge(k, &b, e, other.t_param(), ray, hit_tol)? {
+                    continue;
+                }
+                other.set_gap_3d(distance);
+            }
+            let beside = native_failure(local_curve_sector(
+                k,
+                b.reborrow(),
+                &line,
+                &ivl,
+                OrientType::Opposite,
+                &other,
+            ))?;
+            let Some(Some(r)) = beside else {
+                continue;
+            };
+            if b.region(r)?.is_void() == 0 {
+                return Ok(RayFireResult {
+                    region: Some(r),
+                    intersection: other,
+                });
+            }
+        }
+    }
     Ok(RayFireResult {
         region,
         intersection,
     })
+}
+
+/// The regions of material at the face, the edge or the vertex `object`: those its faces bound.
+/// Not upstream.
+fn solids_at(b: &Brep, object: Option<EntityRef>) -> Result<Vec<RegionId>> {
+    let faces = match object {
+        Some(EntityRef::Face(f)) => vec![f],
+        Some(EntityRef::Edge(e)) => edge::faces(b, e, None)?,
+        Some(EntityRef::Vertex(v)) => vertex::faces(b, v)?,
+        _ => Vec::new(),
+    };
+    let mut out = Vec::new();
+    for f in faces {
+        for r in face2::face_side_regions(b, f)?.into_iter().flatten() {
+            if b.region(r)?.is_void() == 0 && !out.contains(&r) {
+                out.push(r);
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Whether `ray` (a unit direction) meets edge `e` of `b` at its curve parameter `t` too close
