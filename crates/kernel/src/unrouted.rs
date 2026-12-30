@@ -529,10 +529,26 @@ pub fn thicken_opposite_sides(body: &Body, thickness: f64) -> Result<(Body, Hist
 /// a sheet thickened `from_thickness` at `from` changing at a constant rate to `to_thickness` at
 /// `to` (tangency-labs/solidcraft#34045). The Boolean operation's too: the slab is cut back by one, so
 /// a change to what a boolean makes must rebuild a saved tapered Thicken as well.
+/// Asked first of the kernel holding the sheet, with inputs solidcore takes
+/// ([`solidcraft_kernel_solidcore::checks::thicken_tapered`]), a thickness that is the same all over
+/// the sheet as a plain [`crate::thicken`]; else solidcore's.
 pub fn thicken_tapered(body: &Body, from: Vec3, from_thickness: f64, to: Vec3, to_thickness: f64, symmetric: bool) -> Result<Body> {
     let _ = which(OpKind::Thicken);
     let _ = which(OpKind::Boolean);
-    solidcraft_kernel_solidcore::thicken_tapered(body, from, from_thickness, to, to_thickness, symmetric)
+    let op = OpKind::Thicken;
+    if solidcraft_kernel_api::asked::active_for(op.name()).is_some() {
+        if let Some(even) = solidcraft_kernel_solidcore::checks::thicken_tapered(body, from, from_thickness, to, to_thickness)? {
+            return crate::thicken(body, even, symmetric);
+        }
+        let ask = |k: &dyn solidcraft_kernel_api::HeldKernel, h: &dyn solidcraft_kernel_api::HeldBody| {
+            k.thicken_tapered(h, (from, from_thickness), (to, to_thickness), symmetric)
+        };
+        let adopt = |made| solidcraft_kernel_solidcore::adopt::made_from(made, body);
+        if let Some(made) = crate::modelling::held_as(body, op, ask, adopt) {
+            return made;
+        }
+    }
+    crate::held_kernel::reran(op.name(), || solidcraft_kernel_solidcore::thicken_tapered(body, from, from_thickness, to, to_thickness, symmetric))
 }
 
 /// [`solidcraft_kernel_solidcore::draft_corners`], marking the Draft operation's family used.
