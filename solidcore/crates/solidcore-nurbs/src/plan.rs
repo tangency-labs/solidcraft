@@ -569,8 +569,13 @@ fn nurbs_derivs_rounding<C>(
     basis_funs(&knots[0], su, pu - 1, u, &mut bdu)?;
     basis_funs(&knots[1], sv, pv - 1, v, &mut bdv)?;
     let (mut s_u, mut s_v) = ([0.0; 4], [0.0; 4]);
-    let terms = (pu + 1) * (pv + 1);
-    let mut e_u = normal::Terms::new(s, max_xyz, terms);
+    let mut e_u = normal::Terms::new(s);
+    for (b, nv0) in bv.iter().take(pv + 1).enumerate() {
+        for (a, nu0) in bu.iter().take(pu + 1).enumerate() {
+            let k = (sv + b - pv) * nu + su + a - pu;
+            e_u.point(nu0 * nv0, components(ctrl.get(k)?));
+        }
+    }
     let mut e_v = e_u;
     // Differentiate control points before summing. In particular, a constant
     // pole row has an exactly zero tangent, without cancelling large terms.

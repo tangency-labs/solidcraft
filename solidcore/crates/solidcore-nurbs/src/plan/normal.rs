@@ -36,7 +36,7 @@ pub(super) fn normal(a: Vec3, b: Vec3) -> Option<Vec3> {
 /// Whether a partial has no direction: each of its coordinates is within the largest `rounding` it
 /// can have ([`Rounding`]; zero where that was not worked out, a partial far longer).
 pub(super) fn lost(partial: Vec3, rounding: f64) -> bool {
-    rounding > 0.0 && partial.x.abs().max(partial.y.abs()).max(partial.z.abs()) <= rounding
+    rounding > 0.0 && largest(partial.x, partial.y, partial.z) <= rounding
 }
 
 /// The largest rounding at a point of a spline: of each coordinate of its two first partials, and of
@@ -45,6 +45,10 @@ pub(super) fn lost(partial: Vec3, rounding: f64) -> bool {
 pub(super) struct Rounding {
     pub(super) partials: [f64; 2],
     pub(super) points: f64,
+}
+
+fn largest(x: f64, y: f64, z: f64) -> f64 {
+    x.abs().max(y.abs()).max(z.abs())
 }
 
 /// What the rounding of a rational spline's partial `S_d = (X_d - p W_d) / W` is worked out from, added
@@ -58,12 +62,17 @@ pub(super) struct Rounding {
 ///    `p' = R p + t` are together at most `1 + 2 sqrt(3)` times the largest coordinate where the body
 ///    lay no farther out before: `|R p| <= sqrt(3) |p|` and `|t| <= |p'| + |R p|`. So `X` is off by at
 ///    most `ρ |X|`, `ρ = γ_6 (1 + 2 sqrt(3))`, and both ends of each difference are:
-///    `ρ Σ c_k (|X_a| + |X_b|)`. The weight is not placed: it is exact here.
+///    `ρ Σ c_k (|X_a| + |X_b|)`. The weight is not placed: it is exact here. (A body that was made
+///    farther out and moved back keeps the rounding from there, which its points do not tell: a
+///    tip of it can lie outside this bound, and then keeps the normal it had.)
 /// 2. The sums. The coefficients `c_k` are the same numbers in all four coordinates, so their own
 ///    rounding only scales the differences. Beside it a term is rounded once in its difference, once
 ///    in its product, and once in each sum: at most `n = (p_u + 1)(p_v + 1) + 1` times, and four
 ///    times more in `(X_d - p W_d) / W`: `γ_(n+4) Σ c_k (|X_b - X_a| + |p| |W_b - W_a|)`.
-/// 3. The point `p`, in `p W_d`: off by `δ = (ρ + 2 γ_n) max|X| / |W|`, so `δ Σ c_k |W_b - W_a|`.
+/// 3. The point `p`, in `p W_d`: `X` and `W` are sums over the same control points, of the terms
+///    `N_k X_k` and `N_k W_k`, so `p` is off by `δ = (ρ + 2 γ_n) q`, `q = Σ N_k |X_k| / |W|`, and the
+///    product by `δ Σ c_k |W_b - W_a|`. (`q` bounds `|p|` in 2, and with weights of one sign it is no
+///    larger than the largest coordinate, however much they differ.)
 ///
 /// The three over `|W|` ([`Terms::rounding`]). No constant is chosen here: a partial that is zero but
 /// for its rounding is within it, and a partial above it is not all rounding.
@@ -76,11 +85,11 @@ pub(super) struct Rounding {
 /// face, and its points are as good as ever.
 #[derive(Clone, Copy)]
 pub(super) struct Terms {
-    /// The weight `W`, and the largest `|X|` over it: a bound of `|p|`.
+    /// The weight `W`, and `q`.
     weight: f64,
     point: f64,
-    /// The roundings of a term, `n`.
-    n: usize,
+    /// The control points in the sums.
+    count: usize,
     /// `Σ c_k (|X_a| + |X_b|)`, `Σ c_k |X_b - X_a|` and `Σ c_k |W_b - W_a|`.
     ends: f64,
     differences: f64,
@@ -88,25 +97,35 @@ pub(super) struct Terms {
 }
 
 impl Terms {
-    /// For the partials at the homogeneous point `s`, sums of at most `terms` terms over control
-    /// points with coordinates up to `max_xyz`.
-    pub(super) fn new(s: [f64; 4], max_xyz: f64, terms: usize) -> Terms {
+    /// For the partials at the homogeneous point `s`, whose terms are still to be given
+    /// ([`Terms::point`]).
+    pub(super) fn new(s: [f64; 4]) -> Terms {
         Terms {
             weight: s[3].abs(),
-            point: max_xyz / s[3].abs(),
-            n: terms + 1,
+            point: 0.0,
+            count: 0,
             ends: 0.0,
             differences: 0.0,
             weights: 0.0,
         }
     }
 
-    /// The term `c (b - a)`.
+    /// The term `n c` of the point: the control point `c` at the basis function's value `n`.
+    pub(super) fn point(&mut self, n: f64, c: [f64; 4]) {
+        self.point += n.abs() * largest(c[0], c[1], c[2]) / self.weight;
+        self.count += 1;
+    }
+
+    /// The term `c (b - a)` of a partial.
     pub(super) fn add(&mut self, c: f64, a: [f64; 4], b: [f64; 4]) {
-        let largest = |x: f64, y: f64, z: f64| x.abs().max(y.abs()).max(z.abs());
         self.ends += c.abs() * (largest(a[0], a[1], a[2]) + largest(b[0], b[1], b[2]));
         self.differences += c.abs() * largest(b[0] - a[0], b[1] - a[1], b[2] - a[2]);
         self.weights += c.abs() * (b[3] - a[3]).abs();
+    }
+
+    /// How often a term of a sum is rounded, `n`.
+    fn n(&self) -> usize {
+        self.count + 1
     }
 
     /// `ρ`: how far off a control point's coordinate can be, relative to it.
@@ -116,13 +135,13 @@ impl Terms {
 
     /// `δ`: how far off a coordinate of the point can be.
     fn off(&self) -> f64 {
-        (Self::placed() + 2.0 * gamma(self.n)) * self.point
+        (Self::placed() + 2.0 * gamma(self.n())) * self.point
     }
 
     /// The largest rounding of a coordinate of the partial.
     pub(super) fn rounding(&self) -> f64 {
         (Self::placed() * self.ends
-            + gamma(self.n + 4) * (self.differences + self.point * self.weights)
+            + gamma(self.n() + 4) * (self.differences + self.point * self.weights)
             + self.off() * self.weights)
             / self.weight
     }

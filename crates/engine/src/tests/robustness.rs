@@ -948,7 +948,8 @@ fn a_block_lofted_to_a_cylinder_its_walls_touch_shells_with_certify_off() {
     });
 }
 
-/// A cone read back from a STEP file and moved by 1 m has the normals of a cone up to its tip. All of a
+/// A cone read back from a STEP file and moved, by 1 m, by 100 m, and there and back, has the normals of a
+/// cone up to its tip. All of a
 /// cone's lie at one angle to its base, so against the base's normal every one is 1 (the base) or
 /// `-r / sqrt(r² + h²)`. The file's first knot is a rounding below the tip's parameter, so the tip was
 /// taken for a point like any other, and its normals pointed up to 179 degrees off.
@@ -961,10 +962,15 @@ fn a_cone_from_step_keeps_its_tip_s_normals_when_moved() {
     let mut made = script(json!([{"command": "solid.cone", "params": {"radius": r, "height": h, "body_name": "Cone"}}]));
     run(&mut made, "solid.move", json!({"bodies": ["Cone"], "axis": [1, 2, 0.5], "origin": [0, 0, 0], "angle": "37 deg"}));
     run(&mut made, "file.export", json!({"path": path}));
-    for to in [[0.0, 0.0, 0.0], [140.0, -990.0, 30.0], [14000.0, -99000.0, 300.0]] {
+    let far = [14000.3, -99000.7, 300.1];
+    // (The last one goes 100 m out and back. Moves that follow each other are made as one.)
+    for (to, back) in [([0.0; 3], None), ([140.0, -990.0, 30.0], None), (far, None), (far, Some(far.map(|x| -x)))] {
         let mut s = script(json!([{"command": "file.insert_step", "params": {"path": path}}]));
         let body = s.model.state().bodies[0].name.clone();
         run(&mut s, "solid.move", json!({"bodies": [body], "translate": to, "axis": [0.3, 1, 0.2], "origin": [0, 0, 0], "angle": "33 deg"}));
+        if let Some(back) = back {
+            run(&mut s, "solid.move", json!({"bodies": [body], "translate": back}));
+        }
         let mesh = s.model.state().bodies[0].mesh();
         // The base is the one flat face: its corners share their normal.
         let flat = |t: &&[u32; 3]| t.windows(2).all(|c| mesh.normals[c[0] as usize].dist(mesh.normals[c[1] as usize]) < 1e-12);
@@ -975,7 +981,10 @@ fn a_cone_from_step_keeps_its_tip_s_normals_when_moved() {
             let along = n.dot(base);
             on_base += usize::from((along - 1.0).abs() < 1e-9);
             on_wall += usize::from((along - wall).abs() < 1e-6);
-            assert!((along - 1.0).abs() < 1e-9 || (along - wall).abs() < 1e-6, "moved by {to:?}: {n:?} at {p:?}, {along} along the base's");
+            assert!(
+                (along - 1.0).abs() < 1e-9 || (along - wall).abs() < 1e-6,
+                "moved by {to:?}, back {back:?}: {n:?} at {p:?}, {along} along the base's"
+            );
         }
         assert!(on_base > 8 && on_wall > 8, "{on_base} on the base, {on_wall} on the wall");
     }

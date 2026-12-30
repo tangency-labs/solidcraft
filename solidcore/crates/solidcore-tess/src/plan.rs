@@ -979,6 +979,39 @@ mod tests {
         }
     }
 
+    /// Weights that differ very much are no pole: a flat face of 10 mm that narrows from 1e-5 mm to
+    /// 1e-6 mm, one long side with 20000 times the weight of the other, has its own normal at every
+    /// corner. The coordinates count as they are, not with the largest weight over the least.
+    #[test]
+    fn very_different_weights_are_no_pole() {
+        let (y, w) = (-99000.0, 20000.0);
+        let corners = [
+            (14000.0, y, 1.0),
+            (14010.0, y, 1.0),
+            (14000.0, y + 1e-5, w),
+            (14010.0, y + 1e-6, w),
+        ];
+        let ctrl = corners.map(|(x, y, w)| [x * w, y * w, 300.0 * w, w]);
+        let ends = vec![0.0, 0.0, 1.0, 1.0];
+        let plan = TessPlan {
+            surfaces: vec![EvalSurface::nurbs(
+                [1, 1],
+                [ends.clone(), ends],
+                [2, 2],
+                ctrl.to_vec(),
+            )],
+            ..Default::default()
+        };
+        let face = FacePlan {
+            surface: Some(0),
+            uv: vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0], [0.5, 0.5]],
+            ..Default::default()
+        };
+        for (n, uv) in plan.nodes(&face).normals.iter().zip(&face.uv) {
+            assert!(close(*n, Vec3::Z, 1e-9), "at {uv:?}: {n:?}");
+        }
+    }
+
     #[test]
     fn evaluate_uses_fixed_points_and_drops_bad_indices() {
         let plan = TessPlan {
