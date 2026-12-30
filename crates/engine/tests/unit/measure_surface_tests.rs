@@ -52,6 +52,29 @@ fn a_cylinders_side_face_is_as_big_as_its_exact_lateral_area() {
     assert!(close(&item["area_mm2"], TAU * 5.0 * 20.0, 1e-6), "the side face's area is its exact 2πrh: {r}");
 }
 
+/// A cylinder scaled unevenly has freeform faces, and their areas are still the exact ones,
+/// which `model.faces` already gave while the measure read the display mesh's smaller triangles:
+/// the wall is the ellipse's perimeter (semi-axes 10 and 5) times the height, and the flat top,
+/// held as a spline surface too, is the ellipse's 50π.
+#[test]
+fn a_scaled_cylinders_wall_is_as_big_as_its_exact_area() {
+    let mut s = crate::session();
+    let c = run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 20, "operation": "new"}));
+    run(&mut s, "solid.scale", json!({"body_features": [c["feature"]], "factors": [2, 1, 1]}));
+    let st = s.model.state();
+    let b = st.bodies.first().unwrap();
+    let m = b.mesh();
+    let (t, f) =
+        m.triangles.iter().zip(&m.tri_face).find(|(_, f)| solidcraft_kernel::face_surface(&b.body, **f as usize).is_none()).expect("a freeform face");
+    let wall = json!({"type": "face", "body": b.name, "index": f, "point": m.tri(t).unwrap()[0]});
+    let r = measure(&mut s, vec![wall]);
+    let area = 20.0 * 48.442_241_102_738_38;
+    assert!(close(&r["items"][0]["area_mm2"], area, 1e-3), "the wall's area is the ellipse's perimeter times 20: {r}");
+    let top = json!({"type": "face", "body": b.name, "point": [0, 0, 20]});
+    let r = measure(&mut s, vec![top]);
+    assert!(close(&r["items"][0]["area_mm2"], 25.0 * TAU, 1e-3), "the top is the ellipse, 50π: {r}");
+}
+
 /// A hole's wall is as big as its exact lateral area, 2πrh: the area came from the display
 /// mesh's triangles, which run inside the curve (#9086).
 #[test]
@@ -200,6 +223,51 @@ fn a_flat_face_with_an_elliptic_hole_is_the_plate_less_the_exact_ellipse() {
         areas.push(r["items"][0]["area_mm2"].as_f64().unwrap());
     }
     assert!((areas[0] - areas[1]).abs() < 1e-9, "both faces read the same: {areas:?}");
+}
+
+/// A flat face bounded by a conic and its chord is its exact area, whatever the conic's weight
+/// (#42687). The conic from (0, 0) to (40, 0) with control (20, 18) and weight w is an affine image
+/// of a circle's arc of half-angle φ, w = cos φ, or of the hyperbola u² − v² = 1 from (w, −s) to
+/// (w, s), w = cosh ψ. Its segment over its control triangle is w (φ − ws) / s³ with s = sin φ, or
+/// w (ws − ψ) / s³ with s = sinh ψ (the segment φ − ws or ws − ψ, the triangle s³/w), and an affine
+/// map keeps that ratio: the face is 360 times it. Even steps of the conic's parameter read 359.287
+/// for 359.845 at w = 100. At w = 0.001 the extrusion cuts the conic into three edges, and a nearly
+/// straight piece of a conic can pass for a circle: the face read 1e-7 off. Cut in half at x = 20,
+/// the conic's middle (it is symmetric), each face is half as big. Only rounding is left: 1e-11 of
+/// the area.
+#[test]
+fn a_flat_face_bounded_by_a_conic_is_its_exact_area_at_any_weight() {
+    for weight in [0.001_f64, 2.0, 30.0, 100.0] {
+        let rho = weight / (1.0 + weight);
+        let mut s = crate::session();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Profile"}));
+        run(&mut s, "sketch.conic", json!({"start": [0, 0], "end": [40, 0], "apex": [20, 18], "rho": rho}));
+        run(&mut s, "sketch.line", json!({"points": [[40, 0], [0, 0]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 10, "body_name": "Plate"}));
+        // The weight the sketch holds.
+        let w = rho / (1.0 - rho);
+        let share = if w < 1.0 {
+            let sn = (1.0 - w * w).sqrt();
+            w * (w.det_acos() - w * sn) / (sn * sn * sn)
+        } else {
+            let sh = (w * w - 1.0).sqrt();
+            w * (w * sh - w.det_acosh()) / (sh * sh * sh)
+        };
+        let whole = 360.0 * share;
+        for z in [0.0, 10.0] {
+            let face = flat_face_at(&s, z);
+            let r = measure(&mut s, vec![face]);
+            assert!(close(&r["items"][0]["area_mm2"], whole, 1e-11 * whole), "the face at z = {z}, w = {w} is {whole}: {r}");
+        }
+        run(&mut s, "solid.box", json!({"length": 30, "width": 30, "height": 20, "corner": [20, -5, -5], "operation": "cut"}));
+        for z in [0.0, 10.0] {
+            let face = flat_face_at(&s, z);
+            let r = measure(&mut s, vec![face]);
+            let half = whole / 2.0;
+            assert!(close(&r["items"][0]["area_mm2"], half, 1e-11 * half), "the half face at z = {z}, w = {w} is {half}: {r}");
+        }
+    }
 }
 
 /// The body's own volume is its exact πr²h, not the display mesh's (#9086).
@@ -463,6 +531,155 @@ fn natural_extension_around_a_cylinder_preserves_its_radius_and_height() {
     let face = face_of(&s, |f| matches!(f, solidcraft_kernel::FaceSurface::Cylinder { radius, .. } if (radius - 10.0).abs() < 1e-6));
     let r = measure(&mut s, vec![face]);
     assert!(close(&r["items"][0]["radius"], 10.0, 1e-6), "{r}");
+}
+
+fn extend_to_wave(points: Value, mode: &str, up_to: Value) -> Session {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "F"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 20]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.patch", json!({"sketch": "F", "body_name": "Sheet"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": -5, "name": "W"}));
+    run(&mut s, "sketch.spline.fit_point", json!({"points": points}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "W", "curves": ["s1"], "distance": 10, "body_name": "Wave"}));
+    run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": [[20, 20, 0]], "mode": mode, "up_to": up_to}));
+    s
+}
+
+/// The first trial reaches the troughs at both ends and the middle but can miss both crests.
+#[test]
+fn surface_extend_reaches_both_crests_of_a_wavy_face() {
+    // Equal chords give uniform knots. For unit height and span, the natural cubic's
+    // second derivatives at the five interior knots are (57, -72, 75, -72, 57) / 13.
+    // Integrating the four middle spans gives 2 + 1/13 above the trough, in span units.
+    for high in [24, 26, 30, 40] {
+        let points = [[-10, high], [0, 21], [10, high], [20, 21], [30, high], [40, 21], [50, high]];
+        let area = |mode: &str, up_to: Value| {
+            let mut s = extend_to_wave(json!(points), mode, up_to);
+            let r = run(&mut s, "inspect.measure", json!({"bodies": ["Sheet"]}));
+            r["bodies"][0]["area_mm2"].as_f64().unwrap()
+        };
+        let want = 40.0 * 21.0 + 10.0 * (27.0 / 13.0) * f64::from(high - 21);
+        let body = area("natural", json!({"body": "Wave"}));
+        assert!((body - want).abs() < 1e-6, "high={high} body={body} expected={want}");
+        for mode in ["natural", "tangent", "curvature", "law"] {
+            let face = area(mode, json!({"body": "Wave", "point": [0, 21, 0]}));
+            // Law cuts a separate ruled strip. Compare its integrated area to within 0.0001 mm²,
+            // which preserves both decimal places for all four heights.
+            let tol = if mode == "law" { 1e-4 } else { 1e-6 };
+            assert!((face - body).abs() < tol, "{mode} high={high} face={face} body={body}");
+        }
+        let law = area("law", json!({"body": "Wave"}));
+        assert!((law - body).abs() < 1e-4, "high={high} law={law} body={body}");
+    }
+}
+
+#[test]
+fn surface_extend_law_cuts_back_to_all_five_spline_crests() {
+    let points: Vec<_> = (-1..=11).map(|i| [4 * i, if i % 2 == 0 { 21 } else { 60 }]).collect();
+    let mut s = extend_to_wave(json!(points), "law", json!({"body": "Wave", "point": [0, 21, 0]}));
+    let r = run(&mut s, "inspect.measure", json!({"bodies": ["Sheet"]}));
+    let area = r["bodies"][0]["area_mm2"].as_f64().unwrap();
+    // For unit spans and height, the natural cubic has M0 = M12 = 0 and
+    // M(i-1) + 4 Mi + M(i+1) = ±12, starting positive at the first trough.
+    // Summing 1/2 - (Mi + M(i+1))/24 over the ten inner spans gives 13719/2702.
+    let want = 40.0 * 21.0 + 4.0 * 39.0 * (13719.0 / 2702.0);
+    assert!((area - want).abs() < 1e-4, "area={area} expected={want}");
+}
+
+/// The loft bends in both directions. Lengthening its curvature extension changes
+/// the strip itself, so a complete cut can have less area than a partial one.
+#[test]
+fn surface_extend_curvature_reaches_a_single_crest_on_a_loft() {
+    let mut s = crate::session();
+    let z = |x: f64, y: f64| 2.0 * ((x * 0.13).det_sin() + (y * 0.21 + TAU / 4.0).det_sin());
+    let mut sections = Vec::new();
+    for j in 0..5 {
+        let y = 5.0 * f64::from(j);
+        let points: Vec<_> = (0..5)
+            .map(|i| {
+                let x = 10.0 * f64::from(i);
+                [x, -z(x, y)]
+            })
+            .collect();
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "offset": y, "name": format!("S{j}")}));
+        run(&mut s, "sketch.spline.fit_point", json!({"points": points}));
+        run(&mut s, "sketch.finish", json!({}));
+        sections.push(json!({"sketch": format!("S{j}"), "curves": ["s1"]}));
+    }
+    run(&mut s, "surface.loft", json!({"sections": sections, "body_name": "Sheet"}));
+    let points: Vec<_> = (-2..=9).map(|i| [7.0 * f64::from(i), if i == 3 { 23.54 } else { 21.5 }]).collect();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": -60, "name": "W"}));
+    run(&mut s, "sketch.spline.fit_point", json!({"points": points}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "W", "curves": ["s1"], "distance": 120, "body_name": "Wave"}));
+    run(
+        &mut s,
+        "surface.extend",
+        json!({
+            "body": "Sheet", "edges": [[20, 20, z(20.0, 20.0)]], "mode": "curvature", "up_to": {"body": "Wave", "point": [0, 21.5, 0]}
+        }),
+    );
+    let r = run(&mut s, "inspect.measure", json!({"bodies": ["Sheet"]}));
+    let b = &r["bodies"][0];
+    assert!(close(&b["bbox"]["max"][1], 23.54, 1e-5), "{b}");
+    // Reference area from the complete cut on ab8797ba40, rounded to 0.001 mm².
+    assert!(close(&b["area_mm2"], 932.186, 0.0005), "{b}");
+}
+
+/// When a target face is narrower than a doubly curved loft's edge, the curvature
+/// cut follows the face's surface past its borders.
+#[test]
+fn surface_extend_curvature_reaches_a_narrow_leaning_wall_on_a_loft() {
+    let mut s = crate::session();
+    let z = |x: f64, y: f64| 2.0 * ((x * 0.13).det_sin() + (y * 0.21 + TAU / 4.0).det_sin());
+    let mut sections = Vec::new();
+    for j in 0..5 {
+        let y = 5.0 * f64::from(j);
+        let points: Vec<_> = (0..5)
+            .map(|i| {
+                let x = 10.0 * f64::from(i);
+                [x, -z(x, y)]
+            })
+            .collect();
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "offset": y, "name": format!("S{j}")}));
+        run(&mut s, "sketch.spline.fit_point", json!({"points": points}));
+        run(&mut s, "sketch.finish", json!({}));
+        sections.push(json!({"sketch": format!("S{j}"), "curves": ["s1"]}));
+    }
+    run(&mut s, "surface.loft", json!({"sections": sections, "body_name": "Sheet"}));
+    let edge = [20.0, 0.0, z(20.0, 0.0)];
+    let o = [edge[0], edge[1] - 5.0, edge[2]];
+    let len = (1.0f64 + 0.2 * 0.2).sqrt();
+    let v = [0.0, -0.2 / len, 1.0 / len];
+    let from = [o[0] - 6.0 * v[0], o[1] - 6.0 * v[1], o[2] - 6.0 * v[2]];
+    let y_dir = [0.0, 1.0 / len, 0.2 / len];
+    run(&mut s, "sketch.create", json!({"plane": {"origin": from, "x_dir": [1.0, 0.0, 0.0], "y_dir": y_dir}, "name": "W"}));
+    run(&mut s, "sketch.line", json!({"points": [[-2.0, 0.0], [2.0, 0.0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "W", "curves": ["l1"], "distance": 12.0, "body_name": "Wall"}));
+    run(
+        &mut s,
+        "surface.extend",
+        json!({
+            "body": "Sheet", "edges": [edge], "mode": "curvature", "up_to": {"body": "Wall", "point": o}
+        }),
+    );
+    let r = run(&mut s, "inspect.measure", json!({"bodies": ["Sheet"]}));
+    // Reference area from the complete cut on ab8797ba40, rounded to 0.001 mm².
+    assert!(close(&r["bodies"][0]["area_mm2"], 1_036.008, 0.0005), "{r}");
+}
+
+#[test]
+fn surface_extend_keeps_a_smooth_wave_as_one_edge() {
+    let points: Vec<_> = (0..=40).map(|i| [f64::from(i), 23.0 + 2.0 * (f64::from(i) * 0.4).det_sin()]).collect();
+    for mode in ["natural", "tangent", "curvature", "law"] {
+        let s = extend_to_wave(json!(points), mode, json!({"body": "Wave", "point": [0, 23, 0]}));
+        // Law sews on a separate strip, retaining the original four edges plus three new ones.
+        let edges = s.model.state().body("Sheet").unwrap().body.edge_count();
+        assert_eq!(edges, if mode == "law" { 7 } else { 4 }, "{mode}");
+    }
 }
 
 /// A point is farthest from a whole body where the body's exact edges and faces are, not the

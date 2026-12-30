@@ -1,6 +1,6 @@
 # Building and running
 
-Use Rust and Cargo 1.98 or newer, as declared in the workspace manifest. Check
+Use Rust and Cargo 1.100 or newer, as declared in the workspace manifest. Check
 which tools your shell will run with `rustc --version` and `cargo --version`.
 If Cargo reports that resolver `3` is invalid, it is too old to read the
 workspace manifest. When using rustup on Linux or macOS, check that
@@ -20,6 +20,26 @@ cargo run --release -p solidcraft -- part.step          # open a STEP file as a 
 cargo run --release -p solidcraft-cli -- eval part.step # measure an imported STEP file
 cargo xtask ci                                          # before pushing: runs what your change needs
 ```
+
+## Faster builds while developing
+
+- To find compile errors, run `cargo check -p solidcraft`: it makes no machine code for our crates.
+- For work on the UI kit's components and themes, run `cargo run -p ui-kit-gallery`, a small app
+  without `ui-egui` or the engine.
+- To run the app, build our own crates without optimisation. Dependencies and solidcore stay
+  optimised:
+
+  ```sh
+  cargo run -p solidcraft --config profile.dev.opt-level=0 -- --sample
+  ```
+
+Most of the time in a dev build of our large crates goes into generating optimised machine code, not
+into linking. Without optimisation, a full build takes about 30% less time, and our own crates about
+a third of the compile time. Rebuilding after a small edit in `ui-egui` took about a quarter of the
+time with that crate alone unoptimised. In exchange, our code runs slower: a headless example took
+about 1.4 times as long. Use the normal dev profile when speed matters.
+
+The first build after changing the setting compiles our crates again; later ones are incremental.
 
 UI artwork changes follow the [icon specification](../crates/look/icons/STYLE_GUIDE.md).
 The [included review tool](../crates/look/icons/README.md) discovers new icons and keeps

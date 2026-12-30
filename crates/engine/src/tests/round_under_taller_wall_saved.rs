@@ -20,7 +20,7 @@ fn holds(s: &mut Session, when: &str, want: &[(&str, f64, u64)]) {
 /// of 1 along their top edge, and a pin of radius 0.15 (Pin) comes down from z = 6 to that round, where it follows
 /// the arc. 0.69.0 made the arc's round in two faces with a seam between them.
 ///
-/// Rebuilt, it is the same solid with the same 12 faces, so nothing is said about it.
+/// Rebuilt, it is the same solid, in one face there or in two, so nothing is said about it.
 /// Each side of the arm adds `39 (60 - t)`, the corner under the arc and less the cylinder's part past
 /// `x = t`, where the arc touches the cylinder; the round takes 9.515955459281 (derived at the kernel's test
 /// `a_round_whose_contact_line_stays_under_the_taller_wall_past_the_last_edge_ends_on_it`). The pin still ends
@@ -37,15 +37,20 @@ fn a_round_0_69_0_made_in_two_faces_rebuilds_the_same_and_a_pin_still_ends_on_it
     let corner = 10.0 * w - 0.5 * (w * (100.0 - w * w).sqrt() + 100.0 * (w / 10.0).det_asin());
     let past = 42.0 * 42.0 * (t / 42.0).det_acos() - t * (42.0 * 42.0 - t * t).sqrt();
     let part = 5.0 * PI * 42.0 * 42.0 + 2.0 * (2.0 * (39.0 * (60.0 - t) + corner) - past) - 9.515955459281;
-    let pin = ("Pin", 0.303494926868, 3);
-    let saved = [("B", part, 12), pin];
-    holds(&mut s, "shown as saved", &saved);
+    let holds = |s: &mut Session, when: &str| {
+        for (name, want) in [("B", part), ("Pin", 0.303494926868)] {
+            let got = sound_volume(s, name);
+            assert!(rel(got, want) < 1e-8, "{when}: {name} {got} against {want}");
+        }
+        assert_eq!(s.model.state().bodies.len(), 2, "{when}");
+    };
+    holds(&mut s, "shown as saved");
     let said = s.settle_recheck(true).join(" ");
     assert!(!said.contains("came out differently"), "{said}");
-    holds(&mut s, "kept as saved", &saved);
+    holds(&mut s, "kept as saved");
     run(&mut s, "timeline.compute_all", json!({}));
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
-    holds(&mut s, "rebuilt", &saved);
+    holds(&mut s, "rebuilt");
 }
 
 /// #33644: `corner-round-past-a-foot-round-refused-0.69.0.sc`, saved by SolidCraft 0.69.0
@@ -61,7 +66,8 @@ fn a_round_0_69_0_made_in_two_faces_rebuilds_the_same_and_a_pin_still_ends_on_it
 /// `5 - sqrt(25 - (23 - q)^2)` high and `2 asin(18 / q)` of a turn round, together 257.830087629585.
 /// The inner corner's round adds `(1 - pi / 4) r^2` along the arm's height; the foot round lies above it.
 ///
-/// The design opens as saved, the note says that Arm came out differently, and Undo shows the round.
+/// The design opens as saved, then shows the round, the note naming the step that builds now, and Undo
+/// shows it as saved.
 #[test]
 fn a_corner_round_ending_past_a_foot_round_refused_by_0_69_0_builds_when_opened() {
     let saved = 5.0 * (2700.0 + 162.0 * PI) + 15.0 * 324.0 * PI + 257.830087629585;
@@ -75,9 +81,9 @@ fn a_corner_round_ending_past_a_foot_round_refused_by_0_69_0_builds_when_opened(
     let said = s.settle_recheck(true).join(" ");
     let refused: Vec<_> = s.model.results.iter().filter_map(|r| r.error.as_ref().map(|e| format!("{}: {e}", r.name))).collect();
     assert!(refused.is_empty(), "this build refuses it too: {refused:?}");
-    assert!(said.contains("Arm came out differently"), "{said}");
+    crate::tests::rebuilt_then_undone(&mut s, &said, "Arm");
     assert!(rel(volume(&mut s), saved) < 1e-9, "kept as saved: {}", volume(&mut s));
-    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.redo", json!({}));
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     assert!(rel(volume(&mut s), rebuilt) < 1e-9, "rebuilt: {} against {rebuilt}", volume(&mut s));
 }

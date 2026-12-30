@@ -9,9 +9,9 @@
 //!
 //! Deviations: none of upstream's; there is no recursion.
 
-use super::{FilletObject, FilletSession, SolverObject};
+use super::{is_lone_round, FilletObject, FilletSession, SolverObject};
 use crate::blend::fillet_custom_solver::OffsetSurface;
-use crate::blend::fillet_outline::outline_supports;
+use crate::blend::fillet_outline::{outline_supports, RoundEnd};
 use crate::blend::fillet_solver::p1::{
     FilletSurfaceGenerator, FilletSurfaceGeneratorType, OffsetSurfaceSlot,
 };
@@ -30,14 +30,15 @@ impl FilletSession<'_> {
     /// replaced by one of the same offset on the surface tangent to the ball along the rim
     /// ([`outline_supports`]), in the solver and in its fillet geometries. A round built
     /// together with others meets them in corners, which this construction does not make,
-    /// so only a round on its own ends on the outline.
+    /// so only a round on its own ends on the outline. One that takes material past a rim all
+    /// the same is noted ([`Self::rolled_past_a_rim`]).
     ///
     /// # Errors
     /// Those of the topology queries and of [`outline_supports`].
     pub(super) fn end_round_on_outline(&mut self, k: &Kernel) -> Result<()> {
         let lone = self.executive.keep_edges
             && k.fixes.fillet_exact_round_classes
-            && self.executive.solvers.len() == 1;
+            && is_lone_round(self.executive.solvers.len());
         if !lone {
             return Ok(());
         }
@@ -100,8 +101,13 @@ impl FilletSession<'_> {
                 "a round's edge has a face on each side, one for each of its two edge uses",
             )
         })?;
-        let Some(supports) = outline_supports(k, target, edge, faces, offsets, tangency)? else {
-            return Ok(());
+        let supports = match outline_supports(k, target, edge, faces, offsets, tangency)? {
+            RoundEnd::WithinRims => return Ok(()),
+            RoundEnd::PastRim => {
+                self.executive.rolled_past_a_rim = true;
+                return Ok(());
+            }
+            RoundEnd::OnOutline(supports) => *supports,
         };
         for (rail, support) in supports.into_iter().enumerate() {
             let Some(support) = support else {
@@ -118,6 +124,10 @@ impl FilletSession<'_> {
                 old.surface.base_id,
                 old.surface.surface.allow_extension(),
             );
+            let original = old.clone();
+            if let Some(orig_slot) = solver.outline_original_surfaces.get_mut(rail) {
+                *orig_slot = Some(original);
+            }
             let key = solver
                 .surfaces
                 .iter()
