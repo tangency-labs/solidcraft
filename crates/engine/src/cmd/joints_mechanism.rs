@@ -73,6 +73,19 @@ fn moving_part(s: &mut Session, p: &Value, (key, limits): (&str, &str), frame: u
     })
 }
 
+/// What a drive of `joint` to its start says when a contact, a closed loop or a limit kept it from
+/// getting there: the link is made for where it stands, not for the start asked for.
+fn stopped_short(s: &Session, joint: u64, driven: &Value) -> Vec<String> {
+    let name = s.doc.assembly.joints.iter().find(|j| j.id == joint).map_or("", |j| j.name.as_str());
+    let held = driven.get("held").and_then(Value::as_array).into_iter().flatten();
+    held.map(|h| {
+        let shown = |key: &str| h[key].as_f64().unwrap_or_default();
+        let (at, asked, unit) = (shown("value"), shown("requested"), h["unit"].as_str().unwrap_or(""));
+        format!("`{name}` starts at {at} {unit}, not at {asked} {unit}: {}", h["why"].as_str().unwrap_or("it can't get there"))
+    })
+    .collect()
+}
+
 /// `joint.gear_pair`: two parts, where they stand, each turn about their own axis in `frame`, and
 /// the second turns with the first as gears of pitch radii `ra` and `rb` do.
 pub(super) fn gear_pair(s: &mut Session, p: &Value) -> Result<Value> {
@@ -82,12 +95,12 @@ pub(super) fn gear_pair(s: &mut Session, p: &Value) -> Result<Value> {
     let (ra, rb) = (size_param(s, p, "ra", cmd)?, size_param(s, p, "rb", cmd)?);
     let name = given_name(s, p, automatic_gear_pair_name);
     let one = moving_part(s, p, ("gear1", "limits"), frame, "revolute", &format!("{name} gear 1"), cmd)?;
-    let two = moving_part(s, p, ("gear2", ""), frame, "revolute", &format!("{name} gear 2"), cmd)?;
+    let mut two = moving_part(s, p, ("gear2", ""), frame, "revolute", &format!("{name} gear 2"), cmd)?;
     if one.part == two.part {
         return Err(bad(cmd, "both gears are on the same component: pick two different ones"));
     }
     // Gear 2 starts turned by the phase; the link then keeps it there.
-    start_at(s, p, "phase", &two, true, cmd)?;
+    start_at(s, p, "phase", &mut two, true, cmd)?;
     // Two axes picked from opposite ends point against each other, and a turn about one is then
     // the other way round about the other: gears still turn as gears do.
     let against = cad_geom::facing::opposed(one.axis, two.axis);
@@ -131,10 +144,11 @@ fn given_name(s: &Session, p: &Value, automatic: fn(&Document) -> String) -> Str
 }
 
 /// Moves a part from where it stands by the starting value in `key`, if there is one.
-fn start_at(s: &mut Session, p: &Value, key: &str, part: &Moving, angle: bool, cmd: &str) -> Result<()> {
+fn start_at(s: &mut Session, p: &Value, key: &str, part: &mut Moving, angle: bool, cmd: &str) -> Result<()> {
     let start = p.get(key).filter(|v| !v.is_null()).map(|v| value(s, v, angle, cmd)).transpose()?;
     if let Some(v) = start.filter(|v| *v != 0.0) {
-        solve_drive(s, &json!({"joint": part.joint, "value": if angle { v.to_degrees() } else { v }, "quiet": true}))?;
+        let driven = solve_drive(s, &json!({"joint": part.joint, "value": if angle { v.to_degrees() } else { v }, "quiet": true}))?;
+        part.warnings.extend(stopped_short(s, part.joint, &driven));
     }
     Ok(())
 }
@@ -151,13 +165,13 @@ pub(super) fn rack_and_pinion(s: &mut Session, p: &Value) -> Result<Value> {
     let frame = frame_param(s, p, cmd)?;
     let radius = size_param(s, p, "radius", cmd)?;
     let name = given_name(s, p, automatic_rack_and_pinion_name);
-    let pinion = moving_part(s, p, ("pinion", "limits"), frame, "revolute", &format!("{name} pinion"), cmd)?;
-    let rack = moving_part(s, p, ("rack", "rack_limits"), frame, "slider", &format!("{name} rack"), cmd)?;
+    let mut pinion = moving_part(s, p, ("pinion", "limits"), frame, "revolute", &format!("{name} pinion"), cmd)?;
+    let mut rack = moving_part(s, p, ("rack", "rack_limits"), frame, "slider", &format!("{name} rack"), cmd)?;
     if pinion.part == rack.part {
         return Err(bad(cmd, "the pinion and the rack are on the same component: pick two different ones"));
     }
-    start_at(s, p, "angle", &pinion, true, cmd)?;
-    start_at(s, p, "position", &rack, false, cmd)?;
+    start_at(s, p, "angle", &mut pinion, true, cmd)?;
+    start_at(s, p, "position", &mut rack, false, cmd)?;
     // The rack goes the way the pinion's teeth push it on the side it lies, whichever ends the two
     // axes were picked from.
     let (axis, out, along) = (pinion.axis, rack.at - pinion.at, rack.axis);

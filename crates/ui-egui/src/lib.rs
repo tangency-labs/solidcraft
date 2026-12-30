@@ -3050,7 +3050,7 @@ impl SolveApp {
                 // A joint that can't move its parts (both in one import that is still locked), or that
                 // moved one to a limit, says so (#40329). One that doesn't hold says why below, as an
                 // error (`joint_conflict_status`), so its reason isn't given twice.
-                "joint.create" | "joint.as_built" | "joint.gear_pair" | "joint.rack_pinion_joint" if joint_conflict(v).is_none() => {
+                "joint.create" | "joint.as_built" | "joint.gear_pair" | "joint.rack_pinion_joint" if joint_conflicts(v).is_empty() => {
                     for w in v.get("warnings").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
                         self.set_status(w.to_string(), false);
                     }
@@ -3557,7 +3557,16 @@ impl SolveApp {
                     let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                     self.set_localized_status(tr!(language, "drawing.template_saved_as_scdwgt", name = &name), false);
                 }
-                if matches!(id, "joint.create" | "joint.as_built" | "joint.edit" | "assembly.constraint.create" | "assembly.constraint.edit") {
+                if matches!(
+                    id,
+                    "joint.create"
+                        | "joint.as_built"
+                        | "joint.gear_pair"
+                        | "joint.rack_pinion_joint"
+                        | "joint.edit"
+                        | "assembly.constraint.create"
+                        | "assembly.constraint.edit"
+                ) {
                     joint_conflict_status(self, language, v);
                 }
                 if id == "file.new" {
@@ -8300,20 +8309,27 @@ fn unground_joint_status(app: &mut SolveApp, language: solidcraft_ui_text::Local
     }
 }
 
-/// The joint a command's reply `v` is about, with its conflict, when it doesn't hold.
-fn joint_conflict(v: &Value) -> Option<(u64, &Value)> {
-    let id = v.get("joint").and_then(Value::as_u64)?;
-    let conflicts = v.get("conflicts").and_then(Value::as_array)?;
-    conflicts.iter().find(|c| c.get("joint").and_then(Value::as_u64) == Some(id)).map(|c| (id, c))
+/// The joints a command's reply `v` is about (`joint`, or `joints` for a mechanism), those that
+/// don't hold, each with its conflict.
+fn joint_conflicts(v: &Value) -> Vec<(u64, &Value)> {
+    let conflicts = v.get("conflicts").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
+    let of = |id: u64| conflicts.iter().find(|c| c.get("joint").and_then(Value::as_u64) == Some(id)).map(|c| (id, c));
+    let made = v.get("joints").and_then(Value::as_array).into_iter().flatten();
+    v.get("joint").into_iter().chain(made).filter_map(Value::as_u64).filter_map(of).collect()
 }
 
 /// A joint just made or changed that doesn't hold says why in Messages, as an error: the joint
 /// is kept, but nothing moved (#12867). Between two grounded parts, or a grounded part and the
 /// root, it says so, and how to let it place one; any other conflict gives the solver's reason.
 fn joint_conflict_status(app: &mut SolveApp, language: solidcraft_ui_text::Locale, v: &Value) {
+    for (id, conflict) in joint_conflicts(v) {
+        say_joint_conflict(app, language, id, conflict);
+    }
+}
+
+fn say_joint_conflict(app: &mut SolveApp, language: solidcraft_ui_text::Locale, id: u64, conflict: &Value) {
     use i18n::LocaleNames;
 
-    let Some((id, conflict)) = joint_conflict(v) else { return };
     let doc = &app.session.doc;
     let Some(joint) = doc.assembly.joints.iter().find(|j| j.id == id) else { return };
     let grounded = |o: u64| doc.occurrences.iter().find(|x| x.id == o && x.grounded).map(|x| language.given_name(&x.name));

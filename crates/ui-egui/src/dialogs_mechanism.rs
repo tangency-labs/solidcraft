@@ -372,7 +372,8 @@ pub fn commands(app: &SolveApp, f: &MechanismForm, inputs: &[SelInput]) -> Resul
     Ok(vec![(f.command.to_string(), p)])
 }
 
-/// While animating, the preview turns the first part a full turn.
+/// While animating, the preview turns the first part a full turn, or back and forth between its
+/// limits.
 pub fn animate(s: &Session, f: &MechanismForm, cmds: &mut Vec<(String, Value)>) {
     if !f.animate {
         return;
@@ -384,5 +385,18 @@ pub fn animate(s: &Session, f: &MechanismForm, cmds: &mut Vec<(String, Value)>) 
         (solidcraft_engine::cmd::automatic_gear_pair_name(&s.doc), "gear 1")
     };
     p["name"] = json!(name);
-    cmds.push(("joint.drive".into(), json!({"joint": format!("{name} {first}"), "value": f.played * 360.0})));
+    let end = |text: &str, kind: ValueKind| crate::length_input::eval(&s.doc, text, kind).ok();
+    let between = |(limited, least, most): &(bool, String, String), kind| end(least, kind).zip(end(most, kind)).filter(|_| *limited);
+    let [turn, travel] = &f.limits;
+    let turns = between(turn, ValueKind::Angle).or_else(|| {
+        // A rack's travel limits stop its pinion: turned both ways as far as the longer of them.
+        let (lo, hi) = between(travel, ValueKind::Length).filter(|_| f.is_rack())?;
+        let far = lo.abs().max(hi.abs()) / size(s, f, 0)?;
+        Some((-far, far))
+    });
+    let turn = match turns {
+        Some((lo, hi)) => crate::dialogs_assembly::back_and_forth(lo.to_degrees(), hi.to_degrees(), f.played),
+        None => f.played * 360.0,
+    };
+    cmds.push(("joint.drive".into(), json!({"joint": format!("{name} {first}"), "value": turn})));
 }
