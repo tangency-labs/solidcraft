@@ -2,7 +2,8 @@
 //! point of a triangle. A display level's error says how coarse it is drawn. [`MeshDistance`]
 //! serves previews and native mesh bodies whose triangles are their geometry.
 //!
-//! [`closest_on_triangle`] is plain maths on three points, and any application may call it.
+//! [`closest_on_triangle`] and [`is_past_triangle_box`] are plain maths on three points, and any
+//! application may call them.
 
 use std::cmp::Ordering;
 
@@ -246,6 +247,20 @@ fn finite(b: &Aabb3) -> bool {
     [b.min.x, b.min.y, b.min.z, b.max.x, b.max.y, b.max.z]
         .iter()
         .all(|v| v.is_finite())
+}
+
+/// Whether `p` lies more than `reach` outside the box of triangle `abc` along x, y or z. The
+/// triangle is then more than `reach` from `p` too, so a search for the triangles within `reach`
+/// can leave it out without its nearest point ([`closest_on_triangle`]). `false` says nothing of
+/// the distance.
+///
+/// Rounding never leaves out a triangle within `reach`: a difference that is at most `reach` does
+/// not round to more than it.
+#[inline]
+pub fn is_past_triangle_box(p: Vec3, a: Vec3, b: Vec3, c: Vec3, reach: f64) -> bool {
+    let past =
+        |v: f64, a: f64, b: f64, c: f64| a.min(b).min(c) - v > reach || v - a.max(b).max(c) > reach;
+    past(p.x, a.x, b.x, c.x) || past(p.y, a.y, b.y, c.y) || past(p.z, a.z, b.z, c.z)
 }
 
 /// The point of triangle `abc` nearest `p` (Ericson, Real-Time Collision Detection, 5.1.5).

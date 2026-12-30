@@ -28,7 +28,7 @@ use nearest::{Aabb3, Bvh};
 pub(crate) mod nearest;
 pub mod preview;
 
-pub use nearest::{MeshDistance, closest_on_triangle};
+pub use nearest::{MeshDistance, closest_on_triangle, is_past_triangle_box};
 
 /// An empty `Vec` with room for `n` items, or `None` where that much cannot be reserved (where
 /// `Vec::with_capacity` would panic).

@@ -3264,11 +3264,10 @@ impl SurfaceIndex {
         let (x, y, z) = (self.cell_of(p.x, 0), self.cell_of(p.y, 1), self.cell_of(p.z, 2));
         let Some(cell) = self.cells.get((x * self.res + y) * self.res + z) else { return false };
         // A cell can hold many triangles much smaller than itself (the rims of holes in a large
-        // plate). A triangle whose box, grown by the tolerance, leaves `p` out is further off than
-        // that, so its distance is not worked out: that was most of the time of a preview (#42198).
-        let beside = |v: f64, a: f64, b: f64, c: f64| v < a.min(b).min(c) - self.tol || v > a.max(b).max(c) + self.tol;
+        // plate). Where `p` is past a triangle's box by more than the tolerance, the distance is
+        // not worked out: that was most of the time of a preview (#42198).
         cell.iter().filter_map(|i| self.tris.get(*i as usize)).any(|[a, b, c]| {
-            if beside(p.x, a.x, b.x, c.x) || beside(p.y, a.y, b.y, c.y) || beside(p.z, a.z, b.z, c.z) {
+            if cad_geom::simplify::is_past_triangle_box(p, *a, *b, *c, self.tol) {
                 return false;
             }
             #[cfg(test)]
