@@ -482,6 +482,30 @@ fn one_defect_fixtures_are_refused() {
     }
 }
 
+/// [`Brep::shell_alone`] gives each shell of a hollow part as [`Brep::canonical`] gives a record
+/// whose only regions are the two sides of that shell.
+#[test]
+fn a_shell_alone_is_the_canonical_record_of_its_two_sides() {
+    let whole = hollow();
+    assert!(whole.shells.len() > 1);
+    for shell in 0..u32::try_from(whole.shells.len()).unwrap() {
+        let side = Region {
+            shells: vec![shell],
+            void: false,
+        };
+        let copy = Brep {
+            regions: vec![side.clone(), side],
+            ..whole.clone()
+        };
+        let alone = whole.shell_alone(shell).unwrap();
+        assert_eq!(alone, copy.canonical().unwrap());
+        assert_eq!(alone.brep.shells.len(), 1);
+        assert!(alone.faces.len() < whole.faces.len());
+    }
+    let past = u32::try_from(whole.shells.len()).unwrap();
+    assert!(whole.shell_alone(past).is_err());
+}
+
 #[test]
 fn a_reversed_face_is_walked_backwards() {
     // The sheet seen from below: its first (only) side is reversed, so the canonical walk

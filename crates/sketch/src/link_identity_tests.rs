@@ -3255,6 +3255,220 @@ fn a_saved_slotted_edge_keeps_its_arc_ids_beside_a_hole_saved_in_halves() {
     assert!((areas[0] - std::f64::consts::PI).abs() < 1e-9 && (areas[1] - (whole - std::f64::consts::PI)).abs() < 1e-9, "{areas:?}");
 }
 
+/// #41430: an Intersect link holding splines whose control-point counts change when the body
+/// resizes keeps their curve ids, construction flag, and offset direction where face names pair them
+/// or only one is left to match, not where two without names could be either, and a
+/// linked free-form offset recomputes when its source spline's span count changes unless a
+/// constraint holds one of its output nodes.
+#[test]
+fn intersected_splines_keep_ids_and_offsets_when_control_point_count_changes() {
+    let arc_spline = |r: f64, a0: f64, a1: f64, n: usize| -> LinkGeom {
+        let pts: Vec<Vec2> = (0..=n)
+            .map(|i| {
+                let t = a0 + (a1 - a0) * (i as f64 / n as f64);
+                Vec2::new(r * t.det_cos(), r * t.det_sin())
+            })
+            .collect();
+        LinkGeom::Spline { pts, control: false, degree: 3, periodic: false, nurbs: None }
+    };
+    let closed_spline = |r: f64, n: usize, reverse: bool| -> LinkGeom {
+        let mut pts: Vec<Vec2> = (0..n)
+            .map(|i| {
+                let t = std::f64::consts::TAU * (i as f64 / n as f64);
+                Vec2::new(r * 1.4 * t.det_cos(), r * t.det_sin())
+            })
+            .collect();
+        if reverse {
+            pts[1..].reverse();
+        }
+        pts.push(pts[0]);
+        LinkGeom::Spline { pts, control: false, degree: 3, periodic: true, nurbs: None }
+    };
+
+    // 1. Two open splines on one face, growing control-point count. With face names both keep their
+    // ids and the offset follows. Without, which is which would be a guess: they are new curves, and
+    // the offset says its source is gone.
+    for named in [true, false] {
+        let before = vec![arc_spline(4.0, 0.0, 1.0, 4), arc_spline(4.0, 1.0, std::f64::consts::TAU, 8)];
+        let after = vec![arc_spline(5.0, 0.0, 1.0, 5), arc_spline(5.0, 1.0, std::f64::consts::TAU, 11)];
+        let face_names = vec!["F1:side".to_string(), "F1:side".to_string()];
+        let mut sk = Sketch::new();
+        let link = sk.add_link(LinkKind::Intersect, LinkSource::Body { body: "Rod".into() }, &before).unwrap();
+        if named {
+            sk.set_link_curve_edges(&link, &before, &face_names);
+        }
+        let ids: Vec<String> = sk.link_curves(&link).iter().map(|&c| sk.curves[c].id.clone()).collect();
+        for ci in sk.link_curves(&link) {
+            sk.curves[ci].construction = true;
+        }
+        let order: Vec<(usize, bool)> = sk.link_curves(&link).into_iter().map(|c| (c, true)).collect();
+        let made = sk.offset_freeform_chain(&order, -1.0).unwrap();
+        sk.record_freeform_chain_offset(&order, &made, -1.0).unwrap();
+        let out_ids: Vec<String> = made.iter().map(|&c| sk.curves[c].id.clone()).collect();
+
+        let update =
+            if named { sk.update_link_named_detail(&link, &after, &face_names).unwrap() } else { sk.update_link_detail(&link, &after).unwrap() };
+        assert!(update.rebuilt, "named={named}: control-point count changed");
+        let kept: Vec<String> = sk.link_curves(&link).iter().map(|&c| sk.curves[c].id.clone()).collect();
+        if !named {
+            assert!(kept.iter().all(|id| !ids.contains(id)), "no names: neither spline is guessed: {kept:?}");
+            assert!(sk.refresh_offsets().is_err(), "no names: the offset's source is gone");
+            continue;
+        }
+        assert_eq!(kept, ids, "named={named}: both splines keep their ids");
+        assert!(sk.link_curves(&link).iter().all(|&c| sk.curves[c].construction), "named={named}: construction preserved");
+        sk.refresh_offsets().unwrap();
+        assert_eq!(sk.freeform_chain_offsets[0].outputs, out_ids);
+        let out_area: f64 = out_ids.iter().flat_map(|id| sk.exact_pieces(sk.curve_index(id).unwrap())).map(|s| s.area_term()).sum::<f64>().abs();
+        let expected = std::f64::consts::PI * 36.0;
+        assert!((out_area - expected).abs() < 0.6, "named={named}: offset followed outer side (area {out_area} vs {expected})");
+    }
+
+    // 2. Closed spline on one face with a linked FreeformOffset: span count grows (8 -> 10) and
+    // shrinks (10 -> 7), including a reversal when named by face.
+    let mut sk = Sketch::new();
+    let initial = vec![closed_spline(5.0, 8, false)];
+    let face_names = vec!["F3:side:0".to_string()];
+    let link = sk.add_link(LinkKind::Intersect, LinkSource::Body { body: "Wing".into() }, &initial).unwrap();
+    sk.set_link_curve_edges(&link, &initial, &face_names);
+    let src_id = sk.curves[sk.link_curves(&link)[0]].id.clone();
+    let out = sk.add_freeform_offset(sk.curve_index(&src_id).unwrap(), true, -1.0).unwrap();
+    let out_id = sk.curves[out].id.clone();
+    let area_of = |sk: &Sketch, id: &str| sk.exact_segs(sk.curve_index(id).unwrap()).unwrap().iter().map(Seg2::area_term).sum::<f64>().abs();
+    let area_5 = area_of(&sk, &out_id);
+
+    // Grow radius and span count (8 -> 10), and reverse spline orientation: offset stays outward.
+    let bigger = vec![closed_spline(6.0, 10, true)];
+    sk.update_link_named(&link, &bigger, &face_names).unwrap();
+    assert!(sk.curve_index(&src_id).is_some());
+    sk.refresh_offsets().unwrap();
+    assert!(sk.curve_index(&out_id).is_some());
+    let area_6 = area_of(&sk, &out_id);
+    assert!(area_6 > area_5 * 1.25, "reversed bigger closed spline keeps outward offset: {area_6} vs {area_5}");
+
+    // Shrink radius and span count (10 -> 7): surplus output nodes are cleaned up cleanly.
+    let smaller = vec![closed_spline(4.0, 7, false)];
+    sk.update_link_named(&link, &smaller, &face_names).unwrap();
+    sk.refresh_offsets().unwrap();
+    let area_4 = area_of(&sk, &out_id);
+    assert!(area_4 < area_5 * 0.8, "smaller closed spline shrinks offset: {area_4} vs {area_5}");
+    sk.validate_freeform_offsets().unwrap();
+
+    // Safety control: a constraint holding a node of the FreeformOffset output still refuses
+    // non-dyadic span-count changes rather than silently shifting the constrained point.
+    let out_idx = sk.curve_index(&out_id).unwrap();
+    let node = sk.curves[out_idx].kind.point_ids()[1];
+    let pin = sk.add_point(sk.points[node].pos, None).unwrap();
+    sk.add_constraint(ConstraintKind::Coincident { p: pin, q: node }, None).unwrap();
+    sk.update_link_named(&link, &bigger, &face_names).unwrap();
+    assert!(sk.refresh_offsets().is_err(), "constrained output node must not silently change role");
+
+    // 3. One spline without a name:
+    // (a) Degree elevation changes control-point index n/2 from (10,10) to (5,10) while keeping
+    // the exact on-curve midpoint (5, 7.5): the curve still keeps its id.
+    let cubic = LinkGeom::Spline {
+        pts: vec![Vec2::new(0.0, 0.0), Vec2::new(0.0, 10.0), Vec2::new(10.0, 10.0), Vec2::new(10.0, 0.0)],
+        control: true,
+        degree: 3,
+        periodic: false,
+        nurbs: None,
+    };
+    let quartic = LinkGeom::Spline {
+        pts: vec![Vec2::new(0.0, 0.0), Vec2::new(0.0, 7.5), Vec2::new(5.0, 10.0), Vec2::new(7.5, 7.5), Vec2::new(10.0, 0.0)],
+        control: true,
+        degree: 4,
+        periodic: false,
+        nurbs: None,
+    };
+    let mut deg_sk = Sketch::new();
+    let deg_link = deg_sk.add_link(LinkKind::Intersect, LinkSource::Body { body: "Deg".into() }, &[cubic]).unwrap();
+    let deg_id = deg_sk.curves[deg_sk.link_curves(&deg_link)[0]].id.clone();
+    deg_sk.update_link_detail(&deg_link, &[quartic]).unwrap();
+    assert_eq!(deg_sk.curves[deg_sk.link_curves(&deg_link)[0]].id, deg_id, "on-curve midpoint matches across degree elevation");
+
+    // (b) A small spline without a name beside a long line, read again from its other end and with
+    // another number of points: it is the only one between its two ends, so it keeps its id, and what
+    // is offset from it stays on its side, at its distance.
+    let small_fwd = LinkGeom::Spline {
+        pts: vec![Vec2::new(0.0, 0.0), Vec2::new(0.3, 1.0), Vec2::new(0.7, 1.0), Vec2::new(1.0, 0.0)],
+        control: true,
+        degree: 3,
+        periodic: false,
+        nurbs: Some(crate::Nurbs { knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], weights: vec![1.0; 4] }),
+    };
+    let small_rev = LinkGeom::Spline {
+        pts: vec![Vec2::new(1.0, 0.0), Vec2::new(0.85, 0.5), Vec2::new(0.5, 1.0), Vec2::new(0.15, 0.5), Vec2::new(0.0, 0.0)],
+        control: true,
+        degree: 3,
+        periodic: false,
+        nurbs: Some(crate::Nurbs { knots: vec![0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0], weights: vec![1.0; 5] }),
+    };
+    let long_line = LinkGeom::Line(Vec2::new(0.0, -10.0), Vec2::new(100.0, -10.0));
+    let mut rev_sk = Sketch::new();
+    let rev_link = rev_sk.add_link(LinkKind::Intersect, LinkSource::Body { body: "Rev".into() }, &[small_fwd, long_line.clone()]).unwrap();
+    let small_idx = rev_sk.link_curves(&rev_link).into_iter().find(|&c| matches!(rev_sk.curves[c].kind, CurveKind::Spline { .. })).unwrap();
+    let small_id = rev_sk.curves[small_idx].id.clone();
+    let made = rev_sk.offset_freeform_chain(&[(small_idx, true)], 0.2).unwrap();
+    rev_sk.record_freeform_chain_offset(&[(small_idx, true)], &made, 0.2).unwrap();
+    rev_sk.update_link_detail(&rev_link, &[small_rev, long_line]).unwrap();
+    let small = rev_sk.curve_index(&small_id).expect("the only spline keeps its id");
+    rev_sk.refresh_offsets().unwrap();
+    let parallel = rev_sk.curve_index(&rev_sk.freeform_chain_offsets[0].outputs[0]).unwrap();
+    let (base, beside) = (rev_sk.exact_segs(small).unwrap(), rev_sk.exact_segs(parallel).unwrap());
+    assert_eq!((base[0].start(), base[base.len() - 1].end()), (Vec2::new(1.0, 0.0), Vec2::ZERO), "it is read from the other end");
+    // The strip between the two, counter-clockwise when the offset is above: the length of the spline
+    // times 0.2, and 0.2 squared times half the angle it turns by.
+    let from_left = |segs: &[Seg2]| {
+        let mut pts: Vec<Vec2> = segs.iter().flat_map(|s| (0..200).map(|i| s.point_at(i as f64 / 200.0))).collect();
+        pts.push(segs[segs.len() - 1].end());
+        if pts[0].x > pts[pts.len() - 1].x {
+            pts.reverse();
+        }
+        pts
+    };
+    let mut ring = from_left(&base);
+    ring.extend(from_left(&beside).into_iter().rev());
+    let strip = ring.iter().zip(ring.iter().cycle().skip(1)).map(|(p, q)| p.cross(*q)).sum::<f64>() / 2.0;
+    let slope = |t: Vec2| t.y.det_atan2(t.x.abs());
+    let turned = slope(base[0].start_tangent()).abs() + slope(base[base.len() - 1].end_tangent()).abs();
+    let want = 0.2 * base.iter().map(Seg2::length).sum::<f64>() + 0.02 * turned;
+    assert!((strip - want).abs() < 1e-3, "above the spline as before: {strip}, by hand {want}");
+    for seg in [&beside[0], &beside[beside.len() / 2], &beside[beside.len() - 1]] {
+        let away = base.iter().map(|s| s.distance_to(seg.mid())).fold(f64::INFINITY, f64::min);
+        assert!((away - 0.2).abs() <= crate::freeform_offset::OFFSET_TOLERANCE, "{away} from the spline");
+    }
+
+    // (c) Two nearby held unnamed splines where one disappears must NOT both attach their
+    // PointOnCurve constraints onto the single surviving spline.
+    let sp_a = LinkGeom::Spline {
+        pts: vec![Vec2::new(0.0, 0.0), Vec2::new(0.5, 1.0), Vec2::new(1.0, 0.0)],
+        control: false,
+        degree: 3,
+        periodic: false,
+        nurbs: None,
+    };
+    let sp_b = LinkGeom::Spline {
+        pts: vec![Vec2::new(0.0, 0.5), Vec2::new(0.5, 1.5), Vec2::new(1.0, 0.5)],
+        control: false,
+        degree: 3,
+        periodic: false,
+        nurbs: None,
+    };
+    let frame = LinkGeom::Line(Vec2::new(0.0, -50.0), Vec2::new(100.0, -50.0));
+    let mut two_sk = Sketch::new();
+    let two_link = two_sk.add_link(LinkKind::Intersect, LinkSource::Body { body: "Two".into() }, &[sp_a.clone(), sp_b, frame.clone()]).unwrap();
+    let spls: Vec<usize> = two_sk.link_curves(&two_link).into_iter().filter(|&c| matches!(two_sk.curves[c].kind, CurveKind::Spline { .. })).collect();
+    assert_eq!(spls.len(), 2);
+    let p_a = two_sk.add_point(Vec2::new(0.5, 1.0), None).unwrap();
+    let p_b = two_sk.add_point(Vec2::new(0.5, 1.5), None).unwrap();
+    let k_a = two_sk.add_constraint(ConstraintKind::PointOnCurve { p: p_a, c: spls[0] }, None).unwrap();
+    let k_b = two_sk.add_constraint(ConstraintKind::PointOnCurve { p: p_b, c: spls[1] }, None).unwrap();
+    let upd = two_sk.update_link_detail(&two_link, &[sp_a, frame]).unwrap();
+    assert!(two_sk.constraints.iter().any(|k| k.id == k_a), "surviving spline keeps its exact constraint");
+    assert!(!two_sk.constraints.iter().any(|k| k.id == k_b), "vanished spline's constraint must not jump to the surviving spline");
+    assert!(upd.dropped.contains(&k_b));
+}
+
 /// A plate's section, `wide` by 60: four walls, and rounds of `radii` in three of its corners, each
 /// a spline of `inner` points between its ends, which lie a hair off the walls' as in a section of
 /// real faces, so they are points of their own. It is read from piece `first` on, and `turned`
@@ -3561,4 +3775,45 @@ fn a_hole_taken_away_does_not_claim_an_equal_one_that_moved() {
             assert!(c.dist(centre) < 1e-12 && a.dist(start) < 1e-12, "{order:?} {now:?}: {arc:?}, not from {start:?}");
         }
     }
+}
+
+/// A round wall seen along its axis projects both of its rims to one circle (#29732): the link
+/// holds it twice, gives one profile, and follows the wall instead of being marked lost.
+#[test]
+fn a_round_wall_seen_along_its_axis_keeps_its_link() {
+    let halves = |c: Vec2, r: f64| {
+        let (a, b) = (c + Vec2::X * r, c - Vec2::X * r);
+        vec![LinkGeom::Arc { c, a, b }, LinkGeom::Arc { c, a: b, b: a }]
+    };
+    let whole = |c: Vec2, r: f64| vec![LinkGeom::Circle(c, r)];
+    let twice = |rim: Vec<LinkGeom>| [rim.clone(), rim].concat();
+    let (at, moved_to) = (Vec2::new(30.0, 5.0), Vec2::new(31.0, 4.5));
+    for (name, was, now) in [
+        ("whole rims", twice(whole(at, 4.0)), twice(whole(moved_to, 4.3))),
+        ("rims in halves", twice(halves(at, 4.0)), twice(halves(moved_to, 4.3))),
+        // The second rim comes a rounding error off the first.
+        ("rounding", [whole(at, 4.0), whole(at + Vec2::new(4e-15, 0.0), 4.0 - 4e-16)].concat(), twice(whole(moved_to, 4.3))),
+    ] {
+        let mut sk = Sketch::new();
+        let link = sk.add_link(LinkKind::Project, face(), &was).unwrap();
+        let ids = |sk: &Sketch| sk.link_curves(&link).iter().map(|c| sk.curves[*c].id.clone()).collect::<Vec<_>>();
+        let before = ids(&sk);
+        assert_eq!((before.len(), crate::find_profiles(&sk).len()), (was.len(), 1), "{name}");
+        for (step, fresh) in [("read again", &was), ("moved and resized", &now)] {
+            let updated = sk.update_link(&link, fresh);
+            assert!(updated.is_ok(), "{name}, {step}: {updated:?}");
+            assert!(!sk.link(&link).unwrap().lost, "{name}, {step}");
+            assert_eq!(ids(&sk), before, "{name}, {step}");
+        }
+        for curve in sk.link_curves(&link) {
+            let r = sk.radius(curve).unwrap();
+            assert!((r - 4.3).abs() < 1e-9, "{name}: {r}");
+        }
+        assert_eq!(crate::find_profiles(&sk).len(), 1, "{name}");
+    }
+    // Two circles that really differ and cross are still refused.
+    let mut sk = Sketch::new();
+    let link = sk.add_link(LinkKind::Project, face(), &twice(whole(at, 4.0))).unwrap();
+    assert!(sk.update_link(&link, &[whole(at, 4.0), whole(at + Vec2::X * 1e-3, 4.0)].concat()).is_err());
+    assert!(sk.link(&link).unwrap().lost);
 }
