@@ -850,6 +850,8 @@ fn a_side_that_dips_extends_up_to_a_plane_under_the_top_of_the_wall_beside_it() 
 /// it moves less, and the side ends on the wall after the round. The L up to y = 22 and by 12 is 940 and up
 /// to the plane falling 1 in 2 from (20, 22) 840, as with its corner sharp. The U, both corners of its slot
 /// rounded, is filled up to y = 20: 40 · 25 less 20 · 5.
+/// Up to a plane, the wall that goes on past it may stay in two pieces in line, as it does with a sharp corner:
+/// one more edge for the L, one on each wall for the U.
 #[test]
 fn a_side_beside_a_rounded_inside_corner_extends_past_the_round() {
     let left = Some(round_middle([23.0, 13.0], -1.0));
@@ -881,16 +883,18 @@ fn a_side_beside_a_rounded_inside_corner_extends_past_the_round() {
         assert_area(&u, 700.0 + 2.0 * filled);
         let (level, slanted) = (lay.target([20.0, 22.0], [0.0, 1.0]), lay.target([20.0, 22.0], [0.5, 1.0]));
         let at = [lay.at([31.5, 10.0])];
-        for (limit, area) in [(ExtendLimit::UpTo(&level), 940.0), (ExtendLimit::UpTo(&slanted), 840.0), (ExtendLimit::Distance(12.0), 940.0)] {
+        for (limit, area, edges) in
+            [(ExtendLimit::UpTo(&level), 940.0, 6), (ExtendLimit::UpTo(&slanted), 840.0, 7), (ExtendLimit::Distance(12.0), 940.0, 6)]
+        {
             let out = extended(&l, &at, limit).unwrap();
             assert_area(&out, area);
-            assert_eq!((out.face_count(), out.edge_count()), (1, 6));
+            assert_eq!((out.face_count(), out.edge_count()), (1, edges));
         }
         let over = lay.target([20.0, 20.0], [0.0, 1.0]);
-        for limit in [ExtendLimit::UpTo(&over), ExtendLimit::Distance(10.0)] {
+        for (limit, edges) in [(ExtendLimit::UpTo(&over), 10), (ExtendLimit::Distance(10.0), 8)] {
             let out = extended(&u, &[lay.at([20.0, 10.0])], limit).unwrap();
             assert_area(&out, 900.0);
-            assert_eq!((out.face_count(), out.edge_count()), (1, 8));
+            assert_eq!((out.face_count(), out.edge_count()), (1, edges));
         }
     }
 }
