@@ -318,6 +318,8 @@ struct Thread<'a> {
     rounds: BTreeMap<FaceId, Round>,
     /// The flat ends and the planes the chamfers end in, which stay.
     flats: BTreeMap<FaceId, Surface>,
+    /// Those of the flat ends whose plane was stored short of the thread's disk, continued over it.
+    grown: BTreeSet<FaceId>,
     /// The meridian of every face that is no flank.
     lines: BTreeMap<FaceId, Meridian>,
     /// Every edge of the flanks, lands and chamfers, with its faces.
@@ -403,6 +405,7 @@ impl<'a> Thread<'a> {
             |surface: &Surface| Meridian::of(surface, frame.origin, frame.axis, coaxial, square);
         let mut rounds = BTreeMap::new();
         let mut flats = BTreeMap::new();
+        let mut grown = BTreeSet::new();
         let mut lines = BTreeMap::new();
         for &face in &near {
             let Some(surface) = surfaces.get(&face) else {
@@ -413,10 +416,17 @@ impl<'a> Thread<'a> {
             };
             lines.insert(face, meridian);
             if matches!(surface.kind(), SurfaceKind::Plane(_)) {
-                // (a flat end that moves takes the body's sides with it, and one stored short
-                // of the thread's disk would have to be continued)
-                if moved.contains(&face) || reach.caps.iter().any(|&(cap, _)| cap == face) {
+                // (a flat end that moves takes the body's sides with it)
+                if moved.contains(&face) {
                     return Ok(None);
+                }
+                if reach.caps.iter().any(|&(cap, _)| cap == face) {
+                    // (a plane goes on exactly, its parameters kept)
+                    let mut whole = extended_by_margin(k, surface, reach.margin(face), &[])?;
+                    let _ = whole.set_owner(None);
+                    flats.insert(face, whole);
+                    grown.insert(face);
+                    continue;
                 }
                 flats.insert(face, surface.clone());
             } else {
@@ -468,6 +478,7 @@ impl<'a> Thread<'a> {
             flanks,
             rounds,
             flats,
+            grown,
             lines,
             edges,
             points: BTreeMap::new(),
@@ -1041,7 +1052,7 @@ impl<'a> Thread<'a> {
         Ok(self.placed.len() == self.edges.len())
     }
 
-    fn plan(self) -> Plan {
+    fn plan(mut self) -> Plan {
         let faces = self.edges.into_values().flatten().collect();
         let surfaces = self
             .flanks
@@ -1051,6 +1062,11 @@ impl<'a> Thread<'a> {
                 self.rounds
                     .into_iter()
                     .map(|(face, round)| (face, round.surface)),
+            )
+            .chain(
+                self.grown
+                    .into_iter()
+                    .filter_map(|face| Some((face, self.flats.remove(&face)?))),
             )
             .collect();
         Plan {
