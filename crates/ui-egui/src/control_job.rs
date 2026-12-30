@@ -196,6 +196,9 @@ pub(crate) fn is_refused_export(req: &ControlRequest, scope: Option<&solidcraft_
 /// listed with why in `copy_read_audit_tests`: a new one is classed there or here.
 const READ_ON_A_COPY: &[&str] = &[
     "annotation.graphics.read",
+    // The preview and the saved report both check the entire retained scan.
+    "scan.fit",
+    "scan.fit_report",
     "drawing.scene",
     "drawing.view.snapshot",
     "model.mesh",
