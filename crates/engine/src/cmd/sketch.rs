@@ -131,7 +131,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .from_selection(super::model_selection::sketch_plane)
         .contract(&CREATE_CONTRACT)
         .output(output_schema_for::<CreateResult>)
-        .params("plane: XY|XZ|YZ (sketch x, y along world +X, +Y on XY; +X, -Z on XZ; +Y, +Z on YZ) | construction plane name or id | {origin?: [x,y,z] in mm, default [0,0,0], each a number or a length expression (an origin whose expressions name parameters is kept, and the sketch follows them when they change), x_dir, y_dir} (in world coordinates unless frame says otherwise; a named plane is the active component's own) | {face: [world x,y,z], body?: exact world body, index?: face index, path?: complete occurrence ids, fixed?: bool}; new face attachments require a unique certified source (a flat face of a sheet metal body attaches to its panel instead, in the flat pattern's coordinates), fixed:true explicitly freezes the selected plane; offset?: expr, flip?: bool | \"x\" | \"y\" (not on a face: sketch the plane from its other side, so the normal and the default extrude direction are reversed; a half turn about the plane's own x or y axis, true picks the one keeping the sketch's y axis upward; offset still moves along the unflipped normal), frame?: world (default) | component (which coordinates an explicit plane is in; the reply's `frame` says which, with a `note` when the active component is moved or turned), view?: open Model view id (defaults to focused or most recent Model), project_edges?: bool, activate_part?: bool (default false; on a face of a body of another component than the active one: activate that component at the picked placement first, as component.activate would, and make the sketch there; it stays active afterwards and the reply's `activated` names it), name?. The new sketch is left open for editing: the drawing commands work in it until sketch.finish or sketch.cancel"),
+        .params("plane: XY|XZ|YZ (sketch x, y along world +X, +Y on XY; +X, -Z on XZ; +Y, +Z on YZ) | construction plane name or id | {origin?: [x,y,z] in mm, default [0,0,0], each a number or a length expression (an origin whose expressions name parameters is kept, and the sketch follows them when they change), x_dir, y_dir} (in world coordinates unless frame says otherwise; a named plane is the active component's own) | {face: [world x,y,z], body?: exact world body, index?: face index, path?: complete occurrence ids, fixed?: bool}; new face attachments require a unique certified source (a flat face of a sheet metal body attaches to its panel instead, in the flat pattern's coordinates), fixed:true explicitly freezes the selected plane; attachment?: {origin?: point ref, along?: line ref or toward?: point ref, axis?: x|y, offset?: [dx,dy,dz], rotation?: [rx,ry,rz]} in local axes after flip; offset?: expr, flip?: bool | \"x\" | \"y\" (not on a face: sketch the plane from its other side, so the normal and the default extrude direction are reversed; a half turn about the plane's own x or y axis, true picks the one keeping the sketch's y axis upward; offset still moves along the unflipped normal), frame?: world (default) | component (which coordinates an explicit plane is in; the reply's `frame` says which, with a `note` when the active component is moved or turned), view?: open Model view id (defaults to focused or most recent Model), project_edges?: bool, activate_part?: bool (default false; on a face of a body of another component than the active one: activate that component at the picked placement first, as component.activate would, and make the sketch there; it stays active afterwards and the reply's `activated` names it), name?. The new sketch is left open for editing: the drawing commands work in it until sketch.finish or sketch.cancel"),
     CommandSpec::new("sketch.edit", "Edit Sketch", crate::checked!("sketch.edit", edit_sketch)).begins_edit()
         .noundo().icon("sketch")
         .contract(&EDIT_CONTRACT).output(output_schema_for::<EditResult>)
@@ -329,7 +329,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .from_selection(super::sketch_selection::equal)
         .contract(&EQUAL_CONTRACT)
         .output(output_schema_for::<EqualResult>)
-        .params(concat!("a, b: two lines, two circles/arcs or two ellipses (both half-axes alike) (in a 3D sketch, a drawn 3D line with any line or a drawn 3D arc with any circle or arc, 2D curves and model edges included); or curves: [2 to 200 lines, circles/arcs or ellipses, all of one kind], each made equal to the first, in one step, with no check for redundancy", sketch_target_doc!(), model_operand_doc!(), redundant_doc!())),
+        .params(concat!("a, b: two lines (same length), two circles/arcs (same radius), two ellipses (both half-axes alike), or a 2D line and a circular arc (the line matches the length along the arc). In 3D, a drawn 3D line with any line or a drawn 3D arc with any circle or arc, 2D curves and model edges included. Or curves: [a 2D pair as above, or 3 to 200 lines, circles/arcs or ellipses, all of one kind], each made equal to the first in one step, with no check for redundancy", sketch_target_doc!(), model_operand_doc!(), redundant_doc!())),
     CommandSpec::new("sketch.constraint.parallel", "Parallel", crate::checked!("sketch.constraint.parallel", c_parallel))
         .in_sketch_part()
         .at("SKETCH", "CONSTRAINTS")
@@ -482,6 +482,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<DimensionTextResult>)
         .params(concat!("dimension: constraint id or parameter name; at: [x,y] text centre (sketch coordinates) | reset: true (default place)", sketch_target_doc!())),
     CommandSpec::new("sketch.dimension_tolerance", "Dimension Tolerance", crate::checked!("sketch.dimension_tolerance", dimension_tolerance))
+        .in_sketch_part()
         .icon("edit")
         .doc_only()
         .contract(&DIMENSION_TOLERANCE_CONTRACT)
@@ -704,6 +705,8 @@ impl EditSteps {
         if strict && let Some(shown) = shown_if_shrunk(s, doc, id, live_driven.as_ref(), &sk) {
             sk = shown;
         }
+        // A sketch from before offsets came to rest (#6611) would creep on with this edit.
+        sk.free_restless_offset_ends();
         // The stored sketch is solved for its stored values.
         let stored = sk.driving_values();
         // The constraints the sketch has before the edit: a conflict message must not name one the
@@ -800,11 +803,30 @@ impl EditSteps {
             // Solved for the document's values, continuing from the stored solved state.
             Left::Solved | Left::Unsolved => {
                 let (vals, _) = doc.param_values_with(live_driven.as_ref());
+                let placed = offsets.then(|| sk.clone());
                 sk.refresh_offsets()?;
-                let unsolved = sk.clone();
+                let mut unsolved = sk.clone();
                 #[cfg(test)]
                 solve_counts::record(analysis);
-                let rep = doc.solve_sketch_with_analysis(&vals, sk, &stored, None, analysis)?;
+                let mut rep = doc.solve_sketch_with_analysis(&vals, sk, &stored, None, analysis)?;
+                // An offset's end and its source's end that would push each other on for ever: the
+                // offset's ends slide instead (#6611), from where the edit left them, when the
+                // sketch solves that way.
+                let freed = placed.filter(|_| rep.keeps_orientation()).and_then(|mut placed| {
+                    let mut solved = sk.clone();
+                    solved.free_restless_offset_ends().then(|| {
+                        placed.offsets = solved.offsets;
+                        placed
+                    })
+                });
+                if let Some(mut slid) = freed {
+                    slid.refresh_offsets()?;
+                    let before = slid.clone();
+                    let again = doc.solve_sketch_with_analysis(&vals, &mut slid, &stored, None, analysis)?;
+                    if again.keeps_orientation() {
+                        (*sk, unsolved, rep) = (slid, before, again);
+                    }
+                }
                 Some(settle(strictness, rep, sk, unsolved, &pre)?)
             }
         };
@@ -890,7 +912,7 @@ fn settle(strict: Strict, mut rep: SolveReport, sk: &mut Sketch, unsolved: Sketc
             let probed = if new.is_empty() { Vec::new() } else { conflict_probe(sk, &new) };
             let had: Vec<String> =
                 if probed.is_empty() { rep.failing.iter().filter(|id| pre.iter().any(|p| p == *id)).cloned().collect() } else { probed };
-            held = fixed_in_conflict(sk, &new.into_iter().chain(had.iter().cloned()).collect::<Vec<_>>());
+            held = held_in_conflict(sk, &new.into_iter().chain(had.iter().cloned()).collect::<Vec<_>>());
             if had.is_empty() {
                 return Err(EngineError::Other(format!(
                     "that would over-constrain the sketch (it conflicts with what the other constraints already determine){held}"
@@ -1710,6 +1732,7 @@ pub(crate) fn author_path_for_rebind(s: &Session, feature: &solidcraft_doc::Feat
         loop {
             match plane {
                 PlaneRef::Offset { base, .. }
+                | PlaneRef::Attached { base, .. }
                 | PlaneRef::ThroughPoint { base, .. }
                 | PlaneRef::AtAngle { base, .. }
                 | PlaneRef::Flipped { base, .. } => plane = base,
@@ -1952,6 +1975,16 @@ fn create_sketch_on(s: &mut Session, p: &Value, mut plane: PlaneRef, frame: Opti
     Ok(out)
 }
 
+/// Evaluate the local attachment in the same placement on create and redefine.
+pub(super) fn resolve_attached_frame(s: &Session, plane: &PlaneRef) -> Result<cad_values::Plane> {
+    let model = s.model.state();
+    let doc = s.design_document();
+    let frame = s.active_component_frame();
+    let mut state = solidcraft_doc::state_in_frame_at(&doc, &model, s.active_component, frame)?;
+    plane.frame_attachment(&doc, &mut state, s.active_component, &frame)?;
+    Ok(doc.resolve_plane_in(&s.doc.evaluation_values(), plane, 0, s.active_component, Some(&state))?)
+}
+
 /// `flip` of `sketch.create`: `None` keeps the plane's own side, otherwise the axis to turn
 /// about (`true`: about y when the plane's y axis points upward, so it stays up, else about x).
 pub(super) fn flip_param(s: &Session, p: &Value, plane: &PlaneRef, cmd: &str) -> Result<Option<bool>> {
@@ -2018,6 +2051,12 @@ pub(super) fn sketch_on_plane_with_translation(
         super::component::to_active_frame(s, &mut kind);
     }
     let comp = s.active_component;
+    if p.get("attachment").is_some_and(|v| !v.is_null())
+        && let FeatureKind::Sketch { plane, .. } = &mut kind
+    {
+        super::construct::attach(s, p, "sketch.create", plane)?;
+        resolve_attached_frame(s, plane)?;
+    }
     let id = s.doc_mut().add_feature_in(kind, name, comp)?;
     s.active_sketch = Some(id);
     if !s.selection.is_empty() {
@@ -2176,6 +2215,7 @@ fn entry_point(s: &Session, working_features: std::collections::BTreeSet<u64>) -
         pending_joint_bases: s.pending_joint_bases.clone(),
         last_capture_state: s.last_capture_state.clone(),
         visibility: s.visibility.clone(),
+        bodies_hidden_together: s.bodies_hidden_together.clone(),
     }
 }
 
@@ -2446,6 +2486,7 @@ fn finish_edit_history(s: &mut Session, entry: &SketchEntry, marker: Option<usiz
             pending_joint_bases: entry.pending_joint_bases.clone(),
             last_capture_state: entry.last_capture_state.clone(),
             visibility: entry.visibility.clone(),
+            bodies_hidden_together: entry.bodies_hidden_together.clone(),
             part: None,
             numbers: Vec::new(),
             section,
@@ -4614,6 +4655,55 @@ pub(crate) fn conflict_probe(sk: &Sketch, new: &[String]) -> Vec<String> {
     sk.constraints.iter().filter(|c| keep.contains(&c.id)).map(|c| c.id.clone()).collect()
 }
 
+/// What keeps the geometry of the conflict of the constraints `conflict` (ids) in its place, in
+/// words to put after a refusal's list of them: [`joined_in_conflict`], then [`fixed_in_conflict`].
+pub(crate) fn held_in_conflict(sk: &Sketch, conflict: &[String]) -> String {
+    format!("{}{}", joined_in_conflict(sk, conflict), fixed_in_conflict(sk, conflict))
+}
+
+/// The constraints among `conflict` (ids) that join a point to the sketch origin or to projected
+/// geometry, neither of which can move, in words to put after a refusal's list. A corner snapped
+/// there while drawing is held by a Coincident the person never asked for by name, and the ids
+/// alone do not say which of them that is (#17289). Empty when there is none, or too many
+/// constraints to be a set worth reading.
+fn joined_in_conflict(sk: &Sketch, conflict: &[String]) -> String {
+    if conflict.len() > CONFLICT_PROBE_MAX {
+        return String::new();
+    }
+    let still = sk.fixed_points();
+    let origin = sk.point_index("origin");
+    // A point that cannot move, as the sentence calls it: a point fixed some other way is no join.
+    let anchor = |i: usize| {
+        let p = sk.points.get(i).filter(|_| still.get(i) == Some(&true))?;
+        if origin == Some(i) { Some("the sketch origin".to_string()) } else { p.link.as_ref().map(|_| format!("projected `{}`", p.id)) }
+    };
+    let id = |i: usize| sk.points.get(i).map(|p| format!("`{}`", p.id));
+    let joins: Vec<String> = sk
+        .constraints
+        .iter()
+        .filter(|c| conflict.contains(&c.id))
+        .filter_map(|c| {
+            let (point, to) = match c.kind {
+                ConstraintKind::Coincident { p, q } => match (anchor(p), anchor(q)) {
+                    (None, Some(to)) => (id(p)?, to),
+                    (Some(to), None) => (id(q)?, to),
+                    _ => return None,
+                },
+                ConstraintKind::PointOnCurve { p, c } if anchor(p).is_none() && sk.is_linked_curve(c) => {
+                    (id(p)?, format!("projected `{}`", sk.curves.get(c)?.id))
+                }
+                _ => return None,
+            };
+            Some(format!("{} joins {point} to {to}", c.id))
+        })
+        .collect();
+    match joins.split_last() {
+        None => String::new(),
+        Some((one, [])) => format!("; {one}, which cannot move: delete it to free the point"),
+        Some((last, rest)) => format!("; {} and {last}, which cannot move: delete one of them to free its point", rest.join(", ")),
+    }
+}
+
 /// For a value change that the sketch refuses: when the conflicting constraints `conflict`
 /// hold other driving dimensions than the changed ones (`changed`), a sentence that names their
 /// parameters and says what to do (#34270). Two lengths joined by vertical lines hold one size:
@@ -4707,7 +4797,7 @@ pub(crate) fn dimensions_holding(
 /// to put after a refusal's list of constraints: Fix on a curve is a flag, not a constraint, so
 /// that list cannot name it (#36177). A fixed curve the conflict does not need is dropped, as
 /// [`conflict_probe`] drops constraints. Empty when none takes part or there are too many to probe.
-pub(crate) fn fixed_in_conflict(sk: &Sketch, conflict: &[String]) -> String {
+fn fixed_in_conflict(sk: &Sketch, conflict: &[String]) -> String {
     // Projected geometry stays with its source: Fix/Unfix does not release it.
     let fixed: Vec<usize> = sk.curves.iter().enumerate().filter(|(_, c)| c.fixed && c.link.is_none()).map(|(i, _)| i).collect();
     if fixed.is_empty() || fixed.len() > CONFLICT_PROBE_MAX || conflict.len() > CONFLICT_PROBE_MAX {
@@ -4788,13 +4878,22 @@ pub(super) fn redundancy(
     // The planar sketch's freedoms, as `before` counts them (not its 3D curves', #10608).
     let after = info.get("planar_dof").or_else(|| info.get("dof")).and_then(Value::as_u64).map(|d| d as usize);
     let (Some(b), Some(a)) = (before, after) else { return Ok(None) };
-    if a < b {
+    if a < b || dof_without(s, p, cmd, cid).is_some_and(|b| a < b) {
         return Ok(None);
     }
     if !residual.is_some_and(|r| r <= solidcraft_sketch::CONSISTENT) {
         return Err(bad(cmd, "that would over-constrain the sketch (it conflicts with what the other constraints already determine)"));
     }
     Ok(Some(determined_by(s, p, cmd, cid)))
+}
+
+/// The planar freedoms the target sketch has without constraint `cid`, when it has an offset with
+/// free ends: the edit that added `cid` may have freed them (#6611), and a count from before the
+/// edit lacks their freedoms.
+fn dof_without(s: &Session, p: &Value, cmd: &str, cid: &str) -> Option<usize> {
+    let mut sk = sketch_store::read_for_command(s, p, cmd).ok().filter(|sk| sk.offsets.iter().any(|o| o.free_ends))?;
+    sk.constraints.retain(|c| c.id != cid);
+    Some(dof_now(&sk))
 }
 
 /// The constraints that already determine constraint `cid` of the target sketch, as
@@ -5425,19 +5524,27 @@ fn c_equal(s: &mut Session, p: &Value) -> Result<Value> {
     let p = &super::sketch_project::project_operands(s, p, "sketch.constraint.equal", &["a", "b"])?;
     let cmd = "sketch.constraint.equal";
     let made = constrain(s, p, cmd, |sk| {
-        two_curves(sk, p, cmd)
-            .and_then(|ab| two_different(cmd, ab))
-            .and_then(|ab| equal_kinds(sk, ab, cmd))
-            .map(|(a, b)| ConstraintKind::Equal { a, b })
+        let (a, b) = two_different(cmd, two_curves(sk, p, cmd)?)?;
+        equal_kind(sk, a, b, cmd)
     })?;
     reply(cmd, EqualResult { made: EqualMade::Pair(made), param_warnings: Vec::new() })
 }
 
-/// Two curves Equal can compare (#24228): two lines (their lengths), two circles or arcs (their
-/// radii) or two ellipses (both half-axes). It reads any other curve's radius as 0, so another
-/// pair did nothing, or shrank a circle to a point. Designs that saved such a pair keep it as it
-/// was; only a new Equal is refused.
-fn equal_kinds(sk: &Sketch, (a, b): (usize, usize), cmd: &str) -> Result<(usize, usize)> {
+/// A line and an arc compare lengths (#37699). Store the line first regardless of pick order.
+fn equal_line_arc(sk: &Sketch, a: usize, b: usize) -> Option<ConstraintKind> {
+    match (&sk.curves.get(a)?.kind, &sk.curves.get(b)?.kind) {
+        (CurveKind::Line { .. }, CurveKind::Arc { .. }) => Some(ConstraintKind::EqualLineArc { a, b }),
+        (CurveKind::Arc { .. }, CurveKind::Line { .. }) => Some(ConstraintKind::EqualLineArc { a: b, b: a }),
+        _ => None,
+    }
+}
+
+/// Ordinary Equal compares lengths, radii or both half-axes (#24228). It reads any other
+/// curve's radius as 0. Designs that saved such a pair keep it as it was.
+fn equal_kind(sk: &Sketch, a: usize, b: usize, cmd: &str) -> Result<ConstraintKind> {
+    if let Some(kind) = equal_line_arc(sk, a, b) {
+        return Ok(kind);
+    }
     #[derive(PartialEq)]
     enum Size {
         Length,
@@ -5451,10 +5558,17 @@ fn equal_kinds(sk: &Sketch, (a, b): (usize, usize), cmd: &str) -> Result<(usize,
         _ => None,
     };
     match (size(a), size(b)) {
-        (Some(x), Some(y)) if x == y => Ok((a, b)),
+        (Some(x), Some(y)) if x == y => Ok(ConstraintKind::Equal { a, b }),
         _ => {
             let name = |c: usize| sk.curves.get(c).map(|c| c.id.clone()).unwrap_or_default();
-            Err(bad(cmd, format!("`{}` and `{}` can't be made equal: Equal takes two lines, two circles or arcs, or two ellipses", name(a), name(b))))
+            Err(bad(
+                cmd,
+                format!(
+                    "`{}` and `{}` can't be made equal: Equal takes two lines, two circles or arcs, or two ellipses. A line can also match the length along a circular arc.",
+                    name(a),
+                    name(b)
+                ),
+            ))
         }
     }
 }
@@ -5494,11 +5608,12 @@ fn equal_curves(s: &mut Session, p: &Value) -> Result<Value> {
         let Some((&first, rest)) = curves.split_first() else { return Err(bad(cmd, "`curves` is empty")) };
         let mut out = Vec::new();
         for &c in rest {
-            equal_kinds(sk, (first, c), cmd)?;
-            let already =
-                sk.constraints.iter().any(|k| matches!(k.kind, ConstraintKind::Equal { a, b } if (a == first && b == c) || (a == c && b == first)));
-            if !already {
-                out.push(add_c(sk, ConstraintKind::Equal { a: first, b: c })?);
+            let kind = equal_kind(sk, first, c, cmd)?;
+            if rest.len() > 1 && matches!(kind, ConstraintKind::EqualLineArc { .. }) {
+                return Err(bad(cmd, "Equal takes a line and a circular arc only as a pair"));
+            }
+            if sk.same_constraint(&kind).is_none() {
+                out.push(add_c(sk, kind)?);
             }
         }
         Ok(out)
@@ -7722,6 +7837,15 @@ pub(super) fn exact_curve_length(sk: &Sketch, ci: usize) -> Option<f64> {
     (length.is_finite() && length > 0.0).then_some(length)
 }
 
+/// Free-form sketch curve `ci` in space, as its exact pieces in order: what Measure finds its
+/// distance to another item on. `None` for a curve with no exact form.
+pub(super) fn exact_curve_path(sk: &Sketch, ci: usize, plane: &cad_values::Plane) -> Option<Vec<solidcraft_kernel::PathSeg>> {
+    match sk.exact_segs(ci) {
+        Some(segs) => Some(segs.iter().map(|seg| solidcraft_kernel::PathSeg::of_sketch(plane, seg)).collect()),
+        None => solidcraft_kernel::curve_path(&super::sketch_rational::record_in_space(sk, ci, plane)?, [0.0, 1.0]).ok(),
+    }
+}
+
 /// Compute the model-space detach offset along the exact curve `ci` starting at endpoint `pi`,
 /// capped at half the curve's real arc length via `solidcraft_kernel::curves`.
 fn real_curve_detach_offset(sk: &Sketch, ci: usize, pi: usize, target_mm: f64) -> Option<Vec2> {
@@ -8064,7 +8188,14 @@ fn move_points(s: &mut Session, p: &Value) -> Result<Value> {
         };
         picked.into_iter().map(moved).collect()
     };
-    let (moved, rep) = edit_solved_reading(s, id, false, Analysis::Freedom, picks, moved)?;
+    let (mut moved, rep) = edit_solved_reading(s, id, false, Analysis::Freedom, picks, moved)?;
+    // A point of a rebuilt offset that the offset no longer needs is gone from the sketch.
+    let kept = sketch_store::read(&s.doc, id)?;
+    for row in &mut moved {
+        if row.point.as_deref().is_some_and(|point| kept.point_index(point).is_none()) {
+            *row = MovedPoint { point: None, to: row.to, at: None, reached: false };
+        }
+    }
     reply(cmd, MovePointsResult { moved, sketch: rep.as_ref().map(solve_info), param_warnings: Vec::new() })
 }
 
