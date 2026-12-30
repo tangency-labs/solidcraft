@@ -516,9 +516,12 @@ fn command_normal_plane_groove(radius: f64, hand: f64) {
         Ok(None) => true,
         Err(_) => false,
     };
+    // (no tool here covers its stock, so a cut that leaves nothing is refused, as in the application)
+    let left = |made: &solidcore_ops::Result<Option<Body>>| matches!(made, Ok(Some(_)));
+    let stands = |made: &solidcore_ops::Result<Option<Body>>| left(made) && sound(made);
     let once = |stock: &Body, tool: &Body| session::settling_contacts(|| boolean(stock.copy()?, tool.copy()?, BooleanOp::Subtract), sound);
     let cut = |stock: &Body, tool: &Body| {
-        let made = session::settling_cylinder_boundaries(|| once(stock, tool), Result::is_err, sound, sound);
+        let made = session::settling_cylinder_boundaries(|| once(stock, tool), |made| !left(made), stands, stands);
         made.unwrap().unwrap()
     };
     let stock = cylinder(radius + 5.0, 0.0, 8.0);
@@ -553,7 +556,7 @@ fn command_normal_plane_groove(radius: f64, hand: f64) {
     assert_eq!(result.solid_count().unwrap(), 1);
     // where the cut builds as it always has, that is the answer, to the face
     let first = once(&ring, &tool);
-    if sound(&first) {
+    if stands(&first) {
         assert_eq!(result.counts().unwrap(), first.unwrap().unwrap().counts().unwrap(), "r={radius}");
     }
 }

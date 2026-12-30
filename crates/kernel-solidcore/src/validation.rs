@@ -2679,6 +2679,30 @@ mod tests {
         assert_eq!((made.len(), made.last().unwrap().is_none(), tries), (3, true, 3));
     }
 
+    /// #39486: a cut that leaves nothing is a refusal only where the tool's box shows that it cannot
+    /// cover the part. The part is the cube from 0 to 10. A tool that covers it, one that is the same
+    /// cube, and one that covers it but for 1e-7 mm, a tenth of what the box is grown by, may all
+    /// take it whole; one that leaves the last millimetre, or stands inside, may not. A ball round the
+    /// cube covers it, and a ball of its half width has the cube's own box, which says nothing.
+    #[test]
+    fn a_cut_that_leaves_nothing_is_refused_only_where_the_tool_cannot_cover_the_part() {
+        use solidcore_record::Vec3;
+        let cube = |from: f64, to: f64| crate::box_solid(Vec3::new(from, from, from), Vec3::new(to, to, to)).unwrap();
+        let ball = |radius: f64| crate::sphere(Vec3::new(5.0, 5.0, 5.0), radius).unwrap();
+        let part = cube(0.0, 10.0);
+        for (tool, refused, what) in [
+            (cube(-1.0, 11.0), false, "round it"),
+            (cube(0.0, 10.0), false, "the same"),
+            (cube(1e-7, 11.0), false, "short by less than the tolerance"),
+            (cube(-1.0, 9.0), true, "short by a millimetre"),
+            (cube(4.0, 6.0), true, "inside"),
+            (ball(20.0), false, "a ball round it"),
+            (ball(5.0), false, "a ball in its box"),
+        ] {
+            assert_eq!(crate::smlib_boolean::cannot_take_all(&part, &tool), refused, "{what}");
+        }
+    }
+
     /// #37283: a boolean of a part with a ball face runs a second time only where the feature would
     /// refuse the first answer. A part that comes in with curve warnings fails the check before
     /// and after every cut, and the feature takes the cut, so each cut runs once.

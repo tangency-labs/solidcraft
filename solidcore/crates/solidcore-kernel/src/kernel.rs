@@ -959,12 +959,19 @@ impl ContactReadings {
 /// left with an open loop. So a cut that is refused is done once more with every such edge apart
 /// that its own polynomial proves clear of the cylinder. The first try only notes what it met
 /// ([`Self::watched`]): what it answers is what the operation answers without any of this.
+///
+/// Where such an edge ends, the curve that crosses from the cylinder's edge to it is as short as
+/// the hair between them. Every operation gives its two ends two places where it is longer than the
+/// operation's own tolerance, though both B-reps have one vertex for the two: the curve is then a
+/// closed edge there, which cuts its face in two. [`Self::one_place`] takes it as that vertex, with
+/// the edges read by the tolerance, and [`Self::apart`] does so too.
 /// A clone notes into the same record.
 #[derive(Clone, Debug, Default)]
 pub struct CylinderBoundaries {
     reading: BoundaryReading,
     met: Arc<AtomicBool>,
     misread: Arc<AtomicBool>,
+    looped: Arc<AtomicBool>,
 }
 
 /// What [`CylinderBoundaries`] does with a spline edge beside a cylinder.
@@ -975,7 +982,9 @@ enum BoundaryReading {
     Usual,
     /// By the tolerance, noting what the other reading could change.
     Watched,
-    /// Apart where the edge's own polynomial proves it clear.
+    /// By the tolerance, and the curve across a gap between two edges is the vertex there.
+    OnePlace,
+    /// Apart where the edge's own polynomial proves it clear; a gap as in [`Self::OnePlace`].
     Apart,
 }
 
@@ -989,7 +998,18 @@ impl CylinderBoundaries {
         }
     }
 
-    /// Such edges are apart from the curve where they are proved clear of the cylinder.
+    /// Such edges are read as always, and a curve across the gap between two edges, whose ends both
+    /// B-reps have one vertex for, is that vertex.
+    #[must_use]
+    pub fn one_place() -> Self {
+        Self {
+            reading: BoundaryReading::OnePlace,
+            ..Self::default()
+        }
+    }
+
+    /// Such edges are apart from the curve where they are proved clear of the cylinder, and a curve
+    /// across a gap is read as with [`Self::one_place`].
     #[must_use]
     pub fn apart() -> Self {
         Self {
@@ -1033,6 +1053,32 @@ impl CylinderBoundaries {
     /// Whether a contact is still to be asked for [`Self::note_misread`].
     pub(crate) fn seek_a_misreading(&self) -> bool {
         self.reading == BoundaryReading::Watched && !self.misread()
+    }
+
+    /// Whether a curve across the gap between two edges is the vertex both B-reps have there.
+    pub(crate) fn gap_is_one_place(&self) -> bool {
+        matches!(
+            self.reading,
+            BoundaryReading::OnePlace | BoundaryReading::Apart
+        )
+    }
+
+    /// Notes that a curve across the gap between two edges was given two places that are one vertex
+    /// in both B-reps.
+    pub fn note_looped(&self) {
+        self.looped.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether a curve across the gap between two edges was made a closed edge on one vertex:
+    /// [`Self::one_place`] reads it otherwise.
+    #[must_use]
+    pub fn looped(&self) -> bool {
+        self.looped.load(Ordering::Relaxed)
+    }
+
+    /// Whether such a curve is still to be asked for [`Self::note_looped`].
+    pub(crate) fn seek_a_loop(&self) -> bool {
+        self.reading == BoundaryReading::Watched && !self.looped()
     }
 }
 

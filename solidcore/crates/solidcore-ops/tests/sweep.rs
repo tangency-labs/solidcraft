@@ -951,11 +951,19 @@ fn normal_plane_groove_case(radius: f64, c: f64, s: f64, mirror: f64, command: b
         Ok(None) => true,
         Err(_) => false,
     };
+    // The coil does not cover the ring, so a cut that leaves nothing is a refusal, as the
+    // application has it.
+    let left = |made: &solidcore_ops::Result<Option<Body>>| matches!(made, Ok(Some(_)));
+    let stands = |made: &solidcore_ops::Result<Option<Body>>| left(made) && sound(made);
     let once = || settled(&ring, &coil, BooleanOp::Subtract);
-    let result =
-        solidcore_ops::session::settling_cylinder_boundaries(once, Result::is_err, sound, sound)
-            .unwrap_or_else(|e| panic!("R={radius}, c={c}, mirror={mirror}: {e:?}"))
-            .unwrap();
+    let result = solidcore_ops::session::settling_cylinder_boundaries(
+        once,
+        |made| !left(made),
+        stands,
+        stands,
+    )
+    .unwrap_or_else(|e| panic!("R={radius}, c={c}, mirror={mirror}: {e:?}"))
+    .unwrap();
     let d = (radius * radius - s * s * b * b).sqrt();
     let removed = height / h
         * (c * (radius * a * b + a * a * b / 3.0 + s * s * b * b * b / 3.0)
@@ -971,7 +979,7 @@ fn normal_plane_groove_case(radius: f64, c: f64, s: f64, mirror: f64, command: b
     assert_eq!(result.solid_count().unwrap(), 1);
     // Where the cut builds as it always has, that is the answer, to the face.
     let first = once();
-    if sound(&first) {
+    if stands(&first) {
         let first = first.unwrap().unwrap();
         assert_eq!(
             result.counts().unwrap(),

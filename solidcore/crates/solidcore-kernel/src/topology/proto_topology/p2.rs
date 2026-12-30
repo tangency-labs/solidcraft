@@ -3847,6 +3847,104 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         Ok(Some(hull))
     }
 
+    /// Not upstream (#39486): whether the self-loop proto edge at `pv` with definitions `eds` and
+    /// ends `ends`, which would split `vd0` in two, only crosses the gap between the two edges
+    /// `vd0` lies on. The split puts one definition at each end, and each definition makes its
+    /// vertex on both edges, at the end's nearest point there. Where the two nearest points are one
+    /// place along each of the edges, both B-reps get one vertex for the two definitions, and the
+    /// curve is imprinted as a closed edge on it: a loop round nothing, which cuts its face in two
+    /// and leaves the next curve at the vertex on the wrong part. Such a curve is the vertex.
+    ///
+    /// That needs, along each edge, the two nearest points (found as the split finds them) within
+    /// the edge's tolerance and the proto edge's; no seam; and every definition's curve, by its
+    /// certified hull, within the ends' reach of `vd0`: its own or the edges' tolerance, and the
+    /// proto edge's. Covering that hull must not grow `vd0` into another definition.
+    ///
+    /// It is so only where the operation reads gaps so
+    /// ([`crate::kernel::CylinderBoundaries::one_place`]); a first try that watches for them notes
+    /// that there was one, and splits it as ever. Returns the hull `vd0` is to absorb.
+    ///
+    /// # Errors
+    ///
+    /// Those of the nearest points that are not the search's own; cancellation.
+    #[allow(clippy::too_many_arguments)]
+    fn gap_between_edges_absorbable(
+        &self,
+        k: &Kernel,
+        brep: &impl ProtoBrep<O>,
+        pv: ProtoVertexId,
+        vd0: VertexDefId,
+        eds: &[EdgeDefId],
+        ends: [Point3; 2],
+        pe_tol: f64,
+    ) -> Result<Option<Vec<(Point3, f64)>>> {
+        let boundaries = k.contact_readings().cylinder_boundaries();
+        if !(boundaries.gap_is_one_place() || boundaries.seek_a_loop()) {
+            return Ok(None);
+        }
+        let v0 = self.vd_ref(vd0)?;
+        let vd_tol = v0.tolerance(k);
+        let mut held = vd_tol;
+        for which in [1, 2] {
+            let class = v0.brep_point_classif(which);
+            let Some(edge) = as_kind(class.object(), ClassObjectKind::Edge) else {
+                return Ok(None);
+            };
+            if class.point_class() != PointClassType::Edge || seam_curve(brep, class)?.is_some() {
+                return Ok(None);
+            }
+            let nearest = |end: Point3| -> Result<Option<Point3>> {
+                let mut at = *class;
+                match at.compute_point_parameters(k, brep, end) {
+                    Ok(()) => at.find_obj_point_3d(k, brep).map(Some),
+                    Err(e) if e.is_unported_or_cancelled() => Err(e),
+                    Err(_) => Ok(None),
+                }
+            };
+            let (Some(a), Some(b)) = (nearest(ends[0])?, nearest(ends[1])?) else {
+                return Ok(None);
+            };
+            let edge_tol = zone_tol_of(k, brep, Some(edge))?;
+            let along = a.distance(b) * (1.0 + gamma(8));
+            if along.is_nan() || along > min2(edge_tol, pe_tol) {
+                return Ok(None);
+            }
+            held = max2(held, edge_tol);
+        }
+
+        let centre = v0.position();
+        let reach = held + pe_tol;
+        let mut cover = vd_tol;
+        let mut hull = Vec::new();
+        for &ed in eds {
+            k.check_cancelled(OP_RESOLVE_PE)?;
+            let d = self.ed_ref(ed)?;
+            let ivl = d.xsect_interval();
+            let curve = curve_of(brep, d.xsect_curve_3d())?;
+            let Some(points) = curve.piece_hull_points(&ivl) else {
+                return Ok(None);
+            };
+            for (p, err) in points {
+                let needed = p.distance(centre) * (1.0 + gamma(8)) + 2.0 * err;
+                if !needed.is_finite() || needed > reach {
+                    return Ok(None);
+                }
+                cover = max2(cover, needed);
+                hull.push((p, err));
+            }
+        }
+        if hull.is_empty()
+            || self.growth_reaches_another(k, centre, vd_tol, centre, cover, Some(pv), &[vd0])?
+        {
+            return Ok(None);
+        }
+        if boundaries.gap_is_one_place() {
+            return Ok(Some(hull));
+        }
+        boundaries.note_looped();
+        Ok(None)
+    }
+
     /// Not upstream (WR-306): the refusal of a split that would move a definition holding
     /// an absorbed curve where its tolerance cannot cover that curve without reaching
     /// another vertex definition, of its own proto vertex or of any other listed one (or
@@ -4224,9 +4322,23 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                         }
                     } else if add_vtx_def {
                         let vd0 = vd0.ok_or(dangling("proto vertex has no vertex definition"))?;
-                        if let Some(hull) = self.grazing_self_loop_absorbable(
+                        let grazing = self.grazing_self_loop_absorbable(
                             k, &*brep, start, pe, vd0, &eds, pt0, pt1, pe_tol,
-                        )? {
+                        )?;
+                        // Not upstream (#39486): or a curve across the gap between two edges.
+                        let absorbed = match grazing {
+                            Some(hull) => Some(hull),
+                            None => self.gap_between_edges_absorbable(
+                                k,
+                                &*brep,
+                                start,
+                                vd0,
+                                &eds,
+                                [pt0, pt1],
+                                pe_tol,
+                            )?,
+                        };
+                        if let Some(hull) = absorbed {
                             let v0 = self.vd_mut(vd0)?;
                             v0.absorb_hull(hull);
                             let pos = v0.position();
@@ -6988,6 +7100,113 @@ mod tests {
             (false, 1, false),
             "a self-loop with no end at its definition must keep both ends"
         );
+    }
+
+    /// #39486, the corner of its 32 mm groove: a level edge (the bore's rim) and one that climbs
+    /// past it at the pitch angle (the groove's corner), 1.39e-5 beside it, and the curve that
+    /// crosses from one to the other. The definition lies 1e-5 from the rim, as resolved there, and
+    /// a hair more, so the rim's end is not within its 1e-5 tolerance; and the curve is longer than
+    /// twice the operation's 5e-6. The curve is square to both edges, so its ends have one nearest
+    /// point on each, and a split would make the one vertex of each B-rep twice. The curve is that
+    /// vertex where gaps are read so, and split as ever where not; a first try notes it. A piece as
+    /// long that runs along the rim has two places on it, and one across a gap past the edges'
+    /// tolerance reaches too far: both stay split.
+    #[test]
+    fn a_curve_across_the_gap_between_two_edges_is_one_vertex_where_read_so() {
+        use crate::kernel::{ContactReadings, CylinderBoundaries};
+
+        let mut k = Kernel::default();
+        let resolve = |k: &mut Kernel, gap: f64, from: Point3, to: Point3, at: Point3| {
+            // (any two real edges, laid along the two lines)
+            let mut brep =
+                crate::primitive::api_primitives::create_box(k, Point3::ZERO, 1.0, 1.0, 1.0)
+                    .unwrap();
+            let k = &*k;
+            let [rim, corner] = [brep.edge_list()[0], brep.edge_list()[1]];
+            let handle = |e: crate::EdgeId| H(e.index() as usize, ClassObjectKind::Edge);
+            let lines = [
+                line([0.0, 0.0, 0.0], [1.0, 0.0, 0.0]),
+                line([0.0, gap, -0.01], [1.0, gap, 0.01]),
+            ];
+            let mut edge_ivl = Vec::new();
+            for (i, (e, curve)) in [rim, corner].into_iter().zip(&lines).enumerate() {
+                let ivl = curve.natural_interval();
+                let edge = brep.edge_mut(e).unwrap();
+                edge.curve = Some(curve.clone());
+                edge.interval = ivl;
+                edge.tolerance = 1e-5;
+                edge_ivl.push((handle(e).0, ivl, 1e-5, i));
+            }
+            let piece = line([from.x, from.y, from.z], [to.x, to.y, to.z]);
+            let ivl = piece.natural_interval();
+            let mut geo = Geo {
+                curves: lines.into_iter().chain([piece]).collect(),
+                edge_ivl,
+                entity_brep: Some(brep),
+                ..Geo::default()
+            };
+            let (b, empty) = (H(100, ClassObjectKind::Other), Brep::new());
+            let mut m = ProtoTopologyManager::new(k, (b, &empty), (b, &empty), b, 5e-6, 1e-3, -1.0)
+                .unwrap();
+            let pv = m.new_proto_vertex(at, 1e-5).unwrap();
+            m.add_proto_vertex(pv);
+            let on = |e| {
+                let mut pc = PointClassification::new(1e-5);
+                pc.set_class_object(PointClassType::Edge, Some(handle(e)));
+                pc
+            };
+            let vd = VertexDefinition::new(k, &geo, &on(rim), &on(corner), at, 1e-5, 1e-6, None)
+                .unwrap();
+            let vd = m.insert_vertex_definition(vd).unwrap();
+            m.add_vertex_definition(pv, vd).unwrap();
+            let pe = m.new_proto_edge(k, Some(pv), Some(pv), ivl).unwrap();
+            m.add_proto_edge(pe);
+            m.proto_vertex_mut(pv).unwrap().add_proto_edge(pe);
+            let curve = Some(H(2, ClassObjectKind::Curve));
+            let ed = EdgeDefinition::new(curve, ivl, R0, R1, 5e-6, None, None, Some(pe));
+            let ed = m.insert_edge_definition(ed).unwrap();
+            m.add_edge_definition(k, &mut geo, pe, ed).unwrap();
+            m.resolve_proto_edge(k, &mut geo, pe).unwrap();
+            let v = m.proto_vertex(pv).unwrap();
+            let def = m.vertex_def(vd).unwrap();
+            if v.absorbed_proto_edge() {
+                assert!(def.tolerance(k) >= max2(at.distance(from), at.distance(to)));
+                assert!(def.tolerance(k) < 1.001e-5, "no wider than the curve needs");
+            }
+            (
+                m.proto_edge(pe).unwrap().num_edge_definitions(),
+                v.vertex_definitions().len(),
+                v.absorbed_proto_edge(),
+            )
+        };
+        let mut read = |boundaries: &CylinderBoundaries, gap, from, to, at| {
+            k.set_contact_readings(ContactReadings::default().with_cylinder_boundaries(boundaries));
+            resolve(&mut k, gap, from, to, at)
+        };
+        let p = |x: f64, y: f64| Point3::new(x, y, 0.0);
+        let (split, held) = ((1, 2, false), (0, 1, true));
+
+        let gap = 1.39e-5;
+        let (corner, rim, between) = (p(0.5, gap), p(0.5, 0.0), p(0.5, 1.000_01e-5));
+        for (from, to) in [(corner, rim), (rim, corner)] {
+            let watched = CylinderBoundaries::watched();
+            let usual = CylinderBoundaries::default();
+            assert_eq!(read(&usual, gap, from, to, between), split);
+            assert_eq!(read(&watched, gap, from, to, between), split, "as it was");
+            assert!(watched.looped());
+            for held_by in [CylinderBoundaries::one_place(), CylinderBoundaries::apart()] {
+                assert_eq!(read(&held_by, gap, from, to, between), held);
+            }
+        }
+
+        let one_place = CylinderBoundaries::one_place();
+        let along = (p(0.5, 0.0), p(0.5 + gap, 0.0), p(0.5, 0.0));
+        assert_eq!(read(&one_place, gap, along.0, along.1, along.2), split);
+        let far = (p(0.5, 4e-5), p(0.5, 0.0), p(0.5, 2e-5));
+        assert_eq!(read(&one_place, 4e-5, far.0, far.1, far.2), split);
+        let watched = CylinderBoundaries::watched();
+        assert_eq!(read(&watched, 4e-5, far.0, far.1, far.2), split);
+        assert!(!watched.looped());
     }
 
     /// #16637 review: a proto vertex that combines a definition away moves to the average

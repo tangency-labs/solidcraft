@@ -1420,6 +1420,42 @@ fn a_cut_is_made_again_only_where_an_edge_beside_a_cylinder_can_have_refused_it(
     assert_eq!(run([Err(1), Err(2)], true, true), (Err(1), 2));
 }
 
+/// #39486: a refused cut in which the hair between two edges was made a closed edge is made again
+/// with that hair as one vertex, and only where that does not hold with the edges apart. So is one
+/// whose body a later check refuses; one that stands is made once.
+#[test]
+fn a_refused_cut_with_a_closed_edge_across_a_gap_is_first_made_again_without_it() {
+    let run = |answers: [std::result::Result<bool, u8>; 3], met: bool| {
+        let mut calls = 0_usize;
+        let answer = settling_cylinder_boundaries(
+            || {
+                calls += 1;
+                CONTACTS.with(|c| {
+                    let readings = c.borrow();
+                    let boundaries = readings.cylinder_boundaries();
+                    boundaries.note_looped();
+                    if met {
+                        boundaries.note_met();
+                    }
+                });
+                answers[calls - 1]
+            },
+            std::result::Result::is_err,
+            |r| matches!(r, Ok(true)),
+            |r| matches!(r, Ok(true)),
+        );
+        (answer, calls)
+    };
+    assert_eq!(run([Ok(true), Err(2), Err(3)], true), (Ok(true), 1));
+    assert_eq!(run([Err(1), Ok(true), Err(3)], true), (Ok(true), 2));
+    assert_eq!(run([Ok(false), Ok(true), Err(3)], true), (Ok(true), 2));
+    assert_eq!(run([Ok(false), Err(2), Err(3)], false), (Ok(false), 2));
+    assert_eq!(run([Err(1), Err(2), Ok(true)], true), (Ok(true), 3));
+    assert_eq!(run([Err(1), Ok(false), Ok(true)], true), (Ok(true), 3));
+    assert_eq!(run([Err(1), Err(2), Err(3)], true), (Err(1), 3));
+    assert_eq!(run([Err(1), Err(2), Ok(true)], false), (Err(1), 2));
+}
+
 /// #35484: work tried again because the body check refused it does not settle for the answer
 /// without the added crossings, which nothing holds against the dips here: its refusal stands.
 #[test]

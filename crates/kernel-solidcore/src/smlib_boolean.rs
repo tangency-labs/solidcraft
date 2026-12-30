@@ -9,7 +9,7 @@
 
 pub(crate) use smlib::{boolean as smlib_boolean, cut_in_turn, stopped, union_all as smlib_union_all};
 #[cfg(test)]
-pub(crate) use smlib::{boolean_as_read, refuse_ahead, tries};
+pub(crate) use smlib::{boolean_as_read, cannot_take_all, refuse_ahead, tries};
 
 mod smlib {
     use solidcraft_smlib::{BooleanOp, CheckLevel};
@@ -117,8 +117,10 @@ mod smlib {
                 let mut from = from;
                 for tool in tools.iter().skip(left.len()).take(RUN_AHEAD) {
                     let before = AHEAD.with(|a| a.borrow().as_ref().map_or(0, Vec::len));
-                    // (judged with the others below, and made again by itself where it is refused)
-                    let next = cut(&from, tool, false)?;
+                    // (a cut of a part with a ball face is judged with the others below, and made
+                    // again by itself where it is refused; no other is)
+                    let last = left.len() + made.len() + 1 == tools.len();
+                    let next = cut(&from, tool, last && !has_ball_face(&from) && !has_ball_face(tool))?;
                     made.push((before, next.clone()));
                     let Some(next) = next else { break };
                     from = next;
@@ -154,12 +156,14 @@ mod smlib {
         Ok(left)
     }
 
-    /// `b` cut from `a` by `cut`, and where that is refused once more with the edges of either that
-    /// are proved clear of a cylinder of the other apart from it
+    /// `b` cut from `a` by `cut`, and where that is refused once more with the hair between two
+    /// edges as one vertex, or with the edges of either that are proved clear of a cylinder of the
+    /// other apart from it
     /// ([`solidcore_ops::session::settling_cylinder_boundaries`], #39486). For a body the feature
     /// keeps (`kept`), refused also means that the check at the feature's end would refuse it
     /// ([`kept_at_the_end`]): a cut leaves that check to the feature, and an unsound body is no
-    /// answer. A cut that is not refused is returned as it was made, to the face. Where a refusal is
+    /// answer. Nor is an empty one where `b` cannot take all of `a` ([`cannot_take_all`]): the feature
+    /// refuses that too. A cut that is not refused is returned as it was made, to the face. Where a refusal is
     /// followed by a certified run of the feature, that run comes first, as it may build what this
     /// one did not.
     fn beside_cylinders(a: &Body, b: &Body, kept: bool, cut: impl Fn(&Body, &Body) -> Result<Option<Body>>) -> Result<Option<Body>> {
@@ -168,7 +172,11 @@ mod smlib {
         }
         solidcore_ops::session::settling_cylinder_boundaries(
             || cut(a, b),
-            |r| r.as_ref().is_err_and(|e| !stopped(e)),
+            |r| match r {
+                Ok(Some(_)) => false,
+                Ok(None) => cannot_take_all(a, b),
+                Err(e) => !stopped(e),
+            },
             |r| match r {
                 Ok(Some(made)) => !kept || leaving_no_form(Some(made), || kept_at_the_end(made, a, b)),
                 Ok(None) | Err(_) => true,
@@ -181,6 +189,21 @@ mod smlib {
                 Err(e) => stopped(e),
             },
         )
+    }
+
+    /// Whether `b` is proved not to cover `a`, so that cutting it away has to leave something: the
+    /// exact box of `a` reaches out of that of `b`, by more than the tolerances of the two. `false`
+    /// where a box cannot be had, and for a mesh body. A cut that leaves nothing there is a failed
+    /// boolean, which the feature refuses by the same measure (#15700); the mirror image of a groove
+    /// of #39486 was refused so.
+    pub(crate) fn cannot_take_all(a: &Body, b: &Body) -> bool {
+        if a.is_mesh() || b.is_mesh() {
+            return false;
+        }
+        let exact = |body: &Body| body.exact_bounds().ok().filter(|x| !x.is_empty() && x.min.is_finite() && x.max.is_finite());
+        let (Some(part), Some(tool)) = (exact(a), exact(b)) else { return false };
+        let tool = tool.inflated(2.0 * (a.tolerance() + b.tolerance()) + 1e-6);
+        !(tool.contains(part.min) && tool.contains(part.max))
     }
 
     /// Whether the check at the end of the feature will keep `made`, `b` cut from `a`: that check
