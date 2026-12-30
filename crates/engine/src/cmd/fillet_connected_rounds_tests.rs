@@ -957,7 +957,7 @@ fn bottom_notch_edges_fillet_at_matching_radius_between_outline_fillets() {
 /// body) and match its `solid.mirror` image's volume.
 #[test]
 fn combine_cut_with_rounded_rod_tongue_tab_certifies_and_matches_mirror() {
-    let build_and_cut = |use_mirror: bool| -> f64 {
+    let build_and_cut = |use_mirror: bool| -> (f64, [f64; 3]) {
         let mut s = Session::default();
         run(&mut s, "solid.box", json!({"length": 4.6, "width": 6.4, "height": 3.0, "corner": [16.5, 5.55, 0.0], "body_name": "Tab"}));
         run(
@@ -1001,13 +1001,14 @@ fn combine_cut_with_rounded_rod_tongue_tab_certifies_and_matches_mirror() {
         run(&mut s, "sketch.finish", json!({}));
         run(&mut s, "solid.extrude", json!({"sketch": "Ear", "profiles": [0], "operation": "join", "targets": ["Disc"], "distance": "4 mm"}));
         run(&mut s, "solid.combine", json!({"target": "Disc", "tools": [tool_name], "operation": "cut", "keep_tools": true}));
-        let closed = run(&mut s, "inspect.measure", json!({"bodies": ["Disc"]}))["bodies"][0]["closed"] == true;
-        assert!(closed, "the cut result must be closed, mirrored: {use_mirror}");
-        valid_volume(&mut s, "Disc")
+        let measured = run(&mut s, "inspect.measure", json!({"bodies": ["Disc"]}))["bodies"][0].clone();
+        assert!(measured["closed"] == true, "the cut result must be closed, mirrored: {use_mirror}");
+        let center = [0, 1, 2].map(|i| measured["center_of_mass"][i].as_f64().unwrap());
+        (valid_volume(&mut s, "Disc"), center)
     };
 
     solidcraft_kernel::rigor::following_designs(|| {
-        let (vol, mir_vol) = (build_and_cut(false), build_and_cut(true));
+        let ((vol, center), (mir_vol, mir_center)) = (build_and_cut(false), build_and_cut(true));
         // The disc and the ear, 4 high, less what the tab takes. The ear's slanted edges touch the disc
         // at (x, y), so the two share the disc's segment beyond that chord. The tab's box only
         // touches the ear; the tongue, 1.7 x 1.7 x 0.85 with every edge rounded 0.85, is half a ball.
@@ -1020,6 +1021,12 @@ fn combine_cut_with_rounded_rod_tongue_tab_certifies_and_matches_mirror() {
         // a thousandth of the half ball, 1.2862
         assert!((vol - want).abs() < 1e-3 * half_ball, "expected {want} mm³, got {vol}");
         assert!((vol - mir_vol).abs() < 1e-4, "original volume {vol} must match mirrored volume {mir_vol}");
+        // The disc and its ear are the same on both sides of y = 0. The half ball's own centre lies 3/8
+        // of its radius inside the ear, so the first cut moves the centre off y = 0 by -0.002354 mm and
+        // the mirrored one by as much the other way.
+        let off = half_ball * (5.55 - 0.375 * 0.85) / want;
+        assert!((center[1] + off).abs() < 1e-6 && (mir_center[1] - off).abs() < 1e-6, "{center:?} and {mir_center:?}, {off} off y = 0");
+        assert!((center[0] - mir_center[0]).abs() < 1e-6 && (center[2] - mir_center[2]).abs() < 1e-6, "{center:?} and {mir_center:?}");
     });
 }
 

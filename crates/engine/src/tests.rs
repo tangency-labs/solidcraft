@@ -8336,6 +8336,7 @@ fn a_round_about_a_hole_or_a_boss_on_a_flat_face_is_a_torus_also_when_saved_by_0
     run(&mut opened, "doc.open", json!({"path": path}));
     // (how the kernel holds a round it read from 0.69.0 is its own matter: the areas are the round)
     check(&mut opened, None, "shown as 0.69.0 saved it at first");
+    assert!(opened.rechecking(), "the saved body is compared with a rebuild");
     let said = opened.settle_recheck(true);
     assert!(said.is_empty(), "the same shape: nothing to say: {said:?}");
     check(&mut opened, Some("torus"), "rebuilt here");

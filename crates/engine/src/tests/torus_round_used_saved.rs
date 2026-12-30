@@ -44,6 +44,7 @@ fn features_on_rounds_saved_by_0_69_0_find_them_as_tori() {
     }
     let joint = run(&mut s, "joint.list", json!({}))["joints"].clone();
 
+    assert!(s.rechecking(), "the saved bodies are compared with a rebuild");
     let said = s.settle_recheck(true);
     assert!(said.is_empty(), "the same shape: nothing to say: {said:?}");
     assert!(s.undo.is_empty(), "nothing kept as saved, nothing to undo");
