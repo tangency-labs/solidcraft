@@ -64,7 +64,7 @@ pub(crate) fn stitch_imported(body: &Body, tolerance: f64) -> Result<(Body, bool
 }
 
 /// `body` sewn as a whole, for the order of its faces ([`solidcore_ops::stitch::stitch_whole`]).
-pub(crate) fn stitch_whole(body: &Body, tolerance: f64, requested: bool, sheets: bool) -> Result<Option<Body>> {
+pub(crate) fn stitch_whole(body: &Body, tolerance: f64, requested: bool, sheets: bool) -> Result<(bool, Option<Body>)> {
     ops_as("SmBrep::StitchFaces", &[("brep", body)], not_sewn, || solidcore_ops::stitch::stitch_whole(body.copy()?, tolerance, requested, sheets))
 }
 

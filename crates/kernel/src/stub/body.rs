@@ -1338,6 +1338,13 @@ impl Body {
         unanswered("Body::history", None)
     }
 
+    /// Where a stitch's faces lie in the order one sewing gives (see solidcore's body). Nothing is
+    /// sewn in the stub build, so no order differs.
+    #[must_use]
+    pub fn places_sewn_as_one(&self) -> Option<&[Option<usize>]> {
+        None
+    }
+
     /// Where each face came from, for its name. No operation runs in the stub build, so no body
     /// has them.
     #[must_use]

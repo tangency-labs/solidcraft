@@ -170,6 +170,9 @@ pub(crate) struct Lineage {
     /// Where each operand lies in the body this is the lineage of, by operand; empty where each
     /// lies where it was, with no lines known.
     pub(crate) placed: Vec<Placed>,
+    /// The places of the faces of what a Stitch sewed in the order it had before
+    /// ([`Body::places_sewn_as_one`]). Only the step that sewed it has them.
+    pub(crate) sewn_as_one: Option<Arc<Vec<Option<usize>>>>,
 }
 
 /// Where an operand of a [`Lineage`] lies in the body made from it.
@@ -203,7 +206,14 @@ impl Lineage {
 
     /// `body` as it is: every face and edge its own, named as `operand` names them.
     pub(crate) fn of(body: &Body, operand: Operand) -> Lineage {
-        Lineage { history: History::identity(body), operands: vec![Arc::new(operand)], cap_pieces: Vec::new(), pieces: None, placed: Vec::new() }
+        Lineage {
+            history: History::identity(body),
+            operands: vec![Arc::new(operand)],
+            cap_pieces: Vec::new(),
+            pieces: None,
+            placed: Vec::new(),
+            sewn_as_one: None,
+        }
     }
 
     /// The lineage of `result`, made by one kernel operation from operands whose lineages are
@@ -211,7 +221,8 @@ impl Lineage {
     /// history or its history cannot be composed with theirs: the result is then named from
     /// geometry, flagged as unverified.
     pub(crate) fn step(result: &Body, inputs: &[&Lineage]) -> Option<Lineage> {
-        Self::from_history(result.history()?.clone(), inputs)
+        let made = Self::from_history(result.history()?.clone(), inputs)?;
+        Some(Lineage { sewn_as_one: result.places_sewn_as_one().map(|places| Arc::new(places.to_vec())), ..made })
     }
 
     pub(crate) fn from_history(mut history: History, inputs: &[&Lineage]) -> Option<Lineage> {
@@ -232,7 +243,7 @@ impl Lineage {
         } else {
             inputs.iter().flat_map(|l| (0..l.operands.len()).map(|k| l.placed.get(k).cloned().unwrap_or_default())).collect()
         };
-        (history.operands == operands.len()).then_some(Lineage { history, operands, cap_pieces: Vec::new(), pieces: None, placed })
+        (history.operands == operands.len()).then_some(Lineage { history, operands, cap_pieces: Vec::new(), pieces: None, placed, sewn_as_one: None })
     }
 
     /// Records that the body this is the lineage of was moved by `m`, with all it was made from.
@@ -265,7 +276,14 @@ impl Lineage {
                 _ => op.clone(),
             })
             .collect();
-        Lineage { history: self.history.clone(), operands, cap_pieces: self.cap_pieces.clone(), pieces: None, placed: self.placed.clone() }
+        Lineage {
+            history: self.history.clone(),
+            operands,
+            cap_pieces: self.cap_pieces.clone(),
+            pieces: None,
+            placed: self.placed.clone(),
+            sewn_as_one: None,
+        }
     }
 
     /// What the body this is the lineage of is a copy or a change of: its first operand, through
@@ -377,6 +395,7 @@ impl Lineage {
                     cap_pieces: Vec::new(),
                     pieces: None,
                     placed: Vec::new(),
+                    sewn_as_one: None,
                 })
             })
             .collect()
@@ -393,7 +412,14 @@ impl Lineage {
                 let history = piece.history()?.clone();
                 let body = crate::ModelBody::new(String::new(), whole.clone(), 0);
                 let stage = Arc::new(Operand::Stage(Box::new(Stage { body, lineage: lineage.clone(), names: OnceLock::new(), edge_names: false })));
-                (history.operands == 1).then(|| Lineage { history, operands: vec![stage], cap_pieces: Vec::new(), pieces: None, placed: Vec::new() })
+                (history.operands == 1).then(|| Lineage {
+                    history,
+                    operands: vec![stage],
+                    cap_pieces: Vec::new(),
+                    pieces: None,
+                    placed: Vec::new(),
+                    sewn_as_one: None,
+                })
             })
             .collect()
     }
@@ -666,7 +692,7 @@ impl Traced {
             }
             let body = crate::ModelBody::new(String::new(), self.body.clone(), 0);
             let stage = Arc::new(Operand::Stage(Box::new(Stage { body, lineage: l.clone(), names: OnceLock::new(), edge_names: named })));
-            Some(Lineage { history, operands: vec![stage], cap_pieces: Vec::new(), pieces: None, placed: Vec::new() })
+            Some(Lineage { history, operands: vec![stage], cap_pieces: Vec::new(), pieces: None, placed: Vec::new(), sewn_as_one: None })
         });
         Traced { body: result, lineage: staged.or(step.lineage), recipe: None }
     }
@@ -1454,6 +1480,7 @@ pub(crate) fn sheet_lineage(before: Option<SheetBefore<'_>>, sheet: &crate::Surf
                         cap_pieces: Vec::new(),
                         pieces: None,
                         placed: Vec::new(),
+                        sewn_as_one: None,
                     }
                 }
             };
@@ -1552,6 +1579,7 @@ pub(crate) fn sheet_lineage(before: Option<SheetBefore<'_>>, sheet: &crate::Surf
             cap_pieces,
             pieces: None,
             placed: Vec::new(),
+            sewn_as_one: None,
         });
     };
     // A face grown from faces of the body as the feature found it is named after their names;
@@ -1593,7 +1621,7 @@ pub(crate) fn sheet_lineage(before: Option<SheetBefore<'_>>, sheet: &crate::Surf
     history.substitute(0, &first.history).ok()?;
     let mut operands = first.operands.clone();
     operands.push(Arc::new(Operand::Grown { body: body_name, faces: grown, unnamed_before }));
-    (history.operands == operands.len()).then_some(Lineage { history, operands, cap_pieces, pieces: None, placed: Vec::new() })
+    (history.operands == operands.len()).then_some(Lineage { history, operands, cap_pieces, pieces: None, placed: Vec::new(), sewn_as_one: None })
 }
 
 /// The role of a face a sheet's build made for `part` (see `SheetPart`), the `place`th of the faces

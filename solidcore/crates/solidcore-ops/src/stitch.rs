@@ -236,8 +236,8 @@ pub fn stitch_as_surface(
 
 /// `body` sewn as a whole, as [`stitch_at_requested_tolerance`] (without `requested`,
 /// [`stitch_copy`]) sews one with no solids whose faces lie on each other; with `sheets`, joined at a
-/// seam as [`stitch_sheets`] does. `None` where that call tells no solids of `body` apart, so sews it
-/// as a whole itself, and where the whole is refused.
+/// seam as [`stitch_sheets`] does. With whether that call tells solids of `body` apart: where not, it
+/// sews `body` as a whole itself and none is given here. None is given either where the whole is refused.
 ///
 /// For the order of the faces alone: a design keeps its picks by a point, and of two walls that lie
 /// on each other a point means the first. The shape is the other call's.
@@ -250,7 +250,7 @@ pub fn stitch_whole(
     tolerance: f64,
     requested: bool,
     sheets: bool,
-) -> Result<Option<Body>> {
+) -> Result<(bool, Option<Body>)> {
     if !positive(tolerance) {
         return Err(Error::Argument);
     }
@@ -262,14 +262,15 @@ pub fn stitch_whole(
     run_taking("SmBrep::StitchFaces", &[("body", &body)], |k| {
         let shells = shells_apart(k, &mut body.lock(), tolerance)?;
         if !matches!(shells, Shells::Apart(_)) {
-            return Ok(None);
+            return Ok((false, None));
         }
         // a sewing tried for its order is no refusal of the one that is kept
         let (noted, failed) = (note(), failed_so_far());
         let whole = unless_stopped(taken_sewn(k, &body, how))?;
         note_back(noted);
         failure_back(failed);
-        Ok(whole.and_then(|r| r.ok()).map(|(whole, _)| whole))
+        let whole = whole.and_then(|r| r.ok()).map(|(whole, _)| whole);
+        Ok((true, whole))
     })
 }
 

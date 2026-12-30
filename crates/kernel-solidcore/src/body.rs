@@ -397,6 +397,8 @@ pub struct Body {
     /// Exact history of the operation that made this body, relative to that operation's
     /// operands; `None` when the operation does not report one.
     pub(crate) history: Option<std::sync::Arc<crate::history::History>>,
+    /// See [`Body::places_sewn_as_one`]; every new history leaves it out.
+    pub(crate) sewn_as_one: Option<std::sync::Arc<Vec<Option<usize>>>>,
     /// A placed copy of a body that another body shows already (an instance of a part a STEP
     /// assembly lists many times): its display mesh is that body's, placed by the matrix, so the
     /// part is meshed once rather than once per instance. Dropped by anything that changes what
@@ -1360,6 +1362,7 @@ impl Body {
             regularization_protected: false,
             rounds_extended: None,
             history: None,
+            sewn_as_one: None,
             display_of: None,
             meshes: None,
             unchecked: None,
@@ -2579,6 +2582,15 @@ impl Body {
         self.history.as_deref()
     }
 
+    /// For a stitch's result whose solids that lie on each other were each sewn alone: the place each
+    /// of its faces has where all of them are sewn in one go, as every stitch did before (#40899), `None` for
+    /// a face with no one place there. A design saved then can hold a face by that place. `None` for the
+    /// whole body where the faces are in the order of that one sewing anyway.
+    #[must_use]
+    pub fn places_sewn_as_one(&self) -> Option<&[Option<usize>]> {
+        self.sewn_as_one.as_ref().map(|places| places.as_slice())
+    }
+
     /// The identity step over this body, shared by its unchanged and rigidly moved copies.
     fn kept_identity(&self) -> std::sync::Arc<crate::history::History> {
         self.placing.identity.get_or_init(|| std::sync::Arc::new(<crate::history::History as crate::history::BodyHistory>::identity(self))).clone()
@@ -2587,7 +2599,7 @@ impl Body {
     /// A proved no-op: keep the geometry with identity history over this step's input.
     /// The preceding fillet's rounds refer to its own input, not to this one.
     pub(crate) fn unchanged_step(&self) -> Body {
-        Body { history: Some(self.kept_identity()), rounds: None, ..self.clone() }
+        Body { history: Some(self.kept_identity()), sewn_as_one: None, rounds: None, ..self.clone() }
     }
 
     /// Attach the history of the operation that made this body from `operands`, after checking
@@ -2595,6 +2607,7 @@ impl Body {
     pub(crate) fn with_history(mut self, history: crate::history::History, operands: &[&Body]) -> Result<Self> {
         history.check(&self, operands)?;
         self.history = Some(std::sync::Arc::new(history));
+        self.sewn_as_one = None;
         self.rounds = None;
         Ok(self)
     }
@@ -2603,6 +2616,7 @@ impl Body {
     pub(crate) fn with_history_counts(mut self, history: crate::history::History, operands: &[(usize, usize)]) -> Result<Self> {
         history.check_counts((self.face_count(), self.edge_count()), operands).map_err(crate::history::history_failed)?;
         self.history = Some(std::sync::Arc::new(history));
+        self.sewn_as_one = None;
         self.rounds = None;
         Ok(self)
     }
@@ -2619,6 +2633,7 @@ impl Body {
                 None
             }
         });
+        self.sewn_as_one = None;
         self.rounds = None;
         self
     }
@@ -3969,6 +3984,7 @@ impl Body {
             rounds_extended: None,
             // A move keeps every face and edge where it was: one history for every placement.
             history: Some(self.kept_identity()),
+            sewn_as_one: None,
             display_of,
             meshes: None,
             unchecked: None,
@@ -4019,6 +4035,7 @@ impl Body {
             regularization_protected: self.regularization_protected,
             rounds_extended: None,
             history: Some(self.kept_identity()),
+            sewn_as_one: None,
             display_of,
             meshes: None,
             unchecked: None,

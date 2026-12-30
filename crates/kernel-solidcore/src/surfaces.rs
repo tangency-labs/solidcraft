@@ -2383,7 +2383,7 @@ fn kept_a_surface(body: Body) -> Result<Body> {
     if passed {
         crate::validation::know(&out, |k| k.stitch_passed = true);
     }
-    Ok(out)
+    Ok(Body { sewn_as_one: body.sewn_as_one, ..out })
 }
 
 /// How far apart two edges may lie for a stitch asked for no tolerance to sew them, of bodies the
@@ -2460,7 +2460,8 @@ fn stitch_judged(
         within_widest_gap(body.record())?;
     }
     let h = h.and_then(|h| carried(&h, &c, &offsets, bodies.len(), |operand, face| FaceOrigin::Face { operand, face }));
-    Ok((body.with_checked_history(h, &record::counts(bodies)), fails))
+    let sewn_as_one = body.sewn_as_one.clone();
+    Ok((Body { sewn_as_one, ..body.with_checked_history(h, &record::counts(bodies)) }, fails))
 }
 
 /// Refuses a stitch's result sewn across a wider gap than a body may have: above a tolerance of
@@ -6430,7 +6431,10 @@ mod imp {
         let h = order.as_ref().and_then(|order| sewn.history().ok().and_then(|raw| raw.history(std::slice::from_ref(order), &kept).ok()));
         accept(&brep, &made, h.as_ref())?;
         // (no solids can lie on each other in a record of one)
-        let own = if rank.is_none() && record.regions.len() > 2 { rank_as_a_whole(&tagged, order.as_ref(), r.faces.len(), tol, sew)? } else { None };
+        let whole =
+            if rank.is_none() && record.regions.len() > 2 { places_as_a_whole(&tagged, order.as_ref(), r.faces.len(), tol, sew)? } else { None };
+        // Only with a place for each: never a mixture of two orders.
+        let own: Option<Vec<usize>> = whole.as_ref().and_then(|places| places.iter().copied().collect());
         let (record, unchecked, h) = match (rank.or(own.as_deref()), h) {
             (Some(rank), Some(h)) => {
                 let (record, unchecked, h) = ranked(record, &unchecked, h, rank)?;
@@ -6438,23 +6442,28 @@ mod imp {
             }
             (_, h) => (record, unchecked, h),
         };
-        Ok((Body::from_smlib_record_unchecked(record, unchecked)?, h))
+        let place = |whole: &[Option<usize>], f: &FaceProv| match f.origins.as_slice() {
+            [FaceOrigin::Face { face, .. }] => whole.get(*face).copied().flatten(),
+            _ => None,
+        };
+        let sewn_as_one = whole.zip(h.as_ref()).map(|(whole, h)| std::sync::Arc::new(h.faces.iter().map(|f| place(&whole, f)).collect()));
+        Ok((Body { sewn_as_one, ..Body::from_smlib_record_unchecked(record, unchecked)? }, h))
     }
 
     /// Where solids whose faces lie on each other were each sewn alone: the place of each of the
     /// `faces` faces of the record `tagged` was read from, in `order`, in the record that sewing them
     /// as a whole gives, as every stitch did before those solids were told apart (#40899). A pick by a
     /// point means the nearest face, and only of two exactly as near the first: there, on walls that
-    /// lie on each other, a saved design keeps the one it had. `None` where no solids were told apart,
-    /// and where the whole is not sewn or doesn't have each face once: the order is then the sewing's
-    /// own, for the whole body.
-    fn rank_as_a_whole(
+    /// lie on each other, a saved design keeps the one it had. A place is `None` for a face that isn't
+    /// one face there, and each is where the whole is not sewn: the order is then the sewing's own, for
+    /// the whole body. `None` where this sewing tells no solids apart.
+    fn places_as_a_whole(
         tagged: &SmBrep,
         order: Option<&solidcraft_smlib::history::Order>,
         faces: usize,
         tol: f64,
         sew: Sew,
-    ) -> Result<Option<Vec<usize>>> {
+    ) -> Result<Option<Vec<Option<usize>>>> {
         let (requested, one_way) = match sew {
             Sew::Requested => (true, false),
             Sew::RequestedSheets => (true, true),
@@ -6462,26 +6471,35 @@ mod imp {
             Sew::AsSurface { requested, one_way } => (requested, one_way),
             Sew::Construction | Sew::Uncovered | Sew::Sheets | Sew::Imported => return Ok(None),
         };
-        let Some(order) = order else { return Ok(None) };
+        let unknown = || Ok(Some(vec![None; faces]));
+        let Some(order) = order else { return unknown() };
         let whole = tagged.stitch_whole(tol, requested, one_way).map_err(sm("stitch"));
-        let Some(Some(whole)) = crate::swept_face::unless_stopped(whole)? else { return Ok(None) };
+        let whole = match crate::swept_face::unless_stopped(whole)? {
+            Some((false, _)) => return Ok(None),
+            Some((true, Some(whole))) => whole,
+            Some((true, None)) | None => return unknown(),
+        };
         let listed = whole.to_native_ordered().map_err(|e| failed(format!("SMLib stitch: {e}")));
-        let Some((_, kept)) = crate::swept_face::unless_stopped(listed)? else { return Ok(None) };
+        let Some((_, kept)) = crate::swept_face::unless_stopped(listed)? else { return unknown() };
         let history = whole.history().ok().and_then(|raw| raw.history(std::slice::from_ref(order), &kept).ok());
-        Ok(history.and_then(|h| places(&h, faces)))
+        history.map_or_else(unknown, |h| Ok(Some(places(&h, faces))))
     }
 
-    /// The place in the body `h` is of, of each of the `faces` faces of its one operand; `None` unless
-    /// each is one face there, and each of those is one of them.
-    fn places(h: &History, faces: usize) -> Option<Vec<usize>> {
+    /// The place in the body `h` is of, of each of the `faces` faces of its one operand; `None` for one
+    /// that is no face there, more than one, or part of one made from several.
+    fn places(h: &History, faces: usize) -> Vec<Option<usize>> {
         let mut places = vec![None; faces];
+        let mut more = vec![false; faces];
         for (at, f) in h.faces.iter().enumerate() {
-            let [FaceOrigin::Face { face, .. }] = f.origins.as_slice() else { return None };
-            if places.get_mut(*face)?.replace(at).is_some() {
-                return None;
+            let one = f.origins.len() == 1;
+            for o in &f.origins {
+                let FaceOrigin::Face { face, .. } = o else { continue };
+                if let (Some(place), Some(more)) = (places.get_mut(*face), more.get_mut(*face)) {
+                    *more |= !one || place.replace(at).is_some();
+                }
             }
         }
-        places.into_iter().collect()
+        places.into_iter().zip(more).map(|(place, more)| place.filter(|_| !more)).collect()
     }
 
     /// The sewn `record` in canonical order again after its shells' faces, then the infinite
