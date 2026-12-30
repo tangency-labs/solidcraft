@@ -1644,41 +1644,142 @@ fn moved_on_circle(torus: &Implicit, at: Vec3, old: Vec3, new: (Vec3, Vec3)) -> 
     (told && major + x > 0.0).then(|| centre + out * (major + x) + axis * y)
 }
 
+/// Where a wall held as a net meets the new plane beside it in one section of their edge
+/// ([`wall_meetings`]).
+#[derive(Debug, Clone)]
+pub struct WallMeetings {
+    /// The wall.
+    face: FaceId,
+    /// The meeting the wall runs to from the edge's place: the new edge's.
+    edge: Vec3,
+    /// The wall's other meetings there.
+    others: Vec<Vec3>,
+}
+
+/// The sections, at [`MOVED_AT`] of each edge between a plane and a wall held as a net, one of them
+/// `moved`, where the wall meets the plane more than once after the move (`faces`, each with its new
+/// surface). A wall that rises again past the moved end meets the end's plane at the edge's place
+/// and at both sides of its crest; an edge built at one of the others cuts the crest or the lip off,
+/// and the body is closed and sound with a wrong volume ([`wrong_meeting`]). Until the reach of such
+/// a wall was proved (#35649) the move was refused before it was built. Sections where the meetings
+/// can't be told apart are left out.
+///
+/// Pinned by the engine's `a_spline_wall_the_end_meets_twice_keeps_its_lip`: without it the wall
+/// moved in by 0.9 is built without its crest.
+///
+/// # Errors
+///
+/// Those of the topology's queries, the nets and the evaluations; a cancel.
+pub fn wall_meetings(
+    k: &Kernel,
+    b: &Brep,
+    faces: &[(FaceId, &Surface)],
+    moved: &[FaceId],
+) -> Result<Vec<WallMeetings>> {
+    let tolerance = b.tolerance();
+    let mut found = Vec::new();
+    for &(face, wall) in faces {
+        if AnalyticSupport::of(wall).is_some() {
+            continue;
+        }
+        let mut net = None;
+        for e in crate::topology::face::p4::edges(b, face, None, false, None)? {
+            for beside in edge::faces(b, e, None)? {
+                if beside == face || !(moved.contains(&face) || moved.contains(&beside)) {
+                    continue;
+                }
+                let plane = faces.iter().find(|(f, _)| *f == beside);
+                let plane = plane.and_then(|(_, s)| AnalyticSupport::of(s));
+                let (Some(Implicit::Plane { origin, normal }), Some(curve)) =
+                    (plane.map(|s| s.implicit()), edge::curve(b, e)?)
+                else {
+                    continue;
+                };
+                if net.is_none() {
+                    net = Some(net::Net::of(k, wall, tolerance)?);
+                }
+                let (Some(Some(net)), Ok(normal)) = (&net, normal.unitize()) else {
+                    continue;
+                };
+                let interval = edge::interval(b, e)?;
+                for t in MOVED_AT {
+                    k.check_cancelled(LOCAL_OP)?;
+                    let derivs = curve.evaluate(k, interval.evaluate(t), 1, true, true)?;
+                    let &[point, rate] = derivs.as_slice() else {
+                        continue;
+                    };
+                    let Ok(tangent) = rate.unitize() else {
+                        continue;
+                    };
+                    let met = net.meetings_in_section((point, tangent), (origin, normal))?;
+                    if let Some((edge, others)) = met.filter(|(_, others)| !others.is_empty()) {
+                        found.push(WallMeetings { face, edge, others });
+                    }
+                }
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// The wall of the first of `sections` ([`wall_meetings`]) where an edge of the body built, `b`,
+/// passes another of the wall's meetings with the plane and none passes the edge's own.
+///
+/// # Errors
+///
+/// Those of the topology's queries and the drops.
+pub fn wrong_meeting(k: &Kernel, b: &Brep, sections: &[WallMeetings]) -> Result<Option<FaceId>> {
+    // (a wall that crosses the plane at a small angle carries its fit's error far along it)
+    let within = 0.25 * net::APART * b.tolerance();
+    for section in sections {
+        if an_edge_passes(k, b, section.edge, within)? {
+            continue;
+        }
+        for &other in &section.others {
+            if an_edge_passes(k, b, other, within)? {
+                return Ok(Some(section.face));
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// Whether an edge of `b` passes each of `points`, within the body's tolerance.
 ///
 /// # Errors
 ///
 /// Those of the topology's queries and the drops.
 pub fn edges_pass(k: &Kernel, b: &Brep, points: &[Vec3]) -> Result<bool> {
-    use crate::geom::global_solver::SolverOperation;
-    let tolerance = b.tolerance();
-    let edges = crate::topology::brep::p1::edges(b, None)?;
     for &point in points {
-        let mut passed = false;
-        for &e in &edges {
-            let Some(curve) = edge::curve(b, e)? else {
-                continue;
-            };
-            let interval = edge::interval(b, e)?;
-            let dropped = curve.drop_point(
-                k,
-                &interval,
-                point,
-                None,
-                f64::MAX,
-                None,
-                SolverOperation::Minimize,
-            )?;
-            passed = dropped.success && dropped.distance <= tolerance;
-            if passed {
-                break;
-            }
-        }
-        if !passed {
+        if !an_edge_passes(k, b, point, b.tolerance())? {
             return Ok(false);
         }
     }
     Ok(true)
+}
+
+/// Whether an edge of `b` passes `point` within `within`.
+fn an_edge_passes(k: &Kernel, b: &Brep, point: Vec3, within: f64) -> Result<bool> {
+    use crate::geom::global_solver::SolverOperation;
+    for e in crate::topology::brep::p1::edges(b, None)? {
+        let Some(curve) = edge::curve(b, e)? else {
+            continue;
+        };
+        let interval = edge::interval(b, e)?;
+        let dropped = curve.drop_point(
+            k,
+            &interval,
+            point,
+            None,
+            f64::MAX,
+            None,
+            SolverOperation::Minimize,
+        )?;
+        if dropped.success && dropped.distance <= within {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// A lower bound of the distance from each extended side of `base`'s B-spline to the same

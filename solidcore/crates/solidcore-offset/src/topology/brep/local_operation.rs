@@ -91,7 +91,7 @@ use crate::nurbs::math::{CPoint, NOW};
 use crate::offset::offset_executive::p1::{EliminatedBand, OffsetExecutive, OffsetOperation};
 use crate::offset::offset_executive::p2::OffsetNotifications;
 use crate::offset::offset_executive::reach::{
-    edges_pass, lengthens_a_net, moved_edge_points, reach_uncertified,
+    edges_pass, lengthens_a_net, moved_edge_points, reach_uncertified, wall_meetings, wrong_meeting,
 };
 use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
 use crate::surface::implicit::{self, AnalyticSupport};
@@ -2496,6 +2496,8 @@ fn local_operation_on(
     if how.moves.rigid {
         executive.set_moved_whole();
     }
+    let placed: Vec<(FaceId, &Surface)> = all_faces.iter().copied().zip(&new_list).collect();
+    let sections = wall_meetings(k, b, &placed, &moved)?;
     executive.set_local_surfaces(&all_faces, new_list, &moved);
     executive.find_carries_round(k, b)?;
     if read_tori {
@@ -2607,6 +2609,10 @@ fn local_operation_on(
     // (a run that is made again without the swallowed skins is judged then)
     if swallowed && !drop_swallowed {
         return Ok(Some(Run::SkinsNested));
+    }
+    // (#35649) nor is a wall cut at another of its meetings with the plane beside it
+    if let Some(face) = wrong_meeting(k, b, &sections)? {
+        return Err(Failure::new(OP, OffsetFailure::ReachUncertified { face }).into_error());
     }
     // (a leaning wall's lip cut off, or a wall that left its torus, is no result)
     if !edges_pass(k, b, &meets)? {

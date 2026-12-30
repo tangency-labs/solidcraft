@@ -204,6 +204,15 @@ fn axis_of(surface: &Surface) -> Option<(Vec3, Vec3)> {
     }
 }
 
+/// How many steps [`Net::meetings_in_section`] slides a plane in.
+const SLIDES: u32 = 32;
+
+/// How many cells of each knot span [`Net::meetings_in_section`] looks for a meeting in.
+const SECTION_CELLS: u32 = 16;
+
+/// Two meetings of one section are told apart where they are this many tolerances apart.
+pub(super) const APART: f64 = 256.0;
+
 /// A bare B-spline net (module docs).
 #[derive(Debug, Clone)]
 pub(super) struct Net {
@@ -1529,6 +1538,105 @@ impl Net {
         Ok(self
             .jet_as(Ivl::from(u), Ivl::from(v), Form::Lines, None)?
             .map(|j| (middle(j.p), middle(j.su), middle(j.sv))))
+    }
+
+    /// In the section through `p` square to `t` (a unit vector), where the surface meets the plane
+    /// through `origin` of the unit normal `n`: the meeting it runs to from the place of `p`'s foot
+    /// without turning back from the plane, and the others over its knots. The plane is slid from
+    /// that place to its own in [`SLIDES`] steps, the meeting followed by Newton's method; `None`
+    /// where it turns back on the way (it touches the plane there) or is lost. Plain numbers: this
+    /// tells the meetings of one section apart, and proves none.
+    ///
+    /// # Errors
+    ///
+    /// A cancel.
+    pub(super) fn meetings_in_section(
+        &self,
+        (p, t): (Vec3, Vec3),
+        (origin, n): (Vec3, Vec3),
+    ) -> Result<Option<(Vec3, Vec<Vec3>)>> {
+        let Some([a0, b0]) = self.foot(p, None)? else {
+            return Ok(None);
+        };
+        let Some((from, su, sv)) = self.at(a0, b0)? else {
+            return Ok(None);
+        };
+        // the meeting with the plane moved by `height`, from `start`: its parameters and point,
+        // and which way the surface crosses the plane there
+        let meeting = |start: [f64; 2], height: f64| -> Result<Option<([f64; 2], Vec3, f64)>> {
+            let [mut a, mut b] = start;
+            for _ in 0..NEWTON_STEPS {
+                let Some((x, su, sv)) = self.at(a, b)? else {
+                    return Ok(None);
+                };
+                let (f, g) = ((x - p).dot(t), (x - origin).dot(n) - height);
+                let (fa, fb, ga, gb) = (su.dot(t), sv.dot(t), su.dot(n), sv.dot(n));
+                let det = fa * gb - fb * ga;
+                // (far from the origin a height rounds by more than the tolerance's part)
+                let rounds = 64.0 * f64::EPSILON * (x.length() + p.length() + origin.length());
+                if f.abs().max(g.abs()) <= rounds.max(0.01 * self.tolerance) {
+                    return Ok(Some(([a, b], x, det)));
+                }
+                a -= (f * gb - g * fb) / det;
+                b -= (g * fa - f * ga) / det;
+                if !(a.is_finite() && b.is_finite()) {
+                    return Ok(None);
+                }
+            }
+            Ok(None)
+        };
+        let height = (from - origin).dot(n);
+        let Some((mut at, mut x, way)) = meeting([a0, b0], height)? else {
+            return Ok(None);
+        };
+        let mut last = way;
+        for i in 1..=SLIDES {
+            let left = height * (1.0 - f64::from(i) / f64::from(SLIDES));
+            let Some((next, y, det)) = meeting(at, left)? else {
+                return Ok(None);
+            };
+            // (past a turn the way changes, or the step leaps to another branch)
+            let turned = det * way <= 0.0 || det.abs() < 0.1 * last.abs();
+            if turned || !det.is_finite() {
+                return Ok(None);
+            }
+            (at, x, last) = (next, y, det);
+        }
+        // the others: where a line of parameters across the edge passes the plane
+        let along_u = (su.dot(t) * sv.length()).abs() < (sv.dot(t) * su.length()).abs();
+        let [u, v] = self.range;
+        let (knots, (lo, hi)) = if along_u {
+            (&self.cn.u, u)
+        } else {
+            (&self.cn.v, v)
+        };
+        let mut others: Vec<Vec3> = Vec::new();
+        let mut before: Option<(f64, f64)> = None;
+        for w in knots.windows(2) {
+            let &[k0, k1] = w else { continue };
+            if !(k0 < k1 && k0 >= lo && k1 <= hi) {
+                continue;
+            }
+            for i in 0..=SECTION_CELLS {
+                let s = k0 + (k1 - k0) * f64::from(i) / f64::from(SECTION_CELLS);
+                let on = |s: f64| if along_u { [s, b0] } else { [a0, s] };
+                let [a, b] = on(s);
+                let Some((y, _, _)) = self.at(a, b)? else {
+                    continue;
+                };
+                let over = (y - origin).dot(n);
+                if let Some((s0, was)) = before.replace((s, over)) {
+                    if was * over < 0.0 {
+                        let start = s0 + (s - s0) * was / (was - over);
+                        if let Some((_, y, _)) = meeting(on(start), 0.0)? {
+                            others.push(y);
+                        }
+                    }
+                }
+            }
+        }
+        others.retain(|y| (*y - x).length() > APART * self.tolerance);
+        Ok(Some((x, others)))
     }
 
     /// The parameters on a grid over the knots whose point is nearest `x` (Newton's first
@@ -4550,6 +4658,50 @@ mod tests {
         )
         .unwrap();
         Surface::from(BSplineSurface::from_gw_nurb(&patch))
+    }
+
+    /// A wall that falls 0.016 below its edge at (10, 0, 0) and rises to a crest beyond, over y from
+    /// 0 to 1. Moved in by 0.9 it meets z = 0 three times: where it runs straight on back from its
+    /// edge, x = 3.190264, and on both sides of its crest, 12.5117 and 13.5542 (worked out from the
+    /// curve's normal offset, without the kernel). The first is the moved edge's. A plane 0.1 below
+    /// the edge is past the bottom of the dip: the wall turns back before it, and no meeting is the
+    /// edge's.
+    #[test]
+    fn the_moved_edge_is_at_the_meeting_the_wall_runs_to_from_it() {
+        use crate::surface::offset_surface::OffsetSurface;
+        let k = Kernel::default();
+        let row = |x: f64, z: f64| vec![CPoint::new(x, 0.0, z, NOW), CPoint::new(x, 1.0, z, NOW)];
+        let patch = Patch::new(
+            vec![
+                row(10.0, 0.0),
+                row(13.0, -0.4),
+                row(13.5, 7.0),
+                row(18.0, -10.0),
+            ],
+            3,
+            1,
+            vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let base = Surface::from(BSplineSurface::from_gw_nurb(&patch));
+        let section = (Vec3::new(10.0, 0.5, 0.0), Vec3::Y);
+        let below = (Vec3::new(0.0, 0.0, -0.1), Vec3::Z);
+        let still = net(&k, &base).meetings_in_section(section, below);
+        assert!(still.unwrap().is_none());
+        // (the normal `S_u × S_v` points up at the edge)
+        let moved = Surface::from(OffsetSurface::new(&k, -0.9, base, true, 0).unwrap());
+        let met = net(&k, &moved).meetings_in_section(section, (Vec3::ZERO, Vec3::Z));
+        let (edge, others) = met.unwrap().unwrap();
+        assert!(
+            (edge - Vec3::new(3.190_264, 0.5, 0.0)).length() < 1e-5,
+            "{edge:?}"
+        );
+        let at: Vec<f64> = others.iter().map(|p| p.x).collect();
+        assert!(
+            matches!(at[..], [a, b] if (a - 12.5117).abs() < 2e-3 && (b - 13.5542).abs() < 2e-3),
+            "{at:?}"
+        );
     }
 
     /// A boundary row on a plane is the corner's only where it passes the corner's vertex:
