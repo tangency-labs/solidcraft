@@ -25,6 +25,7 @@ use solidcraft_kernel_api::op_values::BoundaryNote;
 
 use crate::body::Body;
 use crate::continuity_order::{Construction, Continuity};
+use crate::history::FaceOrigin;
 use crate::surfaces::{Parts, spline_curve, spline_surface, surface_body, uv_line};
 use crate::text::point_text;
 use crate::{KernelError, PathSeg, PointPath, Result};
@@ -978,10 +979,26 @@ fn unproved(label: &str, why: &str) -> KernelError {
 pub fn boundary_join(target: &Body, made: &Body) -> Result<Body> {
     target.require_brep("join")?;
     let joined = crate::surfaces::stitch(&[target, made], CROSS_TOLERANCE)?;
-    if joined.edge_count() == target.edge_count() + made.edge_count() {
+    if !sewn_together(&joined)? {
         return Err(KernelError::Invalid("the surface shares no edge with the body it joins".into()));
     }
     Ok(joined)
+}
+
+/// Whether some edge of `joined`, sewn from two bodies, has faces of both beside it. The numbers of
+/// edges don't tell: a surface sewn on from one end of a longer edge takes one edge away and splits
+/// that one in two (#44508).
+fn sewn_together(joined: &Body) -> Result<bool> {
+    let history = joined.history().ok_or_else(|| KernelError::Failed("join: the sewn body doesn't tell which body its faces are from".into()))?;
+    let from = |face: usize, body: usize| {
+        let origins = history.faces.get(face).map_or(&[][..], |f| f.origins.as_slice());
+        origins.iter().any(|o| matches!(o, FaceOrigin::Face { operand, .. } if *operand == body))
+    };
+    let topology = joined.topology();
+    Ok((0..topology.edge_count()).any(|edge| {
+        let faces = topology.edge_faces(edge);
+        [0, 1].into_iter().all(|body| faces.iter().any(|face| from(*face, body)))
+    }))
 }
 
 /// The tolerance an edge of a face `size` across has where nothing asks for more (record units).

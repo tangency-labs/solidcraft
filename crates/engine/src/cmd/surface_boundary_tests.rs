@@ -1397,3 +1397,98 @@ fn a_loft_goes_on_below_the_corner_of_a_wall_only_straight_on() {
     let kernel = &sewn["bodies"][0]["kernel"];
     assert_eq!((&kernel["faces"], &kernel["edges"]), (&json!(4), &json!(12)), "{sewn}");
 }
+
+/// A sheet 20 long and 10 tall on the XZ plane, `Body1`, and for a boundary surface over the part of
+/// its top edge from `a` to `b` the parameters: level, 8 wide, and joined into the sheet (#44508).
+fn on_a_top_edge(s: &mut Session, name: &str, [a, b]: [f64; 2]) -> Value {
+    run(s, "sketch.create", json!({"plane": "XY", "name": name}));
+    run(s, "sketch.options", json!({"sketch_3d": true}));
+    let far = line3d(s, [a, 8.0, 10.0], [b, 8.0, 10.0]);
+    let across = [a, b].map(|x| line3d(s, [x, 0.0, 10.0], [x, 8.0, 10.0]));
+    run(s, "sketch.finish", json!({}));
+    let on = |curve: &String| json!({"sketch": name, "curves": [curve]});
+    let top = json!({"body": "Body1", "edges": [[0.5 * (a + b), 0, 10]]});
+    json!({"u": [top, on(&far)], "v": [on(&across[0]), on(&across[1])], "operation": "join"})
+}
+
+/// The sheet of [`on_a_top_edge`].
+fn upright_sheet(s: &mut Session) {
+    run(s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    let base = line(s, [0.0, 0.0], [20.0, 0.0]);
+    run(s, "sketch.finish", json!({}));
+    let made = run(s, "surface.extrude", json!({"sketch": "Base", "curves": [base], "distance": 10}));
+    assert_eq!(first(&made["created_bodies"]), "Body1");
+}
+
+/// A joined surface goes into the sheet wherever along the edge it sits (#44508): at either end of
+/// it, in its middle, near an end and all along, as a new feature and when a feature is edited to
+/// it. At an end it was refused as sharing no edge. The one body has the sheet's 200 mm² and the
+/// surface's 8 (b - a), and an edge with both faces beside it, b - a long, square to each other.
+#[test]
+fn a_joined_surface_may_sit_anywhere_along_a_longer_edge() {
+    let places = [[0.0, 10.0], [10.0, 20.0], [5.0, 15.0], [0.5, 10.0], [0.0, 20.0]];
+    let joined = |s: &mut Session, [a, b]: [f64; 2], how: &str| {
+        let at = format!("{how}, {a} to {b}");
+        assert_eq!(s.model.state().bodies.len(), 1, "{at}");
+        let faces = run(s, "model.faces", json!({"body": "Body1"}));
+        let mut areas: Vec<f64> = faces["faces"].as_array().into_iter().flatten().filter_map(|f| f["area"].as_f64()).collect();
+        areas.sort_by(f64::total_cmp);
+        let near = |i: usize, want: f64| areas.get(i).is_some_and(|x| (x - want).abs() < 1e-6);
+        assert!(areas.len() == 2 && near(0, 8.0 * (b - a)) && near(1, 200.0), "{at}: {areas:?}");
+        let seam = run(s, "inspect.continuity", json!({"body": "Body1", "edges": [[0.5 * (a + b), 0, 10]]}))["bodies"][0]["edges"][0].clone();
+        let (length, angle) = (seam["length_mm"].as_f64(), seam["normal_angle_deg"]["value"].as_f64());
+        assert!(length.is_some_and(|x| (x - (b - a)).abs() < 1e-6) && angle.is_some_and(|x| (x - 90.0).abs() < 1e-6), "{at}: {seam}");
+    };
+    for place in places {
+        let mut s = Session::default();
+        upright_sheet(&mut s);
+        let p = on_a_top_edge(&mut s, "Lines", place);
+        run(&mut s, "surface.boundary", p);
+        joined(&mut s, place, "new");
+    }
+    let mut s = Session::default();
+    upright_sheet(&mut s);
+    let params: Vec<Value> = places.iter().enumerate().map(|(i, place)| on_a_top_edge(&mut s, &format!("Lines {i}"), *place)).collect();
+    // From the place that always worked to each of the others.
+    let id = run(&mut s, "surface.boundary", params[2].clone())["feature"].clone();
+    for (place, p) in places.into_iter().zip(params) {
+        run(&mut s, "timeline.redefine", json!({"feature": id, "command": "surface.boundary", "params": p}));
+        joined(&mut s, place, "edited");
+    }
+}
+
+/// A surface that crosses the sheet's edge without ending on it, or that touches the sheet at one
+/// point only, shares no edge with it and is still refused (#44508).
+#[test]
+fn a_surface_that_shares_no_edge_is_not_joined() {
+    let refused = "the surface shares no edge with the body it joins";
+    let mut s = Session::default();
+    upright_sheet(&mut s);
+    // Level, from y = -8 to y = 8 through the sheet's top edge.
+    let mut p = on_a_top_edge(&mut s, "Lines", [0.0, 20.0]);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Wide"}));
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+    let near = line3d(&mut s, [0.0, -8.0, 10.0], [20.0, -8.0, 10.0]);
+    let across = [0.0, 20.0].map(|x| line3d(&mut s, [x, -8.0, 10.0], [x, 8.0, 10.0]));
+    run(&mut s, "sketch.finish", json!({}));
+    let on = |curve: &String| json!({"sketch": "Wide", "curves": [curve]});
+    p["u"].as_array_mut().unwrap().insert(0, on(&near));
+    p["v"] = json!([on(&across[0]), on(&across[1])]);
+    let e = s.execute("surface.boundary", &p).unwrap_err().to_string();
+    assert!(e.contains(refused), "{e}");
+    assert_eq!(s.model.state().bodies.len(), 1);
+
+    // Its corner (20, 0, 10) alone on the sheet's own. A curve on the sheet's edge would give the
+    // surface a side there, so the two are made apart and joined as the feature joins them.
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Beside"}));
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+    let sides = [[[20.0, 0.0], [30.0, 0.0]], [[20.0, 8.0], [30.0, 8.0]], [[20.0, 0.0], [20.0, 8.0]], [[30.0, 0.0], [30.0, 8.0]]]
+        .map(|[[ax, ay], [bx, by]]| line3d(&mut s, [ax, ay, 10.0], [bx, by, 10.0]));
+    run(&mut s, "sketch.finish", json!({}));
+    let on = |curve: &String| json!({"sketch": "Beside", "curves": [curve]});
+    let made = run(&mut s, "surface.boundary", json!({"u": [on(&sides[0]), on(&sides[1])], "v": [on(&sides[2]), on(&sides[3])]}));
+    let state = s.model.state();
+    let body = |name: &str| &state.body(name).unwrap().body;
+    let e = solidcraft_kernel::boundary_join(body("Body1"), body(&first(&made["created_bodies"]))).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(e.contains(refused), "{e}");
+}
