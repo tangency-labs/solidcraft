@@ -190,7 +190,8 @@ pub struct CutterParam {
     #[serde(deserialize_with = "length")]
     #[schemars(schema_with = "mm_schema")]
     pub length: f64,
-    /// The angle of a drill's point, in degrees from 10 to below 180. Default: a flat end.
+    /// The angle of a drill's point, in degrees from 10 to below 180. Default: the point the
+    /// floor of a blind hole has. A flat floor and a through hole take a flat end.
     #[serde(default, deserialize_with = "point_angle")]
     #[schemars(schema_with = "point_angle_schema")]
     pub point_angle_deg: Option<f64>,
@@ -238,6 +239,9 @@ pub struct HoleAccess {
     pub tip_depth_mm: Option<f64>,
     /// How far above where the hole starts the check begins, in mm.
     pub approach_mm: f64,
+    /// With `tool`: its parts from the tip up as they were checked, the sizes left out filled in.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool: Vec<ToolPart>,
     /// What the tool hits, in the order it meets it on its way in: the first one limits it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub collisions: Option<Vec<Collision>>,
@@ -280,6 +284,25 @@ pub struct AccessHole {
     pub through: bool,
     /// The bodies drilled.
     pub targets: Vec<String>,
+}
+
+/// A round part of the tool checked.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ToolPart {
+    /// What it is.
+    pub section: ToolSection,
+    /// Which of the holder's sections, from its nose (0) up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub section_index: Option<usize>,
+    /// Its lower end, in mm up from the tip.
+    pub from_mm: f64,
+    /// Its upper end.
+    pub to_mm: f64,
+    /// Its diameter, in mm.
+    pub diameter_mm: f64,
+    /// How long the drill point at its lower end is, in mm. Absent for a flat end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub point_mm: Option<f64>,
 }
 
 /// Something in the tool's way.

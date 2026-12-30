@@ -138,6 +138,7 @@ pub use cmd::shown_scope_for;
 pub use cmd::sketch_join_target;
 pub use cmd::sketch_selection;
 pub use cmd::standard_view;
+pub use cmd::tool_part_body;
 pub use cmd::use_import_cache_dir;
 pub use cmd::{use_step_import_store, wait_for_kept_designs};
 pub use edit_start::EditStart;
@@ -9696,6 +9697,16 @@ impl Session {
         copy.sketch_entry.clone_from(&self.sketch_entry);
         copy.model.keep(Some(Arc::default()));
         Ahead(copy, None)
+    }
+
+    /// [`Session::ahead`] with the parts where they show now: the copy also has the poses of a
+    /// previewed motion and the frame of a drag, which a [`Session::scratch`] copy leaves out. For
+    /// a check whose answer is shown on the parts in the view.
+    pub fn ahead_as_shown(&self) -> Ahead {
+        let mut ahead = self.ahead();
+        ahead.0.pending_poses.clone_from(&self.pending_poses);
+        ahead.0.drag_preview.clone_from(&self.drag_preview);
+        ahead
     }
 
     /// [`Session::ahead`] for `commands`: the copy also takes the checkpoints they go back to

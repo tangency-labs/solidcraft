@@ -8,9 +8,12 @@ use crate::dialogs::tool_body::ToolBody;
 use crate::tool_form::Field;
 use cad_values::Vec3;
 use serde_json::{Value, json};
+use solidcraft_engine::doc::Mat;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
+use solidcraft_engine::doc::joints::PlacedPose;
 use solidcraft_engine::geom::Mesh;
-use solidcraft_engine::{Ahead, Sel, kernel};
+use solidcraft_engine::{Ahead, Sel, Session, kernel};
+use std::collections::BTreeMap;
 use std::sync::{Arc, Weak};
 
 use super::{Check, pt};
@@ -28,7 +31,7 @@ pub struct Sizes {
     /// Empty: the hole's diameter.
     pub cutter_diameter: String,
     pub cutter_length: String,
-    /// Empty: a flat end.
+    /// Empty: as the hole, so the point of a blind hole's floor or a flat end.
     pub point_angle: String,
     /// Empty: the cutter's diameter.
     pub shank_diameter: String,
@@ -40,6 +43,26 @@ pub struct Sizes {
     pub flip: bool,
 }
 
+/// Where the parts showed when the check began: the moves an exploded view, a drag or a script
+/// shows and the poses of a previewed motion. None of them changes the design, and each moves
+/// parts the answer and its shapes are about.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Stand {
+    moves: BTreeMap<u64, Mat>,
+    drag: BTreeMap<u64, Mat>,
+    poses: Option<Vec<PlacedPose>>,
+}
+
+impl Stand {
+    fn of(s: &Session) -> Stand {
+        Stand { moves: s.pending_moves.clone(), drag: s.drag_moves().clone(), poses: s.pending_poses.clone() }
+    }
+
+    fn holds(&self, s: &Session) -> bool {
+        self.moves == s.pending_moves && self.drag == *s.drag_moves() && self.poses == s.pending_poses
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct HoleAccessForm {
     pub sizes: Sizes,
@@ -47,9 +70,11 @@ pub struct HoleAccessForm {
     /// The tool at its deepest (or the free column), then what each body in its way loses to it,
     /// in world placement.
     pub(super) shown: Vec<Mesh>,
-    /// The picks, the sizes and the design the result, or the check under way, is for.
+    /// The picks, the sizes, the design and where its parts showed that the result, or the check
+    /// under way, is for.
     of: Vec<Sel>,
     asked: Sizes,
+    stand: Stand,
     design: Weak<solidcraft_engine::doc::Document>,
     pub(super) check: Option<Check>,
 }
@@ -73,7 +98,7 @@ fn tool_fields(s: &mut Sizes) -> [Field<'_>; 7] {
     [
         Field::expr("cutter_diameter", "ui.hole_access_cutter_diameter", &mut s.cutter_diameter, tr!("ui.hole_access_cutter_diameter_hint")),
         Field::expr("cutter_length", "ui.hole_access_cutter_length", &mut s.cutter_length, tr!("ui.hole_access_cutter_length_hint")),
-        Field::expr("point_angle", "ui.hole_access_point_angle", &mut s.point_angle, tr!("ui.hole_access_point_angle_hint")),
+        Field::expr("point_angle", "ui.hole_access_point_angle", &mut s.point_angle, tr!("ui.hole_access_cutter_diameter_hint")),
         Field::expr("shank_diameter", "ui.hole_access_shank_diameter", &mut s.shank_diameter, tr!("ui.hole_access_shank_diameter_hint")),
         Field::expr("stickout", "ui.hole_access_stickout", &mut s.stickout, tr!("ui.hole_access_stickout_hint")),
         Field::expr("holder_diameter", "ui.hole_access_holder_diameter", &mut s.holder_diameter, tr!("ui.hole_access_holder_hint")),
@@ -94,9 +119,9 @@ pub(super) fn rows(app: &mut SolveApp, host: &mut impl ToolBody, f: &mut HoleAcc
                 f.check = Some(c);
                 host.request_frame_after(std::time::Duration::from_millis(100));
             }
-            // Shown unless the design changed meanwhile, as Socket Reach's.
+            // Shown unless the design changed or a part moved meanwhile.
             Ok(Some((r, m))) => {
-                if current(&c.design) {
+                if current(&c.design) && f.stand.holds(&app.session) {
                     (f.result, f.shown, f.of, f.design) = (Some(r), m, c.of, c.design);
                 }
                 host.request_frame_after(std::time::Duration::ZERO);
@@ -108,9 +133,9 @@ pub(super) fn rows(app: &mut SolveApp, host: &mut impl ToolBody, f: &mut HoleAcc
     if f.sizes.with_tool {
         enter |= host.show(tool_fields(&mut f.sizes));
     }
-    // A result for other picks, another tool or side, or a design since changed is not this
-    // hole's answer: dropped with its shapes.
-    let stale = f.result.is_some() && (!current(&f.design) || f.of != picked || f.asked != f.sizes);
+    // A result for other picks, another tool or side, a design since changed or parts that now
+    // show elsewhere is not this hole's answer: dropped with its shapes.
+    let stale = f.result.is_some() && (!current(&f.design) || !f.stand.holds(&app.session) || f.of != picked || f.asked != f.sizes);
     if stale {
         (f.result, f.shown) = (None, Vec::new());
     }
@@ -145,6 +170,7 @@ pub(super) fn rows(app: &mut SolveApp, host: &mut impl ToolBody, f: &mut HoleAcc
 pub(super) fn start(app: &SolveApp, f: &mut HoleAccessForm, inputs: &[SelInput]) {
     (f.result, f.shown) = (None, Vec::new());
     f.asked = f.sizes.clone();
+    f.stand = Stand::of(&app.session);
     f.check = Some(check(app, inputs, &f.sizes));
 }
 
@@ -201,11 +227,12 @@ fn check(app: &SolveApp, inputs: &[SelInput], sizes: &Sizes) -> Check {
     let reply = match params(app, inputs, sizes) {
         Err(id) => (json!({ "error": solidcraft_ui_text::tr(id) }), Vec::new()),
         Ok(p) => {
-            let turned = || sizes.flip.then(|| app.session.ahead());
+            // The text and the shapes are for the same parts in the same places: those on show.
+            let turned = || sizes.flip.then(|| app.session.ahead_as_shown());
             #[cfg(not(target_arch = "wasm32"))]
             if app.apply_off_thread.is_some() {
                 let (ahead, turned, world, out, params) =
-                    (app.session.ahead(), turned(), crate::open_meshing::session_world(&app.session), check.reply.clone(), p.clone());
+                    (app.session.ahead_as_shown(), turned(), crate::open_meshing::session_world(&app.session), check.reply.clone(), p.clone());
                 let spawned = kernel::kernel_thread("hole access").spawn(move || {
                     let r = run(ahead, turned, &world, params);
                     if let Ok(mut slot) = out.lock() {
@@ -216,7 +243,7 @@ fn check(app: &SolveApp, inputs: &[SelInput], sizes: &Sizes) -> Check {
                     return check;
                 }
             }
-            run(app.session.ahead(), turned(), &crate::open_meshing::session_world(&app.session), p)
+            run(app.session.ahead_as_shown(), turned(), &crate::open_meshing::session_world(&app.session), p)
         }
     };
     if let Ok(mut slot) = check.reply.lock() {
@@ -250,7 +277,7 @@ fn run(ahead: Ahead, turned: Option<Ahead>, world: &solidcraft_engine::doc::Mode
     }
     match ask(ahead, p.clone()) {
         Ok(r) => {
-            let shapes = shapes(world, &r, &p["tool"]).unwrap_or_default();
+            let shapes = shapes(world, &r).unwrap_or_default();
             (r, shapes)
         }
         Err(e) => (e, Vec::new()),
@@ -258,37 +285,30 @@ fn run(ahead: Ahead, turned: Option<Ahead>, world: &solidcraft_engine::doc::Mode
 }
 
 /// The tool at its deepest, or the free column, and what it takes from each body in its way.
-fn shapes(world: &solidcraft_engine::doc::ModelState, r: &Value, tool: &Value) -> Option<Vec<Mesh>> {
+fn shapes(world: &solidcraft_engine::doc::ModelState, r: &Value) -> Option<Vec<Mesh>> {
     let (start, up) = (vector(&r["hole"]["start"])?, vector(&r["hole"]["towards_spindle"])?);
     let hole = r["hole"]["diameter_mm"].as_f64()?;
     let tolerance = |b: &kernel::Body| kernel::MeshTolerance::chord((b.size() * 2e-3).max(1e-3));
-    // From `low` to `high` over where the hole starts.
-    let round = |diameter: f64, low: f64, high: f64| {
-        (high - low > 1e-6).then(|| kernel::cylinder(start + up * low, up, diameter / 2.0, high - low).ok()).flatten()
+    // From `low` to `high` over where the hole starts, as the check has it.
+    let round = |diameter: f64, low: f64, high: f64, point: f64| {
+        (high - low > 1e-6).then(|| solidcraft_engine::tool_part_body(start, up, diameter / 2.0, [low, high], point).ok()).flatten()
     };
     let Some(tip) = r["tip_depth_mm"].as_f64() else {
-        let column = round(hole, 0.0, r["free"]["clear_length_mm"].as_f64()?);
+        let column = round(hole, 0.0, r["free"]["clear_length_mm"].as_f64()?, 0.0);
         return Some(column.and_then(|b| b.mesh(&tolerance(&b)).ok()).into_iter().collect());
     };
     let travel = tip + r["approach_mm"].as_f64()?;
-    let cutter = &tool["cutter"];
-    let (diameter, length, stickout) = (cutter["diameter"].as_f64().unwrap_or(hole), cutter["length"].as_f64()?, tool["stickout"].as_f64()?);
-    let mut sections = vec![(diameter, 0.0, length.min(stickout)), (tool["shank_diameter"].as_f64().unwrap_or(diameter), length, stickout)];
-    let mut nose = stickout;
-    for h in tool["holder"].as_array().into_iter().flatten() {
-        let (d, l) = (h["diameter"].as_f64()?, h["length"].as_f64()?);
-        sections.push((d, nose, nose + l));
-        nose += l;
-    }
     // One see-through shape for the tool where it is at its deepest, then the clashes.
     let mut tool: Option<kernel::Body> = None;
     let mut passed = Vec::new();
-    for &(d, from, to) in &sections {
-        tool = match (tool.take(), round(d, from - tip, to - tip)) {
+    for part in r["tool"].as_array()? {
+        let (d, from, to) = (part["diameter_mm"].as_f64()?, part["from_mm"].as_f64()?, part["to_mm"].as_f64()?);
+        let point = part["point_mm"].as_f64().unwrap_or(0.0);
+        tool = match (tool.take(), round(d, from - tip, to - tip, point)) {
             (Some(below), Some(part)) => kernel::boolean(&below, &part, kernel::BoolOp::Union).ok().flatten().or(Some(below)),
             (one, other) => one.or(other),
         };
-        passed.push(round(d, from - tip, to - tip + travel));
+        passed.push((&part["section"], &part["section_index"], round(d, from - tip, to - tip + travel, point)));
     }
     let mut out = vec![tool.and_then(|b| b.mesh(&tolerance(&b)).ok()).unwrap_or_default()];
     for hit in r["collisions"].as_array().into_iter().flatten() {
@@ -296,12 +316,8 @@ fn shapes(world: &solidcraft_engine::doc::ModelState, r: &Value, tool: &Value) -
         if hit["target"] == true {
             continue;
         }
-        let i = match hit["section"].as_str() {
-            Some("cutter") => 0,
-            Some("shank") => 1,
-            _ => 2 + usize::try_from(hit["section_index"].as_u64().unwrap_or(0)).unwrap_or(0),
-        };
-        let (Some(b), Some(Some(space))) = (hit["body"].as_str().and_then(|n| world.body(n)), passed.get(i)) else { continue };
+        let space = passed.iter().find(|(section, index, _)| **section == hit["section"] && **index == hit["section_index"]);
+        let (Some(b), Some((_, _, Some(space)))) = (hit["body"].as_str().and_then(|n| world.body(n)), space) else { continue };
         if let Ok(Some(o)) = kernel::boolean(&b.body, space, kernel::BoolOp::Intersect)
             && let Ok(m) = o.mesh(&tolerance(&o))
         {

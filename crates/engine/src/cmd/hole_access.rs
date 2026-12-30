@@ -12,7 +12,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use cad_geom::Aabb3;
-use cad_geom::straight_tool::{Phase, Section, Travel, bands, point_length};
+use cad_geom::straight_tool::{Phase, Section, Travel, bands, narrower_point, point_length};
 use cad_values::{Loop2, Plane, Region2, Vec2, Vec3};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -27,7 +27,7 @@ use super::holes::{Laid, holes_in};
 use crate::params::bad;
 use crate::schema::hole_access::{
     AccessHole, AccessPhase, Collision, DEFAULT_MAX_RADIUS, FreeBand, FreeSpace, HoleAccess, HoleAccessParams, MAX_SIZE, StepResult, ToolBodiesParam,
-    ToolParam, ToolSection, Unchecked,
+    ToolParam, ToolPart, ToolSection, Unchecked,
 };
 use crate::schema::holes::Hole;
 use crate::schema::types::StringList;
@@ -71,16 +71,18 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Hole Access", cra
          targets?: [bodies or occurrences] (what is drilled; default: every body the feature drills on this axis; one it drills but this leaves out stands in the way undrilled); \
          installed?: [bodies or occurrences] (what else is in place; default: all of it, hidden or not) or not_installed?: [bodies or occurrences] (what is not in place yet); \
          sequence?: [body, occurrence or list of them, …] (the order parts are installed in: the reply says after each step whether the hole can still be drilled); \
-         tool?: {cutter: {diameter? (default the hole's), length, point_angle_deg? (default a flat end)}, shank_diameter? (default the cutter's), stickout (tip to the holder's nose), holder?: [{diameter, length}] (from the nose up)} in mm, \
+         tool?: {cutter: {diameter? (default the hole's), length, point_angle_deg? (default the point the blind hole's floor has; flat for a flat floor and for a through hole)}, shank_diameter? (default the cutter's), stickout (tip to the holder's nose), holder?: [{diameter, length}] (from the nose up)} in mm, \
          or tool_bodies?: {cutter: [bodies], shank?, holder?} (bodies of the design standing where the tool is at its deepest); \
          depth?: mm (how deep the tip goes; default: a blind hole's floor, and through a through hole until the full diameter is out); approach?: mm (how far above the hole the tip comes from; default: from above everything in place); \
          max_radius?: mm (default 50: how far out the free space is measured without a tool); basis?: text (an earlier reply's: basis_current says whether that reply still holds) \
          → hole: {feature?, start, towards_spindle, diameter_mm, depth_mm, through, targets}; clear?: bool (only with a tool), tip_depth_mm?, approach_mm; \
+         tool?: [{section, section_index?, from_mm, to_mm (up from the tip), diameter_mm, point_mm?}] (the tool as checked, with the sizes left out filled in); \
          collisions?: [{body, occurrence?, target, hidden, section: cutter|shank|holder, section_index?, tool_body?, phase: approach|feed (where it is first hit), phases, depth_mm (the tip's depth then, negative above the hole), at_full_depth, volume_mm3, touching?, uncut?}] (the first hit first: that one limits the tool); \
          free?: {clear_length_mm, blocked_by?, max_radius_mm, bands: [{from_mm, to_mm, radius_mm, body?}]} (only without a tool; it does not say that a real tool fits); \
          sequence?: [{step, installs, clear?, clear_length_mm?, blocked_by}]; hidden: [bodies in place but hidden]; not_installed: [bodies left out]; unchecked: [{body, reason}]; \
          basis (what the answer rests on: another tool, another stickout or another fixture gives another one), basis_current?. \
-         The cutter may take only the hole of the targets; a shank or holder that touches a target, and any part that hits another body, is a collision. Checked on the exact faces along one straight line in and out; no feeds, no toolpath, no machine. The design and linked files are not changed",
+         The cutter may take only the hole of the targets; a shank or holder that touches a target, and any part that hits another body, is a collision. \
+         An overlap of up to 0.01 mm³ is taken for contact and not reported as a collision. A shank or holder touches a body where it stands on it, ahead of its way in: one that only lies against its side is clear. Checked on the exact faces along one straight line in and out; no feeds, no toolpath, no machine. The design and linked files are not changed",
     )];
 
 /// The hole's axis: levels are measured from `start` along `up`, towards the spindle.
@@ -123,6 +125,17 @@ impl Axis {
     }
 }
 
+/// The space a round part of a tool takes between two levels above `start` along `up`, `radius`
+/// about that axis, with a drill point `point` long at its lower end (0: flat): one body for the
+/// check and for what a dialog shows of it.
+pub fn tool_part_body(start: Vec3, up: Vec3, radius: f64, [low, high]: [f64; 2], point: f64) -> solidcraft_kernel::Result<Body> {
+    let axis = Axis { start, up };
+    if point > 0.0 && high - low > point {
+        return axis.turned(&[(0.0, low), (radius, low + point), (radius, high), (0.0, high)]);
+    }
+    axis.cylinder(radius, [low, high])
+}
+
 /// A hole of one body on the axis: the levels it runs between, and what makes it.
 struct Bore {
     hole: Hole,
@@ -155,10 +168,7 @@ impl Part {
                 let [low, high] = section.passes(travel);
                 let radius = if section.radius > 2.0 * slim { section.radius - slim } else { section.radius };
                 let low = if high - low > 2.0 * slim { low + slim } else { low };
-                if *point > 0.0 && high - low > *point {
-                    return axis.turned(&[(0.0, low), (radius, low + point), (radius, high), (0.0, high)]);
-                }
-                axis.cylinder(radius, [low, high])
+                tool_part_body(axis.start, axis.up, radius, [low, high], *point)
             }
             Shape::Placed(body) => {
                 let raised = |body: &Body, by: f64| solidcraft_kernel::transform(body, axis.up * by, Vec3::ZERO, Vec3::Z, 0.0);
@@ -173,6 +183,19 @@ impl Part {
 
     fn cuts(&self) -> bool {
         self.role == ToolSection::Cutter
+    }
+
+    /// Its sizes, for a round one.
+    fn sizes(&self) -> Option<ToolPart> {
+        let Shape::Round { section, point } = &self.shape else { return None };
+        Some(ToolPart {
+            section: self.role,
+            section_index: self.index,
+            from_mm: section.from,
+            to_mm: section.to,
+            diameter_mm: round9(2.0 * section.radius),
+            point_mm: (*point > 0.0).then_some(round9(*point)),
+        })
     }
 
     fn radius(&self) -> Option<f64> {
@@ -245,11 +268,11 @@ impl Scene<'_> {
             let id = super::joints::occurrence_id(s, Some(&Value::String(token.clone())), CMD)
                 .map_err(|_| bad(CMD, format!("no body or occurrence `{token}`")))?;
             let under = |b: &&ModelBody| self.paths.get(&b.name).is_some_and(|path| path.contains(&id));
-            let before = names.len();
-            names.extend(self.world.bodies.iter().filter(under).map(|b| b.name.clone()));
-            if id == 0 || names.len() == before {
+            let mut held = self.world.bodies.iter().filter(under).map(|b| b.name.clone()).peekable();
+            if id == 0 || held.peek().is_none() {
                 return Err(bad(CMD, format!("`{token}` holds no body")));
             }
+            names.extend(held);
         }
         Ok(names)
     }
@@ -290,6 +313,7 @@ fn on_hole(hole: &Hole, laid: &Laid, p: Vec3) -> Option<f64> {
 struct Found {
     /// The hole's own axis, pointing out of its entry.
     up: Vec3,
+    /// Whether it is open at both ends in every body to drill.
     through: bool,
     planned: Vec<(Hole, Laid)>,
 }
@@ -352,9 +376,11 @@ fn find_hole(s: &Session, scene: &Scene<'_>, p: &HoleAccessParams, targets: Opti
                 None => h.body == body || targets.is_some_and(|t| t.contains(&h.body)),
             }
     });
-    let through = planned.iter().all(|(h, _)| h.through);
+    let drilled = |h: &Hole| targets.is_none_or(|t| t.contains(&h.body));
+    let through = planned.iter().all(|(h, _)| h.through || !drilled(h));
     // A blind hole is entered from its open end; of several bodies, the blind one says which.
-    let up = planned.iter().find(|(h, _)| !h.through).map_or(-into, |(_, l)| -l.into);
+    let blind = |asked: bool| planned.iter().find(|(h, _)| !h.through && (drilled(h) || !asked));
+    let up = blind(true).or_else(|| blind(false)).map_or(-into, |(_, l)| -l.into);
     Ok(Found { up, through, planned })
 }
 
@@ -397,10 +423,13 @@ fn material(bore: &Bore, axis: Axis) -> solidcraft_kernel::Result<Vec<Body>> {
     Ok(out)
 }
 
-fn round_tool(t: &ToolParam, hole_diameter: f64) -> Result<(Vec<Part>, f64)> {
+/// The parts of a tool given by its sizes, and how long its point is. Without an angle that is
+/// the point the hole's `floor` has, given as its width and how much deeper than the walls its tip
+/// is: a flat end sent down to that tip would cut the target beside it.
+fn round_tool(t: &ToolParam, hole_diameter: f64, floor: (f64, f64)) -> Result<(Vec<Part>, f64)> {
     let diameter = t.cutter.diameter.unwrap_or(hole_diameter);
     let point = match t.cutter.point_angle_deg {
-        None => 0.0,
+        None => narrower_point(floor.0, floor.1, diameter),
         Some(angle) => point_length(diameter, angle).ok_or_else(|| bad(CMD, "`point_angle_deg` makes no point"))?,
     };
     if t.cutter.length <= point {
@@ -715,7 +744,9 @@ fn free_space(axis: Axis, placed: &[Placed<'_>], diameter: f64, [low, high]: [f6
     let what = "the space about the axis";
     let column = axis.cylinder((diameter / 2.0 - WALL_MM).max(diameter / 4.0), [0.0, high]).map_err(|e| kernel(what, &e))?;
     let about = axis.cylinder(reach, [low, high]).map_err(|e| kernel(what, &e))?;
-    let bounds = about.exact_bounds().map_err(|e| kernel(what, &e))?;
+    // What is looked at reaches over both: the hole's column is wider than a small `reach`.
+    let wide = axis.cylinder(reach.max(diameter / 2.0), [low, high]).map_err(|e| kernel(what, &e))?;
+    let bounds = wide.exact_bounds().map_err(|e| kernel(what, &e))?;
     // Each body's part about the axis, with the levels it lies between.
     let mut near: Vec<(&str, Body, [f64; 2])> = Vec::new();
     let mut cuts = steps.to_vec();
@@ -726,7 +757,7 @@ fn free_space(axis: Axis, placed: &[Placed<'_>], diameter: f64, [low, high]: [f6
             continue;
         }
         if let Some(why) = no_solid(p.body) {
-            if may_reach(&p.body.body, &about, axis) {
+            if may_reach(&p.body.body, &wide, axis) {
                 free.unchecked.push(unmeasured(name, why.into()));
             }
             continue;
@@ -823,7 +854,7 @@ fn basis_of(placed: &[Placed<'_>], rest: &Value) -> String {
                 Some(key) => format!("{key:x}"),
                 None => format!("{:?} {:?}", p.body.body.exact_bounds().ok(), p.body.measure().ok().map(|m| m.volume)),
             };
-            format!("{}\u{1}{}\u{1}{shape}", p.body.name, p.target)
+            format!("{}\u{1}{}\u{1}{}\u{1}{shape}", p.body.name, p.target, p.step)
         })
         .collect();
     bodies.sort();
@@ -901,7 +932,8 @@ fn hole_access(s: &mut Session, p: &Value) -> Result<Value> {
     // The tool, and how deep its tip goes.
     let (parts, tip, tool) = match (&p.tool, &p.tool_bodies) {
         (Some(t), _) => {
-            let (parts, point) = round_tool(t, diameter)?;
+            let pointed = if through { 0.0 } else { lowest.low + depth };
+            let (parts, point) = round_tool(t, diameter, (lowest.laid.diameter, pointed))?;
             let tip = p.depth.unwrap_or(if through { depth + point } else { depth });
             (parts, tip, serde_json::to_value(t).unwrap_or_default())
         }
@@ -974,7 +1006,8 @@ fn hole_access(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(CMD, "the bodies reach too far up the hole's axis: give `approach`"));
     }
     let reach = p.max_radius.unwrap_or(DEFAULT_MAX_RADIUS);
-    let basis = basis_of(&placed, &json!([axis.start, axis.up, depth, diameter, through, tip, approach, tool, parts.is_empty().then_some(reach)]));
+    let basis =
+        basis_of(&placed, &json!([axis.start, axis.up, depth, diameter, through, tip, approach, tool, steps, parts.is_empty().then_some(reach)]));
     let basis_current = p.basis.as_ref().map(|earlier| *earlier == basis);
 
     let source = lowest.hole.source_feature.as_ref();
@@ -994,6 +1027,7 @@ fn hole_access(s: &mut Session, p: &Value) -> Result<Value> {
         clear: None,
         tip_depth_mm: None,
         approach_mm: approach,
+        tool: parts.iter().filter_map(Part::sizes).collect(),
         collisions: None,
         free: None,
         sequence: Vec::new(),

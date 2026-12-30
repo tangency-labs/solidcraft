@@ -140,6 +140,7 @@ pub(crate) use features::with_welded;
 mod features_more;
 mod help_text;
 mod hole_access;
+pub use hole_access::tool_part_body;
 mod hole_stacks;
 mod holes;
 mod join_pieces;

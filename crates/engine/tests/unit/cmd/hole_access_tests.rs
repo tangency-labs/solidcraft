@@ -142,6 +142,32 @@ fn a_shorter_stickout_or_a_new_fixture_ends_an_earlier_answer() {
     assert_eq!((&r["basis_current"], &r["clear"]), (&json!(false), &json!(true)), "{r}");
 }
 
+/// The answer after each step rests on the order the parts go in, so `basis` does too.
+#[test]
+fn another_order_of_installation_ends_an_earlier_answer() {
+    let mut s = clamped();
+    in_component(&mut s, "Cover", "solid.box", json!({"corner": [30, -5, 0], "length": 3, "width": 10, "height": 5, "body_name": "Side"}));
+    let ask = |s: &mut Session, sequence: Value, basis: Value| {
+        let mut p = json!({"feature": "Bore", "tool": tool(12.0), "sequence": sequence});
+        if !basis.is_null() {
+            p["basis"] = basis;
+        }
+        run(s, CMD, p)
+    };
+    let basis = ask(&mut s, json!(["Clamp", "Cover"]), Value::Null)["basis"].clone();
+    for (sequence, holds) in [
+        (json!(["Clamp", "Cover"]), true),
+        (json!(["Rib", ["Side"]]), true),
+        (json!(["Cover", "Clamp"]), false),
+        (json!([["Clamp", "Cover"]]), false),
+        (json!(["Clamp"]), false),
+        (json!([]), false),
+    ] {
+        let r = ask(&mut s, sequence.clone(), basis.clone());
+        assert_eq!(r["basis_current"], holds, "{sequence}: {r}");
+    }
+}
+
 /// Acceptance 2: hidden is not the same as not installed yet.
 #[test]
 fn a_hidden_clamp_is_still_in_the_way_and_one_not_installed_is_not() {
@@ -155,6 +181,23 @@ fn a_hidden_clamp_is_still_in_the_way_and_one_not_installed_is_not() {
         let r = run(&mut s, CMD, and(json!({"feature": "Bore", "tool": tool(12.0)}), p.clone()));
         assert_eq!((&r["clear"], &r["hidden"], &r["not_installed"]), (&json!(true), &json!([]), &json!(["Rib"])), "{p}: {r}");
     }
+}
+
+/// A part named twice, or by its body and by the occurrence it is in, is in place once. Only an
+/// occurrence without a body is refused.
+#[test]
+fn a_part_named_twice_is_the_same_part() {
+    let mut s = clamped();
+    run(&mut s, "component.create", json!({"name": "Empty", "grounded": true}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    for names in [json!(["Rib", "Clamp"]), json!(["Clamp", "Clamp"]), json!(["Clamp", "Rib"])] {
+        let r = run(&mut s, CMD, json!({"feature": "Bore", "tool": tool(12.0), "installed": names}));
+        assert_eq!((&r["clear"], &r["collisions"][0]["body"]), (&json!(false), &json!("Rib")), "{names}: {r}");
+        let r = run(&mut s, CMD, json!({"feature": "Bore", "tool": tool(12.0), "not_installed": names}));
+        assert_eq!((&r["clear"], &r["not_installed"]), (&json!(true), &json!(["Rib"])), "{names}: {r}");
+    }
+    let none = refused(&mut s, json!({"feature": "Bore", "installed": ["Rib", "Empty"]}));
+    assert!(none.contains("`Empty` holds no body"), "{none}");
 }
 
 /// Acceptance 2: the order of installation. Before the clamp goes in the hole can be drilled,
@@ -254,6 +297,55 @@ fn a_cutter_that_takes_more_of_the_target_than_its_hole_is_a_collision() {
     assert_eq!((&r["clear"], &r["collisions"]), (&json!(true), &json!([])), "{r}");
 }
 
+/// Without a point angle the cutter has the point the hole's floor has, so the tool that made the
+/// hole doesn't hit the part it made it in: 6 mm, 12 deep and 118° end 3 / tan 59° = 1.803 mm
+/// below the walls. A narrower cutter has as much shorter a point of the same angle. A flat floor
+/// and a through hole take a flat end, and an angle given is the one checked.
+#[test]
+fn a_cutter_without_a_point_angle_has_the_point_of_the_blind_hole() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"corner": [-20, -20, 0], "length": 40, "width": 40, "height": 20, "body_name": "Block"}));
+    for (name, x, extra) in [
+        ("Pointed", 12, json!({"depth": 12, "type": "drilled", "tip_angle": "118 deg"})),
+        ("Flat", 0, json!({"depth": 12})),
+        ("Through", -12, json!({})),
+    ] {
+        run(&mut s, "solid.hole", and(json!({"position": [x, 0, 20], "diameter": 6, "name": name}), extra));
+    }
+    let cone = 3.0 / 59.0_f64.to_radians().det_tan();
+    for (hole, cutter, tip, point) in [
+        ("Pointed", json!({"length": 15}), 12.0 + cone, Some(cone)),
+        ("Pointed", json!({"length": 15, "diameter": 4}), 12.0 + cone, Some(cone * 4.0 / 6.0)),
+        ("Flat", json!({"length": 15}), 12.0, None),
+        ("Through", json!({"length": 25}), 20.0, None),
+    ] {
+        let r = run(&mut s, CMD, json!({"feature": hole, "tool": {"cutter": cutter, "stickout": 30}}));
+        assert_eq!((&r["clear"], &r["collisions"]), (&json!(true), &json!([])), "{hole} {cutter}: {r}");
+        near("the tip", &r["tip_depth_mm"], tip, 1e-4);
+        match point {
+            Some(point) => near("its point", &r["tool"][0]["point_mm"], point, 1e-4),
+            None => assert_eq!(r["tool"][0]["point_mm"], Value::Null, "{r}"),
+        }
+    }
+    // A blunter point than the floor's cuts the cone's wall.
+    let r = run(&mut s, CMD, json!({"feature": "Pointed", "tool": {"cutter": {"length": 15, "point_angle_deg": 150}, "stickout": 30}}));
+    assert_eq!((&r["clear"], &r["collisions"][0]["body"]), (&json!(false), &json!("Block")), "{r}");
+}
+
+/// The reply lists the tool as it was checked, the sizes left out filled in: the cutter as wide as
+/// the hole, the holder's sections one on the other.
+#[test]
+fn the_reply_lists_the_tool_as_it_was_checked() {
+    let mut s = disc();
+    let holder = json!([{"diameter": 18, "length": 40}, {"diameter": 30, "length": 5}]);
+    let r = run(&mut s, CMD, json!({"feature": "Bore", "tool": {"cutter": {"length": 6}, "stickout": 12, "holder": holder}}));
+    let part = |section: &str, from: f64, to: f64, diameter: f64| json!({"section": section, "from_mm": from, "to_mm": to, "diameter_mm": diameter});
+    let holds = |index: u64, from: f64, to: f64, diameter: f64| and(part("holder", from, to, diameter), json!({"section_index": index}));
+    let want = json!([part("cutter", 0.0, 6.0, 4.0), part("shank", 6.0, 12.0, 4.0), holds(0, 12.0, 52.0, 18.0), holds(1, 52.0, 57.0, 30.0)]);
+    assert_eq!(r["tool"], want, "{r}");
+    assert!(run(&mut s, CMD, json!({"feature": "Bore"})).get("tool").is_none(), "no tool was checked");
+}
+
 /// A shank or holder that touches the target counts. The holder's nose comes down on the disc
 /// itself with 4 mm of stickout, and 1 mm into it with 1 mm more depth.
 #[test]
@@ -331,6 +423,27 @@ fn the_free_space_without_a_tool_is_a_radius_for_each_depth_and_no_verdict() {
     near("on the axis", &over["radius_mm"], 0.0, 1e-9);
 }
 
+/// `max_radius` says how far out the bands are measured, not how wide the hole's own column is: a
+/// block 1.5 mm off the axis, 6 mm above the disc, ends the 4 mm column although it is outside a
+/// `max_radius` of 1 mm. A surface there is named as unchecked.
+#[test]
+fn a_small_max_radius_does_not_hide_what_stands_in_the_holes_column() {
+    let mut s = disc();
+    in_component(&mut s, "Stop", "solid.box", json!({"corner": [1.5, -5, 10], "length": 3, "width": 10, "height": 5, "body_name": "Block"}));
+    let r = run(&mut s, CMD, json!({"feature": "Bore", "max_radius": 1}));
+    near("up to the block", &r["free"]["clear_length_mm"], 6.0, 1e-6);
+    assert_eq!((&r["free"]["blocked_by"], &r["free"]["max_radius_mm"]), (&json!("Block"), &json!(1.0)), "{r}");
+    assert!(r["free"]["bands"].as_array().is_some_and(|b| b.iter().all(|b| b["body"].is_null() && b["radius_mm"] == 1.0)), "{r}");
+
+    let mut s = disc();
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [1.5, -5, 10], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "Line"}));
+    let curves = run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]]}))["created"]["curves"].clone();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "Line", "curves": curves, "distance": 5}));
+    let r = run(&mut s, CMD, json!({"feature": "Bore", "max_radius": 1, "approach": 20}));
+    assert_eq!(r["unchecked"].as_array().map(Vec::len), Some(1), "{r}");
+}
+
 /// The same answer however the assembly stands: the whole example turned about two axes.
 #[test]
 fn a_turned_assembly_has_the_same_answer() {
@@ -402,6 +515,22 @@ fn a_body_the_feature_drills_too_is_in_the_way_when_it_is_no_target() {
     assert_eq!((&hit["body"], &hit["target"], &hit["phase"]), (&json!("Upper"), &json!(false), &json!("approach")), "{r}");
     near("at the upper's face", &hit["depth_mm"], -10.0, 1e-6);
     near("its undrilled hole", &hit["volume_mm3"], std::f64::consts::PI * 9.0 * 5.0, 1e-3);
+}
+
+/// Whether the hole is open below is asked of the bodies to drill, not of every body the feature
+/// drills: the upper plate is drilled through and the lower one 2 mm deep, so the upper one alone
+/// can be drilled from below, before the lower one is in.
+#[test]
+fn a_hole_through_the_bodies_to_drill_can_be_drilled_from_below() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"corner": [-10, -10, 10], "length": 20, "width": 20, "height": 5, "body_name": "Upper"}));
+    run(&mut s, "solid.box", json!({"corner": [-10, -10, 0], "length": 20, "width": 20, "height": 5, "operation": "new", "body_name": "Lower"}));
+    run(&mut s, "solid.hole", json!({"position": [0, 0, 15], "diameter": 6, "depth": 12, "targets": ["Upper", "Lower"], "name": "Both"}));
+    let from_below = json!({"feature": "Both", "setup": [0, 0, -1], "tool": {"cutter": {"length": 30}, "stickout": 30}});
+    let closed = refused(&mut s, from_below.clone());
+    assert!(closed.contains("closed"), "{closed}");
+    let r = run(&mut s, CMD, and(from_below, json!({"targets": ["Upper"], "not_installed": ["Lower"]})));
+    assert_eq!((&r["clear"], &r["hole"]["through"], &r["hole"]["start"]), (&json!(true), &json!(true), &json!([0.0, 0.0, 10.0])), "{r}");
 }
 
 /// Which way the tool comes from: a through hole from either side, a blind one only from its

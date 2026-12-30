@@ -81,6 +81,18 @@ pub fn point_length(diameter: f64, angle: f64) -> Option<f64> {
     length.is_finite().then_some(length)
 }
 
+/// How long the point of a tool of `diameter` is that has the angle of a point `length` long on
+/// the diameter `of`: none for sizes that make no point.
+#[must_use]
+pub fn narrower_point(of: f64, length: f64, diameter: f64) -> f64 {
+    let scaled = length * diameter / of;
+    if of > 0.0 && scaled.is_finite() {
+        scaled.max(0.0)
+    } else {
+        0.0
+    }
+}
+
 /// `[from, to]` cut at the `at` that lie in it, in order and without slivers shorter than
 /// `least`: the levels between which nothing starts or ends.
 #[must_use]
@@ -166,6 +178,22 @@ mod tests {
             (8.0, f64::NAN),
         ] {
             assert_eq!(point_length(d, a), None, "{d} {a}");
+        }
+    }
+
+    /// A 118 degree point is 3.004303 long on 10 and 1.802582 on 6: the same angle.
+    #[test]
+    fn a_narrower_tool_with_the_same_point_angle_has_a_shorter_point() {
+        let of = |diameter: f64| point_length(diameter, 118.0).unwrap_or(f64::NAN);
+        assert!((narrower_point(10.0, of(10.0), 6.0) - of(6.0)).abs() < 1e-12);
+        for (of, length) in [
+            (0.0, 3.0),
+            (10.0, 0.0),
+            (10.0, -1.0),
+            (10.0, f64::NAN),
+            (f64::NAN, 3.0),
+        ] {
+            assert_eq!(narrower_point(of, length, 6.0), 0.0, "{of} {length}");
         }
     }
 

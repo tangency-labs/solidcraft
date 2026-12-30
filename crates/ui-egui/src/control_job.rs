@@ -502,6 +502,7 @@ fn copy_session_for_read(session: &solidcraft_engine::Session, id: &'static str)
             | "assembly.mass_properties"
             | "inspect.compare"
             | "inspect.classify_points"
+            | "inspect.hole_access"
             | "inspect.hole_stacks"
             | "inspect.fastener_rationalize"
             | "inspect.minimum_radius"
@@ -4387,6 +4388,36 @@ mod tests {
         }
         assert_eq!(got_edges.expect("edges")["result"], expected_edges);
         assert_eq!(got_faces.expect("faces")["result"], expected_faces);
+    }
+
+    /// Hole Access answered on a copy reads the parts where they show, as the window does: with a
+    /// drag that has the clamp 50 mm away, nothing is over the hole.
+    #[test]
+    fn a_hole_access_copy_read_has_the_parts_where_they_show() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        h.app.run("solid.cylinder", json!({"radius": 4, "height": 4, "body_name": "Disc"})).unwrap();
+        h.app.run("solid.hole", json!({"position": [0, 0, 4], "diameter": 4, "name": "Bore"})).unwrap();
+        h.app.run("component.create", json!({"name": "Clamp"})).unwrap();
+        h.app.run("solid.box", json!({"corner": [-5, -5, 14], "length": 10, "width": 10, "height": 5, "body_name": "Rib"})).unwrap();
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        let clamp = h.app.session.doc.occurrences[0].clone();
+        let mut moved = clamp.transform;
+        moved[3][0] += 50.0;
+        let ask = |h: &mut crate::scenario::Harness| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            h.app.control_rx = Some(rx);
+            let (req, reply) = ControlRequest::new("engine.execute", json!({"command": "inspect.hole_access", "params": {"feature": "Bore"}}));
+            tx.send(req).unwrap();
+            frames_until(h, &reply)["result"]["free"]["blocked_by"].clone()
+        };
+        assert_eq!(ask(&mut h), "Rib");
+        h.app.session.drag_preview = Some(solidcraft_engine::DragPreview {
+            design: std::sync::Arc::clone(&h.app.session.doc),
+            moves: [(clamp.id, moved)].into_iter().collect(),
+        });
+        assert_eq!(ask(&mut h), Value::Null, "the clamp shows 50 mm away");
     }
 
     /// The desktop app (`apply_off_thread` set) with a box the user made, its checks ended. Each
