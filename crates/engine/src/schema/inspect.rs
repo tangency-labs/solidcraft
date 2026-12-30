@@ -1488,7 +1488,8 @@ pub struct MeasureKeys {
     /// with `items`.
     #[serde(default, deserialize_with = "body_name", skip_serializing_if = "Option::is_none")]
     pub body: Option<String>,
-    /// Give each body's name and its definition's and measure nothing. Default: false. Not read
+    /// Give each body's name and its definition's and measure nothing. With `limit` and no body or
+    /// box filter, pages can reach placements beyond the geometry walk. Default: false. Not read
     /// with `items`.
     #[serde(default)]
     pub names_only: Option<bool>,
@@ -1498,12 +1499,14 @@ pub struct MeasureKeys {
     #[serde(default)]
     pub summary: Option<bool>,
     /// Return only `body_count` (matching `bodies` and `within`/`mode`), without listing or
-    /// measuring bodies. Default: false. Refused with `items`.
+    /// measuring bodies. Without a body or box filter this counts repeated placements beyond the
+    /// geometry walk when the assembly depth and count fit. Default: false. Refused with `items`.
     #[serde(default)]
     pub count_only: Option<bool>,
     /// At most this many bodies in the reply; adds `offset` and `truncated`, while `body_count`
-    /// keeps the total matching count and `total` sums the returned page. Default: all. Refused
-    /// with `items`, not read with `count_only`.
+    /// keeps the total matching count and `total` sums the returned page. Large name pages may be
+    /// shortened to limit memory use. When `truncated`, advance `offset` by the number of returned
+    /// bodies. Default: all. Refused with `items`, not read with `count_only`.
     #[serde(default, deserialize_with = "page_limit")]
     #[schemars(range(min = 1))]
     pub limit: Option<usize>,

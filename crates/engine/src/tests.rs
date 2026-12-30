@@ -11004,6 +11004,103 @@ fn measuring_an_assembly_past_the_walks_limit_says_bodies_are_left_out() {
     assert!(named.get("warnings").is_none(), "{named}");
 }
 
+/// Give the block a chain of parents without asking for geometry for each copy in the chain.
+fn repeated_block(widths: &[usize]) -> Session {
+    let mut s = Session::default();
+    let (part, first) = block_in_component(&mut s);
+    let doc = s.doc_mut();
+    let mut parent = 0;
+    for (level, &width) in widths.iter().enumerate() {
+        let component = if level + 1 == widths.len() {
+            doc.components.iter_mut().find(|c| c.id == part).unwrap().parent = parent;
+            doc.occurrences.iter_mut().find(|o| o.id == first).unwrap().parent = parent;
+            part
+        } else {
+            doc.add_component(Some(&format!("Group{level}")), parent).unwrap()
+        };
+        for _ in 1..width {
+            doc.add_occurrence(component, parent, solidcraft_doc::IDENTITY).unwrap();
+        }
+        parent = component;
+    }
+    s
+}
+
+#[test]
+fn measure_counts_and_pages_millions_of_placed_bodies() {
+    for first in [10usize, 20] {
+        let mut s = repeated_block(&[first, 10, 10, 10, 10, 10]);
+        let total = first * 100_000;
+        let count = run(&mut s, "inspect.measure", json!({"count_only": true}));
+        assert_eq!(count["body_count"], total);
+        assert!(count["warnings"][0].as_str().unwrap().contains("geometry measurements"));
+        // Parents expand last to first. Their final ten children are the first parent's
+        // ten blocks in document order, starting with the block that keeps its own name.
+        let tail = run(&mut s, "inspect.measure", json!({"names_only": true, "offset": total - 10, "limit": usize::MAX}));
+        assert_eq!(tail["body_count"], total);
+        assert_eq!(tail["warnings"], count["warnings"]);
+        assert_eq!(tail["truncated"], false);
+        assert_eq!(tail["bodies"].as_array().unwrap().len(), 10);
+        assert_eq!(tail["bodies"][0], json!({"name": "Block", "definition": "Block"}));
+        assert_eq!(tail["bodies"][9], json!({"name": "Block (Group0:1/Group1:1/Group2:1/Group3:1/Group4:1/Part:10)", "definition": "Block"}));
+        let beyond = run(&mut s, "inspect.measure", json!({"names_only": true, "offset": total + 1, "limit": 1}));
+        assert_eq!(beyond["offset"], total + 1);
+        assert_eq!(beyond["bodies"], json!([]));
+        assert_eq!(beyond["truncated"], false);
+    }
+}
+
+#[test]
+fn measure_name_pages_follow_the_world_across_siblings_and_nested_copies() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "body_name": "Base"}));
+    let (part, _) = block_in_component(&mut s);
+    run(&mut s, "component.activate", json!({"component": part}));
+    let cap = run(&mut s, "component.create", json!({"name": "Cap"}))["component"].as_u64().unwrap();
+    for (i, name) in ["Left", "Right"].iter().enumerate() {
+        run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [10 * i, 0, 0], "operation": "new", "body_name": name}));
+    }
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let doc = s.doc_mut();
+    doc.add_occurrence(part, 0, solidcraft_doc::IDENTITY).unwrap();
+    doc.add_occurrence(cap, part, solidcraft_doc::IDENTITY).unwrap();
+    // Duplicate occurrence labels exercise the world's disambiguated names.
+    for child in doc.occurrences.iter_mut().filter(|o| o.component == cap) {
+        child.name = "Cap".into();
+    }
+    let whole = run(&mut s, "inspect.measure", json!({"names_only": true}));
+    let expected = whole["bodies"].as_array().unwrap();
+    assert_eq!(expected.len(), 1 + 2 + 2 * 2 * 2);
+    assert_eq!(run(&mut s, "inspect.measure", json!({"count_only": true})), json!({"body_count": expected.len()}));
+    for offset in 0..=expected.len() {
+        let end = (offset + 3).min(expected.len());
+        let page = run(&mut s, "inspect.measure", json!({"names_only": true, "limit": 3, "offset": offset}));
+        assert_eq!(page["bodies"].as_array().unwrap(), &expected[offset..end]);
+        assert_eq!(page["truncated"], end < expected.len());
+        assert!(page.get("warnings").is_none());
+    }
+}
+
+#[test]
+fn measure_keeps_the_bounded_walk_on_a_cycle_or_body_count_overflow() {
+    let mut s = repeated_block(&[1]);
+    let doc = s.doc_mut();
+    let mut cycle = doc.occurrences[0].clone();
+    cycle.id += 100;
+    cycle.parent = cycle.component;
+    doc.occurrences.push(cycle);
+    let last = solidcraft_doc::MAX_PLACEMENT_DEPTH;
+    let page = run(&mut s, "inspect.measure", json!({"names_only": true, "offset": last, "limit": 1}));
+    assert_eq!(page["body_count"], last + 1);
+    assert_eq!(page["bodies"].as_array().unwrap().len(), 1);
+    assert!(page["warnings"][0].as_str().unwrap().contains("left out"));
+    // 10^20 exceeds even a 64-bit body count. Keep the original walk's partial count.
+    let mut overflow = repeated_block(&[10; 20]);
+    let count = run(&mut overflow, "inspect.measure", json!({"count_only": true}));
+    assert!(count["body_count"].as_u64().unwrap() < 100_000);
+    assert_eq!(count["warnings"], page["warnings"]);
+}
+
 /// The same for a body moved into a component after it was made.
 #[test]
 fn split_body_piece_of_a_body_moved_into_a_component_stays_there() {

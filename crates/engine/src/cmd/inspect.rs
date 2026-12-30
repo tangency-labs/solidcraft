@@ -61,6 +61,8 @@ pub(super) mod appearance_gestures;
 #[path = "body_features.rs"]
 mod body_features;
 
+mod body_page;
+
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("inspect.classify_points", "Classify Points", crate::checked!("inspect.classify_points", classify_points))
         .icon("inspect")
@@ -132,7 +134,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo().read_only()
         .contract(&MEASURE_CONTRACT)
         .output(output_schema_for::<MeasureResult>)
-        .params("bodies?: [names] (default all), or body?: name for one; within?: {min:[x,y,z], max:[x,y,z]} (world mm); mode?: intersects|inside (default intersects, includes touching); names_only?: bool (each world body's name and its definition's, nothing measured); count_only?: bool (only body_count of matching bodies, nothing listed or measured); summary?: bool (per body only name, volume_mm3, bbox, faces and closed, plus total.volume_mm3 and total.bbox); limit?: integer (>=1, page the bodies list, adding offset and truncated while body_count keeps the total matching count and total sums the page); offset?: integer (>=0, skip this many matching bodies first) → closed per body; volume_mm3, center_of_mass, density_g_cm3 and mass_g only for closed, consistently oriented bodies (mass_g 0 for a body left out of the mass, body.mass); area, bbox and counts for all; total.bbox is the union of measured body boxes in the page (omitted when none); total.open_bodies_skipped counts bodies excluded from volume/mass totals; unmeasured_bodies?: [{body, reason}] and warnings? name bodies that could not be measured at all (left out of every total); warnings? also says when an assembly deeper than 64 levels or with more than 100000 placements leaves bodies out of body_count and the totals; or items: [1-2 selections, or 3-64 round edges or cylinder faces with parallel axes] (face/edge: type, body, and point on it or index from model.faces/model.edges, or both) → length/area/volume; a face's perimeter_mm, with outer_perimeter_mm and inner_perimeter_mm on a flat face with holes; area_moments of a flat face {centroid, x_axis, y_axis, ixx_mm4, iyy_mm4, ixy_mm4} about its centroid, with a straight edge along the face as the second item the X axis runs along that edge; diameter, radius, circumference or arc_length/angle_deg of circles, arcs and cylinders; slot sizes; min (distance_mm, from, to), max, center_distance (centre to centre, or from an axis) and angle; part_offsets for two faces on one placed part (path, name and signed delta, max_delta or center_delta in its axes, mm); three or more round items (a row of holes, a bolt circle): spacing {pattern: line|circle|none, order, gaps (centre to centre, in order along the row or round the circle), span, even, pitch, odd_gaps, and for a circle pcd, pcd_center, angle_deg}"),
+        .params("bodies?: [names] (default all), or body?: name for one; within?: {min:[x,y,z], max:[x,y,z]} (world mm); mode?: intersects|inside (default intersects, includes touching); names_only?: bool (each world body's name and its definition's, nothing measured); count_only?: bool (only body_count of matching bodies, nothing listed or measured); summary?: bool (per body only name, volume_mm3, bbox, faces and closed, plus total.volume_mm3 and total.bbox); limit?: integer (>=1, page the bodies list, adding offset and truncated while body_count keeps the total matching count and total sums the page); offset?: integer (>=0, skip this many matching bodies first) → closed per body; volume_mm3, center_of_mass, density_g_cm3 and mass_g only for closed, consistently oriented bodies (mass_g 0 for a body left out of the mass, body.mass); area, bbox and counts for all; total.bbox is the union of measured body boxes in the page (omitted when none); total.open_bodies_skipped counts bodies excluded from volume/mass totals; unmeasured_bodies?: [{body, reason}] and warnings? name bodies that could not be measured at all (left out of every total); unfiltered count_only and names_only with limit can include placements beyond the geometry walk; large name pages can be shortened to limit memory use (advance offset by the returned length); warnings? also says when the geometry walk can leave bodies out of measurements, or the count itself is incomplete; or items: [1-2 selections, or 3-64 round edges or cylinder faces with parallel axes] (face/edge: type, body, and point on it or index from model.faces/model.edges, or both) → length/area/volume; a face's perimeter_mm, with outer_perimeter_mm and inner_perimeter_mm on a flat face with holes; area_moments of a flat face {centroid, x_axis, y_axis, ixx_mm4, iyy_mm4, ixy_mm4} about its centroid, with a straight edge along the face as the second item the X axis runs along that edge; diameter, radius, circumference or arc_length/angle_deg of circles, arcs and cylinders; slot sizes; min (distance_mm, from, to), max, center_distance (centre to centre, or from an axis) and angle; part_offsets for two faces on one placed part (path, name and signed delta, max_delta or center_delta in its axes, mm); three or more round items (a row of holes, a bolt circle): spacing {pattern: line|circle|none, order, gaps (centre to centre, in order along the row or round the circle), span, even, pitch, odd_gaps, and for a circle pcd, pcd_center, angle_deg}"),
     CommandSpec::new("document.inspect", "Inspect Design", crate::checked!("document.inspect", inspect))
         .icon("inspect")
         .noundo().read_only()
@@ -458,6 +460,14 @@ fn measure(s: &mut Session, p: &Value) -> Result<Value> {
     let limit = read_limit(p.get("limit")).map_err(|e| bad(cmd, e))?;
     let offset = read_offset(p.get("offset")).map_err(|e| bad(cmd, e))?;
     let want = measured_names(p, cmd)?;
+    let count_only = bool_(p, "count_only").unwrap_or(false);
+    let names_only = bool_(p, "names_only").unwrap_or(false);
+    // The number and names of placed bodies need neither transformed geometry nor a full list
+    // of placements. A box or a specific world name still needs the world we can measure.
+    if !s.doc.occurrences.is_empty() && want.is_empty() && region.is_none() && (count_only || (names_only && limit.is_some())) {
+        let measured = body_page::measure(&s.doc, &s.model.state(), if count_only { None } else { limit }, offset.unwrap_or(0));
+        return typed_reply(cmd, MeasureResult { measured, param_warnings: Vec::new() });
+    }
     // The world has the bodies of the placements the walk reaches: in a design placing more than
     // it walks (#34440), all of them, or all within a box, are not every body the design has.
     // Said, so that the count and totals are not taken for the whole design's. Bodies named one
@@ -496,7 +506,7 @@ fn measure(s: &mut Session, p: &Value) -> Result<Value> {
         }
         selected = matches;
     }
-    if bool_(p, "count_only").unwrap_or(false) {
+    if count_only {
         return typed_reply(
             cmd,
             MeasureResult {
@@ -516,7 +526,7 @@ fn measure(s: &mut Session, p: &Value) -> Result<Value> {
     let page = &selected[start..end];
     let page_offset = paged.then_some(req_offset);
     let truncated = paged.then_some(end < total_bodies);
-    if bool_(p, "names_only").unwrap_or(false) {
+    if names_only {
         let bodies: Vec<_> = page.iter().map(|b| BodyName { name: b.name.clone(), definition: b.definition_name().to_string() }).collect();
         let measured = Measured::Names(BodyNames { body_count: total_bodies, bodies, offset: page_offset, truncated, warnings: walk_warnings });
         return typed_reply(cmd, MeasureResult { measured, param_warnings: Vec::new() });
