@@ -348,7 +348,7 @@ fn studies_traces_and_drive_targets_shift_with_the_value() {
     };
     let same_trace = |plain: &Session, zeroed: &Session| {
         let (a, b) = (wire(plain), wire(zeroed));
-        assert!(!a.is_empty() && a.len() == b.len() && a.iter().zip(&b).all(|(a, b)| a.dist(*b) < 1e-6), "{a:?}\n{b:?}");
+        assert!(!a.is_empty() && a.len() == b.len() && a.iter().zip(&b).all(|(a, b)| (*a - *b).length() < 1e-6), "{a:?}\n{b:?}");
     };
     same_trace(&plain, &zeroed);
     for far in ["50 mm", "70 mm"] {
@@ -386,7 +386,7 @@ fn a_feature_that_reads_the_value_is_named_and_rebuilds() {
     let names: Vec<&str> = r["rebuilds"].as_array().unwrap().iter().filter_map(|f| f["name"].as_str()).collect();
     assert_eq!(names.len(), 1, "{r}");
     assert!(near(height(&s), 13.0), "{}", height(&s));
-    assert!(place(&s, "Arm", Vec3::ZERO).dist(arm_at) < 1e-9);
+    assert!((place(&s, "Arm", Vec3::ZERO) - arm_at).length() < 1e-9);
     run(&mut s, "edit.undo", json!({}));
     assert!(near(height(&s), 35.0) && s.undo.len() == steps);
 }
@@ -407,7 +407,7 @@ fn a_value_that_places_another_part_is_refused() {
         // The reader's own zero is free to set: nothing reads it.
         let at = place(&s, "Slide", Vec3::ZERO);
         run(&mut s, "joint.set_zero", json!({"joint": "Slide"}));
-        assert!(place(&s, "Slide", Vec3::ZERO).dist(at) < 1e-9);
+        assert!((place(&s, "Slide", Vec3::ZERO) - at).length() < 1e-9);
     }
 }
 
