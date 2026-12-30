@@ -240,7 +240,12 @@ const DIGESTS: &[(&str, &str)] = &[
     ("solidcore/crates/solidcore-step/tests/fixtures/rounded-cube-conic-corners.step", "bf4bf6835be3e886"),
     ("solidcore/crates/solidcore-step/tests/fixtures/ruled-spline-patch-reparametrised.step", "2ab4b20e67da1d6a"),
     ("solidcore/crates/solidcore-step/tests/fixtures/stepped_tapered_hole.step", "dfba907fbd37efb2"),
-    ("solidcore/crates/solidcore-step/tests/fixtures/u-section-loft-half-circle-rims.step", "ce59dba4e23d0950"),
+    // #43086: restoring the unflattened start tangent before subdividing a boundary drop span
+    // removes a 2.97e-17 drift in u on three control points (#200-#202) of pcurve #301 along the
+    // u = 0 boundary of loft surface #197 (2.96555327875108e-17 -> 0.0). Every other line of the
+    // export (all 3D geometry, topology, and #8 uncertainty 2.000000000391887e-5) is unchanged,
+    // and the body keeps volume 11974.981073565323 mm^3 and area 3161.642035583259 mm^2.
+    ("solidcore/crates/solidcore-step/tests/fixtures/u-section-loft-half-circle-rims.step", "2103b90ed225832f"),
     ("tests/kernel-cases/import/1721-closed-bspline-tube-face/input.step", "f55e475a97e6fc98"),
     ("tests/kernel-cases/import/2043-outer-bound-opposing-surface-sense/input.step", "a4b0fec26512f855"),
     ("tests/kernel-cases/import/258-cone-point-vertex/input.step", "cffc334cd839f926"),
