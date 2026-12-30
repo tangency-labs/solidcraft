@@ -133,6 +133,8 @@ fn schemas_and_the_key_check_agree() {
             "join_profile_arcs",
             "join_profile_curves",
             "keep_removed",
+            "length",
+            "length_at",
             "name",
             "new_component",
             "operation",

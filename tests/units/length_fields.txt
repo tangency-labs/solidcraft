@@ -1572,6 +1572,16 @@ solid.revolve .axis<RevolveAxis>.origin<PointExpr3>.y LengthExpr
 solid.revolve .axis<RevolveAxis>.origin<PointExpr3>.z LengthExpr
 solid.revolve .axis<RevolveAxis>.origin<PointExpr3>[] LengthExpr
 solid.revolve .face Point3
+solid.revolve .length LengthExpr
+solid.revolve .length_at<GeoRef>.edge Point3
+solid.revolve .length_at<GeoRef>.face Point3
+solid.revolve .length_at<GeoRef>.plane<Plane>.origin PointExpr3
+solid.revolve .length_at<GeoRef>.plane<Plane>.origin<PointExpr3>.x LengthExpr
+solid.revolve .length_at<GeoRef>.plane<Plane>.origin<PointExpr3>.y LengthExpr
+solid.revolve .length_at<GeoRef>.plane<Plane>.origin<PointExpr3>.z LengthExpr
+solid.revolve .length_at<GeoRef>.plane<Plane>.origin<PointExpr3>[] LengthExpr
+solid.revolve .length_at<GeoRef>.point Point3
+solid.revolve .length_at<GeoRef>.vertex Point3
 solid.revolve .profiles<Profiles>[].point Point2
 solid.revolve .to Point3
 solid.revolve .to.face Point3
