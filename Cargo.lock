@@ -6957,6 +6957,7 @@ dependencies = [
  "solidcraft-icon-svg",
  "solidcraft-io",
  "solidcraft-kernel",
+ "solidcraft-kernel-probe",
  "solidcraft-panel-layout",
  "solidcraft-profile",
  "solidcraft-render",

@@ -476,7 +476,7 @@ impl ModelBody {
         // check here: only features that never cut this way record it (`takes_unchecked_build`).
         let key = recipe_of(tools).filter(|_| matches!(self.made, crate::lineage::Made::Before)).map(|recipe| {
             let mut h = std::collections::hash_map::DefaultHasher::new();
-            (recipe, bop == BoolOp::Cut, &self.name, validation.id(), certify_digest(kernel::rigor::rigor())).hash(&mut h);
+            (recipe, bop == BoolOp::Cut, &self.name, validation.id(), build_digest(kernel::rigor::rigor())).hash(&mut h);
             h.finish()
         });
         let known = key.and_then(|k| self.cuts.lock().ok().and_then(|cuts| cuts.iter().find(|c| c.key == k).cloned()));
@@ -1453,12 +1453,12 @@ impl ModelBody {
                 return None;
             }
             let body = self.clone();
-            let started = kernel::kernel_thread("plan-mesh").spawn(move || {
+            let started = kernel::kernel_thread("plan-mesh").spawn(kernel::held_kernel::carrying(move || {
                 let _ = body.plan_mesh_at(q);
                 if let Ok(mut warming) = WARMING.lock() {
                     warming.retain(|k| *k != key);
                 }
-            });
+            }));
             if started.is_ok() {
                 warming.push(key);
                 return None;
@@ -5735,11 +5735,11 @@ pub struct Model {
     /// The context an import was read in by the last `evaluate`, without the design's components
     /// ([`shared_context_digest`]).
     shared_context: u64,
-    /// The Certify geometry digest of the results now held ([`certify_digest`]). A feature's
+    /// The rigor and kernel digest of the results now held ([`build_digest`]). A feature's
     /// fingerprint does not include it. Other changes to [`context`] stay on the cache key and
     /// on the features that read them; dropping every result when those change rebuilds bodies
     /// whose inputs did not change.
-    certify_at: u64,
+    build_at: u64,
     /// The last active result of each feature hidden by the history marker, with its document
     /// context and reached-component digest. These share the existing states, so rolling back does
     /// not surrender them to the bounded cache. A result leaves this map when its feature is active
@@ -8683,12 +8683,25 @@ fn feature_rigor(doc: &Document, _f: &Feature) -> kernel::rigor::Rigor {
 /// when certified (how every evaluation before the setting certified, so its results and saved
 /// caches stand), so a result built with the proofs is never taken for one built without them,
 /// nor the reverse.
-pub(crate) fn certify_digest(rigor: kernel::rigor::Rigor) -> u64 {
+fn certify_digest(rigor: kernel::rigor::Rigor) -> u64 {
     if rigor == kernel::rigor::Rigor::Certified {
         return 0;
     }
     let mut h = std::collections::hash_map::DefaultHasher::new();
     ("certify geometry", "off").hash(&mut h);
+    h.finish()
+}
+
+/// What makes this thread's bodies, for the context digest: the rigor ([`certify_digest`]) and,
+/// when it is not solidcore alone, the kernel asked for them (the design's own or the program's,
+/// [`crate::kernel_stamp::KernelKey`]). A result of one kernel is never taken for another's.
+pub(crate) fn build_digest(rigor: kernel::rigor::Rigor) -> u64 {
+    let made_by = crate::kernel_stamp::KernelKey::here();
+    if made_by.is_solidcore() {
+        return certify_digest(rigor);
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    ("kernel route", certify_digest(rigor), made_by).hash(&mut h);
     h.finish()
 }
 
@@ -14462,10 +14475,11 @@ impl Model {
 
     /// Re-evaluate the document, reusing results up to the first changed feature. The kernel
     /// work runs at the rigor of the design's "Certify geometry" ([`Document::certify_geometry`],
-    /// as the application's policy reads it: [`kernel::rigor::for_design`]).
+    /// as the application's policy reads it: [`kernel::rigor::for_design`]), on the design's kernel
+    /// ([`Document::runs_on`]).
     pub fn evaluate(&mut self, doc: &Document) {
         let rigor = kernel::rigor::for_design(doc.certify_geometry);
-        kernel::with_rigor(rigor, || self.evaluate_at(doc, rigor));
+        doc.runs_on.run(|| kernel::with_rigor(rigor, || self.evaluate_at(doc, rigor)));
         // An import with no result now (its evaluation was stopped or failed, or it is suppressed)
         // keeps what it had for the next one.
         let results = &self.results;
@@ -14489,7 +14503,8 @@ impl Model {
         self.import_digests.last.extend(from.last_imports());
     }
 
-    /// [`Model::evaluate`] at `rigor`, which the calling thread's kernel work already runs at.
+    /// [`Model::evaluate`] at `rigor`, which the calling thread's kernel work already runs at, on
+    /// the design's kernel.
     fn evaluate_at(&mut self, doc: &Document, rigor: kernel::rigor::Rigor) {
         // A model that only shows another build's state is replaced, never evaluated.
         if self.shown_only {
@@ -14556,9 +14571,9 @@ impl Model {
         // read once: the context, the fingerprints and the model's record agree
         let heal = kernel::heals_tolerance_defects();
         self.heal_off = !heal;
-        let certify = certify_digest(rigor);
-        let base_ctx = context_digest(doc, &base_vals) ^ validation_digest(validation) ^ heal_digest(heal) ^ certify;
-        let base_shared_ctx = shared_context_digest(doc, &base_vals) ^ validation_digest(validation) ^ heal_digest(heal) ^ certify;
+        let build = build_digest(rigor);
+        let base_ctx = context_digest(doc, &base_vals) ^ validation_digest(validation) ^ heal_digest(heal) ^ build;
+        let base_shared_ctx = shared_context_digest(doc, &base_vals) ^ validation_digest(validation) ^ heal_digest(heal) ^ build;
         // The context the results already on the model were built at, before this pass replaces it.
         // A feature rolled behind the history marker keeps that context with its result.
         let previous_context = self.context;
@@ -14572,13 +14587,14 @@ impl Model {
         let mut held_synced = false;
         self.context = base_ctx;
         self.shared_context = base_shared_ctx;
-        // Certify geometry is not part of a feature's fingerprint. Reusing the results after it
-        // changes would keep a fast blend's unchecked faces once it is on, and would skip naming
-        // them when it is turned off. A model that has not been evaluated yet has nothing to reuse.
-        if !self.results.is_empty() && self.certify_at != certify {
+        // Certify geometry and the kernel are not part of a feature's fingerprint. Reusing the
+        // results after either changes would keep a fast blend's unchecked faces once it is on,
+        // skip naming them when it is turned off, and mix two kernels' bodies in one design. A
+        // model that has not been evaluated yet has nothing to reuse.
+        if !self.results.is_empty() && self.build_at != build {
             reuse = false;
         }
-        self.certify_at = certify;
+        self.build_at = build;
         // Components are stamped on bodies as they are built; kept results built before the design
         // recorded a body elsewhere do not stand.
         let stamps = Stamps::since(self.stamped_records.as_ref(), &doc.body_components);
@@ -14752,7 +14768,7 @@ impl Model {
                 }
                 let eval_doc: &Document = stepper.as_ref().map_or(doc, CaptureStepper::doc);
                 let step_eval = if has_driven {
-                    let pass = validation_digest(validation) ^ heal_digest(heal) ^ certify;
+                    let pass = validation_digest(validation) ^ heal_digest(heal) ^ build;
                     Some(DrivenStep::at(&mut driven_step, eval_doc, i, &state, &param_defs, &driven_meta, pass))
                 } else {
                     None
@@ -42978,6 +42994,28 @@ fn merged_pieces_resolved(doc: &Document, st: &ModelState, f: &Feature) -> Optio
 /// Evaluate one feature into its scratch state; the caller commits it only after validation.
 #[allow(clippy::too_many_arguments)]
 fn eval_feature(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    f: &Feature,
+    st: &mut ModelState,
+    warning: &mut Option<String>,
+    import_report: &mut Option<Arc<kernel::ImportReport>>,
+    repair: &mut Option<Arc<kernel::RepairReport>>,
+    heal: bool,
+    prepared_meshes: Option<&PreparedMeshImport>,
+    prepared_import: Option<&parallel::PreparedImport>,
+    previous_import: Option<(&ImportLayout, &FeatureResult)>,
+    history: &ReplayHistory<'_>,
+    sources: Option<&SourceStates>,
+) -> Result<()> {
+    let before = crate::kernel_stamp::BodiesBefore::of(&st.bodies);
+    eval_feature_on_any(doc, vals, f, st, warning, import_report, repair, heal, prepared_meshes, prepared_import, previous_import, history, sources)?;
+    before.none_changed_hands(f, &st.bodies)
+}
+
+/// [`eval_feature`], whichever kernel its bodies are of.
+#[allow(clippy::too_many_arguments)]
+fn eval_feature_on_any(
     doc: &Document,
     vals: &BTreeMap<String, Value>,
     f: &Feature,
