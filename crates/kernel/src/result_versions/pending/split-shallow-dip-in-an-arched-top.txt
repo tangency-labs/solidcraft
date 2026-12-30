@@ -1,1 +1,0 @@
-split: a tool that dips up to 0.005 mm into an arched spline top splits it there (tangency-labs/solidcore#3802)
