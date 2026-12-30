@@ -408,6 +408,7 @@ mod model_selection;
 pub(crate) mod motion;
 mod motion_simulate;
 pub mod motion_warm;
+pub(crate) mod named_picks;
 mod named_selection;
 mod net_edits;
 mod notes;
