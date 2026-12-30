@@ -27332,6 +27332,9 @@ fn loft_end_draft(doc: &Document, st: &ModelState, sketch: u64) -> LoftEndDraft 
     LoftEndDraft::Angle(draft.unwrap_or(0.0))
 }
 
+/// Why tools run to a To object make no body ([`trim_to_body`]).
+const NOTHING_BEFORE_TO: &str = "nothing lies between the profile and the To object";
+
 /// The tool bodies a feature adds or removes (extrude, revolve, primitives), in the current state.
 /// `to_body` is the bodies the To Object extents run to (an extrude: one per side), when found.
 #[allow(clippy::too_many_arguments)]
@@ -28195,8 +28198,9 @@ fn feature_tools_with_constructor(
             if let Some(bi) = curved
                 && let Some(tb) = tst.bodies.get(bi)
             {
-                let m = tb.mesh();
-                let mut hs: Vec<f64> = m.positions.iter().map(|q| (*q - ss.plane.origin).dot(n) - off).collect();
+                // The target's exact box says how far it reaches: never short of the body, and the
+                // tool is cut back, so past it does no harm.
+                let mut hs: Vec<f64> = kernel::box_levels(&tb.body, &ss.plane)?.map(|level| level - off).to_vec();
                 // A flat face at a slant: where its plane, extended past the face, lies over the
                 // profiles too, so a profile that overhangs the face still reaches it.
                 if let Some(slope) = to_face.and_then(|face| slanted_plane(&tst, face, n)) {
@@ -28599,13 +28603,18 @@ fn feature_tools_with_constructor(
                     v - axis_w * v.dot(axis_w)
                 };
                 let u0 = flat(c);
-                let angle_of = |q: Vec3| {
-                    let v = flat(q);
-                    let a = angle_axis.dot(u0.cross(v)).det_atan2(u0.dot(v));
-                    if a < 0.0 { a + std::f64::consts::TAU } else { a }
-                };
-                let far = tb.mesh().positions.iter().map(|q| angle_of(*q)).fold(0.0, f64::max);
+                let far = kernel::farthest_turn_about(&tb.body, origin_w, angle_axis, c)?;
                 let sweep = (far + 0.05).min(std::f64::consts::TAU - 1e-3);
+                // Near the axis both ends of the tool come within the start's tolerance. So a point
+                // nearer by angle to the far end than to the profile counts for no side below: a
+                // piece that only has the far end does not start at the profile.
+                let sides = cad_geom::affine::frame_axes(angle_axis.into(), u0.into());
+                let flat = |q: Vec3| {
+                    let along = |way: [f64; 3]| cad_geom::affine::distance_along(origin_w.into(), way, q.into());
+                    let turned = sides.map(|[back, out]| (-along(back)).det_atan2(along(out)));
+                    let starts = turned.is_some_and(|a| a <= 0.5 * sweep && a >= 0.5 * (sweep - std::f64::consts::TAU));
+                    if starts { flat(q) } else { Vec3::ZERO }
+                };
                 let bodies = revolve(&ss.plane, regions, o, d, sweep)?;
                 let tools = regions.iter().zip(bodies).map(|(r, body)| tool(r, body, None)).collect();
                 let n = ss.plane.normal();
@@ -28613,19 +28622,32 @@ fn feature_tools_with_constructor(
                 let tol_side = |q: Vec3| if flat(q).dot(u0) > 1e-6 * u0.len() { ((q - ss.plane.origin).dot(n)).abs() } else { f64::MAX };
                 trim_to_body(tools, tb, tol_side, trim_operand)
             };
-            if *convention == crate::RevolveConvention::LegacyAxisStart
-                && let Some(tb) = curved_body
-            {
-                return build_curved(&regions, -axis_w, tb);
+            // Either convention starts such a turn at the profile, and the kernel turns each profile
+            // about the axis' own sense for it, whichever way the axis was picked.
+            if let Some(tb) = curved_body {
+                let mut out = Vec::new();
+                let mut nothing = None;
+                for region in &regions {
+                    let rotation_axis = kernel::canonical_revolve_axis(&ss.plane, region, o, d)?;
+                    match build_curved(std::slice::from_ref(region), rotation_axis, tb) {
+                        Ok(made) => out.extend(made),
+                        // An older design leaves out a profile that lies in the target, as long as
+                        // another one makes a body.
+                        Err(DocError::Invalid(why)) if *convention == crate::RevolveConvention::LegacyAxisStart && why == NOTHING_BEFORE_TO => {
+                            nothing = Some(DocError::Invalid(why));
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                return match nothing {
+                    Some(e) if out.is_empty() => Err(e),
+                    _ => Ok(out),
+                };
             }
             if *convention == crate::RevolveConvention::SketchNormal {
                 let mut out = Vec::new();
                 for (region, region_extent) in regions.iter().zip(&region_extents) {
                     let rotation_axis = kernel::canonical_revolve_axis(&ss.plane, region, o, d)?;
-                    if let Some(tb) = curved_body {
-                        out.extend(build_curved(std::slice::from_ref(region), rotation_axis, tb)?);
-                        continue;
-                    }
                     let bodies = revolve(&ss.plane, std::slice::from_ref(region), o, d, region_extent.sweep)?;
                     let turn = region_extent.start;
                     let m = crate::rigid(Vec3::ZERO, origin_w, rotation_axis, turn);
@@ -41302,7 +41324,7 @@ fn trim_to_body(
         }
     }
     if out.is_empty() {
-        return Err(DocError::Invalid("nothing lies between the profile and the To object".into()));
+        return Err(DocError::Invalid(NOTHING_BEFORE_TO.into()));
     }
     Ok(out)
 }

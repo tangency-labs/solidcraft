@@ -21399,6 +21399,214 @@ fn a_circle_extruded_with_a_45_degree_inward_taper_closes_to_a_cone() {
     assert!(rel(volume(&mut s), 9000.0 + 9.0 * PI) < 1e-6, "{}", volume(&mut s));
 }
 
+/// An extrude To a ball asks the ball's exact box how far to run, not its display mesh (#42580). A circle of radius 4 runs to a ball of radius 10 whose centre is 20 straight above
+/// the circle's, so the post is as tall as 20 - √(100 - r²) at the radius r from its middle:
+/// ∫ 2πr (20 - √(100 - r²)) dr from 0 to 4 = 320π - 2π/3 (1000 - 84√84) mm³. On a plane that leans by the
+/// 3-4-5 triangle it is the same post, turned.
+#[test]
+fn an_extrude_to_a_ball_runs_out_by_its_exact_box() {
+    let want = 320.0 * PI - 2.0 * PI / 3.0 * (1000.0 - 84.0 * 84_f64.sqrt());
+    for (x_dir, centre, near) in [([1.0, 0.0, 0.0], [0.0, 0.0, 20.0], [0.0, 0.0, 10.0]), ([0.8, 0.0, -0.6], [12.0, 0.0, 16.0], [6.0, 0.0, 8.0])] {
+        let mut s = Session::default();
+        run(&mut s, "solid.sphere", json!({"radius": 10, "center": centre, "body_name": "Ball"}));
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": x_dir, "y_dir": [0, 1, 0]}, "name": "P"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 4}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "P", "to": near, "operation": "new", "body_name": "Post"}));
+        let post = volume(&mut s) - 4000.0 * PI / 3.0;
+        assert!(rel(post, want) < 1e-6, "{x_dir:?}: {post} {want}");
+    }
+}
+
+/// A revolve To a ball turns 0.05 rad past the farthest the ball itself reaches round the axis, not
+/// its display mesh (#42580). The ball, of radius 5, has its centre 10 from the axis Z and 90° on from
+/// the profile, so it reaches 90° + asin(5/10) = 2π/3. The profile, x 2 to 18 and z -8 to 8, is larger
+/// than the ball all round, so what is kept goes on past it to the end of the turn, with the ball's
+/// room in it: (18² - 2²)/2 · 16 (2π/3 + 0.05) - 4π/3 · 5³ mm³.
+#[test]
+fn a_revolve_to_a_ball_turns_past_the_ball_itself() {
+    let (_, towards_y) = revolve_reference_ring();
+    let side = if towards_y { 1.0 } else { -1.0 };
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "S"}));
+    run(&mut s, "sketch.line", json!({"points": [[2, -8], [18, -8], [18, 8], [2, 8]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.sphere", json!({"radius": 5, "center": [0, side * 10.0, 0], "body_name": "Ball"}));
+    let ball = volume(&mut s);
+    run(&mut s, "solid.revolve", json!({"sketch": "S", "axis": "Z", "to": [5, side * 10.0, 0], "operation": "new"}));
+    let made = volume(&mut s) - ball;
+    let want = 160.0 * 16.0 * (2.0 * PI / 3.0 + 0.05) - 500.0 * PI / 3.0;
+    assert!(rel(made, want) < 1e-6, "{made} {want}");
+}
+
+/// A revolve To a cylinder across its own start, which the profile only meets from behind, goes round to
+/// it (#42580). The cylinder, of radius 5, has its centre 10 from the axis Z at 350°, so it reaches from
+/// 320° past the start to 20°, and its seam is at 18°. At the radius r from Z it begins at
+/// 350° - acos((r² + 10² - 5²) / 20 r). The profile, x 14.7 to 14.9 and z -2 to 2, is just outside it at
+/// the start and first meets it at 341.9° to 345.3°: 4 ∫ r (350° - acos(…)) dr mm³.
+#[test]
+fn a_revolve_to_a_cylinder_across_its_start_goes_round_to_it() {
+    let (_, towards_y) = revolve_reference_ring();
+    let side = if towards_y { 1.0 } else { -1.0 };
+    let centre = 350_f64.to_radians();
+    let on = |r: f64, z: f64| [r * centre.det_cos(), side * r * centre.det_sin(), z];
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": {"origin": on(10.0, -6.0), "x_dir": [0, side, 0], "y_dir": [-side, 0, 0]}, "name": "C"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 5}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "C", "distance": 12, "operation": "new", "body_name": "Round"}));
+    let round = volume(&mut s);
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "S"}));
+    run(&mut s, "sketch.line", json!({"points": [[14.7, -2], [14.9, -2], [14.9, 2], [14.7, 2]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch": "S", "axis": "Z", "to": on(15.0, 0.0), "operation": "new"}));
+    let made = volume(&mut s) - round;
+    // Simpson's rule over 200 steps.
+    let ring = |r: f64| 4.0 * r * (centre - ((r * r + 75.0) / (20.0 * r)).det_acos());
+    let step = 0.2 / 200.0;
+    let weight = |k: u32| {
+        if k == 0 || k == 200 {
+            1.0
+        } else if k % 2 == 1 {
+            4.0
+        } else {
+            2.0
+        }
+    };
+    let want = (0..=200).map(|k| weight(k) * ring(14.7 + step * f64::from(k))).sum::<f64>() * step / 3.0;
+    assert!(rel(made, want) < 1e-6, "{made} {want}");
+}
+
+/// A revolve To a cylinder that holds the axis makes one body: what lies past the cylinder ends just
+/// behind the profile's plane, and is not at its start (#42580). The cylinder, of radius 20, has its
+/// centre `off` from the axis. At an angle a from that centre its wall is off cos a + √(20² - off² sin² a)
+/// from the axis, so the profile, 25 wide and 4 high, is past it down to
+/// cos a = (25² + off² - 20²)/(2 · 25 off), and the volume is 4 ∫ (25² - wall²)/2 da.
+#[test]
+fn a_revolve_to_a_cylinder_round_its_axis_makes_one_body() {
+    let volume_from = |off: f64, from: f64| {
+        let end = ((225.0 + off * off) / (50.0 * off)).det_acos();
+        let step = (from - end) / 2000.0;
+        let at = |k: u32| {
+            let a = end + step * f64::from(k);
+            let wall = off * a.det_cos() + (400.0 - off * off * a.det_sin() * a.det_sin()).sqrt();
+            2.0 * (625.0 - wall * wall)
+        };
+        // Simpson's rule.
+        (0..1000).map(|k| at(2 * k) + 4.0 * at(2 * k + 1) + at(2 * k + 2)).sum::<f64>() * step / 3.0
+    };
+    // The body made with the cylinder's centre `off` from the axis, `angle` from the profile's side.
+    let made = |convention: &str, side: f64, off: f64, angle: f64| {
+        let (c, z) = (side * angle.det_cos(), angle.det_sin());
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"base": [off * c, off * z, -40], "axis": [0, 0, 1], "radius": 20, "height": 80, "body_name": "Round"}));
+        let round = volume(&mut s);
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "S"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, -2], [side * 25.0, -2], [side * 25.0, 2], [0, 2]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        // To the cylinder's point farthest from the axis.
+        let to = [(off + 20.0) * c, (off + 20.0) * z, 0.0];
+        run(&mut s, "solid.revolve", json!({"sketch": "S", "axis": "y", "to": to, "operation": "new", "convention": convention}));
+        assert_eq!(s.model.state().bodies.len(), 2, "{convention} {side} {off} {angle}");
+        volume(&mut s) - round
+    };
+    for (convention, side) in [("sketch_normal", 1.0), ("sketch_normal", -1.0), ("legacy_axis_start", 1.0), ("legacy_axis_start", -1.0)] {
+        // Mirrored, the centre is met after 135° one way and after 225° the other.
+        let mut both = [135_f64, 225.0].map(|a| made(convention, side, 16.0, a.to_radians()));
+        both.sort_by(f64::total_cmp);
+        for (made, from) in both.into_iter().zip([135_f64, 225.0]) {
+            let want = volume_from(16.0, from.to_radians());
+            assert!(rel(made, want) < 1e-6, "{convention} {side} {from}: {made} {want}");
+        }
+        // Here the wall is 0.1 from the axis at the start, and the piece there is kept.
+        let (made, want) = (made(convention, side, 19.9, PI), volume_from(19.9, PI));
+        assert!(rel(made, want) < 1e-6, "{convention} {side}: {made} {want}");
+    }
+}
+
+/// An older revolve To a cylinder leaves out a profile that lies inside it, and makes the others
+/// (#42580). The cylinder, of radius 20, has its centre 16 from the axis, 135° or 225° from the
+/// profiles' side, so its wall is 4 from the axis at the nearest: the profile up to 4 lies in it all the
+/// way round. The one from 10 to 25, 4 high, is past the wall from the start. The wall passes 10 where
+/// cos a = (10² + 16² - 20²)/(2 · 10 · 16) and 25 where cos a = (25² + 16² - 20²)/(2 · 25 · 16), a from the
+/// centre: the volume is 4 (25² - 10²)/2 per radian before that, and 4 ∫ (25² - wall²)/2 da between.
+#[test]
+fn an_older_revolve_to_a_cylinder_leaves_out_a_profile_inside_it() {
+    let (ten, end) = ((-44.0_f64 / 320.0).det_acos(), (481.0_f64 / 800.0).det_acos());
+    let step = (ten - end) / 2000.0;
+    let at = |k: u32| {
+        let a = end + step * f64::from(k);
+        let wall = 16.0 * a.det_cos() + (400.0 - 256.0 * a.det_sin() * a.det_sin()).sqrt();
+        2.0 * (625.0 - wall * wall)
+    };
+    // Simpson's rule.
+    let past_ten = (0..1000).map(|k| at(2 * k) + 4.0 * at(2 * k + 1) + at(2 * k + 2)).sum::<f64>() * step / 3.0;
+    let mut both = [135_f64, 225.0].map(|a| {
+        let a = a.to_radians();
+        let mut s = Session::default();
+        let base = [16.0 * a.det_cos(), 16.0 * a.det_sin(), -40.0];
+        run(&mut s, "solid.cylinder", json!({"base": base, "axis": [0, 0, 1], "radius": 20, "height": 80, "body_name": "Round"}));
+        let round = volume(&mut s);
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "S"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, -2], [4, -2], [4, 2], [0, 2]], "closed": true}));
+        run(&mut s, "sketch.line", json!({"points": [[10, -2], [25, -2], [25, 2], [10, 2]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        let to = [36.0 * a.det_cos(), 36.0 * a.det_sin(), 0.0];
+        run(
+            &mut s,
+            "solid.revolve",
+            json!({"sketch": "S", "profiles": "all", "axis": "y", "to": to, "operation": "new", "convention": "legacy_axis_start"}),
+        );
+        assert_eq!(s.model.state().bodies.len(), 2, "{a}");
+        volume(&mut s) - round
+    });
+    both.sort_by(f64::total_cmp);
+    for (made, from) in both.into_iter().zip([135_f64, 225.0]) {
+        let want = 1050.0 * (from.to_radians() - ten) + past_ten;
+        assert!(rel(made, want) < 1e-6, "{from}: {made} {want}");
+    }
+}
+
+/// A revolve To a cylinder turns the same with everything leaning by the 3-4-5 triangle as upright, with
+/// its profile on either side of the axis and in either convention (#42580). The cylinder, of radius 10,
+/// has its centre 30 from the axis and 90° or 270° on, so it reaches asin(10/30) past that. The profile,
+/// 10 to 50 from the axis and 4 high, passes beside it and ends 0.05 rad past it: 90° on that is
+/// (50² - 10²)/2 · 4 (π/2 + asin(1/3) + 0.05) - 4 · 10² π = 8154.40 mm³, and 270° on 23234.05 mm³.
+#[test]
+fn a_revolve_to_a_leaning_cylinder_turns_as_an_upright_one() {
+    let section = |s: &mut Session, x: [f64; 3], up: [f64; 3], p: f64| {
+        run(s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": x, "y_dir": up}, "name": "S"}));
+        run(s, "sketch.line", json!({"points": [[p * 10.0, 0], [p * 50.0, 0], [p * 50.0, 4], [p * 10.0, 4]], "closed": true}));
+        run(s, "sketch.finish", json!({}));
+    };
+    // Which way a turn about the sketch's own axis goes, from a quarter turn: the same way from
+    // either side of the axis, the sketch's normal.
+    let quarter = |p: f64| {
+        let mut probe = Session::default();
+        section(&mut probe, [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], p);
+        run(&mut probe, "solid.revolve", json!({"sketch": "S", "axis": "y", "angle": "90 deg"}));
+        let m = run(&mut probe, "inspect.measure", json!({}));
+        if m["bodies"][0]["bbox"]["max"][1].as_f64().unwrap() > 1.0 { 1.0 } else { -1.0 }
+    };
+    let on = quarter(1.0);
+    assert_eq!(on, quarter(-1.0));
+    for (x, up) in [([1.0, 0.0, 0.0], [0.0, 0.0, 1.0]), ([0.8, 0.0, -0.6], [0.6, 0.0, 0.8])] {
+        for (p, convention) in [(1.0, "sketch_normal"), (-1.0, "sketch_normal"), (1.0, "legacy_axis_start"), (-1.0, "legacy_axis_start")] {
+            for (side, turn) in [(on, 0.5 * PI), (-on, 1.5 * PI)] {
+                let want = 4800.0 * (turn + (1.0_f64 / 3.0).det_asin() + 0.05) - 400.0 * PI;
+                let at = |a: f64, h: f64| [a * x[0] + h * up[0], 30.0 * side, a * x[2] + h * up[2]];
+                let mut s = Session::default();
+                run(&mut s, "solid.cylinder", json!({"base": at(0.0, -10.0), "axis": up, "radius": 10, "height": 30, "body_name": "Round"}));
+                let round = volume(&mut s);
+                section(&mut s, x, up, p);
+                run(&mut s, "solid.revolve", json!({"sketch": "S", "axis": "y", "to": at(10.0, 2.0), "operation": "new", "convention": convention}));
+                let made = volume(&mut s) - round;
+                assert!(rel(made, want) < 1e-6, "{x:?} {p} {convention} {turn}: {made} {want}");
+            }
+        }
+    }
+}
+
 /// A tapered extrude To a curved face ends on that face, as an untapered one does (#15820),
 /// not on a flat cap where the profile's middle meets it. A circle r 4 on XY, with or without a
 /// hole r 1.5, up to a ball R 10 at z 20. A wall r(z) = r₀ + s·z (s = tan of the taper for the
