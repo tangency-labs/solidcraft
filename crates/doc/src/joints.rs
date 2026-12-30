@@ -2161,6 +2161,18 @@ fn axis_ref(doc: &Document, st: &ModelState, occurrence: u64, side: (u64, &[u64]
             }
         }
         AxisRef::Target(AxisTarget::Geo { geo }) => {
+            // An edge or a face is picked in the part's own coordinates, where a body of another
+            // part can have one at the same place: it is looked for on the part's own bodies first.
+            let own = matches!(geo, crate::construct::GeoRef::Edge { .. } | crate::construct::GeoRef::Face { .. }).then(|| {
+                let mut own = ModelState::default();
+                own.bodies = component_bodies(doc, st, comp).into_iter().cloned().collect();
+                own
+            });
+            let on_own = |own: &&ModelState| {
+                let ctx = crate::construct::Ctx { doc, vals: params.values(), st: own, depth: 0, component: comp };
+                crate::construct::line(&ctx, geo).is_ok()
+            };
+            let st = own.as_ref().filter(on_own).unwrap_or(st);
             let ctx = crate::construct::Ctx { doc, vals: params.values(), st, depth: 0, component: comp };
             let (origin, dir) = crate::construct::line(&ctx, geo)?;
             let offset = match geo {
