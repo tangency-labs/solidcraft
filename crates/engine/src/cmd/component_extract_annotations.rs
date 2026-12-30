@@ -161,7 +161,7 @@ impl Along<'_> {
                     return false;
                 }
                 let as_it_is = plane.clone();
-                let there = |controls: &ModelControls| found(&part.doc.resolve_model_controls(&part.model, &as_it_is, controls).0);
+                let there = |controls: &ModelControls| found(&part.doc.model_controls_status(&part.model, &as_it_is, controls));
                 plane.datums.retain(|datum| {
                     let kept = there(&datum.controls);
                     if !kept {
