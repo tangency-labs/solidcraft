@@ -49,37 +49,39 @@ pub(crate) fn show(app: &mut SolveApp, rows: &mut Rows<'_>, acts: &mut Actions) 
     let t = Tokens::get();
     rows.ui().add_space(t.space_4);
     picker(app, rows.ui());
-    if let Ok(drawing) = app.session.drawing("drawing.inspect").cloned() {
-        let key = format!("drawing:browser:{}", encode(drawing.id));
-        // The eyes clicked or dragged this frame, run once the rows are drawn (#30220).
-        let mut eyes: Vec<Eye> = Vec::new();
-        // A sheet dropped on the drawing's row goes last, as an item dropped on a folder's row does.
-        let accept = |dragged: &Dragged, zone: Zone| zone == Zone::Into && takes(app, &drawing, dragged, None);
-        let node = Node {
-            key: &key,
-            row: Row { icon: "ws_drawing", label: &drawing.name, name: true, ..Row::default() },
-            drops: Drops { before: false, into: true },
-            menu: NodeMenu::Host,
-            accept: Some(&accept),
-            ..Node::default()
-        };
-        let (open, events) = branch(app, rows, node, true);
-        for event in events {
-            match event {
-                Event::Menu { at, .. } => open_sheet_menu(app, drawing.id, MenuRow::Drawing, MenuAnchor::Point(at)),
-                Event::Move { source, data, .. } => drop_sheet(acts, &drawing, source, data.as_ref(), None),
-                _ => {}
-            }
-        }
-        if open {
-            let active = active_sheet(app);
-            for sheet in &drawing.sheets {
-                show_sheet(app, rows, acts, &drawing, sheet, active == Some(sheet.id), &mut eyes);
-            }
-        }
-        set_eyes(app, eyes);
-    } else {
+    let open = app.session.drawing("drawing.inspect").ok().cloned();
+    // Every drawing of the design in its order (#37114): the open one with what is on its sheets,
+    // the others by name.
+    let drawings: Vec<(u64, String)> = app.session.doc.drawings.iter().map(|d| (d.id, d.name.clone())).collect();
+    if drawings.is_empty() {
         crate::ui_kit::text(rows.ui(), app.tr_label("No drawing objects"), Text::Note("drawing_objects"));
+    }
+    let mut chosen = None;
+    for (id, name) in &drawings {
+        match &open {
+            Some(drawing) if drawing.id == *id => show_open_drawing(app, rows, acts, drawing, drawings.len() > 1),
+            _ => {
+                let key = format!("drawing:browser:{}", encode(*id));
+                let node = row(
+                    rows,
+                    Node {
+                        key: &key,
+                        row: Row { icon: "ws_drawing", label: name, name: true, ..Row::default() },
+                        menu: NodeMenu::Host,
+                        ..Node::default()
+                    },
+                );
+                if node.clicked || node.double {
+                    chosen = Some(*id);
+                }
+            }
+        }
+    }
+    // Once the rows are drawn: the row clicked opens in place of the drawing they were drawn for.
+    if let Some(id) = chosen {
+        super::open_drawing(app, id);
+        let now = rows.ui().input(|input| input.time);
+        rows.ui().data_mut(|data| data.insert_temp(opened_id(), now));
     }
 
     let label = app.tr_label("Source design").to_string();
@@ -101,6 +103,39 @@ pub(crate) fn show(app: &mut SolveApp, rows: &mut Rows<'_>, acts: &mut Actions) 
         }
     }
     rows.ui().add_space(t.space_4);
+}
+
+/// The open drawing's row with its sheets under it, marked as the open one when the design has
+/// others (`marked`).
+fn show_open_drawing(app: &mut SolveApp, rows: &mut Rows<'_>, acts: &mut Actions, drawing: &Drawing, marked: bool) {
+    let key = format!("drawing:browser:{}", encode(drawing.id));
+    // The eyes clicked or dragged this frame, run once the rows are drawn (#30220).
+    let mut eyes: Vec<Eye> = Vec::new();
+    // A sheet dropped on the drawing's row goes last, as an item dropped on a folder's row does.
+    let accept = |dragged: &Dragged, zone: Zone| zone == Zone::Into && takes(app, drawing, dragged, None);
+    let node = Node {
+        key: &key,
+        row: Row { icon: "ws_drawing", label: &drawing.name, name: true, mark: if marked { Mark::Branch } else { Mark::None }, ..Row::default() },
+        drops: Drops { before: false, into: true },
+        menu: NodeMenu::Host,
+        accept: Some(&accept),
+        ..Node::default()
+    };
+    let (open, events) = branch(app, rows, node, true);
+    for event in events {
+        match event {
+            Event::Menu { at, .. } => open_sheet_menu(app, drawing.id, MenuRow::Drawing, MenuAnchor::Point(at)),
+            Event::Move { source, data, .. } => drop_sheet(acts, drawing, source, data.as_ref(), None),
+            _ => {}
+        }
+    }
+    if open {
+        let active = active_sheet(app);
+        for sheet in &drawing.sheets {
+            show_sheet(app, rows, acts, drawing, sheet, active == Some(sheet.id), &mut eyes);
+        }
+    }
+    set_eyes(app, eyes);
 }
 
 /// The design's drawings as a drop-down above the tree, once it has one: the open drawing's
@@ -171,10 +206,29 @@ fn object_clicks(app: &mut SolveApp, rows: &mut Rows<'_>, drawing: &Drawing, she
     }
 }
 
+/// Where the time a click on a drawing's row opened it is kept.
+fn opened_id() -> Id {
+    Id::unique("drawing_browser_opened")
+}
+
+/// Whether this frame's click is the second of a double-click whose first opened a drawing. The
+/// rows moved in between, so it falls on a row nobody aimed at. It counts as the third when
+/// another click came just before the two.
+fn after_opening(ui: &egui::Ui) -> bool {
+    let Some(opened) = ui.data(|data| data.get_temp::<f64>(opened_id())) else { return false };
+    let delay = ui.ctx().options(|options| options.input_options.max_double_click_delay);
+    let primary = egui::PointerButton::Primary;
+    ui.input(|input| (input.pointer.button_double_clicked(primary) || input.pointer.button_triple_clicked(primary)) && input.time - opened <= delay)
+}
+
 /// Draw `node`, its id made from its key.
 fn row(rows: &mut Rows<'_>, node: Node<'_>) -> RowOut {
     let (key, publish) = (node.key, matches!(node.menu, NodeMenu::Host));
-    let result = rows.row(Node { id: crate::browser::node_id(key), ..node });
+    let mut result = rows.row(Node { id: crate::browser::node_id(key), ..node });
+    if (result.clicked || result.double || !result.events.is_empty()) && after_opening(rows.ui()) {
+        (result.clicked, result.double) = (false, false);
+        result.events.clear();
+    }
     if publish
         && result.widget.is_some()
         && let Some(rect) = result.rect
@@ -306,22 +360,12 @@ fn show_objects(app: &mut SolveApp, rows: &mut Rows<'_>, drawing: &Drawing, shee
 
     show_views(app, rows, drawing, sheet.id, key, eyes);
     let objects = drawing.on_sheet(sheet.id);
-    for (kind, icon, ids) in [
-        ("table", "drawing_edit_table", objects.tables),
-        ("dimension", "dimension", objects.dimensions),
-        ("balloon", "", objects.balloons),
-        ("note", "", objects.notes),
-        ("image", "", objects.images),
-        ("revision_tag", "", objects.tags),
-    ] {
-        for (index, object) in ids.into_iter().enumerate() {
-            let table_kind = (kind == "table").then(|| drawing.tables.by_id(object)).flatten().map(|table| &table.kind);
-            let label = match table_kind {
-                Some(table::Kind::PartsList(_)) => tr!(app, "ui.drawing_browser_parts_list").to_string(),
-                Some(table::Kind::Revision) => tr!(app, "ui.drawing_browser_revision_table").to_string(),
-                None => solidcraft_ui_text::format(&format!("ui.drawing_browser_{kind}"), &[("number", &(index + 1).to_string())]),
-            };
-            let editor = matches!(kind, "table" | "dimension" | "note" | "balloon" | "revision_tag").then(|| page_for(drawing, object)).flatten();
+    let mut listed: Vec<_> = objects.by_kind().into_iter().filter_map(|(kind, ids)| Some((super::kinds::browser_row(kind)?, ids))).collect();
+    listed.sort_by_key(|(browser, _)| browser.order);
+    for (super::kinds::BrowserRow { name: kind, icon, .. }, ids) in listed {
+        for (index, object) in ids.iter().copied().enumerate() {
+            let label = object_label(app, drawing, kind, index, object);
+            let editor = page_for(drawing, object);
             let hit = row(
                 rows,
                 Node {
@@ -340,6 +384,56 @@ fn show_objects(app: &mut SolveApp, rows: &mut Rows<'_>, drawing: &Drawing, shee
             }
         }
     }
+}
+
+/// What the browser calls the object at `index` of a sheet's objects of kind `kind`.
+fn object_label(app: &SolveApp, drawing: &Drawing, kind: &str, index: usize, object: u64) -> String {
+    let table_kind = (kind == "table").then(|| drawing.tables.by_id(object)).flatten().map(|table| &table.kind);
+    match table_kind {
+        Some(table::Kind::PartsList(_)) => tr!(app, "ui.drawing_browser_parts_list").to_string(),
+        Some(table::Kind::Revision) => tr!(app, "ui.drawing_browser_revision_table").to_string(),
+        None => solidcraft_ui_text::format(&format!("ui.drawing_browser_{kind}"), &[("number", &(index + 1).to_string())]),
+    }
+}
+
+/// Object `id` of sheet `sheet` as the browser calls it, or by its kind when the browser has no row
+/// for it, with its icon.
+pub(crate) fn object_name(app: &SolveApp, sheet: u64, id: u64) -> Option<(String, &'static str)> {
+    if let Some(name) = name_of(app, id) {
+        return Some((name, "drawing_base_view"));
+    }
+    let drawing = app.session.drawing("drawing.inspect").ok()?;
+    let on = drawing.on_sheet(sheet);
+    for (kind, icon, ids) in [
+        ("table", "drawing_edit_table", &on.tables),
+        ("dimension", "dimension", &on.dimensions),
+        ("balloon", "drawing_balloon", &on.balloons),
+        ("note", "drawing_note", &on.notes),
+        ("image", "drawing_image", &on.images),
+        ("revision_tag", "drawing_revision_tag", &on.tags),
+    ] {
+        if let Some(index) = ids.iter().position(|object| *object == id) {
+            return Some((object_label(app, drawing, kind, index, id), icon));
+        }
+    }
+    let (name, icon) = if drawing.centre_mark(id).is_some() {
+        (tr!(app, "ui.drawing_panel.center_mark"), "drawing_centre_mark")
+    } else if drawing.centre_line(id).is_some() {
+        (tr!(app, "ui.drawing_panel.center_line"), "drawing_centre_line")
+    } else if drawing.centre_circle(id).is_some() {
+        (tr!(app, "ui.drawing_select_other.centre_circle"), "drawing_centre_mark")
+    } else if drawing.feature_frames.by_id(id).is_some() {
+        (tr!(app, "ui.drawing_gdt.frame_title"), "drawing_gdt")
+    } else if drawing.datum_features.by_id(id).is_some() {
+        (tr!(app, "ui.drawing_gdt.datum_title"), "drawing_datum")
+    } else if drawing.weld_annotations.by_id(id).is_some() {
+        (tr!(app, "cmd.drawing.weld"), "drawing_weld")
+    } else if drawing.placed_symbols.by_id(id).is_some() {
+        (tr!(app, "ui.drawing_select_other.symbol"), "")
+    } else {
+        return None;
+    };
+    Some((name.to_string(), icon))
 }
 
 fn show_views(app: &mut SolveApp, rows: &mut Rows<'_>, drawing: &Drawing, sheet: u64, key: &str, eyes: &mut Vec<Eye>) {
