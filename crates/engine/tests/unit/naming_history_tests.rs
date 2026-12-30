@@ -1790,6 +1790,45 @@ fn a_round_saved_on_a_whole_closed_edge_builds_again_where_a_seam_split_it() {
     assert!((volume(&mut cold) - sharp).abs() < 1e-6 * sharp, "nothing is rounded");
 }
 
+/// A blend on the top rim of a disc extruded from the two halves of a cut circle follows a taper
+/// changed from 0 (#44567): the straight halves are one round side, the tapered ones two cones, so
+/// the rim comes back in two pieces, and wider or narrower than where it was picked. The body is
+/// the one the same picks give when it is built at that taper.
+#[test]
+fn a_blend_on_a_rim_follows_a_taper_that_moves_the_rim_and_splits_it() {
+    let disc = |taper: &str, blend: &str, y: f64| {
+        let mut s = crate::session();
+        run(&mut s, "parameters.add", json!({"name": "T", "expression": taper}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10}));
+        run(&mut s, "sketch.line", json!({"points": [[-15, 2], [15, 2]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let halves = json!([{"point": [0, 5]}, {"point": [0, -5]}]);
+        run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 5, "taper": "T", "operation": "new", "profiles": halves}));
+        let size = if blend == "solid.fillet" { "radius" } else { "distance" };
+        run(&mut s, blend, json!({"edges": [[0, y, 5]], size: "0.5 mm", "name": "Blend"}));
+        s
+    };
+    let volume = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    for blend in ["solid.fillet", "solid.chamfer"] {
+        let mut s = disc("0 deg", blend, 10.0);
+        let straight = volume(&mut s);
+        // 0.5 deg leaves the rim within a pick's reach of the saved point, the others do not.
+        for degrees in [0.5, 1.0, 8.0, -1.0, -8.0] {
+            change(&mut s, "T", &format!("{degrees} deg"));
+            assert_eq!(error(&s, "Blend"), None, "{blend} at {degrees} deg");
+            let rim = 10.0 + 5.0 * f64::to_radians(degrees).det_tan();
+            let built = volume(&mut disc(&format!("{degrees} deg"), blend, rim));
+            let followed = volume(&mut s);
+            assert!((followed - built).abs() < 1e-6 * built, "{blend} at {degrees} deg: {followed} vs {built}");
+        }
+        change(&mut s, "T", "0 deg");
+        assert_eq!(error(&s, "Blend"), None, "{blend} back at 0 deg");
+        let back = volume(&mut s);
+        assert!((back - straight).abs() < 1e-6 * straight, "{blend} back at 0 deg: {back} vs {straight}");
+    }
+}
+
 /// A shell opened by a point pick on a bar's end face keeps opening that face when a parameter
 /// edit moves the bar so the stored point no longer lies on it (it now lies on the bottom face).
 /// The point is moved onto the named face clear of its edges: the face's nearest point to the old
