@@ -108,7 +108,9 @@ enum Note {
     Nearest { built: EndStyle, read: bool },
     /// The end's own rule is to run on, and it has no choice.
     NoChoice,
-    /// A rule saved with the feature runs on at an end that could not be read.
+    /// The end's own rule is to run on, and scx can't build this blend over the opening there.
+    NotFollowed,
+    /// An end's rule is to run on, and what is past it could not be read.
     Unread,
 }
 
@@ -187,6 +189,8 @@ fn matched(rules: &[EndRule], ends: &[(Vec3, Vec3)], reach: f64) -> Vec<Option<u
 fn style_at(end: &BlendEnd, rule: Option<(EndStyle, bool)>, all: EndStyle) -> (EndStyle, Option<Note>) {
     match (rule, &end.choice) {
         // The feature is built without it, and says so. (scx refuses a request that names it.)
+        (Some((EndStyle::RunOn, _)), EndChoice::None(scx_blend::NoChoice::NotFollowed)) => (EndStyle::Square, Some(Note::NotFollowed)),
+        (Some((EndStyle::RunOn, _)), EndChoice::None(scx_blend::NoChoice::BehindUnread)) => (EndStyle::Square, Some(Note::Unread)),
         (Some((EndStyle::RunOn, _)), EndChoice::None(_)) => (EndStyle::Square, Some(Note::NoChoice)),
         // Saved, so it could be read once; one just picked is scx's to refuse, by name.
         (Some((EndStyle::RunOn, true)), EndChoice::Unread(_)) => (EndStyle::Square, Some(Note::Unread)),
@@ -316,6 +320,10 @@ impl Asked<'_> {
                     ),
                     Note::NoChoice => format!(
                         "the {what}: {whose} at {at} is set to {}, but there is nothing there to run on into, so it ends on the faces across it",
+                        style_words(EndStyle::RunOn)
+                    ),
+                    Note::NotFollowed => format!(
+                        "the {what}: {whose} at {at} is set to {}, but this blend can't follow the opening behind the wall there, so it stops there",
                         style_words(EndStyle::RunOn)
                     ),
                     Note::Unread => format!(

@@ -147,6 +147,7 @@ mod tests {
             mapped_by: Vec::new(),
             world: scx_step::World::Unplaced(scx_step::Unplaced::NoTransformation { link: 1 }),
             number,
+            through: scx_step::Through::default(),
         };
         let tree =
             |old_places| scx_step::ProductTree { placed: vec![body(1, 2), body(2, 0), body(3, 5), body(4, 1)], old_places, ..Default::default() };
@@ -173,6 +174,7 @@ mod tests {
             mapped_by: Vec::new(),
             world: scx_step::World::Unplaced(scx_step::Unplaced::NoTransformation { link: 1 }),
             number,
+            through: scx_step::Through::default(),
         };
         let tree = scx_step::ProductTree {
             placed: vec![body(1, 0, 0), body(3, 0, 2), body(6, 1, 4), body(8, 2, 6)],
