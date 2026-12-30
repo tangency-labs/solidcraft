@@ -7,7 +7,7 @@
 use cad_values::Vec3;
 
 use crate::walk::Walk;
-use crate::{FeatureKind, PointExpr, ProfileSel};
+use crate::{AxisRef, FeatureKind, PatternKind, PointExpr, ProfileSel};
 
 /// Keep a Thread's saved pick bits when resolving its persistent face name only rounds the point.
 /// An upstream move, or a refused distance, keeps the newly resolved point instead.
@@ -233,6 +233,34 @@ impl FeatureKind {
             }
         });
         v
+    }
+
+    /// The construction axis the feature turns about, found again on each evaluation as one placement
+    /// of its component has it, and the path of that placement, empty for the first
+    /// ([`crate::Document::axis_author_path`]). A Form Revolve always has it from the first.
+    pub fn placed_axis(&self) -> Option<(crate::FeatureId, &[u64])> {
+        match self {
+            FeatureKind::Revolve { axis: AxisRef::Construction { feature, author_path }, .. }
+            | FeatureKind::SurfaceRevolve { axis: AxisRef::Construction { feature, author_path }, .. }
+            | FeatureKind::Coil { axis_ref: Some(AxisRef::Construction { feature, author_path }), .. }
+            | FeatureKind::Pattern { pattern: PatternKind::Circular { axis_feature: Some(feature), author_path, .. }, .. } => {
+                Some((*feature, author_path))
+            }
+            _ => None,
+        }
+    }
+
+    /// [`FeatureKind::placed_axis`], its path to change.
+    pub fn placed_axis_mut(&mut self) -> Option<(crate::FeatureId, &mut Vec<u64>)> {
+        match self {
+            FeatureKind::Revolve { axis: AxisRef::Construction { feature, author_path }, .. }
+            | FeatureKind::SurfaceRevolve { axis: AxisRef::Construction { feature, author_path }, .. }
+            | FeatureKind::Coil { axis_ref: Some(AxisRef::Construction { feature, author_path }), .. }
+            | FeatureKind::Pattern { pattern: PatternKind::Circular { axis_feature: Some(feature), author_path, .. }, .. } => {
+                Some((*feature, author_path))
+            }
+            _ => None,
+        }
     }
 
     /// Whether a pick inside the feature's definition (a construction's reference, a plane, an

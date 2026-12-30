@@ -1282,6 +1282,9 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
             }
             _ => {}
         }
+        if let Some((_, path)) = f.kind.placed_axis_mut() {
+            local_path(path, &sc.own);
+        }
         attached_planes(&mut f.kind).into_iter().for_each(rebase);
     }
     // A body moved in from outside is already at the root

@@ -242,6 +242,12 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
     };
     for f in &mut doc.features {
         let authored_here = moving.contains(&f.id);
+        if let Some(old) = s.doc.feature(f.id).filter(|_| authored_here)
+            && let Some((_, path)) = f.kind.placed_axis_mut().filter(|(_, path)| !path.is_empty())
+            && let Some(carried) = carried_path(&s.doc, path, old.component, dest)
+        {
+            *path = carried;
+        }
         let rewrite = |body: &str, path: &mut Vec<u64>, author_path: &mut Vec<u64>| {
             if moved_bodies.contains(body) {
                 *path = dest_path.clone();
@@ -490,7 +496,7 @@ fn placements_inside(doc: &solidcraft_doc::Document, component: u64, ancestor: u
 /// component that holds both is kept, the part below it becomes `dest`'s. `None` when `path`
 /// does not place `from` that way. Both are placed once inside that component (the move checks
 /// it first), so each has one path below it.
-fn carried_path(doc: &solidcraft_doc::Document, path: &[u64], from: u64, dest: u64) -> Option<Vec<u64>> {
+pub(in crate::cmd) fn carried_path(doc: &solidcraft_doc::Document, path: &[u64], from: u64, dest: u64) -> Option<Vec<u64>> {
     let shared = doc.common_ancestor(from, dest);
     let base = doc.first_path(shared);
     let (from_path, dest_path) = (doc.first_path(from), doc.first_path(dest));

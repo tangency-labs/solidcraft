@@ -3131,7 +3131,7 @@ fn a_coil_cut_recipe_requires_a_numeric_axis() {
 
     let mut referenced = feature.clone();
     let FeatureKind::Coil { axis_ref, .. } = &mut referenced.kind else { panic!("expected a Coil") };
-    *axis_ref = Some(AxisRef::Construction { feature: 1.into() });
+    *axis_ref = Some(AxisRef::Construction { feature: 1.into(), author_path: Vec::new() });
     assert!(super::tool_recipe(&doc, &referenced, &vals).is_none());
 }
 
@@ -16891,7 +16891,7 @@ fn shared_evaluation_reuses_local_pipes_coils_and_construction_planes() {
 
     // 3. A coil about a construction axis (which may be on any part) or a world axis (taken into the
     //    coil's frame through its part's placement) is not local.
-    for axis in [AxisRef::Construction { feature: 1.into() }, AxisRef::World { axis: "Z".into() }] {
+    for axis in [AxisRef::Construction { feature: 1.into(), author_path: Vec::new() }, AxisRef::World { axis: "Z".into() }] {
         let (mut doc, fixed, _) = grounded_and_turned_parts("coil about an outside axis");
         let coil = add_named(
             &mut doc,

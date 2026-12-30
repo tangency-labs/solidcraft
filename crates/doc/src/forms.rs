@@ -1200,7 +1200,7 @@ mod tests {
             named
         };
         assert_eq!(names(&definition), [("sketch", 7)]);
-        let built_on = about(AxisRef::Construction { feature: 9.into() });
+        let built_on = about(AxisRef::Construction { feature: 9.into(), author_path: Vec::new() });
         assert_eq!(names(&Definition { pipe: Some(Box::new(built_on)), ..definition.clone() }), [("sketch", 7), ("feature", 9)]);
         // The generator is saved beside the source, without the pipe settings it does not read,
         // and its axis as a solid Revolve saves its own.

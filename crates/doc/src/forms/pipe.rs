@@ -212,7 +212,7 @@ impl Pipe {
         };
         let axis = match self.axis() {
             Some(AxisRef::SketchLine { sketch: Some(owner), .. }) => ids.contains_key(owner),
-            Some(AxisRef::Construction { feature }) => ids.contains_key(&feature.0),
+            Some(AxisRef::Construction { feature, .. }) => ids.contains_key(&feature.0),
             Some(AxisRef::Model { geo }) => model_axis_copied(geo, ids, bodies),
             Some(AxisRef::SketchLine { sketch: None, .. } | AxisRef::SketchAxis { .. } | AxisRef::World { .. } | AxisRef::Line { .. }) | None => true,
         };

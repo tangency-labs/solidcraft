@@ -8318,7 +8318,7 @@ fn a_coil_follows_its_named_axis_after_redefinition_and_save() {
     match &loaded.find_feature("Spring").unwrap().kind {
         FeatureKind::Coil { axis_ref, reversed, .. } => {
             assert!(
-                matches!(axis_ref, Some(solidcraft_doc::AxisRef::Construction { feature }) if *feature == loaded.find_feature("RenamedSpin").unwrap().id)
+                matches!(axis_ref, Some(solidcraft_doc::AxisRef::Construction { feature, .. }) if *feature == loaded.find_feature("RenamedSpin").unwrap().id)
             );
             assert!(*reversed);
         }

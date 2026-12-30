@@ -73,7 +73,7 @@ pub(super) mod matrix;
 #[path = "component_mirror.rs"]
 pub(super) mod mirror;
 #[path = "component_move_features.rs"]
-mod move_features;
+pub(super) mod move_features;
 #[path = "component_placing.rs"]
 pub(super) mod placing;
 #[path = "component_properties.rs"]
@@ -1418,6 +1418,21 @@ pub(super) fn copy_occurrence(s: &mut Session, p: &Value) -> Result<Value> {
     reply(CopyResult { occurrence: id, component: comp, independent: Vec::new(), param_warnings: Vec::new() })
 }
 
+/// The features inside component `comp` that turn about a construction axis outside it, by name, each
+/// with the placement of `comp` it reads the axis in.
+fn turns_about_outside_axes(s: &Session, comp: u64) -> Vec<(String, solidcraft_doc::Occurrence)> {
+    let doc = &s.doc;
+    let turns = doc.features.iter().filter(|f| !f.suppressed).filter_map(|f| {
+        let (axis, path) = f.kind.placed_axis()?;
+        if !doc.inside_component(f.component, comp) || doc.inside_component(doc.feature(axis.0)?.component, comp) {
+            return None;
+        }
+        let read = path.iter().find_map(|id| doc.occurrences.iter().find(|o| o.id == *id && o.component == comp));
+        Some((f.name.clone(), read.or_else(|| doc.occurrence_of(comp))?.clone()))
+    });
+    turns.collect()
+}
+
 fn paste_new(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "component.paste_new";
     let comp = component(s, p, "component", cmd)?;
@@ -1457,13 +1472,39 @@ fn paste_new(s: &mut Session, p: &Value) -> Result<Value> {
     // A part was built where it stood before any later step or uncaptured move. Where its copy
     // can't be built at its own place (its sketch projects another component), the copy starts
     // where the part did, and a step brings it to its place (#42663).
-    let start = occ.as_ref().filter(|o| o.parent == parent).map(|o| o.base_transform.unwrap_or(o.transform)).filter(|start| *start != transform);
+    // The same goes for one that turns about an axis outside it, read in another placement: there
+    // the axis stands where the copy needs it (#43496).
     let refused = match super::component_clone::paste(s, comp, occ.clone(), transform, parent, p) {
-        Err(e) if start.is_some() => e,
+        Err(e) => e,
         done => return done,
     };
-    let Some(start) = start else { return Err(refused) };
-    let Ok(mut made) = super::component_clone::paste(s, comp, occ, start, parent, p) else { return Err(refused) };
+    let built_at = |o: &solidcraft_doc::Occurrence| o.base_transform.unwrap_or(o.transform);
+    let turns = turns_about_outside_axes(s, comp);
+    let mut starts: Vec<Mat> = Vec::new();
+    for start in turns.iter().map(|(_, o)| o).chain(&occ).filter(|o| o.parent == parent).map(built_at) {
+        if start != transform && !starts.contains(&start) {
+            starts.push(start);
+        }
+    }
+    let retry = starts.into_iter().find_map(|start| Some((start, super::component_clone::paste(s, comp, occ.clone(), start, parent, p).ok()?)));
+    let Some((start, mut made)) = retry else {
+        // One placement has every axis outside it at one place only.
+        let apart = turns.split_first().and_then(|((one, at), rest)| Some((one, &rest.iter().find(|(_, o)| built_at(o) != built_at(at))?.0)));
+        let Some((one, other)) = apart else { return Err(refused) };
+        let name = &src.name;
+        let refused = match refused {
+            EngineError::BadParams { msg, .. } => msg,
+            other => other.to_string(),
+        };
+        return Err(bad(
+            cmd,
+            format!(
+                "{refused}. {one} and {other} turn about axes outside {name}, read in two placements of {name} that stand apart, and one copy can't have both. \
+                 To copy it, roll the timeline back to before {one}, make a construction axis inside {name} where {one} has its axis now, \
+                 roll forward, edit {one} to turn about the new axis, and paste again"
+            ),
+        ));
+    };
     let copy = made.get("occurrence").and_then(Value::as_u64).ok_or_else(|| bad(cmd, "the copy has no occurrence"))?;
     let step = crate::occurrences::captured_delta_move(copy, &start, &transform).ok_or(refused)?;
     let step = add_move_step(s, parent, vec![(step, transform)])?;

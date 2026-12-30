@@ -318,6 +318,9 @@ pub(super) fn reparent(s: &mut Session, p: &Value) -> Result<Value> {
         }
     };
     for f in &mut scratch.doc_mut().features {
+        if let Some((_, path)) = f.kind.placed_axis_mut() {
+            rebase(path);
+        }
         match &mut f.kind {
             FeatureKind::Emboss { face: Some(face), .. } => {
                 rebase(&mut face.path);

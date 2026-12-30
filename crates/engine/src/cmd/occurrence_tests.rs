@@ -1925,6 +1925,571 @@ fn a_revolve_from_a_nested_step_parts_face_joins_it() {
     assert_block_changed_by(&mut s, std::f64::consts::PI * (9.0 - 1.0) * 4.0 / 2.0);
 }
 
+/// The tools that turn about a construction axis.
+const TURNING_TOOLS: [&str; 4] = ["solid.revolve", "surface.revolve", "solid.coil", "solid.pattern.circular"];
+
+/// A root construction axis `Pole` along Z at x = 100, and a part placed at the origin and at
+/// x = 100, active in its second placement: (session, part, first placement, second placement).
+fn pole_and_part_in_its_second_placement() -> (Session, u64, u64, u64) {
+    let mut s = Session::default();
+    run(&mut s, "construct.axis.two_points", json!({"a": {"point": [100, 0, 0]}, "b": {"point": [100, 0, 10]}, "name": "Pole"}));
+    let made = run(&mut s, "component.create", json!({"name": "Part", "activate": false}));
+    let (part, first) = (made["component"].as_u64().unwrap(), made["occurrence"].as_u64().unwrap());
+    let second = run(&mut s, "occurrence.copy", json!({"occurrence": first}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "occurrence.move", json!({"occurrence": second, "translate": [100, 0, 0], "move_grounded": true}));
+    run(&mut s, "component.activate", json!({"component": part, "occurrence": second}));
+    (s, part, first, second)
+}
+
+/// What `tool` works on, `x` to `x` + 10 mm from the active component's Z axis: a square of 10 mm in
+/// the XZ plane, for a pattern a body of the same name extruded 5 mm from it.
+fn draw(s: &mut Session, tool: &str, name: &str, x: i32) {
+    let sketch = if tool == "solid.pattern.circular" { format!("{name} square") } else { name.into() };
+    let sketch = run(s, "sketch.create", json!({"plane": "XZ", "name": sketch}))["sketch"].clone();
+    run(s, "sketch.line", json!({"points": [[x, 0], [x + 10, 0], [x + 10, 10], [x, 10], [x, 0]]}));
+    run(s, "sketch.finish", json!({}));
+    if tool == "solid.pattern.circular" {
+        run(s, "solid.extrude", json!({"sketch": sketch, "distance": 5, "operation": "new", "name": name, "body_name": name}));
+    }
+}
+
+/// A profile 10 to 20 mm from the active component's Z axis turned about the axis `Pole` with
+/// `tool` as the feature `Turn`.
+fn turn_about_pole(s: &mut Session, tool: &str) {
+    draw(s, tool, "Profile", 10);
+    run(s, tool, turn_params(tool, "Profile", "Pole"));
+}
+
+/// `Turn`: `tool` with what was drawn as `of` about `axis`.
+fn turn_params(tool: &str, of: &str, axis: &str) -> Value {
+    match tool {
+        "solid.coil" => json!({"sketch": of, "axis": axis, "pitch": 15, "revolutions": 2, "operation": "new", "name": "Turn"}),
+        "surface.revolve" => json!({"sketch": of, "axis": axis, "angle": "360 deg", "name": "Turn"}),
+        "solid.pattern.circular" => json!({"bodies": [of], "axis": axis, "count": 4, "name": "Turn"}),
+        _ => json!({"sketch": of, "axis": axis, "angle": "360 deg", "operation": "new", "name": "Turn"}),
+    }
+}
+
+/// Edits `Turn` to `params` in the placement that is active.
+fn edit_turn(s: &mut Session, tool: &str, params: Value) {
+    run(s, "timeline.redefine", json!({"feature": "Turn", "command": tool, "params": params}));
+}
+
+/// How far the measured `bodies` reach along the world axis `axis`, 0 to 2: the least and the most.
+fn reach(bodies: &[Value], axis: usize) -> [f64; 2] {
+    let end = |end: &str| bodies.iter().map(move |b| b["bbox"][end][axis].as_f64().unwrap()).collect::<Vec<_>>();
+    [end("min").into_iter().fold(f64::MAX, f64::min), end("max").into_iter().fold(f64::MIN, f64::max)]
+}
+
+/// The bodies as they are measured, reaching from `x[0]` to `x[1]`, each as wide as `width` says.
+fn assert_reach(s: &mut Session, count: usize, x: [f64; 2], width: Option<f64>, what: &str) {
+    let measured = run(s, "inspect.measure", json!({}));
+    let bodies = measured["bodies"].as_array().unwrap();
+    assert_eq!(bodies.len(), count, "{what}");
+    let near = |found: f64, to: f64| (found - to).abs() < 0.01;
+    let found = reach(bodies, 0);
+    assert!(near(found[0], x[0]) && near(found[1], x[1]), "{what}: {found:?}, not {x:?}");
+    for b in bodies {
+        let [min, max] = reach(std::slice::from_ref(b), 0);
+        assert!(width.is_none_or(|width| near(max - min, width)), "{what}: {} mm wide, not {width:?}", max - min);
+    }
+}
+
+/// Every placement of the part holds what [`turn_about_pole`] makes about a line at its own
+/// x = `at`: the size of each placement's bodies, and how far they reach from the line. `placed`
+/// is each placement's x. By Pappus, with the square's centre `r` from the line, a turn is
+/// 2 pi r * 100 mm3, two turns of the coil are twice that, and the sides, 40 mm around, sweep
+/// 2 pi r * 40 mm2. At x = 0 that is 9,424.78 mm3, 18,849.56 mm3 and 3,769.91 mm2, reaching 20 mm.
+fn assert_turned_about(s: &mut Session, tool: &str, at: f64, placed: &[f64]) {
+    use std::f64::consts::TAU;
+    let (r, outer) = ((15.0 - at).abs(), (10.0 - at).abs().max((20.0 - at).abs()));
+    let (key, size, copies) = match tool {
+        "solid.coil" => ("volume_mm3", 2.0 * TAU * r * 100.0, 1),
+        "surface.revolve" => ("area_mm2", TAU * r * 40.0, 1),
+        "solid.pattern.circular" => ("volume_mm3", 10.0 * 10.0 * 5.0, 4),
+        _ => ("volume_mm3", TAU * r * 100.0, 1),
+    };
+    let measured = run(s, "inspect.measure", json!({}));
+    let bodies = measured["bodies"].as_array().unwrap();
+    let found: Vec<(f64, [f64; 2])> = bodies.iter().map(|b| (b[key].as_f64().unwrap(), reach(std::slice::from_ref(b), 0))).collect();
+    assert_eq!(found.len(), copies * placed.len(), "{tool}: {found:?}");
+    for (measure, ..) in &found {
+        assert!((measure - size).abs() < size * 1e-4, "{tool}: {key} {measure:.2}, not {size:.2}; (size, x) of the bodies: {found:.2?}");
+    }
+    let lines: Vec<f64> = placed.iter().map(|x| x + at).collect();
+    let (left, right) = (lines.iter().copied().fold(f64::MAX, f64::min) - outer, lines.iter().copied().fold(f64::MIN, f64::max) + outer);
+    let [min, max] = reach(bodies, 0);
+    assert!(
+        (min - left).abs() < 0.01 && (max - right).abs() < 0.01,
+        "{tool}: x from {min:.2} to {max:.2}, not {left:.2} to {right:.2} ({outer} mm about the line)"
+    );
+    let radius = reach(bodies, 1)[1];
+    assert!((radius - outer).abs() < 0.01, "{tool}: an outer radius of {radius:.2}, not {outer}");
+}
+
+/// What the feature `name` made reaches `outer` mm from the line at x = `at`, in the feature's own
+/// frame: to the left and to both sides.
+fn assert_made_about(s: &Session, name: &str, at: f64, outer: f64, what: &str) {
+    let id = s.doc.find_feature(name).unwrap().id;
+    let state = s.model.state();
+    let made: Vec<_> = state.bodies.iter().filter(|b| b.feature == id).map(|b| b.body.outline_bounds()).collect();
+    assert!(!made.is_empty(), "{what}: {:?}", s.model.result(id).unwrap().error);
+    let least = |of: fn(&cad_values::Vec3) -> f64| made.iter().flat_map(|b| [of(&b.min), of(&b.max)]).fold(f64::MAX, f64::min);
+    let found = [least(|p| p.x), least(|p| p.y), -least(|p| -p.y)];
+    let near = found.iter().zip([at - outer, -outer, outer]).all(|(found, to)| (found - to).abs() < 0.01);
+    assert!(near, "{what}: least x, least and most y {found:?}, not {outer} mm about {at}");
+}
+
+/// The placement the axis of `Turn` is kept with.
+fn turn_path(s: &Session) -> Vec<u64> {
+    s.doc.find_feature("Turn").unwrap().kind.placed_axis().unwrap().1.to_vec()
+}
+
+fn reopened(s: &Session) -> Session {
+    Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap())
+}
+
+/// The first placement has the axis where it always did and keeps no path, and neither does a
+/// placement of the part whose axis is its own. A design saved without the path, as each was
+/// before #43496, builds as it did: about the axis as the first placement has it, 100 mm away. An edit
+/// that picks the same axis keeps that; one to another axis and a second one back put it right.
+#[test]
+fn an_axis_picked_in_the_first_placement_or_saved_without_one_is_read_from_the_first() {
+    for tool in TURNING_TOOLS {
+        let (mut s, part, first, _) = pole_and_part_in_its_second_placement();
+        run(&mut s, "component.activate", json!({"component": part, "occurrence": first}));
+        turn_about_pole(&mut s, tool);
+        assert_eq!(turn_path(&s), [0u64; 0], "{tool}");
+        assert!(!s.doc.to_json().contains("author_path"), "{tool}");
+        assert_turned_about(&mut s, tool, 100.0, &[0.0, 100.0]);
+
+        let (mut s, part, _, second) = pole_and_part_in_its_second_placement();
+        turn_about_pole(&mut s, tool);
+        assert_eq!(turn_path(&s), [second], "{tool}");
+        let saved = s.doc.to_json();
+        let mut old: Value = serde_json::from_str(&saved).unwrap();
+        let turn = old["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "Turn").unwrap();
+        for holder in ["axis", "axis_ref", "pattern"] {
+            if let Some(holder) = turn.get_mut(holder).and_then(Value::as_object_mut) {
+                holder.remove("author_path");
+            }
+        }
+        let mut old = Session::new(solidcraft_doc::Document::from_json(&old.to_string()).unwrap());
+        assert_eq!(turn_path(&old), [0u64; 0], "{tool}");
+        assert_turned_about(&mut old, tool, 100.0, &[0.0, 100.0]);
+        run(&mut old, "component.activate", json!({"component": part, "occurrence": second}));
+        edit_turn(&mut old, tool, turn_params(tool, "Profile", "Pole"));
+        assert_eq!(turn_path(&old), [0u64; 0], "{tool}");
+        assert_turned_about(&mut old, tool, 100.0, &[0.0, 100.0]);
+        edit_turn(&mut old, tool, turn_params(tool, "Profile", "Z"));
+        edit_turn(&mut old, tool, turn_params(tool, "Profile", "Pole"));
+        assert_eq!(turn_path(&old), [second], "{tool}");
+        assert_turned_about(&mut old, tool, 0.0, &[0.0, 100.0]);
+
+        let mut s = pole_and_part_in_its_second_placement().0;
+        run(&mut s, "timeline.rename", json!({"feature": "Pole", "name": "Far"}));
+        run(&mut s, "construct.axis.two_points", json!({"a": {"point": [100, 0, 0]}, "b": {"point": [100, 0, 10]}, "name": "Pole"}));
+        turn_about_pole(&mut s, tool);
+        assert_eq!(turn_path(&s), [0u64; 0], "{tool}: the part's own axis");
+        assert_turned_about(&mut s, tool, 0.0, &[0.0, 100.0]);
+    }
+}
+
+/// What turns about the axis in the second placement is the same after the design is saved and
+/// opened, or replayed from its script, and follows the axis and that placement, and not the first one.
+#[test]
+fn a_turn_in_the_second_placement_is_saved_and_follows_the_axis_and_its_placement() {
+    for tool in TURNING_TOOLS {
+        let (mut s, _, first, second) = pole_and_part_in_its_second_placement();
+        turn_about_pole(&mut s, tool);
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let script = run(&mut s, "timeline.export_script", json!({}))["script"].clone();
+        let mut replayed = Session::default();
+        replayed.run_script(&script).unwrap_or_else(|e| panic!("{tool}: {e}"));
+        assert_turned_about(&mut replayed, tool, 0.0, &[0.0, 100.0]);
+        let mut s = reopened(&s);
+        assert_eq!(turn_path(&s), [second], "{tool}");
+        assert_turned_about(&mut s, tool, 0.0, &[0.0, 100.0]);
+        run(&mut s, "occurrence.move", json!({"occurrence": second, "translate": [5, 0, 0], "move_grounded": true}));
+        assert_turned_about(&mut s, tool, -5.0, &[0.0, 105.0]);
+        run(&mut s, "occurrence.move", json!({"occurrence": first, "translate": [-30, 0, 0], "move_grounded": true}));
+        assert_turned_about(&mut s, tool, -5.0, &[-30.0, 105.0]);
+        let to = json!({"a": {"point": [102, 0, 0]}, "b": {"point": [102, 0, 10]}});
+        run(&mut s, "timeline.redefine", json!({"feature": "Pole", "command": "construct.axis.two_points", "params": to}));
+        assert_turned_about(&mut s, tool, -3.0, &[-30.0, 105.0]);
+        run(&mut s, "edit.undo", json!({}));
+        assert_turned_about(&mut s, tool, -5.0, &[-30.0, 105.0]);
+    }
+}
+
+/// The marks on a pattern's copies while it is edited from the first placement stand about the
+/// axis as the pattern keeps it: at the copies of this placement, 100 mm beside the second's.
+#[test]
+fn the_marks_of_an_edited_pattern_stand_about_the_axis_it_keeps() {
+    let (mut s, part, first, second) = pole_and_part_in_its_second_placement();
+    turn_about_pole(&mut s, "solid.pattern.circular");
+    let id = s.doc.find_feature("Turn").unwrap().id;
+    let params = turn_params("solid.pattern.circular", "Profile", "Pole");
+    // The last is a pattern saved without the placement: the first has the axis 100 mm away.
+    for (occurrence, x, kept) in [(second, 100.0, true), (first, 0.0, true), (second, 200.0, false)] {
+        if !kept {
+            s.doc_mut().feature_mut(id).unwrap().kind.placed_axis_mut().unwrap().1.clear();
+            s.refresh();
+        }
+        run(&mut s, "component.activate", json!({"component": part, "occurrence": occurrence}));
+        let info = s.pattern_marker_info_for_edit("solid.pattern.circular", &params, Some(id)).unwrap();
+        assert!(info.markers.len() >= 3, "{info:?}");
+        let axis = cad_values::Vec3::new(x, 0.0, 0.0);
+        for at in info.markers.iter().flat_map(|marker| marker.positions) {
+            let from_axis = cad_values::Vec3::new(at.x, at.y, 0.0).dist(axis);
+            let ring = if kept { 10.0..=21.0 } else { 80.0..=91.0 };
+            assert!(ring.contains(&from_axis), "{from_axis} mm from the axis at x = {x}");
+        }
+    }
+    // A block of the design, 10 to 20 mm from the axis, is copied where the axis is drawn.
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 5, "height": 10, "corner": [110, 0, 0], "operation": "new", "body_name": "Far"}));
+    run(&mut s, "component.activate", json!({"component": part, "occurrence": second}));
+    let params = turn_params("solid.pattern.circular", "Far", "Pole");
+    let info = s.pattern_marker_info_for_edit("solid.pattern.circular", &params, None).unwrap();
+    let ats: Vec<_> = info.markers.iter().flat_map(|marker| marker.positions).collect();
+    assert!(ats.len() >= 3, "{info:?}");
+    let spread = |of: &dyn Fn(&cad_values::Vec3) -> f64| {
+        let all = ats.iter().map(of);
+        all.clone().fold(f64::MIN, f64::max) - all.fold(f64::MAX, f64::min)
+    };
+    // The middles of the copies are 15.2 mm from the axis, a quarter turn apart.
+    assert!(spread(&|at| at.x) < 42.0 && spread(&|at| at.y) < 42.0, "{ats:?}");
+}
+
+/// The placement the axis was picked in is deleted: `Turn` says that its axis is to be picked
+/// again and makes nothing, rather than turn about the axis as another placement has it.
+#[test]
+fn a_turn_whose_placement_is_deleted_asks_for_its_axis_again() {
+    for tool in TURNING_TOOLS {
+        let (mut s, part, first, second) = pole_and_part_in_its_second_placement();
+        turn_about_pole(&mut s, tool);
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "selection.delete", json!({"occurrences": [second]}));
+        let id = s.doc.find_feature("Turn").unwrap().id;
+        let error = s.model.result(id).unwrap().error.clone().unwrap_or_default();
+        assert!(error.contains("the reference `Pole`"), "{tool}: {error:?}");
+        assert!(!s.model.state().bodies.iter().any(|b| b.feature == id), "{tool}");
+        // Picked again, it is where the placement active then has it: the first, or a new one.
+        let mut again = reopened(&s);
+        run(&mut again, "component.activate", json!({"component": part, "occurrence": first}));
+        edit_turn(&mut again, tool, turn_params(tool, "Profile", "Pole"));
+        assert_eq!(turn_path(&again), [0u64; 0], "{tool}");
+        assert_turned_about(&mut again, tool, 100.0, &[0.0]);
+        let third = run(&mut s, "occurrence.copy", json!({"occurrence": first, "translate": [100, 0, 0]}))["occurrence"].as_u64().unwrap();
+        run(&mut s, "component.activate", json!({"component": part, "occurrence": third}));
+        edit_turn(&mut s, tool, turn_params(tool, "Profile", "Pole"));
+        assert_eq!(turn_path(&s), [third], "{tool}");
+        assert_turned_about(&mut s, tool, 0.0, &[0.0, 100.0]);
+    }
+}
+
+/// The part and the axis in an assembly that is placed twice: each placement of the assembly
+/// has the axis beside the part alike. A part in it once is right without a path, and stays so
+/// without the assembly's second placement. One in it twice is turned about the axis as its own
+/// second placement has it, whichever placement of the assembly is left.
+#[test]
+fn an_axis_inside_an_assembly_placed_twice_is_the_one_beside_the_part() {
+    for tool in TURNING_TOOLS {
+        for twice in [false, true] {
+            let mut s = Session::default();
+            let (assembly, one) = created(&mut s, "Assembly");
+            run(&mut s, "construct.axis.two_points", json!({"a": {"point": [100, 0, 0]}, "b": {"point": [100, 0, 10]}, "name": "Pole"}));
+            let part = run(&mut s, "component.create", json!({"name": "Part", "activate": false}));
+            let (part, mut inside) = (part["component"].as_u64().unwrap(), part["occurrence"].as_u64().unwrap());
+            if twice {
+                inside = run(&mut s, "occurrence.copy", json!({"occurrence": inside}))["occurrence"].as_u64().unwrap();
+            }
+            run(&mut s, "occurrence.move", json!({"occurrence": inside, "translate": [100, 0, 0], "move_grounded": true}));
+            run(&mut s, "component.activate", json!({"component": 0}));
+            let two = run(&mut s, "occurrence.copy", json!({"component": assembly, "translate": [1000, 0, 0]}))["occurrence"].as_u64().unwrap();
+            run(&mut s, "component.activate", json!({"component": part, "occurrence": inside, "path": [two, inside]}));
+            turn_about_pole(&mut s, tool);
+            let (kept, at): (Vec<u64>, &[f64]) = if twice { (vec![two, inside], &[0.0, 100.0]) } else { (Vec::new(), &[100.0]) };
+            assert_eq!(turn_path(&s), kept, "{tool} twice {twice}");
+            let all: Vec<f64> = at.iter().copied().chain(at.iter().map(|x| x + 1000.0)).collect();
+            assert_turned_about(&mut s, tool, 0.0, &all);
+            run(&mut s, "component.activate", json!({"component": 0}));
+            for (gone, shift) in [(one, 1000.0), (two, 0.0)] {
+                let mut left = reopened(&s);
+                run(&mut left, "selection.delete", json!({"occurrences": [gone]}));
+                let at: Vec<f64> = at.iter().map(|x| x + shift).collect();
+                assert_turned_about(&mut left, tool, 0.0, &at);
+            }
+        }
+    }
+}
+
+/// An assembly that holds the axis and the part twice becomes a design of its own: the path starts
+/// at that design's root, and the part is the same in both.
+#[test]
+fn an_extracted_assembly_keeps_the_placement_of_an_axis_inside_it() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-axis-placement-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for tool in TURNING_TOOLS {
+        let mut s = Session::default();
+        let (assembly, _) = created(&mut s, "Assembly");
+        run(&mut s, "construct.axis.two_points", json!({"a": {"point": [100, 0, 0]}, "b": {"point": [100, 0, 10]}, "name": "Pole"}));
+        let part = run(&mut s, "component.create", json!({"name": "Part", "activate": false}));
+        let second = run(&mut s, "occurrence.copy", json!({"occurrence": part["occurrence"]}))["occurrence"].as_u64().unwrap();
+        run(&mut s, "occurrence.move", json!({"occurrence": second, "translate": [100, 0, 0], "move_grounded": true}));
+        run(&mut s, "component.activate", json!({"component": part["component"], "occurrence": second}));
+        turn_about_pole(&mut s, tool);
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let path = dir.join(format!("{tool}.solidcraft"));
+        run(&mut s, "component.extract", json!({"component": assembly, "path": path}));
+        assert_turned_about(&mut s, tool, 0.0, &[0.0, 100.0]);
+        let mut own = Session::default();
+        run(&mut own, "doc.open", json!({"path": path}));
+        assert_eq!(turn_path(&own), [second], "{tool}");
+        assert_turned_about(&mut own, tool, 0.0, &[0.0, 100.0]);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A copy of the part as a component of its own, a copy of the features in the part, the axis moved
+/// to another component and the second placement moved into one: none changes what is turned.
+#[test]
+fn copying_and_moving_a_part_keeps_what_it_turns_about_the_axis_of_its_second_placement() {
+    for tool in TURNING_TOOLS {
+        let made = || {
+            let (mut s, part, first, second) = pole_and_part_in_its_second_placement();
+            turn_about_pole(&mut s, tool);
+            run(&mut s, "component.activate", json!({"component": 0}));
+            (s, part, first, second)
+        };
+        for translate in [[0, 0, 0], [50, 0, 0], [0, 60, 0]] {
+            let (mut s, part, first, second) = made();
+            run(&mut s, "component.paste_new", json!({"component": part, "translate": translate}));
+            let copy = s.doc.occurrences.iter().find(|o| ![first, second].contains(&o.id)).unwrap();
+            let at = solidcraft_doc::apply_point(&copy.transform, cad_values::Vec3::ZERO);
+            assert!(
+                at.dist(cad_values::Vec3::new(f64::from(translate[0]), f64::from(translate[1]), 0.0)) < 1e-9,
+                "{tool}: the copy is at {at:?}, not {translate:?}"
+            );
+            let copy = copy.component;
+            run(&mut s, "component.delete", json!({"component": part}));
+            assert!(s.doc.features.iter().any(|f| f.component == copy), "{tool}");
+            if translate[1] == 0 {
+                assert_turned_about(&mut s, tool, 0.0, &[f64::from(translate[0])]);
+                continue;
+            }
+            let measured = run(&mut s, "inspect.measure", json!({}));
+            let bodies = measured["bodies"].as_array().unwrap();
+            assert_eq!(bodies.len(), if tool == "solid.pattern.circular" { 4 } else { 1 }, "{tool}");
+            for (i, to) in [[-20.0, 20.0], [40.0, 80.0]].into_iter().enumerate() {
+                assert!(reach(bodies, i).iter().zip(to).all(|(found, to)| (found - to).abs() < 0.01), "{tool}: {:?}, not {to:?}", reach(bodies, i));
+            }
+        }
+
+        let (mut s, part, first, second) = made();
+        if tool != "solid.pattern.circular" {
+            run(&mut s, "timeline.copy", json!({"features": ["Profile", "Turn"]}));
+            run(&mut s, "timeline.paste", json!({"component": part, "component_path": [first]}));
+            run(&mut s, "timeline.delete", json!({"features": ["Turn"]}));
+            let kept: Vec<&[u64]> = s.doc.features.iter().filter_map(|f| f.kind.placed_axis()).map(|(_, path)| path).collect();
+            assert_eq!(kept, [[second]], "{tool}");
+            assert_turned_about(&mut s, tool, 0.0, &[0.0, 100.0]);
+        }
+
+        let (mut s, _, _, second) = made();
+        let other = run(&mut s, "component.create", json!({"name": "Other", "activate": false}));
+        run(&mut s, "occurrence.move", json!({"occurrence": other["occurrence"], "translate": [30, 0, 0], "move_grounded": true}));
+        run(&mut s, "component.move_features", json!({"features": ["Pole"], "component": other["component"]}));
+        assert_eq!(turn_path(&s), [second], "{tool}");
+        assert_turned_about(&mut s, tool, 0.0, &[0.0, 100.0]);
+
+        let (mut s, _, _, second) = made();
+        let other = run(&mut s, "component.create", json!({"name": "Other", "activate": false}));
+        run(&mut s, "occurrence.move", json!({"occurrence": other["occurrence"], "translate": [30, 0, 0], "move_grounded": true}));
+        run(&mut s, "occurrence.reparent", json!({"occurrence": second, "parent": other["component"]}));
+        assert_eq!(turn_path(&s), [other["occurrence"].as_u64().unwrap(), second], "{tool}");
+        assert_turned_about(&mut s, tool, 0.0, &[0.0, 100.0]);
+    }
+}
+
+/// A pattern of the feature that turns about the axis follows the second placement with it.
+#[test]
+fn a_pattern_of_a_turn_follows_the_placement_of_its_axis() {
+    let (mut s, _, _, second) = pole_and_part_in_its_second_placement();
+    turn_about_pole(&mut s, "solid.revolve");
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["Turn"], "dir1": [0, 0, 1], "count1": 2, "spacing1": 40}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    for (step, r) in [(0, 15.0), (5, 20.0)] {
+        run(&mut s, "occurrence.move", json!({"occurrence": second, "translate": [step, 0, 0], "move_grounded": true}));
+        let measured = run(&mut s, "inspect.measure", json!({}));
+        let volume: f64 = measured["bodies"].as_array().unwrap().iter().map(|b| b["volume_mm3"].as_f64().unwrap()).sum();
+        let size = 4.0 * std::f64::consts::TAU * r * 100.0;
+        assert!((volume - size).abs() < size * 1e-4, "{volume}, not {size}: two rings in each of two placements");
+    }
+}
+
+/// A circular pattern of a feature, whose copies are bodies of their own and meet nothing, reads no
+/// placement but that of its axis, and follows it.
+#[test]
+fn a_circular_pattern_of_a_feature_follows_the_placement_of_its_axis() {
+    let (mut s, _, _, second) = pole_and_part_in_its_second_placement();
+    draw(&mut s, "solid.pattern.circular", "Profile", 10);
+    run(&mut s, "solid.pattern.circular", json!({"features": ["Profile"], "axis": "Pole", "count": 4, "name": "Turn"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    for (step, at, outer) in [(0, 0.0, 20.0), (5, -5.0, 25.0)] {
+        run(&mut s, "occurrence.move", json!({"occurrence": second, "translate": [step, 0, 0], "move_grounded": true}));
+        assert_made_about(&s, "Turn", at, outer, "of a feature");
+    }
+}
+
+/// A pattern made with the timeline rolled back comes before the feature it copies. Its copies
+/// follow the placement of that feature's axis as the feature does.
+#[test]
+fn a_pattern_before_the_turn_it_copies_follows_the_placement_of_its_axis() {
+    for tool in ["solid.revolve", "solid.coil"] {
+        let (mut s, _, _, second) = pole_and_part_in_its_second_placement();
+        turn_about_pole(&mut s, tool);
+        let at = s.doc.features.iter().position(|f| f.name == "Turn").unwrap();
+        run(&mut s, "timeline.rollback", json!({"position": at}));
+        run(&mut s, "solid.pattern.rectangular", json!({"features": ["Turn"], "dir1": [0, 0, 1], "count1": 2, "spacing1": 40, "name": "Row"}));
+        run(&mut s, "timeline.rollback", json!({}));
+        let row = s.doc.find_feature("Row").unwrap().id;
+        assert!(s.doc.feature_index(row) < s.doc.feature_index(s.doc.find_feature("Turn").unwrap().id), "{tool}");
+        run(&mut s, "component.activate", json!({"component": 0}));
+        for (step, at, outer) in [(0, 0.0, 20.0), (5, -5.0, 25.0)] {
+            run(&mut s, "occurrence.move", json!({"occurrence": second, "translate": [step, 0, 0], "move_grounded": true}));
+            assert_made_about(&s, "Row", at, outer, tool);
+        }
+    }
+}
+
+/// A feature moved to another part of an assembly, from the assembly's second placement, keeps
+/// that placement of the assembly, and the axis of the design as it is seen from there.
+#[test]
+fn a_turn_moved_to_another_part_keeps_the_placement_of_its_axis() {
+    for tool in ["solid.revolve", "surface.revolve", "solid.coil"] {
+        let mut s = Session::default();
+        run(&mut s, "construct.axis.two_points", json!({"a": {"point": [100, 0, 0]}, "b": {"point": [100, 0, 10]}, "name": "Pole"}));
+        let (assembly, _) = created(&mut s, "Assembly");
+        let part = run(&mut s, "component.create", json!({"name": "Part", "activate": false}));
+        let other = run(&mut s, "component.create", json!({"name": "Other", "activate": false}));
+        run(&mut s, "occurrence.move", json!({"occurrence": other["occurrence"], "translate": [0, 0, 30], "move_grounded": true}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let two = run(&mut s, "occurrence.copy", json!({"component": assembly, "translate": [100, 0, 0]}))["occurrence"].as_u64().unwrap();
+        let inside = part["occurrence"].as_u64().unwrap();
+        run(&mut s, "component.activate", json!({"component": part["component"], "occurrence": inside, "path": [two, inside]}));
+        turn_about_pole(&mut s, tool);
+        assert_eq!(turn_path(&s), [two, inside], "{tool}");
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "component.move_features", json!({"features": ["Profile", "Turn"], "component": other["component"]}));
+        assert_eq!(turn_path(&s), [two, other["occurrence"].as_u64().unwrap()], "{tool}");
+        assert_turned_about(&mut s, tool, 0.0, &[0.0, 100.0]);
+    }
+}
+
+/// Paste New of a part with two turns, each about the axis `Pole` as another placement of the part
+/// has it. The copy has one placement: it holds both turns where the two placements stand alike,
+/// at its place and moved, and is refused where they stand apart, until one turns about an axis of
+/// the part's own, as the refusal says.
+#[test]
+fn a_part_with_axes_picked_in_two_placements_is_copied_unless_they_stand_apart() {
+    for tool in ["solid.revolve", "surface.revolve", "solid.coil"] {
+        let two_turns = |apart: bool| {
+            let (mut s, part, first, second) = pole_and_part_in_its_second_placement();
+            if !apart {
+                run(&mut s, "component.activate", json!({"component": 0}));
+                run(&mut s, "occurrence.move", json!({"occurrence": first, "translate": [100, 0, 0], "move_grounded": true}));
+                run(&mut s, "component.activate", json!({"component": part, "occurrence": second}));
+            }
+            turn_about_pole(&mut s, tool);
+            run(&mut s, "component.activate", json!({"component": part, "occurrence": first}));
+            draw(&mut s, tool, "Other profile", if apart { 80 } else { 10 });
+            let mut other = turn_params(tool, "Other profile", "Pole");
+            other["name"] = json!("Other turn");
+            run(&mut s, tool, other);
+            let path = |name: &str| s.doc.find_feature(name).unwrap().kind.placed_axis().unwrap().1.to_vec();
+            assert_eq!((path("Turn"), path("Other turn")), (vec![second], Vec::new()), "{tool}");
+            run(&mut s, "component.activate", json!({"component": 0}));
+            (s, part, second)
+        };
+        for y in [0, 300] {
+            let (mut s, part, ..) = two_turns(false);
+            run(&mut s, "component.paste_new", json!({"component": part, "translate": [0, y, 0]}));
+            // Both turns in both placements and in the copy, all about x = 100.
+            assert_reach(&mut s, 6, [80.0, 120.0], Some(40.0), &format!("{tool} copied {y} mm on"));
+
+            let (mut s, part, second) = two_turns(true);
+            let paste = json!({"component": part, "translate": [0, y, 0]});
+            let saved = s.doc.to_json();
+            let e = s.execute("component.paste_new", &paste).unwrap_err().to_string();
+            assert!(e.contains("Turn and Other turn turn about axes outside Part"), "{tool}: {e}");
+            let way =
+                "roll the timeline back to before Turn, make a construction axis inside Part where Turn has its axis now, roll forward, edit Turn";
+            assert!(e.contains(way), "{tool}: {e}");
+            assert_eq!(e.matches("invalid parameters").count(), 1, "{tool}: {e}");
+            assert_eq!(s.doc.to_json(), saved, "{tool}: a refusal changes nothing");
+            let turn = s.doc.features.iter().position(|f| f.name == "Turn").unwrap();
+            run(&mut s, "timeline.roll_to", json!({"position": turn}));
+            run(&mut s, "component.activate", json!({"component": part, "occurrence": second}));
+            run(&mut s, "construct.axis.two_points", json!({"a": {"point": [100, 0, 0]}, "b": {"point": [100, 0, 10]}, "name": "Own"}));
+            run(&mut s, "timeline.roll_to", json!({"position": "end"}));
+            edit_turn(&mut s, tool, turn_params(tool, "Profile", "Own"));
+            run(&mut s, "component.activate", json!({"component": 0}));
+            run(&mut s, "component.paste_new", paste);
+            // The part's turns stand about x = 0 and x = 100 in it, its placements at x = 0 and
+            // x = 100, the copy at x = 0.
+            assert_reach(&mut s, 6, [-20.0, 220.0], Some(40.0), &format!("{tool} copied {y} mm on with an axis of its own"));
+        }
+    }
+}
+
+/// A turn of the design keeps no path in a part it is moved into or started for: the first placement
+/// is the one without.
+#[test]
+fn a_turn_of_the_design_keeps_no_path_in_a_new_part() {
+    for moves in [true, false] {
+        let mut s = Session::default();
+        run(&mut s, "construct.axis.two_points", json!({"a": {"point": [100, 0, 0]}, "b": {"point": [100, 0, 10]}, "name": "Pole"}));
+        draw(&mut s, "solid.revolve", "Profile", 110);
+        run(&mut s, "solid.revolve", turn_params("solid.revolve", "Profile", "Pole"));
+        if moves {
+            let part = run(&mut s, "component.create", json!({"name": "Part", "activate": false}))["component"].clone();
+            run(&mut s, "component.move_features", json!({"features": ["Profile", "Turn"], "component": part}));
+        } else {
+            let mut params = turn_params("solid.revolve", "Profile", "Pole");
+            params["operation"] = json!("new_component");
+            edit_turn(&mut s, "solid.revolve", params);
+        }
+        assert_ne!(s.doc.find_feature("Turn").unwrap().component, 0);
+        assert_eq!(turn_path(&s), [0u64; 0], "moves {moves}");
+        assert_reach(&mut s, 1, [80.0, 120.0], Some(40.0), &format!("moves {moves}"));
+    }
+}
+
+/// An edit that starts a component of its own for the turned body, or takes it out again, leaves
+/// the body where it is.
+#[test]
+fn a_turn_edited_into_a_new_component_and_back_keeps_the_placement_of_its_axis() {
+    let (mut s, part, first, second) = pole_and_part_in_its_second_placement();
+    turn_about_pole(&mut s, "solid.revolve");
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "selection.delete", json!({"occurrences": [first]}));
+    run(&mut s, "component.activate", json!({"component": part, "occurrence": second}));
+    let mut params = turn_params("solid.revolve", "Profile", "Pole");
+    params["operation"] = json!("new_component");
+    edit_turn(&mut s, "solid.revolve", params.clone());
+    let own = s.doc.find_feature("Turn").unwrap().component;
+    let inside = s.doc.occurrences.iter().find(|o| o.component == own).unwrap().id;
+    assert_eq!(turn_path(&s), [second, inside]);
+    assert_turned_about(&mut s, "solid.revolve", 0.0, &[100.0]);
+    params["operation"] = json!("new");
+    params["new_component"] = json!(false);
+    edit_turn(&mut s, "solid.revolve", params);
+    assert_eq!(turn_path(&s), [second]);
+    assert_turned_about(&mut s, "solid.revolve", 0.0, &[100.0]);
+}
+
 /// #3223 for Loft: a loft from a circle on the nested part's face to one 5 mm above joins it.
 #[test]
 fn a_loft_from_a_nested_step_parts_face_joins_it() {
@@ -3632,7 +4197,7 @@ fn resolver_order_is_feature_first_at_every_site() {
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.revolve", json!({"sketch": "Profile", "axis": &axis_key, "angle": "180 deg", "name": "Revolved"}));
     let f = s.doc.features.iter().find(|f| f.name == "Revolved").unwrap();
-    let FeatureKind::Revolve { axis: solidcraft_doc::AxisRef::Construction { feature }, .. } = &f.kind else { panic!("{:?}", f.kind) };
+    let FeatureKind::Revolve { axis: solidcraft_doc::AxisRef::Construction { feature, .. }, .. } = &f.kind else { panic!("{:?}", f.kind) };
     assert_eq!(feature.0, axis_id);
 
     // plane_param: a sketch on the named plane is attached to the feature, not the datum.
@@ -5881,5 +6446,415 @@ fn a_typed_capture_is_refused_for_a_turned_parent_whatever_the_parameter_holds()
         let e = s.execute("occurrence.reparent", &json!({"occurrence": part, "parent": turned})).unwrap_err().to_string();
         assert!(e.contains("typed with parameters"), "{value} {key} {typed}: {e}");
         assert_eq!(s.doc.features, features, "a refusal changes nothing");
+    }
+}
+
+/// A line at x = `line` about which the 10 mm wide square from x = `from` is turned, both as the
+/// component of the feature has them.
+#[derive(Clone, Copy)]
+struct Turned {
+    from: f64,
+    line: f64,
+}
+
+impl Turned {
+    /// How far the square reaches from the line.
+    fn outer(self) -> f64 {
+        (self.from - self.line).abs().max((self.from + 10.0 - self.line).abs())
+    }
+}
+
+/// Where the root axes `Pole` and `Near` are.
+const POLE: f64 = 100.0;
+const NEAR: f64 = 95.0;
+/// Where the two placements of the component `Part` are, and those of `Other`.
+const PART: [f64; 2] = [0.0, 100.0];
+const OTHER: [f64; 2] = [300.0, 500.0];
+/// What there is to turn: name, whether it is the Part's own, where it starts in its component.
+const SQUARES: [(&str, bool, f64); 4] = [("Own", true, 10.0), ("Own 2", true, 30.0), ("Root", false, 110.0), ("Root 2", false, 130.0)];
+
+/// The design all cases start from, and the placements of the Part and the Other.
+fn grid(tool: &str) -> (Session, [u64; 2], [[u64; 2]; 2]) {
+    let mut s = Session::default();
+    for (name, x) in [("Pole", POLE), ("Near", NEAR)] {
+        run(&mut s, "construct.axis.two_points", json!({"a": {"point": [x, 0, 0]}, "b": {"point": [x, 0, 10]}, "name": name}));
+    }
+    let mut parts = [0; 2];
+    let mut placed = [[0; 2]; 2];
+    for (k, (name, at)) in [("Part", PART), ("Other", OTHER)].into_iter().enumerate() {
+        let made = run(&mut s, "component.create", json!({"name": name, "activate": false, "grounded": false}));
+        parts[k] = made["component"].as_u64().unwrap();
+        let first = made["occurrence"].as_u64().unwrap();
+        let second = run(&mut s, "occurrence.copy", json!({"occurrence": first}))["occurrence"].as_u64().unwrap();
+        placed[k] = [first, second];
+        for (occurrence, x) in placed[k].into_iter().zip(at) {
+            if x != 0.0 {
+                run(&mut s, "occurrence.move", json!({"occurrence": occurrence, "translate": [x, 0, 0], "move_grounded": true}));
+            }
+        }
+    }
+    for (name, own, x) in SQUARES {
+        activate(&mut s, if own { parts[0] } else { 0 }, None);
+        let sketch = if tool == "solid.pattern.circular" { format!("{name} square") } else { name.into() };
+        let sketch = run(&mut s, "sketch.create", json!({"plane": "XZ", "name": sketch}))["sketch"].clone();
+        run(&mut s, "sketch.line", json!({"points": [[x, 0], [x + 10.0, 0], [x + 10.0, 10], [x, 10], [x, 0]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        if tool == "solid.pattern.circular" {
+            run(&mut s, "solid.extrude", json!({"sketch": sketch, "distance": 5, "operation": "new", "name": name, "body_name": name}));
+        }
+    }
+    activate(&mut s, 0, None);
+    (s, parts, placed)
+}
+
+fn activate(s: &mut Session, component: u64, occurrence: Option<u64>) {
+    run(s, "component.activate", occurrence.map_or_else(|| json!({"component": component}), |o| json!({"component": component, "occurrence": o})));
+}
+
+/// `tool` with `of` about `axis`; `larger` is another size that reaches as far.
+fn grid_params(tool: &str, of: &str, axis: &str, larger: bool) -> Value {
+    match tool {
+        "solid.coil" => {
+            json!({"sketch": of, "axis": axis, "pitch": if larger { 16 } else { 15 }, "revolutions": 2, "operation": "new", "name": "Turn"})
+        }
+        "surface.revolve" => json!({"sketch": of, "axis": axis, "angle": if larger { "360 deg" } else { "350 deg" }, "name": "Turn"}),
+        "solid.pattern.circular" => json!({"bodies": [of], "axis": axis, "count": if larger { 2 } else { 4 }, "name": "Turn"}),
+        _ => json!({"sketch": of, "axis": axis, "angle": if larger { "360 deg" } else { "350 deg" }, "operation": "new", "name": "Turn"}),
+    }
+}
+
+/// The bodies the feature `name` made as the design shows them: how many, the least x, the most x,
+/// the most y. Or why there are none.
+fn grid_seen(s: &mut Session, name: &str) -> String {
+    let Some(id) = s.doc.find_feature(name).map(|f| f.id) else { return "no feature".into() };
+    if let Some(e) = s.model.result(id).and_then(|r| r.error.clone()) {
+        return format!("fails: {e:?}").chars().take(110).collect();
+    }
+    let world = s.world_state().unwrap();
+    let names: Vec<&str> = world.bodies.iter().filter(|b| b.feature == id).map(|b| b.name.as_str()).collect();
+    let measured = run(s, "inspect.measure", json!({}));
+    let made: Vec<&Value> =
+        measured["bodies"].as_array().unwrap().iter().filter(|b| b["name"].as_str().is_some_and(|n| names.contains(&n))).collect();
+    let end = |end: &str, axis: usize, sign: f64| made.iter().map(|b| sign * b["bbox"][end][axis].as_f64().unwrap()).fold(f64::MAX, f64::min) * sign;
+    let whole = |v: f64| v.round() + 0.0;
+    format!("{} bodies, x {} to {}, y {}", made.len(), whole(end("min", 0, 1.0)), whole(end("max", 0, -1.0)), whole(end("max", 1, -1.0)))
+}
+
+/// Whether `Turn` is a pattern of bodies saved with the placements they were picked at.
+fn saves(s: &Session) -> bool {
+    let turn = s.doc.find_feature("Turn").map(|f| &f.kind);
+    matches!(turn, Some(solidcraft_doc::FeatureKind::Pattern { placements, .. }) if !placements.is_empty())
+}
+
+/// `tool` about an axis of the design in a part placed twice, made in either placement of its own
+/// square or one of the design, then edited, pasted and moved every way: each case stands where a
+/// calculation by hand has it. The square and the line are always taken as one placement has them,
+/// the one the square is read in; its own square is the part's in every placement, so there it is
+/// the one the axis was picked in (#43496).
+fn assert_reads_square_and_line_in_one_placement(tool: &str) {
+    let mut rows: Vec<(String, String, String)> = Vec::new();
+    let captured = tool.ends_with("revolve");
+    let (base, parts, placed) = grid(tool);
+    let doc = (*base.doc).clone();
+    let fresh = || Session::new(doc.clone());
+    // By hand: the square and the line as placement `by` has them, at `at`.
+    let whole = |v: f64| v.round() + 0.0;
+    let hand = |t: Turned, at: &[f64], larger: bool| {
+        // How far it reaches from the line to the left, to the right and to the front, and the bodies.
+        let (from, to) = (t.from - t.line, t.from + 10.0 - t.line);
+        let (left, right, front, count) = match (tool, larger) {
+            // The square stands 5 mm to the front: turned by 90, 180 and 270 degrees, or by 180 only.
+            ("solid.pattern.circular", false) => (to.max(5.0), (-from).max(5.0), t.outer(), 3),
+            ("solid.pattern.circular", true) => (to, -from, 0.0, 1),
+            _ => (t.outer(), t.outer(), t.outer(), 1),
+        };
+        let (first, last) = (at.iter().copied().fold(f64::MAX, f64::min), at.iter().copied().fold(f64::MIN, f64::max));
+        format!("{} bodies, x {} to {}, y {}", at.len() * count, whole(first + t.line - left), whole(last + t.line + right), whole(front))
+    };
+    // The copies of a body of another component are bodies of that component, shown where the
+    // first placement has them.
+    let pattern = tool == "solid.pattern.circular";
+    let shown = |own: bool, at: [f64; 2]| if own || !pattern { at.to_vec() } else { vec![at[0]] };
+    for (of, own, x) in SQUARES.into_iter().step_by(2) {
+        for made in 0..2 {
+            // The placement a square of the root is read in: the one the frame of a revolve is
+            // taken from, else the first.
+            let read = |by: usize| if captured { PART[by] } else { PART[0] };
+            let start = if own { Turned { from: x, line: POLE - PART[made] } } else { Turned { from: x - read(made), line: POLE - read(made) } };
+            let build = || {
+                let mut s = fresh();
+                activate(&mut s, parts[0], Some(placed[0][made]));
+                s.execute(tool, &grid_params(tool, of, "Pole", false)).map(|_| s).map_err(|e| format!("refused: {e}"))
+            };
+            let case = format!("{tool} {of} made in {}", made + 1);
+            let mut row = |what: String, hand: String, seen: std::result::Result<String, String>| {
+                rows.push((format!("{case}: {what}"), hand, seen.unwrap_or_else(|e| e.chars().take(160).collect())));
+            };
+            let mut built = build();
+            row("create".into(), hand(start, &shown(own, PART), false), built.as_mut().map(|s| grid_seen(s, "Turn")).map_err(|e| e.clone()));
+            let Ok(built) = built else { continue };
+            let after = built.doc.clone();
+            if own {
+                let mut s = Session::new((*after).clone());
+                let params = json!({"feature": "Turn", "command": tool, "params": grid_params(tool, of, "Pole", true)});
+                let done = s.execute("timeline.redefine", &params).map(|_| grid_seen(&mut s, "Turn")).map_err(|e| format!("refused: {e}"));
+                row("edit in the design: size".into(), hand(start, &PART, true), done);
+            }
+            for by in 0..2 {
+                let mut edit = |what: String, (to, to_own): (&str, bool), axis: &str, larger: bool, t: Turned| {
+                    let mut s = Session::new((*after).clone());
+                    activate(&mut s, parts[0], Some(placed[0][by]));
+                    let done = s
+                        .execute("timeline.redefine", &json!({"feature": "Turn", "command": tool, "params": grid_params(tool, to, axis, larger)}))
+                        .map(|_| grid_seen(&mut s, "Turn"))
+                        .map_err(|e| format!("refused: {e}"));
+                    row(format!("edit in {}: {what}", by + 1), hand(t, &shown(own && to_own, PART), larger), done);
+                };
+                edit("size".into(), (of, own), "Pole", true, start);
+                let near = if own { NEAR - PART[by] } else { NEAR - read(made) };
+                edit("axis".into(), (of, own), "Near", false, Turned { line: near, ..start });
+                for (to, to_own, to_x) in SQUARES.into_iter().filter(|(to, ..)| *to != of) {
+                    for (axis, at) in [("Pole", POLE), ("Near", NEAR)] {
+                        // An axis that is not picked anew stays the line it was, except that one read
+                        // in the first placement for a square of the root never was one picked there. A
+                        // pattern saves that placement and copies the part's square there too.
+                        let line = if !to_own || pattern && !own {
+                            at - read(by)
+                        } else if axis == "Pole" && (own || captured) {
+                            start.line
+                        } else {
+                            at - PART[by]
+                        };
+                        let from = if to_own { to_x } else { to_x - read(by) };
+                        edit(format!("{to} about {axis}"), (to, to_own), axis, false, Turned { from, line });
+                    }
+                }
+            }
+            // The sketch set on its own, as a script does.
+            for (by, (to, to_own, to_x)) in (0..2).flat_map(|by| SQUARES.map(|to| (by, to))).filter(|(_, (to, ..))| *to != of && !pattern) {
+                let mut s = Session::new((*after).clone());
+                activate(&mut s, parts[0], Some(placed[0][by]));
+                let sketch = s.doc.find_feature(to).unwrap().id;
+                let done = s
+                    .execute("timeline.edit", &json!({"feature": "Turn", "set": {"sketch": sketch}}))
+                    .map(|_| grid_seen(&mut s, "Turn"))
+                    .map_err(|e| format!("refused: {e}"));
+                let line = if !to_own {
+                    POLE - read(by)
+                } else if own || captured {
+                    start.line
+                } else {
+                    POLE - PART[by]
+                };
+                let from = if to_own { to_x } else { to_x - read(by) };
+                row(format!("set in {}: {to}", by + 1), hand(Turned { from, line }, &PART, false), done);
+            }
+            // An axis a script sets keeps the placement.
+            if captured {
+                let mut s = Session::new((*after).clone());
+                let near = s.doc.find_feature("Near").unwrap().id;
+                let done = s
+                    .execute("timeline.edit", &json!({"feature": "Turn", "set": {"axis": {"type": "construction", "feature": near}}}))
+                    .map(|_| grid_seen(&mut s, "Turn"))
+                    .map_err(|e| format!("refused: {e}"));
+                let line = NEAR - if own { PART[made] } else { read(made) };
+                row("set the axis".into(), hand(Turned { line, ..start }, &PART, false), done);
+            }
+            for (dest, at) in [PART, OTHER].into_iter().enumerate() {
+                for active in [None, Some(0), Some(1)] {
+                    for target in 0..2 {
+                        for with in [true, false] {
+                            // The copy of a body picked in the design is not found again: "the placement
+                            // was copied from no longer shows it", without a path too.
+                            if pattern && !own && with {
+                                continue;
+                            }
+                            let mut s = Session::new((*after).clone());
+                            let features = match (with, tool) {
+                                (false, _) => json!(["Turn"]),
+                                (true, "solid.pattern.circular") => json!([format!("{of} square"), of, "Turn"]),
+                                _ => json!([of, "Turn"]),
+                            };
+                            run(&mut s, "timeline.copy", json!({"features": features}));
+                            activate(&mut s, active.map_or(0, |_| parts[dest]), active.map(|k: usize| placed[dest][k]));
+                            let done = s
+                                .execute("timeline.paste", &json!({"component": parts[dest], "component_path": [placed[dest][target]]}))
+                                .map(|_| grid_seen(&mut s, "Turn (2)"))
+                                .map_err(|e| format!("refused: {e}"));
+                            // Within the component its own square and the line stay as they are; else
+                            // both stand in the world as they did in the Part's first placement: the
+                            // copy of a square in the placement pasted into, one left behind as the
+                            // copy reads it.
+                            let frame = match (with, active) {
+                                (true, _) => at[target],
+                                (false, Some(active)) if captured => at[active],
+                                _ => at[0],
+                            };
+                            let t = match (own && dest == 0, with || !pattern) {
+                                (true, _) => start,
+                                (_, true) => Turned { from: x - frame, line: POLE - frame },
+                                // The copies are bodies of the component of the square.
+                                _ => Turned { from: x, line: POLE },
+                            };
+                            let active = active.map_or("root".into(), |k| (k + 1).to_string());
+                            row(
+                                format!(
+                                    "paste {} geometry into {} {}, active {active}",
+                                    if with { "with" } else { "without" },
+                                    ["Part", "Other"][dest],
+                                    target + 1
+                                ),
+                                hand(t, &if with || !pattern { at.to_vec() } else { shown(own, PART) }, false),
+                                done,
+                            );
+                        }
+                    }
+                }
+            }
+            // Not asked: a square of the design turned where its frame has it does not go with the
+            // placement it was made in, and a pattern made in the first does not follow it.
+            for moved in (0..2).filter(|moved| *moved != made || !(captured && !own || pattern && made == 0)) {
+                let mut s = Session::new((*after).clone());
+                let done = s
+                    .execute("occurrence.move", &json!({"occurrence": placed[0][moved], "translate": [50, 0, 0], "move_grounded": true}))
+                    .map(|_| grid_seen(&mut s, "Turn"))
+                    .map_err(|e| format!("refused: {e}"));
+                let mut now = PART;
+                now[moved] += 50.0;
+                let line = if own {
+                    POLE - now[made]
+                } else if captured {
+                    start.line
+                } else {
+                    POLE - now[0]
+                };
+                let from = if own || captured { start.from } else { x - now[0] };
+                row(format!("then {} moved by 50", moved + 1), hand(Turned { from, line }, &shown(own, now), false), done);
+            }
+        }
+    }
+    if tool == "solid.pattern.circular" {
+        // A body of the Part picked at a placement by its full name.
+        for by in 0..2 {
+            for (k, body) in ["Own (Part:1)", "Own (Part:2)"].into_iter().enumerate() {
+                let mut s = fresh();
+                activate(&mut s, parts[0], Some(placed[0][by]));
+                let done = s.execute(tool, &grid_params(tool, body, "Pole", false)).map_err(|e| format!("refused: {e}"));
+                let saved = saves(&s);
+                // One picked at another placement than the active one is copied there, by the first.
+                let expected = |saved: bool, axis: f64, by: usize, larger: bool| {
+                    if saved {
+                        hand(Turned { from: 10.0 + PART[k], line: axis }, &[0.0], larger)
+                    } else {
+                        hand(Turned { from: 10.0, line: axis - PART[by] }, &PART, larger)
+                    }
+                };
+                let case = format!("{tool} {body} (saved {saved}) made in {}", by + 1);
+                rows.push((
+                    format!("{case}: create"),
+                    expected(saved, POLE, by, false),
+                    done.map(|_| grid_seen(&mut s, "Turn")).unwrap_or_else(|e| e),
+                ));
+                let after = s.doc.clone();
+                for (again, occurrence) in placed[0].into_iter().enumerate() {
+                    for (axis, at) in [("Pole", POLE), ("Near", NEAR)] {
+                        let mut s = Session::new((*after).clone());
+                        activate(&mut s, parts[0], Some(occurrence));
+                        let done = s
+                            .execute("timeline.redefine", &json!({"feature": "Turn", "command": tool, "params": grid_params(tool, body, axis, true)}))
+                            .map(|_| grid_seen(&mut s, "Turn"))
+                            .unwrap_or_else(|e| format!("refused: {e}"));
+                        let now = saves(&s);
+                        let read = if axis == "Pole" && !saved { by } else { again };
+                        rows.push((format!("{case}: edit in {} about {axis} (saved {now})", again + 1), expected(now, at, read, true), done));
+                    }
+                }
+            }
+        }
+    }
+    let wrong: Vec<String> =
+        rows.iter().filter(|(_, hand, seen)| hand != seen).map(|(case, hand, seen)| format!("{case}: {seen}, not {hand}")).collect();
+    assert!(wrong.is_empty(), "{tool}, {} of {}:\n{}", wrong.len(), rows.len(), wrong.join("\n"));
+}
+
+#[test]
+fn a_revolve_reads_its_square_and_its_line_in_one_placement() {
+    assert_reads_square_and_line_in_one_placement("solid.revolve");
+}
+
+#[test]
+fn a_surface_revolve_reads_its_square_and_its_line_in_one_placement() {
+    assert_reads_square_and_line_in_one_placement("surface.revolve");
+}
+
+#[test]
+fn a_coil_reads_its_square_and_its_line_in_one_placement() {
+    assert_reads_square_and_line_in_one_placement("solid.coil");
+}
+
+#[test]
+fn a_circular_pattern_reads_its_square_and_its_line_in_one_placement() {
+    assert_reads_square_and_line_in_one_placement("solid.pattern.circular");
+}
+
+/// A pattern of components turns them about the axis as it is where they stand: a component of the
+/// design, whichever placement is active, and one inside the part as the active placement has both.
+#[test]
+fn a_pattern_of_components_turns_about_the_axis_beside_them() {
+    for by in 0..2 {
+        for inside in [false, true] {
+            let (mut s, parts, placed) = grid("solid.revolve");
+            let holder = if inside { parts[0] } else { 0 };
+            activate(&mut s, holder, None);
+            let pin = run(&mut s, "component.create", json!({"name": "Pin", "activate": true, "grounded": false}));
+            run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 10, "corner": [-1, -1, 0], "body_name": "Pin body"}));
+            activate(&mut s, holder, None);
+            let at = if inside { 10 } else { 110 };
+            run(&mut s, "occurrence.move", json!({"occurrence": pin["occurrence"], "translate": [at, 0, 0], "move_grounded": true}));
+            activate(&mut s, parts[0], Some(placed[0][by]));
+            run(&mut s, "solid.pattern.circular", json!({"components": ["Pin"], "axis": "Pole", "count": 4}));
+            // 10 mm from the line at x = 100 in the design, and in the part from its second
+            // placement; from the first 90 mm from it, once more 100 mm on.
+            let (count, x) = match (inside, by) {
+                (false, _) => (4, [89.0, 111.0]),
+                (true, 0) => (8, [9.0, 291.0]),
+                (true, _) => (8, [-11.0, 111.0]),
+            };
+            assert_reach(&mut s, count, x, Some(2.0), &format!("inside {inside}, active {}", by + 1));
+        }
+    }
+}
+
+/// A pattern of a join of the design turns it about the axis where both are, whichever placement of
+/// the part is active: four arms, each 10 mm out of a plate 60 mm wide around the axis.
+#[test]
+fn a_pattern_of_a_join_of_the_design_turns_about_the_axis_beside_it() {
+    for by in 0..2 {
+        let (mut s, parts, placed) = grid("solid.revolve");
+        activate(&mut s, 0, None);
+        run(&mut s, "solid.box", json!({"length": 60, "width": 60, "height": 4, "corner": [70, -30, 0], "operation": "new", "name": "Plate"}));
+        run(&mut s, "solid.box", json!({"length": 30, "width": 5, "height": 4, "corner": [110, -2.5, 0], "operation": "join", "name": "Arm"}));
+        activate(&mut s, parts[0], Some(placed[0][by]));
+        run(&mut s, "solid.pattern.circular", json!({"features": ["Arm"], "axis": "Pole", "count": 4}));
+        assert_reach(&mut s, 1, [60.0, 140.0], Some(80.0), &format!("active {}", by + 1));
+    }
+}
+
+/// A turn of a sketch of the design, saved in the second placement before #43496, turns about the
+/// line as the first has it. An edit to another axis in the second placement puts it right.
+#[test]
+fn an_edit_to_another_axis_puts_right_an_old_turn_of_a_sketch_of_the_design() {
+    for tool in ["solid.revolve", "surface.revolve"] {
+        let (mut s, parts, placed) = grid(tool);
+        activate(&mut s, parts[0], Some(placed[0][1]));
+        run(&mut s, tool, turn_params(tool, "Root", "Pole"));
+        let id = s.doc.find_feature("Turn").unwrap().id;
+        s.doc_mut().feature_mut(id).unwrap().kind.placed_axis_mut().unwrap().1.clear();
+        s.refresh();
+        // The part has the square at its x = 10 to 20 and the line at 100, where it is at 0.
+        assert_reach(&mut s, 2, [10.0, 290.0], Some(180.0), &format!("{tool} as saved"));
+        // Near is 5 mm before Pole: 15 to 25 mm from the square.
+        edit_turn(&mut s, tool, turn_params(tool, "Root", "Near"));
+        assert_reach(&mut s, 2, [-30.0, 120.0], Some(50.0), &format!("{tool} about Near"));
     }
 }

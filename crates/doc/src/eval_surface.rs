@@ -1302,7 +1302,7 @@ pub(super) fn eval(
                 &ss,
                 axis,
                 &*super::axis_state(doc, st, f.component, axis)?,
-                &|id| construction_axis_unreversed_in(doc, st, id, f.component),
+                &|id, author_path| construction_axis_unreversed_in(doc, st, id, f.component, author_path),
                 &|owner, curve| {
                     if owner == sketch.0 {
                         return sketch_line_world(&ss, curve);

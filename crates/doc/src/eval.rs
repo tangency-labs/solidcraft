@@ -9912,7 +9912,7 @@ impl Feature {
                     read.sketches.push(*axis_sk);
                     Some(())
                 }
-                crate::AxisRef::Construction { feature } => {
+                crate::AxisRef::Construction { feature, .. } => {
                     if !doc.feature(feature.0).is_some_and(|x| x.component == self.component) {
                         return None;
                     }
@@ -11180,6 +11180,19 @@ fn path_frame(doc: &Document, path: &[u64]) -> Option<Mat> {
     Some(m)
 }
 
+/// Hash where the construction axis is that `f` turns about as a named placement has it, from that
+/// placement ([`FeatureKind::placed_axis`]). Whether it has one.
+fn hash_placed_axis(doc: &Document, f: &Feature, h: &mut impl Hasher) -> bool {
+    let Some((axis, path)) = f.kind.placed_axis().filter(|(_, path)| !path.is_empty()) else { return false };
+    let owner = doc.feature(axis.0).map_or(0, |a| a.component);
+    let placed = doc.placed_beside(owner, f.component, path);
+    match placed.and_then(|(author, owner)| Some(crate::mat_mul(&crate::mat_inverse(&author)?, &owner))) {
+        Some(relative) => hash_placement(&relative, h),
+        None => u8::MAX.hash(h),
+    }
+    true
+}
+
 /// Hash a placement on a grid far finer than anything a design shows ([`QUANTUM`] mm, a
 /// thousandth of that for the rotation), so the same relative placement reached through
 /// different whole-assembly motions (each rounding a little differently) reads the same.
@@ -11895,7 +11908,7 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
         // The Coil reads the axis in its own frame, using the same owner as axis evaluation.
         let owner = match axis {
             AxisRef::World { .. } => Some(0),
-            AxisRef::Construction { feature } | AxisRef::Model { geo: crate::construct::GeoRef::Axis { feature } } => st
+            AxisRef::Construction { feature, .. } | AxisRef::Model { geo: crate::construct::GeoRef::Axis { feature } } => st
                 .and_then(|st| st.construct.iter().find(|c| c.feature == feature.0))
                 .map(|c| doc.feature(c.feature).map_or(0, |feature| feature.component)),
             AxisRef::SketchLine { sketch: Some(sketch), .. } => doc.feature(*sketch).map(|s| s.component),
@@ -11920,6 +11933,7 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
             reads.components.insert(owner);
         }
     }
+    has_captured_anchor |= hash_placed_axis(doc, f, &mut h);
     if let Some(axis) = turned_about(&f.kind) {
         match axis {
             AxisRef::SketchLine { sketch: Some(sketch), .. } => {
@@ -11927,7 +11941,7 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
                     reads.sketch(doc, *sketch);
                 }
             }
-            AxisRef::Construction { feature } => {
+            AxisRef::Construction { feature, .. } => {
                 if let Some(owner) = doc.feature(feature.0).map(|feature| feature.component)
                     && owner != f.component
                 {
@@ -12528,6 +12542,7 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
                     }
                     continue;
                 }
+                has_captured_anchor |= hash_placed_axis(doc, src, &mut h);
                 if let Some(axis) = turned_about(&src.kind) {
                     match axis {
                         AxisRef::SketchLine { sketch: Some(sketch), .. } => {
@@ -12536,7 +12551,7 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
                                 reads.components.insert(src.component);
                             }
                         }
-                        AxisRef::Construction { feature } => {
+                        AxisRef::Construction { feature, .. } => {
                             if let Some(owner) = doc.feature(feature.0).map(|feature| feature.component)
                                 && owner != src.component
                             {
@@ -22993,12 +23008,12 @@ fn naming_feature<'a>(vals: &BTreeMap<String, Value>, f: &'a Feature) -> std::bo
 }
 
 /// The revolve axis in the sketch's plane coordinates (a point and a direction). `st` is the model
-/// an axis on an edge or face of it is found in; `construct` gives a construction axis, by name, in
-/// the sketch's 3D frame; `vals` are the parameter values an explicit axis's origin is read with;
-/// `doc` with `component` resolves a component origin datum axis as that component sees it
-/// ([`crate::construct::model_axis_in`]; `None` for `doc`, as naming resolves without a document);
-/// `sketch_line` gives a line of another sketch, by owning sketch feature and curve id, in the
-/// same frame as `ss` (#6548).
+/// an axis on an edge or face of it is found in; `construct` gives a construction axis, by id and
+/// the placement it was picked in, in the sketch's 3D frame; `vals` are the parameter values an
+/// explicit axis's origin is read with; `doc` with `component` resolves a component origin datum
+/// axis as that component sees it ([`crate::construct::model_axis_in`]; `None` for `doc`, as naming
+/// resolves without a document); `sketch_line` gives a line of another sketch, by owning sketch
+/// feature and curve id, in the same frame as `ss` (#6548).
 pub(crate) fn revolve_axis(
     doc: Option<&Document>,
     component: u64,
@@ -23006,7 +23021,7 @@ pub(crate) fn revolve_axis(
     ss: &SolvedSketch,
     axis: &AxisRef,
     st: &ModelState,
-    construct: &dyn Fn(crate::FeatureId) -> Result<(Vec3, Vec3)>,
+    construct: &dyn Fn(crate::FeatureId, &[u64]) -> Result<(Vec3, Vec3)>,
     sketch_line: &dyn Fn(u64, &str) -> Result<(Vec3, Vec3)>,
 ) -> Result<(Vec2, Vec2)> {
     match axis {
@@ -23103,7 +23118,7 @@ fn axis_in_space(
     vals: &BTreeMap<String, Value>,
     axis: &AxisRef,
     st: &ModelState,
-    construct: &dyn Fn(crate::FeatureId) -> Result<(Vec3, Vec3)>,
+    construct: &dyn Fn(crate::FeatureId, &[u64]) -> Result<(Vec3, Vec3)>,
     sketch_line: &dyn Fn(u64, &str) -> Result<(Vec3, Vec3)>,
 ) -> Result<(Vec3, Vec3)> {
     match axis {
@@ -23111,7 +23126,7 @@ fn axis_in_space(
         AxisRef::World { axis } => world_axis(axis).map(|(_, d)| (Vec3::ZERO, d)),
         AxisRef::Line { origin, dir } => Ok((point(vals, origin)?, dir.0)),
         AxisRef::Model { geo } => crate::construct::model_axis_in(doc, st, geo, component),
-        AxisRef::Construction { feature } => construct(*feature),
+        AxisRef::Construction { feature, author_path } => construct(*feature, author_path),
         AxisRef::SketchLine { sketch: None, .. } | AxisRef::SketchAxis { .. } => Err(DocError::Invalid(
             "this axis is a line or an axis of the profile's sketch, and the profile is not drawn in one: \
              name the sketch of the line ({sketch, curve}), or give an edge, a construction axis, X, Y, Z or {origin, dir}"
@@ -23133,7 +23148,7 @@ pub(crate) fn form_revolve_axis(model: &crate::forms::SourceModel<'_>, drawn: Op
         _ => BTreeMap::new(),
     };
     let vals = values.unwrap_or(&own);
-    let construct = |id| construction_axis_unreversed_in(doc, state, id, component);
+    let construct = |id, author_path: &[u64]| construction_axis_unreversed_in(doc, state, id, component, author_path);
     // The source model is in the Form's frame, its sketches with it. An edge of one placement
     // is found on its body as evaluated and placed by that placement into the Form's frame
     // (`model_axis_in`), as a Coil's is: in the source model it stands placed already.
@@ -23220,19 +23235,42 @@ pub(crate) fn construction_point_in(doc: &Document, st: &ModelState, feature: cr
 }
 
 /// The construction axis `feature` of the timeline so far, as evaluated, in the frame of
-/// component `comp`: a point on it and its direction. Without a document (`doc` None) it is
-/// taken in its own component's frame.
+/// component `comp`, in its first placement: a point on it and its direction. Without a document
+/// (`doc` None) it is taken in its own component's frame.
 pub(crate) fn construction_axis_in(doc: Option<&Document>, st: &ModelState, feature: crate::FeatureId, comp: u64) -> Result<(Vec3, Vec3)> {
-    construction_axis_in_with(doc, st, feature, comp, None)
+    construction_axis_placed_in(doc, st, feature, comp, &[])
 }
 
-/// [`construction_axis_in`] the way its definition points it, before its Reverse direction
+/// [`construction_axis_in`] the placement `author_path` of `comp`, empty for the first
+/// ([`Document::axis_author_path`]).
+fn construction_axis_placed_in(
+    doc: Option<&Document>,
+    st: &ModelState,
+    feature: crate::FeatureId,
+    comp: u64,
+    author_path: &[u64],
+) -> Result<(Vec3, Vec3)> {
+    construction_axis_in_with(doc, st, feature, comp, |doc, owner| {
+        if author_path.is_empty() {
+            return Ok((doc.component_transform(comp), doc.component_transform(owner)));
+        }
+        doc.placed_beside(owner, comp, author_path).ok_or_else(|| DocError::reselect(doc.feature_label(feature.0)))
+    })
+}
+
+/// [`construction_axis_placed_in`] the way its definition points it, before its Reverse direction
 /// (#30164). A revolve turns its own way, by its direction option, so the tick leaves it as it
 /// was: the legacy convention starts a symmetric turn and measures a To point about the signed
 /// axis, and a surface revolve sweeps about it.
-pub(crate) fn construction_axis_unreversed_in(doc: &Document, st: &ModelState, feature: crate::FeatureId, comp: u64) -> Result<(Vec3, Vec3)> {
+pub(crate) fn construction_axis_unreversed_in(
+    doc: &Document,
+    st: &ModelState,
+    feature: crate::FeatureId,
+    comp: u64,
+    author_path: &[u64],
+) -> Result<(Vec3, Vec3)> {
     let reversed = matches!(doc.feature(feature.0).map(|a| &a.kind), Some(FeatureKind::ConstructionAxis { reverse: true, .. }));
-    construction_axis_in(Some(doc), st, feature, comp).map(|(o, d)| if reversed { (o, -d) } else { (o, d) })
+    construction_axis_placed_in(Some(doc), st, feature, comp, author_path).map(|(o, d)| if reversed { (o, -d) } else { (o, d) })
 }
 
 /// [`construction_axis_in`] in an explicit `frame` placing `author` in the world (for a sketch on
@@ -23244,15 +23282,16 @@ pub(crate) fn construction_axis_in_frame(
     author: u64,
     frame: &Mat,
 ) -> Result<(Vec3, Vec3)> {
-    construction_axis_in_with(Some(doc), st, feature, author, Some(frame))
+    construction_axis_in_with(Some(doc), st, feature, author, |doc, owner| Ok((*frame, doc.component_transform(owner))))
 }
 
+/// `frames` places the feature's component `author` and the axis's own, given its id, in one frame.
 fn construction_axis_in_with(
     doc: Option<&Document>,
     st: &ModelState,
     feature: crate::FeatureId,
     author: u64,
-    frame: Option<&Mat>,
+    frames: impl FnOnce(&Document, u64) -> Result<(Mat, Mat)>,
 ) -> Result<(Vec3, Vec3)> {
     // A missing axis is named as the design knew it (#28953): a deleted one by the name it had.
     let label = || doc.map_or_else(|| format!("#{}", feature.0), |d| d.feature_label(feature.0));
@@ -23269,9 +23308,9 @@ fn construction_axis_in_with(
     if owner == author || doc.occurrences.is_empty() {
         return Ok((*origin, *dir));
     }
-    let author_frame = frame.copied().unwrap_or_else(|| doc.component_transform(author));
+    let (author_frame, owner_frame) = frames(doc, owner)?;
     let inverse = crate::mat_inverse(&author_frame).ok_or_else(|| DocError::Invalid("the feature's component frame is invalid".into()))?;
-    let relative = crate::mat_mul(&inverse, &doc.component_transform(owner));
+    let relative = crate::mat_mul(&inverse, &owner_frame);
     Ok((crate::apply_point(&relative, *origin), crate::apply_vector(&relative, *dir)))
 }
 
@@ -26051,7 +26090,7 @@ fn revolve_profile(
         &ss,
         axis,
         &*axis_state(doc, st, f.component, axis)?,
-        &|id| construction_axis_unreversed_in(doc, st, id, f.component),
+        &|id, author_path| construction_axis_unreversed_in(doc, st, id, f.component, author_path),
         &|owner, curve| {
             if owner == sketch.0 {
                 return sketch_line_world(&ss, curve);
@@ -28327,7 +28366,7 @@ fn feature_tools_with_constructor(
             // edge, a cylinder, a flat end face's round outline), as the model is now.
             let mut picked_diameter = None;
             let (base, direction) = match axis_ref {
-                Some(AxisRef::Construction { feature }) => {
+                Some(AxisRef::Construction { feature, author_path }) => {
                     let recorded = sketch.and_then(|sk| {
                         let profile_owner = doc.feature(sk.0)?.component;
                         let axis = st.construct.iter().find(|axis| axis.feature == feature.0)?;
@@ -28346,7 +28385,7 @@ fn feature_tools_with_constructor(
                         (origin.into(), direction.into())
                     } else {
                         // An independent axis still follows its live component placement.
-                        construction_axis_in(Some(doc), st, *feature, f.component)?
+                        construction_axis_placed_in(Some(doc), st, *feature, f.component, author_path)?
                     }
                 }
                 Some(AxisRef::Model { geo }) => match geo {
@@ -32998,12 +33037,12 @@ fn source_pattern_transforms(
                 });
             }
         }
-        crate::PatternKind::Circular { origin, axis, count: c, angle, alignment, reversed, axis_ref, axis_feature, .. } => {
+        crate::PatternKind::Circular { origin, axis, count: c, angle, alignment, reversed, axis_ref, axis_feature, author_path, .. } => {
             // On an edge or round face: about it as it is now; on a construction axis: where it is;
             // else through its origin, whose expressions follow the parameters (#10852).
             let (origin, axis) = match (axis_ref, axis_feature) {
                 (Some(g), _) => crate::construct::model_axis_in(Some(doc), &*construction_state(doc, st, component)?, g, component)?,
-                (None, Some(feature)) => construction_axis_in(Some(doc), st, *feature, component)?,
+                (None, Some(feature)) => construction_axis_placed_in(Some(doc), st, *feature, component, author_path)?,
                 (None, None) => {
                     let [x, y, z] = origin;
                     let o = Vec3::new(val(vals, x, Kind::Length)?, val(vals, y, Kind::Length)?, val(vals, z, Kind::Length)?);

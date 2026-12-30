@@ -1254,7 +1254,13 @@ pub enum AxisRef {
     /// torus face), found again on each evaluation: [`crate::construct::model_axis`].
     Model { geo: GeoRef },
     /// A construction axis feature, by id (#28953), where it is when the revolve is evaluated.
-    Construction { feature: FeatureId },
+    Construction {
+        feature: FeatureId,
+        /// The placement of the feature's component the axis was picked in, by its occurrences from
+        /// the root, when it is not the first ([`Document::axis_author_path`]).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        author_path: Vec<u64>,
+    },
 }
 
 /// Persistent cylindrical Emboss selection, authored in the feature component frame.
@@ -6690,6 +6696,10 @@ pub enum PatternKind {
         /// `origin` and `axis` are where it was when the pattern was made.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         axis_feature: Option<FeatureId>,
+        /// The placement of the feature's component `axis_feature` was picked in, by its occurrences
+        /// from the root, when it is not the first ([`Document::axis_author_path`]).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        author_path: Vec<u64>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         skip: Vec<PatternAddress>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]

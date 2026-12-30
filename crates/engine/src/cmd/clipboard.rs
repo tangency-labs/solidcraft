@@ -613,6 +613,7 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
     let mut splits: Vec<(u64, Vec<(String, String)>)> = Vec::new();
     let renames = s.clipboard_doc.as_ref().map(|copied| copied.body_renames_to(&s.doc)).unwrap_or_default();
     let mut turned: Vec<Turned> = Vec::new();
+    let (copied_in, captured) = (s.clipboard_doc.clone(), super::features::captured_path(s, comp));
     for f in feats {
         // A Form that follows its source: whether this paste copies everything it is rebuilt
         // from too (its source, and what a revolve's axis is on), the Form's placement, and its
@@ -867,6 +868,7 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         let held = held_planes(s, &f, (frame, &m), translate, (&sketches, &bodies), &renames);
         let mut dropped = Vec::new();
         let body_moved = |name: &str| picked_on.get(name).copied();
+        let before = s.model.state_before(f.id);
         let doc = s.doc_mut();
         if let FeatureKind::Sketch { sketch, .. } = &mut kind {
             // Each dimension of the copy gets its own parameter, with the same expression.
@@ -954,6 +956,15 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
                 };
             }
         }
+        // An axis is turned about as the copy's placement has it. A copy within the component, of
+        // geometry of its own, keeps the original's, and so its shape.
+        let keeps = comp == f.component
+            && super::features::read_in(copied_in.as_deref().unwrap_or(doc), &before, comp, &f.kind) == super::features::ReadIn::Any;
+        super::features::place_axis(doc, &before, comp, &mut kind, |kind, axis, read| match kind.placed_axis() {
+            _ if read == super::features::ReadIn::Captured => doc.axis_author_path(axis, comp, &captured),
+            Some((_, path)) if keeps => path.to_vec(),
+            _ => doc.axis_author_path(axis, comp, &author_path),
+        });
         // A copy keeps its original's name, numbered: `Sketch1` → `Sketch1 (2)`, past a name that
         // would clash (a sketch's in any letter case).
         let name = solidcraft_doc::copy_name(&f.name, |n| doc.features.iter().any(|x| x.name == n) || doc.name_clash(&kind, n, comp));

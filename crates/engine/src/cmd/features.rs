@@ -1698,6 +1698,7 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
         super::component::to_active_frame(s, &mut kind);
     }
     super::component::pin_picked_placements(s, &mut kind);
+    place_axis(&s.doc, &s.model.state(), s.active_component, &mut kind, |kind, axis, read| axis_author_path(s, kind, axis, read));
     in_design_units(s, &mut kind);
     // Profiles picked by index are kept by the curves around them: a recompute can renumber a
     // sketch's profiles (a face sketch's projected outline rebuilt), never the curves.
@@ -3756,7 +3757,7 @@ pub(crate) fn axis_param(s: &Session, sketch: u64, p: &Value, cmd: &str) -> Resu
         _ => None,
     };
     if let Some(axis) = construction {
-        return Ok(AxisRef::Construction { feature: axis.id.into() });
+        return Ok(AxisRef::Construction { feature: axis.id.into(), author_path: Vec::new() });
     }
     match str_(p, "axis") {
         Some(a @ ("X" | "Y" | "Z")) => Ok(AxisRef::World { axis: a.into() }),
@@ -3784,6 +3785,96 @@ fn is_sketch_line(s: &Session, sketch: u64, curve: &str) -> bool {
 /// construction features share is refused with their ids (#28953).
 fn construction_axis<'a>(s: &'a Session, key: &str, cmd: &str) -> Result<Option<&'a solidcraft_doc::Feature>> {
     Ok(super::construct::construction_feature(s, key, "construction axis", cmd)?.filter(|f| matches!(f.kind, FeatureKind::ConstructionAxis { .. })))
+}
+
+/// Which placement of its component a feature reads the geometry it works on in. It turns about a
+/// construction axis as that same placement has it (#43496).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ReadIn {
+    /// Geometry of its own component, which every placement has alike: the one the axis is picked in.
+    Any,
+    /// The one `Feature::profile_frame` is captured in: a revolve of another component's sketch.
+    Captured,
+    /// The first: what else is another component's, and bodies copied where they were picked.
+    First,
+}
+
+pub(super) fn read_in(doc: &solidcraft_doc::Document, st: &solidcraft_doc::ModelState, component: u64, kind: &FeatureKind) -> ReadIn {
+    let other = |id: u64| doc.feature(id).is_some_and(|f| f.component != component);
+    // A sketch of a component inside this one is where it is in every placement.
+    let outside = |id: u64| doc.feature(id).is_some_and(|f| doc.common_ancestor(component, f.component) != component);
+    match kind {
+        FeatureKind::Revolve { sketch, .. } | FeatureKind::SurfaceRevolve { sketch, .. } if outside(sketch.0) => ReadIn::Captured,
+        FeatureKind::Coil { sketch: Some(sketch), .. } if outside(sketch.0) => ReadIn::First,
+        FeatureKind::Pattern { components, .. } if components.iter().any(|c| doc.common_ancestor(component, *c) != component) => ReadIn::First,
+        FeatureKind::Pattern { features, bodies, faces_body, placements, .. } => {
+            let mut bodies = bodies.iter().chain(faces_body).filter_map(|name| st.body(name.as_ref()));
+            let first = !placements.is_empty() || features.iter().any(|id| other(id.0)) || bodies.any(|b| doc.model_body_component(b) != component);
+            if first { ReadIn::First } else { ReadIn::Any }
+        }
+        _ => ReadIn::Any,
+    }
+}
+
+/// Gives the construction axis `kind`, a feature of `component`, turns about the placement it is
+/// read in: `path_of` has it for the axis, unless `kind` reads what it works on in the first (no
+/// path). New, edited and pasted features come through here.
+pub(super) fn place_axis(
+    doc: &solidcraft_doc::Document,
+    st: &solidcraft_doc::ModelState,
+    component: u64,
+    kind: &mut FeatureKind,
+    path_of: impl Fn(&FeatureKind, solidcraft_doc::FeatureId, ReadIn) -> Vec<u64>,
+) {
+    let Some(axis) = kind.placed_axis().map(|(axis, _)| axis) else { return };
+    let path = match read_in(doc, st, component, kind) {
+        ReadIn::First => Vec::new(),
+        read => path_of(kind, axis, read),
+    };
+    if let Some((_, placed)) = kind.placed_axis_mut() {
+        *placed = path;
+    }
+}
+
+/// The placement a profile frame of `component` is captured in now
+/// ([`cross_component_profile_frame_for`]).
+pub(super) fn captured_path(s: &Session, component: u64) -> Vec<u64> {
+    if component == s.active_component { s.active_path() } else { Vec::new() }
+}
+
+/// The path `kind`, a new or edited feature of the active component, keeps with the construction
+/// axis `axis` ([`solidcraft_doc::Document::axis_author_path`]): that of the active placement. An
+/// edited one keeps its own while it leads to the component (also when the edit takes it out of the
+/// component it started) and the axis stays, or the frame does that its profile was captured in
+/// another placement with.
+fn axis_author_path(s: &Session, kind: &FeatureKind, axis: solidcraft_doc::FeatureId, read: ReadIn) -> Vec<u64> {
+    use super::component::move_features::carried_path;
+    let (doc, component) = (&s.doc, s.active_component);
+    let state = s.model.state();
+    let owner = doc.feature(axis.0).map_or(0, |f| f.component);
+    let edited = s.redefining.and_then(|id| doc.feature(id));
+    let saved = edited.and_then(|f| {
+        // No path is the first placement.
+        let (was, path) = f.kind.placed_axis().map_or((None, &[][..]), |(was, path)| (Some(was), path));
+        let carried = Some(path).filter(|path| !path.is_empty()).and_then(|path| carried_path(doc, path, f.component, component));
+        let keeps = if read == ReadIn::Captured && f.kind.same_frame_inputs(kind) {
+            was == Some(axis) || !same_frame(f.profile_frame, cross_component_profile_frame_for(s, component, kind, &state))
+        } else {
+            read == ReadIn::Any && was == Some(axis) && read_in(doc, &state, f.component, &f.kind) != ReadIn::First
+        };
+        keeps.then(|| carried.unwrap_or_else(|| path.to_vec()))
+    });
+    let path = saved.filter(|saved| saved.is_empty() || doc.placed_beside(owner, component, saved).is_some());
+    match path {
+        Some(path) if edited.and_then(|f| f.kind.placed_axis()).is_some_and(|(was, _)| was == axis) => path,
+        path => doc.axis_author_path(axis, component, &path.unwrap_or_else(|| s.active_path())),
+    }
+}
+
+/// Whether two captured frames are the same but for the rounding.
+fn same_frame(a: Option<solidcraft_doc::Mat>, b: Option<solidcraft_doc::Mat>) -> bool {
+    let inverse = a.as_ref().and_then(solidcraft_doc::mat_inverse);
+    matches!((inverse, b), (Some(a), Some(b)) if solidcraft_doc::is_identity(&solidcraft_doc::mat_mul(&a, &b)))
 }
 
 /// A size given both as a radius and as a diameter must say one thing: the radius is used, so a
@@ -7528,10 +7619,9 @@ impl Session {
         // does (#37850), and keeps saved placements as the edit does: a copy to skip is named with
         // the placement it stands at.
         if editing.is_some() && self.redefining.is_none() {
-            let placed = matches!(
-                editing.and_then(|id| self.doc.feature(id)).map(|feature| &feature.kind),
-                Some(FeatureKind::Pattern { placements, .. }) if !placements.is_empty()
-            );
+            let placed = editing.and_then(|id| self.doc.feature(id)).is_some_and(|feature| {
+                matches!(&feature.kind, FeatureKind::Pattern { placements, .. } if !placements.is_empty()) || feature.kind.placed_axis().is_some()
+            });
             let mut trial = self.scratch();
             trial.redefining = editing;
             if placed || !listed_and_left_out(&trial, &trial.model.state()).is_empty() {
@@ -7570,6 +7660,7 @@ impl Session {
             let inv = solidcraft_doc::mat_inverse(&frame).ok_or_else(|| bad(command, "the component placement has no inverse"))?;
             kind.transform_geometry(&inv);
         }
+        place_axis(&self.doc, &self.model.state(), self.active_component, &mut kind, |kind, axis, read| axis_author_path(self, kind, axis, read));
         if self.doc.units.trim() != "mm" {
             for (_, expr, unit) in kind.inputs_mut() {
                 *expr = self.doc.with_design_unit(expr, unit).into();
@@ -7853,6 +7944,7 @@ fn circular_pattern_input(s: &Session, p: &Value) -> Result<PatternInput> {
         reversed: super::reversed_param(p, "reversed", cmd)?,
         axis_ref,
         axis_feature,
+        author_path: Vec::new(),
         skip,
         skip_members,
     };

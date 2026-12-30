@@ -1755,6 +1755,42 @@ impl Document {
         chain
     }
 
+    /// The placement `path` of `author` and the component `owner` as that placement has it beside
+    /// itself, both seen from the nearest component on the path that holds `owner` at its first
+    /// placement: what is above that component places both alike. `None` when the path no longer
+    /// leads down from there to `author`.
+    pub fn placed_beside(&self, owner: u64, author: u64, path: &[u64]) -> Option<(Mat, Mat)> {
+        let holders = self.component_ancestors(owner);
+        let (mut frame, mut at) = (IDENTITY, author);
+        for id in path.iter().rev() {
+            if holders.contains(&at) {
+                break;
+            }
+            let o = self.occurrences.iter().find(|o| o.id == *id && o.component == at)?;
+            frame = mat_mul(&o.transform, &frame);
+            at = o.parent;
+        }
+        holders.contains(&at).then(|| (frame, self.component_transform_in(owner, at)))
+    }
+
+    /// The path a feature of component `author`, made in its placement `path`, keeps with the
+    /// construction axis `axis`, so that it turns about the axis where that placement has it
+    /// (#43496). Empty when `path` is the first placement, or differs from it only above a
+    /// component that holds both `author` and the axis (`author` itself, for an axis of its own):
+    /// those have the axis alike whatever is moved. Two placements that have it alike only for now,
+    /// as they stand, are told apart.
+    pub fn axis_author_path(&self, axis: crate::FeatureId, author: u64, path: &[u64]) -> Vec<u64> {
+        let holders = self.component_ancestors(self.feature(axis.0).map_or(0, |f| f.component));
+        let (mut at, mut below) = (author, path.len());
+        while !holders.contains(&at)
+            && let Some(o) = below.checked_sub(1).and_then(|i| path.get(i)).and_then(|id| self.occurrences.iter().find(|o| o.id == *id))
+        {
+            (at, below) = (o.parent, below - 1);
+        }
+        let same = path.get(below..).is_some_and(|below| self.first_path(author).ends_with(below));
+        if same { Vec::new() } else { path.to_vec() }
+    }
+
     /// Lowest common ancestor of two components (`0` / root when they share no closer ancestor).
     pub fn common_ancestor(&self, a: u64, b: u64) -> u64 {
         if a == 0 || b == 0 {
