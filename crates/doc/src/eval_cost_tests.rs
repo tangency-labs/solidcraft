@@ -5252,7 +5252,7 @@ fn marking_work(doc: &mut Document, kind: FeatureKind) -> (Counts, Vec<ThreadInf
 }
 
 /// A cosmetic tap marking at `p`.
-fn marking(p: Vec3) -> FeatureKind {
+pub(crate) fn marking(p: Vec3) -> FeatureKind {
     FeatureKind::Thread {
         face: FacePick(p),
         designation: Some("M6".into()),
@@ -18243,6 +18243,47 @@ fn cached_feature_replay_clones_carried_bodies_once() {
         CARRIED + 2,
         "with_change(Change::Import) should clone each carried body once (got {c_imp} for {CARRIED} carried + 2 imported)",
     );
+}
+
+/// #37227: a feature that leaves a solid without the exact history its faces had says so on
+/// itself. A change with a history, a body left as it was, a new body and a surface say nothing.
+#[test]
+fn a_solid_left_without_its_face_history_is_said_on_the_feature() {
+    let mut doc = Document::new("history lost");
+    let cube = |size: &str| FeatureKind::Box {
+        length: size.into(),
+        width: size.into(),
+        height: size.into(),
+        corner: point_expr(Vec3::ZERO),
+        operation: Operation::NewBody,
+        centred: false,
+        turn: None,
+    };
+    let small = doc.add_feature(cube("10 mm"), Some("Small")).unwrap();
+    let large = doc.add_feature(cube("12 mm"), Some("Large")).unwrap();
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let state = model.state();
+    let made_by = |id| state.bodies.iter().find(|b| b.feature == id).unwrap().clone();
+    let (was, large) = (ModelBody { name: "Part".into(), ..made_by(small) }, made_by(large));
+    let said = |was: Option<&ModelBody>, now: ModelBody| {
+        let (mut before, mut after, mut warning) = (ModelState::default(), ModelState::default(), None);
+        before.bodies.extend(was.cloned());
+        before.bodies.push(ModelBody { name: "Other".into(), ..large.clone() });
+        after.bodies.push(now);
+        super::note_history_lost(&before, &after, &mut warning);
+        warning
+    };
+    let lost = |body: &kernel::Body| ModelBody::new("Part".into(), body.clone(), 9);
+    let warning = said(Some(&was), lost(&large.body)).unwrap();
+    assert!(warning.starts_with("this feature can't tell where the faces of Part came from"), "{warning}");
+    assert_eq!(said(Some(&was), ModelBody { name: "Part".into(), ..large.clone() }), None, "its history is known");
+    assert_eq!(said(Some(&was), lost(&was.body)), None, "left as it was");
+    assert_eq!(said(None, lost(&large.body)), None, "a new body had no history to lose");
+    assert_eq!(said(Some(&lost(&was.body)), lost(&large.body)), None, "it was lost before this feature");
+    let mut surface = lost(&large.body);
+    surface.sheet = true;
+    assert_eq!(said(Some(&was), surface), None, "a surface");
 }
 
 /// #39695: a cut that left a closed cavity says so only while the model as it is now still has that

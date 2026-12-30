@@ -154,6 +154,7 @@ pub mod vec_geom;
 pub mod vector;
 pub mod view_orientation;
 pub mod view_part;
+pub mod wide_ring;
 
 #[cfg(test)]
 mod plate_layout_tests;

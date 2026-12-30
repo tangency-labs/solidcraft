@@ -288,6 +288,23 @@ pub fn line_point_distance(line_point: Vec3, line_dir: Vec3, point: Vec3) -> f64
     foot.distance(point)
 }
 
+/// How far `point` lies at most from the point at the parameters `uv` of a surface that is carried
+/// on straight past its ends: `at` is its point at the parameters `held` on it, and `along` its
+/// first derivatives there. The distance to `at`, and the way from there to `uv`, each parameter on
+/// its own.
+#[must_use]
+pub fn distance_carried_on(
+    point: Vec3,
+    at: Vec3,
+    along: [Vec3; 2],
+    uv: [f64; 2],
+    held: [f64; 2],
+) -> f64 {
+    at.distance(point)
+        + (uv[0] - held[0]).abs() * along[0].length()
+        + (uv[1] - held[1]).abs() * along[1].length()
+}
+
 /// The point of the line through `through` along `axis` nearest the line of the ray from
 /// `origin` along `direction`, no farther than `reach` from `through`: where a pointer's ray
 /// through the view crosses an axis line drawn through a point. `axis` and `direction` need not
@@ -696,6 +713,30 @@ mod tests {
             turned_quarters(Vec2::new(0.1, 0.2), Vec2::ZERO, 1),
             Vec2::new(-0.2, 0.1)
         );
+    }
+
+    /// A plane that ends at u = 2 and starts at v = 1, with 3 mm to a unit of u and 0.5 to one of
+    /// v. The place (3, 1) is 3 mm past its end, and a point 4 mm above that end is 7 mm from it
+    /// by way of the end. On the surface it is the distance alone.
+    #[test]
+    fn a_place_past_a_surfaces_end_is_reached_by_way_of_the_end() {
+        let v = Vec3::new;
+        let along = [v(3., 0., 0.), v(0., 0.5, 0.)];
+        let (at, point) = (v(6., 0.5, 0.), v(6., 0.5, 4.));
+        assert_eq!(
+            distance_carried_on(point, at, along, [3., 1.], [2., 1.]),
+            7.
+        );
+        assert_eq!(
+            distance_carried_on(point, at, along, [2., 1.], [2., 1.]),
+            4.
+        );
+        // Two units of v before its start, 0.5 mm each, come on top.
+        assert_eq!(
+            distance_carried_on(point, at, along, [3., -1.], [2., 1.]),
+            8.
+        );
+        assert!(distance_carried_on(point, at, along, [f64::NAN, 1.], [2., 1.]).is_nan());
     }
 
     /// The Z line through (1, 2, 3), seen by a ray along -Y from (5, 10, 7): the nearest point
