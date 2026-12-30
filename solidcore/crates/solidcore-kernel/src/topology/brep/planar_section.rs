@@ -384,6 +384,13 @@ struct ProfileSpan {
     screw_radius_upper: Option<f64>,
     coaxial_radius: Option<f64>,
     parallel: bool,
+    patches: Vec<ProfilePatch>,
+}
+
+struct ProfilePatch {
+    domain: Extent2d,
+    bounds: Extent3d,
+    radius_upper: f64,
 }
 
 /// Sample the outer radius of `b` at `intervals` equally spaced heights about `axis`.
@@ -468,14 +475,10 @@ pub fn radial_profile(
             continue;
         }
         let radius_upper = crate::query::face::p1::proved_face_box(k, b, face, &mut scratch)?
-            .map_or(f64::INFINITY, |bounds| {
-                let [lo, hi] = [bounds.min(), bounds.max()];
-                let x = lo.x.abs().max(hi.x.abs());
-                let y = lo.y.abs().max(hi.y.abs());
-                crate::geom::interval_vector::norm([x, y, 0.0].map(Into::into)).hi
-            });
+            .map_or(f64::INFINITY, |bounds| profile_box_radius(&bounds));
         let (parallel, coaxial_radius) = parallel_profile_span(b, face, heights, tolerance)?;
         let screw_radius_upper = coaxial_screw_radius_upper(k, b, face)?;
+        let patches = profile_sweep_patches(k, b, face, tolerance)?;
         profile_spans.push(ProfileSpan {
             face,
             heights,
@@ -484,6 +487,7 @@ pub fn radial_profile(
             screw_radius_upper,
             coaxial_radius,
             parallel,
+            patches,
         });
     }
     profile_spans.sort_by(|a, b| b.radius_upper.total_cmp(&a.radius_upper));
@@ -523,7 +527,7 @@ pub fn radial_profile(
             }
             if span.parallel {
                 let opts = radial_section_options(vec![span.face], tolerance);
-                if let Some(r) = radius_of_section(k, b, lo.midpoint(hi), &opts, &bi)? {
+                if let Some(r) = radius_of_section(k, b, lo.midpoint(hi), &opts, &bi, None)? {
                     let r = if let Some(exact) = span.coaxial_radius {
                         cylinder = Some(cylinder.map_or(exact, |previous| previous.max(exact)));
                         exact
@@ -754,6 +758,91 @@ fn coaxial_screw_radius_upper(k: &Kernel, b: &Brep, face: FaceId) -> Result<Opti
     ))
 }
 
+fn profile_box_radius(bounds: &Extent3d) -> f64 {
+    let [lo, hi] = [bounds.min(), bounds.max()];
+    let x = lo.x.abs().max(hi.x.abs());
+    let y = lo.y.abs().max(hi.y.abs());
+    crate::geom::interval_vector::norm([x, y, 0.0].map(Into::into)).hi
+}
+
+/// A long screw face can cross one section plane many times. Partition its
+/// turn parameter into short bands and enclose each in world coordinates of
+/// the spin frame. The face's original UV trims remain in force.
+fn profile_sweep_patches(
+    k: &Kernel,
+    b: &Brep,
+    face: FaceId,
+    tolerance: f64,
+) -> Result<Vec<ProfilePatch>> {
+    let Some(surface) = face2::surface(b, face)? else {
+        return Ok(Vec::new());
+    };
+    let Some(sweep) = surface.kept_sweep() else {
+        return Ok(Vec::new());
+    };
+    let Some(screw) = sweep.screw() else {
+        return Ok(Vec::new());
+    };
+    if screw.axis().z.abs() == 1.0 {
+        return Ok(Vec::new());
+    }
+    let domain = face2::uv_domain(b, face)?;
+    let (shift, scale, swapped) = sweep.definition_map();
+    let along = if swapped {
+        domain.u_interval()
+    } else {
+        domain.v_interval()
+    };
+    let mut breaks = vec![along.min(), along.max()];
+    let mut previous = f64::NEG_INFINITY;
+    for &angle in sweep.stations() {
+        let parameter = (angle - shift[1]) / scale[1];
+        if along.min() < parameter
+            && parameter < along.max()
+            && angle - previous >= std::f64::consts::FRAC_PI_2
+        {
+            breaks.push(parameter);
+            previous = angle;
+        }
+    }
+    if breaks.len() < 3 {
+        return Ok(Vec::new());
+    }
+    breaks.sort_by(f64::total_cmp);
+    breaks.dedup();
+    let gap = if sweep.is_label() { 0.0 } else { sweep.bound() };
+    let padding = (Ivl::from(gap) + Ivl::from(tolerance.max(face2::tolerance(b, face)?))).hi;
+    if !padding.is_finite() {
+        return Ok(Vec::new());
+    }
+
+    let mut patches = Vec::new();
+    for band in breaks.windows(2) {
+        k.check_cancelled(OP_SECTION)?;
+        let &[lo, hi] = band else { continue };
+        let mut piece = domain;
+        let interval = Extent1d::from_min_max(lo, hi);
+        if swapped {
+            piece.set_u_interval(&interval);
+        } else {
+            piece.set_v_interval(&interval);
+        }
+        let Some(Some(mut bounds)) =
+            crate::query::face::p1::probe(surface.certified_bounding_box(k, &piece))?
+        else {
+            return Ok(Vec::new());
+        };
+        bounds.expand_absolute(padding);
+        patches.push(ProfilePatch {
+            domain: piece,
+            radius_upper: profile_box_radius(&bounds),
+            bounds,
+        });
+    }
+    patches.sort_by(|a, b| b.radius_upper.total_cmp(&a.radius_upper));
+    Ok(patches)
+}
+
 fn profile_section_radius<'a>(
     k: &Kernel,
     b: &mut Brep,
@@ -775,9 +864,25 @@ fn profile_section_radius<'a>(
         } else {
             None
         };
-        let section = radius_of_section(k, b, height, &opts, bi)?;
-        if let Some(r) = contact.into_iter().chain(section).reduce(f64::max) {
+        if let Some(r) = contact {
             radius = Some(radius.map_or(r, |previous| previous.max(r)));
+        }
+        if span.patches.is_empty() {
+            if let Some(r) = radius_of_section(k, b, height, &opts, bi, None)? {
+                radius = Some(radius.map_or(r, |previous| previous.max(r)));
+            }
+            continue;
+        }
+        for patch in &span.patches {
+            if radius.is_some_and(|r| r > patch.radius_upper + tolerance) {
+                break;
+            }
+            if height < patch.bounds.min().z || height > patch.bounds.max().z {
+                continue;
+            }
+            if let Some(r) = radius_of_section(k, b, height, &opts, bi, Some(patch))? {
+                radius = Some(radius.map_or(r, |previous| previous.max(r)));
+            }
         }
     }
     Ok(radius)
@@ -838,9 +943,10 @@ fn radius_of_section(
     z: f64,
     opts: &PlanarSectionOptions,
     bi: &Binomials,
+    patch: Option<&ProfilePatch>,
 ) -> Result<Option<f64>> {
     let p = Point3::new(0.0, 0.0, z);
-    let section = planar_section_curves(k, b, p, Vec3::Z, opts, true)?;
+    let section = planar_section_curves(k, b, p, Vec3::Z, opts, true, patch)?;
     let mut radius = None;
     for (curve, face) in section
         .curves_3d
@@ -889,7 +995,7 @@ pub fn create_planar_section_curves(
     plane_normal: Vec3,
     opts: &PlanarSectionOptions,
 ) -> Result<PlanarSection> {
-    planar_section_curves(k, b, plane_point, plane_normal, opts, false)
+    planar_section_curves(k, b, plane_point, plane_normal, opts, false, None)
 }
 
 fn planar_section_curves(
@@ -899,6 +1005,7 @@ fn planar_section_curves(
     plane_normal: Vec3,
     opts: &PlanarSectionOptions,
     require_complete: bool,
+    patch: Option<&ProfilePatch>,
 ) -> Result<PlanarSection> {
     // init outputs
     let mut out_uv: Vec<Option<Curve>> = Vec::new();
@@ -956,17 +1063,32 @@ fn planar_section_curves(
             !require_complete && status_free(surface_is_planar(k, b, f, &surface, tol), false)?;
 
         // create surface planar sections - put output curves into s3DCurves and sUVCurves
-        let section = face_planar_section_curves(
-            k,
-            b,
-            f,
-            &surface,
-            &uv_domain,
-            plane_point,
-            plane_normal,
-            opts.approx_tol_3d,
-            opts.ang_tol_rad,
-        );
+        let section = if let Some(patch) = patch {
+            let mut services = BrepFaceServices::new(&mut *b);
+            surface_planar_section_curves(
+                k,
+                &surface,
+                &patch.domain,
+                &patch.bounds,
+                plane_point,
+                plane_normal,
+                Some(tol),
+                opts.ang_tol_rad,
+                Some((&mut services, Some(CacheObject::Surface(f)))),
+            )
+        } else {
+            face_planar_section_curves(
+                k,
+                b,
+                f,
+                &surface,
+                &uv_domain,
+                plane_point,
+                plane_normal,
+                opts.approx_tol_3d,
+                opts.ang_tol_rad,
+            )
+        };
         let (mut curves_3d, mut uv_curves) = match section {
             Ok(s) => (s.curves_3d, s.uv_curves),
             Err(e) if require_complete || e.is_unported_or_cancelled() => return Err(e),
