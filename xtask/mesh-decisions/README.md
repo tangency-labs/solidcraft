@@ -2,8 +2,8 @@
 
 Functions that decide geometry with a mesh today, one file each:
 `<source path>/<function>.txt` holds what the function decides with the mesh, on one line. A method
-`Type::name` is the file `Type.name.txt`, so `crates/doc/src/eval.rs:blend_edges_on` is
-`crates/doc/src/eval.rs/blend_edges_on.txt`.
+`Type::name` is the file `Type.name.txt`, so `crates/doc/src/eval.rs:eval_feature_kind` is
+`crates/doc/src/eval.rs/eval_feature_kind.txt`.
 
 `cargo xtask mesh-decisions` (xtask/src/mesh_decisions.rs) fails on a function that uses a mesh
 outside display, export, previews and mesh bodies and has no file here, and on a file whose

@@ -1590,7 +1590,7 @@ fn finish_or_refute_empty(
             }
             Ok(match witnesses.piece_lost(k, &b)? {
                 Some(at) => Done::Refused(Error::PieceLost { at }),
-                None => witnesses.refute_whole(k, Done::Body(Box::new(b), outward)),
+                None => witnesses.refute_whole(k, Done::Body(Box::new(b), outward))?,
             })
         }
         Err((Error::Empty, _)) => {
@@ -1923,9 +1923,16 @@ impl Witnesses {
     /// with another volume than the operand's it whole ([`hold_the_same`]): the kernel can read a
     /// point behind a wall of a very small body as outside it, and a right answer there keeps
     /// that point (a cube held against a tiny tube's chamfer).
-    fn refute_whole(&self, k: &Kernel, done: Done) -> Done {
+    ///
+    /// Reading a point can take a ray along the whole of a long wall, and a volume takes a pass
+    /// over every face, so a result that lost a vertex of the operand is let through before either
+    /// ([`can_be_whole`]).
+    ///
+    /// # Errors
+    /// A cancellation while the operand's vertices are looked for or the volumes are measured.
+    fn refute_whole(&self, k: &Kernel, done: Done) -> KernelResult<Done> {
         let Done::Body(result, outward) = done else {
-            return done;
+            return Ok(done);
         };
         let of_result = counts(&result);
         for (n, check) in self.0.iter().enumerate().filter(|(_, c)| {
@@ -1933,6 +1940,13 @@ impl Witnesses {
                 && c.shells == result.shells().ids().count()
                 && c.counts.iter().zip(of_result).all(|(&of, r)| r >= of)
         }) {
+            // (the vertices come first among the points, [`held_points`])
+            let [_, _, vertices] = check.counts;
+            if !can_be_whole(k, &result, check.points.get(..vertices).unwrap_or_default())? {
+                continue;
+            }
+            #[cfg(test)]
+            tests::asked(0);
             // Well outside only: an operand that comes out by about its tolerance can be within
             // that of the right result.
             let wide: Vec<([f64; 3], f64)> = check
@@ -1961,18 +1975,39 @@ impl Witnesses {
             if let Ok(Some(i)) = sm::first_on_boundary(k, &result, &outside) {
                 // (the operand itself is what the other check is held against)
                 let operand = self.0.iter().enumerate().find(|(m, _)| *m != n);
-                if operand.is_some_and(|(_, c)| !hold_the_same(k, &result, &c.against)) {
-                    continue;
+                if let Some((_, c)) = operand {
+                    if !hold_the_same(k, &result, &c.against)? {
+                        continue;
+                    }
                 }
                 if let Some((at, _)) = outside.get(i) {
-                    return Done::Refused(Error::IntersectionKeptOutside {
+                    return Ok(Done::Refused(Error::IntersectionKeptOutside {
                         at: [at.x, at.y, at.z],
-                    });
+                    }));
                 }
             }
         }
-        Done::Body(result, outward)
+        Ok(Done::Body(result, outward))
     }
+}
+
+/// Not upstream: whether `result` can be the operand with `vertices` whole: `false` only where
+/// one of them lies well off every face of it ([`sm::can_hold_all`]). The faces of an operand that
+/// comes back whole are where they were, so its vertices still lie on them. The vertices
+/// themselves need not be there: the merge deletes an edge it does not need between two faces of
+/// one surface, and a vertex a grazing cut left wide is moved to the middle of its edges' ends
+/// ([`after_boolean`]).
+///
+/// # Errors
+/// A cancellation; a read of the B-rep.
+fn can_be_whole(k: &Kernel, result: &Brep, vertices: &[([f64; 3], f64)]) -> KernelResult<bool> {
+    #[cfg(test)]
+    tests::asked(2);
+    let vertices: Vec<(Point3, f64)> = vertices
+        .iter()
+        .map(|&(p, tol)| (p.into(), well_off_tol3d(tol)))
+        .collect();
+    sm::can_hold_all(k, result, &vertices)
 }
 
 /// Not upstream (#35905): the vertices of a union's solid operands, and the middles of their
@@ -2498,15 +2533,25 @@ fn boolean2d_as_given(a: Body, b: Body, op: BooleanOp) -> Result<Option<Body>> {
 
 /// Not upstream (#37969): whether `a` and `b` hold the same volume ([`same_volume`]). `true`
 /// where that cannot be told.
-fn hold_the_same(k: &Kernel, a: &Brep, b: &Brep) -> bool {
+///
+/// # Errors
+/// A cancellation.
+fn hold_the_same(k: &Kernel, a: &Brep, b: &Brep) -> KernelResult<bool> {
+    #[cfg(test)]
+    tests::asked(1);
     let of = |b: &Brep| {
-        let mut b = b.clone_for_trial_keeping_definitions()?;
-        brep_volume_default(k, &mut b, 1e-6)
+        let volume = b
+            .clone_for_trial_keeping_definitions()
+            .and_then(|mut b| brep_volume_default(k, &mut b, 1e-6));
+        match volume {
+            Err(stop) if stop.is_cancelled() => Err(stop),
+            volume => Ok(volume.ok()),
+        }
     };
-    match (of(a), of(b)) {
-        (Ok(a), Ok(b)) => same_volume(a, b),
-        _ => true,
-    }
+    let (Some(a), Some(b)) = (of(a)?, of(b)?) else {
+        return Ok(true);
+    };
+    Ok(same_volume(a, b))
 }
 
 /// The topology counts an imprint can change: faces, edges, vertices.
@@ -2598,6 +2643,95 @@ mod tests {
     use crate::session::{self, set_failure_hook, Failure};
     use crate::{make_cylinder, CheckLevel};
     use solidcore_record::brep::Brep as Record;
+
+    std::thread_local! {
+        static ASKED: std::cell::Cell<[usize; 3]> = const { std::cell::Cell::new([0; 3]) };
+    }
+
+    /// Counts what [`Witnesses::refute_whole`] asks on this thread: 0 for an operand's points
+    /// read against the other body, 1 for a pair of volumes measured, 2 for an operand's vertices
+    /// looked for in the result.
+    pub(super) fn asked(what: usize) {
+        ASKED.with(|a| {
+            let mut n = a.get();
+            n[what] += 1;
+            a.set(n);
+        });
+    }
+
+    /// `a` and `b` intersected: the volume, and what [`asked`] counted.
+    fn shared(a: Body, b: Body) -> (f64, [usize; 3]) {
+        ASKED.set([0; 3]);
+        let r = boolean(a, b, BooleanOp::Intersect).unwrap().unwrap();
+        (r.volume(1e-8).unwrap(), ASKED.get())
+    }
+
+    fn cut(a: Body, b: Body) -> Body {
+        boolean(a, b, BooleanOp::Subtract).unwrap().unwrap()
+    }
+
+    /// A 40 x 40 x 5 plate with 3 x 3 round holes of radius 2.
+    fn holed_plate() -> Body {
+        let mut plate = make_box([0.0; 3], [40.0, 40.0, 5.0]).unwrap();
+        for (x, y) in (0..9).map(|n| (n / 3, n % 3)) {
+            let at = [10.0 + 10.0 * f64::from(x), 10.0 + 10.0 * f64::from(y), -1.0];
+            plate = cut(plate, make_cylinder(at, 2.0, 7.0).unwrap());
+        }
+        plate
+    }
+
+    /// An intersection as rich in faces as an operand that lost a vertex of it is let through
+    /// with no point read against the other body and no volume measured: a plate with holes
+    /// trimmed along one side, whose points are many, and a rod laid along the wall of a round
+    /// body, beside which one point's ray is long. One that holds the whole operand reads its
+    /// points, and measures no volume where none of them lies outside.
+    #[test]
+    fn an_intersection_that_lost_a_vertex_reads_no_point_and_measures_no_volume() {
+        all_fixes();
+        let trimmed = make_box([-5.0, -5.0, -5.0], [43.0, 50.0, 15.0]).unwrap();
+        let (v, [points, volumes, looked]) = shared(holed_plate(), trimmed);
+        let holes = 9.0 * std::f64::consts::PI * 4.0 * 5.0;
+        assert!((v - (38.0 * 40.0 * 5.0 - holes)).abs() < 1e-6 * v, "{v}");
+        assert_eq!((points, volumes), (0, 0));
+        assert!(looked > 0, "the result has faces enough to be the plate");
+
+        let round = make_cylinder([0.0; 3], 300.0, 100.0).unwrap();
+        let rod = make_cylinder([-300.0, 0.0, -3.0], 10.0, 106.0).unwrap();
+        let (_, [points, volumes, looked]) = shared(round, rod);
+        assert_eq!((points, volumes), (0, 0));
+        assert!(looked > 0, "the result has faces enough to be the rod");
+
+        let around = make_box([-5.0; 3], [50.0, 50.0, 15.0]).unwrap();
+        let (v, [points, volumes, _]) = shared(holed_plate(), around);
+        assert!((v - (8000.0 - holes)).abs() < 1e-6 * v, "{v}");
+        assert_eq!((points, volumes), (1, 0));
+    }
+
+    /// A vertex that the merge took away with an edge it did not need is still on the faces of a
+    /// result that is the operand whole, so it does not tell that the result is not; one cut off
+    /// does.
+    #[test]
+    fn a_vertex_merged_away_does_not_tell_that_an_operand_is_not_whole() {
+        all_fixes();
+        let result = make_box([0.0; 3], [10.0, 20.0, 30.0]).unwrap();
+        run_on("test", &[("result", &result)], |k| {
+            read_locked(&result, |b| {
+                let mut all = vertices(k, b)?;
+                assert!(can_be_whole(k, b, &all)?);
+                let tol = all[0].1;
+                let merged = [([4.0, 0.0, 0.0], tol), ([4.0, 7.0, 30.0], tol)];
+                all.extend(merged);
+                assert!(can_be_whole(k, b, &all)?);
+                for off in [2.0 * tol, 0.01] {
+                    let gone = [([4.0, 0.0, -off], tol)];
+                    let whole = off < well_off_tol3d(tol);
+                    assert_eq!(can_be_whole(k, b, &gone)?, whole, "{off} off");
+                }
+                Ok(())
+            })
+        })
+        .unwrap();
+    }
 
     fn all_fixes() {
         session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied()).unwrap();

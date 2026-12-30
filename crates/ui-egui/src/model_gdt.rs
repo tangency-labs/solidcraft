@@ -29,7 +29,7 @@ use cad_values::{Plane, Vec2, Vec3};
 use egui::Pos2;
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
-use solidcraft_engine::doc::annotations::{AnnotationPlane, ModelControls, is_size_dimension};
+use solidcraft_engine::doc::annotations::{AnnotationPlane, LeaderEnd, ModelControls, is_size_dimension};
 use solidcraft_engine::drawing_scene;
 use solidcraft_engine::geom::gdt::{self as rules, Standard, Style};
 use solidcraft_engine::geom::prelude::*;
@@ -537,17 +537,26 @@ pub(crate) fn picked(d: &mut Dialog, hit: &Hit) {
 }
 
 /// Where the leader ends on the model: the point clicked for the pick in Feature, else that pick's
-/// own point, or the feature a picked dimension sizes; a placed one being edited keeps its own until
-/// Feature picks again.
-fn leader_end(app: &SolveApp, k: &Tool, inputs: &[SelInput]) -> Option<Vec3> {
-    match selection::items(inputs, 0).first() {
-        Some(sel) => match (&k.clicked, sel) {
-            (Some((clicked, [x, y, z])), _) if clicked == sel => Some(Vec3::new(*x, *y, *z)),
-            (_, Sel::Face { point, .. } | Sel::Edge { point, .. }) => Some(*point),
-            _ => plane_dimension(sel).and_then(|(plane, id)| model_annotations::dimension_end(app, plane, id)),
-        },
-        None => k.editing.and_then(|id| model_annotations::end_of(app, id)),
+/// own point, or the feature a picked dimension sizes.
+fn leader_end(app: &SolveApp, k: &Tool, sel: &Sel) -> Option<Vec3> {
+    match (&k.clicked, sel) {
+        (Some((clicked, [x, y, z])), _) if clicked == sel => Some(Vec3::new(*x, *y, *z)),
+        (_, Sel::Face { point, .. } | Sel::Edge { point, .. }) => Some(*point),
+        _ => plane_dimension(sel).and_then(|(plane, id)| model_annotations::dimension_end(app, plane, id)),
     }
+}
+
+/// The leader's end for `sel`, the pick in Feature, as the placed one will have it: on a face its exact
+/// point nearest [`leader_end`], which is on the facets the view draws, with the face's normal there
+/// ([`LeaderEnd::on_face`], which asks the kernel only when the pick or its body changed, not at every
+/// frame).
+fn end_as_placed(app: &SolveApp, k: &Tool, sel: &Sel) -> Option<LeaderEnd> {
+    let at = leader_end(app, k, sel)?;
+    let Sel::Face { body, index, .. } = sel else { return Some(LeaderEnd { at, normal: None, face: None }) };
+    let picked = LeaderEnd { at, normal: None, face: Some(*index) };
+    let world = crate::open_meshing::shown_world(app);
+    let Some(body) = world.body(body).map(|b| &b.body) else { return Some(picked) };
+    Some(LeaderEnd::on_face(body, *index, at).unwrap_or(picked))
 }
 
 /// What it controls, as `annotation.*.add` takes it: a face by the point picked on it (where its
@@ -924,10 +933,16 @@ pub(crate) fn show(app: &SolveApp, painter: &egui::Painter, proj: &Proj, pointer
     let Some(at) = proj.to_screen(plane.to_world(local)) else { return };
     let scale = model_annotations::view_pixels_per_mm(app, proj);
     let rect = model_annotations::box_rect(kind, at, layout.size_mm, scale);
-    let end = leader_end(app, k, &d.inputs).and_then(|e| proj.to_screen(e));
-    let on_face = match selection::items(&d.inputs, 0).first() {
-        Some(sel) => matches!(sel, Sel::Face { .. }),
-        None => k.editing.is_some_and(|id| model_annotations::on_face_of(app, id)),
+    let picked = selection::items(&d.inputs, 0).first();
+    let picked_end = picked.and_then(|sel| end_as_placed(app, k, sel));
+    // A placed one being edited keeps its own end until Feature picks again.
+    let end = match picked {
+        Some(sel) => model_annotations::end_on_screen(kind, plane_dimension(sel), picked_end.map(|e| e.at), proj, painter.clip_rect(), rect),
+        None => k.editing.and_then(|id| model_annotations::end_of(app, id, proj, painter.clip_rect(), rect)),
+    };
+    let on_face = match picked {
+        Some(_) => picked_end.is_some_and(|e| e.face.is_some() && !model_annotations::seen_edge_on(proj, Some(e.at), e.normal)),
+        None => k.editing.is_some_and(|id| model_annotations::on_face_of(app, id, proj)),
     };
     model_annotations::paint_box(painter, rect, end, on_face, kind, &layout, Tokens::get().accent, 1.0, scale);
     crate::scenario::publish_rect("viewport:model_gdt_preview", rect);
@@ -1251,7 +1266,7 @@ mod tests {
         assert_eq!((refused, k.fields.feature, k.at), (None, rules::Feature::DerivedFeatureOfSize, None), "picked, and not placed yet");
         assert_eq!(k.fields.characteristic, rules::Characteristic::Position, "a frame on a size starts as a position");
         // The hole's axis stands at (20, 15), and the Top plane lies at z = 0.
-        let end = leader_end(&h.app, &k, &inputs).expect("its leader ends at the hole");
+        let end = leader_end(&h.app, &k, &inputs[0].items[0]).expect("its leader ends at the hole");
         assert!(end.dist(Vec3::new(20.0, 15.0, 0.0)) < 1e-6, "{end:?}");
 
         let zone = rules::Zone { value_mm: 0.1, shape: rules::ZoneShape::Width, material: None, projected_height_mm: None };
