@@ -1402,6 +1402,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 render(host, [Field::warning("targets_hidden_joined", &note)]);
             }
             enter |= crate::dialogs_new_component::name_row(d, host);
+            follow_sketch_row(app, d, host);
             let cuts = crate::dialogs::keep_removed_offered(&d.kind);
             // Reborrow the draft after the host has presented the pick role. The shared
             // Field renderer keys Options and Advanced independently of conditional picks.
@@ -1832,6 +1833,20 @@ fn trailing_cut_options(kind: &Kind) -> Option<usize> {
     }
 }
 
+/// Extrude's and Revolve's Follow Sketch, while the picks are profiles of one sketch (#8200).
+fn follow_sketch_row(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) {
+    use crate::follow_sketch as follow;
+    if !follow::offered(d) {
+        return;
+    }
+    let was = follow::on(&app.session, d);
+    let mut now = was;
+    render(host, [Field::toggle(follow::KEY, "ui.follow_sketch", &mut now).with_help(tr!("ui.follow_sketch_tip"))]);
+    if now != was {
+        follow::set(&app.session, d, now);
+    }
+}
+
 /// Keep Removed Material (#29393), offered while the operation is Cut: the cut keeps the material
 /// it removes as a new body, which the Body Name row names where the window has one.
 fn keep_removed_field(keep: &mut bool) -> Field<'_> {
@@ -1987,7 +2002,7 @@ pub(crate) fn primitive_label(key: &str) -> &str {
     match key {
         "length" => "ui.length",
         "width" => "ui.width",
-        "height" => "ui.height",
+        "height" | "coil_height" => "ui.height",
         "top_x_min" => "ui.wedge_top_x_min",
         "top_x_max" => "ui.wedge_top_x_max",
         "top_z_min" => "ui.wedge_top_z_min",
@@ -2436,6 +2451,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             }
             crate::op_auto::component_op_row(host, "rv_op", operation, &mut d.op_auto);
             enter |= crate::dialogs_new_component::name_row(d, host);
+            follow_sketch_row(app, d, host);
         }
         Kind::Shell { thickness } => {
             // The direction below says which side the wall grows to; the label stays short enough

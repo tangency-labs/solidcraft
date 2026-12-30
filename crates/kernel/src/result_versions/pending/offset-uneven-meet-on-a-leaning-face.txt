@@ -1,1 +1,0 @@
-offset: rounds that meet at unequal heights on the upright edge of a leaning curved face are put back when a face moves (#39736)

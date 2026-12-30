@@ -782,10 +782,21 @@ pub enum SpaceLoftSection {
     Space(crate::PointPath),
 }
 
+/// What pairs the sections of a surface loft in space ([`SpaceLoftSection`]) beside the order of
+/// their curves.
+#[derive(Clone, Copy, Debug)]
+pub enum SpaceLoftGuides<'a> {
+    /// Guide rails (polylines from the first section to the last), `fit` saying how they reshape
+    /// the sections between; none: the plain loft.
+    Rails { rails: &'a [Vec<Vec3>], fit: crate::RailFit },
+    /// Connectors, each a point on every section, in the sections' order.
+    Connectors(&'a [Vec<SpaceLoftPoint>]),
+}
+
 /// A section of a loft through closed sections, one of them at least a body's edges. `B` is the
 /// kernel's body.
 #[derive(Debug)]
-pub enum ClosedLoftSection<'a, B> {
+pub enum ClosedLoftSection<'a, B: ?Sized> {
     /// A closed chain of `body`'s edges, each picked by a point on it.
     Edges { body: &'a B, edges: &'a [crate::record::Vec3] },
     /// A closed chain of sketch curves, and which segments of a planar one are the chord after the
