@@ -2842,6 +2842,7 @@ fn document_units(s: &mut Session, p: &Value) -> Result<Value> {
             left.push(format!("the equation curve of {}", f.name));
         }
     }
+    left.extend(parameters_read_in_the_unit(&was, &s.doc));
     s.doc_mut().preserve_configuration_units(&old, &kept, &|cell, values| super::clipboard_foreign::cell_with_unit(cell, &old, values));
     if let Some(row) = matched_configuration {
         s.doc_mut().apply_configuration(row.as_str())?;
@@ -2852,6 +2853,46 @@ fn document_units(s: &mut Session, p: &Value) -> Result<Value> {
     }
     s.settle_value_edit(&solved)?;
     reply(kept, left)
+}
+
+/// The parameters whose own formula reads a plain number in the design's unit, so that their value is
+/// another in `now` than it was in `was`, each with what uses it: `(w + 1) / 1 mm`, a number, or an area
+/// (a length has a unit of its own to be read in). One that nothing uses is left out.
+fn parameters_read_in_the_unit(was: &solidcraft_doc::Document, now: &solidcraft_doc::Document) -> Vec<String> {
+    use solidcraft_doc::{ParamUser, expr};
+    let scale = |doc: &solidcraft_doc::Document| expr::unit_info(expr::length_unit_or_mm(&doc.units)).map_or(1.0, |(_, scale)| scale);
+    let values = now.param_values().0;
+    let look = |name: &str| values.get(name).copied().ok_or_else(|| solidcraft_doc::DocError::Expr(format!("unknown parameter {name}")));
+    let differs = |def: &expr::ParamDef| {
+        let read = |doc: &solidcraft_doc::Document| expr::eval_def(def, &look, scale(doc)).ok().map(|value| value.v);
+        matches!((read(was), read(now)), (Some(a), Some(b)) if (a - b).abs() > 1e-9 * a.abs().max(1.0))
+    };
+    let mut out = Vec::new();
+    for p in &now.params {
+        if !differs(&expr::ParamDef { name: p.name.clone(), expr: p.expr.clone(), unit: p.unit.clone() }) {
+            continue;
+        }
+        // What reads it, through other parameters too.
+        let (mut names, mut users): (Vec<String>, Vec<String>) = (vec![p.name.clone()], Vec::new());
+        let mut next = 0;
+        while let Some(name) = names.get(next).cloned() {
+            next += 1;
+            for user in now.param_readers(&name) {
+                let (list, user) = match user {
+                    ParamUser::Parameter { name } => (&mut names, name),
+                    ParamUser::Feature { name, .. } | ParamUser::Dimension { name, .. } => (&mut users, name),
+                    other => (&mut users, other.describe()),
+                };
+                if !list.contains(&user) {
+                    list.push(user);
+                }
+            }
+        }
+        if !users.is_empty() {
+            out.push(format!("`{}` of the parameter {} (used by {})", p.expr, p.name, users.join(", ")));
+        }
+    }
+    out
 }
 
 fn document_certify_geometry(s: &mut Session, p: &Value) -> Result<Value> {
@@ -7663,6 +7704,40 @@ mod tests {
         let r = run(&mut s, "document.units", json!({"units": "cm"}));
         let warning = r["warning"].as_str().unwrap_or_default();
         assert!(warning.contains("`round(3*w)` of Rounded;") && !warning.contains("Box"), "{r}");
+    }
+
+    /// A parameter that is a number or an area, and adds a plain number to a length, follows the design's unit: it
+    /// changes what uses it, and the reply names both. A length has its own unit and keeps its value. One that
+    /// nothing uses, or whose numbers have units, is not named.
+    #[test]
+    fn a_change_of_units_names_the_parameters_that_read_a_plain_number_in_it() {
+        let length = |s: &mut Session| {
+            let bbox = run(s, "inspect.measure", json!({}))["bodies"][0]["bbox"].clone();
+            bbox["max"][0].as_f64().unwrap() - bbox["min"][0].as_f64().unwrap()
+        };
+        for (expression, unit, by, mm, inch) in [
+            ("(w + 1) / 1 mm", "", "q * 1 mm", 6.0, 30.4),
+            ("max(w, 1) / 1 mm", "", "q * 1 mm", 5.0, 25.4),
+            ("w * (w + 1)", "mm²", "q / 1 mm", 30.0, 152.0),
+            ("w + 1", "mm", "q", 6.0, 6.0),
+            ("(w + 1 mm) / 1 mm", "", "q * 1 mm", 6.0, 6.0),
+        ] {
+            let mut s = Session::default();
+            run(&mut s, "parameters.add", json!({"name": "w", "expression": "5 mm"}));
+            for name in ["p", "unused"] {
+                run(&mut s, "parameters.add", json!({"name": name, "expression": expression, "unit": unit}));
+            }
+            // The box uses it through another parameter.
+            run(&mut s, "parameters.add", json!({"name": "q", "expression": "p", "unit": unit}));
+            run(&mut s, "solid.box", json!({"length": by, "width": "5 mm", "height": "5 mm", "name": "Box"}));
+            assert!((length(&mut s) - mm).abs() < 1e-6, "{expression}: {}", length(&mut s));
+            let r = run(&mut s, "document.units", json!({"units": "in"}));
+            assert!((length(&mut s) - inch).abs() < 1e-6, "{expression}: {}", length(&mut s));
+            let warning = r["warning"].as_str().unwrap_or_default();
+            let named = format!("`{expression}` of the parameter p (used by Box)");
+            assert_eq!(warning.contains(&named), mm != inch, "{expression}: {r}");
+            assert!(!warning.contains("unused") && warning.is_empty() == (mm == inch), "{expression}: {r}");
+        }
     }
 
     /// #43637: an equation curve whose plain numbers are lengths follows the design's unit, and the reply names its
