@@ -3412,6 +3412,44 @@ fn spun_profile_of_a_cross_axis_coil_reaches_its_last_turn() {
 }
 
 #[test]
+fn spun_profile_of_a_tilted_coil_reaches_its_upper_contact() {
+    use solidcraft_sketch::Shape;
+
+    let mut s = Session::default();
+    run(
+        &mut s,
+        "solid.coil",
+        json!({"diameter": 30, "revolutions": 8, "pitch": 8, "section_size": 4, "body_name": "Spring"}),
+    );
+    run(&mut s, "solid.move", json!({"bodies": ["Spring"], "axis": [0, 1, 0], "origin": [0, 0, 0], "angle": "30 deg"}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ"}));
+    run(&mut s, "sketch.spun_profile", json!({"body": "Spring", "axis": "Z"}));
+    let state = s.model.state();
+    let sketch = state.sketch(s.active_sketch.unwrap()).unwrap();
+    let [link] = sketch.sketch.links.as_slice() else { panic!("one profile link") };
+    let upper = sketch
+        .sketch
+        .link_curves(&link.id)
+        .into_iter()
+        .flat_map(|id| match sketch.sketch.shape(id).unwrap() {
+            Shape::Line { a, b } => [a, b],
+            arc @ Shape::Round { sweep, .. } => [arc.point(0.0), arc.point(sweep)],
+        })
+        .map(|p| sketch.plane.to_world(p))
+        .max_by(|a, b| a.z.total_cmp(&b.z))
+        .unwrap();
+
+    // At turn angle t the tilted section's upper point is at height
+    // 8*t*cos(30°)/TAU - 15*sin(30°)*cos(t) + 2*hypot(cos(30°), sin(30°)*cos(t)).
+    // This is the centre height plus the support of the radius-2 disk. One full turn
+    // adds 8*cos(30°), so maximize on the last turn. The derivative vanishes at
+    // 7*TAU + 3.2799276351, just past half a turn. Projecting that same point onto
+    // the XY plane gives radius 17.378782 mm.
+    assert!((upper.z - 61.537653).abs() < 0.001, "upper contact: {upper:?}");
+    assert!((upper.x.abs() - 17.378782).abs() < 0.001, "upper contact: {upper:?}");
+}
+
+#[test]
 fn spun_profile_keeps_a_collar_between_the_regular_stations() {
     spun_collar(0.6);
     spun_collar(0.0003);
