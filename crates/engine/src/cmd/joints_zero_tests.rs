@@ -79,7 +79,7 @@ fn each_type_keeps_its_part_and_its_reach() {
                 }
                 let pose: Vec<f64> = (0..angles.len()).map(|i| 30.0 + 11.0 * i as f64).collect();
                 run(&mut plain, "joint.drive", json!({"joint": "J", "values": pose.clone()}));
-                let mut zeroed = plain.clone();
+                let mut zeroed = plain.scratch();
                 let what = format!("{kind} flip {flip} value {index}");
                 let r = run(&mut zeroed, "joint.set_zero", json!({"joint": "J", "value": index, "to": 5}));
                 let (was, by) = (pose[index], pose[index] - 5.0);
@@ -140,7 +140,7 @@ fn expressions_keep_following_their_parameters() {
         run(&mut plain, "joint.limits", json!({"joint": "J", "min": "-most", "max": "most"}));
         run(&mut plain, "joint.drive", json!({"joint": "J", "value": "rest + gap"}));
         let typed = plain.doc.assembly.joints[0].exprs.clone();
-        let mut zeroed = plain.clone();
+        let mut zeroed = plain.scratch();
         run(&mut zeroed, "joint.set_zero", json!({"joint": "J"}));
         same_places(&plain, &zeroed, kind);
         assert_eq!(zeroed.doc.assembly.joints[0].exprs.value(0), Some(format!("(rest + gap) - 32 {unit}").as_str()));
@@ -185,7 +185,7 @@ fn a_motion_link_keeps_the_driven_part_with_its_driver() {
     for gears in [false, true] {
         for joints in [vec!["Turn"], vec!["Slide"], vec!["Turn", "Slide"]] {
             let mut plain = linked(gears);
-            let mut zeroed = plain.clone();
+            let mut zeroed = plain.scratch();
             let what = format!("gears {gears} {joints:?}");
             for j in &joints {
                 let r = run(&mut zeroed, "joint.set_zero", json!({"joint": j}));
@@ -214,7 +214,7 @@ fn a_screw_keeps_its_nut_whichever_value_gets_the_zero() {
     run(&mut plain, "joint.screw", json!({"joint": "J", "pitch": 6}));
     run(&mut plain, "joint.drive", json!({"joint": "J", "index": 0, "value": 200}));
     for value in ["angle", "distance"] {
-        let (mut plain, mut zeroed) = (plain.clone(), plain.clone());
+        let (mut plain, mut zeroed) = (plain.scratch(), plain.scratch());
         run(&mut zeroed, "joint.set_zero", json!({"joint": "J", "value": value}));
         same_places(&plain, &zeroed, value);
         let by = if value == "angle" { 200.0 } else { 0.0 };
@@ -258,7 +258,7 @@ fn a_cam_keeps_pushing_its_follower_the_same_way() {
             let mut plain = cam(turned_a, pushed_a);
             // A whole number of degrees, as the table's samples are, so both read the same ones.
             run(&mut plain, "joint.drive", json!({"joint": "Cam", "value": 50}));
-            let mut zeroed = plain.clone();
+            let mut zeroed = plain.scratch();
             let what = format!("disc on a {turned_a}, bar on a {pushed_a}, {joints:?}");
             for j in &joints {
                 run(&mut zeroed, "joint.set_zero", json!({"joint": j}));
@@ -280,7 +280,7 @@ fn a_cam_keeps_pushing_its_follower_the_same_way() {
 fn a_closed_loop_goes_on_as_it_did() {
     let (mut plain, ..) = four_bar();
     run(&mut plain, "joint.drive", json!({"joint": "Crank", "value": 35}));
-    let mut zeroed = plain.clone();
+    let mut zeroed = plain.scratch();
     for j in ["Crank", "Rocker", "Rocker pin"] {
         run(&mut zeroed, "joint.set_zero", json!({"joint": j}));
         same_places(&plain, &zeroed, j);
@@ -300,7 +300,7 @@ fn captured_positions_stay_where_they_are() {
     run(&mut plain, "joint.drive", json!({"joint": "J", "value": 25}));
     run(&mut plain, "component.capture_position", json!({}));
     run(&mut plain, "joint.drive", json!({"joint": "J", "value": 60}));
-    let mut zeroed = plain.clone();
+    let mut zeroed = plain.scratch();
     let r = run(&mut zeroed, "joint.set_zero", json!({"joint": "J"}));
     assert_eq!(r["shifted"]["captured_positions"].as_array().map(Vec::len), Some(1), "{r}");
     same_places(&plain, &zeroed, "driven after the capture");
@@ -313,7 +313,7 @@ fn captured_positions_stay_where_they_are() {
     // Never captured: the place before the drive is kept by the session, not the design.
     let mut plain = arm("slider", true);
     run(&mut plain, "joint.drive", json!({"joint": "J", "value": 25}));
-    let mut zeroed = plain.clone();
+    let mut zeroed = plain.scratch();
     run(&mut zeroed, "joint.set_zero", json!({"joint": "J"}));
     for s in [&mut plain, &mut zeroed] {
         run(s, "component.revert_position", json!({}));
@@ -336,7 +336,7 @@ fn studies_traces_and_drive_targets_shift_with_the_value() {
     let at = place(&plain, "Arm", Vec3::new(7.0, 3.0, 5.0));
     run(&mut plain, "motion.trace", json!({"occurrence": "Arm", "point": [at.x, at.y, at.z], "joint": "J", "from": 0, "to": "far", "samples": 3}));
     run(&mut plain, "joint.drive", json!({"joint": "J", "value": 15}));
-    let mut zeroed = plain.clone();
+    let mut zeroed = plain.scratch();
     let r = run(&mut zeroed, "joint.set_zero", json!({"joint": "J"}));
     assert_eq!(r["shifted"]["motion_studies"], json!(["Push"]), "{r}");
     assert_eq!(r["shifted"]["traces"].as_array().map(Vec::len), Some(1), "{r}");
