@@ -1497,9 +1497,16 @@ pub(crate) mod hardware_holes_read {
     }
 }
 
+/// Runs a command that has to work. Its warning is printed: in a failed test's output it tells whether a body that
+/// came out differently came with a message.
 fn run(s: &mut Session, id: &str, p: Value) -> Value {
     match s.execute(id, &p) {
-        Ok(v) => v,
+        Ok(v) => {
+            if let Some(warning) = v["warning"].as_str() {
+                eprintln!("said: {id}: {}", warning.replace('\n', " "));
+            }
+            v
+        }
         Err(e) => panic!("{id} {p}: {e}"),
     }
 }
