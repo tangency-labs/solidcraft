@@ -97,12 +97,12 @@ pub static COMMANDS: &[CommandSpec] = &[
             "convention?: total_distance|legacy_per_side (how a symmetric distance is read; default total_distance, split evenly around the start plane; legacy_per_side: the distance on each side, as older symmetric extrudes keep); ",
             "distance2?: expr (Two Sides: a second distance on the side direction leaves free, the first side may be through_all or to; with direction: negative the first side goes against the normal and distance2 along it; a negative distance only turns its own side over); ",
             "through_all2?: bool (Two Sides: the second side runs through all, instead of distance2); ",
-            "to2?: [x,y,z] (Two Sides: the second side ends at that vertex, point or face parallel to the sketch, instead of distance2; a curved or slanted face is not supported yet and is refused), or a plane parallel to the sketch or a construction point the second side follows when it moves, as for `to` (a plane at a slant is refused), with to_offset2?: expr (past it); ",
+            "to2?: a point or the same geometry references as to (Two Sides: instead of distance2; a curved or slanted face or plane is refused), with to_offset2?: expr (past it); ",
             "start_offset?: expr (along the sketch normal, also with direction: negative); ",
             "symmetric_offset?: bool (with direction: symmetric and start_offset: offset both sides symmetrically away from the sketch plane, leaving a clearance gap); ",
-            "to?: [x,y,z] (To Object: a face, vertex or point; to_offset?: expr past it; extend_to_face?: bool, default false: carry the To face's surface on past its edges (a plane without end; a cylinder, cone, sphere or torus along its surface) so a profile wider than the face, or over a bore in it, ends on it instead of being refused; refused where that surface never crosses the extrusion's path over part of the profile, and not with a taper), or a plane or point the extrude follows when it moves: {plane: XY|name} or a plane's name (parallel to the sketch: ends on it; at a slant: the end is cut along it; along the extrusion: refused), {construct_point: name} or a point of another sketch {sketch, point} (ends on the plane through it, parallel to the sketch); ",
+            "to?: [x,y,z] (To Object: a face, vertex or point; to_offset?: expr past it; extend_to_face?: bool, default false: carry the To face's surface on past its edges (a plane without end; a cylinder, cone, sphere or torus along its surface) so a profile wider than the face, or over a bore in it, ends on it instead of being refused; refused where that surface never crosses the extrusion's path over part of the profile, and not with a taper), or a plane or point the extrude follows when it moves: {plane: XY|name} or a plane's name (parallel to the sketch: ends on it; at a slant: the end is cut along it; along the extrusion: refused), {construct_point: name} or a point of another sketch {sketch, point} (ends on the plane through it, parallel to the sketch); also accepts CONSTRUCT references {point: [x,y,z]}, {vertex: [x,y,z]}, {edge: [x,y,z]}, {face: [x,y,z]}, {sketch, curve}, {axis: X|Y|Z|name}, or a saved GeoRef. Curves use their height when parallel to the sketch, otherwise their nearest end along the extrusion; if they cross the sketch plane, at?: [x,y,z] chooses the picked side; without at an edge uses its supplied pick and a sketch curve its first endpoint's side. An infinite axis not parallel to the sketch gives no end. References are resolved on every rebuild; to_offset applies to them too; ",
             "to_body_apart?: bool (kept for older designs: a Join To Object joins the bodies `to` and the second side's `to2` lie on only when they are among the targets; false, which designs saved before that keep, joins them whatever the targets say; an edit that leaves it out keeps the extrude's own); ",
-            "from?: [x,y,z] (From Object: start at that face or point; on a flat face at a slant the start follows the face, and a distance moves it along the extrusion), or a plane or point it follows, as for `to`; ",
+            "from?: [x,y,z] (From Object: start at that face or point; on a flat face at a slant the start follows the face, and a distance moves it along the extrusion), or any geometry reference it follows, as for `to`; ",
             "operation?: new|join|cut|intersect|auto|new_component (auto: cut into a body, otherwise join existing solids; new in an empty component. new_component: new bodies in a new component under the active one, which stays active; the feature belongs to that component); ",
             "component_name?: string (with new_component: the component's name; default Component1, Component2…); ",
             "new_component?: bool (true: as operation new_component; false, in timeline.redefine: take the feature out of the component it started); ",
@@ -738,11 +738,13 @@ fn auto_operation_in(s: &Session, p: &Value, st: &solidcraft_doc::ModelState, fr
         _ => expr(p, "start_offset").and_then(|e| built_length(s, &e).ok()).unwrap_or(0.0),
     };
     let start = if start.is_finite() { start } else { 0.0 };
+    let profile = base;
     let base = base + n * start;
     let d = if grouped.is_some() && p.get("to").is_some() {
-        match object_target(s, p.get("to")?, base, n, frame)? {
+        // Which end of a curve is meant is read from the profile, as the evaluator does.
+        match object_target(s, p.get("to")?, profile, n, frame)? {
             ObjectTarget::Point(t) => (t - base).dot(n),
-            ObjectTarget::Level(h) => h,
+            ObjectTarget::Level(h) => h - start,
         }
     } else if let Some(d) = extrude_reach(s, p) {
         if p.get("to").is_some() { d - start } else { d }
@@ -3512,7 +3514,7 @@ enum ObjectTarget {
 }
 
 /// Where a To / From Object parameter lies for an extrude from `base` along `n` (#8527): a
-/// point (given, or a construction point), or the level along `n` where a plane meets the line
+/// point (given, or resolved from a reference), or the level where a plane meets the line
 /// from `base`. `component` is the frame `base` is in: the active component's for a sketch, the
 /// root's for faces picked in the world. `None` when it can't be found, or for a plane the line
 /// never meets.
@@ -3520,9 +3522,11 @@ fn object_target(s: &Session, v: &Value, base: Vec3, n: Vec3, component: u64) ->
     if let Some(p) = vec3(v) {
         return Some(ObjectTarget::Point(p));
     }
-    let r = ObjectRef(super::construct::geo(s, Some(v), "solid.extrude", "to").ok()?);
+    let r = extrude_object_ref(s, v, "to", component).ok()?;
     let (vals, _) = s.doc.param_values();
-    match solidcraft_doc::construct::object_at_in(&s.doc, &vals, &s.model.state(), component, &r).ok()? {
+    let plane = cad_values::Plane::from_normal(base, n)?;
+    let pick = v.get("at").and_then(vec3);
+    match solidcraft_doc::construct::extrude_reference_at_in(&s.doc, &vals, &s.model.state(), component, &r, &plane, pick).ok()? {
         ObjectAt::Point(q) => Some(ObjectTarget::Point(q)),
         ObjectAt::Plane(pl) => {
             let sketch = cad_values::Plane::from_normal(base, n)?;
@@ -3531,16 +3535,36 @@ fn object_target(s: &Session, v: &Value, base: Vec3, n: Vec3, component: u64) ->
     }
 }
 
+/// Name a body reference in the same component frame that resolves the extrusion's end.
+fn extrude_object_ref(s: &Session, v: &Value, key: &str, component: u64) -> Result<ObjectRef> {
+    let state = s.model.state();
+    let framed = solidcraft_doc::state_in_frame(&s.doc, &state, component).map_err(|e| bad("solid.extrude", e.to_string()))?;
+    super::construct::geo_in(s, Some(v), "solid.extrude", key, &framed).map(ObjectRef)
+}
+
 /// A To / From Object parameter: a point `[x, y, z]` (`what` says on what), or a construction
-/// plane or point the extent follows (#8527): `{plane: XY|name}` or a plane's name,
-/// `{construct_point: name}`, or a point of a sketch, `{sketch, point}` (#29553). A reference
-/// also gives the pick a point on it, so the extent still reads as To / From Object.
+/// plane or point the extent follows (#8527). Extrude also accepts construction references
+/// to vertices, edges, sketch curves and axes. A reference
+/// also gives the pick a point on it; optional `at` preserves the picked side of a curve.
 fn object_param(s: &Session, v: Option<&Value>, cmd: &str, key: &str, what: &str) -> Result<(Option<FacePick>, Option<ObjectRef>)> {
     let Some(v) = v else { return Ok((None, None)) };
     if let Some(p) = vec3(v) {
         return Ok((Some(FacePick(p)), None));
     }
     let wrong = || {
+        if cmd == "solid.extrude" {
+            let role = match key {
+                "from" => "to start from",
+                "to2" => "for the second side to extrude to",
+                _ => "to extrude to",
+            };
+            return bad(
+                cmd,
+                format!(
+                    "`{key}` must be a point [x, y, z] or a geometry reference {role}; optional `at` must be a point [x, y, z] on the picked side"
+                ),
+            );
+        }
         bad(
             cmd,
             format!(
@@ -3551,7 +3575,21 @@ fn object_param(s: &Session, v: Option<&Value>, cmd: &str, key: &str, what: &str
     if !v.is_object() && !v.is_string() {
         return Err(wrong());
     }
-    let r = ObjectRef(super::construct::geo(s, Some(v), cmd, key)?);
+    let r = if cmd == "solid.extrude" {
+        extrude_object_ref(s, v, key, s.active_component)?
+    } else {
+        ObjectRef(super::construct::geo(s, Some(v), cmd, key)?)
+    };
+    if cmd == "solid.extrude" {
+        let pick = match v.get("at") {
+            None => None,
+            Some(value) => Some(vec3(value).ok_or_else(|| bad(cmd, format!("`{key}.at` must be a point [x, y, z] on the picked side")))?),
+        };
+        let (vals, _) = s.doc.param_values();
+        let at = solidcraft_doc::construct::extrude_object_pick_in(&s.doc, &vals, &s.model.state(), s.active_component, &r)
+            .map_err(|e| bad(cmd, format!("`{key}`: {e}")))?;
+        return Ok((Some(FacePick(pick.unwrap_or(at))), Some(r)));
+    }
     if !matches!(r.0, GeoRef::Plane { .. } | GeoRef::ConstructPoint { .. } | GeoRef::SketchPoint { .. } | GeoRef::Origin) {
         return Err(wrong());
     }

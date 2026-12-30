@@ -3302,6 +3302,211 @@ fn a_picked_sketch_point_to_object_follows_the_point() {
     assert_eq!(commands[0].1["params"]["to2"], json!({"sketch": side, "point": "post.start"}), "{commands:?}");
 }
 
+/// An explicit curve pick remains a curve in every Object row. The edited extrusion follows
+/// its sketch plane; its arrow measures the same end, and a second edit keeps the chip.
+#[test]
+fn extrude_object_rows_pick_curves_and_keep_the_reference_on_edit() {
+    use cad_values::Vec3;
+    use solidcraft_engine::Sel;
+    use solidcraft_engine::doc::construct::GeoRef;
+    use solidcraft_engine::geom::PlaneGeom as _;
+    let mut h = Harness::new();
+    h.app.run("parameters.add", json!({"name":"H","expression":"25 mm"})).unwrap();
+    h.app.run("construct.plane.offset", json!({"base":"XY","offset":"H","name":"LayoutPlane"})).unwrap();
+    let sketch = h.app.run("sketch.create", json!({"plane":"LayoutPlane","name":"Layout"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.line", json!({"points":[[30,0],[40,0]],"ids":["rail"],"infer":false})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let mut h = make_in(h, json!({"to":[35,0,25]}));
+    open(&mut h);
+    let hit = crate::viewport::Hit::SketchCurve { sketch, id: "rail".into(), straight: true, point: Vec3::new(35.0, 0.0, 25.0), ink_frame: None };
+    let expected = Sel::ExternalSketchCurve { sketch, id: "rail".into() };
+    for label in ["To Object", "From Object", crate::dialogs::TO_OBJECT2] {
+        let d = h.app.dialog.as_mut().unwrap();
+        crate::dialogs::set_object_accepting(&mut d.inputs, &mut d.active, label, crate::dialogs::EXTRUDE_OBJECT_ACCEPT, true);
+        d.active = d.inputs.iter().position(|i| i.label == label).unwrap();
+        let pick = d.candidate_on(&h.app.session, &hit, None).unwrap();
+        assert_eq!(pick, expected);
+        crate::viewport::dialog_pick(&mut h.app, &hit, pick);
+        let d = h.app.dialog.as_ref().unwrap();
+        assert_eq!(crate::dialogs::extrude_object_point(d, label), Some(json!({"sketch":sketch,"curve":"rail","at":[35.0,0.0,25.0]})));
+        let plane = cad_values::Plane::XY;
+        let end = if label == "From Object" { solidcraft_engine::doc::ObjectEnd::From } else { solidcraft_engine::doc::ObjectEnd::To };
+        let height = crate::canvas::object_reference_height(&h.app, d, label, end, &plane, Vec3::ZERO).unwrap();
+        assert!((height - 25.0).abs() < 1e-6, "{label}: {height}");
+    }
+    // Only the To row is applied here; the other rows above exercise the same pick contract.
+    let d = h.app.dialog.as_mut().unwrap();
+    crate::dialogs::set_object(&mut d.inputs, &mut d.active, "From Object", false);
+    crate::dialogs::set_object(&mut d.inputs, &mut d.active, crate::dialogs::TO_OBJECT2, false);
+    h.step(&json!({"widget":"OK"})).unwrap();
+    h.frames(4);
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.status);
+    let stored = extent(&h).to_ref.unwrap();
+    assert_eq!(stored.0, GeoRef::SketchCurve { sketch, curve: "rail".into() });
+    h.app.run("parameters.change", json!({"name":"H","expression":"40 mm"})).unwrap();
+    open(&mut h);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(d.inputs.iter().find(|i| i.label == "To Object").unwrap().items, [expected]);
+    let (base, normal) = crate::canvas::anchor(&h.app, d).unwrap();
+    let plane = cad_values::Plane::from_normal(base, normal.unwrap()).unwrap();
+    assert!((crate::canvas::reference_height(&h.app, d, solidcraft_engine::doc::ObjectEnd::To, &plane, base).unwrap() - 40.0).abs() < 1e-6);
+    h.step(&json!({"widget":"OK"})).unwrap();
+    h.frames(4);
+    assert_eq!(extent(&h).to_ref, Some(stored));
+    // Area 10 * 10, height H = 40: V = 4000 mm^3.
+    let volume = h.app.session.model.state().body("Main").unwrap().measure().unwrap().volume;
+    assert!((volume - 4000.0).abs() < 1e-6, "{volume}");
+}
+
+#[test]
+fn extrude_from_object_picks_an_axis_and_reopens_its_chip() {
+    use solidcraft_engine::Sel;
+    let mut h = Harness::new();
+    h.app.run("construct.axis.two_points", json!({"a":{"point":[30,0,5]},"b":{"point":[40,0,5]},"name":"StartAxis"})).unwrap();
+    let feature = h.app.session.doc.find_feature("StartAxis").unwrap().id;
+    let mut h = make_in(h, json!({"from":[30,0,5],"to":[0,0,25]}));
+    open(&mut h);
+    let d = h.app.dialog.as_mut().unwrap();
+    d.active = d.inputs.iter().position(|i| i.label == "From Object").unwrap();
+    let hit = crate::viewport::Hit::Axis { name: "StartAxis".into(), feature: Some(feature) };
+    let pick = d.candidate_on(&h.app.session, &hit, None).unwrap();
+    crate::viewport::dialog_pick(&mut h.app, &hit, pick);
+    h.step(&json!({"widget":"OK"})).unwrap();
+    h.frames(4);
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.status);
+    let stored = extent(&h).from_ref.unwrap();
+    open(&mut h);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(d.inputs.iter().find(|i| i.label == "From Object").unwrap().items, [Sel::Axis { name: "StartAxis".into(), feature: Some(feature) }]);
+    let (base, _) = crate::canvas::anchor(&h.app, d).unwrap();
+    assert!((base.z - 5.0).abs() < 1e-6, "{base:?}");
+    // Replacing that reference with a world axis changes the same From row.
+    let d = h.app.dialog.as_mut().unwrap();
+    d.active = d.inputs.iter().position(|i| i.label == "From Object").unwrap();
+    let hit = crate::viewport::Hit::Axis { name: "X".into(), feature: None };
+    let pick = d.candidate_on(&h.app.session, &hit, None).unwrap();
+    crate::viewport::dialog_pick(&mut h.app, &hit, pick);
+    h.step(&json!({"widget":"OK"})).unwrap();
+    h.frames(4);
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.status);
+    assert_ne!(extent(&h).from_ref, Some(stored));
+    // Area 10 * 10, from the world X axis at z=0 to z=25: V = 2500 mm^3.
+    let volume = h.app.session.model.state().body("Main").unwrap().measure().unwrap().volume;
+    assert!((volume - 2500.0).abs() < 1e-6, "{volume}");
+}
+
+/// In a component 20 mm up, an origin axis is that component's own: the arrow ends at the body's.
+#[test]
+fn the_arrow_to_an_origin_axis_in_a_moved_component_ends_where_the_body_does() {
+    use cad_values::Vec3;
+    let mut h = Harness::new();
+    h.app.run("component.create", json!({"name":"Holder"})).unwrap();
+    let holder = h.app.session.doc.occurrence_of(h.app.session.doc.find_component("Holder").unwrap()).unwrap().id;
+    h.app.run("occurrence.move", json!({"occurrence":holder,"translate":[0,0,20],"move_grounded":true})).unwrap();
+    let mut h = make_in(h, json!({"start_offset":"10 mm","to":{"axis":"X"}}));
+    // Area 10 * 10, from the component's z=10 to its X axis at z=0: V = 1000 mm^3.
+    let volume = h.app.session.model.state().body("Main").unwrap().measure().unwrap().volume;
+    assert!((volume - 1000.0).abs() < 1e-6, "{volume}");
+    open(&mut h);
+    let d = h.app.dialog.as_ref().unwrap();
+    let plane = cad_values::Plane::XY;
+    let height = crate::canvas::reference_height(&h.app, d, solidcraft_engine::doc::ObjectEnd::To, &plane, Vec3::ZERO).unwrap();
+    assert!((height - 20.0).abs() < 1e-6, "{height}");
+}
+
+#[test]
+fn extrude_to_object_keeps_a_new_edge_or_vertex_pick_as_a_reference() {
+    use cad_values::Vec3;
+    use solidcraft_engine::Sel;
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"corner":[30,0,0],"length":10,"width":10,"height":25,"body_name":"Target"})).unwrap();
+    let mut h = make_in(h, json!({"to":[35,0,25]}));
+    for edge in [true, false] {
+        open(&mut h);
+        let d = h.app.dialog.as_mut().unwrap();
+        d.active = d.inputs.iter().position(|i| i.label == "To Object").unwrap();
+        let point = if edge { Vec3::new(35.0, 0.0, 25.0) } else { Vec3::new(30.0, 0.0, 25.0) };
+        let hit = if edge {
+            let state = crate::open_meshing::session_world(&h.app.session);
+            let geo = solidcraft_engine::doc::construct::GeoRef::Edge { at: point, name: None };
+            let solidcraft_engine::doc::construct::ModelAxisPick::Edge { index, .. } = geo.model_axis_pick(&state).unwrap() else { panic!("edge") };
+            crate::viewport::Hit::Edge { body: "Target".into(), index, mid: point, point }
+        } else {
+            crate::viewport::Hit::Vertex { body: "Target".into(), point }
+        };
+        let pick = d.candidate_on(&h.app.session, &hit, None).unwrap();
+        crate::viewport::dialog_pick(&mut h.app, &hit, pick);
+        let d = h.app.dialog.as_ref().unwrap();
+        let sent = crate::dialogs::extrude_object_point(d, "To Object").unwrap();
+        assert!(sent.get(if edge { "edge" } else { "vertex" }).is_some(), "{sent}");
+        h.step(&json!({"widget":"OK"})).unwrap();
+        h.frames(4);
+        assert!(h.app.dialog.is_none(), "{:?}", h.app.status);
+        assert!(extent(&h).to_ref.is_some());
+        open(&mut h);
+        let shown = &h.app.dialog.as_ref().unwrap().inputs.iter().find(|i| i.label == "To Object").unwrap().items[0];
+        assert!(if edge { matches!(shown, Sel::Edge { .. }) } else { matches!(shown, Sel::Vertex { .. }) }, "{shown:?}");
+        crate::dialogs::cancel(&mut h.app);
+    }
+}
+
+/// Undo of a To Object pick gives back the reference before it, not only the place it showed.
+#[test]
+fn undo_of_a_to_object_pick_keeps_the_reference_before_it() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"corner":[30,0,0],"length":10,"width":10,"height":25,"body_name":"Target"})).unwrap();
+    let mut h = make_in(h, json!({"to":[35,0,25]}));
+    open(&mut h);
+    let row = h.app.dialog.as_ref().unwrap().inputs.iter().position(|i| i.label == "To Object").unwrap();
+    let pick = |h: &mut Harness, at: [f64; 3]| {
+        h.app.dialog.as_mut().unwrap().active = row;
+        h.step(&json!({"click":{"world":at}})).unwrap();
+        h.frames(3);
+        crate::dialogs::extrude_object_point(h.app.dialog.as_ref().unwrap(), "To Object").unwrap()
+    };
+    let first = pick(&mut h, [30.0, 0.0, 25.0]);
+    assert!(first.get("vertex").is_some(), "{first}");
+    let second = pick(&mut h, [40.0, 0.0, 25.0]);
+    assert!(second.get("vertex").is_some() && second != first, "{second}");
+    h.ctx.memory_mut(|m| m.stop_text_input());
+    h.frames(1);
+    key(&mut h, "Z");
+    let back = crate::dialogs::extrude_object_point(h.app.dialog.as_ref().unwrap(), "To Object").unwrap();
+    assert_eq!(back, first);
+    key(&mut h, "Y");
+    let again = crate::dialogs::extrude_object_point(h.app.dialog.as_ref().unwrap(), "To Object").unwrap();
+    assert_eq!(again, second);
+}
+
+/// The middle of an edge, which the pointer wakes, is no corner: To Object ends at the middle,
+/// not at the edge's nearest corner.
+#[test]
+fn extrude_to_object_ends_at_the_middle_of_an_edge() {
+    use cad_values::Vec3;
+    use solidcraft_engine::Sel;
+    use solidcraft_engine::snap::{SnapKind, SnapPoint};
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"corner":[30,0,0],"length":10,"width":10,"height":24,"body_name":"Target"})).unwrap();
+    let mut h = make_in(h, json!({"to":[35,0,24]}));
+    open(&mut h);
+    let d = h.app.dialog.as_mut().unwrap();
+    d.active = d.inputs.iter().position(|i| i.label == "To Object").unwrap();
+    let middle = Vec3::new(30.0, 0.0, 12.0);
+    let edge = Sel::Edge { body: "Target".into(), index: 0, point: middle };
+    h.app.viewport.snapped = vec![(edge, SnapPoint { at: middle, kind: SnapKind::Middle, body: "Target".into() })];
+    let hit = crate::viewport::Hit::Vertex { body: "Target".into(), point: middle };
+    let pick = h.app.dialog.as_ref().unwrap().candidate_on(&h.app.session, &hit, None).unwrap();
+    crate::viewport::dialog_pick(&mut h.app, &hit, pick);
+    let sent = crate::dialogs::extrude_object_point(h.app.dialog.as_ref().unwrap(), "To Object").unwrap();
+    assert_eq!(sent, json!([30.0, 0.0, 12.0]));
+    h.step(&json!({"widget":"OK"})).unwrap();
+    h.frames(4);
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.status);
+    // The target's 10 x 10 x 24 mm and the extrusion's 10 x 10 x 12 mm.
+    let volume = h.app.run("inspect.measure", json!({})).unwrap()["total"]["volume_mm3"].as_f64().unwrap();
+    assert!((volume - 3600.0).abs() < 1e-6, "{volume}");
+}
+
 /// An extrude To Next opens with To Next chosen and keeps it on OK; choosing Distance takes it off.
 #[test]
 fn extent_type_to_next_is_kept_on_an_edit() {

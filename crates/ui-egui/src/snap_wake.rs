@@ -419,6 +419,12 @@ pub fn snapped(app: &SolveApp, at: Vec3) -> Option<&(Sel, SnapPoint)> {
     app.viewport.snapped.iter().rev().find(|(_, p)| p.at == at)
 }
 
+/// The end or corner a curve or edge woke within `tol` of `at`, the latest first: a sketch's own
+/// point there is placed by the solver, so it can differ from the woken one in the last digit.
+pub(crate) fn snapped_end_near(app: &SolveApp, at: Vec3, tol: f64) -> Option<&(Sel, SnapPoint)> {
+    app.viewport.snapped.iter().rev().find(|(_, p)| matches!(p.kind, SnapKind::End | SnapKind::Vertex) && p.at.dist(at) <= tol)
+}
+
 /// The woken points within reach of `pos`, nearest first, as vertex hits (with their distance
 /// and kind).
 pub fn hits(app: &SolveApp, proj: &Proj, pos: Pos2) -> Vec<(f32, Hit, SnapKind)> {

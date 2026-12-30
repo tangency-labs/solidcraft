@@ -263,6 +263,18 @@ pub(crate) const SPLIT_TOOL_BODIES: &str = "ui.split_body.tool_bodies";
 /// What an extrude's first input picks: profiles or planar faces, or curves too when thin.
 const EXTRUDE_ACCEPT: Accept = PROFILES | PLANAR_FACES;
 const THIN_ACCEPT: Accept = PROFILES | CURVES;
+/// References accepted by Extrude's explicit To / From Object rows.
+pub(crate) const EXTRUDE_OBJECT_ACCEPT: Accept = FACES
+    | EDGES
+    | selection::VERTICES
+    | selection::SNAP_POINTS
+    | PLANES
+    | AXES
+    | CURVES
+    | selection::SKETCH_LINES
+    | selection::EXTERNAL_POINTS
+    | selection::CONSTRUCTION_POINTS
+    | selection::ORIGIN;
 /// What Project picks: model geometry, planes, axes, the origin, the curves and points of other
 /// sketches, and named construction points (#12075).
 const PROJECT_GEOMETRY: Accept = EDGES
@@ -1111,7 +1123,7 @@ pub struct Dialog {
     projection_alternate: Option<Box<SelInput>>,
     /// Retained while the active direction uses one angle.
     revolve_second_angle: Option<String>,
-    mode_drafts: ModeDrafts,
+    pub(crate) mode_drafts: ModeDrafts,
     saved_section_draft: dense::SavedSectionDraft,
     pub(crate) boundary_groups: crate::boundary_curves::Groups,
     pub(crate) personal_presets: Option<Box<crate::tool_form::presets::PersonalState>>,
@@ -3462,6 +3474,12 @@ impl Dialog {
         if let Some(target) = self.extrude_target(s, h) {
             return Some(target);
         }
+        if matches!(self.kind, Kind::Extrude { .. })
+            && self.active_input().is_some_and(|i| [TO_OBJECT, FROM_OBJECT, TO_OBJECT2].contains(&i.label))
+            && matches!(h, Hit::Plane { .. })
+        {
+            return None;
+        }
         if let Some(target) = self.reference_target(h) {
             return Some(target);
         }
@@ -3632,12 +3650,19 @@ impl Dialog {
                 Sel::Plane { name: name.clone(), feature: *feature }
             }
             Hit::ConstructionPoint { name, feature } if to_active || from_active => Sel::ConstructionPoint { name: name.clone(), feature: *feature },
+            Hit::SketchCurve { sketch, id, .. } if to_active || from_active => Sel::ExternalSketchCurve { sketch: *sketch, id: id.clone() },
+            Hit::SketchPoint { sketch, id, .. } if to_active || from_active => Sel::ExternalSketchPoint { sketch: *sketch, id: id.clone() },
+            Hit::Edge { body, index, point, .. } if to_active || from_active => Sel::Edge { body: body.clone(), index: *index, point: *point },
+            Hit::Axis { name, feature } if to_active || from_active => Sel::Axis { name: name.clone(), feature: *feature },
             _ if to_active || from_active => return None,
             Hit::Face { body, index, point } => Sel::Face { body: body.clone(), index: *index, point: *point },
             Hit::Vertex { body, point } => Sel::Vertex { body: body.clone(), point: *point },
             _ => return None,
         };
-        (from_active || object_target(s, &reference, &sel)).then_some(sel)
+        // A curve, an edge or an axis gives its place when the extent is resolved; a plane or a
+        // point on the profiles' own plane is nowhere to go.
+        let resolved_later = to_active && matches!(sel, Sel::ExternalSketchCurve { .. } | Sel::Edge { .. } | Sel::Axis { .. });
+        (from_active || resolved_later || object_target(s, &reference, &sel)).then_some(sel)
     }
 
     /// A Hole's or a Revolve's To Object takes an origin or construction plane, or a construction
@@ -10624,10 +10649,21 @@ pub(crate) fn to_object_on(inputs: &[SelInput]) -> bool {
     inputs.iter().any(|i| i.label == TO_OBJECT)
 }
 
+/// What Extrude's To / From Object rows refer to, by row, beside the picks they show.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ObjectPicks {
+    /// An unchanged edited extent chip retains its exact stored reference.
+    references: std::collections::BTreeMap<&'static str, (Sel, solidcraft_engine::doc::ObjectRef)>,
+    /// Where a curve was clicked selects its end on that side of the profile plane.
+    places: std::collections::BTreeMap<&'static str, (Sel, Vec3)>,
+}
+
 /// Values and geometry belonging to inactive modes live only for this editing session.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ModeDrafts {
     picks: std::collections::BTreeMap<&'static str, SelInput>,
+    /// Kept by Undo of a pick too (`dialog_drag_undo`).
+    pub(crate) object_picks: ObjectPicks,
     extend_to_face: Option<Value>,
     second_to_object: bool,
     /// Patch and Boundary Surface: what decides Fullness and stands in `extra`.
@@ -10647,6 +10683,20 @@ pub(crate) struct ModeDrafts {
 }
 
 impl ModeDrafts {
+    /// The edited reference in the world frame in which the chip and its picked point are shown.
+    fn object_reference(&self, label: &str, sel: &Sel) -> Option<solidcraft_engine::doc::ObjectRef> {
+        use solidcraft_engine::doc::construct::GeoRef;
+        let (_, reference) = self.object_picks.references.get(label).filter(|(shown, _)| shown == sel)?;
+        let mut reference = reference.clone();
+        if let Some((_, world)) = self.object_picks.places.get(label).filter(|(shown, _)| shown == sel) {
+            match &mut reference.0 {
+                GeoRef::Edge { at, .. } | GeoRef::Vertex { at, .. } => *at = *world,
+                _ => {}
+            }
+        }
+        Some(reference)
+    }
+
     /// Switch the active pick role in place while preserving both modes' complete selection state.
     pub(crate) fn replace_pick(&mut self, input: &mut SelInput, label: &'static str, accept: selection::Accept) {
         if input.label != label {
@@ -10667,9 +10717,12 @@ impl ModeDrafts {
             *active = (*active).min(inputs.len().saturating_sub(1));
         } else if on && at.is_none() {
             set_object_accepting(inputs, active, label, accept, true);
-            if let Some(saved) = self.picks.remove(label) {
+            if let Some(mut saved) = self.picks.remove(label) {
+                saved.accept = accept;
                 inputs[*active] = saved;
             }
+        } else if on && let Some(input) = inputs.iter_mut().find(|input| input.label == label) {
+            input.accept = accept;
         }
     }
 
@@ -10859,13 +10912,96 @@ pub(crate) fn object_point(inputs: &[SelInput], label: &str) -> Option<Value> {
     })
 }
 
+/// Extrude's explicit reference form. An unchanged legacy coordinate chip stays a coordinate.
+pub(crate) fn extrude_object_point(d: &Dialog, label: &str) -> Option<Value> {
+    let sel = d.inputs.iter().find(|i| i.label == label)?.items.first()?;
+    let mut value = if let Some(reference) = d.mode_drafts.object_reference(label, sel) {
+        match &reference.0 {
+            solidcraft_engine::doc::construct::GeoRef::Vertex { at, edges: None } => json!({"vertex": pt(*at)}),
+            _ => serde_json::to_value(&reference.0).ok()?,
+        }
+    } else {
+        match sel {
+            Sel::Edge { point, .. } => json!({"edge": pt(*point)}),
+            Sel::ExternalSketchCurve { sketch, id } | Sel::SketchCurve { sketch: Some(sketch), id } => json!({"sketch": sketch, "curve": id}),
+            Sel::Axis { name, feature } => json!({"axis": Sel::pick_key(name, *feature)}),
+            _ => object_point(&d.inputs, label)?,
+        }
+    };
+    if let Some((_, at)) = d.mode_drafts.object_picks.places.get(label).filter(|(shown, _)| shown == sel)
+        && let Some(map) = value.as_object_mut()
+    {
+        map.insert("at".into(), pt(*at));
+    }
+    Some(value)
+}
+
+/// A reference whose extent the canvas resolves through the same path as rebuilding.
+pub(crate) fn extrude_object_reference(d: &Dialog, label: &str) -> Option<(solidcraft_engine::doc::ObjectRef, Option<Vec3>)> {
+    use solidcraft_engine::doc::{FeatureId, ObjectRef, construct::GeoRef};
+    if !matches!(d.kind, Kind::Extrude { .. }) {
+        return None;
+    }
+    let sel = d.inputs.iter().find(|i| i.label == label)?.items.first()?;
+    let reference = if let Some(reference) = d.mode_drafts.object_reference(label, sel) {
+        reference
+    } else {
+        ObjectRef(match sel {
+            Sel::ExternalSketchCurve { sketch, id } | Sel::SketchCurve { sketch: Some(sketch), id } => {
+                GeoRef::SketchCurve { sketch: *sketch, curve: id.clone() }
+            }
+            Sel::Edge { point, .. } => GeoRef::Edge { at: *point, name: None },
+            Sel::Axis { feature: Some(feature), .. } => GeoRef::Axis { feature: FeatureId(*feature) },
+            Sel::Axis { name, feature: None } => GeoRef::World { axis: name.clone() },
+            _ => return None,
+        })
+    };
+    let at = d.mode_drafts.object_picks.places.get(label).filter(|(shown, _)| shown == sel).map(|(_, point)| *point);
+    Some((reference, at))
+}
+
+/// Keep where a curve was explicitly picked, without saving dialog state in the command. Only a
+/// body's own corner is kept as a vertex: the middle of an edge or a centre, which the pointer
+/// also wakes, is no vertex and stays the place it was picked, so it ends the extrusion there
+/// and not at the nearest corner.
+pub(crate) fn note_extrude_object_pick(app: &SolveApp, d: &mut Dialog, target: usize, hit: &Hit, sel: &Sel) {
+    if !matches!(d.kind, Kind::Extrude { .. }) {
+        return;
+    }
+    let Some(label) =
+        d.inputs.get(target).filter(|i| [TO_OBJECT, FROM_OBJECT, TO_OBJECT2].contains(&i.label) && i.items.contains(sel)).map(|i| i.label)
+    else {
+        return;
+    };
+    d.mode_drafts.object_picks.references.remove(label);
+    d.mode_drafts.object_picks.places.remove(label);
+    if let Hit::SketchCurve { point, .. } | Hit::Edge { point, .. } = hit {
+        d.mode_drafts.object_picks.places.insert(label, (sel.clone(), *point));
+    }
+    if let (Hit::Vertex { .. }, Sel::Vertex { body, point }) = (hit, sel) {
+        use solidcraft_engine::doc::{ObjectRef, construct::GeoRef};
+        use solidcraft_engine::snap::SnapKind;
+        let reference = if body.is_empty() && *point == Vec3::ZERO {
+            Some(GeoRef::Origin)
+        } else if !body.is_empty()
+            && crate::snap_wake::snapped(app, *point).is_none_or(|(_, snap)| matches!(snap.kind, SnapKind::End | SnapKind::Vertex))
+        {
+            Some(GeoRef::Vertex { at: *point, edges: None })
+        } else {
+            None
+        };
+        if let Some(reference) = reference {
+            d.mode_drafts.object_picks.references.insert(label, (sel.clone(), ObjectRef(reference)));
+        }
+    }
+}
+
 /// A To or From Object pick (Extrude, Hole) of the end of another sketch's curve, which the
 /// curve woke, as that sketch's point: saved as `{sketch, point}`, the feature follows it when
 /// the sketch changes (#29553). Made when the pick is, so a place saved before stays a place
 /// until something is picked. A curve's middle or centre stays the place it was picked.
 pub(crate) fn followed_pick(app: &SolveApp, sel: Sel) -> Sel {
     use solidcraft_engine::snap::SnapKind;
-    let Sel::Vertex { body, point } = &sel else { return sel };
     let object = app.dialog.as_ref().is_some_and(|d| {
         d.active_input().is_some_and(|i| match d.kind {
             Kind::Extrude { .. } => [TO_OBJECT, FROM_OBJECT, TO_OBJECT2].contains(&i.label),
@@ -10873,11 +11009,21 @@ pub(crate) fn followed_pick(app: &SolveApp, sel: Sel) -> Sel {
             _ => false,
         })
     });
-    if object
-        && body.is_empty()
-        && let Some((Sel::ExternalSketchCurve { sketch, id: curve }, snap)) = crate::snap_wake::snapped(app, *point)
-        && matches!(snap.kind, SnapKind::End | SnapKind::Vertex)
-        && let Some(id) = curve_point_at(app, *sketch, curve, *point)
+    if !object {
+        return sel;
+    }
+    let woken = match &sel {
+        Sel::Vertex { body, point } if body.is_empty() => {
+            crate::snap_wake::snapped(app, *point).filter(|(_, snap)| matches!(snap.kind, SnapKind::End | SnapKind::Vertex))
+        }
+        // A loose point drawn over the curve's end is hit itself: the curve still gives its end.
+        Sel::ExternalSketchPoint { sketch, id } => {
+            sketch_point_of_pick(&app.session, *sketch, id).and_then(|at| crate::snap_wake::snapped_end_near(app, at, 1e-6 * (1.0 + at.len())))
+        }
+        _ => None,
+    };
+    if let Some((Sel::ExternalSketchCurve { sketch, id: curve }, snap)) = woken
+        && let Some(id) = curve_point_at(app, *sketch, curve, snap.at)
     {
         return Sel::ExternalSketchPoint { sketch: *sketch, id };
     }
@@ -10943,6 +11089,16 @@ fn reference_pick(s: &Session, r: &solidcraft_engine::doc::ObjectRef) -> Option<
         // A point that is gone stays the reference until another is picked (#28953).
         GeoRef::ConstructPoint { feature } => construction_pick(s, feature.0, gone_point),
         GeoRef::SketchPoint { sketch, point } => Some(Sel::ExternalSketchPoint { sketch: *sketch, id: point.clone() }),
+        GeoRef::SketchCurve { sketch, curve } => Some(Sel::ExternalSketchCurve { sketch: *sketch, id: curve.clone() }),
+        GeoRef::World { axis } => Some(Sel::Axis { name: axis.clone(), feature: None }),
+        GeoRef::Axis { feature } => construction_pick(s, feature.0, gone_axis),
+        GeoRef::Origin | GeoRef::Vertex { .. } => Some(point_pick(s, &r.0)),
+        GeoRef::Edge { .. } => model_axis_sel(s, &r.0),
+        GeoRef::PlacedEdge { .. } => {
+            let state = crate::open_meshing::session_world(s);
+            let (body, index, point) = solidcraft_engine::doc::construct::placed_edge_pick(&s.doc, &state, &r.0)?;
+            Some(Sel::Edge { body, index, point })
+        }
         _ => None,
     }
 }
@@ -12792,7 +12948,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                     common["through_all2"] = json!(true);
                 }
                 if object_on(&d.inputs, TO_OBJECT2) {
-                    common["to2"] = object_point(&d.inputs, TO_OBJECT2).ok_or("select the object the second side extrudes to")?;
+                    common["to2"] = extrude_object_point(d, TO_OBJECT2).ok_or("select the object the second side extrudes to")?;
                     put(&mut common, &[("to_offset2", to_offset2)]);
                 }
             }
@@ -12816,7 +12972,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 common["through_all"] = json!(true);
             }
             if to_object_on(&d.inputs) {
-                common["to"] = object_point(&d.inputs, TO_OBJECT).ok_or("select the object to extrude to")?;
+                common["to"] = extrude_object_point(d, TO_OBJECT).ok_or("select the object to extrude to")?;
                 put(&mut common, &[("to_offset", to_offset)]);
             }
             // The To bodies join only from Target Bodies, where the window shows them: an edited
@@ -12825,7 +12981,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 common["to_body_apart"] = json!(true);
             }
             if object_on(&d.inputs, FROM_OBJECT) {
-                common["from"] = object_point(&d.inputs, FROM_OBJECT).ok_or("select the object to extrude from")?;
+                common["from"] = extrude_object_point(d, FROM_OBJECT).ok_or("select the object to extrude from")?;
             }
             // Join, Cut and Intersect use the bodies picked in Target Bodies. None picked: every body the
             // extrusion touches, with no default stored at OK (the box says so).
@@ -16641,15 +16797,31 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             let references = [
                 (TO_OBJECT, extent.to, extent.to_ref.as_ref()),
                 (FROM_OBJECT, extent.from, extent.from_ref.as_ref()),
-                (TO_OBJECT2, extent.to2, None),
+                (TO_OBJECT2, extent.to2, extent.to2_ref.as_ref()),
             ];
             for (label, point, reference) in references {
                 if let Some(point) = point {
-                    set_object(&mut d.inputs, &mut d.active, label, true);
+                    set_object_accepting(&mut d.inputs, &mut d.active, label, EXTRUDE_OBJECT_ACCEPT, true);
                     if let Some(input) = d.inputs.iter_mut().find(|i| i.label == label) {
                         let pick = reference.and_then(|r| reference_pick(s, r));
-                        input.items =
-                            vec![pick.unwrap_or(Sel::Vertex { body: String::new(), point: solidcraft_engine::doc::apply_point(&frame, point.0) })];
+                        let shown = pick.unwrap_or(Sel::Vertex { body: String::new(), point: solidcraft_engine::doc::apply_point(&frame, point.0) });
+                        if let Some(reference) = reference.filter(|r| {
+                            use solidcraft_engine::doc::construct::GeoRef;
+                            matches!(
+                                r.0,
+                                GeoRef::SketchCurve { .. }
+                                    | GeoRef::World { .. }
+                                    | GeoRef::Axis { .. }
+                                    | GeoRef::Edge { .. }
+                                    | GeoRef::PlacedEdge { .. }
+                                    | GeoRef::Vertex { .. }
+                                    | GeoRef::Origin
+                            )
+                        }) {
+                            d.mode_drafts.object_picks.references.insert(label, (shown.clone(), reference.clone()));
+                            d.mode_drafts.object_picks.places.insert(label, (shown.clone(), solidcraft_engine::doc::apply_point(&frame, point.0)));
+                        }
+                        input.items = vec![shown];
                     }
                 }
             }

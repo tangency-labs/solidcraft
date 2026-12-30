@@ -1688,6 +1688,139 @@ pub fn object_at_in(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelSt
     object_at(&Ctx { doc, vals, st, depth: 0, component }, r)
 }
 
+/// The exact edge a new extrusion reference names, without a display-polyline decision.
+fn extrude_edge<'a>(st: &'a ModelState, at: Vec3, name: &Option<String>) -> Result<(&'a ModelBody, usize)> {
+    if let Some(name) = name {
+        return named_edge(st, at, name).map(|(body, hit)| (body, hit.edge)).ok_or_else(|| DocError::reselect(name));
+    }
+    bodies(st)
+        .flat_map(|body| (0..body.body.edge_count()).map(move |edge| (body, edge)))
+        .filter_map(|(body, edge)| kernel::edge_distance(&body.body, edge, at).ok().flatten().map(|d| (d, body, edge)))
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, body, edge)| (body, edge))
+        .ok_or_else(|| bad("there is no exact edge at the target"))
+}
+
+/// A saved vertex's exact topological point, or the nearest exact vertex for a new pick.
+fn extrude_vertex(st: &ModelState, at: Vec3, names: &Option<Vec<String>>) -> Result<Vec3> {
+    if let Some(names) = names {
+        return named_vertex(st, at, names).ok_or_else(|| DocError::reselect(names.join(", ")));
+    }
+    let points = bodies(st).flat_map(|b| (0..b.body.vertex_count()).filter_map(move |vertex| b.body.vertex_point(vertex)));
+    cad_geom::extrude::reference_vertex_at(points, at).ok_or_else(|| bad("there is no exact vertex at the target"))
+}
+
+/// A bounded extrusion target as exact record pieces in the reading component's frame.
+fn extrude_curves(ctx: &Ctx, r: &GeoRef) -> Result<Vec<(Curve, [f64; 2])>> {
+    match r {
+        GeoRef::SketchCurve { sketch, curve } => {
+            let ss = ctx.st.sketch(*sketch).ok_or_else(|| bad("the target sketch must come before the extrusion in the timeline"))?;
+            exact_sketch_curve(ss, curve)?.map_err(|_| bad("the target sketch curve has no exact geometry"))
+        }
+        GeoRef::Edge { at, name } => {
+            let (body, edge) = extrude_edge(ctx.st, *at, name)?;
+            let exact = body.body.edge_exact(edge).ok_or_else(|| bad("the target edge has no exact geometry"))?;
+            Ok(vec![(exact.parameters().clone(), exact.interval)])
+        }
+        _ => Err(bad("pick an edge or sketch curve")),
+    }
+}
+
+/// An extrusion's construction axis in the reading component's frame. X, Y and Z are that
+/// component's own, as the origin planes are.
+fn extrude_axis(ctx: &Ctx, r: &GeoRef) -> Result<(Vec3, Vec3)> {
+    match r {
+        GeoRef::Axis { feature } => crate::eval::construction_axis_in(Some(ctx.doc), ctx.st, *feature, ctx.component),
+        _ => line(ctx, r),
+    }
+}
+
+/// A point on an extrusion reference, for its saved pick and the dialog chip. The model is
+/// evaluated in its components' own frames; the result is in `component`'s frame.
+pub fn extrude_object_pick_in(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState, component: u64, r: &crate::ObjectRef) -> Result<Vec3> {
+    let st = crate::state_in_frame(doc, st, component)?;
+    extrude_object_pick(&Ctx { doc, vals, st: &st, depth: 0, component }, r)
+}
+
+fn extrude_object_pick(ctx: &Ctx, r: &crate::ObjectRef) -> Result<Vec3> {
+    match &r.0 {
+        GeoRef::Edge { at, name } => {
+            let (body, edge) = extrude_edge(ctx.st, *at, name)?;
+            kernel::edge_closest_point(&body.body, edge, *at)?.ok_or_else(|| bad("the target edge has no finite pick point"))
+        }
+        GeoRef::SketchCurve { .. } => {
+            let pieces = extrude_curves(ctx, &r.0)?;
+            let (curve, interval) = pieces.first().ok_or_else(|| bad("the target curve has no length"))?;
+            kernel::curves::curve_point(curve, interval[0]).ok_or_else(|| bad("the target curve has no finite start point"))
+        }
+        GeoRef::World { .. } | GeoRef::Axis { .. } => extrude_axis(ctx, &r.0).map(|(p, _)| p),
+        GeoRef::Face { .. } | GeoRef::SketchPlane { .. } => plane(ctx, &r.0).map(|p| p.origin),
+        GeoRef::Vertex { at, edges } => extrude_vertex(ctx.st, *at, edges),
+        GeoRef::Point { .. } => point(ctx, &r.0),
+        GeoRef::Datum { datum } => match resolve_datum_in(ctx.doc, datum, ctx.component)? {
+            ConstructGeom::Point(p) | ConstructGeom::Axis { origin: p, .. } => Ok(p),
+            ConstructGeom::Plane(p) => Ok(p.origin),
+        },
+        _ => object_at(ctx, r).map(|at| match at {
+            ObjectAt::Point(p) => p,
+            ObjectAt::Plane(p) => p.origin,
+        }),
+    }
+}
+
+/// Where an Extrude To / From Object reference ends now. Bounded curves use their exact
+/// directional extrema; an infinite axis must be parallel to the profile. `pick` chooses the
+/// end when a curve crosses the profile plane, defaulting to its first end when omitted.
+/// The input model is evaluated in its components' own frames, and the plane, pick and result
+/// are all in `component`'s frame.
+pub fn extrude_reference_at_in(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    st: &ModelState,
+    component: u64,
+    r: &crate::ObjectRef,
+    plane: &Plane,
+    pick: Option<Vec3>,
+) -> Result<ObjectAt> {
+    let st = crate::state_in_frame(doc, st, component)?;
+    extrude_reference_at(&Ctx { doc, vals, st: &st, depth: 0, component }, r, plane, pick)
+}
+
+pub(crate) fn extrude_reference_at(ctx: &Ctx, r: &crate::ObjectRef, profile: &Plane, pick: Option<Vec3>) -> Result<ObjectAt> {
+    let at = match &r.0 {
+        GeoRef::SketchCurve { .. } | GeoRef::Edge { .. } => {
+            let pieces = extrude_curves(ctx, &r.0)?;
+            let mut ranges = pieces.iter().map(|(curve, interval)| kernel::curves::axis_range(curve, *interval, profile.origin, profile.normal()));
+            let first = ranges.next().ok_or_else(|| bad("the target curve has no length"))?.map_err(|e| bad(e.to_string()))?;
+            let range = ranges.try_fold(first, |a, next| next.map(|b| [a[0].min(b[0]), a[1].max(b[1])])).map_err(|e| bad(e.to_string()))?;
+            let pick = match pick {
+                Some(p) => p,
+                None => extrude_object_pick(ctx, r)?,
+            };
+            let end = cad_geom::extrude::reference_curve_end(profile, range, pick).ok_or_else(|| bad("the target curve gives no finite end"))?;
+            ObjectAt::Point(end)
+        }
+        GeoRef::World { .. } | GeoRef::Axis { .. } => {
+            let (origin, dir) = extrude_axis(ctx, &r.0)?;
+            let end = cad_geom::extrude::reference_axis_end(profile, origin, dir)
+                .ok_or_else(|| bad("the infinite axis runs along the extrusion, so it gives no end; pick an axis parallel to the profile"))?;
+            ObjectAt::Point(end)
+        }
+        GeoRef::Face { .. } | GeoRef::SketchPlane { .. } => ObjectAt::Plane(plane(ctx, &r.0)?),
+        GeoRef::Vertex { at, edges } => ObjectAt::Point(extrude_vertex(ctx.st, *at, edges)?),
+        GeoRef::Point { .. } => ObjectAt::Point(point(ctx, &r.0)?),
+        GeoRef::Datum { datum } => match resolve_datum_in(ctx.doc, datum, ctx.component)? {
+            ConstructGeom::Point(p) => ObjectAt::Point(p),
+            ConstructGeom::Plane(p) => ObjectAt::Plane(p),
+            ConstructGeom::Axis { origin, dir } => {
+                ObjectAt::Point(cad_geom::extrude::reference_axis_end(profile, origin, dir).ok_or_else(|| bad("the infinite axis gives no end"))?)
+            }
+        },
+        _ => object_at(ctx, r)?,
+    };
+    Ok(at)
+}
+
 /// The centre of the circle that is the whole outer edge of flat face `face`, whatever holes the
 /// face has: one round edge, or its pieces where the circle is split. `None` for a face that is not
 /// flat and for another outline, one only near a circle included.

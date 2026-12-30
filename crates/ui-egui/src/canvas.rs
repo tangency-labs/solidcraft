@@ -12,7 +12,7 @@ use cad_values::{Vec2, Vec3};
 use egui::{Color32, Pos2, Stroke, vec2};
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
-use solidcraft_engine::doc::{ObjectEnd, PatternDistance};
+use solidcraft_engine::doc::{ObjectEnd, PatternDistance, apply_point, map_plane, mat_inverse};
 use solidcraft_engine::geom::Mesh;
 use solidcraft_engine::geom::prelude::*;
 
@@ -377,6 +377,47 @@ pub(crate) fn reference_height(app: &SolveApp, d: &Dialog, end: ObjectEnd, plane
         ObjectEnd::From => "From Object",
         ObjectEnd::To => "To Object",
     };
+    object_reference_height(app, d, label, end, plane, centre)
+}
+
+/// The same resolved end for either To Object row, including the second side.
+pub(crate) fn object_reference_height(
+    app: &SolveApp,
+    d: &Dialog,
+    label: &str,
+    end: ObjectEnd,
+    plane: &cad_values::Plane,
+    centre: Vec3,
+) -> Option<f64> {
+    if let Some((reference, pick)) = crate::dialogs::extrude_object_reference(d, label) {
+        let session = &app.session;
+        let state = session.model.state();
+        let profile = crate::dialogs::profile_plane(session, d.inputs.first()?.items.first()?)?;
+        // X, Y and Z are those of the component the extrusion belongs to: the end is found in its
+        // frame and brought back.
+        let frame = matches!(reference.0, solidcraft_engine::doc::construct::GeoRef::World { .. })
+            .then(|| d.editing.and_then(|(id, _)| session.doc.feature(id)).map_or(session.active_component, |f| f.component))
+            .filter(|component| *component != 0)
+            .map(|component| crate::dialogs::feature_frame(session, component));
+        let profile = match &frame {
+            Some(frame) => map_plane(&mat_inverse(frame)?, &profile)?,
+            None => profile,
+        };
+        let target = solidcraft_engine::doc::construct::extrude_reference_at_in(
+            &session.doc,
+            &session.doc.evaluation_values(),
+            &state,
+            0,
+            &reference,
+            &profile,
+            pick,
+        )
+        .ok()?;
+        return match target {
+            solidcraft_engine::doc::construct::ObjectAt::Point(point) => Some(plane.height(frame.map_or(point, |frame| apply_point(&frame, point)))),
+            solidcraft_engine::doc::construct::ObjectAt::Plane(target) => solidcraft_engine::doc::kernel::level_on_plane(plane, centre, &target).ok(),
+        };
+    }
     match crate::dialogs::object_place(&app.session, &d.inputs, label)? {
         crate::dialogs::ObjectPlace::Point(p) => Some(object_height(&crate::open_meshing::session_world(&app.session), end, plane, centre, p)),
         crate::dialogs::ObjectPlace::Plane(to) => solidcraft_engine::doc::kernel::level_on_plane(plane, centre, &to).ok(),
@@ -1514,6 +1555,52 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
             select_all: *distance2 != before,
         });
     }
+    let to2_span = dir.filter(|_| matches!(d.kind, Kind::Extrude { direction, .. } if crate::dialogs::two_sided(direction))).and_then(|normal| {
+        let plane = cad_values::Plane::from_normal(base, normal)?;
+        object_reference_height(app, d, crate::dialogs::TO_OBJECT2, ObjectEnd::To, &plane, base)
+    });
+    if let (Kind::Extrude { to_offset2, .. }, Some(span), Some(normal)) = (&mut d.kind, to2_span, dir) {
+        let before = to_offset2.clone();
+        let offset =
+            if to_offset2.trim().is_empty() { Some(0.0) } else { crate::length_input::eval(&app.session.doc, to_offset2, ValueKind::Length).ok() };
+        let mut shown = format_len(&app.session.doc, span.abs() + offset.unwrap_or(0.0));
+        let original = shown.clone();
+        let tip = offset.and_then(|offset| {
+            drag_arrow(
+                &app.session.doc,
+                ui,
+                painter,
+                proj,
+                base,
+                bs,
+                normal * if span < 0.0 { -1.0 } else { 1.0 },
+                span.abs() + offset,
+                true,
+                egui::Id::unique("sc_manipulator2"),
+                half_height,
+                grid_ctx,
+                0.0,
+                decimals,
+                &mut shown,
+            )
+        });
+        if shown != original
+            && let Ok(value) = crate::length_input::eval(&app.session.doc, &shown, ValueKind::Length)
+        {
+            *to_offset2 = format_len_drag(&app.session.doc, value - span.abs(), snap_step(half_height, grid_ctx), decimals);
+        }
+        if let Some(tip) = tip {
+            handles.push(arrow_grab(bs, tip));
+            second_line = Some((bs, tip));
+        }
+        secondary_boxes.push(SecondaryCanvasBox {
+            field: SecondaryCanvasField::ExtrudeToOffset2,
+            ids: (egui::Id::unique("sc_canvas_area2"), egui::Id::unique("sc_canvas_value2")),
+            label: "ui.extrude_to_offset_2",
+            at: (tip.unwrap_or(bs + vec2(16.0, 14.0)) + vec2(14.0, 8.0), egui::Align2::LEFT_TOP),
+            select_all: *to_offset2 != before,
+        });
+    }
     // A fillet's or chamfer's arrows end on their sizes' points, by the edge when a size is
     // small ([`arrow_ends`]): the dot on the edge goes under them, not over their heads.
     let dot_under = matches!(d.kind, Kind::Fillet { .. }) && dir.is_some();
@@ -2150,6 +2237,7 @@ fn draw_secondary_boxes(ui: &mut egui::Ui, d: &mut Dialog, secondary_boxes: Vec<
         let value = match (field.field, &mut d.kind) {
             (SecondaryCanvasField::ExtrudeDistance2, Kind::Extrude { distance2, .. })
             | (SecondaryCanvasField::SketchOffsetDistance2, Kind::SketchModify(crate::sketch_modify_ui::Mod::Offset { distance2, .. })) => distance2,
+            (SecondaryCanvasField::ExtrudeToOffset2, Kind::Extrude { to_offset2, .. }) => to_offset2,
             (SecondaryCanvasField::PatternExtent1, Kind::PatternRect { extent, .. }) => extent,
             (SecondaryCanvasField::PatternSpacing2, Kind::PatternRect { spacing2, .. }) => spacing2,
             (SecondaryCanvasField::PatternExtent2, Kind::PatternRect { extent2, .. }) => extent2,
@@ -2161,6 +2249,7 @@ fn draw_secondary_boxes(ui: &mut egui::Ui, d: &mut Dialog, secondary_boxes: Vec<
 
 enum SecondaryCanvasField {
     ExtrudeDistance2,
+    ExtrudeToOffset2,
     PatternExtent1,
     PatternSpacing2,
     PatternExtent2,

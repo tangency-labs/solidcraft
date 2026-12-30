@@ -47,6 +47,30 @@ use crate::session::run;
 use crate::sweep::{coord_ok, CURVE_MAX_POINTS};
 use crate::{Error, Result};
 
+/// Exact extrema along `axis`, measured from `origin`, of a finite record curve.
+/// The kernel's tight box includes end points, knots and stationary points.
+pub fn axis_range(
+    curve: &Curve,
+    interval: [f64; 2],
+    origin: [f64; 3],
+    axis: [f64; 3],
+) -> Result<[f64; 2]> {
+    if !coord_ok(&origin)
+        || !coord_ok(&axis)
+        || check_curve(curve, &mut Budget::input()).is_err()
+        || check_interval(&interval, curve.natural()).is_err()
+    {
+        return Err(Error::Argument);
+    }
+    let record = solidcore_convert::curve(curve).map_err(|_| Error::Argument)?;
+    run("curve::axis_range", |k| {
+        let made = from_parameters(k, &record, interval)?;
+        made.curve
+            .axis_range(k, &made.interval, point(origin), point(axis))
+            .map(Ok)
+    })?
+}
+
 pub use solidcore_record::curve_query::{
     Crossing, CubicPiece, CubicStanding, CurvePoint, CurveRayPoint, EllipseClosest, EllipseTarget,
     PlanePart, PlaneSection,
@@ -1618,6 +1642,31 @@ pub fn stretch_cvs(
 #[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn directional_extrema_include_the_inside_of_an_arc() {
+        let circle = Curve::Circle {
+            frame: solidcore_record::brep::Frame {
+                origin: [0.0, 0.0, 20.0],
+                x_axis: [0.0, 0.0, 1.0],
+                y_axis: [0.0, 1.0, 0.0],
+            },
+            radius: 5.0,
+        };
+        // z = 20 + 5 cos(t), so the full circle spans 15..25 and the half arc
+        // from -pi/2 to pi/2 spans 20..25, reaching its top inside the interval.
+        for (on, want) in [
+            ([0.0, std::f64::consts::TAU], [15.0, 25.0]),
+            (
+                [-std::f64::consts::FRAC_PI_2, std::f64::consts::FRAC_PI_2],
+                [20.0, 25.0],
+            ),
+        ] {
+            let got = axis_range(&circle, on, [0.0; 3], [0.0, 0.0, 1.0]).unwrap();
+            assert!((got[0] - want[0]).abs() < 1e-8, "{got:?}");
+            assert!((got[1] - want[1]).abs() < 1e-8, "{got:?}");
+        }
+    }
 
     #[test]
     fn iges_closed_direction_ignores_knot_spacing() {

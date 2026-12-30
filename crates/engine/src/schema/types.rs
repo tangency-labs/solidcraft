@@ -297,8 +297,8 @@ target_point!(
 /// takes, as its reader does.
 const OBJECT_TARGET_SAVED_REFS: &[&str] = &["plane", "construct_point", "sketch_point", "origin"];
 
-/// Extrude's `to`, `from` and `to2` and Revolve's `to`: a [`Point3`], or a construction plane or
-/// point (#8527) or a sketch point (#29553) the feature follows, as `object_param` reads them.
+/// Hole's and Revolve's `to`: a [`Point3`], or a construction plane or point (#8527) or a
+/// sketch point (#29553) the feature follows, as `object_param` reads them.
 /// Kept as given, for the handler. The schema says what a plane, a construction point and a
 /// sketch point do: by default, for an extrude's `to`.
 macro_rules! object_target {
@@ -362,24 +362,63 @@ macro_rules! object_target {
     };
 }
 
-object_target!(
-    /// Extrude's `to`: a point, a plane, a construction point or a sketch point, with the handler's message.
-    ToObject,
-    "must be a point [x, y, z] on the face, vertex or point to extrude to, a plane ({plane: XY|name}), a construction point ({construct_point: name}) or a sketch point ({sketch, point})"
-);
-object_target!(
-    /// Extrude's `from`: a point, a plane, a construction point or a sketch point, with the handler's message.
-    FromObject,
-    "must be a point [x, y, z] on the face or point to start from, a plane ({plane: XY|name}), a construction point ({construct_point: name}) or a sketch point ({sketch, point})"
-);
-object_target!(
-    /// Extrude's `to2`: a point, a plane, a construction point or a sketch point, with the handler's message.
-    ToObject2,
-    "must be a point [x, y, z] on the face, vertex or point the second side extrudes to, a plane ({plane: XY|name}), a construction point ({construct_point: name}) or a sketch point ({sketch, point})",
-    "A plane the second side follows when it moves: XY, XZ, YZ or a construction plane's name. A plane parallel to the sketch ends the second side on it; a plane at a slant or one the extrusion runs along is refused.",
-    "A construction point by name: the second side ends on the plane through it, parallel to the sketch, and follows it when it moves.",
-    "A point of another sketch, by the sketch's id or name and the point's id: the second side ends on the plane through it, parallel to the sketch, and follows it (and its part) when it moves."
-);
+/// Extrude alone accepts the full construction reference vocabulary. Hole and Revolve keep
+/// their existing readers until their end conditions support curves and axes too.
+macro_rules! extrude_object_target {
+    ($name:ident, $role:literal) => {
+        #[derive(Clone, Debug, PartialEq)]
+        pub struct $name(pub Value);
+
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                let v = Value::deserialize(d)?;
+                let valid_pick = v.get("at").is_none_or(|at| params::vec3(at).is_some());
+                let supported = !matches!(v.get("type").and_then(Value::as_str), Some("placed_edge" | "snap"));
+                if supported && valid_pick && (params::vec3(&v).is_some() || geo_problem(&v).is_none()) {
+                    Ok($name(v))
+                } else {
+                    Err(D::Error::custom(concat!(
+                        "must be a point [x, y, z] or a geometry reference ", $role,
+                        "; optional `at` must be a point [x, y, z] on the picked side"
+                    )))
+                }
+            }
+        }
+
+        impl JsonSchema for $name {
+            fn schema_name() -> Cow<'static, str> {
+                stringify!($name).into()
+            }
+            fn inline_schema() -> bool {
+                true
+            }
+            fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+                let point = generator.subschema_for::<Point3>();
+                let reference = generator.subschema_for::<GeoRefParam>();
+                json_schema!({
+                    "description": concat!(
+                        "A fixed [x, y, z], or a construction geometry reference ", $role,
+                        ", saved and resolved on every rebuild. Points and vertices set the height; planes cut the end along the plane. ",
+                        "An edge or sketch curve uses its nearest end along the extrusion, or its height when parallel to the profile. ",
+                        "If it crosses the profile plane, optional at: [x, y, z] selects the end on the picked side. An edge uses its supplied pick; a sketch curve without at uses its first endpoint's side. ",
+                        "An infinite axis must be parallel to the profile; otherwise it gives no end. To Offset applies to the resolved end."
+                    ),
+                    "anyOf": [
+                        point,
+                        {"allOf": [
+                            reference,
+                            {"properties": {"at": point}, "not": {"type": "object", "properties": {"type": {"enum": ["placed_edge", "snap"]}}, "required": ["type"]}}
+                        ]}
+                    ]
+                })
+            }
+        }
+    };
+}
+
+extrude_object_target!(ToObject, "to extrude to");
+extrude_object_target!(FromObject, "to start from");
+extrude_object_target!(ToObject2, "for the second side to extrude to");
 
 object_target!(
     /// Hole's `to`: a point, a plane, a construction point or a sketch point, with the handler's message.
