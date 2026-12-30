@@ -16,7 +16,7 @@ use std::sync::Arc;
 use solidcraft_kernel_api::HeldKernel;
 pub use solidcraft_kernel_api::asked::{
     Counts, Fallback, ThreadKernels, WorkKernel, bypassed, carrying, counts, crossing, fallback, fallbacks, first, held_to, offered, on_the_programs,
-    register, route, switch, switch_to_start, thread_kernels, with, with_fallback,
+    register, route, switch, switch_to_start, thread_kernels, with, with_fallback, work,
 };
 /// What a composition root hears of each operation asked of a registered kernel, by feature.
 pub use solidcraft_kernel_api::asked::{FeatureScope, OpEvent, OpSink, Outcome, feature_scope, set_op_sink};
