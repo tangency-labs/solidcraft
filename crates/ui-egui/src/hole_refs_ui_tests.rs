@@ -648,15 +648,25 @@ fn floating_reference_fields_leave_hole_and_cylinder_placement_markers_clear() {
 #[test]
 fn a_hole_marker_takes_no_press_over_the_other_tile() {
     let mut h = plate();
+    h.app.home.open = false;
+    h.call("ui.resize", json!({"width": 1600, "height": 1200}));
     h.app.preferences.placement_handles = true;
     h.app.preferences.hole_moves = true;
-    assert_eq!(crate::documents::view_layout(&mut h.app, solidcraft_views::Preset::SideBySide), 2);
-    h.frames(10);
+    // Placed in the single view, where the dialog is clear of the plate.
     h.step(&json!({"start": "solid.hole"})).unwrap();
     h.step(&json!({"click": {"world": [20, 15, 10]}})).unwrap();
+    h.frames(4);
+    assert!(place(&h).dist(Vec3::new(20.0, 15.0, 10.0)) < 0.5, "the hole is placed where clicked: {:?}", place(&h));
+    assert_eq!(crate::documents::view_layout(&mut h.app, solidcraft_views::Preset::SideBySide), 2);
+    h.frames(10);
+    let shown = h.app.viewport.rect.unwrap();
+    // The dialog goes to the tile's corner, clear of the marker in its middle.
+    let window = h.app.viewport.dialog_rect.expect("the dialog is open");
+    let title = crate::scenario::handle_at("dialog:title").expect("the dialog's title");
+    let to = title + (shown.min + egui::vec2(20.0, 40.0) - window.min);
+    h.call("ui.drag", json!({"x0": title.x, "y0": title.y, "x1": to.x, "y1": to.y, "steps": 8}));
     // Past the double-click time.
     h.frames(40);
-    let shown = h.app.viewport.rect.unwrap();
     let (other, card) = h.app.viewport.cards[0];
     let pressed = |h: &Harness, at: egui::Pos2| h.ctx.widget_hits_at(at).drag.expect("something takes a drag there").rect;
     let drag = |h: &mut Harness, at: egui::Pos2| {
@@ -664,7 +674,8 @@ fn a_hole_marker_takes_no_press_over_the_other_tile() {
         h.frames(40);
     };
 
-    let marker = crate::scenario::handle_at("hole:0").expect("the hole's marker");
+    let marker = crate::scenario::handle_at("hole:0")
+        .unwrap_or_else(|| panic!("no marker; the hole is at {:?}, the tile is {shown:?}, the dialog {:?}", place(&h), h.app.viewport.dialog_rect));
     assert!(shown.shrink(40.0).contains(marker), "the marker lies in the shown tile: {marker:?}, {shown:?}");
     assert!(!crate::shell::covered(&h.app, marker), "no panel lies over it: {marker:?}");
     assert_ne!(pressed(&h, marker), shown, "the marker takes the press, not the view behind it");
