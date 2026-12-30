@@ -997,15 +997,16 @@ fn turned(b: &Brep, f: FaceId) -> bool {
     b.face(f).is_some_and(|face| face.shell(FaceSide::Front).region().is_solid())
 }
 
-/// `curve`'s image over `over` on a spline surface or a round, whose normal scx reads only through one
+/// `curve`'s image over `over` on a spline surface, whose normal scx reads only through one
 /// (`tangent_between`), where it is proved within `reach` of the curve all along: the one `stored`, where
 /// the face has the edge, else its projection. `None` on a surface with a normal of its own, and where it is
-/// not proved.
+/// not proved. A straight line for an image ([`stretch_image`]) is not enough here: with one a saved round was
+/// said to run on smoothly where the rebuilt one has an edge, though it has a crease of its own a hair beside it.
 fn seen_on(run: &Run<'_>, curve: &Curve, surface: &Surface, stored: Option<Curve2>, over: Extent1d, reach: Length) -> Option<Curve2> {
-    if !matches!(surface, Surface::Nurbs(_) | Surface::Procedural(_)) {
+    if !matches!(surface, Surface::Nurbs(_)) {
         return None;
     }
-    let image = stored.or_else(|| stretch_image(run, curve, surface, over, Resolution::default(), reach))?;
+    let image = stored.or_else(|| image_on(curve, surface, over, Resolution::default(), reach))?;
     let gap = pcurve_edge_gap(surface, &image, curve, &over, Aim::Against(reach.mm()), &mut run.piece_budget(), run.stop).ok()?;
     (gap.exceeds(reach.mm()) == Some(false)).then_some(image)
 }
