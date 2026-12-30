@@ -6729,7 +6729,8 @@ impl Session {
                     self.doc_mut().triangle_edge_bodies.insert(copy.clone());
                     changed = true;
                 }
-                if cmd::take_plastic_rule(self, &copy, &source) {
+                // A copy whose name was stored is back, not new: its rule may have been taken off.
+                if !prev_names.contains(&copy) && cmd::take_plastic_rule(self, &copy, &source) {
                     changed = true;
                     // The rules are in the fingerprints of the plastic features, though none stands on the copy.
                     keep = 0;

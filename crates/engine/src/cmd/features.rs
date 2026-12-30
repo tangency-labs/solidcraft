@@ -2437,7 +2437,9 @@ pub(crate) fn carry_looks_to_late_pieces(s: &mut Session, before: &solidcraft_do
         .map(|(b, from)| (b.name.clone(), from));
     pieces.extend(split);
     let design = s.doc.clone();
-    carry_plastic_rules(s, &pieces);
+    // One a feature had stored the name of is back, not new: its rule may have been taken off.
+    let new: Vec<_> = pieces.iter().filter(|(piece, _)| !doc.features.iter().any(|f| f.stored_body_names().any(|n| n == piece))).cloned().collect();
+    carry_plastic_rules(s, &new);
     carry_looks(s, &pieces);
     !std::sync::Arc::ptr_eq(&design, &s.doc)
 }
@@ -2501,19 +2503,21 @@ pub(crate) fn take_plastic_rule(s: &mut Session, to: &str, from: &str) -> bool {
     let assigned = &s.doc.plastic.assigned;
     let Some(rule) = assigned.get(from).filter(|_| !assigned.contains_key(to)).cloned() else { return false };
     let stands = |f: &solidcraft_doc::Feature| {
-        let (FeatureKind::Boss { body, .. } | FeatureKind::Lip { body, .. } | FeatureKind::SnapFit { body, .. } | FeatureKind::Rest { body, .. }) =
-            &f.kind
+        let (FeatureKind::Boss { body, position: at, .. }
+        | FeatureKind::Lip { body, face: at, .. }
+        | FeatureKind::SnapFit { body, position: at, .. }
+        | FeatureKind::Rest { body, position: at, .. }) = &f.kind
         else {
             return false;
         };
-        // One that names no body stands on the one it changed.
+        // One that names no body stands on the one it changed, or, while it isn't built, may on one with a face there.
         match (body, s.model.result(f.id).filter(|r| r.error.is_none() && !r.skipped)) {
             (Some(body), _) => body.0 == to,
             (None, Some(built)) => built.state.body(to).is_some_and(|now| {
                 let before = s.model.state_before(f.id);
                 before.body(to).is_none_or(|was| !was.body.same_shape(&now.body))
             }),
-            (None, None) => true,
+            (None, None) => s.model.state_before(f.id).body(to).is_some_and(|b| solidcraft_doc::appearance::face_index_at(b, at.0).is_some()),
         }
     };
     if s.doc.features.iter().any(stands) {
@@ -2521,6 +2525,31 @@ pub(crate) fn take_plastic_rule(s: &mut Session, to: &str, from: &str) -> bool {
     }
     s.doc_mut().plastic.assigned.insert(to.to_string(), rule);
     true
+}
+
+/// A Move with Copy that isn't built now (past the history marker, or suppressed) was edited from `old`: a copy that
+/// is of another body now, under the name it had, has the plastic rule of that one, or none. Nothing pairs the copies
+/// with their bodies once the Move is built again. The copies of a pattern or mirror of another body get new names.
+pub(super) fn unbuilt_copies_take_plastic_rules(s: &mut Session, old: &solidcraft_doc::Feature) {
+    if s.model.result(old.id).is_some_and(|r| r.error.is_none() && !r.skipped) {
+        return;
+    }
+    let Some(new) = s.doc.feature(old.id) else { return };
+    let bodies = |f: &solidcraft_doc::Feature| match &f.kind {
+        FeatureKind::Move { copy: true, bodies, body_features, .. } if body_features.is_empty() => solidcraft_doc::plain(bodies),
+        _ => Vec::new(),
+    };
+    let copies = old.body_names.iter().zip(&new.body_names).zip(bodies(old).into_iter().zip(bodies(new)));
+    let moved: Vec<(String, String)> = copies
+        .filter(|((was, name), (from, to))| was == name && !name.is_empty() && from != to)
+        .map(|((_, name), (_, to))| (name.clone(), to))
+        .collect();
+    for (copy, source) in moved {
+        match s.doc.plastic.assigned.get(&source).cloned() {
+            Some(rule) => s.doc_mut().plastic.assigned.insert(copy, rule),
+            None => s.doc_mut().plastic.assigned.remove(&copy),
+        };
+    }
 }
 
 /// The bodies whose material feature `id`, a join, took into another: those `removed` by it, and a
@@ -6624,7 +6653,7 @@ fn construction_ids(s: &Session, cmd: &str, p: &Value, key: &str) -> Result<Vec<
 /// the sources' order.
 fn copy_keeps_appearance(s: &mut Session, reply: &Value, sources: &[String], cmd: &str) -> Result<()> {
     let id = reply.get("feature").and_then(Value::as_u64).ok_or_else(|| bad(cmd, "the copy has no feature id"))?;
-    copy_keeps_appearance_for(s, id, sources, None, cmd)
+    copy_keeps_appearance_for(s, id, sources, None, &[], cmd)
 }
 
 /// Seed bodies whose copies inherit body-level appearance, edge visibility, and collision shape
@@ -6699,12 +6728,14 @@ pub(crate) fn copy_pairs_for(s: &Session, id: u64, sources: &[String]) -> Option
 /// feature `id`. Physical material is inherited dynamically via
 /// [`solidcraft_doc::Document::resolved_body_material`], so copies only carry an entry in
 /// `doc.materials` when explicitly overridden; re-seeding a copy clears any stale override from
-/// its previous seed so it and its downstream copies inherit from the new seed.
+/// its previous seed so it and its downstream copies inherit from the new seed. `stored` are the
+/// names the feature had stored before its edit: a copy of such a name is back, not new.
 pub(super) fn copy_keeps_appearance_for(
     s: &mut Session,
     id: u64,
     sources: &[String],
     previous_sources: Option<&std::collections::HashMap<String, String>>,
+    stored: &[String],
     cmd: &str,
 ) -> Result<()> {
     let Some(pairs) = copy_pairs_for(s, id, sources) else {
@@ -6741,7 +6772,7 @@ pub(super) fn copy_keeps_appearance_for(
                     Some(rule) => s.doc_mut().plastic.assigned.insert(copy.clone(), rule),
                     None => s.doc_mut().plastic.assigned.remove(&copy),
                 };
-            } else {
+            } else if !stored.contains(&copy) {
                 take_plastic_rule(s, &copy, &source);
             }
             let mass = s.doc.mass_choice(&source);

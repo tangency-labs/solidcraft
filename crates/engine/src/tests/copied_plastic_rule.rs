@@ -160,6 +160,86 @@ fn a_copy_keeps_its_own_plastic_rule() {
     has(&s, "Steep deleted");
 }
 
+/// A Move with Copy past the history marker is changed to copy the other plate. Its copy keeps its name, and has the
+/// rule of the plate it is a copy of now once it is built.
+#[test]
+fn a_copy_edited_past_the_marker_takes_the_rule_of_its_new_body() {
+    for command in ["timeline.redefine", "timeline.edit"] {
+        for (from, to, rule) in [("A", "N", None), ("N", "A", Some("Steep"))] {
+            let mut s = plates();
+            run(&mut s, "solid.move", json!({"bodies": [from], "translate": [0, 100, 0], "copy": true, "name": "Copy", "body_name": "C"}));
+            assert_eq!(rule_of(&s, "C"), rule_of(&s, from), "{command}, made of {from}");
+            run(&mut s, "timeline.roll_to", json!({"position": 2}));
+            let edit = match command {
+                "timeline.edit" => json!({"feature": "Copy", "set": {"bodies": [to]}}),
+                _ => json!({"feature": "Copy", "command": "solid.move", "params": {"bodies": [to], "translate": [0, 100, 0], "copy": true}}),
+            };
+            run(&mut s, command, edit);
+            run(&mut s, "timeline.roll_to", json!({"position": "end"}));
+            assert!(names(&s).contains("C"), "{command}: {:?}", names(&s));
+            assert_eq!(rule_of(&s, "C").as_deref(), rule, "{command}, {from} to {to}");
+        }
+    }
+}
+
+/// A rule taken off a copy or a piece stays off when an edit takes that body out of the model and brings it back.
+#[test]
+fn a_plastic_rule_taken_off_stays_off_while_the_body_is_gone() {
+    let mut s = plates();
+    run(&mut s, "parameters.add", json!({"name": "n", "expression": "3", "unit": ""}));
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "60 mm"}));
+    row(&mut s, json!({"bodies": ["A"]}), json!("n"));
+    let slot = json!({"length": 4, "width": "w", "height": 30, "corner": [30, -10, -10], "operation": "cut", "targets": ["A"], "name": "Slot"});
+    run(&mut s, "solid.box", slot);
+    for body in ["A (3)", "A (1)"] {
+        assert_eq!(rule_of(&s, body).as_deref(), Some("Steep"), "{body}");
+        run(&mut s, "plastic.assign_rule", json!({"bodies": [body], "rule": ""}));
+    }
+    let pattern = |count: Value| {
+        let params = json!({"bodies": ["A"], "dir1": [0, 1, 0], "count1": count, "spacing1": 100});
+        ("timeline.redefine", json!({"feature": "Row", "command": "solid.pattern.rectangular", "params": params}))
+    };
+    let set = |name: &str, value: &str| ("parameters.change", json!({"name": name, "expression": value}));
+    let edits =
+        [("A (3)", set("n", "2"), set("n", "3")), ("A (3)", pattern(json!(2)), pattern(json!("n"))), ("A (1)", set("w", "20 mm"), set("w", "60 mm"))];
+    for (body, out, back) in edits {
+        run(&mut s, out.0, out.1);
+        assert!(!names(&s).contains(body), "{body} is gone: {:?}", names(&s));
+        run(&mut s, back.0, back.1);
+        assert!(names(&s).contains(body), "{body} is back: {:?}", names(&s));
+        assert_eq!(rule_of(&s, body), None, "{body}, {}", back.0);
+    }
+}
+
+/// A suppressed boss that names no body holds the rule off only where it can stand: a copy with a face at its place,
+/// which would give it another draft once it is back. Another copy has its body's rule.
+#[test]
+fn a_suppressed_boss_without_a_body_keeps_only_its_own_place() {
+    let boss = |at: [i32; 3]| json!({"position": at, "diameter": 10, "height": 12, "name": "Boss"});
+    let suppress = |on: bool| json!({"feature": "Boss", "suppressed": on});
+    let mut s = plates();
+    run(&mut s, "plastic.boss", boss([530, 20, 5]));
+    run(&mut s, "timeline.suppress", suppress(true));
+    row(&mut s, json!({"bodies": ["A"]}), json!(2));
+    assert_eq!(rule_of(&s, "A (2)").as_deref(), Some("Steep"));
+
+    // The names of the copies of two bodies go with the copies, so `A (2)` is new when it is back.
+    let mut s = plates();
+    run(&mut s, "parameters.add", json!({"name": "n", "expression": "2", "unit": ""}));
+    row(&mut s, json!({"bodies": ["A", "N"]}), json!("n"));
+    run(&mut s, "plastic.assign_rule", json!({"bodies": ["A (2)"], "rule": ""}));
+    run(&mut s, "plastic.boss", boss([30, 120, 5]));
+    let drawn = volumes(&s);
+    assert!(drawn.iter().any(|(name, volume)| name == "A (2)" && (volume - 12942.48).abs() < 0.02), "{drawn:?}");
+    run(&mut s, "timeline.suppress", suppress(true));
+    for count in ["1", "2"] {
+        run(&mut s, "parameters.change", json!({"name": "n", "expression": count}));
+    }
+    assert_eq!(rule_of(&s, "A (2)"), None);
+    run(&mut s, "timeline.suppress", suppress(false));
+    assert_eq!(volumes(&s), drawn);
+}
+
 /// Saved by 0.77.0: `A` and `E` have the rule `Steep`. A boss without draft stands on a copy of `A`, picked by name, and
 /// one on the piece Split Body left of `E`, that names no body. They stay as they are through opening, Compute All and
 /// edits. Only a copy that is new takes the rule.
