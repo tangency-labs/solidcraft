@@ -7717,41 +7717,35 @@ fn a_from_to_is_laid_on_a_rod_and_the_curved_joint_picked_with_it_w919b() {
     assert!(!got.notices.iter().any(|n| matches!(n, WeldNotice::PicksSkipped { .. })), "{what}");
 }
 
-/// A round rod and a wall it lies along, both standing on `base`, the three picked together with a z5: whether there
-/// is a bead beside the line the two touch along at each of `at`, whole, and with From 0 To 20.
-fn beads_along_a_wall(base: &Body, on_base: [f64; 3], at: [f64; 3], from_to: bool) -> ([bool; 3], String) {
-    let rod = without(&bar_of([0.0, 0.0, 0.0], UP, 10.0, 90.0), base);
-    let wall = without(&block([10.0, -40.0, 0.0], [18.0, 40.0, 90.0]), base);
+/// A round rod standing on a plate in the corner of two walls, the four picked together with a z5: a bead along each wall, and
+/// with From 0 To 20 one 20 long at an end of each of those joints. Every pick names a joint on the plate too, so with From/To
+/// the weld of those was the whole weld again, taken apart without end till the stack ran over.
+#[test]
+fn a_rod_in_a_corner_on_a_plate_is_welded_along_both_walls_also_from_to() {
+    let rod = bar_of([0.0, 0.0, 0.0], UP, 10.0, 90.0);
+    let right = block([10.0, -40.0, 0.0], [18.0, 18.0, 90.0]);
+    let back = block([-40.0, 10.0, 0.0], [10.0, 18.0, 90.0]);
+    let plate = block([-60.0, -60.0, -8.0], [40.0, 40.0, 0.0]);
     let line = vec![
-        pick_by_ray("rod", &rod, [-50.0, 0.0, 60.0], [1.0, 0.0, 0.0]),
-        face_pick_at(&wall, "wall", [10.0, 25.0, 60.0]),
-        face_pick_at(base, "base", on_base),
+        pick_by_ray("rod", &rod, [-50.0, -50.0, 60.0], [1.0, 1.0, 0.0]),
+        face_pick_at(&right, "right", [10.0, -25.0, 60.0]),
+        face_pick_at(&back, "back", [-25.0, 10.0, 60.0]),
+        face_pick_at(&plate, "plate", [-30.0, -30.0, 0.0]),
     ];
-    let extent = from_to.then_some([0.0, 20.0]);
-    let s = saved("fillet", &[("z", 5.0)], vec![("line", line)], |s| (s.face, s.extent) = ("flat".into(), extent));
-    let got = build_weld(&s, &[("rod", &rod), ("wall", &wall), ("base", base)]).unwrap_or_else(|e| panic!("{e}"));
-    let there = at.map(|z| [-13.5, 13.5].iter().any(|&y| holds(&got, [9.7, y, z])));
-    (there, format!("{there:?}, {} bodies, {:?}", got.bodies.len(), got.notices))
-}
-
-/// The two on a pipe: a bead all along the wall, and with From 0 To 20 one 20 long at an end of that joint. Every pick names a joint
-/// on the pipe, so with From/To the weld of those was the whole weld again, taken apart without end till the stack ran over.
-#[test]
-fn a_rod_along_a_wall_on_one_pipe_is_welded_to_both_also_from_to() {
-    let pipe = bar_of([0.0, -80.0, 0.0], [0.0, 1.0, 0.0], 30.15, 160.0);
-    let laid = |from_to| beads_along_a_wall(&pipe, [0.0, -60.0, 30.15], [45.0, 60.0, 80.0], from_to);
-    let (whole, what) = laid(false);
-    assert_eq!(whole, [true; 3], "{what}");
-    let ([low, middle, high], what) = laid(true);
-    assert!(low != high && !middle, "{what}");
-}
-
-/// The two on a plate have the bead along the wall as well.
-#[test]
-fn a_rod_along_a_wall_on_one_plate_is_welded_to_both() {
-    let plate = block([-40.0, -60.0, -8.0], [40.0, 60.0, 0.0]);
-    let (whole, what) = beads_along_a_wall(&plate, [-20.0, -25.0, 0.0], [15.0, 45.0, 80.0], false);
-    assert_eq!(whole, [true; 3], "{what}");
+    let mut s = saved("fillet", &[("z", 5.0)], vec![("line", line)], |s| s.face = "flat".into());
+    let parts = [("rod", &rod), ("right", &right), ("back", &back), ("plate", &plate)];
+    // (each beside the line the rod touches the wall along, clear of the beads on the plate, 5 high)
+    let laid = |s: &WeldSettings| {
+        let got = build_weld(s, &parts).unwrap_or_else(|e| panic!("{e}"));
+        let along = |at: fn(f64) -> [f64; 3]| [15.0, 45.0, 80.0].map(|z| holds(&got, at(z)));
+        let there = [along(|z| [9.7, -13.5, z]), along(|z| [-13.5, 9.7, z])];
+        (there, format!("{there:?}, {} bodies, {:?}", got.bodies.len(), got.notices))
+    };
+    let (whole, what) = laid(&s);
+    assert_eq!(whole, [[true; 3]; 2], "{what}");
+    s.extent = Some([0.0, 20.0]);
+    let (short, what) = laid(&s);
+    assert!(short.iter().all(|[low, middle, high]| low != high && !middle), "{what}");
 }
 
 /// W919b: rods of diameter 20 along y 0 and -60 on a plate that ends right at the first's side, y 10, z5 on both sides: the first

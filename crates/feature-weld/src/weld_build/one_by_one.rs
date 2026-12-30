@@ -120,7 +120,7 @@ thread_local! {
 }
 
 /// While open, the welds [`beside_rounds`] made of one are laid with their From/To and lengths, on this thread. None of them is
-/// taken apart again: the others may have every pick of the whole weld (a rod along a wall, both on one pipe).
+/// taken apart again: the others may have every pick of the whole weld (a rod in the corner of two walls, all on one plate).
 struct InPieces;
 
 impl InPieces {
