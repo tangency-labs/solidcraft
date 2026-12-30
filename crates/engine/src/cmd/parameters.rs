@@ -8,7 +8,9 @@ use serde_json::{Value, json};
 use solidcraft_doc::FeatureKind;
 use solidcraft_doc::expr::{self, Kind};
 use solidcraft_geom::prelude::*;
-use solidcraft_sketch::{Analysis, ConstraintKind, CurveKind, Hold, Sketch, joints_doubled_back, keep_point_order, keep_sides_at_zero, solve_with};
+use solidcraft_sketch::{
+    Analysis, ConstraintKind, CurveKind, Hold, Sketch, joints_doubled_back, keep_point_order, keep_sides_at_zero, solve_with, turns_a_corner,
+};
 
 use super::{CommandSpec, sketch_store};
 use crate::params::{bad, bool_, str_};
@@ -50,7 +52,9 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(
         "name, expression (number or text, including a signed diameter taper ratio such as -1:10 for a two-line sketch angle), value?: another name for expression (read when expression is not given as a number or text), \
          unit?: a unit expressions know (mm, in, deg, kg, mm³, m²…; every one is listed in \
-         docs/book/src/guide/parameters.md), \"\" or text (new parameters default to their value's kind's unit, a length the design's units; a text \
+         docs/book/src/guide/parameters.md), \"\" or text (new parameters default to their value's kind's unit, a length the design's units; a \
+         sketch dimension keeps the one given, as a user parameter does; for a feature's size it goes with a plain number, and is refused \
+         where it would change another expression; a text \
          parameter's expression is its text, quotes round it optional, or a words expression it is built from, which it follows: \
          'STRIP-' + number(k, 0); sketch texts' words are built from it), comment?, \
              favorite?: bool, new_name?: rename (references follow; an expression `new = value` renames to `new` and sets value, \
@@ -741,6 +745,23 @@ fn keep_dimension_start(s: &mut Session, name: &str) {
         }
         if !solved {
             continue;
+        }
+        // One jump can turn a corner over (a bevel beside the line, #41635): solved as an evaluation
+        // does, which walks to the new value, with the same points held.
+        if turns_a_corner(&trial, &reference) {
+            let mut walked = stored.clone();
+            for &i in &hold.points {
+                if let Some(p) = walked.points.get_mut(i) {
+                    p.fixed = true;
+                }
+            }
+            let keeps = s
+                .doc
+                .solve_sketch_with_analysis(&vals, &mut walked, &stored.driving_values(), Some(stored), Analysis::StatusOnly)
+                .is_ok_and(|report| report.keeps_orientation());
+            if keeps && !turns_a_corner(&walked, &reference) {
+                trial = walked;
+            }
         }
         if stored.points.len() == trial.points.len() {
             // Only the points move: the stored dimensions keep their own values, and the order of
