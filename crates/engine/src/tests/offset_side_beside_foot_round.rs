@@ -841,18 +841,18 @@ fn a_round_following_its_wall_can_follow_again_after_opening() {
 }
 
 /// The same with a fillet that is stored as a spline, only close to a cylinder: with the rib's wall out
-/// by 0.429 the round stayed where it was, 38726.919 for 38736.498 mm³, with no message. The round now
-/// comes along, and the preview builds too.
+/// by 0.429 the round stayed where it was, 38726.919 for 38736.498 mm³, with no message. Such a move is
+/// refused, in the preview with the same words, and a round of these parts that is stored as a cylinder
+/// comes along.
 #[test]
 // The radius 2.718 is a measured case, not a rough e.
 #[allow(clippy::approx_constant)]
-fn a_wall_beside_a_spline_round_on_an_edge_takes_it_along_in_the_preview_too() {
-    let mut wrong = Vec::new();
-    for ([x, y], [l, w, h], top, radius, by) in [
-        ([-7.059, -9.721], [1.58, 10.721, 12.066], 9.587, 2.718, 0.429),
-        ([-13.09, -6.715], [7.872, 7.715, 16.355], 13.54, 2.823, -0.293),
-        ([-8.459, -5.588], [3.758, 6.588, 14.625], 10.863, 3.697, 0.17),
-        ([-8.459, -5.588], [3.757999999999999, 6.588, 14.625], 10.863, 3.697, 0.17),
+fn a_wall_beside_a_spline_round_on_an_edge_is_refused_in_the_preview_too() {
+    for ([x, y], [l, w, h], top, radius, by, spline) in [
+        ([-7.059, -9.721], [1.58, 10.721, 12.066], 9.587, 2.718, 0.429, true),
+        ([-13.09, -6.715], [7.872, 7.715, 16.355], 13.54, 2.823, -0.293, false),
+        ([-8.459, -5.588], [3.758, 6.588, 14.625], 10.863, 3.697, 0.17, false),
+        ([-8.459, -5.588], [3.757999999999999, 6.588, 14.625], 10.863, 3.697, 0.17, true),
     ] {
         let mut s = Session::default();
         run(&mut s, "solid.box", json!({"corner": [-40, -20, 0], "length": 80, "width": 20, "height": 24, "operation": "new", "body_name": "P"}));
@@ -879,15 +879,19 @@ fn a_wall_beside_a_spline_round_on_an_edge_takes_it_along_in_the_preview_too() {
             let shown = s.preview(&[(command.to_owned(), params.clone())]).err().map(|e| e.to_string());
             let done = s.execute(command, &params).err().map(|e| e.to_string());
             let got = volume(&mut s);
-            if shown.is_some() || done.is_some() || rel(got, made(by)) > 1e-9 {
-                wrong.push(format!("{command} {radius} by {by}: {got}, want {}; preview {shown:?}, made {done:?}", made(by)));
-            }
-            if done.is_none() {
+            if spline {
+                for refused in [shown, done] {
+                    let refused = refused.unwrap_or_default();
+                    assert!(refused.contains("move the face first, then make the fillet"), "{command} {radius}: {refused}, {got}");
+                }
+                assert!(rel(got, before) < 1e-12, "{command} {radius}: unchanged");
+            } else {
+                assert!(shown.is_none() && done.is_none(), "{command} {radius}: preview {shown:?}, made {done:?}");
+                assert!(rel(got, made(by)) < 1e-9, "{command} {radius}: {got}, want {}", made(by));
                 run(&mut s, "edit.undo", json!({}));
             }
         }
     }
-    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// Faces the round does not depend on still move beside it, and so does a wall beside an arc of the
