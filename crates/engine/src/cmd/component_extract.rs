@@ -1267,8 +1267,9 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
                     solidcraft_doc::PatternKind::Rectangular { skip_members, .. }
                     | solidcraft_doc::PatternKind::Circular { skip_members, .. }
                     | solidcraft_doc::PatternKind::Path { skip_members, .. } => skip_members,
-                    solidcraft_doc::PatternKind::Follow { placement, .. } => {
+                    solidcraft_doc::PatternKind::Follow { placement, stood, .. } => {
                         local_path(placement, &sc.own);
+                        *stood = None;
                         &mut []
                     }
                 };

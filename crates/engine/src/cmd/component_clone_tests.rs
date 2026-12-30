@@ -3590,3 +3590,43 @@ fn a_hole_following_a_bolt_parameter_is_pasted_at_its_size() {
         assert_eq!(sizes, ["M4"], "{target_screw:?}");
     }
 }
+
+/// #39271: a subassembly with two plates and a pin that follows the holes of the second one is copied on its own: the
+/// pins of the copy follow the second plate of the copy.
+#[test]
+fn a_copied_subassembly_keeps_its_pins_in_the_holes_of_its_own_plate() {
+    let mut s = Session::default();
+    let unit = component(&mut s, "Unit");
+    let plate = component(&mut s, "Plate");
+    run(&mut s, "solid.box", json!({"length": 100, "width": 20, "height": 5, "corner": [0, 0, 0], "body_name": "Plate"}));
+    let hole = json!({"position": [10, 10, 5], "diameter": 6, "extent": "through_all", "direction": [0, 0, -1], "name": "Clearance"});
+    run(&mut s, "solid.hole", hole);
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["Clearance"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 30, "name": "Hole row"}));
+    run(&mut s, "component.activate", json!({"component": unit}));
+    let first = s.doc.occurrence_of(plate).unwrap().id;
+    run(&mut s, "occurrence.copy", json!({"occurrence": first, "translate": [0, 40, 0]}));
+    component(&mut s, "Pin");
+    run(&mut s, "solid.cylinder", json!({"radius": 2, "height": 10, "base": [10, 50, 0], "body_name": "Pin"}));
+    run(&mut s, "component.activate", json!({"component": unit}));
+    run(&mut s, "solid.pattern.follow", json!({"components": ["Pin"], "pattern": "Hole row"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let copied = copy(&mut s, unit)["component"].as_u64().unwrap();
+    assert!(s.model.results.iter().all(|r| r.error.is_none()));
+
+    let inside = |s: &Session, name: &str| -> Vec<solidcraft_doc::Occurrence> {
+        let named = |id: u64| s.doc.components.iter().any(|c| c.id == id && c.name.starts_with(name));
+        s.doc.occurrences.iter().filter(|o| o.parent == copied && named(o.component)).cloned().collect()
+    };
+    let second = inside(&s, "Plate")[1].id;
+    // The pin of the copy, and the copies its pattern places.
+    let pattern = s.doc.features.iter().find(|f| f.component == copied && matches!(f.kind, solidcraft_doc::FeatureKind::Pattern { .. })).unwrap().id;
+    let pins = |s: &Session| -> Vec<[f64; 2]> {
+        let Some(solidcraft_doc::FeatureKind::Pattern { occurrences, .. }) = s.doc.feature(pattern).map(|f| &f.kind) else { return Vec::new() };
+        let placed = inside(s, "Pin").into_iter().enumerate().filter(|(at, o)| *at == 0 || occurrences.contains(&o.id));
+        placed.map(|(_, o)| [o.transform[3][0], o.transform[3][1]].map(|v| (v * 1e6).round() / 1e6)).collect()
+    };
+    assert_eq!(pins(&s), [[0.0, 0.0], [30.0, 0.0], [60.0, 0.0]]);
+    run(&mut s, "occurrence.move", json!({"occurrence": second, "translate": [0, 25, 0], "capture": true}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()));
+    assert_eq!(pins(&s), [[0.0, 25.0], [30.0, 25.0], [60.0, 25.0]], "they go with the copy's plate");
+}
