@@ -140,8 +140,9 @@ the number under the pointer, or **Focused only** to require a click or **Tab** 
 With **Focused only**, scrolling over another field leaves its value alone.
 
 In an expression field, each step changes the number by 1 in its written unit. For example,
-`20 mm` becomes `21 mm`. Hold **Shift** for 10 or **Alt/Option** for 0.1. The preview follows
-each step. An expression such as `width / 2` stays as typed. When suggestions are open, the
+`20 mm` becomes `21 mm`. Hold **Shift** for 10 or **Alt/Option** for 0.1. **Key for fine steps**,
+below the stepping option, chooses another key for 0.1: with **Shift**, **Alt/Option** makes the steps
+of 10. The preview follows each step. An expression such as `width / 2` stays as typed. When suggestions are open, the
 arrow keys move through the list.
 
 Expressions are unit-aware: `2 * width + 5 mm`, `angle / 2`, `sqrt(area)`, `1 in + 3 mm`, using

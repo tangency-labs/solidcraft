@@ -72,6 +72,73 @@ fn width_follows_an_expression() {
     assert!(e.contains("expected a length, got an angle"), "{e}");
 }
 
+/// #39410: a unit given for a feature's size is used for a plain number, as a user parameter's is.
+/// Where it would change another expression, is of another kind or is no unit, it is refused and
+/// nothing changes; where it makes no difference it is taken. Capitals and the inch, foot and
+/// degree marks are read too, and the unit is saved as an expression reads it.
+#[test]
+fn a_unit_given_for_a_features_size_is_used_or_refused() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10}));
+    run(&mut s, "parameters.add", json!({"name": "h", "expression": "10 mm"}));
+    let value = |s: &mut Session, name: &str| row(&run(s, "parameters.list", json!({"filter": "all"})), name)["value"].as_f64().unwrap();
+    for name in ["d1", "h"] {
+        run(&mut s, "parameters.change", json!({"name": name, "expression": "5", "unit": "in"}));
+        assert!((value(&mut s, name) - 127.0).abs() < 1e-9, "{name}");
+    }
+    assert!(rel(volume(&mut s), 127.0 * 20.0 * 10.0) < 1e-9);
+    for (expression, unit, why) in
+        [("h + 1", "in", "write `in` after the numbers in `h + 1`"), ("5", "deg", "`d1` takes a length"), ("5", "furlong", "unknown unit `furlong`")]
+    {
+        let e = err(&mut s, "parameters.change", json!({"name": "d1", "expression": expression, "unit": unit}));
+        assert!(e.contains(why), "{expression} {unit}: {e}");
+        assert!((value(&mut s, "d1") - 127.0).abs() < 1e-9, "{expression} {unit}");
+    }
+    for (expression, unit, want) in [("30 mm", "in", 30.0), ("h / 2", "in", 63.5), ("7", "", 7.0), ("h + 1", "mm", 128.0)] {
+        run(&mut s, "parameters.change", json!({"name": "d1", "expression": expression, "unit": unit}));
+        assert!((value(&mut s, "d1") - want).abs() < 1e-9, "{expression} {unit}: {}", value(&mut s, "d1"));
+    }
+    let saved = |s: &mut Session, name: &str| {
+        let list = run(s, "parameters.list", json!({"filter": "all"}));
+        let row = row(&list, name);
+        (row["expression"].as_str().unwrap_or_default().to_string(), row["value"].as_f64().unwrap_or(f64::NAN))
+    };
+    for units in ["mm", "in"] {
+        run(&mut s, "document.units", json!({"units": units}));
+        for (number, unit, expression, want) in [
+            ("6", "MM", "6 mm", 6.0),
+            ("6", " Mm ", "6 mm", 6.0),
+            ("6", "\"", "6 in", 152.4),
+            ("6", "″", "6 in", 152.4),
+            ("6", "IN", "6 in", 152.4),
+            ("2", "'", "2 ft", 609.6),
+            ("2", "′", "2 ft", 609.6),
+        ] {
+            run(&mut s, "parameters.change", json!({"name": "d1", "expression": number, "unit": unit}));
+            let (e, v) = saved(&mut s, "d1");
+            assert!(e == expression && (v - want).abs() < 1e-9, "{number} {unit} in {units}: {e}, {v}");
+        }
+        for (unit, why) in [("Furlong", "unknown unit `Furlong`"), ("DEG", "`d1` takes a length")] {
+            let e = err(&mut s, "parameters.change", json!({"name": "d1", "expression": "6", "unit": unit}));
+            assert!(e.contains(why), "{unit} in {units}: {e}");
+            assert_eq!(saved(&mut s, "d1").0, "2 ft", "{unit} in {units}");
+        }
+    }
+    // An angle: the taper of an extrude, `d2` after its distance.
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 10, "taper": 5}));
+    for (number, unit, expression, want) in [("3", "DEG", "3 deg", 3.0), ("4", "°", "4 deg", 4.0), ("6", "Degrees", "6 deg", 6.0)] {
+        run(&mut s, "parameters.change", json!({"name": "d2", "expression": number, "unit": unit}));
+        let (e, v) = saved(&mut s, "d2");
+        assert!(e == expression && (v - want).abs() < 1e-9, "{number} {unit}: {e}, {v}");
+    }
+    let e = err(&mut s, "parameters.change", json!({"name": "d2", "expression": "6", "unit": "'"}));
+    assert!(e.contains("`d2` takes an angle, so its unit can't be `ft`"), "{e}");
+}
+
 /// Setting a value back reuses the earlier results and says so: the features it restored are
 /// reported next to `recomputed`, so `recomputed: 0` is not mistaken for "nothing changed". A
 /// sketch dimension set back solves the sketch again from its current state (value edits
@@ -2247,6 +2314,42 @@ fn a_dimension_change_a_fixed_line_blocks_names_the_line() {
     assert!(((start.x * start.x + start.y * start.y).sqrt() - 13.0).abs() < 1e-6, "{start:?}");
 }
 
+/// #17289: a rectangle's corners snapped to the origin and to a projected corner of a body hold
+/// its width, and the refusal listed bare ids that did not say so. Both joins are named, with
+/// what they join; deleting one of them lets the value be taken.
+#[test]
+fn a_width_held_by_the_origin_and_a_projected_corner_names_both() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 8, "height": 5, "center": [30, 4, 2.5]}));
+    run(&mut s, "sketch.create", json!({"plane": {"face": [30, 4, 5]}, "name": "Lid"}));
+    let of = |s: &Session| s.model.state().sketch(s.active_sketch.unwrap()).unwrap().sketch.clone();
+    // The face's outline comes in projected: its corner at (60, 8) from the origin.
+    let sk = of(&s);
+    let at = |x: f64, y: f64| {
+        let near = |p: &&solidcraft_sketch::SPoint| p.link.is_some() && (p.pos.x - x).abs() < 1e-9 && (p.pos.y - y).abs() < 1e-9;
+        sk.points.iter().find(near).unwrap().id.clone()
+    };
+    let (near, far) = (at(0.0, 0.0), at(60.0, 8.0));
+    let r = run(&mut s, "sketch.rectangle.two_point", json!({"p0": [1, 1], "p1": [50, 7]}));
+    let (bottom, low, high) = (r["sides"]["bottom"].clone(), r["corners"]["bottom_left"].clone(), r["corners"]["top_right"].clone());
+    let width = run(&mut s, "sketch.dimension", json!({"entities": [bottom], "value": 60}));
+    let join = |s: &mut Session, a: &Value, b: &str| {
+        run(s, "sketch.constraint.coincident", json!({"a": a, "b": b}))["created"]["constraints"][0].as_str().unwrap().to_string()
+    };
+    let (first, second) = (join(&mut s, &low, "origin"), join(&mut s, &high, &far));
+    let change = json!({"name": width["param"], "expression": "30"});
+    let e = err(&mut s, "parameters.change", change.clone());
+    let (low, high) = (low.as_str().unwrap(), high.as_str().unwrap());
+    let want = format!(
+        "; {first} joins `{low}` to the sketch origin and {second} joins `{high}` to projected `{far}`, which cannot move: \
+         delete one of them to free its point; the values were not changed"
+    );
+    assert!(e.contains("its constraints would conflict (k") && e.contains(&want), "{e}");
+    assert!(!e.contains(&format!("`{near}`")), "{e}: the outline's other corner holds nothing");
+    run(&mut s, "sketch.delete", json!({"entities": [second]}));
+    run(&mut s, "parameters.change", change);
+}
+
 /// A length held by both another dimension and a fixed line gets both causes in one refusal. The
 /// 40 and 20 long lines run end to end to `wall` at x = 60: with `wall` fixed, 50 for the first
 /// needs the second to be 10 while its dimension says 20.
@@ -2294,7 +2397,7 @@ fn a_length_held_by_an_equal_dimension_and_a_fixed_line_is_not_told_to_equal_it(
 
 /// The same two lines of 25 up to a projected edge at x = 50 (#34371 review): an edge that stays
 /// with its source holds the ends as a fixed line does, but Fix/Unfix cannot release it, so it is
-/// not named. Setting one length to the other is refused there too, so it is not suggested.
+/// named with the join that can be deleted instead (#17289). Setting one length to the other is refused there too, so it is not suggested.
 #[test]
 fn a_length_held_by_an_equal_dimension_and_a_projected_edge_is_not_told_to_equal_it() {
     let mut s = Session::default();
@@ -2307,10 +2410,11 @@ fn a_length_held_by_an_equal_dimension_and_a_projected_edge_is_not_told_to_equal
     // Last, as the lengths already end there: with the edge first, the second would be refused as
     // already determined.
     let edge = run(&mut s, "sketch.project", json!({"refs": [{"body": "Block", "edge": [50, 15, 0]}]}))["links"][0]["curves"][0].clone();
-    run(&mut s, "sketch.constraint.coincident", json!({"a": "l2.end", "b": edge}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "l2.end", "b": &edge}));
     let e = refusal_naming_the_other(&mut s, "35");
     assert!(!e.contains("to keep them equal"), "{e}: 35 and 35 do not make 50");
     assert!(!e.contains("Fix/Unfix"), "{e}: nothing here can be released");
+    assert!(e.contains(&format!("joins `l2.end` to projected `{}`, which cannot move", edge.as_str().unwrap())), "{e}: names what holds the end");
 }
 
 /// A conflict that is there without the fixed line does not blame it: the parallel lines' angles
