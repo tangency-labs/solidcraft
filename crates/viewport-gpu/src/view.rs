@@ -928,6 +928,9 @@ pub const EDGE_SEG_SIZE: usize = 32;
 #[derive(Clone, Debug, Default)]
 pub struct SharedEdges {
     pub levels: Vec<(Vec<u8>, f32)>,
+    /// The box round the edges, in the part's frame; `None` when they are none. They can go with a
+    /// part of the mesh's triangles only ([`InstancedMesh::edges`]), whose own box is smaller.
+    pub bounds: Option<[[f32; 3]; 2]>,
 }
 
 /// A level's simplified edges, each with the index of its edge in the mesh ([`SharedEdges::sided`]).
@@ -961,12 +964,15 @@ impl SharedEdges {
     ) -> SharedEdges {
         let word = |i: usize| sides.get(i).and_then(Option::as_ref).map_or(0, |s| sided_width(s, false));
         let mut full = Vec::new();
+        let mut bounds: Option<[[f32; 3]; 2]> = None;
         for (i, polyline) in mesh.edges.iter().enumerate().filter(|(i, _)| shown(*i)) {
             for w in polyline.windows(2) {
-                push_edge_seg(&mut full, w[0].to_f32(), w[1].to_f32(), word(i), u32::try_from(i).unwrap_or(u32::MAX));
+                let (a, b) = (w[0].to_f32(), w[1].to_f32());
+                push_edge_seg(&mut full, a, b, word(i), u32::try_from(i).unwrap_or(u32::MAX));
+                bounds = Some(round_both(round_both([a, a], Some([b, b])), bounds));
             }
         }
-        let mut out = SharedEdges { levels: vec![(full, 0.0)] };
+        let mut out = SharedEdges { levels: vec![(full, 0.0)], bounds };
         for (tolerance, polylines) in levels {
             let mut records = Vec::new();
             for (i, polyline) in &polylines {
@@ -1823,7 +1829,8 @@ pub struct Frame {
     pub clouds: Vec<GpuCloud>,
     /// Surface analysis: (mode: 0 none, 1 zebra, 2 draft, 3 curvature, 4 environment,
     /// 5 accessibility, 6 values; parameter; scale, the zebra's white share or the values'
-    /// high end; size) and the pull / access / zebra bar direction.
+    /// high end; size, or 1 for a zebra of isophotes) and the pull / access / zebra bar direction,
+    /// or the isophotes' light.
     pub analysis: [f32; 8],
     /// The analysis colours and the stripe flag ([`analysis_colors`]).
     pub analysis_colors: [f32; 44],
@@ -2020,6 +2027,7 @@ pub fn analysis_uniform_at(mode: Option<solidcraft_viewport::AnalysisMode>, acce
         Some(A::Zebra { stripes, direction, width }) => {
             [1.0, stripes as f32, width.clamp(0.05, 0.95) as f32, 0.0, direction.x as f32, direction.y as f32, direction.z as f32, 0.0]
         }
+        Some(A::Isophotes { stripes, light }) => [1.0, stripes as f32, 0.5, 1.0, light.x as f32, light.y as f32, light.z as f32, 0.0],
         Some(A::Draft { pull, angle }) => [2.0, angle as f32, 0.0, 0.0, pull.x as f32, pull.y as f32, pull.z as f32, 0.0],
         Some(A::Overhang { direction, angle, plate_level: Some(level) }) => {
             let level = solidcraft_viewport::shift_plane_offset(direction, level, origin);
@@ -2313,6 +2321,18 @@ struct InstancedDraw {
     edges: Option<Arc<SharedEdges>>,
     /// Which placements' edges are drawn now, with their edge level (`None`: all, in full).
     edges_shown: Option<Vec<(u32, u8)>>,
+}
+
+/// The box round `tris` and `edges`, the triangles and the edges drawn at one placement: whether
+/// it is in view is asked once for both (#42956 review).
+fn round_both([lo, hi]: [[f32; 3]; 2], edges: Option<[[f32; 3]; 2]>) -> [[f32; 3]; 2] {
+    match edges {
+        // Not `f32::min`, which drops a NaN: triangles of no finite box are never left out.
+        Some([l, h]) => {
+            [std::array::from_fn(|i| if l[i] < lo[i] { l[i] } else { lo[i] }), std::array::from_fn(|i| if h[i] > hi[i] { h[i] } else { hi[i] })]
+        }
+        None => [lo, hi],
+    }
 }
 
 impl InstancedDraw {
@@ -3392,7 +3412,7 @@ impl Batches {
                     look: m.look,
                     closed: m.closed,
                     levels,
-                    bounds: m.tris.bounds,
+                    bounds: round_both(m.tris.bounds, m.edges.as_ref().and_then(|e| e.bounds)),
                     placements,
                     shown: None,
                     edges: m.edges.clone(),
@@ -8272,6 +8292,18 @@ mod tests {
         assert!(saw_fragment > 0);
     }
 
+    /// The zebra's reflection sends what it did before the isophotes, whose switch is the fourth
+    /// value and whose light takes the bars' place.
+    #[test]
+    fn isophotes_are_a_switch_in_the_zebra_uniform() {
+        use super::Vec3;
+        use solidcraft_viewport::AnalysisMode as A;
+        let zebra = A::Zebra { stripes: 12.0, direction: Vec3::new(0.0, 0.0, 1.0), width: 0.5 };
+        assert_eq!(super::analysis_uniform(Some(zebra), None), [1.0, 12.0, 0.5, 0.0, 0.0, 0.0, 1.0, 0.0]);
+        let isophotes = A::Isophotes { stripes: 12.0, light: Vec3::new(0.0, -0.5, 0.25) };
+        assert_eq!(super::analysis_uniform(Some(isophotes), None), [1.0, 12.0, 0.5, 1.0, 0.0, -0.5, 0.25, 0.0]);
+    }
+
     /// The ambient occlusion sample count rides in the uniform's `ao.y`, beside the radius, kept
     /// within the 1 to 32 samples the shader draws (#7165).
     #[test]
@@ -9183,6 +9215,59 @@ mod glass_tests {
         }
     }
 
+    /// A selected profile's fill is drawn twice (#36849): most of it behind the bodies (`trans`) and a
+    /// quarter of it through them (`xray`). With nothing in front, the two make the whole colour; under a
+    /// body, only the quarter shows. Skipped without a GPU.
+    #[test]
+    fn a_fill_drawn_behind_and_through_is_faint_only_under_a_body() {
+        let square = |sc: &mut GpuScene, z: f32, colour: [u8; 4], add: fn(&mut GpuScene, [f32; 3], PaletteIndex)| {
+            let c = sc.color(colour);
+            let at = |x: f32, y: f32| [x, y, z];
+            for p in [at(-9.0, -9.0), at(9.0, -9.0), at(9.0, 9.0), at(-9.0, -9.0), at(9.0, 9.0), at(-9.0, 9.0)] {
+                add(sc, p, c);
+            }
+        };
+        // The eye looks down from +z: the face the profile lies on at z 0, and a body over it at z 10.
+        let model = |cover: bool| {
+            let mut sc = GpuScene::default();
+            for z in if cover { [0.0, 10.0].as_slice() } else { &[0.0] } {
+                square(&mut sc, *z, [128, 128, 128, 255], |sc, p, c| sc.tri(p, [0.0, 0.0, 1.0], c));
+            }
+            sc
+        };
+        // The whole fill drawn once, over everything.
+        let once = || {
+            let mut sc = GpuScene::default();
+            square(&mut sc, 0.1, [26, 84, 167, 255], |sc, p, c| sc.xray_tri(p, [0.0, 0.0, 1.0], c));
+            Some(sc)
+        };
+        let pick = || {
+            let mut sc = GpuScene::default();
+            square(&mut sc, 0.1, [26, 84, 167, 255], |sc, p, c| sc.trans_tri(p, [0.0, 0.0, 1.0], c));
+            square(&mut sc, 0.1, [26, 84, 167, 64], |sc, p, c| sc.xray_tri(p, [0.0, 0.0, 1.0], c));
+            Some(sc)
+        };
+        for oit in [false, true] {
+            let pixel = |cover: bool, highlight: Option<GpuScene>| {
+                let layers = [highlight, None];
+                middle_pixel_with_layers(wgpu::TextureFormat::Rgba8Unorm, None, model(cover), GpuScene::default(), layers, oit, 1, [0.0; 4])
+            };
+            let [Some(whole), Some(open), Some(covered), Some(body)] =
+                [pixel(false, once()), pixel(false, pick()), pixel(true, pick()), pixel(true, None)]
+            else {
+                crate::test_env::skip_unless_required(crate::test_env::required(), &"no GPU adapter");
+                return;
+            };
+            assert!(whole[0].abs_diff(body[0]) > 40, "the fill and the body differ: {whole:?}, {body:?}");
+            for i in 0..3 {
+                let [whole, open, covered, body] = [whole, open, covered, body].map(|p| f64::from(p[i]));
+                assert!((open - whole).abs() <= 2.0, "whole in the open (oit {oit}, channel {i}): {open}, expected {whole}");
+                let quarter = body + (whole - body) * 64.0 / 255.0;
+                assert!((covered - quarter).abs() <= 2.0, "faint under a body (oit {oit}, channel {i}): {covered}, expected {quarter}");
+            }
+        }
+    }
+
     /// The sketch an Extrude grows from, drawn on top (its lines in `overlay`), stays over the
     /// preview of the extrude while its profile is picked and x-rayed: the preview's faces drawn
     /// again over the pick came after the sketch's lines and covered them, so the sketch went as
@@ -9313,6 +9398,29 @@ mod glass_tests {
         let shadow = renderer.pic.shadow.as_ref().expect("the ground shadow is drawn");
         assert!(!shadow.kept.first_is_shared(), "the quad has a buffer of its own on a fresh shadow");
         assert_eq!(shadow.kept.made, 2, "one buffer for the quad, one for the placements");
+    }
+
+    /// #42956 review: a mesh drawn in several looks has its edges drawn with one of its parts. That
+    /// part's placement is in view where any of the edges are, not only where its own triangles are.
+    #[test]
+    fn a_placement_is_in_view_where_its_edges_reach() {
+        let (a, b, c) = (Vec3::ZERO, Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
+        let far = Vec3::new(40.0, -2.0, 7.0);
+        let mesh = cad_mesh::Mesh {
+            positions: vec![a, b, c],
+            normals: vec![Vec3::Z; 3],
+            triangles: vec![[0, 1, 2]],
+            tri_face: vec![0],
+            edges: vec![vec![a, b], vec![b, far], vec![a, Vec3::new(0.0, 0.0, 900.0)]],
+            ..Default::default()
+        };
+        let tris = SharedTris::new(&mesh).bounds;
+        let edges = SharedEdges::new(&mesh, |i| i < 2, Vec::new()).bounds;
+        assert_eq!(edges, Some([[0.0, -2.0, 0.0], [40.0, 0.0, 7.0]]), "the shown edges alone");
+        assert_eq!(round_both(tris, edges), [[0.0, -2.0, 0.0], [40.0, 1.0, 7.0]]);
+        assert_eq!(round_both(tris, SharedEdges::new(&mesh, |_| false, Vec::new()).bounds), tris);
+        let unknown = round_both([[f32::NAN; 3]; 2], edges);
+        assert!(unknown.iter().flatten().all(|x| x.is_nan()), "a box of no finite size stays one: {unknown:?}");
     }
 
     /// #25519: the eye looks down on an edge at an inner corner of a face that looks down, as where

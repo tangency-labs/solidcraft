@@ -20,6 +20,43 @@ use solidcraft_io::design_lock::FileStamp;
 use crate::forms_prototype::draft::{self, Draft};
 use crate::{EngineError, Result, Session};
 
+/// The working folder of the app's Assistant: an empty folder of SolidCraft's own, so an agent's
+/// own file tools (where it has them) see nothing of the user's.
+pub fn assistant_dir() -> PathBuf {
+    data_dir().map(|d| d.join("agent-chat").join("work")).unwrap_or_else(|| solidcraft_io::vfs::temp_dir().join("solidcraft-agent-chat"))
+}
+
+/// The folders an agent was given, those the program adds itself first ([`assistant_dir`], given with
+/// every message of the Assistant, and the recovery and scratch folders, which MCP servers up to
+/// 0.75 sent along with the named ones) and those a person named second: only a named one opens the
+/// network share it is on (`vfs::PathScope::of_agent`).
+pub fn own_and_named(given: impl IntoIterator<Item = PathBuf>) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let own: Vec<PathBuf> = std::iter::once(assistant_dir()).chain(default_dir()).collect();
+    own_apart(&own, &solidcraft_io::vfs::temp_dir(), given)
+}
+
+/// How the name of an MCP server's scratch folder starts, in the system's temporary folder.
+pub const SCRATCH_PREFIX: &str = "solidcraft-mcp-";
+
+/// Whether an MCP server makes scratch folders of this name: the prefix, its process id and a number
+/// in hexadecimal. A folder somebody else named with the prefix is theirs.
+fn is_scratch_name(name: &str) -> bool {
+    let all = |s: &str, digit: fn(char) -> bool| !s.is_empty() && s.chars().all(digit);
+    name.strip_prefix(SCRATCH_PREFIX)
+        .and_then(|rest| rest.split_once('-'))
+        .is_some_and(|(pid, n)| all(pid, |c| c.is_ascii_digit()) && all(n, |c| matches!(c, '0'..='9' | 'a'..='f')))
+}
+
+fn own_apart(own: &[PathBuf], temp: &Path, given: impl IntoIterator<Item = PathBuf>) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    // A bridge sends them resolved.
+    let resolved = |p: &Path| std::fs::canonicalize(p).ok();
+    let known: Vec<PathBuf> = own.iter().filter_map(|p| resolved(p)).collect();
+    let temp = resolved(temp);
+    let scratch =
+        |p: &Path| p.file_name().is_some_and(|n| is_scratch_name(&n.to_string_lossy())) && temp.is_some() && p.parent().and_then(resolved) == temp;
+    given.into_iter().partition(|p| own.contains(p) || resolved(p).is_some_and(|r| known.contains(&r) || scratch(&r)))
+}
+
 /// The recovery folder: `SOLIDCRAFT_RECOVERY_DIR`, else the platform's per-user data folder.
 /// Spelled with long names (`vfs::long_names`): an agent's commands reach it by this path, and
 /// short (8.3) names are refused there.
@@ -312,7 +349,7 @@ fn capture_draft(s: &Session) -> Option<Draft> {
 }
 
 fn base_is_dirty(s: &Session) -> bool {
-    s.document_differs() || s.visibility != s.saved_visibility || s.moved_uncaptured()
+    s.document_differs() || s.visibility_differs() || s.moved_uncaptured()
 }
 
 /// `previous`: the copy this one replaces, whose unchanged import parts are copied as they are
@@ -793,9 +830,16 @@ impl Autosaver {
     /// Autosave now if the design has unsaved changes not written yet (and drop the entry when
     /// nothing is unsaved), waiting for the write. Returns whether it wrote.
     pub fn save(&mut self, s: &Session) -> Result<bool> {
-        self.finish(s, true)?;
+        // A write still running that fails does not stand in for this one, due now.
+        let earlier = self.finish(s, true);
         self.requested = false;
-        let Some(snapshot) = self.begin(s) else { return Ok(false) };
+        let Some(snapshot) = self.begin(s) else {
+            // Nothing more to write. A clean design needs no copy, however the last write ended.
+            if s.is_dirty() {
+                earlier?;
+            }
+            return Ok(false);
+        };
         self.write(s, snapshot)?;
         Ok(true)
     }
@@ -1020,6 +1064,37 @@ mod tests {
         }
     }
 
+    /// The Assistant's working folder comes with every message of the chat, and the bridge gives it
+    /// back resolved: it is the app's own either way, and only what a person named is named.
+    #[test]
+    fn the_assistants_working_folder_is_the_apps_own() {
+        let d = dir("assistant-own");
+        let (work, jobs) = (d.join("work"), d.join("jobs"));
+        for folder in [&work, &jobs] {
+            fs::create_dir_all(folder).unwrap();
+        }
+        let resolved = fs::canonicalize(&work).unwrap();
+        let missing = d.join("not there");
+        let (own, named) = own_apart(std::slice::from_ref(&work), &d, [jobs.clone(), work.clone(), resolved.clone(), missing.clone()]);
+        assert_eq!((own, named), (vec![work.clone(), resolved], vec![jobs.clone(), missing.clone()]));
+        // One that is not there yet is told by its name, and is not any other that is missing.
+        let (own, named) = own_apart(&[d.join("later")], &d, [missing.clone(), d.join("later")]);
+        assert_eq!((own, named), (vec![d.join("later")], vec![missing]));
+        // A server's scratch folder is the program's own in the temporary folder, and only there.
+        let (scratch, elsewhere) = (d.join("solidcraft-mcp-12-a"), jobs.join("solidcraft-mcp-12-a"));
+        for folder in [&scratch, &elsewhere] {
+            fs::create_dir_all(folder).unwrap();
+        }
+        assert_eq!(own_apart(&[], &d, [scratch.clone(), elsewhere.clone()]), (vec![scratch], vec![elsewhere]));
+        // One a person named with the same start is theirs: no server makes such a name.
+        for theirs in ["solidcraft-mcp-models", "solidcraft-mcp-12", "solidcraft-mcp-12-models", "solidcraft-mcp--a", "solidcraft-mcp-12-"] {
+            let folder = d.join(theirs);
+            fs::create_dir_all(&folder).unwrap();
+            assert_eq!(own_apart(&[], &d, [folder.clone()]), (Vec::new(), vec![folder]), "{theirs}");
+        }
+        let _ = fs::remove_dir_all(&d);
+    }
+
     /// New autosaves are written as `<id>.sc`.
     #[test]
     fn autosaves_are_written_as_sc() {
@@ -1089,6 +1164,37 @@ mod tests {
         recovered.execute("doc.recover", &json!({"dir": d.join("recovery").to_string_lossy(), "id": id})).unwrap();
         recovered.execute("file.save", &json!({})).unwrap();
         assert!(!recovered.is_dirty());
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// An autosave that failed on its worker, not collected yet when the design is saved or the
+    /// app quits, does not stand in for the write due now.
+    #[test]
+    fn a_save_after_a_failed_background_write_still_brings_the_entry_up_to_date() {
+        let failed_write = |a: &mut Autosaver, s: &Session| {
+            let (tx, done) = std::sync::mpsc::channel();
+            tx.send(Err(EngineError::Other("autosave: the drive is full".into()))).unwrap();
+            a.writing = Some(Writing { source: a.snapshot(s).source, done });
+        };
+        let d = dir("failed-write");
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        let mut a = Autosaver::new(&d, Duration::ZERO).unwrap();
+        assert!(a.save(&s).unwrap());
+
+        // Quitting: the design as it is now is written.
+        s.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5})).unwrap();
+        failed_write(&mut a, &s);
+        assert!(a.save(&s).unwrap());
+        assert_eq!(load(&d, &a.id).unwrap().0.features.len(), s.doc.features.len());
+
+        // Saved to its file: no entry is left to offer at the next launch.
+        s.execute("parameters.add", &json!({"name": "width", "expression": "1 mm"})).unwrap();
+        failed_write(&mut a, &s);
+        s.execute("file.save_as", &json!({"path": d.join("part.sc").to_string_lossy()})).unwrap();
+        assert!(!a.save(&s).unwrap());
+        assert!(!d.join(format!("{}.json", a.id)).exists(), "a saved design has no entry");
+        a.discard();
         fs::remove_dir_all(&d).unwrap();
     }
 
