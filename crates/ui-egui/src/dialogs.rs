@@ -30,6 +30,7 @@ pub(crate) mod attachment;
 mod auto;
 #[path = "dialogs_dense.rs"]
 mod dense;
+pub(crate) mod form_keys;
 mod pick_list;
 pub(crate) mod section;
 #[path = "dialogs_split_trim.rs"]
@@ -1114,6 +1115,14 @@ pub struct Dialog {
     pub(crate) pick_refused: Option<&'static str>,
     /// A right-click in the viewport asked for OK ([`right_click`]); taken on the next frame.
     pub(crate) confirm: bool,
+    /// The keys pressed for Symmetric and Reverse ([`form_keys`]); taken one after the other.
+    pub(crate) side_keys: Vec<form_keys::SideKey>,
+    /// The form was handed such a key; what it holds is known only once it is drawn again.
+    side_key_taken: bool,
+    /// The direction that key left for Symmetric, which pressing it again brings back.
+    before_symmetric: Option<form_keys::Side>,
+    /// The form's value fields as last drawn, in its order, for Tab out of the view.
+    form_values: Vec<egui::Id>,
     /// Folded to its header (the shared disclosure chevron).
     pub collapsed: bool,
     reset_scroll: bool,
@@ -1712,6 +1721,10 @@ impl Dialog {
             awaiting_pick: false,
             pick_refused: None,
             confirm: false,
+            side_keys: Vec::new(),
+            side_key_taken: false,
+            before_symmetric: None,
+            form_values: Vec::new(),
             collapsed: false,
             reset_scroll: true,
             preview_enabled: true,
@@ -9387,6 +9400,8 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     {
         return;
     }
+    form_keys::take(app, ctx, &mut d);
+    form_keys::tab_from_view(ctx, &d);
     sync_reach(app, &mut d);
     auto_operation(app, &mut d);
     crate::dialogs_cell_grid::sync_direction(app, &mut d);
@@ -9808,6 +9823,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     if takes_full_height(&d.kind) && was != (app.viewport.dialog_rect, plate_window(&d)) {
         ctx.request_repaint();
     }
+    d.form_values = value_fields.iter().map(|(id, _)| *id).collect();
     value_fields.extend(crate::ui_kit::canvas_value_fields(ctx));
     crate::canvas::size_arrows::hole::note_field(ctx, &d);
     // Without value boxes in the view (#9479), the keyboard the window's opening or a pick gives

@@ -1237,7 +1237,7 @@ impl<'a> Panel<'a> {
                             if disabled {
                                 ui.disable();
                             }
-                            egui::Frame::NONE
+                            let shown = egui::Frame::NONE
                                 .inner_margin(egui::Margin {
                                     left: t.space_12 as i8,
                                     right: t.space_12 as i8,
@@ -1245,7 +1245,10 @@ impl<'a> Panel<'a> {
                                     bottom: t.space_12 as i8,
                                 })
                                 .show(ui, body)
-                                .inner
+                                .inner;
+                            // Clear of the fade at the body's ends.
+                            super::keyboard_focus::reveal_tab_arrival(ui, Self::body_fade());
+                            shown
                         });
                     // egui's `inner_rect` is the room the body may take; a body that shrinks to
                     // short content is shown at its content's height (#23917).

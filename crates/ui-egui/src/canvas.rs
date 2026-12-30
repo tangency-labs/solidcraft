@@ -860,7 +860,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
             // beside the centre would cover the handles the user is reaching for.
             let off = if triad.is_some() { vec2(crate::gizmo::LEN_PX as f32 + 16.0, -12.0) } else { vec2(16.0, -30.0) };
             let box_at = rotation.map_or(bs + off, |(end, _)| end + vec2(16.0, -12.0));
-            value_box_with(ui, label, value, box_at, focus || handled, true, place);
+            value_box(ui, label, value, box_at, focus || handled, place);
         }
         app.dialog = Some(d);
         return;
@@ -955,12 +955,12 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
                     let field = crate::dialogs_move::value_field(&d);
                     let (label, mut value) = crate::sketch_move_ui::canvas_field(&d.extra, field);
                     let before = value.clone();
-                    value_box_with(ui, label, &mut value, box_at, focus || handled, true, place);
+                    value_box(ui, label, &mut value, box_at, focus || handled, place);
                     if value != before {
                         crate::sketch_move_ui::write_canvas_field(&mut d.extra, field, value);
                     }
                 } else if let Some((label, _, value)) = d.primary() {
-                    value_box_with(ui, label, value, box_at, focus || handled, true, place);
+                    value_box(ui, label, value, box_at, focus || handled, place);
                 }
             }
             app.dialog = Some(d);
@@ -2240,7 +2240,7 @@ fn draw_secondary_boxes(ui: &mut egui::Ui, d: &mut Dialog, secondary_boxes: Vec<
             (SecondaryCanvasField::PatternExtent2, Kind::PatternRect { extent2, .. }) => extent2,
             _ => continue,
         };
-        value_box_in(ui, field.ids, field.label, value, field.at, field.select_all, false, place);
+        value_box_in(ui, field.ids, field.label, value, field.at, field.select_all, place);
     }
 }
 
@@ -2368,14 +2368,8 @@ impl Drop for ToolWindow {
 /// the box follows, and a box sliding out from under the pointer would hand the next notch to
 /// the camera.
 fn value_box(ui: &mut egui::Ui, label: &str, value: &mut String, at: Pos2, select_all: bool, place: BoxPlace<'_>) {
-    value_box_with(ui, label, value, at, select_all, false, place);
-}
-
-/// [`value_box`]; with `keep_tab` Tab stays in the box for the caller (the Move box steps
-/// through its values with it).
-fn value_box_with(ui: &mut egui::Ui, label: &str, value: &mut String, at: Pos2, select_all: bool, keep_tab: bool, place: BoxPlace<'_>) {
     let ids = (egui::Id::unique("sc_canvas_area"), egui::Id::unique("sc_canvas_value"));
-    value_box_in(ui, ids, label, value, (at, egui::Align2::LEFT_TOP), select_all, keep_tab, place);
+    value_box_in(ui, ids, label, value, (at, egui::Align2::LEFT_TOP), select_all, place);
 }
 
 /// [`value_box`] with a note after the field (a pull's step size) and a `hint` for the empty
@@ -2391,7 +2385,7 @@ fn value_box_noted(
     place: BoxPlace<'_>,
 ) {
     let ids = (egui::Id::unique("sc_canvas_area"), egui::Id::unique("sc_canvas_value"));
-    value_box_full(ui, ids, label, value, (at, egui::Align2::LEFT_TOP), (select_all, false), (hint, note), place);
+    value_box_full(ui, ids, label, value, (at, egui::Align2::LEFT_TOP), select_all, (hint, note), place);
 }
 
 fn box_dropped_id() -> egui::Id {
@@ -2604,7 +2598,7 @@ fn box_grip(ui: &mut egui::Ui, area: egui::Id, view: egui::Rect) {
     }
 }
 
-/// [`value_box_with`] under its own ids (its area's and its field's), for a value beside the main
+/// [`value_box`] under its own ids (its area's and its field's), for a value beside the main
 /// one (a hole's reference distances), with the point of the box that sits at `at`. Returns where
 /// the field is.
 pub(crate) fn value_box_in(
@@ -2614,21 +2608,21 @@ pub(crate) fn value_box_in(
     value: &mut String,
     at: (Pos2, egui::Align2),
     select_all: bool,
-    keep_tab: bool,
     place: BoxPlace<'_>,
 ) -> Option<egui::Rect> {
-    value_box_full(ui, ids, label, value, at, (select_all, keep_tab), ("", None), place)
+    value_box_full(ui, ids, label, value, at, select_all, ("", None), place)
 }
 
 /// [`value_box_in`] with a short dimmed note after the field (a pull's step size) and a hint
-/// shown in the field while it is empty.
+/// shown in the field while it is empty. Tab stays with the box: the Move box steps through its
+/// values with it, and from every other box the command window takes it unless it is folded ([`crate::dialogs`]).
 fn value_box_full(
     ui: &mut egui::Ui,
     (area, id): (egui::Id, egui::Id),
     label: &str,
     value: &mut String,
     (at, pivot): (Pos2, egui::Align2),
-    (select_all, keep_tab): (bool, bool),
+    select_all: bool,
     (hint, note): (&str, Option<&str>),
     place: BoxPlace<'_>,
 ) -> Option<egui::Rect> {
@@ -2691,7 +2685,8 @@ fn value_box_full(
                 } else {
                     ui.label(caption);
                 }
-                let r = crate::ui_kit::canvas_value_field(ui, id, value, keep_tab, hint);
+                let r = crate::ui_kit::canvas_value_field(ui, id, value, crate::dialogs::form_keys::takes_tab(ui.ctx()), hint);
+                crate::ui_kit::name_value_field(ui.ctx(), id, solidcraft_ui_text::tr_label(label));
                 crate::params_dialog::complete(ui, &r, value);
                 if select_all {
                     // At every step of a drag (#25765).

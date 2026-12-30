@@ -3968,6 +3968,11 @@ impl SolveApp {
             viewport::show_hidden_under_cursor(self);
             return;
         }
+        // Symmetric and Reverse change the open dialog and start nothing (#18121).
+        if let Some(key) = dialogs::form_keys::SideKey::of(id) {
+            dialogs::form_keys::press(self, key);
+            return;
+        }
         // Dialog OK runs OK in the open dialog and starts nothing (#17416).
         if id == "ui.dialog_ok" {
             dialogs::confirm(self);

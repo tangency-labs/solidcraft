@@ -1719,6 +1719,9 @@ fn editor_with(
     solidcraft_theme::TabAccent::number_focus(ui, &response);
     t.input_bevel(ui, &response);
     let label = solidcraft_ui_text::tr_label(label(ui));
+    if completion {
+        super::name_value_field(ui.ctx(), response.id, label);
+    }
     response.widget_info(|| {
         let mut info = egui::WidgetInfo::labeled(egui::Role::TextInput, ui.is_enabled(), label);
         info.current_text_value = Some(value.clone());
@@ -3529,7 +3532,7 @@ pub fn canvas_value_field(ui: &mut Ui, id: egui::Id, value: &mut String, keep_ta
         edit = edit.hint_text(solidcraft_ui_text::tr_label(hint).to_owned());
     }
     if keep_tab {
-        edit = edit.event_filter(egui::EventFilter { tab: true, horizontal_arrows: true, ..Default::default() });
+        edit = edit.event_filter(egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, ..Default::default() });
     }
     let mut response = ui.add(edit);
     super::text_menu::menu(ui, &mut response, value, super::text_menu::Field::LINE);

@@ -94,6 +94,19 @@ over that field. See [Parameters and expressions](parameters.md).
 In an Extrude that is being made, Shift+Enter applies it as a new body, whatever it would have joined
 or cut; Enter alone applies it as the dialog shows.
 
+A dialog can be used without the mouse:
+
+| Key | Action |
+|---|---|
+| Tab, Shift+Tab | the next or previous control. From the value box in the view, Tab goes to the next box there (Distance 2 after Distance), then to the control that follows the same value in the dialog. The dialog scrolls to the control |
+| Space | open a list, tick a box or press a button; ↑ ↓ then choose in the list |
+| Alt+S | **Symmetric in Dialog**: set the direction to Symmetric, again to go back (Extrude, Revolve, sketch Offset and the surface tools that have it) |
+| Alt+R | **Reverse in Dialog**: switch Reverse Direction or Flip, where the dialog shows one |
+| Enter, Esc | OK, Cancel |
+
+So a symmetric extrude is E, a click on the profile, the depth, Alt+S, Enter. Alt+S and Alt+R also
+work while a value is typed, and File › Keyboard Shortcuts changes them.
+
 Mouse and touch:
 
 | Action | Result |

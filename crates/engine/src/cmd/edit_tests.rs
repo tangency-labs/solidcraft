@@ -3632,6 +3632,14 @@ fn assistant_toggle_is_refused_headlessly_without_changing_the_document() {
     assert_eq!((s.doc.to_json(), s.undo.len()), before);
     let spec = crate::find_command("ui.dialog_ok").unwrap();
     assert_eq!((spec.shortcut, spec.tab, spec.undoable), (None, "", false));
+    // Symmetric and Reverse in the open dialog likewise (#18121).
+    for (id, key) in [("ui.dialog_symmetric", "Alt+S"), ("ui.dialog_reverse", "Alt+R")] {
+        let error = s.execute(id, &json!({})).unwrap_err().to_string();
+        assert!(error.contains("headless session"), "{error}");
+        assert_eq!((s.doc.to_json(), s.undo.len()), before);
+        let spec = crate::find_command(id).unwrap();
+        assert_eq!((spec.shortcut, spec.tab, spec.undoable), (Some(key), "", false));
+    }
 }
 
 #[test]

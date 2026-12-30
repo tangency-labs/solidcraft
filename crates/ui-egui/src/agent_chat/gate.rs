@@ -1440,6 +1440,8 @@ mod tests {
             "ui.appBarCustomize",
             "ui.assistant",
             "ui.dialog_ok",
+            "ui.dialog_reverse",
+            "ui.dialog_symmetric",
             "ui.palette",
             "ui.toggle_visibility",
             "view.apply",

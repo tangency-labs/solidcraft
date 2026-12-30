@@ -82,6 +82,22 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&DIALOG_OK_CONTRACT)
         .output(crate::schema::output_schema_for::<crate::schema::edit::DialogOkResult>)
         .params("Runs OK in the feature dialog open in the app, as Enter does; bind it to a key in Preferences. Only the app has a dialog: called here it is refused, and changes nothing"),
+    CommandSpec::new("ui.dialog_symmetric", "Symmetric in Dialog", crate::checked!("ui.dialog_symmetric", dialog_symmetric))
+        .icon("mirror")
+        .key("Alt+S")
+        .noundo()
+        .doc_only()
+        .contract(&DIALOG_SYMMETRIC_CONTRACT)
+        .output(crate::schema::output_schema_for::<crate::schema::edit::DialogSymmetricResult>)
+        .params("Sets the direction of the feature dialog open in the app to Symmetric; again, back to the direction it had. Only the app has a dialog: called here it is refused, and changes nothing"),
+    CommandSpec::new("ui.dialog_reverse", "Reverse in Dialog", crate::checked!("ui.dialog_reverse", dialog_reverse))
+        .icon("reverse_normal")
+        .key("Alt+R")
+        .noundo()
+        .doc_only()
+        .contract(&DIALOG_REVERSE_CONTRACT)
+        .output(crate::schema::output_schema_for::<crate::schema::edit::DialogReverseResult>)
+        .params("Switches Reverse Direction or Flip in the feature dialog open in the app. Only the app has a dialog: called here it is refused, and changes nothing"),
     CommandSpec::new("edit.undo", "Undo", crate::checked!("edit.undo", undo))
         .any_part()
         .icon("undo")
@@ -518,6 +534,25 @@ const DIALOG_OK_CONTRACT: crate::schema::TypedContract<crate::schema::edit::Dial
 fn dialog_ok(_s: &mut Session, _p: &Value) -> Result<Value> {
     Err(EngineError::Other(
         "ui.dialog_ok runs OK in the dialog open in the app; a headless session has no dialog: run the dialog's command itself".into(),
+    ))
+}
+
+const DIALOG_SYMMETRIC_CONTRACT: crate::schema::TypedContract<crate::schema::edit::DialogSymmetricParams> = crate::schema::TypedContract::new();
+
+/// Symmetric in Dialog (#18121) changes the app's open dialog, in `SolveApp::start`, and never
+/// reaches this.
+fn dialog_symmetric(_s: &mut Session, _p: &Value) -> Result<Value> {
+    Err(EngineError::Other(
+        "ui.dialog_symmetric changes the dialog open in the app; a headless session has no dialog: give the command its own direction".into(),
+    ))
+}
+
+const DIALOG_REVERSE_CONTRACT: crate::schema::TypedContract<crate::schema::edit::DialogReverseParams> = crate::schema::TypedContract::new();
+
+/// Reverse in Dialog, as [`dialog_symmetric`].
+fn dialog_reverse(_s: &mut Session, _p: &Value) -> Result<Value> {
+    Err(EngineError::Other(
+        "ui.dialog_reverse changes the dialog open in the app; a headless session has no dialog: give the command its own direction".into(),
     ))
 }
 

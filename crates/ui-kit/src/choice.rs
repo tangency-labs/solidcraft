@@ -236,6 +236,9 @@ pub fn segmented(ui: &mut Ui, selected: &mut usize, options: &[&str], config: Se
         }
         if !page_switch {
             t.button_bevel_with_radius(ui, &response, on, rounding);
+            if super::keyboard_focus::reached_by_tab(ui.ctx(), response.id) {
+                super::actions::painted_button_focus(ui, &response, segment, on && primary);
+            }
         } else if response.has_focus() {
             ui.painter().rect_stroke(segment.shrink(t.space_2), t.control_radius, t.control_border_stroke(t.form_primary), egui::StrokeKind::Inside);
         }

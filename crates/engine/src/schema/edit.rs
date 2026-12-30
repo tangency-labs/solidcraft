@@ -70,6 +70,24 @@ pub struct DialogOkParams {}
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct DialogOkResult {}
 
+/// `ui.dialog_symmetric` takes nothing: it changes the app's open dialog.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct DialogSymmetricParams {}
+
+/// Never produced: headless calls are refused, and the app changes its own dialog.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct DialogSymmetricResult {}
+
+/// `ui.dialog_reverse` takes nothing: it changes the app's open dialog.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct DialogReverseParams {}
+
+/// Never produced: headless calls are refused, and the app changes its own dialog.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct DialogReverseResult {}
+
 /// `edit.repeat` takes no parameters: it starts the last tool with its defaults.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
