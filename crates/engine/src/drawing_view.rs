@@ -520,6 +520,19 @@ pub enum LeftOut {
     InDesign { set_by: SetBy },
 }
 
+/// [`left_out`] for a body a pick or a saved reference names in the design of `s`. An empty `path`
+/// there means the placement the design gives the body's component, its first one, so the view is
+/// asked about that occurrence: its `hide` and `source` name a component's body by its occurrences
+/// (#44553, #44554).
+pub fn left_out_named(s: &Session, view: &DrawnView, path: &[u64], body: &str) -> Option<LeftOut> {
+    if path.is_empty()
+        && let Some(placed) = s.model.state().body(body)
+    {
+        return left_out(view, &s.doc.first_path(s.doc.model_body_component(placed)), body);
+    }
+    left_out(view, path, body)
+}
+
 /// Why saved view `view` doesn't draw body `body` (its definition's body name) placed by occurrence
 /// path `path`, if it doesn't: its [`Filter`] asked about one body. No model is read.
 pub fn left_out(view: &DrawnView, path: &[u64], body: &str) -> Option<LeftOut> {

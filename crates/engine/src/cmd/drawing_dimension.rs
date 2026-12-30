@@ -223,8 +223,8 @@ pub static COMMANDS: &[CommandSpec] = &[
 
 /// Whether body `name`, placed through `path`, counts when a corner is named on `drawn`: every
 /// body when the view could not be resolved, otherwise the bodies that view draws (#25952).
-fn body_is_drawn(drawn: Option<&crate::drawing_view::DrawnView>, path: &[u64], name: &str) -> bool {
-    drawn.is_none_or(|view| crate::drawing_view::left_out(view, path, name).is_none())
+fn body_is_drawn(s: &Session, drawn: Option<&crate::drawing_view::DrawnView>, path: &[u64], name: &str) -> bool {
+    drawn.is_none_or(|view| crate::drawing_view::left_out_named(s, view, path, name).is_none())
 }
 
 fn add(s: &mut Session, p: &Value) -> Result<Value> {
@@ -544,7 +544,7 @@ impl Names<'_> {
     }
 
     fn corner(&self, c: &CornerParam) -> Result<ModelPoint> {
-        let drawn = |name: &str| body_is_drawn(self.drawn, &c.path, name);
+        let drawn = |name: &str| body_is_drawn(self.s, self.drawn, &c.path, name);
         let view = self.drawn.map(|d| &d.view);
         self.s.doc.corner_reference_along(&self.s.model, &c.pick, &c.path, view, drawn, self.along).map_err(|why| bad(self.cmd, why.to_string()))
     }
@@ -1050,8 +1050,9 @@ impl Slot<'_> {
                         }
                         ModelPoint::Centre(_) => return Err(bad(cmd, CENTRE_REFERENCE)),
                     };
-                    *point =
-                        doc.corner_reference_on(model, p, &path, drawn.map(|d| &d.view), |name| body_is_drawn(drawn, &path, name)).map_err(named)?;
+                    *point = doc
+                        .corner_reference_on(model, p, &path, drawn.map(|d| &d.view), |name| body_is_drawn(s, drawn, &path, name))
+                        .map_err(named)?;
                 }
             }
             (Slot::Face(face), PickParam::Face(p)) => *face = doc.face_reference(model, p, &face.path).map_err(named)?,
@@ -1425,7 +1426,7 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
                         &c.pick,
                         &c.path,
                         drawn.as_ref().map(|d| &d.view),
-                        |body| body_is_drawn(drawn.as_ref(), &c.path, body),
+                        |body| body_is_drawn(s, drawn.as_ref(), &c.path, body),
                         along,
                     )
                     .map_err(|why| bad(EDIT, why.to_string())),

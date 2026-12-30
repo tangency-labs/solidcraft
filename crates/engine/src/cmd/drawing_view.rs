@@ -611,11 +611,11 @@ pub(super) fn check_drawn<'a>(
 }
 
 /// Why view `view` of `record` doesn't draw the first body of `references` it leaves out, in words
-/// ([`left_out`]); nothing when it draws them all, or for a view that can't be resolved, which its own
+/// ([`left_out_named`]); nothing when it draws them all, or for a view that can't be resolved, which its own
 /// reply reports. The view is resolved once, however many references there are.
 fn not_drawn<'a>(s: &Session, record: &Drawing, view: u64, references: impl IntoIterator<Item = Reference<'a>>) -> Option<String> {
     let resolved = crate::drawing_view::drawn_view(s, record, view).ok()?;
-    let left = references.into_iter().find_map(|r| crate::drawing_view::left_out(&resolved, r.path(), r.body()))?;
+    let left = references.into_iter().find_map(|r| crate::drawing_view::left_out_named(s, &resolved, r.path(), r.body()))?;
     Some(match left {
         LeftOut::Hidden { by, set_by } => format!("its hide leaves out occurrence path {by:?}{}", set_on(set_by)),
         LeftOut::NotChosen { set_by } => format!("its source draws only the occurrences it chose{}", set_on(set_by)),

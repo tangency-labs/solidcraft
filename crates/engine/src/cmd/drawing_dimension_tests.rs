@@ -5823,6 +5823,40 @@ fn a_shared_corner_is_dimensioned_when_the_other_body_is_hidden() {
     assert!(e.contains("doesn't draw that part") && e.contains("Upper"), "{e}");
 }
 
+/// The same for the parts of an assembly, whose corner is picked without an occurrence path
+/// (#44554): of two 100 mm boxes end to end, each its own component, the one the view hides doesn't
+/// make the corner between them ambiguous, whether its occurrence or its body is hidden. The
+/// dimension is saved on the box drawn, and a corner only the hidden box has is refused as not drawn.
+#[test]
+fn a_corner_shared_with_a_hidden_part_is_dimensioned_without_a_path() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 50, "height": 80, "body_name": "Left"}));
+    run(&mut s, "solid.box", json!({"length": 100, "width": 50, "height": 80, "corner": [100, 0, 0], "operation": "new", "body_name": "Right"}));
+    run(&mut s, "component.from_bodies", json!({"bodies": ["Left", "Right"]}));
+    let path = |s: &Session, body: &str| s.doc.first_path(s.doc.model_body_component(s.model.state().body(body).unwrap()));
+    let (left, right) = (path(&s, "Left"), path(&s, "Right"));
+    assert!(left.len() == 1 && right.len() == 1 && left != right, "{left:?} {right:?}");
+    let (mut s, view) = drawn_from_the_front(s);
+    let v = ids::encode(view);
+    let across = |a: i32, b: i32| json!({"view": v, "kind": {"linear": {"a": [a, 0, 0], "b": [b, 0, 0], "direction": "horizontal"}}});
+    let e = refused(&mut s, across(0, 100));
+    assert!(e.contains("[100, 0, 0] is a corner of more than one body"), "{e}");
+    for (set, drawn, ends, hidden) in [
+        (json!({"hide": [right]}), "Left", (0, 100), 200),
+        (json!({"hide": null, "hide_bodies": [{"path": right, "body": "Right"}]}), "Left", (0, 100), 200),
+        (json!({"hide": [left], "hide_bodies": null}), "Right", (100, 200), 0),
+    ] {
+        run(&mut s, "drawing.view.edit", json!({"view": v, "set": set}));
+        let added = run(&mut s, ADD, across(ends.0, ends.1));
+        let kind = &added["record"]["kind"]["linear"];
+        assert_eq!((&kind["a"]["body"], &kind["b"]["body"]), (&json!(drawn), &json!(drawn)), "{set}: {added}");
+        assert!((added["value"].as_f64().unwrap() - 100.0).abs() < 1e-9, "{set}: {added}");
+        assert!(run(&mut s, INSPECT, json!({"dimension": added["dimension"]}))["warnings"].is_null(), "{set}");
+        let e = refused(&mut s, across(100, hidden));
+        assert!(e.contains("doesn't draw that part"), "{set}: {e}");
+    }
+}
+
 /// A view that shows only what the design shows (#22107) leaves out a body hidden in the browser: a
 /// dimension on it is refused in words that say so, and one added before warns until the body is
 /// shown again. A view of every body still takes it.
