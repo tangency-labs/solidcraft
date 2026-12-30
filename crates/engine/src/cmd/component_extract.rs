@@ -1744,7 +1744,7 @@ fn sentence(e: EngineError) -> String {
 /// under that path or another name for it. A link the design-path rule refuses (a network
 /// location, a device) is compared by its text alone, so nothing connects to it.
 pub(in crate::cmd) fn file_in_use(s: &Session, file: &Path) -> Option<String> {
-    let own = s.path.as_deref();
+    let own = s.design_path();
     if own.is_some_and(|own| same_file(Path::new(own), file)) {
         return Some("choose another file than this design's own".to_string());
     }
@@ -2022,7 +2022,9 @@ pub(super) fn replace_with_link(s: &mut Session, p: &Value) -> Result<Value> {
             .doc
             .links
             .iter()
-            .filter(|(_, l)| l.configuration.is_none() && same_link_target(&link_target(&resolve(s.path.as_deref(), &l.path)), &target))
+            .filter(|(_, l)| {
+                l.configuration.is_none() && same_link_target(s.path.as_deref(), &link_target(&resolve(s.path.as_deref(), &l.path)), &target)
+            })
             .map(|(c, _)| *c)
             .collect();
         let existing = to_file.iter().copied().min_by_key(|c| kept_refusal(s, *c).is_some());
