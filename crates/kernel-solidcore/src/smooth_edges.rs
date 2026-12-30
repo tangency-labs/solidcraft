@@ -20,6 +20,8 @@
 //! Drawings and the sharp-edge style also use the wider set of tangent edges ([`tangent_joins`]).
 //! These include every join whose faces share one tangent plane (G1) at every station, including
 //! a fillet's boundary. Authored splits stay visible.
+use std::collections::BTreeMap;
+
 use cad_geom::det::DetMath;
 use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_ops::eval_surface::ExactSurface;
@@ -223,6 +225,59 @@ pub(crate) fn runs_down_its_face(record: &Brep, e: usize) -> bool {
     points.is_some_and(|points| solidcore_ops::axial_section::runs_down(&face.surface, &points, edge.tolerance)) && closes_smoothly(record, e)
 }
 
+/// Per edge of `edges` (indices in the record's order): whether its surface is seen side on all along
+/// it by a viewer looking along `toward`, one of its faces' normals square to that direction within
+/// [`ANGLE`] at every station. Such an edge lies on the outline the view draws there. An end where
+/// the normal is undefined says nothing; an edge that can't be measured is not on the outline.
+pub(crate) fn seen_side_on(body: &Body, edges: &[usize], toward: Vec3) -> Vec<bool> {
+    crate::guard("outline edges", || Ok(side_on(body, edges, toward, WORK))).unwrap_or_else(|_| vec![false; edges.len()])
+}
+
+fn side_on(body: &Body, edges: &[usize], toward: Vec3, mut work: usize) -> Vec<bool> {
+    let mut found = vec![false; edges.len()];
+    let (Ok(record), Some(toward)) = (crate::native::shared_brep_record(body), toward.normalized()) else { return found };
+    // Only the faces beside the edges asked for are made ready.
+    let mut faces: BTreeMap<u32, Option<FaceEval>> = BTreeMap::new();
+    for (slot, e) in found.iter_mut().zip(edges) {
+        let Some(edge) = record.edges.get(*e) else { continue };
+        *slot = edge.uses.iter().any(|used| {
+            let face = record.faces.get(used.face as usize);
+            let eval = faces.entry(used.face).or_insert_with(|| {
+                // The outward side doesn't matter: a normal is square to the view either way round.
+                ExactSurface::new(face?.parameters()).ok().map(|surface| FaceEval { surface, side: 1.0 })
+            });
+            let (Some(face), Some(eval)) = (face, eval) else { return false };
+            let Some(Loop::Edges { edges }) = face.loops.get(used.r#loop as usize) else { return false };
+            let Some(on_face) = edges.get(used.position as usize).filter(|u| u.edge as usize == *e) else { return false };
+            let [t0, t1] = edge.interval;
+            if !(t0.is_finite() && t1.is_finite() && t0 < t1) {
+                return false;
+            }
+            let mut measured = false;
+            for (t, end) in stations(t0, t1) {
+                let Some(left) = work.checked_sub(1) else { return false };
+                work = left;
+                match solidcore_ops::pcurve::eval(&on_face.pcurve, t).and_then(|uv| station(eval, uv)) {
+                    Some(Some(at)) if at.normal.dot(toward).abs() <= ANGLE => measured = true,
+                    Some(Some(_)) => return false,
+                    Some(None) => {}
+                    None if end => {}
+                    None => return false,
+                }
+            }
+            measured
+        });
+    }
+    found
+}
+
+/// Where an edge over `t0..t1` is measured: the middles of its [`STATIONS`] spans, then its two ends
+/// (`true`: an end, skipped where it says nothing).
+fn stations(t0: f64, t1: f64) -> impl Iterator<Item = (f64, bool)> {
+    let middles = (0..STATIONS).map(move |k| (t0 + (t1 - t0) * (k as f64 + 0.5) / STATIONS as f64, false));
+    middles.chain([(t0, true), (t1, true)])
+}
+
 /// How the two uses of edge `e` meet: their faces' outward normals compared at the middles of
 /// [`STATIONS`] spans and at the edge's two ends, each through its own pcurve. `face_of` gives a
 /// face, by its index, ready to evaluate.
@@ -243,9 +298,7 @@ fn join<'a>(record: &Brep, face_of: impl Fn(usize) -> Option<&'a FaceEval>, e: u
     }
     let curve = ExactCurve::read(edge.parameters()).ok();
     let (mut measured, mut smooth, mut crease, mut tangent) = (false, true, false, true);
-    // The middles of the spans, then the two ends (`true`: an end, skipped where it says nothing).
-    let middles = (0..STATIONS).map(|k| (t0 + (t1 - t0) * (k as f64 + 0.5) / STATIONS as f64, false));
-    for (t, end) in middles.chain([(t0, true), (t1, true)]) {
+    for (t, end) in stations(t0, t1) {
         let Some(left) = work.checked_sub(2) else { return unknown };
         *work = left;
         let evaluated =
@@ -598,6 +651,26 @@ mod tests {
             })
             .unwrap();
         (body, mesh, crease)
+    }
+
+    /// A round's two long edges on a 20 mm box, its edge along y at x 20, z 10 rounded 3: the edge on
+    /// the top (x 17, z 10) is seen side on along x, the one on the side (x 20, z 7) along z, and
+    /// neither along the diagonal between them. An index past the body's edges, or no direction, is
+    /// never on the outline.
+    #[test]
+    fn a_rounds_edges_are_seen_side_on_along_the_face_they_meet() {
+        let block = crate::box_solid(Vec3::ZERO, Vec3::new(20., 20., 10.)).unwrap();
+        let rounded = crate::fillet(&block, &[Vec3::new(20., 10., 10.)], 3.).unwrap();
+        let mesh = rounded.mesh(&crate::MeshTolerance::chord(0.02)).unwrap();
+        let along = |x: f64, z: f64| {
+            let on = |p: &Vec3| (p.x - x).abs() < 1e-6 && (p.z - z).abs() < 1e-6;
+            mesh.edges.iter().position(|line| line.iter().all(on)).unwrap()
+        };
+        let edges = [along(17., 10.), along(20., 7.), mesh.edges.len()];
+        assert_eq!(rounded.edges_seen_side_on(&edges, Vec3::X), [true, false, false]);
+        assert_eq!(rounded.edges_seen_side_on(&edges, Vec3::Z * -2.), [false, true, false]);
+        assert_eq!(rounded.edges_seen_side_on(&edges, Vec3::new(1., 0., 1.)), [false; 3]);
+        assert_eq!(rounded.edges_seen_side_on(&edges, Vec3::ZERO), [false; 3]);
     }
 
     #[test]

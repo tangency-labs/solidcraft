@@ -885,6 +885,13 @@ impl Body {
         Vec::new()
     }
 
+    /// Per edge of `edges`, whether a view looking along `toward` sees the surface side on all along
+    /// it: none, as where the geometry can't be measured.
+    #[must_use]
+    pub fn edges_seen_side_on(&self, edges: &[usize], _toward: Vec3) -> Vec<bool> {
+        vec![false; edges.len()]
+    }
+
     /// Classify `mesh`'s display edges (seams, smooth and sharp) from the body's faces: the stub
     /// reads no face, so the mesh keeps the flags it has.
     pub fn flag_mesh_edges(&self, _mesh: &mut Mesh) {}

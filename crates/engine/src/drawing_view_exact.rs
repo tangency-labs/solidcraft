@@ -871,7 +871,7 @@ impl Calls<'_> {
                 }
             }
             if !pieces.is_empty() {
-                lines.push(ViewLine { shown: i, reference: of_reference, source, pieces });
+                lines.push(ViewLine { shown: i, reference: of_reference, source, outline: false, pieces });
             }
         }
         Ok(())

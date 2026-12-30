@@ -5090,6 +5090,13 @@ impl Body {
         if self.is_mesh() { Vec::new() } else { crate::smooth_edges::tangent_joins(self, mesh) }
     }
 
+    /// Per edge of `edges` (indices in the record's order, as a mesh of this body lists them): whether
+    /// a view looking along `toward` sees the surface side on all along it, so the edge lies on the
+    /// view's outline. All `false` for a mesh body or where the geometry can't be measured.
+    pub fn edges_seen_side_on(&self, edges: &[usize], toward: Vec3) -> Vec<bool> {
+        if self.is_mesh() { vec![false; edges.len()] } else { crate::smooth_edges::seen_side_on(self, edges, toward) }
+    }
+
     /// Edges with polylines (index = the record's edge index).
     pub fn edges(&self, tol: f64) -> Result<Vec<EdgeInfo>> {
         self.each_edge(tol, |index, edge, points| {
