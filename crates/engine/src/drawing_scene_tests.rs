@@ -4810,7 +4810,7 @@ fn hidden_picks_share_the_index_and_preserve_scan_ties_and_gaps() {
     items[2047] = stroke(0.0, true);
     let mut sources = vec![Some((0, Source::Edge { edge: 0, tangent: false })); items.len()];
     sources[2047] = None;
-    let owners = Owners { bodies: Vec::new(), items: sources, covered_edges: Vec::new(), picks: Default::default() };
+    let owners = Owners { picture: None, bodies: Vec::new(), items: sources, covered_edges: Vec::new(), picks: Default::default() };
     let dashed = |item: &Item| matches!(item, Item::Stroke { pattern: Some(_), .. });
     let visited = std::cell::Cell::new(0);
     let hidden = owners.nearest_matching(&items, Vec2::ZERO, 1.0, |item| {
