@@ -1368,6 +1368,12 @@ mod imp {
 
     /// [`sweep`] of a profile already where the sweep starts.
     fn sweep_from_start(plane: &Plane, pieces: &[Piece], path: &[crate::PathSeg], translate: bool) -> Result<Body> {
+        // An inner offset can consume a whole run. Resolve its supporting-line envelope before
+        // making solids: trimming that run alone would be empty, and its surviving neighbours
+        // must meet each other instead. The profile remains in its original world position.
+        let section: Vec<Seg2> = pieces.iter().map(|p| p.seg).collect();
+        let inset = if translate { None } else { cad_geom::path_corner::inset_past_consumed_runs(path, plane, &section) };
+        let path = inset.as_deref().unwrap_or(path);
         if translate {
             // Every segment's direction of travel, at its ends and between them.
             let bad = || KernelError::Invalid("a path segment has no direction".into());
