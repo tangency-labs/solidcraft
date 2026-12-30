@@ -1033,6 +1033,8 @@ lines then also carries `changes`:
   `pick_names` holds the names the feature follows its picked edges and faces by: `edge_names`,
   `edge_refs` and `face_names`, as the design file stores them. A key is left out when the
   feature stores none of that kind, and `pick_names` is left out when the feature stores none.
+  Its `design_units` is the unit in which a length typed as arithmetic without a unit, such as
+  `1/4`, is read.
 - To read several features in one call, give `timeline.inspect` a list of feature ids as
   `features`, or `"all"` for every feature in timeline order. The reply is
   `{document_id, revision, features, missing}`. `document_id` and `revision` are the ones

@@ -1004,12 +1004,16 @@ edited with the sketch commands. Expressions are text (`"30"`, `"30 mm"`, `"widt
 
 ```json
 {"command": "timeline.inspect", "params": {"feature": "Slab"}}
-→ {"type": "extrude", "type_name": "ExtrudeFeature",
+→ {"type": "extrude", "type_name": "ExtrudeFeature", "design_units": "mm",
    "definition": {"sketch": 1, "profiles": {"type": "all"}, "operation": "new_body",
                   "extent": {"distance": "10", "direction": "positive"}},
    "inputs": [{"label": "Distance", "param": "d1", "expression": "10", "unit": "mm"}], …}
 {"command": "timeline.edit", "params": {"feature": "Slab", "set": {"extent": {"distance": "12"}}}}
 ```
+
+`design_units` is the unit of the design. A length typed as arithmetic without a unit, such as
+`1/4`, is read in it. `timeline.add` reads `design_units` too, so a feature copied into a design
+with other units keeps its size.
 
 `inputs` lists the feature's named inputs. `parameters.change {name: "d1", expression}` sets one
 of those directly. Optional fields that are not set do not appear in the definition; they can
