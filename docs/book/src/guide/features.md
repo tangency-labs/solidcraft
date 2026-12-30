@@ -599,6 +599,15 @@ default, runs the chamfers on until they meet in a point. **Chamfer** cuts the c
 with a flat face through the ends of the chamfers. A chamfered corner is made for equal-distance
 chamfers only, so the row is greyed out for a chamfer with two distances or an angle.
 
+To round a corner of a flat surface (a face with no thickness), pick the two straight edges of its
+outline that meet there: **Fillet** cuts the corner's tip off along an arc of the radius. Picking
+the whole outline rounds all its corners. A corner that points into the surface is refused.
+
+```json
+{"command":"surface.patch","params":{"sketch":"Outline","body_name":"Plate"}}
+{"command":"solid.fillet","params":{"edges":[[15,20,0],[30,10,0]],"radius":4}}
+```
+
 To round only the edge where two faces meet, pick those two faces in **Fillet** and turn on
 **Between faces**. Pick both faces on one solid. By default Fillet rounds eligible
 boundary edges on both faces. It skips smooth joins, so a plate with rounded outer edges

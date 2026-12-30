@@ -375,6 +375,9 @@ pub(crate) fn fillet_turning(body: &Body, edges: &[Vec3], radius: f64, turn: Fil
 pub(crate) fn fillet_turning_removing(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<(Body, Vec<Vec3>)> {
     let _span = solidcraft_profile::span("kernel", "fillet");
     body.require_brep("fillet")?;
+    if let Some(rounded) = crate::sheet_corner::round(body, edges, &vec![radius; edges.len()])? {
+        return Ok((rounded, Vec::new()));
+    }
     let out = crate::blend_smlib::fillet_removing(body, edges, radius, turn).and_then(|(b, gone)| Ok((closed(body, b)?, gone)));
     unless_overlapping(body, edges, radius, out)
 }
@@ -391,6 +394,9 @@ pub(crate) fn fillet_turning_removing(body: &Body, edges: &[Vec3], radius: f64, 
 pub fn fillet_removing(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<(Body, Vec<Vec3>)> {
     let _span = solidcraft_profile::span("kernel", "fillet");
     body.require_brep("fillet")?;
+    if let Some(rounded) = crate::sheet_corner::round(body, edges, &vec![radius; edges.len()])? {
+        return Ok((rounded, Vec::new()));
+    }
     let mut op = attempts::begin("app.fillet");
     op.note("picks", &edges.len());
     op.note("radius", &radius);
@@ -2511,12 +2517,14 @@ pub fn fillet_each_removing(body: &Body, edges: &[Vec3], radii: &[f64], turn: Fi
     if radii.len() != edges.len() {
         return Err(KernelError::Invalid("one radius per edge".into()));
     }
+    body.require_brep("fillet")?;
+    if let Some(rounded) = crate::sheet_corner::round(body, edges, radii)? {
+        return Ok((rounded, Vec::new()));
+    }
     if let Some(r) = radii.first().filter(|r| radii.iter().all(|x| x.to_bits() == r.to_bits())) {
-        body.require_brep("fillet")?;
         let out = crate::blend_smlib::fillet_removing(body, edges, *r, turn).and_then(|(b, gone)| Ok((closed(body, b)?, gone)));
         return unless_overlapping(body, edges, *r, out);
     }
-    body.require_brep("fillet")?;
     let (b, gone) = crate::blend_smlib::fillet_each_removing(body, edges, radii, turn)?;
     Ok((closed(body, b)?, gone))
 }
