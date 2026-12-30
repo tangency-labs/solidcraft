@@ -24,6 +24,26 @@ fn rel(a: f64, b: f64) -> f64 {
     (a - b).abs() / b.abs().max(1e-12)
 }
 
+#[test]
+fn a_new_pattern_copy_inherits_the_body_visual_style_and_existing_copies_keep_theirs() {
+    use solidcraft_doc::BodyVisualStyle::{Shaded, Wireframe};
+
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "k", "expression": "2", "unit": ""}));
+    run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 3, "body_name": "Pin"}));
+    run(&mut s, "body.visual_style", json!({"body": "Pin", "style": "wireframe"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"bodies": ["Pin"], "dir1": [1, 0, 0], "count1": "k", "spacing1": 5}));
+    assert_eq!(s.doc.body_visual_styles["Pin (2)"], Wireframe);
+
+    run(&mut s, "body.visual_style", json!({"body": "Pin (2)", "style": "shaded"}));
+    run(&mut s, "parameters.change", json!({"name": "k", "expression": "3"}));
+    assert_eq!(s.doc.body_visual_styles["Pin (2)"], Shaded);
+    assert_eq!(s.doc.body_visual_styles["Pin (3)"], Wireframe);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.body_visual_styles["Pin (2)"], Shaded);
+    assert!(!s.doc.body_visual_styles.contains_key("Pin (3)"));
+}
+
 /// #31189: a valve key's plate has four arms whose walls run into fillets cut into facets, its
 /// corners rounded to binary32 as a converted mesh's are, and half of one arm is raised by an
 /// extrusion joined to it. A circular pattern puts three copies on the other arms, whose corners
@@ -9536,7 +9556,10 @@ fn a_mirrored_combine_follows_the_part_of_its_tool_and_target_moved_later() {
     let (one, _, _) = pockets(&mut s, "BoxB");
     assert!(rel(one, 16000.0 - 150.0) < 1e-9, "the Combine alone leaves {one}");
     let r = run(&mut s, "solid.mirror", json!({"features": ["PegCut"], "plane": "MirrorPlane"}));
-    assert!(r["error"].is_null() && r["warning"].is_null(), "{r}");
+    // Its tool is read in a moved part's frame, where its history is not known yet, so BoxB loses
+    // its own here, and the mirror says that and nothing else (#37227).
+    let told = r["warning"].as_str().is_none_or(|w| w.starts_with("this feature can't tell where the faces of BoxB came from") && !w.contains(';'));
+    assert!(r["error"].is_null() && told, "{r}");
     let (v, _, got) = pockets(&mut s, "BoxB");
     assert!(rel(v, 15800.0) < 1e-9 && got.len() == 1 && near(got[0].1, [5.0, 7.5, 25.0]), "before the move: {v} {got:?}");
     run(&mut s, "occurrence.move", json!({"occurrence": "B:1", "translate": [4, 0, 0]}));
@@ -18694,6 +18717,41 @@ fn a_mirror_over_a_skipped_instance_saved_by_0_69_0_is_built() {
     assert_eq!(errors(&s), Vec::<String>::new());
     assert_eq!(centres(&mut s).len(), 6);
     assert!(rel(volume(&mut s), 6000.0) < 1e-9, "rebuilt: {}", volume(&mut s));
+}
+
+/// #40126: the patterns and Mirror take a source feature by its id, as the reply that made it
+/// gives it, as well as by its name, and store the same feature. A peg of radius 1 stands 2 above
+/// a 20 × 20 × 2 plate at (6, 0), so each peg adds 2π to the plate's 800. A name that looks like
+/// a number stays a name; an id nothing has is refused.
+#[test]
+fn patterns_and_mirror_take_features_by_id_or_name() {
+    let made = |cmd: &str, features: Value, rest: &Value| {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 2, "corner": [-10, -10, 0], "body_name": "A", "name": "Base"}));
+        let peg = json!({"radius": 1, "height": 4, "base": [6, 0, 0], "axis": [0, 0, 1], "operation": "join", "targets": ["A"], "name": "1"});
+        assert_eq!(run(&mut s, "solid.cylinder", peg)["feature"], 2);
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.line", json!({"points": [[6, 0], [6, 7]], "ids": ["l1"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let mut p = rest.clone();
+        p["features"] = features;
+        s.execute(cmd, &p).map(|_| (serde_json::to_value(&s.doc.features.last().unwrap().kind).unwrap(), volume(&mut s)))
+    };
+    for (cmd, rest, pegs) in [
+        ("solid.pattern.circular", json!({"axis": "Z", "count": 4}), 4.0),
+        ("solid.pattern.rectangular", json!({"dir1": [-1, 0, 0], "count1": 2, "spacing1": 12}), 2.0),
+        ("solid.pattern.path", json!({"path_sketch": "S", "path": ["l1"], "count": 2, "spacing": 5}), 2.0),
+        ("solid.mirror", json!({"plane": "YZ"}), 2.0),
+    ] {
+        // The peg is feature 2 and is called "1", which is also the plate's id.
+        let (by_name, volume) = made(cmd, json!(["1"]), &rest).unwrap();
+        assert!(rel(volume, 800.0 + 2.0 * PI * pegs) < 1e-9, "{cmd}: {volume}");
+        assert_eq!(made(cmd, json!([2]), &rest).unwrap(), (by_name, volume), "{cmd}");
+        let refused = |features: Value| made(cmd, features, &rest).unwrap_err().to_string();
+        assert!(refused(json!([99])).contains("no feature `99`"), "{cmd}");
+        assert!(refused(json!([2, true])).contains("`features` must list names or ids; the entry 2 is true"), "{cmd}");
+        assert!(refused(json!([])).contains("`features` must list features to copy"), "{cmd}");
+    }
 }
 
 /// A Mirror that removes its originals (#25943) leaves only the copies: two posts of 4 x 4 x 62.5
