@@ -3551,6 +3551,37 @@ fn constraint_name(app: &SolveApp, kind: &solidcraft_engine::sketch::ConstraintK
     }
 }
 
+/// The glyphs placed so far, by screen cell, so that a new one is compared with its neighbours
+/// only: comparing with every glyph before it, every frame, made a sketch of a thousand or so
+/// constraints slow to edit.
+struct GlyphCells {
+    side: f32,
+    cells: std::collections::HashMap<(i32, i32), Vec<Pos2>>,
+}
+
+impl GlyphCells {
+    /// Cells for [`GlyphCells::near`] with a reach up to `side`.
+    fn new(side: f32) -> GlyphCells {
+        GlyphCells { side: side.max(1.0), cells: Default::default() }
+    }
+
+    fn cell(&self, p: Pos2) -> (i32, i32) {
+        ((p.x / self.side).floor() as i32, (p.y / self.side).floor() as i32)
+    }
+
+    fn add(&mut self, p: Pos2) {
+        self.cells.entry(self.cell(p)).or_default().push(p);
+    }
+
+    /// The glyphs of the cells around `p`: every one within a cell's side of it, and some
+    /// farther.
+    fn near(&self, p: Pos2) -> impl Iterator<Item = Pos2> + '_ {
+        let (x, y) = self.cell(p);
+        let around = (-1..=1).flat_map(move |i| (-1..=1).map(move |j| (x.saturating_add(i), y.saturating_add(j))));
+        around.filter_map(|cell| self.cells.get(&cell)).flatten().copied()
+    }
+}
+
 fn glyphs(app: &SolveApp, painter: &egui::Painter, proj: &Proj, hover: Option<Pos2>) {
     let Some(sid) = active_sketch(app) else {
         crate::sketch_group_canvas::clear();
@@ -3645,6 +3676,8 @@ fn glyphs(app: &SolveApp, painter: &egui::Painter, proj: &Proj, hover: Option<Po
         anchors.extend(wire_glyph_anchors(&ss.sketch, &c.kind).into_iter().map(|at| (c.id.clone(), None, at, None)));
     }
     let mut placed: Vec<(String, Pos2, Pos2, Option<Fixed>)> = Vec::new();
+    // As wide as the farthest any glyph is kept from another (the break-off glyph below).
+    let mut taken_cells = GlyphCells::new(glyph + 2.0);
     for (id, fixed, at, dir) in anchors {
         let Some(base) = proj.to_screen(at) else { continue };
         // The entity's direction on screen, and its side.
@@ -3656,7 +3689,7 @@ fn glyphs(app: &SolveApp, painter: &egui::Painter, proj: &Proj, hover: Option<Po
             None => egui::vec2(0.7, -0.7),
         };
         let step = if dir.is_some() { egui::vec2(side.y, -side.x) } else { egui::vec2(1.0, 0.0) };
-        let free = |sp: Pos2| !placed.iter().any(|(_, q, _, _)| q.distance(sp) < glyph + 1.0);
+        let free = |sp: Pos2| !taken_cells.near(sp).any(|q| q.distance(sp) < glyph + 1.0);
         let start = |s: egui::Vec2| base + s * (glyph * 0.9);
         let side = if on_dim(start(side)) && !on_dim(start(-side)) { -side } else { side };
         // Step along until clear of other glyphs, preferring a spot clear of dimension
@@ -3672,6 +3705,7 @@ fn glyphs(app: &SolveApp, painter: &egui::Painter, proj: &Proj, hover: Option<Po
             None
         };
         let sp = settle(true).or_else(|| settle(false)).unwrap_or_else(|| start(side) + step * (12.0 * (glyph + 2.0)));
+        taken_cells.add(sp);
         placed.push((id, sp, base, fixed));
     }
     // The hovered glyph instance (a Parallel draws one per entity, all with the same id).
@@ -3723,6 +3757,11 @@ fn glyphs(app: &SolveApp, painter: &egui::Painter, proj: &Proj, hover: Option<Po
     let held = crate::sketch_group_canvas::held_set(&ss.sketch);
     let mut drawn: Vec<(String, Pos2)> = Vec::new();
     let mut drawn_fixed: Vec<(String, Pos2)> = Vec::new();
+    // Each constraint by its id, the first of one id as a search finds it: a search per glyph
+    // grows with the square of the sketch's constraints.
+    let by_id: std::collections::HashMap<&str, &solidcraft_engine::sketch::Constraint> =
+        ss.sketch.constraints.iter().rev().map(|c| (c.id.as_str(), c)).collect();
+    let redundant_ids: std::collections::HashSet<&str> = ss.report.redundant.iter().map(String::as_str).collect();
     for (id, sp, base, fixed) in &placed {
         if let Some(fixed) = fixed {
             let lit = hovered_fixed == Some(*fixed);
@@ -3737,18 +3776,18 @@ fn glyphs(app: &SolveApp, painter: &egui::Painter, proj: &Proj, hover: Option<Po
             drawn_fixed.push((id.clone(), *sp));
             continue;
         }
-        let kind = ss
-            .sketch
-            .constraints
-            .iter()
-            .find(|c| &c.id == id)
-            .map(|c| c.kind.clone())
-            .or_else(|| ss.sketch.wire_constraints.iter().find(|c| &c.id == id).and_then(|c| wire_glyph_kind(&c.kind)));
+        let own = by_id.get(id.as_str());
+        let kind =
+            own.map(|c| c.kind.clone()).or_else(|| ss.sketch.wire_constraints.iter().find(|c| &c.id == id).and_then(|c| wire_glyph_kind(&c.kind)));
         let Some(kind) = kind else { continue };
-        let group = glyph_group(&ss.sketch, id);
+        // Only a MidPoint glyph stands for more constraints than its own.
+        let group = match own.map(|c| &c.kind) {
+            Some(solidcraft_engine::sketch::ConstraintKind::Midpoint { .. }) => glyph_group(&ss.sketch, id),
+            _ => vec![id.clone()],
+        };
         let failing = group.iter().any(|g| constraint_is_failing(&ss.report, g));
         // Redundant (already implied by the others, but holding): dimmed, not an error.
-        let redundant = !failing && group.iter().all(|g| ss.report.redundant.contains(g));
+        let redundant = !failing && group.iter().all(|g| redundant_ids.contains(g.as_str()));
         let selected = picked.as_deref() == Some(id.as_str())
             || app.session.selection.iter().any(|s| matches!(s, solidcraft_engine::Sel::SketchConstraint { id: x } if group.contains(x)));
         let lit = selected || hovered.as_deref() == Some(id.as_str());
@@ -3811,7 +3850,7 @@ fn glyphs(app: &SolveApp, painter: &egui::Painter, proj: &Proj, hover: Option<Po
                 egui::vec2(0.0, -1.0),
                 egui::vec2(0.0, 1.0),
             ];
-            let free = |sp: Pos2| !placed.iter().any(|(_, q, _, _)| q.distance(sp) < glyph + 2.0) && !on_dim(sp);
+            let free = |sp: Pos2| !taken_cells.near(sp).any(|q| q.distance(sp) < glyph + 2.0) && !on_dim(sp);
             let center = dirs.iter().map(|d| base + *d * (glyph * 1.15)).find(|&sp| free(sp)).unwrap_or(base + dirs[0] * (glyph * 1.15));
             egui::Rect::from_center_size(center, egui::vec2(glyph, glyph))
         });
@@ -4345,6 +4384,32 @@ mod glyph_view_tests {
         assert_eq!(super::glyph_rects_in(b, 15.0).len(), 2);
         let other = (egui::ViewportId::ROOT, egui::Rect::from_min_size(egui::pos2(400.0, 0.0), egui::vec2(400.0, 300.0)));
         assert!(super::glyph_rects_in(other, 15.0).is_empty(), "a view that drew none has none");
+    }
+}
+
+#[cfg(test)]
+mod glyph_cell_tests {
+    use super::GlyphCells;
+    use egui::{Pos2, pos2};
+
+    #[test]
+    fn glyphs_are_as_clear_by_cell_as_against_every_glyph() {
+        let side = 17.0;
+        let mut cells = GlyphCells::new(side);
+        let mut all: Vec<Pos2> = Vec::new();
+        // Glyphs crowded, negative, on cell borders, far off and unusable.
+        let odd = [pos2(0.0, 0.0), pos2(side, -side), pos2(f32::NAN, 3.0), pos2(f32::INFINITY, 0.0), pos2(1e30, -1e30)];
+        let spread = (0..600).map(|i| pos2((i * 37 % 211) as f32 - 100.0, (i * 53 % 197) as f32 * 0.9 - 80.0));
+        for p in odd.into_iter().chain(spread) {
+            for reach in [side - 1.0, side] {
+                for at in [p, p + egui::vec2(reach, 0.0), p + egui::vec2(-9.0, 11.0)] {
+                    let close = |q: &Pos2| q.distance(at) < reach;
+                    assert_eq!(cells.near(at).any(|q| close(&q)), all.iter().any(close), "{at:?} within {reach}");
+                }
+            }
+            cells.add(p);
+            all.push(p);
+        }
     }
 }
 
