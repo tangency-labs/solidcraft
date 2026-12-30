@@ -93,7 +93,7 @@ pub(super) fn laid(s: &WeldSettings, parts: &[(&str, &Body)], made: &[Body], leg
     for pick in &picks {
         let joint = joint_faces(pick, parts).and_then(|(pair, on)| PassJoint::of(pair, on, parts)).filter(|joint| joint.ring.is_none());
         let (Some(joint), Some(run)) = (joint, quick_fillet(pick, parts, size, face, None)) else { return Ok(None) };
-        runs.push((joint, out_of_parts(vec![run], parts)));
+        runs.push((joint, out_of_parts(vec![run], parts).0));
     }
     let beads: Vec<&Body> = runs.iter().flat_map(|(_, beads)| beads).collect();
     let mut crossed = false;
@@ -140,7 +140,7 @@ pub(super) fn laid(s: &WeldSettings, parts: &[(&str, &Body)], made: &[Body], leg
         before.extend(beads);
     }
     let volume = |bodies: &[Body]| bodies.iter().map(|b| b.volume_at(1e-9)).sum::<Option<f64>>();
-    let whole = crossings_joined(out_of_parts(made.to_vec(), parts));
+    let whole = crossings_joined(out_of_parts(made.to_vec(), parts).0);
     let (Some(want), Some(got)) = (volume(&whole), volume(&passes)) else { return Ok(None) };
     if (got - want).abs() > INSIDE_SHARE * want {
         return Ok(None);
