@@ -10,8 +10,8 @@
 //! ([`crate::drawing_table_paper`]); the notes and revision tags on the sheet itself
 //! ([`crate::drawing_revision_paper`]); then its title block's logos, lines and projection symbol, in
 //! the drawing's projection ([`title_block_paper`]), with its labels and values set on them
-//! ([`title_block_text`]). Within a band, groups paint in the order they join: views by id, their
-//! dimensions, notes and balloons by view and id. A shaded view's group holds its pictures under its lines;
+//! ([`title_block_text`]). Within a band, groups of one sort paint from the top of the sheet down
+//! ([`in_paint_order`]), never by id. A shaded view's group holds its pictures under its lines;
 //! [`build`] draws no pixels: each writer asks for them ([`crate::drawing_picture`]).
 //!
 //! [`build`] draws a sheet at once, each view the one way: its lines worked out centred on the view,
@@ -4105,23 +4105,71 @@ impl Assembly {
         }
     }
 
-    /// The scene with its groups in paint order, checked whole, and its objects in the same order. The
-    /// views' perforation holes join here, the last of all ([`Assembly::add_holes`]).
+    /// The scene with its groups in paint order ([`in_paint_order`]), checked whole, and its objects in
+    /// the same order. The views' perforation holes join here, the last of all ([`Assembly::add_holes`]).
     #[allow(clippy::type_complexity)]
     fn finish(mut self) -> Result<(Scene, Vec<ViewState>, Vec<SheetObject>, Vec<DimensionState>, Vec<NoteState>, Vec<BalloonState>)> {
         self.add_holes();
         let mut scene = self.scene;
-        scene.groups = in_paint_order(self.groups);
+        let (groups, objects) = in_paint_order(self.groups, self.objects, &scene.fonts);
+        scene.groups = groups;
         scene.validate().map_err(|e| bad(CMD, e.to_string()))?;
-        Ok((scene, self.states, in_paint_order(self.objects), self.dimensions, self.notes, self.balloons))
+        Ok((scene, self.states, objects, self.dimensions, self.notes, self.balloons))
     }
 }
 
-/// `joined` without its bands, band by band. The sort is stable, so what shares a band keeps the
-/// order it joined in.
-fn in_paint_order<T>(mut joined: Vec<(u8, T)>) -> Vec<T> {
-    joined.sort_by_key(|(band, _)| *band);
-    joined.into_iter().map(|(_, one)| one).collect()
+/// What paints together inside a band, lowest first, as the sheet adds it: the views' dimensions,
+/// notes and balloons, then their marks, their centre lines and their labels; tables, then fills;
+/// the sheet's own notes, then its sketches and its symbols. None for what already stands in an order
+/// that doesn't hang on ids: the borders, the title block, and the views ([`paint_by_position`]).
+fn turn_in_band(kind: ObjectKind) -> Option<u8> {
+    match kind {
+        ObjectKind::SheetBorder | ObjectKind::DrawingBorder | ObjectKind::View | ObjectKind::TitleBlock | ObjectKind::Provenance => None,
+        ObjectKind::SheetImage
+        | ObjectKind::Dimension
+        | ObjectKind::Note
+        | ObjectKind::Balloon
+        | ObjectKind::RevisionTag
+        | ObjectKind::PartsList
+        | ObjectKind::RevisionTable => Some(0),
+        ObjectKind::CentreMark | ObjectKind::FeatureFrame | ObjectKind::DatumFeature | ObjectKind::WeldAnnotation | ObjectKind::Fill => Some(1),
+        ObjectKind::CentreLine | ObjectKind::Sketch => Some(2),
+        ObjectKind::ViewLabel | ObjectKind::PlacedSymbol => Some(3),
+    }
+}
+
+/// `groups` and `objects` without their bands, band by band, and inside a band by
+/// [`turn_in_band`]. What has one turn paints from the top of the sheet down, then left to right, and
+/// by what it draws where two fill one box. The sheet's records arrive in id order, and ids are
+/// random: the same drawing made twice would otherwise export two different files (#30857). An object
+/// goes where its group does, as a pick takes the last of equal ones, which is the one painted last.
+fn in_paint_order(groups: Vec<(u8, Group)>, mut objects: Vec<(u8, SheetObject)>, fonts: &[Font]) -> (Vec<Group>, Vec<SheetObject>) {
+    let mut placed: Vec<(u8, Option<(u8, Aabb2)>, Group)> =
+        groups.into_iter().map(|(band, group)| (band, turn_in_band(group.kind).map(|turn| (turn, group_bounds(&group, fonts))), group)).collect();
+    let drawn = |group: &Group| serde_json::to_string(&(group.kind, &group.items)).unwrap_or_default();
+    // Stable, so what has no turn, and what draws the same, keeps the order it joined in.
+    placed.sort_by(|(band_a, at_a, a), (band_b, at_b, b)| {
+        band_a.cmp(band_b).then_with(|| match (at_a, at_b) {
+            (Some((turn_a, p)), Some((turn_b, q))) => turn_a
+                .cmp(turn_b)
+                .then_with(|| q.max.y.total_cmp(&p.max.y))
+                .then_with(|| p.min.x.total_cmp(&q.min.x))
+                .then_with(|| q.min.y.total_cmp(&p.min.y))
+                .then_with(|| p.max.x.total_cmp(&q.max.x))
+                .then_with(|| drawn(a).cmp(&drawn(b))),
+            (at_a, at_b) => at_a.is_some().cmp(&at_b.is_some()),
+        })
+    });
+    let groups: Vec<Group> = placed.into_iter().map(|(.., group)| group).collect();
+    let mut places = std::collections::HashMap::with_capacity(groups.len());
+    for (at, group) in groups.iter().enumerate() {
+        places.entry((group.object, group.kind)).or_insert(at);
+    }
+    objects.sort_by_key(|(band, object)| {
+        let turn = turn_in_band(object.kind);
+        (*band, turn, turn.and_then(|_| places.get(&(object.object, object.kind)).copied()))
+    });
+    (groups, objects.into_iter().map(|(_, object)| object).collect())
 }
 
 /// An object on the sheet with the paint band of its group, drawn `of` a view or the sheet.
