@@ -230,7 +230,15 @@ fn measurement_axis_distances_follow_the_upstream_centre_min_and_max_choices() {
     h.call("ui.view", json!({"view":"fit"}));
     let measured = result(&h).clone();
     assert!((measured["center_distance"].as_f64().unwrap() - 50.).abs() < 1e-8);
-    assert!(measured["distance_mm"].as_f64().unwrap() < 50. && measured["max"].as_f64().unwrap() > 50.);
+    // 50 - 3 - 5 and 50 + 3 + 5 along the line through the centres, (0.6, 0.8): the components shown
+    // are those of the length shown (#41441).
+    for (distance, from, to, length) in [("distance_mm", "from", "to", 42.), ("max", "max_from", "max_to", 58.)] {
+        assert!((measured[distance].as_f64().unwrap() - length).abs() < 1e-8);
+        for (index, part) in [(0, 0.6), (1, 0.8), (2, 0.)] {
+            let delta = measured[to][index].as_f64().unwrap() - measured[from][index].as_f64().unwrap();
+            assert!((delta - length * part).abs() < 1e-8, "{distance}: {measured}");
+        }
+    }
 
     for (label, distance, from, to) in [
         ("Center to center", "center_distance", "center_from", "center_to"),
@@ -248,6 +256,84 @@ fn measurement_axis_distances_follow_the_upstream_centre_min_and_max_choices() {
         assert!(texts.contains(&crate::prefs::show_mm(&h.app, measured[distance].as_f64().unwrap(), 1)));
         assert_eq!(*result(&h), measured, "changing the displayed distance must retain upstream measurement results");
     }
+}
+
+#[test]
+fn measure_shows_signed_part_offsets_on_request_without_replacing_world_distances() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.preferences.language = "en".into();
+    h.app.preferences.length_decimals = 3;
+    h.call("ui.resize", json!({"width":1280,"height":720}));
+    let made = h.app.run("component.create", json!({"name":"Plate","grounded":false})).unwrap();
+    h.app.run("solid.box", json!({"length":20,"width":12,"height":4,"corner":[-10,-6,0],"body_name":"Block"})).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence":made["occurrence"],"axis":[0,1,0],"angle":"30 deg","capture":true})).unwrap();
+    let world = h.app.session.world_state().unwrap();
+    let body = world.body("Block").unwrap();
+    h.call("ui.view", json!({"view":"fit"}));
+    h.app.session.selection = [[2., 0., 2. * 3f64.sqrt()], [0., 0., 0.]]
+        .into_iter()
+        .map(|p| {
+            let point = cad_values::Vec3::from(p);
+            let index = solidcraft_engine::doc::appearance::face_index_at(body, point).unwrap();
+            Sel::Face { body: "Block".into(), index, point }
+        })
+        .collect();
+    h.app.start("inspect.measure");
+    let before = result(&h).clone();
+    check_plate_readout(&mut h, "world", false);
+    h.step(&json!({"click":{"handle":"measure:part_axes"}})).unwrap();
+    check_plate_readout(&mut h, "part", true);
+    assert_eq!(*result(&h), before);
+    h.call("ui.resize", json!({"width":960,"height":600}));
+    check_plate_readout(&mut h, "small", true);
+    h.step(&json!({"click":{"handle":"measure:part_axes"}})).unwrap();
+    h.frames(3);
+    assert!(crate::scenario::rect_of("dialog:report:part_z").is_none());
+    assert!(crate::scenario::rect_of("dialog:column:measure_results:Value").is_some());
+}
+
+fn check_plate_readout(h: &mut Harness, name: &str, local: bool) {
+    use crate::scenario::rect_of;
+    let save = |h: &mut Harness, suffix: &str| {
+        if let Ok(dir) = std::env::var("SOLIDCRAFT_PART_AXES_EVIDENCE") {
+            h.picture().save(std::path::Path::new(&dir).join(format!("{name}{suffix}.png"))).unwrap();
+        }
+    };
+    h.frames(5);
+    save(h, "");
+    assert_eq!(rect_of("dialog:report:part_z").is_some(), local);
+    if !local {
+        assert!(rect_of("dialog:column:measure_results:Value").is_some());
+        return;
+    }
+    let body = rect_of("dialog:body:viewport").unwrap();
+    let scroll = |h: &mut Harness, delta: f32| {
+        let at = body.center();
+        h.call("ui.scroll", json!({"x":at.x,"y":at.y,"delta":delta}));
+        h.frames(28);
+        h.call("ui.move", json!({"x":5,"y":5}));
+        h.frames(3);
+    };
+    for (first, last, suffix) in [("distance", "ΔZ", "-world"), ("part_frame", "part_z", "-part")] {
+        let cell = |key: &str| rect_of(&format!("dialog:report:{key}")).unwrap();
+        scroll(h, body.center().y - cell(first).union(cell(last)).center().y);
+        save(h, suffix);
+        // Check the text inside the actual scroll viewport at this window size.
+        let visible = |label: &str| {
+            h.shapes.iter().any(|s| {
+                matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == label
+                && s.clip_rect.intersect(body).contains(t.pos + t.galley.size() * 0.5))
+            })
+        };
+        let expected =
+            if first == "distance" { ["World ΔX", "2.000 mm", "3.464 mm", "4.000 mm"] } else { ["Part ΔX", "Part ΔY", "Part ΔZ", "-4.000 mm"] };
+        for label in expected {
+            assert!(visible(label), "{name} {suffix}: {label} in {body:?}");
+        }
+        assert!(!visible("-0.000 mm"));
+    }
+    scroll(h, 1000.);
 }
 
 #[test]
@@ -933,6 +1019,378 @@ fn spacing_evidence(h: &mut Harness, name: &str) {
             std::fs::create_dir_all(&dir).unwrap();
             image.save(std::path::Path::new(&dir).join(name)).unwrap();
         }
+    }
+}
+
+/// The design of #39287 with Measure open on it: a plate 60 × 40 × 10 with a ⌀10 hole at [20, 20],
+/// a ⌀9.8 pin in the hole and a stop 0.3 mm from the plate's side.
+fn plate_pin_and_stop() -> Harness {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.preferences.length_decimals = 3;
+    h.app.set_origin_shown(false);
+    for (id, params) in [
+        ("solid.box", json!({"length": 60, "width": 40, "height": 10, "body_name": "Plate", "name": "Plate"})),
+        ("solid.cylinder", json!({"diameter": 10, "height": 10, "base": [20, 20, 0], "operation": "cut", "targets": ["Plate"], "name": "Hole"})),
+        ("solid.cylinder", json!({"diameter": 9.8, "height": 20, "base": [20, 20, -5], "operation": "new_body", "body_name": "Pin", "name": "Pin"})),
+        (
+            "solid.box",
+            json!({"corner": [60.3, 0, 0], "length": 10, "width": 40, "height": 10, "operation": "new_body", "body_name": "Stop", "name": "Stop"}),
+        ),
+    ] {
+        h.app.run(id, params).unwrap();
+    }
+    h.app.start("inspect.measure");
+    h.call("ui.view", json!({"view": "iso"}));
+    h.call("ui.view", json!({"view": "fit"}));
+    h
+}
+
+/// The issue's three measurements, kept by the command.
+fn keep_the_three(h: &mut Harness) {
+    let face = |body: &str, at: [f64; 3]| json!({"type": "face", "body": body, "at": at});
+    for (name, value, items) in [
+        ("Pin gap", "distance", json!([face("Pin", [24.9, 20.0, 5.0]), face("Plate", [25.0, 20.0, 5.0])])),
+        ("Stop gap", "distance", json!([face("Plate", [60.0, 20.0, 5.0]), face("Stop", [60.3, 20.0, 5.0])])),
+        ("Pin diameter", "diameter", json!([face("Pin", [24.9, 20.0, 5.0])])),
+    ] {
+        h.app.run("measurement.add", json!({"name": name, "value": value, "items": items})).unwrap();
+    }
+    crate::kept_measurements::settle(h);
+}
+
+fn pick(h: &mut Harness, sel: Sel) {
+    let mut d = h.app.dialog.take().unwrap();
+    d.pick(&h.app.session, sel);
+    h.app.dialog = Some(d);
+    // The form rolls to its buttons.
+    h.frames(30);
+}
+
+/// Pick the face of `body` that `at` is on.
+fn pick_face(h: &mut Harness, body: &str, at: [f64; 3]) {
+    let point = cad_values::Vec3::from(at);
+    let index = {
+        let st = crate::open_meshing::session_world(&h.app.session);
+        solidcraft_engine::doc::appearance::face_index_at(st.body(body).unwrap(), point).unwrap()
+    };
+    pick(h, Sel::Face { body: body.into(), index, point });
+}
+
+#[track_caller]
+fn press(h: &mut Harness, handle: &str) {
+    if let Err(e) = h.step(&json!({"click": {"handle": handle}})) {
+        panic!("{handle}: {e}");
+    }
+    // Two presses in a row are two clicks, not a double-click.
+    h.frames(30);
+}
+
+/// The kept measurements as the design has them: each one's name and what it measures.
+fn kept_in_design(h: &Harness) -> Vec<(String, String)> {
+    h.app.session.doc.measurements.iter().map(|m| (m.name.clone(), m.value.clone())).collect()
+}
+
+#[track_caller]
+fn assert_painted(h: &mut Harness, wanted: &[&str], unwanted: &[&str]) {
+    let text = painted_text(h);
+    for want in wanted {
+        assert!(text.iter().any(|s| s == want), "{want}: {text:?}");
+    }
+    for not in unwanted {
+        assert!(!text.iter().any(|s| s.contains(not)), "{not}: {text:?}");
+    }
+}
+
+/// Keep saves what its row shows (#39287): each value of the items picked, and of the pair.
+#[test]
+fn keep_saves_the_value_of_its_row_with_the_design() {
+    let mut h = plate_pin_and_stop();
+    pick_face(&mut h, "Pin", [24.9, 20.0, 5.0]);
+    pick_face(&mut h, "Plate", [25.0, 20.0, 5.0]);
+    let r = result(&h).clone();
+    let undo = h.app.session.undo.len();
+    let rows = [
+        ("measure_item_0_0", "diameter", "Diameter 1", &r["items"][0]["diameter"]),
+        ("measure_item_0_1", "radius", "Radius 1", &r["items"][0]["radius"]),
+        ("measure_item_1_0", "diameter", "Diameter 2", &r["items"][1]["diameter"]),
+        ("measure_item_1_3", "area", "Area 1", &r["items"][1]["area_mm2"]),
+        ("center_distance", "center_distance", "Centre distance 1", &r["center_distance"]),
+        ("distance_mm", "distance", "Distance 1", &r["distance_mm"]),
+        ("max", "max_distance", "Farthest distance 1", &r["max"]),
+    ];
+    for (i, (row, value, name, number)) in rows.into_iter().enumerate() {
+        press(&mut h, &format!("measure:keep:{row}"));
+        assert_eq!(kept_in_design(&h).last(), Some(&(name.to_owned(), value.to_owned())), "{row}: {:?}", h.app.status);
+        assert_eq!(h.app.session.undo.len(), undo + i + 1, "one undo step each");
+        let list = h.app.run("measurement.list", json!({})).unwrap();
+        let kept = &list["measurements"][i];
+        let got = kept["mm"].as_f64().or_else(|| kept["mm2"].as_f64()).unwrap();
+        assert!((got - number.as_f64().unwrap()).abs() < 1e-6, "{row}: {kept}, not {number}");
+    }
+    assert!(h.app.status.as_ref().is_some_and(|(text, ..)| text == "Kept as Farthest distance 1"), "{:?}", h.app.status);
+    // A round face's circumference and a pair's offsets are no values a design keeps.
+    for row in ["measure_item_0_2", "ΔX", "ΔY", "ΔZ"] {
+        assert!(crate::scenario::handle_at(&format!("measure:keep:{row}")).is_none(), "{row}");
+    }
+    crate::kept_measurements::settle(&mut h);
+    assert_painted(&mut h, &["KEPT (7)", "Distance 1", "0.100 mm"], &["Updating"]);
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(h.app.session.doc.measurements.len(), 6);
+
+    // An angle between flat faces, and an edge's length.
+    pick_face(&mut h, "Plate", [50.0, 30.0, 10.0]);
+    pick_face(&mut h, "Plate", [60.0, 20.0, 5.0]);
+    press(&mut h, "measure:keep:angle");
+    assert_eq!(kept_in_design(&h).last(), Some(&("Angle 1".to_owned(), "angle".to_owned())));
+    let point = cad_values::Vec3::new(30.0, 0.0, 10.0);
+    let index = {
+        let st = crate::open_meshing::session_world(&h.app.session);
+        let mesh = st.body("Plate").unwrap().mesh();
+        mesh.edges.iter().position(|e| e.windows(2).any(|w| point.dist_to_segment(w[0], w[1]) < 1e-6)).unwrap()
+    };
+    pick(&mut h, Sel::Edge { body: "Plate".into(), index, point });
+    press(&mut h, "measure:keep:measure_item_0_0");
+    assert_eq!(kept_in_design(&h).last(), Some(&("Length 1".to_owned(), "length".to_owned())));
+    crate::kept_measurements::settle(&mut h);
+    assert_painted(&mut h, &["90.000°", "60.000 mm"], &[]);
+}
+
+/// A row whose picks a design has no lasting way back to has its Keep off, and says why.
+#[test]
+fn keep_is_off_and_says_why_for_what_a_design_cant_keep() {
+    let mut h = plate_pin_and_stop();
+    let corner = Sel::Vertex { body: "Plate".into(), point: cad_values::Vec3::new(0.0, 0.0, 10.0) };
+    let plane = Sel::Plane { name: "XY".into(), feature: None };
+    h.app.run("inspect.section", json!({"plane": "XZ", "at": 20})).unwrap();
+    let cut = Sel::CutFace { body: "Plate".into(), plane: 1, point: cad_values::Vec3::new(5.0, 20.0, 5.0) };
+    for (picks, row, why) in [
+        (vec![corner.clone()], "measure_item_0_0", "Points can't be kept yet"),
+        (vec![plane.clone()], "measure_item_0_0", "Planes, axes and construction points can't be kept yet"),
+        (vec![cut.clone()], "measure_item_0_0", "The cut face of a section can't be kept"),
+        (vec![plane.clone(), cut], "distance", "Planes, axes and construction points can't be kept yet"),
+        (vec![corner, plane], "distance", "Points can't be kept yet"),
+    ] {
+        press(&mut h, "measure:spacing");
+        press(&mut h, "measure:spacing");
+        let mut d = h.app.dialog.take().unwrap();
+        crate::dialogs::clear_input(&mut d, 0);
+        h.app.dialog = Some(d);
+        for sel in picks {
+            pick(&mut h, sel);
+        }
+        let handle = format!("measure:keep:{row}");
+        press(&mut h, &handle);
+        assert!(h.app.session.doc.measurements.is_empty(), "{handle} keeps nothing");
+        h.step(&json!({"move": {"handle": handle}})).unwrap();
+        h.frames(60);
+        let text = painted_text(&mut h);
+        assert!(text.iter().any(|s| s.contains(why)), "{why}: {text:?}");
+        h.call("ui.move", json!({"x": 5, "y": 5}));
+    }
+}
+
+/// The list measures the design as it is, beside the window's thread: until a number is in, the
+/// row says it is updating, and one that can't be measured says why. An old number never shows.
+#[test]
+fn the_kept_list_measures_again_beside_the_window_and_shows_no_old_number() {
+    let mut h = plate_pin_and_stop();
+    keep_the_three(&mut h);
+    let three = ["KEPT (3)", "Pin gap", "Stop gap", "Pin diameter"];
+    assert_painted(&mut h, &[&three[..], &["0.100 mm", "0.300 mm", "9.800 mm"]].concat(), &["Updating"]);
+
+    let held = crate::kept_measurements::hold(&h);
+    {
+        let _wait = held.lock().unwrap();
+        h.app.run("timeline.edit", json!({"feature": "Pin", "set": {"radius": "4.8"}})).unwrap();
+        h.frames(4);
+        assert_painted(&mut h, &["Updating"], &["0.100 mm", "0.300 mm", "9.800 mm", "0.200 mm"]);
+    }
+    crate::kept_measurements::settle(&mut h);
+    assert_painted(&mut h, &["0.200 mm", "0.300 mm", "9.600 mm"], &["Updating", "0.100 mm", "9.800 mm"]);
+
+    h.app.run("timeline.suppress", json!({"features": ["Pin"], "suppressed": true})).unwrap();
+    crate::kept_measurements::settle(&mut h);
+    assert_painted(&mut h, &["Not now", "0.300 mm"], &["0.200 mm", "9.600 mm", "Lost"]);
+    let text = painted_text(&mut h);
+    assert!(text.iter().any(|s| s.contains("`Pin`") && s.contains("suppressed")), "{text:?}");
+    h.app.run("timeline.suppress", json!({"features": ["Pin"], "suppressed": false})).unwrap();
+    crate::kept_measurements::settle(&mut h);
+    assert_painted(&mut h, &["0.200 mm", "9.600 mm"], &["Not now"]);
+
+    h.app.run("timeline.delete", json!({"features": ["Pin"]})).unwrap();
+    crate::kept_measurements::settle(&mut h);
+    assert_painted(&mut h, &["Lost", "0.300 mm"], &["0.200 mm", "9.600 mm"]);
+    let text = painted_text(&mut h);
+    assert!(text.iter().any(|s| s.contains("`Pin`") && s.contains("no longer exists")), "{text:?}");
+
+    // A face comes nearest a whole body where their exact surfaces do: 60.3 - 60.
+    let items = json!([{"type": "face", "body": "Plate", "at": [60, 20, 5]}, {"type": "body", "body": "Stop"}]);
+    h.app.run("measurement.add", json!({"name": "To the stop", "value": "distance", "items": items})).unwrap();
+    crate::kept_measurements::settle(&mut h);
+    assert_painted(&mut h, &["KEPT (4)", "To the stop", "0.300 mm"], &["About 0.300 mm"]);
+    let text = painted_text(&mut h);
+    assert_eq!(text.iter().filter(|s| *s == "0.300 mm").count(), 2, "Stop gap and To the stop: {text:?}");
+
+    // A number read off the display mesh is only about right, as the farthest points of these two
+    // are, from the plate's corner [60, 0, 0] to the stop's [70.3, 40, 10]: √(10.3² + 40² + 10²).
+    h.app.run("measurement.add", json!({"name": "Across the stop", "value": "max_distance", "items": items})).unwrap();
+    crate::kept_measurements::settle(&mut h);
+    assert_painted(&mut h, &["KEPT (5)", "Across the stop", "About 42.498 mm"], &[]);
+}
+
+/// A part that shows away from where the design has it (an exploded view, a motion being previewed)
+/// is measured where it shows, as the results above the list are.
+#[test]
+fn kept_measurements_are_read_where_the_parts_show() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    for (id, params) in [
+        ("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Base"})),
+        ("component.create", json!({"name": "Part"})),
+        ("solid.box", json!({"corner": [20, 0, 0], "length": 10, "width": 10, "height": 10, "operation": "new_body", "body_name": "Cube"})),
+        ("component.activate", json!({"component": "root"})),
+    ] {
+        h.app.run(id, params).unwrap();
+    }
+    let face = |body: &str, x: f64| json!({"type": "face", "body": body, "at": [x, 5.0, 5.0]});
+    h.app.run("measurement.add", json!({"value": "distance", "items": [face("Base", 10.0), face("Cube", 20.0)]})).unwrap();
+    h.app.start("inspect.measure");
+    crate::kept_measurements::settle(&mut h);
+    assert_painted(&mut h, &["Distance 1", "10.00 mm"], &[]);
+    let (id, mut pose) = h.app.session.doc.occurrences.first().map(|o| (o.id, o.transform)).unwrap();
+    pose[3][0] += 5.0;
+    h.app.session.drag_preview = Some(solidcraft_engine::DragPreview { design: h.app.session.doc.clone(), moves: [(id, pose)].into() });
+    crate::kept_measurements::settle(&mut h);
+    assert_painted(&mut h, &["15.00 mm"], &["10.00 mm"]);
+    h.app.session.drag_preview = None;
+    crate::kept_measurements::settle(&mut h);
+    assert_painted(&mut h, &["10.00 mm"], &["15.00 mm"]);
+}
+
+/// Nothing is measured while nobody looks: not with the list folded, and not once Measure is closed.
+#[test]
+fn kept_measurements_are_measured_only_while_their_list_is_open() {
+    let mut h = plate_pin_and_stop();
+    keep_the_three(&mut h);
+    let held = crate::kept_measurements::hold(&h);
+    let _wait = held.lock().unwrap();
+    let change = |h: &mut Harness, radius: &str| {
+        h.app.run("timeline.edit", json!({"feature": "Pin", "set": {"radius": radius}})).unwrap();
+        h.frames(3);
+        crate::kept_measurements::measuring(h)
+    };
+    assert!(change(&mut h, "4.8"), "open: it measures");
+    press(&mut h, "dialog:section:Kept (3)");
+    assert!(!crate::kept_measurements::measuring(&h), "folded, a measuring that runs stops");
+    assert_painted(&mut h, &["KEPT (3)"], &["Pin gap", "Updating"]);
+    assert!(!change(&mut h, "4.7"), "folded");
+    press(&mut h, "dialog:section:Kept (3)");
+    assert!(crate::kept_measurements::measuring(&h), "open again");
+    h.app.dialog = None;
+    h.frames(2);
+    assert!(!crate::kept_measurements::measuring(&h), "closed");
+    assert!(!change(&mut h, "4.6"), "closed");
+}
+
+/// The list picks, renames, measures something else and deletes, each by its command and one undo
+/// step, and lights what the picked one measures.
+#[test]
+fn a_kept_measurement_is_lit_renamed_picked_again_and_deleted_from_its_list() {
+    let mut h = plate_pin_and_stop();
+    keep_the_three(&mut h);
+    let ids: Vec<String> = h.app.session.doc.measurements.iter().map(|m| m.id.to_string()).collect();
+    let bodies = |h: &Harness| -> Vec<String> {
+        let mut lit: Vec<String> =
+            h.app.highlighted().iter().filter_map(|s| if let Sel::Face { body, .. } = s { Some(body.clone()) } else { None }).collect();
+        lit.sort();
+        lit.dedup();
+        lit
+    };
+    pick_face(&mut h, "Stop", [70.3, 20.0, 5.0]);
+    assert_eq!(bodies(&h), ["Stop"], "the window's own pick");
+    press(&mut h, &format!("dialog:list:kept_{}", ids[0]));
+    assert_eq!(bodies(&h), ["Pin", "Plate"], "what the measurement picked in the list measures");
+    press(&mut h, &format!("dialog:list:kept_{}", ids[0]));
+    assert_eq!(bodies(&h), ["Stop"], "clicked again, it is let go");
+    press(&mut h, &format!("dialog:list:kept_{}", ids[0]));
+    pick_face(&mut h, "Plate", [60.0, 20.0, 5.0]);
+    assert_eq!(bodies(&h), ["Plate", "Stop"], "another pick is about something else");
+
+    // Rename.
+    press(&mut h, &format!("dialog:list:kept_{}", ids[0]));
+    let undo = h.app.session.undo.len();
+    press(&mut h, "measure:kept_name");
+    h.step(&json!({"key": "A", "cmd": true})).unwrap();
+    h.step(&json!({"text": "Gap at the pin"})).unwrap();
+    press(&mut h, "measure:kept_rename");
+    assert_eq!(kept_in_design(&h)[0].0, "Gap at the pin", "{:?}", h.app.status);
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+    assert_painted(&mut h, &["Gap at the pin", "0.100 mm"], &["Updating"]);
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(kept_in_design(&h)[0].0, "Pin gap");
+    crate::kept_measurements::settle(&mut h);
+
+    // Its pin is gone: what is left stays picked, and the stop takes the pin's place.
+    h.app.run("timeline.delete", json!({"features": ["Pin"]})).unwrap();
+    crate::kept_measurements::settle(&mut h);
+    press(&mut h, &format!("dialog:list:kept_{}", ids[1]));
+    press(&mut h, &format!("dialog:list:kept_{}", ids[0]));
+    press(&mut h, "measure:kept_pick_again");
+    assert_eq!(measure_picks(&h), 1, "the plate's wall is still there");
+    let undo = h.app.session.undo.len();
+    press(&mut h, "measure:kept_use");
+    assert_eq!(h.app.session.undo.len(), undo, "a distance is of two things");
+    pick_face(&mut h, "Stop", [60.3, 20.0, 5.0]);
+    press(&mut h, "measure:kept_use");
+    assert_eq!(h.app.session.undo.len(), undo + 1, "{:?}", h.app.status);
+    assert_eq!(h.app.session.doc.measurements[0].id.to_string(), ids[0], "the same measurement");
+    crate::kept_measurements::settle(&mut h);
+    let list = h.app.run("measurement.list", json!({})).unwrap();
+    let number = list["measurements"][0]["mm"].as_f64().unwrap();
+    // From the hole's wall at x = 25 to the stop's side at x = 60.3.
+    assert!((number - 35.3).abs() < 1e-6, "{}", list["measurements"][0]);
+    assert_painted(&mut h, &["Pin gap", "35.300 mm"], &[]);
+
+    // Delete, and undo. A double-click deletes the one it is on, not the next one as well.
+    press(&mut h, &format!("dialog:list:kept_{}", ids[0]));
+    h.step(&json!({"click": {"handle": format!("measure:delete:kept_{}", ids[1])}, "double": true})).unwrap();
+    h.frames(30);
+    assert_eq!(kept_in_design(&h).iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["Pin gap", "Pin diameter"]);
+    h.app.run("edit.undo", json!({})).unwrap();
+    crate::kept_measurements::settle(&mut h);
+    assert_painted(&mut h, &["KEPT (3)", "Stop gap", "0.300 mm"], &[]);
+}
+
+/// With another row picked in the list, the view lights what that one measures from the first
+/// frame on, never what the row before measured.
+#[test]
+fn picking_another_kept_measurement_lights_it_at_once() {
+    let mut h = plate_pin_and_stop();
+    keep_the_three(&mut h);
+    let ids: Vec<_> = h.app.session.doc.measurements.iter().map(|m| m.id).collect();
+    let lit = |h: &Harness| -> Vec<String> {
+        let faces = h.app.highlighted().into_iter().filter_map(|s| if let Sel::Face { body, .. } = s { Some(body) } else { None });
+        faces.collect::<std::collections::BTreeSet<_>>().into_iter().collect()
+    };
+    let bodies = [["Pin", "Plate"], ["Plate", "Stop"]];
+    press(&mut h, &format!("dialog:list:kept_{}", ids[0]));
+    assert_eq!((crate::kept_measurements::chosen(&h), lit(&h)), (Some(ids[0]), bodies[0].map(String::from).to_vec()));
+    for next in [1, 0] {
+        let row = json!({"handle": format!("dialog:list:kept_{}", ids[next])});
+        h.step(&json!({"move": row})).unwrap();
+        let [x, y] = h.at(&row).unwrap();
+        let pos = egui::pos2(x as f32, y as f32);
+        let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        let mut events = vec![vec![button(true)], vec![button(false)], vec![], vec![], vec![]];
+        for (i, events) in events.drain(..).enumerate() {
+            h.frame_with(events);
+            let now = crate::kept_measurements::chosen(&h).unwrap();
+            let which = usize::from(now == ids[1]);
+            assert_eq!(lit(&h), bodies[which], "frame {i} with measurement {which} picked");
+        }
+        assert_eq!(crate::kept_measurements::chosen(&h), Some(ids[next]));
+        h.frames(30);
     }
 }
 

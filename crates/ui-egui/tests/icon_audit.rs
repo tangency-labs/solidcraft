@@ -539,6 +539,11 @@ fn main_design_part() -> BTreeMap<String, bool> {
         click(&mut h, handle);
         h.frames(3);
         collect(&mut h, surface, &mut requested);
+        if handle == "nav:slot:visual_style" {
+            click(&mut h, "nav:style:tangent_edges");
+            h.frames(3);
+            collect(&mut h, "navigation tangent edges", &mut requested);
+        }
         click(&mut h, handle);
     }
 
