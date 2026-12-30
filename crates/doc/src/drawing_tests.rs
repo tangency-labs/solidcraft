@@ -130,6 +130,7 @@ pub(crate) fn plate() -> Drawing {
             first_end: None,
             second_end: None,
             extension_from_point: false,
+            extension_beside_round: false,
         })]);
     }
     let id = d.allocate_id(&mut id_source).unwrap();
@@ -2905,13 +2906,17 @@ fn a_new_drawings_dates_are_iso_and_an_older_ones_follow_the_computer() {
 
     let mut older = new;
     // As a build just before the change saved it: format 35, with the other changes of format 36 in
-    // its list, so this one alone runs as it opens.
+    // its list, so this one alone of them runs as it opens (and the later ones: #44296's marks the
+    // linear and the length dimension).
     older["format"] = json!(DRAWING.format_string(35));
     older["format_pending"] = json!(["alternate-unit", "centre-lines-catch-up", "paper-text-messages", "start-alignment"]);
     let opened = read(&older).unwrap();
     let mut expected = d.clone();
     expected.dates = DateFormat::Computer;
-    assert_eq!(opened, expected, "its dates' format alone, each row's date as it was");
+    for one in expected.dimensions.iter_mut().filter(|one| !matches!(one.kind, DimensionKind::Angle { .. })) {
+        Arc::make_mut(one).extension_beside_round = true;
+    }
+    assert_eq!(opened, expected, "its dates' format, each row's date as it was");
     assert_eq!(read(&file(&opened)).unwrap(), opened, "and keeps it");
     older["dates"] = json!("day_month_year_dot");
     assert_eq!(read(&older).unwrap().dates, DateFormat::DayMonthYearDot);

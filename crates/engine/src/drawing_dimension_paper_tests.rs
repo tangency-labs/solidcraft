@@ -38,6 +38,7 @@ fn dimension(kind: DimensionKind, offset_mm: f64, text: TextPlace) -> Dimension 
         from_model: None,
         tolerance_from: None,
         extension_from_point: false,
+        extension_beside_round: false,
     }
 }
 
@@ -2637,6 +2638,45 @@ fn an_extension_line_starts_past_a_visible_edge_in_line_and_not_a_hidden_or_thin
     for (what, lines) in not_in_line {
         let got = starts(lines);
         assert!(same_points(&got, &from(1.0)), "{what}: {got:?}");
+    }
+}
+
+/// At a rounded corner an extension line starts a gap past the place where the round is a gap aside
+/// (#44296): a riser 30 high from (0, 0), its line 20 to its right, and at its foot a round of 15 that
+/// leaves along the x axis. By hand 15 cos t = 14 there, sqrt(15² - 14²) = 5.385 out, so the line starts
+/// at 6.385 and not at 1. Turned 30 degrees it is the same. A dimension from an older drawing, a hidden
+/// round, and a dimension line only 4 out, beside the round, keep the start at 1.
+#[test]
+fn an_extension_line_starts_past_the_round_of_a_corner() {
+    let fonts = PaperFonts::new("", "en", true);
+    let wide = LineKind::Visible.width_mm(LineGroup::DEFAULT);
+    let hidden = solidcraft_geom::paper::Dashes { lengths_mm: vec![3.0, 1.5], phase_mm: 0.0 };
+    let foot = |d: &Dimension, degrees: f64, pattern| {
+        let (sin, cos) = solidcraft_doc::drawing::view::turn_sin_cos(degrees);
+        let turned = |x: f64, y: f64| Vec2::new(cos * x - sin * y, sin * x + cos * y);
+        let top = turned(0.0, 30.0);
+        let r = read(&[[0.0, 0.0], [top.x, top.y]], "30.00");
+        let round = Seg2::Arc { center: turned(0.0, -15.0), radius: 15.0, start: PI / 2.0 + degrees.to_radians(), sweep: -PI / 2.0 };
+        let lines = one_stroke(round, wide, pattern);
+        let shape = ViewShape { boundary: None, lines: Some(&lines), neighbours: &[], centre_strokes: &[] };
+        let ends = [EndStyle::default(); 2];
+        let on =
+            paper_group(d, &r, &view_at("1:1"), degrees, None, LineGroup::DEFAULT, ends, TextDirection::Aligned, &fonts, shape, TEXT_MM).unwrap();
+        let starts = extension_starts(&on);
+        assert_eq!(starts.len(), 2, "{starts:?}");
+        // The foot is at the origin, so its line's start is as far out as it is from there.
+        starts.iter().map(|p| p.dist(Vec2::ZERO)).fold(f64::INFINITY, f64::min)
+    };
+    let d = dimension(length(LinearDirection::Aligned), -20.0, TextPlace::Centred);
+    let past = 29.0_f64.sqrt() + 1.0;
+    for degrees in [0.0, 30.0] {
+        let start = foot(&d, degrees, None);
+        assert!((start - past).abs() < 1e-9, "turned {degrees}: {start}");
+    }
+    let older = Dimension { extension_beside_round: true, ..d.clone() };
+    let beside = dimension(length(LinearDirection::Aligned), -4.0, TextPlace::Centred);
+    for (what, start) in [("older", foot(&older, 0.0, None)), ("hidden", foot(&d, 0.0, Some(hidden))), ("beside", foot(&beside, 0.0, None))] {
+        assert!((start - 1.0).abs() < 1e-9, "{what}: {start}");
     }
 }
 

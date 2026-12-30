@@ -2639,8 +2639,9 @@ fn an_overall_size_reads_to_the_tangent_of_a_spherical_cap() {
     let read = run(&mut s, INSPECT, json!({"dimension": added["dimension"]}));
     reads(&read, 7.0, "7.00");
     // The view centres the cap's outline at (200, 150) at 1:1. The tangent is half the
-    // 7 mm width to its right, at mid-height, and the extension line starts a gap above it.
-    let tangent_start = Vec2::new(200.0 + 7.0 / 2.0, 150.0 + GAP_MM);
+    // 7 mm width to its right, at mid-height. The outline, a circle of 10, runs up from there and is
+    // a gap (1) aside sqrt(10² - 9²) further up: the extension line starts a gap above that (#44296).
+    let tangent_start = Vec2::new(200.0 + 7.0 / 2.0, 150.0 + 19.0_f64.sqrt() + GAP_MM);
     let extensions = layout_lines(&read, "extension_lines");
     assert!(extensions.iter().any(|line| line.first().is_some_and(|start| start.dist(tangent_start) < 1e-9)), "{read}");
 }
@@ -7952,6 +7953,26 @@ fn an_extension_from_an_end_with_no_edge_in_line_is_unchanged() {
     let mut starts: Vec<Vec2> = layout_lines(&top, "extension_lines").iter().map(|line| line[0]).collect();
     starts.sort_by(|a, b| a.x.total_cmp(&b.x));
     assert!(same_points(&starts, &[Vec2::new(160.0, 166.0), Vec2::new(230.0, 166.0)], 1e-9), "{top}");
+}
+
+/// #44296's part: a 60 x 40 plate with its corners rounded, from above at 3:2 on (90, 130), its width
+/// between its side faces with its line above. The top of the view is at y 160. With R10 the sides end at
+/// y 145 and the round (15 on paper) is 1 mm aside sqrt(15² - 14²) = 5.385 further up, so each line starts at
+/// 151.385; with R0.76 (1.14 on paper) at 158.86 + sqrt(1.14² - 0.14²) + 1 = 160.991, a gap above the view.
+#[test]
+fn a_width_between_rounded_corners_starts_its_extension_lines_past_the_rounds() {
+    for (radius, y) in [(10.0, 146.0 + 29.0_f64.sqrt()), (0.76, 159.86 + (1.14_f64 * 1.14 - 0.14 * 0.14).sqrt())] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 10}));
+        run(&mut s, "solid.fillet", json!({"edges": [[60, 0, 5], [60, 40, 5], [0, 0, 5], [0, 40, 5]], "radius": radius}));
+        run(&mut s, "drawing.create", json!({"name": "D", "template": "iso-a4-part", "first_sheet_name": "S"}));
+        run(&mut s, "drawing.view.base", json!({"sheet": "S", "view": "top", "scale": "3:2", "position_mm": [90, 130]}));
+        let faces = json!({"faces": {"a": [0, 20, 5], "b": [60, 20, 5], "direction": "horizontal"}});
+        let width = run(&mut s, ADD, json!({"view": "Top", "kind": faces, "offset_mm": 30}));
+        let mut starts: Vec<Vec2> = layout_lines(&width, "extension_lines").iter().map(|line| line[0]).collect();
+        starts.sort_by(|a, b| a.x.total_cmp(&b.x));
+        assert!(same_points(&starts, &[Vec2::new(45.0, y), Vec2::new(135.0, y)], 1e-6), "R{radius}: {width}");
+    }
 }
 
 /// Both ends on edges in line: a slot's floor (the 60 x 40 x 40 block of

@@ -103,6 +103,7 @@ fn measured() -> (Drawing, [u64; 3]) {
             first_end: None,
             second_end: None,
             extension_from_point: false,
+            extension_beside_round: false,
         })]);
     }
     d.validate().unwrap();
@@ -308,6 +309,22 @@ fn an_older_drawings_extension_lines_keep_starting_from_their_points() {
     let saved = older.to_json().unwrap();
     assert_eq!(dim(&mut serde_json::from_str::<Value>(&saved).unwrap(), &ids::encode(linear))["extension_from_point"], json!(true), "{saved}");
     assert_eq!(Drawing::from_json(&saved).unwrap(), older, "and keeps it");
+}
+
+/// A drawing from before extension lines started past a rounded corner's round (#44296) marks its
+/// linear and length dimensions as it opens, but not its angle, so each draws as it did; the mark is
+/// saved and read back. A dimension placed now has none.
+#[test]
+fn an_older_drawings_extension_lines_keep_starting_beside_a_round() {
+    let (d, [linear, length, angle]) = measured();
+    assert!(!d.to_json().unwrap().contains("extension_beside_round"), "a dimension placed now saves no mark");
+    let mut v = file(&d);
+    v["format_pending"] = json!(DRAWING.pending_names().into_iter().filter(|name| name != "dimension-extension-past-round").collect::<Vec<_>>());
+    let older = Drawing::from_json(&v.to_string()).unwrap();
+    let marked = |id| older.dimension(id).unwrap().extension_beside_round;
+    assert_eq!([marked(linear), marked(length), marked(angle)], [true, true, false]);
+    assert!(d.dimensions.iter().chain(&older.dimensions).all(|one| !one.extension_from_point), "no other mark");
+    assert_eq!(Drawing::from_json(&older.to_json().unwrap()).unwrap(), older, "and keeps it");
 }
 
 /// What reading refuses, each rule by name, on both sides of every cap: the view a dimension is
@@ -517,6 +534,7 @@ fn a_radial_dimension_saves_its_edge_and_whether_it_is_a_diameter() {
         first_end: None,
         second_end: None,
         extension_from_point: false,
+        extension_beside_round: false,
     })]);
     d.validate().unwrap();
     let radial_id = ids::encode(id);
@@ -566,6 +584,7 @@ fn a_chain_saves_its_points_in_order_and_keeps_its_rules() {
         first_end: None,
         second_end: None,
         extension_from_point: false,
+        extension_beside_round: false,
     })]);
     d.validate().unwrap();
     let chain_id = ids::encode(id);
@@ -631,6 +650,7 @@ fn a_baseline_set_saves_its_origin_and_targets_and_keeps_its_rules() {
         first_end: None,
         second_end: None,
         extension_from_point: false,
+        extension_beside_round: false,
     };
     d.add_dimensions([Arc::new(dimension)]);
     d.validate().unwrap();
@@ -699,6 +719,7 @@ fn an_ordinate_set_saves_its_origin_and_targets_and_keeps_its_rules() {
         first_end: None,
         second_end: None,
         extension_from_point: false,
+        extension_beside_round: false,
     };
     d.add_dimensions([Arc::new(dimension)]);
     d.validate().unwrap();
@@ -758,6 +779,7 @@ fn a_cylinder_sphere_or_cone_dimension_saves_its_face() {
             first_end: None,
             second_end: None,
             extension_from_point: false,
+            extension_beside_round: false,
         })]);
         d.validate().unwrap();
         let encoded = ids::encode(id);
@@ -920,6 +942,7 @@ fn a_silhouettes_dimension_saves_each_face_and_side() {
         first_end: None,
         second_end: None,
         extension_from_point: false,
+        extension_beside_round: false,
     })]);
     d.validate().unwrap();
     let silhouettes = ids::encode(id);
@@ -1925,6 +1948,7 @@ fn a_line_intersection_point_saves_validates_and_exposes_both_references() {
         first_end: None,
         second_end: None,
         extension_from_point: false,
+        extension_beside_round: false,
         length_format: None,
         alternate_unit: None,
     })]);
@@ -2379,6 +2403,7 @@ fn a_pitch_dimension_saves_its_circle_by_id_and_whether_it_is_a_diameter() {
         first_end: None,
         second_end: None,
         extension_from_point: false,
+        extension_beside_round: false,
     })]);
     d.validate().unwrap();
     let (circle_id, pitch_id) = (ids::encode(circle), ids::encode(id));
@@ -2477,6 +2502,7 @@ fn a_centres_dimension_saves_its_ends_by_id_and_refuses_a_slanted_line() {
         first_end: None,
         second_end: None,
         extension_from_point: false,
+        extension_beside_round: false,
     })]);
     d.validate().unwrap();
     let (mark_id, line_id, centres_id) = (ids::encode(mark), ids::encode(line), ids::encode(id));
@@ -2550,6 +2576,7 @@ fn a_chain_saves_a_centre_point_by_id_and_a_linear_corner_refuses_one() {
         first_end: None,
         second_end: None,
         extension_from_point: false,
+        extension_beside_round: false,
     };
     d.add_dimensions([Arc::new(record)]);
     d.validate().unwrap();
@@ -2607,6 +2634,7 @@ fn a_centre_angle_saves_its_radii_by_circle_and_hole() {
         first_end: None,
         second_end: None,
         extension_from_point: false,
+        extension_beside_round: false,
     })]);
     d.validate().unwrap();
     let (circle_id, angle_id) = (ids::encode(circle), ids::encode(id));
