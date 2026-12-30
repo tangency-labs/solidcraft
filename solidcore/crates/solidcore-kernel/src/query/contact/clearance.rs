@@ -45,6 +45,10 @@
 //! 6. `B` is a part of the base itself, and the square of the distance to every point of the inset of
 //!    `A` is convex over the parameters that hold both ([`super::own_inset`]).
 //!
+//! An inset of a cone or a cylinder is held as one too, not as an offset of its face, so 6 knows no base
+//! for it. Two of them about one axis are told whole by the lines they are made of, before any piece
+//! is cut ([`crate::surface::cone::Cone::clears_about_its_axis`]).
+//!
 //! **Where a net stands in for a definition.** A face's pieces can be those of a net fitted to what the
 //! face is (a blend, a swept wall), with a bound for how far the two lie apart and none for how far
 //! their normals turn. The bound counts in every distance here. But 3 to 6 read the tangent planes of
@@ -409,6 +413,18 @@ impl FaceClearance {
         };
         if apart(from, to, far) {
             return Ok(Clear::Whole);
+        }
+        if let (SurfaceKind::Cone(own), SurfaceKind::Cone(inset)) =
+            (own.surface.kind(), surface.kind())
+        {
+            // (the pieces hold all of the face, so their heights along the axis are its own)
+            let axis = own.rev().position();
+            let up = (self.origin - axis.origin()).dot(axis.z_axis());
+            let (low, high) = from.extent_along(axis.z_axis());
+            let heights = (round_down(low + up), round_up(high + up));
+            if own.clears_about_its_axis(inset, heights, gap) {
+                return Ok(Clear::Whole);
+            }
         }
         // (its net's normals are not its own: module docs)
         let exact = of.face.slack <= 0.0;
@@ -1340,6 +1356,28 @@ mod tests {
         let wall = face_through(&k, &b, Point3::new(0.0, 52.0, 7.0));
         let axis = Point3::new(0.0, 0.0, 35.5);
         let told = own_inset_told(&k, &mut b, wall, (3.0, axis), &[2.997, 3.003]);
+        assert_eq!(told, [Clear::Whole, Clear::Nothing]);
+    }
+
+    /// #39522: the inset of a cone is a cone, not held as an offset of its face. A side that leans out by
+    /// 45 degrees over a height of 20, from a radius of 20, is told from its inset by 6 to a thousandth
+    /// of the wall, and no more than the wall is told. By pieces it takes more than [`MAX_PAIRS`] pairs.
+    #[test]
+    fn a_cone_is_told_from_its_inset_held_as_a_cone() {
+        let mut k = Kernel::default();
+        let inner = 20.0 - 6.0 * 2.0_f64.sqrt();
+        let mut b = create_cone(&mut k, Point3::ZERO, 20.0, 40.0, 20.0).unwrap();
+        let mut inset = create_cone(&mut k, Point3::ZERO, inner, inner + 20.0, 20.0).unwrap();
+        let side = face_through(&k, &b, Point3::new(0.0, 27.0, 7.0));
+        let beside = face_through(&k, &inset, Point3::new(0.0, inner + 7.0, 7.0));
+        let origin = Point3::new(3.0, -2.0, 5.0);
+        let inside = FaceInside::of(&k, &inset, beside, origin).unwrap();
+        assert!(inside.above <= 0.0, "the inset is held as an offset");
+        let ready = FaceClearance::of(&k, &b, side, origin).unwrap();
+        let told = [5.994, 6.003].map(|gap| {
+            let found = ready.proves_inside(&k, &mut b, (&mut inset, &inside), gap);
+            found.unwrap()
+        });
         assert_eq!(told, [Clear::Whole, Clear::Nothing]);
     }
 
