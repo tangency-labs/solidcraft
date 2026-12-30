@@ -337,6 +337,35 @@ print(json.dumps({"results": [opened, *[{} for _ in commands[2:]], {"bodies": [{
             self.assertEqual(compare.run_design(cli, saved, 30)["volume_mm3"], 900.0)
             self.assertEqual(compare.cases_in([d]), [saved])
 
+    def test_a_refused_design_says_which_step_failed(self):
+        fake = """#!/usr/bin/env python3
+import json, sys
+commands = [c["command"] for c in json.load(open(sys.argv[2]))["commands"]]
+opened = {"errors": 0, "warnings": ["Loft1 can't be rebuilt (the wall turns over)", "B came out differently. The body is kept, as the base feature B Saved Model"]}
+if "timeline.use_rebuilt" in commands:
+    print(json.dumps({"results": [opened], "error": "timeline.use_rebuilt: no longer builds `B`"}))
+else:
+    print(json.dumps({"results": [opened, {"bodies": [{"name": "B", "volume_mm3": 1.0, "area_mm2": 1.0, "closed": True}]}]}))
+"""
+        with tempfile.TemporaryDirectory() as d:
+            cli, saved = Path(d) / "cli", Path(d) / "part.sc"
+            cli.write_text(fake)
+            cli.chmod(0o755)
+            saved.write_bytes(b"")
+            r = compare.run_design(cli, saved, 30)
+            self.assertEqual((r["verdict"], r["why"]), (compare.REFUSED, "Loft1 can't be rebuilt (the wall turns over)"))
+
+    def test_the_report_does_not_judge_saved_designs(self):
+        side = {"verdict": compare.RIGHT, "why": "", "seconds": 1.0, "bodies": [], "volume_mm3": 0}
+        row = {"case": "saved designs/a.sc", "group": compare.DESIGNS, "common": True, "mesh_opened": False, "finding": "", "old": side, "new": dict(side), "worked_out_mm3": None}
+        row = compare.regrade(row)
+        self.assertFalse(row["common"])
+        text, worse = compare.report([row], ("old", "new"))
+        self.assertFalse(worse)
+        self.assertIn("is not judged", text)
+        for claim in ("wrong without a message", "right on both", "Common ones", "fell back to the old kernel,"):
+            self.assertNotIn(claim, text)
+
 
 class Volumes(unittest.TestCase):
     def test_a_blend_is_the_inset_summed_over_the_depth(self):

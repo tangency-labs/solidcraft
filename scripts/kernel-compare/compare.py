@@ -112,6 +112,7 @@ STATED = {
 REDUCES = {n for n in ALSO_RIGHT if n.endswith("-reduce-fit")}
 RIGHT, WRONG, REFUSED, CRASHED, LATE, NOT_RUN = "right", "wrong", "refused", "crashed", "timed out", "not run"
 OPENS_DIFFERENTLY = "saved design comes out differently"
+DESIGNS = "saved designs"
 CHANGED = "changed behaviour"
 NOT_CHOSEN = "differs from the rule we chose"
 SHARP = "sharp edge along a round"
@@ -361,10 +362,12 @@ def run_design(cli, path, timeout):
                 opened, bodies = opened2 or opened, rebuilt
     if opened is None:
         return {"verdict": LATE if why.startswith("over ") else REFUSED, "why": why, "seconds": seconds}
-    if bodies is None:
-        return {"verdict": LATE if why.startswith("over ") else REFUSED, "why": why or "its bodies could not be measured", "seconds": seconds, "errors": opened.get("errors") or 0}
     errors = opened.get("errors") or 0
     said = [w for w in opened.get("warnings", []) if "Saved Model" not in w and "kernel route" not in w]
+    if bodies is None:
+        late = why.startswith("over ")
+        # What opening said names the step that failed; the last command only finds no rebuilt body.
+        return {"verdict": LATE if late else REFUSED, "why": (not late and " ".join(said)[:600]) or why or "its bodies could not be measured", "seconds": seconds, "errors": errors}
     return {"verdict": REFUSED if errors else RIGHT, "why": f"{errors} steps fail: {' '.join(said)}"[:600] if errors else "", "seconds": seconds, "errors": errors, "bodies": bodies,
             "volume_mm3": sum(b.get("volume_mm3") or 0 for b in bodies), "area_mm2": sum(b.get("area_mm2") or 0 for b in bodies)}
 
@@ -441,7 +444,7 @@ def design(path, clis, timeout):
                 again = run_design(c, path, timeout)
                 if again["verdict"] == RIGHT:
                     r["seconds"] = min(r["seconds"], again["seconds"])
-    return {"case": f"saved designs/{path.name}", "group": "saved designs", "common": True, "mesh_opened": False, "finding": design_finding(old, new), "old": old, "new": new, "worked_out_mm3": None, "path": str(path)}
+    return {"case": f"saved designs/{path.name}", "group": DESIGNS, "common": False, "mesh_opened": False, "finding": design_finding(old, new), "old": old, "new": new, "worked_out_mm3": None, "path": str(path)}
 
 
 def design_finding(old, new):
@@ -592,8 +595,8 @@ WORSE = ("wrong shape", SHARP, OPENS_DIFFERENTLY, "refused", LOST, CRASHES, FELL
 
 def regrade(row):
     """A stored row graded again from what the builds answered."""
-    if row["group"] == "saved designs":
-        return {**row, "finding": design_finding(row["old"], row["new"])}
+    if row["group"] == DESIGNS:
+        return {**row, "common": False, "finding": design_finding(row["old"], row["new"])}
     name = row["case"].rsplit("/", 1)[-1]
     # A part that is run several times keeps its fastest time.
     old, new = ({**graded(side["raw"], name), "seconds": side["seconds"]} if side.get("raw") else side for side in (row["old"], row["new"]))
@@ -604,8 +607,15 @@ def report(rows, names):
     old, new = names
     n, worse = collections.Counter(r["finding"] for r in rows), [r for r in rows if r["finding"] in WORSE or is_slower(r)]
     ran = len(rows) - n["not run"]
-    out = [f"# {new} beside {old}: {ran:,} parts", ""]
-    out.append(f"**{len(worse):,} of {ran:,} are worse on {new}:** {n['wrong shape']} wrong without a message, {n[SHARP]} with a sharp edge along a round, {n[OPENS_DIFFERENTLY]} saved designs that come out differently, {n['refused'] + n[LOST] + n[CRASHES]} refused, {n[FELL_BACK]} that fell back to the old kernel, {sum(map(is_slower, rows))} slower. A part can be in more than one of these.")
+    designs = sum(r["group"] == DESIGNS for r in rows)
+    only = bool(rows) and designs == len(rows)
+    part = "design" if only else "part"
+    out = [f"# {new} beside {old}: {ran:,} {'saved designs' if only else 'parts'}", ""]
+    wrong = "" if only else f"{n['wrong shape']} wrong without a message, {n[SHARP]} with a sharp edge along a round, "
+    fell_back = "" if only else f"{n[FELL_BACK]} that fell back to the old kernel, "
+    out.append(f"**{len(worse):,} of {ran:,} are worse on {new}:** {wrong}{n[OPENS_DIFFERENTLY]} {'' if only else 'saved designs '}that come out differently, {n['refused'] + n[LOST] + n[CRASHES]} refused, {fell_back}{sum(map(is_slower, rows))} slower. A {part} can be in more than one of these.")
+    if designs:
+        out.append(f"Saved designs have no expected shape, so whether one is wrong is not judged: \"right\" means that it rebuilds without an error, and one that comes out differently may be right on either build. They are rebuilt here from their steps; opening one shows the bodies it was saved with.")
     apart = [f"{n[k]} {what}" for k, what in ((OTHER, "where another check fails (smoothness, a reading, the proved mesh)"), (UNDECIDED, "that the kernel's own check can't decide"), (DIFFERS, "whose measures differ"), (NOT_CHOSEN, "that differ from the rule we chose")) if n[k]]
     if apart:
         out.append(f"Not counted as worse for that, and listed by name below: {', '.join(apart)}.")
@@ -613,7 +623,7 @@ def report(rows, names):
     if unmeshed:
         out.append(f"No proved mesh on {new} only: {', '.join(f'`{c}`' for c in unmeshed)}. With \"Certify geometry\" on, their GLB and STL export is refused there.")
     beside = [r for r in worse if is_slower(r) and r["finding"] != "slower"]
-    out += ["", "| What | Parts | Common ones |", "|---|---|---|"]
+    out += ["", "| What | Designs |" if only else "| What | Parts | Common ones |", "|---|---|" if only else "|---|---|---|"]
     words = {"as good": "right on both, and not slower", "better": f"right only on {new}", "wrong shape": f"wrong on {new} without a message, not on {old}",
              OPENS_DIFFERENTLY: f"saved design whose rebuilt bodies differ on {new}",
              "refused": f"right on {old}, refused on {new}", "slower": f"right on both, {new} more than twice as slow",
@@ -624,8 +634,11 @@ def report(rows, names):
              OTHER: f"built on {new}, but another check fails (smoothness, a reading, the proved mesh)", SHARP: f"built on {new} without a message, with a sharp edge along a round", UNDECIDED: f"no measure is off, but {new}'s own check can't decide",
              BUILT: f"{new} builds it, a refusal was expected", DIFFERS: "passes the same checks on both, but volume, area, bodies or centre differ", "wrong on both": "not the expected shape on either: check the expected value first", "refused on both": "refused on both",
              "refused, wrong before": f"refused on {new}, wrong on {old}", "not run": "the case itself could not be read"}
+    if only:
+        words.update({"as good": "rebuilds the same on both, and not slower", "better": f"rebuilds without an error only on {new}", "refused": f"rebuilds on {old}, a step fails or is refused on {new}",
+                      "slower": f"rebuilds the same on both, {new} more than twice as slow"})
     usual = collections.Counter(r["finding"] for r in rows if r["common"])
-    out += [f"| {w} | {n[k]:,} | {usual[k]:,} |" for k, w in words.items() if n[k]]
+    out += [f"| {w} | {n[k]:,} |" + ("" if only else f" {usual[k]:,} |") for k, w in words.items() if n[k]]
     outdated = [f"`{r['case']}` ({new}: {r['new']['verdict']})" for r in rows if r.get("outdated")]
     if outdated:
         out += ["", "Our case is outdated, graded by the volume of the whole round: " + ", ".join(outdated)]
@@ -636,7 +649,7 @@ def report(rows, names):
     if both:
         a, b = (sum(r[k]["seconds"] for r in both) for k in ("old", "new"))
         ratios = sorted(r["new"]["seconds"] / r["old"]["seconds"] for r in both)
-        out += ["", f"**Time**, over the {len(both):,} parts right on both: {old} {a:.1f} s, {new} {b:.1f} s in all. The middle part takes {ratios[len(ratios) // 2]:.2f} times as long on {new}."]
+        out += ["", f"**Time**, over the {len(both):,} {part}s {'that rebuild without an error' if only else 'right'} on both: {old} {a:.1f} s, {new} {b:.1f} s in all. The middle {part} takes {ratios[len(ratios) // 2]:.2f} times as long on {new}.{' These are saved designs, most of them made for an old fault, not everyday parts.' if only else ''}"]
     if worse:
         groups = collections.defaultdict(collections.Counter)
         size = collections.Counter(r["group"] for r in rows)
@@ -664,7 +677,7 @@ def report(rows, names):
             # Blame the old build only where the new one is shown to be right, or where the old one says itself what it left out.
             faulty = differ((volumes[0], right)) and not differ((volumes[1], right)) if right else differ(volumes)
             out.append(f"{line}. {old} {what}." if faulty else line)
-    for k, title in (("wrong shape", "Wrong without a message"), (SHARP, "A sharp edge along a round"), (OPENS_DIFFERENTLY, "Saved designs that come out differently"), ("refused", f"Refused, right on {old}"), (LOST, f"Refused, built on {old} but for another check"), (CRASHES, f"Crashes, not right on {old} either"), (FELL_BACK, "Fell back to the old kernel"),
+    for k, title in (("wrong shape", "Wrong without a message"), (SHARP, "A sharp edge along a round"), (OPENS_DIFFERENTLY, "Saved designs that come out differently"), ("refused", f"Refused, {'rebuilt' if only else 'right'} on {old}"), (LOST, f"Refused, built on {old} but for another check"), (CRASHES, f"Crashes, not right on {old} either"), (FELL_BACK, "Fell back to the old kernel"),
                      ("slower", "Slower"), (NOT_CHOSEN, "Differs from the rule we chose"), (CHANGED, "Changed behaviour"), (OTHER, "Built, but another check fails"), (REWORDED, "Refused as expected, but at another step or as not supported"), (UNDECIDED, "The kernel's check can't decide"), (BUILT, "Built where a refusal was expected"), (DIFFERS, "Measures differ, same checks passed on both"), ("wrong on both", "Not as expected on both")):
         some = [r for r in rows if r["finding"] == k]
         if some:
@@ -687,7 +700,7 @@ def report(rows, names):
     fell = sum(1 for r in rows if r["new"].get("fallbacks"))
     out += ["", "## Which kernel answered", "", f"- Parts for which {new} reports work handed back to the old kernel: {fell:,}"]
     for side, name in (("old", old), ("new", new)):
-        named = [r for r in rows if r["group"] != "saved designs"]
+        named = [r for r in rows if r["group"] != DESIGNS]
         kernels = collections.Counter(r[side].get("kernel") or f"none named ({r[side]['verdict']})" for r in named)
         kernels.update({"saved designs, which name none": len(rows) - len(named)} if len(named) < len(rows) else {})
         sized = sum(1 for r in rows if r[side].get("volume_mm3") is not None)
