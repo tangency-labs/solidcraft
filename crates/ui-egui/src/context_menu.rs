@@ -840,7 +840,7 @@ pub fn radial_items(app: &SolveApp) -> Vec<Item> {
 }
 
 /// The rows of a menu as it is shown (under the ring for the viewport): [`items`], with the less
-/// common rows of a face, an edge or a body in submenus.
+/// common rows of a face, an edge or a body, and a cut face's sketch, in submenus.
 pub(crate) fn shown(app: &SolveApp, target: &Target) -> Vec<Item> {
     let rows = items(app, target);
     let solid = match target {
@@ -854,7 +854,7 @@ pub(crate) fn shown(app: &SolveApp, target: &Target) -> Vec<Item> {
         }
         _ => false,
     };
-    if solid { submenus::arrange(rows) } else { rows }
+    if solid { submenus::arrange(rows) } else { submenus::section_sketch_in_modify(rows) }
 }
 
 /// Every row a menu offers, in one list; [`shown`] puts some of them in submenus.

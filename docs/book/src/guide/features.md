@@ -826,7 +826,7 @@ turned a quarter round where needed, so bodies whose cuts touch never look alike
   With a section on show, the toolbar button turns the section off instead (unless
   Preferences › Interface › **Show viewport section status** is off).
 - **Create Sketch from Section** makes one sketch with the cut of the selected bodies, or of every
-  visible solid body when none is selected: in the menu of a cut face, or in the Section Analysis
+  visible solid body when none is selected: under **Modify** in the menu of a cut face, or in the Section Analysis
   dialog on the plane it shows. The curves are Intersect's, so they are exact and follow the
   bodies, and the material is closed profiles ready for Extrude. A sketch always has the whole cut
   of one plane, whatever the section's other planes hide, and moving or deleting the section
