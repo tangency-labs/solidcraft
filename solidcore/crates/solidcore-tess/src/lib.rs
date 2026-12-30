@@ -332,7 +332,7 @@ mod reexport_tests {
     fn loops_with_points_in_a_row_are_filled_up_to_every_side() {
         let circle = |radius: f64| {
             let corner = |i: usize| {
-                let (sin, cos) = (std::f64::consts::TAU * i as f64 / 400.0).sin_cos();
+                let (sin, cos) = cad_geom::det::sin_cos(std::f64::consts::TAU * i as f64 / 400.0);
                 [radius * cos, radius * sin].map(|x| f64::from(x as f32))
             };
             (0..400)
@@ -364,7 +364,7 @@ mod reexport_tests {
             }
         }
         // Loops that cross bound no region.
-        let square = |x: f64| vec![[x, 0.0], [x + 4.0, 0.0], [x + 4.0, 4.0], [x, 4.0]];
+        let square = |x: f64| vec![[x, x], [x + 4.0, x], [x + 4.0, x + 4.0], [x, x + 4.0]];
         assert!(crate::triangulate_loops(&[square(0.0), square(2.0)]).is_err());
     }
 
