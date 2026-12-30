@@ -1584,6 +1584,36 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// The face of the surface `body` picked by the points `faces`, rebuilt so that its side nearest
+    /// the chain of `target`'s edges at the points `edges` lies on that chain and continues the
+    /// target's shape across it up to `order`. The opposite side stays where it is, and the face's
+    /// holes and the trims clear of the moved side are cut in it again. It faces as the target does
+    /// at the seam: with `turned_side` as the target's face shows itself, else as that face's surface
+    /// runs, whichever way round it is used.
+    ///
+    /// With `keep_others` the other faces of `body` stay, joined to the rebuilt one wherever it still
+    /// runs along their shared edges. Without, the result is the rebuilt face alone, and of several
+    /// faces of `body` on one surface the first is rebuilt, not the one nearest the points. Both
+    /// choices are saved in designs. An order the target doesn't hold at its edges is an error.
+    ///
+    /// The text is a warning for the user, where there is one to give: a trim that couldn't be kept,
+    /// or a face no longer joined to the rebuilt one or crossed by it. Both bodies are ones this kernel
+    /// holds, and so is the result, with its history over `[body, target]`: the rebuilt face the
+    /// body's, modified, the others kept. `None`: the router runs solidcore's.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn match_surface(
+        &self,
+        _body: &dyn HeldBody,
+        _faces: &[crate::Vec3],
+        _target: &dyn HeldBody,
+        _edges: &[crate::Vec3],
+        _order: crate::Continuity,
+        _turned_side: bool,
+        _keep_others: bool,
+    ) -> Option<Result<(std::sync::Arc<dyn HeldBody>, Option<String>), BackendError>> {
+        None
+    }
+
     /// The faces of `body` nearest `at` moved `distance` along their normals, held by this kernel
     /// with its history over `[body]`. `None`: the router runs solidcore's.
     fn offset_faces(&self, _body: &dyn HeldBody, _at: &[crate::Vec3], _distance: f64) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {

@@ -799,7 +799,8 @@ pub fn fair_faces(body: &Body, faces: &[usize], opts: &FairOptions) -> Result<(B
 /// the rebuilt one (#36287), as Surface Extend sews its own under the OffsetFaces family. The
 /// warning names a trim at the kept side the match could not keep, and a face of the sheet no
 /// longer joined to the rebuilt one or crossed by it. `keep_others` off gives the rebuilt face
-/// alone, for a match saved before the others were kept.
+/// alone, for a match saved before the others were kept. Asked first of the kernel holding both
+/// bodies, adopted over `[body, target]`; else solidcore's.
 #[allow(clippy::too_many_arguments)]
 pub fn match_surface(
     body: &Body,
@@ -810,10 +811,21 @@ pub fn match_surface(
     turned_side: bool,
     keep_others: bool,
 ) -> Result<(Body, Option<String>)> {
-    let _ = which(OpKind::OffsetFaces);
-    crate::held_kernel::only_solidcore(&[body, target], OpKind::OffsetFaces.name())?;
+    let op = OpKind::OffsetFaces;
+    let _ = which(op);
     crate::result_versions::mark_family(crate::result_versions::Family::Split);
-    solidcraft_kernel_solidcore::match_surface_with_warning(body, faces, target, target_pick, order, turned_side, keep_others)
+    let check = || solidcraft_kernel_solidcore::checks::match_surface(body.is_surface(), faces, target_pick);
+    let ask = |k: &dyn HeldKernel, held: &[&dyn HeldBody]| {
+        let [body, target] = held else { return None };
+        k.match_surface(*body, faces, *target, target_pick, order, turned_side, keep_others)
+    };
+    let adopt = |(made, warning)| Ok((adopt::made_of(made, &[body, target])?, warning));
+    if let Some(made) = crate::surface_ops::held_as(&[body, target], op.name(), check, ask, adopt) {
+        return made;
+    }
+    crate::held_kernel::reran(op.name(), || {
+        solidcraft_kernel_solidcore::match_surface_with_warning(body, faces, target, target_pick, order, turned_side, keep_others)
+    })
 }
 
 /// [`solidcraft_kernel_solidcore::thicken_opposite_sides`], marking the Thicken operation's family used.

@@ -729,6 +729,20 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         Some(made.map(|(body, report)| (Self::hold_made(body), report)).map_err(BackendError::from))
     }
 
+    fn match_surface(
+        &self,
+        body: &dyn HeldBody,
+        faces: &[solidcore_record::Vec3],
+        target: &dyn HeldBody,
+        edges: &[solidcore_record::Vec3],
+        order: solidcraft_kernel_api::Continuity,
+        turned_side: bool,
+        keep_others: bool,
+    ) -> Option<Result<(Arc<dyn HeldBody>, Option<String>), BackendError>> {
+        let made = crate::match_surface_with_warning(Self::own(body)?, faces, Self::own(target)?, edges, order, turned_side, keep_others);
+        Some(made.map(|(body, warning)| (Self::hold_made(body), warning)).map_err(BackendError::from))
+    }
+
     fn mutual_trim(
         &self,
         a: &dyn HeldBody,
