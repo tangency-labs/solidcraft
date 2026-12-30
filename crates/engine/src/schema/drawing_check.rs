@@ -43,8 +43,8 @@ pub enum FindingKind {
     TextTooLong,
     /// A parts list row no balloon points at.
     NotBallooned,
-    /// A view outside its sheet's drawing space or over its title block, or another object off the
-    /// paper.
+    /// A view outside its sheet's drawing space or over its title block, a table that reaches past
+    /// that space, or another object off the paper.
     OutsideSheet,
     /// A balloon, note or placed symbol drawn over a parts list.
     OverlappingTables,
