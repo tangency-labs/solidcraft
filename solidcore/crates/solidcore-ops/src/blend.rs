@@ -1643,6 +1643,9 @@ struct ConcaveTrim {
     /// ([`FilletSession::set_split_ends_at_notches`], #34108): only a round's second try
     /// ([`SplitEnds`]).
     split_ends: SplitEnds,
+    /// Whether the blend is a turn of another: its overflowing rounds are then not built one after
+    /// the other ([`groups_in_turns`]).
+    in_turn: InTurn,
     /// Its concave rounds ride a sharp edge partway ([`EdgeOverflow::RideEdges`]).
     ride_edges: bool,
     /// Its sessions' sides at a joint of the blend (#20018).
@@ -1743,6 +1746,7 @@ impl ConcaveTrim {
             keep_edges: std::cell::Cell::new(true),
             pieces: PieceLength::Short,
             split_ends: SplitEnds::No,
+            in_turn: InTurn::No,
             ride_edges: false,
             at_joints: JointSides::Kept,
             kept_at_a_joint: std::cell::Cell::new(false),
@@ -1776,6 +1780,12 @@ impl ConcaveTrim {
     /// This trim, its sessions splitting an End at a notch as `split` says.
     fn splitting(mut self, split: SplitEnds) -> Self {
         self.split_ends = split;
+        self
+    }
+
+    /// This trim, its blend a turn of another as `in_turn` says.
+    fn turning(mut self, in_turn: InTurn) -> Self {
+        self.in_turn = in_turn;
         self
     }
 
@@ -3873,9 +3883,11 @@ fn overflow_first_split(
             rest.push(i);
         }
     }
-    // overflowing rounds whose edges share nothing, one group after the other, on a copy
+    // overflowing rounds whose edges share nothing, one group after the other, on a copy. Not in a
+    // turn of another blend: on a part healed over a consumed face the new corner can lie far
+    // outside the part, where its round takes nearly all of it
     let mut groups = groups_apart(&mut fresh, &again, &goes_first, &pairs)?;
-    if groups.len() > 1 {
+    if groups.len() > 1 && trim.in_turn == InTurn::No {
         if !rest.is_empty() {
             groups.push(rest.clone());
         }
@@ -6055,6 +6067,7 @@ fn chords_as_balls(
                 &std::cell::Cell::new(false),
                 &std::cell::Cell::new(PolygonLimit::default()),
                 SplitEnds::No,
+                InTurn::No,
             )
         })?;
         let found = read_body("rounds_beside", &copy, |_, b| {
@@ -6828,7 +6841,8 @@ pub fn edge_rides_left() -> u64 {
 }
 
 /// Whether [`blend_impl_in`] builds one turn of [`crossing_in_turns`] or
-/// [`turned_over_in_turns`] (or [`chamfer_sides_impl`] one of [`sides_turned_over_in_turns`]),
+/// [`turned_over_in_turns`], or the healed part of [`consume::blend_consuming_faces`] (or
+/// [`chamfer_sides_impl`] one of [`sides_turned_over_in_turns`]),
 /// which is never itself built in turns.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum InTurn {
@@ -7935,6 +7949,7 @@ fn blend_routes(
             &unmapped_edge,
             &limit,
             split,
+            in_turn,
         )
     });
     // (not upstream) a narrow strip's two long edges rounded with an end edge of it, which the
@@ -8023,6 +8038,7 @@ fn blend_routes(
                     &unmapped_edge,
                     &limit,
                     split,
+                    in_turn,
                 )
             }) {
                 Ok(made) => Ok(made),
@@ -8110,6 +8126,7 @@ fn blend_routes(
                     &unmapped_edge,
                     &limit,
                     split,
+                    in_turn,
                 );
                 tried.end(&session);
                 match session {
@@ -11834,6 +11851,7 @@ fn blend_session(
     unmapped_edge: &std::cell::Cell<bool>,
     limit: &std::cell::Cell<PolygonLimit>,
     split: SplitEnds,
+    in_turn: InTurn,
 ) -> Result<Blended> {
     let run = |crossing: &mut Vec<[usize; 2]>, trim: &ConcaveTrim| {
         let ran = with_body("blend", body, |k, b| {
@@ -11887,6 +11905,7 @@ fn blend_session(
         let trim = ConcaveTrim::on()
             .overflowing(overflow)
             .splitting(split)
+            .turning(in_turn)
             .riding(options.edge_overflow)
             .joining(sides);
         let tried = crate::attempts::begin("ops.session.run");
@@ -11906,6 +11925,7 @@ fn blend_session(
                 let trim = ConcaveTrim::on()
                     .overflowing(overflow)
                     .splitting(split)
+                    .turning(in_turn)
                     .off_seams()
                     .joining(sides);
                 match crate::attempts::run("ops.session.edge_whole", || run(&mut crossed, &trim)) {
@@ -11933,6 +11953,7 @@ fn blend_session(
                         &ConcaveTrim::with(false)
                             .overflowing(overflow)
                             .splitting(split)
+                            .turning(in_turn)
                             .joining(sides),
                     )
                 })

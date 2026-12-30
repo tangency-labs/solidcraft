@@ -389,6 +389,63 @@ fn two_overflowing_rounds_that_cross_past_a_corner_are_trimmed_by_each_other() {
     }
 }
 
+/// Two upright edges of one wall 52 wide and a top edge that touches neither, all rounded at
+/// 61.6162. The uprights' rounds take 46 and 50 off that wall, so they overlap on it, and the three
+/// together are refused. The try after that heals the part over the wall: the walls beside it meet
+/// at (149, -48), far outside the block, and a round of that corner built after the top edge's left
+/// 13,671 of 412,920. The uprights alone build, and so does the top edge on their result: the
+/// outline less the rounds, integrated in 400,000 strips by a program outside the kernel.
+#[test]
+fn two_uprights_that_consume_their_wall_beside_a_top_edge_are_refused() {
+    use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
+    session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    let outline = [
+        [57.71229, 9.58926],
+        [10.06482, 39.67828],
+        [-50.28707, 20.38362],
+        [-44.87944, -33.74049],
+        [43.05822, -40.25453],
+    ];
+    let (h, r) = (63.5219, 61.6162);
+    let at = |i: usize| [outline[i % 5][0], outline[i % 5][1], 0.0];
+    let profile: Vec<Curve> = (0..5)
+        .map(|i| Curve::Line {
+            start: at(i),
+            end: at(i + 1),
+        })
+        .collect();
+    let block = || {
+        let up = [0.0, 0.0, 1.0];
+        extrude(&profile, up, h, 0.0, DraftCorner::default(), true).unwrap()
+    };
+    let picks = [
+        [57.71229, 9.58926, 31.76095],
+        [43.05822, -40.25453, 31.76095],
+        [-20.111125, 30.03095, 63.5219],
+    ];
+    let e = edges_at(&block().to_smb(false).unwrap(), &picks);
+    for picked in [[e[0], e[1], e[2]], [e[2], e[1], e[0]], [e[1], e[2], e[0]]] {
+        let b = block();
+        let whole = b.volume(1e-10).unwrap();
+        let refused = blend(&b, Blend::Round, &picked, &[r], &[], Corners::Filled);
+        assert!(
+            matches!(
+                refused,
+                Err(solidcore_ops::Error::TooLarge { size, .. }) if (size - 33.245).abs() < 0.01
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(b.volume(1e-10).unwrap().to_bits(), whole.to_bits());
+    }
+    let b = block();
+    blend(&b, Blend::Round, &e[..2], &[r], &[], Corners::Filled).unwrap();
+    assert!((b.volume(1e-10).unwrap() - 359_680.126).abs() < 2e-3);
+    let top = edges_at(&b.to_smb(false).unwrap(), &picks[2..]);
+    blend(&b, Blend::Round, &top, &[r], &[], Corners::Filled).unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    assert!((b.volume(1e-10).unwrap() - 298_050.553).abs() < 2e-3);
+}
+
 /// A plate 60 x 40 x 20 with a ball of radius `r` cut out of its top, the ball's centre in the
 /// top face `gap` from the plate's side at `side` degrees about z (a multiple of 90), and the
 /// indices of the pocket's rim's arcs.
