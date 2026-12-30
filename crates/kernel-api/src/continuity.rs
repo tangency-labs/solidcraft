@@ -398,6 +398,16 @@ pub struct SeamWorst {
     pub edge_fraction: f64,
 }
 
+/// The measure that keeps a seam from the next order: the lowest order it does not meet, and that
+/// order's measure where it is worst.
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct SeamLimit {
+    /// The lowest order the seam does not meet.
+    pub order: Continuity,
+    /// Its measure, in its own unit: mm (G0), degrees (G1), 1/mm (G2), 1/mm² (G3) or 1/mm³ (G4).
+    pub worst: SeamWorst,
+}
+
 /// Which test a seam fails, from the best continuity to the worst: [`SeamVerdict::Smooth`] is
 /// curvature continuous (G2 or better: [`SeamReport::order`] says how much better), then a
 /// tangent seam whose curvature jumps (G1), then a visible crease (G0 only), and finally faces
@@ -432,6 +442,9 @@ pub struct SeamReport {
     pub length: f64,
     /// Stations the values were taken at.
     pub samples: usize,
+    /// Stations asked for that gave no values: a face has no tangent plane or no derivatives there
+    /// (the tip of a cone, a pole). They fail no test, and `order` says nothing of them.
+    pub unmeasured_samples: usize,
     pub gap_mm: SeamWorst,
     pub normal_angle_deg: SeamWorst,
     pub curvature_jump_per_mm: SeamWorst,
@@ -448,6 +461,21 @@ pub struct SeamReport {
     pub points: Vec<Vec3>,
     /// What each of `points` measured, in the same order.
     pub stations: Vec<SeamStation>,
+}
+
+impl SeamReport {
+    /// The worst value of each order's measure, G0 … G4.
+    #[must_use]
+    pub fn worst_by_order(&self) -> [SeamWorst; 5] {
+        [self.gap_mm, self.normal_angle_deg, self.curvature_jump_per_mm, self.curvature_change_jump_per_mm2, self.curvature_change_rate_jump_per_mm3]
+    }
+
+    /// What keeps the seam from the next order (`None`: it meets G4, so nothing does).
+    #[must_use]
+    pub fn limit(&self) -> Option<SeamLimit> {
+        let next = self.order.map_or(0, |met| met.order() + 1);
+        Continuity::from_order(next).zip(self.worst_by_order().get(next).copied()).map(|(order, worst)| SeamLimit { order, worst })
+    }
 }
 
 /// One station of a seam: how far along the edge, and the five metrics there.
@@ -471,6 +499,8 @@ pub struct ContinuityReport {
     pub skipped: usize,
     /// Edges that could not be sampled at all: no station of theirs projected onto both faces.
     pub unmeasured: usize,
+    /// Which edges those are, in display-mesh order.
+    pub unmeasured_edges: Vec<usize>,
 }
 
 /// Default distance within which the open edges of two bodies are taken as one seam

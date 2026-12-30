@@ -50,6 +50,8 @@ pub struct StatusPresentation {
     pub open_key: Option<String>,
     pub focus_field: Option<String>,
     pub selected_record: Option<String>,
+    /// The record last picked in the findings, marked in the view.
+    pub located_record: Option<String>,
     pub live_details: bool,
     return_focus: Option<Id>,
     return_pending: bool,

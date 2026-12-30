@@ -298,11 +298,12 @@ pub struct ContinuityParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "f64")]
     pub curvature_tolerance_per_mm: Option<f64>,
-    /// Tolerance on the jump of the curvature's change across the seam (G3) in inverse mm².
+    /// Tolerance on the jump of the curvature's change across the seam (G3) in inverse mm². Default
+    /// .001.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "f64")]
     pub curvature_change_tolerance_per_mm2: Option<f64>,
-    /// Tolerance on the jump of that change's rate (G4) in inverse mm³.
+    /// Tolerance on the jump of that change's rate (G4) in inverse mm³. Default .0001.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "f64")]
     pub curvature_change_rate_tolerance_per_mm3: Option<f64>,
@@ -481,11 +482,33 @@ pub enum Verdict {
     Sharp,
     Gap,
 }
+/// What keeps a seam from the next continuity order: that order's measure, where it is worst.
+#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+pub struct SeamLimit {
+    /// The lowest order the seam does not meet (`g0`…`g4`).
+    pub order: String,
+    /// The measure of that order, as the seam names it (`gap_mm` … `curvature_change_rate_jump_per_mm3`).
+    pub measure: String,
+    /// Its worst value, above `tolerance`.
+    pub value: f64,
+    /// The tolerance the order was judged with, in the same unit.
+    pub tolerance: f64,
+    /// The station with the worst value.
+    pub at: [f64; 3],
+    /// How far along the edge that station is: 0 at its start, 1 at its end.
+    pub edge_fraction: f64,
+}
 #[derive(Serialize, JsonSchema)]
 pub struct EdgeReport {
     pub edge: usize,
+    /// The two faces the edge lies between.
+    pub faces: Vec<usize>,
     pub length_mm: f64,
+    /// Stations measured.
     pub samples: usize,
+    /// Stations asked for that gave no values: a face has no derivatives there (a cone's tip, a
+    /// pole). They fail no tolerance, and `order` says nothing of them.
+    pub unmeasured_samples: usize,
     pub gap_mm: Metric,
     pub normal_angle_deg: Metric,
     pub curvature_jump_per_mm: Metric,
@@ -494,6 +517,9 @@ pub struct EdgeReport {
     /// The highest continuity order met along the whole edge (`g0`…`g4`), null where the faces do
     /// not meet.
     pub order: Option<String>,
+    /// The measure that keeps the edge from the next order; absent at `g4`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<SeamLimit>,
     pub verdict: Verdict,
 }
 #[derive(Serialize, JsonSchema)]
@@ -502,6 +528,9 @@ pub struct BodyReport {
     pub edges: Vec<EdgeReport>,
     pub skipped: usize,
     pub unmeasured: usize,
+    /// Which edges are unmeasured: a face has no derivatives anywhere along them. Not failures.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unmeasured_edges: Vec<usize>,
 }
 #[derive(Serialize, JsonSchema)]
 pub struct Tolerances {
@@ -531,10 +560,15 @@ pub struct BetweenSeam {
     pub bodies: [String; 2],
     /// Each body's edge along the seam.
     pub edges: [usize; 2],
+    /// Each body's face at the seam.
+    pub faces: Vec<usize>,
     /// The part of each edge the seam runs over, as fractions of it.
     pub edge_fractions: [[f64; 2]; 2],
     pub length_mm: f64,
+    /// Stations measured.
     pub samples: usize,
+    /// Stations asked for that gave no values, as a body's own edges count them.
+    pub unmeasured_samples: usize,
     pub gap_mm: Metric,
     pub normal_angle_deg: Metric,
     pub curvature_jump_per_mm: Metric,
@@ -543,6 +577,9 @@ pub struct BetweenSeam {
     /// The highest continuity order met along the whole seam (`g0`…`g4`), null where the bodies do
     /// not meet.
     pub order: Option<String>,
+    /// The measure that keeps the seam from the next order; absent at `g4`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<SeamLimit>,
     pub verdict: Verdict,
 }
 /// A part of an open edge no edge of the other body runs along: not a seam, and never a pass.

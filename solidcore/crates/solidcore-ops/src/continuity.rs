@@ -190,8 +190,10 @@ fn two_faces(b: &Brep, e: EdgeId) -> solidcore::Result<Option<[FaceId; 2]>> {
     })
 }
 
-/// The highest order whose value, and every lower one's, is within its tolerance.
-fn highest_met(worst: [f64; 5], tolerances: [f64; 5]) -> Option<usize> {
+/// The highest order (0 to 4) whose value in `worst`, and every lower one's, is within its
+/// tolerance; `None`: not even G0. A value that is not a number is within none.
+#[must_use]
+pub fn highest_met(worst: [f64; 5], tolerances: [f64; 5]) -> Option<usize> {
     let met = worst
         .iter()
         .zip(tolerances)

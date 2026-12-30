@@ -53,6 +53,12 @@ pub enum DetailValue {
         max: f64,
         suffix: String,
     },
+    /// A number from 0 to `max` that may be very small: shown and dragged to its own size.
+    Quantity {
+        value: f64,
+        max: f64,
+        suffix: String,
+    },
     /// Shown to `decimals` places, as the design shows lengths.
     Length {
         value: f64,
@@ -99,8 +105,13 @@ pub struct DetailFinding {
     pub id: String,
     pub label: String,
     pub value: String,
+    /// What pointing at the value says; none: the value itself.
+    pub tip: Option<String>,
     pub warning: bool,
+    /// Whether a click on the row, or on its button, shows it in the view.
     pub target: bool,
+    /// The row shown in the view now.
+    pub selected: bool,
 }
 
 /// All blocks are optional. Strings and numeric values are current caller-owned data.
@@ -163,6 +174,13 @@ pub fn setting(ui: &mut Ui, field: &DetailSetting, focus: bool) -> Option<Detail
     setting_row(ui, field, &field.label, focus)
 }
 
+/// The step a [`DetailValue::Quantity`] is dragged in and shown to: a hundredth of its leading
+/// digit's place, so that 0.0001 shows and moves as well as 25 does. The field shows two places more.
+fn quantity_step(value: f64) -> f64 {
+    let exponent = if value > 0.0 { format!("{value:e}").rsplit('e').next().and_then(|e| e.parse::<i32>().ok()).unwrap_or(0) } else { -2 };
+    format!("1e{}", (exponent - 2).clamp(-12, 0)).parse().unwrap_or(0.01)
+}
+
 fn setting_row(ui: &mut Ui, field: &DetailSetting, label: &str, focus: bool) -> Option<DetailEvent> {
     let mut value = field.value.clone();
     let mut changed = false;
@@ -171,6 +189,10 @@ fn setting_row(ui: &mut Ui, field: &DetailSetting, label: &str, focus: bool) -> 
             ui.style_mut().drag_value_text_style = egui::TextStyle::Monospace;
             let response = match &mut value {
                 DetailValue::Number { value, min, max, suffix } => Some(super::number_field(ui, value, *min..=*max, 0.01, suffix)),
+                DetailValue::Quantity { value, max, suffix } => {
+                    let step = quantity_step(*value);
+                    Some(super::number_field(ui, value, 0.0..=*max, step, suffix))
+                }
                 DetailValue::Length { value, units, decimals } => Some(super::length_field(ui, value, units, *decimals)),
                 DetailValue::Angle(value) => Some(super::angle_field(ui, value)),
                 DetailValue::Slider { value, min, max } => Some(super::slider(ui, value, *min..=*max, Default::default())),
@@ -319,7 +341,7 @@ pub fn details(ui: &mut Ui, id: &str, description: &Details, max_height: f32, fo
                     let columns = [super::Column::new("", 1.0).flex(), super::Column::new("", 1.0).flex(), super::Column::new("", 0.0).icon_only()];
                     super::table_custom(ui, id, &columns, "", |ui, table| {
                         for row in description.findings.iter().take(if expanded { usize::MAX } else { 6 }) {
-                            table.row(ui, &row.id, false, |cells| {
+                            let shown = table.row(ui, &row.id, row.selected, |cells| {
                                 cells.cell(|ui| {
                                     ui.horizontal(|ui| {
                                         if row.warning {
@@ -330,7 +352,8 @@ pub fn details(ui: &mut Ui, id: &str, description: &Details, max_height: f32, fo
                                     });
                                 });
                                 cells.cell(|ui| {
-                                    ui.label(RichText::new(&row.value).monospace().size(t.font_small)).backing_on_hover_text(&row.value);
+                                    ui.label(RichText::new(&row.value).monospace().size(t.font_small))
+                                        .backing_on_hover_text(row.tip.as_ref().unwrap_or(&row.value));
                                 });
                                 cells.cell(|ui| {
                                     if row.target {
@@ -348,6 +371,12 @@ pub fn details(ui: &mut Ui, id: &str, description: &Details, max_height: f32, fo
                                     }
                                 });
                             });
+                            if row.target {
+                                solidcraft_ui_registry::publish_target(&format!("details:finding:{}", row.id), shown.rect);
+                                if shown.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                    events.push(DetailEvent::Target(row.id.clone()));
+                                }
+                            }
                         }
                     });
                     solidcraft_ui_registry::publish_count(

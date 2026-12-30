@@ -258,19 +258,13 @@ impl Session {
             .or_else(|| {
                 (self.single_surface_analysis && self.continuity_shown()).then_some((
                     "inspect.continuity",
-                    StatusSetting::Continuity { edge_count: self.continuity.len() + self.continuity_open.len() },
+                    StatusSetting::Continuity { edge_count: self.continuity_count() },
                     false,
                 ))
             });
         let analysis = analysis.map(|(command, setting, has_key)| item(StatusId::SurfaceAnalysis, command, setting, has_key));
-        let continuity = (!self.single_surface_analysis && self.continuity_shown()).then(|| {
-            item(
-                StatusId::Continuity,
-                "inspect.continuity",
-                StatusSetting::Continuity { edge_count: self.continuity.len() + self.continuity_open.len() },
-                false,
-            )
-        });
+        let continuity = (!self.single_surface_analysis && self.continuity_shown())
+            .then(|| item(StatusId::Continuity, "inspect.continuity", StatusSetting::Continuity { edge_count: self.continuity_count() }, false));
         let section = self.section.first().map(|plane| {
             item(
                 StatusId::Section,

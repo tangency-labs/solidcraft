@@ -11,7 +11,7 @@ use solidcraft_geom::prelude::*;
 use super::CommandSpec;
 use crate::params::{bad, bool_, direction3, num, num_any, str_, vec3};
 use crate::schema::{TypedContract, output_schema_for, surface_analysis as contract};
-use crate::{ContinuityOpen, ContinuitySeam, Result, Session, SurfaceAnalysis, kernel, status_details};
+use crate::{ContinuityOpen, ContinuitySeam, ContinuityUnmeasured, Result, Session, SurfaceAnalysis, kernel, status_details};
 
 const ZEBRA: TypedContract<contract::ZebraParams> = TypedContract::new();
 const DRAFT: TypedContract<contract::DraftParams> = TypedContract::new();
@@ -143,8 +143,10 @@ pub static COMMANDS: &[CommandSpec] = &[
              clear?: true turns the analysis off. → each edge's worst gap (G0), normal angle (G1), curvature jump (G2), \
              jump of the curvature's change across the seam dκ/ds (G3) and of that change's rate d²κ/ds² (G4), from the \
              faces' exact derivatives, as {value, at: [x,y,z], edge_fraction}; its order (g0…g4: the highest every station \
-             meets within the tolerances, null where the faces do not meet), its verdict (smooth: g2 or better, \
-             curvature_jump, sharp or gap) and a summary; the seams are shaded in the viewport. With between: seams (the same values, \
+             meets within the tolerances, null where the faces do not meet), its limit (the measure that keeps it from the next \
+             order: {order, measure, value, tolerance, at, edge_fraction}; absent at g4), its two faces, its verdict (smooth: g2 or better, \
+             curvature_jump, sharp or gap) and a summary; unmeasured_samples counts stations where a face has no derivatives, and \
+             unmeasured_edges names edges without any: neither is a failure; the seams are shaded in the viewport. With between: seams (the same values, \
              bodies, edges and edge_fractions the seam runs over) and open: the parts of those edges without a partner, each with \
              length_mm; summary.worst is open while there is one or no seam was found",
         ),
@@ -1771,6 +1773,7 @@ fn continuity(s: &mut Session, p: &Value) -> Result<Value> {
         targets.extend(hits);
     }
     let mut seams: Vec<ContinuitySeam> = Vec::new();
+    let mut unread: Vec<ContinuityUnmeasured> = Vec::new();
     let mut bodies = Vec::new();
     let mut summary = Summary::default();
     for (body, edges) in &targets {
@@ -1778,32 +1781,48 @@ fn continuity(s: &mut Session, p: &Value) -> Result<Value> {
         let mut rows = Vec::new();
         for seam in &report.seams {
             summary.count(seam.verdict, seam.order);
-            seams.push(shown_seam(body, seam, tolerances, [report.skipped, report.unmeasured], None));
+            let faces = body.body.topology().edge_faces(seam.edge);
+            seams.push(shown_seam(body, seam, faces.clone(), tolerances, [report.skipped, report.unmeasured], None));
             rows.push(contract::EdgeReport {
                 edge: seam.edge,
+                faces,
                 length_mm: seam.length,
                 samples: seam.samples,
+                unmeasured_samples: seam.unmeasured_samples,
                 gap_mm: metric(seam.gap_mm),
                 normal_angle_deg: metric(seam.normal_angle_deg),
                 curvature_jump_per_mm: metric(seam.curvature_jump_per_mm),
                 curvature_change_jump_per_mm2: metric(seam.curvature_change_jump_per_mm2),
                 curvature_change_rate_jump_per_mm3: metric(seam.curvature_change_rate_jump_per_mm3),
-                order: seam.order.map(|g| g.as_str().to_string()),
+                order: order(seam),
+                limit: limit(seam, tolerances),
                 verdict: verdict(seam.verdict),
             });
         }
         summary.skipped += report.skipped;
         summary.unmeasured += report.unmeasured;
-        bodies.push(contract::BodyReport { body: body.name.clone(), edges: rows, skipped: report.skipped, unmeasured: report.unmeasured });
+        unread.extend(report.unmeasured_edges.iter().map(|&edge| unmeasured_edge(body, edge, samples, tolerances)));
+        bodies.push(contract::BodyReport {
+            body: body.name.clone(),
+            edges: rows,
+            skipped: report.skipped,
+            unmeasured: report.unmeasured,
+            unmeasured_edges: report.unmeasured_edges,
+        });
     }
     if bool_(p, "add").unwrap_or(false) {
         // The seams shown stay; an edge measured again takes its new reading.
-        s.continuity.retain(|kept| kept.details.between.is_some() || !seams.iter().any(|new| new.body == kept.body && new.edge == kept.edge));
-        s.continuity.extend(seams);
+        let again = |body: &str, edge: usize| {
+            seams.iter().any(|new| new.body == body && new.edge == edge)
+                || unread.iter().any(|new| new.details.body == body && new.details.edge == edge)
+        };
+        s.continuity.retain(|kept| kept.details.between.is_some() || !again(&kept.body, kept.edge));
+        s.continuity_unmeasured.retain(|kept| !again(&kept.details.body, kept.details.edge));
     } else {
         s.clear_continuity();
-        s.continuity = seams;
     }
+    s.continuity.extend(seams);
+    s.continuity_unmeasured.extend(unread);
     show_continuity(s);
     serde_json::to_value(contract::ContinuityResult::Measured {
         analysis: "continuity".into(),
@@ -1889,19 +1908,23 @@ fn continuity_between(s: &mut Session, p: &Value, samples: usize, tolerances: ke
     for kernel::SeamBetween { edges, along, report: seam } in &report.seams {
         summary.count(seam.verdict, seam.order);
         let between = status_details::ContinuityBetween { body: second.name.clone(), edge: edges[1], edge_fractions: *along, search: search.clone() };
-        shown.push(shown_seam(first, seam, tolerances, [report.skipped, report.unmeasured], Some(between)));
+        let faces: Vec<usize> = [first, second].iter().zip(edges).filter_map(|(b, &e)| b.body.topology().edge_faces(e).first().copied()).collect();
+        shown.push(shown_seam(first, seam, faces.clone(), tolerances, [report.skipped, report.unmeasured], Some(between)));
         seams.push(contract::BetweenSeam {
             bodies: names.clone(),
             edges: *edges,
+            faces,
             edge_fractions: *along,
             length_mm: seam.length,
             samples: seam.samples,
+            unmeasured_samples: seam.unmeasured_samples,
             gap_mm: metric(seam.gap_mm),
             normal_angle_deg: metric(seam.normal_angle_deg),
             curvature_jump_per_mm: metric(seam.curvature_jump_per_mm),
             curvature_change_jump_per_mm2: metric(seam.curvature_change_jump_per_mm2),
             curvature_change_rate_jump_per_mm3: metric(seam.curvature_change_rate_jump_per_mm3),
-            order: seam.order.map(|g| g.as_str().to_string()),
+            order: order(seam),
+            limit: limit(seam, tolerances),
             verdict: verdict(seam.verdict),
         });
     }
@@ -1928,6 +1951,8 @@ fn continuity_between(s: &mut Session, p: &Value, samples: usize, tolerances: ke
                 gap_tolerance_mm: tolerances.gap_mm,
                 angle_tolerance_deg: tolerances.angle_deg,
                 curvature_tolerance_per_mm: tolerances.curvature_per_mm,
+                curvature_change_tolerance_per_mm2: tolerances.curvature_change_per_mm2,
+                curvature_change_rate_tolerance_per_mm3: tolerances.curvature_change_rate_per_mm3,
                 search: search.clone(),
                 current: true,
             },
@@ -2012,11 +2037,61 @@ impl Session {
     }
 }
 
-/// The seam `seam` of `body` as the viewport shades it and its details list it; `counts`: the
-/// edges its measurement left out and could not measure.
+/// The highest order `seam` meets, by its word.
+fn order(seam: &kernel::SeamReport) -> Option<String> {
+    seam.order.map(|g| g.as_str().to_string())
+}
+
+/// The measure of each order G0 … G4, as a seam's report names it.
+const MEASURES: [&str; 5] =
+    ["gap_mm", "normal_angle_deg", "curvature_jump_per_mm", "curvature_change_jump_per_mm2", "curvature_change_rate_jump_per_mm3"];
+
+/// What keeps `seam` from the next order, judged with `tolerances`.
+fn limit(seam: &kernel::SeamReport, tolerances: kernel::ContinuityTolerances) -> Option<contract::SeamLimit> {
+    let limit = seam.limit()?;
+    let at = limit.order.order();
+    Some(contract::SeamLimit {
+        order: limit.order.as_str().to_string(),
+        measure: (*MEASURES.get(at)?).to_string(),
+        value: limit.worst.value,
+        tolerance: *tolerances.by_order().get(at)?,
+        at: limit.worst.at.into(),
+        edge_fraction: limit.worst.edge_fraction,
+    })
+}
+
+/// Edge `edge` of `body`, no station of which could be measured, as the details list it.
+fn unmeasured_edge(body: &solidcraft_doc::ModelBody, edge: usize, samples: usize, tolerances: kernel::ContinuityTolerances) -> ContinuityUnmeasured {
+    let points = body.body.edge_curve(edge).map_or_else(Vec::new, |curve| {
+        let [t0, t1] = curve.interval();
+        let steps = samples.saturating_sub(1).max(1);
+        (0..=steps).filter_map(|k| curve.point(t0 + (t1 - t0) * k as f64 / steps as f64)).collect()
+    });
+    ContinuityUnmeasured {
+        points,
+        details: status_details::ContinuityUnmeasuredDetail {
+            body: body.name.clone(),
+            edge,
+            faces: body.body.topology().edge_faces(edge),
+            samples,
+            gap_tolerance_mm: tolerances.gap_mm,
+            angle_tolerance_deg: tolerances.angle_deg,
+            curvature_tolerance_per_mm: tolerances.curvature_per_mm,
+            curvature_change_tolerance_per_mm2: tolerances.curvature_change_per_mm2,
+            curvature_change_rate_tolerance_per_mm3: tolerances.curvature_change_rate_per_mm3,
+            current: true,
+            geometry_key: body.geometry_key(),
+            feature: body.feature,
+        },
+    }
+}
+
+/// The seam `seam` of `body` between `faces` as the viewport shades it and its details list it;
+/// `counts`: the edges its measurement left out and could not measure.
 fn shown_seam(
     body: &solidcraft_doc::ModelBody,
     seam: &kernel::SeamReport,
+    faces: Vec<usize>,
     tolerances: kernel::ContinuityTolerances,
     [skipped, unmeasured]: [usize; 2],
     between: Option<status_details::ContinuityBetween>,
@@ -2030,14 +2105,22 @@ fn shown_seam(
         details: status_details::ContinuityDetail {
             body: body.name.clone(),
             edge: seam.edge,
+            faces,
             samples: seam.samples,
+            unmeasured_samples: seam.unmeasured_samples,
             gap_tolerance_mm: tolerances.gap_mm,
             angle_tolerance_deg: tolerances.angle_deg,
             curvature_tolerance_per_mm: tolerances.curvature_per_mm,
+            curvature_change_tolerance_per_mm2: tolerances.curvature_change_per_mm2,
+            curvature_change_rate_tolerance_per_mm3: tolerances.curvature_change_rate_per_mm3,
             gap_mm: seam.gap_mm.value,
             normal_angle_deg: seam.normal_angle_deg.value,
             curvature_jump_per_mm: seam.curvature_jump_per_mm.value,
+            curvature_change_jump_per_mm2: seam.curvature_change_jump_per_mm2.value,
+            curvature_change_rate_jump_per_mm3: seam.curvature_change_rate_jump_per_mm3.value,
             length_mm: seam.length,
+            order: order(seam),
+            limit: limit(seam, tolerances),
             verdict: seam.verdict.into(),
             gap_at: [seam.gap_mm.at.x, seam.gap_mm.at.y, seam.gap_mm.at.z],
             gap_fraction: seam.gap_mm.edge_fraction,
@@ -2045,6 +2128,10 @@ fn shown_seam(
             normal_angle_fraction: seam.normal_angle_deg.edge_fraction,
             curvature_jump_at: [seam.curvature_jump_per_mm.at.x, seam.curvature_jump_per_mm.at.y, seam.curvature_jump_per_mm.at.z],
             curvature_jump_fraction: seam.curvature_jump_per_mm.edge_fraction,
+            curvature_change_jump_at: seam.curvature_change_jump_per_mm2.at.into(),
+            curvature_change_jump_fraction: seam.curvature_change_jump_per_mm2.edge_fraction,
+            curvature_change_rate_jump_at: seam.curvature_change_rate_jump_per_mm3.at.into(),
+            curvature_change_rate_jump_fraction: seam.curvature_change_rate_jump_per_mm3.edge_fraction,
             skipped,
             unmeasured,
             between,
@@ -3006,6 +3093,110 @@ mod tests {
             assert!(std::sync::Arc::ptr_eq(&doc, &s.doc) && std::sync::Arc::ptr_eq(&bodies, &s.model.state()));
             assert_eq!(s.undo.len(), undo, "no undo step");
         }
+    }
+
+    /// Sheet Side, the line (0, 0) to (40, 0) extruded 20 mm, and sheet Hood, lofted from its upper
+    /// edge with the same curvature there (G2) to a spline 16 mm above: the change of the curvature
+    /// jumps along the seam, most at a point inside it. Nothing asks the loft for G3.
+    fn side_and_hood() -> Session {
+        let mut s = Session::default();
+        sheet(&mut s, "Side", line([0.0, 0.0], [40.0, 0.0]), 20.0);
+        s.execute("sketch.create", &json!({"plane": "XY", "offset": 36, "name": "Rail"})).unwrap();
+        let rail = s.execute("sketch.spline.fit_point", &json!({"points": [[0, 2], [12, 8], [28, 10], [40, 4]]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        let sections = json!([{"body": "Side", "edges": [[20, 0, 20]]}, {"sketch": "Rail", "curves": rail["created"]["curves"]}]);
+        s.execute("surface.loft", &json!({"sections": sections, "continuity": ["g2", "g0"], "body_name": "Hood"})).unwrap();
+        s
+    }
+
+    /// A join that meets G2 (#44727), inside a body and between two: its limit is the G3 measure,
+    /// its largest value and where that is. Moving only the G3 limit across that value moves the
+    /// order between G2 and G3, and G4, whose limit stays, is what limits it then. The verdict
+    /// asks for G2 only and stays.
+    #[test]
+    fn a_g3_limit_across_the_worst_jump_moves_the_order_of_a_g2_join() {
+        for between in [false, true] {
+            let mut s = side_and_hood();
+            let mut call = json!({"between": ["Side", "Hood"]});
+            if !between {
+                s.execute("surface.stitch", &json!({"bodies": ["Side", "Hood"], "allow_open": true, "body_name": "Skin"})).unwrap();
+                call = json!({"body": "Skin", "edges": [[20, 0, 20]]});
+            }
+            let mut read = |limit: Option<f64>| {
+                if let Some(limit) = limit {
+                    call["curvature_change_tolerance_per_mm2"] = json!(limit);
+                }
+                let v = s.execute("inspect.continuity", &call).unwrap();
+                let seam = if between { v["seams"][0].clone() } else { edges(&v)[0].clone() };
+                let row = s.continuity_details().remove(0);
+                assert_eq!(serde_json::to_value(row.limit).unwrap(), seam["limit"], "the details name the same limit");
+                assert_eq!((json!(row.order), json!(row.faces)), (seam["order"].clone(), seam["faces"].clone()));
+                assert_eq!(seam["faces"].as_array().map(Vec::len), Some(2), "{seam}");
+                (seam, row.curvature_change_tolerance_per_mm2, row.curvature_change_rate_tolerance_per_mm3)
+            };
+            let (seam, change, rate) = read(None);
+            assert_eq!((change, rate), (1e-3, 1e-4), "the defaults");
+            let worst = seam["curvature_change_jump_per_mm2"].clone();
+            let most = worst["value"].as_f64().unwrap();
+            assert!(measures(&seam)[2] < 1e-6 && most > 0.1, "{seam}");
+            assert_eq!((seam["order"].clone(), seam["verdict"].clone()), (json!("g2"), json!("smooth")), "{seam}");
+            assert_eq!(
+                seam["limit"],
+                json!({"order": "g3", "measure": "curvature_change_jump_per_mm2", "value": most, "tolerance": 1e-3,
+                       "at": worst["at"], "edge_fraction": worst["edge_fraction"]})
+            );
+            let at: [f64; 3] = serde_json::from_value(worst["at"].clone()).unwrap();
+            assert!(at[0] > 1.0 && at[0] < 39.0 && near(at[1], 0.0, 1e-6) && near(at[2], 20.0, 1e-6), "inside the seam: {seam}");
+            for (limit, order, next) in [(most * 0.999, "g2", "g3"), (most, "g3", "g4"), (most * 1.001, "g3", "g4")] {
+                let (seam, change, rate) = read(Some(limit));
+                assert_eq!((change, rate), (limit, 1e-4), "only the G3 limit moves");
+                assert_eq!((seam["order"].clone(), seam["limit"]["order"].clone()), (json!(order), json!(next)), "{limit}: {seam}");
+                assert_eq!((seam["verdict"].clone(), seam["curvature_change_jump_per_mm2"].clone()), (json!("smooth"), worst.clone()));
+            }
+        }
+    }
+
+    /// A 90 degree edge with the limits of the report #44727 stays at G0 and is limited by its
+    /// angle; a limit below 0 is refused for each order, and leaves what is shown.
+    #[test]
+    fn the_g3_and_g4_limits_neither_pass_a_right_angle_nor_go_below_zero() {
+        let mut s = Session::default();
+        boxed(&mut s, 40.0);
+        let call = json!({"edges": [[20, 0, 0]], "samples": 5, "curvature_change_tolerance_per_mm2": 0.002, "curvature_change_rate_tolerance_per_mm3": 0.0003});
+        let v = s.execute("inspect.continuity", &call).unwrap();
+        let [edge] = edges(&v).as_slice() else { panic!("one edge: {v}") };
+        assert_eq!((edge["order"].clone(), edge["verdict"].clone()), (json!("g0"), json!("sharp")), "{edge}");
+        assert_eq!((edge["samples"].clone(), edge["unmeasured_samples"].clone()), (json!(5), json!(0)));
+        assert_eq!((edge["limit"]["order"].clone(), edge["limit"]["tolerance"].clone()), (json!("g1"), json!(1.0)), "{edge}");
+        assert!(near(edge["limit"]["value"].as_f64().unwrap(), 90.0, 1e-9), "{edge}");
+        let shown = s.continuity.clone();
+        assert_eq!(shown[0].details.tolerances()[3..], [0.002, 0.0003]);
+        for limit in ["curvature_change_tolerance_per_mm2", "curvature_change_rate_tolerance_per_mm3"] {
+            let error = s.execute("inspect.continuity", &json!({limit: -0.001})).unwrap_err().to_string();
+            assert!(error.contains(limit), "{error}");
+            assert_eq!(s.continuity, shown);
+        }
+    }
+
+    /// The tip of a cone has no tangent plane: the two edges that end there read one station less,
+    /// say so, and stay at the order of the stations that were read.
+    #[test]
+    fn a_station_without_derivatives_is_counted_apart_from_the_failures() {
+        let mut s = Session::default();
+        s.execute("sketch.create", &json!({"plane": "XZ"})).unwrap();
+        s.execute("sketch.line", &json!({"points": [[0, 0], [10, 0], [0, 20], [0, 0]]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        s.execute("solid.revolve", &json!({"axis": "Z", "angle": 90})).unwrap();
+        let v = s.execute("inspect.continuity", &json!({})).unwrap();
+        let unread = |e: &&Value| e["unmeasured_samples"] == 1;
+        assert_eq!(edges(&v).iter().filter(unread).count(), 2, "{v}");
+        for e in edges(&v) {
+            assert_eq!(e["samples"].as_u64().unwrap() + e["unmeasured_samples"].as_u64().unwrap(), 33, "{e}");
+            assert_eq!(e["order"], json!("g0"), "{e}");
+        }
+        assert_eq!(v["bodies"][0]["unmeasured_edges"], json!([]), "each edge has an order");
+        let rows = s.continuity_details();
+        assert_eq!(rows.iter().filter(|row| row.unmeasured_samples == 1 && row.samples == 32).count(), 2);
     }
 
     /// Stitched, the seam inside the new body reads the numbers measured between the two before.

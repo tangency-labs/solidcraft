@@ -408,6 +408,7 @@ fn status_details(s: &mut Session, p: &Value) -> Result<Value> {
         items,
         continuity: s.continuity_details(),
         continuity_open: s.continuity_open_details(),
+        continuity_unmeasured: s.continuity_unmeasured_details(),
         param_warnings: Vec::new(),
     })
     .map_err(|e| bad("view.status_details", e.to_string()))

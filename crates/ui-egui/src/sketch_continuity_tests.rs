@@ -218,7 +218,9 @@ fn set_detail(h: &mut crate::scenario::Harness, id: &str, to: f64) {
     let details = crate::viewport_details::description(&h.app, &effect);
     let mut typed = details.settings.iter().find(|s| s.id == id).unwrap_or_else(|| panic!("no {id}")).value.clone();
     match &mut typed {
-        DetailValue::Length { value, .. } | DetailValue::Number { value, .. } | DetailValue::Angle(value) => *value = to,
+        DetailValue::Length { value, .. } | DetailValue::Number { value, .. } | DetailValue::Quantity { value, .. } | DetailValue::Angle(value) => {
+            *value = to
+        }
         _ => panic!("{id} is no number"),
     }
     let owner = crate::viewport_status::identity(&effect);
@@ -258,7 +260,7 @@ fn settings_from_the_details_hold_and_the_pinned_numbers_follow() {
     assert_eq!((seam.details.samples, seam.details.gap_tolerance_mm), (9, 0.5));
     assert_eq!(marks(), labels);
     fill_between(&mut h.app, 1, BetweenSide { body: "Far".into(), edge: None });
-    assert_eq!(between().settings, [None; 4]);
+    assert_eq!(between().settings, [None; 6]);
 }
 
 /// A body the analysis of everything shown refuses does not keep two selected ones from being
@@ -389,6 +391,195 @@ fn the_fields_stay_with_their_design() {
         assert!(h.app.tool.is_none());
         assert_eq!((between(), marks()), (Between::EMPTY, Vec::new()));
     }
+}
+
+/// Sheet Side, 40 by 20, and sheet Hood lofted from its upper edge with the same curvature (G2) and
+/// no more: its curvature's change jumps most inside the seam. Stitched into Skin or left apart.
+fn side_and_hood(stitched: bool) -> crate::scenario::Harness {
+    let mut h = crate::scenario::Harness::new();
+    sheet(&mut h, "Side", [0.0, 0.0], [40.0, 0.0], 20.0);
+    h.app.run("sketch.create", json!({"plane": "XY", "offset": 36, "name": "Rail"})).unwrap();
+    let rail = h.app.run("sketch.spline.fit_point", json!({"points": [[0, 2], [12, 8], [28, 10], [40, 4]]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let sections = json!([{"body": "Side", "edges": [[20, 0, 20]]}, {"sketch": "Rail", "curves": rail["created"]["curves"]}]);
+    h.app.run("surface.loft", json!({"sections": sections, "continuity": ["g2", "g0"], "body_name": "Hood"})).unwrap();
+    if stitched {
+        h.app.run("surface.stitch", json!({"bodies": ["Side", "Hood"], "allow_open": true, "body_name": "Skin"})).unwrap();
+        h.app.run("inspect.continuity", json!({"edges": [[20, 0, 20]]})).unwrap();
+    } else {
+        h.app.run("inspect.continuity", json!({"between": ["Side", "Hood"]})).unwrap();
+    }
+    h.settle();
+    h
+}
+
+/// The Continuity details as they show now.
+fn details_now(h: &crate::scenario::Harness) -> crate::ui_kit::Details {
+    let effect = h.app.session.status_items().into_iter().find(|item| item.command == "inspect.continuity").unwrap();
+    crate::viewport_details::description(&h.app, &effect)
+}
+
+/// The value and the unit the details show for the setting `id`.
+fn shown_quantity(h: &crate::scenario::Harness, id: &str) -> (f64, String) {
+    match details_now(h).settings.into_iter().find(|s| s.id == id).unwrap_or_else(|| panic!("no {id}")).value {
+        crate::ui_kit::DetailValue::Quantity { value, suffix, .. } => (value, suffix),
+        _ => panic!("{id} is no quantity"),
+    }
+}
+
+/// The limits of G3 and G4 in the details (#44727), inside a body and between two: they start at
+/// the command's defaults, the row names the highest order met with what limits it and where, and
+/// moving only the G3 limit across the largest jump moves the order as the command does.
+#[test]
+fn a_g3_limit_in_the_details_moves_the_order_as_the_command_does() {
+    for stitched in [true, false] {
+        let mut h = side_and_hood(stitched);
+        assert_eq!(shown_quantity(&h, "curvature_change"), (1e-3, " /mm\u{b2}".into()));
+        assert_eq!(shown_quantity(&h, "curvature_change_rate"), (1e-4, " /mm\u{b3}".into()));
+        let row = h.app.session.continuity_details().remove(0);
+        let most = row.curvature_change_jump_per_mm2;
+        let place = (row.curvature_change_jump_fraction * 100.0).round();
+        let [finding] = details_now(&h).findings.try_into().unwrap_or_else(|_| panic!("one row"));
+        assert_eq!(finding.value, format!("G2 \u{b7} {most:.3} /mm\u{b2} \u{b7} {place}%"));
+        assert!(!finding.warning, "a smooth seam is no finding");
+        let tip = finding.tip.unwrap();
+        assert!(tip.contains("Curvature change (G3)") && tip.contains("limit of 0.001 /mm\u{b2}"), "{tip}");
+        for (limit, order) in [(most * 0.999, "g2"), (most * 1.001, "g3")] {
+            set_detail(&mut h, "curvature_change", limit);
+            let shown = h.app.session.continuity_details().remove(0);
+            assert_eq!(shown.tolerances(), [1e-3, 1.0, 0.01, limit, 1e-4], "only the G3 limit moves");
+            assert_eq!(shown.order.as_deref(), Some(order), "{limit} beside {most}");
+            assert!(details_now(&h).findings[0].value.starts_with(&order.to_uppercase()));
+            let mut call = if stitched { json!({"edges": [[20, 0, 20]]}) } else { json!({"between": ["Side", "Hood"]}) };
+            call["curvature_change_tolerance_per_mm2"] = json!(limit);
+            let reply = h.app.run("inspect.continuity", call).unwrap();
+            let seam = if stitched { &reply["bodies"][0]["edges"][0] } else { &reply["seams"][0] };
+            assert_eq!(seam["order"], order, "the command");
+        }
+    }
+}
+
+/// A change of the display unit keeps the limits as they are in the model and converts what is
+/// shown and typed; measuring again with other stations keeps all five.
+#[test]
+fn the_limits_hold_through_a_change_of_unit_and_of_stations() {
+    for stitched in [true, false] {
+        let mut h = side_and_hood(stitched);
+        for (id, to) in [("gap", 0.002), ("angle", 2.0), ("curvature", 0.03), ("curvature_change", 0.3), ("curvature_change_rate", 0.05)] {
+            set_detail(&mut h, id, to);
+        }
+        let limits = [0.002, 2.0, 0.03, 0.3, 0.05];
+        let held = |h: &crate::scenario::Harness| h.app.session.continuity_details().remove(0).tolerances();
+        assert_eq!(held(&h), limits);
+        h.app.session.doc_mut().units = "in".into();
+        assert_eq!(held(&h), limits, "the unit alone changes nothing");
+        let (change, unit) = shown_quantity(&h, "curvature_change");
+        assert!((change - 0.3 * 25.4 * 25.4).abs() < 1e-9 && unit == " /in\u{b2}", "{change}{unit}");
+        let (rate, unit) = shown_quantity(&h, "curvature_change_rate");
+        assert!((rate - 0.05 * 25.4 * 25.4 * 25.4).abs() < 1e-9 && unit == " /in\u{b3}", "{rate}{unit}");
+        set_detail(&mut h, "samples", 9.0);
+        assert_eq!(held(&h), limits, "other stations");
+        assert_eq!(h.app.session.continuity_details()[0].samples, 9);
+        set_detail(&mut h, "curvature_change", 25.4 * 25.4);
+        set_detail(&mut h, "curvature_change_rate", 25.4 * 25.4 * 25.4);
+        for (got, want) in held(&h).into_iter().zip([0.002, 2.0, 0.03, 1.0, 1.0]) {
+            assert!((got - want).abs() < 1e-12, "{got} for {want}");
+        }
+    }
+}
+
+/// A click on a seam's row, not only on its button, selects the faces on both sides and marks
+/// where the seam is limited, with the tool and without it; the mark goes with the analysis.
+#[test]
+fn a_click_on_a_row_shows_both_sides_and_the_limiting_place() {
+    for (stitched, bodies) in [(true, ["Skin", "Skin"]), (false, ["Side", "Hood"])] {
+        let mut h = side_and_hood(stitched);
+        assert!(h.app.tool.is_none());
+        let owner = crate::viewport_status::identity(&h.app.session.status_items()[0]);
+        h.app.viewport_status.open_key = Some(owner);
+        h.frames(3);
+        assert!(crate::viewport_details::located(&h.app).is_none());
+        let id = details_now(&h).findings[0].id.clone();
+        let row = crate::scenario::rect_of(&format!("details:finding:{id}")).expect("the row is published");
+        h.step(&json!({"click": [row.left() + 30.0, row.center().y]})).unwrap();
+        h.frames(2);
+        let sides: Vec<_> = h
+            .app
+            .session
+            .selection
+            .iter()
+            .filter_map(|s| if let solidcraft_engine::Sel::Face { body, index, .. } = s { Some((body.as_str(), *index)) } else { None })
+            .collect();
+        let faces = h.app.session.continuity_details().remove(0).faces;
+        assert_eq!(sides, [(bodies[0], faces[0]), (bodies[1], faces[1])]);
+        let limit = h.app.session.continuity_details().remove(0).limit.unwrap();
+        let (at, label) = crate::viewport_details::located(&h.app).expect("the place is marked");
+        assert_eq!([at.x, at.y, at.z], limit.at);
+        assert_eq!(label, details_now(&h).findings[0].value);
+        assert!(details_now(&h).findings[0].selected);
+        assert!(h.widget(&label).is_some(), "drawn beside its row");
+        h.app.run("inspect.continuity", json!({"clear": true})).unwrap();
+        assert!(crate::viewport_details::located(&h.app).is_none());
+    }
+}
+
+/// A station without derivatives, at the tip of a cone, is named beside the order and not counted
+/// as a failure, and each measurement again asks for all the stations: those read are one less.
+#[test]
+fn unread_stations_are_named_and_asked_for_again() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("sketch.create", json!({"plane": "XZ"})).unwrap();
+    h.app.run("sketch.line", json!({"points": [[0, 0], [10, 0], [0, 20], [0, 0]]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("solid.revolve", json!({"axis": "Z", "angle": 90})).unwrap();
+    h.app.run("inspect.continuity", json!({"edges": [[5, 0, 10]]})).unwrap();
+    for _ in 0..2 {
+        let row = h.app.session.continuity_details().remove(0);
+        assert_eq!((row.samples, row.unmeasured_samples), (32, 1));
+        let finding = details_now(&h).findings.remove(0);
+        assert!(finding.value.starts_with("G0 ") && finding.value.ends_with(" 32/33"), "{}", finding.value);
+        assert!(finding.tip.unwrap().contains("1 of 33 stations"));
+        set_detail(&mut h, "angle", 3.0);
+    }
+}
+
+/// An edge no station of which was read is a row of its own that says so, without a warning; it
+/// goes to its place, and a change measures that edge again.
+#[test]
+fn an_edge_that_could_not_be_measured_is_no_failure() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 20})).unwrap();
+    h.app.run("inspect.continuity", json!({"edges": [[10, 0, 0]], "samples": 5})).unwrap();
+    // No design of our own has such an edge: the measured one is listed as an imported one would be.
+    let seam = h.app.session.continuity.remove(0);
+    let row = seam.details;
+    let details = solidcraft_engine::status_details::ContinuityUnmeasuredDetail {
+        body: row.body.clone(),
+        edge: row.edge,
+        faces: row.faces.clone(),
+        samples: 5,
+        gap_tolerance_mm: 1e-3,
+        angle_tolerance_deg: 1.0,
+        curvature_tolerance_per_mm: 0.01,
+        curvature_change_tolerance_per_mm2: 0.2,
+        curvature_change_rate_tolerance_per_mm3: 0.3,
+        current: true,
+        geometry_key: row.geometry_key,
+        feature: row.feature,
+    };
+    h.app.session.continuity_unmeasured.push(solidcraft_engine::ContinuityUnmeasured { points: seam.points, details });
+    h.settle();
+    let [finding] = details_now(&h).findings.try_into().unwrap_or_else(|_| panic!("one row"));
+    assert_eq!((finding.value.as_str(), finding.warning, finding.target), ("Not measured", false, true));
+    let effect = h.app.session.status_items().remove(0);
+    let owner = crate::viewport_status::identity(&effect);
+    crate::viewport_details::dispatch(&mut h.app, &h.ctx, &owner, crate::ui_kit::DetailEvent::Target(finding.id));
+    assert_eq!(h.app.session.selection.len(), 2, "both faces");
+    assert!(crate::viewport_details::located(&h.app).is_none(), "nothing was measured, so no place is worst");
+    set_detail(&mut h, "samples", 7.0);
+    assert!(h.app.session.continuity_unmeasured.is_empty(), "measured again, it has an order");
+    let row = h.app.session.continuity_details().remove(0);
+    assert_eq!((row.samples, row.tolerances()), (7, [1e-3, 1.0, 0.01, 0.2, 0.3]));
 }
 
 /// What the analysis cannot take is not put in a field, and the status line says why.

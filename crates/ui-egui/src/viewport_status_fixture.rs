@@ -69,8 +69,10 @@ fn specimen(id: &str, readout: bool) -> crate::ui_kit::Details {
                 id: format!("specimen_{index}"),
                 label: tr(msg!("ui.details_fixture_problem")),
                 value: format!("{index}.00 mm"),
+                tip: None,
                 warning: true,
                 target: true,
+                selected: false,
             })
             .collect();
     }

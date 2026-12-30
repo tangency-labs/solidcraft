@@ -65,10 +65,10 @@ fn seam_station(edge_fraction: f64, m: Metrics) -> SeamStation {
     SeamStation { edge_fraction, gap_mm, normal_angle_deg, curvature_jump_per_mm, curvature_change_jump_per_mm2, curvature_change_rate_jump_per_mm3 }
 }
 
-/// The highest order whose metric, and every lower one, is within its tolerance.
+/// The highest order whose metric, and every lower one, is within its tolerance
+/// ([`solidcore_ops::continuity::highest_met`]).
 fn highest_met(worst: Metrics, tolerances: Metrics) -> Option<Continuity> {
-    let met = worst.iter().zip(tolerances).take_while(|(w, t)| **w <= *t).count();
-    met.checked_sub(1).and_then(Continuity::from_order)
+    solidcore_ops::continuity::highest_met(worst, tolerances).and_then(Continuity::from_order)
 }
 
 /// The edge indices `picks` mean, in display-mesh order and without repeats. A point pick uses
@@ -243,7 +243,7 @@ pub fn seams_between(
                     [s.gap_mm, s.normal_angle_deg, s.curvature_jump_per_mm, s.curvature_change_jump_per_mm2, s.curvature_change_rate_jump_per_mm3];
                 (s.edge_fraction, Vec3::from(s.point), metrics)
             });
-            match seam_report(seam.report.edge, Some(seam.length_mm), measured, tolerances) {
+            match seam_report(seam.report.edge, Some(seam.length_mm), samples, measured, tolerances) {
                 Some(report) => seams.push(SeamBetween { edges: seam.edges, along: seam.along, report }),
                 None => unmeasured = unmeasured.saturating_add(1),
             }
@@ -362,7 +362,7 @@ fn measure(body: &Body, edges: &[usize], samples: usize, tolerances: ContinuityT
         FaceSurface::new(f.parameters(), outward.get(i).copied().unwrap_or(true), crate::bridge::boundary_runs_along(&record, i, edge))
     };
     let mut seams = Vec::new();
-    let mut unmeasured = 0usize;
+    let mut unmeasured_edges = Vec::new();
     let mut budget = MAX_STATIONS;
     for index in selected {
         let Some([first, second]) = adjacent.get(index).and_then(|f| <[usize; 2]>::try_from(f.as_slice()).ok()) else { continue };
@@ -379,10 +379,10 @@ fn measure(body: &Body, edges: &[usize], samples: usize, tolerances: ContinuityT
         };
         match report {
             Some(report) => seams.push(report),
-            None => unmeasured += 1,
+            None => unmeasured_edges.push(index),
         }
     }
-    Ok(ContinuityReport { seams, skipped, unmeasured })
+    Ok(ContinuityReport { seams, skipped, unmeasured: unmeasured_edges.len(), unmeasured_edges })
 }
 
 /// One edge's worst gap, normal angle and jumps of curvature, its change and that change's rate.
@@ -402,15 +402,16 @@ fn seam(
         let (at, tangent) = curve.derivs(t0 + (t1 - t0) * f)?;
         Some((f, at, station(at, tangent, &mut on_a, &mut on_b)?))
     });
-    seam_report(index, None, measured, tolerances)
+    seam_report(index, None, samples, measured, tolerances)
 }
 
-/// The report of edge `index` from its stations, each its fraction of the edge, its point and what
-/// it measured: the worst of each metric, the order met and its verdict. `length`: the seam's; the
+/// The report of edge `index` from its stations that measured, of the `asked` taken, each its fraction
+/// of the edge, its point and its metrics: the worst of each metric, the order met and its verdict. `length`: the seam's; the
 /// stations' polyline where not given. `None` where a metric has no finite value at any station.
 fn seam_report(
     index: usize,
     length: Option<f64>,
+    asked: usize,
     measured: impl Iterator<Item = (f64, Vec3, Metrics)>,
     tolerances: ContinuityTolerances,
 ) -> Option<SeamReport> {
@@ -426,12 +427,14 @@ fn seam_report(
     }
     let [gap, angle, jump, change, rate] = worst;
     let [gap, angle, jump, change, rate] = [gap?, angle?, jump?, change?, rate?];
-    let order = highest_met([gap.value, angle.value, jump.value, change.value, rate.value], tolerances.by_order());
+    let worst = [gap.value, angle.value, jump.value, change.value, rate.value];
+    let order = highest_met(worst, tolerances.by_order());
     let length = length.unwrap_or_else(|| points.windows(2).map(|w| w.first().zip(w.get(1)).map_or(0.0, |(a, b)| a.dist(*b))).sum());
     Some(SeamReport {
         edge: index,
         length,
         samples: points.len(),
+        unmeasured_samples: asked.saturating_sub(points.len()),
         gap_mm: gap,
         normal_angle_deg: angle,
         curvature_jump_per_mm: jump,
@@ -750,6 +753,61 @@ mod tests {
         for (order, verdict) in [(None, SeamVerdict::Gap), (Some(Continuity::G0), SeamVerdict::Sharp), (Some(Continuity::G3), SeamVerdict::Smooth)] {
             assert_eq!(SeamVerdict::of(order), verdict);
         }
+    }
+
+    /// An edge along which a face has no tangent plane is named as not measured, with no order. The
+    /// box's top is held as the spline over the same square whose first two rows of points lie on
+    /// x = 0, so its derivative across that edge is 0 all along it. The other eleven keep their
+    /// order, and every station asked for is either read or counted as not read.
+    #[test]
+    fn an_edge_without_derivatives_is_not_measured_and_fails_nothing() {
+        let body = box_body();
+        let edge_at = |x: f64, y: f64| pick_edges(&body, &[EdgePick::Point(Vec3::new(x, y, 10.0))]).unwrap()[0];
+        let (still, beside) = (edge_at(0.0, 5.0), edge_at(5.0, 0.0));
+        let adjacent = topology(&body).unwrap().adjacent;
+        let top = *adjacent[still].iter().find(|face| adjacent[beside].contains(face)).unwrap();
+        let mut record = body.record().clone();
+        let row = |x: f64| vec![[x, 0.0, 10.0], [x, 10.0, 10.0]];
+        record.faces[top].surface = b::Surface::Spline {
+            u_knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            v_knots: vec![0.0, 0.0, 1.0, 1.0],
+            points: vec![row(0.0), row(0.0), row(10.0)],
+        };
+        record.faces[top].domain = [[0.0, 1.0], [0.0, 1.0]];
+        let r = report(&Body::from_record_unheld(record).unwrap());
+        assert_eq!((r.unmeasured, r.unmeasured_edges.as_slice(), r.seams.len()), (1, &[still][..], 11));
+        for seam in &r.seams {
+            assert_eq!(seam.samples + seam.unmeasured_samples, 33, "edge {}", seam.edge);
+            assert_eq!(seam.order, Some(Continuity::G0), "edge {}", seam.edge);
+        }
+    }
+
+    /// What limits a seam is the measure of the lowest order it misses, where that is worst: the
+    /// round's seam misses G2 by 1 / radius, the box's edges G1 by 90 degrees, and a seam that
+    /// meets every order has no limit.
+    #[test]
+    fn a_seams_limit_is_the_measure_of_the_order_above_the_one_it_meets() {
+        let rounded = crate::fillet(&box_body(), &[Vec3::new(10.0, 10.0, 5.0)], 4.0).unwrap();
+        let mut seen = [0; 2];
+        for seam in report(&rounded).seams {
+            let limit = seam.limit().unwrap();
+            let (order, value, count) = match seam.order {
+                Some(Continuity::G1) => (Continuity::G2, 0.25, 0),
+                _ => (Continuity::G1, 90.0, 1),
+            };
+            seen[count] += 1;
+            assert_eq!(limit.order, order);
+            assert!((limit.worst.value - value).abs() < 1e-6, "{limit:?}");
+        }
+        assert_eq!(seen, [2, 13]);
+        let open = ContinuityTolerances {
+            gap_mm: 1.0,
+            angle_deg: 180.0,
+            curvature_per_mm: 1.0,
+            curvature_change_per_mm2: 1.0,
+            curvature_change_rate_per_mm3: 1.0,
+        };
+        assert!(seam_diagnostics(&rounded, &[], 33, open).unwrap().seams.iter().all(|s| s.order == Some(Continuity::G4) && s.limit().is_none()));
     }
 
     /// The wall over y = 0 from x = `from` to `to`, 8 high.

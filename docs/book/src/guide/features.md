@@ -924,11 +924,36 @@ the initial world position and direction. The saved `offset` can be a length exp
 `inspect.section.list` returns the saved section ID and reports `reference` and `stale`
 for attached planes.
 
+## Continuity of a seam
+
+**Continuity Analysis** measures each edge between two faces, and its details list every seam with
+the highest order it meets, the measure that keeps it from the next order, and where along the edge
+that is: `G2 · 0.246 /mm² · 59%` meets the curvature (G2) and is limited by how the curvature
+changes (G3), 59% along the edge. Click a row to go to the seam. Both of its faces are selected and
+the place is marked in the view.
+
+The settings hold one limit for each order: **Gap** (G0), **Angle** (G1), **Curvature tolerance**
+(G2, in 1/mm), **Curvature change (G3)** (in 1/mm²) and **Change rate (G4)** (in 1/mm³). They are
+shown in the design's unit. A change of that unit converts what is shown, not the limit. The colours
+judge up to G2 as before; the order in the list says whether G3 and G4 are met.
+
+A face has no derivatives at some places, such as the tip of a cone. A station there is not
+measured and does not count as a failure: `32/33` after a seam says that 32 of its 33 stations were
+read. An edge without a single station that could be read is listed as **Not measured**.
+
+```json
+{"command": "inspect.continuity", "params": {"curvature_change_tolerance_per_mm2": 0.002, "curvature_change_rate_tolerance_per_mm3": 0.0003}}
+```
+
+Each seam's `order` is the highest order met, `limit` the measure of the next one with its value,
+its tolerance and its place, and `faces` its two faces. `unmeasured_samples` counts the stations
+that were not read, and a body's `unmeasured_edges` names the edges without any.
+
 ## Continuity between two bodies
 
-**Continuity Analysis** measures the seams inside a body: the gap, the angle and the curvature jump
-between the two faces at each edge. It also measures the seam between two surface bodies that are
-not joined, so you can check a surface against its neighbour before you stitch them.
+**Continuity Analysis** also measures the seam between two surface bodies that are not joined, with
+the same limits and the same list, so you can check a surface against its neighbour before you
+stitch them.
 
 While the tool runs, click **First body**, then the first surface body in the view, then the second
 one. Click a free edge instead of a face to measure that edge alone. Two surface bodies, or a free

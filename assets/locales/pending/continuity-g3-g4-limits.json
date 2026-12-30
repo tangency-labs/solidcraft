@@ -1,0 +1,83 @@
+{
+  "en": {
+    "ui.details_curvature_change": "Curvature change (G3)",
+    "ui.details_curvature_change_rate": "Change rate (G4)",
+    "ui.details_seam_limit": "Highest order met: {order}. {measure} is {value}, above the limit of {limit}, {place} along the edge.",
+    "ui.details_seam_met": "Highest order met: G4. Every measure is within its limit.",
+    "ui.details_seam_unmeasured": "Not measured",
+    "ui.details_seam_unmeasured_tip": "A face has no derivatives along this edge, so no order can be given. This is not a failed limit.",
+    "ui.details_seam_unread": "{count} of {total} stations could not be measured, because a face has no derivatives there. They count neither as met nor as failed."
+  },
+  "ar": {
+    "ui.details_curvature_change": "تغيّر الانحناء (G3)",
+    "ui.details_curvature_change_rate": "معدل التغيّر (G4)",
+    "ui.details_seam_limit": "أعلى رتبة محققة: {order}. {measure}: القيمة {value} أعلى من الحد {limit}، عند {place} من طول الحافة.",
+    "ui.details_seam_met": "أعلى رتبة محققة: G4. كل القياسات ضمن حدودها.",
+    "ui.details_seam_unmeasured": "لم يُقَس",
+    "ui.details_seam_unmeasured_tip": "ليس لأحد الأوجه مشتقات على طول هذه الحافة، لذلك لا يمكن تحديد رتبة. هذا ليس تجاوزًا لحد.",
+    "ui.details_seam_unread": "تعذّر قياس {count} من {total} من المواضع لأن أحد الأوجه ليس له مشتقات هناك. لا تُحسب محققة ولا متجاوزة."
+  },
+  "de": {
+    "ui.details_curvature_change": "Krümmungsänderung (G3)",
+    "ui.details_curvature_change_rate": "Änderungsrate (G4)",
+    "ui.details_seam_limit": "Höchste erreichte Stufe: {order}. {measure}: {value}, über der Grenze von {limit}, bei {place} der Kantenlänge.",
+    "ui.details_seam_met": "Höchste erreichte Stufe: G4. Alle Maße liegen innerhalb ihrer Grenzen.",
+    "ui.details_seam_unmeasured": "Nicht messbar",
+    "ui.details_seam_unmeasured_tip": "Eine Fläche hat entlang dieser Kante keine Ableitungen, daher lässt sich keine Stufe angeben. Das ist keine überschrittene Grenze.",
+    "ui.details_seam_unread": "{count} von {total} Messstellen waren nicht messbar, weil eine Fläche dort keine Ableitungen hat. Sie zählen weder als erfüllt noch als überschritten."
+  },
+  "fr": {
+    "ui.details_curvature_change": "Variation de courbure (G3)",
+    "ui.details_curvature_change_rate": "Taux de variation (G4)",
+    "ui.details_seam_limit": "Ordre le plus élevé atteint : {order}. {measure} : {value}, au-dessus de la limite de {limit}, à {place} de l'arête.",
+    "ui.details_seam_met": "Ordre le plus élevé atteint : G4. Toutes les mesures respectent leur limite.",
+    "ui.details_seam_unmeasured": "Non mesuré",
+    "ui.details_seam_unmeasured_tip": "Une face n'a pas de dérivées le long de cette arête : aucun ordre ne peut être donné. Ce n'est pas une limite dépassée.",
+    "ui.details_seam_unread": "{count} stations sur {total} n'ont pas pu être mesurées, car une face n'y a pas de dérivées. Elles ne comptent ni comme respectées ni comme dépassées."
+  },
+  "he": {
+    "ui.details_curvature_change": "שינוי העקמומיות (G3)",
+    "ui.details_curvature_change_rate": "קצב השינוי (G4)",
+    "ui.details_seam_limit": "הסדר הגבוה ביותר שהושג: {order}. {measure}: {value}, מעל הגבול {limit}, ב-{place} לאורך המקצוע.",
+    "ui.details_seam_met": "הסדר הגבוה ביותר שהושג: G4. כל המדידות בתוך הגבולות.",
+    "ui.details_seam_unmeasured": "לא נמדד",
+    "ui.details_seam_unmeasured_tip": "לפאה אין נגזרות לאורך המקצוע הזה, ולכן אי אפשר לקבוע סדר. זו אינה חריגה מגבול.",
+    "ui.details_seam_unread": "לא ניתן היה למדוד {count} מתוך {total} נקודות, כי לפאה אין שם נגזרות. הן אינן נחשבות כעומדות בגבול ואינן נחשבות כחורגות."
+  },
+  "ja": {
+    "ui.details_curvature_change": "曲率の変化 (G3)",
+    "ui.details_curvature_change_rate": "変化率 (G4)",
+    "ui.details_seam_limit": "満たす最高次数: {order}。{measure}: {value} (上限 {limit} を超過)、エッジの {place} の位置。",
+    "ui.details_seam_met": "満たす最高次数: G4。すべての測定値が上限以内です。",
+    "ui.details_seam_unmeasured": "測定不可",
+    "ui.details_seam_unmeasured_tip": "このエッジに沿って面の導関数が得られないため、次数を示せません。上限の超過ではありません。",
+    "ui.details_seam_unread": "{total} か所中 {count} か所は、面の導関数が得られないため測定できませんでした。合格にも超過にも数えません。"
+  },
+  "ko": {
+    "ui.details_curvature_change": "곡률 변화 (G3)",
+    "ui.details_curvature_change_rate": "변화율 (G4)",
+    "ui.details_seam_limit": "충족한 최고 차수: {order}. {measure}: {value}, 한계 {limit} 초과, 모서리의 {place} 위치.",
+    "ui.details_seam_met": "충족한 최고 차수: G4. 모든 측정값이 한계 이내입니다.",
+    "ui.details_seam_unmeasured": "측정 불가",
+    "ui.details_seam_unmeasured_tip": "이 모서리를 따라 면의 도함수가 없어 차수를 알 수 없습니다. 한계 초과가 아닙니다.",
+    "ui.details_seam_unread": "{total}개 지점 중 {count}개는 면의 도함수가 없어 측정할 수 없었습니다. 충족으로도 초과로도 세지 않습니다."
+  },
+  "vi": {
+    "ui.details_curvature_change": "Biến thiên độ cong (G3)",
+    "ui.details_curvature_change_rate": "Tốc độ biến thiên (G4)",
+    "ui.details_seam_limit": "Bậc cao nhất đạt được: {order}. {measure}: {value}, vượt giới hạn {limit}, tại {place} chiều dài cạnh.",
+    "ui.details_seam_met": "Bậc cao nhất đạt được: G4. Mọi số đo đều trong giới hạn.",
+    "ui.details_seam_unmeasured": "Không đo được",
+    "ui.details_seam_unmeasured_tip": "Một mặt không có đạo hàm dọc theo cạnh này nên không thể xác định bậc. Đây không phải là vượt giới hạn.",
+    "ui.details_seam_unread": "Không đo được {count} trong {total} vị trí vì một mặt không có đạo hàm tại đó. Chúng không được tính là đạt hay vượt giới hạn."
+  },
+  "zh": {
+    "ui.details_curvature_change": "曲率变化 (G3)",
+    "ui.details_curvature_change_rate": "变化率 (G4)",
+    "ui.details_seam_limit": "达到的最高阶：{order}。{measure}：{value}，超过限值 {limit}，位于边长的 {place} 处。",
+    "ui.details_seam_met": "达到的最高阶：G4。所有测量值都在限值之内。",
+    "ui.details_seam_unmeasured": "无法测量",
+    "ui.details_seam_unmeasured_tip": "某个面沿此边没有导数，因此无法给出阶数。这不是超出限值。",
+    "ui.details_seam_unread": "{total} 个测点中有 {count} 个无法测量，因为某个面在该处没有导数。它们既不算满足，也不算超出。"
+  }
+}

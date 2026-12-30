@@ -2,6 +2,8 @@
 use schemars::JsonSchema;
 use serde::Serialize;
 
+pub use crate::schema::surface_analysis::SeamLimit;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ContinuityVerdict {
@@ -25,14 +27,29 @@ impl From<crate::kernel::SeamVerdict> for ContinuityVerdict {
 pub struct ContinuityDetail {
     pub body: String,
     pub edge: usize,
+    /// The faces the seam lies between: this body's, then the other side's (`between`'s body's).
+    pub faces: Vec<usize>,
+    /// The stations measured.
     pub samples: usize,
+    /// The stations asked for that gave no values: a face has no derivatives there. No failure.
+    pub unmeasured_samples: usize,
     pub gap_tolerance_mm: f64,
     pub angle_tolerance_deg: f64,
     pub curvature_tolerance_per_mm: f64,
+    pub curvature_change_tolerance_per_mm2: f64,
+    pub curvature_change_rate_tolerance_per_mm3: f64,
     pub gap_mm: f64,
     pub normal_angle_deg: f64,
     pub curvature_jump_per_mm: f64,
+    pub curvature_change_jump_per_mm2: f64,
+    pub curvature_change_rate_jump_per_mm3: f64,
     pub length_mm: f64,
+    /// The highest continuity order met at every station measured (`g0`…`g4`), null where the faces
+    /// do not meet.
+    pub order: Option<String>,
+    /// The measure that keeps the seam from the next order, where it is worst; absent at `g4`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<SeamLimit>,
     pub verdict: ContinuityVerdict,
     pub gap_at: [f64; 3],
     pub gap_fraction: f64,
@@ -40,6 +57,10 @@ pub struct ContinuityDetail {
     pub normal_angle_fraction: f64,
     pub curvature_jump_at: [f64; 3],
     pub curvature_jump_fraction: f64,
+    pub curvature_change_jump_at: [f64; 3],
+    pub curvature_change_jump_fraction: f64,
+    pub curvature_change_rate_jump_at: [f64; 3],
+    pub curvature_change_rate_jump_fraction: f64,
     pub skipped: usize,
     pub unmeasured: usize,
     /// The seam between two bodies this is (`inspect.continuity`'s `between`); absent for a seam
@@ -53,6 +74,25 @@ pub struct ContinuityDetail {
     #[serde(skip)]
     pub(crate) feature: u64,
 }
+
+/// The tolerances a measurement was judged with, from G0 to G4, as each of its rows keeps them.
+macro_rules! tolerances_of {
+    ($($row:ty),*) => {$(
+        impl $row {
+            /// The tolerances from G0 to G4: mm, degrees, 1/mm, 1/mm² and 1/mm³.
+            pub fn tolerances(&self) -> [f64; 5] {
+                [
+                    self.gap_tolerance_mm,
+                    self.angle_tolerance_deg,
+                    self.curvature_tolerance_per_mm,
+                    self.curvature_change_tolerance_per_mm2,
+                    self.curvature_change_rate_tolerance_per_mm3,
+                ]
+            }
+        }
+    )*};
+}
+tolerances_of!(ContinuityDetail, ContinuityOpenDetail, ContinuityUnmeasuredDetail);
 
 /// The other side of a seam between two bodies.
 #[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
@@ -131,10 +171,35 @@ pub struct ContinuityOpenDetail {
     pub gap_tolerance_mm: f64,
     pub angle_tolerance_deg: f64,
     pub curvature_tolerance_per_mm: f64,
+    pub curvature_change_tolerance_per_mm2: f64,
+    pub curvature_change_rate_tolerance_per_mm3: f64,
     #[serde(flatten)]
     pub search: ContinuitySearch,
     /// True only while both bodies still are as they were measured.
     pub current: bool,
+}
+
+/// An edge no station of which could be measured: a face has no derivatives along it. It has no
+/// measures, so it neither fails a tolerance nor passes one.
+#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+pub struct ContinuityUnmeasuredDetail {
+    pub body: String,
+    pub edge: usize,
+    /// The faces it lies between.
+    pub faces: Vec<usize>,
+    /// The stations asked for.
+    pub samples: usize,
+    pub gap_tolerance_mm: f64,
+    pub angle_tolerance_deg: f64,
+    pub curvature_tolerance_per_mm: f64,
+    pub curvature_change_tolerance_per_mm2: f64,
+    pub curvature_change_rate_tolerance_per_mm3: f64,
+    /// True only while the body still is as it was measured.
+    pub current: bool,
+    #[serde(skip)]
+    pub(crate) geometry_key: Option<u64>,
+    #[serde(skip)]
+    pub(crate) feature: u64,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -151,6 +216,9 @@ pub struct StatusDetails {
     /// The open pieces beside the seams between two bodies.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub continuity_open: Vec<ContinuityOpenDetail>,
+    /// The edges that could not be measured.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub continuity_unmeasured: Vec<ContinuityUnmeasuredDetail>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
@@ -185,15 +253,45 @@ impl crate::Session {
             .collect()
     }
 
-    /// Whether Continuity Analysis shows anything: seams, or open pieces.
-    pub fn continuity_shown(&self) -> bool {
-        !(self.continuity.is_empty() && self.continuity_open.is_empty())
+    /// The edges that could not be measured, each as [`Session::continuity_details`] gives a seam.
+    pub fn continuity_unmeasured_details(&self) -> Vec<ContinuityUnmeasuredDetail> {
+        let world = if self.model.is_stale() { None } else { self.cached_world_state() };
+        self.continuity_unmeasured
+            .iter()
+            .map(|edge| {
+                let mut detail = edge.details.clone();
+                detail.current = current(world.as_deref(), &detail.body, detail.geometry_key, detail.feature);
+                detail
+            })
+            .collect()
     }
 
-    /// Take the seams and open pieces shown away.
+    /// How many edges Continuity Analysis lists: seams, open pieces and edges it could not measure.
+    pub fn continuity_count(&self) -> usize {
+        self.continuity.len() + self.continuity_open.len() + self.continuity_unmeasured.len()
+    }
+
+    /// Whether Continuity Analysis shows anything.
+    pub fn continuity_shown(&self) -> bool {
+        self.continuity_count() > 0
+    }
+
+    /// Take everything Continuity Analysis shows away.
     pub(crate) fn clear_continuity(&mut self) {
         self.continuity.clear();
         self.continuity_open.clear();
+        self.continuity_unmeasured.clear();
+    }
+
+    /// The faces `sides` (each a body and its face) as a selection holds them, by a point inside each:
+    /// the two sides of a seam. A face without such a point is left out.
+    pub fn continuity_faces(&self, sides: &[(&str, usize)]) -> Vec<crate::Sel> {
+        let Some(world) = self.cached_world_state() else { return Vec::new() };
+        let side = |&(name, index): &(&str, usize)| {
+            let point = world.body(name)?.body.point_inside_face(index).ok()?;
+            Some(crate::Sel::Face { body: name.to_owned(), index, point })
+        };
+        sides.iter().filter_map(side).collect()
     }
 
     /// Validate again at activation; a button's earlier descriptor is never authority.

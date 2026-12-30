@@ -326,36 +326,35 @@ fn continuity_label(app: &SolveApp, seam: &Value) -> String {
     }
 }
 
-/// Analysis markers: a target with its label.
+/// Analysis markers: a target with its label. The seam picked in the Continuity details is marked
+/// where it is limited, with the tool and without it.
 fn marks(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
+    if let Some((at, label)) = crate::viewport_details::located(app) {
+        mark(painter, proj, at, &label);
+    }
     if !app.tool.as_ref().is_some_and(|t| matches!(t.cmd, "inspect.minimum_radius" | "inspect.center_of_mass" | "inspect.continuity")) {
         MARKS.with(|m| m.borrow_mut().clear());
         return;
     }
-    let tk = solidcraft_theme::Tokens::get();
     MARKS.with(|m| {
         for (at, label) in m.borrow().iter() {
-            let Some(q) = proj.to_screen(*at) else { continue };
-            painter.circle(q, 6.0, tk.panel.gamma_multiply(0.8), Stroke::new(1.6, tk.accent));
-            painter.line_segment([q - egui::vec2(10.0, 0.0), q + egui::vec2(10.0, 0.0)], Stroke::new(1.2, tk.accent));
-            painter.line_segment([q - egui::vec2(0.0, 10.0), q + egui::vec2(0.0, 10.0)], Stroke::new(1.2, tk.accent));
-            let r = painter.text(
-                q + egui::vec2(12.0, -12.0),
-                egui::Align2::LEFT_BOTTOM,
-                label,
-                egui::FontId::proportional(solidcraft_theme::Tokens::get().font_body),
-                tk.text,
-            );
-            painter.rect_filled(r.expand(3.0), tk.radius_sm.saturating_sub(1), tk.panel.gamma_multiply(0.85));
-            painter.text(
-                q + egui::vec2(12.0, -12.0),
-                egui::Align2::LEFT_BOTTOM,
-                label,
-                egui::FontId::proportional(solidcraft_theme::Tokens::get().font_body),
-                tk.text,
-            );
+            mark(painter, proj, *at, label);
         }
     });
+}
+
+/// One marker: a target at `at` with `label` beside it.
+fn mark(painter: &egui::Painter, proj: &Proj, at: Vec3, label: &str) {
+    let Some(q) = proj.to_screen(at) else { return };
+    let tk = solidcraft_theme::Tokens::get();
+    painter.circle(q, 6.0, tk.panel.gamma_multiply(0.8), Stroke::new(1.6, tk.accent));
+    painter.line_segment([q - egui::vec2(10.0, 0.0), q + egui::vec2(10.0, 0.0)], Stroke::new(1.2, tk.accent));
+    painter.line_segment([q - egui::vec2(0.0, 10.0), q + egui::vec2(0.0, 10.0)], Stroke::new(1.2, tk.accent));
+    let font = egui::FontId::proportional(tk.font_body);
+    let at = q + egui::vec2(12.0, -12.0);
+    let r = painter.text(at, egui::Align2::LEFT_BOTTOM, label, font.clone(), tk.text);
+    painter.rect_filled(r.expand(3.0), tk.radius_sm.saturating_sub(1), tk.panel.gamma_multiply(0.85));
+    painter.text(at, egui::Align2::LEFT_BOTTOM, label, font, tk.text);
 }
 
 /// Commands that start with a step of their own: Canvas and Decal ask for the image first,
@@ -739,16 +738,23 @@ pub(crate) struct Between {
     pub search_mm: f64,
     /// What the details set for these two bodies, as [`Between::SETTINGS`] names it; none: the
     /// command's own value.
-    pub settings: [Option<f64>; 4],
+    pub settings: [Option<f64>; 6],
 }
 
 impl Between {
     const EMPTY: Between =
-        Between { sides: [None, None], active: None, search_mm: solidcraft_engine::kernel::DEFAULT_SEARCH_MM, settings: [None; 4] };
+        Between { sides: [None, None], active: None, search_mm: solidcraft_engine::kernel::DEFAULT_SEARCH_MM, settings: [None; 6] };
     /// The search distances the field takes, mm.
     const SEARCH: std::ops::RangeInclusive<f64> = 1e-6..=1e6;
     /// The parameters of a measurement the details edit and the fields do not show.
-    const SETTINGS: [&str; 4] = ["samples", "gap_tolerance_mm", "angle_tolerance_deg", "curvature_tolerance_per_mm"];
+    const SETTINGS: [&str; 6] = [
+        "samples",
+        "gap_tolerance_mm",
+        "angle_tolerance_deg",
+        "curvature_tolerance_per_mm",
+        "curvature_change_tolerance_per_mm2",
+        "curvature_change_rate_tolerance_per_mm3",
+    ];
 
     /// Whether both fields are filled, with these two bodies in either order.
     fn holds(&self, one: &str, other: &str) -> bool {
