@@ -13,12 +13,18 @@
 //! [`DetMath`] gives the same functions as methods of `f64` and `f32` (`a.det_atan2(b)` for
 //! `a.atan2(b)`); an `f32` goes through the `f64` function and is rounded back.
 //!
+//! [`rounding_as_main`] is the one exception: inside it `sin`, `cos`, `sin_cos`, `atan2` and `hypot`
+//! round as in SolidCraft's main, to list sketch regions of one size in main's order.
+//!
 //! `sqrt`, `mul_add`, `abs`, `floor`, `ceil`, `round`, `trunc`, `min`, `max`, `copysign` and
 //! `rem_euclid` stay `std`'s: IEEE 754 rounds them correctly, or they are exact.
 
 #![allow(clippy::disallowed_methods)] // the one caller of the methods clippy.toml bans
 
 use scx_num::fmath;
+
+mod as_main;
+pub use as_main::rounding_as_main;
 
 /// The correctly rounded IEEE 754 square root.
 #[inline]
@@ -31,14 +37,14 @@ pub fn sqrt(x: f64) -> f64 {
 #[inline]
 #[must_use]
 pub fn sin(x: f64) -> f64 {
-    fmath::sin(x)
+    if as_main::on() { as_main::sin(x) } else { fmath::sin(x) }
 }
 
 /// `cos x`, correctly rounded (`scx_num::fmath::cos`).
 #[inline]
 #[must_use]
 pub fn cos(x: f64) -> f64 {
-    fmath::cos(x)
+    if as_main::on() { as_main::cos(x) } else { fmath::cos(x) }
 }
 
 /// `tan x`, correctly rounded (`scx_num::fmath::tan`).
@@ -171,14 +177,14 @@ pub fn ln_1p(x: f64) -> f64 {
 #[inline]
 #[must_use]
 pub fn sin_cos(x: f64) -> (f64, f64) {
-    fmath::sin_cos(x)
+    if as_main::on() { as_main::sin_cos(x) } else { fmath::sin_cos(x) }
 }
 
 /// `atan2(y, x)`, in `[-pi, pi]`, correctly rounded.
 #[inline]
 #[must_use]
 pub fn atan2(y: f64, x: f64) -> f64 {
-    fmath::atan2(y, x)
+    if as_main::on() { as_main::atan2(y, x) } else { fmath::atan2(y, x) }
 }
 
 /// The logarithm of `x` to `base`: `std`'s, as scx has no `log(x, base)` yet.
@@ -206,7 +212,7 @@ pub fn powi(x: f64, n: i32) -> f64 {
 #[inline]
 #[must_use]
 pub fn hypot(x: f64, y: f64) -> f64 {
-    fmath::hypot(x, y)
+    if as_main::on() { as_main::hypot(x, y) } else { fmath::hypot(x, y) }
 }
 
 /// `det`'s functions as methods of `f64` and `f32`, so `a.det_atan2(b)` reads as `a.atan2(b)` did.

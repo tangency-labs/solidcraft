@@ -1726,10 +1726,12 @@ fn a_saved_edit_after_a_conversion_that_trims_its_face_says_so() {
 /// `edit-face-triangle-0.70.0.sc`, saved by the 0.70.0 release CLI: a prism 8 mm tall on the
 /// triangle with two sides of 20 at 60° (100√3 mm²), one corner of its top raised by 2 by a freeform
 /// Edit Face (its area by 2/3 on average: 200/√3 mm³ more), then a hole of radius 1 and
-/// 3 mm deep in its bottom (3π mm³). The top's net has a side in the triangle's first corner, whose
-/// two points 0.70.0 left 8e-10 mm apart and the edit put on the second; they are one point now, the
-/// first. The design is evaluated again on open and gives the same body, its points moved by no more
-/// than that gap.
+/// 3 mm deep in its bottom (3π mm³). 0.70.0 drew the top's net to the corner (10, 10√3), whose two
+/// points it left 8e-10 mm apart, and the edit names the point it had at (20, 0). The design is
+/// evaluated again on open and gives the same body: that corner is raised and no other, and each point is
+/// where one was, within that gap.
+// Test change (behaviour decision 260): scx draws the net to (0, 0), so its points come in another
+// order. They were compared by their index, which says nothing of which corner is raised.
 #[test]
 fn an_edit_face_of_a_triangle_saved_by_0_70_0_opens_the_same() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/edit-face-triangle-0.70.0.sc");
@@ -1756,12 +1758,56 @@ fn an_edit_face_of_a_triangle_saved_by_0_70_0_opens_the_same() {
     let now = net(&s);
     assert_eq!((now.degree, now.count, &now.ties), (saved.degree, saved.count, &saved.ties));
     assert_eq!(now.point(0, 0), now.point(0, 1), "the side in the corner is one point");
-    for (a, b) in now.points.iter().zip(&saved.points) {
-        assert!(a.iter().zip(b).all(|(x, y)| (x - y).abs() <= 1e-9), "{a:?} was {b:?}");
+    let on = |a: &[f64; 3], b: &[f64; 3]| a.iter().zip(b).all(|(x, y)| (x - y).abs() <= 1e-9);
+    for (these, those) in [(&now, &saved), (&saved, &now)] {
+        for a in &these.points {
+            assert!(those.points.iter().any(|b| on(a, b)), "{a:?} is not in {:?}", those.points);
+        }
     }
+    let raised: Vec<_> = now.points.iter().filter(|p| p[2] > 9.0).collect();
+    assert!(matches!(raised[..], [p] if on(p, &[20.0, 0.0, 10.0])), "{raised:?}");
     let area = 100.0 * 3.0_f64.sqrt();
     let want = 8.0 * area + 2.0 * area / 3.0 - 3.0 * std::f64::consts::PI;
     assert!((volume(&s, "P") - want).abs() <= 1e-6 * want, "{} not {want}", volume(&s, "P"));
+}
+
+/// SolidCraft 0.77.0 on solidcore starts the net of an extruded outline's top at another corner than
+/// this version, and an edit names the net's points by their index. Two prisms 8 mm tall whose
+/// picked top corner 0.77.0 raised by 2: on (0, 0), (20, 0), (18, 9), (2, 12), of 189 mm², the corner
+/// at (20, 0), whose share of the raised patch is 46.5 mm² (its bilinear weight over the outline), and
+/// on (0, 0), (30, 0), (5, 8), of 120 mm², the one at (30, 0), a third of it. Opened, the same corner is
+/// raised, and still is where the prism is made 10 mm tall or the design is saved and read again.
+#[test]
+fn an_edit_face_saved_by_0_77_0_raises_the_corner_it_was_made_at() {
+    for (file, area, share, corner) in [
+        ("edit-face-slanted-quad-corner-0.77.0.sc", 189.0, 46.5, [20.0, 0.0]),
+        ("edit-face-scalene-triangle-corner-0.77.0.sc", 120.0, 40.0, [30.0, 0.0]),
+    ] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+        let said = s.settle_recheck(true).join(" ");
+        assert!(!said.contains("differently"), "{file}: {said}");
+        let raised = |s: &Session, when: &str, height: f64| {
+            assert!(s.model.results.iter().all(|r| r.error.is_none()), "{file}, {when}: {:?}", s.model.results);
+            let want = area * height + 2.0 * share;
+            assert!((volume(s, "P") - want).abs() <= 1e-6 * want, "{file}, {when}: {} not {want}", volume(s, "P"));
+            let world = s.world_state().unwrap();
+            let b = &world.body("P").unwrap().body;
+            let nets = (0..b.face_count()).filter_map(|f| crate::kernel::nets::face_net(b, f, usize::MAX).ok());
+            let there = |p: &[f64; 3]| (p[0] - corner[0]).abs().max((p[1] - corner[1]).abs()) < 5e-7;
+            let high: Vec<[f64; 3]> = nets.flat_map(|n| n.points).filter(|p| (p[2] - height - 2.0).abs() < 1e-9).collect();
+            assert!(!high.is_empty() && high.iter().all(there), "{file}, {when}: {high:?}");
+        };
+        raised(&s, "opened", 8.0);
+        let extrude = s.doc.features[1].name.clone();
+        run(&mut s, "timeline.edit", json!({"feature": extrude, "set": {"extent.distance": "10"}}));
+        raised(&s, "taller", 10.0);
+        let bytes = solidcraft_io::write_design_container(&s.doc).unwrap();
+        let mut again = Session::new(solidcraft_io::read_design(&bytes).unwrap());
+        run(&mut again, "timeline.compute_all", json!({}));
+        raised(&again, "read again", 10.0);
+    }
 }
 
 /// A 10 x 10 x 10 box and the parameter `lift` (2 mm), with the four corner points of the box's

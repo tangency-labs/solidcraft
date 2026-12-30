@@ -5,7 +5,7 @@
 # crates have it at `main` (a hand-port of solidcore's cad-geom into crates/math is the port's,
 # not main's). Each baseline move rewrites this file: set the three commits, run
 # `cargo xtask app-geometry --print-moves`, and give each site its reason. Sorted.
-base a2cfc4d6e1
+base f913cc3fb0
 previous 345f0cd4ed
 main 42939542c5
 crates/doc/src/eval_frame_trim.rs:CornerStop::straighten c41 main's corner trim: a post trimmed to the material at a mitred corner; app-only
@@ -26,9 +26,6 @@ crates/kernel/src/cage_profile/revolve.rs:reach_from_axis c41 main's cad-geom ca
 crates/kernel/src/cage_profile/revolve.rs:reaches_axis c41 main's cad-geom cage_profile/revolve.rs (#36222), Form Revolve's cage; scx has none by name yet (PF11642)
 crates/kernel/src/cage_profile/revolve.rs:revolved c41 main's cad-geom cage_profile/revolve.rs (#36222), Form Revolve's cage; scx has none by name yet (PF11642)
 crates/kernel/src/cage_profile/revolve.rs:trimmed c41 main's cad-geom cage_profile/revolve.rs (#36222), Form Revolve's cage; scx has none by name yet (PF11642)
-crates/kernel/src/distance.rs:faces_closest c41 stands in for scx until its faces_contact tries a plane between the bodies itself (drop/solidcraft/faces-contact-divider)
-crates/kernel/src/distance.rs:parted_by_a_plane c41 stands in for scx until its faces_contact tries a plane between the bodies itself (drop/solidcraft/faces-contact-divider)
-crates/kernel/src/distance.rs:range_along c41 stands in for scx until its faces_contact tries a plane between the bodies itself (drop/solidcraft/faces-contact-divider)
 crates/kernel/src/matchsurf.rs:Patch::turned_over c41 main's Match reads the side a turned-over sheet's target looks to from the solidcore record; the port reads it from the face's normal; scx has none by name yet (PF11642)
 crates/kernel/src/midsurface_ops/outline.rs:cone_section c41 main's mid_outline (#43300): a tapered hole's exact section in a drafted wall; goes when scx-bodyq has it (PF11836)
 crates/kernel/src/numbered.rs:merged_into_chord c41 main's cad-geom numbered.rs (#35798): a drawn line merged into a chord; scx has none by name yet (PF11642)

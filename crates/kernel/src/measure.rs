@@ -153,10 +153,19 @@ pub struct SaidVolume {
 }
 
 impl SaidVolume {
-    /// The volume in mm³ with the decimals its error leaves certain, three at most.
+    /// The volume in mm³ with the decimals its error leaves certain, three at most. Where the error
+    /// reaches the whole digits it is "about" the volume, rounded to the tens, hundreds and so on
+    /// that are certain.
     pub fn text(&self) -> String {
-        let decimals = (0..=3).rev().find(|d| self.error <= 0.5 * solidcraft_math::det::powi(10.0, -d)).unwrap_or(0);
-        format!("{:.*}", usize::try_from(decimals).unwrap_or(0), self.volume)
+        // The finest power of ten whose half the error stays within.
+        let power = (-3..=15).find(|p| self.error <= 0.5 * solidcraft_math::det::powi(10.0, *p)).unwrap_or(15);
+        match usize::try_from(-power) {
+            Ok(decimals) => format!("{:.decimals$}", self.volume),
+            Err(_) => {
+                let unit = solidcraft_math::det::powi(10.0, power);
+                format!("about {:.0}", (self.volume / unit).round() * unit)
+            }
+        }
     }
 }
 
@@ -1269,7 +1278,10 @@ mod tests {
     }
 
     /// A volume for a message is measured once for a body and its clones, within the error it
-    /// states, and is said with the decimals that error leaves certain.
+    /// states, and is said with the digits that error leaves certain.
+    ///
+    /// Test change (decision 251): an error of 3 mm³ was said as "48019", whose last digits are not
+    /// certain: 48016 to 48022 is all that is known. It is "about 48020" now.
     #[test]
     fn a_volume_to_say_is_measured_once_and_said_as_far_as_it_is_certain() {
         let post = cylinder(Vec3::ZERO, Vec3::Z, 2.0, 10.0).unwrap();
@@ -1295,7 +1307,20 @@ mod tests {
         assert_eq!(text(48019.0584, 0.0004), "48019.058");
         assert_eq!(text(48019.0584, 0.004), "48019.06");
         assert_eq!(text(48019.0584, 0.04), "48019.1");
-        assert_eq!(text(48019.0584, 3.0), "48019");
+        assert_eq!(text(48019.0584, 0.5), "48019");
+        assert_eq!(text(48019.0584, 3.0), "about 48020");
+        assert_eq!(text(48019.0584, 30.0), "about 48000");
+    }
+
+    /// A cube of 200 mm, measured as roughly as a message allows (1e-7 of 8,000,000 mm³), has an error
+    /// past half a cubic millimetre: its last digit is not said as if it were known.
+    #[test]
+    fn a_large_volume_is_said_to_be_about_what_it_is() {
+        let cube = crate::box_solid(Vec3::ZERO, Vec3::new(200.0, 200.0, 200.0)).unwrap();
+        let said = volume_to_say(&cube).unwrap();
+        assert!((said.volume - 8e6).abs() <= 0.8, "{said:?}");
+        assert_eq!(SaidVolume { error: SAID_ACCURACY * said.volume, ..said }.text(), "about 8000000");
+        assert_eq!(SaidVolume { volume: 7_999_997.2, error: 0.8 }.text(), "about 8000000");
     }
 
     /// What a cut took: a block 20 mm on a side less a 4 × 6 × 8 mm box strictly inside it is a

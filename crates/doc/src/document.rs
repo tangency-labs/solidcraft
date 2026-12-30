@@ -5830,6 +5830,10 @@ pub struct EditFaceBase {
     pub same_sense: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub domain: Option<[[f64; 2]; 2]>,
+    /// The four corners of an analytic face's net as solidcore had it, read from the model of a
+    /// design saved there ([`crate::saved_net_corners`]); an edit made here has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub corners: Option<crate::saved_net_corners::Corners>,
 }
 
 /// The net of a sheet loft a net edit was made on in solidcore, whose nets of such lofts run
@@ -9200,6 +9204,14 @@ pub struct Document {
     /// ignored by equality.
     #[serde(skip)]
     pub midsurface_facing_unsaid: bool,
+    /// Per feature, the regions it picks by their place in a sketch's list which an older version
+    /// may have had at another place: several regions of the sketch are of one size, and the last
+    /// digits of their areas, which decided, came from the system it ran on (behaviour decision
+    /// 258). Each by the sketch and its place now. Also the features whose bodies of one size may
+    /// have changed names for that. The feature's warning says so, of regions while it picks them
+    /// ([`Document::with_regions_to_check`]). Never saved; ignored by equality.
+    #[serde(skip)]
+    pub regions_to_check: crate::RegionsToCheck,
     /// Per Move with Copy that picks features, the bodies it copied, in the order of its copies, as
     /// the last evaluation found them (#41327): the timeline alone cannot tell which bodies a feature
     /// changed, nor the pieces a join left apart. A copy has its source's material by it. Never saved:
@@ -10087,6 +10099,7 @@ impl Document {
             upgrade_evaluation: Default::default(),
             weld_touches: Default::default(),
             midsurface_facing_unsaid: false,
+            regions_to_check: Default::default(),
             copied_bodies: Default::default(),
             render: Default::default(),
             format: default_format(),
@@ -10624,6 +10637,7 @@ impl Document {
             weld_touches: _,
             // what the file it came from left unsaid, not part of the design
             midsurface_facing_unsaid: _,
+            regions_to_check: _,
             // read from the evaluation, never an edit
             copied_bodies: _,
             body_name_log: _,

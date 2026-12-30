@@ -522,7 +522,7 @@ fn fillet_carrying(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -
                     return Err(crate::watch::cancelled_error("fillet"));
                 }
                 let blend = |carried: &Body| crate::scx::ops::blend::fillet(carried, &[*pick], radius, turn);
-                or_refused(e, || concave_overflow_round(body, *pick, radius, blend)).map(|b| (b, Vec::new()))
+                or_refused(e, || concave_rolling_round(body, *pick, radius, blend)).map(|b| (b, Vec::new()))
             }
             _ if loop_may_carry(&e) => {
                 if crate::watch::cancelled() {
@@ -827,7 +827,135 @@ fn carried_on_loop(body: &Body, picks: &[Vec3], reach: f64, blend: impl Fn(&Body
 fn concave_overflow_round(body: &Body, pick: Vec3, reach: f64, blend: impl Fn(&Body) -> Result<Body>) -> Result<Option<Body>> {
     // Each step checked as it is built: one whose result the check refuses fails that step, so
     // the caller never gets a body the feature's check refuses later.
-    crate::validation::validating(crate::Validation::EachStep, || carried_on_round(body, pick, reach, blend)).0
+    crate::validation::validating(crate::Validation::EachStep, || carried_on_round(body, pick, reach, false, blend)).0
+}
+
+/// [`concave_overflow_round`] of a rolling ball of `radius`. With one face carried on, the ball may roll
+/// off the edge's other face onto that one's far edge. That is a round while the carried face itself still
+/// holds the ball's other contact; where the round takes all of both faces, the ball touches neither, and
+/// its round, cut at the one's end, stands higher at the other (scx #2624): not built, so scx's refusal
+/// stands, with the radius that fits ([`rolls_on_neither`]). A chamfer and a round by its chord keep their
+/// section there, and are cut off at both ends alike.
+fn concave_rolling_round(body: &Body, pick: Vec3, radius: f64, blend: impl Fn(&Body) -> Result<Body>) -> Result<Option<Body>> {
+    crate::validation::validating(crate::Validation::EachStep, || carried_on_round(body, pick, radius, true, blend)).0
+}
+
+/// Whether the ball of a round of edge `e` of `body` touches neither of the edge's faces: `joined`, made with
+/// the flat face `c` (of the `found`) carried on, keeps nothing of either. A ball that touches a face within
+/// its outline leaves the part of it past the contact. Asked only of a round scx refused as too large: one that
+/// uses both faces up exactly is right, and scx builds it itself.
+///
+/// Where the ball rolls on from the other face onto the next (a wall into the round of its top edge, or into a
+/// face level with it), it rests there with the wall itself gone ([`rests_on_a_next_face`]).
+///
+/// Where the ball touches `c` exactly at its far end, `c` is used up and holds the ball all the same
+/// ([`touches_carried_face`]).
+///
+/// `from`: `joined`'s history. A face that cannot be followed counts as left.
+fn rolls_on_neither(
+    body: &Body,
+    e: usize,
+    c: &scx_blend::CarriedFace,
+    found: &[scx_blend::CarriedFace],
+    rounded: &Traced,
+    joined: &Body,
+    from: Option<&crate::history::History>,
+) -> Result<bool> {
+    let brep = body.scx()?;
+    let other = brep.edge(body.edge_id(e)?).and_then(|edge| edge.fins().map(|f| f.face).find(|&f| f != c.face));
+    let Some(other) = other else { return Ok(false) };
+    for leg in [c.face, other] {
+        if leg_left(body, leg, found, joined, from)? {
+            return Ok(false);
+        }
+    }
+    Ok(!touches_carried_face(body, e, c, rounded)? && !rests_on_a_next_face(body, e, c, other, rounded)?)
+}
+
+/// Whether the ball of `rounded`, the round of edge `e` of `body` with the flat face `c` carried on, touches
+/// `c` itself and not only its plane past its outline: whether an edge of the round has both its ends within
+/// `LINEAR_TOL` of `c`. Only the contact line has: the arcs at the round's two ends come down to it from the
+/// other face, and the round's far edge lies on that face or its end. `false` where the round has no history to
+/// tell its faces by.
+fn touches_carried_face(body: &Body, e: usize, c: &scx_blend::CarriedFace, rounded: &Traced) -> Result<bool> {
+    use crate::history::FaceOrigin;
+    let Some(from) = &rounded.from else { return Ok(false) };
+    let Some(face) = body.scx_held()?.ids().face_index(c.face) else { return Ok(false) };
+    let made = rounded.body.scx()?;
+    for (i, f) in from.faces.iter().enumerate() {
+        if !f.origins.contains(&FaceOrigin::Edge { operand: 0, edge: e }) {
+            continue;
+        }
+        for u in made.face(rounded.body.face_id(i)?).into_iter().flat_map(|face| face.uses()) {
+            let edge = u.edge();
+            let ends = [edge.start(), edge.end()].map(|v| of_point(v.point())).map(|p| [p.x, p.y, p.z]);
+            let near = body.closest_to_points(&[face], &ends)?;
+            if near.iter().all(|n| n.is_some_and(|n| n.distance <= solidcraft_geom::LINEAR_TOL)) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Whether anything of face `leg` of `body` is left in `joined`, by `joined`'s history `from`: another face
+/// level with the leg elsewhere on the part is not the leg. Without a history, whether `joined` has a face on
+/// the leg's plane, where the leg is one of the flat faces `found`; else `true`.
+fn leg_left(
+    body: &Body,
+    leg: scx_brep::FaceId,
+    found: &[scx_blend::CarriedFace],
+    joined: &Body,
+    from: Option<&crate::history::History>,
+) -> Result<bool> {
+    if let Some(from) = from {
+        let Some(face) = body.scx_held()?.ids().face_index(leg) else { return Ok(true) };
+        let own = crate::history::FaceOrigin::Face { operand: 0, face };
+        return Ok(from.faces.iter().any(|f| f.origins.contains(&own)));
+    }
+    let Some(c) = found.iter().find(|c| c.face == leg) else { return Ok(true) };
+    let brep = joined.scx()?;
+    crate::scx::with_cx(|cx| {
+        let mut budget = cx.budget();
+        scx_blend::plane_face_survives(brep, c.origin, c.along, c.across, &mut budget, cx.stop)
+    })
+    .map_err(|err| KernelError::Failed(err.to_string()))
+}
+
+/// Whether the ball of `rounded`, the round of edge `e` of `body` with the flat face `c` carried on, rests on a
+/// face of `body` past the edge's two (`c` and `other`): whether the round runs into one without a corner. Where
+/// the ball rolls over a sharp end of `other` instead, the round meets the face past that end at a corner, as
+/// it meets the faces at its own two ends. `false` where the round has no history to tell its faces by.
+///
+/// Not `scx_blend::rolled_off_other_face`: it measures the round against `other`'s surface carried on, up to
+/// 0.01 off it, so just past a wall's end on the round of its top edge it reads the turn of that round as
+/// rolled off.
+fn rests_on_a_next_face(body: &Body, e: usize, c: &scx_blend::CarriedFace, other: scx_brep::FaceId, rounded: &Traced) -> Result<bool> {
+    use crate::history::FaceOrigin;
+    let Some(from) = &rounded.from else { return Ok(false) };
+    let legs = [c.face, other].map(|leg| body.scx_held().ok()?.ids().face_index(leg));
+    let [Some(carried), Some(other)] = legs else { return Ok(false) };
+    let legs = [carried, other];
+    let made = rounded.body.scx()?;
+    let ids = rounded.body.scx_held()?.ids();
+    let next_face = |f: scx_brep::FaceId| {
+        ids.face_index(f).and_then(|i| from.faces.get(i)).is_some_and(|f| {
+            let next = |o: &FaceOrigin| matches!(o, FaceOrigin::Face { operand: 0, face } if !legs.contains(face));
+            !f.origins.is_empty() && f.origins.iter().all(next)
+        })
+    };
+    for (i, f) in from.faces.iter().enumerate() {
+        if !f.origins.contains(&FaceOrigin::Edge { operand: 0, edge: e }) {
+            continue;
+        }
+        for u in made.face(rounded.body.face_id(i)?).into_iter().flat_map(|face| face.uses()) {
+            let edge = u.edge();
+            if edge.fins().any(|f| next_face(f.face)) && !crate::smooth_edges::sharp_join(made, edge.id()) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// `rounded` (the blend of `body` with `slab` joined to it) less what lies outside `body`, `slab`
@@ -1020,8 +1148,8 @@ fn closes_opening(body: &Body, c: &scx_blend::CarriedFace, plane: &solidcraft_va
     Some(false)
 }
 
-/// [`concave_overflow_round`]'s steps.
-fn carried_on_round(body: &Body, pick: Vec3, reach: f64, blend: impl Fn(&Body) -> Result<Body>) -> Result<Option<Body>> {
+/// [`concave_overflow_round`]'s steps, and with `rolls` [`concave_rolling_round`]'s.
+fn carried_on_round(body: &Body, pick: Vec3, reach: f64, rolls: bool, blend: impl Fn(&Body) -> Result<Body>) -> Result<Option<Body>> {
     use solidcraft_values::{Loop2, Plane, Region2, Vec2};
     // Where it applies: one edge picked, a body scx holds, and a face to carry on
     // (`scx_blend::carried_faces`).
@@ -1112,6 +1240,11 @@ fn carried_on_round(body: &Body, pick: Vec3, reach: f64, blend: impl Fn(&Body) -
             }
         };
         let joined = closed(body, joined).map_err(failed("checking that the result is closed"))?;
+        // Neither of the edge's two faces holds the ball any more.
+        let what = "checking that the round still rolls on one of its faces";
+        if rolls && rolls_on_neither(body, e, c, &found, &rounded, &joined, from.as_ref()).map_err(failed(what))? {
+            return Err(None);
+        }
         let what = "measuring the result";
         if volume(&joined).map_err(failed(what))? > volume(body).map_err(failed(what))? {
             Ok(over_body_alone(joined, from, body, &[e]))
@@ -4468,6 +4601,177 @@ mod tests {
             assert_eq!(faces_from_edge(&out, &body, BOSS_EDGE), 1, "r {r}");
             last = m.volume;
         }
+    }
+
+    /// An L 20 long, 5 thick, its floor reaching `floor` and its wall `wall` past the inside edge at x = y = 5.
+    fn ell(floor: f64, wall: f64) -> Body {
+        let foot = crate::box_solid(Vec3::ZERO, Vec3::new(5.0 + floor, 5.0, 20.0)).unwrap();
+        let back = crate::box_solid(Vec3::ZERO, Vec3::new(5.0, 5.0 + wall, 20.0)).unwrap();
+        crate::boolean(&foot, &back, crate::BoolOp::Union).unwrap().unwrap()
+    }
+
+    /// The L's inside edge.
+    const ELL_EDGE: Vec3 = Vec3::new(5.0, 5.0, 10.0);
+
+    /// [`ell`]'s volume without a blend.
+    fn ell_volume(floor: f64, wall: f64) -> f64 {
+        20.0 * (5.0 * (5.0 + floor) + 5.0 * wall)
+    }
+
+    /// The area under a circle of radius `r` about the origin, from x = `from` to `r`.
+    fn circle_past(r: f64, from: f64) -> f64 {
+        0.5 * (r * r * (PI / 2.0 - (from / r).det_asin()) - from * (r * r - from * from).sqrt())
+    }
+
+    /// The section between two square faces and a circle of radius `r` tangent to both, less what stands past
+    /// an end `leg` from the corner, for each of `legs`.
+    fn round_cut_at(r: f64, legs: &[f64]) -> f64 {
+        let past = |leg: f64| if leg < r { r * (r - leg) - (PI / 4.0 * r * r - circle_past(r, r - leg)) } else { 0.0 };
+        (1.0 - PI / 4.0) * r * r - legs.iter().map(|&l| past(l)).sum::<f64>()
+    }
+
+    /// The section under a ball of radius `r` that touches the long leg and the end of the short one, `short`
+    /// from the corner. It touches the long leg sqrt(2 r short - short^2) from the corner.
+    fn round_over_an_end(r: f64, short: f64) -> f64 {
+        let touch = (2.0 * r * short - short * short).sqrt();
+        short * touch - circle_past(r, r - short)
+    }
+
+    fn ell_rounded(floor: f64, wall: f64, r: f64) -> Result<Body> {
+        fillet_removing(&ell(floor, wall), &[ELL_EDGE], r, FilletTurn::Mitre).map(|(b, _)| b)
+    }
+
+    fn volume_of(b: &Body) -> f64 {
+        crate::measure(b).unwrap().volume
+    }
+
+    /// Decision 256 (APP-193, scx #2624): a round longer than both legs of an L touches neither. It is refused,
+    /// and the refusal names 35, which builds; up to there each round is the round's section over the length.
+    /// The round of 36 came out at 13052.574 mm^3, higher at the one end than at the other.
+    #[test]
+    fn a_round_longer_than_both_legs_is_refused_and_names_the_one_that_fits() {
+        for r in [20.0, 34.9, 35.0] {
+            let v = volume_of(&ell_rounded(35.0, 35.0, r).unwrap_or_else(|e| panic!("r {r}: {e}")));
+            let by_hand = ell_volume(35.0, 35.0) + 20.0 * round_cut_at(r, &[]);
+            assert!((v - by_hand).abs() < 1e-3, "r {r}: {v}, by hand {by_hand}");
+        }
+        for r in [35.001, 35.05, 35.14, 35.5, 36.0, 40.0, 60.0] {
+            let e = ell_rounded(35.0, 35.0, r).err().unwrap_or_else(|| panic!("r {r} built"));
+            assert!(matches!(e.peeled(), KernelError::TooLarge(_)), "r {r}: {e}");
+            let fits = e.largest_fit().unwrap_or_else(|| panic!("r {r} names no radius: {e}"));
+            assert!((fits - 35.0).abs() < 0.02, "r {r} names {fits}: {e}");
+            assert!(ell_rounded(35.0, 35.0, fits).is_ok(), "r {r}: {fits} is said to build");
+        }
+        // Longer than the long leg too, whichever of the two it is.
+        for (floor, wall) in [(35.0, 60.0), (60.0, 35.0)] {
+            let e = ell_rounded(floor, wall, 70.0).err().unwrap_or_else(|| panic!("{floor} x {wall} built"));
+            assert!(matches!(e.peeled(), KernelError::TooLarge(_)), "{floor} x {wall}: {e}");
+        }
+    }
+
+    /// Where one leg is long enough the ball rolls on over the short one's end, by hand: as scx builds it, and
+    /// with a face carried on, whichever face that is (with the short one the round is cut off at its end).
+    #[test]
+    fn a_round_longer_than_one_leg_builds() {
+        for (floor, wall) in [(35.0, 60.0), (60.0, 35.0)] {
+            let (body, before) = (ell(floor, wall), ell_volume(floor, wall));
+            for r in [36.0, 40.0, 59.0, 61.0] {
+                let over = before + 20.0 * round_over_an_end(r, 35.0);
+                let v = volume_of(&ell_rounded(floor, wall, r).unwrap_or_else(|e| panic!("{floor} x {wall}, r {r}: {e}")));
+                assert!((v - over).abs() < 1e-3, "{floor} x {wall}, r {r}: {v}, by hand {over}");
+                let blend = |b: &Body| crate::scx::ops::blend::fillet(b, &[ELL_EDGE], r, FilletTurn::Mitre);
+                let carried = concave_rolling_round(&body, ELL_EDGE, r, blend).unwrap().unwrap_or_else(|| panic!("{floor} x {wall}, r {r}"));
+                let (v, cut) = (volume_of(&carried), before + 20.0 * round_cut_at(r, &[35.0]));
+                assert!((v - over).abs() < 1e-3 || (v - cut).abs() < 1e-3, "{floor} x {wall}, r {r}: {v}, by hand {over} or {cut}");
+            }
+        }
+    }
+
+    /// The ball over the short leg's end that touches the long one exactly at its own end uses both legs up, and
+    /// is right (scx's own case). With the long leg 0.001 shorter it touches neither; 0.1 longer, some is left.
+    #[test]
+    fn a_round_that_uses_the_long_leg_up_exactly_builds() {
+        let (r, short) = (36.0, 35.0);
+        let long = 1295.0_f64.sqrt();
+        for more in [0.0, 0.1] {
+            for (floor, wall) in [(short, long + more), (long + more, short)] {
+                let v = volume_of(&ell_rounded(floor, wall, r).unwrap_or_else(|e| panic!("{floor} x {wall}: {e}")));
+                let by_hand = ell_volume(floor, wall) + 20.0 * round_over_an_end(r, short);
+                assert!((v - by_hand).abs() < 1e-3, "{floor} x {wall}: {v}, by hand {by_hand}");
+            }
+        }
+        for (floor, wall) in [(short, long - 1e-3), (long - 1e-3, short)] {
+            assert!(ell_rounded(floor, wall, r).is_err(), "{floor} x {wall} built");
+        }
+    }
+
+    /// Another face level with a leg, elsewhere on the part, is not the leg: the round past both legs is refused
+    /// all the same.
+    #[test]
+    fn a_face_level_with_a_leg_elsewhere_does_not_let_a_round_past_both_legs_through() {
+        let add = |to: Body, lo: Vec3, hi: Vec3| crate::boolean(&to, &crate::box_solid(lo, hi).unwrap(), crate::BoolOp::Union).unwrap().unwrap();
+        // A block on a lower bar, its top level with the floor's; and turned, its side level with the wall's.
+        let floor = add(ell(35.0, 35.0), Vec3::new(-25.0, 0.0, 0.0), Vec3::new(5.0, 2.0, 20.0));
+        let floor = add(floor, Vec3::new(-30.0, 0.0, 0.0), Vec3::new(-20.0, 5.0, 20.0));
+        let wall = add(ell(35.0, 35.0), Vec3::new(0.0, -25.0, 0.0), Vec3::new(2.0, 5.0, 20.0));
+        let wall = add(wall, Vec3::new(0.0, -30.0, 0.0), Vec3::new(5.0, -20.0, 20.0));
+        // The bar's 20 x 2 beside the L and outside the block, and the block's 10 x 5.
+        let before = ell_volume(35.0, 35.0) + 20.0 * (20.0 * 2.0 + 10.0 * 5.0);
+        for (name, body) in [("floor", floor), ("wall", wall)] {
+            assert!((volume_of(&body) - before).abs() < 1e-6, "{name}: {}", volume_of(&body));
+            let round = |r: f64| fillet_removing(&body, &[ELL_EDGE], r, FilletTurn::Mitre).map(|(b, _)| b);
+            let (v, by_hand) = (volume_of(&round(35.0).unwrap()), before + 20.0 * round_cut_at(35.0, &[]));
+            assert!((v - by_hand).abs() < 1e-3, "{name}: {v}, by hand {by_hand}");
+            for r in [35.1, 36.0] {
+                let e = round(r).err().unwrap_or_else(|| panic!("{name}, r {r} built"));
+                assert!(matches!(e.peeled(), KernelError::TooLarge(_)), "{name}, r {r}: {e}");
+            }
+        }
+    }
+
+    /// A wall that runs on smoothly into the round of its top: the ball touches that round with the wall's flat
+    /// part gone and the floor too short, and the blend, cut at the floor's end, is right by hand.
+    #[test]
+    fn a_round_that_rolls_on_from_the_wall_onto_its_rounded_top_builds() {
+        // The floor 30, the wall flat to 32 and then rounded 4 to its top at 36.
+        let (floor, flat, top) = (30.0, 32.0, 4.0);
+        let body = crate::fillet(&ell(floor, flat + top), &[Vec3::new(5.0, 5.0 + flat + top, 10.0)], top).unwrap();
+        let before = ell_volume(floor, flat + top) - 20.0 * (1.0 - PI / 4.0) * top * top;
+        assert!((volume_of(&body) - before).abs() < 1e-3);
+        for r in [33.0_f64, 34.0, 36.0] {
+            // The ball's centre from the wall's plane, and its contact on the top's round, just behind that plane.
+            let centre = ((r + top) * (r + top) - (r - flat) * (r - flat)).sqrt() - top;
+            let contact = (centre + top) * top / (r + top) - top;
+            let under = r * (floor - contact) - (circle_past(r, centre - floor) - circle_past(r, centre - contact));
+            let behind = -contact * flat + circle_past(top, top + contact);
+            let by_hand = before + 20.0 * (under - behind);
+            let v = volume_of(&fillet_removing(&body, &[ELL_EDGE], r, FilletTurn::Mitre).unwrap_or_else(|e| panic!("r {r}: {e}")).0);
+            assert!((v - by_hand).abs() < 1e-3, "r {r}: {v}, by hand {by_hand}");
+        }
+    }
+
+    /// An outside edge's round past both far edges leaves the ball touching neither face too, and is right: what
+    /// is left of a 10 x 10 bar under a circle of 12 about (-2, -2).
+    #[test]
+    fn an_outside_round_past_both_far_edges_still_builds() {
+        let bar = crate::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 20.0)).unwrap();
+        let (body, _) = fillet_removing(&bar, &[Vec3::new(10.0, 10.0, 10.0)], 12.0, FilletTurn::Mitre).unwrap();
+        let end = 140.0_f64.sqrt();
+        let by_hand = 20.0 * (circle_past(12.0, 2.0) - circle_past(12.0, end) - 2.0 * (end - 2.0));
+        assert!((volume_of(&body) - by_hand).abs() < 1e-3, "{}, by hand {by_hand}", volume_of(&body));
+    }
+
+    /// A chamfer, and a round given by its chord, keep their section past the legs' ends and are cut off there,
+    /// at both alike: right as they are, and not refused with the rolling round of the same size.
+    #[test]
+    fn a_chamfer_and_a_chord_round_longer_than_both_legs_are_cut_off_at_both_ends() {
+        let (body, before) = (ell(35.0, 35.0), ell_volume(35.0, 35.0));
+        // 36 x 36 / 2 less a triangle of 1 x 1 past each leg's end
+        let v = volume_of(&chamfer_carrying_face(&body, &[ELL_EDGE], 36.0).unwrap());
+        assert!((before - 7500.0).abs() < 1e-9 && (v - 20440.0).abs() < 1e-3, "{v}");
+        let v = volume_of(&crate::blend_variable::fillet_chord(&body, &[ELL_EDGE], 36.0 * 2.0_f64.sqrt()).unwrap());
+        let by_hand = before + 20.0 * round_cut_at(36.0, &[35.0, 35.0]);
+        assert!((v - by_hand).abs() < 1e-3, "{v}, by hand {by_hand}");
     }
 
     /// An L-shaped prism 40 tall, its notch's faces at x = 8 and y = 8, whose arm ends at x = -22

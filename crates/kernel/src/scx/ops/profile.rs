@@ -142,7 +142,7 @@ fn wall_roles(
 /// pieces of one curve, which solidcore sweeps or turns as one wall over one B-spline
 /// (`extrude_joined`, `revolve_joined`).
 fn free_form_joins(loops: &[&NumberedLoop], one_curve: &dyn Fn(&Seg2, &Seg2) -> bool) -> Vec<Vec<bool>> {
-    let joins = |s: &Seg2, t: &Seg2| convert::free_form_degree(s).is_some_and(|d| convert::free_form_degree(t) == Some(d)) && one_curve(s, t);
+    let joins = |s: &Seg2, t: &Seg2| crate::build::makes_one_wall(s, t, one_curve);
     loops
         .iter()
         .map(|l| {

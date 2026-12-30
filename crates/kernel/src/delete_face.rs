@@ -50,9 +50,10 @@ fn healed_or_undersides(body: &Body, faces: &[usize]) -> std::result::Result<Bod
     let _span = solidcraft_profile::span("kernel", "delete_faces");
     heal_selection(body, faces).map_err(|Refusal { error, undersides }| {
         let error = match &error {
-            KernelError::Invalid(m) if m.contains(OPEN_GAP) => {
-                open_gap_with_faces_to_add(body, faces).or_else(|| curved_refusal(body, faces, m)).unwrap_or(error)
-            }
+            KernelError::Invalid(m) if m.contains(OPEN_GAP) => open_gap_with_faces_to_add(body, faces)
+                .or_else(|| rim_that_stays_refusal(body, faces))
+                .or_else(|| curved_refusal(body, faces, m))
+                .unwrap_or(error),
             _ => error,
         };
         (error, undersides)
@@ -158,8 +159,9 @@ pub enum Growth {
     /// Neighbours the heal shrinks to nothing: the rest of a wedge or tetra, the other wall of
     /// a notch.
     Emptied,
-    /// Faces the pick leaves standing with at most one other face to meet: the last side of a
-    /// wall whose top, ends and other side are picked.
+    /// Faces the pick leaves standing with at most one other face to meet, along an open row of
+    /// edges: the last side of a wall whose top, ends and other side are picked. A face that keeps
+    /// a closed rim (a hole's chamfer, a pin's wall) is none of these (decision 245).
     Stranded,
     /// The rest of a boss or pocket that what is left of it cannot close round: a box boss
     /// short of a side or its top.
@@ -183,6 +185,17 @@ pub struct Grown {
 /// selection heals. The plain pick always runs first and its result is the answer, so no
 /// selection that heals on its own changes; if no rule heals, the plain refusal stands.
 pub fn delete_faces_grown(body: &Body, faces: &[usize]) -> Result<Grown> {
+    grown(body, faces, false)
+}
+
+/// [`delete_faces_grown`] for the solid that picked faces stand for ([`crate::face_set_tool`]): a
+/// face that keeps a closed rim goes too, as nothing is taken off the body there. The chamfer of a
+/// hole whose wall is picked is copied with it.
+pub(crate) fn delete_faces_grown_whole(body: &Body, faces: &[usize]) -> Result<Grown> {
+    grown(body, faces, true)
+}
+
+fn grown(body: &Body, faces: &[usize], closed_rims_too: bool) -> Result<Grown> {
     let (refused, undersides) = match healed_or_undersides(body, faces) {
         Ok(body) => return Ok(Grown { body, added: Vec::new(), growth: None }),
         Err(refused) => refused,
@@ -199,7 +212,13 @@ pub fn delete_faces_grown(body: &Body, faces: &[usize]) -> Result<Grown> {
     let continued = || vec![other_pieces(body, &del)];
     let enclosed = || vec![enclosed_faces(body, &del)];
     let emptied = || emptied_rounds(body, &del);
-    let stranded = || if refused.to_string().contains(OPEN_GAP) { vec![stranded_faces(body, &del)] } else { Vec::new() };
+    let stranded = || {
+        if !refused.to_string().contains(OPEN_GAP) {
+            return Vec::new();
+        }
+        let LeftOver { open, closed } = left_over_faces(body, &del);
+        if closed_rims_too { vec![open.into_iter().chain(closed).collect()] } else { vec![open] }
+    };
     let lump = || vec![fallen_lump(body, &del)];
     // The faces an open-gap refusal names are tried before the corner solve's guess: the
     // refusal has already healed with them.
@@ -320,7 +339,7 @@ fn enclosed_faces(body: &Body, del: &BTreeSet<usize>) -> Vec<usize> {
 /// these, [`Growth::Stranded`]). `None` keeps the plain refusal.
 fn open_gap_with_faces_to_add(body: &Body, faces: &[usize]) -> Option<KernelError> {
     let del: BTreeSet<usize> = faces.iter().copied().collect();
-    let stranded = stranded_faces(body, &del);
+    let stranded = left_over_faces(body, &del).open;
     if stranded.is_empty() {
         return None;
     }
@@ -335,26 +354,84 @@ fn open_gap_with_faces_to_add(body: &Body, faces: &[usize]) -> Option<KernelErro
     )))
 }
 
+/// The refusal of an open gap beside a face that keeps a closed rim ([`LeftOver::closed`]) and that
+/// the kernel can't carry on over the gap: the chamfer, round or countersink of a hole whose wall is
+/// picked, the wall of a pin whose top is. It names the first such face with its place. Such a face
+/// is never taken along (decision 245); it is said to go only where the heal with it works. `None`
+/// keeps the plain refusal.
+fn rim_that_stays_refusal(body: &Body, faces: &[usize]) -> Option<KernelError> {
+    let del: BTreeSet<usize> = faces.iter().copied().collect();
+    let LeftOver { open, closed } = left_over_faces(body, &del);
+    if closed.is_empty() {
+        return None;
+    }
+    let with: Vec<usize> = del.iter().chain(&open).chain(&closed).copied().collect();
+    heal_selection(body, &with).ok()?;
+    let (named, places): (Vec<String>, Vec<_>) =
+        closed.iter().chain(&open).map(|&f| face_in_words(body, f, crate::surface_untrim::face_point(body, f).ok())).unzip();
+    let (which, it, goes) = match named.as_slice() {
+        [one] => (one.clone(), "it", "it"),
+        [rest @ .., last] => (format!("{} and {last}", rest.join(", ")), "them", "they"),
+        [] => return None,
+    };
+    let refusal = fail(format!("{OPEN_GAP}: {which} can't be carried on to close it. Select {it} too if {goes} should go"));
+    Some(match places.into_iter().flatten().next() {
+        Some(at) => refusal.at(at),
+        None => refusal,
+    })
+}
+
+/// The faces a selection leaves bordering it with at most one other face to meet, by the edges they
+/// keep: those they share with faces that stay.
+struct LeftOver {
+    /// The edges it keeps are open rows with loose ends, as the foot of a wall's last side: nothing
+    /// is left there for the face to close against. Or it keeps none at all.
+    open: Vec<usize>,
+    /// Some of the edges it keeps close into a loop: the face is a whole chamfer, round, wall, bore
+    /// or floor of its own, which may have been meant to stay.
+    closed: Vec<usize>,
+}
+
 /// The faces `del` leaves bordering it with at most one other face to meet.
-fn stranded_faces(body: &Body, del: &BTreeSet<usize>) -> Vec<usize> {
-    let face_edges = all_face_edges(body);
-    let mut edge_faces: HashMap<u32, Vec<usize>> = HashMap::new();
-    for (f, edges) in face_edges.iter().enumerate() {
-        for e in edges {
-            edge_faces.entry(*e).or_default().push(f);
+fn left_over_faces(body: &Body, del: &BTreeSet<usize>) -> LeftOver {
+    let topology = body.topology();
+    let mut out = LeftOver { open: Vec::new(), closed: Vec::new() };
+    for (f, edges) in all_face_edges(body).into_iter().enumerate().filter(|(f, _)| !del.contains(f)) {
+        let across: Vec<(u32, Vec<usize>)> =
+            edges.into_iter().map(|e| (e, topology.edge_faces(e as usize).into_iter().filter(|g| *g != f).collect())).collect();
+        let met: BTreeSet<usize> = across.iter().flat_map(|(_, on)| on).copied().filter(|g| !del.contains(g)).collect();
+        if met.len() > 1 || !across.iter().any(|(_, on)| on.iter().any(|g| del.contains(g))) {
+            continue;
+        }
+        let kept: Option<Vec<[u32; 2]>> =
+            across.iter().filter(|(_, on)| on.iter().any(|g| met.contains(g))).map(|(e, _)| topology.edge_vertices(*e as usize)).collect();
+        // An edge whose ends can't be read proves nothing open, so the face stays.
+        if kept.is_some_and(|kept| all_open_rows(&kept)) { out.open.push(f) } else { out.closed.push(f) }
+    }
+    out
+}
+
+/// Whether every connected row of these edges, each by its two end vertices, has loose ends: a
+/// vertex met an odd number of times. An edge that ends where it starts is a loop by itself. True for
+/// no edges.
+fn all_open_rows(edges: &[[u32; 2]]) -> bool {
+    let mut left: Vec<[u32; 2]> = edges.to_vec();
+    while let Some(first) = left.pop() {
+        let mut met: HashMap<u32, usize> = HashMap::new();
+        let mut row = vec![first];
+        while let Some(edge) = row.pop() {
+            for v in edge {
+                *met.entry(v).or_default() += 1;
+                let (on, rest) = left.into_iter().partition::<Vec<_>, _>(|e| e.contains(&v));
+                row.extend(on);
+                left = rest;
+            }
+        }
+        if met.values().all(|n| n % 2 == 0) {
+            return false;
         }
     }
-    face_edges
-        .iter()
-        .enumerate()
-        .filter(|(f, _)| !del.contains(f))
-        .filter(|(f, edges)| {
-            let across = || edges.iter().filter_map(|e| edge_faces.get(e)).flatten().copied().filter(|g| g != f);
-            let met: BTreeSet<usize> = across().filter(|g| !del.contains(g)).collect();
-            across().any(|g| del.contains(&g)) && met.len() <= 1
-        })
-        .map(|(f, _)| f)
-        .collect()
+    true
 }
 
 /// A length or coordinate for a message: to a thousandth, without trailing zeros or `-0`.
@@ -2679,6 +2756,69 @@ mod tests {
         assert_eq!((grown.added, grown.growth), (other_side, Some(Growth::Stranded)));
         assert!((volume(&grown.body) - 3_200_000.0).abs() < 1e-6 * 3_200_000.0, "{}", volume(&grown.body));
         assert_eq!(grown.body.face_count(), 6);
+    }
+
+    /// Decision 245: rows of edges by their end vertices. One edge between two vertices, and two in a
+    /// row, are open; an edge that ends where it starts, a rim in two halves and a triangle are closed,
+    /// also beside an open row.
+    #[test]
+    fn a_row_of_edges_is_open_only_where_it_has_loose_ends() {
+        use super::all_open_rows;
+
+        assert!(all_open_rows(&[]));
+        assert!(all_open_rows(&[[1, 2]]));
+        assert!(all_open_rows(&[[1, 2], [5, 6], [3, 2]]));
+        for closed in [&[[4, 4]][..], &[[1, 2], [2, 1]], &[[1, 2], [3, 1], [2, 3]], &[[7, 8], [4, 4]], &[[1, 2], [7, 8], [2, 1]]] {
+            assert!(!all_open_rows(closed), "{closed:?}");
+        }
+    }
+
+    /// Decision 245: the face left over keeps its closed rim, so it is not taken along; the refusal
+    /// names it, and picked too it goes. A 40 x 30 x 20 plate with a hole of radius 10 through it,
+    /// its rim chamfered 1 or rounded 2, the wall picked: 24000 with the chamfer or round picked too.
+    /// And a 40 x 30 x 5 plate with a pin of radius 8 on it, only the pin's top picked: 6000 with
+    /// its wall. Where the kernel can carry the face on, the pick heals with nothing added: the plate
+    /// less a cone 11 deep (24000 - 1331 pi / 3).
+    #[test]
+    fn a_face_that_keeps_a_closed_rim_is_named_and_never_taken_along() {
+        use super::delete_faces_grown;
+        use crate::offset::{Surf, surf_of};
+
+        let plate = box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 20.0)).unwrap();
+        let pin = cylinder(Vec3::new(20.0, 15.0, -1.0), Vec3::Z, 10.0, 22.0).unwrap();
+        let holed = boolean(&plate, &pin, BoolOp::Cut).unwrap().unwrap();
+        let rim = [Vec3::new(30.0, 15.0, 20.0)];
+        let thin = box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 5.0)).unwrap();
+        let post = cylinder(Vec3::new(20.0, 15.0, 5.0), Vec3::Z, 8.0, 10.0).unwrap();
+        let bossed = boolean(&thin, &post, BoolOp::Union).unwrap().unwrap();
+        let of = |b: &crate::Body, keep: &dyn Fn(&Surf) -> bool| -> Vec<usize> {
+            (0..b.face_count()).filter(|&f| surf_of(b, f).is_some_and(|s| keep(&s))).collect()
+        };
+        let (chamfered, rounded) = (chamfer(&holed, &rim, 1.0).unwrap(), fillet(&holed, &rim, 2.0).unwrap());
+        let cone = of(&chamfered, &|s| matches!(s, Surf::Cone { .. }));
+        let torus = of(&rounded, &|s| matches!(s, Surf::Torus { .. }));
+        let pit = 24000.0 - 1331.0 * std::f64::consts::PI / 3.0;
+        for (what, body, pick, left, whole, alone) in [
+            ("chamfer", &chamfered, cylinder_faces(&chamfered), cone, 24000.0, Some(pit)),
+            ("round", &rounded, cylinder_faces(&rounded), torus, 24000.0, None),
+            ("pin", &bossed, picked_faces(&bossed, &[Vec3::new(20.0, 15.0, 15.0)]), cylinder_faces(&bossed), 6000.0, None),
+        ] {
+            assert_eq!((pick.len(), left.len()), (1, 1), "{what}");
+            match delete_faces_grown(body, &pick) {
+                Ok(grown) => {
+                    assert!(grown.added.is_empty(), "{what}: {:?}", grown.added);
+                    let (v, want) = (volume(&grown.body), alone.unwrap_or(f64::NAN));
+                    assert!((v - want).abs() < 1e-6 * want, "{what}: {v} against {want}");
+                }
+                Err(e) => {
+                    let (e, at) = (e.to_string(), crate::surface_untrim::face_point(body, left[0]).unwrap());
+                    let (named, _) = super::face_in_words(body, left[0], Some(at));
+                    assert!(e.contains(&named) && e.contains("Select it too if it should go"), "{what}: {e}");
+                }
+            }
+            let both = delete_faces(body, &[pick[0], left[0]]).unwrap();
+            assert!((volume(&both) - whole).abs() < 1e-6 * whole, "{what}: {}", volume(&both));
+        }
     }
 
     /// A plate 40 x 40 x 10, its top at z 10, and posts of `side` mm square and 5 high on its top

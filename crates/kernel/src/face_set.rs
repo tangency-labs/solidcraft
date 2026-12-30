@@ -1,7 +1,8 @@
 //! The solid a set of faces stands for: the material of a boss or the space of a pocket or hole,
 //! for copying features by their faces (#32536).
 
-use crate::{Body, BoolOp, KernelError, boolean, delete_faces_grown, measure};
+use crate::delete_face::delete_faces_grown_whole;
+use crate::{Body, BoolOp, KernelError, boolean, measure};
 
 /// The solid a set of faces stands for ([`face_set_tool`]).
 #[derive(Clone, Debug)]
@@ -11,7 +12,7 @@ pub struct FaceSetTool {
     /// The body has `tool`'s material (a boss): a copy is joined. Otherwise the body lacks it (a
     /// pocket or hole): a copy is cut.
     pub joins: bool,
-    /// The faces taken beyond the pick to close the gap ([`delete_faces_grown`]).
+    /// The faces taken beyond the pick to close the gap ([`crate::delete_faces_grown`]).
     pub added: Vec<usize>,
 }
 
@@ -35,12 +36,12 @@ impl From<KernelError> for FaceSetRefusal {
 }
 
 /// The solid that the faces `faces` of `body` (indices in its face order) stand for: what differs
-/// between the body and the body with those faces deleted and healed ([`delete_faces_grown`]).
+/// between the body and the body with those faces deleted and healed ([`crate::delete_faces_grown`]).
 ///
 /// # Errors
 /// A [`FaceSetRefusal`].
 pub fn face_set_tool(body: &Body, faces: &[usize]) -> std::result::Result<FaceSetTool, FaceSetRefusal> {
-    let healed = delete_faces_grown(body, faces).map_err(FaceSetRefusal::Open)?;
+    let healed = delete_faces_grown_whole(body, faces).map_err(FaceSetRefusal::Open)?;
     // Smaller than this is the noise of measuring, not material.
     let least = measure(body)?.volume.abs() * 1e-9;
     let difference = |a: &Body, b: &Body| -> crate::Result<Option<Body>> {

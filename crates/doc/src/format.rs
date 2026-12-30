@@ -704,7 +704,7 @@ pub fn read(s: &str) -> Result<Document> {
         let own = marked(s);
         // What a step evaluated (rewriting numbered references) goes on to the design's first
         // evaluation, so opening it builds each feature once.
-        let (evaluated, upgraded, mut drawings, pick_again) = crate::UpgradeEvaluation::upgrading_drawings(drawings, || {
+        let (evaluated, upgraded, mut drawings, to_say) = crate::UpgradeEvaluation::upgrading_drawings(drawings, || {
             crate::former_names::saved_in(header.version, header.applied.as_deref());
             let text = upgrade_features(s, &steps, header.applied.as_deref())?;
             let looked = if waiting { crate::former_names::look_again(&text)? } else { None };
@@ -723,7 +723,7 @@ pub fn read(s: &str) -> Result<Document> {
             .tell(&mut d);
         let mut d = finish_decode(d, drawings, Vec::new(), &[], &[])?;
         d.upgrade_evaluation = evaluated;
-        d.load_warnings.extend(pick_again);
+        to_say.say(&mut d);
         return Ok(noted(d));
     }
     let mut v = value_to_upgrade(s, crate::json_budget::MAX_VALUE_MEMORY_BYTES)?;
@@ -1251,23 +1251,44 @@ fn mark_as_saved(d: &mut Document, version: u32, applied: Option<&[String]>) {
 /// The change that has the copies of a pattern of a Combine keep the names they were saved with.
 const PATTERN_COPIES_NAMED: &str = "pattern-combine-names";
 
+/// The change since which a side merged from several sketch lines is named by them: see
+/// [`crate::Feature::guessed_side_names`].
+const SIDES_NAMED_BY_LINES: &str = "merged-side-names-by-their-lines";
+
+/// The changes that rewrite a pick of a sketch's profile by its place, for a design saved while the
+/// profiles were listed in another order. Until then the design builds another region.
+const PICKS_FOLLOWED: [&str; 2] = ["tied-profile-order", "tied-profiles-largest-first"];
+
 /// The document of a design's text a step is about to evaluate, as the design will be once read:
 /// a design of format `version` with the changes `applied`, marked as reading marks it, with the
-/// one later step that names bodies done ([`PATTERN_COPIES_NAMED`]). Version 0, where none was
-/// told, marks nothing.
+/// later steps that change what is built done: the one that names bodies ([`PATTERN_COPIES_NAMED`])
+/// and those that follow a pick of a profile by its place ([`PICKS_FOLLOWED`]). Version 0, where
+/// none was told, marks nothing.
 pub(crate) fn typed_for_upgrade(text: &str, version: u32, applied: Option<&[String]>) -> Result<Document> {
     if version == 0 {
         return typed(text);
     }
-    let mut named = None;
-    if DESIGN.predates_change(version, applied, PATTERN_COPIES_NAMED) {
+    let mut text = std::borrow::Cow::Borrowed(text);
+    for change in std::iter::once(PATTERN_COPIES_NAMED).chain(PICKS_FOLLOWED) {
+        if !DESIGN.predates_change(version, applied, change) {
+            continue;
+        }
         let parts = FOLDED.iter().flat_map(|(_, parts)| *parts).chain(PENDING);
-        for (step, _) in parts.filter(|part| part.name == PATTERN_COPIES_NAMED).filter_map(|part| part.text_step) {
-            named = step(text, applied)?;
+        for (step, _) in parts.filter(|part| part.name == change).filter_map(|part| part.text_step) {
+            if let Some(done) = step(&text, applied)? {
+                text = done.into();
+            }
         }
     }
-    let mut d = typed(named.as_deref().unwrap_or(text))?;
+    let mut d = typed(&text)?;
     mark_as_saved(&mut d, version, applied);
+    // That change's own step comes after the steps that evaluate the design. Without its mark they would
+    // find none of the names saved for such a side, and leave each to be picked again (APP-199).
+    if DESIGN.predates_change(version, applied, SIDES_NAMED_BY_LINES) {
+        for f in &mut d.features {
+            f.guessed_side_names |= matches!(&f.kind, crate::FeatureKind::Sketch { sketch, .. } if !sketch.curves.is_empty());
+        }
+    }
     Ok(d)
 }
 
@@ -1436,7 +1457,7 @@ pub(crate) fn decode(
     let legacy_wires = legacy_wire_spaces(&v, version);
     // What a step evaluated (rewriting numbered references) goes on to the design's first
     // evaluation, so opening it builds each feature once.
-    let (evaluated, told, mut drawings, pick_again) = crate::UpgradeEvaluation::upgrading_drawings(drawings, || upgrade(&mut v, version, applied))?;
+    let (evaluated, told, mut drawings, to_say) = crate::UpgradeEvaluation::upgrading_drawings(drawings, || upgrade(&mut v, version, applied))?;
     let in_container = drawings.split_off(own.min(drawings.len()));
     crate::render_resources::leave_container_drawings(in_container.into_iter().map(std::sync::Arc::new).collect());
     let unit_words = solidcraft_format::take_names(&mut v, UNIT_WORD_PARAMS, "design")?.unwrap_or_default();
@@ -1446,7 +1467,7 @@ pub(crate) fn decode(
     told.tell(&mut d);
     let mut d = finish_decode(d, drawings, legacy_wires, &unit_words, &recovered)?;
     d.upgrade_evaluation = evaluated;
-    d.load_warnings.extend(pick_again);
+    to_say.say(&mut d);
     Ok(d)
 }
 
@@ -2256,6 +2277,26 @@ mod tests {
         let report = opened.newer_file.as_ref().unwrap();
         assert!(report.not_understood.iter().any(|note| note.contains("Future")), "{:?}", report.not_understood);
         assert!(!report.not_understood.iter().any(|note| note.contains("Attached")), "{:?}", report.not_understood);
+    }
+
+    /// A step that evaluates an older design reads the names its merged sides had then, as the opened
+    /// design does (APP-199); one of a design with that change saved in it reads the names of today.
+    #[test]
+    fn a_step_that_evaluates_a_design_names_merged_sides_as_it_was_saved() {
+        let sketch = |curves: serde_json::Value| {
+            serde_json::json!({"id": 1, "name": "S", "type": "sketch", "plane": {"type": "origin", "name": "XY"},
+                "sketch": {"constraints": [], "counters": {"l": 1}, "curves": curves,
+                    "points": [{"id": "origin", "pos": [0.0, 0.0], "fixed": true}, {"id": "l1.end", "pos": [5.0, 0.0], "fixed": false}]}})
+        };
+        let line = serde_json::json!([{"id": "l1", "type": "line", "a": 0, "b": 1, "construction": false}]);
+        let guessed = |curves: &serde_json::Value, applied: Option<&[String]>| {
+            let mut design = serde_json::to_value(Document::new("A")).unwrap();
+            design["features"] = serde_json::json!([sketch(curves.clone())]);
+            typed_for_upgrade(&design.to_string(), if applied.is_some() { FORMAT } else { 98 }, applied).unwrap().features[0].guessed_side_names
+        };
+        assert!(guessed(&line, None));
+        assert!(!guessed(&serde_json::json!([]), None), "a sketch of points makes no side");
+        assert!(!guessed(&line, Some(&pending_names())), "saved with today's names");
     }
 
     /// A pending change that records that its step ran, in `trace`.
@@ -4865,12 +4906,13 @@ mod tests {
         // `a_large_design_with_a_patterned_combine_saved_by_0_69_0_opens`).
         let on_text: Vec<&str> =
             FOLDED.iter().flat_map(|(_, parts)| *parts).chain(PENDING).filter(|p| p.text_step.is_some()).map(|p| p.name).collect();
-        // Test change: the port has five of its own. `edit-and-rebuild-loft-net` reads the steps before a net edit, so it can't go
+        // Test change: the port has six of its own. `edit-and-rebuild-loft-net` reads the steps before a net edit, so it can't go
         // feature by feature; it opens such a design in `former_names::tests::a_large_design_has_its_net_edits_on_a_loft_told`.
         // `chamfer-one-plane` opens one in
         // `former_names::tests::a_large_design_has_its_chamfers_marked_by_who_saved_it`. The two that follow former numbers open such a
         // design in `former_names::tests::a_large_design_has_its_former_numbers_followed`; the fifth
-        // leaves every design past format 88, so any the last release saved, before it builds any of it.
+        // leaves every design past format 88, so any the last release saved, before it builds any of it. The sixth, for designs
+        // test builds on scx saved, opens one in `former_names::tests::a_large_design_has_its_picks_by_place_followed`.
         // They are pending here, so they come after all of main's: since 0.74.0 `pattern-combine-names` is in format 103.
         assert_eq!(
             on_text,
@@ -4881,7 +4923,8 @@ mod tests {
                 "edit-and-rebuild-loft-net",
                 "exact-piece-numbers",
                 "pole-edge-numbers",
-                "tied-profile-order"
+                "tied-profile-order",
+                "tied-profiles-largest-first"
             ],
             "rewrite features one by one instead, or open a large design in a test and name it here"
         );

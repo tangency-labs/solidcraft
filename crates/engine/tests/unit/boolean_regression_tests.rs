@@ -836,13 +836,16 @@ fn a_whole_turn_revolve_cut_from_a_whole_turn_revolve_body_builds() {
 /// on a surface about the tool's own axis, and the join builds. Both solids are bounded by the
 /// disc's sphere and by cones through its centre, so the union is r³/3 times the solid angle the
 /// two cover: 6298.80 mm³. The design is the owner's (`revolve-360-join-other-axis.sc`).
+/// Test change: the tool's sector is picked by a point in it, not as profile 2 (behaviour decision 258). The design is of format 36,
+/// so its body is on the side it was saved on again; main builds it across the centre, where its profile 2 is the sector across too.
 #[test]
 fn a_whole_turn_revolve_joined_to_a_whole_turn_revolve_body_about_another_axis_builds() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/revolve-360-join-other-axis.sc");
     let mut s = crate::session();
     let opened = s.execute("doc.open", &json!({"path": path.to_string_lossy()})).unwrap();
     assert_eq!(opened["errors"], 0, "{opened}");
-    let joined = s.execute("solid.revolve", &json!({"angle": "360 deg", "axis": "l2", "operation": "join", "profiles": [2], "sketch": 1}));
+    let joined = s
+        .execute("solid.revolve", &json!({"angle": "360 deg", "axis": "l2", "operation": "join", "profiles": [{"point": [-3.2, 7.3]}], "sketch": 1}));
     let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
     assert!(joined.is_ok() && errors.is_empty(), "{joined:?} {errors:?}");
     let volume = volume(&s, "Body1");
@@ -857,6 +860,8 @@ fn a_whole_turn_revolve_joined_to_a_whole_turn_revolve_body_about_another_axis_b
 /// with its seams there, as the join meets it, and the join builds. In the body's frame the two
 /// solids cover the polar angles 0 to 137.54° about `l3`, the angle between `l3` and `l1`:
 /// (2π r³/3)(1 - cos 137.54°) = 7108.13 mm³.
+/// Test change: the tool's sector is picked by a point in it, not as profile 2 (behaviour decision 258). The design is of format 36,
+/// so its body is on the side it was saved on again; main builds it across the centre, where its profile 2 is the sector across too.
 #[test]
 fn a_whole_turn_revolve_joined_to_a_body_placed_onto_its_axis_by_an_offset_builds() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/revolve-360-join-other-axis.sc");
@@ -867,7 +872,8 @@ fn a_whole_turn_revolve_joined_to_a_body_placed_onto_its_axis_by_an_offset_build
     let turn = 12.499_387_360_011_395_f64.det_atan2(0.123_756_310_495_097_79) - 8.346_928_195_786_212_f64.det_atan2(-9.304_772_414_970_133);
     s.doc_mut().body_offsets.insert("Body1".into(), solidcraft_doc::rigid(Vec3::ZERO, Vec3::ZERO, Vec3::Z, turn));
     s.refresh();
-    let joined = s.execute("solid.revolve", &json!({"angle": "360 deg", "axis": "l2", "operation": "join", "profiles": [2], "sketch": 1}));
+    let joined = s
+        .execute("solid.revolve", &json!({"angle": "360 deg", "axis": "l2", "operation": "join", "profiles": [{"point": [-3.2, 7.3]}], "sketch": 1}));
     let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
     assert!(joined.is_ok() && errors.is_empty(), "{joined:?} {errors:?}");
     let volume = volume(&s, "Body1");
@@ -884,6 +890,8 @@ fn a_whole_turn_revolve_joined_to_a_body_placed_onto_its_axis_by_an_offset_build
 /// about the tool's axis, the tool's seam would be turned across the body's sphere, and the old kernel's
 /// check would refuse the join ("an edge tolerance over 1 mm"). The union covers the same solid
 /// angle as there: 6298.80 mm³.
+/// Test change: the tool's sector is picked by a point in it, not as profile 2 (behaviour decision 258). The design is of format 36,
+/// so its body is on the side it was saved on again; main builds it across the centre, where its profile 2 is the sector across too.
 #[test]
 fn a_whole_turn_revolve_joined_to_a_body_placed_off_its_axis_by_an_offset_builds() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/revolve-360-join-other-axis.sc");
@@ -894,7 +902,8 @@ fn a_whole_turn_revolve_joined_to_a_body_placed_off_its_axis_by_an_offset_builds
     let turn = 12.499_387_360_011_395_f64.det_atan2(0.123_756_310_495_097_79) - 8.346_928_195_786_212_f64.det_atan2(-9.304_772_414_970_133);
     s.doc_mut().body_offsets.insert("Body1".into(), solidcraft_doc::rigid(Vec3::ZERO, Vec3::ZERO, Vec3::Z, turn));
     s.refresh();
-    let joined = s.execute("solid.revolve", &json!({"angle": "360 deg", "axis": "l3", "operation": "join", "profiles": [2], "sketch": 1}));
+    let joined = s
+        .execute("solid.revolve", &json!({"angle": "360 deg", "axis": "l3", "operation": "join", "profiles": [{"point": [-3.2, 7.3]}], "sketch": 1}));
     let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
     assert!(joined.is_ok() && errors.is_empty(), "{joined:?} {errors:?}");
     let volume = volume(&s, "Body1");
