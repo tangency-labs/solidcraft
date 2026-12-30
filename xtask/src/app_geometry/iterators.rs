@@ -47,6 +47,11 @@ impl Item {
             (_, Pat::Reference(p)) => self.bind(&p.pat, out),
             (_, Pat::Paren(p)) => self.bind(&p.pat, out),
             (_, Pat::Type(p)) => self.bind(&p.pat, out),
+            (_, Pat::Ident(p)) if self.has_index() => {
+                if let Some((_, inner)) = &p.subpat {
+                    self.bind(inner, out);
+                }
+            }
             // One name for an entire enumerated pair could read either field.
             _ if self.has_index() => {}
             _ => out.extend(bindings(pat)),

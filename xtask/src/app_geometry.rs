@@ -876,7 +876,7 @@ fn site_name(site: &str) -> &str {
 }
 
 /// Match lines that moved with their file, each source used at most once.
-fn moved_from<'a>(listed: &[Line<'a>], before: &'a [Line<'a>], dirs: &[&str]) -> BTreeMap<&'a str, &'a Line<'a>> {
+fn moved_from<'a>(listed: &[Line<'a>], before: &'a [Line<'a>], found: &Sites, dirs: &[&str]) -> BTreeMap<&'a str, &'a Line<'a>> {
     let mut taken = BTreeSet::new();
     let mut moves = BTreeMap::new();
     for (site, _) in listed {
@@ -884,9 +884,13 @@ fn moved_from<'a>(listed: &[Line<'a>], before: &'a [Line<'a>], dirs: &[&str]) ->
             continue;
         }
         let krate = crate_of(site, dirs);
-        // A line still listed where it was has not moved: its copy is a new line.
+        // A site still present or listed at its source has not moved.
         let from = before.iter().find(|(b, _)| {
-            site_name(b) == site_name(site) && crate_of(b, dirs) != krate && !taken.contains(b) && !listed.iter().any(|(l, _)| l == b)
+            site_name(b) == site_name(site)
+                && crate_of(b, dirs) != krate
+                && !taken.contains(b)
+                && !found.contains_key(*b)
+                && !listed.iter().any(|(l, _)| l == b)
         });
         if let Some(line) = from {
             taken.insert(line.0);
@@ -971,14 +975,24 @@ fn grade(list: &str, found: &BTreeMap<String, Ops>, base: Base<'_>, dirs: &[&str
     let count = listed.len();
     let now = per_crate(&listed, dirs);
     // A base ledger in the format before counts (`dot,cross`) gives no crate totals to hold to.
-    if let Some(before) = base.list.and_then(|b| parse_list(b).ok()) {
-        let moves = moved_from(&listed, &before, dirs);
+    if let Some(mut sources) = base.list.and_then(|b| parse_list(b).ok()) {
+        let before = per_crate(&sources, dirs);
+        let initial_arrays = base.sites.filter(|_| !sources.iter().any(|(_, ops)| ops.contains_key("arrays")));
+        if let Some(sites) = initial_arrays {
+            // Array-only functions had no ledger line. Match their moves too, without
+            // giving the old ledger any extra lines or operations to spend.
+            let known: BTreeSet<_> = sources.iter().map(|(site, _)| *site).collect();
+            for (site, ops) in sites {
+                if ops.contains_key("arrays") && !known.contains(site.as_str()) {
+                    sources.push((site, BTreeMap::new()));
+                }
+            }
+        }
+        let moves = moved_from(&listed, &sources, found, dirs);
         // When introducing arrays, discount only reads already measured at the same base
         // site. An operation absent from the ledger (e.g. tan) is still subject to growth.
         let mut growth = now.clone();
-        if !before.iter().any(|(_, ops)| ops.contains_key("arrays"))
-            && let Some(sites) = base.sites
-        {
+        if let Some(sites) = initial_arrays {
             listed.retain_mut(|(site, ops)| {
                 if let Some(n) = ops.get_mut("arrays") {
                     let source = moves.get(site).map_or(*site, |line| line.0);
@@ -994,7 +1008,6 @@ fn grade(list: &str, found: &BTreeMap<String, Ops>, base: Base<'_>, dirs: &[&str
         }
         let (moved, raised) = moved_in(&listed, &moves, dirs);
         failures.extend(raised);
-        let before = per_crate(&before, dirs);
         let (mut extra_lines, mut extra_ops) = (0, 0);
         for (krate, (max_lines, max_ops)) in ceilings {
             let (was_lines, was_ops) = before.get(krate).copied().unwrap_or_default();
@@ -1199,6 +1212,7 @@ mod tests {
             }
             fn dot(a: &[f64], b: &[f64]) -> f64 { a.iter().zip(b).map(|(&x, &y)| x * y).sum() }
             fn rest(a: &[f64], b: &[f64]) { a.iter().zip(b).map(|(x, .., y)| *x * *y); }
+            fn bound(a: &[f64]) { a.iter().enumerate().map(|pair @ (_, x)| (pair.0 * pair.0, *x * *x)); }
             fn wrapped(a: &[f64]) { a.iter().map((|x| *x * *x)); }
             fn add(a: &mut [f64], b: &[f64]) { a.iter_mut().enumerate().for_each(|(i, x)| *x += b[i]); }
             fn sum(a: &[f64]) -> f64 { a.iter().fold(0.0, |acc, x| acc + x * x) }
@@ -1210,10 +1224,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(s["insert"], ops(&[("arrays", 3)]), "the division, the knot difference and the weighted sum");
-        for name in ["dot", "rest", "wrapped", "add", "sum"] {
+        for name in ["dot", "rest", "bound", "wrapped", "add", "sum"] {
             assert_eq!(s[name], ops(&[("arrays", 1)]), "{name}");
         }
-        assert_eq!(s.len(), 6, "{s:?}");
+        assert_eq!(s.len(), 7, "{s:?}");
     }
 
     #[test]
@@ -1308,6 +1322,18 @@ mod tests {
         assert!(check(moved).is_ok());
         assert!(check(&moved.replace("arrays=1", "arrays=2")).unwrap_err().contains("more operations"));
         assert!(check(&format!("{before}{moved}")).unwrap_err().contains("GREW: crates/ui-egui"));
+    }
+
+    #[test]
+    fn array_only_moves_use_the_base_scan_without_allowing_copies() {
+        let old = Sites::from([(BOTH[0].to_owned(), ops(&[("arrays", 1)]))]);
+        let moved = "crates/ui-egui/src/a.rs:tilt arrays=1\n";
+        let mut now = Sites::from([("crates/ui-egui/src/a.rs:tilt".to_owned(), old[BOTH[0]].clone())]);
+        let check = |list: &str, sites: &Sites| grade(list, sites, at(&old, Some("")), &DIRS, &Ceilings::new());
+        assert!(check(moved, &now).is_ok());
+        assert!(check(&format!("crates/kernel/src/a.rs:tilt arrays=1\n{moved}"), &now).unwrap_err().contains("GREW"));
+        now.extend(old.clone());
+        assert!(check(moved, &now).unwrap_err().contains("GREW"));
     }
 
     #[test]
