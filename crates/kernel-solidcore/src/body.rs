@@ -1746,7 +1746,7 @@ impl Body {
         let numbering = cell.numbering()?;
         let Some(id) = crate::topology::Numbering::face_id(numbering, face) else { return Some(Ok(past)) };
         crate::guard(what, || {
-            ask(&*cell.body, id).transpose().map_err(|e| match e {
+            ask(&*cell.body, id).transpose().map_err(|e| match e.into_kind() {
                 solidcraft_kernel_api::BackendError::Cancelled(message) => KernelError::Stopped(message),
                 e => KernelError::from(e),
             })

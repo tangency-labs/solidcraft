@@ -15,8 +15,8 @@ use std::sync::Arc;
 
 use solidcraft_kernel_api::HeldKernel;
 pub use solidcraft_kernel_api::asked::{
-    Counts, Fallback, ThreadKernels, WorkKernel, bypassed, carrying, counts, crossing, fallback, fallbacks, first, held_to, offered, on_the_programs,
-    register, route, switch, switch_to_start, thread_kernels, with, with_fallback, work,
+    Counts, Fallback, ThreadKernels, WorkKernel, bypassed, carrying, counts, crossing, fallback, fallbacks, first, held_to, noted, noting, offered,
+    on_the_programs, register, route, switch, switch_to_start, thread_kernels, with, with_fallback, work,
 };
 /// What a composition root hears of each operation asked of a registered kernel, by feature.
 pub use solidcraft_kernel_api::asked::{FeatureScope, OpEvent, OpSink, Outcome, feature_scope, set_op_sink};
@@ -228,7 +228,14 @@ fn asked<T>(
     let name = kernel.backend().0;
     // The kernel's own work is not routed again: a kernel built on solidcore's operations (the
     // loopback) runs them on its own forms of the bodies, which it does not hold as bodies.
-    let answer = || bypassed(|| ask(&*kernel)).transpose().map_err(crate::KernelError::from);
+    let answer = || {
+        bypassed(|| ask(&*kernel)).transpose().map_err(|e| {
+            for at in e.places() {
+                log::info!("{what}: the kernel {name} failed at {at}");
+            }
+            crate::KernelError::from(e)
+        })
+    };
     let why = match crate::guard(what, answer) {
         Ok(Some(made)) => {
             counted(what, name, Outcome::Made);

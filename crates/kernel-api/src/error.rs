@@ -263,27 +263,32 @@ impl From<KernelError> for BackendError {
 /// Another kernel's failure as the application's error: what the user reads.
 impl From<BackendError> for KernelError {
     fn from(e: BackendError) -> KernelError {
-        match e {
+        let sized = |why: String, size: &str, largest: f64| {
+            let named = names_largest_fit(&why);
+            KernelError::TooLarge(if named { why } else { format!("{why}; {}", largest_fit_note(size, largest)) })
+        };
+        let usable = |largest: Option<f64>| largest.filter(|size| size.is_finite() && *size > 0.0);
+        match e.into_kind() {
             BackendError::Invalid(m) => KernelError::Invalid(m),
-            BackendError::TooLarge { why, largest } => {
-                let why = match largest {
-                    Some(size) if size.is_finite() && size > 0.0 && !names_largest_fit(&why) => {
-                        format!("{why}; {}", largest_fit_note("radius", size))
-                    }
-                    _ => why,
-                };
-                KernelError::TooLarge(why)
-            }
+            BackendError::TooLarge { why, largest } => match usable(largest) {
+                Some(largest) => sized(why, "radius", largest),
+                None => KernelError::TooLarge(why),
+            },
+            // With a size that builds a smaller one may work, which is what `TooLarge` says.
+            BackendError::NoRoom { why, largest } => match usable(largest) {
+                Some(largest) => sized(why, "size", largest),
+                None => KernelError::Failed(why),
+            },
             BackendError::Internal(m) => KernelError::Internal(m),
             BackendError::ContactUndecided(m) => KernelError::ContactUndecided(m),
             // A stop, not the kernel's answer about the input; the same words as a failure's.
             e @ BackendError::Cancelled(_) => KernelError::Stopped(e.to_string()),
             e @ BackendError::Unsupported(_) => KernelError::Failed(e.to_string()),
-            BackendError::NoRoom { why: m, .. }
-            | BackendError::Numerical(m)
-            | BackendError::InvalidResult(m)
-            | BackendError::Failed(m)
-            | BackendError::Exchange(m) => KernelError::Failed(m),
+            BackendError::Numerical(m) | BackendError::InvalidResult(m) | BackendError::Failed(m) | BackendError::Exchange(m) => {
+                KernelError::Failed(m)
+            }
+            // `into_kind` took the place off.
+            e @ BackendError::Located { .. } => KernelError::Failed(e.to_string()),
         }
     }
 }
@@ -291,6 +296,30 @@ impl From<BackendError> for KernelError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A failure with a place reads as the same failure without one: its words, its kind and the
+    /// size it names. `NoRoom` keeps its size too, as a size that may work; without one it fails.
+    #[test]
+    fn a_place_changes_no_kind_and_no_size() {
+        let at = |edge| crate::Place { on: crate::PlaceOn::Operand(0), point: None, edge: Some(edge), face: None };
+        let located = |error: BackendError, at| BackendError::Located { error: Box::new(error), at };
+        let too_large = BackendError::TooLarge { why: "the round leaves the face".into(), largest: Some(2.5) };
+        let no_room = |largest| BackendError::NoRoom { why: "the walls touch".into(), largest };
+        for error in
+            [too_large.clone(), no_room(Some(2.0)), no_room(None), BackendError::Cancelled("shell".into()), BackendError::Failed("no".into())]
+        {
+            let placed = located(located(error.clone(), vec![at(3), at(4)]), vec![]);
+            assert_eq!((placed.kind(), placed.to_string()), (&error, error.to_string()));
+            assert_eq!(placed.places(), [at(3), at(4)]);
+            assert_eq!(KernelError::from(placed), KernelError::from(error));
+        }
+        assert_eq!(KernelError::from(located(too_large, vec![at(3)])).largest_fit(), Some(2.5));
+        let sized = KernelError::from(no_room(Some(2.0)));
+        assert_eq!(sized, KernelError::TooLarge("the walls touch; the largest size that fits is 2 mm".into()));
+        assert_eq!(sized.largest_fit(), Some(2.0));
+        assert_eq!(KernelError::from(no_room(None)), KernelError::Failed("the walls touch".into()));
+        assert_eq!(at(3).to_string(), "edge 3 of operand 0");
+    }
 
     /// Every kind's words, byte for byte as solidcore's adapter gave them before the error moved
     /// here: what a user reads, and what a stored failing feature keeps.

@@ -89,6 +89,7 @@ pub mod nets;
 pub mod op_values;
 pub mod picks;
 pub mod pipe;
+pub mod place;
 pub mod planar;
 pub mod points;
 pub mod probe;
@@ -146,6 +147,7 @@ pub use modelling::{
 };
 pub use nets::{ControlNets, FaceNet, NetCheck, NetRefused};
 pub use picks::{CylinderFace, EdgeCircle, EndOpening, FacePicks};
+pub use place::{Note, Place, PlaceOn};
 pub use planar::{Planar, PlanarRefused};
 pub use points::{ClassifiedPoint, Distance, PointNormalFace, PointSetSummary, Points, PointsRefused, UnitNormal};
 pub use probe::{BodyProbe, PointMaterial, ProbeHit, Probes, SplineNet, WallQuery, WallRun, WallScan, WallVerdict};
@@ -445,6 +447,51 @@ pub enum BackendError {
     /// A record the kernel's own form can't hold, or a form that doesn't export as a record.
     #[error("{0}")]
     Exchange(String),
+    /// Another of these errors, in the same words, with where it happened. Code that asks for an
+    /// error's kind asks [`BackendError::kind`], or it misses the one in here.
+    #[error("{error}")]
+    Located {
+        /// The error itself.
+        error: Box<BackendError>,
+        /// Where: empty where the kernel doesn't know. A cancel or a caught panic has no place.
+        at: Vec<Place>,
+    },
+}
+
+impl BackendError {
+    /// The error itself, without its place ([`BackendError::Located`]): what to match a kind on.
+    #[must_use]
+    pub fn kind(&self) -> &BackendError {
+        let mut kind = self;
+        while let BackendError::Located { error, .. } = kind {
+            kind = error;
+        }
+        kind
+    }
+
+    /// [`BackendError::kind`] by value.
+    #[must_use]
+    pub fn into_kind(self) -> BackendError {
+        let mut kind = self;
+        while let BackendError::Located { error, .. } = kind {
+            kind = *error;
+        }
+        kind
+    }
+
+    /// Where it happened, the first place the one to show first; empty where the kernel doesn't
+    /// know.
+    #[must_use]
+    pub fn places(&self) -> &[Place] {
+        let mut error = self;
+        while let BackendError::Located { error: inner, at } = error {
+            if !at.is_empty() {
+                return at;
+            }
+            error = inner;
+        }
+        &[]
+    }
 }
 
 /// One kernel, as SolidCraft uses it, implemented by its adapter.

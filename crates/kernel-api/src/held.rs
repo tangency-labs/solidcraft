@@ -545,6 +545,14 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
     /// The body's own form, for the kernel's adapter to find its own type again.
     fn as_any(&self) -> &dyn std::any::Any;
 
+    /// What the kernel has to say about the operation that made this body, for the user to read:
+    /// none by default. The router reads it once, when it takes the body over from that operation,
+    /// and the feature keeps it with its own warnings. A body only moved, copied or read back from a
+    /// file has none of its own.
+    fn notes(&self) -> Vec<crate::Note> {
+        Vec::new()
+    }
+
     /// The body in scx's neutral model, for another kernel to take over
     /// ([`HeldKernel::from_neutral`]): faces and edges by this body's ids
     /// ([`HeldBody::topology`]), and what the model does not hold of it by name. `None`: the

@@ -357,6 +357,41 @@ mod tests {
         assert_ne!(probe, doc, "but not the same open design");
     }
 
+    /// What a kernel says about a body it made is the feature's warning, also when the result
+    /// comes back from the model's cache.
+    #[test]
+    fn a_kernels_note_on_a_body_is_its_features_warning() {
+        use solidcraft_kernel_api::{BackendError, BackendId, HeldBody, HeldKernel, Note, Place, PlaceOn, Primitive};
+        use solidcraft_kernel_probe::ProbeBox;
+        #[derive(Debug)]
+        struct Noting;
+        impl HeldKernel for Noting {
+            fn backend(&self) -> BackendId {
+                BackendId(solidcraft_kernel_probe::NAME)
+            }
+
+            fn primitive(&self, p: &Primitive) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+                let Primitive::Box { a, b } = p else { return None };
+                let at = vec![Place { on: PlaceOn::Made, point: Some(*b), edge: None, face: None }];
+                let made = ProbeBox::new([a.x, a.y, a.z], [b.x, b.y, b.z])?.noting(vec![Note { text: "one corner is sharp".into(), at }]);
+                Some(Ok(std::sync::Arc::new(made)))
+            }
+        }
+        let mut doc = Document::new("notes");
+        let kind = |length: &str| serde_json::json!({"type": "box", "corner": [0.0, 0.0, 0.0], "length": length, "width": "20", "height": "5", "operation": "new_body"});
+        let id = feature(&mut doc, kind("10"));
+        doc.runs_on = RunsOn::only(WorkKernel::only(std::sync::Arc::new(Noting)));
+        let mut longer = doc.clone();
+        longer.features.iter_mut().find(|f| f.id == id).unwrap().kind = serde_json::from_value(kind("12")).unwrap();
+        let mut model = Model::new();
+        for (doc, made) in [(&doc, 1), (&longer, 1), (&doc, 0)] {
+            model.evaluate(doc);
+            let result = model.results.iter().find(|r| r.id == id).unwrap();
+            assert_eq!((result.error.as_deref(), result.warning.as_deref()), (None, Some("one corner is sharp")));
+            assert_eq!(model.last_recomputed, made);
+        }
+    }
+
     /// In a design on the probe a body solidcore holds may be worked on by solidcore, and stays
     /// its own; one that comes from nowhere does not enter, nor in a design on solidcore one of
     /// the probe's.

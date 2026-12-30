@@ -13,10 +13,17 @@ use crate::SplitTool;
 use crate::Result;
 use crate::body::Body;
 
+/// `made`, held, and what its kernel has to say about it given to the work under way
+/// ([`solidcraft_kernel_api::asked::noting`]).
+fn taken(made: Arc<dyn HeldBody>) -> Body {
+    solidcraft_kernel_api::asked::noted(made.notes());
+    Body::held(made)
+}
+
 /// A body the registered kernel made from no operands, held, with its history renumbered and
 /// checked over none.
 pub fn made_from_nothing(made: Arc<dyn HeldBody>) -> Result<Body> {
-    let result = Body::held(made);
+    let result = taken(made);
     match result.kernel_history(Some(&[])) {
         Some(Ok(history)) => result.with_history(history, &[]),
         Some(Err(e)) => Err(e),
@@ -31,7 +38,7 @@ pub fn made_from_nothing(made: Arc<dyn HeldBody>) -> Result<Body> {
 /// # Errors
 /// The history the kernel gives does not check.
 pub fn made_from(made: Arc<dyn HeldBody>, body: &Body) -> Result<Body> {
-    let result = Body::held(made);
+    let result = taken(made);
     match result.kernel_history(Some(&[body])) {
         Some(Ok(history)) => result.with_history(history, &[body]),
         Some(Err(e)) => Err(e),
@@ -46,7 +53,7 @@ pub fn made_from(made: Arc<dyn HeldBody>, body: &Body) -> Result<Body> {
 /// # Errors
 /// The history the kernel gives does not check.
 pub fn made_of(made: Arc<dyn HeldBody>, bodies: &[&Body]) -> Result<Body> {
-    let result = Body::held(made);
+    let result = taken(made);
     match result.kernel_history(Some(bodies)) {
         Some(Ok(history)) => result.with_history(history, bodies),
         Some(Err(e)) => Err(e),
@@ -378,7 +385,7 @@ pub fn boolean_apart(a: &Body, b: &Body, op: BoolOp) -> Option<Result<Option<Bod
 /// The history the kernel gives does not check.
 pub fn boolean(a: &Body, b: &Body, op: BoolOp, made: Option<Arc<dyn HeldBody>>) -> Result<Option<Body>> {
     let Some(made) = made else { return Ok(None) };
-    let body = Body::held(made);
+    let body = taken(made);
     let body = match body.kernel_history(Some(&[a, b])) {
         Some(Ok(history)) => body.with_history(history, &[a, b])?,
         Some(Err(e)) => return Err(e),

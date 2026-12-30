@@ -801,7 +801,13 @@ pub fn fillet_max_each_removing(
     let at = |picks: &[Vec3], r: f64| crate::fillet_removing(body, picks, r, turn);
     // The interface's rounds at a radius per edge don't say which edges are gone.
     let each = |radii: &[f64]| crate::fillet_each(body, edges, radii, turn).map(|b| (b, None));
-    solidcraft_kernel_solidcore::fillet_max_each_by(body, edges, radius, hint, MOST_ROUNDS, &at, &each).map_err(crate::held_kernel::or_a_stop)
+    // Of all the rounds tried only the one kept says something about the result.
+    let search = || solidcraft_kernel_solidcore::fillet_max_each_by(body, edges, radius, hint, MOST_ROUNDS, &at, &each);
+    let found = crate::held_kernel::noting(search).0.map_err(crate::held_kernel::or_a_stop)?;
+    if let Some(kept) = found.as_ref().and_then(|(_, made, _)| made.held_body()) {
+        crate::held_kernel::noted(kept.notes());
+    }
+    Ok(found)
 }
 
 /// [`solidcraft_kernel_solidcore::chamfer_max_why`], refused on a body another kernel holds: the

@@ -42677,7 +42677,26 @@ fn eval_feature(
     sources: Option<&SourceStates>,
 ) -> Result<()> {
     let before = crate::kernel_stamp::BodiesBefore::of(&st.bodies);
-    eval_feature_on_any(doc, vals, f, st, warning, import_report, repair, heal, prepared_meshes, prepared_import, previous_import, history, sources)?;
+    let (made, notes) = kernel::held_kernel::noting(|| {
+        eval_feature_on_any(
+            doc,
+            vals,
+            f,
+            st,
+            warning,
+            import_report,
+            repair,
+            heal,
+            prepared_meshes,
+            prepared_import,
+            previous_import,
+            history,
+            sources,
+        )
+    });
+    made?;
+    // Kept as the feature's own warning is, so they come back with a result from the model cache.
+    notes.into_iter().for_each(|note| append_warning(warning, note.text));
     before.none_changed_hands(f, &st.bodies)
 }
 

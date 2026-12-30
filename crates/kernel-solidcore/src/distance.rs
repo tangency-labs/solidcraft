@@ -1520,7 +1520,7 @@ pub(crate) fn penetration(a: &Body, b: &Body, tol: f64, remaining: &mut usize) -
     crate::guard("penetration", || {
         if let (Some(ha), Some(hb)) = (a.held_body(), b.held_body())
             && ha.backend() == hb.backend()
-            && let Some(answer) = ha.penetration(hb, tol, remaining).transpose().map_err(|e| match e {
+            && let Some(answer) = ha.penetration(hb, tol, remaining).transpose().map_err(|e| match e.into_kind() {
                 BackendError::Cancelled(message) => KernelError::Stopped(message),
                 e => KernelError::from(e),
             })?

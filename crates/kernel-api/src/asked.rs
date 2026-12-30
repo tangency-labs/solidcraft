@@ -37,7 +37,11 @@ thread_local! {
     static SCOPED_FALLBACK: Cell<Option<Fallback>> = const { Cell::new(None) };
     static WORK: RefCell<Option<WorkKernel>> = const { RefCell::new(None) };
     static CROSSING: Cell<bool> = const { Cell::new(false) };
+    static NOTES: RefCell<Option<Notes>> = const { RefCell::new(None) };
 }
+
+/// Where the kernels' notes of a piece of work are gathered ([`noting`]), from all its threads.
+type Notes = Arc<std::sync::Mutex<Vec<crate::Note>>>;
 
 /// The one kernel a piece of work runs on ([`WorkKernel::run`]), whatever the program's route
 /// says: solidcore, or a kernel the program has. Two designs open side by side can each run on
@@ -93,7 +97,7 @@ impl WorkKernel {
     /// kernel is asked here either. The thread's earlier choice comes back after, even when `f`
     /// panics.
     pub fn run<R>(&self, f: impl FnOnce() -> R) -> R {
-        ThreadKernels { work: Some(self.clone()), scoped: None, fallback: None, crossing: false, bypassed: thread_kernels().bypassed }.within(f)
+        ThreadKernels { work: Some(self.clone()), scoped: None, fallback: None, crossing: false, ..ThreadKernels::kept() }.within(f)
     }
 }
 
@@ -108,6 +112,7 @@ pub struct ThreadKernels {
     bypassed: bool,
     fallback: Option<Fallback>,
     crossing: bool,
+    notes: Option<Notes>,
 }
 
 /// This thread's [`ThreadKernels`], to run work under on another thread.
@@ -119,10 +124,17 @@ pub fn thread_kernels() -> ThreadKernels {
         bypassed: BYPASSED.with(Cell::get),
         fallback: SCOPED_FALLBACK.with(Cell::get),
         crossing: CROSSING.with(Cell::get),
+        notes: NOTES.with(|n| n.borrow().clone()),
     }
 }
 
 impl ThreadKernels {
+    /// What of this thread's a run on another kernel ([`WorkKernel::run`]) keeps.
+    fn kept() -> ThreadKernels {
+        let ThreadKernels { bypassed, notes, .. } = thread_kernels();
+        ThreadKernels { bypassed, notes, ..ThreadKernels::default() }
+    }
+
     /// Makes these this thread's own, and gives those it had.
     fn set(self) -> ThreadKernels {
         ThreadKernels {
@@ -131,6 +143,7 @@ impl ThreadKernels {
             bypassed: BYPASSED.with(|b| b.replace(self.bypassed)),
             fallback: SCOPED_FALLBACK.with(|s| s.replace(self.fallback)),
             crossing: CROSSING.with(|c| c.replace(self.crossing)),
+            notes: NOTES.with(|n| n.replace(self.notes)),
         }
     }
 
@@ -145,6 +158,35 @@ impl ThreadKernels {
         }
         let _restore = Restore(self.clone().set());
         f()
+    }
+}
+
+/// `f` run, with what the kernels said of the bodies they made in it ([`noted`]), in the order they
+/// said it and each only once. An inner call takes the notes of its own part: the caller of that
+/// part keeps those of the bodies it keeps ([`noted`] again), and lets the others go.
+pub fn noting<R>(f: impl FnOnce() -> R) -> (R, Vec<crate::Note>) {
+    let notes = Notes::default();
+    let made = ThreadKernels { notes: Some(notes.clone()), ..thread_kernels() }.within(f);
+    let mut said: Vec<crate::Note> = Vec::new();
+    for note in std::mem::take(&mut *notes.lock().unwrap_or_else(PoisonError::into_inner)) {
+        if !said.contains(&note) {
+            said.push(note);
+        }
+    }
+    (made, said)
+}
+
+/// Gives `notes` to the work under way ([`noting`]); outside any they are only logged.
+pub fn noted(notes: Vec<crate::Note>) {
+    if notes.is_empty() {
+        return;
+    }
+    for note in &notes {
+        let at = note.at.iter().map(|p| format!(" [{p}]")).collect::<String>();
+        log::info!("a kernel notes: {}{at}", note.text);
+    }
+    if let Some(said) = NOTES.with(|n| n.borrow().clone()) {
+        said.lock().unwrap_or_else(PoisonError::into_inner).extend(notes);
     }
 }
 
@@ -616,6 +658,25 @@ mod tests {
 
     fn active_name() -> Option<&'static str> {
         active().map(|k| k.backend().0)
+    }
+
+    /// The notes of a piece of work are gathered from its threads and from a run on another kernel
+    /// inside it, each once. An inner gathering takes its own part's; outside any they go nowhere.
+    #[test]
+    fn notes_reach_the_work_that_asked_for_them() {
+        let note = |text: &str| crate::Note { text: text.into(), at: Vec::new() };
+        let (inner, said) = noting(|| {
+            noted(vec![note("a"), note("b")]);
+            WorkKernel::solidcore().run(|| noted(vec![note("a"), note("c")]));
+            std::thread::scope(|s| {
+                s.spawn(carrying(|| noted(vec![note("d")])));
+            });
+            noting(|| noted(vec![note("e")])).1
+        });
+        assert_eq!(inner, [note("e")]);
+        assert_eq!(said, ["a", "b", "c", "d"].map(note));
+        noted(vec![note("f")]);
+        assert_eq!(noting(|| ()).1, []);
     }
 
     /// A scoped kernel is asked on its thread only while `with` runs, and `bypassed` asks none,

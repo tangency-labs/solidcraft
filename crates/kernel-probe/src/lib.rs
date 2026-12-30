@@ -26,7 +26,7 @@ use solidcraft_kernel_api::record::{Plane, Region2, Seg2, Vec3};
 use solidcraft_kernel_api::{
     BackendError, BackendId, BoolOp, ClassifiedPoint, EdgeExact, Exported, ExtrudeSides, FaceExact, FaceHit, HeldBody, HeldCurve, HeldCurveKind,
     HeldEdge, HeldFace, HeldHistory, HeldKernel, HeldLoop, HeldMass, HeldMesh, HeldPlane, HeldRegion, HeldShell, HeldSplitTool, HeldSurface,
-    HeldTopology, Primitive, StoredBody, UnitNormal, Validity,
+    HeldTopology, Note, Primitive, StoredBody, UnitNormal, Validity,
 };
 
 /// The probe kernel's name.
@@ -46,14 +46,22 @@ pub struct ProbeBox {
     exports: AtomicUsize,
     /// The history of the operation that made it, when one did ([`HeldBody::history`]).
     history: Option<HeldHistory>,
+    /// What its kernel says about it ([`HeldBody::notes`]).
+    notes: Vec<Note>,
 }
 
 impl ProbeBox {
+    /// This box, with `notes` for the user to read.
+    #[must_use]
+    pub fn noting(self, notes: Vec<Note>) -> ProbeBox {
+        ProbeBox { notes, ..self }
+    }
+
     /// The box from `min` to `max`. `None` unless every coordinate is finite and `min` is below
     /// `max` on each axis.
     pub fn new(min: [f64; 3], max: [f64; 3]) -> Option<ProbeBox> {
         let ok = (0..3).all(|k| min[k].is_finite() && max[k].is_finite() && min[k] < max[k]);
-        ok.then(|| ProbeBox { min, max, exports: AtomicUsize::new(0), history: None })
+        ok.then(|| ProbeBox { min, max, exports: AtomicUsize::new(0), history: None, notes: Vec::new() })
     }
 
     /// How many times the router asked this body for its record ([`HeldBody::export`]).
@@ -227,6 +235,10 @@ impl HeldBody for ProbeBox {
 
     fn is_sheet(&self) -> Option<bool> {
         Some(false)
+    }
+
+    fn notes(&self) -> Vec<Note> {
+        self.notes.clone()
     }
 
     fn topology(&self) -> Option<Result<HeldTopology, BackendError>> {
