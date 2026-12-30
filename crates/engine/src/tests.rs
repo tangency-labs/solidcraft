@@ -4895,6 +4895,10 @@ fn hostile_params_never_panic() {
                                                 | "file.export_stl"
                                                 | "file.export_urdf"
                                                 | "file.export_urdf_options"
+                                                | "route.bom"
+                                                | "route.wireviz.sync"
+                                                | "route.nailboard.export"
+                                                | "route.guide.export"
                                         ))
                                     || (id == "diagnostics.profile" && k == "trace")
                                 {

@@ -652,6 +652,8 @@ pub(crate) fn icon_of(k: &FeatureKind) -> &'static str {
         FeatureKind::Pipe { .. } => "pipe",
         // No artwork of its own yet: the pipe it sweeps like.
         FeatureKind::CableBody { .. } => "pipe",
+        // No artwork of its own yet: the ring its bore is.
+        FeatureKind::RouteClip { .. } => "torus",
         FeatureKind::FrameEndCap { .. } => "end_cap",
         FeatureKind::FrameEndPlate { .. } => "end_plate",
         FeatureKind::FrameGusset { .. } => "gusset",

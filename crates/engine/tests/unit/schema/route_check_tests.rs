@@ -13,6 +13,7 @@ fn route_check_params_list_their_keys() {
             "budget_s",
             "current_pose",
             "cut_length",
+            "drc",
             "from",
             "guide",
             "index",
@@ -92,5 +93,5 @@ fn route_check_anchor_lists_its_keys() {
     };
     let mut keys: Vec<&str> = anchor.as_object().into_iter().flatten().map(|(k, _)| k.as_str()).collect();
     keys.sort_unstable();
-    assert_eq!(keys, ["direction", "normal", "occurrence", "point", "radius", "round", "slides"]);
+    assert_eq!(keys, ["clip", "direction", "normal", "occurrence", "point", "port", "radius", "round", "slides"]);
 }

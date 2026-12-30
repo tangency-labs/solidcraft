@@ -575,6 +575,12 @@ pointcloud.edit                   point clouds: points drawn, never a body
 pointcloud.insert                 point clouds: points drawn, never a body
 pointcloud.list                   point clouds: points drawn, never a body
 pointcloud.reload                 point clouds: points drawn, never a body; tested in crates/engine/src/cmd/point_cloud.rs
+port.create                       saved connector ports: crates/engine/src/cmd/motion_tests.rs: saved_ports_start_from_the_library_and_follow_their_part
+port.delete                       saved connector ports: crates/engine/src/cmd/motion_tests.rs: saved_ports_start_from_the_library_and_follow_their_part
+port.edit                         saved connector ports: crates/engine/src/cmd/motion_tests.rs: saved_ports_start_from_the_library_and_follow_their_part
+port.library                      a listing of the connector library: crates/engine/src/cmd/motion_tests.rs: saved_ports_start_from_the_library_and_follow_their_part
+port.list                         saved connector ports: crates/engine/src/cmd/motion_tests.rs: saved_ports_start_from_the_library_and_follow_their_part
+port.mate                         a rigid joint between two saved ports: crates/engine/src/cmd/motion_tests.rs: mated_ports_seat_at_their_depth_with_their_pin_rows_together
 pulley.insert                     timing-belt pulleys built from sketch, extrude and cylinder features: volumes against the outline's area worked out by hand in crates/engine/src/cmd/pulleys_tests.rs
 render.aging.describe             rendering: images, cameras, stages
 render.backends                   rendering: images, cameras, stages
@@ -642,12 +648,26 @@ render.surface.import             rendering image resources; crates/engine/src/c
 render.texture.list               rendering image resources; crates/engine/src/cmd/render/library_tests.rs::imported_wood_maps_reopen_without_source_and_keep_geometry_history_and_resource_users
 render.texture.remove             rendering image resources; crates/engine/src/cmd/render/library_tests.rs::imported_wood_maps_reopen_without_source_and_keep_geometry_history_and_resource_users
 route.accept                      the accepted installation and its branch: crates/engine/src/cmd/motion_tests.rs: an_accepted_installation_follows_through_save_and_reopen
+route.auto                        obstacle-aware auto-routing: crates/engine/src/cmd/harness_tests.rs: auto_route_avoids_obstacle_and_relax_eases_kink
 route.body                        crates/engine/src/cmd/motion_tests.rs: a_cable_body_follows_its_route_as_the_hinge_turns_and_keeps_its_length (tube volume, follows the hinge and route edits)
+route.bom                         wire-harness BOM and From-To cut list: crates/engine/src/cmd/harness_tests.rs: wireviz_bom_sync_nailboard_and_guide_full_round_trip
 route.check                       a motion analysis report: crates/engine/src/cmd/motion_tests.rs
+route.clip.body                   crates/engine/src/cmd/motion_tests.rs: a_clips_body_follows_the_clip_and_its_part (every kind, follows its part and edits); crates/doc/src/eval_route_clip.rs
+route.clip.create                 saved routing clips: crates/engine/src/cmd/motion_tests.rs: a_clips_body_follows_the_clip_and_its_part
+route.clip.delete                 saved routing clips: crates/engine/src/cmd/motion_tests.rs: clips_that_cannot_be_built_are_refused
+route.clip.edit                   saved routing clips: crates/engine/src/cmd/motion_tests.rs: a_clips_body_follows_the_clip_and_its_part
+route.clip.list                   saved routing clips: crates/engine/src/cmd/motion_tests.rs: a_clips_body_follows_the_clip_and_its_part
 route.create                      saved assembly route and anchor identity: crates/engine/src/cmd/motion_tests.rs
 route.delete                      saved assembly route lifecycle: crates/engine/src/cmd/motion_tests.rs
 route.edit                        saved assembly route lifecycle: crates/engine/src/cmd/motion_tests.rs
+route.guide.export                assembly build guide export (MD/HTML): crates/engine/src/cmd/harness_tests.rs: wireviz_bom_sync_nailboard_and_guide_full_round_trip
 route.list                        saved assembly route and anchor diagnostics: crates/engine/src/cmd/motion_tests.rs
+route.nailboard.export            1:1 flattened nailboard export (SVG/PDF): crates/engine/src/cmd/harness_tests.rs: wireviz_bom_sync_nailboard_and_guide_full_round_trip
+route.netlist.get                 saved harness netlist reading: crates/engine/src/cmd/harness_tests.rs: wireviz_bom_sync_nailboard_and_guide_full_round_trip
+route.netlist.set                 saved harness netlist authoring: crates/engine/src/cmd/harness_tests.rs: multi_conductor_bundle_auto_od_sheath_and_clash_classification
+route.relax                       harness spline/waypoint relaxation: crates/engine/src/cmd/harness_tests.rs: auto_route_avoids_obstacle_and_relax_eases_kink
+route.wireviz.import              WireViz YAML netlist import: crates/engine/src/cmd/harness_tests.rs: wireviz_bom_sync_nailboard_and_guide_full_round_trip
+route.wireviz.sync                WireViz YAML length back-sync: crates/engine/src/cmd/harness_tests.rs: wireviz_bom_sync_nailboard_and_guide_full_round_trip
 scan.align                        rigid 3-2-1 scan placement; tested in crates/feature-mesh-fit/src/scan_frame.rs, crates/feature-mesh-fit/src/ops/scan_align.rs, crates/engine/src/cmd/scan_align.rs and crates/ui-egui/src/dialogs_scan_align.rs
 select.all                        the selection
 select.boundary                   the selection; crates/engine/src/cmd/edit_tests.rs::select_boundary_takes_the_rim_of_a_face_set_and_leaves_its_holes

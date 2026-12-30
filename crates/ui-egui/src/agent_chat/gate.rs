@@ -237,6 +237,8 @@ const FILE_PATH_COMMANDS: &[&str] = &[
     "render.settings.capture_hdr",
     "render.hdr.inspect",
     "render.preflight",
+    "route.bom",
+    "route.wireviz.sync",
 ];
 
 /// Commands that only read (not counted as changes). Section Analysis changes only the view, but
@@ -264,6 +266,8 @@ fn reads_only(id: &str) -> bool {
                 | "doc.info"
                 | "library.entry.status"
                 | "library.entry.picks"
+                | "port.library"
+                | "route.netlist.get"
                 | "motion.load_case"
                 | "canvas.check_dimensions"
         )
@@ -1364,6 +1368,7 @@ mod tests {
             "plastic",
             "plugin",
             "pointcloud",
+            "port",
             "render",
             "route",
             "selection",
@@ -1740,6 +1745,29 @@ mod tests {
         ]});
         assert!(matches!(request("engine.batch", &inspect_then_run, 0), Verdict::Unknown(_)));
         assert!(matches!(exec("sample.make", json!({"approval": "x"})), Verdict::Unknown(_)));
+    }
+
+    /// Reading the connector library or a netlist makes no undo step, so an undo after one in a
+    /// batch would take back the user's own work.
+    #[test]
+    fn harness_reads_do_not_pay_for_an_undo() {
+        solidcraft_engine_app::install();
+        for id in ["port.library", "route.netlist.get"] {
+            assert_eq!(exec(id, json!({})), Verdict::Run { change: false }, "{id}");
+            let batch = json!({"commands": [{"command": id}, {"command": "edit.undo"}]});
+            assert!(matches!(request("engine.batch", &batch, 0), Verdict::Ask(_)), "{id}");
+        }
+    }
+
+    /// The harness commands that read or write the file their `path` names ask, whatever the name.
+    #[test]
+    fn harness_files_ask_by_their_path() {
+        for id in ["route.bom", "route.wireviz.sync"] {
+            for path in ["harness.yaml", "harness", "out/harness.csv"] {
+                assert!(matches!(exec(id, json!({"path": path})), Verdict::Ask(a) if a.contains(path)), "{id} {path}");
+            }
+        }
+        assert!(matches!(exec("route.bom", json!({})), Verdict::Run { .. }));
     }
 
     #[test]

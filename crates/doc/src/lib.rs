@@ -137,6 +137,8 @@ mod point_cloud_complex;
 pub mod point_cloud_distribution;
 mod point_expr;
 mod points;
+pub mod port_library;
+pub mod ports;
 mod profile_refs;
 pub mod progress;
 mod refused_faces;
@@ -331,6 +333,7 @@ pub use eval::cell_grid::MAX_CUT_CELLS;
 pub use eval::cell_grid::SLOW_CUT_CELLS;
 pub use eval::cell_grid::cell_profile;
 pub use eval::circular_pattern_places;
+pub use eval::clip_refused_why;
 pub use eval::combine_used_parts;
 pub use eval::copy_places_to_keep;
 pub use eval::curve_pick_error;
@@ -421,6 +424,10 @@ pub use eval::world_state_moved_reusing;
 pub use eval::world_state_moved_reusing_keeping_forms;
 pub use eval::world_state_reusing;
 pub use eval::{BlendPick, blend_picks};
+pub use eval::{
+    EvaluatedRoutePath, SplitPlaces, cable_centreline_now, document_branch_tangents, evaluate_route, installation_now, laid_route_span, part_frame,
+    route_body_corner, route_branch_tangents, route_split_places, solved_shape,
+};
 pub use eval::{HOLE_ALLOWANCE_MODELLED, HoleDrilled, hole_bolt_follows, hole_recess_text};
 pub use eval::{KeptEvaluation, STEP_EVALUATION_BYTES, StepEvaluationLedger, step_evaluation_bytes};
 pub use eval::{LooseLettersText, loose_letters_parts};
@@ -429,7 +436,6 @@ pub use eval::{SpoiledImports, with_spoiled_imports};
 #[doc(hidden)]
 pub use eval::{cable_part_frame_salt, edge_flange_cut_salt, mirror_torus_salt, refold_cut_salt};
 pub use eval::{feature_operation, keeps_removed_material, names_pieces_by_size, records_kept_piece};
-pub use eval::{installation_now, part_frame, solved_shape};
 pub use eval::{patch_picks_kept, picks_to_keep, surface_edge_picks};
 pub use eval::{pattern_marker_info, pattern_marker_info_within};
 pub use eval::{pattern_member_catalogue, pattern_member_catalogue_at};

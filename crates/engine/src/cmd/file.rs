@@ -5231,6 +5231,7 @@ fn rolled_back_feature_needs_body_names(f: &solidcraft_doc::Feature) -> bool {
         | FeatureKind::Pipe { operation: Operation::NewBody, .. }
         | FeatureKind::SolidSweep { operation: Operation::NewBody, .. }
         | FeatureKind::CableBody { .. }
+        | FeatureKind::RouteClip { .. }
         | FeatureKind::Coil { operation: Operation::NewBody, .. }
         | FeatureKind::BoundaryFill { operation: Operation::NewBody, .. }
         | FeatureKind::Thicken { operation: Operation::NewBody, .. }

@@ -1,0 +1,68 @@
+{
+  "en": {
+    "cmd.route_auto": "Auto-Route Cable",
+    "cmd.route_bom": "Wire Harness BOM",
+    "cmd.route_guide_export": "Export Harness Build Guide",
+    "cmd.route_nailboard_export": "Export Harness Nailboard",
+    "cmd.route_netlist_get": "Get Harness Netlist",
+    "cmd.route_netlist_set": "Set Harness Netlist",
+    "cmd.route_relax": "Relax Cable Routes",
+    "cmd.route_wireviz_import": "Import WireViz Netlist",
+    "cmd.route_wireviz_sync": "Sync WireViz Lengths"
+  },
+  "ar": {
+    "cmd.route_auto": "توجيه الكابل تلقائيًا",
+    "cmd.route_bom": "قائمة مواد ضفيرة الأسلاك",
+    "cmd.route_guide_export": "تصدير دليل تجميع الضفيرة",
+    "cmd.route_nailboard_export": "تصدير لوحة مسامير الضفيرة",
+    "cmd.route_netlist_get": "عرض قائمة توصيلات الضفيرة",
+    "cmd.route_netlist_set": "تعيين قائمة توصيلات الضفيرة",
+    "cmd.route_relax": "تخفيف مسارات الكابلات",
+    "cmd.route_wireviz_import": "استيراد قائمة توصيلات WireViz",
+    "cmd.route_wireviz_sync": "مزامنة أطوال WireViz"
+  },
+  "he": {
+    "cmd.route_auto": "ניתוב כבל אוטומטי",
+    "cmd.route_bom": "רשימת חומרים לרתמת חוטים",
+    "cmd.route_guide_export": "ייצוא מדריך הרכבת רתמה",
+    "cmd.route_nailboard_export": "ייצוא לוח מסמרים לרתמה",
+    "cmd.route_netlist_get": "הצגת רשימת חיבורי רתמה",
+    "cmd.route_netlist_set": "הגדרת רשימת חיבורי רתמה",
+    "cmd.route_relax": "ריכוך מסלולי כבלים",
+    "cmd.route_wireviz_import": "ייבוא רשימת חיבורים מ-WireViz",
+    "cmd.route_wireviz_sync": "סנכרון אורכי WireViz"
+  },
+  "ja": {
+    "cmd.route_auto": "ケーブル自動配線",
+    "cmd.route_bom": "ワイヤーハーネスBOM",
+    "cmd.route_guide_export": "ハーネス組立ガイドをエクスポート",
+    "cmd.route_nailboard_export": "ハーネスネイルボードをエクスポート",
+    "cmd.route_netlist_get": "ハーネスネットリストを取得",
+    "cmd.route_netlist_set": "ハーネスネットリストを設定",
+    "cmd.route_relax": "ケーブルルートを緩和",
+    "cmd.route_wireviz_import": "WireVizネットリストをインポート",
+    "cmd.route_wireviz_sync": "WireViz長さを同期"
+  },
+  "vi": {
+    "cmd.route_auto": "Tự động đi dây cáp",
+    "cmd.route_bom": "Bảng vật tư bộ dây điện",
+    "cmd.route_guide_export": "Xuất hướng dẫn lắp ráp bộ dây",
+    "cmd.route_nailboard_export": "Xuất bản vẽ trải phẳng bộ dây",
+    "cmd.route_netlist_get": "Lấy danh sách kết nối bộ dây",
+    "cmd.route_netlist_set": "Đặt danh sách kết nối bộ dây",
+    "cmd.route_relax": "Làm mượt đường đi cáp",
+    "cmd.route_wireviz_import": "Nhập danh sách kết nối WireViz",
+    "cmd.route_wireviz_sync": "Đồng bộ chiều dài WireViz"
+  },
+  "zh": {
+    "cmd.route_auto": "自动布线",
+    "cmd.route_bom": "线束物料清单",
+    "cmd.route_guide_export": "导出线束装配指南",
+    "cmd.route_nailboard_export": "导出线束钉板图",
+    "cmd.route_netlist_get": "获取线束网表",
+    "cmd.route_netlist_set": "设置线束网表",
+    "cmd.route_relax": "松弛线缆路径",
+    "cmd.route_wireviz_import": "导入 WireViz 网表",
+    "cmd.route_wireviz_sync": "同步 WireViz 长度"
+  }
+}

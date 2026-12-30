@@ -668,9 +668,11 @@ fn advance_frame(
                 let now = unmoved_joints(t, &sol, given);
                 unmoved.retain(|u| now.iter().any(|n| n.joint == u.joint));
             }
-            // A Cable body is laid by where its anchors stand, which moving its mesh does not do
+            // A Cable or Clip body is laid by where its parts stand, which moving its mesh does not do
             // (#35588): each frame builds the model again, as the motion checks do.
-            if t.doc.features.iter().any(|f| matches!(f.kind, solidcraft_doc::FeatureKind::CableBody { .. }) && !f.suppressed) {
+            if t.doc.features.iter().any(|f| {
+                matches!(f.kind, solidcraft_doc::FeatureKind::CableBody { .. } | solidcraft_doc::FeatureKind::RouteClip { .. }) && !f.suppressed
+            }) {
                 t.evaluate_in_place();
             }
             if stop.is_none() && (r["stopped_by_loop"].is_object() || r["stopped_by_contact"].is_object()) {

@@ -1364,8 +1364,12 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
     part.saved_sections.clear();
     part.configs = Default::default();
     part.assembly = Default::default();
-    // Routes belong to the host root, even when all their anchors are inside the extracted component.
+    // Routes, ports and clips belong to the host root, even when all of them are inside the
+    // extracted component.
     part.cable_routes.clear();
+    part.ports.clear();
+    part.route_clips.clear();
+    part.route_netlist = Default::default();
     let features: BTreeMap<u64, u64> = sc.inside.iter().chain(&sc.carried).map(|f| (*f, *f)).collect();
     let body_map: BTreeMap<String, String> =
         bodies.iter().map(String::as_str).chain(removed.keys().map(|(_, name)| *name)).map(|b| (b.to_owned(), b.to_owned())).collect();

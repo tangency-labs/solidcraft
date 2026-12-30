@@ -7,15 +7,20 @@
 //! The anchors and the motion read as Motion Trace's point and motion, and whether an occurrence,
 //! study or joint exists stays the handler's to check, as `motion_trace.rs` explains.
 
+use std::collections::BTreeMap;
+
 use schemars::{JsonSchema, Schema, SchemaGenerator};
 use serde::de::Error as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use super::harness::KeepoutZoneParam;
 use super::motion::PartRef;
 use super::motion::require;
 use super::motion_play::{ContactStop, LoopStop};
 use super::motion_trace::{TraceMotionParams, occurrence_schema, point_schema, some_occurrence, some_point};
+use super::ports::{PortOrClipRef, clip_key, clip_schema, port_key, port_schema};
+use super::routes::RouteBranchListed;
 use super::types::present;
 
 /// The most anchors a route lists, as `cmd/route_check.rs` checks.
@@ -26,11 +31,29 @@ fn occurrence_and_point_required(schema: &mut Schema) {
     require(schema, "point");
 }
 
+/// Where an anchor sits: a point on a part, or a saved port or clip, and never parts of two.
+fn anchor_place(schema: &mut Schema) {
+    let either = |a: &str, b: &str| json!({"anyOf": [{"required": [a]}, {"required": [b]}]});
+    let (on_part, held) = (either("occurrence", "point"), either("port", "clip"));
+    schema.insert(
+        "oneOf".into(),
+        json!([
+            {"required": ["occurrence", "point"], "not": held},
+            {"required": ["port"], "not": on_part},
+            {"required": ["clip"], "not": on_part},
+        ]),
+    );
+}
+
 /// `route`: an id or a name, with the handler's message for anything else, `null` included.
 pub(super) fn route_key<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
+    id_or_name(d, "route")
+}
+
+pub(super) fn id_or_name<'de, D: serde::Deserializer<'de>>(d: D, key: &str) -> Result<Option<Value>, D::Error> {
     match Value::deserialize(d)? {
         v @ (Value::Number(_) | Value::String(_)) => Ok(Some(v)),
-        _ => Err(D::Error::custom("`route` must be an id or a name")),
+        _ => Err(D::Error::custom(format!("`{key}` must be an id or a name"))),
     }
 }
 
@@ -38,24 +61,31 @@ pub(super) fn route_schema(_: &mut SchemaGenerator) -> Schema {
     schemars::json_schema!({"description": "A saved route, by id (a number) or name.", "type": ["number", "string"]})
 }
 
-fn anchor_occurrence_schema(generator: &mut SchemaGenerator) -> Schema {
+pub(super) fn anchor_occurrence_schema(generator: &mut SchemaGenerator) -> Schema {
     let mut schema = occurrence_schema(generator);
     schema.insert("description".into(), json!("An occurrence or component id or name (0 or \"root\": root), or the full occurrence path (up to 64 ids; [] is root). When saving an anchor, the reference must resolve to one placement; use an occurrence id or full path to resolve ambiguity. An ad-hoc check uses the first placement."));
     schema
 }
 
-/// One anchor of a route: a point on a part, as Motion Trace's `occurrence` and `point`.
+/// One anchor of a route: a point on a part, as Motion Trace's `occurrence` and `point`, or a
+/// saved connector `port` or routing `clip`, which the anchor then follows wherever it is moved.
 #[derive(Debug, Deserialize, JsonSchema)]
-#[schemars(deny_unknown_fields, transform = occurrence_and_point_required)]
+#[schemars(deny_unknown_fields, transform = anchor_place)]
 pub struct RouteAnchorParam {
-    // `occurrence` and `point` are optional in the type and required in the schema, as Motion
-    // Trace's: left out, the handler refuses the call with its own message.
+    // `occurrence` and `point`, `port` and `clip` are optional in the type and required in the
+    // schema, as Motion Trace's: left out, the handler refuses the call with its own message.
     #[serde(default, deserialize_with = "some_occurrence", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "anchor_occurrence_schema")]
     pub occurrence: Option<Value>,
     #[serde(default, deserialize_with = "some_point", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "point_schema")]
     pub point: Option<Value>,
+    #[serde(default, deserialize_with = "port_key", skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "port_schema")]
+    pub port: Option<Value>,
+    #[serde(default, deserialize_with = "clip_key", skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "clip_schema")]
+    pub clip: Option<Value>,
     /// The smallest bend radius this anchor's bend allows, in mm (above 0). A saved rounded
     /// corner needs its own radius. In an ad-hoc check, this defaults to the call's `radius`.
     #[serde(default)]
@@ -70,14 +100,17 @@ pub struct RouteAnchorParam {
     /// anchor's point is read (`route.create` and `route.edit`: as shown; `route.check`: where
     /// the parts are placed, as Motion Trace reads the point); any length above 0. It turns
     /// with the part. Read only for a route with
-    /// `lengths`. Default: the cable takes whatever direction bends it least.
+    /// `lengths`. Default: the cable takes whatever direction bends it least; on a `port` that
+    /// starts or ends the route, out of the port or into it (its `exit_dir`), and on a `clip`,
+    /// along its axis, whichever way runs with the route.
     #[serde(default)]
     pub direction: Option<[f64; 3]>,
     /// Whether the cable slides through this anchor (a ring or guide) instead of being tied
     /// there, so length can move between the spans on either side. Only a corner between two
-    /// spans can slide. Read only for a route with `lengths`. Default: tied.
-    #[serde(default)]
-    pub slides: bool,
+    /// spans can slide. Read only for a route with `lengths`. Default: tied, or on a `clip` as
+    /// the clip's own `slides` says (which the anchor cannot contradict).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slides: Option<bool>,
     /// A flat cable's face normal at this anchor, as a world direction where the anchor's point
     /// is read, any length above 0 and not along the route there. It turns with the part. Read
     /// only on a saved route with a ribbon `section`: the ribbon's face looks this way here, and
@@ -233,8 +266,105 @@ pub struct RouteCheckParams {
     /// or a joint with both endpoints.
     #[serde(default)]
     pub current_pose: bool,
+    /// Run full wire-harness DRC (interval-certified bend radius, EMI power/signal separation,
+    /// terminal plating parity, ampacity/overcurrent, strain relief, ring-lug pad tangency,
+    /// clip fill/crowding, keepouts/envelope, and optional exact B-Rep clearance). Pass `{}` for
+    /// defaults or set individual options.
+    #[serde(default)]
+    pub drc: Option<RouteDrcParams>,
     #[serde(flatten)]
     pub motion: TraceMotionParams,
+}
+
+/// Options for full wire-harness DRC inside `route.check`.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct RouteDrcParams {
+    /// Run exact solidcore B-Rep clearance/interference checks on built `CableBody` solids
+    /// against chassis and foreign cables (filtering intended split junctions, clip bores, and
+    /// intra-bundle conductors). Default: `false`.
+    #[serde(default)]
+    pub check_clearance: bool,
+    /// Minimum required B-Rep clearance in mm when `check_clearance` is true (default: `0.0`).
+    #[serde(default)]
+    pub clearance_mm: Option<f64>,
+    /// Check all saved routes in the design as one harness (default: `true` for DRC).
+    #[serde(default)]
+    pub whole_harness: Option<bool>,
+    /// Keepout boxes in world mm that bundles must not enter.
+    #[serde(default)]
+    pub keepout_zones: Vec<KeepoutZoneParam>,
+    /// Optional keep-inside bounding envelope in world mm.
+    #[serde(default)]
+    pub keep_inside_bounds: Option<KeepoutZoneParam>,
+    /// Continuous wire currents by wire ID (`"cable:index"`) in amperes for ampacity checks.
+    #[serde(default)]
+    pub loads_a: BTreeMap<String, f64>,
+    /// Minimum EMI gap between power and signal bundles in mm (default: `10.0`).
+    #[serde(default)]
+    pub min_emi_gap_mm: Option<f64>,
+    /// Maximum unsupported run between clips in mm (default: `150.0`).
+    #[serde(default)]
+    pub max_unsupported_mm: Option<f64>,
+    /// Rule identifiers to skip (e.g. `["unsupported_span"]`).
+    #[serde(default)]
+    pub skip: Vec<String>,
+}
+
+/// One design-rule finding emitted by `route.check` (`drc`).
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RouteDrcFinding {
+    pub rule: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub advisory: bool,
+    pub items: Vec<String>,
+    pub measured: f64,
+    pub limit: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<[f64; 3]>,
+    pub message: String,
+}
+
+/// One exact B-Rep clearance/interference hit emitted by `route.check` (`drc.check_clearance`).
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RouteDrcClearanceHit {
+    pub sample: usize,
+    pub cable_body: String,
+    pub other_body: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_mm3: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distance_mm: Option<f64>,
+    pub message: String,
+}
+
+/// Something the harness checks were asked about and could not check.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RouteDrcUnchecked {
+    /// The route or cable body.
+    pub item: String,
+    /// The body it could not be checked against.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub other: Option<String>,
+    pub reason: String,
+}
+
+/// Full wire-harness DRC report returned in `RouteChecked::drc`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RouteDrcReport {
+    /// True where everything was checked, with no finding but advisory ones and no clearance hit.
+    pub ok: bool,
+    pub findings: Vec<RouteDrcFinding>,
+    pub counts: BTreeMap<String, usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clearance_hits: Vec<RouteDrcClearanceHit>,
+    /// What could not be checked: a route that cannot be laid or has no cable body, a mesh or
+    /// surface beside a cable. `ok` is false while there is any.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unchecked: Vec<RouteDrcUnchecked>,
+    pub poses_checked: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_delta_l_pct: Option<f64>,
 }
 
 fn route_and_sampling(schema: &mut Schema) {
@@ -436,6 +566,28 @@ pub struct RouteClearance {
     pub stopped_at: Option<usize>,
 }
 
+/// A route's anchor on a saved port or clip, and whether the cable goes in.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RouteAnchorOn {
+    /// The anchor's place in the route's list (0 first).
+    pub anchor: usize,
+    /// The port it sits on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<PortOrClipRef>,
+    /// The clip it runs through.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clip: Option<PortOrClipRef>,
+    /// The thickest cable it takes, in mm: the clip's bore, or the `max_wire_od_mm` of a port of
+    /// one pin. Left out for a port of more (a cable carries several wires to it), or one that
+    /// states none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub takes_od_mm: Option<f64>,
+    /// How much thicker than that the cable is (`od`: the call's, or the saved route's own), in
+    /// mm. Left out when it goes in, or no size is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub too_thick_mm: Option<f64>,
+}
+
 /// What `route.check` returns.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct RouteChecked {
@@ -466,6 +618,9 @@ pub struct RouteChecked {
     pub stopped_by_loop: Option<LoopStop>,
     /// Where contact stopped the joints, or `null`.
     pub stopped_by_contact: Option<ContactStop>,
+    /// The anchors that sit on a saved port or clip. Left out when none does.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ports_and_clips: Vec<RouteAnchorOn>,
     /// With `cut_length`: the cut minus the anchor polyline length in mm. A positive value
     /// does not mean the cable can reach around a guide: see `shape.samples`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -497,9 +652,85 @@ pub struct RouteChecked {
     /// (edgewise or over its face) and the twist between the anchors that hold its face.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ribbon: Option<RouteRibbon>,
+    /// With a saved route that branches from a parent route or has child branches: the breakout
+    /// tree relationship, trunk prefix and end-to-end conductor lengths at every reached pose,
+    /// and (for a trunk or intermediate branch) the subtree harness summary without
+    /// double-counting shared trunks. Omitted on standalone routes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<RouteBranchCheck>,
+    /// With `drc`: full wire-harness design-rule report (bend radius, EMI, plating parity,
+    /// ampacity, strain relief, ring-lug tangency, clip fill/crowding, keepouts, exact B-Rep
+    /// clearance and multi-pose ΔL). Omitted unless `drc` is requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drc: Option<RouteDrcReport>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+}
+
+/// Breakout / harness tree relationship and cutting lengths for a saved route that branches from
+/// another route or has child branches leaving it.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RouteBranchCheck {
+    /// The parent route and split anchor this branch starts from, when it is a branch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<RouteBranchListed>,
+    /// Direct child branches leaving this route, when any do.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub branches: Vec<RouteBranchListed>,
+    /// At each reached pose, the trunk/ancestor prefix length from the harness root up to this
+    /// branch's split anchor, in mm (`null` where an ancestor could not be laid). Omitted when
+    /// this route has no parent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trunk_prefix_mm: Option<Vec<Option<f64>>>,
+    /// At each reached pose, the end-to-end conductor length from the harness root to this
+    /// branch's end (`trunk_prefix_mm + routed_mm`), in mm (`null` where either could not be
+    /// laid). Omitted when this route has no parent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conductor_mm: Option<Vec<Option<f64>>>,
+    /// Envelope of `conductor_mm` over the reached poses when every pose laid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conductor_length: Option<RouteLength>,
+    /// Harness subtree summary when this route has child branches: total physical segment length
+    /// without double-counting shared trunks, plus per-segment and end-to-end conductor lengths.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<RouteHarnessSummary>,
+}
+
+/// Summary of the harness subtree rooted at the checked route (this route plus every descendant
+/// branch), counting each physical segment once and reporting end-to-end conductor paths.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RouteHarnessSummary {
+    /// Total physical segment length of this route plus all descendant branches at each reached
+    /// pose, in mm (each segment counted once, never double-counting shared trunks; `null` where
+    /// any segment could not be laid).
+    pub total_segment_mm: Vec<Option<f64>>,
+    /// Envelope of `total_segment_mm` over the reached poses when every pose laid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_segment_length: Option<RouteLength>,
+    /// Every segment in this subtree (this route first, followed by descendant branches), with
+    /// its own segment length and end-to-end conductor length from the harness root.
+    pub segments: Vec<RouteHarnessSegment>,
+}
+
+/// One segment of a harness subtree summary in `route.check`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RouteHarnessSegment {
+    /// The route's id.
+    pub route: u64,
+    /// The route's name.
+    pub name: String,
+    /// Parent route and split anchor. Omitted for a root trunk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<RouteBranchListed>,
+    /// Whether this segment has no child branches (a terminal breakout where a conductor ends).
+    pub leaf: bool,
+    /// This segment's own routed length at every reached pose, in mm (`null` where it could not be
+    /// laid, or its set lengths do not reach its anchors).
+    pub segment_mm: Vec<Option<f64>>,
+    /// End-to-end conductor length from the harness root to this segment's end at every reached
+    /// pose, in mm.
+    pub conductor_mm: Vec<Option<f64>>,
 }
 
 /// A flat cable along its route over the motion. Its face is held at the anchors with a

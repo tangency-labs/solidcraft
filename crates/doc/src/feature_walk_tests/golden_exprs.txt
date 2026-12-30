@@ -455,6 +455,7 @@ pipe
     Wall = pipe.wall (Length)
   expressions: pipe.diameter, pipe.wall
 cable_body
+route_clip
 solid_sweep
   inputs:
     Distance = solid_sweep.distance (Length)

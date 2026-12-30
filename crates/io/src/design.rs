@@ -8112,6 +8112,7 @@ mod tests {
             occurrence: vec![],
             component: 0,
             point,
+            on: None,
             radius: None,
             round: false,
             direction: None,
@@ -8123,15 +8124,24 @@ mod tests {
             id,
             name: "Cable".into(),
             anchors: vec![anchor(Vec3::ZERO), anchor(Vec3::new(25.0, 0.0, 0.0))],
+            from: None,
             od: Some(3.0),
             lengths: None,
             section: None,
             accepted: None,
+            wires: Vec::new(),
+            lay: None,
+            sheath: None,
+            is_dynamic: false,
+            min_bend_factor: None,
+            curve: None,
         });
         let plain = crate::write_design(&doc).unwrap();
         let raw: serde_json::Value = serde_json::from_slice(&plain).unwrap();
         assert!(raw.get("assembly").is_none(), "routes do not need a joint record");
         assert!(raw["cable_routes"].is_array(), "older readers keep the independent field");
+        assert!(raw["cable_routes"][0].get("from").is_none(), "standalone route omits `from`");
+        assert!(raw["cable_routes"][0].get("curve").is_none(), "unset `curve` is omitted");
         for bytes in [plain, write_design_container(&doc).unwrap()] {
             let reopened = crate::read_design(&bytes).unwrap();
             assert_eq!(reopened.cable_routes, doc.cable_routes);
@@ -8156,6 +8166,143 @@ mod tests {
         let edited = crate::read_design(&serde_json::to_vec(&old).unwrap()).unwrap();
         assert_eq!(edited.cable_routes, doc.cable_routes);
         assert_eq!(edited.assembly.origins[0].name, "First origin");
+    }
+
+    #[test]
+    fn a_branched_route_round_trips_through_json_and_container() {
+        use cad_values::Vec3;
+        use solidcraft_doc::routes::{CableRoute, RouteAnchor, RouteBranch};
+
+        let mut doc = Document::new("Y-Harness");
+        let trunk_id = doc.allocate_id().unwrap();
+        let branch_id = doc.allocate_id().unwrap();
+        let anchor = |point| RouteAnchor {
+            occurrence: vec![],
+            component: 0,
+            point,
+            on: None,
+            radius: None,
+            round: false,
+            direction: None,
+            slides: false,
+            normal: None,
+            sources: vec![],
+        };
+        doc.cable_routes.push(CableRoute {
+            id: trunk_id,
+            name: "Trunk".into(),
+            anchors: vec![anchor(Vec3::ZERO), anchor(Vec3::new(120.0, 0.0, 0.0))],
+            from: None,
+            od: Some(4.0),
+            lengths: None,
+            section: None,
+            accepted: None,
+            wires: Vec::new(),
+            lay: None,
+            sheath: None,
+            is_dynamic: false,
+            min_bend_factor: None,
+            curve: None,
+        });
+        doc.cable_routes.push(CableRoute {
+            id: branch_id,
+            name: "Branch".into(),
+            anchors: vec![anchor(Vec3::new(120.0, 60.0, 0.0))],
+            from: Some(RouteBranch { route: trunk_id, anchor: 1 }),
+            od: Some(4.0),
+            lengths: None,
+            section: None,
+            accepted: None,
+            wires: Vec::new(),
+            lay: None,
+            sheath: None,
+            is_dynamic: false,
+            min_bend_factor: None,
+            curve: None,
+        });
+        let plain = crate::write_design(&doc).unwrap();
+        let raw: serde_json::Value = serde_json::from_slice(&plain).unwrap();
+        assert!(raw["cable_routes"][0].get("from").is_none());
+        assert_eq!(raw["cable_routes"][1]["from"], serde_json::json!({"route": trunk_id, "anchor": 1}));
+        for bytes in [plain, write_design_container(&doc).unwrap()] {
+            let reopened = crate::read_design(&bytes).unwrap();
+            assert_eq!(reopened.cable_routes, doc.cable_routes);
+        }
+    }
+
+    /// Ports, clips, a clip's body and a route on both are saved and read back, and a design with
+    /// none of them writes no trace of them (#32651).
+    #[test]
+    fn ports_clips_and_a_route_on_them_round_trip_through_json_and_container() {
+        let mut doc = Document::new("Harness");
+        let plain: serde_json::Value = serde_json::from_slice(&crate::write_design(&doc).unwrap()).unwrap();
+        assert!(plain.get("ports").is_none() && plain.get("route_clips").is_none());
+        doc.ports = serde_json::from_value(serde_json::json!([{
+            "id": 11, "name": "J1", "occurrence": [], "component": 0, "point": [0.0, 0.0, 0.0], "exit_dir": [1.0, 0.0, 0.0],
+            "kind": "socket", "depth_mm": 8.0, "pin_count": 2, "pin_row_dir": [0.0, 1.0, 0.0], "catalog_id": "amass_xt60_rcpt", "mate_group": "xt60"
+        }]))
+        .unwrap();
+        doc.route_clips = serde_json::from_value(serde_json::json!([{
+            "id": 12, "name": "CL_1", "occurrence": [], "component": 0, "point": [50.0, 0.0, 0.0], "axis": [1.0, 0.0, 0.0],
+            "mount_normal": [0.0, 0.0, 1.0], "kind": "p_clamp", "bore_id_mm": 6.0, "width_mm": 11.5, "slides": true
+        }]))
+        .unwrap();
+        let anchor = |on: serde_json::Value| serde_json::json!({"occurrence": [], "component": 0, "point": [0.0, 0.0, 0.0], "on": on});
+        doc.cable_routes = serde_json::from_value(serde_json::json!([{
+            "id": 13, "name": "Loom", "od": 4.0,
+            "anchors": [anchor(serde_json::json!({"port": 11})), anchor(serde_json::json!({"clip": {"id": 12, "reversed": true}}))]
+        }]))
+        .unwrap();
+        doc.next_id = 14;
+        doc.add_feature(solidcraft_doc::FeatureKind::RouteClip { clip: 12 }, None).unwrap();
+        for bytes in [crate::write_design(&doc).unwrap(), write_design_container(&doc).unwrap()] {
+            let reopened = crate::read_design(&bytes).unwrap();
+            assert_eq!((&reopened.ports, &reopened.route_clips), (&doc.ports, &doc.route_clips));
+            assert_eq!((&reopened.cable_routes, &reopened.features), (&doc.cable_routes, &doc.features));
+        }
+    }
+
+    #[test]
+    fn multi_conductor_bundle_sheath_and_netlist_round_trip() {
+        let mut doc = Document::new("MultiConductor");
+        let plain: serde_json::Value = serde_json::from_slice(&crate::write_design(&doc).unwrap()).unwrap();
+        assert!(plain.get("route_netlist").is_none());
+        doc.route_netlist = serde_json::from_value(serde_json::json!({
+            "metadata": {"title": "Main Trunk", "pn": "HARN-001", "revision": "G"},
+            "connectors": {"J1": {"refdes": "J1", "pincount": 2, "plating": "tin"}, "J2": {"refdes": "J2", "pincount": 2, "plating": "tin"}},
+            "cables": {"W1": {"id": "W1", "gauge": "20 AWG", "wirecount": 2, "wires": [
+                {"index": 1, "color": "RD", "gauge": "20 AWG"},
+                {"index": 2, "color": "BK", "gauge": "20 AWG"}
+            ]}},
+            "connections": [
+                {"from_refdes": "J1", "from_pin": 1, "cable_id": "W1", "wire_index": 1, "to_refdes": "J2", "to_pin": 1},
+                {"from_refdes": "J1", "from_pin": 2, "cable_id": "W1", "wire_index": 2, "to_refdes": "J2", "to_pin": 2}
+            ]
+        }))
+        .unwrap();
+        doc.cable_routes = serde_json::from_value(serde_json::json!([{
+            "id": 21, "name": "Trunk",
+            "anchors": [
+                {"occurrence": [], "component": 0, "point": [0.0, 0.0, 0.0]},
+                {"occurrence": [], "component": 0, "point": [120.0, 0.0, 0.0]}
+            ],
+            "wires": [
+                {"id": "W1:1", "gauge": "20 AWG", "color": "RD", "from_pin": 1, "to_pin": 1},
+                {"id": "W1:2", "gauge": "20 AWG", "color": "BK", "from_pin": 2, "to_pin": 2}
+            ],
+            "lay": {"kind": "twisted", "pitch_mm": 32.0},
+            "sheath": {"kind": "pet_braid", "wall_mm": 0.6, "bare_ends_mm": [15.0, 15.0], "windows_mm": [[50.0, 70.0]], "cuff_mm": 6.0},
+            "is_dynamic": true,
+            "curve": "spline"
+        }]))
+        .unwrap();
+        doc.next_id = 22;
+        assert_eq!(doc.cable_routes[0].curve, Some(solidcraft_doc::routes::RouteCurve::Spline));
+        for bytes in [crate::write_design(&doc).unwrap(), write_design_container(&doc).unwrap()] {
+            let reopened = crate::read_design(&bytes).unwrap();
+            assert_eq!(reopened.route_netlist, doc.route_netlist);
+            assert_eq!(reopened.cable_routes, doc.cable_routes);
+        }
     }
 
     #[test]
