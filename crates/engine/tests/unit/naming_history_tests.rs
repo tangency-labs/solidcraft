@@ -3242,6 +3242,22 @@ fn a_pick_on_a_feature_that_failed_names_that_feature() {
         assert_eq!(["Lug", "First", "Second"].map(|n| error(&opened, n)), [None, None, None], "{failed} builds again");
     }
 
+    // Named as it is called now, and not named once it is suppressed and so no longer fails.
+    let mut s = design("2 mm", "size");
+    run(&mut s, "parameters.change", json!({"name": "size", "expression": "0 mm"}));
+    run(&mut s, "timeline.rename", json!({"feature": "First", "name": "Corner"}));
+    assert_eq!(error(&s, "Second"), named("Second", "Corner"));
+    for suppressed in [true, false] {
+        run(&mut s, "timeline.suppress", json!({"feature": "Corner", "suppressed": suppressed}));
+        for computed in [false, true] {
+            if computed {
+                run(&mut s, "timeline.compute_all", json!({}));
+            }
+            let said = error(&s, "Second").expect("its pick is on a round that isn't there");
+            assert_eq!(solidcraft_doc::maker_failed_parts(&said).is_none(), suppressed, "suppressed {suppressed}, computed {computed}: {said}");
+        }
+    }
+
     let mut s = design("2 mm", "2 mm");
     run(&mut s, "sketch.edit", json!({"sketch": "Outline"}));
     run(&mut s, "sketch.delete", json!({"entities": ["l1", "l2", "l3", "l4"]}));

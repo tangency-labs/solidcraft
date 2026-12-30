@@ -14875,7 +14875,11 @@ impl Model {
                         })
                         .filter(|r| r.error.is_some() || legacy_current(eval_doc, f, &state, &r.state))
                 {
-                    if let Some(k) = kept {
+                    // A message naming a failed earlier feature ([`name_failed_makers`]) is not kept: the
+                    // key says what the feature is built on, not why that feature failed.
+                    if let Some(k) = kept
+                        && r.error.as_deref().is_none_or(|e| crate::maker_failed_parts(e).is_none())
+                    {
                         k.put(
                             key.whole,
                             &CachedEval {
