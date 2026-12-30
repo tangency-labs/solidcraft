@@ -49,9 +49,11 @@ fn body(app: &mut SolveApp, ui: &mut egui::Ui, selection: &RenderSelection) {
         });
         crate::scenario::publish_rect("render:appearance-footer", band.response.rect);
     } else if *selection == RenderSelection::Output {
-        let labels =
-            [tr!(app, "cmd.render_start").to_owned(), tr!("render.batch_all_shots", count = &app.session.doc.render.setups.len().to_string())];
-        let stacked = ui_kit::icon_label_width(ui, &labels[0], Some("play"), true)
+        let labels = [
+            tr!(app, "render.frame_render_shot").to_owned(),
+            tr!("render.batch_all_shots", count = &app.session.doc.render.setups.len().to_string()),
+        ];
+        let stacked = ui_kit::icon_label_width(ui, &labels[0], Some("play"), false)
             + ui.spacing().item_spacing.x
             + ui_kit::icon_label_width(ui, &labels[1], Some("play"), false)
             > ui.available_width();
@@ -110,11 +112,10 @@ fn output_actions(app: &mut SolveApp, ui: &mut egui::Ui, labels: [String; 2], st
     let draw = |ui: &mut egui::Ui| {
         for ((id, target), label) in [("render.start", "render:output:render"), ("render.batch", "render:output:all-shots")].into_iter().zip(labels) {
             let ready = super::ribbon::action_ready(app, id);
-            let primary = id == "render.start";
-            let response = if ui_kit::icon_label_width(ui, &label, Some("play"), primary) > ui.available_width() {
+            let response = if ui_kit::icon_label_width(ui, &label, Some("play"), false) > ui.available_width() {
                 ui_kit::icon_action(ui, &label, "play", ready.is_ok(), false)
             } else {
-                ui_kit::icon_label_action(ui, &label, Some("play"), ready.is_ok(), primary)
+                ui_kit::icon_label_action(ui, &label, Some("play"), ready.is_ok(), false)
             };
             let response = if let Err(reason) = ready { response.backing_on_disabled_hover_text(reason) } else { response };
             crate::scenario::publish_target(target, response.rect);

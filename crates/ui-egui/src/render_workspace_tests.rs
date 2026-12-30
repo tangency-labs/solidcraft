@@ -5962,6 +5962,10 @@ fn render_workspace_shots_toggle_persists_and_design_roundtrip_preserves_state()
     let spec = h.app.panel_runtime().unwrap().layout().registry().get(&PanelKind::new("solidcraft.render_shots").unwrap()).unwrap();
     assert!(shots.inline);
     assert_eq!(shots.outer.size.height, spec.fixed_bottom_height.unwrap());
+    // The Scene panel's two orders, by object and by look, have icons of their own (#39157).
+    let scene = h.app.panel_runtime().unwrap().layout().registry().get(&PanelKind::new("solidcraft.render_browser").unwrap()).unwrap();
+    let icons: std::collections::BTreeSet<_> = scene.header_actions.iter().map(|a| a.icon.as_str()).collect();
+    assert_eq!(icons.len(), scene.header_actions.len(), "{icons:?}");
     h.step(&json!({"click":{"handle":"render:shots:hide"}})).unwrap();
     assert!(!h.app.preferences.render_shots_strip);
     enter(&mut h.app, false).unwrap();

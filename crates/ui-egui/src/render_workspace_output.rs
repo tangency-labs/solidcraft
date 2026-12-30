@@ -329,7 +329,8 @@ pub(super) fn scene_controls(app: &mut SolveApp, ui: &mut egui::Ui) {
     ui_kit::row(ui, &label, |ui| super::method_dropdown(app, ui));
     gpu_status(app, ui);
     quick_setup(app, ui);
-    let title = tr!(app, "render.scene_stages").to_string();
+    // Named for the picture, not for the steps: Look, Light, Frame and Output stand in the bar above.
+    let title = tr!(app, "render.scene_picture").to_string();
     ui_kit::section(ui, "render_scene_stages", &title, true, |ui| {
         let view = &app.render_workspace.view;
         let overrides = app.session.doc.render.setups.get(&view.name).map_or(0, |s| s.optics.len().saturating_add(s.surfaces.len()));
@@ -354,7 +355,7 @@ pub(super) fn scene_controls(app: &mut SolveApp, ui: &mut egui::Ui) {
             let response = ui_kit::tree_row(
                 ui,
                 ui.scope_id().with(("scene_stage", stage.key())),
-                &ui_kit::Row { compact: true, label: app.tr_by_id(stage.label()), secondary: &summary, icon, ..Default::default() },
+                &ui_kit::Row { compact: true, label: &summary, icon, ..Default::default() },
             );
             if let Some(rect) = response.rect {
                 crate::scenario::publish_target(&format!("render:scene:{}", stage.key()), rect);
@@ -390,11 +391,12 @@ pub(super) fn scene_controls(app: &mut SolveApp, ui: &mut egui::Ui) {
             ui_kit::text(ui, &text, ui_kit::Text::Note("render:scene:renderer"));
         }
         ui.horizontal_wrapped(|ui| {
-            for (id, label, command, primary) in
-                [("check", "render.scene_check_now", "render.preflight", false), ("render", "render.frame_render_shot", "render.start", true)]
+            // The bar above has the main Render button.
+            for (id, label, command) in
+                [("check", "render.scene_check_now", "render.preflight"), ("render", "render.frame_render_shot", "render.start")]
             {
                 let ready = super::ribbon::action_ready(app, command);
-                let response = ui_kit::icon_label_action(ui, app.tr_by_id(label), None, ready.is_ok(), primary);
+                let response = ui_kit::icon_label_action(ui, app.tr_by_id(label), None, ready.is_ok(), false);
                 crate::scenario::publish_target(&format!("render:scene:{id}"), response.rect);
                 if let Err(reason) = ready {
                     response.clone().backing_on_disabled_hover_text(reason);

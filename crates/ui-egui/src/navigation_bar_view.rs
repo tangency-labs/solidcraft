@@ -10,7 +10,7 @@ use crate::navigation_bar::{self, MenuDisplay, Slot};
 use crate::ui_intent::{Act, Described, Intent, Node, NodeKind, Phase, ValueData, ValueNode};
 use crate::ui_kit::nav_bar_layout::{BarLayout, measure};
 use crate::ui_kit::present::view_navigation as presenter;
-use crate::ui_kit::{self, NavigationEdge, NavigationKind};
+use crate::ui_kit::{self, NavigationBackdrop, NavigationEdge, NavigationKind};
 use egui::{Rect, vec2};
 use solidcraft_theme::Tokens;
 
@@ -200,6 +200,8 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect) {
         size: prefs.size,
         edge: prefs.edge,
         idle: prefs.idle,
+        // An environment, a backdrop and the lit model lie behind it in Render.
+        backdrop: if crate::render_workspace::active(app) { NavigationBackdrop::Picture } else { NavigationBackdrop::View },
         active,
         slots,
         overflow,

@@ -260,8 +260,8 @@ impl Product {
                 (DELETE_NOTES, "cmd.design_notes.clear", "delete"),
             ],
             Self::RenderBrowser => vec![
-                ("by-object", "render.tree_by_object", "list"),
-                ("by-look", "render.tree_by_look", "list"),
+                ("by-object", "render.tree_by_object", "body"),
+                ("by-look", "render.tree_by_look", "appearance"),
                 ("search", "render.tree_search", "zoom"),
             ],
             Self::RenderLibrary => vec![

@@ -153,7 +153,7 @@ fn render_settings_keeps_sections_collapsed_from_before_the_inset() {
         super::super::inspector_panel::shared_body(&mut h.app, ui);
     });
     output.textures_delta.clear();
-    ordered_sections(&["render.quick_setup", "render.scene_stages"], &h.app);
+    ordered_sections(&["render.quick_setup", "render.scene_picture"], &h.app);
     assert!(crate::scenario::rect_of("render:quick:quality:quick").is_none());
     assert!(crate::scenario::rect_of("render:scene:look").is_none());
 }
@@ -169,7 +169,7 @@ fn render_settings_has_an_inset_and_a_foldable_resolution_section() {
 
     let section = format!("dialog:section:{}", h.app.tr_by_id("render.quick_resolution"));
     let heading = reveal_inspector_target(&mut h, &section);
-    let stages = crate::scenario::rect_of(&format!("dialog:section:{}", h.app.tr_by_id("render.scene_stages"))).unwrap();
+    let stages = crate::scenario::rect_of(&format!("dialog:section:{}", h.app.tr_by_id("render.scene_picture"))).unwrap();
     let editor = crate::scenario::rect_of("render:editor:scene").unwrap();
     assert!(heading.left() > editor.left() && heading.right() < editor.right());
     assert!((heading.left() - stages.left()).abs() < 0.5);
@@ -189,7 +189,7 @@ fn render_workspace_scene_overview_selection_order_links_and_readiness_are_read_
     let undo = h.app.session.undo.len();
     h.frames(3);
     assert_eq!(selected_editor(&h.app), Editor::Scene);
-    ordered_sections(&["render.scene_stages", "render.scene_ready", "render.scene_reminders"], &h.app);
+    ordered_sections(&["render.scene_picture", "render.scene_ready", "render.scene_reminders"], &h.app);
     let mut bottom = f32::NEG_INFINITY;
     for id in ["look", "light", "frame", "output"] {
         let rect = crate::scenario::rect_of(&format!("render:scene:{id}")).unwrap();
@@ -4903,4 +4903,81 @@ fn render_start_after_render_camera_set_uses_set_camera_not_fit_in_desktop_windo
 
     let no_camera_settings = h.app.run("render.preflight", json!({"settings": {"width": 64, "height": 48}})).unwrap();
     assert_eq!(no_camera_settings["request"]["camera"], json!(custom));
+}
+
+/// The filled buttons painted at `target`, in the theme's accent.
+fn filled_at(h: &Harness, target: &str) -> usize {
+    let area = crate::scenario::rect_of(target).unwrap_or_else(|| panic!("no {target}"));
+    let accent = crate::theme::Tokens::get().form_primary;
+    let mut found = 0;
+    for clipped in &h.shapes {
+        crate::test_support::each_shape(&clipped.shape, &mut |shape| {
+            if let egui::Shape::Rect(r) = shape {
+                found += usize::from(r.fill == accent && r.rect.center().distance(area.center()) < 1.0 && r.rect.width() > 0.5 * area.width());
+            }
+        });
+    }
+    found
+}
+
+/// Only the stage bar's Render is a filled button (#39157). The settings panel, the Output editor
+/// and the Shots strip have plain buttons that name their result, "Render this shot".
+#[test]
+fn only_the_stage_bars_render_button_is_the_main_one() {
+    let mut h = fixture();
+    h.call("ui.resize", json!({"width":1440,"height":1600}));
+    h.frames(3);
+    let label = h.app.tr_by_id("render.frame_render_shot").to_string();
+    let named = |h: &Harness, target: &str| {
+        let area = crate::scenario::rect_of(target).unwrap_or_else(|| panic!("no {target}"));
+        let mut found = false;
+        for clipped in &h.shapes {
+            crate::test_support::each_shape(&clipped.shape, &mut |shape| {
+                if let egui::Shape::Text(t) = shape {
+                    found |= t.galley.text() == label && area.contains(t.pos + t.galley.size() / 2.0);
+                }
+            });
+        }
+        found
+    };
+    for (selection, targets) in
+        [("output", ["render:output:render", "render:shots:render"]), ("nothing", ["render:scene:render", "render:shots:render"])]
+    {
+        h.app.run("view.render_select", json!({"kind":selection})).unwrap();
+        h.frames(3);
+        assert_eq!(filled_at(&h, "render:stage:render.start"), 1, "{selection}: the bar's Render is the main button");
+        for target in targets {
+            assert_eq!(filled_at(&h, target), 0, "{selection}: {target} is a second way to the same render");
+            assert!(named(&h, target), "{selection}: {target} says what it renders");
+        }
+    }
+}
+
+/// The stage bar alone names the steps (#39157): the settings panel's rows say what the picture
+/// holds, and still open the editor of each part.
+#[test]
+fn the_settings_panel_does_not_repeat_the_steps_of_the_stage_bar() {
+    let mut h = fixture();
+    h.call("ui.resize", json!({"width":1440,"height":1600}));
+    h.app.run("view.render_select", json!({"kind":"nothing"})).unwrap();
+    h.frames(3);
+    let panel = crate::scenario::rect_of("render:editor:scene").unwrap();
+    let mut inside = Vec::new();
+    for clipped in &h.shapes {
+        crate::test_support::each_shape(&clipped.shape, &mut |shape| {
+            if let egui::Shape::Text(t) = shape
+                && panel.contains(t.pos)
+            {
+                inside.push(t.galley.text().to_string());
+            }
+        });
+    }
+    for stage in super::super::Stage::ALL {
+        let step = h.app.tr_by_id(stage.label());
+        assert!(!inside.iter().any(|text| text == step), "{step} stands in the panel too: {inside:?}");
+    }
+    let size = format!("{} × {}", h.app.render_workspace.view.draft.width, h.app.render_workspace.view.draft.height);
+    assert!(inside.iter().any(|text| text.starts_with(&size)), "the picture's size: {inside:?}");
+    h.step(&json!({"click":{"handle":"render:scene:light"}})).unwrap();
+    assert_eq!(selected_editor(&h.app), Editor::Environment);
 }

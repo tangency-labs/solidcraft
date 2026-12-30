@@ -50,19 +50,21 @@ Approved by the owner. Each changes something the earlier design said, or a defa
 - **Reached by:** Press Esc or click empty canvas; the Scene row at the top of the tree.
 - **When:** On arrival, after finishing an edit, and before rendering. Everyday, read-mostly.
 
-**Stages**
+**In this picture**
 
-- Look: bodies with a look, saved overrides, wear layers · jumps to Objects
-- Light: environment name, lights n · jumps to Environment / Lights
-- Frame: current shot, lens, aspect · jumps to the shot
-- Output: size, format, renderer, quality · jumps to Output
+The rows say what the picture holds, without the step names, which stand in the stage bar.
+
+- Bodies with a look, saved overrides · jumps to Objects
+- Environment name, lights n · jumps to Environment / Lights
+- Current shot, lens, aspect · jumps to the shot
+- Size, format, renderer · jumps to Output
 
 **Ready to render**
 
 - Check result line with the count of notes · opens Check
 - Renderer state: preparing, failed, unavailable, offline (explains why a stage control is faded)
 - Check now · shortcut of Check
-- Render shot · All shots (n) · shortcuts of the stage bar Render
+- Render this shot · All shots (n) · secondary shortcuts of the stage bar Render, the one main Render button
 
 **Reminders**
 
@@ -523,7 +525,7 @@ Approved by the owner. Each changes something the earlier design said, or a defa
 **Strip**
 
 - Shot thumbnails with modified dot · + Save shot · results with state · n running, m waiting
-- Size chip · Render Image · All shots (n) · Update shot (shortcut of the Shot editor)
+- Size chip · Render this shot · All shots (n) · Update shot (shortcut of the Shot editor)
 
 ### Workspace menu
 
