@@ -35,8 +35,20 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
     || Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive { command: "assembly.clash_review.list", reason: "lists records" }),
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "annotation.check.audit",
+            reason: "compares a list of checks with a report, both given by a program, and changes nothing",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "assembly.clash_review.save_check",
             reason: "checks every body with the values given and saves what it found",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "annotation.check.compare",
+            reason: "compares two saved reports a program gives it and changes nothing",
         })
     },
     || {
@@ -59,14 +71,56 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
     },
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "measurement.add",
+            reason: "keeps a measurement of the items given",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "measurement.delete",
+            reason: "deletes the kept measurement given",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "measurement.edit",
+            reason: "changes the kept measurement given",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "measurement.list",
+            reason: "lists the kept measurements",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "browser.toggle_bodies",
+            reason: "hides or shows every body at once and takes nothing",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "file.export_parts",
             reason: "takes the folder and the file names as parameters",
         })
     },
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "route.guide",
+            reason: "takes the cable, the edge and the radius as parameters",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "sketch.line.segment_kind",
             reason: "it switches the Line tool that is already out between lines and arcs",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "timeline.inspect_pick",
+            reason: "it only reads a checkpoint, called with its parameters; its window is a report",
         })
     },
     || {
@@ -79,6 +133,12 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "occurrence.rename",
             reason: "takes the placement and its new name as parameters",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "sketch.snap.hold",
+            reason: "it holds the snap of the sketch tool that is already out",
         })
     },
 ];

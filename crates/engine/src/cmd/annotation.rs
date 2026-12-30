@@ -164,15 +164,15 @@ fn plane_add(s: &mut Session, p: &Value) -> Result<Value> {
             PlaneRef::Offset { base: Box::new(base), distance: Expr::new(format!("{} mm", request.offset_mm)) }
         }
     };
-    let (on, default_name) = match &request.on {
+    let (on, default_name, plane_placement) = match &request.on {
         PlaneOnParam::Plane(name) => {
             let plane = super::features::plane_param(s, Some(&Value::String(name.clone())), PLANE_ADD)?;
-            (PlaneSource::Plane { plane: offset(plane) }, name.clone())
+            (PlaneSource::Plane { plane: offset(plane) }, name.clone(), None)
         }
         PlaneOnParam::View(view) => {
             let (x, y, label) = view_axes(view).ok_or_else(|| bad(PLANE_ADD, "a view is front, back, top, bottom, right or left"))?;
             let plane = Plane { origin: Vec3::new(0.0, 0.0, 0.0), x, y };
-            (PlaneSource::Plane { plane: offset(PlaneRef::Custom { plane }) }, label.to_owned())
+            (PlaneSource::Plane { plane: offset(PlaneRef::Custom { plane }) }, label.to_owned(), None)
         }
         PlaneOnParam::Face(face) => {
             let named = s.doc.face_reference(&s.model, &face.pick, &face.path).map_err(|e| bad(PLANE_ADD, e.to_string()))?;
@@ -180,22 +180,17 @@ fn plane_add(s: &mut Session, p: &Value) -> Result<Value> {
             let plane =
                 <Plane as solidcraft_geom::PlaneGeom>::from_normal(point, normal).ok_or_else(|| bad(PLANE_ADD, "the face's plane is degenerate"))?;
             let name = format!("Face {}", named.name);
-            (PlaneSource::Face { face: named, plane, offset_mm: request.offset_mm }, name)
+            let stands = s.doc.annotated_part_placement(request.component, &named).map_err(|e| bad(PLANE_ADD, e.to_string()))?;
+            let stands = Some(stands).filter(|stands| !solidcraft_doc::is_identity(stands));
+            (PlaneSource::Face { face: named, plane, offset_mm: request.offset_mm }, name, stands)
         }
     };
     let name = request.name.unwrap_or(default_name);
     check_name(&name).map_err(|e| bad(PLANE_ADD, e.to_string()))?;
     let id = s.doc_mut().allocate_id()?;
-    let plane = AnnotationPlane {
-        id,
-        component: request.component,
-        name,
-        on,
-        sketch: solidcraft_sketch::Sketch::new(),
-        frames: Vec::new(),
-        datums: Vec::new(),
-        hidden: false,
-    };
+    let mut sketch = solidcraft_sketch::Sketch::new();
+    sketch.plane_placement = plane_placement;
+    let plane = AnnotationPlane { id, component: request.component, name, on, sketch, frames: Vec::new(), datums: Vec::new(), hidden: false };
     let status = s.doc.annotation_plane_status(&s.model, &plane);
     if let Status::Lost(why, _) = status {
         return Err(bad(PLANE_ADD, why));
@@ -331,7 +326,7 @@ fn read_controls(s: &Session, placed: &Document, plane: &AnnotationPlane, contro
             ModelControls::Dimension { constraint: constraint.clone() }
         }
     };
-    let (status, _) = s.doc.resolve_model_controls(&s.model, plane, &controls);
+    let status = s.doc.model_controls_status(&s.model, plane, &controls);
     if !matches!(status, Status::Ok) {
         let (word, why, _) = status_words(status);
         return Err(bad(cmd, why.unwrap_or_else(|| format!("the reference is {word}"))));
@@ -491,7 +486,7 @@ fn references(controls: &ModelControls) -> Vec<ReferenceResult> {
 /// is lost with what the dimension measures: only then is `now`, the plane as [`plane_now`] finds it,
 /// asked for.
 pub(super) fn reference_status<'n>(s: &Session, plane: &AnnotationPlane, now: impl FnOnce() -> &'n PlaneNow, controls: &ModelControls) -> Status {
-    match (s.doc.resolve_model_controls(&s.model, plane, controls).0, controls) {
+    match (s.doc.model_controls_status(&s.model, plane, controls), controls) {
         (Status::Ok, ModelControls::Dimension { constraint }) if now().is_lost(constraint) => {
             Status::Lost("what its dimension measures is gone from the model".into(), Vec::new())
         }
