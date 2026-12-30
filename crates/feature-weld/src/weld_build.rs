@@ -8832,7 +8832,7 @@ fn fillet_side_built(
                 // leaves a foot of the wall bare: smaller on all of them, and one clicked alone by itself after, W516)
                 if run_out.is_none()
                     && let Some(body) = between_openings::laid(pick, parts, size, face)
-                    && !one_foot::leaves_a_foot(pick, parts, &body)
+                    && !one_foot::bead_leaves_a_foot(pick, parts, &body)
                 {
                     return Some((body, 1.0));
                 }
@@ -11770,10 +11770,14 @@ fn corner_with_openings(
     };
     let middle = |[a, b]: [f64; 2]| (a + b) / 2.0;
     // (an opening right through the joint, wider under a toe than there: the stretch stops where the leg does,
-    // and one with no room for the leg is left out)
+    // and one with no room for the leg is left out; not where that is a foot of the wall, W516)
     let count = runs.len();
     if count > 1 {
         runs = legs.pulled_runs(&runs, [false, false]).into_iter().filter(|[a, b]| b - a > 2.0 * PULL_IN[0]).collect();
+        let at = |&run: &[f64; 2]| vadd(root, vscale(along, middle(run)));
+        if runs.len() < count && one_foot::places_leave_a_foot(&(pair, on), parts, &runs.iter().map(at).collect::<Vec<[f64; 3]>>()) {
+            return None;
+        }
     }
     let (first, last) = (runs.first().copied()?, runs.last().copied()?);
     let (from, to) = (first[0], last[1]);

@@ -223,16 +223,25 @@ pub(super) fn freed(s: &WeldSettings, parts: &[(&str, &Body)], laid: Result<(Bui
     }
 }
 
-/// Whether `bead`, laid along the joint `pick`, lies on some feet of its wall and not on another: an opening leaves no room for the leg
-/// before that one ([`super::between_openings`]), and nothing would say so.
-pub(super) fn leaves_a_foot(pick: &FilletPick, parts: &[(&str, &Body)], bead: &Body) -> bool {
-    let Some(named) = joint_faces(pick, parts) else { return false };
+/// Whether a bead along the joint `named` lies on some feet of its wall and not on another, as `beaded` tells of a foot's stretch: an
+/// opening leaves no room for the leg before that one, and nothing would say so.
+fn leaves_a_foot(named: &Named, parts: &[(&str, &Body)], beaded: impl Fn(Path) -> bool) -> bool {
     // (most walls have one foot: told by their own edges, before contacts are looked for)
-    if named.1[0].0 == named.1[1].0 || own_feet(&named, parts).len() < 2 {
+    if named.1[0].0 == named.1[1].0 || own_feet(named, parts).len() < 2 {
         return false;
     }
-    let beaded = |foot: &Foot| foot.iter().any(|&path| covered(path, std::slice::from_ref(bead)));
-    feet(&named, parts).iter().any(|line| line.iter().any(beaded) && !line.iter().all(beaded))
+    let beaded = |foot: &Foot| foot.iter().any(|&path| beaded(path));
+    feet(named, parts).iter().any(|line| line.iter().any(beaded) && !line.iter().all(beaded))
+}
+
+/// [`leaves_a_foot`] of `bead`, laid along the joint `pick`.
+pub(super) fn bead_leaves_a_foot(pick: &FilletPick, parts: &[(&str, &Body)], bead: &Body) -> bool {
+    joint_faces(pick, parts).is_some_and(|named| leaves_a_foot(&named, parts, |path| covered(path, std::slice::from_ref(bead))))
+}
+
+/// [`leaves_a_foot`] of a bead that lies at the places `middles` of the joint `named`, one on each of its stretches.
+pub(super) fn places_leave_a_foot(named: &Named, parts: &[(&str, &Body)], middles: &[[f64; 3]]) -> bool {
+    leaves_a_foot(named, parts, |path| middles.iter().any(|&q| to_segment(q, path) <= TOUCH))
 }
 
 /// How high the edges stand over the floor of the joint `named` that its wall's side ends in at the bottom, within a fillet's reach.
