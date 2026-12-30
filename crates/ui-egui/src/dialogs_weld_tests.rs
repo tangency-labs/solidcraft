@@ -6015,6 +6015,13 @@ mod through_the_panel {
             h.app.dialog.as_mut().ok_or("the panel is closed")?.pick(session, pick.clone());
             h.frames_after_preview(4);
         }
+        // (a plate clicked for a stud opens Weld-on Parts, which places nothing before a part is clicked: the first)
+        if let Some(Kind::WeldPart(k)) = h.app.dialog.as_mut().map(|d| &mut d.kind)
+            && k.unchosen()
+        {
+            k.take_first();
+            h.frames_after_preview(4);
+        }
         Ok(())
     }
 
@@ -6023,6 +6030,7 @@ mod through_the_panel {
         let types = h.app.session.doc.welds.iter().map(|w| w.settings.weld_type.clone()).collect();
         let said = match h.app.dialog.as_ref().map(|d| (&d.kind, &d.error)) {
             Some((Kind::Weld(state), error)) => format!("the panel is open, error {error:?}, why {:?}", state.why),
+            Some((Kind::WeldPart(_), error)) => format!("Weld-on Parts is open, error {error:?}"),
             _ => "the panel is closed".to_owned(),
         };
         (types, said)
@@ -7789,7 +7797,11 @@ fn an_edited_weld_keeps_the_settings_the_panel_does_not_show() {
         applied_again(&app, state);
         d.inputs[0].items.clear();
         let new = app.session.weld_settings(&request(&d).unwrap()).unwrap();
-        assert!(new.treatment.is_none() && new.merge_crossing && new.nugget_depth.is_none() && !new.add_fillet && new.root_gap.is_none(), "{weld}");
+        assert!(!new.add_fillet && new.root_gap.is_none(), "{weld}");
+        // (the depth of a nugget that is drawn and the treatment have boxes, and what a box shows goes along, as the
+        // filler and the quality do)
+        assert_eq!((new.nugget_depth, &new.treatment), (saved.nugget_depth, &saved.treatment), "{weld}");
+        assert!(new.merge_crossing, "{weld}");
     }
 }
 

@@ -762,7 +762,8 @@ mod tests {
     /// A plate 100 x 60 x 8, its top at z = 0, with studs PT M8x20 at x = -30, 0 and 30.
     fn three() -> (Session, Value) {
         let mut s = Session::default();
-        let plate = json!({"length": 100, "width": 60, "height": 8, "corner": [-50, -30, -8], "operation": "new", "body_name": "Plate"});
+        let plate =
+            json!({"length": 100, "width": 60, "height": 8, "corner": [-50, -30, -8], "operation": "new", "name": "Plate", "body_name": "Plate"});
         run(&mut s, "solid.box", plate);
         let at = json!([[-30, 0, 0], [0, 0, 0], [30, 0, 0]]);
         let made = run(&mut s, "weld.part.place", json!({"kind": "stud_pt", "size": "M8", "length": 20, "at": at}));

@@ -4778,6 +4778,9 @@ mod tests {
             settings["blend_toes"] = arrow.into();
             settings["other_side"] = serde_json::to_value(crate::weld::WeldOtherSide::default()).unwrap();
             settings["other_side"]["weld_type"] = other.into();
+            if other == "edge" {
+                settings["other_side"]["size"] = serde_json::json!({"w": 4.0});
+            }
             assert!(settings["other_side"].get("blend_toes").is_none(), "none saved");
             let welds = serde_json::json!([{"id": 1, "number": 1, "settings": settings, "symbol": null}]);
             let saved = format!(r#"{{"format":"solidcraft/{format},"name":"A","units":"mm","params":[],"features":[],"next_id":2,"welds":{welds}}}"#);

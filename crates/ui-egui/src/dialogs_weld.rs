@@ -4717,6 +4717,12 @@ fn builder_notices(app: &SolveApp, id: Option<u64>) -> Vec<WeldNotice> {
 
 pub(crate) fn applied_again(app: &SolveApp, state: &mut WeldDialog) {
     // the next weld is a new one: nothing the edited one was saved with goes along unseen
+    if state.editing.is_some() {
+        if !state.panel.floating {
+            state.panel.root_gap.clear();
+        }
+        state.panel.add_fillet &= state.panel.takes_fillet.is_some();
+    }
     (state.editing, state.saved, state.start) = (None, None, None);
     state.panel.spot_row = None;
     // the next bead is a weld of its own: it replaces none and takes none in

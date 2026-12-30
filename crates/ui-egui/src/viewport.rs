@@ -13664,7 +13664,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                             let doc = preview_doc.as_ref().unwrap_or(&app.session.doc);
                             let resolved = cached_appearance(app, doc, b);
                             let base = resolved.component.or(resolved.body).unwrap_or(Tokens::get().body);
-                            for &f in patch.iter().filter(|f| !face_selected(**f)) {
+                            for &f in patch.iter().filter(|f| !filled(**f)) {
                                 let c = resolved.face_looks.get(&f).map_or(base, look_color);
                                 face_tris(
                                     &mut feedback,

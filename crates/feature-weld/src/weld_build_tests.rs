@@ -10827,7 +10827,7 @@ fn an_other_side_wholly_inside_a_third_part_is_told() {
     assert_eq!(why, None);
     let (beads, volume, why) = weld(&[("web", &web), ("plate", &plate), ("filler", &filler)]);
     assert!(beads == 1 && (volume - 1250.0).abs() < 1e-3, "{beads} beads, {volume}");
-    assert!(why.as_deref().is_some_and(|why| why.contains("no weld metal is left here")), "the other side is told: {why:?}");
+    assert!(why.as_deref().is_some_and(|why| why.contains("there is no corner behind the standing part")), "the other side is told: {why:?}");
 }
 
 /// A design saved by 0.77.0 keeps the size of its other side: a convex fillet z4 behind one of z5 with

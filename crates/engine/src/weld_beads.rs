@@ -4696,11 +4696,12 @@ fn a_bead_that_comes_out_differently_stays_as_it_was_saved() {
         is(&opened, 360.0);
     }
 
-    // a part put beside it, clear of the bead: this version's bead takes its place, which is said
+    // a part put on the end of the base (at x 12), clear of the bead (to x 8): this version's bead takes its place,
+    // which is said
     let mut beside = open(&theirs, false);
     is(&beside, 640.0);
     beside.take_weld_news();
-    let near = json!({"length":4,"width":10,"height":4,"corner":[14,-5,8],"operation":"new","body_name":"Near"});
+    let near = json!({"length":4,"width":10,"height":4,"corner":[12,-5,2],"operation":"new","body_name":"Near"});
     beside.execute("solid.box", &near).unwrap();
     is(&beside, 360.0);
     let news = beside.take_weld_news();

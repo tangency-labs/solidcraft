@@ -242,11 +242,12 @@ mod weld_tests {
     #[test]
     fn a_weld_keeps_the_unit_its_expressions_were_typed_in() {
         let mut s = Session::default();
+        // (the parts in mm, then the design in inches)
+        let welds = [0, 1].map(|at| crate::tests::tee_weld(&mut s, at, json!({"size": {"a": "leg + 0.05"}})));
         s.execute("document.units", &json!({"units": "in"})).unwrap();
         s.execute("parameters.add", &json!({"name": "leg", "expression": "0.25 in"})).unwrap();
-        for at in [0, 1] {
-            let weld = crate::tests::tee_weld(&mut s, at, json!({"size": {"a": "leg + 0.05"}}));
-            s.execute("weld.create", &weld).unwrap();
+        for weld in &welds {
+            s.execute("weld.create", weld).unwrap();
         }
         let size = |s: &Session, n: usize| s.doc.welds[n].settings.size["a"];
         let near = |got: f64, mm: f64| assert!((got - mm).abs() < 1e-9, "{got}, not {mm}");
@@ -1066,7 +1067,8 @@ mod weld_tests {
         s.execute("explode.show", &json!({"view":"Apart"})).unwrap();
         s.execute("occurrence.move", &json!({"occurrence":lifted,"translate":[20,0,0],"capture":false})).unwrap();
         s.execute("component.capture_position", &json!({})).unwrap();
-        assert!(!s.exploded.is_empty() && s.pending_moves.is_empty(), "the view is not left");
+        // (a part moved by hand is the view's no longer, #31065, and the stem was all this view lifts)
+        assert!(s.exploded.is_empty() && s.pending_moves.is_empty(), "nothing is shown apart");
         let (low, high) = one_bead(&s);
         assert!((low[0] + 30.0).abs() < 1e-6 && (high[0] - 70.0).abs() < 1e-6, "{low:?} {high:?}");
         assert!(s.weld_problem(id).is_none() && s.weld_beads_in_error().is_empty());
