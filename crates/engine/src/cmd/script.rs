@@ -14,6 +14,7 @@ use solidcraft_doc::{Document, Feature, FeatureKind, Param, expr};
 
 use super::CommandSpec;
 use crate::params::{bad, str_};
+use crate::schema::browser::{DESIGN_UNITS, DesignUnits};
 use crate::schema::timeline_clipboard::{AddParams, AddResult, ExportScriptParams, ExportScriptResult, Script, ScriptAbout, ScriptStep};
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -28,7 +29,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<AddResult>)
         .params(
         "feature: a feature as the design file and timeline.inspect hold it ({type, name?, id?, …}; the name is kept even when another \
-         feature has it, the id is kept and refused when another feature has it, so later steps can refer to them); params?: [{name, expression, unit?, comment?}] (the model parameters its sketch \
+         feature has it, the id is kept and refused when another feature has it, so later steps can refer to them; design_units, which timeline.inspect gives, is the unit its arithmetic \
+         without one was typed in: 1/4 from a design in inches stays 1/4 in here); params?: [{name, expression, unit?, comment?}] (the model parameters its sketch \
          dimensions use); format?: the design format the feature is written in (solidcraft/N, default this build's; the format steps \
          from it run on the feature as they run on a design of that format as it opens; a replayed script gives each step its \
          about.format; a newer format is read as this build's); format_pending?: [names] (the pending changes that format has, \
@@ -73,6 +75,11 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     // is refused unwrapped is read again as written, and kept when its kind holds the `definition`.
     let format = recorded_format(cmd, p)?;
     let params = step_params(cmd, p.get("params"))?;
+    let units = match raw.get("design_units") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(u)) if DESIGN_UNITS.contains(&u.as_str()) => Some(u.clone()),
+        Some(other) => return Err(bad(cmd, format!("`feature.design_units` {}", DesignUnits::refusal(other)))),
+    };
     let read = |format: &RecordedFormat| -> Result<Option<(Recorded, Map<String, Value>)>> {
         let unwrapped = step_feature(raw, true, &s.doc, format);
         match recorded_feature(cmd, &unwrapped, format, &params) {
@@ -99,10 +106,25 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     let (Recorded { mut feature, params, dropped }, step_raw) = read;
     capture_pick_names(s, &step_raw, &mut feature);
     let id = s.doc_mut().insert_feature(feature, params)?;
+    // A length typed as arithmetic without a unit (`1/4`, `w+1`) keeps the size it had in a design
+    // with other units, as a pasted feature's does (#43131). Its parameters are this design's.
+    let mut other_size = None;
+    if let Some(units) = units.filter(|units| *units != s.doc.units) {
+        let values = s.doc.param_values().0;
+        let added = s.doc_mut().feature_mut(id);
+        let left = added.map(|added| super::clipboard_foreign::keep_foreign_units(&mut added.kind, &units, &values)).unwrap_or_default();
+        if !left.is_empty() {
+            let left = left.iter().map(|e| format!("`{e}`")).collect::<Vec<_>>().join(", ");
+            other_size = Some(format!(
+                "{left} was typed in a design whose unit is {units}, and is read in {} here, so the size may differ: give its numbers a unit",
+                s.doc.units
+            ));
+        }
+    }
     s.refresh();
     let name = s.doc.feature(id).map(|f| f.name.clone()).unwrap_or_default();
     let r = s.model.result(id);
-    let said: Vec<String> = dropped.into_iter().chain(r.and_then(|r| r.warning.clone())).collect();
+    let said: Vec<String> = dropped.into_iter().chain(other_size).chain(r.and_then(|r| r.warning.clone())).collect();
     let reply = AddResult {
         feature: id,
         name,
@@ -123,7 +145,7 @@ fn step_feature(raw: &Map<String, Value>, unwrap: bool, doc: &Document, format: 
             raw.entry(k).or_insert(v);
         }
     }
-    for meta in ["omitted", "inputs", "error", "warning", "boolean_diagnostics", "rolled_back", "type_name"] {
+    for meta in ["omitted", "inputs", "error", "warning", "boolean_diagnostics", "rolled_back", "type_name", "design_units"] {
         raw.remove(meta);
     }
     if let Some(kind_str) = raw.get("type").and_then(Value::as_str)
@@ -1760,8 +1782,11 @@ fn joint_origin_arg(origin: &solidcraft_doc::joints::JointOrigin, doc: &Document
             }
             arg.insert("frame".into(), Value::Object(frame));
         }
-        Snap::Point { point, z, x } => {
+        Snap::Point { point, z, x, slot_faces } => {
             arg.insert("point".into(), json!(world(*point)));
+            if let Some(names) = slot_faces {
+                arg.insert("slot_faces".into(), json!(names));
+            }
             if let Some(z) = z {
                 arg.insert("z".into(), json!(dir(*z)));
             }
@@ -1769,8 +1794,12 @@ fn joint_origin_arg(origin: &solidcraft_doc::joints::JointOrigin, doc: &Document
                 arg.insert("x".into(), json!(dir(*x)));
             }
         }
-        Snap::CircleCenter { pick, end, x, .. } => {
-            arg.insert("circle".into(), json!(world(*pick)));
+        Snap::CircleCenter { pick, face, end, past_chamfer, x } => {
+            let circle = if *past_chamfer { face.as_ref().map(|name| json!(name)) } else { None };
+            arg.insert("circle".into(), circle.unwrap_or_else(|| json!(world(*pick))));
+            if *past_chamfer {
+                arg.insert("past_chamfer".into(), json!(true));
+            }
             if let Some(end) = end {
                 arg.insert("end".into(), json!(end));
             }

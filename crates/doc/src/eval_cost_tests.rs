@@ -56,6 +56,8 @@ pub(crate) struct Counts {
     pub body_searches: usize,
     /// Bodies walked to tell what a feature changed of them ([`crate::eval::placement_reuse`]'s proof).
     pub placement_body_walks: usize,
+    /// Bodies compared to tell what a state has that the one before it lacks ([`crate::eval::state_steps`]).
+    pub step_body_walks: usize,
     pub feature_searches: usize,
     pub cut: usize,
     pub cylinder_search: usize,
@@ -154,6 +156,7 @@ thread_local! {
             measures: 0,
             body_searches: 0,
             placement_body_walks: 0,
+            step_body_walks: 0,
             feature_searches: 0,
             cut: 0,
             cylinder_search: 0,
@@ -391,6 +394,7 @@ pub(crate) fn add(delta: Counts) {
         measures,
         body_searches,
         placement_body_walks,
+        step_body_walks,
         feature_searches,
         cut,
         cylinder_search,
@@ -453,6 +457,7 @@ pub(crate) fn add(delta: Counts) {
         c.measures += measures;
         c.body_searches += body_searches;
         c.placement_body_walks += placement_body_walks;
+        c.step_body_walks += step_body_walks;
         c.feature_searches += feature_searches;
         c.cut += cut;
         c.cylinder_search += cylinder_search;
@@ -641,7 +646,7 @@ fn origin_resolver_matches_resolve_origin_without_searching_the_timeline_per_ori
             origins.push(JointOrigin::new(occ, Snap::FaceCenter { pick, face: None, x: None, mesh_centre: false }));
             origins.push(JointOrigin::new(occ, Snap::Edge { pick, edge: None, face: None, corner: None, axis: None }));
         }
-        origins.push(JointOrigin::new(occ, Snap::Point { point: Vec3::new(1.0, y, 2.0), z: None, x: None }));
+        origins.push(JointOrigin::new(occ, Snap::Point { point: Vec3::new(1.0, y, 2.0), z: None, x: None, slot_faces: None }));
         origins.push(JointOrigin::new(
             occ,
             Snap::FaceCenter { pick: Vec3::new(5.0, y + 5.0, 4.0), face: Some("gone".into()), x: None, mesh_centre: false },
@@ -2322,6 +2327,43 @@ fn a_preview_after_imports_in_components_reads_no_file_ahead() {
     }
 }
 
+/// A live preview takes the change an import made in the checked design, but not one kept with an
+/// error: the timeline refuses that one and reads the file, so the files are read ahead of it, on
+/// other threads. (They counted as held, and the timeline read them one after another.)
+#[test]
+fn a_preview_reads_imports_ahead_whose_checked_change_has_an_error() {
+    let mut doc = Document::new("imports kept with an error");
+    let (comp_a, _) = add_imported_part(&mut doc, "PartA", "BlockA", 0.0, 10.0);
+    add_imported_part(&mut doc, "PartB", "BlockB", 20.0, 10.0);
+    add_imported_part(&mut doc, "PartC", "BlockC", 40.0, 10.0);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()));
+
+    // PartA goes, so PartB and PartC are not taken as the last evaluation left them. Two cores at
+    // least, so the work ahead of the timeline runs on any machine.
+    doc.remove_component_tree(comp_a).unwrap();
+    let work = counted(|| super::parallel::with_cores(2, || unchecked_preview(&model).evaluate(&doc)));
+    assert_eq!((work.imports_read, work.imports_prefetched), (0, 0), "both changes stand: {work:?}");
+
+    // The same changes, kept with an error.
+    let failed = EvalCache::default();
+    let kept = std::mem::replace(&mut *model.cache.lock().unwrap(), failed);
+    for (_, mut import) in kept.imports {
+        import.change.error = Some("refused by its check".into());
+        let display = import.change.state.display_units();
+        model.cache.lock().unwrap().changes.put_with_display(import.key, import.change, import.bytes, 1000.0, &display);
+    }
+    let mut preview = unchecked_preview(&model);
+    let work = counted(|| super::parallel::with_cores(2, || preview.evaluate(&doc)));
+    assert!(preview.results.iter().all(|r| r.error.is_none()));
+    assert_eq!(work.imports_prefetched, 2, "both files are read ahead: {work:?}");
+    // Another preview, as the mode is part of a body's key.
+    let mut fresh = unchecked_preview(&Model::new());
+    fresh.evaluate(&doc);
+    assert_eq!(import_snapshot(&preview), import_snapshot(&fresh));
+}
+
 /// A live preview of an edit before a repaired import shows the repaired part and doesn't read
 /// the file: the import's change was made with checks and stands for the preview. The change a
 /// preview makes never stands for a checked one, and another file is read.
@@ -3054,7 +3096,7 @@ fn a_cams_profile_is_meshed_once() {
     let st = model.state();
     let occurrence = doc.occurrences.iter().find(|o| o.component == comp).unwrap().id;
     // The joint that turns the cam, and the profile picked on the cam's body.
-    let origin = |occ: u64| JointOrigin::new(occ, Snap::Point { point: Vec3::ZERO, z: None, x: None });
+    let origin = |occ: u64| JointOrigin::new(occ, Snap::Point { point: Vec3::ZERO, z: None, x: None, slot_faces: None });
     let joint = Joint {
         id: 1,
         name: "Cam".into(),
@@ -5252,7 +5294,7 @@ fn marking_work(doc: &mut Document, kind: FeatureKind) -> (Counts, Vec<ThreadInf
 }
 
 /// A cosmetic tap marking at `p`.
-fn marking(p: Vec3) -> FeatureKind {
+pub(crate) fn marking(p: Vec3) -> FeatureKind {
     FeatureKind::Thread {
         face: FacePick(p),
         designation: Some("M6".into()),
@@ -11407,6 +11449,125 @@ fn net_sheet_reports_are_counted_in_the_cache_budget() {
     assert!(reported.added_bytes(&reported.clone()) >= at_least, "each state's copy of the map is its own");
 }
 
+/// #24011: what undo steps keep in memory is counted after every command, and with a component
+/// active the timeline asks what built each body. Neither may go over every body of the state after
+/// every feature again, features x bodies: only over what is new. What they find is the same as
+/// going over all of them finds, also once features are changed, suppressed and put back.
+#[test]
+fn work_after_a_command_looks_only_at_what_each_feature_changed() {
+    // The live payloads and ancestors, found over every body of every state.
+    fn all_live(model: &Model) -> [std::collections::BTreeSet<u64>; 4] {
+        let mut found: [std::collections::BTreeSet<u64>; 4] = Default::default();
+        let mut states: Vec<Arc<super::ModelState>> = model.results.iter().map(|r| Arc::clone(&r.state)).collect();
+        states.push(model.state());
+        let mut seen = std::collections::HashSet::new();
+        while let Some(state) = states.pop() {
+            if !seen.insert(Arc::as_ptr(&state) as usize) {
+                continue;
+            }
+            found[2].insert(Arc::as_ptr(&state) as usize as u64);
+            found[3].extend(state.sketches.iter().map(|s| Arc::as_ptr(s) as usize as u64));
+            let mut bodies: Vec<super::ModelBody> = state.bodies.clone();
+            while let Some(b) = bodies.pop() {
+                let (ready, moved) = b.body.shape_keys();
+                found[0].extend(ready.map(|k| k as u64));
+                found[1].extend(moved);
+                states.extend(b.names.origin_before().cloned());
+                bodies.extend(b.names.copy_source().map(|b| super::ModelBody::clone(b)));
+            }
+        }
+        found
+    }
+    let ledger = |model: &Model| {
+        let mut l = model.step_evaluation_ledger();
+        l.seed_live_ancestors();
+        l.seed_payloads();
+        let of = |s: &std::collections::HashSet<usize>| -> std::collections::BTreeSet<u64> { s.iter().map(|k| *k as u64).collect() };
+        [of(&l.seen_ready), l.seen_moved.iter().copied().collect(), of(&l.seen_states), of(&l.seen_sketches)]
+    };
+    // What each feature did to the bodies, worked out by comparing every body with every body.
+    let steps = |model: &Model| -> Vec<super::BodyStep> {
+        let mut before: &[super::ModelBody] = &[];
+        let mut steps = Vec::new();
+        for r in &model.results {
+            let after = &r.state.bodies;
+            let passed = |b: &super::ModelBody| before.iter().any(|o| o.name == b.name && o.feature == b.feature && o.body.same(&b.body));
+            let gone = before.iter().filter(|o| after.iter().all(|b| b.name != o.name)).map(|o| o.name.clone()).collect();
+            steps.push(super::BodyStep { gone, changed: (0..after.len()).filter(|&i| !passed(&after[i])).collect() });
+            before = after;
+        }
+        steps
+    };
+    let same_steps = |model: &Model| model.body_steps().iter().map(|s| &**s).eq(steps(model).iter());
+    let cube = |x: usize| FeatureKind::Box {
+        corner: point_expr(Vec3::new(20.0 * x as f64, 0.0, 0.0)),
+        length: "10".into(),
+        width: "10".into(),
+        height: "10".into(),
+        operation: Operation::NewBody,
+        centred: false,
+        turn: None,
+    };
+    for n in [8usize, 24] {
+        let mut doc = Document::new("blocks");
+        let ids: Vec<u64> = (0..n).map(|k| doc.add_feature(cube(k), None).unwrap()).collect();
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        assert_eq!(ledger(&model), all_live(&model), "{n} blocks");
+        assert!(same_steps(&model), "{n} blocks");
+        let before = doc.clone();
+
+        doc.add_feature(cube(n), None).unwrap();
+        model.evaluate(&doc);
+        let work = counted(|| assert_eq!(ledger(&model), all_live(&model), "{n} blocks and one"));
+        assert_eq!(work.step_body_walks, 2 * n + 1, "{n} blocks: only the states beside the new block are compared");
+        let work = counted(|| assert_eq!(model.body_steps().last().unwrap().changed, [n]));
+        assert_eq!(work.step_body_walks, 2 * n + 1, "{n} blocks: what built each body looks at the same");
+        let again = counted(|| assert!(ledger(&model) == all_live(&model) && same_steps(&model)));
+        assert_eq!(again.step_body_walks, 0, "{n} blocks: nothing is new");
+
+        let copy = model.clone();
+        for change in 0..3 {
+            match change {
+                0 => doc.feature_mut(ids[n / 2]).unwrap().kind = cube(n + 5),
+                1 => doc.feature_mut(ids[1]).unwrap().suppressed = true,
+                _ => doc = before.clone(),
+            }
+            model.evaluate(&doc);
+            assert_eq!(ledger(&model), all_live(&model), "{n} blocks, change {change}");
+            assert_eq!(ledger(&copy), all_live(&copy), "{n} blocks, change {change}: the copy");
+            assert!(same_steps(&model) && same_steps(&copy), "{n} blocks, change {change}");
+        }
+
+        // The frames of a drag change the dragged sketch's state and the last one in place, also
+        // when both were read in between, and only the three steps beside
+        // those two are read again, once by each half of the ledger.
+        let sketch = doc.add_feature(line_sketch(PlaneRef::Origin { name: "XY".into() }, Vec2::new(2., 1.)), None).unwrap();
+        for k in 0..3 {
+            doc.add_feature(cube(2 * n + k), None).unwrap();
+        }
+        model.evaluate(&doc);
+        assert!(ledger(&model) == all_live(&model) && same_steps(&model));
+        let solved = model.state().sketch(sketch).unwrap().clone();
+        let mut states = Vec::new();
+        for frame in 1..=3 {
+            let mut live = solved.sketch.clone();
+            live.points[1].pos.y += frame as f64;
+            assert!(model.show_live_sketch(sketch, live, solved.report.clone()));
+            states.push(model.results.iter().map(|r| Arc::as_ptr(&r.state) as usize).collect::<Vec<_>>());
+            for _ in 0..2 {
+                let work = counted(|| assert_eq!(ledger(&model), all_live(&model), "{n} blocks, frame {frame}"));
+                assert!(work.step_body_walks <= 2 * 6 * (n + 3), "{n} blocks, frame {frame}: {}", work.step_body_walks);
+                assert!(same_steps(&model), "{n} blocks, frame {frame}");
+            }
+        }
+        assert_eq!(states[0], states[1], "{n} blocks: the second frame changes the states of the first");
+        assert_eq!(states[1], states[2], "{n} blocks: and so does the third");
+        model.evaluate(&doc);
+        assert!(ledger(&model) == all_live(&model) && same_steps(&model), "{n} blocks: after the drag");
+    }
+}
+
 /// An undo step's kept evaluation is charged state by state ([`StepEvaluationLedger::try_charge`]
 /// charges each state it does not share with the live model its `container_bytes`, then only the
 /// body and sketch payloads beside). The rebuild and from-net reports are copied into every state
@@ -12139,7 +12300,7 @@ fn saved_model_states_share_origin_frames() {
         name: "J1".into(),
         kind: JointKind::Rigid,
         a: origin_a.clone(),
-        b: JointOrigin::new(occ_b, Snap::Point { point: Vec3::ZERO, z: None, x: None }),
+        b: JointOrigin::new(occ_b, Snap::Point { point: Vec3::ZERO, z: None, x: None, slot_faces: None }),
         values: Vec::new(),
         limits: Vec::new(),
         dynamics: Vec::new(),
@@ -12199,15 +12360,13 @@ fn eager_capture_occurrences(doc: &Document, model: &Model) -> BTreeMap<u64, Mat
             q.resize(dofs, 0.0);
             for i in 0..dofs {
                 let expr = j.base_exprs.get(i).and_then(|e| e.clone());
-                if let Some(e) = &expr {
-                    let kind = if j.kind.is_angle(i) { crate::expr::Kind::Angle } else { crate::expr::Kind::Length };
-                    if let Ok(v) = super::val(&vals, e, kind)
-                        && v.is_finite()
-                        && v.abs() < 1e9
-                        && let Some(slot) = q.get_mut(i)
-                    {
-                        *slot = v;
-                    }
+                if let Some(e) = &expr
+                    && let Ok(v) = crate::assembly::recorded_joint_value(&vals, j.kind, i, e)
+                    && v.is_finite()
+                    && v.abs() < 1e9
+                    && let Some(slot) = q.get_mut(i)
+                {
+                    *slot = v;
                 }
                 j.exprs.set_value(i, expr);
             }
@@ -12570,7 +12729,7 @@ fn capture_position_preserves_last_valid_joint_pose_when_body_removed() {
         id: 1,
         name: "RigidAB".into(),
         kind: JointKind::Rigid,
-        a: JointOrigin::new(occ_a, Snap::Point { point: Vec3::new(50.0, 0.0, 0.0), z: None, x: None }),
+        a: JointOrigin::new(occ_a, Snap::Point { point: Vec3::new(50.0, 0.0, 0.0), z: None, x: None, slot_faces: None }),
         b: JointOrigin::new(occ_b, Snap::FaceCenter { pick, face: Some(face_b), x: None, mesh_centre: false }),
         values: Vec::new(),
         limits: Vec::new(),
@@ -12859,7 +13018,7 @@ fn capture_position_resolves_sketch_point_joint_when_sketch_appears() {
         id: 1,
         name: "SketchPtAB".into(),
         kind: JointKind::Rigid,
-        a: JointOrigin::new(occ_a, Snap::Point { point: Vec3::new(100.0, 0.0, 0.0), z: None, x: None }),
+        a: JointOrigin::new(occ_a, Snap::Point { point: Vec3::new(100.0, 0.0, 0.0), z: None, x: None, slot_faces: None }),
         b: JointOrigin::new(occ_b, Snap::SketchPoint { sketch: sk_b_id, point: p0_id, x: None }),
         values: Vec::new(),
         limits: Vec::new(),
@@ -13001,7 +13160,7 @@ fn capture_position_flushes_joints_for_foreign_revolve_axis_in_adopt() {
         id: 1,
         name: "ShiftB".into(),
         kind: JointKind::Rigid,
-        a: JointOrigin::new(occ_a, Snap::Point { point: Vec3::new(35.0, 5.0, 10.0), z: Some(Vec3::Z), x: Some(Vec3::X) }),
+        a: JointOrigin::new(occ_a, Snap::Point { point: Vec3::new(35.0, 5.0, 10.0), z: Some(Vec3::Z), x: Some(Vec3::X), slot_faces: None }),
         b: JointOrigin::new(occ_b, Snap::FaceCenter { pick, face: Some(face_b), x: Some(crate::joints::XRef::Dir(Vec3::X)), mesh_centre: false }),
         values: Vec::new(),
         limits: Vec::new(),
@@ -17542,6 +17701,7 @@ fn imports_stay_cached_while_their_feature_is_in_the_design() {
         repair: None,
         lost_projections: None,
         refused_faces: None,
+        tries_cut: false,
         ms: 1.0,
         state: Change::Import(ImportChange {
             bodies: Arc::from(Vec::new()),
@@ -17581,6 +17741,7 @@ fn kept_results_are_bounded_by_bytes() {
         repair: None,
         lost_projections: None,
         refused_faces: None,
+        tries_cut: false,
         ms: 1.0,
         state: Arc::new(ModelState::default()),
         unchecked: None,
@@ -17612,6 +17773,7 @@ fn rebuilt_kept_results_share_one_byte_budget() {
         repair: None,
         lost_projections: None,
         refused_faces: None,
+        tries_cut: false,
         ms: 1.0,
         state: Arc::new(ModelState::default()),
         unchecked: None,
@@ -17650,6 +17812,7 @@ fn a_rename_gives_the_bytes_it_forgets_back_to_the_shared_budget() {
         repair: None,
         lost_projections: None,
         refused_faces: None,
+        tries_cut: false,
         ms: 1.0,
         state: Arc::new(ModelState::default()),
         unchecked: None,
@@ -18245,6 +18408,47 @@ fn cached_feature_replay_clones_carried_bodies_once() {
         CARRIED + 2,
         "with_change(Change::Import) should clone each carried body once (got {c_imp} for {CARRIED} carried + 2 imported)",
     );
+}
+
+/// #37227: a feature that leaves a solid without the exact history its faces had says so on
+/// itself. A change with a history, a body left as it was, a new body and a surface say nothing.
+#[test]
+fn a_solid_left_without_its_face_history_is_said_on_the_feature() {
+    let mut doc = Document::new("history lost");
+    let cube = |size: &str| FeatureKind::Box {
+        length: size.into(),
+        width: size.into(),
+        height: size.into(),
+        corner: point_expr(Vec3::ZERO),
+        operation: Operation::NewBody,
+        centred: false,
+        turn: None,
+    };
+    let small = doc.add_feature(cube("10 mm"), Some("Small")).unwrap();
+    let large = doc.add_feature(cube("12 mm"), Some("Large")).unwrap();
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let state = model.state();
+    let made_by = |id| state.bodies.iter().find(|b| b.feature == id).unwrap().clone();
+    let (was, large) = (ModelBody { name: "Part".into(), ..made_by(small) }, made_by(large));
+    let said = |was: Option<&ModelBody>, now: ModelBody| {
+        let (mut before, mut after, mut warning) = (ModelState::default(), ModelState::default(), None);
+        before.bodies.extend(was.cloned());
+        before.bodies.push(ModelBody { name: "Other".into(), ..large.clone() });
+        after.bodies.push(now);
+        super::note_history_lost(&before, &after, &mut warning);
+        warning
+    };
+    let lost = |body: &kernel::Body| ModelBody::new("Part".into(), body.clone(), 9);
+    let warning = said(Some(&was), lost(&large.body)).unwrap();
+    assert!(warning.starts_with("this feature can't tell where the faces of Part came from"), "{warning}");
+    assert_eq!(said(Some(&was), ModelBody { name: "Part".into(), ..large.clone() }), None, "its history is known");
+    assert_eq!(said(Some(&was), lost(&was.body)), None, "left as it was");
+    assert_eq!(said(None, lost(&large.body)), None, "a new body had no history to lose");
+    assert_eq!(said(Some(&lost(&was.body)), lost(&large.body)), None, "it was lost before this feature");
+    let mut surface = lost(&large.body);
+    surface.sheet = true;
+    assert_eq!(said(Some(&was), surface), None, "a surface");
 }
 
 /// #39695: a cut that left a closed cavity says so only while the model as it is now still has that
@@ -23032,7 +23236,7 @@ fn cam_profile_uses_retained_curves() {
     let st = model.state();
     let occurrence = doc.occurrences.iter().find(|o| o.component == comp).unwrap().id;
     // The joint that turns the cam, and the profile picked on the cam's body.
-    let origin = |occ: u64| JointOrigin::new(occ, Snap::Point { point: Vec3::ZERO, z: None, x: None });
+    let origin = |occ: u64| JointOrigin::new(occ, Snap::Point { point: Vec3::ZERO, z: None, x: None, slot_faces: None });
     let joint = Joint {
         id: 1,
         name: "Cam".into(),
@@ -24211,5 +24415,105 @@ fn exact_face_lookup_salt_covers_object_limits_only_when_active() {
             let salt = if side != 0 && !suppressed && !rolled_back { super::exact_face_lookup_salt() } else { 0 };
             assert_eq!(now, old ^ salt, "side {side}, suppressed {suppressed}, rolled back {rolled_back}");
         }
+    }
+}
+
+/// Circular hole/chamfer replay: distinguish repeated whole-body blends from the
+/// joint path without relying on elapsed time, and compare the resulting solid.
+#[test]
+fn circular_hole_chamfer_replay_work_and_result() {
+    for (count, radius) in [(8usize, 20.0), (17, 20.0), (17, 40.0)] {
+        let run = |together: bool, min: usize| {
+            let mut doc = Document::new("Circular holes");
+            block(&mut doc, "Plate", Vec3::ZERO, [100.0, 100.0, 10.0]);
+            let hole: FeatureKind = serde_json::from_value(serde_json::json!({
+                "type": "hole", "position": [50.0 + radius, 50, 10], "direction": [0, 0, -1],
+                "diameter": "6", "depth": "10"
+            }))
+            .unwrap();
+            let hole = doc.add_feature(hole, Some("Hole")).unwrap();
+            let chamfer: FeatureKind = serde_json::from_value(serde_json::json!({
+                "type": "chamfer", "edges": [[53.0 + radius, 50, 10], [53.0 + radius, 50, 0]], "distance": "1"
+            }))
+            .unwrap();
+            let chamfer = doc.add_feature(chamfer, Some("Rims")).unwrap();
+            let pattern: FeatureKind = serde_json::from_value(serde_json::json!({
+                "type": "pattern", "features": [hole, chamfer],
+                "pattern": {"type": "circular", "origin": [50, 50, 0], "axis": [0, 0, 1],
+                            "count": count.to_string(), "angle": "360 deg"},
+                "blend_copies_together": together
+            }))
+            .unwrap();
+            doc.add_feature(pattern, Some("Holes")).unwrap();
+            super::FILLET_COPIES_BLENDED_TOGETHER.with(|c| c.set(0));
+            super::FILLET_FIRST_COPIES_REDONE.with(|c| c.set(0));
+            super::PATTERN_COPY_BLENDS.with(|c| c.set(0));
+            super::FILLET_COPIES_TOGETHER_MIN.with(|c| c.set(min));
+            let mut model = Model::new();
+            model.evaluate(&doc);
+            super::FILLET_COPIES_TOGETHER_MIN.with(|c| c.set(super::FILLET_COPIES_TOGETHER));
+            assert!(model.results.iter().all(|r| r.error.is_none()), "{count}, {together}: {:?}", model.results);
+            assert_eq!(model.state().bodies.len(), 1);
+            let body = &model.state().bodies[0].body;
+            assert!(body.topology().open_face_shells().is_empty(), "{count}, radius {radius}: open shell");
+            assert!(body.validity().is_empty(), "{count}, radius {radius}: {:?}", body.validity());
+            // Each face's name with its centre: the same name must sit on the same face.
+            let centres = crate::naming::face_centres(&model.state().bodies[0]).unwrap();
+            let mut names: Vec<(String, Vec3)> = crate::naming::face_names(&model.state().bodies[0]).iter().cloned().zip(centres).collect();
+            names.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.x.total_cmp(&b.1.x)).then(a.1.y.total_cmp(&b.1.y)).then(a.1.z.total_cmp(&b.1.z)));
+            (
+                body.face_count(),
+                body.volume_at(1e-3).unwrap(),
+                super::FILLET_COPIES_BLENDED_TOGETHER.with(Cell::get),
+                super::FILLET_FIRST_COPIES_REDONE.with(Cell::get),
+                names,
+                super::PATTERN_COPY_BLENDS.with(Cell::get),
+            )
+        };
+        let same_faces = |a: &[(String, Vec3)], b: &[(String, Vec3)]| {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.0 == b.0 && (a.1 - b.1).length() < 1e-6)
+        };
+        let sequential = run(false, usize::MAX);
+        let named_sequential = run(true, usize::MAX);
+        // A pattern saved without the field stays one by one, chamfers too.
+        let saved = run(false, super::FILLET_COPIES_TOGETHER);
+        assert!(same_faces(&saved.4, &sequential.4), "{:?} against {:?}", saved.4, sequential.4);
+        assert_eq!(saved.0, sequential.0);
+        assert!((saved.1 - sequential.1).abs() <= 1e-9 * sequential.1);
+        assert_eq!((saved.2, saved.3, saved.5), (0, 0, count - 1));
+        let joint = run(true, super::FILLET_COPIES_TOGETHER);
+        assert!(same_faces(&joint.4, &named_sequential.4), "{:?} against {:?}", joint.4, named_sequential.4);
+        // For eight disjoint holes: cylinder radius 3, depth 10, and two
+        // 1 mm deep conical annuli per hole. Each annulus removes
+        // pi * ((4^2 + 4*3 + 3^2)/3 - 3^2) = 10*pi/3 mm^3.
+        // At seventeen copies the centres are 40*sin(pi/17) < 8 mm apart:
+        // neighbouring chamfers overlap, so that independent-hole formula
+        // does not apply. Keep that input to verify the guarded sequential
+        // fallback preserves its result and names.
+        if count == 8 || radius == 40.0 {
+            let expected = 100_000.0 - count as f64 * std::f64::consts::PI * (90.0 + 20.0 / 3.0);
+            assert!((joint.1 - expected).abs() < 0.1, "volume {}, expected {expected}", joint.1);
+        }
+        assert_eq!(sequential.2, 0);
+        // The seventeen holes at radius 20 have overlapping
+        // 4 mm mouths (40*sin(pi/17) < 8), so the batching guard must
+        // fall back. At radius 40 even seventeen mouths are separated:
+        // 80*sin(pi/17) > 8. The second call then holds count-2 copies.
+        let disjoint = count == 8 || radius == 40.0;
+        assert_eq!(joint.2, if disjoint { count - 2 } else { 0 });
+        assert_eq!(joint.3, usize::from(!disjoint));
+        // Blends asked of the kernel. The pattern has count-1 copies (the
+        // source is not one), each with both rims on the one plate, so one
+        // by one they take count-1 blends: 7 of 8 holes, 16 of 17.
+        // Apart: the first copy's blend and one joint blend of the other
+        // count-2, so 2 at either count. Overlapping: the same two (the
+        // joint one is tried and not kept), then all count-1 copies in
+        // turn, the first one again: 2 + 16 = 18 for 17 holes.
+        let one_by_one = count - 1;
+        assert_eq!(sequential.5, one_by_one);
+        assert_eq!(named_sequential.5, one_by_one);
+        assert_eq!(joint.5, if disjoint { 2 } else { 2 + one_by_one });
+        assert_eq!(joint.0, sequential.0);
+        assert!((joint.1 - sequential.1).abs() <= 1e-9 * sequential.1);
     }
 }
