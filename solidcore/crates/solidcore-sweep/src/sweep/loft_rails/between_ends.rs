@@ -9,8 +9,10 @@
 //! `4 t (1 - t)` of one amount, `t` its place between the ends: nothing at the ends or past them.
 //! The amount is the one that lands the rail's point, solved from the curve, so the point is as
 //! exact as the map's. The slide keeps the order of the points along the line while four times
-//! the amount is below the line's length; past [`MOST_SLIDE`] the shear takes the rest.
+//! the amount is below the line's length; past [`MOST_SLIDE`] the shear takes the rest, so the point
+//! still lands and the ends lean as little as the way asks for.
 
+use super::warp::tangent_anchors;
 use super::{invalid, plain_of, section_curve, warp_rail_station, wire_point, Plain};
 use crate::error::Result;
 use crate::math::{Point3, Vec3};
@@ -20,6 +22,9 @@ use crate::sweep::loft_sections::runs::SectionCurve;
 /// Most the slide brings two neighbouring points together, as a share of how far apart they are:
 /// at 1 they would meet.
 const MOST_SLIDE: f64 = 0.8;
+
+/// Halvings in the search for the most the points can slide.
+const SHARE_STEPS: usize = 40;
 
 /// `station` moved so that the point one rail guides and its two ends land on their points
 /// (`pairs` in that order, at wire parameters `gs`), without leaning out over the ends (module
@@ -49,13 +54,22 @@ pub fn move_station_between_ends(
     // Where along the line between the ends a point is: 0 at one, 1 at the other.
     let along = |x: Point3, start: Point3, line: Vec3| (x - start).dot(line) / line.dot(line);
     // How much of the slide a point there makes: all of it halfway, none at the ends or past them.
-    let part = |x: Point3| {
-        let t = along(x, to_a, line).clamp(0.0, 1.0);
-        4.0 * t * (1.0 - t)
+    // A point beside a smooth joint takes the first-order part about the joint, a linear map, as
+    // the warp's field does: the joint's three points stay in line and the station has no crease.
+    let part = |x: Point3, joint: Option<Point3>| {
+        let t = along(x, to_a, line);
+        let t0 = joint.map_or(t, |j| along(j, to_a, line));
+        if (0.0..=1.0).contains(&t0) {
+            4.0 * t0 * (1.0 - t0) + 4.0 * (1.0 - 2.0 * t0) * (t - t0)
+        } else {
+            0.0
+        }
     };
     let way = along(q, to_a, line) - along(p, a, from);
-    // The station with the shear taking `1 - share` of the way, and the amount that makes the rest.
-    let split = |share: f64| -> Result<(Vec<Plain>, f64)> {
+    let tiny = 1e-9 * size;
+    // The station with the shear taking `1 - share` of the way, each of its points' part in the
+    // slide, and the amount of it that makes the rest of the way.
+    let split = |share: f64| -> Result<(Vec<Plain>, Vec<Vec<f64>>, f64)> {
         let to = q - line * (way * share);
         let moved = warp_rail_station(
             station,
@@ -66,34 +80,76 @@ pub fn move_station_between_ends(
             leaning,
         )?;
         let moved = moved.iter().map(plain_of).collect::<Result<Vec<_>>>()?;
-        let parts: Vec<(Plain, NurbCurve)> = moved
+        let points: Vec<Vec<Point3>> = moved.iter().map(|c| c.points.clone()).collect();
+        let parts: Vec<Vec<f64>> = points
             .iter()
-            .map(|c| {
-                let c = c.with(
-                    c.points
-                        .iter()
-                        .map(|x| Vec3::new(part(*x), 0.0, 0.0))
-                        .collect(),
-                );
+            .zip(tangent_anchors(&moved, &points, tiny))
+            .map(|(p, joints)| p.iter().zip(joints).map(|(x, j)| part(*x, j)).collect())
+            .collect();
+        let rest = way * share;
+        if rest == 0.0 {
+            return Ok((moved, parts, 0.0));
+        }
+        let field: Vec<(Plain, NurbCurve)> = moved
+            .iter()
+            .zip(&parts)
+            .map(|(c, w)| {
+                let c = c.with(w.iter().map(|w| Vec3::new(*w, 0.0, 0.0)).collect());
                 let nurb = c.nurb()?;
                 Ok((c, nurb))
             })
             .collect::<Result<_>>()?;
-        Ok((moved, way * share / wire_point(&parts, g)?.x))
+        Ok((moved, parts, rest / wire_point(&field, g)?.x))
     };
-    let (mut moved, mut amount) = split(1.0)?;
-    if !(4.0 * amount.abs() <= MOST_SLIDE) {
-        let share = MOST_SLIDE / (4.0 * amount.abs());
-        (moved, amount) = split(if share.is_finite() { share } else { 0.0 })?;
-    }
-    if amount.is_finite() {
-        for c in &mut moved {
-            for x in &mut c.points {
-                *x = *x + line * (amount * part(*x));
+    let within = |amount: f64| 4.0 * amount.abs() <= MOST_SLIDE;
+    let (mut moved, mut parts, mut amount) = split(1.0)?;
+    if !within(amount) {
+        // The largest share the points can slide. The shear moves the points too, and with them
+        // their parts, so it is searched for: none of the way always is within.
+        (moved, parts, amount) = split(0.0)?;
+        let (mut can, mut cannot) = (0.0, 1.0);
+        for _ in 0..SHARE_STEPS {
+            let share = 0.5 * (can + cannot);
+            let tried = split(share)?;
+            if within(tried.2) {
+                can = share;
+                (moved, parts, amount) = tried;
+            } else {
+                cannot = share;
             }
         }
     }
+    for (x, w) in moved
+        .iter_mut()
+        .flat_map(|c| &mut c.points)
+        .zip(parts.iter().flatten())
+    {
+        *x = *x + line * (amount * *w);
+    }
     Ok(moved.iter().map(section_curve).collect())
+}
+
+/// How firmly each end of an open loft stays between two sections, from 1 (it stays where the
+/// plain loft has it) to 0 (it goes with the station): `ends` are where each end is on the two
+/// sections, `rails` where each rail is. An end stays when it moves up to a quarter as far as the
+/// rails run, goes with the station from half as far on, and in between goes over smoothly from
+/// one to the other. One that a rail starts or ends at (within `tol`) goes with that rail.
+#[must_use]
+pub fn ends_held(ends: [(Point3, Point3); 2], rails: &[(Point3, Point3)], tol: f64) -> [f64; 2] {
+    let run = rails
+        .iter()
+        .map(|(p, q)| p.distance(*q))
+        .fold(0.0, f64::max);
+    ends.map(|(p, q)| {
+        let guided = rails
+            .iter()
+            .any(|(a, b)| a.distance(p) <= tol || b.distance(q) <= tol);
+        if guided || !(run > 0.0) {
+            return 0.0;
+        }
+        let t = (2.0 - 4.0 * p.distance(q) / run).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    })
 }
 
 #[cfg(test)]
@@ -175,5 +231,92 @@ mod tests {
         assert!(
             move_station_between_ends(&station, &[0.5], &far[..1], Vec3::Z, 20.0, false).is_err()
         );
+    }
+
+    /// Two cubics that go on into one another smoothly, their joint moved along the line between
+    /// the outer ends: it stays smooth.
+    #[test]
+    fn a_smooth_joint_stays_smooth() {
+        let cubic = |points: [[f64; 2]; 4]| SectionCurve {
+            degree: 3,
+            knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            points: points.iter().map(|p| [p[0], p[1], 0.0, 1.0]).collect(),
+        };
+        let station = [
+            cubic([[0.0, 0.0], [0.1, 0.3], [0.2, 0.4], [0.3, 0.5]]),
+            cubic([[0.3, 0.5], [0.4, 0.6], [0.9, 0.2], [1.0, 0.0]]),
+        ];
+        let v = |x: f64, y: f64| Vec3::new(x, y, 0.0);
+        let (a, b, p, q) = (v(0.0, 0.0), v(1.0, 0.0), v(0.3, 0.5), v(0.4, 0.5));
+        let pairs = [(p, q), (a, a), (b, b)];
+        let made =
+            move_station_between_ends(&station, &[1.0, 0.0, 2.0], &pairs, Vec3::Z, 1.0, false)
+                .unwrap();
+        let at = |c: usize, i: usize| v(made[c].points[i][0], made[c].points[i][1]);
+        let (before, after) = (at(0, 3) - at(0, 2), at(1, 1) - at(1, 0));
+        assert!((at(0, 3) - q).length() < 1e-12 && (at(1, 0) - q).length() < 1e-12);
+        let sine = before.cross(after).length() / (before.length() * after.length());
+        assert!(sine < 1e-12, "{sine}");
+    }
+
+    /// A single arch whose top goes further along the line than its points can slide: the top
+    /// always lands, and the arch leans less than the map alone leans it.
+    #[test]
+    fn a_point_too_far_along_the_line_to_slide_to_still_lands() {
+        let arch = SectionCurve {
+            degree: 2,
+            knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            points: vec![
+                [0.0, 0.0, 0.0, 1.0],
+                [0.5, 1.0, 0.0, 1.0],
+                [1.0, 0.0, 0.0, 1.0],
+            ],
+        };
+        let refined = refine_for_rails(&[vec![arch.clone()]], 3).unwrap();
+        let v = |x: f64, y: f64| Vec3::new(x, y, 0.0);
+        let far = |station: &[SectionCurve]| {
+            let curves: Vec<_> = station.iter().map(|c| plain_of(c).unwrap()).collect();
+            let curves: Vec<_> = curves
+                .into_iter()
+                .map(|c| (c.clone(), c.nurb().unwrap()))
+                .collect();
+            let x = |t: f64| wire_point(&curves, t).unwrap();
+            let most = (0..=200)
+                .map(|i| x(f64::from(i) / 200.0).x)
+                .fold(0.0, f64::max);
+            (x(0.5), most)
+        };
+        for station in [vec![arch], refined.into_iter().flatten().collect()] {
+            for x in [0.6, 0.8, 0.95] {
+                let pairs = [
+                    (v(0.5, 0.5), v(x, 0.5)),
+                    (v(0.0, 0.0), v(0.0, 0.0)),
+                    (v(1.0, 0.0), v(1.0, 0.0)),
+                ];
+                let gs = [0.5, 0.0, 1.0];
+                let made =
+                    move_station_between_ends(&station, &gs, &pairs, Vec3::Z, 1.0, false).unwrap();
+                let leant = warp_rail_station(&station, &gs, &pairs, Vec3::Z, 1.0, false).unwrap();
+                let ((top, most), (_, most_leant)) = (far(&made), far(&leant));
+                assert!((top - v(x, 0.5)).length() < 1e-9, "{x}: {top:?}");
+                assert!(most <= most_leant + 1e-9, "{x}: {most} {most_leant}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_end_stays_when_it_hardly_moves_beside_the_rails() {
+        let up = |x: f64, z: f64| (Vec3::new(x, 0.0, 0.0), Vec3::new(x, 0.0, z));
+        let rail = [up(5.0, 8.0)];
+        let held = |z: f64| ends_held([up(0.0, z), up(9.0, 0.0)], &rail, 1e-6);
+        assert_eq!(held(0.0), [1.0, 1.0]);
+        assert_eq!(held(2.0), [1.0, 1.0]);
+        assert_eq!(held(3.0), [0.5, 1.0]);
+        assert_eq!(held(4.0), [0.0, 1.0]);
+        assert_eq!(
+            ends_held([up(5.0, 0.0), up(9.0, 0.0)], &rail, 1e-6),
+            [0.0, 1.0]
+        );
+        assert_eq!(ends_held([up(0.0, 0.0); 2], &[], 1e-6), [0.0, 0.0]);
     }
 }

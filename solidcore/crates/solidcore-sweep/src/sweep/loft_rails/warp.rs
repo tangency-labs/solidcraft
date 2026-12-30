@@ -178,7 +178,7 @@ pub(super) fn warp_station(
 /// parametrization is not smooth, either a knot of multiplicity equal to the degree inside a
 /// curve or the shared end of two curves (the last and the first too, on a closed station).
 /// A point beside two joints, or itself a joint or a curve's end, has none.
-fn tangent_anchors(
+pub(super) fn tangent_anchors(
     station: &[Plain],
     points: &[Vec<Point3>],
     tiny: f64,

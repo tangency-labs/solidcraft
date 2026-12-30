@@ -631,7 +631,10 @@ fn railed_ending(
                 kept_ends(ends, rails.iter().filter_map(|r| r.anchors.get(i).zip(r.anchors.get(i + 1))), n, tol)?
             };
             let guides = rails.len() + kept.len();
-            if guides > 3 && refine < guides {
+            // Moved with three points a station needs spans where a curve has no point of its own
+            // beside each of its joints, so that a smooth joint stays smooth.
+            let coarse = guides == 3 && refine == 0 && lead.iter().any(|c| c.degree < 3);
+            if coarse || (guides > 3 && refine < guides) {
                 return railed_ending(given, closed, reversed, rails_given, fit, to_point, homogeneous_spacing, guides);
             }
             if !kept.is_empty() {
@@ -658,9 +661,11 @@ fn railed_ending(
                         out_along.extend(stations.iter().map(|(v, _)| *v));
                         continue;
                     }
-                    Err(e @ KernelError::Stopped(_)) => return Err(e),
-                    // Ends that can't be kept go with the rails, as they always did.
-                    Err(_) => {}
+                    // Points the rails and the ends guide that lie along one line fix no move: the
+                    // ends then go with the rails, as they always did, so a loft that built still
+                    // builds. Any other failure is passed on.
+                    Err(KernelError::Invalid(_)) => {}
+                    Err(e) => return Err(e),
                 }
             }
             // An open sheet keeps its stations as they come: turned about the planes' normal, the
@@ -763,29 +768,16 @@ fn between_ends(station: &[CurveN<4>], gs: &[f64], pairs: &[(Vec3, Vec3)], norma
 }
 
 /// The ends of an open loft's wire that hardly move between two sections, beside how far the
-/// rails run between them: each with its wire parameter and how firmly it stays. The
-/// two outlines of a wing tip meet at both ends, and the tip swings about the line between them:
-/// sized about its middle to reach a rail, a station would carry them off, and the loft would run
-/// past both sections. An end stays where the plain loft has it when it moves up to a quarter as
-/// far as the rails run, goes with the station from half as far on, and in between goes over
-/// smoothly from one to the other.
+/// rails run between them: each with its wire parameter and how firmly it stays, by solidcore
+/// (`ends_held`). The two outlines of a wing tip meet at both ends, and the tip swings about the
+/// line between them: sized about its middle to reach a rail, a station would carry them off, and
+/// the loft would run past both sections.
 fn kept_ends<'a>((a, b): (&Section, &Section), rails: impl Iterator<Item = (&'a Anchor, &'a Anchor)>, n: usize, tol: f64) -> Result<Vec<(f64, f64)>> {
-    let rails: Vec<_> = rails.collect();
-    let run = rails.iter().map(|(p, q)| p.on.dist(q.on)).fold(0.0, f64::max);
-    let mut out = Vec::new();
-    for g in [0.0, n as f64] {
-        let (p, q) = (wire_point(&a.curves, g)?, wire_point(&b.curves, g)?);
-        if rails.iter().any(|(at_a, at_b)| at_a.on.dist(p) <= tol || at_b.on.dist(q) <= tol) {
-            continue;
-        }
-        let moves = p.dist(q);
-        let t = (2.0 - 4.0 * moves / run).clamp(0.0, 1.0);
-        let held = t * t * (3.0 - 2.0 * t);
-        if held > 0.0 {
-            out.push((g, held));
-        }
-    }
-    Ok(out)
+    let rails: Vec<([f64; 3], [f64; 3])> = rails.map(|(p, q)| (p.on.into(), q.on.into())).collect();
+    let end = |g: f64| -> Result<([f64; 3], [f64; 3])> { Ok((wire_point(&a.curves, g)?.into(), wire_point(&b.curves, g)?.into())) };
+    let last = n as f64;
+    let held = solidcore_ops::sweep::railed::ends_held([end(0.0)?, end(last)?], &rails, tol);
+    Ok([0.0, last].into_iter().zip(held).filter(|(_, held)| *held > 0.0).collect())
 }
 
 /// The planes the loft's stations keep, by solidcore (`loft_side_planes`): a side whose edge lies

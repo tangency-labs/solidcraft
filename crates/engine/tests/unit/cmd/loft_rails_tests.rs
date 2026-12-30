@@ -605,6 +605,13 @@ fn a_railed_surface_loft_ends_where_its_outlines_meet() {
     let mut old = Session::new(solidcraft_doc::Document::from_json(&json).unwrap());
     let before = reach(&mut old);
     assert!(before > 11.0, "{before}");
+    // The arrows at its ends are those of the surface as built, not of the new one.
+    let leaves = |s: &Session| {
+        let ends = s.loft_handles_of("Tip").unwrap().ends;
+        ends.iter().map(|e| (Vec3::from(e.leaving.unwrap()), e.speed.unwrap())).collect::<Vec<_>>()
+    };
+    let (kept, loose) = (leaves(&s), leaves(&old));
+    assert!(kept.iter().zip(&loose).any(|(a, b)| a.0.dist(b.0) > 1e-3 || (a.1 - b.1).abs() > 1e-3 * a.1), "{kept:?} {loose:?}");
     run(
         &mut old,
         "timeline.redefine",

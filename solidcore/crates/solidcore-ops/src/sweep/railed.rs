@@ -384,6 +384,22 @@ pub fn move_station_between_ends(
     .map_err(refused)
 }
 
+/// How firmly each end of an open loft stays between two sections, from 1 (it stays where the
+/// plain loft has it) to 0 (it goes with the station)
+/// ([`solidcore::sweep::loft_rails::ends_held`]): `ends` are where each end is on the two
+/// sections, `rails` where each guide rail is, and `tol` how near a rail is to an end it guides.
+#[must_use]
+pub fn ends_held(
+    ends: [([f64; 3], [f64; 3]); 2],
+    rails: &[([f64; 3], [f64; 3])],
+    tol: f64,
+) -> [f64; 2] {
+    let v = |p: [f64; 3]| Vec3::new(p[0], p[1], p[2]);
+    let pair = |(p, q): ([f64; 3], [f64; 3])| (v(p), v(q));
+    let rails: Vec<(Vec3, Vec3)> = rails.iter().map(|r| pair(*r)).collect();
+    solidcore::sweep::loft_rails::ends_held(ends.map(pair), &rails, tol)
+}
+
 /// A plane a railed loft's stations keep: a point of it and its unit normal
 /// ([`solidcore::sweep::loft_rails::side_planes::SidePlane`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
