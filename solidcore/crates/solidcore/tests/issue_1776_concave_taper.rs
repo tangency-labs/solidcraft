@@ -172,6 +172,21 @@ fn steiner(height: f64, top: f64, [area, slope, bend]: [f64; 3]) -> f64 {
     height * (area + 0.5 * slope * top + bend * top * top / 3.0)
 }
 
+/// The volume over `height` of the section `area(d)`, `d` growing to `top`: Simpson's rule over s
+/// with d = top s^2, in which a section with a tip that closes is smooth.
+fn integrated(height: f64, top: f64, area: impl Fn(f64) -> f64) -> f64 {
+    let of = |s: f64| 2.0 * s * area(top * s * s);
+    let steps = 2000;
+    let step = 1.0 / f64::from(steps);
+    let sum: f64 = (0..steps)
+        .map(|i| {
+            let s = f64::from(i) * step;
+            of(s) + 4.0 * of(s + 0.5 * step) + of(s + step)
+        })
+        .sum();
+    height * sum * step / 6.0
+}
+
 /// The issue's smaller outline: 5 wide, the side x = 5 running up to a tip at (5, 7.5), where
 /// an arc of radius 2.5 about (2.5, 7.5) leaves it tangentially, back down.
 fn horn() -> Vec<Curve> {
@@ -202,8 +217,7 @@ fn a_tip_drafted_out_gets_a_cone_about_it() {
 
 /// Drafted in, no corner of the horn opens, so there is nothing to round: the side comes in to
 /// x = 5 - d, the arc grows to 2.5 + d about its centre, and they meet sqrt(10 d) below the tip's
-/// height. The section is what lies under the arc, `w = 2.5 - d` wide, and beside it. It is
-/// integrated over s with d = top s^2, in which it is smooth.
+/// height. The section is what lies under the arc, `w = 2.5 - d` wide, and beside it.
 #[test]
 fn a_tip_drafted_in_runs_back_along_its_seam() {
     let section = |d: f64| {
@@ -213,18 +227,9 @@ fn a_tip_drafted_in_runs_back_along_its_seam() {
     };
     for (height, draft) in [(1.0, 1.0_f64), (1.0, 30.0), (0.2, 30.0)] {
         let top = height * det::tan(draft.to_radians());
-        let of = |s: f64| 2.0 * s * section(top * s * s);
-        let steps = 2000;
-        let step = 1.0 / f64::from(steps);
-        let sum: f64 = (0..steps)
-            .map(|i| {
-                let s = f64::from(i) * step;
-                of(s) + 4.0 * of(s + 0.5 * step) + of(s + step)
-            })
-            .sum();
         let (counts, volume) = rounded(&horn(), height, draft);
         assert_eq!(counts, [7, 15, 10], "{draft} degrees over {height}");
-        assert_volume(volume, height * sum * step / 6.0);
+        assert_volume(volume, integrated(height, top, section));
     }
 }
 
@@ -287,4 +292,23 @@ fn a_slots_tip_drafted_in_gets_a_cone_about_it() {
     let (counts, volume) = rounded(&curves, 1.0, 30.0);
     assert_eq!(counts, [10, 23, 15]);
     assert_volume(volume, steiner(1.0, top, [area, -around, 5.0 - 0.25 * PI]));
+}
+
+/// Any corner beside an arc runs along a conic as it closes, not only a tip: a half disc of radius
+/// 10 drafted in has nothing to round either, and its section is what a disc of radius 10 - d
+/// keeps above the line d from its centre. The offset method made its two seams straight, and the
+/// solid too small by a ten-thousandth of it at 20 degrees.
+#[test]
+fn a_corner_beside_an_arc_drafted_in_runs_along_its_conic() {
+    let curves = outline(&[p(-10.0, 0.0), p(10.0, 0.0)], &[(1, p(0.0, 10.0))]);
+    let section = |d: f64| {
+        let r = 10.0 - d;
+        r * r * det::acos(d / r) - d * (r * r - d * d).sqrt()
+    };
+    for draft in [1.0_f64, 20.0] {
+        let top = det::tan(draft.to_radians());
+        let (counts, volume) = rounded(&curves, 1.0, draft);
+        assert_eq!(counts, [4, 6, 4], "{draft} degrees");
+        assert_volume(volume, integrated(1.0, top, section));
+    }
 }
