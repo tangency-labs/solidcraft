@@ -182,4 +182,72 @@ mod tests {
         let its_own = |e: &kernel::KernelError| *e == first && kernel::failure::code_for(e) == Some(failure("join"));
         assert!(matches!(&kept, DocError::Kernel(e) if its_own(e)), "{kept:?}");
     }
+
+    /// A rod of radius 2 swept 20 along a line with a guide rail 2 beside it, refused at both
+    /// tries for different reasons: the second one's tool is built without the rail, and what
+    /// comes back is the first refusal, with its words and its code.
+    #[test]
+    fn two_refused_tries_of_a_railed_sweep_give_the_first_refusal() {
+        use crate::{PathEntry, PlaneRef, ProfileSel, RailFit, SketchId, SweepOrientation, SweepRail};
+        use solidcraft_sketch::Sketch;
+        use std::f64::consts::PI;
+        let mut doc = Document::new("rod beside a rail");
+        let sketch = |doc: &mut Document, plane: &str, sketch: Sketch| {
+            doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: plane.into() }, sketch }, None).unwrap()
+        };
+        let mut circle = Sketch::new();
+        circle.add_circle(Vec2::ZERO, 2.0, None, Some("c")).unwrap();
+        let mut lines = Sketch::new();
+        for (x, id) in [(0.0, "path"), (2.0, "rail")] {
+            let from = lines.add_point(Vec2::new(x, 0.0), None).unwrap();
+            let to = lines.add_point(Vec2::new(x, -20.0), None).unwrap();
+            lines.add_line_pts(from, to, Some(id)).unwrap();
+        }
+        let (circle, lines) = (sketch(&mut doc, "XY", circle), sketch(&mut doc, "XZ", lines));
+        let kind = FeatureKind::Sweep {
+            target_features: Vec::new(),
+            sketch: SketchId(circle),
+            profiles: ProfileSel::All,
+            path_sketch: SketchId(lines),
+            path: vec![PathEntry::OfPathSketch("path".into())],
+            path_body: None,
+            path_edges: Vec::new(),
+            orientation: SweepOrientation::Perpendicular,
+            twist: None,
+            scale: None,
+            rails: vec![SweepRail { sketch: SketchId(lines), curves: vec![PathEntry::OfPathSketch("rail".into())] }],
+            rail_fit: RailFit::Scale,
+            operation: Operation::NewBody,
+            targets: Vec::new(),
+            whole_curves: false,
+        };
+        let sweep = doc.add_feature(kind, None).unwrap();
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+
+        let failure = |call: &str| kernel::ErrorCode { call: call.into(), kind: 1, operation: call.into(), class: "refusal".into() };
+        let refusal =
+            |words: &str, call: &str| DocError::Kernel(kernel::failure::with_code(kernel::KernelError::Failed(words.into()), Some(failure(call))));
+        let mut state = (*model.state()).clone();
+        let tried = std::cell::Cell::new(0);
+        let given = beside_rails(
+            &doc,
+            &BTreeMap::new(),
+            doc.feature(sweep).unwrap(),
+            &mut state,
+            (*model.state()).clone(),
+            refusal("the first", "join"),
+            |_, tools| {
+                tried.set(tried.get() + 1);
+                let volume: f64 = tools.iter().map(|t| kernel::measure(&t.body).unwrap().volume).sum();
+                assert!((volume - 80.0 * PI).abs() < 1e-6, "{volume}");
+                Err(refusal("the second", "cut"))
+            },
+        );
+        assert_eq!(tried.get(), 1);
+        let the_first =
+            |e: &kernel::KernelError| *e == kernel::KernelError::Failed("the first".into()) && kernel::failure::code_for(e) == Some(failure("join"));
+        assert!(matches!(&given, Err(DocError::Kernel(e)) if the_first(e)), "{given:?}");
+    }
 }
