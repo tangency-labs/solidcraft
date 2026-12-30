@@ -349,7 +349,7 @@ fn capture_draft(s: &Session) -> Option<Draft> {
 }
 
 fn base_is_dirty(s: &Session) -> bool {
-    s.document_differs() || s.visibility != s.saved_visibility || s.moved_uncaptured()
+    s.document_differs() || s.visibility_differs() || s.moved_uncaptured()
 }
 
 /// `previous`: the copy this one replaces, whose unchanged import parts are copied as they are
@@ -830,9 +830,16 @@ impl Autosaver {
     /// Autosave now if the design has unsaved changes not written yet (and drop the entry when
     /// nothing is unsaved), waiting for the write. Returns whether it wrote.
     pub fn save(&mut self, s: &Session) -> Result<bool> {
-        self.finish(s, true)?;
+        // A write still running that fails does not stand in for this one, due now.
+        let earlier = self.finish(s, true);
         self.requested = false;
-        let Some(snapshot) = self.begin(s) else { return Ok(false) };
+        let Some(snapshot) = self.begin(s) else {
+            // Nothing more to write. A clean design needs no copy, however the last write ended.
+            if s.is_dirty() {
+                earlier?;
+            }
+            return Ok(false);
+        };
         self.write(s, snapshot)?;
         Ok(true)
     }
@@ -1157,6 +1164,37 @@ mod tests {
         recovered.execute("doc.recover", &json!({"dir": d.join("recovery").to_string_lossy(), "id": id})).unwrap();
         recovered.execute("file.save", &json!({})).unwrap();
         assert!(!recovered.is_dirty());
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// An autosave that failed on its worker, not collected yet when the design is saved or the
+    /// app quits, does not stand in for the write due now.
+    #[test]
+    fn a_save_after_a_failed_background_write_still_brings_the_entry_up_to_date() {
+        let failed_write = |a: &mut Autosaver, s: &Session| {
+            let (tx, done) = std::sync::mpsc::channel();
+            tx.send(Err(EngineError::Other("autosave: the drive is full".into()))).unwrap();
+            a.writing = Some(Writing { source: a.snapshot(s).source, done });
+        };
+        let d = dir("failed-write");
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        let mut a = Autosaver::new(&d, Duration::ZERO).unwrap();
+        assert!(a.save(&s).unwrap());
+
+        // Quitting: the design as it is now is written.
+        s.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5})).unwrap();
+        failed_write(&mut a, &s);
+        assert!(a.save(&s).unwrap());
+        assert_eq!(load(&d, &a.id).unwrap().0.features.len(), s.doc.features.len());
+
+        // Saved to its file: no entry is left to offer at the next launch.
+        s.execute("parameters.add", &json!({"name": "width", "expression": "1 mm"})).unwrap();
+        failed_write(&mut a, &s);
+        s.execute("file.save_as", &json!({"path": d.join("part.sc").to_string_lossy()})).unwrap();
+        assert!(!a.save(&s).unwrap());
+        assert!(!d.join(format!("{}.json", a.id)).exists(), "a saved design has no entry");
+        a.discard();
         fs::remove_dir_all(&d).unwrap();
     }
 
