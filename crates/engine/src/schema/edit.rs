@@ -758,7 +758,7 @@ macro_rules! marker_params {
                 if given("feature") && given("position") {
                     return Err(D::Error::custom(whole("give `feature` or `position`, not both")));
                 }
-                serde_path_to_error::deserialize(&value).map($name).map_err(|e| D::Error::custom(located(&e)))
+                super::path_de::deserialize_value(&value).map($name).map_err(|e| D::Error::custom(located(&e)))
             }
         }
 
@@ -824,6 +824,10 @@ pub struct TimelineDependentsResult {
     pub deleted_with_it: Vec<String>,
     /// The names of the features that work now and would fail without it.
     pub would_fail: Vec<String>,
+    /// The names of the canvases that take their size and place from a sketch that would go. They
+    /// stay in the design, at the size and place set by hand. Left out when none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lost_canvases: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -1050,7 +1054,7 @@ impl<'de> Deserialize<'de> for TimelineInspectParams {
                 o.remove("feature");
             }
         }
-        serde_path_to_error::deserialize(&value).map(TimelineInspectParams).map_err(|e| D::Error::custom(located(&e)))
+        super::path_de::deserialize_value(&value).map(TimelineInspectParams).map_err(|e| D::Error::custom(located(&e)))
     }
 }
 
@@ -1131,6 +1135,10 @@ pub struct FeatureInfo {
     pub suppressed: bool,
     /// Whether the feature is after the history marker, so it is not built.
     pub rolled_back: bool,
+    /// The units of the design. A length in `definition` or `inputs` that is arithmetic without a unit,
+    /// such as `1/4`, is read in them. `timeline.add` takes it, so the length stays the same in a design
+    /// with other units.
+    pub design_units: String,
     /// The fields `timeline.edit`'s `set` changes, with their values now. A fillet's and a
     /// chamfer's always give `tangent_chain`.
     #[schemars(schema_with = "definition_schema")]
@@ -1226,7 +1234,7 @@ pub struct FeatureInput {
     pub param: Option<String>,
     /// Its expression.
     pub expression: String,
-    /// The unit its number is read in.
+    /// The unit its number is read in. Arithmetic without a unit is read in `design_units`.
     pub unit: String,
 }
 
@@ -1627,7 +1635,7 @@ impl<'de> Deserialize<'de> for TimelineUngroupParams {
         {
             o.remove("group");
         }
-        serde_path_to_error::deserialize(&value).map(TimelineUngroupParams).map_err(|e| D::Error::custom(located(&e)))
+        super::path_de::deserialize_value(&value).map(TimelineUngroupParams).map_err(|e| D::Error::custom(located(&e)))
     }
 }
 

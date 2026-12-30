@@ -1,0 +1,42 @@
+{
+  "en": {
+    "ui.finish.own_add": "Add to My List",
+    "ui.finish.own_add_tip": "Keeps the finish typed in the field in this list, for every design.",
+    "ui.finish.own_remove": "Remove from My List"
+  },
+  "ar": {
+    "ui.finish.own_add": "إضافة إلى قائمتي",
+    "ui.finish.own_add_tip": "يحفظ التشطيب المكتوب في الحقل في هذه القائمة لكل التصاميم.",
+    "ui.finish.own_remove": "إزالة من قائمتي"
+  },
+  "de": {
+    "ui.finish.own_add": "Zu meiner Liste hinzufügen",
+    "ui.finish.own_add_tip": "Behält die im Feld eingegebene Oberfläche in dieser Liste, für jede Konstruktion.",
+    "ui.finish.own_remove": "Aus meiner Liste entfernen"
+  },
+  "he": {
+    "ui.finish.own_add": "הוספה לרשימה שלי",
+    "ui.finish.own_add_tip": "שומר את הגימור שהוקלד בשדה ברשימה זו, עבור כל התכנונים.",
+    "ui.finish.own_remove": "הסרה מהרשימה שלי"
+  },
+  "ja": {
+    "ui.finish.own_add": "マイリストに追加",
+    "ui.finish.own_add_tip": "欄に入力した表面仕上げをこのリストに保存し、すべてのデザインで使えるようにします。",
+    "ui.finish.own_remove": "マイリストから削除"
+  },
+  "ko": {
+    "ui.finish.own_add": "내 목록에 추가",
+    "ui.finish.own_add_tip": "입력란에 적은 표면 처리를 이 목록에 보관하여 모든 디자인에서 쓸 수 있게 합니다.",
+    "ui.finish.own_remove": "내 목록에서 제거"
+  },
+  "vi": {
+    "ui.finish.own_add": "Thêm vào danh sách của tôi",
+    "ui.finish.own_add_tip": "Giữ kiểu hoàn thiện bề mặt đã nhập trong ô ở danh sách này, cho mọi thiết kế.",
+    "ui.finish.own_remove": "Xóa khỏi danh sách của tôi"
+  },
+  "zh": {
+    "ui.finish.own_add": "添加到我的列表",
+    "ui.finish.own_add_tip": "将字段中输入的表面处理保留在此列表中，供所有设计使用。",
+    "ui.finish.own_remove": "从我的列表中移除"
+  }
+}

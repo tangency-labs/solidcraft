@@ -1270,6 +1270,7 @@ fn a_view_the_sheet_refuses_names_the_line() {
     let drawn = Drawn {
         tessellation_failure: None,
         hatches: Vec::new(),
+        unhatched: Vec::new(),
         group: Some(Arc::new(Group { object: 7, kind: ObjectKind::View, items })),
         status: Status::Drawn,
         stats: None,
@@ -2666,10 +2667,8 @@ fn a_note_on_the_model_of_an_exploded_view_is_drawn_where_the_view_draws_its_par
         let tips = text_and_tips(group_of(&shown.scene, id)).1;
         assert!(tips.len() == 1 && tips[0].dist(Vec2::new(90.0, 145.0)) < 1e-6, "{id}: {tips:?}");
     }
-    let mut notes = [on_edge, branched, plain];
-    notes.sort_unstable();
     let drawn: Vec<u64> = shown.scene.groups.iter().filter(|g| g.kind == ObjectKind::Note).map(|g| g.object).collect();
-    assert_eq!(drawn, notes);
+    assert_eq!(drawn, [on_edge, branched, plain], "from the top of the sheet down, a leader's tip counted");
     let scene = run(&mut s, "drawing.scene", json!({"sheet": ids::encode(sheet)}));
     assert!(scene.get("out_of_date").is_none(), "{scene}");
     assert!(listed(&mut s, sheet).is_empty(), "nor does the export");
@@ -3109,6 +3108,7 @@ fn a_view_past_the_sheets_records_leaves_out_only_itself() {
         Drawn {
             tessellation_failure: None,
             hatches: Vec::new(),
+            unhatched: Vec::new(),
             group: Some(Arc::new(Group { object: n as u64, kind: ObjectKind::View, items })),
             status: Status::Drawn,
             stats: None,
@@ -3515,6 +3515,7 @@ fn a_views_box_is_what_it_draws() {
         let drawn = Drawn {
             tessellation_failure: None,
             hatches: Vec::new(),
+            unhatched: Vec::new(),
             group: Some(Arc::new(Group { object: 7, kind: ObjectKind::View, items })),
             status: Status::Drawn,
             stats: None,
@@ -3780,6 +3781,7 @@ fn overfill(s: &mut Session, view: u64) -> Drawn {
             why: None,
             tessellation_failure: None,
             hatches: Vec::new(),
+            unhatched: Vec::new(),
             chord_mm: None,
             fonts: Vec::new(),
             holes: Holes::default(),
@@ -3939,7 +3941,7 @@ fn id_in(reply: Value, key: &str) -> u64 {
 
 /// Every kind of group `drawings` draws, on one sheet, paints as the code put them in by hand before
 /// paint bands (#4890): the border, an image, the views by id (shaded, the top view following the
-/// front, each picture inside its view's group), the views' dimension and note by view and id, the
+/// front, each picture inside its view's group), the view's dimension and the note below it, the
 /// sheet's own note, then the title block with its logo. `build` and the provider give the same bytes.
 #[test]
 fn todays_sheets_paint_every_kind_in_the_same_order() {
@@ -3961,12 +3963,10 @@ fn todays_sheets_paint_every_kind_in_the_same_order() {
 
     let mut views = [front, top];
     views.sort_unstable();
-    let mut annotations = [(dimension, ObjectKind::Dimension), (on_front, ObjectKind::Note)];
-    annotations.sort_by_key(|(id, _)| *id);
     let mut expected: Vec<(u64, ObjectKind)> = border(&s, sheet).iter().map(|g| (g.object, g.kind)).collect();
     expected.push((image, ObjectKind::SheetImage));
     expected.extend(views.map(|view| (view, ObjectKind::View)));
-    expected.extend(annotations);
+    expected.extend([(dimension, ObjectKind::Dimension), (on_front, ObjectKind::Note)]);
     expected.extend([(general, ObjectKind::Note), (sheet, ObjectKind::TitleBlock)]);
     let built = built(&s, sheet);
     assert_eq!(built.scene.groups.iter().map(|g| (g.object, g.kind)).collect::<Vec<_>>(), expected);
@@ -4023,8 +4023,8 @@ fn a_sheet_note_paints_over_view_annotations_whatever_order_they_join_in() {
     let lettering = Lettering::of(&s, &d);
     let (text, _) = block_text(record, &lettering, (d.dates, d.prints_as_saved), &[], true).unwrap();
     let (notes, _) = sheet_texts(&s, &d, sheet, &lettering, true);
-    let mut prepared = PreparedBodies::default();
-    let drawn = on.iter().map(|(id, view, centre)| (*id, *centre, draw(&s, &[], &shown, &[], &mut prepared, None, *id, view)));
+    let prepared = PreparedBodies::default();
+    let drawn = on.iter().map(|(id, view, centre)| (*id, *centre, draw(&s, &[], &shown, &[], &prepared, None, *id, view)));
     let mut assembly = assemble_for_test(record, d.projection, &text, &[], &[], drawn).unwrap();
     let frames: BTreeMap<_, _> = assembly.placed.iter().map(|(view, (frame, _))| (*view, *frame)).collect();
     let line_group = |view: u64| on.iter().find(|(id, ..)| *id == view).map(|(_, v, _)| v.line_group.value);
@@ -4034,11 +4034,9 @@ fn a_sheet_note_paints_over_view_annotations_whatever_order_they_join_in() {
     assembly.add_sheet_texts(&notes);
     assembly.add_dimensions(dimensions.iter());
     let (scene, _, objects, ..) = assembly.finish().unwrap();
-    let mut view_annotations = [dimension, on_front];
-    view_annotations.sort_unstable();
     let ours = |object: &u64| [dimension, on_front, note].contains(object);
     let painted: Vec<u64> = scene.groups.iter().map(|g| g.object).filter(ours).collect();
-    assert_eq!(painted, [view_annotations[0], view_annotations[1], note]);
+    assert_eq!(painted, [dimension, on_front, note]);
     assert_eq!(objects.iter().map(|o| o.object).filter(ours).collect::<Vec<_>>(), painted, "objects in paint order");
     let built = built(&s, sheet);
     assert_eq!((bytes(&scene), &objects), (bytes(&built.scene), &built.objects));
@@ -4147,6 +4145,7 @@ fn a_dimension_past_the_scenes_limits_is_left_out_and_says_why() {
     let view = Drawn {
         tessellation_failure: None,
         hatches: Vec::new(),
+        unhatched: Vec::new(),
         group: Some(Arc::new(group(Vec::new()))),
         status: Status::Drawn,
         stats: None,
@@ -4213,6 +4212,7 @@ fn a_perforated_plate_sheet_fits_all_its_diameter_dimensions() {
         why: None,
         tessellation_failure: None,
         hatches: Vec::new(),
+        unhatched: Vec::new(),
         chord_mm: None,
         fonts: Vec::new(),
         holes: Holes::default(),
@@ -4251,6 +4251,7 @@ fn a_perforated_plate_sheet_fits_all_its_diameter_dimensions() {
                 role: Default::default(),
                 last_good: None,
                 from_model: None,
+                tolerance_from: None,
                 first_end: None,
                 second_end: None,
                 extension_from_point: false,
@@ -4266,6 +4267,8 @@ fn a_perforated_plate_sheet_fits_all_its_diameter_dimensions() {
                 number: Some("⌀1.00".into()),
                 label: Some(LabelKind::Diameter),
                 tolerance: None,
+                shows: Default::default(),
+                followed: None,
                 second_line: None,
                 warnings: vec![],
                 members: vec![],
@@ -4332,6 +4335,7 @@ fn dimensions_share_one_font_table_and_one_left_out_adds_nothing() {
     let view = Drawn {
         tessellation_failure: None,
         hatches: Vec::new(),
+        unhatched: Vec::new(),
         group: Some(Arc::new(Group { object: front, kind: ObjectKind::View, items: Vec::new() })),
         status: Status::Drawn,
         stats: None,
@@ -5150,6 +5154,108 @@ fn a_job_beside_the_window_draws_as_a_step_does() {
     assert_eq!((s.doc.to_json(), s.undo.len(), s.revision), (doc, undo, revision));
 }
 
+/// The jobs for every view that can be drawn at the same time as the first one waiting.
+fn begin_together(s: &mut Session) -> Vec<Job> {
+    let first = begin(s).unwrap();
+    std::iter::once(first).chain(std::iter::from_fn(|| begin_beside(s))).collect()
+}
+
+/// `jobs`, each on a thread of its own, all at the same time.
+fn run_together(jobs: Vec<Job>) -> Vec<Done> {
+    let workers: Vec<_> = jobs.into_iter().map(|job| std::thread::spawn(move || job.run())).collect();
+    workers.into_iter().map(|worker| worker.join().unwrap()).collect()
+}
+
+/// Views drawn at the same time (#43319) end at the built sheet, byte for byte, whichever is finished
+/// first, and prepare each body once between them. The ordinate set stands 55 above the front view,
+/// where the top view is drawn: laid out before the page knows the top view's box, it is read again
+/// to keep off it.
+#[test]
+fn views_drawn_at_the_same_time_end_at_the_built_sheet_in_any_order() {
+    for last_first in [false, true] {
+        let (mut s, sheet, [front, _]) = front_and_top();
+        let kind = json!({"ordinate": {"origin": [0, 0, 20], "targets": [[100, 0, 20]], "direction": "horizontal"}});
+        run(&mut s, "drawing.dimension.add", json!({"view": ids::encode(front), "kind": kind, "offset_mm": 55}));
+        s.drawing_scenes = Cache::default();
+        extract(&mut s, sheet).unwrap();
+        let jobs = begin_together(&mut s);
+        assert_eq!(jobs.len(), 2, "both views at once");
+        let mut done = run_together(jobs);
+        if last_first {
+            done.reverse();
+        }
+        for done in done {
+            assert!(finish(&mut s, done));
+        }
+        let end = settled(&mut s, sheet);
+        assert_eq!(bytes(&end.scene), bytes(&built(&s, sheet).scene), "last first: {last_first}");
+        assert_eq!(s.drawing_scenes.projections, 2, "neither view is drawn again");
+        assert_eq!(end.views.iter().filter_map(|view| view.stats).map(|stats| stats.prepared).sum::<usize>(), 1, "the block, once");
+        assert!(s.drawing_scenes.prepared.as_ref().is_some_and(|prepared| !prepared.holds_meshes()), "the meshes go once no view waits");
+    }
+}
+
+/// The window starts a view while another prepares its bodies without waiting for it: a wait here
+/// would hang the test.
+#[test]
+fn starting_a_view_beside_another_never_waits_for_it() {
+    let (mut s, sheet, _) = front_and_top();
+    extract(&mut s, sheet).unwrap();
+    let first = begin(&mut s).unwrap();
+    let prepared = s.drawing_scenes.prepared.clone().unwrap();
+    assert!(prepared.while_preparing(|| begin_beside(&mut s)).is_some());
+    drop(first);
+}
+
+/// A model change drops every view being drawn, and no view of the new model starts beside one of the
+/// old. The sheet then ends at the new model's, with the bodies prepared for the old one carried over.
+#[test]
+fn a_model_change_drops_every_view_drawn_at_the_same_time() {
+    let (mut s, sheet, _) = front_and_top();
+    extract(&mut s, sheet).unwrap();
+    let jobs = begin_together(&mut s);
+    assert_eq!(jobs.len(), 2);
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 40, "corner": [0, 0, 0], "body_name": "Post", "operation": "new"}));
+    extract(&mut s, sheet).unwrap();
+    assert!(begin_beside(&mut s).is_none(), "nothing starts beside views of the old model");
+    for done in run_together(jobs) {
+        assert!(!finish(&mut s, done));
+    }
+    let jobs = begin_together(&mut s);
+    assert_eq!(jobs.len(), 2);
+    for done in run_together(jobs) {
+        assert!(finish(&mut s, done));
+    }
+    let end = settled(&mut s, sheet);
+    assert_eq!(bytes(&end.scene), bytes(&built(&s, sheet).scene));
+    assert_eq!(end.views.iter().filter_map(|view| view.stats).map(|stats| stats.prepared).sum::<usize>(), 1, "the post alone");
+}
+
+/// What makes bodies of its own, a section, isn't started beside other views, nor is one of two views
+/// that look the same way, a view and its detail, beside the other: each waits for [`begin`]. Nothing
+/// starts beside nothing. The views are drawn in the order of their ids, which differ in each run.
+#[test]
+fn a_section_and_a_detail_wait_for_their_turn() {
+    let (mut s, sheet, [front, top]) = front_and_top();
+    let region = json!({"circle": {"centre": [50.0, 10.0], "radius": 6.0}});
+    let made = run(&mut s, "drawing.view.detail", json!({"parent": ids::encode(front), "boundary": region, "place": {"at": [300.0, 200.0]}}));
+    let detail = ids::decode(made["view"].as_str().unwrap()).unwrap();
+    let section = add_full_section(&mut s, front, 50.0);
+    s.drawing_scenes = Cache::default();
+    extract(&mut s, sheet).unwrap();
+    assert!(begin_beside(&mut s).is_none());
+    let jobs = begin_together(&mut s);
+    let views: Vec<u64> = jobs.iter().filter_map(Job::view).collect();
+    assert!(views.contains(&top), "{views:?}");
+    assert!(views.contains(&front) != views.contains(&detail), "one of the two: {views:?}");
+    assert!(!views[1..].contains(&section), "{views:?}");
+    for done in run_together(jobs) {
+        assert!(finish(&mut s, done));
+    }
+    assert_eq!(bytes(&settled(&mut s, sheet).scene), bytes(&built(&s, sheet).scene));
+    assert_eq!(s.drawing_scenes.projections, 4);
+}
+
 /// A sheet's views drawn beside the window prepare each body for exact lines once between them, as
 /// a built sheet's do (#25781): the front view's job prepares the block and lends it to the top
 /// view's, and each has `hlr` draw its own scene. Once no view waits the meshes go and the rest
@@ -5847,10 +5953,10 @@ fn notes_are_drawn_on_the_sheet_and_on_their_views() {
         .map(|g| (g.object, g.kind))
         .skip_while(|(_, k)| matches!(k, ObjectKind::DrawingBorder | ObjectKind::View))
         .collect();
-    let mut on_view = vec![(dimension, ObjectKind::Dimension), (field, ObjectKind::Note), (edge, ObjectKind::Note)];
-    on_view.sort_by_key(|(id, _)| *id);
-    on_view.push((general, ObjectKind::Note));
-    assert_eq!(after_views, on_view);
+    // The views' own from the top of the sheet down (the edge's leader reaches up to the view), then the sheet's.
+    let from_the_top = [dimension, edge, field, general];
+    let kinds = [ObjectKind::Dimension, ObjectKind::Note, ObjectKind::Note, ObjectKind::Note];
+    assert_eq!(after_views, from_the_top.into_iter().zip(kinds).collect::<Vec<_>>());
     assert_eq!(text_and_tips(group_of(&built.scene, field)), (vec!["Sheet 1 of 1".to_string()], Vec::new()));
     assert_eq!(text_and_tips(group_of(&built.scene, general)).0, vec!["General note".to_string()]);
     // The front view at 1:2 centred at (150, 150) on the block's middle (50, 10): its bottom edge's
@@ -8990,6 +9096,7 @@ fn a_views_sketch_holding_anything_but_strokes_is_refused_and_says_why() {
         why: None,
         tessellation_failure: None,
         hatches: Vec::new(),
+        unhatched: Vec::new(),
         chord_mm: None,
         fonts: Vec::new(),
         holes: Holes::default(),
@@ -9190,6 +9297,7 @@ fn sheet_sketch_assembly_budget_names_only_the_excluded_sketch_and_can_recover()
     let view = Drawn {
         tessellation_failure: None,
         hatches: Vec::new(),
+        unhatched: Vec::new(),
         group: Some(Arc::new(group(10, ObjectKind::View, left - 12))),
         status: Status::Drawn,
         stats: None,
@@ -12679,6 +12787,7 @@ fn assemble_compacts_real_views_only_when_sheet_exceeds_record_limit() {
             why: None,
             tessellation_failure: None,
             hatches: Vec::new(),
+            unhatched: Vec::new(),
             chord_mm: Some(CHORD_MM),
             fonts: Vec::new(),
             holes: Holes::default(),
@@ -12748,6 +12857,7 @@ fn a_flat_views_perforation_gives_way_to_the_sheets_other_views() {
         why: None,
         tessellation_failure: None,
         hatches: Vec::new(),
+        unhatched: Vec::new(),
         chord_mm: Some(CHORD_MM),
         fonts: Vec::new(),
         holes,
@@ -13280,6 +13390,8 @@ mod dropped_view_jobs {
         if let Worked::View(view) = &mut done.0 {
             (view.prepared, view.section_prepared) = (None, None);
         }
+        // The sheet holds them too since views share them (#43319).
+        s.drawing_scenes.prepared = None;
         finish(s, done)
     }
 
