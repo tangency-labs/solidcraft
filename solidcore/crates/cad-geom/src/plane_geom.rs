@@ -40,6 +40,18 @@ impl DirectedWall {
         })
     }
 
+    /// The ends of the segment the wall starts from.
+    #[must_use]
+    pub fn line(&self) -> [Vec3; 2] {
+        [Vec2::ZERO, self.end].map(|at| self.plane.to_world(at))
+    }
+
+    /// The unit direction of the travel.
+    #[must_use]
+    pub fn along(&self) -> Vec3 {
+        self.start.normal()
+    }
+
     /// Draft about the original sketch line, against the specified travel.
     #[must_use]
     pub fn draft_section(&self) -> crate::extrude::WallSection {
@@ -74,7 +86,7 @@ impl DirectedWall {
         // Square to the travel in the plane of the wall, out of it at the end of the run.
         let square = Vec2::new(self.step.y, -self.step.x);
         WallPlanes {
-            along: self.start.normal(),
+            along: self.along(),
             planes: [
                 (WallFace::Start, out(Vec2::ZERO, Vec2::new(0.0, -1.0))),
                 (WallFace::Far, out(self.step * travel, Vec2::new(0.0, 1.0))),
