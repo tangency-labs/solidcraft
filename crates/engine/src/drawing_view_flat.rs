@@ -14,7 +14,7 @@ use serde_json::Value;
 use solidcraft_doc::drawing::view::{FlatOf, QuarterTurn, turn_sin_cos};
 use solidcraft_geom::Aabb2;
 use solidcraft_geom::drawing_view::ViewFrame;
-use solidcraft_geom::paper::line::{LineGroup, Pen, Pens};
+use solidcraft_geom::paper::line::{LineGroup, LineKind, Pen, Pens};
 use solidcraft_geom::paper::text::Font;
 use solidcraft_geom::paper::{Dashes, Group, Item, ObjectKind};
 use solidcraft_geom::prelude::*;
