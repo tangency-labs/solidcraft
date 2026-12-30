@@ -2322,14 +2322,19 @@ pub fn run() -> eframe::Result {
     // graphics driver again (#24655).
     let tracked = control_port.is_none() && !beside;
     let previous_failed = failed_starts > 0 || after_driver_loss;
-    let failed_here = previous_failed && control_port.is_none();
+    // A launch beside another one is judged as that one is, though it is not tracked itself.
+    let judged = control_port.is_none();
     let safe_build = format!("{} {}|{}", solidcraft_ui_egui::help::VERSION, solidcraft_ui_egui::help::commit(), gpu_probe::drivers_fingerprint());
     let safe_graphics = match backend_path_for_safe.as_ref() {
         Some(path) if beside => match startup::read_safe_graphics(path) {
             Ok(mut record) => {
                 record.for_build(&safe_build);
-                let reason = record.beside(failed_here, safe_mode);
-                if let Some(reason) = reason {
+                let reason = record.beside(previous_failed, judged, safe_mode);
+                if reason == Some(startup::SafeGraphicsReason::Failed) && !previous_failed {
+                    log::warn!(
+                        "graphics: safe graphics mode, as the launch still starting beside this one after a failure; drawing on the software renderer"
+                    );
+                } else if let Some(reason) = reason {
                     log::warn!(
                         "graphics: {}; drawing on the software renderer",
                         startup::safe_graphics_why(reason, record.failures, failed_starts, after_driver_loss)
@@ -2339,7 +2344,7 @@ pub fn run() -> eframe::Result {
             }
             Err(reason) => {
                 log::warn!("graphics: safe graphics record not read: {reason}");
-                (safe_mode || failed_here).then_some(startup::SafeGraphicsReason::Failed)
+                (safe_mode || (judged && previous_failed)).then_some(startup::SafeGraphicsReason::Failed)
             }
         },
         Some(path) => match startup::update_safe_graphics(path, |record| {

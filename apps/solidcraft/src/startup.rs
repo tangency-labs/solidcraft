@@ -489,11 +489,12 @@ impl SafeGraphics {
 
     /// Why a launch beside one that is still starting is in safe graphics mode, or `None` for full
     /// graphics. The record is the other launch's and stays as it is: when a failure put that launch
-    /// in safe graphics mode, the same failure puts this one there.
-    pub fn beside(&self, previous_failed: bool, forced: bool) -> Option<SafeGraphicsReason> {
+    /// in safe graphics mode, the same failure puts this one there, unless its outcome does not count (`tracked`, as in
+    /// [`Self::begin`]).
+    pub fn beside(&self, previous_failed: bool, tracked: bool, forced: bool) -> Option<SafeGraphicsReason> {
         if self.sticky {
             Some(SafeGraphicsReason::Sticky)
-        } else if previous_failed || (self.last_safe && self.failures > 0) {
+        } else if tracked && (previous_failed || (self.last_safe && self.failures > 0)) {
             Some(SafeGraphicsReason::Failed)
         } else {
             forced.then_some(SafeGraphicsReason::Asked)
@@ -1666,11 +1667,11 @@ mod tests {
     fn safe_graphics_beside_a_launch_still_starting_is_full_unless_there_is_a_reason() {
         let mut record = SafeGraphics::default();
         assert_eq!(record.begin(false, true, false), None);
-        assert_eq!(record.beside(false, false), None, "the trial under way is no failure");
-        assert_eq!(record.beside(true, false), Some(SafeGraphicsReason::Failed));
-        assert_eq!(record.beside(false, true), Some(SafeGraphicsReason::Asked));
+        assert_eq!(record.beside(false, true, false), None, "the trial under way is no failure");
+        assert_eq!(record.beside(true, true, false), Some(SafeGraphicsReason::Failed));
+        assert_eq!(record.beside(false, true, true), Some(SafeGraphicsReason::Asked));
         record.sticky = true;
-        assert_eq!(record.beside(false, false), Some(SafeGraphicsReason::Sticky));
+        assert_eq!(record.beside(false, true, false), Some(SafeGraphicsReason::Sticky));
     }
 
     /// A launch that died after its window was up leaves no marker, only its trial, which the next
@@ -1680,11 +1681,12 @@ mod tests {
         let mut record = SafeGraphics::default();
         assert_eq!(record.begin(false, true, false), None);
         assert_eq!(record.begin(false, true, false), Some(SafeGraphicsReason::Failed));
-        assert_eq!(record.beside(false, false), Some(SafeGraphicsReason::Failed));
+        assert_eq!(record.beside(false, true, false), Some(SafeGraphicsReason::Failed));
+        assert_eq!(record.beside(true, false, false), None, "a launch driven by a tool is not judged, as in `begin`");
         // Safe graphics only asked for, with no failure behind it, is for that one launch.
         let mut asked = SafeGraphics { next: true, ..Default::default() };
         assert_eq!(asked.begin(false, true, false), Some(SafeGraphicsReason::Asked));
-        assert_eq!(asked.beside(false, false), None);
+        assert_eq!(asked.beside(false, true, false), None);
     }
 
     #[test]
