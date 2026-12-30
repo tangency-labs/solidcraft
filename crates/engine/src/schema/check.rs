@@ -490,8 +490,11 @@ pub(crate) fn reword_raw_serde(contract: Option<&dyn Contract>, p: &Value, msg: 
 /// What is wrong with `params` for the command `id` by its typed contract: the issues a call gets
 /// at [`ParamCheck::Warn`] (the first is the refusal at [`ParamCheck::Strict`]). None for a
 /// command without a contract, or an id the registry lacks (a runner in another process may be
-/// another version).
+/// another version). A named selection given in place of edges or faces is one pick here: the
+/// command's own type never sees the name (`cmd::given_selection`).
 pub fn issues(id: &str, params: &Value) -> Vec<Issue> {
+    let picked = crate::cmd::as_if_picked(id, params);
+    let params = picked.as_ref().unwrap_or(params);
     crate::cmd::find_command(id).and_then(|c| c.contract).map(|c| c.check(params)).unwrap_or_default()
 }
 

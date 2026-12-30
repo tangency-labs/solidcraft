@@ -9954,6 +9954,21 @@ fn call_command_checks_params_then_runs() {
     assert!(refused.to_string().contains("call it on its own"), "{refused}");
 }
 
+/// A command that takes a named selection in place of faces or edges, as its description says,
+/// takes it here too (#40203): the block 10 x 20 x 30 grows by 2 at its top.
+#[test]
+fn call_command_takes_a_named_selection_in_place_of_faces() {
+    let mut s = core_server();
+    let call = |s: &mut _, id: &str, params: Value| tool(s, "call_command", json!({"id": id, "params": params}));
+    call(&mut s, "solid.box", json!({"length": 10, "width": 20, "height": 30, "body_name": "Block"}));
+    call(&mut s, "named_selection.save", json!({"name": "Top", "items": [{"type": "face", "body": "Block", "point": [5, 10, 30]}]}));
+    call(&mut s, "solid.offset_face", json!({"faces": {"selection": "Top"}, "distance": 2}));
+    let grown = volume(&mut s);
+    assert!((grown - 6_400.0).abs() < 1e-6, "{grown}");
+    let typo = raw_tool(&mut s, "call_command", json!({"id": "solid.offset_face", "params": {"faces": {"selection": "Top"}, "distnce": 2}}));
+    assert!(typo["result"]["content"][0]["text"].as_str().unwrap().contains("distnce"), "{typo}");
+}
+
 /// At the default `--param-check off`, a `batch` step is checked against its command's schema
 /// before anything runs, as `call_command` checks a call: a key the command doesn't take would
 /// otherwise be dropped. A `solid.box` cut given `centred: true` and `corner` (the keys a box

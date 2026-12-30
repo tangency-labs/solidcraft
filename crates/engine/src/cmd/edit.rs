@@ -3648,7 +3648,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     // Picks sent for a feature that follows a named selection are picks from now on; without new
     // ones, ending the link keeps those it has, by the names they have.
     if f.pick_selection.is_some() {
-        if nf.kind.linkable_picks() != f.kind.linkable_picks() || ["edges", "faces", "body"].iter().any(|path| sets_path(set, path)) {
+        if nf.kind.linkable_picks() != f.kind.linkable_picks() || super::linked_picks::repicks(&f, |path| sets_path(set, path)) {
             nf.pick_selection = None;
         } else if nf.pick_selection.is_none() {
             s.flush_deferred_edits();

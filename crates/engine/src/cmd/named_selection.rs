@@ -450,7 +450,7 @@ fn update(s: &mut Session, p: &Value) -> Result<Value> {
             let named = |it: &Value| Some((it.get("type")?.clone(), it.get("body")?.clone(), it.get("name")?.clone()));
             named(a).map_or_else(|| selected_as(s, a) == selected_as(s, b), |a| named(b) == Some(a))
         };
-        items.retain(|it| !held.iter().any(|old| old.get("gone").is_none() && same(old, it)));
+        items.retain(|it| !held.iter().any(|old| old.get("gone").and_then(Value::as_bool) != Some(true) && same(old, it)));
         items.splice(0..0, held);
         if items.len() > MAX_ITEMS {
             return Err(bad(cmd, format!("a named selection holds at most {MAX_ITEMS} items")));

@@ -12416,6 +12416,9 @@ fn dialog_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, S
 }
 
 fn dialog_commands_for(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(String, Value)>, String> {
+    if let Some(why) = crate::dialogs_linked_picks::nothing_there(d) {
+        return Err(why);
+    }
     let mut cmds = feature_commands(app, d, preview)?;
     crate::dialogs_linked_picks::send_with(d, &mut cmds);
     if d.reverse {
@@ -16145,7 +16148,7 @@ fn saved_path(s: &Session, component: u64, at: Vec3, name: &Option<String>) -> V
 pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dialog> {
     // The form is filled from the feature: nothing in it is the user's pick yet (#33362).
     let mut d = for_feature_filled(app, id, marker)?;
-    d.linked_picks = app.session.doc.feature(id).and_then(|f| f.pick_selection.clone());
+    d.linked_picks = app.session.doc.feature(id).and_then(|f| f.pick_selection.clone()).filter(|name| !name.is_empty());
     d.profiles_picked_in.clear();
     d.default_material = app.session.doc.feature(id).map(|feature| default_material_of(app, feature)).unwrap_or_default();
     Some(d)
@@ -16519,7 +16522,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             let lost = solidcraft_engine::doc::lost_blend_picks(&s.doc, &s.model.state_before(f.id), &f).unwrap_or_default();
             d.missing_edges = lost.iter().filter_map(|i| edges.get(*i).map(|p| p.0)).collect();
             // A named selection's edges that are gone are skipped, and found again if they return.
-            if f.pick_selection.is_some() {
+            if f.pick_selection.as_ref().is_some_and(|name| !name.is_empty()) {
                 d.missing_edges.clear();
             }
             if !d.missing_edges.is_empty() {

@@ -1502,9 +1502,9 @@ fn build_to(
         let frozen_faces = frozen_faces_at_feat.get(feat_index).unwrap_or(&empty_frozen_faces);
         let frozen_info = frozen_info_at_feat.get(feat_index).unwrap_or(&empty_frozen_info);
         let frozen_body_imports: BTreeMap<String, u64> = frozen_info.iter().map(|(body, info)| (body.clone(), info.import_id)).collect();
-        let mut f = old.clone();
-        // A named selection holds the original's edges: the copy has them as normal picks.
-        f.pick_selection = None;
+        // A named selection holds the original's edges or faces: the copy has them as normal picks.
+        let mut f =
+            if old.pick_selection.is_some() { solidcraft_doc::without_link(source, &origin.model.state_before(old.id), old) } else { old.clone() };
         if origin.other_design {
             super::clipboard_foreign::freeze_bolt(source, &mut f);
         }

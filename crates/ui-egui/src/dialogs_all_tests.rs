@@ -8483,3 +8483,112 @@ fn command_registry_requires_classified_tool_modes_and_inputs() {
         eprintln!("Viewport registration: {note}");
     }
 }
+
+/// A block 40 x 30 x 20 with the named selection "Set" of `items` on it, and `command`'s window.
+fn window_with_selection(items: Value, command: &str) -> Harness {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Block"})).unwrap();
+    h.app.run("named_selection.save", json!({"name": "Set", "items": items})).unwrap();
+    h.app.dialog = Dialog::for_command(&h.app, command);
+    h.frames(2);
+    h
+}
+
+fn on_block(kind: &str, points: &[[f64; 3]]) -> Value {
+    points.iter().map(|p| json!({"type": kind, "body": "Block", "point": p})).collect()
+}
+
+/// The points picked in the first row of the open window, to a thousandth.
+fn first_row(h: &Harness) -> Vec<[f64; 3]> {
+    let points = h.app.dialog.as_ref().unwrap().inputs[0].items.iter().map(|x| match x {
+        Sel::Edge { point, .. } | Sel::Face { point, .. } => [point.x, point.y, point.z].map(|x| (x * 1e3).round() / 1e3 + 0.0),
+        other => panic!("{other:?}"),
+    });
+    points.collect()
+}
+
+fn link_of(h: &Harness) -> Option<&str> {
+    h.app.dialog.as_ref().unwrap().linked_picks.as_deref()
+}
+
+const TOP_FRONT: [f64; 3] = [20.0, 0.0, 20.0];
+const TOP_BACK: [f64; 3] = [20.0, 30.0, 20.0];
+
+/// A click on a named selection in the Browser fills an empty first row (#40203) and leaves picks
+/// made before as they are; the window's own menu still takes the selection.
+#[test]
+fn a_click_on_a_named_selection_replaces_no_picks() {
+    for (command, kind, own, set) in
+        [("solid.fillet", "edge", [0.0, 15.0, 20.0], TOP_FRONT), ("solid.shell", "face", [40.0, 15.0, 10.0], [20.0, 15.0, 20.0])]
+    {
+        let mut h = window_with_selection(on_block(kind, &[set]), command);
+        let click = |h: &mut Harness| crate::dialogs_linked_picks::clicked(&h.app.session, h.app.dialog.as_mut().unwrap(), "Set");
+        click(&mut h);
+        assert_eq!((link_of(&h), first_row(&h)), (Some("Set"), vec![set]), "{command}: the empty row takes it");
+        h.app.run("select.set", json!({"items": on_block(kind, &[own])})).unwrap();
+        h.app.dialog = Dialog::for_command(&h.app, command);
+        assert_eq!(first_row(&h), [own], "{command}");
+        click(&mut h);
+        assert_eq!((link_of(&h), first_row(&h)), (None, vec![own]), "{command}: the picks stay");
+    }
+}
+
+/// While a window takes its picks from a named selection, the window follows what happens to the
+/// selection: other items, another name, and its end, which leaves the picks. Unlink leaves those
+/// the selection has now, also after a change that no command of the window made.
+#[test]
+fn an_open_window_follows_its_named_selection() {
+    let mut h = window_with_selection(on_block("edge", &[TOP_FRONT]), "solid.chamfer");
+    h.app.dialog.as_mut().unwrap().link_picks(&h.app.session, "Set");
+    h.app.run("named_selection.update", json!({"selection": "Set", "items": on_block("edge", &[TOP_FRONT, TOP_BACK])})).unwrap();
+    assert_eq!((link_of(&h), first_row(&h)), (Some("Set"), vec![TOP_FRONT, TOP_BACK]));
+    h.app.run("named_selection.rename", json!({"selection": "Set", "name": "Rim"})).unwrap();
+    h.frames(2);
+    assert_eq!((link_of(&h), first_row(&h)), (Some("Rim"), vec![TOP_FRONT, TOP_BACK]));
+    let changed = json!({"selection": "Rim", "items": on_block("edge", &[TOP_BACK])});
+    h.app.session.execute("named_selection.update", &changed).unwrap();
+    crate::dialogs_linked_picks::unlink(&h.app.session, h.app.dialog.as_mut().unwrap());
+    assert_eq!((link_of(&h), first_row(&h)), (None, vec![TOP_BACK]));
+
+    h.app.dialog.as_mut().unwrap().link_picks(&h.app.session, "Rim");
+    h.app.run("named_selection.delete", json!({"selection": "Rim"})).unwrap();
+    assert_eq!((link_of(&h), first_row(&h)), (None, vec![TOP_BACK]));
+
+    // An undo of the save takes the selection away without a word to the window.
+    h.app.run("named_selection.save", json!({"name": "Again", "items": on_block("edge", &[TOP_FRONT])})).unwrap();
+    h.app.dialog.as_mut().unwrap().link_picks(&h.app.session, "Again");
+    h.app.session.execute("edit.undo", &json!({})).unwrap();
+    h.frames(2);
+    assert_eq!((link_of(&h), first_row(&h)), (None, vec![TOP_FRONT]));
+}
+
+/// A window whose named selection has no face in the model says that, not to select faces, which
+/// its row refuses.
+#[test]
+fn a_window_whose_named_selection_is_gone_says_so() {
+    let mut h = window_with_selection(on_block("face", &[[20.0, 15.0, 20.0]]), "solid.shell");
+    h.app.run("solid.shell", json!({"faces": {"selection": "Set"}, "thickness": 2})).unwrap();
+    let id = h.app.session.doc.find_feature("Shell1").unwrap().id;
+    let mut d = for_feature(&h.app, id, None).unwrap();
+    assert_eq!(d.linked_picks.as_deref(), Some("Set"));
+    d.inputs[0].items.clear();
+    let why = dialog_commands(&h.app, &d).unwrap_err();
+    assert_eq!(why, tr!("ui.faces_linked_gone", name = "Set").to_string());
+}
+
+/// A chamfer whose selection was deleted while its edge was gone opens with no named selection, and
+/// lists the edge it lost as one with picked edges does.
+#[test]
+fn a_chamfer_with_an_ended_link_lists_its_lost_edge() {
+    let mut h = window_with_selection(on_block("edge", &[TOP_BACK]), "solid.chamfer");
+    h.app.dialog = None;
+    h.app.run("solid.box", json!({"length": 40, "width": 10, "height": 10, "corner": [0, 20, 10], "operation": "cut", "name": "Step"})).unwrap();
+    h.app.run("timeline.suppress", json!({"feature": "Step", "suppressed": true})).unwrap();
+    h.app.run("solid.chamfer", json!({"edges": {"selection": "Set"}, "distance": 2, "name": "Bevel"})).unwrap();
+    h.app.run("timeline.suppress", json!({"feature": "Step", "suppressed": false})).unwrap();
+    h.app.run("named_selection.delete", json!({"selection": "Set"})).unwrap();
+    let id = h.app.session.doc.find_feature("Bevel").unwrap().id;
+    let d = for_feature(&h.app, id, None).unwrap();
+    assert_eq!(d.linked_picks, None);
+    assert_eq!((d.inputs[0].items.len(), d.missing_edges.len()), (0, 1));
+}

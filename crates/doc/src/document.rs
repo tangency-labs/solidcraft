@@ -7806,7 +7806,8 @@ pub struct Feature {
     /// kinds can have one: [`FeatureKind::linkable_picks`]. The feature holds the edges or faces
     /// themselves as it holds picked ones, so it builds without reading the selection; a change of
     /// the selection gives it new ones. With a link, one that is gone is skipped with a warning
-    /// instead of failing the feature. `None`: picked one by one, as in every design saved before.
+    /// instead of failing the feature. An empty name is a link that ended while none of them was
+    /// there ([`crate::without_link`]). `None`: picked one by one, as in every design saved before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pick_selection: Option<String>,
     /// Persistent names of the faces at the feature's face points (`FeatureKind::face_points`).
@@ -11301,7 +11302,7 @@ impl Document {
         // A link to a named selection the design hasn't got leaves the edges or faces as normal picks.
         let Document { features, named_selections, .. } = &mut d;
         for f in features.iter_mut() {
-            f.pick_selection.take_if(|name| !named_selections.iter().any(|x| x.name == *name));
+            drop_missing_link(f, named_selections);
         }
         // A design from elsewhere may nest groups too deep, loop, or name things that are gone.
         if let Some((groups, order)) = d.browser_pruned() {
@@ -11748,7 +11749,7 @@ impl Document {
             }
         }
         // A link to a named selection this design hasn't got leaves the edges or faces as normal picks.
-        f.pick_selection.take_if(|name| !self.named_selections.iter().any(|x| x.name == *name));
+        drop_missing_link(&mut f, &self.named_selections);
         let id = f.id;
         self.next_id = self.next_id.max(id.saturating_add(1));
         self.params.extend(params.into_iter().map(|p| Param { model: true, ..p }));
@@ -12789,6 +12790,12 @@ impl Document {
         }
         Ok(report)
     }
+}
+
+/// End the link of `f` to a named selection that is not in `selections`. An empty name links to
+/// none and stays (`Feature::pick_selection`).
+fn drop_missing_link(f: &mut Feature, selections: &[NamedSelection]) {
+    f.pick_selection.take_if(|name| !name.is_empty() && !selections.iter().any(|x| x.name == *name));
 }
 
 /// A circle's or ellipse's radius, which a linked one keeps as a constant (other curves: none).

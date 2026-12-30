@@ -38086,6 +38086,10 @@ fn replay_planned(
             continue;
         }
         let placements_per_copy = produced.as_ref().and_then(|(_, count)| placement_count.checked_div(*count)).unwrap_or(0);
+        // One that found none of its named selection's picks changed nothing, and nor do its copies.
+        if linked_picks::found_none(st, src) {
+            continue;
+        }
         // A chamfer replacement needs the original three named faces, not a copied edge.
         if matches!(&src.kind, FeatureKind::Fillet { style: crate::FilletStyle::AcrossChamfer, .. }) {
             return Err(DocError::Invalid("cannot pattern or mirror a fillet that replaces a chamfer".into()));
@@ -38317,6 +38321,8 @@ fn replay_planned(
             // original found more or fewer faces than it saved (`with_named_face_points`): the
             // copies offset the faces it found, as it did (#29170).
             let picked = match st.named_faces.get(&src.id) {
+                // Of a named selection's faces it found those that are there, however their names are read.
+                Some(found) if src.pick_selection.is_some() => found.clone(),
                 Some(found) if !src.plain_face_names && !src.piece_face_names && found.len() != saved.len() => found.clone(),
                 _ => saved,
             };
@@ -39529,7 +39535,7 @@ use edge_picks::lost_surface_picks;
 pub use edge_picks::{extend_picks_now, picks_to_keep};
 #[path = "eval_linked_picks.rs"]
 mod linked_picks;
-pub use linked_picks::{LinkablePicks, later_maker, picks_still_there};
+pub use linked_picks::{LinkablePicks, later_maker, without_link};
 #[path = "eval_surface.rs"]
 mod surface;
 pub use surface::boundary_notice;

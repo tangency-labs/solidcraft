@@ -1,6 +1,6 @@
 //! The edges or faces of a window's first row from a named selection (#40203): the row that chooses
-//! one, as a click on it in the Browser does, what the first row shows meanwhile, and Unlink, which
-//! leaves them as normal picks.
+//! one, as a click on it in the Browser does while the first row is empty, what that row shows
+//! meanwhile, and Unlink, which leaves them as normal picks.
 
 use serde_json::{Map, Value, json};
 use solidcraft_engine::Session;
@@ -76,11 +76,45 @@ pub(crate) fn refuses_pick(d: &mut Dialog) -> bool {
     refused
 }
 
-/// Take the named selection clicked in the Browser, when the window's first row can.
+/// Take the named selection clicked in the Browser, when the window's first row can and has no
+/// picks yet: a click replaces none ([`row`] does, where it is asked to).
 pub(crate) fn clicked(s: &Session, d: &mut Dialog, name: &str) {
-    if choices(s, d).contains(&name) {
+    let empty = d.linked_picks.is_none() && d.inputs.first().is_some_and(|input| input.items.is_empty()) && d.missing_edges.is_empty();
+    if empty && choices(s, d).contains(&name) {
         d.link_picks(s, name);
     }
+}
+
+/// Named selection `old` was updated or renamed, and is `name` now: a window that takes its picks
+/// from it shows those it has now, under that name.
+pub(crate) fn changed(s: &Session, d: &mut Dialog, old: &str, name: &str) {
+    if d.linked_picks.as_deref() == Some(old) {
+        d.link_picks(s, name);
+    }
+}
+
+/// Leave the picks as normal ones: those the selection has now, or the last ones shown where the
+/// design has it no more.
+pub(crate) fn unlink(s: &Session, d: &mut Dialog) {
+    let Some(name) = d.linked_picks.take() else { return };
+    if s.doc.named_selections.iter().any(|x| x.name == name) {
+        d.link_picks(s, &name);
+        d.linked_picks = None;
+    }
+    d.pick_refused = None;
+}
+
+/// Why OK can't run a window whose selection has nothing in the model here. A fillet or chamfer
+/// can: it changes nothing until an edge is back.
+pub(crate) fn nothing_there(d: &Dialog) -> Option<String> {
+    let name = d.linked_picks.as_deref()?;
+    if matches!(d.kind, Kind::Fillet { .. }) || d.inputs.first().is_none_or(|input| !input.items.is_empty()) {
+        return None;
+    }
+    Some(match takes(d)? {
+        LinkablePicks::Edges => tr!("ui.edges_linked_gone", name = name).to_string(),
+        LinkablePicks::Faces => tr!("ui.faces_linked_gone", name = name).to_string(),
+    })
 }
 
 /// Choose the named selection the picks come from, shown while the design has one the window can
@@ -90,6 +124,10 @@ pub(crate) fn row(s: &Session, d: &mut Dialog, host: &mut impl ToolBody) {
         d.linked_picks = None;
         return;
     };
+    // An undo can take the selection away, or its name.
+    if d.linked_picks.as_ref().is_some_and(|name| !s.doc.named_selections.iter().any(|x| x.name == *name)) {
+        unlink(s, d);
+    }
     let names = choices(s, d);
     if names.is_empty() && d.linked_picks.is_none() {
         return;
@@ -100,19 +138,18 @@ pub(crate) fn row(s: &Session, d: &mut Dialog, host: &mut impl ToolBody) {
     };
     let options: Vec<&str> = std::iter::once(picked).chain(names.iter().copied()).collect();
     let now = d.linked_picks.as_deref().and_then(|name| names.iter().position(|x| *x == name)).map_or(0, |i| i + 1);
-    let (mut chosen, mut unlink) = (now, false);
+    let (mut chosen, mut ends) = (now, false);
     let mut fields = vec![Field::choice("pick_selection", label, &mut chosen, &options).target("dialog:pick_selection").with_help(tip)];
     if d.linked_picks.is_some() {
         fields.push(
-            Field::action("unlink_picks", tr!("ui.picks_unlink"), true, &mut unlink)
+            Field::action("unlink_picks", tr!("ui.picks_unlink"), true, &mut ends)
                 .target("dialog:unlink_picks")
                 .with_help(tr!("ui.picks_unlink_tip")),
         );
     }
     render(host, fields);
-    if unlink || (chosen != now && chosen == 0) {
-        d.linked_picks = None;
-        d.pick_refused = None;
+    if ends || (chosen != now && chosen == 0) {
+        unlink(s, d);
     } else if chosen != now
         && let Some(name) = names.get(chosen.saturating_sub(1))
     {

@@ -98,8 +98,7 @@ fn contract_refusal(index: usize, id: &str, step: &Value) -> Option<Refusal> {
         });
     }
     let params = step.get("params").unwrap_or(&Value::Null);
-    let picked = crate::cmd::as_if_picked(id, params);
-    let first = crate::schema::issues(id, picked.as_ref().unwrap_or(params)).into_iter().next()?;
+    let first = crate::schema::issues(id, params).into_iter().next()?;
     Some(Refusal { index, command: Some(id.to_string()), error: crate::params::bad(id, first.message).to_string() })
 }
 

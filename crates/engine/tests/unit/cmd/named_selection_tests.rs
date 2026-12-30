@@ -987,3 +987,305 @@ fn linked_features_work_in_a_placed_component() {
     run(&mut s, "named_selection.update", json!({"selection": "Set", "items": [item("face", RIGHT)], "add": true}));
     has_volume(&s, "Block", 27_720.0);
 }
+
+/// A box cut out of the block's back from half its height up, 40 · 10 · 10 = 4,000, which takes the
+/// top's back edge away. It is made before the feature that follows a selection and is suppressed.
+fn block_with_step() -> Session {
+    let mut s = block();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 10, "height": 10, "corner": [0, 20, 10], "operation": "cut", "name": "Step"}));
+    suppress(&mut s, "Step", true);
+    s
+}
+
+/// "Round", which takes its edge from selection "Lost", an edge of a boss that is deleted then.
+fn round_a_lost_edge(s: &mut Session, body: &str) {
+    run(s, "named_selection.save", json!({"name": "Lost", "items": items("edge", body, &[[20.0, 5.0, 25.0]])}));
+    run(s, "solid.fillet", json!({"edges": {"selection": "Lost"}, "radius": 1, "name": "Round"}));
+    run(s, "timeline.delete", json!({"feature": "Boss"}));
+}
+
+/// A boss, 10 · 10 · 5, on the block's top, clear of its edges.
+fn boss(s: &mut Session) {
+    run(s, "solid.box", json!({"length": 10, "width": 10, "height": 5, "corner": [15, 5, 20], "operation": "join", "name": "Boss"}));
+}
+
+fn suppress(s: &mut Session, feature: &str, on: bool) {
+    run(s, "timeline.suppress", json!({"feature": feature, "suppressed": on}));
+}
+
+/// `feature`'s error and warning.
+#[track_caller]
+fn said(s: &Session, feature: &str) -> (Option<String>, String) {
+    let r = s.model.result(s.doc.find_feature(feature).unwrap().id).unwrap();
+    (r.error.clone(), r.warning.clone().unwrap_or_default())
+}
+
+/// The design saved, opened and built again.
+fn reopened(s: &Session) -> Session {
+    let mut again = crate::session();
+    *again.doc_mut() = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+    again.refresh();
+    again
+}
+
+/// A feature whose body an earlier step takes away has none of its selection's edges or faces: it
+/// changes nothing and says so, and has them again when the body is back.
+#[test]
+fn a_linked_feature_without_its_body_changes_nothing_and_warns() {
+    let mut s = block();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [60, 0, 0], "body_name": "Other"}));
+    run(&mut s, "named_selection.save", json!({"name": "Rim", "items": edges(&[FRONT, BACK])}));
+    run(&mut s, "named_selection.save", json!({"name": "Set", "items": faces(&[RIGHT])}));
+    chamfer_rim(&mut s);
+    run(&mut s, "solid.offset_face", json!({"faces": {"selection": "Set"}, "distance": 1, "name": "Grow"}));
+    // One more slice of the chamfered block, 30 · 20 less two corners of 2.
+    has_volume(&s, "Block", 23_840.0 + 596.0);
+    run(&mut s, "timeline.rollback", json!({"position": 2}));
+    run(&mut s, "solid.remove", json!({"bodies": ["Block"], "name": "Gone"}));
+    run(&mut s, "timeline.rollback", json!({}));
+    for (feature, what) in [("Bevel", "none of the 2 edges"), ("Grow", "nothing is changed")] {
+        let (error, warning) = said(&s, feature);
+        assert_eq!(error, None, "{feature}");
+        assert!(warning.contains(what), "{feature}: {warning}");
+    }
+    has_volume(&s, "Other", 1_000.0);
+    suppress(&mut s, "Gone", true);
+    has_volume(&s, "Block", 23_840.0 + 596.0);
+}
+
+/// A selection deleted while a chamfer has none of its edges leaves the chamfer as it was: it
+/// changes nothing, also opened again, has its edge back when the edge is, and takes other picks.
+#[test]
+fn deleting_a_selection_with_every_edge_lost_changes_nothing() {
+    let mut s = block_with_step();
+    run(&mut s, "named_selection.save", json!({"name": "Rim", "items": edges(&[BACK])}));
+    chamfer_rim(&mut s);
+    suppress(&mut s, "Step", false);
+    has_volume(&s, "Block", 20_000.0);
+    run(&mut s, "named_selection.delete", json!({"selection": "Rim"}));
+    let mut again = reopened(&s);
+    for s in [&mut s, &mut again] {
+        has_volume(s, "Block", 20_000.0);
+        let (error, warning) = said(s, "Bevel");
+        assert_eq!(error, None);
+        assert!(warning.contains("edge"), "{warning}");
+        suppress(s, "Step", true);
+        has_volume(s, "Block", 23_920.0);
+        suppress(s, "Step", false);
+        run(s, "timeline.edit", json!({"feature": "Bevel", "set": {"edges": [FRONT]}}));
+        assert_eq!(link(s), None);
+        has_volume(s, "Block", 19_920.0);
+        assert_eq!(said(s, "Bevel"), (None, String::new()));
+    }
+}
+
+/// A 90 · 68 · 6 plate joined to its mirror image, whose long side is two lines each (#35622). The
+/// side is picked at x = 30, where the plate's right piece and the image's left piece lie on each
+/// other. A corner moved up by 3 takes the plate's piece away, and the feature finds the image's:
+/// ending the link keeps it. That side and the top moved out by 1 make 90 · 69 · 7 = 43,470.
+#[test]
+fn ending_a_link_keeps_the_faces_the_feature_finds() {
+    let joint = -44.000000038;
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    let outline = json!([[45, -44], [10, joint], [-45, -44], [-45, 24], [10, 24], [45, 24]]);
+    run(&mut s, "sketch.line", json!({"points": outline, "closed": true}));
+    run(&mut s, "sketch.line", json!({"points": [[10, joint], [10, 24]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "profiles": "all", "distance": 6, "operation": "new", "body_name": "Plate"}));
+    run(&mut s, "solid.mirror", json!({"bodies": ["Plate"], "plane": "YZ", "combine": true}));
+    let set = items("face", "Plate", &[[30.0, -44.0, 3.0], [0.0, 0.0, 6.0]]);
+    run(&mut s, "named_selection.save", json!({"name": "Set", "items": set}));
+    run(&mut s, "solid.offset_face", json!({"faces": {"selection": "Set"}, "distance": 1, "name": "Grow"}));
+    let near = |s: &Session| {
+        let got = volume("Plate")(s);
+        assert!((got - 43_470.0).abs() < 2e-3, "{got}, {:?}", said(s, "Grow"));
+        assert_eq!(said(s, "Grow").0, None);
+    };
+    near(&s);
+    run(&mut s, "sketch.move_point", json!({"sketch": "S", "point": "l1.start", "to": [45, -41]}));
+    near(&s);
+    run(&mut s, "named_selection.delete", json!({"selection": "Set"}));
+    assert_eq!(s.doc.find_feature("Grow").unwrap().pick_selection, None);
+    near(&s);
+}
+
+/// A mirrored copy of a cap whose Offset Face lost one of its selection's faces lowers the other as
+/// the original does. The face inside the round groove has the top's own name, so the picks name
+/// one piece of a split face. A layer of 1 mm inside the groove (torus 15 / 2) is
+/// π · (229 − 1/3 − 30 · (√3 + 4 · asin ½) / 2).
+#[test]
+fn a_copy_of_an_offset_face_with_a_lost_face_moves_the_others() {
+    let mut s = crate::session();
+    run(&mut s, "solid.cylinder", json!({"radius": 30, "height": 20, "operation": "new", "body_name": "Cap", "name": "Round"}));
+    run(&mut s, "solid.torus", json!({"center": [0, 0, 20], "major": 15, "minor": 2, "operation": "cut", "name": "Groove"}));
+    let cap = volume("Cap")(&s);
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 3, "corner": [22, -2, 20], "operation": "join", "name": "Boss"}));
+    run(&mut s, "named_selection.save", json!({"name": "Set", "items": items("face", "Cap", &[[1.0, 1.0, 20.0], [24.0, 0.0, 23.0]])}));
+    run(&mut s, "solid.offset_face", json!({"faces": {"selection": "Set"}, "distance": -1, "name": "Lower"}));
+    suppress(&mut s, "Boss", true);
+    let root = (3f64.sqrt() + 4.0 * 0.5f64.det_asin()) / 2.0;
+    let left = cap - std::f64::consts::PI * (229.0 - 1.0 / 3.0 - 30.0 * root);
+    let (error, warning) = said(&s, "Lower");
+    assert_eq!(error, None);
+    assert!(warning.contains("1 of the 2 faces"), "{warning}");
+    assert!(s.doc.find_feature("Lower").unwrap().piece_face_names);
+    assert!((volume("Cap")(&s) - left).abs() < 1e-3, "{}, not {left}", volume("Cap")(&s));
+    run(
+        &mut s,
+        "solid.mirror",
+        json!({"features": ["Round", "Groove", "Lower"], "plane": {"origin": [40, 0, 0], "normal": [1, 0, 0]}, "name": "Copy"}),
+    );
+    assert_eq!(said(&s, "Copy").0, None);
+    let total: f64 = s.model.state().bodies.iter().map(|b| b.volume().unwrap()).sum();
+    assert!((total - 2.0 * left).abs() < 2e-3, "{total}, not {}", 2.0 * left);
+}
+
+/// A pattern or mirror of a feature that has none of its selection's edges or faces changes nothing,
+/// as the feature itself: the block stays 24,000 without the boss they were on.
+#[test]
+fn copies_of_a_linked_feature_without_its_picks_change_nothing() {
+    let boss: Vec<[f64; 3]> = vec![[15.0, 15.0, 22.5], [25.0, 15.0, 22.5], [20.0, 10.0, 22.5], [20.0, 20.0, 22.5], [20.0, 15.0, 25.0]];
+    let top = &boss[4..];
+    let cases = [
+        ("face.delete", "faces", items("face", "Block", &boss), json!({})),
+        ("solid.draft", "faces", items("face", "Block", &boss[1..2]), json!({"angle": 5, "neutral": "XY"})),
+        ("solid.offset_face", "faces", items("face", "Block", top), json!({"distance": 1})),
+        ("solid.replace_face", "faces", items("face", "Block", top), json!({"target": {"origin": [0, 0, 24], "normal": [0, 0, 1]}})),
+        ("solid.shell", "faces", items("face", "Block", top), json!({"thickness": 1})),
+        ("solid.fillet", "edges", items("edge", "Block", &[[20.0, 10.0, 25.0]]), json!({"radius": 1})),
+        ("solid.chamfer", "edges", items("edge", "Block", &[[20.0, 10.0, 25.0]]), json!({"distance": 1})),
+    ];
+    let copies = [
+        ("solid.mirror", json!({"plane": {"origin": [20, 0, 0], "normal": [1, 0, 0]}})),
+        ("solid.pattern.rectangular", json!({"dir1": [1, 0, 0], "count1": 2, "spacing1": 5})),
+    ];
+    for (command, field, picks, mut params) in cases {
+        for (copy, mut how) in copies.clone() {
+            let mut s = block();
+            run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 5, "corner": [15, 10, 20], "operation": "join", "name": "Boss"}));
+            run(&mut s, "named_selection.save", json!({"name": "Set", "items": picks}));
+            params[field] = json!({"selection": "Set"});
+            params["name"] = json!("User");
+            run(&mut s, command, params.clone());
+            run(&mut s, "timeline.delete", json!({"feature": "Boss"}));
+            assert_eq!(said(&s, "User").0, None, "{command}");
+            has_volume(&s, "Block", 24_000.0);
+            how["features"] = json!(["User"]);
+            how["name"] = json!("Copies");
+            if let Err(e) = s.execute(copy, &how) {
+                // A feature that is no tool of a pattern is refused whatever its picks are.
+                assert!(command == "solid.shell", "{copy} of {command}: {e}");
+                continue;
+            }
+            assert_eq!(said(&s, "Copies").0, None, "{copy} of {command}");
+            has_volume(&s, "Block", 24_000.0);
+        }
+    }
+}
+
+/// A copy of a component has a linked chamfer's edges as normal picks, without those that are gone;
+/// one that has none of them left changes nothing there too. Block and copy: 20,000 less one 40 mm
+/// edge, 80.
+#[test]
+fn a_copied_component_leaves_the_lost_edges_out() {
+    let mut s = crate::session();
+    let made = run(&mut s, "component.create", json!({"name": "Part"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Block"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 10, "height": 10, "corner": [0, 20, 10], "operation": "cut", "name": "Step"}));
+    suppress(&mut s, "Step", true);
+    boss(&mut s);
+    let body = s.world_state().unwrap().bodies[0].name.clone();
+    run(&mut s, "named_selection.save", json!({"name": "Rim", "items": items("edge", &body, &[FRONT, BACK])}));
+    chamfer_rim(&mut s);
+    round_a_lost_edge(&mut s, &body);
+    suppress(&mut s, "Step", false);
+    has_volume(&s, "Block", 19_920.0);
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "component.paste_new", json!({"component": made["component"]}));
+    let volumes: Vec<f64> = s.model.state().bodies.iter().map(|b| b.volume().unwrap().round()).collect();
+    assert_eq!(volumes, [19_920.0, 19_920.0]);
+    let of = |kind: &str| -> Vec<(Option<&str>, usize)> {
+        let features = s.doc.features.iter().filter(|f| f.kind.kind_key() == kind);
+        features.map(|f| (f.pick_selection.as_deref(), f.kind.linkable_picks().unwrap().1.len())).collect()
+    };
+    assert_eq!(of("chamfer"), [(Some("Rim"), 2), (None, 1)]);
+    assert_eq!(of("fillet"), [(Some("Lost"), 1), (Some(""), 1)]);
+    let errors: Vec<_> = s.doc.features.iter().filter_map(|f| s.model.result(f.id)?.error.clone()).collect();
+    assert_eq!(errors, Vec::<String>::new());
+}
+
+/// A script of a design with linked features builds the same bodies: it has the edges as normal
+/// picks, as it makes no named selection. A feature added to a design that has the selection
+/// follows it.
+#[test]
+fn a_script_rebuilds_linked_features() {
+    let mut s = block_with_step();
+    boss(&mut s);
+    run(&mut s, "named_selection.save", json!({"name": "Rim", "items": edges(&[FRONT, BACK])}));
+    chamfer_rim(&mut s);
+    round_a_lost_edge(&mut s, "Block");
+    suppress(&mut s, "Step", false);
+    has_volume(&s, "Block", 19_920.0);
+    let script = run(&mut s, "timeline.export_script", json!({}))["script"].clone();
+    let mut replay = crate::session();
+    replay.run_script(&script).unwrap();
+    has_volume(&replay, "Block", 19_920.0);
+    assert_eq!(said(&replay, "Bevel"), (None, String::new()));
+    assert_eq!(said(&replay, "Round").0, None);
+
+    let definition = serde_json::to_value(s.doc.find_feature("Bevel").unwrap()).unwrap();
+    let mut added = block();
+    run(&mut added, "named_selection.save", json!({"name": "Rim", "items": edges(&[FRONT])}));
+    run(&mut added, "timeline.add", json!({"feature": definition.clone()}));
+    assert_eq!(link(&added), Some("Rim"));
+    let mut without = block();
+    run(&mut without, "timeline.add", json!({"feature": definition}));
+    assert_eq!(link(&without), None);
+}
+
+/// An edit of a fillet's other fields keeps its link, the empty list of its faces with them.
+#[test]
+fn an_edit_of_other_fields_keeps_the_link() {
+    let mut s = block();
+    run(&mut s, "named_selection.save", json!({"name": "Rim", "items": edges(&[FRONT])}));
+    run(&mut s, "solid.fillet", json!({"edges": {"selection": "Rim"}, "radius": 2, "name": "Bevel"}));
+    run(&mut s, "timeline.edit", json!({"feature": "Bevel", "set": {"radius": "3", "faces": []}}));
+    assert_eq!(link(&s), Some("Rim"));
+    run(&mut s, "timeline.edit", json!({"feature": "Bevel", "set": {"edges": [BACK]}}));
+    assert_eq!(link(&s), None);
+}
+
+/// A feature is looked up by name in the active component first, as the rest of the command does:
+/// each of two components has a shell "Hollow". 3 mm: 24,000 − 34 · 24 · 17 = 10,128.
+#[test]
+fn a_redefined_feature_is_the_active_components() {
+    let mut s = crate::session();
+    for (part, at) in [("A", 0.0), ("B", 100.0)] {
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "component.create", json!({"name": part}));
+        let body = format!("Block{part}");
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [at, 0, 0], "body_name": body}));
+        let shown = s.world_state().unwrap().bodies.last().unwrap().name.clone();
+        run(&mut s, "named_selection.save", json!({"name": format!("Top{part}"), "items": items("face", &shown, &[[at + 20.0, 15.0, 20.0]])}));
+        run(&mut s, "solid.shell", json!({"faces": {"selection": format!("Top{part}")}, "thickness": 2, "name": "Hollow"}));
+    }
+    has_volume(&s, "BlockB", 7_152.0);
+    let to = json!({"feature": "Hollow", "command": "solid.shell", "params": {"faces": {"selection": "TopB"}, "thickness": 3}});
+    run(&mut s, "timeline.redefine", to);
+    has_volume(&s, "BlockA", 7_152.0);
+    has_volume(&s, "BlockB", 10_128.0);
+    let links: Vec<_> = s.doc.features.iter().filter_map(|f| f.pick_selection.as_deref()).collect();
+    assert_eq!(links, ["TopA", "TopB"]);
+}
+
+/// Only an item marked `"gone": true` is gone: one that says `false` is there, and adding it again
+/// adds nothing.
+#[test]
+fn an_item_that_says_it_is_not_gone_is_there() {
+    let mut s = block();
+    run(&mut s, "named_selection.save", json!({"name": "Rim", "items": edges(&[FRONT])}));
+    s.doc_mut().named_selections[0].items[0]["gone"] = json!(false);
+    let updated = run(&mut s, "named_selection.update", json!({"selection": "Rim", "items": edges(&[FRONT, BACK]), "add": true}));
+    assert_eq!(updated["count"], 2, "{updated}");
+}

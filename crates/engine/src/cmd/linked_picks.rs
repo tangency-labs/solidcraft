@@ -131,9 +131,8 @@ pub(crate) fn given(s: &mut Session, id: &str, params: &Value) -> Result<Option<
     let Some(name) = inner.get(field).and_then(selection_of) else { return Ok(None) };
     let name = name.as_str().ok_or_else(|| bad(cmd, format!("`{field}.selection` must be the name of a named selection")))?;
     let edited = if redefines {
-        let key = params.get("feature").and_then(|v| v.as_str().map(str::to_string).or_else(|| v.as_u64().map(|id| id.to_string())));
-        // One that names no feature is the command's to refuse.
-        let Some(edited) = key.and_then(|key| s.doc.find_feature(&key)).map(|f| f.id) else { return Ok(None) };
+        // The feature the command edits. One that names none is the command's to refuse.
+        let Ok(edited) = super::edit::feature_id(s, params.get("feature"), id) else { return Ok(None) };
         s.flush_deferred_edits();
         Some(edited)
     } else {
@@ -505,12 +504,37 @@ pub(super) fn with_every_feature(s: &Session) -> Option<Session> {
     Some(all)
 }
 
-/// Feature `f` with its edges or faces as normal picks. The body stays: one that is gone, which a
-/// linked feature skips with a warning and one with picks fails on, is left out of the picks.
+/// Feature `f` with its edges or faces as normal picks, and the same result: one that is gone,
+/// which a linked feature skips with a warning and one with picks fails on, is left out.
 pub(super) fn unlinked(s: &Session, f: &Feature) -> Feature {
-    let mut f = solidcraft_doc::picks_still_there(&s.doc, &s.model.state_before(f.id), f).unwrap_or_else(|| f.clone());
-    f.pick_selection = None;
-    f
+    solidcraft_doc::without_link(&s.doc, &s.model.state_before(f.id), f)
+}
+
+/// The design with every link ended, for a script that rebuilds it: a step makes no named selection.
+pub(super) fn without_links(s: &Session) -> std::borrow::Cow<'_, solidcraft_doc::Document> {
+    use std::borrow::Cow;
+    if s.doc.features.iter().all(|f| f.pick_selection.is_none()) {
+        return Cow::Borrowed(&s.doc);
+    }
+    let all = with_every_feature(s);
+    let on = all.as_ref().unwrap_or(s);
+    let mut doc = s.doc.as_ref().clone();
+    for f in doc.features.iter_mut().filter(|f| f.pick_selection.is_some()) {
+        *f = unlinked(on, f);
+    }
+    Cow::Owned(doc)
+}
+
+/// Whether an edit that sets the fields of `set` gives feature `f`, which follows a named
+/// selection, edges or faces in place of the selection's. Its other picks (the faces a fillet
+/// has beside its edges) are its own.
+pub(super) fn repicks(f: &Feature, given: impl Fn(&str) -> bool) -> bool {
+    let own = match f.kind.linkable_picks() {
+        Some((LinkablePicks::Edges, ..)) => "edges",
+        Some((LinkablePicks::Faces, ..)) => "faces",
+        None => return true,
+    };
+    given(own) || given("body")
 }
 
 /// `edges` and `faces` of `timeline.edit`, which sets the stored fields, are points: the link is

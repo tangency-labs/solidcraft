@@ -151,26 +151,43 @@ pub(super) fn nothing_left(f: &Feature) -> bool {
     !more && f.kind.linkable_picks().is_some_and(|(_, points, _)| points.is_empty())
 }
 
-/// The edges of linked feature `f` (indices into its `edges`) that are not in `st`.
+/// The edges of linked feature `f` (indices into its `edges`) that are not in `st`: every one where
+/// their body is gone.
 fn lost_edges(doc: &Document, st: &ModelState, f: &Feature) -> Result<Vec<usize>> {
-    match &f.kind {
+    let lost = match &f.kind {
         FeatureKind::Fillet { .. } | FeatureKind::Chamfer { .. } => lost_blend_picks(doc, st, f),
         FeatureKind::Dogbone { edges, body, .. } => Ok(resolve_saved_picks(doc, st, f, edges, body)?.0),
         FeatureKind::Patch { edges, .. } | FeatureKind::SurfaceExtend { edges, .. } => lost_surface_picks(doc, st, f, edges),
         _ => Ok(Vec::new()),
+    };
+    match (lost, f.kind.linkable_picks()) {
+        (Err(DocError::Unknown(_)), Some((_, edges, Some(body)))) if st.body(body).is_none() => Ok((0..edges.len()).collect()),
+        (lost, _) => lost,
     }
 }
 
-/// Linked feature `f` with the edges or faces `st`, the model before it, still has, as normal
-/// picks: what it builds without its link as it did with it. `None` when it has them all, or none.
-pub fn picks_still_there(doc: &Document, st: &ModelState, f: &Feature) -> Option<Feature> {
-    f.pick_selection.as_ref()?;
+/// Feature `f` without its link to a named selection, building what it built with it: its picks
+/// are normal ones, without those `st`, the model before it, no longer has. One that has none of
+/// them keeps them under a link to no selection (an empty name): it goes on changing nothing, with
+/// the warning, until other picks are made or one comes back.
+pub fn without_link(doc: &Document, st: &ModelState, f: &Feature) -> Feature {
+    let mut out = f.clone();
+    out.pick_selection = None;
+    let Some((what, points, _)) = f.pick_selection.as_ref().and_then(|_| f.kind.linkable_picks()) else { return out };
+    // As its evaluation reads it: a body it names that merged into another is that body.
+    let merged = merged_pieces_resolved(doc, st, f);
+    let read = merged.as_ref().unwrap_or(f);
     let (vals, _) = doc.param_values();
-    let lost = match f.kind.linkable_picks()?.0 {
-        LinkablePicks::Edges => lost_edges(doc, st, f).ok()?,
-        LinkablePicks::Faces => lost_faces(f, |one| named_face_points(doc, &vals, st, one).is_ok()),
+    let lost = match what {
+        LinkablePicks::Edges => lost_edges(doc, st, read).unwrap_or_default(),
+        LinkablePicks::Faces => lost_faces(read, |one| found_face_points(doc, &vals, st, one).is_ok()),
     };
-    without(f, &lost).filter(|(_, count)| !lost.is_empty() && lost.len() < *count).map(|(kept, _)| kept)
+    if !lost.is_empty() && lost.len() == points.len() {
+        out.pick_selection = Some(String::new());
+    } else if let Some((kept, _)) = without(f, &lost).filter(|_| !lost.is_empty()) {
+        out = kept;
+    }
+    out
 }
 
 /// Feature `f` without its link and its edges or faces at `lost`, and how many it had.
@@ -211,6 +228,14 @@ fn drop_at<T>(list: &mut Vec<T>, lost: &[usize]) {
         i = i.saturating_add(1);
         keep
     });
+}
+
+/// Whether `src` found none of its named selection's edges or faces in the model it ran on, and
+/// changed nothing: neither does a copy of it.
+pub(super) fn found_none(st: &ModelState, src: &Feature) -> bool {
+    src.pick_selection.is_some()
+        && (st.blend_edges.get(&src.id).is_some_and(Vec::is_empty)
+            || st.named_faces.get(&src.id).is_some_and(|points| nothing_left(&at_found_faces(src, points))))
 }
 
 /// `src` with its face points where its evaluation found them (`ModelState::named_faces`). One

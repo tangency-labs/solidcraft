@@ -320,6 +320,7 @@ fn recorded_feature(cmd: &str, raw: &Map<String, Value>, format: &RecordedFormat
     // A hand-written step may leave out the id and the name: they are then given new ones.
     raw.entry("id").or_insert(json!(0));
     raw.entry("name").or_insert(json!(""));
+    let linked = raw.get("pick_selection").and_then(Value::as_str).map(str::to_string);
     // Opening fills in missing input names with the next free `dN` of the one-feature design
     // below; the real design names them instead (`Document::insert_feature`).
     let inputs = match raw.get("param_names") {
@@ -343,6 +344,9 @@ fn recorded_feature(cmd: &str, raw: &Map<String, Value>, format: &RecordedFormat
         return Ok(None);
     }
     let mut f = d.features.pop().ok_or_else(|| bad(cmd, "invalid feature"))?;
+    // This one-feature design has no named selections. The real one says whether it has the
+    // feature's (`Document::insert_feature`).
+    f.pick_selection = linked;
     // An input the step names keeps the name the steps gave it; one it leaves unnamed is named
     // by the real design.
     f.param_names = inputs
@@ -565,7 +569,7 @@ pub(crate) fn step_params(cmd: &str, v: Option<&Value>) -> Result<Vec<Param>> {
 fn export_script(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "timeline.export_script";
     let state = s.model.state();
-    let (commands, omitted) = script_steps(&s.doc, &|body| state.body(body).is_some(), s.path.as_deref())?;
+    let (commands, omitted) = script_steps(&super::linked_picks::without_links(s), &|body| state.body(body).is_some(), s.path.as_deref())?;
     let steps = commands.len();
     let script = Script {
         about: ScriptAbout {
