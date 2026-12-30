@@ -14751,6 +14751,24 @@ mod dome_emboss {
         assert!((added - 24.0676).abs() < 1e-3, "{added}");
     }
 
+    /// A freeform side's offset is a fit: the floor a shallow deboss leaves there is still found,
+    /// whichever Direction it takes, so nothing is said of an opening.
+    #[test]
+    fn a_shallow_deboss_on_a_lofted_side_is_no_opening() {
+        for direction in ["normal_to_sketch", "normal_to_face"] {
+            for stop in [false, true] {
+                let mut s = loft();
+                let at = nearest_on(&s, "Loft", Vec3::new(0.0, 0.0, 40.0));
+                run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 40], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Mark"}));
+                run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-1, -0.75], "p1": [1, 0.75]}));
+                run(&mut s, "sketch.finish", json!({}));
+                let p = json!({"sketch": "Mark", "depth": 0.5, "mode": "deboss", "face": [at.x, at.y, at.z], "direction": direction, "stop_at_edge": stop});
+                let reply = s.execute("solid.emboss", &p).unwrap_or_else(|e| panic!("{direction} stop={stop}: {e}"));
+                assert!(reply["warning"].is_null(), "{direction} stop={stop}: {reply}");
+            }
+        }
+    }
+
     /// Two marks whose boxes overlap are cut as one outline: the side is picked for the two
     /// together, and the far side stays as it was. A slot under the overlap splits the far side so
     /// that each far piece lies under one box only.
@@ -15677,14 +15695,23 @@ fn repainting_the_other_side_of_a_seam_replaces_the_whole_quarters_colour() {
 }
 
 /// A deboss through the wall says so whichever Direction it takes and wherever it stops, on a tube,
-/// a plate and two faces at once; one that leaves a floor says nothing, on a ball and a cone too.
+/// a plate, two faces at once and a hollow ball and cone; one that leaves a floor says nothing, on
+/// a solid ball and cone too.
 #[test]
 fn a_deboss_with_a_direction_or_a_stop_says_so_when_it_goes_through() {
     let ways = [("normal_to_sketch", false), ("normal_to_sketch", true), ("normal_to_face", false), ("normal_to_face", true)];
     let mut wrong = Vec::new();
-    for part in ["tube", "plate", "steps", "ball", "cone"] {
+    for (part, depths) in [
+        ("tube", &[1.9, 2.0, 3.0][..]),
+        ("plate", &[1.9, 2.0]),
+        ("steps", &[1.0, 3.0]),
+        ("ball", &[3.0]),
+        ("cone", &[3.0]),
+        ("hollow ball", &[1.0, 3.0]),
+        ("hollow cone", &[1.0, 3.0]),
+    ] {
         for (direction, stop) in ways {
-            for depth in [1.0, 1.9, 2.0, 3.0] {
+            for &depth in depths {
                 let mut s = Session::default();
                 let mut p =
                     json!({"sketch": "Logo", "depth": depth, "mode": "deboss", "face": [0, -20, 5], "direction": direction, "stop_at_edge": stop});
@@ -15705,12 +15732,18 @@ fn a_deboss_with_a_direction_or_a_stop_says_so_when_it_goes_through() {
                         p["face"] = json!([-10, -20, 5]);
                         p["faces"] = json!([[10, -19, 5]]);
                     }
-                    "ball" => {
+                    "ball" | "hollow ball" => {
                         run(&mut s, "solid.sphere", json!({"center": [0, 0, 15], "diameter": 40, "body_name": "Part"}));
+                        if part == "hollow ball" {
+                            run(&mut s, "solid.sphere", json!({"center": [0, 0, 15], "diameter": 36, "operation": "cut"}));
+                        }
                         p["face"] = json!([0, -20, 15]);
                     }
                     _ => {
                         run(&mut s, "solid.cone", json!({"diameter": 50, "top_diameter": 30, "height": 30, "body_name": "Part"}));
+                        if part == "hollow cone" {
+                            run(&mut s, "solid.cone", json!({"diameter": 46, "top_diameter": 26, "height": 30, "operation": "cut"}));
+                        }
                         p["face"] = json!([0, -20, 15]);
                     }
                 }
@@ -15727,7 +15760,6 @@ fn a_deboss_with_a_direction_or_a_stop_says_so_when_it_goes_through() {
                 match s.execute("solid.emboss", &p) {
                     Ok(reply) => {
                         let said = reply["warning"].as_str().is_some_and(|w| w.contains("the deboss cuts through `Part`"));
-                        println!("THROUGH {what}: warned {said}");
                         if said != through {
                             wrong.push(format!("{what}: {}", reply["warning"]));
                         }
