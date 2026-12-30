@@ -56,6 +56,7 @@ Before the first build call, write a table: what must be true, the command that 
 **Mass and stability**
 - `assembly.mass_properties {}`: mass, centre of mass and inertia per occurrence and per rigid group. Hidden bodies count, here and in `measure`: to leave them out, add up the `mass_g` that `measure` gives for the bodies whose `visible` in `inspect_design` is `true` (a body has the same `name` in both replies).
 - `assembly.stability {"contacts":[{"point":[x,y,z]}, ...], "study":..., "payload":{"mass_kg":..., "point":[x,y,z]}}`: `stable`, `margin_mm` (negative outside the support polygon) and, with a study, the margin at every sample.
+- `inspect.shaft_and_bushing {"shaft":{"diameter":20,"supports":[0,200],"load":{"at":100,"force":1000},"torque":50,"allowable_stress":120},"bushing":{"force":500,"diameter":{"body":...,"face":...},"length":25,"speed":1500}}`: reactions, greatest bending moment, stresses, bushing pressure and sliding speed. Sizes are typed or measured on a cylindrical face. It judges only against allowable values you give, and `not_checked` lists the rest (fatigue, notches, life).
 
 **Manufacturability**
 - `inspect.machinability {"bodies":[...], "machine":"3plus2", "min_internal_radius_mm":3, "tool_diameters_mm":[6,10]}`: `summary.errors`, `summary.machinable_in_setups`, and each `issues` entry with its `location`. Only planes and cylinders are judged for undercuts: read `unjudged_faces` (cone, sphere, torus and spline faces) and `warnings` before trusting `machinable_in_setups`.
