@@ -9,16 +9,19 @@
 
 use std::f64::consts::PI;
 
+use cad_geom::profile::Seg2Geom;
+
 use solidcore::develop::DevelopFailure;
 use solidcore_ops::datum::face_foot_and_normal;
 use solidcore_ops::develop::{chart_jacobian, chart_param, chart_point, flatten_curves};
 use solidcore_ops::develop::{flatten, flatten_faces, DevelopRefusal, Flat, FlatEdge, Placement};
+use solidcore_ops::develop::{flatten_drawn, flatten_onto, Drawn, DrawnEdge, Onto};
 use solidcore_ops::develop::{fold, fold_point, fold_sew, Development};
 use solidcore_ops::develop::{tangent_cylinder, tangent_plane, AxisSide};
 use solidcore_ops::label::form_turns;
 use solidcore_ops::prism::region_area;
 use solidcore_ops::CheckLevel;
-use solidcore_ops::{make_box, make_cylinder, make_sphere, Error};
+use solidcore_ops::{make_box, make_cone, make_cylinder, make_sphere, Error};
 use solidcore_record::brep::{Brep, Curve, Frame, Loop, Shell, Surface};
 use solidcore_record::Seg2;
 use solidcore_record::{Loop2, Region2, Vec2};
@@ -895,4 +898,183 @@ fn curves_lie_flat_each_as_its_class_gives() {
         flatten_curves(&cone, 0.0, &[], 0.0),
         Err(Error::Argument)
     ));
+}
+
+/// The plane through the origin of the world's XY.
+fn xy(at: [f64; 3]) -> Onto {
+    Onto {
+        origin: [0.0; 3],
+        x: [1.0, 0.0, 0.0],
+        y: [0.0, 1.0, 0.0],
+        at,
+        along: None,
+        inside: false,
+    }
+}
+
+/// The box of a flat's points, sampled at the ends of its edges.
+fn flat_box(flat: &Flat) -> [[f64; 2]; 2] {
+    let mut b = [[f64::INFINITY; 2], [f64::NEG_INFINITY; 2]];
+    let mut take = |p: Vec2| {
+        b[0] = [b[0][0].min(p.x), b[0][1].min(p.y)];
+        b[1] = [b[1][0].max(p.x), b[1][1].max(p.y)];
+    };
+    for e in flat.loops.iter().flatten() {
+        match e {
+            FlatEdge::Seg {
+                seg: Seg2::Line { a, b },
+                ..
+            } => {
+                take(*a);
+                take(*b);
+            }
+            FlatEdge::Seg { seg, .. } => {
+                (0..=64).for_each(|i| take(seg.point_at(f64::from(i) / 64.0)));
+            }
+            FlatEdge::Spans { spans, .. } => spans
+                .iter()
+                .for_each(|s| (0..=8).for_each(|i| take(s.seg.point_at(f64::from(i) / 8.0)))),
+            FlatEdge::Curve { .. } => panic!("a curve's image"),
+        }
+    }
+    b
+}
+
+fn near_box(flat: &Flat, want: [[f64; 2]; 2], tol: f64) {
+    let got = flat_box(flat);
+    for (g, w) in got.iter().flatten().zip(want.iter().flatten()) {
+        assert!((g - w).abs() <= tol, "{got:?} vs {want:?}");
+    }
+}
+
+/// A standing cylinder's wall laid onto the plane it touches: the picked point stays at its foot,
+/// the axis keeps its direction, and the wall is seen from outside.
+#[test]
+fn a_cylinder_wall_is_laid_on_a_plane_by_the_picked_point() {
+    let r = record(&make_cylinder([0.0, 0.0, 0.0], 10.0, 20.0).unwrap());
+    let face = face_where(&r, |s| matches!(s, Surface::Cylinder { .. }));
+    // The plane x = 10, seen from +x: its x axis runs along +y, its y axis up.
+    let mut onto = Onto {
+        origin: [10.0, 0.0, 0.0],
+        x: [0.0, 1.0, 0.0],
+        y: [0.0, 0.0, 1.0],
+        ..xy([10.0, 0.0, 5.0])
+    };
+    let flat = flatten_onto(&r, face, &onto, 1e-6).unwrap();
+    let round = 20.0 * PI;
+    let [[x0, y0], [x1, y1]] = flat_box(&flat);
+    assert!((x1 - x0 - round).abs() < 1e-9 && y0.abs() < 1e-9 && (y1 - 20.0).abs() < 1e-9);
+    // Picked a quarter turn on: that point's foot on the plane is (10, 5), so the wall moves on by
+    // 10 less a quarter of its length.
+    onto.at = [0.0, 10.0, 5.0];
+    onto.along = Some([-1.0, 0.0, 0.0]);
+    let turned = flatten_onto(&r, face, &onto, 1e-6).unwrap();
+    near_box(
+        &turned,
+        [
+            [x0 + 10.0 - round / 4.0, 0.0],
+            [x1 + 10.0 - round / 4.0, 20.0],
+        ],
+        1e-9,
+    );
+    // Seen from inside, the way round the wall runs the other way.
+    onto.inside = true;
+    let inside = flatten_onto(&r, face, &onto, 1e-6).unwrap();
+    assert!(!turned.development.mirrored && inside.development.mirrored);
+    assert!((area(&turned).0.abs() - round * 20.0).abs() < 1e-6);
+    assert!(area(&turned).0 * area(&inside).0 < 0.0);
+}
+
+/// A direction on the face becomes the flat's +x: the axis of a wall, for one.
+#[test]
+fn a_direction_on_the_face_turns_its_flat() {
+    let r = record(&make_cylinder([0.0, 0.0, 0.0], 10.0, 20.0).unwrap());
+    let face = face_where(&r, |s| matches!(s, Surface::Cylinder { .. }));
+    let onto = Onto {
+        along: Some([0.0, 0.0, 1.0]),
+        ..xy([10.0, 0.0, 5.0])
+    };
+    let [[x0, y0], [x1, y1]] = flat_box(&flatten_onto(&r, face, &onto, 1e-6).unwrap());
+    // The picked point, 5 up the wall, comes to its foot (10, 0).
+    assert!(
+        (x0 - 5.0).abs() < 1e-9 && (x1 - 25.0).abs() < 1e-9,
+        "{x0} {x1}"
+    );
+    assert!((y1 - y0 - 20.0 * PI).abs() < 1e-9);
+    let square = Onto {
+        along: Some([1.0, 0.0, 0.0]),
+        ..onto
+    };
+    match flatten_onto(&r, face, &square, 1e-6) {
+        Err(Error::Develop(d)) => assert_eq!(d.why, DevelopFailure::NoUnitDirection),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A plane face laid onto its own plane is where it was, as a plane and as a B-spline surface.
+#[test]
+fn a_plane_face_laid_on_its_own_plane_stays() {
+    let mut r = record(&make_box([1.0, 2.0, -3.0], [4.0, 6.0, 3.0]).unwrap());
+    let top = (0..r.faces.len())
+        .find(|&i| {
+            let (foot, n) = face_foot_and_normal(&r, i, [2.0, 3.0, 0.0]).unwrap();
+            foot[2].abs() < 1e-9 && n[2].abs() > 0.5
+        })
+        .unwrap();
+    for at in [[2.0, 3.0, 0.0], [1.0, 2.0, 0.0], [5.0, 8.0, 0.0]] {
+        let flat = flatten_onto(&r, top, &xy(at), 1e-6).unwrap();
+        near_box(&flat, [[1.0, 2.0], [5.0, 8.0]], 1e-9);
+    }
+    // A plane face is read in the plane it lies in, which its flat's axes run along.
+    let Drawn::Plane([o, x, y]) = flatten_drawn(&r, top, &xy([2.0, 3.0, 0.0]), 1e-6).unwrap()
+    else {
+        panic!("not a plane")
+    };
+    for (got, want) in [(o, [0.0; 3]), (x, [1.0, 0.0, 0.0]), (y, [0.0, 1.0, 0.0])] {
+        assert!(got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-9));
+    }
+    as_bilinear_spline(&mut r, top);
+    for at in [[2.0, 3.0, 0.0], [1.0, 2.0, 0.0], [5.0, 8.0, 0.0]] {
+        let flat = flatten_onto(&r, top, &xy(at), 1e-6).unwrap();
+        near_box(&flat, [[1.0, 2.0], [5.0, 8.0]], 1e-6);
+        // Its straight sides are drawn as lines, not as the spans they are proved by.
+        let Drawn::Loops(loops) = flatten_drawn(&r, top, &xy(at), 1e-6).unwrap() else {
+            panic!("a spline surface is no plane")
+        };
+        assert_eq!(loops.len(), 1);
+        assert_eq!(loops[0].len(), 4);
+        for e in &loops[0] {
+            assert!(matches!(e, DrawnEdge::Seg(Seg2::Line { .. })), "{e:?}");
+        }
+    }
+}
+
+/// A cone's wall, cut open at its seam, is the sector of its slant length and base round; the
+/// picked point and the ruling through it keep their place, and a pointed cone lies flat too.
+#[test]
+fn a_cones_wall_is_laid_by_a_point_and_its_ruling() {
+    for top in [0.0, 3.0] {
+        let r = record(&make_cone([0.0; 3], 6.0, top, 8.0).unwrap());
+        let face = face_where(&r, |s| matches!(s, Surface::Cone { .. }));
+        // Up the ruling at +x, half way.
+        let onto = Onto {
+            along: Some([top - 6.0, 0.0, 8.0]),
+            ..xy([0.5 * (6.0 + top), 0.0, 4.0])
+        };
+        let flat = flatten_onto(&r, face, &onto, 1e-6).unwrap();
+        let slant = 8.0f64.hypot(6.0 - top);
+        let want = PI * (6.0 + top) * slant;
+        let (got, bound) = area(&flat);
+        assert!((got.abs() - want).abs() <= bound + 1e-9, "{got} vs {want}");
+        let apex = 0.5 * (6.0 + top) + slant * (0.5 * (6.0 + top)) / (6.0 - top);
+        for e in flat.loops.iter().flatten() {
+            if let FlatEdge::Seg {
+                seg: Seg2::Arc { center, .. },
+                ..
+            } = e
+            {
+                assert!((center.x - apex).abs() < 1e-9 && center.y.abs() < 1e-9);
+            }
+        }
+    }
 }

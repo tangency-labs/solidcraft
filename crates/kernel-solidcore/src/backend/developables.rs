@@ -3,9 +3,11 @@
 
 use solidcore_ops::develop as ops;
 use solidcore_ops::develop::DevelopFailure;
-use solidcore_record::brep::{Curve, Curve2, Surface};
-use solidcore_record::{Seg2, Vec2, Vec3};
-use solidcraft_kernel_api::{DevelopRefused, Developables, FlatEdge};
+use solidcore_record::brep::{Brep, Curve, Curve2, Surface};
+use solidcore_record::projection::{PlanarSpline, Projection};
+use solidcore_record::{Plane, Seg2, Vec2, Vec3};
+use solidcore_tess::{FlatCurve, FlatPlace, FlatRefused};
+use solidcraft_kernel_api::{DevelopRefused, Developables, FlatEdge, FlatFace, FlattenOnto, FlattenRefused, StretchPiece, StretchedFace};
 
 use super::Solidcore;
 
@@ -64,6 +66,35 @@ fn flat_edge(e: ops::FlatEdge) -> FlatEdge {
     }
 }
 
+/// The interface's refusal of a face for an ops error.
+fn face_refused(e: solidcore_ops::Error) -> FlattenRefused {
+    match e {
+        solidcore_ops::Error::Develop(r) => match r.why {
+            DevelopFailure::NotDevelopable { .. } | DevelopFailure::CurvatureNotZero { .. } => FlattenRefused::Stretches,
+            DevelopFailure::NoUnitDirection => FlattenRefused::Direction,
+            DevelopFailure::AtApex => FlattenRefused::Tip,
+            DevelopFailure::LoopOpen { .. } => FlattenRefused::NoSeam,
+            why => FlattenRefused::Other(why.to_string()),
+        },
+        e => FlattenRefused::Other(e.to_string()),
+    }
+}
+
+/// A drawn edge as sketch geometry; `None` for a spline whose knots fit no degree.
+fn drawn_edge(e: ops::DrawnEdge) -> Option<Projection> {
+    let (knots, points, weights) = match e {
+        ops::DrawnEdge::Seg(seg) => return Some(Projection::Segment(seg)),
+        ops::DrawnEdge::Curve(Curve2::Spline { knots, points }) => (knots, points, Vec::new()),
+        ops::DrawnEdge::Curve(Curve2::RationalSpline { knots, homogeneous }) => {
+            let (points, weights) = homogeneous.into_iter().map(|[x, y, w]| ([x / w, y / w], w)).unzip();
+            (knots, points, weights)
+        }
+    };
+    let degree = knots.len().checked_sub(points.len() + 1).filter(|d| *d > 0)?;
+    let points = points.into_iter().map(|[x, y]| Vec2::new(x, y)).collect();
+    Some(Projection::Spline { spline: PlanarSpline { degree, knots, points, weights }, degree, implicit: false })
+}
+
 impl Developables for Solidcore {
     type Smooth = ops::Smooth;
 
@@ -83,6 +114,48 @@ impl Developables for Solidcore {
 
     fn flatten_curves(&self, surface: &Surface, depth: f64, curves: &[Curve2], target: f64) -> Result<Vec<FlatEdge>, DevelopRefused> {
         Ok(ops::flatten_curves(surface, depth, curves, target).map_err(refused)?.into_iter().map(flat_edge).collect())
+    }
+
+    fn flatten_face(&self, record: &Brep, face: usize, onto: &FlattenOnto, target: f64) -> Result<FlatFace, FlattenRefused> {
+        let triple = |v: Vec3| [v.x, v.y, v.z];
+        let onto = ops::Onto {
+            origin: triple(onto.plane.origin),
+            x: triple(onto.plane.x),
+            y: triple(onto.plane.y),
+            at: triple(onto.at),
+            along: onto.along.map(triple),
+            inside: onto.inside,
+        };
+        Ok(match ops::flatten_drawn(record, face, &onto, target).map_err(face_refused)? {
+            ops::Drawn::Plane([o, x, y]) => {
+                let vec = |[x, y, z]: [f64; 3]| Vec3::new(x, y, z);
+                FlatFace::Plane(Plane { origin: vec(o), x: vec(x), y: vec(y) })
+            }
+            ops::Drawn::Loops(loops) => {
+                let read = loops.into_iter().map(|l| l.into_iter().map(drawn_edge).collect::<Option<Vec<_>>>()).collect::<Option<Vec<_>>>();
+                FlatFace::Loops(read.ok_or_else(|| FlattenRefused::Other("an edge laid flat has no degree".into()))?)
+            }
+        })
+    }
+
+    fn stretch_face(&self, record: &Brep, face: usize, onto: &FlattenOnto, target: f64) -> Result<StretchedFace, FlattenRefused> {
+        let sheet = crate::surfaces::face_alone(record, face).map_err(|e| FlattenRefused::Other(e.to_string()))?;
+        let place = FlatPlace { plane: onto.plane, at: onto.at, along: onto.along, behind: onto.inside };
+        let laid = solidcore_tess::stretched_flat(sheet.record(), sheet.size(), &place, target).map_err(|why| match why {
+            FlatRefused::Direction => FlattenRefused::Direction,
+            FlatRefused::NoOutline => FlattenRefused::NoSeam,
+            why => FlattenRefused::Other(why.to_string()),
+        })?;
+        let curve = |c: FlatCurve| {
+            drawn_edge(match c {
+                FlatCurve::Seg(seg) => ops::DrawnEdge::Seg(seg),
+                FlatCurve::Curve(curve) => ops::DrawnEdge::Curve(curve),
+            })
+        };
+        let loops = laid.loops.into_iter().map(|l| l.into_iter().map(curve).collect::<Option<Vec<_>>>()).collect::<Option<Vec<_>>>();
+        let loops = loops.ok_or_else(|| FlattenRefused::Other("an edge laid flat has no degree".into()))?;
+        let pieces = laid.pieces.into_iter().map(|p| StretchPiece { corners: p.corners, normals: p.normals, area: p.area }).collect();
+        Ok(StretchedFace { loops, stretch: laid.stretch, area: laid.area, pieces })
     }
 
     fn smooth_pieces(&self, curve: &Curve, span: [f64; 2]) -> Option<Vec<ops::Smooth>> {

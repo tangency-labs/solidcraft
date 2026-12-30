@@ -10,7 +10,7 @@ use solidcraft_kernel_api::OpKind;
 use solidcraft_kernel_api::record::brep::{Curve, Curve2, Surface};
 use solidcraft_kernel_api::record::{Seg2, Vec2, Vec3};
 
-pub use solidcraft_kernel_api::developables::{DevelopRefused, FlatEdge};
+pub use solidcraft_kernel_api::developables::{DevelopRefused, FlatEdge, FlatFace, FlattenOnto, FlattenRefused, StretchPiece, StretchedFace};
 
 #[cfg(not(feature = "solidcore"))]
 use crate::stub::{Never, unanswered};
@@ -80,6 +80,34 @@ pub fn flatten_curves(surface: &Surface, depth: f64, curves: &[Curve2], target: 
         Which::Solidcore => Solidcore.flatten_curves(surface, depth, curves, target),
         #[cfg(not(feature = "solidcore"))]
         Which::Stub => Err(DevelopRefused::NoKernel),
+    }
+}
+
+/// Face `face` of `body` laid flat in a plane without stretch, a full round of a cylinder or a cone
+/// cut open at its seam: exactly where its kind keeps it, else within `target`.
+///
+/// # Errors
+/// [`FlattenRefused`]: a face that does not lie flat without stretch, or cannot be placed so.
+pub fn flatten_face(body: &crate::Body, face: usize, onto: &FlattenOnto, target: f64) -> Result<FlatFace, FlattenRefused> {
+    match which(OpKind::Developables) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.flatten_face(body.record(), face, onto, target),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(FlattenRefused::NoKernel),
+    }
+}
+
+/// Face `face` of `body`, one that may curve both ways, laid flat in a plane with as little stretch as
+/// it takes: an approximation, its outlines' curves within `target` of the flat they are read from.
+///
+/// # Errors
+/// [`FlattenRefused`]: a face with no outline to open it at, or one that cannot be placed so.
+pub fn stretch_face(body: &crate::Body, face: usize, onto: &FlattenOnto, target: f64) -> Result<StretchedFace, FlattenRefused> {
+    match which(OpKind::Developables) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.stretch_face(body.record(), face, onto, target),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(FlattenRefused::NoKernel),
     }
 }
 

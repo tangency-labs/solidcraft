@@ -186,6 +186,8 @@ crate::dialog_descriptor::dialog_descriptors! {
             Sweep(crate::dialogs_sweep::SweepOpts),
             /// A curve at a distance along a face, into the sketch being edited (#22414).
             OffsetCurve(crate::dialogs_offset_curve::OffsetCurveOpts),
+            /// A face laid flat into the sketch being edited (#29493).
+            Flatten(crate::dialogs_flatten::FlattenOpts),
             /// A helix wound on a cylindrical or conical face, into the sketch being edited.
             Helix(crate::dialogs_helix::HelixOpts),
             /// The solid's proposed wall pairs, the limit and the options (#11439).
@@ -283,6 +285,7 @@ impl Surf {
             Surf::Revolve { .. } => "SURFACE REVOLVE",
             Surf::Sweep(_) => "SURFACE SWEEP",
             Surf::OffsetCurve(_) => "OFFSET CURVE",
+            Surf::Flatten(_) => "cmd.sketch.flatten_surface",
             Surf::Helix(_) => "cmd.sketch.helix",
             Surf::Midsurface(_) => "MIDSURFACE",
             Surf::Loft { .. } => "SURFACE LOFT",
@@ -809,6 +812,7 @@ fn inputs(k: &Surf) -> Vec<SelInput> {
             vec![SelInput::new("Curves", CURVES | EDGES, true).chains(), SelInput::new("Cross curves", CURVES | EDGES, true).chains()]
         }
         Surf::OffsetCurve(_) => crate::dialogs_offset_curve::inputs(),
+        Surf::Flatten(_) => crate::dialogs_flatten::inputs(),
         Surf::Helix(_) => crate::dialogs_helix::inputs(),
         Surf::Midsurface(_) => crate::dialogs_midsurface::inputs(),
         Surf::Patch { .. } => {
@@ -867,6 +871,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
         "surface.offset_curve" => {
             Surf::OffsetCurve(crate::dialogs_offset_curve::OffsetCurveOpts::new(crate::dialogs::length_default(&app.session, "5")))
         }
+        "sketch.flatten_surface" => Surf::Flatten(crate::dialogs_flatten::FlattenOpts::default()),
         "sketch.helix" => Surf::Helix(crate::dialogs_helix::HelixOpts::new(crate::dialogs::length_default(&app.session, "5"))),
         "surface.midsurface" => Surf::Midsurface(crate::dialogs_midsurface::MidOpts::default()),
         "surface.blend" => Surf::Blend { continuity: [Continuity::G1; 2], bulge: [0.0, 0.0], stitch: false },
@@ -1203,6 +1208,7 @@ pub(crate) fn rows(
         }
         Surf::Sweep(opts) => enter |= crate::dialogs_sweep::rows(host, opts, "ss"),
         Surf::OffsetCurve(o) => enter |= crate::dialogs_offset_curve::rows(host, o),
+        Surf::Flatten(o) => crate::dialogs_flatten::rows(host, o),
         Surf::Helix(o) => enter |= crate::dialogs_helix::rows(host, o, inputs, active, drafts),
         Surf::Loft { rail_fit, rail_type, continuity, keep_between, .. } => {
             crate::dialogs_sweep::rail_type_row(host, "sl", rail_type);
@@ -2331,6 +2337,7 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
             ("surface.untrim", p)
         }
         Surf::OffsetCurve(o) => crate::dialogs_offset_curve::command(app, o, inputs)?,
+        Surf::Flatten(o) => crate::dialogs_flatten::command(app, o, inputs)?,
         Surf::Helix(o) => crate::dialogs_helix::command(app, o, inputs)?,
         Surf::Midsurface(o) => crate::dialogs_midsurface::command(o, inputs)?,
         Surf::SplitFace { direction, keep_direction } => {

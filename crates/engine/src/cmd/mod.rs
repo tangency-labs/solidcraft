@@ -518,6 +518,7 @@ mod sketch_construction;
 mod sketch_corner_freeform;
 mod sketch_create;
 mod sketch_cut_notes;
+mod sketch_flatten;
 mod sketch_group;
 mod sketch_helix;
 #[doc(hidden)]
@@ -1061,6 +1062,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(surface_offset_curve::COMMANDS.iter());
     v.extend(sketch_modify::COMMANDS.iter());
     v.extend(sketch_project::COMMANDS.iter());
+    v.extend(sketch_flatten::COMMANDS.iter());
     v.extend(sketch_helix::COMMANDS.iter());
     v.extend(sketch_links::COMMANDS.iter());
     v.extend(features::COMMANDS.iter());

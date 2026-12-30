@@ -678,6 +678,7 @@ pub(crate) fn remap_link(source: &mut solidcraft_sketch::LinkSource, ids: &BTree
         | LinkSource::Body { body }
         | LinkSource::Vertex { body, .. }
         | LinkSource::Iso { body, .. }
+        | LinkSource::Flattened { body, .. }
         | LinkSource::Helix { body, .. }
         | LinkSource::Spun { body, .. } => mapped_name(body, bodies),
         LinkSource::SketchCurve { sketch, .. } | LinkSource::SketchPoint { sketch, .. } => {

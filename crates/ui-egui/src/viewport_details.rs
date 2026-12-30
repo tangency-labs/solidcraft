@@ -645,6 +645,10 @@ pub(crate) fn legacy_legends(app: &SolveApp, ui: &mut egui::Ui, viewport: egui::
     if let Some(legend) = crate::surface_types_view::legend(app) {
         descriptions.push(("surface_types:legend", legend));
     }
+    // The map of where Flatten Surface stretches the face, while its dialog previews it.
+    if let Some(legend) = crate::dialogs_flatten::legend(app) {
+        descriptions.push(("flatten:legend", legend));
+    }
     if !app.preferences.viewport_analysis_status {
         descriptions.push(("analysis:legend", legacy_description(app)));
     }

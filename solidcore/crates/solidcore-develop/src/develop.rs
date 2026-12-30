@@ -48,8 +48,11 @@
 //! | [`face`]             | (none)   |
 //! | [`inverse`]          | (none)   |
 //! | [`spiral`]           | (none)   |
+//! | [`spread`]           | (none)   |
+//! | [`stretched`]        | (none)   |
 //! | [`tangent`]          | (none)   |
 //! | [`walk`]             | (none)   |
+//! | [`onto`]             | (none)   |
 //! | [`hermite`]          | (none)   |
 //! | [`DevelopFailure`]   | (none)   |
 //!
@@ -65,11 +68,15 @@ pub mod flat;
 pub mod fold;
 pub mod hermite;
 pub mod inverse;
+pub mod onto;
 pub(crate) mod patch;
 pub mod rigid;
 pub(crate) mod segment;
 pub mod spiral;
+pub mod spread;
+pub mod stretched;
 pub mod tangent;
 #[cfg(test)]
 pub(crate) mod test_surfaces;
+pub mod trace;
 pub mod walk;

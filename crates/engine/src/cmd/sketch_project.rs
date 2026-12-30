@@ -590,6 +590,7 @@ fn projection_body(s: &Session, id: u64, src: &LinkSource, name: &str, path: Opt
             | LinkSource::Face { at, .. }
             | LinkSource::Vertex { at, .. }
             | LinkSource::OnSurface { at, .. }
+            | LinkSource::Flattened { at, .. }
             | LinkSource::Iso { at, .. } => *at,
             _ => return Ok(found),
         };
@@ -601,7 +602,9 @@ fn projection_body(s: &Session, id: u64, src: &LinkSource, name: &str, path: Opt
             let reach = solidcraft_doc::pick_reach(b);
             match src {
                 LinkSource::Edge { .. } => solidcraft_kernel::comb_edge_near(&b.body, point).ok().flatten().is_some_and(|(d, _)| d <= reach),
-                LinkSource::Face { .. } | LinkSource::OnSurface { .. } | LinkSource::Iso { .. } => b.body.face_at(point, reach).is_some(),
+                LinkSource::Face { .. } | LinkSource::OnSurface { .. } | LinkSource::Flattened { .. } | LinkSource::Iso { .. } => {
+                    b.body.face_at(point, reach).is_some()
+                }
                 LinkSource::Vertex { .. } => solidcraft_doc::naming::vertex_index_at(b, point).is_some(),
                 _ => false,
             }
@@ -850,6 +853,7 @@ fn link_source_needs_params(src: &LinkSource) -> bool {
             | LinkSource::Vertex { .. }
             | LinkSource::OnSurface { .. }
             | LinkSource::Iso { .. }
+            | LinkSource::Flattened { .. }
             | LinkSource::Helix { .. }
             | LinkSource::Spun { .. }
             | LinkSource::Origin
@@ -868,7 +872,7 @@ fn link_source_bodies_only(src: &LinkSource) -> bool {
     }
 }
 
-fn sketch_plane(doc: &Document, id: u64, st: &solidcraft_doc::ModelState) -> Result<Plane> {
+pub(super) fn sketch_plane(doc: &Document, id: u64, st: &solidcraft_doc::ModelState) -> Result<Plane> {
     let vals = if sketch_plane_needs_params(doc, id) { doc.evaluation_values() } else { std::collections::BTreeMap::new() };
     sketch_plane_with(doc, &vals, id, st)
 }
@@ -1021,6 +1025,7 @@ fn rename_link_body(source: &mut LinkSource, renames: &std::collections::HashMap
         | LinkSource::Vertex { body, .. }
         | LinkSource::OnSurface { body, .. }
         | LinkSource::Iso { body, .. }
+        | LinkSource::Flattened { body, .. }
         | LinkSource::Helix { body, .. }
         | LinkSource::Spun { body, .. } => {
             if let Some(new) = renames.get(body.as_str()) {

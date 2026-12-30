@@ -175,6 +175,7 @@ impl StraightPreview {
             routes: None,
             evaluated: None,
             report: None,
+            stretch_map: None,
             tapered: Vec::new(),
             grown: None,
             flange_corners: Vec::new(),

@@ -1258,6 +1258,14 @@ pub fn fill_closed_shells(body: &Body) -> Result<Body> {
     with_history(result, true, h, &record::counts(&[body]))
 }
 
+/// Face `face` of `r` alone, as a surface body of one face.
+pub(crate) fn face_alone(r: &Brep, face: usize) -> Result<Body> {
+    if face >= r.faces.len() {
+        return Err(invalid("the body has no such face"));
+    }
+    Parts::of(r, &[(face, false)])?.canonical()?.body()
+}
+
 /// Face `face` of a body alone, as a surface body of one face (its edges and vertices only).
 pub(crate) fn face_sheet(body: &Body, face: usize) -> Result<Body> {
     body.require_brep("face sheet")?;

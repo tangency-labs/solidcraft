@@ -90,6 +90,7 @@ pub mod dialogs_coupling;
 pub mod dialogs_dogbone;
 pub mod dialogs_end_cap;
 pub mod dialogs_end_plate;
+pub mod dialogs_flatten;
 pub mod dialogs_frame;
 pub mod dialogs_frame_plate;
 pub mod dialogs_gear;
@@ -5627,7 +5628,12 @@ impl SolveApp {
             }
         }
         if let Some(d) = &self.dialog {
-            v.extend(d.highlighted(&self.session));
+            let mut picks = d.highlighted(&self.session);
+            // A face coloured by where it stretches shows its colours, not the selection's blue.
+            if dialogs_flatten::mapped(self).is_some() {
+                picks.retain(|p| !matches!(p, solidcraft_engine::Sel::Face { .. }));
+            }
+            v.extend(picks);
         }
         v.extend(agent_chat::hovered_chip(self).iter().cloned());
         v.extend(agent_chat::model_changes_targets(self));

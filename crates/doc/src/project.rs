@@ -1427,6 +1427,11 @@ fn resolve_uncached(
             }
             Vec::new()
         }
+        LinkSource::Flattened { .. } => {
+            let laid = face_laid_flat(st, plane, src)?;
+            source = laid.source;
+            laid.geom
+        }
         LinkSource::Helix { .. } => {
             let (found, size, _, made) = helix_on_face(st, src)?;
             source = found;
@@ -2202,6 +2207,119 @@ pub fn turn_offset_sides(doc: &mut Document, sketch: u64, curve: &str) {
             };
         }
     }
+}
+
+/// The accuracy, in parts of the body's size, of a flattened edge its kind does not keep exactly
+/// ([`face_laid_flat`]).
+const FLAT_ACCURACY: f64 = 1e-6;
+
+/// How far apart (mm) the ends of two flattened edges that meet may lie at least: more than twice
+/// the tolerance a body's edges are made within.
+const FLAT_JOIN: f64 = 5e-5;
+
+/// How near a stretched face's outline is drawn to the flat it is read from, over the body's size: the
+/// flat is an approximation itself, by triangles a twentieth of the face long.
+const STRETCHED_ACCURACY: f64 = 5e-5;
+
+/// How much a face laid flat was stretched, as ratios of flat to face: 1.02 is 2 % more in the flat.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FlatStretch {
+    /// The least ratio of lengths anywhere on the face.
+    pub least: f64,
+    /// The largest ratio of lengths.
+    pub most: f64,
+    /// The ratio of the whole areas.
+    pub area: f64,
+}
+
+/// A face laid flat ([`face_laid_flat`]).
+#[derive(Clone, Debug)]
+pub struct LaidFlat {
+    /// The source as found again: the point moved onto its face, the body named.
+    pub source: LinkSource,
+    /// The flat's curves on the plane.
+    pub geom: Vec<LinkGeom>,
+    /// The stretch it took; `None` for a face that lies flat as it is.
+    pub stretch: Option<FlatStretch>,
+    /// The face in small pieces, each with its own stretch, in `st`'s frame; none for a face that lies
+    /// flat as it is.
+    pub pieces: Vec<solidcraft_kernel::developables::StretchPiece>,
+}
+
+/// The curves a [`LinkSource::Flattened`] gives on `plane` in `st`. The face is picked exactly (the B-rep face
+/// nearest the point) and laid flat by the kernel ([`solidcraft_kernel::developables::flatten_face`]);
+/// a plane face's edges are projected onto the plane it lies in, so a round hole stays a circle.
+/// Where the source allows it, a face that does not lie flat so is stretched as little as it takes
+/// ([`solidcraft_kernel::developables::stretch_face`]).
+///
+/// # Errors
+/// [`DocError::Invalid`] for a face that is gone, a mesh body, a face that does not lie flat without
+/// stretch, and the kernel's refusals.
+pub fn face_laid_flat(st: &ModelState, plane: &Plane, src: &LinkSource) -> Result<LaidFlat> {
+    use solidcraft_kernel::developables::{FlatFace, FlattenOnto, FlattenRefused, flatten_face, stretch_face};
+    let LinkSource::Flattened { body, at, along, inside, stretch } = src else {
+        return Err(DocError::Invalid("not a flattened face".into()));
+    };
+    let lost = || DocError::Invalid("the face no longer exists".into());
+    let mut best: Option<(f64, &crate::ModelBody, usize)> = None;
+    for b in st.bodies.iter().filter(|b| !b.body.is_mesh() && (body.is_empty() || b.name == *body)) {
+        if let Some((d, f)) = b.body.nearest_face(*at)
+            && best.is_none_or(|(bd, _, _)| d < bd)
+        {
+            best = Some((d, b, f));
+        }
+    }
+    let (d, target, face) = best.ok_or_else(|| {
+        if st.bodies.iter().any(|b| b.name == *body && b.body.is_mesh()) {
+            DocError::Invalid("a mesh body has no faces to flatten: pick a face of a solid or surface body".into())
+        } else {
+            lost()
+        }
+    })?;
+    let size = target.body.size().max(1e-9);
+    if d > size * 0.25 {
+        return Err(lost());
+    }
+    let q = target.body.point_lies_on_face(face, *at, size * 0.25)?.unwrap_or(*at);
+    let onto = FlattenOnto { plane: *plane, at: q, along: *along, inside: *inside };
+    let mut stretched = None;
+    let mut pieces = Vec::new();
+    let refused = |why: FlattenRefused| {
+        DocError::Invalid(match why {
+            FlattenRefused::Stretches => {
+                "the face curves both ways, so it cannot be laid flat without stretching it: pick a flat, cylindrical or conical face, or another face that is straight one way, or allow stretching (`stretch`)".into()
+            }
+            FlattenRefused::Direction => "the direction stands square to the face: give one that runs along it".into(),
+            FlattenRefused::Tip => "the point is the cone's tip, where the face has no direction: pick another point of the face".into(),
+            FlattenRefused::NoSeam => "the face runs all the way round with no edge to cut it open at: split it first".into(),
+            FlattenRefused::Other(why) => format!("the face cannot be laid flat: {why}"),
+            FlattenRefused::NoKernel => "this build has no kernel to lay a face flat".into(),
+        })
+    };
+    let geom = match flatten_face(&target.body, face, &onto, size * FLAT_ACCURACY) {
+        // A face that curves both ways, or one the kernel does not prove to lie flat.
+        Err(FlattenRefused::Stretches | FlattenRefused::Other(_)) if *stretch => {
+            let laid = stretch_face(&target.body, face, &onto, size * STRETCHED_ACCURACY).map_err(refused)?;
+            let [least, most] = laid.stretch;
+            stretched = Some(FlatStretch { least, most, area: laid.area });
+            pieces = laid.pieces;
+            projection_links(laid.loops.into_iter().flatten().collect())?
+        }
+        Err(why) => return Err(refused(why)),
+        Ok(FlatFace::Plane(own)) => {
+            let mut nets = solidcraft_kernel::projection::NET_WORK;
+            let edges = solidcraft_kernel::picks::face_edge_indices(&target.body, face);
+            exact_edges_within(target, &own, &edges, &mut nets)?.into_iter().flatten().flatten().collect()
+        }
+        Ok(FlatFace::Loops(loops)) => {
+            let mut drawn = projection_links(loops.into_iter().flatten().collect())?;
+            // The body's edges meet within their own tolerance, and so do their images.
+            meet_at_shared_ends(&mut drawn, (size * FLAT_ACCURACY).max(FLAT_JOIN));
+            drawn
+        }
+    };
+    let source = LinkSource::Flattened { body: target.name.clone(), at: q, along: *along, inside: *inside, stretch: *stretch };
+    Ok(LaidFlat { source, geom, stretch: stretched, pieces })
 }
 
 /// A helix a [`LinkSource::Helix`] gives in `st`: the source as found again (the face's point
