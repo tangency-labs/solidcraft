@@ -15,8 +15,8 @@ use solidcraft_geom::prelude::*;
 
 use super::CommandSpec;
 use crate::params::{
-    UNKNOWN_COMMAND, bad, bool_, direction3, expr, expr_problem, opt_vec3, pattern_skip, req_expr, str_, string_list, string_list_or_default, vec2,
-    vec3,
+    UNKNOWN_COMMAND, bad, bool_, direction3, expr, expr_problem, name_or_id_values, opt_vec3, pattern_skip, req_expr, str_, string_list,
+    string_list_or_default, vec2, vec3,
 };
 use crate::schema::component::IndependentPlacement;
 use crate::schema::face_edits::{DeleteFaceParams, OffsetFaceParams, TransformFaceParams};
@@ -311,7 +311,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&PATTERN_RECTANGULAR_CONTRACT)
         .output(output_schema_for::<PatternResult>)
         .params(concat!(
-            "features: [names] | bodies: [names] | components: [names] | faces: [[x,y,z] | face names] (body?: the faces of a pocket, hole or boss, ",
+            "features: [names or ids] | bodies: [names] | components: [names] | faces: [[x,y,z] | face names] (body?: the faces of a pocket, hole or boss, ",
             "which is copied and cut from or joined to their body); ",
             "body_name_start?: integer >= 0 (default 1); body_name_template?: string template (body or feature copies, join false; {i} starts at body_name_start (default 1); {j} required for multiple new bodies per feature copy; original unchanged); ",
             "dir1: [x,y,z]; ",
@@ -341,7 +341,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&PATTERN_CIRCULAR_CONTRACT)
         .output(output_schema_for::<PatternResult>)
         .params(concat!(
-            "features: [names] | bodies: [names] | components: [names] | faces: [[x,y,z] | face names] (body?: the faces of a pocket, hole or boss, ",
+            "features: [names or ids] | bodies: [names] | components: [names] | faces: [[x,y,z] | face names] (body?: the faces of a pocket, hole or boss, ",
             "which is copied and cut from or joined to their body); ",
             "body_name_start?: integer >= 0 (default 1); body_name_template?: string template (body or feature copies, join false; {i} starts at body_name_start (default 1); {j} required for multiple new bodies per feature copy; original unchanged); ",
             "axis: X|Y|Z | construction axis name (followed when edited) | {origin, dir} (origin coordinates may be length expressions; the pattern follows them) | {edge|face: [x,y,z]} (a straight or circular edge, or a cylinder, cone or torus face: about its axis, followed as the model changes) | {sketch, curve} (a line of a sketch, followed as the sketch changes); ",
@@ -359,7 +359,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&PATTERN_PATH_CONTRACT)
         .output(output_schema_for::<PatternResult>)
         .params(concat!(
-            "features: [names] | bodies: [names]; ",
+            "features: [names or ids] | bodies: [names]; ",
             "body_name_start?: integer >= 0 (default 1); body_name_template?: string template (body or feature copies, join false; {i} starts at body_name_start (default 1); {j} required for multiple new bodies per feature copy; original unchanged); ",
             "path_sketch: sketch; ",
             "path: [curve ids in order]; ",
@@ -379,7 +379,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&MIRROR_CONTRACT)
         .output(output_schema_for::<MirrorResult>)
         .params(concat!(
-            "features: [names] | bodies: [names] (combine?: join with the original; placements?: [[occurrence ids]] one per body to pick exact placements); ",
+            "features: [names or ids] | bodies: [names] (combine?: join with the original; placements?: [[occurrence ids]] one per body to pick exact placements); ",
             "plane: XY|XZ|YZ|construction plane name or id|{face, body?, index?, path?, fixed?}|{origin, normal}|{origin, x_dir, y_dir} (follows a picked face, a construction plane or length expressions in an explicit origin) | ",
             "components: [component or occurrence names] places whole components again as their mirror image (as?: instance|opposite_hand; symmetry?: auto|X|Y|Z; follow?: bool; see component.mirror)",
             feature_common_doc!(),
@@ -2001,8 +2001,6 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
         made.require_sheet_faces = false;
     }
     s.refresh();
-    // Before anything goes by the new bodies' names.
-    s.step_over_held_names(Some(id));
     // A feature that makes more bodies than it was given names (a multi-profile extrude with one
     // `body_name`) has the rest numbered after the first by the evaluator: `Ribs`, `Ribs (2)`,
     // `Ribs (3)`… (#266, #373). They are stored on the feature, so recomputes and saved designs
@@ -2598,6 +2596,44 @@ fn carry_painted_faces(s: &mut Session, before: &solidcraft_doc::ModelState, pie
         s.doc_mut().appearances.faces.extend(faces);
     }
     Ok(())
+}
+
+/// Give each body a pasted feature made (`(body, original)`) what the original has in `from`: its
+/// physical material, body appearance, what `body.mass` says of it, edge lines and collision shape
+/// (#41598). The two are independent, so unlike a pattern's copy it does not follow the original.
+pub(super) fn pasted_bodies_keep_looks(s: &mut Session, from: &solidcraft_doc::Document, pasted: &[(String, String)]) {
+    let state = s.model.state();
+    let pasted: Vec<_> = pasted.iter().filter(|(body, _)| state.body(body).is_some()).collect();
+    if pasted.is_empty() {
+        return;
+    }
+    let doc = s.doc_mut();
+    for (body, original) in pasted {
+        // A pasted Pattern's or Mirror's copy has these from the body it is a copy of, unless the
+        // original has others of its own, or none.
+        let material = from.resolved_body_material(original).unwrap_or(solidcraft_doc::DEFAULT_MATERIAL);
+        if doc.resolved_body_material(body).unwrap_or(solidcraft_doc::DEFAULT_MATERIAL) != material {
+            doc.materials.insert(body.clone(), material.to_string());
+        }
+        match from.appearances.bodies.get(original) {
+            Some(look) => doc.appearances.bodies.insert(body.clone(), look.clone()),
+            None => doc.appearances.bodies.remove(body),
+        };
+        match from.identification_body(original) {
+            Some(tint) => doc.identification.bodies.insert(body.clone(), tint),
+            None => doc.identification.bodies.remove(body),
+        };
+        doc.set_mass_choice(body, from.mass_choice(original));
+        if from.edgeless_bodies.contains(original) {
+            doc.edgeless_bodies.insert(body.clone());
+        }
+        if from.triangle_edge_bodies.contains(original) {
+            doc.triangle_edge_bodies.insert(body.clone());
+        }
+        if let Some(shape) = from.collision_shapes.get(original) {
+            doc.collision_shapes.insert(body.clone(), *shape);
+        }
+    }
 }
 
 fn extrude(s: &mut Session, p: &Value) -> Result<Value> {
@@ -3502,6 +3538,7 @@ pub(super) fn extent_param(s: &Session, p: &Value, cmd: &str) -> Result<Extent> 
         to2_ref,
         extend_to_face: extend,
         to_snapped_face: false,
+        to_guessed_end: false,
         to_next: false,
     })
 }
@@ -5922,6 +5959,59 @@ pub(super) fn add_note(reply: &mut Value, note: &str) {
     out.insert("note".into(), Value::from(note));
 }
 
+/// A body in a feature's list, with what tells two picks of one body apart: the placement a
+/// Pattern or Mirror copies it from, or the frame a copying Move captured. Empty where the list
+/// has only names.
+type BodyPick<'a> = (&'a str, Vec<u64>);
+
+/// Each of `bodies` with its entry of `from`, which counts only with one entry per body.
+fn body_picks<'a, B: AsRef<str>>(bodies: &'a [B], from: &[Vec<u64>]) -> Vec<BodyPick<'a>> {
+    let from = if from.len() == bodies.len() { from } else { &[] };
+    bodies.iter().enumerate().map(|(i, b)| (b.as_ref(), from.get(i).cloned().unwrap_or_default())).collect()
+}
+
+/// Frames as [`BodyPick`] compares them.
+fn frame_keys(frames: &[solidcraft_doc::Mat]) -> Vec<Vec<u64>> {
+    frames.iter().map(|m| m.iter().flatten().map(|v| v.to_bits()).collect()).collect()
+}
+
+/// The bodies a feature acts on once for each time they are listed. Empty for other features.
+fn acted_on(kind: &FeatureKind) -> Vec<BodyPick<'_>> {
+    match kind {
+        FeatureKind::Move { bodies, copy_frames, .. } => body_picks(bodies, &frame_keys(copy_frames)),
+        FeatureKind::Pattern { bodies, placements, .. } | FeatureKind::Mirror { bodies, placements, .. } => body_picks(bodies, placements),
+        FeatureKind::Scale { bodies, .. }
+        | FeatureKind::Align { bodies, .. }
+        | FeatureKind::Thicken { bodies, .. }
+        | FeatureKind::Stitch { bodies, .. } => body_picks(bodies, &[]),
+        _ => Vec::new(),
+    }
+}
+
+/// Refuses `picks` that list one body twice at one placement (#41338): the feature would act on it
+/// twice. `saved` is the feature an edit changes: a list it was saved with stays, so a design made
+/// before this check keeps its shape and its other values can still be edited.
+fn refuse_listed_twice(cmd: &str, picks: &[BodyPick<'_>], saved: Option<&FeatureKind>) -> Result<()> {
+    if saved.is_some_and(|saved| acted_on(saved) == picks) {
+        return Ok(());
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    match picks.iter().find(|pick| !seen.insert(*pick)) {
+        Some((body, _)) => Err(bad(cmd, format!("body `{body}` was listed more than once"))),
+        None => Ok(()),
+    }
+}
+
+/// [`refuse_listed_twice`] for a feature as `timeline.edit` leaves it, `was` before the edit.
+pub(crate) fn refuse_edit_listing_twice(was: &FeatureKind, now: &FeatureKind, cmd: &str) -> Result<()> {
+    refuse_listed_twice(cmd, &acted_on(now), Some(was))
+}
+
+/// The feature Edit Feature is making again, as saved.
+fn redefined(s: &Session) -> Option<&FeatureKind> {
+    s.redefining.and_then(|id| s.doc.feature(id)).map(|feature| &feature.kind)
+}
+
 fn move_bodies_as_given(s: &mut Session, p: &Value) -> Result<Value> {
     let normalized = move_matrix_params(p)?;
     let p = normalized.as_ref().unwrap_or(p);
@@ -5944,6 +6034,12 @@ fn move_bodies_as_given(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if p.get("copy").is_some_and(|v| !v.is_boolean()) {
         return Err(bad(cmd, "copy must be a boolean"));
+    }
+    // Before the move is split by frame or run on placements. Two placements of one body still
+    // have the two names they were picked by here, except in a copy, which is checked where its
+    // frames are captured (`frames::to_local`).
+    if !bool_(p, "copy").unwrap_or(false) {
+        refuse_listed_twice(cmd, &body_picks(&string_list(cmd, p, "bodies")?, &[]), redefined(s))?;
     }
     let body_features = feature_body_refs(s, p, "body_features", cmd)?;
     if !body_features.is_empty() && copied_components(p)?.is_some() {
@@ -6097,6 +6193,7 @@ fn copy_components(s: &mut Session, p: &Value, paths: Vec<Vec<u64>>) -> Result<V
     if let Some(object) = rest.as_object_mut() {
         object.remove("occurrences");
     }
+    refuse_listed_twice(cmd, &body_picks(&string_list(cmd, &rest, "bodies")?, &[]), None)?;
     // Bodies in differently placed frames split by frame (`frames::split_move`, #9660), as a move of them alone does.
     let split = crate::frames::split_move(s, &rest)?;
     let bodies = if has_bodies && split.is_none() { Some(crate::frames::to_local(s, cmd, &rest)?.unwrap_or_else(|| rest.clone())) } else { None };
@@ -6249,15 +6346,19 @@ fn move_body_feature(s: &mut Session, p: &Value) -> Result<Value> {
         check_feature_body_frames(s, cmd, &bodies, &body_features, "moved")?;
     }
     let translate = point_param(s, p, "translate", cmd)?.unwrap_or_else(|| point_expr(Vec3::ZERO));
-    let origin = point_param(s, p, "origin", cmd)?;
+    let mut origin = point_param(s, p, "origin", cmd)?;
     let rotate_about = move_turn_about(s, p, cmd)?;
     let follows_bodies = move_follows(s, p, &bodies, &body_features, origin.as_ref())?;
     let copy = bool_(p, "copy").unwrap_or(false);
     // The command boundary captures these before instance names become definition names.
     let copy_frames: Vec<solidcraft_doc::Mat> = if copy && !bodies.is_empty() {
-        p.get("_copy_frames")
-            .cloned()
-            .or_else(crate::frames::take_copy_frames)
+        let captured = p.get("_copy_frames").cloned().or_else(crate::frames::take_copy_frames);
+        // Captured frames come with names checked as they were picked. Without them the names are
+        // the bodies' own, each once.
+        if captured.is_none() {
+            refuse_listed_twice(cmd, &body_picks(&bodies, &[]), None)?;
+        }
+        captured
             .map(|v| serde_json::from_value(v).map_err(|_| bad(cmd, "invalid copy placements")))
             .transpose()?
             .unwrap_or_else(|| vec![solidcraft_doc::IDENTITY; bodies.len()])
@@ -6268,6 +6369,13 @@ fn move_body_feature(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "invalid copy placements"));
     }
     let sources = if copy { resolved_body_names(s, &bodies, &body_features) } else { Vec::new() };
+    // A turn about an edge keeps where that edge is, for when it is gone: without an `origin` it
+    // would turn about the design's origin (#17974).
+    if let (Some(about), None, Some(axis)) = (&rotate_about, &origin, p.get("axis").and_then(direction3)) {
+        s.flush_deferred_edits();
+        let names: Vec<BodyName> = resolved_body_names(s, &bodies, &body_features).into_iter().map(BodyName).collect();
+        origin = solidcraft_doc::move_turn_point(&s.doc, &s.model.state(), s.active_component, &names, about, axis).map(point_expr);
+    }
     // The joints on the parts whose bodies move keep them where they are moved (#26624): the
     // refresh that adds the feature solves them.
     if !copy && !s.doc.assembly.joints.is_empty() {
@@ -6342,7 +6450,8 @@ fn copy_keeps_appearance(s: &mut Session, reply: &Value, sources: &[String], cmd
 }
 
 /// Seed bodies whose copies inherit body-level appearance, edge visibility, and collision shape
-/// from a copy feature (`Pattern`, `Mirror`, or `Move` copy).
+/// from a copy feature (`Pattern`, `Mirror`, or `Move` copy). Empty for a Pattern or Mirror of
+/// features: what each of its bodies is a copy of is read from the bodies ([`copy_pairs_for`]).
 pub(crate) fn copy_sources_of(s: &Session, feature_id: Option<u64>, kind: &FeatureKind) -> Option<Vec<String>> {
     match kind {
         FeatureKind::Pattern { bodies, components, occurrences, join, .. }
@@ -6377,15 +6486,21 @@ pub(crate) fn copy_sources_of(s: &Session, feature_id: Option<u64>, kind: &Featu
                 (!out.is_empty()).then_some(out)
             }
         }
+        FeatureKind::Pattern { .. } | FeatureKind::Mirror { .. } if kind.repeats_features() => Some(Vec::new()),
         _ => None,
     }
 }
 
 /// Pair each copy body made by feature `id` with its seed body name in `sources`, reading the
 /// feature's own evaluation result (so later features that consume or join a copy do not break
-/// alignment) and skipping sources the pattern left out.
+/// alignment) and skipping sources the pattern left out. A body made by a Pattern or Mirror of
+/// features is paired with the body it is a copy of, or with an empty name when that is not known.
 pub(crate) fn copy_pairs_for(s: &Session, id: u64, sources: &[String]) -> Option<Vec<(String, String)>> {
     let state = s.model.result(id).filter(|r| r.error.is_none() && !r.skipped).map(|r| r.state.clone()).unwrap_or_else(|| s.model.state());
+    if s.doc.feature(id).is_some_and(solidcraft_doc::Feature::repeats_features) {
+        let made = state.bodies.iter().filter(|b| b.feature == id && b.split_from.is_none());
+        return Some(made.map(|b| (b.name.clone(), b.copied_from.clone().map(|(from, _)| from).unwrap_or_default())).collect());
+    }
     let left_out = state.pattern_left_out(id);
     let active_sources: Vec<&String> = sources.iter().enumerate().filter(|(i, _)| !left_out.contains(i)).map(|(_, src)| src).collect();
     let copies: Vec<String> = state.bodies.iter().filter(|b| b.feature == id).map(|b| b.name.clone()).collect();
@@ -6418,8 +6533,9 @@ pub(super) fn copy_keeps_appearance_for(
         return Err(bad(cmd, "the copy did not make the same number of bodies for each body it copied"));
     };
     let mut appearance_changes: Vec<(String, Option<solidcraft_doc::appearance::Look>)> = Vec::new();
-    for (copy, source) in pairs {
-        let same_source = previous_sources.and_then(|prev| prev.get(&copy)).is_some_and(|old| old == &source);
+    for (copy, source) in pairs.into_iter().filter(|(_, source)| !source.is_empty()) {
+        // A copy whose source was not known before keeps what was set on it.
+        let same_source = previous_sources.and_then(|prev| prev.get(&copy)).is_some_and(|old| old == &source || old.is_empty());
         if !same_source {
             if let Some(tint) = s.doc.identification_body(&source) {
                 s.doc_mut().identification.bodies.insert(copy.clone(), tint);
@@ -6470,15 +6586,20 @@ pub(super) fn copy_keeps_appearance_for(
 }
 
 fn source_features(s: &Session, p: &Value, cmd: &str) -> Result<Vec<solidcraft_doc::FeatureId>> {
-    let names = string_list(cmd, p, "features")?;
-    if names.is_empty() {
+    let keys = name_or_id_values(cmd, p, "features")?;
+    if keys.is_empty() {
         return Err(bad(cmd, "`features` must list features to copy"));
     }
     // Names stay input only: the feature stores its seeds by id (#1134), resolved the way
     // evaluation used to resolve them (a shared sketch name does not win over the geometry).
     // The seed is found in the component that asks for it, since a name belongs to the
-    // component that holds the feature (#11258).
-    names.iter().map(|n| s.doc.seed_feature_in(n, s.active_component).map(|f| f.id.into()).map_err(|e| bad(cmd, e.to_string()))).collect()
+    // component that holds the feature (#11258). A number is an id, as in the timeline's commands.
+    keys.iter()
+        .map(|key| match key.as_str() {
+            Some(name) => s.doc.seed_feature_in(name, s.active_component).map(|f| f.id.into()).map_err(|e| bad(cmd, e.to_string())),
+            None => super::edit::feature_id(s, Some(key), cmd).map(Into::into),
+        })
+        .collect()
 }
 
 /// An axis line from its parameter, with what it follows: an edge or round face of the model
@@ -6870,7 +6991,7 @@ fn finish_pattern(
         // The pattern is added either way: when it made no copies (the feature failed to
         // evaluate) or an uneven number of them, there is nothing to tell the copies apart by
         // and they keep no look, as before. (Appearance copy from main.)
-        if !copied.is_empty() && (!join || copied.len() == 1) {
+        if copied.is_empty() || !join || copied.len() == 1 {
             let _ = copy_keeps_appearance(s, &reply, &copied, "pattern");
         }
         if is_comp_pattern {
@@ -7108,7 +7229,7 @@ fn pattern_sources(s: &Session, p: &Value, cmd: &str) -> Result<(Vec<solidcraft_
         if cmd == PATH_PATTERN {
             return Err(bad(cmd, "Pattern on Path copies features, bodies or components: for faces use Rectangular or Circular Pattern"));
         }
-        if !string_list(cmd, p, "features")?.is_empty()
+        if !name_or_id_values(cmd, p, "features")?.is_empty()
             || !string_list(cmd, p, "bodies")?.is_empty()
             || !string_list(cmd, p, "components")?.is_empty()
             || !pattern_occurrences(p, cmd)?.is_empty()
@@ -8015,7 +8136,9 @@ fn mirror(s: &mut Session, p: &Value) -> Result<Value> {
     if !combine {
         super::print_face::copies_keep_print_faces(s, &reply, &bodies);
     }
-    if !combine || bodies.len() == 1 {
+    if bodies.is_empty() {
+        copy_keeps_appearance(s, &reply, &[], cmd)?;
+    } else if !combine || bodies.len() == 1 {
         copies_keep_looks(s, &reply, &bodies)?;
     }
     if let Some(note) = warning {
@@ -9569,7 +9692,10 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
             if single && (ids.len() != 1 || flip) {
                 return Err(bad(cmd, "a `single` hole takes one sketch point and no `flip`"));
             }
-            Some((solidcraft_doc::SketchPoints { sketch: SketchId(sketch), ids, flip, single, legacy_face_roles: false }, first, -n))
+            // With a `position` on a face as well, the point may lie off that face (#34771): the
+            // hole is drilled where the point, moved along the hole's axis, meets the face.
+            let onto_face = single && p.get("position").is_some_and(|v| !v.is_null());
+            Some((solidcraft_doc::SketchPoints { sketch: SketchId(sketch), ids, flip, single, onto_face, legacy_face_roles: false }, first, -n))
         }
         _ => None,
     };
@@ -9723,7 +9849,8 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
     }
     // Read a pick before reference edges move it. A point that has no body frame can coincide
     // with an unrelated body's face in the definition state; look at placed geometry instead.
-    let picked = if points.is_none() { picked_bodies(s, position) } else { None };
+    let onto_face = points.as_ref().is_some_and(|(sp, _, _)| sp.onto_face);
+    let picked = if points.is_none() || onto_face { picked_bodies(s, position) } else { None };
     let can_snap = p.get("direction").is_some_and(|v| !v.is_null()) && (depth.is_some() || p.get("to").is_some());
     let world_position = || {
         if crate::frames::mapped() { solidcraft_doc::apply_point(&s.active_component_frame(), position) } else { position }
@@ -9757,6 +9884,10 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
     // hole measured from its position (`measure_from`) may lie off the face, above it or inside
     // the body: it still starts at the face its axis meets, `direction` saying which way.
     if off_face && !can_snap && measure_from == solidcraft_doc::HoleMeasure::EntryFace {
+        return Err(no_face());
+    }
+    // A Single hole drilled onto its face (#34771): `position` picks that face.
+    if onto_face && !solidcraft_doc::on_a_face_exactly(&*s.world_state()?, crate::frames::picked_world(position, 0).unwrap_or_else(world_position)) {
         return Err(no_face());
     }
     // Ordinary sketch-point holes use the sketch normal and ignore this input.
@@ -10068,7 +10199,7 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
                 // further along, past the face, doesn't take them. Stored, so recomputes and
                 // reopening keep the same scope.
                 p["participants"] = json!([body]);
-            } else if points.is_none()
+            } else if (points.is_none() || onto_face)
                 && !off_face
                 && !position_in_component
                 && let Some(body) = body_of_other_component_at(s, position, picked.as_deref())
@@ -10085,7 +10216,7 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
                 // through Select Other, or hidden with the dialog open): it is the one the hole
                 // is for.
                 if !shown.is_empty()
-                    && points.is_none()
+                    && (points.is_none() || onto_face)
                     && !position_in_component
                     && let Some(body) = hidden_body_picked_at(s, position, &shown)
                 {
@@ -11820,10 +11951,22 @@ fn scale(s: &mut Session, p: &Value) -> Result<Value> {
     if bodies.is_empty() && body_features.is_empty() {
         return Err(bad(cmd, "`bodies` must list bodies"));
     }
+    // Two placements of one body are one name by now (`frames::Mapper::scaled_bodies`).
+    refuse_listed_twice(cmd, &body_picks(&bodies, &[]), redefined(s))?;
     if !body_features.is_empty() {
         check_feature_body_frames(s, cmd, &bodies, &body_features, "scaled")?;
     }
+    let size = p.get("size").filter(|v| !v.is_null());
+    if size.is_some() && ["factor", "factors"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null())) {
+        return Err(bad(cmd, "give `size`, `factor` or `factors`, not two of them"));
+    }
+    if size.is_some() {
+        // The bodies as every earlier step leaves them.
+        s.flush_deferred_edits();
+    }
+    let sized = size.map(|size| super::scale_size::factors(s, size, &bodies, &body_features)).transpose()?;
     let factors: Option<[Expr; 3]> = match p.get("factors").and_then(Value::as_array) {
+        _ if sized.is_some() => sized,
         Some(a) if a.len() == 3 => {
             let e: Vec<String> = a.iter().map(|v| v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string())).collect();
             for x in &e {
@@ -11837,7 +11980,7 @@ fn scale(s: &mut Session, p: &Value) -> Result<Value> {
     let factor = match (&factors, optional_expr(p, "factor", cmd)?) {
         (_, Some(f)) => f,
         (Some(_), None) => "1".into(),
-        (None, None) => return Err(bad(cmd, "give `factor` or `factors`")),
+        (None, None) => return Err(bad(cmd, "give `factor`, `factors` or `size`")),
     };
     check_expr(s, &factor, Kind::Unitless, cmd, "factor")?;
     // Both given: a `factor` beside `factors` was dropped without a word. A `factor` of 1 is the

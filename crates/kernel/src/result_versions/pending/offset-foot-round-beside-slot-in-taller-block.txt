@@ -1,0 +1,1 @@
+offset: a round at a boss's foot beside a slot in a taller block, put back by a face move, rests on the slot's edge, as in the fillet, instead of overhanging the slot (#44060)

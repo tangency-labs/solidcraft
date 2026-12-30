@@ -1381,8 +1381,10 @@ impl<'b, 'a> Builder<'b, 'a> {
         // tolerance: that is a LINE written as a spline. Any other curve is the edge's shape:
         // the vertex's tolerance covers the gap, and one no tolerance covers is refused
         // (`raise_vertex`).
+        // A straight B-spline that turns back on its line is that segment too (#12805).
         let far = gaps.iter().any(|g| !(VERTEX_GAP_MARGIN * g <= MAX_TOLERANCE));
-        if far && !closed && ps != pe {
+        let turns_back = straight_spline_turns_back(&curve, interval, self.asm.tol);
+        if (far || turns_back) && !closed && ps != pe {
             let line = matches!(curve, BCurve::Line { .. });
             if line || straight_spline(&curve, self.asm.tol) {
                 let [a, z] = vertices;
@@ -1391,6 +1393,8 @@ impl<'b, 'a> Builder<'b, 'a> {
                 gaps = [0.0; 2];
                 if line && !from_spline {
                     self.asm.lines_between_vertices += 1;
+                } else if turns_back {
+                    self.asm.straight_splines_turned_back += 1;
                 } else {
                     self.asm.straight_splines_between_vertices += 1;
                 }
@@ -2940,16 +2944,7 @@ pub(crate) fn unfolded_surface(s: &BSurface, tol: f64) -> Option<(BSurface, usiz
 /// apart. Every point of such a curve is a convex combination of its control points, so the
 /// curve lies within `tol` of that line: it is a straight line written as a spline.
 pub(crate) fn straight_spline(c: &BCurve, tol: f64) -> bool {
-    let points: Vec<Vec3> = match c {
-        BCurve::Spline { points, .. } => points.iter().map(|p| Vec3::new(p[0], p[1], p[2])).collect(),
-        BCurve::RationalSpline { homogeneous, .. } => {
-            if !homogeneous.iter().all(|h| h[3] > 0.0) {
-                return false;
-            }
-            homogeneous.iter().map(|h| Vec3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3])).collect()
-        }
-        _ => return false,
-    };
+    let Some(points) = control_points(c) else { return false };
     let (Some(&a), Some(&z)) = (points.first(), points.last()) else { return false };
     if !points.iter().all(|p| p.x.is_finite() && p.y.is_finite() && p.z.is_finite()) {
         return false;
@@ -2963,6 +2958,31 @@ pub(crate) fn straight_spline(c: &BCurve, tol: f64) -> bool {
         let off = Vec3::new(p.x - a.x, p.y - a.y, p.z - a.z).cross(span).len() / length;
         off <= tol
     })
+}
+
+/// The control points of a B-spline (plain, or rational with positive weights).
+fn control_points(c: &BCurve) -> Option<Vec<Vec3>> {
+    match c {
+        BCurve::Spline { points, .. } => Some(points.iter().map(|p| Vec3::new(p[0], p[1], p[2])).collect()),
+        BCurve::RationalSpline { homogeneous, .. } if homogeneous.iter().all(|h| h[3] > 0.0) => {
+            Some(homogeneous.iter().map(|h| Vec3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3])).collect())
+        }
+        _ => None,
+    }
+}
+
+/// Whether `c` is a [`straight_spline`] whose piece on `interval`, the part the edge uses, steps back
+/// along its line by more than `tol` (mm). The edge can then run past an end or over itself, and has
+/// a point where it stops and turns round, which nothing can be cut along.
+fn straight_spline_turns_back(c: &BCurve, interval: [f64; 2], tol: f64) -> bool {
+    use solidcore_nurbs::spline::{HPoint, piece_steps_back};
+    let (knots, ctrl): (_, Vec<HPoint>) = match c {
+        BCurve::Spline { knots, points, .. } => (knots, points.iter().map(|&[x, y, z]| HPoint { x, y, z, w: 1.0 }).collect()),
+        BCurve::RationalSpline { knots, homogeneous, .. } => (knots, homogeneous.iter().map(|&[x, y, z, w]| HPoint { x, y, z, w }).collect()),
+        _ => return false,
+    };
+    let Some(degree) = knots.len().checked_sub(ctrl.len() + 1) else { return false };
+    straight_spline(c, tol) && piece_steps_back(degree, knots, &ctrl, interval, tol)
 }
 
 /// A spline curve whose control polygon turns back on itself by no more than `tol`, with those

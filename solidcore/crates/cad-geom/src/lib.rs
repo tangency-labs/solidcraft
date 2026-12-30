@@ -45,7 +45,9 @@ pub mod conic_segment;
 pub mod constraint;
 pub mod correlation;
 pub mod cover;
+pub mod csg;
 pub mod curve_joins;
+pub mod curved;
 pub mod cylinder;
 pub mod det;
 pub mod dimension;
@@ -123,6 +125,7 @@ pub mod rigid;
 pub mod rigid_match;
 pub mod ring;
 pub mod rolling_circle;
+pub mod round_reach;
 pub mod round_step;
 pub mod run;
 pub mod runs_along;
@@ -152,6 +155,7 @@ pub mod vec_geom;
 pub mod vector;
 pub mod view_orientation;
 pub mod view_part;
+pub mod wide_ring;
 
 #[cfg(test)]
 mod plate_layout_tests;
