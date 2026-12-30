@@ -322,6 +322,7 @@ class RealWorkspace(unittest.TestCase):
     def test_a_pull_request_tests_the_readers_of_changed_test_data(self):
         for path, ws, sc in [
             ("tests/units/length_fields.txt", ["solidcraft-engine"], []),
+            ("tests/kernel-cases/EXEMPT", ["xtask"], []),
             ("tests/ssi-corpus/cases/c1_cone_plane_ellipse.json.gz", ["solidcraft-smlib"], []),
             ("solidcore/fixtures/topology.brep_p4/island_swap.smb", [], ["diagnostics"]),
         ]:
@@ -339,6 +340,10 @@ class RealWorkspace(unittest.TestCase):
             self.assertIn(reader, ws, path)
             self.assertEqual((sc, unread), ([], []), path)
             self.assertLess(len(ws), 12, path)
+
+    def test_a_readme_is_not_found_by_its_name_alone(self):
+        p = "tests/nobody/README.md"
+        self.assertEqual(affected.changed(self.meta, [p]), ([], [], [p]))
 
     def test_a_file_no_package_reads_is_reported(self):
         for p in ["examples/no-source-names-this.json", "vendor/new/src/lib.rs", "tests/nobody/no-source-names-this.step", "solidcore/fixtures/nobody/x.smb"]:

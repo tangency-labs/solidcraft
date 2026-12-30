@@ -104,6 +104,8 @@ TEST_DATA = {
     "tests/kernel-cases/": ("apps/solidcraft-cli/", "crates/cadmpeg/", "crates/engine/", "crates/io/",
                             "crates/kernel-solidcore/", "xtask/"),
 }
+# The commands without a kernel case: most new commands add a line. Only xtask reads it.
+EXEMPT = "tests/kernel-cases/EXEMPT"
 # Vendored crates.io patches (vendor/<tree>/) and the dependency names through which workspace
 # packages reach them: egui's tree (vendor/egui/, git subtree) through any of its crates. A vendored
 # tree no entry names selects the full workspace.
@@ -197,11 +199,13 @@ def solidcore_crates(root):
 
 def naming(base, dirs, paths):
     """{path: the packages of {name: its directory under base} whose Rust sources (not their comment lines) name the file, or else end
-    a string with a folder it is in (at least two deep: a test that reads the whole folder)}."""
+    a string with a folder it is in (at least two deep: a test that reads the whole folder)}. A README.md
+    counts as named only together with its folder: nearly every package names one."""
     wanted = {}
     for path in paths:
         parts = path.split("/")
-        wanted[path] = ["/".join(parts[-2:]), parts[-1]] + ["/".join(parts[:n]) + '"' for n in range(len(parts) - 1, 1, -1)]
+        name = [] if parts[-1] == "README.md" else [parts[-1]]
+        wanted[path] = ["/".join(parts[-2:]), *name] + ["/".join(parts[:n]) + '"' for n in range(len(parts) - 1, 1, -1)]
     readers = {w: set() for ws in wanted.values() for w in ws}
     if not readers:
         return {}
@@ -256,6 +260,7 @@ def changed(meta, paths):
       examples/, solidcore/fixtures/), the packages whose sources name it (naming());
     - scripts/, .config/ and the CI workflows: xtask, whose tests read them (their own self-tests run in
       the repository checks);
+    - the kernel cases' EXEMPT list: xtask, which reads it, not the packages that read the cases;
     - lockfiles, workspace manifests, the toolchain and .cargo/: none. Everything is compiled.
 
     A file no package is found for is returned, so that the run can say it left it to the batch."""
@@ -272,7 +277,7 @@ def changed(meta, paths):
             sc_data.append(path[len(SOLIDCORE):])
         elif path.startswith(SOLIDCORE) or path in ("Cargo.toml", "Cargo.lock") or path.startswith((".cargo/", "rust-toolchain")):
             continue
-        elif path in FULL_FILES or (path.startswith(FULL_PREFIXES) and not path.startswith(IGNORED_PREFIXES)):
+        elif path == EXEMPT or path in FULL_FILES or (path.startswith(FULL_PREFIXES) and not path.startswith(IGNORED_PREFIXES)):
             if "xtask" in pkgs:
                 ws.add("xtask")
         else:
