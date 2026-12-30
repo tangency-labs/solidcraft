@@ -2320,6 +2320,45 @@ fn damaged_sides_are_said_and_the_design_opens() {
         assert!(if said.is_empty() { warning.is_empty() } else { warning.contains(said) }, "{sides}: {warning}");
         assert_eq!(offsets_at(&opened), at, "{sides}");
     }
+
+    // What could not be read stays, and is said, past the next command; an edit of the feature saves its sides.
+    let mut opened = reopened_with(&s, &json!(["up", 3, null]));
+    opened.execute("solid.box", &json!({"corner": [500, 0, 0], "length": 1, "width": 1, "height": 1})).unwrap_or_else(|e| panic!("{e}"));
+    opened.execute("timeline.compute_all", &json!({})).unwrap_or_else(|e| panic!("{e}"));
+    assert!(halfway_warning(&opened).contains("could not be read"), "{}", halfway_warning(&opened));
+    let points = opened.doc.find_feature("Halfway").map(|f| f.kind.face_points()).unwrap_or_default();
+    let faces: Vec<[f64; 3]> = points.iter().rev().map(|p| [p.x, p.y, p.z]).collect();
+    opened.execute("timeline.edit", &json!({"feature": "Halfway", "set": {"faces": faces}})).unwrap_or_else(|e| panic!("{e}"));
+    let sides: Vec<String> = serde_json::from_value(saved_sides(&opened)).unwrap_or_else(|e| panic!("{e}"));
+    assert!(sides.len() == 3 && sides.iter().all(|side| side == "first" || side == "second"), "{sides:?}");
+    assert_eq!((offsets_at(&opened), halfway_warning(&opened).as_str()), (at, ""));
+}
+
+/// The round sheet of a tube and the freeform one of a bowl turn to the side saved too. The tube's faces away
+/// from the axis as made. A tube of radii 10 and 8, a bowl of radii 20 and 17 cut off 5 above its middle.
+#[test]
+fn a_round_and_a_freeform_wall_turn_to_the_side_saved() {
+    let tube = design(&[
+        ("solid.cylinder", json!({"radius": 10, "height": 20, "body_name": "Part"})),
+        ("solid.cylinder", json!({"radius": 8, "height": 20, "operation": "cut", "targets": ["Part"]})),
+    ]);
+    let bowl = design(&[
+        ("solid.sphere", json!({"radius": 20, "body_name": "Part"})),
+        ("solid.sphere", json!({"radius": 17, "operation": "cut", "targets": ["Part"]})),
+        ("solid.box", json!({"corner": [-30, -30, 5], "length": 60, "width": 60, "height": 30, "operation": "cut", "targets": ["Part"]})),
+    ]);
+    for (what, mut s) in [("tube", tube), ("bowl", bowl)] {
+        midsurface_area(&mut s, "Part", json!({"name": "Halfway"}));
+        let outward = |s: &Session| -> Vec<bool> {
+            facings(s).iter().map(|(at, n)| Vec3::new(at.x, at.y, if what == "bowl" { at.z } else { 0.0 }).dot(*n) > 0.0).collect()
+        };
+        let sides: Vec<String> = serde_json::from_value(saved_sides(&s)).unwrap_or_else(|e| panic!("{what}: {e}"));
+        let made = outward(&s);
+        assert!(sides.len() == 1 && made.len() == 1 && (made[0] || what == "bowl"), "{what}: {sides:?} {made:?}");
+        let other = if sides == ["first"] { "second" } else { "first" };
+        let turned = reopened_with(&s, &json!([other]));
+        assert_eq!((outward(&turned), halfway_warning(&turned).as_str()), (vec![!made[0]], ""), "{what}");
+    }
 }
 
 /// Two walls joined along an edge face one way, so sides saved the two ways can't both be had: the sheets
@@ -2348,9 +2387,15 @@ fn sides_that_contradict_each_other_are_said() {
 
     // The first pair there twice, as only a damaged file has it, the second time with its points swapped: its
     // sheet goes as the first of the two sides says. The same side given both ways round is no contradiction.
-    for (again, contradict) in [(json!(sides[0]), true), (other(&sides[0]), false)] {
+    // One said the second time alone holds.
+    for (once, again, contradict, up) in [
+        (json!(sides[0]), json!(sides[0]), true, up),
+        (json!(sides[0]), other(&sides[0]), false, up),
+        (json!("unknown"), json!(sides[0]), false, !up),
+    ] {
         let twice = reopened(&s, &|f| {
             let first = [f["faces"][1].clone(), f["faces"][0].clone()];
+            f["sheet_sides"] = json!([once, "unknown"]);
             for list in ["faces", "sheet_sides"] {
                 let more: Vec<Value> = if list == "faces" { first.to_vec() } else { vec![again.clone()] };
                 f[list].as_array_mut().unwrap_or_else(|| panic!("no {list}")).extend(more);
