@@ -4868,7 +4868,7 @@ mod tests {
         // Test change: the port has six of its own. `edit-and-rebuild-loft-net` reads the steps before a net edit, so it can't go
         // feature by feature; it opens such a design in `former_names::tests::a_large_design_has_its_net_edits_on_a_loft_told`.
         // `chamfer-one-plane` opens one in
-        // `former_names::tests::a_large_design_has_its_chamfers_marked_by_who_saved_it`, and `draft-from-face` in
+        // `former_names::tests::a_large_design_has_its_chamfers_marked_by_who_saved_it`, and `draft-from-pull` in
         // `former_names::tests::a_large_design_has_its_drafts_marked_by_who_saved_it`. The two that follow former numbers open such a
         // design in `former_names::tests::a_large_design_has_its_former_numbers_followed`; the sixth
         // leaves every design past format 88, so any the last release saved, before it builds any of it.
@@ -4879,7 +4879,7 @@ mod tests {
                 "patch-3d-loop-arc-names",
                 "pattern-combine-names",
                 "chamfer-one-plane",
-                "draft-from-face",
+                "draft-from-pull",
                 "edit-and-rebuild-loft-net",
                 "exact-piece-numbers",
                 "pole-edge-numbers",

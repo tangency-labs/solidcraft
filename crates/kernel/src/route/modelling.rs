@@ -691,9 +691,9 @@ pub fn transform_face_at(b: &Body, at: Vec3, translate: Vec3, origin: Vec3, axis
 }
 
 /// Tilt the faces near `faces` by `angle` about their line on the neutral plane, so that they
-/// lean in (positive angle) going along `pull`. The angle is measured from the pull direction.
+/// lean in (positive angle) going along `pull`. The angle is added to the lean a face has.
 pub fn draft(b: &Body, faces: &[Vec3], neutral: &Plane, pull: Vec3, angle: f64) -> Result<Body> {
-    draft_from(b, faces, neutral, pull, angle, crate::DraftFrom::Pull)
+    draft_from(b, faces, neutral, pull, angle, crate::DraftFrom::Face)
 }
 
 /// [`draft`] with its angle measured from `from` (behaviour decision 262). Another kernel measures it

@@ -10661,6 +10661,9 @@ fn draft(s: &mut Session, p: &Value) -> Result<Value> {
         solidcraft_math::tangent_draft::direction(&pl, pull, radians)
             .map_err(|why| bad(cmd, format!("invalid tangent draft `angle` or `pull`: {why}")))?;
     }
+    // A redefine keeps what the angle is measured from (behaviour decision 262), and builds with it.
+    let redefined = s.redefining.and_then(|id| s.doc.feature(id));
+    let from_pull = !tangent && redefined.is_some_and(|f| matches!(f.kind, FeatureKind::Draft { from_pull: true, .. }));
     add_face_feature(
         &picked,
         s,
@@ -10671,7 +10674,7 @@ fn draft(s: &mut Session, p: &Value) -> Result<Value> {
             neutral,
             pull: Dir(pull),
             tangent,
-            from_face: false,
+            from_pull,
             body: picked.body.clone().map(BodyName),
         },
     )

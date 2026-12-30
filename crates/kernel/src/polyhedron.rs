@@ -230,7 +230,7 @@ pub fn draft(
 pub fn draft_faces(b: &Body, faces: &[usize], neutral: &solidcraft_values::Plane, pull: Vec3, angle: f64) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "draft");
     b.require_brep("draft")?;
-    crate::offset_backend::draft_of(b, crate::offset_backend::Draft::Numbered(faces), neutral, pull, angle, crate::offset_backend::DraftFrom::Pull)
+    crate::offset_backend::draft_of(b, crate::offset_backend::Draft::Numbered(faces), neutral, pull, angle, crate::offset_backend::DraftFrom::Face)
 }
 
 /// [`offset_faces`] of the faces given by their numbers in `b`'s face order, for a body of several

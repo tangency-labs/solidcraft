@@ -769,6 +769,7 @@ Each entry says:
 - **Status:** fork branch `scx/PF5918-split-face-attach` (port only).
 
 ### 95. A draft of 0° stands the face upright, and says so when it was tilted (scx PF5888, c19)
+- **Withdrawn for new drafts (2026-12-30, decision 262):** SolidCraft's maintainers keep solidcore's meaning on both kernels: the angle is added to the lean a face has, and 0° is refused ([issue 42580](https://github.com/tangency-labs/solidcraft/issues/42580#issuecomment-8214638990)). What follows holds only for drafts saved by the port's earlier builds.
 - **Now:** main refuses a draft angle of 0 ("draft angle must be between −90° and 90°, and not 0°"). scx (PF5888, `70fdf1a9e6`) reads 0 as a target angle: each picked planar face is set parallel to the pull about its trace on the neutral plane. A face already upright is left as it is and nothing is said; a face that was tilted is straightened, and scx names it with its draft before (`WarningKind::DraftStraightened { tilt }`). The port passes 0 to scx. Angles from a right angle less 0.001 rad (about 89.9427°) on are refused, naming that bound (the bound itself is tracked separately). The parting draft is separate and unchanged.
   - **The notice is data:** each straightened face is a typed `kernel::FeatureNote::DraftStraightened` (the input face, the signed tilt, whether several faces were picked), queued only after the drafted body is made, carried on the feature's result (`FeatureResult::typed_notes`) to the display, which says one localised message per note from its key and arguments (`diagnostic.draft_straightened`, `diagnostic.draft_straightened_face` in `assets/locales/pending/draft-straightened.json`). `FeatureNote` is the general mechanism for typed feature notes (the shell notices of pf6010 are on it: decision 32). The kernel stays locale-free; the feature's `warning`, which commands and the CLI give, keeps the plain English (`FeatureNote::words`). The face is named where several were picked; the tilt keeps its sign and four significant digits when small (0.0001° prints as 0.0001000, not 0.000).
 - **Why:** a zero draft is the natural way to undo a draft; refusing it leaves no way back but deleting the feature. Best for users over the pin; scx's ruling (PF5888) is that zero means upright, beyond the pin.
@@ -2111,14 +2112,14 @@ these ends only, where Run on was refused.
 - **Decided:** scx, 2026-12-30.
 - **Tests:** engine `a_spline_wall_the_end_meets_twice_keeps_its_lip` (still red for two moves of the end that scx refuses because the result doesn't close).
 
-### 262. A draft saved by SolidCraft on solidcore keeps adding its angle to the lean the face has (APP-183)
+### 262. A draft adds its angle to the lean the face has, as on solidcore (APP-183)
 - **What it is about:** a draft on a face that leans already. On a 20 mm cube one side is drafted 5° about its foot and then 3°.
-- **solidcore:** adds the angles, 5° + 3° = 8°: 8000 - 4000 tan 8° = 7437.837 mm³.
-- **scx (decision 95):** measures the angle from the pull direction, so the second draft sets the side to 3°: 8000 - 4000 tan 3° = 7790.369 mm³. A saved design with two such drafts came out differently.
-- **Now:** each draft of a design last saved on solidcore gets the mark `from_face` as the file opens and is built as solidcore built it (scx's `DraftAngle::FromFace`). A new draft has no mark and is measured from the pull.
-- **Designs of our own builds** on scx, known by the kernel they record, get no mark: they were built from the pull and stay so. This also holds for a draft made on solidcore in a file that one of our builds has saved since.
-- **Edits:** changing the angle or making the draft again keeps what it is measured from. An angle of 0 in a saved draft leaves the face where it stands; in a new one it stands the face upright.
-- **Not shown:** the Draft window doesn't say which of the two a draft uses.
+- **Before (decision 95):** the port measured the angle from the pull direction, so the second draft set the side to 3°: 8000 - 4000 tan 3° = 7790.369 mm³. A draft of 0° stood a face upright.
+- **Now, on both kernels:** the angles add, 5° + 3° = 8°: 8000 - 4000 tan 8° = 7437.837 mm³. That holds for new drafts and for those saved on solidcore, also after something before the draft is edited. A draft of 0° is refused in main's words. In scx it is `DraftAngle::FromFace`.
+- **Designs of the port's earlier builds** on scx, known by the kernel they record, keep their shape: each draft gets the mark `from_pull` as the file opens (3°, and 0° stands the face upright). Editing the angle or making the draft again keeps the mark. A draft added to such a design is a new one.
+- **Not told apart:** a draft made on solidcore in a file that one of those builds has saved since counts as theirs.
+- **Not shown:** the Draft window says "Added to the wall's own slope." for a draft with the mark too.
+- **Ribs and webs with a draft, and Parting Draft,** add their angle as well, without a mark. Parting Draft tilts only walls along the pull, and a rib's sides stand along it unless a pull across them was picked, so the shape changes only for such a rib saved by an earlier build of the port.
 - **Needs:** scx 0.5.0.
-- **Decided:** this port, 2026-12-30. What a new draft should mean in SolidCraft is a question for its maintainers.
-- **Tests:** doc `a_draft_saved_before_the_mark_keeps_the_angle_its_kernel_built`, `a_large_design_has_its_drafts_marked_by_who_saved_it`; engine `a_draft_on_a_leaning_side_keeps_the_angle_of_the_kernel_that_saved_it`, `a_draft_of_a_leaning_side_refused_by_0_70_0_builds_when_opened` (8° again, as in main).
+- **Decided:** SolidCraft's maintainers, 2026-12-30 ([issue 42580](https://github.com/tangency-labs/solidcraft/issues/42580#issuecomment-8214638990)). Measuring from the pull direction may come later as a change of its own.
+- **Tests:** doc `a_draft_saved_before_the_mark_keeps_the_angle_its_kernel_built`, `a_large_design_has_its_drafts_marked_by_who_saved_it`; engine `a_draft_on_a_leaning_side_adds_its_angle_but_in_a_design_of_our_earlier_builds`, `a_draft_of_a_leaning_side_refused_by_0_70_0_builds_when_opened`, `a_draft_angle_of_zero_is_refused_naming_the_angles_a_draft_takes` (main's test again).

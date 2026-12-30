@@ -6167,14 +6167,6 @@ fn keep_at_plate(before: &FeatureKind, after: &mut FeatureKind, params: &Value) 
     }
 }
 
-/// A Draft keeps what its angle is measured from (`from_face`, behaviour decision 262) whatever a
-/// redefine changes: one saved on solidcore still adds its angle to the lean a face has.
-fn keep_from_face(before: &FeatureKind, after: &mut FeatureKind) {
-    if let (FeatureKind::Draft { from_face: held, .. }, FeatureKind::Draft { from_face, .. }) = (before, after) {
-        *from_face = *held;
-    }
-}
-
 /// A Thicken keeps which side of a closed sheet it grows to (`closed_outside`, behaviour decision 249)
 /// whatever a redefine changes: the steps after it were made on that side.
 fn keep_closed_outside(before: &FeatureKind, after: &mut FeatureKind) {
@@ -7600,7 +7592,6 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     keep_curved_end(&old.kind, &mut new.kind, &params);
     keep_at_plate(&old.kind, &mut new.kind, &params);
     keep_closed_outside(&old.kind, &mut new.kind);
-    keep_from_face(&old.kind, &mut new.kind);
     keep_keeps_alone(&old.kind, &mut new.kind, &params);
     keep_blend_ends(&old, &mut new, &params);
     keep_rebuild_directions(&old.kind, &mut new.kind);

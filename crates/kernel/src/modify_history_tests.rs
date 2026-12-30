@@ -2276,7 +2276,7 @@ mod scx_offset_ops {
         let b = cube();
         let side = Vec3::new(40.0, 15.0, 10.0);
         let deg = std::f64::consts::PI / 180.0;
-        let r = offset_backend::draft(&b, &[side], &Plane::XY, Vec3::Z, 5.0 * deg, offset_backend::DraftFrom::Pull).unwrap();
+        let r = offset_backend::draft(&b, &[side], &Plane::XY, Vec3::Z, 5.0 * deg, offset_backend::DraftFrom::Face).unwrap();
         // The side leans in 20 tan 5 deg at the top: a wedge of 20 x 20 tan 5 deg / 2 x 30 comes off.
         let wedge = 0.5 * 20.0 * 20.0 * (5.0 * deg).det_tan() * 30.0;
         assert!((volume(&r) - (24000.0 - wedge)).abs() < 1e-3, "{}", volume(&r));
@@ -2289,14 +2289,14 @@ mod scx_offset_ops {
         // 5 at the neutral plane and 5 - 10 tan 5 deg at the top. The top isn't parallel to the pull.
         let rod = cylinder(Vec3::ZERO, Vec3::Z, 5.0, 10.0).unwrap();
         let frustum =
-            offset_backend::draft(&rod, &[Vec3::new(5.0, 0.0, 5.0)], &Plane::XY, Vec3::Z, 5.0 * deg, offset_backend::DraftFrom::Pull).unwrap();
+            offset_backend::draft(&rod, &[Vec3::new(5.0, 0.0, 5.0)], &Plane::XY, Vec3::Z, 5.0 * deg, offset_backend::DraftFrom::Face).unwrap();
         let top = 5.0 - 10.0 * (5.0 * deg).det_tan();
         let exact = std::f64::consts::PI * 10.0 * (25.0 + 5.0 * top + top * top) / 3.0;
         assert!((volume(&frustum) - exact).abs() < 1e-3, "{} vs {exact}", volume(&frustum));
         // The top lies across the pull: no tilt about a line on the neutral plane keeps it a
         // draft, so it is refused as the input's (scx's `PlaneAcrossPull`), not as a gap.
         let e =
-            offset_backend::draft(&b, &[Vec3::new(20.0, 15.0, 20.0)], &Plane::XY, Vec3::Z, 5.0 * deg, offset_backend::DraftFrom::Pull).unwrap_err();
+            offset_backend::draft(&b, &[Vec3::new(20.0, 15.0, 20.0)], &Plane::XY, Vec3::Z, 5.0 * deg, offset_backend::DraftFrom::Face).unwrap_err();
         assert!(matches!(e, crate::KernelError::Invalid(_)) && e.to_string().contains("does not hold the pull"), "{e:?}");
     }
 
@@ -2338,7 +2338,7 @@ mod scx_offset_ops {
         let deg = std::f64::consts::PI / 180.0;
         let neutral = Plane { origin: Vec3::new(0.0, w, 0.0), x: Vec3::X, y: Vec3::Z };
         let drafted =
-            offset_backend::draft(&plate, &[top], &neutral, Vec3::Y, 10.0 * deg, offset_backend::DraftFrom::Pull).unwrap_or_else(|e| panic!("{e}"));
+            offset_backend::draft(&plate, &[top], &neutral, Vec3::Y, 10.0 * deg, offset_backend::DraftFrom::Face).unwrap_or_else(|e| panic!("{e}"));
         let exact = area + solidcraft_math::det::tan(10.0 * deg) * moment;
         assert!((volume(&drafted) - exact).abs() < 1e-6, "{} vs {exact}", volume(&drafted));
 
@@ -2359,7 +2359,7 @@ mod scx_offset_ops {
     fn draft_cylinder_closing_below_top_is_refused_with_reason() {
         let rod = cylinder(Vec3::ZERO, Vec3::Z, 10.0, 100.0).unwrap();
         let e =
-            offset_backend::draft(&rod, &[Vec3::new(10.0, 0.0, 50.0)], &Plane::XY, Vec3::Z, 6.0_f64.to_radians(), offset_backend::DraftFrom::Pull)
+            offset_backend::draft(&rod, &[Vec3::new(10.0, 0.0, 50.0)], &Plane::XY, Vec3::Z, 6.0_f64.to_radians(), offset_backend::DraftFrom::Face)
                 .unwrap_err();
         // Test change (port): the refusal carries its face (decision 86), so its kind is read under it.
         assert!(matches!(e.peeled(), crate::KernelError::Invalid(_)), "{e}");

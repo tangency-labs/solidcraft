@@ -1029,15 +1029,16 @@ pub(crate) fn draft(b: &Body, at: &[Vec3], neutral: &solidcraft_values::Plane, p
     draft_of(b, Draft::At(at), neutral, pull, angle, from)
 }
 
-/// What a draft's angle is measured from (behaviour decisions 95 and 262). It differs only for a face
-/// that leans already.
+/// What a draft's angle is measured from (behaviour decision 262). It differs only for a face that
+/// leans already.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DraftFrom {
-    /// The pull direction: the face leans by the angle, wherever it stood. 0 stands it upright.
+    /// Where the face stands, as solidcore turns it: the angle is added to its lean. 0 is refused.
     #[default]
-    Pull,
-    /// Where the face stands, as solidcore turned it: the angle is added to its lean, and 0 moves nothing.
     Face,
+    /// The pull direction: the face leans by the angle, wherever it stood, and 0 stands it upright
+    /// (behaviour decision 95). Only for drafts saved by the port's own builds that meant it so.
+    Pull,
 }
 
 impl DraftFrom {
@@ -1061,12 +1062,16 @@ pub(crate) enum Draft<'a> {
 
 /// [`draft`] of the faces `faces` names.
 pub(crate) fn draft_of(b: &Body, faces: Draft<'_>, neutral: &solidcraft_values::Plane, pull: Vec3, angle: f64, from: DraftFrom) -> Result<Body> {
-    // A draft of 0° from the pull sets each picked face upright, parallel to the pull about its trace on the
-    // neutral plane (scx PF5888, behaviour decision 95): a face already upright is left as it
-    // is, a tilted one is straightened and said so ([`straightened`]). Main refuses 0°. The
-    // largest angle taken is a right angle less 0.001 rad (89.9427°) either way.
-    if !angle.is_finite() || angle.abs() >= MAX_DRAFT {
-        return Err(KernelError::Invalid(DRAFT_RANGE.into()));
+    // Measured from the pull, 0° sets each picked face upright, parallel to the pull about its trace on
+    // the neutral plane (scx PF5888, behaviour decision 95): one already upright is left as it is, a
+    // tilted one is straightened and said so ([`straightened`]). Added to the face's lean it tilts
+    // nothing, and is refused as on solidcore. The largest angle taken is a right angle less
+    // 0.001 rad (89.9427°) either way.
+    let past = !angle.is_finite() || angle.abs() >= MAX_DRAFT;
+    match from {
+        DraftFrom::Face if past || angle == 0.0 => return Err(KernelError::Invalid(DRAFT_ANGLES.into())),
+        DraftFrom::Pull if past => return Err(KernelError::Invalid(DRAFT_RANGE.into())),
+        _ => {}
     }
     let pull = vector([pull.x, pull.y, pull.z]).normalized().ok_or_else(|| KernelError::Invalid("pull direction".into()))?;
     let (x, y) = (neutral.x, neutral.y);
@@ -1119,7 +1124,9 @@ pub(crate) fn draft_of(b: &Body, faces: Draft<'_>, neutral: &solidcraft_values::
 
 /// The largest draft angle taken, either way: a right angle less 0.001 rad (about 89.9427°).
 const MAX_DRAFT: f64 = std::f64::consts::FRAC_PI_2 - 1e-3;
-/// The refusal of a draft angle past [`MAX_DRAFT`], with the bound as it is.
+/// The refusal of an angle no draft takes, in solidcore's words.
+const DRAFT_ANGLES: &str = "draft angle must be between −90° and 90°, and not 0°";
+/// The refusal of an angle measured from the pull past [`MAX_DRAFT`], with the bound as it is.
 pub(crate) const DRAFT_RANGE: &str = "draft angle must be less than about 89.9427° either way (a right angle less 0.001 rad)";
 
 /// Each face of `b` a draft of 0° stood upright (scx's `DraftStraightened` warning, PF5888,

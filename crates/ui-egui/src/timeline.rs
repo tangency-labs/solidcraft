@@ -2242,6 +2242,8 @@ pub(crate) fn find_in_browser(app: &mut SolveApp, ids: &[u64]) {
 mod tests {
     /// Decision 95: the 3D timeline's tooltip says a draft's typed notes in the user's language
     /// from their data, with a translation that puts the tilt before the face.
+    ///
+    /// Test change (behaviour decision 262): the draft of 0° is one saved before it; a new one is refused.
     #[test]
     fn the_timeline_tooltip_says_typed_draft_notes_in_a_reordering_translation() {
         let mut h = crate::scenario::Harness::new();
@@ -2250,7 +2252,13 @@ mod tests {
         let walls = serde_json::json!([[0, 10, 10], [20, 10, 10]]);
         h.app.run("solid.draft", serde_json::json!({"faces": walls, "angle": "5 deg", "neutral": "XY"})).unwrap();
         let low = serde_json::json!([[0, 10, 0.5], [20, 10, 0.5]]);
-        h.app.run("solid.draft", serde_json::json!({"faces": low, "angle": 0, "neutral": "XY"})).unwrap();
+        h.app.run("solid.draft", serde_json::json!({"faces": low, "angle": 3, "neutral": "XY"})).unwrap();
+        // As a build on scx before behaviour decision 262 saved a draft of 0°.
+        let mut file: serde_json::Value = serde_json::from_str(&h.app.session.doc.to_json()).unwrap();
+        let draft = file["features"].as_array_mut().unwrap().last_mut().unwrap();
+        draft["angle"] = serde_json::json!("0 deg");
+        draft["from_pull"] = serde_json::json!(true);
+        h.app.session = solidcraft_engine::Session::new(solidcraft_engine::doc::Document::from_json(&file.to_string()).unwrap());
         let feature = h.app.session.doc.features.last().unwrap().clone();
         let result = h.app.session.model.result(feature.id).cloned().unwrap();
         let english = result.warning.clone().unwrap_or_default();

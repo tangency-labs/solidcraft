@@ -189,19 +189,19 @@ fn a_large_design_has_its_chamfers_marked_by_who_saved_it() {
     }
 }
 
-/// So has it its drafts (`draft-from-face`, behaviour decision 262): one saved on solidcore adds its angle to
-/// the face's lean, one saved on scx sets it from the pull.
+/// So has it its drafts (`draft-from-pull`, behaviour decision 262): one saved on scx measures its angle from the
+/// pull, one saved on solidcore adds it to the face's lean.
 #[test]
 fn a_large_design_has_its_drafts_marked_by_who_saved_it() {
-    for (by, want) in [(By::EarlyScx, false), (By::Release, true)] {
+    for (by, want) in [(By::EarlyScx, true), (By::Release, false)] {
         let mut doc = design(vec![ball(), side_cut()]);
         doc.add_feature(kind(json!({"type": "draft", "faces": [[20, 0, 0]], "angle": "3", "neutral": "XY", "pull": [0, 0, 1]})), None).unwrap();
         let mut file = saved(&doc, by);
-        file["format_pending"].as_array_mut().unwrap().retain(|n| n != "draft-from-face");
+        file["format_pending"].as_array_mut().unwrap().retain(|n| n != "draft-from-pull");
         let large = with_large_sketches(&file);
         assert!(crate::json_budget::from_str_bounded(&large, crate::json_budget::MAX_VALUE_MEMORY_BYTES).is_err(), "too large to hold");
         let opened = Document::from_json(&large).unwrap();
-        assert!(matches!(opened.features[2].kind, crate::FeatureKind::Draft { from_face, .. } if from_face == want), "{:?}", opened.features[2].kind);
+        assert!(matches!(opened.features[2].kind, crate::FeatureKind::Draft { from_pull, .. } if from_pull == want), "{:?}", opened.features[2].kind);
     }
 }
 

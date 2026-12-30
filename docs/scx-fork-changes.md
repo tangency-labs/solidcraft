@@ -97,7 +97,7 @@ The list also holds decisions that are not built yet, such as 216. This table do
 | 76 | Shell | Shell says why it fails or what stays closed: walls that meet, insets that part, an opening that stays shut; a barrel past its axis and an opened round end build. | C | 43, 52, 53, 149, 224 | `b4dda3b2916`, `d3c19b47c6e`, `622df4130e0`, `77198c9e0c9` | related: #18284, #42475 | no |
 | 77 | Offset, draft | A wall fitted less closely than usual says how accurate it is. | C | 198 | `ec6f5f0ddc6` | not started | no |
 | 78 | Thicken | Thicken fills the corner between two sheets that don't quite touch, or says where it stays open. | C | 202 | `6938daaa109`, `73a8911b4ec`, `c70705d6711` | not started | no |
-| 79 | Draft | A draft of 0° stands a face upright and says so when it was tilted. | C | 95 | `c0f6db80941`, `39ece962700`, `65d1a443747`, `4263d4f28c6` | main refuses 0° | no |
+| 79 | Draft | A draft of 0° saved by the port's earlier builds stands a face upright and says so when it was tilted; a new one is refused, as on main. | C | 95, 262 | `c0f6db80941`, `39ece962700`, `65d1a443747`, `4263d4f28c6` | not for main | no |
 | 80 | Draft | Parting Draft names overhangs and undecided faces, and a face kept undrafted must meet its neighbours at an angle. | C | 141, 142 | `beae8e2da43` | not started | no |
 | 81 | Holes | A hole that can't leave out the material above it is refused with a reason, not drilled through it. | A | – | `ac0db37ddf2`, `22c8d3c77e9`, `e2a0a3febf0` | not started | yes |
 | 82 | Holes | A hole clears all start-face material inside its footprint, even past a slot. | C | 41 | `1e03b5ce323` (merge) | not started | no |
@@ -203,7 +203,7 @@ The list also holds decisions that are not built yet, such as 216. This table do
 | 182 | File format | `split-face-attachment`: a feature saves which targets and faces stand for a whole that a cut may split. | D | 94 | `a4a78772fa7` | not started | no |
 | 183 | File format | `tied-profile-order`: older picks of profiles with equal areas are rewritten to the one order. | D | – | `ffb3bdd277c`, `4b4b66b186e` | not started | no |
 | 184 | File format | `torus-side-face-name`: a torus's face saves its role as its name. | D | 104 | `b3c7d9fee89` | not started | no |
-| 196 | File format | `draft-from-face`: a Draft saved on solidcore keeps adding its angle to the lean the face has. | D | 262 | round 55 | not started | no |
+| 196 | File format | `draft-from-pull`: a Draft saved by the port's earlier builds keeps measuring its angle from the pull direction. | D | 262 | round 55 | not started | no |
 | 185 | Checks in `cargo xtask` | New checks: kernel thread stacks, failure locations, decisions taken from meshes, copies of maths functions, hand-made samplers. | A | – | `4914ad58031`, `14fcdbbd98f`, `02bce9c6f53`, `82c84a4fbf3` | not started | yes |
 | 186 | Robustness | Threads that run the kernel get its larger stack. | A | – | `33af9fb4979`, `5661fbff42e`, `ca33d28f19c` | not started | yes |
 | 187 | Tests | The unit-entry recipes work their rule out live and hold no recorded readings. | A | – | `57c6be022ca` | not started | no |
@@ -252,7 +252,7 @@ Two lines in the plan also need correcting:
 | 182 | D | **File format:** `split-face-attachment`: a feature saves which targets and faces stand for a whole that a cut may split. |
 | 183 | D | **File format:** `tied-profile-order`: older picks of profiles with equal areas are rewritten to the one order. |
 | 184 | D | **File format:** `torus-side-face-name`: a torus's face saves its role as its name. |
-| 196 | D | **File format:** `draft-from-face`: a Draft saved on solidcore keeps adding its angle to the lean the face has. |
+| 196 | D | **File format:** `draft-from-pull`: a Draft saved by the port's earlier builds keeps measuring its angle from the pull direction. |
 | 106 | C | **Picks:** A pick on one piece of a parted edge, at a loft's corner, on a stacked copy or on a round of one face goes by its saved point. |
 | 114 | C | **Sketches:** A saved projection or body section keeps its curves and its regions when the kernel reads them as other curves. |
 | 115 | C | **Saved designs:** Surfaces, lofts and revolves of older designs keep the side and the closing they were saved with. |
@@ -277,7 +277,7 @@ Two lines in the plan also need correcting:
 | 25 | C | **Tolerances:** Two bodies whose gap is within a fixed small bound count as touching, and a cylinder that touches a slab along a line joins as a second body. |
 | 75 | C | **Offset, draft:** Offset Face on a pocket's floor cuts a spanning step and leaves ribs and pins, a round tip follows its side, and sheets offset apart stay joined only along edges they shared. |
 | 76 | C | **Shell:** Shell says why it fails or what stays closed: walls that meet, insets that part, an opening that stays shut; a barrel past its axis and an opened round end build. |
-| 79 | C | **Draft:** A draft of 0° stands a face upright and says so when it was tilted. |
+| 79 | C | **Draft:** A draft of 0° saved by the port's earlier builds stands a face upright and says so when it was tilted; a new one is refused, as on main. |
 | 80 | C | **Draft:** Parting Draft names overhangs and undecided faces, and a face kept undrafted must meet its neighbours at an angle. |
 | 84 | C | **Delete Face:** Delete Face takes a later round off and puts it back, and names or takes what hangs over the edge. |
 | 86 | C | **Surfaces:** Mutual Trim cuts only where a surface really crosses the other: a line of contact is no cut. |
@@ -399,7 +399,7 @@ These need no new decision, but the connecting code has to keep them.
 
 - `blend-ends` (topic 167)
 - `chamfer-one-plane` (topic 168)
-- `draft-from-face` (topic 196)
+- `draft-from-pull` (topic 196)
 - `edit-and-rebuild-loft-net` (topic 169)
 - `edit-face-parameter-box` (topic 170)
 - `exact-piece-numbers` (topic 171)
