@@ -4946,6 +4946,22 @@ impl OffsetExecutive {
                     return Ok(());
                 }
             }
+            // Not upstream (solidcraft#25734): nor does the small flat a round is ended by where it
+            // runs out, once the inset uses it up
+            if let Some(end) = super::run_out_cap::used_up(
+                kernel,
+                original,
+                id,
+                self.offset_distance(),
+                self.tangency_tol_degrees(),
+                &unmoved,
+            )? {
+                self.collapsed_faces.push(id);
+                for corner in end.corners {
+                    self.known_ends.insert(corner, end.point);
+                }
+                return Ok(());
+            }
             if let Some(eliminated) = super::eliminated_strip::rails(
                 kernel,
                 original,

@@ -380,6 +380,8 @@ pub struct OffsetExecutive {
     /// Not upstream (solidcraft#33240): the original vertices of a foot corner's patch that is
     /// taken out, each with the point of the offset where its mitre ends (`foot_corner`): on the
     /// floor's offset, or where the walls' offsets meet. Those only touch the mated faces there.
+    /// And the corners of a round's flat end that is used up, with the point its neighbours'
+    /// offsets meet in (`run_out_cap`, solidcraft#25734).
     pub(super) known_ends: BTreeMap<VertexId, crate::math::Point3>,
     /// Not upstream (solidcraft#40879): the original edges at the ends of the parts of a flat that
     /// close beside an open face, whose offsets have no length left ([`super::crossing_loops`]).

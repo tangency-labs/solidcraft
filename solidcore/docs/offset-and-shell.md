@@ -636,6 +636,13 @@ hollow where it should enter it, and the difference took the hollow for material
 empty. So the test for a shell's side (`topology_traverser::is_inner_shell`) asks the rays that
 start on a sliver last (`a_hollow_added_by_0_71_0_is_taken_off_when_its_design_is_opened`).
 
+The flat a round is ended by where it runs out beside a corner is used up like a strip, but nothing
+is mated across it (`offset_executive/run_out_cap.rs`). A round along a curved edge of a flat F that
+passes the corner onto a straight side N is ended there by a plane face C of three edges. Its inset
+is widest on F', from the image T' of the round's foot circle to N'. Where T' has reached N' in the
+plane of C', C gets no offset, and its three neighbours, which meet each other already, end in the
+point where T' crosses N' (`a_wall_that_uses_up_the_ends_of_a_round_that_runs_out_builds`).
+
 A face that runs through the point where a dip's ball touches the face beside the round, a pocket's
 wall cut down there, is not tangent to the ball and can cross its zone once both have moved. Most
 such shells build with the two taken as only touching, as the tangent faces there are, and are made
