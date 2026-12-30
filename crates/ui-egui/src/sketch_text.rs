@@ -2345,7 +2345,7 @@ mod tests {
     #[test]
     fn dragging_with_the_text_tool_lays_the_text_out_in_a_box() {
         let (mut h, undo) = text_tool();
-        h.step(&json!({"drag": [{"sketch": [5, 5]}, {"sketch": [45, 25]}], "steps": 8})).unwrap();
+        h.step(&json!({"drag": [{"sketch": [-20, -8]}, {"sketch": [20, 12]}], "steps": 8})).unwrap();
         h.frames(2);
         assert!(editing(&h.app));
         let source = |h: &Harness| match texts(h).as_slice() {
@@ -2355,7 +2355,7 @@ mod tests {
         let (text, at, style) = source(&h);
         assert_eq!(text, PLACEHOLDER);
         // Whatever corner the drag starts at, the text starts at the box's top left one.
-        assert!(at.dist(cad_values::Vec2::new(5.0, 25.0)) < 0.5, "{at:?}");
+        assert!(at.dist(cad_values::Vec2::new(-20.0, 12.0)) < 0.5, "{at:?}");
         assert!((style.width - 40.0).abs() < 0.5 && style.vertical_align == TextVerticalAlign::Top, "{style:?}");
         let extent = |h: &Harness| {
             let sk = &h.app.session.doc.sketch(h.app.session.active_sketch.unwrap()).unwrap();
@@ -2385,19 +2385,19 @@ mod tests {
     #[test]
     fn after_apply_a_dragged_box_is_the_new_one() {
         let (mut h, _) = text_tool();
-        h.step(&json!({"drag": [{"sketch": [5, 5]}, {"sketch": [45, 25]}], "steps": 8})).unwrap();
+        h.step(&json!({"drag": [{"sketch": [-20, -8]}, {"sketch": [20, 12]}], "steps": 8})).unwrap();
         h.frames(2);
-        h.step(&json!({"click":{"handle":"dialog:Apply"}})).unwrap();
+        h.step(&json!({"click":{"handle":"dialog:apply"}})).unwrap();
         h.frames(2);
         assert!(waiting(&h.app));
-        h.step(&json!({"drag": [{"sketch": [30, -10]}, {"sketch": [5, -30]}], "steps": 8})).unwrap();
+        h.step(&json!({"drag": [{"sketch": [0, -2]}, {"sketch": [-20, -14]}], "steps": 8})).unwrap();
         h.frames(2);
         let widths = |h: &Harness| {
             let width = |s: &LinkSource| if let LinkSource::Text { style, .. } = s { style.width } else { 0.0 };
             texts(h).iter().map(width).collect::<Vec<_>>()
         };
         let made = widths(&h);
-        assert!(matches!(made.as_slice(), [a, b] if (a - 40.0).abs() < 0.5 && (b - 25.0).abs() < 0.5), "{made:?}");
+        assert!(matches!(made.as_slice(), [a, b] if (a - 40.0).abs() < 0.5 && (b - 20.0).abs() < 0.5), "{made:?}");
     }
 
     /// #5004: the built-in font has no bold face, and Bold makes its letters heavier.
