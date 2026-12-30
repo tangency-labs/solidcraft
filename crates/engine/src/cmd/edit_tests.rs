@@ -8708,3 +8708,65 @@ fn a_rule_and_an_expression_follow_input_names_a_feature_edit_swaps() {
     let listed = run("parameters.list", serde_json::json!({})).unwrap().to_string();
     assert!(listed.contains("d2 * 2"), "{listed}");
 }
+
+/// The swapped feature's own expression follows too, and a refused edit leaves the names (#44370).
+#[test]
+fn a_features_own_expression_follows_the_input_names_its_edit_swaps() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 5, "height": 30, "operation": "new", "body_name": "A"}));
+    run(&mut s, "parameters.change", json!({"name": "d2", "expression": "d1 * 2"}));
+    let names = |s: &Session| s.doc.find_feature("Box1").unwrap().param_names.clone();
+    let before = names(&s);
+    let refused = s.execute("timeline.edit", &json!({"feature": "Box1", "set": {"param_names": ["d2", "d1", "d3"], "length": "nothing + 1"}}));
+    assert!(refused.is_err(), "{refused:?}");
+    assert_eq!(names(&s), before);
+    run(&mut s, "timeline.edit", json!({"feature": "Box1", "set": {"param_names": ["d2", "d1", "d3"]}}));
+    assert_eq!(names(&s), ["d2", "d1", "d3"]);
+    let bounds = s.model.state().bodies[0].mesh().bounds();
+    let size = bounds.max - bounds.min;
+    assert!((size.x - 10.0).abs() < 1e-6 && (size.y - 20.0).abs() < 1e-6, "{size:?}");
+}
+
+/// The two edges of the test above, sent the other way round by `timeline.edit`, which gives no
+/// names: a parameter that reads one still reads that edge's height (#44370).
+#[test]
+fn an_edit_that_gives_no_input_names_leaves_each_reader_on_its_edge() {
+    fn param(s: &mut Session, name: &str) -> f64 {
+        let list = run(s, "parameters.list", json!({}));
+        list["parameters"].as_array().and_then(|a| a.iter().find(|p| p["name"] == name)).and_then(|p| p["value"].as_f64()).unwrap_or(f64::NAN)
+    }
+    fn segment_names(s: &mut Session) -> Vec<(String, String)> {
+        let f = s.doc.find_feature("Bands").unwrap();
+        f.kind
+            .inputs()
+            .iter()
+            .enumerate()
+            .filter(|(_, (label, _, _))| *label == "Segment height")
+            .map(|(i, (_, expression, _))| (f.param_names[i].clone(), expression.clone()))
+            .collect()
+    }
+    let mut s = Session::default();
+    run(&mut s, "sheet.manage_rules", json!({"name":"AL2","thickness":"2 mm","k_factor":0.5,"bend_radius":"1 mm","active":true}));
+    run(&mut s, "sketch.create", json!({"plane":"XY","name":"Base"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[200,100]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch":"Base"}));
+    // Both edges are split at the same fractions; the y = 0 edge's first stretch is 20 mm, the
+    // y = 100 edge's first is 15 mm.
+    let front = json!({"point":[100,0,2],"segments":[
+        {"from":0,"to":0.5,"height":"20 mm"},{"from":0.5,"to":1,"height":"15 mm"}]});
+    let back = json!({"point":[100,100,2],"segments":[
+        {"from":0,"to":0.5,"height":"15 mm"},{"from":0.5,"to":1,"height":"20 mm"}]});
+    run(&mut s, "sheet.flange", json!({"type":"edge","edges":[front, back],"height":"20 mm","angle":"90 deg","name":"Bands"}));
+    let names = segment_names(&mut s);
+    assert_eq!(names.iter().map(|(_, expression)| expression.as_str()).collect::<Vec<_>>(), ["20 mm", "15 mm", "15 mm", "20 mm"], "{names:?}");
+    run(&mut s, "parameters.rename", json!({"name": names[0].0, "new_name": "Front20"}));
+    run(&mut s, "parameters.rename", json!({"name": names[2].0, "new_name": "Back15"}));
+    assert_eq!((param(&mut s, "Front20"), param(&mut s, "Back15")), (20.0, 15.0));
+    run(&mut s, "parameters.add", json!({"name": "reader", "expression": "Front20"}));
+    let definition = run(&mut s, "timeline.inspect", json!({"feature": "Bands"}))["definition"].clone();
+    let mut edges = definition["edges"].as_array().cloned().unwrap_or_else(|| panic!("{definition}"));
+    edges.reverse();
+    run(&mut s, "timeline.edit", json!({"feature": "Bands", "set": {"edges": edges}}));
+    assert_eq!(param(&mut s, "reader"), 20.0, "{:?}", segment_names(&mut s));
+}

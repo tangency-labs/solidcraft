@@ -2980,6 +2980,15 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(cmd, format!("an edit does not change a feature's `{field}`: {command} does")));
         }
     }
+    // Names the edit itself moves are followed before the feature is read, so its own expressions
+    // follow too. An edit that gives none keeps each name with its input (`matching_input_names`).
+    let f = match set.get("param_names").and_then(|names| serde_json::from_value::<Vec<String>>(names.clone()).ok()) {
+        Some(names) => {
+            follow_moved_input_names(s, &f.param_names, &names)?;
+            s.doc.feature(id).cloned().ok_or_else(|| bad(cmd, "feature"))?
+        }
+        None => f,
+    };
     let idx = s.doc.feature_index(id).ok_or_else(|| bad(cmd, "feature"))?;
     // In a run of edits a batch evaluates once (`Session::set_defer_edit_refreshes`), an edit whose
     // picks are read from the model evaluates the edits before it first (`flush_deferred_edits`);
@@ -3841,7 +3850,6 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
     }
-    follow_moved_input_names(s, &f.param_names, &nf.param_names)?;
     let worked = super::working_features(s);
     let old_pattern_occurrences = match &f.kind {
         FeatureKind::Pattern { occurrences, .. } if !occurrences.is_empty() => occurrences.clone(),
