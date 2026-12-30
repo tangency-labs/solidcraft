@@ -287,6 +287,20 @@ fn selected_linetypes(app: &SolveApp) -> [bool; 4] {
     types
 }
 
+/// The straight lines among the selected curves of the open sketch.
+pub(crate) fn selected_lines(app: &SolveApp) -> Vec<String> {
+    let st = crate::open_meshing::session_world(&app.session);
+    let Some(ss) = app.session.active_sketch.and_then(|s| st.sketch(s)) else { return Vec::new() };
+    let mut lines = selected_curves(app);
+    lines.retain(|id| {
+        ss.sketch
+            .curve_index(id)
+            .and_then(|i| ss.sketch.curves.get(i))
+            .is_some_and(|c| matches!(c.kind, solidcraft_engine::sketch::CurveKind::Line { .. }))
+    });
+    lines
+}
+
 /// Set the line type of the selected curves: 0 normal, 1 construction, 2 centerline, 3 infinite
 /// (the last two for lines).
 pub fn set_linetype(app: &mut SolveApp, kind: u8) {
@@ -295,20 +309,7 @@ pub fn set_linetype(app: &mut SolveApp, kind: u8) {
         app.set_status(tr!(app, "sketch.select_curves_first"), false);
         return;
     }
-    let lines: Vec<String> = {
-        let st = crate::open_meshing::session_world(&app.session);
-        let Some(ss) = app.session.active_sketch.and_then(|s| st.sketch(s)) else { return };
-        curves
-            .iter()
-            .filter(|id| {
-                ss.sketch
-                    .curve_index(id)
-                    .and_then(|i| ss.sketch.curves.get(i))
-                    .is_some_and(|c| matches!(c.kind, solidcraft_engine::sketch::CurveKind::Line { .. }))
-            })
-            .cloned()
-            .collect()
-    };
+    let lines = selected_lines(app);
     let r = match kind {
         0 => {
             if !lines.is_empty() {

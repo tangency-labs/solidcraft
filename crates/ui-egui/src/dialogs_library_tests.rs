@@ -43,6 +43,19 @@ fn copied_catalog_id_labels_survive_clicked_editor_reopen_and_retargeting() {
     }
 }
 
+/// #39151: Inspect Local Library and Apply Local Library Entry, started from the ribbon menu or the
+/// command search, open Appearance, where a library file is opened and its entries are applied.
+#[test]
+fn the_local_library_commands_open_appearance_with_its_local_library() {
+    for command in ["library.inspect", "library.apply"] {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        h.app.start(command);
+        h.frames(3);
+        assert!(matches!(h.app.dialog.as_ref().map(|d| &d.kind), Some(Kind::Appearance(_))), "{command}: {:?}", h.app.status);
+    }
+}
+
 #[test]
 fn catalog_clicked_load_apply_export_and_ok_keep_one_design_undo_step() {
     clicked_catalog(None, "solidcraft-library/1").unwrap();

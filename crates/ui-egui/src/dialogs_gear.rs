@@ -147,6 +147,13 @@ pub fn of_bodies(app: &SolveApp, bodies: &[String]) -> Option<u64> {
     crate::dialogs_part_size::component_for_bodies_where(app, bodies, |doc, c| doc.gears.contains_key(&c))
 }
 
+/// Edit Gear has no gear to open on: say what it takes, not the command's "`component` must be an
+/// id or a name" (#39151).
+pub(crate) fn needs_a_gear(app: &mut SolveApp) {
+    let hint = tr!(app, "ui.gear_edit_needs_a_gear").to_owned();
+    app.set_status(hint, true);
+}
+
 /// Edit Gear for a component picked in a menu: the form opens on exactly that gear.
 pub fn open(app: &mut SolveApp, component: u64) {
     app.session.selection.clear();
@@ -340,6 +347,17 @@ mod tests {
 
     /// The form carries clearance, the backlash direction and the profile accuracy
     /// to the gear, and Edit Gear brings them back.
+    /// #39151: Edit Gear with no gear selected says to select one, not that "`component` must be
+    /// an id or a name".
+    #[test]
+    fn edit_gear_without_a_gear_asks_for_one() {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        h.app.start("gear.edit");
+        assert!(h.app.dialog.is_none());
+        assert_eq!(h.app.status.clone().map(|s| s.0), Some(tr!(h.app, "ui.gear_edit_needs_a_gear").to_owned()));
+    }
+
     #[test]
     fn the_form_sets_clearance_backlash_direction_and_accuracy() {
         let mut h = Harness::new();

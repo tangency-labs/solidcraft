@@ -918,6 +918,13 @@ has material. It works from the two surfaces, not from a boolean of the bodies, 
 compares bodies that share almost every face, the case a boolean (Combine, Interference) handles
 worst.
 
+In the window, start it from **Inspect** or the command search and pick the two bodies; two bodies
+selected before are filled in, and so are a design's only two. **Compute** lists the largest
+deviation and, for each body, the places where only it has material, with their volumes. Switch on
+**Color the faces that differ** and press OK to mark them on the model; otherwise OK only closes.
+
+From a script or an agent it runs at once and opens nothing:
+
 ```json
 {"command": "inspect.compare", "params": {"a": "Bracket", "b": "Bracket (2)", "tolerance": 0.01, "color": true}}
 ```

@@ -214,11 +214,23 @@ const NEEDS_ONE_OF_SEVERAL: &[&str] = &[
     "browser.reparent",
     "component.copy_bodies",
     "config.rule",
+    "doc.recovery_discard",
     "document.metadata.remove",
+    "drawing.delete",
+    "drawing.properties.remove",
+    "drawing.properties.set",
+    "frame.profile_file.inspect",
+    "inspect.compare_picture",
     "inspect.section.measure",
     "library.entry.update",
     "occurrence.reparent",
+    "sketch.equation_curve.edit",
+    "sketch.freeze_link",
+    "sketch.link_visibility",
+    "sketch.remove_link",
+    "sketch.resume_link",
     "solid.loft.handles",
+    "storage.get",
     "surface.loft.handles",
     "tab.view.activate",
     "view.isolate_others",
@@ -850,6 +862,88 @@ mod tests {
         assert_eq!(app.sbox.hidden.as_ref().map(|(revision, h)| (*revision, h.len())), Some((app.session.revision, hidden.len())));
     }
 
+    /// #39151: nothing the window offers, in a ribbon menu or the command search, ends in a message
+    /// written for scripts, one that names a parameter of the command ("give `a` and `b`"). Each
+    /// command is started as a click starts it, in a design with a box, in a sketch, in an assembly
+    /// and on a drawing sheet. Commands that open a file picker, a web page or another program are left out.
+    #[test]
+    fn no_offered_command_ends_in_a_message_about_its_parameters() {
+        /// They work on the selection or the open design, and their message says what to select or
+        /// do first; the parameter it names after that is a script's other way.
+        const SAYS_WHAT_TO_DO: &[&str] =
+            &["config.update_from_design", "inspect.undercuts", "markup.list", "named_selection.save", "select.parallel_edges"];
+        const STARTS_SOMETHING_OUTSIDE: &[&str] = &["agent.", "app.", "file.", "help.", "parameters.import", "plugin.", "update."];
+        type Scene = (&'static str, fn() -> SolveApp);
+        fn empty() -> SolveApp {
+            SolveApp::new(solidcraft_engine::Session::default(), Default::default())
+        }
+        fn boxed() -> SolveApp {
+            let mut app = empty();
+            app.run("solid.box", json!({"length":40,"width":20,"height":3})).unwrap();
+            app
+        }
+        fn sketch() -> SolveApp {
+            let mut app = boxed();
+            app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+            app.run("sketch.line", json!({"points":[[0,0],[0,20]]})).unwrap();
+            app
+        }
+        fn assembly() -> SolveApp {
+            let mut app = empty();
+            for (name, x) in [("A", 0), ("B", 30)] {
+                app.run("component.activate", json!({"component":"root"})).unwrap();
+                app.run("component.create", json!({"name":name})).unwrap();
+                app.run("solid.cylinder", json!({"base":[x,0,0],"radius":10,"height":5})).unwrap();
+            }
+            app.run("component.activate", json!({"component":"root"})).unwrap();
+            app.run("joint.as_built", json!({"name":"J","type":"revolute","a":"A","b":"B"})).unwrap();
+            app
+        }
+        fn drawing() -> SolveApp {
+            let mut app = boxed();
+            app.run("drawing.create", json!({})).unwrap();
+            app.ui.tab = "DRAWING LAYOUT".into();
+            app
+        }
+        let scenes: [Scene; 4] = [("box", boxed), ("sketch", sketch), ("assembly", assembly), ("drawing", drawing)];
+        let started = std::sync::atomic::AtomicUsize::new(0);
+        let wrong = std::sync::Mutex::new(Vec::new());
+        std::thread::scope(|scope| {
+            for (name, scene) in scenes {
+                let (started, wrong) = (&started, &wrong);
+                let run = move || {
+                    // Search lists what the ribbon has too, except in another workspace.
+                    let offered = search(&scene(), "");
+                    for c in offered.iter().filter_map(|row| solidcraft_engine::find_command(row.0)) {
+                        if c.planned.is_some()
+                            || SAYS_WHAT_TO_DO.contains(&c.id)
+                            || STARTS_SOMETHING_OUTSIDE.iter().any(|prefix| c.id.starts_with(prefix))
+                        {
+                            continue;
+                        }
+                        let mut app = scene();
+                        app.status = None;
+                        app.start(c.id);
+                        started.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some((message, _, true)) = &app.status else { continue };
+                        let quoted: Vec<&str> = message.split('`').skip(1).step_by(2).collect();
+                        // A command without a schema yet has no list of its parameters: any
+                        // quoted word but a command id counts as one.
+                        let schema = c.contract.and_then(|contract| serde_json::to_value(contract.input_schema()).ok());
+                        let parameter = |q: &str| schema.as_ref().map_or(!q.contains('.'), |s| s["properties"].get(q).is_some());
+                        if quoted.iter().any(|q| parameter(q)) {
+                            wrong.lock().unwrap().push(format!("{name}: {}: {message}", c.id));
+                        }
+                    }
+                };
+                std::thread::Builder::new().stack_size(64 << 20).spawn_scoped(scope, run).unwrap();
+            }
+        });
+        let wrong = wrong.into_inner().unwrap();
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        assert!(started.into_inner() > 1000, "the offered commands were started");
+    }
+
     /// A command that wants one of several values, none of them required by its schema, fails
     /// when picked, whatever is selected: search leaves it out, and its exact id still finds it.
     #[test]
@@ -864,6 +958,9 @@ mod tests {
             if !hidden.contains(id) {
                 wrong.push(format!("search offers {id}"));
             }
+            // Search finds a drawing's commands in the Drawing workspace alone.
+            let tab = if id.starts_with("drawing.") { "DRAWING LAYOUT" } else { "MODEL" };
+            app.ui.tab = tab.into();
             if !search(&app, id).iter().any(|row| row.0 == *id) {
                 wrong.push(format!("the exact id {id} is not found"));
             }

@@ -659,7 +659,10 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
         "explode.create" => {
             (Mo::Explode { name: n("Exploded View", "explode.list"), scale: 1.0, preview: None, saved: None, shown: None, error: None }, vec![])
         }
-        "config.table" | "config.configure" => (Mo::Configurations { new_row: String::new(), error: None, rule_editor: Default::default() }, vec![]),
+        // The rules and the preview of a row are sections of the same window (#39151).
+        "config.table" | "config.configure" | "config.rules" | "config.preview" => {
+            (Mo::Configurations { new_row: String::new(), error: None, rule_editor: Default::default() }, vec![])
+        }
         _ => return None,
     };
     Some((Kind::Motion(mo), inputs))
@@ -2424,6 +2427,19 @@ mod tests {
         reveal_config_handle(&mut h, "config:preview:param:length");
         assert_preview_parameter(&h, "length", "10");
         assert_eq!(h.app.session.doc.param("length").unwrap().expr, "40 mm");
+    }
+
+    /// #39151: Configuration Rules and Preview Configuration, started from the ribbon menu or the
+    /// command search, open Configurations, whose sections they are.
+    #[test]
+    fn rules_and_preview_configuration_open_the_configurations_window() {
+        for command in ["config.rules", "config.preview"] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.start(command);
+            h.frames(3);
+            let open = h.app.dialog.as_ref().map(|d| &d.kind);
+            assert!(matches!(open, Some(Kind::Motion(Mo::Configurations { .. }))), "{command}: {:?}", h.app.status);
+        }
     }
 
     #[test]
