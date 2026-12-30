@@ -7157,6 +7157,43 @@ fn render_workspace_shots_thumbnails_bound_invalidate_and_never_replace_results_
     assert!(h.app.render_workspace.thumbnails.entries.is_empty());
 }
 
+/// #36651: a shot's picture draws the bodies and nothing else, so picking something, a callout filter and the camera
+/// of the window leave it; what hides or changes a body asks for a new one.
+#[test]
+fn shot_pictures_are_dropped_only_for_what_they_show() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length":20,"width":15,"height":10,"body_name":"Plate"})).unwrap();
+    h.app.run("solid.box", json!({"length":5,"width":5,"height":5,"corner":[30,0,0],"body_name":"Pin"})).unwrap();
+    enter(&mut h.app, true).unwrap();
+    for name in ["A", "B"] {
+        h.app.run("render.settings.set", json!({"name":name,"set":{"camera":h.app.cam}})).unwrap();
+    }
+    let wanted = thumbnails::wanted(&h.app);
+    assert!(wanted.len() >= 2);
+    let filter = |visible: bool| json!({"tree_folders":["c0/annotations/frames"],"visible":visible});
+    for (command, params) in [
+        ("select.set", json!({"items":[{"type":"body","name":"Pin"}]})),
+        ("browser.visibility", filter(false)),
+        ("browser.visibility", filter(true)),
+        ("select.clear", json!({})),
+    ] {
+        h.app.run(command, params).unwrap();
+        assert_eq!(thumbnails::wanted(&h.app), wanted, "{command}");
+    }
+    h.app.cam.yaw += 0.5;
+    assert_eq!(thumbnails::wanted(&h.app), wanted, "a shot has its own camera");
+    let all_new = |app: &SolveApp| thumbnails::wanted(app).iter().all(|key| !wanted.contains(key));
+    h.app.run("browser.visibility", json!({"items":["Pin"],"visible":false})).unwrap();
+    assert!(all_new(&h.app), "a hidden body is not in the picture");
+    h.app.run("browser.visibility", json!({"items":["Pin"],"visible":true})).unwrap();
+    assert_eq!(thumbnails::wanted(&h.app), wanted, "shown again, it is the same picture");
+    h.app.run("browser.visibility", json!({"tree_folders":["c0/bodies"],"visible":false})).unwrap();
+    assert!(all_new(&h.app), "the Bodies folder hides them all");
+    h.app.run("browser.visibility", json!({"tree_folders":["c0/bodies"],"visible":true})).unwrap();
+    h.app.run("solid.box", json!({"length":5,"width":5,"height":5,"corner":[40,0,0]})).unwrap();
+    assert!(all_new(&h.app), "another body");
+}
+
 #[test]
 fn render_workspace_shots_running_ring_stays_with_the_submitted_shot() {
     let mut h = Harness::new();

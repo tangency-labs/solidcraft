@@ -6026,6 +6026,117 @@ M30
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// #36651: a supplier's STEP file cancelled before it is read, while it is read and when it is done but not shown yet
+    /// leaves the design being worked on, its undo steps, its selection and what the view made of it as they were. When a
+    /// newer revision of the file is opened meanwhile, the older one never comes in, however late its worker is done.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_cancelled_or_overtaken_step_open_leaves_the_design_and_its_view_as_they_were() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        // The card over the design, with its Cancel: the design waits (Preferences > Wait for files).
+        h.app.preferences.file_operations_wait = true;
+        h.app.viewport.suspend_refinement = true;
+        h.app.viewport.gpu = Some(crate::gpu::GpuTarget {
+            format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm,
+            depth: None,
+            samples: 1,
+            tess: false,
+            oit: false,
+            edges: false,
+        });
+        let revision = |bodies: usize| {
+            let path = h.dir.join(format!("gearbox {bodies}.step")).to_string_lossy().into_owned();
+            let mut supplier = solidcraft_engine_app::session();
+            for i in 0..bodies {
+                supplier.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "corner": [i * 20, 0, 0]})).unwrap();
+            }
+            supplier.execute("file.export", &json!({"path": path})).unwrap();
+            path
+        };
+        let (older, newer) = (revision(12), revision(13));
+        h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Own"})).unwrap();
+        h.app.run("select.set", json!({"items": [{"type": "body", "name": "Own"}]})).unwrap();
+        h.frames(3);
+        let (doc, world) = (h.app.session.doc.clone(), h.app.session.world_state().unwrap());
+        let (undo, selection) = (h.app.session.undo.len(), h.app.session.selection.clone());
+        let made = crate::view_work::inspect(&h.app);
+        let as_it_was = |h: &mut crate::scenario::Harness, stage: &str| {
+            h.frames(5);
+            assert!(h.app.file_load.idle(), "{stage}");
+            assert!(Arc::ptr_eq(&h.app.session.doc, &doc) && Arc::ptr_eq(&h.app.session.world_state().unwrap(), &world), "{stage}");
+            assert_eq!((h.app.session.undo.len(), &h.app.session.selection, h.app.docs.count()), (undo, &selection, 1), "{stage}");
+            assert_eq!(crate::view_work::inspect(&h.app), made, "{stage}");
+        };
+        let cancel = |h: &mut crate::scenario::Harness| {
+            h.frames(3);
+            h.step(&json!({"click": {"handle": "file_loading:cancel"}})).unwrap();
+        };
+        let minute = std::time::Duration::from_secs(60);
+        let gate = |h: &mut crate::scenario::Harness| {
+            let (started_tx, started) = std::sync::mpsc::channel();
+            let (release, release_rx) = std::sync::mpsc::channel();
+            h.app.file_load.worker_gate = Some((started_tx, release_rx));
+            (started, release)
+        };
+
+        let (started, release) = gate(&mut h);
+        h.app.open_path_async(&older);
+        started.recv_timeout(minute).unwrap();
+        cancel(&mut h);
+        release.send(()).unwrap();
+        as_it_was(&mut h, "before it is read");
+
+        h.app.file_load.hold_at = Some(0);
+        h.app.open_path_async(&older);
+        let began = std::time::Instant::now();
+        while h.app.file_load.features().is_none_or(|(_, total)| total == 0) {
+            assert!(began.elapsed() < minute, "the file's import was reached");
+            std::thread::yield_now();
+        }
+        cancel(&mut h);
+        as_it_was(&mut h, "at its import");
+
+        h.app.open_path_async(&older);
+        while h.app.file_load.running.as_ref().is_some_and(|r| r.progress.work().is_none()) {
+            assert!(began.elapsed() < minute, "the file was read");
+            std::thread::yield_now();
+        }
+        h.app.file_load.cancel();
+        as_it_was(&mut h, "while it is read");
+
+        h.app.open_path_async(&older);
+        {
+            let running = h.app.file_load.running.as_mut().unwrap();
+            let done = running.rx.recv_timeout(minute).unwrap();
+            assert!(done.is_ok());
+            let (tx, rx) = std::sync::mpsc::channel();
+            assert!(tx.send(done).is_ok());
+            running.rx = rx;
+        }
+        h.app.file_load.cancel();
+        as_it_was(&mut h, "read, and not shown yet");
+
+        // The newer revision, opened while the older one's worker is still at it.
+        let (started, release) = gate(&mut h);
+        h.app.open_path_async(&older);
+        started.recv_timeout(minute).unwrap();
+        cancel(&mut h);
+        h.app.open_path_async(&newer);
+        let bodies = |h: &crate::scenario::Harness| h.app.session.world_state().unwrap().bodies.len();
+        while h.app.file_load.busy() {
+            assert!(began.elapsed() < 3 * minute, "the newer revision came in");
+            h.frames(1);
+            std::thread::yield_now();
+        }
+        assert_eq!(bodies(&h), 13, "{:?}", h.app.status);
+        release.send(()).unwrap();
+        let opened = h.app.session.doc.clone();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        h.frames(5);
+        assert!(h.app.file_load.idle() && Arc::ptr_eq(&h.app.session.doc, &opened) && bodies(&h) == 13, "the older revision stays out");
+    }
+
     /// #1376: the web app reads a STEP file a piece per frame. The first frame only shows the
     /// overlay, the next parses, and the solids follow, frame by frame, until the insert
     /// lands as a worker's would; Cancel between frames leaves the design as it was.

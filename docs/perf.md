@@ -2249,3 +2249,30 @@ Max, `profiling` builds, display on; a busy machine, load average 119 to 153). F
 | 30 views: a move, median | 40 to 47 ms | 33 ms |
 
 Screenshots of the drawn sheet from both builds are the same pixel for pixel.
+
+## What a filter or a hidden part leaves alone, counted (2026-12-30, #36651)
+
+`ui.inspect` gives `view_work`: how many scenes, bodies, shared parts and annotations the view made,
+and how many it kept. The counts are the same on every machine, so a test can compare them.
+
+The workload of `filtering_callouts_and_hiding_one_copy_leave_the_rest_of_a_large_file_as_it_was` and
+`a_warm_view_makes_little_and_keeps_only_what_it_shows` (`viewport_navigation_cache_tests.rs`) is 1,000
+copies of a bolt, 64 plates and 2,000 feature control frames on 100 annotation planes. Each runs
+twice: as the desktop draws, and as a browser without compute shaders does. No step meshes a body or
+evaluates a feature.
+
+| | Before | Now |
+|---|---|---|
+| filter the frames | the scene put together again | nothing |
+| hide one of the 100 planes | the design evaluated again, 2,000 annotations worked out, the scene put together | 2,000 annotations kept, the scene kept |
+| edit one frame | the same | the 20 of its plane worked out, 1,980 kept, the scene kept |
+| hide one of the 1,000 bolts | the scene put together from kept blocks | the same: only the bolt's block is written again |
+
+What changed:
+- An edit of only notes and annotations is known as one (`Document::differs_only_in_callouts`): the
+  model and the placed world stay, and the view moves its scene to the edited design
+  (`follow_callout_edit`).
+- Annotations are kept by plane (`PlaneWork`). One is worked out again when it, its standard or the
+  model changed.
+- The annotation filter is no part of the scene's key: annotations are drawn over the scene.
+- The pictures of render shots are kept while something is picked or annotations are filtered.

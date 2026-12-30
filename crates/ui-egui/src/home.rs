@@ -107,6 +107,10 @@ pub struct HomeState {
     /// Bumped when a path's recent entry changes: an answer from an older presence/provenance
     /// request for the same path must not overwrite the newer one after a save.
     generation: HashMap<String, u64>,
+    /// The `generation` of each path when the running picture job was given it: a picture of the file
+    /// as it was before a save or a newer revision was opened is thrown away.
+    #[cfg(not(target_arch = "wasm32"))]
+    drawn_at: HashMap<String, u64>,
 }
 
 impl HomeState {
@@ -125,6 +129,12 @@ impl HomeState {
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+    }
+
+    /// Whether the running picture job was given `key` before it was saved or opened anew.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn late(&self, key: &str) -> bool {
+        self.drawn_at.get(key).is_some_and(|at| *at != self.generation.get(key).copied().unwrap_or(0))
     }
 
     /// Keep the background check's answer for a recent design.
@@ -1107,6 +1117,7 @@ fn start_jobs(h: &mut HomeState) {
         return;
     }
     let keys = std::mem::take(&mut h.queued);
+    h.drawn_at = keys.iter().map(|key| (key.clone(), h.generation.get(key).copied().unwrap_or(0))).collect();
     let (tx, rx) = std::sync::mpsc::channel();
     let (stop, budget) = (h.stop.clone(), h.cold.clone());
     let spawned = std::thread::Builder::new().name("thumbnails".into()).spawn(move || {
@@ -1249,6 +1260,8 @@ fn poll(app: &mut SolveApp, ctx: &egui::Context) {
         if let Some(rx) = &app.home.rx {
             loop {
                 match rx.try_recv() {
+                    // A picture of the file as it was cannot come in ahead of the new one either.
+                    Ok(m) if app.home.late(&m.0) => crate::view_work::add(&app.viewport.work.late_pictures, 1),
                     Ok(m) => {
                         // A cold job started before a save/open cannot overwrite its fresh picture.
                         if m.0.starts_with("sample:") || !app.home.thumbs.get(&m.0).is_some_and(Option::is_some) {
@@ -2654,6 +2667,40 @@ mod tests {
                 key
             })
             .collect()
+    }
+
+    /// #36651: a picture that was being drawn of a recent design when it was saved or opened anew is of the file as it
+    /// was. It is thrown away when it comes in, not shown until the new one is drawn.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_picture_begun_before_a_newer_revision_was_opened_is_thrown_away() {
+        let key = cold_recents("late-picture", 1).remove(0);
+        let mut app = SolveApp::new(solidcraft_engine_app::session(), crate::Services::default());
+        let ctx = crate::fonts::test_context();
+        want(&mut app.home, &key);
+        start_jobs(&mut app.home);
+        assert!(app.home.rx.is_some() && app.home.queued.is_empty(), "the first picture is being drawn");
+        app.home.add_recent(&key);
+        want(&mut app.home, &key);
+        let late = |app: &SolveApp| app.viewport.work.late_pictures.load(std::sync::atomic::Ordering::Relaxed);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while app.home.thumbs.get(&key).is_none_or(Option::is_none) {
+            assert!(std::time::Instant::now() < deadline, "the picture asked for since comes in");
+            assert!(!app.home.failed.contains(&key));
+            poll(&mut app, &ctx);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(late(&app), 1, "the first picture was not taken");
+        // Nothing newer: a picture is taken as it comes.
+        app.home.thumbs.remove(&key);
+        want(&mut app.home, &key);
+        while app.home.thumbs.get(&key).is_none_or(Option::is_none) {
+            assert!(std::time::Instant::now() < deadline, "a picture comes in");
+            poll(&mut app, &ctx);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(late(&app), 1);
+        std::fs::remove_file(key).unwrap();
     }
 
     /// #24402, #28021: a recent design that gives no picture (here nothing in it is shown) is built

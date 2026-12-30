@@ -585,6 +585,7 @@ mod view_window_scale;
 pub mod view_windows;
 #[cfg(test)]
 mod view_windows_tests;
+mod view_work;
 pub mod viewport;
 mod viewport_details;
 mod viewport_layout;

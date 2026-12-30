@@ -86,13 +86,12 @@ pub(crate) struct Placed {
     pub(crate) lost: bool,
     /// The component its plane belongs to: the component's Annotations folder eye hides it.
     component: u64,
-    /// Drawn: its plane is shown and has a place (now, or when it was last found).
-    shown: bool,
     /// Its plane, for the edge-on fade.
     plane: cad_values::Plane,
 }
 
 /// One annotation plane as it was last worked out.
+#[derive(Clone)]
 pub(crate) struct PlaneView {
     pub(crate) id: u64,
     /// Its plane: where it is now, or, when that can't be worked out (its construction plane was
@@ -104,13 +103,48 @@ pub(crate) struct PlaneView {
     now: Option<Arc<solidcraft_engine::AnnotationPlaneNow>>,
 }
 
+/// One annotation plane with all on it, as found on the model: kept while an edit elsewhere on the
+/// model's annotations leaves it as it is.
+struct PlaneWork {
+    /// The plane this was worked out from, and the standard its annotations are drawn by.
+    source: AnnotationPlane,
+    standard: gdt::Standard,
+    /// Its annotations, hidden or not.
+    all: Vec<Arc<Placed>>,
+    view: PlaneView,
+}
+
+impl PlaneWork {
+    /// Whether `plane`, drawn by `standard`, looks as this does but for being shown or hidden, or
+    /// for its name.
+    fn holds(&self, plane: &AnnotationPlane, standard: gdt::Standard) -> bool {
+        let AnnotationPlane { id, component, name: _, on, sketch, frames, datums, hidden: _ } = &self.source;
+        self.standard == standard
+            && *id == plane.id
+            && *component == plane.component
+            && *on == plane.on
+            && *frames == plane.frames
+            && *datums == plane.datums
+            && *sketch == plane.sketch
+    }
+
+    /// Its frames, datums and dimensions.
+    fn count(&self) -> usize {
+        self.all.len() + self.source.sketch.constraints.iter().filter(|c| c.kind.is_dimension()).count()
+    }
+}
+
 /// Every annotation and plane, worked out for one design and model state.
 struct Worked {
-    /// Every annotation, hidden or not: the Browser marks what is lost whatever is shown.
-    all: Arc<Vec<Placed>>,
+    /// Every annotation, hidden or not.
+    all: Vec<Arc<Placed>>,
     /// The ones drawn.
-    shown: Arc<Vec<Placed>>,
-    planes: Arc<Vec<PlaneView>>,
+    shown: Arc<Vec<Arc<Placed>>>,
+    /// The ones whose reference is lost: the Browser marks them whatever is shown.
+    lost: std::collections::HashSet<u64>,
+    planes: Vec<PlaneView>,
+    /// The same by plane, for the next time.
+    work: Vec<Arc<PlaneWork>>,
 }
 
 thread_local! {
@@ -128,18 +162,30 @@ thread_local! {
         RefCell::new(std::collections::HashMap::new());
 }
 
-/// Every annotation and plane, worked out again only when the design or the model changed.
+/// Every annotation and plane, worked out again only when the design or the model changed: only the
+/// planes that changed, when the change was one of what is written on the model.
 fn worked(app: &SolveApp) -> Arc<Worked> {
     let doc = &app.session.doc;
     let state = app.session.model.state();
     let key = (Arc::downgrade(doc), Arc::downgrade(&state));
-    if let Some(hit) = WORKED.with(|c| c.borrow().as_ref().filter(|(d, s, _)| d.ptr_eq(&key.0) && s.ptr_eq(&key.1)).map(|(_, _, w)| w.clone())) {
-        return hit;
+    let last = WORKED.with(|c| c.borrow().clone());
+    if let Some((_, _, hit)) = last.as_ref().filter(|(d, s, _)| d.ptr_eq(&key.0) && s.ptr_eq(&key.1)) {
+        return hit.clone();
     }
+    let kept: std::collections::HashMap<u64, &Arc<PlaneWork>> = match &last {
+        Some((d, s, w)) if s.ptr_eq(&key.1) && app.session.only_callouts_changed_since(d) => w.work.iter().map(|w| (w.source.id, w)).collect(),
+        _ => Default::default(),
+    };
     let vals = if doc.annotations.planes.is_empty() { Default::default() } else { doc.evaluation_values() };
-    let mut all = Vec::new();
-    let mut planes = Vec::new();
+    let mut work: Vec<Arc<PlaneWork>> = Vec::with_capacity(doc.annotations.planes.len());
     for plane in &doc.annotations.planes {
+        let standard = doc.annotations.standard_in_use(plane.component, &doc.units);
+        if let Some(same) = kept.get(&plane.id).filter(|w| w.holds(plane, standard)) {
+            crate::view_work::add(&app.viewport.work.annotations_kept, same.count());
+            work.push(Arc::clone(same));
+            continue;
+        }
+        let mut all = Vec::new();
         // A face's plane is kept as found on the model; a plane on a construction plane or a view
         // is in its component's frame.
         let found = doc.annotation_plane_frame(&vals, &state, plane).ok().map(|f| match plane.on {
@@ -154,7 +200,6 @@ fn worked(app: &SolveApp) -> Arc<Worked> {
         // The links are found again only on a plane that has some.
         let now = (!plane.sketch.links.is_empty()).then(|| Arc::new(solidcraft_engine::annotation_plane_now(&app.session, plane)));
         let sketch = now.as_ref().map_or(&plane.sketch, |n| &n.sketch);
-        let standard = doc.annotations.standard_in_use(plane.component, &doc.units);
         let plane_component = plane.component;
         let to_world = |p: Vec2| frame.map_or(Vec3::new(p.x, p.y, 0.0), |f| f.to_world(p));
         let mut add = |id: u64, kind: Kind, layout: gdt::Result<gdt::Layout>, at: [f64; 2], controls: &ModelControls| {
@@ -169,11 +214,10 @@ fn worked(app: &SolveApp) -> Arc<Worked> {
                 ModelControls::Dimension { constraint } => sized_point(sketch, constraint).map(to_world),
                 _ => leader_end(plane, controls, end),
             };
-            let shown = !plane.hidden && frame.is_some();
             let at = to_world(Vec2::new(at[0], at[1]));
             let plane = frame.unwrap_or(cad_values::Plane::XY);
             let on_face = matches!(controls, ModelControls::Face { .. });
-            all.push(Placed { id, kind, layout, at, end, on_face, lost, component: plane_component, shown, plane });
+            all.push(Arc::new(Placed { id, kind, layout, at, end, on_face, lost, component: plane_component, plane }));
         };
         for datum in &plane.datums {
             let identifier = gdt::DatumIdentifier { standard, letters: datum.letters.clone() };
@@ -182,10 +226,18 @@ fn worked(app: &SolveApp) -> Arc<Worked> {
         for f in &plane.frames {
             add(f.id, Kind::Frame, drawing_scene::gdt::frame_items(&f.frame(standard)), f.at, &f.controls);
         }
-        planes.push(PlaneView { id: plane.id, plane: frame, lost: plane_lost, now });
+        let view = PlaneView { id: plane.id, plane: frame, lost: plane_lost, now };
+        let made = PlaneWork { source: plane.clone(), standard, all, view };
+        crate::view_work::add(&app.viewport.work.annotations_found, made.count());
+        work.push(Arc::new(made));
     }
-    let shown = Arc::new(all.iter().filter(|p| p.shown).cloned().collect());
-    let worked = Arc::new(Worked { all: Arc::new(all), shown, planes: Arc::new(planes) });
+    // Drawn: what is on a shown plane that has a place (now, or when it was last found).
+    let drawn = work.iter().zip(&doc.annotations.planes).filter(|(w, plane)| !plane.hidden && w.view.plane.is_some());
+    let shown = Arc::new(drawn.flat_map(|(w, _)| w.all.iter().cloned()).collect());
+    let all: Vec<Arc<Placed>> = work.iter().flat_map(|w| w.all.iter().cloned()).collect();
+    let lost = all.iter().filter(|p| p.lost).map(|p| p.id).collect();
+    let planes = work.iter().map(|w| w.view.clone()).collect();
+    let worked = Arc::new(Worked { all, shown, lost, planes, work });
     WORKED.with(|c| *c.borrow_mut() = Some((key.0, key.1, worked.clone())));
     worked
 }
@@ -220,7 +272,7 @@ pub(crate) fn placed_frame(app: &SolveApp, component: u64, f: cad_values::Plane)
 }
 
 /// Every shown annotation, worked out again only when the design or the model changed.
-pub(crate) fn placed(app: &SolveApp) -> Arc<Vec<Placed>> {
+pub(crate) fn placed(app: &SolveApp) -> Arc<Vec<Arc<Placed>>> {
     if app.session.doc.annotations.planes.is_empty() {
         return Arc::new(Vec::new());
     }
@@ -234,6 +286,12 @@ fn leader_end(_plane: &AnnotationPlane, controls: &ModelControls, found: Option<
         ModelControls::Edge { .. } => found,
         ModelControls::Dimension { .. } => None,
     }
+}
+
+/// How many annotations the view draws, by the planes' eyes and the type filter.
+#[cfg(test)]
+pub(crate) fn drawn_count(app: &SolveApp) -> usize {
+    placed(app).iter().filter(|p| shown_kind(app, p)).count()
 }
 
 /// Where `p`'s box stands on screen, when its place is in front of the camera.
@@ -428,6 +486,12 @@ pub(crate) fn folder_key(component: u64) -> String {
     format!("c{component}/annotations")
 }
 
+/// Whether `key` is an Annotations folder's or one of its kinds' ([`kind_key`]): it hides what is
+/// written on the model, never a body.
+pub(crate) fn is_annotations_key(key: &str) -> bool {
+    key.split('/').nth(1) == Some("annotations")
+}
+
 /// The type filter's kinds (RFC 0025, §5.2): the folder's menu shows or hides each kind on its own.
 pub(crate) const DIMENSIONS: &str = "dimensions";
 pub(crate) const FRAMES: &str = "frames";
@@ -503,7 +567,8 @@ pub(crate) fn browser_rows(
     acts: &mut crate::browser::Actions,
 ) -> Option<(Pos2, crate::context_menu::Target)> {
     use crate::browser::{Row, Spec, is_open, node_row, toggle};
-    let planes: Vec<AnnotationPlane> = app.session.doc.annotations.planes.iter().filter(|p| p.component == component).cloned().collect();
+    let doc = app.session.doc.clone();
+    let planes: Vec<&AnnotationPlane> = doc.annotations.planes.iter().filter(|p| p.component == component).collect();
     // Each note sits in its component's folder: under the plane it lies on, else in Notes.
     let notes = notes_on(app, component, None);
     // Weld symbols are the root's: welds belong to the design.
@@ -532,7 +597,6 @@ pub(crate) fn browser_rows(
     }
     // Marks come from every annotation, shown or not: a hidden plane's lost frame still reads lost.
     let worked = worked(app);
-    let lost = |id: u64| worked.all.iter().any(|p| p.id == id && p.lost);
     let plane_lost = |id: u64| worked.planes.iter().any(|p| p.id == id && p.lost);
     let standard = app.session.doc.annotations.standard_in_use(component, &app.session.doc.units);
     for plane in planes {
@@ -585,7 +649,7 @@ pub(crate) fn browser_rows(
             // A kind the type filter hides reads faded, as a hidden plane's do.
             let kind_hidden = app.session.folder_hidden(&kind_key(component, kind));
             let child_key = format!("annotation:{id}");
-            let warn = lost(id);
+            let warn = worked.lost.contains(&id);
             let r = node_row(
                 rows,
                 Spec { key: &child_key, ..Default::default() },

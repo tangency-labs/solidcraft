@@ -842,3 +842,175 @@ fn the_ground_shadow_follows_a_joint_preview() {
     assert!(h.app.dialog.is_none() && !h.app.preview.active);
     assert!(same_shadow(&shown, &shadow_ellipses(&h.app)), "OK leaves the shadow the preview showed");
 }
+
+/// `placed` copies of one part and 64 bodies of their own, with 100 annotation planes of 20 frames each on one of
+/// them: what a supplier's file with repeated parts and thousands of callouts asks of the view. `web`: drawn as a
+/// browser without compute shaders draws it.
+fn supplier_file(placed: usize, web: bool) -> SolveApp {
+    let mut session = solidcraft_engine_app::session();
+    session.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "corner": [0, -40, 0], "body_name": "Plate"})).unwrap();
+    session
+        .execute(
+            "solid.pattern.rectangular",
+            &json!({"bodies": ["Plate"], "dir1": [1, 0, 0], "count1": 8, "spacing1": 12, "dir2": [0, -1, 0], "count2": 8, "spacing2": 12}),
+        )
+        .unwrap();
+    session.execute("solid.cylinder", &json!({"radius": 3, "height": 12, "base": [0, 0, 0], "operation": "new", "body_name": "Bolt"})).unwrap();
+    session.execute("component.from_bodies", &json!({"bodies": ["Bolt"]})).unwrap();
+    session
+        .execute(
+            "solid.pattern.rectangular",
+            &json!({"components": ["Bolt"], "dir1": [1, 0, 0], "count1": 40, "spacing1": 8, "dir2": [0, 1, 0], "count2": placed / 40, "spacing2": 8}),
+        )
+        .unwrap();
+    let plane = session.execute("annotation.plane.add", &json!({"on": {"plane": "XZ"}, "name": "View 0"})).unwrap()["plane"].as_u64().unwrap();
+    session
+        .execute(
+            "annotation.frame.add",
+            &json!({"plane": plane, "controls": {"face": [5, -35, 10]}, "at": [5, 20], "characteristic": "flatness", "tolerance_mm": 0.1}),
+        )
+        .unwrap();
+    let doc = std::sync::Arc::make_mut(&mut session.doc);
+    let first = doc.annotations.planes[0].clone();
+    let mut id = doc.next_id;
+    doc.annotations.planes = (0..100)
+        .map(|n| {
+            let mut plane = first.clone();
+            (plane.id, plane.name) = (id, format!("View {n}"));
+            plane.frames = (0..20)
+                .map(|k| {
+                    let mut frame = first.frames[0].clone();
+                    (frame.id, frame.at) = (id + 1 + k, [5.0 * k as f64, 20.0 + f64::from(n)]);
+                    frame
+                })
+                .collect();
+            id += 21;
+            plane
+        })
+        .collect();
+    doc.next_id = id;
+    session.refresh();
+    let mut app = SolveApp::new(session, crate::Services::default());
+    app.home.open = false;
+    app.set_origin_shown(false);
+    app.ui.show_grid = false;
+    app.viewport.suspend_refinement = true;
+    app.viewport.gpu =
+        Some(GpuTarget { format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm, depth: None, samples: 1, tess: false, oit: !web, edges: !web });
+    app
+}
+
+/// What the view made and kept from `before` on, by name; a count that did not move is left out.
+fn work_since(app: &SolveApp, before: &serde_json::Value) -> std::collections::BTreeMap<String, u64> {
+    let now = crate::view_work::inspect(app);
+    let counts = now.as_object().unwrap().iter();
+    counts.map(|(name, n)| (name.clone(), n.as_u64().unwrap() - before[name].as_u64().unwrap())).filter(|(_, n)| *n > 0).collect()
+}
+
+fn counted(counts: &[(&str, u64)]) -> std::collections::BTreeMap<String, u64> {
+    counts.iter().map(|(name, n)| ((*name).to_owned(), *n)).collect()
+}
+
+/// #36651: in a file with 1,000 copies of a part and 2,000 callouts, hiding a kind of callout, one plane of them or
+/// one of the copies leaves everything else as it was made: counted, with no body meshed again, and the camera, the
+/// selection and what it measures stay. An edit of the shape makes anew what depends on it.
+#[test]
+fn filtering_callouts_and_hiding_one_copy_leave_the_rest_of_a_large_file_as_it_was() {
+    for web in [false, true] {
+        let ctx = crate::fonts::test_context();
+        let mut app = supplier_file(1000, web);
+        app.run("select.set", json!({"items": [{"type": "body", "name": "Plate"}]})).unwrap();
+        frame(&mut app, &ctx);
+        frame(&mut app, &ctx);
+        let bolts = app.session.world_state().unwrap().bodies.iter().filter(|b| b.placed_definition().is_some()).count();
+        assert_eq!(bolts, 1000);
+        let (camera, selection) = (app.cam, app.session.selection.clone());
+        let measured = app.session.execute("inspect.measure", &json!({"bodies": ["Plate"]})).unwrap();
+        let drawn = |app: &SolveApp| crate::model_annotations::drawn_count(app);
+        assert_eq!(drawn(&app), 2000);
+        let world = app.session.world_state().unwrap();
+        let step = |app: &mut SolveApp, what: &str, command: &str, params: serde_json::Value| {
+            let before = crate::view_work::inspect(app);
+            let ((), kernel) = solidcraft_engine::kernel::profile::capture(|| {
+                app.run(command, params).unwrap();
+                frame(app, &ctx);
+                frame(app, &ctx);
+            });
+            assert_eq!(kernel.tessellate_ms, 0.0, "{what} (web: {web}) meshed a body again");
+            assert!(std::sync::Arc::ptr_eq(&world, &app.session.world_state().unwrap()), "{what} placed the bodies again");
+            assert_eq!((app.cam, &app.session.selection), (camera, &selection), "{what}");
+            assert_eq!(app.session.execute("inspect.measure", &json!({"bodies": ["Plate"]})).unwrap()["bodies"], measured["bodies"], "{what}");
+            work_since(app, &before)
+        };
+        // A filter is read as the callouts are drawn: nothing is made for it, or for taking it back.
+        let kind = json!(["c0/annotations/frames"]);
+        let work = step(&mut app, "the filter", "browser.visibility", json!({"tree_folders": kind, "visible": false}));
+        assert_eq!((work, drawn(&app)), (counted(&[]), 0));
+        let work = step(&mut app, "the filter taken back", "browser.visibility", json!({"tree_folders": kind, "visible": true}));
+        assert_eq!((work, drawn(&app)), (counted(&[]), 2000));
+        // One plane of callouts: it is an edit of the design, which the model scene outlives.
+        let plane = app.session.doc.annotations.planes[7].id;
+        let work = step(&mut app, "one plane", "annotation.plane.edit", json!({"plane": plane, "set": {"hidden": true}}));
+        assert_eq!((work, drawn(&app)), (counted(&[("annotations_kept", 2000), ("scenes_kept", 1)]), 1980));
+        let work = step(&mut app, "one plane, undone", "edit.undo", json!({}));
+        assert_eq!((work, drawn(&app)), (counted(&[("annotations_kept", 2000), ("scenes_kept", 1)]), 2000));
+        // One callout of the 2,000 changed: those on its plane are found on the model again.
+        let one = app.session.doc.annotations.planes[7].frames[3].id;
+        let work = step(&mut app, "one callout", "annotation.frame.edit", json!({"frame": one, "set": {"tolerance_mm": 0.2}}));
+        assert_eq!(work, counted(&[("annotations_found", 20), ("annotations_kept", 1980), ("scenes_kept", 1)]));
+        // One copy of the part: the scene is put together again from what it had, and where the copies draw
+        // their edges for themselves, the block that copy was in is written again.
+        let path = app.session.occurrence_children(&[]).unwrap()[500].path.clone();
+        let hide = |visible: bool| json!({"paths": [path], "visible": visible});
+        let work = step(&mut app, "one copy", "browser.visibility", hide(false));
+        let bodies = work["bodies_built"] + work["bodies_kept"];
+        assert_eq!(bodies, 1063, "{work:?}");
+        assert!(work["bodies_built"] < 64, "only the block the copy was in: {work:?}");
+        assert_eq!((work["scenes_built"], work["parts_kept"], work.get("parts_built")), (1, 1, None), "{work:?}");
+        assert!(!work.contains_key("annotations_found"), "{work:?}");
+        let work = step(&mut app, "one copy, shown", "browser.visibility", hide(true));
+        assert!(work["bodies_built"] <= 64 && !work.contains_key("parts_built"), "{work:?}");
+        // An edit of the shape: the callouts are found again, and the bodies that changed are made.
+        let before = crate::view_work::inspect(&app);
+        app.run("solid.box", json!({"length": 4, "width": 4, "height": 4, "corner": [-20, 0, 0], "body_name": "New"})).unwrap();
+        frame(&mut app, &ctx);
+        let work = work_since(&app, &before);
+        assert_eq!((work["annotations_found"], work.get("annotations_kept")), (2000, None), "{work:?}");
+        assert!(work["features_evaluated"] >= 1 && work["scenes_built"] == 1 && work["bodies_built"] <= 64, "{work:?}");
+    }
+}
+
+/// #36651: the first view of a large file makes everything once; hiding and showing parts over and over afterwards
+/// makes only the blocks they are in and keeps no more than one scene's.
+#[test]
+fn a_warm_view_makes_little_and_keeps_only_what_it_shows() {
+    for web in [false, true] {
+        let ctx = crate::fonts::test_context();
+        let mut app = supplier_file(1000, web);
+        let before = crate::view_work::inspect(&app);
+        frame(&mut app, &ctx);
+        let cold = work_since(&app, &before);
+        assert_eq!((cold["bodies_built"], cold["annotations_found"], cold["parts_built"]), (1064, 2000, 1), "cold (web: {web}): {cold:?}");
+        let held = |app: &SolveApp| {
+            let blocks = app.viewport.blocks.lock().unwrap();
+            let bytes: usize = blocks.values().map(|b| b.bytes.vertices.len() + b.bytes.lines.len()).sum();
+            (blocks.len(), app.viewport.instanced_tris.lock().unwrap().len(), bytes)
+        };
+        let full = held(&app);
+        let paths: Vec<Vec<u64>> = app.session.occurrence_children(&[]).unwrap().iter().map(|o| o.path.clone()).collect();
+        let before = crate::view_work::inspect(&app);
+        for path in paths.iter().step_by(50) {
+            for visible in [false, true] {
+                app.run("browser.visibility", json!({"paths": [path], "visible": visible})).unwrap();
+                frame(&mut app, &ctx);
+                assert!(held(&app).0 <= full.0 + 1 && held(&app).2 <= full.2, "{:?} of {full:?}", held(&app));
+            }
+        }
+        assert_eq!(held(&app), full, "nothing is left over from the 40 changes");
+        let warm = work_since(&app, &before);
+        assert_eq!((warm["scenes_built"], warm.get("parts_built")), (40, None), "{warm:?}");
+        assert!(warm["bodies_built"] <= 40 * 64, "{warm:?}");
+        assert!(warm["bodies_built"] * 10 < warm["bodies_kept"], "{warm:?}");
+        println!("SUPPLIER web={web} bodies=1064 callouts=2000 held={full:?} cold={cold:?} warm(40 changes)={warm:?}");
+    }
+}
