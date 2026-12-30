@@ -16,7 +16,12 @@ use crate::body::Body;
 /// `made`, held, and what its kernel has to say about it given to the work under way
 /// ([`solidcraft_kernel_api::asked::noting`]).
 fn taken(made: Arc<dyn HeldBody>) -> Body {
-    solidcraft_kernel_api::asked::noted(made.notes());
+    let notes = made.notes();
+    for note in &notes {
+        let at: String = note.at.iter().map(|place| format!(" [{place}]")).collect();
+        log::info!("{} notes on the body it made: {}{at}", made.backend(), note.text);
+    }
+    solidcraft_kernel_api::asked::noted(notes);
     Body::held(made)
 }
 

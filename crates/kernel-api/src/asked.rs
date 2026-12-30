@@ -176,15 +176,8 @@ pub fn noting<R>(f: impl FnOnce() -> R) -> (R, Vec<crate::Note>) {
     (made, said)
 }
 
-/// Gives `notes` to the work under way ([`noting`]); outside any they are only logged.
+/// Gives `notes` to the work under way ([`noting`]); outside any they are let go.
 pub fn noted(notes: Vec<crate::Note>) {
-    if notes.is_empty() {
-        return;
-    }
-    for note in &notes {
-        let at = note.at.iter().map(|p| format!(" [{p}]")).collect::<String>();
-        log::info!("a kernel notes: {}{at}", note.text);
-    }
     if let Some(said) = NOTES.with(|n| n.borrow().clone()) {
         said.lock().unwrap_or_else(PoisonError::into_inner).extend(notes);
     }
