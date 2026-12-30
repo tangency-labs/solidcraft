@@ -71,7 +71,7 @@ pub struct Draft {
     view: Option<u64>,
     picked: Option<Picked>,
     /// What the pick is to the grammar, a rim or wall as the surface it shows: the record's when editing.
-    feature: Feature,
+    pub(crate) feature: Feature,
     /// Whether the pick is a rim or the wall of a whole round hole or boss, whose axis a frame of
     /// position or concentricity controls ([`Draft::feature_for`]): the record's when editing.
     pub(crate) round: bool,
@@ -87,7 +87,11 @@ pub struct Draft {
     repick: bool,
     moving: bool,
     pub(crate) characteristic: Characteristic,
+    /// Whether the user chose it in Type, so a pick leaves it.
+    pub(crate) type_chosen: bool,
     tolerance: String,
+    /// Words or a mark beside the tolerance, on a drawing: empty for none.
+    tolerance_text: String,
     diameter: bool,
     material: Option<MaterialModifier>,
     projected: String,
@@ -114,7 +118,9 @@ impl Draft {
             repick: false,
             moving: false,
             characteristic: Characteristic::Flatness,
+            type_chosen: false,
             tolerance: "0.1".into(),
+            tolerance_text: String::new(),
             diameter: false,
             material: None,
             projected: String::new(),
@@ -204,6 +210,7 @@ impl Draft {
             characteristic: self.characteristic,
             feature: self.feature_for(self.characteristic),
             zone: Zone { value_mm: value, shape, material: self.material, projected_height_mm: projected },
+            tolerance_text: self.tolerance_text.trim().to_owned(),
             datums,
         };
         frame.validate().map_err(|e| reason(e.0))?;
@@ -224,6 +231,7 @@ fn reason(why: &str) -> String {
         "a diameter zone is not supported for this feature and characteristic" => "ui.drawing_gdt.why_no_diameter",
         "an in-frame projected height is supported only for ASME position" => "ui.drawing_gdt.why_projected",
         "the supported ISO concentricity/coaxiality indication uses a diameter zone" => "ui.drawing_gdt.why_concentricity_diameter",
+        gdt::TOLERANCE_TEXT_RULE => "ui.drawing_gdt.why_tolerance_text",
         _ if why.starts_with("a material modifier is supported only") => "ui.drawing_gdt.why_material",
         _ => return crate::i18n::tr_diagnostic(why),
     };
@@ -373,6 +381,7 @@ pub(super) fn start(app: &mut SolveApp, kind: Kind, editing: Option<u64>) {
                 draft.view = Some(f.view);
                 draft.at = Some(f.at);
                 draft.set_frame(f.characteristic, &f.zone, &f.datums);
+                draft.tolerance_text = f.tolerance_text.clone();
                 f.controls.clone()
             }),
             Kind::Datum => d.datum_feature(id).map(|x| {
@@ -471,7 +480,8 @@ pub(crate) fn on_sheet(
                         draft.surface_for = None;
                         draft.axis_lost = false;
                         draft.view = Some(picked.view);
-                        if fresh && draft.kind == Kind::Frame {
+                        // A type the user chose before the pick stays (#41117).
+                        if fresh && draft.kind == Kind::Frame && !draft.type_chosen {
                             draft.characteristic =
                                 if picked.feature == Feature::Surface { Characteristic::Flatness } else { Characteristic::Position };
                         }
@@ -743,6 +753,7 @@ fn frame_fields(ui: &mut egui::Ui, draft: &mut Draft, given: &Given<'_>) {
         && let Some(c) = Characteristic::ALL.iter().find(|c| word(**c) == value)
     {
         draft.characteristic = *c;
+        draft.type_chosen = true;
         let now = choices(standard, draft.feature_for(*c), *c);
         // What the new type refuses is cleared, so the frame stays one the rules take.
         if now.diameter.is_some() {
@@ -776,6 +787,15 @@ fn frame_fields(ui: &mut egui::Ui, draft: &mut Draft, given: &Given<'_>) {
             }
         });
     });
+    // The lettering is capitals only, so what is typed becomes capitals.
+    if !given.on_model
+        && ui_kit::row(ui, tr!("ui.drawing_gdt.tolerance_text"), |ui| {
+            ui_kit::text_field(ui, &mut draft.tolerance_text, tr!("ui.drawing_gdt.tolerance_text_hint")).1
+        })
+    {
+        draft.tolerance_text.make_ascii_uppercase();
+        draft.refused = None;
+    }
     let response = ui.add_enabled_ui(open.diameter.is_none(), |ui| ui_kit::checkbox(ui, tr!("ui.drawing_gdt.diameter"), &mut draft.diameter)).inner;
     if let Some(why) = &open.diameter {
         response.backing_on_disabled_hover_text(reason(why));
@@ -1020,6 +1040,7 @@ fn commit(app: &mut SolveApp, standard: Standard) -> bool {
             let Ok(frame) = draft.frame(standard) else { return false };
             let mut fields = frame_values(&frame);
             fields["at"] = json!(at);
+            fields["tolerance_text"] = json!(frame.tolerance_text);
             match draft.editing {
                 Some(id) => {
                     let mut set = fields;
@@ -1117,6 +1138,68 @@ mod tests {
         assert!(draft.controls_surface());
     }
 
+    /// #41117: a type chosen before the first pick stays, on an edge and on a size dimension; one the
+    /// pick doesn't take stays too, and the panel says why. With none chosen a new frame starts as
+    /// flatness on an edge and as position on a size.
+    #[test]
+    fn a_type_chosen_before_the_first_pick_stays() {
+        use crate::scenario::Harness;
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.call("ui.resize", json!({"width": 1400, "height": 900}));
+        h.app.run("solid.box", json!({"length": 100, "width": 80, "height": 20, "body_name": "Plate"})).unwrap();
+        h.app.run("drawing.create", json!({})).unwrap();
+        // The front view at 1:2 stands from 115 to 165 and from 175 to 185 on paper.
+        let front = h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "scale": "1:2", "position_mm": [140, 180]})).unwrap()["view"].clone();
+        let size = h.app.run("drawing.dimension.add", json!({"view": front, "kind": {"length": {"edge": [50, 0, 20]}}})).unwrap();
+        let corners: Vec<[f64; 2]> = serde_json::from_value(size["layout"]["text_boxes"][0].clone()).unwrap();
+        let on_size = corners.iter().fold([0.0, 0.0], |sum, p| [sum[0] + p[0] / 4.0, sum[1] + p[1] / 4.0]);
+        let on_edge = [150.0, 175.0];
+        crate::drawing_workspace::enter(&mut h.app, true).unwrap();
+        for _ in 0..5_000 {
+            h.frame();
+            if h.call("ui.inspect", json!({}))["result"]["sheet_page"]["working"] == false {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        h.frames(2);
+        let press = |h: &mut Harness, name: &str| {
+            let at = crate::scenario::rect_of(name).unwrap_or_else(|| panic!("missing {name}")).center();
+            h.step(&json!({"click": [at.x, at.y]})).unwrap();
+            h.frames(4);
+        };
+        let cases = [
+            (Some(Characteristic::Parallelism), on_edge, Characteristic::Parallelism, Feature::Surface),
+            (Some(Characteristic::Perpendicularity), on_size, Characteristic::Perpendicularity, Feature::DerivedFeatureOfSize),
+            (Some(Characteristic::Roundness), on_size, Characteristic::Roundness, Feature::DerivedFeatureOfSize),
+            (None, on_edge, Characteristic::Flatness, Feature::Surface),
+            (None, on_size, Characteristic::Position, Feature::DerivedFeatureOfSize),
+        ];
+        for (chosen, at, characteristic, feature) in cases {
+            // Started again, the tool has forgotten the type chosen before.
+            assert!(crate::drawing_workspace::start(&mut h.app, "drawing.gdt"));
+            h.frames(4);
+            if let Some(chosen) = chosen {
+                press(&mut h, "drawing:gdt:type");
+                h.step(&json!({"text": word(chosen)})).unwrap();
+                h.frames(4);
+                press(&mut h, &format!("drawing:gdt:type:{}", word(chosen)));
+            }
+            let paper = crate::scenario::rect_of("sheet:paper").unwrap();
+            let click = [paper.left() + paper.width() * at[0] as f32 / 420.0, paper.bottom() - paper.height() * at[1] as f32 / 297.0];
+            h.step(&json!({"click": click})).unwrap();
+            h.frames(2);
+            let draft = h.app.drawing_workspace.gdt.as_ref().expect("the tool stays open");
+            assert!(draft.picked.is_some(), "{chosen:?}: picked at {at:?}");
+            assert_eq!((draft.characteristic, draft.feature), (characteristic, feature), "{chosen:?} chosen");
+            if chosen == Some(Characteristic::Roundness) {
+                let why = draft.problem(Standard::Iso1101_2017Iso5459_2024).expect("roundness is no size's");
+                assert_eq!(why, tr!("ui.drawing_gdt.why_needs_surface"));
+            }
+        }
+    }
+
     /// #35507: a hole's rim or wall is its axis for position and concentricity, and the surface it
     /// shows for any other characteristic.
     #[test]
@@ -1134,6 +1217,72 @@ mod tests {
         }
         draft.round = false;
         assert!(draft.frame(Standard::AsmeY14_5_2018).is_err(), "position on a line that is no rim");
+    }
+
+    /// #30321: the panel adds, reopens and takes away the text beside a tolerance.
+    #[test]
+    fn the_panel_keeps_the_text_beside_a_tolerance() {
+        crate::i18n::install();
+        let mut session = solidcraft_engine_app::session();
+        let mut run = |command: &str, params: Value| session.execute(command, &params).unwrap_or_else(|e| panic!("{command}: {e}"));
+        run("solid.box", json!({"length": 40, "width": 30, "height": 5}));
+        run("drawing.create", json!({}));
+        let view = run("drawing.view.base", json!({"sheet": "Sheet 1", "view": "top", "scale": "2:1"}))["view"].clone();
+        let view = ids::decode(view.as_str().unwrap()).unwrap();
+        let mut app = SolveApp::new(session, crate::Services::default());
+        let standard = standard_of(&app);
+        start(&mut app, Kind::Frame, None);
+        let draft = app.drawing_workspace.gdt.as_mut().unwrap();
+        draft.picked = Some(Picked { view, controls: json!({"edge": [20, 0, 5]}), feature: Feature::Surface, round: false, end: None });
+        (draft.view, draft.at) = (Some(view), Some([0.0, 40.0]));
+        draft.tolerance_text = "5".into();
+        let why = draft.problem(standard).unwrap();
+        assert_eq!(why, tr!("ui.drawing_gdt.why_tolerance_text"));
+        draft.tolerance_text = "TBD ".into();
+        assert_eq!(draft.problem(standard), None);
+        assert!(commit(&mut app, standard));
+        let saved =
+            |app: &SolveApp| app.session.drawing("test").unwrap().feature_frames.iter().map(|f| (f.id, f.tolerance_text.clone())).collect::<Vec<_>>();
+        let [(id, text)] = saved(&app).try_into().unwrap();
+        assert_eq!(text, "TBD");
+        start(&mut app, Kind::Frame, Some(id));
+        let draft = app.drawing_workspace.gdt.as_mut().unwrap();
+        assert_eq!(draft.tolerance_text, "TBD");
+        draft.tolerance_text.clear();
+        assert!(commit(&mut app, standard));
+        assert_eq!(saved(&app), [(id, String::new())]);
+    }
+
+    /// #30321: small letters typed into the panel's own field become the capitals the lettering has.
+    #[test]
+    fn small_letters_typed_beside_a_tolerance_become_capitals() {
+        crate::i18n::install();
+        let ctx = crate::fonts::test_context();
+        let mut draft = Draft::new(Kind::Frame);
+        let given = Given { standard: Standard::Iso1101_2017Iso5459_2024, letters: &[], own: None, naming: 0, on_model: false, old_zones: false };
+        let frame = |draft: &mut Draft, events: Vec<egui::Event>| {
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 800.0));
+            let input = egui::RawInput { screen_rect: Some(screen), focused: true, events, ..Default::default() };
+            let _ = ui_kit::test_support::raw_frame(&ctx, input, |ui| {
+                fields(ui, draft, &given);
+            });
+            ctx.data(|data| data.get_temp::<egui::Id>(egui::Id::unique("sc_focused_editor")))
+        };
+        // Tab from field to field: the first one typed into is the tolerance, the second the text.
+        let (mut first, mut reached) = (None, false);
+        for _ in 0..12 {
+            let key = |pressed| egui::Event::Key { key: egui::Key::Tab, physical_key: None, pressed, repeat: false, modifiers: Default::default() };
+            frame(&mut draft, vec![key(true), key(false)]);
+            let focused = frame(&mut draft, vec![]);
+            first = first.or(focused);
+            if focused != first {
+                reached = true;
+                break;
+            }
+        }
+        assert!(reached, "Tab reaches the text beside the tolerance");
+        frame(&mut draft, vec![egui::Event::Text("tbd".into())]);
+        assert_eq!((draft.tolerance.as_str(), draft.tolerance_text.as_str()), ("0.1", "TBD"));
     }
 
     /// #35507: the editor reopens a frame on a hole's axis as one, a frame on its rim's surface as a
