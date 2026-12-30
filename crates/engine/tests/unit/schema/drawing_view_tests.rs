@@ -3,7 +3,9 @@ use solidcraft_derive::json;
 use solidcraft_doc::drawing::view::ViewPlace;
 use solidcraft_doc::drawing_view::ViewSettings;
 
-use super::{BaseParams, CopyParams, EditParams, InspectParams, MoveParams, PlaceParam, ProjectedParams, ScaleParam, SnapshotParams, ViewSet};
+use super::{
+    BaseParams, CopyParams, EditParams, InspectParams, MoveParams, PlaceParam, ProjectedParams, ScaleParam, SectionParams, SnapshotParams, ViewSet,
+};
 use crate::schema::input_schema_for;
 use crate::schema::tests::{assert_keys, assert_strict_keeps_todays_errors, conforms};
 
@@ -74,6 +76,33 @@ fn thin_hatching_is_an_optional_boolean_edit_of_the_view_itself() {
 /// `drawing.view.edit` changes what a saved view sets itself, field for field, and its direction,
 /// place, link and cutting line, so the edit and the record keep one list of a view's settings.
 /// The subtrees a view draws (`occurrences`) are its `source`, as `drawing.view.snapshot` takes them.
+/// A section of its cut faces alone (#37702) is one optional choice of two names; without it the
+/// section is read as before.
+#[test]
+fn a_section_reads_where_its_cut_faces_alone_go() {
+    use solidcraft_doc::drawing::view::CutOnly;
+
+    assert_keys(input_schema_for::<SectionParams>(), &["cut_only", "line", "line_mm", "parent", "place"]);
+    let given = |extra: Value| {
+        let mut p = json!({"parent": "v", "line": {"kind": "full", "points": [[0, 0], [0, 10]], "arrows": "left"}});
+        if !extra.is_null() {
+            p["cut_only"] = extra;
+        }
+        p
+    };
+    let schema = input_schema_for::<SectionParams>();
+    for (named, only) in [(Value::Null, None), (json!("revolved"), Some(CutOnly::Revolved)), (json!("removed"), Some(CutOnly::Removed))] {
+        let p = given(named);
+        assert!(conforms(schema.as_value(), schema.as_value(), &p), "{p}");
+        assert_eq!(serde_json::from_value::<SectionParams>(p).unwrap().cut_only.map(|only| only.0), only);
+    }
+    for bad in [json!("rotated"), json!(true), json!("")] {
+        let p = given(bad);
+        assert!(!conforms(schema.as_value(), schema.as_value(), &p), "{p}");
+        assert!(serde_json::from_value::<SectionParams>(p.clone()).is_err(), "{p}");
+    }
+}
+
 #[test]
 fn the_edit_contract_lists_a_saved_views_settings() {
     let all = solidcraft_doc::drawing_view::ViewOverrides {
@@ -96,7 +125,7 @@ fn the_edit_contract_lists_a_saved_views_settings() {
     let named = |key: &String| if key == "occurrences" { "source".to_string() } else { key.clone() };
     let mut theirs: Vec<String> = own.as_object().map(|o| o.keys().map(named).collect()).unwrap_or_default();
     // And the view's label, its turn and its axonometry (#13044), which aren't settings a child follows,
-    // a section view's cut line and thin-face hatching, a detail view's region and border (#25423), and the view's own name (#24734).
+    // a section view's cut line, where it is lined up (#33230) and thin-face hatching, a detail view's region and border (#25423), and the view's own name (#24734).
     theirs.extend(
         [
             "align",
@@ -107,6 +136,7 @@ fn the_edit_contract_lists_a_saved_views_settings() {
             "hatch_thin_faces",
             "label",
             "line",
+            "line_align",
             "linked",
             "name",
             "place",

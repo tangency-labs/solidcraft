@@ -25,6 +25,32 @@ impl<'a> OccurrenceTree<'a> {
         self.children.get(&component).map_or(&[], Vec::as_slice)
     }
 
+    /// Check the root walk without building paths, poses or world transforms. The walk counts
+    /// all siblings together, then expands the last one first. Keep one iterator per level.
+    pub(crate) fn placements_complete(&self) -> bool {
+        let root = self.children(0);
+        let mut placed = 1 + root.len();
+        let mut pending = vec![root.iter()];
+        while let Some(siblings) = pending.last_mut() {
+            let Some(o) = siblings.next_back() else {
+                pending.pop();
+                continue;
+            };
+            let children = self.children(o.component);
+            // Crossing the count limit with the last group can still reach every placement.
+            // Only an unexpanded parent means that some placement is missing.
+            if children.is_empty() {
+                continue;
+            }
+            if placed > MAX_PLACEMENTS || pending.len() > MAX_PLACEMENT_DEPTH {
+                return false;
+            }
+            placed += children.len();
+            pending.push(children.iter());
+        }
+        true
+    }
+
     /// Every placement from the root: (component, occurrence path ids, world transform), with
     /// each occurrence placed in its parent by `transform`, which is given the path down to it
     /// (the same occurrence can be placed differently along different paths). Depth first,

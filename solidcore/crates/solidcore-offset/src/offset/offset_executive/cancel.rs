@@ -45,7 +45,10 @@ pub(super) fn defect(why: &'static str, face: Option<FaceId>) -> SolidError {
 
 /// Runs `f` with the kernel context's callbacks lent out, so that no application sees
 /// the edits of work on private B-reps whose result may still be refused.
-pub(super) fn privately<T>(k: &mut Kernel, f: impl FnOnce(&mut Kernel) -> Result<T>) -> Result<T> {
+pub(in crate::offset) fn privately<T>(
+    k: &mut Kernel,
+    f: impl FnOnce(&mut Kernel) -> Result<T>,
+) -> Result<T> {
     let lease = k.context.take_notify_lease()?;
     let result = f(k);
     k.context.restore_notify_lease(lease)?;

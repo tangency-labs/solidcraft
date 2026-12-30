@@ -1,1 +1,0 @@
-exchange: a round rim read as a circle on an imported spline face whose net writes it as arcs of its own pace has its exact pcurve instead of a fitted one, so the face is kept and its edges' tolerances are not raised (#33440)

@@ -230,6 +230,10 @@ fn joint_tie(settings: &WeldSettings, parts: &[(&str, &Body)]) -> Result<Option<
     {
         return Ok(Tie::new(run, up));
     }
+    // a plug or slot weld: the hole it fills, not the plate where it was clicked
+    if let Some((at, up)) = crate::weld_build::plug_mouth(settings, parts) {
+        return Ok(Tie::new([at, at], up));
+    }
     let Some((group, _)) = joint_group(&settings.weld_type) else {
         return Ok(saved());
     };
@@ -294,8 +298,8 @@ const SAME_MM: f64 = 0.1;
 /// joints between `parts` within `reach`, the longest (the groove's length, not a plate's end
 /// across its thickness), then the widest open (a V opens widest on its arrow side), then the
 /// upper by Z, X, Y (a square gap's arrow side, as the builder reads it). None for another weld,
-/// one that saved which of several runs it is on (`contact`: never moved onto another), or no
-/// such joint.
+/// one that saved which of several runs it is on (`contact`: never moved onto another), no
+/// such joint, and a T, whose parts have a longer corner between them: they are flush at its ends only.
 /// shortcut: one groove between the two parts; take the seam nearest the picks if two plates
 /// with two grooves between them show the symbol on the wrong one.
 fn groove_seam(settings: &WeldSettings, parts: [&Body; 2], reach: f64) -> Result<Option<FoundJoint>> {
@@ -355,7 +359,7 @@ fn prepared_toward(settings: &WeldSettings, parts: &[(&str, &Body)], tie: &Tie) 
     let [cut, other] = crate::weld_build::prepared_part_of(settings, parts)?;
     let middle = |i: usize| {
         let b = parts.get(i)?.1.exact_bounds().ok()?;
-        Some([(b.min.x + b.max.x) / 2.0, (b.min.y + b.max.y) / 2.0, (b.min.z + b.max.z) / 2.0])
+        Some(<[f64; 3]>::from((b.min + b.max) / 2.0))
     };
     let to = middle(cut)?;
     let across = if tie.run[0] == tie.run[1] {
