@@ -2658,6 +2658,43 @@ fn read_kicad_env_name(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, del
     Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "unterminated environment variable in model path"))
 }
 
+/// Whether `doc.open` makes a new design from `path` with SolidCraft's own readers. Any other name,
+/// such as a design's backup (`plate.sc.bak`), is read as a design or a drawing, which has units.
+pub fn becomes_a_new_design(path: &str) -> bool {
+    super::drawing_import_command(path).is_some()
+        || solidcraft_io::is_point_cloud_path(path)
+        || solidcraft_io::is_step_path(path)
+        || solidcraft_io::is_mesh_path(path)
+        || solidcraft_io::is_kicad_path(path)
+}
+
+/// `doc.open`'s `design_units` for the design that `path` makes, or why it can't take them.
+fn design_units<'a>(s: &Session, p: &'a Value, path: &str) -> Result<Option<&'a Value>> {
+    let Some(units) = p.get("design_units").filter(|v| !v.is_null()) else { return Ok(None) };
+    if runs_plugin_importer(s, "doc.open", p) {
+        return Err(bad("doc.open", "`design_units` applies to files SolidCraft reads itself"));
+    }
+    if !becomes_a_new_design(path) {
+        return Err(bad("doc.open", "`design_units` applies to files of another kind: a design keeps its own units"));
+    }
+    if bool_(p, "split_to_files") == Some(true) {
+        return Err(bad("doc.open", "`design_units` can't be given with `split_to_files`"));
+    }
+    Ok(Some(units))
+}
+
+/// A design just made from a file takes `units`, before anything of it can be undone.
+fn take_units(fresh: &mut Session, units: Option<&Value>) -> Result<()> {
+    if let Some(units) = units {
+        fresh.execute("document.units", &json!({"units": units})).map_err(|e| match e {
+            EngineError::BadParams { msg, .. } => bad("doc.open", format!("`design_units`: {msg}")),
+            other => other,
+        })?;
+    }
+    fresh.undo.clear();
+    Ok(())
+}
+
 fn open(s: &mut Session, p: &Value) -> Result<Value> {
     // The window opens the tab and takes the option off before this runs (see `new_doc`).
     if p.get("new_tab").and_then(Value::as_bool) == Some(true) {
@@ -2672,6 +2709,7 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
     if p.get("tab").is_some_and(|v| !v.is_null() && v.as_u64().is_none()) {
         return Err(bad("doc.open", "`tab` must be a whole number, 0 or more"));
     }
+    let units = design_units(s, p, path)?;
     // A file SolidCraft does not read itself opens with the installed importer that claims its
     // extension; `format` picks an importer even for a file SolidCraft reads.
     let format = str_(p, "format");
@@ -2718,7 +2756,7 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         let made: DrawingInserted = reply_from(fresh.execute(command, &params)?, command)?;
-        fresh.undo.clear();
+        take_units(&mut fresh, units)?;
         s.replace_design(fresh);
         return reply(OpenResult::Drawing(OpenedDrawing {
             sketch: made.sketch,
@@ -2746,7 +2784,7 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         let r: CloudInserted = reply_from(fresh.execute("pointcloud.insert", &Value::Object(q))?, "pointcloud.insert")?;
-        fresh.undo.clear();
+        take_units(&mut fresh, units)?;
         s.replace_design(fresh);
         return reply(OpenResult::PointCloud(OpenedPointCloud {
             path: path.to_string(),
@@ -2800,11 +2838,11 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
             let mut fresh = Session::new(Document::new(&stem));
             fresh.set_validation(s.validation());
             // `units` is checked on either route: an OpenUSD file states its own.
-            let units = mesh_units(p, path, "doc.open")?;
+            let file_units = mesh_units(p, path, "doc.open")?;
             let r = if geometry == solidcraft_io::UsdGeometry::Exact {
                 add_usd_exact(&mut fresh, path, None, mesh_up(p, path, "doc.open")?, mesh_origin(p, "doc.open")?)?
             } else {
-                add_mesh(&mut fresh, path, None, mesh_up(p, path, "doc.open")?, units, mesh_origin(p, "doc.open")?, None)?
+                add_mesh(&mut fresh, path, None, mesh_up(p, path, "doc.open")?, file_units, mesh_origin(p, "doc.open")?, None)?
             };
             (fresh, r)
         };
@@ -2819,7 +2857,7 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
             fresh.active_component = c;
             fresh.active_occurrence_path = Some(fresh.doc.first_path(c));
         }
-        fresh.undo.clear();
+        take_units(&mut fresh, units)?;
         fresh.opened_from_import();
         s.replace_design(fresh);
         let errors = s.model.results.iter().filter(|r| r.error.is_some()).count();
@@ -10188,6 +10226,47 @@ Shape { geometry Box { size 2 2 2 } }",
         assert_eq!(open(false), (vec![], json!(true)), "no folder, reused import");
         cache.wait_for_writes();
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// `doc.open` with `design_units` makes a STEP, mesh or DXF file a design in those units, its
+    /// bodies as large as in millimetres, with nothing to undo and nothing to save (#43384); without
+    /// it the design is in millimetres. A design keeps its own units.
+    #[test]
+    fn a_file_of_another_kind_opens_in_the_design_units_asked_for() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-open-design-units-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let at = |name: &str| dir.join(name).to_string_lossy().to_string();
+        let mut made = Session::default();
+        made.execute("solid.box", &json!({"length": 25.4, "width": 50.8, "height": 10})).unwrap();
+        made.execute("file.export_step", &json!({"path": at("block.step")})).unwrap();
+        made.execute("file.export_stl", &json!({"path": at("block.stl")})).unwrap();
+        made.execute("file.save", &json!({"path": at("block.sc")})).unwrap();
+        std::fs::write(at("line.dxf"), "0\nSECTION\n2\nENTITIES\n0\nLINE\n8\n0\n10\n0\n20\n0\n11\n25.4\n21\n0\n0\nENDSEC\n0\nEOF\n").unwrap();
+        for name in ["block.step", "block.stl", "line.dxf"] {
+            let mut plain = Session::default();
+            plain.execute("doc.open", &json!({"path": at(name)})).unwrap();
+            assert_eq!(plain.doc.units, "mm", "{name}");
+            let mut inches = Session::default();
+            inches.execute("doc.open", &json!({"path": at(name), "design_units": "in"})).unwrap();
+            assert_eq!(inches.doc.units, "in", "{name}");
+            assert!(inches.undo.is_empty(), "{name}: nothing to undo");
+            assert_eq!(inches.is_dirty(), plain.is_dirty(), "{name}: as unsaved as in millimetres");
+            let size = |s: &Session| s.model.state().bodies.iter().map(|b| format!("{:?}", b.body.exact_bounds())).collect::<Vec<_>>();
+            assert_eq!(size(&inches), size(&plain), "{name}: the same size");
+            assert_eq!(inches.doc.features.len(), plain.doc.features.len(), "{name}");
+        }
+        let mut s = Session::default();
+        std::fs::copy(at("block.sc"), at("block.sc.bak")).unwrap();
+        for (name, units, why) in
+            [("block.sc", "in", "keeps its own units"), ("block.sc.bak", "in", "keeps its own units"), ("block.step", "furlong", "must be one of")]
+        {
+            let refused = s.execute("doc.open", &json!({"path": at(name), "design_units": units})).unwrap_err().to_string();
+            assert!(refused.contains(why), "{name}: {refused}");
+        }
+        assert!(s.doc.features.is_empty(), "nothing was opened");
+        s.execute("doc.open", &json!({"path": at("block.sc.bak")})).unwrap();
+        assert_eq!((s.doc.units.as_str(), s.model.state().bodies.len()), ("mm", 1), "a backup opens as the design it is");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// `doc.open` with `pmi: true` says what of the file's PMI came in and what did not, as
