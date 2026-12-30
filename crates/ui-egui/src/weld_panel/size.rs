@@ -285,8 +285,18 @@ fn rows_along(sink: &mut FieldsSink<'_>, state: &WeldPanelState, event: &mut cra
         clearable: filled,
         expanded: None,
         chain: None,
-        listed: filled.then_some(PickList { count: 1, label: &name, detail: None, tone: None, missing: 0, lit: None, turn: None, rows: None }),
-        colour: Some(crate::weld_panel::pick_colour(2).to_array()),
+        listed: filled.then_some(PickList {
+            count: 1,
+            label: &name,
+            detail: None,
+            tone: None,
+            missing: 0,
+            lit: None,
+            turn: None,
+            flip: false,
+            rows: None,
+        }),
+        colour: Some(crate::weld_panel::pick_ink(2)),
     };
     let mut outcome = PickOutcome::default();
     let field = Field::accessory("rows_along", crate::tool_form::Accessory::GeometryPick(&pick, &mut outcome));
@@ -317,7 +327,7 @@ fn angle_from(sink: &mut FieldsSink<'_>, state: &WeldPanelState, event: &mut cra
         expanded: None,
         chain: None,
         listed: None,
-        colour: Some(crate::weld_panel::pick_colour(2).to_array()),
+        colour: Some(crate::weld_panel::pick_ink(2)),
     };
     let mut outcome = PickOutcome::default();
     let field = Field::accessory("angle_from", crate::tool_form::Accessory::GeometryPick(&pick, &mut outcome));
