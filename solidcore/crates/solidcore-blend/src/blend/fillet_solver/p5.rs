@@ -112,6 +112,12 @@ pub trait RailClassificationContext {
     fn rides_edges(&self) -> bool {
         false
     }
+    /// Not upstream (#42055): whether a riding round ([`Self::rides_edges`]) also rides the rim of a
+    /// face that narrows to a point at the edge's end, and runs out there. The live session's says
+    /// what its caller set (`FilletSession::set_run_outs`); off everywhere else.
+    fn runs_out_at_points(&self) -> bool {
+        false
+    }
     /// Not upstream: whether a round whose rail crosses a gap in its face, out over the edge past
     /// the side edge at an end and back over it, runs on past the gap instead of ending there
     /// (`FilletSession::set_run_on_past_gaps`); off everywhere else.

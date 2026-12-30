@@ -1391,6 +1391,7 @@ impl FilletSolver {
         let mut concave_overflow_trim = false;
         let mut end_rim_passed = false;
         let rides_edges = context.rides_edges();
+        let runs_out_at_points = context.runs_out_at_points();
         let mut ridden_edges = [Vec::new(), Vec::new()];
         let mut ridden_ends = [[None; 2]; 2];
         let mut could_ride_edge = false;
@@ -1589,8 +1590,9 @@ impl FilletSolver {
                                 could_ride_edge |=
                                     ride_beyond(&*solver, k, target, face, rim, Some(to))?
                                         .is_some();
-                            } else if edge_ride(&*solver, k, target, face, rim, ii, Some(to))?
-                                .is_some()
+                            } else if runs_out_at_points
+                                && edge_ride(&*solver, k, target, face, rim, ii, Some(to))?
+                                    .is_some()
                             {
                                 if let Some(ridden) =
                                     ridden_ends.get_mut(ii).and_then(|ends| ends.get_mut(end))

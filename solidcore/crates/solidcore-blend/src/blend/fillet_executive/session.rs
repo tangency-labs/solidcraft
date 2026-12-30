@@ -3612,7 +3612,7 @@ impl<'target> FilletSession<'target> {
                 set_stations_at_corner(k, target, solvers, executive, &edgeuses, vertex)?;
                 // Not upstream (#42055): a lone round whose face narrows to a point at the vertex can
                 // run out there on the face's rim, which is a ride: taken where the caller asks
-                // for rides, noted where it does not. A test that cannot be made finds none
+                // for it, noted where it does not. A test that cannot be made finds none
                 let (mut runs_out, mut can_run_out) = (false, false);
                 if let [edgeuse] = edgeuses[..] {
                     let object =
@@ -3643,8 +3643,8 @@ impl<'target> FilletSession<'target> {
                             Err(e) if e.is_cancelled() => return Err(e),
                             Err(_) => false,
                         };
-                        runs_out = can_run_out && executive.ride_edges;
-                        left_a_run_out |= can_run_out && !executive.ride_edges;
+                        runs_out = can_run_out && executive.run_outs;
+                        left_a_run_out |= can_run_out && !executive.run_outs;
                     }
                 }
                 let noted_before = roll_overs.len();
@@ -4159,7 +4159,8 @@ impl<'target> FilletSession<'target> {
                     error_info,
                 )
         };
-        self.executive.left_edge_ride |= left_a_run_out;
+        self.executive.left_run_out |= left_a_run_out;
+        self.executive.left_edge_ride |= left_a_run_out && !self.executive.ride_edges;
         // A partial list must never authorize splitting the blend: a corner not classified
         // as a Roll-over still needs its original refusal, including at an edge's far end.
         if unclassified_roll_over || completed_corners != expected_corners {
@@ -4638,7 +4639,7 @@ impl<'target> FilletSession<'target> {
     }
 
     /// Not upstream (#42055): whether a round small enough can run out at
-    /// [`Self::narrowing_vertex`], riding an edge ([`Self::set_ride_edges`]).
+    /// [`Self::narrowing_vertex`], riding an edge ([`Self::set_run_outs`]).
     #[must_use]
     pub fn narrowing_can_run_out(&self) -> bool {
         self.objects.narrowing_run_out
@@ -4799,10 +4800,27 @@ impl<'target> FilletSession<'target> {
     /// (`fillet_solver/p5/edge_ride.rs`), instead of being refused as running off its face. Off
     /// by default: a caller turns it on to build again a round that was refused
     /// ([`Self::left_an_edge_ride`]), so every round that builds without it keeps its result.
-    /// Set it before [`Self::create_corners`]: a round that rides a face's rim to the point that
-    /// face narrows to has its own corner there (#42055).
+    /// Set it before [`Self::create_corners`], which notes a round that could run out
+    /// ([`Self::set_run_outs`]) as such a ride left out where this is off.
     pub fn set_ride_edges(&mut self, on: bool) {
         self.executive.ride_edges = on;
+    }
+
+    /// Not upstream (#42055): whether, with [`Self::set_ride_edges`] on, a lone concave round runs
+    /// out at the point a face beside it narrows to, its ball on that face's rim up to there.
+    /// Off by default: a caller turns it on to build again a round every other way refused
+    /// ([`Self::left_a_run_out`]), so a round that ends another way keeps its result (a wall
+    /// above the narrowing face can end it before the point). Set it before
+    /// [`Self::create_corners`]: such a round has its own corner at the point.
+    pub fn set_run_outs(&mut self, on: bool) {
+        self.executive.run_outs = on;
+    }
+
+    /// Whether a round of this session could run out at a point ([`Self::set_run_outs`]), that
+    /// being off.
+    #[must_use]
+    pub fn left_a_run_out(&self) -> bool {
+        self.executive.left_run_out
     }
 
     /// Whether a rail of this session could ride a sharp edge partway ([`Self::set_ride_edges`])
@@ -8593,6 +8611,9 @@ impl crate::blend::fillet_solver::p5::RailClassificationContext for SessionRollO
     }
     fn rides_edges(&self) -> bool {
         self.executive.ride_edges
+    }
+    fn runs_out_at_points(&self) -> bool {
+        self.executive.run_outs
     }
     fn runs_on_past_gaps(&self) -> bool {
         self.executive.options.run_on_past_gaps

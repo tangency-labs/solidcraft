@@ -22,6 +22,8 @@
 //! A round rides only where its caller asks (`FilletSession::set_ride_edges`): the caller builds
 //! it so after the round was refused, so a round that builds another way keeps its result. The
 //! refused session says whether a rail could have ridden (`FilletSession::left_an_edge_ride`).
+//! A run-out at a point is asked for on its own (`FilletSession::set_run_outs`), after a round
+//! that rides partway or ends another way was refused too.
 //! A ride that fails is refused as the run was: the ops blend builds the blend again without it.
 //!
 //! | Rust | Upstream |

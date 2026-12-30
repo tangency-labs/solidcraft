@@ -752,6 +752,13 @@ pub struct FilletExecutive<O> {
     /// when a blend's rail could ride a sharp edge partway and [`Self::ride_edges`] is off
     /// (`RailsFit::could_ride_edge`, `FilletSession::left_an_edge_ride`).
     pub left_edge_ride: bool,
+    /// Not upstream (#42055; `false` from the constructor): a lone concave round runs out at the
+    /// point a face beside it narrows to, riding that face's rim up to it, where
+    /// [`Self::ride_edges`] is on too (`FilletSession::set_run_outs`).
+    pub run_outs: bool,
+    /// Not upstream (#42055; `false` from the constructor): set by the corners step where a round
+    /// could run out so and [`Self::run_outs`] is off (`FilletSession::left_a_run_out`).
+    pub left_run_out: bool,
     /// Not upstream (`false` from the constructor): set by `choose_cliff_overflow` when a
     /// blend's rail crosses a gap in its face ([`RailsFit::crosses_gap`],
     /// `FilletSession::crossed_gap`).

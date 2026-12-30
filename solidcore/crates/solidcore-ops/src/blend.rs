@@ -1615,6 +1615,10 @@ struct Pass<'a> {
     /// ([`SplitAt::Rides`]): set on the session (`FilletSession::set_point_rides`). Empty for
     /// every other pass.
     point_rides: &'a [PointRide],
+    /// The pass's rounds run out at the point a face beside them narrows to
+    /// ([`run_out_at_a_point`]): set on the session (`FilletSession::set_run_outs`). `false` for
+    /// every other pass.
+    run_outs: bool,
 }
 
 /// A blend's concave-overflow trim (owner 2026-12-06: overflow builds, never a new refusal):
@@ -1653,6 +1657,9 @@ struct ConcaveTrim {
     split_ends: SplitEnds,
     /// Its concave rounds ride a sharp edge partway ([`EdgeOverflow::RideEdges`]).
     ride_edges: bool,
+    /// A round of a session of the blend could run out at a point, that being off
+    /// ([`FilletSession::left_a_run_out`]).
+    left_run_out: std::cell::Cell<bool>,
     /// Its sessions' sides at a joint of the blend (#20018).
     at_joints: JointSides,
     /// A session of the blend kept a side on its own face at a joint
@@ -1752,6 +1759,7 @@ impl ConcaveTrim {
             pieces: PieceLength::Short,
             split_ends: SplitEnds::No,
             ride_edges: false,
+            left_run_out: std::cell::Cell::new(false),
             at_joints: JointSides::Kept,
             kept_at_a_joint: std::cell::Cell::new(false),
         }
@@ -2562,6 +2570,7 @@ fn pass_split_at_rides(
                 roll_over: RollOverStep::No,
                 seam_split: true,
                 point_rides: &split.rides,
+                run_outs: false,
                 ..p.clone()
             };
             Ok(Some(pass(k, b, again, &mut Stopped::default())?))
@@ -2600,6 +2609,61 @@ fn ride_to_a_point(
         return Ok(true);
     }
     crate::session::note_back(note);
+    Ok(false)
+}
+
+/// The very last answer to a round every other way refused, [`ride_to_a_point`] too, `p` its
+/// first pass (#42055): that pass again, its round running out at the point a face beside it
+/// narrows to, from the body as it was before that pass (`from`), where a session noted that it
+/// could ([`FilletSession::left_a_run_out`]). Whether it is built, and its result passes the checks
+/// every blend's does ([`done`]). Where not, the refusal stands, with what the sessions noted: the
+/// kernel's error, the trim's marks, the body and the face log.
+///
+/// # Errors
+/// A cancelled pass's error; those of the result's checks.
+fn run_out_at_a_point(
+    k: &mut Kernel,
+    b: &mut Brep,
+    p: &Pass<'_>,
+    from: Option<(Snapshot, Option<BlendFaceLog>)>,
+    expect: Expect,
+) -> solidcore::Result<bool> {
+    let Some((saved, log)) = from.filter(|_| p.trim.left_run_out.get()) else {
+        return Ok(false);
+    };
+    let Ok(refused) = b.snapshot() else {
+        return Ok(false);
+    };
+    let log_refused = k.blend_face_log.take();
+    let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
+    let (noted, limit) = (p.trim.noted(), p.trim.limit.get());
+    let unmapped_edge = p.trim.unmapped_edge.get();
+    let kept_at_a_joint = p.trim.kept_at_a_joint.get();
+    b.restore(saved);
+    k.blend_face_log = log;
+    let again = Pass {
+        overflow: None,
+        roll_over: RollOverStep::No,
+        run_outs: true,
+        ..p.clone()
+    };
+    match pass(k, b, again, &mut Stopped::default()) {
+        Ok(Ok(_)) => {
+            if done(k, b, expect, p.contract)?.is_ok() {
+                return Ok(true);
+            }
+        }
+        Err(e) if e.is_cancelled() => return Err(e),
+        Ok(Err(_)) | Err(_) => {}
+    }
+    b.restore(refused);
+    k.blend_face_log = log_refused;
+    crate::session::note_back(note);
+    crate::session::failure_back(failed);
+    p.trim.note_back(noted);
+    p.trim.limit.set(limit);
+    p.trim.unmapped_edge.set(unmapped_edge);
+    p.trim.kept_at_a_joint.set(kept_at_a_joint);
     Ok(false)
 }
 
@@ -2999,6 +3063,7 @@ fn pass_at_its_tolerance(
         s.set_seam_split(p.seam_split);
         s.set_ride_edges(p.trim.ride_edges);
         s.set_point_rides(p.point_rides);
+        s.set_run_outs(p.run_outs);
         let mut step = prepared
             .and_then(|()| s.create_corners(k, None))
             .map(|()| Ok(Vec::new()));
@@ -3102,6 +3167,9 @@ fn pass_at_its_tolerance(
         }
         if s.left_an_edge_ride() {
             RIDES_LEFT.with(|n| n.set(n.get().wrapping_add(1)));
+        }
+        if s.left_a_run_out() {
+            p.trim.left_run_out.set(true);
         }
         if s.auto_turn_asked() {
             p.trim.auto_turn_asked.set(true);
@@ -3233,6 +3301,7 @@ fn together<'a>(
         trim,
         seam_split: false,
         point_rides: &[],
+        run_outs: false,
     }
 }
 
@@ -3417,6 +3486,7 @@ fn crossing_end_passes(
             trim,
             seam_split: false,
             point_rides: &[],
+            run_outs: false,
         };
         pass_or_refuse(k, b, p).map(|result| result.map(|_| ()))
     };
@@ -3945,6 +4015,7 @@ fn overflow_first_split(
             trim,
             seam_split: false,
             point_rides: &[],
+            run_outs: false,
         };
         // (#10843) an edge whose blend alone fails (a corner arc of a plate's outline, whose
         // trace alone has no section where it runs on into unblended sides) is not classified:
@@ -12392,6 +12463,7 @@ fn blend_on_body_inner(
                 trim,
                 seam_split: false,
                 point_rides: &[],
+                run_outs: false,
             };
             let mut stopped = Stopped::default();
             let refused = match pass(k, b, p, &mut stopped)? {
@@ -12596,6 +12668,7 @@ fn blend_on_body_inner(
         trim,
         seam_split: false,
         point_rides: &[],
+        run_outs: false,
     };
     // a round whose ball's contact may cross a tangent seam of the faces it rolls on partway
     // along an edge: the body as it is before the pass, for the pass again with each such edge
@@ -12640,6 +12713,20 @@ fn blend_on_body_inner(
             Err(_) => false,
         };
     let ride_from = if may_ride && trim.ride_edges {
+        b.snapshot()
+            .ok()
+            .map(|saved| (saved, k.blend_face_log.clone()))
+    } else {
+        None
+    };
+    // (#42055) whether the round could run out at such a point is noted as its corners are made:
+    // the body as it is before the pass, for that last try ([`run_out_at_a_point`])
+    let mut run_out_from = if trim.ride_edges
+        && kind == Blend::Round
+        && !has_swept
+        && back.is_empty()
+        && corners == Corners::Filled
+    {
         b.snapshot()
             .ok()
             .map(|saved| (saved, k.blend_face_log.clone()))
@@ -12902,7 +12989,10 @@ fn blend_on_body_inner(
             }
             Err(e) => Err(e),
         };
-        if first.is_err() && ride_to_a_point(k, b, &p, may_ride, ride_from, expect)? {
+        if first.is_err()
+            && (ride_to_a_point(k, b, &p, may_ride, ride_from, expect)?
+                || run_out_at_a_point(k, b, &p, run_out_from.take(), expect)?)
+        {
             return Ok(Ok(Blended {
                 dropped: dropped_before,
                 holes: Vec::new(),
@@ -12915,7 +13005,10 @@ fn blend_on_body_inner(
             made: Vec::new(),
         }));
     }
-    if made.is_err() && ride_to_a_point(k, b, &p, may_ride, ride_from, expect)? {
+    if made.is_err()
+        && (ride_to_a_point(k, b, &p, may_ride, ride_from, expect)?
+            || run_out_at_a_point(k, b, &p, run_out_from.take(), expect)?)
+    {
         return Ok(Ok(Blended {
             dropped: dropped_before,
             holes: Vec::new(),
@@ -12928,7 +13021,16 @@ fn blend_on_body_inner(
         Err(Refused::Error(e)) => return Ok(Err(e)),
     };
     if corners == Corners::Filled {
-        return Ok(done(k, b, expect, contract)?.map(|()| Blended {
+        let checked = done(k, b, expect, contract)?;
+        // (#42055) a round that is made and does not pass the checks is refused too
+        if checked.is_err() && run_out_at_a_point(k, b, &p, run_out_from, expect)? {
+            return Ok(Ok(Blended {
+                dropped: dropped_before,
+                holes: Vec::new(),
+                made: Vec::new(),
+            }));
+        }
+        return Ok(checked.map(|()| Blended {
             dropped,
             holes: Vec::new(),
             made: Vec::new(),
@@ -17785,6 +17887,7 @@ fn chamfer_sides_session(
                 trim,
                 seam_split: false,
                 point_rides: &[],
+                run_outs: false,
             };
             if let Err(e) = pass_or_refuse(k, b, p)? {
                 // A fixed angle scales both setbacks with the first distance. Explicit
@@ -18344,6 +18447,7 @@ fn fillet_variable_chains_once(
                         trim,
                         seam_split: false,
                         point_rides: &[],
+                        run_outs: false,
                     };
                     let met = smooth_law_knots_found();
                     let made = match reach.run(k, |k| pass_or_refuse(k, b, p))? {
@@ -19198,6 +19302,7 @@ fn fillet_variable_once(
                         trim,
                         seam_split: false,
                         point_rides: &[],
+                        run_outs: false,
                     };
                     let p = Pass {
                         laws: laws.clone(),
