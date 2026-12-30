@@ -2859,8 +2859,8 @@ fn flat_faces(body: &Body) -> Option<Vec<cad_geom::sheet_walls::SheetFace>> {
 /// their offsets come apart there ([`cad_geom::sheet_walls::has_shallow_crease`]).
 fn turns_too_little(body: &Body, thickness: f64, symmetric: bool) -> bool {
     let reach = if symmetric { 0.5 * thickness } else { thickness };
-    let smooth = solidcore::geom::tol::ANG_TOL_RAD;
-    body.face_count() > 1 && flat_faces(body).is_some_and(|faces| cad_geom::sheet_walls::has_shallow_crease(&faces, reach, smooth))
+    body.face_count() > 1
+        && flat_faces(body).is_some_and(|faces| cad_geom::sheet_walls::has_shallow_crease(&faces, reach, solidcore_ops::stitch::SMOOTH_ANGLE))
 }
 
 /// Whether two flat faces of `body` that turn by less than the kernel tells from smooth share an edge
@@ -2874,8 +2874,7 @@ fn has_misplaced_crease(body: &Body) -> bool {
         let [one, other] = edge.uses.as_slice() else { return false };
         let Some(planes) = plane(one.face).zip(plane(other.face)).filter(|_| one.face != other.face) else { return false };
         let ends = edge.vertices.iter().filter_map(|&v| record.vertices.get(v as usize));
-        let smooth = solidcore::geom::tol::ANG_TOL_RAD;
-        ends.into_iter().any(|end| cad_geom::sheet_walls::beside_shallow_crease(end.point, planes.into(), smooth))
+        ends.into_iter().any(|end| cad_geom::sheet_walls::beside_shallow_crease(end.point, planes.into(), solidcore_ops::stitch::SMOOTH_ANGLE))
     })
 }
 

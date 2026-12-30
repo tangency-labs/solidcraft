@@ -42,6 +42,7 @@
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
+use solidcore::geom::tol::ANG_TOL_RAD;
 use solidcore::heal::stitch::parted::{
     face_pair, joined_smoothly, parted_seams, shared_edges, straightest_pairs, JoinFirst,
     PartedSeam, SharedEdge,
@@ -84,6 +85,10 @@ use crate::session::{note, note_back, read_body, run_on, run_taking, with_body};
 use crate::{Error, Result};
 
 type Out<T> = std::result::Result<T, Error>;
+
+/// The most two faces may turn at the edge they share, in radians, for the kernel to take the edge
+/// as smooth.
+pub const SMOOTH_ANGLE: f64 = ANG_TOL_RAD;
 
 /// `body`'s faces sewn along the vertices and edges that coincide within `tolerance` (finite,
 /// positive), then oriented; with whether the result is a closed solid (no lamina edge left and
