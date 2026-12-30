@@ -747,6 +747,7 @@ pub fn read(s: &str) -> Result<Document> {
 /// has no mark that keeps the old one, and a file without its saved bodies has nothing to compare. Along the pull both
 /// are the same, and nothing is said where the sketch is on an origin plane and tells so.
 fn note_ribs_drafted_across(d: &mut Document, text: &str) {
+    use solidcraft_geom::Vec3Geom as _;
     use solidcraft_values::Vec3;
     let normal_of = |sketch: u64| match &d.feature(sketch)?.kind {
         crate::FeatureKind::Sketch { plane: crate::PlaneRef::Origin { name }, .. } => match name.as_str() {

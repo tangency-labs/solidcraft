@@ -43,7 +43,7 @@ mod tests {
     fn a_draft_saved_before_the_mark_keeps_the_angle_its_kernel_built() {
         let draft = |id: u64, says: Option<bool>| {
             let mut f = json!({"id": id, "name": format!("Draft{id}"), "suppressed": false, "type": "draft",
-                "faces": [[20, 10, 10]], "angle": "3", "neutral": "XY", "pull": [0, 0, 1], "param_names": []});
+                "faces": [[20, 10, 10]], "angle": "3", "neutral": {"type": "origin", "name": "XY"}, "pull": [0, 0, 1], "param_names": []});
             if let Some(says) = says {
                 f["from_pull"] = json!(says);
             }

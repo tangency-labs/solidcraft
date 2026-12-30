@@ -195,7 +195,11 @@ fn a_large_design_has_its_chamfers_marked_by_who_saved_it() {
 fn a_large_design_has_its_drafts_marked_by_who_saved_it() {
     for (by, want) in [(By::EarlyScx, true), (By::Release, false)] {
         let mut doc = design(vec![ball(), side_cut()]);
-        doc.add_feature(kind(json!({"type": "draft", "faces": [[20, 0, 0]], "angle": "3", "neutral": "XY", "pull": [0, 0, 1]})), None).unwrap();
+        doc.add_feature(
+            kind(json!({"type": "draft", "faces": [[20, 0, 0]], "angle": "3", "neutral": {"type": "origin", "name": "XY"}, "pull": [0, 0, 1]})),
+            None,
+        )
+        .unwrap();
         let mut file = saved(&doc, by);
         file["format_pending"].as_array_mut().unwrap().retain(|n| n != "draft-from-pull");
         let large = with_large_sketches(&file);

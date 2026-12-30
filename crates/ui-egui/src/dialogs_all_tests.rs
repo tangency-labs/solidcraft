@@ -3880,7 +3880,7 @@ fn drafts_angle_says_it_adds_to_the_walls_own_slope() {
 /// values for both, and OK keeps the angle as it was meant: 3° from the pull on a wall leaning 5°, 20 x 20 x 20.
 #[test]
 fn an_earlier_drafts_angle_says_it_is_measured_from_the_pull() {
-    let tip = |d: &mut Dialog| super::tool_definitions::fields(d).unwrap().iter().find(|field| field.id == "angle").unwrap().help;
+    let tip = |d: &mut Dialog| super::tool_definitions::fields(d).unwrap().iter().find(|field| field.id == "angle").unwrap().help.map(str::to_string);
     for (from_pull, words, degrees) in [(false, "Added to the wall's own slope.", 8.0_f64), (true, "Measured from the pull direction.", 3.0)] {
         let mut h = Harness::new();
         h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 20, "body_name": "Block"})).unwrap();
@@ -3893,9 +3893,10 @@ fn an_earlier_drafts_angle_says_it_is_measured_from_the_pull() {
         let id = h.app.session.doc.features.last().unwrap().id;
         h.app.edit_feature(id);
         let mut d = h.app.dialog.take().unwrap();
-        assert_eq!(tip(&mut d), Some(words));
+        assert_eq!(tip(&mut d).as_deref(), Some(words));
         let commands = apply_commands(&h.app, &d).unwrap();
         assert!(commands.iter().all(|(_, params)| !params.to_string().contains("from_pull")), "{commands:?}");
+        crate::dialogs::roll_marker(&mut h.app, None).unwrap();
         for (command, params) in &commands {
             h.app.run(command, params.clone()).unwrap();
         }
@@ -3905,7 +3906,7 @@ fn an_earlier_drafts_angle_says_it_is_measured_from_the_pull() {
         let Kind::Draft { tangent, .. } = &mut d.kind else { panic!("expected Draft") };
         *tangent = true;
         assert_eq!(tip(&mut d), None);
-        assert_eq!(tip(&mut Dialog::for_command(&h.app, "solid.draft").unwrap()), Some("Added to the wall's own slope."));
+        assert_eq!(tip(&mut Dialog::for_command(&h.app, "solid.draft").unwrap()).as_deref(), Some("Added to the wall's own slope."));
     }
 }
 
