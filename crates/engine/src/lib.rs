@@ -44,7 +44,6 @@ pub mod fuzz;
 pub mod generator;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod gpg;
-mod held_names;
 pub mod kernel_case;
 pub mod licences;
 mod mesh_lines;
@@ -1821,20 +1820,7 @@ pub type EasyPrintUpload = Arc<dyn Fn(&str, Vec<u8>) -> std::result::Result<(), 
 /// See [`Session::made_bodies`].
 /// Per feature: the state read, the names of the bodies it made there, and apart from them the
 /// names of the bodies of material its cut kept (#29393), which are stored in their own list.
-type MadeBodies = std::collections::HashMap<u64, MadeIn>;
-type MadeIn = (std::sync::Weak<ModelState>, Vec<String>, Vec<String>);
-
-/// The entry of [`MadeBodies`] for feature `id`, whose result is `state`: `known` while it was read
-/// from this very state, else read from it.
-fn made_in(known: Option<MadeIn>, id: u64, state: &Arc<ModelState>) -> MadeIn {
-    known.filter(|(read, _, _)| std::sync::Weak::as_ptr(read) == Arc::as_ptr(state)).unwrap_or_else(|| {
-        #[cfg(test)]
-        tests::made_bodies_read::record();
-        let (kept, made): (Vec<&solidcraft_doc::ModelBody>, Vec<_>) = state.bodies.iter().filter(|b| b.feature == id).partition(|b| b.kept_removed);
-        let names = |bodies: Vec<&solidcraft_doc::ModelBody>| bodies.into_iter().map(|b| b.name.clone()).collect();
-        (Arc::downgrade(state), names(made), names(kept))
-    })
-}
+type MadeBodies = std::collections::HashMap<u64, (std::sync::Weak<ModelState>, Vec<String>, Vec<String>)>;
 
 /// What the joints' last solve after a change to the design said of the joints it could not apply
 /// and of those in conflict, each joint's why by its id (#27039). The Browser and the History mark
@@ -5999,7 +5985,15 @@ impl Session {
             let r = self.model.results.get(i).filter(|r| r.id == f.id).or_else(|| self.model.result(f.id));
             let Some(r) = r.filter(|r| r.error.is_none() && !r.skipped && !r.stale && !r.is_unkept()) else { continue };
             let layout = r.state.pattern_body_layout(f.id);
-            let made = made_bodies.entry(f.id).or_insert_with(|| made_in(known.remove(&f.id), f.id, &r.state));
+            let made = match known.remove(&f.id).filter(|(state, _, _)| std::sync::Weak::as_ptr(state) == Arc::as_ptr(&r.state)) {
+                Some(entry) => made_bodies.entry(f.id).or_insert(entry),
+                None => made_bodies.entry(f.id).or_insert_with(|| {
+                    let (kept, made): (Vec<&solidcraft_doc::ModelBody>, Vec<_>) =
+                        r.state.bodies.iter().filter(|b| b.feature == f.id).partition(|b| b.kept_removed);
+                    let names = |bodies: Vec<&solidcraft_doc::ModelBody>| bodies.into_iter().map(|b| b.name.clone()).collect();
+                    (Arc::downgrade(&r.state), names(made), names(kept))
+                }),
+            };
             let kept: Vec<&str> = made.2.iter().map(String::as_str).collect();
             let made: Vec<&str> = made.1.iter().map(String::as_str).collect();
             reserve.extend(
@@ -6888,7 +6882,6 @@ impl Session {
             }
         }
         self.kept_sketches = kept_why;
-        self.step_over_held_names(None);
         // Checked first: storing makes the document unique (a copy when the undo step shares it).
         let refreshed_before = Arc::as_ptr(&self.doc) as usize;
         let adopted = self.model.edited_sketches(&self.doc).any(|s| !kept.contains(&s.feature));
@@ -7571,7 +7564,6 @@ impl Session {
                         step.numbers = solidcraft_doc::bom::renumbered_views(&step.doc, &self.doc, &self.numbered_views);
                     }
                     if pin && !matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint") {
-                        self.step_over_held_names(None);
                         self.hide_split_pieces();
                         cmd::kept_body::drop_mended_errors(&mut v, &self.doc, &self.model);
                     }
@@ -10214,11 +10206,11 @@ fn sketch_conflict_error(
     }
     // Another driving dimension in the conflict is what the person changes next (#34270).
     let expr_of = |name: &str| doc.param(name).map(|p| p.expr.clone());
-    let fixed = if report.folded.is_empty() { cmd::fixed_in_conflict(sketch, &report.failing) } else { String::new() };
+    let anchored = if report.folded.is_empty() { cmd::held_in_conflict(sketch, &report.failing) } else { String::new() };
     let held = cmd::dimensions_holding(sketch, &changed, &report.failing, before, &expr_of);
     let why = report.failure(|f| match held {
-        Some(held) => format!("its constraints would conflict ({f}): {held}{fixed}"),
-        None => format!("its constraints would conflict ({f}){fixed}"),
+        Some(held) => format!("its constraints would conflict ({f}): {held}{anchored}"),
+        None => format!("its constraints would conflict ({f}){anchored}"),
     });
     EngineError::Other(format!("sketch `{name}`: {why}; the values were not changed"))
 }

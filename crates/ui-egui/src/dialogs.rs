@@ -2494,7 +2494,7 @@ impl Dialog {
                     && (!i.is_axis() || id != "solid.coil")
                     && (i.multi || i.items.is_empty() || split_trim::adds_plane(&d.kind, i, sel))
                     && (planar_ok || i.accept & FACES != 0 || !matches!(sel, Sel::Face { .. }))
-                    && (!i.is_axis() || takes_as_axis(s, sel))
+                    && (!i.is_axis() || axis_input_takes(s, i, sel))
                     && (feature_body_ok || i.accept & BODIES == 0 || i.accept & selection::FEATURES == 0)
                     && !i.rejects(sel)
             };
@@ -2907,6 +2907,7 @@ impl Dialog {
             return None;
         }
         let move_field = crate::dialogs_move::value_field(self);
+        let move_along = crate::dialogs_move::along_picked(&self.kind, &self.inputs);
         let through_point = offset_through_point(self).is_some();
         let pattern_reference = self.pattern_reference_input(0).is_some();
         // Quantity and Extent works out the spacing, so the canvas value is the extent (#8523).
@@ -2954,6 +2955,7 @@ impl Dialog {
             Kind::Move { mode, x, y, z, rx, ry, rz, angle } => match *mode {
                 crate::dialogs_move::ROTATE => ("Angle", ValueKind::Angle, angle),
                 crate::dialogs_move::POINT_TO_POINT => return None,
+                _ if move_along => ("Distance", ValueKind::Length, x),
                 _ => match move_field {
                     1 => ("Y", ValueKind::Length, y),
                     2 => ("Z", ValueKind::Length, z),
@@ -3351,8 +3353,9 @@ impl Dialog {
 
     /// The face under the cursor (the nearest face the pick ray meets, first among `hits`), looked
     /// up once for all the sketch points and round edges' centres among `hits` when the active
-    /// input snaps face places to them (the Single hole's); `None` otherwise.
-    pub(crate) fn face_snap(&self, s: &Session, hits: &[Hit]) -> Option<FaceSnap> {
+    /// input snaps face places to them (the Single hole's); `None` otherwise. A Single hole also
+    /// takes points off the face, dropped onto it, when `drops` ([`crate::hole_place::drops_off_face`]).
+    pub(crate) fn face_snap(&self, s: &Session, hits: &[Hit], drops: bool) -> Option<FaceSnap> {
         if !self.active_input().is_some_and(|i| snaps_to_points(i.accept)) {
             return None;
         }
@@ -3369,7 +3372,9 @@ impl Dialog {
         if near.is_empty() {
             return None;
         }
-        Some(FaceSnap::new(s, body, *index, &near))
+        // A Single hole also takes a point off the face, dropped onto it (#34771).
+        let drops = drops && matches!(self.kind, Kind::Hole { .. });
+        Some(FaceSnap::new(s, body, *index, &near, drops))
     }
 
     /// The sketch a sweep's profile is in, when the active input is the sweep's path: a
@@ -3527,7 +3532,7 @@ impl Dialog {
             return None;
         }
         let coil = matches!(self.kind, Kind::Primitive { cmd: "solid.coil", .. });
-        (!inp.is_axis() || if coil { coil_takes_as_axis(s, &sel) } else { takes_as_axis(s, &sel) })
+        (!inp.is_axis() || if coil { coil_takes_as_axis(s, &sel) } else { axis_input_takes(s, inp, &sel) })
             .then_some(sel)
             .filter(|sel| crate::dialogs_assembly::alignment_accepts(s, self, sel))
     }
@@ -4045,8 +4050,11 @@ impl Dialog {
         // Move by points or about an axis: once a body is in, go on to the empty From, Point or
         // Axis (#6170), so the next click picks it instead of another body. Free Move's Pivot is
         // optional and stays unvisited.
-        if let Kind::Move { mode: crate::dialogs_move::ROTATE | crate::dialogs_move::POINT_TO_POINT | crate::dialogs_move::POINT_TO_POSITION, .. } =
-            self.kind
+        let picks_more = matches!(
+            self.kind,
+            Kind::Move { mode: crate::dialogs_move::ROTATE | crate::dialogs_move::POINT_TO_POINT | crate::dialogs_move::POINT_TO_POSITION, .. }
+        ) || crate::dialogs_move::along_picked(&self.kind, &self.inputs);
+        if picks_more
             && self.active == 0
             && self.inputs.first().is_some_and(|i| !i.items.is_empty())
             && self.inputs.get(1).is_some_and(|i| i.items.is_empty())
@@ -4972,8 +4980,63 @@ fn single_profile(s: &Session, sketch: u64) -> Vec<Sel> {
 /// The sketch point (its sketch and id) a Single hole's face place `x` sits on: the one it was
 /// opened at, else a point a shown sketch shows exactly there (where a pick snapped to it).
 fn single_hole_point(app: &SolveApp, d: &Dialog, x: &Sel) -> Option<(u64, String)> {
-    let Sel::Face { point, .. } = x else { return None };
-    single_point_at(app, &d.extra, *point)
+    let Sel::Face { body, index, point } = x else { return None };
+    picked_point(d, *point)
+        .or_else(|| single_point_at(app, &d.extra, *point))
+        .or_else(|| crate::hole_place::drops_off_face(app).then(|| single_point_over(app, body, *index, *point)).flatten())
+}
+
+/// The key of the sketch points a Hole dialog's face places were snapped to ([`keep_picked_point`]).
+const PICKED_POINTS: &str = "picked_points";
+
+/// Keeps which sketch point a Single hole's pick `hit` snapped the face place `sel` to: two points
+/// one above the other land on the same place of a face, so the place alone can't tell them apart
+/// (#34771).
+pub(crate) fn keep_picked_point(d: &mut Dialog, hit: &Hit, sel: &Sel) {
+    let (Kind::Hole { .. }, Hit::SketchPoint { sketch, id, .. }, Sel::Face { point, .. }) = (&d.kind, hit, sel) else { return };
+    let at = pt3(*point);
+    let mut kept: Vec<Value> = d.extra.get(PICKED_POINTS).and_then(Value::as_array).cloned().unwrap_or_default();
+    kept.retain(|k| k["point"] != at);
+    kept.push(json!({"point": at, "sketch": sketch, "id": id}));
+    d.extra.insert(PICKED_POINTS.into(), Value::Array(kept));
+}
+
+/// The sketch point the pick at `point` snapped to ([`keep_picked_point`]).
+fn picked_point(d: &Dialog, point: Vec3) -> Option<(u64, String)> {
+    let at = pt3(point);
+    let k = d.extra.get(PICKED_POINTS)?.as_array()?.iter().find(|k| k["point"] == at)?;
+    Some((k["sketch"].as_u64()?, k["id"].as_str()?.to_string()))
+}
+
+/// Whether the hole being edited was drilled onto its face from sketch point `id` (`onto_face`)
+/// and is still placed at `point`, where it opened: it stays so, also while the point happens to
+/// lie on the face.
+fn opened_onto_face(d: &Dialog, sketch: u64, id: &str, point: Vec3) -> bool {
+    d.extra
+        .get("single_point")
+        .is_some_and(|k| k["onto_face"] == json!(true) && k["point"] == pt3(point) && k["sketch"] == json!(sketch) && k["id"] == json!(id))
+}
+
+/// The shown sketch point off planar face `face` of `body` that lands on the face at `point`
+/// when dropped onto its plane along its normal: where a Single hole's pick snapped to a point of
+/// a sketch on another plane, or a projected one (#34771).
+fn single_point_over(app: &SolveApp, body: &str, face: usize, point: Vec3) -> Option<(u64, String)> {
+    let plane = planar_face(&app.session, body, face)?;
+    let st = crate::open_meshing::session_world(&app.session);
+    crate::viewport::visible_sketches(app).into_iter().find_map(|sid| {
+        let ss = st.sketch(sid)?;
+        let shown = SnapPoints::of(&ss.sketch);
+        let p =
+            ss.sketch.points.iter().find(|p| shown.takes(p) && drop_onto(plane, ss.plane.to_world(p.pos)).is_some_and(|q| q.dist(point) < 1e-9))?;
+        Some((sid, p.id.clone()))
+    })
+}
+
+/// Whether sketch point `id` of sketch `sketch` lies off `point`, where its Single hole is placed:
+/// the hole then picks its face too (`solid.hole`'s `position`, #34771).
+fn point_off_place(s: &Session, sketch: u64, id: &str, point: Vec3) -> bool {
+    let st = crate::open_meshing::session_world(s);
+    st.sketch(sketch).and_then(|ss| ss.sketch.point_by_ref(id).map(|p| ss.plane.to_world(p.pos))).is_some_and(|p| p.dist(point) > 1e-9)
 }
 
 /// [`single_hole_point`] for the place `point`, with the dialog's `extra` that may name the point
@@ -5090,12 +5153,16 @@ pub(crate) struct FaceSnap {
     tris: Vec<([Vec3; 3], Aabb3)>,
     /// Point-in-triangle tests left for this pick.
     budget: std::cell::Cell<usize>,
+    /// A point off the face's plane is dropped onto it along its normal (a Single hole's, #34771),
+    /// rather than turned down.
+    drops: bool,
 }
 
 impl FaceSnap {
-    /// Face `face` of `body`, for sketch points at `near` (in the world).
-    fn new(s: &Session, body: &str, face: usize, near: &[Vec3]) -> FaceSnap {
-        let mut snap = FaceSnap { body: body.to_string(), face, plane: None, tris: Vec::new(), budget: std::cell::Cell::new(snap_budget()) };
+    /// Face `face` of `body`, for sketch points at `near` (in the world), dropped onto its plane
+    /// when `drops`.
+    fn new(s: &Session, body: &str, face: usize, near: &[Vec3], drops: bool) -> FaceSnap {
+        let mut snap = FaceSnap { body: body.to_string(), face, plane: None, tris: Vec::new(), budget: std::cell::Cell::new(snap_budget()), drops };
         let st = crate::open_meshing::session_world(s);
         let (Some((origin, normal)), Some(b)) = (planar_face(s, body, face), st.body(body)) else { return snap };
         let m = b.mesh();
@@ -5106,8 +5173,12 @@ impl FaceSnap {
         let stray = tris.iter().flatten().map(|v| (*v - origin).dot(normal).abs()).fold(0.0, f64::max);
         let plane = (origin, normal, stray + ON_FACE);
         let mut region = Aabb3::EMPTY;
-        for p in near.iter().filter(|p| near_plane(plane, **p)) {
-            region.add(*p);
+        for p in near {
+            if near_plane(plane, *p) {
+                region.add(*p);
+            } else if drops && let Some(q) = drop_onto((origin, normal), *p) {
+                region.add(q);
+            }
         }
         snap.tris = tris
             .into_iter()
@@ -5130,9 +5201,14 @@ impl FaceSnap {
     /// The face place at `p` (one of the points the snap was made for), when `p` lies on the face.
     fn place_at(&self, p: Vec3) -> Option<Sel> {
         let plane = self.plane?;
-        if !(p.is_finite() && near_plane(plane, p)) {
+        if !p.is_finite() {
             return None;
         }
+        let p = match (near_plane(plane, p), self.drops) {
+            (true, _) => p,
+            (false, true) => drop_onto((plane.0, plane.1), p)?,
+            (false, false) => return None,
+        };
         let at = Aabb3 { min: p, max: p };
         for ([a, b, c], bb) in &self.tris {
             let left = self.budget.get();
@@ -5148,6 +5224,12 @@ impl FaceSnap {
         }
         None
     }
+}
+
+/// Where `p` lands on the plane (a point of it, unit normal) moved along the normal: where a
+/// Single hole at a sketch point off its face is drilled (#34771), as `solid.hole` drills it.
+fn drop_onto((origin, normal): (Vec3, Vec3), p: Vec3) -> Option<Vec3> {
+    solidcraft_kernel::points::line_plane_point(&cad_values::Plane::from_normal(origin, normal)?, p, normal)
 }
 
 /// Is `p` within reach of the plane (a point of it, unit normal, reach)?
@@ -5343,6 +5425,7 @@ mod face_snap_tests {
             plane: Some((Vec3::ZERO, Vec3::Z, ON_FACE)),
             tris: vec![([a, b, c], bb)],
             budget: std::cell::Cell::new(SNAP_BUDGET),
+            drops: false,
         };
         for p in off {
             assert!(crate::preview::point_triangle_dist(p, a, b, c) < ON_FACE, "the inside test alone takes {p:?}");
@@ -13856,6 +13939,10 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                     // A place snapped to a sketch point keeps the point, so the hole follows it (#2110).
                     let snapped = if kept.is_none() && !keep_position { single_hole_point(app, d, x) } else { None };
                     places.extend(face_point(x).map(|p| match snapped {
+                        // A point off the face picks the face too, where the point lands on it.
+                        Some((sk, id)) if matches!(x, Sel::Face { point, .. } if opened_onto_face(d, sk, &id, *point) || point_off_place(s, sk, &id, *point)) => {
+                            json!({"sketch": sk, "points": [id], "single": true, "position": p})
+                        }
                         Some((sk, id)) => json!({"sketch": sk, "points": [id], "single": true}),
                         None => json!({ "position": kept.or_else(|| curved_face_point(s, x)).unwrap_or(p) }),
                     }));
@@ -14882,6 +14969,13 @@ pub(crate) fn takes_as_axis(s: &Session, sel: &Sel) -> bool {
         Sel::Face { .. } => round_axis(s, sel).is_some(),
         _ => true,
     }
+}
+
+/// Whether the axis or direction input `inp` takes this pick: an axis ([`takes_as_axis`]), and for
+/// a direction ([`SelInput::direction`]) also a flat face.
+pub(crate) fn axis_input_takes(s: &Session, inp: &SelInput, sel: &Sel) -> bool {
+    takes_as_axis(s, sel)
+        || (inp.purpose == selection::Purpose::Direction && matches!(sel, Sel::Face { body, index, .. } if planar_face(s, body, *index).is_some()))
 }
 
 /// What the Coil's Axis takes: any axis, and a flat end face, which starts the coil at the face's
@@ -16978,15 +17072,23 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                     // A Single hole at a sketch point: picked on its face where the point is now.
                     let id = sp.ids.first().cloned().unwrap_or_default();
                     let st = crate::open_meshing::session_world(s);
-                    let at =
-                        st.sketch(sp.sketch.0).and_then(|ss| ss.sketch.point_by_ref(&id).map(|p| ss.plane.to_world(p.pos))).unwrap_or(position.0);
+                    // A point off its face: where it lands on the face now (#34771). When it lands
+                    // past the face, the hole's place on the face, so OK keeps both.
+                    let dropped = if sp.onto_face {
+                        Some(s.doc.hole_position_now(&st, &f).or_else(|| s.doc.hole_face_now(&st, &f)).unwrap_or(position.0))
+                    } else {
+                        None
+                    };
+                    let at = dropped
+                        .or_else(|| st.sketch(sp.sketch.0).and_then(|ss| ss.sketch.point_by_ref(&id).map(|p| ss.plane.to_world(p.pos))))
+                        .unwrap_or(position.0);
                     if let Some(inp) = d.inputs.first_mut() {
                         // Editing a Single hole places it at exactly one point: a pick replaces.
                         inp.multi = false;
                         inp.items = vec![face_sel(s, at).unwrap_or(Sel::Face { body: String::new(), index: 0, point: at })];
                     }
                     d.extra.insert("direction".into(), pt_expr(direction));
-                    d.extra.insert("single_point".into(), json!({"point": pt3(at), "sketch": sp.sketch.0, "id": id}));
+                    d.extra.insert("single_point".into(), json!({"point": pt3(at), "sketch": sp.sketch.0, "id": id, "onto_face": sp.onto_face}));
                 }
                 Some(sp) => {
                     d.inputs = multiple_hole_inputs();

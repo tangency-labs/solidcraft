@@ -800,6 +800,34 @@ mod tests {
         assert!(refused.as_ref().is_err_and(|e| e.to_string().contains("gives no record")), "{refused:?}");
     }
 
+    /// A kernel need not give its triangles ([`HeldBody::tessellate`]): the body's record is meshed
+    /// then, and a body that has neither is refused with why it has no record.
+    #[test]
+    fn a_held_body_whose_kernel_gives_no_triangles_is_meshed_from_its_record() {
+        #[derive(Debug)]
+        struct Neither;
+        impl HeldBody for Neither {
+            fn backend(&self) -> BackendId {
+                BackendId("neither")
+            }
+            fn export(&self) -> Result<Exported, BackendError> {
+                Err(BackendError::Exchange("no record".into()))
+            }
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+        }
+        let t = crate::MeshTolerance::chord(0.1);
+        let (_, held) = held_box();
+        let mesh = held.mesh(&t).unwrap();
+        // The block of 10 by 20 by 30: two triangles on each of its six sides, and its twelve edges.
+        assert_eq!((mesh.triangles.len(), mesh.edges.len()), (12, 12));
+        assert!((mesh.measure().volume - 6000.0).abs() < 1e-9, "{}", mesh.measure().volume);
+        assert_eq!(held.unmeshed_faces(), 0);
+        let refused = Body::held(Arc::new(Neither)).mesh(&t);
+        assert!(refused.as_ref().is_err_and(|e| e.to_string().contains("gives no record")), "{refused:?}");
+    }
+
     /// What a held body's validity reads comes from its kernel, with no record made: the shells
     /// that are not closed from the regions its topology gives (the record's shape, its ids the
     /// record's indices or, as a kernel's own, moved up by 1000), the volume from its kernel's
