@@ -82,6 +82,11 @@ pub struct Files {
     pub recovery: RefCell<Option<(String, Option<String>)>>,
     /// This page began an autosave, which may still be writing when the page leaves.
     pub autosave_owned: Cell<bool>,
+    /// The page was hidden while an autosave was being written: what changed since that began has
+    /// to be written after it.
+    pub autosave_stale: Cell<bool>,
+    /// Brings the autosave up to date without a frame, as when the page is hidden.
+    pub autosave_again: RefCell<Option<Rc<dyn Fn()>>>,
     /// The current explicit opt-out of offering recovery after a non-cached departure.
     pub suppress_recovery_after_leave: Cell<bool>,
     /// The app's context, to wake it when a browser call finishes.
@@ -142,6 +147,16 @@ impl Files {
     fn arrive(&self, name: String, bytes: Vec<u8>, intent: Intent) {
         self.incoming.borrow_mut().push((name, bytes, intent));
         self.wake();
+    }
+
+    /// The autosave's write or deletion is over. Run a frame, which looks at the result; a page
+    /// hidden while it ran has no more frames, so what changed since it began is written from here.
+    fn autosave_ended(&self) {
+        self.wake();
+        let again = self.autosave_again.borrow().clone().filter(|_| self.autosave_stale.take());
+        if let Some(again) = again {
+            again();
+        }
     }
 
     /// Run a frame (the app sleeps until something happens).
@@ -779,7 +794,7 @@ pub fn autosave(files: &Rc<Files>, session: Option<&solidcraft_engine::Session>,
                 if let Err(e) = result {
                     files.say(format!("autosave: {e}"), true);
                 }
-                files.wake();
+                files.autosave_ended();
             });
         }
         None => {
@@ -793,7 +808,7 @@ pub fn autosave(files: &Rc<Files>, session: Option<&solidcraft_engine::Session>,
                 {
                     files.autosave_owned.set(false);
                     let _ = finished.send(true);
-                    files.wake();
+                    files.autosave_ended();
                     return;
                 }
                 let mut deleted = true;
@@ -808,7 +823,7 @@ pub fn autosave(files: &Rc<Files>, session: Option<&solidcraft_engine::Session>,
                     let _ = vfs::remove(&format!("{OPFS}{RECOVERY}"));
                 }
                 let _ = finished.send(deleted);
-                files.wake();
+                files.autosave_ended();
             });
         }
     }
