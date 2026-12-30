@@ -936,7 +936,7 @@ pub fn begin(app: &mut SolveApp, path: &str, insert: bool) {
     if crate::mesh_units::ask(app, path, insert) {
         return;
     }
-    // A STEP, IGES, FreeCAD, Rhino or glTF file: its import options first (`crate::import_options`).
+    // Ask for the format's import options before reading, including point cloud inserts (`crate::import_options`).
     if crate::import_options::ask(app, path, insert) {
         return;
     }
@@ -3285,10 +3285,12 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                         app.set_localized_status(format!("{name}: {}", crate::i18n::tr_diagnostic(why)), true);
                     }
                     // What the file's reading left out is said too.
-                    if let Some(w) =
-                        r.as_ref().ok().filter(|_| request.kind == Kind::ReloadCloud).and_then(|v| v["warnings"].as_array()).and_then(|w| w.first())
+                    if request.kind == Kind::ReloadCloud
+                        && let Ok(reply) = &r
+                        && let Some(warning) = crate::timeline::import_warning_status(app, reply)
                     {
-                        app.set_status(w.as_str().unwrap_or_default().to_string(), false);
+                        crate::timeline::keep_warnings(app, reply);
+                        app.set_status(warning, false);
                     }
                     request.answer(r);
                 }
@@ -3435,7 +3437,16 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                             } else {
                                 "file_load.opened"
                             };
-                            app.set_localized_status(language.format(key, &[("name", &name)]), false);
+                            let mut status = language.format(key, &[("name", &name)]);
+                            if request.insert()
+                                && let Some(source) = made.result.get("source_points").and_then(Value::as_u64)
+                                && let Some(kept) = made.result.get("points").and_then(Value::as_u64)
+                            {
+                                let _language = solidcraft_ui_text::scope(&app.preferences.language);
+                                let counts = crate::import_options::cloud::summary(kept, source);
+                                status = format!("{status} ({counts})");
+                            }
+                            app.set_localized_status(status, false);
                             if let Some(text) = left_out {
                                 crate::print_face_ui::say_left_out(app, text, true);
                             }

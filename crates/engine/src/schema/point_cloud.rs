@@ -48,7 +48,7 @@ pub struct PointCloudInsertParams {
     /// design's Z, for a scan written with Y up. Default: z (the points as the file has them).
     #[serde(default)]
     pub up: Option<CloudUp>,
-    /// The most points kept; a file with more is thinned evenly. Default: 5000000.
+    /// Maximum retained points. Above this limit the reader samples at regular intervals in file order. Default: 5000000.
     #[serde(default)]
     pub max_points: Option<MaxPoints>,
     /// `true` moves the cloud so the middle of its base sits at the origin. Default: false.
@@ -95,7 +95,7 @@ pub struct PointCloudInsertResult {
     pub triangles: usize,
     /// How many points the file had (more than `points` when the cloud was thinned coming in).
     pub source_points: u64,
-    /// The box round the cloud in the design, `[[x, y, z], [x, y, z]]` in mm; null for no points.
+    /// The box round the retained points in the design, `[[x, y, z], [x, y, z]]` in mm; null for no points.
     pub bounds: Option<[[f64; 3]; 2]>,
     /// What could not be read from the file, or was thinned out of it.
     pub warnings: Vec<String>,
@@ -362,15 +362,22 @@ impl JsonSchema for CloudFilters {
     }
 }
 
-/// Read a point cloud's file again from where it was inserted. The points, colours, segments,
-/// triangles and properties are replaced; the name, placement, units, point size and colouring
-/// are kept, and so are the filters on properties the file still has. The file is read under the
-/// limit the cloud was inserted with, so a file that grew is thinned only past that limit.
+/// Reread the same file with the saved settings unless overridden. Keep the name,
+/// placement, appearance and filters on properties the file still has.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct PointCloudReloadParams {
     /// The point cloud, by id or name.
     pub cloud: IdOrName,
+    /// Length unit in the file.
+    #[serde(default)]
+    pub units: Option<CloudUnits>,
+    /// Up axis in the file.
+    #[serde(default)]
+    pub up: Option<CloudUp>,
+    /// Maximum number of points to keep on this and subsequent reads.
+    #[serde(default)]
+    pub max_points: Option<MaxPoints>,
 }
 
 /// What `pointcloud.reload` returns.
@@ -379,7 +386,9 @@ pub struct PointCloudReloadResult {
     /// The cloud's id.
     #[schemars(with = "u64")]
     pub cloud: ObjectId,
-    /// How many points it has now.
+    /// Number of source points before sampling and omissions.
+    pub source_points: u64,
+    /// Number of retained points.
     pub points: usize,
     /// How many segments it has now.
     pub segments: usize,
@@ -435,7 +444,7 @@ pub struct PointCloudInfo {
     pub file: String,
     /// The path `pointcloud.reload` reads it again from; empty when the file was not kept.
     pub source: String,
-    /// How many points it has now.
+    /// Number of retained points.
     pub points: usize,
     /// How many segments it has.
     pub segments: usize,
@@ -467,7 +476,7 @@ pub struct PointCloudInfo {
     pub height_range: Option<[f64; 2]>,
     /// Whether the ramp's range is worked out from the points.
     pub height_auto: bool,
-    /// The box round the cloud in the design, `[[x, y, z], [x, y, z]]` in mm; null for no points.
+    /// The box round the retained points in the design, `[[x, y, z], [x, y, z]]` in mm; null for no points.
     pub bounds: Option<[[f64; 3]; 2]>,
     /// Where the cloud sits: a rigid row-major 3×4 matrix, 12 numbers, row by row.
     pub matrix: Vec<f64>,

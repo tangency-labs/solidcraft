@@ -30,7 +30,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("import")
         .contract(&INSERT_CONTRACT)
         .output(output_schema_for::<PointCloudInsertResult>)
-        .params("path: .ply, .pcd, .e57, .xyz, .pts or .asc file (its points join the design as a point cloud: drawn as points, never a body; a PLY's red, green and blue, a PCD's packed rgb or an E57's colours are its colours, the other properties of a PLY or PCD and an E57's intensity can colour and filter it; every scan of an E57 file is read, each moved by its pose; a PLY's edge and face elements become segments and triangles, a segment with width and height properties drawn as a bead) → cloud, name, points, segments, triangles, source_points, bounds, warnings; name?; units?: mm|cm|m|in|ft (the file's length unit, default mm, m for an E57 file); up?: z|y (the file's up axis, default z; y turns the points a quarter turn about X so a scan written with Y up stands on the design's Z); max_points?: most points kept (default 5000000, at most 20000000; a larger file is thinned evenly); center?: bool (move the cloud so the middle of its base sits at the origin); point_size?: pixels (0.5…16, default 2); color_by?: file|single|height or a property's name (the file's colours, the default; one colour; a ramp by height, blue low to red high; or by any property of the file, a ramp over its values or a palette for whole numbers); color?: [r, g, b] 0…1 (the single colour; given alone it sets color_by single, null sets color_by file); color_range?: [low, high] the ramp runs between (design Z in mm by height), or null for the automatic range (by height all but the lowest and highest 2 % of the points; by a property the values it takes over what the filters keep); height_range?: the same as color_range; filters?: [{property, range: [low, high]} or {property, values: [whole numbers]} for a property with named values], or null (only what every filter keeps is shown)"),
+        .params("path: .ply, .pcd, .e57, .xyz, .pts or .asc file (its points join the design as a point cloud: drawn as points, never a body; a PLY's red, green and blue, a PCD's packed rgb or an E57's colours are its colours, the other properties of a PLY or PCD and an E57's intensity can colour and filter it; every scan of an E57 file is read, each moved by its pose; a PLY's edge and face elements become segments and triangles, a segment with width and height properties drawn as a bead) → cloud, name, points, segments, triangles, source_points, bounds, warnings; name?; units?: mm|cm|m|in|ft (the file's length unit, default mm, m for an E57 file); up?: z|y (the file's up axis, default z; y turns the points a quarter turn about X so a scan written with Y up stands on the design's Z); max_points?: most points kept (default 5000000, at most 20000000; a larger file is sampled at regular intervals in file order, bounds cover the retained points); center?: bool (move the cloud so the middle of its base sits at the origin); point_size?: pixels (0.5…16, default 2); color_by?: file|single|height or a property's name (the file's colours, the default; one colour; a ramp by height, blue low to red high; or by any property of the file, a ramp over its values or a palette for whole numbers); color?: [r, g, b] 0…1 (the single colour; given alone it sets color_by single, null sets color_by file); color_range?: [low, high] the ramp runs between (design Z in mm by height), or null for the automatic range (by height all but the lowest and highest 2 % of the points; by a property the values it takes over what the filters keep); height_range?: the same as color_range; filters?: [{property, range: [low, high]} or {property, values: [whole numbers]} for a property with named values], or null (only what every filter keeps is shown)"),
     CommandSpec::new("pointcloud.edit", "Edit Point Cloud", crate::checked!("pointcloud.edit", edit))
         .icon("edit")
         .contract(&EDIT_CONTRACT)
@@ -40,7 +40,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("import")
         .contract(&RELOAD_CONTRACT)
         .output(output_schema_for::<PointCloudReloadResult>)
-        .params("cloud: id or name (its file is read again from where it was inserted; name, placement, units, up axis, colouring and the filters on properties it still has are kept; read under the limit it was inserted with, so a file that grew is thinned only past that limit) → cloud, points, segments, triangles, warnings"),
+        .params("cloud: id or name (its file is read again from where it was inserted; name, placement, colouring and filters on remaining properties are kept); units?: mm|cm|m|in|ft; up?: z|y; max_points?: 1..20000000 (omitted settings keep their saved values) → cloud, points, source_points, segments, triangles, warnings"),
     CommandSpec::new("pointcloud.delete", "Delete Point Cloud", crate::checked!("pointcloud.delete", delete))
         .icon("delete")
         .contract(&DELETE_CONTRACT)
@@ -52,7 +52,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .doc_only()
         .contract(&LIST_CONTRACT)
         .output(output_schema_for::<PointCloudListResult>)
-        .params("→ clouds: [{cloud, name, file, source (the file's path, read again by pointcloud.reload), points, segments, triangles, source_points, units, up, visible, point_size, color_by (file, single, height or a property's name), color, colored, properties: [{name, integer, span, names}], filters, color_range (the ramp's now, exact over what the filters keep), height_range (the ramp's own range or the automatic one by height), height_auto, bounds: [[x,y,z], [x,y,z]] in the design, matrix}]"),
+        .params("→ clouds: [{cloud, name, file, source (the file's path, read again by pointcloud.reload), points, segments, triangles, source_points, units, up, visible, point_size, color_by (file, single, height or a property's name), color, colored, properties: [{name, integer, span, names}], filters, color_range (the ramp's now, exact over what the filters keep), height_range (the ramp's own range or the automatic one by height), height_auto, bounds: [[x,y,z], [x,y,z]] of retained points in the design, matrix}]"),
 ];
 
 fn units_of(p: &Value, cmd: &str) -> Result<Option<(&'static str, f64)>> {
@@ -72,6 +72,17 @@ fn up_of(p: &Value, cmd: &str) -> Result<Option<Up>> {
     match p.get("up") {
         None | Some(Value::Null) => Ok(None),
         Some(v) => v.as_str().and_then(Up::parse).map(Some).ok_or_else(|| bad(cmd, "`up` must be z or y")),
+    }
+}
+
+fn limit_of(p: &Value, cmd: &str) -> Result<Option<usize>> {
+    match p.get("max_points") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .filter(|n| (1..=MAX_POINTS as u64).contains(n))
+            .map(|n| Some(n as usize))
+            .ok_or_else(|| bad(cmd, format!("`max_points` must be a whole number from 1 to {MAX_POINTS}"))),
     }
 }
 
@@ -234,14 +245,7 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // An E57 file is always in metres; the others say nothing, so millimetres unless told.
     let (units, scale) = units_of(p, cmd)?.unwrap_or(solidcraft_io::formats::default_unit(path));
-    let max_points = match p.get("max_points") {
-        None | Some(Value::Null) => solidcraft_io::DEFAULT_MAX_POINTS,
-        Some(v) => v
-            .as_u64()
-            .filter(|n| (1..=MAX_POINTS as u64).contains(n))
-            .map(|n| n as usize)
-            .ok_or_else(|| bad(cmd, format!("`max_points` must be a whole number from 1 to {MAX_POINTS}")))?,
-    };
+    let max_points = limit_of(p, cmd)?.unwrap_or(solidcraft_io::DEFAULT_MAX_POINTS);
     let size = point_size(p, cmd)?.unwrap_or(2.0);
     let colors = (color_by(p, cmd)?, color(p, cmd)?, height_range(p, cmd)?);
     let center = bool_(p, "center").unwrap_or(false);
@@ -386,8 +390,8 @@ fn reload_limit(c: &PointCloud) -> usize {
     c.max_points.map_or(solidcraft_io::DEFAULT_MAX_POINTS, |n| usize::try_from(n).unwrap_or(MAX_POINTS))
 }
 
-/// Read the cloud's file again where it was read from, keeping its name, placement, units, up
-/// axis and how it is shown.
+/// Read the cloud's file again where it was read from, keeping its placement and any
+/// import settings the caller leaves out.
 /// The path comes from the design, which may be someone else's, so it is a design path: one on
 /// another computer is refused from its text until the user allows that server.
 fn reload(s: &mut Session, p: &Value) -> Result<Value> {
@@ -398,6 +402,15 @@ fn reload(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, format!("point cloud `{}` does not remember its file", c.name)));
     }
     let path = c.source.clone();
+    // Stage overrides on the replacement only. An invalid setting or failed read
+    // must leave the existing geometry and its settings together.
+    if let Some((unit, _)) = units_of(p, cmd)? {
+        c.units = unit.into();
+    }
+    if let Some(limit) = limit_of(p, cmd)? {
+        c.max_points = Some(limit as u64);
+    }
+    let up = up_of(p, cmd)?.unwrap_or(c.up);
     let scale = unit_scale(&c.units).unwrap_or(1.0);
     let max_points = reload_limit(&c);
     // The file is read up to the limit for point cloud files, which the preference raises
@@ -408,8 +421,7 @@ fn reload(s: &mut Session, p: &Value) -> Result<Value> {
         EngineError::Other(format!("{path}: {e}"))
     })?;
     let read = solidcraft_io::read_point_cloud(&bytes, &path, scale, max_points).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
-    // The file is read as it has its points, then stood up as the cloud was.
-    let up = c.up;
+    // The fresh file coordinates have not yet been turned. Keep the placement matrix.
     c.up = Up::Z;
     c.origin = read.origin;
     c.points = Points::new(read.points.into());
@@ -426,6 +438,7 @@ fn reload(s: &mut Session, p: &Value) -> Result<Value> {
     c.check()?;
     let out = PointCloudReloadResult {
         cloud: c.id,
+        source_points: c.source_points,
         points: c.len(),
         segments: c.complex.segment_count(),
         triangles: c.complex.triangle_count(),
@@ -835,6 +848,51 @@ mod tests {
         let allowed = allowing_hosts(&["evil.example".to_string()], || s.execute("pointcloud.reload", &json!({"cloud": id})));
         assert!(allowed.is_err());
         assert!(file_calls() > calls, "an allowed server is read");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn revising_a_cloud_keeps_placement_and_uses_the_new_limit_on_later_reads() {
+        let d = dir("revise-settings");
+        let path = d.join("rows.xyz");
+        let rows = (0..12).map(|x| format!("{x} {} {}\n", x % 3, 2 * x)).collect::<Vec<_>>().join("");
+        std::fs::write(&path, rows).unwrap();
+        let mut s = Session::default();
+        let full = s.execute("pointcloud.insert", &json!({"path": path, "max_points": 12})).unwrap();
+        assert_eq!(full["bounds"][1], json!([11.0, 2.0, 22.0]));
+        let id = &full["cloud"];
+        s.execute("pointcloud.edit", &json!({"cloud": id, "matrix": [1,0,0,100,0,1,0,0,0,0,1,0]})).unwrap();
+        let thin = s.execute("pointcloud.reload", &json!({"cloud": id, "max_points": 4})).unwrap();
+        assert_eq!((&thin["points"], &thin["source_points"]), (&json!(4), &json!(12)));
+        assert!(!thin["warnings"].as_array().unwrap().is_empty());
+        let at = |s: &Session, i: usize| s.doc.point_clouds[0].world_point(i).map(|p| [p.x, p.y, p.z]);
+        for i in 0..4 {
+            let x = 3.0 * i as f64;
+            assert_eq!(at(&s, i), Some([100.0 + x, 0.0, 2.0 * x]));
+        }
+        let listed = s.execute("pointcloud.list", &json!({})).unwrap();
+        assert_eq!(listed["clouds"][0]["bounds"][1], json!([109.0, 0.0, 18.0]));
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(at(&s, 11), Some([111.0, 2.0, 22.0]));
+        assert_eq!(s.doc.point_clouds[0].max_points, Some(12));
+        s.execute("edit.redo", &json!({})).unwrap();
+
+        s.execute("pointcloud.reload", &json!({"cloud": id, "up":"y", "units":"cm"})).unwrap();
+        assert_eq!(at(&s, 3), Some([190.0, -180.0, 0.0]));
+        s.execute("pointcloud.reload", &json!({"cloud": id})).unwrap();
+        let c = &s.doc.point_clouds[0];
+        assert_eq!((c.len(), c.max_points, c.units.as_str(), c.up.name()), (4, Some(4), "cm", "y"));
+        assert_eq!(at(&s, 3), Some([190.0, -180.0, 0.0]));
+
+        let (before, undo) = (s.doc.point_clouds.clone(), s.undo.len());
+        for invalid in [json!(0), json!(-1), json!(1.5), json!(20_000_001)] {
+            assert!(s.execute("pointcloud.reload", &json!({"cloud":id, "max_points":invalid})).is_err());
+        }
+        assert!(s.execute("pointcloud.reload", &json!({"cloud":id, "units":"kg"})).is_err());
+        assert!(s.execute("pointcloud.reload", &json!({"cloud":id, "up":"x"})).is_err());
+        std::fs::write(&path, "no points").unwrap();
+        assert!(s.execute("pointcloud.reload", &json!({"cloud":id, "max_points":12, "units":"mm", "up":"z"})).is_err());
+        assert_eq!((&s.doc.point_clouds, s.undo.len()), (&before, undo));
         let _ = std::fs::remove_dir_all(d);
     }
 

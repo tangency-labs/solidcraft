@@ -1265,7 +1265,9 @@ pub(crate) fn import_warning_status(app: &SolveApp, reply: &Value) -> Option<Str
     // it here to keep every sentence in the app's language.
     let _language = solidcraft_ui_text::scope(&app.preferences.language);
     let language = solidcraft_ui_text::Locale::for_language(&app.preferences.language);
-    import_status(app, reply).or_else(|| {
+    // A scan has its own counts. An unrelated feature's import report cannot describe it.
+    let summary = if reply.get("source_points").is_some() { crate::import_options::cloud::warning(reply) } else { import_status(app, reply) };
+    summary.or_else(|| {
         let w = reply.get("warnings").and_then(Value::as_array).filter(|w| !w.is_empty())?;
         Some(tr!(
             language,
