@@ -392,6 +392,96 @@ mod tests {
         }
     }
 
+    /// A floor `w` wide with a wall at each end leaning `lean` degrees in, `right` and `left` long,
+    /// 40 deep: a positive distance moves its faces into it.
+    fn leaning_walls(w: f64, lean: f64, right: f64, left: f64) -> Body {
+        let (s, c) = (lean.to_radians().det_sin(), lean.to_radians().det_cos());
+        let half = w / 2.0;
+        extruded(&[vec![(half - right * s, right * c), (half, 0.0), (-half, 0.0), (left * s - half, left * c)]])
+    }
+
+    /// #43256: two leaning walls moved in by d cross at the height (w/2 cos a - d) / sin a, and both
+    /// end there: the floor, 2 (w/2 - d (1 + sin a) / cos a) wide, and two walls from the height d to
+    /// the crossing. What the longer wall had past the shorter one's end stayed as a strip in the
+    /// air; so did the ends of both walls where each reaches out past the other. The strip goes
+    /// also where it is far the larger part of its wall.
+    #[test]
+    fn walls_that_cross_end_there_whatever_their_lengths() {
+        for (w, lean, d, right, left) in [
+            (20.0, 10.0, 3.0, 45.0, 45.0),
+            (20.0, 10.0, 3.0, 45.0, 48.0),
+            (20.0, 10.0, 3.0, 48.0, 45.0),
+            (20.0, 10.0, 3.0, 45.0, 200.0),
+            (24.0, 12.0, 4.0, 50.0, 50.0),
+            (24.0, 12.0, 4.0, 50.0, 54.0),
+        ] {
+            let what = format!("walls {right} and {left} long, moved by {d}");
+            let sheet = leaning_walls(w, lean, right, left);
+            let (out, notes) = offset_surface_with(&sheet, &[0, 1, 2], d, 0.01, OffsetCorners::Extended).unwrap();
+            assert!(notes.is_empty(), "{what}: {notes:?}");
+            let (s, c) = (f64::to_radians(lean).det_sin(), f64::to_radians(lean).det_cos());
+            let top = (w / 2.0 * c - d) / s;
+            let want = 40.0 * 2.0 * (w / 2.0 - d * (1.0 + s) / c + (top - d) / c);
+            let m = measure(&out).unwrap();
+            assert!(rel(m.area, want) < 1e-9 && (m.bbox.max.y - top).abs() < 1e-6, "{what}: {} against {want}, up to {}", m.area, m.bbox.max.y);
+            assert_eq!(out.face_count(), 3, "{what}");
+            offsets_of(&out, &[0, 1, 2]);
+        }
+    }
+
+    /// #43256: a sheet that narrows to a waist, 6 across at the height 30 between a floor 40 wide and
+    /// a mouth as wide at 60, falls into two when it is moved in past the middle, and both stay: the
+    /// floor with the walls up to where they cross, and the walls of the mouth from where they cross.
+    /// Moved by 9, the corners at the waist come out past the walls opposite: they are no part of
+    /// either. L is the length of a wall, 17 across and 30 up.
+    #[test]
+    fn a_sheet_that_falls_in_two_at_its_waist_keeps_both() {
+        let vase = extruded(&[vec![(20.0, 60.0), (3.0, 30.0), (20.0, 0.0), (-20.0, 0.0), (-3.0, 30.0), (-20.0, 60.0)]]);
+        let long = f64::sqrt(17.0 * 17.0 + 30.0 * 30.0);
+        for d in [4.0, 9.0] {
+            let (out, notes) = offset_surface_with(&vase, &[0, 1, 2, 3, 4], d, 0.01, OffsetCorners::Extended).unwrap();
+            assert!(notes.is_empty(), "by {d}: {notes:?}");
+            let floor = (600.0 - d * long - 17.0 * d) / 30.0;
+            let mouth = 20.0 - 30.0 * d / long;
+            let want = 40.0 * 2.0 * (floor + (floor + mouth) * long / 17.0);
+            let got = measure(&out).unwrap().area;
+            assert!(rel(got, want) < 1e-9, "by {d}: {got} against {want}");
+            assert_eq!(out.face_count(), 5, "by {d}");
+        }
+    }
+
+    /// #43256: a long wall leaning far over a short one, its offset passing over the end of the short
+    /// one's without crossing it: the part beside that end was cut out of it, and the wall stayed in
+    /// two pieces. The faces move apart instead, each as long as it was, and the note says why.
+    #[test]
+    fn a_wall_that_passes_the_end_of_another_moves_the_faces_apart_saying_so() {
+        let at = |x: f64, long: f64, lean: f64| (x + long * lean.to_radians().det_sin(), long * lean.to_radians().det_cos());
+        let sheet = extruded(&[vec![at(25.0, 66.0, -70.0), (25.0, 0.0), (-25.0, 0.0), at(-25.0, 20.0, 60.0)]]);
+        let (out, notes) = offset_surface_with(&sheet, &[0, 1, 2], 3.75, 0.01, OffsetCorners::Extended).unwrap();
+        let [note] = notes.as_slice() else { panic!("{notes:?}") };
+        assert!(note.to_string().contains("out past that face"), "{note}");
+        let got = measure(&out).unwrap().area;
+        assert!(rel(got, 40.0 * (66.0 + 50.0 + 20.0)) < 1e-9 && out.face_count() == 3, "{got}");
+    }
+
+    /// #43256: where a whole face lies past the crossing (the longer wall bends off again above it),
+    /// what belongs to the offset is not decided: the four faces move apart, each as long as it was,
+    /// and the note says why.
+    #[test]
+    fn a_face_past_the_crossing_moves_the_faces_apart_saying_so() {
+        let (s, c) = (10f64.to_radians().det_sin(), 10f64.to_radians().det_cos());
+        let end = (60.0 * s - 10.0, 60.0 * c);
+        let sheet = extruded(&[vec![(10.0 - 45.0 * s, 45.0 * c), (10.0, 0.0), (-10.0, 0.0), end, (40.0, 80.0)]]);
+        let (out, notes) = offset_surface_with(&sheet, &[0, 1, 2, 3], 3.0, 0.01, OffsetCorners::Extended).unwrap();
+        let [note] = notes.as_slice() else { panic!("{notes:?}") };
+        assert_eq!(note.faces, [0, 1, 2, 3]);
+        let said = note.to_string();
+        assert!(said.contains("kept apart") && said.contains("runs through another face's offset and out past that face"), "{said}");
+        let last = f64::sqrt((40.0 - end.0) * (40.0 - end.0) + (80.0 - end.1) * (80.0 - end.1));
+        let want = 40.0 * (45.0 + 20.0 + 60.0 + last);
+        assert!(rel(measure(&out).unwrap().area, want) < 1e-9, "{} against {want}", measure(&out).unwrap().area);
+    }
+
     /// Curved and closed (#40106): an outline of two rounds of radius 10 and, between them, two
     /// arcs of radius 15 bowed in, all tangent, 4 across at the waist, so the centres are 17 off
     /// the long axis and √(25² - 17²) off the short. Moved in by 3 the waist's arcs have radius 18
