@@ -2651,9 +2651,6 @@ mod imp {
             for i in 0..CROSSING_SAMPLES {
                 let (mut lo, mut hi) = (i as f64 / CROSSING_SAMPLES as f64, (i + 1) as f64 / CROSSING_SAMPLES as f64);
                 let (Some(h_lo), Some(h_hi)) = (height(lo), height(hi)) else { continue };
-                if (i == 0 && h_lo.abs() <= tol) || (i + 1 == CROSSING_SAMPLES && h_hi.abs() <= tol) {
-                    continue;
-                }
                 if h_lo * h_hi > 0.0 || (h_lo == 0.0 && i > 0) {
                     continue;
                 }

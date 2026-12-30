@@ -2300,4 +2300,14 @@ fn a_sweep_whose_path_starts_in_the_profile_plane_starts_at_the_nearest_crossing
     let sm = crate::measure(&sheet).unwrap();
     close(sm.area, TAU * 6.0 * (30.0 + 20.0 * PI), 1e-3, "surface sweep area");
     assert!((sm.bbox.min.x - 24.0).abs() < 0.05 && (sm.bbox.max.x - 65.0).abs() < 0.05, "surface sweep: {:?}", sm.bbox);
+
+    // An endpoint within tolerance of the profile plane must not skip a sign-changing crossing
+    // inside the last sample interval (100 mm arc crosses at y ≈ -3.9989 and ends at y ≈ +3.9989).
+    let small_disc = region(Loop2::circle(Vec2::ZERO, 0.1));
+    let small_pieces = pieces_of(&small_disc);
+    let arc_start = Vec3::new(-100.0, 0.0, 0.0);
+    let near_end_arc = [crate::PathSeg::Arc { a: arc_start, center: Vec3::ZERO, axis: Vec3::Z, angle: PI + 0.04 - 1e-8 }];
+    let near_plane = Plane { origin: Vec3::new(100.0 * 0.04_f64.cos(), -100.0 * 0.04_f64.sin(), 0.0), x: Vec3::Y, y: Vec3::Z };
+    let moved = smlib_sweeps::at_path_start(&near_plane, small_pieces.iter().map(|p| &p.seg), &near_end_arc, true).unwrap();
+    assert!(moved.origin.dist(arc_start) < 1e-3, "expected crossing at y ≈ -3.9989 (moved origin {arc_start:?}), got {:?}", moved.origin);
 }
