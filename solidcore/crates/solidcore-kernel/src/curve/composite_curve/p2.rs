@@ -1982,18 +1982,30 @@ mod tests {
         assert!((square.unwrap() - 0.5 * PI).abs() < 1e-12);
     }
 
-    /// #16003: a lens of two arcs over a chord of 1000 whose tips are 5e-7 wide in angle, under the
+    /// #16003: a lens of two parabolas over a chord of 1000 whose tips are 5e-7 wide in angle, under the
     /// angle a corner counts from: 1.2e-4 across its middle. Its tips turn the way it is run round;
-    /// the arcs' bends alone say the opposite.
+    /// the bends alone say the opposite.
     #[test]
     fn a_slender_lens_turns_its_own_way_at_its_tips() {
         let k = Kernel::default();
         let bulge = 1000.0 * 5e-7 / 8.0;
         for side in [1.0, -1.0] {
+            // (a parabola's middle control point stands twice as high as its middle)
             let arc = |from: f64, to: f64, y: f64| {
-                let [a, m, b] =
-                    [(from, 0.0), (500.0, side * y), (to, 0.0)].map(|(x, y)| Vec3::new(x, y, 0.0));
-                Curve::from(Ellipse::circle_from_3_points(&k, a, m, b, 3, false).unwrap())
+                let points = [(from, 0.0), (500.0, 2.0 * side * y), (to, 0.0)]
+                    .map(|(x, y)| Vec3::new(x, y, 0.0));
+                let made = BSplineCurve::create_canonical(&CanonicalData {
+                    dim: 3,
+                    degree: 2,
+                    control_points: &points,
+                    form: BSplineCurveForm::Unspecified,
+                    knot_multiplicities: &[3, 3],
+                    knots: &[0.0, 1.0],
+                    knot_type: KnotType::Unspecified,
+                    weights: None,
+                    trim: None,
+                });
+                Curve::from(made.unwrap())
             };
             let (low, high) = (arc(0.0, 1000.0, -bulge), arc(1000.0, 0.0, bulge));
             for (before, after) in [(&low, &high), (&high, &low)] {
