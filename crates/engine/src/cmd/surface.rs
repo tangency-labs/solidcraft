@@ -13083,17 +13083,18 @@ mod tests {
     /// `extend-negative-0.69.2.sc` was saved by the 0.69.2 release CLI: a 20 x 20 sheet whose side
     /// x = 20 is extended by `d`, set to -2 mm afterwards, which 0.69.2 refused ("the extension
     /// distance must be positive"), leaving 400 mm². This build pulls the side back: 18 x 20 = 360.
-    /// Opened, the sheet is kept as saved, said to have come out differently, and Undo shows it
-    /// rebuilt; `d` = 2 mm then gives the 440 it always did.
+    /// Opened, the sheet is shown rebuilt, and Undo shows it as saved; `d` = 2 mm then gives the 440
+    /// it always did.
     #[test]
-    fn an_extension_by_a_negative_parameter_saved_by_0_69_2_says_it_came_out_differently() {
+    fn an_extension_by_a_negative_parameter_0_69_2_refused_is_shown_rebuilt() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/extend-negative-0.69.2.sc");
         let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
         run(&mut opened, "doc.open", json!({"path": path}));
         let said = opened.settle_recheck(true).join(" ");
-        assert!(said.contains("Sheet came out differently"), "{said}");
-        assert!((area(&opened, "Sheet") - 400.0).abs() < 1e-6, "kept as saved: {}", area(&opened, "Sheet"));
-        run(&mut opened, "edit.undo", json!({}));
+        assert!((area(&opened, "Sheet") - 360.0).abs() < 1e-6, "rebuilt: {}", area(&opened, "Sheet"));
+        crate::tests::rebuilt_then_undone(&mut opened, &said, "Sheet");
+        assert!((area(&opened, "Sheet") - 400.0).abs() < 1e-6, "as saved: {}", area(&opened, "Sheet"));
+        run(&mut opened, "edit.redo", json!({}));
         assert!((area(&opened, "Sheet") - 360.0).abs() < 1e-6, "rebuilt: {}", area(&opened, "Sheet"));
         run(&mut opened, "parameters.change", json!({"name": "d", "expression": "2 mm"}));
         assert!((area(&opened, "Sheet") - 440.0).abs() < 1e-6, "{}", area(&opened, "Sheet"));
