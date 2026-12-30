@@ -56,6 +56,14 @@ pub struct Reader<'a> {
     curves: HashMap<u64, Arc<Curve>>,
     curves_2d: HashMap<(u64, [u64; 2]), Arc<Curve>>,
     surfaces: HashMap<u64, Arc<Surface>>,
+    /// Why each curve and each surface that was asked for did not read, so that it is not gone
+    /// through again for every use of it. Not one read as a part of another: that one may only
+    /// have been nested too deep there.
+    failed_curves: HashMap<u64, String>,
+    failed_surfaces: HashMap<u64, String>,
+    /// How many control points of splines it has gone through.
+    #[cfg(test)]
+    pub(crate) controls: usize,
 }
 
 fn entity(ex: &Exchange, id: u64) -> R<&Entity> {
@@ -298,7 +306,17 @@ fn bspline_params(e: &Entity, base: &str, with_knots: &str) -> R<(Vec<Param>, Op
 
 impl<'a> Reader<'a> {
     pub fn new(ex: &'a Exchange, units: Units) -> Self {
-        Reader { ex, units, curves: HashMap::new(), curves_2d: HashMap::new(), surfaces: HashMap::new() }
+        Reader {
+            ex,
+            units,
+            curves: HashMap::new(),
+            curves_2d: HashMap::new(),
+            surfaces: HashMap::new(),
+            failed_curves: HashMap::new(),
+            failed_surfaces: HashMap::new(),
+            #[cfg(test)]
+            controls: 0,
+        }
     }
 
     pub fn units(&self) -> Units {
@@ -451,7 +469,19 @@ impl<'a> Reader<'a> {
 
     /// A 3D curve entity.
     pub fn curve(&mut self, id: u64) -> R<Arc<Curve>> {
-        self.curve_in(id, 0)
+        if let Some(why) = self.failed_curves.get(&id) {
+            return Err(why.clone());
+        }
+        let read = self.curve_in(id, 0);
+        if let Err(why) = &read {
+            self.failed_curves.insert(id, why.clone());
+        }
+        read
+    }
+
+    /// Whether [`Reader::curve`] was asked for `id` and could not read it.
+    pub(crate) fn curve_failed(&self, id: u64) -> bool {
+        self.failed_curves.contains_key(&id)
     }
 
     fn curve_in(&mut self, id: u64, depth: usize) -> R<Arc<Curve>> {
@@ -677,6 +707,10 @@ impl<'a> Reader<'a> {
         if ids.len() > MAX_CTRL {
             return Err("B-spline with too many control points".into());
         }
+        #[cfg(test)]
+        {
+            self.controls += ids.len();
+        }
         let mut points: Vec<P3> = ids.iter().map(|c| self.point_scaled(reference(Some(c), "control point")?, s, dim)).collect::<R<_>>()?;
         let (knots, multiplicities, knot_spec, active) = match &with_knots {
             Some(k) => {
@@ -709,7 +743,14 @@ impl<'a> Reader<'a> {
 
     /// A surface entity.
     pub fn surface(&mut self, id: u64) -> R<Arc<Surface>> {
-        self.surface_in(id, 0)
+        if let Some(why) = self.failed_surfaces.get(&id) {
+            return Err(why.clone());
+        }
+        let read = self.surface_in(id, 0);
+        if let Err(why) = &read {
+            self.failed_surfaces.insert(id, why.clone());
+        }
+        read
     }
 
     fn surface_in(&mut self, id: u64, depth: usize) -> R<Arc<Surface>> {
@@ -824,6 +865,10 @@ impl<'a> Reader<'a> {
                 return Err("B-spline surface with too many control points".into());
             }
             points.push(r.iter().map(|c| self.point(reference(Some(c), "control point")?)).collect::<R<_>>()?);
+        }
+        #[cfg(test)]
+        {
+            self.controls += total;
         }
         let nu = points.len();
         let nv = points.first().map(Vec::len).unwrap_or(0);
