@@ -50,23 +50,30 @@ impl CutLine {
 type Seen = [SolvedSketch; 2];
 
 impl CutFrames {
-    /// `None` when no Frame Member stands on sketch `sketch`. `whole`: the model with every feature, while the
-    /// features after the sketch are rolled back for its edit.
-    pub fn before(doc: &Arc<Document>, model: &Model, whole: Option<Arc<ModelState>>, sketch: u64) -> Option<CutFrames> {
+    /// `None` when no Frame Member stands on sketch `sketch`. `opened`: the design and its model with every feature
+    /// when the sketch was opened, while the features after it are rolled back for its edit.
+    pub fn before(doc: &Arc<Document>, model: &Model, opened: Option<(Arc<Document>, Arc<ModelState>)>, sketch: u64) -> Option<CutFrames> {
         if !doc.features.iter().any(|f| on_sketch(&f.kind, sketch)) {
             return None;
         }
         let ends = |st: &ModelState, frame: u64, line: &str| st.frame_members.iter().find(|r| r.feature == frame && r.line == line).map(|r| r.ends);
-        let state = whole.unwrap_or_else(|| model.state());
+        let state = opened.as_ref().map_or_else(|| model.state(), |(_, state)| state.clone());
         let mut trimmed = BTreeMap::new();
         for f in &doc.features {
             let FeatureKind::FrameTrim { members, .. } = &f.kind else { continue };
             let run = model.result(f.id).filter(|r| !r.skipped && r.error.is_none()).map(|r| (model.state_before(f.id), r.state.clone()));
-            for m in members {
+            // An earlier cut of this edit can have given a member's step to a piece, which that model does not know:
+            // the step's members keep their places, so its member then is the one at the same place.
+            let then = opened.as_ref().and_then(|(doc, _)| doc.feature(f.id)).and_then(|f| match &f.kind {
+                FeatureKind::FrameTrim { members, .. } => Some(members),
+                _ => None,
+            });
+            for (at, m) in members.iter().enumerate() {
+                let then = then.and_then(|members| members.get(at)).unwrap_or(m);
                 // A member's ends have no plane until a step moves them.
                 let (was, now) = match &run {
                     Some((before, after)) => (ends(before, m.feature.0, &m.line), ends(after, m.feature.0, &m.line)),
-                    None => (Some([None, None]), ends(&state, m.feature.0, &m.line)),
+                    None => (Some([None, None]), ends(&state, then.feature.0, &then.line)),
                 };
                 let (Some(was), Some(mut moved)) = (was, now) else { continue };
                 for (end, was) in moved.iter_mut().zip(was) {
@@ -348,14 +355,18 @@ impl CutFrames {
                     }
                     let alone = members.len() == 1;
                     let Some(member) = members.iter_mut().find(|m| on.is(m.feature, &m.line)) else { continue };
-                    let moved = self.trimmed.get(&(id, on.frame, on.cut.line.clone())).copied().unwrap_or([None, None]);
-                    if let Some((piece, side)) = on.trimmed_piece(moved, *end, alone) {
+                    let moved = self.trimmed.get(&(id, on.frame, on.cut.line.clone())).copied();
+                    let found = on.trimmed_piece(moved.unwrap_or([None, None]), *end, alone);
+                    let sure = moved.is_some() && found.is_some();
+                    if let Some((piece, side)) = found {
                         member.line = piece;
                         if alone {
                             *end = side;
                         }
                     } else {
                         member.line = on.cut.kept().to_string();
+                    }
+                    if !sure {
                         lost.push(format!("`{label}` trims only `{}` of the pieces: check which end it moves", member.line));
                     }
                 }

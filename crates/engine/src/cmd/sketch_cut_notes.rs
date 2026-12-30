@@ -22,8 +22,9 @@ impl Watch {
     /// `sketch`: none for a drawing's own sketch, which no feature is built on.
     pub(super) fn of(s: &Session, sketch: Option<u64>) -> Watch {
         // While a sketch is open for an edit the features after it are not built.
-        let whole = s.sketch_entry.as_ref().filter(|entry| Some(entry.sketch) == s.active_sketch).and_then(|entry| entry.model.clone());
-        Watch { sketch, frames: sketch.and_then(|sketch| CutFrames::before(&s.doc, &s.model, whole, sketch)) }
+        let entry = s.sketch_entry.as_ref().filter(|entry| Some(entry.sketch) == s.active_sketch);
+        let opened = entry.and_then(|entry| Some((entry.doc.clone(), entry.model.clone()?)));
+        Watch { sketch, frames: sketch.and_then(|sketch| CutFrames::before(&s.doc, &s.model, opened, sketch)) }
     }
 
     /// The sketch as it is before a cut, where the design has a feature that the cut is to be followed in.

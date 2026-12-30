@@ -351,6 +351,33 @@ fn a_trim_of_a_member_goes_to_the_piece_with_that_end() {
     assert_eq!((body(&mut s, "Post").y, body(&mut s, "Post (3)").y), ([0.0, 200.0], [200.0, 330.0]));
 }
 
+/// A second cut while the sketch is still open: the step goes to the piece its cut is in, as it does when the sketch is
+/// finished between the two.
+#[test]
+fn a_trim_stays_with_its_end_through_two_cuts_of_one_edit() {
+    for finish_between in [false, true] {
+        let mut s = Session::default();
+        lines(&mut s, "S", &[("p", [0.0, 0.0], [0.0, 300.0]), ("r", [-200.0, 170.0], [200.0, 170.0])]);
+        let tube = json!({"kind": "rect_tube", "width": 40, "height": 40, "wall": 3});
+        run(&mut s, "frame.member", json!({"sketch": "S", "profile": tube, "body_name": "Post", "lines": ["p", "r"]}));
+        run(&mut s, "frame.trim", json!({"members": ["Post"], "to": ["Post (2)"], "end": "end", "name": "Fit"}));
+        assert_eq!(body(&mut s, "Post").y, [0.0, 150.0]);
+        run(&mut s, "sketch.edit", json!({"sketch": "S"}));
+        let piece = added(&break_at(&mut s, "S", "p", [0, 100]));
+        if finish_between {
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "sketch.edit", json!({"sketch": "S"}));
+        }
+        let reply = break_at(&mut s, "S", &piece, [0, 200]);
+        assert!(warnings(&reply).is_empty(), "{reply}");
+        run(&mut s, "sketch.finish", json!({}));
+        all_built(&s);
+        let mut posts: Vec<[f64; 2]> = shown(&mut s).into_iter().filter(|b| b.name != "Post (2)").map(|b| b.y).collect();
+        posts.sort_by(|a, b| a[0].total_cmp(&b[0]));
+        assert_eq!(posts, [[0.0, 100.0], [100.0, 150.0], [200.0, 300.0]], "finished between: {finish_between}");
+    }
+}
+
 /// A Trim/Extend whose members run out to a cut one goes on ending at the pieces they run at: with a member at each,
 /// at both.
 #[test]
