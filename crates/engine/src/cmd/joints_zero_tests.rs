@@ -558,6 +558,59 @@ fn refused_and_put_back(s: &mut Session, p: Value) -> String {
     e
 }
 
+/// The arm on a slider at 30 mm, named `slide`, and a grounded Belt as tall as that.
+fn belt() -> Session {
+    let mut s = arm("slider", true);
+    run(&mut s, "joint.drive", json!({"joint": "J", "value": 30}));
+    run(&mut s, "parameters.name_joint_value", json!({"joint": "J", "name": "slide"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Belt", "grounded": true}));
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": "slide", "corner": [100, 0, 0], "name": "BeltBox"}));
+    s
+}
+
+/// A number that a feature can't be built with is refused by the feature's name, also when a part
+/// is joined to it: that joint loses its face and leaves the part where it was, so nothing moves.
+#[test]
+fn a_number_that_a_feature_cannot_be_built_with_is_refused() {
+    for cap in [false, true] {
+        let mut s = belt();
+        if cap {
+            part(&mut s, "Cap", [101.0, 1.0, 30.0]);
+            let at = |o: &str| json!({"occurrence": o, "face": [102, 2, 30]});
+            run(&mut s, "joint.create", json!({"type": "rigid", "name": "On top", "a": at("Belt"), "b": at("Cap")}));
+        }
+        assert!(s.joint_issues().is_empty());
+        let e = refused_and_put_back(&mut s, json!({"joint": "J"}));
+        assert!(e.contains("`BeltBox` can't be built") && e.contains("another number (`to`)") && e.contains("take `slide` out"), "cap {cap}: {e}");
+        assert!(s.model.results.iter().all(|r| r.error.is_none()) && s.joint_issues().is_empty(), "cap {cap}");
+        if cap {
+            let e = refused_and_put_back(&mut s, json!({"joint": "J", "to": 5}));
+            assert!(e.contains("would move") && e.contains("Cap"), "{e}");
+        } else {
+            run(&mut s, "joint.set_zero", json!({"joint": "J", "to": 5}));
+        }
+    }
+}
+
+/// A feature that failed before is not this command's to refuse.
+#[test]
+fn a_feature_that_failed_before_is_no_reason_to_refuse() {
+    let mut s = belt();
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "solid.box", json!({"corner": [0, 130, 0], "length": 40, "width": 20, "height": 10, "operation": "new", "name": "Gauge"}));
+    run(&mut s, "sketch.create", json!({"plane": {"face": [20, 140, 10]}, "project_edges": false, "name": "Guide"}));
+    run(&mut s, "sketch.line", json!({"points": [[5, 5], [25, 5]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "timeline.suppress", json!({"feature": "Gauge", "suppressed": true}));
+    let failing = |s: &Session| s.model.results.iter().filter(|r| r.error.is_some()).map(|r| r.name.clone()).collect::<Vec<_>>();
+    assert_eq!(failing(&s), ["Guide"]);
+    let before = s.scratch();
+    run(&mut s, "joint.set_zero", json!({"joint": "J", "to": 5}));
+    assert_eq!(failing(&s), ["Guide"]);
+    same_places(&before, &s, "with an older failure");
+}
+
 /// A part mirrored across a construction plane that the value places would move when the plane is
 /// built again: refused, and the design is put back. Across a plane that stays, it is accepted.
 #[test]

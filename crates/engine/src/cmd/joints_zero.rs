@@ -3,7 +3,7 @@
 //! ([`solidcraft_doc::Document::shift_joint_zero`]). The result is evaluated and every part's place
 //! compared: a zero that moves one is refused.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
 use solidcraft_doc::expr;
@@ -14,7 +14,7 @@ use super::{active_joint_values, index_of_value, joint_id, reply, resolve, solve
 use crate::params::bad;
 use crate::schema::TypedContract;
 use crate::schema::joints::{SetJointZeroParams, SetJointZeroResult, ValueUnit, ZeroShiftedResult};
-use crate::schema::parameters::DrivenFeature;
+use crate::schema::parameters::{DrivenFeature, FailedFeature};
 use crate::{Result, Session};
 
 pub(super) const SET_ZERO_CONTRACT: TypedContract<SetJointZeroParams> = TypedContract::new();
@@ -58,7 +58,9 @@ fn reader_problem(s: &Session, j: &joints::Joint, index: usize, name: &str, user
     }
     let list: Vec<String> = users.iter().map(ParamUser::describe).collect();
     let saved = |f: &u64| s.doc.feature(*f).is_some_and(|f| matches!(f.kind, FeatureKind::CapturePosition { .. }));
-    let own_position = |id: &u64, input: &str| s.doc.joint(*id).is_some_and(|j| j.kind.dofs().iter().any(|dof| input.starts_with(dof)));
+    // A value or the one before a capture, not a limit (`distance minimum`).
+    let own_position =
+        |id: &u64, input: &str| s.doc.joint(*id).is_some_and(|j| j.kind.dofs().contains(&input.strip_suffix(" (before capture)").unwrap_or(input)));
     // What can go as a whole when its expression can stay with nothing.
     let mut instead = String::new();
     if users.iter().any(|u| matches!(u, ParamUser::Feature { feature, .. } if saved(feature))) {
@@ -144,6 +146,8 @@ pub(super) fn set_zero(s: &mut Session, p: &Value) -> Result<Value> {
         // own, and puts the design back as it was when this returns an error.
         s.refresh();
         if let Some(why) = before.changed(s, id, index, &rebuilds) {
+            // What the evaluation found goes with the design it was of.
+            s.joint_param_cycle = None;
             return Err(bad(cmd, why));
         }
     }
@@ -207,9 +211,13 @@ fn check_in_range(s: &Session, id: u64, cmd: &str) -> Result<()> {
     Err(bad(cmd, format!("joint `{}` would have an offset, a value or a limit beyond ±1e9: give a smaller `to`", j.name)))
 }
 
-/// What another zero may not change: where every part stands, what the driven dimensions measure,
-/// and whether the design keeps to the limits its rules hold on an edit.
+/// What another zero may not change: which features and joints fail, where every part stands, what
+/// the driven dimensions measure, and whether the design keeps to the limits its rules hold on an
+/// edit.
 struct Standing {
+    /// The features that can't be built, and the joints in error or in conflict.
+    failing: BTreeSet<u64>,
+    loose: BTreeSet<u64>,
     /// By the occurrences that lead to the part: its name and its place.
     parts: BTreeMap<Vec<u64>, (String, solidcraft_doc::Mat)>,
     driven: BTreeMap<String, expr::Value>,
@@ -227,7 +235,38 @@ impl Standing {
             let name = s.doc.occurrences.iter().find(|o| o.id == *id).map(|o| o.name.clone()).unwrap_or_default();
             parts.insert(vec![0, *id], (name, *moved));
         }
-        Standing { parts, driven: s.model.state().driven_params(), within_limits: s.doc.check_edit_limits().is_ok() }
+        let failing = s.model.results.iter().filter(|r| FailedFeature::message(r).is_some()).map(|r| r.id).collect();
+        let issues = s.joint_issues();
+        let loose = issues.errors.keys().chain(issues.conflicts.keys()).copied().collect();
+        Standing { failing, loose, parts, driven: s.model.state().driven_params(), within_limits: s.doc.check_edit_limits().is_ok() }
+    }
+
+    /// The first feature that fails or joint that has lost its place with the new number, and not
+    /// before it. A joint that lost its origin leaves its part where it was, so no move shows it.
+    fn broken(&self, s: &Session, j: &joints::Joint, index: usize, rebuilt: &[DrivenFeature]) -> Option<String> {
+        let mut results = s.model.results.iter().filter(|r| !self.failing.contains(&r.id));
+        let feature = results.find_map(|r| Some(format!("`{}` can't be built: {}", r.name, FailedFeature::message(r)?)));
+        let issues = s.joint_issues();
+        let joint = || {
+            let mut new = issues.errors.iter().chain(&issues.conflicts).filter(|(id, _)| !self.loose.contains(*id));
+            new.find_map(|(id, why)| Some(format!("joint `{}` can't hold its part: {why}", s.doc.joint(*id)?.name)))
+        };
+        let what = feature.or_else(joint)?;
+        let angle = j.kind.is_angle(index);
+        let at = active_joint_values(&s.doc).get(&j.id).and_then(|q| q.get(index)).copied().unwrap_or(0.0);
+        let number = expr::round_reported(if angle { at.to_degrees() } else { at });
+        let unit = if angle { "deg" } else { "mm" };
+        let dof = j.kind.dofs().get(index).copied().unwrap_or("value");
+        let what = what.trim_end_matches('.');
+        let readers: Vec<String> = rebuilt.iter().take(8).map(|f| format!("`{}`", f.name)).collect();
+        let or = match j.value_param(index) {
+            Some(name) if !readers.is_empty() => format!(", or take `{name}` out of what reads it first ({})", readers.join(", ")),
+            _ => String::new(),
+        };
+        Some(format!(
+            "with {number} {unit} as the {dof} of joint `{}`, {what}. Nothing was changed: give this position another number (`to`){or}",
+            j.name
+        ))
     }
 
     /// What is not as it was once the evaluated design has another zero for value `index` of joint
@@ -236,6 +275,9 @@ impl Standing {
         let now = Standing::of(s);
         let j = s.doc.joint(id)?;
         let dof = j.kind.dofs().get(index).copied().unwrap_or("value");
+        if let Some(why) = self.broken(s, j, index, rebuilt) {
+            return Some(why);
+        }
         let moved = self.parts.iter().filter(|(path, (_, was))| now.parts.get(*path).is_none_or(|(_, at)| joints::placement_moved(was, at)));
         let new = now.parts.iter().filter(|(path, _)| !self.parts.contains_key(*path));
         let names: Vec<&str> = moved.chain(new).map(|(_, (name, _))| name.as_str()).collect();
