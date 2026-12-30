@@ -237,6 +237,15 @@ pub struct Unchecked {
     pub why: String,
 }
 
+/// Something a drawing's tolerances say twice or for nothing: no finding, as nothing in it is wrong.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct Advisory {
+    pub kind: super::annotation::AdvisoryKind,
+    pub sheet: String,
+    pub object: CheckedObject,
+    pub why: String,
+}
+
 /// What `drawing.check` returns.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct CheckResult {
@@ -250,6 +259,10 @@ pub struct CheckResult {
     /// What the rules for feature control frames couldn't judge (left out when there is none).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub unchecked: Vec<Unchecked>,
+    /// What the drawing's tolerances say twice or for nothing, though nothing in it is wrong (left out
+    /// when there is none).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub advisories: Vec<Advisory>,
     /// Each feature of the design, in timeline order. Not findings: a script reads the two apart.
     pub coverage: Vec<Coverage>,
     /// Each state found, with how many, in the schema's order.

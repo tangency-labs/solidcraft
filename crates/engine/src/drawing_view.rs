@@ -556,6 +556,11 @@ fn pose_key(pose: &Pose) -> (Vec<(u64, Vec<u64>)>, Option<StudyStep>) {
 }
 
 impl Choice {
+    /// The row of the design's table it draws, when that isn't the design as it is.
+    pub fn configuration(&self) -> Option<u64> {
+        self.configuration
+    }
+
     /// What saved view `view` draws, as it saves it. The key of the session it draws from is
     /// [`ViewSessions::choice`].
     pub fn of(view: &ResolvedView) -> Choice {

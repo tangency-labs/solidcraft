@@ -57,6 +57,7 @@ macro_rules! planned {
 
 pub mod also_export;
 pub(crate) mod annotation;
+mod annotation_advice;
 pub(crate) mod annotation_check;
 pub(crate) mod annotation_mode;
 mod annotation_review;

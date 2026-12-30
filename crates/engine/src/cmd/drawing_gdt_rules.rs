@@ -9,9 +9,12 @@
 
 use std::collections::BTreeMap;
 
-use cad_geom::affine::{line_plane_angle_deg, lines_angle_deg};
+use cad_geom::affine::{PARALLEL_ANGLE, directions_parallel, line_plane_angle_deg, lines_angle_deg};
 use solidcraft_doc::drawing::Drawing;
-use solidcraft_doc::drawing::dimension::{DimensionKind, ModelEdge, ModelFace, Reference, ReferencePart, ReferenceShape, Status};
+use solidcraft_doc::drawing::centre_line::LineEnds;
+use solidcraft_doc::drawing::dimension::{
+    CentreEnd, Dimension, DimensionKind, ModelEdge, ModelFace, ModelPoint, Reference, ReferencePart, ReferenceShape, Resolved, Status,
+};
 use solidcraft_doc::drawing::gdt::{Choices, Controls, FeatureFrame, axis_takes, choices};
 use solidcraft_doc::ids;
 use solidcraft_geom::PlaneGeom;
@@ -19,10 +22,12 @@ use solidcraft_geom::gdt::{Characteristic, Feature, Standard, ZoneShape};
 use solidcraft_kernel::api::Vec3;
 
 use super::annotation::{plane_now, standard_of};
+use super::annotation_advice::{DimensionEnd, Requirement, located, repeated};
 use super::annotation_rules::{self as rules, Asked, Datum, Element, RULES, SAME_ANGLE, Shape, Verdict, judge};
 use crate::Session;
 use crate::drawing_view::ViewSessions;
-use crate::schema::annotation::CheckKind;
+use crate::schema::annotation::{AdvisoryKind, CheckKind};
+use crate::schema::drawing_check::CheckedKind;
 use crate::schema::drawing_gdt::{ModelFrameResult, UnclearResult, standard_word};
 
 /// What `controls` of a drawing are of, told on their own view and found again by name on any other.
@@ -340,6 +345,168 @@ fn other_standard(standard: Standard, frame: &ModelFrameResult) -> String {
         frame.frame,
         frame.standard
     )
+}
+
+/// One end of a distance, told on its own view.
+#[derive(Clone)]
+enum DrawnEnd {
+    /// The centre of a round edge.
+    Centre(ModelEdge),
+    /// The flat faces there that are square to the distance.
+    Faces(Vec<ModelFace>),
+}
+
+/// What `point` is of, for a distance that runs along `way` in the design.
+fn end_at(on: &Session, point: &ModelPoint, way: Vec3) -> Option<DrawnEnd> {
+    let ModelPoint::Body(point) = point else { return None };
+    let mut edges = point.edges.iter().map(|name| ModelEdge {
+        body: point.body.clone(),
+        origin_feature: point.origin_feature,
+        name: name.clone(),
+        path: point.path.clone(),
+    });
+    if point.centre {
+        return edges.next().map(DrawnEnd::Centre);
+    }
+    let square = |(face, shape): (Option<ModelFace>, ReferenceShape)| match shape {
+        ReferenceShape::FlatFace(normal) if directions_parallel(normal.into(), way.into(), PARALLEL_ANGLE) => face,
+        _ => None,
+    };
+    let mut faces: Vec<ModelFace> = Vec::new();
+    for face in edges.flat_map(|edge| on.doc.edge_faces(&on.model, &edge)).filter_map(square) {
+        if !faces.contains(&face) {
+            faces.push(face);
+        }
+    }
+    Some(DrawnEnd::Faces(faces))
+}
+
+/// What the two ends of dimension `dimension` of `d`, as `read` on `on`, are measured to: `None` for
+/// another than a distance, and where an end is on nothing of the model.
+fn drawn_ends(on: &Session, d: &Drawing, dimension: &Dimension, read: &Resolved) -> Option<[DrawnEnd; 2]> {
+    use solidcraft_doc::drawing::measure::line_of;
+    let (a, b, direction) = match &dimension.kind {
+        DimensionKind::Linear { a, b, direction, .. } => (CentreEnd::Point(a.clone()), CentreEnd::Point(b.clone()), *direction),
+        DimensionKind::Centres { a, b, direction, .. } => (a.clone(), b.clone(), *direction),
+        _ => return None,
+    };
+    let [first, .., last] = *read.points.as_slice() else { return None };
+    let basis = d.resolve_view(dimension.view).ok()?.basis;
+    let way = basis.dir_to_world(line_of(&basis, first, last, direction).ok()?);
+    let end = |end: &CentreEnd| match end {
+        CentreEnd::Point(point) => end_at(on, point, way),
+        CentreEnd::Mark(id) => d.centre_marks.iter().find(|mark| mark.id == *id).map(|mark| DrawnEnd::Centre(mark.edge.clone())),
+        CentreEnd::LineEnd { line, end } => match &d.centre_lines.iter().find(|of| of.id == *line)?.runs {
+            LineEnds::Points { a, b } => end_at(on, if *end == 0 { a } else { b }, way),
+            LineEnds::Between { .. } => None,
+        },
+        CentreEnd::Edge(edge) => match of_edge(on, edge, Some(basis.normal())) {
+            Subject::Face(face) => Some(DrawnEnd::Faces(vec![face])),
+            _ => None,
+        },
+        CentreEnd::Line(_) | CentreEnd::Circle(_) => None,
+    };
+    Some([end(&a)?, end(&b)?])
+}
+
+/// The faces and edges `end` is on `on`'s model.
+fn found_end(on: &Session, end: &DrawnEnd) -> DimensionEnd {
+    match end {
+        DrawnEnd::Centre(edge) => DimensionEnd { centre: on.doc.round_part_of(&on.model, Reference::Edge(edge)), faces: Vec::new() },
+        DrawnEnd::Faces(faces) => {
+            let part = |face| on.doc.reference_shape(&on.model, Reference::Face(face)).map(|(part, _)| part);
+            DimensionEnd { centre: None, faces: faces.iter().filter_map(part).collect() }
+        }
+    }
+}
+
+/// Something a drawing says twice or for nothing ([`super::annotation_advice`]).
+pub(super) struct Advice {
+    pub kind: AdvisoryKind,
+    pub object: (CheckedKind, u64),
+    pub view: u64,
+    pub why: String,
+}
+
+/// What the frames, datum features and dimensions of `d` say twice or for nothing, by the rules of
+/// [`super::annotation_advice`]: of the dimensions and frames that `read`, asked with their kind, id and
+/// view, says the check reads. Views of one configuration are compared with each other, whichever sheet
+/// they are on, and never with those of another, where a face can have other tolerances.
+pub(super) fn advice(s: &Session, d: &Drawing, read: impl Fn(CheckedKind, u64, u64) -> bool) -> Vec<Advice> {
+    let mut out = Vec::new();
+    for datum in d.datum_features.iter().filter(|datum| d.frames_naming(&datum.letters).is_empty()) {
+        let why = format!("no frame on the drawing names datum {}", datum.letters);
+        out.push(Advice { kind: AdvisoryKind::UnusedDatum, object: (CheckedKind::DatumFeature, datum.id), view: datum.view, why });
+    }
+    let mut sessions = ViewSessions::new(s);
+    // By configuration, each told on its own view.
+    let mut frames: BTreeMap<Option<u64>, Vec<(&FeatureFrame, Subject)>> = BTreeMap::new();
+    for frame in d.feature_frames.iter().filter(|frame| d.check_frame(frame).is_ok()) {
+        let Ok(view) = d.resolve_view(frame.view) else { continue };
+        let configuration = sessions.choice(&view).configuration();
+        let Ok(on) = sessions.of(&view) else { continue };
+        if matches!(on.doc.resolve_controls(&on.model, d, &frame.controls).0, Status::Ok) {
+            frames.entry(configuration).or_default().push((frame, subject(on, d, frame.view, &frame.controls)));
+        }
+    }
+    if frames.is_empty() {
+        return out;
+    }
+    let toleranced = |dimension: &&Dimension| {
+        matches!(dimension.kind, DimensionKind::Linear { .. } | DimensionKind::Centres { .. })
+            && (dimension.tolerance.is_some() || dimension.tolerance_from.is_some())
+            && read(CheckedKind::Dimension, dimension.id, dimension.view)
+    };
+    let mut dimensions: BTreeMap<Option<u64>, Vec<(&Dimension, [DrawnEnd; 2])>> = BTreeMap::new();
+    for dimension in d.dimensions.iter().map(|dimension| &**dimension).filter(toleranced) {
+        let Ok(view) = d.resolve_view(dimension.view) else { continue };
+        let configuration = sessions.choice(&view).configuration();
+        let Ok(on) = sessions.of(&view) else { continue };
+        let Some(shown) = on.doc.resolve_dimensions(&on.model, d, &[dimension.id]).ok().and_then(|all| all.into_iter().next()) else { continue };
+        if shown.shows.tolerance.is_some()
+            && let Some(ends) = drawn_ends(on, d, dimension, &shown)
+        {
+            dimensions.entry(configuration).or_default().push((dimension, ends));
+        }
+    }
+    let standard = d.gdt_standard_in_use();
+    let datums = datums_of(&mut sessions, d);
+    for (configuration, frames) in frames {
+        let Some((first, _)) = frames.first() else { continue };
+        let on = sessions.of_view(d, first.view);
+        let known = known(on, &datums);
+        let name = |frame: &FeatureFrame| match frame.frame(standard).text() {
+            Ok(text) => format!("frame {} ({text})", ids::encode(frame.id)),
+            Err(_) => format!("frame {}", ids::encode(frame.id)),
+        };
+        let asked: Vec<Requirement> = frames
+            .iter()
+            .map(|(frame, subject)| Requirement {
+                frame: frame.id,
+                host: frame.view,
+                characteristic: frame.characteristic,
+                zone: &frame.zone,
+                references: &frame.datums,
+                filters: &[],
+                on: element(on, subject),
+                datums: rules::named(&known, frame.datums.iter().map(|datum| datum.identifier.as_str())),
+                name: name(frame),
+            })
+            .collect();
+        for (dimension, ends) in dimensions.remove(&configuration).unwrap_or_default() {
+            if let Some(why) = located(&asked, &ends.map(|end| found_end(on, &end))) {
+                let object = (CheckedKind::Dimension, dimension.id);
+                out.push(Advice { kind: AdvisoryKind::TolerancedLocation, object, view: dimension.view, why });
+            }
+        }
+        let mut repeated = repeated(&asked);
+        for (frame, _) in &frames {
+            if let Some(why) = repeated.remove(&frame.id).filter(|_| read(CheckedKind::FeatureFrame, frame.id, frame.view)) {
+                out.push(Advice { kind: AdvisoryKind::RepeatedControl, object: (CheckedKind::FeatureFrame, frame.id), view: frame.view, why });
+            }
+        }
+    }
+    out
 }
 
 /// The finding `drawing.check` lists for rule `kind`, by the name `annotation.check` gives it.

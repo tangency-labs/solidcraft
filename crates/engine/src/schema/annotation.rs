@@ -618,4 +618,34 @@ pub struct CheckResult {
     /// What the rules couldn't judge (left out when there is none).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub unchecked: Vec<UncheckedResult>,
+    /// What is said twice or for nothing, though nothing in it is wrong (left out when there is none).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub advisories: Vec<AdvisoryResult>,
+}
+
+/// What an advisory of `annotation.check` or `drawing.check` is about. A closed list, apart from the
+/// findings: nothing in one is wrong.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AdvisoryKind {
+    /// A distance with a tolerance of its own, from a datum to the centre of a hole or boss that a
+    /// position holds from that datum.
+    TolerancedLocation,
+    /// A datum feature whose letters no frame names.
+    UnusedDatum,
+    /// A frame that has no effect: another one asks the same of its feature, as tightly or tighter.
+    RepeatedControl,
+}
+
+/// One advisory of `annotation.check`, as a finding is given.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct AdvisoryResult {
+    pub kind: AdvisoryKind,
+    pub object: CheckedRecord,
+    pub plane: u64,
+    pub component: u64,
+    /// What is said twice or for nothing.
+    pub why: String,
+    /// What would tidy it, with the command that does it.
+    pub fix: String,
 }
