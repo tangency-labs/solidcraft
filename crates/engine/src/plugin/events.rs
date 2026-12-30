@@ -261,6 +261,10 @@ pub fn panel_shown(session: &mut Session, plugin: &str, panel: &str) {
             .map(|(_, folder)| folder)
             .ok_or_else(|| error("unknown installed plugin"))?;
         let mut package = with_installed(session, &folder, || read_package(&folder))?;
+        // As for the listeners: what runs by itself needs approval of this exact package.
+        if session.plugin_state.grants.get(plugin).and_then(|grants| grants.package_hash.as_deref()) != Some(package.approval.as_str()) {
+            return Ok(());
+        }
         let Some(runtime) = package.manifest.runtime.as_mut() else { return Ok(()) };
         let Some(entry) = runtime.ui.as_ref().and_then(|ui| ui.panel(panel)).and_then(|panel| panel.on_show.clone()) else {
             return Ok(());

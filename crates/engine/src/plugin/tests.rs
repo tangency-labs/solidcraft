@@ -2646,6 +2646,36 @@ mod native {
         assert!(session.plugin_panels()[0].visible);
     }
 
+    /// Opening a panel runs its entry only for a plugin the user approved: not once the approval is
+    /// revoked, nor for a package changed since, which the approval does not cover.
+    #[test]
+    fn panel_on_show_runs_nothing_without_an_approval_of_this_package() {
+        let fixture = panel_fixture();
+        let path = fixture.0.join("sample/plugin.json");
+        let mut manifest: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        manifest["capabilities"] = json!(["commands@0.2", "ui@0.1", "panel-on-show@0.1"]);
+        manifest["runtime"]["ui"]["panels"][0]["on_show"] = json!("make");
+        std::fs::write(&path, manifest.to_string()).unwrap();
+        let shown = |session: &mut Session| {
+            panel_shown(session, "sample", "jobs");
+            assert!(session.plugin_state.listener_failures.is_empty(), "{:?}", session.plugin_state.listener_failures);
+            let ran = !session.plugin_state.listener_data.is_empty();
+            session.merge_plugin_panel_data();
+            ran || session.plugin_panels().iter().any(|panel| !panel.data.values().is_empty())
+        };
+        let mut session = Session::default();
+        fixture.install(&mut session, json!({}));
+        sync_panels(&mut session);
+        session.execute("plugin.revoke", &json!({"id":"sample"})).unwrap();
+        assert!(!shown(&mut session), "revoked");
+        let changed = Grants { package_hash: Some("another package".into()), ..Default::default() };
+        session.plugin_state.grants.insert("sample".into(), changed);
+        assert!(!shown(&mut session), "approved for another package");
+        fixture.install(&mut session, json!({}));
+        sync_panels(&mut session);
+        assert!(shown(&mut session), "approved again");
+    }
+
     #[test]
     fn removed_panel_opening_hooks_clear_retained_failures() {
         for remove_panel in [false, true] {

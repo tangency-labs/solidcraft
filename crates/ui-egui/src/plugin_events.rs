@@ -192,13 +192,12 @@ fn open_plugins(app: &SolveApp) -> std::collections::BTreeSet<String> {
     open
 }
 
-fn completed(app: &mut SolveApp, mut job: Job, mut state: AppState) {
+fn completed(app: &mut SolveApp, job: Job, mut state: AppState) {
     if job.uid != app.session.uid {
         return;
     }
-    // The worker delivered these openings even when its output is stale.
-    // Retry design and link invalidations without invoking an opening twice.
-    job.notification.panels.clear();
+    // An answer that is out of date is dropped whole, so each retry below keeps the openings
+    // too: an opening entry only reads, and running it again fills the panel it was asked for.
     let token = Some(app.session.design_token());
     if job.notification.token != token {
         // A modelling edit also supersedes a links-only result. Carry its links to the
@@ -390,12 +389,34 @@ fn tick_with_spawner(
 mod tests {
     use super::*;
 
+    /// Openings are let go only once the worker's answer is taken over.
     #[test]
-    fn stale_completed_worker_does_not_retry_opening_hooks() {
+    fn a_completed_worker_lets_go_of_its_opening_hooks() {
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         observe(&mut app);
         let mut notification = app.plugins.events.take_notification(0.2).unwrap();
+        notification.token = Some(app.session.design_token());
         notification.panels.insert(("sample".into(), "jobs".into()));
+        let state = app.session.scratch().plugin_state;
+        let (_, done) = mpsc::channel();
+        let job = Job {
+            uid: app.session.uid,
+            notification,
+            link_snapshot: app.session.plugin_state.link_changes.clone(),
+            panels: app.session.plugin_state.panels.clone(),
+            done,
+        };
+        completed(&mut app, job, state);
+        assert!(app.plugins.events.take_notification(1.0).is_none(), "nothing is left to ask for");
+    }
+
+    #[test]
+    fn stale_completed_worker_retries_its_opening_hooks() {
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        observe(&mut app);
+        let mut notification = app.plugins.events.take_notification(0.2).unwrap();
+        let opening = ("sample".to_owned(), "jobs".to_owned());
+        notification.panels.insert(opening.clone());
         let state = app.session.scratch().plugin_state;
         let (_, done) = mpsc::channel();
         let job = Job {
@@ -410,7 +431,7 @@ mod tests {
         let retry = app.plugins.events.take_notification(1.0).unwrap();
         assert!(retry.design_changed, "the design invalidation still retries");
         assert_eq!(retry.token, Some(app.session.design_token()));
-        assert!(retry.panels.is_empty(), "a completed opening must not be delivered again");
+        assert!(retry.panels.contains(&opening), "the dropped answer is asked for again");
     }
 
     #[test]
