@@ -121,6 +121,7 @@ fn strict_keeps_todays_errors() {
         ("sketch.point", json!({"point": "x:l1:1,1"})),
         ("sketch.point", json!({"point": "x:l1+l1:5,0"})),
         ("sketch.point", json!({"point": "vertex:1,2"})),
+        ("sketch.point", json!({"point": "on_edge:1,2"})),
         ("sketch.point", json!({"point": [1, 2], "id": "a|b"})),
         ("sketch.circle.center", json!({"center": [0, 0]})),
         ("sketch.circle.center", json!({"center": [0, 0], "radius": true})),
@@ -319,6 +320,7 @@ fn wrong_typed_keys_are_reported() {
     assert_eq!(message("sketch.circle.center", json!({"center": [0, 0], "radius": 1, "through": {"vertex": [1, 2, 3]}})), None);
     assert_eq!(message("sketch.point", json!({"point": {"on_edge": [1, 2, 3]}})), None);
     assert_eq!(message("sketch.point", json!({"point": "vertex:1,2,3"})), None);
+    assert_eq!(message("sketch.point", json!({"point": "on_edge:1,2,3"})), None);
     assert_eq!(message("sketch.line", json!({"points": [{"vertex": [1, 2, 3]}, {"on_edge": [1, 2, 3]}]})), None);
 }
 
@@ -462,6 +464,7 @@ fn rectangle_corners_take_snaps() {
         json!("on:l1:1,2"),
         json!("x:l1+l2:1,2"),
         json!("vertex:1,2,3"),
+        json!("on_edge:1,2,3"),
         json!({"vertex": [1, 2, 3]}),
         json!({"on_edge": [1, 2, 3]}),
     ];
@@ -469,7 +472,15 @@ fn rectangle_corners_take_snaps() {
         assert!(two(good.clone()).is_empty(), "{good}: {:?}", two(good.clone()).first().map(|i| &i.message));
         assert!(center(good.clone()).is_empty(), "{good}: {:?}", center(good.clone()).first().map(|i| &i.message));
     }
-    for bad in [json!("on:l1:abc"), json!("on:l1"), json!("vertex:1,2"), json!({"vertex": [1, 2]}), json!("l1.end"), json!({"ref": "l1.end"})] {
+    for bad in [
+        json!("on:l1:abc"),
+        json!("on:l1"),
+        json!("vertex:1,2"),
+        json!("on_edge:1,2"),
+        json!({"vertex": [1, 2]}),
+        json!("l1.end"),
+        json!({"ref": "l1.end"}),
+    ] {
         assert_eq!(two(bad.clone()).len(), 1, "{bad}");
         assert_eq!(center(bad.clone()).len(), 1, "{bad}");
     }

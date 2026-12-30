@@ -213,6 +213,11 @@ macro_rules! unpaged_preferences {
             /// Palette and kept for the next sketch; no Preferences page shows or resets it. Off (the
             /// default): picks are as they always were.
             sketch_picks_inside_only: bool = false;
+            /// While drawing, a sketch point near a model edge under the cursor lands on it, and the edge is
+            /// projected into the sketch to hold the point there (#25242). A drawing mode, set in the
+            /// Sketch Palette beside Snap and kept for the next sketch; no Preferences page shows or resets
+            /// it. Off (the default): only an edge's ends and middle take a snap.
+            sketch_snap_to_model_edges: bool = false;
             /// While drawing, a sketch point snaps to a shown point-cloud sample near the cursor, projected
             /// straight onto the sketch plane (#14352). A drawing mode, set in the Sketch Palette beside
             /// Snap while a sketch is open and kept for the next sketch; no Preferences page shows or

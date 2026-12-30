@@ -1133,6 +1133,55 @@ fn external_sketch_snap_arg(
     Some(format!("sketch:{src_sketch}:p:{src_pid}"))
 }
 
+/// The point of a model edge under the cursor, when the Sketch Palette's Snap to model edges is on
+/// (#25242): where it projects onto the sketch plane, and the `"on_edge:x,y,z"` with which the
+/// drawing command projects the edge and holds the point on it. A line from `prev` that is within
+/// `tol` of level or plumb there meets a straight edge exactly level or plumb. None: no edge there
+/// that this sketch can read, or one seen end-on, which projects to a single point.
+fn model_edge_snap(app: &SolveApp, hits: &[Hit], plane: &cad_values::Plane, prev: Option<Vec2>, tol: f64) -> Option<(Vec2, String)> {
+    if !app.preferences.sketch_snap_to_model_edges || NO_CLOUD_SNAP.with(Cell::get) || app.tool.as_ref().is_some_and(|t| t.kind == Kind::Dimension) {
+        return None;
+    }
+    let (body, index, point) = hits.iter().find_map(|h| match h {
+        Hit::Edge { body, index, point, .. } => Some((body, *index, *point)),
+        _ => None,
+    })?;
+    if !app.session.can_link_sketch_edge(body, point) {
+        return None;
+    }
+    let near = plane.to_local(point);
+    let mut at = (near, point);
+    let st = crate::open_meshing::session_world(&app.session);
+    if let Some(b) = st.body(body)
+        && let Some(line) = b.body.edge_line(index)
+    {
+        let (first, last) = (line.start, line.end);
+        let (a, along) = (plane.to_local(first), plane.to_local(last) - plane.to_local(first));
+        if along.len() <= 1e-6 {
+            return None;
+        }
+        let axis = prev.and_then(|pr| {
+            let (dx, dy) = ((near.x - pr.x).abs(), (near.y - pr.y).abs());
+            match () {
+                () if dy < tol && dx > tol => Some((pr, Vec2::X)),
+                () if dx < tol && dy > tol => Some((pr, Vec2::Y)),
+                () => None,
+            }
+        });
+        if let Some((pr, dir)) = axis
+            && let Some(q) = solidcraft_engine::sketch::intersect_infinite_lines(pr, dir, a, along)
+            && q.dist(near) <= tol * 1.4
+        {
+            let t = (q - a).dot(along) / along.dot(along);
+            if (0.0..=1.0).contains(&t) {
+                at = (q, first + (last - first) * t);
+            }
+        }
+    }
+    let (q, w) = at;
+    Some((q, format!("on_edge:{},{},{}", w.x, w.y, w.z)))
+}
+
 /// Snap a cursor point on the sketch plane to what is inferred while drawing: a crossing of
 /// two curves, a line's midpoint, or alignment (horizontal/vertical) with the previous point
 /// of the tool. None: nothing near, use the grid.
@@ -1420,6 +1469,18 @@ pub fn refine_snap(
                 best_on = Some((d, i, c.id.clone(), q));
             }
         }
+    }
+
+    if best_on.is_none()
+        && free
+        && !mid_only
+        && let Some((q, arg)) = model_edge_snap(app, &hits, plane, prev.filter(|_| line_tool), tol)
+    {
+        let mut state = SnapState::new(q);
+        state.push_label("On");
+        state.push_point(q);
+        add_constraints_at_point(sk, prev, &targets, line_tool, mid_only, align_points, true, q, &mut state, &mut lined);
+        return finish(state, lined, Some(arg));
     }
 
     let axis_from_prev = (!mid_only && line_tool).then_some(prev).flatten().and_then(|pr| {

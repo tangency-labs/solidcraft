@@ -124,6 +124,16 @@ ending the sketch clears the references. **Center and midpoint alignment guides*
 guides off, which also leaves the cursor unmoved; the configured snap-suppression modifier
 does the same for that gesture.
 
+### Snapping to the model's edges
+
+Under **Snap** in the Sketch Palette, **Snap to model edges** is off until you turn it on, and stays
+as you leave it for the next sketch. With it on, a drawing tool's point near an edge of any visible
+body lands on that edge, not only on its ends and middle. The edge is projected into the sketch, and
+a point-on-curve constraint holds the point on it; undo takes both back in one step. An edge whose
+projection is in the sketch already is not projected again. A line that is close to horizontal or
+vertical meets a straight edge exactly level or plumb. Scripts pass `"on_edge:x,y,z"`, a place on
+the edge in millimetres, as a point.
+
 ### Choosing the snap
 
 Where several curves and points lie close together, a drawing tool snaps to one of them by

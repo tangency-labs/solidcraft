@@ -5,9 +5,9 @@
 //! dimensions, constraints, projected geometry, construction geometry, 3D sketch); the sketch's
 //! degrees of freedom. Finish Sketch sits at the bottom unless a pen has been detected; then
 //! Done leaves the running tool, and Finish Sketch stays on the ribbon. Toggles run `sketch.options`, line types
-//! `sketch.construction` / `sketch.centerline`. Under Snap, in a design with a point cloud,
-//! Snap to point clouds is a drawing mode kept as a preference (`sketch_snap_to_point_clouds`,
-//! #14352), not with the sketch.
+//! `sketch.construction` / `sketch.centerline`. Under Snap, Snap to model edges is a drawing mode kept
+//! as a preference (`sketch_snap_to_model_edges`, #25242), and so is, in a design with a point cloud,
+//! Snap to point clouds (`sketch_snap_to_point_clouds`, #14352); neither is saved with the sketch.
 //!
 //! The line type is also a drawing mode: with nothing selected, Construction (or X) makes what
 //! is drawn next construction geometry until it is switched back.
@@ -674,7 +674,9 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     // palette is as tall as before for every other design.
     let has_clouds = !app.session.doc.point_clouds.is_empty();
     let cloud_snap = app.preferences.sketch_snap_to_point_clouds;
+    let edge_snap = app.preferences.sketch_snap_to_model_edges;
     let mut cloud_snap_clicked = false;
+    let mut edge_snap_clicked = false;
     let selected_only = app.ui.constraint_glyphs_selected_only;
     let mut toggle_selected_only = false;
     // Pick only this sketch (#29459): kept for the next sketch, like the snap modes above.
@@ -967,6 +969,9 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
             {
                 set = Some((key.to_string(), !shown(key)));
             }
+            if key == "snap" {
+                edge_snap_clicked = crate::ui_kit::checkbox_row(ui, "snap_to_model_edges", tr!("ui.palette_snap_to_model_edges"), edge_snap);
+            }
             if key == "snap" && has_clouds {
                 cloud_snap_clicked = crate::ui_kit::checkbox_row(ui, "snap_to_point_clouds", tr!("ui.palette_snap_to_point_clouds"), cloud_snap);
             }
@@ -1115,6 +1120,9 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     });
     if set.is_none() && slice_changed {
         set = Some(("slice".into(), !opts.slice));
+    }
+    if edge_snap_clicked {
+        app.preferences.sketch_snap_to_model_edges = !edge_snap;
     }
     if cloud_snap_clicked {
         app.preferences.sketch_snap_to_point_clouds = !cloud_snap;

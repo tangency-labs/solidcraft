@@ -1050,6 +1050,7 @@ fn point_forms_match_the_point_readers() {
         json!(""),
         json!("mid:l1"),
         json!("vertex:1,2,3"),
+        json!("on_edge:1,2,3"),
         json!({"ref": "l1.end"}),
         json!({"ref": 5}),
         json!({"ref": 5, "at": [1, 2]}),

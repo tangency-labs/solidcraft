@@ -170,7 +170,7 @@ pub fn rejoin(app: &SolveApp, t: &mut Tool) {
 
 /// A drawing snap has no point id until the command materializes it. Keep its picked position
 /// while its source curves remain, including when Undo returns to the start of the chain.
-/// Model-vertex snaps are resolved by the drawing command, not by the sketch's point lookup.
+/// Model vertex and edge snaps are resolved by the drawing command, not by the sketch's point lookup.
 pub(crate) fn chain_point(sketch: &Sketch, id: &str, picked: Vec2) -> Option<Vec2> {
     if let Some(point) = sketch.resolve_point(id).and_then(|p| sketch.point(p)) {
         return Some(point);
@@ -185,7 +185,7 @@ pub(crate) fn chain_point(sketch: &Sketch, id: &str, picked: Vec2) -> Option<Vec
         let (a, b) = curves.split_once('+')?;
         sketch.curve_index(a).is_some() && sketch.curve_index(b).is_some()
     } else {
-        id.starts_with("vertex:") || id.starts_with("sketch:")
+        ["vertex:", "on_edge:", "sketch:"].iter().any(|k| id.starts_with(k))
     };
     exists.then_some(picked)
 }

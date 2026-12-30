@@ -628,6 +628,10 @@ fn check_link_source(s: &Session, id: u64, src: &LinkSource, cmd: &str) -> Resul
 /// Named picks go through `body_point`, which expects the owner's frame. A face sketch
 /// can remain attached to a different placement when the active occurrence changes.
 fn check_vertex_snap(s: &Session, id: u64, body: &str, point: Vec3, cmd: &str) -> Result<()> {
+    check_snap(s, id, body, point, cmd, |body, at| LinkSource::Vertex { body, at })
+}
+
+fn check_snap(s: &Session, id: u64, body: &str, point: Vec3, cmd: &str, source: impl Fn(String, Vec3) -> LinkSource) -> Result<()> {
     if s.sketch_restore_marker().is_some() || s.doc.features.last().is_some_and(|f| f.id == id) {
         return Ok(());
     }
@@ -637,8 +641,7 @@ fn check_vertex_snap(s: &Session, id: u64, body: &str, point: Vec3, cmd: &str) -
         world_to_sketch(s, &s.doc, id)
     };
     let at = frame.map_or(point, |frame| solidcraft_doc::apply_point(&frame, point));
-    let src = LinkSource::Vertex { body: body.into(), at };
-    projection_body(s, id, &src, body, None, cmd)?;
+    projection_body(s, id, &source(body.into(), at), body, None, cmd)?;
     Ok(())
 }
 
@@ -648,6 +651,13 @@ impl Session {
     pub fn can_link_sketch_vertex(&self, body: &str, point: Vec3) -> bool {
         let Some(id) = self.active_sketch else { return true };
         check_vertex_snap(self, id, body, point, "sketch.project").is_ok()
+    }
+
+    /// Whether snapping to the edge of `body` at `point` can project it into the open sketch, as
+    /// [`Self::can_link_sketch_vertex`] says for a vertex.
+    pub fn can_link_sketch_edge(&self, body: &str, point: Vec3) -> bool {
+        let Some(id) = self.active_sketch else { return true };
+        check_snap(self, id, body, point, "sketch.project", |body, at| LinkSource::Edge { body, at }).is_ok()
     }
 }
 
@@ -2240,7 +2250,8 @@ fn curve_intersection_arg(v: &Value, cmd: &str) -> Result<Option<(String, String
 
 /// Point arguments that snap to model geometry while drawing, rewritten to sketch point ids:
 /// `{"vertex": [x,y,z]}` projects the vertex (a linked point); `{"on_edge": [x,y,z]}` projects
-/// the edge and makes a free point on it (coincident with the projection); `"mid:<line>"`
+/// the edge, unless the sketch has its projection already, and makes a free point on it
+/// (coincident with the projection; `"on_edge:x,y,z"` is the text form); `"mid:<line>"`
 /// makes a point held at the line's midpoint; `"x:<a>+<b>:x,y"` makes a point at the crossing of
 /// two lines, circles or arcs (and `"vertex:x,y,z"` is the vertex form). Everything else is left
 /// as it is. The links are added to the active sketch in the session's document.
@@ -2267,7 +2278,7 @@ pub(super) fn snap_points(s: &mut Session, p: &Value, cmd: &str) -> Result<Value
             return Err(bad(cmd, "not supported yet: automatic snap or projection in a sheet sketch; use a 2D point or exact local point id"));
         }
         let (vertex, edge) = (v.get("vertex").and_then(vec3), v.get("on_edge").and_then(vec3));
-        // String forms from interactive snapping: "vertex:x,y,z", "mid:<line>", and
+        // String forms from interactive snapping: "vertex:x,y,z", "on_edge:x,y,z", "mid:<line>", and
         // "sketch:<id>:p:<point>" / "sketch:<id>:mid:<curve>".
         let ext_sketch = v.as_str().and_then(|t| t.strip_prefix("sketch:")).and_then(|t| {
             let (sk_id, tail) = t.split_once(':')?;
@@ -2279,15 +2290,16 @@ pub(super) fn snap_points(s: &mut Session, p: &Value, cmd: &str) -> Result<Value
                 Some((sk_id, false, cid.to_string()))
             }
         });
-        let vertex = vertex.or_else(|| {
-            let t = v.as_str()?.strip_prefix("vertex:")?;
+        let place = |prefix: &str| {
+            let t = v.as_str()?.strip_prefix(prefix)?;
             let n: Vec<f64> = t.split(',').filter_map(|x| x.trim().parse().ok()).collect();
             match n[..] {
                 [x, y, z] if x.is_finite() && y.is_finite() && z.is_finite() => Some(Vec3::new(x, y, z)),
                 _ => None,
             }
-        });
-        let edge = edge.map(in_sketch_frame);
+        };
+        let vertex = vertex.or_else(|| place("vertex:"));
+        let edge = edge.or_else(|| place("on_edge:")).map(in_sketch_frame);
         let mid = v.as_str().and_then(|x| x.strip_prefix("mid:")).map(str::to_string);
         // "on:<curve>:x,y": a point on a curve of the sketch near x,y.
         let on = v.as_str().and_then(|x| x.strip_prefix("on:")).and_then(|t| {
@@ -2393,11 +2405,24 @@ pub(super) fn snap_points(s: &mut Session, p: &Value, cmd: &str) -> Result<Value
             }
             let (src, placement) = pick(s, d, id, sk, &picked, cmd, false, PickedIn::Sketch)?;
             check_link_source(s, id, &LinkSource::Edge { body, at }, cmd)?;
-            let l = add_link(s, d, id, sk, LinkKind::Project, src, placement).map_err(|e| bad(cmd, format!("edge: {e}")))?;
+            // An edge whose projection is in the sketch already is not projected again.
+            let links =
+                match add_link_unless_present(s, d, id, sk, LinkKind::Project, src, placement, true).map_err(|e| bad(cmd, format!("edge: {e}")))? {
+                    Added::Link(l, _) => vec![l],
+                    Added::Present(links) => links,
+                    Added::NoTrace(e) => return Err(e),
+                };
             let before = s.model.state_before(id);
             let plane = sketch_plane(d, id, &*state_for_sketch(s, d, id, &before, &[])?)?;
-            let q = plane.to_local(at);
-            let ci = sk.link_curves(&l).first().copied().ok_or_else(|| bad(cmd, "the edge projects to a point"))?;
+            let near = plane.to_local(at);
+            // The point goes on the curve itself: a pick lies on the edge as it is displayed.
+            let foot = |ci: usize| sk.shape(ci).map_or(near, |shape| shape.project(near));
+            let (ci, q) = links
+                .iter()
+                .flat_map(|l| sk.link_curves(l))
+                .map(|ci| (ci, foot(ci)))
+                .min_by(|(_, a), (_, b)| a.dist(near).total_cmp(&b.dist(near)))
+                .ok_or_else(|| bad(cmd, "the edge projects to a point"))?;
             let pi = sk.add_point(q, None)?;
             sk.add_constraint(ConstraintKind::PointOnCurve { p: pi, c: ci }, None)?;
             sk.points.get(pi).map(|q| q.id.clone()).unwrap_or_default()

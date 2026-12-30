@@ -2241,6 +2241,60 @@ fn drawing_on_a_model_vertex_projects_it() {
     assert!(si["constraints"].as_array().unwrap().iter().any(|c| c["type"] == "point_on_curve"), "{si}");
 }
 
+/// #25242: the text form a click passes, `"on_edge:x,y,z"`, does what `{"on_edge": [x, y, z]}`
+/// does, for a line's end, a point and a rectangle's corner. A second point on the same edge uses
+/// the projection that is there, and one undo takes a point and its projection back.
+#[test]
+fn a_click_on_a_model_edge_projects_it_once_and_holds_the_point() {
+    let mut s = Session::default();
+    box_part(&mut s);
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let empty = inspect(&mut s);
+    let held = |si: &Value| si["constraints"].as_array().unwrap().iter().filter(|c| c["type"] == "point_on_curve").count();
+    let r = run(&mut s, "sketch.line", json!({"points": ["on_edge:40,12,20", [60, 12]]}));
+    let l = ids(&r["curves"])[0].clone();
+    let si = inspect(&mut s);
+    assert_eq!((linked_curves(&si).len(), held(&si)), (1, 1), "{si}");
+    let start = si["curves"].as_array().unwrap().iter().find(|c| c["id"] == l).unwrap()["start"].clone();
+    let p = si["points"].as_array().unwrap().iter().find(|p| p["id"] == start).unwrap();
+    assert!((p["at"][0].as_f64().unwrap() - 40.0).abs() < 1e-9 && (p["at"][1].as_f64().unwrap() - 12.0).abs() < 1e-9, "{p}");
+    run(&mut s, "edit.undo", json!({}));
+    let si = inspect(&mut s);
+    assert_eq!((&si["curves"], &si["points"], &si["constraints"]), (&empty["curves"], &empty["points"], &empty["constraints"]), "one step");
+    run(&mut s, "edit.redo", json!({}));
+    // The same edge again, by a point and by a rectangle's corner.
+    run(&mut s, "sketch.point", json!({"point": "on_edge:40,20,20"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": "on_edge:40,5,20", "p1": [70, 9]}));
+    let si = inspect(&mut s);
+    assert_eq!((linked_curves(&si).len(), held(&si)), (1, 3), "{si}");
+    // The part grows: the edge moves, and the three points go with it.
+    run(&mut s, "parameters.change", json!({"name": "width", "expression": "45 mm"}));
+    let si = inspect(&mut s);
+    let p = si["points"].as_array().unwrap().iter().find(|p| p["id"] == start).unwrap();
+    assert!((p["at"][0].as_f64().unwrap() - 45.0).abs() < 1e-6, "{p}");
+    // Text that is no place is refused, and an edge seen end-on has no curve to be on.
+    let points = si["points"].as_array().unwrap().len();
+    for bad in ["on_edge:40,12", "on_edge:a,b,c", "on_edge:45,0,10"] {
+        assert!(s.execute("sketch.point", &json!({"point": bad})).is_err(), "{bad}");
+    }
+    assert_eq!(inspect(&mut s)["points"].as_array().unwrap().len(), points, "nothing made");
+}
+
+/// A click lies on a round edge as it is displayed, a chord a little inside the circle: the point
+/// goes on the projected circle itself (#25242).
+#[test]
+fn a_click_on_a_round_model_edge_lands_on_the_circle() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"diameter": 40, "height": 10}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let place = [19.95 * 0.5_f64.cos(), 19.95 * 0.5_f64.sin()];
+    let made = run(&mut s, "sketch.point", json!({"point": format!("on_edge:{},{},10", place[0], place[1])}))["point"].clone();
+    let si = inspect(&mut s);
+    let p = si["points"].as_array().unwrap().iter().find(|p| p["id"] == made).unwrap();
+    let (x, y) = (p["at"][0].as_f64().unwrap(), p["at"][1].as_f64().unwrap());
+    assert!((x.hypot(y) - 20.0).abs() < 1e-9 && (y.atan2(x) - 0.5).abs() < 1e-6, "{p}");
+}
+
 /// A model vertex or edge snapped to while drawing in a sketch of a moved and turned part, or
 /// given as a constraint's operand there, is picked where the world shows it, as
 /// `sketch.project`'s references are: it lands on that corner and that edge. They used to be
