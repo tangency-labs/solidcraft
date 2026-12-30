@@ -465,12 +465,20 @@ fn a_converted_solid_follows_its_meshs_new_name_until_it_has_its_own() {
         if own {
             run(&mut s, "body.rename", json!({"body":"Mesh","name":"lid"}));
         }
+        let name = if own { "lid" } else { "Mesh" };
+        let volume = run(&mut s, "measurement.add", json!({"value":"volume","items":[{"type":"body","body":name}]}));
         run(&mut s, "timeline.rollback", json!({"position":1}));
         assert!(s.model.state().body("Mesh").unwrap().body.is_mesh());
         run(&mut s, "body.rename", json!({"body":"Mesh","name":"block"}));
         run(&mut s, "timeline.roll_to_end", json!({}));
         assert_no_errors(&s);
-        assert_eq!(body_names(&s), [if own { "lid" } else { "block" }]);
+        let expected = if own { "lid" } else { "block" };
+        assert_eq!(body_names(&s), [expected]);
+        let rows = run(&mut s, "measurement.list", json!({}));
+        let row = &rows["measurements"][0];
+        assert_eq!(row["state"], "ok", "{row}");
+        assert_eq!(row["items"][0]["body"], expected);
+        assert_eq!(row["mm3"], volume["mm3"]);
     }
 }
 

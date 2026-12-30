@@ -69,6 +69,17 @@ impl Timeline {
         Timeline { made, steps }
     }
 
+    /// An active transfer already moved the selected placement's reference to its destination.
+    /// A reference still at the source belongs to a sibling, even if it is now the only one.
+    pub(super) fn transferred_from(&self, s: &Session, component: u64, name: &str, maker: u64) -> bool {
+        self.steps.iter().any(|step| {
+            matches!(s.doc.feature(step.feature).map(|f| &f.kind),
+                Some(FeatureKind::BodyTransfer { from, bodies, .. })
+                    if *from == component && bodies.iter().any(|body| body.0 == name)
+                        && find(&step.before, (name, maker)).is_some())
+        })
+    }
+
     /// The body `maker` made under `name`, as the timeline leaves it.
     pub(super) fn now(&self, name: &str, maker: u64) -> BodyNow {
         self.follow((name, maker), moved)

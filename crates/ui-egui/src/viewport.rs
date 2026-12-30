@@ -11742,6 +11742,7 @@ fn brush_face_hover(app: &SolveApp) -> bool {
 
 fn highlighted_cow(app: &SolveApp) -> std::borrow::Cow<'_, [Sel]> {
     if app.dialog.is_none()
+        && app.tree.picked_measurement.is_none()
         && app.tree.redefine.is_none()
         && app.viewport.text_drag.is_none()
         && crate::joint_handles::began_on(app).is_none()

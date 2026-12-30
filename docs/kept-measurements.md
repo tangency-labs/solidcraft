@@ -10,13 +10,19 @@ The button is off where the design has no lasting way back to what was picked, a
 
 Under the results, **Kept** lists every kept measurement of the design with its value in the design's units:
 
-- **Updating** while it is measured. The list measures after the rebuild, beside the window's thread, and only while it is open. An old number never shows in the meantime.
+- **Updating** while it is measured. The list updates after a rebuild while the list or the Measurements folder is open. It runs in the background on desktop and on the window thread on the web. An old number never shows in the meantime.
 - **About** before a number that was read off the display mesh (`exact` is `false`).
 - **Not now**, **Lost** or **Not measured** in place of a number, with the reason under the row.
 
-A click on a row lights the faces, edges and bodies it measures and offers its name to change and **Pick again**. That clears the window's picks, except for what is left of a measurement that misses something. Pick what it is to measure, then press **Use these picks**. The cross at the end of a row deletes the measurement. Each of these runs the command below, so it is one undo step.
+Click a row to highlight its references and see the name and **Pick again** controls. Selecting a row or starting **Pick again** adds no undo step. If a reference is missing, the picks that still work stay selected. Otherwise the picks clear. Choose the new references and press **Use these picks** to save them. The cross at the end of a row deletes the measurement. Each saved rename, change of references or deletion takes one undo step.
 
 A measurement of a whole body comes from the command: Measure picks no bodies, so it can't be picked again there.
+
+## In the Browser
+
+Open **Measurements** to see each saved name, quantity and current value or state with Measure closed. Click a row to highlight its references. The Browser and **Kept** select the same measurement, even when two placements have measurements with the same name.
+
+Double-click a row or press F2 to open its name and **Pick again** in Measure. With Measure closed, select a row and press Delete to remove just that measurement. Undo restores it. You can also edit or delete a measurement from its row menu. When both lists are closed, the selection and highlight clear and measurements stop updating until you open either list again.
 
 ## Commands
 
@@ -77,8 +83,8 @@ They are looked up in the body's own component, then measured in the placement t
 
 `measurements` in the design, only when there are any: the `id`, the `name`, the `value` and the `items` with their body, the feature that made it, the lasting name, the point picked (where the feature that made the body put it, in the body's own coordinates), the active configuration and the placement. At most 1,000 a design.
 
-Nothing is measured while the design is edited, only when `measurement.list` is called (the open list in Measure calls it), and then only what has changed or moved since the last call. A volume and a number read off the display mesh are measured each time.
+Adding a measurement or replacing its references checks that the picks give a reading before saving them. A rename also returns the current reading or state, even for a lost measurement. The open list in Measure and the expanded Measurements folder share one call to `measurement.list`. Exact readings can be reused while the picks and geometry stay the same. Volumes and readings from the display mesh are measured each time.
 
 ## Tests
 
-`crates/engine/src/cmd/markups_tests.rs`, beside the markups that share the lookup, and `crates/ui-egui/src/measurement_ui_tests.rs` for the Measure window. Links are tested in `crates/engine/src/cmd/component_extract.rs` and `component_link_tree_tests.rs`, measuring beside the window in `crates/ui-egui/src/control_job.rs`.
+`crates/engine/src/cmd/markups_tests.rs`, beside the markups that share the lookup, and `crates/ui-egui/src/measurement_ui_tests.rs` for the Measure window and the Browser. Links are tested in `crates/engine/src/cmd/component_extract.rs` and `component_link_tree_tests.rs`, measuring beside the window in `crates/ui-egui/src/control_job.rs`.

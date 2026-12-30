@@ -4416,6 +4416,7 @@ fn apply_feature_body_renames(
             && let Some(stored) = f.body_names.first_mut()
             && *stored == body.0
         {
+            measured.push((f.id, stored.clone(), target.clone()));
             stored.clone_from(target);
         }
         if first_ref.values().all(|from| *from <= i) {

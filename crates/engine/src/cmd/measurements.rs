@@ -5,11 +5,10 @@
 //! code ([`super::markups::stand`]): by the lasting name, then the point picked, with exact
 //! geometry. It looks in the bodies as their own components have them, so a moved component keeps
 //! its measurements, and then takes the placement it was picked in, so two placements of one
-//! component stay two things. The numbers are `inspect.measure`'s. Nothing is measured until
-//! `measurement.list` asks, so the measurements cost an edit nothing, and it measures again only
-//! what changed or moved ([`MeasuredCache`]).
+//! component stay two things. The numbers are `inspect.measure`'s. Adding or editing a measurement
+//! reads its row. Other design edits leave the work to `measurement.list` ([`MeasuredCache`]).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use serde_json::{Value, json};
@@ -132,6 +131,7 @@ impl Scene {
         let mut there = all().filter(|p| moved(p) && Some(shared(p)) == most);
         if let (Some(found), None) = (there.next(), there.next())
             && item.path.get(shared(found)..).is_some_and(|rest| the_only_way(s, rest))
+            && !self.timeline.transferred_from(s, item.component, &item.body, item.maker)
         {
             return Ok(found);
         }
@@ -179,6 +179,12 @@ struct Spot<'a> {
 
 /// Find `item` in the model as it is now, or say why it can't be.
 fn find<'a>(s: &Session, scene: &'a Scene, item: &MeasuredItem) -> std::result::Result<Spot<'a>, (State, String)> {
+    if item.deferred.is_some() && s.doc.links.get(&item.component).is_some_and(|link| link.feature == item.maker) {
+        return Err((State::NotNow, format!("the body `{}` is not available in the linked design now", item.body)));
+    }
+    if item.deferred.is_some() {
+        return Err((State::Lost, format!("the link that supplied `{}` no longer exists", item.body)));
+    }
     let body = scene.timeline.now(&item.body, item.maker);
     let anchor =
         anchor(item, &body.name, body.maker).ok_or_else(|| (State::Unchecked, format!("what was picked on `{}` can't be read", item.body)))?;
@@ -259,12 +265,38 @@ pub(super) struct Stood {
 
 /// Where each item of the kept measurements stands, in their order (`None`: it does not now).
 pub(super) fn standing(s: &Session) -> Vec<Option<Stood>> {
+    standing_with(s, |_, _| {})
+}
+
+/// Where each available pick stands and where to split the path of a temporarily unavailable
+/// one at the new link. An already lost pick must never be revived by the import.
+pub(super) fn standing_for_link(s: &Session, inside: &BTreeSet<u64>, own: &BTreeSet<u64>) -> (Vec<Option<Stood>>, BTreeMap<usize, usize>) {
+    let mut waiting = BTreeMap::new();
+    let stood = standing_with(s, |index, item| {
+        if item.deferred.is_none()
+            && inside.contains(&item.maker)
+            && let Some(at) = item.path.iter().position(|o| own.contains(o))
+        {
+            waiting.insert(index, at + 1);
+        }
+    });
+    (stood, waiting)
+}
+
+fn standing_with(s: &Session, mut unavailable: impl FnMut(usize, &MeasuredItem)) -> Vec<Option<Stood>> {
     if s.doc.measurements.is_empty() {
         return Vec::new();
     }
     let Ok(scene) = Scene::new(s) else { return Vec::new() };
-    let stood = |item: &MeasuredItem| {
-        let spot = find(s, &scene, item).ok()?;
+    let stood = |(index, item): (usize, &MeasuredItem)| {
+        let spot = match find(s, &scene, item) {
+            Ok(spot) => spot,
+            Err((State::NotNow, _)) => {
+                unavailable(index, item);
+                return None;
+            }
+            Err(_) => return None,
+        };
         let names = match item.kind.as_str() {
             "face" => solidcraft_doc::naming::face_names(spot.body).to_vec(),
             "edge" => markups::edge_face_names(spot.body),
@@ -280,7 +312,24 @@ pub(super) fn standing(s: &Session) -> Vec<Option<Stood>> {
             frame: spot.placed.frame,
         })
     };
-    s.doc.measurements.iter().flat_map(|m| &m.items).map(stood).collect()
+    s.doc.measurements.iter().flat_map(|m| &m.items).enumerate().map(stood).collect()
+}
+
+/// Keep the placement outside the link here and the remaining path in the source design.
+pub(super) fn defer_link(s: &mut Session, waiting: &BTreeMap<usize, usize>, component: u64, import: u64) {
+    if waiting.is_empty() {
+        return;
+    }
+    let mut measurements = s.doc.measurements.clone();
+    for (index, item) in measurements.iter_mut().flat_map(|m| &mut m.items).enumerate() {
+        let Some(&split) = waiting.get(&index) else { continue };
+        item.deferred =
+            Some(solidcraft_doc::measurements::MeasuredSource { maker: item.maker, body: item.body.clone(), path: item.path.split_off(split) });
+        item.placed = placed_name(s, &item.path);
+        item.component = component;
+        item.maker = import;
+    }
+    s.doc_mut().measurements = measurements;
 }
 
 /// Let `change` say of each item of the kept measurements that `stood` somewhere before a command
@@ -392,9 +441,18 @@ impl MeasuredCache {
 #[derive(PartialEq, Eq, Hash)]
 struct MeasuredKey {
     value: String,
-    /// Each item's kind, point picked (its bits), the index of the face or edge that is now, and its
-    /// body's geometry key.
-    items: Vec<(String, Option<[u64; 3]>, Option<u64>, u64)>,
+    items: Vec<MeasuredPick>,
+}
+
+#[derive(PartialEq, Eq, Hash)]
+struct MeasuredPick {
+    // measure_items removes duplicate picks by world body and index. Two occurrences can
+    // have identical geometry at the same place and still be two different picks.
+    body: String,
+    kind: String,
+    at: Option<[u64; 3]>,
+    index: Option<u64>,
+    geometry: u64,
 }
 
 /// What `kept` found at `items` is remembered by (`None`: it is measured each time). A volume is,
@@ -406,7 +464,7 @@ fn measured_key(scene: &Scene, kept: &KeptMeasurement, items: &[Stand]) -> Optio
     let of = |(item, found): (&MeasuredItem, &Stand)| {
         let geometry = scene.world.body(&found.row.body)?.geometry_key()?;
         let index = found.pick.as_ref().ok()?.get("index").and_then(Value::as_u64);
-        Some((item.kind.clone(), item.at.map(|p| p.map(f64::to_bits)), index, geometry))
+        Some(MeasuredPick { body: found.row.body.clone(), kind: item.kind.clone(), at: item.at.map(|p| p.map(f64::to_bits)), index, geometry })
     };
     Some(MeasuredKey { value: kept.value.clone(), items: kept.items.iter().zip(items).map(of).collect::<Option<_>>()? })
 }
@@ -597,6 +655,11 @@ pub enum NotKept {
 }
 
 impl Session {
+    /// Whether a kept measurement accounts for this issued ID even after undo and a new edit.
+    pub fn issued_for_measurement(&self, id: u64) -> bool {
+        self.last_measurement_id == Some(id)
+    }
+
     /// Why `measurement.add` can't keep the picked `sel` (`None`: it can).
     pub fn measurement_refusal(&self, sel: &Sel) -> Option<NotKept> {
         match sel {

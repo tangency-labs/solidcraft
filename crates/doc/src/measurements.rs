@@ -35,6 +35,14 @@ pub struct KeptMeasurement {
     pub callout_position: Option<[f32; 2]>,
 }
 
+/// A body in the source design of a flat link, before the import assigns local names.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct MeasuredSource {
+    pub maker: u64,
+    pub body: String,
+    pub path: Vec<u64>,
+}
+
 /// A face, an edge or a body a kept measurement measures.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -66,9 +74,32 @@ pub struct MeasuredItem {
     /// That placement's name then, to say what is gone once it is deleted.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub placed: String,
+    /// The source body was suppressed when its component became a link. Until it returns,
+    /// `maker` identifies the import and `path` the placement of that link.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deferred: Option<MeasuredSource>,
     /// The body is gone and another body of the same feature was given its name since.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub gone: bool,
+}
+
+impl MeasuredItem {
+    /// Bind a deferred pick to its unique local body. Import carries each source face under
+    /// the same role as a linked canvas.
+    pub fn resume_linked_body(&mut self, local: &str) {
+        self.body = local.to_string();
+        let linked = |name: &str| format!("F{}:{}", self.maker, crate::lineage::link_role(self.maker, name, 0));
+        match self.kind.as_str() {
+            "face" => self.name = linked(&self.name),
+            "edge" => {
+                let mut faces: Vec<_> = self.name.split('|').map(linked).collect();
+                faces.sort_unstable();
+                self.name = faces.join("|");
+            }
+            _ => {}
+        }
+        self.deferred = None;
+    }
 }
 
 fn is_root(component: &u64) -> bool {
@@ -96,6 +127,9 @@ impl Document {
         }
         let mut measurements = std::mem::take(&mut self.measurements);
         for item in measurements.iter_mut().flat_map(|m| m.items.iter_mut()) {
+            if item.deferred.is_some() {
+                continue;
+            }
             let its = |maker: &u64| item.maker == *maker || item.maker == 0;
             if let Some((.., new)) = renames.iter().find(|(maker, old, _)| *old == item.body && its(maker)) {
                 item.body.clone_from(new);
