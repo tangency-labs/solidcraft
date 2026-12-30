@@ -79,6 +79,9 @@ or a law r(t).
   square to the edge: on the faces' circles where that section is the same all along the edge, and
   between a cone and a flat on the cone's own section at the edge's middle, from where the distances
   drift to the ends as the cone narrows (`blend::chamfer_section`, #38176).
+  A chain takes the offsets on circles only where all its edges have the same ones. They are
+  compared wall by wall along the chain, since equal sizes name no first face and each edge has
+  its two faces in an order of its own (`two_offsets::turned_along_chains`).
   A smooth chain can also connect planar edges with different wedges. Each planar strip keeps
   its requested setbacks. For equal setbacks the curved strips solve for the rolling radius
   at each pair of support feet. The local tangent planes give the radius from their wedge and
