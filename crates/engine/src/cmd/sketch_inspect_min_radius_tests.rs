@@ -486,6 +486,37 @@ fn min_radius_a_refused_picked_face_keeps_the_other_picks_and_names_the_face() {
     assert_eq!(r["unmeasured"], 1, "the smallest radius leaves the refused face out and says so: {r}");
 }
 
+/// A sphere reads its own radius wherever it stands. Its surface's partials vanish at its poles,
+/// and the curvature worked out there was rounding noise that the search climbed into: a sphere
+/// of radius 10 centred at (100, 0, 0) read 0.85, one at (0, 0, 50) read 0.15.
+#[test]
+fn a_sphere_reads_its_radius_wherever_it_stands() {
+    for (center, radius) in [([0, 0, 0], 10), ([100, 0, 0], 10), ([0, 0, 50], 10), ([100, 100, 100], 10), ([100, 100, 100], 3)] {
+        let mut s = Session::default();
+        s.execute("solid.sphere", &json!({"radius": radius, "center": center})).unwrap();
+        let r = s.execute("inspect.minimum_radius", &json!({})).unwrap();
+        let read = r["min_radius"].as_f64().unwrap();
+        assert!((read - f64::from(radius)).abs() <= f64::from(radius) * 1e-9, "sphere of radius {radius} at {center:?}: {r}");
+    }
+}
+
+/// The same for a dome, a sphere cut through its centre, whose pole stays in the face's trims, and
+/// for a sphere in an inch design: the radius is reported in mm.
+#[test]
+fn a_dome_and_an_inch_sphere_read_their_radius() {
+    let mut s = Session::default();
+    s.execute("solid.sphere", &json!({"radius": 10, "center": [100, 0, 50], "body_name": "Ball"})).unwrap();
+    s.execute("solid.box", &json!({"length": 40, "width": 40, "height": 20, "corner": [80, -20, 30], "operation": "cut", "body": "Ball"})).unwrap();
+    let r = s.execute("inspect.minimum_radius", &json!({})).unwrap();
+    assert!((r["min_radius"].as_f64().unwrap() - 10.0).abs() <= 1e-8, "dome: {r}");
+
+    let mut s = Session::default();
+    s.execute("document.units", &json!({"units": "in"})).unwrap();
+    s.execute("solid.sphere", &json!({"radius": 1, "center": [100, 0, 0]})).unwrap();
+    let r = s.execute("inspect.minimum_radius", &json!({})).unwrap();
+    assert!((r["min_radius"].as_f64().unwrap() - 25.4).abs() <= 25.4e-9, "1 in sphere: {r}");
+}
+
 /// Two bends in one profile, a control point spline of 64 unit knot spans with its points 2 mm
 /// apart along x: one point 2 mm off the line bends it at `2 · 2 / 2² = 1` per mm, one 4/3 mm off
 /// at 2/3 per mm, each at its own top and less everywhere else (a cubic's second derivative is

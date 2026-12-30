@@ -16,13 +16,14 @@ use serde::{Deserialize, Serialize};
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::{Aabb2, Ring};
 
+use crate::display_units::DecimalMarker;
 use crate::expr::{self, Kind, Value};
 use crate::{DocError, Document, Result};
 
 #[path = "sheet_face_names.rs"]
 mod face_names;
 pub use crate::sheet_surface_convert::bend_edge_names;
-pub(crate) use face_names::{FOLD_ROLE, FaceNamer, FaceRole, carried, carried_from, fold_cap_roles, ranked};
+pub(crate) use face_names::{FOLD_ROLE, FaceNamer, FaceRole, carried, carried_from, carried_joined, fold_cap_roles, ranked};
 
 /// The most work one sheet's flat may take (see [`FlatWork`]).
 const MAX_FLAT_WORK: usize = 500_000_000;
@@ -871,13 +872,30 @@ impl BendInfo {
     /// inner radius, times `scale` (a drawing's units per mm) with at most `digits` decimals. The
     /// one text a flat pattern's DXF and the folded sheet's bend notes both show.
     pub fn note(&self, display: AngleDisplay, scale: f64, digits: usize) -> String {
-        format!(
-            "B{} {} {}° R{}",
-            self.index,
-            if self.up { "UP" } else { "DOWN" },
-            compact_number(display.of(self.angle_deg), 3),
-            radius_text(self.radius * scale, digits)
-        )
+        self.note_in(display, scale, digits, &BendWords::default())
+    }
+
+    /// [`BendInfo::note`] in a drawing's words and with its decimal mark: `B1 NACH OBEN 90° R2,5`.
+    pub fn note_in(&self, display: AngleDisplay, scale: f64, digits: usize, words: &BendWords) -> String {
+        let angle = compact_number(display.of(self.angle_deg), 3);
+        let radius = radius_text(self.radius * scale, digits);
+        let way = if self.up { &words.up } else { &words.down };
+        format!("B{} {way} {}° R{}", self.index, words.marker.written(&angle), words.marker.written(&radius))
+    }
+}
+
+/// The words a bend's note is written with, and its decimal mark: English and a point unless a
+/// drawing gives its own (#22084).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BendWords {
+    pub up: String,
+    pub down: String,
+    pub marker: DecimalMarker,
+}
+
+impl Default for BendWords {
+    fn default() -> Self {
+        BendWords { up: "UP".into(), down: "DOWN".into(), marker: DecimalMarker::Point }
     }
 }
 
@@ -941,19 +959,21 @@ pub fn loop_lies_on(lp: &Loop2, curves: &[Seg2]) -> bool {
 /// holds it: a cut of many holes beside a long text tests each hole against the few curves near
 /// it, not against every curve of the text.
 pub fn letters_among(regions: &[Region2], curves: &[Seg2], max: usize) -> Vec<Region2> {
+    let outlines: Vec<&Loop2> = regions.iter().map(|r| &r.outer).collect();
+    loops_of_text(&outlines, curves).take(max).filter_map(|i| regions.get(i).cloned()).collect()
+}
+
+/// The places in `outlines` of those made of the text `curves`, as [`letters_among`] tells them.
+pub(crate) fn loops_of_text<'a, L: std::borrow::Borrow<Loop2>>(outlines: &'a [L], curves: &'a [Seg2]) -> impl Iterator<Item = usize> + 'a {
     // A curve's box is its own, to round-off: grown well past that and the loop's own
     // tolerance, no curve a point of the region lies on is left out.
     let boxes: Vec<Aabb2> = curves.iter().map(|c| c.bounds().inflated(0.01)).collect();
-    regions
-        .iter()
-        .filter(|r| {
-            let b = r.outer.polyline(1e-3).bounds();
-            let near: Vec<Seg2> = curves.iter().zip(&boxes).filter(|(_, cb)| cb.meets(&b)).map(|(c, _)| *c).collect();
-            loop_lies_on(&r.outer, &near)
-        })
-        .take(max)
-        .cloned()
-        .collect()
+    outlines.iter().enumerate().filter_map(move |(i, outline)| {
+        let outline = outline.borrow();
+        let b = outline.polyline(1e-3).bounds();
+        let near: Vec<Seg2> = curves.iter().zip(&boxes).filter(|(_, cb)| cb.meets(&b)).map(|(c, _)| *c).collect();
+        loop_lies_on(outline, &near).then_some(i)
+    })
 }
 
 /// Tells which loops of a sheet's flat pattern are letters: the text it carries (a sheet's
@@ -1022,6 +1042,7 @@ pub fn plane_sheet_face(plane: &crate::PlaneRef) -> Option<&str> {
     match plane {
         crate::PlaneRef::Face { name: Some(name), anchor: None, .. } if split_sheet_face_name(name).is_some() => Some(name),
         crate::PlaneRef::Offset { base, .. }
+        | crate::PlaneRef::Attached { base, .. }
         | crate::PlaneRef::ThroughPoint { base, .. }
         | crate::PlaneRef::AtAngle { base, .. }
         | crate::PlaneRef::Flipped { base, .. } => plane_sheet_face(base),
@@ -1069,18 +1090,12 @@ pub fn sheet_edge_names(st: &crate::ModelState, pts: &[Vec3]) -> Vec<String> {
     sheet_edge_names_in(st, pts, |_| true)
 }
 
-/// Persistent names of free sheet edges at `pts`, restricted to `body` when named, else preferring
-/// sheets owned by `owner` before any subcomponent within `owner` (#25467). Sheets outside `owner`
-/// (hidden or inactive sibling/parent components) never match.
+/// Persistent names of the free edges at `pts` of the one sheet a feature on them works on: the
+/// `body` named, else the sheet the first of them is found on (see [`crate::eval::edge_sheet`]).
+/// Empty where that is none, or not one.
 pub fn sheet_edge_names_for(doc: &crate::Document, st: &crate::ModelState, body: &Option<crate::BodyName>, owner: u64, pts: &[Vec3]) -> Vec<String> {
-    if let Some(name) = body {
-        return sheet_edge_names_in(st, pts, |s| &s.body == name);
-    }
-    let exact = sheet_edge_names_in(st, pts, |s| st.body(&s.body).is_some_and(|b| doc.model_body_component(b) == owner));
-    if exact.iter().any(|n| !n.is_empty()) {
-        return exact;
-    }
-    sheet_edge_names_in(st, pts, |s| st.body(&s.body).is_some_and(|b| doc.component_within(doc.model_body_component(b), owner)))
+    let found = pts.first().and_then(|p| crate::eval::edge_sheet(doc, st, body, *p, owner)).and_then(|i| st.surface_sheets.get(i));
+    sheet_edge_names_in(st, pts, |s| found.is_some_and(|sheet| sheet.body == s.body))
 }
 
 fn sheet_edge_names_in(st: &crate::ModelState, pts: &[Vec3], allowed: impl Fn(&crate::SurfaceSheet) -> bool) -> Vec<String> {
@@ -1495,6 +1510,13 @@ mod tests {
             (0.0, 0.001, 3, "B1 UP 90° R0"),
         ] {
             assert_eq!(bend(radius).note(AngleDisplay::Bend, scale, digits), text, "radius {radius} scale {scale}");
+        }
+        // The same in a German drawing's words (#22084): each radius has the drawing's decimal mark, a small one's too.
+        let german = BendWords { up: "NACH OBEN".into(), down: "NACH UNTEN".into(), marker: DecimalMarker::Comma };
+        for (radius, scale, digits, text) in
+            [(2.5, 1.0, 3, "B1 NACH OBEN 90° R2,5"), (1.0, 1.0 / 25.4, 4, "B1 NACH OBEN 90° R0,0394"), (0.4, 0.001, 3, "B1 NACH OBEN 90° R0,0004")]
+        {
+            assert_eq!(bend(radius).note_in(AngleDisplay::Bend, scale, digits, &german), text, "radius {radius} scale {scale}");
         }
     }
 

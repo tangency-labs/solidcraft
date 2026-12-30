@@ -49,7 +49,16 @@ fn datum(d: &mut Drawing, ids: &mut IdSource, view: u64, letters: &str) -> u64 {
 fn frame(d: &mut Drawing, ids: &mut IdSource, view: u64, characteristic: Characteristic, datums: &[&str]) -> u64 {
     let id = d.allocate_id(ids).unwrap();
     let datums = datums.iter().map(|l| DatumReference { identifier: (*l).into(), material: None }).collect();
-    d.feature_frames.add([Arc::new(FeatureFrame { id, view, controls: edge(), at: [10.0, 30.0], characteristic, zone: zone(0.05), datums })]);
+    d.feature_frames.add([Arc::new(FeatureFrame {
+        id,
+        view,
+        controls: edge(),
+        at: [10.0, 30.0],
+        characteristic,
+        zone: zone(0.05),
+        tolerance_text: String::new(),
+        datums,
+    })]);
     id
 }
 
@@ -130,7 +139,16 @@ fn a_frame_on_a_holes_axis_saves_its_pick_and_takes_position_or_concentricity_on
     let mut add = |d: &mut Drawing, controls: Controls, characteristic: Characteristic, zone: Zone| {
         let id = d.allocate_id(&mut ids).unwrap();
         let datums = vec![DatumReference { identifier: "A".into(), material: None }];
-        d.feature_frames.add([Arc::new(FeatureFrame { id, view, controls, at: [10.0, 30.0], characteristic, zone, datums })]);
+        d.feature_frames.add([Arc::new(FeatureFrame {
+            id,
+            view,
+            controls,
+            at: [10.0, 30.0],
+            characteristic,
+            zone,
+            tolerance_text: String::new(),
+            datums,
+        })]);
         id
     };
     let on_rim = add(&mut d, Controls::Axis(AxisPick::Edge { edge: rim.clone(), along: Some(0.25) }), Characteristic::Position, diameter.clone());
@@ -200,6 +218,7 @@ fn an_axis_on_a_datum_or_with_a_bad_pick_is_refused_when_read() {
         at: [0.0, 0.0],
         characteristic: Characteristic::Position,
         zone: zone(0.1),
+        tolerance_text: String::new(),
         datums: Vec::new(),
     };
     d.feature_frames.add([Arc::new(bad.clone())]);
@@ -266,6 +285,7 @@ fn a_damaged_record_is_refused_when_read() {
         at: [1e9, 0.0],
         characteristic: Characteristic::Flatness,
         zone: Zone { value_mm: 0.1, shape: ZoneShape::Width, material: Some(MaterialModifier::Maximum), projected_height_mm: None },
+        tolerance_text: String::new(),
         datums: Vec::new(),
     };
     d.feature_frames.add([Arc::new(bad.clone())]);
@@ -276,6 +296,11 @@ fn a_damaged_record_is_refused_when_read() {
     d.feature_frames.add([Arc::new(bad.clone())]);
     assert!(d.validate().is_err(), "a dimension the drawing doesn't have");
     bad.controls = edge();
+    bad.tolerance_text = "a word".into();
+    d.feature_frames.clear();
+    d.feature_frames.add([Arc::new(bad.clone())]);
+    assert!(d.validate().is_err(), "a text the lettering doesn't have");
+    bad.tolerance_text.clear();
     bad.datums = ["A", "B", "C", "D"].iter().map(|l| DatumReference { identifier: (*l).into(), material: None }).collect();
     d.feature_frames.clear();
     d.feature_frames.add([Arc::new(bad)]);
@@ -300,6 +325,32 @@ fn choices_close_what_the_pick_and_standard_refuse_with_the_reason() {
     assert!(iso.projected.is_some(), "an in-frame projected height is ASME position only");
     let runout = choices(Standard::AsmeY14_5_2018, Feature::Surface, CircularRunout);
     assert!(runout.needs_datum && runout.datums.is_none() && runout.material.is_some());
+    // On a size, runout needs a diameter, where its options are a surface's; the rest stay a size's.
+    for standard in [Standard::AsmeY14_5_2018, Standard::Iso1101_2017Iso5459_2024] {
+        let round = choices(standard, Feature::DiameterOfSize, CircularRunout);
+        let size = choices(standard, Feature::DerivedFeatureOfSize, CircularRunout);
+        for ((c, open), (_, on_size)) in round.characteristics.iter().zip(&size.characteristics) {
+            if matches!(c, CircularRunout | TotalRunout) {
+                assert_eq!((open.as_deref(), on_size.as_deref()), (None, Some(gdt::RUNOUT_NEEDS_SURFACE)));
+            } else {
+                assert_eq!(open, on_size, "{c:?}");
+            }
+        }
+        assert!(round.needs_datum && round.datums.is_none() && round.material.is_some() && round.diameter.is_some());
+    }
+}
+
+/// Only a cylinder's and a circular edge's diameter take runout, of all a dimension can measure.
+#[test]
+fn a_diameter_is_a_cylinders_or_a_circular_edges() {
+    let face = || ModelFace { body: "Part".into(), origin_feature: 1, name: "side".into(), path: Vec::new() };
+    let rim = || ModelEdge { body: "Part".into(), origin_feature: 1, name: "rim".into(), path: Vec::new() };
+    assert!(is_diameter(&DimensionKind::Cylinder { face: face() }));
+    assert!(is_diameter(&DimensionKind::Radial { edge: rim(), diameter: true, linear: None }));
+    assert!(!is_diameter(&DimensionKind::Radial { edge: rim(), diameter: false, linear: None }));
+    for other in [DimensionKind::Sphere { face: face() }, DimensionKind::Cone { face: face() }, DimensionKind::Torus { face: face() }] {
+        assert!(!is_diameter(&other), "{other:?}");
+    }
 }
 
 /// A model annotation plane (RFC 0025) on XY in component 0, with datum A on a face and a frame on
@@ -321,6 +372,8 @@ fn model_plane() -> crate::annotations::AnnotationPlane {
             characteristic: Characteristic::Parallelism,
             zone: Zone { value_mm: 0.05, shape: ZoneShape::Width, material: None, projected_height_mm: None },
             datums: vec![DatumReference { identifier: "A".into(), material: None }],
+            filters: Vec::new(),
+            checks: Vec::new(),
         }],
         datums: vec![ModelDatum {
             id: 11,
