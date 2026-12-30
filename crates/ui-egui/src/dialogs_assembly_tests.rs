@@ -8180,6 +8180,33 @@ fn interference_window_drops_its_result_after_undo() {
     assert!(h.widget("Compute").is_some(), "Compute runs the check again");
 }
 
+/// A move not yet captured leaves the saved design as it was but not where the parts are: the
+/// clashes found before it are dropped, as after an edit.
+#[test]
+fn interference_window_drops_its_result_after_a_part_moves() {
+    let mut h = crate::scenario::Harness::new();
+    crate::test_support::grounded_boxes(&[("A", 0), ("B", 10)], |id, p| h.app.run(id, p).unwrap());
+    h.app.start("inspect.interference");
+    h.settle();
+    h.step(&json!({"widget": "Compute"})).unwrap();
+    h.settle();
+    let found = |h: &crate::scenario::Harness| match h.app.dialog.as_ref().map(|d| &d.kind) {
+        Some(Kind::Assembly(Asm::Interference { result, overlaps, .. })) => (result.is_some(), overlaps.len()),
+        _ => panic!("the window stays open"),
+    };
+    assert_eq!(found(&h), (true, 1), "A and B overlap");
+    h.app.run("occurrence.move", json!({"occurrence": "B:1", "translate": [100, 0, 0]})).unwrap();
+    h.settle();
+    assert_eq!(found(&h), (false, 0), "B is no longer where the check found it");
+    // Found again with B beside A still moved apart, then put back.
+    h.step(&json!({"widget": "Compute"})).unwrap();
+    h.settle();
+    assert_eq!(found(&h), (true, 0), "apart, nothing overlaps");
+    h.app.run("component.revert_position", json!({})).unwrap();
+    h.settle();
+    assert_eq!(found(&h), (false, 0), "B is back where it overlaps A");
+}
+
 /// #32248 review: a check with more clashes than the Pair choice offers still offers its
 /// intended pairs, so each can be unmarked.
 #[test]
