@@ -381,10 +381,20 @@ fn a_leaning_slot_a_hair_deep_is_cut_after_a_tool_that_stood_just_clear_of_the_s
     let made = |a: Body, b: Body, op: BooleanOp| {
         let body = boolean(a, b, op).unwrap().unwrap();
         assert!(body.check(CheckLevel::All).unwrap().is_valid());
-        volume(&body)
+        (volume(&body), body.counts().unwrap())
     };
-    let untouched = made(block(), clear(), BooleanOp::Subtract);
+    let (untouched, counts) = made(block(), clear(), BooleanOp::Subtract);
     assert!((untouched - 3456.0).abs() < 1e-9, "{untouched}");
+    assert_eq!(counts, [6, 12, 8], "the block as it was");
+    // Faces, edges and vertices, the same for every slot. The tool reaches the block's top, so a
+    // cut runs out through it: the block's 6 faces, its side and top notched, and the slot's floor
+    // and three walls make 10. The slot's 8 corners, 4 round the side's opening and 4 round the
+    // floor, two of each on the top, join the block's 8: 16. The edge between side and top keeps
+    // its two ends (12 + 1); the notch adds 3 edges on the top, 3 round the opening, 3 round the
+    // floor and the 2 where the walls meet at z = 10: 24, and 16 - 24 + 10 = 2. A join gives the
+    // same: the tool's top lies in the block's, one face, and its three walls and far end add 4
+    // faces to the block's 6; its far end's 4 corners and the opening's 4 add 8 vertices; and
+    // 16 + 10 - 2 = 24 edges.
     for (after_clear, deep, op, want) in [
         (true, 0.000021, BooleanOp::Subtract, 3455.998096),
         (false, 0.000021, BooleanOp::Subtract, 3455.998096),
@@ -398,8 +408,9 @@ fn a_leaning_slot_a_hair_deep_is_cut_after_a_tool_that_stood_just_clear_of_the_s
         } else {
             block()
         };
-        let got = made(a, slot(deep), op);
+        let (got, counts) = made(a, slot(deep), op);
         assert!((got - want).abs() < 1e-9, "{deep}: {got} for {want}");
+        assert_eq!(counts, [10, 24, 16], "{after_clear} {deep} {op:?}");
     }
 }
 
