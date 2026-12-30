@@ -209,6 +209,46 @@ fn a_face_picked_in_the_viewport_opens_the_browser_to_its_placements_body() {
     );
 }
 
+/// #42105: with "Open rows to what is picked in the view" off in the Browser's ⋯ menu, a face or a
+/// component picked in the view leaves every row as it was, closed or open, and nothing scrolls. The
+/// closed placement that holds the pick is marked, and Find in Browser still opens it.
+#[test]
+fn a_pick_in_the_viewport_leaves_the_rows_when_the_option_is_off() {
+    let (mut h, _, occurrence) = fixture();
+    let copy = h.app.run("occurrence.copy", json!({"occurrence":occurrence,"translate":[50,0,0]})).unwrap()["occurrence"].as_u64().unwrap();
+    let second = super::model_placement(&mut h.app, &[copy]).unwrap().bodies[0].world.clone();
+    h.app.ui.show_browser = true;
+    let (one, two) = (super::occurrence_key(&[occurrence]), super::occurrence_key(&[copy]));
+    super::set_open(&mut h.app, &one, true, true);
+    super::set_open(&mut h.app, &two, true, false);
+    let toggle = |h: &Harness| super::menu_toggles(&h.app).into_iter().find(|(id, ..)| *id == "open-to-pick").unwrap();
+    assert_eq!(toggle(&h), ("open-to-pick", "prefs.browser_open_to_pick", true), "on by default, as before");
+    super::menu_action(&mut h.app, "open-to-pick").unwrap();
+    assert!(!toggle(&h).2 && !h.app.preferences.browser_open_to_pick, "a click turns it off");
+    h.frames(2);
+    let drawn = |h: &Harness| h.app.tree.content.owner(crate::semantic_content::ContentOwner::BROWSER).unwrap().order.clone();
+    let rows = drawn(&h);
+    assert!(!rows.contains(&format!("b:{second}")), "the second placement is closed");
+
+    let face = Sel::Face { body: second.clone(), index: 0, point: cad_values::Vec3::new(55.0, 5.0, 10.0) };
+    for pick in [face, Sel::Occurrence { path: vec![copy] }] {
+        crate::viewport::select(&mut h.app, Some(pick.clone()), false, false);
+        assert_eq!(h.app.session.selection, std::slice::from_ref(&pick), "picked all the same");
+        assert!(h.app.tree.reveal.is_none() && h.app.tree.reveal_occurrence.is_none(), "nothing to scroll to: {pick:?}");
+        h.frames(3);
+        assert_eq!(drawn(&h), rows, "the rows stay as they were: {pick:?}");
+    }
+    // The row that holds a picked face's body is marked, closed as it is.
+    let face = Sel::Face { body: second.clone(), index: 0, point: cad_values::Vec3::new(55.0, 5.0, 10.0) };
+    crate::viewport::select(&mut h.app, Some(face), false, false);
+    h.frames(2);
+    assert!(super::Lit::of(&mut h.app).paths.contains(&vec![copy]), "the closed placement is marked");
+
+    super::reveal_body(&mut h.app, &second);
+    h.frames(3);
+    assert!(drawn(&h).contains(&format!("b:{second}")), "Find in Browser opens it");
+}
+
 /// #8768: by default the Browser's folders start open, as before, and placements as "Components
 /// start open" says (#9274): with it on, a placement lists its body at once. Browser rows start
 /// closed (Preferences › Layout) closes the rows nobody opened, placements too whatever
@@ -550,6 +590,68 @@ fn browser_move_copy_takes_a_group_or_the_bodies_folder_in_one_click() {
     assert!(!h.app.tree.collapsed.contains("c0/bodies"), "the Bodies label selects; it does not fold");
     click(&mut h, "fold:Bodies");
     assert!(h.app.tree.collapsed.contains("c0/bodies"));
+}
+
+/// #36443: Move/Copy in a body group's menu opens with every body of the group and of the groups
+/// inside it, whatever was selected before.
+#[test]
+fn move_copy_in_a_body_groups_menu_takes_every_body_in_the_group() {
+    use crate::context_menu::{Target, entries, run_item};
+    use solidcraft_engine::doc::ids::ObjectId;
+    let mut h = crate::scenario::Harness::new();
+    two_bodies(&mut h);
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [60, 0, 0], "body_name": "Other"})).unwrap();
+    let mut group = |params: serde_json::Value| ObjectId::from_json(&h.app.run("browser.group", params).unwrap()["group"]).unwrap();
+    let outer = group(json!({"component": 0, "folder": "bodies", "name": "Set", "items": ["Left"]}));
+    group(json!({"component": 0, "folder": "bodies", "name": "Inner", "items": ["Right"], "parent": outer}));
+    let empty = group(json!({"component": 0, "folder": "bodies", "name": "Empty", "items": []}));
+    let item = |app: &crate::SolveApp, id| {
+        entries(app, &Target::Group { id, scope: "c0".into() }).into_iter().find(|i| i.label == "Move/Copy").expect("the group's menu has Move/Copy")
+    };
+
+    h.app.run("select.set", json!({"items": [{"type": "body", "name": "Other"}]})).unwrap();
+    let entry = item(&h.app, outer);
+    assert!(entry.enabled);
+    run_item(&mut h.app, &entry, egui::pos2(0.0, 0.0));
+    assert_eq!(body_names(&h.app), ["Left", "Right"], "the group's bodies, and not the one selected before");
+    h.app.dialog = None;
+
+    // A component picked before lets go too: its bodies are not in the group.
+    h.app.run("component.from_bodies", json!({"bodies": ["Other"]})).unwrap();
+    let leg = h.app.session.doc.components.last().unwrap().id;
+    assert!(!crate::browser::bodies_of_component(&h.app, leg).is_empty(), "the component has a body of its own");
+    h.app.run("select.clear", json!({})).unwrap();
+    h.app.tree.picked_components = vec![leg];
+    let mut entry = item(&h.app, outer);
+    run_item(&mut h.app, &entry, egui::pos2(0.0, 0.0));
+    assert_eq!(move_bodies(&h.app), ["Left", "Right"], "the group's bodies, and not those of the component picked before");
+    h.app.dialog = None;
+
+    // A body's own menu still takes a component picked together with the body.
+    h.app.run("select.set", json!({"items": [{"type": "body", "name": "Left"}]})).unwrap();
+    h.app.tree.picked_components = vec![leg];
+    let body = entries(&h.app, &Target::Body { name: "Left".into() }).into_iter().find(|i| i.label == "Move/Copy").unwrap();
+    run_item(&mut h.app, &body, egui::pos2(0.0, 0.0));
+    assert_eq!(move_bodies(&h.app).len(), 2, "the body and the component's body: {:?}", move_bodies(&h.app));
+    h.app.dialog = None;
+
+    // More bodies than a selection holds: Move/Copy says so and does not open on the old selection.
+    h.app.run("select.set", json!({"items": [{"type": "body", "name": "Left"}]})).unwrap();
+    entry.params = Some(json!({"bodies": vec!["Left"; 10_001]}));
+    run_item(&mut h.app, &entry, egui::pos2(0.0, 0.0));
+    assert!(h.app.dialog.is_none(), "nothing opens on a selection the group did not make");
+    assert!(h.app.status.as_ref().is_some_and(|(_, _, error)| *error), "and the refusal is shown");
+
+    // A hidden group still moves; the menu is how its bodies are reached.
+    h.app.run("browser.visibility", json!({"tree_folders": [format!("c0/g{outer}")], "visible": false})).unwrap();
+    let entry = item(&h.app, outer);
+    run_item(&mut h.app, &entry, egui::pos2(0.0, 0.0));
+    assert_eq!(body_names(&h.app), ["Left", "Right"]);
+    h.app.dialog = None;
+
+    assert!(!item(&h.app, empty).enabled, "an empty group has nothing to move");
+    h.app.session.visibility.locked_bodies.push("Right".into());
+    assert!(!item(&h.app, outer).enabled, "a locked body keeps the set from moving, as for several selected bodies");
 }
 
 /// #4771: one click on a component adds every body it owns. The design row does the same.

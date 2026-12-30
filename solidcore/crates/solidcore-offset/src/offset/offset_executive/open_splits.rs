@@ -55,6 +55,9 @@ pub(super) enum OpenSplits {
     Joined,
     /// Takes them as they were picked.
     Apart,
+    /// As [`Self::Joined`], the body completed first past the open faces its hollow does not reach
+    /// ([`super::closed_short`]).
+    Completed,
 }
 
 /// An edge between two open faces on one surface, and the two faces.
@@ -172,7 +175,7 @@ fn crossings(k: &Kernel, b: &mut Brep, open: &[FaceId], wall: f64) -> Result<Vec
             if open.contains(&face) {
                 return Ok(None);
             }
-            Ok(ignored(inset_surface(k, b, face, wall))?.flatten())
+            Ok(ignored(inset_surface(k, b, face, wall, b.tolerance()))?.flatten())
         };
         let Some(moved) = inset(b, at.wall)? else {
             continue;

@@ -1,1 +1,0 @@
-make: a solid sweep that turns a convex prism about an axis square to its ends extrudes the outline its section sweeps where its faces' sweeps do not join, so a box or a drawn tool with round corners turned by a very small angle, up to about a third of a degree, builds where it was refused

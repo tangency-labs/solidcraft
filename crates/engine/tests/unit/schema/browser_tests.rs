@@ -181,7 +181,7 @@ fn browser_schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<BrowserOrderParams>(), &["component", "folder", "order"]);
     assert_keys(
         input_schema_for::<BrowserVisibilityParams>(),
-        &["contents", "features", "folder", "isolate", "items", "joints", "path", "paths", "tree_folders", "unisolate", "visible"],
+        &["contents", "features", "folder", "isolate", "items", "joints", "path", "paths", "routes", "tree_folders", "unisolate", "visible"],
     );
     assert_keys(input_schema_for::<BrowserFoldParams>(), &["component", "folder", "group", "path"]);
 }
@@ -355,6 +355,7 @@ fn the_visibility_reply_type_matches_the_design_s() {
         hidden_joints: vec![6],
         hidden_weld_symbols: vec![10],
         hidden_joint_origins: vec!["Mount".into()],
+        hidden_routes: vec![9],
         origin_hidden: Some(true),
         shown_component_origins: vec![vec![3]],
         hidden_profiles: vec![7],
@@ -368,7 +369,8 @@ fn the_visibility_reply_type_matches_the_design_s() {
             opacity.into()
         },
         disabled_occurrences: vec![vec![1, 9]],
-        // Never saved, so the reply leaves it out too.
+        // Neither the swap cue nor the isolation history is saved or part of the reply.
+        swapped: true,
         before_isolate: Some(solidcraft_doc::BeforeIsolate::default()),
     };
     assert_eq!(serde_json::to_value(VisibilityState::from(&v)).unwrap(), serde_json::to_value(&v).unwrap());
@@ -497,7 +499,7 @@ fn view_schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<ViewDeleteParams>(), &["view"]);
     assert_keys(input_schema_for::<ViewListParams>(), &[]);
     assert_keys(input_schema_for::<ViewApplyParams>(), &["camera", "view"]);
-    assert_keys(input_schema_for::<RedefineSketchParams>(), &["author_path", "flip", "frame", "offset", "plane", "sketch"]);
+    assert_keys(input_schema_for::<RedefineSketchParams>(), &["attachment", "author_path", "flip", "frame", "offset", "plane", "sketch"]);
 }
 
 /// Each call has one problem the handler already refuses: strict gives its message. The session
