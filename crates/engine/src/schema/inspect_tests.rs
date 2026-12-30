@@ -4,11 +4,11 @@ use solidcraft_derive::json;
 use solidcraft_geom::Vec3Geom;
 
 use super::{
-    BodyFeaturesParams, BodyListParams, ClassifyPointsParams, ClassifyPointsResult, ColoredComponentsParams, ColoredComponentsResult, CommandEntry,
-    CommandsParams, DescribeParams, DistanceToBodyParams, DistanceToBodyResult, DocInfoParams, DocInfoResult, DocumentInspectParams,
-    DocumentInspectResult, DocumentRevisionParams, MaterialAssignParams, MaterialAssignResult, MaterialListParams, MaterialListResult, MeasureParams,
-    MeasureResult, ModelBodyFeatures, ModelEdges, ModelFaces, ModelThreads, ModelThreadsParams, RevisionResult, SketchInspectParams, SketchInspected,
-    ValueAtParams, ValueAtResult,
+    BodyFeaturesParams, BodyListParams, ClassifyPointsParams, ClassifyPointsResult, ColoredBodiesParams, ColoredBodiesResult,
+    ColoredComponentsParams, ColoredComponentsResult, CommandEntry, CommandsParams, DescribeParams, DistanceToBodyParams, DistanceToBodyResult,
+    DocInfoParams, DocInfoResult, DocumentInspectParams, DocumentInspectResult, DocumentRevisionParams, MaterialAssignParams, MaterialAssignResult,
+    MaterialListParams, MaterialListResult, MeasureParams, MeasureResult, ModelBodyFeatures, ModelEdges, ModelFaces, ModelThreads,
+    ModelThreadsParams, RevisionResult, SketchInspectParams, SketchInspected, ValueAtParams, ValueAtResult,
 };
 use crate::Session;
 use crate::schema::check_body::{CheckBodyParams, CheckBodyResult};
@@ -25,6 +25,7 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<ModelThreadsParams>(), &[]);
     assert_keys(input_schema_for::<BodyFeaturesParams>(), &["body"]);
     assert_keys(input_schema_for::<ColoredComponentsParams>(), &["enabled"]);
+    assert_keys(input_schema_for::<ColoredBodiesParams>(), &["enabled"]);
     assert_keys(input_schema_for::<DocInfoParams>(), &[]);
 }
 
@@ -480,6 +481,27 @@ fn colored_components_answers_the_setting_it_is_on() {
     }
 }
 
+#[test]
+fn colored_bodies_answers_the_setting_it_is_on() {
+    let mut s = Session { param_check: ParamCheck::Warn, ..Session::default() };
+    let shown = run(&mut s, "inspect.colored_bodies", json!({}));
+    matches::<ColoredBodiesResult>("inspect.colored_bodies", &shown, false);
+    assert_eq!(shown["enabled"], true, "{shown}");
+    let hidden = run(&mut s, "inspect.colored_bodies", json!({}));
+    matches::<ColoredBodiesResult>("inspect.colored_bodies", &hidden, false);
+    assert_eq!(hidden["enabled"], false, "{hidden}");
+    for (p, want) in [(json!({"enabled": true}), true), (json!({"enabled": false}), false)] {
+        let r = run(&mut s, "inspect.colored_bodies", p.clone());
+        matches::<ColoredBodiesResult>("inspect.colored_bodies", &r, false);
+        assert_eq!(r["enabled"], want, "{p}: {r}");
+    }
+    let mut off = Session::default();
+    for p in [json!({"enabled": "yes"}), json!({"enabled": null})] {
+        let e = off.execute("inspect.colored_bodies", &p).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(e.contains("enabled must be a boolean"), "{p}: {e}");
+    }
+}
+
 /// Each type reads a key as its handler does: with `items` only `items` is read, without it
 /// `bodies` and `names_only`; `material.assign` leaves a missing or empty `bodies` and a missing
 /// `material` to the handler's own message; `sketch` is an id, a name or `null`.
@@ -547,6 +569,13 @@ fn the_types_read_each_key_as_the_handler_does() {
         assert_eq!(issues("inspect.colored_components", json!({"enabled": bad.clone()})), ["enabled must be a boolean"], "{bad}");
     }
     assert_eq!(issues("inspect.colored_components", json!({"on": true})), ["unknown key `on`"]);
+    assert_eq!(issues("inspect.colored_bodies", json!({})), none);
+    assert_eq!(issues("inspect.colored_bodies", json!({"enabled": true})), none);
+    assert_eq!(issues("inspect.colored_bodies", json!({"enabled": false})), none);
+    for bad in [json!(null), json!("yes"), json!(1), json!([])] {
+        assert_eq!(issues("inspect.colored_bodies", json!({"enabled": bad.clone()})), ["enabled must be a boolean"], "{bad}");
+    }
+    assert_eq!(issues("inspect.colored_bodies", json!({"on": true})), ["unknown key `on`"]);
     // Neither list command takes a key.
     assert_eq!(issues("engine.commands", json!({"x": 1})), ["unknown key `x`"]);
     assert_eq!(issues("material.list", json!({"x": 1})), ["unknown key `x`"]);
@@ -617,6 +646,17 @@ fn the_schemas_take_what_the_handlers_read() {
     takes(input_schema_for::<DocumentRevisionParams>(), &[(json!({}), true), (json!({"x": 1}), false)]);
     takes(
         input_schema_for::<ColoredComponentsParams>(),
+        &[
+            (json!({}), true),
+            (json!({"enabled": true}), true),
+            (json!({"enabled": false}), true),
+            (json!({"enabled": null}), false),
+            (json!({"enabled": "yes"}), false),
+            (json!({"on": true}), false),
+        ],
+    );
+    takes(
+        input_schema_for::<ColoredBodiesParams>(),
         &[
             (json!({}), true),
             (json!({"enabled": true}), true),

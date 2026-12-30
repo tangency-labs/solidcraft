@@ -20,15 +20,15 @@ use crate::schema::inspect::{
 };
 use crate::schema::inspect::{
     BodyCount, BodyFailure, BodyFeaturesParams, BodyFigures, BodyListParams, BodyMeasurement, BodyName, BodyNames, BodyOutcome, BoundingBox,
-    ColoredComponentsParams, ColoredComponentsResult, CommandEntry, CommandsParams, CurveShape, DiskStamp, DocInfoParams, DocInfoResult,
-    DocumentBody, DocumentBodyDetail, DocumentInspectParams, DocumentInspectResult, DocumentParam, DocumentRevisionParams, DocumentSketch, FaceCone,
-    FaceCylinder, FaceKernelInfo, FaceKernelInfoParams, FaceSphere, FaceTorus, KernelBlendKind, KernelCounts, KernelCurveKind, KernelEdgeCurves,
-    KernelFaceKind, KernelFeatureTime, KernelSplineNet, ListedMaterial, MaterialAssignParams, MaterialAssignResult, MaterialListParams,
-    MaterialListResult, MeasureParams, MeasureResult, MeasureTotal, Measured, MeasuredBodies, MeasuredBody, MeasuredSummary, ModelBodyFeatures,
-    ModelEdge, ModelEdges, ModelFace, ModelFaces, ModelThread, ModelThreads, ModelThreadsParams, PointFixedBy, ProfilePiece, RevisionResult,
-    SketchConstraint, SketchCurve, SketchInspectParams, SketchInspected, SketchPoint, SketchProfile, SketchWire, SplineTangentHandle, SummaryBody,
-    SummaryBodyFailure, SummaryBodyFigures, SummaryBodyOutcome, SummaryTotal, SurfaceCurvature, SurfaceType, SurfaceTypesParams, SurfaceTypesResult,
-    SurfaceValue, TimelineEntry, TimelineSummary, ValueAtParams, ValueAtResult, WireArcInfo, WireControlInfo,
+    ColoredBodiesParams, ColoredBodiesResult, ColoredComponentsParams, ColoredComponentsResult, CommandEntry, CommandsParams, CurveShape, DiskStamp,
+    DocInfoParams, DocInfoResult, DocumentBody, DocumentBodyDetail, DocumentInspectParams, DocumentInspectResult, DocumentParam,
+    DocumentRevisionParams, DocumentSketch, FaceCone, FaceCylinder, FaceKernelInfo, FaceKernelInfoParams, FaceSphere, FaceTorus, KernelBlendKind,
+    KernelCounts, KernelCurveKind, KernelEdgeCurves, KernelFaceKind, KernelFeatureTime, KernelSplineNet, ListedMaterial, MaterialAssignParams,
+    MaterialAssignResult, MaterialListParams, MaterialListResult, MeasureParams, MeasureResult, MeasureTotal, Measured, MeasuredBodies, MeasuredBody,
+    MeasuredSummary, ModelBodyFeatures, ModelEdge, ModelEdges, ModelFace, ModelFaces, ModelThread, ModelThreads, ModelThreadsParams, PointFixedBy,
+    ProfilePiece, RevisionResult, SketchConstraint, SketchCurve, SketchInspectParams, SketchInspected, SketchPoint, SketchProfile, SketchWire,
+    SplineTangentHandle, SummaryBody, SummaryBodyFailure, SummaryBodyFigures, SummaryBodyOutcome, SummaryTotal, SurfaceCurvature, SurfaceType,
+    SurfaceTypesParams, SurfaceTypesResult, SurfaceValue, TimelineEntry, TimelineSummary, ValueAtParams, ValueAtResult, WireArcInfo, WireControlInfo,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -38,6 +38,7 @@ const DISTANCE_TO_BODY_CONTRACT: TypedContract<DistanceToBodyParams> = TypedCont
 const IDENTIFICATION_COLOR_CONTRACT: TypedContract<IdentificationColorParams> = TypedContract::new();
 const VALUE_AT_CONTRACT: TypedContract<ValueAtParams> = TypedContract::new();
 const COLORED_COMPONENTS_CONTRACT: TypedContract<ColoredComponentsParams> = TypedContract::new();
+const COLORED_BODIES_CONTRACT: TypedContract<ColoredBodiesParams> = TypedContract::new();
 const SURFACE_TYPES_CONTRACT: TypedContract<SurfaceTypesParams> = TypedContract::new();
 const FACE_KERNEL_INFO_CONTRACT: TypedContract<FaceKernelInfoParams> = TypedContract::new();
 const BODY_LIST_CONTRACT: TypedContract<BodyListParams> = TypedContract::new();
@@ -115,6 +116,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&COLORED_COMPONENTS_CONTRACT)
         .output(output_schema_for::<ColoredComponentsResult>)
         .params("enabled?: bool (omitted: toggle); temporary component colours, without changing appearances"),
+    CommandSpec::new("inspect.colored_bodies", "Body Colors", crate::checked!("inspect.colored_bodies", colored_bodies))
+        .at("SOLID", "INSPECT")
+        .icon("colored_components")
+        .noundo()
+        .contract(&COLORED_BODIES_CONTRACT)
+        .output(output_schema_for::<ColoredBodiesResult>)
+        .params("enabled?: bool (omitted: toggle); temporary distinct muted colours per body, without changing appearances"),
     CommandSpec::new("inspect.surface_types", "Surface Types", crate::checked!("inspect.surface_types", surface_types))
         .at("SOLID", "INSPECT")
         .icon("inspect")
@@ -2285,6 +2293,7 @@ fn set_identification_color(s: &mut Session, p: &Value) -> Result<Value> {
         _ => return Err(bad(CMD, "choose exactly one body, feature or component")),
     }
     if color.is_some() {
+        s.colored_bodies = false;
         s.colored_components = Some(());
     }
     typed_reply(CMD, IdentificationColorResult { color, uniform, enabled: s.colored_components.is_some(), param_warnings: Vec::new() })
@@ -2295,12 +2304,27 @@ fn colored_components(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad("inspect.colored_components", "enabled must be a boolean"));
     }
     let enabled = bool_(p, "enabled").unwrap_or(s.colored_components.is_none());
-    if enabled && s.colored_components.is_none() {
-        s.colored_components = Some(());
-    } else if !enabled {
+    if enabled {
+        s.colored_bodies = false;
+        if s.colored_components.is_none() {
+            s.colored_components = Some(());
+        }
+    } else {
         s.colored_components = None;
     }
     typed_reply("inspect.colored_components", ColoredComponentsResult { enabled, param_warnings: Vec::new() })
+}
+
+fn colored_bodies(s: &mut Session, p: &Value) -> Result<Value> {
+    if p.get("enabled").is_some_and(|v| !v.is_boolean()) {
+        return Err(bad("inspect.colored_bodies", "enabled must be a boolean"));
+    }
+    let enabled = bool_(p, "enabled").unwrap_or(!s.colored_bodies);
+    s.colored_bodies = enabled;
+    if enabled {
+        s.colored_components = None;
+    }
+    typed_reply("inspect.colored_bodies", ColoredBodiesResult { enabled, param_warnings: Vec::new() })
 }
 
 fn surface_types(s: &mut Session, p: &Value) -> Result<Value> {

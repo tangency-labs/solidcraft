@@ -1253,6 +1253,11 @@ pub fn component_color(s: &Session, component: u64) -> Option<[u8; 3]> {
     Some(s.doc.component_identification_color(component))
 }
 
+/// Automatic muted colour assigned to a body by its index in the evaluated world state.
+pub fn body_color(s: &Session, index: usize) -> Option<[u8; 3]> {
+    s.colored_bodies.then(|| solidcraft_doc::component_color::automatic_body_color(index))
+}
+
 /// The scene for a headless render, cut by the session's section. A model that cannot be placed
 /// is the error.
 pub fn scene(s: &Session, cam: &Camera) -> Result<Scene> {
@@ -1700,6 +1705,9 @@ fn build_scene(
         } else if s.surface_types {
             // Surface Types: a plane keeps the stock grey, whatever look the body has.
             p.body
+        } else if s.colored_bodies {
+            let [r, g, b] = solidcraft_doc::component_color::automatic_body_color(body_idx);
+            Rgb(r, g, b)
         } else if s.colored_components.is_some() {
             let [r, g, b] = s.doc.identification_tint(body).color;
             Rgb(r, g, b)
@@ -1713,6 +1721,10 @@ fn build_scene(
             // Surface Types: each face in its kind's colour, whatever look the design gives it.
             all_faces_opaque = Some(true);
             surface_types_face_colors(&body.body, &p.kernel_kinds)
+        } else if s.colored_bodies {
+            // Body Colors shares the body's opacity with no face overrides or surface finish.
+            all_faces_opaque = Some(true);
+            Vec::new()
         } else if s.colored_components.is_some() {
             // Identification colours share the body's opacity and have no surface finish.
             all_faces_opaque = Some(true);
@@ -1736,8 +1748,8 @@ fn build_scene(
         let opacity = if selected { 1.0 } else { s.doc.model_body_opacity(body) as f32 };
         // The body's finish (metallic, roughness, IOR), if its appearance has one: the picture
         // shades the body with it, as the modelling viewport does. A body drawn in another
-        // colour (a selection, a coloured component) or drawn see-through has none.
-        let finish = if selected || s.surface_types || s.colored_components.is_some() {
+        // colour (a selection, a coloured component or body) or drawn see-through has none.
+        let finish = if selected || s.surface_types || s.colored_bodies || s.colored_components.is_some() {
             None
         } else {
             let look = s.doc.model_body_look(body).map(|l| l.opaque_surface()).transpose().map_err(|e| EngineError::Other(e.to_string()))?;

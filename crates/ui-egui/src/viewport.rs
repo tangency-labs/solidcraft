@@ -3024,9 +3024,42 @@ struct AppearanceCache {
     /// looks.
     doc: Option<(usize, Colouring)>,
     faces: FaceAppearanceHashes,
+    /// World-state body index order used when automatic body colours (`inspect.colored_bodies`)
+    /// are active, keyed by `Arc::as_ptr(&world) as usize`.
+    body_order_world: Option<usize>,
+    body_order: std::collections::HashMap<String, usize>,
     /// Each body's appearance key, reused while the document and its geometry are unchanged.
     keys: std::collections::HashMap<String, u64>,
     bodies: std::collections::HashMap<String, (u64, std::sync::Arc<ResolvedAppearance>)>,
+}
+
+impl AppearanceCache {
+    fn sync_body_order(&mut self, world: Option<&std::sync::Arc<solidcraft_engine::doc::ModelState>>, colored: Colouring) {
+        if !colored.bodies {
+            if self.body_order_world.is_some() {
+                self.body_order_world = None;
+                self.body_order.clear();
+            }
+            return;
+        }
+        let Some(world) = world else { return };
+        let world_id = std::sync::Arc::as_ptr(world) as usize;
+        if self.body_order_world != Some(world_id) {
+            self.body_order_world = Some(world_id);
+            self.body_order.clear();
+            for (i, b) in world.bodies.iter().enumerate() {
+                self.body_order.entry(b.name.clone()).or_insert(i);
+            }
+            self.keys.clear();
+        }
+    }
+
+    fn auto_body_color(&self, b: &solidcraft_engine::doc::ModelBody, colored: Colouring) -> Option<[u8; 3]> {
+        colored.bodies.then(|| {
+            let index = self.body_order.get(&b.name).copied().unwrap_or(0);
+            solidcraft_engine::doc::component_color::automatic_body_color(index)
+        })
+    }
 }
 
 /// A feature may have faces on several bodies. Hash its colours once per document change,
@@ -3077,21 +3110,25 @@ fn hash_look(look: Option<&solidcraft_engine::doc::appearance::Look>, h: &mut im
 }
 
 /// What a body's resolved look depends on: its geometry (imported paint), the body/component
-/// looks, its material and that material's look, its face appearances, and component colouring.
+/// looks, its material and that material's look, its face appearances, and identification colouring.
 /// What colours the view gives bodies over their own looks: the temporary component colours
-/// (`inspect.colored_components`) or the Surface Types view's (`inspect.surface_types`).
+/// (`inspect.colored_components`), automatic body colours (`inspect.colored_bodies`), or the
+/// Surface Types view's (`inspect.surface_types`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct Colouring {
     components: bool,
+    bodies: bool,
     kernel: bool,
 }
 
 impl Colouring {
     fn of(app: &SolveApp) -> Colouring {
-        // Render's hover pass shows the product finish even with Component Colors on in Design.
+        // Render's hover pass shows the product finish even with identification colours on in Design.
         let kernel = app.session.surface_types;
-        let components = !kernel && app.session.colored_components.is_some() && !crate::render_workspace::active(app);
-        Colouring { components, kernel }
+        let in_render = crate::render_workspace::active(app);
+        let bodies = !kernel && !in_render && app.session.colored_bodies;
+        let components = !kernel && !bodies && !in_render && app.session.colored_components.is_some();
+        Colouring { components, bodies, kernel }
     }
 }
 
@@ -3100,20 +3137,27 @@ fn body_appearance_key(
     b: &solidcraft_engine::doc::ModelBody,
     faces: &FaceAppearanceHashes,
     colored: Colouring,
+    auto_body: Option<[u8; 3]>,
 ) -> u64 {
     use std::hash::{Hash as _, Hasher as _};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     b.geometry_key().unwrap_or(0).hash(&mut h);
     // a body's own colour, which a recoloured weld bead changes with nothing else (W68)
     b.body.color().map(|c| c.map(f32::to_bits)).hash(&mut h);
-    look_key(doc, b, faces, colored).hash(&mut h);
+    look_key(doc, b, faces, colored, auto_body).hash(&mut h);
     h.finish()
 }
 
 /// What a body looks like, whatever its geometry: its definition's appearance and material,
-/// its component's, its faces' looks and the component colouring. Every placement of a part
+/// its component's, its faces' looks and any identification colouring. Every placement of a part
 /// that looks the same has the same key (its geometry key differs with where it is placed).
-fn look_key(doc: &solidcraft_engine::doc::Document, b: &solidcraft_engine::doc::ModelBody, faces: &FaceAppearanceHashes, colored: Colouring) -> u64 {
+fn look_key(
+    doc: &solidcraft_engine::doc::Document,
+    b: &solidcraft_engine::doc::ModelBody,
+    faces: &FaceAppearanceHashes,
+    colored: Colouring,
+    auto_body: Option<[u8; 3]>,
+) -> u64 {
     use std::hash::{Hash as _, Hasher as _};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     let name = b.definition_name();
@@ -3124,7 +3168,9 @@ fn look_key(doc: &solidcraft_engine::doc::Document, b: &solidcraft_engine::doc::
     hash_look(material.and_then(|m| doc.material_look(m)).as_ref(), &mut h);
     faces.by_body.get(name).copied().unwrap_or(0).hash(&mut h);
     colored.hash(&mut h);
-    if colored.components {
+    if let Some(color) = auto_body {
+        color.hash(&mut h);
+    } else if colored.components {
         let tint = doc.identification_tint(b);
         tint.hash(&mut h);
         if !tint.uniform
@@ -3160,23 +3206,26 @@ fn cached_appearance(
 ) -> std::sync::Arc<ResolvedAppearance> {
     let doc_id = std::sync::Arc::as_ptr(doc) as usize;
     let colored = Colouring::of(app);
+    let world = colored.bodies.then(|| crate::open_meshing::session_world(&app.session));
     let display = app.display_opacity(&b.name);
-    let identity = {
+    let (identity, auto_body) = {
         let mut appearance = app.viewport.appearance.lock().unwrap_or_else(|e| e.into_inner());
         if appearance.doc != Some((doc_id, colored)) {
             appearance.doc = Some((doc_id, colored));
             appearance.faces = face_appearance_hashes(doc);
             appearance.keys.clear();
         }
-        let identity = at_display_key(body_appearance_key(doc, b, &appearance.faces, colored), display);
+        appearance.sync_body_order(world.as_ref(), colored);
+        let auto_body = appearance.auto_body_color(b, colored);
+        let identity = at_display_key(body_appearance_key(doc, b, &appearance.faces, colored, auto_body), display);
         if let Some((key, resolved)) = appearance.bodies.get(&b.name)
             && *key == identity
         {
             return resolved.clone();
         }
-        identity
+        (identity, auto_body)
     };
-    let resolved = std::sync::Arc::new(resolve_appearance(app, doc, b));
+    let resolved = std::sync::Arc::new(resolve_appearance(app, doc, b, auto_body));
     let mut appearance = app.viewport.appearance.lock().unwrap_or_else(|e| e.into_inner());
     if appearance.doc == Some((doc_id, colored)) {
         appearance.bodies.insert(b.name.clone(), (identity, resolved.clone()));
@@ -3191,7 +3240,12 @@ fn has_face_looks(app: &SolveApp, b: &solidcraft_engine::doc::ModelBody) -> bool
     !cached_appearance(app, doc, b).face_looks.is_empty()
 }
 
-fn resolve_appearance(app: &SolveApp, doc: &solidcraft_engine::doc::Document, b: &solidcraft_engine::doc::ModelBody) -> ResolvedAppearance {
+fn resolve_appearance(
+    app: &SolveApp,
+    doc: &solidcraft_engine::doc::Document,
+    b: &solidcraft_engine::doc::ModelBody,
+    auto_body: Option<[u8; 3]>,
+) -> ResolvedAppearance {
     #[cfg(test)]
     app.viewport.appearance_resolves.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let colored = Colouring::of(app);
@@ -3208,6 +3262,16 @@ fn resolve_appearance(app: &SolveApp, doc: &solidcraft_engine::doc::Document, b:
         };
     }
     let opacity = doc.model_body_opacity(b);
+    if let Some([red, green, blue]) = auto_body {
+        return ResolvedAppearance {
+            component: Some(Color32::from_rgb(red, green, blue)),
+            body: None,
+            opacity,
+            display: app.display_opacity(&b.name),
+            face_looks: std::collections::HashMap::new(),
+            pbr: None,
+        };
+    }
     if colored.components {
         let [red, green, blue] = doc.identification_tint(b).color;
         return ResolvedAppearance {
@@ -5242,6 +5306,7 @@ fn body_scene(
             // key comes back unchanged are still reused.
             appearance.keys.clear();
         }
+        appearance.sync_body_order(Some(st), colored);
         // Each body's appearance key, whether it is faded, and its slots, allocated before the
         // scene's palette is copied so its stable prefix covers them (the colours are written in the
         // loop below, into both the arena and the scene's palette). Copies of a part placed
@@ -5255,11 +5320,12 @@ fn body_scene(
                 // A disabled placement's bodies are drawn see-through, as faded ones are.
                 let faded = body_faded(app, b, &active_bodies) || isolate_ghost(app, &b.name).is_some() || app.session.body_disabled(&b.name);
                 let display = app.display_opacity(&b.name);
+                let auto_body = appearance.auto_body_color(b, colored);
                 // (the Weld panel's preview changes colour with no edit of the design)
                 let identity = match appearance.keys.get(&b.name).copied().filter(|_| !crate::dialogs_weld::is_preview(app, &b.name)) {
                     Some(key) => key,
                     None => {
-                        let key = body_appearance_key(scene_doc, b, &appearance.faces, colored);
+                        let key = body_appearance_key(scene_doc, b, &appearance.faces, colored, auto_body);
                         appearance.keys.insert(b.name.clone(), key);
                         key
                     }
@@ -5270,7 +5336,7 @@ fn body_scene(
                     // A copy drawn finer than the others (zoomed in on) is drawn from its own plan, in
                     // its face slots: shared, they would name no motion, and a joint drag would leave it.
                     .filter(|_| repeated_copy(app, b) && refined(app, b).is_none())
-                    .map(|definition| (definition, at_display_key(look_key(scene_doc, b, &appearance.faces, colored), display)));
+                    .map(|definition| (definition, at_display_key(look_key(scene_doc, b, &appearance.faces, colored, auto_body), display)));
                 let slots = match copy {
                     Some((definition, look)) => {
                         let key =
@@ -5286,7 +5352,7 @@ fn body_scene(
                 let resolved = match appearance.bodies.get(&b.name) {
                     Some((key, resolved)) if *key == identity => resolved.clone(),
                     _ => {
-                        let resolved = std::sync::Arc::new(resolve_appearance(app, scene_doc, b));
+                        let resolved = std::sync::Arc::new(resolve_appearance(app, scene_doc, b, auto_body));
                         appearance.bodies.insert(b.name.clone(), (identity, resolved.clone()));
                         resolved
                     }
@@ -12105,6 +12171,7 @@ fn highlight_opaque(app: &SolveApp, b: &solidcraft_engine::doc::ModelBody, activ
     let preview = preview_doc.as_ref().unwrap_or(&app.session.doc);
     let faces_opaque = app.ui.visual_style == 2
         || Colouring::of(app).components
+        || Colouring::of(app).bodies
         || cached_appearance(app, preview, b).face_looks.values().all(|l| l.opacity >= 0.999);
     !body_faded(app, b, active_bodies)
         && !app.session.body_disabled(&b.name)
@@ -13424,7 +13491,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
         }
         let m = if outlines { shown(b) } else { drawn(b) };
         let use_outlines = outlines && has_pickable_outline(&m);
-        let marked = Colouring::of(app).components.then(|| cached_appearance(app, &s.doc, b));
+        let marked = (Colouring::of(app).components || Colouring::of(app).bodies).then(|| cached_appearance(app, &s.doc, b));
         let base = marked.as_ref().and_then(|a| a.component).or_else(|| body_color(&s.doc, b)).unwrap_or(t.body);
         let k = t.hover_face_lift;
         let lift = |c: Color32| [c.r().saturating_add(k), c.g().saturating_add(k), c.b().saturating_add(k), 255];

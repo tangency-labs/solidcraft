@@ -292,6 +292,29 @@ pub struct ColoredComponentsResult {
     pub param_warnings: Vec<String>,
 }
 
+/// Show or hide automatic distinct muted colours per body (`inspect.colored_bodies`), the Inspect
+/// panel's toggle.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct ColoredBodiesParams {
+    /// True colours each body with a distinct muted tone, false shows the model's own looks;
+    /// left out, the command toggles them.
+    #[serde(default, deserialize_with = "enabled_flag", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub enabled: Option<bool>,
+}
+
+/// What `inspect.colored_bodies` returns: whether the body colours are shown now.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ColoredBodiesResult {
+    /// Whether automatic distinct body colours are shown. They are a view setting: never saved
+    /// with the design, and no appearance is changed.
+    pub enabled: bool,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
 /// Show or hide the Surface Types colours (`inspect.surface_types`), the Inspect panel's toggle.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]

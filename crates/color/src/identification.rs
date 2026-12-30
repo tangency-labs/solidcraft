@@ -32,3 +32,61 @@ pub const PALETTE: [[u8; 3]; 24] = [
     [230, 92, 126],
     [230, 126, 92],
 ];
+
+/// Balanced, muted tones for automatic per-body viewport colouring (`inspect.colored_bodies`).
+/// Generated from perceptually uniform OKLCH lightness (`0.70`–`0.81`) and restrained chroma
+/// (`0.075`–`0.095`) across four hue passes (120°, +60°, +30°, +15°), so neighbouring bodies stay
+/// clearly distinct without neon or harsh high-contrast saturation.
+pub const BODY_PALETTE: &[[u8; 3]] = &[
+    [231, 155, 136],
+    [130, 194, 152],
+    [145, 173, 235],
+    [205, 186, 114],
+    [107, 192, 207],
+    [209, 152, 203],
+    [226, 171, 117],
+    [109, 195, 184],
+    [175, 159, 225],
+    [170, 194, 130],
+    [113, 179, 225],
+    [222, 145, 163],
+    [240, 173, 172],
+    [133, 175, 124],
+    [156, 197, 244],
+    [193, 159, 102],
+    [133, 208, 209],
+    [176, 143, 197],
+    [205, 146, 113],
+    [143, 209, 185],
+    [179, 185, 241],
+    [167, 170, 106],
+    [95, 170, 198],
+    [233, 172, 202],
+];
+
+#[cfg(test)]
+mod tests {
+    use super::BODY_PALETTE;
+
+    #[test]
+    fn body_palette_entries_are_unique_muted_and_separated() {
+        let unique: std::collections::BTreeSet<[u8; 3]> = BODY_PALETTE.iter().copied().collect();
+        assert_eq!(unique.len(), BODY_PALETTE.len());
+        for &[r, g, b] in BODY_PALETTE {
+            let max = r.max(g).max(b) as f32 / 255.0;
+            let min = r.min(g).min(b) as f32 / 255.0;
+            let sat = if max > 0.0 { (max - min) / max } else { 0.0 };
+            assert!((0.20..=0.55).contains(&sat), "expected muted saturation for [{r}, {g}, {b}], got {sat:.2}");
+            assert!((0.65..=0.97).contains(&max), "expected balanced value for [{r}, {g}, {b}], got {max:.2}");
+        }
+        // First six bodies (the most common multi-body parts) stay clearly distinct from each other.
+        for i in 0..6 {
+            for j in (i + 1)..6 {
+                let a = BODY_PALETTE[i];
+                let b = BODY_PALETTE[j];
+                let dist_sq: i32 = (0..3).map(|k| (i32::from(a[k]) - i32::from(b[k])).pow(2)).sum();
+                assert!(dist_sq >= 3600, "entries {i} ({a:?}) and {j} ({b:?}) are too close (dist_sq={dist_sq})");
+            }
+        }
+    }
+}

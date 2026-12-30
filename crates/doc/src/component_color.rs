@@ -56,6 +56,14 @@ impl IdentificationColors {
 /// in `solidcraft-color` so the view's other identification colours (Surface Types) share it.
 pub use solidcraft_color::IDENTIFICATION_PALETTE as PALETTE;
 
+/// Balanced, muted tones for automatic per-body viewport colouring (`inspect.colored_bodies`).
+pub use solidcraft_color::BODY_COLOR_PALETTE as BODY_PALETTE;
+
+/// Select a muted body colour in body order, wrapping at the end of [`BODY_PALETTE`].
+pub fn automatic_body_color(index: usize) -> [u8; 3] {
+    BODY_PALETTE.get(index % BODY_PALETTE.len()).copied().unwrap_or([231, 155, 136])
+}
+
 /// Select a colour in creation order, wrapping at the end of the palette.
 pub fn automatic_color(index: u64) -> [u8; 3] {
     PALETTE.get((index % PALETTE.len() as u64) as usize).copied().unwrap_or([230, 161, 92])
@@ -387,5 +395,17 @@ mod tests {
         assert_eq!(automatic_color(0), PALETTE[0]);
         assert_eq!(automatic_color(1), PALETTE[1]);
         assert_eq!(automatic_color(24), PALETTE[0]);
+    }
+
+    #[test]
+    fn automatic_body_color_visits_every_muted_palette_color_and_wraps() {
+        let mut seen = std::collections::BTreeSet::new();
+        for index in 0..BODY_PALETTE.len() {
+            let color = automatic_body_color(index);
+            assert_eq!(color, BODY_PALETTE[index]);
+            assert!(seen.insert(color));
+        }
+        assert_eq!(automatic_body_color(BODY_PALETTE.len()), BODY_PALETTE[0]);
+        assert_eq!(automatic_body_color(BODY_PALETTE.len() + 1), BODY_PALETTE[1]);
     }
 }

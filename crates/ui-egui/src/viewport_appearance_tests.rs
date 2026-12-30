@@ -943,10 +943,10 @@ fn cancelling_theme_preview_restores_viewport_palette_keys() {
     assert_ne!(keys(&h.app), first);
 }
 
-/// The on/off state a screen reader hears for the widget labelled `label`.
-fn announced_state(h: &crate::scenario::Harness, label: &str) -> Option<egui::accesskit::Toggled> {
+/// The on/off state a screen reader hears for the widget labelled `label` inside `handle`.
+fn announced_state_in(h: &crate::scenario::Harness, handle: &str, label: &str) -> Option<egui::accesskit::Toggled> {
     let tree = h.output.accesskit_update.as_ref().unwrap();
-    let row = crate::scenario::rect_of("dropdown:inspect.colored_components").unwrap();
+    let row = crate::scenario::rect_of(handle).unwrap();
     tree.nodes
         .iter()
         .find(|(_, node)| {
@@ -956,6 +956,11 @@ fn announced_state(h: &crate::scenario::Harness, label: &str) -> Option<egui::ac
                     .is_some_and(|bounds| row.contains(egui::pos2(((bounds.x0 + bounds.x1) / 2.0) as f32, ((bounds.y0 + bounds.y1) / 2.0) as f32)))
         })
         .and_then(|(_, node)| node.toggled())
+}
+
+/// The on/off state a screen reader hears for the widget labelled `label`.
+fn announced_state(h: &crate::scenario::Harness, label: &str) -> Option<egui::accesskit::Toggled> {
+    announced_state_in(h, "dropdown:inspect.colored_components", label)
 }
 
 #[test]
@@ -989,6 +994,62 @@ fn inspect_menu_toggles_component_colors_without_a_dialog_and_refreshes_scene() 
     assert!(h.app.session.colored_components.is_none());
     let info = command.info(&h.app.session);
     assert_eq!((info.label, info.icon), ("Component Colors", "colored_components"));
+}
+
+#[test]
+fn inspect_menu_toggles_body_colors_without_a_dialog_and_distinguishes_bodies() {
+    use solidcraft_engine::doc::component_color::automatic_body_color;
+
+    let mut h = crate::scenario::Harness::new();
+    h.app.preferences.language = "en".into();
+    h.app.run("solid.box", json!({"body_name": "First", "length": 10, "width": 10, "height": 10, "corner": [0, 0, 0]})).unwrap();
+    h.app
+        .run("solid.box", json!({"body_name": "Second", "length": 10, "width": 10, "height": 10, "corner": [10, 0, 0], "operation": "new_body"}))
+        .unwrap();
+    h.frames(3);
+
+    let command = solidcraft_engine_app::find_command("inspect.colored_bodies").unwrap();
+    let info = command.info(&h.app.session);
+    assert_eq!((info.label, info.icon), ("Body Colors", "colored_components"));
+
+    h.step(&json!({"click": {"handle": "tab:INSPECT"}})).unwrap();
+    h.frames(2);
+    let original_key = super::scene_key(&h.app);
+    h.step(&json!({"click": {"handle": "panel:INSPECT:CHECK"}})).unwrap();
+    h.frames(2);
+    assert!(h.widget("Body Colors").is_some());
+    assert!(!crate::toolbar::persistent_pressed(&h.app, "inspect.colored_bodies"));
+    assert_eq!(announced_state_in(&h, "dropdown:inspect.colored_bodies", "Body Colors"), Some(egui::accesskit::Toggled::False));
+
+    h.step(&json!({"click": {"handle": "dropdown:inspect.colored_bodies"}})).unwrap();
+    assert!(h.app.session.colored_bodies);
+    assert!(h.app.dialog.is_none());
+    assert_ne!(super::scene_key(&h.app), original_key);
+
+    // The two bodies in the same component resolve to distinct muted body palette colours.
+    let world = h.app.session.world_state().unwrap();
+    let (first_rgba, _) = super::body_face_rgba(&h.app, &world.bodies[0]);
+    let (second_rgba, _) = super::body_face_rgba(&h.app, &world.bodies[1]);
+    let [r0, g0, b0] = automatic_body_color(0);
+    let [r1, g1, b1] = automatic_body_color(1);
+    assert_eq!(first_rgba, [r0, g0, b0, 255]);
+    assert_eq!(second_rgba, [r1, g1, b1, 255]);
+    assert_ne!(first_rgba, second_rgba);
+
+    // Render workspace shows normal appearances even while Body Colors is enabled in Design.
+    h.app.ui.tab = "RENDER".into();
+    let (render_first, _) = super::body_face_rgba(&h.app, &world.bodies[0]);
+    let (render_second, _) = super::body_face_rgba(&h.app, &world.bodies[1]);
+    assert_eq!(render_first, render_second);
+    h.app.ui.tab = "INSPECT".into();
+    h.frames(2);
+
+    h.step(&json!({"click": {"handle": "panel:INSPECT:CHECK"}})).unwrap();
+    h.frames(2);
+    assert!(crate::toolbar::persistent_pressed(&h.app, "inspect.colored_bodies"));
+    assert_eq!(announced_state_in(&h, "dropdown:inspect.colored_bodies", "Body Colors"), Some(egui::accesskit::Toggled::True));
+    h.step(&json!({"click": {"handle": "dropdown:inspect.colored_bodies"}})).unwrap();
+    assert!(!h.app.session.colored_bodies);
 }
 
 /// Every shape the last frame painted in `colour`: point squares, glyph outlines, dimension

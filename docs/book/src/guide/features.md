@@ -60,7 +60,7 @@ does the same.
 | Create | extrude (one side, two sides, symmetric, taper, start offset, to a distance or through all; new body, join, cut, intersect; thin walls along curves), revolve, sweep, loft, box, cylinder, sphere, torus, coil, pipe, rib, web, emboss, hole (simple, counterbore, countersink, tapped; on faces, at distances from edges, or at sketch points; with a print allowance), thread, shaft spline, rectangular/circular/path patterns, mirror |
 | Modify | press pull, fillet, chamfer, shell, draft, parting draft, scale, combine, split body, offset face, replace face, move/copy, align, remove |
 | Construct | offset plane (at a distance or through a point), plane at angle, plane along path |
-| Inspect | measure, section analysis, interference, compare bodies, curvature comb and map, zebra, draft, minimum radius, isocurves, centre of mass, surface types |
+| Inspect | measure, section analysis, interference, compare bodies, curvature comb and map, zebra, draft, minimum radius, isocurves, centre of mass, body colors, surface types |
 
 **Move/Copy** (M) can move several parts in succession. Select a body or component, position it
 and click **Apply**. The window stays open with the selection cleared, ready for the next part.
@@ -89,6 +89,11 @@ you can give the linked component or its bodies their own identification colours
 Scripts use `appearance.identification_color` with either a `body` name, a `feature` id or a `component`
 id (0 for the design root). Set `color` to `[255, 0, 0]` or `"#ff0000"` for red, or omit it
 to clear the colour. For a body or component, add `"uniform": true` to show one colour.
+
+**Body Colors** (Inspect › Check) gives each separate body in the viewport its own muted colour so
+multi-body parts and unjoined Boolean results stand out at a glance. Turning it on leaves physical
+materials, appearances, renders and exports unchanged, and each view keeps its own setting. Scripts
+and agents use `inspect.colored_bodies` to turn it on or off.
 
 **Surface Types** (Solid › Inspect) colours every face by the surface the kernel stores it on, in
 the same colours as Component Colors: a plane keeps the body grey, and a cylinder, cone, sphere,

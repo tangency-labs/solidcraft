@@ -14,7 +14,7 @@ mod sheet_lines;
 pub mod srgb;
 
 pub use analysis::AnalysisColors;
-pub use identification::PALETTE as IDENTIFICATION_PALETTE;
+pub use identification::{BODY_PALETTE as BODY_COLOR_PALETTE, PALETTE as IDENTIFICATION_PALETTE};
 pub use kernel_kinds::KernelKindColors;
 pub use sheet_lines::SheetLines;
 

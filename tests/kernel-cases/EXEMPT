@@ -410,6 +410,7 @@ inspect.accessibility             display analysis: shading
 inspect.analysis                  display analysis: which one is on
 inspect.check_body                read-only query: tested in crates/engine/src/schema/inspect_tests.rs
 inspect.classify_points           exact read query: crates/engine/src/schema/inspect_tests.rs classification, normals, trim, tolerance and hostile inputs
+inspect.colored_bodies            display: automatic muted colour per body, crates/engine/src/view_display_tests.rs
 inspect.colored_components        display: component colours
 inspect.compare_picture           display analysis: a picture compared with the outline
 inspect.control_net               display of a read query: crates/engine/tests/unit/cmd/control_net_tests.rs

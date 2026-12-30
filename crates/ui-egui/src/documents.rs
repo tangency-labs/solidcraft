@@ -8430,15 +8430,19 @@ mod tests {
         let second = view_open(&mut h.app, ViewKind::Model, None, false);
         h.app.session.analysis = Some(SurfaceAnalysis::Zebra { stripes: 8.0, light: None });
         h.app.session.colored_components = Some(());
+        h.app.session.colored_bodies = true;
         assert!(view_activate(&mut h.app, first));
         assert!(h.app.session.colored_components.is_none());
+        assert!(!h.app.session.colored_bodies);
         assert_eq!(h.app.session.analysis, None, "the first view never had the analysis");
         h.app.session.analysis = Some(SurfaceAnalysis::Environment);
         assert!(view_activate(&mut h.app, second));
         assert_eq!(h.app.session.analysis, Some(SurfaceAnalysis::Zebra { stripes: 8.0, light: None }));
         assert!(h.app.session.colored_components.is_some());
+        assert!(h.app.session.colored_bodies);
         assert!(view_activate(&mut h.app, first));
         assert_eq!(h.app.session.analysis, Some(SurfaceAnalysis::Environment));
+        assert!(!h.app.session.colored_bodies);
     }
 
     #[test]
@@ -8449,18 +8453,23 @@ mod tests {
         let source = h.app.docs.views.active().id;
         h.app.session.analysis = Some(SurfaceAnalysis::Zebra { stripes: 7.0, light: None });
         h.app.session.colored_components = Some(());
+        h.app.session.colored_bodies = true;
         let other = view_open(&mut h.app, ViewKind::Model, None, false);
         h.app.session.analysis = Some(SurfaceAnalysis::Environment);
         h.app.session.colored_components = None;
+        h.app.session.colored_bodies = false;
         let copy = view_duplicate(&mut h.app, source).unwrap();
         assert_ne!(copy, source);
         assert_eq!(h.app.session.analysis, Some(SurfaceAnalysis::Zebra { stripes: 7.0, light: None }));
         assert!(h.app.session.colored_components.is_some());
+        assert!(h.app.session.colored_bodies);
         assert!(view_activate(&mut h.app, other));
         assert_eq!(h.app.session.analysis, Some(SurfaceAnalysis::Environment));
         assert!(h.app.session.colored_components.is_none());
+        assert!(!h.app.session.colored_bodies);
         assert!(view_activate(&mut h.app, copy));
         assert_eq!(h.app.session.analysis, Some(SurfaceAnalysis::Zebra { stripes: 7.0, light: None }));
+        assert!(h.app.session.colored_bodies);
     }
 
     #[test]
