@@ -22,6 +22,11 @@ pub struct OffsetChain {
     pub left_out: Vec<String>,
 }
 
+/// Rounds of placing the offsets and solving that [`Sketch::free_restless_offset_ends`] watches.
+const RESTLESS_ROUNDS: usize = 6;
+/// Offset ends that move no further than this, in mm, are at rest.
+const AT_REST: f64 = 1e-6;
+
 impl OffsetChain {
     fn has_free_ends(&self) -> bool {
         self.free_ends && !self.closed && self.topology.is_none()
@@ -296,6 +301,86 @@ impl Sketch {
                     && reads(c)
             });
         needs_solve && self.offset_as_solved(index).is_some_and(|o| o.pieces.iter().all(|p| p.along != Along::Circle))
+    }
+
+    /// Frees the ends of the open offsets that never come to rest in this solved sketch, and
+    /// says whether there were any (#6611).
+    ///
+    /// The ends of an open offset stay straight across from its source's ends, and are put there
+    /// after each solve. When the end of the source is held to the end of the offset in another
+    /// way too, such as both on one horizontal line while the source leans, one follows the other
+    /// for ever: every edit pushed both a little further, and a drag never got where it went. An
+    /// offset that comes to rest by itself, however slowly, is left as it is.
+    pub fn free_restless_offset_ends(&mut self) -> bool {
+        let candidates: Vec<usize> = self.offsets_that_may_be_restless();
+        if candidates.is_empty() {
+            return false;
+        }
+        let mut trial = self.clone();
+        let mut first = Vec::new();
+        for round in 0..=RESTLESS_ROUNDS {
+            let mut placed = trial.clone();
+            if placed.refresh_offsets().is_err() {
+                return false;
+            }
+            let moved: Vec<f64> = candidates.iter().map(|&i| trial.offset_ends_moved(i, &placed)).collect();
+            if round == 0 {
+                if moved.iter().all(|m| *m <= AT_REST) {
+                    return false;
+                }
+                first = moved;
+            } else if round == RESTLESS_ROUNDS {
+                let restless: Vec<usize> =
+                    candidates.iter().zip(first.iter().zip(&moved)).filter(|(_, (a, b))| **b > AT_REST && **b > 0.5 * **a).map(|(i, _)| *i).collect();
+                for i in &restless {
+                    if let Some(offset) = self.offsets.get_mut(*i) {
+                        offset.free_ends = true;
+                    }
+                }
+                return !restless.is_empty();
+            }
+            if !crate::solve_with(&mut placed, &crate::Hold::default(), None, crate::Analysis::StatusOnly, None).keeps_orientation() {
+                return false;
+            }
+            trial = placed;
+        }
+        false
+    }
+
+    /// The open offsets of lines and arcs whose ends are put in place after a solve and that a
+    /// constraint holds to something else.
+    fn offsets_that_may_be_restless(&self) -> Vec<usize> {
+        let held = |index: usize| {
+            let Some(offset) = self.offsets.get(index) else { return false };
+            let ends: std::collections::BTreeSet<usize> = self
+                .curves
+                .iter()
+                .filter(|c| offset.outputs.contains(&c.id))
+                .flat_map(|c| match c.kind {
+                    CurveKind::Line { a, b } | CurveKind::Arc { a, b, .. } => vec![a, b],
+                    _ => Vec::new(),
+                })
+                .collect();
+            self.constraints.iter().any(|c| {
+                let own = matches!(c.kind, ConstraintKind::OffsetDistance { .. }) || self.follows_its_source(&c.kind);
+                !c.driven && !own && self.constraint_points(&c.kind).iter().any(|p| ends.contains(p))
+            })
+        };
+        (0..self.offsets.len())
+            .filter(|&i| {
+                let open = self.offsets.get(i).is_some_and(|o| !o.closed && !o.free_ends && o.topology.is_none());
+                open && held(i)
+                    && !self.offset_is_solved(i)
+                    && self.offset_as_solved(i).is_some_and(|o| o.pieces.iter().all(|p| p.along != Along::Circle))
+            })
+            .collect()
+    }
+
+    /// How far the ends of offset `index` lie from where `other`, the same sketch, has them.
+    fn offset_ends_moved(&self, index: usize, other: &Sketch) -> f64 {
+        let Some(offset) = self.offset_as_solved(index) else { return 0.0 };
+        let ends = offset.pieces.iter().flat_map(|p| [p.start, p.end]);
+        ends.filter_map(|p| Some(self.point(p)?.dist(other.point(p)?))).fold(0.0, f64::max)
     }
 
     /// Whether the solve reads offset `index`: its outputs are unknowns, not held in place.

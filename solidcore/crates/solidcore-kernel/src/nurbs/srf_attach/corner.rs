@@ -40,7 +40,7 @@
 //! decomposition |
 //! | (1,0) | `E_a' ∈ T_P N^b` | `b`'s `α, β, ρ` |
 //! | (0,2), (2,0) | `II_a(E_b', E_b') = n · E_b''`, mirrored | that side's `γ, δ, κ` |
-//! | (1,1) | `II_a(E_a', E_b') = II_b(E_b', E_a')` (Gregory) | `β'_a, ρ'_a, β'_b, ρ'_b`; `α' = 0` |
+//! | (1,1) | `II_a(E_a', E_b') = II_b(E_b', E_a')` (Gregory) | `β'_a, ρ'_a, β'_b, ρ'_b`; `α'` given |
 //! | (1,2), (2,1) | `∂_X ∂_Y^2 (g_a - g_b) = 0`, mirrored | that side's `γ', δ', κ'` |
 //! | (2,2) | `∂_X^2 ∂_Y^2 (g_a - g_b) = 0` | `γ''_a, κ''_a, γ''_b, κ''_b`; `δ'' = 0` |
 //!
@@ -67,7 +67,9 @@
 //! `t_2 = (J - 2 ω_1 T_1(0) - ω_2 T_0(0)) / ω_0`, and `t_2 - (α^2 N_uu - 2αβ N_us + β^2 E'')`
 //! decomposes to `δ, γ, κ`.
 //!
-//! **The slope steps.** (1,1): with `α' = 0`, the tangential part of (C) is
+//! **The slope steps.** (1,1): `α'` is given before them, 0 or the slope that keeps the pull's length
+//! ([`super::targets`], The length beside a corner); its part is in the `D` read from the built rows and
+//! lies in the plane. The tangential part of (C) is
 //! `ω^a_0 (β'_a E_a^h' + ρ'_a P^h_a) - ω^b_0 (β'_b E_b^h' + ρ'_b P^h_b) = D^b_11 - D^a_11`
 //! (each side's terms in its own corner weight); its decomposition on `{ω^a_0 E_a^h',
 //! ω^b_0 E_b^h', ω^a_0 P^h_a}` (the plane's basis, since `E_a' ∦ E_b'` outside the degenerate
@@ -75,7 +77,7 @@
 //! by least norm of `(h_a ρ'_a)^2 + (h_b ρ'_b)^2`: `ρ'_a = z h_b^2 / (h_a^2 + h_b^2)`,
 //! `ρ'_b = -z h_a^2 / (h_a^2 + h_b^2)`. (1,2): side `a`'s `γ', δ', κ'` from the decomposition of
 //! `(J - D^a_12) / ω^a_0` on its own frame, unique; (2,1) mirrored. (2,2): `δ'' = 0` on both sides
-//! by construction (mirroring `α' = 0`), `γ''` from the same plane's decomposition, and
+//! by construction, `γ''` from the same plane's decomposition, and
 //! `κ''_a - κ''_b` split by least norm with the weights `h^4`. So every unknown has one value by
 //! construction: there is no retry. `α`'s Bernstein coefficients `(α_0, α_0, α_1, α_1)` stay
 //! positive with no check: both end values are. `β`, `ρ` are cubic Hermite functions with the
@@ -122,7 +124,7 @@
 //! **The degenerate band** (`E_b'` along `E_a'`, the wrap test's `|s|` within its bound): no
 //! condition is solved. Each side keeps its own `α` (from its free row, as at a free end),
 //! its `β, ρ` and `γ, δ, κ` are the decomposition of the other's edge jet, every slope and second
-//! derivative is 0, and each residual is faded as above. The hold reports G0 at `P`.
+//! derivative but `α`'s is 0, and each residual is faded as above. The hold reports G0 at `P`.
 //!
 //! **Literature.** Gregory 1974 (twist compatibility, condition (1,1)); Barnhill, Brown and
 //! Klucewicz 1978 (twists from boundary data); Farin, *Curves and Surfaces for CAGD*, the Coons
@@ -142,8 +144,8 @@ use crate::nurbs::math::{gamma, CPoint};
 
 use super::field::{deriv, lin4, ops};
 use super::targets::{
-    base2, l1, l4, mag, piece_rows, span, End, EndValues, Frame, Reach, Rows, SidePlan, D3_OPS,
-    RESIDUAL1_OPS, WRAP_END, WRAP_START,
+    base2, fixed_rows, l1, l4, mag, piece_rows, span, End, EndValues, Frame, Functions, Reach,
+    Rows, SidePlan, D3_OPS, RESIDUAL1_OPS, WRAP_END, WRAP_START,
 };
 
 const OP: &str = "nurbs::srf_attach::corner";
@@ -337,17 +339,19 @@ impl<'p> Work<'p> {
             None if self.at_end => (self.far, self.near, None),
             None => (self.near, self.far, None),
         };
-        let (rows, _) = piece_rows(
-            &self.rows,
-            &s,
-            &t,
-            None,
-            (self.fades, &self.plan.places),
-            self.order,
-            fades
-                .as_ref()
-                .map_or([None, None], |[a, b]| [Some(a), Some(b)]),
-        )?;
+        let extra = fades
+            .as_ref()
+            .map_or([None, None], |[a, b]| [Some(a), Some(b)]);
+        let mut fixed = [Vec::new(), Vec::new()];
+        for (m, (slot, extra)) in fixed.iter_mut().zip(extra).enumerate().take(self.order) {
+            let ends = (self.fades, self.plan.places.as_slice());
+            *slot = fixed_rows(self.rows.bounds(), [&s, &t], ends, extra, m + 1)?;
+        }
+        let alpha = self.reach.alpha_on(self.rows.bounds(), &s, &t)?;
+        let f = Functions::of(self.rows.bounds(), &s, &t, alpha, self.order)?;
+        let pin = |e: &EndValues| e.corner.is_none().then_some([e.c1, e.c2]);
+        let [f1, f2] = &fixed;
+        let (rows, _) = piece_rows(&self.rows, &f, [f1, f2], [pin(&s), pin(&t)], self.order)?;
         self.built = rows;
         Ok(())
     }
@@ -514,6 +518,7 @@ fn value1(x: &mut Work<'_>, other: &Work<'_>, degenerate: bool) -> Result<bool> 
     x.near.alpha = alpha;
     x.near.beta = bt;
     x.near.rho = ce;
+    x.reach.keep_length(x.plan, &x.rows, &mut x.near)?;
     x.t1 = t1;
     x.add_fade(1, 0, r)?;
     let n = jn + other.omega_ops + x.omega_ops + SOLVE_OPS;

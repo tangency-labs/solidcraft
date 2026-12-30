@@ -3881,3 +3881,93 @@ fn extrude_to_next_from_a_turned_barrels_side_starts_at_its_level() {
     let (lo, hi) = (stub["bbox"]["min"][0].as_f64().unwrap(), stub["bbox"]["max"][0].as_f64().unwrap());
     assert!((lo - 20.0).abs() < 1e-3 && (hi - 25.0).abs() < 1e-3, "{lo}..{hi}: {stub}");
 }
+
+/// A sheet `Sheet`'s bounds along Z.
+fn sheet_levels(s: &mut Session) -> (f64, f64) {
+    let b = body(s, "Sheet");
+    (b["bbox"]["min"][2].as_f64().unwrap(), b["bbox"]["max"][2].as_f64().unwrap())
+}
+
+/// Surface Extrude From Object (#36979) starts the walls where a solid extrude would. A line on
+/// XY, 4 mm up: from a construction plane at z = 12 it stands from 12 to 16 and follows the plane
+/// to 20; flipped from that plane at 12, 8 to 12; from the top of a box 8 mm high, 8 to 12, and with a
+/// 3 mm start offset, 8 + 3 = 11 to 15.
+#[test]
+fn surface_extrude_starts_from_a_plane_or_a_flat_face() {
+    let cases = [
+        (json!({"from": {"plane": "Deck"}}), 12.0),
+        (json!({"from": {"plane": "Deck"}, "direction": "negative"}), 8.0),
+        (json!({"from": [25, 5, 8]}), 8.0),
+        (json!({"from": [25, 5, 8], "start_offset": 3}), 11.0),
+    ];
+    for (given, low) in cases {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [20, 0, 0], "length": 10, "width": 10, "height": 8, "body_name": "Step"}));
+        run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 12, "name": "Deck"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["l1"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let mut p = json!({"sketch": "S", "curves": ["l1"], "distance": 4, "body_name": "Sheet"});
+        for (key, value) in given.as_object().unwrap() {
+            p[key.as_str()] = value.clone();
+        }
+        run(&mut s, "surface.extrude", p);
+        let (min, max) = sheet_levels(&mut s);
+        assert!((min - low).abs() < 1e-6 && (max - low - 4.0).abs() < 1e-6, "{given}: {min} to {max}");
+    }
+}
+
+/// A sheet follows the construction plane it starts from, and one made without From Object is
+/// saved without the field and opens as it was: a line 4 mm up with a 7 mm start offset stands
+/// from 7 to 11. A start on a curved face is refused.
+#[test]
+fn surface_extrude_from_follows_its_plane_and_old_designs_open_unchanged() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "H", "expression": "12 mm"}));
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": "H", "name": "Deck"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["l1"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": ["l1"], "distance": 4, "start_offset": 7, "body_name": "Sheet"}));
+    let saved = s.doc.to_json();
+    assert!(!saved.contains("\"from\""));
+    let mut s = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
+    let (min, max) = sheet_levels(&mut s);
+    assert!((min - 7.0).abs() < 1e-6 && (max - 11.0).abs() < 1e-6, "{min} to {max}");
+
+    let wall = json!({"sketch": "S", "curves": ["l1"], "distance": 4, "from": {"plane": "Deck"}, "body_name": "Above"});
+    run(&mut s, "surface.extrude", wall);
+    run(&mut s, "parameters.change", json!({"name": "H", "expression": "20 mm"}));
+    let above = body(&mut s, "Above");
+    assert!((above["bbox"]["min"][2].as_f64().unwrap() - 20.0).abs() < 1e-6, "{above}");
+
+    run(&mut s, "solid.sphere", json!({"center": [5, 0, 40], "radius": 15, "body_name": "Ball"}));
+    let refused = s.execute("surface.extrude", &json!({"sketch": "S", "curves": ["l1"], "distance": 4, "from": [5, 0, 25]}));
+    let message = refused.map(|_| ()).map_err(|e: EngineError| e.to_string()).unwrap_err();
+    assert!(message.contains("curved face"), "{message}");
+}
+
+/// Surface Extrude From Object on a face of another component, moved and turned (#36979): the
+/// start follows that face. A box 8 high at x 20 to 30, y 0 to 10, turned 90 degrees about Z and
+/// moved up 5, stands at x -10 to 0, y 20 to 30, its top at 5 + 8 = 13. A wall 4 high starts
+/// there, and at 5 + 14 = 19 once the box is 14 high.
+#[test]
+fn surface_extrude_from_follows_the_face_of_a_moved_part() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "H", "expression": "8 mm"}));
+    run(&mut s, "component.create", json!({"name": "Step"}));
+    let step = s.doc.occurrence_of(s.doc.find_component("Step").unwrap()).unwrap().id;
+    run(&mut s, "solid.box", json!({"corner": [20, 0, 0], "length": 10, "width": 10, "height": "H", "body_name": "Block"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let moved = json!({"occurrence": step, "translate": [0, 0, 5], "axis": [0, 0, 1], "angle": "90 deg", "move_grounded": true});
+    run(&mut s, "occurrence.move", moved);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["l1"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": ["l1"], "distance": 4, "from": [-5, 25, 13], "body_name": "Sheet"}));
+    for (height, low) in [("8 mm", 13.0), ("14 mm", 19.0)] {
+        run(&mut s, "parameters.change", json!({"name": "H", "expression": height}));
+        let (min, max) = sheet_levels(&mut s);
+        assert!((min - low).abs() < 1e-6 && (max - low - 4.0).abs() < 1e-6, "H {height}: {min} to {max}");
+    }
+}
