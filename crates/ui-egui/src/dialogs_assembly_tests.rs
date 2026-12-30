@@ -8237,6 +8237,21 @@ fn set_zero_names_the_features_that_will_rebuild_before_ok() {
     assert!(text.contains("will rebuild") && text.contains(&feature), "{feature}: {text}");
 }
 
+/// Scroll the open dialog down until `handle` is in view, as a user does in a form longer than the
+/// window, and click it.
+fn click_scrolled_to(h: &mut crate::scenario::Harness, handle: &str) {
+    for _ in 0..60 {
+        let view = crate::scenario::rect_of("dialog:body:viewport").expect("the dialog's fields");
+        if crate::scenario::rect_of(handle).is_some_and(|at| view.contains_rect(at)) {
+            h.step(&json!({"click": {"handle": handle}})).unwrap();
+            return;
+        }
+        h.call("ui.scroll", json!({"x": view.center().x, "y": view.center().y, "delta": -60}));
+        h.frames(12);
+    }
+    panic!("{handle} is not in the dialog: {:?}", harness_text(h));
+}
+
 /// Drive Joints and Edit Joint open the window from a button. Drive Joints takes the value it
 /// shows along; Edit Joint with a change not applied yet stays open and says to press OK first.
 #[test]
@@ -8260,7 +8275,7 @@ fn set_zero_opens_from_drive_joints_and_edit_joint() {
 
     h.app.dialog = edit_joint(&h.app, id);
     h.settle();
-    h.step(&json!({"click": {"handle": "joint:set_zero"}})).unwrap();
+    click_scrolled_to(&mut h, "joint:set_zero");
     h.settle();
     assert!(zero(&h), "an untouched Edit Joint opens it");
 
@@ -8268,7 +8283,7 @@ fn set_zero_opens_from_drive_joints_and_edit_joint() {
     let Some(Dialog { kind: Kind::Assembly(Asm::Joint(f)), .. }) = h.app.dialog.as_mut() else { panic!("Edit Joint") };
     f.offset[2] = "7 mm".into();
     h.settle();
-    h.step(&json!({"click": {"handle": "joint:set_zero"}})).unwrap();
+    click_scrolled_to(&mut h, "joint:set_zero");
     h.settle();
     assert!(!zero(&h), "a change would be lost");
 }
