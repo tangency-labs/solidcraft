@@ -1,0 +1,216 @@
+//! The stepped shaft of #37828: (2,0) → (6,0) → (6,10) → (4,10) → (4,18) → (2,18) → close, turned
+//! about z. Its volume is π(36−4)·10 + π(16−4)·8 = 416π.
+
+use super::*;
+
+const TOL: Tolerance = Tolerance {
+    length: 1e-6,
+    angle: 1e-9,
+    area: 1e-6,
+};
+
+fn ring(radius: f64, z: f64, from: f64, to: f64) -> Vec<Vec3> {
+    (0..=16)
+        .map(|i| from + (to - from) * f64::from(i) / 16.0)
+        .map(|a| Vec3::new(radius * a.cos(), radius * a.sin(), z))
+        .collect()
+}
+
+/// The part of a land or shoulder between two angles.
+fn land(radius: f64, [lo, hi]: [f64; 2], outward: bool, [from, to]: [f64; 2]) -> Face {
+    let shape = Shape::Cylinder {
+        origin: Vec3::new(0.0, 0.0, 3.0),
+        axis: Vec3::new(0.0, 0.0, -1.0),
+        radius,
+        outward,
+    };
+    Face {
+        shape,
+        area: radius * (to - from) * (hi - lo),
+        rim: [ring(radius, lo, from, to), ring(radius, hi, from, to)].concat(),
+    }
+}
+
+fn shoulder(z: f64, [inner, outer]: [f64; 2], up: bool, [from, to]: [f64; 2]) -> Face {
+    let normal = Vec3::new(0.0, 0.0, if up { 1.0 } else { -1.0 });
+    let mut rim = ring(outer, z, from, to);
+    if inner > 0.0 {
+        rim.extend(ring(inner, z, from, to));
+    }
+    Face {
+        shape: Shape::Plane {
+            point: Vec3::new(9.0, 1.0, z),
+            normal,
+        },
+        area: 0.5 * (to - from) * (outer * outer - inner * inner),
+        rim,
+    }
+}
+
+const ROUND: [f64; 2] = [0.0, TAU];
+
+fn shaft() -> Vec<Face> {
+    vec![
+        // The large land in halves, as a file splits it.
+        land(6.0, [0.0, 10.0], true, [0.0, PI]),
+        land(6.0, [0.0, 10.0], true, [PI, TAU]),
+        land(4.0, [10.0, 18.0], true, ROUND),
+        land(2.0, [0.0, 18.0], false, ROUND),
+        shoulder(0.0, [2.0, 6.0], false, ROUND),
+        shoulder(10.0, [4.0, 6.0], true, ROUND),
+        shoulder(18.0, [2.0, 4.0], true, ROUND),
+    ]
+}
+
+fn about(faces: &[Face]) -> HalfSection {
+    let axes = suggest_axes(faces, &TOL);
+    half_section(faces, axes[0].axis, &TOL).unwrap()
+}
+
+/// The outline from its lowest, innermost corner.
+fn from_lowest(outline: &[Vec2]) -> Vec<[f64; 2]> {
+    let mut p: Vec<[f64; 2]> = outline.iter().map(|p| [p.x, p.y]).collect();
+    let at = (0..p.len())
+        .min_by(|&a, &b| (p[a][1], p[a][0]).partial_cmp(&(p[b][1], p[b][0])).unwrap())
+        .unwrap();
+    p.rotate_left(at);
+    p
+}
+
+fn near(a: &[[f64; 2]], b: &[[f64; 2]]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|(a, b)| (a[0] - b[0]).abs() < 1e-9 && (a[1] - b[1]).abs() < 1e-9)
+}
+
+#[test]
+fn a_stepped_shaft_gives_back_the_section_it_was_turned_from() {
+    let faces = shaft();
+    let axes = suggest_axes(&faces, &TOL);
+    assert_eq!(axes.len(), 1);
+    assert_eq!(
+        (axes[0].cylinders.clone(), axes[0].planes.clone()),
+        (vec![0, 1, 2, 3], vec![4, 5, 6])
+    );
+    assert!((axes[0].share - 1.0).abs() < 1e-12 && axes[0].axis.direction.z == 1.0);
+    let s = about(&faces);
+    // Measured from the first cylinder's own origin, at z = 3.
+    let want = [
+        [2.0, -3.0],
+        [6.0, -3.0],
+        [6.0, 7.0],
+        [4.0, 7.0],
+        [4.0, 15.0],
+        [2.0, 15.0],
+    ];
+    assert!(near(&from_lowest(&s.outline), &want), "{:?}", s.outline);
+    assert!(s.unresolved.is_empty(), "{:?}", s.unresolved);
+    assert_eq!((s.lands.len(), s.shoulders.len()), (3, 3));
+    assert!((turned_volume(&s.outline) - 416.0 * PI).abs() < 1e-9);
+}
+
+#[test]
+fn a_solid_shaft_closes_along_its_axis() {
+    let faces = [
+        land(5.0, [0.0, 7.0], true, ROUND),
+        shoulder(0.0, [0.0, 5.0], false, ROUND),
+        shoulder(7.0, [0.0, 5.0], true, ROUND),
+    ];
+    let s = about(&faces);
+    assert!(
+        near(
+            &from_lowest(&s.outline),
+            &[[0.0, -3.0], [5.0, -3.0], [5.0, 4.0], [0.0, 4.0]]
+        ),
+        "{:?}",
+        s.outline
+    );
+    assert!((turned_volume(&s.outline) - 175.0 * PI).abs() < 1e-9);
+}
+
+/// Equal lands on both sides of a groove are two, and a blind bore ends on a disc.
+#[test]
+fn a_groove_and_a_blind_bore_are_followed() {
+    let faces = [
+        land(6.0, [0.0, 5.0], true, ROUND),
+        land(4.0, [5.0, 8.0], true, ROUND),
+        land(6.0, [8.0, 20.0], true, ROUND),
+        land(2.0, [12.0, 20.0], false, ROUND),
+        shoulder(0.0, [0.0, 6.0], false, ROUND),
+        shoulder(5.0, [4.0, 6.0], true, ROUND),
+        shoulder(8.0, [4.0, 6.0], false, ROUND),
+        shoulder(12.0, [0.0, 2.0], true, ROUND),
+        shoulder(20.0, [2.0, 6.0], true, ROUND),
+    ];
+    let s = about(&faces);
+    assert_eq!((s.lands.len(), s.outline.len()), (4, 10));
+    // π·36·(5 + 12) + π·16·3 − π·4·8
+    assert!((turned_volume(&s.outline) - 628.0 * PI).abs() < 1e-9);
+}
+
+/// A keyway, a cross hole and a missing sector each leave a ring short of its area, and an off-axis
+/// hole and a cone are named for what they are. None is passed over.
+#[test]
+fn what_the_section_does_not_explain_is_named() {
+    let whys = |faces: &[Face]| about(faces).unresolved;
+    let mut keyway = shaft();
+    keyway[2].area -= 3.0;
+    let covered = 1.0 - 3.0 / (TAU * 4.0 * 8.0);
+    assert!(
+        matches!(whys(&keyway).as_slice(), [(2, Why::Partial(c))] if (c - covered).abs() < 1e-12),
+        "{:?}",
+        whys(&keyway)
+    );
+
+    let mut sector = shaft();
+    sector.remove(1);
+    assert!(
+        matches!(whys(&sector).as_slice(), [(0, Why::Partial(c))] if (c - 0.5).abs() < 1e-12),
+        "{:?}",
+        whys(&sector)
+    );
+
+    let mut hole = shaft();
+    hole[5].area -= PI * 0.25;
+    let mut wall = land(0.5, [0.0, 10.0], false, ROUND);
+    wall.shape = Shape::Cylinder {
+        origin: Vec3::new(5.0, 0.0, 0.0),
+        axis: Vec3::new(0.0, 0.0, 1.0),
+        radius: 0.5,
+        outward: false,
+    };
+    hole.extend([
+        wall,
+        Face {
+            shape: Shape::Other,
+            area: 1.0,
+            rim: Vec::new(),
+        },
+    ]);
+    assert!(
+        matches!(
+            whys(&hole).as_slice(),
+            [(5, Why::Partial(_)), (7, Why::OffAxis), (8, Why::Kind)]
+        ),
+        "{:?}",
+        whys(&hole)
+    );
+}
+
+#[test]
+fn an_outline_that_does_not_close_is_refused() {
+    let mut open = shaft();
+    open.remove(5);
+    let axis = suggest_axes(&open, &TOL)[0].axis;
+    assert_eq!(half_section(&open, axis, &TOL), Err(Refused::Open));
+    let elsewhere = Axis::new(Vec3::new(3.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0)).unwrap();
+    assert_eq!(
+        half_section(&shaft(), elsewhere, &TOL),
+        Err(Refused::NoLand)
+    );
+    assert_eq!(
+        Axis::new(Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 0.0)),
+        None
+    );
+}
