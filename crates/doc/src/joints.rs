@@ -5193,7 +5193,7 @@ pub struct Prepared<'a> {
 
 impl<'a> Prepared<'a> {
     /// Lays out the placement solve of `doc` with its model `st`. `held_contents`: its rigid
-    /// groups' joints ([`Document::rigid_group_joints`]), which the layout borrows. `None` for a
+    /// groups' and its welds' joints ([`Document::held_joints`]), which the layout borrows. `None` for a
     /// design whose solve is more than its own joints laid out once: one with another assembly
     /// active, flexible occurrences of linked subassemblies, component-pattern copies or
     /// associative mirror images placed from their sources, two joints of one id, two occurrences
