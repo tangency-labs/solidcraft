@@ -695,7 +695,7 @@ script_fields! {
         materials, user_materials, body_components, body_offsets,
     ],
     reported: [
-        appearances, identification, canvases, point_clouds, print_faces, named_views, home_view, saved_sections, cable_routes,
+        appearances, identification, canvases, point_clouds, scan_fits, print_faces, named_views, home_view, saved_sections, cable_routes,
         browser_groups, browser_order, timeline_groups, visibility, hidden_sketch_copies, drawings, notes, design_notes, annotations,
         welds, weld_execution_class, weld_standard, weld_symbol_look, named_selections, gears, collision_shapes, material_contacts,
         edgeless_bodies, triangle_edge_bodies, massless_bodies, body_masses, plane_extents, view_frame, plugin_data, render,
@@ -756,6 +756,7 @@ fn timeline_steps(
         (doc.identification.is_empty(), "identification colours (appearance.identification_color)"),
         (doc.canvases.is_empty(), "canvases (reference images)"),
         (doc.point_clouds.is_empty(), "point clouds"),
+        (doc.scan_fits.is_empty(), "scan fit reports (scan.fit_report)"),
         (doc.print_faces.is_empty(), "print-face assignments (body.print_face)"),
         (doc.named_views.is_empty(), "named views"),
         (doc.home_view.is_none(), "the Home view"),

@@ -59,6 +59,7 @@ pub fn command_reads_only(id: &str) -> bool {
         || id.starts_with("model.")
         || id.ends_with(".inspect")
         || id.ends_with(".list")
+        || matches!(id, "scan.fit" | "scan.fit_report")
         || id == "document.revision"
         || id == "view.status_items"
         || matches!(

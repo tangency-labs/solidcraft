@@ -8928,6 +8928,16 @@ fn compose_rename_step(cur: &mut std::collections::BTreeMap<String, String>, ste
     }
 }
 
+/// Evidence captured when a scan fit was accepted. The typed command reply
+/// stays together as a snapshot even if a future version adds report fields.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SavedScanFit {
+    /// Identifies changes to the created geometry since acceptance.
+    pub geometry: String,
+    /// The original selection, placement, choices, residuals and feature ids.
+    pub accepted: serde_json::Value,
+}
+
 /// The document.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(remote = "Self")] // the derived fns are its own, called by the impls after it
@@ -9113,6 +9123,9 @@ pub struct Document {
     /// Scanned points kept as a reference (Insert Point Cloud).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub point_clouds: Vec<crate::point_cloud::PointCloud>,
+    /// Scan comparison snapshots by sketch id. Read by scan.fit_report, never by evaluation.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub scan_fits: std::collections::BTreeMap<u64, std::sync::Arc<SavedScanFit>>,
     /// Comments of feature-input parameters (by name).
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub param_comments: std::collections::BTreeMap<String, String>,
@@ -9927,6 +9940,7 @@ impl Document {
             favorites: Default::default(),
             canvases: Vec::new(),
             point_clouds: Vec::new(),
+            scan_fits: Default::default(),
             param_comments: Default::default(),
             browser_groups: Vec::new(),
             timeline_groups: Vec::new(),
@@ -10451,6 +10465,7 @@ impl Document {
             favorites,
             canvases,
             point_clouds,
+            scan_fits,
             param_comments,
             materials,
             file_materials,
@@ -10548,6 +10563,7 @@ impl Document {
             && *favorites == other.favorites
             && *canvases == other.canvases
             && *point_clouds == other.point_clouds
+            && *scan_fits == other.scan_fits
             && *param_comments == other.param_comments
             && *materials == other.materials
             && *file_materials == other.file_materials
@@ -11913,6 +11929,7 @@ impl Document {
         for f in self.features.iter().filter(|f| gone.contains(&f.id)) {
             self.deleted_feature_names.insert(f.id, f.name.clone());
         }
+        self.scan_fits.retain(|sketch, _| !gone.contains(sketch));
         self.features.retain(|f| !gone.contains(&f.id));
         for group in &mut self.timeline_groups {
             group.features.retain(|feature| !gone.contains(feature));

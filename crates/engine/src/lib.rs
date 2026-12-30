@@ -10593,6 +10593,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         favorites,
         canvases,
         point_clouds,
+        scan_fits,
         param_comments,
         materials,
         file_materials,
@@ -10675,6 +10676,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         && *favorites == b.favorites
         && *canvases == b.canvases
         && *point_clouds == b.point_clouds
+        && *scan_fits == b.scan_fits
         && *param_comments == b.param_comments
         && *materials == b.materials
         && *file_materials == b.file_materials

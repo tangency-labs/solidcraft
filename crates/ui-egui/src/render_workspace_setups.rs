@@ -536,6 +536,8 @@ pub(super) fn same_model_source(app: &SolveApp, document: &std::sync::Weak<solid
                 user_parameter_groups: _,
                 // Design notes record changes; they draw nothing.
                 design_notes: _,
+                // The sketch and axes draw. Their measurement report does not.
+                scan_fits: _,
                 weld_symbol_look: _,
                 next_id,
                 $($field),*

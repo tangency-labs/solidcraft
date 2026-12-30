@@ -4,6 +4,7 @@ use crate::det::DetMath;
 use crate::vector::{add, cross, dot, length, length_and_unit, length_squared, scaled, sub, unit};
 
 mod fit;
+pub mod seats;
 
 pub use fit::{CylinderFit, fit_along};
 

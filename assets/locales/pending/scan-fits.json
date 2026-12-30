@@ -1,0 +1,42 @@
+{
+  "ar": {
+    "cmd.scan.fit": "مقارنة ملاءمات المسح",
+    "cmd.scan.fit_apply": "تطبيق ملاءمة المسح",
+    "cmd.scan.fit_report": "قراءة تقرير ملاءمة المسح"
+  },
+  "de": {
+    "cmd.scan.fit": "Scananpassungen vergleichen",
+    "cmd.scan.fit_apply": "Scananpassung übernehmen",
+    "cmd.scan.fit_report": "Bericht zur Scananpassung lesen"
+  },
+  "en": {
+    "cmd.scan.fit": "Compare Scan Fits",
+    "cmd.scan.fit_apply": "Apply Scan Fit",
+    "cmd.scan.fit_report": "Read Scan Fit Report"
+  },
+  "he": {
+    "cmd.scan.fit": "השוואת התאמות לסריקה",
+    "cmd.scan.fit_apply": "החלת התאמה לסריקה",
+    "cmd.scan.fit_report": "קריאת דוח התאמה לסריקה"
+  },
+  "ja": {
+    "cmd.scan.fit": "スキャンのフィットを比較",
+    "cmd.scan.fit_apply": "スキャンのフィットを適用",
+    "cmd.scan.fit_report": "スキャンのフィット結果を表示"
+  },
+  "ko": {
+    "cmd.scan.fit": "스캔 맞춤 비교",
+    "cmd.scan.fit_apply": "스캔 맞춤 적용",
+    "cmd.scan.fit_report": "스캔 맞춤 보고서 읽기"
+  },
+  "vi": {
+    "cmd.scan.fit": "So sánh kết quả khớp dữ liệu quét",
+    "cmd.scan.fit_apply": "Áp dụng kết quả khớp dữ liệu quét",
+    "cmd.scan.fit_report": "Xem báo cáo khớp dữ liệu quét"
+  },
+  "zh": {
+    "cmd.scan.fit": "比较扫描拟合结果",
+    "cmd.scan.fit_apply": "应用扫描拟合结果",
+    "cmd.scan.fit_report": "查看扫描拟合报告"
+  }
+}

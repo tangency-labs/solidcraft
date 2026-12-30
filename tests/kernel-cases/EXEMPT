@@ -649,6 +649,9 @@ route.delete                      saved assembly route lifecycle: crates/engine/
 route.edit                        saved assembly route lifecycle: crates/engine/src/cmd/motion_tests.rs
 route.list                        saved assembly route and anchor diagnostics: crates/engine/src/cmd/motion_tests.rs
 scan.align                        rigid 3-2-1 scan placement; tested in crates/feature-mesh-fit/src/scan_frame.rs, crates/feature-mesh-fit/src/ops/scan_align.rs, crates/engine/src/cmd/scan_align.rs and crates/ui-egui/src/dialogs_scan_align.rs
+scan.fit                          section comparison in solidcore/crates/cad-geom/src/cylinder/seats.rs and crates/engine/src/cmd/bearing_seats/tests.rs
+scan.fit_apply                    ordinary datum and sketch creation, refit and undo in crates/engine/src/cmd/bearing_seats/tests.rs
+scan.fit_report                   reading frozen measurements after reload and editing in crates/engine/src/cmd/bearing_seats/tests.rs
 select.all                        the selection
 select.boundary                   the selection; crates/engine/src/cmd/edit_tests.rs::select_boundary_takes_the_rim_of_a_face_set_and_leaves_its_holes
 select.clear                      the selection
