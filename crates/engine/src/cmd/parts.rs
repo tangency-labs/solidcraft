@@ -4607,7 +4607,7 @@ fn reseat_countersunk(s: &mut Session, st: &solidcraft_doc::ModelState, comp: u6
     let doc = &s.doc;
     // The new seat of `o`, held against `host`, where it is on the part at the old size's seat.
     let reseated = |o: &JointOrigin, host: &JointOrigin| -> Option<f64> {
-        let Snap::Point { point, z: Some(z), x: None } = &o.snap else { return None };
+        let Snap::Point { point, z: Some(z), x: None, slot_faces: None } = &o.snap else { return None };
         let on_part = doc.occurrences.iter().any(|x| x.id == o.part() && x.component == comp);
         if !on_part || point.x != 0.0 || point.y != 0.0 || z.x != 0.0 || z.y != 0.0 || z.z.abs() != 1.0 {
             return None;

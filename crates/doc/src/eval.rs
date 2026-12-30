@@ -16170,8 +16170,9 @@ impl CaptureStepper {
                                 }
                             }
                             match snap {
-                                crate::joints::Snap::Frame { .. } | crate::joints::Snap::Point { .. } => {}
-                                crate::joints::Snap::FaceCenter { .. }
+                                crate::joints::Snap::Frame { .. } | crate::joints::Snap::Point { slot_faces: None, .. } => {}
+                                crate::joints::Snap::Point { slot_faces: Some(_), .. }
+                                | crate::joints::Snap::FaceCenter { .. }
                                 | crate::joints::Snap::CircleCenter { .. }
                                 | crate::joints::Snap::Edge { .. }
                                 | crate::joints::Snap::BetweenFaces { .. } => {

@@ -646,7 +646,7 @@ fn origin_resolver_matches_resolve_origin_without_searching_the_timeline_per_ori
             origins.push(JointOrigin::new(occ, Snap::FaceCenter { pick, face: None, x: None, mesh_centre: false }));
             origins.push(JointOrigin::new(occ, Snap::Edge { pick, edge: None, face: None, corner: None, axis: None }));
         }
-        origins.push(JointOrigin::new(occ, Snap::Point { point: Vec3::new(1.0, y, 2.0), z: None, x: None }));
+        origins.push(JointOrigin::new(occ, Snap::Point { point: Vec3::new(1.0, y, 2.0), z: None, x: None, slot_faces: None }));
         origins.push(JointOrigin::new(
             occ,
             Snap::FaceCenter { pick: Vec3::new(5.0, y + 5.0, 4.0), face: Some("gone".into()), x: None, mesh_centre: false },
@@ -3059,7 +3059,7 @@ fn a_cams_profile_is_meshed_once() {
     let st = model.state();
     let occurrence = doc.occurrences.iter().find(|o| o.component == comp).unwrap().id;
     // The joint that turns the cam, and the profile picked on the cam's body.
-    let origin = |occ: u64| JointOrigin::new(occ, Snap::Point { point: Vec3::ZERO, z: None, x: None });
+    let origin = |occ: u64| JointOrigin::new(occ, Snap::Point { point: Vec3::ZERO, z: None, x: None, slot_faces: None });
     let joint = Joint {
         id: 1,
         name: "Cam".into(),
@@ -12263,7 +12263,7 @@ fn saved_model_states_share_origin_frames() {
         name: "J1".into(),
         kind: JointKind::Rigid,
         a: origin_a.clone(),
-        b: JointOrigin::new(occ_b, Snap::Point { point: Vec3::ZERO, z: None, x: None }),
+        b: JointOrigin::new(occ_b, Snap::Point { point: Vec3::ZERO, z: None, x: None, slot_faces: None }),
         values: Vec::new(),
         limits: Vec::new(),
         dynamics: Vec::new(),
@@ -12692,7 +12692,7 @@ fn capture_position_preserves_last_valid_joint_pose_when_body_removed() {
         id: 1,
         name: "RigidAB".into(),
         kind: JointKind::Rigid,
-        a: JointOrigin::new(occ_a, Snap::Point { point: Vec3::new(50.0, 0.0, 0.0), z: None, x: None }),
+        a: JointOrigin::new(occ_a, Snap::Point { point: Vec3::new(50.0, 0.0, 0.0), z: None, x: None, slot_faces: None }),
         b: JointOrigin::new(occ_b, Snap::FaceCenter { pick, face: Some(face_b), x: None, mesh_centre: false }),
         values: Vec::new(),
         limits: Vec::new(),
@@ -12981,7 +12981,7 @@ fn capture_position_resolves_sketch_point_joint_when_sketch_appears() {
         id: 1,
         name: "SketchPtAB".into(),
         kind: JointKind::Rigid,
-        a: JointOrigin::new(occ_a, Snap::Point { point: Vec3::new(100.0, 0.0, 0.0), z: None, x: None }),
+        a: JointOrigin::new(occ_a, Snap::Point { point: Vec3::new(100.0, 0.0, 0.0), z: None, x: None, slot_faces: None }),
         b: JointOrigin::new(occ_b, Snap::SketchPoint { sketch: sk_b_id, point: p0_id, x: None }),
         values: Vec::new(),
         limits: Vec::new(),
@@ -13123,7 +13123,7 @@ fn capture_position_flushes_joints_for_foreign_revolve_axis_in_adopt() {
         id: 1,
         name: "ShiftB".into(),
         kind: JointKind::Rigid,
-        a: JointOrigin::new(occ_a, Snap::Point { point: Vec3::new(35.0, 5.0, 10.0), z: Some(Vec3::Z), x: Some(Vec3::X) }),
+        a: JointOrigin::new(occ_a, Snap::Point { point: Vec3::new(35.0, 5.0, 10.0), z: Some(Vec3::Z), x: Some(Vec3::X), slot_faces: None }),
         b: JointOrigin::new(occ_b, Snap::FaceCenter { pick, face: Some(face_b), x: Some(crate::joints::XRef::Dir(Vec3::X)), mesh_centre: false }),
         values: Vec::new(),
         limits: Vec::new(),
@@ -23199,7 +23199,7 @@ fn cam_profile_uses_retained_curves() {
     let st = model.state();
     let occurrence = doc.occurrences.iter().find(|o| o.component == comp).unwrap().id;
     // The joint that turns the cam, and the profile picked on the cam's body.
-    let origin = |occ: u64| JointOrigin::new(occ, Snap::Point { point: Vec3::ZERO, z: None, x: None });
+    let origin = |occ: u64| JointOrigin::new(occ, Snap::Point { point: Vec3::ZERO, z: None, x: None, slot_faces: None });
     let joint = Joint {
         id: 1,
         name: "Cam".into(),

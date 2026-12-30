@@ -1782,8 +1782,11 @@ fn joint_origin_arg(origin: &solidcraft_doc::joints::JointOrigin, doc: &Document
             }
             arg.insert("frame".into(), Value::Object(frame));
         }
-        Snap::Point { point, z, x } => {
+        Snap::Point { point, z, x, slot_faces } => {
             arg.insert("point".into(), json!(world(*point)));
+            if let Some(names) = slot_faces {
+                arg.insert("slot_faces".into(), json!(names));
+            }
             if let Some(z) = z {
                 arg.insert("z".into(), json!(dir(*z)));
             }
