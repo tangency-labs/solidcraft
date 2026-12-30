@@ -10,7 +10,7 @@ use std::f64::consts::{PI, TAU};
 use std::sync::Arc;
 
 use super::{Joint, JointKind, MotionLink, coupling_values, joint_values};
-use crate::config::Column;
+use crate::config::{Column, ConfigRule, RuleEffect};
 use crate::drawing::Drawing;
 use crate::drawing_view::{JointPose, Pose};
 use crate::motion::TraceMotion;
@@ -310,14 +310,27 @@ pub fn zero_refusal(j: &Joint, index: usize) -> Option<String> {
     }
 }
 
+/// Whether `rule` reads parameter `name`: in its condition or in an expression. The parameter that
+/// a range or a list of allowed values is for is only held by the rule, not read.
+fn rule_reads(rule: &ConfigRule, name: &str) -> bool {
+    let target = match &rule.effect {
+        RuleEffect::DriveParameter { parameter, .. }
+        | RuleEffect::ParameterRange { parameter, .. }
+        | RuleEffect::AllowParameterValues { parameter, .. } => parameter == name,
+        RuleEffect::DriveSuppression { .. } => false,
+    };
+    rule.parameter_references().iter().filter(|r| *r == name).count() > usize::from(target)
+}
+
 impl Document {
-    /// What reads the parameter `name` and places a part by it, so that a shift of the number would
-    /// move that part: another joint, a motion link, a motion study, a moved, mirrored or patterned
+    /// What reads the parameter `name` and places a part by it, or may, now or later: another joint, a motion link, a motion study, a moved, mirrored or patterned
     /// occurrence, a Capture Position. One walk follows the value through all that passes it on:
-    /// other parameters, what any configuration row or motion study gives a parameter, and the
-    /// driven dimensions of sketches; what it went through is listed before the reader it reached.
-    /// A reader that may place a part counts as one that does. `unsaved` gives the readers of a
-    /// parameter that the design does not hold.
+    /// other parameters, what any configuration row or rule or motion study gives a parameter, and
+    /// the driven dimensions of the sketches it sizes; what it went through is listed before the
+    /// reader it reached. It finds what the evaluated design can't show: a row that is not active,
+    /// a study, a position to go back to. A part that the design now moves by a feature's shape is
+    /// for the caller to find in the evaluated result. `unsaved` gives the readers of a parameter
+    /// that the design does not hold.
     pub fn param_places_parts(&self, name: &str, unsaved: &dyn Fn(&str) -> Vec<ParamUser>) -> Vec<ParamUser> {
         let mut seen = BTreeSet::from([name.to_string()]);
         let mut pending = vec![(name.to_string(), Vec::<ParamUser>::new())];
@@ -345,9 +358,13 @@ impl Document {
                     places.push(ParamUser::Feature { feature: f.id, name: f.name.clone(), input: "a part's place".into() });
                 }
             }
-            // A rule can drive a parameter or suppress a joint or a feature by it.
-            for rule in self.configs.rules.iter().filter(|r| r.parameter_references().contains(&at)) {
-                places.push(ParamUser::Configuration { row: None, column: format!("rule `{}`", rule.name) });
+            for rule in self.configs.rules.iter().filter(|r| rule_reads(r, &at)) {
+                let by = ParamUser::Configuration { row: None, column: format!("rule `{}`", rule.name) };
+                match &rule.effect {
+                    RuleEffect::DriveParameter { parameter, .. } => follow(parameter, Some(by)),
+                    // It switches a feature, or holds another number, by this one.
+                    _ => places.push(by),
+                }
             }
             for (i, column) in self.configs.columns.iter().enumerate() {
                 let Column::Param(target) = column else { continue };
@@ -362,10 +379,9 @@ impl Document {
                     follow(&p.name, Some(ParamUser::Configuration { row: None, column }));
                 }
             }
-            // A feature that rebuilds may change what any later sketch measures.
             if self.has_driven_params() {
                 let rebuilt = self.features_using_param(&at);
-                for f in self.features.iter().skip_while(|f| !rebuilt.contains(&f.id)) {
+                for f in self.features.iter().filter(|f| rebuilt.contains(&f.id)) {
                     let FeatureKind::Sketch { sketch, .. } = &f.kind else { continue };
                     for d in sketch.driven_dimension_params() {
                         let input = format!("driven dimension {d}");

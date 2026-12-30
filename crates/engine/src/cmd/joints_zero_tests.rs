@@ -536,6 +536,129 @@ fn a_driven_dimension_that_follows_the_value_and_places_a_part_is_refused() {
     assert_eq!(r["rebuilds"].as_array().map(Vec::len), Some(1), "{r}");
 }
 
+/// [`refused`], with every part and body where it was.
+#[track_caller]
+fn refused_and_put_back(s: &mut Session, p: Value) -> String {
+    let before = s.scratch();
+    fn bodies(s: &Session) -> Vec<(String, [f64; 6])> {
+        let bounds = |b: &solidcraft_doc::ModelBody| {
+            let bb = b.body.exact_bounds().unwrap();
+            (b.name.clone(), [bb.min.x, bb.min.y, bb.min.z, bb.max.x, bb.max.y, bb.max.z])
+        };
+        s.model.state().bodies.iter().map(bounds).collect()
+    }
+    let was = bodies(s);
+    let e = refused(s, p);
+    same_places(&before, s, "refused");
+    let now = bodies(s);
+    assert_eq!(was.len(), now.len(), "{e}");
+    for (a, b) in was.iter().zip(&now) {
+        assert!(a.0 == b.0 && a.1.iter().zip(&b.1).all(|(x, y)| (x - y).abs() < 1e-9), "{a:?} is not back: {b:?}");
+    }
+    e
+}
+
+/// A part mirrored across a construction plane that the value places would move when the plane is
+/// built again: refused, and the design is put back. Across a plane that stays, it is accepted.
+#[test]
+fn a_part_mirrored_across_a_plane_placed_by_the_value_is_refused() {
+    for reads in [true, false] {
+        let mut s = named("60 mm", None);
+        part(&mut s, "Bracket", [80.0, 20.0, 0.0]);
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        let offset = if reads { "turn / 1 deg * 1 mm" } else { "40 mm" };
+        run(&mut s, "construct.plane.offset", json!({"base": "YZ", "offset": offset, "name": "Mid"}));
+        // Something that reads the value in both, so that both rebuild.
+        run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": "turn / 1 deg * 1 mm", "corner": [200, 0, 0]}));
+        let r = run(&mut s, "component.mirror", json!({"components": ["Bracket"], "plane": "Mid"}));
+        let image = r["mirrored"][0]["name"].as_str().unwrap().to_string();
+        let p = json!({"joint": "Turn", "to": 25});
+        if reads {
+            let e = refused_and_put_back(&mut s, p);
+            assert!(e.contains(&image) && e.contains("would move") && e.contains("`Mid`"), "{e}");
+        } else {
+            let before = s.scratch();
+            run(&mut s, "joint.set_zero", p);
+            same_places(&before, &s, "the plane stays");
+        }
+    }
+}
+
+/// The copies of a component patterned along a sketch that the value sizes would move: refused.
+#[test]
+fn a_component_patterned_along_a_sketch_sized_by_the_value_is_refused() {
+    let mut s = named("60 mm", None);
+    part(&mut s, "Peg", [0.0, 0.0, 50.0]);
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let sketch = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 80]}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "value": "turn / 1 deg * 1 mm"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l2"], "value": 80}));
+    run(&mut s, "sketch.finish", json!({}));
+    let path = json!({"components": ["Peg"], "path_sketch": sketch, "path": ["l1", "l2"], "count": 3, "spacing": 30});
+    let r = run(&mut s, "solid.pattern.path", path);
+    assert_eq!(r["occurrences"].as_array().map(Vec::len), Some(2), "{r}");
+    let e = refused_and_put_back(&mut s, json!({"joint": "Turn", "to": 25}));
+    assert!(e.contains("Peg") && e.contains("would move"), "{e}");
+}
+
+/// A part driven away from a position that follows the value goes back there with Revert Position,
+/// so the value can't get another zero until the part has a position of its own.
+#[test]
+fn a_position_to_revert_to_that_reads_the_value_is_refused() {
+    let mut s = named("turn / 1 deg * 1 mm", Some("reach"));
+    run(&mut s, "joint.drive", json!({"joint": "Slide", "value": 10}));
+    let e = refused_and_put_back(&mut s, json!({"joint": "Turn"}));
+    assert!(e.contains("Slide (distance (before capture))") && e.contains("make it again at a number"), "{e}");
+    // As the message says.
+    slide_at(&mut s, "10 mm");
+    let before = s.scratch();
+    run(&mut s, "joint.set_zero", json!({"joint": "Turn"}));
+    same_places(&before, &s, "at a number of its own");
+}
+
+/// A sketch that has nothing to do with the value places a part by a driven dimension: accepted,
+/// though it comes after a feature that rebuilds.
+#[test]
+fn a_driven_dimension_of_an_unrelated_sketch_is_no_reason_to_refuse() {
+    let mut s = named("60 mm", None);
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": "turn / 1 deg * 1 mm", "corner": [100, 0, 0], "body_name": "Belt"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [200, 0], "p1": [240, 30]}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["p1", "p3"], "driven": true, "name": "diag"}));
+    run(&mut s, "sketch.finish", json!({}));
+    slide_at(&mut s, "diag");
+    let before = s.scratch();
+    let r = run(&mut s, "joint.set_zero", json!({"joint": "Turn", "to": 25}));
+    assert_eq!(r["rebuilds"].as_array().map(Vec::len), Some(1), "{r}");
+    same_places(&before, &s, "the other sketch stays");
+}
+
+/// A rule that keeps a parameter in a range reads nothing: accepted. One that switches a feature by
+/// the number is refused by its name.
+#[test]
+fn a_rule_is_refused_when_it_reads_the_value_and_not_when_it_gives_a_range() {
+    let mut s = named("turn / 1 deg * 1 mm", None);
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": "reach", "corner": [100, 0, 0], "body_name": "Belt"}));
+    let belt = s.doc.features.last().unwrap().id;
+    run(&mut s, "config.configure", json!({"params": ["reach"]}));
+    run(
+        &mut s,
+        "config.rule",
+        json!({"rule": {"id": "span", "name": "Span", "condition": {"type": "always"},
+            "effect": {"type": "parameter_range", "parameter": "reach", "minimum": "5 mm", "maximum": "50 mm"}}}),
+    );
+    run(&mut s, "joint.set_zero", json!({"joint": "Turn", "to": 25}));
+    run(
+        &mut s,
+        "config.rule",
+        json!({"rule": {"id": "short", "name": "Short", "condition": {"type": "parameter", "parameter": "reach", "operator": "gt", "expression": "100 mm"},
+            "effect": {"type": "drive_suppression", "feature": belt, "value": true}}}),
+    );
+    let e = refused_and_put_back(&mut s, json!({"joint": "Turn", "to": 20}));
+    assert!(e.contains("rule `Short`") && !e.contains("rule `Span`"), "{e}");
+}
+
 /// A position that has the number already: no expression is rewritten and there is no undo step.
 #[test]
 fn a_zero_where_it_is_already_changes_nothing() {

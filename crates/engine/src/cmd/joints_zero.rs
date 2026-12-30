@@ -1,6 +1,9 @@
 //! `joint.set_zero` (#44893): the position a joint stands at gets another number, zero unless one
-//! is given, and no jointed part moves. The shift itself is the document's
-//! ([`solidcraft_doc::Document::shift_joint_zero`]).
+//! is given, and no part moves. The shift itself is the document's
+//! ([`solidcraft_doc::Document::shift_joint_zero`]). The result is evaluated and every part's place
+//! compared: a zero that moves one is refused.
+
+use std::collections::BTreeMap;
 
 use serde_json::Value;
 use solidcraft_doc::expr;
@@ -34,12 +37,28 @@ pub fn zero_problem(s: &Session, id: u64, index: usize) -> Option<String> {
         ));
     }
     let name = j.value_param(index)?;
-    let users = s.doc.param_places_parts(name, &|at| crate::cmd::parameters::pending_move_users(s, at));
+    reader_problem(s, j, index, name, &part_readers(s, name))
+}
+
+/// What places a part by the parameter `name`, now or later, in the design or in a move or a
+/// position that is not captured yet. A joint that is gone has no position to go back to.
+fn part_readers(s: &Session, name: &str) -> Vec<ParamUser> {
+    let here = |u: &ParamUser| !matches!(u, ParamUser::Joint { joint, .. } if s.doc.joint(*joint).is_none());
+    s.doc.param_places_parts(name, &|at| {
+        let mut users = crate::cmd::parameters::pending_move_users(s, at);
+        users.extend(crate::cmd::parameters::pending_joint_base_users(s, at).into_iter().filter(here));
+        users
+    })
+}
+
+/// Why the number of value `index` of joint `j`, named `name`, can't change, when `users` read it.
+fn reader_problem(s: &Session, j: &joints::Joint, index: usize, name: &str, users: &[ParamUser]) -> Option<String> {
     if users.is_empty() {
         return None;
     }
     let list: Vec<String> = users.iter().map(ParamUser::describe).collect();
     let saved = |f: &u64| s.doc.feature(*f).is_some_and(|f| matches!(f.kind, FeatureKind::CapturePosition { .. }));
+    let own_position = |id: &u64, input: &str| s.doc.joint(*id).is_some_and(|j| j.kind.dofs().iter().any(|dof| input.starts_with(dof)));
     // What can go as a whole when its expression can stay with nothing.
     let mut instead = String::new();
     if users.iter().any(|u| matches!(u, ParamUser::Feature { feature, .. } if saved(feature))) {
@@ -48,8 +67,12 @@ pub fn zero_problem(s: &Session, id: u64, index: usize) -> Option<String> {
     if users.iter().any(|u| matches!(u, ParamUser::Configuration { .. })) {
         instead.push_str(", or give that configuration, rule or motion study a value of its own");
     }
+    if users.iter().any(|u| matches!(u, ParamUser::Joint { joint, input, .. } if own_position(joint, input))) {
+        instead
+            .push_str(", or delete the joint that follows it and make it again at a number (joint.drive keeps the old position for Revert Position)");
+    }
     Some(format!(
-        "`{name}`, the {} of joint `{}`, places other parts, which would move with its number: it is read by {}. Take `{name}` out of those expressions first{instead}; a motion link (joint.motion_link) follows this joint and keeps its part in place when the zero is set",
+        "`{name}`, the {} of joint `{}`, gets another number with another zero, and a part is placed, limited or switched by it: it is read by {}. Take `{name}`, or what follows it, out of those expressions first{instead}; a motion link (joint.motion_link) follows this joint and keeps its part in place when the zero is set",
         j.kind.dofs().get(index).copied().unwrap_or("value"),
         j.name,
         list.join(", ")
@@ -83,7 +106,11 @@ pub(super) fn set_zero(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let to = p.get("to").filter(|v| !v.is_null()).map_or(Ok(0.0), |v| value(s, v, angle, cmd))?;
 
-    // The parts where the joints have them, which is where they must stay.
+    // The parts where the design has them, which is where they must stay. A command run before this
+    // one in the same step may have left the design to be evaluated.
+    if s.model.is_stale() || !s.model.fingerprinted_for(&s.doc) {
+        s.refresh();
+    }
     resolve(s);
     let now = active_joint_values(&s.doc).get(&id).and_then(|q| q.get(index)).copied().unwrap_or(0.0);
     if !now.is_finite() {
@@ -93,14 +120,16 @@ pub(super) fn set_zero(s: &mut Session, p: &Value) -> Result<Value> {
     // Without a solve's rounding, so the expressions it is written into can be read.
     let shift = (shown(now - to) * 1e10).round() / 1e10;
     let by = if angle { shift.to_radians() } else { shift };
-    let rebuilds = zero_rebuilds(s, id, index).into_iter().map(|(id, name)| DrivenFeature { id, name }).collect();
+    let rebuilds: Vec<DrivenFeature> = zero_rebuilds(s, id, index).into_iter().map(|(id, name)| DrivenFeature { id, name }).collect();
 
-    let before = crate::cmd::motion::positions(s);
-    let st = s.model.state();
+    let before = Standing::of(s);
     // The position has that number already: nothing to write, and no undo step.
     let done = match shift == 0.0 {
         true => joints::ZeroShifted::default(),
-        false => s.doc_mut().shift_joint_zero(&st, id, index, by).map_err(|e| bad(cmd, e.to_string()))?,
+        false => {
+            let st = s.model.state();
+            s.doc_mut().shift_joint_zero(&st, id, index, by).map_err(|e| bad(cmd, e.to_string()))?
+        }
     };
     if shift != 0.0
         && let Some((values, exprs)) = s.pending_joint_bases.get_mut(&id)
@@ -110,15 +139,13 @@ pub(super) fn set_zero(s: &mut Session, p: &Value) -> Result<Value> {
     let sol = resolve(s);
     keep_synced_capture(s, id);
     check_in_range(s, id, cmd)?;
-    // The joints are solved on the model as it was, so this finds a part that a joint moves. One
-    // placed by a feature that is still to rebuild is found before, by `zero_problem`.
-    if let Some(part) = first_moved(&before, &crate::cmd::motion::positions(s)) {
-        return Err(bad(
-            cmd,
-            format!(
-                "another zero for the {dof} of joint `{joint_name}` would move {part}, so nothing was changed: take what places {part} by this joint's number out first (parameters.users lists what reads a named value)"
-            ),
-        ));
+    if shift != 0.0 {
+        // The design as it is after the command, evaluated: `execute` takes this evaluation as its
+        // own, and puts the design back as it was when this returns an error.
+        s.refresh();
+        if let Some(why) = before.changed(s, id, index, &rebuilds) {
+            return Err(bad(cmd, why));
+        }
     }
 
     let feature_name = |f: &u64| s.doc.feature(*f).map_or_else(|| f.to_string(), |f| f.name.clone());
@@ -180,13 +207,67 @@ fn check_in_range(s: &Session, id: u64, cmd: &str) -> Result<()> {
     Err(bad(cmd, format!("joint `{}` would have an offset, a value or a limit beyond ±1e9: give a smaller `to`", j.name)))
 }
 
-/// The first part that is elsewhere `after` than `before`, by more than a joint solve's own rounding.
-fn first_moved<'a>(before: &[(String, solidcraft_doc::Mat)], after: &'a [(String, solidcraft_doc::Mat)]) -> Option<&'a str> {
-    let apart = |a: &solidcraft_doc::Mat, b: &solidcraft_doc::Mat| {
-        a.iter().zip(b).enumerate().any(|(row, (x, y))| {
-            let most = if row == 3 { joints::SOLVED_PLACEMENT_MM } else { joints::SOLVED_PLACEMENT_RAD };
-            x.iter().zip(y).any(|(x, y)| (x - y).abs() > most)
-        })
-    };
-    before.iter().zip(after).find(|((_, a), (_, b))| apart(a, b)).map(|(_, (name, _))| name.as_str())
+/// What another zero may not change: where every part stands, what the driven dimensions measure,
+/// and whether the design keeps to the limits its rules hold on an edit.
+struct Standing {
+    /// By the occurrences that lead to the part: its name and its place.
+    parts: BTreeMap<Vec<u64>, (String, solidcraft_doc::Mat)>,
+    driven: BTreeMap<String, expr::Value>,
+    within_limits: bool,
+}
+
+impl Standing {
+    fn of(s: &Session) -> Standing {
+        // In the order of `positions`: the occurrences, then the copies in flexible ones.
+        let copies = s.doc.posed_worlds().into_iter().map(|c| [c.occurrence].into_iter().chain(c.through).chain([c.inner]).collect::<Vec<u64>>());
+        let paths: Vec<Vec<u64>> = s.doc.occurrences.iter().map(|o| vec![o.id]).chain(copies).collect();
+        let mut parts: BTreeMap<_, _> = paths.into_iter().zip(crate::cmd::motion::positions(s)).collect();
+        // A move not captured yet is on top of the occurrence's place: under 0, which is no occurrence.
+        for (id, moved) in &s.pending_moves {
+            let name = s.doc.occurrences.iter().find(|o| o.id == *id).map(|o| o.name.clone()).unwrap_or_default();
+            parts.insert(vec![0, *id], (name, *moved));
+        }
+        Standing { parts, driven: s.model.state().driven_params(), within_limits: s.doc.check_edit_limits().is_ok() }
+    }
+
+    /// What is not as it was once the evaluated design has another zero for value `index` of joint
+    /// `id`, with what to do instead; `None` when all is. `rebuilt` are the features that read it.
+    fn changed(&self, s: &Session, id: u64, index: usize, rebuilt: &[DrivenFeature]) -> Option<String> {
+        let now = Standing::of(s);
+        let j = s.doc.joint(id)?;
+        let dof = j.kind.dofs().get(index).copied().unwrap_or("value");
+        let moved = self.parts.iter().filter(|(path, (_, was))| now.parts.get(*path).is_none_or(|(_, at)| joints::placement_moved(was, at)));
+        let new = now.parts.iter().filter(|(path, _)| !self.parts.contains_key(*path));
+        let names: Vec<&str> = moved.chain(new).map(|(_, (name, _))| name.as_str()).collect();
+        if let Some(first) = names.first() {
+            let parts = match names.len() {
+                1 => format!("`{first}`"),
+                n => format!("`{first}` and {} more", n - 1),
+            };
+            let readers: Vec<String> = rebuilt.iter().take(8).map(|f| format!("`{}`", f.name)).collect();
+            let why = match j.value_param(index) {
+                Some(name) if !readers.is_empty() => format!(
+                    "{} read `{name}` and would be built with the new number, and the part is joined to, mirrored across or patterned along one of them or what is built on it. Take `{name}` out of that feature first, or place the part by something else",
+                    readers.join(", ")
+                ),
+                _ => "take what places it by this joint's number out first (parameters.users lists what reads a named value)".into(),
+            };
+            return Some(format!("another zero for the {dof} of joint `{}` would move {parts}, so nothing was changed: {why}", j.name));
+        }
+        // A sketch built on what was rebuilt may measure something else now.
+        let same = |a: &expr::Value, b: &expr::Value| (a.v - b.v).abs() <= 1e-9;
+        for d in now.driven.iter().filter(|(d, v)| self.driven.get(*d).is_none_or(|was| !same(was, v))).map(|(d, _)| d) {
+            let mut users = part_readers(s, d);
+            if let (false, Some(of), Some(name)) = (users.is_empty(), s.doc.driven_param(d), j.value_param(index)) {
+                users.insert(0, ParamUser::Feature { feature: of.feature_id, name: of.feature_name, input: format!("driven dimension {d}") });
+                return reader_problem(s, j, index, name, &users);
+            }
+        }
+        // The limits a rule holds on an ordinary edit are held here too.
+        let broken = s.doc.check_edit_limits().err().filter(|_| self.within_limits)?;
+        Some(format!(
+            "another zero for the {dof} of joint `{}` gives a parameter a value it may not have: {broken}. Change that rule first, or give another `to`",
+            j.name
+        ))
+    }
 }

@@ -264,7 +264,7 @@ pub(super) fn pending_move_users(s: &Session, name: &str) -> Vec<solidcraft_doc:
         .collect()
 }
 
-fn pending_joint_base_users(s: &Session, name: &str) -> Vec<solidcraft_doc::ParamUser> {
+pub(super) fn pending_joint_base_users(s: &Session, name: &str) -> Vec<solidcraft_doc::ParamUser> {
     let uses = |e: &str| expr::references(e).iter().any(|r| r == name);
     let mut out = Vec::new();
     for (&jid, (_, exprs)) in &s.pending_joint_bases {
