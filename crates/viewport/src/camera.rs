@@ -1070,6 +1070,15 @@ impl Camera {
         }
         to
     }
+    /// The same camera looking from direction `back` (target → eye) with `up` at the top of the
+    /// screen, as far as it lies in the screen. `None` when `up` runs along the view, so that it
+    /// says nothing about the top, or a direction isn't finite and nonzero.
+    pub fn looking_from_with_top(&self, back: Vec3, up: Vec3) -> Option<Camera> {
+        let angles = cad_geom::view_orientation::eye_angles(self.to_frame(back), Vec3::ZERO, Some(self.to_frame(up))).ok()?;
+        let to = Camera { yaw: angles.yaw, pitch: angles.pitch, roll: angles.roll, ..*self };
+        // Already looking there: this only stores the turn of a view straight up or down upright.
+        Some(to.turned_to(back, false))
+    }
     /// The same camera looking from direction `back` (target → eye). Straight up or down
     /// keeps the yaw, rounded to the nearest quarter turn so the view stays square.
     pub fn looking_from(&self, back: Vec3) -> Camera {
@@ -1970,6 +1979,35 @@ mod tests {
             let mut near = Camera { fov, distance: 1.5e-3, ..Camera::default() };
             near.zoom_at(0.5, None);
             assert_eq!(near.distance, 1e-3);
+        }
+    }
+
+    /// #38905: the top asked for points up the screen from every direction, a top or bottom view
+    /// stays stored upright, and a direction along the view says nothing about its top.
+    #[test]
+    fn looking_from_with_top_puts_a_direction_at_the_top_of_the_screen() {
+        let own = ViewFrame::new(-Vec3::Y, Vec3::X).unwrap();
+        let ways = [Vec3::X, Vec3::Y, Vec3::Z, Vec3::new(-0.6, 0.0, 0.8), Vec3::new(1.0, -2.0, 0.5), Vec3::new(3.0, 1.0, -7.0)];
+        for (axis, frame) in [(UpAxis::Z, None), (UpAxis::Y, None), (UpAxis::Z, Some(own))] {
+            let cam = Camera { yaw: 0.6, pitch: 0.5, roll: 1.1, distance: 77.0, fov: 0.6, up: axis, frame, ..Camera::default() };
+            for back in ways.into_iter().flat_map(|v| [v, -v]) {
+                let from = back.normalized().unwrap();
+                assert_eq!(cam.looking_from_with_top(back, back * 3.0), None);
+                assert_eq!(cam.looking_from_with_top(back, back * -1.0), None);
+                for top in ways.into_iter().filter(|top| top.normalized().unwrap().cross(from).len() > 1e-6) {
+                    let to = cam.looking_from_with_top(back, top).unwrap();
+                    let up = (top - from * top.dot(from)).normalized().unwrap();
+                    assert!(to.back().dist(from) < 1e-9 && to.basis().1.dist(up) < 1e-9, "{back:?} {top:?}: {to:?}");
+                    assert_eq!((to.target, to.distance, to.fov, to.up, to.frame), (cam.target, cam.distance, cam.fov, cam.up, cam.frame));
+                    if (to.pitch.abs() - std::f64::consts::FRAC_PI_2).abs() < 1e-9 {
+                        assert_eq!(to.roll, 0.0, "straight up or down the heading holds the turn");
+                    }
+                }
+            }
+        }
+        for bad in [Vec3::ZERO, Vec3::new(f64::NAN, 0.0, 1.0)] {
+            assert_eq!(Camera::default().looking_from_with_top(bad, Vec3::Z), None);
+            assert_eq!(Camera::default().looking_from_with_top(Vec3::Z, bad), None);
         }
     }
 

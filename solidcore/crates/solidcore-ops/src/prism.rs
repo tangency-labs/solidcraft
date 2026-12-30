@@ -1880,8 +1880,10 @@ pub fn plane_section_regions_within(
 /// One region of a body's section, measured ([`section_measure`]): each value with the bound the
 /// kernel proves on its measuring of the region as [`plane_section_regions`] reads it. A section
 /// curve within the tolerance of a line is read as that line, and what that moves is in no bound.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SectionRegion {
+    /// The region itself, in the plane's coordinates.
+    pub region: Region2,
     /// Its area, its holes taken away.
     pub area: f64,
     /// The bound on [`SectionRegion::area`].
@@ -1922,6 +1924,7 @@ pub fn section_measure(body: &Body, plane: &Plane, tolerance: f64) -> Result<Vec
                 centroid: convert::record_vec3(r.centroid),
                 centroid_bound: r.measure.centroid_bound,
                 holes: r.holes,
+                region: convert::record_region2(&r.region),
             })
             .collect::<Vec<_>>())
     })

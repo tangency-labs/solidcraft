@@ -581,6 +581,9 @@ pub struct TrimOriginalSurfacesEnv<'a> {
     /// The index in the mark locks of the target B-rep's context
     /// (`pMatchedOrigFace->GetContext()`, found with `sm_FindMarkForContext2`).
     pub target_context: Option<usize>,
+    /// Not upstream (solidcraft#43194): faces of the target no rail may have rolled onto over a
+    /// sharp edge. Where one has, the trim ends as a leak.
+    pub not_beyond: &'a [FaceId],
 }
 
 impl core::fmt::Debug for TrimOriginalSurfacesEnv<'_> {
@@ -3335,6 +3338,10 @@ impl FilletBrep {
         let mut del_faces: Vec<FaceId> = Vec::new();
         let mut collected_faces: Vec<FaceId> = Vec::new();
         let pieces_wanted = !self.any_rail_mated(geom, env)?;
+        // A rail rolled onto a sharp far edge names the face beyond that edge as its own. With
+        // one side rolled the other rail's piece reaches the faces the round swallows; with both
+        // rolled neither rail names one, and the piece is the one across its edge.
+        let both_on_edges = fs.rolled_edges.iter().all(Option::is_some);
 
         // For both Fillet sides (both rails):
         for ii in 0..2usize {
@@ -3511,11 +3518,16 @@ impl FilletBrep {
                 let mut pieces = Vec::new();
                 for (index, &eu) in edgeuses.iter().enumerate().step_by(2) {
                     let eu_face = eu1::face(target, eu)?;
-                    if !(eu_face == orig_face || eu_face.is_some_and(|f| splt_faces.contains(&f))) {
+                    let on_rail_face =
+                        eu_face == orig_face || eu_face.is_some_and(|f| splt_faces.contains(&f));
+                    if !(both_on_edges || on_rail_face) {
                         continue;
                     }
                     // Not upstream (solidcraft#40901): nothing beyond a sharp edge is covered.
-                    if beyond_rolled_edge(fs, ii, orig_face) {
+                    // With both rails on such edges the piece across the edge is.
+                    if on_rail_face && beyond_rolled_edge(fs, ii, orig_face) {
+                        // Not upstream (solidcraft#43194): but not onto a face the caller bars.
+                        bad_trim |= orig_face.is_some_and(|f| env.not_beyond.contains(&f));
                         continue;
                     }
                     // Get OrigBrep->Edge->Binormal evaluation
@@ -5180,6 +5192,7 @@ mod tests {
             brep_mate: &dangling_mate,
             fillet_edge_key: &key,
             target_context: Some(0),
+            not_beyond: &[],
         };
         let mut kept = Vec::new();
         let mut deleted = Vec::new();
@@ -5272,6 +5285,7 @@ mod tests {
             brep_mate: &unmated,
             fillet_edge_key: &key,
             target_context: Some(0),
+            not_beyond: &[],
         };
         let leaked = fb
             .trim_original_surfaces_with_solver(
@@ -5301,6 +5315,7 @@ mod tests {
             brep_mate: &mated,
             fillet_edge_key: &key,
             target_context: Some(0),
+            not_beyond: &[],
         };
         let err = fb
             .trim_original_surfaces_with_solver(

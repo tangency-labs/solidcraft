@@ -1,1 +1,0 @@
-offset: When rebuilding blends through overflow-first scheduling, preserve the original split and its successful results; only after refusal retry with fitting tangent joins kept together, retaining the first refusal if neither try builds. Offset and Shell reblends that do not use overflow-first are unchanged (#42252).
