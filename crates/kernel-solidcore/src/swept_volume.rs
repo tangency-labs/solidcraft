@@ -2,6 +2,7 @@
 //! it), built by solidcore-ops (`solidcore_ops::swept_volume`): the interface's motion handed to
 //! it, its refusals made the kernel's own error.
 
+use solidcore_ops::session::settling_crossings;
 use solidcore_ops::swept_volume::Motion;
 use solidcraft_kernel_api::sweep::SolidMotion;
 
@@ -23,7 +24,7 @@ pub fn swept_volume(b: &Body, motion: &SolidMotion) -> Result<Body> {
 /// # Errors
 /// As [`swept_volume`].
 pub fn swept_volume_direct(b: &Body, motion: &SolidMotion) -> Result<Body> {
-    swept(b, motion, solidcore_ops::swept_volume::swept_volume_direct).and_then(|s| held(&s))
+    swept(b, motion, |b, m| settling_crossings(|| solidcore_ops::swept_volume::swept_volume_direct(b, m))).and_then(|s| held(&s))
 }
 
 /// The parts of [`swept_volume`], apart (`solidcore_ops`' `swept_parts`): `b` where it starts and
@@ -32,13 +33,14 @@ pub fn swept_volume_direct(b: &Body, motion: &SolidMotion) -> Result<Body> {
 /// # Errors
 /// As [`swept_volume`], but for joining the parts.
 pub fn swept_parts(b: &Body, motion: &SolidMotion) -> Result<Vec<Body>> {
-    swept(b, motion, solidcore_ops::swept_volume::swept_parts)?.iter().map(held).collect()
+    swept(b, motion, |b, m| settling_crossings(|| solidcore_ops::swept_volume::swept_parts(b, m)))?.iter().map(held).collect()
 }
 
 /// `sweep` of `b` under `motion`, its refusals made the kernel's own error. Refused with a crossing
-/// the kernel added, it is done once more without ([`solidcore_ops::session::settling_crossings`]):
-/// these calls do not go through `solidcraft_smlib`, which does so for the others (#39214).
-fn swept<T>(b: &Body, motion: &SolidMotion, sweep: fn(&solidcore_ops::Body, &Motion) -> solidcore_ops::Result<T>) -> Result<T> {
+/// the kernel added, each `sweep` here is done once more without ([`settling_crossings`], which
+/// `solidcore_ops`' `swept_volume` does itself): these calls do not go through `solidcraft_smlib`,
+/// which does so for the others (#39214).
+fn swept<T>(b: &Body, motion: &SolidMotion, sweep: impl Fn(&solidcore_ops::Body, &Motion) -> solidcore_ops::Result<T>) -> Result<T> {
     b.require_brep("swept volume")?;
     let form = b.ops_body().ok_or_else(|| KernelError::Failed("swept volume: the kernel could not take the body".into()))?;
     let (ops, _) = &*form;
@@ -48,7 +50,7 @@ fn swept<T>(b: &Body, motion: &SolidMotion, sweep: fn(&solidcore_ops::Body, &Mot
         SolidMotion::Turn { point, axis, angle } => Motion::Turn { point: xyz(point), axis: xyz(axis), angle },
         SolidMotion::Screw { point, axis, angle, rise } => Motion::Screw { point: xyz(point), axis: xyz(axis), angle, rise },
     };
-    solidcore_ops::session::settling_crossings(|| sweep(ops, &motion)).map_err(|e| match e {
+    sweep(ops, &motion).map_err(|e| match e {
         solidcore_ops::Error::Unsupported(why) => KernelError::Invalid(why.into()),
         e => KernelError::Failed(format!("swept volume: {e}")),
     })
@@ -74,7 +76,7 @@ pub fn swept_volume_along(b: &Body, path: &[crate::PathSeg]) -> Result<Body> {
     let (ops, _) = &*form;
     let curves = path.iter().map(crate::smlib_sweeps::path_curve).collect::<Result<Vec<_>>>()?;
     let along = || solidcore_ops::swept_volume::swept_volume_along_curve(ops, &curves);
-    let swept = solidcore_ops::session::settling_crossings(along).map_err(|e| match e {
+    let swept = settling_crossings(along).map_err(|e| match e {
         solidcore_ops::Error::Unsupported(why) => KernelError::Invalid(why.into()),
         solidcore_ops::Error::Argument => {
             KernelError::Invalid("swept volume along a path: an empty path, or one whose start gives no direction".into())
@@ -123,6 +125,24 @@ mod tests {
         assert!(matches!(&r, Err(KernelError::Invalid(why)) if why.contains("corner on the axis")), "{r:?}");
     }
 
+    /// A box turned a hair less than half a turn: refused with a crossing the kernel adds, built
+    /// without it, and built by the other ways round as well. The way 0.71.0 took comes first: 16
+    /// faces, where the motion taken back or halved divides the same solid into 22. A design saved
+    /// with those 16 finds them again.
+    #[test]
+    fn a_turn_keeps_its_faces_where_it_builds_without_the_added_crossing() {
+        let v = solidcore_record::Vec3::new;
+        let [x, y, z] = [-12.092880237089158, -3.699951763203579, 6.071192542056156];
+        let [l, w, h] = [3.5891469340385926, 5.580142940768555, 4.723224702999758];
+        let b = crate::box_solid(v(x, y, z), v(x + l, y + w, z + h)).unwrap();
+        let axis = v(0.05365046517286898, -1.3239887305355837, -0.05223460090771384);
+        let motion = SolidMotion::Turn { point: v(0.0, 0.0, 0.0), axis, angle: 179.999_f64.to_radians() };
+        let swept = crate::swept_volume(&b, &motion).unwrap();
+        assert_eq!(swept.face_count(), 16);
+        let volume = crate::measure(&swept).unwrap().volume;
+        assert!((volume - 1447.72721).abs() < 1e-3, "{volume}");
+    }
+
     /// Two boxes turned half a turn about an axis a degree or so off their edges (#39214). The union
     /// of the parts is refused with a crossing the kernel adds and builds without it, so the sweep
     /// is tried again as every other operation is. The volumes are what 0.71.0 gave before crossings
@@ -153,6 +173,42 @@ mod tests {
             let swept = crate::swept_volume(&b, &motion).unwrap();
             let measured = crate::measure(&swept).unwrap().volume;
             assert!((measured - volume).abs() < 1e-5 * volume, "{measured}, before {volume}");
+        }
+    }
+
+    /// #39912, two turns that 0.71.0 builds and that were refused for a while. A six-sided prism
+    /// turned half a degree about a line 3.6 degrees off its own: some walls leave its sides at so
+    /// small an angle that whether they cross there can be read either way. A box turned half a
+    /// turn: a crossing ends beside a point where two faces touch. The volumes agree with the
+    /// integral of `r` times the angle covered over the axis' half plane.
+    #[test]
+    fn a_prism_barely_turned_and_a_box_turned_by_half_build() {
+        use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
+        let v = solidcore_record::Vec3::new;
+        let corners = [
+            [-2.0409360540014703, -11.17782872201477],
+            [-4.12517631682163, -7.567818691629543],
+            [-8.29365684246195, -7.567818691629542],
+            [-10.37789710528211, -11.17782872201477],
+            [-8.293656842461951, -14.787838752399995],
+            [-4.12517631682163, -14.787838752399995],
+        ];
+        let at = |i: usize| Vec2::new(corners[i % 6][0], corners[i % 6][1]);
+        let outer = Loop2 { segs: (0..6).map(|i| Seg2::Line { a: at(i), b: at(i + 1) }).collect() };
+        let plane = Plane { origin: v(0.0, 0.0, -9.370544855661388), ..Plane::XY };
+        let prism = crate::extrude(&plane, &[Region2 { outer, holes: vec![] }], 0.0, 4.352245072170822).unwrap().remove(0);
+        let [x, y, z] = [-9.134874684420163, -0.981397064132512, 9.419634131287669];
+        let [l, w, h] = [3.8382992700545264, 2.6856626838307442, 5.889100546662163];
+        let block = crate::box_solid(v(x, y, z), v(x + l, y + w, z + h)).unwrap();
+        let off = v(-0.06236464738682151, -0.00991619716189536, 1.0);
+        let across = v(-0.7733033999794424, 0.15119474250481918, -0.18454061399790334);
+        for (body, point, axis, degrees, volume) in
+            [(prism, v(-6.2594165796417895, -11.16782872201477, 0.0), off, 0.5_f64, 197.02480), (block, v(0.0, 0.0, 0.0), across, 180.0, 1168.67464)]
+        {
+            let motion = SolidMotion::Turn { point, axis, angle: degrees.to_radians() };
+            let swept = crate::swept_volume(&body, &motion).unwrap();
+            let measured = crate::measure(&swept).unwrap().volume;
+            assert!((measured - volume).abs() < 1e-5 * volume, "{measured}, integrated {volume}");
         }
     }
 }

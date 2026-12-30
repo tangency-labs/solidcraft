@@ -1,7 +1,7 @@
 //! The bead's curves as the sewing takes them: cubic Bezier chains through points with the
 //! rates they are passed at, and the piece of a section a leg runs along on one face.
 
-use solidcraft_geom::prelude::*;
+use cad_geom::fair_chain::fair_chain;
 use solidcraft_kernel::EdgeSpec;
 use solidcraft_kernel::api::Vec3;
 
@@ -15,8 +15,6 @@ pub(crate) const MOST_PIECES: usize = 512;
 const SQUARE: f64 = 1.0 - 1e-12;
 /// A leg's piece on a cylinder starts with pieces this long (radians about the axis).
 const LEG_TURN: f64 = 0.05;
-/// Two points of a chain nearer than this (mm) are one: the piece between them has no length.
-const NO_LENGTH: f64 = 1e-9;
 
 /// The cubic Bezier chain through `points`, a parameter step `h` apart, passed at `rates` (the
 /// points' rates with the parameter): each piece is the cubic with those ends and end rates.
@@ -54,56 +52,10 @@ pub(crate) fn chain(points: &[Vec3], rates: &[Vec3], h: f64) -> Option<EdgeSpec>
 /// curve that only bounds faces on its part's own surfaces (the root, a leg's point between two
 /// of its part's faces) keeps each piece's own arm, which holds a cylinder closest.
 pub(crate) fn fair(points: &[Vec3], rates: &[Vec3], smooth: bool) -> Option<EdgeSpec> {
-    if points.len() < 2 || points.len() != rates.len() || points.len() - 1 > MOST_PIECES {
+    if points.len() > MOST_PIECES + 1 {
         return None;
     }
-    let chords: Vec<Vec3> = points.windows(2).map(|w| w[1] - w[0]).collect();
-    // The way each piece runs: none for two sections at one point, a piece of no length.
-    let ways: Vec<Option<Vec3>> = chords.iter().map(|c| if c.len() > NO_LENGTH { c.normalized() } else { None }).collect();
-    let way = |i: Option<usize>| i.and_then(|i| ways.get(i).copied().flatten());
-    // The way the chain passes each point.
-    let passes: Vec<Option<Vec3>> = (0..points.len())
-        .map(|j| {
-            let (before, after) = (way(j.checked_sub(1)), way(Some(j)));
-            let runs_on = |t: &Vec3| before.is_none_or(|d| t.dot(d) > 0.0) && after.is_none_or(|d| t.dot(d) > 0.0);
-            let rate = rates.get(j).and_then(|r| r.normalized()).filter(runs_on);
-            rate.or_else(|| match (before, after) {
-                (Some(a), Some(b)) => (a + b).normalized().or(Some(b)),
-                (a, b) => a.or(b),
-            })
-        })
-        .collect();
-    let pass = |j: usize, along: Vec3| passes.get(j).copied().flatten().unwrap_or(along);
-    // The arm each piece wants at both its ends.
-    let wants: Vec<Option<f64>> = (0..chords.len())
-        .map(|i| {
-            let along = way(Some(i))?;
-            // cos^2(a / 4) from cos(a): two half-angle steps.
-            let half = (0.5 * (1.0 + pass(i, along).dot(pass(i + 1, along)).clamp(-1.0, 1.0))).sqrt();
-            Some(chords.get(i)?.len() / (3.0 * (0.5 * (1.0 + half)).max(0.25)))
-        })
-        .collect();
-    let want = |i: Option<usize>| i.and_then(|i| wants.get(i).copied().flatten());
-    // Each point's arm: no more than twice what the shorter piece wants (two thirds of its
-    // chord), past which a piece's two arms would cross.
-    let arm = |j: usize| match (want(j.checked_sub(1)), want(Some(j))) {
-        (Some(a), Some(b)) => (0.5 * (a + b)).min(2.0 * a.min(b)),
-        (a, b) => a.or(b).unwrap_or(0.0),
-    };
-    let mut ctrl = Vec::with_capacity(3 * chords.len() + 1);
-    ctrl.push(*points.first()?);
-    for (i, p) in points.windows(2).enumerate() {
-        let &[p0, p1] = p else { return None };
-        let Some(along) = way(Some(i)) else {
-            // Two sections at one point: a piece of no length.
-            ctrl.extend([p0, p1, p1]);
-            continue;
-        };
-        let own = want(Some(i)).unwrap_or(0.0);
-        let (leaves, reaches) = if smooth { (arm(i), arm(i + 1)) } else { (own, own) };
-        ctrl.extend([p0 + pass(i, along) * leaves, p1 - pass(i + 1, along) * reaches, p1]);
-    }
-    Some(EdgeSpec::Chain { degree: 3, ctrl: ctrl.into() })
+    Some(EdgeSpec::Chain { degree: 3, ctrl: fair_chain(points, rates, smooth)?.into() })
 }
 
 /// An edge's two ends.
@@ -111,6 +63,7 @@ pub(crate) fn ends(edge: &EdgeSpec) -> Option<(Vec3, Vec3)> {
     match edge {
         EdgeSpec::Line { a, b } | EdgeSpec::Arc { a, b, .. } => Some((*a, *b)),
         EdgeSpec::Chain { ctrl, .. } => Some((*ctrl.first()?, *ctrl.last()?)),
+        EdgeSpec::Rational(s) => Some((s.start(), s.end())),
     }
 }
 
@@ -121,6 +74,7 @@ pub(crate) fn points_of(edge: &EdgeSpec) -> Vec<Vec3> {
         EdgeSpec::Line { a, b } => vec![*a, *b],
         EdgeSpec::Arc { a, b, mid } => vec![*a, *mid, *b],
         EdgeSpec::Chain { ctrl, .. } => ctrl.to_vec(),
+        EdgeSpec::Rational(s) => (0..=8).filter_map(|k| s.point(f64::from(k) / 8.0)).collect(),
     }
 }
 
@@ -144,8 +98,11 @@ pub(crate) fn off_surface(edge: &EdgeSpec, surf: &Surf) -> f64 {
 /// The piece of the section through `on` square to `tan` that runs on `surf` from `from` to `to`
 /// (two points of both): a line on a plane or along a cylinder's ruling, an arc of a circle
 /// where the section is square to the cylinder's axis, else a chain along the ellipse, within
-/// `tol` of the cylinder.
+/// `tol` of the cylinder. Across a row on a ball, a cone or a ring: the row's own straight line.
 pub(crate) fn leg_edge(surf: &Surf, on: Vec3, tan: Vec3, from: Vec3, to: Vec3, tol: f64) -> Option<EdgeSpec> {
+    if surf.round() {
+        return Some(EdgeSpec::Line { a: from, b: to });
+    }
     let cut = surf.cut(from, on, tan, to - from)?;
     let Cut::Turn { c, .. } = cut else { return Some(EdgeSpec::Line { a: from, b: to }) };
     let s = cut.travel_to(to)?;
@@ -174,6 +131,7 @@ pub(crate) fn leg_edge(surf: &Surf, on: Vec3, tan: Vec3, from: Vec3, to: Vec3, t
 mod tests {
     use super::*;
     use cad_geom::det::DetMath;
+    use solidcraft_geom::prelude::*;
 
     /// A quarter of a circle of radius 19 in 24 pieces stays within a micrometre of its cylinder.
     #[test]

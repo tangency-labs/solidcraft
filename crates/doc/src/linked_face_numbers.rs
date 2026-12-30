@@ -4,6 +4,10 @@
 //! file. A new version of the file may list the same faces in another order. [`carry`] matches the
 //! faces of the two versions by their exact geometry, so each face that is still there keeps its
 //! number wherever it now stands in the file, and a face that is new gets a number no face had.
+//!
+//! A body can have its shells in another order than the file lists them (a hollow the file has first):
+//! its faces' places in the file are then `solidcraft_kernel::ImportedBody::face_numbers`, and those
+//! of the hollow are named `F<import>:within:<k>`. The numbers kept here are by the place in the body.
 
 use std::collections::{HashMap, HashSet};
 
@@ -50,11 +54,11 @@ pub fn file_digest(step: &str, records: Option<&solidcraft_kernel::ImportRecords
     }
 }
 
-/// The numbers the faces of one body go by, by their place in the file.
+/// The numbers the faces of one body go by, by their place in the body as read.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FaceNumbers {
-    /// Each face's number. Empty: its place in the file.
+    /// Each face's number. Empty: its place in the file ([`place_in_file`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub faces: Vec<usize>,
     /// The first number no face of any version had, so that what refers to a face that is gone
@@ -63,12 +67,28 @@ pub struct FaceNumbers {
     pub next: usize,
 }
 
+/// The place in the file of face `face` of a body as read. `listed` is
+/// `solidcraft_kernel::ImportedBody::face_numbers`: `None` when the body has its faces as the file does.
+pub fn place_in_file(listed: Option<&[usize]>, face: usize) -> usize {
+    listed.and_then(|listed| listed.get(face).copied()).unwrap_or(face)
+}
+
 impl FaceNumbers {
-    /// The number of the face at `place` in the file.
+    /// Whether each face goes by its place in the file.
+    pub fn is_empty(&self) -> bool {
+        self.faces.is_empty()
+    }
+
+    /// The number of face `face` of a body read from a file that lists its faces as `listed` says.
+    pub fn number(&self, listed: Option<&[usize]>, face: usize) -> usize {
+        if self.is_empty() { place_in_file(listed, face) } else { self.of(face) }
+    }
+
+    /// The number of the face at `place` in a body whose file lists its faces as the body has them.
     pub fn of(&self, place: usize) -> usize {
         match self.faces.get(place) {
             Some(number) => *number,
-            None if self.faces.is_empty() => place,
+            None if self.is_empty() => place,
             // The file is read with more faces than when it was numbered.
             None => self.next.saturating_add(place - self.faces.len()),
         }
@@ -101,9 +121,17 @@ pub struct Carried {
     pub parted: Vec<(usize, usize)>,
 }
 
-/// The numbers for the faces of `new`, the next version of `old`. `was` are the numbers `old`'s
-/// file gave, and `old_numbers` the number of each face of `old` as it is held (`None` for a face
-/// with none).
+/// A version of a linked body whose faces have numbers.
+pub struct Numbered<'a> {
+    pub body: &'a Body,
+    /// The number of each face as the design holds it (`None` for a face with none).
+    pub numbers: Vec<Option<usize>>,
+    /// A face of it is named `within:<k>`: its file lists a hollow before the solid round it.
+    pub within: bool,
+}
+
+/// The numbers for the faces of `new`, the next version of `old`. `was` are the numbers the design
+/// kept for `old`, and `listed` the places in the file of `new`'s faces ([`place_in_file`]).
 ///
 /// A face keeps its number when one face of the new version, and no other, lies on its surface and
 /// over it. When none does, the face at its place in the file takes the number, if that one is new
@@ -111,20 +139,33 @@ pub struct Carried {
 /// the only face of the new version that is new, wherever it stands in the file, for the only one
 /// of the old that is not found.
 ///
+/// The numbers are kept, also where they are those the file gives, once a version of it had a hollow
+/// before the solid round it: what names a face `within:<k>` finds it only by kept numbers when the
+/// file has the hollow elsewhere.
+///
 /// `None` when the kernel can't say which faces lie on each other (a mesh body, a failed query).
-pub fn carry(old: &Body, was: &FaceNumbers, old_numbers: &[Option<usize>], new: &Body) -> Option<Carried> {
-    if old.same_content(new) {
+pub fn carry(old: &Numbered<'_>, was: &FaceNumbers, new: &Body, listed: Option<&[usize]>) -> Option<Carried> {
+    let (old, old_numbers, hollow) = (old.body, old.numbers.as_slice(), old.within || listed.is_some());
+    let same = old.same_content(new);
+    if same && (!was.is_empty() || !hollow) {
         return Some(Carried { numbers: was.clone(), ..Carried::default() });
     }
     let count = new.face_count();
     let first_free = old_numbers.iter().flatten().map(|n| n.saturating_add(1)).fold(was.next.max(old_numbers.len()), usize::max);
+    let kept = |faces, next| if hollow || !was.is_empty() { FaceNumbers { faces, next } } else { FaceNumbers::new(faces, next) };
+    if same {
+        // The same body, whose faces the file can list in another order now.
+        let mut next = first_free;
+        let faces = (0..count).map(|k| old_numbers.get(k).copied().flatten().unwrap_or_else(|| take(&mut next))).collect();
+        return Some(Carried { numbers: kept(faces, next), ..Carried::default() });
+    }
     let met = Met::of(old, new)?;
     let mut numbers: Vec<Option<usize>> = vec![None; count];
     let mut changed = Vec::new();
     for (face, number) in old_numbers.iter().enumerate() {
         let Some(number) = *number else { continue };
         let found = met.partner(face);
-        let place = || (0..count).find(|k| was.of(*k) == number).filter(|k| met.is_new(face, *k) && met.same_way(old, face, new, *k));
+        let place = || (0..count).find(|k| was.number(listed, *k) == number).filter(|k| met.is_new(face, *k) && met.same_way(old, face, new, *k));
         if !matches!(found, Some((_, true))) {
             changed.push(number);
         }
@@ -150,16 +191,13 @@ pub fn carry(old: &Body, was: &FaceNumbers, old_numbers: &[Option<usize>], new: 
     changed.sort_unstable();
     changed.dedup();
     let mut next = first_free;
-    let faces = numbers
-        .into_iter()
-        .map(|number| {
-            number.unwrap_or_else(|| {
-                next = next.saturating_add(1);
-                next - 1
-            })
-        })
-        .collect();
-    Some(Carried { numbers: FaceNumbers::new(faces, next), changed, parted })
+    let faces = numbers.into_iter().map(|number| number.unwrap_or_else(|| take(&mut next))).collect();
+    Some(Carried { numbers: kept(faces, next), changed, parted })
+}
+
+/// The number `next`, which no face has then.
+fn take(next: &mut usize) -> usize {
+    std::mem::replace(next, next.saturating_add(1))
 }
 
 /// Which faces of two bodies lie on one surface and over each other.
@@ -395,7 +433,8 @@ fn same_points(a: &[(Vec3, usize)], b: &[(Vec3, usize)]) -> bool {
 
 /// A point inside each of `faces` of `body`; `None` when there is none for one of them.
 fn points_inside(body: &Body, faces: &[usize]) -> Option<Vec<Vec3>> {
-    body.points_inside_faces(faces).ok().or_else(|| {
+    let found = body.points_inside_faces(faces).ok();
+    found.and_then(|found| found.into_iter().map(|at| at.map(|(point, _)| point)).collect()).or_else(|| {
         // A face the kernel places no point in: every point from the triangles instead.
         let shown = crate::ModelBody::new(String::new(), body.clone(), 0);
         let spots = crate::naming::face_spots(&shown);
@@ -438,6 +477,11 @@ mod tests {
 
     fn cut(from: &Body, tool: &Body) -> Body {
         solidcraft_kernel::boolean(from, tool, solidcraft_kernel::BoolOp::Cut).unwrap().unwrap()
+    }
+
+    /// [`super::carry`] between files that list their faces as the bodies have them.
+    fn carry(old: &Body, was: &FaceNumbers, numbers: &[Option<usize>], new: &Body) -> Option<Carried> {
+        super::carry(&Numbered { body: old, numbers: numbers.to_vec(), within: false }, was, new, None)
     }
 
     fn numbered(b: &Body) -> Vec<Option<usize>> {
@@ -596,6 +640,50 @@ mod tests {
         assert_eq!(unchanged_faces(&dome, &bowl), []);
         let round = face_at(&dome, [0.0, 0.0, 10.0]);
         assert!(carry(&dome, &FaceNumbers::default(), &numbered(&dome), &bowl).unwrap().changed.contains(&round));
+    }
+
+    /// The file lists a hollow before the solid round it, and its next version after it. The body is
+    /// the same: its faces keep the numbers they had, and those are kept from then on.
+    #[test]
+    fn numbers_from_a_file_that_lists_a_hollow_first_are_kept() {
+        let body = block([0.0; 3], [40.0, 24.0, 10.0]);
+        let listed = [4, 5, 0, 1, 2, 3];
+        let numbers: Vec<_> = listed.iter().copied().map(Some).collect();
+        let old = |numbers: &[Option<usize>], within| Numbered { body: &body, numbers: numbers.to_vec(), within };
+        let none = FaceNumbers::default();
+        let carried = super::carry(&old(&numbers, true), &none, &body, None).unwrap();
+        assert_eq!(carried.numbers, FaceNumbers { faces: listed.to_vec(), next: 6 });
+        // Listed so again, and in no other way ever.
+        let again = super::carry(&old(&numbers, false), &carried.numbers, &body, Some(&listed)).unwrap();
+        assert_eq!(again.numbers, carried.numbers);
+        assert_eq!(super::carry(&old(&numbered(&body), false), &none, &body, None).unwrap().numbers, none);
+        // The numbers of the file are what a face without a kept one goes by.
+        assert_eq!([0, 2].map(|k| none.number(Some(&listed), k)), [4, 0]);
+        assert_eq!(carried.numbers.number(Some(&[0, 1, 2, 3, 4, 5]), 0), 4);
+    }
+
+    /// The names of a hollow part healed after an update: a face left out has none, the hollow is
+    /// told by the file and not by the numbers kept, and every other face answers to its number as one
+    /// of a hollow too, last.
+    #[test]
+    fn kept_numbers_name_the_faces_a_heal_leaves() {
+        let body = block([0.0; 3], [40.0, 24.0, 10.0]);
+        // As read the body has eight faces, the last two of a hollow the file lists first.
+        let listed = [2, 3, 4, 5, 6, 7, 0, 1];
+        let saved = FaceNumbers { faces: vec![7, 6, 5, 4, 3, 2, 1, 0], next: 8 };
+        let source = [0, 1, 2, 3, 6, 7];
+        let named = |saved: Option<&FaceNumbers>| {
+            let tool = crate::lineage::imported_tool(body.clone(), 2, &[], Some(&source), Some(&listed), saved);
+            crate::lineage::made_roles(&tool)
+        };
+        let of = |names: &[&str]| names.iter().map(|name| (*name).to_string()).collect::<Vec<_>>();
+        let kept = named(Some(&saved));
+        assert_eq!(kept[0], of(&["face:7", "within:7"]));
+        assert_eq!(kept[3], of(&["face:4", "within:4"]));
+        assert_eq!(kept[4], of(&["within:1", "face:1"]));
+        assert_eq!(kept[5], of(&["within:0", "face:0"]));
+        let by_file = named(None);
+        assert_eq!((by_file[0].clone(), by_file[4].clone()), (of(&["face:2"]), of(&["within:0", "face:0"])));
     }
 
     #[test]

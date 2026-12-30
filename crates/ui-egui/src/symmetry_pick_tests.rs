@@ -300,7 +300,7 @@ fn symmetry_about_the_origin_axis_square_to_the_sketch_is_about_its_point() {
     h.app.start("sketch.constraint.symmetry");
     click_sketch(&mut h, [10.0, 5.0]);
     click_sketch(&mut h, [-12.0, -3.0]);
-    assert!(super::pick_axis_from_browser(&mut h.app, "Z"), "the tool takes the axis");
+    assert!(super::pick_axis_from_browser(&mut h.app, "Z", None), "the tool takes the axis");
     let (p, q) = (point(&h, "p"), point(&h, "q"));
     assert!((p - Vec2::new(10.0, 5.0)).len() < 1e-6, "p stays: {p:?} ({:?})", h.app.status);
     assert!((q - Vec2::new(-50.0, -5.0)).len() < 1e-6, "q is p turned about the axis: {q:?} ({:?})", h.app.status);
@@ -524,12 +524,14 @@ fn another_sketchs_curve_is_projected_even_when_ids_collide() {
     assert_eq!(sk.constraints.len(), constraints - 1, "the constraint is undone");
 }
 
+/// Fix/UnFix has a hint of its own, which names the box (#11663): the generic one offers to
+/// project model edges, which Fix never does.
 #[test]
-fn fix_keeps_the_generic_constraint_hint() {
+fn fix_shows_its_own_hint() {
     let mut h = Harness::new();
     h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
     h.app.start("sketch.constraint.fix");
-    assert_eq!(h.app.status.as_ref().unwrap().0, tr!(h.app, "sketch.hint.constraint.generic"));
+    assert_eq!(h.app.status.as_ref().unwrap().0, tr!(h.app, "sketch.hint.constraint.fix"));
 }
 
 /// The axis wins a click it shares with a foreign curve: sketch A's line lies exactly on the

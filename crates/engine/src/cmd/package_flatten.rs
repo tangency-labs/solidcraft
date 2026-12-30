@@ -240,9 +240,11 @@ fn flat_document(doc: &Document, bodies: &BTreeSet<&str>, left_out: &mut Vec<Str
     flat.materials.retain(|b, _| keep(b));
     flat.print_faces.retain(|b, _| keep(b));
     flat.collision_shapes.retain(|b, _| keep(b));
+    flat.body_visual_styles.retain(|b, _| keep(b));
     flat.edgeless_bodies.retain(keep);
     flat.triangle_edge_bodies.retain(keep);
     flat.massless_bodies.retain(keep);
+    flat.body_masses.retain(|b, _| keep(b));
     flat.appearances.bodies.retain(|b, _| keep(b));
     flat.appearances.faces.retain(|f| keep(&f.body));
     flat.identification.bodies.retain(|b, _| keep(b));

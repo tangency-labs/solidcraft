@@ -6,6 +6,85 @@ use solidcraft_sketch::{ConstraintKind, Sketch};
 
 use crate::ids::ObjectId;
 use crate::*;
+
+/// Face points and stored picks belong to the B-rep, including faces the display planner
+/// leaves out. A holed cap must never acquire its centroid in the hole as its pick point.
+#[test]
+fn face_points_and_saved_picks_do_not_need_display_triangles() {
+    let cylinder = solidcraft_kernel::cylinder(Vec3::ZERO, Vec3::Z, 4.0, 9.0).unwrap();
+    let block = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(18.0, 18.0, 5.0)).unwrap();
+    let drill = solidcraft_kernel::cylinder(Vec3::new(9.0, 9.0, -1.0), Vec3::Z, 2.0, 7.0).unwrap();
+    let plate = solidcraft_kernel::boolean(&block, &drill, solidcraft_kernel::BoolOp::Cut).unwrap().unwrap();
+    for body in [cylinder, plate] {
+        let original = ModelBody::new("Part".into(), body, 1);
+        let without_triangles = original.clone().with_reference_mesh_for_test(Default::default());
+        let before = crate::naming::face_spots(&original);
+        let after = crate::naming::face_spots(&without_triangles);
+        assert_eq!(before.len(), original.body.face_count());
+        assert_eq!(after.len(), original.body.face_count());
+        for (face, (before, after)) in before.iter().zip(&after).enumerate() {
+            let before = before.as_ref().expect("the established triangle point");
+            let after = after.as_ref().expect("an interior point without display triangles");
+            // Keep existing saved picks where triangles exist. The fallback need not choose
+            // that same point: it must lie inside and pick the same exact trimmed face.
+            assert_eq!(crate::naming::face_spot(&original, face).unwrap().point, before.point);
+            assert_eq!(after.point, original.body.point_inside_face(face).unwrap());
+            assert_eq!(crate::naming::face_spot(&without_triangles, face).unwrap().point, after.point);
+            assert!(original.body.point_lies_on_face(face, after.point, 1e-8).unwrap().is_some());
+            assert_eq!(crate::appearance::face_index_at(&without_triangles, after.point), Some(face));
+            assert_eq!(crate::appearance::face_index_at(&without_triangles, before.point), Some(face));
+        }
+        // Losing just one face's triangles must neither move the other faces' saved points
+        // nor truncate the canonical face list when its last face has no triangles.
+        for missing in [0, original.body.face_count() - 1] {
+            let mut mesh = (*original.mesh()).clone();
+            let kept = mesh.triangles.into_iter().zip(mesh.tri_face).filter(|(_, face)| *face as usize != missing);
+            (mesh.triangles, mesh.tri_face) = kept.unzip();
+            let partial = original.clone().with_reference_mesh_for_test(mesh);
+            let spots = crate::naming::face_spots(&partial);
+            assert_eq!(spots.len(), before.len());
+            for (face, spot) in spots.iter().enumerate() {
+                let expected = if face == missing { after[face].unwrap().point } else { before[face].unwrap().point };
+                assert_eq!(spot.unwrap().point, expected);
+                assert_eq!(crate::naming::face_spot(&partial, face).unwrap().point, expected);
+            }
+        }
+        // Removing the triangles changes neither the representation nor any geometric quantity.
+        assert_eq!(measure(&without_triangles.body).unwrap().volume, measure(&original.body).unwrap().volume);
+    }
+
+    // These are ordinary legacy picks, rather than points made by the new interior query.
+    let body = solidcraft_kernel::cylinder(Vec3::ZERO, Vec3::Z, 4.0, 9.0).unwrap();
+    let original = ModelBody::new("Part".into(), body, 1);
+    let missing = original.clone().with_reference_mesh_for_test(Default::default());
+    for pick in [Vec3::new(4.0, 0.0, 3.0), Vec3::new(1.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 9.0)] {
+        let face = original.body.face_at_point(pick).unwrap().unwrap();
+        assert_eq!(crate::appearance::face_index_at(&missing, pick), Some(face));
+    }
+}
+
+/// A click's point lies on a display triangle. On a 0.2 mm wall of radius 200 mm the triangles of
+/// the outside lie nearer the exact inside than the outside, and still name the side clicked.
+#[test]
+fn a_click_on_a_thin_curved_wall_names_the_clicked_side() {
+    let outside = solidcraft_kernel::sphere(Vec3::ZERO, 200.0).unwrap();
+    let inside = solidcraft_kernel::sphere(Vec3::ZERO, 199.8).unwrap();
+    let shell = solidcraft_kernel::boolean(&outside, &inside, solidcraft_kernel::BoolOp::Cut).unwrap().unwrap();
+    let shell = ModelBody::new("Shell".into(), shell, 1);
+    let mesh = shell.mesh();
+    let mut nearer_the_other_side = 0;
+    for (triangle, face) in mesh.triangles.iter().zip(&mesh.tri_face) {
+        let [a, b, c] = mesh.tri(triangle).unwrap();
+        let middle = (a + b + c) / 3.0;
+        assert_eq!(crate::appearance::face_index_at(&shell, middle), Some(*face as usize), "at {middle}");
+        nearer_the_other_side += usize::from(shell.body.nearest_face(middle).unwrap().1 != *face as usize);
+    }
+    assert!(nearer_the_other_side > 0, "no triangle is nearer the other side: the wall is too thick for this test");
+    for (face, spot) in crate::naming::face_spots(&shell).iter().enumerate() {
+        assert_eq!(crate::appearance::face_index_at(&shell, spot.unwrap().point), Some(face));
+    }
+}
+
 #[cfg(test)]
 mod weld_tests {
     use super::*;
@@ -411,7 +490,7 @@ mod weld_tests {
         ] {
             assert!(WeldSettings { spans: row.clone(), sections: sections.clone(), ..Default::default() }.validate().is_err(), "{sections:?}");
         }
-        assert!(WeldSettings { sections: vec![skipped.clone()], ..Default::default() }.validate().is_err(), "no row");
+        assert!(WeldSettings { sections: vec![moved.clone()], ..Default::default() }.validate().is_err(), "no row");
         // pg2-4: a tack's or a spot's are the ones left out, with no row
         for (weld_type, sizes) in [("tack", &[("l", 5.0), ("e", 20.0)][..]), ("spot", &[("d", 5.0)][..])] {
             let size = sizes.iter().map(|&(k, v)| (k.to_string(), v)).collect();
@@ -1023,7 +1102,9 @@ fn plate_doc() -> (Document, u64) {
                 to2_ref: None,
                 extend_to_face: false,
                 to_snapped_face: false,
+                to_guessed_end: false,
                 to_next: false,
+                profile_offset: None,
             },
             operation: Operation::NewBody,
             targets: vec![],
@@ -1103,7 +1184,7 @@ fn a_saved_pick_split_at_a_touch_keeps_the_disc_and_plate() {
 
     // Earlier designs (#9964, #9596) recorded the walk before removing zero-area lobes.
     let whole = ["c1", "c1", "c1", "c1", "l1", "c1", "l1", "l2", "l3", "l4", "c1", "l1", "c1"];
-    let pick = ProfileSel::Curves { loops: vec![whole.map(String::from).to_vec()], sides: Vec::new(), holes: Vec::new() };
+    let pick = ProfileSel::Curves { loops: vec![whole.map(String::from).to_vec()], sides: Vec::new(), holes: Vec::new(), beside: Vec::new() };
     let ss = &state.sketches[0];
     let (pieces, notes) = profile_selection_indices_lenient(ss, &pick).unwrap();
     assert!(notes.is_empty());
@@ -1254,7 +1335,9 @@ fn an_outline_closed_by_point_on_curve_tangent_joints_extrudes() {
                 to2_ref: None,
                 extend_to_face: false,
                 to_snapped_face: false,
+                to_guessed_end: false,
                 to_next: false,
+                profile_offset: None,
             },
             operation: Operation::NewBody,
             targets: vec![],
@@ -2170,6 +2253,52 @@ fn a_combine_cut_that_takes_the_whole_target_says_so() {
     assert!(small && !half.contains("removes all of"), "{half:?}");
 }
 
+/// Features that work on named bodies or sketches alone are restored after a change to a body
+/// they do not name: a loft, a tapered extrude, a split by a plane, a vertex chamfer, a face
+/// moved by numbers and a bounding solid.
+#[test]
+fn a_change_to_another_body_restores_features_that_do_not_read_it() {
+    use serde_json::json;
+    let at = |z: f64| json!({"type": "offset", "base": {"type": "origin", "name": "XY"}, "distance": z.to_string()});
+    let plate = |x: &str, length: &str| json!({"type": "box", "corner": [x, "0", "0"], "length": length, "width": "10", "height": "10", "operation": "new_body"});
+    let mut doc = Document::new("reads");
+    doc.set_param("w", "10 mm", None, None).unwrap();
+    add_in(&mut doc, 0, "Edited", plate("-300", "w"));
+    for (name, x) in [("P", "0"), ("Q", "20"), ("R", "40"), ("S", "60")] {
+        add_in(&mut doc, 0, name, plate(x, "10"));
+    }
+    for f in &mut doc.features {
+        f.body_names = vec![f.name.clone()];
+    }
+    add_in(&mut doc, 0, "Split", json!({"type": "split", "body": "P", "plane": at(5.0)}));
+    add_in(&mut doc, 0, "Corner", json!({"type": "vertex_chamfer", "vertices": [[30, 10, 10]], "distance": "1", "body": "Q"}));
+    add_in(
+        &mut doc,
+        0,
+        "Lifted",
+        json!({"type": "transform_face", "face": [45, 5, 10], "body": "R", "translate": ["0", "0", "1"], "rotate_axis": [0, 0, 1], "angle": "0"}),
+    );
+    add_in(&mut doc, 0, "Bounds", json!({"type": "bounding_solid", "bodies": ["S"], "margin": "1"}));
+    let plane = |v: serde_json::Value| serde_json::from_value::<PlaneRef>(v).unwrap();
+    circle_extrude(&mut doc, 0, "Low", plane(at(0.0)), Vec2::new(100.0, 0.0), 5.0, "3", "new_body");
+    circle_extrude(&mut doc, 0, "High", plane(at(20.0)), Vec2::new(100.0, 0.0), 3.0, "3", "new_body");
+    let sketches: Vec<u64> = doc.features.iter().filter(|f| matches!(f.kind, FeatureKind::Sketch { .. })).map(|f| f.id).collect();
+    if let Some(FeatureKind::Extrude { extent, .. }) = doc.features.iter_mut().find(|f| f.name == "Low").map(|f| &mut f.kind) {
+        extent.taper = Some("5".into());
+    }
+    let sections: Vec<_> = sketches.iter().map(|s| json!({"sketch": s, "profiles": {"type": "all"}})).collect();
+    add_in(&mut doc, 0, "Loft", json!({"type": "loft", "sections": sections, "operation": "new_body"}));
+    let mut m = Model::new();
+    m.evaluate(&doc);
+    assert!(m.results.iter().all(|r| r.error.is_none()), "{:?}", m.results.iter().map(|r| (&r.name, &r.error)).collect::<Vec<_>>());
+    let all = m.last_recomputed;
+    assert_eq!(all, doc.features.len());
+    doc.set_param("w", "12 mm", None, None).unwrap();
+    m.evaluate(&doc);
+    assert_eq!((m.last_recomputed, m.last_restored), (1, all - 1), "only the edited box");
+    assert_eq!(summary(&m.state()), from_scratch(&doc));
+}
+
 /// A parameter that drives the first feature of the timeline, with the bodies after it each cut
 /// by a combine: only the first body and its cut are recomputed, every other cut is restored.
 #[test]
@@ -2205,6 +2334,37 @@ fn a_combine_reads_only_its_target_and_tools() {
     doc.set_param("w", "32 mm", None, None).unwrap();
     m.evaluate(&doc);
     assert_eq!((m.last_recomputed, m.last_restored), (2, 7), "the first body and its cut");
+    assert_eq!(summary(&m.state()), from_scratch(&doc));
+}
+
+/// A cone reads only what its operation works on, as the other primitives do: a parameter of an
+/// earlier body leaves a cone of its own, a cone joined to another body and what follows them
+/// restored.
+#[test]
+fn a_cone_reads_only_its_targets() {
+    let mut doc = Document::new("cones");
+    doc.set_param("w", "20 mm", None, None).unwrap();
+    let c = doc.add_component(Some("Cones"), 0).unwrap();
+    let cone = |x: &str, r: &str, operation: &str| serde_json::json!({"type": "cone", "base": [x, "7.5", "5"], "axis": [0.0, 0.0, 1.0], "radius": r, "top_radius": "1", "height": "6", "operation": operation});
+    let plate = |x: &str, length: &str| serde_json::json!({"type": "box", "corner": [x, "0", "0"], "length": length, "width": "15", "height": "5", "operation": "new_body"});
+    add_in(&mut doc, c, "Edited", plate("0", "w"));
+    add_in(&mut doc, c, "Plate", plate("50", "20"));
+    add_in(&mut doc, c, "Cone", cone("80", "4", "new_body"));
+    for f in &mut doc.features {
+        f.body_names = vec![f.name.clone()];
+    }
+    add_in(&mut doc, c, "Boss", cone("60", "5", "join"));
+    if let Some(f) = doc.features.iter_mut().find(|f| f.name == "Boss") {
+        f.participants = vec!["Plate".into()];
+    }
+    add_in(&mut doc, c, "Joined", serde_json::json!({"type": "combine", "target": "Plate", "tools": ["Cone"], "operation": "join"}));
+    let mut m = Model::new();
+    m.evaluate(&doc);
+    assert!(m.results.iter().all(|r| r.error.is_none()), "{:?}", m.results.iter().map(|r| &r.error).collect::<Vec<_>>());
+    assert_eq!(m.last_recomputed, 5);
+    doc.set_param("w", "32 mm", None, None).unwrap();
+    m.evaluate(&doc);
+    assert_eq!((m.last_recomputed, m.last_restored), (1, 4), "only the edited box");
     assert_eq!(summary(&m.state()), from_scratch(&doc));
 }
 
@@ -2523,7 +2683,8 @@ fn a_numbered_body_is_not_kept_once_its_number_is_reserved() {
 }
 
 /// A body taken back from a saved model counts as deep in the chain of names as it is now, so one
-/// feature fewer before it brings the bodies after it back under the limit.
+/// feature fewer before it brings the bodies after it back under the limit. A coil shows it: with no
+/// exact history, its faces are named by position past the limit.
 #[test]
 fn a_reopened_body_counts_in_the_naming_depth_as_it_stands() {
     let mut doc = Document::new("reopened at the limit");
@@ -2533,7 +2694,10 @@ fn a_reopened_body_counts_in_the_naming_depth_as_it_stands() {
     }
     boxed(&mut doc, 0, "Near", 0.0, &["Near"]);
     boxed(&mut doc, 0, "Other", 40.0, &["Other"]);
-    boxed(&mut doc, 0, "Last", 80.0, &["Last"]);
+    let coil = serde_json::json!({"type": "coil", "base": [80.0, 0.0, 0.0], "axis": [0.0, 0.0, 1.0], "diameter": "6", "pitch": "4", "turns": "1", "section_size": "2", "section": "square", "operation": "new_body"});
+    add_in(&mut doc, 0, "Last", coil);
+    let last = doc.find_feature("Last").unwrap().id;
+    doc.feature_mut(last).unwrap().body_names = vec!["Last".into()];
     let mut m = Model::new();
     m.evaluate(&doc);
     no_errors(&m);
@@ -2545,6 +2709,72 @@ fn a_reopened_body_counts_in_the_naming_depth_as_it_stands() {
     m.evaluate(&doc);
     same_as_opened(&m, &doc, "one suppressed");
     assert!(names(&m).iter().all(|n| !n.starts_with("Last:face:")), "{:?}", names(&m));
+}
+
+/// What was picked past the naming limit by the numbers of a part's faces is still found once enough
+/// features before it are gone and its faces have names again (#26838: Extract to File takes a whole
+/// component's history out). Each number finds the face, edge or corner it found before where the
+/// pick is on it, and nothing elsewhere: the order of the faces may have changed. Past the limit a
+/// face has no other name, on a part with a coil in it.
+#[test]
+fn numbers_picked_past_the_naming_limit_still_find_their_faces_edges_and_corners() {
+    use crate::naming::{edge_names, face_names, locate_edge, locate_face, vertex_names};
+    let mut doc = Document::new("back under the limit");
+    boxed(&mut doc, 0, "Far", -500.0, &["Far"]);
+    for i in 1..crate::naming::MAX_DEPTH {
+        add_in(&mut doc, 0, &format!("Far {i}"), serde_json::json!({"type": "move", "bodies": ["Far"], "translate": ["0", "0", "0.01"]}));
+    }
+    let coil = serde_json::json!({"type": "coil", "base": [0.0, 0.0, 0.0], "axis": [0.0, 0.0, 1.0], "diameter": "6", "pitch": "4", "turns": "1", "section_size": "2", "section": "square", "operation": "new_body"});
+    add_in(&mut doc, 0, "Coil", coil);
+    let id = doc.find_feature("Coil").unwrap().id;
+    doc.feature_mut(id).unwrap().body_names = vec!["Part".into()];
+    let foot = serde_json::json!({"type": "box", "corner": [-10.0, -10.0, -4.0], "length": "20", "width": "20", "height": "4", "operation": "join"});
+    add_in(&mut doc, 0, "Foot", foot);
+
+    let mut m = Model::new();
+    m.evaluate(&doc);
+    no_errors(&m);
+    let before = m.state();
+    let part = before.body("Part").unwrap();
+    let (faces, edges, corners) = (face_names(part), edge_names(part), vertex_names(part));
+    assert!(faces.iter().all(|n| n.starts_with("Part:face:")), "{faces:?}");
+    let mesh = part.mesh();
+    let middle = |e: usize| mesh.edges[e][mesh.edges[e].len() / 2];
+    let on = |k: usize| {
+        let t = mesh.tri_face.iter().position(|f| *f as usize == k).unwrap();
+        mesh.positions[mesh.triangles[t][0] as usize]
+    };
+
+    doc.features.retain(|f| !f.name.starts_with("Far"));
+    m.evaluate(&doc);
+    no_errors(&m);
+    let after = m.state();
+    let part = after.body("Part").unwrap();
+    assert!(face_names(part).iter().all(|n| !n.starts_with("Part:face:")), "{:?}", face_names(part));
+    let away = Vec3::new(300.0, 0.0, 0.0);
+    for (k, name) in faces.iter().enumerate() {
+        let hit = locate_face(&after, name, on(k)).unwrap_or_else(|| panic!("the face `{name}`"));
+        assert_eq!((hit.face, hit.on_point), (k, true), "{name}");
+        assert!(locate_face(&after, name, away).is_none(), "{name}");
+        // Without a point a number finds nothing, though the part lies at the origin.
+        assert!(crate::name_lookup::locate_one(&after, None, name).is_err(), "{name}");
+    }
+    for (e, name) in edges.iter().enumerate() {
+        let hit = locate_edge(part, name, middle(e)).unwrap_or_else(|why| panic!("the edge `{name}`: {why}"));
+        assert_eq!((hit.edge, hit.on_point, hit.verified), (e, true, false), "{name}");
+        assert!(locate_edge(part, name, away).is_err(), "{name}");
+    }
+    for (v, name) in corners.iter().enumerate() {
+        let at = part.body.vertex_point(v).unwrap();
+        let hit = crate::name_lookup::locate_vertex(part, name, at).unwrap_or_else(|why| panic!("the corner `{name}`: {why}"));
+        assert_eq!((hit.vertex, hit.on_point, hit.verified), (v, true, false), "{name}");
+        assert!(crate::name_lookup::locate_vertex(part, name, away).is_err(), "{name}");
+    }
+    // A number of another part, and one past the last face, find nothing.
+    for name in ["Other:face:0", "Part:face:99"] {
+        assert!((0..faces.len()).all(|k| locate_face(&after, name, on(k)).is_none()), "{name}");
+        assert!((0..edges.len()).all(|e| locate_edge(part, &format!("{name}|{}", faces[0]), middle(e)).is_err()), "{name}");
+    }
 }
 
 /// A face of a tool without roles (a coil's end) is named after whatever body it lies on, read or
@@ -2662,11 +2892,12 @@ fn a_result_shown_before_its_check_refuses_it_is_not_kept() {
     }
 }
 
-/// Boxes with one rounded edge each, past the 400 features a body's names are worked out from
-/// history for: the bodies after that name their faces by place. Deleting a box, or adding one,
-/// moves bodies across that limit, and a round whose edge was named on the other side of it does
-/// what it does in the design opened afresh: it fails there, so what it did before is not kept
-/// (#20956). What stays on its side is kept: an undo evaluates nothing again.
+/// Boxes with one rounded edge each, past the 400 features that bodies are named from geometry
+/// for. Deleting a box, or adding one, moves bodies across that limit, and each round does what it
+/// does in the design opened afresh (#20956): it finds its edge on either side, since a box is
+/// named from its own history wherever it stands (#38339: with one box added first, the round
+/// that came past the limit failed). What stays on its side is kept: an undo evaluates nothing
+/// again.
 #[test]
 fn rounds_past_the_naming_limit_are_as_in_the_design_opened_afresh() {
     let boxes = 205;
@@ -2685,7 +2916,7 @@ fn rounds_past_the_naming_limit_are_as_in_the_design_opened_afresh() {
     let mut added = doc.clone();
     boxed(&mut added, 0, "Added", -20.0, &["Added"]);
     added.features.rotate_right(1);
-    for (what, d, failed) in [("first deleted", without(&[1]), 0), ("middle deleted", without(&[boxes / 2]), 0), ("one added first", added, 1)] {
+    for (what, d, failed) in [("first deleted", without(&[1]), 0), ("middle deleted", without(&[boxes / 2]), 0), ("one added first", added, 0)] {
         m.evaluate(&d);
         assert_eq!(m.results.iter().filter(|r| r.error.is_some()).count(), failed, "{what}");
         same_as_opened(&m, &d, what);
@@ -2693,6 +2924,220 @@ fn rounds_past_the_naming_limit_are_as_in_the_design_opened_afresh() {
         assert_eq!(m.last_recomputed, 0, "{what}, undone");
     }
     same_as_opened(&m, &doc, "all undone");
+}
+
+/// Past the 400 features, the names a design is saved with are the ones it is evaluated with afresh,
+/// and so are those of a feature added after it was opened. A body whose own history is that long
+/// is still named by position, however few features the design has besides.
+#[test]
+fn names_past_the_naming_limit_are_saved_as_they_are_worked_out() {
+    let mut doc = rounded_boxes(205);
+    let mut m = Model::new();
+    m.evaluate(&doc);
+    no_errors(&m);
+    let names = |m: &Model, body: &str| {
+        let state = m.state();
+        let b = state.body(body).unwrap();
+        (crate::naming::face_names(b).to_vec(), crate::naming::edge_names(b), b.names.chain())
+    };
+    let last = names(&m, "Block 205");
+    assert!(last.0.iter().all(|n| n.starts_with("F409:") || n.starts_with("F410:blend(")), "{last:?}");
+    assert_eq!(last.2, 2, "a box and its round");
+
+    let saved = m.saved(&doc).unwrap();
+    let mut opened = Model::adopt(&doc, &saved).unwrap();
+    assert_eq!(names(&opened, "Block 205"), last);
+    add_in(&mut doc, 0, "Shell", serde_json::json!({"type": "shell", "faces": [[4085.0, 5.0, 0.0]], "thickness": "1", "body": "Block 205"}));
+    m.evaluate(&doc);
+    opened.evaluate(&doc);
+    no_errors(&opened);
+    assert_eq!(names(&opened, "Block 205"), names(&m, "Block 205"));
+    assert_eq!(names(&m, "Block 205").2, 3);
+
+    // One body moved over and over.
+    let mut doc = Document::new("a long history");
+    boxed(&mut doc, 0, "Part", 0.0, &["Part"]);
+    for i in 1..crate::naming::MAX_DEPTH + 4 {
+        add_in(&mut doc, 0, &format!("Move {i}"), serde_json::json!({"type": "move", "bodies": ["Part"], "translate": ["0", "0", "1"]}));
+    }
+    let mut m = Model::new();
+    m.evaluate(&doc);
+    no_errors(&m);
+    let part = names(&m, "Part");
+    assert!(part.0.iter().all(|n| n.starts_with("Part:face:")), "{part:?}");
+}
+
+/// A design saved while bodies with 400 features before them had their faces numbered gives its body
+/// names to the pieces it gave them to then, for a Split Body and for a cut, whether the body was
+/// made before the 400th feature or after it. It does once it is saved again too.
+#[test]
+fn pieces_split_past_the_naming_limit_keep_the_names_they_were_saved_with() {
+    use serde_json::json;
+    // A block with a groove along it and one wall lower than the other: cut across the walls it is
+    // the block's foot and two pieces of the walls. The second of the walls is the low one, or the first.
+    let block = |doc: &mut Document, name: &str, x: f64, low_first: bool| {
+        let low = if low_first { -1.0 } else { 29.0 };
+        for (i, (corner, size)) in
+            [([x, 0.0, 0.0], [40, 40, 40]), ([x - 1.0, 10.0, 10.0], [42, 20, 40]), ([x - 1.0, low, 25.0], [42, 12, 40])].into_iter().enumerate()
+        {
+            let operation = if i == 0 { "new_body" } else { "cut" };
+            let [l, w, h] = size.map(|v| v.to_string());
+            let step = format!("{name} {i}");
+            add_in(doc, 0, &step, json!({"type": "box", "corner": corner, "length": l, "width": w, "height": h, "operation": operation}));
+            let id = doc.find_feature(&step).unwrap().id;
+            let f = doc.feature_mut(id).unwrap();
+            if i == 0 { f.body_names = vec![name.into()] } else { f.participants = vec![name.into()] }
+        }
+    };
+    let split = |doc: &mut Document, name: &str| {
+        let plane = json!({"type": "custom", "plane": {"origin": [0, 0, 20], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}});
+        let step = format!("Split {name}");
+        add_in(doc, 0, &step, json!({"type": "split", "body": name, "plane": plane}));
+        let id = doc.find_feature(&step).unwrap().id;
+        doc.feature_mut(id).unwrap().name_kept_by = None;
+    };
+    let volume = |m: &Model, body: &str| m.state().body(body).and_then(crate::ModelBody::volume).unwrap().round();
+
+    let mut doc = Document::new("a long design");
+    block(&mut doc, "Early", 0.0, true);
+    for i in 0..crate::naming::MAX_DEPTH {
+        boxed(&mut doc, 0, &format!("Peg {i}"), 500.0 + 20.0 * i as f64, &[&format!("Peg {i}")]);
+    }
+    split(&mut doc, "Early");
+    block(&mut doc, "Late", 100.0, false);
+    split(&mut doc, "Late");
+    block(&mut doc, "Sawn", 200.0, false);
+    add_in(&mut doc, 0, "Saw", json!({"type": "box", "corner": [199, -1, 18], "length": "42", "width": "42", "height": "4", "operation": "cut"}));
+    let id = doc.find_feature("Saw").unwrap().id;
+    let saw = doc.feature_mut(id).unwrap();
+    (saw.participants, saw.name_kept_by) = (vec!["Sawn".into()], Some(Vec::new()));
+
+    let mut file: serde_json::Value = serde_json::from_str(&doc.to_json()).unwrap();
+    file["format"] = json!("solidcraft/103");
+    file.as_object_mut().unwrap().remove("format_pending");
+    let old = crate::format::read(&file.to_string()).unwrap();
+    let again = crate::format::read(&old.to_json()).unwrap();
+    assert_eq!(again.features, old.features);
+    for doc in [&old, &again] {
+        let mut m = Model::new();
+        m.evaluate(doc);
+        no_errors(&m);
+        // What 0.74.0 gives each name: the low wall, the high wall, and the high wall above the saw.
+        assert_eq!(["Early", "Late", "Sawn"].map(|name| volume(&m, name)), [2000.0, 8000.0, 7200.0]);
+    }
+
+    // Made now, the names are those of a short design.
+    let mut m = Model::new();
+    m.evaluate(&doc);
+    no_errors(&m);
+    assert_eq!(["Early", "Late", "Sawn"].map(|name| volume(&m, name)), [8000.0, 2000.0, 22400.0]);
+}
+
+/// A body moved into a component past 400 features and split there has its name on the piece 0.74.0
+/// gave it to, also when the design is evaluated again after an edit and when it is opened from its
+/// saved model: the moved body is then one kept from before, without the body it was moved from.
+#[test]
+fn a_moved_body_split_past_the_naming_limit_keeps_its_name_when_evaluated_again() {
+    // The block made before the 400 boxes or after them. What 0.74.0 gives the name: the low wall or
+    // the high one.
+    for (early, wall) in [(false, 8000.0), (true, 2000.0)] {
+        let what = format!("made early: {early}");
+        let (mut doc, peg, split) = moved_and_split(early);
+        let check = |m: &mut Model, doc: &Document, volume: f64, when: &str| {
+            m.evaluate(doc);
+            no_errors(m);
+            assert_eq!(m.state().bodies.iter().filter(|b| b.name.starts_with("Block")).count(), 3, "{what}, {when}");
+            assert_eq!(m.state().body("Block").and_then(crate::ModelBody::volume).unwrap().round(), volume, "{what}, {when}");
+        };
+        let mut m = Model::new();
+        check(&mut m, &doc, wall, "evaluated");
+        let saved = m.saved(&doc).unwrap();
+        let mut opened = Model::adopt(&doc, &saved).unwrap();
+        let mut opened_too = Model::adopt(&doc, &saved).unwrap();
+
+        // The split alone, half a millimetre up: the moved body is the one the saved model kept.
+        let raise = |doc: &mut Document| {
+            let FeatureKind::Split { plane: PlaneRef::Custom { plane }, .. } = &mut doc.feature_mut(split).unwrap().kind else { panic!() };
+            plane.origin.z += 0.5;
+        };
+        // Either wall is 40 x 10 mm there.
+        let raised = wall - 200.0;
+        let mut other = doc.clone();
+        raise(&mut other);
+        check(&mut opened_too, &other, raised, "opened, the split edited");
+
+        // A box that has nothing to do with the block, then the split.
+        let FeatureKind::Box { height, .. } = &mut doc.feature_mut(peg).unwrap().kind else { panic!() };
+        *height = "11".into();
+        check(&mut m, &doc, wall, "a box edited");
+        check(&mut opened, &doc, wall, "opened, a box edited");
+        raise(&mut doc);
+        for m in [&mut m, &mut opened] {
+            check(m, &doc, raised, "a box and the split edited");
+        }
+    }
+}
+
+/// A design as 0.74.0 saved it: 400 boxes, and a block with a groove along it and its second wall the
+/// lower one, moved up into a component and split across both walls there. Returned with one of the
+/// boxes and the split.
+fn moved_and_split(early: bool) -> (Document, u64, u64) {
+    use serde_json::json;
+    let block = |doc: &mut Document| {
+        for (i, (corner, size)) in [([0, 0, 0], [40, 40, 40]), ([-1, 10, 10], [42, 20, 40]), ([-1, 29, 25], [42, 12, 40])].into_iter().enumerate() {
+            let operation = if i == 0 { "new_body" } else { "cut" };
+            let [l, w, h] = size.map(|v| v.to_string());
+            let step = format!("Block {i}");
+            add_in(doc, 0, &step, json!({"type": "box", "corner": corner, "length": l, "width": w, "height": h, "operation": operation}));
+            let id = doc.find_feature(&step).unwrap().id;
+            let f = doc.feature_mut(id).unwrap();
+            if i == 0 { f.body_names = vec!["Block".into()] } else { f.participants = vec!["Block".into()] }
+        }
+    };
+    let mut doc = Document::new("a long design");
+    if early {
+        block(&mut doc);
+    }
+    for i in 0..crate::naming::MAX_DEPTH {
+        let name = format!("Peg {i}");
+        boxed(&mut doc, 0, &name, 500.0 + 20.0 * i as f64, &[&name]);
+    }
+    if !early {
+        block(&mut doc);
+    }
+    let part = doc.add_component(Some("Part"), 0).unwrap();
+    let mut up = crate::IDENTITY;
+    up[3][2] = 100.0;
+    add_in(&mut doc, part, "Transfer", json!({"type": "body_transfer", "bodies": ["Block"], "from": 0, "to": part, "transform": up}));
+    let plane = json!({"type": "custom", "plane": {"origin": [0, 0, 120], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}});
+    add_in(&mut doc, part, "Split", json!({"type": "split", "body": "Block", "plane": plane}));
+    let split = doc.find_feature("Split").unwrap().id;
+    doc.feature_mut(split).unwrap().name_kept_by = None;
+
+    let mut file: serde_json::Value = serde_json::from_str(&doc.to_json()).unwrap();
+    file["format"] = json!("solidcraft/103");
+    file.as_object_mut().unwrap().remove("format_pending");
+    let doc = crate::format::read(&file.to_string()).unwrap();
+    let peg = doc.find_feature("Peg 5").unwrap().id;
+    (doc, peg, split)
+}
+
+/// Only what can be past the limit is marked, and only in a design saved before.
+#[test]
+fn only_older_designs_past_the_naming_limit_read_numbers_for_their_pieces() {
+    let marked = |boxes: usize, format: &str| {
+        let mut doc = Document::new("boxes");
+        for i in 0..boxes {
+            boxed(&mut doc, 0, &format!("Peg {i}"), 20.0 * i as f64, &[]);
+        }
+        let mut file: serde_json::Value = serde_json::from_str(&doc.to_json()).unwrap();
+        file["format"] = format.into();
+        file.as_object_mut().unwrap().remove("format_pending");
+        crate::format::read(&file.to_string()).unwrap().features.iter().filter(|f| f.numbered_piece_order).count()
+    };
+    assert_eq!(marked(crate::naming::MAX_DEPTH - 1, "solidcraft/103"), 0);
+    assert_eq!(marked(crate::naming::MAX_DEPTH + 1, "solidcraft/103"), 2);
+    assert_eq!(marked(crate::naming::MAX_DEPTH + 1, "solidcraft/104"), 0);
 }
 
 /// splitmix64, so each run makes the same edits.
@@ -3177,6 +3622,123 @@ fn a_fillet_that_cannot_keep_its_edges_rolls_past_and_says_so() {
     assert_eq!(fell_back, rolled, "the fallback is the roll_past body");
 }
 
+/// A fillet keeping its edges that builds, but is wider than both its faces, moves both their far
+/// edges and says so (#41793): r 10 on an 80 x 5 x 5 bar, the body a `roll_past` fillet builds.
+/// One that fits its faces (r 4), and one that ends on the far edge of the narrow face (r 6 on a
+/// bar 10 wide), have nothing to say.
+#[test]
+fn a_fillet_wider_than_both_its_faces_says_it_rolls_past_their_far_edges() {
+    let fillet = |width: &str, radius: &str, overflow| {
+        let mut doc = Document::new("bar");
+        doc.add_feature(
+            FeatureKind::Box {
+                corner: crate::point_expr(Vec3::ZERO),
+                length: "80".into(),
+                width: width.into(),
+                height: "5".into(),
+                operation: Operation::NewBody,
+                centred: false,
+                turn: None,
+            },
+            None,
+        )
+        .unwrap();
+        let kind = FeatureKind::Fillet {
+            faces: Vec::new(),
+            edges: vec![Position(Vec3::new(40.0, 0.0, 5.0))],
+            radius: radius.into(),
+            body: None,
+            style: Default::default(),
+            fit: Default::default(),
+            corner: Default::default(),
+            setbacks: Vec::new(),
+            turn: Default::default(),
+            tangent_chain: true,
+            edge_radii: Vec::new(),
+            overflow,
+            saved_radii: Vec::new(),
+        };
+        let id = doc.add_feature(kind, None).unwrap();
+        let mut m = Model::new();
+        m.evaluate(&doc);
+        no_errors(&m);
+        let warning = m.result(id).and_then(|r| r.warning.clone());
+        let record = m.state().bodies.first().map(|b| b.body.try_record().unwrap().clone()).unwrap();
+        (warning, record)
+    };
+    let (keep, roll) = (crate::FilletOverflow::KeepEdges, crate::FilletOverflow::RollPast);
+    let (warning, kept) = fillet("5", "10", keep);
+    assert_eq!(warning.as_deref(), Some(crate::eval::KEEP_EDGES_ROLLED_PAST));
+    let (rolled_warning, rolled) = fillet("5", "10", roll);
+    assert_eq!(rolled_warning, None, "asked to roll past, it does as asked");
+    assert_eq!(kept, rolled, "the body is the `roll_past` body");
+    assert_eq!(fillet("5", "4", keep).0, None);
+    assert_eq!(fillet("10", "6", keep).0, None);
+}
+
+/// A fillet over several bodies does on each what it does on that body alone (#41793), though all
+/// but the first are rounded on worker threads: the round keeps the far edge of each bar 10 wide,
+/// and where the last bar is narrower than the round on both faces it rolls past there and the
+/// fillet says so, once.
+#[test]
+fn a_fillet_over_several_bodies_keeps_or_rolls_past_edges_on_each() {
+    // bars 80 x width x 5 beside each other, the front top edge of those `rounded` filleted
+    let fillet = |widths: &[&str], rounded: &[usize], overflow| {
+        let mut doc = Document::new("bars");
+        let front = |i: usize| 100.0 * i as f64;
+        for (i, width) in widths.iter().enumerate() {
+            doc.add_feature(
+                FeatureKind::Box {
+                    corner: crate::point_expr(Vec3::new(0.0, front(i), 0.0)),
+                    length: "80".into(),
+                    width: (*width).into(),
+                    height: "5".into(),
+                    operation: Operation::NewBody,
+                    centred: false,
+                    turn: None,
+                },
+                None,
+            )
+            .unwrap();
+        }
+        let kind = FeatureKind::Fillet {
+            faces: Vec::new(),
+            edges: rounded.iter().map(|&i| Position(Vec3::new(40.0, front(i), 5.0))).collect(),
+            radius: "6".into(),
+            body: None,
+            style: Default::default(),
+            fit: Default::default(),
+            corner: Default::default(),
+            setbacks: Vec::new(),
+            turn: Default::default(),
+            tangent_chain: true,
+            edge_radii: Vec::new(),
+            overflow,
+            saved_radii: Vec::new(),
+        };
+        let id = doc.add_feature(kind, None).unwrap();
+        let mut m = Model::new();
+        m.evaluate(&doc);
+        no_errors(&m);
+        let warning = m.result(id).and_then(|r| r.warning.clone());
+        let records: Vec<_> = m.state().bodies.iter().map(|b| b.body.try_record().unwrap().clone()).collect();
+        (warning, records)
+    };
+    let (keep, roll) = (crate::FilletOverflow::KeepEdges, crate::FilletOverflow::RollPast);
+    for (widths, says) in [(["10", "10", "10"], None), (["10", "10", "5"], Some(crate::eval::KEEP_EDGES_ROLLED_PAST))] {
+        let (warning, together) = fillet(&widths, &[0, 1, 2], keep);
+        assert_eq!(warning.as_deref(), says, "{widths:?}");
+        for i in 0..widths.len() {
+            let (_, alone) = fillet(&widths, &[i], keep);
+            assert_eq!(together.get(i), alone.get(i), "bar {i} of {widths:?} is what it is when rounded alone");
+        }
+    }
+    let (warning, rolled) = fillet(&["10", "10", "5"], &[0, 1, 2], roll);
+    assert_eq!(warning, None, "asked to roll past, it does as asked");
+    let (_, kept) = fillet(&["10", "10", "5"], &[0, 1, 2], keep);
+    assert_ne!(kept.get(1), rolled.get(1), "the round ends on the second bar's far edge");
+}
+
 /// The same for a chamfer keeping its edges (#36390), in its own words.
 #[test]
 fn a_chamfer_that_cannot_keep_its_edges_cuts_past_and_says_so() {
@@ -3326,7 +3888,9 @@ fn box_fillet_cut_timeline() {
                 to2_ref: None,
                 extend_to_face: false,
                 to_snapped_face: false,
+                to_guessed_end: false,
                 to_next: false,
+                profile_offset: None,
             },
             operation: Operation::Cut,
             targets: vec![],
@@ -3962,6 +4526,28 @@ fn propagate_copy_appearances_follows_seed_changes_and_preserves_overrides() {
     assert!(!doc.copy_material_sources_covered_by("AB_mir", &covered));
     let both = std::collections::HashSet::from(["A", "B", "AB_mir"]);
     assert!(doc.copy_material_sources_covered_by("AB_mir", &both));
+
+    // Copies whose feature is suppressed or behind the marker follow as well, and theirs too (#43214).
+    let looks = |doc: &Document| ["Seed (2)", "Seed (2) mir", "Seed (3)", "Seed moved"].map(|b| doc.appearances.bodies.get(b).cloned());
+    let mut old = None;
+    for (step, look) in [&red, &blue, &gold].into_iter().enumerate() {
+        doc.feature_mut(pat_id).unwrap().suppressed = step == 0;
+        doc.feature_mut(nested_mir).unwrap().suppressed = step == 1;
+        doc.marker = (step == 2).then_some(0);
+        doc.appearances.bodies.insert("Seed".into(), look.clone());
+        doc.propagate_copy_appearances(&[("Seed", old.clone())]);
+        old = Some(look.clone());
+        assert_eq!(looks(&doc), [old.clone(), old.clone(), Some(green.clone()), old.clone()], "step {step}");
+    }
+
+    // A body made while the pattern is off that has the name of one of its copies is no copy.
+    doc.marker = None;
+    doc.feature_mut(pat_id).unwrap().suppressed = true;
+    let other = doc.add_feature(doc.feature(joined_id).unwrap().kind.clone(), None).unwrap();
+    doc.feature_mut(other).unwrap().body_names = vec!["Seed (2)".into()];
+    doc.appearances.bodies.insert("Seed".into(), red.clone());
+    doc.propagate_copy_appearances(&[("Seed", Some(gold.clone()))]);
+    assert_eq!(looks(&doc), [Some(gold.clone()), Some(gold), Some(green), Some(red)]);
 }
 
 #[test]
@@ -5220,7 +5806,9 @@ fn split_body_plane_trim_selects_one_of_two_disconnected_pieces_on_the_same_side
                 to2_ref: None,
                 extend_to_face: false,
                 to_snapped_face: false,
+                to_guessed_end: false,
                 to_next: false,
+                profile_offset: None,
             },
             operation: Operation::NewBody,
             targets: vec![],
@@ -5833,7 +6421,9 @@ fn an_extruded_ellipse_or_spline_is_one_wall_named_by_its_curve() {
             to2_ref: None,
             extend_to_face: false,
             to_snapped_face: false,
+            to_guessed_end: false,
             to_next: false,
+            profile_offset: None,
         },
         operation: Operation::NewBody,
         targets: vec![],
@@ -6047,6 +6637,72 @@ fn a_spline_end_a_hair_past_the_axis_revolves_as_one_named_face() {
     }
 }
 
+/// The torus faces of two parts a STEP file holds as rational splines whose numbers it wrote with
+/// 10 and 8 significant digits (#40515): a ring arc of radius 30.9 centred 36.1 from its axis,
+/// turned 90 degrees and then placed askew, and a cylinder of radius 25.31 and height 28.04 with
+/// its top rim rounded 10.54, turned about its axis and moved. The axis the kernel reads off each
+/// face leans out of the plane through the true axis by 1.8e-9 and 7.2e-9, and the cylinder's
+/// stands 1.1e-6 off it: inside what any revolve axis may (1e-5, #37140), so it lies in the plane
+/// once the face is read as its torus. A circle of radius 5 on that plane, `far` from the axis,
+/// revolved about the face is the ring of Pappus's volume, 2 pi far times pi 5^2.
+#[test]
+fn a_revolve_about_a_round_face_a_step_file_wrote_with_few_digits_builds() {
+    use solidcraft_geom::prelude::*;
+
+    let parts = [
+        (
+            include_str!("../../../tests/step-regressions/ring_arc_spline_10_digits.step"),
+            Vec3::new(-140.0288646313985, 260.1164984169569, -56.732287552626474),
+            Vec3::new(0.6021884391118506, -0.3153400319666816, -0.7334369421015587),
+            Vec3::new(0.0, -0.9186863932321968, 0.3949877351134051),
+            126.99718100626065,
+            Vec3::new(-141.02304628226125, 300.64819158274366, -119.13153810633497),
+        ),
+        (
+            include_str!("../../../tests/step-regressions/rounded_cylinder_spline_8_digits.step"),
+            Vec3::new(-131.9335202897511, -128.64467867035495, -31.039466664086092),
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            85.30920835809185,
+            Vec3::new(-119.30490680277245, -110.36059866819829, -6.083741840452834),
+        ),
+    ];
+    for (step, origin, along, across, far, at) in parts {
+        let revolved = |axis: serde_json::Value| {
+            let mut doc = Document::new("about a round face");
+            let kind = FeatureKind::Import {
+                file: "part.step".into(),
+                step: step.into(),
+                components: Vec::new(),
+                skip: Vec::new(),
+                records: None,
+                body_index: None,
+            };
+            let part = doc.add_feature(kind, Some("Part")).unwrap();
+            doc.feature_mut(part).unwrap().body_names = vec!["Part".into()];
+            let mut sk = Sketch::new();
+            sk.add_circle(Vec2::new(10.0, far), 5.0, None, None).unwrap();
+            let plane = PlaneRef::Custom { plane: Plane::new(origin, along, across).unwrap() };
+            let s = doc.add_feature(FeatureKind::Sketch { plane, sketch: sk }, Some("Circle")).unwrap();
+            add_in(
+                &mut doc,
+                0,
+                "Turned",
+                serde_json::json!({"type": "revolve", "sketch": s, "profiles": {"type": "all"}, "axis": axis, "angle": "360 deg", "operation": "new_body", "convention": "sketch_normal"}),
+            );
+            doc.features.last_mut().unwrap().body_names = vec!["Turned".into()];
+            let mut m = Model::new();
+            m.evaluate(&doc);
+            let error = m.results.last().and_then(|r| r.error.clone());
+            let volume = m.state().bodies.iter().find(|b| b.name == "Turned").map(|b| measure(&b.body).unwrap().volume);
+            (error, volume)
+        };
+        let (error, volume) = revolved(serde_json::json!({"type": "model", "geo": {"type": "face", "at": [at.x, at.y, at.z]}}));
+        let expect = 2.0 * std::f64::consts::PI * far * std::f64::consts::PI * 25.0;
+        assert!(error.is_none() && volume.is_some_and(|v| rel(v, expect) < 1e-6), "{error:?} {volume:?} vs {expect}");
+    }
+}
+
 /// A construction plane of one component carries its place into the sketch of another (#11734):
 /// the sketch lies where the plane is, not where the plane's numbers fall in the sketch's own,
 /// placed component.
@@ -6201,6 +6857,8 @@ fn saved_mesh_conversion_modes_replay_the_current_converter() {
                 tolerance: "0.01 mm".into(),
                 method: Default::default(),
                 repair: false,
+                keep_mesh: false,
+                named_by_inputs: false,
                 parts_apart: false,
             },
             None,
@@ -6238,6 +6896,327 @@ fn saved_mesh_conversion_modes_replay_the_current_converter() {
             }
         }
     }
+}
+
+/// A 20 mm cube of 4 by 4 squares a side, reduced and converted: the design, and the features that
+/// reduce and convert it.
+fn reduced_and_converted_cube(triangle_count: usize, tolerance: &str) -> (Document, u64, u64) {
+    let (mut positions, mut triangles, mut index) = (Vec::new(), Vec::new(), std::collections::BTreeMap::new());
+    let mut vertex = |p: [u32; 3]| {
+        *index.entry(p).or_insert_with(|| {
+            positions.extend(p.map(|k| f64::from(k) * 5.0));
+            positions.len() as u32 / 3 - 1
+        })
+    };
+    for axis in 0..3 {
+        for side in [0, 4] {
+            for (i, j) in (0..4).flat_map(|i| (0..4).map(move |j| (i, j))) {
+                let mut corners = [[0, 0], [1, 0], [1, 1], [0, 1]].map(|[di, dj]| {
+                    let mut p = [side; 3];
+                    p[(axis + 1) % 3] = i + di;
+                    p[(axis + 2) % 3] = j + dj;
+                    vertex(p)
+                });
+                if side == 0 {
+                    corners.reverse();
+                }
+                let [a, b, c, d] = corners;
+                triangles.extend([a, b, c, a, c, d]);
+            }
+        }
+    }
+    let mut doc = Document::new("reduced cube");
+    let mesh = MeshData {
+        name: "Mesh".into(),
+        positions: positions.into(),
+        triangles: triangles.into(),
+        color: None,
+        corner_normals: Default::default(),
+        fan_diagonals: Default::default(),
+    };
+    doc.add_feature(FeatureKind::MeshImport { file: "cube.stl".into(), meshes: vec![mesh] }, None).unwrap();
+    let reduce = doc
+        .add_feature(
+            FeatureKind::MeshReduce { body: "Mesh".into(), triangle_count: Some(triangle_count), percentage: None, replace_source: false },
+            None,
+        )
+        .unwrap();
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let reduced = model.state().bodies.iter().find(|b| b.feature == reduce).unwrap().name.clone();
+    let convert = doc
+        .add_feature(
+            FeatureKind::MeshConvert {
+                body: reduced.into(),
+                tolerance: tolerance.into(),
+                method: Default::default(),
+                repair: false,
+                keep_mesh: false,
+                named_by_inputs: true,
+                parts_apart: false,
+            },
+            None,
+        )
+        .unwrap();
+    (doc, reduce, convert)
+}
+
+/// The evaluated design and its converted body.
+fn converted_cube(doc: &Document, convert: u64) -> (Model, ModelBody) {
+    let mut model = Model::new();
+    model.evaluate(doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+    let body = model.state().bodies.iter().find(|b| b.feature == convert).unwrap().clone();
+    assert!((measure(&body.body).unwrap().volume - 8000.0).abs() < 1e-6);
+    (model, body)
+}
+
+/// `name` as a build that reduces the mesh to other triangles saved it: another mesh digest, the
+/// faces in another order, and, before names had it, no digest of the inputs.
+#[cfg(feature = "mesh-convert")]
+fn named_by_another_build(name: &str, with_inputs: bool) -> String {
+    let rename = |face: &str| {
+        let (feature, role) = face.split_once(":mesh:").unwrap();
+        let (mesh, index) = role.split_once(":face:").unwrap();
+        let (_, inputs) = mesh.split_once(":from:").expect("a reduced mesh's faces carry the digest of its inputs");
+        let from = if with_inputs { format!(":from:{inputs}") } else { String::new() };
+        format!("{feature}:mesh:{}{from}:face:{}", "ab".repeat(32), index.parse::<usize>().unwrap() + 100)
+    };
+    name.split('|').map(rename).collect::<Vec<_>>().join("|")
+}
+
+/// #37134: a build that reduces a mesh to other triangles names every face of the converted solid
+/// anew. The faces, edges and points a design picked are found again where they were picked.
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn a_converted_mesh_keeps_its_picks_when_another_build_reduced_the_mesh_differently() {
+    let (mut doc, _, convert) = reduced_and_converted_cube(12, "0.01 mm");
+    let (model, body) = converted_cube(&doc, convert);
+    let st = model.state();
+    let names = crate::naming::face_names(&body);
+    let (edges, vertices) = (crate::naming::edge_name_index(&body), crate::naming::vertex_name_index(&body));
+    let top = Vec3::new(9., 8., 20.);
+    let top_face = (0..names.len()).find(|&f| body.body.point_lies_on_face(f, top, 1e-6).unwrap().is_some()).unwrap();
+    let edge = (0..edges.names.len())
+        .find(|&e| solidcraft_kernel::edge_distance(&body.body, e, Vec3::new(20., 8., 20.)).unwrap().is_some_and(|d| d < 1e-9))
+        .unwrap();
+    let corner = Vec3::new(20., 20., 20.);
+    let vertex = (0..vertices.names.len()).find(|&v| body.body.vertex_point(v).unwrap().dist(corner) < 1e-9).unwrap();
+    for with_inputs in [true, false] {
+        let old = |name: &str| named_by_another_build(name, with_inputs);
+        let hit = crate::naming::locate_face(&st, &old(&names[top_face]), top).unwrap();
+        assert_eq!((hit.face, hit.on_point), (top_face, true));
+        assert_eq!(crate::naming::locate_edge(&body, &old(&edges.names[edge]), Vec3::new(20., 8., 20.)).unwrap().edge, edge);
+        let hit = crate::naming::locate_vertex(&body, &old(&vertices.names[vertex]), corner).unwrap();
+        assert_eq!((hit.vertex, hit.point.dist(corner) < 1e-9), (vertex, true));
+        // A pick that is on none of the faces, edges or points now stays lost.
+        assert!(crate::naming::locate_face(&st, &old(&names[top_face]), Vec3::new(9., 8., 15.)).is_none());
+        assert!(crate::naming::locate_edge(&body, &old(&edges.names[edge]), Vec3::new(15., 8., 20.)).is_err());
+        assert!(crate::naming::locate_vertex(&body, &old(&vertices.names[vertex]), Vec3::new(20., 20., 19.)).is_err());
+    }
+    // A design saved before keeps the names it has, which later features' names are made from,
+    // and its picks from another build are found again too.
+    let mut before = doc.clone();
+    let FeatureKind::MeshConvert { named_by_inputs, .. } = &mut before.feature_mut(convert).unwrap().kind else { panic!("conversion") };
+    *named_by_inputs = false;
+    let (model_before, body_before) = converted_cube(&before, convert);
+    let (mesh, index) = names[top_face].split_once(":from:").and_then(|(mesh, rest)| Some((mesh, rest.split_once(":face:")?.1))).unwrap();
+    assert_eq!(crate::naming::face_names(&body_before)[top_face], format!("{mesh}:face:{index}"));
+    let hit = crate::naming::locate_face(&model_before.state(), &named_by_another_build(&names[top_face], false), top).unwrap();
+    assert_eq!((hit.face, hit.on_point), (top_face, true));
+    // A sketch on such a face builds where it was.
+    let plane = PlaneRef::Face {
+        plane: Plane { origin: Vec3::new(0., 0., 20.), x: Vec3::X, y: Vec3::Y },
+        at: top,
+        name: Some(named_by_another_build(&names[top_face], false)),
+        anchor: None,
+        centred: false,
+    };
+    let sketch = doc.add_feature(FeatureKind::Sketch { plane, sketch: Default::default() }, None).unwrap();
+    let (model, _) = converted_cube(&doc, convert);
+    assert!((model.state().sketch(sketch).unwrap().plane.origin.z - 20.).abs() < 1e-9);
+    // An attached sketch or plane saves the origin of its face's plane, here a corner where three
+    // faces meet: the plane it was saved in tells which of them it is on.
+    for face in 0..names.len() {
+        let on_face = body.body.planar_face(face).unwrap();
+        let picked = Plane { origin: on_face.origin + on_face.x * 3. + on_face.y * 2., ..on_face };
+        let mut anchor = doc.capture_face_anchor(&body, face, &picked, &[], 0, &[]).unwrap();
+        let at_corner = |v: usize| body.body.vertex_point(v).unwrap().dist(anchor.target.point) < 1e-9;
+        assert!((0..vertices.names.len()).any(at_corner), "{:?}", anchor.target.point);
+        let (corner, middle) = (anchor.target.point, crate::face_anchor::face_centroid(&body, &[face]).unwrap());
+        let away = Plane { x: picked.y, y: picked.x, ..picked };
+        for with_inputs in [true, false] {
+            anchor.target.name = named_by_another_build(&names[face], with_inputs);
+            // On a face that is no rectangle that point can lie off the face: the pick tells it.
+            for (point, at) in [(corner, corner), (corner, middle), (corner + Vec3::new(50., 50., 50.), middle)] {
+                anchor.target.point = point;
+                let (plane, _) = doc.resolve_face_anchor_saved(&anchor, 0, &st, Some((&picked, at))).unwrap();
+                assert!(plane.origin.dist(picked.origin) + plane.x.dist(picked.x) + plane.y.dist(picked.y) < 1e-9, "{plane:?} {picked:?}");
+                assert_eq!(doc.anchored_face_indices_in(&st, &body, &anchor.target, &picked).unwrap().0, [face]);
+                assert!(doc.resolve_face_anchor_saved(&anchor, 0, &st, Some((&away, at))).is_err(), "no face there faces that way");
+            }
+            // A name of another feature than the attachment's own finds nothing.
+            let mut other = anchor.clone();
+            other.target.origin_feature += 1;
+            assert!(doc.resolve_face_anchor_saved(&other, 0, &st, Some((&picked, middle))).is_err());
+        }
+    }
+}
+
+/// An edit of the design, unlike another build, makes other faces: a changed reduction or
+/// tolerance must not reuse a pick, though a face still lies under it.
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn a_converted_mesh_loses_its_picks_when_its_reduction_or_tolerance_is_edited() {
+    let top = Vec3::new(9., 8., 20.);
+    let face_at_top = |doc: &Document, convert: u64| {
+        let (model, body) = converted_cube(doc, convert);
+        let face = (0..body.body.face_count()).find(|&f| body.body.point_lies_on_face(f, top, 1e-6).unwrap().is_some()).unwrap();
+        (model, crate::naming::face_names(&body)[face].clone())
+    };
+    let (doc, reduce, convert) = reduced_and_converted_cube(12, "0.01 mm");
+    let (_, name) = face_at_top(&doc, convert);
+    let name = named_by_another_build(&name, true);
+    assert!(crate::naming::locate_face(&face_at_top(&doc, convert).0.state(), &name, top).is_some());
+    let mut other_tolerance = doc.clone();
+    let FeatureKind::MeshConvert { tolerance, .. } = &mut other_tolerance.feature_mut(convert).unwrap().kind else { panic!("conversion") };
+    *tolerance = "0.02 mm".into();
+    let mut other_target = doc.clone();
+    let FeatureKind::MeshReduce { triangle_count, .. } = &mut other_target.feature_mut(reduce).unwrap().kind else { panic!("reduction") };
+    *triangle_count = Some(40);
+    for edited in [other_tolerance, other_target] {
+        assert!(crate::naming::locate_face(&face_at_top(&edited, convert).0.state(), &name, top).is_none());
+    }
+}
+
+/// Checks that `edit` leaves the converted cube of `doc` the same mesh under other names, and that
+/// the sketches on its faces and its picked edges and points stay where they were.
+#[cfg(feature = "mesh-convert")]
+fn assert_keeps_its_picks_on_the_same_mesh(mut doc: Document, convert: u64, edit: impl Fn(&mut Document)) {
+    let (_, body) = converted_cube(&doc, convert);
+    let names = crate::naming::face_names(&body);
+    let (edges, vertices) = (crate::naming::edge_name_index(&body), crate::naming::vertex_name_index(&body));
+    let mut sketches = Vec::new();
+    for (face, name) in names.iter().enumerate() {
+        let plane = body.body.planar_face(face).unwrap();
+        let anchor = doc.capture_face_anchor(&body, face, &plane, &[], 0, &[]).unwrap();
+        let at = crate::face_anchor::face_centroid(&body, &[face]).unwrap();
+        for anchor in [Some(anchor), None] {
+            let plane = PlaneRef::Face { plane, at, name: Some(name.clone()), anchor: anchor.map(Box::new), centred: false };
+            sketches.push((doc.add_feature(FeatureKind::Sketch { plane, sketch: Default::default() }, None).unwrap(), face));
+        }
+    }
+    edit(&mut doc);
+    let (model, edited) = converted_cube(&doc, convert);
+    let now = crate::naming::face_names(&edited);
+    // Without the digest of the inputs: the feature, the mesh and the face's number.
+    let bare = |name: &str| match name.split_once(":from:") {
+        Some((mesh, rest)) => format!("{mesh}:face:{}", rest.split_once(":face:").unwrap().1),
+        None => name.to_string(),
+    };
+    assert!(names.iter().zip(now.iter()).all(|(old, new)| old != new && bare(old) == bare(new)), "{names:?} {now:?}");
+    let st = model.state();
+    for (sketch, face) in sketches {
+        let (was, is) = (body.body.planar_face(face).unwrap(), st.sketch(sketch).unwrap().plane);
+        assert!(is.origin.dist(was.origin) + is.x.dist(was.x) + is.y.dist(was.y) < 1e-9, "{was:?} {is:?}");
+    }
+    // A pick that is on no face finds the face, edge or point by its name alone.
+    let away = Vec3::new(9., 8., 7.);
+    for (face, name) in names.iter().enumerate() {
+        assert_eq!(crate::naming::locate_face(&st, name, away).unwrap().face, face);
+        assert_eq!(crate::naming::faces_with_stem(&edited, name), [face]);
+        assert!(crate::naming::face_has_name(&edited, face, name));
+        assert_eq!(crate::name_lookup::FaceNameLookup::new(&crate::naming::names(&edited)).matching_faces(name, now.len()), [face]);
+    }
+    for (edge, name) in edges.names.iter().enumerate() {
+        assert_eq!(crate::naming::locate_edge(&edited, name, away).unwrap().edge, edge);
+    }
+    for (vertex, name) in vertices.names.iter().enumerate() {
+        assert_eq!(crate::naming::locate_vertex(&edited, name, away).unwrap().vertex, vertex);
+    }
+    // The names of later features' faces are made from these.
+    let round = |names: &[String]| format!("F9:blend({}|{})#[{}]", names[0], names[1], names[2]);
+    let later = crate::history_names::Names::given(std::sync::Arc::new(vec![round(&now)]));
+    assert_eq!(crate::history_names::matches(&later, 0, &round(&names)), Some(crate::history_names::Match::Exact));
+    let other_mesh = round(&names).replacen(":mesh:", ":mesh:ab", 1);
+    assert_ne!(crate::history_names::matches(&later, 0, &other_mesh), Some(crate::history_names::Match::Exact));
+}
+
+/// Repair finds nothing to do on a clean mesh, so switching it off or on is an edit that leaves
+/// the converted solid as it was (#37134).
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn a_converted_mesh_keeps_its_picks_when_repair_is_switched_on_a_clean_mesh() {
+    for repaired in [true, false] {
+        let (mut doc, _, convert) = reduced_and_converted_cube(12, "0.01 mm");
+        let set_repair = |doc: &mut Document, on: bool| {
+            let FeatureKind::MeshConvert { body, repair, .. } = &mut doc.feature_mut(convert).unwrap().kind else { panic!("conversion") };
+            // The imported mesh itself: a reduced one's names always have the digest of its inputs.
+            *body = "Mesh".into();
+            *repair = on;
+        };
+        set_repair(&mut doc, repaired);
+        assert_keeps_its_picks_on_the_same_mesh(doc, convert, |doc| set_repair(doc, !repaired));
+    }
+}
+
+/// A reduction changed so little that it leaves the same triangles is an edit that leaves the
+/// converted solid as it was (#37134).
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn a_converted_mesh_keeps_its_picks_when_its_reduction_percentage_changes_by_a_hair() {
+    let (mut doc, reduce, convert) = reduced_and_converted_cube(12, "0.01 mm");
+    let reduce_to = |doc: &mut Document, percent: f64| {
+        let FeatureKind::MeshReduce { triangle_count, percentage, .. } = &mut doc.feature_mut(reduce).unwrap().kind else { panic!("reduction") };
+        (*triangle_count, *percentage) = (None, Some(percent));
+    };
+    reduce_to(&mut doc, 40.);
+    assert_keeps_its_picks_on_the_same_mesh(doc, convert, |doc| reduce_to(doc, 40.01));
+}
+
+/// A reduction by a percentage of a mesh that is itself reduced: another build can leave that mesh
+/// another number of triangles, which is no edit, but another percentage is.
+#[test]
+fn a_percentage_reduction_of_a_reduced_mesh_is_the_same_in_a_build_that_leaves_other_triangles() {
+    use crate::lineage::{MeshInputs, ReducedTo};
+    let reduced = |triangle_count: usize| {
+        let (mut doc, reduce, convert) = reduced_and_converted_cube(triangle_count, "0.01 mm");
+        doc.feature_mut(convert).unwrap().suppressed = true;
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        let mut body = model.state().bodies.iter().find(|b| b.feature == reduce).unwrap().clone();
+        let mut inputs = serde_json::to_value(body.mesh_inputs.as_deref().unwrap()).unwrap();
+        inputs["inputs"] = "the same mesh and options".into();
+        body.mesh_inputs = Some(std::sync::Arc::new(serde_json::from_value(inputs).unwrap()));
+        body
+    };
+    let (one, other) = (reduced(12), reduced(40));
+    assert_ne!(one.body.triangle_mesh().unwrap().1.len(), other.body.triangle_mesh().unwrap().1.len());
+    let inputs = |source: &ModelBody, amount| {
+        let made = MeshInputs::of_reduction(source, amount, None, &one.body).unwrap();
+        serde_json::to_value(made).unwrap()["inputs"].clone()
+    };
+    assert_eq!(inputs(&one, ReducedTo::Percentage(50.)), inputs(&other, ReducedTo::Percentage(50.)));
+    assert_ne!(inputs(&one, ReducedTo::Percentage(50.)), inputs(&one, ReducedTo::Percentage(40.)));
+    assert_ne!(inputs(&one, ReducedTo::Triangles(50)), inputs(&one, ReducedTo::Percentage(50.)));
+}
+
+/// The digest of a conversion's inputs outlives the saved model: a reduced mesh read back from it
+/// converts to the same face names as one worked out again.
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn a_reduced_mesh_read_from_the_saved_model_keeps_what_it_was_made_from() {
+    let (mut doc, _, convert) = reduced_and_converted_cube(12, "0.01 mm");
+    let (model, _) = converted_cube(&doc, convert);
+    let saved = model.saved(&doc).unwrap();
+    let mut adopted = Model::adopt(&doc, &saved).unwrap();
+    let FeatureKind::MeshConvert { tolerance, .. } = &mut doc.feature_mut(convert).unwrap().kind else { panic!("conversion") };
+    *tolerance = "0.02 mm".into();
+    adopted.evaluate(&doc);
+    let (cold, _) = converted_cube(&doc, convert);
+    let names = |model: &Model| crate::naming::face_names(model.state().bodies.iter().find(|b| b.feature == convert).unwrap()).as_ref().clone();
+    assert!(names(&adopted).iter().all(|name| name.contains(":from:")), "{:?}", names(&adopted));
+    assert_eq!(names(&adopted), names(&cold));
 }
 
 /// A saved conversion uses the current analytic geometry; an obsolete wall attachment reports a normal broken reference.
@@ -6429,6 +7408,34 @@ fn thread_target_body_identities_follow_face_slots_and_reference_remapping() {
     assert_eq!(saved["target_bodies"], serde_json::json!(["Renamed", "B", "Renamed"]));
     let reopened: FeatureKind = serde_json::from_value(saved).unwrap();
     assert_eq!(reopened, kind);
+}
+
+/// The base and target faces of a Morph are face picks on their own bodies (#38548), after the faces it
+/// morphs, whichever of them are picked.
+#[test]
+fn a_morphs_reference_faces_are_picks_on_their_own_bodies() {
+    let (face, base, control) = (Vec3::new(1.0, 2.0, 3.0), Vec3::new(4.0, 5.0, 6.0), Vec3::new(7.0, 8.0, 9.0));
+    for (picks, points, bodies) in [
+        (
+            serde_json::json!({"faces": [[1, 2, 3]], "base_face": [4, 5, 6], "control_face": [7, 8, 9]}),
+            vec![face, base, control],
+            [None, Some("Base"), Some("Control")],
+        ),
+        (serde_json::json!({"base_face": [4, 5, 6], "control_face": [7, 8, 9]}), vec![base, control], [Some("Base"), Some("Control"), None]),
+        (serde_json::json!({"faces": [[1, 2, 3]], "control_face": [7, 8, 9]}), vec![face, control], [None, Some("Control"), None]),
+        (serde_json::json!({"base_face": [4, 5, 6]}), vec![base], [Some("Base"), None, None]),
+        (serde_json::json!({}), Vec::new(), [None, None, None]),
+    ] {
+        let mut kind = serde_json::json!({"type": "surface_morph", "body": "B", "base": "Base", "control": "Control"});
+        (kind["scale"], kind["tolerance"]) = ("1".into(), "0.01 mm".into());
+        for (key, value) in picks.as_object().unwrap() {
+            kind[key.as_str()] = value.clone();
+        }
+        let mut kind: FeatureKind = serde_json::from_value(kind).unwrap();
+        assert_eq!(kind.face_points(), points, "{kind:?}");
+        assert_eq!(kind.face_points_mut().into_iter().map(|p| *p).collect::<Vec<_>>(), points, "{kind:?}");
+        assert_eq!([0, 1, 2].map(|slot| kind.face_slot_body(slot)), bodies, "{kind:?}");
+    }
 }
 
 /// The tool face of Surface Trim, Split Face and Surface Extend is a face pick on the tool (#38548):
@@ -7062,7 +8069,7 @@ fn capture_position_walk_and_parameter_references_cover_moves_and_joints() {
     }
     doc.params.push(Param { name: "model_keep".into(), expr: "1 mm".into(), unit: "mm".into(), comment: String::new(), model: true });
 
-    let origin = crate::joints::JointOrigin::new(0, crate::joints::Snap::Point { point: Vec3::ZERO, z: None, x: None });
+    let origin = crate::joints::JointOrigin::new(0, crate::joints::Snap::Point { point: Vec3::ZERO, z: None, x: None, slot_faces: None });
     doc.assembly.joints.push(crate::joints::Joint {
         id: 77,
         name: "Rev1".into(),
@@ -7445,7 +8452,7 @@ fn capture_position_world_space_nested_path_rotation_and_adjust_base() {
     let ob = rot_doc.occurrences.iter().find(|o| o.component == cb).unwrap().id;
     rot_doc.occurrences.iter_mut().find(|o| o.id == ob).unwrap().base_transform = Some(IDENTITY);
     rot_doc.add_user_param("j_theta", "30 deg", Some("deg"), None).unwrap();
-    let origin = crate::joints::JointOrigin::new(0, crate::joints::Snap::Point { point: Vec3::ZERO, z: None, x: None });
+    let origin = crate::joints::JointOrigin::new(0, crate::joints::Snap::Point { point: Vec3::ZERO, z: None, x: None, slot_faces: None });
     rot_doc.assembly.joints.push(crate::joints::Joint {
         id: 11,
         name: "Rev".into(),
@@ -7777,7 +8784,7 @@ fn capture_position_is_current_saved_adopt_and_adopt_solved_sketches() {
     doc.add_user_param("dx", "25 mm", Some("mm"), None).unwrap();
     doc.add_user_param("j_ang", "30 deg", Some("deg"), None).unwrap();
 
-    let origin = crate::joints::JointOrigin::new(0, crate::joints::Snap::Point { point: Vec3::ZERO, z: None, x: None });
+    let origin = crate::joints::JointOrigin::new(0, crate::joints::Snap::Point { point: Vec3::ZERO, z: None, x: None, slot_faces: None });
     doc.assembly.joints.push(crate::joints::Joint {
         id: 1,
         name: "Rev".into(),
@@ -8271,7 +9278,9 @@ fn capture_position_20644_isolation_for_to_object_mirror_pattern_plane_and_joint
                     to2_ref: None,
                     extend_to_face: false,
                     to_snapped_face: false,
+                    to_guessed_end: false,
                     to_next: false,
+                    profile_offset: None,
                 },
                 operation: Operation::NewBody,
                 targets: Vec::new(),
@@ -8398,19 +9407,19 @@ fn capture_position_20644_isolation_for_to_object_mirror_pattern_plane_and_joint
     doc.feature_mut(box_j).unwrap().component = comp_j;
     doc.feature_mut(box_j).unwrap().body_names = vec!["BodyJ".into()];
 
-    let j_origin = crate::joints::JointOrigin::new(0, crate::joints::Snap::Point { point: Vec3::ZERO, z: None, x: None });
+    let j_origin = crate::joints::JointOrigin::new(0, crate::joints::Snap::Point { point: Vec3::ZERO, z: None, x: None, slot_faces: None });
     doc.assembly.joints.push(crate::joints::Joint {
         id: 88,
         name: "SlideJ".into(),
         kind: crate::joints::JointKind::Slider,
         a: crate::joints::JointOrigin {
             occurrence: occ_a,
-            snap: crate::joints::Snap::Point { point: Vec3::new(0.0, 40.0, 0.0), z: None, x: None },
+            snap: crate::joints::Snap::Point { point: Vec3::new(0.0, 40.0, 0.0), z: None, x: None, slot_faces: None },
             ..j_origin.clone()
         },
         b: crate::joints::JointOrigin {
             occurrence: occ_j,
-            snap: crate::joints::Snap::Point { point: Vec3::new(0.0, 40.0, 0.0), z: None, x: None },
+            snap: crate::joints::Snap::Point { point: Vec3::new(0.0, 40.0, 0.0), z: None, x: None, slot_faces: None },
             ..j_origin
         },
         values: vec![20.0],
@@ -8500,8 +9509,8 @@ fn capture_position_hostile_format_decode_bounds_rejected() {
         id: 1,
         name: "J1".into(),
         kind: crate::joints::JointKind::Slider,
-        a: crate::joints::JointOrigin::new(0, crate::joints::Snap::Point { point: Vec3::ZERO, z: None, x: None }),
-        b: crate::joints::JointOrigin::new(occ, crate::joints::Snap::Point { point: Vec3::ZERO, z: None, x: None }),
+        a: crate::joints::JointOrigin::new(0, crate::joints::Snap::Point { point: Vec3::ZERO, z: None, x: None, slot_faces: None }),
+        b: crate::joints::JointOrigin::new(occ, crate::joints::Snap::Point { point: Vec3::ZERO, z: None, x: None, slot_faces: None }),
         values: vec![0.0],
         limits: vec![None],
         dynamics: Vec::new(),
@@ -8642,7 +9651,9 @@ fn extrude_start_offset_caps_are_named_consistently_across_rotations() {
                         to2_ref: None,
                         extend_to_face: false,
                         to_snapped_face: false,
+                        to_guessed_end: false,
                         to_next: false,
+                        profile_offset: None,
                     },
                     operation: Operation::NewBody,
                     targets: vec![],
@@ -8894,7 +9905,7 @@ fn painted_with_faces_matches_per_body_appearance_resolution() {
     // Component A (owns body 1): named component look.
     doc.appearances
         .components
-        .insert(comp_a, Look { name: "Aluminum - Satin".into(), color: [180, 185, 190], opacity: 1.0, pbr: None, origin: None });
+        .insert(comp_a, Look { name: "Aluminum - Satin".into(), color: [180, 185, 190], opacity: 1.0, pbr: None, emissive: None, origin: None });
     // Body 2 (in comp_b): physical material fallback.
     doc.materials.insert(name2.clone(), "Copper".into());
 
@@ -10202,6 +11213,51 @@ pub(crate) mod copy_lineage {
     }
 }
 
+/// #42154: a Both shell opens the face that was picked, wherever on it the pick lies, on a drawn
+/// block and on an imported one. The inside half's face ends half a wall short of the body's
+/// edges, so a pick nearer an edge found no face there, or the wall beside it, which was then left
+/// out without a message.
+#[test]
+fn a_both_shell_opens_the_face_picked_near_its_edge() {
+    let block = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(112.0, 85.6, 34.0)).unwrap();
+    let step = solidcraft_kernel::step_export(&[&block], "block").unwrap();
+    let drawn = FeatureKind::Box {
+        corner: crate::point_expr(Vec3::ZERO),
+        length: "112 mm".into(),
+        width: "85.6 mm".into(),
+        height: "34 mm".into(),
+        operation: Operation::NewBody,
+        centred: false,
+        turn: None,
+    };
+    let imported =
+        FeatureKind::Import { file: "p.step".into(), step: step.into(), components: Vec::new(), skip: Vec::new(), records: None, body_index: None };
+    // the block 2 mm larger but at its open front, less its space 2 mm inside the other faces
+    let want = 116.0 * 87.6 * 38.0 - 108.0 * 83.6 * 30.0;
+    for kind in [drawn, imported] {
+        for pick in
+            [[43.07, 0.0, 0.01], [43.07, 0.0, 1.6], [43.07, 0.0, 1.9], [43.07, 0.0, 32.1], [1.9, 0.0, 17.0], [111.9, 0.0, 33.9], [56.0, 0.0, 17.0]]
+        {
+            let mut doc = Document::new("both");
+            let part = doc.add_feature(kind.clone(), Some("P")).unwrap();
+            doc.feature_mut(part).unwrap().body_names = vec!["P".into()];
+            let shell = FeatureKind::Shell {
+                faces: vec![crate::FacePick(Vec3::from(pick))],
+                thickness: "4 mm".into(),
+                body: Some("P".into()),
+                direction: "both".into(),
+                tangent_chain: false,
+            };
+            doc.add_feature(shell, Some("Walls")).unwrap();
+            let mut m = Model::new();
+            m.evaluate(&doc);
+            no_errors(&m);
+            let volume = solidcraft_kernel::measure(&m.state().bodies[0].body).unwrap().volume;
+            assert!((volume - want).abs() < want * 1e-9, "picked at {pick:?}: {volume}, want {want}");
+        }
+    }
+}
+
 /// A normal-direction rib with default ("to the next face") depth on a shelled, rounded tub
 /// stops cleanly at the inner cavity surface instead of poking through the outer rounded walls
 /// (#29467), while an explicit depth keeps its requested depth.
@@ -10294,12 +11350,18 @@ fn normal_rib_to_next_face_stops_at_shelled_rounded_cavity() {
             curves: vec!["l1".into()],
             thickness: "2 mm".into(),
             depth: None,
+            fillet: None,
             draft: None,
             pull: None,
             flip: false,
             web: false,
+            growth: None,
             normal: true,
             extend: false,
+            start_mode: Default::default(),
+            start_offset: None,
+            end_mode: Default::default(),
+            end_offset: None,
             whole_curves: true,
             symmetric: false,
             copies_keep_side: true,
@@ -10353,12 +11415,18 @@ fn normal_rib_to_next_face_stops_at_shelled_rounded_cavity() {
                 curves: vec!["l1".into()],
                 thickness: "2 mm".into(),
                 depth: None,
+                fillet: None,
                 draft: None,
                 pull: None,
                 flip: false,
                 web: false,
+                growth: None,
                 normal: true,
                 extend: false,
+                start_mode: Default::default(),
+                start_offset: None,
+                end_mode: Default::default(),
+                end_offset: None,
                 whole_curves: false,
                 symmetric: false,
                 copies_keep_side: true,
@@ -10389,12 +11457,18 @@ fn normal_rib_to_next_face_stops_at_shelled_rounded_cavity() {
                 curves: vec!["l1".into(), "l2".into()],
                 thickness: "2 mm".into(),
                 depth: None,
+                fillet: None,
                 draft: None,
                 pull: None,
                 flip: false,
                 web: true,
+                growth: None,
                 normal: true,
                 extend: false,
+                start_mode: Default::default(),
+                start_offset: None,
+                end_mode: Default::default(),
+                end_offset: None,
                 whole_curves: true,
                 symmetric: false,
                 copies_keep_side: true,
@@ -10422,12 +11496,18 @@ fn normal_rib_to_next_face_stops_at_shelled_rounded_cavity() {
                 curves: vec!["l1".into()],
                 thickness: "2 mm".into(),
                 depth: Some("5 mm".into()),
+                fillet: None,
                 draft: None,
                 pull: None,
                 flip: false,
                 web: false,
+                growth: None,
                 normal: true,
                 extend: false,
+                start_mode: Default::default(),
+                start_offset: None,
+                end_mode: Default::default(),
+                end_offset: None,
                 whole_curves: true,
                 symmetric: false,
                 copies_keep_side: true,
@@ -10591,6 +11671,33 @@ fn a_patterned_hole_that_cuts_every_body_keeps_its_run_on_clear() {
     let want = block - 2.0 * std::f64::consts::PI * 2.1 * 2.1 * 10.0;
     let got = built_volume(&doc, "Block");
     assert!((got - want).abs() < 1e-6 * want, "block {got}, want {want}: its roof is kept");
+}
+
+#[test]
+fn body_visual_styles_round_trip_and_follow_body_names() {
+    use BodyVisualStyle::{Shaded, ShadedWithEdges, ShadedWithHiddenEdges, Wireframe};
+
+    let mut doc = Document::new("Styles");
+    let plain = doc.to_json();
+    assert!(!plain.contains(r#""body_visual_styles""#));
+    assert!(Document::from_json(&plain).unwrap().body_visual_styles.is_empty());
+
+    let styles = [("Plate", ShadedWithEdges), ("Pin", Shaded), ("Cover", Wireframe), ("Bolt", ShadedWithHiddenEdges)];
+    let before = doc.clone();
+    for (index, (body, style)) in styles.into_iter().enumerate() {
+        assert_eq!(style.index() as usize, index);
+        assert_eq!(serde_json::to_value(style).unwrap(), style.name());
+        doc.body_visual_styles.insert(body.into(), style);
+    }
+    assert_ne!(before, doc);
+    let mut reopened = Document::from_json(&doc.to_json()).unwrap();
+    assert_eq!(reopened.body_visual_styles, doc.body_visual_styles);
+    reopened.rename_body_keys_batch(&[("Pin".into(), "Cover".into()), ("Cover".into(), "Pin".into())]);
+    assert_eq!(reopened.body_visual_styles["Cover"], Shaded);
+    assert_eq!(reopened.body_visual_styles["Pin"], Wireframe);
+    reopened.forget_bodies(&["Pin".into()].into());
+    assert!(!reopened.body_visual_styles.contains_key("Pin"));
+    assert_eq!(reopened.body_visual_styles.len(), 3);
 }
 
 #[test]
