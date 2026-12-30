@@ -15620,8 +15620,11 @@ fn spot_row(s: &WeldSettings, line: &[Picked], points: &[Picked], top: usize, bo
         }
         (None, Some(&pitch)) if closed => {
             // round a closed edge: one every pitch from its start, the last at least a pitch
-            // before the start again (a whole number of pitches: exactly one)
-            let n = (length / pitch * (1.0 + 1e-9)).floor().max(1.0);
+            // before the start again (a whole number of pitches: exactly one). The line strays from
+            // the exact one by up to its tolerance, so once round it may be a turn of that shorter
+            // (#41333): the exact line's last pitch still counts
+            let short = std::f64::consts::TAU * OFFSET_TOLERANCE;
+            let n = ((length + short) / pitch).floor().max(1.0);
             if n > crate::weld::MAX_ROW_SPOTS {
                 return Err(too_many);
             }

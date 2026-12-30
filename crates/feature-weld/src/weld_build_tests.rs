@@ -18825,6 +18825,9 @@ fn a_fillet_whose_leg_runs_past_a_tab_s_top_is_built_to_it_and_says_so() {
     // the refusal, where nothing builds, says which face in words too
     let words = crate::weld_fillet_apart::FilletRefusal::LegPastFace { part: 1, legs: 4.24, fits: Some(3.0) }.to_string();
     assert_eq!(words, "the fillet's leg 4.24 mm runs past the end of the face rising from the joint: legs up to 3.00 mm fit");
+    // and where none fit, as at a pick over a hole, what to do
+    let words = crate::weld_fillet_apart::FilletRefusal::LegPastFace { part: 0, legs: 6.0, fits: None }.to_string();
+    assert!(words.ends_with(": if there is a hole or a cut-out at the pick, pick the joint beside it"), "{words}");
 }
 
 #[test]

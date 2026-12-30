@@ -1360,7 +1360,7 @@
     "step_export.edition_1": "1. vydanie (2014)",
     "step_export.edition_3": "3. vydanie (2022)",
     "step_export.edition_4": "4. vydanie (2025)",
-    "step_export.edition_help": "Vydanie normy STEP AP242 uvedené v súbore. Ak to príjemca vyžaduje, vyberte vydanie 3 alebo 4. SolidCraft zapíše rovnaký model aj údaje PMI.",
+    "step_export.edition_help": "Vydanie normy STEP AP242 uvedené v súbore. Ak to príjemca vyžaduje, vyberte vydanie 2, 3 alebo 4. SolidCraft zapíše rovnaký model aj údaje PMI.",
     "step_export.named_selections": "Exportovať pomenované výbery ako názvy stien v súbore STEP",
     "step_export.named_selections_help": "Použije výbery obsahujúce iba steny. Vstavaný zapisovač SolidCraftu zapíše všetky umiestnené telesá do súboru STEP bez hierarchie. Každá stena môže mať iba jeden názov.",
     "step_export.pmi": "Zahrnúť GD&T a kóty",
