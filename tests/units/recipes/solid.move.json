@@ -137,7 +137,7 @@
       }
     },
     "field": ".about<GeoRef>.plane<Plane>.origin",
-    "note": "about takes only an edge or a round face (error: about must be {edge: [x,y,z], body?} or {face: [x,y,z], body?}); the GeoRef schema allows this form, so the refusal is not about units",
+    "note": "about takes only an edge, a round face or a construction axis (error: about must be {edge: [x,y,z], body?}, {face: [x,y,z], body?} or {axis: construction axis name or id}); the GeoRef schema allows this form, so the refusal is not about units",
     "read": {
       "bbox": "x",
       "stat": "min"
@@ -150,7 +150,7 @@
         "unit": "refused"
       },
       "text": "rejected",
-      "why": "call step 1 (solid.move): invalid parameters for `solid.move`: `about` must be {edge: [x,y,z], body?} or {face: [x,y,z], body?}"
+      "why": "call step 1 (solid.move): invalid parameters for `solid.move`: `about` must be {edge: [x,y,z], body?}, {face: [x,y,z], body?} or {axis: construction axis name or id}"
     },
     "setup": [
       {
@@ -200,7 +200,7 @@
       }
     },
     "field": ".about<GeoRef>.plane<Plane>.origin<PointExpr3>.x",
-    "note": "about takes only an edge or a round face (error: about must be {edge: [x,y,z], body?} or {face: [x,y,z], body?}); the GeoRef schema allows this form, so the refusal is not about units",
+    "note": "about takes only an edge, a round face or a construction axis (error: about must be {edge: [x,y,z], body?}, {face: [x,y,z], body?} or {axis: construction axis name or id}); the GeoRef schema allows this form, so the refusal is not about units",
     "read": {
       "bbox": "x",
       "stat": "min"
@@ -213,7 +213,7 @@
         "unit": "refused"
       },
       "text": "rejected",
-      "why": "call step 1 (solid.move): invalid parameters for `solid.move`: `about` must be {edge: [x,y,z], body?} or {face: [x,y,z], body?}"
+      "why": "call step 1 (solid.move): invalid parameters for `solid.move`: `about` must be {edge: [x,y,z], body?}, {face: [x,y,z], body?} or {axis: construction axis name or id}"
     },
     "setup": [
       {
@@ -263,7 +263,7 @@
       }
     },
     "field": ".about<GeoRef>.plane<Plane>.origin<PointExpr3>.y",
-    "note": "about takes only an edge or a round face (error: about must be {edge: [x,y,z], body?} or {face: [x,y,z], body?}); the GeoRef schema allows this form, so the refusal is not about units",
+    "note": "about takes only an edge, a round face or a construction axis (error: about must be {edge: [x,y,z], body?}, {face: [x,y,z], body?} or {axis: construction axis name or id}); the GeoRef schema allows this form, so the refusal is not about units",
     "read": {
       "bbox": "x",
       "stat": "min"
@@ -276,7 +276,7 @@
         "unit": "refused"
       },
       "text": "rejected",
-      "why": "call step 1 (solid.move): invalid parameters for `solid.move`: `about` must be {edge: [x,y,z], body?} or {face: [x,y,z], body?}"
+      "why": "call step 1 (solid.move): invalid parameters for `solid.move`: `about` must be {edge: [x,y,z], body?}, {face: [x,y,z], body?} or {axis: construction axis name or id}"
     },
     "setup": [
       {
@@ -326,7 +326,7 @@
       }
     },
     "field": ".about<GeoRef>.plane<Plane>.origin<PointExpr3>.z",
-    "note": "about takes only an edge or a round face (error: about must be {edge: [x,y,z], body?} or {face: [x,y,z], body?}); the GeoRef schema allows this form, so the refusal is not about units",
+    "note": "about takes only an edge, a round face or a construction axis (error: about must be {edge: [x,y,z], body?}, {face: [x,y,z], body?} or {axis: construction axis name or id}); the GeoRef schema allows this form, so the refusal is not about units",
     "read": {
       "bbox": "x",
       "stat": "min"
@@ -339,7 +339,7 @@
         "unit": "refused"
       },
       "text": "rejected",
-      "why": "call step 1 (solid.move): invalid parameters for `solid.move`: `about` must be {edge: [x,y,z], body?} or {face: [x,y,z], body?}"
+      "why": "call step 1 (solid.move): invalid parameters for `solid.move`: `about` must be {edge: [x,y,z], body?}, {face: [x,y,z], body?} or {axis: construction axis name or id}"
     },
     "setup": [
       {
@@ -389,7 +389,7 @@
       }
     },
     "field": ".about<GeoRef>.plane<Plane>.origin<PointExpr3>[]",
-    "note": "about takes only an edge or a round face (error: about must be {edge: [x,y,z], body?} or {face: [x,y,z], body?}); the GeoRef schema allows this form, so the refusal is not about units",
+    "note": "about takes only an edge, a round face or a construction axis (error: about must be {edge: [x,y,z], body?}, {face: [x,y,z], body?} or {axis: construction axis name or id}); the GeoRef schema allows this form, so the refusal is not about units",
     "read": {
       "bbox": "x",
       "stat": "min"
@@ -402,7 +402,7 @@
         "unit": "refused"
       },
       "text": "rejected",
-      "why": "call step 1 (solid.move): invalid parameters for `solid.move`: `about` must be {edge: [x,y,z], body?} or {face: [x,y,z], body?}"
+      "why": "call step 1 (solid.move): invalid parameters for `solid.move`: `about` must be {edge: [x,y,z], body?}, {face: [x,y,z], body?} or {axis: construction axis name or id}"
     },
     "setup": [
       {
@@ -445,7 +445,7 @@
       }
     },
     "field": ".about<GeoRef>.point",
-    "note": "about takes only an edge or a round face (error: about must be {edge: [x,y,z], body?} or {face: [x,y,z], body?}); the GeoRef schema allows this form, so the refusal is not about units",
+    "note": "about takes only an edge, a round face or a construction axis (error: about must be {edge: [x,y,z], body?}, {face: [x,y,z], body?} or {axis: construction axis name or id}); the GeoRef schema allows this form, so the refusal is not about units",
     "read": {
       "bbox": "x",
       "stat": "size"
@@ -458,7 +458,7 @@
         "unit": "refused"
       },
       "text": "rejected",
-      "why": "call step 1 (solid.move): invalid parameters for `solid.move`: `about` must be {edge: [x,y,z], body?} or {face: [x,y,z], body?}"
+      "why": "call step 1 (solid.move): invalid parameters for `solid.move`: `about` must be {edge: [x,y,z], body?}, {face: [x,y,z], body?} or {axis: construction axis name or id}"
     },
     "setup": [
       {
@@ -501,7 +501,7 @@
       }
     },
     "field": ".about<GeoRef>.vertex",
-    "note": "about takes only an edge or a round face (error: about must be {edge: [x,y,z], body?} or {face: [x,y,z], body?}); the GeoRef schema allows this form, so the refusal is not about units",
+    "note": "about takes only an edge, a round face or a construction axis (error: about must be {edge: [x,y,z], body?}, {face: [x,y,z], body?} or {axis: construction axis name or id}); the GeoRef schema allows this form, so the refusal is not about units",
     "read": {
       "bbox": "x",
       "stat": "size"
@@ -514,7 +514,7 @@
         "unit": "refused"
       },
       "text": "rejected",
-      "why": "call step 1 (solid.move): invalid parameters for `solid.move`: `about` must be {edge: [x,y,z], body?} or {face: [x,y,z], body?}"
+      "why": "call step 1 (solid.move): invalid parameters for `solid.move`: `about` must be {edge: [x,y,z], body?}, {face: [x,y,z], body?} or {axis: construction axis name or id}"
     },
     "setup": [
       {
