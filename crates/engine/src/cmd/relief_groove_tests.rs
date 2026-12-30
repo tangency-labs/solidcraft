@@ -311,9 +311,55 @@ fn the_grooves_faces_take_lasting_names_and_the_shoulders_face_keeps_its_own() {
     assert!(names.iter().any(|n| stem(n) == format!("F{shoulder}:bottom")), "the shoulder's face: {names:?}");
 }
 
+/// Custom F and G grooves whose flank emerges inside the shaft (`g < t1`) step out along the shoulder's face to
+/// the shaft's corner so the tool's closing edge stays outside the shaft: no stray face, exact closed-form volume.
+#[test]
+fn custom_low_flank_grooves_keep_the_shaft_clean() {
+    for (label, keys, want_vol, want_faces, want_width, want_g) in [
+        ("F low flank", json!({"form": "F", "radius": 0.5, "depth": 2.0, "width": 10.0, "face_depth": 0.05}), 52_290.156_630, 9, 10.0, 0.890_732),
+        ("G low flank", json!({"form": "G", "radius": 0.4, "depth": 1.2, "face_depth": 0.2}), 53_158.319_724, 8, 4.067_480, 1.095_885),
+    ] {
+        let mut s = Session::default();
+        let shoulder = shaft_30(&mut s);
+        let r = run(&mut s, CMD, with(keys, json!({"edge": EDGE_30})));
+        assert!(errors(&s).is_empty(), "{label}: {:?}", errors(&s));
+        assert!(r["size"].is_null() && r["designation"].is_null(), "{label}: {r}");
+        assert_near(&format!("{label} width"), &r["width"], want_width);
+        assert_near(&format!("{label} face_height"), &r["face_height"], want_g);
+        assert_near(&format!("{label} rise"), &r["rise"], 0.0);
+        assert_close(label, volume(&mut s, "Shaft"), want_vol);
+        assert_eq!(measure(&mut s, "Shaft")["faces"], json!(want_faces), "{label}");
+        let names = face_names(&mut s, "Shaft");
+        let mut unique = names.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), names.len(), "{label}: duplicate face names {names:?}");
+        assert!(names.iter().all(|n| !n.contains("relief:outside")), "{label}: stray outside face {names:?}");
+        assert!(names.iter().any(|n| stem(n) == format!("F{shoulder}:bottom")), "{label}: shoulder face {names:?}");
+    }
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // Edits
 // ---------------------------------------------------------------------------------------------------------------
+
+#[test]
+fn timeline_edit_refreshes_the_shoulder_edge() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"diameter": 16, "height": 30, "body_name": "Shaft"}));
+    run(&mut s, "solid.cylinder", json!({"diameter": 30, "height": 30, "base": [0, 0, 30], "operation": "join"}));
+    run(&mut s, "solid.cylinder", json!({"diameter": 40, "height": 20, "base": [0, 0, 60], "operation": "join"}));
+    let f = feature_of(&run(&mut s, CMD, json!({"edge": [15, 0, 60]})));
+    assert_close("auto on 30 mm shoulder", volume(&mut s, "Shaft"), 52_328.827_499);
+    let old_names = s.doc.feature(f).unwrap().edge_names.clone();
+    assert!(!old_names.is_empty());
+
+    run(&mut s, "timeline.edit", json!({"feature": f, "set": {"edge": [8, 0, 30]}}));
+    assert!(errors(&s).is_empty(), "{:?}", errors(&s));
+    assert_ne!(s.doc.feature(f).unwrap().edge_names, old_names, "the saved edge name must follow the new shoulder");
+    assert_close("moved to 16 mm shoulder", volume(&mut s, "Shaft"), 52_355.886_063);
+    assert_eq!(measure(&mut s, "Shaft")["faces"], json!(10));
+}
 
 #[test]
 fn redefine_undo_save_reopen_suppress_and_delete() {

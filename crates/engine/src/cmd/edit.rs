@@ -3331,6 +3331,32 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         nf.edge_refs = refs;
         nf.edge_names = names;
     }
+    // New shoulder edge for a Relief Groove (or edge re-sent at the same coordinates, as for a
+    // broken reference re-picked via #16661): remember where it sits now, keeping the saved name
+    // and reference when the same trusted edge is still there (#31498).
+    if let (FeatureKind::ReliefGroove { edge: a, body, .. }, FeatureKind::ReliefGroove { edge: b, body: was, .. }) = (&nf.kind, &f.kind)
+        && (a != b || body != was || sets_path(set, "edge"))
+    {
+        if unbuilt_before {
+            return Err(picks_past_marker(cmd, &f.name, "picked edge"));
+        }
+        s.flush_deferred_edits();
+        let before = s.model.state_before(id);
+        let point = a.0;
+        let kept = body == was && b.0.dist(point) < 1e-9 && {
+            let mut on = before.bodies.iter().filter(|m| body.as_ref().is_none_or(|named| named.0 == m.name));
+            solidcraft_doc::trusted_edge_name(&f, 0, point)
+                .is_some_and(|n| on.any(|m| solidcraft_doc::naming::find_edge(m, n, point).is_ok()))
+        };
+        if kept {
+            nf.edge_refs = f.edge_refs.clone();
+            nf.edge_names = f.edge_names.clone();
+        } else {
+            let points = [point];
+            nf.edge_refs = solidcraft_doc::edge_refs(&before, body, &points);
+            nf.edge_names = solidcraft_doc::edge_names_for(&before, body, &points);
+        }
+    }
     // New edges for a path along a body's edges (or edges re-sent at the same coordinates): the names
     // of the edges there now, so the path follows them when an earlier feature moves them (#35212).
     if let Some(path) = nf.kind.edge_path() {

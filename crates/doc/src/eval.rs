@@ -9897,6 +9897,7 @@ impl Feature {
                 | FeatureKind::Chamfer { body: None, .. }
                 | FeatureKind::VertexChamfer { body: None, .. }
                 | FeatureKind::Dogbone { body: None, .. }
+                | FeatureKind::ReliefGroove { body: None, .. }
                 | FeatureKind::Shell { body: None, .. }
                 | FeatureKind::Dome { body: None, .. }
                 | FeatureKind::Draft { body: None, .. }
@@ -44424,7 +44425,7 @@ fn eval_feature_kind(
             Ok(())
         }
         FeatureKind::Thread { .. } => thread::eval(doc, vals, f, st, warning),
-        FeatureKind::ReliefGroove { .. } => relief_groove::eval(vals, f, st, warning),
+        FeatureKind::ReliefGroove { .. } => relief_groove::eval(doc, vals, f, st, warning),
         FeatureKind::ShaftSpline { .. } => shaft_spline::eval(vals, f, st, warning),
         FeatureKind::Shell { faces, thickness, body, direction, tangent_chain } => {
             let t = val(vals, thickness, Kind::Length)?;

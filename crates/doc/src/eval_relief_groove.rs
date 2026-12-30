@@ -34,14 +34,23 @@ use crate::shaft_spline::{chamfer_plane, same_size, seat_frame};
 /// What a refusal of the edge picked asks for instead.
 const PICK_AGAIN: &str = "pick the round edge where the outside of a shaft meets the flat face of its shoulder";
 
+/// Context for resolving a relief groove's saved lasting edge name on rebuild.
+#[derive(Clone, Copy)]
+struct SavedEdge<'a> {
+    doc: &'a Document,
+    feature: &'a Feature,
+    name: &'a str,
+}
+
 /// Evaluate a Relief Groove feature.
-pub(super) fn eval(vals: &BTreeMap<String, Value>, f: &Feature, st: &mut ModelState, warning: &mut Option<String>) -> Result<()> {
+pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &mut ModelState, warning: &mut Option<String>) -> Result<()> {
     let FeatureKind::ReliefGroove { edge, body, form, load, designation, size, radius, depth, width, face_depth, .. } = &f.kind else {
         return Err(DocError::Invalid("not a relief groove".into()));
     };
     let opt = |e: &Option<Expr>| -> Result<Option<f64>> { e.as_deref().map(|e| val(vals, e, Kind::Length)).transpose() };
+    let saved = trusted_edge_name(f, 0, edge.0).map(|name| SavedEdge { doc, feature: f, name });
     // The edge and the shaft are found on the model as it was before the feature.
-    let seat = seat_at(st, f.component, edge.0, trusted_edge_name(f, 0, edge.0), body.as_deref())?;
+    let seat = seat_at(st, f.component, edge.0, saved, body.as_deref(), warning)?;
     let numbers = GrooveNumbers {
         form: *form,
         load: *load,
@@ -64,7 +73,8 @@ pub(super) fn eval(vals: &BTreeMap<String, Value>, f: &Feature, st: &mut ModelSt
 /// The shaft at the edge picked at `p`, as the rebuild reads it on the model `st` before the feature: what the
 /// command checks its numbers against. `Err` holds the words the rebuild refuses the pick with.
 pub fn relief_groove_seat_at(st: &ModelState, component: u64, p: Vec3, body: Option<&str>) -> std::result::Result<SeatSize, String> {
-    seat_at(st, component, p, None, body).map(|seat| seat.size()).map_err(|e| e.to_string())
+    let mut warning = None;
+    seat_at(st, component, p, None, body, &mut warning).map(|seat| seat.size()).map_err(|e| e.to_string())
 }
 
 /// Where a groove is cut: the body, the shaft's round face, the frame at its end at the shoulder, how far out
@@ -86,10 +96,68 @@ impl Seat {
     }
 }
 
+/// Resolve a relief groove's lasting edge name across candidate bodies `order`, following Fillet/Chamfer's exact
+/// edge path (#44674): `locate_rounded_edge` and `recover_complete_round_rim` first, then exact tie, positional
+/// and feature-number recovery when the body has not moved.
+fn named_edge_at(st: &ModelState, order: &[usize], p: Vec3, saved: SavedEdge<'_>, warning: &mut Option<String>) -> Result<(usize, usize, Vec3)> {
+    let dir = saved.feature.edge_refs.first().map_or(Vec3::ZERO, |r| r.dir);
+    let unmoved = |b: &ModelBody| {
+        let moved_since = saved.feature.edge_refs.first().map(|r| {
+            let tight = (b.body.size() * 2e-3).max(1e-3);
+            !b.body.exact_bounds().is_ok_and(|now| now.min.dist(r.min) <= tight && now.max.dist(r.max) <= tight)
+        });
+        moved_since == Some(false) && !bodies_placed_before(saved.doc, saved.feature, b)
+    };
+    let at_pick = |b: &ModelBody, found: Option<usize>| {
+        crate::name_lookup::retied_edge(b, saved.name, found, p)
+            .or_else(|| crate::name_lookup::renumbered_positional_edge(b, saved.name, found, p, dir))
+    };
+    let closest_on = |b: &ModelBody, edge: usize| kernel::edge_closest_point(&b.body, edge, p).ok().flatten().unwrap_or(p);
+    for &i in order {
+        let Some(b) = st.bodies.get(i) else { continue };
+        let Ok(hit) = crate::name_lookup::locate_rounded_edge(b, saved.name, p)
+            .or_else(|miss| crate::name_lookup::recover_complete_round_rim(b, saved.name, p, &[]).ok_or(miss))
+        else {
+            continue;
+        };
+        if !hit.on_point
+            && unmoved(b)
+            && let Some(edge) = at_pick(b, Some(hit.edge))
+        {
+            return Ok((i, edge, closest_on(b, edge)));
+        }
+        if let Some(note) = hit.note(saved.name) {
+            append_warning(warning, note);
+        }
+        return Ok((i, hit.edge, hit.point));
+    }
+    for &i in order {
+        let Some(b) = st.bodies.get(i) else { continue };
+        if !unmoved(b) {
+            continue;
+        }
+        if let Some(edge) = at_pick(b, None) {
+            return Ok((i, edge, closest_on(b, edge)));
+        }
+        if let Some(edge) = crate::name_lookup::renumbered_feature_edge(b, saved.name, p, dir) {
+            append_warning(warning, crate::name_lookup::edge_found_by_geometry(saved.name));
+            return Ok((i, edge, closest_on(b, edge)));
+        }
+    }
+    Err(DocError::reselect(saved.name))
+}
+
 /// The body the edge picked at `p` is on (its place in `st.bodies`), the edge, and a point on it: the edge its
-/// lasting name `name` finds, where it has one, else the exact edge at the point. The bodies of the feature's own
+/// lasting name finds, where it has one, else the exact edge at the point. The bodies of the feature's own
 /// component are looked at first, and only the body called `body` where one is named.
-fn edge_at(st: &ModelState, component: u64, p: Vec3, name: Option<&str>, body: Option<&str>) -> Result<(usize, usize, Vec3)> {
+fn edge_at(
+    st: &ModelState,
+    component: u64,
+    p: Vec3,
+    saved: Option<SavedEdge<'_>>,
+    body: Option<&str>,
+    warning: &mut Option<String>,
+) -> Result<(usize, usize, Vec3)> {
     let usable: Vec<usize> = st
         .bodies
         .iter()
@@ -104,14 +172,8 @@ fn edge_at(st: &ModelState, component: u64, p: Vec3, name: Option<&str>, body: O
     }
     let own = |i: &usize| st.bodies.get(*i).is_some_and(|b| b.component == component);
     let order: Vec<usize> = usable.iter().copied().filter(own).chain(usable.iter().copied().filter(|i| !own(i))).collect();
-    if let Some(name) = name {
-        for i in &order {
-            let Some(b) = st.bodies.get(*i) else { continue };
-            if let Ok(hit) = crate::naming::locate_edge(b, name, p) {
-                return Ok((*i, hit.edge, hit.point));
-            }
-        }
-        return Err(DocError::reselect(name));
+    if let Some(saved) = saved {
+        return named_edge_at(st, &order, p, saved, warning);
     }
     let mut best: Option<(f64, usize, usize)> = None;
     for i in &order {
@@ -137,8 +199,15 @@ fn edge_at(st: &ModelState, component: u64, p: Vec3, name: Option<&str>, body: O
 
 /// The shaft at the edge picked at `p` ([`edge_at`]), checked: the edge is a whole circle between the outside of
 /// a round face of its radius and a flat face square to its axis that stands out past the shaft (a shoulder).
-fn seat_at(st: &ModelState, component: u64, p: Vec3, name: Option<&str>, body: Option<&str>) -> Result<Seat> {
-    let (i, edge, at) = edge_at(st, component, p, name, body)?;
+fn seat_at(
+    st: &ModelState,
+    component: u64,
+    p: Vec3,
+    saved: Option<SavedEdge<'_>>,
+    body: Option<&str>,
+    warning: &mut Option<String>,
+) -> Result<Seat> {
+    let (i, edge, at) = edge_at(st, component, p, saved, body, warning)?;
     let b = st.bodies.get(i).ok_or_else(|| DocError::Invalid("the shaft's body is gone".into()))?;
     let refused = |why: &str| DocError::Invalid(format!("`edge`: {why}; {PICK_AGAIN}"));
     let circle = kernel::edge_circle(&b.body, edge).ok_or_else(|| refused("the edge picked is not round"))?;

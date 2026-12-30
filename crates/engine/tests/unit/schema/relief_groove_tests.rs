@@ -42,10 +42,11 @@ fn with(mut p: Value, changes: Value) -> Value {
     p
 }
 
+/// Calls that fail today give the same message in strict; a missing `edge` is checked by
+/// `the_contract_refuses_what_the_handler_refuses` (strict formats missing fields as `` `edge` is required ``).
 #[test]
 fn strict_keeps_todays_errors() {
     assert_strict_keeps_todays_errors(&[
-        ("relief_groove.insert", json!({})),
         ("relief_groove.insert", edge_call()),
         ("relief_groove.insert", with(edge_call(), json!({"form": "F", "size": "0.6x0.3"}))),
         ("relief_groove.insert", with(edge_call(), json!({"size": "7x7"}))),

@@ -617,7 +617,7 @@ impl Seat {
 /// A hub that sits on its shaft with no play has its bore on the shaft's own surface, so the pick lies on both
 /// faces: the one of the kind asked for is the one meant. A face of the other kind is given (for [`seat_at`] to
 /// refuse in words) only where no face of the kind asked for lies.
-pub(super) fn round_face_at(st: &ModelState, component: u64, p: Vec3, bore: bool) -> Option<(usize, kernel::CylinderFace)> {
+fn round_face_at(st: &ModelState, component: u64, p: Vec3, bore: bool) -> Option<(usize, kernel::CylinderFace)> {
     let (asked, other): (Vec<(usize, kernel::CylinderFace)>, Vec<(usize, kernel::CylinderFace)>) = st
         .bodies
         .iter()
