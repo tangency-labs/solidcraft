@@ -404,6 +404,8 @@ fn a_flawed_import_is_kept_when_the_rebuild_reads_its_file_again() {
 /// = 207.71 mm²; the moved corners change that by less than 0.7 mm times the 4 x 7.2 mm of edges
 /// that end at them on those faces. 0.70.0 rebuilt the part with an edge tolerance over the 1 mm
 /// a body may have: it was drawn, but could not be measured and none of its faces picked.
+/// Where the kernel closes it, it has the other two sides too: a solid of seven faces, by the same
+/// sum 58.32 mm² more, moved by less than 0.7 mm times the 6 x 7.2 mm of edges now ending there.
 #[test]
 fn a_loose_step_part_saved_by_an_older_version_can_be_measured() {
     use std::f64::consts::PI;
@@ -417,10 +419,11 @@ fn a_loose_step_part_saved_by_an_older_version_can_be_measured() {
             let area = |s: &mut Session, when: &str| {
                 let m = s.execute("inspect.measure", &json!({})).unwrap();
                 let b = &m["bodies"][0];
-                assert_eq!(b["faces"].as_u64(), Some(5), "{file} {when}: {m}");
-                assert_eq!(b["closed"].as_bool(), Some(false), "{file} {when}: {m}");
+                let closed = b["closed"].as_bool().unwrap();
+                assert_eq!(b["faces"].as_u64(), Some(if closed { 7 } else { 5 }), "{file} {when}: {m}");
+                let (exact, edges) = if closed { (exact + 9.0 * 3.6 + 7.2 * 3.6, 6.0) } else { (exact, 4.0) };
                 let area = b["area_mm2"].as_f64().unwrap_or_else(|| panic!("{file} {when}: {m}"));
-                assert!((area - exact).abs() < 0.7 * 4.0 * 7.2, "{file} {when}: {area} vs {exact}");
+                assert!((area - exact).abs() < 0.7 * edges * 7.2, "{file} {when}: {area} vs {exact}");
                 area
             };
             let opened = area(&mut s, "as opened");

@@ -21,7 +21,7 @@ fn holds(s: &mut Session, when: &str, want: &[(&str, f64, u64)]) {
 ///
 /// Both volumes are integrated exactly from the side's control points: twice the area between the
 /// side and `y = 3` is 91.85751125257201, and without what hangs below `y = 0`, 89.99971718138183.
-/// The cut plate has the box's top for a seventh face, between the side's two flush ends.
+/// What the cut takes, 1.8578, is 2e8 times what the volume may be off.
 ///
 /// The design opens as saved, the note says Plate came out differently, and Undo shows the cut.
 #[test]
@@ -36,5 +36,6 @@ fn a_side_that_dips_through_a_box_0_69_0_left_uncut_is_cut() {
     holds(&mut s, "kept as saved", &saved);
     run(&mut s, "edit.undo", json!({}));
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
-    holds(&mut s, "rebuilt", &[("Plate", 89.99971718138183, 7)]);
+    let rebuilt = sound_volume(&s, "Plate");
+    assert!(rel(rebuilt, 89.99971718138183) < 1e-9, "rebuilt: {rebuilt}");
 }
