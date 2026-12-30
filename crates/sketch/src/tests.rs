@@ -8414,6 +8414,67 @@ fn outlines_drawn_twice_up_to_five_thousandths_apart_keep_their_area() {
     assert!(lost.is_empty(), "{} lost:\n{}", lost.len(), lost.join("\n"));
 }
 
+/// #44824: a plate with a rounded corner, split in two by a line, whose corner arc is in the sketch
+/// a second time: a shorter arc from the same start, `apart` off at its middle, that ends beside
+/// the first. Some lines run past the outline, as in converted drawings. Both areas are found,
+/// however far apart the two are and whichever comes first, also turned. The area with the arc was
+/// lost, as the one beside it hid that anything was missing. Drawn once, the plate has the same two.
+#[test]
+fn an_area_beside_another_is_found_with_its_corner_arc_drawn_twice() {
+    // Width, height, the line that splits the plate, corner radius, how far in the left side is,
+    // and the second arc's sweep: the report's plate and another.
+    let plates = [(60.0, 30.0, 20.0, 5.0, 4.0, 12.5_f64), (85.0, 42.0, 31.0, 8.0, 6.5, 14.0)];
+    // By hand: the corner takes the area over the arc from the left side to where the arc starts.
+    let corner = |r: f64, side: f64| {
+        let w = r - side;
+        r * w - (w * (r * r - w * w).sqrt() + r * r * (w / r).det_asin()) / 2.0
+    };
+    let mut lost = Vec::new();
+    for (width, height, split, r, side, sweep) in plates {
+        let want = [(split - side) * height - corner(r, side), (width - split) * height];
+        let middle = v(r, height - r);
+        let on = |angle: f64, off: f64| middle + Vec2::from_angle(angle.to_radians()) * r + v(0.0, off);
+        let apart = [0.0, 1e-5, 5e-5, 1e-4, 2e-4, 5e-4, 1e-3, 2e-3, 3e-3, 4e-3, -1e-4, -1e-3, -3e-3];
+        for (off, first, turn) in apart.into_iter().flat_map(|o| [true, false].into_iter().flat_map(move |f| [0.0, 0.4, 2.0].map(|t| (o, f, t)))) {
+            for twice in [true, false] {
+                let at = |p: Vec2| Vec2::from_angle(turn) * p.x + Vec2::from_angle(turn + FRAC_PI_2) * p.y;
+                let mut sk = Sketch::new();
+                let mut arcs = vec![[on(90.0, 0.0), on(135.0, 0.0), on(180.0, 0.0)]];
+                if twice {
+                    arcs.push([on(90.0, 0.0), on(90.0 + sweep / 2.0, off), on(90.0 + sweep, 0.0)]);
+                }
+                if !first {
+                    arcs.reverse();
+                }
+                for [a, m, b] in arcs {
+                    let (a, m, b) = (at(a), at(m), at(b));
+                    let (p, q) = (m - a, b - a);
+                    let across = 2.0 * (p.x * q.y - p.y * q.x);
+                    let c = a + v(q.y * p.dot(p) - p.y * q.dot(q), p.x * q.dot(q) - q.x * p.dot(p)) * (1.0 / across);
+                    let [c, a, b] = [c, a, b].map(|p| sk.add_point(p, None).unwrap());
+                    sk.add_curve(CurveKind::Arc { c, a, b }, None).unwrap();
+                }
+                let lines = [
+                    [v(width, height), v(r, height)],
+                    [v(side, height + 2.0), v(side, 0.0)],
+                    [v(side, 0.0), v(width, 0.0)],
+                    [v(width, 0.0), v(width, height)],
+                    [v(split, height + 2.0), v(split, -2.0)],
+                ];
+                for [a, b] in lines {
+                    sk.add_line(at(a), at(b), None, None, None).unwrap();
+                }
+                let areas: Vec<f64> = sorted_areas(&find_profiles(&sk)).into_iter().filter(|a| *a > 1.0).collect();
+                // The strip between two arcs 2 mm long is less than 0.01 mm².
+                if areas.len() != 2 || areas.iter().zip(want).any(|(a, w)| (a - w).abs() > 0.01) {
+                    lost.push(format!("{width} wide, {off} apart, twice {twice}, first {first}, turned {turn}: {areas:?} for {want:?}"));
+                }
+            }
+        }
+    }
+    assert!(lost.is_empty(), "{} lost:\n{}", lost.len(), lost.join("\n"));
+}
+
 /// #42633: a plate with a small block on its top edge and a curved side beside it, the block's top
 /// and the curved side drawn again `gap` lower. The line down the block's side ends at the second
 /// drawing, so without that one it stops short of the first. The block, the plate and the area

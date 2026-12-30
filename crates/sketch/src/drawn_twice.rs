@@ -79,9 +79,9 @@ pub(crate) struct Drawings {
 impl Drawings {
     /// Finds the curves that run along the others within [`APART`]. Lines and arcs without a
     /// free-form curve among them are cut exactly where they cross, so their areas are mostly
-    /// found with both drawings. They count only when `straight`, or as an outline whose corners
-    /// are too near the other's to be told apart ([`corners_at_the_others`]). `None` where nothing
-    /// is drawn twice.
+    /// found with both drawings. They count only when `straight` (an area can be lost with both),
+    /// or as an outline whose corners are too near the other's to be told apart
+    /// ([`corners_at_the_others`]). `None` where nothing is drawn twice.
     pub(crate) fn new(sk: &Sketch, curves: &[usize], straight: bool) -> Option<Drawings> {
         let mut drawn: Vec<Drawn> = curves.iter().map(|&ci| Drawn::new(sk, ci)).collect();
         let finite = |d: &Drawn| d.pieces.iter().all(|s| s.bounds.min.is_finite() && s.bounds.max.is_finite());
