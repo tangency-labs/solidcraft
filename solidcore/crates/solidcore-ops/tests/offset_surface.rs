@@ -11,6 +11,58 @@
 
 use std::f64::consts::PI;
 
+#[test]
+fn parabolic_sheet_opposite_offsets_cancel_the_curvature_term() {
+    use solidcore_ops::history::recorded;
+    use solidcore_ops::offset::thicken;
+    use solidcore_ops::sweep::{loft_sheet, Curve};
+    let sections: Vec<_> = (0..50)
+        .map(|i| {
+            let z = 120.0 * f64::from(i) / 49.0;
+            vec![Curve::Nurbs {
+                degree: 2,
+                points: vec![
+                    [-20.0, 0.0, z, 1.0],
+                    [0.0, 4.0, z, 1.0],
+                    [20.0, 0.0, z, 1.0],
+                ],
+                knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            }]
+        })
+        .collect();
+    // y = 2 - x^2/200. The loft runs along +Z and the section along +X,
+    // so their cross product points toward +Y, away from the curvature centre.
+    // The tangent turns from atan(0.2) to -atan(0.2), so at signed distance d
+    // the section length is L + 2*d*atan(0.2).
+    let length = 20.0 * 1.04_f64.sqrt() + 100.0 * 0.2_f64.asinh();
+    let mut volume = 0.0;
+    for t in [-3.0, 3.0] {
+        let (rib, _) = loft_sheet(&sections, 3).unwrap();
+        let (_, order) = rib.to_record().unwrap();
+        let history = recorded(&rib, &order, Made::Offset, || thicken(&rib, t, false)).unwrap();
+        let mut origins: Vec<_> = history
+            .faces
+            .iter()
+            .flat_map(|face| face.origins.iter().copied())
+            .collect();
+        origins.sort_unstable();
+        let mut expected = vec![FaceOrigin::Face(0), FaceOrigin::OffsetOf(0)];
+        expected.extend((0..4).map(FaceOrigin::AlongEdge));
+        expected.sort_unstable();
+        assert_eq!(origins, expected);
+        assert_eq!(rib.counts().unwrap(), [6, 12, 8]);
+        let actual = rib.volume(1e-8).unwrap();
+        let expected = 120.0 * t.abs() * (length + t * 0.2_f64.atan());
+        assert!(
+            rel(actual, expected) < 1e-6,
+            "t={t}: {actual} vs {expected}"
+        );
+        volume += actual;
+    }
+    // Integrating over [-3,3] cancels the curvature term.
+    assert!(rel(volume, 6.0 * 120.0 * length) < 1e-6, "{volume}");
+}
+
 use solidcore_ops::history::{recorded_into, Change, FaceOrigin, Made};
 use solidcore_ops::{make_box, make_cylinder, make_sphere, offset_surface, session, Body, Order};
 use solidcore_record::brep::{
@@ -149,7 +201,7 @@ fn smooth_order1_polar_rational_cap_offsets_and_shells_in_both_directions() {
     let mut cap_idx = None;
     for (i, f) in rec.faces.iter_mut().enumerate() {
         if matches!(f.surface, Surface::Sphere { .. }) {
-            let nurbs = f.nurbs.take().unwrap();
+            let nurbs = f.nurbs.take().unwrap().into_inner();
             assert!(
                 matches!(nurbs, Surface::RationalSpline { .. }),
                 "expected rational spline NURBS form, got {nurbs:?}"
@@ -222,7 +274,7 @@ fn smooth_order1_polar_rational_cap_offsets_and_shells_in_both_directions() {
     let mut stripped_dome = 0usize;
     for f in &mut cap_rec.faces {
         if matches!(f.surface, Surface::Sphere { .. }) {
-            let nurbs = f.nurbs.take().unwrap();
+            let nurbs = f.nurbs.take().unwrap().into_inner();
             assert!(matches!(nurbs, Surface::RationalSpline { .. }));
             f.surface = nurbs;
             stripped_dome += 1;
@@ -351,7 +403,7 @@ fn tight_corner_face_offsets_in_both_directions() {
                 matches!(
                     &f.surface,
                     Surface::RationalSpline { homogeneous, .. }
-                        if homogeneous.len() == 3 && homogeneous[0].len() == 3
+                        if homogeneous.len() == 9 && homogeneous[0].len() == 3
                 )
                 .then_some(i)
             })
@@ -1466,7 +1518,7 @@ fn issue_32854_thicken_lofted_cone_near_tip_far_from_origin() {
             circle_section(origin, r0),
             circle_section([origin[0], origin[1], origin[2] + h], r1),
         ];
-        let runs = loft_runs(&given, true, true).unwrap();
+        let runs = loft_runs(&given, true, true, true).unwrap();
         let sections: Vec<Vec<Curve>> = runs
             .into_iter()
             .map(|sec| {
@@ -2118,7 +2170,7 @@ fn net_sheet(homogeneous: Vec<Vec<[f64; 4]>>, u_knots: Vec<f64>, v_knots: Vec<f6
         .map(|(edge, (_, _, forward, pcurve))| OrientedEdge {
             edge: edge as u32,
             forward: *forward,
-            pcurve: pcurve.clone(),
+            pcurve: pcurve.clone().into(),
         })
         .collect();
     let surface = if rational {
@@ -2728,4 +2780,66 @@ fn issue_3758_draft_of_hole_judges_face_span_not_cutting_tool() {
         ),
         "expected DraftConeCloses refusal at 1.95°, got {err:?}"
     );
+}
+
+/// A 40 x 40 sheet with a round hole of radius 5, thickened 2 to either side: the hole's wall is a
+/// cylinder of radius 5 between two circles, whether its rim is one edge or two, and the solid's
+/// volume is (1600 - 25 pi) 2. The wall was written as a cone of half angle 0.
+#[test]
+fn a_thickened_sheet_s_round_hole_is_a_cylinder() {
+    use solidcore_ops::offset::thicken;
+    use solidcore_ops::sweep::{planar_faces, Curve};
+    use solidcore_ops::CheckLevel;
+    use solidcore_record::brep::Surface;
+    let p = [
+        [-20.0, -20.0, 0.0],
+        [20.0, -20.0, 0.0],
+        [20.0, 20.0, 0.0],
+        [-20.0, 20.0, 0.0],
+    ];
+    let arc = |start: f64, end: f64| Curve::Arc {
+        center: [3.0, 2.0, 0.0],
+        axis: [0.0, 0.0, 1.0],
+        reference: [1.0, 0.0, 0.0],
+        radius: 5.0,
+        start,
+        end,
+    };
+    for rim in [
+        vec![arc(0.0, 2.0 * PI)],
+        vec![arc(0.0, PI), arc(PI, 2.0 * PI)],
+    ] {
+        for t in [2.0, -2.0] {
+            let mut curves: Vec<_> = (0..4)
+                .map(|i| Curve::Line {
+                    start: p[i],
+                    end: p[(i + 1) % 4],
+                })
+                .collect();
+            curves.extend(rim.iter().cloned());
+            let what = format!("a rim of {}, thickened {t}", rim.len());
+            let sheet = planar_faces(&curves).unwrap();
+            thicken(&sheet, t, false).unwrap();
+            assert!(sheet.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+            let volume = sheet.volume(1e-9).unwrap();
+            assert!(
+                rel(volume, 2.0 * (1600.0 - 25.0 * PI)) < 1e-9,
+                "{what}: {volume}"
+            );
+            let (record, _) = sheet.to_record().unwrap();
+            let round: Vec<_> = record
+                .faces
+                .iter()
+                .map(|f| &f.surface)
+                .filter(|s| !matches!(s, Surface::Plane { .. }))
+                .collect();
+            assert_eq!(round.len(), rim.len(), "{what}: {round:?}");
+            for wall in round {
+                assert!(
+                    matches!(wall, Surface::Cylinder { radius, .. } if (radius - 5.0).abs() < 1e-12),
+                    "{what}: {wall:?}"
+                );
+            }
+        }
+    }
 }

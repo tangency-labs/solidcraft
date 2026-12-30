@@ -15,54 +15,88 @@ pub(super) const FIXED_LABEL: &str = "sc_fixed_label_width";
 pub(super) const GROW_LABEL: &str = "sc_grow_label_column";
 const LABEL_TOOLTIP: &str = "sc_row_label_tooltip";
 
+/// State inherited by rows inside [`scope_grow`]: where to publish label growth, and the row
+/// width before growth so widening a card never changes its own narrow-vs-wide label baseline.
+#[derive(Clone, Copy)]
+pub(super) struct GrowLabel {
+    pub(super) key: egui::Id,
+    pub(super) base_row_width: f32,
+}
+
 /// A form whose card widens so its widest label fits (#10620). Each pass the form publishes,
 /// under `key`, the width its label column needs beyond the design's 1.6x cap; the card's
 /// owner reads that before opening the card, so the card settles one frame later.
+/// `base_row_width` is the row width before any growth so narrow and wide cards each keep their
+/// own baseline as they widen.
 /// Tokens: `form_label_width, font_label, dialog_label, space_4`.
-pub fn scope_grow<R>(ui: &mut Ui, key: egui::Id, add: impl FnOnce(&mut Ui) -> R) -> R {
-    scope_inner(ui, Some(key), add)
+#[inline]
+pub fn scope_grow<R>(ui: &mut Ui, key: egui::Id, base_row_width: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
+    scope_inner(ui, Some(GrowLabel { key, base_row_width: dimension(base_row_width) }), add)
+}
+
+#[inline(never)]
+fn settings_form_builder(label_width: f32) -> egui::UiBuilder {
+    egui::UiBuilder::new().ui_stack_info(egui::UiStackInfo::default().with_tag_value(FIXED_LABEL, dimension(label_width)))
 }
 
 /// A deliberate label grid for multi-column settings, inherited by the existing shared rows.
+#[inline]
 pub fn settings_form<R>(ui: &mut Ui, label_width: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
-    ui.scope_builder(egui::UiBuilder::new().ui_stack_info(egui::UiStackInfo::default().with_tag_value(FIXED_LABEL, dimension(label_width))), add)
-        .inner
+    ui.scope_builder(settings_form_builder(label_width), add).inner
+}
+
+/// [`settings_form`] whose label column is as wide as the widest of `labels`, and at least the
+/// standard one, so none of them is cut off. Tokens: `form_label_width, font_label, space_4`.
+pub fn fitted_form<R>(ui: &mut Ui, labels: &[&str], add: impl FnOnce(&mut Ui) -> R) -> R {
+    let t = Tokens::get();
+    let widest = labels.iter().map(|text| super::ContentWidth::label(ui, text)).fold(0.0, f32::max);
+    settings_form(ui, (widest + t.space_4).max(t.form_label_width), add)
 }
 
 /// Mark a form without global state: children inherit this tag through their UI stack.
 /// Inherited form styling and label-column identity. Tokens: `space_4/8, form_gap_y, control_height, font_label, accent, selected_bg, dialog_rule, control_fill/border/radius, text`.
+#[inline]
 pub fn scope<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
     scope_inner(ui, None, add)
 }
 
-fn scope_inner<R>(ui: &mut Ui, grow: Option<egui::Id>, add: impl FnOnce(&mut Ui) -> R) -> R {
+fn scope_builder_for(grow: Option<GrowLabel>) -> egui::UiBuilder {
     let mut info = egui::UiStackInfo::default().with_tag(FORM);
-    if let Some(key) = grow {
-        info = info.with_tag_value(GROW_LABEL, key);
+    if let Some(grow) = grow {
+        info = info.with_tag_value(GROW_LABEL, grow);
     }
-    ui.scope_builder(egui::UiBuilder::new().ui_stack_info(info), |ui| {
-        let t = Tokens::get();
-        ui.spacing_mut().item_spacing = vec2(t.space_4, t.form_gap_y);
-        ui.spacing_mut().interact_size.y = row_height();
-        ui.spacing_mut().button_padding = vec2(t.space_8, t.space_4);
-        ui.style_mut().text_styles.insert(egui::TextStyle::Body, egui::FontId::proportional(t.font_label));
-        ui.style_mut().text_styles.insert(egui::TextStyle::Button, egui::FontId::proportional(t.font_label));
-        ui.style_mut().text_styles.insert(egui::TextStyle::Monospace, egui::FontId::monospace(t.font_body));
-        let visuals = ui.visuals_mut();
-        visuals.weak_text_color = Some(t.form_dim);
-        visuals.selection.stroke = egui::Stroke::new(1.0, selection_ink(&t));
-        visuals.selection.bg_fill = t.selected_bg;
-        visuals.widgets.noninteractive.bg_stroke = t.tertiary_border(t.dialog_rule);
-        for state in [&mut visuals.widgets.inactive, &mut visuals.widgets.hovered, &mut visuals.widgets.active, &mut visuals.widgets.open] {
-            state.bg_fill = t.control_fill;
-            state.weak_bg_fill = t.control_fill;
-            state.bg_stroke = t.control_border_stroke(t.control_border);
-            state.corner_radius = t.control_radius.into();
-            state.expansion = 0.0;
-            state.fg_stroke.color = t.form_ink;
-        }
-        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-        add(ui)
+    egui::UiBuilder::new().ui_stack_info(info)
+}
+
+fn configure_form_scope(ui: &mut Ui) {
+    let t = Tokens::get();
+    ui.spacing_mut().item_spacing = vec2(t.space_4, t.form_gap_y);
+    ui.spacing_mut().interact_size.y = row_height();
+    ui.spacing_mut().button_padding = vec2(t.space_8, t.space_4);
+    ui.style_mut().text_styles.insert(egui::TextStyle::Body, egui::FontId::proportional(t.font_label));
+    ui.style_mut().text_styles.insert(egui::TextStyle::Button, egui::FontId::proportional(t.font_label));
+    ui.style_mut().text_styles.insert(egui::TextStyle::Monospace, egui::FontId::monospace(t.font_body));
+    let visuals = ui.visuals_mut();
+    visuals.weak_text_color = Some(t.form_dim);
+    visuals.selection.stroke = egui::Stroke::new(1.0, selection_ink(&t));
+    visuals.selection.bg_fill = t.selected_bg;
+    visuals.widgets.noninteractive.bg_stroke = t.tertiary_border(t.dialog_rule);
+    for state in [&mut visuals.widgets.inactive, &mut visuals.widgets.hovered, &mut visuals.widgets.active, &mut visuals.widgets.open] {
+        state.bg_fill = t.control_fill;
+        state.weak_bg_fill = t.control_fill;
+        state.bg_stroke = t.control_border_stroke(t.control_border);
+        state.corner_radius = t.control_radius.into();
+        state.expansion = 0.0;
+        state.fg_stroke.color = t.form_ink;
+    }
+    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+}
+
+#[inline]
+fn scope_inner<R>(ui: &mut Ui, grow: Option<GrowLabel>, add: impl FnOnce(&mut Ui) -> R) -> R {
+    ui.scope_builder(scope_builder_for(grow), |child| {
+        configure_form_scope(child);
+        add(child)
     })
     .inner
 }
@@ -118,15 +152,17 @@ pub fn catalog_footer(ui: &mut Ui, text: &str) -> Response {
     let t = Tokens::get();
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), catalog_footer_height(ui)), egui::Sense::hover());
     t.secondary_hline(ui.painter(), rect.x_range(), rect.top(), t.dialog_rule);
-    let icon =
-        egui::Rect::from_center_size(egui::pos2(rect.left() + t.space_6, rect.top() + t.space_8 + t.font_small * 0.5), vec2(t.space_12, t.space_12));
-    ui.painter().circle_stroke(icon.center(), t.space_4, t.control_border_stroke(t.form_dim));
-    ui.painter().text(icon.center(), egui::Align2::CENTER_CENTER, "i", crate::type_face::semibold(t.font_badge), t.form_dim);
     let mut job =
         egui::text::LayoutJob::simple(text.to_owned(), egui::FontId::proportional(t.font_small), t.form_dim, (rect.width() - t.space_24).max(1.0));
     job.wrap.max_rows = 1;
     let galley = ui.painter().layout_job(job);
-    ui.painter().galley(rect.left_top() + vec2(t.space_24, t.space_8), galley, t.form_dim);
+    let text_top = rect.top() + t.space_8;
+    // The glyph sits on the middle of the text's line, whatever the font's line gap.
+    let line_middle = text_top + galley.rows.first().map_or(galley.size().y / 2.0, |line| line.rect().center().y);
+    let icon = egui::Rect::from_center_size(egui::pos2(rect.left() + t.space_6, line_middle), vec2(t.space_12, t.space_12));
+    ui.painter().circle_stroke(icon.center(), t.space_4, t.control_border_stroke(t.form_dim));
+    ui.painter().text(icon.center(), egui::Align2::CENTER_CENTER, "i", crate::type_face::semibold(t.font_badge), t.form_dim);
+    ui.painter().galley(egui::pos2(rect.left() + t.space_24, text_top), galley, t.form_dim);
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), text));
     solidcraft_ui_registry::publish_rect("catalog:footer", rect);
     response
@@ -221,6 +257,7 @@ pub(super) fn publish(ui: &Ui, response: &Response, kind: egui::Role) {
 
 /// Aligned label/control row, 28 pt. Tokens: `control_height, form_label_width, font_label, dialog_label, space_8`.
 #[crate::plugin]
+#[inline]
 pub fn row<R>(ui: &mut Ui, text: &str, control: impl FnOnce(&mut Ui) -> R) -> R {
     sized_row(ui, text, row_height(), control)
 }
@@ -396,48 +433,130 @@ pub fn action_row(ui: &mut Ui, key: &str, label: &str) -> bool {
 }
 
 /// Internal form geometry for controls which need several lines (e.g. text areas).
+#[inline]
 pub fn sized_row<R>(ui: &mut Ui, text: &str, height: f32, control: impl FnOnce(&mut Ui) -> R) -> R {
-    row_with(ui, text, height, false, |ui, _| control(ui))
+    match begin_row_plan(ui, text, height, false) {
+        RowPlan::Hidden { mut child, unlabelled } => {
+            let out = control(&mut child);
+            end_hidden_row(ui, text, child, unlabelled);
+            out
+        }
+        RowPlan::Shown { passthrough, frame, builder } => {
+            let control_rect = frame.control_rect;
+            let out = ui
+                .scope_builder(builder, |child| {
+                    prepare_sized_row_control(child, control_rect);
+                    control(child)
+                })
+                .inner;
+            end_shown_row(ui, text, passthrough, &frame);
+            out
+        }
+    }
 }
 
 /// A row whose label also senses a drag; the control gets that drag first (None while a
 /// Preferences search hides the row). Tokens: `row`.
+#[inline]
 fn scrub_row<R>(ui: &mut Ui, text: &str, control: impl FnOnce(&mut Ui, Option<&Response>) -> R) -> R {
-    row_with(ui, text, row_height(), true, control)
+    match begin_row_plan(ui, text, row_height(), true) {
+        RowPlan::Hidden { mut child, unlabelled } => {
+            let out = control(&mut child, None);
+            end_hidden_row(ui, text, child, unlabelled);
+            out
+        }
+        RowPlan::Shown { passthrough, frame, builder } => {
+            let control_rect = frame.control_rect;
+            let drag = frame.drag.as_ref();
+            let out = ui
+                .scope_builder(builder, |child| {
+                    prepare_sized_row_control(child, control_rect);
+                    control(child, drag)
+                })
+                .inner;
+            end_shown_row(ui, text, passthrough, &frame);
+            out
+        }
+    }
 }
 
-fn row_with<R>(ui: &mut Ui, text: &str, height: f32, scrub: bool, control: impl FnOnce(&mut Ui, Option<&Response>) -> R) -> R {
-    let mut passthrough = false;
-    if super::settings_search::querying(ui) {
-        // A row with no label has no words to match; its controls supply them (#9265).
-        let unlabelled = text.is_empty();
-        if unlabelled {
-            super::settings_search::set_unlabelled_control(ui);
-        } else {
-            super::settings_search::set_control(ui, text);
-        }
-        if !super::settings_search::visible(ui, &[text]) {
-            if unlabelled {
-                super::settings_search::push_unlabelled(ui);
-            }
-            let result = super::settings_search::run_hidden(ui, text, |ui| control(ui, None));
-            if unlabelled {
-                super::settings_search::pop_unlabelled(ui);
-            }
-            super::settings_search::recheck(ui, &[text]);
-            return result;
-        }
-        super::settings_search::push_passthrough(ui);
-        passthrough = true;
+enum RowPlan {
+    Hidden { child: Ui, unlabelled: bool },
+    Shown { passthrough: bool, frame: SizedRowFrame, builder: egui::UiBuilder },
+}
+
+enum RowSearchMode {
+    Normal,
+    Passthrough,
+    Hidden { unlabelled: bool },
+}
+
+fn begin_row_search(ui: &mut Ui, text: &str) -> RowSearchMode {
+    if !super::settings_search::querying(ui) {
+        return RowSearchMode::Normal;
     }
-    let result = sized_row_body(ui, text, height, scrub, control);
+    // A row with no label has no words to match; its controls supply them (#9265).
+    let unlabelled = text.is_empty();
+    if unlabelled {
+        super::settings_search::set_unlabelled_control(ui);
+    } else {
+        super::settings_search::set_control(ui, text);
+    }
+    if !super::settings_search::visible(ui, &[text]) {
+        if unlabelled {
+            super::settings_search::push_unlabelled(ui);
+        }
+        return RowSearchMode::Hidden { unlabelled };
+    }
+    super::settings_search::push_passthrough(ui);
+    RowSearchMode::Passthrough
+}
+
+fn end_row_search_hidden(ui: &mut Ui, text: &str, unlabelled: bool) {
+    if unlabelled {
+        super::settings_search::pop_unlabelled(ui);
+    }
+    super::settings_search::recheck(ui, &[text]);
+}
+
+#[inline(never)]
+fn begin_row_plan(ui: &mut Ui, text: &str, height: f32, scrub: bool) -> RowPlan {
+    match begin_row_search(ui, text) {
+        RowSearchMode::Hidden { unlabelled } => {
+            let child = super::settings_search::begin_hidden(ui, text);
+            RowPlan::Hidden { child, unlabelled }
+        }
+        mode @ (RowSearchMode::Passthrough | RowSearchMode::Normal) => {
+            let passthrough = matches!(mode, RowSearchMode::Passthrough);
+            let (frame, builder) = begin_sized_row(ui, text, height, scrub);
+            RowPlan::Shown { passthrough, frame, builder }
+        }
+    }
+}
+
+#[inline(never)]
+fn end_hidden_row(ui: &mut Ui, text: &str, child: Ui, unlabelled: bool) {
+    drop(child);
+    super::settings_search::end_hidden(ui);
+    end_row_search_hidden(ui, text, unlabelled);
+}
+
+#[inline(never)]
+fn end_shown_row(ui: &mut Ui, text: &str, passthrough: bool, frame: &SizedRowFrame) {
+    end_sized_row(ui, text, frame);
     if passthrough {
         super::settings_search::pop_passthrough(ui);
     }
-    result
 }
 
-fn sized_row_body<R>(ui: &mut Ui, text: &str, height: f32, scrub: bool, control: impl FnOnce(&mut Ui, Option<&Response>) -> R) -> R {
+struct SizedRowFrame {
+    rect: egui::Rect,
+    label_rect: egui::Rect,
+    control_rect: egui::Rect,
+    drag: Option<Response>,
+}
+
+fn begin_sized_row(ui: &mut Ui, text: &str, height: f32, scrub: bool) -> (SizedRowFrame, egui::UiBuilder) {
     let t = Tokens::get();
     let width = dimension(ui.available_width());
     let (rect, _) = ui.allocate_exact_size(vec2(width, height), egui::Sense::hover());
@@ -489,26 +608,25 @@ fn sized_row_body<R>(ui: &mut Ui, text: &str, height: f32, scrub: bool, control:
     let drag = (scrub && scrub_width > 0.0).then(|| ui.interact(scrub_rect, ui.scope_id().with(("sc_row_scrub", text)), egui::Sense::DRAG));
     let gutter = if label_width > 0.0 { label_gap(ui, width) } else { 0.0 };
     let control_rect = egui::Rect::from_min_max(egui::pos2((label_rect.right() + gutter).min(rect.right()), rect.top()), rect.max);
-    let result = ui
-        .scope_builder(
-            egui::UiBuilder::new()
-                .id_salt(text)
-                .max_rect(control_rect)
-                .layout(egui::Layout::left_to_right(egui::Align::Center))
-                .ui_stack_info(egui::UiStackInfo::default().with_tag_value(LABEL, text.to_string())),
-            |ui| {
-                ui.set_clip_rect(ui.clip_rect().intersect(control_rect));
-                ui.spacing_mut().text_edit_width = control_rect.width();
-                control(ui, drag.as_ref())
-            },
-        )
-        .inner;
+    let builder = egui::UiBuilder::new()
+        .id_salt(text)
+        .max_rect(control_rect)
+        .layout(egui::Layout::left_to_right(egui::Align::Center))
+        .ui_stack_info(egui::UiStackInfo::default().with_tag_value(LABEL, text.to_string()));
+    (SizedRowFrame { rect, label_rect, control_rect, drag }, builder)
+}
+
+fn prepare_sized_row_control(ui: &mut Ui, control_rect: egui::Rect) {
+    ui.set_clip_rect(ui.clip_rect().intersect(control_rect));
+    ui.spacing_mut().text_edit_width = control_rect.width();
+}
+
+fn end_sized_row(ui: &Ui, text: &str, frame: &SizedRowFrame) {
     let handle_key = handle_tag(ui).unwrap_or(text);
-    solidcraft_ui_registry::publish_rect(&format!("dialog:row:{handle_key}"), rect);
-    solidcraft_ui_registry::publish_rect(&format!("dialog:label:{handle_key}"), label_rect);
-    solidcraft_ui_registry::publish_rect(&format!("dialog:control:{handle_key}"), control_rect);
-    solidcraft_ui_registry::publish_handle(&format!("dialog:row:{handle_key}"), rect.center());
-    result
+    solidcraft_ui_registry::publish_rect(&format!("dialog:row:{handle_key}"), frame.rect);
+    solidcraft_ui_registry::publish_rect(&format!("dialog:label:{handle_key}"), frame.label_rect);
+    solidcraft_ui_registry::publish_rect(&format!("dialog:control:{handle_key}"), frame.control_rect);
+    solidcraft_ui_registry::publish_handle(&format!("dialog:row:{handle_key}"), frame.rect.center());
 }
 
 /// A dim one-line caption in the control column of the row labelled `aligned_to`, directly under that
@@ -656,6 +774,7 @@ fn paint_section_heading(ui: &Ui, title: &str, rect: egui::Rect) -> bool {
 
 /// A titled group that folds open and shut, as in the built-in dialogs.
 #[crate::plugin]
+#[inline]
 pub fn section<R>(ui: &mut Ui, id: impl egui::AsIdSalt, title: &str, default_open: bool, add: impl FnOnce(&mut Ui) -> R) -> Option<R> {
     section_count(ui, id, title, default_open, None::<usize>, add)
 }
@@ -787,6 +906,7 @@ pub fn section_method<R>(
 }
 
 /// Section heading with an optional count badge; disclosure state uses the same identity.
+#[inline]
 pub fn section_count<R>(
     ui: &mut Ui,
     id: impl egui::AsIdSalt,
@@ -799,6 +919,7 @@ pub fn section_count<R>(
 }
 
 /// Dense editor disclosure: 24 pt heading and 6 pt field gaps, with the same saved state and commands.
+#[inline]
 pub fn editor_section<R>(ui: &mut Ui, id: impl egui::AsIdSalt, title: &str, default_open: bool, add: impl FnOnce(&mut Ui) -> R) -> Option<R> {
     section_with_badge(ui, id, title, default_open, (None, false, true), add)
 }
@@ -828,6 +949,7 @@ pub fn pending_section(ui: &mut Ui, id: impl egui::AsIdSalt, title: &str, badge:
     section_with_badge(ui, id, title, false, (Some(badge.to_owned()), true, true), |_| {});
 }
 
+#[inline]
 fn section_with_badge<R>(
     ui: &mut Ui,
     id: impl egui::AsIdSalt,
@@ -841,23 +963,25 @@ fn section_with_badge<R>(
 }
 
 /// Present a section inside a nested field scope using the disclosure identity of its host.
+#[inline]
 pub fn section_with_key<R>(ui: &mut Ui, id: egui::Id, title: &str, default_open: bool, add: impl FnOnce(&mut Ui) -> R) -> Option<R> {
     section_with_key_and_badge(ui, id, title, default_open, (None, false, false), add)
 }
 
-fn section_with_key_and_badge<R>(
-    ui: &mut Ui,
-    id: egui::Id,
-    title: &str,
-    default_open: bool,
-    badge: (Option<String>, bool, bool),
-    add: impl FnOnce(&mut Ui) -> R,
-) -> Option<R> {
+enum SectionState {
+    /// Search suppressed the chrome, so draw the body directly without a header or id push.
+    Unwrapped,
+    Open,
+    Closed,
+}
+
+#[inline(never)]
+fn section_header_state(ui: &mut Ui, id: egui::Id, title: &str, default_open: bool, badge: (Option<String>, bool, bool)) -> SectionState {
     let (count, pending, compact) = badge;
     // A search still walks the body, so a setting inside a folded section can match, without
     // leaving the folded heading on screen for every query.
     if super::settings_search::querying(ui) && super::settings_search::suppress_chrome(ui) && !super::settings_search::texts_hit(ui, &[title]) {
-        return Some(add(ui));
+        return SectionState::Unwrapped;
     }
     let searching = super::settings_search::querying(ui);
     let t = Tokens::get();
@@ -936,20 +1060,41 @@ fn section_with_key_and_badge<R>(
     if !searching {
         ui.ctx().data_mut(|data| data.insert_persisted(id, open));
     }
-    open.then(|| {
-        ui.push_id(id, |ui| {
-            if compact {
-                ui.spacing_mut().item_spacing.y = t.space_6;
-            }
-            add(ui)
-        })
-        .inner
-    })
+    if open { SectionState::Open } else { SectionState::Closed }
 }
 
-/// Shortcut matches during Preferences search. Closed until opened, and closed again when the
-/// query changes, so a short word does not lay out every command.
-pub fn search_fold<R>(ui: &mut Ui, title: &str, count: usize, add: impl FnOnce(&mut Ui) -> R) -> Option<R> {
+#[inline(never)]
+fn configure_section_scope(child: &mut Ui, compact: bool) {
+    if compact {
+        child.spacing_mut().item_spacing.y = Tokens::get().space_6;
+    }
+}
+
+#[inline]
+fn section_with_key_and_badge<R>(
+    ui: &mut Ui,
+    id: egui::Id,
+    title: &str,
+    default_open: bool,
+    badge: (Option<String>, bool, bool),
+    add: impl FnOnce(&mut Ui) -> R,
+) -> Option<R> {
+    let compact = badge.2;
+    match section_header_state(ui, id, title, default_open, badge) {
+        SectionState::Unwrapped => Some(add(ui)),
+        SectionState::Open => Some(
+            ui.scope_builder(egui::UiBuilder::new().id_salt(id), |child| {
+                configure_section_scope(child, compact);
+                add(child)
+            })
+            .inner,
+        ),
+        SectionState::Closed => None,
+    }
+}
+
+#[inline(never)]
+fn search_fold_header_open(ui: &mut Ui, title: &str, count: usize) -> bool {
     let t = Tokens::get();
     let id = egui::Id::unique(("prefs_search_fold", title));
     let query = super::settings_search::query(ui);
@@ -1012,7 +1157,13 @@ pub fn search_fold<R>(ui: &mut Ui, title: &str, count: usize, add: impl FnOnce(&
         data.insert_temp(id.with("query"), query);
         data.insert_temp(id, open);
     });
-    open.then(|| {
+    open
+}
+
+/// Shortcut matches during Preferences search. Closed until opened, and closed again when the
+/// query changes, so a short word does not lay out every command.
+pub fn search_fold<R>(ui: &mut Ui, title: &str, count: usize, add: impl FnOnce(&mut Ui) -> R) -> Option<R> {
+    search_fold_header_open(ui, title, count).then(|| {
         super::settings_search::push_force(ui);
         let result = add(ui);
         super::settings_search::pop_force(ui);
@@ -1095,7 +1246,7 @@ pub fn list_row_with_detail(ui: &mut Ui, key: &str, text: &str, detail: &str, in
 /// Response and the turn when the box or the button changed it. Every row's box is named Turn, so its angle target is
 /// shared; scripts reach a row's box by `dialog:list:{key}:turn_box` and its button by `dialog:list:{key}:turn`.
 /// Tokens: `control_height, space_4, space_8, font_label, accent; icon-button tokens`.
-pub fn list_row_turned(ui: &mut Ui, key: &str, text: &str, ink: egui::Color32, turn: f64) -> (Response, Option<f64>) {
+pub fn list_row_turned(ui: &mut Ui, key: &str, text: &str, ink: egui::Color32, turn: f64, flip: bool) -> (Response, Option<f64>) {
     let t = Tokens::get();
     let h = row_height();
     let (rect, row) = ui.allocate_exact_size(vec2(dimension(ui.available_width()), h), egui::Sense::hover());
@@ -1116,20 +1267,21 @@ pub fn list_row_turned(ui: &mut Ui, key: &str, text: &str, ink: egui::Color32, t
             named_control(&mut boxed, "Turn", |ui| super::angle_field(ui, &mut value)).changed()
         })
         .inner;
-    let more = ui.push_id((key, "turn_more"), |ui| quarter_turn_button_at(ui, spin, "Turn another 90°")).inner;
+    let (step, label) = if flip { (180.0, "Flip 180°") } else { (90.0, "Turn another 90°") };
+    let more = ui.push_id((key, "turn_more"), |ui| turn_button_at(ui, spin, label, flip)).inner;
     let response = ui.push_id(key, |ui| super::icon_button_at(ui, remove, "close", "Remove")).inner;
     solidcraft_ui_registry::publish_rect(&format!("dialog:list:{key}"), rect);
     solidcraft_ui_registry::publish_handle(&format!("dialog:list:{key}:remove"), remove.center());
     solidcraft_ui_registry::publish_handle(&format!("dialog:list:{key}:turn"), spin.center());
     solidcraft_ui_registry::publish_handle(&format!("dialog:list:{key}:turn_box"), field.center());
-    let turned = if more.clicked() { Some((value + 90.0).rem_euclid(360.0)) } else { (typed && value.is_finite()).then_some(value) };
+    let turned = if more.clicked() { Some((value + step).rem_euclid(360.0)) } else { (typed && value.is_finite()).then_some(value) };
     (response.union(row), turned)
 }
 
-/// A button showing a clockwise quarter-turn arrow (↻), painted: no icon master stands for turning an item a quarter
-/// turn (the `spin` master is View's Continuous Orbit). Tokens: `hover, control_radius, form_icon_inset, space_2,
+/// A button showing a clockwise quarter-turn arrow (↻), or with `flip` an up and a down arrow (⇅), painted: no icon
+/// master stands for turning an item a quarter turn (the `spin` master is View's Continuous Orbit) or half a turn. Tokens: `hover, control_radius, form_icon_inset, space_2,
 /// form_ink, form_dim`.
-fn quarter_turn_button_at(ui: &mut Ui, rect: egui::Rect, label: &str) -> Response {
+fn turn_button_at(ui: &mut Ui, rect: egui::Rect, label: &str, flip: bool) -> Response {
     let t = Tokens::get();
     let response = ui.interact(rect, ui.scope_id().with("quarter_turn"), egui::Sense::click());
     if response.hovered() {
@@ -1138,14 +1290,27 @@ fn quarter_turn_button_at(ui: &mut Ui, rect: egui::Rect, label: &str) -> Respons
     let ink = if response.hovered() || response.has_focus() { t.form_ink } else { t.form_dim };
     let glyph = rect.shrink(t.form_icon_inset);
     let (c, r) = (glyph.center(), glyph.width().min(glyph.height()) * 0.36);
-    // Clockwise on screen (y down) from upper right round to upper left, the arrow's head at its end.
-    let (from, to) = (-50f32.to_radians(), 245f32.to_radians());
-    let at = |a: f32| c + egui::vec2(a.cos(), a.sin()) * r;
-    let points: Vec<egui::Pos2> = (0..=24).map(|k| at(from + (to - from) * k as f32 / 24.0)).collect();
-    ui.painter().add(egui::Shape::line(points, egui::Stroke::new(t.space_2, ink)));
-    let (end, along, out) = (at(to), egui::vec2(-to.sin(), to.cos()), egui::vec2(to.cos(), to.sin()));
     let head = r * 0.45;
-    ui.painter().add(egui::Shape::convex_polygon(vec![end + along * head, end + out * head * 0.6, end - out * head * 0.6], ink, egui::Stroke::NONE));
+    let arrow_head = |end: egui::Pos2, along: egui::Vec2, out: egui::Vec2| {
+        let points = vec![end + along * head, end + out * head * 0.6, end - out * head * 0.6];
+        ui.painter().add(egui::Shape::convex_polygon(points, ink, egui::Stroke::NONE));
+    };
+    if flip {
+        // Up on the left, down on the right.
+        for side in [-1.0, 1.0] {
+            let (x, along) = (c.x + side * r * 0.55, egui::vec2(0.0, side));
+            let end = egui::pos2(x, c.y + side * r * 0.55);
+            ui.painter().line_segment([egui::pos2(x, c.y - side * r), end], egui::Stroke::new(t.space_2, ink));
+            arrow_head(end, along, egui::vec2(1.0, 0.0));
+        }
+    } else {
+        // Clockwise on screen (y down) from upper right round to upper left, the arrow's head at its end.
+        let (from, to) = (-50f32.to_radians(), 245f32.to_radians());
+        let at = |a: f32| c + egui::vec2(a.cos(), a.sin()) * r;
+        let points: Vec<egui::Pos2> = (0..=24).map(|k| at(from + (to - from) * k as f32 / 24.0)).collect();
+        ui.painter().add(egui::Shape::line(points, egui::Stroke::new(t.space_2, ink)));
+        arrow_head(at(to), egui::vec2(-to.sin(), to.cos()), egui::vec2(to.cos(), to.sin()));
+    }
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), solidcraft_ui_text::tr_label(label)));
     response.on_hover_cursor(egui::CursorIcon::PointingHand).backing_on_hover_text(solidcraft_ui_text::tr_label(label))
 }
@@ -1312,7 +1477,8 @@ fn text_impl(ui: &mut Ui, text: &str, style: Text<'_>, hover_tooltip: CellToolti
     let ink = match style {
         Text::Hint(_) | Text::Note(_) | Text::MonoNote(_) => t.form_dim,
         Text::Inline | Text::MonoInline if in_catalog(ui) => t.form_dim,
-        Text::Report(_, true) | Text::Value(_, true) | Text::Error(_) => t.form_error,
+        Text::Report(_, true) | Text::Value(_, true) => t.error_report_ink(),
+        Text::Error(_) => t.error_ink(),
         Text::SuccessReport(_) => t.form_success,
         Text::SelectedNameCell => t.selected_ink,
         _ => t.form_ink,

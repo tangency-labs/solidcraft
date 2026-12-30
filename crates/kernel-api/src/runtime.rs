@@ -50,6 +50,13 @@ pub trait Runtime: Backend {
     fn set_thread_rigor(&self, _rigor: crate::Rigor) -> crate::Rigor {
         crate::Rigor::Certified
     }
+    /// Whether this thread's calls of the kernel from now on try work again whose result the body
+    /// check refused, giving what it was before, for the caller to put back: the kernel then
+    /// answers with no result it knows to be less exact than the refused one. A kernel with no
+    /// such results ignores it and always gives `false`.
+    fn set_thread_second_try(&self, _on: bool) -> bool {
+        false
+    }
     /// Forgets the last failed call on this thread, before the work whose failure is asked about.
     /// A kernel that keeps no failure codes has nothing to forget.
     fn clear_failures(&self) {}
@@ -69,6 +76,10 @@ pub trait Runtime: Backend {
     }
     /// Whether `code` is a fillet's or chamfer's corner whose edges the kernel could not compute.
     fn corner_edges_not_computed(&self, _code: &crate::ErrorCode) -> bool {
+        false
+    }
+    /// Whether `code` is a result refused because it is not a closed solid.
+    fn not_a_closed_solid(&self, _code: &crate::ErrorCode) -> bool {
         false
     }
 }
