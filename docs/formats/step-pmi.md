@@ -41,7 +41,9 @@ What is written:
 
 A sketch dimension with neither a tolerance nor the exact mark only sizes the sketch: it is not PMI, and no line names it. The faces are found by their persistent names (`F2:side:c1`) and only taken where they are exactly what the dimension measures. STEP has no sign for the way a length or an angle runs, so a negative one is written without it and its tolerance is mirrored: -30° +1°/-2° is 30° +2°/-1°. One that finds no face is listed with why: its faces are gone from the part, are tapered, are on several bodies, or have names worked out from geometry (`face_name_exact`), which can be another face's; an end is on construction geometry or a construction point; no feature uses the sketch; or its kind is not put on faces yet (a distance between two circles' edges, a diameter about a centreline, an arc's length, an offset, a pattern's spacing). A body that a Move or an Align took away from its sketch is not followed yet: its dimensions are listed with the features that moved it. A dimension its sketch isn't solved to is listed as well: a sketch whose constraints conflict keeps the geometry it had, so the part doesn't have that size. A length of 0 is listed too, as a STEP length is above 0. Copies a pattern or mirror made are not included. `annotation.list` lists the same dimensions with their faces, and `annotation.check` those that find none.
 
-Not written yet, each listed in `not_written`: frames on a dimension other than ⌀ or R, projected zones, annotations on parts placed in an assembly, frames naming a datum that is not written, angles from the sketch's own axes, arc sweeps and other dimension kinds, distances from the centre of a circle on more than one curved face or of an ellipse, a count on a dimension other than ⌀ or R, a datum or frame on a counted dimension, and fits between two classes (`H7/g6`).
+Not written yet, each listed in `not_written`: frames on a dimension other than ⌀ or R, projected zones, annotations on parts placed in an assembly, frames naming a datum that is not written, distances that are not the straight distance between their two ends (see below), angles from the sketch's own axes, arc sweeps and other dimension kinds, distances from the centre of a circle on more than one curved face or of an ellipse, a count on a dimension other than ⌀ or R, a datum or frame on a counted dimension, and fits between two classes (`H7/g6`).
+
+A `linear distance` in the file has two ends and no direction. A horizontal or vertical dimension between two corners measures less than the distance between them, and so does an aligned one between corners at different heights above its plane. Such a dimension is listed in `not_written` with both lengths. This is checked between corners, the axes of holes and bosses, and from either to a straight edge. A distance between two edges is not checked: between edges at different heights the file has the length that the plane shows, which is the distance of the faces beside them and not of the edges.
 
 Datum letters belong to a component, so two components can each have a datum A. The file holds each letter once, for the first datum that can be written. Any other datum with that letter is listed in `not_written`, and so is each frame that names it: a frame is only written with the datums of its own component.
 
@@ -51,7 +53,7 @@ The export is flat: for a design with components, list the bodies in `bodies`, o
 
 ## Reading it back
 
-`file.insert_step` or `doc.open` with `pmi: true` (in the app, **Include GD&T and dimensions** in the options asked when a STEP file is opened or inserted) reads the semantic PMI of a STEP file read by SolidCraft's own reader and adds it as model annotations on the bodies the import made, on a new annotation plane named `STEP PMI`, square to the front view. Each datum and frame box is put beside the point its leader ends at. The reply's `pmi` gives the plane, how many datums and frames came in, and one line in `not_read` for each record that did not, with the reason.
+`file.insert_step` or `doc.open` with `pmi: true` (in the app, **Include GD&T and dimensions** in the options asked when a STEP file is opened or inserted) reads the semantic PMI of a STEP file read by SolidCraft's own reader and adds it as model annotations on the bodies the import made. Each goes on the component of its body, on a new annotation plane of that component named `STEP PMI`, square to the component's front view, so each part of an assembly, and each file inserted, has its own datum A. With `flatten: true` all the bodies are on one component, which has one datum A: the file's first comes in, and another part's datum A, with the tolerances that name it, is listed in `not_read`. Each datum and frame box is put beside the point its leader ends at. The reply's `pmi` gives the plane (`planes` lists them all when several components have annotations), how many datums and frames came in, and one line in `not_read` for each record that did not, with the reason.
 
 The kernel reads every record in the table above (`solidcraft_kernel::step_read_pmi`). It finds a face by the `ADVANCED_FACE` the imported face came from (every piece of a face the import cut), a `VERTEX_POINT` by the one imported vertex at its point (within that vertex's tolerance), and an `EDGE_CURVE` by the imported edge whose faces came from the file faces it bounds, or, when several edges bound the same two faces (a D-cut shaft's flat), by the one that runs between its ends' vertices. What that does not decide is listed, never guessed. Lengths are read in the file's length unit and angles in its plane angle unit, SI or conversion based.
 
@@ -59,7 +61,7 @@ What comes in:
 
 | STEP records | Model annotation |
 |---|---|
-| `DATUM_FEATURE` and its `DATUM` | a datum with the same letters, on the first face or edge of the datum feature (any others are listed in `not_read`) |
+| `DATUM_FEATURE` and its `DATUM` | a datum with the same letters, on the first face or edge of the datum feature (any others are listed in `not_read`); the same letters again on that face or edge are the same datum |
 | `DIMENSIONAL_SIZE_WITH_DATUM_FEATURE` and its `DATUM` | a datum with the same letters, on the size's first face |
 | A geometric tolerance | a frame of the same characteristic (`COAXIALITY_TOLERANCE` as concentricity) on the first toleranced face or edge, with its zone value, a ⌀ zone, Ⓜ or Ⓛ on the zone, and its datum system's datums in order with their Ⓜ or Ⓛ |
 
@@ -72,6 +74,29 @@ A tolerance comes in as the file has it or not at all: without one of its condit
 - the angle a runout is measured at;
 - a frame of several rows (each row is listed) or another link to a second tolerance.
 
-Not brought in yet, each listed in `not_read`: dimensions (on the model they are plane dimensions on projected edges, and the file names no plane) of every kind, datum targets by their letter and number, datum features and tolerances on a group of other features, spherical zones (S⌀), annotations on a vertex or a centre, frames naming a datum that did not come in, and records whose faces or edges did not come in as one item of the imported bodies. Text notes get one line with their number, and so do callouts that are only drawn: a file whose PMI is only graphical gives that one line.
+Not brought in yet, each listed in `not_read`: dimensions (on the model they are plane dimensions on projected edges, and the file names no plane) of every kind, datum targets by their letter and number, datum features and tolerances on a group of other features, spherical zones (S⌀), annotations on a vertex or a centre, frames naming a datum that did not come in or that is on another component, and records whose faces or edges did not come in as one item of the imported bodies. Text notes get one line with their number, and so do callouts that are only drawn: a file whose PMI is only graphical gives that one line.
 
 A name from the file is cut to its first 60 characters in these lines. A datum with more letters than that is listed and not read, and so is a frame that names it.
+
+## Review the text of a drawn annotation
+
+Import without `split_to_files` to review annotations, because the linked design created by a split does not retain the original STEP text. After `file.insert_step`, use the `feature` number from its reply. The original STEP file may be offline. The command reads the copy in the design, even if you imported without the PMI option.
+
+```json
+{
+  "command": "annotation.graphics.read",
+  "params": {"feature": 7, "search": "⌀10"}
+}
+```
+
+Omit `search` to see all callouts and standalone occurrences in the import. The search ignores case and checks the name, kind hints and each supplied text. To narrow the review to particular results, pass their `item` numbers in `items`, for example `[200, 220]`. An empty list selects none. Record numbers belong to one file.
+
+For each reading, compare the literal text with the validation property named `equivalent unicode string`. Each text names its source record and the occurrence or callout that owns it. A literal can also name its placement. The reply lists annotation plane records and directly linked advanced face records. These are references into the file. Check the actual target and units before entering any value.
+
+| State | What to check |
+| --- | --- |
+| `linked` | The file links the drawing to data. Check those records first, even if the importer could not use them. |
+| `unknown` | Look at `reasons` for missing text, a placeholder, differing strings or a broken reference. For example, `+0.02` and `+0.03` stay separate. |
+| `check` | Compare the supplied text with the drawing. A name such as “diameter” is only a hint. |
+
+The command does not recognise strokes, choose a value, or confirm a requirement. No reading enters `annotation.list`, inspection, or export. Reopening the design recomputes the readings on request. The reader refuses duplicate STEP ids and limits a review to 10,000 drawings, 100,000 occurrences, 200,000 link visits and 4 MiB of copied text.
