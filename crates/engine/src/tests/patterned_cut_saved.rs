@@ -83,6 +83,7 @@ fn a_spline_plate_cut_flush_0_69_0_saved_rebuilds_the_same() {
     run(&mut s, "doc.open", json!({"path": path}));
     let saved = plate(&mut s);
     assert!(rel(saved.0, exact) < 1e-7, "as 0.69.0 saved it: {saved:?}");
+    sound_volume(&s, "Plate");
     let said = s.settle_recheck(true);
     assert!(said.is_empty(), "nothing to say: {said:?}");
     for suppressed in [true, false] {

@@ -406,6 +406,9 @@ fn a_flawed_import_is_kept_when_the_rebuild_reads_its_file_again() {
 /// a body may have: it was drawn, but could not be measured and none of its faces picked.
 /// Where the kernel closes it, it has the other two sides too: a solid of seven faces, by the same
 /// sum 58.32 mm² more, moved by less than 0.7 mm times the 6 x 7.2 mm of edges now ending there.
+/// Its volume is then at most the exact box's, 9 x 7.2 x 3.6 - 2.25 pi x 3.6 = 207.833 mm³, and at
+/// least that of a box whose walls run straight to the two moved corners, (8.350, -0.260) at the top
+/// and (8.527, 6.684) at the bottom: 3.6 (63.6285 + 4 x 62.2284 + 60.7751) / 6 less the hole, 198.543.
 #[test]
 fn a_loose_step_part_saved_by_an_older_version_can_be_measured() {
     use std::f64::consts::PI;
@@ -424,6 +427,10 @@ fn a_loose_step_part_saved_by_an_older_version_can_be_measured() {
                 let (exact, edges) = if closed { (exact + 9.0 * 3.6 + 7.2 * 3.6, 6.0) } else { (exact, 4.0) };
                 let area = b["area_mm2"].as_f64().unwrap_or_else(|| panic!("{file} {when}: {m}"));
                 assert!((area - exact).abs() < 0.7 * edges * 7.2, "{file} {when}: {area} vs {exact}");
+                if closed {
+                    let volume = b["volume_mm3"].as_f64().unwrap_or_else(|| panic!("{file} {when}: {m}"));
+                    assert!((198.54..207.84).contains(&volume), "{file} {when}: {volume}");
+                }
                 area
             };
             let opened = area(&mut s, "as opened");

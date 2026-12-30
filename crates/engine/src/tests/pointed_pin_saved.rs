@@ -58,6 +58,8 @@ fn a_pointed_pin_saved_by_0_69_0_opens_with_no_message() {
     assert_eq!(s.model.recomputed, 0, "shown as saved at once");
     assert!(s.rechecking());
     assert_eq!(faces(&mut s), 8, "as 0.69.0 saved it");
+    let saved = sound_volume(&s, "Bracket");
+    assert!(rel(saved, pin) < 1e-6, "as 0.69.0 saved it: {saved} vs {pin}");
     let said = s.settle_recheck(true);
     assert!(said.is_empty(), "{said:?}");
     assert!(s.doc.find_feature("Bracket Saved Model").is_none(), "no fixed copy is kept");

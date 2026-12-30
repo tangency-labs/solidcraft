@@ -378,7 +378,8 @@ fn a_half_cut_by_its_mirror_image_in_0_70_0_opens_without_its_slivers() {
     };
     let mut s = open("mirrored-halves-cut-0.70.0.sc");
     let (saved, faces) = half(&mut s);
-    assert!(faces >= 11, "shown as saved: {faces}");
+    // the split's 11, and up to the 4 slivers the kernel may count
+    assert!((11..=15).contains(&faces), "shown as saved: {faces}");
     let said = s.settle_recheck(true).join(" ");
     assert!(said.is_empty(), "{said}");
     let (volume, faces) = half(&mut s);
