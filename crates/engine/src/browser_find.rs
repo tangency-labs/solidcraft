@@ -116,19 +116,20 @@ impl Pattern {
             return None;
         }
         let pieces = pieces(name);
-        (0..pieces.len()).find_map(|first| {
-            let mut spelt = String::new();
-            for piece in pieces.iter().skip(first) {
+        let mut spelt = String::new();
+        // Where each piece's spelling ends in `spelt`.
+        let ends: Vec<usize> = pieces
+            .iter()
+            .map(|piece| {
                 spelt.push_str(&piece.key);
-                if !self.text.starts_with(spelt.as_str()) {
-                    return None;
-                }
-                if spelt.len() == self.text.len() {
-                    return Some(pieces.get(first)?.start..piece.end);
-                }
-            }
-            None
-        })
+                spelt.len()
+            })
+            .collect();
+        let at = spelt.find(self.text.as_str())?;
+        // A match may cover part of what one character spells: the whole character is marked.
+        let first = pieces.get(ends.partition_point(|&end| end <= at))?;
+        let last = pieces.get(ends.partition_point(|&end| end < at + self.text.len()))?;
+        Some(first.start..last.end)
     }
 }
 
@@ -143,14 +144,23 @@ struct Piece {
 fn pieces(name: &str) -> Vec<Piece> {
     // Far more than any letter takes: it keeps a name of nothing but marks quick.
     const MAX_PIECE_BYTES: usize = 64;
+    // A mark can compose with a letter past another mark: how many pieces back it is looked for.
+    const MAX_PIECES_BACK: usize = 4;
     let mut pieces: Vec<Piece> = Vec::new();
     for (start, c) in name.char_indices().take(MAX_NAME_CHARS) {
         let end = start + c.len_utf8();
         let lower: String = c.to_lowercase().collect();
         let key = name_key(&lower);
-        if let Some(last) = pieces.last_mut().filter(|last| last.key.len() < MAX_PIECE_BYTES) {
-            let joined = name_key(&format!("{}{lower}", last.key));
-            if joined != format!("{}{key}", last.key) {
+        let mut tail = String::new();
+        let composes = (1..=pieces.len().min(MAX_PIECES_BACK)).find_map(|back| {
+            let piece = pieces.get(pieces.len() - back)?;
+            tail.insert_str(0, &piece.key);
+            let joined = name_key(&format!("{tail}{lower}"));
+            (tail.len() < MAX_PIECE_BYTES && joined != format!("{tail}{key}")).then_some((back, joined))
+        });
+        if let Some((back, joined)) = composes {
+            pieces.truncate(pieces.len() - (back - 1));
+            if let Some(last) = pieces.last_mut() {
                 (last.end, last.key) = (end, joined);
                 continue;
             }

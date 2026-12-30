@@ -84,6 +84,10 @@ fn the_matched_part_of_a_name_is_marked() {
     assert_eq!(span("é", "Café É"), Some(3..5), "the first match, in bytes of the name");
     // A character whose lower case is longer (İ is i and a combining dot) still marks whole characters.
     assert_eq!(span("x", "İx"), Some(2..3));
+    // One character that spells two (क़) is marked whole for a search of its first.
+    assert_eq!(span("\u{915}", "\u{958}"), Some(0..3));
+    // An accent that composes with its letter past a cedilla typed between them.
+    assert_eq!(span("a\u{327}\u{301}", "a\u{327}\u{301}"), Some(0..5));
     assert_eq!(span("bolt", "Washer"), None);
     assert_eq!(span("*:1", "Bolt M20:1"), None);
 }
