@@ -48,6 +48,7 @@ pub(crate) const EVALUATION_CRATES: &[&str] = &[
     "kernel-solidcore",
     "kernel-api",
     "derive",
+    "display-units",
     "doc",
     "format",
     "image-orientation",
