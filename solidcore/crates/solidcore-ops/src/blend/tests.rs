@@ -896,25 +896,27 @@ fn a_rounds_net_a_rounding_off_is_read_on_the_spans_proved_before() {
         out
     };
     // whether `r` is read, and how many of the round's spans that proves
-    let read = |r: &Record| {
-        crate::session::certifying(true, || {
+    let read_at = |r: &Record, certify: bool| {
+        crate::session::certifying(certify, || {
             crate::session::counted(WorkCounters::blend_spans_recertified, || {
                 Body::from_record(r, true).is_ok()
             })
         })
     };
+    let read = |r: &Record| read_at(r, true);
     let nudged = with(|x| f64::from_bits(x.to_bits() ^ 1));
     let far = with(|x| x + 1e-3);
-    let elsewhere = |r: &Record| {
+    let elsewhere_at = |r: &Record, certify: bool| {
         std::thread::scope(|s| {
             s.spawn(|| {
                 fixes();
-                read(r)
+                read_at(r, certify)
             })
             .join()
             .unwrap()
         })
     };
+    let elsewhere = |r: &Record| elsewhere_at(r, true);
     let (taken, whole) = elsewhere(&nudged);
     assert!(taken && whole > 1, "{whole} spans");
     // (the few spans proved on pieces of the longer one they are halves of are proved again)
@@ -922,6 +924,12 @@ fn a_rounds_net_a_rounding_off_is_read_on_the_spans_proved_before() {
     assert!(taken && 4 * again < whole, "{again} of {whole} spans");
     assert!(!read(&far).0);
     assert!(!elsewhere(&far).0);
+    // with "Certify geometry" off the stated bound is taken as it is: nothing is proved, and so
+    // nothing refused, whether spans of the round are known or not
+    for r in [&nudged, &far] {
+        assert_eq!(read_at(r, false), (true, 0));
+        assert_eq!(elsewhere_at(r, false), (true, 0));
+    }
 }
 
 /// A 1 high boss with only its top rounded, at the wall's height too: the foot is still a

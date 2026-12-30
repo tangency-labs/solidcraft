@@ -797,10 +797,16 @@ fn known_spans(k: &Kernel, pb: &ProceduralBlend) -> Result<Vec<Option<f64>>> {
 /// definition's rows is taken now, on every span, and the other spans are proved now
 /// (tangency-labs/solidcraft#11848).
 ///
+/// With "Certify geometry" off, and for a net built so, the bound is taken as it is stated, as
+/// [`ProceduralBlend::recertify`] takes it.
+///
 /// # Errors
 ///
 /// Those of [`recertify`].
 pub(crate) fn recertify_on_known_spans(k: &Kernel, pb: &ProceduralBlend) -> Result<f64> {
+    if k.uncertified() || pb.is_uncertified() {
+        return Ok(pb.bound());
+    }
     let known = known_spans(k, pb)?;
     if known.iter().all(Option::is_none) {
         return recertify(k, pb);
