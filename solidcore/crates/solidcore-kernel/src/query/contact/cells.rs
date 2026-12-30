@@ -107,19 +107,31 @@ impl Stand {
         let [t0, t1, t2, _] = frame[3];
         let far = |v: [f64; 3]| v.iter().map(|x| x.abs()).sum::<f64>();
         let reach = far(origin.to_array()) + far([t0, t1, t2]) + far(common.to_array());
-        let radius = prep
+        // (a cone's origin can lie far from its face, and its radius grows with the height)
+        let round = prep
             .faces
             .iter()
             .filter_map(|f| f.round.as_ref())
             .map(|on| match *on {
-                Implicit::Cone { radius, .. } | Implicit::Sphere { radius, .. } => radius.abs(),
-                Implicit::Torus { major, minor, .. } => major + minor,
+                Implicit::Cone {
+                    origin,
+                    radius,
+                    tan_angle,
+                    ..
+                } => (1.0 + tan_angle.abs()) * (origin.length() + radius.abs() + prep.size),
+                Implicit::Sphere { centre, radius } => centre.length() + radius,
+                Implicit::Torus {
+                    centre,
+                    major,
+                    minor,
+                    ..
+                } => centre.length() + major + minor,
                 Implicit::Plane { .. } => 0.0,
             })
             .fold(0.0_f64, f64::max);
         Self {
             shift: at - common,
-            rounding: gamma(32) * reach + 4.0 * out_of_true(&frame) * (radius + prep.size),
+            rounding: gamma(32) * reach + 4.0 * out_of_true(&frame) * (round + prep.size),
             frame,
         }
     }
@@ -134,9 +146,15 @@ impl Stand {
     /// closest point, which is then placed itself.
     pub(super) fn back(&self, p: Point3) -> Point3 {
         let [r0, r1, r2, [t0, t1, t2, _]] = self.frame;
+        let along = |v: Vec3| {
+            let on = |r: [f64; 4]| v.dot(Vec3::new(r[0], r[1], r[2]));
+            Vec3::new(on(r0), on(r1), on(r2))
+        };
         let v = p - Point3::new(t0, t1, t2);
-        let along = |r: [f64; 4]| v.dot(Vec3::new(r[0], r[1], r[2]));
-        Point3::new(along(r0), along(r1), along(r2))
+        let first = along(v);
+        // (the rows are square to each other only to a few parts in 1e10: far from the origin that
+        // is felt, and what it leaves out is turned back the same way)
+        Point3::ZERO + (first + along(v - self.turn(first)))
     }
 }
 
@@ -449,27 +467,30 @@ pub(super) fn distance_pad(on: &Implicit, hull: &Hull) -> f64 {
         .iter()
         .chain(&hull.hi)
         .fold(0.0_f64, |m, x| m.max(x.abs()));
-    let (at, radius, tan) = match *on {
+    let long = |axis: Vec3| (axis.dot(axis) - 1.0).abs();
+    let (at, radius, tan, long) = match *on {
         Implicit::Cone {
             origin,
+            axis,
             radius,
             tan_angle,
-            ..
-        } => (origin, radius, tan_angle),
-        Implicit::Sphere { centre, radius } => (centre, radius, 0.0),
-        Implicit::Plane { origin, .. } => (origin, 0.0, 0.0),
+        } => (origin, radius, tan_angle, long(axis)),
+        Implicit::Sphere { centre, radius } => (centre, radius, 0.0, 0.0),
+        Implicit::Plane { origin, .. } => (origin, 0.0, 0.0, 0.0),
         Implicit::Torus {
             centre,
+            axis,
             major,
             minor,
-            ..
-        } => (centre, major + minor, 0.0),
+        } => (centre, major + minor, 0.0, long(axis)),
     };
     // The three differences, two dot products, a length, the radius at the height and the
-    // quotient: fewer than 32 roundings of terms no larger than this.
+    // quotient: fewer than 32 roundings of terms no larger than this. A placed axis is of length
+    // one only as far as the placement is rigid: that moves the height and the part square to the
+    // axis by less than twice its square's distance from one, of the same terms.
     let terms =
         (1.0 + tan.abs()) * (3.0 * size + at.x.abs() + at.y.abs() + at.z.abs()) + radius.abs();
-    2.0 * hull.widen + gamma(32) * terms
+    2.0 * hull.widen + (gamma(32) + 2.0 * long) * terms
 }
 
 /// The certified range of the signed distance from `on` over `hull`. The distance from a point and
@@ -489,8 +510,13 @@ pub(super) fn distances(on: &Implicit, hull: &Hull) -> Option<(f64, f64)> {
             Vec3::ZERO
         }
     };
-    let (at, along, radius, share) = match *on {
-        Implicit::Sphere { centre, radius } => (centre, unit(middle - centre), radius, 1.0),
+    // (a cone's radius at the point's height is linear in the point, as the part of it square to the
+    // axis is, which is no shorter than along any direction: `out` need not be square to the axis,
+    // and is not where the middle is on it)
+    let (at, axis, out, tan, radius, share) = match *on {
+        Implicit::Sphere { centre, radius } => {
+            (centre, Vec3::ZERO, unit(middle - centre), 0.0, radius, 1.0)
+        }
         Implicit::Cone {
             origin,
             axis,
@@ -499,12 +525,8 @@ pub(super) fn distances(on: &Implicit, hull: &Hull) -> Option<(f64, f64)> {
         } => {
             let v = middle - origin;
             let out = unit(v - axis * v.dot(axis));
-            (
-                origin,
-                out - axis * tan_angle,
-                radius,
-                (1.0 + tan_angle * tan_angle).sqrt(),
-            )
+            let share = (1.0 + tan_angle * tan_angle).sqrt();
+            (origin, axis, out, tan_angle, radius, share)
         }
         Implicit::Torus {
             centre,
@@ -518,9 +540,14 @@ pub(super) fn distances(on: &Implicit, hull: &Hull) -> Option<(f64, f64)> {
         }
         Implicit::Plane { .. } => return None,
     };
+    let toward = |p: Vec3| {
+        let v = p - at;
+        let h = v.dot(axis);
+        (v - axis * h).dot(out) - tan * h
+    };
     let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
     for p in hull.points.iter().map(point) {
-        lo = lo.min(((p - at).dot(along) - radius) / share);
+        lo = lo.min((toward(p) - radius) / share);
         hi = hi.max(on.signed_distance(p));
     }
     (lo.is_finite() && hi.is_finite()).then_some((lo - pad, hi + pad))
@@ -671,10 +698,13 @@ pub(super) fn cell_of(
     piece: Piece,
     within: Option<&FaceCell>,
 ) -> Result<Option<FaceCell>> {
-    let crossing = fp.trims.as_ref().map(|parts| {
-        let known = within.and_then(|c| c.crossing.as_ref()).unwrap_or(parts);
-        trims_across(known, piece.uv)
-    });
+    let crossing = match &fp.trims {
+        Some(parts) => {
+            let known = within.and_then(|c| c.crossing.as_ref()).unwrap_or(parts);
+            Some(trims_across(k, known, piece.uv)?)
+        }
+        None => None,
+    };
     // (a quarter of a piece that no trim crosses is on the face as that piece is)
     let settled = within.is_some_and(|c| c.crossing.as_ref().is_some_and(Vec::is_empty));
     if !settled && crossing.as_ref().is_some_and(Vec::is_empty) {
@@ -704,12 +734,17 @@ pub(super) fn cell_of(
 /// The parts of `known` that may cross the rectangle `uv`, halved until none is longer than it. The
 /// hull of a longer one stands off its curve by more than the rectangle's size, however small that
 /// is: beside a rim no piece would be told off the face.
-fn trims_across(known: &[Arc<TrimPart>], uv: [f64; 4]) -> Vec<Arc<TrimPart>> {
+fn trims_across(k: &Kernel, known: &[Arc<TrimPart>], uv: [f64; 4]) -> Result<Vec<Arc<TrimPart>>> {
     let [u0, u1, v0, v1] = uv;
     let size = (u1 - u0).max(v1 - v0);
     let mut open: Vec<Arc<TrimPart>> = known.iter().rev().cloned().collect();
     let mut out = Vec::new();
+    let mut looked_at = 0_usize;
     while let Some(part) = open.pop() {
+        looked_at += 1;
+        if looked_at.trailing_zeros() >= 8 {
+            k.check_cancelled(OP)?;
+        }
         if !part.may_meet(uv) {
             continue;
         }
@@ -720,7 +755,7 @@ fn trims_across(known: &[Arc<TrimPart>], uv: [f64; 4]) -> Vec<Arc<TrimPart>> {
             out.push(part);
         }
     }
-    out
+    Ok(out)
 }
 
 /// Whether a point is classified outside the face; a classification that fails decides nothing.
@@ -1028,21 +1063,31 @@ mod tests {
     #[test]
     fn a_piece_cut_back_to_its_face_keeps_every_point_on_it() {
         // Pieces of a bored block's faces, four levels down: every point the face holds lies in the
-        // hull of its cell along any direction, and across the bore's rim the hull stops at it.
+        // hull of its cell along any direction, a piece without a cell holds none, and across the
+        // bore's rim the hull stops at it.
         let mut k = Kernel::default();
         let block = create_box(&mut k, Point3::new(-20.0, -20.0, 0.0), 40.0, 40.0, 10.0).unwrap();
         let hole = create_cylinder(&mut k, Point3::new(0.0, 0.0, -1.0), 6.0, 12.0).unwrap();
         let mut block = boolean_difference(&mut k, block, hole).unwrap();
         let prep = Prepared::new(&k, &block, Point3::ZERO).unwrap();
         let mut rng = k.seeded_rng();
-        let (mut cut, mut checked) = (0, 0);
+        let (mut cut, mut checked, mut left_out) = (0, 0, 0);
+        let nothing_on = |k: &Kernel, block: &mut Brep, face, [u0, u1, v0, v1]: [f64; 4]| {
+            for (s, t) in (0..36).map(|i| (f64::from(i % 6), f64::from(i / 6))) {
+                let (s, t) = ((s + 0.5) / 6.0, (t + 0.5) / 6.0);
+                let uv = Point2::new(u0 + (u1 - u0) * s, v0 + (v1 - v0) * t);
+                let class = face_classify_uv(k, block, face, uv).unwrap();
+                assert_ne!(class, PointClassType::Face, "{uv:?} of a piece left out");
+            }
+        };
         for fp in &prep.faces {
-            let mut level: Vec<Arc<FaceCell>> = fp
-                .pieces
-                .iter()
-                .filter_map(|p| cell_of(&k, &mut block, fp, p.clone(), None).unwrap())
-                .map(Arc::new)
-                .collect();
+            let mut level = Vec::new();
+            for p in &fp.pieces {
+                match cell_of(&k, &mut block, fp, p.clone(), None).unwrap() {
+                    Some(cell) => level.push(Arc::new(cell)),
+                    None => nothing_on(&k, &mut block, fp.face, p.uv),
+                }
+            }
             for _ in 0..4 {
                 let mut next = Vec::new();
                 for cell in &level {
@@ -1068,25 +1113,28 @@ mod tests {
                         checked += 1;
                     }
                     for q in piece.quarters().unwrap() {
-                        next.extend(
-                            cell_of(&k, &mut block, fp, q, Some(cell))
-                                .unwrap()
-                                .map(Arc::new),
-                        );
+                        let uv = q.uv;
+                        if let Some(part) = cell_of(&k, &mut block, fp, q, Some(cell)).unwrap() {
+                            next.push(Arc::new(part));
+                        } else {
+                            nothing_on(&k, &mut block, fp.face, uv);
+                            left_out += 1;
+                        }
                     }
                 }
                 level = next;
             }
         }
         assert!(
-            cut > 20 && checked > 1000,
-            "{cut} cut back, {checked} points"
+            cut > 20 && checked > 1000 && left_out > 20,
+            "{cut} cut back, {left_out} left out, {checked} points"
         );
     }
 
     #[test]
     fn the_distance_from_a_round_surface_encloses_every_point_of_a_hull() {
-        // Random hulls beside a sphere, a cylinder, a cone and a torus, and random points of each hull.
+        // Random hulls beside a sphere, a cylinder, a cone and a torus and random points of each hull;
+        // every other one about a point of the axis, where no direction leads away from it.
         let axis = Vec3::new(0.6, 0.0, 0.8);
         let surfaces = [
             Implicit::Sphere {
@@ -1113,11 +1161,26 @@ mod tests {
             },
         ];
         let mut rng = Kernel::default().seeded_rng();
+        let mut bounded = 0;
         for on in &surfaces {
-            for _ in 0..200 {
+            let (centre, axis) = match *on {
+                Implicit::Sphere { centre, .. } => (centre, Vec3::ZERO),
+                Implicit::Cone { origin, axis, .. } => (origin, axis),
+                Implicit::Torus { centre, axis, .. } => (centre, axis),
+                Implicit::Plane { .. } => unreachable!(),
+            };
+            for i in 0..200 {
                 let mut draw = |size: f64| (rng.next_f64() - 0.5) * size;
-                let middle = [draw(20.0), draw(20.0), draw(20.0)];
-                let points: Vec<[f64; 3]> = (0..6).map(|_| middle.map(|m| m + draw(6.0))).collect();
+                let points: Vec<[f64; 3]> = if i % 2 == 0 {
+                    let middle = [draw(20.0), draw(20.0), draw(20.0)];
+                    (0..6).map(|_| middle.map(|m| m + draw(6.0))).collect()
+                } else {
+                    let middle = centre + axis * draw(20.0);
+                    (0..3)
+                        .map(|_| Vec3::new(draw(6.0), draw(6.0), draw(6.0)))
+                        .flat_map(|d| [(middle + d).to_array(), (middle - d).to_array()])
+                        .collect()
+                };
                 let far = |pick: fn(f64, f64) -> f64, start: f64| {
                     points.iter().fold([start; 3], |m, p| {
                         [pick(m[0], p[0]), pick(m[1], p[1]), pick(m[2], p[2])]
@@ -1129,7 +1192,12 @@ mod tests {
                     points: points.clone(),
                     widen: 0.0,
                 };
-                let (lo, hi) = distances(on, &hull).unwrap();
+                let Some((lo, hi)) = distances(on, &hull) else {
+                    // (no direction leads from a torus's axis to the nearest point of its circle)
+                    assert!(matches!(on, Implicit::Torus { .. }) && i % 2 == 1, "{on:?}");
+                    continue;
+                };
+                bounded += 1;
                 for _ in 0..20 {
                     let shares: Vec<f64> = (0..6).map(|_| draw(1.0) + 0.5).collect();
                     let sum: f64 = shares.iter().sum();
@@ -1140,6 +1208,30 @@ mod tests {
                     assert!(lo <= d && d <= hi, "{on:?} {p:?}: {d} outside {lo}..{hi}");
                 }
             }
+        }
+        assert!(bounded >= 700, "{bounded} of 800 bounded");
+    }
+
+    #[test]
+    fn a_point_comes_back_from_a_placement_not_quite_rigid() {
+        // One row a part in 2.5e9 long, as a placement may be: over 10 m the transposed frame alone
+        // is 8e-6 mm off, over 1000 km 0.8 mm.
+        let (sin, cos) = (0.6, 0.8);
+        let stand = Stand {
+            frame: [
+                [(1.0 + 4e-10) * cos, (1.0 + 4e-10) * sin, 0.0, 0.0],
+                [-sin, cos, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [12.0, -7.0, 3.0, 1.0],
+            ],
+            shift: Vec3::ZERO,
+            rounding: 0.0,
+        };
+        for (x, most) in [(1e4, 1e-11), (1e9, 1e-6)] {
+            let p = Point3::new(x, 2.0, 3.0);
+            let placed = Transform { m: stand.frame }.transform_point(p);
+            let off = stand.back(placed).distance(p);
+            assert!(off <= most, "{x}: {off}");
         }
     }
 
