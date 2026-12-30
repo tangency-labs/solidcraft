@@ -29181,6 +29181,89 @@ fn a_round_larger_than_the_tip_builds_on_a_hollow_wall() {
     }
 }
 
+/// #20175: a foot round larger than the hollow rounds where two round walls meet. The stems are two
+/// overlapping bosses on a plate, the pockets a round pocket with a boss in its wall. Their walls
+/// meet in two upright corners, rounded by r; the foot's round of R > r then runs past both. In the
+/// third stem the walls meet at 5 degrees, so the corner's face is 0.18 mm wide.
+///
+/// Derivation, independent of a built body: at height h the walls stand off by
+/// q=R-sqrt(2Rh-h^2). Put C1=(0,0), C2=(L,0) and let M(d) be the point at B1+s1*d from C1 and
+/// B2+s2*d from C2, where s is 1 for a boss and -1 for the pocket's wall. The corner's section is
+/// the circle of radius d-q about M(d), which touches both moved walls. The half-angle vector of M
+/// about C1 runs from that of M(r), times w, to that of M(R) as q/R runs from 0 to 1, with the w
+/// that gives M((r+R)/2) at half way. The section's area is that of both moved circles together (or
+/// of the pocket's less the boss's) and twice the corner's, bounded by three arcs. Its integral over
+/// the height (Simpson, 4000 steps in the round's angle) gives the volumes below.
+#[test]
+fn a_round_larger_than_the_corners_between_round_walls_builds() {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+
+    all_fixes();
+    let same = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    let turned = [
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [1.0, 0.0, 0.0, 0.0],
+        [13.0, -7.0, 5.0, 1.0],
+    ];
+    let (bosses, slight, bore) = ([22.0, 20.0, 18.0], [20.5, 60.0, 40.0], [28.0, 30.0, 10.0]);
+    for (pocket, half, [l, b1, b2], r, big, matrix, expected) in [
+        (false, 50.0, bosses, 2.0, 2.1, same, 138_729.586_546_7),
+        (false, 50.0, bosses, 2.0, 8.0, turned, 141_001.382_074_6),
+        (false, 80.0, slight, 2.0, 8.0, same, 487_673.091_042_4),
+        (true, 50.0, bore, 2.0, 5.0, same, 248_248.915_663_3),
+        (true, 50.0, bore, 1.0, 4.0, turned, 247_845.285_923_0),
+    ] {
+        let name = format!("pocket={pocket}, L={l}, r={r}, R={big}");
+        let op = if pocket {
+            BooleanOp::Subtract
+        } else {
+            BooleanOp::Union
+        };
+        let side = 2.0 * half;
+        let height = if pocket { 30.0 } else { 10.0 };
+        let base = make_box([-half, -half, 0.0], [side, side, height]).unwrap();
+        let first = make_cylinder([0.0, 0.0, 10.0], b1, 20.0).unwrap();
+        let second = make_cylinder([l, 0.0, 10.0], b2, 20.0).unwrap();
+        let walls = boolean(first, second, op).unwrap().unwrap();
+        let body = boolean(base, walls, op).unwrap().unwrap();
+        let x = (l * l + b1 * b1 - b2 * b2) / (2.0 * l);
+        let y = (b1 * b1 - x * x).sqrt();
+        let tips = [edge_at(&body, [x, y, 20.0]), edge_at(&body, [x, -y, 20.0])];
+        blend(&body, Blend::Round, &tips, &[r], &[], Corners::Filled).unwrap();
+        body.transform(&matrix).unwrap();
+        let foot: [f64; 3] =
+            core::array::from_fn(|j| -b1 * matrix[0][j] + 10.0 * matrix[2][j] + matrix[3][j]);
+        let seed = edge_at(&body, foot);
+        let chain = tangent_chain(&body, None, &[seed], &[], PI / 90.0)
+            .unwrap()
+            .members;
+        let made = blend(&body, Blend::Round, &chain, &[big], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert!(made.dropped.iter().all(|dropped| !dropped), "{name}");
+        assert_eq!(body.solid_count().unwrap(), 1, "{name}");
+        let report = body.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{name}: {report}");
+        let measured = volume(&body);
+        assert!(
+            (measured - expected).abs() < 1e-3,
+            "{name}: {measured}, not {expected}"
+        );
+        // The saved body rebuilds each corner from its two round walls.
+        let (record, _) = body.to_record().unwrap();
+        let saved: Record = serde_json::from_slice(&serde_json::to_vec(&record).unwrap()).unwrap();
+        let (back, _) = Body::from_record(&saved, false).unwrap();
+        assert_eq!(back.counts().unwrap(), body.counts().unwrap(), "{name}");
+        assert!(back.check(CheckLevel::All).unwrap().is_valid(), "{name}");
+        assert!((volume(&back) - expected).abs() < 1e-3, "{name}");
+    }
+}
+
 /// The same curved-wall construction tends to the biquadratic planar bridge as B grows, the one
 /// bodies saved before #42251 hold between two planes.
 /// Put the hollow axis at (r,B+30). The initial tip centre is exactly (r,30-r),

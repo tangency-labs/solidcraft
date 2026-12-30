@@ -898,8 +898,8 @@ pub enum CornerRecord {
 
 /// A tight-corner bridge patch (#17346 / solidcore#2546): a round of radius `round_radius` (`R >= r`)
 /// crossing a same-convexity vertical cylinder of radius `corner_radius` (`r`) between two
-/// walls square to the base plane. The walls are two planes, or a plane and a
-/// circular cylinder; their existing support records identify the construction.
+/// walls square to the base plane. The walls are two planes, a plane and a
+/// circular cylinder, or two circular cylinders; their existing support records identify the construction.
 /// Two planes retain the exact `3 x 3` rational biquadratic patch. A cylindrical
 /// wall uses its exact offsets to define a rational patch with the same record
 /// fields. Both are derived from the four actual support faces.

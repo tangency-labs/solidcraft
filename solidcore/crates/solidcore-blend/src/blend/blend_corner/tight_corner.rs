@@ -2,7 +2,7 @@
 //! radius `R` passing across a tighter same-convexity vertical corner cylinder of radius `r < R`
 //! (either a concave pocket corner or a convex outer corner) between walls square to the base
 //! plane (pocket floor or outer top/bottom face). Two planes retain the construction below;
-//! one plane and one cylinder use the exact smooth fan in `tight_smooth`.
+//! one plane and one cylinder, or two cylinders, use the exact smooth fan in `tight_smooth`.
 //!
 //! Concave-over-concave and convex-over-convex are exact solid/air geometric duals: in both
 //! cases, when a rolling ball of radius `R` runs along a tangent chain `W1/F -> Cr/F -> W2/F`,
@@ -559,7 +559,6 @@ pub fn detect_bridge_for_solver<'s>(
     let mut flank_base_flags = [false; 2];
     let mut flank_edges_opt: [Option<EdgeId>; 2] = [None, None];
     let mut flank_lengths = [0.0_f64; 2];
-    let mut wall_quadrics = [BlendQuadric::default(), BlendQuadric::default()];
     let mut seam_edges_opt: [Option<EdgeId>; 2] = [None, None];
     let mut seam_lengths = [0.0_f64; 2];
 
@@ -652,9 +651,6 @@ pub fn detect_bridge_for_solver<'s>(
         }
         if let Some(slot) = wall_normals_arr.get_mut(side) {
             *slot = n_wall;
-        }
-        if let Some(slot) = wall_quadrics.get_mut(side) {
-            *slot = q_wall;
         }
         if let Some(slot) = flank_base_flags.get_mut(side) {
             *slot = flank_base_is_rail0;
@@ -755,24 +751,19 @@ pub fn detect_bridge_for_solver<'s>(
     let mut setbacks = [setback; 2];
     if let Some(offsets) = curved {
         let contacts = offsets.wall_contacts()?;
-        for (side, ((wall, contact), vertex)) in wall_quadrics
-            .into_iter()
-            .zip(contacts)
-            .zip([v_start, v_end])
-            .enumerate()
-        {
+        for (side, (contact, vertex)) in contacts.into_iter().zip([v_start, v_end]).enumerate() {
             if !contact_in_face(k, target, if side == 0 { wf0 } else { wf1 }, contact, true)? {
                 return Ok(None);
             }
             let start = vertex::point(target, vertex)?;
             let foot = contact - spec.base_normal * big_r;
-            let demand = if wall.kind == QuadricKind::Plane {
-                start.distance(foot)
-            } else {
-                let center = offsets.cylindrical_wall().0;
-                let a = start - center;
-                let b = foot - center;
-                wall.radius * det::atan2(a.cross(b).length(), a.dot(b))
+            let demand = match offsets.round_wall(side) {
+                None => start.distance(foot),
+                Some(wall) => {
+                    let a = start - wall.origin;
+                    let b = foot - wall.origin;
+                    wall.radius * det::atan2(a.cross(b).length(), a.dot(b))
+                }
             };
             let Some(direction) =
                 edge_tangent_leaving(k, target, if side == 0 { fe0 } else { fe1 }, vertex)?
@@ -1677,6 +1668,7 @@ mod tests {
         let [base, tip, w0, w1] = supports;
         let frame = offsets.frame();
         let big_r = frame.round_radius;
+        let [n0, n1] = frame.wall_normals;
         let flags = EvaluateFlags {
             non_zero_tangents: false,
             ..EvaluateFlags::default()
@@ -1717,14 +1709,14 @@ mod tests {
                     let gamma = v * v / den;
                     let alpha = (1.0 - v) * (1.0 - v) / den;
                     assert!((point.z - big_r * alpha).abs() < 1e-10);
-                    let normal = if side == offsets.plane_side() {
+                    let normal = if let Some(wall) = offsets.round_wall(side) {
+                        let radial = point - frame.base_normal * point.z - wall.origin;
+                        let expected = wall.offset_radius(big_r * gamma);
+                        assert!((radial.length() - expected).abs() < 1e-10);
+                        radial.unitize().unwrap() * wall.side
+                    } else {
                         assert!((point.x - big_r * gamma).abs() < 1e-10);
                         Vec3::new(1.0, 0.0, 0.0)
-                    } else {
-                        let radial =
-                            point - frame.base_normal * point.z - Point3::new(20.0, 55.0, 0.0);
-                        assert!((radial.length() - (25.0 + big_r * gamma)).abs() < 1e-10);
-                        radial.unitize().unwrap()
                     };
                     if step < 20 {
                         // The exact flank normals are ((q-R)n+(h-R)nF)/R.
@@ -1733,7 +1725,7 @@ mod tests {
                             .unitize()
                             .unwrap();
                         let mut actual = jet[1][0].cross(jet[0][1]).unitize().unwrap();
-                        if (offsets.plane_side() == 1) ^ base_is_rail0 {
+                        if (n0.cross(n1).dot(frame.base_normal) > 0.0) ^ base_is_rail0 {
                             actual = -actual;
                         }
                         assert!(
@@ -1784,6 +1776,125 @@ mod tests {
                     } else {
                         sign = Some(normal.z.signum());
                     }
+                }
+            }
+        }
+    }
+
+    /// #20175: two round walls, each given by its axis in the base, its radius and the ball's
+    /// side of it, with the axis of an upright round of radius `r` between them.
+    fn round_corner_supports(
+        k: &Kernel,
+        r: f64,
+        walls: [(f64, f64, f64, f64); 2],
+    ) -> ([Surface; 4], [Vec3; 2], Point3) {
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::geom::extent2d::Extent2d;
+        use crate::geom::vector2d::Vec2;
+        use crate::surface::cone::Cone;
+        use crate::surface::plane::Plane;
+
+        // The tip's axis: |O-C1| = B1+s1*r and |O-C2| = B2+s2*r, above the line C1 C2.
+        let [c1, c2] = walls.map(|(x, y, _, _)| Point3::new(x, y, 0.0));
+        let [a, b] = walls.map(|(_, _, radius, side)| radius + side * r);
+        let apart = c2 - c1;
+        let along = (apart.dot(apart) + a * a - b * b) / (2.0 * apart.length());
+        let up = Vec3::new(-apart.y, apart.x, 0.0).unitize().unwrap();
+        let o = c1 + apart.unitize().unwrap() * along + up * (a * a - along * along).sqrt();
+        let base = Surface::from(Plane::new(
+            Point3::default(),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec2::new(1.0, 1.0),
+            &Extent2d::from_bounds(-100.0, -100.0, 100.0, 100.0),
+        ));
+        let cylinder = |origin, radius| {
+            let frame = Axis2Placement::from_stored(
+                origin,
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+            );
+            Surface::from(
+                Cone::create_canonical(k, &frame, radius, radius, 20.0, false, false).unwrap(),
+            )
+        };
+        let hints = [
+            (o - c1).unitize().unwrap() * walls[0].3,
+            (o - c2).unitize().unwrap() * walls[1].3,
+        ];
+        (
+            [
+                base,
+                cylinder(o, r),
+                cylinder(c1, walls[0].2),
+                cylinder(c2, walls[1].2),
+            ],
+            hints,
+            o,
+        )
+    }
+
+    #[test]
+    fn a_corner_between_two_round_walls_is_smooth_on_both() {
+        let k = Kernel::default();
+        let nf = Vec3::new(0.0, 0.0, 1.0);
+        for (name, walls) in [
+            (
+                "two bosses",
+                [(-10.0, 0.0, 20.0, 1.0), (12.0, 0.0, 18.0, 1.0)],
+            ),
+            (
+                "equal bosses",
+                [(-15.0, 0.0, 20.0, 1.0), (15.0, 0.0, 20.0, 1.0)],
+            ),
+            (
+                "a slight kink",
+                [(0.0, 0.0, 20.0, 1.0), (8.0, 0.0, 12.02, 1.0)],
+            ),
+            (
+                "two hollows",
+                [(-10.0, 0.0, 40.0, -1.0), (10.0, 0.0, 36.0, -1.0)],
+            ),
+            (
+                "a boss in a bore",
+                [(0.0, 0.0, 40.0, -1.0), (35.0, 0.0, 10.0, 1.0)],
+            ),
+        ] {
+            for (r, big_r) in [(2.0, 2.1), (2.0, 5.0), (2.0, 8.0), (0.5, 3.0)] {
+                let ([base, tip, w0, w1], hints, o) = round_corner_supports(&k, r, walls);
+                for reversed in [false, true] {
+                    let (pair, normals) = if reversed {
+                        ([&w1, &w0], [hints[1], hints[0]])
+                    } else {
+                        ([&w0, &w1], hints)
+                    };
+                    let geometry = TightCornerSpec::derive_support_geometry(
+                        &k, &base, &tip, pair, big_r, nf, normals, 1e-6,
+                    )
+                    .unwrap_or_else(|e| panic!("{name}, r={r}, R={big_r}: {e:?}"));
+                    let TightCornerSupports::Cylindrical(offsets) = geometry else {
+                        panic!("{name}: a round wall must not be taken as its tangent plane");
+                    };
+                    assert!(offsets.join_at_offset(r).unwrap().distance(o) < 1e-9);
+                    // The ball touches both walls: its centre is R from each of them.
+                    let center = offsets.ball_center().unwrap();
+                    for ((x, y, radius, side), foot) in if reversed {
+                        [walls[1], walls[0]]
+                    } else {
+                        walls
+                    }
+                    .into_iter()
+                    .zip(offsets.wall_contacts().unwrap())
+                    {
+                        let axis = Point3::new(x, y, big_r);
+                        assert!(((center - axis).length() - (radius + side * big_r)).abs() < 1e-9);
+                        assert!(((foot - axis).length() - radius).abs() < 1e-9);
+                        assert!((center.distance(foot) - big_r).abs() < 1e-9);
+                    }
+                    offsets
+                        .smooth_patch(false)
+                        .unwrap_or_else(|e| panic!("{name}, r={r}, R={big_r}: {e:?}"));
+                    check_smooth_corner(&k, &offsets, [&base, &tip, pair[0], pair[1]]);
                 }
             }
         }
