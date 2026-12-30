@@ -1,6 +1,6 @@
 //! Solid feature commands: extrude, revolve, fillet, chamfer, primitives, combine, move.
 
-use cad_values::Vec3;
+use cad_values::{Vec2, Vec3};
 use serde_json::{Value, json};
 use solidcraft_doc::construct::{DatumItem, GeoRef, ObjectAt};
 use solidcraft_doc::hole_clearance::clearance_size_name;
@@ -82,6 +82,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(concat!(
             "distance: expr (or through_all: true, or to_next: true); ",
             "to_next?: bool (To Next, or extent: to_next: each part of the profile runs on, one way as `direction` says, until it first meets a solid body's material, or, where it starts inside it, until it leaves it; a part that meets no body, or runs on past the side of a body covering only part of it, is refused; a profile partly inside a body and partly outside is refused too, except for a Cut, which cuts from the part that starts inside; a Cut that starts wholly outside every body is refused; not with to, through_all, a second side, symmetric, a taper or a thin wall); ",
+            "profile_offset?: expr (default 0: every side of the profile moved by this in the sketch plane before it is extruded, per side: positive outward, so a cut of a 10 mm circle with 0.2 mm makes a 10.4 mm hole, negative into the material; the sketch stays as drawn, holes of the profile move the other way, and corners stay sharp; refused where nothing of the profile is left; not with thin); ",
             "taper?: angle expr (positive: outward, so the far end is larger along the extrusion direction; negative: inward, so the far end is smaller; with direction: symmetric it drafts both halves from the start plane, with distance2 the first side); ",
             "taper2?: angle expr (with distance2: the second side's taper, drafted from the start plane the same way; default: taper; a second side through_all2 or to2 takes no taper yet, refused); ",
             "corner?: preserve_curvature|tangent|round (how a taper closes a sharp corner its offset opens: each wall continues as itself, a line's plane or an arc's cone, until it meets its neighbour; each continues straight along its end tangent; or an arc about the corner. Without it, each profile preserves curvature where every curve is a line or an arc and takes tangent where another curve has a corner, and the feature's warning says so; a corner rule given is kept, and refused where the kernel cannot build it); ",
@@ -623,7 +624,11 @@ fn extrude_base(s: &Session, p: &Value) -> Option<(Vec3, Vec3)> {
         return Some((ss.plane.to_world(q), ss.plane.normal()));
     }
     let ps = &ss.profiles;
-    let q = match sketch_profiles(s, p, sid, "Extrude").ok()? {
+    let selection = sketch_profiles(s, p, sid, "Extrude").ok()?;
+    let picked = matches!(selection, ProfileSel::Points { .. });
+    // The profile a Profile Offset moves: the regions picked, joined where they touch.
+    let drawn = || solidcraft_doc::select_profiles(ss, &selection).map(|regions| solidcraft_sketch::merge_regions(&regions)).unwrap_or_default();
+    let q = match selection.clone() {
         ProfileSel::All => ps.first()?.region.interior_point(),
         ProfileSel::Indices { indices } => ps.get(*indices.first()?)?.region.interior_point(),
         ProfileSel::Points { points } => *points.first()?,
@@ -642,7 +647,24 @@ fn extrude_base(s: &Session, p: &Value) -> Option<(Vec3, Vec3)> {
             ps.get(*indices.first()?)?.region.interior_point()
         }
     };
-    Some((ss.plane.to_world(q), ss.plane.normal()))
+    Some((ss.plane.to_world(moved_profile_point(s, p, &drawn, q, picked)), ss.plane.normal()))
+}
+
+/// The point `q` inside one of the regions `drawn` gives, or, with a Profile Offset, a point inside
+/// what the offset makes of that region (moved whole, as the feature moves it, so a side shared by
+/// two picked profiles does not count): the same one where it was `picked` and is still inside, else the
+/// one a profile drawn like that would give. An offset that cannot be built keeps `q`: the extrude
+/// refuses it.
+fn moved_profile_point(s: &Session, p: &Value, drawn: &dyn Fn() -> Vec<cad_values::Region2>, q: Vec2, picked: bool) -> Vec2 {
+    let Some(offset) = expr(p, "profile_offset").and_then(|e| built_length(s, &e).ok()).filter(|d| solidcraft_sketch::moves_profile(*d)) else {
+        return q;
+    };
+    let Some(region) = drawn().into_iter().find(|region| region.contains(q)) else { return q };
+    let Ok(moved) = solidcraft_sketch::offset_regions(std::slice::from_ref(&region), offset) else { return q };
+    if picked && moved.regions.iter().any(|r| r.contains(q)) {
+        return q;
+    }
+    moved.regions.first().map_or(q, |r| r.interior_point())
 }
 
 /// How far an extrude with these parameters goes from its profile along the profile's normal
@@ -2697,6 +2719,9 @@ fn extrude_from(s: &mut Session, p: &Value, grouped: Option<FaceProfile>) -> Res
     };
     let mut extent = extent_param(s, p, cmd)?;
     extent.to_next = to_next_param(p, cmd)?;
+    if extent.profile_offset.is_some() && bool_(p, "thin") == Some(true) {
+        return Err(bad(cmd, THIN_PROFILE_OFFSET));
+    }
     // A thin extrude of `profiles` walls their outline (#29484); one of `curves`, the curves.
     let mut outline = None;
     let thin = match bool_(p, "thin") {
@@ -3420,6 +3445,36 @@ fn thin_regions(
     solidcraft_sketch::thin_wall_regions(&curves, inside, outside).map_err(|e| format!("thin wall: {e}"))
 }
 
+/// Why a thin extrude takes no Profile Offset.
+const THIN_PROFILE_OFFSET: &str = "`profile_offset` moves the sides of a filled profile; a thin wall takes `thickness` and `side`";
+/// Why a surface extrude takes no Profile Offset.
+pub(super) const SURFACE_PROFILE_OFFSET: &str = "not supported yet: `profile_offset`; offset the curves in the sketch";
+
+/// Whether a Profile Offset of `d` is none: a plain 0 is the profile as drawn, which saves
+/// nothing; a formula is kept, as its parameters can change.
+fn is_no_profile_offset(s: &Session, d: &str) -> bool {
+    solidcraft_doc::expr::is_literal(d) && s.doc.eval(d, Kind::Length).is_ok_and(|d| d == 0.0)
+}
+
+/// The Profile Offset an edit leaves in `kind`, held to the rules of the commands that make it
+/// (#36952 review): a plain 0 is not saved, and a thin wall or a surface extrude takes none. Saved
+/// on a thin extrude, a 0 would come before the thickness in the order the input names are kept
+/// in. Pinned by `an_edit_keeps_the_rules_of_a_profile_offset`.
+pub(super) fn check_edited_profile_offset(s: &Session, kind: &mut FeatureKind, cmd: &str) -> Result<()> {
+    let (extent, refused) = match kind {
+        FeatureKind::Extrude { extent, thin, .. } => (extent, thin.is_some().then_some(THIN_PROFILE_OFFSET)),
+        FeatureKind::SurfaceExtrude { extent, .. } => (extent, Some(SURFACE_PROFILE_OFFSET)),
+        _ => return Ok(()),
+    };
+    if extent.profile_offset.as_deref().is_some_and(|d| is_no_profile_offset(s, d)) {
+        extent.profile_offset = None;
+    }
+    match refused {
+        Some(why) if extent.profile_offset.is_some() => Err(bad(cmd, why)),
+        _ => Ok(()),
+    }
+}
+
 /// An extrude's extent from its parameters: distance (or through all, or to an object), the
 /// side(s), a second distance, a start offset, a taper, and from an object.
 pub(super) fn extent_param(s: &Session, p: &Value, cmd: &str) -> Result<Extent> {
@@ -3484,6 +3539,11 @@ pub(super) fn extent_param(s: &Session, p: &Value, cmd: &str) -> Result<Extent> 
     if let Some(d) = &start_offset {
         check_expr(s, d, Kind::Length, cmd, "start_offset")?;
     }
+    let profile_offset = optional_expr(p, "profile_offset", cmd)?;
+    if let Some(d) = &profile_offset {
+        check_expr(s, d, Kind::Length, cmd, "profile_offset")?;
+    }
+    let profile_offset = profile_offset.filter(|d| !is_no_profile_offset(s, d));
     let to_offset = optional_expr(p, "to_offset", cmd)?;
     let symmetric_offset = bool_(p, "symmetric_offset").unwrap_or(false);
     // A Join To Object can leave the body it runs to apart (#19671): the extent says so, and the
@@ -3540,6 +3600,7 @@ pub(super) fn extent_param(s: &Session, p: &Value, cmd: &str) -> Result<Extent> 
         to_snapped_face: false,
         to_guessed_end: false,
         to_next: false,
+        profile_offset,
     })
 }
 
@@ -12113,6 +12174,10 @@ mod move_in_sketch_tests;
 #[cfg(test)]
 #[path = "extrude_convention_tests.rs"]
 mod extrude_convention_tests;
+
+#[cfg(test)]
+#[path = "extrude_profile_offset_tests.rs"]
+mod extrude_profile_offset_tests;
 
 /// A size or an angle a solid command may leave out, given as no number or expression (a number
 /// past 1e9, `true`, a list), is refused naming it, as Extrude's `distance` is. Before, it was
