@@ -669,7 +669,11 @@ fn the_gost_frame_is_20_mm_on_the_left_and_5_elsewhere() {
     }
     let groups = frame.paper(1);
     assert_eq!(groups.len(), 2, "the frame and its line work");
-    assert_eq!((groups[0].items.len(), groups[1].items.len()), (1, 11), "frame plus the two column groups, their dividers and the duplicate designation box");
+    assert_eq!(
+        (groups[0].items.len(), groups[1].items.len()),
+        (1, 11),
+        "frame plus the two column groups, their dividers and the duplicate designation box"
+    );
 }
 
 /// A sheet's title block by name (`drawing.sheet.add` and `drawing.sheet.set`): the built-in, ISO 7200 and compact

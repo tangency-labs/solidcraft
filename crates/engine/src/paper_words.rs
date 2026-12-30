@@ -218,7 +218,8 @@ pub fn given_name<'t>(language: &str, text: &'t str) -> Cow<'t, str> {
 /// `block` as it prints in English, each label typed and each start or end at the side English puts
 /// it (#22084): two blocks that print the same in English are the same block, whichever of them
 /// types its labels and whichever names built-in messages, and whichever saves its words at their
-/// start and whichever at the left, as a block saved before starts did.
+/// start and whichever at the left, as a block saved before starts did. A cell's image is the
+/// sheet's own picture, not part of the block's words, so it is left out of this comparison too.
 pub(crate) fn in_english(block: &TitleBlock) -> TitleBlock {
     let in_english = |align: CellAlign| CellAlign::from(align.on_paper(false));
     let mut english = block.clone();
@@ -229,6 +230,7 @@ pub(crate) fn in_english(block: &TitleBlock) -> TitleBlock {
         }
         if let CellKind::Text(text) = &mut cell.kind {
             text.align = in_english(text.align);
+            text.image = None;
         }
     }
     english

@@ -610,6 +610,9 @@ pub struct FrameLabel {
     /// The built-in message whose word replaces `text` when the drawing is laid out, for the
     /// GOST captions whose Russian `text` is their fallback. None for a typed label.
     pub message: Option<&'static str>,
+    /// The longest the laid-out text may run along its baseline, in sheet millimetres, leaving
+    /// clearance inside its caption cell. None for a typed label that is not fitted to a cell.
+    pub room_mm: Option<f64>,
     /// In sheet millimetres: the middle of the text's capital height, and its middle or its start
     /// along the line ([`LabelAlign`]).
     pub at: Vec2,
@@ -744,7 +747,7 @@ impl SheetLayout {
         if cap_mm >= self.zone_label_min_cap_mm && count <= MAX_FRAME_LABELS {
             let mid = |a: f64, b: f64| (a + b) / 2.0;
             let mut put = |text: &str, at: Vec2| {
-                out.push(FrameLabel { text: text.to_string(), message: None, at, cap_mm, align: LabelAlign::Centre, angle: 0.0 });
+                out.push(FrameLabel { text: text.to_string(), message: None, room_mm: None, at, cap_mm, align: LabelAlign::Centre, angle: 0.0 });
             };
             for column in self.columns.iter().filter(|f| f.to_mm - f.from_mm >= cap_mm * 1.2) {
                 let x = mid(column.from_mm, column.to_mm);
@@ -771,7 +774,15 @@ impl SheetLayout {
         let room = g.min.y - edge;
         if room >= SIZE_CAP_MM + 2.0 * CLEAR_MM && !self.size_label.is_empty() {
             let at = Vec2::new(d.min.x + 2.0, room / 2.0);
-            out.push(FrameLabel { text: self.size_label.clone(), message: None, at, cap_mm: SIZE_CAP_MM, align: LabelAlign::Left, angle: 0.0 });
+            out.push(FrameLabel {
+                text: self.size_label.clone(),
+                message: None,
+                room_mm: None,
+                at,
+                cap_mm: SIZE_CAP_MM,
+                align: LabelAlign::Left,
+                angle: 0.0,
+            });
         }
         out
     }
@@ -783,6 +794,7 @@ impl SheetLayout {
             out.push(FrameLabel {
                 text: text.to_string(),
                 message: gost_label_message(text),
+                room_mm: Some((cell.size().y - 2.0 * CLEAR_MM).max(0.0)),
                 at: cell.center(),
                 cap_mm: GOST_COLUMN_CAP_MM,
                 align: LabelAlign::Centre,
@@ -795,6 +807,7 @@ impl SheetLayout {
             out.push(FrameLabel {
                 text: format!("Формат {}", self.size_label),
                 message: Some("drawing.paper.frame.format"),
+                room_mm: None,
                 at: Vec2::new(d.max.x - GOST_FORMAT_INSET_MM, room / 2.0),
                 cap_mm: GOST_COLUMN_CAP_MM,
                 align: LabelAlign::Right,

@@ -149,6 +149,24 @@ fn a_built_in_block_is_known_as_any_release_saved_it() {
     }
 }
 
+/// A logo in a built-in cell is the sheet's own picture: it does not turn the form into a custom
+/// block or make choosing that form again replace the picture.
+#[test]
+fn a_logo_leaves_a_built_in_block_recognizable() {
+    use crate::paper_words::{BuiltInBlock, built_in_block};
+    use solidcraft_doc::drawing::gost;
+    for (mut block, name) in [
+        (gost::form_1(false), BuiltInBlock::GostForm1),
+        (gost::form_1(true), BuiltInBlock::GostForm1Assembly),
+        (gost::form_2a(), BuiltInBlock::GostForm2a),
+    ] {
+        let cell = block.cells.iter_mut().find(|cell| cell.name == "identification_number").unwrap();
+        let CellKind::Text(text) = &mut cell.kind else { panic!("a text cell") };
+        text.image = Some(7);
+        assert_eq!(built_in_block(&block), Some(name));
+    }
+}
+
 /// A built-in template's note writes its tolerances with the drawing's decimal mark, as the dimensions
 /// under it (#22084); the same words typed over the cell stay as typed.
 #[test]
@@ -2188,4 +2206,29 @@ fn a_gost_drawing_sets_its_russian_captions() {
     assert_eq!(noted.len(), 1, "{noted:?}");
     assert_eq!(noted[0].0, json!("change_number_heading"), "{noted:?}");
     assert!(noted[0].1.to_string().contains("width") && !noted[0].1.to_string().contains("clipped"), "{noted:?}");
+}
+
+/// GOST's rotated captions use the drawing's language. Their cell's length is their width limit,
+/// so a longer English word is set smaller inside the rules, while the Russian original keeps its
+/// 2.5 mm lettering. The built-in and the installed GOST faces both respect the same room.
+#[test]
+fn gost_frame_captions_fit_the_length_of_their_cells() {
+    let style = TextStyle { align: TextAlign::Center, ..TextStyle::default() };
+    // The shortest caption cell is 25 mm long, with 0.4 mm clearance at each end.
+    let room = 25.0 - 2.0 * 0.4;
+    for family in ["", solidcraft_doc::drawing::gost::FONT_FAMILY] {
+        let fonts = PaperFonts::new(family, "en", true);
+        for caption in ["Replacement inv.", "Duplicate inv.", "Original inv.", "First used", "Ref. no.", "Sign. and date"] {
+            let cap = frame_caption_cap(&fonts, caption, 2.5, Some(room), &style).unwrap();
+            let width = widest(&fonts.lines(caption, cap, None, &style).unwrap());
+            assert!(width <= room + EPS, "{family:?} `{caption}` is {width} mm wide in {room} mm at {cap} mm cap height");
+        }
+        for caption in ["Взам. инв. №", "Инв. № дубл.", "Инв. № подл.", "Перв. примен.", "Справ. №", "Подп. и дата"]
+        {
+            assert_eq!(frame_caption_cap(&fonts, caption, 2.5, Some(room), &style).unwrap(), 2.5, "{family:?} `{caption}` keeps its cap height");
+        }
+    }
+    let fonts = PaperFonts::new("", "en", true);
+    let cap = frame_caption_cap(&fonts, "Replacement inv.", 2.5, Some(room), &style).unwrap();
+    assert!(cap < 2.5, "the long English caption is reduced below 2.5 mm, got {cap}");
 }

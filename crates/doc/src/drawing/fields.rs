@@ -326,21 +326,13 @@ impl Values<'_> {
     /// The author of the design or drawing: its own `author` property, else the documented
     /// component's.
     fn author(&self) -> Option<String> {
-        self.drawing
-            .properties
-            .text("author")
-            .or_else(|| self.component.component().and_then(|c| c.metadata.text("author")))
-            .map(str::to_string)
+        self.drawing.properties.text("author").or_else(|| self.component.component().and_then(|c| c.metadata.text("author"))).map(str::to_string)
     }
 
     /// The developer printed in GOST 2.104's "Разраб.": the newest revision's designer, else the
     /// author of the drawing or documented model. Generic revision fields read only their row.
     pub fn gost_developer(&self) -> Option<String> {
-        self.newest()
-            .and_then(|row| row.field("designer"))
-            .filter(|name| !name.is_empty())
-            .map(str::to_string)
-            .or_else(|| self.author())
+        self.newest().and_then(|row| row.field("designer")).filter(|name| !name.is_empty()).map(str::to_string).or_else(|| self.author())
     }
 
     /// The field `key` of `source`, when it has a value.

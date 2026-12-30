@@ -951,6 +951,28 @@ fn frame_text(field: &FrameField, text: &str, fonts: &PaperFonts) -> Result<(Pap
     Ok((lines, anchor))
 }
 
+/// The cap height of a one-row frame caption, reduced from `cap_mm` until its measured width fits
+/// `room_mm`, the length inside its cell. A typed label with no room keeps its cap height.
+fn frame_caption_cap(fonts: &PaperFonts, text: &str, cap_mm: f64, room_mm: Option<f64>, style: &TextStyle) -> Result<f64, SketchError> {
+    let Some(room) = room_mm.filter(|room| *room > EPS) else { return Ok(cap_mm) };
+    let least = FLOOR_CAP_MM.min(cap_mm);
+    let mut cap = cap_mm;
+    // Width follows cap height closely; remeasure so a face whose outlines do not scale exactly
+    // still fits. Stop at the floor or when no lower value is reachable.
+    for _ in 0..8 {
+        let width = widest(&fonts.lines(text, cap, None, style)?);
+        if width <= room + EPS {
+            return Ok(cap);
+        }
+        let next = (cap * room / width.max(EPS) * (1.0 - 1e-9)).max(least);
+        if next >= cap {
+            break;
+        }
+        cap = next;
+    }
+    Ok(cap)
+}
+
 /// The frame's labels on `sheet` ([`SheetLayout::frame_labels`]: the zone letters and numbers, the
 /// sheet's size and GOST's captions), and the values of its GOST fields from `cells`
 /// ([`shown_frame`]), each as one line in the drawing's lettering (`fonts`), centred or aligned on
@@ -965,9 +987,6 @@ pub fn lay_frame(sheet: &SheetLayout, fonts: &PaperFonts, cells: &[CellText], la
             LabelAlign::Right => TextAlign::Right,
         };
         let style = TextStyle { align, ..TextStyle::default() };
-        // The anchor is on the first baseline: solidcore moves from the capitals' centre backwards
-        // along the text's own up direction, so a turned label is centred across its column too.
-        let at = cad_geom::label_place::label_baseline(label.at, label.angle, label.cap_mm);
         let caption = match label.message {
             Some("drawing.paper.frame.format") => {
                 let size = label.text.strip_prefix("Формат ").unwrap_or(&label.text);
@@ -976,7 +995,11 @@ pub fn lay_frame(sheet: &SheetLayout, fonts: &PaperFonts, cells: &[CellText], la
             Some(id) => crate::paper_words::word(language, id).to_string(),
             None => label.text.clone(),
         };
-        match Outcome::from(fonts.lines(&caption, label.cap_mm, None, &style).map(|lines| (lines, at, label.angle))) {
+        let cap = frame_caption_cap(fonts, &caption, label.cap_mm, label.room_mm, &style).unwrap_or(label.cap_mm);
+        // The anchor is on the first baseline: solidcore moves from the capitals' centre backwards
+        // along the text's own up direction, so a turned label is centred across its column too.
+        let at = cad_geom::label_place::label_baseline(label.at, label.angle, cap);
+        match Outcome::from(fonts.lines(&caption, cap, None, &style).map(|lines| (lines, at, label.angle))) {
             Outcome::Set(text) => out.texts.push(text),
             Outcome::Pending => out.pending = true,
             Outcome::Refused(_) => {}

@@ -637,7 +637,11 @@ fn fields_and_rows(s: &Session, d: &Drawing, sheets: &[u64]) -> Vec<Finding> {
                                 Some(why) => format!("{field} has no value: {why}"),
                                 None => format!("{field} has no value"),
                             };
-                            Finding { cell: Some(cell.name.clone()), field: Some(field), ..finding(FindingKind::EmptyField, sheet.id, block.clone(), why) }
+                            Finding {
+                                cell: Some(cell.name.clone()),
+                                field: Some(field),
+                                ..finding(FindingKind::EmptyField, sheet.id, block.clone(), why)
+                            }
                         }));
                     }
                 }
