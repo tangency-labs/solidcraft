@@ -1793,7 +1793,7 @@ fn a_round_saved_on_a_whole_closed_edge_builds_again_where_a_seam_split_it() {
 /// A blend on the top rim of a disc extruded from the two halves of a cut circle follows a taper
 /// changed from 0 (#44567): the straight halves are one round side, the tapered ones two cones, so
 /// the rim comes back in two pieces, and wider or narrower than where it was picked. The body is
-/// the one the same picks give when it is built at that taper.
+/// the one a pick on the rim gives when it is built at that taper.
 #[test]
 fn a_blend_on_a_rim_follows_a_taper_that_moves_the_rim_and_splits_it() {
     let disc = |taper: &str, blend: &str, y: f64| {

@@ -20903,7 +20903,9 @@ fn blend_suppressed_makers_digest(doc: &Document, f: &Feature) -> Option<u64> {
 
 /// The body (index) an edge name finds an edge on, when one does: the unique body holding that
 /// named edge, or when several copies share the same face names, the unique copy whose matching
-/// edge still runs through `p`. Never guesses between ambiguous copies by nearest distance.
+/// edge still runs through `p`. Never guesses between ambiguous copies by nearest distance. When no
+/// body answers, the one whose rim an edit split and moved ([`crate::name_lookup::recover_moved_rim`]),
+/// unless `p` lies on another body's edge.
 fn named_body(st: &ModelState, name: &str, p: Vec3, names: &[&str]) -> Option<usize> {
     // Names start with the feature that made the face: only bodies with such a face can hold it.
     let bare = crate::naming::legacy_name(name).unwrap_or(name);
@@ -20931,6 +20933,11 @@ fn named_body(st: &ModelState, name: &str, p: Vec3, names: &[&str]) -> Option<us
         }
     }
     match hits.as_slice() {
+        [] => {
+            let mut moved = st.bodies.iter().enumerate().filter(|(_, b)| crate::name_lookup::recover_moved_rim(b, name, p).is_some());
+            let (i, _) = moved.next().filter(|_| moved.next().is_none())?;
+            body_on_edge(st, p).is_none().then_some(i)
+        }
         [(i, _)] => Some(*i),
         _ => {
             let mut on = hits.into_iter().filter_map(|(i, on)| on.then_some(i));
@@ -21223,8 +21230,10 @@ pub(crate) fn blend_edges_on(
         };
         let Some(hit) = named.and_then(|n| locate_blend_edge(mb, f, edges, n, p).ok()) else {
             // #21997, #25535: a saved whole edge can now exist as an open or closed chain of
-            // pieces. Every piece is blended, as a pick made today stores one name per piece.
-            let Some(pieces) = named.and_then(|n| crate::name_lookup::recover_split_edge(mb, n, p)) else {
+            // pieces. Every piece is blended, as a pick made today stores one name per piece. So can
+            // a rim that moved off the pick (#44567).
+            let split = |n| crate::name_lookup::recover_split_edge(mb, n, p).or_else(|| crate::name_lookup::recover_moved_rim(mb, n, p));
+            let Some(pieces) = named.and_then(split) else {
                 // #22418: with the other number, the name can find no edge at all, where only one
                 // of the faces told apart by it meets the edge's other face; the pick then lies on
                 // the edge it is, clear of its ends.
@@ -49134,6 +49143,44 @@ mod blend_reference_hardening_tests {
         assert_eq!(named_body(&st, &edge_name, Vec3::new(10.0, 5.0, 10.0), &[]), None);
         // Pick lies directly on Body2's matching edge: resolves uniquely to Body2.
         assert_eq!(named_body(&st, &edge_name, on_b2, &[]), Some(1));
+    }
+
+    /// A body whose rim was split and moved off the pick is taken only when no other body answers to
+    /// the name and the pick lies on no edge (#44567).
+    #[test]
+    fn named_body_takes_a_moved_rim_only_when_nothing_else_answers() {
+        // A box whose top meets `sides` of its four sides, all pieces of one face.
+        let body = |name: &str, x: f64, sides: usize| {
+            let mut b = ModelBody::new(name.into(), kernel::box_solid(Vec3::new(x, 0., 0.), Vec3::new(x + 10., 10., 10.)).unwrap(), 1);
+            let mut names = vec![String::new(); 6];
+            let mut side = 0;
+            for face in b.body.faces(0.01).unwrap() {
+                let n = face.plane_normal.unwrap();
+                names[face.index] = if n.z > 0.9 {
+                    "F1:top".into()
+                } else if n.z < -0.9 {
+                    "F1:bottom".into()
+                } else {
+                    side += 1;
+                    if side <= sides { format!("F1:side:c1#{side}") } else { format!("F1:side:l{side}") }
+                };
+            }
+            b.names = crate::naming::NameCell::known(Arc::new(names));
+            b
+        };
+        let state = |bodies: Vec<ModelBody>| {
+            let mut st = ModelState::default();
+            st.bodies.extend(bodies);
+            st
+        };
+        let (name, off) = ("F1:side:c1|F1:top", Vec3::new(50., 5., 30.));
+        let (split, whole, plain) = (|x| body("Split", x, 4), |x| body("Whole", x, 1), |x| body("Plain", x, 0));
+        assert_eq!(named_body(&state(vec![plain(0.), split(100.)]), name, off, &[]), Some(1));
+        // The body that has the edge whole is taken, as before.
+        assert_eq!(named_body(&state(vec![split(100.), whole(0.)]), name, off, &[]), Some(1));
+        // Two copies with a moved rim, and a pick on another body's edge.
+        assert_eq!(named_body(&state(vec![split(100.), split(200.)]), name, off, &[]), None);
+        assert_eq!(named_body(&state(vec![plain(0.), split(100.)]), name, Vec3::new(5., 0., 10.), &[]), None);
     }
 
     #[test]
