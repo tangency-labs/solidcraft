@@ -387,6 +387,8 @@ pub struct PickList<'a> {
     /// A row's own turn in degrees, for a row that has one (a Frame Member's path line): shown in an angle box with
     /// a button that turns it another 90°.
     pub turn: Option<&'a dyn Fn(usize) -> Option<f64>>,
+    /// The turn's button flips the row's item half a turn (⇅: an Endplate Connector's plate), not a quarter.
+    pub flip: bool,
     /// How many rows show before the list scrolls; None: ten.
     pub rows: Option<u8>,
 }
@@ -855,8 +857,7 @@ pub enum Control<'a> {
         label: &'a str,
         bold: &'a mut bool,
         italic: &'a mut bool,
-        bold_enabled: bool,
-        names: [&'a str; 3],
+        names: [&'a str; 2],
     },
     TextAlignment {
         label: &'a str,
@@ -907,6 +908,13 @@ pub enum Control<'a> {
     Toggles {
         label: &'a str,
         items: Vec<(&'a str, &'a str, &'a mut bool)>,
+    },
+    /// Unlabelled segmented selector that spans the full form width (opt-in so existing
+    /// labelled/unlabelled `Field::segments` rows keep their standard control-column layout).
+    FullWidthSegments {
+        selected: &'a mut usize,
+        options: &'a [&'a str],
+        targets: &'a [&'a str],
     },
 }
 
@@ -983,6 +991,10 @@ pub fn validate(fields: &[Field<'_>]) -> Result<(), String> {
                 }
                 Element::Control(Control::MixedIcons { options, states, .. }) => same_length(field.id, options.len(), states.len(), "states")?,
                 Element::Control(Control::Actions { buttons }) => unique(buttons.iter().map(|button| button.0), field.id)?,
+                Element::Control(Control::FullWidthSegments { options, targets, .. }) if !targets.is_empty() => {
+                    same_length(field.id, options.len(), targets.len(), "targets")?;
+                    unique(targets.iter().copied(), field.id)?;
+                }
                 _ => {}
             }
             if !field.children().is_empty() {

@@ -158,6 +158,7 @@ const ANSWERED_ON_A_COPY: &[&str] = &[
     "file.export_3mf",
     "file.export_mjcf",
     "file.export_obj",
+    "file.export_parts",
     "file.export_sdf",
     "file.export_step",
     "file.export_stl",
@@ -167,6 +168,25 @@ const ANSWERED_ON_A_COPY: &[&str] = &[
     "frame.export_cope_dxf",
 ];
 
+/// Whether `id` is an export to a file its caller's folders (`scope`) don't let it write: it is
+/// refused, so it lands no part drag's release ([`crate::joint_drag::land`]).
+pub(crate) fn refused_export(id: &str, params: &Value, scope: Option<&solidcraft_engine::io::vfs::PathScope>) -> bool {
+    spec_id(id).is_some_and(|id| ANSWERED_ON_A_COPY.contains(&id))
+        && scope.zip(params.get("path").and_then(Value::as_str)).is_some_and(|(scope, path)| scope.check_new(path).is_err())
+}
+
+/// Whether `id`, answered on a copy, takes the design with the part where a release still computing
+/// puts it: an export that is not refused. `assembly.propagate` reads the designs on disk.
+fn takes_release(id: &str, params: &Value, scope: Option<&solidcraft_engine::io::vfs::PathScope>) -> bool {
+    ANSWERED_ON_A_COPY.contains(&id) && id != "assembly.propagate" && !refused_export(id, params, scope)
+}
+
+/// Whether `req` runs [`refused_export`].
+pub(crate) fn is_refused_export(req: &ControlRequest, scope: Option<&solidcraft_engine::io::vfs::PathScope>) -> bool {
+    matches!(req.method.as_str(), "engine.execute" | "command")
+        && executed(&req.params).is_some_and(|(id, params)| refused_export(id, &params, scope))
+}
+
 /// Commands that only read the design, which can take long on a large one (a measure of every
 /// body, an inspection that measures them, #4604; a clearance or interference check of every pair
 /// of bodies, minutes on an assembly of 150; exact hidden-line drawing views of a thousand-body
@@ -175,6 +195,7 @@ const ANSWERED_ON_A_COPY: &[&str] = &[
 /// ([`solidcraft_engine::control_pending::command_reads_only`]) left on the window thread is
 /// listed with why in `copy_read_audit_tests`: a new one is classed there or here.
 const READ_ON_A_COPY: &[&str] = &[
+    "annotation.graphics.read",
     "drawing.scene",
     "drawing.view.snapshot",
     "model.mesh",
@@ -182,6 +203,8 @@ const READ_ON_A_COPY: &[&str] = &[
     "model.faces",
     "model.select",
     "plugin.inspect",
+    // Reads and parses a DXF or SolidCraft file from disk, which can be large.
+    "frame.profile_file.inspect",
     // Compiles the package's component to check it: tens of seconds for a large importer.
     "plugin.check",
     "inspect.measure",
@@ -200,6 +223,7 @@ const READ_ON_A_COPY: &[&str] = &[
     "inspect.sweep_clearance",
     // Every face against every other, on each body.
     "inspect.machinability",
+    "inspect.undercuts",
     // The collisions of a motion study: the study plays on a copy, and the check of a slow pair
     // took the window thread minutes, so the window stopped answering and the app was closed
     // as not responding (#15333).
@@ -208,6 +232,13 @@ const READ_ON_A_COPY: &[&str] = &[
     // tab just opened, of a thousand joints and more among thousands of bodies.
     "joint.list",
     "joint.inspect",
+    // Sweeps, joint limit searches, motion plots and cable route checks play on a copy too: the
+    // same window-thread freeze as `motion.interference` when run live on a slow assembly.
+    // `joint.sweep` with `apply: true` modifies the design, and runs here ([`copy_read_for`]).
+    "joint.sweep",
+    "joint.find_limits",
+    "motion.plot",
+    "route.check",
     // Physical properties of a component or placement: every body of every placement (#8706).
     "component.properties",
     "occurrence.properties",
@@ -225,6 +256,8 @@ const READ_ON_A_COPY: &[&str] = &[
     "inspect.classify_points",
     // The same classification, then the closest point on every face, for each point asked.
     "inspect.distance_to_body",
+    // The nearest of every face to a point, then the values there.
+    "inspect.value_at",
     // Every hole of every body, and the screws fitted in them.
     "inspect.hole_stacks",
     "inspect.fastener_rationalize",
@@ -418,6 +451,14 @@ fn colours_faces(id: &str, params: &Value) -> bool {
     id == "inspect.compare" && params.get("color").is_some_and(|c| !matches!(c, Value::Null | Value::Bool(false)))
 }
 
+fn applies_sweep(id: &str, params: &Value) -> bool {
+    id == "joint.sweep" && params.get("apply").and_then(Value::as_bool) == Some(true)
+}
+
+fn changes_copy_read(id: &str, params: &Value) -> bool {
+    colours_faces(id, params) || applies_sweep(id, params)
+}
+
 /// A read-only command that can run on a copy right now for `session` (`drawing.scene` on an
 /// automatic drawing settles the live sheet cache, so deferred drawings stay on the window thread).
 pub(crate) fn copy_read_for(session: &solidcraft_engine::Session, req: &ControlRequest) -> Option<(&'static str, Value)> {
@@ -425,8 +466,9 @@ pub(crate) fn copy_read_for(session: &solidcraft_engine::Session, req: &ControlR
     if id == "drawing.scene" && !session.drawing("drawing.scene").is_ok_and(|d| d.updates == solidcraft_engine::doc::drawing::Updates::Automatic) {
         return None;
     }
-    // Colouring the regions' faces is an undo step: it must land in the window's design.
-    if colours_faces(id, &params) {
+    // Colouring the regions' faces or applying a joint sweep is an undo step: it must land in the
+    // window's design.
+    if changes_copy_read(id, &params) {
         return None;
     }
     Some((id, params))
@@ -458,10 +500,12 @@ fn copy_session_for_read(session: &solidcraft_engine::Session, id: &'static str)
             | "inspect.measure"
             | "inspect.check_body"
             | "inspect.machinability"
+            | "inspect.undercuts"
             | "inspect.center_of_mass"
             | "assembly.mass_properties"
             | "inspect.compare"
             | "inspect.classify_points"
+            | "inspect.value_at"
             | "inspect.hole_stacks"
             | "inspect.fastener_rationalize"
             | "inspect.minimum_radius"
@@ -567,6 +611,7 @@ const READ_ONLY_COMMANDS: &[&str] = &[
     "doc.info",
     "engine.commands",
     "engine.describe",
+    "annotation.graphics.read",
     "body.list",
     "body.topology",
     "browser.find",
@@ -1530,7 +1575,7 @@ fn reads_ahead(method: &str, p: &Value) -> Vec<(String, Value)> {
 /// only reads, or one of [`READ_ON_A_COPY`]) or a checkpoint taken.
 fn steady(command: &str, params: &Value) -> bool {
     spec_id(command).is_some_and(|id| {
-        !colours_faces(id, params)
+        !changes_copy_read(id, params)
             && (id == "edit.checkpoint"
                 || READ_ON_A_COPY.contains(&id)
                 || solidcraft_engine::control_pending::command_effect(id, params) == solidcraft_control::Effect::ReadsOnly)
@@ -1542,11 +1587,11 @@ fn steady(command: &str, params: &Value) -> bool {
 /// bodies keep their measure, [`measures_bodies`]), and `document.inspect` reports the design's
 /// history and file, which a copy has not; a drawing's scene and a plugin's inspection keep what
 /// they read on the window's session, and the parts' edges and faces are read where they show
-/// now. A coloured `inspect.compare` writes face appearances (an undo step), so only uncoloured
-/// compares answer ahead.
+/// now. A coloured `inspect.compare` writes face appearances and `joint.sweep` with `apply: true`
+/// moves the joints (an undo step), so only their read-only forms answer ahead.
 fn answered_ahead(id: &str, params: &Value) -> bool {
     READ_ON_A_COPY.contains(&id)
-        && !colours_faces(id, params)
+        && !changes_copy_read(id, params)
         && !matches!(
             id,
             "inspect.measure"
@@ -1559,6 +1604,7 @@ fn answered_ahead(id: &str, params: &Value) -> bool {
                 | "model.faces"
                 | "model.select"
                 | "inspect.machinability"
+                | "inspect.undercuts"
         )
 }
 
@@ -2177,7 +2223,7 @@ impl SolveApp {
         let Ok(level) = crate::control::request_param_check(&req.method, &req.params) else { return Some(req) };
         let writes_file = ANSWERED_ON_A_COPY.contains(&id);
         // A file has the part where a release still computing puts it.
-        if writes_file {
+        if takes_release(id, &params, scope.as_ref()) {
             crate::joint_drag::land(self);
         }
         let mut copy = copy_session_for_read(&self.session, id);
@@ -3416,7 +3462,9 @@ fn answer_on_a_copy_for(
     let Ok(level) = crate::control::request_param_check(&req.method, &req.params) else { return Some(req) };
     let writes_file = ANSWERED_ON_A_COPY.contains(&id);
     // A file has the part where a release still computing puts it.
-    if writes_file && let Err(e) = crate::joint_drag::land_behind(slot) {
+    if takes_release(id, &params, scope.as_ref())
+        && let Err(e) = crate::joint_drag::land_behind(slot)
+    {
         log::warn!("a dragged part went back: {e}");
     }
     let mut copy = copy_session_for_read(&slot.session, id);
@@ -3958,7 +4006,16 @@ mod tests {
         pose[3][0] += 50.0;
         s.drag_preview = Some(solidcraft_engine::DragPreview { design: s.doc.clone(), moves: [(id, pose)].into() });
         assert_ne!(placed(&s), at);
-        for read in ["model.edges", "model.faces", "model.select", "inspect.machinability", "inspect.center_of_mass", "assembly.mass_properties"] {
+        for read in [
+            "model.edges",
+            "model.faces",
+            "model.select",
+            "inspect.machinability",
+            "inspect.undercuts",
+            "inspect.center_of_mass",
+            "inspect.value_at",
+            "assembly.mass_properties",
+        ] {
             assert_eq!(placed(&copy_session_for_read(&s, read)), placed(&s), "{read}");
         }
     }
@@ -5828,5 +5885,46 @@ mod tests {
         h.app.run("edit.undo", json!({})).unwrap();
         assert_eq!(h.app.session.doc.links.len(), 1);
         assert!(h.app.session.world_state().unwrap().bodies.iter().any(|b| b.name == "ConcurrentBox"));
+    }
+
+    #[test]
+    fn read_only_joint_sweep_runs_ahead_while_apply_stays_on_window() {
+        let sweep_read = json!({"joint": "Rail", "from": 10, "to": 0, "step": 1});
+        let sweep_false = json!({"joint": "Rail", "from": 10, "to": 0, "step": 1, "apply": false});
+        let sweep_apply = json!({"joint": "Rail", "from": 10, "to": 0, "step": 1, "apply": true});
+        for params in [&sweep_read, &sweep_false] {
+            assert!(steady("joint.sweep", params), "{params}");
+            assert!(answered_ahead("joint.sweep", params), "{params}");
+        }
+        assert!(!steady("joint.sweep", &sweep_apply));
+        assert!(!answered_ahead("joint.sweep", &sweep_apply));
+        for (id, params) in [
+            ("joint.find_limits", json!({"joint": "Rail", "step": 1})),
+            ("motion.plot", json!({"study": "Push"})),
+            (
+                "route.check",
+                json!({"anchors": [{"occurrence": "A:1", "point": [10, 5, 5]}, {"occurrence": "B:1", "point": [20, 5, 5]}], "study": "Push", "samples": 4}),
+            ),
+        ] {
+            assert!(steady(id, &params), "{id}");
+            assert!(answered_ahead(id, &params), "{id}");
+        }
+        let read_batch = json!({"commands": [{"command": "joint.sweep", "params": sweep_read}]});
+        let read_ahead = reads_ahead("engine.batch", &read_batch);
+        assert_eq!(read_ahead.len(), 1, "{read_ahead:?}");
+        assert_eq!(read_ahead[0].0, "joint.sweep");
+        let false_batch = json!({"commands": [{"command": "joint.sweep", "params": sweep_false}]});
+        let false_ahead = reads_ahead("engine.batch", &false_batch);
+        assert_eq!(false_ahead.len(), 1, "{false_ahead:?}");
+        assert_eq!(false_ahead[0].0, "joint.sweep");
+        let applied_first = json!({"commands": [{"command": "joint.sweep", "params": sweep_apply}]});
+        assert!(reads_ahead("engine.batch", &applied_first).is_empty());
+        let applied_after = json!({"commands": [
+            {"command": "motion.plot", "params": {"study": "Push"}},
+            {"command": "joint.sweep", "params": sweep_apply},
+        ]});
+        let before_apply = reads_ahead("engine.batch", &applied_after);
+        assert_eq!(before_apply.len(), 1, "{before_apply:?}");
+        assert_eq!(before_apply[0].0, "motion.plot");
     }
 }

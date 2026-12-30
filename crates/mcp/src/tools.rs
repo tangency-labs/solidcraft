@@ -199,15 +199,21 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
             "find_commands",
             "Find commands",
             "Search SolidCraft's commands (sketch, solid, surface, sheet metal, assembly joints, parameters, file, view…) by \
-             words. Returns the best matches, each {id, label, input, types, doc}: `input` is its parameters as a short \
-             signature (`name?` optional, `a|b` the choices, `T[]` a list), `types` spells out each named type once, and \
-             `doc` is the start of its parameter notes (`detail: true` for all of them). Run one with call_command or as a \
-             batch step.",
+             words. Returns the best matches, each {id, label, input, types, doc} (or only `fields` if given): `input` is its \
+             parameters as a short signature (`name?` optional, `a|b` the choices, `T[]` a list), `types` spells out each named \
+             type once, and `doc` is the start of its parameter notes (`detail: true` for all of them). For one known command \
+             id, use `describe_command`. Run one with call_command or as a batch step.",
             object(
                 json!({
                     "query": string("Words to look for in command ids, labels and notes, e.g. \"fillet\", \"sketch circle\", \"revolute joint\""),
                     "limit": {"type": "integer", "minimum": 1, "maximum": crate::find::MAX_LIMIT, "description": "At most this many matches (default 5)"},
                     "detail": {"type": "boolean", "description": "Each match's full parameter notes (default false)"},
+                    "fields": {
+                        "type": "array",
+                        "items": {"type": "string", "enum": crate::find::ALLOWED_FIELDS},
+                        "minItems": 1,
+                        "description": "Fields to keep in each match (default: all present). Allowed: id, label, planned, input, types, doc"
+                    },
                 }),
                 &["query"],
             ),
@@ -332,6 +338,8 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                     "source": string("The TypeScript program"),
                     "dry_run": {"type": "boolean", "description": "Measure every step, then put the design back unless someone else changed it meanwhile (rollback_refused); no files written (default false)"},
                     "rollback": {"type": "boolean", "description": "Go back to the start when the script fails (default true)"},
+                    "rollback_on_read_error": {"type": "boolean", "description": "Roll back prior edits when a pure read-only step fails (default true; pass false to keep valid edits after a trailing inspect.* error)"},
+                    "steps": {"type": "boolean", "description": "List every step (default true); false lists only steps with a problem or warning; all are still checked, unless `deltas` is false"},
                     "deltas": {"type": "boolean", "description": "A delta per step (default true)"},
                     "allow_invalid": {"type": "boolean", "description": "Carry on past a step that leaves the design invalid (default false)"},
                     "report": {"type": "boolean", "description": "Add batch's `report` of what changed (default false)"},
@@ -360,7 +368,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                     "limit": {"type": "integer"},
                     "offset": {"type": "integer"},
                     "items": {"type": "array", "items": {"type": "object"}, "description": "One or two selections to measure instead of bodies, e.g. {\"type\": \"face\", \"body\": \"Body1\", \"index\": 3, \"point\": [x,y,z]}; or 3 to 64 round edges or hole faces with parallel axes, for the spacing along a row or round a bolt circle (gaps, span, pitch, pitch-circle diameter)"},
-                    "summary": {"type": "boolean", "description": "Per body only name, volume_mm3, bbox {min, max}, faces and closed, and total.volume_mm3 (default false: the full reply)"},
+                    "summary": {"type": "boolean", "description": "Per body only name, volume_mm3, bbox {min, max}, faces and closed, plus total.volume_mm3 and total.bbox (default false: the full reply)"},
                     "within": {"type": "object", "properties": {
                         "min": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
                         "max": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3}
@@ -629,6 +637,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                     "render_setup": string("usd: the saved render setup whose image textures a .usdz package holds (default: none)"),
                     "purpose": {"type": "string", "enum": ["interchange", "distribution"], "description": "usd: what the file is for: interchange (exact shapes beside meshes, for CAD) or distribution (meshes only with the pictures shown on the model, a grey material on each body with no colour and Y up, for viewers such as AR Quick Look on an iPhone, and game engines; Z up with physics); exact_brep and images override it (default interchange)"},
                     "exact_brep": {"type": "boolean", "description": "usd: write each body's exact shape beside its mesh (default: true for interchange, false for distribution)"},
+                    "base_frame": string("usd physics: a joint origin on a part placed in the design itself; that part's link is written about the origin's point, its axes kept (default: the part's own frame)"),
                     "self_collision": {"type": "boolean", "description": "usd physics: whether an articulation's links collide with each other (default: not written, the simulator decides)"},
                     "floating_base": {"type": "boolean", "description": "usd physics: leave grounded parts free, not fixed to the world; the articulation stays rooted there (default false)"},
                     "physics_scene": {"type": "boolean", "description": "usd physics: write a physics scene (default true)"},
@@ -846,9 +855,10 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
             "Reset an Assistant conversation",
             "Reset the built-in Assistant of a design tab to a fresh zero-context conversation: stops any running turn, declines pending \
              approvals and clears the conversation history, evicted cursor and queued prompts, while leaving the person's unsent composer \
-             draft and the design's geometry and undo history untouched. When `agent` is given (an agent id or display name from the \
-             configured agents), switches that tab's selected agent profile to it (refusing unknown names with the available list). \
-             Returns `{document, reset: true, agent, ...}`. A lost reply is never sent again by this server. External MCP clients only; \
+             draft and the design's geometry and undo history untouched, except that a script or batch it stops halfway is undone, or \
+             keeps its steps when the design was changed in the meantime; the new conversation says which. When `agent` is given (an \
+             agent id or display name from the configured agents), switches that tab's selected agent profile to it (refusing unknown \
+             names with the available list). Returns `{document, reset: true, agent, ...}`. A lost reply is never sent again by this server. External MCP clients only; \
              not available in the in-app Assistant. Needs the desktop app: headless returns an error.",
             object(
                 json!({
@@ -987,7 +997,9 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
         tool(
             "new_design",
             "New design",
-            "Start a new, empty design (unsaved changes to the current one are discarded). With `new_tab: true` in the desktop app it opens in a \
+            "Start a new, empty design. In the desktop app a current design with unsaved changes stays open: the new one opens beside it in \
+             a tab of its own, and `kept_open` in the reply names the one left open. Without the app there is one design, and its unsaved \
+             changes are discarded. With `new_tab: true` in the desktop app it opens in a \
              tab of its own and the current design stays open; this client's later calls that name no `document` act on the new design, \
              even when another client or the person shows another tab, until this client turns to another tab, and `document_id` in the reply \
              names it (`document.list` and `document.activate` list and switch between the open designs, through `execute`).",
@@ -1003,7 +1015,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
         tool(
             "open",
             "Open a design",
-            "Open a .sc design file (or a .solidcraft one from an earlier release), a STEP file (.step/.stp, or packed as .stpZ or .step.gz: a new design whose bodies come from the file, as an \
+            "Open a .sc design file (or a .solidcraft one from an earlier release), a STEP file (.step/.stp, packed as .stpZ or .step.gz, or a STEP XML assembly .stpx with its part files in its folder: a new design whose bodies come from the file, as an \
              Import base feature in a component named after the file; an assembly's parts become nested components) or a \
              mesh (.3mf/.stl/.obj/.glb/.gltf: mesh bodies in such a component; a glTF file's nodes become nested components and its \
              materials appearances) or a KiCad board (.kicad_pcb, or the project's .kicad_pro: a new design with the board as a solid, its copper, \
@@ -1023,7 +1035,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
              folders is refused with the folder named, and the user allows it with `--allow-path`.",
             object(
                 open_properties(json!({
-                    "path": string("Path to a .sc (or .solidcraft), .step/.stp (or packed: .stpZ, .step.gz), .3mf, .stl, .obj, .glb, .gltf, OpenUSD (.usd, .usda, .usdc, .usdz) or KiCad board (.kicad_pcb, or the project's .kicad_pro) file"),
+                    "path": string("Path to a .sc (or .solidcraft), .step/.stp (or packed: .stpZ, .step.gz), .stpx, .3mf, .stl, .obj, .glb, .gltf, OpenUSD (.usd, .usda, .usdc, .usdz) or KiCad board (.kicad_pcb, or the project's .kicad_pro) file"),
                     "up": {"type": "string", "enum": ["z", "y"], "description": "STEP, glTF and OpenUSD only. z keeps the file's axes; y: the file has Y up, so its bodies are turned to stand Z up. Default: z for STEP, y for glTF, the stage's own up axis for OpenUSD"},
                     "geometry": {"type": "string", "enum": ["meshes", "exact"], "description": "OpenUSD only. meshes (default): its meshes as mesh bodies; exact: its exact B-rep where it has one as B-rep bodies of an Import feature, and only its meshes with no B-rep as mesh bodies"},
                     "new_tab": {"type": "boolean", "description": "Open the file in a tab of its own, after the active one, and show it, even when the active design is empty, so the design that was open stays open. Desktop app only. Default: false: a design that is not empty is kept in its tab and the file gets one, an empty one is replaced"},
@@ -1105,6 +1117,7 @@ pub(crate) fn is_document_targeted_tool(name: &str) -> bool {
             | "checkpoint"
             | "restore_checkpoint"
             | "save"
+            | "new_design"
     )
 }
 
@@ -1350,52 +1363,129 @@ pub fn call_tool_with(b: &mut dyn Backend, name: &str, args: &Value, opts: Optio
 /// [`Backend`] wrapper injecting a `document` tab selector into design/view control requests.
 struct DocumentScopedBackend<'a> {
     inner: &'a mut dyn Backend,
-    /// The design each request names: the one the call named, or the id it got since.
+    /// The design each request names: the one the call named, or the id it got since. None while
+    /// it is null: the requests act on the design shown.
     document: Value,
     /// What the call named.
     named: Value,
+    /// Whether a reply gave the design another id during the call.
+    moved: bool,
+    /// What the app says of the first design it left open with its unsaved changes to start another
+    /// one beside it (`kept_open`).
+    beside: Option<Value>,
+    /// Whether this server takes the steps back itself. That can't close a design the app opened, so
+    /// a step that would open one beside unsaved work is not run.
+    takes_back: bool,
 }
 
-/// Whether command `id` reads a design from a file in the place of the one it runs on, in the same
-/// tab. The design then has another id, which the reply names (`document_id`).
-pub(crate) fn rereads_design(id: &str) -> bool {
-    solidcraft_engine::find_command(id).is_some_and(|spec| matches!(spec.id, "file.revert_saved" | "doc.recover"))
+/// Whether command `id` with `params` puts another design in the place of the one it runs on, in the
+/// same tab. The design there then has another id, which the reply names (`document_id`).
+pub(crate) fn rereads_design(id: &str, params: Option<&Value>) -> bool {
+    solidcraft_engine::find_command(id).is_some_and(|spec| match spec.id {
+        "file.revert_saved" | "doc.recover" => true,
+        "file.new" => !command_turns_tab(spec.id, params),
+        _ => false,
+    })
+}
+
+/// Why `step` (`{command, params}`) is not run where this server would have to take it back itself:
+/// the app would open its new design beside the one it runs on (`document`, or the one in front),
+/// which has unsaved changes.
+fn opens_beside(b: &mut dyn Backend, step: &Value, document: &Value) -> Option<String> {
+    if !b.has_ui() {
+        return None;
+    }
+    let id = solidcraft_engine::find_command(step.get("command").or_else(|| step.get("id"))?.as_str()?)?.id;
+    if !matches!(id, "file.new" | "doc.recover") || step["params"]["new_tab"] == true {
+        return None;
+    }
+    let mut info = json!({"command": "doc.info", "params": {}});
+    if !document.is_null() {
+        info["document"] = document.clone();
+    }
+    let unsaved = b.call("engine.execute", info).is_ok_and(|info| info["unsaved"] == true);
+    unsaved.then(|| {
+        format!(
+            "not run: `{id}` would open a design beside the one with unsaved changes, and this call could not close it again when it is \
+             taken back; send `{id}` on its own first, then the other steps"
+        )
+    })
 }
 
 impl DocumentScopedBackend<'_> {
+    /// When `reply` says that the app started a design beside one with unsaved changes: what
+    /// follows names the new design, which the person may turn away from.
+    fn follow_beside(&mut self, reply: &Value) {
+        let (Some(kept), Some(id)) = (reply.get("kept_open").filter(|kept| kept.is_object()), reply.get("document_id").filter(|id| id.is_string()))
+        else {
+            return;
+        };
+        self.beside.get_or_insert_with(|| kept.clone());
+        self.document = id.clone();
+        self.moved = true;
+    }
+
     /// After command `id` was answered with `reply`: what follows names the design by the id it has
     /// now. Going back to a checkpoint made before a revert gives the design its old id again.
-    fn follow(&mut self, id: &str, reply: &Value) {
-        if rereads_design(id) {
-            if let Some(design) = reply.get("document_id").and_then(Value::as_str) {
-                self.document = json!(design);
-            }
-        } else if self.document != self.named
-            && solidcraft_engine::find_command(id).is_some_and(|spec| spec.id == "edit.restore_checkpoint")
+    fn follow(&mut self, id: &str, params: Option<&Value>, reply: &Value) {
+        let restores = solidcraft_engine::find_command(id).is_some_and(|spec| spec.id == "edit.restore_checkpoint");
+        if !restores && !rereads_design(id, params) {
+            return;
+        }
+        if let Some(design) = reply.get("document_id").and_then(Value::as_str) {
+            self.moved |= !restores || self.document != *design;
+            self.document = json!(design);
+        } else if restores
+            && self.document != self.named
+            // An app that doesn't name the design it went back to.
             && self.inner.call("document.revision", json!({"document": self.document})).is_err()
         {
             self.document = self.named.clone();
         }
     }
 
-    /// Say in `result` which id the design has now, when the call left it with another one.
+    /// Name in the reply `o` the design as it is now, and the one left open beside it.
+    fn name_design(&self, o: &mut Map<String, Value>) {
+        o.entry("document_id").or_insert_with(|| self.document.clone());
+        if let Some(kept) = &self.beside {
+            o.entry("kept_open").or_insert_with(|| kept.clone());
+        }
+    }
+
+    /// Say in `result` which id the design has now, when a reply gave it one during the call, and which
+    /// design was left open beside it.
     fn say_design(&self, result: &mut Value, opts: Options) {
-        if self.document == self.named {
+        if !self.moved {
             return;
         }
-        let Some(text) = result.pointer_mut("/content/0/text") else { return };
-        let Some(mut reply) = text.as_str().and_then(|t| serde_json::from_str::<Value>(t).ok()) else { return };
-        if let Some(o) = reply.as_object_mut()
-            && !o.contains_key("document_id")
-        {
-            o.insert("document_id".into(), self.document.clone());
-            *text = json!(opts.json_text(&reply));
+        // A note (an `expect` that did not match) can stand before the reply.
+        let texts = result.get_mut("content").and_then(Value::as_array_mut).into_iter().flatten().filter_map(|c| c.get_mut("text"));
+        for text in texts {
+            let Some(mut reply) = text.as_str().and_then(|t| serde_json::from_str::<Value>(t).ok()) else { continue };
+            let Some(o) = reply.as_object_mut() else { continue };
+            let names_it = o.contains_key("document_id");
+            self.name_design(o);
+            if !names_it {
+                *text = json!(opts.json_text(&reply));
+            }
+            return;
         }
     }
 }
 
 impl Backend for DocumentScopedBackend<'_> {
     fn call(&mut self, method: &str, mut params: Value) -> Result<Value, String> {
+        if self.takes_back
+            && method == "engine.execute"
+            && let Some(why) = opens_beside(self.inner, &params, &self.document)
+        {
+            return Err(why);
+        }
+        if self.document.is_null() {
+            let reply = self.inner.call(method, params)?;
+            self.follow_beside(&reply);
+            return Ok(reply);
+        }
         if matches!(
             method,
             "engine.execute"
@@ -1414,31 +1504,32 @@ impl Backend for DocumentScopedBackend<'_> {
         {
             o.entry("document").or_insert_with(|| self.document.clone());
         }
-        let command = params.get("command").and_then(Value::as_str).map(str::to_owned);
+        let command = params.get("command").and_then(Value::as_str).map(|id| (id.to_owned(), params.get("params").cloned()));
         let reply = self.inner.call(method, params)?;
-        if let Some(id) = command {
-            self.follow(&id, &reply);
+        self.follow_beside(&reply);
+        if let Some((id, params)) = command {
+            self.follow(&id, params.as_ref(), &reply);
         }
         Ok(reply)
     }
 
     fn call_batch(&mut self, mut params: Value) -> Result<Value, crate::backend::BatchCallError> {
-        if let Some(o) = params.as_object_mut() {
+        if let Some(o) = params.as_object_mut().filter(|_| !self.document.is_null()) {
             o.entry("document").or_insert_with(|| self.document.clone());
         }
-        let commands: Vec<Option<String>> = params["commands"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|step| step.get("command").or_else(|| step.get("id")).and_then(Value::as_str).map(str::to_owned))
-            .collect();
+        let steps = params["commands"].as_array().cloned().unwrap_or_default();
         let reply = self.inner.call_batch(params)?;
-        if reply["rolled_back"] != true {
-            for (id, result) in commands.iter().zip(reply["results"].as_array().into_iter().flatten()) {
-                if let Some(id) = id.as_deref().filter(|id| rereads_design(id)) {
-                    self.follow(id, result);
+        // Taken back, or run on a copy: the design is the one it was.
+        if reply["rolled_back"] != true && reply["discarded"] != true {
+            let named = !self.document.is_null();
+            for (step, result) in steps.iter().zip(reply["results"].as_array().into_iter().flatten()).filter(|_| named) {
+                let params = step.get("params");
+                if let Some(id) = step.get("command").or_else(|| step.get("id")).and_then(Value::as_str) {
+                    self.follow(id, params, result);
                 }
             }
+            // The app ran the whole batch in the new design.
+            self.follow_beside(&reply);
         }
         Ok(reply)
     }
@@ -1500,8 +1591,10 @@ impl Backend for DocumentScopedBackend<'_> {
         self.inner.set_cancel_flag(cancel);
     }
 
+    /// The design this call names, not the one the app shows: a checkpoint's bookmark, a rollback
+    /// and a picture's restore go by its id and revision.
     fn design_state(&mut self) -> Option<crate::backend::DesignState> {
-        self.inner.design_state()
+        self.inner.design_state_of(&self.document)
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1513,8 +1606,12 @@ impl Backend for DocumentScopedBackend<'_> {
         self.inner.disconnect();
     }
 
+    /// In the design this call names, whose checkpoint ids and revision the restore goes by.
     fn take_internal_checkpoint(&mut self) -> Option<u64> {
-        self.inner.take_internal_checkpoint()
+        if self.inner.in_process() {
+            return self.inner.take_internal_checkpoint();
+        }
+        crate::backend::held_checkpoint_by(|request| self.call("engine.execute", request))
     }
 
     fn save_camera(&mut self) -> Option<Value> {
@@ -1548,6 +1645,8 @@ pub fn call_tool_with_context(b: &mut dyn Backend, name: &str, args: &Value, opt
     let args = read.as_ref().unwrap_or(args);
     let empty = Map::new();
     let a = args.as_object().unwrap_or(&empty);
+    // A script's steps come one by one, and what they did is taken back from here.
+    let takes_back = name == "run_script" && (a.get("rollback") != Some(&json!(false)) || a.get("dry_run") == Some(&json!(true)));
     if let Some(doc) = a.get("document").filter(|v| !v.is_null())
         && !matches!(name, "assistant_read" | "assistant_wait" | "assistant_send" | "assistant_stop" | "assistant_reset")
     {
@@ -1567,7 +1666,15 @@ pub fn call_tool_with_context(b: &mut dyn Backend, name: &str, args: &Value, opt
             );
         }
         let target = if matches!(name, "batch" | "run_script") { if let Some(active) = b.batch_backend() { active } else { b } } else { b };
-        let mut scoped = DocumentScopedBackend { inner: target, document: doc.clone(), named: doc.clone() };
+        let mut scoped = DocumentScopedBackend { inner: target, document: doc.clone(), named: doc.clone(), moved: false, beside: None, takes_back };
+        let mut result = call_tool_inner(&mut scoped, name, args, a, opts, ctx);
+        scoped.say_design(&mut result, opts);
+        return with_lost_projection_hint(result);
+    }
+    // Steps after a new design are for that one, also where the call names none.
+    if matches!(name, "batch" | "run_script") {
+        let target = if let Some(active) = b.batch_backend() { active } else { b };
+        let mut scoped = DocumentScopedBackend { inner: target, document: Value::Null, named: Value::Null, moved: false, beside: None, takes_back };
         let mut result = call_tool_inner(&mut scoped, name, args, a, opts, ctx);
         scoped.say_design(&mut result, opts);
         return with_lost_projection_hint(result);
@@ -2197,6 +2304,22 @@ pub(crate) fn enrich_command_error(command: &str, params: &Value, error: String)
         }
         _ => {}
     }
+    if error.contains("unknown key ")
+        && !error.contains("has an unknown key ")
+        && !error.contains("valid keys:")
+        && let Some(contract) = solidcraft_engine::find_command(command).and_then(|spec| spec.contract)
+    {
+        let keys = solidcraft_engine::schema::schema_keys(&contract.input_schema().to_value());
+        if !keys.is_empty() {
+            let shown: Vec<&str> = keys.iter().take(20).map(String::as_str).collect();
+            let extra = keys.len().saturating_sub(shown.len());
+            return if extra > 0 {
+                format!("{error}; valid keys: {}, ... (+{extra} more)", shown.join(", "))
+            } else {
+                format!("{error}; valid keys: {}", shown.join(", "))
+            };
+        }
+    }
     error
 }
 
@@ -2528,8 +2651,15 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Map<String, Value>) -> Result<V
             if let Some(items) = a.get("items") {
                 return exec(b, "inspect.measure", measure_items_params(a, items));
             }
-            let m = exec(b, "inspect.measure", measure_params(a))?;
-            Ok(if measure_summary_wanted(a) { measure_summary(m) } else { m })
+            let want_summary = measure_summary_wanted(a);
+            let mut params = measure_params(a);
+            let target = if let Some(active) = b.batch_backend() { active } else { b };
+            if want_summary && target.in_process() {
+                params["summary"] = json!(true);
+                return exec(target, "inspect.measure", params);
+            }
+            let m = exec(target, "inspect.measure", params)?;
+            Ok(if want_summary { measure_summary(m) } else { m })
         }
         "body_topology" => {
             let p = pick(a, &["body"]);
@@ -2643,6 +2773,7 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Map<String, Value>) -> Result<V
                     "follower_margin",
                     "link_names",
                     "self_collision",
+                    "base_frame",
                     "tendons",
                 ],
             ),
@@ -3077,6 +3208,7 @@ fn batch_step(step: &Value) -> Result<(String, Value, Option<Narrow>), String> {
                     "follower_margin",
                     "link_names",
                     "self_collision",
+                    "base_frame",
                     "tendons",
                 ],
             ),
@@ -3542,10 +3674,14 @@ impl Undo {
         }
     }
 
-    /// The batch went through: forget the checkpoint.
-    pub(crate) fn finish(self, b: &mut dyn Backend) {
-        if let Undo::Checkpoint(id) = self {
-            let _ = exec(b, "edit.restore_checkpoint", json!({"checkpoint": id, "forget": true}));
+    /// The batch went through: forget the checkpoint. `reply` names the recovery copies its steps
+    /// discarded that are still there.
+    pub(crate) fn finish(self, b: &mut dyn Backend, reply: &mut Value) {
+        if let Undo::Checkpoint(id) = self
+            && let Ok(forgotten) = exec(b, "edit.restore_checkpoint", json!({"checkpoint": id, "forget": true}))
+            && let Some(kept) = forgotten.get("recovery_kept")
+        {
+            reply["recovery_kept"] = kept.clone();
         }
     }
 }
@@ -3596,6 +3732,7 @@ pub(crate) fn dry_run_refusal(id: &str, params: Option<&Value>) -> Option<String
             | "file.export_step"
             | "file.export_stl"
             | "file.export_3mf"
+            | "file.export_parts"
             | "file.export_obj"
             | "file.export_urdf"
             | "file.export_urdf_options"
@@ -4108,6 +4245,12 @@ fn batch_run(
         }
         return preflight_refusal(refusal, steps, rollback, dry_run);
     }
+    // Taken back from here, not by the app.
+    if (dry_run && (expect.is_some() || report) || (dry_run || rollback) && !one_request)
+        && let Some(why) = steps.first().and_then(|step| opens_beside(b, step, a.get("document").unwrap_or(&Value::Null)))
+    {
+        return BatchOutcome::err(Value::String(format!("batch: {why}")));
+    }
     // What the steps leave, for a rollback that takes back no one else's change.
     let mut own = OwnSteps::default();
     let dry_checkpoint = if dry_run {
@@ -4266,6 +4409,17 @@ fn batch_run(
     // The kernel's share can only be measured where the commands run: in this process.
     let profile = profile && b.in_process();
     let total = steps.len() as f64;
+    // A step that turns to a design names it for the steps after it: the user can turn to another
+    // one between two steps.
+    let unnamed = a.get("document").is_none_or(Value::is_null);
+    let b = &mut DocumentScopedBackend {
+        inner: b,
+        document: Value::Null,
+        named: Value::Null,
+        moved: false,
+        beside: None,
+        takes_back: rollback || dry_run,
+    };
     // With `delta`, the design as the last step left it: the next step's "before".
     let mut last: Option<crate::step_delta::Snapshot> = None;
     // With `coalesce_parameters`, each run of plain parameter edits as one edit (#5822); a run
@@ -4328,6 +4482,11 @@ fn batch_run(
             }
             match r {
                 Ok(v) => {
+                    if switches && unnamed && !b.in_process() && !command.is_some_and(|id| rereads_design(id, Some(&params))) {
+                        // Without a name in the reply, the steps go to the design shown.
+                        b.document = v.get("document_id").filter(|id| id.is_string()).cloned().unwrap_or_default();
+                        b.named = b.document.clone();
+                    }
                     if watch.is_none() {
                         // A step with no delta may still change the design (`edit.undo` keeps no
                         // undo step), or switch to another one: the next delta reads it afresh.
@@ -4411,7 +4570,10 @@ fn batch_run(
         note_failing(b, failures, &mut reply);
     }
     crate::batch_report::attach(b, before.as_ref(), &mut reply);
-    start.finish(b);
+    start.finish(b, &mut reply);
+    if let Some(o) = reply.as_object_mut().filter(|_| b.beside.is_some()) {
+        b.name_design(o);
+    }
     BatchOutcome::ok(reply)
 }
 
@@ -4562,10 +4724,16 @@ fn batch_reply(r: &Value, len: usize, rollback: bool, verbose: bool, narrow: &dy
     };
     // The app timed the steps where they ran, and names the features its batch left failing.
     if let Some(o) = reply.as_object_mut() {
-        for k in ["timings", "total_ms"] {
+        for k in ["timings", "total_ms", "document_id", "kept_open"] {
             if let Some(v) = r.get(k).filter(|v| !v.is_null()) {
                 o.insert(k.into(), v.clone());
             }
+        }
+        // Why the design a batch opened beside another one was not taken back.
+        if o.contains_key("kept_open")
+            && let Some(note) = r.get("note")
+        {
+            o.insert("note".into(), note.clone());
         }
         if !error && let Some(v) = r.get("failing").filter(|v| v.as_array().is_some_and(|list| !list.is_empty())) {
             o.insert("failing".into(), v.clone());
@@ -4598,10 +4766,15 @@ pub(crate) fn measure_summary(v: Value) -> Value {
             Value::Object(s)
         })
         .collect();
+    let mut total = Map::new();
+    total.insert("volume_mm3".into(), o.get("total").and_then(|t| t.get("volume_mm3")).cloned().unwrap_or(Value::Null));
+    if let Some(bbox) = o.get("total").and_then(|t| t.get("bbox")).filter(|b| !b.is_null()) {
+        total.insert("bbox".into(), bbox.clone());
+    }
     let mut out = json!({
         "body_count": o.get("body_count").cloned().unwrap_or_else(|| json!(bodies.len())),
         "bodies": bodies,
-        "total": {"volume_mm3": o.get("total").and_then(|t| t.get("volume_mm3")).cloned().unwrap_or(Value::Null)},
+        "total": Value::Object(total),
     });
     for key in ["offset", "truncated", "warnings"] {
         if let Some(val) = o.get(key) {
@@ -5135,13 +5308,16 @@ pub(crate) fn capture_model_png(b: &mut dyn Backend, a: &Map<String, Value>) -> 
 /// agent sees the picture, and no command reply carries it as text.
 fn compare_picture(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options) -> Value {
     let n = SHOT.fetch_add(1, Ordering::Relaxed);
-    let dir = crate::scratch_dir().unwrap_or_else(vfs::temp_dir);
-    let path = dir.join(format!("compare-{n}.png")).to_string_lossy().to_string();
+    let scratch = match crate::ScratchPicture::new(&format!("compare-{n}")) {
+        Ok(p) => p,
+        Err(e) => return text_result(&Value::String(e), true, opts),
+    };
+    let path = scratch.path();
     let mut params = pick(a, &["reference", "view", "camera", "bodies", "crop_px", "crop_fraction", "part_fills_crop", "fit", "rows"]);
     params["overlay"] = json!(path);
     let ran = exec(b, "inspect.compare_picture", params);
-    let png = vfs::read(&path, MAX_IMAGE_BYTES);
-    let _ = vfs::remove(&path);
+    let png = vfs::read(path, MAX_IMAGE_BYTES).map_err(|e| format!("{path}: {e} (is the app on another machine?)"));
+    scratch.done(ran.as_ref().err().map(String::as_str));
     match ran {
         Ok(mut info) => {
             if let Some(obj) = info.as_object_mut() {
@@ -5150,7 +5326,7 @@ fn compare_picture(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options) -
             match png {
                 Ok(png) => solidcraft_mcp_server::image_result(&png, "image/png", info.to_string()),
                 Err(e) => {
-                    info["overlay_error"] = json!(format!("{path}: {e} (is the app on another machine?)"));
+                    info["overlay_error"] = json!(e);
                     json!({"content": [{"type": "text", "text": info.to_string()}]})
                 }
             }
@@ -5189,6 +5365,17 @@ impl ReadBack {
 }
 
 fn capture(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<(Vec<u8>, Value), String> {
+    if let Some(path) = str_arg(a, "path").filter(|p| !p.trim().is_empty()) {
+        return capture_to(b, a, path, true);
+    }
+    let scratch = crate::ScratchPicture::new(&format!("shot-{}", SHOT.fetch_add(1, Ordering::Relaxed)))?;
+    let captured = capture_to(b, a, scratch.path(), false);
+    scratch.done(captured.as_ref().err().map(String::as_str));
+    captured
+}
+
+/// [`capture`] through the file `path`, which the reply names when the caller keeps it.
+fn capture_to(b: &mut dyn Backend, a: &Map<String, Value>, path: &str, keep: bool) -> Result<(Vec<u8>, Value), String> {
     // Reject degree-valued FOV upfront with a clear radians suggestion instead of a generic camera failure.
     if let Some(fov) = a.get("camera").and_then(|c| c.get("fov")).and_then(Value::as_f64)
         && (!fov.is_finite() || !(0.0..std::f64::consts::PI).contains(&fov))
@@ -5255,13 +5442,7 @@ fn capture(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<(Vec<u8>, Valu
     if a.get("fit").and_then(Value::as_bool) == Some(true) && !str_arg(a, "view").is_some_and(|v| VIEWS.contains(&v) && v != "home") {
         b.call("ui.view", json!({"view": "fit"}))?;
     }
-    let keep = str_arg(a, "path").filter(|p| !p.trim().is_empty()).map(str::to_string);
-    let path = keep.clone().unwrap_or_else(|| {
-        let n = SHOT.fetch_add(1, Ordering::Relaxed);
-        let dir = crate::scratch_dir().unwrap_or_else(vfs::temp_dir);
-        dir.join(format!("shot-{n}.png")).to_string_lossy().to_string()
-    });
-    let back = ReadBack::before_writing(b, &path);
+    let back = ReadBack::before_writing(b, path);
     let size = |k: &str, d: u64| a.get(k).and_then(Value::as_u64).unwrap_or(d).clamp(16, 4096);
     let render = |b: &mut dyn Backend| {
         let mut params = json!({"path": path, "width": size("width", 960), "height": size("height", 600)});
@@ -5302,8 +5483,8 @@ fn capture(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<(Vec<u8>, Valu
     } else {
         (render(b)?, "model")
     };
-    let read = back
-        .run(|| vfs::read(&path, MAX_IMAGE_BYTES))
+    let png = back
+        .run(|| vfs::read(path, MAX_IMAGE_BYTES))
         .map_err(|e| format!("{path}: {e} (is the app on another machine?)"))
         // The path may name another file here than it does for an app on another machine, so
         // outside this server's folders only a picture is handed over. In them the app may have
@@ -5314,17 +5495,13 @@ fn capture(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<(Vec<u8>, Valu
             } else {
                 Err(format!("{path}: not a PNG picture (is the app on another machine?)"))
             }
-        });
-    if keep.is_none() {
-        let _ = vfs::remove(&path);
-    }
-    let png = read?;
+        })?;
     let (w, h) = match source {
         "model" => (json!(size("width", 960)), json!(size("height", 600))),
         _ => (info.get("width").cloned().unwrap_or(Value::Null), info.get("height").cloned().unwrap_or(Value::Null)),
     };
     let bytes = png.len();
-    let mut reply = json!({"source": source, "path": keep, "width": w, "height": h, "bytes": bytes});
+    let mut reply = json!({"source": source, "path": keep.then_some(path), "width": w, "height": h, "bytes": bytes});
     if let Some(why) = fallback {
         reply["fallback"] = json!(format!("the window gave no picture ({why}); this is a model render"));
     }
