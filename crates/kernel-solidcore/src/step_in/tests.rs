@@ -16707,12 +16707,13 @@ fn a_shallow_cone_stays_a_cone_whatever_accuracy_its_file_states() {
 
 /// A plate whose corners lie up to 0.004 mm off its faces, one short edge written as a spline: the
 /// boundary of the face beside it crosses itself however finely it is sampled, so its display is
-/// filled leniently (#44268). That face asked for more nodes on the edges it crosses at, which took
-/// them to 7205 and 5204 nodes and the import to 94 s, and was then left out. The volume is the
-/// file's own, as 0.60 to 0.69 read it.
+/// filled leniently (#44268). The faces on both sides of it put a node each on its edges, and with
+/// those its crossings asked for more, which took two edges to 7205 and 5204 nodes and the import
+/// to 94 s, and the face was then left out. It keeps its fill, on its edges' nodes as they are at
+/// the end. The volume is the file's own, as 0.60 to 0.69 read it.
 #[test]
 fn a_face_that_crosses_itself_is_displayed_without_thousands_of_nodes() {
-    let imp = step_import(include_str!("../../../../tests/step-regressions/plate_spline_edge_crosses_its_faces.step")).unwrap();
+    let imp = step_import(include_str!("../../tests/fixtures/plate-spline-edge-crosses-its-faces.step")).unwrap();
     assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
     let part = &imp.bodies[0].body;
     assert!(imp.bodies[0].closed, "{:?}", imp.warnings);
