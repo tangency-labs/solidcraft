@@ -1,1 +1,0 @@
-blend: a fillet on the rim of a recess with flat walls, wider than the flat strip beside it, was refused and now builds (#42295)

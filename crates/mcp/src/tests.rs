@@ -136,6 +136,35 @@ fn a_headless_server_holds_work_while_its_design_is_not_saved() {
 /// the path is spelled for that file: with `.` in it, and on Windows with `/` for `\` or in other
 /// letter case, as the desktop app finds an open tab by path.
 #[test]
+fn a_headless_picture_never_takes_a_designs_place() {
+    use crate::Backend;
+    let dir = std::env::temp_dir().join(format!("solidcraft-mcp-render-design-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let design = dir.join("part.sc");
+    std::fs::write(&design, b"the design").unwrap();
+    let mut h = Headless::new(app_session());
+    let refused = h.call("ui.render", json!({"path": design.to_str().unwrap(), "width": 64, "height": 48})).unwrap_err();
+    assert!(refused.contains("would replace it"), "{refused}");
+    assert_eq!(std::fs::read(&design).unwrap(), b"the design");
+    // A `.json` file that cannot be read may be a design, so it is kept too.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let locked = dir.join("locked.json");
+        std::fs::write(&locked, b"{}").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Root reads it all the same, and there is nothing to show then.
+        if std::fs::read(&locked).is_err() {
+            let refused = h.call("ui.render", json!({"path": locked.to_str().unwrap(), "width": 64, "height": 48})).unwrap_err();
+            assert!(refused.contains("would replace it"), "{refused}");
+        }
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(std::fs::read(&locked).unwrap(), b"{}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn headless_document_by_path_matches_any_spelling_of_its_own_file() {
     use crate::Backend;
     let dir = std::env::temp_dir().join(format!("solidcraft-mcp-own-path-{}", std::process::id()));
@@ -1075,6 +1104,24 @@ fn export_tool_writes_the_curves_of_sketches() {
     assert_eq!(r["completed"], 1, "{r}");
     assert_eq!(holds("alone.step"), (false, true));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `export` passes `face_ids` to `file.export`, called directly and as a batch step (#30354).
+#[test]
+fn export_tool_numbers_the_faces_of_a_glb() {
+    let mut s = server();
+    tool(&mut s, "execute", json!({"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10}}));
+    let path = std::env::temp_dir().join(format!("solidcraft-mcp-face-ids-{}.glb", std::process::id()));
+    let numbered = || std::fs::read(&path).unwrap().windows(8).any(|w| w == b"_FACE_ID");
+    let asked = json!({"path": path.to_string_lossy(), "face_ids": true});
+    tool(&mut s, "export", asked.clone());
+    assert!(numbered());
+    tool(&mut s, "export", json!({"path": path.to_string_lossy()}));
+    assert!(!numbered());
+    let r = tool(&mut s, "batch", json!({"commands": [{"command": "export", "params": asked}]}));
+    assert_eq!(r["completed"], 1, "{r}");
+    assert!(numbered());
+    let _ = std::fs::remove_file(&path);
 }
 
 /// `format` accepts every format the extension does: iges, igs and stp were refused (#11806).
@@ -6208,7 +6255,9 @@ fn batch_reports_timings_and_profile() {
 /// A fake app on a loopback port that answers every request line with `answer(request)`. The
 /// shared state counts connections and records each request's method and command.
 #[allow(clippy::type_complexity)]
-fn scripted_app(answer: impl Fn(&Value) -> Value + Send + Sync + 'static) -> (String, std::sync::Arc<std::sync::Mutex<(usize, Vec<String>)>>) {
+pub(crate) fn scripted_app(
+    answer: impl Fn(&Value) -> Value + Send + Sync + 'static,
+) -> (String, std::sync::Arc<std::sync::Mutex<(usize, Vec<String>)>>) {
     use std::io::{BufRead, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap().to_string();
@@ -6243,12 +6292,12 @@ fn scripted_app(answer: impl Fn(&Value) -> Value + Send + Sync + 'static) -> (St
     (addr, seen)
 }
 
-fn quick_waits(pending_ms: u64, settle_ms: u64) -> crate::backend::Waits {
+pub(crate) fn quick_waits(pending_ms: u64, settle_ms: u64) -> crate::backend::Waits {
     use std::time::Duration;
     crate::backend::Waits { pending: Duration::from_millis(pending_ms), settle: Duration::from_millis(settle_ms), poll: Duration::from_millis(5) }
 }
 
-fn running() -> Value {
+pub(crate) fn running() -> Value {
     json!({"ok": false, "running": true, "error": "timeout: still running in the app"})
 }
 

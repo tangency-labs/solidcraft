@@ -671,7 +671,7 @@ inside the face, became a vertex short of the edge with the loop open beside it.
 
 **A tangent touch that reaches the curve's end.** Where a curve touches a boundary edge tangentially, the distance between the two grows with the square of the distance from the touch, so the curve lies within the band of the edge over a stretch much longer than the band, and the point the intersector reports is some point of that stretch (an intersection curve arriving at a face's spline outline tangent to it: reported 2.4e-9 from the edge, 2.6e-4 before the curve's end on it). When the curve also ends on the edge within that stretch, the classification had two points on the edge for one touch, and the piece between them, within the band whatever it is, was taken for a run along the edge: the edge was split at both, and the imprint left a face with no area between them (the cut for a round on a cone's flat: an invalid body at one radius, refused at another, right at a third where the intersector happened to report the end). Now a point solution at which the two curves are tangent (upstream's tangency angle, five times the angle tolerance) is moved to an end of the classified interval when the piece of the curve from it to that end is proved within the band of the edge (`piece_within_band`) and so is the piece of the same parameter length on its other side. A run along the edge starts where the curve comes into the band, so the piece before a point of it is outside the band once it is as long as the run; a touch has the band on both sides. Two curves of nearly one curvature (two arcs whose axes lie 8.4e-5 apart) stay within the band of each other over a long stretch, any piece of which is a run: the stretch is a touch only when the curve is out of the band a twentieth of the classified interval before the solution, the size below which upstream takes a run for a tangent touch. Two curves that cross at a small angle meet at the solution itself: it is on the edge, where a point of a touch is off it by half its angle to the edge times its way to the touch, so a solution nearer the edge than an eighth of that product stays. An end at a vertex of the edge is that vertex's: only an end inside the edge, clear of both its vertices by the tolerance and the vertex's own tolerance together, takes the solution. A solution within the band's length of the end is that end already and stays (`snap_tangent_touch_to_end`, `intersect/curve_class/p3.rs`).
 
-**Two open edges tangent at a shared end.** Where a round runs out tangentially into a floor, the side face next to both is bounded by the round's end curve and by the floor's end line, tangent at their common end. They part with the square of the distance from it, so the curve/B-rep solve of a face-by-face merge can report them as one stretch (5 um long at a 0.5 mm radius) or as the end alone, depending on rounding. Taken as shared, the stretch splits both edges where they part, and the side face keeps it twice in its boundary: the merged shell then has edges with one face (a drafted L with a round ending at its inner corner was refused at walls of 2.499 and 2.5 mm and built at 2.501 mm). A stretch from an end of both edges to a point inside both is replaced by that end when the distance between the curves at its far end is the one their tangents and curvatures at the touch predict, at least half of it from the curvatures (`touches_not_stretches`, `boolean/topology_intersector/edge_touch.rs`). Edges that share a stretch have one curvature along it and are never taken for a touch. The point where the curve leaves the band of a face that edge bounds, which the solve can report beside the stretch or alone, is dropped as well.
+**Two open edges tangent at a shared end.** Where a round runs out tangentially into a floor, the side face next to both is bounded by the round's end curve and by the floor's end line, tangent at their common end. They part with the square of the distance from it, so the curve/B-rep solve of a face-by-face merge can report them as one stretch (5 um long at a 0.5 mm radius) or as the end alone, depending on rounding. Taken as shared, the stretch splits both edges where they part, and the side face keeps it twice in its boundary: the merged shell then has edges with one face (a drafted L with a round ending at its inner corner was refused at walls of 2.499 and 2.5 mm and built at 2.501 mm). A stretch from an end of both edges to a point inside both is replaced by that end when the distance between the curves at its far end is the one their tangents and curvatures at the touch predict, at least half of it from the curvatures (`touches_not_stretches`, `boolean/topology_intersector/edge_touch.rs`). Edges that share a stretch have one curvature along it and are never taken for a touch. The point where the curve leaves the band of a face that edge bounds, which the solve can report beside the stretch or alone, is dropped as well. The two ends need only lie within the tolerance of each other: where one edge starts a hair past the other (the foot of a post that stands 5e-6 proud of a wall, against the wall's own top edge), the two cross once more `√(2 r δ)` on, 6 um at r = 3.5. That crossing is dropped where the distance their points, tangents and curvatures at the shared end predict is nowhere beyond the tolerance on the way to it (`crosses_beside_a_touch`): split there, the wall and the face over it no longer had one edge in common, and the shell was refused (`a_post_barely_proud_in_a_corner_of_the_open_top_shells`, `solidcore-ops/src/offset/tests.rs`). Ends farther apart are shared where their vertices' tolerances reach that far, as at a touch found on a fitted curve; the two are then compared from where both have begun (`a_post_barely_proud_under_a_sloping_top_still_shells`, in the same tests).
 
 **The corner of a touching cut follows the refined curves.** Where a curve meets an edge and either is
 off its surfaces, the meeting is moved to a point of the surfaces, the curve that was off is made to
@@ -858,7 +858,9 @@ Still on the intersection tolerance:
   the other is past it, the curve may cross the edge at their closest approach. Each curve of
   a crossing is asked on its own, and askew or near an edge's end their answers differ, so an
   operation reads it so only on a second try, after the first failed or its result did not
-  pass the check (`session::settling_short_lines`). A curve that stays 1.5e-5 beside the edge,
+  pass the check (`session::settling_short_lines`), or after a union whose first result is
+  sound but joins nothing (`session::settling_short_lines_that_join`): there the edges were
+  read as touching, and a second result that joins the bodies is taken instead. A curve that stays 1.5e-5 beside the edge,
   both ends past the rule, is still along it, and so is a longer one that leaves the edge at a
   smaller angle.
 - a vertex of one operand on a line edge of the other (`split_edges_at_vertices`,
@@ -895,6 +897,16 @@ edge (placed midway), is 1e-5 from where the seam crosses the bar's face beside 
 where to look. Upstream merges everything within it, and points 1.4e-4 to 1.7e-4 apart (a box edge
 crossing a 0.3 mm sphere twice, each crossing fixed to 5e-6) became one vertex: the arc between them
 a loop, the boolean the sphere alone or "no radial sector of the edge takes the new edge use".
+
+On curved edges upstream makes two points one up to five times their summed tolerances apart, and it
+takes a point farther off a face than its tolerance for one outside the face. Both fail beside a
+cylinder's seam (tangency-labs/solidcraft#42578): two walls that cross midway between their seams,
+0.00005 mm from each, had the crossing made one with one seam, within reach of the other, and a seam
+vertex imprinted on the other wall stands off it by just its tolerance, or by a rounding more, and
+went to the wrong half when that wall was split. An operation that is refused after either is done
+once more with points read by their tolerances: two points one only within the sum, and a point past
+its tolerance read at its foot on the surface (`ContactReadings::points_by_tolerance`). The first
+try stays as it is: with the foot read at once, three intersections that were right were refused.
 
 Two intersection curves of one tool face can end at one point that a third runs through. A hole's
 flat floor touches the wall of a bore along a line, and that line is an edge of the floor but not of
@@ -1248,6 +1260,12 @@ that comes out as everything is checked a little way along the edges, where they
 (`cusp_is_sliver`, `intersect/curve_class/p4.rs`): joining or cutting two rings, one touching the
 other's seam, was refused with "Face crosses Seam" at some positions and not at others
 (tangency-labs/solidcraft#41230).
+
+Where the face's edges run on through that vertex along the seam and then bend away from it, the
+seam's side is read from the gap between a point on an edge and one on the seam. The two are taken at
+one distance from the vertex: at different distances the gap is mostly the way between them along the
+seam, and its side says nothing of the seam's. The common of two rings, one touching the other's
+seam, was refused there with "Face crosses Seam" (tangency-labs/solidcraft#18804).
 
 A proto vertex can also stand on a seam that no curve meets. Near a tangent touch a crossing is
 known along an edge only to tolerance / sin θ, so one proto vertex (one point, "One point or two")
@@ -1628,8 +1646,15 @@ What the port does today:
   sector (`kernel-solidcore` `tests.rs`,
   `a_hole_along_a_pocket_wall_leaning_a_hair_into_it_at_an_exact_round_cuts`, and
   `solidcore-ops` `boolean.rs`,
-  `a_hole_whose_wall_dips_a_hair_into_a_crossing_hole_cuts_as_touching`). Walls overlapping
-  past the tolerance are still met by the marching intersection.
+  `a_hole_whose_wall_dips_a_hair_into_a_crossing_hole_cuts_as_touching`). Where that point
+  lies off a face (outside its domain, or past the end of its wall's sweep), the walls touch
+  at the face's point nearest it instead, kept only where it lies within the contact
+  tolerance of the other wall too: a round that starts a hair off its wall's direction (a
+  kink of 0.0005° or 0.01°) has the walls nearest just before its start, and they touch at
+  its start, where the round meets its wall; the marching loop there left a face in the
+  wrong sector, or every region void (`solidcore-ops` `boolean.rs`,
+  `a_cylinder_cut_along_a_pocket_wall_that_meets_its_fillet_at_a_kink_is_valid`). Walls
+  overlapping past the tolerance are still met by the marching intersection.
 - **A contact at the tolerance.** Each site decides the contact from its own copy of the two
   curves (an edge's circle, a face pair's intersection curve, an osculating circle), the same
   curves by different constructions, a few roundings of their coordinates apart. A boss placed

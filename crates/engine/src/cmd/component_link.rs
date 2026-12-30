@@ -47,6 +47,7 @@ mod link_reads_cache;
 pub(super) use extract::extract as extract_component;
 pub(super) use extract::extract_for_split;
 pub(super) use extract::file_in_use;
+pub(super) use extract::references;
 pub(super) use extract::same_shape;
 pub(super) use extract::touched;
 pub(crate) use extract::unlinked;
@@ -1899,7 +1900,7 @@ struct LinkReadKey {
 
 /// Bounded LRU negative cache of linked designs that deterministically failed evaluation (a
 /// failing feature or failing link-parameter override). Keyed by exact file path, file byte
-/// SHA-256, configuration, validation mode, tolerance-heal preference, and rigor policy, and only
+/// SHA-256, configuration, validation mode, tolerance-heal preference, rigor policy, and kernel, and only
 /// populated for designs with no links of their own (`doc.links.is_empty()`), so any file edit or
 /// nested link fix invalidates immediately (#27285).
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -1910,6 +1911,7 @@ struct FailedDesignKey {
     validation: solidcraft_kernel::Validation,
     heals: bool,
     follow_designs: bool,
+    made_by: solidcraft_doc::kernel_stamp::KernelKey,
 }
 
 #[derive(Clone)]
@@ -1948,6 +1950,7 @@ fn failed_design_key(
         validation,
         heals: solidcraft_kernel::heals_tolerance_defects(),
         follow_designs: solidcraft_kernel::rigor::for_design(false) == solidcraft_kernel::rigor::Rigor::Fast,
+        made_by: solidcraft_doc::kernel_stamp::KernelKey::here(),
     })
 }
 
@@ -3210,7 +3213,8 @@ fn saved_errored_feature(doc: &Document, saved: &solidcraft_doc::SavedModel, val
 /// ([`solidcraft_doc::Model::adopt_for_link_recovery`]). `None` when the file keeps no such model, one saved
 /// while its checks ran, one this build cannot take, or one with a failing feature of its own.
 fn saved_by_another_build(bytes: &[u8], validation: solidcraft_kernel::Validation) -> Option<Session> {
-    let (doc, stale) = solidcraft_io::read_design_with_stale_model(bytes)?;
+    let (mut doc, stale) = solidcraft_io::read_design_with_stale_model(bytes)?;
+    doc.runs_on = solidcraft_doc::kernel_stamp::RunsOn::as_here();
     if stale.is_unchecked() {
         return None;
     }
@@ -3219,6 +3223,7 @@ fn saved_by_another_build(bytes: &[u8], validation: solidcraft_kernel::Validatio
     part.model.results.iter().all(|r| r.error.is_none()).then_some(part)
 }
 
+/// `doc`, the design `source` holds, evaluated for the design that links it, on that one's kernel.
 fn evaluate_parsed_design(
     source: &Source,
     bytes: &[u8],
@@ -3278,10 +3283,11 @@ fn evaluate_parsed_design(
     let fresh = kept.is_none();
     #[cfg(test)]
     REUSED.with(|n| n.set(n.get() + usize::from(!fresh)));
-    let (doc, saved) = match kept {
+    let (mut doc, saved) = match kept {
         Some((doc, model, _)) => (doc, Some(model)),
         None => (doc, saved),
     };
+    doc.runs_on = solidcraft_doc::kernel_stamp::RunsOn::as_here();
     // A design in memory has no file: its own links stay as they are, as they do in the session
     // that holds it.
     let path = file.map(|f| f.display().to_string());
@@ -8244,6 +8250,7 @@ fn remove_stale_body_properties(doc: &mut Document, feature: u64, removed: &[Str
     doc.identification.bodies.retain(|name, _| !stale.contains(name.as_str()));
     doc.appearances.faces.retain(|face| !stale.contains(face.body.as_str()));
     doc.collision_shapes.retain(|name, _| !stale.contains(name.as_str()));
+    doc.body_visual_styles.retain(|name, _| !stale.contains(name.as_str()));
     doc.massless_bodies.retain(|name| !stale.contains(name.as_str()));
     doc.body_masses.retain(|name, _| !stale.contains(name.as_str()));
     doc.print_faces.retain(|name, _| !stale.contains(name.as_str()));
@@ -15510,6 +15517,28 @@ mod tests {
             bodies: Vec::new(),
         };
         assert_eq!(saved_errored_feature(&doc, &suppressed_saved, validation).as_deref(), Some("cannot build feature"));
+    }
+
+    /// A linked design is built on the kernel of the design that links it, whatever the program
+    /// runs on, and one that fails there is not reported as failed to a design on another: the
+    /// probe makes no ball, solidcore does.
+    #[test]
+    fn a_linked_design_is_built_on_the_kernel_of_the_design_that_links_it() {
+        let _lock = FAILED_DESIGN_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        clear_failed_design_reads();
+        let mut part = Session::default();
+        run(&mut part, "solid.sphere", json!({"radius": 5}));
+        let bytes = solidcraft_io::write_design(&part.doc).unwrap();
+        let source = Source::File(std::env::temp_dir().join(format!("solidcraft-linked-ball-{}.sc", std::process::id())));
+        let read = || design_bodies(&source, &bytes, None, Default::default(), false, false).map(drop);
+        let probe = solidcraft_kernel::held_kernel::WorkKernel::only(std::sync::Arc::new(solidcraft_kernel_probe::ProbeKernel));
+        let refused = probe.run(read).unwrap_err().to_string();
+        assert!(refused.contains("has a feature that fails") && refused.contains("probe"), "{refused}");
+        read().unwrap();
+        FAILED_CACHE_HITS.with(|n| n.replace(0));
+        assert_eq!(probe.run(read).unwrap_err().to_string(), refused);
+        assert_eq!(FAILED_CACHE_HITS.with(std::cell::Cell::get), 1, "remembered for the kernel it failed on");
+        clear_failed_design_reads();
     }
 
     /// `--release` A+B benchmark comparing cold full evaluation of a multi-feature errored linked
