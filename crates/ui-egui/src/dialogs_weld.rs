@@ -276,7 +276,7 @@ pub(crate) fn hover_spot(app: &SolveApp) -> Option<Spot> {
 
 impl std::fmt::Debug for Preview {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Preview")
+        f.write_str(tr!("render.size_preview"))
     }
 }
 
@@ -777,7 +777,7 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
     // Slow curved beads say so, as any notice, and keep building: nothing stops them.
     if state.jobs.since.is_some_and(|since| since.elapsed() >= SLOW_WELD) {
         state.jobs.since = None;
-        app.set_status("This weld takes a while. Press Done to carry on: it finishes in the background.", false);
+        app.set_status(tr!("ui.weld_label.weld_takes_a_while"), false);
     }
     let quick = state.jobs.stand_in.as_ref().and_then(|(key, slot)| take(slot).map(|b| (key.clone(), b)));
     if let Some((key, quick)) = quick {
@@ -799,7 +799,7 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
         state.jobs.build = None;
         state.jobs.since = None;
         app.session.drop_weld_draft();
-        show_preview(state, Err("the weld could not be built: change a setting to try again".into()));
+        show_preview(state, Err(tr!("ui.weld_label.weld_not_built").into()));
     }
     let landed = built.is_some();
     if let Some((key, built)) = built {
@@ -893,7 +893,7 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
     d.op_auto.pending |= hold;
     let told = hold && d.op_auto.ok_waiting.is_some();
     if told && !state.jobs.told_waiting {
-        app.set_status("Placing the weld once its bead is ready...", false);
+        app.set_status(tr!("ui.weld_label.placing_weld"), false);
     }
     state.jobs.told_waiting = told;
     hold || state.jobs.build.is_some() || waiting || state.jobs.ghosts.is_some()
@@ -955,10 +955,10 @@ pub(crate) fn tell_news(app: &mut SolveApp) {
     use solidcraft_engine::weld_beads::WeldNews;
     for news in app.session.take_weld_news() {
         match news {
-            WeldNews::Placed(weld) => app.set_localized_status(format!("{weld} is still being calculated. It finishes in the background."), false),
-            WeldNews::Ready(weld) => app.set_localized_status(format!("{weld} is ready."), false),
+            WeldNews::Placed(weld) => app.set_localized_status(tr!(app, "ui.weld_label.news_placed", weld = &weld).to_string(), false),
+            WeldNews::Ready(weld) => app.set_localized_status(tr!(app, "ui.weld_label.news_ready", weld = &weld).to_string(), false),
             WeldNews::Failed(weld, why) => {
-                app.set_localized_status_sticky(format!("{weld} has no bead: {why}. Edit it or delete it in the Welds folder."))
+                app.set_localized_status_sticky(tr!(app, "ui.weld_label.news_failed", weld = &weld, why = &why).to_string())
             }
         }
     }
@@ -1616,7 +1616,7 @@ fn chip(sel: &Sel) -> Option<String> {
         Sel::Edge { body, index, .. } => Some(tr!("ui.weld.pick.edge", body = body, index = &index.to_string()).to_string()),
         Sel::Vertex { point, .. } => Some(format!("{:.1}, {:.1}, {:.1}", point.x, point.y, point.z)),
         Sel::SketchCurve { id, .. } | Sel::ExternalSketchCurve { id, .. } => Some(id.clone()),
-        Sel::Profile { index, .. } => Some(format!("Contour {}", index + 1)),
+        Sel::Profile { index, .. } => Some(solidcraft_ui_text::format("ui.weld_label.contour", &[("number", &(index + 1).to_string())])),
         _ => None,
     }
 }
@@ -1908,7 +1908,7 @@ fn arm_size_up_to(app: &mut SolveApp, d: &mut Dialog) {
         return;
     }
     if count == 0 {
-        d.refuse(app, "Size up to: pick the joint first, then click this box and pick the edge, face or corner the weld should reach.".into());
+        d.refuse(app, tr!("ui.weld_label.size_up_to_joint").into());
         return;
     }
     state.size_from = Some(count);
@@ -1939,7 +1939,7 @@ fn size_up_to(app: &mut SolveApp, d: &mut Dialog) {
                 raw.remove(key);
             }
         }
-        let pick = pick_of(&target).ok_or_else(|| "Size up to: pick an edge, a face or a corner.".to_owned())?;
+        let pick = pick_of(&target).ok_or_else(|| tr!("ui.weld_label.size_up_to_pick").to_owned())?;
         app.run("weld.size_up_to", json!({"weld": weld, "size": key, "target": pick}))
     });
     let value = measured.as_ref().ok().and_then(|v| v.get("value_mm")).and_then(Value::as_f64);
@@ -1958,7 +1958,7 @@ fn size_up_to(app: &mut SolveApp, d: &mut Dialog) {
             }
             d.error = None;
         }
-        None => d.refuse(app, measured.err().unwrap_or_else(|| "Size up to: no size was measured.".to_owned())),
+        None => d.refuse(app, measured.err().unwrap_or_else(|| tr!("ui.weld_label.size_up_to_no_size").to_owned())),
     }
     chips(d, false);
 }

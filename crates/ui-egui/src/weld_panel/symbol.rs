@@ -8,7 +8,7 @@ use solidcraft_feature_weld::symbol_drawing as weld;
 /// number.
 fn settings(state: &WeldPanelState, sized: bool) -> weld::Result<solidcraft_engine::doc::weld::WeldSettings> {
     use solidcraft_engine::doc::weld::{ROOTS, WeldPath, WeldSettings, WeldSpans};
-    let typ = state.weld_type.info().label.strip_prefix("ui.weld.type.").ok_or(weld::Invalid("unknown panel type"))?;
+    let typ = state.weld_type.info().label.strip_prefix("ui.weld.type.").ok_or(weld::Invalid(tr!("ui.weld_label.unknown_panel_type")))?;
     // the settings' sizes are mm; the boxes are in the panel's unit (item 18)
     let number = |text: &str, what: &'static str| state.mm(text).ok_or(weld::Invalid(what));
     let mut size = std::collections::BTreeMap::new();
@@ -22,21 +22,21 @@ fn settings(state: &WeldPanelState, sized: bool) -> weld::Result<solidcraft_engi
                 let unequal = state.legs_unequal();
                 for (key, value) in [("z1", &state.size.z1), ("z2", &state.size.z2)] {
                     if unequal && !value.trim().is_empty() {
-                        size.insert(key.into(), number(value, "leg is not a number")?);
+                        size.insert(key.into(), number(value, tr!("ui.weld_label.leg_not_a_number"))?);
                     }
                 }
                 // two legs given need no equal size; a leg left empty takes it
                 let (key, value) = if state.size_by_leg { ("z", &state.size.z) } else { ("a", &state.size.a) };
                 if size.len() < 2 || !value.trim().is_empty() {
-                    size.insert(key.into(), number(value, "size is not a number")?);
+                    size.insert(key.into(), number(value, tr!("ui.weld_label.size_not_a_number"))?);
                 }
                 if !state.size.s.trim().is_empty() {
-                    size.insert("s".into(), number(&state.size.s, "penetration is not a number")?);
+                    size.insert("s".into(), number(&state.size.s, tr!("ui.weld_label.penetration_not_a_number"))?);
                 }
             }
             WeldType::Butt => {
                 if state.partial_penetration {
-                    size.insert("s".into(), number(&state.size.s, "penetration is not a number")?);
+                    size.insert("s".into(), number(&state.size.s, tr!("ui.weld_label.penetration_not_a_number"))?);
                 }
             }
             // the one size these carry on the symbol; an empty box leaves it off
@@ -193,7 +193,7 @@ fn for_convention(record: &weld::Weld, convention: weld::Convention) -> weld::We
 fn format_number(value: f64) -> weld::Result<(String, f64)> {
     use solidcraft_engine::doc::display_units::{NumberFormat, format_number};
     let shown = format_number(value, 6, &NumberFormat { trailing_zeros: false, ..Default::default() })
-        .map_err(|_| weld::Invalid("invalid preview dimension"))?;
+        .map_err(|_| weld::Invalid(tr!("ui.weld_label.invalid_preview_dimension")))?;
     Ok((shown.text, shown.value))
 }
 
@@ -310,7 +310,10 @@ fn colour(what: &str, text: &str) -> Result<Option<[u8; 3]>, String> {
     let byte = |at: usize| hex.get(at..at + 2).and_then(|b| u8::from_str_radix(b, 16).ok());
     match (hex.len(), hex.bytes().all(|b| b.is_ascii_hexdigit()), byte(0), byte(2), byte(4)) {
         (6, true, Some(r), Some(g), Some(b)) => Ok(Some([r, g, b])),
-        _ => Err(format!("The {what} colour must be #RRGGBB, for example #1F6FD1.")),
+        _ => Err(solidcraft_ui_text::format(
+            "ui.weld_label.colour_invalid",
+            &[("what", if what == "symbol" { tr!("ui.weld_label.word_symbol") } else { tr!("ui.weld_label.word_bead") })],
+        )),
     }
 }
 

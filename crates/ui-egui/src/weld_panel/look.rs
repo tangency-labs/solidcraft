@@ -4,30 +4,30 @@ use crate::tool_form::{Accessory, Content, Control, Field, Numeric, Report, Swat
 use crate::weld_panel::symbol::{bead_colour, hex, look as symbol_look};
 
 /// The colours a click picks, after the usual one.
-const COLOURS: [(&str, [u8; 3]); 8] = [
-    ("Steel", [138, 145, 153]),
-    ("Black", [32, 34, 38]),
-    ("White", [240, 242, 245]),
-    ("Yellow", [245, 203, 45]),
-    ("Orange", [240, 130, 30]),
-    ("Red", [200, 30, 30]),
-    ("Green", [47, 150, 82]),
-    ("Purple", [130, 80, 180]),
+const COLOURS: [(&str, &str, [u8; 3]); 8] = [
+    ("Steel", "ui.weld_label.steel", [138, 145, 153]),
+    ("Black", "sketch.brush_3d.black", [32, 34, 38]),
+    ("White", "sketch.brush_3d.white", [240, 242, 245]),
+    ("Yellow", "sketch.brush_3d.yellow", [245, 203, 45]),
+    ("Orange", "ui.weld_label.orange", [240, 130, 30]),
+    ("Red", "color.red", [200, 30, 30]),
+    ("Green", "color.green", [47, 150, 82]),
+    ("Purple", "ui.weld_label.purple", [130, 80, 180]),
 ];
 
 /// The swatches of colour box `id`: the `usual` colour, which leaves the box empty, then
 /// [`COLOURS`].
-fn swatches(id: &str, current: Option<[u8; 3]>, usual: (&str, [u8; 3])) -> Vec<Swatch> {
-    let swatch = |name: &str, [r, g, b]: [u8; 3], selected: bool| Swatch {
+fn swatches(id: &str, current: Option<[u8; 3]>, usual: (&str, &str, [u8; 3])) -> Vec<Swatch> {
+    let swatch = |name: &str, tip: &str, [r, g, b]: [u8; 3], selected: bool| Swatch {
         key: format!("{id}:{name}"),
         rgba: [r, g, b, 255],
-        tip: name.into(),
+        tip: solidcraft_ui_text::tr_by_id(tip).into(),
         enabled: true,
         selected,
         target: Some(format!("{id}:{name}")),
     };
-    std::iter::once(swatch(usual.0, usual.1, current.is_none()))
-        .chain(COLOURS.iter().map(|(name, c)| swatch(name, *c, current == Some(*c))))
+    std::iter::once(swatch(usual.0, usual.1, usual.2, current.is_none()))
+        .chain(COLOURS.iter().map(|(name, tip, c)| swatch(name, tip, *c, current == Some(*c))))
         .collect()
 }
 
@@ -36,7 +36,7 @@ fn swatches(id: &str, current: Option<[u8; 3]>, usual: (&str, [u8; 3])) -> Vec<S
 fn take_colour(text: &mut String, id: &str, chosen: Option<&str>, before: [u8; 3], after: [u8; 3]) {
     if let Some(name) = chosen.and_then(|key| key.strip_prefix(id)).and_then(|key| key.strip_prefix(':')) {
         // the usual colour is none of the list
-        *text = COLOURS.iter().find(|(n, _)| *n == name).map(|(_, c)| hex(*c)).unwrap_or_default();
+        *text = COLOURS.iter().find(|(n, ..)| *n == name).map(|(.., c)| hex(*c)).unwrap_or_default();
     } else if after != before {
         *text = hex(after);
     }
@@ -184,14 +184,14 @@ pub(super) fn passes(host: &mut impl ToolBody, state: &mut WeldPanelState) {
     let position = (!state.position.trim().is_empty()).then_some(state.position.trim());
     let limits = solidcraft_engine::doc::weld_passes::pass_limits(Some(&state.process), position, fillet);
     let label = if state.passes_shown && !state.passes_layout.trim().is_empty() {
-        format!("Multiple passes: {}", state.passes_layout.trim())
+        solidcraft_ui_text::format("ui.weld_label.passes_layout", &[("layout", state.passes_layout.trim())])
     } else if !state.pass_height.trim().is_empty() {
-        format!("Multiple passes: layers {} {}", state.pass_height.trim(), state.unit.0)
+        solidcraft_ui_text::format("ui.weld_label.passes_layers", &[("height", state.pass_height.trim()), ("unit", &state.unit.0)])
     } else {
-        "Multiple passes: by the standard".to_owned()
+        tr!("ui.weld_label.passes_by_standard").to_owned()
     };
     let placeholder = limits.map(|l| format!("{:.0}", l.fill)).unwrap_or_default();
-    group_titled(host, "passes", "Multiple passes", |sink| {
+    group_titled(host, "passes", tr!("ui.weld_label.multiple_passes"), |sink| {
         render(
             sink,
             [Field::accessory("passes_open", crate::tool_form::Accessory::Disclosure { label: &label, expanded: &mut state.passes_open })
@@ -202,21 +202,26 @@ pub(super) fn passes(host: &mut impl ToolBody, state: &mut WeldPanelState) {
         }
         let standard = match limits {
             Some(l) if fillet => {
-                format!("One pass lays a fillet leg of up to {:.0} mm here ({}); a larger weld is laid in passes by itself.", l.fillet, l.table)
+                solidcraft_ui_text::format("ui.weld_label.pass_fillet", &[("fillet", &format!("{:.0}", l.fillet)), ("table", l.table)])
             }
-            Some(l) => format!(
-                "One pass lays up to {:.0} mm at the root and {:.0} mm a layer over it here ({}); a taller weld is laid in passes by itself.",
-                l.root, l.fill, l.table
+            Some(l) => solidcraft_ui_text::format(
+                "ui.weld_label.pass_root",
+                &[("root", &format!("{:.0}", l.root)), ("fill", &format!("{:.0}", l.fill)), ("table", l.table)],
             ),
-            None => "The standard gives no single-pass limit for this process: the weld is one pass unless set here.".to_owned(),
+            None => tr!("ui.weld_label.pass_no_limit").to_owned(),
         };
         render(
             sink,
             [
                 Field::hint("passes_standard", &standard),
-                Field::text("pass_height", "Pass height", &mut state.pass_height, &placeholder),
-                Field::choice("passes_vertical", "Layers", &mut state.passes_vertical, &["Stacked (horizontal)", "Side by side (vertical)"]),
-                Field::toggle("passes", "Set the passes", &mut state.passes_shown),
+                Field::text("pass_height", tr!("ui.weld_label.pass_height"), &mut state.pass_height, &placeholder),
+                Field::choice(
+                    "passes_vertical",
+                    tr!("ui.weld_label.layers"),
+                    &mut state.passes_vertical,
+                    &[tr!("ui.weld_label.stacked_horizontal"), tr!("ui.weld_label.side_by_side_vertical")],
+                ),
+                Field::toggle("passes", tr!("ui.weld_label.set_passes"), &mut state.passes_shown),
             ],
         );
         if state.passes_shown {
@@ -227,11 +232,8 @@ pub(super) fn passes(host: &mut impl ToolBody, state: &mut WeldPanelState) {
             render(
                 sink,
                 [
-                    Field::text("passes_layout", "Number of passes", &mut state.passes_layout, "3"),
-                    Field::hint(
-                        "passes_layout_hint",
-                        "One number: that many layers, one pass each, root first. A list (1, 2, 3): the passes side by side in each layer.",
-                    ),
+                    Field::text("passes_layout", tr!("ui.weld_label.number_of_passes"), &mut state.passes_layout, "3"),
+                    Field::hint("passes_layout_hint", tr!("ui.weld_label.passes_layout_hint")),
                 ],
             );
         }
@@ -273,7 +275,7 @@ pub(super) fn show(host: &mut impl ToolBody, state: &mut WeldPanelState) {
         // one symbol per spot, or one for an even row of them, d ○ n (e) (ISO 2553:2019 5.8;
         // English for now, as the rest of the panel's new rows)
         if state.weld_type == WeldType::Spot && state.spot_points.len() > 1 {
-            render(sink, [Field::toggle("spots_grouped", "One symbol for the row of spots", &mut state.spots_grouped)]);
+            render(sink, [Field::toggle("spots_grouped", tr!("ui.weld_label.one_symbol_spot_row"), &mut state.spots_grouped)]);
         }
     });
 }
@@ -283,11 +285,11 @@ pub(super) fn show(host: &mut impl ToolBody, state: &mut WeldPanelState) {
 pub(super) fn bead(host: &mut impl ToolBody, state: &mut WeldPanelState) {
     const ID: &str = "weld:bead_colour";
     let usual = state.standard_bead.unwrap_or(solidcraft_engine::doc::weld_process::BLUE);
-    let name = if state.standard_bead.is_some() { "Standard" } else { "Weld blue" };
+    let (name, tip) = if state.standard_bead.is_some() { ("Standard", "ui.standard") } else { ("Weld blue", "ui.weld_label.weld_blue") };
     let current = bead_colour(state).ok().flatten();
     let before = current.unwrap_or(usual);
     let mut rgb = before;
-    let items = swatches(ID, current, (name, usual));
+    let items = swatches(ID, current, (name, tip, usual));
     let own_selected = !items.iter().any(|swatch| swatch.selected);
     let (mut texture, mut chosen) = (!state.plain_texture, None);
     let rows = vec![
@@ -295,9 +297,9 @@ pub(super) fn bead(host: &mut impl ToolBody, state: &mut WeldPanelState) {
             "bead_swatches",
             Accessory::ColourGrid { items, chosen: &mut chosen, own: &mut rgb, own_selected, own_tip: tr!("ui.weld.bead.custom_color_help") },
         ),
-        Field::toggle("bead_texture", "Process texture", &mut texture),
+        Field::toggle("bead_texture", tr!("ui.weld_label.process_texture"), &mut texture),
     ];
-    host.show([Field::section("bead_look", "Bead look", true, rows)]);
+    host.show([Field::section("bead_look", tr!("ui.weld_label.bead_look"), true, rows)]);
     state.plain_texture = !texture;
     take_colour(&mut state.bead_colour, ID, chosen.as_deref(), before, rgb);
 }
@@ -315,19 +317,23 @@ pub(super) fn symbol(host: &mut impl ToolBody, state: &mut WeldPanelState) {
     let current = symbol_look(state).ok().and_then(|look| look.colour);
     let before = current.unwrap_or(usual);
     let mut rgb = before;
-    let items = swatches(ID, current, ("Default", usual));
+    let items = swatches(ID, current, ("Default", "app_bar.default", usual));
     let own_selected = !items.iter().any(|swatch| swatch.selected);
     let mut chosen = None;
     let families = host.font_families();
     let look = &mut state.symbol_look;
     let font = match &look.font {
-        None => "Default",
-        Some(Font::Proportional) => PROPORTIONAL,
-        Some(Font::Monospace) => MONOSPACE,
+        None => tr!("app_bar.default"),
+        Some(Font::Proportional) => tr!("ui.weld_label.proportional"),
+        Some(Font::Monospace) => tr!("ui.weld_label.monospace"),
         Some(Font::Named(name)) => name.as_str(),
     };
     // the view's own two first, then every font installed
-    let mut fonts = vec![("", "Default", None), (PROPORTIONAL, PROPORTIONAL, None), (MONOSPACE, MONOSPACE, None)];
+    let mut fonts = vec![
+        ("", tr!("app_bar.default"), None),
+        (PROPORTIONAL, tr!("ui.weld_label.proportional"), None),
+        (MONOSPACE, tr!("ui.weld_label.monospace"), None),
+    ];
     fonts.extend(families.iter().flat_map(|list| list.iter()).map(|name| (name.as_str(), name.as_str(), None)));
     let mut chosen_font = None;
     // what the view draws where the look sets none
@@ -346,7 +352,7 @@ pub(super) fn symbol(host: &mut impl ToolBody, state: &mut WeldPanelState) {
             "symbol_font",
             Control::Search {
                 id: "weld_symbol_font",
-                label: "Font",
+                label: tr!("prefs.font"),
                 current: font,
                 filter: &mut state.symbol_font_search,
                 options: fonts,
@@ -356,10 +362,16 @@ pub(super) fn symbol(host: &mut impl ToolBody, state: &mut WeldPanelState) {
                 chosen: &mut chosen_font,
             },
         ),
-        Field::numeric("symbol_font_size", Numeric::Resettable("Font size", &mut size, FONT_SIZES, 1.0, "pt", own_size, &mut reset_size)),
-        Field::numeric("symbol_line_width", Numeric::Resettable("Line width", &mut line, LINE_WIDTHS, 0.1, "pt", own_line, &mut reset_line)),
+        Field::numeric(
+            "symbol_font_size",
+            Numeric::Resettable(tr!("ui.weld_label.font_size"), &mut size, FONT_SIZES, 1.0, "pt", own_size, &mut reset_size),
+        ),
+        Field::numeric(
+            "symbol_line_width",
+            Numeric::Resettable(tr!("navbar.line_width"), &mut line, LINE_WIDTHS, 0.1, "pt", own_line, &mut reset_line),
+        ),
     ];
-    host.show([Field::section("symbol_look", "Symbol look", false, rows)]);
+    host.show([Field::section("symbol_look", tr!("ui.weld_label.symbol_look"), false, rows)]);
     take_colour(&mut state.symbol_colour, ID, chosen.as_deref(), before, rgb);
     // only what was changed is written back: the rest stays the design's default
     if let Some(name) = chosen_font {
