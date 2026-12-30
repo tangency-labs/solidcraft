@@ -1110,6 +1110,15 @@ pub fn with_unit_on_bare_lengths(s: &str, unit: &str, scale: f64, lookup: &dyn F
     let was = eval_with_defaults(s, lookup, read).and_then(|v| v.to_kind_in(Kind::Length, read)).ok()?;
     let mut choices: Vec<u32> = (1..1 << bare.len()).collect();
     choices.sort_by_key(|choice| choice.count_ones());
+    // The powers of a unit follow an exponent: `2 in^n` is a length only while `n` is 1. So a choice must
+    // be the length `s` is at other counts too, wherever `s` is one there.
+    let holds = |out: &str| {
+        [(1.0, 1.0), (2.0, 3.0)].into_iter().all(|(by, plus)| {
+            let moved = |name: &str| lookup(name).map(|v| if v.unitless() { Value::num(v.v * by + plus) } else { v });
+            let length = |e: &str| eval_with_defaults(e, &moved, read).and_then(|v| v.to_kind_in(Kind::Length, read)).ok();
+            length(s).is_none_or(|was| length(out).is_some_and(|now| (now - was).abs() <= 1e-9 * was.abs().max(1.0)))
+        })
+    };
     choices.into_iter().find_map(|choice| {
         let (mut out, mut last) = (String::with_capacity(s.len() + 24), 0);
         for (_, end) in bare.iter().enumerate().filter(|(i, _)| (choice >> i) & 1 == 1) {
@@ -1120,7 +1129,7 @@ pub fn with_unit_on_bare_lengths(s: &str, unit: &str, scale: f64, lookup: &dyn F
         }
         out.push_str(s.get(last..)?);
         let now = eval_with_units_given(&out, lookup).filter(|v| v.kind() == Some(Kind::Length))?.v;
-        ((now - was).abs() <= 1e-9 * was.abs().max(1.0)).then_some(out)
+        ((now - was).abs() <= 1e-9 * was.abs().max(1.0) && holds(&out)).then_some(out)
     })
 }
 
@@ -2169,6 +2178,17 @@ mod tests {
             ("w + 1*1*1*1*1*1*1", None),
         ] {
             assert_eq!(with_unit_on_bare_lengths(e, "in", INCH_MM, &look).as_deref(), want, "{e}");
+        }
+        // `2 in^n` is a length only while `n` is 1: it would be an area at 2.
+        let once = |name: &str| if name == "n" { Ok(Value::num(1.0)) } else { look(name) };
+        for (e, want) in [
+            ("w + 2^n", None),
+            ("max(w, pow(2, n))", None),
+            ("w + 3 * 2^n", Some("w + 3 in * 2^n")),
+            ("w + n * 2", Some("w + n * 2 in")),
+            ("w + 2^2", None),
+        ] {
+            assert_eq!(with_unit_on_bare_lengths(e, "in", INCH_MM, &once).as_deref(), want, "{e}");
         }
     }
 
