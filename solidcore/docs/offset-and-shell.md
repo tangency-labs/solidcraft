@@ -799,10 +799,14 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   on the plane along the mated edge, so it crosses the plane a second time away from it (the
   far side of a cylinder lying through the plane), and the merge finds that cut
   (`opening_cuts_again`, `p1.rs`). When it leaves two or more finite regions,
-  an inset solid offset keeps those `cavity::is_cavity_region` finds cavity: a region with a face
+  an inset solid offset keeps those `cavity::region_sides` finds cavity: a region with a face
   that has the input's face one wall behind it and none with it one wall ahead (a point solve
   along the normal). If all or none are cavity, every region is kept. This is a local test, not
-  S4's winding number.
+  S4's winding number. The inset of a whole solid (no open face) also drops every region turned
+  inside out, a lone one too: past half the body's thickness its two sides' offsets pass through
+  each other and close one. A face of such a region has the input's face one wall ahead, so the
+  points of the region beside it are nearer the input than the wall, which no point of an inset
+  is. With no other region the inset is empty.
 - **A wall carried on past its floor** (`crossing_loops.rs`, `extend_walls_across`). Two pockets
   with floors at different heights overlap, and a corner c of the deeper one stands on the higher
   one's floor just short of that pocket's wall W. The insets of the two walls at c meet at a mitre,
@@ -1305,6 +1309,19 @@ a face that stays (a step's lower top raised with the floor reaches the upper to
 closes): moved there first, the two tops would merge and the next pass would carry the upper top
 on.
 
+**A chamfer that ends on the moved face** (`chamfers_ending_on`, `offset_faces.rs`). A chamfer that
+holds its setback along an edge whose angle changes (the rim of a hole in a slope) lies on a net
+fitted between its two ends. Its definition holds at each station of its edge, and past its end there
+is no edge to go by: carried on, the net runs on straight and leaves the size it was made to. So
+where a flat face it ends on, and does not roll on, moves away from it, and no other blend follows
+the face, the chamfer is taken off, the sharp edge grows with the faces beside it, and the chamfer
+is put back at the setback its definition states, not one measured off its face. Its supports are
+told by its edges' distance to the definition's supports. Each face put back must hold that setback
+again (`held_setback`); where it does not, or the chamfer does not come off or go back, the move is
+made with the net carried on, as before. A move towards the chamfer trims it, which needs none of
+this, and takes it off only where the trim is refused. Two setbacks that differ, or a distance and
+an angle, are not taken off yet.
+
 **A hole the moved face's wall passes through** (#24675). A cone's top raised with a hole in it
 or in its round: the narrowing wall reaches inside the hole on the way, so the hole's rim and the
 top's outer rim cross (`LoopCrossing::Unmerged`), or the put-back round no longer finds its edge.
@@ -1744,6 +1761,15 @@ Under a feature taken off, the wall may not come out thicker than asked (`thicke
 That is measured to the faces that stay closed only: an open face is no outside of the wall
 (solidcraft#43217).
 
+Round bosses that overlap keep their hollows joined only while the wall leaves their insets
+crossing. Past that each boss holds a column of its own, and a shared top would need a disc for
+each, which the offset cannot make: it keeps every face's loops. For bosses in a row or a tree,
+`shell_with_parted_columns` takes them off, shells the rest, joins them back on solid and cuts the
+columns out. `parted_row` first proves that every point of a column is at least the wall from every
+face. It leaves alone a ring of bosses, insets that just touch, and a body that is no manifold
+solid because two bosses only touch along a line (`bosses_whose_insets_part_get_a_hollow_each`,
+`solidcore-ops/src/offset/tests.rs`).
+
 **The parts of an opened flat end** (`offset/flat_ends.rs`, `Body::rest_of_flat_ends`). Two bars
 from one point that still overlap at their far ends each pass through the other's flat end, so each
 end is two flat faces on one plane that meet at two corners only. Opened at the large faces alone,
@@ -1938,7 +1964,7 @@ local operation.
   one that only touches its side, is the cause. A local operation uses its fixed bound instead.
 - **Check the side and the regions.** A face use opposite its surface negates the distance
   (`faceuse_offset_with_backend`). An inset that keeps a sliver region: check
-  `cavity::is_cavity_region`'s verdict for each finite region of the merge (asked only with two
+  `cavity::region_sides`' verdict for each finite region of the merge (a shell asks only with two
   or more finite regions, §5.2).
 - **Look at the tolerances.** Edge tolerances far above the body's after an offset mean a face
   was built across a collapse or a fold; run `cargo run --release -p diagnostics -- FILE.smb --out
