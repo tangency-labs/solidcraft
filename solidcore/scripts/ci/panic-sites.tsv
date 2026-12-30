@@ -987,6 +987,7 @@ crates/solidcore-kernel/src/primitive/primitive_creation/p2/taper_walls.rs	seam_
 crates/solidcore-kernel/src/primitive/primitive_creation/p2/taper_walls.rs	walls_closing_at_apexes	int-rem	1	proven	(i + count - 1) % count	inside for i in 0..count, so count > 0
 crates/solidcore-kernel/src/primitive/primitive_creation/p2/taper_walls.rs	walls_closing_at_apexes	int-rem	2	proven	(i + 1) % count	inside for i in 0..count, so count > 0
 crates/solidcore-kernel/src/primitive/primitive_creation/p2/taper_walls.rs	with_tangent_planes	int-rem	1	proven	(i + count - 1) % count	inside for i in 0..count, so count > 0
+crates/solidcore-kernel/src/prism/near_boxes.rs	BoxTree::new	chunks	1	proven	chunks(FAN)	FAN is the constant 8, so the chunk size is never zero.
 crates/solidcore-kernel/src/prism/profile.rs	distance_to_segment	f64::clamp	1	proven	clamp(0.0, 1.0)	constant bounds, min <= max
 crates/solidcore-kernel/src/primitive/primitive_creation/p3/sweeps.rs	split_curves_on_axis	with_capacity	1	proven	Vec::with_capacity(middle.len() + 1)	middle.len() + 1 <= at.len() + 1, an in-memory Vec length
 crates/solidcore-kernel/src/query/api_queries.rs	edge_piece_points	windows	1	proven	windows(2)	constant non-zero size
