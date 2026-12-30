@@ -635,6 +635,7 @@ fn a_neighbour_that_rises_between_two_steps_rises() {
             round: &others,
             moved: &moved,
             met: [false, false],
+            inside: InsideCorner::SmoothRun,
             normal: Vec3::Z,
             distance,
             size: 1000.0,
@@ -645,6 +646,7 @@ fn a_neighbour_that_rises_between_two_steps_rises() {
             out: Vec3::Y,
             carried: Vec3::X,
             neighbour: &others[0],
+            gone: 0,
             before: false,
             met: false,
         };
