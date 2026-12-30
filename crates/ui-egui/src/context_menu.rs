@@ -885,10 +885,14 @@ pub fn radial_items(app: &SolveApp) -> Vec<Item> {
 }
 
 /// The rows of a menu as it is shown (under the ring for the viewport): [`items`], with the less
-/// common rows of a face, an edge or a body in submenus.
+/// common rows of a face, an edge, a body or a weld in submenus.
 pub(crate) fn shown(app: &SolveApp, target: &Target) -> Vec<Item> {
     let rows = items(app, target);
-    if has_submenus(app, target) { submenus::arrange(rows) } else { rows }
+    match target {
+        Target::Weld { .. } | Target::WeldSymbol { .. } | Target::Folder { .. } => submenus::arrange_welds(rows, target),
+        _ if has_submenus(app, target) => submenus::arrange(rows),
+        _ => rows,
+    }
 }
 
 /// Whether `target` is a face, an edge or a body whose menu [`submenus`] arranges.

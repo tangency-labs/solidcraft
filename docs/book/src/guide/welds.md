@@ -85,9 +85,10 @@ from what you asked, and the limits of the standard it passes.
 
 ## The Welds folder
 
-Right-click a weld, its bead or its symbol:
+Right-click a weld, its bead or its symbol for **Edit Weld**, **Suppress**, **Show/Hide** and **Delete**. The **Weld** submenu has the
+rest; the folder's own menu has its rest under **Welds**:
 
-- **Edit Weld**, **Weld Like This** (a new weld with the same settings), **Suppress**, **Delete**.
+- **Weld Like This** makes a new weld with the same settings.
 - **Rename Weld**: `W12` changes the number; any other name is shown in place of it. **Renumber Welds** numbers all of them again.
 - **Hide Bead** and **Hide Symbol** hide one without the other.
 - **Next Weld** and **Previous Weld** go from weld to weld and frame each.
