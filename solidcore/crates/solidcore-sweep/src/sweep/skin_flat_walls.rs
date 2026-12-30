@@ -400,14 +400,15 @@ fn edges_cross(k: &Kernel, b: &Brep, e1: EdgeId, e2: EdgeId) -> Result<bool> {
     let (Some(c1), Some(c2)) = (b.edge(e1)?.curve.as_ref(), b.edge(e2)?.curve.as_ref()) else {
         return Ok(false);
     };
-    crosses_at(k, c1, c2, edges_meet(k, b, e1, e2)?)
+    Ok(!crossings_at(k, c1, c2, edges_meet(k, b, e1, e2)?)?.is_empty())
 }
 
 /// Endpoints and full-multiplicity interior spline knots where continuity
-/// subdivision can split a profile curve into separate edges.
-fn curve_joints(k: &Kernel, c: &Curve) -> Result<Vec<Point3>> {
+/// subdivision can split a profile curve into separate edges, each with its parameter.
+fn curve_joints(k: &Kernel, c: &Curve) -> Result<Vec<(Point3, f64)>> {
     let ends = c.ends(k)?;
-    let mut joints = vec![ends.start, ends.end];
+    let ivl = c.natural_interval();
+    let mut joints = vec![(ends.start, ivl.min()), (ends.end, ivl.max())];
     if let CurveKind::BSpline(bs) = c.kind() {
         let degree = bs.degree()?;
         let (knots, mults) = bs.knots(None)?;
@@ -421,7 +422,7 @@ fn curve_joints(k: &Kernel, c: &Curve) -> Result<Vec<Point3>> {
             if mult >= degree {
                 let pt = bs.evaluate(u, 0, true, false)?;
                 if let Some(&v) = pt.first() {
-                    joints.push(Point3::new(v.x, v.y, v.z));
+                    joints.push((Point3::new(v.x, v.y, v.z), u));
                 }
             }
         }
@@ -429,9 +430,17 @@ fn curve_joints(k: &Kernel, c: &Curve) -> Result<Vec<Point3>> {
     Ok(joints)
 }
 
+/// Where two sides of a profile meet, by the parameters of the one and the other.
+pub(super) struct SidesMet {
+    /// Where they cross away from the joints they share.
+    pub(super) crossings: Vec<[f64; 2]>,
+    /// The joints they share.
+    pub(super) joints: Vec<[f64; 2]>,
+}
+
 /// Only a joint shared by both curves is skipped. An end of one curve can
 /// still lie on the smooth interior of another when a side is drawn in pieces.
-pub(super) fn sides_cross(k: &Kernel, a: &Curve, b: &Curve, tol: f64) -> Result<bool> {
+pub(super) fn sides_cross(k: &Kernel, a: &Curve, b: &Curve, tol: f64) -> Result<SidesMet> {
     let joints_a = curve_joints(k, a)?;
     let joints_b = curve_joints(k, b)?;
     // Use the same contact rule as the swept walls. Rounding a tangent
@@ -446,17 +455,28 @@ pub(super) fn sides_cross(k: &Kernel, a: &Curve, b: &Curve, tol: f64) -> Result<
         &CurveIntersectOptions::default(),
         contact_tol_3d(k),
     )?;
-    let shared: Vec<_> = joints_a
-        .into_iter()
-        .filter(|p| joints_b.iter().any(|q| p.distance(*q) <= tol))
-        .map(|p| (p, tol))
-        .collect();
+    let (mut shared, mut joints) = (Vec::new(), Vec::new());
+    for (p, t) in joints_a {
+        if let Some((_, u)) = joints_b.iter().find(|(q, _)| p.distance(*q) <= tol) {
+            shared.push((p, tol));
+            joints.push([t, *u]);
+        }
+    }
     let meetings = curve_meetings(k, a, b, &found, tol, &shared)?;
-    crosses_at(k, a, b, meetings)
+    Ok(SidesMet {
+        crossings: crossings_at(k, a, b, meetings)?,
+        joints,
+    })
 }
 
-/// A crossing has distinct tangent lines at an isolated meeting.
-fn crosses_at(k: &Kernel, c1: &Curve, c2: &Curve, meetings: Vec<Meeting>) -> Result<bool> {
+/// Those of `meetings` that are crossings: isolated, with distinct tangent lines.
+fn crossings_at(
+    k: &Kernel,
+    c1: &Curve,
+    c2: &Curve,
+    meetings: Vec<Meeting>,
+) -> Result<Vec<[f64; 2]>> {
+    let mut crossings = Vec::new();
     for meeting in meetings {
         let Meeting::At(t1, t2) = meeting else {
             continue;
@@ -470,10 +490,10 @@ fn crosses_at(k: &Kernel, c1: &Curve, c2: &Curve, meetings: Vec<Meeting>) -> Res
             continue;
         };
         if d1.cross(d2).length() > EFF_ZERO_SQRT {
-            return Ok(true);
+            crossings.push([t1, t2]);
         }
     }
-    Ok(false)
+    Ok(crossings)
 }
 
 /// Whether the edge `e` lies on one of the profile curves `sections` ([`straight_on`]).

@@ -24034,3 +24034,20 @@ fn extrude_two_spline_sliver() {
     let v = volume(&mut s);
     assert!(rel(v, 0.073_692_795) < 1e-6, "{v}");
 }
+
+/// Two splines that cross a hair after the corner they leave and again at x = 2.238 enclose two
+/// areas, 0.15159 and 27.58488 mm² by the integrals of the curves: both are extruded.
+#[test]
+fn splines_that_cross_beside_their_corner_and_again_extrude_to_both_areas() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane":"XY","name":"S"}));
+    for points in
+        [[[0.0, 0.0], [0.028_536_9, 0.056_943_9], [18.0, 7.0248], [30.0, 0.0]], [[30.0, 0.0], [18.0, 2.934], [1.485_554_9, 1.446_893], [0.0, 0.0]]]
+    {
+        run(&mut s, "sketch.spline.control_point", json!({"points":points,"degree":3}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch":"S","distance":14.8214,"body_name":"B","operation":"new"}));
+    let v = volume(&mut s);
+    assert!(rel(v, 411.0933) < 1e-4, "{v}");
+}

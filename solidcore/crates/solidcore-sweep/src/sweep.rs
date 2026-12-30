@@ -12,6 +12,7 @@ pub mod blended_revolve;
 pub mod bounds;
 pub mod canal;
 pub mod cornered;
+mod crossed_profile;
 pub mod directed;
 pub mod extrude;
 pub mod loft_end_frames;

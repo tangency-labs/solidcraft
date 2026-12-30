@@ -91,10 +91,11 @@
 //!   faces lie on the body's own faces (`TestSmNonManifoldSweep` sweeps a box's face
 //!   `z = 0` along `+z`).
 
+use super::crossed_profile::{Crossed, Loops};
 use crate::curve::curve::p2::CurveKind;
 use crate::curve::curve::Curve;
 use crate::error::sweep::SweepFailure;
-use crate::error::{EntityRef, Result, SolidError};
+use crate::error::{ignored, EntityRef, Result, SolidError};
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent3d::Extent3d;
 use crate::geom::tol::{zone_tol_3d, SmallTopoType, ZONE_TOL_3D};
@@ -117,9 +118,12 @@ use crate::sweep::trans_sweep_geometry::TranslationalSweepGeometry;
 use crate::topology::brep::p1::is_live_topology_member;
 use crate::topology::face::p2 as face;
 use crate::topology::{Brep, EdgeId, FaceId, RegionId, VertexId};
+use solidcore_kernel::mass::enclosure::{volume_sign, VolumeSign};
 
-/// A crossing between two distinct curves in the original sweep profile.
-pub const OP_PROFILE: &str = "sweep::api_brep::check_profile";
+/// A profile whose curves cross each other clearly, or whose sweep has no positive volume.
+pub const OP_PROFILE: &str = "sweep::api_brep::unless_crossed";
+/// `end_caps` of a taper extrusion closed at both ends.
+const BOTH_CAPS: i32 = 3;
 const OP_COPY: &str = "sweep::api_brep::copy_curves_for_consuming_sweep";
 const OP_SWEEP: &str = "sweep::api_brep";
 const OP_PIPE: &str = "sweep::api_brep::create_pipe_sweep";
@@ -192,18 +196,27 @@ pub struct PlacedCurveSweep {
 /// Only B-splines undergo sharp-end splitting. In a profile containing one,
 /// check all pairs, including adjacent sides and curves from different loops.
 /// Sweep certified boxes along the widest axis of the profile. A curve without
-/// a certified box must be compared with every other curve.
-fn check_profile(k: &Kernel, curves: &[Curve]) -> Result<()> {
+/// a certified box must be compared with every other curve. A search that fails finds no
+/// crossing; only a cancel is passed on.
+fn profile_crosses(k: &Kernel, curves: &[Curve]) -> Result<Crossed> {
     let spline = |c: &Curve| matches!(c.kind(), CurveKind::BSpline(_));
     if curves.len() < 2 || !curves.iter().any(spline) {
-        return Ok(());
+        return Ok(Crossed::No);
     }
     let tol = zone_tol_3d(k, SmallTopoType::NormalSize);
+    // (made once, for the first crossing)
+    let mut loops: Option<Loops> = None;
+    let mut worst = Crossed::No;
     let mut bounds = Extent3d::new();
     let mut sides = Vec::new();
-    for curve in curves {
+    for curve in curves.iter().enumerate() {
         k.check_cancelled(OP_PROFILE)?;
-        let bbox = curve.certified_bounding_box(k, &curve.natural_interval())?;
+        let bbox = ignored(
+            curve
+                .1
+                .certified_bounding_box(k, &curve.1.natural_interval()),
+        )?
+        .flatten();
         if let Some(b) = bbox {
             bounds = bounds.union(&b);
         }
@@ -226,15 +239,75 @@ fn check_profile(k: &Kernel, curves: &[Curve]) -> Result<()> {
                     continue;
                 }
             }
-            if super::skin_flat_walls::sides_cross(k, a, b, tol)? {
-                return Err(SolidError::invalid_input(
-                    OP_PROFILE,
-                    "the profile crosses itself",
-                ));
+            let met = ignored(super::skin_flat_walls::sides_cross(k, a.1, b.1, tol))?;
+            let Some(met) = met.filter(|met| !met.crossings.is_empty()) else {
+                continue;
+            };
+            let held = match loops.take() {
+                Some(held) => held,
+                None => Loops::of(k, curves, tol)?,
+            };
+            worst = worst.max(held.crossed(k, a, b, met)?);
+            loops = Some(held);
+            if worst == Crossed::Clearly {
+                return Ok(worst);
             }
         }
     }
-    Ok(())
+    Ok(worst)
+}
+
+/// The body of a sweep that makes nothing else, for [`unless_crossed`].
+fn solid(swept: &Brep) -> Option<&Brep> {
+    Some(swept)
+}
+
+/// The body `sweep` makes of copies of `curves`, refused where the profile crosses itself clearly
+/// ([`Crossed`]), or slightly and the body has no positive volume. Two sides drawn from one point
+/// often cross a hair after it, and such a profile sweeps to the volume its curves enclose.
+///
+/// `sweep` closes the ends whatever the caller asked for where its last argument is true: the
+/// walls of a profile without caps (`capped` false) are judged by the solid between them. Walls
+/// that close no solid, as those of an open profile, are kept.
+fn unless_crossed<R>(
+    k: &mut Kernel,
+    curves: &[Option<&Curve>],
+    capped: bool,
+    sweep: impl Fn(&mut Kernel, Vec<Curve>, bool) -> Result<R>,
+    body: impl Fn(&R) -> Option<&Brep>,
+) -> Result<R> {
+    let copies = copy_curves_for_consuming_sweep(k, curves)?;
+    // The intact profile, before a sweep splits sharp ends or introduces new vertices on an axis.
+    let crossed = profile_crosses(k, &copies)?;
+    let refused = || SolidError::invalid_input(OP_PROFILE, "the profile crosses itself");
+    if crossed == Crossed::Clearly {
+        return Err(refused());
+    }
+    let swept = sweep(k, copies, false)?;
+    if crossed == Crossed::No {
+        return Ok(swept);
+    }
+    let closed = if capped {
+        None
+    } else {
+        let copies = copy_curves_for_consuming_sweep(k, curves)?;
+        match ignored(sweep(k, copies, true))? {
+            Some(closed) => Some(closed),
+            None => return Ok(swept),
+        }
+    };
+    if let Some(solid) = body(closed.as_ref().unwrap_or(&swept)) {
+        // on a copy: the decision makes trim curves
+        let mut copy = solid.clone_standing_for_self_keeping_definitions()?;
+        let sign = ignored(volume_sign(k, &mut copy))?;
+        if matches!(
+            sign,
+            Some(VolumeSign::Negative(_) | VolumeSign::Undecided(_))
+        ) {
+            return Err(refused());
+        }
+    }
+    Ok(swept)
 }
 
 /// Deep-copies the caller's profile curves for the consuming `SmPrimitiveCreation`
@@ -243,8 +316,7 @@ fn check_profile(k: &Kernel, curves: &[Curve]) -> Result<()> {
 ///
 /// # Errors
 ///
-/// `InvalidInput` for a `None` curve or a crossing between curves ([`OP_PROFILE`]);
-/// the intersection errors or the error of the first failing copy (`SM_ERR`
+/// `InvalidInput` for a `None` curve; the error of the first failing copy (`SM_ERR`
 /// for a curve kind without `Copy`). Curves after the first failure are not copied.
 fn copy_curves_for_consuming_sweep(
     k: &Kernel,
@@ -257,16 +329,14 @@ fn copy_curves_for_consuming_sweep(
         };
         curve_copies.push(input.copy(k)?);
     }
-    // Check the intact profile once, before a linear, tapered or rotational
-    // sweep splits sharp ends or introduces new vertices on the axis.
-    check_profile(k, &curve_copies)?;
     Ok(curve_copies)
 }
 
 /// The solid swept by `curves_to_sweep` along `sweep_dir` over `sweep_dist`
 /// (`SmApiCreateLinearSweep`): one repetition, capped at both ends with `cap_ends`.
 /// The caller's curves are copied, never changed.
-/// Profiles containing splines are checked for crossings between curves here.
+/// A profile containing splines whose curves cross is refused here where they cross clearly, or
+/// its sweep has no positive volume ([`OP_PROFILE`]).
 /// For a single curve crossing itself, user-facing callers use
 /// [`CheckedLinearSweepProfile::check`] once before sweeping.
 ///
@@ -377,19 +447,20 @@ pub fn create_linear_sweep_prevalidated(
     cap_ends: bool,
 ) -> Result<Brep> {
     // Sweep copies of the inputs: CreateLinearSweep consumes the curves.
-    let curve_copies = copy_curves_for_consuming_sweep(k, curves_to_sweep)?;
-
-    let mut curve_copies: Vec<Option<Curve>> = curve_copies.into_iter().map(Some).collect();
-    build(k, |pc, model| {
-        pc.create_repeated_linear_sweep(
-            model,
-            PrimitiveModel::MAIN,
-            &mut curve_copies,
-            sweep_dir,
-            sweep_dist,
-            repeated(1, cap_ends),
-        )
-    })
+    let sweep = |k: &mut Kernel, curve_copies: Vec<Curve>, close: bool| {
+        let mut curve_copies: Vec<Option<Curve>> = curve_copies.into_iter().map(Some).collect();
+        build(k, |pc, model| {
+            pc.create_repeated_linear_sweep(
+                model,
+                PrimitiveModel::MAIN,
+                &mut curve_copies,
+                sweep_dir,
+                sweep_dist,
+                repeated(1, cap_ends || close),
+            )
+        })
+    };
+    unless_crossed(k, curves_to_sweep, cap_ends, sweep, solid)
 }
 
 /// A linear sweep with its far cap placed independently of the start cap.
@@ -470,37 +541,38 @@ fn rotational_sweep(
 ) -> Result<Brep> {
     crate::profile::profile_scope!(k, "sweep::rotational");
     // Sweep copies of the inputs: CreateRotationalSweep consumes the curves.
-    let curve_copies = copy_curves_for_consuming_sweep(k, curves_to_sweep)?;
+    let sweep = |k: &mut Kernel, curve_copies: Vec<Curve>, close: bool| {
+        // The primitive's full-turn dispatch precedes its partial-turn axis checks.
+        // A crossing axial section otherwise becomes an annulus, silently losing its centre.
+        if angle_deg.is_finite() && angle_deg.abs() >= 359.99999 {
+            let axis = if angle_deg < 0.0 { -axis } else { axis };
+            super::screw::refuse_overlapping_revolution(&curve_copies, base_pt, axis)?;
+        }
 
-    // The primitive's full-turn dispatch precedes its partial-turn axis checks.
-    // A crossing axial section otherwise becomes an annulus, silently losing its centre.
-    if angle_deg.is_finite() && angle_deg.abs() >= 359.99999 {
-        let axis = if angle_deg < 0.0 { -axis } else { axis };
-        super::screw::refuse_overlapping_revolution(&curve_copies, base_pt, axis)?;
-    }
-
-    let mut curve_copies: Vec<Option<Curve>> = curve_copies.into_iter().map(Some).collect();
-    build(k, |pc, model| match feature_scale {
-        Some(scale) => pc.create_partial_rotational_sweep_at_scale(
-            model,
-            PrimitiveModel::MAIN,
-            &mut curve_copies,
-            base_pt,
-            axis,
-            angle_deg,
-            repeated(1, cap_ends),
-            scale,
-        ),
-        None => pc.create_partial_rotational_sweep(
-            model,
-            PrimitiveModel::MAIN,
-            &mut curve_copies,
-            base_pt,
-            axis,
-            angle_deg,
-            repeated(1, cap_ends),
-        ),
-    })
+        let mut curve_copies: Vec<Option<Curve>> = curve_copies.into_iter().map(Some).collect();
+        build(k, |pc, model| match feature_scale {
+            Some(scale) => pc.create_partial_rotational_sweep_at_scale(
+                model,
+                PrimitiveModel::MAIN,
+                &mut curve_copies,
+                base_pt,
+                axis,
+                angle_deg,
+                repeated(1, cap_ends || close),
+                scale,
+            ),
+            None => pc.create_partial_rotational_sweep(
+                model,
+                PrimitiveModel::MAIN,
+                &mut curve_copies,
+                base_pt,
+                axis,
+                angle_deg,
+                repeated(1, cap_ends || close),
+            ),
+        })
+    };
+    unless_crossed(k, curves_to_sweep, cap_ends, sweep, solid)
 }
 
 /// The solid extruded from `curves_to_sweep` to `height` with a draft (taper)
@@ -522,31 +594,30 @@ pub fn create_draft_sweep(
     corner_type: bool,
     cap_ends: i32,
 ) -> Result<Brep> {
-    // Sweep copies of the inputs: CreateTaperExtrude consumes the curves.
-    let curve_copies = copy_curves_for_consuming_sweep(k, curves_to_sweep)?;
-
-    // Let CreateTaperExtrude compute the normal
-    let crv_normal = Vec3::new(0.0, 0.0, 0.0);
-
     let corner = if corner_type {
         OffsetCornerType::FilletCorner
     } else {
         OffsetCornerType::LinearExtension
     };
 
-    let mut crv_normal = crv_normal;
-    build(k, |pc, model| {
-        pc.create_taper_extrude(
-            model,
-            PrimitiveModel::MAIN,
-            curve_copies,
-            height,
-            angle_deg,
-            cap_ends,
-            &mut crv_normal,
-            corner,
-        )
-    })
+    // Sweep copies of the inputs: CreateTaperExtrude consumes the curves.
+    let sweep = |k: &mut Kernel, curve_copies: Vec<Curve>, close: bool| {
+        // Let CreateTaperExtrude compute the normal
+        let mut crv_normal = Vec3::new(0.0, 0.0, 0.0);
+        build(k, |pc, model| {
+            pc.create_taper_extrude(
+                model,
+                PrimitiveModel::MAIN,
+                curve_copies,
+                height,
+                angle_deg,
+                if close { BOTH_CAPS } else { cap_ends },
+                &mut crv_normal,
+                corner,
+            )
+        })
+    };
+    unless_crossed(k, curves_to_sweep, cap_ends == BOTH_CAPS, sweep, solid)
 }
 
 /// The pipe of radius `pipe_radius` swept along `path_curve`
@@ -1053,8 +1124,37 @@ pub fn create_taper_extrude_matching(
     }
 
     // Sweep copies of the inputs: CreateTaperExtrude consumes the curves.
-    let curve_copies = copy_curves_for_consuming_sweep(k, curves)?;
+    let sweep = |k: &mut Kernel, curve_copies: Vec<Curve>, close: bool| {
+        let end_caps = if close { BOTH_CAPS } else { end_caps };
+        taper_extrude(
+            k,
+            curve_copies,
+            normal,
+            height,
+            draft_angle_deg,
+            end_caps,
+            corner,
+            matching,
+        )
+    };
+    unless_crossed(k, curves, end_caps == BOTH_CAPS, sweep, |r| match r {
+        TaperExtrude::Solid(brep) => Some(brep),
+        TaperExtrude::Refused(_) => None,
+    })
+}
 
+/// [`create_taper_extrude_matching`] of curves it consumes.
+#[allow(clippy::too_many_arguments)]
+fn taper_extrude(
+    k: &mut Kernel,
+    curve_copies: Vec<Curve>,
+    normal: Vec3,
+    height: f64,
+    draft_angle_deg: f64,
+    end_caps: i32,
+    corner: OffsetCornerType,
+    matching: EdgeMatching,
+) -> Result<TaperExtrude> {
     // Not upstream (#30493): the taper extrusion makes a line's wall a plane and an arc's a
     // cone only for a profile square to ±Z. Off it, even 1e-6 rad (within the snap below), it
     // fits B-splines to the walls, whose seams can fail the check (a 2° draft of a rounded
@@ -1198,19 +1298,20 @@ pub fn create_linear_sweep_with_repetitions(
     }
 
     // Sweep copies of the inputs: CreateLinearSweep consumes the curves.
-    let curve_copies = copy_curves_for_consuming_sweep(k, curves_to_sweep)?;
-
-    let mut curve_copies: Vec<Option<Curve>> = curve_copies.into_iter().map(Some).collect();
-    build(k, |pc, model| {
-        pc.create_repeated_linear_sweep(
-            model,
-            PrimitiveModel::MAIN,
-            &mut curve_copies,
-            sweep_dir,
-            sweep_dist,
-            repeated(repetitions, cap_ends),
-        )
-    })
+    let sweep = |k: &mut Kernel, curve_copies: Vec<Curve>, close: bool| {
+        let mut curve_copies: Vec<Option<Curve>> = curve_copies.into_iter().map(Some).collect();
+        build(k, |pc, model| {
+            pc.create_repeated_linear_sweep(
+                model,
+                PrimitiveModel::MAIN,
+                &mut curve_copies,
+                sweep_dir,
+                sweep_dist,
+                repeated(repetitions, cap_ends || close),
+            )
+        })
+    };
+    unless_crossed(k, curves_to_sweep, cap_ends, sweep, solid)
 }
 
 /// The solid swept by revolving `curves_to_sweep` about the axis through `base_pt`
@@ -1237,25 +1338,26 @@ pub fn create_rotational_sweep_with_repetitions(
     }
 
     // Sweep copies of the inputs: CreateRotationalSweep consumes the curves.
-    let curve_copies = copy_curves_for_consuming_sweep(k, curves_to_sweep)?;
+    let sweep = |k: &mut Kernel, curve_copies: Vec<Curve>, close: bool| {
+        if angle_deg.is_finite() && angle_deg.abs() >= 359.99999 {
+            let axis = if angle_deg < 0.0 { -axis } else { axis };
+            super::screw::refuse_overlapping_revolution(&curve_copies, base_pt, axis)?;
+        }
 
-    if angle_deg.is_finite() && angle_deg.abs() >= 359.99999 {
-        let axis = if angle_deg < 0.0 { -axis } else { axis };
-        super::screw::refuse_overlapping_revolution(&curve_copies, base_pt, axis)?;
-    }
-
-    let mut curve_copies: Vec<Option<Curve>> = curve_copies.into_iter().map(Some).collect();
-    build(k, |pc, model| {
-        pc.create_partial_rotational_sweep(
-            model,
-            PrimitiveModel::MAIN,
-            &mut curve_copies,
-            base_pt,
-            axis,
-            angle_deg,
-            repeated(repetitions, cap_ends),
-        )
-    })
+        let mut curve_copies: Vec<Option<Curve>> = curve_copies.into_iter().map(Some).collect();
+        build(k, |pc, model| {
+            pc.create_partial_rotational_sweep(
+                model,
+                PrimitiveModel::MAIN,
+                &mut curve_copies,
+                base_pt,
+                axis,
+                angle_deg,
+                repeated(repetitions, cap_ends || close),
+            )
+        })
+    };
+    unless_crossed(k, curves_to_sweep, cap_ends, sweep, solid)
 }
 
 /// `nRepetitions` and `bCapEnds` with `bTestContinuity` at its default, `TRUE`.
@@ -1911,14 +2013,15 @@ mod tests {
                 Curve::from(api_curves::create_line_segment(a, b).unwrap()),
             ]
         };
-        check_profile(&k, &profile(2.0 - 1e-9)).unwrap();
-        assert!(matches!(
-            check_profile(&k, &profile(1.0)),
-            Err(SolidError::InvalidInput {
-                operation: OP_PROFILE,
-                ..
-            })
-        ));
+        assert_eq!(
+            profile_crosses(&k, &profile(2.0 - 1e-9)).unwrap(),
+            Crossed::No
+        );
+        // (the line closes no loop, so nothing tells how much the crossing turns over)
+        assert_eq!(
+            profile_crosses(&k, &profile(1.0)).unwrap(),
+            Crossed::Slightly
+        );
     }
 
     fn line() -> Curve {

@@ -10509,6 +10509,36 @@ fn extrude_refuses_crossed_spline_pieces_and_interleaved_hole() {
     }
 }
 
+/// Two sides that cross a hair after the point they share still enclose what they are drawn
+/// round. By hand, from the integrals of the two curves: the area is 79.67871 mm², and its
+/// moment about x = 0 times 2 pi, the volume of the ring, 34,155.0662 mm³.
+#[test]
+fn a_profile_that_crosses_beside_a_corner_keeps_its_volume() {
+    rig_fixes();
+    let profile = [
+        sliver_cubic([
+            [80.0, 0.0],
+            [74.257038, 3.386291],
+            [60.456366, -7.198899],
+            [62.674808, 9.991882],
+        ]),
+        Curve::Line {
+            start: [62.674808, 9.991882, 0.0],
+            end: [80.0, 0.0, 0.0],
+        },
+    ];
+    let body = extrude(&profile, Z, 10.0, 0.0, DraftCorner::Tangent, true).unwrap();
+    let volume = body.volume(1e-9).unwrap();
+    assert!(rel(volume, 796.7871) < 1e-6, "{volume}");
+    // the walls alone are kept as well
+    extrude(&profile, Z, 10.0, 0.0, DraftCorner::Tangent, false).unwrap();
+    for angle in [TAU, FRAC_PI_2] {
+        let body = revolve(&profile, [0.0; 3], [0.0, 1.0, 0.0], angle, true).unwrap();
+        let volume = body.volume(1e-9).unwrap();
+        assert!(rel(volume, 34_155.0662 * angle / TAU) < 1e-6, "{volume}");
+    }
+}
+
 #[test]
 fn extrude_and_revolve_split_spline_sliver() {
     rig_fixes();
