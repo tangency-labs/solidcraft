@@ -1703,6 +1703,27 @@ fn a_contour_flange_along_an_elliptical_arc_is_refused() {
     }
 }
 
+/// #40695: `flange-beside-a-small-chamfer-0.72.0.sc` is a 100 x 60 x 2.5 sheet with one corner
+/// chamfered 1 mm and a 15 mm flange, its outer face on the edge beside it, saved by the 0.72.0
+/// release with the flange 1.5 mm past the sheet's side. It opens as saved, says that it came out
+/// differently, and Undo shows the flange ending with the sheet. The bend (radius 2.5) takes the
+/// last 5 mm of the sheet, chamfer and all, so that part is the plate 100 x 55, the flange's flat
+/// 100 x 10 and a quarter ring between radii 2.5 and 5, 100 long.
+#[test]
+fn a_flange_0_72_0_ran_past_a_small_chamfer_opens_as_saved() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/flange-beside-a-small-chamfer-0.72.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let saved = 17_576.303_1;
+    assert!((exact_volume(&s) - saved).abs() < 1e-3, "opened as saved: {}", exact_volume(&s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("Undo shows the rebuilt one"), "{said:?}");
+    assert!((exact_volume(&s) - saved).abs() < 1e-3, "kept as saved: {}", exact_volume(&s));
+    run(&mut s, "edit.undo", json!({}));
+    let right = 2.5 * 100.0 * (55.0 + 10.0) + 100.0 * PI / 4.0 * (5.0 * 5.0 - 2.5 * 2.5);
+    assert!((exact_volume(&s) - right).abs() < 1e-3, "rebuilt: {} against {right}", exact_volume(&s));
+}
+
 /// A 150 x 100 base on a 2 mm rule with one 40 mm wall on its left edge: the part a chained
 /// flap (#4094) is made on.
 fn wall_bracket(s: &mut Session) {
@@ -13540,6 +13561,46 @@ fn a_mirrored_or_patterned_sheet_body_is_sheet_metal_with_its_flat_pattern() {
     drop(state);
     for n in names {
         run(&mut s, "sheet.flat_pattern", json!({"body": n}));
+    }
+}
+
+/// `sheet-mirrored-0.73.0.sc` is a sheet with two flanges and a hole mirrored into a new body, saved
+/// by the 0.73.0 release, whose mirror made each edge's curves on its faces again (#41017). The
+/// mirror calls no numbered kernel family, so only its fingerprint tells the saved copy from this
+/// build's. Opened, it shows as saved; the rebuild makes the same two sheets, 2 thick: a 100 x 52
+/// base, flanges 16 and 11 straight, two bends of radius 2 to 4, less a hole of radius 5.
+/// `sheet-mirrored-before-41017.sc` is the same design saved by a development build of 27 December
+/// 2026. With its results numbered as this build numbers them only the mirror's fingerprint is
+/// another than in the file.
+#[test]
+fn a_mirrored_sheet_saved_by_0_73_0_rebuilds_the_same() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures");
+    let released = fixtures.join("sheet-mirrored-0.73.0.sc");
+    let before = crate::tests::retagged(&fixtures.join("sheet-mirrored-before-41017.sc"), dir.path());
+    let one = 2.0 * 100.0 * (52.0 + 16.0 + 11.0) + 2.0 * FRAC_PI_2 * (16.0 - 4.0) / 2.0 * 100.0 - PI * 25.0 * 2.0;
+    let check = |s: &mut Session, when: &str| {
+        let bodies = run(s, "inspect.measure", json!({}))["bodies"].as_array().cloned().unwrap_or_default();
+        assert_eq!(bodies.len(), 2, "{when}: {bodies:?}");
+        for body in &bodies {
+            let got = body["volume_mm3"].as_f64().unwrap_or_default();
+            assert!(rel(got, one) < 1e-9, "{when}: {} is {got}, not {one}", body["name"]);
+        }
+        let flat = |s: &mut Session, body: &str| run(s, "sheet.flat_pattern", json!({"body": body}))["flat_size_mm"].clone();
+        assert_eq!(flat(s, "Body1 (2)"), flat(s, "Body1"), "{when}");
+    };
+    for (file, mirror) in [(released, "3f440871e5d7f7ce"), (before, "dd317976e40a929c")] {
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": file.to_string_lossy()}));
+        assert_eq!(s.model.recomputed, 0, "{file:?} shown as saved at once");
+        check(&mut s, "as saved");
+        let said = s.settle_recheck(true).join(" ");
+        assert!(!said.contains("differently"), "{file:?}: {said:?}");
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{file:?}");
+        // `mirror` is the mirror's fingerprint in the file: this build's is another, so the saved copy was not kept.
+        let now = s.model.saved(&s.doc).expect("saved").records["features"].as_array().and_then(|f| f.last()).cloned().expect("a mirror");
+        assert_ne!(now["fingerprint"], mirror, "{file:?}: {now}");
+        check(&mut s, "rebuilt");
     }
 }
 
