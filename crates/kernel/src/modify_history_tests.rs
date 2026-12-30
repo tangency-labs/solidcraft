@@ -2523,28 +2523,27 @@ fn a_face_moved_past_the_far_side_is_refused_unless_another_lump_is_left() {
     assert!(other.is_err_and(|e| format!("{e:?}").contains("nothing of the body would be left")));
 }
 
-/// A top turned or drafted down onto the plate its block stands on, ending 0.000015 mm short of the
-/// far side or past it, is refused (scx PF11477): the user reads how wide the strip is, where, and
-/// what to do (behaviour decision 264). A 10 mm cube on a plate that shares its side at x = 10. The
-/// strip is worked out by hand: the top falls 10 over 10 - short, and so meets the plate's top
-/// `short` before that side. A strip of 0.001 mm is built: 1728 for the plate and 10 x 10 x (10 - short) / 2 above it.
+/// A 10 mm cube on a plate that runs on past it at x = 10 and is as wide as it is: the cube's top, turned about its
+/// edge at x = 0 until it meets the plate 0.000015 mm short of the cube's end, or 0.00001 mm past
+/// it, would leave a strip too narrow to build (scx PF11477, behaviour decision 264). The refusal says how
+/// wide it is, where, and what to do. Turned to pass the end 0.001 mm out it builds: 28 x 10 x 4 for the plate, and
+/// above it 10 mm wide the height 10 - 10 x / 10.001 from x 0 to 10.
 #[test]
 fn a_top_that_leaves_a_strip_too_narrow_says_how_wide_and_what_to_do() {
     let cube = crate::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
-    let plate = crate::box_solid(Vec3::new(-8.0, -6.0, -4.0), Vec3::new(10.0, 18.0, 0.0)).unwrap();
+    let plate = crate::box_solid(Vec3::new(-8.0, 0.0, -4.0), Vec3::new(20.0, 10.0, 0.0)).unwrap();
     let b = crate::boolean(&plate, &cube, crate::BoolOp::Union).unwrap().unwrap();
     let (top, hinge) = (Vec3::new(5.0, 5.0, 10.0), Vec3::new(0.0, 0.0, 10.0));
     let turned = |short: f64| crate::transform_face(&b, top, Vec3::ZERO, hinge, Vec3::Y, (10.0 / (10.0 - short)).det_atan());
-    for short in [0.000_015, -0.000_015] {
+    for (short, wide) in [(0.000_015, "0.000015"), (-0.000_01, "0.00001")] {
         let e = turned(short).map(|b| b.face_count()).unwrap_err();
         let said = e.to_string();
-        assert!(said.contains("a strip only 0.000015 mm wide would be left at (10, "), "{short}: {said}");
-        assert!(said.contains("Move the face by a little more, or a little less"), "{short}: {said}");
+        assert!(said.contains(&format!("a strip only {wide} mm wide would be left at (10, ")), "{short}: {said}");
+        assert!(said.contains("Move the face by a little more or a little less"), "{short}: {said}");
         let [x, y, z] = e.location().and_then(|l| l.point).unwrap_or_else(|| panic!("no place: {said}"));
         assert!((x - 10.0).abs() < 1e-9 && z.abs() < 1e-9 && (y.abs() < 1e-9 || (y - 10.0).abs() < 1e-9), "({x}, {y}, {z})");
     }
-    let built = crate::measure(&turned(0.001).unwrap()).unwrap().volume;
-    let want = 18.0 * 24.0 * 4.0 + 10.0 * 10.0 * (10.0 - 0.001) / 2.0;
-    // Where the top runs on under the plate for its last 0.001 mm, 0.000005 mm³ goes too.
-    assert!((built - want).abs() < 1e-4, "{built} for {want}");
+    let built = crate::measure(&turned(-0.001).unwrap()).unwrap().volume;
+    let want = 28.0 * 10.0 * 4.0 + 10.0 * (100.0 - 500.0 / 10.001);
+    assert!((built - want).abs() < 1e-6, "{built} for {want}");
 }

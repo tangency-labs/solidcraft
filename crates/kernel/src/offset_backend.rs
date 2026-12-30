@@ -1260,7 +1260,7 @@ fn narrow_strip(b: &Body, e: &scx_local::LocalError, onto: impl FnOnce() -> Opti
     let mm = crate::blend::trimmed_mm;
     Some(place(
         format!(
-            "a strip only {} mm wide would be left at ({}, {}, {}), too narrow to build. Move the face by a little more, or a little less, so that no strip or a wider one stays there",
+            "a strip only {} mm wide would be left at ({}, {}, {}), too narrow to build. Move the face by a little more or a little less, so that the strip is gone or wider; if one way is refused too, the other may build",
             mm(wide),
             mm(at.x),
             mm(at.y),
