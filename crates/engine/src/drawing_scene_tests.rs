@@ -5481,6 +5481,29 @@ fn line_width_reuses_projection_but_rebuilds_hatching_and_owners() {
     run(&mut s, "drawing.set", json!({"line_weights": {"visible": 0.6}}));
     s.drawing_scenes.width_min_bytes = Some(0);
     let before = settled(&mut s, sheet);
+    // Matching scene bytes do not tell us whether the same strokes can still be picked.
+    let picks = |s: &Session| {
+        [front, section].map(|id| {
+            let drawn = &s.drawing_scenes.views[&id].drawn;
+            let owners = drawn.owners.as_ref().unwrap();
+            let items = &drawn.group.as_ref().unwrap().items;
+            let point = items
+                .iter()
+                .zip(&owners.items)
+                .find_map(|(item, owner)| match item {
+                    Item::Stroke { path, .. } if owner.is_some() => path.iter().find_map(|seg| match seg {
+                        Seg2::Line { a, b } => Some((*a + *b) * 0.5),
+                        _ => None,
+                    }),
+                    _ => None,
+                })
+                .unwrap();
+            let (at, _) = owners.nearest(items, point, 0.1).unwrap();
+            let (body, source) = owners.items[at].unwrap();
+            (owners.bodies[body].clone(), source)
+        })
+    };
+    let original_picks = picks(&s);
     let front_lines = projection_for_width(&s, front);
     let cut_lines = projection_for_width(&s, section);
     let original = s.drawing_scenes.views[&section].drawn.hatches[0].spacing_mm;
@@ -5496,6 +5519,7 @@ fn line_width_reuses_projection_but_rebuilds_hatching_and_owners() {
     let owners = cut.owners.as_ref().unwrap();
     assert!(!Arc::ptr_eq(owners, &old_owners));
     assert_eq!(owners.items.len(), cut.group.as_ref().unwrap().items.len());
+    assert_eq!(picks(&s), original_picks);
     for (id, old) in [(front, &front_lines), (section, &cut_lines)] {
         assert!(Arc::ptr_eq(old, &projection_for_width(&s, id)), "view {id} projected again");
         let stats = s.drawing_scenes.views[&id].drawn.stats.unwrap();
@@ -5505,6 +5529,7 @@ fn line_width_reuses_projection_but_rebuilds_hatching_and_owners() {
     run(&mut s, "edit.undo", json!({}));
     let restored = settled(&mut s, sheet);
     assert_eq!(bytes(&restored.scene), bytes(&before.scene));
+    assert_eq!(picks(&s), original_picks);
     assert_eq!(s.drawing_scenes.views[&section].drawn.hatches[0].spacing_mm, original);
     assert!(Arc::ptr_eq(&front_lines, &projection_for_width(&s, front)));
     assert!(Arc::ptr_eq(&cut_lines, &projection_for_width(&s, section)));
