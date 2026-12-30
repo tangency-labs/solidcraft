@@ -2452,9 +2452,22 @@ fn local_operation_on(
             k, b, &all_faces, &new_list, &moved,
         )? {
             Some(reach) => executive.set_thread_reach(reach, how.ends),
-            // Flanks an earlier offset moved, now only carried elsewhere, take the reach every
-            // other face takes, as flanks no offset has moved do.
-            None if only_carries_flanks(b, &all_faces, &new_list, &moved)? => {}
+            // Flanks an earlier offset moved, now only carried elsewhere, are taken as the nets
+            // they are stored as, with the reach every other face takes: an exact offset is
+            // continued only with a thread's own reach.
+            None if only_carries_flanks(b, &all_faces, &new_list, &moved)? => {
+                for (&face, new) in all_faces.iter().zip(&mut new_list) {
+                    let own = b.face_mut(face)?.surface.as_mut();
+                    for surface in own.into_iter().chain([new]) {
+                        if surface
+                            .kept_sweep()
+                            .is_some_and(|sweep| sweep.normal_offset_source().is_some())
+                        {
+                            surface.clear_definition();
+                        }
+                    }
+                }
+            }
             None => {
                 return Err(SolidError::invalid_input(
                     OP,
