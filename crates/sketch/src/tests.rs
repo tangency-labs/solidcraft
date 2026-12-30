@@ -5533,6 +5533,73 @@ fn an_arc_starting_on_another_short_of_its_end_meets_it_where_they_cross() {
     }
 }
 
+/// #44850 with more curves at that corner: a line from the first arc's end, and a chord from the
+/// second arc's start to a point further along that arc, so that two curves start there. Drawn in
+/// any of the 24 orders, and mirrored (the first arc then runs from that corner, not to it), the
+/// profiles are the same two: the segment the chord cuts off the second arc, and the rest of the
+/// lens. No piece of either runs on past the crossing to the first arc's end. With the line drawn
+/// before the first arc, the second arc's start took the corner's node before the cut had one, and
+/// a curve that started there later took the cut's node: one point was two nodes.
+#[test]
+fn curves_at_the_corner_of_an_arc_starting_on_another_meet_there_in_any_order() {
+    let (c0, s0) = (v(-0.1635039705907087, -5.518077011735267), v(8.875008325668947, -4.602083832065425));
+    let e0 = v(-9.13192380149508, -4.068527505343759);
+    let (c1, s1) = (v(0.06206633061310751, 2.0943099551591935), v(-9.131914955288222, -4.068509568102494));
+    let (r0, r1, d) = (c0.dist(s0), c1.dist(s1), c0.dist(c1));
+    // The lens the two arcs bound, as in the test above; the chord splits it in two. The chord's
+    // start goes onto the corner, which can be as far from it as the 2e-5 between the two arcs'
+    // ends: over the chord's 2 r1 sin 0.3 = 6.5 mm, that moves the areas by 2e-5 * 6.5 / 2 at most.
+    let a = (d * d + r0 * r0 - r1 * r1) / (2.0 * d);
+    let h = (r0 * r0 - a * a).sqrt();
+    let lens = r0 * r0 * (a / r0).det_acos() - a * h + r1 * r1 * ((d - a) / r1).det_acos() - (d - a) * h;
+    // The chord's far end, on the second arc 0.6 rad on from its start.
+    let q = c1 + Vec2::from_angle((s1 - c1).angle() + 0.6) * r1;
+    let line_end = e0 + v(-3.0, 0.5);
+    for mirror in [false, true] {
+        let m = |p: Vec2| if mirror { v(-p.x, p.y) } else { p };
+        let mut seen: Option<Vec<(Vec<String>, f64)>> = None;
+        let mut orders: Vec<Vec<usize>> = vec![vec![0]];
+        for k in 1..4 {
+            orders = orders.into_iter().flat_map(|o| (0..=k).map(move |at| [&o[..at], &[k], &o[at..]].concat())).collect();
+        }
+        assert_eq!(orders.len(), 24);
+        for order in orders {
+            let mut sk = Sketch::new();
+            let [shared, corner, start, far, chord_end] = [s0, e0, s1, line_end, q].map(|p| sk.add_point(m(p), None).unwrap());
+            for k in &order {
+                match (k, mirror) {
+                    (0, false) => sk.add_arc(c0, s0, e0, [None, Some(shared), Some(corner)], Some("c0")),
+                    (0, true) => sk.add_arc(m(c0), m(e0), m(s0), [None, Some(corner), Some(shared)], Some("c0")),
+                    (1, false) => sk.add_arc(c1, s1, s0, [None, Some(start), Some(shared)], Some("c1")),
+                    (1, true) => sk.add_arc(m(c1), m(s0), m(s1), [None, Some(shared), Some(start)], Some("c1")),
+                    (2, _) => sk.add_line_pts(corner, far, Some("line")),
+                    _ => sk.add_line_pts(start, chord_end, Some("chord")),
+                }
+                .unwrap();
+            }
+            let what = format!("mirrored {mirror}, order {order:?}");
+            let ps = find_profiles(&sk);
+            let mut got: Vec<(Vec<String>, f64)> = ps
+                .iter()
+                .map(|p| {
+                    let pieces = p.outer_pieces(&sk).unwrap();
+                    assert!(pieces.iter().all(|x| x.start.dist(x.end) > ENDPOINT_JOIN_TOL), "{what}: {pieces:?}");
+                    let mut ids: Vec<String> = pieces.iter().map(|x| x.curve.clone()).collect();
+                    ids.sort();
+                    (ids, p.area)
+                })
+                .collect();
+            got.sort_by(|x, y| x.1.total_cmp(&y.1));
+            assert_eq!(got.len(), 2, "{what}: {got:?}");
+            assert!((got.iter().map(|g| g.1).sum::<f64>() - lens).abs() < 6.6e-5, "{what}: {got:?} against {lens}");
+            if let Some(first) = &seen {
+                assert!(first.iter().zip(&got).all(|(x, y)| x.0 == y.0 && (x.1 - y.1).abs() < 1e-9), "{what}: {got:?} against {first:?}");
+            }
+            seen.get_or_insert(got);
+        }
+    }
+}
+
 /// Two corner arcs of one outline that leave their shared corner along one tangent: an arc of
 /// radius 15 and one of radius 6 inside it, touching at the origin, with 1e-10 of round-off
 /// between their ends there. The outline's corner stays at the origin. Joined at the two circles'

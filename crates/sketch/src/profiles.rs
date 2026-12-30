@@ -3128,6 +3128,22 @@ fn conic_lies_on_its_chord(sk: &Sketch, ci: usize, tol: f64) -> bool {
     a.dist(b) > MERGE_TOL && side_of(&Shape::Line { a, b }, apex).abs() <= tol
 }
 
+/// The first node of `grid` (cells `tol` wide) within `tol` of `p`, looking at the cell of `p`
+/// and the eight around it.
+fn node_near(grid: &std::collections::HashMap<(i64, i64), Vec<usize>>, nodes: &[Vec2], p: Vec2, tol: f64) -> Option<usize> {
+    let (cx, cy) = ((p.x / tol).floor() as i64, (p.y / tol).floor() as i64);
+    for dx in -1..=1 {
+        for dy in -1..=1 {
+            if let Some(v) = grid.get(&(cx + dx, cy + dy))
+                && let Some(i) = v.iter().copied().find(|i| nodes.get(*i).is_some_and(|q| q.dist(p) <= tol))
+            {
+                return Some(i);
+            }
+        }
+    }
+    None
+}
+
 fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -> Island {
     let tol = NODE_TOL;
     let mut incomplete = false;
@@ -3601,37 +3617,50 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
     // its corner's. The piece from the cut to the curve's end then leads nowhere and is pruned,
     // as where the end's curve comes first and the cut takes the end's node. Joined at the corner
     // instead, the outline took that piece too: it ran on past the cut to the curve's end, and from
-    // there back to where the two curves cross (#44850).
+    // there back to where the two curves cross (#44850). Such an end has one node however many
+    // curves end there (`met`). Met while its corner has a node and the cut's node is still to
+    // come (another curve of the corner came first), it waits: a node of its own outside the grid,
+    // which becomes the cut's node, or the corner's if there is none, once every piece has its
+    // nodes (`waiting`).
+    let mut met: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+    let mut waiting: Vec<(usize, Vec2, usize)> = Vec::new();
     let mut node = |p: Vec2, endpoint: Option<usize>| -> usize {
         let group = endpoint.and_then(|i| endpoint_groups.get(i).copied());
         let corner = group.and_then(|group| endpoint_nodes.get(&group).copied());
-        let at_cut = endpoint.is_some_and(|i| meets_at_cut.contains(&i));
+        let at_cut = endpoint.filter(|i| meets_at_cut.contains(i));
+        if let Some(i) = at_cut.and_then(|e| met.get(&e).copied()) {
+            return i;
+        }
         if let Some(i) = corner
-            && !at_cut
+            && at_cut.is_none()
         {
             return i;
         }
         let (cx, cy) = cell(p);
-        for dx in -1..=1 {
-            for dy in -1..=1 {
-                if let Some(v) = grid.get(&(cx + dx, cy + dy))
-                    && let Some(i) = v.iter().copied().find(|i| nodes.get(*i).is_some_and(|q| q.dist(p) <= tol))
-                {
-                    if let Some(group) = group {
-                        endpoint_nodes.entry(group).or_insert(i);
-                    }
-                    return i;
+        let i = match node_near(&grid, &nodes, p, tol) {
+            Some(i) => {
+                if let Some(group) = group {
+                    endpoint_nodes.entry(group).or_insert(i);
                 }
+                i
             }
-        }
-        if let Some(i) = corner {
-            return i;
-        }
-        nodes.push(p);
-        let i = nodes.len() - 1;
-        grid.entry((cx, cy)).or_default().push(i);
-        if let Some(group) = group {
-            endpoint_nodes.insert(group, i);
+            None => {
+                nodes.push(p);
+                let i = nodes.len() - 1;
+                match corner {
+                    Some(c) => waiting.push((i, p, c)),
+                    None => {
+                        grid.entry((cx, cy)).or_default().push(i);
+                        if let Some(group) = group {
+                            endpoint_nodes.insert(group, i);
+                        }
+                    }
+                }
+                i
+            }
+        };
+        if let Some(e) = at_cut {
+            met.insert(e, i);
         }
         i
     };
@@ -3798,6 +3827,19 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
                     });
                 }
             }
+        }
+    }
+    // The ends that waited take the node within `tol` of them, now that every cut has one.
+    if !waiting.is_empty() {
+        let mut taken: Vec<usize> = (0..nodes.len()).collect();
+        for &(w, p, corner) in &waiting {
+            if let Some(slot) = taken.get_mut(w) {
+                *slot = node_near(&grid, &nodes, p, tol).unwrap_or(corner);
+            }
+        }
+        for e in &mut edges {
+            e.u = taken.get(e.u).copied().unwrap_or(e.u);
+            e.v = taken.get(e.v).copied().unwrap_or(e.v);
         }
     }
     // A piece no longer than the end join tolerance that runs beside another piece between the
