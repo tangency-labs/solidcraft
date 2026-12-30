@@ -9079,9 +9079,9 @@ mod projection_cache_tests {
         let block = box_solid(Vec3::new(-10.0, -10.0, 0.0), Vec3::new(10.0, 10.0, 20.0)).unwrap();
         let bored = boolean(&block, &cylinder(Vec3::new(0.0, 0.0, -1.0), Vec3::Z, 5.0, 22.0).unwrap(), BoolOp::Cut).unwrap().unwrap();
         vec![
-            // Of its faces, the one towards +Y and the top look at the plane: each has three edges on the
-            // outline and shares the fourth.
-            ("a block at a slant", block, slant, Some(6), ends(-10.0, -20.0, 10.0, 8.0)),
+            // Its top and the face towards +Y are seen, one above the other and as wide: a rectangle, whose
+            // sides at x = -10 and 10 each run along an edge of both.
+            ("a block at a slant", block, slant, Some(4), ends(-10.0, -20.0, 10.0, 8.0)),
             // Two sides, and half of each rim, an ellipse.
             ("a shaft at a slant", shaft.clone(), slant, Some(4), ends(-5.0, -12.0, 5.0, 0.0)),
             // The start of a rim parts one of the halves again.
