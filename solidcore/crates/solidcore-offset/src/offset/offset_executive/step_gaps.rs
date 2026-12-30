@@ -1307,7 +1307,12 @@ impl OffsetExecutive {
         let ext_domain = ext.natural_uv_domain_with_nurb(kernel)?;
         let chord = BSplineCurve::create_line_segment(3, vertex_point, gap_end)?;
         let exact = self.create_offset_solid();
-        let straight = chord_on_surface(kernel, &ext, &ext_domain, &chord, tol, exact)?;
+        // At a corner a local operation opened beside a crossing tangent edge
+        // (solidcraft#38166) the segment is the edge two of the four faces meet along, one of
+        // them curved: a plane holds the chord, the other face does not, and closes its gap with
+        // their section. Both take the section.
+        let opened = original_vertex.is_some_and(|v| self.opened_corners.contains(&v));
+        let straight = !opened && chord_on_surface(kernel, &ext, &ext_domain, &chord, tol, exact)?;
 
         // The segment, from the vertex to the gap end, joined at the gap end: the face's
         // section by the offset face that holds both ends (#21215), straight where the chord
@@ -1460,8 +1465,12 @@ impl OffsetExecutive {
         output.vertex.ok_or_else(|| null("split without vertex"))?;
         // (#29124) the split keeps `e` for one part: where that is the segment (its end at the
         // vertex), the original edge uses `e`'s uses are the offset of go to the other part,
-        // the offset edge a sheet's side wall is built on (a thickened sheet only)
-        if let Some([kept, rest]) = output.edges.filter(|_| self.create_offset_solid()) {
+        // the offset edge a sheet's side wall is built on (a thickened sheet, and an opened
+        // corner: the edge's other end can be one too, found by the edge it is the offset of)
+        if let Some([kept, rest]) = output
+            .edges
+            .filter(|_| opened || self.create_offset_solid())
+        {
             let mut kept_is_segment = false;
             for x in edge::vertices(b, kept, None)?.into_iter().flatten() {
                 kept_is_segment |= b.vertex(x)?.point.distance(vertex_point) <= tol;
@@ -2425,13 +2434,15 @@ impl OffsetExecutive {
     pub(super) fn split_edges_at_step_corners(
         &mut self,
         kernel: &mut Kernel,
+        original: &Brep,
         gap_ends: &[Point3],
         notifications: &mut OffsetNotifications<'_>,
     ) -> Result<()> {
         let mut b = self
             .take_offset_brep()
             .ok_or_else(|| null("no offset B-rep"))?;
-        let r = self.split_edges_at_step_corners_in(kernel, &mut b, gap_ends, notifications);
+        let r =
+            self.split_edges_at_step_corners_in(kernel, original, &mut b, gap_ends, notifications);
         self.set_offset_brep(b);
         r
     }
@@ -2439,6 +2450,7 @@ impl OffsetExecutive {
     fn split_edges_at_step_corners_in(
         &mut self,
         kernel: &mut Kernel,
+        original: &Brep,
         b: &mut Brep,
         gap_ends: &[Point3],
         notifications: &mut OffsetNotifications<'_>,
@@ -2509,6 +2521,15 @@ impl OffsetExecutive {
                         },
                         Site::point(p),
                     ));
+                }
+                // The old uses now belong to just one piece. Restoring their
+                // source would give that piece the whole edge's interval again.
+                for &u in &b.edge(e)?.edgeuses {
+                    for source in self.edgeuse_to_edgeuses.firsts(u) {
+                        if let Some(orig_e) = eu::edge(original, source)? {
+                            self.unkeep_original_edge(original, orig_e)?;
+                        }
+                    }
                 }
             }
         }
@@ -4664,6 +4685,10 @@ impl OffsetExecutive {
             if self.keeps_vertex(original, v0)? {
                 continue;
             }
+            // (solidcraft#38166) the mates of its edges ended them at its two new corners
+            if self.opened_corners.contains(&v0) {
+                continue;
+            }
             if let Some(split) = corner_split(original, b, v0, &sheet_of, tol)? {
                 corners.insert(v0, split);
             } else if let Some(split) =
@@ -5557,13 +5582,39 @@ mod tests {
             merge_identities: None,
         };
         let mut exec = OffsetExecutive::new(OffsetOperation::LocalOperation, -0.2, b.tolerance());
+        // Only one use on the copy needs to identify the stationary source.
+        // A skipped split keeps it whole. An interior split disqualifies every use.
+        let original = b.clone_for_trial().unwrap();
+        let uses = edge::edgeuses(&original, e, None, None).unwrap();
+        exec.kept_edges.insert(e);
+        exec.kept_edgeuses.extend(uses.iter().copied());
+        exec.relate_edgeuses(uses[1], uses[1]);
         exec.split_edges_at_step_corners_in(
             &mut kernel,
+            &original,
             &mut b,
-            &[near_end, inner],
+            &[near_end],
             &mut notifications,
         )
         .unwrap();
+        assert!(exec.kept_edges.contains(&e));
+        assert!(uses.iter().all(|&u| exec.keeps_edgeuse(u)));
+
+        exec.split_edges_at_step_corners_in(
+            &mut kernel,
+            &original,
+            &mut b,
+            &[inner],
+            &mut notifications,
+        )
+        .unwrap();
+        assert!(!exec.kept_edges.contains(&e));
+        assert!(uses.iter().all(|&u| !exec.keeps_edgeuse(u)));
+        let piece = edge::interval(&b, e).unwrap();
+        assert_ne!(piece, edge::interval(&original, e).unwrap());
+        exec.restore_kept_edges_in(&mut kernel, &original, &mut b, &mut notifications)
+            .unwrap();
+        assert_eq!(edge::interval(&b, e).unwrap(), piece);
         assert_eq!(bp1::edges(&b, None).unwrap().len(), edges.len() + 1);
         assert!(bp1::vertices(&b, None)
             .unwrap()

@@ -21,7 +21,7 @@ use solidcraft_io::{StepFeature, vfs};
 
 use super::import::{self, Place, Plan, Slot, Tree};
 use super::{DesignSnapshot, StepOptions, bad};
-use crate::schema::insert_step::StepInserted;
+use crate::schema::insert_step::{StepInserted, StepTask};
 use crate::{EngineError, Result, Session};
 
 /// The most a written rotation may be from an exact one, as [`solidcraft_doc::rotation_deviation`]
@@ -547,8 +547,8 @@ impl Build<'_> {
         let Self { path, name, options, structure, plan, contents, read, mut said } = self;
         let mut placed = import::add_components(s, &import::component_name(path, name), plan)?;
         let (mut features, mut surface_bodies) = (Vec::new(), Vec::new());
-        // The shapes a file names for its parts, once however many parts the file is for.
-        let (mut representations, mut told) = (Vec::new(), HashSet::new());
+        // Report each selected file once, however many parts use it. Entity numbers are local to that file.
+        let (mut representations, mut step_tasks, mut told) = (Vec::new(), Vec::new(), HashSet::new());
         // Deleting an import that made its component deletes all there is in it: not for one that
         // shares it with another file of the part, or with the parts of an assembly.
         let assemblies: HashSet<Option<usize>> = plan.places.iter().map(|place| place.parent).collect();
@@ -567,6 +567,7 @@ impl Build<'_> {
                 surface_bodies.extend(super::surfaced_bodies(&sf.import, &sf.body_names));
                 if told.insert(key.as_str()) {
                     representations.extend(sf.import.representations.iter().map(Into::into));
+                    step_tasks.extend(sf.import.step_tasks.iter().map(|record| StepTask::from_record(record, Some(key))));
                 }
                 let (id, below) = import::add_into_component(
                     s,
@@ -660,6 +661,7 @@ impl Build<'_> {
             split_files: None,
             surface_bodies,
             representations,
+            step_tasks,
             step_import: None,
             pmi: None,
         };
