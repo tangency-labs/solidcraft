@@ -276,23 +276,22 @@ fn a_plan_stopped_anywhere_is_refused_and_one_not_stopped_is_the_same() {
     }
 }
 
-/// The loops that hold every node or chord of a face against the others ask on their own: a face
-/// of thousands of holes spends minutes in one of them (#43413).
+/// The loop that holds every chord of a face against the others asks on its own: a face of
+/// thousands of holes spends long in it (#43413).
 #[test]
-fn the_loops_over_a_faces_nodes_and_chords_ask_whether_to_stop() {
+fn the_loop_over_a_faces_chords_asks_whether_to_stop() {
     let f = det::powi(2.0_f64, -20);
     let mut nodes = crossing_test_nodes(f);
     nodes[4].points[0] = Vec3::new(f, 0.0, 0.0);
     nodes[7].points[1] = nodes[4].points[0];
     let fb = crossing_test_boundary(&nodes, false, [1.0; 2]);
-    let at = fb.segments[0].iter().position(|&seg| seg == (0, 0)).expect("first edge");
     let s = poles::Face::new(
         EvalSurface::Plane { origin: (Vec3::ZERO).into(), du: (Vec3::X).into(), dv: (Vec3::Y).into() },
         0.0,
     );
-    let look = || (touch(&fb, &nodes, (0, at), (0, 0), 0.0).is_some(), tangle::events(&s, 0.0, &fb.loops).is_empty());
-    assert_eq!(look(), (true, false));
-    assert_eq!(crate::stoppable(|| true, look), ((false, true), true));
+    let look = || tangle::events(&s, 0.0, &fb.loops).is_empty();
+    assert!(!look(), "the boundary crosses itself");
+    assert_eq!(crate::stoppable(|| true, look), (true, true));
 }
 
 /// A face meeting itself along a line (a hole's wall tangent inside the wall round it, cut from

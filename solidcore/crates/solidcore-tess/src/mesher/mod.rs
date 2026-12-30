@@ -2417,11 +2417,6 @@ fn touch(
         let segs = fb.segments.get(l)?;
         let m = lp.pts.len();
         for (k, &p) in lp.pts.iter().enumerate() {
-            // Each node is held against every node of the edge, of which there may be thousands.
-            // Told to stop, the plan is refused whatever is found.
-            if k.is_multiple_of(64) && crate::stop::asked() {
-                return None;
-            }
             // The node's edges: the segment starting at it and the one ending there.
             let edges_at = [
                 segs.get(k).map(|s| s.0),
