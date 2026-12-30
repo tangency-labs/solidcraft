@@ -297,7 +297,8 @@ pub struct OccurrenceDof {
 
 /// What `joint.edit` returns: the edited joint, the joints that disagree with the solved
 /// placement, and those the solve could not apply. Unless `quiet`, also each occurrence's degrees
-/// of freedom and the occurrences fixed in place.
+/// of freedom and the occurrences fixed in place. Its `warnings` also name each value that a
+/// drawing view's position or a kept motion trace had and the joint's new type has not.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct EditJointResult {
     /// The edited joint, by id.
@@ -312,8 +313,9 @@ pub struct EditJointResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fixed: Option<Vec<u64>>,
     /// Both sides moved to other faces with `flip` left out while the joint has `flip: true`: that
-    /// flip was set for the old faces and may turn b over on the new ones. Left out when there is
-    /// none.
+    /// flip was set for the old faces and may turn b over on the new ones. Also each motion study
+    /// key that a changed type moved to another value of the joint, or dropped. Left out when there
+    /// is none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
