@@ -33,7 +33,7 @@
 //! are merged into regions. Walls that cross or meet come out as one region where they touch.
 
 use cad_geom::det::DetMath;
-use cad_geom::loop_corner::{opening_corner, semicircle, tangent_round};
+use cad_geom::loop_corner::{arc_holds, arc_started_at, curve_ends_at, semicircle, side_round};
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::{Aabb2, ArcMap, regions_apart};
@@ -141,6 +141,15 @@ pub struct WallRound {
     pub end: bool,
 }
 
+impl WallRound {
+    /// The ends of the wall's `curves` it stands at, in their order: the curve's index, and `false`
+    /// for its start, `true` for its end. `curves` as [`thin_wall_profile`] takes them. None at the
+    /// corner of an area whose curves cross there.
+    pub fn curve_ends(&self, curves: &[Vec<Seg2>]) -> Vec<(usize, bool)> {
+        curve_ends_at(curves, self.at, MERGE_TOL)
+    }
+}
+
 /// A thin wall's profile in its sketch.
 #[derive(Clone, Debug, Default)]
 pub struct WallProfile {
@@ -154,14 +163,7 @@ pub struct WallProfile {
 impl WallProfile {
     /// The round that `segment` of one of the regions is, or is a part of.
     pub fn round_of(&self, segment: &Seg2) -> Option<&WallRound> {
-        let Seg2::Arc { center: at, radius: r, .. } = *segment else { return None };
-        let middle = segment.mid();
-        self.rounds.iter().find(|round| {
-            let Seg2::Arc { center, radius, .. } = round.arc else { return false };
-            center.dist(at) <= MERGE_TOL
-                && (radius - r).abs() <= MERGE_TOL
-                && round.arc.point_at(round.arc.closest_param(middle)).dist(middle) <= MERGE_TOL
-        })
+        self.rounds.iter().find(|round| arc_holds(&round.arc, segment, MERGE_TOL))
     }
 }
 
@@ -516,14 +518,7 @@ fn corner_round(p: Vec2, tin: Vec2, q: Vec2, tout: Vec2, reach: [f64; 2], from: 
     if from.dist(to) <= CLEAR_GAP {
         return None;
     }
-    let [before, after] = reach;
-    if (before - after).abs() > MERGE_TOL {
-        return tangent_round(from, tin, to, tout);
-    }
-    let [arc, _] = opening_corner(p, tin, q, tout, before, true).pieces;
-    let arc = arc?;
-    // The two ends may be up to `MERGE_TOL` apart: the arc starts where the wall before it ends.
-    Some(vec![if arc.start() == from { arc } else { arc_from(&arc, from).unwrap_or(arc) }])
+    side_round((p, tin, from), (q, tout, to), reach, MERGE_TOL, FIT_TOL)
 }
 
 fn seg_is_finite(s: &Seg2) -> bool {
@@ -1061,7 +1056,7 @@ fn side_path(chain: &Chain, runs: &[Vec<Seg2>], d: f64, corners: WallCorners) ->
             if let (0, Some(p)) = (k, head.1) {
                 // An arc that cannot be turned stays as it is, starting up to `MERGE_TOL` from
                 // where the run before it ends.
-                piece = if *turned { arc_from(&piece, p).unwrap_or(piece) } else { with_start(&piece, p) };
+                piece = if *turned { arc_started_at(&piece, p, FIT_TOL).unwrap_or(piece) } else { with_start(&piece, p) };
             }
             if let (true, Some(p)) = (k == last, tail.1) {
                 piece = with_end(&piece, p);
@@ -1345,26 +1340,6 @@ fn with_start(s: &Seg2, p: Vec2) -> Seg2 {
         Seg2::Cubic { p0, p1, p2, p3 } => Seg2::Cubic { p0: p, p1: p1 + (p - p0), p2, p3 },
         _ => *s,
     }
-}
-
-/// The arc `s` turned about its end to start at `p`, a point within [`MERGE_TOL`] of its start:
-/// of the arcs from `p` to where `s` ends, the one whose centre is nearest the old one. `None`
-/// when that centre is more than [`FIT_TOL`] from the old one (a short arc whose start is off
-/// across its chord).
-fn arc_from(s: &Seg2, p: Vec2) -> Option<Seg2> {
-    let Seg2::Arc { center, sweep, .. } = *s else { return None };
-    let end = s.end();
-    // The centre lies on the chord's bisector: the old centre moved onto it along the chord.
-    // (Keeping the radius instead moves it along the bisector, by up to the square root of the
-    // radius times the gap where the chord is nearly a diameter, or finds no centre at all.)
-    let along = (end - p).normalized()?;
-    let centre = center - along * (center - p.lerp(end, 0.5)).dot(along);
-    let (from, to) = ((p - centre).angle(), (end - centre).angle());
-    // The same way round, by the turn nearest the old one.
-    let turns = ((sweep - (to - from)) / TAU).round();
-    let sweep = to - from + turns * TAU;
-    let moved = Seg2::Arc { center: centre, radius: centre.dist(end), start: from, sweep };
-    (moved.start().dist(p) <= 1e-9 && moved.end().dist(end) <= 1e-9 && centre.dist(center) <= FIT_TOL).then_some(moved)
 }
 
 /// `s` ending at `p` instead (see [`with_start`]).

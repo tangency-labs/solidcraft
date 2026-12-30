@@ -1055,3 +1055,42 @@ fn a_round_ended_wall_tapers() {
     close(volume(&mut s), 1200.0 + 3000.0 * t + std::f64::consts::PI * (40.0 + 200.0 * t + 1000.0 / 3.0 * t * t));
     assert_eq!(body_count(&mut s), 1);
 }
+
+/// #36496 review: a circle of the sketch that the wall's round end happens to run along is not one
+/// of its curves, so the end keeps its name: a line from (0, 0) to (30, 0), 4 thick, and a circle
+/// of radius 2 about its start.
+#[test]
+fn a_round_end_on_an_unrelated_circle_keeps_its_name() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [30, 0]], "ids": ["l1"]}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 2, "id": "c1"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let wall = json!({"sketch": "Path", "thin": true, "curves": ["l1"], "thickness": 4, "distance": 10, "name": "Wall", "wall_ends": "round"});
+    run(&mut s, "solid.extrude", wall);
+    no_errors(&s, "circle at the end");
+    let names: Vec<String> = wall_faces(&s).into_keys().collect();
+    assert_eq!(names, ["F2:wall:l1:end", "F2:wall:l1:left", "F2:wall:l1:right", "F2:wall:l1:start"]);
+}
+
+/// #36496 review: ends or corners that are no text are refused, not read as the default; null is
+/// left out.
+#[test]
+fn wall_ends_and_corners_that_are_no_text_are_refused() {
+    let mut s = Session::default();
+    rectangle(&mut s);
+    let before = s.doc.to_json();
+    let wall = |key: &str, v: Value| {
+        let mut p = json!({"sketch": "Outline", "thin": true, "thickness": 2, "distance": 5});
+        p[key] = v;
+        p
+    };
+    for key in ["wall_ends", "wall_corners"] {
+        for v in [json!(true), json!(1), json!(["round"]), json!({"round": true})] {
+            let e = s.execute("solid.extrude", &wall(key, v.clone())).err().map(|e| e.to_string()).unwrap_or_default();
+            assert!(e.contains(&format!("`{key}` must be text")), "{key} {v}: {e}");
+            assert_eq!(s.doc.to_json(), before, "{key} {v}");
+        }
+        run(&mut s.scratch(), "solid.extrude", wall(key, Value::Null));
+    }
+}

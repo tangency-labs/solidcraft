@@ -3356,11 +3356,11 @@ fn thin_param(s: &Session, p: &Value, sketch: u64, cmd: &str, outline: Option<&P
         None => true,
         Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`whole_curves` must be true or false"))?,
     };
-    let ends = match str_(p, "wall_ends") {
+    let ends = match given_text(p, "wall_ends", "square or round", cmd)? {
         None => WallEnds::default(),
         Some(o) => WallEnds::parse(o).ok_or_else(|| bad(cmd, format!("unknown wall ends `{o}` (square or round)")))?,
     };
-    let corners = match str_(p, "wall_corners") {
+    let corners = match given_text(p, "wall_corners", "mitre or round", cmd)? {
         None => WallCorners::default(),
         Some(o) => WallCorners::parse(o).ok_or_else(|| bad(cmd, format!("unknown wall corners `{o}` (mitre or round)")))?,
     };
@@ -3368,6 +3368,15 @@ fn thin_param(s: &Session, p: &Value, sketch: u64, cmd: &str, outline: Option<&P
     // Refuse a wall that can't be built now, with the reason, rather than a failed feature.
     thin_regions(s, ss, &thin, outline.unwrap_or(&ProfileSel::All)).map_err(|e| bad(cmd, e))?;
     Ok(thin)
+}
+
+/// The text of `key`, `None` where it is left out or null; any other value is refused, not read as
+/// left out. `choices` is what it may say.
+fn given_text<'a>(p: &'a Value, key: &str, choices: &str, cmd: &str) -> Result<Option<&'a str>> {
+    match p.get(key).filter(|v| !v.is_null()) {
+        None => Ok(None),
+        Some(v) => v.as_str().map(Some).ok_or_else(|| bad(cmd, format!("`{key}` must be text ({choices})"))),
+    }
 }
 
 /// The regions of a thin wall in its (solved) sketch, with the current parameter values; with
