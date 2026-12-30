@@ -33,10 +33,10 @@ use solidcraft_doc::annotations::{AnnotationPlane, Annotations, ModelControls, a
 use solidcraft_doc::model_ref::{ModelEdge, ModelFace};
 use solidcraft_geom::gdt::{Characteristic, MaterialModifier, Standard, ZoneShape};
 use solidcraft_kernel::{
-    FaceSurface, PmiDatum, PmiDatumRef, PmiDimension, PmiEdge, PmiFace, PmiFit, PmiItem, PmiMaterial, PmiMeasured, PmiQualifier, PmiSize,
-    PmiStandard, PmiTolerance, PmiToleranceKind, PmiVertex, PmiZone, StepPmi,
+    FaceSurface, PmiDatum, PmiDatumRef, PmiDimension, PmiEdge, PmiFace, PmiFit, PmiItem, PmiMaterial, PmiMeasured, PmiPrinciple, PmiQualifier,
+    PmiSize, PmiStandard, PmiTolerance, PmiToleranceKind, PmiVertex, PmiZone, StepPmi,
 };
-use solidcraft_sketch::{Constraint, ConstraintKind, CurveKind, DimensionRole, DimensionTolerance, LinkKind, LinkSource, Sketch};
+use solidcraft_sketch::{Constraint, ConstraintKind, CurveKind, DimensionRole, DimensionTolerance, LinkKind, LinkSource, SizeForm, Sketch};
 
 /// How far a Ø or R dimension's saved model point may lie off its face and still find it, mm.
 const ON_FACE: f64 = 1e-4;
@@ -312,7 +312,14 @@ fn dimension(bodies: &[&ModelBody], plane: &AnnotationPlane, c: &Constraint) -> 
         Some(DimensionTolerance::Limits { upper, lower }) => (Some([upper - value, lower - value]), None),
         Some(DimensionTolerance::Fit { fit }) => (None, Some(fit_class(fit)?)),
     };
-    Ok(PmiDimension { measured, value, deviations, qualifier, fit, datum: None })
+    Ok(PmiDimension { measured, value, deviations, qualifier, fit, datum: None, principle: c.size_form.map(principle) })
+}
+
+fn principle(form: SizeForm) -> PmiPrinciple {
+    match form {
+        SizeForm::Envelope => PmiPrinciple::Envelope,
+        SizeForm::Independent => PmiPrinciple::Independency,
+    }
 }
 
 /// An ISO 286 class (`H7`, `js6`) split into its deviation letters and its grade.
@@ -448,6 +455,13 @@ pub(crate) fn step_pmi(annotations: &Annotations, units: &str, bodies: &[&ModelB
             "the standard: the annotations read in ISO 1101 and in ASME Y14.5, by component, and a STEP file names one for its part; it names none"
                 .to_owned(),
         );
+    }
+    // A dimension that says what the file's standard says anyway leaves it to the standard.
+    if let Some(standard) = report.standard {
+        let plain = principle(solidcraft_doc::annotations::size_form_by(standard));
+        for d in pmi.dimensions.iter_mut().filter(|d| d.principle == Some(plain)) {
+            d.principle = None;
+        }
     }
     pmi.standard = report.standard.map(|s| match s {
         Standard::Iso1101_2017Iso5459_2024 => PmiStandard::Iso1101,

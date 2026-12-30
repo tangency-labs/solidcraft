@@ -2039,6 +2039,156 @@ fn a_diameter_on_a_face_projected_whole_stays_and_is_lost_when_its_hole_goes() {
     assert!(refused(&mut s, "sketch.delete", json!({"sketch": plane, "entities": ["k1"]})).contains("unknown sketch entity"));
 }
 
+/// The Ø12 hole of [`model_fixture`]'s box as a toleranced size on a front plane, in a design in
+/// `units`: the plane and the dimension.
+fn toleranced_bore(units: &str) -> (Session, u64, String) {
+    let mut s = model_fixture();
+    run(&mut s, "document.units", json!({"units": units}));
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    run(
+        &mut s,
+        "sketch.dimension",
+        json!({"sketch": plane, "entities": [{"edge": [46, 0, 15], "body": "Box"}], "type": "diameter", "text_at": [60, 30], "tolerance": {"plus": 0.05, "minus": 0.05}}),
+    );
+    let bore = run(&mut s, "annotation.list", json!({"kind": "dimension"}))["items"][0]["id"].as_str().unwrap().to_owned();
+    (s, plane, bore)
+}
+
+/// #36548: the same bore in both standards, saying nothing itself, and saying either. ISO 8015 keeps
+/// size and form independent and ASME Y14.5's Rule #1 holds the form in the envelope; Ⓔ says the
+/// second in ISO and Ⓘ the first in ASME. The STEP file names only what its standard doesn't say
+/// (CAx-IF PMI practice 4.1, table 5).
+#[test]
+fn a_size_limits_the_form_by_the_standard_unless_it_says_itself() {
+    let said = |form: &str, source: &str| json!({"form": form, "source": source});
+    let rows = [
+        ("mm", json!(null), said("independent", "standard"), "⌀12 ±0.05", ""),
+        ("mm", json!("envelope"), said("envelope", "dimension"), "⌀12 ±0.05 Ⓔ", "envelope requirement"),
+        ("mm", json!("independent"), said("independent", "dimension"), "⌀12 ±0.05", ""),
+        ("in", json!(null), said("envelope", "standard"), "⌀0.4724 ±0.05", ""),
+        ("in", json!("envelope"), said("envelope", "dimension"), "⌀0.4724 ±0.05", ""),
+        ("in", json!("independent"), said("independent", "dimension"), "⌀0.4724 ±0.05 Ⓘ", "independency"),
+    ];
+    for (units, form, reads, text, named) in rows {
+        let row = format!("{units}, {form}");
+        let (mut s, plane, bore) = toleranced_bore(units);
+        let file = |s: &Session| serde_json::to_string(&*s.doc).unwrap();
+        let start = file(&s);
+        assert!(!start.contains("size_form"), "{row}: a size that says nothing saves nothing");
+        let set = |form: &Value| json!({"sketch": plane, "dimension": bore, "form": form});
+        let reply = run(&mut s, "sketch.dimension_tolerance", set(&form));
+        assert_eq!((&reply["form"], &reply["changed"]), (&form, &json!(!form.is_null())), "{row}");
+        let item = run(&mut s, "annotation.list", json!({"kind": "dimension"}))["items"][0].clone();
+        assert_eq!((&item["size_form"], &item["text"]), (&reads, &json!(text)), "{row}");
+        let (pmi, step) = export_pmi(&mut s, json!({}));
+        assert_eq!(pmi["dimensions"], 1, "{row}: {pmi}");
+        assert!(step.contains(&format!("SHAPE_DIMENSION_REPRESENTATION('{named}'")), "{row}: {step}");
+        let reopened: solidcraft_doc::Document = serde_json::from_str(&file(&s)).unwrap();
+        assert_eq!(reopened.annotations, s.doc.annotations, "{row}");
+        // What isn't given stays, and null gives the design from before.
+        run(&mut s, "sketch.dimension_tolerance", json!({"sketch": plane, "dimension": bore, "tolerance": {"plus": 0.1, "minus": 0.1}}));
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "sketch.dimension_tolerance", set(&json!(null)));
+        assert_eq!(file(&s), start, "{row}");
+    }
+}
+
+/// #36548: another standard gives the same numbers another meaning. `annotation.standard`, asked
+/// first or not, and `document.units` name each toleranced size that leaves its form to the standard,
+/// and none that says it itself.
+#[test]
+fn another_standard_names_the_sizes_that_then_limit_the_form_or_no_longer_do() {
+    let (mut s, plane, bore) = toleranced_bore("mm");
+    let changes = |text: &str, form: &str| json!([{"plane": plane, "dimension": bore, "text": text, "form": form}]);
+    let asked = run(&mut s, "annotation.standard", json!({"standard": "asme", "dry_run": true}));
+    assert_eq!(asked["form_changes"], changes("⌀12 ±0.05", "envelope"), "{asked}");
+    assert!(s.doc.annotations.standards.is_empty(), "asked, not set");
+    assert!(run(&mut s, "annotation.standard", json!({"standard": "iso"})).get("form_changes").is_none(), "ISO is what it reads in");
+    let asme = run(&mut s, "annotation.standard", json!({"standard": "asme"}));
+    assert_eq!(asme["form_changes"], asked["form_changes"]);
+    let back = run(&mut s, "annotation.standard", json!({"standard": "automatic"}));
+    assert_eq!(back["form_changes"], changes("⌀12 ±0.05", "independent"), "{back}");
+    let inches = run(&mut s, "document.units", json!({"units": "in"}));
+    // 0.05 / 25.4 = 0.0019685 in.
+    let named = &inches["form_changes"][0];
+    assert_eq!((&named["dimension"], &named["form"]), (&json!(bore), &json!("envelope")), "{inches}");
+    assert!(named["text"].as_str().unwrap().starts_with("⌀0.4724 ±0.00"), "{inches}");
+    assert!(run(&mut s, "document.units", json!({"units": "ft"})).get("form_changes").is_none(), "feet go with ASME too");
+    // One that says it itself means the same in either.
+    run(&mut s, "sketch.dimension_tolerance", json!({"sketch": plane, "dimension": bore, "form": "envelope"}));
+    assert!(run(&mut s, "document.units", json!({"units": "mm"})).get("form_changes").is_none());
+    assert!(run(&mut s, "annotation.standard", json!({"standard": "asme"})).get("form_changes").is_none());
+    // Nor does one without a tolerance change.
+    run(&mut s, "sketch.dimension_tolerance", json!({"sketch": plane, "dimension": bore, "form": null, "tolerance": null}));
+    assert!(run(&mut s, "annotation.standard", json!({"standard": "iso"})).get("form_changes").is_none());
+    assert!(run(&mut s, "annotation.list", json!({"kind": "dimension"}))["items"][0].get("size_form").is_none());
+}
+
+/// #36548: the envelope is said only of what the model shows as a cylinder or two flat faces. What
+/// can't be told is "unchecked", with why, and what is no size can't say it.
+#[test]
+fn a_size_the_envelope_is_not_checked_for_says_so_and_what_is_no_size_is_refused() {
+    let (mut s, plane, bore) = toleranced_bore("in");
+    let form = |s: &mut Session, id: &str| {
+        let items = run(s, "annotation.list", json!({"kind": "dimension"}))["items"].clone();
+        items.as_array().unwrap().iter().find(|item| item["id"] == id).unwrap()["size_form"].clone()
+    };
+    let add = |s: &mut Session, mut params: Value| {
+        let had: Vec<Value> =
+            run(s, "annotation.list", json!({"kind": "dimension"}))["items"].as_array().unwrap().iter().map(|i| i["id"].clone()).collect();
+        params["sketch"] = json!(plane);
+        params["text_at"] = json!([-20, 15]);
+        params["tolerance"] = json!({"plus": 0.01, "minus": 0.01});
+        run(s, "sketch.dimension", params);
+        let items = run(s, "annotation.list", json!({"kind": "dimension"}))["items"].clone();
+        items.as_array().unwrap().iter().find(|i| !had.contains(&i["id"])).unwrap()["id"].as_str().unwrap().to_owned()
+    };
+    // The box's width between its two flat ends.
+    let width = add(&mut s, json!({"entities": [{"edge": [0, 0, 15], "body": "Box"}, {"edge": [80, 0, 15], "body": "Box"}]}));
+    assert_eq!(form(&mut s, &width), json!({"form": "envelope", "source": "standard"}));
+    let radius = add(&mut s, json!({"entities": [{"edge": [46, 0, 15], "body": "Box"}], "type": "radius"}));
+    assert!(form(&mut s, &radius)["unchecked"].as_str().unwrap().contains("radius"));
+    // A straightness of the bore's axis can let it out of the envelope.
+    assert!(form(&mut s, &bore).get("unchecked").is_none());
+    run(
+        &mut s,
+        "annotation.frame.add",
+        json!({"plane": plane, "controls": {"dimension": bore}, "at": [60, 40], "characteristic": "straightness", "tolerance_mm": 0.1, "diameter": true}),
+    );
+    assert!(form(&mut s, &bore)["unchecked"].as_str().unwrap().contains("straightness"));
+    // ISO's independency holds for all three.
+    run(&mut s, "annotation.standard", json!({"standard": "iso"}));
+    for id in [&width, &radius, &bore] {
+        assert_eq!(form(&mut s, id), json!({"form": "independent", "source": "standard"}), "{id}");
+    }
+    // Without a tolerance of its own, only what it says itself is given, unchecked.
+    let set = |id: &str, form: &str| json!({"sketch": plane, "dimension": id, "form": form});
+    run(&mut s, "sketch.dimension_tolerance", json!({"sketch": plane, "dimension": width, "form": "envelope", "tolerance": null}));
+    assert!(form(&mut s, &width)["unchecked"].as_str().unwrap().contains("no tolerance"));
+
+    // From an edge to the hole's centre is a location.
+    let to_centre =
+        add(&mut s, json!({"entities": [{"edge": [0, 0, 15], "body": "Box"}, {"edge": [46, 0, 15], "body": "Box"}], "type": "horizontal"}));
+    assert_eq!(form(&mut s, &to_centre), json!(null));
+    assert!(refused(&mut s, "sketch.dimension_tolerance", set(&to_centre, "envelope")).contains("not a size"));
+    let before = serde_json::to_string(&*s.doc).unwrap();
+    assert!(refused(&mut s, "sketch.dimension_tolerance", json!({"sketch": plane, "dimension": width, "role": "exact"})).contains("limits no form"));
+    run(&mut s, "sketch.dimension_tolerance", json!({"sketch": plane, "dimension": width, "role": "exact", "form": null}));
+    assert!(refused(&mut s, "sketch.dimension_tolerance", set(&width, "envelope")).contains("limits no form"));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(serde_json::to_string(&*s.doc).unwrap(), before);
+    for wrong in [json!("Envelope"), json!(5), json!("")] {
+        refused(&mut s, "sketch.dimension_tolerance", json!({"sketch": plane, "dimension": bore, "form": wrong}));
+    }
+    // A sketch's own dimension reads in no standard.
+    let sketch = run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    assert!(sketch.is_object());
+    run(&mut s, "sketch.circle", json!({"center": [0, 0], "radius": 5}));
+    let own = run(&mut s, "sketch.dimension", json!({"entities": ["c1"], "type": "diameter"}));
+    let id = own["constraint"].as_str().or(own["id"].as_str()).unwrap_or("k1").to_owned();
+    assert!(refused(&mut s, "sketch.dimension_tolerance", json!({"dimension": id, "form": "envelope"})).contains("annotation plane"));
+}
+
 /// #36558: `sketch.delete` on an annotation plane takes what it names and nothing else. A diameter whose
 /// hole is suppressed isn't in the outline as it is found then, and stays saved with its tolerance when
 /// the other diameter goes, lost too or not, or a line drawn beside them. With the hole back it reads
@@ -2630,7 +2780,8 @@ fn a_components_standard_goes_back_to_automatic_and_says_what_it_would_refuse_fi
     for standard in [json!("jis"), json!(null), json!(5)] {
         assert!(!refused(&mut s, "annotation.standard", json!({"standard": standard})).is_empty());
     }
-    assert!(refused(&mut s, "annotation.standard", json!({"standard": "jis"})).contains("automatic"));
+    let jis = refused(&mut s, "annotation.standard", json!({"standard": "jis"}));
+    assert!(jis.contains("not available yet") && jis.contains("automatic"), "{jis}");
     assert_eq!(file(&s), automatic);
     // A drawing names one of the two, and has no automatic.
     let (mut drawing, ..) = fixture();

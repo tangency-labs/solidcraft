@@ -2686,6 +2686,7 @@ fn a_saved_equal_between_two_splines_still_evaluates() {
             tolerance: None,
             role: Default::default(),
             count: None,
+            size_form: None,
         });
     }
     let spline_points = |s: &Session| {
@@ -4659,6 +4660,7 @@ fn saved_sketch_with_coincident_constraints_replays_unchanged() {
                 tolerance: None,
                 role: Default::default(),
                 count: None,
+                size_form: None,
             });
         }
     }

@@ -15,7 +15,9 @@
 use std::cell::LazyCell;
 
 use serde_json::Value;
-use solidcraft_doc::annotations::{AnnotationPlane, ModelControls, ModelDatum, ModelFrame, PlaneSource, check_name, is_size_dimension};
+use solidcraft_doc::annotations::{
+    AnnotationPlane, ModelControls, ModelDatum, ModelFrame, PlaneSource, check_name, is_size_dimension, size_form_sign,
+};
 use solidcraft_doc::drawing::dimension::{EdgePick, Status};
 use solidcraft_doc::drawing::gdt::{Attention, check_letters, choices};
 use solidcraft_doc::expr::Expr;
@@ -24,6 +26,7 @@ use solidcraft_geom::gdt::{Characteristic, DatumReference, Feature, Standard, Zo
 use solidcraft_kernel::api::record::{Plane, Vec3};
 
 use super::CommandSpec;
+use super::annotation_form::{form_changes, form_of};
 use super::annotation_rules::{self as rules, Asked, Datum, Element, RULES, Verdict, judge};
 use super::drawing_dimension::status_words;
 use crate::params::bad;
@@ -109,7 +112,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params("datum: id → the saved record, its references, its status, the frames that name its letters. Read-only."),
     CommandSpec::new(STANDARD, "Set Annotation Standard", crate::checked!("annotation.standard", standard))
         .icon("edit").doc_only().contract(&STANDARD_CONTRACT).output(output_schema_for::<StandardResult>)
-        .params("component?: id (default 0); standard: iso|asme|automatic; dry_run? → {component, standard, editions, source: chosen|units, changed, needs_attention}: the standard the component's annotations read in, whether it has chosen it or it goes with the design's units, and the frames it now refuses, which are kept. automatic takes the choice away: a design in inches or feet then reads as ASME and any other as ISO. dry_run says what would need attention and changes nothing. annotation.list and annotation.check name each component's standard the same way, under standards. One undo step if changed."),
+        .params("component?: id (default 0); standard: iso|asme|automatic; dry_run? → {component, standard, editions, source: chosen|units, changed, needs_attention, form_changes?: [{plane, dimension, form}]}: the standard the component's annotations read in, whether it has chosen it or it goes with the design's units, the frames it now refuses, which are kept, and the toleranced sizes that leave to the standard whether they limit the form (sketch.dimension_tolerance's form) and mean something else now. automatic takes the choice away: a design in inches or feet then reads as ASME and any other as ISO. dry_run says what would need attention and changes nothing. annotation.list and annotation.check name each component's standard the same way, under standards. One undo step if changed."),
     CommandSpec::new(CHOICES, "Annotation Choices", crate::checked!("annotation.choices", choices_of))
         .icon("inspect").noundo().read_only().contract(&CHOICES_CONTRACT).output(output_schema_for::<ChoicesResult>)
         .params("component?: id; pick: surface (a face or an edge) | size (a size dimension); characteristic → as drawing.gdt.choices: the component's standard, each characteristic with why_not, the options with why_not, needs_datum, the component's datum letters and the next free one. Or, in place of pick, plane: id; controls (as annotation.frame.add); datums?: [{letters}], in the frame's order (default: whichever of the component's fits) → the same for the picked face, edge or dimension itself, read off the exact model: shape (flat_face|cylinder_face|cone_face|sphere_face|torus_face|freeform_face|straight_edge|round_edge|diameter|width|unknown), and on a choice that doesn't fit it why_not and rule (shape_mismatch|self_datum|angle_mismatch|no_datum_axis|zone_shape, as annotation.check names them), or unchecked: why that can't be told. annotation.frame.add still accepts a choice a rule objects to; it refuses only a why_not without a rule. Read-only."),
@@ -533,6 +536,7 @@ fn frame_item<'n>(
         component: plane.component,
         record: json(frame)?,
         text: frame.shown(standard).text().ok(),
+        size_form: None,
         references: references(&frame.controls),
         status,
         attention,
@@ -648,6 +652,7 @@ fn datum_item<'n>(
         component: plane.component,
         record: json(datum)?,
         text: Some(datum.letters.clone()),
+        size_form: None,
         references: references(&datum.controls),
         status,
         attention,
@@ -672,6 +677,7 @@ fn standard(s: &mut Session, p: &Value) -> Result<Value> {
         now: crate::schema::annotation_standard::StandardInUse::of(&after, component, &s.doc.units),
         changed,
         needs_attention: s.doc.annotations.newly_refused(&s.doc.units, &after, &s.doc.units),
+        form_changes: form_changes(s, &s.doc.annotations, &s.doc.units, &after, &s.doc.units),
         dry_run: request.dry_run,
     };
     if changed && !request.dry_run {
@@ -780,6 +786,7 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
             // as it is. A lost link marks the dimensions on it lost; the others still read.
             let plane_status = status_words(s.doc.annotation_plane_status(&s.model, plane)).0;
             let scale = solidcraft_doc::display_units::unit_scale(&s.doc.units).0;
+            let standard = annotations.standard_in_use(plane.component, &s.doc.units);
             let saved = plane.sketch.constraints.iter().filter(|c| c.kind.is_dimension());
             for (sketch, c) in saved.filter_map(|c| now.dimension(plane, &c.id)) {
                 let links = dimension_links(sketch, c);
@@ -795,7 +802,8 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
                     plane: plane.id,
                     component: plane.component,
                     record: json(c)?,
-                    text: measured.map(|v| dimension_text(c, v, scale)),
+                    text: measured.map(|v| dimension_text(c, v, scale, standard)),
+                    size_form: form_of(s, plane, &now, c, standard),
                     references: links.iter().filter_map(|l| link_reference(l)).collect(),
                     status: if gone { "lost".into() } else { plane_status.into() },
                     attention,
@@ -917,8 +925,8 @@ fn link_reference(link: &solidcraft_sketch::Link) -> Option<ReferenceResult> {
 
 /// A plane dimension's text: its measured number (in the design's length unit, `scale` per mm, as the
 /// window shows it, or degrees for an angle; ⌀ for a diameter, R for a radius), then its tolerance as
-/// the view shows it.
-fn dimension_text(c: &solidcraft_sketch::Constraint, value: f64, scale: f64) -> String {
+/// the view shows it, and Ⓔ or Ⓘ where it says of its feature's form what `standard` doesn't.
+pub(super) fn dimension_text(c: &solidcraft_sketch::Constraint, value: f64, scale: f64, standard: Standard) -> String {
     use solidcraft_sketch::ConstraintKind;
     let angle = c.kind.is_angle();
     let deg = move |v: f64| if angle { v.to_degrees() } else { v * scale };
@@ -931,5 +939,6 @@ fn dimension_text(c: &solidcraft_sketch::Constraint, value: f64, scale: f64) -> 
     let unit = if angle { "°" } else { "" };
     let count = c.count.map(|n| format!("{n}× ")).unwrap_or_default();
     let tolerance = c.tolerance.as_ref().map(|t| t.suffix(deg)).unwrap_or_default();
-    format!("{count}{prefix}{number}{unit}{tolerance}")
+    let form = size_form_sign(standard, c.size_form).map(|sign| format!(" {sign}")).unwrap_or_default();
+    format!("{count}{prefix}{number}{unit}{tolerance}{form}")
 }

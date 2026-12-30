@@ -25,6 +25,7 @@ use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 
+use super::annotation_form::SizeFormWord;
 use super::check::whole;
 use super::drawing_dimension::ToleranceParam;
 use super::motion::require;
@@ -400,6 +401,12 @@ pub struct DimensionToleranceParams {
     #[serde(default, deserialize_with = "super::present")]
     #[schemars(with = "Option<u32>", range(min = 2, max = 10000))]
     pub count: Option<Option<u32>>,
+    /// On an annotation plane, whether the size limits its feature's form: `envelope` (it does; Ⓔ in
+    /// ISO), `independent` (it doesn't; Ⓘ in ASME), or null to leave it to the component's standard:
+    /// ASME's Rule #1 limits the form, ISO doesn't. Left out: unchanged.
+    #[serde(default, deserialize_with = "super::present")]
+    #[schemars(with = "Option<SizeFormWord>")]
+    pub form: Option<Option<SizeFormWord>>,
 }
 
 /// A dimension's role.
@@ -433,6 +440,8 @@ pub struct DimensionToleranceResult {
     pub role: RoleParam,
     /// How many like features it measures; null for one.
     pub count: Option<u32>,
+    /// What it says itself of its feature's form; null where the standard decides.
+    pub form: Option<SizeFormWord>,
     /// Whether anything changed.
     pub changed: bool,
 }

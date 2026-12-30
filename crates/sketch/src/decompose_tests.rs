@@ -50,6 +50,7 @@ fn raw(kind: ConstraintKind) -> Constraint {
         tolerance: None,
         role: Default::default(),
         count: None,
+        size_form: None,
     }
 }
 

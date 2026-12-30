@@ -18,6 +18,7 @@ use super::CommandSpec;
 use super::features::{add_feature, check_expr};
 use crate::browser_find::{Kind, MAX_PATTERN_CHARS, Pattern};
 use crate::params::{bad, bool_, expr, str_};
+use crate::schema::annotation_form::FormChange;
 use crate::schema::browser::{
     BodyRenameParams, BodyRenamed, BrowserFoldParams, BrowserFoldResult, BrowserGroupMade, BrowserGroupParams, BrowserGroupRenamed,
     BrowserMoveParams, BrowserMoved, BrowserOpacityParams, BrowserOpacityResult, BrowserOrderParams, BrowserOrdered, BrowserRenameGroupParams,
@@ -112,7 +113,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("settings")
         .contract(&UNITS_CONTRACT)
         .output(crate::schema::output_schema_for::<DocumentUnitsResult>)
-        .params("units: mm|cm|m|in|ft (display and unit-less parameters; values keep their meaning) → {units, kept, needs_attention?}. needs_attention: the frames of model annotations that the standard going with the new units refuses, in components that have chosen none (annotation.standard); they are kept"),
+        .params("units: mm|cm|m|in|ft (display and unit-less parameters; values keep their meaning) → {units, kept, needs_attention?, form_changes?: [{plane, dimension, form}]}. needs_attention: the frames of model annotations that the standard going with the new units refuses, in components that have chosen none (annotation.standard); they are kept. form_changes: the toleranced sizes there whose limits say something else of the form now"),
     CommandSpec::new("document.certify_geometry", "Certify Geometry", crate::checked!("document.certify_geometry", document_certify_geometry))
         .icon("settings")
         .contract(&CERTIFY_CONTRACT)
@@ -2771,12 +2772,12 @@ fn document_units(s: &mut Session, p: &Value) -> Result<Value> {
         Some(other) => return Err(bad(cmd, format!("`units` {}", crate::schema::browser::DesignUnits::refusal(other)))),
     };
     let old = s.doc.units.clone();
-    let reply = |kept: Vec<String>, needs_attention: Vec<u64>| {
-        serde_json::to_value(DocumentUnitsResult { units: u.to_string(), kept, needs_attention, param_warnings: Vec::new() })
+    let reply = |kept: Vec<String>, needs_attention: Vec<u64>, form_changes: Vec<FormChange>| {
+        serde_json::to_value(DocumentUnitsResult { units: u.to_string(), kept, needs_attention, form_changes, param_warnings: Vec::new() })
             .map_err(|e| bad(cmd, e.to_string()))
     };
     if old == u {
-        return reply(Vec::new(), Vec::new());
+        return reply(Vec::new(), Vec::new(), Vec::new());
     }
     // What the geometry reads: every feature's length inputs.
     let matched_configuration = s.doc.configuration_matches().then(|| s.doc.configs.active.clone()).flatten();
@@ -2858,7 +2859,8 @@ fn document_units(s: &mut Session, p: &Value) -> Result<Value> {
     s.settle_value_edit(&solved)?;
     // A component that has chosen no standard takes the other one's rules with the units.
     let needs_attention = was.annotations.newly_refused(&old, &s.doc.annotations, u);
-    reply(kept, needs_attention)
+    let form_changes = super::annotation_form::form_changes(s, &was.annotations, &old, &s.doc.annotations, u);
+    reply(kept, needs_attention, form_changes)
 }
 
 fn document_certify_geometry(s: &mut Session, p: &Value) -> Result<Value> {

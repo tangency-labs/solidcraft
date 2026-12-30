@@ -3605,6 +3605,7 @@ EOF
                 tolerance: None,
                 role: Default::default(),
                 count: None,
+                size_form: None,
             });
         }
         *s.doc_mut() = doc;

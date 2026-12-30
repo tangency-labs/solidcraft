@@ -2194,6 +2194,7 @@ fn sheet_sketch_validation_preserves_the_slot_work_allowance() {
             tolerance: None,
             role: Default::default(),
             count: None,
+            size_form: None,
         });
     }
     sk.add_constraint(K::Radius { c: a, value: 5.0 }, None).unwrap();
@@ -2218,6 +2219,7 @@ fn sheet_sketch_validation_preserves_the_slot_work_allowance() {
                 tolerance: None,
                 role: Default::default(),
                 count: None,
+                size_form: None,
             });
             assert_eq!(sketch.constraints.len(), 707);
             assert_eq!(4 * sketch.constraints.len().pow(2) + sketch.constraints.len() - 1, 2_000_102);

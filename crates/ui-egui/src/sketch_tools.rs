@@ -4329,6 +4329,7 @@ mod glyph_zoom_tests {
                 tolerance: None,
                 role: Default::default(),
                 count: None,
+                size_form: None,
             });
         }
         assert_eq!(super::glyph_constraints(&sk).count(), 1, "both constraints share a glyph");

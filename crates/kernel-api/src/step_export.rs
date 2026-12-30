@@ -234,6 +234,25 @@ pub struct PmiFit {
     pub grade: String,
 }
 
+/// The tolerance principle a dimension states itself (RP 4.1, table 5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PmiPrinciple {
+    /// The size's limits hold the form of its feature too.
+    Envelope,
+    /// The size's limits hold the size alone.
+    Independency,
+}
+
+impl PmiPrinciple {
+    /// The name its shape dimension representation has.
+    pub fn word(self) -> &'static str {
+        match self {
+            PmiPrinciple::Envelope => "envelope requirement",
+            PmiPrinciple::Independency => "independency",
+        }
+    }
+}
+
 /// A dimension and its tolerance.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PmiDimension {
@@ -250,6 +269,8 @@ pub struct PmiDimension {
     /// The letters of the datum a size's feature also establishes: the size is then written as
     /// one `DIMENSIONAL_SIZE_WITH_DATUM_FEATURE` with its `DATUM`, and frames may name the letters.
     pub datum: Option<String>,
+    /// The tolerance principle, where the dimension states it; none leaves it to the standard.
+    pub principle: Option<PmiPrinciple>,
 }
 
 /// The dimensioning standard a file's PMI reads by (CAx-IF PMI practice 4.1, section 4): a reader

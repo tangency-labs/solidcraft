@@ -1214,6 +1214,52 @@ mod tests {
         assert_eq!((design(&h), marked(&h)), (start, Some((false, false))));
     }
 
+    /// #36548: a toleranced size limits the form in ASME and not in ISO, with the same numbers: the
+    /// other standard is asked about first and names it. Keep changes nothing. One that says itself
+    /// what it limits means the same in both, and nothing is asked.
+    #[test]
+    fn another_standard_names_the_sizes_it_reads_another_way_before_the_switch() {
+        use crate::test_support::click;
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.call("ui.resize", json!({"width": 1400, "height": 1100}));
+        h.app.run("solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"})).unwrap();
+        let plane = h.app.run("annotation.plane.add", json!({"on": {"view": "front"}})).unwrap()["plane"].as_u64().unwrap();
+        let ends = json!([{"vertex": [0, 0, 0], "body": "Box"}, {"vertex": [0, 0, 30], "body": "Box"}]);
+        let height = json!({"sketch": plane, "entities": ends, "type": "vertical", "text_at": [-20, 15], "tolerance": {"plus": 0.1, "minus": 0.1}});
+        h.app.run("sketch.dimension", height).unwrap();
+        let id = h.app.run("annotation.list", json!({"kind": "dimension"})).unwrap()["items"][0]["id"].clone();
+        h.app.ui.tab = "ANNOTATE".into();
+        h.app.start(DATUM);
+        h.frames(4);
+        let design = |h: &Harness| serde_json::to_string(&*h.app.session.doc).unwrap();
+        let asme = |h: &mut Harness| {
+            click(h, "annotation:standard");
+            click(h, "annotation:standard:asme");
+            h.frames(4);
+        };
+        let start = design(&h);
+        asme(&mut h);
+        assert!(h.widget("Also limit the form in ASME Y14.5: 1").is_some());
+        assert!(h.widget("30 ±0.1").is_some(), "the size is named");
+        assert_eq!(design(&h), start, "asked first");
+        click(&mut h, "annotation:standard:keep");
+        h.frames(2);
+        assert!(design(&h) == start && h.widget("30 ±0.1").is_none());
+
+        h.app.run("sketch.dimension_tolerance", json!({"sketch": plane, "dimension": id, "form": "independent"})).unwrap();
+        h.frames(2);
+        asme(&mut h);
+        assert_eq!(standard(&h.app, 0), Standard::AsmeY14_5_2018, "nothing to ask");
+        h.app.run("sketch.dimension_tolerance", json!({"sketch": plane, "dimension": id, "form": null})).unwrap();
+        // Back by the units: the status line names it.
+        h.app.run("annotation.standard", json!({"standard": "automatic"})).unwrap();
+        let reply = h.app.run("document.units", json!({"units": "in"})).unwrap();
+        crate::annotation_standard::say_units_attention(&mut h.app, &reply);
+        let (said, ..) = h.app.status.clone().unwrap();
+        assert!(said.starts_with("In ASME Y14.5, sizes that also limit the form: 1 ("), "{said}");
+    }
+
     /// #36548: STEP file names the standard of the plane an annotation goes on. Annotation Plane on
     /// a face picked makes a plane of its own, which came from no file.
     #[test]

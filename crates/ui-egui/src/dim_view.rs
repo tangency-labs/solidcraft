@@ -61,6 +61,25 @@ pub(crate) fn paint_model_value(painter: &egui::Painter, r: Rect, galley: Arc<eg
     painter.galley(r.min + MODEL_VALUE_PAD, galley, col);
 }
 
+/// The room `sign` (Ⓔ or Ⓘ) takes after a value's words: its letter, which [`paint_form_sign`] rings.
+/// The fonts have no circled letters.
+pub(crate) fn form_sign_text(sign: Option<char>) -> &'static str {
+    match sign {
+        Some('Ⓔ') => "   E ",
+        Some('Ⓘ') => "   I ",
+        _ => "",
+    }
+}
+
+/// The ring of [`form_sign_text`] round its letter, the last but one of `galley`, whose box is at
+/// `min`, turned by `turn` about it.
+pub(crate) fn paint_form_sign(painter: &egui::Painter, min: Pos2, turn: egui::emath::Rot2, galley: &egui::Galley, col: egui::Color32) {
+    let Some(at) = galley.job.text.chars().count().checked_sub(2) else { return };
+    let (from, to) = (galley.pos_from_cursor(egui::text::CCursor::new(at)), galley.pos_from_cursor(egui::text::CCursor::new(at + 1)));
+    let centre = from.center().lerp(to.center(), 0.5).to_vec2();
+    painter.circle_stroke(min + turn * centre, from.height() * 0.46, Stroke::new(1.0, col));
+}
+
 mod auto_place;
 mod gap;
 mod name_prompt;

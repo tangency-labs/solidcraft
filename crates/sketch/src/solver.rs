@@ -6037,6 +6037,7 @@ mod typed_dimension_tests {
             tolerance: None,
             role: Default::default(),
             count: None,
+            size_form: None,
         });
         let rep = solve(&mut sk);
         assert!(rep.ok(), "{rep:?}");

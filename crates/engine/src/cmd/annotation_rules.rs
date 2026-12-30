@@ -491,7 +491,7 @@ fn size(s: &Session, plane: &AnnotationPlane, now: &PlaneNow, constraint: &str) 
 /// the round edge that has the diameter ([`solidcraft_doc::Document::round_part`]), or the two flat faces
 /// of a width in one order. They are found by the names of what was picked, and the number has to be the
 /// one the model has there. `None` where that isn't one wall, one edge or one face at each end.
-fn measured(s: &Session, plane: &AnnotationPlane, now: &PlaneNow, constraint: &str) -> Option<Vec<ReferencePart>> {
+pub(super) fn measured(s: &Session, plane: &AnnotationPlane, now: &PlaneNow, constraint: &str) -> Option<Vec<ReferencePart>> {
     let sketch = &now.sketch;
     let kind = &sketch.constraints.iter().find(|c| c.id == constraint)?.kind;
     let (shown, frame) = shown_on(s, plane)?;

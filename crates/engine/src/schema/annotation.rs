@@ -7,6 +7,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::annotation_form::{FormChange, SizeFormResult};
 use super::annotation_standard::{ComponentStandard, StandardInUse};
 use super::drawing_dimension::{EdgeParam, FaceParam};
 use super::drawing_gdt::{CharacteristicParam, DatumRefParam, MaterialParam, StandardParam};
@@ -258,6 +259,10 @@ pub struct StandardResult {
     /// Frames the new standard refuses (concentricity and symmetry are ISO only): kept, and they
     /// need attention.
     pub needs_attention: Vec<u64>,
+    /// The toleranced sizes whose limits say something else of the form now, where the dimension
+    /// leaves that to the standard: ASME's Rule #1 holds the form, ISO doesn't.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub form_changes: Vec<FormChange>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub dry_run: bool,
 }
@@ -363,6 +368,9 @@ pub struct ItemResult {
     /// value and tolerance (`Ø12 ±0.05`, in the design's length unit).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    /// A toleranced size's: whether its limits hold the form too, and who says so.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size_form: Option<SizeFormResult>,
     /// The persistent names of the faces and edges it references, as `model.faces` gives them.
     pub references: Vec<ReferenceResult>,
     /// `ok`, `ambiguous`, `suppressed`, `failed` or `lost`: lost annotations are kept.

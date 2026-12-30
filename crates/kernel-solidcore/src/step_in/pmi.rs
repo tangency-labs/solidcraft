@@ -20,8 +20,8 @@ use solidcore_step::p21::{self, Entity, Exchange, Param};
 
 use super::ImportedBody;
 use crate::step_out::{
-    PmiDatum, PmiDatumRef, PmiDimension, PmiEdge, PmiFace, PmiFit, PmiItem, PmiMaterial, PmiMeasured, PmiQualifier, PmiSize, PmiTolerance,
-    PmiToleranceKind, PmiVertex, PmiZone, StepPmi,
+    PmiDatum, PmiDatumRef, PmiDimension, PmiEdge, PmiFace, PmiFit, PmiItem, PmiMaterial, PmiMeasured, PmiPrinciple, PmiQualifier, PmiSize,
+    PmiTolerance, PmiToleranceKind, PmiVertex, PmiZone, StepPmi,
 };
 use crate::{KernelError, Result};
 
@@ -540,6 +540,8 @@ fn dimension(
         }
     }
     let value = value.ok_or("no nominal value")?;
+    let stated = shape.params().first().and_then(Param::as_str);
+    let principle = [PmiPrinciple::Envelope, PmiPrinciple::Independency].into_iter().find(|p| stated == Some(p.word()));
     let mut deviations = None;
     let mut fit = None;
     for t in ex.entities.values().filter(|t| t.name() == "PLUS_MINUS_TOLERANCE" && t.params().get(1).and_then(Param::as_ref_id) == Some(id)) {
@@ -564,7 +566,7 @@ fn dimension(
             other => return Err(format!("a tolerance range {other}")),
         }
     }
-    Ok(PmiDimension { measured, value, deviations, qualifier, fit, datum })
+    Ok(PmiDimension { measured, value, deviations, qualifier, fit, datum, principle })
 }
 
 fn tolerance(ex: &Exchange, id: u64, e: &Entity, kind: PmiToleranceKind, items: &Items) -> std::result::Result<PmiTolerance, String> {

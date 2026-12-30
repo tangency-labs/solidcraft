@@ -800,6 +800,7 @@ pub use step_out::PmiFit;
 pub use step_out::PmiItem;
 pub use step_out::PmiMaterial;
 pub use step_out::PmiMeasured;
+pub use step_out::PmiPrinciple;
 pub use step_out::PmiQualifier;
 pub use step_out::PmiSize;
 pub use step_out::PmiStandard;

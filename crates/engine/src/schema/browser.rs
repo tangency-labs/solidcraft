@@ -273,6 +273,9 @@ pub struct DocumentUnitsResult {
     /// They are kept. A component that has chosen its standard (`annotation.standard`) keeps it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub needs_attention: Vec<u64>,
+    /// The toleranced sizes there whose limits say something else of the form in that standard.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub form_changes: Vec<super::annotation_form::FormChange>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,

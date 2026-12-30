@@ -130,6 +130,14 @@ Notes join the same folder. `Note` gains `component: u64` (missing means 0). Its
 a GD&T kind. The owner's 12-04 comment proposed typed note kinds. This RFC takes the 12-06 direction instead:
 dimensions are sketch dimensions and frames are GD&T records, so the note record stays small.
 
+**Size and form (#36548).** The same toleranced size means two things: ISO 8015 keeps size and form independent, and
+ASME Y14.5's Rule #1 holds the form inside the envelope of perfect form at most material. A dimension on a plane reads
+in its component's standard, and may say the other itself: `Constraint::size_form` (`envelope` or `independent`,
+missing means the standard decides). Only what differs from the standard has a sign: Ⓔ in ISO, Ⓘ in ASME. The envelope
+is stated for a cylinder and for two flat faces opposite each other. For any other size, for one without a tolerance of
+its own, and where a straightness or flatness frame on the size can lift the envelope, the answer is `unchecked`, with
+why.
+
 ### 4.2 Annotation planes
 
 An annotation plane is the plane that plane-bound annotations are read on. ISO 16792 and ASME Y14.41 use the same
@@ -364,10 +372,10 @@ Everything is a command. Tools are thin. **Programmatic calls never open dialogs
 | `sketch.project { sketch: <plane>, ... }` | **Existing.** Brings a face's or edge's projection onto the plane |
 | `sketch.dimension { sketch: <plane>, ..., tolerance? }` | **Existing**, with a new optional `tolerance`. On a plane it is always driven |
 | `sketch.dimension_text` / `sketch.delete` | **Existing.** Edit in place, delete |
-| `sketch.dimension_tolerance { sketch, constraint, tolerance }` (null clears it) | New, for any sketch. Sets or clears a tolerance without retyping the value |
+| `sketch.dimension_tolerance { sketch, constraint, tolerance }` (null clears it) | New, for any sketch. Sets or clears a tolerance without retyping the value. On a plane, `form` (`envelope`, `independent` or null) says whether the size limits its feature's form (4.1) |
 | `annotation.frame.add` / `.edit` / `.delete` / `.inspect` | Same parameters and schema as `drawing.gdt.frame.*`, with `plane` in place of `view` and `controls` as `ModelControls` |
 | `annotation.datum.add` / `.edit` / `.delete` / `.inspect` | Same, mirroring `drawing.gdt.datum.*` |
-| `annotation.standard { component, standard, dry_run? }` | ISO or ASME for a component, or `automatic`: with the design's units again. The answer names the frames the new one refuses; `dry_run` only asks |
+| `annotation.standard { component, standard, dry_run? }` | ISO or ASME for a component, or `automatic`: with the design's units again. The answer names the frames the new one refuses and the sizes whose limits then say something else of the form (4.1); `dry_run` only asks |
 | `annotation.choices` | As `drawing.gdt.choices`: the options a pick allows, with the reason each one is refused |
 | `annotation.list { component?, plane?, kind? }` | The read API jubaumann23 and tholutz asked for. Each item comes with its kind, value, tolerance, modifiers, datum references, the persistent face and edge names (as `model.faces` gives them) and its status |
 | `annotation.move_to_model { drawing, frame or datum }` | S2: turns a #26104 drawing frame or datum into a model one |
@@ -458,6 +466,7 @@ sketch dimension interaction.
 | Projected height | `PROJECTED_ZONE_DEFINITION` |
 | Face and edge reference | `SHAPE_ASPECT` → `GEOMETRIC_ITEM_SPECIFIC_USAGE` → the `ADVANCED_FACE` or `EDGE_CURVE` that `step_out.rs` writes |
 | The standard they read in | `APPLIED_DOCUMENT_REFERENCE` from the part's PMI context (`PRODUCT_DEFINITION_CONTEXT_ASSOCIATION`) to a `DOCUMENT` that stands for the product `ISO 1101`, or a version `ASME Y14.5-2018` of the product `ASME Y14.5` (CAx-IF PMI practice 4.1, section 4). None when components read in different ones. Read back as text beside the component's own standard, which an import never changes |
+| A size's tolerance principle | The name of its `SHAPE_DIMENSION_REPRESENTATION`: `envelope requirement` in an ISO file, `independency` in an ASME one, empty where the dimension says what the file's standard says (CAx-IF PMI practice 4.1, table 5) |
 | Plane | no semantic equivalent. Written as the annotation plane of the presentation once presentation is added, and ignored by semantic readers |
 
 The mapping lines up with cadmpeg's `PmiDefinition` one to one, except for presentation. This is the shape S4

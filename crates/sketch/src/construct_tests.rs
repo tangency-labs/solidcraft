@@ -516,6 +516,7 @@ fn hostile_input_neither_panics_nor_changes_the_report() {
             tolerance: None,
             role: Default::default(),
             count: None,
+            size_form: None,
         })
     };
     let cases: Vec<Box<dyn Fn(&mut Sketch, usize, usize, usize)>> = vec![
@@ -915,6 +916,7 @@ fn given_points_are_never_placed() {
             tolerance: None,
             role: Default::default(),
             count: None,
+            size_form: None,
         })
     };
     // Level with A, under B: the row and the column cross at (40, 0), no branch to pick.

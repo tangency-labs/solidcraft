@@ -46,8 +46,8 @@ use solidcore_step::write::{real, string};
 use crate::{KernelError, Result};
 
 pub use solidcraft_kernel_api::step_export::{
-    PmiDatum, PmiDatumRef, PmiDimension, PmiEdge, PmiFace, PmiFit, PmiItem, PmiMaterial, PmiMeasured, PmiQualifier, PmiSize, PmiStandard,
-    PmiTolerance, PmiToleranceKind, PmiVertex, PmiZone, StepPmi,
+    PmiDatum, PmiDatumRef, PmiDimension, PmiEdge, PmiFace, PmiFit, PmiItem, PmiMaterial, PmiMeasured, PmiPrinciple, PmiQualifier, PmiSize,
+    PmiStandard, PmiTolerance, PmiToleranceKind, PmiVertex, PmiZone, StepPmi,
 };
 
 /// What the STEP writer reads of a [`PmiMaterial`].
@@ -540,7 +540,12 @@ pub fn write_pmi(
         if let Some(q) = d.qualifier {
             items.push(out.add(&format!("DESCRIPTIVE_REPRESENTATION_ITEM('dimensional note',{})", string(q.word()))));
         }
-        let shape = out.add(&format!("SHAPE_DIMENSION_REPRESENTATION('',{},{})", refs(&items), r(context)));
+        let shape = out.add(&format!(
+            "SHAPE_DIMENSION_REPRESENTATION({},{},{})",
+            string(d.principle.map_or("", PmiPrinciple::word)),
+            refs(&items),
+            r(context)
+        ));
         out.add(&format!("DIMENSIONAL_CHARACTERISTIC_REPRESENTATION({},{})", r(dimension), r(shape)));
         if let Some([upper, lower]) = d.deviations {
             if !(upper.is_finite() && lower.is_finite() && upper >= lower) {

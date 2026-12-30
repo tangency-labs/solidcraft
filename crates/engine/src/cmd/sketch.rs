@@ -485,7 +485,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .doc_only()
         .contract(&DIMENSION_TOLERANCE_CONTRACT)
         .output(output_schema_for::<DimensionToleranceResult>)
-        .params("sketch?: id|name (default active); dimension: constraint id or parameter name; tolerance?: {plus, minus} | {upper, lower} (design units, degrees for an angle) | {fit: \"H7\"} | null (none); role?: normal|auxiliary|exact; count?: 2..10000 | null → the tolerance as saved (mm or radians), role, count, changed. Sets a dimension's tolerance without typing its value again (RFC 0025). One undo step"),
+        .params("sketch?: id|name (default active); dimension: constraint id or parameter name; tolerance?: {plus, minus} | {upper, lower} (design units, degrees for an angle) | {fit: \"H7\"} | null (none); role?: normal|auxiliary|exact; count?: 2..10000 | null; form? (on an annotation plane): envelope|independent, whether the size limits its feature's form, | null (the component's standard decides: ASME limits it, ISO doesn't) → the tolerance as saved (mm or radians), role, count, form, changed. Sets a dimension's tolerance without typing its value again (RFC 0025). One undo step"),
     CommandSpec::new("sketch.options", "Sketch Palette Options", crate::checked!("sketch.options", sketch_options))
         .in_sketch_part()
         .icon("sketch")
@@ -4184,6 +4184,7 @@ fn apply_in_order_with_size(
                 tolerance: None,
                 role: Default::default(),
                 count: None,
+                size_form: None,
             }));
             let ok = solve_with(&mut trial, h, None, Analysis::StatusOnly, None).ok();
             trial.constraints.retain(|c| c.id != TEMP);
@@ -5888,6 +5889,14 @@ fn dimension_tolerance(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.dimension_tolerance";
     let request: DimensionToleranceParams = crate::schema::read(cmd, p)?;
     let key = request.dimension.clone();
+    if let Some(Some(_)) = request.form {
+        if s.sheet_sketching() {
+            return Err(bad(cmd, "only a dimension on an annotation plane says whether its size limits the form"));
+        }
+        if let Some(why) = super::annotation_form::cannot_say(s, sketch_store::target(s, p, cmd)?, &key) {
+            return Err(bad(cmd, format!("`form`: {why}")));
+        }
+    }
     let (result, _) = edit_solve(s, p, cmd, false, |sk, doc| {
         let units = doc.units.clone();
         if sk.wire_constraints.iter().any(|c| c.kind.is_dimension() && (c.id == key || c.param.as_deref() == Some(key.as_str()))) {
@@ -5899,7 +5908,7 @@ fn dimension_tolerance(s: &mut Session, p: &Value) -> Result<Value> {
             .find(|c| c.kind.is_dimension() && (c.id == key || c.param.as_deref() == Some(key.as_str())))
             .ok_or_else(|| bad(cmd, format!("no dimension `{key}` in this sketch")))?;
         let is_angle = c.kind.is_angle();
-        let before = (c.tolerance.clone(), c.role, c.count);
+        let before = (c.tolerance.clone(), c.role, c.count, c.size_form);
         if let Some(tolerance) = request.tolerance {
             c.tolerance = tolerance.map(|t| tolerance_in(t, is_angle, &units));
         }
@@ -5913,6 +5922,12 @@ fn dimension_tolerance(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some(count) = request.count {
             c.count = count;
         }
+        if let Some(form) = request.form {
+            c.size_form = form.map(Into::into);
+        }
+        if c.size_form.is_some() && !c.role.is_normal() {
+            return Err(bad(cmd, "an auxiliary or exact dimension limits no form: give `form` null with the role"));
+        }
         check_annotation(c.role, c.tolerance.as_ref(), c.count, is_angle).map_err(|why| bad(cmd, why))?;
         let role = match c.role {
             DimensionRole::Normal => RoleParam::Normal,
@@ -5924,7 +5939,8 @@ fn dimension_tolerance(s: &mut Session, p: &Value) -> Result<Value> {
             tolerance: c.tolerance.as_ref().and_then(|t| serde_json::to_value(t).ok()),
             role,
             count: c.count,
-            changed: before != (c.tolerance.clone(), c.role, c.count),
+            form: c.size_form.map(Into::into),
+            changed: before != (c.tolerance.clone(), c.role, c.count, c.size_form),
         })
     })?;
     reply(cmd, result)

@@ -2027,7 +2027,16 @@ fn a_right_click_on_an_annotation_opens_its_menu_and_delete_removes_it() {
     let (dim_plane, id, text) = crate::dim_view::model_drawn().into_iter().next().expect("the plane dimension is drawn");
     assert_eq!(dim_plane, plane);
     right_click(&mut h, text);
-    assert_eq!(h.app.menu.target, Target::PlaneDimension { plane, id });
+    assert_eq!(h.app.menu.target, Target::PlaneDimension { plane, id: id.clone() });
+    // Its Form choices: by the standard until one is said (#36548).
+    let form = |h: &Harness| crate::annotation_standard::form_item(&h.app, plane, &id).unwrap();
+    let marked = |h: &Harness| form(h).children.iter().position(|item| item.checked == Some(true));
+    assert_eq!((form(&h).children.len(), marked(&h)), (3, Some(0)));
+    let envelope = form(&h).children[1].clone();
+    crate::context_menu::run_item(&mut h.app, &envelope, text);
+    assert_eq!(marked(&h), Some(1), "said on the dimension");
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(marked(&h), Some(0));
     delete(&mut h, "ui.deletePlaneDimension");
     assert!(h.app.session.doc.annotations.planes[0].sketch.constraints.iter().all(|c| !c.kind.is_dimension()), "the dimension is gone");
 

@@ -29,8 +29,9 @@ fn every_kind() -> (Vec<Body>, StepPmi) {
     let to = |label: &str, material| PmiDatumRef { label: label.into(), material };
     let tolerance =
         |kind, name: &str, value_mm, zone, material, datums, items| PmiTolerance { kind, name: name.into(), value_mm, zone, material, datums, items };
-    let dimension = |measured, value, deviations, qualifier, fit, datum| PmiDimension { measured, value, deviations, qualifier, fit, datum };
-    let pmi = StepPmi {
+    let dimension =
+        |measured, value, deviations, qualifier, fit, datum| PmiDimension { measured, value, deviations, qualifier, fit, datum, principle: None };
+    let mut pmi = StepPmi {
         standard: None,
         datums: vec![
             PmiDatum { label: "A".into(), items: vec![face(2, false)] },
@@ -104,6 +105,9 @@ fn every_kind() -> (Vec<Body>, StepPmi) {
             tolerance(PmiToleranceKind::Position, "F6", 0.3, PmiZone::SphericalDiameter, None, vec![to("A", None)], vec![face(0, false)]),
         ],
     };
+    // The tolerance principle a dimension states itself (CAx-IF PMI practice 4.1, table 5).
+    pmi.dimensions[0].principle = Some(PmiPrinciple::Envelope);
+    pmi.dimensions[1].principle = Some(PmiPrinciple::Independency);
     let mut bodies = vec![block];
     bodies.extend(pins);
     (bodies, pmi)
@@ -327,6 +331,7 @@ fn two_edges_between_the_same_two_faces_each_come_back_on_their_own_edge() {
             qualifier: None,
             fit: None,
             datum: None,
+            principle: None,
         }],
         ..StepPmi::default()
     };

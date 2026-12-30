@@ -676,6 +676,7 @@ fn hostile_lines_and_rounds_neither_panic_nor_change_the_report() {
             tolerance: None,
             role: Default::default(),
             count: None,
+            size_form: None,
         })
     };
     let cases: Vec<Box<dyn Fn(&mut Sketch)>> = vec![

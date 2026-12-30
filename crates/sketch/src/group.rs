@@ -844,6 +844,7 @@ impl Sketch {
             tolerance: None,
             role: Default::default(),
             count: None,
+            size_form: None,
         };
         self.loose_inside_closed([&c]).is_some()
     }

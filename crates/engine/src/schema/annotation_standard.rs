@@ -36,6 +36,11 @@ pub fn chosen<'de, D: Deserializer<'de>>(d: D) -> Result<Option<StandardParam>, 
     if word == "automatic" {
         return Ok(None);
     }
+    if word == "jis" {
+        return Err(D::Error::custom(
+            "JIS is not available yet: its rules are not checked against its own editions. A component's standard is `iso`, `asme` or `automatic`",
+        ));
+    }
     let named: StrDeserializer<'_, WordError> = word.as_str().into_deserializer();
     StandardParam::deserialize(named).map(Some).map_err(|_| D::Error::custom("a component's standard is `iso`, `asme` or `automatic`"))
 }

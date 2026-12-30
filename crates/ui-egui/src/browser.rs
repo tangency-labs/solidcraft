@@ -6567,7 +6567,8 @@ pub(crate) fn sketch_dims(
         return;
     }
     let doc = &app.session.doc;
-    let asme = doc.annotations.standard_in_use(doc.sketch_component(id), units) == solidcraft_engine::geom::gdt::Standard::AsmeY14_5_2018;
+    let standard = doc.annotations.standard_in_use(doc.sketch_component(id), units);
+    let asme = standard == solidcraft_engine::geom::gdt::Standard::AsmeY14_5_2018;
     for c in sk.constraints.iter().filter(|c| !hidden.contains(c.id.as_str())) {
         let Some(frame) = crate::dim_view::shown_frame(app.preferences.ellipse_axes, sk, &c.kind, c.text) else { continue };
         let anchor = match frame {
@@ -6591,10 +6592,12 @@ pub(crate) fn sketch_dims(
         let tolerance = c.tolerance.as_ref().map(|t| t.suffix(|v| if angle { v.to_degrees() } else { v * unit_scale })).unwrap_or_default();
         let label =
             crate::dim_view::frame_label(&frame, &c.kind, expr, reference, units, app.preferences.length_decimals, app.preferences.angle_decimals);
+        let form_sign = solidcraft_engine::doc::annotations::size_form_sign(standard, c.size_form);
         let galley = painter.layout_no_wrap(
             crate::dim_view::count_prefix(c.count, asme)
                 + crate::dim_view::canvas_label(label, units, app.ui.dimension_hide_design_unit).as_str()
-                + tolerance.as_str(),
+                + tolerance.as_str()
+                + crate::dim_view::form_sign_text(form_sign),
             crate::dim_view::model_value_font(app),
             col,
         );
@@ -6614,7 +6617,10 @@ pub(crate) fn sketch_dims(
         let angle = if annotation { along_plane(to, lay.text, px) } else { 0.0 };
         let r = if angle == 0.0 {
             let r = Rect::from_center_size(tc, size);
-            crate::dim_view::paint_model_value(painter, r, galley, col, fade);
+            crate::dim_view::paint_model_value(painter, r, galley.clone(), col, fade);
+            if form_sign.is_some() {
+                crate::dim_view::paint_form_sign(painter, r.min + crate::dim_view::MODEL_VALUE_PAD, egui::emath::Rot2::IDENTITY, &galley, col);
+            }
             if basic {
                 painter.rect_stroke(r, 0, Stroke::new(1.0, col), egui::StrokeKind::Inside);
             }
@@ -6626,7 +6632,11 @@ pub(crate) fn sketch_dims(
                 [vec2(-h.x, -h.y), vec2(h.x, -h.y), vec2(h.x, h.y), vec2(-h.x, h.y)].into_iter().map(|v| tc + turn * v).collect();
             let r = Rect::from_points(&corners);
             painter.add(egui::Shape::convex_polygon(corners, back, if basic { Stroke::new(1.0, col) } else { Stroke::NONE }));
-            let mut text = egui::epaint::TextShape::new(tc + turn * vec2(3.0 - h.x, 1.0 - h.y), galley, col);
+            let min = tc + turn * vec2(3.0 - h.x, 1.0 - h.y);
+            if form_sign.is_some() {
+                crate::dim_view::paint_form_sign(painter, min, turn, &galley, col);
+            }
+            let mut text = egui::epaint::TextShape::new(min, galley, col);
             text.angle = angle;
             painter.add(text);
             r

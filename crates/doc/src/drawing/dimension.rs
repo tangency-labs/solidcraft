@@ -2426,6 +2426,13 @@ pub struct ReferencePart {
     index: usize,
 }
 
+impl ReferencePart {
+    /// Whether it is a face: for a round size ([`Document::round_part`]), a cylinder's.
+    pub fn is_face(&self) -> bool {
+        !self.edge
+    }
+}
+
 /// Points of an edge on its own curve ([`Document::exact_edge_points`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct EdgePoints {

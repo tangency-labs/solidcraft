@@ -33,7 +33,7 @@ use cad_values::{Plane, Vec3};
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::PlaneGeom;
 use solidcraft_geom::gdt::{self, Characteristic, DatumReference, Feature, Standard, Zone};
-use solidcraft_sketch::Sketch;
+use solidcraft_sketch::{SizeForm, Sketch};
 
 use crate::drawing::dimension::{check_edge, check_face};
 use crate::drawing::gdt::{Attention, check_letters, next_letter};
@@ -388,6 +388,25 @@ pub(crate) fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> std::result
     let annotations = Annotations::deserialize(d)?;
     annotations.validate().map_err(serde::de::Error::custom)?;
     Ok(annotations)
+}
+
+/// What a size says of its feature's form in `standard` where it says nothing itself: ISO 8015 keeps
+/// size and form independent, ASME Y14.5's Rule #1 holds the form within the size's envelope.
+pub fn size_form_by(standard: Standard) -> SizeForm {
+    match standard {
+        Standard::Iso1101_2017Iso5459_2024 => SizeForm::Independent,
+        Standard::AsmeY14_5_2018 => SizeForm::Envelope,
+    }
+}
+
+/// The sign a size that says `form` itself has in `standard`; none where it says what the standard
+/// says anyway.
+pub fn size_form_sign(standard: Standard, form: Option<SizeForm>) -> Option<char> {
+    match (standard, form) {
+        (Standard::Iso1101_2017Iso5459_2024, Some(SizeForm::Envelope)) => Some('Ⓔ'),
+        (Standard::AsmeY14_5_2018, Some(SizeForm::Independent)) => Some('Ⓘ'),
+        _ => None,
+    }
 }
 
 /// Whether [`AnnotationPlane::source_standards`] can hold `name`: something to read, of one line.

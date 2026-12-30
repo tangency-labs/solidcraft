@@ -5,17 +5,28 @@
 //!
 //! The choice is the component's (`annotation.standard`), one undo step. A standard that can't be
 //! chosen yet is listed greyed out with why, and never sets another ([`Choice::of_word`]).
+//!
+//! The question also lists the toleranced sizes whose limits mean something else in the standard
+//! picked, with the same numbers: ASME's Rule #1 holds the form too, ISO doesn't. A dimension's own
+//! menu says it for that size alone ([`form_item`]).
 
-use serde_json::json;
-use solidcraft_engine::doc::annotations::Annotations;
+use std::rc::Rc;
+
+use serde::Deserialize;
+use serde_json::{Value, json};
+use solidcraft_engine::doc::annotations::{Annotations, size_form_by};
 use solidcraft_engine::geom::gdt::Standard;
+use solidcraft_engine::schema::annotation_form::{FormChange, SizeFormWord};
 use solidcraft_engine::schema::annotation_standard::StandardInUse;
+use solidcraft_engine::sketch::SizeForm;
 
 use crate::SolveApp;
 use crate::dialogs::tool_body::ToolBody;
 use crate::ui_kit;
 
 const COMMAND: &str = "annotation.standard";
+/// The command that says whether one size limits the form.
+pub(crate) const FORM: &str = "sketch.dimension_tolerance";
 /// How many tolerances a list names; the rest are counted.
 const LISTED: usize = 5;
 
@@ -72,10 +83,12 @@ impl Choice {
 }
 
 /// A choice waiting for Switch or Keep, for the component it was picked for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Pending {
     pub(crate) component: u64,
     pub(crate) choice: Choice,
+    /// The sizes that mean something else then, worked out once, when it was picked.
+    forms: Rc<[FormChange]>,
 }
 
 /// What the rows show.
@@ -88,10 +101,12 @@ pub struct Shown {
     asks: Option<Asks>,
 }
 
-/// The tolerances another standard refuses, before it is set.
+/// What another standard changes, before it is set.
 struct Asks {
-    heading: String,
-    items: Vec<String>,
+    /// The tolerances it refuses.
+    refused: Option<(String, Vec<String>)>,
+    /// The sizes that mean something else in it.
+    forms: Option<(String, Vec<String>)>,
 }
 
 /// What was done in the rows.
@@ -118,23 +133,53 @@ fn named(annotations: &Annotations, frames: &[u64], standard: Standard) -> Vec<S
         .filter_map(|id| annotations.frame(*id))
         .map(|(_, frame)| crate::model_annotations::frame_label(frame, standard))
         .collect();
-    if frames.len() > LISTED {
-        out.push(tr!("ui.annotation_standard.more", count = &(frames.len() - LISTED).to_string()));
+    and_more(&mut out, frames.len());
+    out
+}
+
+/// How many of `count` a list leaves out, as its last line.
+fn and_more(out: &mut Vec<String>, count: usize) {
+    if count > LISTED {
+        out.push(tr!("ui.annotation_standard.more", count = &(count - LISTED).to_string()));
     }
+}
+
+/// Each of `forms` as the view shows it, at most [`LISTED`], then how many more. One whose feature
+/// the rule isn't checked for says so.
+fn sizes(forms: &[FormChange]) -> Vec<String> {
+    let mut out: Vec<String> = forms
+        .iter()
+        .take(LISTED)
+        .map(|f| {
+            let size = f.text.as_deref().unwrap_or(&f.dimension);
+            if f.unchecked.is_some() { tr!("ui.annotation_standard.unchecked", size = size) } else { size.to_owned() }
+        })
+        .collect();
+    and_more(&mut out, forms.len());
     out
 }
 
 /// What the rows say for `component`, whose annotations go on plane `plane` when that is placed.
-fn shown(app: &SolveApp, component: u64, plane: Option<u64>, pending: Option<Choice>) -> Shown {
+fn shown(app: &SolveApp, component: u64, plane: Option<u64>, pending: Option<&Pending>) -> Shown {
     let (annotations, units) = (&app.session.doc.annotations, app.session.doc.units.as_str());
     let stated = plane.and_then(|id| annotations.plane(id)?.source_standards.as_ref());
-    let asks = pending.map(|choice| {
-        let after = choice.applied(annotations, component);
+    let asks = pending.map(|waiting| {
+        let after = waiting.choice.applied(annotations, component);
         let refused = annotations.newly_refused(units, &after, units);
         let standard = after.standard_in_use(component, units);
+        let (standard_name, count) = (name(standard), waiting.forms.len().to_string());
         Asks {
-            heading: tr!("ui.annotation_standard.attention", standard = name(standard), count = &refused.len().to_string()),
-            items: named(annotations, &refused, standard),
+            refused: (!refused.is_empty()).then(|| {
+                let heading = tr!("ui.annotation_standard.attention", standard = standard_name, count = &refused.len().to_string());
+                (heading, named(annotations, &refused, standard))
+            }),
+            forms: waiting.forms.first().map(|first| {
+                let heading = match first.form {
+                    SizeFormWord::Envelope => tr!("ui.annotation_standard.limits_form", standard = standard_name, count = &count),
+                    SizeFormWord::Independent => tr!("ui.annotation_standard.leaves_form", standard = standard_name, count = &count),
+                };
+                (heading, sizes(&waiting.forms))
+            }),
         }
     });
     Shown {
@@ -148,15 +193,17 @@ fn shown(app: &SolveApp, component: u64, plane: Option<u64>, pending: Option<Cho
 /// The rows in a tool's panel, and what they do: `pending` is the tool's, kept from frame to frame.
 pub(crate) fn rows(app: &mut SolveApp, host: &mut impl ToolBody, component: u64, plane: Option<u64>, pending: &mut Option<Pending>) {
     // A pick on another component's face is about that one: the question was not.
-    *pending = pending.filter(|p| p.component == component);
-    let act = host.annotation_standard(&shown(app, component, plane, pending.map(|p| p.choice)));
+    if pending.as_ref().is_some_and(|p| p.component != component) {
+        *pending = None;
+    }
+    let act = host.annotation_standard(&shown(app, component, plane, pending.as_ref()));
     if let Some(act) = act {
         done(app, component, pending, act);
     }
 }
 
-/// `act` in component `component`'s rows: a pick that refuses no tolerance is set at once, any
-/// other waits in `pending`.
+/// `act` in component `component`'s rows: a pick that refuses no tolerance and changes what no size
+/// means is set at once, any other waits in `pending`.
 pub(crate) fn done(app: &mut SolveApp, component: u64, pending: &mut Option<Pending>, act: Act) {
     let choice = match act {
         Act::Keep => {
@@ -173,8 +220,10 @@ pub(crate) fn done(app: &mut SolveApp, component: u64, pending: &mut Option<Pend
             if choice == Choice::now(annotations, component) {
                 return;
             }
-            if !annotations.newly_refused(units, &choice.applied(annotations, component), units).is_empty() {
-                *pending = Some(Pending { component, choice });
+            let after = choice.applied(annotations, component);
+            let forms = solidcraft_engine::annotation_form_changes(&app.session, annotations, units, &after, units);
+            if !forms.is_empty() || !annotations.newly_refused(units, &after, units).is_empty() {
+                *pending = Some(Pending { component, choice, forms: forms.into() });
                 return;
             }
             choice
@@ -238,13 +287,20 @@ pub(crate) fn fields(ui: &mut egui::Ui, shown: &Shown) -> Option<Act> {
     act
 }
 
-/// The tolerances the standard picked refuses, and Switch or Keep.
+/// The tolerances the standard picked refuses, the sizes it reads another way, and Switch or Keep.
 fn question(ui: &mut egui::Ui, asks: &Asks) -> Option<Act> {
-    ui_kit::status_line(ui, &asks.heading, ui_kit::StatusTone::Warning);
-    for item in &asks.items {
-        ui_kit::text(ui, item, ui_kit::Text::Inline);
+    let listed = [
+        (&asks.refused, tr!("ui.annotation_standard.kept"), "annotation_standard_kept"),
+        (&asks.forms, tr!("ui.annotation_standard.form_kept"), "annotation_standard_form"),
+    ];
+    for (list, note, id) in listed {
+        let Some((heading, items)) = list else { continue };
+        ui_kit::status_line(ui, heading, ui_kit::StatusTone::Warning);
+        for item in items {
+            ui_kit::text(ui, item, ui_kit::Text::Inline);
+        }
+        ui_kit::text(ui, note, ui_kit::Text::Note(id));
     }
-    ui_kit::text(ui, tr!("ui.annotation_standard.kept"), ui_kit::Text::Note("annotation_standard_kept"));
     ui.horizontal(|ui| {
         let switch = ui_kit::button(ui, tr!("ui.annotation_standard.switch"), ui_kit::Button::Normal);
         let keep = ui_kit::button(ui, tr!("ui.annotation_standard.keep"), ui_kit::Button::Normal);
@@ -262,20 +318,65 @@ fn question(ui: &mut egui::Ui, asks: &Asks) -> Option<Act> {
 }
 
 /// After the design's units changed: the tolerances a standard that goes with the units now refuses,
-/// from `document.units`' reply, on the status line, which offers Undo.
-pub(crate) fn say_units_attention(app: &mut SolveApp, reply: &serde_json::Value) {
+/// and the sizes it reads another way, from `document.units`' reply, on the status line, which offers
+/// Undo.
+pub(crate) fn say_units_attention(app: &mut SolveApp, reply: &Value) {
     let annotations = &app.session.doc.annotations;
+    let read = |plane: u64| annotations.plane(plane).map(|p| annotations.standard_in_use(p.component, &app.session.doc.units));
+    let mut lines = Vec::new();
     let frames: Vec<u64> = reply.get("needs_attention").and_then(|v| v.as_array()).into_iter().flatten().filter_map(|id| id.as_u64()).collect();
-    let Some((plane, _)) = frames.first().and_then(|id| annotations.frame(*id)) else { return };
-    let standard = annotations.standard_in_use(plane.component, &app.session.doc.units);
-    let line = tr!(
-        "ui.annotation_standard.units_attention",
-        standard = name(standard),
-        count = &frames.len().to_string(),
-        items = &named(annotations, &frames, standard).join("; ")
-    );
-    app.set_status(line, false);
+    if let Some(standard) = frames.first().and_then(|id| read(annotations.frame(*id)?.0.id)) {
+        lines.push(tr!(
+            "ui.annotation_standard.units_attention",
+            standard = name(standard),
+            count = &frames.len().to_string(),
+            items = &named(annotations, &frames, standard).join("; ")
+        ));
+    }
+    let forms = reply.get("form_changes").and_then(|v| Vec::<FormChange>::deserialize(v).ok()).unwrap_or_default();
+    if let Some((first, standard)) = forms.first().and_then(|f| Some((f, read(f.plane)?))) {
+        let (standard, count, items) = (name(standard), forms.len().to_string(), sizes(&forms).join("; "));
+        lines.push(match first.form {
+            SizeFormWord::Envelope => tr!("ui.annotation_standard.units_limits_form", standard = standard, count = &count, items = &items),
+            SizeFormWord::Independent => tr!("ui.annotation_standard.units_leaves_form", standard = standard, count = &count, items = &items),
+        });
+    }
+    if lines.is_empty() {
+        return;
+    }
+    app.set_status(lines.join(" "), false);
     app.status_undo = true;
+}
+
+/// Form ▸ in the menu of dimension `id` of annotation plane `plane`: whether the size limits the form
+/// of its feature too, by the standard or said on the dimension. None for one that limits no form: an
+/// angle, an auxiliary or an exact dimension.
+pub(crate) fn form_item(app: &SolveApp, plane: u64, id: &str) -> Option<ui_kit::Item> {
+    let doc = &app.session.doc;
+    let on = doc.annotations.plane(plane)?;
+    let c = on.sketch.constraints.iter().find(|c| c.id == id).filter(|c| !c.kind.is_angle() && c.role.is_normal())?;
+    let by = match size_form_by(doc.annotations.standard_in_use(on.component, &doc.units)) {
+        SizeForm::Envelope => tr!("ui.size_form.by_standard_envelope"),
+        SizeForm::Independent => tr!("ui.size_form.by_standard_independent"),
+    };
+    let rows = [
+        (by, None, Value::Null),
+        (tr!("ui.size_form.envelope"), Some(SizeForm::Envelope), json!("envelope")),
+        (tr!("ui.size_form.independent"), Some(SizeForm::Independent), json!("independent")),
+    ];
+    let mut menu = crate::context_menu::act("ui.sizeForm", tr!("ui.size_form.title"), "");
+    menu.children = rows
+        .into_iter()
+        .map(|(label, form, word)| {
+            let mut item = crate::context_menu::cmd(app, FORM, label)
+                .key("")
+                .with(json!({ "sketch": plane, "dimension": id, "form": word }))
+                .checked(c.size_form == form);
+            item.radio = true;
+            item
+        })
+        .collect();
+    Some(menu)
 }
 
 #[cfg(test)]

@@ -801,7 +801,8 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
             act("ui.deleteAnnotationPlane", "Delete", "delete").with(json!({ "plane": id })),
         ],
         Target::PlaneDimension { plane, id } => {
-            vec![act("ui.deletePlaneDimension", "Delete", "delete").key("Del").with(json!({ "plane": plane, "dimension": id }))]
+            let delete = act("ui.deletePlaneDimension", "Delete", "delete").key("Del").with(json!({ "plane": plane, "dimension": id }));
+            crate::annotation_standard::form_item(app, *plane, id).into_iter().flat_map(|form| [form, Item::sep()]).chain([delete]).collect()
         }
         Target::Note { id } => vec![
             act("ui.editNote", "Edit Note", "edit").with(json!({ "note": id })),
@@ -3572,6 +3573,12 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
         "document.units" if item.params.is_some() => {
             if let Ok(reply) = app.run("document.units", p) {
                 crate::annotation_standard::say_units_attention(app, &reply);
+            }
+        }
+        // A location is no size, and limits no form: say so.
+        crate::annotation_standard::FORM => {
+            if let Err(why) = app.run(crate::annotation_standard::FORM, p) {
+                app.set_status(why, true);
             }
         }
         id if item.params.is_some() => {

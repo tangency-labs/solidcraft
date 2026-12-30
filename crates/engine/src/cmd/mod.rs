@@ -58,6 +58,7 @@ macro_rules! planned {
 pub mod also_export;
 pub(crate) mod annotation;
 pub(crate) mod annotation_check;
+pub(crate) mod annotation_form;
 pub(crate) mod annotation_mode;
 pub(crate) mod annotation_rules;
 mod annotation_zone;
@@ -144,6 +145,7 @@ mod thread_engagement;
 pub use annotation::PlaneNow;
 pub use annotation::plane_now as annotation_plane_now;
 pub use annotation::view_plane as annotation_view_plane;
+pub use annotation_form::form_changes as annotation_form_changes;
 pub(crate) use bom::SAME_AS_COMPONENT;
 pub(crate) use bom::occurrence_bom_type;
 pub(crate) use bom::record_item_numbers;

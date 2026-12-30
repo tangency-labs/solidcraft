@@ -3625,6 +3625,7 @@ fn sketch_naming_its_last_ids(n: usize, m: usize) -> Sketch {
         tolerance: None,
         role: Default::default(),
         count: None,
+        size_form: None,
     };
     sk.constraints.extend((0..2 * n - 1).map(|i| constraint(format!("k{i}"), ConstraintKind::Fix { p: a })));
     let relation = ConstraintKind::PatternPoint { p: 0, q: a, center: Some(0), angle: PI, offset: Vec2::ZERO, directions: [None, None] };
@@ -3789,6 +3790,7 @@ fn pruning_drops_exactly_the_patterns_that_lost_a_curve() {
         tolerance: None,
         role: Default::default(),
         count: None,
+        size_form: None,
     }));
     sk.patterns.extend((0..m).map(|i| SketchPattern {
         id: format!("pat{i}"),
@@ -6302,6 +6304,7 @@ fn a_dimension_keeps_its_tolerance_role_and_count_and_an_older_one_reads_with_no
         tolerance: Some(DimensionTolerance::PlusMinus { plus: 0.05, minus: 0.05 }),
         role: DimensionRole::Normal,
         count: Some(4),
+        size_form: None,
     };
     let json = serde_json::to_value(&c).unwrap();
     assert_eq!(json["tolerance"], serde_json::json!({"plus": 0.05, "minus": 0.05}));
@@ -6434,6 +6437,7 @@ mod chain_adjacency {
             tolerance: None,
             role: DimensionRole::Normal,
             count: None,
+            size_form: None,
         });
     }
 

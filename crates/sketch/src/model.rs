@@ -1043,6 +1043,10 @@ pub struct Constraint {
     /// For dimensions: how many like features it measures (`4×`); none for one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub count: Option<u32>,
+    /// For sizes on an annotation plane: whether the size limits the form, where the dimension says
+    /// it itself; none leaves it to the standard.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_form: Option<crate::SizeForm>,
 }
 
 /// How a sketch is shown and drawn in (the Sketch Palette options kept with the sketch). Every
@@ -1696,6 +1700,7 @@ impl Sketch {
             tolerance: None,
             role: Default::default(),
             count: None,
+            size_form: None,
         });
         Ok(id)
     }

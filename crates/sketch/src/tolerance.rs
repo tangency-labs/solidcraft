@@ -28,6 +28,17 @@ pub enum DimensionTolerance {
     Fit { fit: String },
 }
 
+/// What a size's own limits say of the form of its feature, said on the dimension itself. Without it
+/// the standard the dimension reads in decides (#36548).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SizeForm {
+    /// The size's limits hold its form too: it stays within the perfect form at most material.
+    Envelope,
+    /// The size's limits hold each local size, and not the form.
+    Independent,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(untagged)]
 enum DimensionToleranceWire {
