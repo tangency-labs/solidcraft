@@ -2274,6 +2274,48 @@ fn a_component_pasted_into_an_instanced_component_goes_into_every_instance() {
     }
 }
 
+#[test]
+fn paste_in_place_uses_the_active_parent_beyond_the_display_limit() {
+    let mut s = Session::default();
+    let (_, part) = created(&mut s, "Part");
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let doc = s.doc_mut();
+    let plate = doc.add_component(Some("Plate"), 0).unwrap();
+    let first = doc.occurrence_of(plate).unwrap().id;
+    let holder = doc.add_component(Some("Holder"), 0).unwrap();
+    let outer = doc.occurrence_of(holder).unwrap().id;
+    let mut offset = solidcraft_doc::IDENTITY;
+    offset[3][1] = 100.0;
+    let inner = doc.add_occurrence(plate, holder, offset).unwrap();
+    let socket = doc.add_component(Some("Socket"), holder).unwrap();
+    // The display walk lists the root's Plate, then spends its budget in this last branch
+    // before reaching the other Plate and the only Socket inside Holder.
+    let mut parent = 0;
+    for _ in 0..16 {
+        let child = doc.add_component(None, parent).unwrap();
+        doc.add_occurrence(child, parent, solidcraft_doc::IDENTITY).unwrap();
+        parent = child;
+    }
+    let copy = json!({"occurrence":part, "parent":plate, "in_place":true});
+    let before = s.doc.clone();
+    let refused = s.execute("occurrence.copy", &copy).unwrap_err().to_string();
+    assert!(refused.contains("placed more than once") && refused.contains("parent_path"), "{refused}");
+    assert_eq!(s.doc, before);
+
+    run(&mut s, "component.activate", json!({"component":plate, "occurrence":inner, "path":[outer,inner]}));
+    let active = run(&mut s, "occurrence.copy", copy.clone())["occurrence"].as_u64().unwrap();
+    assert_eq!(s.occurrence_placement(&[outer, inner, active]).unwrap().world[3][1], 0.0);
+    assert_eq!(s.occurrence_placement(&[first, active]).unwrap().world[3][1], -100.0);
+
+    let mut explicit = copy;
+    explicit["parent_path"] = json!([outer]);
+    assert!(s.execute("occurrence.copy", &explicit).is_err());
+    explicit["parent_path"] = json!([first]);
+    let named = run(&mut s, "occurrence.copy", explicit)["occurrence"].as_u64().unwrap();
+    assert_eq!(s.occurrence_placement(&[first, named]).unwrap().world[3][1], 0.0);
+    run(&mut s, "occurrence.copy", json!({"occurrence":part, "parent":socket, "in_place":true}));
+}
+
 /// A body pasted into a component placed more than once goes into every instance: placed by the
 /// active instance where the body is, and in the same place in the other.
 #[test]
