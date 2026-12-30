@@ -145,7 +145,7 @@ fn a_wall_named_by_its_place_in_a_stitch_of_0_73_0_is_the_same_wall() {
     holds(&mut s, 12.0, "higher");
     let dir = tempfile::tempdir().unwrap();
     let again = dir.path().join("again.sc");
-    run(&mut s, "doc.save", json!({"path": again}));
+    run(&mut s, "file.save_as", json!({"path": again}));
     let mut s = Session::default();
     run(&mut s, "doc.open", json!({"path": again}));
     holds(&mut s, 12.0, "saved and opened again");
