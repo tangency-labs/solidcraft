@@ -879,6 +879,11 @@ pub struct TimelineSuppressResult {
     /// pieces of a body to check. Absent when there is nothing to say.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<ReplyWarning>,
+    /// Joints and mates that solved before and cannot now (the face, edge or origin they hold went),
+    /// with why, as `joint.solve` lists them in `errors`. They stay in the design. Absent when there
+    /// are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failing_joints: Vec<super::joints::JointProblem>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -962,6 +967,11 @@ pub struct TimelineEditResult {
     /// version builds. Absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// Joints and mates that solved before and cannot now (the face, edge or origin they hold went),
+    /// with why, as `joint.solve` lists them in `errors`. They stay in the design. Absent when there
+    /// are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failing_joints: Vec<super::joints::JointProblem>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -1009,6 +1019,11 @@ pub struct ConvertBlendResult {
     /// Non-fatal conversion notices (for example, fillet-only settings dropped on conversion to chamfer).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// Joints and mates that solved before and cannot now (the face, edge or origin they hold went),
+    /// with why, as `joint.solve` lists them in `errors`. They stay in the design. Absent when there
+    /// are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failing_joints: Vec<super::joints::JointProblem>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -1234,7 +1249,7 @@ pub struct FeatureInput {
     pub param: Option<String>,
     /// Its expression.
     pub expression: String,
-    /// The unit its number is read in. Arithmetic without a unit is read in `design_units`.
+    /// The unit its number is read in. Length arithmetic without a unit is read in `design_units`.
     pub unit: String,
 }
 
@@ -1810,6 +1825,11 @@ pub struct TimelineMoved {
     /// pieces of a body to check. Absent when there is nothing to say.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<ReplyWarning>,
+    /// Joints and mates that solved before and cannot now (the face, edge or origin they hold went),
+    /// with why, as `joint.solve` lists them in `errors`. They stay in the design. Absent when there
+    /// are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failing_joints: Vec<super::joints::JointProblem>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -1893,6 +1913,11 @@ pub struct TimelineReordered {
     /// pieces of a body to check. Absent when there is nothing to say.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<ReplyWarning>,
+    /// Joints and mates that solved before and cannot now (the face, edge or origin they hold went),
+    /// with why, as `joint.solve` lists them in `errors`. They stay in the design. Absent when there
+    /// are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failing_joints: Vec<super::joints::JointProblem>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -1954,6 +1979,11 @@ pub struct TimelineReorderedMany {
     /// pieces of a body to check. Absent when there is nothing to say.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<ReplyWarning>,
+    /// Joints and mates that solved before and cannot now (the face, edge or origin they hold went),
+    /// with why, as `joint.solve` lists them in `errors`. They stay in the design. Absent when there
+    /// are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failing_joints: Vec<super::joints::JointProblem>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -2009,12 +2039,18 @@ pub struct TimelineRedefined {
     pub warning: Option<String>,
     /// With `rolled_back`: that the feature is not built, and what to do about it. Also that a
     /// loft saved leaning off its guide rails follows them after this edit, or a reduced fillet,
-    /// kept at the radius an older version saved it with, gets the size this version builds.
+    /// kept at the radius an older version saved it with, gets the size this version builds, or
+    /// which bodies an edit that names its bodies leaves the material and colour of behind.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
     /// An Endplate Connector's picked ends that don't fit it (by their place in `faces`), and why.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub left_out: Vec<super::end_plate::LeftOut>,
+    /// Joints and mates that solved before and cannot now (the face, edge or origin they hold went),
+    /// with why, as `joint.solve` lists them in `errors`. They stay in the design. Absent when there
+    /// are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failing_joints: Vec<super::joints::JointProblem>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,

@@ -18,7 +18,7 @@ use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
 #[test]
 fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<DescribeParams>(), &["command"]);
-    assert_keys(input_schema_for::<BodyListParams>(), &["body"]);
+    assert_keys(input_schema_for::<BodyListParams>(), &["at", "body"]);
     assert_keys(input_schema_for::<ClassifyPointsParams>(), &["body", "face", "points"]);
     assert_keys(input_schema_for::<DistanceToBodyParams>(), &["body", "points"]);
     assert_keys(input_schema_for::<ValueAtParams>(), &["at", "body", "pull", "values"]);
@@ -1352,6 +1352,125 @@ fn body_features_list_what_built_each_body() {
     let warned = run(&mut s, "model.body_features", json!({"bdy": "A"}));
     assert!(warned.get("param_warnings").is_some(), "{warned}");
     assert!(s.execute("model.body_features", &json!({"body": "Nope"})).is_err());
+}
+
+fn setback_bend(relief: &str, setback: &str) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sheet.manage_rules", json!({"active":true,"bend_radius":"1 mm","k_factor":0.3,"name":"R","thickness":"1 mm"}));
+    run(&mut s, "sketch.create", json!({"name":"S","plane":{"origin":[0,0,0],"x_dir":[1,0,0],"y_dir":[0,1,0]},"project_edges":false}));
+    run(&mut s, "sketch.line", json!({"points":[[0,0],[0,40],[40,40]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"curves":["l1","l2"],"distance":"50 mm","name":"Base","orientation":"side1","sketch":"S","type":"contour"}));
+    run(
+        &mut s,
+        "sheet.flange",
+        json!({
+            "type":"edge","edges":[[20,39,0]],"angle":"90 deg","height":"15 mm","height_from":"inner",
+            "position":"inside","bend_relief_shape":relief,"start_setback":setback,"end_setback":setback,"name":"End"
+        }),
+    );
+    s
+}
+
+/// At a zero-width tear the end of the bend lies against the unbent strip.
+/// The first three +X rays meet both, the last two only the bend end.
+#[test]
+fn classify_points_inside_setback_bend() {
+    for (relief, setback) in [("tear", "1 mm"), ("tear", "0 mm"), ("rectangular", "1 mm")] {
+        let mut s = setback_bend(relief, setback);
+        let points: [[f64; 3]; 9] = [
+            [20., 39.494, 1.869],
+            [20., 39.299, 1.25],
+            [20., 39.061, 0.9390000000000001],
+            [20., 38.75, 0.7010000000000001],
+            [20., 38.131, 0.506],
+            // Along (4/5, -3/5), radii 0.75, 1, 2 and 2.25 mm.
+            [20., 38.6, 1.55],
+            [20., 38.8, 1.4],
+            [20., 39.6, 0.8],
+            [20., 39.8, 0.65],
+        ];
+        let params = json!({"body":"Body1","points":points});
+        let classes = run(&mut s, "inspect.classify_points", params.clone());
+        let distances = run(&mut s, "inspect.distance_to_body", params);
+        let expected_classes = ["inside", "inside", "inside", "inside", "inside", "outside", "on", "on", "outside"];
+        for (i, [_, y, z]) in points.into_iter().enumerate() {
+            // Signed distance to the nearer of the two cylinders, radii 1 and 2 mm.
+            let r = cad_geom::det::hypot(y - 38., z - 2.);
+            let expected = -(r - 1.).min(2. - r);
+            assert_eq!(classes["results"][i]["class"], expected_classes[i], "{relief} {setback} {i}");
+            assert!((num(&distances["results"][i]["distance_mm"]) - expected).abs() < 1e-9, "{relief} {setback} {i}");
+        }
+    }
+}
+
+/// #42329: the end strip and the curved flange meet at a tear. A ray out of the
+/// strip can meet both at once. The point test and the cut must agree on which
+/// side holds the material, also after exporting and reopening the sheet.
+#[test]
+fn classify_points_in_a_ball_cut_beside_a_tear() {
+    let cases = [
+        // The reported rotation, the same cut before rotation and a mirrored strip.
+        (false, false, [410.639499, 415.996199, 1.], 0.616),
+        (true, false, [-415.996199, 410.639499, 1.], 0.616),
+        (true, true, [17.003, 409.51, 1.], 0.34),
+        // The ball ends 0.044 mm below the sheet.
+        (true, false, [-415.996199, 410.639499, -0.66], 0.616),
+    ];
+    for (rotate, mirror, center @ [x, y, z], radius) in cases {
+        let mut s = Session::default();
+        run(
+            &mut s,
+            "sheet.manage_rules",
+            json!({
+                "name":"R", "thickness":2, "bend_radius":3, "k_factor":0.4, "relief_width":1,
+                "relief_depth":0.5, "bend_relief_shape":"tear", "active":true
+            }),
+        );
+        run(&mut s, "sketch.create", json!({"plane":"XY","name":"B"}));
+        run(&mut s, "sketch.line", json!({"points":[[0,0],[413.4,0],[413.4,434],[0,434]],"closed":true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"sketch":"B","name":"Base"}));
+        run(
+            &mut s,
+            "sheet.flange",
+            json!({
+                "type":"edge", "edges":[[413.4,260.4,2]], "height":165, "angle":"90 deg", "position":"inside",
+                "start_setback":34.7, "end_setback":34.7, "name":"F"
+            }),
+        );
+        if rotate {
+            run(&mut s, "solid.move", json!({"bodies":["Body1"],"axis":[0,0,1],"angle":90}));
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Body1.step");
+        let mut export = json!({"path":path});
+        if mirror {
+            let copy = run(&mut s, "solid.mirror", json!({"bodies":["Body1"],"plane":"YZ"}));
+            export["bodies"] = copy["created_bodies"].clone();
+        }
+        run(&mut s, "file.export_step", export);
+
+        let mut part = Session::default();
+        let opened = run(&mut part, "doc.open", json!({"path":path}));
+        let body = &opened["bodies"][0];
+        let probe = json!({"body":body,"points":[center,[x,y,1.8]]});
+        let before = run(&mut part, "inspect.measure", json!({}));
+        let initial = run(&mut part, "inspect.classify_points", probe.clone());
+        // Both strips span z = 0 to 2. A ball centred at 1 is clear of all six sides.
+        let enclosed = z == 1.;
+        assert_eq!(initial["results"][0]["class"], if enclosed { "inside" } else { "outside" }, "{center:?}");
+        run(&mut part, "solid.sphere", json!({"center":center,"radius":radius,"operation":"cut","targets":[body]}));
+        let after = run(&mut part, "inspect.measure", json!({}));
+        assert_eq!(after["bodies"].as_array().unwrap().len(), 1, "{center:?}");
+        assert_eq!(after["bodies"][0]["kernel"]["shells"], if enclosed { 2 } else { 1 }, "{center:?}");
+        let loss = num(&before["bodies"][0]["volume_mm3"]) - num(&after["bodies"][0]["volume_mm3"]);
+        let expected = if enclosed { 4. * std::f64::consts::PI * radius * radius * radius / 3. } else { 0. };
+        assert!((loss - expected).abs() < 1e-7, "{center:?}: {loss}");
+        let cut = run(&mut part, "inspect.classify_points", probe);
+        assert_eq!(cut["results"][0]["class"], "outside", "{center:?}");
+        assert_eq!(cut["results"][1]["class"], "inside", "{center:?}");
+    }
 }
 
 /// A 40 mm cube with a radius-3 through bore and a radius-4 boss: a hole is void,
