@@ -1929,8 +1929,22 @@ pub fn split_at_facing_side(tool: &Body, sheet: &Body, face: usize, near: Vec3, 
 /// The two heights are told apart by the body's own tolerance, never more than a quarter of the
 /// distance between them, as in [`face_split_if_on_face`].
 pub fn face_split_extended(tool: &Body, target: &Body, face: usize, plane: &Plane, start: f64, far: f64) -> Result<Option<Vec<Body>>> {
+    face_split_extended_with(tool, target, face, plane, start, far, split_body)
+}
+
+/// [`face_split_extended`], the prism cut at the face's extended surface by `split` (the router's,
+/// for bodies another kernel holds: that kernel cuts it).
+pub fn face_split_extended_with(
+    tool: &Body,
+    target: &Body,
+    face: usize,
+    plane: &Plane,
+    start: f64,
+    far: f64,
+    split: impl FnOnce(&Body, &SplitTool) -> Result<Vec<Body>>,
+) -> Result<Option<Vec<Body>>> {
     let mut out = Vec::new();
-    for part in split_body(tool, &SplitTool::Face { body: target, face })? {
+    for part in split(tool, &SplitTool::Face { body: target, face })? {
         if !has_cap_at(&part, plane, start, far - start) {
             continue;
         }

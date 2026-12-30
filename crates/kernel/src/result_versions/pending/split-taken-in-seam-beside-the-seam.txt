@@ -1,1 +1,0 @@
-split: the cuts inside a split run the same clean-up as a join, which replaces a seam a hair beside the kept face's seam (#40674)

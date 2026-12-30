@@ -1,1 +1,0 @@
-offset: a chamfer that adds material past a short side with a slight bend after it keeps its flat through its two points, in the operations that build chamfers again after moving a face (#42206)

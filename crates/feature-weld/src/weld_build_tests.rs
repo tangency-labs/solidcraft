@@ -5583,6 +5583,19 @@ fn spots_in_a_row_along_an_edge_by_count_or_pitch() {
     assert!(told.is_empty(), "{told:?}");
 }
 
+/// A kernel that refuses to offset an edge on a face is what stops a row of spots, so its refusal
+/// comes through; any other failure says the row falls off the face, as before.
+#[test]
+fn a_kernels_refusal_of_a_row_of_spots_is_not_a_row_off_the_face() {
+    use solidcraft_kernel::KernelError;
+    let refusal = KernelError::Refused { op: "offset faces".into(), kernel: "scx".into(), why: "does not do it".into() };
+    let words = refusal.to_string();
+    let got = super::row_line(Err(refusal));
+    assert!(matches!(&got, Err(e @ WeldBuildRefusal::Kernel(KernelError::Refused { .. })) if e.to_string().contains(&words)), "{got:?}");
+    let got = super::row_line(Err(KernelError::Failed("no offset".into())));
+    assert!(matches!(&got, Err(WeldBuildRefusal::Picks(why)) if why.contains("give a smaller `o`")), "{got:?}");
+}
+
 /// #24180 W48 review: a row round a hole's rim (radius 5 through the upper sheet) lays each spot
 /// 2 mm in on the face, the far side of the hole too, where the line to the click points into
 /// the hole (radius 7 every time); by a pitch of a quarter of the radius 7 row line, 4 spots, the
