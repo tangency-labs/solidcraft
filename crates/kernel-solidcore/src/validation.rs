@@ -1093,6 +1093,12 @@ fn check_kept_step(what: &str, body: &Body, operands: &[Operand], cut_target: Op
     verdict(what, Some(body), check, operands, cut_target)
 }
 
+/// Whether `err` is a refusal by SMLib's check that found a near-kink in a curve (a radius of
+/// curvature near nothing) in the result, whatever else it found.
+pub(crate) fn refused_for_a_kink(err: &KernelError) -> bool {
+    err.failed_words().is_some_and(|msg| INHERITED_CURVE_CUSP_TESTS.iter().any(|test| msg.contains(test)))
+}
+
 /// SMLib's full check of a body a feature keeps, once a step of the feature left its check to
 /// the end: an error with the check's reason unless it passes. Checked on the body's decoded
 /// record as SMLib imports it for every later operation ([`check_imported`]); a body a stitch

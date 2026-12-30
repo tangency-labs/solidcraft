@@ -246,6 +246,8 @@ const ANSWERING: &[&str] = &[
     "thicken_lifting_exactly",
     "thicken_closed",
     "thicken_by_joints",
+    "thicken_with",
+    "faces_touch_at_edge_end",
     "has_rim_joints",
     "offset_solid",
     "merge_faces",
@@ -314,6 +316,7 @@ const ANSWERING: &[&str] = &[
     "sweep",
     "sweep_placed",
     "project_curves",
+    "drop_path",
     "project_curves_with_turns",
     "project_curves_past_face",
     "face_section",
@@ -470,6 +473,8 @@ fn every_entry_point_answers() {
     assert!(a.transform_face(lost_face, p(0.0, 0.0, 1.0), top[0], p(0.0, 0.0, 1.0), 0.0).is_err());
     says("thicken", a.thicken(1.0, false));
     says("thicken_by_joints", a.thicken_by_joints(1.0, false));
+    says("thicken_with", a.thicken_with(1.0, false, false, crate::ShellRules::TouchingWalls));
+    says("faces_touch_at_edge_end", a.faces_touch_at_edge_end());
     says("has_rim_joints", a.has_rim_joints());
     says("thicken_lifting_exactly", a.thicken_lifting_exactly(1.0, false));
     says("offset_solid", a.offset_solid(1.0, true));
@@ -555,6 +560,7 @@ fn every_entry_point_answers() {
     says("sweep", Brep::sweep(&lines, &run, SweepFrame::Follow, true));
     says("sweep_placed", Brep::sweep_placed(&lines, &run, SweepFrame::Follow, true));
     says("project_curves", a.project_curves(top[0], 0.1, &lines, p(0.0, 0.0, -1.0), 0.01));
+    says("drop_path", a.drop_path(top[0], 0.1, &lines, 0.01));
     says("project_curves_with_turns", a.project_curves_with_turns(top[0], 0.1, &lines, p(0.0, 0.0, -1.0), 0.01));
     says("project_curves_past_face", a.project_curves_past_face(top[0], 0.1, &lines, p(0.0, 0.0, -1.0), 0.01));
     says("face_section", a.face_section(top[0], 0.1, top[0], p(1.0, 0.0, 0.0), 0.01));

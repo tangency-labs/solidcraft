@@ -14,7 +14,7 @@ use solidcraft_kernel::CylinderFace;
 
 use super::{FacePick, Snap, XRef, component_bodies};
 use crate::history_names::Match;
-use crate::{DocError, Document, IDENTITY, Mat, ModelBody, ModelState, Result, apply_point, apply_vector, mat_inverse};
+use crate::{DocError, Document, IDENTITY, Mat, ModelBody, ModelState, Result, apply_point, apply_vector, mat_inverse, mat_mul};
 
 /// A face found by its persistent name: its body, its index there, the point of it nearest the
 /// pick (the component's coordinates) and the body's offset (a body moved in from another
@@ -88,7 +88,9 @@ fn face_by_name<'a>(doc: &Document, st: &'a ModelState, component: u64, pick: Ve
     // On none of them (the face's body has gone to another component since): wherever the name
     // is now. Never silently resolve onto a different linked component's own bodies (e.g. after
     // single-placement `component.relink` when a face was not matched onto the new source).
-    super::LOOKED_EVERYWHERE.set(true);
+    super::LOOKED_EVERYWHERE.with_borrow_mut(|owners| {
+        owners.get_or_insert_default();
+    });
     let hit = crate::name_lookup::locate_face(st, name, pick).ok_or_else(|| gone(name))?;
     let body = st.bodies.get(hit.body).ok_or_else(|| gone(name))?;
     if body.component != component
@@ -108,12 +110,41 @@ fn face_by_name<'a>(doc: &Document, st: &'a ModelState, component: u64, pick: Ve
         }
         super::FOUND_FOR_THIS_SOLVE.set(true);
     }
-    let Some(offset) = doc.model_body_offset(body).copied() else {
-        return Ok(NamedFace { body, face: hit.face, point: hit.point, offset: IDENTITY, pieces: Vec::new(), whole_of_piece: false });
-    };
+    // The body's own coordinates are its component's: seen from the side's component, the body is where the
+    // design shows it (#41827).
+    let owner = doc.model_body_component(body);
+    super::LOOKED_EVERYWHERE.with_borrow_mut(|owners| owners.get_or_insert_default().push(owner));
+    let own = doc.model_body_offset(body).copied().unwrap_or(IDENTITY);
+    let offset = mat_mul(&seen_from(doc, component, owner).ok_or_else(|| gone(name))?, &own);
+    if offset == IDENTITY {
+        return Ok(NamedFace { body, face: hit.face, point: hit.point, offset, pieces: Vec::new(), whole_of_piece: false });
+    }
     let inv = mat_inverse(&offset).ok_or_else(|| gone(name))?;
     let (face, at) = crate::naming::face_on_body(body, name, apply_point(&inv, pick)).ok_or_else(|| gone(name))?;
     Ok(NamedFace { body, face, point: apply_point(&offset, at), offset, pieces: Vec::new(), whole_of_piece: false })
+}
+
+/// The component of the body that the first face `side`'s snap itself is on is found on, for a side on
+/// `component`. A frame kept from an earlier solve under the component's own bodies was found on one of them.
+pub(super) fn owner<'a, B: IntoIterator<Item = &'a ModelBody>>(
+    doc: &Document,
+    st: &ModelState,
+    component: u64,
+    side: &super::JointOrigin,
+    bodies_for: &impl Fn(u64) -> B,
+) -> Option<u64> {
+    let (Snap::FaceCenter { pick, face, .. } | Snap::CircleCenter { pick, face, .. }) = &side.snap else { return None };
+    if super::origin_key(doc, side, bodies_for).is_some_and(|(key, bodies)| matches!(st.origin_frames.get(&key, &bodies), Some(Ok(_)))) {
+        return Some(component);
+    }
+    st.origin_frames.note_resolved();
+    Some(doc.model_body_component(named_face(doc, st, component, *pick, face.as_deref()?).ok()?.body))
+}
+
+/// Where the design has component `other`, in the coordinates of `component` (`None`: a singular placement).
+pub(super) fn seen_from(doc: &Document, component: u64, other: u64) -> Option<Mat> {
+    let (here, there) = (doc.component_transform(component), doc.component_transform(other));
+    if here == there { Some(IDENTITY) } else { Some(mat_mul(&mat_inverse(&here)?, &there)) }
 }
 
 /// Whether a solve keeps every placement of `component` where it is, though not all are grounded: the other

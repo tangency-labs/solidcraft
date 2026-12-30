@@ -13,7 +13,7 @@ use solidcraft_doc::{Document, EdgeRef, Feature, FeatureKind, Operation};
 use solidcraft_kernel::api::topology::TopoLoop;
 
 use super::CommandSpec;
-use crate::params::{bad, bool_, name_or_id_values, num, str_};
+use crate::params::{bad, bool_, name_or_id_values, num, str_, string_list_or_default};
 use crate::schema::edit::{
     BlendTarget, BrokenFeature, ConvertBlendParams, ConvertBlendResult, FeatureInfo, FeatureInput, INSPECT_FEATURES_ALONE, InspectFeatures,
     Inspected, ListedFeature, OmittedField, PickNames, SelectModeParams, SelectModeResult, SuppressChanged, TimelineComputeAllParams,
@@ -230,7 +230,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(
         "features: [id|name], position: insertion slot in the current history | after: id|name | before: id|name (exactly one; a feature not in `features`, found in the timeline as it is when the command runs); selected features keep their relative order; active?: bool (as timeline.reorder's); refused when a feature that worked would fail, unless allow_errors?: bool (default false): then made, and broken: [{feature, error}] lists the features it broke → warnings?: [{feature, warning}] (the features whose warning the move gave, changed or ended: the warning now, null when it ended)",
     ),
-    CommandSpec::new("timeline.redefine", "Edit Feature", crate::checked!("timeline.redefine", redefine))
+    CommandSpec::new("timeline.redefine", "Edit Feature", crate::checked!("timeline.redefine", redefine_keeping_bodies))
         .icon("edit")
         .contract(&REDEFINE_CONTRACT)
         .output(output_schema_for::<TimelineRedefined>)
@@ -720,6 +720,8 @@ fn drawing_from(
         // And bodies another feature builds since (Break Link) keep theirs.
         let then = step.drawing_as_remade_in(&then, &doc).map_or(then, Arc::new);
         let then = drawing::with_params_as_named(&then, params).map_or(then, Arc::new);
+        // And its views' positions follow the joints that changed their type since.
+        let then = step.drawing_as_jointed_in(&then, &doc, doc.drawing(id).map(|now| &**now)).map_or(then, Arc::new);
         if !doc.drawing(id).is_some_and(|now| Arc::ptr_eq(&then, now)) {
             Arc::make_mut(&mut doc).put_drawing(then);
         }
@@ -743,6 +745,7 @@ fn drawings_from(
         let bodies = now.drawing_as_named_in_with(n, &step, explicit);
         let bodies = now.drawing_as_remade_in(bodies.as_ref().unwrap_or(n), &step).or(bodies);
         let renamed = drawing::with_params_as_named(bodies.as_ref().unwrap_or(n), params).or(bodies);
+        let renamed = now.drawing_as_jointed_in(renamed.as_ref().unwrap_or(n), &step, Some(&**d)).or(renamed);
         match renamed {
             // The step's own `Arc` when only the rename differs, so the step's design is reused.
             Some(renamed) => (renamed != **d).then(|| Arc::new(renamed)),
@@ -3683,6 +3686,9 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     if !sets_path(set, "extent.to_snapped_face") {
         keep_to_snapped_face_on_the_same_pick(&f, &mut nf);
     }
+    if !sets_path(set, "extent.to_guessed_end") {
+        keep_to_guessed_end(&f, &mut nf);
+    }
     // A one-sided extrude made symmetric remembers the way it went, so what was picked on its
     // start cap is still found on the cap facing the same way.
     solidcraft_doc::keep_one_sided_direction(&s.model, &f, &mut nf);
@@ -5890,6 +5896,15 @@ fn keep_to_snapped_face_on_the_same_pick(before: &Feature, after: &mut Feature) 
     }
 }
 
+/// Keep an older design's To Object without a name for its end through edits that leave it To Object:
+/// the features after it hold the names that gave the body's faces.
+fn keep_to_guessed_end(before: &Feature, after: &mut Feature) {
+    let FeatureKind::Extrude { extent: was, .. } = &before.kind else { return };
+    if let FeatureKind::Extrude { extent, .. } = &mut after.kind {
+        extent.to_guessed_end = was.to_guessed_end && extent.to.is_some();
+    }
+}
+
 /// Keep an older curved start through edits that keep the same From face.
 fn keep_from_curved_level_on_the_same_face(s: &Session, before: &Feature, after: &mut Feature) {
     let FeatureKind::Extrude { extent: was, .. } = &before.kind else { return };
@@ -6153,40 +6168,156 @@ fn given_group_name(p: &serde_json::Map<String, Value>, line: &str) -> Option<St
     named.and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty()).map(str::to_string)
 }
 
-/// Rebuild a feature in its original timeline slot and authoring context before accepting the edit.
-/// A feature that makes one body and is redefined with a new `body_name` renames that body as
-/// `body.rename` does first, so what names it (a sketch on its face, a later cut's target)
-/// follows it (#31602). A rename `body.rename` refuses is left to the redefinition as before.
-fn rename_the_one_body_first(s: &mut Session, cmd: &str, id: u64, params: &Value) -> Result<()> {
-    let Some(name) = params.get("body_name").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty()) else {
-        return Ok(());
+/// The names `params` ask a feature's bodies to have, in the order it makes them: `body_name`, then
+/// `body_names`. A blank one asks for none.
+fn asked_body_names(params: &Value) -> Vec<String> {
+    let first = params.get("body_name").and_then(Value::as_str).map(str::to_string);
+    first.into_iter().chain(string_list_or_default(params, "body_names")).map(|n| n.trim().to_string()).collect()
+}
+
+/// The bodies a feature makes in `s`, by name, in the order it makes them; not the material a cut keeps.
+fn made_bodies_of(s: &Session, id: u64) -> Vec<String> {
+    let built = s.model.result(id).filter(|r| r.error.is_none() && !r.skipped);
+    built.map(|r| r.state.bodies.iter().filter(|b| b.feature == id && !b.kept_removed).map(|b| b.name.clone()).collect()).unwrap_or_default()
+}
+
+/// Whether a feature after `id` makes a body called `name` too, once a step between took away the one of
+/// `id`: what is kept under the name, and the steps after it, are that body's (#43075).
+fn a_later_body_has(s: &Session, id: u64, name: &str) -> bool {
+    let after = s.doc.feature_index(id).map_or(usize::MAX, |at| at + 1);
+    s.model.state().body(name).is_some_and(|b| b.feature != id) || super::clipboard::body_names_from(s, after).contains(name)
+}
+
+/// Bodies a feature is redefined with new names for are renamed first, as `body.rename` does it, so
+/// what names one (a sketch on its face, a later cut's target, its material) follows it (#31602), and
+/// so do the selection and whether it is hidden (#42755). A rename `body.rename` refuses is left to
+/// the redefinition as before. Several bodies, a frame's members and a pattern's copies take the
+/// names the edit gives them on a copy of the design rolled back to the feature. Returns the bodies
+/// left out: the edit doesn't tell which of its bodies is which, the new name is in use, or a later
+/// feature takes the body away.
+fn rename_the_bodies_first(s: &mut Session, p: &Value) -> Result<Vec<String>> {
+    let cmd = "timeline.redefine";
+    // What is wrong with the edit is the redefinition's to say.
+    let (Ok(id), Some(params)) = (feature_id(s, p.get("feature"), cmd), p.get("params").filter(|v| v.is_object())) else {
+        return Ok(Vec::new());
     };
-    let Some(f) = s.doc.feature(id) else {
-        return Ok(());
+    let Some(f) = s.doc.feature(id).filter(|f| !f.keep_removed).cloned() else { return Ok(Vec::new()) };
+    let asked = asked_body_names(params);
+    let frame = matches!(f.kind, FeatureKind::FrameMember { .. });
+    if !frame {
+        // Behind a body kept as it was saved, the body shown is renamed, not the one it hides; also
+        // where the history is rolled back to before the feature, which then makes none here.
+        let names: Vec<&str> = asked.iter().map(String::as_str).collect();
+        if names.iter().all(|n| n.is_empty()) || super::kept_body::name_kept_instead(s, cmd, id, &names)? {
+            return Ok(Vec::new());
+        }
+    }
+    let made = made_bodies_of(s, id);
+    let several = made.len() > 1 || matches!(f.kind, FeatureKind::Pattern { .. });
+    let renames = match (&f.kind, params.as_object()) {
+        (FeatureKind::FrameMember { names, .. }, Some(params)) => {
+            params.get("names").is_some_and(|given| *given != json!(names))
+                || super::browser::member_pins(s, id)
+                    .is_some_and(|pins| pins.keys().any(|line| member_group_name(&f.kind, line) != given_group_name(params, line)))
+        }
+        _ if several => Feature::requests(&asked) != f.requested_body_names,
+        _ => true,
     };
-    if f.keep_removed || matches!(f.kind, FeatureKind::Pattern { .. } | FeatureKind::FrameMember { .. }) {
-        return Ok(());
+    if made.is_empty() || !renames {
+        return Ok(Vec::new());
     }
-    // Behind a body kept as it was saved, the body shown is renamed, not the one it hides.
-    if super::kept_body::name_kept_instead(s, cmd, id, &[name])? {
-        return Ok(());
+    if several || frame {
+        return Ok(rename_as_the_edit_does(s, p, id, &made));
     }
-    let made: Vec<String> = s
-        .model
-        .result(id)
-        .filter(|r| r.error.is_none() && !r.skipped)
-        .map(|r| r.state.bodies.iter().filter(|b| b.feature == id && !b.kept_removed).map(|b| b.name.clone()).collect())
-        .unwrap_or_default();
-    if let [body] = made.as_slice()
+    if let ([body], Some(name)) = (made.as_slice(), asked.first().filter(|n| !n.is_empty()))
         && body != name
     {
+        if a_later_body_has(s, id, body) {
+            return Ok(made);
+        }
         // A refused rename may have changed some names already: the document goes back as it was.
         let before = s.doc.clone();
         if super::browser::rename_one(s, cmd, body, name, false).is_err() {
             s.doc = before;
+            return Ok(made);
+        } else if super::features::copy_sources_of(s, Some(id), &f.kind).is_some() {
+            // What was set on a copy stays where the model shows the copy the design names.
+            s.refresh_from(&before, false);
+        } else {
+            let renamed = BTreeMap::from([(body.clone(), name.clone())]);
+            s.follow_body_renames_batch(&before, &s.model.state(), &renamed);
         }
     }
-    Ok(())
+    Ok(Vec::new())
+}
+
+/// Rename the bodies `made` of feature `id` to the names edit `p` gives them, all at once, so two of
+/// them can trade names. Returns the ones [`rename_the_bodies_first`] leaves out.
+fn rename_as_the_edit_does(s: &mut Session, p: &Value, id: u64, made: &[String]) -> Vec<String> {
+    let mut edited = s.scratch();
+    super::browser::set_marker(&mut edited, s.doc.feature_index(id).map(|at| at + 1));
+    // The redefinition itself says why it is refused.
+    if redefine(&mut edited, p).is_err() {
+        return Vec::new();
+    }
+    let found = same_bodies(s, &edited, id).unwrap_or_default();
+    let now = made_bodies_of(&edited, id);
+    let unknown = now.iter().any(|n| !found.iter().any(|(_, new)| new == n));
+    let mut left: Vec<String> = made.iter().filter(|n| unknown && !found.iter().any(|(old, _)| old == *n)).cloned().collect();
+    let state = s.model.state();
+    let removed =
+        |name: &str| s.doc.features.iter().any(|f| matches!(&f.kind, FeatureKind::Remove { bodies, .. } if bodies.iter().any(|b| b == name)));
+    let mut pairs: Vec<(String, usize, String)> = found.into_iter().filter(|(old, new)| old != new).map(|(old, new)| (old, 0, new)).collect();
+    // A body a later feature takes away is not there to rename, also where a later body has its name
+    // now. A name is free when no body has it, or one that takes another name here.
+    pairs.retain(|(old, ..)| {
+        let there = state.body(old).is_some() && !a_later_body_has(s, id, old);
+        if !there {
+            left.push(old.clone());
+        }
+        there
+    });
+    let used = |name: &String| state.body(name).is_some() || made.contains(name);
+    while let Some(at) = pairs.iter().position(|(_, _, new)| removed(new) || used(new) && !pairs.iter().any(|(other, ..)| other == new)) {
+        left.push(pairs.remove(at).0);
+    }
+    super::browser::rename_import_bodies_batch(s, "timeline.redefine", id, &pairs, &mut Vec::new());
+    // One it refused has its old name still.
+    let renamed = made_bodies_of(s, id);
+    let followed = |old: &String, new: &String| made.iter().position(|n| n == old).and_then(|at| renamed.get(at)) == Some(new);
+    left.extend(pairs.into_iter().filter(|(old, _, new)| !followed(old, new)).map(|(old, ..)| old));
+    left
+}
+
+/// Which body of feature `id` in `s` is which in `edited`, by name. A frame's members are the same
+/// along the same line. The bodies of profiles are the same in order while the profiles are, and else
+/// where each is one profile's, picked by the same curves. Others are the same in order when the edit
+/// changed names alone.
+fn same_bodies(s: &Session, edited: &Session, id: u64) -> Option<Vec<(String, String)>> {
+    let (was, now) = (&s.doc.feature(id)?.kind, &edited.doc.feature(id)?.kind);
+    if let (FeatureKind::FrameMember { path_sketch: before, .. }, FeatureKind::FrameMember { path_sketch: after, .. }) = (was, now) {
+        let names = super::browser::member_pins(edited, id).filter(|_| before == after)?;
+        return Some(super::browser::member_pins(s, id)?.into_iter().filter_map(|(line, name)| Some((name, names.get(&line)?.clone()))).collect());
+    }
+    let (old, new) = (made_bodies_of(s, id), made_bodies_of(edited, id));
+    let (before, after) = (was.profile_sels(), now.profile_sels());
+    if old.len() == new.len() && (was == now || !before.is_empty() && before == after) {
+        return Some(old.into_iter().zip(new).collect());
+    }
+    let ([(sketch, before)], [(same, after)]) = (before.as_slice(), after.as_slice()) else { return None };
+    let (before, after) = (each_pick(before)?, each_pick(after)?);
+    (sketch == same && before.len() == old.len() && after.len() == new.len()).then(|| {
+        let now = |pick: &std::collections::BTreeSet<&str>| new.get(after.iter().position(|p| p == pick)?).cloned();
+        old.into_iter().zip(&before).filter_map(|(name, pick)| Some((name, now(pick)?))).collect()
+    })
+}
+
+/// The curves around each profile of a pick by curves; `None` for another pick, and when two have the same.
+fn each_pick(sel: &solidcraft_doc::ProfileSel) -> Option<Vec<std::collections::BTreeSet<&str>>> {
+    let solidcraft_doc::ProfileSel::Curves { loops, .. } = sel else { return None };
+    let picks: Vec<std::collections::BTreeSet<&str>> = loops.iter().map(|curves| curves.iter().map(String::as_str).collect()).collect();
+    let different = picks.iter().collect::<std::collections::BTreeSet<_>>().len() == picks.len();
+    different.then_some(picks)
 }
 
 /// The copies of a pattern of components edited by the placements picked (#34928), listing by
@@ -6265,6 +6396,25 @@ fn keep_saved_values(old: &FeatureKind, new: &mut FeatureKind, kept: &Value) -> 
     Ok(())
 }
 
+/// `timeline.redefine`: [`redefine`], with what is kept under the names of the feature's bodies.
+fn redefine_keeping_bodies(s: &mut Session, p: &Value) -> Result<Value> {
+    // The selection follows a renamed body, and goes back when the edit is refused: the session
+    // puts back the rest.
+    let selection = s.selection.clone();
+    let done = rename_the_bodies_first(s, p).and_then(|left| Ok((left, redefine(s, p)?)));
+    let (left, mut reply) = done.inspect_err(|_| s.selection = selection)?;
+    if !left.is_empty() {
+        let names = left.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>().join(", ");
+        let left = format!(
+            "what was set on {names} (material, colour) and what names them stay with those names: the edit doesn't tell which body each became, its new name is in use, or a later feature takes it away"
+        );
+        let note = reply.get("note").and_then(Value::as_str).map_or_else(|| left.clone(), |note| format!("{note}. {left}"));
+        reply["note"] = json!(note);
+    }
+    Ok(reply)
+}
+
+/// Rebuild a feature in its original timeline slot and authoring context before accepting the edit.
 fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "timeline.redefine";
     let id = feature_id(s, p.get("feature"), cmd)?;
@@ -6330,7 +6480,6 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     worked.remove(&id);
     let mut params = p.get("params").cloned().unwrap_or_else(|| json!({}));
     let kept_vectors = params.as_object_mut().and_then(|o| o.remove(crate::frames::KEPT_VECTORS));
-    rename_the_one_body_first(s, cmd, id, &params)?;
     let idx = s.doc.feature_index(id).ok_or_else(|| bad(cmd, "feature"))?;
     let old = s.doc.feature(id).cloned().ok_or_else(|| bad(cmd, "feature"))?;
     // What the edit does to the component an extrude belongs to (New Component).
@@ -7386,6 +7535,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     keep_pick_clamped_for_the_same_picks(&old, &mut new);
     let resized = keep_saved_radii_for_the_same_round(s, &old, &mut new);
     keep_to_snapped_face_on_the_same_pick(&old, &mut new);
+    keep_to_guessed_end(&old, &mut new);
     solidcraft_doc::keep_one_sided_direction(&s.model, &old, &mut new);
     // An old design's Through All keeps the side Direction names through an edit that stays
     // Through All, so the window's preview and arrow show the material that was there (#13198).

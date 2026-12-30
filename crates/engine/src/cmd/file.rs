@@ -11125,6 +11125,82 @@ Shape { geometry Box { size 2 2 2 } }",
         assert_eq!(raw["params"][0]["name"], "back");
     }
 
+    /// A newer feature input can use a parameter this version knows. Deleting or
+    /// renaming the parameter must not leave the unread numeric or words input
+    /// dangling or let a new parameter of the same name bind it, and quoted text
+    /// in a words expression is not a reference. After the feature is deleted its
+    /// kept fields no longer count.
+    #[test]
+    fn unread_feature_input_protects_the_parameter_it_uses_from_deletion() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("newer.sc");
+        let mut s = Session::default();
+        s.execute("parameters.add", &json!({"name":"w","expression":"10 mm"})).unwrap();
+        s.execute("parameters.add", &json!({"name":"Width","expression":"1 mm"})).unwrap();
+        s.execute("parameters.add", &json!({"name":"widgets","expression":"20 mm"})).unwrap();
+        s.execute("parameters.add", &json!({"name":"widget","expression":"3 mm"})).unwrap();
+        s.execute("parameters.add", &json!({"name":"other","expression":"4 mm"})).unwrap();
+        s.execute("parameters.add", &json!({"name":"caption","expression":"AB","unit":"text"})).unwrap();
+        s.execute("parameters.add", &json!({"name":"gone","expression":"7 mm"})).unwrap();
+        s.execute("solid.box", &json!({"corner":[0,0,0],"length":40,"width":20,"height":30,"body_name":"B"})).unwrap();
+        let mut file: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+        file["format"] = json!(solidcraft_doc::format::format_string(solidcraft_doc::format::FORMAT + 1));
+        file["features"][0]["future_input"] = json!("'Width: ' + w");
+        file["features"][0]["future_widgets"] = json!("widgets / 2");
+        file["features"][0]["future_caption"] = json!("caption");
+        file["features"][0]["future_gone"] = json!("gone / 2");
+        let feature = file["features"][0]["name"].as_str().unwrap().to_string();
+        let open = |v: &Value| Session::opened(Document::from_json(&v.to_string()).unwrap(), None);
+        let mut opened = open(&file);
+        let before = opened.doc.to_json();
+        for name in ["w", "widgets", "caption", "gone"] {
+            let err = opened.execute("parameters.delete", &json!({"name":name})).unwrap_err().to_string();
+            assert!(
+                err.contains("unread input") && err.contains(&format!("deleting `{name}`")) && err.contains(&format!("feature `{feature}`")),
+                "{name}: {err}"
+            );
+            assert_eq!(opened.doc.to_json(), before, "the refused delete of `{name}` changes nothing");
+        }
+        // The other delete command keeps the same guard.
+        let err = opened.execute("parameters.change", &json!({"delete":"w"})).unwrap_err().to_string();
+        assert!(err.contains("unread input") && err.contains(&format!("feature `{feature}`")), "{err}");
+        assert_eq!(opened.doc.to_json(), before);
+        // Renaming a parameter an unread numeric or words input uses is refused too.
+        for name in ["w", "gone"] {
+            let err = opened.execute("parameters.rename", &json!({"name":name,"new_name":"width"})).unwrap_err().to_string();
+            assert!(err.contains("unread input") && err.contains(&format!("feature `{feature}`")), "{err}");
+            assert_eq!(opened.doc.to_json(), before);
+        }
+        // `widget` is only part of an unread expression, `other` is unused and `Width`
+        // appears only as quoted text in the unread words expression: all can go.
+        for name in ["widget", "other", "Width"] {
+            opened.execute("parameters.delete", &json!({"name":name})).unwrap();
+            assert!(opened.doc.param(name).is_none(), "`{name}` is deleted");
+        }
+        opened.execute("file.save_as", &json!({"path":path})).unwrap();
+        let saved = solidcraft_io::read_design(&std::fs::read(&path).unwrap()).unwrap();
+        let raw: Value = serde_json::from_str(&saved.to_json()).unwrap();
+        assert_eq!(raw["features"][0]["future_input"], "'Width: ' + w");
+        assert_eq!(raw["features"][0]["future_widgets"], "widgets / 2");
+        assert_eq!(raw["features"][0]["future_caption"], "caption");
+        assert_eq!(raw["features"][0]["future_gone"], "gone / 2");
+        let mut reopened = Session::opened(saved, None);
+        assert!(
+            reopened.doc.param("w").is_some()
+                && reopened.doc.param("widgets").is_some()
+                && reopened.doc.param("gone").is_some()
+                && reopened.doc.text_param("caption").is_some()
+        );
+        assert!(reopened.doc.param("widget").is_none() && reopened.doc.param("other").is_none() && reopened.doc.param("Width").is_none());
+        let err = reopened.execute("parameters.delete", &json!({"name":"w"})).unwrap_err().to_string();
+        assert!(err.contains("unread input") && err.contains(&format!("feature `{feature}`")), "{err}");
+        // Once the box that held the unread fields is deleted, its kept fields no longer count.
+        reopened.execute("timeline.delete", &json!({"feature":feature})).unwrap();
+        reopened.execute("parameters.delete", &json!({"name":"w"})).unwrap();
+        reopened.execute("parameters.delete", &json!({"name":"gone"})).unwrap();
+        assert!(reopened.doc.param("w").is_none() && reopened.doc.param("gone").is_none());
+    }
+
     #[test]
     fn a_newer_design_opens_and_saving_keeps_what_it_cant_read() {
         let dir = std::env::temp_dir().join(format!("sc_newer_design_{}", std::process::id()));
