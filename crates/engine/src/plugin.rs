@@ -1110,7 +1110,6 @@ fn run_package(
         // What this call may reach: the groups both the manifest asks for and the user granted,
         // and for `file` commands the granted folders the manifest may both read and write.
         let mut grants = session.plugin_state.grants.get(&package.manifest.id).cloned().unwrap_or_default();
-
         if read_only {
             // After the last grant-store refresh, so nothing can restore write access.
             for folder in &mut grants.folders {

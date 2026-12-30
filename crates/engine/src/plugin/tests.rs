@@ -2310,6 +2310,35 @@ mod native {
         assert_eq!(session.execute("plugin.own_grants", &json!({})).unwrap()["grants"], Value::Null);
     }
 
+    /// A listener may see that the user approved a group (the test above), but can't use it: the
+    /// same plugin may call `doc.info` from an entry the user runs, never from its listener.
+    #[test]
+    fn a_listener_cannot_call_a_command_of_an_approved_group() {
+        let f = Fixture::new("call $box");
+        let mut manifest = manifest();
+        manifest["runtime"]["commands"] = json!(["doc.info"]);
+        manifest["runtime"]["permissions"] = json!({"command_groups":["doc"]});
+        manifest["capabilities"] = json!(["commands@0.2", "design@0.1"]);
+        manifest["runtime"]["entries"] = json!([{"name":"make","effect":"read","input_schema":{"type":"object"}}]);
+        manifest["runtime"]["listeners"] = json!([{"entry":"make","on":["design.changed"]}]);
+        std::fs::write(f.0.join("sample/plugin.json"), manifest.to_string()).unwrap();
+        let source = component_template()
+            .replace("      call $box\n      call $box\n", "      call $box\n")
+            .replace("i32.const 9\n      i32.const 1024\n      i32.const 33", "i32.const 8\n      i32.const 1024\n      i32.const 2")
+            .replace("\"solid.box\"", "\"doc.info\"")
+            .replace(r#""{\22length\22:2,\22width\22:3,\22height\22:4}""#, r#""{}""#);
+        std::fs::write(f.0.join("sample/plugin.wasm"), wat::parse_str(source).unwrap()).unwrap();
+        let mut session = Session::default();
+        let folder = f.install(&mut session, json!({"command_groups":["doc"]}));
+        design_changed(&mut session, None);
+        let failure = session.plugin_state.listener_failures.get("sample").expect("the listener fails");
+        assert!(failure.contains("doc.info"), "{failure}");
+        assert!(session.plugin_state.listener_data.is_empty(), "nothing came back: {:?}", session.plugin_state.listener_data);
+        let approval = session.execute("plugin.inspect", &json!({"path":folder})).unwrap()["approval"].clone();
+        let reply = session.execute("plugin.run", &json!({"path":folder,"approval":approval,"entry":"make","params":{}})).unwrap();
+        assert!(reply["result"].is_object(), "the approval itself is good: {reply}");
+    }
+
     /// A run the host stops (here: the plugin needs more memory than its limit) is kept as the
     /// plugin's last failure (#30451). Its next run reads it with `plugin.last_failure`, which needs
     /// no command group, and a successful run forgets it.
