@@ -142,9 +142,10 @@ pub struct HoleThread {
 /// ISO 273's for it.
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct HoleBolt {
-    /// The bolt size (`M4`); one given as a text parameter, the size it comes to now.
+    /// The bolt size (`M4`), or a wood screw's (`DIN 7997 4`); one given as a text parameter, the size it comes to now.
     pub size: String,
-    /// The ISO 273 fit: `close`, `normal` or `loose`.
+    /// The ISO 273 fit: `close`, `normal` or `loose`; a wood screw's hole is `normal` where the
+    /// screw passes through, or `pilot`.
     pub fit: String,
 }
 

@@ -22169,6 +22169,79 @@ fn second_choice_metric_threads_are_known_by_name() {
     assert_eq!(sized["thread"]["designation"], "M33", "{sized}");
 }
 
+/// #25113: a hole for a countersunk wood screw (DIN 7997). Eurocode 5 (EN 1995-1-1, 10.4.5) has the
+/// screw pass through a hole as wide as its shank and bite into one of 70 % of that. The head of the
+/// 4 mm screw is 7.5 mm wide, so its 90° countersink is 8.5 mm with the 0.5 mm gap each side.
+#[test]
+fn a_wood_screw_sizes_its_clearance_and_its_pilot_hole() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 30, "height": 12, "body_name": "Side"}));
+    let cylinder = |d: f64, h: f64| PI * d * d / 4.0 * h;
+    let hole = |s: &mut Session, params: Value| {
+        let before = volume(s);
+        run(s, "solid.hole", params);
+        let record = match &s.doc.features.last().unwrap().kind {
+            solidcraft_doc::FeatureKind::Hole { clearance, .. } => clearance.clone(),
+            _ => None,
+        };
+        (before - volume(s), record.expect("the hole keeps what it was made for"))
+    };
+    let (cut, kept) = hole(&mut s, json!({"position": [10, 15, 12], "clearance": "DIN 7997 4x40"}));
+    assert!((cut - cylinder(4.0, 12.0)).abs() < 1e-4, "{cut}");
+    assert_eq!((kept.size.as_str(), kept.fit.as_str(), kept.head), ("DIN 7997 4", "normal", None));
+    let (cut, kept) = hole(&mut s, json!({"position": [25, 15, 12], "clearance": "wood_screw 4.5", "fit": "Pilot", "depth": 10}));
+    assert!((cut - cylinder(3.15, 10.0)).abs() < 1e-4, "{cut}");
+    assert_eq!((kept.size.as_str(), kept.fit.as_str()), ("DIN 7997 4.5", "pilot"));
+    let (cut, kept) = hole(&mut s, json!({"position": [40, 15, 12], "clearance": "din 7997 4", "head": "DIN 7997"}));
+    // The cone from 8.5 mm to 4 mm across is 2.25 mm deep at 90°.
+    let cone = PI * 2.25 / 3.0 * (4.25 * 4.25 + 4.25 * 2.0 + 2.0 * 2.0);
+    assert!((cut - cone - cylinder(4.0, 12.0 - 2.25)).abs() < 1e-4, "{cut}");
+    assert_eq!((kept.head.as_deref(), kept.size.as_str()), (Some("DIN 7997"), "DIN 7997 4"));
+    // Every size has both holes, and a head.
+    let sizes = cmd::wood_screw_sizes();
+    assert_eq!(sizes, ["3", "3.5", "4", "4.5", "5", "6"].map(|d| format!("DIN 7997 {d}")));
+    let pilots: Vec<f64> = sizes.iter().filter_map(|size| cmd::clearance_diameter(size, "pilot")).collect();
+    assert_eq!(pilots, [2.1, 2.45, 2.8, 3.15, 3.5, 4.2]);
+    let heads: Vec<f64> = sizes.iter().filter_map(|size| cmd::head_countersink("DIN 7997", size)).collect();
+    assert_eq!(heads, [6.6, 7.5, 8.5, 9.3, 10.2, 12.0]);
+    // A bolt's sizes and heads stay a bolt's.
+    assert_eq!(cmd::clearance_diameter("4", "normal"), Some(4.5), "M4, as ever");
+    for (params, why) in [
+        (json!({"clearance": "DIN 7997 8"}), "no DIN 7997 wood screw `8`"),
+        (json!({"clearance": "DIN 7997 4", "fit": "loose"}), "normal (the hole it passes through) or pilot"),
+        (json!({"clearance": "M4", "fit": "pilot"}), "`fit` must be close, normal or loose, not `pilot`"),
+        (json!({"clearance": "M4", "head": "DIN 7997"}), "a DIN 7997 head needs a wood screw's `clearance`"),
+        (json!({"clearance": "DIN 7997 4", "head": "ISO 10642"}), "no ISO 10642 head"),
+    ] {
+        let mut params = params;
+        params["position"] = json!([52, 15, 12]);
+        let e = s.execute("solid.hole", &params).unwrap_err().to_string();
+        assert!(e.contains(why), "{params}: {e}");
+    }
+}
+
+/// #25113: a wood screw put in the hole made for it is that screw, and a hole that follows a text
+/// parameter goes to the next screw's size with it.
+#[test]
+fn a_wood_screw_hole_takes_its_screw_and_follows_a_parameter() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 30, "height": 12, "body_name": "Side"}));
+    run(&mut s, "solid.hole", json!({"position": [10, 15, 12], "clearance": "DIN 7997 4", "head": "DIN 7997"}));
+    run(&mut s, "parts.insert", json!({"family": "wood_screw", "length": 30, "at": [12, 15, 5]}));
+    let numbers: Vec<_> =
+        s.doc.components.iter().filter_map(|c| c.metadata.text(solidcraft_doc::metadata::PART_NUMBER).map(str::to_string)).collect();
+    assert_eq!(numbers, ["DIN 7997 4x30"]);
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 30, "height": 12, "body_name": "Side"}));
+    run(&mut s, "parameters.add", json!({"name": "screw", "expression": "DIN 7997 4", "unit": "text"}));
+    run(&mut s, "solid.hole", json!({"position": [10, 15, 12], "clearance": "screw", "fit": "pilot"}));
+    let cut = |s: &mut Session| 60.0 * 30.0 * 12.0 - volume(s);
+    let through = |d: f64| PI * d * d / 4.0 * 12.0;
+    assert!((cut(&mut s) - through(2.8)).abs() < 1e-4, "{}", cut(&mut s));
+    run(&mut s, "parameters.change", json!({"name": "screw", "expression": "DIN 7997 6"}));
+    assert!((cut(&mut s) - through(4.2)).abs() < 1e-4, "{}", cut(&mut s));
+}
+
 /// The ISO 273 table a dialog lists: every size `clearance` takes, M1.6 to M64, each with its
 /// three fits, and a size with its pitch finds the same row.
 #[test]

@@ -1372,15 +1372,18 @@ fn canonical_size(family: &str, size: &str) -> String {
     listed.unwrap_or_else(|| size.trim().to_string())
 }
 
-/// The standard a `head` names, as the Hole window lists it: `ISO 4762`, `ISO 7380-1` or
-/// `ISO 10642`, by that name or the family name `parts.insert` takes, in any case. None for any
+/// The standard a `head` names, as the Hole window lists it: `ISO 4762`, `ISO 7380-1`,
+/// `ISO 10642` or `DIN 7997`, by that name or the family name `parts.insert` takes, in any case. None for any
 /// other text.
 pub(crate) fn head_standard(head: &str) -> Option<&'static str> {
     let h = head.trim();
-    [("ISO 4762", "socket_head_cap_screw"), ("ISO 7380-1", "button_head_cap_screw"), ("ISO 10642", "countersunk_socket_screw")]
-        .into_iter()
-        .find(|(standard, family)| h.eq_ignore_ascii_case(standard) || h.eq_ignore_ascii_case(family))
-        .map(|(standard, _)| standard)
+    let heads = [
+        ("ISO 4762", "socket_head_cap_screw"),
+        ("ISO 7380-1", "button_head_cap_screw"),
+        ("ISO 10642", "countersunk_socket_screw"),
+        ("DIN 7997", "wood_screw"),
+    ];
+    heads.into_iter().find(|(standard, family)| h.eq_ignore_ascii_case(standard) || h.eq_ignore_ascii_case(family)).map(|(standard, _)| standard)
 }
 
 /// The head a counterbore seats, for `solid.hole`'s `head`: (head diameter dk, head height k)
@@ -1393,7 +1396,7 @@ pub(crate) fn cap_screw_head(standard: &str, size: &str) -> std::result::Result<
         s if s.eq_ignore_ascii_case("ISO 7380-1") || s.eq_ignore_ascii_case("button_head_cap_screw") => ("ISO 7380-1", &BHCS),
         other => {
             return Err(format!(
-                "no head standard `{}`: ISO 4762 (socket head), ISO 7380-1 (button head) or ISO 10642 (countersunk head)",
+                "no head standard `{}`: ISO 4762 (socket head), ISO 7380-1 (button head), ISO 10642 (countersunk head) or DIN 7997 (countersunk wood screw)",
                 super::features::brief(other)
             ));
         }
@@ -1409,10 +1412,17 @@ pub(crate) fn cap_screw_head(standard: &str, size: &str) -> std::result::Result<
 
 /// The head a countersink seats, for `solid.hole`'s `head`: the theoretical head diameter dk of
 /// a metric countersunk screw (ISO 10642 socket countersunk head, or the family name `parts.insert`
-/// takes), the 90° cone's width at the top plane. The size is written as `clearance` takes it.
+/// takes) or of a countersunk wood screw (DIN 7997, `wood_screw`), the 90° cone's width at the top
+/// plane. The size is written as `clearance` takes it (`M4`; `DIN 7997 4` for a wood screw).
 /// `None` for a standard that is not a countersunk head; the error names a size the table lacks.
 pub(crate) fn countersunk_head(standard: &str, size: &str) -> Option<std::result::Result<f64, String>> {
     let s = standard.trim();
+    if head_standard(s) == Some("DIN 7997") {
+        let screw = solidcraft_doc::hole_clearance::wood_screw_diameter(size);
+        return Some(screw.and_then(|d| WOOD_SCREW.iter().find(|r| (r.1 - d).abs() < 1e-9)).map(|r| r.2).ok_or_else(|| {
+            format!("a DIN 7997 head needs a wood screw's `clearance`, such as \"DIN 7997 4\", not `{}`", super::features::brief(size))
+        }));
+    }
     if !(s.eq_ignore_ascii_case("ISO 10642") || s.eq_ignore_ascii_case("countersunk_socket_screw")) {
         return None;
     }

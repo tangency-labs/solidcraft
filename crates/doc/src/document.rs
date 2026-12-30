@@ -6470,7 +6470,7 @@ pub enum HoleSeat {
 
 /// What a clearance hole was sized from (#17948), by the names the Hole window lists: the bolt
 /// size (`M4`, whatever way `solid.hole` was given it), the ISO 273 fit (`close`, `normal` or
-/// `loose`) and the standard of the screw head its counterbore or countersink was sized to
+/// `loose`; a wood screw's, `DIN 7997 4`, is `normal` or `pilot`) and the standard of the screw head its counterbore or countersink was sized to
 /// (`ISO 4762`), if any. A tapped hole has none. The diameter and the recess the hole has are
 /// its own fields; these say what they were made from. A size from the table or the head follows
 /// the bolt and the allowance while its field stands as it was given (#36051): a size given is

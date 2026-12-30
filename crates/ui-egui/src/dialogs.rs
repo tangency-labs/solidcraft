@@ -17194,8 +17194,11 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 if let Some(now) = s.doc.hole_drilled(f.id).filter(|_| following) {
                     *dia = format!("{} mm", (now.nominal * 1e6).round() / 1e6);
                 }
-                let listed =
-                    |c: &solidcraft_engine::doc::HoleClearance| follows.is_some() || solidcraft_engine::cmd::clearance_sizes().contains(&c.size);
+                let listed = |c: &solidcraft_engine::doc::HoleClearance| {
+                    follows.is_some()
+                        || solidcraft_engine::cmd::clearance_sizes().contains(&c.size)
+                        || solidcraft_engine::cmd::wood_screw_sizes().contains(&c.size)
+                };
                 let clearance = clearance.as_ref().filter(|_| thread.is_none()).filter(|c| fit_of(c).is_some() && listed(c));
                 if let Some(c) = clearance {
                     opts.clearance = true;

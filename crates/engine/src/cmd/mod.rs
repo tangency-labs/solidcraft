@@ -254,6 +254,7 @@ pub(crate) use features::sketch_profiles as feature_sketch_profiles;
 pub use features::sweep_orientation;
 pub(crate) use features::transform_face_motion;
 pub(crate) use features::{rail_curves_form, rail_fit_form};
+pub use features::{wood_screw_diameter, wood_screw_sizes};
 pub(crate) use features_more::MAX_SKETCH_ID;
 pub(crate) use features_more::SNAP_KINDS;
 pub(crate) use features_more::SidePoint;

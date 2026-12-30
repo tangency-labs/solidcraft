@@ -4,7 +4,8 @@ use cad_values::Vec3;
 use serde_json::{Value, json};
 use solidcraft_doc::construct::{DatumItem, GeoRef, ObjectAt};
 use solidcraft_doc::hole_clearance::clearance_size_name;
-pub use solidcraft_doc::hole_clearance::{clearance_diameter, clearance_sizes};
+use solidcraft_doc::hole_clearance::wood_screw_text;
+pub use solidcraft_doc::hole_clearance::{clearance_diameter, clearance_sizes, wood_screw_diameter, wood_screw_sizes};
 use solidcraft_doc::{
     AxisRef, Direction, Expr, Extent, FeatureKind, LoftConnector, LoftConnectorPoint, LoftEndLeave, LoftTip, OffsetEdges, Operation, PlaneRef,
     PointExpr, ProfileSel, RailFit, SweepOrientation, SweepRail, ThinSide, ThinWall, Touching, expr::Kind, point_expr,
@@ -9434,6 +9435,9 @@ const MAX_SPLIT_TOOL_BODIES: usize = 256;
 /// The fits [`clearance_diameter`] knows (close, normal, loose, and their older names).
 const CLEARANCE_FITS: [&str; 6] = ["close", "fine", "normal", "medium", "loose", "coarse"];
 
+/// The fits a wood screw's hole has: `normal` (or `medium`) where it passes through, and `pilot`.
+const WOOD_SCREW_FITS: [&str; 3] = ["normal", "medium", "pilot"];
+
 /// A value typed by the user, cut short for a message.
 pub(super) fn brief(text: &str) -> String {
     const MAX: usize = 32;
@@ -9475,7 +9479,7 @@ enum HeadRecess {
 /// from the standard's table (ISO 4762 socket heads, ISO 7380-1 button heads, in `parts`), with
 /// `head_gap` (default 0.5 mm) added each side and below. A countersunk head (ISO 10642) gets a
 /// 90° countersink `head_gap` wider than its dk each side, so the head sits that far below the
-/// face. A gap that names parameters is kept as an expression, so the recess follows them.
+/// face; so does a countersunk wood screw's (DIN 7997). A gap that names parameters is kept as an expression, so the recess follows them.
 /// `None` without `head`. `bolt` is the bolt size `clearance` comes to now; `follows`, the text
 /// parameter or words expression it was given as (#36051), if it was.
 fn head_recess(s: &Session, cmd: &str, p: &Value, bolt: Option<&str>, follows: Option<&str>) -> Result<Option<HeadRecess>> {
@@ -9483,7 +9487,10 @@ fn head_recess(s: &Session, cmd: &str, p: &Value, bolt: Option<&str>, follows: O
         None | Some(Value::Null) => return Ok(None),
         Some(Value::String(h)) => h.trim(),
         Some(_) => {
-            return Err(bad(cmd, "`head` must be a text: `ISO 4762` (socket head), `ISO 7380-1` (button head) or `ISO 10642` (countersunk head)"));
+            return Err(bad(
+                cmd,
+                "`head` must be a text: `ISO 4762` (socket head), `ISO 7380-1` (button head), `ISO 10642` (countersunk head) or `DIN 7997` (countersunk wood screw)",
+            ));
         }
     };
     let size = bolt.ok_or_else(|| bad(cmd, "`head` needs `clearance`, the screw size the head belongs to (e.g. \"M4\")"))?;
@@ -9863,8 +9870,22 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
         (Some(d), _, _) => d,
         (None, _, Some(c)) => {
             let fit = str_(p, "fit").unwrap_or("normal").to_ascii_lowercase();
-            // An unknown fit is not an unknown bolt size (#9625).
-            if !CLEARANCE_FITS.contains(&fit.as_str()) {
+            // A wood screw (`DIN 7997 4`, #25113) has Eurocode 5's two holes, not ISO 273's fits.
+            if let Some(size) = wood_screw_text(c) {
+                if !WOOD_SCREW_FITS.contains(&fit.as_str()) {
+                    return Err(bad(
+                        cmd,
+                        format!(
+                            "`fit` for a wood screw must be normal (the hole it passes through) or pilot (for its thread), not `{}`",
+                            brief(&fit)
+                        ),
+                    ));
+                }
+                if wood_screw_diameter(c).is_none() {
+                    return Err(bad(cmd, format!("no DIN 7997 wood screw `{}`: {}", brief(size), wood_screw_sizes().join(", "))));
+                }
+            } else if !CLEARANCE_FITS.contains(&fit.as_str()) {
+                // An unknown fit is not an unknown bolt size (#9625).
                 return Err(bad(cmd, format!("`fit` must be close, normal or loose, not `{}`", brief(&fit))));
             }
             let d = clearance_diameter(c, &fit).ok_or_else(|| bad(cmd, format!("no clearance hole for `{c}` ({fit} fit): M1.6 to M64")))?;
@@ -9930,7 +9951,7 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
         return Err(bad(
             cmd,
             format!(
-                "this `head` needs `type: {wanted}` (the default with it): a cap screw's head sits in a counterbore, a countersunk head (ISO 10642) in a countersink"
+                "this `head` needs `type: {wanted}` (the default with it): a cap screw's head sits in a counterbore, a countersunk head (ISO 10642, DIN 7997) in a countersink"
             ),
         ));
     }

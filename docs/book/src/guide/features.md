@@ -349,6 +349,13 @@ angular placement when opened, edited or copied; creating another revolve uses t
 To Object follows that same direction for each selected profile, including curved target faces.
 Pick a target away from the axis so its angular position is defined.
 
+For a countersunk wood screw, pick a **Size** from DIN 7997 3 to DIN 7997 6, below the bolt sizes.
+**Fit** then has two holes, sized by Eurocode 5 (EN 1995-1-1, 10.4.5): **Clearance**, as wide as
+the screw, for the part it passes through, and **Pilot**, 70 % of that, for the part behind, where
+the thread bites. With **Hole Type** Countersink, **Screw head** offers the wood screw's head.
+Scripts use `clearance: "DIN 7997 4"` with `head: "DIN 7997"` for the first part, and
+`fit: "pilot"` for the second.
+
 **To Object** also takes an origin or construction plane, or a construction point. The revolve
 follows the plane or the point when a parameter moves it, and Edit Feature shows it again.
 Scripts and MCP use `to: {plane: "Stop"}` (or just the plane's name) and

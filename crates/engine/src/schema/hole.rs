@@ -68,18 +68,23 @@ pub struct HoleParams {
     pub diameter: Option<LengthExpr>,
     /// A clearance hole for a metric bolt size, `M1.6` to `M64` (or with its pitch, `M4x0.7`), its
     /// diameter from ISO 273 for `fit`; or a text parameter or words expression that comes to one,
-    /// which the hole follows. Ignored for the size when `diameter` is given.
+    /// which the hole follows. Or a countersunk wood screw's, `DIN 7997 3` to `DIN 7997 6` (also
+    /// with its length, `DIN 7997 4x40`), sized by Eurocode 5 (EN 1995-1-1, 10.4.5) for `fit`.
+    /// Ignored for the size when `diameter` is given.
     #[serde(default)]
     pub clearance: Option<String>,
     /// With `clearance`: close, normal or loose (ISO 273; fine, medium and coarse are older names
-    /// for them), any case. Default: normal.
+    /// for them), any case. For a wood screw: normal, the hole it passes through, as wide as the
+    /// screw; or pilot, the hole its thread bites into in the part behind, 70 % of that. Default:
+    /// normal.
     #[serde(default)]
     pub fit: Option<String>,
     /// With `clearance`: the recess the screw's head sits in. `ISO 4762` (socket head) and
     /// `ISO 7380-1` (button head) make a counterbore (so `type` defaults to counterbore), its
     /// diameter the head's dk plus `head_gap` each side, its depth the head's k plus `head_gap`.
     /// `ISO 10642` (countersunk head) makes a 90° countersink (unless `cs_angle` is given), its
-    /// diameter the head's dk plus `head_gap` each side. A `cb_diameter`, `cb_depth` or
+    /// diameter the head's dk plus `head_gap` each side, and so does `DIN 7997` with a wood
+    /// screw's `clearance`. A `cb_diameter`, `cb_depth` or
     /// `cs_diameter` given keeps its value.
     #[serde(default)]
     pub head: Option<String>,
