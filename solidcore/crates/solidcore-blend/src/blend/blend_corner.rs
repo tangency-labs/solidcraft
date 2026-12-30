@@ -52,7 +52,9 @@ use crate::blend::fillet_corner::p1::{
     check_face_complimentary_corner_concavity, test_g1_continuity,
 };
 use crate::blend::fillet_corner::p3::FilletCorner;
-use crate::blend::fillet_corner::topology::check_tangential_edgeuse_at_vertex;
+use crate::blend::fillet_corner::topology::{
+    check_tangential_edgeuse_at_parameter, check_tangential_edgeuse_at_vertex,
+};
 use crate::blend::fillet_exact::{classify_exact_blend, BlendQuadric, BlendSpine, QuadricKind};
 use crate::blend::fillet_geom::p1::{
     FilletBrep, FilletEdgeType, FilletGeomId, FilletSolverId, FilletVertexType,
@@ -418,6 +420,75 @@ fn side_edges_tangent(
     }
     Ok(true)
 }
+
+/// Not upstream (#44221): whether every open side edge of the corner's ring (the edges of
+/// `all_eus` other than the blended `solver_eus`) still has its faces tangent within
+/// `join_tol_deg` as far from `vertex` as the blends reach down it, `size`. The two blends'
+/// rails cross the side edge there, and the balls that end them touch the two faces `size`
+/// times the faces' angle apart, as [`join_within_xsect_tolerance_deg`] says of the angle at
+/// the vertex. A loft from a rounded outline has side edges whose faces are tangent at the
+/// outline and part on the way down: a Join of blends that reach far enough for that to show
+/// leaves a gap. A side edge shorter than the reach is not asked: no rail ends on it.
+///
+/// # Errors
+///
+/// [`BlendFailure::EdgeUseWithoutEdge`] for a ring edge use without an edge (status
+/// `SM_ERR_NULL_POINTER`); those of the evaluations and the tangency test.
+pub fn side_edges_tangent_at_reach(
+    k: &Kernel,
+    b: &mut Brep,
+    vertex: VertexId,
+    solver_eus: &[EdgeuseId],
+    all_eus: &[EdgeuseId],
+    size: f64,
+    join_tol_deg: f64,
+) -> Result<bool> {
+    let mut blended = Vec::new();
+    for &eu in solver_eus {
+        blended.push(eu1::edge(b, eu)?);
+    }
+    let at = b.vertex(vertex)?.point;
+    for &eu in all_eus {
+        let e = eu1::edge(b, eu)?;
+        if blended.contains(&e) {
+            continue;
+        }
+        let e = e.ok_or_else(|| edge_use_without_edge(OP_CLASSIFY, eu))?;
+        if edge::is_closed(b, e)? {
+            continue;
+        }
+        let Some(curve) = edge::curve(b, e)? else {
+            continue;
+        };
+        let ivl = edge::interval(b, e)?;
+        let from_start = edge::start_vertex(b, e)? == Some(vertex);
+        let (near, far) = if from_start {
+            (ivl.min(), ivl.max())
+        } else {
+            (ivl.max(), ivl.min())
+        };
+        if curve.evaluate_point(k, far)?.distance(at) < size {
+            continue;
+        }
+        // the point `size` from the vertex, between the two
+        let (mut inside, mut outside) = (near, far);
+        for _ in 0..REACH_HALVINGS {
+            let t = 0.5 * (inside + outside);
+            if curve.evaluate_point(k, t)?.distance(at) < size {
+                inside = t;
+            } else {
+                outside = t;
+            }
+        }
+        if !check_tangential_edgeuse_at_parameter(k, b, eu, outside, join_tol_deg)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// The halvings that find a side edge's point at a blend's reach: a millionth of the edge.
+const REACH_HALVINGS: usize = 20;
 
 /// The fillet solvers [`exact_mitre_curve`] classifies the rounds with
 /// (`SmFilletGeom::GetFilletSolver()` of each round's geometry).

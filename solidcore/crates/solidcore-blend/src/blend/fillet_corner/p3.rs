@@ -1524,6 +1524,15 @@ impl FilletCorner {
                                     tan_tol_deg,
                                     join_deg,
                                 )?;
+                                // Not upstream (#44221): a Join whose side edge's faces part
+                                // before the rails reach it is the Turn
+                                if blend.is_join()
+                                    && !crate::blend::blend_corner::side_edges_tangent_at_reach(
+                                        k, b, vertex, solver_eus, &all_eus, size, join_deg,
+                                    )?
+                                {
+                                    blend.event = BlendCornerEvent::Turn;
+                                }
                                 // Not the fork's: two blends rolled over (the whole edge,
                                 // `session/tangent_rollover.rs`) onto the faces the other runs
                                 // on, so that once rolled both run on the same two faces and

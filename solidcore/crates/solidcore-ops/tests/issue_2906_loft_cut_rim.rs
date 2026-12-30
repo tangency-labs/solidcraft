@@ -185,6 +185,44 @@ fn an_edge_that_turns_smooth_at_its_end_takes_a_round_that_narrows_to_nothing() 
     }
 }
 
+/// tangency-labs/solidcraft#44221, the outline of the same cut on the block's back face: a line,
+/// the loft's two arcs and a line, each tangent to the next. The side edges at (0, 28, 10) and
+/// (10, 28, 15.757) start tangent and open to 11 and 19 degrees at the loft's other end, so
+/// the rounds beside each end apart on it, a ten-thousandth of a millimetre at 0.2 mm and more
+/// at larger sizes. Rounds from 0.13 mm were refused.
+///
+/// A small round takes `r^2 (cot(a / 2) - (pi - a) / 2)` of the section square to the outline, `a` the
+/// angle inside the block between the back face and the wall: a right angle along the lines, and
+/// along the arcs `pi / 2 - atan(m)`, `m` the wall's move into the block per unit of depth on
+/// the loft's rulings. Summed over the outline (its arcs through the sketches' points) that is
+/// `7.380681 r^2`; the arcs' bend takes a share of the order of the radius (0.92 % at 1 mm).
+#[test]
+fn the_outline_of_a_loft_cut_tangent_to_the_faces_is_rounded_past_its_corners() {
+    fixes();
+    let operand = || {
+        Body::from_smb(
+            include_bytes!("data/issue_44221_loft_cut_tangent_to_faces.smb").to_vec(),
+            false,
+        )
+        .unwrap()
+    };
+    let before = volume(&operand());
+    for r in [0.05, 0.1, 0.13, 0.15, 0.2, 0.35, 0.4, 1.0, 2.0] {
+        let b = operand();
+        let edges = [
+            [-5.0, 28.0, 10.0],
+            [3.020348, 28.0, 10.175591],
+            [8.879102, 28.0, 12.532893],
+            [10.0, 28.0, 21.878302],
+        ]
+        .map(|p| edge_at(&b, p));
+        blend(&b, Blend::Round, &edges, &[r; 4], &[], Corners::Filled).unwrap();
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "r {r}");
+        let share = (before - volume(&b)) / (7.380681 * r * r);
+        assert!((1.0 - 0.0125 * r..1.0).contains(&share), "r {r}: {share}");
+    }
+}
+
 /// Writes the operand and each blended body for the PR's pictures, when asked.
 #[test]
 #[ignore = "writes the bodies for the PR's pictures"]

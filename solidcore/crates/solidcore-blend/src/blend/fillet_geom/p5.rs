@@ -165,6 +165,7 @@ use crate::geom::extent2d::Extent2d;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::geom::solution_array::{SolutionArray, SolutionObject};
 use crate::geom::vector2d::{Point2, Vec2};
+use crate::intersect::point_class::PointClassType;
 use crate::kernel::Kernel;
 use crate::math::det;
 use crate::math::{Point3, Vec3, EFF_ZERO, PI};
@@ -1569,6 +1570,14 @@ impl FilletBrep {
             let approx_tol = smin(fs1.approx_tol_3d, fs2.approx_tol_3d);
             let ang_tol = smin(fs1.ang_tol_rad, fs2.ang_tol_rad);
 
+            // Not upstream (#44221): the end of a bevel's crease on a side edge that lies on
+            // the round it ends
+            if the_corner.is_bevel_corner()
+                && self.end_bevel_on_side_edge(k, v, target, approx_tol)?
+            {
+                return Ok(());
+            }
+
             // set sDir = fillet chord (vector connecting intersection endPoints)
             let fv = filleted_vertex.ok_or_else(|| broken_link(OP_INT_FILLET, CORNER_NO_VERTEX))?;
             let mut dir = target.vertex(fv)?.point - other_pnt;
@@ -1660,6 +1669,127 @@ impl FilletBrep {
         set_vertex_point(self.brep_mut(), v, vert_geom)?;
         self.fillet_vertex_mut(v)?.set_status(FilStatus::Processed);
         Ok(())
+    }
+
+    /// Not upstream (#44221): ends the crease of a bevel corner on its side edge, at `v`, where
+    /// the side edge itself lies on the round the rib from `v` cuts, within `tol`, between the
+    /// two rails' crossings with it. That piece of the edge is then the round's cut by the side
+    /// face: the rib runs along it, and `v` is where the other round's rail crosses it.
+    ///
+    /// The faces of a side edge that starts tangent at the corner's vertex (a loft from a
+    /// rounded outline) still part so little at the rails that the round leaves the one face
+    /// and enters the other along the edge. Its crossing with the side face is then no curve
+    /// apart from the edge, and the point the two rounds share with that face is not fixed by
+    /// their intersection. Returns `false`, with nothing changed, where the edge leaves the
+    /// round (the rib is a curve of its own on the side face).
+    ///
+    /// # Errors
+    /// Missing records of the corner's edges, and those of the evaluations.
+    fn end_bevel_on_side_edge(
+        &mut self,
+        k: &Kernel,
+        v: VertexId,
+        target: &Brep,
+        tol: f64,
+    ) -> Result<bool> {
+        let mut rib = None;
+        for e in vertex::edges(self.brep(), v, None)? {
+            if self.fillet_edge(e)?.fillet_edge_type() == FilletEdgeType::FilletXSideFace {
+                rib = Some(e);
+            }
+        }
+        let Some(rib) = rib else {
+            return Ok(false);
+        };
+        let far_fv = edge::other_vertex(self.brep(), rib, Some(v))?
+            .ok_or_else(|| broken_link(OP_INT_FILLET, FE_NO_VERTEX))?;
+        let far = self.fillet_vertex(far_fv)?;
+        let Some(EntityRef::Edgeuse(side_eu)) = far.point_class_object() else {
+            return Ok(false);
+        };
+        let far_param = far.original_t_param();
+        let side_edge = eu1::edge(target, side_eu)?
+            .ok_or_else(|| broken_link(OP_INT_FILLET, FE_NO_ORIGINAL_EDGE))?;
+        let (Some(curve), Some(round)) = (
+            edge::curve(target, side_edge)?,
+            self.eu_geom(self.p5_prim_mate(rib, OP_INT_FILLET)?.0)?,
+        ) else {
+            return Ok(false);
+        };
+        let Some(round) = self.geom(round)?.fillet_surface(None)? else {
+            return Ok(false);
+        };
+        // `v` stands where the other round's rail crosses the side edge until it is worked out
+        let crossing = self.vertex_point(v)?;
+        let near = curve.drop_point(
+            k,
+            &edge::interval(target, side_edge)?,
+            crossing,
+            None,
+            tol,
+            None,
+            SolverOperation::Minimize,
+        )?;
+        if !near.success || near.distance > tol {
+            return Ok(false);
+        }
+        let near_param = near.parameter;
+        let domain = round.natural_uv_domain_with_nurb(k)?;
+        for i in 0..=8 {
+            let t = far_param + (near_param - far_param) * f64::from(i) / 8.0;
+            let p = curve.evaluate_point(k, t)?;
+            let on = round.drop_point::<crate::surface::surface::p4::NoObject>(
+                k,
+                p,
+                &domain,
+                &crate::surface::surface::p5::DropPointOptions::default(),
+            )?;
+            if !on.success || round.evaluate_point(k, on.result_uv)?.distance(p) > tol {
+                return Ok(false);
+            }
+        }
+        let at = curve.evaluate_point(k, near_param)?;
+
+        // the rib: that piece of the side edge, from its edge's start to its end, with its
+        // curves on the round and on the side face
+        let mut piece = curve.copy(k)?;
+        let (low, high) = (far_param.min(near_param), far_param.max(near_param));
+        let mut ivl = Extent1d::from_min_max(low, high);
+        piece.trim(k, &mut ivl, TrimMode::Notify)?;
+        let starts_far = edge::vertex(self.brep(), rib)? == Some(far_fv);
+        if starts_far != (far_param < near_param) {
+            piece.reverse_parameterization(k, &ivl)?;
+        }
+        let ivl = piece.natural_interval();
+        let on_round = super::p2::surface_drop_curve(k, round, &domain, &piece, &ivl, tol)?.pop();
+        let side_face = self
+            .fillet_edge(rib)?
+            .original_face()
+            .ok_or_else(|| broken_link(OP_INT_FILLET, FE_NO_ORIGINAL_FACE))?;
+        let on_face = match target.face(side_face)?.surface.as_ref() {
+            Some(s) => {
+                let domain = s.natural_uv_domain_with_nurb(k)?;
+                super::p2::surface_drop_curve(k, s, &domain, &piece, &ivl, tol)?.pop()
+            }
+            None => None,
+        };
+        if on_round.is_none() || on_face.is_none() {
+            return Ok(false);
+        }
+        let (prim, mate) = self.p5_prim_mate(rib, OP_INT_FILLET)?;
+        set_edge_curve(self.brep_mut(), rib, Some(piece))?;
+        edge::set_interval(self.brep_mut(), rib, &ivl)?;
+        self.set_uv(prim, on_round)?;
+        self.set_uv(mate, on_face)?;
+
+        set_vertex_point(self.brep_mut(), v, at)?;
+        let end = self.fillet_vertex_mut(v)?;
+        end.set_point_class(PointClassType::Edgeuse, Some(EntityRef::Edgeuse(side_eu)));
+        end.set_original_t_param(near_param);
+        end.set_fillet_vertex_type(FilletVertexType::RailXEdgeuse);
+        end.set_status(FilStatus::Processed);
+        self.fillet_vertex_mut(far_fv)?.set_tangent_end(false);
+        Ok(true)
     }
 
     /// `SmFilletEdge::CalcCrossSection(crContext, pCorner)`: the cross-section curve of

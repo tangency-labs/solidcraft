@@ -979,6 +979,26 @@ impl FilletBrep {
                     self.line_on_both_fillets(k, [start_fv, end_fv], surfaces, approx_tol)?
                         .ok_or(err)
                 }
+                // Not upstream (#44221): the fillets touch where the edge ends on their common
+                // face, and a trace that steps into that point can bulge off both. Such a trace
+                // gives way to the curve proved on both, where there is one
+                Ok(SrfSrfCurves {
+                    curve_3d: Some(curve),
+                    uv_curve1,
+                    uv_curve2,
+                }) => {
+                    let surfaces = [fillet_surface1, fillet_surface2];
+                    let proved = if curve_leaves_surfaces(k, &curve, surfaces, approx_tol)? {
+                        self.line_on_both_fillets(k, [start_fv, end_fv], surfaces, approx_tol)?
+                    } else {
+                        None
+                    };
+                    Ok(proved.unwrap_or(SrfSrfCurves {
+                        curve_3d: Some(curve),
+                        uv_curve1,
+                        uv_curve2,
+                    }))
+                }
                 traced => traced,
             };
             let (curve_3d, uv_curve1, uv_curve2) = match xsect {
@@ -2120,6 +2140,36 @@ fn record_fillet_error(
     if finite.is_some() {
         error_info.location = finite;
     }
+}
+
+/// Whether `curve` stands more than `tol` off one of `surfaces` at one of 33 points spread evenly
+/// over it, its ends included. A point that does not drop onto a surface tells nothing.
+///
+/// # Errors
+/// Those of the evaluations and the drops.
+fn curve_leaves_surfaces(
+    k: &Kernel,
+    curve: &Curve,
+    surfaces: [&Surface; 2],
+    tol: f64,
+) -> Result<bool> {
+    let ivl = curve.natural_interval();
+    for surface in surfaces {
+        let domain = surface.natural_uv_domain_with_nurb(k)?;
+        for i in 0..=32 {
+            let p = curve.evaluate_point(k, ivl.evaluate(f64::from(i) / 32.0))?;
+            let on = surface.drop_point::<crate::surface::surface::p4::NoObject>(
+                k,
+                p,
+                &domain,
+                &crate::surface::surface::p5::DropPointOptions::default(),
+            )?;
+            if on.success && surface.evaluate_point(k, on.result_uv)?.distance(p) > tol {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// Whether `e` is the mate-nesting bound of [`FilletBrep::calc_mate_geom`].
