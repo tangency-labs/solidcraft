@@ -14184,6 +14184,29 @@ fn a_hole_over_an_opening_stays_in_its_part_beside_a_moved_one() {
     }
 }
 
+/// #44852: a key of another part stands in a bore, 1 mm below its mouth, one side through the
+/// bore's axis: a hole at the mouth still goes straight in, though that side is the nearest flat.
+#[test]
+fn a_hole_at_a_mouth_is_not_turned_by_a_moved_part_in_it() {
+    for named in [false, true] {
+        let mut s = Session::default();
+        let key = run(&mut s, "component.create", json!({"name": "Key", "grounded": false}));
+        run(&mut s, "solid.box", json!({"length": 5, "width": 6, "height": 19, "operation": "new", "body_name": "Key"}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "occurrence.move", json!({"occurrence": key["occurrence"], "translate": [20, 12, 0]}));
+        run(&mut s, "component.create", json!({"name": "Drilled", "grounded": false}));
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "operation": "new", "body_name": "Plate"}));
+        run(&mut s, "solid.hole", json!({"diameter": 16, "position": [20, 15, 20], "targets": ["Plate"]}));
+        let mut hole = json!({"diameter": 20, "depth": 5, "position": [20, 15, 20]});
+        if named {
+            hole["targets"] = json!(["Plate"]);
+        }
+        run(&mut s, "solid.hole", hole);
+        let want = 24000.0 - std::f64::consts::PI * (100.0 * 5.0 + 64.0 * 15.0);
+        assert!((body_volume(&s, "Plate") - want).abs() < 1e-3, "{} instead of {want}, named: {named}", body_volume(&s, "Plate"));
+    }
+}
+
 /// #44852: a part drilled through the clearance hole of a moved part above it, whose rim is the
 /// nearest face: the hole goes into the active part, straight down, and leaves the other alone.
 #[test]
