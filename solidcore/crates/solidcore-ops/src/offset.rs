@@ -806,14 +806,22 @@ fn replace_wall(
     mut made: Brep,
     expect: Expect,
 ) -> solidcore::Result<Result<()>> {
-    // (a failed heal is no change)
-    match edit_brep(k, &mut made, |k, b, scope| {
+    fitted_curves_healed(k, &mut made)?;
+    replace_closed(k, b, made, expect)
+}
+
+/// The certified heal of the fitted curves of a body just made (`heal_fitted_curves`). One it
+/// cannot heal is left to the check.
+///
+/// # Errors
+/// Cancellation.
+fn fitted_curves_healed(k: &mut Kernel, made: &mut Brep) -> solidcore::Result<()> {
+    match edit_brep(k, made, |k, b, scope| {
         solidcore::heal::curve_cusps::heal_fitted_curves(k, b, scope.env)
     }) {
-        Err(e) if e.is_cancelled() => return Err(e),
-        _ => {}
+        Err(e) if e.is_cancelled() => Err(e),
+        _ => Ok(()),
     }
-    replace_closed(k, b, made, expect)
 }
 
 /// Puts `made` in `b`'s place once it meets `expect` under the plain call's contract
@@ -1017,6 +1025,7 @@ pub fn shell_with_walls(
             }
             Ok(mut s) => {
                 short_ended_trims_healed(k, &mut s.made)?;
+                fitted_curves_healed(k, &mut s.made)?;
                 thick = s.walls;
                 // (solidcraft#38713) a hollow that meets a pocket along an edge still does
                 let expect = if s.by_shell {
