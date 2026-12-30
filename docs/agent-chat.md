@@ -690,13 +690,14 @@ saves, opens or inserts. A sweep's or pattern's `path` (curve ids) and an occurr
 ## What it can't do
 
 - **Files wait for you** unless you chose **Allow everything**. **Cancel** or **Stop** declines
-  everything that's waiting, and a question nobody answers is declined after four minutes. The
-  [MCP server's folder limits](mcp.md) still apply after you allow: the design's folder, the
-  recovery folder, the server's own scratch folder, the Assistant's own working folder
-  (`<data folder>/agent-chat/work`, subfolders included), and any extra folders you add under
-  **Preferences → Assistant → Allowed folders**. The working folder and these extra folders are
-  passed as `--allow-path` to the bridged server.
-  A file refused as outside these folders names that setting.
+  everything that's waiting, and a question nobody answers is declined after four minutes.
+- **A model used through an API stays in its folders,** also after you allow: the design's folder,
+  the recovery folder, the Assistant's own working folder (`<data folder>/agent-chat/work`,
+  subfolders included), and any extra folders you add under **Preferences → Assistant → Allowed
+  folders**. A file refused as outside these folders names that setting. An agent installed on your
+  computer (Claude Code, Codex and others) can save and open files in every folder you can: its own
+  permissions apply, and SolidCraft adds no folder limit, even when folders are listed there. What
+  Claude Code reads with its own tools in a listed folder needs no question.
 - **An optional limit per message.** There's none by default. Untick **Unlimited** on the AI
   page to cap the changes the agent may make per message (it starts at 24). Reading the design
   doesn't count. At the limit, it's told to stop and report what's left; send another message to
@@ -759,7 +760,7 @@ through the agent.
 
 - **An installed agent is missing or marked *does not start*.** Run the agent's own `--version` command in a terminal to verify its installation finished cleanly, then click **Refresh** under **Preferences → Assistant → Agents**. If a Node-based adapter fails with `SyntaxError: Unexpected token 'with'`, install a newer Node (for example via nvm) and click **Refresh**. On Linux Flatpak, apply the `flatpak override` permissions under [Flatpak](#flatpak) and restart SolidCraft completely.
 - **The agent reports it is not signed in.** A cached login file can expire. Click **Test** in **Preferences → Assistant → Agents** or follow the **Sign in to the agent** card in the panel (run the shown CLI command in a terminal or complete browser sign-in), then press **I've signed in: connect again**.
-- **Saving, exporting, or opening a linked design is refused.** File actions wait for approval unless permissions are set to **Allow everything**, and the [MCP folder limits](mcp.md#which-files-the-agent-can-reach) still apply after approval. Add extra directories under **Preferences → Assistant → Allowed folders**, then reconnect or start a **New chat** so the bridged CLI server picks up the new `--allow-path` list.
+- **Saving, exporting, or opening a linked design is refused.** File actions wait for approval unless permissions are set to **Allow everything**, and a model used through an API also stays in its folders after approval. Add extra directories under **Preferences → Assistant → Allowed folders**; they count from the next request on. An agent installed on your computer has no such limit.
 - **The chat says SolidCraft could not find its own program to start as the agent's tools.**
   Releases before the chat started the app itself looked for a `solidcraft-cli` file beside the
   app and said "solidcraft-cli was not found next to the app" without one. Every package of 0.58.3

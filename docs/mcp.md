@@ -301,7 +301,8 @@ solidcraft-cli mcp --allow-path ~/designs --allow-path ~/exports   # only these,
 otherwise. `--require-allow-path` makes the server refuse to start when no `--allow-path` is given
 or none of the folders named can be used. stderr says at start-up which of the two applies.
 
-The in-app Assistant keeps its own folders ([agent-chat.md](agent-chat.md#what-it-cant-do)).
+The agents the in-app Assistant starts have no limit either. Models it uses through an API keep to their
+folders ([agent-chat.md](agent-chat.md#what-it-cant-do)).
 
 The rest of this section is about a server started with `--allow-path`. Its tool calls read, write and
 delete files only inside the server's folders:
@@ -1319,11 +1320,10 @@ still succeeds. Combine numeric and visual checks after each stage:
   it needs via repeatable `--allow-path DIR` arguments (create the directory before starting the
   server). In scripts and CI, add `--require-allow-path` so a missing or misspelled path fails at
   startup.
-- **In-app Assistant:** its own working folder (`<data folder>/agent-chat/work`) is always
-  allowed; add extra folders under **Preferences → Assistant → Allowed folders** and
-  pick a per-agent approval level (**Ask every time**, **Auto-allow model edits**, or
-  **Allow everything**); reconnect or start a **New chat** after changing allowed folders so the
-  bridged CLI picks up the updated `--allow-path` flags.
+- **In-app Assistant:** pick an approval level (**Ask every time**, **Auto-allow model edits**, or
+  **Allow everything**). For a model used through an API, its own working folder
+  (`<data folder>/agent-chat/work`) is always allowed; add extra folders under **Preferences →
+  Assistant → Allowed folders**.
 
 ### Reusing a persistent headless session
 
