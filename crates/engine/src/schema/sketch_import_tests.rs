@@ -42,6 +42,8 @@ fn schemas_and_the_key_check_agree() {
         "dpi",
         "fixed",
         "flatten",
+        "flip_x",
+        "flip_y",
         "group",
         "height",
         "layers",
@@ -53,11 +55,12 @@ fn schemas_and_the_key_check_agree() {
         "size_from",
         "sketch",
         "text",
+        "text_sketch",
         "three_d",
         "tolerance",
         "width",
     ];
-    let dxf_only = ["at_z", "by_layer", "flatten", "layers", "three_d"];
+    let dxf_only = ["at_z", "by_layer", "flatten", "layers", "text_sketch", "three_d"];
     let svg: Vec<&str> = insert.iter().copied().filter(|k| !dxf_only.contains(k)).collect();
     assert_keys(input_schema_for::<InsertDxfParams>(), &insert);
     assert_keys(input_schema_for::<InsertSvgParams>(), &svg);
@@ -86,6 +89,10 @@ fn strict_keeps_todays_errors() {
         ("sketch.insert_svg", json!({"path": " "})),
         ("sketch.insert_svg", json!({"text": null})),
         ("sketch.insert_svg", json!({"group": "yes", "text": SVG})),
+        ("sketch.insert_svg", json!({"flip_x": "yes", "text": SVG})),
+        ("sketch.insert_svg", json!({"flip_y": 1, "text": SVG})),
+        ("sketch.insert_dxf", json!({"flip_x": true, "text": DXF})),
+        ("sketch.insert_dxf", json!({"flip_y": false, "text": DXF})),
         ("sketch.insert_dxf", json!({"group": 1, "text": DXF})),
         ("sketch.insert_dxf", json!({"group": [true], "text": DXF})),
         ("sketch.drawing_bounds", json!({})),
@@ -570,4 +577,18 @@ fn at_z_is_part_of_the_dxf_contract() {
     let mut s = Session { param_check: ParamCheck::Strict, ..Session::default() };
     let error = s.execute("sketch.insert_svg", &json!({"text": SVG, "at_z": 5})).err().map(|e| e.to_string()).unwrap_or_default();
     assert!(error.contains("`at_z`"), "{error}");
+}
+
+/// `text_sketch` is a published key of the DXF insert (Strict takes it, a flat or a 3D import
+/// alike) and the SVG insert refuses it.
+#[test]
+fn text_sketch_is_part_of_the_dxf_contract() {
+    for three_d in [false, true] {
+        let mut s = Session { param_check: ParamCheck::Strict, ..Session::default() };
+        let r = s.execute("sketch.insert_dxf", &json!({"text": DXF, "three_d": three_d, "text_sketch": true}));
+        assert!(r.is_ok(), "three_d {three_d}: {:?}", r.err().map(|e| e.to_string()));
+    }
+    let mut s = Session { param_check: ParamCheck::Strict, ..Session::default() };
+    let error = s.execute("sketch.insert_svg", &json!({"text": SVG, "text_sketch": true})).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(error.contains("`text_sketch`"), "{error}");
 }

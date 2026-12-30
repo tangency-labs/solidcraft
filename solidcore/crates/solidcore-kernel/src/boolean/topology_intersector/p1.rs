@@ -5503,11 +5503,18 @@ pub fn intersect_wire_lamina_edges<O: ClassObject + SolutionObject + Ord>(
 
         // Not upstream (solidcraft#31615): two open edges tangent at a shared end touch there
         // and share no stretch.
+        let start = geometry.edge_start_vertex(edge)?;
+        let end = geometry.edge_other_vertex(edge, start)?;
+        let reach = [start, end].map(|v| {
+            v.and_then(|v| geometry.topology_tolerance(v))
+                .unwrap_or(0.0)
+        });
         super::edge_touch::touches_not_stretches(
             k,
             geometry,
             curve,
             &interval,
+            reach,
             tolerance,
             &mut solutions,
         )?;
@@ -5745,6 +5752,7 @@ pub fn set_edge_class<O: ClassObject + SolutionObject + Ord>(
 /// `SER` of a failing evaluation (upstream then reports not interior through the
 /// out-param; here the error); [`SolidError::InvalidInput`] for an edge without
 /// curve or vertices (upstream dereferences null).
+#[allow(clippy::neg_cmp_op_on_partial_ord)] // keeps the answer for a NaN
 pub fn check_interior_edge<O: ClassObject>(
     k: &Kernel,
     geometry: &impl IntersectorBrep<O>,
@@ -5802,11 +5810,7 @@ pub fn check_interior_edge<O: ClassObject>(
         .ok_or(dangling("edge without other vertex"))?;
     let v_point = geometry.vertex_point(v)?;
     let dist = position.distance(v_point);
-    if dist <= tol {
-        return Ok(false);
-    }
-
-    Ok(true)
+    Ok(!(dist <= tol))
 }
 
 /// `sm_TestAndSplitTwoEdges(pEdge1, pEdge2, dTol, ..)`: intersects the two edges'
