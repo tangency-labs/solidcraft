@@ -329,9 +329,12 @@ fn grounded<'a>(doc: &'a Document, along: &BTreeSet<u64>, holder: &[u64]) -> Opt
 /// What the fingerprint of `f` holds in place of where its components stood in their hole: nothing, so a part
 /// that is moved does not build the features after `f` again, but for a grounded one, which can't go along.
 pub(super) fn fingerprinted(doc: &Document, f: &Feature) -> Option<(Feature, Option<String>)> {
+    // Asked of every feature at every evaluation: only such a pattern is copied, never an import or a mesh.
+    let FeatureKind::Pattern { pattern: PatternKind::Follow { pattern, placement, stood, .. }, .. } = &f.kind else { return None };
     let mut light = f.clone();
-    let FeatureKind::Pattern { pattern: PatternKind::Follow { pattern, placement, stood, .. }, .. } = &mut light.kind else { return None };
-    let stood = stood.take();
+    if let FeatureKind::Pattern { pattern: PatternKind::Follow { stood, .. }, .. } = &mut light.kind {
+        *stood = None;
+    }
     let holes = doc.feature(pattern.0);
     let holder = holes.map(|holes| holder(doc, holes, placement)).unwrap_or_default();
     let parts = Parts::of(Some(f)).placed(doc, f.component);
