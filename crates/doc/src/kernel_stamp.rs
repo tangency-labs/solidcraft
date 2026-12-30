@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use solidcraft_kernel::held_kernel::{WorkKernel, on_the_programs};
+use solidcraft_kernel::held_kernel::{WorkKernel, on_the_programs, work};
 
 use crate::eval::{Model, ModelBody};
 
@@ -24,6 +24,13 @@ impl RunsOn {
     #[must_use]
     pub fn only(kernel: WorkKernel) -> RunsOn {
         RunsOn(Some(kernel))
+    }
+
+    /// The kernel of the work this is called in ([`RunsOn::run`]): a design read for another one,
+    /// as a linked design is, is built on the kernel of the design that asks for it.
+    #[must_use]
+    pub fn as_here() -> RunsOn {
+        RunsOn(work())
     }
 
     /// The kernel's name; `None` for the program's.
@@ -45,6 +52,29 @@ impl RunsOn {
 impl PartialEq for RunsOn {
     fn eq(&self, other: &RunsOn) -> bool {
         self.name() == other.name()
+    }
+}
+
+/// Which kernel makes bodies on this thread now, for the key of a result kept in memory: a result
+/// of one kernel is never given to work on another. Work held to one kernel is told apart from
+/// the program's route that asks the same kernel first, where solidcore may have helped out.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct KernelKey {
+    route: BTreeMap<String, String>,
+    alone: bool,
+}
+
+impl KernelKey {
+    #[must_use]
+    pub fn here() -> KernelKey {
+        let route = solidcraft_kernel::route_spelling();
+        KernelKey { alone: !route.is_empty() && work().is_some(), route }
+    }
+
+    /// Whether solidcore alone makes the bodies, as in every build that has no other kernel.
+    #[must_use]
+    pub fn is_solidcore(&self) -> bool {
+        self.route.is_empty()
     }
 }
 
