@@ -161,21 +161,17 @@ fn approval_key(id: &str, params: &Value) -> String {
     }
 }
 
-/// Whether `id` (registered) run with `params` puts another design in the place of the one in
-/// its tab, so that unsaved changes there are lost. `doc.open` is not one: the window gives a
-/// file a tab of its own unless the design there is blank and unchanged.
-fn replaces_design(id: &str, params: &Value) -> bool {
-    match id {
-        "file.new" => params.get("new_tab").and_then(Value::as_bool) != Some(true),
-        "file.revert_saved" | "doc.recover" => true,
-        _ => false,
-    }
+/// Whether `id` (registered) puts another design in the place of the one in its tab, so that
+/// unsaved changes there are lost. `doc.open`, `file.new` and `doc.recover` are none: over unsaved
+/// changes the window gives them a tab of their own.
+fn replaces_design(id: &str) -> bool {
+    id == "file.revert_saved"
 }
 
 /// [`approval_key`] on a design that has unsaved changes (`unsaved`) or has none: replacing the
 /// first has a key of its own, so "Always allow" for the second never covers it.
 fn key_on(id: &str, params: &Value, unsaved: bool) -> String {
-    if unsaved && replaces_design(id, params) { format!("{id} (discard)") } else { approval_key(id, params) }
+    if unsaved && replaces_design(id) { format!("{id} (discard)") } else { approval_key(id, params) }
 }
 
 /// Parameter names that are a file in some commands and geometry in others (`path`: a sweep's or
@@ -496,7 +492,7 @@ fn command_on(id: &str, params: &Value, undo_left: usize, reach: Reach, unsaved:
         return Verdict::Ask(format!("{id}: close the design and throw away its unsaved changes"));
     }
     // And so does putting another design in its tab. The question still names a file it is given.
-    if unsaved && replaces_design(id, params) {
+    if unsaved && replaces_design(id) {
         let what = names_a_file(id, params).map_or_else(|| id.to_string(), |file| format!("{id}: {file}"));
         return Verdict::Ask(tr!("ui.agent_chat_replace_unsaved", command = &what));
     }
@@ -1894,33 +1890,33 @@ mod tests {
     }
 
     /// A command that puts another design in the tab asks every agent while the design there has
-    /// unsaved changes (#37034), under a key of its own; without changes, or in a new tab, it is
-    /// judged as before.
+    /// unsaved changes (#37034), under a key of its own; without changes, or where it opens a tab
+    /// instead (#42238), it is judged as before.
     #[test]
     fn replacing_unsaved_changes_asks_every_agent_under_its_own_key() {
         solidcraft_engine_app::install();
         crate::i18n::install();
         let exec = |id: &str, p: &Value| json!({"command": id, "params": p});
         for reach in [Reach::AppOnly, Reach::OwnFiles] {
-            for (id, p) in [
-                ("file.new", json!({})),
-                ("file.new", json!({"name": "Next", "new_tab": false})),
-                ("file.revert_saved", json!({})),
-                ("doc.recover", json!({"id": "1"})),
-            ] {
-                let verdict = request_on("engine.execute", &exec(id, &p), 5, reach, true);
-                assert!(matches!(verdict, Verdict::Ask(ref a) if a.contains(id) && a.contains("throw away")), "{reach:?} {id} {p}: {verdict:?}");
-                assert_eq!(asking_keys_on("engine.execute", &exec(id, &p), 5, reach, true), [format!("{id} (discard)")], "{reach:?} {p}");
-                let batch = json!({"commands": [{"command": "solid.box"}, exec(id, &p)]});
-                assert!(matches!(request_on("engine.batch", &batch, 5, reach, true), Verdict::Ask(_)), "{reach:?} {id} {p}");
-                assert_eq!(asking_keys_on("engine.batch", &batch, 5, reach, true), [format!("{id} (discard)")], "{reach:?} {p}");
-            }
+            let (id, p) = ("file.revert_saved", json!({}));
+            let verdict = request_on("engine.execute", &exec(id, &p), 5, reach, true);
+            assert!(matches!(verdict, Verdict::Ask(ref a) if a.contains(id) && a.contains("throw away")), "{reach:?} {id} {p}: {verdict:?}");
+            assert_eq!(asking_keys_on("engine.execute", &exec(id, &p), 5, reach, true), [format!("{id} (discard)")], "{reach:?} {p}");
+            let batch = json!({"commands": [{"command": "solid.box"}, exec(id, &p)]});
+            assert!(matches!(request_on("engine.batch", &batch, 5, reach, true), Verdict::Ask(_)), "{reach:?} {id} {p}");
+            assert_eq!(asking_keys_on("engine.batch", &batch, 5, reach, true), [format!("{id} (discard)")], "{reach:?} {p}");
             // Nothing to lose, or nothing replaced: as before.
-            for (id, p, unsaved) in [("file.new", json!({}), false), ("file.new", json!({"new_tab": true}), true)] {
+            for (id, p, unsaved) in [
+                ("file.new", json!({}), false),
+                ("file.new", json!({"new_tab": true}), true),
+                ("file.new", json!({}), true),
+                ("file.new", json!({"name": "Next", "new_tab": false}), true),
+                ("doc.recover", json!({"id": "1"}), true),
+            ] {
                 let verdict = request_on("engine.execute", &exec(id, &p), 5, reach, unsaved);
                 assert_eq!(verdict, request_as("engine.execute", &exec(id, &p), 5, reach), "{reach:?} {id} {p}");
                 assert!(!matches!(verdict, Verdict::Ask(ref a) if a.contains("throw away")), "{reach:?} {p}: {verdict:?}");
-                assert_eq!(asking_keys_on("engine.execute", &exec(id, &p), 5, reach, unsaved), ["file.new"], "{reach:?} {p}");
+                assert_eq!(asking_keys_on("engine.execute", &exec(id, &p), 5, reach, unsaved), [id], "{reach:?} {p}");
             }
         }
         assert_eq!(request_on("engine.execute", &exec("file.new", &json!({})), 5, Reach::OwnFiles, false), Verdict::Run { change: true });
