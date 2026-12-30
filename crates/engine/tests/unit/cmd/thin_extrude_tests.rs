@@ -286,6 +286,38 @@ fn an_outline_wall_says_when_its_profile_is_cut_in_two() {
     assert_eq!(says, warning(&s, "Solid"));
 }
 
+/// #44879: a wall along the outline of a whole face keeps the face as its profile, and its sides
+/// are named by the curves of the sketch's projection. When a slot grows across the face and
+/// splits it, those curves are not made again under the wall: the sketch keeps its last outline and
+/// the wall says so. The 30 x 30 face has a 1 x 20 slot in it: walls 0.25 thick inside both have the
+/// areas 900 - 29.5 x 29.5 and 20 - 0.5 x 19.5, together 40, and are 3 high.
+#[test]
+fn an_outline_wall_of_a_face_keeps_its_curves_when_the_face_splits() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.change", json!({"name": "w", "expression": "20 mm"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 5, "corner": [-20, -20, 0], "body_name": "B"}));
+    run(&mut s, "solid.box", json!({"length": 30, "width": 30, "height": 2, "center": [0, 0, 6], "operation": "join", "targets": ["B"]}));
+    run(&mut s, "solid.box", json!({"length": 1, "width": "w", "height": 1, "center": [13.5, 0, 6.5], "operation": "cut", "targets": ["B"]}));
+    run(&mut s, "sketch.create", json!({"plane": {"face": [0, 0, 7]}, "name": "Top"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({"sketch": "Top", "profiles": [{"point": [0, 0]}], "thin": true, "thickness": 0.25, "side": "inside", "distance": 3, "operation": "new", "name": "Wall"}),
+    );
+    let wall = s.doc.find_feature("Wall").unwrap().clone();
+    let solidcraft_doc::FeatureKind::Extrude { profiles, .. } = &wall.kind else { panic!("{:?}", wall.kind) };
+    assert!(matches!(profiles, solidcraft_doc::ProfileSel::LinkedFaces { .. }), "{profiles:?}");
+    // The part without the slot has 40 x 40 x 5 + 30 x 30 x 2 = 9800 mm³.
+    close(volume(&mut s), 9800.0 - 20.0 + 120.0);
+    run(&mut s, "parameters.change", json!({"name": "w", "expression": "34 mm"}));
+    s.refresh();
+    no_errors(&s, "the slot splits the face");
+    close(volume(&mut s), 9800.0 - 30.0 + 120.0);
+    let warning = s.model.result(wall.id).unwrap().warning.clone().unwrap_or_default();
+    assert!(warning.contains("built from Sketch Top's last outline"), "{warning}");
+}
+
 /// The sketch `Path` with a 2 x 3 rectangle, a 4 x 6 one from (20, 0) and, for `third`, a 10 x 20
 /// one from (40, 0): the curves of the first.
 fn rectangles(s: &mut Session, third: bool) -> Vec<String> {
