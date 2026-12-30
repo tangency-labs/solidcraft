@@ -88,7 +88,9 @@ pub struct PointCloud {
     /// Only the elements within every filter's range are shown.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub filters: Vec<Filter>,
-    /// The file the cloud was read from, to read again (`pointcloud.reload`).
+    /// The file the cloud was read from, to read again (`pointcloud.reload`): whole in memory, and
+    /// relative to the design's folder in its file where they share a root. Designs saved before
+    /// that hold it whole.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub source: String,
     /// The most points the file was read under, which a reload reads it under again; `None`: the
