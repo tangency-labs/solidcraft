@@ -5,6 +5,7 @@ use cad_values::Vec3;
 use solidcraft_geom::PlaneGeom;
 
 use solidcraft_kernel::{Body, FaceLabel, FaceSurface, PointClass, probe};
+use solidcraft_math::prelude::*;
 
 fn arr(v: Vec3) -> [f64; 3] {
     [v.x, v.y, v.z]
