@@ -6869,7 +6869,7 @@ fn a_piece_that_cannot_be_sewn_is_tried_without_its_crowded_edge() {
                 tried.push(faces.len());
                 Ok((!faces.contains(&ids[2])).then(|| (faces.to_vec(), ())))
             },
-            |_| None,
+            |_| Ok(None),
         );
         let mut sewn: Vec<Vec<u64>> = sewn.unwrap().into_iter().map(|(faces, ())| faces).collect();
         sewn.sort_unstable();
@@ -6882,7 +6882,8 @@ fn a_piece_that_cannot_be_sewn_is_tried_without_its_crowded_edge() {
     let (solid, ids) = flat_solid(&many);
     let ex = p21::parse(&box_file(&solid)).unwrap();
     assert!(sewn_apart::<()>(&ex, &ids, &HashSet::new(), |_| panic!("sewn"), |_| panic!("read")).is_err());
-    assert_eq!(why_in_pieces("open", &[], 12, 2), "open; its faces are sewn in 2 pieces joined to no other");
+    assert_eq!(why_in_pieces("open", &[], 12, 2), "open; its faces are in 2 pieces joined to no other");
+    assert_eq!(why_in_pieces("open", &[], 12, 1), "open");
     assert_eq!(why_in_pieces("open", &[7, 9], 12, 2), "open; faces joined to no other: 2 of 12 (#7, #9)");
 }
 

@@ -6008,12 +6008,14 @@ fn a_shell_with_every_face_left_out_is_none() {
     let void = w.add(format!("ORIENTED_CLOSED_SHELL('',*,#{inner},.F.)"));
     let solid = w.add(format!("BREP_WITH_VOIDS('',#{outer},(#{void}))"));
     let ex = w.file(&[solid]);
-    for (kept, left_out) in [(&outside, &inside), (&inside, &outside)] {
+    // The outer shell alone is an open sheet's, the cavity bounds the void it did.
+    for (kept, left_out, void) in [(&outside, &inside, false), (&inside, &outside, true)] {
         let s = read_solid_without(&ex, solid, units::Context::default(), &NoTrims, &left_out.iter().copied().collect()).unwrap();
         solidcore_ops::record_check::validate(&s.brep).unwrap();
         assert!(s.sheet && !s.enclosing_shell_first);
         assert_eq!((s.brep.shells.len(), s.brep.faces.len()), (1, 6));
         assert_eq!(s.face_origin.iter().copied().collect::<HashSet<_>>(), kept.iter().copied().collect());
+        assert_eq!(s.brep.regions.iter().any(|r| r.void), void, "{:?}", s.brep.regions);
     }
 }
 

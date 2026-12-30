@@ -120,6 +120,15 @@ pub(super) fn check(job: &Job) -> Outcome {
     check_body(&job.body)
 }
 
+/// Why `body` needs repair, as the import's warnings say it: `None` where the check passes it. An error
+/// where the check was stopped.
+pub(super) fn check_fails(body: &Body) -> crate::Result<Option<String>> {
+    match check_body(body) {
+        Outcome::Stopped => Err(crate::KernelError::Stopped("STEP import cancelled".into())),
+        found => Ok(found.why()),
+    }
+}
+
 /// SMLib's check of `body`, as [`check`] says it.
 fn check_body(body: &Body) -> Outcome {
     match crate::validation::failing_check(body) {

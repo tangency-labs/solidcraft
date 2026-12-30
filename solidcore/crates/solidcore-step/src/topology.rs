@@ -1047,6 +1047,9 @@ fn fine_for(shortest: f64, stated: f64) -> Option<f64> {
     (fine < stated).then_some(fine)
 }
 
+/// Why a note says a face was not imported that the caller of [`read_solid_without`] left out.
+pub const LEFT_OUT_ON_PURPOSE: &str = "excluded while recovering the remaining faces";
+
 /// The notes with the faces left out for one reason named together: a part with many narrow
 /// faces says so once, not once for each, so the import's other warnings stay in sight.
 fn one_note_per_reason(notes: Vec<String>) -> Vec<String> {
@@ -1139,12 +1142,15 @@ fn read_at_joined<'a>(
     let solid = b.finish(item, name, shells, if skipped || sheets { Kind::Open { voids: kind == Kind::Voids, outer } } else { kind }, joined).map(
         |mut solid| {
             let imported: HashSet<u64> = solid.face_origin.iter().copied().collect();
+            // Faces a note names already: nearly all of a large solid's can be left out.
+            let mut named: HashSet<String> =
+                solid.notes.iter().filter_map(|n| Some(format!("{} not imported:", n.split_once(" not imported:")?.0))).collect();
             for (listed, resolved) in expected {
                 let (source, reason) = match resolved {
                     Ok(source) if imported.contains(&source) => continue,
                     Ok(source) => {
                         let reason = if left_out.contains(&listed) || left_out.contains(&source) {
-                            "excluded while recovering the remaining faces"
+                            LEFT_OUT_ON_PURPOSE
                         } else {
                             "not retained by shell assembly"
                         };
@@ -1153,8 +1159,9 @@ fn read_at_joined<'a>(
                     Err(error) => (listed, format!("could not resolve listed face: {error}")),
                 };
                 let prefix = format!("face #{source} not imported:");
-                if !solid.notes.iter().any(|note| note.starts_with(&prefix)) {
-                    solid.notes.push(format!("{prefix} {reason}"));
+                let note = format!("{prefix} {reason}");
+                if named.insert(prefix) {
+                    solid.notes.push(note);
                 }
             }
             solid.notes = one_note_per_reason(std::mem::take(&mut solid.notes));
@@ -3532,14 +3539,16 @@ fn carried_to_vertices(curve: &BCurve, interval: [f64; 2], ends: [Vec3; 2], stat
     Some(Carried { curve, interval, gap: widest })
 }
 
+/// What [`carried_note`] says of the edges it counts.
+pub const CARRIED_ON: &str = "B-spline edges that stop short of a vertex carried on straight to it";
+
 /// The note that splines were carried on to their vertices: `carried` holds each one's
 /// EDGE_CURVE and the gap it closed (mm), an edge read for several faces counted once. `None`
 /// where there is none.
 pub fn carried_note(carried: &[(u64, f64)]) -> Option<String> {
     let edges: HashSet<u64> = carried.iter().map(|c| c.0).collect();
     let widest = carried.iter().fold(0.0f64, |w, c| w.max(c.1));
-    (!edges.is_empty())
-        .then(|| format!("{} B-spline edges that stop short of a vertex carried on straight to it (up to {widest:.3e} mm)", edges.len()))
+    (!edges.is_empty()).then(|| format!("{} {CARRIED_ON} (up to {widest:.3e} mm)", edges.len()))
 }
 
 /// The STEP placement of a record frame: its axis x × y.
