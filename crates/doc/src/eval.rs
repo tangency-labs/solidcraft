@@ -12264,6 +12264,9 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
         // A component's envelope bounds what is placed inside it, where it stands in its frame:
         // moving a part inside it builds it again, moving the component does not.
         FeatureKind::BoundingSolid { contents: true, .. } => return contents_digest(doc, f, st, components),
+        // A box around bodies is around where they stand from its component: moving one of their
+        // parts, or its own, builds it again; moving any other does not.
+        FeatureKind::BoundingSolid { placed: true, .. } => return bounded_digest(doc, f, st, components),
         // A combine moves tools placed differently from its target into the target's frame (#3383).
         FeatureKind::Combine { target, tools, tool_features, .. } => {
             frame = st.and_then(|st| st.body(target)).map(|b| body_world(doc, b));
@@ -13212,8 +13215,25 @@ fn hash_placed_bodies(
 /// to that component, and the bodies each holds with their offsets. Never 0.
 fn contents_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, components: &FeatureComponents) -> u64 {
     let Some(st) = st else { return placements_hash(doc, components) | 1 };
+    bodies_digest(crate::envelope::placed_contents(doc, st, f.component))
+}
+
+/// [`placement_digest`] of a box around bodies (`placed`): each body it bounds and where it stands,
+/// seen from the feature's component. Never 0.
+fn bounded_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, components: &FeatureComponents) -> u64 {
+    let (Some(st), FeatureKind::BoundingSolid { bodies, body_features, .. }) = (st, &f.kind) else {
+        return placements_hash(doc, components) | 1;
+    };
+    let mut names = bodies.clone();
+    names.extend(body_features.iter().flat_map(|id| st.feature_body_names(id.0)).map(|n| crate::BodyName(n.to_string())));
+    let all = bodies.is_empty() && body_features.is_empty();
+    bodies_digest(crate::envelope::placed_bodies(doc, st, f.component, (!all).then_some(&names)).map(|(placed, _)| placed))
+}
+
+/// The bodies `placed` lists by name, and each one's placement. Never 0.
+fn bodies_digest(placed: Result<Vec<(&ModelBody, Mat)>>) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    match crate::envelope::placed_contents(doc, st, f.component) {
+    match placed {
         Ok(placed) => {
             for (b, m) in placed {
                 b.name.hash(&mut h);
@@ -45630,7 +45650,7 @@ fn eval_feature_kind(
         FeatureKind::FrameTrim { .. } => frame_member::trim(doc, vals, f, st, warning),
         FeatureKind::FrameCope { .. } => frame_member::cope(doc, f, st),
         FeatureKind::FramePlate { .. } => crate::frame_plate::evaluate(doc, vals, f, st),
-        FeatureKind::BoundingSolid { bodies, body_features, margin, contents, margins } => {
+        FeatureKind::BoundingSolid { bodies, body_features, margin, contents, margins, placed } => {
             let m = val(vals, margin, Kind::Length)?;
             let side = |i: usize| margins.as_ref().and_then(|ms| ms.get(i)).map_or(Ok(m), |e| val(vals, e, Kind::Length));
             let (lo, hi) = (Vec3::new(side(0)?, side(2)?, side(4)?), Vec3::new(side(1)?, side(3)?, side(5)?));
@@ -45641,13 +45661,28 @@ fn eval_feature_kind(
             let bb = if *contents {
                 crate::envelope::contents_bounds(doc, st, f.component)?
             } else {
-                // The bodies' display meshes, as before envelopes: a saved Bounding Solid builds
-                // the same box it always did.
                 let all = bodies.is_empty() && body_features.is_empty();
                 let resolved = if all { Vec::new() } else { resolve_body_inputs(doc, st, f, bodies, body_features, warning)? };
+                let bounded = if *placed {
+                    let (bounded, missing) = crate::envelope::placed_bodies(doc, st, f.component, (!all).then_some(&resolved))?;
+                    for name in missing {
+                        append_warning(warning, format!("`{name}` is missing and was skipped"));
+                    }
+                    bounded
+                } else {
+                    let read = st.bodies.iter().filter(|b| all || resolved.iter().any(|t| *t == b.name));
+                    read.map(|b| (b, crate::IDENTITY)).collect()
+                };
+                // The bodies' display meshes, as before envelopes: a saved Bounding Solid builds
+                // the same box it always did. Only a body that stands at a slant to the feature's
+                // axes is measured there, exactly: a box around its turned box would be too large.
                 let mut bb = solidcraft_geom::Aabb3::EMPTY;
-                for b in st.bodies.iter().filter(|b| all || resolved.iter().any(|t| *t == b.name)) {
-                    bb = bb.union(&b.mesh().bounds());
+                for (b, m) in bounded {
+                    bb = bb.union(&if crate::envelope::keeps_axes(&m) {
+                        b.mesh().bounds().image_bounds(|p| crate::apply_point(&m, p))
+                    } else {
+                        crate::envelope::placed_bounds(&b.body, &m)?
+                    });
                 }
                 bb
             };
@@ -47135,7 +47170,7 @@ fn rebuild_stopped(e: &DocError) -> bool {
         || crate::progress::cancelled()
 }
 
-fn body_world(doc: &Document, mb: &ModelBody) -> Mat {
+pub(crate) fn body_world(doc: &Document, mb: &ModelBody) -> Mat {
     let m = doc.component_transform(doc.model_body_component(mb));
     doc.model_body_offset(mb).map(|offset| crate::mat_mul(&m, offset)).unwrap_or(m)
 }

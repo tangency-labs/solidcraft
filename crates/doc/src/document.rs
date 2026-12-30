@@ -2774,6 +2774,12 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[walk(length = ["-X margin", "+X margin", "-Y margin", "+Y margin", "-Z margin", "+Z margin"])]
         margins: Option<[Expr; 6]>,
+        /// Bound the bodies where their parts stand, seen from the feature's component, each
+        /// further placement in `bodies` (`Block (Part:2)`) where it stands. Off in a feature
+        /// saved without it: its box is around the bodies as their own components have them, so a
+        /// box in an old design stays where it was.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        placed: bool,
     },
     /// A tube along a chain of sketch curves, or along a chain of a body's edges (solid, or
     /// hollow with a wall thickness).

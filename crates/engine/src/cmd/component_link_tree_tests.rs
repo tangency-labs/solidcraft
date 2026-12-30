@@ -3857,6 +3857,7 @@ fn an_envelope_of_a_kept_component_is_refused_before_anything_is_evaluated() {
         contents: true,
         margin: "0".into(),
         margins: None,
+        placed: false,
     };
     let default_name = s.doc.unique_name(kind.base_name());
     let (design, undo, recomputed) = (serde_json::to_string(&*s.doc).unwrap(), s.undo.len(), s.model.recomputed);

@@ -330,10 +330,13 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         // know which placement it is, and takes the model's name for it otherwise. The tool faces
         // an offset grows are found on the tools moved into the target's frame.
         "solid.combine" => &[("offset_faces", TargetPoints)],
+        // A box is around each body where its own occurrence puts it, as a combine's tools cut, so
+        // `bodies` keeps the names of further placements too.
+        "solid.bounding_solid" => &[],
         // Its cells are points in space, picked where the tools are shown: the feature keeps them
         // in the first tool's frame, so they move with that tool's part.
         "solid.boundary_fill" => &[("cells", TargetPoints), ("tools", Body)],
-        "solid.remove" | "solid.bounding_solid" | "material.assign" => &[("bodies", Body)],
+        "solid.remove" | "material.assign" => &[("bodies", Body)],
         _ => &[],
     }
 }
