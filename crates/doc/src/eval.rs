@@ -33134,19 +33134,6 @@ fn pattern_axis(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState,
     })
 }
 
-/// The angle from one instance of a circular pattern to the next, for `n` of them over `total`
-/// (radians): a full turn is shared by all of them, since its two ends are one place.
-fn circular_step(total: f64, n: usize) -> f64 {
-    let full = (total.abs() - std::f64::consts::TAU).abs() < 1e-9;
-    if full {
-        total / n as f64
-    } else if n > 1 {
-        total / (n - 1) as f64
-    } else {
-        0.0
-    }
-}
-
 fn source_pattern_transforms(
     doc: &Document,
     vals: &BTreeMap<String, Value>,
