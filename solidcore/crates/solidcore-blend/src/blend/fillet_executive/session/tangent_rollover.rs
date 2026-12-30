@@ -611,6 +611,8 @@ impl FilletSession<'_> {
             &mut false,
             LookFor::EdgeBesideRolled(side),
             alone,
+            // one side rolls over its seam already: never two sharp rims
+            false,
             tangency,
         )?;
         let as_closed = rolled
