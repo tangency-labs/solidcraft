@@ -223,7 +223,7 @@ impl PoleReadings {
 /// not compile, nor does a number that is not a single bit ([`Note::ALL`]). Notes last as long as
 /// one operation and are saved nowhere.
 ///
-/// Changes under way have taken numbers up to `1 << 25`: a new note takes `1 << 26` or above.
+/// Changes under way have taken numbers up to `1 << 27`: a new note takes `1 << 28` or above.
 #[derive(Clone, Copy, Debug)]
 #[repr(u32)]
 enum Note {
@@ -285,11 +285,14 @@ enum Note {
     WallsOwnCurve = 1 << 25,
     /// A piece of a thin band was read by its proof ([`ContactReadings::by_sectors`]).
     BandPiece = 1 << 26,
+    /// Two points were a little farther apart than their tolerances, or one farther off a surface
+    /// than its own ([`ContactReadings::points_by_tolerance`]).
+    PointPastTolerance = 1 << 27,
 }
 
 impl Note {
     /// Every note, for the check below: a new one is listed here too.
-    const ALL: [Self; 27] = [
+    const ALL: [Self; 28] = [
         Self::Coincident,
         Self::Touching,
         Self::Exact,
@@ -317,6 +320,7 @@ impl Note {
         Self::LineBeside,
         Self::WallsOwnCurve,
         Self::BandPiece,
+        Self::PointPastTolerance,
     ];
 }
 
@@ -479,6 +483,8 @@ pub struct ContactReadings {
     /// Whether a plane and a cylinder coincide only where one of the two faces lies along the
     /// other's surface all over ([`Self::along_all_over`]).
     all_over: bool,
+    /// ([`Self::points_by_tolerance`])
+    by_tolerance: bool,
     grazes: Grazes,
     meetings: Meetings,
     /// ([`Self::without_lines_beside`])
@@ -1352,6 +1358,38 @@ impl ContactReadings {
     }
 }
 
+/// Whether two points of the intersection on connected topology are one up to five times their
+/// summed tolerances apart, as upstream has it, or only within them, and whether a point farther
+/// off a split face's surface than its tolerance is on neither half, as upstream has it, or read
+/// at its foot (not upstream, tangency-labs/solidcraft#42578).
+impl ContactReadings {
+    /// These readings with two such points kept two and one off its surface read at its foot. They
+    /// note into the same record.
+    #[must_use]
+    pub fn points_by_tolerance(&self) -> Self {
+        Self {
+            by_tolerance: true,
+            ..self.clone()
+        }
+    }
+
+    /// Whether to read such points so ([`Self::points_by_tolerance`]). Asked only where there
+    /// may be one, and notes it.
+    pub(crate) fn reads_points_by_tolerance(&self) -> bool {
+        if !self.by_tolerance {
+            self.keep(Note::PointPastTolerance);
+        }
+        self.by_tolerance
+    }
+
+    /// Whether there was such a point, so an operation that failed with these may succeed with
+    /// [`Self::points_by_tolerance`].
+    #[must_use]
+    pub fn point_past_tolerance(&self) -> bool {
+        self.has(Note::PointPastTolerance)
+    }
+}
+
 /// On which knot spans a blend's stations take a spline face's derivatives from the differences
 /// of its control points, and not from the basis functions' derivatives (not upstream,
 /// tangency-labs/solidcraft#40024). The two differ in their last digits, and some blends build
@@ -1453,6 +1491,11 @@ pub struct Caches {
     /// false; clearing it changes no result, only speed. A [`RefCell`] and not shared: it
     /// is of the B-reps this kernel is working on. Typed by that layer, as [`Self::layer_memo`].
     pub(crate) face_outline_memo: RefCell<Option<Box<dyn std::any::Any + Send>>>,
+    /// Not upstream (tangency-labs/solidcraft#35333): the points that place the inner loops of a
+    /// face at each split of it (`topology::brep::loop_samples::LoopSamples`), in a slot of its
+    /// own as [`Self::face_outline_memo`]. Off when [`Kernel::memoize_curve_caches`] is false;
+    /// clearing it changes no result, only speed.
+    pub(crate) loop_samples_memo: RefCell<Option<Box<dyn std::any::Any + Send>>>,
     /// Not upstream (#33805): a memo a higher layer keeps through the kernel, typed by that
     /// layer (the offset's sampled nets, `offset::construction::sheets::SampledNetMemo`, which
     /// this base layer cannot name). Clearing it changes no result, only speed.
@@ -1481,6 +1524,12 @@ pub struct Caches {
     /// quantization rounding proportional to `S`; parallel-cylinder tangent membership
     /// accounts for that rounding rather than testing solely against shifted magnitude.
     pub(crate) origin_shift_scale: Cell<f64>,
+    /// Not upstream (tangency-labs/solidcraft#40674): where the origin of the frame a boolean
+    /// has moved its operands to lies in the model (the centre they were moved from;
+    /// `TemporaryBrepTransform::inverse_placement`), zero when they were not moved. What is
+    /// decided inside the boolean by a point's size is decided by its size in the model
+    /// ([`Kernel::size_in_model`]), as the check of the result reads it.
+    pub(crate) origin_shift_back: Cell<[f64; 3]>,
     /// Not upstream (tangency-labs/solidcore#3399): whether a UV trim built now that would
     /// raise its edge's tolerance is fitted again, tighter, before it does
     /// (`topology::edgeuse::p3::refit_raising_trim`). Set only while a boolean's cleanup tests
@@ -1596,11 +1645,13 @@ impl Default for Caches {
             station_memo: Arc::default(),
             crossing_memo: Arc::default(),
             face_outline_memo: RefCell::default(),
+            loop_samples_memo: RefCell::default(),
             layer_memo: Arc::default(),
             prove_lazy_trim_raise: true,
             sample_long_trim_raise: false,
             hold_trim_raise: Cell::new(false),
             origin_shift_scale: Cell::new(0.0),
+            origin_shift_back: Cell::new([0.0; 3]),
             refit_raising_trims: Cell::new(false),
             refit_loose_trims: Cell::new(false),
             trims_meet_at_vertex: false,
@@ -1632,6 +1683,7 @@ impl Caches {
             sample_long_trim_raise: self.sample_long_trim_raise,
             hold_trim_raise: Cell::new(self.hold_trim_raise.get()),
             origin_shift_scale: Cell::new(self.origin_shift_scale.get()),
+            origin_shift_back: Cell::new(self.origin_shift_back.get()),
             refit_raising_trims: Cell::new(self.refit_raising_trims.get()),
             refit_loose_trims: Cell::new(self.refit_loose_trims.get()),
             trims_meet_at_vertex: self.trims_meet_at_vertex,
@@ -1918,6 +1970,7 @@ pub struct WorkCounters {
     ssi_starts_skipped: Cell<u64>,
     ssi_starts_solved: Cell<u64>,
     loops_classified: Cell<u64>,
+    loop_samples: Cell<u64>,
     wall_body_copies: Cell<u64>,
     keep_feature_creases: Cell<u64>,
     keep_feature_edge_drops: Cell<u64>,
@@ -2070,6 +2123,13 @@ impl WorkCounters {
     #[must_use]
     pub fn loops_classified(&self) -> u64 {
         self.loops_classified.get()
+    }
+
+    /// Points worked out on the edges of inner loops, to tell which side of a face split each
+    /// loop lies on (tangency-labs/solidcraft#35333). Not the fork's.
+    #[must_use]
+    pub fn loop_samples(&self) -> u64 {
+        self.loop_samples.get()
     }
 
     /// Copies keep features makes of the body a feature's walls lie in (the sheet of
@@ -2250,8 +2310,8 @@ impl WorkCounters {
     }
 
     /// Copies of a whole B-rep that curve-on-face classifications run on
-    /// ([`crate::query::face::p2::curve_on_classify`]'s snapshot): one per classification
-    /// that starts without a shared snapshot. Each copy walks every entity of the B-rep.
+    /// ([`crate::query::face::p2::curve_on_classify`]'s snapshot), and that the seam checks
+    /// and loop bisectors before them run on: one for each start without a shared snapshot. Each copy walks every entity of the B-rep.
     /// Not the fork's.
     #[must_use]
     pub fn classification_snapshots(&self) -> u64 {
@@ -2953,6 +3013,7 @@ impl WorkCounters {
         self.ssi_starts_skipped.set(0);
         self.ssi_starts_solved.set(0);
         self.loops_classified.set(0);
+        self.loop_samples.set(0);
         self.wall_body_copies.set(0);
         self.keep_feature_creases.set(0);
         self.keep_feature_edge_drops.set(0);
@@ -3398,6 +3459,12 @@ impl WorkCounters {
             .set(self.loops_classified.get().saturating_add(1));
     }
 
+    /// Counts one point worked out on an inner loop's edge.
+    pub(crate) fn add_loop_sample(&self) {
+        self.loop_samples
+            .set(self.loop_samples.get().saturating_add(1));
+    }
+
     /// Counts one copy of a body keep features reads feature walls from.
     pub fn add_wall_body_copy(&self) {
         self.wall_body_copies
@@ -3569,6 +3636,7 @@ impl WorkCounters {
             ssi_starts_skipped,
             ssi_starts_solved,
             loops_classified,
+            loop_samples,
             wall_body_copies,
             keep_feature_creases,
             keep_feature_edge_drops,
@@ -3683,6 +3751,7 @@ impl WorkCounters {
             ssi_starts_skipped,
             ssi_starts_solved,
             loops_classified,
+            loop_samples,
             wall_body_copies,
             keep_feature_creases,
             keep_feature_edge_drops,
@@ -5349,6 +5418,15 @@ impl Kernel {
         self.caches.origin_shift_scale.get()
     }
 
+    /// Not upstream (tangency-labs/solidcraft#40674): the size (largest coordinate) of
+    /// `point` where it lies in the model: `point` itself, or, while a boolean has its
+    /// operands moved to the origin, the point moved back.
+    #[must_use]
+    pub(crate) fn size_in_model(&self, point: crate::geom::vector3d::Vec3) -> f64 {
+        let [x, y, z] = self.caches.origin_shift_back.get();
+        (point + crate::geom::vector3d::Vec3::new(x, y, z)).max_dimension()
+    }
+
     /// What the profiler recorded since the last call (feature `profile`;
     /// [`crate::profile::Profiler::take`]); the records then start afresh.
     #[cfg(feature = "profile")]
@@ -5500,6 +5578,17 @@ mod tests {
             alone[at] = true;
             assert_eq!(read(take), (vec![], alone));
         }
+    }
+
+    /// Only the first reading notes a point past its tolerance: a later try that reads such points
+    /// by their tolerances has nothing more to try.
+    #[test]
+    fn a_point_past_its_tolerance_is_noted_until_read_so() {
+        let first = ContactReadings::default();
+        assert!(first.points_by_tolerance().reads_points_by_tolerance());
+        assert!(!first.point_past_tolerance());
+        assert!(!first.reads_points_by_tolerance());
+        assert!(first.point_past_tolerance());
     }
 
     /// #42255: a doubt met while only asking is no doubt of the operation; one met before stays.

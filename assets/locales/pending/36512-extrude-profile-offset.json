@@ -1,0 +1,42 @@
+{
+  "en": {
+    "ui.profile_offset": "Profile Offset",
+    "ui.profile_offset_tip": "Moves every side of the profile by this before it is extruded, per side: outward when positive, into the material when negative. The sketch stays as drawn.\nOne sketch then makes a part and the pocket it goes into: 0.2 mm on the cut of a 10 mm circle makes a 10.4 mm hole."
+  },
+  "ar": {
+    "ui.profile_offset": "إزاحة المقطع",
+    "ui.profile_offset_tip": "يحرّك كل جانب من جوانب المقطع بهذه المسافة قبل بثقه، لكل جانب على حدة: إلى الخارج عندما تكون موجبة، وإلى داخل المادة عندما تكون سالبة. ويبقى الرسم التخطيطي كما هو.\nهكذا يصنع رسم تخطيطي واحد الجزء والجيب الذي يدخل فيه: ‏0.2 مم على قص دائرة قطرها 10 مم تعطي ثقبًا قطره 10.4 مم."
+  },
+  "de": {
+    "ui.profile_offset": "Profilversatz",
+    "ui.profile_offset_tip": "Verschiebt jede Seite des Profils vor der Extrusion um diesen Wert, je Seite: positiv nach außen, negativ in das Material hinein. Die Skizze bleibt, wie sie gezeichnet ist.\nSo ergibt eine Skizze ein Teil und die Tasche, in die es passt: 0,2 mm beim Ausschneiden eines 10-mm-Kreises ergeben ein 10,4-mm-Loch."
+  },
+  "es": {
+    "ui.profile_offset": "Desfase del perfil",
+    "ui.profile_offset_tip": "Desplaza cada lado del perfil esta distancia antes de extruirlo, por lado: hacia fuera si es positiva, hacia el material si es negativa. El boceto queda como se dibujó.\nAsí un solo boceto hace una pieza y la cavidad donde entra: 0,2 mm en el corte de un círculo de 10 mm dan un agujero de 10,4 mm."
+  },
+  "fr": {
+    "ui.profile_offset": "Décalage du profil",
+    "ui.profile_offset_tip": "Déplace chaque côté du profil de cette distance avant l'extrusion, par côté : vers l'extérieur si elle est positive, vers la matière si elle est négative. L'esquisse reste telle que dessinée.\nUne seule esquisse donne ainsi une pièce et la poche qui la reçoit : 0,2 mm sur l'enlèvement d'un cercle de 10 mm donnent un perçage de 10,4 mm."
+  },
+  "he": {
+    "ui.profile_offset": "היסט פרופיל",
+    "ui.profile_offset_tip": "מזיז כל צד של הפרופיל במרחק זה לפני השיחול, לכל צד: החוצה כשהערך חיובי, לתוך החומר כשהוא שלילי. השרטוט נשאר כפי שצויר.\nכך שרטוט אחד יוצר חלק ואת הכיס שאליו הוא נכנס: ‎0.2 מ״מ בחיתוך של עיגול בקוטר 10 מ״מ יוצרים חור בקוטר 10.4 מ״מ."
+  },
+  "ja": {
+    "ui.profile_offset": "プロファイルのオフセット",
+    "ui.profile_offset_tip": "押し出す前に、プロファイルの各辺をこの距離だけ移動します（片側あたり）。正の値は外側へ、負の値は材料の内側へ移動します。スケッチは描いたままです。\n1 つのスケッチで部品とそれが入るポケットを作れます。直径 10 mm の円の切り取りに 0.2 mm を指定すると、直径 10.4 mm の穴になります。"
+  },
+  "pl": {
+    "ui.profile_offset": "Odsunięcie profilu",
+    "ui.profile_offset_tip": "Przesuwa każdy bok profilu o tę odległość przed wyciągnięciem, na stronę: na zewnątrz, gdy jest dodatnia, w głąb materiału, gdy jest ujemna. Szkic zostaje taki, jak go narysowano.\nJeden szkic daje wtedy część i gniazdo, w które ona wchodzi: 0,2 mm przy wycięciu okręgu 10 mm daje otwór 10,4 mm."
+  },
+  "vi": {
+    "ui.profile_offset": "Độ lệch biên dạng",
+    "ui.profile_offset_tip": "Dịch mỗi cạnh của biên dạng một khoảng này trước khi đùn, tính cho mỗi bên: ra ngoài khi giá trị dương, vào trong vật liệu khi giá trị âm. Bản phác thảo giữ nguyên như đã vẽ.\nNhờ đó một bản phác thảo tạo ra cả chi tiết và hốc lắp nó: 0,2 mm khi cắt vòng tròn 10 mm cho lỗ 10,4 mm."
+  },
+  "zh": {
+    "ui.profile_offset": "轮廓偏移",
+    "ui.profile_offset_tip": "拉伸前将轮廓的每一条边移动此距离（按单边计算）：正值向外，负值向材料内。草图保持绘制时的样子。\n这样一个草图即可做出零件和与之配合的型腔：切除直径 10 mm 的圆时设为 0.2 mm，得到直径 10.4 mm 的孔。"
+  }
+}
