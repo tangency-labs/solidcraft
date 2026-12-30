@@ -175,6 +175,20 @@ impl EdgeCurve {
     pub fn kind(&self) -> EdgeCurveKind {
         EdgeCurveKind::from_held(self.0.kind())
     }
+
+    /// The point of a curved edge that lies farthest along a direction, where the curve turns back
+    /// along it: this build has no kernel to find it.
+    #[must_use]
+    pub fn farthest_turn(&self, _way: Vec3) -> Option<Vec3> {
+        unanswered("farthest_turn", None)
+    }
+
+    /// Which of the curve's two turns along a direction is the one picked along another: this
+    /// build has no kernel to tell.
+    #[must_use]
+    pub fn turn_side(&self, _way: Vec3, _picked: Vec3) -> Option<std::cmp::Ordering> {
+        unanswered("turn_side", None)
+    }
 }
 
 impl Body {

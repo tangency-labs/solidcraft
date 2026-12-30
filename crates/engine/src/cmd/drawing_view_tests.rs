@@ -3801,6 +3801,80 @@ fn two_views_one_posed_draw_differently_and_both_come_back() {
     assert!((height(&mut opened, posed) - 20.0).abs() < 1e-6);
 }
 
+/// The position of view `id` and its overlays, each as the first joint's saved values: none for the
+/// design's position.
+fn posed(s: &Session, id: u64) -> (Vec<f64>, Vec<Vec<f64>>) {
+    let values = |pose: &Pose| if let Pose::Joints(joints) = pose { joints[0].values.clone() } else { Vec::new() };
+    let set = saved(s, id).settings;
+    (set.pose.as_ref().map(values).unwrap_or_default(), set.overlays.iter().flat_map(|o| o.iter()).map(values).collect())
+}
+
+/// A joint's type changes and the view's position means what it meant: the leaf turned up stays up
+/// on the cylindrical joint and does not become a slide, and the slide goes on as the slider's
+/// (#44105). A turn the slider has not got is named in the reply. Undo gives it back and Redo takes
+/// it again, though a drawing keeps its own history.
+#[test]
+fn a_views_position_follows_its_joints_type() {
+    let (mut s, view, _) = hinge_pair();
+    let (up, half) = (std::f64::consts::FRAC_PI_2, std::f64::consts::FRAC_PI_4);
+    let drawing = s.drawing("test").unwrap().name.clone();
+    edit_view(&mut s, view, json!({"pose": [{"joint": "Hinge", "values": [90]}]}));
+    let reply = in_the_model(&mut s, "joint.edit", json!({"joint": "Hinge", "type": "cylindrical"}));
+    assert!(reply.get("warnings").is_none(), "{reply}");
+    assert_eq!(posed(&s, view).0, [up, 0.0]);
+    assert!((height(&mut s, view) - 20.0).abs() < 1e-6, "the leaf still stands up");
+    in_the_model(&mut s, "edit.undo", json!({}));
+    assert_eq!(posed(&s, view).0, [up]);
+    in_the_model(&mut s, "edit.redo", json!({}));
+    assert_eq!(posed(&s, view).0, [up, 0.0]);
+
+    let overlays = json!(["designed", [{"joint": "Hinge", "values": [45, 10]}]]);
+    edit_view(&mut s, view, json!({"pose": [{"joint": "Hinge", "values": [90, 20]}], "overlays": overlays}));
+    let both = (vec![up, 20.0], vec![vec![], vec![half, 10.0]]);
+    let slid = (vec![20.0], vec![vec![], vec![10.0]]);
+    let reply = in_the_model(&mut s, "joint.edit", json!({"joint": "Hinge", "type": "slider"}));
+    let lines = ["position", "overlay"]
+        .map(|place| format!("drawing {drawing}, view Top: the angle of Hinge in its {place} is dropped, as the joint is now slider"));
+    assert_eq!(reply["warnings"], json!(lines), "{reply}");
+    assert_eq!(posed(&s, view), slid);
+    in_the_model(&mut s, "edit.undo", json!({}));
+    assert_eq!(posed(&s, view), both, "Undo gives back the turn the slider has not got");
+    in_the_model(&mut s, "edit.redo", json!({}));
+    assert_eq!(posed(&s, view), slid);
+}
+
+/// A view whose position has nothing the joint's new type knows draws the design's, and an overlay
+/// goes: the reply says both. A step of the drawing undone after the change gives the position it
+/// had as the joint now reads it.
+#[test]
+fn a_position_with_nothing_left_is_the_designs_and_a_drawings_undo_reads_the_new_type() {
+    let (mut s, view, _) = hinge_pair();
+    let up = std::f64::consts::FRAC_PI_2;
+    let drawing = s.drawing("test").unwrap().name.clone();
+    edit_view(&mut s, view, json!({"pose": [{"joint": "Hinge", "values": [90]}], "overlays": [[{"joint": "Hinge", "values": [0]}]]}));
+    let before = saved(&s, view).settings;
+    let reply = in_the_model(&mut s, "joint.edit", json!({"joint": "Hinge", "type": "slider"}));
+    let lost = "is dropped, as the joint is now slider";
+    let lines = [
+        format!("drawing {drawing}, view Top: the angle of Hinge in its position {lost}; the view now draws the design's position"),
+        format!("drawing {drawing}, view Top: the angle of Hinge in its overlay {lost}; the overlay is gone"),
+    ];
+    assert_eq!(reply["warnings"], json!(lines), "{reply}");
+    let now = saved(&s, view).settings;
+    assert_eq!((now.pose.clone(), now.overlays.as_deref().map(<[Pose]>::len)), (Some(Pose::Designed), Some(0)));
+    assert!((height(&mut s, view) - 40.0).abs() < 1e-6, "the leaf lies flat, as in the design");
+    in_the_model(&mut s, "edit.undo", json!({}));
+    assert_eq!(saved(&s, view).settings, before);
+
+    edit_view(&mut s, view, json!({"scale": "1:2"}));
+    in_the_model(&mut s, "joint.edit", json!({"joint": "Hinge", "type": "cylindrical"}));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(saved(&s, view).settings.scale, before.scale, "the drawing's step is undone");
+    assert_eq!(posed(&s, view), (vec![up, 0.0], vec![vec![0.0, 0.0]]), "in the joint's type of now");
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(posed(&s, view).0, [up, 0.0]);
+}
+
 /// An overlay grows its view's boundary to hold the parts it draws (#13048): the hinge turned up is
 /// 20 mm tall on its sheet, 40 with an overlay of the design's placement. Inspect says what each
 /// overlay draws; a projected view follows its parent's overlays until it sets its own, `[]` too.
@@ -8153,6 +8227,48 @@ fn a_large_flange_at_full_size_is_hatched_within_the_hatchers_budget() {
     let (set, hatches) = drawn_hatches(&s, cut);
     let flange = hatch_of(&set, &hatches, "Flange");
     assert!(!flange.filled && flange.strokes.len() > 1000, "{} strokes", flange.strokes.len());
+}
+
+/// A thin dome, 180 mm across, 60 mm high and 10 mm thick, turned from two splines of `degree`.
+fn spline_dome(degree: u8) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "S"}));
+    run(&mut s, "sketch.spline.control_point", json!({"points": [[0, 60], [50, 60], [90, 40], [90, 0]], "degree": degree}));
+    run(&mut s, "sketch.line", json!({"points": [[90, 0], [80, 0]]}));
+    run(&mut s, "sketch.spline.control_point", json!({"points": [[80, 0], [80, 34], [44, 50], [0, 50]], "degree": degree}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 50], [0, 60]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let revolve = json!({"sketch": "S", "profiles": "all", "axis": "Z", "angle": "360 deg", "operation": "new", "body_name": "Dome"});
+    run(&mut s, "solid.revolve", revolve);
+    s
+}
+
+/// #39111: a section through a body turned from splines is hatched. Its outline comes as thousands of
+/// sampled points, which used up the hatcher's budget. Each line still ends on the outline.
+#[test]
+fn a_section_through_a_spline_dome_is_hatched_up_to_its_outline() {
+    use crate::drawing_view::FLATTEN_MM;
+    for (degree, scale) in [(3, "1:2"), (3, "1:1"), (2, "1:1")] {
+        let (mut s, cut) = front_section(spline_dome(degree), &[[0.0, -80.0], [0.0, 20.0]]);
+        edit_view(&mut s, cut, json!({"scale": scale}));
+        let (set, hatches) = drawn_hatches(&s, cut);
+        let dome = hatch_of(&set, &hatches, "Dome");
+        assert!(!dome.filled && dome.strokes.len() > 30, "degree {degree} at {scale}: {} strokes", dome.strokes.len());
+        assert_hatching_inside(dome);
+        for p in dome.strokes.iter().map(stroke_ends).flat_map(|(a, b)| [a, b]) {
+            let off = off_outline(p, &dome.regions);
+            assert!(off <= FLATTEN_MM + 1e-9, "degree {degree} at {scale}: a hatch line ends {off} mm off the outline at {p:?}");
+        }
+        // Its wall is too thin for the spacing at 1:10: filled, or hatched where the section asks for it.
+        edit_view(&mut s, cut, json!({"scale": "1:10"}));
+        let (set, hatches) = drawn_hatches(&s, cut);
+        assert!(hatch_of(&set, &hatches, "Dome").filled, "degree {degree}: a thin wall is filled");
+        edit_view(&mut s, cut, json!({"hatch_thin_faces": true}));
+        let (set, hatches) = drawn_hatches(&s, cut);
+        let dome = hatch_of(&set, &hatches, "Dome");
+        assert!(!dome.filled && !dome.strokes.is_empty(), "degree {degree}: a thin wall is hatched on request");
+        assert_hatching_inside(dome);
+    }
 }
 
 /// Every hatch line of the 100 mm flange ends on its cut face's true outline, to within the

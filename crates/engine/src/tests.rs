@@ -3500,6 +3500,7 @@ mod offset_over_a_piece_saved;
 mod offset_over_features;
 mod offset_part_turn_saved;
 mod offset_part_turn_twice;
+mod offset_pieces_that_touch;
 mod offset_side_beside_foot_round;
 mod offset_two_bosses_saved;
 mod old_body_picks_saved;
@@ -3541,6 +3542,7 @@ mod round_over_two_holes_saved;
 mod round_past_slanted_wall_saved;
 mod round_under_taller_wall_saved;
 mod rounded_boxes_join;
+mod rounded_end_shell_saved;
 mod rounded_loft_face;
 mod rounds_at_chamfer_size_saved;
 mod rounds_in_turns_left_sharp_saved;
@@ -15849,8 +15851,9 @@ fn a_shell_outward_saved_without_a_wall_by_0_74_0_says_so_when_opened() {
 
 /// #42230: `shell-opening-0.75.0.sc`, saved by SolidCraft 0.75.0, holds two Shells to the outside: a
 /// slotted block whose slot wall was opened, cut 30 mm high where the slot's floor has its wall, and a
-/// block whose rounded edge was opened, which the walls closed. Both open and stay as saved, and say so:
-/// the first comes out differently now, the second is refused. Undo shows the first with the whole wall.
+/// block whose rounded edge was opened, which the walls closed. Both open and stay as saved, and say that
+/// they come out differently now. Undo shows them as built again: the first with the whole wall, the
+/// second open at its round (#42675).
 #[test]
 fn shells_with_an_opening_saved_by_0_75_0_open_as_saved_and_say_so() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/shell-opening-0.75.0.sc");
@@ -15865,7 +15868,7 @@ fn shells_with_an_opening_saved_by_0_75_0_open_as_saved_and_say_so() {
         assert!(rel(got, saved) < 1e-6, "{name} as saved: {got}");
     }
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("Slot came out differently") && said.contains("Round Shell can't be rebuilt"), "{said}");
+    assert!(said.contains("Slot came out differently") && said.contains("Round came out differently"), "{said}");
     for (name, saved) in [("Slot", 132_732.0), ("Round", 59_341.671_894)] {
         let got = volume(&mut s, name);
         assert!(rel(got, saved) < 1e-6, "{name} kept: {got}");
@@ -17394,6 +17397,35 @@ fn combine_cut_offset_round_grows_a_slotted_tool_by_a_hair() {
     let grown = 216.0 + 252.0 * d + (24.0 * PI - 12.0) * d * d;
     let v = solidcraft_kernel::measure(&s.model.state().body("BIG").unwrap().body).unwrap().volume;
     assert!((v - (216_000.0 - grown)).abs() < 1e-3, "{v} against {}", 216_000.0 - grown);
+}
+
+/// #39494: a tool of 24 x 14 x 3 mm shrunk with round edges by less than half its thickness cuts
+/// what is left of it, (24 - 2d)(14 - 2d)(3 - 2d). By half or more nothing is left: the cut is
+/// refused, names the tool, and leaves the block whole, where 1.8 mm cut a 20.4 x 10.4 x 0.6
+/// pocket and 3 mm an 18 x 8 x 3 one.
+#[test]
+fn combine_cut_offset_past_the_tools_middle_is_refused() {
+    let blocks = || {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [-30, -25, -15], "length": 60, "width": 50, "height": 30, "body_name": "Block"}));
+        run(&mut s, "solid.box", json!({"corner": [-12, -7, -1.5], "length": 24, "width": 14, "height": 3, "body_name": "Tool"}));
+        s
+    };
+    let cut = |d: f64| json!({"target": "Block", "tools": ["Tool"], "operation": "cut", "offset": -d, "offset_edges": "round"});
+    let block = |s: &Session| solidcraft_kernel::measure(&s.model.state().body("Block").unwrap().body).unwrap().volume;
+    for d in [0.5, 1.4, 1.49] {
+        let mut s = blocks();
+        run(&mut s, "solid.combine", cut(d));
+        let left = (24.0 - 2.0 * d) * (14.0 - 2.0 * d) * (3.0 - 2.0 * d);
+        assert!(rel(block(&s), 90_000.0 - left) < 1e-9, "{d}: {}", block(&s));
+    }
+    for d in [1.51, 1.8, 2.3, 3.0] {
+        let mut s = blocks();
+        let said = s.execute("solid.combine", &cut(d)).expect_err("nothing is left of the tool").to_string();
+        assert!(said.contains("`Tool`") && said.contains("nothing is left of the body"), "{d}: {said}");
+        assert!(rel(block(&s), 90_000.0) < 1e-12, "{d}: {}", block(&s));
+        assert_eq!(s.doc.features.len(), 2, "{d}: nothing was added");
+    }
 }
 
 /// Regression for #34848: when `solid.combine` cuts with a clearance offset whose grown tool body
@@ -22971,6 +23003,7 @@ fn repeating_a_setting_command_with_the_same_values_adds_no_undo_step() {
         ("body.print_face", json!({"body": "Block", "point": [5, 5, 10]})),
         ("contact.enable_sets", json!({"enabled": false})),
         ("component.rename", json!({"component": "Part", "name": "Part"})),
+        ("occurrence.rename", json!({"occurrence": "Part:1", "name": "Part:1"})),
         ("joint.drive", json!({"joint": "Hinge", "value": 90})),
         ("joint.limits", json!({"joint": "Hinge", "min": 10, "max": 200})),
         ("joint.edit", json!({"joint": "Hinge", "flip": false})),

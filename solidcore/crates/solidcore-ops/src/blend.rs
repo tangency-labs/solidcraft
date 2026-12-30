@@ -77,6 +77,7 @@ use solidcore::blend::contact_crossings::{
     SeamSplit as Split,
 };
 use solidcore::blend::definition_check::{BlendFaceKind, BlendFaceLog, MadeBlendFace};
+use solidcore::blend::fillet_executive::api::fillet_edges;
 use solidcore::blend::fillet_executive::p3::{
     ErrorInfo, FitKind as KernelFit, FitSize as KernelFitSize, NoRoomReason,
 };
@@ -152,6 +153,7 @@ mod fill_to_mitre;
 mod flared_mouths;
 mod past_opening;
 mod past_voids;
+mod recess_rim;
 mod resize;
 mod rim_cone;
 mod rim_round;
@@ -8018,6 +8020,44 @@ fn blend_routes(
                 Ok(None) | Err(_) => {
                     crate::session::note_back(note);
                     Err(failed)
+                }
+            }
+        }
+        other => other,
+    };
+    let blended = match blended {
+        // (not upstream, tangency-labs/solidcraft#42295) rounds of a recess's rim with no room on
+        // the flat face beside an edge, or no corner between them: where the recess is convex
+        // and its walls are flat, each edge's round alone on a block cut straight along it, the
+        // blocks joined ([`recess_rim::rounded_side_by_side`])
+        Err(refused)
+            if kind == Blend::Round
+                && in_turn == InTurn::No
+                && corners == Corners::Filled
+                && setbacks.is_empty()
+                && one_radius(kind, &each)
+                && !any_swept(turn, edge_turns)
+                && (corner_not_computed(&refused)
+                    || matches!(refused, Error::NoRoom | Error::TooLarge { .. })) =>
+        {
+            let note = crate::session::note();
+            let size = each.first().copied().unwrap_or_default();
+            match crate::attempts::run_opt("ops.blend.recess_rim", || {
+                recess_rim::rounded_side_by_side(body, order, edges, size, options)
+            }) {
+                Ok(Some(made)) => {
+                    return Ok(Blended {
+                        dropped: vec![false; edges.len()],
+                        holes: Vec::new(),
+                        made,
+                    });
+                }
+                Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+                    return Err(e);
+                }
+                Ok(None) | Err(_) => {
+                    crate::session::note_back(note);
+                    Err(refused)
                 }
             }
         }
@@ -16105,6 +16145,46 @@ pub fn fillet_two_distances(
     })
 }
 
+/// Record edges `edges` of `body`, taken through `order`, rounded by `radius` with sections that
+/// meet their faces to contact order `order_of_contact` (2, 3 or 4 for G2, G3 and G4). `fullness`
+/// is the section's thumbweight, below 1; `None` takes off at every station the area the ball's
+/// circle does.
+///
+/// An application offers its users no order above G2, by [`blend`] with [`Blend::Curvature`], and
+/// is not to offer one by this: it is here so that what reads and writes such rounds, which other
+/// systems make, can be tested on them.
+///
+/// # Errors
+/// [`Error::Argument`] for no edge, an index past the edges or given twice, a radius that is not a
+/// size, another order, or a fullness not finite or not below 1; the refusals of the kernel's
+/// fillet; those of the result contract ([`Contract::Closed`]). The body is then as it was.
+pub fn fillet_smooth_ordered(
+    body: &Body,
+    order: &crate::Order,
+    edges: &[usize],
+    radius: f64,
+    order_of_contact: u32,
+    fullness: Option<f64>,
+) -> Result<()> {
+    let fuller = |w: f64| w.is_finite() && w < 1.0;
+    if edges.is_empty()
+        || !size_ok(radius)
+        || !(2..=4).contains(&order_of_contact)
+        || !fullness.is_none_or(fuller)
+    {
+        return Err(Error::Argument);
+    }
+    let picked = each_once(&order.edges, edges)?;
+    let contract = Contract::Closed;
+    with_body("fillet_smooth", body, |k, b| {
+        let expect = blend_expect(k, b, contract)?;
+        // the kernel's blend-curve section, and its equal-area thumbweight by name
+        let weight = fullness.unwrap_or(GN_THUMBWEIGHT_EQUAL_AREA);
+        fillet_edges(k, b, &picked, radius, 2, order_of_contact, weight)?;
+        done(k, b, expect, contract)
+    })?
+}
+
 /// The face each of `picked` has its first distance along, as `along` names it: by index
 /// through `order`'s faces (or `b`'s own face order), or the one of the edge's faces that faces
 /// the direction most (the first where both face it alike), kept on one side along each
@@ -16418,7 +16498,13 @@ fn chamfer_sides_impl_in(
 /// ([`with_estimated_sizes`]): two runs more for each size would make a refusal wait for its answer,
 /// and a size named is still one that builds. And they are left out where this is not `first_asked`:
 /// the same chamfer asked again after a refusal, to be cut off by an open run of walls
-/// ([`BlendOptions::square_wall_runs`]), at which they were refused before. Where they are refused,
+/// ([`BlendOptions::square_wall_runs`]), at which they were refused before. Then once
+/// with the corners solved from their own stations ([`with_corner_stations`], solidcraft#39098): the
+/// foot of a leaning loft closes that way whichever edge comes first. A chamfer that built only
+/// with one offset can so keep its setback; what the runs before build is built as it was. It is
+/// left out for a size only tried and where this is not `first_asked`, as those before it, but not
+/// where no trace was led astray: a corner is no trace. It is refused where it ends on another edge
+/// that the same two faces meet along. Where they are refused,
 /// the rest goes as if none of these had run. [`with_rim_chamfers`] leaves out `round_the_rim` or
 /// all the others.
 ///
@@ -16427,6 +16513,7 @@ fn chamfer_sides_impl_in(
 /// Refused, they leave it standing, and are not run again. For a size only tried to see what fits it
 /// stands at once: the size named builds, and asked for itself it is built as here.
 ///
+/// [`with_corner_stations`]: solidcore::blend::fillet_executive::session::with_corner_stations
 /// [`watching_traces_past_the_edge`]: solidcore::blend::fillet_executive::session::watching_traces_past_the_edge
 fn held_or_one_offset<T>(
     body: &Body,
@@ -16436,7 +16523,7 @@ fn held_or_one_offset<T>(
 ) -> Result<T> {
     use solidcore::blend::fillet_executive::session::{
         noting_narrow_rims, open_chains_held_stationwise, watching_traces_past_the_edge,
-        with_open_chains_one_offset, with_traces_ending_at_the_edge,
+        with_corner_stations, with_open_chains_one_offset, with_traces_ending_at_the_edge,
     };
     // a refused attempt's narrow widths are not the result's: each attempt keeps its own only
     // where it builds
@@ -16562,6 +16649,24 @@ fn held_or_one_offset<T>(
     if past_the_edge && first_asked && !estimated_sizes() {
         if let Some(built) = ended(seam_to_clear)? {
             return Ok(built);
+        }
+    }
+    // (solidcraft#39098) the setback held, with the corners solved from their own stations. One that
+    // ends on another edge the same two faces meet along is refused: `again` is asked as before
+    if first_asked && !estimated_sizes() {
+        let (made, elsewhere) = crate::body::refusing_ends_elsewhere(body, edits, || {
+            crate::attempts::run("ops.blend.chamfer_corner_stations", || {
+                crate::body::expecting_unchanged(body, edits, || with_corner_stations(attempt))
+            })
+        });
+        match made {
+            Ok(built) => return Ok(built),
+            Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+            Err(e @ Error::ChangedMeanwhile) if !elsewhere => return Err(e),
+            Err(_) => {
+                crate::session::note_back(note);
+                crate::session::code_back(code);
+            }
         }
     }
     match refused {

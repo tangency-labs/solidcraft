@@ -4233,7 +4233,7 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                     continue;
                 }
                 if app.dialog.is_some() || app.pending_feature_edit.is_some() {
-                    crate::dialogs::cancel(app);
+                    crate::dialogs::escape(app);
                 } else if crate::thickness_job::cancel(app) {
                     // A Thickness analysis measuring beside the window stops (T-4815), once
                     // nothing in front takes the press; the bodies it measured stay coloured.
@@ -5210,6 +5210,8 @@ mod header_report_tests {
             run_file_row(&mut h.app, "file.export_sdf");
             let Some(crate::dialogs::Kind::SdfExport(shown)) = h.app.dialog.as_ref().map(|d| d.kind.clone()) else { panic!("no SDF dialog") };
             assert!(shown.gravity && shown.mesh_paths == 0 && !shown.simple_collisions, "{shown:?}");
+            // The panel is headed by File > Export SDF Model, not by File > Export.
+            assert_eq!(h.app.dialog.as_ref().and_then(|d| d.command()), Some("file.export_sdf"));
             h.app.dialog = None;
             crate::dialogs_sdf::run(&mut h.app, &form).unwrap();
             h.frames(3);

@@ -16,6 +16,7 @@ fn recent_step_lookups_survive_more_than_four_live_imports() {
             tree: Vec::new(),
             warnings: Vec::new(),
             report: ImportReport::default(),
+            step_tasks: Vec::new(),
             representations: Vec::new(),
             schema: String::new(),
             system: String::new(),
@@ -4820,6 +4821,209 @@ fn shaped_block(unit: &str, shapes: &[&str]) -> String {
                 shapes.concat()
             ),
         )
+}
+
+/// The two equal bores are 20 mm apart. Their occurrence records have the same kind
+/// and diameter. Only the second is a target, by reference through its property.
+#[test]
+fn step_tasks_follow_only_the_second_hole_and_keep_the_inspection_return() {
+    use crate::step_out::{Ap242Edition, ExportBody, StepHeader, step_export_bodies};
+    let mut plate = box_solid(Vec3::ZERO, Vec3::new(40.0, 20.0, 5.0)).unwrap();
+    for x in [10.0, 30.0] {
+        let cutter = cylinder(Vec3::new(x, 10.0, -1.0), Vec3::Z, 2.0, 7.0).unwrap();
+        plate = boolean(&plate, &cutter, BoolOp::Cut).unwrap().unwrap();
+    }
+    let header = StepHeader { edition: Ap242Edition::Fourth, ..Default::default() };
+    let file = step_export_bodies(&[ExportBody { body: &plate, name: "Plate".into(), color: None }], &header).unwrap();
+    let ex = p21::parse(&file).unwrap();
+    let shape = ex.entities.iter().find(|(_, e)| e.name() == "PRODUCT_DEFINITION_SHAPE").unwrap().0;
+    let context = ex.entities.iter().find(|(_, e)| e.has("GEOMETRIC_REPRESENTATION_CONTEXT")).unwrap().0;
+    let records = format!(
+        "#90000=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));
+#90001=POSITIVE_LENGTH_MEASURE_WITH_UNIT(POSITIVE_LENGTH_MEASURE(4.),#90000);
+#90002=CARTESIAN_POINT('',(10.,10.,5.));
+#90003=CARTESIAN_POINT('',(30.,10.,5.));
+#90004=AXIS2_PLACEMENT_3D('',#90002,$,$);
+#90005=AXIS2_PLACEMENT_3D('',#90003,$,$);
+#90006=SHAPE_REPRESENTATION('',(#90004),#{context});
+#90007=SHAPE_REPRESENTATION('',(#90005),#{context});
+#90008=BASIC_ROUND_HOLE('Bore',$,$,$,#90001,$,#90006,.T.);
+#90009=BASIC_ROUND_HOLE('Bore',$,$,$,#90001,$,#90007,.T.);
+#90010=BASIC_ROUND_HOLE_OCCURRENCE('H1',$,#{shape},.T.,#90008);
+#90011=BASIC_ROUND_HOLE_OCCURRENCE('H2',$,#{shape},.T.,#90009);
+#90012=PROPERTY_DEFINITION('hole',$,#90011);
+#90013=ACTION_METHOD_ROLE('target',$);
+#90014=APPLIED_ACTION_METHOD_ASSIGNMENT(#90101,#90013,(#90012));
+{INSPECTION}"
+    );
+    let read = |s: &str| step_import(&file.replacen("DATA;", &format!("DATA;\n{s}\n"), 1)).unwrap();
+    let imp = read(&records);
+    let rows = &imp.step_tasks;
+    let kept = super::store::encode(&imp).unwrap();
+    assert_eq!(super::store::decode(&kept).unwrap().step_tasks, *rows);
+    assert_eq!(super::store::decode_serial(&kept).unwrap().step_tasks, *rows);
+    assert_eq!(rows.iter().filter(|r| r.kind == "TASK_STEP").count(), 4);
+    assert_eq!(rows.iter().filter(|r| r.kind == "DECISION_POINT").count(), 1);
+    assert!(rows.iter().all(|r| r.issues.is_empty()), "{rows:?}");
+    let row = |id| rows.iter().find(|r| r.id == id).unwrap();
+    assert_eq!(row(90014).references["assigned_action_method"], [90101]);
+    assert_eq!(row(90014).references["items"], [90012]);
+    assert_eq!(row(90012).references["definition"], [90011]);
+    assert_eq!(row(90011).text["name"], "H2");
+    assert!(!rows.iter().any(|r| r.id == 90010));
+    assert_eq!(row(90120).references["applicable_relationships"], [90112]);
+    assert_eq!(row(90121).references["applicable_relationships"], [90113]);
+    assert_eq!(row(90120).text["condition_description"], "pass");
+    assert_eq!(row(90121).text["condition_description"], "fail");
+    assert_eq!(row(90115).cycle.as_deref(), Some("loop_return"));
+    assert_eq!(rows.iter().filter(|r| r.cycle.is_some()).count(), 1);
+    assert_eq!(row(90130).text["name"], "Rework B");
+    assert_eq!(row(90132).references["relating_method"], [90104]);
+    assert_eq!(row(90132).references["related_method"], [90130]);
+    assert_eq!(row(90133).references["relating_method"], [90130]);
+    assert_eq!(row(90133).references["related_method"], [90131]);
+    assert_eq!(row(90131).kind, "PROCESS_OPERATION");
+    assert_eq!(read(&records.lines().rev().collect::<Vec<_>>().join("\n")).step_tasks, *rows);
+    let missing = read(&records.replace("#90012=PROPERTY_DEFINITION('hole',$,#90011)", "#90012=PROPERTY_DEFINITION('hole',$,#99999)"));
+    assert_eq!(missing.bodies.len(), 1);
+    assert!(missing.step_tasks.iter().any(|r| r.id == 90012 && r.issues.iter().any(|s| s.contains("#99999"))));
+    assert!(!missing.step_tasks.iter().any(|r| r.id == 90010 || r.id == 90011));
+}
+
+// Four steps. The decision and the loop control are separate records, not extra operations.
+const INSPECTION: &str = "#90101=TASK_STEP('Drill',$,'','');
+#90102=TASK_STEP('Check',$,'','');
+#90103=TASK_STEP('Finish',$,'','');
+#90104=TASK_STEP('Rework',$,'','');
+#90105=DECISION_POINT('Result',$,'',*,*);
+#90106=LOOPING_ELEMENT('Repeat check',$,'','');
+#90110=TASK_ELEMENT_RELATIONSHIP('next',$,#90101,#90102);
+#90111=TASK_ELEMENT_RELATIONSHIP('next',$,#90102,#90105);
+#90112=TASK_ELEMENT_RELATIONSHIP('outcome',$,#90105,#90103);
+#90113=TASK_ELEMENT_RELATIONSHIP('outcome',$,#90105,#90104);
+#90114=TASK_ELEMENT_RELATIONSHIP('repeat',$,#90104,#90106);
+#90115=TASK_ELEMENT_RELATIONSHIP('next',$,#90106,#90102);
+#90120=RELATIONSHIP_CONDITION('result',(#90112),'pass');
+#90121=RELATIONSHIP_CONDITION('result',(#90113),'fail');
+#90130=TASK_METHOD_VERSION('Rework B',$,'','');
+#90131=PROCESS_OPERATION('Finishing stage',$,'','');
+#90132=ACTION_METHOD_RELATIONSHIP('uses',$,#90104,#90130);
+#90133=ACTION_METHOD_RELATIONSHIP('stage',$,#90130,#90131);";
+
+fn task_file(records: &str) -> String {
+    shaped_block(MILLIMETRES, &[EXACT, records]).replace("10303 442 1 1 4", "10303 442 7 1 4")
+}
+
+#[test]
+fn step_tasks_report_cycles_broken_branches_and_older_editions_without_losing_the_part() {
+    // A real loop does not excuse a different cycle sharing one of its steps.
+    let mixed = task_file(&format!("{INSPECTION}\n#90140=TASK_ELEMENT_RELATIONSHIP('back',$,#90102,#90101);"));
+    let imp = step_import(&mixed).unwrap();
+    let cycles: Vec<_> = imp.step_tasks.iter().filter_map(|r| r.cycle.as_ref().map(|c| (r.id, c.as_str()))).collect();
+    assert_eq!(cycles, [(90110, "unmarked"), (90115, "loop_return"), (90140, "unmarked")]);
+    for (from, to, affected) in [
+        ("#90105,#90103", "#90105,#99999", 90112),
+        ("(#90113),'fail'", "(#90113),$", 90121),
+        ("(#90113),'fail'", "(#90113),'  '", 90113),
+        ("LOOPING_ELEMENT", "TASK_STEP", 90115),
+    ] {
+        let imp = step_import(&task_file(&INSPECTION.replace(from, to))).unwrap();
+        assert_eq!(imp.bodies.len(), 1);
+        assert!(imp.step_tasks.iter().any(|r| r.id == affected && !r.issues.is_empty()));
+        assert!(imp.step_tasks.iter().any(|r| r.id == 90131 && r.kind == "PROCESS_OPERATION"));
+        assert!(imp.warnings.iter().any(|w| w.contains("work instructions")));
+    }
+    let older = step_import(&mixed.replace("10303 442 7 1 4", "10303 442 4 1 4")).unwrap();
+    assert_eq!(older.bodies.len(), 1);
+    assert!(older.step_tasks.is_empty());
+    assert!(older.warnings.iter().any(|w| w.contains("require AP242 Edition 4")));
+}
+
+#[test]
+fn step_tasks_diagnose_a_task_after_the_first_record_of_a_complex_instance() {
+    let records = "#90001=(ACTION_METHOD('Check',$,'','')TASK_ELEMENT()TASK_STEP());";
+    let imp = step_import(&task_file(records)).unwrap();
+    assert_eq!(imp.bodies.len(), 1);
+    assert_eq!(imp.step_tasks.len(), 1);
+    let task = &imp.step_tasks[0];
+    assert_eq!((task.id, task.kind.as_str()), (90001, "TASK_STEP"));
+    assert_eq!(task.issues, ["complex task record not interpreted"]);
+    assert!(task.text.is_empty() && task.references.is_empty());
+    assert!(imp.warnings.iter().any(|w| w.contains("work instructions")));
+
+    // A reference can still identify the task without interpreting the instruction.
+    let linked = format!("{records}\n#90002=ACTION_METHOD_ROLE('target',$);\n#90003=APPLIED_ACTION_METHOD_ASSIGNMENT(#90001,#90002,(#50));");
+    let imp = step_import(&task_file(&linked)).unwrap();
+    let assignment = imp.step_tasks.iter().find(|r| r.id == 90003).unwrap();
+    assert_eq!(assignment.references["assigned_action_method"], [90001]);
+    assert!(assignment.issues.is_empty());
+}
+
+#[test]
+fn step_tasks_omit_an_ambiguous_or_excessive_graph_without_losing_geometry() {
+    let repeated = format!("{INSPECTION}\n#90102=TASK_STEP('Other',$,'','');");
+    let excessive = format!("#801=TASK_STEP('Check',$,'','{}');", "x".repeat((1 << 20) + 1));
+    for (records, reason) in [(repeated, "duplicate entity"), (excessive, "report limit")] {
+        let imp = step_import(&task_file(&records)).unwrap();
+        assert_eq!(imp.bodies.len(), 1);
+        assert!(imp.step_tasks.is_empty());
+        assert!(imp.warnings.iter().any(|w| w.contains("work instructions") && w.contains(reason)));
+    }
+}
+
+const PARALLEL_CHECKS: &str = "#801=TASK_STEP('Prepare',$,'','');
+#802=TASK_STEP('Check A',$,'','');
+#803=TASK_STEP('Check B',$,'','');
+#804=TASK_STEP('Release',$,'','');
+#805=CONCURRENT_TASK_ELEMENT('Checks',$,'','');
+#806=TASK_ELEMENT_RELATIONSHIP('member',$,#805,#802);
+#807=TASK_ELEMENT_RELATIONSHIP('member',$,#805,#803);
+#811=SERIAL_ACTION_METHOD('before',$,#801,#802);
+#812=SERIAL_ACTION_METHOD('before',$,#801,#803);
+#813=SERIAL_ACTION_METHOD('before',$,#802,#804);
+#814=SERIAL_ACTION_METHOD('before',$,#803,#804);
+#820=DOCUMENT_TYPE('instruction');
+#821=DOCUMENT('A-1','Check A',$,#820);
+#822=DOCUMENT('B-1','Check B',$,#820);
+#823=APPLIED_DOCUMENT_REFERENCE(#821,'supplier',(#802));
+#824=APPLIED_DOCUMENT_REFERENCE(#822,'supplier',(#803));
+#825=TASK_METHOD_VERSION('A revision 1',$,'','');
+#826=TASK_METHOD_VERSION('B revision 3',$,'','');
+#827=ACTION_METHOD_RELATIONSHIP('uses',$,#802,#825);
+#828=ACTION_METHOD_RELATIONSHIP('uses',$,#803,#826);";
+
+#[test]
+fn step_tasks_keep_the_supplied_coordination_and_each_checks_own_document() {
+    for kind in ["CONCURRENT_TASK_ELEMENT", "SIMULTANEOUS_TASK_ELEMENT"] {
+        let input = PARALLEL_CHECKS.replace("CONCURRENT_TASK_ELEMENT", kind);
+        let imp = step_import(&task_file(&input)).unwrap();
+        assert!(imp.step_tasks.iter().any(|r| r.kind == kind));
+        let row = |id| imp.step_tasks.iter().find(|r| r.id == id).unwrap();
+        assert_eq!(row(827).references["relating_method"], [802]);
+        assert_eq!(row(827).references["related_method"], [825]);
+        assert_eq!(row(828).references["relating_method"], [803]);
+        assert_eq!(row(828).references["related_method"], [826]);
+        assert_eq!(row(824).references["items"], [803]);
+        assert_eq!(row(824).references["assigned_document"], [822]);
+        assert!(imp.step_tasks.iter().all(|r| r.issues.is_empty() && r.cycle.is_none()));
+        assert_eq!(imp.step_tasks.iter().filter(|r| r.kind == "SERIAL_ACTION_METHOD").count(), 4);
+        let reverse = input.lines().rev().collect::<Vec<_>>().join("\n");
+        assert_eq!(imp.step_tasks, step_import(&task_file(&reverse)).unwrap().step_tasks);
+        let changed = step_import(&task_file(&input.replace("B-1", "B-2"))).unwrap();
+        let diff: Vec<_> = imp.step_tasks.iter().zip(&changed.step_tasks).filter(|(a, b)| a != b).map(|(a, _)| a.id).collect();
+        assert_eq!(diff, [822]);
+        assert!(changed.step_tasks.iter().any(|r| r.id == 821 && r.text["id"] == "A-1"));
+    }
+    let ordered = task_file(&format!("{PARALLEL_CHECKS}\n#815=SERIAL_ACTION_METHOD('before',$,#802,#803);"));
+    let imp = step_import(&ordered).unwrap();
+    let extra = imp.step_tasks.iter().find(|r| r.id == 815).unwrap();
+    assert_eq!(extra.references["relating_method"], [802]);
+    assert_eq!(extra.references["related_method"], [803]);
+    let cycle = step_import(&task_file(&format!("{PARALLEL_CHECKS}\n#816=SERIAL_ACTION_METHOD('after',$,#804,#802);"))).unwrap();
+    let flagged: Vec<_> = cycle.step_tasks.iter().filter(|r| r.cycle.as_deref() == Some("unmarked")).map(|r| r.id).collect();
+    assert_eq!(flagged, [813, 816]);
+    let broken = step_import(&ordered.replace("#824=APPLIED_DOCUMENT_REFERENCE(#822", "#824=APPLIED_DOCUMENT_REFERENCE(#999")).unwrap();
+    assert!(broken.step_tasks.iter().any(|r| r.id == 824 && r.issues.iter().any(|s| s.contains("#999"))));
 }
 
 /// Each of the import's bodies: whether it is a mesh, and its volume.
@@ -16773,6 +16977,142 @@ fn each_narrow_side_goes_whatever_else_the_part_fails() {
         assert_eq!(bodies[0].body.face_count(), faces, "{off}");
         assert_eq!(issues.iter().any(|i| i.kind == IssueKind::NeedsRepair), faces == 7, "{off}: {issues:?}");
     }
+}
+
+/// A plate 12 x 4 x `height` with a groove through its top side whose floor is an arc of `radius`
+/// and `sweep` radians, in a file that states `stated` mm. The wall's frame puts a quarter line of the
+/// cylinder `past` mm before the arc's end: the stored wall ends there, the arc that much past it.
+fn plate_with_a_groove(radius: f64, sweep: f64, height: f64, past: f64, stated: f64) -> String {
+    let entities = std::cell::RefCell::new((String::from(HEAD), 1000u64));
+    let e = |text: String| {
+        let mut all = entities.borrow_mut();
+        all.1 += 1;
+        let id = all.1;
+        all.0 += &format!("#{id}={text};\n");
+        format!("#{id}")
+    };
+    let three = |p: [f64; 3]| format!("({:.17E},{:.17E},{:.17E})", p[0], p[1], p[2]);
+    let pt = |p: [f64; 3]| e(format!("CARTESIAN_POINT('',{})", three(p)));
+    let di = |p: [f64; 3]| e(format!("DIRECTION('',{})", three(p)));
+    let ax = |o: [f64; 3], z: [f64; 3], x: [f64; 3]| {
+        let (o, z, x) = (pt(o), di(z), di(x));
+        e(format!("AXIS2_PLACEMENT_3D('',{o},{z},{x})"))
+    };
+    let half = 0.5 * sweep;
+    let (cx, cy, open) = (6.0, 4.0 + radius * half.det_cos(), radius * half.det_sin());
+    let outline = [[0.0, 0.0], [12.0, 0.0], [12.0, 4.0], [cx + open, 4.0], [cx - open, 4.0], [0.0, 4.0]];
+    // the outline's edge that is the arc
+    let (arc, n) = (3, outline.len());
+    let levels = [0.0, height];
+    let at = |i: usize, k: usize| [outline[i % n][0], outline[i % n][1], levels[k]];
+    let line = |a: [f64; 3], b: [f64; 3]| {
+        let v = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+        let (o, u) = (pt(a), di(v.map(|x| x / l)));
+        let v = e(format!("VECTOR('',{u},1.)"));
+        e(format!("LINE('',{o},{v})"))
+    };
+    let corner = |i: usize, k: usize| {
+        let q = pt(at(i, k));
+        e(format!("VERTEX_POINT('',{q})"))
+    };
+    let v: Vec<Vec<String>> = (0..2).map(|k| (0..n).map(|i| corner(i, k)).collect()).collect();
+    let rim_edge = |i: usize, k: usize| {
+        let c = if i == arc {
+            let a = ax([cx, cy, levels[k]], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]);
+            e(format!("CIRCLE('',{a},{radius:.17E})"))
+        } else {
+            line(at(i, k), at(i + 1, k))
+        };
+        e(format!("EDGE_CURVE('',{},{},{c},.T.)", v[k][i], v[k][(i + 1) % n]))
+    };
+    let rim: Vec<Vec<String>> = (0..2).map(|k| (0..n).map(|i| rim_edge(i, k)).collect()).collect();
+    let upright = |i: usize| {
+        let c = line(at(i, 0), at(i, 1));
+        e(format!("EDGE_CURVE('',{},{},{c},.T.)", v[0][i], v[1][i]))
+    };
+    let up: Vec<String> = (0..n).map(upright).collect();
+    let face = |surface: String, edges: Vec<(&String, char)>, same: char| {
+        let uses: Vec<String> = edges.iter().map(|(x, along)| e(format!("ORIENTED_EDGE('',*,*,{x},.{along}.)"))).collect();
+        let l = e(format!("EDGE_LOOP('',({}))", uses.join(",")));
+        let b = e(format!("FACE_OUTER_BOUND('',{l},.T.)"));
+        e(format!("ADVANCED_FACE('',({b}),{surface},.{same}.)"))
+    };
+    let plane = |o: [f64; 3], z: [f64; 3], x: [f64; 3]| {
+        let a = ax(o, z, x);
+        e(format!("PLANE('',{a})"))
+    };
+    let mut faces = vec![
+        face(plane([0.0; 3], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]), rim[0].iter().rev().map(|x| (x, 'F')).collect(), 'T'),
+        face(plane([0.0, 0.0, height], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]), rim[1].iter().map(|x| (x, 'T')).collect(), 'T'),
+    ];
+    for i in 0..n {
+        let around = vec![(&rim[0][i], 'T'), (&up[(i + 1) % n], 'T'), (&rim[1][i], 'F'), (&up[i], 'F')];
+        faces.push(if i == arc {
+            let quarter = half - past / radius;
+            let a = ax([cx, cy, 0.0], [0.0, 0.0, 1.0], [quarter.det_cos(), quarter.det_sin(), 0.0]);
+            face(e(format!("CYLINDRICAL_SURFACE('',{a},{radius:.17E})")), around, 'F')
+        } else {
+            let (a, b) = (at(i, 0), at(i + 1, 0));
+            let (x, y) = (b[0] - a[0], b[1] - a[1]);
+            let l = (x * x + y * y).sqrt();
+            face(plane(a, [y / l, -x / l, 0.0], [0.0, 0.0, 1.0]), around, 'T')
+        });
+    }
+    let shell = e(format!("CLOSED_SHELL('',({}))", faces.join(",")));
+    let solid = e(format!("MANIFOLD_SOLID_BREP('Grooved plate',{shell})"));
+    let (mut t, _) = entities.into_inner();
+    t += &context(20, "(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))")
+        .replace("LENGTH_MEASURE(1.E-6)", &format!("LENGTH_MEASURE({stated:.3E})"));
+    t += &format!("#60=ADVANCED_BREP_SHAPE_REPRESENTATION('',({solid}),#20);\n");
+    t += TAIL;
+    t
+}
+
+/// #42762: an arc that runs a little past its cylinder's quarter line lies off the stored wall by
+/// nearly the file's accuracy, and the reader raised its edge to exactly that gap. A copy of the part
+/// turned and moved has its gap measured again from newly rounded coordinates: 53 of these 72 copies
+/// failed the check by the last digits. The part as read always passed.
+#[test]
+fn a_moved_copy_of_an_arc_off_its_wall_by_nearly_the_files_accuracy_passes_the_check() {
+    // (a body the check can't take hasn't passed it either)
+    let fails = |b: &Body| {
+        let checked = crate::validation::failing_check(b).unwrap();
+        (!checked.passed()).then(|| checked.to_string())
+    };
+    let mut failed = Vec::new();
+    for i in 0..12 {
+        let x = f64::from(i);
+        // (most of the room is needed where the gap is smallest)
+        let stated = if i % 2 == 0 { 1e-2 } else { 1e-4 };
+        let past = stated * (0.7 + 0.025 * x);
+        let text = plate_with_a_groove(0.3 + 0.13 * x, 1.7 + 0.09 * x, 3.0 + 1.3 * x, past, stated);
+        let imp = step_import(&text).unwrap();
+        assert_eq!(imp.bodies.len(), 1, "part {i}: {:?}", imp.warnings);
+        let body = &imp.bodies[0].body;
+        assert_eq!(fails(body), None, "part {i} as read");
+        // the wall is stored short of the arc's end, so its edges lie off it by about `past`
+        if i % 2 == 0 {
+            assert!(imp.warnings.iter().any(|w| w.contains("3 edges lie off their faces' surfaces")), "part {i}: {:?}", imp.warnings);
+        }
+        for k in 0..6 {
+            let y = f64::from(k);
+            let (a, b) = (0.7 * x + 1.1 * y, 0.4 + 0.9 * y);
+            let (sa, ca, sb, cb) = (a.det_sin(), a.det_cos(), b.det_sin(), b.det_cos());
+            // by columns: the three turned axes, then the shift
+            let to: M4 = [
+                [ca, sa, 0.0, 0.0],
+                [-sa * cb, ca * cb, sb, 0.0],
+                [sa * sb, -ca * sb, cb, 0.0],
+                [-19_000.0 + 7_300.0 * y, 17_000.0 - 2_900.0 * x, 1_300.0 * x - 900.0 * y, 1.0],
+            ];
+            let moved = crate::ops::transform_matrix(body, to).unwrap();
+            if let Some(why) = fails(&moved) {
+                failed.push(format!("part {i}, copy {k}: {why}"));
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{} of 72 moved copies fail:\n{}", failed.len(), failed.join("\n"));
 }
 
 /// A pin on z: radius `r` at z = 0, its side a cone of `degrees` half angle, `h` mm long, in a
