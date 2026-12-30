@@ -13221,6 +13221,9 @@ fn contents_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compone
 /// [`placement_digest`] of a box around bodies (`placed`): each body it bounds and where it stands,
 /// seen from the feature's component. Never 0.
 fn bounded_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, components: &FeatureComponents) -> u64 {
+    // A joined mirror's piece counts as the body it is part of now, as the box is made around it.
+    let merged = st.and_then(|st| merged_pieces_resolved(doc, st, f));
+    let f = merged.as_ref().unwrap_or(f);
     let (Some(st), FeatureKind::BoundingSolid { bodies, body_features, .. }) = (st, &f.kind) else {
         return placements_hash(doc, components) | 1;
     };

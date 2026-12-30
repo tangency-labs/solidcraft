@@ -9315,6 +9315,96 @@ fn a_saved_bounding_solid_of_a_moved_part_stays_until_other_bodies_are_picked() 
     assert_box(shown_box(&mut s, "Box"), [99.0, -1.0, -1.0, 111.0, 11.0, 11.0]);
 }
 
+/// The part at x = 0 is placed again at x = 100, and that second placement is the active one. A
+/// Bounding Solid of its own body, picked there, lies around the body at both placements: it was
+/// 100 mm beside it. A body of a part inside the placement is taken the same way.
+#[test]
+fn a_bounding_solid_of_the_second_placement_being_edited_is_around_its_body() {
+    let mut s = Session::default();
+    let (part, _) = cube_in_a_part(&mut s);
+    let copy = run(&mut s, "occurrence.copy", json!({"component": part, "translate": [100, 0, 0]}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "component.activate", json!({"component": part, "occurrence": copy}));
+    for (picked, name) in [("P (Part:2)", "Picked"), ("P", "Named")] {
+        run(&mut s, "solid.bounding_solid", json!({"bodies": [picked], "margin": 1, "body_name": name}));
+        assert_box(shown_box(&mut s, name), [-1.0, -1.0, -1.0, 11.0, 11.0, 11.0]);
+        assert_box(shown_box(&mut s, &format!("{name} (Part:2)")), [99.0, -1.0, -1.0, 111.0, 11.0, 11.0]);
+    }
+
+    let mut s = Session::default();
+    let (part, at) = cube_in_a_part(&mut s);
+    run(&mut s, "occurrence.move", json!({"occurrence": at, "translate": [0, 20, 0]}));
+    let whole = run(&mut s, "component.create", json!({"name": "Whole", "grounded": false}))["component"].as_u64().unwrap();
+    run(&mut s, "occurrence.copy", json!({"component": part, "parent": whole, "translate": [0, 30, 0]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let copy = run(&mut s, "occurrence.copy", json!({"component": whole, "translate": [100, 0, 0]}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "component.activate", json!({"component": whole, "occurrence": copy}));
+    let frames = s.doc.body_frames(&s.model.state());
+    let picked = frames.iter().find(|(_, _, path, _)| path.first() == Some(&copy)).map(|(name, ..)| name.clone()).unwrap();
+    let inside = shown_box(&mut s, &picked);
+    run(&mut s, "solid.bounding_solid", json!({"bodies": [picked], "body_name": "Inside"}));
+    assert_box(shown_box(&mut s, "Inside (Whole:2)"), inside);
+    assert_eq!(inside[0], 100.0);
+}
+
+/// A Bounding Solid around a further placement keeps it when that placement, its part or its body
+/// gets another name.
+#[test]
+fn a_bounding_solid_keeps_a_placement_that_is_renamed() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 40, 0], "length": 4, "width": 4, "height": 4, "body_name": "Root Cube"}));
+    let (part, _) = cube_in_a_part(&mut s);
+    let copy = run(&mut s, "occurrence.copy", json!({"component": part, "translate": [100, 0, 0]}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.bounding_solid", json!({"bodies": ["P (Part:2)"], "body_name": "One"}));
+    run(&mut s, "solid.bounding_solid", json!({"bodies": ["Root Cube", "P (Part:2)"], "body_name": "Two"}));
+    for (command, params) in [
+        ("occurrence.rename", json!({"occurrence": copy, "name": "Spare"})),
+        ("body.rename", json!({"body": "P", "name": "Cube"})),
+        ("component.rename", json!({"component": part, "name": "Block"})),
+    ] {
+        run(&mut s, command, params);
+        run(&mut s, "timeline.compute_all", json!({}));
+        assert_box(shown_box(&mut s, "One"), [100.0, 0.0, 0.0, 110.0, 10.0, 10.0]);
+        assert_box(shown_box(&mut s, "Two"), [0.0, 0.0, 0.0, 110.0, 44.0, 10.0]);
+    }
+}
+
+/// The same bodies given in another order are the same bodies: a box saved before it followed its
+/// parts stays where it was.
+#[test]
+fn a_saved_bounding_solid_stays_when_its_bodies_come_in_another_order() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 40, 0], "length": 4, "width": 4, "height": 4, "body_name": "Root Cube"}));
+    let (_, at) = cube_in_a_part(&mut s);
+    run(&mut s, "occurrence.move", json!({"occurrence": at, "translate": [100, 0, 0]}));
+    run(&mut s, "solid.bounding_solid", json!({"bodies": ["P", "Root Cube"], "body_name": "Box", "name": "Hull"}));
+    let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let hull = saved["features"].as_array_mut().unwrap().last_mut().unwrap();
+    assert_eq!(hull.as_object_mut().unwrap().remove("placed"), Some(json!(true)), "{hull}");
+    let mut s = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+    let edit = json!({"feature": "Hull", "command": "solid.bounding_solid", "params": {"bodies": ["Root Cube", "P"], "margin": 1}});
+    run(&mut s, "timeline.redefine", edit);
+    assert_box(shown_box(&mut s, "Box"), [-1.0, -1.0, -1.0, 11.0, 45.0, 11.0]);
+}
+
+/// A Bounding Solid of a joined mirror's piece that has since become part of the mirrored body is
+/// around that body, and follows it when its part moves.
+#[test]
+fn a_bounding_solid_of_a_merged_mirror_piece_follows_its_part() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    let seed = json!({"corner": [2, 0, 0], "length": 2, "width": 4, "height": 3, "body_name": "Block", "name": "Seed"});
+    run(&mut s, "solid.box", seed);
+    run(&mut s, "solid.mirror", json!({"bodies": ["Block"], "plane": "YZ", "combine": true}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "solid.bounding_solid", json!({"bodies": ["Block (2)"], "body_name": "Box"}));
+    assert_box(shown_box(&mut s, "Box"), [-4.0, 0.0, 0.0, -2.0, 4.0, 3.0]);
+    // Wider, the block crosses the mirror's plane: x = -3 to 3.
+    run(&mut s, "timeline.edit", json!({"feature": "Seed", "set": {"corner": [-1, 0, 0], "length": "4"}}));
+    assert_box(shown_box(&mut s, "Box"), [-3.0, 0.0, 0.0, 3.0, 4.0, 3.0]);
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [50, 0, 0]}));
+    assert_box(shown_box(&mut s, "Box"), [47.0, 0.0, 0.0, 53.0, 4.0, 3.0]);
+}
+
 /// A component's envelope (`solid.bounding_solid` with `component`) bounds every body placed inside
 /// it, its subcomponents' and each placement of a part placed twice, in its own frame: it moves
 /// with the component and is built again when a part inside it moves.

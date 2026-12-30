@@ -331,7 +331,8 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         // an offset grows are found on the tools moved into the target's frame.
         "solid.combine" => &[("offset_faces", TargetPoints)],
         // A box is around each body where its own occurrence puts it, as a combine's tools cut, so
-        // `bodies` keeps the names of further placements too.
+        // `bodies` keeps the names of further placements too. Those inside the placement being
+        // edited the command names itself (`from_first_placement`).
         "solid.bounding_solid" => &[],
         // Its cells are points in space, picked where the tools are shown: the feature keeps them
         // in the first tool's frame, so they move with that tool's part.
@@ -1675,6 +1676,32 @@ fn grouped_thread_faces<'a>(id: &str, params: &'a Value) -> Option<&'a [Value]> 
 /// after the marker has no place, and a pick on it would stay in world coordinates (#29622).
 fn edit_input(s: &Session, id: u64) -> std::sync::Arc<solidcraft_doc::ModelState> {
     crate::cmd::built_to(s, id).map_or_else(|| s.model.state_before(id), |built| built.model.state_before(id))
+}
+
+/// `bodies` as a feature of the active component names them when it sees every body from its
+/// component's first placement (a Bounding Solid): a body picked inside the placement being edited
+/// goes by its name inside the first one, since the feature is in both. `P (Part:2)` is `P` with
+/// the second placement active. A body outside that placement keeps its name.
+pub(crate) fn from_first_placement(s: &Session, bodies: Vec<solidcraft_doc::BodyName>) -> Vec<solidcraft_doc::BodyName> {
+    let edited = s.redefining.and_then(|id| s.doc.feature(id));
+    let here = s.active_path();
+    let first = s.doc.first_path(s.active_component);
+    // A feature of another component is not seen from the active one's placement.
+    if here == first || bodies.is_empty() || edited.is_some_and(|f| f.component != s.active_component) {
+        return bodies;
+    }
+    let st = edited.map_or_else(|| s.model.state(), |f| edit_input(s, f.id));
+    let names = solidcraft_doc::WorldNames::new(&s.doc, &st);
+    let owners = s.doc.model_body_components(&st);
+    let mut own = std::collections::HashMap::new();
+    for (component, path, _) in s.doc.placements_as_designed() {
+        let Some(inside) = path.strip_prefix(here.as_slice()) else { continue };
+        let at_first = [first.as_slice(), inside].concat();
+        for (b, _) in st.bodies.iter().zip(&owners).filter(|(_, owner)| **owner == component) {
+            own.insert(names.name(&b.name, component, &path), names.name(&b.name, component, &at_first));
+        }
+    }
+    bodies.into_iter().map(|name| own.get(name.0.as_str()).map_or(name, |at_first| solidcraft_doc::BodyName(at_first.clone()))).collect()
 }
 
 /// Normalize a grouped Thread's explicit body identities before the existing frame mapper.
