@@ -183,7 +183,7 @@ fn component(id: u64, parent: u64) -> Component {
 fn session(components: Vec<Component>, occurrences: Vec<Occurrence>, joints: Vec<Joint>) -> Session {
     let mut s = Session::default();
     let doc = s.doc_mut();
-    doc.components = components;
+    doc.components = components.into();
     doc.occurrences = occurrences;
     doc.assembly.joints = joints;
     s
