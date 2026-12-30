@@ -166,6 +166,10 @@ pub(super) fn no_object(operation: &'static str) -> SolidError {
 /// call (upstream reaches these through casts of `SmObject*` and the
 /// `SmVertex`/`SmEdge`/`SmFace`/`SmSurface` members).
 pub trait TopologyObjects<O> {
+    /// Observe a ray hit inside a face's trim before sorting can drop it in
+    /// favour of a slightly nearer hit. Only the point classifier needs these.
+    fn ray_face_hit(&self, _face: O, _distance: f64) {}
+
     /// Optional owning-face cache service for surface solves.
     fn surface_solve_context(
         &self,
@@ -1710,6 +1714,9 @@ impl<'a, O: SolutionObject> LocalSolver<'a, O> {
                 *sol.start.param_mut(1)? = sol.start.param(2)?;
 
                 // add solution to output m_rTopologySolver.m_pSolutions if appropriate
+                if op == SolverOperation::Rayfire {
+                    objects.ray_face_hit(face, sol.start.solution_value);
+                }
                 ts.add_sorted_solution(&sol, SortKey::BySolutionValue, true)?;
             } // end for each solution
         } else if ts.base.projected_operation {
