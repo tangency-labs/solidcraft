@@ -279,6 +279,22 @@ impl Body {
             Verdict::Undecided => None,
         })
     }
+
+    /// [`Self::interiors_disjoint`] with `remaining` kernel polls to spend: what it spent is
+    /// taken off them.
+    ///
+    /// # Errors
+    /// Those of [`Self::interiors_disjoint`], and [`Error::OutOfFuel`] where the polls ran out
+    /// before the answer.
+    pub fn interiors_disjoint_within(
+        &self,
+        other: &Body,
+        remaining: &mut usize,
+    ) -> Result<Option<bool>> {
+        with_contact_fuel("contact::interiors_disjoint", remaining, || {
+            self.interiors_disjoint(other)
+        })
+    }
 }
 
 /// Centroids of `tool`'s planar faces that lie back-to-back on a planar face of
@@ -418,6 +434,18 @@ mod tests {
         let overlap = make_box([9.9, 0.0, 0.0], [10.0, 10.0, 10.0]).unwrap();
         assert_eq!(a.interiors_disjoint(&flush).unwrap(), Some(true));
         assert_eq!(a.interiors_disjoint(&overlap).unwrap(), Some(false));
+
+        // With enough polls the answer is the same, and they are charged; without, it is none.
+        let mut remaining = 100_000;
+        assert_eq!(
+            a.interiors_disjoint_within(&flush, &mut remaining).unwrap(),
+            Some(true)
+        );
+        assert!(remaining < 100_000);
+        assert!(matches!(
+            a.interiors_disjoint_within(&flush, &mut 1),
+            Err(Error::OutOfFuel { limit: 1, .. })
+        ));
     }
 
     /// solidcraft#33609: `flush_contact_points` must require positive-area in-plane overlap
