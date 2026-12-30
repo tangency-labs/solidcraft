@@ -1922,7 +1922,7 @@ fn end_missing_its_closed_end_face(
 /// trimmed at its crease) the note is not used.
 ///
 /// # Errors
-/// Those of the judging.
+/// A cancellation, and an edge use of the Turn without an edge.
 fn note_turn_crossing_past_side_edge(
     k: &mut Kernel,
     target: &Brep,
@@ -1946,12 +1946,13 @@ fn note_turn_crossing_past_side_edge(
         solvers,
         executive: Some(executive),
     };
-    if crate::blend::blend_corner::end::turn_refusal_past_side_edge(
+    match crate::blend::blend_corner::end::turn_refusal_past_side_edge(
         k, target, pseudo, corner, &lookup,
-    )?
-    .is_none()
-    {
-        return Ok(());
+    ) {
+        Ok(Some(_)) => {}
+        Err(e) if e.is_cancelled() => return Err(e),
+        // a judging that fails leaves the note out: the blend stays as it came
+        Ok(None) | Err(_) => return Ok(()),
     }
     let pair = [
         crate::topology::edgeuse::p1::edge(target, first)?
