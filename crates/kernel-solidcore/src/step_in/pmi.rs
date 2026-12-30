@@ -20,11 +20,16 @@
 //! when several edges bound the same faces, the one between its ends' vertices. Anything those do
 //! not decide is left out and listed, never guessed.
 
+mod review;
+
+pub use review::step_read_callout_text;
+
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use solidcore_step::p21::{self, Entity, Exchange, Param};
+use solidcraft_kernel_api::step_export::PmiDatumIds;
 
 use super::ImportedBody;
 use crate::step_out::{
@@ -42,9 +47,10 @@ pub use solidcraft_kernel_api::step_export::ReadPmi;
 pub fn step_read_pmi(text: &str, bodies: &[ImportedBody]) -> Result<ReadPmi> {
     let _span = solidcraft_profile::span("kernel", "step_read_pmi");
     let ex = p21::parse(text).map_err(|e| KernelError::Invalid(format!("STEP PMI: the file does not read: {e}")))?;
-    let (by_id, mut not_read) = read_ids(&ex);
+    let (by_id, ids, mut not_read) = read_ids(&ex);
     let found = Found::new(&ex, bodies);
     let mut pmi = StepPmi::default();
+    let mut datum_ids = PmiDatumIds { established: ids.established, ..PmiDatumIds::default() };
     let map = |items: &[PmiItem], what: &str, not_read: &mut Vec<String>| -> Option<Vec<PmiItem>> {
         let mut out = Vec::new();
         for item in items {
@@ -58,18 +64,20 @@ pub fn step_read_pmi(text: &str, bodies: &[ImportedBody]) -> Result<ReadPmi> {
         }
         Some(out)
     };
-    for d in by_id.datums {
+    for (d, id) in by_id.datums.into_iter().zip(ids.datums) {
         if let Some(items) = map(&d.items, &format!("datum {}", clip(&d.label)), &mut not_read) {
             pmi.datums.push(PmiDatum { items, ..d });
+            datum_ids.datums.push(id);
         }
     }
-    for t in by_id.tolerances {
+    for (t, ids) in by_id.tolerances.into_iter().zip(ids.tolerances) {
         let what = format!("tolerance `{}`", clip(&t.name));
         if let Some(items) = map(&t.items, &what, &mut not_read) {
             pmi.tolerances.push(PmiTolerance { items, ..t });
+            datum_ids.tolerances.push(ids);
         }
     }
-    for d in by_id.dimensions {
+    for (d, id) in by_id.dimensions.into_iter().zip(ids.dimensions) {
         let what = &d.datum.as_ref().map_or_else(|| "a dimension".to_owned(), |label| format!("a dimension (datum {})", clip(label)));
         let measured = match &d.measured {
             PmiMeasured::Size { size, items } => map(items, what, &mut not_read).map(|items| PmiMeasured::Size { size: *size, items }),
@@ -87,9 +95,10 @@ pub fn step_read_pmi(text: &str, bodies: &[ImportedBody]) -> Result<ReadPmi> {
         };
         if let Some(measured) = measured {
             pmi.dimensions.push(PmiDimension { measured, ..d });
+            datum_ids.dimensions.push(id);
         }
     }
-    Ok(ReadPmi { pmi, not_read })
+    Ok(ReadPmi { pmi, datum_ids, not_read })
 }
 
 fn item_words(item: &PmiItem) -> String {
@@ -99,6 +108,17 @@ fn item_words(item: &PmiItem) -> String {
         PmiItem::Vertex(v) => format!("vertex #{}", v.vertex),
         PmiItem::Centre(f) => format!("the centre of face #{}", f.face),
     }
+}
+
+/// How many mm one unit of the file's points came in as, as the bodies are read: by the context of
+/// the first representation that lists one, or for bodies none lists by the file's first context,
+/// whatever units the PMI or another context has.
+fn bodies_mm(ex: &Exchange) -> f64 {
+    let solid = |id: &u64| ex.get(*id).is_some_and(|e| e.records.iter().any(|r| solidcore_step::topology::is_solid_item(&r.name)));
+    let listed = ex.entities.values().filter_map(super::representation).find(|(items, _)| items.iter().any(solid));
+    let first = || ex.entities.iter().find(|(_, e)| e.has("GEOMETRIC_REPRESENTATION_CONTEXT") && e.has("GLOBAL_UNIT_ASSIGNED_CONTEXT"));
+    let context = listed.map_or_else(|| first().map(|(id, _)| *id), |(_, context)| context);
+    context.map_or(1.0, |id| solidcore_step::units::context(ex, id).units.len)
 }
 
 /// Where the file's faces, edges and vertices came in.
@@ -124,7 +144,7 @@ impl<'a> Found<'a> {
                 faces.entry(*origin).or_default().push((b, f));
             }
         }
-        let mm = ex.entities.iter().find(|(_, e)| e.has("LENGTH_UNIT")).and_then(|(id, _)| unit_scale(ex, *id, 0));
+        let mm = bodies_mm(ex);
         let mut edge_faces: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
         let mut curve_ends = BTreeMap::new();
         let mut vertex_edges: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
@@ -159,7 +179,7 @@ impl<'a> Found<'a> {
                     let point = one(e, 1).and_then(|p| ex.get(p)).filter(|p| p.name() == "CARTESIAN_POINT");
                     let xyz: Vec<f64> =
                         point.and_then(|p| p.params().get(1)).and_then(Param::as_list).unwrap_or(&[]).iter().filter_map(Param::as_f64).collect();
-                    if let (Some(mm), [x, y, z]) = (mm, xyz.as_slice()) {
+                    if let [x, y, z] = xyz.as_slice() {
                         vertex_points.insert(*id, [x * mm, y * mm, z * mm]);
                     }
                 }
@@ -252,14 +272,30 @@ impl<'a> Found<'a> {
     }
 }
 
-/// The PMI of `ex` with each item the file's own entity id (body 0, the id as the index) and what
-/// was not read.
-fn read_ids(ex: &Exchange) -> (StepPmi, Vec<String>) {
+/// The PMI of `ex` with each item the file's own entity id (body 0, the id as the index), the
+/// `DATUM`s behind its letters and what was not read.
+fn read_ids(ex: &Exchange) -> (StepPmi, PmiDatumIds, Vec<String>) {
     let mut not_read = Vec::new();
     let mut pmi = StepPmi::default();
+    let mut ids = PmiDatumIds::default();
     let aspects = Aspects::new(ex);
-    let datum_of = |feature: u64| aspects.datum.get(&feature).and_then(|d| ex.get(*d));
-    let datum_letters = |feature: u64| datum_of(feature).map(|d| d.params().get(4).and_then(Param::as_str).unwrap_or(""));
+    // The `DATUM`s tied to each shape aspect, whichever way round the relationship is written.
+    let mut tied: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
+    for r in ex.entities.values().filter(|e| !is_dimension(e)).filter_map(|e| e.record("SHAPE_ASPECT_RELATIONSHIP")) {
+        let end = |at: usize| r.get(at).and_then(Param::as_ref_id);
+        let (Some(a), Some(b)) = (end(2), end(3)) else { continue };
+        for (aspect, datum) in [(a, b), (b, a)] {
+            if ex.get(datum).is_some_and(|d| d.name() == "DATUM") {
+                tied.entry(aspect).or_default().insert(datum);
+            }
+        }
+    }
+    // Before any is left out below: a tolerance that names one of those must not go by its letters.
+    ids.established = tied.values().flatten().copied().collect();
+    let datum_of = |aspect: u64| tied.get(&aspect).and_then(|datums| datums.first().copied());
+    let letters = |datum: u64| ex.get(datum).and_then(|d| d.params().get(4)).and_then(Param::as_str).unwrap_or("");
+    // The `DATUM`s read, or listed with why not.
+    let mut tried: BTreeSet<u64> = BTreeSet::new();
     for (id, f) in &ex.entities {
         // Alone or as one record of several (a datum feature that is also a group or a size). A
         // `DIMENSIONAL_SIZE_WITH_DATUM_FEATURE` alone is read with the dimensions.
@@ -267,27 +303,38 @@ fn read_ids(ex: &Exchange) -> (StepPmi, Vec<String>) {
             continue;
         }
         let name = || f.record("SHAPE_ASPECT").unwrap_or(f.params()).first().and_then(Param::as_str).unwrap_or("");
-        let label = datum_letters(*id).unwrap_or_else(name);
-        match aspects.one_item(*id) {
-            _ if label.is_empty() => not_read.push(format!("datum feature #{id}: it has no datum letters")),
-            _ if too_long(label) => not_read.push(format!("{}: {TOO_LONG}", record_words("datum", &clip(label), *id))),
-            Ok(items) => pmi.datums.push(PmiDatum { label: label.to_owned(), items }),
-            Err(why) => not_read.push(format!("datum {label}: {why}")),
+        let datums: Vec<(Option<u64>, &str)> =
+            tied.get(id).map_or_else(|| vec![(None, name())], |datums| datums.iter().map(|d| (Some(*d), letters(*d))).collect());
+        for (datum, label) in datums {
+            tried.extend(datum);
+            match aspects.one_item(*id) {
+                _ if label.is_empty() => not_read.push(format!("datum feature #{id}: it has no datum letters")),
+                _ if too_long(label) => not_read.push(format!("{}: {TOO_LONG}", record_words("datum", &clip(label), *id))),
+                Ok(items) => {
+                    pmi.datums.push(PmiDatum { label: label.to_owned(), items });
+                    ids.datums.push(datum);
+                }
+                Err(why) => not_read.push(format!("datum {label}: {why}")),
+            }
         }
     }
     for (id, t) in ex.entities.iter().filter(|(_, t)| is_datum_target(t)) {
         // The target's number: its own attribute, after the four every shape aspect has.
         let number = t.record("DATUM_TARGET").filter(|_| t.is_complex()).map_or(t.params().get(4), <[Param]>::first);
         // Many targets can share one datum, so none of them copies letters of megabytes.
-        let target = clip(datum_letters(*id).unwrap_or("")) + &clip(number.and_then(Param::as_str).unwrap_or(""));
+        let datum = datum_of(*id);
+        tried.extend(datum);
+        let target = clip(datum.map_or("", letters)) + &clip(number.and_then(Param::as_str).unwrap_or(""));
         not_read.push(format!("{}: datum targets are not brought in yet", record_words("datum target", &target, *id)));
     }
 
     for (id, e) in ex.entities.iter().filter(|(_, e)| is_dimension(e)) {
-        let datum = e.records.iter().any(|r| r.name.ends_with("_WITH_DATUM_FEATURE")).then(|| datum_letters(*id)).flatten();
-        let what = datum.map_or_else(|| format!("dimension #{id}"), |label| format!("dimension #{id} (datum {})", clip(label)));
-        let long = datum.filter(|label| too_long(label));
-        match dimension(ex, *id, e, &aspects, datum.filter(|_| long.is_none()).map(str::to_owned)) {
+        let datum = e.records.iter().any(|r| r.name.ends_with("_WITH_DATUM_FEATURE")).then(|| datum_of(*id)).flatten();
+        tried.extend(datum);
+        let label = datum.map(letters);
+        let what = label.map_or_else(|| format!("dimension #{id}"), |label| format!("dimension #{id} (datum {})", clip(label)));
+        let long = label.filter(|label| too_long(label));
+        match dimension(ex, *id, e, &aspects, label.filter(|_| long.is_none()).map(str::to_owned)) {
             Ok(mut d) => {
                 // The size reads without the datum on it, which has a line of its own.
                 not_read.extend(long.map(|label| format!("{}: {TOO_LONG}", record_words("datum", &clip(label), *id))));
@@ -298,16 +345,29 @@ fn read_ids(ex: &Exchange) -> (StepPmi, Vec<String>) {
                     not_read.push(format!("datum {label}: {why}"));
                     d.datum = None;
                 }
+                ids.dimensions.push(datum.filter(|_| d.datum.is_some()));
                 pmi.dimensions.push(d);
             }
             Err(why) => not_read.push(format!("{what}: {why}")),
+        }
+    }
+    // A datum on anything else, a plain shape aspect say, is not read.
+    for (aspect, datums) in &tied {
+        for datum in datums {
+            if tried.insert(*datum) {
+                let kind = clip(ex.get(*aspect).map_or("missing entity", Entity::name));
+                not_read.push(format!("datum {}: #{aspect}, a {kind}, is not read as its feature", clip(letters(*datum))));
+            }
         }
     }
 
     let about = about_tolerances(ex);
     for (id, e) in ex.entities.iter().filter(|(_, e)| is_tolerance(e)) {
         match tolerance(ex, e, about.get(id), &aspects) {
-            Ok(t) => pmi.tolerances.push(t),
+            Ok((t, datums)) => {
+                pmi.tolerances.push(t);
+                ids.tolerances.push(datums);
+            }
             Err(why) => {
                 let name = e.record("GEOMETRIC_TOLERANCE").unwrap_or(e.params()).first().and_then(Param::as_str).unwrap_or("");
                 let name = if name.is_empty() { String::new() } else { format!("`{}`", clip(name)) };
@@ -316,7 +376,7 @@ fn read_ids(ex: &Exchange) -> (StepPmi, Vec<String>) {
         }
     }
     not_read.extend(notes_and_drawings(ex));
-    (pmi, not_read)
+    (pmi, ids, not_read)
 }
 
 /// The most members or faces one group is followed to, and the most groups inside each other: a
@@ -341,8 +401,6 @@ struct Aspects<'a> {
     related: BTreeMap<u64, Vec<u64>>,
     /// Centre of symmetry → the aspect it is derived from.
     derived_from: BTreeMap<u64, u64>,
-    /// Datum feature or target → its `DATUM`.
-    datum: BTreeMap<u64, u64>,
     /// What each aspect was followed to: many tolerances can share one group.
     known: RefCell<BTreeMap<u64, Known>>,
     /// How much of [`FILE_LIMIT`] is left.
@@ -388,20 +446,11 @@ impl<'a> Aspects<'a> {
                 related.entry(a).or_default().push(b);
             }
         }
-        // A feature relates to its datum; a link written the other way round is read too.
-        let is_datum = |id: &u64| ex.get(*id).is_some_and(|e| e.has("DATUM"));
-        let mut datum = BTreeMap::new();
-        for (feature, d) in related.iter().flat_map(|(a, all)| all.iter().map(move |b| (*a, *b))).filter(|(_, b)| is_datum(b)) {
-            datum.entry(feature).or_insert(d);
-        }
-        for (d, feature) in related.iter().filter(|(a, _)| is_datum(a)).flat_map(|(a, all)| all.iter().map(move |b| (*a, *b))) {
-            datum.entry(feature).or_insert(d);
-        }
         // Every tolerance and dimension on a group looks through its members: keep only those.
         for all in related.values_mut() {
             all.retain(|m| !ex.get(*m).is_some_and(|m| m.has("DATUM") || is_datum_target(m)));
         }
-        Self { ex, usages, related, derived_from, datum, known: RefCell::default(), left: Cell::new(FILE_LIMIT) }
+        Self { ex, usages, related, derived_from, known: RefCell::default(), left: Cell::new(FILE_LIMIT) }
     }
 
     /// The aspects `aspect` stands for: a group's, or a datum feature's own (CAx-IF PMI practice
@@ -578,6 +627,27 @@ fn is_tolerance(e: &Entity) -> bool {
     })
 }
 
+fn is_occurrence(kind: &str) -> bool {
+    matches!(
+        kind,
+        "ANNOTATION_OCCURRENCE"
+            | "ANNOTATION_CURVE_OCCURRENCE"
+            | "ANNOTATION_FILL_AREA_OCCURRENCE"
+            | "ANNOTATION_POINT_OCCURRENCE"
+            | "ANNOTATION_SUBFIGURE_OCCURRENCE"
+            | "ANNOTATION_SYMBOL_OCCURRENCE"
+            | "ANNOTATION_TEXT_OCCURRENCE"
+            | "ANNOTATION_PLACEHOLDER_OCCURRENCE"
+            | "ANNOTATION_PLACEHOLDER_OCCURRENCE_WITH_LEADER_LINE"
+            | "DRAUGHTING_ANNOTATION_OCCURRENCE"
+            | "TESSELLATED_ANNOTATION_OCCURRENCE"
+    )
+}
+
+fn is_requirement(e: &Entity) -> bool {
+    is_tolerance(e) || is_dimension(e) || is_datum_target(e) || e.has("DATUM_FEATURE") || e.has("DATUM")
+}
+
 /// One line counting the text notes, and one counting the callouts that are only drawn: linked to
 /// no datum, tolerance or dimension, which have lines of their own.
 fn notes_and_drawings(ex: &Exchange) -> Vec<String> {
@@ -603,7 +673,7 @@ fn notes_and_drawings(ex: &Exchange) -> Vec<String> {
                     if let (Some(what), Some(drawing)) = (ref_at(2), ref_at(4))
                         && let Some(w) = ex.get(what)
                     {
-                        if is_tolerance(w) || is_dimension(w) || is_datum_target(w) || w.has("DATUM_FEATURE") || w.has("DATUM") {
+                        if is_requirement(w) {
                             semantic.insert(drawing);
                         } else if w.has("PROPERTY_DEFINITION") {
                             texts.entry(drawing).or_default().push(what);
@@ -615,17 +685,7 @@ fn notes_and_drawings(ex: &Exchange) -> Vec<String> {
                     contents.entry(*id).or_default().extend(parts);
                     drawings.push(*id);
                 }
-                "ANNOTATION_OCCURRENCE"
-                | "ANNOTATION_CURVE_OCCURRENCE"
-                | "ANNOTATION_FILL_AREA_OCCURRENCE"
-                | "ANNOTATION_POINT_OCCURRENCE"
-                | "ANNOTATION_SUBFIGURE_OCCURRENCE"
-                | "ANNOTATION_SYMBOL_OCCURRENCE"
-                | "ANNOTATION_TEXT_OCCURRENCE"
-                | "ANNOTATION_PLACEHOLDER_OCCURRENCE"
-                | "ANNOTATION_PLACEHOLDER_OCCURRENCE_WITH_LEADER_LINE"
-                | "DRAUGHTING_ANNOTATION_OCCURRENCE"
-                | "TESSELLATED_ANNOTATION_OCCURRENCE" => drawings.push(*id),
+                kind if is_occurrence(kind) => drawings.push(*id),
                 _ => {}
             }
         }
@@ -824,32 +884,45 @@ fn material(word: &str) -> Option<PmiMaterial> {
     }
 }
 
-/// How many mm (or radians, for a plane angle unit) one of `unit` is: an SI unit with its prefix,
-/// or a conversion-based unit (an inch, a degree) through its measure.
-fn unit_scale(ex: &Exchange, unit: u64, depth: u8) -> Option<f64> {
+/// Whether `unit` is a plane angle's and not a length's, and how many mm (or radians) one of it is:
+/// an SI unit with its prefix, or a conversion-based unit (an inch, a degree) through its measure.
+/// `None` for a unit of anything else, and for one whose size this reader cannot tell.
+///
+/// Either can be one record of several, beside its `LENGTH_UNIT`, or written alone, and then it
+/// starts with the dimensions it has from `NAMED_UNIT`: `SI_UNIT(*,.CENTI.,.METRE.)` (#42346). So
+/// its own values are its last ones, and what it measures is what its base unit does.
+fn unit_scale(ex: &Exchange, unit: u64, depth: u8) -> Option<(bool, f64)> {
     let e = ex.get(unit)?;
-    if let Some(si) = e.record("SI_UNIT") {
-        let prefix = match si.first().and_then(Param::as_enum) {
-            None => 1.0,
-            Some("MILLI") => 1e-3,
-            Some("CENTI") => 1e-2,
-            Some("DECI") => 1e-1,
-            Some("KILO") => 1e3,
-            Some("MICRO") => 1e-6,
-            Some(_) => return None,
+    let (angle, scale) = if let Some(si) = e.record("SI_UNIT") {
+        let [.., prefix, base] = si else { return None };
+        let prefix = match prefix {
+            Param::Null | Param::Derived => 1.0,
+            named => match named.as_enum()? {
+                "MILLI" => 1e-3,
+                "CENTI" => 1e-2,
+                "DECI" => 1e-1,
+                "KILO" => 1e3,
+                "MICRO" => 1e-6,
+                _ => return None,
+            },
         };
         // A length is read in mm; a plane angle in radians.
-        return Some(if e.has("LENGTH_UNIT") { prefix * 1e3 } else { prefix });
-    }
-    if let Some(conversion) = e.record("CONVERSION_BASED_UNIT") {
+        match base.as_enum()? {
+            "METRE" => (false, prefix * 1e3),
+            "RADIAN" => (true, prefix),
+            _ => return None,
+        }
+    } else {
         if depth > 4 {
             return None;
         }
-        let measure = ex.get(conversion.get(1)?.as_ref_id()?)?;
-        let params = measure.record("MEASURE_WITH_UNIT").unwrap_or(measure.params());
-        return Some(params.first()?.as_f64()? * unit_scale(ex, params.get(1)?.as_ref_id()?, depth + 1)?);
-    }
-    None
+        let factor = ex.get(e.record("CONVERSION_BASED_UNIT")?.last()?.as_ref_id()?)?;
+        let factor = factor.records.iter().find(|r| r.name.ends_with("MEASURE_WITH_UNIT") && r.params.len() >= 2)?;
+        let (angle, base) = unit_scale(ex, factor.params[1].as_ref_id()?, depth + 1)?;
+        (angle, factor.params[0].as_f64()? * base)
+    };
+    let as_named = !e.has(if angle { "LENGTH_UNIT" } else { "PLANE_ANGLE_UNIT" });
+    (as_named && scale.is_finite() && scale > 0.0).then_some((angle, scale))
 }
 
 /// A measure's value in mm or radians, its representation item's name and whether it is a plane
@@ -864,9 +937,14 @@ fn measure(ex: &Exchange, id: u64) -> std::result::Result<(f64, String, bool), S
         return Err(format!("#{id} is not a typed measure with a unit"));
     };
     let value = v.first().and_then(Param::as_f64).ok_or_else(|| format!("#{id} has no value"))?;
-    let scale = unit_scale(ex, unit, 0).ok_or_else(|| format!("#{id}'s unit is not one this reader knows"))?;
+    let (angle_unit, scale) = unit_scale(ex, unit, 0).ok_or_else(|| format!("#{id}'s unit #{unit} is not one this reader knows"))?;
+    let angle = kind.ends_with("PLANE_ANGLE_MEASURE");
+    if angle != angle_unit {
+        let [is, of] = if angle { ["an angle", "a length"] } else { ["a length", "an angle"] };
+        return Err(format!("#{id} is {is}, and its unit #{unit} is {of}'s"));
+    }
     let name = e.record("REPRESENTATION_ITEM").and_then(|p| p.first()).and_then(Param::as_str).unwrap_or("").to_owned();
-    Ok((value * scale, name, kind == "PLANE_ANGLE_MEASURE"))
+    Ok((value * scale, name, angle))
 }
 
 fn dimension(ex: &Exchange, id: u64, e: &Entity, aspects: &Aspects, datum: Option<String>) -> std::result::Result<PmiDimension, String> {
@@ -924,6 +1002,7 @@ fn dimension(ex: &Exchange, id: u64, e: &Entity, aspects: &Aspects, datum: Optio
         .and_then(|s| ex.get(s))
         .ok_or("no value (no DIMENSIONAL_CHARACTERISTIC_REPRESENTATION)")?;
     let mut value = None;
+    let mut unread = None;
     let mut qualifier = None;
     for item in shape.params().get(1).and_then(Param::as_list).unwrap_or(&[]).iter().filter_map(Param::as_ref_id) {
         let Some(x) = ex.get(item) else { continue };
@@ -933,16 +1012,20 @@ fn dimension(ex: &Exchange, id: u64, e: &Entity, aspects: &Aspects, datum: Optio
                 Some("auxiliary") => Some(PmiQualifier::Auxiliary),
                 _ => qualifier,
             };
-        } else if let Ok((v, name, is_angle)) = measure(ex, item)
-            && name == "nominal value"
-        {
-            if is_angle != angle {
-                return Err("its value is not in the unit its kind is measured in".into());
+            continue;
+        }
+        match measure(ex, item) {
+            Ok((v, name, is_angle)) if name == "nominal value" => {
+                if is_angle != angle {
+                    return Err("its value is not in the unit its kind is measured in".into());
+                }
+                value = Some(v);
             }
-            value = Some(v);
+            Err(why) if x.has("MEASURE_WITH_UNIT") => unread = Some(why),
+            _ => {}
         }
     }
-    let value = value.ok_or("no nominal value")?;
+    let value = value.ok_or_else(|| unread.unwrap_or_else(|| "no nominal value".into()))?;
     let mut deviations = None;
     let mut fit = None;
     for t in ex.entities.values().filter(|t| t.name() == "PLUS_MINUS_TOLERANCE" && t.params().get(1).and_then(Param::as_ref_id) == Some(id)) {
@@ -954,10 +1037,13 @@ fn dimension(ex: &Exchange, id: u64, e: &Entity, aspects: &Aspects, datum: Optio
                         .params()
                         .get(at)
                         .and_then(Param::as_ref_id)
-                        .ok_or("a limit is missing")
-                        .and_then(|l| measure(ex, l).map_err(|_| "a limit is not a measure"))
+                        .ok_or_else(|| "a limit is missing".to_owned())
+                        .and_then(|l| measure(ex, l).map_err(|why| format!("a limit: {why}")))
                 };
-                let ((lower, ..), (upper, ..)) = (limit(0)?, limit(1)?);
+                let ((lower, _, low_angle), (upper, _, high_angle)) = (limit(0)?, limit(1)?);
+                if low_angle != angle || high_angle != angle {
+                    return Err("a limit is not in the unit its kind is measured in".into());
+                }
                 deviations = Some([upper, lower]);
             }
             "LIMITS_AND_FITS" => {
@@ -970,7 +1056,8 @@ fn dimension(ex: &Exchange, id: u64, e: &Entity, aspects: &Aspects, datum: Optio
     Ok(PmiDimension { measured, value, deviations, qualifier, fit, datum })
 }
 
-fn tolerance(ex: &Exchange, e: &Entity, about: Option<&About>, aspects: &Aspects) -> std::result::Result<PmiTolerance, String> {
+/// A geometric tolerance, and the `DATUM` each of its datums is.
+fn tolerance(ex: &Exchange, e: &Entity, about: Option<&About>, aspects: &Aspects) -> std::result::Result<(PmiTolerance, Vec<u64>), String> {
     let kind = e.records.iter().find_map(|r| tolerance_kind(&r.name)).ok_or("its characteristic is not one this reader knows")?;
     let gt = e.record("GEOMETRIC_TOLERANCE").unwrap_or(e.params());
     // What it asks for beyond a characteristic, a value, a zone's shape, Ⓜ or Ⓛ and datums: a
@@ -1023,6 +1110,7 @@ fn tolerance(ex: &Exchange, e: &Entity, about: Option<&About>, aspects: &Aspects
         None => None,
     };
     let mut datums = Vec::new();
+    let mut datum_ids = Vec::new();
     if let Some(systems) = systems {
         let [system] = systems.as_list().unwrap_or(&[]) else { return Err("it does not name one datum system".into()) };
         let system = system.as_ref_id().and_then(|s| ex.get(s)).filter(|s| s.name() == "DATUM_SYSTEM");
@@ -1034,13 +1122,13 @@ fn tolerance(ex: &Exchange, e: &Entity, about: Option<&About>, aspects: &Aspects
         }
         for compartment in compartments {
             let c = compartment.as_ref_id().and_then(|c| ex.get(c)).ok_or("a missing datum compartment")?;
-            let label = c
+            let (datum, label) = c
                 .params()
                 .get(4)
                 .and_then(Param::as_ref_id)
-                .and_then(|d| ex.get(d))
-                .filter(|d| d.name() == "DATUM")
-                .and_then(|d| d.params().get(4).and_then(Param::as_str))
+                .and_then(|d| Some((d, ex.get(d)?)))
+                .filter(|(_, d)| d.name() == "DATUM")
+                .and_then(|(id, d)| Some((id, d.params().get(4).and_then(Param::as_str)?)))
                 .ok_or("a datum compartment of a common datum or no datum (one datum each is read)")?;
             if too_long(label) {
                 return Err(format!("it names datum {}: {TOO_LONG}", clip(label)));
@@ -1050,9 +1138,10 @@ fn tolerance(ex: &Exchange, e: &Entity, about: Option<&About>, aspects: &Aspects
                 return Err(cannot_keep(&lost.iter().map(|m| format!("{m} on datum {label}")).collect::<Vec<_>>()));
             }
             datums.push(PmiDatumRef { label: label.to_owned(), material });
+            datum_ids.push(datum);
         }
     }
-    Ok(PmiTolerance { kind, name, value_mm, zone: zone.unwrap_or(PmiZone::Width), material, datums, items: toleranced })
+    Ok((PmiTolerance { kind, name, value_mm, zone: zone.unwrap_or(PmiZone::Width), material, datums, items: toleranced }, datum_ids))
 }
 
 #[cfg(test)]
