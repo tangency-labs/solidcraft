@@ -8,7 +8,7 @@
 //! Planes and round cylinders are measured by their outlines. Every other face is read from its
 //! exact surface as small flat pieces, so its areas are close approximations.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use cad_geom::Aabb3;
 use cad_geom::constraint::values::distinct_points;
@@ -61,7 +61,8 @@ const COARSE_TURN: f64 = 2.0 * PIECE_TURN;
 /// How much further along the pull a face must lie to block another where one of them is a piece,
 /// as a part of how far the pieces may lie off.
 const PIECE_HEIGHT: f64 = 0.1;
-/// The most pieces a curved face is read in, about 38 MB of corners. A ball takes 4,096.
+/// The most pieces a curved face is read in, and the most triangles they are cut from, about 38 MB
+/// of corners. A ball takes about 4,000.
 const MOST_PIECES: usize = 262_144;
 /// The most pieces of all curved faces of a body together, which are held at once.
 const MOST_PIECES_BODY: usize = 1_048_576;
@@ -263,7 +264,7 @@ fn measure(body: &Body, up: Vec3, limit: Option<u64>, stopped: &dyn Fn() -> bool
     }
     let mut spent = shades.spent;
     if !spent && found.iter().any(|f| f.approximate) {
-        spent = !estimate(body, &parts, &faces, &boxes, up, &mut found, &mut poll)?;
+        spent = !estimate(body, &parts, &shades.parts, &faces, &boxes, up, &mut found, &mut poll)?;
     }
     for (entry, _) in found.iter_mut().zip(&faces).filter(|(_, face)| face.curved) {
         doubt(entry);
@@ -500,9 +501,11 @@ impl Cutter {
         let found = body.with_trimmed_face(f, |surface| triangles(&mut Opened(surface), self.chord, self.turn.to_radians(), most, poll));
         let Ok(Some(found)) = found else { return Ok(Err(Reason::Unreadable)) };
         let Some(found) = found? else { return Ok(Err(Reason::Unreadable)) };
-        let pieces = patches(f, solid, &found, self.up, self.chord);
         // One cut where the face turns over makes two.
-        self.left = self.left.saturating_sub(pieces.len());
+        let pieces = patches(f, solid, &found, self.up, self.chord);
+        if pieces.len() > most {
+            return Ok(Err(Reason::Unreadable));
+        }
         let mut found = 0.0;
         for piece in &pieces {
             // One without an area adds nothing, so that the face comes out uncovered if it matters.
@@ -511,6 +514,7 @@ impl Cutter {
         if pieces.is_empty() || uncovered(found, area) {
             return Ok(Err(Reason::NotCovered));
         }
+        self.left = self.left.saturating_sub(pieces.len());
         Ok(Ok(Part::Pieces(pieces)))
     }
 }
@@ -709,14 +713,32 @@ fn doubt(entry: &mut FaceUndercut) {
 
 /// Measures the body again with coarser outlines and pieces, and gives every approximate face the
 /// difference as its error. `false` when the limit ran out: then no error is known.
-fn estimate(body: &Body, parts: &[Part], faces: &[Face], boxes: &[Aabb3], up: Vec3, found: &mut [FaceUndercut], poll: &mut Poll<'_>) -> Result<bool> {
-    let shades = match coarser(body, parts, faces, boxes, up, poll) {
-        Ok(shades) if !shades.spent => shades,
+///
+/// A curved face may be too small for the coarser pieces. In that pass its box stands for it, and
+/// nothing is learned there of the face, nor of those that have it near in either pass: they keep
+/// what the finer pass found, and their error stays unknown.
+fn estimate(
+    body: &Body,
+    parts: &[Part],
+    fine: &[Shade],
+    faces: &[Face],
+    boxes: &[Aabb3],
+    up: Vec3,
+    found: &mut [FaceUndercut],
+    poll: &mut Poll<'_>,
+) -> Result<bool> {
+    let (shades, lost) = match coarser(body, parts, faces, boxes, up, poll) {
+        Ok((shades, lost)) if !shades.spent => (shades, lost),
         Ok(_) | Err(Halt::Spent) => return Ok(false),
         Err(Halt::Stopped) => return Err(stop()),
     };
-    for (part, shade) in parts.iter().zip(&shades.parts) {
-        if let Some(entry) = face_of(part).and_then(|f| found.get_mut(f)).filter(|entry| entry.approximate) {
+    let by_a_lost_one = |shade: &Shade| matches!(shade, Shade::Measured(s) if s.near.iter().any(|f| lost.contains(f)));
+    for ((part, shade), fine) in parts.iter().zip(&shades.parts).zip(fine) {
+        let Some(f) = face_of(part) else { continue };
+        if lost.contains(&f) || by_a_lost_one(shade) || by_a_lost_one(fine) {
+            continue;
+        }
+        if let Some(entry) = found.get_mut(f).filter(|entry| entry.approximate) {
             settle(entry, shade);
         }
     }
@@ -766,11 +788,21 @@ fn settle(entry: &mut FaceUndercut, shade: &Shade) {
     }
 }
 
-fn coarser(body: &Body, parts: &[Part], faces: &[Face], boxes: &[Aabb3], up: Vec3, poll: &mut Poll<'_>) -> std::result::Result<Shades, Halt> {
+/// The body measured with coarser outlines and pieces, and the curved faces that a box stands for
+/// there because the coarser pieces can't.
+fn coarser(
+    body: &Body,
+    parts: &[Part],
+    faces: &[Face],
+    boxes: &[Aabb3],
+    up: Vec3,
+    poll: &mut Poll<'_>,
+) -> std::result::Result<(Shades, BTreeSet<usize>), Halt> {
     let sag = COARSER * SAG;
     let mut edges = Edges::new(body, sag);
     let mut coarse = Vec::with_capacity(parts.len());
     let mut cutter = Cutter::coarse(up);
+    let mut lost = BTreeSet::new();
     for part in parts {
         poll.tick(1)?;
         coarse.push(match part {
@@ -785,18 +817,15 @@ fn coarser(body: &Body, parts: &[Part], faces: &[Face], boxes: &[Aabb3], up: Vec
                     coarse.push(part.clone());
                     continue;
                 };
-                match cutter.read(body, f, face.solid, area, poll)? {
-                    Ok(pieces) => pieces,
-                    // So few pieces miss too much of a small round outline. The finer ones were
-                    // found to cover it, and a stand-in would leave its neighbours unchecked.
-                    Err(Reason::NotCovered) => part.clone(),
-                    Err(_) => stand_in(f, face, boxes),
-                }
+                cutter.read(body, f, face.solid, area, poll)?.unwrap_or_else(|_| {
+                    lost.insert(f);
+                    stand_in(f, face, boxes)
+                })
             }
             Part::Unread { .. } => part.clone(),
         });
     }
-    shade(&coarse, up, &tolerances(COARSE_STEPS, COARSER), poll)
+    Ok((shade(&coarse, up, &tolerances(COARSE_STEPS, COARSER), poll)?, lost))
 }
 
 #[cfg(test)]
@@ -868,6 +897,7 @@ mod tests {
                 lean: 0.0,
                 at,
                 blocked_by,
+                near: Vec::new(),
                 error: SAG,
             })
         };
@@ -970,6 +1000,7 @@ mod tests {
             whole: false,
             at: (blocked > 0.0).then(|| v(1.0, 2.0, 3.0)),
             blocked_by: if blocked > 0.0 { vec![3] } else { Vec::new() },
+            near: Vec::new(),
             error: SAG,
         }
     }
@@ -1093,6 +1124,9 @@ mod tests {
         cutter.left = 2 * one + 500;
         assert_eq!([read(&mut cutter), read(&mut cutter), read(&mut cutter)], [Ok(one), Ok(one), Err(Reason::Unreadable)]);
         assert_eq!(cutter.left, 500);
+        // Those cut where the ball turns over are more than its triangles, 4,096.
+        let mut cutter = Cutter { left: 4096, ..Cutter::fine(Vec3::new(1.0, 2.0, 3.0)) };
+        assert_eq!((read(&mut cutter), cutter.left), (Err(Reason::Unreadable), 4096));
         // Pieces that don't add up to the face are not taken, in either pass.
         for mut cutter in [Cutter::fine(Vec3::Z), Cutter::coarse(Vec3::Z)] {
             let off = cutter.read(&ball, 0, 0, 1.05 * area, &mut Poll::new(&stopped, None));

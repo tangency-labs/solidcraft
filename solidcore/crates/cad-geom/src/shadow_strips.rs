@@ -204,6 +204,9 @@ pub struct Shaded {
     pub at: Option<Vec3>,
     /// The faces that block some of it, in order.
     pub blocked_by: Vec<usize>,
+    /// The faces near enough to be asked whether they cover it, in order, itself among them where
+    /// it may cover itself. Without these it would measure the same.
+    pub near: Vec<usize>,
     /// The largest [`Patch::error`] among the face itself and those near enough to be asked
     /// whether they cover it: what is narrower than a few times this may be missed.
     pub error: f64,
@@ -726,14 +729,19 @@ struct Sum {
     lean: f64,
     widest: Option<(f64, Vec3)>,
     by: BTreeSet<usize>,
+    near: BTreeSet<usize>,
     error: f64,
 }
 
 impl Sum {
-    /// Takes in how far off the outline of a patch is, and those of what may cover it.
+    /// Takes in what may cover a patch, and how far off its outline and theirs are.
     fn rough(&mut self, own: f64, near: &[&Blocker<'_>]) {
         let errors = near.iter().map(|b| b.seen.error);
         self.error = errors.fold(self.error.max(own), f64::max);
+        // Those of one face come one after the other.
+        let runs = near.chunk_by(|a, b| a.seen.face == b.seen.face);
+        self.near
+            .extend(runs.filter_map(|run| run.first()).map(|b| b.seen.face));
     }
 
     /// Adds what covers one side of a face, or a wall, and returns the free area of it.
@@ -765,6 +773,7 @@ impl Sum {
             whole: self.blocked > 0.0 && free + self.unsure <= 1e-9 * self.total,
             at: self.widest.map(|(_, at)| at),
             blocked_by: self.by.into_iter().collect(),
+            near: self.near.into_iter().collect(),
             error: self.error,
         }
     }
@@ -2211,6 +2220,10 @@ mod tests {
         let got = run(&parts, z());
         let errors: Vec<f64> = (0..5).map(|i| measured(&got, i).error).collect();
         assert_eq!(errors, [0.05, 0.05, SAG, 0.05, SAG]);
+        // The lid and the wall beside it lie by the pieces; the last wall by the second floor.
+        let near = [0, 1, 3].map(|i| measured(&got, i).near.as_slice());
+        assert_eq!(near, [&[2][..], &[0], &[0, 2]]);
+        assert!([2, 4].iter().all(|&i| !measured(&got, i).near.contains(&2)));
     }
 
     /// A piece on edge whose face looks up, under a lid over 4 of its 10 and with nothing below:

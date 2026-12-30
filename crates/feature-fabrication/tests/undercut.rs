@@ -616,6 +616,33 @@ fn a_shallow_dome_comes_free() {
     }
 }
 
+/// The dome is too small for the pieces of the coarser pass, so nothing is known of how far off what lies
+/// under it is. That is told, and not taken for no error at all.
+#[test]
+fn an_error_that_was_not_measured_is_not_told() {
+    let ball = sphere(v(0.0, 0.0, 20.0), 10.0).unwrap();
+    // The lowest part of a ball of radius 10, with a rim of radius 3, over a plate.
+    let rim = 20.0 - 91f64.sqrt();
+    let cap = cut(&ball, &block([-20.0, -20.0, rim], [40.0; 3]));
+    let plate = block([-10.0, -10.0, 0.0], [20.0, 20.0, 5.0]);
+    let apart = transform(&slanted(), v(100.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0).unwrap();
+    let body = join_apart(&[plate, cap, apart]).unwrap().unwrap();
+    let report = check(&body, Z);
+    let of = |area: f64| {
+        let found = faces(&report, |f| f.undercut > 0.0 && (f.area.unwrap() - area).abs() < 0.01);
+        let [f] = found[..] else { panic!("{area}: {found:?} {report:#?}") };
+        &report.faces[f]
+    };
+    // The plate's top under the rim, π × 3², and the dome, 2π × 10 (10 - √91).
+    let (top, dome) = (of(400.0), of(20.0 * PI * (10.0 - 91f64.sqrt())));
+    near(top.undercut, 9.0 * PI, 0.02 * 9.0 * PI);
+    assert_eq!((top.approximate, top.error, dome.error), (true, None, None));
+    // The hole at 45° is nowhere near: 2π × 4 × 20√2.
+    let hole = of(160.0 * 2f64.sqrt() * PI);
+    assert!(hole.error.is_some_and(|e| e > 0.0), "{hole:?}");
+    assert_eq!(totals(&report)[4..], [0.0; 3]);
+}
+
 /// The wall of an oval post is straight, also where the turn of the part leaves its normals a
 /// rounding error off level.
 #[test]
