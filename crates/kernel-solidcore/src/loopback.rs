@@ -429,6 +429,15 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         Self::held(crate::held_kernel::bypassed(|| crate::extrude_sheet(plane, chains, start, end)))
     }
 
+    fn extrude_sheet_tapered(
+        &self,
+        plane: &solidcore_record::Plane,
+        regions: &[solidcore_record::Region2],
+        tapers: &[solidcraft_kernel_api::Taper],
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        Self::held(crate::surfaces::tapered_walls(plane, regions, tapers))
+    }
+
     fn revolve_sheet(
         &self,
         plane: &solidcore_record::Plane,
