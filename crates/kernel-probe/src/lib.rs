@@ -26,7 +26,7 @@ use solidcraft_kernel_api::record::{Plane, Region2, Seg2, Vec3};
 use solidcraft_kernel_api::{
     BackendError, BackendId, BoolOp, ClassifiedPoint, EdgeExact, Exported, ExtrudeSides, FaceExact, FaceHit, HeldBody, HeldCurve, HeldCurveKind,
     HeldEdge, HeldFace, HeldHistory, HeldKernel, HeldLoop, HeldMass, HeldMesh, HeldPlane, HeldRegion, HeldShell, HeldSplitTool, HeldSurface,
-    HeldTopology, Note, Primitive, StoredBody, UnitNormal, Validity,
+    HeldTopology, Note, Place, PlaceOn, Primitive, StoredBody, UnitNormal, Validity,
 };
 
 /// The probe kernel's name.
@@ -549,6 +549,23 @@ fn cut(body: &ProbeBox, k: usize, at: f64) -> Option<[ProbeBox; 2]> {
 /// ([`HeldKernel`]): it makes boxes, and takes no other operation.
 #[derive(Debug, Default)]
 pub struct ProbeKernel;
+
+/// The probe kernel with something to say: every box it makes has this note, at one corner.
+#[derive(Debug)]
+pub struct NotingKernel(pub &'static str);
+
+impl HeldKernel for NotingKernel {
+    fn backend(&self) -> BackendId {
+        BackendId(NAME)
+    }
+
+    fn primitive(&self, p: &Primitive) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        let Primitive::Box { a, b } = p else { return None };
+        let at = vec![Place { on: PlaceOn::Made, point: Some(*b), edge: None, face: None }];
+        let made = ProbeBox::new([a.x, a.y, a.z], [b.x, b.y, b.z])?.noting(vec![Note { text: self.0.into(), at }]);
+        Some(Ok(std::sync::Arc::new(made)))
+    }
+}
 
 impl HeldKernel for ProbeKernel {
     fn backend(&self) -> BackendId {

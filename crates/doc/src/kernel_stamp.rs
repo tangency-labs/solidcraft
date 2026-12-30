@@ -361,26 +361,11 @@ mod tests {
     /// comes back from the model's cache.
     #[test]
     fn a_kernels_note_on_a_body_is_its_features_warning() {
-        use solidcraft_kernel_api::{BackendError, BackendId, HeldBody, HeldKernel, Note, Place, PlaceOn, Primitive};
-        use solidcraft_kernel_probe::ProbeBox;
-        #[derive(Debug)]
-        struct Noting;
-        impl HeldKernel for Noting {
-            fn backend(&self) -> BackendId {
-                BackendId(solidcraft_kernel_probe::NAME)
-            }
-
-            fn primitive(&self, p: &Primitive) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
-                let Primitive::Box { a, b } = p else { return None };
-                let at = vec![Place { on: PlaceOn::Made, point: Some(*b), edge: None, face: None }];
-                let made = ProbeBox::new([a.x, a.y, a.z], [b.x, b.y, b.z])?.noting(vec![Note { text: "one corner is sharp".into(), at }]);
-                Some(Ok(std::sync::Arc::new(made)))
-            }
-        }
+        use solidcraft_kernel_probe::NotingKernel;
         let mut doc = Document::new("notes");
         let kind = |length: &str| serde_json::json!({"type": "box", "corner": [0.0, 0.0, 0.0], "length": length, "width": "20", "height": "5", "operation": "new_body"});
         let id = feature(&mut doc, kind("10"));
-        doc.runs_on = RunsOn::only(WorkKernel::only(std::sync::Arc::new(Noting)));
+        doc.runs_on = RunsOn::only(WorkKernel::only(std::sync::Arc::new(NotingKernel("one corner is sharp"))));
         let mut longer = doc.clone();
         longer.features.iter_mut().find(|f| f.id == id).unwrap().kind = serde_json::from_value(kind("12")).unwrap();
         let mut model = Model::new();
