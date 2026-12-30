@@ -11576,6 +11576,7 @@ fn rolling_wall_rounds(
         tag: PICKED_ID,
         alone: false,
         later_contact: LaterContact::Allow,
+        onto_earlier: OntoEarlier::Allowed,
         feet: TurnFeet::AsMade,
     };
     let mut refused = None;
