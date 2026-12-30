@@ -14,7 +14,7 @@ use solidcraft_kernel::CylinderFace;
 
 use super::{FacePick, Snap, XRef, component_bodies};
 use crate::history_names::Match;
-use crate::{DocError, Document, IDENTITY, Mat, ModelBody, ModelState, Result, apply_point, apply_vector, mat_inverse};
+use crate::{DocError, Document, IDENTITY, Mat, ModelBody, ModelState, Result, apply_point, apply_vector, mat_inverse, mat_mul};
 
 /// A face found by its persistent name: its body, its index there, the point of it nearest the
 /// pick (the component's coordinates) and the body's offset (a body moved in from another
@@ -88,7 +88,9 @@ fn face_by_name<'a>(doc: &Document, st: &'a ModelState, component: u64, pick: Ve
     // On none of them (the face's body has gone to another component since): wherever the name
     // is now. Never silently resolve onto a different linked component's own bodies (e.g. after
     // single-placement `component.relink` when a face was not matched onto the new source).
-    super::LOOKED_EVERYWHERE.set(true);
+    super::LOOKED_EVERYWHERE.with_borrow_mut(|owners| {
+        owners.get_or_insert_default();
+    });
     let hit = crate::name_lookup::locate_face(st, name, pick).ok_or_else(|| gone(name))?;
     let body = st.bodies.get(hit.body).ok_or_else(|| gone(name))?;
     if body.component != component
@@ -108,12 +110,41 @@ fn face_by_name<'a>(doc: &Document, st: &'a ModelState, component: u64, pick: Ve
         }
         super::FOUND_FOR_THIS_SOLVE.set(true);
     }
-    let Some(offset) = doc.model_body_offset(body).copied() else {
-        return Ok(NamedFace { body, face: hit.face, point: hit.point, offset: IDENTITY, pieces: Vec::new(), whole_of_piece: false });
-    };
+    // The body's own coordinates are its component's: seen from the side's component, the body is where the
+    // design shows it (#41827).
+    let owner = doc.model_body_component(body);
+    super::LOOKED_EVERYWHERE.with_borrow_mut(|owners| owners.get_or_insert_default().push(owner));
+    let own = doc.model_body_offset(body).copied().unwrap_or(IDENTITY);
+    let offset = mat_mul(&seen_from(doc, component, owner).ok_or_else(|| gone(name))?, &own);
+    if offset == IDENTITY {
+        return Ok(NamedFace { body, face: hit.face, point: hit.point, offset, pieces: Vec::new(), whole_of_piece: false });
+    }
     let inv = mat_inverse(&offset).ok_or_else(|| gone(name))?;
     let (face, at) = crate::naming::face_on_body(body, name, apply_point(&inv, pick)).ok_or_else(|| gone(name))?;
     Ok(NamedFace { body, face, point: apply_point(&offset, at), offset, pieces: Vec::new(), whole_of_piece: false })
+}
+
+/// The component of the body that the first face `side`'s snap itself is on is found on, for a side on
+/// `component`. A frame kept from an earlier solve under the component's own bodies was found on one of them.
+pub(super) fn owner<'a, B: IntoIterator<Item = &'a ModelBody>>(
+    doc: &Document,
+    st: &ModelState,
+    component: u64,
+    side: &super::JointOrigin,
+    bodies_for: &impl Fn(u64) -> B,
+) -> Option<u64> {
+    let (Snap::FaceCenter { pick, face, .. } | Snap::CircleCenter { pick, face, .. }) = &side.snap else { return None };
+    if super::origin_key(doc, side, bodies_for).is_some_and(|(key, bodies)| matches!(st.origin_frames.get(&key, &bodies), Some(Ok(_)))) {
+        return Some(component);
+    }
+    st.origin_frames.note_resolved();
+    Some(doc.model_body_component(named_face(doc, st, component, *pick, face.as_deref()?).ok()?.body))
+}
+
+/// Where the design has component `other`, in the coordinates of `component` (`None`: a singular placement).
+pub(super) fn seen_from(doc: &Document, component: u64, other: u64) -> Option<Mat> {
+    let (here, there) = (doc.component_transform(component), doc.component_transform(other));
+    if here == there { Some(IDENTITY) } else { Some(mat_mul(&mat_inverse(&here)?, &there)) }
 }
 
 /// Whether a solve keeps every placement of `component` where it is, though not all are grounded: the other
@@ -714,6 +745,57 @@ pub(super) fn named_round(doc: &Document, st: &ModelState, component: u64, pick:
     Ok(Some(own.at_end(chosen, &nf.offset)))
 }
 
+/// Flat supports reached from each end of the named cylindrical wall. The kernel owns the
+/// topology walk and circle measurements; names and fallback selection stay with the joint.
+fn flat_supports(nf: &NamedFace, own: &RoundFace) -> Vec<((f64, f64), solidcraft_kernel::FlatHoleSupport)> {
+    if own.is_cone() {
+        return Vec::new();
+    }
+    ends(&own.cyl)
+        .into_iter()
+        .filter_map(|end| {
+            let near = Round::at(own.cyl, end).centre;
+            let support = solidcraft_kernel::flat_hole_support(&nf.body.body, nf.face, near)?;
+            Some((end, support))
+        })
+        .collect()
+}
+
+fn support_named(nf: &NamedFace, support: &solidcraft_kernel::FlatHoleSupport, name: &str) -> bool {
+    let names = crate::naming::names(nf.body);
+    face_name_match(nf.body, &names, support.face, name).is_some()
+}
+
+/// A flat seat past a chamfer keeps the cylindrical wall as its anchor. Other circle snaps
+/// use exactly the original resolver, including its special cases for old face names.
+pub(super) fn named_round_support(
+    doc: &Document,
+    st: &ModelState,
+    component: u64,
+    pick: Vec3,
+    face: &str,
+    end: Option<&str>,
+    past_chamfer: bool,
+) -> Result<Option<Round>> {
+    if !past_chamfer {
+        return named_round(doc, st, component, pick, face, end);
+    }
+    let nf = named_face(doc, st, component, pick, face)?;
+    let Some(own) = nf.own_round() else { return Ok(nf.torus()) };
+    let supports = flat_supports(&nf, &own);
+    let found = end.and_then(|name| supports.iter().find(|(_, support)| support_named(&nf, support, name)));
+    let chosen = match found {
+        Some((end, _)) => *end,
+        None => end_by_pick(&nf, &own, pick),
+    };
+    let mut round = own.at_end(chosen, &nf.offset);
+    if let Some((_, support)) = found.or_else(|| supports.iter().find(|(end, _)| *end == chosen)) {
+        round.centre = apply_point(&nf.offset, support.centre);
+        round.z = apply_vector(&nf.offset, support.outward);
+    }
+    Ok(Some(round))
+}
+
 /// The end of named round face `own` whose rim meets the face called `name`, directly or across
 /// an added chamfer or fillet; `None` when neither rim does. A countersink saved in pieces
 /// (`F4:csink:side:1`) is the one round face it is now, as the wall is in [`named_face`].
@@ -730,9 +812,20 @@ fn end_by_name(nf: &NamedFace, own: &RoundFace, name: &str) -> Option<(f64, f64)
 /// Whether a rim of the round face called `face` meets the face called `end`, as
 /// [`named_round`] looks for it (`false`: it takes the end nearer `pick` instead). `None` when
 /// the face is gone or not round.
-pub(super) fn named_end_meets(doc: &Document, st: &ModelState, component: u64, pick: Vec3, face: &str, end: &str) -> Option<bool> {
+pub(super) fn named_end_meets(
+    doc: &Document,
+    st: &ModelState,
+    component: u64,
+    pick: Vec3,
+    face: &str,
+    end: &str,
+    past_chamfer: bool,
+) -> Option<bool> {
     let nf = named_face(doc, st, component, pick, face).ok()?;
     let own = nf.own_round().or_else(|| nf.bounded_cylinder())?;
+    if past_chamfer {
+        return Some(flat_supports(&nf, &own).iter().any(|(_, support)| support_named(&nf, support, end)));
+    }
     Some(end_by_name(&nf, &own, end).is_some())
 }
 
@@ -758,7 +851,7 @@ pub fn single_rim_end(doc: &Document, st: &ModelState, component: u64, pick: Vec
             best = Some((off, name.clone()));
         }
     }
-    best.map(|(_, end)| Snap::CircleCenter { pick, face: Some(face.to_string()), end: Some(end), x: None })
+    best.map(|(_, end)| Snap::CircleCenter { pick, face: Some(face.to_string()), end: Some(end), past_chamfer: false, x: None })
 }
 
 /// A conical round face at `pick` (component coordinates) and its circular rim end nearer `pick`,
@@ -1228,7 +1321,7 @@ pub fn between_round_axis(doc: &Document, st: &ModelState, component: u64, a: &F
         return None;
     };
     let face = crate::naming::face_names(body).get(f).filter(|n| !n.is_empty()).cloned()?;
-    Some(Snap::CircleCenter { pick: a.pick, face: Some(face), end: Some(a.face.clone()), x: None })
+    Some(Snap::CircleCenter { pick: a.pick, face: Some(face), end: Some(a.face.clone()), past_chamfer: false, x: None })
 }
 
 /// How far, in degrees, the two ends of a prism may lean apart and still be its ends
@@ -1352,7 +1445,13 @@ pub fn round_ends_at(doc: &Document, st: &ModelState, component: u64, centre: Ve
                 let off = radial + (along - at).abs();
                 if off <= tol {
                     let end = rim_neighbour(b, f, &c, at).and_then(|n| names.get(n)).filter(|n| !n.is_empty()).cloned();
-                    found.push((tier, off, false, rf.is_cone(), Snap::CircleCenter { pick: centre, face: Some(face.clone()), end, x: None }));
+                    found.push((
+                        tier,
+                        off,
+                        false,
+                        rf.is_cone(),
+                        Snap::CircleCenter { pick: centre, face: Some(face.clone()), end, past_chamfer: false, x: None },
+                    ));
                 }
                 if !rf.is_cone() {
                     for (adj, bevel_at) in bevel_end_faces(b, f, &c, end_pair) {
@@ -1365,7 +1464,7 @@ pub fn round_ends_at(doc: &Document, st: &ModelState, component: u64, centre: Ve
                                 bevel_off,
                                 true,
                                 false,
-                                Snap::CircleCenter { pick: centre, face: Some(face.clone()), end: Some(end_name), x: None },
+                                Snap::CircleCenter { pick: centre, face: Some(face.clone()), end: Some(end_name), past_chamfer: false, x: None },
                             ));
                         }
                     }
@@ -1441,18 +1540,23 @@ pub fn round_edge_axis_at(doc: &Document, st: &ModelState, component: u64, centr
 /// there), so it keeps that end when the design changes. Other snaps, and one whose end is named
 /// already, are left as they are.
 pub fn pin_end(doc: &Document, st: &ModelState, component: u64, snap: &mut Snap) {
-    let Snap::CircleCenter { pick, face: Some(face), end: end @ None, .. } = snap else { return };
+    let Snap::CircleCenter { pick, face: Some(face), end: end @ None, past_chamfer, .. } = snap else { return };
     let Ok(nf) = named_face(doc, st, component, *pick, face) else { return };
     let Some(own) = nf.own_round() else { return };
-    let (at, _) = end_by_pick(&nf, &own, *pick);
-    *end = rim_neighbour(nf.body, nf.face, &own.cyl, at).and_then(|n| crate::naming::face_names(nf.body).get(n).cloned()).filter(|n| !n.is_empty());
+    let chosen = end_by_pick(&nf, &own, *pick);
+    let neighbour = if *past_chamfer {
+        flat_supports(&nf, &own).into_iter().find(|(end, _)| *end == chosen).map(|(_, support)| support.face)
+    } else {
+        rim_neighbour(nf.body, nf.face, &own.cyl, chosen.0)
+    };
+    *end = neighbour.and_then(|n| crate::naming::face_names(nf.body).get(n).cloned()).filter(|n| !n.is_empty());
 }
 
 /// The names of the faces across the rims at the ends of the cylindrical or conical face a named
 /// circle-centre snap of `component` names (what its `end` can be, including planar ends
 /// reachable across an added chamfer or fillet); empty when the snap names no round face.
 pub fn end_faces(doc: &Document, st: &ModelState, component: u64, snap: &Snap) -> Vec<String> {
-    let Snap::CircleCenter { pick, face: Some(face), .. } = snap else { return Vec::new() };
+    let Snap::CircleCenter { pick, face: Some(face), past_chamfer, .. } = snap else { return Vec::new() };
     let Ok(nf) = named_face(doc, st, component, *pick, face) else { return Vec::new() };
     // A round face with one circular rim only (a hole into a cross bore) still has that end to name (#34468).
     let Some(own) = nf.own_round().or_else(|| nf.bounded_cylinder()) else { return Vec::new() };
@@ -1466,6 +1570,12 @@ pub fn end_faces(doc: &Document, st: &ModelState, component: u64, snap: &Snap) -
             out.push(n.clone());
         }
     };
+    if *past_chamfer {
+        for (_, support) in flat_supports(&nf, &own) {
+            push(support.face);
+        }
+        return out;
+    }
     for end in own.valid_ends(nf.body.body.size()) {
         if let Some(direct) = rim_neighbour(nf.body, nf.face, &own.cyl, end.0) {
             push(direct);
