@@ -4981,3 +4981,45 @@ fn the_settings_panel_does_not_repeat_the_steps_of_the_stage_bar() {
     h.step(&json!({"click":{"handle":"render:scene:light"}})).unwrap();
     assert_eq!(selected_editor(&h.app), Editor::Environment);
 }
+
+/// Every editor of the right panel keeps the card's margin (#39157): no text starts at the panel's
+/// edge, and the pinned buttons start where the rows above them do.
+#[test]
+fn every_editor_and_its_pinned_buttons_keep_the_margin_of_the_card() {
+    let mut h = fixture();
+    let side = crate::ui_kit::Panel::environment_inset().leftf();
+    assert!(side >= 6.0);
+    for (editor, name) in [
+        (Editor::Scene, "scene"),
+        (Editor::Appearance, "appearance"),
+        (Editor::Wear, "wear"),
+        (Editor::Environment, "environment"),
+        (Editor::Lighting, "lighting"),
+        (Editor::Camera, "shot"),
+        (Editor::Output, "output"),
+        (Editor::Sampling, "sampling"),
+        (Editor::Effects, "effects"),
+        (Editor::Check, "check"),
+    ] {
+        select_editor(&mut h.app, editor);
+        h.frames(3);
+        let editor = crate::scenario::rect_of(&format!("render:editor:{name}")).unwrap_or_else(|| panic!("no {name}"));
+        let mut texts = 0;
+        for clipped in &h.shapes {
+            crate::test_support::each_shape(&clipped.shape, &mut |shape| {
+                if let egui::Shape::Text(t) = shape
+                    && editor.contains(t.pos)
+                    && clipped.clip_rect.contains(t.pos)
+                {
+                    texts += 1;
+                    assert!(t.pos.x >= editor.left() + side - 0.5, "{name}: {:?} at {} of {editor:?}", t.galley.text(), t.pos.x);
+                }
+            });
+        }
+        assert!(texts > 0, "{name}: nothing read");
+        if name == "output" {
+            let button = crate::scenario::rect_of("render:output:render").unwrap();
+            assert!((button.left() - editor.left() - side).abs() < 1.0, "{button:?} under {editor:?}");
+        }
+    }
+}

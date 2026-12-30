@@ -280,11 +280,11 @@ pub(in crate::render_workspace) fn remove_is_current(app: &SolveApp) -> bool {
         && view.document.as_ref().is_some_and(|doc| Weak::ptr_eq(doc, &Arc::downgrade(&app.session.doc)))
 }
 
-pub(in crate::render_workspace) fn footer_stacked(app: &SolveApp, ui: &egui::Ui) -> bool {
+pub(in crate::render_workspace) fn footer_stacked(app: &SolveApp, ui: &egui::Ui, width: f32) -> bool {
     ui_kit::icon_label_width(ui, tr!(app, "render.inspector_save_library"), Some("plus"), false)
         + ui.spacing().item_spacing.x
         + ui_kit::icon_label_width(ui, tr!(app, "render.inspector_reset"), None, false)
-        > ui.available_width()
+        > width
 }
 
 pub(in crate::render_workspace) fn footer(app: &mut SolveApp, ui: &mut egui::Ui, stacked: bool) {
