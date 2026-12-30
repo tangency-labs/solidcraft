@@ -37,7 +37,8 @@ pub struct BodyDistance {
     /// On the second body.
     pub to: Vec3,
     /// Measured on the exact faces and edges (false: on the meshes, for a mesh body or where the
-    /// exact geometry gave no answer).
+    /// exact geometry gave no answer; or on the faces, by a search that ended while the gap was
+    /// still closing).
     pub exact: bool,
     /// How much less the distance between two edges could still be, where the kernel's search
     /// stopped before it proved it the least one (#42337): infinite where nothing is known. 0 where
@@ -237,6 +238,33 @@ pub struct EdgeLine {
     pub end: Vec3,
     /// The unit direction of the line it runs along.
     pub direction: Vec3,
+}
+
+/// How the kernel stores one edge use's UV curve. A straight spline is still a spline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UseCurveKind {
+    Line,
+    /// Counts include repeated knots and all control points.
+    Spline {
+        knots: usize,
+        controls: usize,
+        rational: bool,
+    },
+    /// A known curve of another kind. A missing curve gives no answer.
+    Other,
+}
+
+/// One edge use's UV curve, described without fetching its coefficients.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct UseCurveInfo {
+    pub kind: UseCurveKind,
+    /// Start and end parameters of the edge, independent of the direction of this use. The
+    /// `parameter` of [`HeldBody::use_curve_uv`](crate::HeldBody::use_curve_uv) always lies in it.
+    pub edge_interval: [f64; 2],
+    /// The curve's own active interval, when available. It is in the same parameter as the edge's
+    /// but can differ from it by rounding, and the curve may give no point outside its own. So
+    /// clamp an edge parameter to this interval before evaluating; never rescale it.
+    pub interval: Option<[f64; 2]>,
 }
 
 /// One use of an edge round a face's loop with its pcurve (a body's `face_pcurves`): the edge
