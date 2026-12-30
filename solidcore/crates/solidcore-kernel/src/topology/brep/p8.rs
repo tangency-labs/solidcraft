@@ -93,7 +93,9 @@ use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_surface::p1::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
+use crate::primitive::primitive_creation::p2::net_on_a_line;
 use crate::query::face::p1 as qf1;
+use crate::query::face::p2 as qf2;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::{Surface, SurfaceKind};
@@ -458,13 +460,19 @@ pub fn create_faces_from_surface(
     continuity: ContinuityType,
     fenv: &mut FaceBuildEnv<'_, '_>,
 ) -> Result<Vec<FaceId>> {
-    create_faces_from_surface_within(k, b, surface, uv_domain, continuity, None, &[], fenv)
+    create_faces_from_surface_within(k, b, surface, uv_domain, continuity, None, &[], None, fenv)
 }
 
 /// Not upstream: [`create_faces_from_surface`] with, for `Some(angle_deg)`, the surface's
 /// tangent directions at the given section `vertices` in V taken as one only where they
 /// differ by no more than `angle_deg` degrees. Other knots retain the ordinary continuity
 /// rule, including every knot in U (across sections).
+///
+/// With `Some((d, left_out))` for `leave_out_lines`, a piece within `d` of one straight line gets
+/// no face and is added to `left_out`, after the number of faces made before it
+/// (`net_on_a_line`): it has no area. Where every piece is such a line none is left out, and the
+/// surface is taken as it is with `None`: refused, or, where one of its directions vanishes at a
+/// point the degeneracy test samples, made a face of no area, which the full check refuses.
 ///
 /// # Errors
 ///
@@ -477,6 +485,7 @@ pub fn create_faces_from_surface_within(
     continuity: ContinuityType,
     angle_deg: Option<f64>,
     vertices: &[f64],
+    leave_out_lines: Option<(f64, &mut Vec<(usize, Surface)>)>,
     fenv: &mut FaceBuildEnv<'_, '_>,
 ) -> Result<Vec<FaceId>> {
     let _ = uv_domain; // SM_REF1(crUVDomain)
@@ -533,14 +542,23 @@ pub fn create_faces_from_surface_within(
 
         // A pole can be internal to an otherwise G1 patch. Keep that collapsed
         // rail on a face boundary, even when the profile's seam is elsewhere.
+        let mut parts = Vec::new();
         for srf in sub_patches {
-            for part in split_pole_lines(k, srf, b.tolerance())? {
-                let dom = part.natural_uv_domain_with_nurb(k)?;
-                let region = b.infinite_region();
-                let made =
-                    create_face_in_region_from_surface(k, b, region, Some(part), &dom, fenv)?;
-                new_faces.push(made.face);
+            parts.extend(split_pole_lines(k, srf, b.tolerance())?);
+        }
+        let mut leave_out_lines =
+            leave_out_lines.filter(|(d, _)| !parts.iter().all(|part| net_on_a_line(part, *d)));
+        for part in parts {
+            if let Some((d, left_out)) = &mut leave_out_lines {
+                if net_on_a_line(&part, *d) {
+                    left_out.push((new_faces.len(), part));
+                    continue;
+                }
             }
+            let dom = part.natural_uv_domain_with_nurb(k)?;
+            let region = b.infinite_region();
+            let made = create_face_in_region_from_surface(k, b, region, Some(part), &dom, fenv)?;
+            new_faces.push(made.face);
         }
         Ok(())
     })?;
@@ -631,6 +649,39 @@ pub fn create_planar_face_with_3d_curves(
     tol_3d: f64,
     fenv: &mut FaceBuildEnv<'_, '_>,
 ) -> Result<Option<FaceId>> {
+    planar_face_with_3d_curves(k, b, region, curves, tol_3d, false, fenv)
+}
+
+/// [`create_planar_face_with_3d_curves`] of curves that run end to end by construction, made
+/// through [`p7::make_face_with_curves_strict`]: an edge longer than the tolerance keeps its
+/// two vertices, where matching them within twice the tolerance made one of them (#32256, the
+/// far cap of a drafted extrusion 0.00002 wide). Not upstream.
+///
+/// # Errors
+///
+/// Those of [`create_planar_face_with_3d_curves`].
+pub(crate) fn create_planar_face_with_exact_3d_curves(
+    k: &mut Kernel,
+    b: &mut Brep,
+    region: Option<RegionId>,
+    curves: &[Curve],
+    tol_3d: f64,
+    fenv: &mut FaceBuildEnv<'_, '_>,
+) -> Result<Option<FaceId>> {
+    planar_face_with_3d_curves(k, b, region, curves, tol_3d, true, fenv)
+}
+
+/// [`create_planar_face_with_3d_curves`], or with `exact`
+/// [`create_planar_face_with_exact_3d_curves`].
+fn planar_face_with_3d_curves(
+    k: &mut Kernel,
+    b: &mut Brep,
+    region: Option<RegionId>,
+    curves: &[Curve],
+    tol_3d: f64,
+    exact: bool,
+    fenv: &mut FaceBuildEnv<'_, '_>,
+) -> Result<Option<FaceId>> {
     // Check for region default.
     let region = region.or_else(|| b.infinite_region());
 
@@ -667,7 +718,12 @@ pub fn create_planar_face_with_3d_curves(
             loop_points: Vec::new(),
         };
         // (one surface for every face upstream: each face gets a copy)
-        let made = p7::make_face_with_curves(
+        let make = if exact {
+            p7::make_face_with_curves_strict
+        } else {
+            p7::make_face_with_curves
+        };
+        let made = make(
             k,
             b,
             region,
@@ -834,6 +890,8 @@ pub fn create_faces_with_curves(
         // The loop we will have to delete
         let big_loop = *at(&face_loops, 0)?;
 
+        let mut face_caches: std::collections::BTreeMap<FaceId, qf2::FacePointCache> =
+            std::collections::BTreeMap::new();
         let mut curve_total = 0usize;
         for &n_edges in loops {
             let mut v: Option<VertexId> = None; // the last vertex of the current loop
@@ -877,7 +935,20 @@ pub fn create_faces_with_curves(
                             let mut found = None;
                             for &f1 in faces.iter().flatten() {
                                 let mut pc = PointClassification::<EntityRef>::new(tol);
-                                qf1::point_3d_classify(
+                                if face_caches.get(&f1).is_none_or(|c| !c.is_fresh(b)) {
+                                    face_caches.remove(&f1);
+                                    if let Some(built) = qf2::FacePointCache::new(
+                                        k,
+                                        b,
+                                        f1,
+                                        true,
+                                        "query::face::p1::point_3d_classify",
+                                    )? {
+                                        face_caches.insert(f1, built);
+                                    }
+                                }
+                                let cache_ref = face_caches.get(&f1);
+                                qf1::point_3d_classify_cached(
                                     k,
                                     b,
                                     f1,
@@ -886,12 +957,16 @@ pub fn create_faces_with_curves(
                                     false,
                                     &mut pc,
                                     qf1::Point3dClassifyOptions::default(),
+                                    cache_ref,
                                 )?;
                                 if pc.point_class() == PointClassType::Face {
                                     found = Some(f1);
                                     break;
                                 }
                             }
+                            // Drop any cached face invalidated by lazy mutations (e.g. trim
+                            // creation or shared tolerance growth) during classification above.
+                            face_caches.retain(|_, c| c.is_fresh(b));
                             // if face not found then use first "big" face
                             match found {
                                 Some(face) => face,
@@ -967,6 +1042,30 @@ pub fn create_faces_with_curves(
 
                 // Update the current vertex:
                 v = next_v;
+            }
+            if let Some(target_face) = f {
+                let target_synced = face_caches.get_mut(&target_face).is_some_and(|cache| {
+                    cache.sync_after_disjoint_loop_append(
+                        k,
+                        b,
+                        "query::face::p1::point_3d_classify",
+                    )
+                });
+                if target_synced {
+                    let mut stale = Vec::new();
+                    for (&cached_f, cache) in &mut face_caches {
+                        if cached_f != target_face && !cache.advance_stamps_for_untouched_face(b) {
+                            stale.push(cached_f);
+                        }
+                    }
+                    for stale_f in stale {
+                        face_caches.remove(&stale_f);
+                    }
+                } else {
+                    face_caches.clear();
+                }
+            } else {
+                face_caches.clear();
             }
             curve_total += n_edges;
         }

@@ -1281,6 +1281,10 @@ fn lift(uv: [f64; 2]) -> [f64; 3] {
     [uv[0], uv[1], 0.0]
 }
 
+/// Exact-chart midpoint realization supplied by a certified terminal construction.
+/// Parameters are paired in operand order; no unconstrained proximity join.
+type TerminalMidpoint<'a> = dyn Fn([[f64; 2]; 2], [[f64; 2]; 2]) -> Option<CurvePoint> + 'a;
+
 /// One run as a 3D curve, its two UV curves, its type and its measured deviation, the
 /// spans over `tol` halved (each new node settled) for up to [`MAX_REFINE`] rounds.
 #[allow(clippy::too_many_arguments)]
@@ -1291,6 +1295,7 @@ fn build_run(
     periodic: bool,
     kind: CurveKind,
     exact_certified: bool,
+    terminal_midpoint: Option<&TerminalMidpoint<'_>>,
     tol: f64,
     out: &mut SurfaceIntersection,
 ) -> Result<(), Error> {
@@ -1322,7 +1327,18 @@ fn build_run(
         }
         // from the back, so earlier spans keep their indices
         for &i in over.iter().rev() {
-            if let Some(m) = fit.middle(pair, domains, &run, i) {
+            let middle = if let Some(realize) = terminal_midpoint {
+                let (a, b) = (run.get(i), run.get(i + 1));
+                match (a, b) {
+                    (Some(a), Some(b)) => realize(a.uv, b.uv)
+                        .map(|q| Node::of(&q))
+                        .filter(|m| between(m, a, b)),
+                    _ => None,
+                }
+            } else {
+                fit.middle(pair, domains, &run, i)
+            };
+            if let Some(m) = middle {
                 run.insert(i + 1, m);
             }
         }
@@ -1378,6 +1394,49 @@ fn touch(pair: &Pair<'_>, q: &CurvePoint, out: &mut SurfaceIntersection) -> Resu
     out.curve_types.push(TsectCurveType::Touching);
     out.deviations.push(norm(sub(a, b)));
     Ok(())
+}
+
+/// Fit guarded terminal equator runs without proximity joining or deduplication.
+/// The caller already split periodic seams and proved these are physical
+/// terminals; no isolated tiny run can be discarded by the general link scale.
+pub(crate) fn build_terminal_open(
+    k: &Kernel,
+    surfaces: [&Surface; 2],
+    patches: [&Patch; 2],
+    runs: &[Vec<CurvePoint>],
+    terminal_midpoint: &TerminalMidpoint<'_>,
+    tol: f64,
+) -> Result<SurfaceIntersection, Error> {
+    let domains = Domains::of(patches)?;
+    let pair = Pair {
+        k,
+        surfaces,
+        domain: domains.domain,
+    };
+    let mut out = SurfaceIntersection::default();
+    for run in runs {
+        if run.len() < 2
+            || !run.windows(2).all(|p| match p {
+                [a, b] => norm(sub(b.p, a.p)) > 0.0,
+                _ => false,
+            })
+        {
+            return Err(Error::Unsupported("degenerate terminal equator run"));
+        }
+        let nodes = run.iter().map(Node::of).collect();
+        build_run(
+            &pair,
+            &domains,
+            nodes,
+            false,
+            CurveKind::Crossing,
+            false,
+            Some(terminal_midpoint),
+            tol,
+            &mut out,
+        )?;
+    }
+    Ok(out)
 }
 
 /// The intersection `ssi` found between `patches` (made from `surfaces` by
@@ -1451,6 +1510,7 @@ pub fn build(
                 periodic,
                 curve.kind,
                 curve.exact_certified,
+                None,
                 tol,
                 &mut out,
             )?;

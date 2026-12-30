@@ -13,6 +13,9 @@ fn migrate_corner(corner: &mut Value) {
     }
 }
 
+/// Each feature by itself; one it changes has one of these words (see `README.md`).
+pub const EACH_FEATURE: &[&str] = &["sheet_corner_join", "sheet_flange"];
+
 pub fn step(value: &mut Value) -> crate::Result<()> {
     let Some(features) = value.get_mut("features").and_then(Value::as_array_mut) else { return Ok(()) };
     for feature in features {

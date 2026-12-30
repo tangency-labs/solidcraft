@@ -418,7 +418,7 @@ fn reloading_a_point_cloud_runs_off_the_window_thread() {
     assert_eq!(points(&h.app), 3);
     assert_eq!(h.app.status.as_ref().map(|s| s.0.as_str()), Some("Reload Point Cloud done"));
     // The open card folds its edits from here on, so an edit does not take the reload with it.
-    assert_eq!(h.app.tree.cloud_panel.as_ref().map(|p| p.depth), Some(h.app.session.undo.len()));
+    assert!(h.app.tree.cloud_panel.as_ref().is_some_and(|p| p.start.first_step(&h.app.session.undo).is_none()));
     h.app.run("edit.undo", json!({})).unwrap();
     assert_eq!(points(&h.app), 2);
 
@@ -602,6 +602,62 @@ fn update_links_and_open_linked_design_ask_before_a_network_location() {
     until_idle(&mut h);
     h.app.preferences.network_hosts.clear();
     crate::prefs::apply_network(&h.app.preferences);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Open This Component's Design on a plate that a linked unit links in its turn opens the plate's
+/// own file in a tab, asks first when the unit names it on another computer, and says so when it
+/// is gone (#26482, #33740).
+#[cfg(unix)]
+#[test]
+fn a_part_of_a_linked_design_opens_from_its_own_file() {
+    use crate::network_prompt::{Answer, answer};
+    let dir = scratch("nested-part");
+    let (plate, unit, case) = (dir.join("plate.sc"), dir.join("unit.sc"), dir.join("case.sc"));
+    let save_unit = |link: Option<&str>| {
+        let mut s = solidcraft_engine_app::session();
+        let part = s.execute("component.insert_design", &json!({"path": plate})).unwrap()["component"].as_u64().unwrap();
+        s.execute("file.save", &json!({"path": unit})).unwrap();
+        if let Some(link) = link {
+            s.doc_mut().links.get_mut(&part).unwrap().path = link.into();
+            s.execute("file.save", &json!({"path": unit})).unwrap();
+        }
+    };
+    let mut s = solidcraft_engine_app::session();
+    s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 5})).unwrap();
+    s.execute("file.save", &json!({"path": plate})).unwrap();
+    save_unit(None);
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.run("component.insert_design", json!({"path": unit, "structure": true})).unwrap();
+    h.app.run("file.save", json!({"path": case})).unwrap();
+    let doc = &h.app.session.doc;
+    let kept = doc.components.iter().find(|c| doc.link_keeping_component(c.id).is_some()).map(|c| c.id).unwrap();
+    let target = crate::context_menu::Target::Component { id: kept };
+    let row = crate::context_menu::entries(&h.app, &target).into_iter().find(|i| i.id == "ui.openComponentDesign").unwrap();
+    let pick = |h: &mut crate::scenario::Harness| crate::context_menu::run_item(&mut h.app, &row, egui::Pos2::ZERO);
+
+    // On another computer: it asks, and nothing is read until it is allowed.
+    save_unit(Some(r"\\evil.example\share\plate.sc"));
+    pick(&mut h);
+    assert_eq!(h.app.network_prompt.as_ref().map(|p| p.hosts.clone()), Some(vec!["evil.example".to_string()]));
+    assert!(h.app.file_load.idle(), "nothing is opened while it asks");
+    answer(&mut h.app, Answer::Cancel);
+    // Gone.
+    save_unit(Some("gone.sc"));
+    pick(&mut h);
+    assert!(h.app.file_load.idle() && h.app.status.as_ref().is_some_and(|s| s.0.contains("gone.sc")), "{:?}", h.app.status);
+    // There: it opens, and the assembly keeps its tab.
+    save_unit(None);
+    pick(&mut h);
+    let began = std::time::Instant::now();
+    while !h.app.file_load.idle() {
+        assert!(began.elapsed() < std::time::Duration::from_secs(120), "opening went on");
+        h.frames(1);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    h.frames(3);
+    assert_eq!(h.app.session.path.as_deref().map(std::path::Path::new), Some(plate.as_path()), "{:?}", h.app.status);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1888,6 +1944,32 @@ fn the_stand_up_offer_waits_beside_the_window_for_the_bodies_meshed_on_open() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// An offer still waiting for its estimate stays with its design through a tab switch (#6990). The
+/// switch moves the design's revision on, which read as a change to the design and dropped the
+/// offer: of several files opened at once, only the last was offered.
+#[test]
+fn a_waiting_stand_up_offer_waits_with_its_design_through_a_tab_switch() {
+    let dir = scratch("stand-up-later-tabs");
+    let path = dir.join("on_its_back.step").to_string_lossy().to_string();
+    let mut src = solidcraft_engine_app::session();
+    src.execute("solid.box", &json!({"length": 10, "width": 5, "height": 40})).unwrap();
+    src.execute("file.export", &json!({"path": path})).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, text.replace("'SolidCraft','SolidCraft'", "'SolidCraft','Example CAD'")).unwrap();
+    let mut w = Win::new();
+    let result = w.app.session.execute("file.insert_step", &json!({"path": path})).unwrap();
+    crate::open_meshing::start(&mut w.app, None);
+    crate::stand_up::offer(&mut w.app, &path, &[], Some(&result));
+    assert!(w.app.stand_up_later.is_some(), "the offer waits for its estimate");
+    crate::documents::new_design(&mut w.app);
+    assert!(w.app.stand_up_later.is_none(), "it waits in the other design's tab");
+    w.frame(vec![]);
+    crate::documents::switch(&mut w.app, 0);
+    frames_until(&mut w, "the offer is made", |app| app.stand_up_later.is_none());
+    assert!(w.app.stand_up.is_some() && w.app.stand_up_note, "the file is offered once its tab is shown again");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// An offer waiting for its estimate is not made when the offer was turned off meanwhile, and a
 /// file from another program gets no estimate at all when such files get no offer.
 #[test]
@@ -1977,6 +2059,45 @@ fn an_opened_files_import_warnings_are_said_on_the_web_as_on_the_desktop() {
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
     assert_eq!(desktop.app.status.as_ref().map(|s| (s.0.as_str(), s.2)), Some((warned.as_str(), false)));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The status line has room for the first warning only: the others are read in Messages, after
+/// a web or desktop open and after a drawing goes into a sketch.
+#[test]
+fn every_import_warning_is_kept_in_messages() {
+    let dir = scratch("every-warning");
+    let path = dir.join("triangle.obj");
+    std::fs::write(&path, "v 0 0 0\nv 10 0 0\nv 0 10 0\nv 1 nope 2\nf 1 2 3\nl 1 2\n").unwrap();
+    let path = path.to_string_lossy().into_owned();
+    let second = "1 line (l) element(s) are not faces and were left out";
+    let kept = |w: &Win, text: &str| w.app.messages.iter().any(|m| m.text == text);
+    let units = json!({"units": "mm"});
+
+    let mut web = Win::new();
+    web.app.open_path_with(&path, units.as_object().unwrap()).unwrap();
+    assert!(kept(&web, second), "web open");
+
+    let mut desktop = Win::new();
+    desktop.app.open_path_async_with_options(&path, units);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while desktop.app.file_load.busy() || desktop.app.session.model.state().bodies.is_empty() {
+        desktop.frame(vec![]);
+        assert!(std::time::Instant::now() < deadline, "the open finishes");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert!(kept(&desktop, second), "desktop open");
+
+    let svg = concat!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"20mm\" height=\"20mm\" viewBox=\"0 0 20 20\">",
+        "<rect width=\"5\" height=\"5\"/><image width=\"1\" height=\"1\" href=\"p.png\"/><use href=\"#nothing\"/></svg>"
+    );
+    let drawing = dir.join("drawing.svg");
+    std::fs::write(&drawing, svg).unwrap();
+    let mut sketch = Win::new();
+    sketch.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    sketch.app.run("sketch.insert_svg", json!({"path": drawing.to_string_lossy()})).unwrap();
+    assert!(kept(&sketch, "1 <use> element(s) point at an id the file does not hold and were left out"), "sketch.insert_svg");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -2785,7 +2906,7 @@ fn german_open_linked_design_statuses_keep_a_stitch_diagnostic_file_name() {
     let file = format!("{sentence}sc");
     let said = |app: &SolveApp| app.status.as_ref().map(|status| status.0.clone()).unwrap_or_default();
     crate::network_prompt::open_linked(&mut app, &json!({"file": file, "found": false}));
-    assert_eq!(said(&app), format!("Linked design not found: {file}"));
+    assert_eq!(said(&app), format!("Verknüpftes Design nicht gefunden: {file}"));
     assert!(!said(&app).contains(&stitch), "{}", said(&app));
     crate::network_prompt::open_linked(&mut app, &json!({"file": file, "found": null, "reason": "not allowed"}));
     assert_eq!(said(&app), format!("{file}: {}", crate::i18n::tr_diagnostic("not allowed")));
@@ -3793,5 +3914,38 @@ fn reload_while_open_meshing_is_active_keeps_remember_and_tab_switch_does_not_le
     crate::documents::open_tab(&mut app, other).unwrap();
     finish(&mut app);
     assert!(!crate::home::remembering(&app.home), "a tab switch drops the other design's picture");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A file named from the folder SolidCraft was started in (`solidcraft part.sc`) is kept by its
+/// whole path: the recent list, the designs reopened at the next start and recovery are read
+/// from whatever folder that start has.
+#[test]
+#[cfg(unix)]
+fn a_design_opened_by_a_relative_path_is_kept_by_its_whole_path() {
+    let dir = scratch("relative-open");
+    let cwd = std::env::current_dir().unwrap();
+    let up: std::path::PathBuf = cwd.components().skip(1).map(|_| "..").collect();
+    let mut s = Session::default();
+    s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+    for (name, read_only) in [("typed.solidcraft", false), ("typed-read-only.solidcraft", true)] {
+        let file = dir.join(name);
+        s.execute("file.save_as", &json!({"path": file})).unwrap();
+        let typed = up.join(file.strip_prefix("/").unwrap()).to_string_lossy().into_owned();
+
+        let mut w = Win::new();
+        if read_only {
+            w.app.open_chosen_file_read_only(&typed);
+        } else {
+            w.app.open_chosen_file(&typed);
+        }
+        frames_until(&mut w, "the design opens", |app| app.file_load.idle() && app.session.path.is_some());
+
+        let kept = w.app.session.path.clone().unwrap();
+        assert!(std::path::Path::new(&kept).is_absolute(), "the tab's file: {kept}");
+        assert_eq!(w.app.session.read_only, read_only);
+        assert_eq!(w.app.home.recent.first(), Some(&kept), "Open Recent");
+        assert!(crate::documents::same_path(&kept, &file.to_string_lossy()), "{kept}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

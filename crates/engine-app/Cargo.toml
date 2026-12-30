@@ -34,3 +34,6 @@ test-support = []
 [dependencies]
 solidcraft-engine = { workspace = true }
 solidcraft-engine-cam = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

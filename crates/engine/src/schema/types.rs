@@ -149,6 +149,37 @@ impl JsonSchema for ScaleFactors {
     }
 }
 
+/// Scale's `size`: three lengths, along X, Y and Z, each a [`LengthExpr`], or null for an axis that
+/// keeps its size.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScaleSize(pub [Option<LengthExpr>; 3]);
+
+impl<'de> Deserialize<'de> for ScaleSize {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let Value::Array(given) = Value::deserialize(d)? else {
+            return Err(D::Error::custom("must be three lengths, null for an axis that keeps its size"));
+        };
+        let lengths = given.into_iter().map(|v| Option::<LengthExpr>::deserialize(v).map_err(D::Error::custom)).collect::<Result<Vec<_>, _>>()?;
+        <[Option<LengthExpr>; 3]>::try_from(lengths).map(ScaleSize).map_err(|_| D::Error::custom(whole("`size` must have three values")))
+    }
+}
+
+impl JsonSchema for ScaleSize {
+    fn schema_name() -> Cow<'static, str> {
+        "ScaleSize".into()
+    }
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        let length = generator.subschema_for::<LengthExpr>();
+        json_schema!({
+            "description": "Sizes along X, Y and Z: three lengths, null for an axis that keeps its size.",
+            "type": "array",
+            "items": {"anyOf": [length, {"type": "null"}]},
+            "minItems": 3,
+            "maxItems": 3
+        })
+    }
+}
+
 /// A point in mm: `[x, y, z]` or `{x, y, z}` of finite numbers (read by `params::vec3`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Point3(pub Vec3);
@@ -990,9 +1021,9 @@ keyword_param!(
     /// `solid.rib`'s and `solid.web`'s `direction`.
     RibDirectionParam,
     "direction",
-    &["in_plane", "plane", "normal"],
-    "in_plane or normal",
-    "Which way the wall grows from the curves: in_plane (the default; plane is an alias), across the sketch plane, or normal, along the sketch plane's normal. Matching ignores case."
+    &["in_plane", "plane", "normal", "custom"],
+    "in_plane, normal or custom",
+    "Which way the wall grows: in_plane (the default; plane is an alias), normal to the sketch, or custom along the given growth vector or reference. Matching ignores case."
 );
 keyword_param!(
     /// Operation for a rib or web.
@@ -1104,7 +1135,7 @@ keyword_param!(
     "overflow",
     &["keep_edges", "roll_past"],
     "keep_edges or roll_past",
-    "What a chamfer bigger than a face beside its edge does at that face's far edge: roll_past (the default) cuts on past the edge at the same angle, also into the floor beside a low step; keep_edges runs the chamfer from its distance on the wider face to that far edge, so the edge and the face beyond it stay where they are and the chamfer is flatter or steeper than an equal one. Applies to one straight edge chamfered by equal distances; other chamfers cut past. The edge is kept only at the foot of a step: where the narrow face ends at an outside edge, such as the bottom of a plate, or where both faces beside the edge are narrower than the chamfer, it cuts past without a message. Matching ignores case."
+    "What a chamfer bigger than a face beside its edge does at that face's far edge: roll_past (the default) cuts on past the edge at the same angle, also into the floor beside a low step; keep_edges runs the chamfer from its distance on the wider face to that far edge, so the edge and the face beyond it stay where they are and the chamfer is flatter or steeper than an equal one. Applies to one straight edge chamfered by equal distances; other chamfers cut past. The edge is kept only at the foot of a step: where the narrow face ends at an outside edge, such as the bottom of a plate, where both faces beside the edge are narrower than the chamfer, or where something stands on the step or is cut into it across the line the chamfer starts on, it cuts past with a warning. Matching ignores case."
 );
 keyword_param!(
     /// `solid.fillet`'s `overflow`.
@@ -1537,7 +1568,7 @@ impl JsonSchema for ProfilesParam {
             "not": {"items": {"type": "object", "required": ["point"]}}
         });
         json_schema!({
-            "description": "Which sketch profiles to use: \"all\" (every drawn profile, drawn holes filled, letters keeping their counters; any case), an index, or a list of indices, of {\"point\": [x, y]} inside a profile, or of curve selections (a list of curve ids, {\"curves\": [ids]} or {\"loops\": [...]}), or a list mixing those picks, read with the feature's sketch. Picks by index or point are stored by the curves around the profile. Left out, a solid feature takes every drawn profile, a loop inside another its hole, projected edges neither adding nor cutting; where the sketch has such a loop that is usually saved as {\"type\": \"drawn_material\"}, worked out again on every rebuild (a sketch past the size the nesting is worked out within saves \"all\", and whole faces a projection outlines keep their face pick).",
+            "description": "Which sketch profiles to use: \"all\" (every drawn profile, drawn holes filled, letters keeping their counters; any case), an index, or a list of indices, of {\"point\": [x, y]} inside a profile, or of curve selections (a list of curve ids, {\"curves\": [ids]} or {\"loops\": [...]}), or a list mixing those picks, read with the feature's sketch. Picks by index or point are stored by the curves around the profile. Left out, a solid feature takes every drawn profile, a loop inside another its hole, projected edges neither adding nor cutting; where the sketch has such a loop that is usually saved as {\"type\": \"drawn_material_filled\"}, worked out again on every rebuild (a sketch past the size the nesting is worked out within saves \"all\", and whole faces a projection outlines keep their face pick).",
             "anyOf": [
                 {"type": "string", "pattern": "^[Aa][Ll][Ll]$"},
                 index.clone(),
@@ -1549,7 +1580,7 @@ impl JsonSchema for ProfilesParam {
                     "description": "Internal selections written by the app.",
                     "anyOf": [
                         {"type": "object", "properties": {"type": {"enum": ["whole_boundaries"]}}, "required": ["type"]},
-                        {"type": "object", "properties": {"type": {"enum": ["drawn_material"]}}, "required": ["type"], "additionalProperties": false},
+                        {"type": "object", "properties": {"type": {"enum": ["drawn_material", "drawn_material_filled"]}}, "required": ["type"], "additionalProperties": false},
                         {"type": "object", "properties": {"type": {"enum": ["text_regions"]}, "links": associations}, "required": ["type", "links"]},
                         {"type": "object", "properties": {"type": {"enum": ["linked_faces"]}, "links": associations}, "required": ["type", "links"]},
                         {
@@ -1569,7 +1600,7 @@ impl JsonSchema for ProfilesParam {
                         },
                         {
                             "type": "object", "properties": {"offset_boundaries": associations}, "required": ["offset_boundaries"],
-                            "not": {"properties": {"type": {"enum": ["whole_boundaries", "drawn_material"]}}, "required": ["type"]}
+                            "not": {"properties": {"type": {"enum": ["whole_boundaries", "drawn_material", "drawn_material_filled"]}}, "required": ["type"]}
                         },
                         {
                             "type": "object", "properties": {"type": {"enum": ["offset_boundaries"]}, "associations": associations},
@@ -1687,10 +1718,12 @@ pub fn edge_count_message(sent: usize) -> String {
     }
 }
 
-/// The most edges one command takes in an `edges` list (Fillet, Chamfer, Dogbone). solidcore's
-/// blends refuse more too (`crates/kernel-solidcore/src/blend.rs`), and the rebuild blends a
-/// pattern's copies together only up to as many (`KERNEL_MAX_PICKS` in `crates/doc/src/eval.rs`).
-pub const MAX_EDGE_PICKS: usize = 1000;
+/// The most edges one fillet or chamfer takes in an `edges` list (#35335): the kernel's
+/// [`solidcraft_kernel::MAX_BLEND_EDGES`], the most SMLib's blend takes, as [`MAX_FACE_PICKS`]
+/// is the most faces its Shell opens. A pattern of 256 studs has 1,024 upright edges to round.
+pub const MAX_EDGE_PICKS: usize = solidcraft_kernel::MAX_BLEND_EDGES;
+// `EdgeRefs`' schema description states the limit in words.
+const _: () = assert!(MAX_EDGE_PICKS == 4096);
 
 /// A list of 1 to `$max` picks, with the handler's messages for the list itself: `$count` gives
 /// the message for a list of the wrong length from the number of items sent. Like the handler,
@@ -1746,7 +1779,7 @@ pick_list!(
     "`edges` must be a list",
     MAX_EDGE_PICKS,
     edge_count_message,
-    "The edges, 1 to 1000."
+    "The edges, 1 to 4096."
 );
 
 /// A face of a body whose surface, extended, cuts like a plane: the `tool` of `solid.split_body`,
@@ -2069,7 +2102,7 @@ const SAVED_REFS: &[&str] = &[
 ];
 
 /// `{key: point}`, unless it has `type` (then it is a saved reference).
-fn picked_at(key: &str, point: &Schema) -> Value {
+pub(super) fn picked_at(key: &str, point: &Schema) -> Value {
     json!({"type": "object", "properties": {key: point}, "required": [key], "not": {"required": ["type"]}})
 }
 
@@ -2652,7 +2685,7 @@ pub struct FeatureCommon {
 /// theirs, including a missing key.
 pub fn feature_common<'de, D: Deserializer<'de>, T: serde::de::DeserializeOwned>(d: D) -> Result<T, D::Error> {
     let v = Value::deserialize(d)?;
-    serde_path_to_error::deserialize(&v).map_err(|e| D::Error::custom(super::check::located(&e)))
+    super::path_de::deserialize_value(&v).map_err(|e| D::Error::custom(super::check::located(&e)))
 }
 
 /// Deserializes any flattened part of a contract as [`feature_common`] does `FeatureCommon`:

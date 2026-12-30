@@ -64,7 +64,7 @@ impl Drop for Scratch {
 }
 
 fn cli() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_solidcraft-cli"))
+    crate::cli_support::command()
 }
 
 /// Paths for a complete and a partial import, and the exact warning for the missing box.
@@ -194,10 +194,10 @@ fn fail_on_import_warnings_stops_before_scripts_exports_and_reports() {
     assert!(control.status.success() && marker.exists(), "{}", String::from_utf8_lossy(&control.stderr));
 }
 
-/// SMLib's check of the imported parts ends after the read, so the reader's reply has no warning
-/// for a part that check fails. The strict gate waits for it and stops all the same, on a first
-/// read and on a reused import alike. The reader takes this block as it is, and the check fails
-/// the corner written 0.0005 mm off its edges (tests/step-regressions/README.md).
+/// SMLib's check of the imported parts ends after the read, so the reader itself has no warning
+/// for a part that check fails. The command waits for it and says so, and the strict gate stops,
+/// on a first read and on a reused import alike. The reader takes this block as it is, and the
+/// check fails the corner written 0.0005 mm off its edges (tests/step-regressions/README.md).
 #[test]
 fn fail_on_import_warnings_stops_on_a_part_the_import_check_fails() {
     let dir = Scratch::new();
@@ -215,17 +215,24 @@ fn fail_on_import_warnings_stops_on_a_part_the_import_check_fails() {
         Err(_) => 0,
     };
 
-    // The reader has no warning for the block: its reply alone lets the import through.
+    // The reader has no warning for the block: its reply alone, given without waiting for the
+    // check, lets the import through.
     let mut session = solidcraft_engine::Session::default();
+    session.set_answers_import_checks(false);
     let opened = session.execute("doc.open", &json!({"path": part, "reuse_import": false})).unwrap();
     assert_eq!(opened["warnings"], json!([]), "{opened}");
     assert_eq!(opened["bodies"], json!(["GapVertex_b01"]), "{opened}");
 
-    // By default the command goes on with the part, and keeps the import for the next run.
+    // By default the command says so once, goes on with the part, and keeps the import for the
+    // next run, which says the same.
     let kept = dir.0.join("kept-imports");
-    let control = cli().arg("eval").arg(&part).env("SOLIDCRAFT_IMPORT_CACHE_DIR", &kept).output().unwrap();
-    assert!(control.status.success(), "{}", String::from_utf8_lossy(&control.stderr));
-    assert_eq!(kept_imports(&kept), 1, "the import is kept for the reused case");
+    for mode in ["eval", "run", "inspect"] {
+        let control = cli().arg(mode).arg(&part).env("SOLIDCRAFT_IMPORT_CACHE_DIR", &kept).output().unwrap();
+        let stderr = String::from_utf8_lossy(&control.stderr);
+        assert!(control.status.success(), "{mode}: {stderr}");
+        assert_eq!(stderr.matches(needs_repair).count(), 1, "{mode}: {stderr}");
+        assert_eq!(kept_imports(&kept), 1, "{mode}: the import is kept for the reused case");
+    }
 
     for mode in ["run", "eval", "inspect"] {
         for with_script in [false, true] {
@@ -374,6 +381,72 @@ fn allow_errors_writes_anyway_and_a_saved_design_keeps_failing() {
     assert!(report["timeline"].as_array().unwrap().iter().any(|f| f["error"].is_string()), "{}", report["timeline"]);
 }
 
+/// #39372: a picture can be useful even with a failed feature. Keep the successful write
+/// and tell both the person reading stderr and the script reading stdout what failed.
+#[test]
+fn snapshot_and_render_warn_about_failed_features_and_keep_the_picture() {
+    let dir = Scratch::new();
+    let broken = dir.0.join("broken.sc");
+    let healthy = dir.0.join("healthy.sc");
+    let script = dir.0.join("pictures.json");
+    std::fs::write(&script, json!({"commands": [
+        {"command": "parameters.add", "params": {"name": "r", "expression": "2 mm"}},
+        {"command": "solid.box", "params": {"length": 20, "width": 20, "height": 10, "operation": "new", "body_name": "First"}},
+        {"command": "solid.fillet", "params": {"edges": [[10, 0, 10]], "radius": "r"}},
+        {"command": "solid.box", "params": {"length": 20, "width": 20, "height": 10, "corner": [40, 0, 0], "operation": "new", "body_name": "Second"}},
+        {"command": "solid.fillet", "params": {"edges": [[50, 0, 10]], "radius": "r"}},
+        {"command": "parameters.change", "params": {"name": "r", "expression": "50 mm"}},
+    ]}).to_string()).unwrap();
+    let saved = cli().arg("run").arg(&script).args(["--allow-errors", "--save"]).arg(&broken).output().unwrap();
+    assert!(saved.status.success(), "{}", String::from_utf8_lossy(&saved.stderr));
+    let repaired = cli().args(["run", "--in"]).arg(&broken).args(["--param", "r=2mm", "--save"]).arg(&healthy).output().unwrap();
+    assert!(repaired.status.success(), "{}", String::from_utf8_lossy(&repaired.stderr));
+
+    // Check the saved timeline independently of either picture command and use its exact error.
+    let eval = cli().arg("eval").arg(&broken).output().unwrap();
+    assert_eq!(eval.status.code(), Some(1));
+    let report: Value = serde_json::from_slice(&eval.stdout).unwrap();
+    let failures: Vec<_> = report["timeline"].as_array().unwrap().iter().filter(|f| f["error"].is_string()).collect();
+    assert_eq!(failures.iter().map(|f| f["name"].as_str().unwrap()).collect::<Vec<_>>(), ["Fillet1", "Fillet2"], "{report}");
+    let expected: Vec<_> = failures.iter().map(|f| json!({"id": f["id"], "name": f["name"], "error": f["error"]})).collect();
+    assert!(failures.iter().all(|f| !f["error"].as_str().unwrap().is_empty()));
+
+    for mode in ["snapshot", "render"] {
+        for design in [&broken, &healthy] {
+            let path = design.with_extension(format!("{mode}.png"));
+            let output = cli()
+                .env("SOLIDCRAFT_GPU", "cpu")
+                .arg(mode)
+                .arg(design)
+                .args(["--width", "64", "--height", "64", "--out"])
+                .arg(&path)
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(0), "{mode}: {stderr}");
+            assert!(std::fs::read(&path).unwrap().starts_with(b"\x89PNG\r\n\x1a\n"));
+            let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+            if mode == "snapshot" {
+                assert_eq!(reply["renderer"], "cpu");
+                assert_eq!(reply["warning"], solidcraft_engine::capture::CPU_WARNING);
+            } else {
+                assert!(reply["preflight"].is_object() && reply["export"]["bytes"].as_u64().unwrap() > 0, "{reply}");
+            }
+            if design == &broken {
+                for feature in &failures {
+                    let name = feature["name"].as_str().unwrap();
+                    let error = feature["error"].as_str().unwrap();
+                    assert!(stderr.contains(&format!("warning: timeline feature failed: {name}: {error}")), "{mode}: {stderr}");
+                }
+                assert_eq!(reply["failed_features"], json!(expected), "{mode}");
+            } else {
+                assert!(!stderr.contains("timeline feature failed"), "{mode}: {stderr}");
+                assert!(reply.get("failed_features").is_none(), "{mode}: {reply}");
+            }
+        }
+    }
+}
+
 /// #11225: a parameter change that breaks a feature made `eval` exit 0 where `run` exits 1, so
 /// a script checking the status took the broken rebuild for a good one. `eval` (and its alias
 /// `inspect`) now fails too, after printing the whole report; `--allow-errors` exits 0.
@@ -419,6 +492,73 @@ fn eval_reports_a_failing_feature_and_fails_like_run() {
     let output = cli().arg("run").arg(&script).arg("--quiet").output().unwrap();
     assert_eq!(output.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&output.stderr).contains("Box1: invalid input"));
+}
+
+/// A feature that computes with a warning passes `eval`, unless `--fail-on-warnings` asks for a
+/// design without any (#34669): then each one is named on stderr, beside a feature that fails.
+#[test]
+fn eval_can_list_timeline_warnings_and_fail_on_them() {
+    let dir = Scratch::new();
+    let plate = json!({"command": "solid.box", "params": {"length": 20, "width": 20, "height": 10, "body_name": "Plate"}});
+    let apart = |x: i32| json!({"command": "solid.box", "params": {"length": 5, "width": 5, "height": 5, "corner": [x, 0, 0], "operation": "join", "targets": ["Plate"]}});
+    let save = |name: &str, commands: Value| {
+        std::fs::write(dir.0.join("script.json"), json!({"commands": commands}).to_string()).unwrap();
+        let out = cli().current_dir(&dir.0).args(["run", "script.json", "--quiet", "--allow-errors", "--save", name]).output().unwrap();
+        assert!(out.status.success(), "{name}: {}", String::from_utf8_lossy(&out.stderr));
+    };
+    let eval = |mode: &str, file: &str, extra: &[&str]| {
+        let out = cli().current_dir(&dir.0).args([mode, file]).args(extra).output().unwrap();
+        (out.status.code(), String::from_utf8(out.stdout).unwrap(), String::from_utf8(out.stderr).unwrap())
+    };
+
+    save("clean.sc", json!([plate]));
+    let (status, _, stderr) = eval("eval", "clean.sc", &["--fail-on-warnings"]);
+    assert_eq!((status, stderr.as_str()), (Some(0), ""));
+
+    save("warned.sc", json!([plate, apart(40), apart(60)]));
+    let (status, plain, stderr) = eval("eval", "warned.sc", &[]);
+    assert_eq!((status, stderr.as_str()), (Some(0), ""), "a warning alone passes, as before");
+    let report: Value = serde_json::from_str(&plain).unwrap();
+    for (mode, extra) in [("eval", &["--fail-on-warnings"][..]), ("inspect", &["--fail-on-warnings", "--allow-errors"])] {
+        let (status, stdout, stderr) = eval(mode, "warned.sc", extra);
+        assert_eq!(status, Some(1), "{mode}: {stderr}");
+        assert_eq!(serde_json::from_str::<Value>(&stdout).unwrap()["body_count"], report["body_count"], "{mode} still reports");
+        assert!(stderr.contains("2 timeline feature(s) have a warning"), "{mode}: {stderr}");
+        for row in &report["timeline"].as_array().unwrap()[1..] {
+            let line = format!("  {}: {}", row["name"].as_str().unwrap(), row["warning"].as_str().unwrap());
+            assert_eq!(stderr.matches(&line).count(), 1, "{mode}: {stderr}");
+        }
+    }
+
+    // Neither a failing feature nor a warning hides the other.
+    let rounded = json!([
+        plate,
+        apart(40),
+        {"command": "parameters.add", "params": {"name": "r", "expression": "1 mm"}},
+        {"command": "solid.fillet", "params": {"edges": [[10, 0, 10]], "radius": "r"}},
+        {"command": "parameters.change", "params": {"name": "r", "expression": "50 mm"}},
+    ]);
+    save("both.sc", rounded);
+    let (status, _, stderr) = eval("eval", "both.sc", &["--fail-on-warnings", "--quiet"]);
+    assert_eq!(status, Some(1), "{stderr}");
+    assert!(stderr.contains("1 timeline feature(s) failed") && stderr.contains("have a warning"), "{stderr}");
+
+    // Nor does a missing font: the warnings of the other features are listed beside it.
+    let font = dir.0.join("Label.ttf");
+    std::fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/../../crates/look/fonts/ibm-plex-mono/IBMPlexMono-Regular.ttf"), &font).unwrap();
+    let label = [
+        json!({"command": "parameters.add", "params": {"name": "rev", "expression": "R0", "unit": "text"}}),
+        json!({"command": "sketch.create", "params": {"plane": "XY", "name": "Label"}}),
+        json!({"command": "sketch.text", "params": {"text_expression": "rev", "at": [0, 0], "height": 10, "font": "Label.ttf"}}),
+        json!({"command": "sketch.finish", "params": {}}),
+    ];
+    save("fonts.sc", json!([&[plate, apart(40)][..], &label].concat()));
+    std::fs::remove_file(font).unwrap();
+    let (status, _, stderr) = eval("eval", "fonts.sc", &["--fail-on-missing-fonts", "--fail-on-warnings", "--quiet", "--param", "rev=R1"]);
+    assert_eq!(status, Some(1), "{stderr}");
+    assert!(stderr.contains("Box2: the joined piece doesn't touch") && stderr.contains("(--fail-on-missing-fonts)"), "{stderr}");
+    let (_, _, stderr) = eval("eval", "fonts.sc", &["--fail-on-missing-fonts", "--quiet", "--param", "rev=R1"]);
+    assert!(!stderr.contains("Box2") && stderr.contains("(--fail-on-missing-fonts)"), "{stderr}");
 }
 
 #[test]
@@ -516,6 +656,55 @@ fn run_update_links_saves_design_when_chamfer_loses_reference_but_refuses_step_e
     assert!((actual_volume - expected_volume).abs() < 1.0, "expected {expected_volume}, got {actual_volume}");
 }
 
+/// `component.update_links` goes on past a linked design it cannot read: the step succeeds, and that
+/// component keeps its old bodies. (With no link readable the step fails instead.) `run` and `eval` name it on stderr, `--quiet` included.
+#[test]
+fn a_link_update_links_could_not_update_is_named_on_stderr() {
+    let dir = Scratch::new();
+    let part = dir.0.join("part.sc");
+    let other = dir.0.join("other.sc");
+    let design = dir.0.join("asm.sc");
+    let script = |name: &str, commands: Value| {
+        let path = dir.0.join(name);
+        std::fs::write(&path, json!({ "commands": commands }).to_string()).unwrap();
+        path
+    };
+
+    let make_part = script("part.json", json!([{"command": "solid.box", "params": {"length": 2, "width": 3, "height": 4}}]));
+    for path in [&part, &other] {
+        let output = cli().arg("run").arg(&make_part).arg("--save").arg(path).arg("--quiet").output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    }
+    let insert = script(
+        "asm.json",
+        json!([
+            {"command": "component.insert_design", "params": {"path": &part, "name": "Pin"}},
+            {"command": "component.insert_design", "params": {"path": &other, "name": "Cap"}},
+        ]),
+    );
+    let output = cli().arg("run").arg(&insert).arg("--save").arg(&design).arg("--quiet").output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+
+    let update = script("update.json", json!([{"command": "component.update_links", "params": {}}]));
+    let note = "warning: component.update_links: Pin keeps its bodies: ";
+    let run = |extra: &[&str]| cli().arg("run").arg(&update).arg("--in").arg(&design).args(extra).output().unwrap();
+    let readable = run(&["--quiet"]);
+    assert!(readable.status.success(), "{}", String::from_utf8_lossy(&readable.stderr));
+    assert!(!String::from_utf8_lossy(&readable.stderr).contains("keeps its bodies"));
+
+    std::fs::remove_file(&part).unwrap();
+    for extra in [&["--quiet"][..], &["--results"][..]] {
+        let output = run(extra);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{extra:?}: {stderr}");
+        assert!(stderr.contains(note), "{extra:?}: {stderr}");
+    }
+    let output = cli().arg("eval").arg(&update).arg("--in").arg(&design).arg("--quiet").output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains(note), "{stderr}");
+}
+
 /// #25680: a body the kernel cannot measure is left out of every total, so the measurement reads as
 /// an empty part (`total` holds `-0.0` and no faces) while every step of the script worked. Only
 /// `unmeasured_bodies` and that body's own `error` said so, and the run exited 0; `run` and `eval`
@@ -608,22 +797,30 @@ fn eval_names_a_failing_feature_and_what_the_measurement_left_out() {
     }
 }
 
-/// Replays the grazing cylinder cut from #27977 through the actual CLI diagnostic producer.
+/// Replays the grazing cylinder cut from #27977 through the actual CLI diagnostic producer. The
+/// section's bottom edge runs from y = -(7.55 - rise) to y = -(7.55 + rise) over 4.7862, so a
+/// Ø15.10 cylinder leaves a slit on it that ends in a tip of radius 7.55 * 2 rise / 4.7862, half
+/// way along the edge. The kernel holds the radius to a ten-thousandth of the slit's size, 2.394.
+/// With a rise of 0.0001 the tip is 3.15e-4, over 2.39e-4: the cut is made (#29630), and what is
+/// left is the prism's 910.03472 less the integral of 2 sqrt(r^2 - y^2) over the section, in closed
+/// form 846.063239004. With a rise of 0.00005 the tip is 1.58e-4, and the refusal names the face.
 #[test]
 fn grazing_cut_names_the_original_selectable_face() {
     let cases = [
-        (15.10, false, Some("F2:side:l2"), 0.0),
-        (15.10, true, Some("F2:side:l1"), 0.0),
-        (15.09, false, None, 846.3059867290938),
-        (15.11, false, None, 845.8286778246106),
+        (15.10, 0.00005, false, Some("F2:side:l2"), 0.0),
+        (15.10, 0.00005, true, Some("F2:side:l1"), 0.0),
+        (15.10, 0.0001, false, None, 846.063239004219),
+        (15.10, 0.0001, true, None, 846.063239004219),
+        (15.09, 0.0001, false, None, 846.3059867290938),
+        (15.11, 0.0001, false, None, 845.8286778246106),
     ];
     let hint_prefix = "Near-tangent cut at face `";
     let mut missing_hints = Vec::new();
     for mode in ["each_step", "each_feature"] {
-        for (diameter, reordered, face, volume) in cases {
+        for (diameter, rise, reordered, face, volume) in cases {
             let dir = Scratch::new();
             // Rotate the DXF entity order without changing the section geometry.
-            let (a, b, c) = ((8.2373, -3.7476), (-2.3934, -7.5499), (2.3928, -7.5501));
+            let (a, b, c) = ((8.2373, -3.7476), (-2.3934, -(7.55 - rise)), (2.3928, -(7.55 + rise)));
             let mut edges = [(a, b), (b, c), (c, a)];
             if reordered {
                 edges.rotate_left(1);
@@ -631,7 +828,7 @@ fn grazing_cut_names_the_original_selectable_face() {
             let mut dxf = String::from("0\nSECTION\n2\nENTITIES\n");
             for ((x0, y0), (x1, y1)) in edges {
                 use std::fmt::Write as _;
-                writeln!(dxf, "0\nLINE\n8\n0\n10\n{x0}\n20\n{y0}\n30\n0\n11\n{x1}\n21\n{y1}\n31\n0").unwrap();
+                writeln!(dxf, "0\nLINE\n8\n0\n10\n{x0}\n20\n{y0:.5}\n30\n0\n11\n{x1}\n21\n{y1:.5}\n31\n0").unwrap();
             }
             dxf.push_str("0\nENDSEC\n0\nEOF\n");
             std::fs::write(dir.0.join("section.dxf"), dxf).unwrap();
@@ -649,7 +846,7 @@ fn grazing_cut_names_the_original_selectable_face() {
                 .output()
                 .unwrap();
             let stderr = String::from_utf8_lossy(&output.stderr);
-            let label = format!("{mode}, diameter {diameter}, reordered={reordered}");
+            let label = format!("{mode}, diameter {diameter}, rise {rise}, reordered={reordered}");
             if let Some(face) = face {
                 assert_eq!(output.status.code(), Some(1), "{label}: {stderr}");
                 assert!(stderr.contains("Bad CurveCusp"), "{label}: {stderr}");
