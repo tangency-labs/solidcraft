@@ -3371,6 +3371,17 @@ fn joint(s: &mut Session, p: &Value) -> Result<Value> {
     add_joint(s, j, p, picked, cmd)
 }
 
+/// `port.mate`'s joint: rigid, `b` facing `a` and `offset` mm along `a`'s z from it. `x_agree`:
+/// their x directions are laid the same way; else `b` keeps its turn as `joint.create` does.
+pub(super) fn seat(s: &mut Session, p: &Value, a: JointOrigin, b: JointOrigin, offset: f64, x_agree: bool, cmd: &str) -> Result<Value> {
+    let mut j = new_joint(s, p, JointKind::Rigid, a, b, cmd)?;
+    j.offset = offset;
+    if x_agree {
+        j.angle = 0.0;
+    }
+    add_joint(s, j, p, Vec::new(), cmd)
+}
+
 /// A joint of `kind` between origins `a` and `b`, with the values, limits, flip, offset, angle and
 /// name `p` gives (as joint.create reads them), not yet added.
 fn new_joint(s: &mut Session, p: &Value, kind: JointKind, a: JointOrigin, b: JointOrigin, cmd: &str) -> Result<Joint> {

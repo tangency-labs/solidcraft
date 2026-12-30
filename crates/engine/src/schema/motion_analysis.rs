@@ -382,7 +382,7 @@ pub struct CollidingPair {
     pub not_measured: Option<String>,
 }
 
-/// A Cable feature that could not be built at some of a study's samples.
+/// A Cable or Clip feature that could not be built at some of a study's samples.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct UnbuiltCable {
     /// The feature's name.
@@ -420,7 +420,7 @@ pub struct MotionInterference {
     pub note: Option<String>,
     /// In the order they first collide.
     pub collisions: Vec<CollidingPair>,
-    /// The Cable features (`route.body`) that could not be built at some samples, where the
+    /// The Cable and Clip features (`route.body`, `route.clip.body`) that could not be built at some samples, where the
     /// parts put their anchors: their cable was not checked there. Absent when none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unbuilt: Vec<UnbuiltCable>,

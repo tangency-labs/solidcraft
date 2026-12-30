@@ -10716,7 +10716,7 @@ fn resolve_migrated_placement<'a>(
 }
 
 /// Whether only the bodies `f` makes follow where parts are placed: a mirror of placed bodies
-/// into new bodies, or a cable's body laid through its route's anchors. A feature after it
+/// into new bodies, a cable's body laid through its route's anchors, or a clip's body. A feature after it
 /// reads those bodies only by naming them, so a pose change need not evaluate features that
 /// don't (#12139): a joint drive lays again only the cables whose anchors it moved, not every
 /// cable after the first one it moved.
@@ -10725,7 +10725,7 @@ fn pose_only(f: &Feature) -> bool {
         FeatureKind::Mirror { features, bodies, placements, combine: false, .. } => {
             features.is_empty() && !bodies.is_empty() && !placements.is_empty()
         }
-        FeatureKind::CableBody { .. } => true,
+        FeatureKind::CableBody { .. } | FeatureKind::RouteClip { .. } => true,
         _ => false,
     }
 }
@@ -10806,7 +10806,7 @@ fn reads_none_of(f: &Feature, st: &ModelState, moved: &[(u64, Vec<ModelBody>)], 
     let reads: Vec<String> = match &f.kind {
         _ if placement_reuse::local_geometry(f, components) => Vec::new(),
         // A cable is laid through its route's anchors, which are on placements, not bodies.
-        FeatureKind::CableBody { .. } => Vec::new(),
+        FeatureKind::CableBody { .. } | FeatureKind::RouteClip { .. } => Vec::new(),
         FeatureKind::Sketch { plane, sketch } if sketch.links.is_empty() && sketch.wires.is_empty() && placement_reuse::local_plane(plane, 0) => {
             Vec::new()
         }
@@ -11333,14 +11333,65 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
             reads.sketch(doc, id);
         }
     };
-    // A cable's body reads its route (anchors, lengths, diameter), which lives beside the
-    // timeline, and every anchor's placement.
+    // A cable's body reads its route (anchors, lengths, diameter) and any ancestor routes it
+    // branches from, which live beside the timeline, and every effective anchor's placement.
     if let FeatureKind::CableBody { route, .. } = &f.kind {
         "cable route".hash(&mut h);
-        match doc.cable_routes.iter().find(|r| r.id == *route) {
+        match doc.cable_route(*route) {
             Some(r) => {
                 serde_json::to_string(r).unwrap_or_default().hash(&mut h);
-                reads.paths.extend(r.anchors.iter().filter(|a| !a.occurrence.is_empty()).map(|a| a.occurrence.clone()));
+                for (parent_id, _) in doc.route_ancestors(r) {
+                    if let Some(parent) = doc.cable_route(parent_id) {
+                        serde_json::to_string(parent).unwrap_or_default().hash(&mut h);
+                    } else {
+                        "parent gone".hash(&mut h);
+                    }
+                }
+                let effective = doc.route_effective_anchors(r);
+                let anchors = effective.as_deref().unwrap_or(&r.anchors);
+                // A port or clip an anchor sits on lives beside the route: where it holds the
+                // cable now. Routes on none keep the key they had.
+                if anchors.iter().any(|a| a.on.is_some()) {
+                    serde_json::to_string(anchors).unwrap_or_default().hash(&mut h);
+                    anchors.iter().map(|a| doc.anchor_holds(a)).collect::<Vec<_>>().hash(&mut h);
+                }
+                if !doc.route_netlist.is_empty() {
+                    serde_json::to_string(&doc.route_netlist).unwrap_or_default().hash(&mut h);
+                    // Branch children and sibling ports affect wire-to-segment assignment.
+                    for other in &doc.cable_routes {
+                        if other.id != r.id {
+                            serde_json::to_string(other).unwrap_or_default().hash(&mut h);
+                        }
+                    }
+                    serde_json::to_string(&doc.ports).unwrap_or_default().hash(&mut h);
+                } else if !r.wires.is_empty() || r.sheath.is_some() {
+                    for a in anchors {
+                        if let Some(crate::ports::AnchorOn::Port(pid)) = a.on
+                            && let Some(port) = doc.port(pid)
+                        {
+                            serde_json::to_string(port).unwrap_or_default().hash(&mut h);
+                        }
+                    }
+                }
+                reads.paths.extend(anchors.iter().filter(|a| !a.occurrence.is_empty()).map(|a| a.occurrence.clone()));
+                // A smooth cable leaves a branch split along the trunk the whole tree of branches
+                // makes there, straight out of its ports and through its clips.
+                if doc.route_uses_spline(r, anchors) {
+                    let tree = doc.route_spline_reads(r);
+                    serde_json::to_string(&tree).unwrap_or_default().hash(&mut h);
+                    reads.paths.extend(tree.into_iter().flat_map(crate::routes::SplineRead::occurrences));
+                }
+            }
+            None => "gone".hash(&mut h),
+        }
+    }
+    // A clip's body reads the clip, beside the timeline too, and where its part is placed.
+    if let FeatureKind::RouteClip { clip } = &f.kind {
+        "route clip".hash(&mut h);
+        match doc.route_clip(*clip) {
+            Some(c) => {
+                serde_json::to_string(c).unwrap_or_default().hash(&mut h);
+                reads.paths.extend((!c.occurrence.is_empty()).then(|| c.occurrence.clone()));
             }
             None => "gone".hash(&mut h),
         }
@@ -12310,7 +12361,7 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
     }
     reads.paths.extend(datums);
     if reads.is_empty() && !copied {
-        return if has_captured_anchor || matches!(f.kind, FeatureKind::CableBody { .. }) {
+        return if has_captured_anchor || matches!(f.kind, FeatureKind::CableBody { .. } | FeatureKind::RouteClip { .. }) {
             h.finish() | 1
         } else if has_captured_profile {
             h.finish()
@@ -17489,7 +17540,7 @@ pub fn feature_operation(f: &Feature) -> Option<Operation> {
         | FeatureKind::BoundaryFill { operation, .. }
         | FeatureKind::Thicken { operation, .. }
         | FeatureKind::SurfaceNetwork { operation, .. } => *operation,
-        FeatureKind::CableBody { .. } => Operation::NewBody,
+        FeatureKind::CableBody { .. } | FeatureKind::RouteClip { .. } => Operation::NewBody,
         _ => return None,
     })
 }
@@ -38057,10 +38108,16 @@ mod cable_body;
 mod model_cache;
 #[path = "eval_more.rs"]
 mod more;
-pub use cable_body::{cable_part_frame_salt, installation_now, part_frame, solved_shape, swept_cable_body};
+#[path = "eval_route_clip.rs"]
+mod route_clip;
+pub use cable_body::{
+    EvaluatedRoutePath, cable_centreline_now, cable_part_frame_salt, document_branch_tangents, evaluate_route_subspan, installation_now, part_frame,
+    route_branch_tangents, solved_shape, swept_cable_body,
+};
 pub use model_cache::{PendingChecks, SavedModel};
 pub(crate) use more::edge_sheet;
 pub use more::{align_motion, edge_flange_cut_salt, emboss_apart, refold_cut_salt};
+pub use route_clip::refused_why as clip_refused_why;
 #[path = "eval_ancestry.rs"]
 mod ancestry;
 #[path = "eval_cell_grid.rs"]
@@ -41376,8 +41433,9 @@ fn eval_feature_kind(
         | FeatureKind::Remove { .. } => more::eval(doc, vals, f, st, warning),
         FeatureKind::Sketch { plane, sketch } => eval_sketch(doc, vals, f, plane, sketch, st, warning, crate::project::LostNames::Fail),
         FeatureKind::CableBody { route, corner_radius } => {
-            apply_traced(doc, st, f, vec![cable_body::tool(doc, f, *route, *corner_radius, warning)?], Operation::NewBody, &[])
+            apply_traced(doc, st, f, cable_body::tools(doc, f, *route, *corner_radius, warning)?, Operation::NewBody, &[])
         }
+        FeatureKind::RouteClip { clip } => apply_traced(doc, st, f, vec![route_clip::tool(doc, f, *clip)?], Operation::NewBody, &[]),
         FeatureKind::Extrude { operation, targets, target_features, .. }
         | FeatureKind::Pipe { operation, targets, target_features, .. }
         | FeatureKind::SolidSweep { operation, targets, target_features, .. }

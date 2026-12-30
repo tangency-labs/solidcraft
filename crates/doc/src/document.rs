@@ -2832,6 +2832,13 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         corner_radius: Option<f64>,
     },
+    /// A saved routing clip's body (#32651): its strap, block or ring and its bore, built where
+    /// the clip's part is placed now, so it rebuilds when the clip is edited or a joint moves the
+    /// part. Only the root's timeline holds one: a clip is kept on a placement from the root.
+    RouteClip {
+        /// The clip's id ([`crate::ports::RouteClip::id`]).
+        clip: u64,
+    },
     /// A separate fabrication plate attached to two planar support faces.
     FrameGusset {
         supports: Vec<crate::gusset::Support>,
@@ -6952,6 +6959,7 @@ impl FeatureKind {
             FeatureKind::Pipe { .. } => "PipeFeature",
             FeatureKind::SolidSweep { .. } => "SolidSweepFeature",
             FeatureKind::CableBody { .. } => "CableBodyFeature",
+            FeatureKind::RouteClip { .. } => "RouteClipFeature",
             FeatureKind::FrameEndCap { .. } => "EndCapFeature",
             FeatureKind::FrameEndPlate { .. } => "EndPlateFeature",
             FeatureKind::FrameMemberTurn { .. } => "MemberTurnFeature",
@@ -7073,6 +7081,7 @@ impl FeatureKind {
             FeatureKind::Pipe { .. } => "pipe",
             FeatureKind::SolidSweep { .. } => "solid_sweep",
             FeatureKind::CableBody { .. } => "cable_body",
+            FeatureKind::RouteClip { .. } => "route_clip",
             FeatureKind::FrameEndCap { .. } => "frame_end_cap",
             FeatureKind::FrameEndPlate { .. } => "frame_end_plate",
             FeatureKind::FrameMemberTurn { .. } => "frame_member_turn",
@@ -7197,6 +7206,7 @@ impl FeatureKind {
             "BoundingSolidFeature" => "bounding_solid",
             "PipeFeature" => "pipe",
             "CableBodyFeature" => "cable_body",
+            "RouteClipFeature" => "route_clip",
             "EndCapFeature" => "frame_end_cap",
             "EndPlateFeature" => "frame_end_plate",
             "MemberTurnFeature" => "frame_member_turn",
@@ -7331,6 +7341,7 @@ impl FeatureKind {
             FeatureKind::Pipe { .. } => DefaultFeatureKind::Pipe,
             FeatureKind::SolidSweep { .. } => DefaultFeatureKind::SolidSweep,
             FeatureKind::CableBody { .. } => DefaultFeatureKind::CableBody,
+            FeatureKind::RouteClip { .. } => DefaultFeatureKind::RouteClip,
             FeatureKind::FrameEndCap { .. } => DefaultFeatureKind::EndCap,
             FeatureKind::FrameEndPlate { .. } => DefaultFeatureKind::EndPlate,
             FeatureKind::FrameMemberTurn { .. } => DefaultFeatureKind::Rotate,
@@ -7592,6 +7603,7 @@ define_default_feature_kinds!(
     BoundingSolid => ("BoundingSolid", "feature_name.BoundingSolid", Some("cmd.solid_bounding_solid")),
     Pipe => ("Pipe", "feature_name.Pipe", Some("ui.pipe")),
     CableBody => ("Cable", "feature_name.Cable", Some("ui.cable_body")),
+    RouteClip => ("Clip", "feature_name.Clip", Some("ui.route_clip")),
     EndCap => ("EndCap", "feature_name.EndCap", Some("cmd.frame_end_cap")),
     EndPlate => ("EndPlate", "feature_name.EndPlate", Some("cmd.frame.end_plate")),
     Rotate => ("Rotate", "feature_name.Rotate", Some("cmd.frame_rotate_member")),
@@ -8854,6 +8866,16 @@ pub struct Document {
     /// cannot read routes preserve them even when they add the first joint or origin.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cable_routes: Vec<crate::routes::CableRoute>,
+    /// Connector ports on the root assembly's parts (`format/pending/ports-and-clips.rs`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ports: Vec<crate::ports::Port>,
+    /// Routing clips on the root assembly's parts (`format/pending/ports-and-clips.rs`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub route_clips: Vec<crate::ports::RouteClip>,
+    /// Logical wire-harness netlist (`format/pending/harness-bundles.rs`): connectors, cables,
+    /// pin-to-pin connections, direct mates and metadata. Omitted while empty.
+    #[serde(default, skip_serializing_if = "crate::routes::SavedNetlist::is_empty")]
+    pub route_netlist: crate::routes::SavedNetlist,
     /// Sheet metal rules.
     #[serde(default, skip_serializing_if = "crate::sheet::SheetSettings::is_empty")]
     pub sheet: crate::sheet::SheetSettings,
@@ -9549,6 +9571,8 @@ impl Document {
             .chain(a.exploded.iter().map(|v| v.id))
             .chain(a.rigid_groups.iter().map(|g| g.id))
             .chain(self.cable_routes.iter().map(|r| r.id))
+            .chain(self.ports.iter().map(|p| p.id))
+            .chain(self.route_clips.iter().map(|c| c.id))
             .chain(self.configs.rows.iter().map(|r| r.id))
             .chain(self.saved_sections.iter().map(|s| s.id))
             .max()
@@ -9584,6 +9608,8 @@ impl Document {
             .chain(a.exploded.iter().map(|v| v.id))
             .chain(a.rigid_groups.iter().map(|g| g.id))
             .chain(self.cable_routes.iter().map(|r| r.id))
+            .chain(self.ports.iter().map(|p| p.id))
+            .chain(self.route_clips.iter().map(|c| c.id))
             .chain(self.configs.rows.iter().map(|r| r.id))
             .chain(self.saved_sections.iter().map(|s| s.id))
     }
@@ -9671,6 +9697,9 @@ impl Document {
             occurrences: Vec::new(),
             assembly: Default::default(),
             cable_routes: Vec::new(),
+            ports: Vec::new(),
+            route_clips: Vec::new(),
+            route_netlist: Default::default(),
             sheet: Default::default(),
             plastic: Default::default(),
             configs: Default::default(),
@@ -10176,6 +10205,9 @@ impl Document {
             occurrences,
             assembly,
             cable_routes,
+            ports,
+            route_clips,
+            route_netlist,
             sheet,
             plastic,
             parts,
@@ -10299,6 +10331,9 @@ impl Document {
             && *body_components == other.body_components
             && *body_offsets == other.body_offsets
             && *cable_routes == other.cable_routes
+            && *ports == other.ports
+            && *route_clips == other.route_clips
+            && *route_netlist == other.route_netlist
             && *plugin_data == other.plugin_data
             && *plugin_data_omissions == other.plugin_data_omissions
             && *markup_images == other.markup_images

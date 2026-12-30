@@ -545,6 +545,7 @@ pub(super) fn interference(s: &mut Session, p: &Value) -> Result<Value> {
 pub(super) fn set_aside_intended(s: &Session, geometry: &mut ContactGeometry) -> Vec<DeclaredPair> {
     let declared = crate::cmd::interference::Declared::new(s);
     let st = s.model.state();
+    let cable_junctions = super::routes::CableJunctions::new(s, &st);
     let world = |name: &str, path: &[u64]| {
         let component = path.last().and_then(|id| s.doc.occurrences.iter().find(|o| o.id == *id)).map_or(0, |o| o.component);
         s.doc.world_body_name(&st, name, component, path)
@@ -552,7 +553,10 @@ pub(super) fn set_aside_intended(s: &Session, geometry: &mut ContactGeometry) ->
     geometry
         .set_aside(|(an, ap), (bn, bp)| {
             let (a, b) = (world(an, ap), world(bn, bp));
-            let reason = declared.reason(&a, &b)?.to_string();
+            let reason = declared
+                .reason(&a, &b)
+                .map(str::to_string)
+                .or_else(|| (!declared.has_undone_decision(&a, &b)).then(|| cable_junctions.intra_bundle_reason(&a, &b)).flatten())?;
             Some((a, b, reason))
         })
         .into_iter()
@@ -578,11 +582,12 @@ pub(super) fn interference_within(s: &mut Session, p: &Value, budget: usize, sec
     let (mut work, mut checked, mut truncated) = (0usize, 0usize, false);
     let mut last_checked = None;
     let mut booleans = MAX_BOOLEANS;
-    // A design with a Cable feature, whose body follows the joints, is rebuilt and its geometry
-    // read again at every pose (a body made from the cable's, or one a study's configuration
-    // turns on, follows too); the others move as they are. Where a cable fails to build, the
-    // sample is not clear.
-    let follows = s.doc.features.iter().any(|f| matches!(f.kind, FeatureKind::CableBody { .. }));
+    // A design with a Cable or Clip feature, whose body follows the joints, is rebuilt and its
+    // geometry read again at every pose (a body made from the cable's, or one a study's
+    // configuration turns on, follows too); the others move as they are. Where one fails to
+    // build, the sample is not clear.
+    let laid = |f: &solidcraft_doc::Feature| matches!(f.kind, FeatureKind::CableBody { .. } | FeatureKind::RouteClip { .. });
+    let follows = s.doc.features.iter().any(laid);
     let mut unbuilt: BTreeMap<u64, (String, Vec<usize>, String)> = BTreeMap::new();
     // Samples with a failed cable build, or a pair whose exact intersection failed, are not checked.
     let mut unchecked = std::collections::BTreeSet::new();
@@ -603,7 +608,7 @@ pub(super) fn interference_within(s: &mut Session, p: &Value, budget: usize, sec
             }
         }
         if follows {
-            for f in t.doc.features.iter().filter(|f| matches!(f.kind, FeatureKind::CableBody { .. }) && !f.suppressed) {
+            for f in t.doc.features.iter().filter(|f| laid(f) && !f.suppressed) {
                 if let Some(error) = t.model.result(f.id).and_then(|r| r.error.as_ref()) {
                     let entry = unbuilt.entry(f.id).or_insert_with(|| (f.name.clone(), Vec::new(), error.to_string()));
                     entry.1.push(k);
@@ -632,7 +637,31 @@ pub(super) fn interference_within(s: &mut Session, p: &Value, budget: usize, sec
         if !unchecked.contains(&k) {
             last_checked = Some(k);
         }
+        let pose_world = (follows && !hits.is_empty()).then(|| t.world_state().ok()).flatten();
+        let pose_junctions = pose_world.as_ref().map(|st| super::routes::CableJunctions::new(t, st));
+        let pose_declared = pose_junctions.as_ref().map(|_| crate::cmd::interference::Declared::new(t));
         for ((a, an), (b, bn), depth) in hits {
+            if let (Some(st), Some(junctions), Some(declared)) = (&pose_world, &pose_junctions, &pose_declared)
+                && junctions.has_junction_candidate(&an, &bn)
+                && !declared.has_undone_decision(&an, &bn)
+                && let (Some(ba), Some(bb)) = (st.body(&an), st.body(&bn))
+                && let crate::cmd::interference::OverlapOutcome::Measured(m) = crate::cmd::interference::measure_overlap(
+                    &ba.body,
+                    &bb.body,
+                    solidcraft_kernel::measure_mass,
+                    |m| crate::cmd::interference::impossible_overlap(m, &ba.body, &bb.body),
+                    |v| v > 1e-6,
+                    true,
+                    || false,
+                )
+                && let Some(reason) = junctions.why_overlap(&an, &bn, m.bbox.min.into(), m.bbox.max.into())
+            {
+                if listed.insert((an.clone(), bn.clone())) {
+                    listed.insert((bn.clone(), an.clone()));
+                    intended.push(DeclaredPair { a: an, b: bn, reason });
+                }
+                continue;
+            }
             // Each pair once, ordered by member key.
             let ((a, an), (b, bn)) = if a <= b { ((a, an), (b, bn)) } else { ((b, bn), (a, an)) };
             // The first MAX_VOLUMES pairs found have their shared volume worked out.

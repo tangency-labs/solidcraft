@@ -69,6 +69,8 @@ pub fn command_reads_only(id: &str) -> bool {
                 | "engine.describe"
                 | "browser.find"
                 | "component.links"
+                | "port.library"
+                | "route.netlist.get"
                 | "render.status"
                 | "render.backends"
                 | "render.settings.get"
@@ -86,6 +88,13 @@ pub fn command_effect(id: &str, params: &Value) -> Effect {
     let id = crate::find_command(id).map_or(id, |c| c.id);
     if id == "file.locks" {
         return if params.get("prune_stale").and_then(Value::as_bool) == Some(true) { Effect::WritesFile } else { Effect::ReadsOnly };
+    }
+    if id == "route.bom" {
+        return if params.get("path").is_some_and(|p| !p.is_null()) { Effect::WritesFile } else { Effect::ReadsOnly };
+    }
+    if id == "route.wireviz.sync" {
+        let writes = params.get("path").is_some_and(|p| !p.is_null()) && params.get("dry_run").and_then(Value::as_bool) != Some(true);
+        return if writes { Effect::WritesFile } else { Effect::ReadsOnly };
     }
     if id == "inspect.compare" && params.get("color").is_some_and(|c| !matches!(c, Value::Null | Value::Bool(false))) {
         return Effect::Changes;

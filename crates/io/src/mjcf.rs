@@ -513,20 +513,24 @@ fn route_sites(
         site_names.take(&frame.name);
     }
     for route in doc.cable_routes.iter().filter(|r| wanted.is_empty() || wanted.iter().any(|n| n == &r.name)) {
-        let on: Option<Vec<(usize, Vec3)>> = route
-            .anchors
-            .iter()
-            .map(|a| {
-                // An anchor whose linked source changed under it is broken, as `route.list` says.
-                let sources = doc.route_sources(&a.occurrence);
-                if sources.iter().any(|s| !s.is_known()) || sources != a.sources || (a.occurrence.is_empty() && a.component != 0) {
-                    return None;
-                }
-                let link = if a.occurrence.is_empty() { Some(0) } else { model.links.iter().position(|l| l.path == a.occurrence) }?;
-                let origin = model.links.get(link)?.mesh_origin;
-                Some((link, apply_point(&origin, a.point)))
-            })
-            .collect();
+        let on: Option<Vec<(usize, Vec3)>> = doc.route_effective_anchors(route).and_then(|anchors| {
+            anchors
+                .iter()
+                .map(|a| {
+                    if !doc.anchor_holds(a) {
+                        return None; // The port or clip it is on is gone.
+                    }
+                    // An anchor whose linked source changed under it is broken, as `route.list` says.
+                    let sources = doc.route_sources(&a.occurrence);
+                    if sources.iter().any(|s| !s.is_known()) || sources != a.sources || (a.occurrence.is_empty() && a.component != 0) {
+                        return None;
+                    }
+                    let link = if a.occurrence.is_empty() { Some(0) } else { model.links.iter().position(|l| l.path == a.occurrence) }?;
+                    let origin = model.links.get(link)?.mesh_origin;
+                    Some((link, apply_point(&origin, a.point)))
+                })
+                .collect()
+        });
         let Some(on) = on.filter(|on| on.len() >= 2) else {
             warnings.push(format!(
                 "route `{}`: an anchor is broken or on no part of the model, or it has fewer than two: not written as a tendon",

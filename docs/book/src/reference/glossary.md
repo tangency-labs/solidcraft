@@ -1255,6 +1255,67 @@ design's parameters.
 - **Elsewhere:** quantity, BOM quantity, base quantity.
 - **For translators:** not a count of placements (`count`).
 
+### cable branch
+
+A cable route that starts at an anchor of another route, its trunk, as a wire that leaves a harness.
+
+It takes that anchor as its own first one, so the two stay joined as the design moves. The *split*
+is the place where they part. Each route's length is its own cable only; the conductor length
+runs from the start of the harness, along every trunk before the branch, to the branch's end.
+
+- **In SolidCraft:** `from` of `route.create` and `route.edit`; `branch` in the reply of
+  `route.check`; `conductor_length_mm` in `route.list`.
+- **Don't use:** child route (for a branch), fork.
+- **Elsewhere:** breakout, branch, harness leg.
+- **For translators:** not a branch of a design's version history.
+
+### connector port
+
+A saved place on a part where a cable meets a connector, and the way the cable leaves it.
+
+It moves with its part. A cable route's anchor can stand on it, and so can a rigid joint that
+seats one connector in another. A port starts from a connector of the library or states its own
+sizes and ratings.
+
+- **In SolidCraft:** `port.create`, `port.edit`, `port.delete`, `port.list`, `port.mate` and
+  `port.library`; `port` of a `route.create` anchor.
+- **Don't use:** terminal (for a port; a terminal is a contact's face, which `inspect.terminals`
+  finds), socket (for a port of any kind).
+- **Elsewhere:** connection point, connector port, termination point.
+- **For translators:** not a network port or a port of a computer.
+
+### routing clip
+
+A saved bore on a part that a cable passes through: a P-clamp, a printed saddle, a fir-tree clip,
+a grommet or a cable tie.
+
+A cable route's anchor can stand on it and runs along its axis. A *strain relief* is a clip that
+holds the cable against a pull. The clip's body is a feature of its own, built again as the clip or
+its part moves.
+
+- **In SolidCraft:** `route.clip.create`, `route.clip.edit`, `route.clip.delete`,
+  `route.clip.list` and `route.clip.body`; `clip` of a `route.create` anchor; the Clip feature.
+- **Don't use:** clamp or tie (for a clip of any kind).
+- **Elsewhere:** clip, cable clamp, support, P-clip.
+- **For translators:** not clipping a view or a plane that cuts a picture.
+
+### wire harness netlist
+
+The logical wiring table saved with an assembly: connectors, cables, pin-to-pin wire connections
+and direct connector mates.
+
+When routes link the saved connector ports, SolidCraft routes each netlist wire along the shortest
+path through trunks and branches, sizes every bundle's outer diameter automatically, sweeps
+colour-coded conductors and peelable outer sheaths, runs harness design-rule checks and exports
+From-To BOMs, 1:1 nailboards, build guides and WireViz length updates.
+
+- **In SolidCraft:** `route.netlist.set`, `route.netlist.get`, `route.wireviz.import`,
+  `route.wireviz.sync`, `route.auto`, `route.relax`, `route.bom`, `route.nailboard.export`,
+  `route.guide.export` and `route.check` (`drc`).
+- **Don't use:** schematic (a netlist holds connections, not a drawn circuit diagram).
+- **Elsewhere:** wire list, from-to table, WireViz YAML, harness netlist.
+- **For translators:** keep *WireViz* untranslated; *nailboard* is a full-scale harness assembly board.
+
 ### reference edge
 
 A straight edge of a flat face that a Single hole's centre, or a cylinder's or cone's base

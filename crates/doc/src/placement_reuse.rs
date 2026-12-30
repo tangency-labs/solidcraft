@@ -598,8 +598,8 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
         return false;
     }
     match &f.kind {
-        // It reads its anchors' placements from the root.
-        FeatureKind::CableBody { .. } => false,
+        // They read the placements of the anchors, or of the clip, from the root.
+        FeatureKind::CableBody { .. } | FeatureKind::RouteClip { .. } => false,
         FeatureKind::Import { file: _, step: _, components: _, skip: _, records: _, body_index: _ }
         | FeatureKind::MeshImport { file: _, meshes: _ }
         // A given net is stored in its component's frame and reads nothing of the model.
@@ -1356,9 +1356,12 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         components,
         occurrences: _,
         assembly: _,
-        // Route centrelines read placements; the one feature that reads a route (a cable's
-        // body) reads placements too, so `local_geometry` never accepts it.
+        // Route centrelines read placements; the features that read these (a cable's and a
+        // clip's body) read placements too, so `local_geometry` never accepts them.
         cable_routes: _,
+        ports: _,
+        route_clips: _,
+        route_netlist: _,
         // Drawings draw the model; they feed none of it.
         drawings: _,
         sheet,

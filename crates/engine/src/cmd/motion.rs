@@ -51,11 +51,15 @@ mod animation;
 pub(crate) mod associative;
 #[path = "contact_sweep.rs"]
 pub(crate) mod contact_sweep;
+#[path = "harness.rs"]
+mod harness;
+#[path = "ports.rs"]
+mod ports;
 #[path = "route_check.rs"]
 mod route_check;
 #[path = "routes.rs"]
 mod routes;
-pub(crate) use routes::route_id;
+pub(crate) use routes::{CableJunctions, route_id};
 #[path = "motion_sweep.rs"]
 mod sweep;
 
@@ -268,6 +272,122 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&TypedContract::<crate::schema::routes::RouteBodyParams>::new())
         .output(output_schema_for::<crate::schema::features::FeatureResult>)
         .params(routes::BODY_DOC),
+    CommandSpec::new("port.create", "New Connector Port", crate::checked!("port.create", ports::create))
+        .icon("point")
+        .contract(&TypedContract::<crate::schema::ports::PortCreateParams>::new())
+        .output(output_schema_for::<crate::schema::ports::PortSaved>)
+        .params(ports::CREATE_DOC),
+    CommandSpec::new("port.list", "List Connector Ports", crate::checked!("port.list", ports::list))
+        .icon("list")
+        .noundo()
+        .read_only()
+        .contract(&TypedContract::<crate::schema::ports::PortListParams>::new())
+        .output(output_schema_for::<crate::schema::ports::PortListed>)
+        .params(ports::LIST_DOC),
+    CommandSpec::new("port.edit", "Edit Connector Port", crate::checked!("port.edit", ports::edit))
+        .icon("edit")
+        .contract(&TypedContract::<crate::schema::ports::PortEditParams>::new())
+        .output(output_schema_for::<crate::schema::ports::PortSaved>)
+        .params(ports::EDIT_DOC),
+    CommandSpec::new("port.delete", "Delete Connector Port", crate::checked!("port.delete", ports::delete))
+        .icon("edit")
+        .contract(&TypedContract::<crate::schema::ports::PortDeleteParams>::new())
+        .output(output_schema_for::<crate::schema::ports::PortDeleted>)
+        .params(ports::DELETE_DOC),
+    CommandSpec::new("port.library", "List Library Connectors", crate::checked!("port.library", ports::library))
+        .icon("list")
+        .noundo()
+        .read_only()
+        .contract(&TypedContract::<crate::schema::ports::PortLibraryParams>::new())
+        .output(output_schema_for::<crate::schema::ports::PortLibraryListed>)
+        .params(ports::LIBRARY_DOC),
+    CommandSpec::new("port.mate", "Mate Connector Ports", crate::checked!("port.mate", ports::mate))
+        .icon("joint")
+        .begins_edit()
+        .contract(&TypedContract::<crate::schema::ports::PortMateParams>::new())
+        .output(output_schema_for::<crate::schema::joints::JointAddedResult>)
+        .params(ports::MATE_DOC),
+    CommandSpec::new("route.clip.create", "New Routing Clip", crate::checked!("route.clip.create", ports::create_clip))
+        .icon("trace")
+        .begins_edit_when(ports::makes_body)
+        .contract(&TypedContract::<crate::schema::ports::RouteClipCreateParams>::new())
+        .output(output_schema_for::<crate::schema::ports::RouteClipCreated>)
+        .params(ports::CLIP_CREATE_DOC),
+    CommandSpec::new("route.clip.list", "List Routing Clips", crate::checked!("route.clip.list", ports::list_clips))
+        .icon("list")
+        .noundo()
+        .read_only()
+        .contract(&TypedContract::<crate::schema::ports::RouteClipListParams>::new())
+        .output(output_schema_for::<crate::schema::ports::RouteClipListed>)
+        .params(ports::CLIP_LIST_DOC),
+    CommandSpec::new("route.clip.edit", "Edit Routing Clip", crate::checked!("route.clip.edit", ports::edit_clip))
+        .icon("edit")
+        .contract(&TypedContract::<crate::schema::ports::RouteClipEditParams>::new())
+        .output(output_schema_for::<crate::schema::ports::RouteClipEdited>)
+        .params(ports::CLIP_EDIT_DOC),
+    CommandSpec::new("route.clip.delete", "Delete Routing Clip", crate::checked!("route.clip.delete", ports::delete_clip))
+        .icon("edit")
+        .contract(&TypedContract::<crate::schema::ports::RouteClipDeleteParams>::new())
+        .output(output_schema_for::<crate::schema::ports::RouteClipDeleted>)
+        .params(ports::CLIP_DELETE_DOC),
+    CommandSpec::new("route.clip.body", "Clip Body", crate::checked!("route.clip.body", ports::body_of_clip))
+        .icon("trace")
+        .begins_edit()
+        .contract(&TypedContract::<crate::schema::ports::RouteClipBodyParams>::new())
+        .output(output_schema_for::<crate::schema::features::FeatureResult>)
+        .params(ports::CLIP_BODY_DOC),
+    CommandSpec::new("route.netlist.set", "Set Harness Netlist", crate::checked!("route.netlist.set", harness::netlist_set))
+        .icon("edit")
+        .contract(&TypedContract::<crate::schema::harness::RouteNetlistSetParams>::new())
+        .output(output_schema_for::<crate::schema::harness::RouteNetlistSummary>)
+        .params(harness::NETLIST_SET_DOC),
+    CommandSpec::new("route.netlist.get", "Get Harness Netlist", crate::checked!("route.netlist.get", harness::netlist_get))
+        .icon("list")
+        .noundo()
+        .read_only()
+        .contract(&TypedContract::<crate::schema::harness::RouteNetlistGetParams>::new())
+        .output(output_schema_for::<crate::schema::harness::RouteNetlistGot>)
+        .params(harness::NETLIST_GET_DOC),
+    CommandSpec::new("route.auto", "Auto-Route Cable", crate::checked!("route.auto", harness::auto_route_cmd))
+        .icon("trace")
+        .begins_edit_when(harness::auto_makes_body)
+        .contract(&TypedContract::<crate::schema::harness::RouteAutoParams>::new())
+        .output(output_schema_for::<crate::schema::harness::RouteAutoResult>)
+        .params(harness::AUTO_DOC),
+    CommandSpec::new("route.relax", "Relax Cable Routes", crate::checked!("route.relax", harness::relax_cmd))
+        .icon("trace")
+        .contract(&TypedContract::<crate::schema::harness::RouteRelaxParams>::new())
+        .output(output_schema_for::<crate::schema::harness::RouteRelaxResult>)
+        .params(harness::RELAX_DOC),
+    CommandSpec::new("route.bom", "Wire Harness BOM", crate::checked!("route.bom", harness::bom_cmd))
+        .icon("list")
+        .noundo()
+        .contract(&TypedContract::<crate::schema::harness::RouteBomParams>::new())
+        .output(output_schema_for::<crate::schema::harness::RouteBomResult>)
+        .params(harness::BOM_DOC),
+    CommandSpec::new("route.wireviz.import", "Import WireViz Netlist", crate::checked!("route.wireviz.import", harness::wireviz_import))
+        .icon("edit")
+        .contract(&TypedContract::<crate::schema::harness::RouteWirevizImportParams>::new())
+        .output(output_schema_for::<crate::schema::harness::RouteWirevizImportResult>)
+        .params(harness::WIREVIZ_IMPORT_DOC),
+    CommandSpec::new("route.wireviz.sync", "Sync WireViz Lengths", crate::checked!("route.wireviz.sync", harness::wireviz_sync))
+        .icon("edit")
+        .noundo()
+        .contract(&TypedContract::<crate::schema::harness::RouteWirevizSyncParams>::new())
+        .output(output_schema_for::<crate::schema::harness::RouteWirevizSyncResult>)
+        .params(harness::WIREVIZ_SYNC_DOC),
+    CommandSpec::new("route.nailboard.export", "Export Harness Nailboard", crate::checked!("route.nailboard.export", harness::nailboard_export))
+        .icon("trace")
+        .noundo()
+        .contract(&TypedContract::<crate::schema::harness::RouteNailboardExportParams>::new())
+        .output(output_schema_for::<crate::schema::harness::RouteNailboardExportResult>)
+        .params(harness::NAILBOARD_EXPORT_DOC),
+    CommandSpec::new("route.guide.export", "Export Harness Build Guide", crate::checked!("route.guide.export", harness::guide_export))
+        .icon("list")
+        .noundo()
+        .contract(&TypedContract::<crate::schema::harness::RouteGuideExportParams>::new())
+        .output(output_schema_for::<crate::schema::harness::RouteGuideExportResult>)
+        .params(harness::GUIDE_EXPORT_DOC),
     CommandSpec::new("motion.list", "List Motion Studies", crate::checked!("motion.list", list_studies))
         .icon("list")
         .noundo()
@@ -1876,7 +1996,7 @@ fn play(s: &mut Session, p: &Value) -> Result<Value> {
             // Any other change still discards it.
             Some(b) if b.study_id == raw.id && s.doc.differs_only_in_routes(&b.after_doc) => {
                 let mut base = (*b.base_doc).clone();
-                base.cable_routes.clone_from(&s.doc.cable_routes);
+                base.copy_routes_from(&s.doc);
                 base.next_id = s.doc.next_id;
                 let mut merged = false;
                 for occurrence in &s.doc.occurrences {
@@ -2854,6 +2974,10 @@ pub fn world_point(s: &Session, occurrence: u64, p: Vec3) -> Vec3 {
 
 #[cfg(test)]
 thread_local!(static DEPTH_QUERIES: Cell<usize> = const { Cell::new(0) });
+
+#[cfg(test)]
+#[path = "harness_tests.rs"]
+mod harness_tests;
 
 #[cfg(test)]
 #[path = "motion_tests.rs"]

@@ -6147,14 +6147,19 @@ impl Session {
     }
 
     fn cable_routes_only_change(&self, previous: &Document) -> bool {
-        if self.doc.cable_routes == previous.cable_routes || self.doc.cable_body_reads_changed_route(previous) {
+        let same = self.doc.cable_routes == previous.cable_routes
+            && self.doc.ports == previous.ports
+            && self.doc.route_clips == previous.route_clips
+            && self.doc.route_netlist == previous.route_netlist;
+        if same || self.doc.cable_body_reads_changed_route(previous) {
             return false;
         }
-        // Routes read placements but don't change them; only a cable's body reads a route. A route edit no longer moves the
+        // Routes, and the ports and clips they sit on, read placements but don't change them; only
+        // a cable's or a clip's body reads one. A route edit no longer moves the
         // shared ID counter (route ids come from the routes alone); designs saved before
         // that may still differ by it, so it is normalized away here too.
         let mut normalized = previous.clone();
-        normalized.cable_routes.clone_from(&self.doc.cable_routes);
+        normalized.copy_routes_from(&self.doc);
         normalized.next_id = self.doc.next_id;
         normalized == *self.doc
     }
@@ -10152,6 +10157,9 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         occurrences,
         assembly,
         cable_routes,
+        ports,
+        route_clips,
+        route_netlist,
         sheet,
         plastic,
         parts,
@@ -10234,6 +10242,9 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         && *occurrences == b.occurrences
         && *assembly == b.assembly
         && *cable_routes == b.cable_routes
+        && *ports == b.ports
+        && *route_clips == b.route_clips
+        && *route_netlist == b.route_netlist
         && *sheet == b.sheet
         && *plastic == b.plastic
         && *parts == b.parts

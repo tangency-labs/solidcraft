@@ -1222,6 +1222,7 @@ pub(crate) fn geometric_names_from(b: &ModelBody, o: &NamingOrigin, nf: usize, n
             | FeatureKind::Torus { operation: crate::Operation::NewBody, .. }
             | FeatureKind::Wedge { operation: crate::Operation::NewBody, .. }
             | FeatureKind::CableBody { .. }
+            | FeatureKind::RouteClip { .. }
             | FeatureKind::Cone { operation: crate::Operation::NewBody, .. }
             | FeatureKind::Extrude { operation: crate::Operation::NewBody, .. }
             | FeatureKind::Revolve { operation: crate::Operation::NewBody, .. }

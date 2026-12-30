@@ -635,6 +635,7 @@ fn creates_body(f: &Feature) -> bool {
             | FeatureKind::Wedge { .. }
             | FeatureKind::Pipe { .. }
             | FeatureKind::CableBody { .. }
+            | FeatureKind::RouteClip { .. }
             | FeatureKind::Coil { .. }
             | FeatureKind::Import { .. }
     )

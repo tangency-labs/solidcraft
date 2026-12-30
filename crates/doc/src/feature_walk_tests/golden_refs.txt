@@ -156,6 +156,7 @@ pipe
   remap_refs: path_sketch, target_features[0]
   remap_bodies: targets[0]
 cable_body
+route_clip
 solid_sweep
   sketches: [1]
   remap_refs: path_sketch, target_features[0]
