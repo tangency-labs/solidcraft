@@ -41,7 +41,7 @@ fn vertical_glyph(p: &egui::Painter, r: egui::Rect, align: usize, ink: egui::Col
 use super::Control;
 use crate::ui_kit::{self, BackingTooltipExt as _};
 
-pub(super) fn show(ui: &mut egui::Ui, control: Control<'_>, scoped: Option<&str>) -> bool {
+pub(super) fn show(ui: &mut egui::Ui, id: &str, control: Control<'_>, scoped: Option<&str>) -> bool {
     match control {
         Control::Actions { buttons } => {
             ui.horizontal_wrapped(|ui| {
@@ -73,7 +73,7 @@ pub(super) fn show(ui: &mut egui::Ui, control: Control<'_>, scoped: Option<&str>
             let r = ui_kit::row(ui, label, |ui| {
                 ui_kit::slider(ui, value, 0.0..=f64::from(last), ui_kit::Slider { show_value: false, integer: true, ..Default::default() })
             });
-            *changed = r.changed();
+            *changed = super::adapter::changed(ui.ctx(), id) || r.changed();
             *dragged = r.dragged();
         }
         Control::Keyframes { label, keys, last, now } => {
@@ -207,13 +207,13 @@ pub(super) fn show(ui: &mut egui::Ui, control: Control<'_>, scoped: Option<&str>
             ui_kit::row(ui, label, |ui| {
                 let response = ui_kit::slider(ui, value, range, ui_kit::Slider { format, logarithmic, ..Default::default() });
                 crate::panel_runtime::register_content_focus(ui.ctx(), &response);
-                *changed = response.changed();
+                *changed = super::adapter::changed(ui.ctx(), id) || response.changed();
             });
         }
         Control::Scrub { value, range, target, changed } => {
             let response = ui_kit::slider(ui, value, range, ui_kit::Slider { show_value: false, ..Default::default() });
             crate::scenario::publish_handle(target, response.rect.center());
-            *changed = response.changed();
+            *changed = super::adapter::changed(ui.ctx(), id) || response.changed();
         }
 
         Control::MixedIcons { label, options, states, caption, chosen } => {
@@ -269,9 +269,9 @@ pub(super) fn show(ui: &mut egui::Ui, control: Control<'_>, scoped: Option<&str>
                 None => ui_kit::searchable_dropdown(ui, id, current, filter, &options, custom, pending),
             });
         }
-        Control::Emphasis { label, bold, italic, bold_enabled, names: [bold_name, italic_name, no_bold] } => {
-            let names = ui_kit::EmphasisLabels { bold: bold_name, italic: italic_name, no_bold };
-            ui_kit::row(ui, label, |ui| ui_kit::text_emphasis(ui, bold, italic, bold_enabled, &names));
+        Control::Emphasis { label, bold, italic, names: [bold_name, italic_name] } => {
+            let names = ui_kit::EmphasisLabels { bold: bold_name, italic: italic_name };
+            ui_kit::row(ui, label, |ui| ui_kit::text_emphasis(ui, bold, italic, &names));
         }
         Control::TextAlignment { label, vertical, selected, names, targets } => {
             let glyph = if vertical { vertical_glyph } else { paragraph_glyph };
@@ -290,7 +290,7 @@ pub(super) fn show(ui: &mut egui::Ui, control: Control<'_>, scoped: Option<&str>
                     let rect = egui::Rect::from_center_size(egui::pos2(chip.rect.right() - size / 2.0, chip.rect.center().y), egui::vec2(size, size));
                     let button = ui_kit::icon_button_at(ui, rect, "close", clear_tip);
                     crate::scenario::publish_handle(handles[1], button.rect.center());
-                    *clear = button.clicked();
+                    *clear = super::geometry_pick::cleared(&button, &chip);
                 }
             });
         }
@@ -347,6 +347,11 @@ pub(super) fn show(ui: &mut egui::Ui, control: Control<'_>, scoped: Option<&str>
                 for (name, icon, value) in items {
                     ui_kit::toggle_icon(ui, label, name, value, icon);
                 }
+            });
+        }
+        Control::FullWidthSegments { selected, options, targets } => {
+            ui.scope(|ui| {
+                ui_kit::segmented(ui, selected, options, ui_kit::Segments { targets, compact: true, proportional: true, ..Default::default() });
             });
         }
     }

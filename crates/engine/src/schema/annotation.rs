@@ -3,9 +3,11 @@
 //! datum's content takes the same parameters as `drawing.gdt.*` ([`super::drawing_gdt`]), with
 //! `plane` in place of `view` and a model face or edge in place of a view pick.
 
-use schemars::JsonSchema;
+use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use solidcraft_doc::annotations::FlatnessFilter;
+use solidcraft_geom::gdt::Standard;
 
 use super::drawing_dimension::{EdgeParam, FaceParam};
 use super::drawing_gdt::{CharacteristicParam, DatumRefParam, MaterialParam, StandardParam};
@@ -116,6 +118,33 @@ pub enum ModelControlsParam {
     Dimension(String),
 }
 
+/// The same declarations are used for a frame and for the filter applied to measured points.
+pub(super) fn filters_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({
+        "type": "array", "maxItems": 2,
+        "items": {
+            "type": "object", "additionalProperties": false,
+            "required": ["kind", "owner", "parameters"],
+            "properties": {
+                "kind": {"type": "string", "enum": ["gaussian"]},
+                "owner": {"type": "string", "enum": ["feature", "tolerance"]},
+                "parameters": {
+                    "description": "Cut-off length first. Keep subsequent length and count parameters in order.",
+                    "type": "array", "minItems": 1, "maxItems": 8,
+                    "items": {
+                        "type": "object", "additionalProperties": false, "minProperties": 1, "maxProperties": 1,
+                        "properties": {
+                            "mm": {"type": "number", "exclusiveMinimum": 0},
+                            "um": {"type": "number", "exclusiveMinimum": 0},
+                            "count": {"type": "integer", "minimum": 1, "maximum": 4294967295u64}
+                        }
+                    }
+                }
+            }
+        }
+    })
+}
+
 /// What `annotation.frame.add` takes: `drawing.gdt.frame.add`'s parameters on a plane.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -139,6 +168,10 @@ pub struct FrameAddParams {
     /// plane's component.
     #[serde(default)]
     pub datums: Vec<DatumRefParam>,
+    /// Filter declarations for flatness on a face. Omitted means no filter.
+    #[serde(default)]
+    #[schemars(schema_with = "filters_schema")]
+    pub filters: Vec<FlatnessFilter>,
     /// Check and answer without adding.
     #[serde(default)]
     pub dry_run: bool,
@@ -158,6 +191,10 @@ pub struct FrameSet {
     /// A height, or 0 to take the projected zone away.
     pub projected_height_mm: Option<f64>,
     pub datums: Option<Vec<DatumRefParam>>,
+    /// Replace the filter declarations. An empty list clears them.
+    #[serde(default)]
+    #[schemars(schema_with = "filters_schema")]
+    pub filters: Option<Vec<FlatnessFilter>>,
 }
 
 /// What `annotation.frame.edit` takes.
@@ -331,6 +368,22 @@ pub enum ShapeWord {
     Unknown,
 }
 
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckApplicability {
+    MatchesRequirement,
+    Historical,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct FlatnessInspection {
+    /// The component's current standard including its edition.
+    #[schemars(with = "String")]
+    pub standard: Standard,
+    /// In record.checks order. A match compares the requirement, not the condition of a manufactured part.
+    pub checks: Vec<CheckApplicability>,
+}
+
 /// A frame or a datum, as add, inspect and the list give it.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ItemResult {
@@ -338,10 +391,17 @@ pub struct ItemResult {
     pub kind: String,
     /// Its id; a dimension's constraint id.
     pub id: Value,
-    pub plane: u64,
+    /// The annotation plane it is on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plane: Option<u64>,
+    /// The sketch it is in, for a dimension of an ordinary sketch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sketch: Option<u64>,
     pub component: u64,
     /// The record as saved.
     pub record: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inspection: Option<FlatnessInspection>,
     /// A frame's text (`⌖ ⌀0.1 Ⓜ | A | B | C`, its tolerance in mm), a datum's letters, a dimension's
     /// value and tolerance (`Ø12 ±0.05`, in the design's length unit).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -517,9 +577,12 @@ pub struct CheckedRecord {
 pub struct CheckFinding {
     pub kind: CheckKind,
     pub object: CheckedRecord,
-    /// The plane it is on (none for a bend note on no plane).
+    /// The plane it is on (none for a bend note on no plane, or a dimension of an ordinary sketch).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plane: Option<u64>,
+    /// The sketch it is in, for a dimension of an ordinary sketch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sketch: Option<u64>,
     pub component: u64,
     /// What is wrong.
     pub why: String,

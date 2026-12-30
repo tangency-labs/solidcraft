@@ -7,6 +7,7 @@ use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_geom::Aabb3;
 use solidcraft_geom::mesh_distance::box_gap;
+use solidcraft_geom::prelude::*;
 
 use super::nearest_lists;
 use crate::Session;
@@ -131,6 +132,132 @@ fn a_pin_in_a_hole_is_as_far_as_the_holes_wall() {
     assert!((f(&r["near"][0]["distance_mm"]) - 0.2).abs() < 1e-6, "{r}");
     let r = run(&mut s, "inspect.clearance", json!({"clearance": 0.15}));
     assert_eq!(r["near"].as_array().map(Vec::len), Some(0), "{r}");
+}
+
+/// A 40 x 40 x 10 plate, "Plate", with a 90° countersink about Z: as wide as it is high, so its wall
+/// is at radius z from z = 5 to the top, with a radius 5 hole on down.
+fn countersunk_plate(s: &mut Session) {
+    run(s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [-20, -20, 0], "operation": "new", "body_name": "Plate"}));
+    let sink = json!({"base": [0, 0, 5], "axis": [0, 0, 1], "radius": 5, "top_radius": 10, "height": 5, "operation": "cut", "targets": ["Plate"]});
+    run(s, "solid.cone", sink);
+    run(s, "solid.cylinder", json!({"base": [0, 0, -1], "radius": 5, "height": 7, "operation": "cut", "targets": ["Plate"]}));
+}
+
+/// The one near pair of the design is `gap` apart, measured on the exact faces, and so are the points
+/// it gives.
+fn assert_gap(s: &mut Session, gap: f64, what: &str) {
+    let r = run(s, "inspect.clearance", json!({"clearance": 6}));
+    let near = &r["near"][0];
+    assert_eq!(r["near"].as_array().map(Vec::len), Some(1), "{what}: {r}");
+    assert!((f(&near["distance_mm"]) - gap).abs() < 1e-6, "{what}: {gap} mm: {r}");
+    assert!(near.get("exact").is_none(), "{what}: {r}");
+    let between = (0..3).map(|k| (f(&near["from"][k]) - f(&near["to"][k])).det_powi(2)).sum::<f64>().sqrt();
+    assert!((between - gap).abs() < 1e-6, "{what}: the points are {between} apart: {r}");
+}
+
+/// #40930: a pin with a rim of radius 6 at height `h`, its axis `o` to one side of a 90°
+/// countersink's. The rim's point furthest to that side is at radius 6 + o, the wall at that height at
+/// radius h, and it leans by 45°: the gap is (h - 6 - o) / √2. A pin with the countersink's own taper
+/// is that far off all along one line, and a straight one at its rim. The same with the pin to any
+/// side (two of them 1.9° either way of where the rim's circle starts), and with both turned and moved
+/// in space.
+#[test]
+fn a_pin_in_a_countersink_is_as_far_as_its_rim_from_the_wall() {
+    let (c, s) = (3599.0 / 3601.0, 120.0 / 3601.0);
+    let sides = [[1.0, 0.0], [c, s], [c, -s], [0.28, -0.96], [-1.0, 0.0], [-0.6, 0.8], [-0.96, -0.28]];
+    let rows = [(6.02, 0.01), (6.02, 0.015), (6.1, 0.09), (6.1, 0.05), (6.4, 0.1), (6.4, 0.2), (6.4, 0.0)];
+    for ((h, o), [x, y]) in rows.into_iter().zip(sides) {
+        for tapered in [true, false] {
+            let mut s = Session::default();
+            countersunk_plate(&mut s);
+            let mut pin = json!({"base": [o * x, o * y, h], "axis": [0, 0, 1], "radius": 6, "height": 2, "operation": "new", "body_name": "Pin"});
+            if tapered {
+                pin["top_radius"] = json!(8);
+            }
+            run(&mut s, if tapered { "solid.cone" } else { "solid.cylinder" }, pin);
+            let gap = (h - 6.0 - o) / 2f64.sqrt();
+            let what = format!("rim at {h}, {o} towards ({x}, {y}), tapered: {tapered}");
+            assert_gap(&mut s, gap, &what);
+            run(&mut s, "solid.move", json!({"bodies": ["Plate", "Pin"], "axis": [1, 2, 2], "angle": "37 deg"}));
+            run(&mut s, "solid.move", json!({"bodies": ["Plate", "Pin"], "translate": [120, -45, 80]}));
+            assert_gap(&mut s, gap, &format!("{what}, turned in space"));
+        }
+    }
+}
+
+/// #40930: a straight pin that leans in the countersink, set out from the wall so that its gap is
+/// known. The rim's nearest point is set `gap` off a point of the wall at height q, along the wall's
+/// normal n. The rim runs square to n there: along the wall's level circle, turned up the wall by
+/// `lean`. So a step along it brings it no nearer, and a longer one takes it away from the wall, as
+/// the rim, of radius 6, bends in more than the wall's circle, of radius q. The pin's centre is to
+/// another side than that point here, so the centres don't show the way to it.
+#[test]
+fn a_pin_leaning_in_a_countersink_is_as_far_as_its_rim_from_the_wall() {
+    let half = 0.5f64.sqrt();
+    for ([x, y], lean, q, gap) in [([0.8, 0.6], 0.01, 6.02, 0.007), ([-0.6, 0.8], 0.05, 6.1, 0.01), ([0.28, -0.96], -0.03, 6.05, 0.001)] {
+        let (n, up) = (Vec3::new(-x, -y, 1.0) * half, Vec3::new(x, y, 1.0) * half);
+        let nearest = Vec3::new(q * x, q * y, q) + n * gap;
+        let along = (Vec3::new(-y, x, 0.0) + up * lean) * (1.0 / (1.0 + lean * lean).sqrt());
+        // Square to the rim there, towards the countersink's axis: the way to the rim's centre.
+        let inwards = Vec3::new(-x, -y, 0.0);
+        let inwards = inwards - along * inwards.dot(along);
+        let inwards = inwards * (1.0 / inwards.len());
+        let (base, axis) = (nearest + inwards * 6.0, inwards.cross(along) * -1.0);
+        assert!(axis.z > 0.99, "the pin stands up: {axis:?}");
+        let mut s = Session::default();
+        countersunk_plate(&mut s);
+        let pin = json!({"base": [base.x, base.y, base.z], "axis": [axis.x, axis.y, axis.z], "radius": 6, "height": 2, "operation": "new", "body_name": "Pin"});
+        run(&mut s, "solid.cylinder", pin);
+        assert_gap(&mut s, gap, &format!("a pin leaning by {lean}, towards ({x}, {y})"));
+    }
+}
+
+/// #40930: the pin's rim rounded by 1 mm. The circle in the middle of the round has radius 5 and lies
+/// 1 above the pin's end at h, so its nearest point is (h + 1 - 5 - o) / √2 from the wall, and the round
+/// 1 less.
+#[test]
+fn a_rounded_pin_in_a_countersink_is_as_far_as_its_round_from_the_wall() {
+    for (o, gap) in [(0.01, 0.007), (0.1, 0.05)] {
+        let h = 4.0 + o + (1.0 + gap) * 2f64.sqrt();
+        let mut s = Session::default();
+        countersunk_plate(&mut s);
+        run(&mut s, "solid.cylinder", json!({"base": [0.6 * o, 0.8 * o, h], "radius": 6, "height": 3, "operation": "new", "body_name": "Pin"}));
+        run(&mut s, "solid.fillet", json!({"edges": [[0.6 * o + 6.0, 0.8 * o, h]], "radius": 1, "body": "Pin"}));
+        assert_gap(&mut s, gap, &format!("a round {o} to one side"));
+    }
+}
+
+/// #40936: a cone of radius 10 at its top, z = 10, and an upright post of radius 5 beside it, its axis
+/// at (15.2, y). The cone's top rim comes nearest, and both axes are upright, so the gap is the axes'
+/// distance less the radii: √(15.2² + y²) - 15. The way to the post is up to 11° either side of where
+/// the rim's circle starts, and the gap is the same on both. A cone hardly narrower below is as far.
+/// With its axis at (√224, y = ±1), 15 from the cone's, the post touches the rim.
+#[test]
+fn a_post_beside_a_cone_is_as_far_as_the_cones_rim() {
+    let beside = |radius: f64, x: f64, y: f64| {
+        let mut s = Session::default();
+        run(&mut s, "solid.cone", json!({"radius": radius, "top_radius": 10, "height": 10, "operation": "new", "body_name": "Cone"}));
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"radius": 5, "height": 30, "base": [x, y, -5], "axis": [0, 0, 1], "operation": "new", "body_name": "Post"}),
+        );
+        s
+    };
+    for radius in [5.0, 9.9] {
+        for y in [0.0, 0.5, 1.0, 1.5, 2.0, 3.0] {
+            let gap = (15.2f64.det_powi(2) + y * y).sqrt() - 15.0;
+            for y in [y, -y] {
+                assert_gap(&mut beside(radius, 15.2, y), gap, &format!("a cone from {radius}, a post at y = {y}"));
+            }
+        }
+        for y in [1.0, -1.0] {
+            assert_gap(&mut beside(radius, 224f64.sqrt(), y), 0.0, &format!("a cone from {radius}, a post touching at y = {y}"));
+        }
+    }
+    // 0.232859 mm: listed with a limit of 0.25 mm.
+    let r = run(&mut beside(5.0, 15.2, 1.0), "inspect.clearance", json!({"clearance": 0.25}));
+    assert_eq!(r["near"].as_array().map(Vec::len), Some(1), "{r}");
 }
 
 /// Three spheres' nearest neighbours against their distances worked out by hand.
@@ -990,6 +1117,84 @@ fn a_socket_is_blocked_by_a_rib_in_its_path_and_not_by_a_wall_beside_it() {
     }
 }
 
+/// A 10 mm pin on the origin along Z and one body made by `other`, both turned about the origin by
+/// `about_y` and then `about_x` degrees; with a point on the pin's top edge, turned with them. The
+/// edge lies in the plane z = 10 before the turns.
+fn pin_and_a_body_turned(other: (&str, Value), about_y: f64, about_x: f64) -> (Session, [f64; 3]) {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 10, "body_name": "Pin"}));
+    let (command, mut made) = other;
+    made["operation"] = json!("new");
+    made["body_name"] = json!("Other");
+    run(&mut s, command, made);
+    for (axis, angle) in [([0, 1, 0], about_y), ([1, 0, 0], about_x)] {
+        if angle != 0.0 {
+            let turn = json!({"bodies": ["Pin", "Other"], "axis": axis, "origin": [0, 0, 0], "angle": format!("{angle} deg")});
+            run(&mut s, "solid.move", turn);
+        }
+    }
+    let ((sin_y, cos_y), (sin_x, cos_x)) = (about_y.to_radians().det_sin_cos(), about_x.to_radians().det_sin_cos());
+    // (0, 5, 10) about Y, then about X.
+    let (x, z) = (10.0 * sin_y, 10.0 * cos_y);
+    (s, [x, 5.0 * cos_x - z * sin_x, 5.0 * sin_x + z * cos_x])
+}
+
+/// Checks that `Other` first comes into the socket's way `want` mm along its axis, whatever else
+/// `extra` asks for, and that a socket a little shorter than that is clear of it.
+fn check_first_met(what: &str, s: &mut Session, edge: [f64; 3], diameter: f64, extra: &Value, want: f64) {
+    let mut reach = |length: f64| {
+        let mut p = json!({"edge": edge, "diameter": diameter, "length": length, "ignore": ["Pin"]});
+        p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        run(s, "inspect.socket_reach", p)
+    };
+    let met = reach(60.0);
+    let rows = met["blocked"].as_array().cloned().unwrap_or_default();
+    assert!(rows.len() == 1 && rows[0]["body"] == "Other" && met["unchecked"] == json!([]), "{what}: {met}");
+    assert!((f(&rows[0]["from_mm"]) - want).abs() < 1e-5, "{what}: wanted {want}: {met}");
+    let short = reach(want - 0.01);
+    assert_eq!((&short["clear"], &short["blocked"]), (&json!(true), &json!([])), "{what}, {} mm long: {short}", want - 0.01);
+}
+
+/// #41972: how far away a part in the socket's way is doesn't change when the assembly is turned: a
+/// plate 30 mm over the edge is 30 mm away at every tilt and for every socket. It came out nearer by
+/// the socket's radius times the sine of twice the tilt, down to 0.
+#[test]
+fn a_part_in_a_tilted_sockets_way_is_as_far_as_in_an_upright_ones() {
+    let plate = || ("solid.box", json!({"length": 60, "width": 60, "height": 5, "corner": [-30, -30, 40]}));
+    for (about_y, about_x) in [(0, 0), (5, 0), (15, 0), (30, 0), (45, 0), (60, 0), (75, 0), (90, 0), (45, 30), (20, 65)] {
+        let (mut s, edge) = pin_and_a_body_turned(plate(), about_y.into(), about_x.into());
+        let diameters: &[f64] = if about_y == 45 { &[8.0, 14.0, 20.0, 40.0, 60.0] } else { &[20.0] };
+        for &diameter in diameters {
+            check_first_met(&format!("turned {about_y} and {about_x}, {diameter} wide"), &mut s, edge, diameter, &json!({}), 30.0);
+        }
+    }
+    // From the other side, down past the pin: a plate whose top is 30 mm under the edge.
+    let under = ("solid.box", json!({"length": 60, "width": 60, "height": 5, "corner": [-30, -30, -25]}));
+    let (mut s, edge) = pin_and_a_body_turned(under, 45.0, 30.0);
+    check_first_met("flipped", &mut s, edge, 20.0, &json!({"flip": true}), 30.0);
+}
+
+/// The same for round parts, upright and tilted (#41972). A 20 mm socket meets the lowest point of a
+/// ball, of a bar lying across and of a cone's tip where that is within 10 mm of its axis, and else
+/// the part where the socket's side cuts it: a ball of radius 8 whose centre is 14 mm off the axis
+/// reaches √(8² − 4²) under its centre there, a bar of radius 5 that lies 12 mm off √(5² − 2²).
+#[test]
+fn a_round_part_in_a_tilted_sockets_way_is_met_where_its_surface_is() {
+    let bar = |x: f64| json!({"radius": 5, "height": 60, "base": [x, -30, 40], "axis": [0, 1, 0]});
+    for (what, command, made, want) in [
+        ("a ball", "solid.sphere", json!({"radius": 8, "center": [6, 0, 40]}), 22.0),
+        ("a ball beside", "solid.sphere", json!({"radius": 8, "center": [14, 0, 40]}), 30.0 - 48.0_f64.sqrt()),
+        ("a bar", "solid.cylinder", bar(0.0), 25.0),
+        ("a bar beside", "solid.cylinder", bar(12.0), 30.0 - 21.0_f64.sqrt()),
+        ("a cone", "solid.cone", json!({"radius": 12, "height": 18, "base": [3, 0, 48], "axis": [0, 0, -1]}), 20.0),
+    ] {
+        for (about_y, about_x) in [(0.0, 0.0), (45.0, 30.0)] {
+            let (mut s, edge) = pin_and_a_body_turned((command, made.clone()), about_y, about_x);
+            check_first_met(&format!("{what}, turned {about_y} and {about_x}"), &mut s, edge, 20.0, &json!({}), want);
+        }
+    }
+}
+
 /// Socket Reach over a bolt head with mesh bodies about: one far from the socket's space is
 /// left out, as a solid there would be; one in its way cannot be measured, so the socket is not
 /// reported clear and the body is listed as unchecked.
@@ -1142,12 +1347,24 @@ fn unchecked_pair_carries_non_boolean_distance_while_staying_excluded_from_neare
     let results = [
         Ok(PairResult {
             unchecked: Some("relate conflict".into()),
-            distance: Some(BodyDistance { distance: 0.0, from: Vec3::new(10.0, 5.0, 5.0), to: Vec3::new(10.0, 5.0, 5.0), exact: true }),
+            distance: Some(BodyDistance {
+                distance: 0.0,
+                from: Vec3::new(10.0, 5.0, 5.0),
+                to: Vec3::new(10.0, 5.0, 5.0),
+                exact: true,
+                unproved: 0.0,
+            }),
             ..PairResult::default()
         }),
         Ok(PairResult {
             unchecked: Some("certified_vertex_gaps".into()),
-            distance: Some(BodyDistance { distance: 0.25, from: Vec3::new(10.0, 5.0, 5.0), to: Vec3::new(10.25, 5.0, 5.0), exact: false }),
+            distance: Some(BodyDistance {
+                distance: 0.25,
+                from: Vec3::new(10.0, 5.0, 5.0),
+                to: Vec3::new(10.25, 5.0, 5.0),
+                exact: false,
+                unproved: 0.0,
+            }),
             ..PairResult::default()
         }),
     ];

@@ -40,6 +40,98 @@ fn reduction_persists_a_separate_mesh_for_conversion_and_undo() {
     assert!(!cold.model.state().body(&name).unwrap().body.is_mesh());
 }
 
+/// Replace source mesh: the reduced mesh takes the source body's place and name, as Repair does,
+/// so the browser lists one body and no name is freed for a later body to pick up the source's
+/// placement. The source stays in the timeline, and undo brings the full mesh back. Without the
+/// option the source stays beside the copy.
+#[test]
+fn reduction_replaces_the_source_body_when_asked() {
+    let mut s = subdivided_box();
+    let original = s.model.state().body("Mesh").unwrap().body.triangle_mesh().unwrap().1.len();
+    run(&mut s, "mesh.reduce", json!({"body": "Mesh", "percentage": 40, "replace_source": true}));
+    let check = |s: &Session| {
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), 1, "the full mesh is left in the timeline only");
+        assert!(state.body("Mesh").unwrap().body.triangle_mesh().unwrap().1.len() < original);
+    };
+    check(&s);
+    check(&Session::new(Document::from_json(&s.doc.to_json()).unwrap()));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.model.state().body("Mesh").unwrap().body.triangle_mesh().unwrap().1.len(), original);
+    // The default, as before: a copy beside the source, and the feature saves no field.
+    let reply = run(&mut s, "mesh.reduce", json!({"body": "Mesh", "percentage": 40}));
+    let state = s.model.state();
+    assert!(state.body("Mesh").is_some());
+    assert!(state.body(reply["created_bodies"][0].as_str().unwrap()).is_some());
+    assert!(!s.doc.to_json().contains("replace_source"));
+}
+
+/// Convert Mesh replaces the mesh with the solid by default, as before. Unticking Replace source
+/// mesh keeps the mesh and adds the solid beside it as `<mesh> Solid`, also after reopening.
+#[test]
+fn conversion_keeps_the_mesh_when_not_replacing() {
+    let mut s = subdivided_box();
+    run(&mut s, "mesh.convert", json!({"body": "Mesh", "replace_source": false}));
+    let check = |s: &Session| {
+        let state = s.model.state();
+        assert!(state.body("Mesh").unwrap().body.is_mesh());
+        assert!(!state.body("Mesh Solid").unwrap().body.is_mesh());
+        assert_eq!(state.bodies.len(), 2);
+    };
+    check(&s);
+    check(&Session::new(Document::from_json(&s.doc.to_json()).unwrap()));
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "mesh.convert", json!({"body": "Mesh"}));
+    let state = s.model.state();
+    assert!(!state.body("Mesh").unwrap().body.is_mesh());
+    assert_eq!(state.bodies.len(), 1);
+    assert!(!s.doc.to_json().contains("keep_mesh"));
+}
+
+/// A solid added beside a kept mesh shows where the mesh does: the mesh's placement is carried
+/// into it, warm, after reopening and after the mesh is moved again; a placement of the solid's
+/// own wins.
+#[test]
+fn conversion_beside_a_placed_mesh_keeps_its_placement() {
+    let path = std::env::temp_dir().join(format!("solidcraft-convert-placed-{}.stl", std::process::id()));
+    let mut source = subdivided_box();
+    run(&mut source, "file.save_mesh", json!({"path": path}));
+    let mut s = Session::default();
+    run(&mut s, "file.insert_mesh", json!({"path": path, "name": "Scan"}));
+    let mesh = s.model.state().bodies[0].name.clone();
+    let place = |s: &mut Session, name: &str, x: f64| {
+        s.doc_mut().body_offsets.insert(name.to_string(), solidcraft_doc::rigid(Vec3::new(x, 3.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0));
+        s.refresh();
+    };
+    place(&mut s, &mesh, 7.0);
+    let bounds = |s: &Session, name: &str| {
+        let world = s.world_state().unwrap();
+        world.bodies.iter().find(|b| b.definition_name() == name).unwrap().mesh().bounds()
+    };
+    let origin = bounds(&s, &mesh).min.x - 7.0;
+    run(&mut s, "mesh.convert", json!({"body": mesh, "replace_source": false}));
+    let solid = s.model.state().bodies.iter().find(|b| b.name != mesh).unwrap().name.clone();
+    // `dx`: how far the solid is expected to sit along x from the mesh.
+    let check = |s: &Session, mesh_x: f64, dx: f64| {
+        let (m, b) = (bounds(s, &mesh), bounds(s, &solid));
+        assert!((m.min.x - mesh_x).abs() < 1e-6, "mesh at {m:?}");
+        for (a, b) in [(m.min, b.min), (m.max, b.max)] {
+            assert!((a.x + dx - b.x).abs() < 1e-6, "mesh {a:?}, solid {b:?}");
+            assert!((a.y - b.y).abs() < 1e-6 && (a.z - b.z).abs() < 1e-6, "mesh {a:?}, solid {b:?}");
+        }
+    };
+    check(&s, origin + 7.0, 0.0);
+    check(&Session::new(Document::from_json(&s.doc.to_json()).unwrap()), origin + 7.0, 0.0);
+    // A warm evaluation follows the mesh when it is moved again.
+    place(&mut s, &mesh, 9.0);
+    check(&s, origin + 9.0, 0.0);
+    // A placement of the solid's own wins, rather than being composed with the mesh's.
+    place(&mut s, &solid, 20.0);
+    check(&s, origin + 9.0, 11.0);
+    check(&Session::new(Document::from_json(&s.doc.to_json()).unwrap()), origin + 9.0, 11.0);
+    std::fs::remove_file(path).unwrap();
+}
+
 #[test]
 fn reduction_rejects_invalid_and_unreachable_requests_atomically() {
     let mut s = subdivided_box();
@@ -137,6 +229,48 @@ fn reduction_refusal_identifies_the_original_uncertain_triangle() {
     let triangles_after = state.body("Mesh").unwrap().body.triangle_mesh().unwrap().1;
     assert_eq!(triangles_after, original_triangles.as_slice());
     assert!(state.body("Mesh Reduced").is_none());
+}
+
+/// #36617: two cubes that share one edge can't be reduced. The refusal says how many edges are at
+/// fault and where, not only that there is one.
+#[test]
+fn reduction_refused_over_bad_edges_counts_them_and_names_the_first() {
+    let mut stl = String::from("solid cubes\n");
+    for corner in [[0.0, 0.0, 0.0], [40.0, 40.0, 0.0]] {
+        // Each face from its corner and its two directions, outward, as 4 x 4 squares.
+        for (at, u, v) in [
+            ([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]),
+            ([0.0, 0.0, 40.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+            ([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+            ([0.0, 40.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]),
+            ([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]),
+            ([40.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]),
+        ] {
+            for (i, j) in (0..16).map(|k| (f64::from(k % 4) * 10.0, f64::from(k / 4) * 10.0)) {
+                let p = |a: f64, b: f64| -> [f64; 3] { std::array::from_fn(|k| corner[k] + at[k] + u[k] * a + v[k] * b) };
+                let [a, b, c, d] = [p(i, j), p(i + 10.0, j), p(i + 10.0, j + 10.0), p(i, j + 10.0)];
+                for triangle in [[a, b, c], [a, c, d]] {
+                    stl += "facet normal 0 0 0\nouter loop\n";
+                    for [x, y, z] in triangle {
+                        stl += &format!("vertex {x} {y} {z}\n");
+                    }
+                    stl += "endloop\nendfacet\n";
+                }
+            }
+        }
+    }
+    stl += "endsolid cubes\n";
+    let path = std::env::temp_dir().join(format!("solidcraft-reduce-bad-edges-{}.stl", std::process::id()));
+    std::fs::write(&path, stl).unwrap();
+    let mut s = Session::default();
+    let inserted = run(&mut s, "file.insert_mesh", json!({"path": path, "name": "Cubes"}));
+    std::fs::remove_file(path).unwrap();
+    s.active_component = inserted["component"].as_u64().unwrap();
+    let body = s.model.state().bodies[0].name.clone();
+    let before = s.doc.to_json();
+    let error = s.execute("mesh.reduce", &json!({"body": body, "triangle_count": 200})).unwrap_err().to_string();
+    assert!(error.contains("4 edges belong to more than two triangles; the first runs from (40, 40, "), "{error}");
+    assert_eq!(s.doc.to_json(), before);
 }
 
 #[test]
@@ -1141,6 +1275,23 @@ fn reconstructed(facets: &[[[f64; 3]; 3]], case: &str) -> (usize, usize, usize, 
     };
     let of = |kind: &str| faces.get(kind).copied().unwrap_or(0);
     (of("plane"), of("cylinder"), faces.values().sum(), volume(&mut s))
+}
+
+/// #28876: a plate with a boss lower than the tolerance was refused ("an edge is used by one face only"): the
+/// plate's top and the boss's end came on one plane. The solid has both, and the volume of the boss, round or square.
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn reconstruct_keeps_a_boss_lower_than_the_tolerance() {
+    for (n, height) in [(64, 0.01), (64, 0.025), (64, 0.04), (4, 0.025), (4, 0.04)] {
+        let (low, high) = (ring(4, 14.0, 0.0), ring(4, 14.0, 3.0));
+        let (foot, end) = (ring(n, 4.0, 3.0), ring(n, 4.0, 3.0 + height));
+        let facets = [flat(&low, &[], false), side(&low, &high, false), flat(&high, &foot, true), side(&foot, &end, false), flat(&end, &[], true)];
+        let (planes, cylinders, faces, volume) = reconstructed(&facets.concat(), &format!("boss {n} {height}"));
+        let (made, base) = if n == 4 { ((11, 0, 11), 32.0) } else { ((7, 1, 8), std::f64::consts::PI * 16.0) };
+        assert_eq!((planes, cylinders, faces), made, "boss {n} {height}");
+        let want = 2.0 * 14.0 * 14.0 * 3.0 + base * height;
+        assert!((volume - want).abs() < 1e-3, "boss {n} {height}: {volume}, not {want}");
+    }
 }
 
 /// #39246: the corners of a nut's flats are on a cylinder about its bore, which was made of them: a washer. The same
@@ -2277,6 +2428,28 @@ fn open_points_a_material_library_at_its_obj() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// Opening a drawing template (a double-click in Finder opens `.scdwgt` with SolidCraft) says it
+/// is a template and how to use it, not to export STEP or to rename it to a drawing.
+#[test]
+fn open_names_a_drawing_template_and_says_how_to_use_it() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-open-template-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let template = dir.join("company.SCDWGT");
+    let mut maker = Session::default();
+    maker.execute("solid.sphere", &json!({"diameter": 4})).unwrap();
+    maker.execute("drawing.create", &json!({})).unwrap();
+    let written = maker.execute("drawing.template.save", &json!({"path": template.to_string_lossy()})).unwrap();
+    let error = Session::default().execute("doc.open", &json!({"path": written["path"]})).unwrap_err().to_string();
+    assert!(error.contains("drawing template, not a design") && error.contains("Apply Drawing Template"), "{error}");
+    assert!(!error.contains("export STEP") && !error.contains("importer plugin") && !error.contains(".scdwg name"), "{error}");
+    // Outside the folders the caller may use, the scope's refusal stands.
+    let refused = solidcraft_io::vfs::scoped(Some(Default::default()), || {
+        Session::default().execute("doc.open", &json!({"path": written["path"]})).unwrap_err().to_string()
+    });
+    assert!(refused.contains("--allow-path") && !refused.contains("drawing template"), "{refused}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// #18465: a file of another CAD program (a zip as a `.f3d`, text as a `.x_t`) is not a design;
 /// Open says it does not open that kind of file, not what the design reader made of it. A design
 /// under its own extension keeps the reader's words, and a design under an odd name still opens.
@@ -2968,6 +3141,30 @@ fn a_stack_of_cones_0_70_0_converted_too_big_says_so_when_opened() {
     assert!((got - exact).abs() < 0.05, "after Undo: {got} against {exact}");
 }
 
+/// #38777: `reconstruct-shaft-and-round-0.73.0.sc`, saved by SolidCraft 0.73.0 (`solidcraft-cli run --save`): the STL of
+/// the shaft of `reconstruct_reads_a_shaft_and_the_round_at_its_end_as_two_faces` with its round in two rows, converted
+/// with Reconstruct. 0.73.0 read the shaft and the first row as one ring, 20730.48 mm³ in 3 faces. The design is shown
+/// so, then the recheck says it came out differently, and Undo shows the shaft and its round, 20144.72 mm³ in 4 faces.
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn a_shaft_with_a_round_0_73_0_converted_too_big_says_so_when_opened() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/reconstruct-shaft-and-round-0.73.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let faces = |s: &Session| s.model.state().body("shaft").unwrap().body.face_count();
+    let saved = volume(&mut s);
+    assert!((saved - 20_730.48).abs() < 0.01, "shown as saved: {saved}");
+    assert_eq!(faces(&s), 3, "shown as saved");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("shaft came out differently"), "{said}");
+    run(&mut s, "edit.undo", json!({}));
+    assert_no_errors(&s);
+    let exact = PI * 400.0 * 10.0 + quarter_round(13.0, 7.0);
+    let got = volume(&mut s);
+    assert!((got - exact).abs() < 0.5, "after Undo: {got} against {exact}");
+    assert_eq!(faces(&s), 4, "after Undo");
+}
+
 /// The facets of rows round z between `rings` (height, radius), `n` round, with a flat fan at each end; `upside_down`
 /// the same turned over.
 #[cfg(feature = "mesh-convert")]
@@ -3514,4 +3711,63 @@ fn reconstruct_keeps_a_plate_under_a_shaft_with_its_end_cut_from_one_corner() {
     assert_eq!((planes, cylinders), (7, 1), "shaft on a plate");
     let (least, most) = (136_890.0 + frusta(&outline), 136_890.0 + PI * 45.0 * 45.0 * 55.0 + quarter_round(37.0, 8.0));
     assert!(got > least - 0.5 && got < most + 0.5, "shaft on a plate: {got}, not from {least} to {most}");
+}
+
+/// #41169: a shaft's straight foot in one row of facets below a ball whose centre sits about half-way
+/// up the foot has both end circles on the ball within 0.05 mm, while the middles of the foot's sides
+/// lie 0.15–0.38 mm inside it. Reconstruct keeps the foot as a cylinder and the ball as a sphere,
+/// matching the closed-form volume `π r² h + π (R² (z₂ - z₁) - (z₂³ - z₁³) / 3)`.
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn reconstruct_keeps_a_shafts_straight_foot_under_a_ball() {
+    let foot_rings = |r_foot: f64, h_foot: f64, r_ball: f64, z_c: f64, top_deg: f64, rows: u32| -> (Vec<(f64, f64)>, f64) {
+        let low_rad = ((h_foot - z_c) / r_ball).det_asin();
+        let high_rad = top_deg.to_radians();
+        let mut rings = vec![(0.0, r_foot)];
+        for k in 0..=rows {
+            let a = low_rad + (high_rad - low_rad) * f64::from(k) / f64::from(rows);
+            let (s, c) = a.det_sin_cos();
+            rings.push((z_c + r_ball * s, r_ball * c));
+        }
+        let z1 = h_foot - z_c;
+        let z2 = r_ball * high_rad.det_sin();
+        let exact = PI * r_foot * r_foot * h_foot + PI * (r_ball * r_ball * (z2 - z1) - (z2 * z2 * z2 - z1 * z1 * z1) / 3.0);
+        (rings, exact)
+    };
+
+    // #41169 main repro: cyl 12558.51 + zone 17318.90 = 29877.41 mm³ (was 30093.94), both ways up
+    // and with either flat-end triangulation.
+    let (rings, exact) = foot_rings(23.299, 7.364, 23.595, 3.638_329, 43.0, 9);
+    assert!((exact - 29_877.41).abs() < 0.02, "issue_41169 closed-form {exact}");
+    for from_a_corner in [false, true] {
+        for (got, faces, also_round) in converted_part(&rings, 96, Some("0.05 mm"), from_a_corner) {
+            assert!(!also_round, "issue_41169 (corner={from_a_corner}): unexpected also_round");
+            assert_eq!(
+                (faces.get("cylinder"), faces.get("sphere"), faces.get("plane"), faces.values().sum::<usize>()),
+                (Some(&1), Some(&1), Some(&2), 4),
+                "issue_41169 (corner={from_a_corner}): {faces:?}"
+            );
+            assert!((got - exact).abs() < 0.1, "issue_41169 (corner={from_a_corner}): got {got} vs exact {exact}");
+        }
+    }
+
+    // #41169 comment cases (ball centre exactly half-way up the foot): exact 65219.15 mm³ (was
+    // 65679.51) and 3970.50 mm³ (was 3999.38). Checked here in the orientation that passes the
+    // kernel's seam check on `main` (the upright triangulation currently trips SMLib's pre-existing
+    // Test #36 missing-seam check tracked in #40638; `solidcraft-feature-mesh-fit` tests both
+    // orientations directly).
+    for (name, r_foot, h_foot, r_ball, z_c, top_deg, want) in
+        [("comment_1", 30.0, 9.58, 30.38, 4.79, 45.0, 65_219.15), ("comment_2", 12.0, 3.81, 12.15, 1.905, 40.0, 3_970.50)]
+    {
+        let (rings, exact) = foot_rings(r_foot, h_foot, r_ball, z_c, top_deg, 9);
+        assert!((exact - want).abs() < 0.02, "{name} closed-form {exact} vs {want}");
+        let [_, (got, faces, also_round)] = converted_part(&rings, 96, Some("0.05 mm"), false);
+        assert!(!also_round, "{name}: unexpected also_round");
+        assert_eq!(
+            (faces.get("cylinder"), faces.get("sphere"), faces.get("plane"), faces.values().sum::<usize>()),
+            (Some(&1), Some(&1), Some(&2), 4),
+            "{name}: {faces:?}"
+        );
+        assert!((got - exact).abs() < 0.1, "{name}: got {got} vs exact {exact}");
+    }
 }

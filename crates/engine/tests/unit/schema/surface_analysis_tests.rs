@@ -1,11 +1,11 @@
 use cad_geom::det::DetMath;
 use solidcraft_derive::json;
 
-use super::{AnalysisParams, OverhangParams, OverhangReportParams};
-use crate::Session;
-use crate::schema::input_schema_for;
+use super::{AnalysisParams, OverhangParams, OverhangReportParams, ZebraLight, ZebraParams, ZebraPattern};
 use crate::schema::tests::{assert_keys, assert_strict_keeps_todays_errors};
+use crate::schema::{ParamCheck, input_schema_for};
 use crate::status_items::StatusSetting;
+use crate::{Session, SurfaceAnalysis};
 
 #[test]
 fn schemas_and_the_key_check_agree() {
@@ -15,6 +15,77 @@ fn schemas_and_the_key_check_agree() {
 #[test]
 fn strict_keeps_todays_errors() {
     assert_strict_keeps_todays_errors(&[("inspect.analysis", json!({"off": "yes"})), ("inspect.analysis", json!({"off": 1}))]);
+}
+
+/// Zebra's isophotes are a choice within Zebra: without `pattern` the command shades, answers and
+/// describes itself as it always has.
+#[test]
+fn zebra_shows_isophotes_only_when_asked() {
+    use solidcraft_viewport::AnalysisMode;
+    assert_keys(input_schema_for::<ZebraParams>(), &["clear", "light", "pattern", "stripes"]);
+    let mut s = crate::session();
+    s.execute("solid.box", &json!({"length": 12, "width": 10, "height": 8})).unwrap();
+    let undo = s.undo.len();
+
+    for params in [json!({}), json!({"pattern": "reflection"}), json!({"pattern": null, "light": null}), json!({"stripes": 12})] {
+        let reply = s.execute("inspect.zebra", &params).unwrap();
+        assert_eq!(reply["analysis"], json!({"type":"zebra","stripes":12.0}), "{params}");
+        assert_eq!(s.analysis_mode(), Some(AnalysisMode::Zebra { stripes: 12.0, direction: cad_values::Vec3::Z, width: 0.5 }), "{params}");
+        assert_eq!(serde_json::to_value(&s.status_items()[0].setting).unwrap(), json!({"type":"zebra","stripes":12.0}), "{params}");
+    }
+
+    let z = cad_values::Vec3::Z;
+    for (light, direction) in [
+        (json!(null), z),
+        (json!({"direction": "Z"}), z),
+        (json!({"direction": [0, 0, 250]}), z),
+        (json!({"direction": [0, -3, 4]}), cad_values::Vec3::new(0.0, -0.6, 0.8)),
+    ] {
+        let params = json!({"pattern": "isophote", "light": light, "stripes": 20});
+        let reply = s.execute("inspect.zebra", &params).unwrap();
+        let Some(AnalysisMode::Isophotes { stripes, light }) = s.analysis_mode() else { panic!("{params}: {:?}", s.analysis_mode()) };
+        let (at, want): ([f64; 3], [f64; 3]) = (light.into(), direction.into());
+        assert!(stripes == 20.0 && at.iter().zip(want).all(|(a, w)| (a - w).abs() < 1e-12), "{params}: {stripes} {light:?}");
+        assert_eq!(reply["analysis"], json!({"type":"zebra","stripes":20.0,"pattern":"isophote","light":{"direction":at}}), "{params}");
+        let setting = StatusSetting::Zebra { stripes: 20.0, pattern: ZebraPattern::Isophote, light: Some(ZebraLight { direction: at }) };
+        assert_eq!(s.status_items()[0].setting, setting, "{params}");
+    }
+    assert_eq!(s.undo.len(), undo, "a view setting makes no undo step");
+
+    // A session's state saved before the isophotes reads as the reflection it was.
+    let old: SurfaceAnalysis = serde_json::from_value(json!({"type": "zebra", "stripes": 9.0})).unwrap();
+    assert_eq!(old, SurfaceAnalysis::Zebra { stripes: 9.0, light: None });
+}
+
+/// What Zebra can't show is refused by name in every checking mode, and the analysis that is on
+/// stays on.
+#[test]
+fn zebra_refuses_a_pattern_or_light_it_does_not_have() {
+    let cases = [
+        (json!({"pattern": "highlight"}), "`pattern`"),
+        (json!({"pattern": 3}), "`pattern`"),
+        (json!({"light": {"direction": "Z"}}), "`light` needs `pattern`"),
+        (json!({"pattern": "reflection", "light": {"direction": "Z"}}), "`light` needs `pattern`"),
+        (json!({"pattern": "isophote", "light": {}}), "`light.direction` is required"),
+        (json!({"pattern": "isophote", "light": [0, 0, 1]}), "`light` must be an object"),
+        (json!({"pattern": "isophote", "light": "Z"}), "`light` must be an object"),
+        (json!({"pattern": "isophote", "light": {"direction": [0, 0, 0]}}), "`light.direction` must be"),
+        (json!({"pattern": "isophote", "light": {"direction": [0, 0, 1e300]}}), "`light.direction` must be"),
+        (json!({"pattern": "isophote", "light": {"direction": [0, 1]}}), "`light.direction` must be"),
+        (json!({"pattern": "isophote", "light": {"direction": [0, null, 1]}}), "`light.direction` must be"),
+        (json!({"pattern": "isophote", "light": {"direction": "W"}}), "`light.direction` must be"),
+        (json!({"pattern": "isophote", "light": {"direction": "Z", "size": 2}}), "unknown field `size`"),
+    ];
+    for check in ParamCheck::ALL {
+        let mut s = crate::session();
+        s.param_check = check;
+        s.execute("inspect.zebra", &json!({"stripes": 7})).unwrap();
+        for (params, words) in &cases {
+            let error = s.execute("inspect.zebra", params).unwrap_err().to_string();
+            assert!(error.contains(words), "{check:?} {params}: {error}");
+            assert_eq!(s.analysis, Some(SurfaceAnalysis::Zebra { stripes: 7.0, light: None }), "{check:?} {params}");
+        }
+    }
 }
 
 #[test]
@@ -128,6 +199,89 @@ fn overhang_report_checks_a_countersink_at_its_angle_limit() {
     let expected = std::f64::consts::PI * std::f64::consts::SQRT_2 * (4.4999_f64.det_powi(2) - 2.25_f64.det_powi(2));
     assert!((report["total_area_mm2"].as_f64().unwrap() - expected).abs() < 0.02, "{report}");
     assert!((report["steepest_angle_deg"].as_f64().unwrap() - 45.0).abs() < 1e-6, "{report}");
+}
+
+/// Runs the overhang report of `s` with `params` and checks that every face was checked and `area`
+/// mm² of one face counts, or nothing where it is 0. The area is a numerical estimate.
+fn check_overhang(what: &str, s: &mut Session, params: serde_json::Value, area: f64) {
+    let report = s.execute("inspect.overhang.report", &params).unwrap();
+    assert_eq!((&report["complete"], &report["unchecked"]), (&json!(true), &json!([])), "{what}: {report}");
+    assert_eq!(report["face_count"], u32::from(area > 0.0), "{what}: {report}");
+    let total = report["total_area_mm2"].as_f64().unwrap();
+    assert!((total - area).abs() <= 5e-4 * area, "{what}: wanted {area}: {report}");
+}
+
+/// #41974: a chamfer or countersink exactly at the limit doesn't count, whatever its size and
+/// wherever it is. Its cone's angle is known only up to the rounding of its rims, more the narrower
+/// it is beside them: of these 57 chamfers, 26 were left unchecked and 6 had a part of them counted.
+#[test]
+fn overhang_report_leaves_out_chamfers_and_countersinks_at_the_limit_at_every_size() {
+    let run = |s: &mut Session, id: &str, p: serde_json::Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+    let chamfered = |radius: f64, distance: f64, x: f64| {
+        let mut s = crate::session();
+        run(&mut s, "solid.cylinder", json!({"radius": radius, "height": 10, "base": [x, 0, 0], "body_name": "Pin"}));
+        run(&mut s, "solid.chamfer", json!({"edges": [[x + radius, 0, 0]], "distance": distance}));
+        s
+    };
+    for distance in [0.5, 1.0, 1.5] {
+        for radius in 2..=20 {
+            let radius = f64::from(radius);
+            let what = format!("radius {radius}, chamfer {distance}");
+            let mut s = chamfered(radius, distance, 0.0);
+            check_overhang(&what, &mut s, json!({"angle_tolerance_deg": 0}), 0.0);
+            // One degree lower it counts, but for the 0.0001 mm above the plate.
+            let rims = radius.det_powi(2) - (radius - distance + 0.0001).det_powi(2);
+            check_overhang(&what, &mut s, json!({"angle": 44}), std::f64::consts::PI * std::f64::consts::SQRT_2 * rims);
+        }
+    }
+    for (radius, distance, x) in [(5.0, 1.0, 1000.0), (9.0, 1.0, 1000.0), (10.0, 0.5, -1000.0), (100.0, 0.05, 0.0)] {
+        let mut s = chamfered(radius, distance, x);
+        check_overhang(&format!("radius {radius}, chamfer {distance} at x = {x}"), &mut s, json!({}), 0.0);
+    }
+    for factor in [0.1, 0.5, 2.0, 4.0, 10.0] {
+        let mut s = chamfered(5.0, 1.0, 0.0);
+        run(&mut s, "solid.scale", json!({"bodies": ["Pin"], "factor": factor}));
+        check_overhang(&format!("scaled by {factor}"), &mut s, json!({}), 0.0);
+    }
+    for mouth in [5.5, 6.0, 7.0, 8.0, 8.5, 9.0, 10.0, 11.5] {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 4, "body_name": "Plate"}));
+        let sink =
+            json!({"position": [20, 20, 0], "direction": [0, 0, 1], "diameter": 4.5, "type": "countersink", "cs_diameter": mouth, "cs_angle": 90});
+        run(&mut s, "solid.hole", sink);
+        check_overhang(&format!("countersink {mouth}"), &mut s, json!({}), 0.0);
+    }
+}
+
+/// A cone past the limit by as little as anyone would ask for still counts, all of it, and one that
+/// only leans up to the limit doesn't (#41974). The wall of a frustum on its small end, 10 mm across
+/// at the foot, overhangs by the angle its side leans out; the foot is on the plate.
+#[test]
+fn overhang_report_counts_a_cone_a_thousandth_of_a_degree_past_the_limit() {
+    let pi = std::f64::consts::PI;
+    let frustum = |lean: f64, height: f64, turned: f64| {
+        let mut s = crate::session();
+        let top = 5.0 + height * lean.to_radians().det_tan();
+        s.execute("solid.cone", &json!({"radius": 5, "top_radius": top, "height": height, "base": [0, 0, 50], "body_name": "Cup"})).unwrap();
+        if turned != 0.0 {
+            s.execute("solid.move", &json!({"bodies": ["Cup"], "axis": [0, 1, 0], "origin": [0, 0, 50], "angle": format!("{turned} deg")})).unwrap();
+        }
+        (s, pi * (5.0 + top) * height / lean.to_radians().det_cos())
+    };
+    for height in [0.5, 0.7, 3.0] {
+        for (lean, counts) in [(44.999, false), (45.0, false), (45.001, true), (45.01, true)] {
+            let (mut s, wall) = frustum(lean, height, 0.0);
+            let area = if counts { wall } else { 0.0 };
+            check_overhang(&format!("leaning {lean}, {height} high"), &mut s, json!({"angle_tolerance_deg": 0}), area);
+        }
+    }
+    // Leaning 30° and turned by 15°, its steepest line is at the limit; turned by 20°, past it. The
+    // foot has left the plate and counts in both.
+    for (turned, faces) in [(15.0, 1), (20.0, 2)] {
+        let (mut s, _) = frustum(30.0, 3.0, turned);
+        let report = s.execute("inspect.overhang.report", &json!({})).unwrap();
+        assert_eq!((&report["complete"], &report["face_count"]), (&json!(true), &json!(faces)), "turned {turned}: {report}");
+    }
 }
 
 #[test]
