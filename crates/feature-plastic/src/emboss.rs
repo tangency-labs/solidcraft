@@ -571,7 +571,8 @@ fn nearest_projected_patch(body: &Body, face: usize, at: Vec3, patches: Vec<Body
 /// Where the `others` the slab makes lie clear above or below the patch, a prism of the same
 /// profile that ends between them is cut with the slab instead, which is the same question: the
 /// ends left off are whole prisms on its caps. The patch's own walls lie on the prism's, all of
-/// them, and a web round hundreds of holes takes many minutes to cut with those.
+/// them, and a web round hundreds of holes takes many minutes to cut with those. Where that way
+/// fails, the patch is cut from the whole prism after all.
 #[allow(clippy::too_many_arguments)]
 fn patch_separates_ends(
     prism: &Body,
@@ -584,21 +585,30 @@ fn patch_separates_ends(
     end: f64,
 ) -> Result<bool> {
     use solidcraft_kernel::BoolOp::Cut;
-    let short = match (region, room_beside(patch, others, plane, start, end)?) {
-        (Some(region), Some((from, to))) => {
-            let made = solidcraft_kernel::extrude(plane, std::slice::from_ref(region), from, to)?;
-            <[Body; 1]>::try_from(made).ok().map(|[short]| (short, from, to))
-        }
-        _ => None,
+    let one_on_each_cap = |rest: Option<Body>, start: f64, end: f64| -> Result<bool> {
+        let Some(rest) = rest else { return Ok(false) };
+        let parts = rest.lumps()?;
+        let has_cap = |part, h| solidcraft_kernel::splitface::has_cap_at(part, plane, h, end - start);
+        Ok(matches!(parts.as_slice(), [a, b] if (has_cap(a, start) && has_cap(b, end)) || (has_cap(b, start) && has_cap(a, end))))
     };
-    let (rest, start, end) = match &short {
-        Some((short, from, to)) => (solidcraft_kernel::boolean(short, slab, Cut)?, *from, *to),
-        None => (solidcraft_kernel::boolean(prism, patch, Cut)?, start, end),
+    let short = || -> Result<Option<bool>> {
+        let Some(region) = region else { return Ok(None) };
+        let Some((from, to)) = room_beside(patch, others, plane, start, end)? else { return Ok(None) };
+        let made = solidcraft_kernel::extrude(plane, std::slice::from_ref(region), from, to)?;
+        let Ok([short]) = <[Body; 1]>::try_from(made) else { return Ok(None) };
+        one_on_each_cap(solidcraft_kernel::boolean(&short, slab, Cut)?, from, to).map(Some)
     };
-    let Some(rest) = rest else { return Ok(false) };
-    let parts = rest.lumps()?;
-    let has_cap = |part, h| solidcraft_kernel::splitface::has_cap_at(part, plane, h, end - start);
-    Ok(matches!(parts.as_slice(), [a, b] if (has_cap(a, start) && has_cap(b, end)) || (has_cap(b, start) && has_cap(a, end))))
+    answer_or(short(), || one_on_each_cap(solidcraft_kernel::boolean(prism, patch, Cut)?, start, end))
+}
+
+/// The answer a quicker way gave, or `other`'s where it gave none or failed. Stopped work is no
+/// failure of that way: it is passed on.
+fn answer_or<T>(quick: Result<Option<T>>, other: impl FnOnce() -> Result<T>) -> Result<T> {
+    match quick {
+        Ok(Some(answer)) => Ok(answer),
+        Err(e @ KernelError::Stopped(_)) => Err(e),
+        Ok(None) | Err(_) => other(),
+    }
 }
 
 /// The heights over `plane`, within `start..end`, that hold `patch` and none of the `others`, each
@@ -3677,6 +3687,24 @@ mod tests {
     use super::*;
     use solidcraft_geom::prelude::*;
     use solidcraft_kernel::offset::surf_of;
+
+    /// The short prism's cut that fails is asked the other way; its answer is kept, and a stopped
+    /// one is passed on without asking again.
+    #[test]
+    fn a_failed_quick_answer_is_asked_the_other_way_and_a_stopped_one_passed_on() {
+        let failed = || KernelError::Failed("the cut failed".into());
+        assert!(!answer_or(Ok(Some(false)), || Err(failed())).unwrap());
+        assert!(answer_or(Ok(None), || Ok(true)).unwrap());
+        assert!(answer_or(Err(failed()), || Ok(true)).unwrap());
+        assert!(matches!(answer_or::<bool>(Err(failed()), || Err(KernelError::Invalid("no".into()))), Err(KernelError::Invalid(_))));
+        let mut asked = false;
+        let stopped = answer_or(Err(KernelError::Stopped("cancelled".into())), || {
+            asked = true;
+            Ok(true)
+        });
+        assert!(matches!(stopped, Err(KernelError::Stopped(_))) && !asked);
+    }
+
     fn profile() -> Region2 {
         Region2 { outer: Loop2::polygon(&[Vec2::new(-2., 5.), Vec2::new(2., 5.), Vec2::new(2., 10.), Vec2::new(-2., 10.)]), holes: vec![] }
     }
