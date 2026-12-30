@@ -5342,7 +5342,9 @@ fn compare_picture(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options) -
 /// Reading back a file the app writes for this server. An app a server follows without
 /// `--allow-path` judges the write with its open design's folder, which this server does not know
 /// (`Backend::design_path`), so for the reads made through this the file counts too (#39798). Its
-/// folder does not, and a server with `--allow-path` keeps to its own folders.
+/// folder does not, and a server with `--allow-path` keeps to its own folders. The server of the app's
+/// Assistant, which the app starts with the Assistant's own working folder, is as one that follows: the
+/// app adds the open design's folder to its requests as well.
 ///
 /// Where the path leads is taken before the app is asked to write, and only a file there counts: a
 /// link put in its place afterwards is refused, not followed. Read only what the app confirmed.
@@ -5350,7 +5352,11 @@ pub(crate) struct ReadBack(Option<std::path::PathBuf>);
 
 impl ReadBack {
     pub(crate) fn before_writing(b: &dyn Backend, path: &str) -> ReadBack {
-        let scope = vfs::current_scope().filter(|s| !b.in_process() && s.follows_open_design());
+        let assistants = |s: &vfs::PathScope| {
+            let work = solidcraft_engine::recovery::assistant_dir();
+            vfs::destination(&work.to_string_lossy()).is_some_and(|work| s.roots().contains(&work))
+        };
+        let scope = vfs::current_scope().filter(|s| !b.in_process() && (s.follows_open_design() || assistants(s)));
         ReadBack(scope.and_then(|s| vfs::destination(path).filter(|file| !s.contains(file))))
     }
 

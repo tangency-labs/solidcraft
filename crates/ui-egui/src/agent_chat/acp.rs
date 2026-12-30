@@ -310,7 +310,18 @@ impl McpBridge {
             .token_path(self.port)
             .and_then(|path| path.parent().map(std::path::Path::to_path_buf))
             .and_then(absolute_path);
-        let mut args = self.mcp_args();
+        json!({
+            "name": BRIDGE_NAME,
+            "command": self.cli.to_string_lossy(),
+            "args": self.mcp_args(),
+            "env": bridge_env(std::env::var_os("XDG_DATA_HOME"), control_dir),
+        })
+    }
+    /// The arguments that start the MCP server, whoever starts it: [`Self::cli_args`], `mcp
+    /// --connect`, then the folders it is limited to. A server started without any has no limit.
+    pub fn mcp_args(&self) -> Vec<String> {
+        let mut args = self.cli_args.clone();
+        args.extend(["mcp".to_string(), "--connect".to_string(), format!("127.0.0.1:{}", self.port)]);
         for dir in &self.allow_paths {
             let text = dir.to_string_lossy();
             let trimmed = text.trim();
@@ -319,17 +330,6 @@ impl McpBridge {
                 args.push(trimmed.to_string());
             }
         }
-        json!({
-            "name": BRIDGE_NAME,
-            "command": self.cli.to_string_lossy(),
-            "args": args,
-            "env": bridge_env(std::env::var_os("XDG_DATA_HOME"), control_dir),
-        })
-    }
-    /// The arguments that start the MCP server: [`Self::cli_args`], then `mcp --connect`.
-    pub fn mcp_args(&self) -> Vec<String> {
-        let mut args = self.cli_args.clone();
-        args.extend(["mcp".to_string(), "--connect".to_string(), format!("127.0.0.1:{}", self.port)]);
         args
     }
     /// The same bridge for an agent inside WSL: the CLI as WSL sees it. It still runs on the
