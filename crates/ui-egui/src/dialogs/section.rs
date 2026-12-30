@@ -319,7 +319,7 @@ pub(super) fn face_view(app: &SolveApp, d: &mut Dialog) -> bool {
     let on = app.preferences.section_faces_view;
     let Kind::Section { add, edit, offset, placement, .. } = &d.kind else { return false };
     let faced = placement.faced;
-    if !on || !*add || edit.is_some() {
+    if !on || !*add || edit.is_some() || super::section_box::on(&d.kind) {
         if faced.is_some()
             && let Kind::Section { placement, .. } = &mut d.kind
         {

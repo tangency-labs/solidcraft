@@ -2739,6 +2739,16 @@ fn a_section_box_goes_around_the_parts_picked() {
     assert_eq!(section_dialog(&h).2, vec![solidcraft_engine::Sel::Body { name: "Body2".into() }]);
 }
 
+/// Face the View (#30096) turns the kept side of a plane: a box has none, so it is not offered.
+#[test]
+fn a_section_box_does_not_offer_face_the_view() {
+    let mut h = box_window(&[]);
+    assert!(h.widget("Face the View").is_none());
+    h.step(&json!({"widget":"Plane"})).unwrap();
+    h.frames(2);
+    assert!(h.widget("Face the View").is_some());
+}
+
 #[test]
 fn a_section_box_starts_five_millimetres_from_the_part_in_an_inch_design() {
     let mut h = harness();

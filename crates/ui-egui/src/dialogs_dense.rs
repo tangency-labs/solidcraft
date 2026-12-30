@@ -2995,17 +2995,15 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             if *slice && !boxed {
                 fields.push(Field::expr("section_thickness", "Thickness", thickness, ""));
             }
-            fields.push(Field::section(
-                "feature_options",
-                "Options",
-                true,
-                vec![
-                    Field::toggle("hatch", "section.hatch_lines", hatch),
-                    Field::toggle("show_planes", "ui.showPlanes", &mut planes),
+            let mut options = vec![Field::toggle("hatch", "section.hatch_lines", hatch), Field::toggle("show_planes", "ui.showPlanes", &mut planes)];
+            // A box has no side to turn to the view.
+            if !boxed {
+                options.push(
                     Field::toggle("section_faces_view", "section.face_view", &mut app.preferences.section_faces_view)
                         .with_help(tr!("section.face_view_tip")),
-                ],
-            ));
+                );
+            }
+            fields.push(Field::section("feature_options", "Options", true, options));
             enter |= render(host, fields);
             (*flip, *slice) = (keep == 1, keep == 2);
             if planes {
