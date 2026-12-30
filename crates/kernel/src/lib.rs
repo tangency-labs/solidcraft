@@ -102,9 +102,10 @@ pub use stub::import::{
     HealedBody, ImportChecks, ImportHeals, NativeRecordBody, NoTrims, StepReading, finish_kept_imports, forget_recent_step_imports,
     iges_native_system, iges_native_system_bytes, import_trims, record_note, records_digest, records_from_bodies, records_import,
     records_import_shared, records_import_shared_with_workers, records_noted, records_stating_their_gaps, records_text, set_iges_max_bytes,
-    set_import_store, set_step_max_bytes, step_check_memory, step_import, step_import_of_design, step_import_selection_shared,
-    step_import_selection_shared_mode, step_import_shared, step_import_shared_with_workers, step_import_shared_with_workers_mode,
-    step_import_unchecked, step_read_pmi, step_with_memory_to_spare, wait_for_kept_imports, with_import_store,
+    set_import_store, set_step_max_bytes, step_check_memory, step_check_uncertainty, step_import, step_import_of_design,
+    step_import_selection_shared, step_import_selection_shared_mode, step_import_shared, step_import_shared_with_workers,
+    step_import_shared_with_workers_mode, step_import_unchecked, step_read_callout_text, step_read_pmi, step_with_memory_to_spare,
+    wait_for_kept_imports, with_import_store,
 };
 /// The stub build's analytic surfaces of a record's faces, as `solidcraft_kernel::offset`.
 #[cfg(not(feature = "solidcore"))]
@@ -138,7 +139,7 @@ pub use unrouted::{
     half_space_body_sized, half_space_part, inset_face, intersect_prism, loft_along_centerline, loft_blend, loft_blend_strips, loft_regions_shaped,
     loft_sheet_along_centerline, loft_sheet_planar_g1, loft_sheet_relimited, loft_sheet_shaped, loft_sheet_space_connected,
     loft_sheet_space_with_rails_joined, loft_sheet_space_with_rails_legacy_sides, loft_sheet_square_ends, loft_with_rails_shaped, match_surface,
-    mesh_body, offset_loop, offset_on_face, offset_surface, offset_surface_with, offset_tool, patch_path, patch_region,
+    mesh_body, offset_loop, offset_on_face, offset_on_face_to, offset_surface, offset_surface_with, offset_tool, patch_path, patch_region,
     planar_regions_boolean_with_history, reduce_mesh, repair, replace_matched_face, ruled_surface_noted, sew_touching_traced,
     split_body_not_continued, split_sheet_where_it_cuts, stitch_split, stop_at_bodies, thicken_opposite_sides, thicken_tapered, touch_on_plane,
     trim_sheet_keep, untrim, wall_to_next,
@@ -194,11 +195,11 @@ pub use modelling::{
     delete_faces_grown, draft, draft_faces, extended_to_meet, extrude, extrude_planar_regions, extrude_tapered, extrude_tapered_between,
     extrude_whole_sides, face_set_tool, fillet, fillet_each, fillet_removing, fillet_setback, further_ends, kept_ends_to_meet, loft, loft_regions,
     loft_sections_to_point, loft_to_point, loft_to_point_tangent, loft_to_point_with_rails, loft_with_rails, mirror_symmetric, mutual_trim,
-    mutual_trim_noted, mutual_trim_part, offset_faces, offset_faces_numbered, revolve, revolve_joining_arcs, revolve_joining_arcs_and_curves,
-    revolve_whole, revolve_whole_sides, rounds_left_on_edges, shell, shell_with_walls, sphere, split_body, split_body_by_faces,
-    split_body_by_sheet_where_it_cuts, split_faces, split_faces_where_crossed, split_faces_with_map, sweep, sweep_helix, sweep_helix_radial,
-    sweep_point_path_with, sweep_whole_sides, sweep_with, swept_parts, swept_volume, swept_volume_along, swept_volume_direct, thicken, torus,
-    transform_face, trim_keep, union_all, wedge,
+    mutual_trim_extending_first, mutual_trim_noted, mutual_trim_part, offset_faces, offset_faces_numbered, revolve, revolve_joining_arcs,
+    revolve_joining_arcs_and_curves, revolve_whole, revolve_whole_sides, rounds_left_on_edges, shell, shell_outward, shell_with_walls, sphere,
+    split_body, split_body_by_faces, split_body_by_sheet_where_it_cuts, split_faces, split_faces_where_crossed, split_faces_with_map, sweep,
+    sweep_helix, sweep_helix_radial, sweep_point_path_with, sweep_whole_sides, sweep_with, swept_parts, swept_volume, swept_volume_along,
+    swept_volume_direct, thicken, torus, transform_face, trim_keep, union_all, wedge,
 };
 
 /// The solid a set of faces stands for ([`face_set_tool`]).
@@ -636,6 +637,7 @@ mod bead_names {
         let _: fn(&Chain, &[Vec<[f64; 3]>], &[f64], [f64; 3]) -> f64 = bead::chain_place;
         let _ = |p: &[&Body], j: &[Placed], s: &[[f64; 2]]| -> Result<Vec<HoleUnder>> { bead::holes_under(p, j, BeadFace::Arc(0.0), s) };
         let _ = |p: &[&Body], j: &[Placed], s: &[[f64; 2]]| -> Result<Vec<HoleUnder>> { bead::holes_under(p, j, 0.0, s) };
+        let _: fn(&[&Body], [(Placed, BeadFace); 2], Option<[usize; 2]>) -> Result<Body> = bead::corner_between;
         let _: fn(&Body, &[[f64; 3]]) -> Result<Vec<usize>> = bead::edges_at;
         let _: fn(&Body, usize) -> Result<Vec<[usize; 2]>> = bead::corners;
         let _: fn(&Body, usize, Option<[usize; 2]>) -> Result<f64> = bead::angle;
