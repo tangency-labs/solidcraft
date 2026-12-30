@@ -49,13 +49,11 @@ fn a_rounds_edge_on_a_spline_rim_is_skipped_beside_a_notchs_edges() {
 /// `variable-fillet-knife-edge-0.69.0.sc` was saved by the SolidCraft 0.69.0 release CLI:
 /// #32976's crossing-cylinder knife edge rounded with a 3:1 variable fillet (`0.15 -> 0.05 mm`,
 /// saved volume `30.455676612157376 mm³`). Opened now with `blend-variable-extension-pinch-and-chain.txt`
-/// active, the recheck rebuilds the round to the same volume, keeps it
+/// active, the recheck rebuilds the round to the same volume (within `1e-9 mm³`), keeps it
 /// without reporting that it came out differently, and matches the fresh build.
 #[test]
 fn a_variable_fillet_on_the_knife_edge_saved_by_0_69_0_open_and_rechecks_as_saved() {
     let saved_volume = 30.455676612157376;
-    // The round takes 0.3028 of the plain edge's 30.7585: this holds it to a thirty-thousandth of that.
-    let near = 1e-5;
     let volume = |s: &mut Session| run(s, "inspect.measure", json!({"bodies": ["Part"]}))["bodies"][0]["volume_mm3"].as_f64().expect("a volume");
 
     let mut fresh = crate::session();
@@ -68,17 +66,17 @@ fn a_variable_fillet_on_the_knife_edge_saved_by_0_69_0_open_and_rechecks_as_save
         json!({"body": "Part", "edges": [[6.09, 16.94, 6.09]], "type": "variable", "radius": 0.15, "radius2": 0.05, "start": [10, 15, 10]}),
     );
     let now = volume(&mut fresh);
-    assert!((now - saved_volume).abs() < near, "fresh build matches 0.69.0 volume: {now} vs {saved_volume}");
+    assert!((now - saved_volume).abs() < 1e-9, "fresh build matches 0.69.0 volume: {now} vs {saved_volume}");
 
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/variable-fillet-knife-edge-0.69.0.sc");
     let mut opened = crate::session();
     opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
     run(&mut opened, "doc.open", json!({"path": path}));
     let shown = volume(&mut opened);
-    assert!((shown - saved_volume).abs() < near, "shown as 0.69.0 saved it at first: {shown}");
+    assert!((shown - saved_volume).abs() < 1e-9, "shown as 0.69.0 saved it at first: {shown}");
     let said = opened.settle_recheck(true).join(" ");
     assert!(said.is_empty(), "unchanged 3:1 knife-edge round should not warn: {said:?}");
-    assert!((volume(&mut opened) - now).abs() < near, "recheck keeps unchanged volume: {} vs {now}", volume(&mut opened));
+    assert!((volume(&mut opened) - now).abs() < 1e-9, "recheck keeps unchanged volume: {} vs {now}", volume(&mut opened));
 }
 
 /// The knife edge between crossing cylinders of radius 14 and 18, 0.1 to 0.3 mm, that 0.69.0
@@ -96,9 +94,8 @@ fn a_knife_edge_0_69_0_rounds_is_rounded_the_same() {
     );
     let b = run(&mut s, "inspect.measure", json!({"bodies": ["Part"]}))["bodies"][0].clone();
     let volume = b["volume_mm3"].as_f64().expect("a volume");
-    // 0.69.0's own volume and faces. The round takes 0.1139 of the plain edge's 0.4249: this holds
-    // it to a fifty-thousandth of that.
-    assert!((volume - 0.3109844699970844).abs() < 2e-6 && b["faces"] == 5, "{b}");
+    // 0.69.0's own volume and faces
+    assert!((volume - 0.3109844699970844).abs() < 1e-7 && b["faces"] == 5, "{b}");
 }
 
 /// #32976: a post's rim cut by two notches, one of its arcs rounded 0.073 to 0.084 (at 0.47 of

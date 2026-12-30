@@ -692,6 +692,9 @@ fn a_round_on_an_outline_edge_across_the_thickness_says_to_round_the_corner_inst
 
 /// How far the metal a cut takes may be from its closed form where its outline, `length` mm long,
 /// is a curve fitted through exact points: 1e-4 mm all along it, through the sheet's thickness.
+/// No constant in the code promises this. The points are so close that the chords between them lie
+/// within `sag` of the edge (doc's `sheet_surface_shadow.rs`), a ten-thousandth of the part's size:
+/// about 0.01 mm here. The curve through them is held to a hundredth of that.
 fn outline_slack(length: f64) -> f64 {
     1e-4 * length * T
 }
@@ -1236,6 +1239,8 @@ fn a_ball_centred_on_a_rolls_face_is_cut_where_it_turns_edge_on() {
     run(&mut s, "solid.sphere", json!({"radius": 6, "center": [0, 50, 20], "operation": "cut"}));
     let area = simpson(|phi: f64| 2.0 * (6.0 * phi.det_cos() / 50.0).det_asin() * 6.0 * phi.det_cos(), -PI / 2.0, PI / 2.0, 2000);
     let want = v0 - roll_prism(area);
+    // Cut where the ball crosses the outside face instead (at the angle
+    // `acos(1 - s²/5000)` either side), the roll would lose 0.301 mm³ less: 40 times the slack.
     assert!((exact_volume(&s) - want).abs() < outline_slack(2.0 * PI * 6.0), "{} vs {want}", exact_volume(&s));
 }
 
@@ -1271,6 +1276,7 @@ fn a_ball_stepped_through_a_rolls_face_is_cut_alike_either_side() {
         run(&mut s, "solid.sphere", json!({"radius": 6, "center": [0, d, 20], "operation": "cut"}));
         let area = simpson(|phi: f64| 2.0 * spread(6.0 * phi.det_cos(), d) * 6.0 * phi.det_cos(), -PI / 2.0, PI / 2.0, 20000);
         let want = v0 - roll_prism(area);
+        // As above, cut where the ball crosses the outside face: 0.279 to 0.302 mm³ less.
         assert!((exact_volume(&s) - want).abs() < outline_slack(2.0 * PI * 6.0), "{d}: {} vs {want}", exact_volume(&s));
     }
 }
@@ -1722,6 +1728,8 @@ fn a_drill_through_a_bend_is_cut_as_its_shadow() {
     run(&mut s, "solid.cylinder", json!({"radius": r, "height": 20, "base": [50, 12, 12], "axis": [0, -d, -d], "operation": "cut"}));
     let removed = simpson(|x: f64| ((r * r - x * x).max(0.0).sqrt() / inside).det_asin(), -r, r, 20000) * T * (2.0 * inside + T);
     let want = v0 - removed;
+    // The outline on the bend's outside, 12 from its axis, in place of the shadow would take 4.67 mm³
+    // less (the same integral with 12 for `inside` in the arcsine): 1,800 times the slack.
     assert!((exact_volume(&s) - want).abs() < outline_slack(2.0 * PI * r), "{} vs {want}", exact_volume(&s));
 }
 
@@ -1744,6 +1752,8 @@ fn a_hole_through_a_plate_that_runs_into_its_bend_is_cut_from_both() {
             / 2.0;
     let removed = (PI * r * r - cap) * T + bend;
     let want = v0 - removed;
+    // With the bend's outside, 12 from its axis, in place of its inside the bend would lose 3.06 mm³
+    // less: 800 times the slack.
     assert!((exact_volume(&s) - want).abs() < outline_slack(2.0 * PI * r), "{} vs {want}", exact_volume(&s));
 }
 
