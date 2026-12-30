@@ -125,6 +125,33 @@ fn walls_that_cross_in_a_surface_offset_saved_by_0_72_0_keep_their_shape_and_are
     assert!(warning.contains(&named), "{warning}, not {named}");
 }
 
+/// #43256: SolidCraft 0.76.0 saved `surface-offset-loose-strip-0.76.0.sc`, the sheet of the report: a
+/// floor 20 wide with walls 45 and 48 long leaning 10 degrees in, 40 deep (U), moved in by 3 (O). The
+/// walls end where they cross, but the longer one's end past the shorter one stayed as a fourth face
+/// of 108.638. It opens as saved, says that it came out differently, and Undo shows the three faces:
+/// the floor 12.849 wide and two walls 36.999 long.
+#[test]
+fn a_loose_strip_in_a_surface_offset_saved_by_0_76_0_says_it_came_out_differently() {
+    let holds = |s: &mut Session, faces: u64, area: f64, when: &str| {
+        let m = run(s, "inspect.measure", json!({"bodies": ["O"]}));
+        let b = &m["bodies"][0];
+        assert_eq!(b["kernel"]["faces"].as_u64(), Some(faces), "{when}: {b}");
+        assert!((b["area_mm2"].as_f64().unwrap() - area).abs() < 1e-3, "{when}: {b}");
+    };
+    let (sin, cos) = (0.173_648_177_666_930_35_f64, 0.984_807_753_012_208_f64); // of 10 degrees
+    let top = (10.0 * cos - 3.0) / sin;
+    let right = 80.0 * (10.0 - 3.0 * (1.0 + sin) / cos + (top - 3.0) / cos);
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/surface-offset-loose-strip-0.76.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    holds(&mut opened, 4, right + 108.638, "as saved");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("Undo"), "{said}");
+    holds(&mut opened, 4, right + 108.638, "kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    holds(&mut opened, 3, right, "rebuilt");
+}
+
 /// #44078: SolidCraft 0.77.0 saved `surface-offset-mitred-bar-chain-0.77.0.sc`: a round bar of radius 5
 /// bent once at a square mitre, 40 mm to either side (Bar), and one of its two walls offset by 1 with
 /// its Tangent Chain (Off). 0.77.0 looked at the middle of the mitre alone, where the walls are flush,

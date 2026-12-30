@@ -40,6 +40,7 @@ pub mod bead;
 pub mod beside;
 pub mod blend;
 pub mod blend_definition;
+pub mod blend_feet;
 pub mod blend_surface;
 pub mod body;
 pub mod boolean;
