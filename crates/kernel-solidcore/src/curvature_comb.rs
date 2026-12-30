@@ -108,26 +108,40 @@ pub fn edge_distance(body: &Body, edge: usize, at: Vec3) -> Result<Option<f64>> 
 /// measures it ([`solidcore_ops::datum::edge_beside`]). `None` for an edge that is not there or has
 /// no direction where it is nearest `at`, and for a mesh body.
 pub fn edge_beside(body: &Body, edge: usize, at: Vec3) -> Result<Option<EdgeBeside>> {
+    let Some(run) = edge_run(body, edge, at)? else { return Ok(None) };
+    let normals = edge_normals(body, edge, at)?.map(|n| n.map(|(_, normal)| normal));
+    Ok(Some(EdgeBeside { normals, ..run }))
+}
+
+/// [`edge_beside`] without a look at the edge's faces: its `normals` are left `None`. For a caller
+/// that asks only how the edge runs: a normal takes a search on its face, and each of those copies
+/// the whole body first.
+pub(crate) fn edge_run(body: &Body, edge: usize, at: Vec3) -> Result<Option<EdgeBeside>> {
     if !at.is_finite() {
         return Err(KernelError::Invalid("the point must be finite".into()));
     }
     let Some(form) = body.ops_body() else { return Ok(None) };
     let (ops, order) = &*form;
     match solidcore_ops::datum::edge_beside(ops, order, body.record(), edge, at.into()) {
-        Ok(found) => found
-            .map(|b| {
-                let normals = edge_normals(body, edge, at)?.map(|n| n.map(|(_, normal)| normal));
-                Ok(EdgeBeside { direction: Vec3::from(b.direction), across: b.across, past: b.past, to_end: b.to_end, normals })
-            })
-            .transpose(),
+        Ok(found) => {
+            Ok(found.map(|b| EdgeBeside { direction: Vec3::from(b.direction), across: b.across, past: b.past, to_end: b.to_end, normals: None }))
+        }
         Err(solidcore_ops::Error::Argument) => Ok(None),
         Err(e) => Err(KernelError::Failed(format!("edge beside a point: {e}"))),
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How often an edge's faces were asked for their normals ([`edge_normals`]).
+    pub(crate) static NORMALS_ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The two faces of edge `edge` of `body`, each with its outward normal at the edge's point nearest
 /// `at`. `None` for an edge that is not between two faces, or where a face has no normal.
 pub(crate) fn edge_normals(body: &Body, edge: usize, at: Vec3) -> Result<Option<[(usize, Vec3); 2]>> {
+    #[cfg(test)]
+    NORMALS_ASKED.with(|n| n.set(n.get() + 1));
     let Some(on) = edge_closest_point(body, edge, at)? else { return Ok(None) };
     let faces = body.topology().edge_faces(edge);
     let &[f, g] = faces.as_slice() else { return Ok(None) };

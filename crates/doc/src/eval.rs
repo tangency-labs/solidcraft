@@ -22093,8 +22093,8 @@ fn named_body(st: &ModelState, name: &str, p: Vec3, names: &[&str]) -> Option<us
 }
 
 /// The body (index) an edge picked at `p` lies on: the body with an edge through it.
-fn body_on_edge(st: &ModelState, p: Vec3) -> Option<usize> {
-    st.bodies.iter().enumerate().filter_map(|(i, b)| Some((i, edge_through(b, p)?))).min_by(|a, b| a.1.total_cmp(&b.1)).map(|(i, _)| i)
+fn body_on_edge(st: &ModelState, lines: &mut PickLines, p: Vec3) -> Option<usize> {
+    st.bodies.iter().enumerate().filter_map(|(i, b)| Some((i, edge_through(lines, i, b, p)?))).min_by(|a, b| a.1.total_cmp(&b.1)).map(|(i, _)| i)
 }
 
 /// The body (index) an edge picked at `p` without a name lies on (within [`blend_edge_reach`]),
@@ -22121,8 +22121,9 @@ fn body_on_edge_noted(st: &ModelState, lines: &mut PickLines, p: Vec3) -> (Optio
     (Some(chosen), note)
 }
 
-/// How far `p` is from the edge of `b` that runs through it, when one does.
-fn edge_through(b: &ModelBody, p: Vec3) -> Option<f64> {
+/// How far `p` is from the edge of `b` (body `i` of the state) that runs through it, when one
+/// does. The body's polylines come from `lines`, kept for one pass over the picks.
+fn edge_through(lines: &mut PickLines, i: usize, b: &ModelBody, p: Vec3) -> Option<f64> {
     if b.body.is_mesh() {
         return None;
     }
@@ -22133,7 +22134,7 @@ fn edge_through(b: &ModelBody, p: Vec3) -> Option<f64> {
     }
     #[cfg(test)]
     cost_tests::count(|c| c.edge_searches += 1);
-    let (_, d) = b.body.nearest_edge(p, (size * 1e-3).max(1e-3)).ok()??;
+    let (_, d) = lines.nearest(i, &b.body, p, (size * 1e-3).max(1e-3))?;
     (d <= reach).then_some(d)
 }
 
@@ -31132,9 +31133,10 @@ struct CopiedEdges {
 impl CopiedEdges {
     /// The edges at `found`, their middles, on the bodies of `before`.
     fn new(before: Option<&ModelState>, preferred: Option<&str>, found: &[Vec3]) -> CopiedEdges {
+        let mut lines = PickLines::default();
         let along = |p: &Vec3| {
             let st = before?;
-            let b = &st.bodies.get(body_on_edge_preferring(st, preferred, *p)?)?.body;
+            let b = &st.bodies.get(body_on_edge_preferring(st, &mut lines, preferred, *p)?)?.body;
             let edge = *kernel::blend_edges(b, &[*p]).ok()?.first()?;
             kernel::edge_beside(b, edge, *p).ok().flatten()
         };
@@ -36327,7 +36329,7 @@ fn resolve_replayed_face_target(
     instance_body: Option<&[String]>,
 ) -> Result<(Mat, Vec<Vec3>, usize)> {
     let multi = instance_body.is_some_and(|names| names.len() > 1);
-    let lands = |b: &ModelBody, q: Vec3| -> Option<f64> {
+    let lands = |_: usize, b: &ModelBody, q: Vec3| -> Option<f64> {
         let allowed = match instance_body {
             Some(names) => names.contains(&b.name),
             None => body.as_ref().is_none_or(|n| *n == b.name),
@@ -36356,23 +36358,23 @@ fn resolve_replayed_face_target(
     Ok((m, moved, i))
 }
 
-fn body_on_edge_in(st: &ModelState, names: &[String], p: Vec3) -> Option<usize> {
+fn body_on_edge_in(st: &ModelState, lines: &mut PickLines, names: &[String], p: Vec3) -> Option<usize> {
     st.bodies
         .iter()
         .enumerate()
         .filter(|(_, b)| names.contains(&b.name))
-        .filter_map(|(i, b)| Some((i, edge_through(b, p)?)))
+        .filter_map(|(i, b)| Some((i, edge_through(lines, i, b, p)?)))
         .min_by(|a, b| a.1.total_cmp(&b.1))
         .map(|(i, _)| i)
 }
 
-fn body_on_edge_preferring(st: &ModelState, preferred: Option<&str>, p: Vec3) -> Option<usize> {
+fn body_on_edge_preferring(st: &ModelState, lines: &mut PickLines, preferred: Option<&str>, p: Vec3) -> Option<usize> {
     if let Some(name) = preferred
-        && let Some((i, _)) = st.bodies.iter().enumerate().find(|(_, b)| b.name == name && edge_through(b, p).is_some())
+        && let Some((i, _)) = st.bodies.iter().enumerate().find(|(i, b)| b.name == name && edge_through(lines, *i, b, p).is_some())
     {
         return Some(i);
     }
-    body_on_edge(st, p)
+    body_on_edge(st, lines, p)
 }
 
 fn blend_target_in(st: &ModelState, names: &[String], edges: &[Vec3]) -> Result<usize> {
@@ -37122,18 +37124,21 @@ fn fillet_copies_together(
     let mut target: Option<usize> = None;
     let mut raw_copies: Vec<Vec<Vec3>> = Vec::with_capacity(kept.len());
     let mut images: Vec<(usize, Mat, Vec3)> = Vec::new();
+    // No body changes before the copies are blended below.
+    let mut lines = PickLines::default();
     for placement in &kept {
         let mut moved = Vec::with_capacity(found.len());
         for (i, p) in found.iter().enumerate() {
             let (m, on) = match preferred_body {
                 Some(name) => {
-                    let hit = picks.copy(st, &placement.transform, *p, |b, q| (b.name == name).then(|| edge_through(b, q)).flatten())?;
-                    if hit.1.is_some() { hit } else { picks.copy(st, &placement.transform, *p, edge_through)? }
+                    let hit =
+                        picks.copy(st, &placement.transform, *p, |i, b, q| (b.name == name).then(|| edge_through(&mut lines, i, b, q)).flatten())?;
+                    if hit.1.is_some() { hit } else { picks.copy(st, &placement.transform, *p, |i, b, q| edge_through(&mut lines, i, b, q))? }
                 }
-                None => picks.copy(st, &placement.transform, *p, edge_through)?,
+                None => picks.copy(st, &placement.transform, *p, |i, b, q| edge_through(&mut lines, i, b, q))?,
             };
             let q = crate::apply_point(&m, *p);
-            let Some(ti) = on.or_else(|| body_on_edge_preferring(st, preferred_body, q)) else { return Ok(false) };
+            let Some(ti) = on.or_else(|| body_on_edge_preferring(st, &mut lines, preferred_body, q)) else { return Ok(false) };
             if *target.get_or_insert(ti) != ti {
                 return Ok(false);
             }
@@ -38136,7 +38141,7 @@ fn replay_planned(
                 }
                 None => None,
             };
-            let named = |b: &ModelBody, q: Vec3| (scope.is_empty() || scope.contains(&b.name)).then(|| box_dist(b, q));
+            let named = |_: usize, b: &ModelBody, q: Vec3| (scope.is_empty() || scope.contains(&b.name)).then(|| box_dist(b, q));
             let keys = if placements.iter().any(|p| !p.skipped.is_empty()) { pattern_members::hole_keys(st, src) } else { Vec::new() };
             let mut slot_stride: Option<usize> = None;
             // Copies over the hole's own bore are probed again in the model before the hole, which
@@ -38945,20 +38950,24 @@ fn replay_planned(
                     Some(InstanceBodyTarget::Apply(names)) => Some(names.as_slice()),
                     None => None,
                 };
+                // The bodies' edges for this copy's picks alone: its blend, below, changes the body.
+                let mut lines = PickLines::default();
                 // Each edge's copy, in the frame of the body it lands on.
                 let each: Vec<(Mat, Option<usize>)> = match (instance_body, body.as_deref()) {
                     (Some(names), _) => found
                         .iter()
-                        .map(|p| picks.copy(st, m, *p, |b, q| names.contains(&b.name).then(|| edge_through(b, q)).flatten()))
+                        .map(|p| picks.copy(st, m, *p, |i, b, q| names.contains(&b.name).then(|| edge_through(&mut lines, i, b, q)).flatten()))
                         .collect::<Result<_>>()?,
                     (None, Some(name)) => found
                         .iter()
                         .map(|p| {
-                            let hit = picks.copy(st, m, *p, |b, q| (b.name == name).then(|| edge_through(b, q)).flatten())?;
-                            if hit.1.is_some() { Ok(hit) } else { picks.copy(st, m, *p, edge_through) }
+                            let hit = picks.copy(st, m, *p, |i, b, q| (b.name == name).then(|| edge_through(&mut lines, i, b, q)).flatten())?;
+                            if hit.1.is_some() { Ok(hit) } else { picks.copy(st, m, *p, |i, b, q| edge_through(&mut lines, i, b, q)) }
                         })
                         .collect::<Result<_>>()?,
-                    (None, None) => found.iter().map(|p| picks.copy(st, m, *p, edge_through)).collect::<Result<_>>()?,
+                    (None, None) => {
+                        found.iter().map(|p| picks.copy(st, m, *p, |i, b, q| edge_through(&mut lines, i, b, q))).collect::<Result<_>>()?
+                    }
                 };
                 let moved_all: Vec<Vec3> = found.iter().zip(&each).map(|(p, (m, _))| crate::apply_point(m, *p)).collect();
                 // The copies of a blend over several bodies blend each body's own edges.
@@ -38967,11 +38976,11 @@ fn replay_planned(
                     let ti = match each.get(i).and_then(|(_, on)| *on) {
                         Some(ti) => ti,
                         None => match instance_body {
-                            Some(names) => match body_on_edge_in(st, names, *p) {
+                            Some(names) => match body_on_edge_in(st, &mut lines, names, *p) {
                                 Some(ti) => ti,
                                 None => blend_target_in(st, names, &moved_all)?,
                             },
-                            None => match body_on_edge_preferring(st, body.as_deref(), *p) {
+                            None => match body_on_edge_preferring(st, &mut lines, body.as_deref(), *p) {
                                 Some(ti) => ti,
                                 None => blend_target(st, &None, &moved_all)?,
                             },
@@ -39677,7 +39686,7 @@ fn replay_planned(
                     };
                     let fallback = target_bodies.get(j);
                     let pick_frames = if j == 0 { &picks } else { further.get(j - 1).unwrap_or(&picks) };
-                    let (mat, on) = pick_frames.copy(st, each, orig.0, |b, q| named(names, fallback, b, q))?;
+                    let (mat, on) = pick_frames.copy(st, each, orig.0, |_, b, q| named(names, fallback, b, q))?;
                     let point = crate::apply_point(&mat, orig.0);
                     let (target, component) = match names {
                         Some(names) => {
@@ -40343,9 +40352,10 @@ impl PickFrames {
     }
 
     /// Copy `m` of the pick `p`: moved in the pick's frame, it lands on the body `lands` finds
-    /// nearest, each body measured in its own frame (one in the pick's frame wins a tie). `m` on
-    /// into that body's frame, with the body; `m` itself for picks kept in the pattern's frame.
-    fn copy(&self, st: &ModelState, m: &Mat, p: Vec3, lands: impl Fn(&ModelBody, Vec3) -> Option<f64>) -> Result<(Mat, Option<usize>)> {
+    /// nearest (asked with its index in the state), each body measured in its own frame (one in
+    /// the pick's frame wins a tie). `m` on into that body's frame, with the body; `m` itself for
+    /// picks kept in the pattern's frame.
+    fn copy(&self, st: &ModelState, m: &Mat, p: Vec3, mut lands: impl FnMut(usize, &ModelBody, Vec3) -> Option<f64>) -> Result<(Mat, Option<usize>)> {
         let Some(at) = &self.at else { return Ok((*m, None)) };
         let m = moved_in(m, at)?;
         let q = crate::apply_point(&m, p);
@@ -40358,7 +40368,7 @@ impl PickFrames {
                     None => continue,
                 },
             };
-            let Some(d) = lands(b, to.map_or(q, |t| crate::apply_point(&t, q))) else { continue };
+            let Some(d) = lands(i, b, to.map_or(q, |t| crate::apply_point(&t, q))) else { continue };
             if best.as_ref().is_none_or(|(k, _, _)| (d, to.is_some()) < *k) {
                 best = Some(((d, to.is_some()), i, to));
             }
@@ -52610,7 +52620,12 @@ mod blend_reference_hardening_tests {
             for (i, b) in st.bodies.iter().enumerate() {
                 let near = edge_distance_unboxed(b, *p, blend_edge_reach);
                 assert_eq!(bits(edge_within_reach(&mut PickLines::default(), i, b, *p)), bits(near), "within reach of {} at {p}", b.name);
-                assert_eq!(bits(edge_through(b, *p)), bits(edge_distance_unboxed(b, *p, through_reach)), "through {} at {p}", b.name);
+                assert_eq!(
+                    bits(edge_through(&mut PickLines::default(), i, b, *p)),
+                    bits(edge_distance_unboxed(b, *p, through_reach)),
+                    "through {} at {p}",
+                    b.name
+                );
                 if let Some(d) = near
                     && best.is_none_or(|(_, bd)| d < bd)
                 {

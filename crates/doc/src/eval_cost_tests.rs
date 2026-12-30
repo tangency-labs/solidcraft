@@ -7423,6 +7423,64 @@ fn blend_picks_sample_each_body_once_and_find_the_edges_nearest_edge_finds() {
     }
 }
 
+/// #6478: a 100 x 40 x 5 plate with a row of four 10 x 10 x 5 blocks on it, `per_copy` edges of the
+/// first block's top chamfered by 1 mm and that chamfer alone copied to the other three, with
+/// `together` as the pattern's `blend_copies_together` (`None`: the field left out). The body's faces
+/// and volume, the copies blended in one call, and the work of the chamfer's pattern alone: the rest
+/// of the design is evaluated before it is added.
+fn blocks_chamfered_by_copies(per_copy: usize, together: Option<bool>) -> (usize, f64, usize, Counts) {
+    let json = |v: serde_json::Value| -> FeatureKind { serde_json::from_value(v).unwrap() };
+    let row = serde_json::json!({"type": "rectangular", "dir1": [1, 0, 0], "count1": "4", "spacing1": "20"});
+    let mut doc = Document::new("chamfered blocks");
+    block(&mut doc, "Plate", Vec3::ZERO, [100.0, 40.0, 5.0]);
+    let first = serde_json::json!({"type": "box", "corner": [10, 15, 5], "length": "10", "width": "10", "height": "5", "operation": "join"});
+    let first = doc.add_feature(json(first), None).unwrap();
+    doc.add_feature(json(serde_json::json!({"type": "pattern", "features": [first], "pattern": row})), None).unwrap();
+    let edges = &[[15, 15, 10], [10, 20, 10], [15, 25, 10], [20, 20, 10]][..per_copy];
+    let chamfer = doc.add_feature(json(serde_json::json!({"type": "chamfer", "edges": edges, "distance": "1"})), None).unwrap();
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let mut copies = serde_json::json!({"type": "pattern", "features": [chamfer], "pattern": row});
+    if let Some(together) = together {
+        copies["blend_copies_together"] = together.into();
+    }
+    doc.add_feature(json(copies), None).unwrap();
+    super::FILLET_COPIES_BLENDED_TOGETHER.with(|c| c.set(0));
+    let work = counted(|| model.evaluate(&doc));
+    assert!(model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()), "{per_copy}, {together:?}: {:?}", model.results);
+    assert_eq!(model.state().bodies.len(), 1);
+    let body = &model.state().bodies[0].body;
+    (body.face_count(), body.volume_at(1e-3).unwrap(), super::FILLET_COPIES_BLENDED_TOGETHER.with(Cell::get), work)
+}
+
+/// #6478: each copy of a chamfer finds its edges in one sampling of the body's edges, not in one per
+/// edge: one edge and four sample as often, though four are searched for more. Copies chamfered
+/// together change no body in between and share a sampling. An older pattern, saved without
+/// `blend_copies_together`, works as with it off, and the body is the same each way.
+#[test]
+fn copies_of_a_chamfer_draw_the_bodys_edges_once_per_copy() {
+    // The plate and its blocks have 26 faces and 22000 mm³. A chamfered edge takes a 10 mm prism of
+    // 0.5 mm² off each block; all four leave a frustum of (100 + 64 + 80) / 3 mm³ of its top 1 mm.
+    let want = [(1, 26 + 4, 22000.0 - 4.0 * 5.0), (4, 26 + 4 * 4, 22000.0 - 4.0 * (100.0 - 244.0 / 3.0))];
+    let samplings = |together: Option<bool>| {
+        let [few, many] = want.map(|(per_copy, faces, volume)| {
+            let (got_faces, got_volume, joint, work) = blocks_chamfered_by_copies(per_copy, together);
+            assert_eq!(got_faces, faces, "{per_copy}, {together:?}");
+            // So any two of the bodies are within 1e-9 of each other.
+            assert!((got_volume - volume).abs() <= 5e-10 * volume, "{per_copy}, {together:?}: {got_volume} against {volume}");
+            assert_eq!(joint, if together == Some(true) { 2 } else { 0 }, "copies chamfered with the first: {per_copy}, {together:?}");
+            work
+        });
+        assert_eq!(few.pick_samplings, many.pick_samplings, "{together:?}: {few:?} {many:?}");
+        assert!(few.edge_searches < many.edge_searches, "{together:?}: {few:?} {many:?}");
+        many.pick_samplings
+    };
+    let one_by_one = samplings(Some(false));
+    assert!(one_by_one >= 3, "one for each of the three further copies: {one_by_one}");
+    assert_eq!(samplings(None), one_by_one, "the field left out");
+    assert!(samplings(Some(true)) <= one_by_one, "together");
+}
+
 /// A hole as deep as its plate, after `others` boxes 300 mm and more away and, with `under`, a
 /// slab touching the plate's bottom face: the plate's and slab's volumes and the work.
 fn plate_hole_among_bodies(others: usize, under: bool) -> (f64, Option<f64>, Counts) {

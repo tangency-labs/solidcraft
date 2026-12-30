@@ -3279,7 +3279,7 @@ fn edge_runs_through(body: &Body, e: usize, s: &EdgeSought) -> Result<bool> {
     if crate::curvature_comb::edge_distance(body, e, s.at)?.is_none_or(|d| d > allowed) {
         return Ok(false);
     }
-    Ok(crate::curvature_comb::edge_beside(body, e, s.at)?.is_none_or(|b| same_way(&b, s)))
+    Ok(crate::curvature_comb::edge_run(body, e, s.at)?.is_none_or(|b| same_way(&b, s)))
 }
 
 fn same_way(b: &EdgeBeside, s: &EdgeSought) -> bool {
@@ -9341,6 +9341,35 @@ mod tests {
         assert_eq!(again.0, first.0);
         assert!(again.1 < first.1, "{} booleans, then {}", first.1, again.1);
         assert_eq!(run(4.6).2, 2, "another radius tries its own lids");
+    }
+
+    /// #6478: a pattern's copies look for their edges here. An edge that lies where a copy's is
+    /// sought is told by how it runs, and no face is asked for its normal: each normal copies the
+    /// whole body. Off the edges, the normals tell the edges near the point apart.
+    #[test]
+    fn an_edge_at_the_point_sought_is_told_without_a_faces_normal() {
+        let body = crate::box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 10.0)).unwrap();
+        let asked = || crate::curvature_comb::NORMALS_ASKED.with(std::cell::Cell::get);
+        // The middles of the top's four edges, each with the way in from it over the top.
+        let tops = [([20.0, 0.0], [0.0, 1.0]), ([40.0, 15.0], [-1.0, 0.0]), ([20.0, 30.0], [0.0, -1.0]), ([0.0, 15.0], [1.0, 0.0])];
+        for off in [0.0, 1.0] {
+            let sought = tops.map(|([x, y], [dx, dy])| {
+                let middle = Vec3::new(x, y, 10.0);
+                let edge = blend_edges(&body, &[middle]).unwrap()[0];
+                let along = crate::curvature_comb::edge_beside(&body, edge, middle).unwrap();
+                assert!(along.unwrap().normals.is_some());
+                (edge, EdgeSought { at: Vec3::new(x + off * dx, y + off * dy, 10.0), along })
+            });
+            let before = asked();
+            let found = blend_edges_along(&body, &sought.map(|(_, s)| s)).unwrap();
+            let asked = asked() - before;
+            assert_eq!(found.iter().map(|f| f.map(|(e, _)| e)).collect::<Vec<_>>(), sought.map(|(e, _)| Some(e)), "{off} mm off");
+            if off == 0.0 {
+                assert_eq!(asked, 0, "an edge at the point");
+            } else {
+                assert!(asked >= sought.len(), "no edge at the point: {asked}");
+            }
+        }
     }
 
     /// A plate with a wall of 5.07 that leans over it by 139.561 degrees, 40 wide, its foot along X,
