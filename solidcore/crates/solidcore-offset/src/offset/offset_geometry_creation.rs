@@ -9002,6 +9002,14 @@ impl OffsetGeometryCreation {
                 // length, and which arc the edge runs is left to its middle below. The
                 // test is on the base edge, so it holds at any offset distance.
                 let other_len = nat_ivl.length() - trim_ivl.length();
+                // The part of its own closed curve the base edge takes; the whole of one not closed.
+                let own_share = match brep.edge_curve(base_edge)? {
+                    Some(base) => {
+                        let whole = curve_of(brep, base)?.natural_interval().length();
+                        brep.edge_interval(base_edge)?.length() / whole
+                    }
+                    None => 1.0,
+                };
                 let other_arc = distance(out_mid, hi) > tol
                     || (other_len > seam_tol
                         && !open_edge_ends_apart(brep, base_edge, 10.0 * tol)?);
@@ -9060,6 +9068,15 @@ impl OffsetGeometryCreation {
                     }
                     None => None,
                 };
+                // Nor is an arc the edge where a thread's move has taken one end of a short edge past
+                // the other (#42106): the edge has turned over, and runs against its order. Its ends then
+                // slid round the curve by the edge's own share and the arc left out, together, which is
+                // under half a turn; to make the arc told they would have slid the rest of the turn.
+                let told = told.filter(|&outer| {
+                    let left_out = if outer { trim_ivl.length() } else { other_len };
+                    !executive.refines_thread_corners()
+                        || own_share + left_out / nat_ivl.length() >= 0.5
+                });
                 let outside = told
                     .unwrap_or_else(|| distance(out_mid, base_mid) < distance(in_mid, base_mid));
                 if other_arc && outside {

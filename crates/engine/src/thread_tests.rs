@@ -7697,6 +7697,40 @@ fn offset_face_moves_a_flank_whose_corner_passes_a_split_of_the_rim() {
     }
 }
 
+/// The nut of [`offset_face_moves_a_flank_whose_corner_passes_a_split_of_the_rim`] as high as leaves
+/// its thread's last edge half a turn long: counted from the bottom at 8.702, from the top at 8.889.
+/// The other half turn of the same helix runs the opposite way in its middle, so which of the two is
+/// the edge moved is not told by comparing the middles.
+///
+/// By hand: every level section of the nut is the same one turned, before the move and after it, so
+/// both volumes go with the height: 6097.612 732 6 and 6101.280 912 6 at 8.841.
+#[test]
+fn offset_face_moves_a_flank_whose_last_edge_is_half_a_turn() {
+    for height in [8.702, 8.889] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 28, "width": 28, "height": height, "corner": [-14, -14, 0], "body_name": "Nut"}));
+        run(&mut s, "solid.hole", json!({"position": [0, 0, height], "diameter": 10.1056}));
+        run(&mut s, "solid.thread", json!({"face": [5.0528, 0, height / 2.0], "designation": "M12x1.75", "modeled": true}));
+        let [made, moved] = [6_097.612_732_6, 6_101.280_912_6].map(|v| v * height / 8.841);
+        let got = exact_volume(&s, "Nut");
+        assert!((got - made).abs() < 1e-8 * made, "{height}: {got} for {made}");
+        let flanks: Vec<String> = {
+            let state = s.model.state();
+            let nut = state.body("Nut").unwrap();
+            let names = solidcraft_doc::naming::face_names(nut);
+            let faces = &nut.body.record().faces;
+            (0..faces.len()).filter(|&i| matches!(faces[i].surface, Surface::Sweep { .. })).map(|i| names[i].clone()).collect()
+        };
+        assert_eq!(flanks.len(), 2, "{height}: {flanks:?}");
+        for flank in flanks {
+            run(&mut s, "solid.offset_face", json!({"body": "Nut", "faces": [flank], "distance": 0.0191}));
+            let got = exact_volume(&s, "Nut");
+            assert!((got - moved).abs() < 1e-8 * moved, "{height}, {flank}: {got} for {moved}");
+            run(&mut s, "edit.undo", json!({}));
+        }
+    }
+}
+
 /// Move Face takes a thread's flank along the axis after Offset Face has moved it. The offset flank
 /// keeps its exact definition, and the move was refused with "the screw offset's adjacent supports do
 /// not have a certified reach", as the thread's two flanks then turn about origins that differ.
