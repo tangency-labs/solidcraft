@@ -46,8 +46,14 @@ matching no commands is refused and the error names it. The install review shows
 each pattern and its command count, with a collapsed list of covered IDs. Exact
 names retain their existing presentation. The approval stores the expanded exact
 names: commands added in a later app version require reinstalling or updating the
-plugin. Updates expand again and show changes for review. Command-group grants
-are still required separately, and read entries still cannot run edit commands.
+plugin. Updates expand again, and the review shows what the plugin can call that it
+could not before, and the reverse. Read entries still cannot run edit commands.
+
+A pattern doesn't ask for command groups. It leaves out the commands of a group that
+`runtime.permissions.command_groups` doesn't name, and the review lists them: `sketch.*`
+covers `sketch.export_dxf` only for a plugin that also asks for `file`. In the same way
+`storage.*` needs the storage capability. A pattern left with nothing is refused, and so
+is an exact name whose group isn't asked for.
 
 ## Design revisions and notifications
 

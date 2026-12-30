@@ -199,8 +199,11 @@ fn install(s: &mut Session, p: &Value) -> Result<Value> {
     };
     #[cfg(not(target_arch = "wasm32"))]
     let replaces = plugin::install::installed(&dir, &manifest.id).map(|(name, version)| format!("{name} {version}").trim().to_string());
+    // Read before the new package and its approval take the place of the old ones.
+    #[cfg(not(target_arch = "wasm32"))]
+    let replaced_commands = plugin::installed_commands(s, &dir, &manifest.id);
     #[cfg(target_arch = "wasm32")]
-    let replaces: Option<String> = None;
+    let (replaces, replaced_commands): (Option<String>, Option<std::collections::BTreeSet<String>>) = (None, None);
     let installed = !p.dry_run;
     if installed {
         // The plugins folder is the app's own, but a scoped caller must have been given it.
@@ -244,6 +247,7 @@ fn install(s: &mut Session, p: &Value) -> Result<Value> {
         host_limits: s.plugin_limits,
         commands: runtime.map(|r| r.commands.iter().cloned().collect()).unwrap_or_default(),
         command_patterns: runtime.map(|r| r.command_patterns.clone()).unwrap_or_default(),
+        commands_left_out: runtime.map(|r| r.commands_left_out.clone()).unwrap_or_default(),
         entries: runtime.map(|r| r.entries.iter().map(|e| format!("{}.{}", manifest.id, e.name)).collect()).unwrap_or_default(),
         entry_points: runtime.map(|r| r.entries.clone()).unwrap_or_default(),
         opens: runtime
@@ -258,6 +262,7 @@ fn install(s: &mut Session, p: &Value) -> Result<Value> {
         panel_shaders: keys(craft_plugin::shader::ShaderKind::Panel),
         themes: manifest.themes.clone(),
         replaces,
+        replaced_commands,
         installed,
         folder: folder.to_string_lossy().into_owned(),
         param_warnings: plugin.swatch_warnings(),

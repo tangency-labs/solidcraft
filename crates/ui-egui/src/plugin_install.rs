@@ -253,6 +253,15 @@ fn show_command_patterns(ui: &mut egui::Ui, plugin: &Value) {
             }
         });
     }
+    if let Some(line) = commands_left_out_line(plugin) {
+        ui_kit::text(ui, &line, ui_kit::Text::Hint("plugin_commands_left_out"));
+    }
+}
+
+/// The commands the patterns match but don't cover, for want of their permission.
+fn commands_left_out_line(plugin: &Value) -> Option<String> {
+    let names = list(plugin.get("commands_left_out"));
+    (!names.is_empty()).then(|| tr!("plugin_install.commands_left_out", names = &names.join(", ")))
 }
 
 /// What the plugin asks for, one line each, in plain words.
@@ -335,9 +344,6 @@ pub(crate) fn permission_lines(plugin: &Value) -> Vec<String> {
     if !themes.is_empty() {
         lines.push(tr!("plugin_install.themes", names = &themes.join(", ")));
     }
-    if list(plugin.get("capabilities")).iter().any(|capability| capability == "command-namespaces@0.1") {
-        lines.push("command-namespaces@0.1".to_string());
-    }
     // Review every declaration, including capabilities a newer host might grant.
     let granted = list(plugin.get("granted_capabilities"));
     for capability in list(plugin.get("optional_capabilities")) {
@@ -368,6 +374,26 @@ fn replacement_comparison(plugin: &Value) -> Option<String> {
     let previous = plugin.get("replaces").and_then(Value::as_str)?;
     let next = std::format!("{} {}", text(plugin, "name"), text(plugin, "version"));
     Some(tr!("plugin_install.version_comparison", installed = previous, new = &next))
+}
+
+/// The two approvals an update review compares, with what the plugin could call before and can call
+/// after it when either side uses namespace patterns. An approval of exact names holds no list of
+/// them: the plugin's own names are read instead, and while those are unknown nothing is compared.
+fn compared_grants(
+    old: &solidcraft_engine::plugin::Grants,
+    new: &solidcraft_engine::plugin::Grants,
+    plugin: &Value,
+) -> (solidcraft_engine::plugin::Grants, solidcraft_engine::plugin::Grants) {
+    let (mut old, mut new) = (old.clone(), new.clone());
+    if old.commands.is_some() || new.commands.is_some() {
+        let named = |key: &str| plugin.get(key).map(|commands| list(Some(commands)).into_iter().collect());
+        let before: Option<std::collections::BTreeSet<String>> = old.commands.take().or_else(|| named("replaced_commands"));
+        let after = new.commands.take().or_else(|| named("commands"));
+        if before.is_some() && after.is_some() {
+            (old.commands, new.commands) = (before, after);
+        }
+    }
+    (old, new)
 }
 
 /// Compare named requests with the stored approval, not the selected host paths.
@@ -427,7 +453,8 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         .as_ref()
         .and_then(|_| plugin.get("id").and_then(Value::as_str))
         .and_then(|id| app.session.plugin_state.grants.get(id))
-        .map(|old| permission_changes(old, &ask.grants));
+        .map(|old| compared_grants(old, &ask.grants, plugin))
+        .map(|(old, new)| permission_changes(&old, &new));
     let title = (if ask.update { tr!("plugin_update.title") } else { tr!("plugin_install.title") }).to_string();
     let install = if ask.update { tr!("plugin_update.update") } else { solidcraft_ui_text::tr_by_id(install_action(plugin)) }.to_string();
     let cancel = tr!("plugin_install.cancel").to_string();
@@ -755,6 +782,27 @@ mod tests {
         assert_eq!(permission_changes(&old, &new), (vec!["drawing.new".into()], vec!["drawing.old".into()]));
     }
 
+    /// Going from exact names to a pattern, or back, shows only what the plugin gains or loses. An
+    /// approval of exact names holds no list, so the plugin's own names stand for it.
+    #[test]
+    fn an_update_between_exact_names_and_a_pattern_shows_only_the_difference() {
+        use solidcraft_engine::plugin::Grants;
+        let pattern = Grants { commands: Some(["drawing.create".into(), "drawing.new".into()].into()), ..Default::default() };
+        let exact = Grants::default();
+        let changes = |old: &Grants, new: &Grants, plugin: &Value| {
+            let (old, new) = compared_grants(old, new, plugin);
+            permission_changes(&old, &new)
+        };
+        let to_pattern = json!({"commands":["drawing.create","drawing.new"], "replaced_commands":["drawing.create","solid.box"]});
+        assert_eq!(changes(&exact, &pattern, &to_pattern), (vec!["drawing.new".into()], vec!["solid.box".into()]));
+        let back = json!({"commands":["drawing.create"], "replaced_commands":["drawing.create","drawing.new"]});
+        assert_eq!(changes(&pattern, &exact, &back), (vec![], vec!["drawing.new".into()]));
+        // Exact names on both sides are compared as before, by their permissions alone.
+        assert_eq!(changes(&exact, &exact, &back), (vec![], vec![]));
+        // An installed manifest that can't be read lists nothing as new.
+        assert_eq!(changes(&exact, &pattern, &json!({"commands":["drawing.create","drawing.new"]})), (vec![], vec![]));
+    }
+
     #[test]
     fn plugin_install_review_lists_each_pattern_and_covered_commands() {
         crate::i18n::install();
@@ -766,8 +814,13 @@ mod tests {
         assert_eq!(rows[1], ("drawing.view.*".into(), vec!["drawing.view.add".into()]));
         assert_eq!(command_pattern_label(&rows[0].0, &rows[0].1), "drawing.* - 2 commands");
         assert_eq!(permission_lines(&plugin), permission_lines(&json!({"commands":["solid.box"]})));
-        let only_patterns = json!({"commands":["drawing.create"], "command_patterns":{"drawing.*":["drawing.create"]}});
-        assert!(permission_lines(&only_patterns).is_empty());
+        let only_patterns = json!({"capabilities":["commands@0.2","command-namespaces@0.1"],
+            "commands":["drawing.create"], "command_patterns":{"drawing.*":["drawing.create"]}});
+        assert!(permission_lines(&only_patterns).is_empty(), "the pattern's own row says it");
+        assert_eq!(commands_left_out_line(&only_patterns), None);
+        let left_out = json!({"commands_left_out":["sketch.export_dxf","sketch.export_svg"]});
+        let line = commands_left_out_line(&left_out).unwrap();
+        assert!(line.ends_with(": sketch.export_dxf, sketch.export_svg"), "{line}");
     }
 
     #[test]

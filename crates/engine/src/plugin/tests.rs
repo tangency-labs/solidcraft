@@ -2257,6 +2257,59 @@ mod native {
         assert!(s.execute("plugin.preview", &json!({"x": 1})).is_err(), "it takes no parameters");
     }
 
+    /// Three patterns cover more commands than the 128 a manifest may write, and the plugin runs.
+    /// It asks for no command group, so what `sketch.*` matches in the file group is left out: it
+    /// is neither approved nor able to refuse the package, now or after an app update adds one.
+    #[test]
+    fn a_plugin_whose_patterns_cover_over_128_commands_installs_and_runs() {
+        let f = Fixture::new("call $box");
+        let mut manifest = manifest();
+        manifest["capabilities"] = json!(["commands@0.2", "command-namespaces@0.1"]);
+        manifest["runtime"]["commands"] = json!(["drawing.*", "sketch.*", "solid.*"]);
+        std::fs::write(f.0.join("sample/plugin.json"), manifest.to_string()).unwrap();
+        let mut session = Session::default();
+        let folder = f.install(&mut session, json!({}));
+        let approved = session.plugin_state.grants["sample"].commands.clone().unwrap();
+        assert!(approved.len() > 128, "{} commands", approved.len());
+        assert!(approved.contains("sketch.create") && !approved.contains("sketch.export_dxf"));
+        assert!(approved.iter().all(|id| command_group(id).is_none()));
+        let left_out = read_package(&folder).unwrap().manifest.runtime.unwrap().commands_left_out;
+        assert!(left_out.contains("sketch.export_dxf"), "{left_out:?}");
+        let approval = session.execute("plugin.inspect", &json!({"path":folder})).unwrap()["approval"].clone();
+        session.execute("plugin.run", &json!({"path":folder,"approval":approval,"entry":"make","params":{}})).unwrap();
+        assert_eq!(session.model.state().bodies.len(), 1, "the covered solid.box ran");
+        // The limit still holds for the list as written.
+        manifest["runtime"]["commands"] = (0..129).map(|n| json!(format!("solid.{n}.*"))).collect();
+        assert!(parse_manifest(&serde_json::to_vec(&manifest).unwrap(), "sample").is_err());
+    }
+
+    /// An update review compares what the plugin could call with what it will be able to call, so
+    /// the dry run says the first, for exact names and for approved patterns.
+    #[test]
+    fn a_dry_run_says_what_the_installed_plugin_may_call() {
+        let f = Fixture::new("call $box");
+        let mut session = Session::default();
+        f.install(&mut session, json!({}));
+        let exact = std::fs::read(f.0.join("package.zip")).unwrap();
+        let mut manifest = manifest();
+        manifest["capabilities"] = json!(["commands@0.2", "command-namespaces@0.1"]);
+        manifest["runtime"]["commands"] = json!(["solid.*"]);
+        std::fs::write(f.0.join("sample/plugin.json"), manifest.to_string()).unwrap();
+        f.install(&mut session, json!({}));
+        let zip = f.0.join("package.zip");
+        let mut review = || session.execute("plugin.install", &json!({"path":zip,"replace":true,"dry_run":true})).unwrap();
+        let patterns = review();
+        assert_eq!(patterns["replaced_commands"], patterns["commands"], "the same patterns, already installed");
+        assert!(patterns["commands"].as_array().unwrap().len() > 1);
+        std::fs::write(&zip, exact).unwrap();
+        let back = review();
+        assert_eq!(back["replaced_commands"], patterns["commands"]);
+        let named = back["commands"].clone();
+        session.execute("plugin.install", &json!({"path":zip,"replace":true,"approve":{}})).unwrap();
+        let again = session.execute("plugin.install", &json!({"path":zip,"replace":true,"dry_run":true})).unwrap();
+        assert_eq!(again["replaced_commands"], named, "exact names come from the installed manifest");
+    }
+
     /// A run the host stops (here: the plugin needs more memory than its limit) is kept as the
     /// plugin's last failure (#30451). Its next run reads it with `plugin.last_failure`, which needs
     /// no command group, and a successful run forgets it.
@@ -9929,6 +9982,16 @@ fn command_namespaces_refuse_empty_matches_and_require_command_groups() {
     value["runtime"]["permissions"] = json!({"command_groups":[]});
     let error = parse_manifest(&serde_json::to_vec(&value).unwrap(), "sample").unwrap_err();
     assert!(error.to_string().contains("command_groups") && error.to_string().contains("file"), "{error}");
+    // Beside commands that need no group, those of the file group are only left out.
+    value["runtime"]["commands"] = json!(["sketch.*"]);
+    let runtime = parse_manifest(&serde_json::to_vec(&value).unwrap(), "sample").unwrap().runtime.unwrap();
+    assert!(runtime.commands_left_out.contains("sketch.export_dxf") && !runtime.commands.contains("sketch.export_dxf"));
+    // Asked for by its exact name, it still needs the group.
+    value["runtime"]["commands"] = json!(["sketch.*", "sketch.export_dxf"]);
+    assert!(parse_manifest(&serde_json::to_vec(&value).unwrap(), "sample").is_err());
+    value["runtime"]["permissions"] = json!({"command_groups":["file"]});
+    let runtime = parse_manifest(&serde_json::to_vec(&value).unwrap(), "sample").unwrap().runtime.unwrap();
+    assert!(runtime.commands_left_out.is_empty() && runtime.commands.contains("sketch.export_dxf"));
 }
 
 #[test]

@@ -360,14 +360,30 @@ fn validate_manifest(mut manifest: Manifest) -> Result<Manifest> {
         let mut expanded = BTreeSet::new();
         for item in &runtime.commands {
             if let Some(prefix) = item.strip_suffix('*') {
-                let matches: BTreeSet<String> = crate::command_specs()
+                // A pattern never asks for more than the manifest does: a command of a group, or
+                // of a capability, that the plugin doesn't ask for is left out, and the review says
+                // so. An app update that adds one can't refuse the installed plugin either.
+                let (matches, left_out): (BTreeSet<String>, BTreeSet<String>) = crate::command_specs()
                     .into_iter()
                     .filter(|c| c.planned.is_none() && c.id.starts_with(prefix))
                     .map(|c| c.id.to_string())
-                    .collect();
+                    .partition(|id| {
+                        (storage || !id.starts_with("storage."))
+                            && command_group(id).is_none_or(|group| runtime.permissions.command_groups.contains(group))
+                    });
                 if matches.is_empty() {
-                    return Err(refuse("runtime.commands", format!("pattern `{item}` matches no callable SolidCraft commands")));
+                    let groups: BTreeSet<&str> = left_out.iter().filter_map(|id| command_group(id)).collect();
+                    let reason = if left_out.is_empty() {
+                        format!("pattern `{item}` matches no callable SolidCraft commands")
+                    } else if groups.is_empty() {
+                        format!("pattern `{item}` needs the storage capability: add \"storage@0.1\" to capabilities")
+                    } else {
+                        let groups = groups.into_iter().collect::<Vec<_>>().join(", ");
+                        format!("pattern `{item}` covers nothing without its command group in runtime.permissions.command_groups: {groups}")
+                    };
+                    return Err(refuse("runtime.commands", reason));
                 }
+                runtime.commands_left_out.extend(left_out);
                 expanded.extend(matches.iter().cloned());
                 runtime.command_patterns.insert(item.clone(), matches);
             } else {
@@ -707,6 +723,17 @@ pub fn read_package(path: &str) -> Result<Package> {
         .and_then(|value| value.pointer("/runtime/limits").cloned());
     let approval = resolved_package_hash(&bytes, &component, &manifest);
     Ok(Package { requested_limits, manifest, approval, component })
+}
+
+/// The commands the installed plugin `id` may call: those approved for its patterns, or the exact
+/// names in its manifest. `None` when it isn't installed or its manifest can't be read.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn installed_commands(session: &Session, plugins: &Path, id: &str) -> Option<BTreeSet<String>> {
+    if let Some(commands) = session.plugin_state.grants.get(id).and_then(|grants| grants.commands.clone()) {
+        return Some(commands);
+    }
+    let manifest = install::installed_manifest(plugins, id)?;
+    Some(manifest.runtime.map(|runtime| runtime.commands).unwrap_or_default())
 }
 
 /// Freeze namespace requests to the exact command ids approved at installation.

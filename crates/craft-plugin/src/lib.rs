@@ -1055,6 +1055,10 @@ pub struct RuntimeManifest {
     /// Host-resolved pattern coverage for install review; never a package field.
     #[serde(skip)]
     pub command_patterns: BTreeMap<String, BTreeSet<String>>,
+    /// Host-resolved, as `command_patterns`: commands the patterns match but don't cover, because
+    /// the plugin asks for neither their command group nor their capability.
+    #[serde(skip)]
+    pub commands_left_out: BTreeSet<String>,
     #[serde(default)]
     pub limits: Limits,
     #[serde(default)]
@@ -1238,7 +1242,11 @@ impl RuntimeManifest {
                 ));
             }
         }
-        if self.commands.len() > 128 || self.commands.iter().any(|id| !valid_command_request(id)) {
+        // The limit is on the list as written. Once the host has expanded the patterns, what they
+        // cover comes from its own command catalog, so each pattern still counts as one item.
+        let by_name = self.commands.iter().filter(|id| !self.command_patterns.values().any(|covered| covered.contains(*id)));
+        let written = self.command_patterns.len() + by_name.count();
+        if written > 128 || self.commands.iter().any(|id| !valid_command_request(id)) {
             return Err(invalid("runtime.commands", "requires at most 128 exact command names or namespace patterns such as drawing.*"));
         }
         if let Some(ui) = &self.ui {
