@@ -235,8 +235,10 @@ fn passed_on(router: &[Module], adapter: &Adapter) -> BTreeSet<String> {
                 if adapter.makers.get(module).is_some_and(|m| m.contains(leaf)) {
                     out.insert(join(&m.path, &name));
                 }
-                // A whole module by its name.
-                glob(adapter, &path, &join(&m.path, &name), &BTreeSet::new(), &mut out);
+                // A whole module by its name, not a private one a function shares its name with.
+                if adapter.inside.get(module).is_some_and(|m| m.contains(leaf)) {
+                    glob(adapter, &path, &join(&m.path, &name), &BTreeSet::new(), &mut out);
+                }
             }
         }
     }
