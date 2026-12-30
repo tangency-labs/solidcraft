@@ -3,7 +3,7 @@ use super::{Dialog, Kind, offset_through_point};
 use crate::tool_form::Field;
 use solidcraft_ui_intent::form::Quantity;
 
-pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
+pub(crate) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
     let through_point = offset_through_point(d).is_some();
     Some(match &mut d.kind {
         Kind::Dome { height, spherical, reverse } => vec![
