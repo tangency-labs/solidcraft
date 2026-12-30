@@ -3909,6 +3909,7 @@ mod tests {
         let dir = std::env::temp_dir().to_string_lossy().to_string();
         assert!(super::read(&dir, 1024).is_err());
     }
+    /// The retained-heap estimate counts real path and vector capacities and leaves the scope unchanged.
     #[test]
     fn retained_scope_heap_counts_actual_path_and_vector_capacities_without_exposing_or_changing_roots() {
         let mut root = std::path::PathBuf::new();
