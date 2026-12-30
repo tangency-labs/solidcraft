@@ -2033,7 +2033,12 @@ fn end_grown(
         return Ok(None);
     }
     at.extend(edges().map(|((mid, _), _)| *mid));
-    let body = crate::extend_surface(x, &at, &natural(target.limit())).map_err(|e| match e {
+    // Extended alone, it is of use only where it comes down on the other itself ([`lands_on`]).
+    let body = match grown {
+        None if target.one => crate::surface_extend::extend_surface_onto(x, &at, &natural(target.limit()), target.sheet),
+        _ => crate::extend_surface(x, &at, &natural(target.limit())),
+    };
+    let body = body.map_err(|e| match e {
         KernelError::Invalid(why) => KernelError::Invalid(format!("it can't be continued to the other: {why}")),
         e => e,
     })?;
