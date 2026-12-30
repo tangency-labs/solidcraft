@@ -1247,6 +1247,26 @@ fn midsurface(s: &mut Session, p: &Value) -> Result<Value> {
         None => true,
         Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`faces_one_way` must be true or false"))?,
     };
+    let points: Vec<[[f64; 3]; 2]> = chosen.iter().map(|x| x.points).collect();
+    let below = match &suppress {
+        Some(e) => {
+            built_length(s, &Expr::from(s.doc.with_design_unit(e, Kind::Length))).map_err(|e| bad(cmd, format!("suppress_holes_below: {e}")))?
+        }
+        None => 0.0,
+    };
+    let build = mid::Build { carry_holes, suppress_holes_below: below };
+    // The sides the sheets face as they are built today, saved for every rebuild after. A build
+    // that fails says why as the feature is made, below.
+    let sides = mid::build_from(&input.body, &opts, &analysis, &points, &build, stitch, faces_one_way).and_then(|built| {
+        let old = s.redefining.and_then(|id| s.doc.feature(id));
+        let kept = old.map(|old| kept_sides(old, &s.model.state(), &input.name, &points)).unwrap_or_default();
+        let built = if kept.is_empty() { built } else { mid::facing_as_saved(&input.body, &points, &kept, built)? };
+        mid::sides_shown(&input.body, &points, &built.bodies)
+    });
+    let sheet_sides = match sides {
+        Err(e @ solidcraft_doc::DocError::Kernel(solidcraft_kernel::KernelError::Stopped(_))) => return Err(bad(cmd, e.to_string())),
+        sides => sides.unwrap_or_default(),
+    };
     let kind = FeatureKind::SurfaceMidsurface {
         body: Some(BodyName::from(input.name.as_str())),
         faces,
@@ -1260,8 +1280,34 @@ fn midsurface(s: &mut Session, p: &Value) -> Result<Value> {
         tolerance: input.tolerance_expr,
         bridge_root_fillets,
         faces_one_way,
+        sheet_sides,
     };
     add_feature(s, p, kind)
+}
+
+/// The sides the Midsurface `old` saves, for the pairs `points` of the solid `body` it is on in `state`: an edit
+/// keeps the side a sheet faces. Empty where `old` saves none, or is on another body.
+pub(super) fn kept_sides(
+    old: &solidcraft_doc::Feature,
+    state: &solidcraft_doc::ModelState,
+    body: &str,
+    points: &[[[f64; 3]; 2]],
+) -> Vec<solidcraft_doc::midsurface::SheetSide> {
+    let FeatureKind::SurfaceMidsurface { body: Some(on), faces, sheet_sides, .. } = &old.kind else { return Vec::new() };
+    let Some(solid) = state.body(body).filter(|_| **on == *body && faces.len() == 2 * sheet_sides.len()) else { return Vec::new() };
+    // The faces as they are now, by the names saved with them: a change before the feature may have
+    // moved them off the points saved.
+    let now = |k: usize, at: cad_values::Vec3| {
+        let named = old.face_names.get(k).filter(|name| !name.is_empty());
+        let (_, at) = named.and_then(|name| solidcraft_doc::naming::face_pick_on_body(state, body, name, at)).unwrap_or((0, at));
+        [at.x, at.y, at.z]
+    };
+    let had: Vec<[[f64; 3]; 2]> =
+        faces.as_chunks::<2>().0.iter().enumerate().map(|(pair, [a, b])| [now(2 * pair, a.0), now(2 * pair + 1, b.0)]).collect();
+    if had.is_empty() {
+        return Vec::new();
+    }
+    solidcraft_doc::midsurface::sides_of_same_walls(&solid.body, &had, sheet_sides, points)
 }
 
 fn midsurface_analyze(s: &mut Session, p: &Value) -> Result<Value> {

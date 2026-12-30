@@ -4710,6 +4710,12 @@ pub enum FeatureKind {
         /// so that what a later feature picked on them is still there.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         faces_one_way: bool,
+        /// Which face of its pair each sheet faces, one a pair, in the order of `faces`: a rebuild
+        /// turns the sheets to it, however the kernel numbers the solid's faces and sews the
+        /// sheets. Written for every Midsurface made since. Missing in older designs, whose sheets
+        /// face as the kernel makes them.
+        #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "crate::midsurface::read_sides")]
+        sheet_sides: Vec<crate::midsurface::SheetSide>,
     },
     /// A strip of ruled surface `distance` wide hanging off the chain of `body`'s edges through
     /// `edges`, as a new surface body: along `mode` (`angle` from `direction`, or from the

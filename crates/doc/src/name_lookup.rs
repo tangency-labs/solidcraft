@@ -5656,6 +5656,7 @@ mod tests {
             suppress_holes_below: None,
             stitch: true,
             faces_one_way: false,
+            sheet_sides: Vec::new(),
             bridge_root_fillets: false,
             remove_original: false,
             tolerance: None,

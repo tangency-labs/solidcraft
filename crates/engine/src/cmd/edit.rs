@@ -3810,6 +3810,17 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
     }
+    // The sides a Midsurface's sheets face are saved one a pair: other pairs given alone take theirs along.
+    if let (FeatureKind::SurfaceMidsurface { faces: was, .. }, FeatureKind::SurfaceMidsurface { body: Some(body), faces, sheet_sides, .. }) =
+        (&f.kind, &mut nf.kind)
+        && !sheet_sides.is_empty()
+        && was != faces
+        && set.get("sheet_sides").is_none()
+    {
+        s.flush_deferred_edits();
+        let points: Vec<[[f64; 3]; 2]> = faces.as_chunks::<2>().0.iter().map(|[a, b]| [a, b].map(|at| [at.0.x, at.0.y, at.0.z])).collect();
+        *sheet_sides = super::surface::kept_sides(&f, &s.model.state_before(id), body, &points);
+    }
     if set.get("param_names").is_none() {
         // Allocate before replacing the feature so even a name removed in this edit is still taken.
         if input_names_read_model(&f) || input_names_read_model(&nf) {

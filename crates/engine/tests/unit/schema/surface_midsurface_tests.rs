@@ -2211,7 +2211,7 @@ fn reopened_with(s: &Session, sides: &Value) -> Session {
     }
     let doc = solidcraft_doc::Document::from_json(&doc.to_string()).unwrap_or_else(|e| panic!("{sides}: {e}"));
     let mut opened = crate::session();
-    opened.set_doc(doc);
+    *opened.doc_mut() = doc;
     opened.refresh();
     opened
 }
@@ -2348,5 +2348,62 @@ fn an_edit_keeps_the_side_saved() {
         let p = json!({"feature": id, "command": "surface.midsurface", "params": {"body": "Part", "max_thickness": "4 mm", "pairs": [pair]}});
         turned.execute("timeline.redefine", &p).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!((faces_up(&turned, 1.0), halfway_warning(&turned).as_str()), (!up, ""), "{pair}");
+    }
+}
+
+/// `timeline.edit` that gives other pairs takes the sides of those that stay: the tee's three pairs, all
+/// saved the other way than the kernel makes them, given in another order and the two points of each
+/// swapped.
+#[test]
+fn pairs_edited_alone_keep_their_sides() {
+    let s = tee_with_offsets();
+    let sides: Vec<String> = serde_json::from_value(saved_sides(&s)).unwrap_or_else(|e| panic!("no sides saved: {e}"));
+    let others: Vec<&str> = sides.iter().map(|side| if side == "first" { "second" } else { "first" }).collect();
+    let mut turned = reopened_with(&s, &json!(others));
+    let at = offsets_at(&turned);
+    assert_ne!(at, offsets_at(&s));
+    let points = turned.doc.find_feature("Halfway").map(|f| f.kind.face_points()).unwrap_or_default();
+    let faces: Vec<[f64; 3]> = points.iter().rev().map(|p| [p.x, p.y, p.z]).collect();
+    turned.execute("timeline.edit", &json!({"feature": "Halfway", "set": {"faces": faces}})).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!((offsets_at(&turned), halfway_warning(&turned).as_str()), (at, ""));
+}
+
+/// The designs with a midsurface that releases 0.67.0 to 0.76.0 saved, `midsurface-*.sc` in the fixtures: each
+/// opens with every face of every sheet, the offsets among them, facing as the file's own model has it,
+/// before the rebuild beside the window and after it.
+#[test]
+fn every_saved_midsurface_opens_facing_as_it_was_saved() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures");
+    let names = std::fs::read_dir(&dir).unwrap_or_else(|e| panic!("{e}")).map(|entry| entry.unwrap_or_else(|e| panic!("{e}")).file_name());
+    let mut files: Vec<String> = names.filter_map(|n| n.into_string().ok()).filter(|n| n.starts_with("midsurface-") && n.ends_with(".sc")).collect();
+    files.sort();
+    assert!(files.len() >= 16, "{files:?}");
+    for file in files {
+        let bytes = std::fs::read(dir.join(&file)).unwrap_or_else(|e| panic!("{file}: {e}"));
+        let saved = solidcraft_io::read_stale_model(&bytes).unwrap_or_else(|| panic!("{file}: no saved model"));
+        let saved = saved.final_state().unwrap_or_else(|e| panic!("{file}: {e}"));
+        let check = |s: &Session, when: &str| {
+            let state = s.model.state();
+            let mut looked_at = 0;
+            for was in saved.bodies.iter().filter(|b| b.body.is_surface()) {
+                let now = &state.body(&was.name).unwrap_or_else(|| panic!("{file}, {when}: no {}", was.name)).body;
+                for f in 0..was.body.face_count() {
+                    let at = was.body.point_inside_face(f).unwrap_or_else(|e| panic!("{file}: {e}"));
+                    let there = now.face_at_point(at).unwrap_or_else(|e| panic!("{file}: {e}"));
+                    let there = there.unwrap_or_else(|| panic!("{file}, {when}: {} has no face at {at:?}", was.name));
+                    let normal =
+                        |body: &solidcraft_kernel::Body, f| body.face_normal_at(f, at).ok().flatten().unwrap_or_else(|| panic!("{file}: no normal"));
+                    let (a, b) = (normal(&was.body, f), normal(now, there));
+                    assert!(a.x * b.x + a.y * b.y + a.z * b.z > 0.999, "{file}, {when}: {} face {f} at {at:?} faces {b:?}, saved {a:?}", was.name);
+                    looked_at += 1;
+                }
+            }
+            assert!(looked_at > 0, "{file}");
+        };
+        let mut opened = open_saved(&file);
+        check(&opened, "opened");
+        let said = opened.settle_recheck(true).join(" ");
+        check(&opened, "after the recheck");
+        assert!(!said.contains("facing the other way"), "{file}: {said}");
     }
 }

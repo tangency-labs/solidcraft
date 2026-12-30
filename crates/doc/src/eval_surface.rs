@@ -1983,6 +1983,7 @@ pub(super) fn eval(
             tolerance,
             bridge_root_fillets,
             faces_one_way,
+            sheet_sides,
         } => {
             use crate::midsurface as mid;
             let max = val(vals, max_thickness, Kind::Length)?;
@@ -2028,8 +2029,11 @@ pub(super) fn eval(
                 ..defaults
             };
             let build = mid::Build { carry_holes: *carry_holes, suppress_holes_below: below };
-            let mid::Built { bodies, notes, numbers } =
-                mid::build_at(&mb.body, &opts, &points, &build, *stitch, *faces_one_way, *bridge_root_fillets)?;
+            let mut built = mid::build_at(&mb.body, &opts, &points, &build, *stitch, *faces_one_way, *bridge_root_fillets)?;
+            if !sheet_sides.is_empty() {
+                built = mid::facing_as_saved(&mb.body, &points, sheet_sides, built)?;
+            }
+            let mid::Built { bodies, notes, numbers } = built;
             // The sheets are read in the solid's own frame: a placement the solid has (a body
             // offset) goes with them, as a reduced mesh's does, unless the new body has its own.
             let source_offset = doc.model_body_offset(&mb).copied();
