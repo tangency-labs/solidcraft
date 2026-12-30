@@ -1,6 +1,6 @@
 //! Saved weld graphics: manufacturing settings and optional symbols, never features or bodies.
 use crate::symbol_drawing::{MAX_DIMENSION_MM, MIN_DIMENSION_MM, Weld};
-use crate::weld_tolerance::{Band, Deviation, Family, Joint, Level, Sizes, tolerance};
+use crate::weld_tolerance::{Band, Deviation, Joint, Level, Sizes, tolerance};
 use cad_geom::det::DetMath;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -443,6 +443,10 @@ pub struct WeldSettings {
     /// it read as before.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub tolerances: BTreeMap<String, f64>,
+    /// Whose limits the weld is accepted by: the design's choice (`Document::weld_acceptance`),
+    /// carried here for the builders. Never read from or written to a weld.
+    #[serde(skip)]
+    pub acceptance: crate::weld_acceptance::Acceptance,
     /// The expressions fields were given that name a parameter (#24180 W35), by field: `size.<key>`,
     /// `spans.length_mm`, `spans.pitch_mm`, `density`, `overlap`, `root_gap`, `root_face`,
     /// `root_radius` or `pass_height`, and `other_side.size.<key>` for the other side's own weld. The field holds what its expression came to when last
@@ -627,6 +631,7 @@ impl Default for WeldSettings {
             density: None,
             overlap: None,
             tolerances: BTreeMap::new(),
+            acceptance: Default::default(),
             expressions: BTreeMap::new(),
             position: None,
             quality: None,
@@ -1231,11 +1236,11 @@ impl WeldSettings {
         Ok(Some(next))
     }
 
-    /// The tolerance band for `deviation` at a `joint` of these `sizes` in this weld's standard
-    /// (ISO 10042's rows when its quality names it), with the user's own silent band where set
+    /// The tolerance band for `deviation` at a `joint` of these `sizes` by the limits this weld is
+    /// accepted by ([`Self::family`]; ISO 10042's rows when its quality names it), with the user's own silent band where set
     /// (Q135, Q190).
     pub fn tolerance(&self, joint: Joint, deviation: Deviation, sizes: Sizes, level: Level) -> Option<Band> {
-        tolerance(Family::of_weld(&self.symbol_standard, self.quality.as_deref()), joint, deviation, sizes, level)
+        tolerance(self.family(), joint, deviation, sizes, level)
             .map(|b| b.with_override(self.tolerances.get(deviation.key()).copied()))
     }
 }

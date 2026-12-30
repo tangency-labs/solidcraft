@@ -74,6 +74,8 @@ use solidcraft_kernel::{
     fill_channel, fill_margin, loft_regions, profiles, straight_direction,
 };
 
+use crate::weld_tolerance::{self, Deviation, Family, Level, Sizes, tolerance};
+
 /// Which of the two parts of a joint something is about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum JointPart {
@@ -524,8 +526,9 @@ pub struct GrooveWeld {
     /// Where the body runs along the frame's normal (from, to) when it is the fill's region
     /// extruded straight; `None` for fills lofted between the stretch's ends.
     along: Option<[f64; 2]>,
-    /// Its notes that are not the fill's: plates offset past ISO 5817 level B (T202), a groove face
-    /// drifting past [`DRIFT`] (T203).
+    /// Its plates' offset (T202), judged as the notes are read.
+    offset: Option<PlateOffset>,
+    /// Its other notes that are not the fill's: a groove face drifting past [`DRIFT`] (T203).
     own: Vec<WeldNote>,
 }
 
@@ -715,7 +718,7 @@ pub fn groove_fillet_weld(picks: [&GroovePick<'_>; 2], options: &FillOptions, fi
     let piece = Piece { frame: &joint.frame, d: joint.d, along: [joint.start + over.from, joint.start + over.to], zone };
     let fill = fillet_fill(picks, parts, walls, &piece, options, fillet)?;
     let body = extrude_planar_regions(&joint.frame, std::slice::from_ref(&fill.region), piece.along[0], piece.along[1])?;
-    Ok(GrooveWeld { body, frame: joint.frame, fill, zone, along: Some(piece.along), own: Vec::new() })
+    Ok(GrooveWeld { body, frame: joint.frame, fill, zone, along: Some(piece.along), offset: None, own: Vec::new() })
 }
 
 /// A backing strip under a groove (T50): the strip and its face that the groove's root lies on,
@@ -1379,11 +1382,9 @@ fn build(
         let flat = flat_under(picks[0], left_root, -half, &piece)? && flat_under(picks[1], right_root, half, &piece)?;
         let clear = flat && clear_under(picks[0], &under, &piece)? && clear_under(picks[1], &Seam { at: right_root, ..under }, &piece)?;
         let other = clear.then_some(under);
-        let mut notes = Vec::new();
-        if let Some(s) = stepped {
-            notes.extend(right_thickness.and_then(|t| misalignment(s.abs(), [thickness, t], tol)));
-        }
-        return Err(GrooveRefusal::NoGroove(Box::new(NoGroove { frame, along, arrow, other, notes })));
+        let offset = stepped.zip(right_thickness).and_then(|(s, t)| misalignment(s.abs(), [thickness, t], tol));
+        let notes = offset.and_then(|o| o.note(Family::Iso)).into_iter().collect();
+        return Err(GrooveRefusal::NoGroove(Box::new(NoGroove { frame, along, arrow, other, offset, notes })));
     }
     if let Some(gap) = gap
         && gap > zone
@@ -1414,9 +1415,10 @@ fn build(
     }
     let fill = fill_of(left_wall, right_wall, depth_normal, options)?;
     let mut own: Vec<WeldNote> = Vec::new();
+    let mut offset = None;
     if butt && let (Some(lf), Some(ll), Some(rf), Some(rl)) = (left_wall.first(), left_wall.last(), right_wall.first(), right_wall.last()) {
         let ([lt, lr], [rt, rr]) = ([ends(lf).0, ends(ll).1], [ends(rf).0, ends(rl).1]);
-        own.extend(misalignment((rt.y - lt.y).abs(), [lt.y - lr.y, rt.y - rr.y], tol));
+        offset = misalignment((rt.y - lt.y).abs(), [lt.y - lr.y, rt.y - rr.y], tol);
     }
     let lofted = joint.drift.is_some_and(|(_, _, drift)| drift > DRIFT);
     let body = match joint.drift {
@@ -1463,7 +1465,7 @@ fn build(
         }
         _ => extrude_planar_regions(&frame, std::slice::from_ref(&fill.region), along[0], along[1])?,
     };
-    Ok(GrooveWeld { body, frame, fill, zone, along: (!lofted).then_some(along), own })
+    Ok(GrooveWeld { body, frame, fill, zone, along: (!lofted).then_some(along), offset, own })
 }
 
 /// The channel between `left` and `right` filled as `options` asks ([`fill_channel`]), its
@@ -1512,25 +1514,53 @@ fn misalignment_limit(t: f64) -> f64 {
     if t <= 3.0 { 0.1 * t + 0.2 } else { (0.1 * t).min(3.0) }
 }
 
-/// The notice for butt plates `offset` apart on the arrow side, `thickness` thick (left, right),
-/// where the offset is past [`misalignment_limit`] (T202). Only plates of one thickness (within
-/// `tol`): ISO 5817 measures from the centrelines "unless otherwise specified", and a model of
-/// plates of different thickness specifies where they sit. shortcut: a wall picked short of its
-/// plate's far side reads a thinner plate; read the plate's far face if that comes up.
-fn misalignment(offset: f64, thickness: [f64; 2], tol: f64) -> Option<WeldNote> {
-    let [l, r] = thickness;
-    if (l - r).abs() > tol {
-        return None;
+/// Butt plates of one thickness, offset on the arrow side (T202): judged as its notes are read
+/// ([`Self::note`]), by the limits the weld is accepted by.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlateOffset {
+    /// How far one plate's surface stands over the other's (mm).
+    by: f64,
+    /// The plates' thickness (mm).
+    thickness: f64,
+    /// How far past a limit still counts as on it.
+    tol: f64,
+}
+
+/// What a note of an offset past its limit says before it names the limit's document.
+const MISALIGNED: &str = "linear misalignment (ISO 6520-1 no. 507) past ";
+/// How a note ends on a groove its weld does not fill, all along it, under ISO 5817.
+const UNDERFILLED: &str =
+    "that ISO 5817 permits at no quality level (Table 1, no. 1.14 allows it only as short imperfections)";
+
+impl PlateOffset {
+    /// The notice where the offset is past the limit of `family`: ISO 5817's at level B
+    /// ([`misalignment_limit`]), or AWS D1.1's. None with no limits chosen.
+    fn note(&self, family: Family) -> Option<WeldNote> {
+        let Self { by, thickness: t, tol } = *self;
+        let (limit, document) = match family {
+            Family::Iso | Family::IsoAluminium => (misalignment_limit(t), "ISO 5817 level B"),
+            Family::Aws => {
+                let sizes = Sizes { t, ..Sizes::default() };
+                let band = tolerance(family, weld_tolerance::Joint::Butt, Deviation::Misalignment, sizes, Level::default())?;
+                (band.outside?, band.last)
+            }
+            Family::NoLimits => return None,
+        };
+        (by > limit + tol).then(|| WeldNote {
+            text: format!("the plates are offset by {by:.2} mm on the arrow side: {MISALIGNED}{document}, {limit:.2} mm for plates {t:.2} mm thick"),
+            warning: false,
+        })
     }
-    let t = l.min(r);
-    let limit = misalignment_limit(t);
-    (offset > limit + tol).then(|| WeldNote {
-        text: format!(
-            "the plates are offset by {offset:.2} mm on the arrow side: linear misalignment (ISO 6520-1 no. 507) past ISO 5817 \
-             level B, {limit:.2} mm for plates {t:.2} mm thick"
-        ),
-        warning: false,
-    })
+}
+
+/// Butt plates `offset` apart on the arrow side, `thickness` thick (left, right). Only plates of
+/// one thickness (within `tol`): ISO 5817 measures from the centrelines "unless otherwise
+/// specified", and a model of plates of different thickness specifies where they sit. shortcut: a
+/// wall picked short of its plate's far side reads a thinner plate; read the plate's far face if
+/// that comes up.
+fn misalignment(offset: f64, thickness: [f64; 2], tol: f64) -> Option<PlateOffset> {
+    let [l, r] = thickness;
+    ((l - r).abs() <= tol).then(|| PlateOffset { by: offset, thickness: l.min(r), tol })
 }
 
 /// Whether `pick`'s part has a flat underside at `root` beside it, `side` along the frame's `x`
@@ -1572,6 +1602,8 @@ pub struct NoGroove {
     /// not (a thicker plate, an upright plate's side or a rib below the root), so no mark goes
     /// into a part.
     pub other: Option<Seam>,
+    /// Its plates' offset, judged by the weld's own limits in [`NoGroove::notes_by`].
+    pub offset: Option<PlateOffset>,
     /// What the weld tool tells the user: plates offset past ISO 5817 level B ([`misalignment`]).
     pub notes: Vec<WeldNote>,
 }
@@ -1606,6 +1638,12 @@ impl Seam {
 }
 
 impl NoGroove {
+    /// [`NoGroove::notes`], judged by the limits of `family`.
+    #[must_use]
+    pub fn notes_by(&self, family: Family) -> Vec<WeldNote> {
+        self.offset.and_then(|o| o.note(family)).into_iter().collect()
+    }
+
     /// The flat mark on `seam`: a strip `width` wide, centred on the seam, standing `height`
     /// off the surface, along the whole joint (or stretch). Defaults: [`Seam::mark_width`],
     /// [`MARK_HEIGHT`]. Over a step ([`Seam::step`], on either side) it lies on each plate's
@@ -1758,11 +1796,25 @@ pub struct WeldNote {
     pub warning: bool,
 }
 
+impl WeldNote {
+    /// Whether the note says the weld is past a limit it is accepted by.
+    pub(crate) fn past_limits(&self) -> bool {
+        self.text.contains(MISALIGNED) || self.text.ends_with(UNDERFILLED)
+    }
+}
+
 impl GrooveWeld {
     /// The fill's notes in weld words ([`FillNote`] says them in the kernel's).
     #[must_use]
     pub fn notes(&self) -> Vec<WeldNote> {
-        self.fill.notes.iter().map(|note| weld_note(note, self.zone)).chain(self.own.iter().cloned()).collect()
+        self.notes_by(Family::Iso)
+    }
+
+    /// [`Self::notes`], judged by the limits of `family`.
+    #[must_use]
+    pub fn notes_by(&self, family: Family) -> Vec<WeldNote> {
+        let fill = self.fill.notes.iter().map(|note| weld_note(note, self.zone, family));
+        fill.chain(self.offset.and_then(|o| o.note(family))).chain(self.own.iter().cloned()).collect()
     }
 
     /// The body as a prism: the fill's region in the frame and where it runs along the frame's
@@ -1790,7 +1842,11 @@ fn face_name(side: FillSide) -> &'static str {
 /// On the root side the same dip is root concavity (ISO 6520-1 no. 515), which ISO 5817 limits by
 /// plate thickness and quality level, all along a weld at some of them: still a warning, but not
 /// called 511 and not said to fail every level (CodeRabbit on #22033).
-pub(crate) fn weld_note(note: &FillNote, zone: f64) -> WeldNote {
+/// Accepted by another document (`family`), the dip is still told, but ISO 5817 is not named; no AWS
+/// D1.1 limit for it is held here.
+pub(crate) fn weld_note(note: &FillNote, zone: f64, family: Family) -> WeldNote {
+    let iso = matches!(family, Family::Iso | Family::IsoAluminium);
+    let elsewhere = if family == Family::Aws { "; SolidCraft holds no AWS D1.1 limit for it" } else { "" };
     let (text, warning) = match *note {
         FillNote::DeeperThanChannel { asked, channel } => {
             (format!("a depth of {asked:.2} mm is deeper than the groove ({channel:.2} mm): the whole groove is filled"), false)
@@ -1804,18 +1860,18 @@ pub(crate) fn weld_note(note: &FillNote, zone: f64) -> WeldNote {
         FillNote::BelowToes { side: FillSide::Second, depth, below: [left, right], .. } if left > zone || right > zone => (
             format!(
                 "the concave {} dips {depth:.2} mm below the chord, {left:.2} mm below the left plate's root-side surface and \
-                 {right:.2} mm below the right one's, all along the weld: root concavity (ISO 6520-1 no. 515); check its depth \
-                 against ISO 5817's limit for the plate thickness and quality level",
-                face_name(FillSide::Second)
+                 {right:.2} mm below the right one's, all along the weld: root concavity (ISO 6520-1 no. 515){}",
+                face_name(FillSide::Second),
+                if iso { "; check its depth against ISO 5817's limit for the plate thickness and quality level" } else { elsewhere }
             ),
             true,
         ),
         FillNote::BelowToes { side, depth, below: [left, right], .. } if left > zone || right > zone => (
             format!(
                 "the concave {} dips {depth:.2} mm below the chord, {left:.2} mm below the left plate's surface and {right:.2} mm \
-                 below the right one's, all along the weld: an incompletely filled groove (ISO 6520-1 no. 511) that ISO 5817 \
-                 permits at no quality level (Table 1, no. 1.14 allows it only as short imperfections)",
-                face_name(side)
+                 below the right one's, all along the weld: an incompletely filled groove (ISO 6520-1 no. 511){}",
+                face_name(side),
+                if iso { format!(" {UNDERFILLED}") } else { elsewhere.to_owned() }
             ),
             true,
         ),

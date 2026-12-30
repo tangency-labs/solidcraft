@@ -282,6 +282,7 @@ fn bands(parts: [&Body; 2], joint: &FoundJoint, legs: f64, settings: &WeldSettin
             outside: None,
             refused_past: None,
             source: "the zone tolerance",
+            last: "the zone tolerance",
             proposed: false,
             user: false,
         })
@@ -324,7 +325,7 @@ fn bead(
     if let Some(limit) = gap.refused_past
         && own > limit
     {
-        return Err(FilletRefusal::GapPastStandard { gap: own, limit, standard: gap.source });
+        return Err(FilletRefusal::GapPastStandard { gap: own, limit, standard: gap.last });
     }
     let g = group.unwrap_or(Group { widest: own, silent: gap.silent });
     if g.widest > g.silent.max(zone) {

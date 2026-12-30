@@ -72,7 +72,7 @@ pub struct GapLimit {
 // thickness ranges are not checked, so a 2 mm V plate takes the V row
 pub fn max_gap(settings: &WeldSettings, thickness: Option<f64>) -> Option<GapLimit> {
     use crate::weld::{BACKING_ROOTS, FLARE_GROOVES};
-    use crate::weld_tolerance::{Band, Deviation, Joint, Level, Sizes};
+    use crate::weld_tolerance::{Band, Deviation, Family, Joint, Level, Sizes};
     let limit = |mm: f64, source: &'static str| Some(GapLimit { mm, source });
     match settings.weld_type.as_str() {
         // ISO 5817 / ISO 10042 row 3.2 at level D for the weld's throat, or AWS D1.1's 5 mm. ISO
@@ -81,7 +81,8 @@ pub fn max_gap(settings: &WeldSettings, thickness: Option<f64>) -> Option<GapLim
             let a = settings.size.get("a").copied().or(settings.size.get("z").map(|z| z / std::f64::consts::SQRT_2));
             let sizes = Sizes { t: thickness.unwrap_or(f64::INFINITY), a, ..Sizes::default() };
             match settings.tolerance(Joint::Fillet, Deviation::Gap, sizes, Level::D) {
-                Some(Band { refused_past: Some(mm), source, .. }) if a.is_some() => limit(mm, source),
+                Some(Band { refused_past: Some(mm), last, .. }) if a.is_some() => limit(mm, last),
+                _ if settings.family() == Family::NoLimits => limit(DEFAULT_REACH_MM, "no limits chosen; SolidCraft joins parts no farther apart"),
                 _ => limit(DEFAULT_REACH_MM, "AWS D1.1:2000 5.22.1, fillet weld assembly"),
             }
         }

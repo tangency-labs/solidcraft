@@ -67,6 +67,9 @@ fn import_points(s: &mut Session, p: &Value) -> Result<Value> {
             placed.settings.symbol_standard = standard.clone();
         }
     }
+    for placed in &mut placement.placed {
+        placed.settings.acceptance = s.doc.weld_acceptance;
+    }
     // Every number and identity is found before the design is touched, so a refusal leaves it as it was.
     let mut welds = s.doc.welds.clone();
     let first = s.doc.next_item_id()?;

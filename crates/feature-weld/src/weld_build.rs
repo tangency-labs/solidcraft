@@ -162,6 +162,9 @@ pub enum WeldNotice {
         to: [f64; 3],
         at: [f64; 3],
     },
+    /// No limits to accept the weld by: its symbol standard has none here, and the design names none
+    /// ([`crate::weld_acceptance`]). It is built and not judged (#40780).
+    NoLimits,
     /// The weld asks for its passes, which are shown on straight grooves, straight fillets and
     /// fillet rings only for now.
     PassesNotShown,
@@ -370,6 +373,9 @@ impl WeldNotice {
             Self::LargerThanParts { legs, thinner } => Some(format!(
                 "Legs of {legs:.2} mm are longer than the thinner part is thick ({thinner:.2} mm): no fillet needs to be larger than that (AWS D1.1:2025 Table 7.7 note b). Built as asked."
             )),
+            Self::NoLimits => {
+                Some("No limits chosen: the weld's symbol standard has none here, so the weld is not judged. Choose them under Weld limits.".to_owned())
+            }
             Self::PassesNotShown => {
                 Some("Passes are shown on straight grooves, straight fillets and fillet rings only for now: this weld is drawn whole.".to_owned())
             }
@@ -803,11 +809,33 @@ impl WeldNotice {
                 values: vec![("joint", *joint as f64), ("length", *length), ("built", *built as f64), ("saved", *saved as f64)],
                 words: Vec::new(),
             }),
+            WeldNotice::NoLimits => Some(Told { code: "no_limits", values: Vec::new(), words: Vec::new() }),
             WeldNotice::AroundEndsFlush => Some(Told { code: "around_ends_flush", values: Vec::new(), words: Vec::new() }),
             WeldNotice::Fillet(crate::weld_fillet::FilletNotice::ConvexBuiltFlat) => {
                 Some(Told { code: "convex_built_flat", values: Vec::new(), words: Vec::new() })
             }
             _ => None,
+        }
+    }
+}
+
+impl WeldNotice {
+    /// Whether the notice says the weld is past a limit it is accepted by ([`crate::weld_acceptance`]).
+    pub fn past_limits(&self) -> bool {
+        use crate::weld_fillet::FilletNotice as Fillet;
+        match self {
+            Self::Fillet(n) => matches!(
+                n,
+                Fillet::ConvexityPastStandard { .. }
+                    | Fillet::ConcavityPastStandard { .. }
+                    | Fillet::ThroatUnderMinimum { .. }
+                    | Fillet::LegUnderMinimum { .. }
+                    | Fillet::LegPastEdge { .. }
+            ),
+            Self::FilletApart(n) => matches!(n, crate::weld_fillet_apart::FilletNotice::Gap { .. }),
+            Self::Edge(n) => matches!(n, EdgeNotice::Step { outside: Some(_), .. }),
+            Self::Groove(note) => note.past_limits(),
+            _ => false,
         }
     }
 }
@@ -983,7 +1011,10 @@ fn build_with(settings: &WeldSettings, parts: &[(&str, &Body)], task: Option<&We
         }
     }
     // (a weld put together from builds of its own is checked as one, each part told once)
-    built.notices.retain(|n| !matches!(n, WeldNotice::Clash { .. }));
+    built.notices.retain(|n| !matches!(n, WeldNotice::Clash { .. } | WeldNotice::NoLimits));
+    if settings.is_judged() && settings.family() == Family::NoLimits {
+        built.notices.push(WeldNotice::NoLimits);
+    }
     let clashing = clashes(settings, &built.bodies, parts);
     built.notices.extend(clashing);
     Ok((built, start))
@@ -3349,7 +3380,7 @@ fn flare(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
             if let Some(band) = s.tolerance(Joint::Butt, Deviation::Gap, sizes, level(s))
                 && v.gap > band.silent.max(zone)
             {
-                let past = if band.outside.is_some_and(|o| v.gap > o) { format!(", outside {}", band.source) } else { String::new() };
+                let past = if band.outside.is_some_and(|o| v.gap > o) { format!(", outside {}", band.last) } else { String::new() };
                 let text = format!(
                     "the rounds stand {:.2} mm apart, past {:.2} mm{past}: filled to where they come nearest and closed flat across the gap",
                     v.gap, band.silent
@@ -5134,7 +5165,7 @@ fn fillet_side(
             let made: Vec<Option<(Body, f64)>> = quick_picks.iter().map(quick).collect();
             // a concave face taking a joint's throat below its legs' (#24180 W21), told as the
             // general builder tells it (the faces' angle: 180° less the angle of their normals)
-            let (family, own) = (Family::of_weld(&s.symbol_standard, s.quality.as_deref()), s.tolerances.get(Deviation::Concavity.key()).copied());
+            let (family, own) = (s.family(), s.tolerances.get(Deviation::Concavity.key()).copied());
             let concavity_span = solidcraft_profile::span("weld", "fillet_quick_concavity");
             let short: Vec<WeldNotice> = quick_picks
                 .iter()
@@ -5258,7 +5289,7 @@ fn fillet_side(
                 at: s.corners_at.iter().map(|c| (c.at, fillet_corner(&c.corners))).collect(),
                 read: true,
             },
-            family: Family::of_weld(&s.symbol_standard, s.quality.as_deref()),
+            family: s.family(),
             level,
             concavity: s.tolerances.get(crate::weld_tolerance::Deviation::Concavity.key()).copied(),
             second: second_face,
@@ -7482,7 +7513,7 @@ fn butt_read(s: &WeldSettings, parts: &[(&str, &Body)], other_side: bool, throug
                 bodies.push(mark);
             }
         }
-        Ok(BuiltWeld { bodies, notices: groove_notes(ng.notes) })
+        Ok(BuiltWeld { bodies, notices: groove_notes(ng.notes_by(s.groove_family())) })
     };
     let build = |second_face: Option<Contour>| -> Result<BuiltWeld> {
         let sides = [(oa.as_slice(), fa.as_slice()), (ob.as_slice(), fb.as_slice())];
@@ -7571,7 +7602,7 @@ fn butt_bead(
         }
         let picks = [&BentPick { part: parts[a].1, faces: fa, outer: oa }, &BentPick { part: parts[b].1, faces: fb, outer: ob }];
         let g = bent_groove_weld(picks, options)?;
-        let notices = groove_notes(g.notes());
+        let notices = groove_notes(g.notes_by(s.groove_family()));
         return Ok(BuiltWeld { bodies: vec![g.body], notices });
     }
     let [Some(&oa0), Some(&ob0)] = [oa.first(), ob.first()] else {
@@ -7661,7 +7692,7 @@ fn butt_bead(
             {
                 return Err(GrooveRefusal::BackingNotUnderRoot { face: strip.index }.into());
             }
-            let mut notices = groove_notes(r.notes());
+            let mut notices = groove_notes(r.notes_by(s.groove_family()));
             // in passes as a straight groove is (BR04), each pass a ring: read in the plane
             // through the axis, on the side the fill lies (below the axis in the section's
             // own coordinates for a weld made from the bore); a disc in a ring has the axis
@@ -7689,7 +7720,7 @@ fn butt_bead(
         }
         Err(e) => return Err(e.into()),
     };
-    let mut notices = g.notes().into_iter().map(WeldNotice::Groove).collect();
+    let mut notices = g.notes_by(s.groove_family()).into_iter().map(WeldNotice::Groove).collect();
     // one pass: the bead itself (one pass drawn as a single round bar through the whole section's
     // corners bulges far out of the groove); each pass kept to the bead: no bulge under the root,
     // over the plates or past the ends

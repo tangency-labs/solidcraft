@@ -11,6 +11,7 @@ pub mod symbol_mark;
 pub mod symbol_place;
 pub mod up_to;
 pub mod weld;
+pub mod weld_acceptance;
 pub mod weld_build;
 pub mod weld_contact;
 pub mod weld_edge;
