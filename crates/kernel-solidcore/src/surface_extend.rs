@@ -56,8 +56,10 @@
 //! misses it, shortened where the kernel refuses it as too far for its surface (its reason
 //! typed, [`Refusal::TooFar`], with the distance it builds at where it names one). Round a closed
 //! cylinder a trimmed sheet has the room its trim took away, read off its boundary and refused
-//! past before anything is built ([`within_a_turn`]). Up to a whole body, it is cut where it first runs into the body's faces as they
-//! are, bounded where they end ([`crate::surface_trim::stop_extension`]); where the body is
+//! past before anything is built ([`within_a_turn`]). At an inside corner a strip ends on the wall beside
+//! it; where the target can't be reached so, it goes on past the wall ([`up_to`]). Up to a whole
+//! body, it is cut where it first runs into the body's faces as they are, bounded where they end
+//! ([`crate::surface_trim::stop_extension`]); where the body is
 //! smaller than the extension, so that part of it would run on past the body, it is cut instead
 //! where it first meets the surfaces of the faces it meets first, each extended, as up to one face
 //! ([`past_the_body`]). [`extend_surface_growing_target`] grows those faces of a surface body
@@ -969,6 +971,7 @@ fn together(r: Refusal, picked: &[(usize, usize)]) -> Refusal {
 }
 
 /// [`continued_open_for`] a target, its strips ending on the walls beside them at inside corners.
+#[cfg(test)]
 fn continued_open(
     body: &Body,
     at: &[Vec3],
@@ -2560,16 +2563,29 @@ pub(crate) fn was_stopped(_e: &KernelError) -> bool {
 /// Tried only after a refusal, so what was built stays as it was, the wall's part that is left known
 /// as the edge it was. Refused as before where that builds nothing either.
 fn up_to(body: &Body, at: &[Vec3], picked: &[(usize, usize)], tool: &SplitTool, mode: ExtendMode) -> Result<Body> {
+    let built = |built, passed: &mut bool| up_to_built(body, at, picked, tool, mode, built, passed).map(|out| (out, ()));
+    past_walls_if_refused(body, built).map(|(out, ())| out)
+}
+
+/// What `search` builds with each strip ending on the wall beside it, or, where that is refused and it
+/// says that one passed the end of its wall, with the strips let go on past there ([`up_to`]).
+fn past_walls_if_refused<T>(body: &Body, mut search: impl FnMut(BuiltFor, &mut bool) -> Result<(Body, T)>) -> Result<(Body, T)> {
     let mut passed = false;
-    let refused = match up_to_built(body, at, picked, tool, mode, BuiltFor::Target, &mut passed) {
+    let refused = match search(BuiltFor::Target, &mut passed) {
         Err(e) if passed && !halts(&e) => e,
         out => return out,
     };
-    match up_to_built(body, at, picked, tool, mode, BuiltFor::TargetPastWalls, &mut passed) {
-        Ok(out) => sides_as_they_were(out, body),
+    match search(BuiltFor::TargetPastWalls, &mut passed) {
+        Ok((out, with)) => Ok((sides_as_they_were(out, body)?, with)),
         Err(e) if halts(&e) => Err(e),
         Err(_) => Err(refused),
     }
+}
+
+/// Whether an extension was too long as one of its strips crossed the outline, as where it passes the end
+/// of the wall it ends on.
+fn passed_a_wall(r: &Refusal) -> bool {
+    matches!(r, Refusal::TooFar { why: ExtendRefusal::CrossesOutline, .. })
 }
 
 /// `out`, extended from `body`, with each boundary edge its history gives no edge for that lies on a
@@ -2620,8 +2636,8 @@ fn sides_as_they_were(out: Body, body: &Body) -> Result<Body> {
 /// search goes on between the longest that missed the target and it. (With more edges picked the
 /// length named is what the others leave open, not where the sheet closes.)
 ///
-/// `built` says how far the strips go at inside corners; `passed` is set where a length was too long
-/// because one crossed the outline, as where it passes the end of the wall it ends on.
+/// `built` says how far the strips go at inside corners; `passed` is set where a length was too long for
+/// that ([`passed_a_wall`]).
 fn up_to_built(
     body: &Body,
     at: &[Vec3],
@@ -2646,7 +2662,7 @@ fn up_to_built(
         }
         // built long to be cut back to the target: no distance to say anything about
         let (long, grown, free, _, _) = continued_open_for(body, at, picked, length, mode, built).inspect_err(|r| {
-            *passed |= matches!(r, Refusal::TooFar { why: ExtendRefusal::CrossesOutline, .. });
+            *passed |= passed_a_wall(r);
             if let (Refusal::TooFar { why: ExtendRefusal::OverATurn, largest: Some(turn), .. }, [_]) = (r, picked) {
                 closes = Some(closes.map_or(*turn, |c| c.min(*turn)));
             }
@@ -3424,6 +3440,12 @@ fn never_meets(e: &KernelError) -> bool {
 /// [`up_to_body`] to stop it instead: enough that it reaches what the longest reaches.
 const NEARLY: f64 = 0.99;
 
+/// [`up_to_body_built`], and where that is refused after a strip passed the end of the wall beside it at
+/// an inside corner, again with the strips let go on past there, as [`up_to`] does.
+fn up_to_body(body: &Body, at: &[Vec3], picked: &[(usize, usize)], target: &Body, mode: ExtendMode) -> Result<(Body, Vec<usize>)> {
+    past_walls_if_refused(body, |built, passed| up_to_body_built(body, at, picked, target, mode, built, passed))
+}
+
 /// The faces extended past the target body and cut where they first run into it, keeping the
 /// pieces the surface's own faces lie in, and the faces of the target whose surfaces, extended,
 /// cut them. Where the target's faces as they are stop all of the extension, they cut it and no
@@ -3440,7 +3462,18 @@ const NEARLY: f64 = 0.99;
 /// surface, and the cut of the longest one can fail for that: then the longest that has not come
 /// round is stopped so, where it is nearly as long ([`NEARLY`]). A refusal that is an answer (a face
 /// set back behind another's surface) stands.
-fn up_to_body(body: &Body, at: &[Vec3], picked: &[(usize, usize)], target: &Body, mode: ExtendMode) -> Result<(Body, Vec<usize>)> {
+///
+/// `built` says how far the strips go at inside corners; `passed` is set where a length was too long for
+/// that ([`passed_a_wall`]).
+fn up_to_body_built(
+    body: &Body,
+    at: &[Vec3],
+    picked: &[(usize, usize)],
+    target: &Body,
+    mode: ExtendMode,
+    built: BuiltFor,
+    passed: &mut bool,
+) -> Result<(Body, Vec<usize>)> {
     let inside = inside_points(body)?;
     let reach = reach_of(body, at, target)?;
     let first = first_length(body, body.record(), picked.iter().map(|(e, _)| *e), toward_body(target), reach);
@@ -3452,7 +3485,10 @@ fn up_to_body(body: &Body, at: &[Vec3], picked: &[(usize, usize)], target: &Body
     let mut longest: Option<(f64, Body, GrownPast, BTreeSet<usize>, KernelError)> = None;
     let mut longest_on: Option<(f64, Body, GrownPast, BTreeSet<usize>, KernelError)> = None;
     let attempt = |length: f64| -> Attempted<Option<((Body, Vec<usize>), BTreeSet<usize>)>> {
-        let (long, grown, free, _, _) = continued_open(body, at, picked, length, mode).inspect_err(|r| shortened |= too_long(r))?;
+        let (long, grown, free, _, _) = continued_open_for(body, at, picked, length, mode, built).inspect_err(|r| {
+            shortened |= too_long(r);
+            *passed |= passed_a_wall(r);
+        })?;
         let sides = sides_ending_on(body, &long, &grown)?;
         match crate::surface_trim::stop_extension(&long, &sides, body, &inside, target) {
             Ok(cut) => Ok(Some(((crate::record::after(cut, &long, &crate::record::counts(&[body])), Vec::new()), free))),
