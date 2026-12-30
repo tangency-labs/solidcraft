@@ -9226,7 +9226,8 @@ fn a_body_move_holds_the_most_joints_with_one_look_at_the_design() {
     doc.components = vec![
         Component { id: part, name: "Part".into(), parent: 0, ..Default::default() },
         Component { id: moved, name: "Moved".into(), parent: 0, ..Default::default() },
-    ];
+    ]
+    .into();
     // Each pair of placements shares a place, and the odd one is turned about Z by an angle of
     // its own.
     doc.occurrences = (1..=n)

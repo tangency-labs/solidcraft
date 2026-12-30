@@ -1309,6 +1309,7 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
     keep_component_looks(&mut part, &sc.owners, &BTreeSet::from([comp]));
     part.materials.retain(|b, _| property_bodies.contains(b));
     part.collision_shapes.retain(|b, _| property_bodies.contains(b));
+    part.body_visual_styles.retain(|b, _| property_bodies.contains(b));
     part.massless_bodies.retain(|b| property_bodies.contains(b));
     part.body_masses.retain(|b, _| property_bodies.contains(b));
     part.appearances.bodies.retain(|b, _| property_bodies.contains(b));
@@ -1947,7 +1948,8 @@ fn swap_for_link(s: &mut Session, sc: &Scope, file: &Path) -> Result<Swapped> {
         && i != at
     {
         let f = d.features.remove(i);
-        d.features.insert(at.min(d.features.len()), f);
+        let end = d.features.len();
+        d.features.insert(at.min(end), f);
     }
     let source_names = sf.body_names.clone();
     if let Some(f) = d.feature_mut(id) {
