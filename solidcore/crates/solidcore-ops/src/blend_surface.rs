@@ -326,7 +326,9 @@ pub struct Fillet {
 /// fillet's faces are taken out as the fillet ([`crate::trim::remove_faces`]), and with
 /// `how.trim` each sheet's as that sheet, cut back along the contact curves. The
 /// seams between the fillet and the cut sheets are measured on the rounded body
-/// ([`Body::continuity_report`]). Neither sheet changes.
+/// as in [`Body::continuity_report`]. With [`crate::session::certifying`] off, the
+/// stations are still measured but tangency between them is not checked
+/// ([`crate::continuity::G1AllAlong::NotDecided`]). Neither sheet changes.
 ///
 /// # Errors
 /// - [`Error::Argument`]: a size not finite, positive and at most [`crate::blend::MAX_SIZE`], a
@@ -437,7 +439,13 @@ pub fn fillet_sheets(a: &Body, b: &Body, how: &FilletSheets) -> Result<Fillet> {
         if d > how.tolerance {
             continue;
         }
-        match sewn.continuity_report(&rounded, &[edge], how.stations, how.seam) {
+        match sewn.measure_seams(
+            &rounded,
+            &[edge],
+            how.stations,
+            how.seam,
+            crate::session::certifies(),
+        ) {
             Ok(report) => seams.extend(report.seams),
             // an open end of the fillet: no seam there
             Err(Error::Argument) => {}
@@ -499,8 +507,9 @@ pub struct FilletCrossing {
 /// [`point_side`] against the other sheet at `how.fillet.tolerance`). The two kept halves then
 /// meet along the crossing, and are filleted there as [`fillet_sheets`] fillets sheets that
 /// meet: the ball rolls in the wedge between the two halves, which is the quadrant asked. With
-/// trimming, the sheets come back as the kept halves cut back to the fillet. Neither sheet
-/// changes.
+/// trimming, the sheets come back as the kept halves cut back to the fillet. As with
+/// [`fillet_sheets`], the seam reports include a whole-edge check only when certification
+/// is on. Neither sheet changes.
 ///
 /// # Errors
 /// - [`Error::Argument`]: as [`fillet_sheets`]'s, or the same body as both sheets;
