@@ -572,6 +572,43 @@ fn past_seams(body: &Body, at: &[Vec3]) -> Result<Vec<Vec3>> {
     Ok(out)
 }
 
+/// What an extension is built for ([`continued_for`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BuiltFor {
+    /// Its own distance.
+    Distance,
+    /// To be trimmed back to a target ([`Measure::ToTarget`]).
+    Target,
+    /// The same, its strips let go on past the walls beside them at inside corners
+    /// ([`Measure::ToTargetPastWalls`]).
+    TargetPastWalls,
+}
+
+impl BuiltFor {
+    /// Where the length is met, `alone` on a body of one face.
+    fn measure(self, alone: bool) -> Measure {
+        match self {
+            BuiltFor::Distance if alone => Measure::AllAlong,
+            BuiltFor::Distance => Measure::AtMiddle,
+            BuiltFor::Target => Measure::ToTarget,
+            BuiltFor::TargetPastWalls => Measure::ToTargetPastWalls,
+        }
+    }
+}
+
+/// [`continued_for`] by the extension's own distance (`exact`), or to be trimmed back to a target.
+fn continued(
+    body: &Body,
+    at: &[Vec3],
+    picked: &[(usize, usize)],
+    distance: f64,
+    mode: ExtendMode,
+    exact: bool,
+) -> Attempted<(Body, GrownPast, BTreeSet<usize>, Vec<ExtendNote>, Vec<Grew>)> {
+    let built = if exact { BuiltFor::Distance } else { BuiltFor::Target };
+    continued_for(body, at, picked, distance, mode, built)
+}
+
 /// The faces of `body` continued `distance` past the picked edges (`at`, which `picked` names
 /// with their faces), as `mode` says, and the faces that grew. One face is extended by SMLib
 /// ([`one_face`]); a body of several grows face by face ([`grown`] says which past which edges),
@@ -588,10 +625,10 @@ fn past_seams(body: &Body, at: &[Vec3]) -> Result<Vec<Vec3>> {
 /// ([`rest_pieces`], before any face is extended; where they do not run on as one, the crease is
 /// refused as it always was), the sewing splits that edge where the side now ends
 /// ([`crate::surfaces::sheet_of_split`]), and [`sewn_along`] checks the result. Only for an
-/// extension by its own distance (`exact`): one built long to be trimmed back to a target would
-/// run past that face's edge before it is trimmed, and is refused as not supported yet.
+/// extension by its own distance (`built` for it): one built long to be trimmed back to a target
+/// would run past that face's edge before it is trimmed, and is refused as not supported yet.
 ///
-/// A single face extended by its own distance (`exact`) meets it all along the side
+/// A single face extended by its own distance meets it all along the side
 /// ([`Measure::AllAlong`]), saying where it could not ([`ExtendNote`]); one built long to be
 /// trimmed back ([`Measure::ToTarget`]), and each of several faces, meets its length at the
 /// middle of its side ([`Measure::AtMiddle`]), with no note.
@@ -602,7 +639,7 @@ fn past_seams(body: &Body, at: &[Vec3]) -> Result<Vec<Vec3>> {
 /// ([`crosses_nothing_now`]). A side run along a face's edge and another run on free past a
 /// corner in one extension are not supported yet.
 ///
-/// Fifth, for an extension by its own distance (`exact`) of a body of several faces, each face
+/// Fifth, for an extension by its own distance of a body of several faces, each face
 /// grown, alone, as it was and as it is now ([`Grew`]): the caller tests each against itself
 /// ([`runs_back_through_nothing`]), as it does a one-face body (#35119). None for one face, nor
 /// for one built long to be trimmed back (what is kept of it is not known yet).
@@ -614,14 +651,15 @@ fn past_seams(body: &Body, at: &[Vec3]) -> Result<Vec<Vec3>> {
 ///
 /// Before anything is built, a distance that would take the sheet round a cylinder onto its own
 /// far side is refused ([`within_a_turn`]).
-fn continued(
+fn continued_for(
     body: &Body,
     at: &[Vec3],
     picked: &[(usize, usize)],
     distance: f64,
     mode: ExtendMode,
-    exact: bool,
+    built: BuiltFor,
 ) -> Attempted<(Body, GrownPast, BTreeSet<usize>, Vec<ExtendNote>, Vec<Grew>)> {
+    let exact = built == BuiltFor::Distance;
     if body.face_count() == 1 {
         // The face grows once past an edge, however many picks are on it: the picks are taken one
         // after another below, and a second one would grow the edge already moved again.
@@ -633,7 +671,7 @@ fn continued(
         }
         // one built long to be trimmed back to a target is measured at the middle, as before:
         // the target, not the length, sets where it ends
-        let measure = if exact { Measure::AllAlong } else { Measure::ToTarget };
+        let measure = built.measure(true);
         let (out, notes, moved) =
             one_face(body, &past_seams(body, at)?, distance, mode, measure, false).map_err(|r| if exact { r } else { together(r, picked) })?;
         // the edges the extension moved, not `picked`: at a corner the two can name different ones
@@ -696,7 +734,7 @@ fn continued(
                 let points = edges.iter().map(|e| edge_middle(r, *e)).collect::<Result<Vec<_>>>().map_err(|e| (e.into(), false))?;
                 // measured at the side's middle: the sides then run on as the surfaces' own
                 // parameter lines, where `grown` and the corner solve find them
-                let measure = if exact { Measure::AtMiddle } else { Measure::ToTarget };
+                let measure = built.measure(false);
                 let extended = |keep_side_splits: bool| match distances.get(&f) {
                     // a face moved on to meet its neighbour at a corner: refused as too far, it is
                     // refused at the distance asked, naming no distance of its own to build at
@@ -930,7 +968,18 @@ fn together(r: Refusal, picked: &[(usize, usize)]) -> Refusal {
     }
 }
 
-/// [`continued`] for an extension built `length` long to be cut back at a target, its far end
+/// [`continued_open_for`] a target, its strips ending on the walls beside them at inside corners.
+fn continued_open(
+    body: &Body,
+    at: &[Vec3],
+    picked: &[(usize, usize)],
+    length: f64,
+    mode: ExtendMode,
+) -> Attempted<(Body, GrownPast, BTreeSet<usize>, Vec<ExtendNote>, Vec<Grew>)> {
+    continued_open_for(body, at, picked, length, mode, BuiltFor::Target)
+}
+
+/// [`continued_for`] for an extension built `length` long to be cut back at a target, its far end
 /// kept off the sheet. The search for the length ([`searched`]) tries the longest the kernel
 /// names, which round a cylinder, a cone, a sphere or a torus is all the turn the sheet leaves
 /// open: there the far end closes on the sheet's other side. The target crosses such a tube twice,
@@ -942,23 +991,24 @@ fn together(r: Refusal, picked: &[(usize, usize)]) -> Refusal {
 /// One of several faces that does not build at `length` itself is tried shorter for that reason
 /// too, and refused as it was where that does not help. A target met only in that gap is not
 /// reached.
-fn continued_open(
+fn continued_open_for(
     body: &Body,
     at: &[Vec3],
     picked: &[(usize, usize)],
     length: f64,
     mode: ExtendMode,
+    built: BuiltFor,
 ) -> Attempted<(Body, GrownPast, BTreeSet<usize>, Vec<ExtendNote>, Vec<Grew>)> {
     let widest = length * OPEN_BY_AT_MOST;
     let mut gap = (length * OPEN_BY).max(OPEN_TOLERANCES * far_tolerance(body.size(), length)).min(widest);
-    let refused = match continued(body, at, picked, length, mode, false) {
+    let refused = match continued_for(body, at, picked, length, mode, built) {
         Ok(long) if !came_round(long.0.record(), body.record()) => return Ok(long),
         Ok(_) => None,
         Err(r) if r.halts() || too_long(&r) || mode != ExtendMode::Natural || body.face_count() == 1 => return Err(r),
         Err(r) => Some(r),
     };
     loop {
-        match continued(body, at, picked, length - gap, mode, false) {
+        match continued_for(body, at, picked, length - gap, mode, built) {
             Ok(open) => return Ok(open),
             Err(r) if r.halts() => return Err(r),
             Err(r) if gap >= widest => return Err(refused.unwrap_or(r)),
@@ -2497,6 +2547,57 @@ pub(crate) fn was_stopped(_e: &KernelError) -> bool {
     stopped()
 }
 
+/// [`up_to_built`], each strip ending on the wall beside it at an inside corner; and where that is
+/// refused after a length was too long because a strip passed the end of its wall, again with the
+/// strips let go on past there ([`BuiltFor::TargetPastWalls`]).
+///
+/// The strip's length is not where it ends: the target is. A side that dips has to move farther than
+/// its ends for its middle to reach the target, which can lie under the wall's top. Two sides at one
+/// corner move one after the other, and the first passes a wall the second makes longer. A side
+/// beside a rounded corner passes the round's end to end on the wall. And a target over the wall's
+/// top is met by a strip that runs on free past it, as an extension by that distance has it.
+///
+/// Tried only after a refusal, so what was built stays as it was, the wall's part that is left known
+/// as the edge it was. Refused as before where that builds nothing either.
+fn up_to(body: &Body, at: &[Vec3], picked: &[(usize, usize)], tool: &SplitTool, mode: ExtendMode) -> Result<Body> {
+    let mut passed = false;
+    let refused = match up_to_built(body, at, picked, tool, mode, BuiltFor::Target, &mut passed) {
+        Err(e) if passed && !halts(&e) => e,
+        out => return out,
+    };
+    match up_to_built(body, at, picked, tool, mode, BuiltFor::TargetPastWalls, &mut passed) {
+        Ok(out) => sides_as_they_were(out, body),
+        Err(e) if halts(&e) => Err(e),
+        Err(_) => Err(refused),
+    }
+}
+
+/// `out`, extended from `body`, with each boundary edge its history gives no edge for that lies on a
+/// boundary edge of `body` known as that edge. A strip that went on past the wall beside it left the
+/// wall out, and the cut back to the target drew the part of it over the strip again.
+fn sides_as_they_were(out: Body, body: &Body) -> Result<Body> {
+    let Some(mut history) = out.history().cloned() else { return Ok(out) };
+    let slack = body.size() * 1e-7 + 1e-9;
+    let outline = |e: &brep::Edge| e.uses.len() == 1;
+    for (edge, made) in out.record().edges.iter().zip(&mut history.edges) {
+        if !outline(edge) || made.origins.iter().any(|o| matches!(o, EdgeOrigin::Edge { .. })) {
+            continue;
+        }
+        for (was, side) in body.record().edges.iter().enumerate().filter(|(_, e)| outline(e)) {
+            match solidcore_ops::curve::runs_along(edge.parameters(), edge.interval, side.parameters(), side.interval, slack) {
+                Ok(Some(_)) => {
+                    made.origins = vec![EdgeOrigin::Edge { operand: 0, edge: was }];
+                    break;
+                }
+                Err(e) if crate::body::ops_stopped(&e) => return Err(crate::body::ops_failure("reading which side an edge was", e)),
+                // not along this one, or not told: it stays an edge of the cut
+                Ok(None) | Err(_) => {}
+            }
+        }
+    }
+    Ok(out.with_checked_history(Some(history), &crate::record::counts(&[body])))
+}
+
 /// The faces extended past the target and cut back where the target meets them ([`cut_back`]):
 /// of the shells that grew, the pieces the faces themselves lie in; a shell apart kept whole. The
 /// extension is first built a little past the least length that can reach the target
@@ -2518,7 +2619,18 @@ pub(crate) fn was_stopped(_e: &KernelError) -> bool {
 /// edge picked that length, and any within [`CLOSING`] of it, is taken as too long, and the
 /// search goes on between the longest that missed the target and it. (With more edges picked the
 /// length named is what the others leave open, not where the sheet closes.)
-fn up_to(body: &Body, at: &[Vec3], picked: &[(usize, usize)], tool: &SplitTool, mode: ExtendMode) -> Result<Body> {
+///
+/// `built` says how far the strips go at inside corners; `passed` is set where a length was too long
+/// because one crossed the outline, as where it passes the end of the wall it ends on.
+fn up_to_built(
+    body: &Body,
+    at: &[Vec3],
+    picked: &[(usize, usize)],
+    tool: &SplitTool,
+    mode: ExtendMode,
+    built: BuiltFor,
+    passed: &mut bool,
+) -> Result<Body> {
     let longest = body.size().max(1e-6) * REACH;
     let first = first_length(body, body.record(), picked.iter().map(|(e, _)| *e), toward_tool(tool), longest);
     // the cut's first refusal (the target misses the extension), said where no length reaches it
@@ -2533,7 +2645,8 @@ fn up_to(body: &Body, at: &[Vec3], picked: &[(usize, usize)], tool: &SplitTool, 
             return Err(Refusal::TooFar { at: None, distance: length, why: ExtendRefusal::OverATurn, largest: None });
         }
         // built long to be cut back to the target: no distance to say anything about
-        let (long, grown, free, _, _) = continued_open(body, at, picked, length, mode).inspect_err(|r| {
+        let (long, grown, free, _, _) = continued_open_for(body, at, picked, length, mode, built).inspect_err(|r| {
+            *passed |= matches!(r, Refusal::TooFar { why: ExtendRefusal::CrossesOutline, .. });
             if let (Refusal::TooFar { why: ExtendRefusal::OverATurn, largest: Some(turn), .. }, [_]) = (r, picked) {
                 closes = Some(closes.map_or(*turn, |c| c.min(*turn)));
             }
@@ -2544,7 +2657,10 @@ fn up_to(body: &Body, at: &[Vec3], picked: &[(usize, usize)], tool: &SplitTool, 
                 crosses.get_or_insert(face);
                 return Ok(None);
             }
-            Ok(CutBack::CutsAnother) => return Err(KernelError::Invalid(CUTS_ANOTHER_PART.into()).into()),
+            Ok(CutBack::CutsAnother { edge_crossed: false }) => return Err(KernelError::Invalid(CUTS_ANOTHER_PART.into()).into()),
+            Ok(CutBack::CutsAnother { edge_crossed: true }) => {
+                return Err(KernelError::Invalid(format!("{BEHIND_THE_EDGE}: {CUTS_ANOTHER_PART}")).into());
+            }
             Err(e @ KernelError::Invalid(_)) => {
                 missed.get_or_insert(e);
                 return Ok(None);
@@ -2595,6 +2711,10 @@ fn up_to(body: &Body, at: &[Vec3], picked: &[(usize, usize)], tool: &SplitTool, 
 /// Why an extension is refused up to a target that crosses the edge it grows past, where that edge
 /// doesn't tell which part of the surface ends on the target ([`grows_one_plain_edge`]).
 const CUTS_ANOTHER_PART: &str = "the target also cuts through another part of the surface, which would be cut off with the extension";
+
+/// What is said before [`CUTS_ANOTHER_PART`] where the target crosses a picked edge itself, so that
+/// the way out is seen: a target that lies past the whole edge.
+const BEHIND_THE_EDGE: &str = "the target runs behind part of the picked edge, where there is nothing to extend up to it";
 
 /// Whether face `was` of `body` grows past one edge, a picked one, and it is plain: closed, or at each
 /// of its ends the next side of the face leaves the corner into the face by more than the angle that
@@ -2685,8 +2805,9 @@ enum CutBack {
     /// The target crosses the sheet itself, and this extension doesn't reach where the target
     /// meets it past the picked edge of this face of the sheet (nothing may be there to reach).
     Crosses(usize),
-    /// The target crosses an edge the sheet grows past that is not plain ([`CUTS_ANOTHER_PART`]).
-    CutsAnother,
+    /// The target crosses an edge the sheet grows past that is not plain ([`CUTS_ANOTHER_PART`]): the
+    /// picked edge itself (`edge_crossed`), or the rim it is on, elsewhere.
+    CutsAnother { edge_crossed: bool },
 }
 
 /// `long` (`body` with its faces `grown` continued past their edges, [`continued`]) cut where the
@@ -2736,7 +2857,7 @@ fn cut_back(body: &Body, long: &Body, grown: &GrownPast, picked: &[(usize, usize
     let mut edge_crossed = false;
     for h in held.iter().filter(|h| h.edge_crossed || h.parts.iter().any(|(_, past)| *past)) {
         if !grows_one_plain_edge(body, h.was, picked, grown)? {
-            return Ok(CutBack::CutsAnother);
+            return Ok(CutBack::CutsAnother { edge_crossed: h.edge_crossed });
         }
         edge_crossed = true;
     }

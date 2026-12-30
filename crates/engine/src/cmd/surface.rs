@@ -12475,6 +12475,50 @@ mod tests {
         }
     }
 
+    /// Up to a plane at the inside corner of a flat L (its foot 40 by 10, its wall 20 by 25, 700). The foot's
+    /// and the wall's upper sides together up to y = 30: 40 · 30. With the foot's upper side dipping 2, an
+    /// arc, or the corner rounded at 3: up to y = 22, 500 + 20 · 22 = 940, the same reopened. A plane that
+    /// runs behind part of the edge is refused, saying so, and leaves the design as it was.
+    #[test]
+    fn extend_at_an_inside_corner_up_to_a_plane() {
+        let up_to = |y: f64| json!({"origin": [0, y, 0], "normal": [0, 1, 0]});
+        let patched = |lines: &Value, arc: Option<Value>| {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+            run(&mut s, "sketch.line", lines.clone());
+            if let Some(arc) = arc {
+                run(&mut s, "sketch.arc.three_point", arc);
+            }
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.patch", json!({"sketch": "S", "body_name": "L"}));
+            s
+        };
+        let sharp = json!({"points": [[0, 0], [40, 0], [40, 10], [20, 10], [20, 25], [0, 25]], "closed": true, "infer": false});
+        let dipping = json!({"points": [[20, 10], [20, 25], [0, 25], [0, 0], [40, 0], [40, 10]], "infer": false});
+        let rounded = json!({"points": [[20, 13], [20, 25], [0, 25], [0, 0], [40, 0], [40, 10], [23, 10]], "infer": false});
+        let off = 3.0 * std::f64::consts::FRAC_1_SQRT_2;
+        for (lines, arc, edges, y, want) in [
+            (&sharp, None, json!([[30, 10, 0], [10, 25, 0]]), 30.0, 1200.0),
+            (&dipping, Some(json!({"start": [40, 10], "through": [30, 8], "end": [20, 10]})), json!([[30, 8, 0]]), 22.0, 940.0),
+            (&rounded, Some(json!({"start": [23, 10], "through": [23.0 - off, 13.0 - off], "end": [20, 13]})), json!([[31, 10, 0]]), 22.0, 940.0),
+        ] {
+            let mut s = patched(lines, arc);
+            run(&mut s, "surface.extend", json!({"body": "L", "edges": edges, "up_to": up_to(y)}));
+            assert!((area(&s, "L") - want).abs() < want * 1e-6, "{} vs {want}", area(&s, "L"));
+            assert_eq!(s.world_state().unwrap().body("L").unwrap().body.face_count(), 1);
+            let again = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+            assert!((area(&again, "L") - want).abs() < want * 1e-6, "{} vs {want}", area(&again, "L"));
+        }
+
+        let mut s = patched(&sharp, None);
+        let before = s.doc.features.len();
+        let behind = json!({"body": "L", "edges": [[30, 10, 0]], "up_to": {"origin": [30, 11, 0], "normal": [-0.3, 1, 0]}});
+        let e = s.execute("surface.extend", &behind).unwrap_err().to_string();
+        assert!(e.contains("the target runs behind part of the picked edge"), "{e}");
+        assert_eq!(s.doc.features.len(), before);
+        assert!((area(&s, "L") - 700.0).abs() < 1e-6, "{}", area(&s, "L"));
+    }
+
     /// Several walls extended together up to a slanted plane that crosses their picked rim (#38413):
     /// every wall ends on it, one that lies wholly past it too. The square tube 10 x 10, 10 high, up
     /// to z = 10 + 0.2 (x - 5): 10 · (9 + 11 + 10 + 10) = 400. The L (0, 0)-(10, 0)-(10, 10) up to

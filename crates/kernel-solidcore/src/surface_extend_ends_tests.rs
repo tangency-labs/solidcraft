@@ -85,14 +85,16 @@ fn an_arc_side_that_curves_in_reaches_a_slanted_target_all_along_or_is_refused()
 /// A step whose top bulges, the arc (20, 10)-(40, 10) of radius 50 / 3 about (30, −10 / 3), beside a wall
 /// that climbs from (20, 10) along (−0.96, 0.28) to (−4, 17). Moved out d it ends at (20 − 0.6 d, 10 + 0.8
 /// d) and runs on straight, along (−0.8, −0.6), to the wall at (20 − 1.2 d, 10 + 0.35 d). Up to y = 18,
-/// over the wall's top: past 10 out the arc is over the line and cut off whole, and what is left of the
-/// side is the lower part of that straight piece, never on the line: refused. Up to y = 14 it is reached
+/// over the wall's top, it is on the line all along from 22.86 out, past the wall, which is carried on
+/// from its top to (−52 / 7, 18): 24 · 13.5 = 324 under the wall, 20 · 18 = 360 under the line right of it, and
+/// the triangle between the wall and the line, 192 / 7 by 8 halved: 793.7143. A whole body there still
+/// refuses it. Up to y = 14 it is reached
 /// all along from 80 / 7 out: 44 by 14, and the sheet's corner over the line, 72 / 7 by 3 halved, which the
 /// plane or the face's surface also runs through and which stays (#43244), 616 + 15.4286. The same with an
 /// upright face 8 high sewn to the sheet's lower side, 352 more: the sewing keeps the straight piece known
 /// as part of the side.
 #[test]
-fn a_curved_side_that_runs_on_to_its_neighbour_is_cut_all_along_or_refused() {
+fn a_curved_side_that_runs_on_to_its_neighbour_is_cut_all_along() {
     let s = sheet(vec![
         line([-4.0, 0.0], [40.0, 0.0]),
         line([40.0, 0.0], [40.0, 10.0]),
@@ -104,15 +106,16 @@ fn a_curved_side_that_runs_on_to_its_neighbour_is_cut_all_along_or_refused() {
     let (high, low) = (falling(18.0, 0.0), falling(14.0, 0.0));
     let (over, under) = (upright(&[[-30.0, 18.0], [60.0, 18.0]]), upright(&[[-30.0, 14.0], [60.0, 14.0]]));
     let face = |body| SplitTool::Face { body, face: 0 };
-    for limit in [ExtendLimit::UpTo(&high), ExtendLimit::UpTo(&face(&over)), ExtendLimit::UpToBody(&over)] {
-        assert_refused(extended(&s, &at, limit));
+    for limit in [ExtendLimit::UpTo(&high), ExtendLimit::UpTo(&face(&over))] {
+        assert_area(&extended(&s, &at, limit).unwrap(), 792.0 + 12.0 / 7.0);
     }
+    assert_refused(extended(&s, &at, ExtendLimit::UpToBody(&over)));
     for limit in [ExtendLimit::UpTo(&low), ExtendLimit::UpTo(&face(&under))] {
         assert_area(&extended(&s, &at, limit).unwrap(), 616.0 + 108.0 / 7.0);
     }
     let flap = crate::extrude_sheet(&Plane::XY, &[vec![line([-4.0, 0.0], [40.0, 0.0])]], 0.0, 8.0).unwrap();
     let sewn = crate::stitch(&[&s, &flap], 0.0).unwrap();
-    assert!(extended(&sewn, &at, ExtendLimit::UpTo(&high)).is_err());
+    assert_area(&extended(&sewn, &at, ExtendLimit::UpTo(&high)).unwrap(), 792.0 + 12.0 / 7.0 + 352.0);
     assert_area(&extended(&sewn, &at, ExtendLimit::UpTo(&low)).unwrap(), 616.0 + 108.0 / 7.0 + 352.0);
 }
 
@@ -304,19 +307,22 @@ fn assert_cuts_the_sheet(out: crate::Result<Body>) {
 }
 
 /// The foot's upper side up to the slanted line y = 30 − (x − 20) / 2: at the wall the line is at 30,
-/// past the wall's top at 25, so no length short of it brings the side's end there onto the line, and
-/// the sheet is refused. At 24, say, the line cuts the side off right of x = 32 and leaves the rest,
-/// 6 short of it at the wall, its end on the wall and so on the sheet as it was. The same up to a
-/// plane, a face and a body over the line.
+/// past the wall's top at 25. A side that ended on the wall would be 6 short of it there at 24, say. It
+/// goes on past the wall's top instead, as a side moved out by its own distance does, and the wall is
+/// carried on to the line: 500 and 20 (30 + 20) / 2 = 500 more, six edges. The same up to a face over
+/// the line. Up to a whole body there it is still refused.
 #[test]
-fn a_side_that_ends_on_its_neighbour_is_refused_up_to_what_it_cannot_fully_reach() {
+fn a_side_that_ends_on_its_neighbour_goes_on_past_it_up_to_a_plane_over_its_top() {
     let s = straight_ell(0.0, 25.0);
     let plane = falling(30.0, 0.5);
     let wall = upright(&[[20.0, 30.0], [50.0, 15.0]]);
     let face = SplitTool::Face { body: &wall, face: 0 };
-    for limit in [ExtendLimit::UpTo(&plane), ExtendLimit::UpTo(&face), ExtendLimit::UpToBody(&wall)] {
-        assert_refused(extended(&s, &[STEP], limit));
+    for limit in [ExtendLimit::UpTo(&plane), ExtendLimit::UpTo(&face)] {
+        let out = extended(&s, &[STEP], limit).unwrap();
+        assert_flat_area(&out, 1000.0);
+        assert_eq!((out.face_count(), out.edge_count()), (1, 6));
     }
+    assert_refused(extended(&s, &[STEP], ExtendLimit::UpToBody(&wall)));
 }
 
 /// The same up to the line y = 22 − (x − 20) / 2, from 22 at the wall to 12 at x = 40: 12 out the side is
@@ -389,22 +395,21 @@ fn a_side_that_ends_at_the_middle_of_its_neighbour_is_not_the_neighbour() {
 /// of x = 20 is 40 (39 + 9) / 2 = 960 in area. But the line also crosses both picked sides themselves, at
 /// (38.6667, 25) and (58.6667, 10), and those 960 lack the sheet's own corners past it there, 2 / 3 each:
 /// at an inside corner nothing of the sheet may go (#43244), so it is refused. Up to the line through
-/// (20, 44) both would have to move 19: refused.
+/// (20, 44) both move 19 and more, past the tops of the walls beside them: 800 and 40 (44 + 14) / 2 = 1160.
 #[test]
 fn two_sides_that_end_on_their_neighbours_are_cut_all_along_or_refused() {
     let s = outline(&[[0.0, 0.0], [60.0, 0.0], [60.0, 10.0], [40.0, 10.0], [40.0, 25.0], [20.0, 25.0], [20.0, 40.0], [0.0, 40.0]]);
     let steps = [Vec3::new(30.0, 25.0, 0.0), Vec3::new(50.0, 10.0, 0.0)];
     assert_cuts_the_sheet(extended(&s, &steps, ExtendLimit::UpTo(&falling(39.0, 0.75))));
-    assert_refused(extended(&s, &steps, ExtendLimit::UpTo(&falling(44.0, 0.75))));
+    assert_flat_area(&extended(&s, &steps, ExtendLimit::UpTo(&falling(44.0, 0.75))).unwrap(), 1960.0);
 }
 
 /// The L of [`a_side_that_ends_on_its_neighbour_is_cut_all_along_by_what_it_reaches`] in a body of
 /// several faces: beside another L 100 along (700 in area), and sewn to an upright face 8 high on its
 /// lower side (320). By 12 it is 700 + 20 · 12 = 940 with the other face as it was. Up to the lower line it
 /// is 840, as it is alone, its corner over the line whole (#43244); the sewn body has that up to a body
-/// there that turns up along the wall, too. Up to the higher line it is
-/// refused, as it is alone (for the sewn body with the sewing's own words, of the length nearest the
-/// wall's top).
+/// there that turns up along the wall, too. Up to the higher line, past the wall's top, it is 1000, as it
+/// is alone.
 #[test]
 fn a_side_that_ends_on_its_neighbour_is_the_same_in_a_body_of_several_faces() {
     let ell = straight_ell(0.0, 25.0);
@@ -423,8 +428,8 @@ fn a_side_that_ends_on_its_neighbour_is_the_same_in_a_body_of_several_faces() {
         assert_flat_area(&out, 840.0 + other);
         let out = extended(body, &[STEP], ExtendLimit::Distance(12.0)).unwrap_or_else(|e| panic!("{other}: {e}"));
         assert_flat_area(&out, 940.0 + other);
-        let out = extended(body, &[STEP], ExtendLimit::UpTo(&falling(30.0, 0.5)));
-        assert!(out.is_err(), "{other}");
+        let out = extended(body, &[STEP], ExtendLimit::UpTo(&falling(30.0, 0.5))).unwrap_or_else(|e| panic!("{other}: {e}"));
+        assert_flat_area(&out, 1000.0 + other);
     }
     let bent = upright(&[[20.0, 30.0], [20.0, 22.0], [50.0, 7.0]]);
     assert_area_to_a_body(&extended(&sewn, &[STEP], ExtendLimit::UpToBody(&bent)).unwrap(), 840.0 + 320.0);
@@ -675,21 +680,20 @@ fn a_pick_at_a_corner_takes_the_same_side_alone_and_after_another() {
 /// The L of [`straight_ell`] picked 1e-8 inside the foot's upper side and 3e-8 inside the side at x = 40,
 /// at the corner they share, its outline begun at each of its corners: both are as near as can be told
 /// (a billionth of the sheet's size), and the extension takes the nearer, whichever the sheet lists
-/// first. Up to a target it is that side which has to reach it: the slanted line it cannot fully
-/// reach is refused, and a body over one it does reach, turned up along the wall, gives 840, as with the
-/// side picked in the middle. So does the plane over that line, which crosses the wall's corner (#43244).
+/// first. Up to a target it is that side which has to reach it: the slanted line over the wall's top gives
+/// 1000, and a body on that line is refused; a body over a lower one, turned up along the wall, gives 840, as
+/// with the side picked in the middle. So does the plane over that line, which crosses the wall's corner (#43244).
 #[test]
 fn up_to_a_target_the_side_the_extension_moved_is_followed_from_a_pick_at_a_corner() {
     let mut at = [[0.0, 0.0], [40.0, 0.0], [40.0, 10.0], [20.0, 10.0], [20.0, 25.0], [0.0, 25.0]];
     let corner = [Vec3::new(40.0 - 3e-8, 10.0 - 1e-8, 0.0)];
-    let (short, reached) = (falling(30.0, 0.5), falling(22.0, 0.5));
+    let (over, reached) = (falling(30.0, 0.5), falling(22.0, 0.5));
     let wall = upright(&[[20.0, 30.0], [50.0, 15.0]]);
     let bent = upright(&[[20.0, 30.0], [20.0, 22.0], [50.0, 7.0]]);
     for _ in 0..at.len() {
         let s = outline(&at);
-        for limit in [ExtendLimit::UpTo(&short), ExtendLimit::UpToBody(&wall)] {
-            assert_refused(extended(&s, &corner, limit));
-        }
+        assert_flat_area(&extended(&s, &corner, ExtendLimit::UpTo(&over)).unwrap(), 1000.0);
+        assert_refused(extended(&s, &corner, ExtendLimit::UpToBody(&wall)));
         assert_flat_area(&extended(&s, &corner, ExtendLimit::UpTo(&reached)).unwrap(), 840.0);
         assert_area_to_a_body(&extended(&s, &corner, ExtendLimit::UpToBody(&bent)).unwrap(), 840.0);
         at.rotate_left(1);
@@ -727,5 +731,172 @@ fn a_spline_target_as_wide_as_one_side_reaches_the_other_that_ends_on_its_neighb
     let (leg, floor) = (Vec3::new(5.0, 30.0, 0.0), Vec3::new(38.0, 0.0, 0.0));
     for picks in [[leg, floor], [floor, leg]] {
         assert_area(&extended(&s, &picks, ExtendLimit::UpTo(&tool)).unwrap(), 1518.0);
+    }
+}
+
+/// A sheet drawn once and laid in several ways ([`lays`]).
+struct Lay {
+    /// Along −X of the plane rather than X: drawn mirrored, and so the other way round.
+    mirrored: bool,
+    plane: Plane,
+}
+
+/// As drawn, mirrored, turned by a quarter, and mirrored on a plane that leans every way.
+fn lays() -> [Lay; 4] {
+    let quarter = Plane { origin: Vec3::ZERO, x: Vec3::Y, y: Vec3::new(-1.0, 0.0, 0.0) };
+    let leaning = Plane::from_normal(Vec3::new(3.0, -2.0, 5.0), Vec3::new(1.0, 2.0, 3.0)).unwrap();
+    [(false, Plane::XY), (true, Plane::XY), (false, quarter), (true, leaning)].map(|(mirrored, plane)| Lay { mirrored, plane })
+}
+
+impl Lay {
+    fn flat(&self, [x, y]: [f64; 2]) -> [f64; 2] {
+        [if self.mirrored { -x } else { x }, y]
+    }
+
+    fn at(&self, p: [f64; 2]) -> Vec3 {
+        let [x, y] = self.flat(p);
+        self.plane.to_world(Vec2::new(x, y))
+    }
+
+    /// The sheet with corners at the first of each pair, the side on from it straight, or an arc through
+    /// the second.
+    fn sheet(&self, corners: &[([f64; 2], Option<[f64; 2]>)]) -> Body {
+        let segs = corners.iter().zip(corners.iter().cycle().skip(1)).map(|((a, through), (b, _))| match through {
+            Some(m) => arc_through(self.flat(*a), self.flat(*m), self.flat(*b)),
+            None => line(self.flat(*a), self.flat(*b)),
+        });
+        patch_region(&self.plane, &Region2 { outer: Loop2 { segs: segs.collect() }, holes: vec![] }).unwrap()
+    }
+
+    /// The plane square to the sheet through `at`, its normal along `normal` in the sheet.
+    fn target(&self, at: [f64; 2], normal: [f64; 2]) -> SplitTool<'static> {
+        let [x, y] = self.flat(normal);
+        SplitTool::Plane(Plane::from_normal(self.at(at), self.plane.dir_to_world(Vec2::new(x, y))).unwrap())
+    }
+}
+
+/// `corners` with straight sides between them.
+fn straight(corners: &[[f64; 2]]) -> Vec<([f64; 2], Option<[f64; 2]>)> {
+    corners.iter().map(|c| (*c, None)).collect()
+}
+
+/// The L of [`straight_ell`], 700 in area.
+const ELL: [[f64; 2]; 6] = [[0.0, 0.0], [40.0, 0.0], [40.0, 10.0], [20.0, 10.0], [20.0, 25.0], [0.0, 25.0]];
+
+/// The middle of the arc of radius 3 about `center` that rounds an inside corner below it, to the left
+/// (`sign` −1) or the right (1).
+fn round_middle(center: [f64; 2], sign: f64) -> [f64; 2] {
+    let off = 3.0 * FRAC_PI_4.det_sin();
+    [center[0] + sign * off, center[1] - off]
+}
+
+/// Two sides at one inside corner picked at once, in either order. The L's foot and wall up to y = 30 make
+/// the rectangle 40 by 30. Its foot's upper side and end up to x + y = 60 make the wall as drawn, 500, and
+/// the triangle (20, 0) (60, 0) (20, 40), 800: the plane is over the wall's top at x = 20, and the strip runs
+/// free from there. With the wall's top picked too it is the whole triangle, 60 by 60 halved.
+#[test]
+fn several_sides_at_an_inside_corner_extend_together_up_to_a_plane() {
+    let (step, end, top) = ([30.0, 10.0], [40.0, 5.0], [10.0, 25.0]);
+    for lay in lays() {
+        let s = lay.sheet(&straight(&ELL));
+        assert_flat_area(&s, 700.0);
+        let (level, across) = (lay.target([0.0, 30.0], [0.0, 1.0]), lay.target([60.0, 0.0], [1.0, 1.0]));
+        for (picks, tool, area, edges) in [
+            (vec![step, top], &level, 1200.0, 4),
+            (vec![top, step], &level, 1200.0, 4),
+            (vec![step, end], &across, 1300.0, 5),
+            (vec![end, step], &across, 1300.0, 5),
+            (vec![step, end, top], &across, 1800.0, 3),
+        ] {
+            let at: Vec<Vec3> = picks.iter().map(|p| lay.at(*p)).collect();
+            let out = extended(&s, &at, ExtendLimit::UpTo(tool)).unwrap_or_else(|e| panic!("{picks:?}: {e}"));
+            assert_flat_area(&out, area);
+            assert_eq!((out.face_count(), out.edge_count()), (1, edges), "{picks:?}");
+        }
+    }
+}
+
+/// The L with its foot's upper side dipping, the arc (40, 10)-(30, 8)-(20, 10) of radius 26 about (30, 34).
+/// Its middle is 2 lower than its ends, so up to y = 22 it has to move 14, and then its end is past the
+/// wall's top, 25: 13.85 is as far as the wall goes. The strip that stays ends on the wall at 22 all the
+/// same: 500 and 20 · 22, the wall over it still the edge it was. The slanted plane through (20, 22) falling
+/// 1 in 2 needs less: 840.
+#[test]
+fn a_side_that_dips_extends_up_to_a_plane_under_the_top_of_the_wall_beside_it() {
+    for lay in lays() {
+        let mut corners = straight(&ELL);
+        corners[2].1 = Some([30.0, 8.0]);
+        let s = lay.sheet(&corners);
+        let (at, wall) = ([lay.at([30.0, 8.0])], [[20.0, 10.0], [20.0, 25.0]].map(|p| lay.at(p)));
+        let out = extended(&s, &at, ExtendLimit::UpTo(&lay.target([20.0, 22.0], [0.0, 1.0]))).unwrap();
+        assert_area(&out, 940.0);
+        assert_eq!((out.face_count(), out.edge_count()), (1, 6));
+        let r = s.record();
+        let on = |v: u32| wall.iter().any(|p| Vec3::from(r.vertices[v as usize].point).dist(*p) < 1e-6);
+        let was = r.edges.iter().position(|e| e.vertices.iter().all(|v| on(*v))).unwrap();
+        let from = crate::history::EdgeOrigin::Edge { operand: 0, edge: was };
+        assert_eq!(out.history().unwrap().edges.iter().filter(|e| e.origins.contains(&from)).count(), 1);
+        assert_area(&extended(&s, &at, ExtendLimit::UpTo(&lay.target([20.0, 22.0], [0.5, 1.0]))).unwrap(), 840.0);
+    }
+}
+
+/// An inside corner rounded at 3 is filled where the side beside it moves farther than that, as it is where
+/// it moves less, and the side ends on the wall after the round. The L up to y = 22 and by 12 is 940 and up
+/// to the plane falling 1 in 2 from (20, 22) 840, as with its corner sharp. The U, both corners of its slot
+/// rounded, is filled up to y = 20: 40 · 25 less 20 · 5.
+#[test]
+fn a_side_beside_a_rounded_inside_corner_extends_past_the_round() {
+    let left = Some(round_middle([23.0, 13.0], -1.0));
+    let ell = [
+        ([0.0, 0.0], None),
+        ([40.0, 0.0], None),
+        ([40.0, 10.0], None),
+        ([23.0, 10.0], left),
+        ([20.0, 13.0], None),
+        ([20.0, 25.0], None),
+        ([0.0, 25.0], None),
+    ];
+    let slot = [
+        ([0.0, 0.0], None),
+        ([40.0, 0.0], None),
+        ([40.0, 25.0], None),
+        ([30.0, 25.0], None),
+        ([30.0, 13.0], Some(round_middle([27.0, 13.0], 1.0))),
+        ([27.0, 10.0], None),
+        ([13.0, 10.0], Some(round_middle([13.0, 13.0], -1.0))),
+        ([10.0, 13.0], None),
+        ([10.0, 25.0], None),
+        ([0.0, 25.0], None),
+    ];
+    for lay in lays() {
+        let (l, u) = (lay.sheet(&ell), lay.sheet(&slot));
+        let filled = 9.0 * (1.0 - FRAC_PI_4);
+        assert_area(&l, 700.0 + filled);
+        assert_area(&u, 700.0 + 2.0 * filled);
+        let (level, slanted) = (lay.target([20.0, 22.0], [0.0, 1.0]), lay.target([20.0, 22.0], [0.5, 1.0]));
+        let at = [lay.at([31.5, 10.0])];
+        for (limit, area) in [(ExtendLimit::UpTo(&level), 940.0), (ExtendLimit::UpTo(&slanted), 840.0), (ExtendLimit::Distance(12.0), 940.0)] {
+            let out = extended(&l, &at, limit).unwrap();
+            assert_area(&out, area);
+            assert_eq!((out.face_count(), out.edge_count()), (1, 6));
+        }
+        let over = lay.target([20.0, 20.0], [0.0, 1.0]);
+        for limit in [ExtendLimit::UpTo(&over), ExtendLimit::Distance(10.0)] {
+            let out = extended(&u, &[lay.at([20.0, 10.0])], limit).unwrap();
+            assert_area(&out, 900.0);
+            assert_eq!((out.face_count(), out.edge_count()), (1, 8));
+        }
+    }
+}
+
+/// A plane through (30, 11) rising 0.3 in 1 is over the L's step right of x = 26.67 and behind it left of
+/// there: refused, saying so.
+#[test]
+fn a_plane_partly_behind_the_picked_side_is_said_to_be() {
+    for lay in lays() {
+        let s = lay.sheet(&straight(&ELL));
+        let e = extended(&s, &[lay.at([30.0, 10.0])], ExtendLimit::UpTo(&lay.target([30.0, 11.0], [-0.3, 1.0])));
+        let e = e.map(|b| measure(&b).unwrap().area).unwrap_err().to_string();
+        assert!(e.contains("the target runs behind part of the picked edge"), "{e}");
     }
 }
