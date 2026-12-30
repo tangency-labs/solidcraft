@@ -28047,8 +28047,9 @@ fn feature_tools_with_constructor(
             if let Some(bi) = curved
                 && let Some(tb) = tst.bodies.get(bi)
             {
-                let m = tb.mesh();
-                let mut hs: Vec<f64> = m.positions.iter().map(|q| (*q - ss.plane.origin).dot(n) - off).collect();
+                // The target's exact box says how far it reaches: never short of the body, and the
+                // tool is cut back, so past it does no harm.
+                let mut hs: Vec<f64> = kernel::box_levels(&tb.body, &ss.plane)?.map(|level| level - off).to_vec();
                 // A flat face at a slant: where its plane, extended past the face, lies over the
                 // profiles too, so a profile that overhangs the face still reaches it.
                 if let Some(slope) = to_face.and_then(|face| slanted_plane(&tst, face, n)) {
