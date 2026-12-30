@@ -1300,6 +1300,28 @@ fn drawing_check_advises_of_an_unused_datum_and_a_useless_frame() {
     assert!(repeated["why"].as_str().unwrap().contains(&format!("frame {} (⏥ | 0.02)", decides.as_str().unwrap())), "{repeated}");
 }
 
+/// Where updates are deferred, a frame on a view that still shows the model as it was is advised of after
+/// its update (#36558). A datum no frame names is one whatever the view shows.
+#[test]
+fn a_useless_frame_on_a_held_view_is_advised_of_after_its_update() {
+    let (mut s, [front, _], [a, b]) = views_with_two_datums();
+    let [wider, _] = [0.1, 0.02].map(|mm| {
+        let flat = json!({"view": front, "controls": {"edge": [20, 0, 30]}, "at": [20, 45], "characteristic": "flatness", "tolerance_mm": mm});
+        run(&mut s, FRAME_ADD, flat)["frame"].clone()
+    });
+    let unused = advice_of("unused_datum", &[&a, &b]);
+    let both = [advice_of("repeated_control", &[&wider]), unused.clone()].concat();
+    run(&mut s, "drawing.set", json!({"updates": "deferred"}));
+    run(&mut s, "drawing.update", json!({}));
+    assert_eq!(drawing_advised(&mut s), both, "as drawn");
+    run(&mut s, "solid.box", json!({"corner": [100, 0, 0], "length": 10, "width": 10, "height": 10, "body_name": "Pad", "operation": "new"}));
+    let checked = run(&mut s, "drawing.check", json!({}));
+    assert_eq!(advised(&checked).iter().filter(|(kind, _)| kind == "repeated_control").count(), 0, "the view is out of date: {checked}");
+    assert!(checked["findings"].as_array().unwrap().iter().any(|f| f["kind"] == "out_of_date" && f["object"]["id"] == front), "{checked}");
+    run(&mut s, "drawing.update", json!({}));
+    assert_eq!(drawing_advised(&mut s), both, "drawn again");
+}
+
 /// A view of another configuration can give a face another tolerance (#36558): its frames are compared
 /// with those of its own configuration alone.
 #[test]
