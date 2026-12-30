@@ -2688,6 +2688,63 @@ fn equal_over_a_list_refuses_bad_lists_and_conflicts_without_changing_the_sketch
     assert_eq!(s.doc.to_json(), before);
 }
 
+fn line_and_semicircle() -> Session {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]]}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [20, 0], "through": [25, 5], "end": [30, 0]}));
+    s
+}
+
+/// #37699: the R5 semicircle's length is 5π mm, while its chord is already 10 mm.
+#[test]
+fn equal_matches_a_line_to_the_length_along_an_arc_in_either_order() {
+    let equal = crate::find_command("sketch.constraint.equal").unwrap();
+    let curve = |id: &str| crate::Sel::SketchCurve { id: id.into(), sketch: None };
+    for (a, b, expected) in [("l1", "a1", 5.0 * std::f64::consts::PI), ("a1", "l1", 10.0)] {
+        let mut s = line_and_semicircle();
+        let sid = s.active_sketch.unwrap();
+        run(&mut s, "sketch.constraint.fix", json!({"entity": b}));
+        s.selection = vec![curve(a), curve(b)];
+        let params = equal.for_selection(&s).unwrap();
+        assert_eq!(params, json!({"a": a, "b": b}));
+        let before = s.doc.to_json();
+        let made = run(&mut s, equal.id, params);
+        assert!(made["constraint"].is_string());
+        assert!((line_length(&s, "l1") - expected).abs() < 1e-6);
+        assert!((evaluated_arc_length(&s, sid, "a1") - expected).abs() < 1e-6);
+
+        let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        reopened.active_sketch = Some(sid);
+        run(&mut reopened, "sketch.constraint.fix", json!({"entity": b, "fixed": false}));
+        run(&mut reopened, "sketch.dimension", json!({"entities": ["l1"], "value": 12}));
+        assert!((evaluated_arc_length(&reopened, sid, "a1") - 12.0).abs() < 1e-6);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.to_json(), before);
+    }
+}
+
+#[test]
+fn equal_takes_a_line_and_an_arc_only_as_a_pair_and_keeps_round_radii_equal() {
+    let mut s = line_and_semicircle();
+    run(&mut s, "sketch.circle.center", json!({"center": [40, 0], "radius": 2}));
+    run(&mut s, "sketch.constraint.fix", json!({"entity": "a1"}));
+    let equal = crate::find_command("sketch.constraint.equal").unwrap();
+    let before = s.doc.to_json();
+    for ids in [vec!["l1", "c1"], vec!["a1", "c1", "l1"]] {
+        s.selection = ids.iter().map(|id| crate::Sel::SketchCurve { id: id.to_string(), sketch: None }).collect();
+        assert_eq!(equal.for_selection(&s), None);
+        assert!(s.execute(equal.id, &json!({"curves": ids})).is_err());
+        assert_eq!(s.doc.to_json(), before);
+    }
+    let out = run(&mut s, equal.id, json!({"curves": ["a1", "l1"]}));
+    assert_eq!(ids(&out["constraints"]).len(), 1);
+    assert!((line_length(&s, "l1") - 5.0 * std::f64::consts::PI).abs() < 1e-6);
+    let again = run(&mut s, equal.id, json!({"curves": ["l1", "a1"]}));
+    assert_eq!(again["constraints"], json!([]));
+    run(&mut s, equal.id, json!({"a": "a1", "b": "c1"}));
+    assert!((radius_of(&s, "c1") - 5.0).abs() < 1e-6);
+}
+
 /// Two ellipses, a circle, a line and two fit-point splines, for Equal (#24228).
 fn equal_kinds_sketch() -> Session {
     let mut s = new_sketch();
@@ -3414,6 +3471,22 @@ fn midpoint_holds_a_point_halfway_along_an_arc() {
         assert!((radius - 20.0).abs() < 1e-6, "form {form}: radius {radius}");
         assert!(m.dist(arc_middles(&sk, &arc).0) < 1e-5, "form {form}: still halfway along the arc: {m:?} (centre {centre:?})");
     }
+}
+
+#[test]
+fn moving_a_mirrored_fillet_with_a_midpoint_reaches_the_cursor() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [44.75, 0], [17.576789335255352, 30.65]]}));
+    run(&mut s, "sketch.constraint.fix", json!({"entity": "l1.start", "fixed": true}));
+    run(&mut s, "sketch.fillet", json!({"a": "l1", "b": "l2", "radius": 3.15}));
+    run(&mut s, "sketch.point", json!({"point": [41.6, 1.575], "id": "m", "connect": false}));
+    run(&mut s, "sketch.constraint.midpoint", json!({"point": "m", "line": "a1"}));
+    for (point, to) in [("l2.end", [-17.55, -28.16]), ("l2.end", [77.83, 18.1]), ("l1.end", [69.75, -6.72])] {
+        run(&mut s, "sketch.move_point", json!({"point": point, "to": to}));
+    }
+    let sk = sketch(&s);
+    let end = sk.point(sk.resolve_point("l1.end").unwrap()).unwrap();
+    assert!(end.dist(Vec2::new(69.75, -6.72)) < 1e-6, "{end:?}");
 }
 
 /// What MidPoint on an arc refuses: a circle, which has no middle, and one of the arc's own
