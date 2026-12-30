@@ -436,13 +436,31 @@ impl FilletSession<'_> {
                     Some(r) => r.iter().all(Option::is_none),
                     None => !edge_is_curved(k, &*self.objects.target, inputs.edge)?,
                 }
-                && sharp_far_edge(k, &*self.objects.target, inputs, &mut tangency)?;
-            let onto_edge_only = sharp && closed.is_some();
+                && sharp_far_edge(
+                    k,
+                    &*self.objects.target,
+                    inputs,
+                    &inputs.faces,
+                    &mut tangency,
+                )?;
+            let look = if sharp && closed.is_some() {
+                LookFor::EdgeOnly
+            } else {
+                LookFor::Any
+            };
+            let beside_rolled = match &closed {
+                Some(r) if !self.executive.classify_only && !inputs.not_circular => {
+                    self.onto_edge_beside_rolled(k, id, inputs, r, &mut tangency)?
+                }
+                _ => None,
+            };
             // (tangency-labs/solidcraft#42206) a chamfer that adds material, rolled over a convex
             // crease between flat faces, keeps its own flat, carried on to the faces it rolls
             // onto: the offsets that put its feet there ([`carried_flat_offsets`])
             let mut flat = None;
-            let mut rollovers = if let Some(rollovers) = closed.filter(|_| !sharp) {
+            let mut rollovers = if let Some(rollovers) = beside_rolled {
+                rollovers
+            } else if let Some(rollovers) = closed.filter(|_| !sharp) {
                 if inputs.chamfer {
                     let mut creased = false;
                     for (rail, rollover) in rollovers.iter().enumerate() {
@@ -508,7 +526,7 @@ impl FilletSession<'_> {
                 // (T-4583) a round of several whose rail lies past its face all along, over a
                 // smooth edge onto a face that no face at an open end of its edge meets: noted
                 // with the largest radius whose rail does not
-                if !lone && !onto_edge_only {
+                if !lone && look != LookFor::EdgeOnly {
                     if let Some(limit) = rolled_end_unbuilt(
                         k,
                         on,
@@ -538,7 +556,7 @@ impl FilletSession<'_> {
                     inputs,
                     &joints,
                     &mut kept,
-                    onto_edge_only,
+                    look,
                     alone,
                     &mut tangency,
                 )?;
@@ -574,6 +592,81 @@ impl FilletSession<'_> {
             }
         }
         Ok(())
+    }
+
+    /// Both sides of a round `id` whose closed form `closed` rolls one side over a smooth far
+    /// edge and leaves the other: the other rolled onto a sharp far edge of its face, where the
+    /// ball rests on that edge the whole length and is carried by both supports together
+    /// ([`rails_wholly_past`]). A boss's foot beside its own seam and a slot is one (SolidCraft
+    /// #41577): the ball rolls over the seam up the boss, and rests on the slot's edge. `None`
+    /// where the closed form rolls no side or both, the smooth edge is no seam of one surface
+    /// ([`rolls_over_own_seam`]), the other face has no such edge, or the ball is not carried so:
+    /// the closed form's one side then rolls alone. The round is lone or apart from the others:
+    /// only then has it a closed form.
+    ///
+    /// # Errors
+    /// Those of [`rolls_over_own_seam`], [`sharp_far_edge`] and [`rails_wholly_past`], and of the
+    /// body's copy.
+    fn onto_edge_beside_rolled(
+        &mut self,
+        k: &Kernel,
+        id: FilletSolverId,
+        inputs: &Inputs,
+        closed: &[Option<Rollover>; 2],
+        tangency: &mut Tangency,
+    ) -> Result<Option<[Option<Rollover>; 2]>> {
+        let [first, second] = inputs.faces;
+        let (own, rolled, other, side) = match closed {
+            [Some(rolled), None] => (first, rolled, second, 1),
+            [None, Some(rolled)] => (second, rolled, first, 0),
+            _ => return Ok(None),
+        };
+        if !rolls_over_own_seam(&*self.objects.target, own, rolled)?
+            || !sharp_far_edge(k, &*self.objects.target, inputs, &[other], tangency)?
+        {
+            return Ok(None);
+        }
+        // on a copy: the probe's tests build edge uses' UV trims
+        let mut copy = self.objects.target.clone_standing_for_self()?;
+        let Some(solver) = self
+            .objects
+            .solvers
+            .get_mut(id.0 as usize)
+            .and_then(Option::as_mut)
+        else {
+            return Err(defect(
+                "a rolling round's solver is not held by the session: it was read at the same \
+                 id at the start of the step",
+                SM_ERR,
+            ));
+        };
+        let alone = self.objects.past_walls != PastWalls::Withheld;
+        let (rolled, past_a_wall) = rails_wholly_past(
+            k,
+            &mut copy,
+            solver,
+            inputs,
+            &[],
+            &mut false,
+            LookFor::EdgeBesideRolled(side),
+            alone,
+            tangency,
+        )?;
+        let as_closed = rolled
+            .iter()
+            .zip(closed)
+            .all(|(now, was)| match (now, was) {
+                (Some(now), Some(was)) => !now.onto_edge && now.edge == was.edge,
+                (Some(now), None) => now.onto_edge,
+                (None, _) => false,
+            });
+        if !as_closed {
+            return Ok(None);
+        }
+        if past_a_wall {
+            self.objects.past_walls = PastWalls::Taken;
+        }
+        Ok(Some(rolled))
     }
 
     /// Whether the round `i` of a blend of several, of `ends` (each round's edge's vertices,
@@ -1594,7 +1687,13 @@ fn rolled_end_unbuilt(
     // a side so placed whose rail lies past its face all along the edge
     let saved = solver.base().clone();
     let off = ignored(sides_wholly_off(
-        k, target, solver, inputs, false, false, tangency,
+        k,
+        target,
+        solver,
+        inputs,
+        LookFor::Any,
+        false,
+        tangency,
     ));
     *solver.base_mut() = saved.clone();
     let Some(Some(sides)) = off? else {
@@ -1623,7 +1722,13 @@ fn rolled_end_unbuilt(
             seam_split: inputs.seam_split,
         };
         let off = ignored(sides_wholly_off(
-            k, target, solver, &trial, false, false, tangency,
+            k,
+            target,
+            solver,
+            &trial,
+            LookFor::Any,
+            false,
+            tangency,
         ));
         *solver.base_mut() = saved.clone();
         let rolls = matches!(off?, Some(Some(ref s)) if s.wholly_off.get(rail) == Some(&true));
@@ -1673,7 +1778,7 @@ fn rails_wholly_past(
     inputs: &Inputs,
     joints: &[VertexId],
     kept: &mut bool,
-    onto_edge_only: bool,
+    look: LookFor,
     alone: bool,
     tangency: &mut Tangency,
 ) -> Result<([Option<Rollover>; 2], bool)> {
@@ -1681,13 +1786,7 @@ fn rails_wholly_past(
     // the section solves set the solver's trace state: it is put back after the probe
     let saved = solver.base().clone();
     let probed = ignored(sides_wholly_off(
-        k,
-        target,
-        solver,
-        inputs,
-        onto_edge_only,
-        alone,
-        tangency,
+        k, target, solver, inputs, look, alone, tangency,
     ));
     *solver.base_mut() = saved.clone();
     let Some(Some(mut sides)) = probed? else {
@@ -1954,6 +2053,20 @@ fn rail_starts_at_a_joint(
 /// a rail's crossing with a side edge is solved (`calc_rail_x_edge`).
 const JOINT_STEPS: u32 = 10;
 
+/// Which rolls [`rails_wholly_past`] looks for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LookFor {
+    /// Over a smooth far edge where the face has one, else onto a sharp one.
+    Any,
+    /// Onto a sharp far edge only: a lone round the closed form leaves unrolled
+    /// ([`sharp_far_edge`]).
+    EdgeOnly,
+    /// Onto a sharp far edge only on this side (0 or 1), as [`Self::Any`] on the other, which
+    /// the closed form rolls over a smooth far edge
+    /// ([`FilletSession::onto_edge_beside_rolled`]).
+    EdgeBesideRolled(usize),
+}
+
 /// The sides of a round whose ball's contact lies off its face at every section, with each
 /// side's candidate edges to roll over.
 struct Sides {
@@ -1966,9 +2079,8 @@ struct Sides {
     candidates: [Vec<Rollover>; 2],
     /// Whether each side's contact lies off its face at every section.
     wholly_off: [bool; 2],
-    /// Whether only rolls onto an edge were looked for: a lone round the closed form leaves
-    /// unrolled, with a sharp far edge ([`sharp_far_edge`]).
-    onto_edge_only: bool,
+    /// Which rolls were looked for.
+    look: LookFor,
     /// Whether each side may roll onto a sharp far edge, so its contact is read past its
     /// base's domain ([`is_ball_at`]).
     onto: [bool; 2],
@@ -2042,7 +2154,33 @@ fn adds_past_crease(
     Ok(own_edge_concave(k, target, inputs)? && convex_far_edge(k, target, rollover.edge)?)
 }
 
-/// Whether a face of `inputs` has a sharp convex far edge the round may roll onto: a
+/// Whether the smooth far edge that `rolled` rolls over from `own` is a seam: the face beyond lies
+/// on the same plane or cylinder. There the ball touches what it would touch on one face not cut in
+/// two, so the round must come out as it does there. Over an edge onto another surface it is another
+/// round: the foot of a low step rolls on over the round at the step's top, and past the edge of the
+/// step's floor it is cut off there, not rested on that edge (SolidCraft
+/// `both_edges_of_a_low_step_are_rounded_where_the_rounds_meet`).
+///
+/// # Errors
+/// Those of [`support_of`].
+fn rolls_over_own_seam(target: &Brep, own: FaceId, rolled: &Rollover) -> Result<bool> {
+    let near = target.tolerance();
+    Ok(
+        match (support_of(target, own)?, support_of(target, rolled.face)?) {
+            (Some(Support::Plane(a, normal)), Some(Support::Plane(b, beyond))) => {
+                normal.cross(beyond).length() <= SAME_AXIS && (b - a).dot(normal).abs() <= near
+            }
+            (Some(Support::Cylinder(a, axis, r)), Some(Support::Cylinder(b, beyond, s))) => {
+                axis.cross(beyond).length() <= SAME_AXIS
+                    && (b - a).cross(axis).length() <= near
+                    && (r - s).abs() <= near
+            }
+            _ => false,
+        },
+    )
+}
+
+/// Whether one of `faces`, of `inputs`' two, has a sharp convex far edge the round may roll onto: a
 /// non-tangent edge with a face beyond, convex as seen from the round ([`convex_far_edge`]),
 /// for a concave round only.
 ///
@@ -2052,6 +2190,7 @@ fn sharp_far_edge(
     k: &Kernel,
     target: &Brep,
     inputs: &Inputs,
+    faces: &[FaceId],
     tangency: &mut Tangency,
 ) -> Result<bool> {
     // its tests build edge uses' UV trims, which a round that does not roll leaves as they were:
@@ -2060,7 +2199,7 @@ fn sharp_far_edge(
     if !own_edge_concave(k, target, inputs)? {
         return Ok(false);
     }
-    for &face in &inputs.faces {
+    for &face in faces {
         for e in face_p4::edges(target, face, None, false, None)? {
             if e == inputs.edge {
                 continue;
@@ -2095,7 +2234,7 @@ fn sides_wholly_off(
     target: &mut Brep,
     solver: &mut SolverObject,
     inputs: &Inputs,
-    onto_edge_only: bool,
+    look: LookFor,
     alone: bool,
     tangency: &mut Tangency,
 ) -> Result<Option<Sides>> {
@@ -2203,7 +2342,7 @@ fn sides_wholly_off(
     // crosses a tangent seam ([`crate::blend::contact_crossings`]) has a piece whose contact
     // lies past both (a cone a sliver wide, then one piece of a loft held as two, the contact
     // on the other). Only such a piece (`inputs.seam_split`)
-    if !onto_edge_only && inputs.seam_split {
+    if look != LookFor::EdgeOnly && inputs.seam_split {
         for ((found, &face), other) in candidates.iter_mut().zip(&inputs.faces).zip(others) {
             let first_hop: Vec<Rollover> = found.iter().copied().filter(|r| !r.onto_edge).collect();
             for hop in first_hop {
@@ -2244,8 +2383,8 @@ fn sides_wholly_off(
         }
     }
     // a face with a smooth far edge rolls over it; a sharp one is rolled onto only where it has none
-    for found in &mut candidates {
-        if onto_edge_only {
+    for (side, found) in candidates.iter_mut().enumerate() {
+        if look == LookFor::EdgeOnly || look == LookFor::EdgeBesideRolled(side) {
             found.retain(|r| r.onto_edge);
         } else if found.iter().any(|r| !r.onto_edge) {
             found.retain(|r| !r.onto_edge);
@@ -2261,7 +2400,7 @@ fn sides_wholly_off(
         .each_ref()
         .map(|found| found.iter().any(|r| r.onto_edge));
     let over_smooth = candidates.iter().flatten().any(|r| !r.onto_edge);
-    if onto_edge_only && k.fixes.fillet_trace_reaches_rails {
+    if look == LookFor::EdgeOnly && k.fixes.fillet_trace_reaches_rails {
         let on: &mut Brep = if over_smooth {
             &mut *target
         } else {
@@ -2409,7 +2548,7 @@ fn sides_wholly_off(
         ts,
         candidates,
         wholly_off,
-        onto_edge_only,
+        look,
         onto,
         past_a_wall,
     }))
@@ -2979,23 +3118,34 @@ fn carried_rolled(
     // ledge's sharp rim, a post's foot round too large for it is refused naming the size the
     // post's top allows. A ball rolled onto two edges at once keeps the tangency tolerance, as
     // before.
+    // Nor where the edge ends at an end of the round's own edge ([`ends_at_own_end`]): there the
+    // face between the two runs out to nothing, and the round before it on the chain, whose ball is
+    // still on that face, does not roll with it (#43614: the foot of a plate's slope that thins out
+    // where the plate's top meets the round top of a bar, 2 degrees short of the plate's top).
     // At the end of the fan where the ball touches the face it rolls off, a round along a lone edge
     // or on such a coaxial ledge has no margin (tangency-labs/solidcraft#41435): its contact lies off
     // that face, so it is on the edge however little it is past it. A margin there refused a ball
     // only just too large for the wall, and the caller then built the round on the wall carried on,
     // up to a ledge beside its edge.
     let one_edge = rollovers.iter().flatten().count() == 1;
-    let ledge = one_edge
-        && !sides.onto_edge_only
-        && slight
-        && rolls_off_coaxial_ledge(target, inputs, &rollovers)?;
-    let off_its_face = one_edge && (sides.onto_edge_only || ledge);
+    let onto_one_edge = rollovers.iter().flatten().filter(|r| r.onto_edge).count() == 1;
+    let past_its_face = match sides.look {
+        LookFor::EdgeOnly => one_edge,
+        // the closed form rolls the other side over a smooth edge, as if on one face (#41577)
+        LookFor::EdgeBesideRolled(_) => onto_one_edge,
+        LookFor::Any => false,
+    };
+    let edge_only = sides.look == LookFor::EdgeOnly;
+    let ledge =
+        one_edge && !edge_only && slight && rolls_off_coaxial_ledge(target, inputs, &rollovers)?;
+    let off_its_face = one_edge && (edge_only || ledge);
     let slight = slight
         && one_edge
-        && !sides.onto_edge_only
+        && !edge_only
         && rollovers.iter().flatten().any(|r| r.onto_edge)
+        && !ends_at_own_end(target, inputs, &rollovers)?
         && (ledge || !other_side_wholly_off(k, target, inputs, &rollovers, &rolled)?);
-    let fan_margin = if one_edge && (sides.onto_edge_only || slight) {
+    let fan_margin = if past_its_face || slight {
         inputs.tangency.min(ANG_TOL_RAD)
     } else {
         inputs.tangency
@@ -3126,6 +3276,29 @@ fn carried_rolled(
         }
     }
     Ok(true)
+}
+
+/// Whether a sharp edge `rollovers` rolls onto has a vertex of the round's own edge: the face
+/// between the two edges, narrower than the round all along, runs out to nothing there. A ledge
+/// beside the round has none (its edge runs on beside the round's). Told by the vertex, not by
+/// distance: where an imported body holds that corner as two vertices this is false, and the
+/// ball may hang past the face by the smaller margin.
+///
+/// # Errors
+/// Those of the vertex queries.
+fn ends_at_own_end(
+    target: &Brep,
+    inputs: &Inputs,
+    rollovers: &[Option<Rollover>; 2],
+) -> Result<bool> {
+    let own = edge::vertices(target, inputs.edge, None)?;
+    for rollover in rollovers.iter().flatten().filter(|r| r.onto_edge) {
+        let ends = edge::vertices(target, rollover.edge, None)?;
+        if ends.iter().flatten().any(|v| own.contains(&Some(*v))) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Whether a side `rollovers` leaves on its own face has its contact off that face at every one of
