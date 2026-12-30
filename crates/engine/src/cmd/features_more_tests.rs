@@ -11632,6 +11632,96 @@ fn a_loft_connector_turns_the_square_to_circle_walls_and_none_change_nothing() {
 }
 
 #[cfg(feature = "solidcore")]
+/// What feature `name` of `s` holds as the places of its first connector's points, as saved.
+fn connector_places(s: &Session, name: &str) -> Vec<Value> {
+    let kind = serde_json::to_value(&s.doc.find_feature(name).unwrap().kind).unwrap();
+    kind["connectors"][0]["points"].as_array().unwrap().iter().map(|point| point["at"].clone()).collect()
+}
+
+#[cfg(feature = "solidcore")]
+/// The issue's case (#44657): a connector's place given by a parameter. The loft is the one made with
+/// the number, for a solid and for a sheet, and after the parameter changes the one made with the new
+/// number. The text is kept by an edit of something else and by saving, and follows a new name of the parameter.
+#[test]
+fn a_loft_connector_follows_a_parameter() {
+    let at = |square: Value, circle: Value| json!({"name": "Walls", "connectors": [[{"curve": "s1", "at": square}, {"curve": "c", "at": circle}]]});
+    for cmd in ["solid.loft", "surface.loft"] {
+        let mut s = square_and_circle();
+        run(&mut s, "parameters.add", json!({"name": "share", "expression": "0.5"}));
+        let sizes: Vec<f64> = [0.5, 0.25].iter().map(|x| square_to_circle(&s, cmd, at(json!(x), json!(x / 2.0 + 0.625))).unwrap().0).collect();
+        assert!((sizes[0] - sizes[1]).abs() > 1e-3 * sizes[0], "{cmd}: {sizes:?}");
+        let size = |s: &Session| {
+            let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+            assert!(errors.is_empty(), "{cmd}: {errors:?}");
+            let m = solidcraft_kernel::measure(&s.model.state().body("Loft").unwrap().body).unwrap();
+            if cmd == "surface.loft" { m.area } else { m.volume }
+        };
+        let given = at(json!("share"), json!("share / 2 + 0.625"));
+        let shown = s.loft_handles(cmd, &square_to_circle_params(cmd, given.clone())).unwrap();
+        let by_number = s.loft_handles(cmd, &square_to_circle_params(cmd, at(json!(0.5), json!(0.875)))).unwrap();
+        assert_eq!(shown, by_number, "{cmd}");
+        run(&mut s, cmd, square_to_circle_params(cmd, given));
+        assert!((size(&s) - sizes[0]).abs() < 1e-9 * sizes[0], "{cmd}: {} vs {}", size(&s), sizes[0]);
+        run(&mut s, "parameters.change", json!({"name": "share", "expression": "0.25"}));
+        assert!((size(&s) - sizes[1]).abs() < 1e-9 * sizes[1], "{cmd}: {} vs {}", size(&s), sizes[1]);
+        // An edit that gives no connectors keeps the text.
+        let mut edit = square_to_circle_params(cmd, json!({}));
+        edit.as_object_mut().unwrap().remove("body_name");
+        run(&mut s, "timeline.redefine", json!({"feature": "Walls", "command": cmd, "params": edit}));
+        assert_eq!(connector_places(&s, "Walls"), [json!("share"), json!("share / 2 + 0.625")], "{cmd}");
+        let kind = serde_json::to_value(&s.doc.find_feature("Walls").unwrap().kind).unwrap();
+        let read: solidcraft_doc::FeatureKind = serde_json::from_value(kind).unwrap();
+        assert_eq!(read, s.doc.find_feature("Walls").unwrap().kind, "{cmd}");
+        run(&mut s, "parameters.rename", json!({"name": "share", "new_name": "part"}));
+        assert_eq!(connector_places(&s, "Walls"), [json!("part"), json!("part / 2 + 0.625")], "{cmd}");
+        assert!((size(&s) - sizes[1]).abs() < 1e-9 * sizes[1], "{cmd}: {}", size(&s));
+    }
+}
+
+#[cfg(feature = "solidcore")]
+/// A connector's place that comes out past the ends of its curve, or can't be worked out, is refused
+/// with the reason, when the loft is made and when a parameter changes.
+#[test]
+fn a_loft_connector_expression_off_its_curve_is_refused() {
+    let at = |square: Value| json!({"name": "Walls", "connectors": [[{"curve": "s1", "at": square}, {"curve": "c", "at": 0.875}]]});
+    for cmd in ["solid.loft", "surface.loft"] {
+        let mut s = square_and_circle();
+        run(&mut s, "parameters.add", json!({"name": "share", "expression": "0.5"}));
+        for (given, why) in [("share + 0.6", "from 0 to 1"), ("nothing", "nothing"), ("5 mm", "")] {
+            let e = square_to_circle(&s, cmd, at(json!(given))).unwrap_err();
+            assert!(e.contains(why), "{cmd} {given}: {e}");
+        }
+        for given in [json!(1.5), json!(""), json!(null)] {
+            let e = square_to_circle(&s, cmd, at(given.clone())).unwrap_err();
+            assert!(e.contains("needs `at`: a number from 0 to 1, or an expression"), "{cmd} {given}: {e}");
+        }
+        run(&mut s, cmd, square_to_circle_params(cmd, at(json!("share"))));
+        // The change may be refused or leave the loft failed: either way the reason is given.
+        let refused = s.execute("parameters.change", &json!({"name": "share", "expression": "1.5"})).err().map(|e| e.to_string());
+        let failed = s.model.results.iter().filter_map(|r| r.error.as_ref()).map(ToString::to_string);
+        assert!(refused.into_iter().chain(failed).any(|e| e.contains("from 0 to 1")), "{cmd}");
+    }
+}
+
+#[cfg(feature = "solidcore")]
+/// Breaking a curve keeps a connector's point where it is (#16528). A place given by an expression
+/// was a share of the whole curve, so the point that has to move is a number from then on; one on
+/// a curve that isn't cut keeps its text.
+#[test]
+fn a_break_leaves_a_number_only_on_the_curve_it_cuts() {
+    let mut s = square_and_circle();
+    run(&mut s, "parameters.add", json!({"name": "share", "expression": "0.5"}));
+    let given = json!({"name": "Walls", "connectors": [[{"curve": "s1", "at": "share"}, {"curve": "c", "at": "share + 0.375"}]]});
+    run(&mut s, "solid.loft", square_to_circle_params("solid.loft", given));
+    run(&mut s, "sketch.edit", json!({"sketch": "Square"}));
+    run(&mut s, "sketch.break", json!({"curve": "s1", "points": [[6, -10]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let places = connector_places(&s, "Walls");
+    assert!((places[0].as_f64().unwrap() - 0.625).abs() < 1e-6, "{places:?}");
+    assert_eq!(places[1], json!("share + 0.375"));
+}
+
+#[cfg(feature = "solidcore")]
 /// One of the four ruled patches of an oloid (#30146): R = 30, circle 1 about (-R/2, 0, 0) in the
 /// XZ plane, circle 2 about (R/2, 0, 0) in the XY plane. The patch is ruled between the arc of
 /// circle 1 from t = 60 to 180 degrees and the arc of circle 2 from s = 0 to 120 degrees; its
