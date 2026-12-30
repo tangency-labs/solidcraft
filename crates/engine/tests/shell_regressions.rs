@@ -1416,6 +1416,8 @@ fn a_shell_grown_outward_opens_a_face_that_runs_smoothly_into_its_neighbours() {
                 let shell = json!({"faces": faces, "thickness": t, "direction": direction});
                 run(&mut s, "solid.shell", shell);
                 sound(&s);
+                let said = s.model.results.last().unwrap().warning.clone().unwrap_or_default();
+                assert!(!said.contains("over the opening"), "{size} mm {direction}, two ends {two_ends}, top {top}: {said}");
                 let half_disc = |r: f64| PI / 2.0 * r * r;
                 // the end not picked: rounded, or flat
                 let far = |d: f64| if two_ends { half_disc(r + d) } else { d * 2.0 * (r + d) };

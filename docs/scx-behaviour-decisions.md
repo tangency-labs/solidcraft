@@ -1915,9 +1915,10 @@ Each entry says:
 - **SolidCraft on solidcore:** the opened round face grows with the walls beside it, and the hollow is cut through it. A block with a rounded end (36 + 10.8 x 21.6 x 12 mm), 2 mm outward with that end open, is 7486.5666 mm³.
 - **Now:** the opened face stays where it was, as a flat one does, and the walls beside it stop at its edges at their full thickness: 6966.4707 mm³.
 - **Both sides:** solidcore refuses it, as a wall would close the opening. Here the hollow runs on to the opened face, so it is open and built: 6158.7706 mm³ for the same block.
+- **Where a wall still runs on over the opening** (a round opened on a small part, a plate opened round a boss with a rounded foot): the Shell builds the body as before and warns with the place, main's note of #42675. Main ends such a wall in a step where it can; that comes when this branch takes main at a newer commit.
 - **Existing designs:** a body saved the other way opens as saved, with the message that it came out differently, and Undo shows the rebuilt one.
 - **Decided:** Brett, 2026-12-28 (dashboard D195, "old", after seeing pictures of both).
-- **Tests:** engine `a_shell_grown_outward_opens_a_face_that_runs_smoothly_into_its_neighbours`, `a_shell_whose_opened_round_end_grew_says_so_when_opened`.
+- **Tests:** engine `a_shell_grown_outward_opens_a_face_that_runs_smoothly_into_its_neighbours`, `a_shell_whose_opened_round_end_grew_says_so_when_opened`, `metal_left_over_an_opening_is_said`, `metal_over_an_opening_is_never_silent`.
 
 ### 225. A chamfer that would come out at another size than asked is refused (#41301, scx PF11621)
 - **SolidCraft on solidcore:** refuses a chamfer longer than the round face beside its edge since #41494; before, it came out far too large with no message.
