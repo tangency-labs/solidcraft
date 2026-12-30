@@ -1,6 +1,5 @@
 //! Choice elements for dense cards; see `docs/ui-kit.md` for tokens and usage.
 use super::{
-    fields::dropdown,
     layout::{label, section},
     metrics::*,
     text::paint_text,
@@ -84,18 +83,25 @@ pub fn segmented(ui: &mut Ui, selected: &mut usize, options: &[&str], config: Se
         .iter()
         .map(|option| ui.painter().layout_no_wrap((*option).to_owned(), crate::type_face::semibold(font_size), t.form_ink).size().x)
         .fold(0.0, f32::max);
-    let need = if intrinsic { total } else { (widest + 2.0 * t.space_8) * options.len() as f32 };
+    // Equal segments need the room of the widest, segments as wide as their own words that of them
+    // all. Proportional ones shrink together, for as long as each word still fits its segment.
+    let need = if intrinsic {
+        total
+    } else if proportional {
+        total * natural.iter().map(|width| 1.0 - t.space_16 / width.max(t.space_16)).fold(0.0, f32::max)
+    } else {
+        (widest + 2.0 * t.space_8) * options.len() as f32
+    };
     if enabled.is_empty()
         && disabled.is_empty()
         && disabled_reasons.is_empty()
-        && !proportional
         && !compact
         && !super::fits_steadily(ui, label(ui), need, segment_width * options.len() as f32)
     {
         let before = *selected;
         let id = format!("segments_fallback_{}", label(ui));
-        dropdown(ui, &id, selected, options);
-        return *selected != before;
+        let picked = super::fields::dropdown_in_place_of_segments(ui, &id, selected, options, targets);
+        return picked || *selected != before;
     }
     let desired = if intrinsic { total.min(dimension(ui.available_width())) } else { dimension(ui.available_width()) };
     let (rect, response) = ui.allocate_exact_size(
@@ -454,44 +460,39 @@ pub fn form_checkbox_with_help(ui: &mut egui::Ui, label: &str, on: bool, help: O
 
 fn checkbox_response(ui: &mut egui::Ui, label: &str, on: bool, help: Option<&str>, width: f32) -> (egui::Rect, egui::Response) {
     let t = Tokens::get();
-    let (rect, response) = ui.allocate_exact_size(vec2(width, t.control_height), egui::Sense::click());
+    // A label longer than the row wraps and the row grows: a long translation is read whole.
+    let label = solidcraft_ui_text::tr_label(label);
+    let text_width = (width - t.space_14 - t.space_6).max(0.0);
+    let galley = ui.painter().layout(label.to_owned(), egui::FontId::proportional(t.font_label), t.form_ink, text_width);
+    let (rect, response) = ui.allocate_exact_size(vec2(width, t.control_height.max(galley.size().y)), egui::Sense::click());
     let square = super::checks::box_at(ui, egui::pos2(rect.right() - t.space_14 / 2.0, rect.center().y));
     if response.hovered() || response.has_focus() {
         ui.painter().rect_filled(rect, t.control_radius, t.hover);
     }
     super::checks::paint_box(ui, square, &response, on, false);
-    let label = solidcraft_ui_text::tr_label(label);
     let painter = ui
         .painter()
         .with_clip_rect(ui.clip_rect().intersect(egui::Rect::from_min_max(rect.min, egui::pos2(square.left() - t.space_6, rect.bottom()))));
-    painter.text(rect.left_center(), egui::Align2::LEFT_CENTER, label, egui::FontId::proportional(t.font_label), t.form_ink);
+    painter.galley(egui::Align2::LEFT_CENTER.anchor_size(rect.left_center(), galley.size()).min, galley, t.form_ink);
     response.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), on, label));
     (rect, response.backing_on_hover_text(help.unwrap_or(label)))
 }
 
-/// The host's text for [`text_emphasis`]: the two style names, and why Bold is off.
+/// The host's text for [`text_emphasis`]: the two style names.
 pub struct EmphasisLabels<'a> {
     pub bold: &'a str,
     pub italic: &'a str,
-    pub no_bold: &'a str,
 }
 
 /// Compact bold/italic toggles for text. Tokens: scope font/control tokens.
 /// The glyphs keep the familiar B/I treatment; accessible names are the host's style names.
-pub fn text_emphasis(ui: &mut Ui, bold: &mut bool, italic: &mut bool, bold_enabled: bool, labels: &EmphasisLabels<'_>) {
+pub fn text_emphasis(ui: &mut Ui, bold: &mut bool, italic: &mut bool, labels: &EmphasisLabels<'_>) {
     use crate::type_face::RichTextExt as _;
-    for (key, text, value, label, enabled) in [
-        ("Bold", egui::RichText::new("B").semibold(), bold, labels.bold, bold_enabled),
-        ("Italic", egui::RichText::new("I").italics(), italic, labels.italic, true),
-    ] {
-        if !enabled {
-            *value = false;
-        }
-        let mut response = ui.add_enabled_ui(enabled, |ui| ui.toggle_value(value, text).backing_on_hover_text(label)).inner;
-        if !enabled {
-            response = response.backing_on_disabled_hover_text(labels.no_bold);
-        }
-        response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled() && enabled, *value, label));
+    for (key, text, value, label) in
+        [("Bold", egui::RichText::new("B").semibold(), bold, labels.bold), ("Italic", egui::RichText::new("I").italics(), italic, labels.italic)]
+    {
+        let response = ui.toggle_value(value, text).backing_on_hover_text(label);
+        response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), *value, label));
         solidcraft_ui_registry::publish_target_as(&format!("dialog:{key}"), &format!("dialog:emphasis:{key}"), response.rect);
     }
 }
@@ -1077,12 +1078,12 @@ pub fn popup_list_with_icons(
     chosen
 }
 
-/// Compact draggable library thumbnail, retaining the caller's distinct payload type.
-/// Tokens: space_16, radius_sm, border.
+/// Draggable library thumbnail, wide enough to tell similar colours apart, retaining the caller's
+/// distinct payload type. Tokens: space_16, radius_sm, border.
 pub fn color_thumbnail<T: Send + Sync + 'static>(ui: &mut Ui, id: egui::Id, color: egui::Color32, tip: &str, payload: T) -> egui::Response {
     let t = Tokens::get();
     ui.dnd_drag_source(id, payload, |ui| {
-        let (rect, _) = ui.allocate_exact_size(vec2(t.space_16, t.space_16), egui::Sense::hover());
+        let (rect, _) = ui.allocate_exact_size(vec2(t.space_16 * 2.0, super::row_height() - t.space_2), egui::Sense::hover());
         ui.painter().rect(rect, t.radius_sm, color, t.control_border_stroke(t.border), egui::StrokeKind::Inside);
     })
     .response

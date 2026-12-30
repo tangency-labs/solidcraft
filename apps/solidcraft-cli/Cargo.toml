@@ -37,6 +37,9 @@ raytrace-cpu = ["solidcraft-engine/raytrace-cpu"]
 # The probe kernel (crates/kernel-probe) compiled in, chosen with SOLIDCRAFT_KERNEL=probe: for
 # testing the kernel layer's seam only, never in a release build.
 kernel-probe = ["dep:solidcraft-kernel-probe"]
+# The scx kernel (crates/kernel-scx) compiled in, chosen with SOLIDCRAFT_KERNEL=scx: work in
+# progress (#42580), never in a release build.
+kernel-scx = ["dep:solidcraft-kernel-scx"]
 # The loopback kernel compiled in, chosen with SOLIDCRAFT_KERNEL=loopback (`cargo xtask
 # kernel-cases --kernel loopback --cli <a build with this>`, the naming corpus on the loopback):
 # for measurement only, never in a release build. `--features solidcraft-kernel/backend-loopback`
@@ -64,15 +67,20 @@ solidcore-attempts = ["solidcraft-engine/solidcore-attempts"]
 # det: the transcendental functions, the same bits on every platform (#13866).
 cad-geom = { workspace = true }
 cad-values = { workspace = true }
+solidcraft-design-preview = { workspace = true }
 solidcraft-viewport-gpu = { workspace = true }
 solidcraft-viewport = { workspace = true }
-solidcraft-engine = { workspace = true }
+# plugins: local sessions (`--plugins-dir`, plugin.install, importers) and headless MCP run plugins (the workspace
+# dependency leaves them off, #34335).
+solidcraft-engine = { workspace = true, features = ["plugins"] }
 solidcraft-engine-app = { workspace = true }
 solidcraft-exchange = { workspace = true }
 solidcraft-gpu = { workspace = true }
 solidcraft-mcp = { workspace = true }
 solidcraft-kernel-probe = { workspace = true, optional = true }
+solidcraft-kernel-scx = { workspace = true, optional = true }
 log = { workspace = true }
+png = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 
@@ -81,12 +89,18 @@ serde_json = { workspace = true }
 [target.'cfg(windows)'.dependencies]
 signal-hook = { workspace = true, default-features = false }
 
+[build-dependencies]
+# The model cache's key (evaluation_source.rs).
+sha2 = { workspace = true }
+
 [dev-dependencies]
 # Every command family installed when a test binary loads (engine-app's `test-support`), so no
 # test has to call solidcraft_engine_app::install() itself.
 solidcraft-engine-app = { workspace = true, features = ["test-support"] }
 # Snapshot tests decode the pictures to compare them with a tolerance.
 image = { workspace = true }
+# Evaluation-source digest unit tests (evaluation_source.rs).
+sha2 = { workspace = true }
 # Tests measure meshes at their own tolerances.
 solidcraft-kernel = { workspace = true }
 wat = { workspace = true }

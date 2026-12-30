@@ -41,6 +41,7 @@ impl Walk for u64 {}
 impl Walk for i8 {}
 impl Walk for f64 {}
 impl Walk for usize {}
+impl Walk for cad_values::Region2 {}
 impl Walk for crate::PatternAddress {
     fn walk_refs<'a>(&'a self, visit: &mut dyn FnMut(RefItem<'a>)) {
         if let Self::Steps(steps) = self {
@@ -114,13 +115,25 @@ impl<T: Walk> Walk for Box<T> {
 impl Walk for ProfileSel {}
 impl Walk for std::collections::BTreeMap<String, String> {}
 impl Walk for std::collections::BTreeMap<String, f64> {}
+impl Walk for std::collections::BTreeMap<String, u64> {}
 impl Walk for crate::frame::Anchor {}
 impl Walk for crate::frame::UpAxis {}
 impl Walk for crate::frame::CornerType {}
 impl Walk for crate::frame::Side {}
 impl Walk for crate::frame::TrimEnd {}
 impl Walk for crate::frame_cope::End {}
-impl Walk for solidcraft_sketch::Sketch {}
+impl Walk for solidcraft_sketch::Sketch {
+    fn walk_geometry<'a>(&'a self, f: &mut dyn FnMut(GeoItem<'a>)) {
+        if let Some(delta) = &self.plane_translation {
+            f(Geo::Dir(delta));
+        }
+    }
+    fn walk_geometry_mut<'a>(&'a mut self, f: &mut dyn FnMut(GeoItemMut<'a>)) {
+        if let Some(delta) = &mut self.plane_translation {
+            f(Geo::Dir(delta));
+        }
+    }
+}
 impl Walk for solidcraft_sketch::PatternAlignment {}
 impl Walk for solidcraft_kernel::StepNode {}
 // An import kept as records holds no expressions, references or names to walk.
@@ -146,6 +159,7 @@ impl Walk for crate::document::FilletFit {}
 impl Walk for crate::document::FilletCorner {}
 impl Walk for crate::document::FilletTurn {}
 impl Walk for crate::document::FilletOverflow {}
+impl Walk for crate::SavedRadii {}
 impl Walk for crate::document::ChamferCorner {}
 impl Walk for crate::document::ChamferMeasure {}
 impl Walk for crate::dogbone::DogboneStyle {}
@@ -174,10 +188,14 @@ impl Walk for crate::document::SharedNet {}
 // Its displacement vectors are [f64; 3], not walked: `FeatureKind::transform_geometry` turns them.
 impl Walk for crate::document::EditField {}
 impl Walk for crate::document::EditFaceBase {}
+// A point's index in the net and its weight: a frame change leaves both.
+impl Walk for crate::document::DrivenPoint {}
 impl Walk for crate::document::SplitSheet {}
 impl Walk for crate::document::RuledMode {}
 impl Walk for crate::document::RuledCorners {}
 impl Walk for crate::document::FilletTrim {}
+impl Walk for crate::document::ChamferReference {}
+impl Walk for crate::document::SurfaceFilletType {}
 impl Walk for crate::document::ExtrudeConvention {}
 impl Walk for crate::document::FoldSide {}
 impl Walk for crate::document::OffsetEdges {}
@@ -517,6 +535,19 @@ impl Walk for PlaneRef {
                 // A plane seen from behind keeps its base's expressions (a sketch made with
                 // `flip` on an offset plane did not follow the offset's parameter).
                 PlaneRef::Flipped { base, .. } | PlaneRef::ThroughPoint { base, .. } => p = base,
+                PlaneRef::Attached { base, attachment } => {
+                    if let Some(values) = &attachment.offset {
+                        for (label, e) in ["Offset X", "Offset Y", "Offset Z"].into_iter().zip(values) {
+                            f((label, e, Kind::Length, ExprRole::Input));
+                        }
+                    }
+                    if let Some(values) = &attachment.rotation {
+                        for (label, e) in ["Rotation X", "Rotation Y", "Rotation Z"].into_iter().zip(values) {
+                            f((label, e, Kind::Angle, ExprRole::Input));
+                        }
+                    }
+                    p = base;
+                }
                 PlaneRef::Placed { origin, .. } => {
                     for (label, e) in ["X", "Y", "Z"].into_iter().zip(origin) {
                         f((label, e, Kind::Length, ExprRole::Placement));
@@ -547,6 +578,19 @@ impl Walk for PlaneRef {
                 // A plane seen from behind keeps its base's expressions (a sketch made with
                 // `flip` on an offset plane did not follow the offset's parameter).
                 PlaneRef::Flipped { base, .. } | PlaneRef::ThroughPoint { base, .. } => p = base,
+                PlaneRef::Attached { base, attachment } => {
+                    if let Some(values) = &mut attachment.offset {
+                        for (label, e) in ["Offset X", "Offset Y", "Offset Z"].into_iter().zip(values) {
+                            f((label, e, Kind::Length, ExprRole::Input));
+                        }
+                    }
+                    if let Some(values) = &mut attachment.rotation {
+                        for (label, e) in ["Rotation X", "Rotation Y", "Rotation Z"].into_iter().zip(values) {
+                            f((label, e, Kind::Angle, ExprRole::Input));
+                        }
+                    }
+                    p = base;
+                }
                 PlaneRef::Placed { origin, .. } => {
                     for (label, e) in ["X", "Y", "Z"].into_iter().zip(origin) {
                         f((label, e, Kind::Length, ExprRole::Placement));
@@ -579,6 +623,12 @@ impl PlaneRef {
         match self {
             Self::Construction { feature, .. } => f(Ref::Feature(feature)),
             Self::Offset { base, .. } | Self::Flipped { base, .. } => base.walk_feature_refs(f, depth + 1),
+            Self::Attached { base, attachment } => {
+                base.walk_feature_refs(f, depth + 1);
+                for point in attachment.refs() {
+                    point.walk_feature_refs(f, depth + 1);
+                }
+            }
             Self::ThroughPoint { base, point } => {
                 base.walk_feature_refs(f, depth + 1);
                 point.walk_feature_refs(f, depth + 1);
@@ -624,6 +674,12 @@ impl PlaneRef {
         match self {
             Self::Construction { feature, .. } => f(Ref::Feature(feature)),
             Self::Offset { base, .. } | Self::Flipped { base, .. } => base.walk_feature_refs_mut(f, depth + 1),
+            Self::Attached { base, attachment } => {
+                base.walk_feature_refs_mut(f, depth + 1);
+                for point in attachment.refs_mut() {
+                    point.walk_feature_refs_mut(f, depth + 1);
+                }
+            }
             Self::ThroughPoint { base, point } => {
                 base.walk_feature_refs_mut(f, depth + 1);
                 point.walk_feature_refs_mut(f, depth + 1);
@@ -722,6 +778,7 @@ impl PlaneRef {
         let geo = |g: &GeoRef| g.picks_named(sketch, face, depth + 1);
         match self {
             Self::Offset { base, .. } | Self::Flipped { base, .. } => base.picks_named(sketch, face, depth + 1),
+            Self::Attached { base, attachment } => base.picks_named(sketch, face, depth + 1) || attachment.refs().any(geo),
             Self::ThroughPoint { base, point } => base.picks_named(sketch, face, depth + 1) || geo(point),
             Self::AtAngle { base, line, pivot, .. } => {
                 base.picks_named(sketch, face, depth + 1) || line.as_deref().into_iter().chain(pivot.as_deref()).any(geo)

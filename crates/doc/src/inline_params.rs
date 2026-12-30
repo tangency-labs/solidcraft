@@ -157,6 +157,9 @@ impl Document {
                         found.take(e, Reads::Typed(Kind::Length));
                     }
                 }
+                for e in sketch.groups.iter_mut().flat_map(|g| g.patterns.iter_mut()).flat_map(|gp| gp.expressions_mut()) {
+                    found.take(e, Reads::Typed(Kind::Length));
+                }
                 for link in &mut sketch.links {
                     if let solidcraft_sketch::LinkSource::Text { exprs, .. } = &mut link.source {
                         for e in [&mut exprs.x, &mut exprs.y, &mut exprs.height, &mut exprs.letter_spacing].into_iter().flatten() {

@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use solidcore::Vec3;
 
 use super::edges::QUARTER_TURN;
-use super::size::{SizeAt, Turn};
+use super::size::{Rules, SizeAt, Turn};
 use spade::handles::FixedVertexHandle;
 use spade::{
     AngleLimit, ConstrainedDelaunayTriangulation, Intersection, LineIntersectionIterator, Point2, PositionInTriangulation, RefinementParameters,
@@ -63,7 +63,24 @@ pub(crate) struct Sag<'a> {
     pub turn: Option<Turn>,
     /// Scale of u and v in the triangulation (the surface's mean |S_u|, |S_v|).
     pub scale: [f64; 2],
+    /// Where on a side between two parameter points, given with its ends in 3D, the surface lies
+    /// off it by more than the tolerance though its middle does not ([`super::knots`]), on the mesh
+    /// path.
+    pub strays: Option<Strays<'a>>,
+    /// The box `tol` and `turn` hold in, and what holds outside it ([`Rules::at`]).
+    pub focus: Option<super::size::Focus>,
 }
+
+impl Sag<'_> {
+    /// The rules of the size of the triangles, as [`Rules`] by place.
+    fn rules(&self) -> Rules {
+        Rules { tol: self.tol, max_len: self.h, turn: self.turn, focus: self.focus }
+    }
+}
+
+/// What [`Sag::strays`] asks of a side: its ends' parameters and its ends in 3D, for the
+/// parameters of the surface's farthest point.
+pub(crate) type Strays<'a> = &'a dyn Fn([[f64; 2]; 2], [Vec3; 2]) -> Option<[f64; 2]>;
 
 /// How to fill the inside of the loops.
 pub(crate) struct Fill<'a> {
@@ -1368,7 +1385,8 @@ pub(crate) fn band(
 /// the tolerance from the triangle or whose corner normals turn more than the facet angle, and
 /// under the middle of every non-constraint side that sags more than the tolerance or is
 /// longer than [`LONG`] times `h` (or than the size function `size_at` asks at its middle, where
-/// it asks for less), until none does or `budget` points were added. Returns the points added,
+/// it asks for less), and under the farthest point of one that strays elsewhere ([`Sag::strays`]),
+/// until none does or `budget` points were added. Returns the points added,
 /// and whether it settled: a round found nothing to add (not stopped by its budget or rounds).
 /// `slits`: constraint sides the loops run along both ways, inside the region on both sides.
 fn refine_sag(
@@ -1385,15 +1403,22 @@ fn refine_sag(
     // Triangles that already passed all sag/turn/length checks in an earlier round need not be
     // re-evaluated while unchanged (spade keeps vertex handles and constraint edges fixed).
     let mut passed: crate::hash::BitsSet<[usize; 3]> = crate::hash::BitsSet::default();
-    // Non-constraint edge midpoint split decisions cached by sorted vertex handle pair, so each
+    // Non-constraint edge split decisions (where to split it, if anywhere) cached by sorted vertex handle pair, so each
     // shared interior edge is evaluated once across both adjacent triangles and across rounds.
-    let mut edge_split: crate::hash::BitsMap<(usize, usize), bool> =
+    let mut edge_split: crate::hash::BitsMap<(usize, usize), Option<Point2<f64>>> =
         crate::hash::BitsMap::default();
-    // The widest turn between two corner normals.
-    let spread = |n: [Option<Vec3>; 3]| match n {
+    // The widest turn between two corner normals, over the sides that are not the boundary's
+    // (`boundary`, per side a–b, b–c, c–a). The turn along a boundary side is the edge's own
+    // sampling's to keep (a crowded face's edges are sampled at a coarser angle on purpose):
+    // no point inside the face changes it, so a triangle on a boundary side that turns past the
+    // facet angle was split again and again toward that side, up to the face's whole budget,
+    // leaving slivers standing across it (a ball screw's crest, 20 000 points; #33085).
+    let spread = |n: [Option<Vec3>; 3], boundary: [bool; 3]| match n {
         [Some(a), Some(b), Some(c)] => [(a, b), (b, c), (c, a)]
             .iter()
-            .map(|(x, y)| det::acos(x.dot(*y).clamp(-1.0, 1.0)))
+            .zip(boundary)
+            .filter(|(_, on)| !on)
+            .map(|((x, y), _)| det::acos(x.dot(*y).clamp(-1.0, 1.0)))
             .fold(0.0, f64::max),
         _ => 0.0,
     };
@@ -1439,7 +1464,9 @@ fn refine_sag(
                 let uv = from(q);
                 (sag.eval)(uv[0], uv[1]).map_or(0.0, |(s, _)| s.dist(chord))
             };
-            let off = |q: Point2<f64>, chord: Vec3| gap(q, chord) > sag.tol;
+            let rules = sag.rules();
+            let off = |q: Point2<f64>, [x, y]: [Vec3; 2]| gap(q, (x + y) * 0.5) > rules.along(x, y).tol;
+            let Rules { tol, turn, .. } = rules.over([a, b, d]);
             let (middle, folds) = {
                 let uv = from(c);
                 match (sag.eval)(uv[0], uv[1]) {
@@ -1457,11 +1484,10 @@ fn refine_sag(
             // the surface under them is the far side of the cylinder, a diameter off. With a
             // tolerance under the diameter that sag split them; at or past it (a 16 mm chord on a
             // 16 mm rod, #26953) nothing did, and the face's triangles had no area.
-            if middle > sag.tol
+            if middle > tol
                 || folds
-                || sag
-                    .turn
-                    .is_some_and(|t| t.exceeds(spread([na, nb, nd]), middle))
+                || turn
+                    .is_some_and(|t| t.exceeds(spread([na, nb, nd], face.adjacent_edges().map(|e| e.is_constraint_edge())), middle))
             {
                 // A triangle's centroid is inside it, but for a sliver whose corners lie on one line
                 // to rounding: an ear on consecutive boundary nodes of a nearly straight stretch. Its
@@ -1501,12 +1527,17 @@ fn refine_sag(
                 let ekey = (u.min(v), u.max(v));
                 let [p, q] = e.positions();
                 let m = Point2::new(0.5 * (p.x + q.x), 0.5 * (p.y + q.y));
-                let needs = *edge_split.entry(ekey).or_insert_with(|| {
-                    pa.dist(pb) > LONG * super::size::local(sag.h, size_at, (pa + pb) * 0.5)
-                        || off(m, (pa + pb) * 0.5)
+                let split = *edge_split.entry(ekey).or_insert_with(|| {
+                    if pa.dist(pb) > LONG * super::size::local(sag.h, size_at, (pa + pb) * 0.5)
+                        || off(m, [pa, pb])
+                    {
+                        return Some(m);
+                    }
+                    let far = sag.strays.and_then(|strays| strays([from(p), from(q)], [pa, pb]))?;
+                    Some(Point2::new(far[0] * sag.scale[0], far[1] * sag.scale[1]))
                 });
-                if needs {
-                    todo.push((spade::mitigate_underflow(m), false));
+                if let Some(at) = split {
+                    todo.push((spade::mitigate_underflow(at), false));
                     any_edge_split = true;
                 }
             }
@@ -1917,6 +1948,8 @@ mod tests {
                     h: 0.1,
                     turn: None,
                     scale: [2.0, 1.0],
+                    strays: None,
+                    focus: None,
                 },
                 2000,
             ));
@@ -2232,6 +2265,8 @@ mod tests {
             h: 10.0,
             turn: None,
             scale: [1.0, 1.0],
+            strays: None,
+            focus: None,
         };
         let Some((extra, tris)) = triangulate(
             &b,

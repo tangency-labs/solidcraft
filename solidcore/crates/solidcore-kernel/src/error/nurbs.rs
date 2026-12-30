@@ -19,7 +19,7 @@
 //! | [`NurbsFailure::DerivativeOrder`], [`NurbsFailure::NoDerivativeRows`] | `NL_MXD_ERR` (20) |
 //! | [`NurbsFailure::Geometry`]            | `NL_GEO_ERR` (17)               |
 //! | [`NurbsFailure::Index`], [`NurbsFailure::IndexOutOfRange`] | `NL_IND_ERR` (7) |
-//! | [`NurbsFailure::Input`]               | `NL_INP_ERR` (14)               |
+//! | [`NurbsFailure::Input`], [`NurbsFailure::BentLinearTrajectory`] | `NL_INP_ERR` (14)               |
 //! | [`NurbsFailure::Knots`], [`NurbsFailure::KnotsDecrease`]  | `NL_KNT_ERR` (4) |
 //! | [`NurbsFailure::Memory`]              | `NL_MEM_ERR` (15)               |
 //! | [`NurbsFailure::NotConverged`]        | `NL_CON_ERR` (12)               |
@@ -100,6 +100,8 @@ pub enum NurbsFailure {
     },
     /// The input data is not valid.
     Input,
+    /// A degree-one sweep path that does not lie along a straight segment.
+    BentLinearTrajectory,
     /// The knot vector is not valid here.
     Knots,
     /// The knot vector decreases at knot `index` (it is smaller than the knot before it).
@@ -590,6 +592,8 @@ impl BSplineFailure {
 }
 
 impl core::fmt::Display for BSplineFailure {
+    #[cold]
+    #[inline(never)]
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::ArcCentresApart {
@@ -799,6 +803,10 @@ impl core::fmt::Display for BSplineFailure {
 }
 
 impl NurbsFailure {
+    /// The path requirement shared with callers that report this refusal.
+    pub const BENT_LINEAR_TRAJECTORY_REASON: &str =
+        "this sweep needs a straight path when following line segments. Round the corners or use a single line";
+
     /// The status the C++ reports for the failure (a comparison detail): the `Sm*`
     /// callers surface an NLib failure as `SER(SM_ERR)`; a B-spline method's failure
     /// has its own.
@@ -820,7 +828,7 @@ impl NurbsFailure {
             Self::DerivativeOrder { .. } | Self::NoDerivativeRows => 20,
             Self::Geometry => 17,
             Self::Index | Self::IndexOutOfRange { .. } => 7,
-            Self::Input => 14,
+            Self::Input | Self::BentLinearTrajectory => 14,
             Self::Knots | Self::KnotsDecrease { .. } => 4,
             Self::Memory => 15,
             Self::NotConverged => 12,
@@ -839,7 +847,8 @@ impl NurbsFailure {
     pub const fn kind(&self) -> ErrorKind {
         match self {
             Self::BSpline(b) => b.kind(),
-            Self::CurveDefinition
+            Self::BentLinearTrajectory
+            | Self::CurveDefinition
             | Self::Degree
             | Self::DegreeTooHigh { .. }
             | Self::DerivativeOrder { .. }
@@ -866,6 +875,8 @@ impl NurbsFailure {
 }
 
 impl core::fmt::Display for NurbsFailure {
+    #[cold]
+    #[inline(never)]
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::BSpline(b) => b.fmt(f),
@@ -891,6 +902,7 @@ impl core::fmt::Display for NurbsFailure {
                 write!(f, "index {index} is out of range for {len} items")
             }
             Self::Input => f.write_str("the input data is not valid"),
+            Self::BentLinearTrajectory => f.write_str(Self::BENT_LINEAR_TRAJECTORY_REASON),
             Self::Knots => f.write_str("the knot vector is not valid here"),
             Self::KnotsDecrease { index } => {
                 write!(f, "the knot vector decreases at knot {index}")
@@ -932,6 +944,8 @@ impl crate::SolidError {
     /// status its `Sm*` callers report for it is `SM_ERR` (NLib's `N_ErrSet` followed by
     /// an error return).
     #[must_use]
+    #[cold]
+    #[inline(never)]
     pub(crate) fn nurbs(operation: &'static str, failure: NurbsFailure) -> Self {
         Failure::new(operation, failure).into_error()
     }
@@ -962,6 +976,8 @@ impl crate::SolidError {
     /// with `failure`.
     #[must_use]
     #[track_caller]
+    #[cold]
+    #[inline(never)]
     pub(crate) fn b_spline(operation: &'static str, failure: BSplineFailure) -> Self {
         Failure::new(operation, NurbsFailure::BSpline(failure)).into_error()
     }
@@ -971,6 +987,8 @@ impl crate::SolidError {
     /// a [`BSplineFailure::NoNurbsForm`] where upstream's `NER` returns it).
     #[must_use]
     #[track_caller]
+    #[cold]
+    #[inline(never)]
     pub(crate) fn b_spline_with_status(
         operation: &'static str,
         failure: BSplineFailure,
@@ -981,16 +999,11 @@ impl crate::SolidError {
             .into_error()
     }
 
-    /// Maps the error of a failed NLib call inside a B-spline method (upstream
-    /// `if (NL_YES == N_...) SER(SM_ERR)`) to a [`BSplineFailure::RoutineFailed`] of
-    /// `operation` that keeps the call's error as its cause. [`crate::SolidError::Unported`],
-    /// [`crate::SolidError::Cancelled`], [`crate::SolidError::PreparationRequired`] and a
-    /// blend certificate past its budget pass through unchanged, as through
-    /// `SolidError::nl_ser`, which this replaces: no upstream status stands for
-    /// them, and callers match them at the top. Use as
-    /// `.map_err(SolidError::nurbs_routine(OP))`.
-    pub fn nurbs_routine(operation: &'static str) -> impl Fn(Self) -> Self {
-        move |e| match e {
+    #[cold]
+    #[inline(never)]
+    #[track_caller]
+    fn nurbs_routine_map(operation: &'static str, e: Self) -> Self {
+        match e {
             Self::Unported { .. }
             | Self::Cancelled { .. }
             | Self::OutOfFuel { .. }
@@ -1003,6 +1016,18 @@ impl crate::SolidError {
             .caused_by(e)
             .into_error(),
         }
+    }
+
+    /// Maps the error of a failed NLib call inside a B-spline method (upstream
+    /// `if (NL_YES == N_...) SER(SM_ERR)`) to a [`BSplineFailure::RoutineFailed`] of
+    /// `operation` that keeps the call's error as its cause. [`crate::SolidError::Unported`],
+    /// [`crate::SolidError::Cancelled`], [`crate::SolidError::PreparationRequired`] and a
+    /// blend certificate past its budget pass through unchanged, as through
+    /// `SolidError::nl_ser`, which this replaces: no upstream status stands for
+    /// them, and callers match them at the top. Use as
+    /// `.map_err(SolidError::nurbs_routine(OP))`.
+    pub fn nurbs_routine(operation: &'static str) -> impl Fn(Self) -> Self {
+        move |e| Self::nurbs_routine_map(operation, e)
     }
 }
 

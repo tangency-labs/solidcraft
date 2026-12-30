@@ -243,7 +243,7 @@ use serde_json::Value;
 
 #[path = "format_stream.rs"]
 mod stream;
-pub(crate) use stream::{deserialize_features, validate_columns_list, validate_profile_selection, validate_rules_list};
+pub(crate) use stream::{deserialize_features, serialize_features, validate_columns_list, validate_profile_selection, validate_rules_list};
 
 use crate::{DocError, Document, Result};
 
@@ -300,6 +300,7 @@ pub const DESIGN: Family<'static> = Family {
     untagged: Some(1),
     aliases: &DESIGN_ALIASES,
     formats: FORMATS,
+    read: |text| value_to_upgrade(text, crate::json_budget::MAX_VALUE_MEMORY_BYTES),
 };
 
 /// Drawings (`solidcraft-drawing/N`, #3890): format 1 is the first drawing record, and every later
@@ -312,6 +313,7 @@ pub const DRAWING: Family<'static> = Family {
     untagged: None,
     aliases: &[],
     formats: Formats { hand: &[], folded: DRAWING_FOLDED, pending: DRAWING_PENDING },
+    read: |text| value_to_upgrade(text, crate::json_budget::MAX_VALUE_MEMORY_BYTES),
 };
 
 /// Every number a file of a family holds is in range ([`crate::json_budget::check_numbers_str`]),
@@ -639,11 +641,19 @@ fn parse_raw_drawings(raw: &serde_json::value::RawValue) -> RawDrawings<'_> {
 ///
 /// Current-version files that need no JSON-level upgrade steps are validated and deserialized
 /// directly from `s` without allocating an intermediate whole-document `serde_json::Value` tree.
+/// An older design whose upgrade rewrites features one by one, as the last release's does, is read
+/// the same way once those features are rewritten in its text ([`upgrade_features`]).
 /// Legacy migrations and newer-format files still use `Value`, bounded by
 /// [`crate::json_budget::MAX_VALUE_MEMORY_BYTES`]: an older design is upgraded as a `Value`, then
 /// written back out as text and validated by the same streaming validator as a current one
 /// (`decode`), so every design rule exists once.
 pub fn read(s: &str) -> Result<Document> {
+    read_within(s, crate::json_budget::MAX_SHARED_VALUE_BYTES)
+}
+
+/// [`read`], where everything opaque the design keeps may take `shared` bytes of memory together
+/// ([`crate::json_budget::share_budget`]).
+fn read_within(s: &str, shared: usize) -> Result<Document> {
     let header = crate::json_budget::peek_header(&DESIGN, s, true, true)?;
     if header.too_large {
         return Err(match DESIGN.newer(header.version, header.applied.as_deref()) {
@@ -662,7 +672,16 @@ pub fn read(s: &str) -> Result<Document> {
         let (version, applied) = DESIGN.take_version(&mut v)?;
         return crate::newer_file::read(v, version, applied, newer, raw_drawings);
     }
-    if !DESIGN.needs_upgrade(header.version, header.applied.as_deref()) && header.version >= 10 && !header.has_unit_word_params {
+    if let Some(steps) = DESIGN.each_feature_steps(header.version, header.applied.as_deref())
+        && header.version >= 10
+        && !header.has_unit_word_params
+    {
+        let marked = |s: &str| [FACES_RENUMBERED, EDGES_KEPT].map(|mark| s.strip_prefix('{').is_some_and(|fields| fields.starts_with(mark)));
+        // The file's own fields of these names, if it has them, say nothing.
+        let own = marked(s);
+        let s = &*upgrade_features(s, &steps, header.applied.as_deref())?;
+        // The drawings and the design come out of one budget: they are one file.
+        let _shared = crate::json_budget::share_budget(shared);
         let drawings = match &parsed_drawings {
             None => Vec::new(),
             Some(RawDrawings::NotAList) => return Err(DocError::Invalid("damaged design: `drawings` is not a list".into())),
@@ -679,19 +698,154 @@ pub fn read(s: &str) -> Result<Document> {
                 .collect::<Result<Vec<_>>>()?,
         };
         stream::validate_raw_streaming(s)?;
-        let d: Document =
-            stream::with_streaming_features(|| crate::json_budget::from_str_bounded_typed(s, crate::json_budget::MAX_VALUE_MEMORY_BYTES))
-                .map_err(|e| DocError::Invalid(format!("design file: {e}")))?;
+        let mut d = typed(s)?;
+        d.rounds_named_before |= DESIGN.predates_change(header.version, header.applied.as_deref(), ROUNDS_NAMED);
+        mark_piece_names(&mut d, header.version, header.applied.as_deref());
+        tell_rebuilt_welds(&mut d, header.version, header.applied.as_deref());
+        d.tangents_estimated = DESIGN.predates_change(header.version, header.applied.as_deref(), TANGENTS_EXACT);
+        keep_mesh_parts_apart(&mut d, header.version, header.applied.as_deref());
+        keep_mesh_centres(&mut d, header.version, header.applied.as_deref());
+        mark_sampled_sections(&mut d, header.version, header.applied.as_deref());
+        keep_numbered_pieces(&mut d, header.version, header.applied.as_deref());
+        if DESIGN.predates_change(header.version, header.applied.as_deref(), CAPS_NAMED_BY_END) {
+            crate::old_cap_names::mark(&mut d);
+        }
+        let [renumbered, kept] = marked(s);
+        Told { faces_renumbered: renumbered && !own[0], edges_kept: kept && !own[1] }.tell(&mut d);
         return finish_decode(d, drawings, Vec::new(), &[], &[]);
     }
-    let mut v = crate::json_budget::from_str_bounded(s, crate::json_budget::MAX_VALUE_MEMORY_BYTES)
-        .map_err(|e| DocError::Invalid(format!("not a SolidCraft design: {e}")))?;
+    let mut v = value_to_upgrade(s, crate::json_budget::MAX_VALUE_MEMORY_BYTES)?;
     // Another program's `.json` has none of a design's marks; say that, not which field is missing.
     if v.as_object().is_some_and(|o| ["format", "name", "features"].iter().all(|mark| !o.contains_key(*mark))) {
         return Err(DocError::Invalid("not a SolidCraft design".into()));
     }
     let (version, applied) = DESIGN.take_version(&mut v)?;
-    decode(v, version, applied.as_deref(), raw_drawings)
+    let mut d = decode(v, version, applied.as_deref(), raw_drawings)?;
+    d.rounds_named_before |= DESIGN.predates_change(version, applied.as_deref(), ROUNDS_NAMED);
+    mark_piece_names(&mut d, version, applied.as_deref());
+    tell_rebuilt_welds(&mut d, version, applied.as_deref());
+    d.tangents_estimated = DESIGN.predates_change(version, applied.as_deref(), TANGENTS_EXACT);
+    keep_mesh_parts_apart(&mut d, version, applied.as_deref());
+    keep_mesh_centres(&mut d, version, applied.as_deref());
+    mark_sampled_sections(&mut d, version, applied.as_deref());
+    keep_numbered_pieces(&mut d, version, applied.as_deref());
+    if DESIGN.predates_change(version, applied.as_deref(), CAPS_NAMED_BY_END) {
+        crate::old_cap_names::mark(&mut d);
+    }
+    Ok(d)
+}
+
+/// A design's text as the document it holds, with nothing checked yet.
+fn typed(s: &str) -> Result<Document> {
+    stream::with_streaming_features(|| crate::json_budget::from_str_bounded_typed(s, crate::json_budget::MAX_VALUE_MEMORY_BYTES))
+        .map_err(|e| DocError::Invalid(format!("design file: {e}")))
+}
+
+/// One feature's text as the feature it holds, with nothing checked yet.
+fn typed_feature(s: &str) -> Result<crate::Feature> {
+    crate::json_budget::from_str_bounded_typed(s, crate::json_budget::MAX_VALUE_MEMORY_BYTES)
+        .map_err(|e| DocError::Invalid(format!("design file: {e}")))
+}
+
+/// The most memory a feature of `len` bytes of text may take as a `Value` while
+/// [`upgrade_features`] rewrites it: 32 times its text, where designs take up to about 20 times and
+/// text made to blow up 80 times or more, and 1 GB at most, for a sketch of the most points a design
+/// may hold. A feature of up to 2 MB may take 64 MB, however it is written.
+fn feature_budget(len: usize) -> usize {
+    len.saturating_mul(32).clamp(64 << 20, 1 << 30)
+}
+
+/// A design's text with the features its upgrade `steps` change rewritten, and every other byte as
+/// it was: no more than one feature is held as a `Value` at a time, so a design needs little more
+/// memory than one that needs no upgrade, however large it is. A step's features are found by its
+/// words ([`solidcraft_format::Part::each_feature`]); text with a `\u` escape may spell a word
+/// another way, so a feature with one is always looked at. A step that takes the design's text
+/// ([`solidcraft_format::Part::text_step`]) runs at its place among them, when the text has one of its words.
+fn upgrade_features<'s>(
+    s: &'s str,
+    steps: &[solidcraft_format::PartStep<DocError>],
+    applied: Option<&[String]>,
+) -> Result<std::borrow::Cow<'s, str>> {
+    use solidcraft_format::PartStep;
+    let mut text = std::borrow::Cow::Borrowed(s);
+    let mut each = Vec::new();
+    for step in steps {
+        match step {
+            PartStep::Feature(step, words) => each.push((*step, *words)),
+            PartStep::Text(step, words) => {
+                if !words.iter().any(|word| text.contains(word)) && !text.contains("\\u") {
+                    continue;
+                }
+                if let Some(upgraded) = rewrite_features(&text, &std::mem::take(&mut each))? {
+                    text = upgraded.into();
+                }
+                if let Some(upgraded) = step(&text, applied)? {
+                    text = upgraded.into();
+                }
+            }
+        }
+    }
+    if let Some(upgraded) = rewrite_features(&text, &each)? {
+        text = upgraded.into();
+    }
+    Ok(text)
+}
+
+/// [`upgrade_features`] for steps that each rewrite features one by one: `None` when they change none.
+fn rewrite_features(s: &str, steps: &[solidcraft_format::FeatureStep<DocError>]) -> Result<Option<String>> {
+    #[derive(serde::Deserialize)]
+    struct Timeline<'a> {
+        #[serde(borrow, default)]
+        features: Option<&'a serde_json::value::RawValue>,
+    }
+    if steps.is_empty() {
+        return Ok(None);
+    }
+    let damaged = |e: serde_json::Error| DocError::Invalid(format!("design file: {e}"));
+    let timeline: Timeline = serde_json::from_str(s).map_err(damaged)?;
+    // Anything but a list is refused by the reader of the features, which says so.
+    let Some(list) = timeline.features.map(|f| f.get()).filter(|f| f.starts_with('[')) else { return Ok(None) };
+    // As many as a design may hold at most: the header was read first.
+    let features: Vec<&serde_json::value::RawValue> = serde_json::from_str(list).map_err(damaged)?;
+    let mut upgraded = String::new();
+    let mut copied = 0;
+    for feature in features.into_iter().map(|f| f.get()) {
+        let escaped = feature.contains("\\u");
+        let mut due = steps.iter().filter(|(_, words)| escaped || words.iter().any(|word| feature.contains(word))).peekable();
+        if due.peek().is_none() {
+            continue;
+        }
+        let mut file = serde_json::json!({});
+        file["features"] = Value::Array(vec![value_to_upgrade(feature, feature_budget(feature.len()))?]);
+        for (step, _) in due {
+            step(&mut file)?;
+        }
+        // A feature is a slice of the design's text: where it starts is how far into it it is.
+        let start = feature.as_ptr() as usize - s.as_ptr() as usize;
+        upgraded.push_str(&s[copied..start]);
+        upgraded.push_str(&serde_json::to_string(&file["features"][0]).map_err(damaged)?);
+        copied = start + feature.len();
+    }
+    if copied == 0 {
+        return Ok(None);
+    }
+    upgraded.push_str(&s[copied..]);
+    Ok(Some(upgraded))
+}
+
+/// The part of an older design its upgrade steps rewrite (a whole design, or one feature) as a
+/// `Value`, in at most `budget` bytes of memory.
+fn value_to_upgrade(s: &str, budget: usize) -> Result<Value> {
+    crate::json_budget::from_str_bounded(s, budget).map_err(|e| {
+        DocError::Invalid(if crate::json_budget::is_past_budget(&e) {
+            format!(
+                "this design is too large to open here: an older version of SolidCraft saved it, and updating it to this version's format would take more than {} MB of memory. Open it in the version that saved it, and save it as smaller designs",
+                budget >> 20
+            )
+        } else {
+            format!("not a SolidCraft design: {e}")
+        })
+    })
 }
 
 /// Whether a design's text says a newer build saved it, read before anything else in it is.
@@ -725,6 +879,172 @@ pub(crate) fn repair_cut_pieces(sketch: &mut solidcraft_sketch::Sketch) {
             curve.cut_from = None;
         }
     }
+}
+
+/// Recover a sketch pattern whose preserved `groups` / `instances[*].groups` metadata names a
+/// group removed while the design was edited in an older build (which preserves unknown pattern
+/// fields via `newer_file` without knowing to retire the pattern on Ungroup). Hostile/malformed
+/// group metadata (empty/overlong ids, duplicates, self-pairs, incomplete mappings) is left
+/// untouched so `validate_patterns` still refuses it.
+pub(crate) fn repair_stale_pattern_groups(sketch: &mut solidcraft_sketch::Sketch) -> Vec<String> {
+    if sketch.patterns.is_empty() && sketch.groups.iter().all(|b| b.patterns.is_empty()) {
+        return Vec::new();
+    }
+    let group_ids: std::collections::HashSet<String> = sketch.groups.iter().map(|g| g.id.clone()).collect();
+    let curve_ids: std::collections::HashSet<&str> = sketch.curves.iter().map(|c| c.id.as_str()).collect();
+    let point_ids: std::collections::HashSet<&str> = sketch.points.iter().map(|p| p.id.as_str()).collect();
+    let pattern_constraint_ids: std::collections::HashSet<&str> = sketch
+        .constraints
+        .iter()
+        .filter(|c| {
+            matches!(c.kind, solidcraft_sketch::ConstraintKind::PatternPoint { .. } | solidcraft_sketch::ConstraintKind::PatternRadius { .. })
+        })
+        .map(|c| c.id.as_str())
+        .collect();
+    let valid_id = |id: &str| !id.is_empty() && id.len() <= 512;
+    // Retiring a pattern erases its claims. Check ownership across the whole sketch first
+    // so even a missing copy claimed twice reaches normal validation unchanged.
+    let mut seen_pat_ids = std::collections::HashSet::new();
+    let mut claimed_copies = std::collections::HashSet::new();
+    for pat in &sketch.patterns {
+        if !valid_id(&pat.id) || !seen_pat_ids.insert(pat.id.as_str()) {
+            return Vec::new();
+        }
+        for (_, copy) in pat.instances.iter().flat_map(|inst| &inst.groups) {
+            if !claimed_copies.insert(copy.as_str()) {
+                return Vec::new();
+            }
+        }
+    }
+    let mut stale_ids: Vec<String> = Vec::new();
+    let mut claimed_cids: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for pat in &sketch.patterns {
+        if !pat.patterns_groups() {
+            continue;
+        }
+        let counts = match &pat.kind {
+            solidcraft_sketch::SketchPatternKind::Circular { count, .. } => (1..=500).contains(count).then_some((*count, 1usize)),
+            solidcraft_sketch::SketchPatternKind::Rectangular { count, count2, .. } => {
+                ((1..=500).contains(count) && (1..=500).contains(count2) && count.checked_mul(*count2).is_some_and(|n| n <= 500))
+                    .then_some((*count, *count2))
+            }
+        };
+        let Some((n1, n2)) = counts else {
+            continue;
+        };
+        if pat.entities.is_empty()
+            || pat.entities.len() > solidcraft_sketch::CEILING_CURVES + solidcraft_sketch::CEILING_POINTS
+            || pat.groups.len() > solidcraft_sketch::CEILING_CURVES
+            || pat.instances.len() >= 500
+            || pat.instances.len() != n1 * n2 - 1
+        {
+            continue;
+        }
+        let mut declared: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        let mut shape_ok = pat.groups.iter().all(|g| valid_id(g) && declared.insert(g.as_str()));
+        let mut missing_group = pat.groups.iter().any(|g| !group_ids.contains(g));
+        let mut pat_cids: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        let mut slots: std::collections::BTreeSet<[usize; 2]> = std::collections::BTreeSet::new();
+        if shape_ok {
+            for inst in &pat.instances {
+                let [i, j] = inst.index;
+                if i >= n1 || j >= n2 || (i == 0 && j == 0) || !slots.insert(inst.index) {
+                    shape_ok = false;
+                    break;
+                }
+                let mut mapped: std::collections::HashSet<&str> = std::collections::HashSet::new();
+                for (s, c) in &inst.groups {
+                    if !valid_id(s) || !valid_id(c) || s == c || !declared.contains(s.as_str()) || !mapped.insert(s.as_str()) {
+                        shape_ok = false;
+                        break;
+                    }
+                    if !group_ids.contains(s) || !group_ids.contains(c) {
+                        missing_group = true;
+                    }
+                }
+                if !shape_ok
+                    || mapped.len() != declared.len()
+                    || !inst.curves.iter().all(|id| valid_id(id) && curve_ids.contains(id.as_str()))
+                    || !inst.points.iter().all(|(p, q)| valid_id(p) && valid_id(q) && point_ids.contains(q.as_str()))
+                    || !inst.constraints.iter().all(|cid| {
+                        valid_id(cid)
+                            && pattern_constraint_ids.contains(cid.as_str())
+                            && !claimed_cids.contains(cid.as_str())
+                            && pat_cids.insert(cid.as_str())
+                    })
+                {
+                    shape_ok = false;
+                    break;
+                }
+            }
+        }
+        if shape_ok && missing_group {
+            claimed_cids.extend(pat_cids);
+            stale_ids.push(pat.id.clone());
+        }
+    }
+    let mut notes: Vec<String> = Vec::new();
+    if !stale_ids.is_empty() {
+        let stale_set: std::collections::HashSet<String> = stale_ids.iter().cloned().collect();
+        let mut drop_cids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for pat in &sketch.patterns {
+            if stale_set.contains(&pat.id) {
+                for inst in &pat.instances {
+                    drop_cids.extend(inst.constraints.iter().cloned());
+                }
+            }
+        }
+        sketch.constraints.retain(|c| {
+            if drop_cids.contains(&c.id) {
+                return false;
+            }
+            !matches!(&c.kind, solidcraft_sketch::ConstraintKind::PatternSpacing { pattern, .. } if stale_set.contains(pattern))
+        });
+        sketch.patterns.retain(|p| !stale_set.contains(&p.id));
+        notes.extend(
+            stale_ids.into_iter().map(|pid| format!("retired sketch pattern `{pid}` because a group it copied was removed in an older version")),
+        );
+    }
+    // Also clear stale carried-pattern records preserved as opaque fields when an older build
+    // either deleted the referenced pattern or opened a carrying group and saved before closing
+    // it (so `validate_groups` and `close_open_groups_as_saved` can re-close and recapture intact
+    // patterns cleanly). Malformed or duplicate carried-pattern metadata is left untouched so
+    // `validate_groups` still rejects hostile files.
+    let pat_ids: std::collections::HashSet<String> = sketch.patterns.iter().map(|p| p.id.clone()).collect();
+    let mut seen_carried: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut malformed_carried = false;
+    for b in &sketch.groups {
+        for gp in &b.patterns {
+            if !gp.is_valid_shape() || !seen_carried.insert(gp.pattern.clone()) {
+                malformed_carried = true;
+            }
+        }
+    }
+    if !malformed_carried {
+        for b in &mut sketch.groups {
+            if b.patterns.is_empty() {
+                continue;
+            }
+            if b.is_open() {
+                b.patterns.clear();
+                notes.push(format!("cleared stale carried patterns from open group `{}` saved in an older version", b.id));
+                continue;
+            }
+            let mut removed = Vec::new();
+            b.patterns.retain(|gp| {
+                if pat_ids.contains(&gp.pattern) {
+                    true
+                } else {
+                    removed.push(gp.pattern.clone());
+                    false
+                }
+            });
+            for pid in removed {
+                notes.push(format!("cleared stale carried pattern `{pid}` from group `{}` after an older version removed it", b.id));
+            }
+        }
+    }
+    notes
 }
 
 /// Restore display guides without changing tangent points. A failed candidate loses only
@@ -880,15 +1200,156 @@ fn legacy_wire_spaces(value: &Value, version: u32) -> Vec<(usize, usize)> {
     legacy
 }
 
-/// The upgrade, the validator and the typed record alone: what a piece of a design must pass by
+/// The change since which every open settles which piece of a join keeps the body's name: see
+/// [`Document::pieces_named_before`].
+const PIECES_NAMED: &str = "join-piece-names-settled";
+/// The change since which the faces of rounds have the names of today: see
+/// [`Document::rounds_named_before`].
+const ROUNDS_NAMED: &str = "round-face-names-settled";
+/// The change since which a join made in a design stores which piece keeps the body's name.
+const PIECES_STORED: &str = "join-largest-piece-keeps-name";
+
+/// Say in `d`, read from a file of format `version`, what an older build may have left open about the
+/// names of the pieces its joins split bodies into.
+fn mark_piece_names(d: &mut Document, version: u32, applied: Option<&[String]>) {
+    let before = |change: &str| DESIGN.predates_change(version, applied, change);
+    if before(PIECES_NAMED) {
+        d.pieces_named_before = true;
+        d.pieces_never_asked = !before(PIECES_STORED);
+    }
+}
+
+/// The change since which a fillet's bead stops at a hole that leaves no room for its leg.
+const BEADS_STOP_AT_HOLES: &str = "weld-beads-stop-at-holes";
+
+/// Say of `d`, just read from a design from before then, that its welds can differ in size: their beads are
+/// built again as it opens. Only where it shows one: a suppressed weld has no bead, and one converted to
+/// bodies keeps those as they were saved.
+fn tell_rebuilt_welds(d: &mut Document, version: u32, applied: Option<&[String]>) {
+    if !DESIGN.predates_change(version, applied, BEADS_STOP_AT_HOLES) {
+        return;
+    }
+    let shown = |feature: u64| d.features.iter().any(|f| f.id == feature && !f.suppressed);
+    let converted = |weld: u64| d.weld_bodies.iter().any(|b| b.weld == weld && shown(b.feature));
+    if d.welds.iter().any(|w| !w.suppressed && !converted(w.id)) {
+        d.load_warnings.push("Welds were built again in this version and can differ in size. Check their sizes.".into());
+    }
+}
+
+/// The change since which a line or circle tangent to a free-form curve touches the exact curve: see
+/// [`Document::tangents_estimated`].
+pub(crate) const TANGENTS_EXACT: &str = "tangent-to-exact-freeform-curve";
+
+/// The first change of format 99 made after joint origins took a face's exact centre (#34711, which
+/// saved nothing and has no change of its own): 0.70.0 has both, 0.69.0 neither.
+const FACE_CENTRES_EXACT: &str = "import-closed-surface-models";
+
+/// Leave the joint origins of `d`, read from a file of format `version`, at the face centres the
+/// build that saved it had: see [`crate::joints::Assembly::keep_mesh_centres`].
+pub(crate) fn keep_mesh_centres(d: &mut Document, version: u32, applied: Option<&[String]>) {
+    if DESIGN.predates_change(version, applied, FACE_CENTRES_EXACT) {
+        d.assembly.keep_mesh_centres();
+    }
+}
+
+/// The last format change of 0.72.0, the release that began to unite parts of a mesh that run
+/// through each other in Convert Mesh (#37394). That changed no format of its own: a design without
+/// this change was converted the old way.
+const MESH_PARTS_UNITED: &str = "joins-saved-as-one";
+
+/// Have each Convert Mesh of `d`, just read from a design from before parts were united, keep them
+/// apart: its later features name the body's faces by the facets they were (#40036).
+fn keep_mesh_parts_apart(d: &mut Document, version: u32, applied: Option<&[String]>) {
+    if !DESIGN.predates_change(version, applied, MESH_PARTS_UNITED) {
+        return;
+    }
+    for f in &mut d.features {
+        if let crate::FeatureKind::MeshConvert { method: crate::MeshConvertMethod::Standard, parts_apart, .. } = &mut f.kind {
+            *parts_apart = true;
+        }
+    }
+}
+
+/// The change since which a body past [`crate::naming::MAX_DEPTH`] features is named from its history.
+const NAMED_PAST_LIMIT: &str = "names-past-400-features";
+
+/// Mark the features of `d`, just read from a design from before then, that can be past the limit
+/// (each feature adds one to the depth at most): the pieces they split a body into keep the names
+/// they were saved with ([`crate::Feature::numbered_piece_order`]).
+fn keep_numbered_pieces(d: &mut Document, version: u32, applied: Option<&[String]>) {
+    if DESIGN.predates_change(version, applied, NAMED_PAST_LIMIT) {
+        let past = d.features.iter_mut().skip(crate::naming::MAX_DEPTH - 1);
+        past.filter(|f| !matches!(f.kind, crate::FeatureKind::Sketch { .. })).for_each(|f| f.numbered_piece_order = true);
+    }
+}
+
+/// The change since which a section link says how it is read.
+const SECTIONS_READ_AS_MADE: &str = "sections-read-as-made";
+
+/// Mark the section links of `d`, just read from a design from before they said how they are read,
+/// so those made before sections were exact keep their curves (#40999).
+fn mark_sampled_sections(d: &mut Document, version: u32, applied: Option<&[String]>) {
+    if DESIGN.predates_change(version, applied, SECTIONS_READ_AS_MADE) {
+        crate::project::mark_sampled_sections(d, version);
+    }
+}
+
+/// The change since which a two-sided extrude's caps are named by the end they close: see
+/// [`crate::old_cap_names`].
+const CAPS_NAMED_BY_END: &str = "two-sided-cut-cap-names";
+
+/// Told by an upgrade step as the first field of the design it rewrote, never saved: see
+/// [`Document::faces_renumbered`].
+const FACES_RENUMBERED: &str = "\"faces_renumbered\":true,";
+/// Told the same way by a step that could not work out the new numbers of edges picked on a patch, and left them.
+const EDGES_KEPT: &str = "\"patch_edges_kept\":true,";
+
+/// What the upgrade steps say about a design, beside what they change in it.
+pub(crate) struct Told {
+    faces_renumbered: bool,
+    edges_kept: bool,
+}
+
+impl Told {
+    fn take(v: &mut Value) -> Told {
+        let mut has = |key: &str| v.as_object_mut().is_some_and(|design| design.remove(key).is_some());
+        Told { faces_renumbered: has("faces_renumbered"), edges_kept: has("patch_edges_kept") }
+    }
+
+    fn tell(&self, d: &mut Document) {
+        d.faces_renumbered = self.faces_renumbered;
+        if self.edges_kept {
+            d.load_warnings.push(
+                "The edges picked on a Patch by an older version could not be matched to its edges now. Check the features and joints on it, and pick their edges again where needed."
+                    .into(),
+            );
+        }
+    }
+}
+
+/// Upgrade a design's JSON.
+pub(crate) fn upgrade(v: &mut Value, version: u32, applied: Option<&[String]>) -> Result<Told> {
+    Told::take(v);
+    DESIGN.upgrade(v, version, applied)?;
+    Ok(Told::take(v))
+}
+
+/// The upgrade, the validator, the typed record and its point clouds alone: what a piece of a design must pass by
 /// itself ([`crate::newer_file`]), with nothing else in the file for it to refer to.
 pub(crate) fn check_piece(mut v: Value, version: u32, applied: Option<&[String]>) -> Result<()> {
     // Each drawing is a record of its own family, read by its own rules, numbers and all.
     take_drawings(&mut v, None)?;
-    DESIGN.upgrade(&mut v, version, applied)?;
+    upgrade(&mut v, version, applied)?;
     validate_design_value(&v)?;
     let d: Document = serde_json::from_value(v).map_err(|e| DocError::Invalid(format!("design file: {e}")))?;
-    check_typed_numbers(&d)
+    check_typed_numbers(&d)?;
+    check_point_clouds(&d)
+}
+
+/// Every point cloud is whole, but for the numbers a container's reader still has to read
+/// ([`crate::render_resources::ContainerParts::defer_point_cloud_complex`]).
+fn check_point_clouds(d: &Document) -> Result<()> {
+    crate::point_cloud::check_all_for_read(&d.point_clouds, !crate::render_resources::defer_point_cloud_complex())
 }
 
 /// A design's JSON, its format taken out, as the document it holds.
@@ -901,11 +1362,12 @@ pub(crate) fn decode(
     // Each drawing is a record of its own family, read by its own rules, numbers and all.
     let drawings = take_drawings(&mut v, drawing_text)?;
     let legacy_wires = legacy_wire_spaces(&v, version);
-    DESIGN.upgrade(&mut v, version, applied)?;
+    let told = upgrade(&mut v, version, applied)?;
     let unit_words = solidcraft_format::take_names(&mut v, UNIT_WORD_PARAMS, "design")?.unwrap_or_default();
     let recovered = solidcraft_format::take_names(&mut v, "recovered_unit_word_params", "design")?.unwrap_or_default();
     validate_design_value(&v)?;
-    let d: Document = serde_json::from_value(v).map_err(|e| DocError::Invalid(format!("design file: {e}")))?;
+    let mut d: Document = serde_json::from_value(v).map_err(|e| DocError::Invalid(format!("design file: {e}")))?;
+    told.tell(&mut d);
     finish_decode(d, drawings, legacy_wires, &unit_words, &recovered)
 }
 
@@ -945,7 +1407,7 @@ fn finish_decode(
     {
         return Err(DocError::Invalid("document too large".into()));
     }
-    crate::point_cloud::check_all_for_read(&d.point_clouds, !crate::render_resources::defer_point_cloud_complex())?;
+    check_point_clouds(&d)?;
     let feature_ids: std::collections::BTreeSet<_> = d.features.iter().map(|feature| feature.id).collect();
     let mut group_ids = std::collections::BTreeSet::new();
     let mut grouped_features = std::collections::BTreeSet::new();
@@ -1072,6 +1534,11 @@ fn finish_decode(
     // A 3D constraint that no longer checks out (it names a fit point its curve no longer has)
     // is dropped rather than refusing the design (#10608); damaged ids still refuse it.
     for feature in &mut d.features {
+        if let crate::FeatureKind::Sketch { sketch, .. } = &mut feature.kind {
+            for note in repair_stale_pattern_groups(sketch) {
+                d.load_warnings.push(format!("{}: {note}", feature.name));
+            }
+        }
         if let crate::FeatureKind::Sketch { sketch, .. } = &mut feature.kind
             && sketch.validate_wires().is_ok()
         {
@@ -1081,6 +1548,7 @@ fn finish_decode(
         // edited) opens closed, its members as the file lists them: no sketch is edited in a
         // design just opened.
         if let crate::FeatureKind::Sketch { sketch, .. } = &mut feature.kind
+            && sketch.validate_patterns().is_ok()
             && sketch.validate_groups().is_ok()
         {
             sketch.close_open_groups_as_saved();
@@ -1100,6 +1568,9 @@ fn finish_decode(
             d.load_warnings.push(format!("{}: {note}", feature.name));
         }
     }
+    // Sizes that vary, or of a pick's own, which an older build edited the feature around, are dropped.
+    let dropped = crate::pick_distances::settle(&mut d);
+    d.load_warnings.extend(dropped);
     for feature in &d.features {
         if let crate::FeatureKind::Sketch { sketch, .. } = &feature.kind {
             sketch.validate_freeform_offsets().map_err(|e| DocError::Invalid(format!("damaged design: {e}")))?;
@@ -1181,6 +1652,7 @@ fn finish_decode(
     // Fill in what older designs (and hand-edited files) may lack; a no-op otherwise.
     normalise(&mut d, unit_words)?;
     d.recover_unit_word_params(recovered)?;
+    warn_thousands_separators(&mut d);
     for drawing in &drawings {
         d.load_warnings.extend(drawing.load_warnings.iter().cloned());
     }
@@ -1198,6 +1670,33 @@ fn finish_decode(
     d.format = format_string(FORMAT);
     d.format_pending = pending_names();
     Ok(d)
+}
+
+/// A value saved as `2 500 mm` or `1,000.5` is still read as the product it was built with, and
+/// the design says so: it may have been typed as a number with a thousands separator.
+fn warn_thousands_separators(d: &mut Document) {
+    /// Most values named one by one.
+    const NAMED: usize = 20;
+    let cells = d.configs.columns.iter().enumerate().filter_map(|(i, c)| match c {
+        crate::config::Column::Param(name) => Some((i, name)),
+        _ => None,
+    });
+    let cells = cells.flat_map(|(i, name)| {
+        d.configs.rows.iter().filter_map(move |r| Some((format!("{name} in configuration {}", r.name), r.cells.get(i)?.clone(), name)))
+    });
+    let found: Vec<String> = d
+        .param_defs()
+        .into_iter()
+        .map(|p| (p.name.clone(), p.expr, p.name))
+        .chain(cells.map(|(at, value, name)| (at, value, name.clone())))
+        .filter(|(_, _, name)| d.text_param(name).is_none())
+        .filter_map(|(at, value, _)| crate::expr::thousands_separator(&value).map(|why| format!("{at}: {why}")))
+        .collect();
+    let more = found.len().saturating_sub(NAMED);
+    d.load_warnings.extend(found.into_iter().take(NAMED));
+    if more > 0 {
+        d.load_warnings.push(format!("{more} more values read as a product where a thousands separator may have been meant"));
+    }
 }
 
 /// Gives every Tab and Slot plate pick without a key one, as `next_id` is made safe above: a
@@ -1693,7 +2192,7 @@ mod tests {
             o.entry("trace").or_insert_with(|| Value::Array(Vec::new())).as_array_mut().into_iter().for_each(|t| t.push(Value::from(s)));
             Ok(())
         }
-        Part { name, step: Some(if name.starts_with('a') { step_a } else { step_b }) }
+        Part { name, step: Some(if name.starts_with('a') { step_a } else { step_b }), each_feature: None, text_step: None }
     }
 
     fn trace_of(v: &Value) -> Vec<&str> {
@@ -1865,6 +2364,22 @@ mod tests {
         formats.upgrade(&mut file, 29, None).unwrap();
         assert_eq!(trace_of(&file), ["a", "b"]);
         assert_eq!(file["metadata"], metadata);
+    }
+
+    /// A release moves the files in `pending/` to its own `v<N>/`. A merge can bring one back beside its moved copy,
+    /// and the step then runs twice, on designs that release saved too.
+    #[test]
+    fn no_pending_change_is_in_a_released_format_too() {
+        for (folder, formats) in [("format", &DESIGN.formats), ("drawing/format", &DRAWING.formats)] {
+            let twice: Vec<String> = formats
+                .folded
+                .iter()
+                .flat_map(|(version, parts)| parts.iter().map(move |part| (version, part.name)))
+                .filter(|(_, name)| formats.pending.iter().any(|part| part.name == *name))
+                .map(|(version, name)| format!("{folder}/pending/{name}.rs is in {folder}/v{version}/ too"))
+                .collect();
+            assert!(twice.is_empty(), "delete the pending copy, or name the file after its new change: {twice:?}");
+        }
     }
 
     /// An experimental producer can use a number that a release later folds without its
@@ -2410,6 +2925,7 @@ mod tests {
             end_extension: None,
             k_factor: None,
             bend_allowance: None,
+            open_picks: Vec::new(),
         };
         let saved = |document: &Document| -> Value { serde_json::from_str(&document.to_json()).unwrap() };
         // A flange that follows the rule saves neither key, and a design of format 23 opens as it was.
@@ -2420,10 +2936,13 @@ mod tests {
         assert_eq!(feature["type"], "sheet_flange");
         assert!(feature.get("corner_relief_shape").is_none() && feature.get("corner_relief").is_none(), "{feature}");
         file["format"] = Value::from("solidcraft/23");
+        // A file of format 23 lists no pending changes: with this build's list, their steps would be left out.
+        file.as_object_mut().unwrap().remove("format_pending");
         let opened = read(&file.to_string()).unwrap();
         assert_eq!(opened.format, format_string(FORMAT));
         let mut kept = plain.features.clone();
-        kept.iter_mut().for_each(|f| (f.kernel_piece_order, f.least_face_piece_order) = (true, true));
+        // It names no body, so two later steps mark it too: `sheet-found-by-its-pick` and `box-pick-exact`.
+        kept.iter_mut().for_each(|f| (f.kernel_piece_order, f.least_face_piece_order, f.sheet_by_order, f.exact_box_pick) = (true, true, true, true));
         assert_eq!(opened.features, kept);
         // One that chooses its relief says so in the file, which is stamped 24 and keeps it.
         let mut own = Document::new("A");
@@ -2643,7 +3162,9 @@ mod tests {
                         to2_ref: None,
                         extend_to_face: false,
                         to_snapped_face: false,
+                        to_guessed_end: false,
                         to_next: false,
+                        profile_offset: None,
                     },
                     operation: Operation::NewBody,
                     targets: vec![],
@@ -2683,6 +3204,8 @@ mod tests {
         // And its To and From picks keep moving clear of the face's edges (`extrude-exact-object-pick`).
         old_kind["extent"]["pick_clamped"] = Value::Bool(true);
         old_kind["extent"]["from_curved_level"] = Value::Bool(true);
+        // And its end on a face goes on without a name of its own (`to-object-end-name`).
+        old_kind["extent"]["to_guessed_end"] = Value::Bool(true);
         for field in ["extent", "sketch", "operation", "profiles"] {
             assert_eq!(saved["features"][1][field], old_kind[field]);
         }
@@ -3036,6 +3559,7 @@ mod tests {
             base_exprs: Vec::new(),
             starts_at: None,
             constraint: None,
+            center_faces: false,
             dynamics: Vec::new(),
         });
         d.configs.columns = vec![Column::SuppressJoint(joint_id)];
@@ -3133,10 +3657,13 @@ mod tests {
         for f in features.as_array_mut().into_iter().flatten() {
             f["kernel_piece_order"] = Value::Bool(true);
             f["least_face_piece_order"] = Value::Bool(true);
+            f["guessed_side_names"] = Value::Bool(true);
         }
         let params = legacy["params"].clone();
         let upgraded = read(&legacy.to_string()).unwrap();
-        d.features.iter_mut().for_each(|f| (f.shell_piece_order, f.kernel_piece_order, f.least_face_piece_order) = (true, true, true));
+        d.features
+            .iter_mut()
+            .for_each(|f| (f.shell_piece_order, f.kernel_piece_order, f.least_face_piece_order, f.guessed_side_names) = (true, true, true, true));
         assert_eq!(upgraded, d);
         let upgraded_json: Value = serde_json::from_str(&upgraded.to_json()).unwrap();
         assert_eq!(upgraded_json["features"], features);
@@ -3912,7 +4439,7 @@ mod tests {
         let component =
             |id: u64, parent: u64| crate::Component { id, name: if id == 1 { "Big".into() } else { "P".into() }, parent, ..Default::default() };
         let mut short = Document::new("two short of the cap");
-        short.components = vec![component(1, 0), component(2, 0), component(3, 0), component(4, 0)];
+        short.components = vec![component(1, 0), component(2, 0), component(3, 0), component(4, 0)].into();
         short.occurrences = (1..=99_998).map(|i| occurrence(10 + i, 1, 0, format!("Big:{i}"))).collect();
         short.next_id = 200_000;
         let mut full = short.clone();
@@ -3957,6 +4484,48 @@ mod tests {
         let expected: Vec<_> = (2..=1000u64).map(|k| (108_999 + k, k, 0, format!("P:{}", 8999 + k))).collect();
         assert_eq!(placed, expected);
         assert_eq!(d.next_id, 110_000);
+    }
+
+    /// Joint origins at a face's centre came from the face's mesh up to 0.69.0 (format 98) and are
+    /// exact from 0.70.0 (format 99): only those an older design holds are kept at the mesh's
+    /// centre, wherever the design has them, and a save keeps the mark (#39653).
+    #[test]
+    fn face_centre_origins_saved_before_format_99_keep_their_mesh_centre() {
+        use crate::joints::{Coupling, Snap};
+        use serde_json::json;
+
+        let centre = json!({"type": "face_center", "pick": [0, 0, 5], "face": "F1:top"});
+        let on = |snap: &Value| json!({"occurrence": 0, "snap": snap});
+        let wall = |name: &str| json!({"pick": [0, 0, 0], "face": name});
+        let between = json!({"type": "between_faces", "a": wall("F1:+x"), "b": wall("F1:-x"), "snap": centre});
+        let rim = json!({"type": "circle_center", "pick": [0, 0, 5], "face": "F1:side"});
+        let saved = |format: u32| {
+            edited(&Document::new("Joined"), |v| {
+                v["format"] = json!(format_string(format));
+                v.as_object_mut().unwrap().remove("format_pending");
+                v["assembly"] = json!({
+                    "joints": [{"id": 100, "name": "Seat", "kind": "rigid", "a": on(&centre), "b": on(&between)}],
+                    "origins": [{"name": "Middle", "origin": on(&centre)}, {"name": "Rim", "origin": on(&rim)}],
+                    "links": [{"a": 100, "b": 100, "ratio": 1.0, "coupling": {
+                        "type": "cam", "profile": {"type": "sketch", "sketch": 1}, "tip": on(&centre)}}]
+                });
+            })
+        };
+        let marked = |snap: &Snap| match snap {
+            Snap::FaceCenter { mesh_centre, .. } => *mesh_centre,
+            Snap::BetweenFaces { snap: Some(inner), .. } => matches!(**inner, Snap::FaceCenter { mesh_centre: true, .. }),
+            other => panic!("{other:?}"),
+        };
+        for (format, kept) in [(98, true), (99, false), (100, false)] {
+            let d = read(&saved(format)).unwrap_or_else(|e| panic!("format {format}: {e}"));
+            let asm = &d.assembly;
+            let Some(Coupling::Cam(cam)) = &asm.links[0].coupling else { panic!("the cam") };
+            let snaps = [&asm.joints[0].a.snap, &asm.joints[0].b.snap, &asm.origins[0].origin.snap, &cam.tip.as_ref().unwrap().snap];
+            assert_eq!(snaps.map(marked), [kept; 4], "format {format}");
+            assert!(matches!(asm.origins[1].origin.snap, Snap::CircleCenter { .. }));
+            assert_eq!(d.to_json().contains("mesh_centre"), kept, "format {format}: nothing is saved without the mark");
+            assert_eq!(read(&d.to_json()).unwrap().assembly, d.assembly, "format {format}: saved and opened again");
+        }
     }
 
     #[test]
@@ -4098,6 +4667,241 @@ mod tests {
         assert_eq!(serde_json::to_value(&k).unwrap(), new);
         let parallel: SweepOrientation = serde_json::from_value(serde_json::json!("parallel")).unwrap();
         assert_eq!(parallel, SweepOrientation::Parallel);
+    }
+
+    /// #37253: the open finds the pieces' names in the saved bodies of a design from before joins
+    /// saved them, whichever way it is upgraded, and leaves this build's own designs alone.
+    #[test]
+    fn a_design_says_whether_its_joins_saved_which_piece_keeps_the_name() {
+        let named_before = |tag: &str| {
+            let saved = format!(r#"{{"format":"solidcraft/{tag},"name":"A","units":"mm","params":[],"features":[],"next_id":1}}"#);
+            read(&saved).unwrap().pieces_named_before
+        };
+        assert!(named_before("22\""), "a design held whole to be upgraded");
+        assert!(named_before("98\""), "0.69.0");
+        assert!(named_before("99\""), "0.70.0");
+        let first = r#"100","format_pending":["join-largest-piece-keeps-name"]"#;
+        assert!(named_before(first), "a build that stored the names but not at every open");
+        let never_asked = |tag: &str| {
+            let saved = format!(r#"{{"format":"solidcraft/{tag},"name":"A","units":"mm","params":[],"features":[],"next_id":1}}"#);
+            read(&saved).unwrap().pieces_never_asked
+        };
+        assert!(never_asked(first) && never_asked("100\""), "0.71.0 and the builds before it");
+        assert!(!never_asked("99\""), "0.70.0 stored none");
+        let d = Document::from_json(&Document::default().to_json()).unwrap();
+        assert!(!d.pieces_named_before, "saved by this build");
+        // Saved by this build while the open was still to settle them.
+        let mut d = Document { pieces_named_before: true, ..Document::default() };
+        d = Document::from_json(&d.to_json()).unwrap();
+        assert!(d.pieces_named_before, "saved unsettled");
+        d.pieces_named_before = false;
+        assert!(!d.to_json().contains("pieces_named_before"));
+    }
+
+    /// A design with welds saved before beads stopped at holes says once that they were built again:
+    /// saved by a release, or by a build without the change. Not one this build saved, and not where no
+    /// weld shows a bead: none in the design, a suppressed one, one converted to bodies.
+    #[test]
+    fn a_design_with_welds_from_before_beads_stopped_at_holes_says_they_were_built_again() {
+        let weld = |id: u64, suppressed: bool| serde_json::json!({"id": id, "number": id, "settings": crate::weld::WeldSettings::default(), "symbol": null, "suppressed": suppressed});
+        let block = |suppressed: bool| {
+            let mut d = Document::default();
+            let kind =
+                serde_json::json!({"type": "box", "corner": ["0", "0", "0"], "length": "1", "width": "1", "height": "1", "operation": "new_body"});
+            d.add_feature(serde_json::from_value(kind).unwrap(), None).unwrap();
+            let mut v: Value = serde_json::from_str(&d.to_json()).unwrap();
+            v["features"][0]["suppressed"] = suppressed.into();
+            v
+        };
+        let told = |welds: Value, converted: Option<bool>, format: Option<(u32, &[&str])>| {
+            let mut v = block(converted == Some(false));
+            v["welds"] = welds;
+            if converted.is_some() {
+                v["weld_bodies"] = serde_json::json!([{"weld": 1, "feature": v["features"][0]["id"]}]);
+            }
+            if let Some((format, pending)) = format {
+                v["format"] = format_string(format).into();
+                v.as_object_mut().unwrap().remove("format_pending");
+                if !pending.is_empty() {
+                    v["format_pending"] = pending.into();
+                }
+            }
+            let d = read(&v.to_string()).unwrap();
+            let told = |d: &Document| d.load_warnings.iter().filter(|w| w.contains("Welds were built again")).count();
+            assert_eq!(told(&read(&d.to_json()).unwrap()), 0, "saved again");
+            told(&d)
+        };
+        // (0.77.0's format, and the next one before the change was in it)
+        let before = || Some((107, &[][..]));
+        let shown = || serde_json::json!([weld(1, false)]);
+        assert_eq!(told(shown(), None, before()), 1, "saved by the last release");
+        assert_eq!(told(shown(), None, Some((108, &["closed-corner-picks"][..]))), 1, "saved by a build before the change");
+        assert_eq!(told(shown(), None, None), 0, "saved by this build");
+        assert_eq!(told(serde_json::json!([]), None, before()), 0, "no weld");
+        assert_eq!(told(serde_json::json!([weld(1, true)]), None, before()), 0, "a suppressed weld");
+        assert_eq!(told(shown(), Some(true), before()), 0, "a converted weld");
+        assert_eq!(told(shown(), Some(false), before()), 1, "a converted weld whose body is suppressed");
+        assert_eq!(told(serde_json::json!([weld(1, false), weld(2, false)]), Some(true), before()), 1, "one of two converted");
+    }
+
+    /// #36528: the open gives the steps on faces of rounds their names of today in a design from
+    /// before that was done, however it is upgraded, and leaves this build's own designs alone.
+    #[test]
+    fn a_design_says_whether_its_faces_of_rounds_have_the_names_of_today() {
+        let named_before = |tag: &str| {
+            let saved = format!(r#"{{"format":"solidcraft/{tag},"name":"A","units":"mm","params":[],"features":[],"next_id":1}}"#);
+            read(&saved).unwrap().rounds_named_before
+        };
+        assert!(named_before("22\"") && named_before("98\"") && named_before("99\""), "0.70.0 and older");
+        assert!(named_before(r#"100","format_pending":["join-piece-names-settled"]"#), "a build before this change");
+        let mut d = Document::from_json(&Document::default().to_json()).unwrap();
+        assert!(!d.rounds_named_before, "saved by this build");
+        // Saved by this build while the open was still to name them.
+        d.rounds_named_before = true;
+        d = Document::from_json(&d.to_json()).unwrap();
+        assert!(d.rounds_named_before, "saved unsettled");
+    }
+
+    /// A design 0.69.0 saved opens however large it is: 18 sketches of 5,000 lines, as that
+    /// release writes them, take more memory as a `Value` than an older design may, and 0.69.0
+    /// never needed one to read them.
+    #[test]
+    fn a_large_design_an_older_release_saved_opens() {
+        const LINES: usize = 5_000;
+        const SKETCHES: usize = 18;
+        let mut points = vec![r#"{"id":"origin","pos":[0.0,0.0],"fixed":true}"#.to_string()];
+        let mut curves = Vec::new();
+        for i in 0..LINES {
+            let (x, y) = ((i % 100) as f64 * 2.0, (i / 100) as f64 * 2.0);
+            points.push(format!(r#"{{"id":"p{}","pos":[{x:?},{y:?}],"fixed":false}}"#, 2 * i + 1));
+            points.push(format!(r#"{{"id":"p{}","pos":[{:?},{:?}],"fixed":false}}"#, 2 * i + 2, x + 1.234567, y + 0.5));
+            curves.push(format!(r#"{{"id":"l{}","type":"line","a":{},"b":{},"construction":false}}"#, i + 1, 2 * i + 1, 2 * i + 2));
+        }
+        let sketch = format!(
+            r#"{{"points":[{}],"curves":[{}],"constraints":[],"counters":{{"l":{LINES},"p":{}}}}}"#,
+            points.join(","),
+            curves.join(","),
+            2 * LINES
+        );
+        let features: Vec<String> = (1..=SKETCHES)
+            .map(|id| {
+                format!(
+                    r#"{{"id":{id},"name":"Sketch{id}","suppressed":false,"type":"sketch","plane":{{"type":"origin","name":"XY"}},"sketch":{sketch}}}"#
+                )
+            })
+            .collect();
+        let saved = format!(
+            r#"{{"format":"solidcraft/98","name":"Large","units":"mm","params":[],"features":[{}],"next_id":{}}}"#,
+            features.join(","),
+            SKETCHES + 1
+        );
+        assert!(DESIGN.needs_upgrade(98, None), "a 0.69.0 design has steps to run");
+        let limit = crate::json_budget::MAX_VALUE_MEMORY_BYTES;
+        let past = crate::json_budget::from_str_bounded(&saved, limit).unwrap_err();
+        assert!(crate::json_budget::is_past_budget(&past), "large enough to need more than {limit} bytes: {past}");
+
+        let opened = read(&saved).unwrap();
+        assert_eq!(opened.features.len(), SKETCHES);
+        for id in 1..=SKETCHES as u64 {
+            let sketch = opened.sketch(id).unwrap();
+            assert_eq!((sketch.points.len(), sketch.curves.len()), (2 * LINES + 1, LINES));
+        }
+        assert_eq!(read(&opened.to_json()).unwrap(), opened);
+    }
+
+    /// The features of format 98 the changes since rewrite, among others they leave alone. The
+    /// second link's type is spelled with an escape, which means the same.
+    fn features_the_last_release_saved() -> String {
+        let link = |id: &str, kind: &str| {
+            format!(r#"{{"id":"{id}","source":{{"type":"{kind}","sketch":1,"curve":"l1","body":"Body1","at":[1.0,2.0,3.0]}}}}"#)
+        };
+        format!(
+            r#"[{{"id":1,"type":"sketch","sketch":{{"links":[{},{},{}]}}}},
+              {{"id":2,"type":"box","length":"1e1","kept":0.1000000000000000055}},
+              {{"id":3,"type":"loft","rails":[1,2,3]}},
+              {{"id":4,"type":"surface_loft","rails":[1,2]}},
+              {{"id":5,"type":"sheet_flange","corners":[{{"covering":1,"covered":2,"kind":"butt"}}, {{"covering":1,"covered":2}}]}},
+              {{"id":6,"type":"sheet_corner_join","covering":1,"covered":2,"kind":"butt"}},
+              {{"id":7,"type":"offset_face","face_names":["F2:top"]}}, null, 7]"#,
+            link("a", "on_surface"),
+            link("b", "on\\u005fsurface"),
+            link("c", "edge")
+        )
+    }
+
+    /// Upgrading a design feature by feature gives what upgrading it whole gives, and leaves the
+    /// text of every other feature as it was.
+    #[test]
+    fn upgrading_feature_by_feature_is_upgrading_the_whole_design() {
+        let steps = DESIGN.each_feature_steps(98, None).expect("every step since 0.69.0 rewrites features one by one");
+        let saved = format!(r#"{{"name":"A","features": {} ,"next_id":7}}"#, features_the_last_release_saved());
+        let by_feature = upgrade_features(&saved, &steps, None).unwrap();
+        let mut whole: Value = serde_json::from_str(&saved).unwrap();
+        DESIGN.upgrade(&mut whole, 98, None).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&by_feature).unwrap(), whole);
+        assert_eq!(whole["features"][0]["sketch"]["links"][1]["source"]["whole"], true, "the escaped link too");
+        assert_eq!(whole["features"][2]["rails_leaning"], true);
+        assert!(by_feature.contains(r#"{"id":2,"type":"box","length":"1e1","kept":0.1000000000000000055}"#), "{by_feature}");
+
+        let untouched = r#"{"features":[{"id":2,"type":"box"}]}"#;
+        assert!(matches!(upgrade_features(untouched, &steps, None), Ok(std::borrow::Cow::Borrowed(_))));
+        for odd in [r#"{"features":null}"#, r#"{"features":{"rails":1}}"#, "{}"] {
+            assert_eq!(upgrade_features(odd, &steps, None).unwrap(), odd);
+        }
+    }
+
+    /// The words a step's features are found by are in every feature it changes: each step alone,
+    /// on a design's features one by one, changes none without them.
+    #[test]
+    fn a_step_changes_only_features_with_its_words() {
+        let features: Vec<Value> = serde_json::from_str(&features_the_last_release_saved()).unwrap();
+        for part in FOLDED.iter().flat_map(|(_, parts)| *parts).chain(PENDING) {
+            let (Some(step), Some(words)) = (part.step, part.each_feature) else { continue };
+            for feature in &features {
+                let mut file = serde_json::json!({ "features": [feature] });
+                step(&mut file).unwrap();
+                let text = feature.to_string();
+                assert!(file["features"][0] == *feature || words.iter().any(|w| text.contains(w)), "{}: {text}", part.name);
+            }
+        }
+    }
+
+    /// Releases come before their designs grow: no change waiting for the next one may bring back
+    /// the whole design as a `Value` for a design the last release saved, which refuses large ones.
+    #[test]
+    fn a_design_the_last_release_saved_is_upgraded_feature_by_feature() {
+        let last = HAND_WRITTEN + FOLDED.len() as u32;
+        let whole: Vec<&str> = PENDING.iter().filter(|p| p.step.is_some() && p.each_feature.is_none()).map(|p| p.name).collect();
+        assert!(whole.is_empty(), "give these an EACH_FEATURE (src/format/pending/README.md): {whole:?}");
+        assert!(DESIGN.each_feature_steps(last, None).is_some());
+        // A step that takes the design's text could build the whole of it unseen: only these do, and each has a test
+        // that opens a design too large for that (`a_large_design_with_a_patch_saved_by_0_69_0_opens`,
+        // `a_large_design_with_a_patterned_combine_saved_by_0_69_0_opens`).
+        let on_text: Vec<&str> =
+            FOLDED.iter().flat_map(|(_, parts)| *parts).chain(PENDING).filter(|p| p.text_step.is_some()).map(|p| p.name).collect();
+        assert_eq!(
+            on_text,
+            ["patch-3d-loop-arc-names", "pattern-combine-names"],
+            "rewrite features one by one instead, or open a large design in a test and name it here"
+        );
+    }
+
+    /// A design 0.69.0 saved with a large field this build doesn't know opens without building it;
+    /// an older one, which has to be held whole, is refused past its budget, for its size.
+    #[test]
+    fn a_crafted_older_design_is_not_built_in_memory() {
+        let padding = vec![r#"{"":0}"#; 450_000].join(",");
+        let crafted = |format: u32| format!(r#"{{"format":"solidcraft/{format}","name":"Crafted","params":[],"features":[],"x":[{padding}]}}"#);
+        assert_eq!(read(&crafted(98)).unwrap().name, "Crafted");
+        let why = read(&crafted(60)).unwrap_err().to_string();
+        assert!(why.starts_with("this design is too large to open here") && why.contains("more than 256 MB of memory"), "{why}");
+        // So is a small feature made to blow up that a step has to look at, long before 1 GB.
+        let looked_at = format!(r#"{{"format":"solidcraft/98","name":"Crafted","params":[],"features":[{{"rails":[{padding}]}}]}}"#);
+        let why = read(&looked_at).unwrap_err().to_string();
+        assert!(why.contains(&format!("more than {} MB of memory", (32 * padding.len()) >> 20)), "{why}");
+        assert_eq!([feature_budget(0), feature_budget(4 << 20), feature_budget(usize::MAX)], [64 << 20, 128 << 20, 1 << 30]);
+        let why = value_to_upgrade(r#"{"rails":[1,2,3]}"#, 64).unwrap_err().to_string();
+        assert!(why.starts_with("this design is too large to open here"), "{why}");
     }
 
     /// Issue #21257: current-version designs skip building a whole-document `serde_json::Value`
@@ -4250,6 +5054,21 @@ mod tests {
         }]);
         let err_param = read(&bad_param.to_string()).unwrap_err().to_string();
         assert!(err_param.contains("out-of-order parameter keys"), "{err_param}");
+    }
+
+    /// A design file whose components each keep less than one `metadata` may take is refused when
+    /// together they take more than a design may (#43879).
+    #[test]
+    fn metadata_of_many_components_is_refused_past_one_budget() {
+        let metadata = format!(r#"{{"a.b":[{}]}}"#, vec![r#"{"a":1}"#; 100].join(","));
+        let design = |count: usize| {
+            let components: Vec<String> = (1..=count).map(|id| format!(r#"{{"id":{id},"name":"c{id}","metadata":{metadata}}}"#)).collect();
+            format!(r#"{{"format":"solidcraft/100","params":[],"features":[],"name":"m","components":[{}]}}"#, components.join(","))
+        };
+        assert_eq!(read_within(&design(10), 1 << 20).unwrap().components.len(), 10);
+        assert_eq!(read(&design(50)).unwrap().components.len(), 50);
+        let refused = read_within(&design(50), 1 << 20).unwrap_err().to_string();
+        assert!(refused.contains("memory budget"), "{refused}");
     }
 
     /// Component `metadata` and `links.<id>.inherited_metadata` follow the same rules as top-level

@@ -118,10 +118,13 @@ pub fn joined_smoothly(a: &Seg2, b: &Seg2, tol: f64, angle: f64) -> bool {
     })
 }
 
-/// Whether all of `a`, looked at in eighths, lies within `tol` of `b`.
+/// Whether `a`, looked at in quarters between its ends, lies within `tol` of `b`. The ends are left
+/// out: two pieces joined at one corner can each end up to the tolerance from it, on either side.
 #[must_use]
 pub fn runs_within(a: &Seg2, b: &Seg2, tol: f64) -> bool {
-    (0..=8).all(|i| b.distance_to(a.point_at(f64::from(i) / 8.0)) <= tol)
+    [0.25, 0.5, 0.75]
+        .into_iter()
+        .all(|t| b.distance_to(a.point_at(t)) <= tol)
 }
 
 /// What [`meeting`] finds of two segments.

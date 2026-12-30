@@ -1,7 +1,7 @@
 //! Two flat parts where they stand: whether they share volume, and how far apart they are.
 use std::borrow::Cow;
 
-use cad_values::{Loop2, Region2, Seg2, Vec2, Vec3};
+use cad_values::{Loop2, Region2, Seg2, Vec2};
 use solidcraft_kernel::{BoolOp, planar_regions_boolean};
 use solidcraft_math::prelude::*;
 use solidcraft_math::{ArcMap, Rigid3};
@@ -49,7 +49,7 @@ impl<'a> FlatPair<'a> {
     /// the shift). `None` when the two are not flat along one direction there, a placement is not a
     /// rigid motion, or the two have too many segments or are too far apart to be compared.
     pub fn new(a: &'a [Outline], at_a: &[[f64; 4]; 4], b: &[Outline], at_b: &[[f64; 4]; 4]) -> Option<Self> {
-        let (at_a, at_b) = (rigid(at_a)?, rigid(at_b)?);
+        let (at_a, at_b) = (Rigid3::from_columns(at_a, PARALLEL)?, Rigid3::from_columns(at_b, PARALLEL)?);
         let (ia, ib) = a.iter().enumerate().find_map(|(ia, oa)| {
             let n = at_a.vector(oa.plane.normal());
             b.iter().position(|ob| parallel(n, at_b.vector(ob.plane.normal()))).map(|ib| (ia, ib))
@@ -78,6 +78,7 @@ impl<'a> FlatPair<'a> {
         let regions = |rs: &[Region2]| rs.iter().map(|r| Region2 { outer: moved(&r.outer), holes: r.holes.iter().map(moved).collect() }).collect();
         let placed = |l: &Layer, lo: f64, hi: f64| Layer {
             least: l.least.as_ref().map(|least| Box::new(Layer::new(lo, hi, regions(&least.regions)))),
+            curved: l.curved,
             ..Layer::new(lo, hi, regions(&l.regions))
         };
         let layers: Vec<Layer> = b
@@ -176,7 +177,9 @@ impl<'a> FlatPair<'a> {
     /// layers found overlapping where a move leads, the distance between those: a part that rests on
     /// one layer of another is no distance from it, and still has a way to go to the next. Where holes
     /// pass across, the parts are no nearer than the most there can be of them and no further than the
-    /// least there is: `None` where the two differ, which leaves the distance to the solids.
+    /// least there is: `None` where the two differ, which leaves the distance to the solids. Of curved
+    /// walls, held between two outlines, the distance from the outline that holds the part: no more than
+    /// the part's, and less by no more than the band between the two outlines ([`crate::curves`]).
     ///
     /// With `levels_kept`, for moves that keep the levels the two share ([`FlatPair::keeps_levels`]),
     /// a layer narrowed to them is taken as it is there ([`Outline::narrowed`]): the distance is the one
@@ -190,7 +193,7 @@ impl<'a> FlatPair<'a> {
             let apart = gap(a, b);
             most = most.min(apart);
             // (Where no hole passes the least there is is the most: the same distance.)
-            least = least.min(if a.least.is_some() || b.least.is_some() { gap(a.least(), b.least()) } else { apart });
+            least = least.min(if a.holed() || b.holed() { gap(a.without_holes(), b.without_holes()) } else { apart });
         }
         (least <= most * (1.0 + 1e-12) + 1e-12).then_some(most)
     }
@@ -214,20 +217,14 @@ impl<'a> FlatPair<'a> {
     }
 }
 
-/// The rigid motion `m` is, if it is one (a mirror is not).
-fn rigid(m: &[[f64; 4]; 4]) -> Option<Rigid3> {
-    let [x, y, z, shift] = m.map(|[x, y, z, _]| Vec3::new(x, y, z));
-    Rigid3::frame(shift, x, y).filter(|f| f.z.dist(z) <= PARALLEL)
-}
-
 /// How far the thicknesses of two layers overlap (negative: the gap between them).
 fn thickness(a: &Layer, b: &Layer) -> f64 {
     a.hi.min(b.hi) - a.lo.max(b.lo)
 }
 
-/// Whether two layers share volume. Where holes pass across one, the two are clear when the most there
-/// can be of each is, and overlap when the least there is of each does; between the two it is not told
-/// here. `None`: undecided.
+/// Whether two layers share volume. Where holes pass across one, or curved walls are held between two
+/// outlines, the two are clear when the most there can be of each is, and overlap when the least there
+/// is of each does; between the two it is not told here. `None`: undecided.
 fn holed_overlap(a: &Layer, b: &Layer, touch: f64) -> Option<bool> {
     let most = overlap(a, b, touch)?;
     if !most || (a.least.is_none() && b.least.is_none()) {

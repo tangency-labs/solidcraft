@@ -231,7 +231,7 @@ fn a_pick_saved_span_by_span_keeps_its_exact_meaning() {
     if let Some(f) = s.doc_mut().feature_mut(id)
         && let FeatureKind::Extrude { profiles, .. } = &mut f.kind
     {
-        *profiles = ProfileSel::Curves { loops: vec![spans_saved], sides: Vec::new() };
+        *profiles = ProfileSel::Curves { loops: vec![spans_saved], sides: Vec::new(), holes: Vec::new(), beside: Vec::new() };
     }
     s.refresh();
     assert_eq!(last_error(&s), None, "as saved, the spans still name the region");
@@ -268,7 +268,7 @@ fn a_span_pick_saved_with_a_hairline_spline_span_falls_back_without_it() {
         if let Some(f) = s.doc_mut().feature_mut(id)
             && let FeatureKind::Extrude { profiles, .. } = &mut f.kind
         {
-            *profiles = ProfileSel::Curves { loops: vec![saved], sides: Vec::new() };
+            *profiles = ProfileSel::Curves { loops: vec![saved], sides: Vec::new(), holes: Vec::new(), beside: Vec::new() };
         }
         s.refresh();
     };
@@ -532,6 +532,62 @@ fn a_profiles_list_can_mix_curve_and_point_picks() {
     assert!((volumes(&t).iter().sum::<f64>() - 1000.0).abs() < 1e-3, "{:?}", volumes(&t));
 }
 
+/// `profiles` as timeline.inspect shows it, copied without its `type` (`{"loops": [...], "sides":
+/// [...]}`), goes back through timeline.edit as the stored form does; so do new loops of curve
+/// ids, or of curves with their sides, in that form. Anything else is still refused, naming the
+/// stored form.
+#[test]
+fn timeline_edit_takes_the_stored_curve_pick_without_its_type() {
+    let total = |s: &Session| volumes(s).iter().sum::<f64>();
+    let mut s = two_squares();
+    run(&mut s, "solid.extrude", json!({"sketch": "Pair", "profiles": [{"curves": ["a1", "a2", "a3", "a4"]}], "distance": 5, "name": "Pad"}));
+    let picked = extrude_kind(&s);
+    assert!((total(&s) - 500.0).abs() < 1e-3, "{:?}", volumes(&s));
+    let stored = run(&mut s, "timeline.inspect", json!({"feature": "Pad"}))["definition"]["profiles"].clone();
+    assert_eq!(stored["type"], "curves", "{stored}");
+    let mut copied = stored.clone();
+    copied.as_object_mut().unwrap().remove("type");
+
+    // The value read, sent back as it is: the same pick and the same body.
+    run(&mut s, "timeline.edit", json!({"feature": "Pad", "set": {"profiles": copied}}));
+    assert_eq!(extrude_kind(&s), picked);
+    assert_eq!(last_error(&s), None);
+    assert!((total(&s) - 500.0).abs() < 1e-3, "{:?}", volumes(&s));
+
+    // New loops in that form: both squares.
+    run(&mut s, "timeline.edit", json!({"feature": "Pad", "set": {"profiles": {"loops": [["a1", "a2", "a3", "a4"], ["b1", "b2", "b3", "b4"]]}}}));
+    assert!(matches!(extrude_kind(&s), ProfileSel::Curves { loops, .. } if loops.len() == 2), "{:?}", extrude_kind(&s));
+    assert!((total(&s) - 1000.0).abs() < 1e-3, "{:?}", volumes(&s));
+
+    // Loops of curves with their sides: the second square alone (drawn anticlockwise, so it lies
+    // left of each of its lines).
+    let sided: Vec<Value> = ["b1", "b2", "b3", "b4"].iter().map(|c| json!({"curve": c, "side": "left"})).collect();
+    run(&mut s, "timeline.edit", json!({"feature": "Pad", "set": {"profiles": {"loops": [sided]}}}));
+    assert!(matches!(extrude_kind(&s), ProfileSel::SidedCurves { .. }), "{:?}", extrude_kind(&s));
+    assert_eq!(last_error(&s), None);
+    assert!((total(&s) - 500.0).abs() < 1e-3, "{:?}", volumes(&s));
+
+    // The stored form with its `type` still passes.
+    run(&mut s, "timeline.edit", json!({"feature": "Pad", "set": {"profiles": stored}}));
+    assert_eq!(extrude_kind(&s), picked);
+    assert!((total(&s) - 500.0).abs() < 1e-3, "{:?}", volumes(&s));
+
+    // An object of another shape is refused as before, and the message gives the stored form.
+    for profiles in [
+        json!({"loops": [["a1", "a2", "a3", "a4"]], "curves": ["a1"]}),
+        json!({"loops": ["a1", "a2"]}),
+        json!({}),
+        json!({"loops": [[{}]]}),
+        json!({"loops": [[{"curve": "a1"}]]}),
+        json!({"loops": [["a1", "a2", "a3", "a4"]], "sides": 5}),
+    ] {
+        let e = s.execute("timeline.edit", &json!({"feature": "Pad", "set": {"profiles": profiles}})).unwrap_err().to_string();
+        assert!(e.contains(r#"curve-id picks such as `[{"curves": ["c1"]}]`"#), "{profiles}: {e}");
+        assert!(e.contains(r#"`{"type": "curves", "loops": [["c1"]]}`"#), "{profiles}: {e}");
+    }
+    assert_eq!(extrude_kind(&s), picked);
+}
+
 /// An index may sit beside a point pick too; the points of the list can come first.
 #[test]
 fn a_profiles_list_can_mix_an_index_with_curves_and_points() {
@@ -541,7 +597,12 @@ fn a_profiles_list_can_mix_an_index_with_curves_and_points() {
     let mut s = two_squares();
     let first = solidcraft_doc::profile_selection_indices(
         s.model.state().sketch(s.doc.features.last().map(|f| f.id).unwrap_or(0)).unwrap(),
-        &ProfileSel::Curves { loops: vec![vec!["a1".into(), "a2".into(), "a3".into(), "a4".into()]], sides: Vec::new() },
+        &ProfileSel::Curves {
+            loops: vec![vec!["a1".into(), "a2".into(), "a3".into(), "a4".into()]],
+            sides: Vec::new(),
+            holes: Vec::new(),
+            beside: Vec::new(),
+        },
     )
     .unwrap()[0];
     run(&mut s, "solid.extrude", json!({"sketch": "Pair", "profiles": [first, {"point": [25, 5]}], "distance": 5}));
@@ -560,13 +621,17 @@ fn a_mixed_profiles_list_with_a_point_outside_every_region_is_refused() {
 }
 
 /// A mixed list builds what the list of the same regions in one form builds, and each of its
-/// entries is saved as that entry is saved alone in a list of its form.
+/// entries is saved as that entry is saved alone in a list of its form, but for the outlines beside
+/// it: the other square is beside an entry alone, and picked too in the mixed list (#41528).
 #[test]
 fn a_mixed_profiles_list_is_saved_as_the_list_of_one_form() {
     let alone = |profiles: Value| {
         let mut s = two_squares();
         run(&mut s, "solid.extrude", json!({"sketch": "Pair", "profiles": profiles, "distance": 5}));
-        extrude_kind(&s)
+        let mut kind = extrude_kind(&s);
+        let ProfileSel::Curves { beside, .. } = &mut kind else { panic!("{kind:?}") };
+        assert_eq!(std::mem::take(beside).len(), 1);
+        kind
     };
     let mut t = two_squares();
     run(&mut t, "solid.extrude", json!({"sketch": "Pair", "profiles": [["b4", "b1", "b2", "b3"], {"point": [5, 5]}], "distance": 5}));
@@ -654,7 +719,8 @@ const TWIN_PICKS: [[f64; 2]; 4] = [[-1.26, 19.7], [1.26, 19.7], [-0.5, 16.5], [0
 
 /// Mirror twins picked by a mixed list (an index beside points) are still the regions under
 /// those picks after a parameter change renumbers the regions: the points are kept as a list of
-/// points keeps them (#22390), not turned into region numbers that name other regions.
+/// points keeps them (#22390, by the sides of their curves since #35324), not turned into region
+/// numbers that name other regions.
 #[test]
 fn twin_regions_picked_by_a_mixed_list_follow_a_change_of_the_regions() {
     let mixed = |r: &str| {
@@ -681,8 +747,9 @@ fn twin_regions_picked_by_a_mixed_list_follow_a_change_of_the_regions() {
     assert_eq!(last_error(&s), None);
     let ProfileSel::Mixed { picks } = extrude_kind(&s) else { panic!("{:?}", extrude_kind(&s)) };
     assert_eq!(picks.len(), 5);
-    // Each point is kept as it is alone in a list; the ellipse's region is saved by its boundary.
-    assert!(matches!(&picks[1..4], [ProfileSel::Points { .. }, ProfileSel::Points { .. }, ProfileSel::Points { .. }]), "{picks:?}");
+    // Each point is kept as it is alone in a list, by the sides of the curves its twin region lies
+    // on (#35324); the ellipse's region is saved by its boundary.
+    assert!(matches!(&picks[1..4], [ProfileSel::SidedCurves { .. }, ProfileSel::SidedCurves { .. }, ProfileSel::SidedCurves { .. }]), "{picks:?}");
     assert!(matches!(&picks[4], ProfileSel::WholeBoundaries { .. }), "{picks:?}");
     assert_eq!(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap(), *s.doc, "the saved picks reopen");
     assert!((total(&s) - total(&by_points("3.04 mm", &TWIN_PICKS))).abs() < 1e-3);
@@ -921,4 +988,212 @@ fn an_extrude_of_every_profile_of_a_large_simple_outline_is_quiet() {
     assert_eq!(volumes(&s).len(), 1);
     assert_eq!(s.model.result(id).and_then(|r| r.warning.clone()), None);
     assert!(elapsed < std::time::Duration::from_secs(10), "extrude of every profile of a {n}-line outline took {elapsed:?}");
+}
+
+/// The volume and face count of every body, smallest first.
+fn measured(s: &mut Session) -> Vec<(f64, u64)> {
+    let m = run(s, "inspect.measure", json!({}));
+    let bodies = m["bodies"].as_array().expect("bodies");
+    let mut all: Vec<(f64, u64)> = bodies.iter().map(|b| (b["volume_mm3"].as_f64().unwrap(), b["faces"].as_u64().unwrap())).collect();
+    all.sort_by(|a, b| a.0.total_cmp(&b.0));
+    all
+}
+
+fn same_bodies(what: &str, got: &[(f64, u64)], want: &[(f64, u64)]) {
+    let same = got.len() == want.len() && got.iter().zip(want).all(|(g, w)| (g.0 - w.0).abs() < 1e-3 && g.1 == w.1);
+    assert!(same, "{what}: {got:?}, wanted {want:?}");
+}
+
+/// The regions of the spline (0, 0), (80, 40), (-50, 40), (30, 0) and the line that closes it, 10 mm
+/// thick: under the crossing (five faces) and the loop above it (three). From the curve's integral.
+const UNDER_THE_CROSSING: (f64, u64) = (1222.089663, 5);
+const LOOP_ABOVE_IT: (f64, u64) = (3622.089663, 3);
+
+/// #41751: extruding a sketch whose spline crosses itself makes both of its regions, and each is
+/// picked by a point in it, by its curves or by its place in the list, the larger first. The one
+/// under the crossing was not there, and the loop had 341 faces.
+#[test]
+fn a_sketch_whose_spline_crosses_itself_extrudes_both_regions() {
+    let (both, low, high) = ([UNDER_THE_CROSSING, LOOP_ABOVE_IT], [UNDER_THE_CROSSING], [LOOP_ABOVE_IT]);
+    let picks: [(Value, &[(f64, u64)]); 7] = [
+        (json!(null), &both),
+        (json!([{"point": [15, 3]}]), &low),
+        (json!([{"point": [15, 20]}]), &high),
+        (json!([{"curves": ["s1", "base"]}]), &low),
+        (json!([{"curves": ["s1"]}]), &high),
+        (json!([0]), &high),
+        (json!([1]), &low),
+    ];
+    for (profiles, want) in picks {
+        let mut s = crate::session();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.spline.control_point", json!({"points": [[0, 0], [80, 40], [-50, 40], [30, 0]], "degree": 3}));
+        run(&mut s, "sketch.line", json!({"points": [[30, 0], [0, 0]], "ids": ["base"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let mut extrude = json!({"sketch": "S", "distance": 10, "body_name": "B"});
+        if !profiles.is_null() {
+            extrude["profiles"] = profiles.clone();
+        }
+        run(&mut s, "solid.extrude", extrude);
+        same_bodies(&profiles.to_string(), &measured(&mut s), want);
+    }
+}
+
+/// `sketch.inspect` of the sketch of #41751 gives each region's boundary as trimmed pieces: they join end
+/// to end, the loop is one piece from the crossing back to it, and the two regions have the spline
+/// once between them. It crosses itself where t (1 - t) = 1/14 in x = 240 t - 630 t^2 + 420 t^3 and
+/// y = 120 t (1 - t), at (15, 60/7).
+#[test]
+fn inspecting_a_spline_that_crosses_itself_gives_the_pieces_of_both_regions() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.spline.control_point", json!({"points": [[0, 0], [80, 40], [-50, 40], [30, 0]], "degree": 3}));
+    run(&mut s, "sketch.line", json!({"points": [[30, 0], [0, 0]], "ids": ["base"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let said = run(&mut s, "sketch.inspect", json!({"sketch": "S"}));
+    let regions = said["profiles"].as_array().expect("profiles");
+    assert_eq!(regions.len(), 2, "{said}");
+    let pair = |v: &Value| [v[0].as_f64().unwrap(), v[1].as_f64().unwrap()];
+    let near = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).abs() < 1e-5 && (a[1] - b[1]).abs() < 1e-5;
+    let mut spline = Vec::new();
+    for region in regions {
+        let pieces = region["outer_pieces"].as_array().expect("pieces");
+        assert!(!pieces.is_empty(), "{region}");
+        for (piece, next) in pieces.iter().zip(pieces.iter().cycle().skip(1)) {
+            assert!(near(pair(&piece["end"]), pair(&next["start"])), "{piece} and {next}");
+            if piece["curve"] != "base" {
+                let [from, to] = pair(&piece["params"]);
+                spline.push([from.min(to), from.max(to)]);
+            }
+        }
+        if let [only] = &pieces[..] {
+            assert!(near(pair(&only["start"]), [15.0, 60.0 / 7.0]), "{only}");
+        }
+    }
+    spline.sort_by(|a, b| a[0].total_cmp(&b[0]));
+    let half = (5.0_f64 / 28.0).sqrt();
+    let want = [[0.0, 0.5 - half], [0.5 - half, 0.5 + half], [0.5 + half, 1.0]];
+    assert!(spline.len() == 3 && spline.iter().zip(want).all(|(g, w)| near(*g, w)), "{spline:?}, wanted {want:?}");
+}
+
+/// Designs the SolidCraft 0.74.0 release CLI saved with the sketch of #41751, when it had only the
+/// loop, as chords (3621.931912 mm³, 341 faces). They open as saved and say what came out
+/// differently; Undo shows them rebuilt:
+/// - `extrude-self-crossing-spline-0.74.0.sc`, the whole sketch extruded: both regions.
+/// - `extrude-self-crossing-spline-picked-0.74.0.sc`, the loop picked by a point in it, which is
+///   saved as its curve: still the loop.
+/// - `loft-self-crossing-spline-0.74.0.sc`, a loft from the whole sketch to a circle: refused, as
+///   from any sketch of two regions, so its body is kept as saved and the open says that the loft
+///   can't be rebuilt. After Undo it builds again with the loop picked as its section.
+#[test]
+fn designs_0_74_0_saved_with_one_region_of_a_self_crossing_spline_open_as_saved() {
+    const LOFT_REFUSED: &str = "Loft1 can't be rebuilt in this version (each loft section must be one profile)";
+    let saved = [(3621.931912280391, 341)];
+    for (file, was, says, rebuilt) in [
+        ("extrude-self-crossing-spline-0.74.0.sc", saved, "B came out differently", vec![UNDER_THE_CROSSING, LOOP_ABOVE_IT]),
+        ("extrude-self-crossing-spline-picked-0.74.0.sc", saved, "B came out differently", vec![LOOP_ABOVE_IT]),
+        ("loft-self-crossing-spline-0.74.0.sc", [(6767.729882527476, 341)], LOFT_REFUSED, vec![]),
+    ] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
+        let mut opened = crate::session();
+        opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+        run(&mut opened, "doc.open", json!({"path": path}));
+        same_bodies(&format!("{file} at once"), &measured(&mut opened), &was);
+        let said = opened.settle_recheck(true).join(" ");
+        assert!(said.contains(says), "{file}: {said}");
+        let kept = measured(&mut opened);
+        assert!(kept.iter().any(|b| (b.0 - was[0].0).abs() < 1e-3 && b.1 == was[0].1), "{file}: {kept:?} after {said}");
+        run(&mut opened, "edit.undo", json!({}));
+        same_bodies(&format!("{file} rebuilt"), &measured(&mut opened), &rebuilt);
+        if says == LOFT_REFUSED {
+            assert!(said.contains("The body as it was saved is kept"), "{said}");
+            let sections = json!([{"sketch": "S", "profiles": [{"point": [15, 20]}]}, {"sketch": "T"}]);
+            let params = json!({"sections": sections, "operation": "new"});
+            run(&mut opened, "timeline.redefine", json!({"feature": "Loft1", "command": "solid.loft", "params": params}));
+            // 30 mm from the loop to a circle of radius 6: between the prisms on the two.
+            let made = measured(&mut opened);
+            let (circle, whole) = (std::f64::consts::PI * 36.0 * 30.0, LOOP_ABOVE_IT.0 * 3.0);
+            assert!(made.len() == 1 && made[0].0 > circle && made[0].0 < whole && made[0].1 < 10, "{made:?}");
+        }
+    }
+    crate::wait_for_kept_designs();
+}
+
+/// A sketch `name` on the plane `offset` mm over XY of one cubic control spline, closed by a line.
+fn closed_cubic(s: &mut Session, name: &str, offset: f64, points: [[f64; 2]; 4]) {
+    let plane = if offset == 0.0 { json!({"plane": "XY", "name": name}) } else { json!({"plane": "XY", "offset": offset.to_string(), "name": name}) };
+    run(s, "sketch.create", plane);
+    run(s, "sketch.spline.control_point", json!({"points": points, "degree": 3}));
+    run(s, "sketch.line", json!({"points": [points[3], points[0]], "infer": false}));
+    run(s, "sketch.finish", json!({}));
+}
+
+/// A spline whose loop meets itself at 9.4° extrudes: over the loop as one closed wall, which turns
+/// back there by more than 170°, SMLib's check refused the body ("Bad NonMonotonic CPts"). The
+/// volumes are the curve's integrals between its passes of the crossing and of the line. The loop
+/// (6.914) lies outside the region it touches (92.635). That one came out as 85.720 before #41751:
+/// its two parts of the curve were joined through the loop, which was taken off it.
+#[test]
+fn a_spline_whose_loop_closes_narrowly_extrudes_every_region() {
+    let mut s = crate::session();
+    closed_cubic(&mut s, "S", 0.0, [[0.157, 19.669], [18.314, -3.433], [-29.985, -9.685], [1.686, -1.327]]);
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 10, "body_name": "B", "operation": "new"}));
+    let got: Vec<f64> = measured(&mut s).iter().map(|b| b.0).collect();
+    let want = [6.914172, 92.634569, 415.323017];
+    assert!(got.len() == 3 && got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-3), "{got:?}, wanted {want:?}");
+}
+
+/// The same for other features from such a loop alone. It is x = 20 + 2 (t^3 - t),
+/// y = k (1/4 - t^2) for t from -1 to 1, which closes at 9.4° and has an area of 16/15 k:
+/// extruded, lofted straight up to the same loop, and revolved about Y, 20 mm from its middle.
+#[test]
+fn a_loop_that_closes_narrowly_extrudes_lofts_and_revolves() {
+    let points = [[19.538, -23.353412], [23.395333, 15.893295], [16.604667, 15.893295], [20.462, -23.353412]];
+    let area = 25.948236;
+    let at = json!([{"point": [20, 0]}]);
+    for (feature, params, want) in [
+        ("solid.extrude", json!({"sketch": "S", "profiles": at, "distance": 10}), 10.0 * area),
+        ("solid.loft", json!({"sections": [{"sketch": "S", "profiles": at}, {"sketch": "T", "profiles": at}], "operation": "new"}), 10.0 * area),
+        ("solid.revolve", json!({"sketch": "S", "profiles": at, "axis": "Y"}), 40.0 * std::f64::consts::PI * area),
+    ] {
+        let mut s = crate::session();
+        closed_cubic(&mut s, "S", 0.0, points);
+        closed_cubic(&mut s, "T", 10.0, points);
+        run(&mut s, feature, params);
+        let got = measured(&mut s);
+        assert!(got.len() == 1 && (got[0].0 - want).abs() < 1e-5 * want, "{feature}: {got:?}, wanted {want}");
+    }
+}
+
+/// #42200: a loop that closes at 2.4°. Cut half-way, its two walls ran side by side and the kernel's
+/// check refused the body ("Bad Gap"). The volumes are the curve's integrals.
+#[test]
+fn a_spline_whose_loop_is_a_thin_sliver_extrudes_every_region() {
+    let mut s = crate::session();
+    closed_cubic(&mut s, "S", 0.0, [[21.391, 7.17], [0.529, -2.092], [4.968, -1.446], [35.138, 14.208]]);
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 10, "body_name": "B", "operation": "new"}));
+    let got: Vec<f64> = measured(&mut s).iter().map(|b| b.0).collect();
+    let want = [0.700483, 1.285498, 20.194905];
+    assert!(got.len() == 3 && got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-5), "{got:?}, wanted {want:?}");
+}
+
+/// #42200: a lone loop that closes at 1.5°, extruded, lofted straight up to the same loop, and revolved
+/// about Y, 20 mm from its middle. Cut half-way it was refused in all three.
+#[test]
+fn a_loop_that_closes_at_a_degree_and_a_half_extrudes_lofts_and_revolves() {
+    let points = [[19.538, -146.669], [23.395, 99.816], [16.605, 99.816], [20.462, -146.669]];
+    let at = json!([{"point": [20, 0]}]);
+    let sections = json!([{"sketch": "S", "profiles": at}, {"sketch": "T", "profiles": at}]);
+    for (feature, params, want) in [
+        ("solid.extrude", json!({"sketch": "S", "profiles": at, "distance": 10}), 1629.419496),
+        ("solid.loft", json!({"sections": sections, "operation": "new"}), 1629.419496),
+        ("solid.revolve", json!({"sketch": "S", "profiles": at, "axis": "Y"}), 20475.889271),
+    ] {
+        let mut s = crate::session();
+        closed_cubic(&mut s, "S", 0.0, points);
+        closed_cubic(&mut s, "T", 10.0, points);
+        run(&mut s, feature, params);
+        let got = measured(&mut s);
+        assert!(got.len() == 1 && (got[0].0 - want).abs() < 1e-5 * want, "{feature}: {got:?}, wanted {want}");
+    }
 }

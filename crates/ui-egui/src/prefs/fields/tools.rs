@@ -8,13 +8,15 @@
 macro_rules! tools_preferences {
     ($next:ident $(, $rest:ident)* ; $($fields:tt)*) => {
         $next! { $($rest),* ; $($fields)*
-            /// Explicit assembly Move uses joint handles; off keeps the previous Move panel.
-            assembly_move_handles: bool = true, PAGE_TOOLS => check_id("joint_move.use_handles");
             /// Feature windows choose Join, New Body or Cut from what their material touches (`op_auto`,
             /// #6901). Off: they keep the operation they open with (Extrude its own Join or Cut), as before.
             auto_operation: bool = true, PAGE_TOOLS => check_id("prefs.auto_operation");
             /// Work on the model directly in the viewport (pull a face to extrude or cut); off by default.
             direct_interaction: bool = false, PAGE_TOOLS;
+            /// How large the arrows that drag a value in the view (Extrude, Fillet, Shell and others) are
+            /// drawn and how near a press takes them, a multiple of their usual size (#38924). 1 (the
+            /// default) is the size they always had.
+            drag_arrow_scale: f32 = 1.0, PAGE_TOOLS, accept(crate::canvas::ARROW_SCALES);
             /// Drive Joints shows the moved parts' old place as a ghost (its Show ghost box, #5905).
             drive_joints_ghost: bool = true, PAGE_TOOLS => check_id_help("prefs.design_tools.ghost", "prefs.design_tools.ghost_tip");
             /// Dragging Extrude's distance arrow stops at flat faces parallel to the profile over it and
@@ -82,6 +84,10 @@ macro_rules! tools_preferences {
             placement_handles: bool = false, PAGE_TOOLS => check_tr("ui.placement_handles");
             /// Reuse a command's safe values and options after it succeeds, until the app closes. Off by default: each dialog opens with its usual defaults.
             remember_dialog_values: bool = false, PAGE_TOOLS => check_id_help("prefs.remember_dialog_values", "prefs.remember_dialog_values.help");
+            /// Section Analysis turns each plane picked for a new cut so the cut face is in sight (#30096).
+            /// Off (the default): the cut keeps the side against the plane's normal, as before. Switched in
+            /// the tool's Options section, never in Preferences; remembered between uses.
+            section_faces_view: bool = false, PAGE_TOOLS;
             /// Snap points (#5912): wherever a point is picked (Move, Align and Measure so far, #5881),
             /// hovering an edge, face or sketch curve shows its centre, middle and end points to snap to. On by default; off, a pick takes only
             /// what is under the pointer, as before.

@@ -141,7 +141,7 @@ def test_a_centred_row_measured_from_the_origin_survives_reaching_zero():
 
 
 def test_pattern_counts_run_from_1_to_10000_and_a_range_rule_does_not_stop_0():
-    with pytest.raises(SolidCraftError, match="pattern count must be 1…10000"):
+    with pytest.raises(SolidCraftError, match=r"pattern count must be 1…10000(?!\d)"):
         execute([
             *holes("2"),
             cmd("config.configure", params=["n"]),
@@ -339,7 +339,7 @@ def test_slot_ids_count_on_from_the_curves_before_it():
         cmd("sketch.slot.overall", p0=[-10, 0], p1=[10, 0], width=4),
     ])[-2]["created"]
     assert created["curves"] == ["l5", "a1", "l6", "a2", "l7"]
-    assert created["points"] == ["p5", "p6", "p7", "p8", "a1.center", "a2.center", "p9"]
+    assert created["points"] == ["p5", "p6", "p7", "p8", "a1.center", "a2.center", "p9", "p10", "p11"]
 
 
 def test_two_concentric_circles_extrude_as_a_ring():
