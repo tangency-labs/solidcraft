@@ -4448,10 +4448,11 @@ pub(crate) fn refresh_sketch_links_with(
                 }
             });
             let found = found.or_else(|| {
-                if !crate::name_lookup::refound_at_saved_point(name, *at, st.body(body)) {
-                    return None;
-                }
-                let hit = unchanged_face_at_saved_point(st, plane, l, sk, body, *at)?;
+                let refound = crate::name_lookup::refound_at_saved_point(name, *at, st.body(body));
+                let hit = refound
+                    .then(|| unchanged_face_at_saved_point(st, plane, l, sk, body, *at))
+                    .flatten()
+                    .or_else(|| unchanged_merged_face(st, plane, l, sk, body, name, *at))?;
                 warn.push(format!("projected face `{name}` has a new name; it was found again at its saved point, with the same edges"));
                 Some(hit)
             });
@@ -4842,18 +4843,36 @@ pub(crate) fn refresh_sketch_links_with(
 /// or is not the only face under the point is still lost, and the sketch fails as before. A link
 /// with members left out (`omit_edges`) keeps them by edge names, so it is not re-found this way.
 fn unchanged_face_at_saved_point(st: &ModelState, plane: &Plane, l: &Link, sk: &Sketch, body: &str, at: Vec3) -> Option<(usize, Vec3)> {
-    if !l.omit_edges.is_empty() || l.kind == LinkKind::Intersect {
-        return None;
-    }
     let target = st.body(body)?;
-    let tolerance = (target.body.size() * 1e-6).max(1e-6);
-    let unchanged = |index: usize, p: Vec3| {
-        resolve_named_face(st, plane, l.kind, body, index, p, &std::collections::BTreeSet::new(), false, l.scan_fit)
-            .is_ok_and(|r| holds_geometry(sk, l, &r.geom, tolerance))
-    };
-    let mut same = crate::name_lookup::faces_at_saved_point(target, at).into_iter().filter(|(index, p)| unchanged(*index, *p));
+    let mut same =
+        crate::name_lookup::faces_at_saved_point(target, at).into_iter().filter(|(index, p)| face_unchanged(st, plane, l, sk, body, *index, *p));
     let found = same.next()?;
     same.next().is_none().then_some(found)
+}
+
+/// A face link whose saved face a Join merged into the face it runs on into, on the same surface
+/// (#4361): the wall of a joined tab named `F22:side:a5` is part of `F11:side:a9` now. When the
+/// design was saved, the merged face had the other name. The model's history says which face the
+/// named one is part of ([`crate::name_lookup::merged_surface_face`]), and it is taken only when
+/// projecting it gives exactly the geometry the link holds, as for
+/// [`unchanged_face_at_saved_point`]: then the saved face was the whole merged one already, and
+/// the sketch gains nothing.
+fn unchanged_merged_face(st: &ModelState, plane: &Plane, l: &Link, sk: &Sketch, body: &str, name: &str, at: Vec3) -> Option<(usize, Vec3)> {
+    let hit = crate::name_lookup::merged_surface_face(st, name, at)?;
+    let on_body = st.bodies.get(hit.body).is_some_and(|b| b.name == body);
+    (on_body && face_unchanged(st, plane, l, sk, body, hit.face, hit.point)).then_some((hit.face, hit.point))
+}
+
+/// Whether projecting face `index` of `body` (picked at `p`) gives exactly the geometry link `l` of
+/// `sk` holds. Never for a link with members left out, or a section.
+fn face_unchanged(st: &ModelState, plane: &Plane, l: &Link, sk: &Sketch, body: &str, index: usize, p: Vec3) -> bool {
+    if !l.omit_edges.is_empty() || l.kind == LinkKind::Intersect {
+        return false;
+    }
+    let Some(target) = st.body(body) else { return false };
+    let tolerance = (target.body.size() * 1e-6).max(1e-6);
+    resolve_named_face(st, plane, l.kind, body, index, p, &std::collections::BTreeSet::new(), false, l.scan_fit)
+        .is_ok_and(|r| holds_geometry(sk, l, &r.geom, tolerance))
 }
 
 /// An edge link whose stored `name` finds no edge of `body` now, found again as the one edge its
