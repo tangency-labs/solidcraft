@@ -178,6 +178,16 @@ impl SolveReport {
     pub fn keeps_orientation(&self) -> bool {
         self.ok() && self.folded.is_empty()
     }
+    /// Accept orientation flips on an already-solved sketch: clears `folded` and removes those
+    /// constraint IDs from `failing` (where the solver copies them). Does nothing if the sketch
+    /// did not solve (`!self.ok()`), so genuine constraint conflicts are never cleared.
+    pub fn accept_flips(&mut self) {
+        if !self.ok() || self.folded.is_empty() {
+            return;
+        }
+        let folded = std::mem::take(&mut self.folded);
+        self.failing.retain(|id| !folded.contains(id));
+    }
     /// Why a solve failed or turned over: the constraints whose orientation the edit flips,
     /// or else `conflict` of the constraints still violated (listed, comma-separated).
     pub fn failure(&self, conflict: impl FnOnce(&str) -> String) -> String {
@@ -194,9 +204,24 @@ impl SolveReport {
         if self.folded.is_empty() {
             conflict(&self.failing.join(", "))
         } else {
-            format!("the new values would flip the sketch over ({} would change orientation)", self.folded.join(", "))
+            format!("{FLIP_REFUSAL_PREFIX}{}{FLIP_REFUSAL_SUFFIX}", self.folded.join(", "))
         }
     }
+}
+
+/// Shared prefix and suffix of [`SolveReport::failure`] for orientation flips, so callers
+/// detecting a flip refusal never duplicate the wording.
+const FLIP_REFUSAL_PREFIX: &str = "the new values would flip the sketch over (";
+const FLIP_REFUSAL_SUFFIX: &str = " would change orientation)";
+
+/// If `msg` is a constraint-orientation flip refusal produced by [`SolveReport::failure`],
+/// returns the comma-separated list of constraint IDs whose orientation would flip.
+pub fn flipped_constraints_in_refusal(msg: &str) -> Option<&str> {
+    let start = msg.find(FLIP_REFUSAL_PREFIX)? + FLIP_REFUSAL_PREFIX.len();
+    let rest = msg.get(start..)?;
+    let end = rest.find(FLIP_REFUSAL_SUFFIX)?;
+    let list = rest.get(..end)?.trim();
+    (!list.is_empty()).then_some(list)
 }
 
 /// Variable layout: point → (x var, y var), circle → radius var. The point coordinates come
@@ -7555,5 +7580,41 @@ mod lm_buffer_tests {
                 assert!((off.abs() - 2.0).abs() < 1e-7, "distance {off}");
             }
         }
+    }
+
+    #[test]
+    fn flip_refusal_helper_extracts_constraints_and_accept_flips_clears_only_solved() {
+        let mut solved = SolveReport {
+            status: SolveStatus::Solved,
+            dof: 0,
+            sliding: 0,
+            iterations: 1,
+            max_residual: 0.0,
+            failing: vec!["c1".into(), "c2".into()],
+            folded: vec!["c1".into(), "c2".into()],
+            continuations: 0,
+            point_determined: Vec::new(),
+            curve_determined: Vec::new(),
+            redundant: Vec::new(),
+            oversized: None,
+            oversized_group: false,
+            wires: None,
+        };
+        let msg = solved.failure(|f| format!("conflict ({f})"));
+        assert_eq!(flipped_constraints_in_refusal(&msg), Some("c1, c2"));
+        assert_eq!(flipped_constraints_in_refusal(&format!("sketch `Sketch1`: {msg}; the values were not changed")), Some("c1, c2"));
+        assert_eq!(flipped_constraints_in_refusal("that would over-constrain the sketch"), None);
+
+        solved.accept_flips();
+        assert!(solved.keeps_orientation());
+        assert!(solved.folded.is_empty());
+        assert!(solved.failing.is_empty());
+
+        // A genuinely failed solve must never clear its folded/failing lists.
+        let mut failed = SolveReport { status: SolveStatus::Failed, failing: vec!["c1".into()], folded: vec!["c1".into()], ..solved };
+        failed.accept_flips();
+        assert!(!failed.keeps_orientation());
+        assert_eq!(failed.folded, vec!["c1"]);
+        assert_eq!(failed.failing, vec!["c1"]);
     }
 }

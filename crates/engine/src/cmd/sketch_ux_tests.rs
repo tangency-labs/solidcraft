@@ -4137,3 +4137,116 @@ fn a_sketch_number_given_as_no_number_is_refused_naming_it() {
     }
     run(&mut Session::default(), "sketch.create", json!({"plane": "XY", "offset": ""}));
 }
+
+/// Two triangles (a-b-c, d-e-f) joined by links a-d, b-e, c-f (same geometry as
+/// `parameters_tests::linkage_session`). Setting the nine distances to `LINKAGE_FLIPPING` is
+/// solvable only by mirroring the top triangle (d-e-f).
+const LINKAGE_LAYOUT: [[f64; 2]; 6] = [[0.0, 0.0], [40.0, 0.0], [18.0, 30.0], [8.0, 55.0], [52.0, 48.0], [30.0, 80.0]];
+const LINKAGE_PAIRS: [(usize, usize); 9] = [(0, 1), (1, 2), (2, 0), (3, 4), (4, 5), (5, 3), (0, 3), (1, 4), (2, 5)];
+const LINKAGE_FLIPPING: [f64; 9] = [
+    26.483003374917082,
+    90.0253808040292,
+    84.67215428223084,
+    54.580784880976275,
+    68.12871394439186,
+    30.98508537669166,
+    116.94895853350752,
+    103.75535113133466,
+    32.83103173640168,
+];
+
+fn linkage_flip_sketch(count: usize) -> (Session, Vec<String>) {
+    let ids = ["a", "b", "c", "d", "e", "f"];
+    let mut s = new_sketch();
+    for (id, at) in ids.iter().zip(LINKAGE_LAYOUT) {
+        run(&mut s, "sketch.point", json!({"point": at, "id": id}));
+    }
+    run(&mut s, "sketch.constraint.horizontal_vertical", json!({"points": ["a", "b"], "mode": "horizontal"}));
+    let params = LINKAGE_PAIRS
+        .iter()
+        .take(count)
+        .map(|&(i, j)| run(&mut s, "sketch.dimension", json!({"entities": [ids[i], ids[j]]}))["param"].as_str().unwrap().to_string())
+        .collect();
+    (s, params)
+}
+
+fn top_triangle_turn(s: &Session) -> bool {
+    let (d, e, f) = (pt(s, "d"), pt(s, "e"), pt(s, "f"));
+    (e - d).cross(f - d) > 0.0
+}
+
+/// `sketch.dimension` refuses a value that flips constraint orientations by default, accepts it
+/// cleanly when `allow_flip: true`, and still refuses genuine constraint conflicts.
+#[test]
+fn sketch_dimension_allow_flip_accepts_orientation_flip_but_refuses_conflicts() {
+    // Place 8 of the 9 linkage dimensions and move them to `LINKAGE_FLIPPING[0..8]` (still 1 DOF,
+    // top triangle unflipped). Adding the 9th dimension (c-f = LINKAGE_FLIPPING[8]) can only solve
+    // by flipping the top triangle (d-e-f).
+    let (mut s, params) = linkage_flip_sketch(8);
+    let mut prep = serde_json::Map::new();
+    for (name, val) in params.iter().zip(&LINKAGE_FLIPPING[..8]) {
+        prep.insert(name.clone(), json!(format!("{val} mm")));
+    }
+    run(&mut s, "parameters.change", json!({"changes": prep}));
+    assert!(top_triangle_turn(&s), "top triangle starts unflipped");
+
+    let err = s.execute("sketch.dimension", &json!({"entities": ["c", "f"], "value": LINKAGE_FLIPPING[8]})).unwrap_err().to_string();
+    assert!(solidcraft_sketch::flipped_constraints_in_refusal(&err).is_some(), "expected flip refusal, got: {err}");
+    assert!(top_triangle_turn(&s), "refused dimension must keep top triangle unflipped");
+
+    // Non-boolean allow_flip is rejected.
+    let bad_err =
+        s.execute("sketch.dimension", &json!({"entities": ["c", "f"], "value": LINKAGE_FLIPPING[8], "allow_flip": "yes"})).unwrap_err().to_string();
+    assert!(bad_err.contains("allow_flip"), "{bad_err}");
+
+    // Opting in accepts the flip: the 9th dimension is added and the top triangle flips cleanly.
+    let out = run(&mut s, "sketch.dimension", json!({"entities": ["c", "f"], "value": LINKAGE_FLIPPING[8], "allow_flip": true}));
+    assert!((out["measured"].as_f64().unwrap() - LINKAGE_FLIPPING[8]).abs() < 1e-4, "{out}");
+    assert!(!top_triangle_turn(&s), "top triangle should flip when allow_flip: true");
+
+    // A genuine conflict (impossible distance between a and f) is still refused even with allow_flip: true.
+    let conflict = s.execute("sketch.dimension", &json!({"entities": ["a", "f"], "value": 5000, "allow_flip": true})).unwrap_err().to_string();
+    assert!(solidcraft_sketch::flipped_constraints_in_refusal(&conflict).is_none(), "conflict must not look like a flip: {conflict}");
+}
+
+/// `parameters.change` refuses an edit that flips constraint orientations by default, adopts the
+/// flipped sketch cleanly with no lingering warning when `allow_flip: true`, and undoes in one step.
+#[test]
+fn parameters_change_allow_flip_adopts_flipped_sketch_cleanly_and_undoes() {
+    // Prepare the first 8 linkage dimensions at `LINKAGE_FLIPPING[0..8]` (top triangle unflipped),
+    // place the 9th dimension (c-f) at its current length, then edit that single dimension to
+    // `LINKAGE_FLIPPING[8]` which can only solve by flipping the top triangle (d-e-f).
+    let (mut s, params) = linkage_flip_sketch(8);
+    let mut prep = serde_json::Map::new();
+    for (name, val) in params.iter().zip(&LINKAGE_FLIPPING[..8]) {
+        prep.insert(name.clone(), json!(format!("{val} mm")));
+    }
+    run(&mut s, "parameters.change", json!({"changes": prep}));
+    let param = run(&mut s, "sketch.dimension", json!({"entities": ["c", "f"]}))["param"].as_str().unwrap().to_string();
+    let flip_expr = format!("{} mm", LINKAGE_FLIPPING[8]);
+    assert!(top_triangle_turn(&s), "top triangle starts unflipped");
+
+    // Default refuses the flip.
+    let err = s.execute("parameters.change", &json!({"name": param, "expression": flip_expr})).unwrap_err().to_string();
+    assert!(solidcraft_sketch::flipped_constraints_in_refusal(&err).is_some(), "expected flip refusal, got: {err}");
+    assert!(top_triangle_turn(&s));
+
+    // Non-boolean allow_flip is rejected.
+    let bad_err = s.execute("parameters.change", &json!({"name": param, "expression": flip_expr, "allow_flip": "yes"})).unwrap_err().to_string();
+    assert!(bad_err.contains("allow_flip"), "{bad_err}");
+
+    // Opting in succeeds, adopts the flipped triangle, and leaves no warning on the sketch.
+    let undo_before = run(&mut s, "document.inspect", json!({}))["undo"].as_u64().unwrap();
+    run(&mut s, "parameters.change", json!({"name": param, "expression": flip_expr, "allow_flip": true}));
+    assert!(!top_triangle_turn(&s), "top triangle should flip when allow_flip: true");
+    let sketch_id = s.active_sketch.unwrap();
+    let result = s.model.results.iter().find(|r| r.id == sketch_id).unwrap();
+    assert!(result.warning.is_none(), "adopted flipped sketch must have no lingering warning: {:?}", result.warning);
+    assert!(result.state.sketch(sketch_id).unwrap().report.keeps_orientation());
+
+    // Single undo step reverts both the parameter and the flipped geometry.
+    let undo_after = run(&mut s, "document.inspect", json!({}))["undo"].as_u64().unwrap();
+    assert_eq!(undo_after, undo_before + 1);
+    run(&mut s, "edit.undo", json!({}));
+    assert!(top_triangle_turn(&s), "undo must restore unflipped top triangle");
+}

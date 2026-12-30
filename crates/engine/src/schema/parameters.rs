@@ -413,6 +413,11 @@ pub struct ParamChangeKeys {
     /// With an `expression` the new value is set too.
     #[serde(default, deserialize_with = "new_name_key")]
     pub new_name: Option<String>,
+    /// True to accept solved sketches when the new value flips existing constraint orientations
+    /// (refused by default). Genuine constraint conflicts and collapsed geometry remain refused.
+    /// Default: false.
+    #[serde(default, deserialize_with = "allow_flip_flag")]
+    pub allow_flip: Option<bool>,
 }
 
 fn changes_map<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Map<String, Value>>, D::Error> {
@@ -461,6 +466,14 @@ fn favorite_flag<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Err
         Value::Null => Ok(None),
         Value::Bool(b) => Ok(Some(b)),
         _ => Err(D::Error::custom(whole("`favorite` must be true or false"))),
+    }
+}
+
+fn allow_flip_flag<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    match Value::deserialize(d)? {
+        Value::Null => Ok(None),
+        Value::Bool(b) => Ok(Some(b)),
+        _ => Err(D::Error::custom(whole("`allow_flip` must be true or false"))),
     }
 }
 
@@ -516,7 +529,7 @@ impl<'de> Deserialize<'de> for ParamChangeParams {
             };
             // Otherwise a single change: `changes` isn't there, and `delete` isn't text.
             if let Some(only) = only {
-                keys.retain(|k, _| k == only || !CHANGE_KEYS.contains(&k.as_str()));
+                keys.retain(|k, _| k == only || (only == "changes" && k == "allow_flip") || !CHANGE_KEYS.contains(&k.as_str()));
             }
             // `value` is read only when `expression` isn't a number or text.
             else if matches!(keys.get("expression"), Some(Value::String(_) | Value::Number(_))) {
@@ -527,7 +540,7 @@ impl<'de> Deserialize<'de> for ParamChangeParams {
     }
 }
 
-const CHANGE_KEYS: [&str; 9] = ["changes", "delete", "name", "expression", "value", "unit", "comment", "favorite", "new_name"];
+const CHANGE_KEYS: [&str; 10] = ["changes", "delete", "name", "expression", "value", "unit", "comment", "favorite", "new_name", "allow_flip"];
 
 impl JsonSchema for ParamChangeParams {
     fn schema_name() -> Cow<'static, str> {

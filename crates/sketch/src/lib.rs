@@ -308,6 +308,7 @@ pub use solver::TOL as SOLVE_TOLERANCE;
 pub use solver::constraint_residual;
 pub use solver::determined_by;
 pub use solver::fillets_kept;
+pub use solver::flipped_constraints_in_refusal;
 pub use solver::flips_from_stored;
 pub use solver::joints_doubled_back;
 pub use solver::keep_driven_angles_inside;

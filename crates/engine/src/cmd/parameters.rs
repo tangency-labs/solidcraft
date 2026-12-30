@@ -423,8 +423,13 @@ fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "parameters.change";
     let solved = s.solved_sketches();
     let issues_before = s.joint_issues().clone();
+    let allow_flip = match p.get("allow_flip") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err(bad(cmd, "`allow_flip` must be true or false")),
+    };
     if let Some(changes) = p.get("changes") {
-        return change_many(s, changes, &solved, &issues_before);
+        return change_many(s, changes, &solved, &issues_before, allow_flip);
     }
     if let Some(n) = str_(p, "delete") {
         check_pending_move_delete(s, n.trim(), cmd)?;
@@ -536,7 +541,7 @@ fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
         keep_dimension_start(s, &name);
         keep_lines_at_rounds(s);
     }
-    s.settle_value_edit(&solved)?;
+    s.settle_value_edit_allowing_flip(&solved, allow_flip)?;
     let live_driven = s.model.state().driven_params();
     let (vals, _) = s.doc.param_values_with(Some(&live_driven));
     // Only a new expression is refused for a text it can't make; a comment or a rename alone
@@ -728,7 +733,9 @@ fn keep_dimension_start(s: &mut Session, name: &str) {
         let reference: Vec<_> = stored.points.iter().map(|p| p.pos).collect();
         let offsets = !(trial.offsets.is_empty() && trial.freeform_offsets.is_empty() && trial.freeform_chain_offsets.is_empty());
         let hold = Hold { points, radii: Vec::new() };
-        let mut solved = !offsets && solve_with(&mut trial, &hold, Some(&reference), Analysis::StatusOnly, None).keeps_orientation();
+        let mut solved = !offsets
+            && solve_with(&mut trial, &hold, Some(&reference), Analysis::StatusOnly, None).keeps_orientation()
+            && solidcraft_sketch::flips_from_stored(&trial, stored).is_empty();
         if offsets || (solved && !joints_doubled_back(stored, &trial).is_empty()) {
             // A solve against stale offset points can stretch an attached cap into a different
             // tangency branch. Keep the start through the complete solve/refresh sequence.
@@ -855,7 +862,13 @@ fn arc_radii(sketch: &Sketch) -> Vec<(String, f64)> {
 
 /// `parameters.change {changes}`: several existing parameters set at once, so a design is
 /// rebuilt once for all of them instead of once per parameter.
-fn change_many(s: &mut Session, changes: &Value, solved: &crate::SketchValues, issues_before: &crate::JointIssues) -> Result<Value> {
+fn change_many(
+    s: &mut Session,
+    changes: &Value,
+    solved: &crate::SketchValues,
+    issues_before: &crate::JointIssues,
+    allow_flip: bool,
+) -> Result<Value> {
     let cmd = "parameters.change";
     let Some(map) = changes.as_object() else { return Err(bad(cmd, "`changes` must be an object of name: expression")) };
     if map.is_empty() {
@@ -888,7 +901,7 @@ fn change_many(s: &mut Session, changes: &Value, solved: &crate::SketchValues, i
         keep_dimension_start(s, name);
     }
     keep_lines_at_rounds(s);
-    s.settle_value_edit(solved)?;
+    s.settle_value_edit_allowing_flip(solved, allow_flip)?;
     let live_driven = s.model.state().driven_params();
     let (vals, _) = s.doc.param_values_with(Some(&live_driven));
     let changed = list.iter().map(|(n, _)| (n.clone(), vals.get(n).map(|v| expr::round_reported(expr::reported_value(*v))))).collect();

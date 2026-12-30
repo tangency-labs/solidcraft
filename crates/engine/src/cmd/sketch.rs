@@ -532,7 +532,20 @@ pub fn edit<T>(
     strict: bool,
     f: impl FnOnce(&mut Sketch, &mut solidcraft_doc::Document) -> Result<T>,
 ) -> Result<(T, Value)> {
-    let (out, info) = edit_solve(s, p, cmd, strict, f)?;
+    edit_with_flip(s, p, cmd, strict, false, f)
+}
+
+/// [`edit`], optionally permitting solved orientation flips (`allow_flip: true`) when the caller
+/// explicitly opts into flipping constraint orientations.
+fn edit_with_flip<T>(
+    s: &mut Session,
+    p: &Value,
+    cmd: &str,
+    strict: bool,
+    allow_flip: bool,
+    f: impl FnOnce(&mut Sketch, &mut solidcraft_doc::Document) -> Result<T>,
+) -> Result<(T, Value)> {
+    let (out, info) = edit_solve_with_flip(s, p, cmd, strict, allow_flip, f)?;
     Ok((out, info.and_then(|info| serde_json::to_value(info).ok()).unwrap_or(Value::Null)))
 }
 
@@ -544,11 +557,23 @@ pub(super) fn edit_solve<T>(
     strict: bool,
     f: impl FnOnce(&mut Sketch, &mut solidcraft_doc::Document) -> Result<T>,
 ) -> Result<(T, Option<SketchSolve>)> {
+    edit_solve_with_flip(s, p, cmd, strict, false, f)
+}
+
+/// [`edit_solve`] with an explicit `allow_flip` flag.
+fn edit_solve_with_flip<T>(
+    s: &mut Session,
+    p: &Value,
+    cmd: &str,
+    strict: bool,
+    allow_flip: bool,
+    f: impl FnOnce(&mut Sketch, &mut solidcraft_doc::Document) -> Result<T>,
+) -> Result<(T, Option<SketchSolve>)> {
     if s.sheet_sketching() {
         return sketch_store::edit_sheet(s, p, cmd, f);
     }
     let id = sketch_store::target(s, p, cmd)?;
-    let (out, rep) = edit_solved(s, id, strict, Analysis::Freedom, |sk, doc| Ok((f(sk, doc)?, Left::Unsolved)))?;
+    let (out, rep) = edit_solved_with_flip(s, id, strict, allow_flip, Analysis::Freedom, |sk, doc| Ok((f(sk, doc)?, Left::Unsolved)))?;
     Ok((out, rep.as_ref().map(solve_info)))
 }
 
@@ -605,7 +630,19 @@ pub(super) fn edit_solved<T>(
     analysis: Analysis,
     f: impl FnOnce(&mut Sketch, &mut solidcraft_doc::Document) -> Result<(T, Left)>,
 ) -> Result<(T, Option<SolveReport>)> {
-    edit_solved_reading(s, id, strict, analysis, f, |out, _| out)
+    edit_solved_reading_with_flip(s, id, strict, false, analysis, f, |out, _| out)
+}
+
+/// [`edit_solved`] with an explicit `allow_flip` flag.
+fn edit_solved_with_flip<T>(
+    s: &mut Session,
+    id: u64,
+    strict: bool,
+    allow_flip: bool,
+    analysis: Analysis,
+    f: impl FnOnce(&mut Sketch, &mut solidcraft_doc::Document) -> Result<(T, Left)>,
+) -> Result<(T, Option<SolveReport>)> {
+    edit_solved_reading_with_flip(s, id, strict, allow_flip, analysis, f, |out, _| out)
 }
 
 /// [`edit_solved`], with `read` making the reply from what `f` returned and the solved sketch: the
@@ -614,6 +651,19 @@ fn edit_solved_reading<T, U>(
     s: &mut Session,
     id: u64,
     strict: bool,
+    analysis: Analysis,
+    f: impl FnOnce(&mut Sketch, &mut solidcraft_doc::Document) -> Result<(T, Left)>,
+    read: impl FnOnce(T, &Sketch) -> U,
+) -> Result<(U, Option<SolveReport>)> {
+    edit_solved_reading_with_flip(s, id, strict, false, analysis, f, read)
+}
+
+/// [`edit_solved_reading`] with an explicit `allow_flip` flag.
+fn edit_solved_reading_with_flip<T, U>(
+    s: &mut Session,
+    id: u64,
+    strict: bool,
+    allow_flip: bool,
     analysis: Analysis,
     f: impl FnOnce(&mut Sketch, &mut solidcraft_doc::Document) -> Result<(T, Left)>,
     read: impl FnOnce(T, &Sketch) -> U,
@@ -633,7 +683,7 @@ fn edit_solved_reading<T, U>(
         let ids: std::collections::HashSet<_> = sk.constraints.iter().filter(|c| !c.driven).map(|c| c.id.as_str()).collect();
         sk.diametral_tapers.retain(|id| ids.contains(id.as_str()));
     }
-    let mut rep = steps.finish(&doc, &mut sk, left, analysis)?;
+    let mut rep = steps.finish_with_flip(&doc, &mut sk, left, analysis, allow_flip)?;
     let out = read(out, &sk);
     let gone = sk.drop_offset_leftovers();
     if let Some(rep) = rep.as_mut() {
@@ -734,6 +784,18 @@ impl EditSteps {
     /// keep it. When it returns [`Left::Solved`] (and offsets need not be recomputed) the sketch
     /// is not solved again and the report is `None`.
     fn finish(self, doc: &solidcraft_doc::Document, sk: &mut Sketch, left: Left, analysis: Analysis) -> Result<Option<SolveReport>> {
+        self.finish_with_flip(doc, sk, left, analysis, false)
+    }
+
+    /// [`Self::finish`] with an explicit `allow_flip` flag.
+    fn finish_with_flip(
+        self,
+        doc: &solidcraft_doc::Document,
+        sk: &mut Sketch,
+        left: Left,
+        analysis: Analysis,
+        allow_flip: bool,
+    ) -> Result<Option<SolveReport>> {
         let EditSteps { id, live_driven, stored, pre, before, guard } = self;
         if let Some(guard) = &guard {
             guard.check(sk, "")?;
@@ -749,8 +811,9 @@ impl EditSteps {
                 wires: sk.wires != wires || sk.wire_constraints != wire_constraints,
                 held,
                 was_big,
+                allow_flip,
             },
-            None => Strict::default(),
+            None => Strict { allow_flip, ..Strict::default() },
         };
         // A curve that took an offset spline's generated node (drawn from its end) gets its own point there.
         sk.detach_offset_points()?;
@@ -873,7 +936,7 @@ fn shown_if_shrunk(
 /// The 3D constraints (#10608) are settled apart, see [`Strict`]. A 3D group that fails moves
 /// none of its curves; a planar solve that fails keeps the 3D curves as the 3D solve left them.
 fn settle(strict: Strict, mut rep: SolveReport, sk: &mut Sketch, unsolved: Sketch, pre: &[String]) -> Result<SolveReport> {
-    let Strict { planar: strict, wires: strict_wires, held, was_big } = strict;
+    let Strict { planar: strict, wires: strict_wires, held, was_big, allow_flip } = strict;
     let collapse = wire_collapse(&unsolved, sk);
     if strict_wires && let Some(why) = collapse.clone() {
         return Err(EngineError::Other(why));
@@ -900,6 +963,9 @@ fn settle(strict: Strict, mut rep: SolveReport, sk: &mut Sketch, unsolved: Sketc
     // A non-strict edit's 3D solve that squeezed a curve away keeps the curves as the edit left them.
     if !strict_wires && collapse.is_some() {
         sk.wires.clone_from(&unsolved.wires);
+    }
+    if strict && allow_flip && rep.ok() && !rep.folded.is_empty() {
+        rep.accept_flips();
     }
     if strict && !rep.keeps_orientation() {
         let mut held = String::new();
@@ -953,6 +1019,7 @@ pub(super) struct Strict {
     wires: bool,
     held: std::collections::HashSet<String>,
     was_big: bool,
+    allow_flip: bool,
 }
 
 /// Why solving `before` into `after` collapsed a drawn 3D curve (#10608), as `shrunk` and
@@ -6428,13 +6495,18 @@ fn dimension_result(s: &mut Session, p: &Value) -> Result<DimensionResult> {
         Some(Value::Bool(b)) => *b,
         Some(_) => return Err(bad(cmd, "`half_axes` must be true or false")),
     };
+    let allow_flip = match p.get("allow_flip") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err(bad(cmd, "`allow_flip` must be true or false")),
+    };
     let mut axis = None;
     let mut scaled = None;
     let mut before = None;
     let (mut residual, mut new_id) = (None, String::new());
     let start = s.doc.clone();
     let live_driven = (!s.model.results.is_empty()).then(|| s.model.state().driven_params());
-    let ((param, kind_name, current), info) = edit(s, p, cmd, true, |sk, doc| {
+    let ((param, kind_name, current), info) = edit_with_flip(s, p, cmd, true, allow_flip, |sk, doc| {
         before = Some(dof_now(sk));
         let ents: Vec<String> = ents
             .iter()
