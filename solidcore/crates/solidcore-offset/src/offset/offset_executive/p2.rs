@@ -11957,6 +11957,7 @@ mod tests {
     /// is 0.004 off it halfway between two of them, does not.
     #[test]
     fn an_open_edge_off_the_rim_between_its_quarters_is_not_on_the_rim() {
+        use crate::curve::curve::Curve;
         use crate::nurbs::b_spline_curve::BSplineCurve;
         use crate::nurbs::crv_basic::Curve as NurbCurve;
         use crate::nurbs::math::{CPoint, NOW};
