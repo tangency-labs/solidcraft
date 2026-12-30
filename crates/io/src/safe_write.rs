@@ -538,7 +538,7 @@ fn is_damaged(path: &Path) -> bool {
         let mut f = fs::File::open(path)?;
         let len = f.metadata()?.len();
         let mut head = Vec::new();
-        f.by_ref().take(TORN.len() as u64).read_to_end(&mut head)?;
+        (&mut f).take(TORN.len() as u64).read_to_end(&mut head)?;
         if head.is_empty() || head == TORN {
             return Ok(true);
         }
