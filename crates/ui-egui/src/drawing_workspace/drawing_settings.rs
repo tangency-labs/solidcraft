@@ -124,7 +124,7 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let note = settings.note(ctx, &drawing.font);
     let inks = sheet_colours(app).2;
     let mut change = None;
-    let closed = ui_kit::Window::new(egui::Id::unique("sc_drawing_settings"), "settings", tr!("cmd.drawing_set")).show_body(ctx, |ui| {
+    let closed = ui_kit::Window::new(egui::Id::unique("sc_drawing_settings"), "settings", tr!("cmd.drawing_set")).cards(2.0).show_body(ctx, |ui| {
         change = rows(ui, &drawing, &mut settings.font_filter, note.as_deref());
         if let Some(asked) = layer_rows(ui, &drawing, &inks, &mut settings) {
             change = Some(asked);
@@ -210,9 +210,9 @@ fn rows(ui: &mut egui::Ui, drawing: &Drawing, font_filter: &mut String, note: Op
     change
 }
 
-/// The lines' section: the line group, then each layer of lines with its colour (#33220) beside the
-/// weight that goes over the group's (#25625). A layer with no weight of
-/// its own yet has a colour alone. The key and value `drawing.set` takes for the one changed.
+/// The lines' section: the line group, then a table of the layers, each with the weight that goes
+/// over the group's (#25625) and its colour (#33220). A layer with no weight of its own yet says it
+/// is automatic. The key and value `drawing.set` takes for the one changed.
 fn layer_rows(ui: &mut egui::Ui, drawing: &Drawing, inks: &SheetInks, settings: &mut Settings) -> Option<(&'static str, Value)> {
     let Settings { weights: (texts, filled), colour: picking, .. } = settings;
     // Only a field whose saved weight changed is refilled, so text typed in another and not yet
@@ -231,28 +231,44 @@ fn layer_rows(ui: &mut egui::Ui, drawing: &Drawing, inks: &SheetInks, settings: 
     ui_kit::text(ui, tr!("ui.drawing_settings.layers"), ui_kit::Text::Note("drawing_settings_layers"));
     let mut change = line_group_row(ui, drawing);
     let group = Pens::from(drawing.line_group);
-    for layer in Layer::ALL {
-        let label = solidcraft_ui_text::tr_by_id(layer_label(layer));
-        ui_kit::row(ui, label, |ui| {
-            // The weight, then the colour and its reset at the row's end, so each stands in a column.
-            let t = solidcraft_theme::Tokens::get();
-            let colours = 2.0 * (ui_kit::row_height() + ui.spacing().item_spacing.x) + t.space_6;
-            let field = (ui.available_width() - colours).max(0.0);
-            if let Layer::Pen(pen) = layer
-                && let Some(at) = Pen::ALL.iter().position(|of| *of == pen)
-                && let Some(text) = texts.get_mut(at)
-                && let Some(weight) = layer_weight(ui, text, group.width_mm(pen), field)
-            {
-                change = Some(("line_weights", json!({ pen.name(): weight })));
-            }
-            if !matches!(layer, Layer::Pen(_)) {
-                ui.add_space(field + ui.spacing().item_spacing.x);
-            }
-            if let Some(colour) = layer_colour(ui, drawing, inks, layer, picking) {
-                change = Some(("line_colours", json!({ layer.name(): colour })));
-            }
-        });
-    }
+    let t = solidcraft_theme::Tokens::get();
+    // The swatch, the gap and the reset button, so the column is never narrower than they are.
+    let colour = 2.0 * ui_kit::row_height() + t.space_6 + ui.spacing().item_spacing.x;
+    let columns = [
+        ui_kit::Column::new(tr!("ui.drawing_settings.column_layer"), 1.0).flex(),
+        ui_kit::Column::new(tr!("ui.drawing_settings.column_weight"), 1.0).flex(),
+        ui_kit::Column::new(tr!("ui.drawing_settings.column_colour"), 0.0).min_content_width(colour),
+    ];
+    ui_kit::table_fitted(ui, "drawing_layers", &columns, "", |ui, table| {
+        table.headers(ui, |_, _| false);
+        for layer in Layer::ALL {
+            let label = solidcraft_ui_text::tr_by_id(layer_label(layer));
+            table.row(ui, layer.name(), false, |row| {
+                row.cell(|ui| ui_kit::text(ui, label, ui_kit::Text::Cell));
+                // The controls keep their layer's name, not their column's, for a screen reader.
+                let weight = row.cell(|ui| {
+                    ui_kit::named_control(ui, label, |ui| match layer {
+                        Layer::Pen(pen) => {
+                            let at = Pen::ALL.iter().position(|of| *of == pen)?;
+                            let weight = layer_weight(ui, texts.get_mut(at)?, group.width_mm(pen))?;
+                            Some(json!({ pen.name(): weight }))
+                        }
+                        // No weight of its own yet: it draws at the width its kind of thing has.
+                        _ => {
+                            ui_kit::text(ui, tr!("ui.drawing_panel.auto"), ui_kit::Text::Cell);
+                            None
+                        }
+                    })
+                });
+                if let Some(weight) = weight {
+                    change = Some(("line_weights", weight));
+                }
+                if let Some(colour) = row.cell(|ui| ui_kit::named_control(ui, label, |ui| layer_colour(ui, drawing, inks, layer, picking))) {
+                    change = Some(("line_colours", json!({ layer.name(): colour })));
+                }
+            });
+        }
+    });
     help(ui, tr!("ui.drawing_settings.layers"), "ui.drawing_settings.line_weights_help");
     help(ui, tr!("ui.drawing_settings.layers"), "ui.drawing_settings.line_colours_help");
     change
@@ -274,11 +290,10 @@ fn line_group_row(ui: &mut egui::Ui, drawing: &Drawing) -> Option<(&'static str,
 /// A layer's weight in millimetres, or empty for the line group's `width`, which its hint shows. Enter
 /// sets it: the value `drawing.set` takes, `null` for an emptied field. A field that can't be read is
 /// sent as typed, so the engine's refusal says why on the status line.
-fn layer_weight(ui: &mut egui::Ui, text: &mut String, width: f64, field: f32) -> Option<Value> {
+fn layer_weight(ui: &mut egui::Ui, text: &mut String, width: f64) -> Option<Value> {
     let width = format!("{} mm", trimmed(width));
     let hint = tr!("ui.drawing_settings.line_weight_hint", width = width.as_str());
-    let entered = ui.allocate_ui(egui::vec2(field, ui_kit::row_height()), |ui| ui_kit::hint_field(ui, text, &hint)).inner;
-    entered.then(|| if text.trim().is_empty() { Value::Null } else { json!(text.trim()) })
+    ui_kit::hint_field(ui, text, &hint).then(|| if text.trim().is_empty() { Value::Null } else { json!(text.trim()) })
 }
 
 /// A layer's colour, the one it has now when the drawing sets none, and a button that goes back to

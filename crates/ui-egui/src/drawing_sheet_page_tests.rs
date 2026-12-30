@@ -7916,6 +7916,14 @@ fn a_drawings_layer_colours_show_on_its_sheet() {
     h.step(&json!({"click": {"handle": "drawing:drawing_settings:colour:hidden:reset"}})).unwrap();
     h.frames(3);
     assert_eq!((hidden(&h), h.app.session.undo.len()), (None, steps + 2));
+
+    // The weight beside it, in the same row, is one step too.
+    h.step(&json!({"click": {"handle": format!("dialog:{label}")}})).unwrap();
+    h.step(&json!({"text": "0.3"})).unwrap();
+    h.step(&json!({"key": "Enter"})).unwrap();
+    h.frames(3);
+    let weight = h.app.session.drawing("test").unwrap().line_weights.get(Pen::Hidden).map(|weight| weight.get());
+    assert_eq!((weight, h.app.session.undo.len()), (Some(0.3), steps + 3));
 }
 
 /// Every colour a path or mesh in `shapes` is painted in, in paint order.

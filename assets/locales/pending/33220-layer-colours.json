@@ -1,6 +1,9 @@
 {
   "en": {
     "ui.drawing_settings.colour_reset": "Use the default color",
+    "ui.drawing_settings.column_colour": "Color",
+    "ui.drawing_settings.column_layer": "Layer",
+    "ui.drawing_settings.column_weight": "Line weight",
     "ui.drawing_settings.layer_dimensions": "Dimensions",
     "ui.drawing_settings.layer_notes": "Notes and balloons",
     "ui.drawing_settings.layer_reference": "Reference parts",
@@ -15,6 +18,9 @@
   },
   "de": {
     "ui.drawing_settings.colour_reset": "Standardfarbe verwenden",
+    "ui.drawing_settings.column_colour": "Farbe",
+    "ui.drawing_settings.column_layer": "Ebene",
+    "ui.drawing_settings.column_weight": "Linienstärke",
     "ui.drawing_settings.layer_dimensions": "Maße",
     "ui.drawing_settings.layer_notes": "Notizen und Positionsnummern",
     "ui.drawing_settings.layer_reference": "Referenzteile",
@@ -29,6 +35,9 @@
   },
   "ar": {
     "ui.drawing_settings.colour_reset": "استخدام اللون الافتراضي",
+    "ui.drawing_settings.column_colour": "اللون",
+    "ui.drawing_settings.column_layer": "الطبقة",
+    "ui.drawing_settings.column_weight": "سُمك الخط",
     "ui.drawing_settings.layer_dimensions": "الأبعاد",
     "ui.drawing_settings.layer_notes": "الملاحظات والبالونات",
     "ui.drawing_settings.layer_reference": "الأجزاء المرجعية",
@@ -43,6 +52,9 @@
   },
   "he": {
     "ui.drawing_settings.colour_reset": "שימוש בצבע ברירת המחדל",
+    "ui.drawing_settings.column_colour": "צבע",
+    "ui.drawing_settings.column_layer": "שכבה",
+    "ui.drawing_settings.column_weight": "עובי קו",
     "ui.drawing_settings.layer_dimensions": "מידות",
     "ui.drawing_settings.layer_notes": "הערות ובלונים",
     "ui.drawing_settings.layer_reference": "חלקי ייחוס",
@@ -57,6 +69,9 @@
   },
   "ja": {
     "ui.drawing_settings.colour_reset": "既定の色を使う",
+    "ui.drawing_settings.column_colour": "色",
+    "ui.drawing_settings.column_layer": "レイヤー",
+    "ui.drawing_settings.column_weight": "線の太さ",
     "ui.drawing_settings.layer_dimensions": "寸法",
     "ui.drawing_settings.layer_notes": "注記とバルーン",
     "ui.drawing_settings.layer_reference": "参照部品",
@@ -71,6 +86,9 @@
   },
   "ko": {
     "ui.drawing_settings.colour_reset": "기본 색상 사용",
+    "ui.drawing_settings.column_colour": "색상",
+    "ui.drawing_settings.column_layer": "레이어",
+    "ui.drawing_settings.column_weight": "선 굵기",
     "ui.drawing_settings.layer_dimensions": "치수",
     "ui.drawing_settings.layer_notes": "주석 및 풍선",
     "ui.drawing_settings.layer_reference": "참조 부품",
@@ -85,6 +103,9 @@
   },
   "vi": {
     "ui.drawing_settings.colour_reset": "Dùng màu mặc định",
+    "ui.drawing_settings.column_colour": "Màu",
+    "ui.drawing_settings.column_layer": "Lớp",
+    "ui.drawing_settings.column_weight": "Độ dày nét",
     "ui.drawing_settings.layer_dimensions": "Kích thước",
     "ui.drawing_settings.layer_notes": "Ghi chú và bóng số",
     "ui.drawing_settings.layer_reference": "Chi tiết tham chiếu",
@@ -99,6 +120,9 @@
   },
   "zh": {
     "ui.drawing_settings.colour_reset": "使用默认颜色",
+    "ui.drawing_settings.column_colour": "颜色",
+    "ui.drawing_settings.column_layer": "图层",
+    "ui.drawing_settings.column_weight": "线宽",
     "ui.drawing_settings.layer_dimensions": "尺寸",
     "ui.drawing_settings.layer_notes": "注释和序号",
     "ui.drawing_settings.layer_reference": "参考零件",
