@@ -3988,13 +3988,13 @@ fn axis_author_path(s: &Session, kind: &FeatureKind, axis: solidcraft_doc::Featu
     }
 }
 
-/// Whether the placement `f` keeps with its construction axis is gone. An edit then reads both the
-/// axis and the profile in the active one.
-pub(super) fn axis_placement_gone(doc: &solidcraft_doc::Document, f: &solidcraft_doc::Feature) -> bool {
-    f.kind.placed_axis().is_some_and(|(axis, path)| {
-        let owner = doc.feature(axis.0).map_or(0, |axis| axis.component);
-        !path.is_empty() && doc.placed_beside(owner, f.component, path).is_none()
-    })
+/// Whether an edit of `old` to `new` reads the profile, captured in some placement, anew in the
+/// active one, where it then reads the construction axis too: the placement `old` reads its axis in
+/// is gone.
+pub(super) fn reads_anew(doc: &solidcraft_doc::Document, st: &solidcraft_doc::ModelState, old: &solidcraft_doc::Feature, new: &FeatureKind) -> bool {
+    let (component, Some((_, path)), Some((axis, _))) = (old.component, old.kind.placed_axis(), new.placed_axis()) else { return false };
+    let owner = doc.feature(axis.0).map_or(0, |axis| axis.component);
+    read_in(doc, st, component, new) == ReadIn::Captured && !path.is_empty() && doc.placed_beside(owner, component, path).is_none()
 }
 
 /// Whether two captured frames are the same but for the rounding.

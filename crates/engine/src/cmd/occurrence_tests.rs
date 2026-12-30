@@ -2195,9 +2195,15 @@ fn a_turn_in_the_second_placement_is_saved_and_follows_the_axis_and_its_placemen
 }
 
 /// The marks on a pattern's copies while it is edited from the first placement stand about the
-/// axis as the pattern keeps it: at the copies of this placement, 100 mm beside the second's.
+/// axis as the pattern keeps it: at the copies of this placement, 100 mm beside the second's. So
+/// does the handle of its total angle turn.
 #[test]
 fn the_marks_of_an_edited_pattern_stand_about_the_axis_it_keeps() {
+    let handle_at = |s: &Session, params: &Value, editing: Option<u64>| {
+        let guide = s.pattern_guide_for_edit("solid.pattern.circular", params, editing).unwrap();
+        let Some(solidcraft_doc::PatternGuide::Turn(turn)) = guide else { panic!("{guide:?}") };
+        cad_values::Vec3::new(turn.origin.x, turn.origin.y, 0.0)
+    };
     let (mut s, part, first, second) = pole_and_part_in_its_second_placement();
     turn_about_pole(&mut s, "solid.pattern.circular");
     let id = s.doc.find_feature("Turn").unwrap().id;
@@ -2217,6 +2223,8 @@ fn the_marks_of_an_edited_pattern_stand_about_the_axis_it_keeps() {
             let ring = if kept { 10.0..=21.0 } else { 80.0..=91.0 };
             assert!(ring.contains(&from_axis), "{from_axis} mm from the axis at x = {x}");
         }
+        let turned = handle_at(&s, &params, Some(id));
+        assert!(turned.dist(axis) < 1e-6, "the handle turns about {turned:?}, not x = {x}");
     }
     // A block of the design, 10 to 20 mm from the axis, is copied where the axis is drawn.
     run(&mut s, "component.activate", json!({"component": 0}));
@@ -2232,6 +2240,12 @@ fn the_marks_of_an_edited_pattern_stand_about_the_axis_it_keeps() {
     };
     // The middles of the copies are 15.2 mm from the axis, a quarter turn apart.
     assert!(spread(&|at| at.x) < 42.0 && spread(&|at| at.y) < 42.0, "{ats:?}");
+    let turned = handle_at(&s, &params, None);
+    let from_axis: Vec<f64> = ats.iter().map(|at| cad_values::Vec3::new(at.x, at.y, 0.0).dist(turned)).collect();
+    assert!(from_axis.iter().all(|r| (10.0..=21.0).contains(r)), "the handle turns about {turned:?}, {from_axis:?} mm from the copies");
+    // One of the part's own body, before it is made.
+    let turned = handle_at(&s, &turn_params("solid.pattern.circular", "Profile", "Pole"), None);
+    assert!(turned.dist(cad_values::Vec3::new(100.0, 0.0, 0.0)) < 1e-6, "the handle turns about {turned:?}, not x = 100");
 }
 
 /// The placement the axis was picked in is deleted: `Turn` says that its axis is to be picked
@@ -2247,6 +2261,15 @@ fn a_turn_whose_placement_is_deleted_asks_for_its_axis_again() {
         let error = s.model.result(id).unwrap().error.clone().unwrap_or_default();
         assert!(error.contains("the reference `Pole`"), "{tool}: {error:?}");
         assert!(!s.model.state().bodies.iter().any(|b| b.feature == id), "{tool}");
+        // An edit that leaves the axis alone asks for it too.
+        let set = match tool {
+            "solid.coil" => json!({"pitch": 20}),
+            "solid.pattern.circular" => json!({"pattern": {"count": 3}}),
+            _ => json!({"angle": "180 deg"}),
+        };
+        let edited = s.execute("timeline.edit", &json!({"feature": "Turn", "set": set})).map_err(|e| e.to_string());
+        assert!(edited.as_ref().is_err_and(|e| e.contains("the reference `Pole`")), "{tool}: {edited:?}");
+        assert_eq!(turn_path(&s), [second], "{tool}");
         // Picked again, it is where the placement active then has it: the first, or a new one.
         let mut again = reopened(&s);
         run(&mut again, "component.activate", json!({"component": part, "occurrence": first}));
@@ -2296,6 +2319,121 @@ fn an_edit_after_the_placement_is_deleted_reads_axis_and_profile_in_the_same_one
             assert_eq!(turn_path(&s), [third], "{what}");
             let (at, placed) = if of_design { (0.0, [-100.0, 100.0]) } else { (-100.0, [0.0, 200.0]) };
             assert_turned_about(&mut s, tool, at, &placed);
+        }
+    }
+}
+
+/// The assembly placement a turn was made in is deleted, then its axis is changed between one of the
+/// design and one of the assembly, which its other placement still has beside the part: axis and
+/// profile, one of the design, are read in the same placement.
+#[test]
+fn an_edit_to_an_axis_of_another_owner_reads_the_profile_where_it_reads_the_axis() {
+    for tool in ["solid.revolve", "surface.revolve"] {
+        for (from, to, placed) in [("Pole", "Near", [0.0, 100.0]), ("Near", "Pole", [1100.0, 1200.0])] {
+            let mut s = Session::default();
+            run(&mut s, "construct.axis.two_points", json!({"a": {"point": [1100, 0, 0]}, "b": {"point": [1100, 0, 10]}, "name": "Pole"}));
+            draw(&mut s, tool, "Profile", 1110);
+            let (assembly, one) = created(&mut s, "Assembly");
+            run(&mut s, "construct.axis.two_points", json!({"a": {"point": [100, 0, 0]}, "b": {"point": [100, 0, 10]}, "name": "Near"}));
+            let part = run(&mut s, "component.create", json!({"name": "Part", "activate": false}));
+            let (part, first) = (part["component"].as_u64().unwrap(), part["occurrence"].as_u64().unwrap());
+            let second = run(&mut s, "occurrence.copy", json!({"occurrence": first}))["occurrence"].as_u64().unwrap();
+            run(&mut s, "occurrence.move", json!({"occurrence": second, "translate": [100, 0, 0], "move_grounded": true}));
+            run(&mut s, "component.activate", json!({"component": 0}));
+            let two = run(&mut s, "occurrence.copy", json!({"component": assembly, "translate": [1000, 0, 0]}))["occurrence"].as_u64().unwrap();
+            run(&mut s, "component.activate", json!({"component": part, "occurrence": second, "path": [two, second]}));
+            run(&mut s, tool, turn_params(tool, "Profile", from));
+            assert_turned_about(&mut s, tool, 0.0, &[0.0, 100.0, 1000.0, 1100.0]);
+            run(&mut s, "component.activate", json!({"component": 0}));
+            run(&mut s, "selection.delete", json!({"occurrences": [two]}));
+            run(&mut s, "component.activate", json!({"component": part, "occurrence": first, "path": [one, first]}));
+            edit_turn(&mut s, tool, turn_params(tool, "Profile", to));
+            assert_turned_about(&mut s, tool, 0.0, &placed);
+        }
+    }
+}
+
+/// The axis is changed after its placement is deleted, while the assembly that holds the part, or
+/// another part of it, is active in its second placement: axis and profile are both read in the
+/// first, as with the design active.
+#[test]
+fn an_edit_with_another_component_active_reads_axis_and_profile_in_the_first_placement() {
+    for tool in ["solid.revolve", "surface.revolve"] {
+        for active in ["Assembly", "Side", "design"] {
+            let mut s = Session::default();
+            for (name, x) in [("Pole", 100), ("Far", 2100)] {
+                run(&mut s, "construct.axis.two_points", json!({"a": {"point": [x, 0, 0]}, "b": {"point": [x, 0, 10]}, "name": name}));
+            }
+            let (assembly, _) = created(&mut s, "Assembly");
+            draw(&mut s, tool, "Profile", 110);
+            let [(part, inside), (side, beside)] = ["Part", "Side"].map(|name| {
+                let made = run(&mut s, "component.create", json!({"name": name, "activate": false}));
+                (made["component"].as_u64().unwrap(), made["occurrence"].as_u64().unwrap())
+            });
+            run(&mut s, "occurrence.move", json!({"occurrence": inside, "translate": [100, 0, 0], "move_grounded": true}));
+            run(&mut s, "component.activate", json!({"component": 0}));
+            let [two, three] = [1000, 2000]
+                .map(|x| run(&mut s, "occurrence.copy", json!({"component": assembly, "translate": [x, 0, 0]}))["occurrence"].as_u64().unwrap());
+            run(&mut s, "component.activate", json!({"component": part, "occurrence": inside, "path": [three, inside]}));
+            run(&mut s, tool, turn_params(tool, "Profile", "Far"));
+            assert_turned_about(&mut s, tool, 0.0, &[100.0, 1100.0, 2100.0]);
+            run(&mut s, "component.activate", json!({"component": 0}));
+            run(&mut s, "selection.delete", json!({"occurrences": [three]}));
+            match active {
+                "Assembly" => run(&mut s, "component.activate", json!({"component": assembly, "occurrence": two, "path": [two]})),
+                "Side" => run(&mut s, "component.activate", json!({"component": side, "occurrence": beside, "path": [two, beside]})),
+                _ => json!(null),
+            };
+            edit_turn(&mut s, tool, turn_params(tool, "Profile", "Pole"));
+            assert_turned_about(&mut s, tool, 0.0, &[100.0, 1100.0]);
+        }
+    }
+}
+
+/// The handle of a pattern of components, or of the faces of a body, of the design turns about the
+/// line that its copies are placed about, also from the part's second placement.
+#[test]
+fn the_handle_of_a_pattern_of_components_or_faces_turns_about_the_axis_of_its_copies() {
+    let command = "solid.pattern.circular";
+    let hole = std::f64::consts::PI * 2.0 * 2.0 * 10.0;
+    for faces in [false, true] {
+        let (mut s, part, _, second) = pole_and_part_in_its_second_placement();
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let params = if faces {
+            run(
+                &mut s,
+                "solid.box",
+                json!({"length": 60, "width": 60, "height": 10, "corner": [70, -30, 0], "operation": "new", "body_name": "Plate"}),
+            );
+            run(
+                &mut s,
+                "solid.cylinder",
+                json!({"radius": 2, "height": 10, "base": [115, 0, 0], "axis": "Z", "operation": "cut", "targets": ["Plate"]}),
+            );
+            json!({"faces": [[117, 0, 5]], "axis": "Pole", "count": 4})
+        } else {
+            created(&mut s, "Block");
+            run(
+                &mut s,
+                "solid.box",
+                json!({"length": 10, "width": 5, "height": 10, "corner": [110, 0, 0], "operation": "new", "body_name": "Block"}),
+            );
+            json!({"components": ["Block"], "axis": "Pole", "count": 4})
+        };
+        run(&mut s, "component.activate", json!({"component": part, "occurrence": second}));
+        let guide = s.pattern_guide_for_edit(command, &params, None).unwrap();
+        let Some(solidcraft_doc::PatternGuide::Turn(turn)) = guide else { panic!("{guide:?}") };
+        assert!((turn.origin.x - 100.0).abs() < 1e-6 && turn.origin.y.abs() < 1e-6, "faces {faces}: {turn:?}");
+        run(&mut s, command, params);
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let measured = run(&mut s, "inspect.measure", json!({}));
+        let bodies = measured["bodies"].as_array().unwrap();
+        if faces {
+            let volume = bodies[0]["volume_mm3"].as_f64().unwrap();
+            assert!((volume - (36_000.0 - 4.0 * hole)).abs() < 0.1, "four holes in the plate: {measured}");
+        } else {
+            assert_eq!(bodies.len(), 4, "{measured}");
+            assert!(reach(bodies, 0)[0] > 79.0 && reach(bodies, 0)[1] < 121.0, "about x = 100: {measured}");
         }
     }
 }
