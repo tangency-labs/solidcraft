@@ -835,6 +835,9 @@ turned a quarter round where needed, so bodies whose cuts touch never look alike
 - Right-click a cut face and choose **Edit Section View** to move or flip its plane (the others
   stay as they are), or **Turn Off Section View** to take that plane out; the last one turns the
   section off.
+- While the dialog is open, drag the see-through plane itself, or its cut face, to move the cut along
+  the plane's normal. Looking straight at it, drag up and to the left to make the distance larger. A
+  short click there picks instead, and a drag that starts beside the plane draws a selection box.
 - Click a cut face to select it, together with other faces if you like: the view's corner shows
   its area and perimeter when it shows measurements, **Measure** takes it, and **Look At** faces
   it. Each separate piece of the cut is a cut face of its own. Once the pointer was on a cut face,

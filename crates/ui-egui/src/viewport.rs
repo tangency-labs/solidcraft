@@ -741,6 +741,8 @@ pub struct ViewportState {
     pub(crate) assemble_snap: crate::assemble_snap::Kinds,
     /// Extrude by pulling a face or profile.
     pub(crate) drag_extrude: crate::drag_extrude::State,
+    /// The plane of the open Section Analysis dialog, held by the pointer.
+    pub(crate) section_plane_drag: Option<crate::section_plane_drag::Held>,
     /// The plane the grid was last drawn on while Preferences ▸ Grid follows the view is on
     /// (#1470), kept so the choice is hysteretic near the thresholds (#1993).
     pub(crate) grid_plane: std::sync::Mutex<GridPlane>,
@@ -16041,6 +16043,37 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     if crate::sketch_text_handles::dragging(app) && !crate::ui_kit::input_blocked() && !ui.input(|i| i.pointer.primary_down()) {
         crate::sketch_text_handles::drag_end(app);
     }
+    // A drag that starts on the plane of the open Section Analysis, or on its cut face, moves that
+    // plane. A modifier held as the drag starts draws a selection box, as it does on a part.
+    if resp.drag_started_by(egui::PointerButton::Primary)
+        && app.viewport.pen_sketch_stroke.is_none()
+        && app.tool.is_none()
+        && !ink_drag
+        && primary_nav.is_none()
+        && mode.is_none()
+        && !held
+        && !hold_box
+        && !canvas_dragging
+        && !(mods.shift || mods.command || mods.ctrl || mods.alt)
+        && let Some(a) = ui.input(|i| i.pointer.press_origin())
+        && rect.contains(a)
+        && !crate::shell::covered(app, a)
+        && !axes.contains(a)
+        && !crate::canvas::owns_pointer(app, &proj, a)
+    {
+        crate::section_plane_drag::start(app, &proj, a);
+    }
+    // Also on the release frame, which would otherwise draw a box.
+    let section_dragged = app.viewport.section_plane_drag.is_some();
+    if section_dragged {
+        if canvas_drag && let Some(p) = drag_at {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+            crate::section_plane_drag::to(app, p);
+        }
+        if resp.drag_stopped() || !primary_down {
+            app.viewport.section_plane_drag = None;
+        }
+    }
     // Dragging a part moves its free chain (outside sketches), or reaches within its joints
     // when the chain is anchored. Shift, Ctrl/Cmd or Alt held as the drag starts
     // draws a selection box instead, as a drag from empty space does.
@@ -16224,6 +16257,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         && !crate::occurrence_rotate::holds(app)
         && !refused_press
         && !crate::drag_extrude::started(app)
+        && !section_dragged
         && !crate::dim_view::dragging()
         && !crate::sketch3d::dragging()
         && !crate::sketch_text_handles::dragging(app)
