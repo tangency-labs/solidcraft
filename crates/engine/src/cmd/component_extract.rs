@@ -1518,6 +1518,52 @@ fn clear_history(s: &mut Session, sc: &Scope) {
     s.clear_selection();
 }
 
+/// A canvas or decal outside a component that loses its history, as it was before.
+struct OutsidePicture {
+    id: solidcraft_doc::ids::ObjectId,
+    plane: cad_values::Plane,
+    face: Option<solidcraft_doc::canvas::LinkedCanvasFace>,
+}
+
+/// The canvases and decals of this design that are not the component's, for [`keep_outside_pictures`].
+fn outside_pictures(s: &Session, sc: &Scope) -> Vec<OutsidePicture> {
+    let (values, state) = (s.doc.param_values().0, s.model.state());
+    let outside = s.doc.canvases.iter().filter(|c| !sc.subtree.contains(&c.component));
+    outside
+        .filter_map(|c| {
+            let plane = s.doc.canvas_plane_local(&values, c, &state).ok()?;
+            Some(OutsidePicture { id: c.id, plane, face: s.doc.linked_canvas_face(&values, c, &state) })
+        })
+        .collect()
+}
+
+/// Of `pictures`, those that were on a face or plane that went with the component's history: each goes
+/// on the same face of the bodies the link's Import `feature` makes, or, where that is not where it
+/// was, keeps its place on a fixed plane.
+fn keep_outside_pictures(s: &mut Session, pictures: &[OutsidePicture], feature: u64) {
+    let (values, state) = (s.doc.param_values().0, s.model.state());
+    let plane_of = |doc: &Document, id: solidcraft_doc::ids::ObjectId| {
+        doc.canvases.iter().find(|c| c.id == id).and_then(|c| doc.canvas_plane_local(&values, c, &state).ok())
+    };
+    let lost: Vec<&OutsidePicture> = pictures.iter().filter(|p| plane_of(&s.doc, p.id).is_none()).collect();
+    if lost.is_empty() {
+        return;
+    }
+    let mut doc = (*s.doc).clone();
+    for picture in lost {
+        let was = picture.plane;
+        let in_place = |now: cad_values::Plane| [(now.origin, was.origin), (now.x, was.x), (now.y, was.y)].iter().all(|(a, b)| a.dist(*b) <= 1e-6);
+        let attached = picture.face.as_ref().is_some_and(|face| doc.attach_linked_canvas(picture.id, face, feature, &state));
+        if attached && plane_of(&doc, picture.id).is_some_and(in_place) {
+            continue;
+        }
+        if let Some(c) = doc.canvases.iter_mut().find(|c| c.id == picture.id) {
+            c.plane = PlaneRef::Custom { plane: was };
+        }
+    }
+    s.set_doc(doc);
+}
+
 /// What a command does with a component's history, for what `Before::check` says when a feature
 /// would fail.
 #[derive(Clone, Copy)]
@@ -1908,6 +1954,7 @@ fn swap_for_link(s: &mut Session, sc: &Scope, file: &Path) -> Result<Swapped> {
     let in_frame = |b: &&ModelBody| sc.bodies.contains(&b.name) && s.doc.model_body_component(b) == comp;
     let was: Vec<ModelBody> = state.bodies.iter().filter(in_frame).cloned().collect();
     let at = s.doc.features.iter().take(last).filter(|f| !sc.inside.contains(&f.id)).count();
+    let pictures = outside_pictures(s, sc);
     clear_history(s, sc);
     let d = s.doc_mut();
     let id = d.add_feature_in(sf.kind, Some(&stem), comp)?;
@@ -1936,7 +1983,14 @@ fn swap_for_link(s: &mut Session, sc: &Scope, file: &Path) -> Result<Swapped> {
         let now = state.bodies.iter().filter(|b| b.feature == id).collect();
         references::follow_faces(s, &references::BuiltAnew::new(&was, &before.world, now));
     }
+    keep_outside_pictures(s, &pictures, id);
+    // The component's own canvases and decals went with its history: the link brings them back, as
+    // Insert Design's does, and Update Links then follows them.
+    let images = super::design_images(&part, &shown);
+    super::bring_design_images(s, comp, &sc.name, images.images)?;
+    s.refresh();
     let mut warnings = sf.warnings;
+    warnings.extend(images.warnings);
     warnings.extend(before.check(s, CMD, &sc.name, HistoryChange::Removed)?);
     Ok(Swapped { part, notices, bodies: body_names.into_iter().collect(), feature: id, path, warnings })
 }
@@ -2027,6 +2081,7 @@ pub(super) fn replace_with_link(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(cmd, format!("{} is not the same as {lname}", sc.name)));
         }
         let before = Before::take(s)?;
+        let pictures = outside_pictures(s, &sc);
         clear_history(s, &sc);
         let d = s.doc_mut();
         // Named as the linked component's next placements, as add_occurrence names them: the
@@ -2055,6 +2110,8 @@ pub(super) fn replace_with_link(s: &mut Session, p: &Value) -> Result<Value> {
         }
         s.refresh();
         rename_joint_faces(s, &state, link.feature, &sc.own);
+        keep_outside_pictures(s, &pictures, link.feature);
+        s.refresh();
         warnings.extend(before.check(s, cmd, &sc.name, HistoryChange::Removed)?);
         replaced.push(sc.name);
     }
@@ -4921,6 +4978,103 @@ mod tests {
         let mut s = tube_part();
         let second = run(&mut s, "occurrence.copy", json!({"component": "Part", "translate": [0, 0, 300]}))["occurrence"].as_u64().unwrap();
         keeps(s, "another placement", second, 350.0);
+    }
+
+    /// The corners of each picture of the design in the world, by its name; one with no place to be drawn at has none.
+    fn picture_corners(s: &Session) -> BTreeMap<String, Option<[Vec3; 4]>> {
+        let (values, state) = (s.doc.param_values().0, s.model.state());
+        s.doc.canvases.iter().map(|c| (c.name.clone(), s.doc.canvas_corners(&values, c, &state).ok())).collect()
+    }
+
+    /// The pictures are the ones in `was`, each where it was.
+    fn pictures_in_place(s: &Session, was: &BTreeMap<String, Option<[Vec3; 4]>>, when: &str) {
+        let now = picture_corners(s);
+        assert_eq!(now.keys().collect::<Vec<_>>(), was.keys().collect::<Vec<_>>(), "{when}");
+        for (name, was) in was {
+            let (was, now) = (was.unwrap(), now[name].unwrap_or_else(|| panic!("{when}: {name} has no place")));
+            assert!(was.iter().zip(&now).all(|(a, b)| (*a - *b).length() < 1e-6), "{when}: {name}: {was:?} {now:?}");
+        }
+    }
+
+    /// The canvases and decals of an extracted component stay in the assembly, where and as they
+    /// were, and Update Links follows them from then on.
+    #[test]
+    fn an_extracted_components_pictures_stay_in_the_assembly() {
+        for (command, extra) in
+            [("component.extract", json!({})), ("component.extract", json!({"structure": true})), ("component.save_part", json!({}))]
+        {
+            let what = format!("{command} {extra}");
+            let dir = folder("pictures-stay");
+            let picture = dir.join("dot.png");
+            image::RgbImage::from_pixel(4, 4, image::Rgb([200, 0, 0])).save(&picture).unwrap();
+            let mut s = Session::default();
+            let part = run(&mut s, "component.create", json!({"name": "Part"}))["occurrence"].as_u64().unwrap();
+            run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Block"}));
+            run(&mut s, "canvas.insert", json!({"path": picture, "plane": "XZ", "width": 40, "name": "Free"}));
+            run(&mut s, "canvas.insert", json!({"path": picture, "plane": {"face": [20, 15, 10]}, "width": 20, "name": "Top"}));
+            run(&mut s, "canvas.decal", json!({"path": picture, "face": [20, 0, 5], "width": 8, "name": "Side"}));
+            run(&mut s, "canvas.edit", json!({"canvas": "Free", "visible": false, "locked": true}));
+            run(&mut s, "component.create", json!({"name": "Knob"}));
+            run(&mut s, "solid.box", json!({"corner": [0, 0, 20], "length": 10, "width": 10, "height": 5, "body_name": "Knob"}));
+            run(&mut s, "canvas.decal", json!({"path": picture, "face": [5, 5, 25], "width": 6, "name": "On the knob"}));
+            run(&mut s, "component.activate", json!({"component": 0}));
+            run(&mut s, "occurrence.move", json!({"occurrence": part, "translate": [100, 0, 0]}));
+            let was = picture_corners(&s);
+            assert_eq!(was.len(), 4, "{what}");
+
+            let file = dir.join("part.sc");
+            let mut p = extra.clone();
+            p["component"] = json!("Part");
+            p["path"] = json!(file);
+            let reply = run(&mut s, command, p);
+            assert_eq!(reply["warnings"], json!([]), "{what}");
+            pictures_in_place(&s, &was, &what);
+            let find = |s: &Session, name: &str| s.doc.canvases.iter().find(|c| c.name == name).cloned().unwrap();
+            assert!(!find(&s, "Free").visible && find(&s, "Free").locked && find(&s, "Top").visible, "{what}");
+            assert!(find(&s, "Top").on_face() && find(&s, "Side").on_face() && find(&s, "On the knob").on_face(), "{what}");
+            run(&mut s, "component.update_links", json!({}));
+            pictures_in_place(&s, &was, &format!("{what}: links updated"));
+
+            // The part file loses one picture and gains another: so does the assembly.
+            let mut own = Session::default();
+            run(&mut own, "doc.open", json!({"path": file}));
+            run(&mut own, "canvas.delete", json!({"canvas": "Side"}));
+            run(&mut own, "canvas.insert", json!({"path": picture, "plane": "XY", "width": 12, "name": "New"}));
+            run(&mut own, "file.save", json!({"path": file}));
+            run(&mut s, "component.update_links", json!({}));
+            let names: Vec<String> = picture_corners(&s).into_keys().collect();
+            assert_eq!(names, ["Free", "New", "On the knob", "Top"], "{what}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// A picture that is not the extracted component's but lies on one of its faces keeps its
+    /// place: on the face of the linked body where it can.
+    #[test]
+    fn a_picture_on_a_face_of_the_extracted_component_stays() {
+        let dir = folder("picture-on-extracted-face");
+        let picture = dir.join("dot.png");
+        image::RgbImage::from_pixel(4, 4, image::Rgb([200, 0, 0])).save(&picture).unwrap();
+        let mut s = Session::default();
+        let part = run(&mut s, "component.create", json!({"name": "Part"}))["occurrence"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Block"}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let top = json!({"face": [20, 15, 10], "path": [part]});
+        run(&mut s, "canvas.insert", json!({"path": picture, "plane": top, "width": 8, "name": "Root's"}));
+        let cover = run(&mut s, "component.create", json!({"name": "Cover"}))["occurrence"].as_u64().unwrap();
+        run(&mut s, "occurrence.move", json!({"occurrence": cover, "translate": [0, 0, 50]}));
+        run(&mut s, "canvas.insert", json!({"path": picture, "plane": top, "width": 8, "name": "Cover's"}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let was = picture_corners(&s);
+        assert_eq!(was.len(), 2);
+
+        let file = dir.join("part.sc");
+        run(&mut s, "component.extract", json!({"component": "Part", "path": file}));
+        pictures_in_place(&s, &was, "extracted");
+        let find = |s: &Session, name: &str| s.doc.canvases.iter().find(|c| c.name == name).cloned().unwrap();
+        assert!(find(&s, "Root's").on_face());
+        assert_ne!(find(&s, "Cover's").component, 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// An end plate on a tube that stays outside the extracted component is refused by name.

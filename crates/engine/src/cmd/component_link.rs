@@ -5516,15 +5516,7 @@ pub(super) fn insert_design(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         hide_hidden_source_placements(s, comp, id, &properties, &source_tree.hidden, None);
     }
-    let on_faces = images_on_faces(&images);
-    let brought = add_design_images(s, comp, &name, images)?;
-    if let Some(kept) = s.doc_mut().links.get_mut(&comp) {
-        kept.canvases = Some(brought);
-    }
-    let mut attached = (*s.doc).clone();
-    if attach_design_images(s, &mut attached, comp, &on_faces) {
-        s.set_doc(attached);
-    }
+    bring_design_images(s, comp, &name, images)?;
     s.refresh();
     let st = s.model.state();
     let bodies: Vec<String> = st.bodies.iter().filter(|b| b.feature == id || Some(b.feature) == mesh_feature).map(|b| b.name.clone()).collect();
@@ -5747,6 +5739,21 @@ pub(super) fn flexible_inside_refusal(s: &Session, subtree: &std::collections::B
         "{} is a flexible occurrence of a linked subassembly: make it rigid (component.link_mode) first, since its joints and its pose stay in this design",
         inside.name
     ))
+}
+
+/// The linked design's canvases and decals ([`design_images`]) as its new link `comp`, whose bodies
+/// the model has, brings them in: added to the component, on their faces, and kept by the link.
+fn bring_design_images(s: &mut Session, comp: u64, component: &str, images: Vec<LinkedImage>) -> Result<()> {
+    let on_faces = images_on_faces(&images);
+    let brought = add_design_images(s, comp, component, images)?;
+    if let Some(link) = s.doc_mut().links.get_mut(&comp) {
+        link.canvases = Some(brought);
+    }
+    let mut attached = (*s.doc).clone();
+    if attach_design_images(s, &mut attached, comp, &on_faces) {
+        s.set_doc(attached);
+    }
+    Ok(())
 }
 
 /// The linked design's canvases and decals ([`design_images`]) added to its component `comp`, so
