@@ -27158,6 +27158,129 @@ fn a_chamfered_bar_flush_with_a_slabs_rounded_edge_joins() {
     }
 }
 
+/// The closed polygon through `p`.
+fn polygon_curves(p: &[[f64; 3]]) -> Vec<Curve> {
+    (0..p.len())
+        .map(|i| Curve::Line {
+            start: p[i],
+            end: p[(i + 1) % p.len()],
+        })
+        .collect()
+}
+
+/// tangency-labs/solidcraft#20533: a groove 2.5 wide and 1.5 deep along a shaft of radius 10 that
+/// ends in a cone. The groove's end face lies on the cone's line at the shaft's seam, but for `h`
+/// at the cone's small end, as sketch points kept to nine decimals leave it. The groove's floor
+/// ends there on an edge across the seam that crosses the cone twice, a few 1e-5 apart.
+///
+/// The groove takes `√(100 - z²) - 8.5` over its 12.5 along the cylinder, and what the cone has
+/// above 8.5, its radius falling 2.4 for each 1 along it.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form
+fn a_groove_ending_along_a_cones_seam_is_cut() {
+    all_fixes();
+    let half = 1.25;
+    let above = |z: f64| {
+        let upto = |r: f64| {
+            let y = (r * r - z * z).sqrt();
+            0.5 * (r * y - z * z * (r + y).ln()) - 8.5 * r
+        };
+        12.5 * ((100.0 - z * z).sqrt() - 8.5)
+            + (upto(10.0) - upto((8.5_f64 * 8.5 + z * z).sqrt())) / 2.4
+    };
+    let shaft = PI * (37.5 * 100.0 + 2.5 / 3.0 * (100.0 + 40.0 + 16.0));
+    let want = shaft - simpson(above, -half, half, 200);
+    for h in [0.0, 3e-10, 1e-9, -1e-9, 1e-8] {
+        let outline = [
+            [0.0, 0.0, 0.0],
+            [40.0, 0.0, 0.0],
+            [40.0, 4.0 + h, 0.0],
+            [37.5, 10.0, 0.0],
+            [0.0, 10.0, 0.0],
+        ];
+        let axis = [1.0, 0.0, 0.0];
+        let shaft = revolve(&polygon_curves(&outline), [0.0; 3], axis, TAU, true).unwrap();
+        let groove = [
+            [25.0, 8.5, -half],
+            [38.125, 8.5, -half],
+            [37.5, 10.0, -half],
+            [25.0, 10.0, -half],
+        ];
+        let groove = extrude(
+            &polygon_curves(&groove),
+            [0.0, 0.0, 1.0],
+            2.0 * half,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap();
+        let cut = boolean(shaft, groove, BooleanOp::Subtract)
+            .unwrap_or_else(|e| panic!("{h:e}: {e}"))
+            .unwrap();
+        let report = cut.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{h:e}: {}", report.text);
+        assert_eq!(cut.solid_count().unwrap(), 1, "{h:e}");
+        let got = volume(&cut);
+        assert!(near(got, want), "{h:e}: {got} for {want}");
+    }
+}
+
+/// tangency-labs/solidcraft#20533: a ring round the line y = 1, from radius 2.5 to 4.5, one end of
+/// it turned from an arc of radius 7.5 about the origin. The round cutter has the same radius and
+/// stands on the same centre, so it touches that end along the arc, the end's seam, but for `h`.
+/// Where it leaves the ring's inside and outside it does so in one closed curve each, that starts
+/// and ends a few 1e-5 beside the seam's corner.
+///
+/// At radius `r` and angle `a` the ring is left from x = -10.5 to the cutter's wall.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form
+fn a_round_cutter_touching_a_rings_end_along_an_arc_cuts_it() {
+    all_fixes();
+    let radius = 7.5_f64;
+    let end = |y: f64| -(radius * radius - y * y).sqrt();
+    let arc = |z: f64, from: f64, to: f64| Curve::Arc {
+        center: [0.0, 0.0, z],
+        axis: [0.0, 0.0, 1.0],
+        reference: [-1.0, 0.0, 0.0],
+        radius,
+        start: (-from / radius).asin(),
+        end: (-to / radius).asin(),
+    };
+    let line = |start, end| Curve::Line { start, end };
+    let at = |a: f64| simpson(|r| (10.5 + end(1.0 + r * a.cos())) * r, 2.5, 4.5, 60);
+    let want = simpson(at, 0.0, TAU, 200);
+    for h in [0.0, 1e-10, 3e-10, 1e-9, -1e-9] {
+        let (outer, inner) = ([end(5.5), 5.5, 0.0], [end(3.5), 3.5, 0.0]);
+        let section = [
+            line([-10.5, 3.5, 0.0], [-10.5, 5.5, 0.0]),
+            line([-10.5, 5.5, 0.0], outer),
+            arc(0.0, 5.5, 3.5),
+            line(inner, [-10.5, 3.5, 0.0]),
+        ];
+        let ring = revolve(&section, [0.0, 1.0, 0.0], [1.0, 0.0, 0.0], TAU, true).unwrap();
+        let chord = line([end(5.5), -5.5, -5.5], [end(5.5), 5.5, -5.5]);
+        let cutter = extrude(
+            &[arc(-5.5, 5.5, -5.5), chord],
+            [0.0, 0.0, 1.0],
+            11.0,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap();
+        moved(&cutter, [h, 0.0, 0.0]);
+        let cut = boolean(ring, cutter, BooleanOp::Subtract)
+            .unwrap_or_else(|e| panic!("{h:e}: {e}"))
+            .unwrap();
+        let report = cut.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{h:e}: {}", report.text);
+        assert_eq!(cut.solid_count().unwrap(), 1, "{h:e}");
+        let got = volume(&cut);
+        assert!(near(got, want), "{h:e}: {got} for {want}");
+    }
+}
+
 /// A post with rounded corners and a chamfered rim, its front a few 1e-4 past a slab's rounded
 /// wall. Each blend widens the corners it touches, past the gap between the two fronts.
 #[test]
