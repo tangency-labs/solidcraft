@@ -41553,54 +41553,61 @@ pub(crate) fn tangent_faces(b: &ModelBody, picked: &[usize]) -> Result<Vec<usize
     Ok(kernel::smooth_face_chain_of_faces(&b.body, picked, solidcraft_geom::TANGENT_CHAIN)?)
 }
 
-/// An exact point of face `f` of `b`, of the tangent chain `chain`, that names it: the kernel's point
-/// inside it. That one can lie off a small corner patch, or where another face lies too: then, of the
-/// places on the face nearest it and the kernel's points over the face
-/// ([`kernel::Body::area_samples`]), the one farthest from the face's edges that names it. Where none
-/// does, the point inside, if the face it names is of the chain as well.
+/// An exact point of face `f` of `b` that names it: the kernel's point inside it. That one can lie
+/// off a small corner patch, or where another face lies too: then, of the places on the face nearest
+/// it and the kernel's points over the face ([`kernel::Body::area_samples`]), the one farthest from
+/// the face's edges that names it. `None` where no point does.
 ///
 /// # Errors
-/// The kernel's, for a face it can place no point in; a point that names a face off the chain.
-fn point_naming(b: &ModelBody, f: usize, chain: &[usize]) -> kernel::Result<Vec3> {
+/// [`kernel::KernelError::Stopped`] alone.
+fn point_naming(b: &ModelBody, f: usize) -> kernel::Result<Option<Vec3>> {
     use crate::appearance::face_index_at;
-    use kernel::{Members, point_closest};
+    use kernel::{KernelError, Members, point_closest};
     /// The points over the body for each side of its box, and the most of them.
     const ACROSS: f64 = 64.0;
     const MOST: usize = 4096;
     // (a Shell takes the nearest exact face, the document's lookup a display triangle's first)
     let tolerance = b.body.tolerance();
     let names = |p: &Vec3| b.body.face_within(*p, tolerance).is_ok_and(|g| g == Some(f)) && face_index_at(b, *p) == Some(f);
-    let inside = b.body.point_inside_face(f)?;
-    if names(&inside) {
-        return Ok(inside);
-    }
+    let inside = match b.body.point_inside_face(f) {
+        Ok(p) if names(&p) => return Ok(Some(p)),
+        Err(stop @ KernelError::Stopped(_)) => return Err(stop),
+        inside => inside.ok(),
+    };
+    let over = match b.body.area_samples(b.body.size() / ACROSS, MOST, kernel::api::AreaPart::ALL) {
+        Err(stop @ KernelError::Stopped(_)) => return Err(stop),
+        over => over.map(|over| over.points).unwrap_or_default(),
+    };
     let topology = b.body.topology();
     let edges: Vec<usize> = (0..topology.edge_count()).filter(|&e| topology.edge_faces(e).contains(&f)).collect();
     let nearest = |p: Vec3, to: Members<'_>| point_closest(p, &b.body, to).ok().flatten();
-    let over = b.body.area_samples(b.body.size() / ACROSS, MOST, kernel::api::AreaPart::ALL)?;
-    let near = std::iter::once(inside).chain(over.points.iter().filter(|p| p.face == f).map(|p| p.point.into()));
+    let near = inside.into_iter().chain(over.iter().filter(|p| p.face == f).map(|p| p.point.into()));
     let on = near.filter_map(|p| Some(nearest(p, Members::Faces(&[f]))?.to)).filter(names);
-    // (all may be on its edges: the kernel finds no nearest place inside some corner patches)
-    let clear = on.filter_map(|p| Some((nearest(p, Members::Edges(&edges))?.distance, p)));
-    let of_chain = |g: Option<usize>| g.is_some_and(|g| chain.contains(&g));
-    match clear.max_by(|a, b| a.0.total_cmp(&b.0)) {
-        Some((_, p)) => Ok(p),
-        None if of_chain(b.body.nearest_face(inside).map(|(_, g)| g)) && of_chain(face_index_at(b, inside)) => Ok(inside),
-        None => Err(kernel::KernelError::Invalid(format!(
-            "Tangent Chain reaches a face at {inside} that a point can't tell from the face beside it; turn it off and pick the faces to take"
-        ))),
-    }
+    // (all may be on its edges: the kernel finds no nearest place inside some corner patches, #44686)
+    let clear = on.map(|p| (nearest(p, Members::Edges(&edges)).map_or(0.0, |c| c.distance), p));
+    Ok(clear.max_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, p)| p))
 }
 
-/// [`tangent_faces`] of the faces `picks` are on, each with a point on it: its pick, or one inside it.
+/// [`tangent_faces`] of the faces `picks` are on, each with a point on it: its pick, or one that
+/// names it ([`point_naming`]). A face no point names can't be opened by one and is left out.
 ///
 /// # Errors
-/// The kernel's, where it can't walk the chain or place a point in one of its faces.
+/// The kernel's, where it can't walk the chain.
 fn smooth_faces(b: &ModelBody, picks: &[Vec3]) -> Result<Vec<(usize, Vec3)>> {
     let picked = picked_faces(b, picks);
     let chain = tangent_faces(b, &picked.keys().copied().collect::<Vec<_>>())?;
-    let on = |f: usize| picked.get(&f).map_or_else(|| point_naming(b, f, &chain), |p| Ok(*p));
-    chain.iter().map(|&f| Ok((f, on(f)?))).collect()
+    let mut faces = Vec::with_capacity(chain.len());
+    for f in chain {
+        let on = match picked.get(&f) {
+            Some(pick) => Some(*pick),
+            None => point_naming(b, f)?,
+        };
+        match on {
+            Some(p) => faces.push((f, p)),
+            None => log::warn!("Tangent Chain: no point names face {f} of `{}`; it is left out", b.name),
+        }
+    }
+    Ok(faces)
 }
 
 /// The faces a tangent chain from `picks` takes, each once with a point on it, to show them: the
