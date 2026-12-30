@@ -7,6 +7,7 @@ use std::sync::{Arc, mpsc};
 use serde_json::{Value, json};
 use solidcraft_engine::doc::appearance::pick_tolerance;
 use solidcraft_engine::doc::{Document, display_units};
+use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::schema::edit::ReferencePick;
 use solidcraft_engine::{Sel, Session};
 use solidcraft_kernel::picks::edge_closest_point;
