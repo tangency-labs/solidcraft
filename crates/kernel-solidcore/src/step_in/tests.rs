@@ -6854,10 +6854,16 @@ fn a_piece_that_cannot_be_sewn_is_tried_without_its_crowded_edge() {
         let aside = solidcore_step::topology::faces_crowding_edges(&ex, &ids);
         assert_eq!(aside, HashSet::from([ids[6]]));
         let mut tried = Vec::new();
-        let sewn = sewn_apart(&ex, &ids, &aside, |faces| {
-            tried.push(faces.len());
-            Ok((!faces.contains(&ids[2])).then(|| (faces.to_vec(), ())))
-        });
+        let sewn = sewn_apart(
+            &ex,
+            &ids,
+            &aside,
+            |faces| {
+                tried.push(faces.len());
+                Ok((!faces.contains(&ids[2])).then(|| (faces.to_vec(), ())))
+            },
+            |_| None,
+        );
         let mut sewn: Vec<Vec<u64>> = sewn.unwrap().into_iter().map(|(faces, ())| faces).collect();
         sewn.sort_unstable();
         let apart = if first.is_some() { vec![ids[7..].to_vec()] } else { Vec::new() };
@@ -6868,7 +6874,7 @@ fn a_piece_that_cannot_be_sewn_is_tried_without_its_crowded_edge() {
     let many: Vec<Flat> = (0..1100).map(|i| square(40 * i)).collect();
     let (solid, ids) = flat_solid(&many);
     let ex = p21::parse(&box_file(&solid)).unwrap();
-    assert!(sewn_apart::<()>(&ex, &ids, &HashSet::new(), |_| panic!("sewn")).is_err());
+    assert!(sewn_apart::<()>(&ex, &ids, &HashSet::new(), |_| panic!("sewn"), |_| panic!("read")).is_err());
     assert_eq!(why_in_pieces("open", &[], 12, 2), "open; its faces are sewn in 2 pieces joined to no other");
     assert_eq!(why_in_pieces("open", &[7, 9], 12, 2), "open; faces joined to no other: 2 of 12 (#7, #9)");
 }
@@ -6902,6 +6908,65 @@ fn a_shell_damaged_in_several_places_is_sewn_piece_by_piece() {
         // Two boxes without a 30 x 20 side and with a 40 x 20 one more, a whole one, and two walls.
         let whole = 2 * (40 * 30 + 40 * 20 + 30 * 20);
         let area = f64::from(3 * whole + 2 * (40 * 20 - 30 * 20) + 2 * 40 * 30);
+        assert!(rel(measure(&open.body).unwrap().area, area) < 1e-9, "{}", measure(&open.body).unwrap().area);
+    }
+}
+
+/// Two towers on one base that touch along an upright edge, which the file has once for each of them.
+/// The sewing takes the two edges for one and refuses the piece, and every one of its faces was loose
+/// where the solid is damaged elsewhere, here in a box beside it (#43736). They are joined by the
+/// file's edges.
+#[test]
+fn towers_that_touch_along_an_edge_stay_joined_beside_a_damaged_box() {
+    let flats: Vec<Flat> = [
+        (vec![[0, 0, 0], [0, 40, 0], [40, 40, 0], [40, 0, 0]], [0, 0, -1]),
+        (vec![[0, 0, 0], [40, 0, 0], [40, 0, 10], [20, 0, 10], [20, 0, 30], [0, 0, 30]], [0, -1, 0]),
+        (vec![[40, 0, 0], [40, 40, 0], [40, 40, 30], [40, 20, 30], [40, 20, 10], [40, 0, 10]], [1, 0, 0]),
+        (vec![[40, 40, 0], [0, 40, 0], [0, 40, 10], [20, 40, 10], [20, 40, 30], [40, 40, 30]], [0, 1, 0]),
+        (vec![[0, 40, 0], [0, 0, 0], [0, 0, 30], [0, 20, 30], [0, 20, 10], [0, 40, 10]], [-1, 0, 0]),
+        (vec![[20, 0, 10], [40, 0, 10], [40, 20, 10], [20, 20, 10]], [0, 0, 1]),
+        (vec![[0, 20, 10], [20, 20, 10], [20, 40, 10], [0, 40, 10]], [0, 0, 1]),
+        (vec![[0, 0, 30], [20, 0, 30], [20, 20, 30], [0, 20, 30]], [0, 0, 1]),
+        (vec![[20, 20, 30], [40, 20, 30], [40, 40, 30], [20, 40, 30]], [0, 0, 1]),
+        (vec![[20, 0, 10], [20, 20, 10], [20, 20, 30], [20, 0, 30]], [1, 0, 0]),
+        (vec![[20, 20, 10], [0, 20, 10], [0, 20, 30], [20, 20, 30]], [0, 1, 0]),
+        (vec![[20, 40, 10], [20, 20, 10], [20, 20, 30], [20, 40, 30]], [-1, 0, 0]),
+        (vec![[20, 20, 10], [40, 20, 10], [40, 20, 30], [20, 20, 30]], [0, -1, 0]),
+    ]
+    .into();
+    let (solid, ids) = flat_solid(&[flats, flats_with_a_face_twice(100)].concat());
+    // The upright edge is the one all four walls use; the second tower's two get one of their own.
+    let edge_of = |use_: &str| use_.split(",*,*,").nth(1).and_then(|e| e.split(',').next()).map(str::to_string);
+    let uses: Vec<&str> = solid.lines().filter(|l| l.contains("=ORIENTED_EDGE(")).collect();
+    let used = |edge: &str| uses.iter().filter(|l| edge_of(l).as_deref() == Some(edge)).copied().collect::<Vec<_>>();
+    let edge = uses.iter().filter_map(|l| edge_of(l)).find(|e| used(e).len() == 4).unwrap();
+    let mut text = solid.clone();
+    for line in &used(&edge)[2..] {
+        text = text.replace(line, &line.replace(&format!(",{edge},"), ",#1999,"));
+    }
+    let line = solid.lines().find(|l| l.starts_with(&format!("{edge}=EDGE_CURVE("))).unwrap();
+    text = format!("{}\n{text}", line.replacen(&edge, "#1999", 1));
+    for workers in [1, 8] {
+        let imp = step_import_with_workers(&box_file(&text), workers).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+        let open = &imp.bodies[0];
+        assert!(open.body.is_surface() && !open.closed && open.file_faces == 19, "{:?}", imp.warnings);
+        // Only the second copy of the box's face is loose.
+        let said = format!("; faces joined to no other: 1 of 19 (#{})", ids[18]);
+        assert!(imp.warnings.iter().any(|w| w.contains(&said)), "{:?}", imp.warnings);
+        let mut shells: Vec<Vec<u64>> = (open.body.record().shells.iter())
+            .map(|s| match s {
+                solidcore_record::brep::Shell::Faces { faces, .. } => faces.iter().map(|f| open.face_origin[f.face as usize]).collect(),
+                _ => Vec::new(),
+            })
+            .collect();
+        shells.iter_mut().for_each(|s| s.sort_unstable());
+        shells.sort_unstable();
+        assert_eq!(shells, [&ids[..13], &ids[13..18], &ids[18..]]);
+        assert_eq!(crate::validation::failing_check(&open.body).unwrap(), crate::validation::Checked::Passed);
+        // The base 40 x 40 x 10, two towers 20 x 20 x 20, and the box without a 30 x 20 side and with
+        // a 40 x 20 one more.
+        let area = f64::from(2 * 1600 + 4 * 400 + 2 * 4 * 400 + 2 * (40 * 30 + 40 * 20 + 30 * 20) - 30 * 20 + 40 * 20);
         assert!(rel(measure(&open.body).unwrap().area, area) < 1e-9, "{}", measure(&open.body).unwrap().area);
     }
 }

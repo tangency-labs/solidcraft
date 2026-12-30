@@ -509,7 +509,8 @@ pub trait Beside: Sync {
 /// [`read_solid_with`] with the faces `left_out` (file face entities: the ADVANCED_FACE or
 /// FACE_SURFACE, or the ORIENTED_FACE a shell lists) left out of their shells: what is left of a
 /// solid that cannot be read or made whole, its faces still sharing their edges. With any face
-/// left out it is a surface model of open shells (`sheet`), none of them bounding a region.
+/// left out it is a surface model of open shells (`sheet`), none of them bounding a region. A shell
+/// with every face left out is none.
 pub fn read_solid_without(ex: &Exchange, item: u64, context: units::Context, trims: &dyn Trims, left_out: &HashSet<u64>) -> R<Solid> {
     let mut reader = Reader::new(ex, context.units);
     let mut budget = MAX_FILE_FACES;
@@ -1116,21 +1117,27 @@ fn read_at_joined<'a>(
     // The file's faces, edges, vertices and their geometry read into the builder.
     let (ids, kind) = item_shells(ex, item)?;
     let mut skipped = false;
+    // Whether the first of `shells` is the solid's outer one.
+    let mut outer = true;
     let mut shells = Vec::new();
     let mut expected = Vec::new();
     for s in ids {
         let (faces, any) = b.shell(s, left_out)?;
         skipped |= any;
-        shells.push(faces);
+        // A shell all of whose faces are left out is none.
+        if any && faces.is_empty() {
+            outer &= !shells.is_empty();
+        } else {
+            shells.push(faces);
+        }
         if let Ok((listed, _)) = shell_faces(ex, s) {
             expected.extend(listed.into_iter().map(|f| (f, b.face_entity(f, 0))));
         }
     }
     // Check provenance after all cleanup, including faces deliberately left out by a
     // recovery read. A successful build must never hide a missing source face.
-    let solid = b
-        .finish(item, name, shells, if skipped || sheets { Kind::Open { voids: kind == Kind::Voids, outer: true } } else { kind }, joined)
-        .map(|mut solid| {
+    let solid = b.finish(item, name, shells, if skipped || sheets { Kind::Open { voids: kind == Kind::Voids, outer } } else { kind }, joined).map(
+        |mut solid| {
             let imported: HashSet<u64> = solid.face_origin.iter().copied().collect();
             for (listed, resolved) in expected {
                 let (source, reason) = match resolved {
@@ -1152,7 +1159,8 @@ fn read_at_joined<'a>(
             }
             solid.notes = one_note_per_reason(std::mem::take(&mut solid.notes));
             solid
-        });
+        },
+    );
     if solidcore_ops::cancel::is_cancelled() {
         return Err("STEP import cancelled".into());
     }

@@ -5990,6 +5990,33 @@ fn a_solid_with_a_void_and_a_face_left_out_keeps_its_cavity() {
     assert_eq!(s.brep.regions[1], Region { shells: vec![1], void: true });
 }
 
+/// A solid with a void read without all the faces of one of its shells is the other shell alone, still
+/// closed: the shell without a face made the whole read fail (#43736).
+#[test]
+fn a_shell_with_every_face_left_out_is_none() {
+    struct NoTrims;
+    impl Trims for NoTrims {
+        fn trims(&self, _: &TrimFace<'_>) -> std::result::Result<Vec<Vec<Curve2>>, String> {
+            Err("no trims".into())
+        }
+    }
+    let mut w = W::default();
+    let outside = box_faces(&mut w, [0.0; 3], [10.0; 3], BoxStyle::default(), &mut |_, _| Vec::new());
+    let outer = closed_shell(&mut w, &outside);
+    let inside = box_faces(&mut w, [4.0; 3], [6.0; 3], BoxStyle { flip_faces: true, ..Default::default() }, &mut |_, _| Vec::new());
+    let inner = closed_shell(&mut w, &inside);
+    let void = w.add(format!("ORIENTED_CLOSED_SHELL('',*,#{inner},.F.)"));
+    let solid = w.add(format!("BREP_WITH_VOIDS('',#{outer},(#{void}))"));
+    let ex = w.file(&[solid]);
+    for (kept, left_out) in [(&outside, &inside), (&inside, &outside)] {
+        let s = read_solid_without(&ex, solid, units::Context::default(), &NoTrims, &left_out.iter().copied().collect()).unwrap();
+        solidcore_ops::record_check::validate(&s.brep).unwrap();
+        assert!(s.sheet && !s.enclosing_shell_first);
+        assert_eq!((s.brep.shells.len(), s.brep.faces.len()), (1, 6));
+        assert_eq!(s.face_origin.iter().copied().collect::<HashSet<_>>(), kept.iter().copied().collect());
+    }
+}
+
 /// Five faces of a cube remain a valid open sheet when its sixth face cannot be read.
 /// The note keeps the shell's id for a listed face that cannot be resolved, and names the face a
 /// readable wrapper stands for.
