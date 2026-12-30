@@ -56,6 +56,9 @@ const PARALLEL: f64 = 1.0 - 1e-7;
 const COAXIAL_MM: f64 = 1e-3;
 /// How many floors, one within the other, a hole's counterbore is followed out through.
 const MAX_FLOORS: usize = 16;
+/// A counterbore's wall goes round its hole by more than this, in degrees: half a turn, and room
+/// for rounding.
+const HALF_TURN_DEG: f64 = 180.01;
 /// How near a probe point must lie to a face to be on it, in mm.
 const ON_FACE_MM: f64 = 1e-4;
 /// The width of the cells bores are bucketed in to find those that share an axis, in mm.
@@ -1045,7 +1048,8 @@ fn countersink_at(b: &ModelBody, faces: &BodyFaces, entry: Vec3, into: Vec3, rad
 /// inward normal of the plane face it starts on: among the plane faces that face the hole and
 /// lie within its radius of the entry, the nearest. `None` when there is none (a curved face).
 /// The floor of the hole's own counterbore is not that face (#44744) but the plane face the
-/// counterbore's wall opens into, where there is one.
+/// counterbore's wall opens into, where there is one: of several, one square to the hole (a
+/// chamfer or a rib beside it is only cut into), else the nearest.
 fn host_deviation(b: &ModelBody, faces: &BodyFaces, floors: &OnceCell<Floors>, entry: Vec3, into: Vec3, radius: f64) -> Option<f64> {
     let reach = radius * 1.001 + 1e-6;
     let exact = |p: &PlaneFace| {
@@ -1076,10 +1080,12 @@ fn host_deviation(b: &ModelBody, faces: &BodyFaces, floors: &OnceCell<Floors>, e
         }
         let around = floors.get_or_init(|| Floors::of(&b.body, faces)).around(face, entry, into);
         let around: Vec<&PlaneFace> = around.iter().filter_map(|f| faces.plane(*f)).filter(|p| cosine(into, p.normal) < -1e-9).collect();
-        face = match around.as_slice() {
-            [] => break,
-            [one] => *one,
-            several => several.iter().map(|p| (*p, exact(p))).min_by(|(_, a), (_, c)| a.total_cmp(c))?.0,
+        let square = around.iter().find(|p| cosine(into, p.normal) <= -PARALLEL);
+        face = match (square, around.as_slice()) {
+            (Some(square), _) => *square,
+            (None, []) => break,
+            (None, [one]) => *one,
+            (None, several) => several.iter().map(|p| (*p, exact(p))).min_by(|(_, a), (_, c)| a.total_cmp(c))?.0,
         };
     }
     let inward = -face.normal;
@@ -1090,6 +1096,9 @@ fn host_deviation(b: &ModelBody, faces: &BodyFaces, floors: &OnceCell<Floors>, e
 struct StandingWall {
     /// A point of its axis, which is square to the face.
     origin: Vec3,
+    radius: f64,
+    /// How far it goes round on the face, in degrees.
+    turn: f64,
     /// The other plane faces that share an edge with it.
     around: Vec<usize>,
 }
@@ -1102,17 +1111,17 @@ struct Floors(HashMap<usize, Vec<StandingWall>>);
 impl Floors {
     fn of(body: &Body, faces: &BodyFaces) -> Self {
         let edges = body.edge_faces_and_points();
-        // Each cylinder face's origin, axis and edges.
-        let mut walls: BTreeMap<usize, (Vec3, Vec3, Vec<usize>)> = BTreeMap::new();
+        // Each cylinder face's origin, axis, radius and edges.
+        let mut walls: BTreeMap<usize, (Vec3, Vec3, f64, Vec<usize>)> = BTreeMap::new();
         let mut other: BTreeSet<usize> = BTreeSet::new();
         for (e, (sides, _)) in edges.iter().enumerate() {
             for face in sides.iter().map(|f| *f as usize) {
-                if let Some((_, _, own)) = walls.get_mut(&face) {
+                if let Some((_, _, _, own)) = walls.get_mut(&face) {
                     own.push(e);
                 } else if faces.plane(face).is_none() && !other.contains(&face) {
                     match solidcraft_kernel::face_surface(body, face) {
-                        Some(FaceSurface::Cylinder { origin, axis, .. }) => {
-                            walls.insert(face, (origin, axis.vec(), vec![e]));
+                        Some(FaceSurface::Cylinder { origin, axis, radius }) => {
+                            walls.insert(face, (origin, axis.vec(), radius, vec![e]));
                         }
                         _ => {
                             other.insert(face);
@@ -1122,7 +1131,7 @@ impl Floors {
             }
         }
         let mut out = Floors::default();
-        for (origin, axis, own) in walls.values() {
+        for (origin, axis, radius, own) in walls.values() {
             let points = || own.iter().filter_map(|e| edges.get(*e)).flat_map(|(_, points)| points);
             let planes: BTreeSet<usize> = own
                 .iter()
@@ -1136,19 +1145,30 @@ impl Floors {
                 let [low, high] = above.fold([0.0_f64; 2], |[low, high], h| [low.min(h), high.max(h)]);
                 if low >= -ON_FACE_MM && high > ON_FACE_MM {
                     let around = planes.iter().copied().filter(|f| *f != floor.face).collect();
-                    out.0.entry(floor.face).or_default().push(StandingWall { origin: *origin, around });
+                    let foot = own.iter().filter_map(|e| edges.get(*e)).filter(|(sides, _)| sides.iter().any(|f| *f as usize == floor.face));
+                    let turn = foot.map(|(_, points)| turn_about(*origin, *axis, points)).sum();
+                    out.0.entry(floor.face).or_default().push(StandingWall { origin: *origin, radius: *radius, turn, around });
                 }
             }
         }
         out
     }
 
-    /// The plane faces that the walls standing on `floor` around the hole entered at `entry` going
-    /// `into` the material share an edge with.
+    /// The plane faces that the wall standing on `floor` around the hole entered at `entry` going
+    /// `into` the material shares an edge with. It may be in pieces, and goes more than half way
+    /// round, as a counterbore's does in a slanted face too: a slot's round end does not.
     fn around(&self, floor: &PlaneFace, entry: Vec3, into: Vec3) -> BTreeSet<usize> {
-        let walls = self.0.get(&floor.face).into_iter().flatten();
-        walls.filter(|w| off_line(entry, into, w.origin) <= COAXIAL_MM).flat_map(|w| w.around.iter().copied()).collect()
+        let walls: Vec<&StandingWall> =
+            self.0.get(&floor.face).into_iter().flatten().filter(|w| off_line(entry, into, w.origin) <= COAXIAL_MM).collect();
+        let turn = |r: f64| walls.iter().filter(|w| (w.radius - r).abs() <= COAXIAL_MM).map(|w| w.turn).sum::<f64>();
+        walls.iter().filter(|w| turn(w.radius) > HALF_TURN_DEG).flat_map(|w| w.around.iter().copied()).collect()
     }
+}
+
+/// How many degrees the points of an arc go round the axis through `origin` along the unit `axis`.
+fn turn_about(origin: Vec3, axis: Vec3, points: &[Vec3]) -> f64 {
+    let arm = |p: Vec3| arr(p - (origin + axis * along(origin, axis, p)));
+    points.windows(2).map(|w| if let [p, q] = w { solidcraft_kernel::angle_between_deg(arm(*p), arm(*q)) } else { 0.0 }).sum()
 }
 
 // The exact distances `host_deviation` asks the kernel for, to prove its cost in tests.
