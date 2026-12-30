@@ -402,11 +402,11 @@ fn refresh(app: &mut SolveApp, ctx: &egui::Context, force: bool) {
         ctx.request_repaint_after(std::time::Duration::from_millis(250));
         return;
     }
-    let filter = filter.clone();
-    app.parts_library.listed = Some((dir.clone(), filter.clone(), now));
     #[cfg(not(target_arch = "wasm32"))]
     {
         // A share can be slow: list it off the window thread.
+        let filter = filter.clone();
+        app.parts_library.listed = Some((dir.clone(), filter.clone(), now));
         let (tx, rx) = std::sync::mpsc::channel();
         let ctx = ctx.clone();
         let spawned = std::thread::Builder::new().name("library".into()).spawn(move || {
@@ -431,6 +431,12 @@ fn refresh(app: &mut SolveApp, ctx: &egui::Context, force: bool) {
 fn list_now(app: &mut SolveApp, dir: PathBuf) {
     let filter = app.preferences.library_filter.clone();
     let listing = scan(&dir, &filter);
+    // A scripted read replaces both the previous request and the filter its cards belonged to.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        app.parts_library.listing = None;
+    }
+    app.parts_library.listed = Some((dir.clone(), filter.clone(), crate::now_ms()));
     take_listing(app, (dir, filter, listing));
 }
 
@@ -2644,6 +2650,35 @@ mod tests {
         take_listing(&mut h.app, (folder.clone(), LibraryFilter::default(), scan(&folder, &LibraryFilter::default())));
         assert_eq!(item_count(&h.app), "1 item", "a late unfiltered scan cannot replace the filtered cards");
         assert!(h.app.parts_library.listed.is_none(), "switching back must request the discarded listing again");
+    }
+
+    #[test]
+    fn a_scripted_subfolder_read_during_an_edit_does_not_mask_the_restored_filter() {
+        let mut h = crate::scenario::Harness::new();
+        let folder = h.dir.join("Hardware");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("Pin.sc"), "").unwrap();
+        std::fs::write(folder.join("Spacer.step"), "").unwrap();
+        let filter = LibraryFilter { enabled: true, extensions: "sc".into(), ..Default::default() };
+        h.app.preferences.library_filter = filter.clone();
+        control(&mut h.app, &json!({"folder": h.dir, "subfolder": "Hardware"})).unwrap();
+        let refresh_cards = |app: &mut SolveApp, force| {
+            refresh(app, &h.ctx, force);
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(rx) = app.parts_library.listing.take() {
+                take_listing(app, rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap());
+            }
+        };
+        refresh_cards(&mut h.app, true);
+        assert_eq!(item_count(&h.app), "1 item");
+
+        // A script reads the same folder between clearing the field and typing "sc" again.
+        h.app.preferences.library_filter.extensions.clear();
+        control(&mut h.app, &json!({"subfolder": "Hardware"})).unwrap();
+        assert_eq!(item_count(&h.app), "2 items");
+        h.app.preferences.library_filter = filter;
+        refresh_cards(&mut h.app, false);
+        assert_eq!(matching(&h.app.parts_library).map(|e| e.name.as_str()).collect::<Vec<_>>(), ["Pin"]);
     }
 
     /// A search that leaves nothing says so and clears with one click; the count follows it.
