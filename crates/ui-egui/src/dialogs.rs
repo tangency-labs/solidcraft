@@ -15019,8 +15019,8 @@ pub(crate) fn face_sel(s: &Session, p0: Vec3) -> Option<Sel> {
 
 /// The pick of the saved position `p` of hole `f`, and its place in the model shown: the face there
 /// of a body the hole cuts. The position is in that body's own frame, where a body of another part
-/// can have a face at the same place: with no face there on its own bodies (an opening), it is the
-/// place alone, not that part's face.
+/// can have a face at the same place. With no face there on its own bodies, it is the face of
+/// another body only where the model shows that body (#17358), else (an opening) the place alone.
 fn hole_place_sel(s: &Session, f: &solidcraft_engine::doc::Feature, p: Vec3) -> (Sel, Vec3) {
     let cut = solidcraft_engine::doc::hole_target_names(&s.model.state(), f);
     let world = crate::open_meshing::session_world(s);
@@ -15033,7 +15033,10 @@ fn hole_place_sel(s: &Session, f: &solidcraft_engine::doc::Feature, p: Vec3) -> 
         return (Sel::Face { body, index, point }, point);
     }
     let point = own.first().map_or(p, |&name| stored_on(&stored_frames(s), name, p));
-    (Sel::Face { body: String::new(), index: 0, point }, point)
+    match own.first().and_then(|_| face_sel_shown(s, point)) {
+        Some(Sel::Face { body, index, point }) => (Sel::Face { body, index, point }, point),
+        _ => (Sel::Face { body: String::new(), index: 0, point }, point),
+    }
 }
 
 /// Where the model shows the sketch point the Single hole `f` follows, while its sketch has it.
