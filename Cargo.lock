@@ -1476,6 +1476,7 @@ dependencies = [
  "craft-plugin",
  "log",
  "serde_json",
+ "sha2 0.10.9",
  "wasmtime",
  "wat",
 ]
@@ -5958,6 +5959,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
+name = "scx-cadir-model"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8f204292b2f1be672a24a233a7bb56354439fa5708b7b8b12d5db3cf2692d4db"
+
+[[package]]
 name = "sec1"
 version = "0.7.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6842,6 +6849,7 @@ version = "0.77.0"
 dependencies = [
  "serde",
  "serde_json",
+ "solidcraft-format",
  "zip",
 ]
 
@@ -6879,6 +6887,7 @@ dependencies = [
  "solidcraft-geom",
  "solidcraft-image-orientation",
  "solidcraft-kernel",
+ "solidcraft-kernel-probe",
  "solidcraft-profile",
  "solidcraft-render",
  "solidcraft-sketch",
@@ -6972,6 +6981,7 @@ dependencies = [
 name = "solidcraft-engine-app"
 version = "0.77.0"
 dependencies = [
+ "serde_json",
  "solidcraft-engine",
  "solidcraft-engine-cam",
 ]
@@ -7323,6 +7333,7 @@ dependencies = [
  "cad-mesh",
  "cad-refusals",
  "cad-values",
+ "scx-cadir-model",
  "serde",
  "serde_json",
  "solidcore-failure",
@@ -7601,6 +7612,7 @@ dependencies = [
  "solidcraft-gpu",
  "solidcraft-io",
  "solidcraft-kernel",
+ "solidcraft-kernel-probe",
  "solidcraft-look",
  "solidcraft-space-mouse",
  "solidcraft-theme",

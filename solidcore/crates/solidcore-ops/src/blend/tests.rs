@@ -25,6 +25,120 @@ fn laws_are_checked_as_their_data() {
     ));
 }
 
+/// A ball of radius 10 with a bore of radius 6 through its centre leaning 45 degrees, and the
+/// bore's rim on the upper side (#41978). A pole of the ball lies 1.418 from it, so a round of 1
+/// is refused until the ball is placed with its poles off the rim.
+#[allow(clippy::disallowed_methods)] // finds the edges the test picks, not ops computing geometry
+fn ball_with_a_leaning_bore() -> (Body, Vec<usize>) {
+    let tool = crate::make_cylinder([0.0, 0.0, -20.0], 6.0, 40.0).unwrap();
+    let lean = crate::affine::rotation([0.0; 3], [0.0, 1.0, 0.0], std::f64::consts::FRAC_PI_4);
+    tool.transform(&lean.unwrap()).unwrap();
+    let ball = crate::make_sphere([0.0; 3], 10.0).unwrap();
+    let part = crate::boolean::boolean(ball, tool, crate::BooleanOp::Subtract);
+    let part = part.unwrap().unwrap();
+    let rim = measure_body("rim", &part, |k, b| {
+        let mut rim = Vec::new();
+        for (i, e) in b.edge_list().to_vec().into_iter().enumerate() {
+            let along = edge::interval(b, e)?;
+            let Some(curve) = edge::curve(b, e)? else {
+                continue;
+            };
+            let at = curve.evaluate_point(k, along.evaluate(0.5))?;
+            let height = (at.x + at.z) * std::f64::consts::FRAC_1_SQRT_2;
+            if edge::faces(b, e, None)?.len() == 2 && (height - 8.0).abs() < 1e-6 {
+                rim.push(i);
+            }
+        }
+        Ok(rim)
+    })
+    .unwrap();
+    assert!(!rim.is_empty());
+    (part, rim)
+}
+
+/// One run of a round of 1 on `rim`, with none of the tries around it.
+fn round_once(body: &Body, rim: &[usize]) -> Result<Blended> {
+    blend_routes(
+        body,
+        None,
+        Blend::Round,
+        rim,
+        &[1.0],
+        &[],
+        &[],
+        Corners::Filled,
+        BlendOptions::default(),
+        InTurn::No,
+        SplitEnds::No,
+    )
+}
+
+/// Of two refusals beside a ball's pole the one returned comes with its own words: the first's,
+/// or the second's where its largest fit is larger and builds.
+#[test]
+fn a_refusal_beside_a_ball_s_pole_keeps_its_own_words() {
+    let (body, rim) = ball_with_a_leaning_bore();
+    let too_large = |size: f64| Error::TooLarge {
+        size,
+        kind: FitKind::Radius,
+        at: None,
+        face: None,
+        why: None,
+        builds: false,
+        below: None,
+    };
+    for (size, builds, words) in [
+        (0.2, true, "first"),
+        (0.9, true, "second"),
+        (0.9, false, "first"),
+    ] {
+        let second = too_large(size);
+        let runs = std::cell::Cell::new(0);
+        let asked = SecondRun::Edges(&body, &rim, picked_ends(&body, &rim));
+        let made = or_with_poles_off(
+            &asked,
+            |at| Ok(builds && at == size),
+            || {
+                runs.set(runs.get() + 1);
+                if runs.get() == 1 {
+                    assert!(round_once(&body, &rim).is_err());
+                    crate::session::failure_back((None, Some("first".into())));
+                    Err::<(), _>(too_large(0.5))
+                } else {
+                    crate::session::failure_back((None, Some("second".into())));
+                    Err(second.clone())
+                }
+            },
+        );
+        assert_eq!(runs.get(), 2, "a pole beside the rim");
+        let first = words == "first";
+        assert_eq!(made, Err(if first { too_large(0.5) } else { second }));
+        assert_eq!(crate::session::failed_so_far().1.as_deref(), Some(words));
+    }
+}
+
+/// Another call that changes the body between the two runs beside a ball's pole: the picks may
+/// name other edges now, so the second run doesn't start.
+#[test]
+fn a_body_changed_before_the_second_run_beside_a_pole_is_left_alone() {
+    let (body, rim) = ball_with_a_leaning_bore();
+    let runs = std::cell::Cell::new(0);
+    let asked = SecondRun::Edges(&body, &rim, picked_ends(&body, &rim));
+    let made = or_with_poles_off(
+        &asked,
+        |_| Ok(false),
+        || {
+            runs.set(runs.get() + 1);
+            let made = round_once(&body, &rim);
+            body.transform(&crate::affine::translation([1.0, 0.0, 0.0]).unwrap())
+                .unwrap();
+            made
+        },
+    );
+    assert_eq!(made.err(), Some(Error::ChangedMeanwhile));
+    assert_eq!(runs.get(), 1);
+}
+
 /// The crease trim's refusal (a blend past its faces would crease the face that runs on
 /// tangentially from a face it rolls on) names why: its rail leaves the face it rolls on.
 #[test]
@@ -33,6 +147,67 @@ fn a_crease_across_a_tangent_edge_is_a_rail_leaving_its_face() {
         room_reason(NoRoomReason::CreaseAcrossTangentEdge),
         Some(RoomReason::RailLeavesFace)
     );
+}
+
+/// #13832: each cause the kernel gives for a corner no setback builds is the operation's own of
+/// that name, with the corner's vertex by its place; another refusal is none.
+#[test]
+fn a_corner_no_setback_builds_keeps_the_kernels_cause() {
+    use solidcore::blend::blend_refusal::SetbackUncertifiedWhy as Kernels;
+    use solidcore::error::SM_ERR;
+    use solidcore::primitive::api_primitives::create_box;
+    let mut k = Kernel::default();
+    let b = create_box(&mut k, solidcore::Point3::new(0.0, 0.0, 0.0), 1.0, 1.0, 1.0).unwrap();
+    let vertex = b.vertex_list()[3];
+    let of =
+        |refusal: BlendRefusal| uncertified_corner(Names::of(&b), &refusal.error("op", SM_ERR));
+    for (why, want) in [
+        (Kernels::ConcaveFill, UncertifiedWhy::ConcaveFill),
+        (Kernels::ConvexFill, UncertifiedWhy::ConvexFill),
+        (Kernels::PastRoom, UncertifiedWhy::PastRoom),
+        (Kernels::PieceHoldsEdge, UncertifiedWhy::PieceHoldsEdge),
+        (Kernels::SpringLeaves, UncertifiedWhy::SpringLeaves),
+    ] {
+        let refusal = BlendRefusal::SetbackUncertified { vertex, why };
+        assert_eq!(of(refusal), Some((Some(3), want)));
+    }
+    assert_eq!(
+        of(BlendRefusal::SetbackUncertifiedWithinRails { vertex, reach: 2.5 }),
+        Some((Some(3), UncertifiedWhy::RailsReach { reach: 2.5 }))
+    );
+    let least = BlendRefusal::SetbackTooShort {
+        vertex,
+        least: 2.5,
+        why: SetbackTooShortWhy::RailsCross,
+    };
+    assert_eq!(of(least), None);
+}
+
+/// #13832: of two sides refused without room, the answer is the first that names its corner or
+/// gives its reason, whichever side it is; where neither does, the first.
+#[test]
+fn of_two_refusals_without_room_the_one_naming_its_corner_is_kept() {
+    let named = |vertex| Error::SetbackUncertified {
+        vertex: Some(vertex),
+        at: None,
+        why: UncertifiedWhy::ConvexFill,
+    };
+    let of = |first: Error, second: Error| {
+        clearer_no_room(Some(clearer_no_room(None, (first, 1))), (second, 2))
+    };
+    assert_eq!(of(Error::NoRoom, named(7)), (named(7), 2));
+    assert_eq!(of(named(7), Error::NoRoom), (named(7), 1));
+    assert_eq!(of(named(7), named(8)), (named(7), 1));
+    assert_eq!(of(Error::NoRoom, Error::NoRoom), (Error::NoRoom, 1));
+    let because = || Error::NoRoomBecause {
+        kind: FitKind::Radius,
+        why: RoomReason::RailLeavesFace,
+        said: None,
+        at: None,
+        face: None,
+    };
+    assert_eq!(of(Error::NoRoom, because()), (because(), 2));
+    assert_eq!(of(because(), named(7)), (because(), 1));
 }
 
 /// A blend certificate that ran out of its work budget (the kernel's
@@ -488,6 +663,51 @@ fn a_paired_riser_is_built_only_where_it_is_asked_for() {
     assert!(coupled.is_ok(), "{coupled:?}");
 }
 
+/// A variable round is tried as before first, and in the other ways only where that is refused
+/// (#29650): the first that builds is the round, and where none does the first refusal is the
+/// answer. A stop, and a refusal that no run-on changes, is passed on at once.
+#[test]
+fn a_round_s_other_run_ons_are_tried_only_after_it_is_refused() {
+    use RunOn::{Held, NearerEnd, ShortOfOtherEnd};
+    let tried_of = |says: [Result<()>; 3]| {
+        let tried = std::cell::RefCell::new(Vec::new());
+        let done =
+            first_run_on_that_builds(held_then(|| &[ShortOfOtherEnd, NearerEnd]), |run_on| {
+                tried.borrow_mut().push(run_on);
+                let [held, short, nearer] = &says;
+                match run_on {
+                    Held => held.clone(),
+                    ShortOfOtherEnd => short.clone(),
+                    _ => nearer.clone(),
+                }
+            });
+        (done, tried.into_inner())
+    };
+    // (the other ways are not even asked for where the first builds)
+    let built = first_run_on_that_builds(held_then(|| unreachable!()), |_| Ok(()));
+    assert_eq!(built, Ok(()));
+    let no = |why| Err(Error::Unsupported(why));
+    let stop = || Err(Error::Cancelled);
+    for (says, want, tried) in [
+        ([Ok(()), no("b"), no("c")], Ok(()), &[Held][..]),
+        ([no("a"), Ok(()), no("c")], Ok(()), &[Held, ShortOfOtherEnd]),
+        (
+            [no("a"), no("b"), no("c")],
+            no("a"),
+            &[Held, ShortOfOtherEnd, NearerEnd],
+        ),
+        ([stop(), Ok(()), Ok(())], stop(), &[Held]),
+        ([no("a"), stop(), Ok(())], stop(), &[Held, ShortOfOtherEnd]),
+        (
+            [Err(Error::Argument), Ok(()), Ok(())],
+            Err(Error::Argument),
+            &[Held],
+        ),
+    ] {
+        assert_eq!(tried_of(says), (want, tried.to_vec()));
+    }
+}
+
 /// The ledge's concave foot and a convex edge meet at its end. Even when the
 /// blend is refused, separating them would discard their corner construction.
 #[test]
@@ -817,8 +1037,10 @@ fn a_refused_attempt_leaves_no_narrow_width_for_the_retry_that_builds() {
 
     let runs = std::cell::Cell::new(0);
     let made = held_or_one_offset(
+        Blend::Chamfer,
         &part,
         true,
+        |_| Ok(false),
         || {
             runs.set(runs.get() + 1);
             if runs.get() == 1 {
@@ -841,7 +1063,15 @@ fn a_refused_attempt_leaves_no_narrow_width_for_the_retry_that_builds() {
     assert_eq!((made, runs.get()), (Ok(()), 2));
     assert_eq!(take_narrow_rim_chamfer(), None);
 
-    held_or_one_offset(&part, true, || rolled().map(|_| ()), || Ok(None)).unwrap();
+    held_or_one_offset(
+        Blend::Chamfer,
+        &part,
+        true,
+        |_| Ok(false),
+        || rolled().map(|_| ()),
+        || Ok(None),
+    )
+    .unwrap();
     let [width, asked] = take_narrow_rim_chamfer().expect("the built chamfer's width");
     assert!(
         width < asked && (asked - 1.5).abs() < 1e-9,
@@ -1040,4 +1270,52 @@ fn blend_with_crossing_in_turns_propagates_changed_meanwhile() {
         counts_before,
         "concurrent edit body was not overwritten"
     );
+}
+
+#[test]
+fn a_selected_run_out_keeps_its_build_failure() {
+    let unbuilt = |()| Ok(None);
+    assert!(matches!(
+        run_out_if_planned(Ok(Some(())), unbuilt),
+        Err(Error::Empty)
+    ));
+    assert!(matches!(
+        run_out_if_planned(Ok(Some(())), |()| Err(Error::NotSolid)),
+        Err(Error::NotSolid)
+    ));
+    assert!(matches!(
+        run_out_if_planned(Ok(Some(())), |()| Ok(Some(vec![3]))),
+        Ok(Some(made)) if made == [3]
+    ));
+}
+
+#[test]
+fn an_inconclusive_run_out_probe_leaves_the_session_its_turn_unless_stopped() {
+    let unused = |()| Err(Error::NotSolid);
+    assert!(matches!(run_out_if_planned(Ok(None), unused), Ok(None)));
+    assert!(matches!(
+        run_out_if_planned(Err(Error::Argument), unused),
+        Ok(None)
+    ));
+    assert!(matches!(
+        run_out_if_planned(Err(Error::Cancelled), unused),
+        Err(Error::Cancelled)
+    ));
+    let fuel = Error::OutOfFuel {
+        op: "blend_running_out",
+        spent: 8,
+        limit: 8,
+    };
+    assert!(matches!(
+        run_out_if_planned(Err(fuel), unused),
+        Err(Error::OutOfFuel {
+            spent: 8,
+            limit: 8,
+            ..
+        })
+    ));
+    assert!(matches!(
+        run_out_if_planned(Err(Error::ChangedMeanwhile), unused),
+        Err(Error::ChangedMeanwhile)
+    ));
 }

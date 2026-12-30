@@ -754,6 +754,13 @@ pub(crate) mod tolerance_stack {
     mod tests;
 }
 #[path = "."]
+pub(crate) mod undercuts {
+    #[allow(unused_imports)]
+    pub use solidcraft_engine::schema::undercuts::*;
+    #[path = "undercuts_tests.rs"]
+    mod tests;
+}
+#[path = "."]
 pub(crate) mod view_navigation {
     #[allow(unused_imports)]
     pub use solidcraft_engine::schema::view_navigation::*;
