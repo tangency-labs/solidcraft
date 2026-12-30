@@ -5427,8 +5427,41 @@ fn edge_of_key(key: &str) -> Option<&str> {
     matches!(named, "angle" | "height").then_some(edge)
 }
 
+/// How the key of a loft connector's place starts; the point's section follows.
+const LOFT_CONNECTOR: &str = "loft.connector.section";
+
+/// The section of the connector's point whose place a key from [`input_keys`] names.
+fn connector_section(key: &str) -> Option<&str> {
+    key.strip_prefix(LOFT_CONNECTOR)?.split('.').next()
+}
+
 fn input_keys(kind: &FeatureKind, edge_names: &[String]) -> Vec<(String, solidcraft_doc::expr::Kind)> {
     let mut keys: Vec<_> = kind.inputs().into_iter().map(|(label, _, unit)| (label.to_string(), unit)).collect();
+    // The places of a loft's connectors all have one label (#44657). Key each to its section, the
+    // curves its connector joins, and which of the connectors on those curves it is, of how many:
+    // taking one away, or giving a place as a number, moves no name onto another place.
+    if let FeatureKind::Loft { connectors, .. } | FeatureKind::SurfaceLoft { connectors, .. } = kind {
+        let curves = |c: &solidcraft_doc::LoftConnector| c.points.iter().map(|p| p.curve.clone()).collect::<Vec<_>>();
+        let mut places = Vec::new();
+        for (c, connector) in connectors.iter().enumerate() {
+            let on = curves(connector);
+            let which = connectors.iter().take(c).filter(|other| curves(other) == on).count();
+            let count = connectors.iter().filter(|other| curves(other) == on).count();
+            for (s, point) in connector.points.iter().enumerate() {
+                if matches!(point.at, solidcraft_doc::LoftConnectorAt::Expr(_)) {
+                    places.push(format!("{LOFT_CONNECTOR}{s}.{which} of {count} on {on:?}"));
+                }
+            }
+        }
+        let mut places = places.into_iter();
+        for (key, _) in &mut keys {
+            if key == "Connector (0 to 1)"
+                && let Some(place) = places.next()
+            {
+                *key = place;
+            }
+        }
+    }
     if let FeatureKind::Hole { references, .. } | FeatureKind::Cylinder { references, .. } | FeatureKind::Cone { references, .. } = kind {
         // The walk emits each distance, then the two offsets for a circular reference.
         let reference_keys = references.iter().enumerate().flat_map(|(i, reference)| {
@@ -5636,7 +5669,12 @@ pub(super) fn matching_input_names(s: &Session, old: &Feature, new: &Feature) ->
     };
     let old_keys = input_keys(&old.kind, &edge_names(old));
     let keys = input_keys(&new.kind, &edge_names(new));
-    if old_keys == keys {
+    // Connectors on the same curves can change places in the list with the same keys.
+    let connectors_changed = keys
+        .iter()
+        .zip(old.kind.inputs().iter().zip(new.kind.inputs().iter()))
+        .any(|((key, _), (was, now))| connector_section(key).is_some() && was.1 != now.1);
+    if old_keys == keys && !connectors_changed {
         let mut names = old.param_names.clone();
         names.resize(keys.len(), String::new());
         return names;
@@ -5657,13 +5695,32 @@ pub(super) fn matching_input_names(s: &Session, old: &Feature, new: &Feature) ->
     // stretches, and the expressions that read them, stay (#5927, #5928): the keys name the edge,
     // not where it was picked.
     let mut param_names: Vec<String> = vec![String::new(); keys.len()];
+    // A connector's place that still has its expression keeps its name, wherever its connector is
+    // in the list now: first at the same key, then on the same section.
+    let mut placed = vec![false; keys.len()];
+    for same_key in [true, false] {
+        for (i, (key, _)) in keys.iter().enumerate() {
+            let Some(section) = connector_section(key).filter(|_| !placed[i]) else { continue };
+            let found = old_inputs.iter().position(|(old_key, _, _, _, expression)| {
+                *expression == new_inputs[i].1 && if same_key { old_key == key } else { connector_section(old_key) == Some(section) }
+            });
+            if let Some(k) = found {
+                param_names[i] = old_inputs.remove(k).3.clone();
+                placed[i] = true;
+            }
+        }
+    }
     for (i, (key, kind)) in keys.iter().enumerate() {
+        if placed[i] {
+            continue;
+        }
         if let Some(k) = old_inputs.iter().position(|(old_key, _, old_kind, _, _)| old_kind == kind && old_key == key) {
             param_names[i] = old_inputs.remove(k).3.clone();
         }
     }
     let requires_exact_key = |key: &str| {
         edge_of_key(key).is_some()
+            || connector_section(key).is_some()
             || key.starts_with("capture_position.")
             || key.starts_with("reference.edge")
             || key.starts_with("frame.member.corner.")

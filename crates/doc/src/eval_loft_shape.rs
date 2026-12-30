@@ -48,8 +48,9 @@ impl Document {
 
     /// A Break or Trim took sketch `sketch` from `before` to `after`: each loft connector's point
     /// on a curve it cut stays where it was, on the piece that now holds it. A point no piece
-    /// holds is left as it is. One given by an expression that has to move takes its place as a
-    /// number: the expression was a share of the whole curve.
+    /// holds is left as it is. One given by an expression that has to move takes its place as the
+    /// text of a number: the expression was a share of the whole curve. As text it stays the same
+    /// input of the loft, so no input's name (`d5`) goes to the next one's expression.
     /// A section of such a Surface Loft that lists its curves takes the
     /// new pieces of the ones it lists, so it keeps its whole run and the point's curve is on it.
     pub fn follow_loft_connectors(&mut self, sketch: u64, before: &Sketch, after: &Sketch) {
@@ -73,7 +74,12 @@ impl Document {
                     (distance <= tolerance).then_some((distance, LoftConnectorPoint { curve, at: at.into() }))
                 })
                 .min_by(|a, b| a.0.total_cmp(&b.0))
-                .map(|(_, point)| point)
+                .map(|(_, mut new)| {
+                    if matches!(point.at, LoftConnectorAt::Expr(_)) {
+                        new.at = LoftConnectorAt::Expr(new.at.number().to_string().into());
+                    }
+                    new
+                })
         };
         // Each new curve with the one it was cut from: the one its middle lay on.
         let cut_from: Vec<(String, String)> = made
@@ -802,7 +808,14 @@ pub fn loft_handles(doc: &Document, st: &ModelState, kind: &FeatureKind, compone
         FeatureKind::Loft { connectors, .. } | FeatureKind::SurfaceLoft { connectors, .. } => connectors.as_slice(),
         _ => &[],
     };
-    let connectors = &worked_out(connectors, &doc.param_values().0)?;
+    // A place that can't be worked out is no fraction, as one outside 0 to 1: only the loft's own
+    // build says why.
+    let vals = doc.param_values().0;
+    let mut connectors = connectors.to_vec();
+    for point in connectors.iter_mut().flat_map(|connector| &mut connector.points) {
+        point.at = place_of(&point.at, &vals).unwrap_or(f64::NAN).into();
+    }
+    let connectors = &connectors;
     match kind {
         FeatureKind::Loft { sections, rails, centerline, leave, continuity, measured_spacing, .. } => {
             if sections.iter().any(|s| s.point.is_some()) {

@@ -11708,19 +11708,64 @@ fn a_loft_connector_expression_off_its_curve_is_refused() {
 #[cfg(feature = "solidcore")]
 /// Breaking a curve keeps a connector's point where it is (#16528). A place given by an expression
 /// was a share of the whole curve, so the point that has to move is a number from then on; one on
-/// a curve that isn't cut keeps its text.
+/// a curve that isn't cut keeps its text. Each stays the input it was: a parameter that reads the
+/// moved one reads its new place, not the next one's expression.
 #[test]
 fn a_break_leaves_a_number_only_on_the_curve_it_cuts() {
     let mut s = square_and_circle();
     run(&mut s, "parameters.add", json!({"name": "share", "expression": "0.5", "unit": ""}));
     let given = json!({"name": "Walls", "connectors": [[{"curve": "s1", "at": "share"}, {"curve": "c", "at": "share + 0.375"}]]});
     run(&mut s, "solid.loft", square_to_circle_params("solid.loft", given));
+    let names = connector_names(&s, "Walls");
+    run(&mut s, "parameters.add", json!({"name": "twice", "expression": format!("{} * 2", names[0]), "unit": ""}));
     run(&mut s, "sketch.edit", json!({"sketch": "Square"}));
     run(&mut s, "sketch.break", json!({"curve": "s1", "points": [[6, -10]]}));
     run(&mut s, "sketch.finish", json!({}));
     let places = connector_places(&s, "Walls");
-    assert!((places[0].as_f64().unwrap() - 0.625).abs() < 1e-6, "{places:?}");
+    assert!((places[0].as_str().unwrap().parse::<f64>().unwrap() - 0.625).abs() < 1e-6, "{places:?}");
     assert_eq!(places[1], json!("share + 0.375"));
+    assert_eq!(connector_names(&s, "Walls"), names);
+    let (values, errors) = s.doc.param_values();
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!((values["twice"].v - 1.25).abs() < 1e-6, "{:?}", values["twice"]);
+}
+
+#[cfg(feature = "solidcore")]
+/// The names of a loft's connector places stay with their expressions through an edit (#44657): one
+/// place given as a number, a connector taken away, the connectors in another order, one changed.
+#[test]
+fn a_loft_connectors_names_stay_with_their_expressions() {
+    let point = |square: Value, circle: Value| json!([{"curve": "s1", "at": square}, {"curve": "c", "at": circle}]);
+    let first = || point(json!("share"), json!("share + 0.25"));
+    let second = || point(json!("share + 0.2"), json!("share + 0.3"));
+    let with = |connectors: Vec<Value>| square_to_circle_params("solid.loft", json!({"name": "Walls", "connectors": connectors}));
+    // The new connectors, and for each place that is an expression the old place whose name it has.
+    let edits = [
+        (vec![point(json!(0.5), json!("share + 0.25")), second()], vec![Some(1), Some(2), Some(3)]),
+        (vec![second()], vec![Some(2), Some(3)]),
+        (vec![second(), first()], vec![Some(2), Some(3), Some(0), Some(1)]),
+        (vec![point(json!("share + 0.01"), json!("share + 0.25")), second()], vec![Some(0), Some(1), Some(2), Some(3)]),
+    ];
+    for (connectors, wanted) in edits {
+        let mut s = square_and_circle();
+        run(&mut s, "parameters.add", json!({"name": "share", "expression": "0.5", "unit": ""}));
+        run(&mut s, "solid.loft", with(vec![first(), second()]));
+        let names = connector_names(&s, "Walls");
+        assert_eq!(names.len(), 4, "{names:?}");
+        let mut params = with(connectors);
+        params.as_object_mut().unwrap().remove("body_name");
+        run(&mut s, "timeline.redefine", json!({"feature": "Walls", "command": "solid.loft", "params": params}));
+        let wanted: Vec<_> = wanted.into_iter().flatten().map(|i: usize| names[i].clone()).collect();
+        assert_eq!(connector_names(&s, "Walls"), wanted, "of {names:?}");
+    }
+}
+
+#[cfg(feature = "solidcore")]
+/// The names (`d5`) of a loft's inputs that are connector places, in order.
+fn connector_names(s: &Session, name: &str) -> Vec<String> {
+    let f = s.doc.find_feature(name).unwrap();
+    let inputs = f.kind.inputs();
+    inputs.iter().zip(&f.param_names).filter(|((label, ..), _)| *label == "Connector (0 to 1)").map(|(_, name)| name.clone()).collect()
 }
 
 #[cfg(feature = "solidcore")]
