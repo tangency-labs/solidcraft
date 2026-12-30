@@ -61,7 +61,8 @@ fn a_round_0_69_0_made_in_two_faces_rebuilds_the_same_and_a_pin_still_ends_on_it
 /// `5 - sqrt(25 - (23 - q)^2)` high and `2 asin(18 / q)` of a turn round, together 257.830087629585.
 /// The inner corner's round adds `(1 - pi / 4) r^2` along the arm's height; the foot round lies above it.
 ///
-/// The design opens as saved, the note says that Arm came out differently, and Undo shows the round.
+/// The design opens as saved, then shows the round, the note naming the step that builds now, and Undo
+/// shows it as saved.
 #[test]
 fn a_corner_round_ending_past_a_foot_round_refused_by_0_69_0_builds_when_opened() {
     let saved = 5.0 * (2700.0 + 162.0 * PI) + 15.0 * 324.0 * PI + 257.830087629585;
@@ -75,9 +76,9 @@ fn a_corner_round_ending_past_a_foot_round_refused_by_0_69_0_builds_when_opened(
     let said = s.settle_recheck(true).join(" ");
     let refused: Vec<_> = s.model.results.iter().filter_map(|r| r.error.as_ref().map(|e| format!("{}: {e}", r.name))).collect();
     assert!(refused.is_empty(), "this build refuses it too: {refused:?}");
-    assert!(said.contains("Arm came out differently"), "{said}");
+    crate::tests::rebuilt_then_undone(&mut s, &said, "Arm");
     assert!(rel(volume(&mut s), saved) < 1e-9, "kept as saved: {}", volume(&mut s));
-    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.redo", json!({}));
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     assert!(rel(volume(&mut s), rebuilt) < 1e-9, "rebuilt: {} against {rebuilt}", volume(&mut s));
 }

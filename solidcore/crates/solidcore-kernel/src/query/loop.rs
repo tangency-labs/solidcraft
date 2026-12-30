@@ -62,7 +62,7 @@
 
 use crate::curve::curve::p3::PointSolveOptions;
 use crate::curve::curve::Curve;
-use crate::error::{Result, SolidError};
+use crate::error::{ignored, Result, SolidError};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent3d::Extent3d;
 use crate::geom::geom_utility::p1::line_point_distance;
@@ -79,7 +79,9 @@ use crate::surface::surface::Surface;
 use crate::topology::brep::validation::spatial::SpatialIndex;
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::loopuse::{uv_corner_boundaries_with_topology, QueryTopology};
-use crate::topology::{Brep, EdgeId, EdgeuseId, FaceId, FaceTopologyStamps, LoopId, LoopuseId};
+use crate::topology::{
+    Brep, EdgeId, EdgeuseId, FaceId, FaceTopologyStamps, FaceuseId, LoopId, LoopuseId,
+};
 
 mod face_index;
 
@@ -171,15 +173,6 @@ fn drop_on_edge(
             | SolidError::OutOfFuel { .. }),
         ) => Err(e),
         Err(_) => Ok(None),
-    }
-}
-
-/// The value of a call, or `None` when it failed and the point is not classified
-/// (`SM_POC_UNKNOWN`, tangency-labs/smlib 7a35f33). [`SolidError::Unported`] propagates.
-fn or_unknown<T>(r: Result<T>) -> Result<Option<T>> {
-    match r {
-        Err(e) if !e.is_unported_or_cancelled() => Ok(None),
-        r => r.map(Some),
     }
 }
 
@@ -372,7 +365,7 @@ pub(crate) fn contains_uv_point_with_topology(
     let zone_tol = face_rec.tolerance;
 
     let srf_uv_domain = surface.natural_uv_domain_with_nurb(k)?;
-    let Some(point_3d) = or_unknown(surface.evaluate_point(k, uv))? else {
+    let Some(point_3d) = ignored(surface.evaluate_point(k, uv))? else {
         return Ok(UvContainment::of(PointContainment::Unknown));
     };
     let uv_pt = Point3::new(uv.x, uv.y, 0.0);
@@ -565,7 +558,7 @@ pub(crate) fn contains_uv_point_with_topology(
             // Eval info for start point of this EU.
             let mut pt_der = [Vec3::UNDEF; 2];
             let Some((mut prev_uv, mut prev_uv_tan, mut prev_uv_tan_len)) =
-                or_unknown(eval_with_tangent(k, trim, prev_param, orient, &mut pt_der))?
+                ignored(eval_with_tangent(k, trim, prev_param, orient, &mut pt_der))?
             else {
                 return Ok(UvContainment::of(PointContainment::Unknown));
             };
@@ -692,7 +685,7 @@ pub(crate) fn contains_uv_point_with_topology(
                     }
 
                     let Some((uv_at, this_uv_tan, this_uv_tan_len)) =
-                        or_unknown(eval_with_tangent(k, trim, this_param, orient, &mut pt_der))?
+                        ignored(eval_with_tangent(k, trim, this_param, orient, &mut pt_der))?
                     else {
                         return Ok(UvContainment::of(PointContainment::Unknown));
                     };
@@ -1816,6 +1809,7 @@ pub(crate) struct FaceLoopIndex {
     buckets: Vec<LoopBucket>,
     tail: Vec<IndexedInnerLoop>,
     all_have_trims: bool,
+    faceuse: FaceuseId,
     stamps: FaceTopologyStamps,
 }
 
@@ -1862,6 +1856,7 @@ impl FaceLoopIndex {
             buckets,
             tail: Vec::new(),
             all_have_trims,
+            faceuse: up_fu,
             stamps: b.face_topology_stamps(),
         })
     }
@@ -1891,9 +1886,15 @@ impl FaceLoopIndex {
         self.all_have_trims
     }
 
+    /// Whether the loops, edges, trims and vertices this index was built or last synced from
+    /// are untouched: a write to face records alone (a surface's owner cleared for a
+    /// classification and put back) changes none of them while the face keeps its face use
+    /// and has a surface.
     #[must_use]
     pub(crate) fn is_fresh(&self, b: &Brep) -> bool {
-        self.stamps.matches_all(b)
+        self.stamps.matches_boundary(b)
+            && b.face(self.face)
+                .is_ok_and(|f| f.faceuse == Some(self.faceuse) && f.surface.is_some())
     }
 
     #[cfg(test)]
@@ -2253,7 +2254,26 @@ mod tests {
         };
         let walked = classify(None);
         let indexed = classify(Some(index));
-        (walked, indexed, k.work_counters.loop_walk_candidates())
+        let looked_at = k.work_counters.loop_walk_candidates();
+        // the query that only reads the B-rep answers and looks at as much
+        k.work_counters.reset();
+        let mut pc =
+            crate::intersect::point_class::PointClassification::<crate::EntityRef>::new(1e-6);
+        let r = crate::query::face::p2::point_classify_prepared_by_index(
+            &k,
+            b,
+            FaceId::from_index(0),
+            Point2::new(uv[0], uv[1]),
+            &mut pc,
+            crate::query::face::p2::PointClassifyOptions {
+                tgt_loops_only: outer_only,
+                ..crate::query::face::p2::PointClassifyOptions::default()
+            },
+            Some(index),
+        );
+        assert_eq!(format!("{r:?} {pc:?}"), indexed, "read only, at {uv:?}");
+        assert_eq!(k.work_counters.loop_walk_candidates(), looked_at);
+        (walked, indexed, looked_at)
     }
 
     /// An outline with `n` teeth: corners in turn at radius 5 and a tooth's width less about
@@ -2356,6 +2376,53 @@ mod tests {
                 assert_eq!(walked, indexed, "{n} teeth at {uv:?}");
                 assert!(looked_at <= 32, "{n} teeth at {uv:?}: {looked_at}");
             }
+        }
+    }
+
+    /// Points classified beside each other take the face's index: as the walk for each, and the
+    /// edge uses looked at do not grow with the outline. A face that holds none of them answers
+    /// for neither.
+    #[test]
+    fn points_beside_each_other_look_at_the_edge_uses_near_them_only() {
+        let uvs = [
+            [0.0, 0.0],
+            [1.0, -2.0],
+            [5.5, 5.5],
+            [-2.0, 0.5],
+            [-5.9, 5.0],
+        ]
+        .map(|[u, v]| Point2::new(u, v));
+        for n in [64, 512, 2048] {
+            let b = toothed(n);
+            let k = Kernel::default();
+            let face = FaceId::from_index(0);
+            let index =
+                crate::query::face::p2::FaceClassifyIndex::new(&k, &b, face, false).unwrap();
+            // Wait while another test in the same process holds the workers (as in `beside`).
+            let mut attempts_left = 100_000;
+            let sides = loop {
+                k.work_counters.reset();
+                let by = [Some(&index); 2];
+                let sides = crate::query::face::p2::points_on_faces_beside(
+                    &k, &b, [face; 2], &uvs, 1e-6, by,
+                );
+                match sides.unwrap() {
+                    Some(sides) => break sides,
+                    None if crate::beside::declines(&k) || attempts_left == 0 => {
+                        eprintln!("no worker took a share: nothing was checked");
+                        return;
+                    }
+                    None => {
+                        attempts_left -= 1;
+                        std::thread::yield_now();
+                    }
+                }
+            };
+            assert_eq!(sides, [1, 1, 0, 1, 0], "{n} teeth");
+            assert_eq!(k.work_counters.split_face_classifications(), 5);
+            // (a point in neither is asked of both)
+            let looked_at = k.work_counters.loop_walk_candidates();
+            assert!(looked_at <= 7 * 32, "{n} teeth: {looked_at}");
         }
     }
 

@@ -394,7 +394,7 @@ pub(crate) fn flange_corner_sources(before: &ModelState, after: &ModelState, edi
 crate::dialog_descriptor::dialog_descriptors! {
     #[derive(Clone, Debug)]
     pub enum Sm {
-        Perforate("sheet.perforate", "ui.perforate_title", [("Body (last if none)", BODIES | FACES, false)],
+        Perforate("sheet.perforate", "ui.perforate_title", [("Body", BODIES | FACES, false)],
             FeatureKind::SheetPerforate { diameter, pitch, margin, pattern, cut, .. }) {
             diameter: String = "3 mm".into() => diameter.to_string(),
             pitch: String = "6 mm".into() => pitch.to_string(),
@@ -701,8 +701,8 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
     let (sm, inputs) = match id {
         "sheet.flange" => (new_flange(app, 0), vec![SelInput::new("Profile / Edges", PROFILES | EDGES | CURVES, true)]),
         "sheet.corner_join" => (Sm::CornerJoin { kind: 0, overlap: String::new(), gap: String::new(), saved: None, flipped: false }, corner_inputs()),
-        "sheet.unfold" => (Sm::Unfold { refold: false }, vec![SelInput::new("Body (last if none)", BODIES, false)]),
-        "sheet.refold" => (Sm::Unfold { refold: true }, vec![SelInput::new("Body (last if none)", BODIES, false)]),
+        "sheet.unfold" => (Sm::Unfold { refold: false }, vec![SelInput::new("Body", BODIES, false)]),
+        "sheet.refold" => (Sm::Unfold { refold: true }, vec![SelInput::new("Body", BODIES, false)]),
         "sheet.convert" => (Sm::Convert { rule: 0, side: 0, thin: None, keep_body: false }, convert_inputs()),
         "sheet.recognize" => (Sm::Recognize { rule: 0, new_rule: String::new(), keep_radii: false, measured: None }, recognize_inputs()),
         "sheet.manage_rules" => {
@@ -1965,6 +1965,12 @@ pub fn start_export(app: &mut SolveApp, id: &str) -> bool {
     true
 }
 
+/// The status line once a flat pattern's DXF or bend table is written.
+pub(crate) fn report_flat(app: &mut SolveApp, path: &str, _result: &Value) {
+    let shown = crate::display_user_path(path);
+    app.set_localized_status(format!("Exported {shown}"), false);
+}
+
 /// `dxf`: the DXF's choices (with `hardware_notes`, a note beside each press-in hardware hole);
 /// none: the bend table.
 pub(crate) fn export_flat(app: &mut SolveApp, body: &str, dxf: Option<DxfExportOptions>) -> String {
@@ -1996,9 +2002,14 @@ fn export_flat_with_profile(app: &mut SolveApp, body: &str, dxf: Option<DxfExpor
                 params["profile"] = json!(profile);
             }
             match app.run(command, params) {
-                Ok(_) => {
+                // Waiting for the rebuild: the status line says so, and it is said when written.
+                Ok(r) if crate::file_load::waits_for_rebuild(&r) => {
+                    let language = solidcraft_ui_text::Locale::for_language(&app.preferences.language);
+                    tr!(language, "file_load.export_waiting", path = &crate::display_user_path(&path))
+                }
+                Ok(r) => {
                     let shown = crate::display_user_path(&path);
-                    app.set_localized_status(format!("Exported {shown}"), false);
+                    report_flat(app, &path, &r);
                     format!("Saved {shown}")
                 }
                 Err(e) => e,
@@ -2630,8 +2641,12 @@ pub fn commands(app: &SolveApp, k: &Sm, inputs: &[SelInput], extra: &Map<String,
                 _ => return Err("select the bend line (a sketch line) first".into()),
             }
             put(&mut p, &[("radius", radius)]);
-            if let Some(Sel::Face { point, .. }) = items(inputs, 1).first() {
+            if let Some(Sel::Face { point, body, .. }) = items(inputs, 1).first() {
                 p["fixed"] = pt(*point);
+                // The face says which sheet as well, where there are several.
+                if !body.is_empty() && (s.model.state().surface_sheets.len() > 1 || extra.contains_key("body")) {
+                    p["body"] = json!(body);
+                }
             } else {
                 // No face picked: the fold's or jog's own side, where it has one.
                 match *stays {
@@ -2866,6 +2881,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec<SelI
             end_extension,
             k_factor,
             bend_allowance,
+            open_picks: _,
         } => {
             if let Some(b) = body {
                 extra.insert("body".into(), json!(b));
@@ -3422,9 +3438,10 @@ pub fn overlay(app: &mut SolveApp, painter: &egui::Painter, rect: Rect, d: &Dial
     for (label, col) in [("Bend up", up_col), ("Bend down", down_col)] {
         y += 20.0;
         painter.line_segment([pos2(rect.left() + 14.0, y + 7.0), pos2(rect.left() + 38.0, y + 7.0)], Stroke::new(2.0, col));
+        // Each label is centred on its sample line, whatever the font's line gap.
         painter.text(
-            pos2(rect.left() + 44.0, y),
-            Align2::LEFT_TOP,
+            pos2(rect.left() + 44.0, y + 7.0),
+            Align2::LEFT_CENTER,
             label,
             FontId::proportional(solidcraft_theme::Tokens::get().font_body),
             t.text_dim,
@@ -3439,8 +3456,8 @@ pub fn overlay(app: &mut SolveApp, painter: &egui::Painter, rect: Rect, d: &Dial
             3.0,
         ));
         painter.text(
-            pos2(rect.left() + 44.0, y),
-            Align2::LEFT_TOP,
+            pos2(rect.left() + 44.0, y + 7.0),
+            Align2::LEFT_CENTER,
             "Roll start and end (middle dashed)",
             FontId::proportional(solidcraft_theme::Tokens::get().font_body),
             t.text_dim,
@@ -3455,8 +3472,8 @@ pub fn overlay(app: &mut SolveApp, painter: &egui::Painter, rect: Rect, d: &Dial
             3.0,
         ));
         painter.text(
-            pos2(rect.left() + 44.0, y),
-            Align2::LEFT_TOP,
+            pos2(rect.left() + 44.0, y + 7.0),
+            Align2::LEFT_CENTER,
             "Pocket boundary (material remains)",
             FontId::proportional(solidcraft_theme::Tokens::get().font_body),
             t.text_dim,

@@ -915,6 +915,10 @@ pub struct FilletEdge {
     pub fillet_brep_edge1: Option<EdgeId>,
     /// `m_pFilletBrepEdge2`: a second fillet B-rep edge, when this edge was split.
     pub fillet_brep_edge2: Option<EdgeId>,
+    /// Not upstream: a rail link that lies on its original face's surface continued, off
+    /// the face (a planned End's rail on its fixed face, beyond the edge it ends on). It
+    /// bounds the round's sheet and is never put on the body.
+    pub off_face: bool,
     /// Not upstream (#42055): this rail rides a sharp edge of its original face. The ball
     /// touches that face at the edge only, so no part of the face lies under the blend.
     pub rides_edge: bool,
@@ -937,6 +941,7 @@ impl FilletEdge {
             status: FilStatus::Unprocessed,
             fillet_brep_edge1: None,
             fillet_brep_edge2: None,
+            off_face: false,
             rides_edge: false,
         }
     }
@@ -1161,6 +1166,9 @@ pub struct FilletGeom {
     pub deviations: [f64; 2],
     /// `m_bCapped[2]`: whether each end required capping.
     pub capped: [bool; 2],
+    /// Not upstream: the face of the body that cuts this geometry in the merge, where it is
+    /// a piece of a planned End that the end face crosses before the last piece.
+    pub end_cut: Option<FaceId>,
     /// `m_bNeedSplit`.
     pub need_split: bool,
     /// `m_eStatus`.
@@ -1222,6 +1230,7 @@ impl FilletGeom {
             orientations: [0.0, 0.0],
             deviations: [0.0, 0.0],
             capped: [false, false],
+            end_cut: None,
             need_split: false,
             status: FilStatus::Unprocessed,
             edges: Vec::new(),
@@ -1874,6 +1883,31 @@ impl FilletBrep {
         self.geoms
             .get(g.0 as usize)
             .ok_or_else(|| SolidError::invalid_input(OP_GEOM, "unknown fillet geometry"))
+    }
+
+    /// Not upstream: the rail of geometry `g`'s side `side` that lies on the face it rolls
+    /// on: its main rail, or where that one is a link off the face
+    /// ([`FilletEdge::off_face`]), the first of the side's other links that is not. `None`
+    /// where the side has no rail, or none on its face, and for a `side` that is neither 0
+    /// nor 1, as [`FilletGeom::rail`].
+    ///
+    /// # Errors
+    ///
+    /// [`SolidError::InvalidInput`] for an unknown id; [`SolidError::NotFound`] for a rail
+    /// that is not a fillet edge.
+    pub fn rail_on_face(&self, g: FilletGeomId, side: usize) -> Result<Option<EdgeId>> {
+        let geom = self.geom(g)?;
+        let others = match side {
+            0 => &geom.other_rails1,
+            1 => &geom.other_rails2,
+            _ => return Ok(None),
+        };
+        for rail in geom.rail(side).into_iter().chain(others.iter().copied()) {
+            if !self.fillet_edge(rail)?.off_face {
+                return Ok(Some(rail));
+            }
+        }
+        Ok(None)
     }
 
     /// The fillet geometry `g`, for writing.
@@ -3251,8 +3285,24 @@ pub fn two_pnts_intersection(
         let uv22 = solution_uv(&solutions, index22);
 
         // add dropped endPoints to SurfacePoint arrays
-        surface1_points.push(uv12);
-        surface2_points.push(uv22);
+        surface1_points = ends_on_one_pass(
+            k,
+            surf1,
+            &domain1,
+            [start_pnt, end_pnt],
+            [uv11, uv12],
+            tol_3d,
+        )?
+        .to_vec();
+        surface2_points = ends_on_one_pass(
+            k,
+            surf2,
+            &domain2,
+            [start_pnt, end_pnt],
+            [uv21, uv22],
+            tol_3d,
+        )?
+        .to_vec();
     }
 
     // SER(pDirection->Unitize()): a zero direction is stored as (0,0,1) before the
@@ -3279,6 +3329,79 @@ pub fn two_pnts_intersection(
             Some(angle_tol),
         )
         .map(Some)
+}
+
+/// Not upstream (solidcraft#41697): the UV points on `surface` of a trace's start and end
+/// (`points`), found as `picked`, on one pass of the surface where it passes a point more than
+/// once without being closed. A round is built on past both ends of its edge, and along the edge
+/// of a face that closes on itself it runs round again. Where that face closes in a sharp corner
+/// the round ends there, and it passes the corner's point a second time, a whole turn along
+/// itself and equally near: which of the two a search by the point alone returns is its
+/// rounding's, so it changed with the part's place. The two ends of one trace lie on one pass.
+///
+/// Each point is searched for again beside the other's place, in each direction of the surface,
+/// where the surface there is nearer the point than the other point is. A place found within
+/// `tol` of the point is taken where it is less than half as far from the other's in that
+/// direction, and no farther in the other one. `picked` stands otherwise, and on a surface
+/// closed over `domain`, whose two places of a point are its seam's (the trace's direction
+/// chooses there).
+///
+/// # Errors
+/// Those of the closure tests, the drops and the evaluations.
+fn ends_on_one_pass(
+    k: &Kernel,
+    surface: &Surface,
+    domain: &Extent2d,
+    points: [Point3; 2],
+    picked: [Point2; 2],
+    tol: f64,
+) -> Result<[Point2; 2]> {
+    if is_closed(k, surface, domain, SurfParamType::U)?
+        || is_closed(k, surface, domain, SurfParamType::V)?
+    {
+        return Ok(picked);
+    }
+    let [start, end] = points;
+    let [start_uv, end_uv] = picked;
+    let between = start.distance(end);
+    // the place of `p` beside `to`, where `from` is on another pass than `to`
+    let beside = |p: Point3, from: Point2, to: Point2| -> Result<Option<Point2>> {
+        for along_u in [true, false] {
+            let guess = if along_u {
+                Point2::new(to.x, from.y)
+            } else {
+                Point2::new(from.x, to.y)
+            };
+            if guess == from || surface.evaluate_point(k, guess)?.distance(p) > between {
+                continue;
+            }
+            let options = DropPointOptions {
+                guess_uv: Some(guess),
+                ..DropPointOptions::default()
+            };
+            let found = surface.drop_point::<NoObject>(k, p, domain, &options)?;
+            if !found.success || found.gap > tol {
+                continue;
+            }
+            let (was, now) = (from - to, found.result_uv - to);
+            let (along, across) = if along_u {
+                ((was.x, now.x), (was.y, now.y))
+            } else {
+                ((was.y, now.y), (was.x, now.x))
+            };
+            if along.1.abs() < 0.5 * along.0.abs() && across.1.abs() <= across.0.abs() + EFF_ZERO {
+                return Ok(Some(found.result_uv));
+            }
+        }
+        Ok(None)
+    };
+    if let Some(start_uv) = beside(start, start_uv, end_uv)? {
+        return Ok([start_uv, end_uv]);
+    }
+    if let Some(end_uv) = beside(end, end_uv, start_uv)? {
+        return Ok([start_uv, end_uv]);
+    }
+    Ok(picked)
 }
 
 /// `DropVectors(uv, TRUE, TRUE, 1, &direction, &uv_dir)`.
@@ -4959,6 +5082,25 @@ mod tests {
         geom.other_rails2.push(rails[3]);
         let g = fb.add_geom(geom);
         (fb, g, rails)
+    }
+
+    /// A side's rail on its face is its main rail, or the first of its other links where the
+    /// main rail is off the face; a side that is neither 0 nor 1 has none, as
+    /// [`FilletGeom::rail`] has none: side 1's other links are not its rails.
+    #[test]
+    fn rail_on_face_is_of_side_0_or_1_and_no_other() {
+        let (mut fb, g, rails) = trim_test_geom();
+        assert_eq!(fb.rail_on_face(g, 0).unwrap(), Some(rails[0]));
+        assert_eq!(fb.rail_on_face(g, 1).unwrap(), Some(rails[1]));
+        for main in [rails[0], rails[1]] {
+            fb.fillet_edge_mut(main).unwrap().off_face = true;
+        }
+        assert_eq!(fb.rail_on_face(g, 0).unwrap(), Some(rails[2]));
+        assert_eq!(fb.rail_on_face(g, 1).unwrap(), Some(rails[3]));
+        for side in [2, 3, usize::MAX] {
+            assert_eq!(fb.geom(g).unwrap().rail(side), None);
+            assert_eq!(fb.rail_on_face(g, side).unwrap(), None, "side {side}");
+        }
     }
 
     #[test]

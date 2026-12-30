@@ -106,6 +106,9 @@
 //!   chord lies in its section's plane) the face's binormal decides as before, and where
 //!   neither does no piece is deleted, as upstream. A rail with no candidate piece at all
 //!   (its edge uses on none of the faces the main rail names) deletes none, as upstream.
+//!   For a chamfer with a nonpositive opposite offset, or on the other exact offset
+//!   crossing on its original support, the chord towards the selected edge decides instead:
+//!   the chord to the other rail can point into the retained piece there.
 //!   [`chosen_piece`] holds the choice.
 //! - **Statuses.** `SER`/`NER` failures are errors (`SM_ERR`, `SM_ERR_NULL_POINTER`);
 //!   ignored upstream statuses (curve and surface copies, `SetMinMax`, `Unitize`,
@@ -159,6 +162,7 @@ use crate::query::brep::BrepFaceServices;
 use crate::surface::surface::p1::map_to_2d_dir;
 use crate::surface::surface::p2::B_SPLINE_SURFACE_TYPE;
 use crate::surface::surface::p4::NoObject;
+use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::p7::drop_vectors_at;
 use crate::surface::surface::Surface;
 use crate::topology::brep_cache::CacheObject;
@@ -192,6 +196,68 @@ const OP_MOVE: &str = "blend::fillet_geom::p6::move_tsp";
 const OP_RAIL_EU: &str = "blend::fillet_geom::p6::FilletBrep::rail_edgeuse_intersect";
 const OP_TRIM: &str = "blend::fillet_geom::p6::FilletBrep::trim_original_surfaces_with_solver";
 const OP_ERROR: &str = "blend::fillet_geom::p6::FilletBrep::record_fillet_error";
+
+/// The centre of the ball `tsect` names, read on the offset of side `rail_index` of `solver`.
+/// `None` without that offset.
+///
+/// # Errors
+/// Those of the evaluation.
+fn ball_centre(
+    k: &Kernel,
+    solver: &FilletSolver,
+    rail_index: usize,
+    tsect: &TsectPnt,
+) -> Result<Option<Point3>> {
+    let side = if rail_index == 0 {
+        SrfIndex::First
+    } else {
+        SrfIndex::Second
+    };
+    let Some(on) = solver.surface(rail_index)? else {
+        return Ok(None);
+    };
+    let offset: Surface = on.surface.surface.clone().into();
+    Ok(Some(offset.evaluate_point(k, tsect.uv_pos(side))?))
+}
+
+/// Not upstream (#41861): the ball a rail end's `tsect` names, where its parameters on the other
+/// side's surface are not that ball's: a rollover partway along gives the other side a new
+/// surface and leaves the rail end the parameters of the one it rolled off, which as parameters
+/// of the new one name any point of it. The ball's centre, on this side's offset, and the
+/// parameters of its foot on the other's surface. `None` for a `tsect` of no point yet, and where
+/// its parameters name the centre on both offsets already.
+///
+/// # Errors
+/// Those of the evaluations and of the drop.
+fn foot_on_new_offset(
+    k: &Kernel,
+    solver: &FilletSolver,
+    rail_index: usize,
+    tsect: &TsectPnt,
+) -> Result<Option<(Point3, Point2)>> {
+    if matches!(
+        tsect.point_type,
+        IntersectionPointType::Undefined | IntersectionPointType::Unknown
+    ) {
+        return Ok(None);
+    }
+    let other = 1 - rail_index.min(1);
+    let (Some(centre), Some(onto)) = (
+        ball_centre(k, solver, rail_index, tsect)?,
+        solver.surface(other)?,
+    ) else {
+        return Ok(None);
+    };
+    let same = ball_centre(k, solver, other, tsect)
+        .is_ok_and(|p| p.is_some_and(|p| p.distance(centre) <= solver.approx_tol_3d));
+    if same {
+        return Ok(None);
+    }
+    let base = onto.surface.base_surface();
+    let domain = base.natural_uv_domain_with_nurb(k)?;
+    let dropped = base.drop_point::<NoObject>(k, centre, &domain, &DropPointOptions::default())?;
+    Ok(dropped.success.then_some((centre, dropped.result_uv)))
+}
 
 /// Object handle recorded by [`FilletBrep::record_fillet_error_in`] into the
 /// executive's [`ErrorInfo`].
@@ -283,6 +349,8 @@ fn first_uv<O: SolutionObject>(solutions: &SolutionArray<O>, op: &'static str) -
 /// (the side edge's) is a line, both points lie on its line within the edge's tolerance,
 /// and both lie at or past the same end of the edge, one past it, where their drops would
 /// both clamp to that end; `None` otherwise (the points drop onto the edge as upstream does).
+/// With `into_body` ([`rail_end_inside_body`]) also when only one of them lies past an end: its
+/// drop alone would clamp, and leave the end patch's loop open from there to the rail's end.
 fn continued_line_segment(
     k: &Kernel,
     target: &Brep,
@@ -290,6 +358,7 @@ fn continued_line_segment(
     curve: &Curve,
     start: Point3,
     end: Point3,
+    into_body: bool,
 ) -> Result<Option<Curve>> {
     // every test below accepts only on a positive, finite result
     if ![start.x, start.y, start.z, end.x, end.y, end.z]
@@ -301,10 +370,12 @@ fn continued_line_segment(
     let Some(orig) = target.edge(orig_edge)?.curve.as_ref() else {
         return Ok(None);
     };
-    if !orig.is_kind_of(crate::curve::curve::p2::LINE_TYPE) {
+    let tol = edge::tolerance(target, orig_edge)?;
+    let straight = orig.is_kind_of(crate::curve::curve::p2::LINE_TYPE)
+        || (into_body && is_straight(k, orig, tol)?);
+    if !straight {
         return Ok(None);
     }
-    let tol = edge::tolerance(target, orig_edge)?;
     let ivl = edge::interval(target, orig_edge)?;
     let a = curve.evaluate_point(k, ivl.min())?;
     let b = curve.evaluate_point(k, ivl.max())?;
@@ -329,10 +400,98 @@ fn continued_line_segment(
     let past_high = ts.iter().all(|&t| t >= 1.0 - reach) && ts.iter().any(|&t| t > 1.0 + reach);
     let past_low = ts.iter().all(|&t| t <= reach) && ts.iter().any(|&t| t < -reach);
     let span = (end - start).length();
-    if !(past_high || past_low) || !span.is_finite() || span <= tol {
+    let on_edge = |t: f64| t >= -reach && t <= 1.0 + reach;
+    let one_past = into_body && on_edge(ts[0]) != on_edge(ts[1]);
+    if !(past_high || past_low || one_past) || !span.is_finite() || span <= tol {
         return Ok(None);
     }
     Ok(Some(Curve::from(Line::from_points(start, end, 3))))
+}
+
+/// Whether an edge's curve is straight, whatever kind holds it: an extrusion's edges and an
+/// imported part's can be B-splines along a line. Within a thousandth of the edge's tolerance, as
+/// a vertex between two edges of one line is told.
+fn is_straight(k: &Kernel, curve: &Curve, tol: f64) -> Result<bool> {
+    Ok(curve.is_kind_of(crate::curve::curve::p2::LINE_TYPE)
+        || curve.is_linear(k, tol / 1000.0, false)?.linear)
+}
+
+/// Not upstream (SolidCraft #39694): whether the rail end `fv` of a concave blend's End at `corner`
+/// lies inside the body on the line of its straight side edge carried on past the edge's far end.
+/// The rail's face stops short of the end face's plane there: a wall (a plate across the end of a
+/// base) stands on the face and on the side edge, and the rail and the end patch's edge run on into
+/// it. The blend adds material, so what lies inside the wall is merged with it.
+///
+/// `false` where the end is past the edge by no more than a loop's gap closes
+/// ([`crate::topology::brep::p7::LOOP_GAP_ZONES`] of the body's tolerance, and the rounding of
+/// coordinates of the side edge's size), which needs no continuation; where the stretch from the
+/// edge's end to the rail's crosses the open (a slot beside the End); and where it runs on the
+/// body's boundary (a hole nicks the wall the rail lies on, and the rail ends on that wall over the
+/// nick's top), as the rail there is on its face still.
+///
+/// # Errors
+/// Those of the topology queries, the concavity test and the classification.
+pub(crate) fn rail_end_inside_body(
+    k: &Kernel,
+    target: &mut Brep,
+    pseudo: &FilletBrep,
+    corner: &FilletCorner,
+    fv: VertexId,
+) -> Result<bool> {
+    let record = pseudo.fillet_vertex(fv)?;
+    let (true, PointClassType::Edgeuse, Some(EntityRef::Edgeuse(side_eu))) = (
+        record.is_processed(),
+        record.point_class(),
+        record.point_class_object(),
+    ) else {
+        return Ok(false);
+    };
+    let point = pseudo.vertex_point(fv)?;
+    let Some(side_edge) = eu1::edge(target, side_eu)? else {
+        return Ok(false);
+    };
+    let Some(curve) = target.edge(side_edge)?.curve.as_ref() else {
+        return Ok(false);
+    };
+    if !is_straight(k, curve, edge::tolerance(target, side_edge)?)? {
+        return Ok(false);
+    }
+    let ivl = edge::interval(target, side_edge)?;
+    let a = curve.evaluate_point(k, ivl.min())?;
+    let b = curve.evaluate_point(k, ivl.max())?;
+    let along = b - a;
+    let len2 = along.dot(along);
+    let t = (point - a).dot(along) / len2;
+    let stop = if t < 0.0 { a } else { b };
+    let past = point.distance(stop);
+    let size = [a, b, point].iter().fold(0.0f64, |m, p| {
+        m.max(p.x.abs()).max(p.y.abs()).max(p.z.abs())
+    });
+    let closes = crate::topology::brep::p7::LOOP_GAP_ZONES * target.tolerance()
+        + crate::nurbs::math::gamma(16) * size;
+    // a direction, a gap or a tolerance that is not finite judges nothing
+    if !t.is_finite()
+        || (0.0..=1.0).contains(&t)
+        || !past.is_finite()
+        || !closes.is_finite()
+        || past <= closes
+    {
+        return Ok(false);
+    }
+    let Some(&fil_eu) = corner.solver_eus.as_ref().and_then(|eus| eus.first()) else {
+        return Ok(false);
+    };
+    let Some(fil_edge) = eu1::edge(target, fil_eu)? else {
+        return Ok(false);
+    };
+    if !crate::blend::fillet_solver::p5::edge_bounds_material(target, fil_edge)?
+        || !crate::blend::fillet_solver::p5::is_concave_edge(k, target, fil_edge)?
+    {
+        return Ok(false);
+    }
+    let middle = stop + (point - stop) * 0.5;
+    let inside = crate::blend::band_islands::in_material(k, target, &[middle, point])?;
+    Ok(inside.iter().all(|&i| i == Some(true)))
 }
 
 /// `SmCurve::DropPoint(ivl, pnt, NULL, dTol, NULL, bSuccess, dParam, dDist)` with the
@@ -1156,7 +1315,7 @@ impl FilletBrep {
             .ok_or_else(|| broken_link(OP_ON_EDGE, SIDE_EDGE_NO_CURVE))?;
         let new_3d_curve = copy_as_b_spline(k, orig_curve)?
             .ok_or_else(|| side_edge_not_b_spline(orig_edge, orig_curve, SM_ERR_NULL_POINTER))?;
-        self.finish_edge_on_edge(k, e, target, new_3d_curve, false, false)
+        self.finish_edge_on_edge(k, e, target, new_3d_curve, false, false, false)
     }
 
     /// [`Self::calc_edge_on_edge`] of an edge of a corner at `corner_vertex` (the fork's
@@ -1182,6 +1341,7 @@ impl FilletBrep {
         corner_vertex: Option<VertexId>,
         tangency_tol_radians: f64,
         roll_over: bool,
+        into_body: bool,
     ) -> Result<()> {
         let (start_fv, end_fv) = self.edge_end_vertices(e, OP_ON_EDGE)?;
         let orig_edge = self
@@ -1315,9 +1475,11 @@ impl FilletBrep {
                     break;
                 }
                 curr = match to {
-                    Some(to) => crate::blend::blend_corner::end::side_edgeuse_across_seam_vertex(
-                        k, target, eu, to, tol_deg,
-                    )?,
+                    Some(to) => {
+                        crate::blend::blend_corner::end::side_edgeuse_across_seam_or_split_vertex(
+                            k, target, eu, to, tol_deg,
+                        )?
+                    }
                     None => None,
                 };
                 // Not upstream (solidcore-native, [`crate::blend::fillet_tangent_rollover`]): a rail rolled over a smooth
@@ -1348,7 +1510,7 @@ impl FilletBrep {
             joined = true;
             break;
         }
-        self.finish_edge_on_edge(k, e, target, new_3d_curve, joined, !roll_over)
+        self.finish_edge_on_edge(k, e, target, new_3d_curve, joined, !roll_over, into_body)
     }
 
     /// The rest of `CalcEdgeOnEdge` after the curve's copy: the trim between the end
@@ -1364,6 +1526,7 @@ impl FilletBrep {
         mut new_3d_curve: Curve,
         joined: bool,
         continue_line: bool,
+        into_body: bool,
     ) -> Result<()> {
         // get filletEdge vertices
         let (start_fv, end_fv) = self.edge_end_vertices(e, OP_ON_EDGE)?;
@@ -1382,6 +1545,7 @@ impl FilletBrep {
                 &new_3d_curve,
                 self.vertex_point(start_fv)?,
                 self.vertex_point(end_fv)?,
+                into_body,
             )? {
                 set_rail_curve(self.brep_mut(), e, line)?;
                 return Ok(());
@@ -2577,35 +2741,116 @@ impl FilletBrep {
         guess_edge_parameter: f64,
         tsect: &mut TsectPnt,
     ) -> Result<Option<f64>> {
-        let rollover = self.rollover_guesses_for_rail(g, rail_index, tsect)?;
+        self.rail_end_on_geometry(k, g, solver, rail_index, tsect, |solver, _, tsect| {
+            FilletSolver::rail_edgeuse_intersect(
+                solver,
+                k,
+                target,
+                rail_index,
+                edgeuse,
+                guess_edge_parameter,
+                tsect,
+            )
+        })
+    }
+
+    /// `search`, a search for the end of rail `rail_index` of geometry `g`, run with the
+    /// geometry's surfaces lent to its solver (`pFS->SetFilletGeomForSurfaces(this)`) and given
+    /// back after it, also on an error.
+    ///
+    /// Not upstream (#41861): from parameters that name a point of the surface the other side
+    /// rolled off, the search misses, or finds the side edge where another ball touches it (a
+    /// pipe's seam on the far side of the tank). It runs again from the ball's foot on the new
+    /// surface ([`foot_on_new_offset`]), and that end is taken where the first search has none or
+    /// its ball lies farther from the one the search began at.
+    ///
+    /// # Errors
+    /// `SM_ERR_NULL_POINTER` for a geometry without solver; those of the lookups and of `search`.
+    fn rail_end_on_geometry(
+        &mut self,
+        k: &Kernel,
+        g: FilletGeomId,
+        solver: &mut dyn FilletSolverOps,
+        rail_index: usize,
+        tsect: &mut TsectPnt,
+        mut search: impl FnMut(
+            &mut dyn FilletSolverOps,
+            &mut super::p1::FilletGeom,
+            &mut TsectPnt,
+        ) -> Result<Option<f64>>,
+    ) -> Result<Option<f64>> {
+        let mut rollover = self.rollover_guesses_for_rail(g, rail_index, tsect)?;
         let geometry = self.geom_mut(g)?;
         // NER( pFS )
         if geometry.fillet_solver().is_none() {
             return Err(broken_link(OP_RAIL_EU, GEOM_NO_SOLVER));
         }
-
         // Tell our FilletSolver to use our surfaces.
         // If there's anything there already, restore it when we're done.
-        let saved_fg =
+        let saved =
             solver
                 .solver_mut()
                 .lend_geometry_surfaces(g, rollover, &mut geometry.off_surfs);
-
-        let stat = FilletSolver::rail_edgeuse_intersect(
-            solver,
-            k,
-            target,
-            rail_index,
-            edgeuse,
-            guess_edge_parameter,
-            tsect,
-        );
-
+        let begun = if rollover.tangent_rollover {
+            foot_on_new_offset(k, solver.solver(), rail_index, tsect)
+        } else {
+            Ok(None)
+        };
+        let mut from_foot = tsect.clone();
+        let first = search(&mut *solver, &mut *geometry, &mut *tsect);
+        // how far the ball of an end found lies from the one its search began at
+        let away = |solver: &dyn FilletSolverOps, end: &TsectPnt, begun: Point3| {
+            ball_centre(k, solver.solver(), rail_index, end)
+                .map(|c| c.map_or(f64::INFINITY, |c| c.distance(begun)))
+        };
+        let first_away = match (&first, &begun) {
+            (Ok(Some(_)), Ok(Some((centre, _)))) => away(&*solver, tsect, *centre),
+            _ => Ok(f64::INFINITY),
+        };
         solver
             .solver_mut()
-            .return_geometry_surfaces(saved_fg, &mut geometry.off_surfs);
-
-        stat
+            .return_geometry_surfaces(saved, &mut geometry.off_surfs);
+        let first = first?;
+        let begun = match begun {
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            begun => begun.ok().flatten(),
+        };
+        let (Some((centre, foot)), Some(slot)) = (begun, rollover.rails.get_mut(rail_index)) else {
+            return Ok(first);
+        };
+        let first_away = match first_away {
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => return Ok(first),
+            Ok(away) => away,
+        };
+        let tolerance = solver.solver().approx_tol_3d;
+        if first.is_some() && first_away <= tolerance {
+            return Ok(first);
+        }
+        *slot = Some(Some(foot));
+        let saved =
+            solver
+                .solver_mut()
+                .lend_geometry_surfaces(g, rollover, &mut geometry.off_surfs);
+        let second = search(&mut *solver, &mut *geometry, &mut from_foot);
+        let second_away = match &second {
+            Ok(Some(_)) => away(&*solver, &from_foot, centre),
+            _ => Ok(f64::INFINITY),
+        };
+        solver
+            .solver_mut()
+            .return_geometry_surfaces(saved, &mut geometry.off_surfs);
+        match second {
+            Err(e) if first.is_none() || e.is_unported_or_cancelled() => Err(e),
+            Ok(Some(end))
+                if first.is_none()
+                    || second_away.is_ok_and(|away| away + tolerance < first_away) =>
+            {
+                *tsect = from_foot;
+                Ok(Some(end))
+            }
+            _ => Ok(first),
+        }
     }
 
     /// The tangent-rollover guesses of geometry `g`'s rails
@@ -2711,23 +2956,18 @@ impl FilletBrep {
         guess: f64,
         tsect: &mut TsectPnt,
     ) -> Result<Option<f64>> {
-        let rollover = self.rollover_guesses_for_rail(g, rail_index, tsect)?;
-        let geometry = self.geom_mut(g)?;
-        if geometry.fillet_solver().is_none() {
-            return Err(broken_link(OP_RAIL_EU, GEOM_NO_SOLVER));
-        }
-        // pFS->SetFilletGeomForSurfaces(this), its surfaces lent to the solver
-        let saved =
-            solver
-                .solver_mut()
-                .lend_geometry_surfaces(g, rollover, &mut geometry.off_surfs);
-        let result = solver.rail_edgeuse_intersect_on_geometry(
-            k, geometry, target, rail_index, edgeuse, guess, tsect,
-        );
-        solver
-            .solver_mut()
-            .return_geometry_surfaces(saved, &mut geometry.off_surfs);
-        result
+        self.rail_end_on_geometry(
+            k,
+            g,
+            solver,
+            rail_index,
+            tsect,
+            |solver, geometry, tsect| {
+                solver.rail_edgeuse_intersect_on_geometry(
+                    k, geometry, target, rail_index, edgeuse, guess, tsect,
+                )
+            },
+        )
     }
 
     /// `SmFilletGeom::TrimOriginalSurfaces(rFilletBrepFacesKept, rOriginalFacesDelete,
@@ -2778,6 +3018,53 @@ impl FilletBrep {
             marks,
             kept,
             deleted,
+            None,
+            None,
+            mark_locks,
+            env,
+            |id| {
+                if id == solver_id {
+                    Ok(solver)
+                } else {
+                    Err(invalid(
+                        OP_TRIM,
+                        "fillet geometry solver does not match retained solver",
+                    ))
+                }
+            },
+        )
+    }
+
+    /// [`Self::trim_original_surfaces_with_solver`], also recording each rail's inside
+    /// (`matched_faces`) and outside (`kept_side`) original faces so a multi-geometry session can
+    /// catch a flood that leaked across another geometry's rail into a kept face.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn trim_original_surfaces_tracking(
+        &self,
+        k: &Kernel,
+        g: FilletGeomId,
+        fillet_brep: &mut Brep,
+        target: &mut Brep,
+        marks: &mut impl TrimOriginalSurfacesMarks,
+        kept: &mut Vec<FaceId>,
+        deleted: &mut Vec<FaceId>,
+        matched_faces: &mut Vec<FaceId>,
+        kept_side: &mut Vec<FaceId>,
+        mark_locks: &[MarkLock],
+        env: &TrimOriginalSurfacesEnv<'_>,
+        solver_id: FilletSolverId,
+        solver: &FilletSolver,
+    ) -> Result<bool> {
+        self.trim_original_surfaces_resolved(
+            k,
+            g,
+            fillet_brep,
+            target,
+            marks,
+            kept,
+            deleted,
+            Some(matched_faces),
+            Some(kept_side),
             mark_locks,
             env,
             |id| {
@@ -3027,6 +3314,8 @@ impl FilletBrep {
         marks: &mut impl TrimOriginalSurfacesMarks,
         kept: &mut Vec<FaceId>,
         deleted: &mut Vec<FaceId>,
+        mut session_matched: Option<&mut Vec<FaceId>>,
+        mut session_kept_side: Option<&mut Vec<FaceId>>,
         mark_locks: &[MarkLock],
         env: &TrimOriginalSurfacesEnv<'_>,
         solver: impl FnOnce(FilletSolverId) -> Result<&'s FilletSolver>,
@@ -3046,6 +3335,10 @@ impl FilletBrep {
         let mut del_faces: Vec<FaceId> = Vec::new();
         let mut collected_faces: Vec<FaceId> = Vec::new();
         let pieces_wanted = !self.any_rail_mated(geom, env)?;
+        // A rail rolled onto a sharp far edge names the face beyond that edge as its own. With
+        // one side rolled the other rail's piece reaches the faces the round swallows; with both
+        // rolled neither rail names one, and the piece is the one across its edge.
+        let both_on_edges = fs.rolled_edges.iter().all(Option::is_some);
 
         // For both Fillet sides (both rails):
         for ii in 0..2usize {
@@ -3231,7 +3524,14 @@ impl FilletBrep {
                 let mut pieces = Vec::new();
                 for (index, &eu) in edgeuses.iter().enumerate().step_by(2) {
                     let eu_face = eu1::face(target, eu)?;
-                    if !(eu_face == orig_face || eu_face.is_some_and(|f| splt_faces.contains(&f))) {
+                    let on_rail_face =
+                        eu_face == orig_face || eu_face.is_some_and(|f| splt_faces.contains(&f));
+                    if !(both_on_edges || on_rail_face) {
+                        continue;
+                    }
+                    // Not upstream (solidcraft#40901): nothing beyond a sharp edge is covered.
+                    // With both rails on such edges the piece across the edge is.
+                    if on_rail_face && beyond_rolled_edge(fs, ii, orig_face) {
                         continue;
                     }
                     // Get OrigBrep->Edge->Binormal evaluation
@@ -3254,13 +3554,28 @@ impl FilletBrep {
                 // this one ([`fillet_side_at_rail`]); where the chord has no side, the
                 // fillet face's binormal as before ([`chosen_piece`]).
                 let inside = chosen_piece(&pieces, fillet_eval.binormal, || {
-                    // On an acute edge the chord may point into the retained face. Its
-                    // projection towards the piece to remove has the sign of the opposite
-                    // offset (see fillet_side_at_rail). The selected edge bounds that piece.
+                    // On the local crossing the chord's projection towards the piece to
+                    // remove has the sign of the opposite offset. On the other crossing,
+                    // the support normals have reversed their relative orientation, so a
+                    // positive opposite offset can also point into the retained piece.
+                    // The original edge bounds the piece to remove in both cases. Use that
+                    // witness only on the original support (or its splits), not on a face
+                    // reached by rollover, whose section has its own other-rail chord.
                     if let Some(chamfer) = fs.chamfer {
                         let [r0, r1] = chamfer.offsets()?;
                         let opposite = if ii == 0 { r1 } else { r0 };
-                        if opposite <= 0.0 {
+                        let remote_support = if fs.chamfer_section_feet.is_some() {
+                            if let Some(seed_use) = fs.edgeuse(ii)? {
+                                eu1::face(target, seed_use)?.is_some_and(|f| {
+                                    Some(f) == orig_face || splt_faces.contains(&f)
+                                })
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if opposite <= 0.0 || remote_support {
                             let seed_use = fs.edgeuse(ii)?.ok_or_else(|| {
                                 invalid(OP_TRIM, "a chamfer rail has no selected edge use")
                             })?;
@@ -3306,6 +3621,20 @@ impl FilletBrep {
                         let faces2 = edge::faces(target, brep_edge, None)?;
                         if faces2.len() == 1 {
                             continue;
+                        }
+                        if let Some(m) = matched_orig_face {
+                            if let Some(out) = session_matched.as_deref_mut() {
+                                if !out.contains(&m) {
+                                    out.push(m);
+                                }
+                            }
+                        }
+                        if let Some(adj) = adj_orig_face {
+                            if let Some(out) = session_kept_side.as_deref_mut() {
+                                if !out.contains(&adj) {
+                                    out.push(adj);
+                                }
+                            }
                         }
 
                         // get MarkType for MatchedOrigFace->Context
@@ -3667,6 +3996,29 @@ pub(crate) fn inside_piece(side: Vec3, pieces: &[(usize, Vec3)]) -> Option<usize
         }
     }
     inside
+}
+
+/// Whether rail `rail` of `solver` rolled onto a sharp edge and `face`, the face the rail is
+/// recorded on, is the one beyond that edge ([`FilletSolver::rolled_edges`],
+/// solidcraft#40901). The fillet covers no piece of such a face, so the trim deletes none.
+///
+/// Why: the ball, of radius `r`, touches the edge at `T`, its centre `T + r d` with `d` in the
+/// fan between the outward normals of the edge's two faces, so `d . t <= 0` for the direction
+/// `t` that runs from the edge into the face beyond. A point `T + s t` of that face then lies
+/// `sqrt(r^2 + s^2 - 2 r s (d . t)) >= r` from the centre: the ball reaches none of it. What the
+/// fillet covers is on the other side of the edge, on the face it rolled off, and the other
+/// rail's trim collects that.
+///
+/// [`chosen_piece`] can't say so. The chord to the other rail points into the face beyond where
+/// that face falls away steeply from the edge (a wall with a sharp peak), and the fillet face's
+/// binormal does where the section leaves the edge back under it (a wall that leans over the
+/// floor, higher than the radius). Either way the face beyond was deleted, and with it every
+/// face of the body reached from there.
+fn beyond_rolled_edge(solver: &FilletSolver, rail: usize, face: Option<FaceId>) -> bool {
+    !solver.reverse_trim
+        && face.is_some()
+        && solver.rolled_edges.get(rail).is_some_and(Option::is_some)
+        && solver.rolled_faces.get(rail).copied().flatten() == face
 }
 
 /// The piece the trim deletes along a rail, of `pieces` ([`inside_piece`]): the one on
