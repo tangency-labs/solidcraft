@@ -2014,6 +2014,26 @@ impl FilletSession<'_> {
                 rim_curves.push(edge_curve(k, self.objects.target, e)?);
             }
             if !continued {
+                // Not the fork's (#44329): a blind cut's floor (and any inner faces of the
+                // pocket) can meet a shallow round too, closing the crease loop when the round
+                // dips below the floor on the near side. `island` stops at `support` and returns
+                // `None` for a through-hole, so through-holes keep only their rim walls.
+                if !boss && !fills {
+                    if let Some(&first_wall) = walls.first() {
+                        if let Some((island_faces, _)) = crate::blend::band_islands::island(
+                            self.objects.target,
+                            &BTreeSet::from([support]),
+                            first_wall,
+                            &rolled_on,
+                        )? {
+                            for f in island_faces {
+                                if !walls.contains(&f) {
+                                    walls.push(f);
+                                }
+                            }
+                        }
+                    }
+                }
                 features.push(Feature {
                     support,
                     ground,
@@ -2408,12 +2428,25 @@ impl FilletSession<'_> {
                 let mut over = false;
                 for feature in &kept {
                     let mut every = !edges.is_empty();
+                    let mut any_crease = false;
                     for &e in &edges {
                         if !every {
                             break;
                         }
-                        every = edge_along(k, sheet, e, &feature.creases, on_tol)?;
+                        if edge_along(k, sheet, e, &feature.creases, on_tol)? {
+                            any_crease = true;
+                        } else if !feature.continued
+                            && !feature.fills
+                            && eu1::edge_is_lamina(sheet, e)?
+                            && edge_along(k, sheet, e, &feature.rim_curves, on_tol)?
+                        {
+                            // Not the fork's (#44329): a cut whose rim runs along the round's
+                            // rail closes the piece over the cut along that lamina rail edge.
+                        } else {
+                            every = false;
+                        }
                     }
+                    let every = every && any_crease;
                     // not the fork's: one cut by a seam of the round, or by the edge between two
                     // of its faces, is bounded by that too: told by where it lies
                     if every

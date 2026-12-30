@@ -213,13 +213,16 @@ fn watch(body: &Body, islands: Vec<BandIsland>, pieces: bool) -> Result<Option<W
     for island in islands {
         let first = side(read.next())?;
         let mut around = Vec::new();
+        let mut around_void = Vec::new();
         for probe in &island.around {
-            // (one on the rim reads On, and a round that only adds never leaves it outside)
-            if matches!(
-                side(read.next())?,
-                Some(PointClass::Inside | PointClass::OnBoundary)
-            ) {
-                around.push(point(probe));
+            match side(read.next())? {
+                // (one on the rim reads On, and a round that only adds never leaves it outside)
+                Some(PointClass::Inside | PointClass::OnBoundary) => around.push(point(probe)),
+                // (inside a hole or pocket's void near its floor's rim, never on the boundary:
+                // a shallow pocket's single interior probe can lie where a convex round cuts
+                // deeper than its floor, while the far side of the floor is filled in, #44329)
+                Some(PointClass::Outside) => around_void.push(point(probe)),
+                None => {}
             }
         }
         let mut bores = Vec::new();
@@ -247,6 +250,12 @@ fn watch(body: &Body, islands: Vec<BandIsland>, pieces: bool) -> Result<Option<W
         };
         found.probes.push(whole);
         found.points.push(point(&island.probe));
+        if kind == BandFeatureKind::Hole {
+            for probe in around_void {
+                found.probes.push(whole);
+                found.points.push(probe);
+            }
+        }
         if pieces && kind == BandFeatureKind::Boss {
             for probe in around {
                 found.probes.push(Watched {
@@ -692,5 +701,83 @@ mod tests {
                 "{inner} to {outer}"
             );
         }
+    }
+
+    /// tangency-labs/solidcraft#44329: a shallow pocket whose floor's single interior probe lies
+    /// near the edge where a convex round cuts below the floor (`x = 1.095 < 1.342` for a pocket
+    /// from `x = 1` to `3`, depth `0.5`, under `R = 3`) stays `Outside` even if a round fills the
+    /// pocket. Watching the `Outside` rim probes around the floor catches the loss regardless of
+    /// which side the single probe lands on.
+    #[test]
+    fn a_shallow_pocket_lost_behind_its_single_probe_is_still_refused() {
+        let cut = |a: Body, b: Body| {
+            crate::boolean::boolean(a, b, BooleanOp::Subtract)
+                .unwrap()
+                .unwrap()
+        };
+        let box_only = crate::make_box([0.0; 3], [30.0, 40.0, 20.0]).unwrap();
+        let edge_box = crate::pick::edges(&box_only, &[[0.0, 5.0, 20.0]], 1e-6)
+            .unwrap()
+            .unwrap()[0];
+        crate::blend(
+            &box_only,
+            Blend::Round,
+            &[edge_box],
+            &[3.0],
+            &[],
+            crate::Corners::Filled,
+        )
+        .unwrap();
+
+        let b = cut(
+            crate::make_box([0.0; 3], [30.0, 40.0, 20.0]).unwrap(),
+            crate::make_box([1.0, 19.0, 19.5], [2.0, 2.0, 30.0]).unwrap(),
+        );
+        let edge = crate::pick::edges(&b, &[[0.0, 5.0, 20.0]], 1e-6)
+            .unwrap()
+            .unwrap()[0];
+        let order = b.own_order();
+        let e = order.edges[edge];
+        let islands = crate::session::with_body("test", &b, |k, kb| {
+            Ok(Some(islands_in_band(k, kb, &[(e, 3.0)])?))
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(islands.len(), 1);
+        let p = islands[0].probe;
+        // Confirm the single floor probe sits in the void above the round even when the pocket is
+        // completely gone, so only the `around` floor probes can catch the loss.
+        assert_eq!(
+            box_only.classify_point([p.x, p.y, p.z]).unwrap(),
+            PointClass::Outside,
+            "single probe {p:?} should lie above the round"
+        );
+        let before = b.volume(1e-10).unwrap();
+        let filled_smb = box_only.to_smb(false).unwrap();
+        let res = round_over(
+            &b,
+            None,
+            Blend::Round,
+            &[edge],
+            &[3.0],
+            BlendOptions::default(),
+            |copy, _| {
+                let filled = Body::from_smb(filled_smb.clone(), false)?;
+                let edits = copy.edits_now();
+                assert!(copy.take_from_unchanged(&filled, edits));
+                Ok(Blended::default())
+            },
+        );
+        assert!(
+            matches!(
+                res,
+                Err(Error::BandFeatureLost {
+                    kind: super::BandFeatureKind::Hole,
+                    ..
+                })
+            ),
+            "{res:?}"
+        );
+        assert_eq!(b.volume(1e-10).unwrap().to_bits(), before.to_bits());
     }
 }

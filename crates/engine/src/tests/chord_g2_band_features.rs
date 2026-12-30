@@ -392,3 +392,48 @@ fn a_g2_round_over_a_touching_pin_refused_by_0_69_0_builds_when_opened() {
     let round = 16_924.516_188 + pin;
     assert!((volume(&mut s) - round).abs() < 1e-4, "the rebuild: {} against {round}", volume(&mut s));
 }
+
+/// #44329: a plain constant fillet along a box edge keeps the lower part of a shallow pocket whose
+/// far wall lies right on the round's rail (`y1 == r`), matching the analytic volume instead of
+/// silently filling the pocket.
+#[test]
+fn a_shallow_pocket_ending_on_the_rounds_rail_is_kept() {
+    let antideriv = |r: f64, u: f64| 0.5 * (u * (r * r - u * u).max(0.0).sqrt() + r * r * (u / r).clamp(-1.0, 1.0).det_asin());
+    let expected = |l: f64, w: f64, h: f64, r: f64, d0: f64, d1: f64, span: f64, depth: f64| {
+        let box_round = l * w * h - l * (1.0 - PI / 4.0) * r * r;
+        let d_cut = if depth < r { r - (r * r - (r - depth) * (r - depth)).sqrt() } else { 0.0 };
+        let a = d0.max(d_cut);
+        let b = d1.min(r);
+        let under = if b > a { (antideriv(r, r - a) - antideriv(r, r - b)) - (r - depth) * (b - a) } else { 0.0 };
+        let past = if d1 > r { depth * (d1 - r) } else { 0.0 };
+        box_round - span * (under + past)
+    };
+    for (l, w, h, r, d0, d1, span, depth) in [
+        (40.0, 30.0, 20.0, 3.0, 1.0, 3.0, 2.0, 0.5),
+        (40.0, 30.0, 20.0, 3.0, 1.0, 3.01, 2.0, 0.5),
+        (40.0, 30.0, 20.0, 3.0, 1.0, 3.0, 2.0, 1.0),
+        (40.0, 30.0, 20.0, 3.0, 2.0, 3.0, 2.0, 0.5),
+        (50.0, 36.0, 24.0, 4.0, 1.5, 4.0, 3.0, 0.6),
+        (60.0, 40.0, 30.0, 6.0, 2.0, 6.0, 5.0, 1.0),
+        (60.0, 40.0, 30.0, 2.0, 0.5, 2.0, 4.0, 0.3),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": l, "width": w, "height": h, "operation": "new", "body_name": "P"}));
+        run(
+            &mut s,
+            "solid.box",
+            json!({
+                "corner": [0.5 * (l - span), d0, h - depth],
+                "length": span,
+                "width": d1 - d0,
+                "height": depth + 10.0,
+                "operation": "cut",
+                "targets": ["P"]
+            }),
+        );
+        run(&mut s, "solid.fillet", json!({"edges": [[0.25 * l, 0, h]], "radius": r, "type": "constant"}));
+        let got = volume(&mut s);
+        let want = expected(l, w, h, r, d0, d1, span, depth);
+        assert!((got - want).abs() < 1e-6 * want, "{l}x{w}x{h} r={r} [{d0}..{d1}] d={depth}: {got} against {want}");
+    }
+}

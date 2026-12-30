@@ -1,0 +1,1 @@
+offset: a pocket whose far wall lies on a round's rail keeps its void below the round instead of filling silently (#44329)

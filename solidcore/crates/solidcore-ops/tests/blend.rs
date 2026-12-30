@@ -42241,6 +42241,136 @@ fn a_round_that_would_lose_a_hole_in_its_band_is_refused() {
     );
 }
 
+/// tangency-labs/solidcraft#44329: a rectangular pocket whose far wall lies right on a convex
+/// round's rail (`y1 == r`), including shallow pockets where the round dips below the pocket floor
+/// on the near side. Previously `keep_features_in_bands` intersected only the rim walls (missing
+/// the pocket floor) and did not delete the sheet piece bounded by the rail segment along the rim,
+/// filling the pocket silently when the floor's single interior probe landed in the cut-away zone.
+///
+/// Closed-form volume of a `l × w × h` box with convex round `r` along `l` and a pocket of span
+/// `span` along `l`, running from `d0` to `d1` off the rounded edge and `depth` deep:
+/// - box less round: `l * w * h - l * (1 - pi/4) * r^2`;
+/// - under the round (`d <= r`), the kept pocket height is `max(0, sqrt(r^2 - (r - d)^2) - (r - depth))`,
+///   positive past `d_cut = r - sqrt(r^2 - (r - depth)^2)` (when `depth < r`), integrated exactly via
+///   `F(u) = 0.5 * (u * sqrt(r^2 - u^2) + r^2 * asin(u / r))` with `u = r - d`;
+/// - past the rail (`d > r`), `depth * (d1 - r)`.
+#[test]
+fn a_shallow_pocket_ending_on_the_rounds_rail_stays_open() {
+    use solidcore_ops::PointClass::Outside;
+    all_fixes();
+    let antideriv = |r: f64, u: f64| {
+        0.5 * (u * det::sqrt((r * r - u * u).max(0.0))
+            + r * r * det::asin((u / r).clamp(-1.0, 1.0)))
+    };
+    let expected_round_volume =
+        |l: f64, w: f64, h: f64, r: f64, d0: f64, d1: f64, span: f64, depth: f64| {
+            let box_round = l * w * h - l * (1.0 - PI / 4.0) * r * r;
+            let d_cut = if depth < r {
+                r - det::sqrt(r * r - (r - depth) * (r - depth))
+            } else {
+                0.0
+            };
+            let a = d0.max(d_cut);
+            let b = d1.min(r);
+            let under = if b > a {
+                (antideriv(r, r - a) - antideriv(r, r - b)) - (r - depth) * (b - a)
+            } else {
+                0.0
+            };
+            let past = if d1 > r { depth * (d1 - r) } else { 0.0 };
+            box_round - span * (under + past)
+        };
+    let cut = |a: Body, b: Body| {
+        solidcore_ops::boolean::boolean(a, b, solidcore_ops::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+
+    // (label, l, w, h, r, d0, d1, span, depth)
+    let cases = [
+        ("repro", 40.0, 30.0, 20.0, 3.0, 1.0, 3.0, 2.0, 0.5),
+        ("half_scale", 20.0, 15.0, 10.0, 1.5, 0.5, 1.5, 1.0, 0.25),
+        (
+            "ten_scale",
+            400.0,
+            300.0,
+            200.0,
+            30.0,
+            10.0,
+            30.0,
+            20.0,
+            5.0,
+        ),
+        ("deep", 40.0, 30.0, 20.0, 3.0, 1.0, 3.0, 2.0, 1.0),
+        ("near_rail", 40.0, 30.0, 20.0, 3.0, 2.0, 3.0, 2.0, 0.5),
+        ("past_rail", 40.0, 30.0, 20.0, 3.0, 1.0, 3.01, 2.0, 0.5),
+        ("box_50_r4", 50.0, 36.0, 24.0, 4.0, 1.5, 4.0, 3.0, 0.6),
+        ("box_60_r6", 60.0, 40.0, 30.0, 6.0, 2.0, 6.0, 5.0, 1.0),
+        ("box_60_r6_deep", 60.0, 40.0, 30.0, 6.0, 2.0, 6.0, 5.0, 2.5),
+        ("box_60_r2", 60.0, 40.0, 30.0, 2.0, 0.5, 2.0, 4.0, 0.3),
+    ];
+    for (label, l, w, h, r, d0, d1, span, depth) in cases {
+        let want = expected_round_volume(l, w, h, r, d0, d1, span, depth);
+        for along_y in [false, true] {
+            let (box_sz, edge_pt, p0, ps, void_probe) = if along_y {
+                (
+                    [w, l, h],
+                    [0.0, 0.25 * l, h],
+                    [d0, 0.5 * (l - span), h - depth],
+                    [d1 - d0, span, depth + 1.0],
+                    [d1 - 0.1 * (d1 - d0), 0.5 * l, h - 0.9 * depth],
+                )
+            } else {
+                (
+                    [l, w, h],
+                    [0.25 * l, 0.0, h],
+                    [0.5 * (l - span), d0, h - depth],
+                    [span, d1 - d0, depth + 1.0],
+                    [0.5 * l, d1 - 0.1 * (d1 - d0), h - 0.9 * depth],
+                )
+            };
+            let b = cut(
+                make_box([0.0; 3], box_sz).unwrap(),
+                make_box(p0, ps).unwrap(),
+            );
+            let e = edge_at(&b, edge_pt);
+            blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled)
+                .unwrap_or_else(|err| panic!("{label} along_y={along_y}: {err:?}"));
+            b.check_solid().unwrap();
+            assert!(
+                b.check(CheckLevel::All).unwrap().is_valid(),
+                "{label} along_y={along_y}"
+            );
+            let v = volume(&b);
+            assert!(
+                rel(v, want) < 1e-8,
+                "{label} along_y={along_y}: {v} vs {want}"
+            );
+            assert_eq!(
+                b.classify_point(void_probe).unwrap(),
+                Outside,
+                "{label} along_y={along_y}: kept pocket void filled"
+            );
+        }
+    }
+
+    // Equal chamfer on the same shallow pocket ending on the chamfer's rail (d1 == 3, depth 0.5):
+    // chamfer plane is z = 20 - (3 - d) = 17 + d, so it meets the pocket floor z = 19.5 at d = 2.5,
+    // keeping a triangular pocket prism of cross-section 0.5 * 0.5 * 0.5 = 0.125 across width 2:
+    // 24000 - 40 * 4.5 - 2 * 0.125 = 23819.75 mm^3.
+    let b = cut(
+        make_box([0.0; 3], [30.0, 40.0, 20.0]).unwrap(),
+        make_box([1.0, 19.0, 19.5], [2.0, 2.0, 30.0]).unwrap(),
+    );
+    let e = edge_at(&b, [0.0, 5.0, 20.0]);
+    blend(&b, Blend::Chamfer, &[e], &[3.0], &[], Corners::Filled).unwrap();
+    b.check_solid().unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    let v = volume(&b);
+    assert!(rel(v, 23_819.75) < 1e-9, "chamfer: {v}");
+    assert_eq!(b.classify_point([2.9, 20.0, 19.55]).unwrap(), Outside);
+}
+
 /// A boss inside a concave round's band (SCX `concave-band-boss-lost`, solidcraft#33636): a boss
 /// of radius 0.5, height 2 at (20, 12) on the low top of [`stepped_block`], the step's foot
 /// rounded 3 (its band on the low top runs out to y 13). The round made dropped the boss:
