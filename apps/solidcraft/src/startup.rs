@@ -5,7 +5,8 @@
 //!   `<name>.bad-<time>` and the app starts with defaults, instead of a newer or damaged file
 //!   being dropped silently or stopping the start.
 //! - **Launches that die before the window is up**: a marker file counts them; after two in a
-//!   row the next launch starts in safe mode by itself.
+//!   row the next launch starts in safe mode by itself. A launch still starting is not one of
+//!   them (`begin_launch`).
 //! - **Safe mode** (`--safe-mode` or `SOLIDCRAFT_SAFE_MODE=1`): default settings (the saved ones
 //!   are left untouched), no recovery offer, the software renderer and CPU meshing.
 //! - **Safe graphics mode** (`SafeGraphics`): after a launch that failed to come up or lost its
@@ -112,6 +113,69 @@ pub fn begin(dir: &Path) -> u32 {
         let _ = std::fs::write(&marker, (before + 1).to_string());
     }
     before
+}
+
+/// Locked by a launch from its start until its graphics are proved or it ends; the system lets go
+/// of it when the process dies.
+const LAUNCH_LOCK: &str = "starting.lock";
+/// How long another launch that still runs counts as starting. After it that launch is taken for
+/// one that hangs, and starting again is how to get the software renderer.
+const STILL_STARTING: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// What a launch finds of the launches before it ([`begin_launch`]).
+#[derive(Debug, Default)]
+pub struct Launch {
+    /// How many launches in a row before this one died before their window was up.
+    pub failed_starts: u32,
+    /// Another launch is still starting (#44712): the start marker and the records in
+    /// `graphics.json` are that launch's, so this one leaves them alone.
+    pub beside: bool,
+    lock: Option<std::fs::File>,
+}
+
+/// A launch begins, as [`begin`], unless another one is still starting beside it: that one has not
+/// failed, so it is not counted, and this launch leaves no marker. `again`: this launch follows one
+/// that crashed, which may not be quite gone yet.
+pub fn begin_launch(dir: &Path, again: bool) -> Launch {
+    let path = dir.join(LAUNCH_LOCK);
+    let _ = std::fs::create_dir_all(dir);
+    let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path).ok();
+    let lock = match file.as_ref().map(std::fs::File::try_lock) {
+        Some(Ok(())) => file,
+        Some(Err(std::fs::TryLockError::WouldBlock)) if !again && began_within(&path, STILL_STARTING) => {
+            let marker = std::fs::read_to_string(dir.join(MARKER)).ok().and_then(|s| s.trim().parse::<u32>().ok()).unwrap_or(0);
+            // The launch still starting counted itself.
+            return Launch { failed_starts: marker.saturating_sub(1).min(1000), beside: true, lock: None };
+        }
+        // No lock to be had here: every launch is counted.
+        _ => None,
+    };
+    if let Some(lock) = &lock {
+        let _ = lock.set_modified(std::time::SystemTime::now());
+    }
+    Launch { failed_starts: begin(dir), beside: false, lock }
+}
+
+/// Whether the launch holding the lock at `path` began less than `limit` ago. A time ahead of the
+/// clock (set back since) says nothing, so it is no.
+fn began_within(path: &Path, limit: std::time::Duration) -> bool {
+    std::fs::metadata(path).and_then(|m| m.modified()).is_ok_and(|at| at.elapsed().is_ok_and(|age| age < limit))
+}
+
+/// The lock of this process's launch, held until [`launch_over`].
+static LAUNCH: std::sync::Mutex<Option<std::fs::File>> = std::sync::Mutex::new(None);
+
+impl Launch {
+    /// Keep the lock for the process, until [`launch_over`].
+    pub fn hold(&mut self) {
+        *LAUNCH.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = self.lock.take();
+    }
+}
+
+/// How this launch went is known, or it ends (before it starts the next one): it is no longer one
+/// that is still starting.
+pub fn launch_over() {
+    LAUNCH.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
 }
 
 /// The window is up: this launch did not fail to start.
@@ -384,6 +448,8 @@ impl SafeGraphics {
     ///
     /// Returns why this launch is in safe graphics mode, or `None` for full graphics; the
     /// record is updated for the launch (save it before any graphics device is created).
+    ///
+    /// A launch beside one that is still starting asks [`Self::beside`] instead.
     pub fn begin(&mut self, previous_failed: bool, tracked: bool, forced: bool) -> Option<SafeGraphicsReason> {
         let failed = tracked && (self.trial || previous_failed);
         if failed && !self.last_safe {
@@ -406,6 +472,18 @@ impl SafeGraphics {
         self.last_safe = reason.is_some();
         self.trial = reason.is_none() && tracked;
         reason
+    }
+
+    /// Why a launch beside one that is still starting is in safe graphics mode, or `None` for full
+    /// graphics. The record is the other launch's and stays as it is.
+    pub fn beside(&self, previous_failed: bool, forced: bool) -> Option<SafeGraphicsReason> {
+        if self.sticky {
+            Some(SafeGraphicsReason::Sticky)
+        } else if previous_failed {
+            Some(SafeGraphicsReason::Failed)
+        } else {
+            forced.then_some(SafeGraphicsReason::Asked)
+        }
     }
 
     /// A full-graphics launch ran [`FULL_GRAPHICS_PROOF`] after "app up" without losing its
@@ -446,6 +524,11 @@ pub fn safe_graphics_why(reason: SafeGraphicsReason, failures: u32, failed_start
             "safe graphics mode for this launch: the last full-graphics launch ended within a minute without closing normally".into()
         }
     }
+}
+
+/// `graphics.json`'s safe graphics record at `path`, only read.
+pub fn read_safe_graphics(path: &Path) -> Result<SafeGraphics, String> {
+    read_backend_settings(path).map(|graphics| SafeGraphics::read(&graphics))
 }
 
 /// Read, change and save `graphics.json`'s safe graphics record at `path`. Unreadable settings
@@ -1525,6 +1608,55 @@ mod tests {
         std::fs::write(d.join(MARKER), "zz").unwrap();
         assert_eq!(begin(&d), 0);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// #44712: a second start while the first still loads took the first for a failed launch.
+    #[test]
+    fn a_launch_beside_one_still_starting_does_not_count_it_as_failed() {
+        let d = scratch("beside");
+        let marker = || std::fs::read_to_string(d.join(MARKER)).ok();
+        let first = begin_launch(&d, false);
+        assert!(!first.beside && first.failed_starts == 0);
+        for _ in 0..3 {
+            let next = begin_launch(&d, false);
+            assert!(next.beside && next.failed_starts == 0, "{next:?}");
+        }
+        assert_eq!(marker().as_deref(), Some("1"), "the marker stays the first launch's");
+        // The first launch dies: it failed, and the next one says so.
+        drop(first);
+        let after = begin_launch(&d, false);
+        assert!(!after.beside && after.failed_starts == 1, "{after:?}");
+        // Beside that one, the launch that did die still counts.
+        let next = begin_launch(&d, false);
+        assert!(next.beside && next.failed_starts == 1, "{next:?}");
+        // One started again after a crash judges the launch before it, gone or not.
+        let again = begin_launch(&d, true);
+        assert!(!again.beside && again.failed_starts == 2, "{again:?}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A launch that hangs keeps its lock: starting again must still lead to the software renderer.
+    #[test]
+    fn a_launch_that_starts_for_too_long_counts_as_failed() {
+        let d = scratch("hangs");
+        let first = begin_launch(&d, false);
+        let lock = first.lock.as_ref().unwrap();
+        lock.set_modified(std::time::SystemTime::now() - STILL_STARTING).unwrap();
+        let next = begin_launch(&d, false);
+        assert!(!next.beside && next.failed_starts == 1, "{next:?}");
+        drop(first);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn safe_graphics_beside_a_launch_still_starting_is_full_unless_there_is_a_reason() {
+        let mut record = SafeGraphics::default();
+        assert_eq!(record.begin(false, true, false), None);
+        assert_eq!(record.beside(false, false), None, "the trial under way is no failure");
+        assert_eq!(record.beside(true, false), Some(SafeGraphicsReason::Failed));
+        assert_eq!(record.beside(false, true), Some(SafeGraphicsReason::Asked));
+        record.sticky = true;
+        assert_eq!(record.beside(false, false), Some(SafeGraphicsReason::Sticky));
     }
 
     /// Closing the window from the starting page twice is not two failed starts (#1210); a close

@@ -20,8 +20,9 @@ the next normal start offers what it kept.
 - Linux: `solidcraft --safe-mode` (Flatpak: `flatpak run io.tangencylabs.solidcraft --safe-mode`)
 
 Setting `SOLIDCRAFT_SAFE_MODE=1` does the same. From 0.10.2, if two launches in a row stop
-before the window opens, the next one starts in safe mode by itself. `SOLIDCRAFT_RENDERER=cpu`
-uses only the software renderer and keeps your settings.
+before the window opens, the next one starts in safe mode by itself. A launch that is still
+loading when you start SolidCraft again is not counted, unless it has been loading for more than
+30 seconds. `SOLIDCRAFT_RENDERER=cpu` uses only the software renderer and keeps your settings.
 
 ## Safe graphics mode
 
