@@ -506,6 +506,39 @@ fn a_plane_goes_back_on_its_axes_with_its_scales() {
     );
 }
 
+/// A plane whose axes are skew is its spline at the record's own parameters, so its pcurves stay
+/// as they are, however long its axes: the surface's point at a pcurve's point times the scales
+/// is the record's point there. The same for a plane through three points.
+#[test]
+fn a_skew_planes_pcurves_are_not_scaled() {
+    let k = k();
+    let (o, du, dv) = ([1.0, 2.0, 3.0], [1.6, 0.6, 0.0], [-1.2, 0.8, 0.5]);
+    let add = |a: [f64; 3], b: [f64; 3]| [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+    let labels = [
+        Record::Plane {
+            origin: o,
+            u_axis: du,
+            v_axis: dv,
+        },
+        Record::PlaneThrough {
+            origin: o,
+            u_point: add(o, du),
+            v_point: add(o, dv),
+        },
+    ];
+    for label in labels {
+        let f = face_surface(&k, &label, None, [[0.0, 20.0], [0.0, 4.0]], &[]).unwrap();
+        assert!(f.trims);
+        for (u, v) in [(0.0, 0.0), (20.0, 4.0), (7.0, 3.0)] {
+            let at = Point2::new(u * f.scale[0], v * f.scale[1]);
+            let p = f.surface.evaluate_point(&k, at).unwrap();
+            let want = [0, 1, 2].map(|i| o[i] + u * du[i] + v * dv[i]);
+            let off = det::hypot(det::hypot(p.x - want[0], p.y - want[1]), p.z - want[2]);
+            assert!(off < 1e-12, "({u}, {v}): {p:?}, not {want:?}");
+        }
+    }
+}
+
 /// A plane whose placement keeps its axes off square by 1e-13 (under the 1e-12 a placement
 /// allows), far from the origin and with scales other than 1, goes to the record with its axes
 /// square to the reader's rounding and opens again on the same points (solidcore#3377: the

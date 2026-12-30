@@ -559,6 +559,15 @@ pub trait IntersectorBrep<O>:
     ///
     /// Those of the topology walk.
     fn face_edges(&self, face: O) -> Result<Vec<O>>;
+    /// Not upstream: [`Self::face_edges`], for a question asked at every pair of the face:
+    /// from its kept outline where the B-rep keeps one (`query::face::outline_memo`).
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::face_edges`].
+    fn face_edges_kept(&self, _k: &Kernel, face: O) -> Result<Vec<O>> {
+        self.face_edges(face)
+    }
     /// `SmEdge::GetPrimaryEdgeuse()->GetOrientation()`
     /// (`topology::edgeuse::p1::primary_edgeuse`, `orientation`): `None` without a
     /// primary edge use (upstream dereferences null).
@@ -2511,6 +2520,10 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
         let pvs = mgr.proto_vertices().to_vec();
         for pv in pvs {
             k.check_cancelled("boolean::topology_intersector::p1::resolve_intersections")?;
+            // Not upstream (solidcraft#29806): two edges that touch are one point first
+            if let Some(d) = ignore_soft(mgr.resolve_edge_touch(k, brep, pv))? {
+                deleted.extend(d);
+            }
             // resolve ProtoVertex; a problem only warns
             ignore_soft(mgr.resolve_proto_vertex(k, brep, pv))?;
         }
@@ -2553,6 +2566,9 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
         if closed {
             deleted.extend(mgr.drop_loose_edge_in_face_pieces(k)?);
         }
+        // Not upstream (tangency-labs/solidcraft#41733): the crossing of two faces that runs
+        // beside their coincident edges is no edge of its own; left out only in a second try.
+        deleted.extend(mgr.drop_curves_beside_coincident_edges(k, &*brep)?);
 
         // all done
         Ok(deleted)
@@ -5729,6 +5745,7 @@ pub fn set_edge_class<O: ClassObject + SolutionObject + Ord>(
 /// `SER` of a failing evaluation (upstream then reports not interior through the
 /// out-param; here the error); [`SolidError::InvalidInput`] for an edge without
 /// curve or vertices (upstream dereferences null).
+#[allow(clippy::neg_cmp_op_on_partial_ord)] // keeps the answer for a NaN
 pub fn check_interior_edge<O: ClassObject>(
     k: &Kernel,
     geometry: &impl IntersectorBrep<O>,
@@ -5786,11 +5803,7 @@ pub fn check_interior_edge<O: ClassObject>(
         .ok_or(dangling("edge without other vertex"))?;
     let v_point = geometry.vertex_point(v)?;
     let dist = position.distance(v_point);
-    if dist <= tol {
-        return Ok(false);
-    }
-
-    Ok(true)
+    Ok(!(dist <= tol))
 }
 
 /// `sm_TestAndSplitTwoEdges(pEdge1, pEdge2, dTol, ..)`: intersects the two edges'

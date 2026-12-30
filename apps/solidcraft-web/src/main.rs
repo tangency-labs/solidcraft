@@ -140,21 +140,20 @@ fn linked_open_error(reply: &serde_json::Value, path: &str) -> Option<String> {
     Some(format!("Could not open design link: {message}"))
 }
 
-/// Choose the display name and loader extension from the URL path, never its query.
+/// Choose the display name and loader extension from the URL path, never its query. The extension
+/// is the one Open goes by, so `part.step.gz` keeps both its endings.
 #[cfg(any(target_arch = "wasm32", test))]
 fn linked_file(url: &url::Url) -> (String, String) {
     let filename = url.path_segments().and_then(|mut segments| segments.next_back()).filter(|name| !name.is_empty()).unwrap_or("Design");
     let decoded = percent_encoding::percent_decode_str(filename).decode_utf8_lossy();
-    let (stem, extension) = match decoded.rsplit_once('.') {
-        Some((stem, ext))
-            if !stem.is_empty()
-                && (solidcraft_engine::io::is_design_ext(ext)
-                    || solidcraft_engine::io::formats::open_extensions(true).iter().any(|known| ext.eq_ignore_ascii_case(known))) =>
-        {
-            (stem, ext.to_ascii_lowercase())
-        }
-        _ => (decoded.as_ref(), solidcraft_engine::io::DESIGN_EXT.to_owned()),
-    };
+    let known = solidcraft_engine::io::cad_extension(&decoded)
+        .filter(|ext| solidcraft_engine::io::is_design_ext(ext) || solidcraft_engine::io::formats::open_extensions(true).contains(&ext.as_str()));
+    // A name that goes on after its extension (`part.prt.3`) is not split.
+    let split = known.and_then(|ext| {
+        let (stem, ending) = decoded.split_at_checked(decoded.len().checked_sub(ext.len() + 1)?)?;
+        (!stem.is_empty() && ending.strip_prefix('.')?.eq_ignore_ascii_case(&ext)).then_some((stem, ext))
+    });
+    let (stem, extension) = split.unwrap_or_else(|| (decoded.as_ref(), solidcraft_engine::io::DESIGN_EXT.to_owned()));
     (stem.chars().take(255).collect(), extension)
 }
 
@@ -312,18 +311,28 @@ struct PrefsWriter {
     /// changed them (recent colours are shared at the start of the next frame), and that frame
     /// may have only pointer motion.
     trailing: bool,
+    /// A previous write failed: retry even if `written` already equals the desired JSON, without
+    /// discarding the confirmed merge baseline in `written` (#33554).
+    force_retry: bool,
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
 impl PrefsWriter {
+    /// Whether `prefs` differs from the last confirmed stored settings or a retry is owed.
+    fn should_write(&self, prefs: &str) -> bool {
+        self.force_retry || self.written.as_deref() != Some(prefs)
+    }
+
     /// `prefs` if they are not the settings written or loaded last (they count as written from
     /// now on).
+    #[cfg(test)]
     fn take(&mut self, prefs: String) -> Option<String> {
-        if self.written.as_deref() == Some(prefs.as_str()) {
+        if !self.should_write(&prefs) {
             return None;
         }
         self.written = Some(prefs.clone());
         self.trailing = true;
+        self.force_retry = false;
         Some(prefs)
     }
 
@@ -340,14 +349,32 @@ impl PrefsWriter {
         true
     }
 
-    /// The browser's storage refused the settings: write them again at the next chance.
-    fn refused(&mut self) {
-        *self = Self { written: None, trailing: true };
+    /// The settings changed without input: the next frame saves.
+    fn changed(&mut self) {
+        self.trailing = true;
     }
 
-    /// The settings the tab holds after loading another tab's: the tab doesn't write them back.
+    /// The browser's storage refused the settings: write them again at the next chance while
+    /// preserving the last confirmed merge baseline in `written` (#33554).
+    fn refused(&mut self) {
+        self.trailing = true;
+        self.force_retry = true;
+    }
+
+    /// The settings confirmed in storage after a write or load from another tab.
     fn loaded(&mut self, prefs: String) {
         self.written = Some(prefs);
+        self.trailing = true;
+        self.force_retry = false;
+    }
+
+    /// Update the baseline after a merge save. When the merged settings were not reloaded (for
+    /// example because Preferences is open), keep `ours` as the baseline so the next frame does
+    /// not treat entries from another tab as deleted here (#33554).
+    fn record_after_merge(&mut self, ours: String, merged: String, wrote: bool, reloaded: bool) {
+        self.written = Some(if reloaded { merged } else { ours });
+        self.trailing = wrote;
+        self.force_retry = false;
     }
 }
 
@@ -592,8 +619,9 @@ mod web {
     const CHINESE_SC_FONT_PATH: &str = "./fonts/CraftUI-SC.otf";
     const CHINESE_TC_FONT_PATH: &str = "./fonts/CraftUI-TC.otf";
     const KOREAN_FONT_PATH: &str = "./fonts/CraftUI-KR.otf";
+    const PERSIAN_FONT_PATH: &str = "./fonts/noto-sans-arabic/NotoSansArabic-Regular.ttf";
 
-    type FontLoadResult = Rc<std::cell::RefCell<Option<Result<(String, Vec<u8>), String>>>>;
+    type FontLoadResult = Rc<std::cell::RefCell<Vec<(&'static str, Result<(String, Vec<u8>), String>)>>>;
     /// The fetches of drawing fonts that have finished, for the next frame to hand on.
     type DrawingFontsDone = Rc<std::cell::RefCell<Vec<(solidcraft_engine::sketch::fallback::WebFont, Result<Vec<u8>, String>)>>>;
 
@@ -635,7 +663,7 @@ mod web {
         recents_synced: bool,
         /// The recent designs last checked for one file on the computer listed twice.
         recents_checked: Vec<String>,
-        /// On-demand script fonts: fetched only when a CJK language is selected.
+        /// On-demand interface fonts, including the Arabic-script face for Persian.
         font: solidcraft_ui_egui::ui_kit::type_face::CjkFontLoader,
         font_result: FontLoadResult,
         /// The fetched Japanese font's bytes: kept so a language change can re-order the fallbacks.
@@ -646,8 +674,8 @@ mod web {
         chinese_kind: Option<&'static str>,
         /// The fetched Korean font's bytes: kept so a language change can re-order the fallbacks.
         korean_bytes: Option<Vec<u8>>,
-        /// Kind requested by the in-flight fetch (`"ja"`, `"zh"`, `"zh-TW"` or `"ko"`).
-        font_fetch_kind: Option<&'static str>,
+        /// The existing Arabic-script face, fetched when Persian is selected.
+        persian_bytes: Option<Vec<u8>>,
         /// The language the fonts were last set up for (a CJK UI leads with the CJK face).
         font_language: String,
         /// The fonts a drawing's text asked for, other than Japanese, each fetched once a session.
@@ -663,6 +691,8 @@ mod web {
         pointer_stream: Rc<std::cell::RefCell<solidcraft_ui_egui::input_sources::PointerFrame>>,
         /// The settings this tab wrote or loaded last, and those another tab wrote since (#8644).
         prefs_writer: crate::PrefsWriter,
+        /// The recent designs as `store_prefs` last saw them.
+        recent_seen: Vec<String>,
         prefs_warning: Option<String>,
         other_tab_prefs: PrefsInbox,
         /// The open designs followed for their kept copy, by `Session::uid` (#10220).
@@ -675,6 +705,9 @@ mod web {
         form_restoring: Option<FormRestoring>,
         /// The tone last kept for the loading screen ([`Shell::store_loading_tone`]).
         loading_tone: Option<bool>,
+        /// The browser is still making the pipelines the app asked for as it started: no frame is
+        /// drawn yet ([`pipelines_made`]).
+        pipelines_pending: Rc<std::cell::Cell<bool>>,
     }
 
     impl Shell {
@@ -707,23 +740,68 @@ mod web {
             storage.get_item(&crate::prefs_key()).map_err(|_| "browser settings could not be read".to_owned())
         }
 
+        /// Load `prefs` into `self.app`, preserving an active session-only language fallback and
+        /// leaving an open Preferences dialog's unapplied draft untouched (#33554). Returns
+        /// `false` when the reload was skipped because Preferences is open.
+        fn reload_merged_prefs(&mut self, prefs: &str) -> bool {
+            if solidcraft_ui_egui::prefs::dialog_open(&self.app) {
+                return false;
+            }
+            let live = self.font.has_language_fallback().then(|| self.app.preferences.language.clone());
+            self.app.load_prefs(prefs);
+            if let Some(live) = live {
+                self.app.preferences.language = live;
+            }
+            true
+        }
+
+        fn warn_dropped_libraries(&mut self, dropped: usize) {
+            if dropped > 0 {
+                let max = solidcraft_ui_egui::prefs::MAX_MERGED_LIBRARY_ENTRIES;
+                log::warn!("settings: merged personal libraries reached the {max}-entry limit; {dropped} entries were not kept");
+                self.app.set_status(
+                    solidcraft_ui_egui::tr!(self.app, "prefs.library_merge_dropped", max = &max.to_string(), count = &dropped.to_string()),
+                    true,
+                );
+            }
+        }
+
         /// A settings change goes to the browser's storage in the frame it is made, and from
         /// there to the other open tabs (#8644). Input is what changes settings, so a frame with
         /// none, or with only pointer motion, is skipped unless it follows one with input or a
         /// changed save ([`crate::PrefsWriter::due`]): a setting recorded a frame late is saved in
         /// that frame. eframe's own save still catches anything else.
         fn store_prefs(&mut self, ctx: &egui::Context) {
+            // A save ends some frames after the click that started it: its Recent entry is stored
+            // then, not with the next input, which may never come before the page closes.
+            if self.recent_seen != self.app.home.recent {
+                self.recent_seen.clone_from(&self.app.home.recent);
+                self.prefs_writer.changed();
+            }
             let motion_only = ctx.input(|i| i.events.iter().all(crate::pointer_motion_only));
             if !self.launch.persists() || !self.prefs_writer.due(motion_only) {
                 return;
             }
             let Some(prefs) = self.persisted_prefs(Self::stored_prefs) else { return };
-            let Some(prefs) = self.prefs_writer.take(prefs) else { return };
-            let stored = web_sys::window().and_then(|w| w.local_storage().ok().flatten()).map(|s| s.set_item(&crate::prefs_key(), &prefs));
-            if !matches!(stored, Some(Ok(()))) {
-                log::warn!("settings: the browser's storage did not take them; they are saved again later");
-                self.prefs_writer.refused();
+            let stored_now = Self::stored_prefs().ok().flatten();
+            let (merged, dropped) =
+                solidcraft_ui_egui::prefs::merge_concurrent_prefs_counted(self.prefs_writer.written.as_deref(), &prefs, stored_now.as_deref());
+            let changed_by_other = merged != prefs;
+            if !self.prefs_writer.should_write(&merged) {
+                return;
             }
+            let need_write = stored_now.as_deref() != Some(merged.as_str());
+            if need_write {
+                let stored = web_sys::window().and_then(|w| w.local_storage().ok().flatten()).map(|s| s.set_item(&crate::prefs_key(), &merged));
+                if !matches!(stored, Some(Ok(()))) {
+                    log::warn!("settings: the browser's storage did not take them; they are saved again later");
+                    self.prefs_writer.refused();
+                    return;
+                }
+                self.warn_dropped_libraries(dropped);
+            }
+            let reloaded = !changed_by_other || self.reload_merged_prefs(&merged);
+            self.prefs_writer.record_after_merge(prefs, merged, need_write, reloaded);
         }
 
         /// Settings another tab wrote replace this tab's, so this tab's own saves keep them
@@ -1207,6 +1285,13 @@ mod web {
                     self.app.session.path = path;
                     self.app.session.doc_mut().name = name;
                     self.app.session.mark_unsaved();
+                    self.app.home.recent.retain(|p| p.strip_prefix(files::OPFS) != Some(disk::RECOVERY));
+                    // Opening the backup may have pushed the design's own entry off a full list.
+                    if let Some(own) = self.app.session.path.as_deref()
+                        && (vfs::exists(own) || disk::parse(own).is_some())
+                    {
+                        self.app.home.add_recent(own);
+                    }
                     self.app.home.open = false;
                     *self.files.recovery.borrow_mut() = None;
                     self.autosave_exists = true;
@@ -1524,60 +1609,69 @@ mod web {
                 Some("zh-TW") => self.chinese_bytes.is_some() && self.chinese_kind == Some("zh-TW"),
                 Some("ja") => self.cjk_bytes.is_some(),
                 Some("ko") => self.korean_bytes.is_some(),
+                Some("fa") => self.persian_bytes.is_some(),
                 _ => true,
             }
         }
 
-        /// Fetch and install a script font when a CJK language is selected. If that fails, this
+        /// Fetch and install a script font when a language needs one. If that fails, this
         /// session falls back to English (no tofu); the saved language preference is kept.
         fn tick_font(&mut self, ctx: &egui::Context) {
-            let done = self.font_result.borrow_mut().take();
-            if let Some(res) = done {
-                let kind = self.font_fetch_kind.take();
+            let done = std::mem::take(&mut *self.font_result.borrow_mut());
+            for (kind, res) in done {
                 let installed = match res {
                     Ok((path, bytes)) => {
-                        match kind {
-                            Some("zh") => {
+                        let installed = match kind {
+                            "zh" | "zh-TW" => {
                                 self.chinese_bytes = Some(bytes);
-                                self.chinese_kind = Some("zh");
+                                self.chinese_kind = Some(kind);
+                                true
                             }
-                            Some("zh-TW") => {
-                                self.chinese_bytes = Some(bytes);
-                                self.chinese_kind = Some("zh-TW");
-                            }
-                            Some("ko") => {
+                            "ko" => {
                                 self.korean_bytes = Some(bytes);
+                                true
                             }
-                            _ => {
+                            "fa" => {
+                                let language = solidcraft_ui_text::effective_language(&self.app.preferences.language);
+                                if solidcraft_ui_egui::fonts::install_web_arabic_font(ctx, bytes.clone(), language) {
+                                    self.persian_bytes = Some(bytes);
+                                    true
+                                } else {
+                                    log::warn!("Persian interface font does not cover Persian letters: {path}");
+                                    false
+                                }
+                            }
+                            "ja" => {
                                 solidcraft_engine::sketch::fallback::provide_web_font(
                                     solidcraft_engine::sketch::fallback::WebFont::Japanese,
                                     bytes.clone(),
                                 );
                                 self.cjk_bytes = Some(bytes);
+                                true
                             }
+                            _ => {
+                                log::warn!("unrecognized script font kind: {kind}");
+                                false
+                            }
+                        };
+                        if installed {
+                            log::info!("loaded web script font from {path}");
                         }
-                        log::info!("loaded web script font from {path}");
-                        true
+                        installed
                     }
                     Err(err) => {
-                        let path = match kind {
-                            Some("zh") => CHINESE_SC_FONT_PATH,
-                            Some("zh-TW") => CHINESE_TC_FONT_PATH,
-                            Some("ko") => KOREAN_FONT_PATH,
-                            _ => JAPANESE_FONT_PATH,
-                        };
-                        log::warn!("failed to fetch script font from {path}: {err}");
-                        if !matches!(kind, Some("zh" | "zh-TW")) {
+                        log::warn!("failed to fetch script font {kind}: {err}");
+                        if kind == "ja" {
                             solidcraft_engine::sketch::fallback::web_font_failed(solidcraft_engine::sketch::fallback::WebFont::Japanese);
                         }
                         false
                     }
                 };
                 let effective = solidcraft_ui_text::effective_language(&self.app.preferences.language);
-                if !installed && solidcraft_ui_egui::ui_kit::type_face::needs_cjk_font(effective) {
+                if !installed && effective == kind {
                     log::warn!("script font unavailable; showing English for this session");
                 }
-                self.font.finished(installed, &mut self.app.preferences.language);
+                self.font.finished_for(kind, installed, &mut self.app.preferences.language);
                 self.apply_fonts(ctx);
                 ctx.request_repaint();
             }
@@ -1609,6 +1703,9 @@ mod web {
                     effective,
                 );
             }
+            if let Some(bytes) = self.persian_bytes.clone() {
+                solidcraft_ui_egui::fonts::install_web_arabic_font(ctx, bytes, effective);
+            }
             self.font_language = effective.to_owned();
         }
 
@@ -1627,15 +1724,15 @@ mod web {
                 "zh" => CHINESE_SC_FONT_PATH,
                 "zh-TW" => CHINESE_TC_FONT_PATH,
                 "ko" => KOREAN_FONT_PATH,
+                "fa" => PERSIAN_FONT_PATH,
                 _ => JAPANESE_FONT_PATH,
             };
-            self.font_fetch_kind = Some(kind);
             let slot = self.font_result.clone();
             let ctx = ctx.clone();
             let path = path.to_owned();
             wasm_bindgen_futures::spawn_local(async move {
                 let res = fetch_font_bytes(&path).await.map(|bytes| (path, bytes));
-                *slot.borrow_mut() = Some(res);
+                slot.borrow_mut().push((kind, res));
                 ctx.request_repaint();
             });
         }
@@ -1670,6 +1767,9 @@ mod web {
 
     impl eframe::App for Shell {
         fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+            if self.pipelines_pending.get() {
+                return;
+            }
             // First: what the browser did with the last right-click (#20011, #21229). A browser may
             // take a right-click for itself and open its own menu; the app then closes or skips
             // its own menu once.
@@ -1691,6 +1791,12 @@ mod web {
             DESIGN_SHOWN.with(|d| d.set(solidcraft_ui_egui::toolbar::design_shown(&self.app)));
         }
         fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+            // Draw nothing until the pipelines are made (`pipelines_made`): egui treats the page as
+            // a hidden tab, which paints nothing and keeps the input for the first frame.
+            if self.pipelines_pending.get() {
+                raw.viewports.entry(egui::ViewportId::ROOT).or_default().occluded = Some(true);
+                return;
+            }
             // First, so everything after sees the buttons the browser holds.
             crate::mouse_buttons::reconcile(&self.mouse_buttons, ctx, raw);
             // Match named and unnamed pen mirrors before duplicate-press recovery runs.
@@ -1753,8 +1859,22 @@ mod web {
             if !self.launch.persists() {
                 return;
             }
-            let Some(prefs) = self.persisted_prefs(|| Ok(storage.get_string(&crate::prefs_key()))) else { return };
-            storage.set_string(&crate::prefs_key(), prefs);
+            let stored_now = storage.get_string(&crate::prefs_key());
+            let Some(prefs) = self.persisted_prefs(|| Ok(stored_now.clone())) else { return };
+            let (merged, dropped) =
+                solidcraft_ui_egui::prefs::merge_concurrent_prefs_counted(self.prefs_writer.written.as_deref(), &prefs, stored_now.as_deref());
+            let need_write = stored_now.as_deref() != Some(merged.as_str());
+            if need_write {
+                let stored = web_sys::window().and_then(|w| w.local_storage().ok().flatten()).map(|s| s.set_item(&crate::prefs_key(), &merged));
+                if !matches!(stored, Some(Ok(()))) {
+                    log::warn!("settings: the browser's storage did not take them; they are saved again later");
+                    self.prefs_writer.refused();
+                    return;
+                }
+                self.warn_dropped_libraries(dropped);
+            }
+            let reloaded = merged == prefs || self.reload_merged_prefs(&merged);
+            self.prefs_writer.record_after_merge(prefs, merged, need_write, reloaded);
             #[cfg(feature = "usage-stats")]
             storage.set_string(&crate::channel::key(solidcraft_ui_egui::usage_stats::STORAGE_KEY), self.app.usage_stats_for_storage());
         }
@@ -1809,6 +1929,18 @@ mod web {
         log::info!("SolidCraft graphics: {backend:?}, MSAA {drawn}x (saved {}x)", app.preferences.msaa);
     }
 
+    /// Ready when the browser has made the pipelines asked for so far; it never blocks the page.
+    ///
+    /// Safari compiles them in order in its GPU process, and a call that waits for that process,
+    /// as setting up the canvas for the first frame does, gives up after 15 s with nothing.
+    /// Popping an error scope takes its turn in the same order. On WebGL it is ready at once.
+    fn pipelines_made(device: &eframe::wgpu::Device) -> impl std::future::Future<Output = ()> + use<> {
+        let made = device.push_error_scope(eframe::wgpu::ErrorFilter::Validation).pop();
+        async move {
+            made.await;
+        }
+    }
+
     /// Fetch font bytes asynchronously through the browser.
     async fn fetch_font_bytes(url: &str) -> Result<Vec<u8>, String> {
         let window = web_sys::window().ok_or("no window")?;
@@ -1858,6 +1990,11 @@ mod web {
                 });
             }
             let mouse_canvas = canvas.clone();
+            // The app's pipelines are asked for as it is created, below; the first frame waits for them.
+            let pipelines_pending = Rc::new(std::cell::Cell::new(false));
+            let pending = pipelines_pending.clone();
+            let made = Rc::new(std::cell::RefCell::new(None));
+            let making = made.clone();
             let runner = eframe::WebRunner::new();
             let result = runner
                 .start(
@@ -1982,6 +2119,8 @@ mod web {
                         }
                         if let Some(rs) = &cc.wgpu_render_state {
                             install_viewport(&mut app, rs);
+                            pending.set(true);
+                            *making.borrow_mut() = Some((pipelines_made(&rs.device), cc.egui_ctx.clone()));
                         }
                         if launch.open.is_none() && crate::query_flag(&query(), "sample") {
                             if let Err(e) = app.session.run_script(&solidcraft_engine::sample::script()) {
@@ -2030,12 +2169,12 @@ mod web {
                             recents_synced: false,
                             recents_checked: Vec::new(),
                             font: Default::default(),
-                            font_result: Rc::new(std::cell::RefCell::new(None)),
+                            font_result: Default::default(),
                             cjk_bytes: None,
                             chinese_bytes: None,
                             chinese_kind: None,
                             korean_bytes: None,
-                            font_fetch_kind: None,
+                            persian_bytes: None,
                             font_language,
                             drawing_fonts_asked: Default::default(),
                             drawing_fonts_done: Default::default(),
@@ -2045,6 +2184,7 @@ mod web {
                             mouse_buttons,
                             pointer_stream,
                             prefs_writer: crate::PrefsWriter::default(),
+                            recent_seen: Vec::new(),
                             prefs_warning: None,
                             other_tab_prefs,
                             keep_track: Default::default(),
@@ -2052,6 +2192,7 @@ mod web {
                             restoring: None,
                             form_restoring: None,
                             loading_tone: None,
+                            pipelines_pending: pending,
                         }))
                     }),
                 )
@@ -2061,6 +2202,14 @@ mod web {
                 && let Some(window) = web_sys::window()
             {
                 keep_when_hidden(&window, &runner);
+            }
+            let making = made.borrow_mut().take();
+            if result.is_ok()
+                && let Some((made, ctx)) = making
+            {
+                made.await;
+                pipelines_pending.set(false);
+                ctx.request_repaint();
             }
             if let Some(el) = document.get_element_by_id(LOADING_ID) {
                 match result {
@@ -2078,8 +2227,10 @@ mod web {
 fn main() {
     // The command families that live in crates of their own, before the first command lookup.
     solidcraft_engine_app::install();
-    // The commit and build date, stamped by this crate's build script, not the library crates'.
+    // The commit, build date and evaluation source, stamped by this crate's build script, not the
+    // library crates'.
     solidcraft_engine::io::set_source_commit(env!("SOLIDCRAFT_COMMIT"));
+    solidcraft_engine::io::set_evaluation_source(env!("SOLIDCRAFT_EVALUATION_SOURCE"));
     solidcraft_ui_egui::help::set_build(env!("SOLIDCRAFT_SHORT_COMMIT"), env!("SOLIDCRAFT_BUILD_DATE"));
     // The kernel's fix set, named to solidcore-ops before any call runs on it.
     solidcraft_engine::kernel::start();
@@ -2091,6 +2242,10 @@ fn main() {
     if compute_worker::start() {
         return;
     }
+    // The page shows an import once its parts are read, as the desktop does, and the window runs
+    // SMLib's check of them and their heal between frames (the desktop runs them on a thread).
+    // Not in a worker: it has no frames to run them in.
+    solidcraft_engine::kernel::ImportChecks::defer_on_this_thread(true);
     web::start();
 }
 
@@ -2112,6 +2267,12 @@ mod tests {
             ("https://x/part.igs#frag", "part", "igs"),
             ("https://x/part", "part", "sc"),
             ("https://x/part.unknown?name=part.step", "part.unknown", "sc"),
+            ("https://x/part.stpZ", "part", "stpz"),
+            ("https://x/part.step.gz", "part", "step.gz"),
+            ("https://x/y/Part.v2.STP.GZ?raw=1", "Part.v2", "stp.gz"),
+            ("https://x/archiv.gz", "archiv.gz", "sc"),
+            ("https://x/.step.gz", ".step.gz", "sc"),
+            ("https://x/part.prt.3", "part.prt.3", "sc"),
         ] {
             assert_eq!(linked_file(&url::Url::parse(url).unwrap()), (name.into(), extension.into()));
         }
@@ -2372,6 +2533,15 @@ mod tests {
     }
 
     #[test]
+    fn a_change_without_input_is_saved_on_the_next_frame() {
+        let mut writer = PrefsWriter::default();
+        assert!(!writer.due(true), "nothing changed");
+        writer.changed();
+        assert!(writer.due(true));
+        assert!(!writer.due(true), "once is enough");
+    }
+
+    #[test]
     fn a_saved_designs_autosave_is_removed_without_waiting() {
         let (written, failed) = (100.0, Some(110.0));
         assert_eq!(autosave_wait(30.0, 104.0, written, None, true), 0.0, "soon after a write");
@@ -2484,6 +2654,35 @@ mod tests {
         assert_eq!(settings_written(key, Some(key), None), None, "removed settings leave this tab's");
         assert_eq!(settings_written(key, None, None), None, "clearing all storage leaves this tab's settings");
         assert_eq!(settings_written(key, Some("rc:solidcraft.prefs"), Some("{}".into())), None, "another channel's settings are not loaded");
+    }
+
+    /// With Preferences open in tab B, another tab's new preset `A` must stay in storage on
+    /// subsequent frames instead of looking like a deletion from tab B (#33554).
+    #[test]
+    fn open_preferences_does_not_delete_another_tabs_preset_across_frames() {
+        let without_a = serde_json::json!({"preferences": {"hole_presets": []}}).to_string();
+        let with_a = serde_json::json!({"preferences": {"hole_presets": [{"name": "A"}]}}).to_string();
+        let mut writer = PrefsWriter::default();
+        writer.loaded(without_a.clone());
+        let mut stored = with_a.clone();
+        // Two frames while Preferences is open (`reloaded = false`).
+        for _ in 0..2 {
+            let (merged, dropped) = solidcraft_ui_egui::prefs::merge_concurrent_prefs_counted(writer.written.as_deref(), &without_a, Some(&stored));
+            assert_eq!(dropped, 0);
+            let need_write = stored != merged;
+            if need_write {
+                stored = merged.clone();
+            }
+            let reloaded = merged == without_a;
+            writer.record_after_merge(without_a.clone(), merged, need_write, reloaded);
+            assert_eq!(stored, with_a, "preset A stays in storage while Preferences is open");
+            assert_eq!(writer.written.as_deref(), Some(without_a.as_str()));
+        }
+        // Once Preferences closes, the merge reloads `A` and advances the baseline to match.
+        let (merged, _) = solidcraft_ui_egui::prefs::merge_concurrent_prefs_counted(writer.written.as_deref(), &without_a, Some(&stored));
+        assert_eq!(merged, with_a);
+        writer.record_after_merge(without_a, merged.clone(), stored != merged, true);
+        assert_eq!(writer.written.as_deref(), Some(with_a.as_str()));
     }
 
     /// Each font a drawing's text can ask for on the web is one index.html copies, from an asset
