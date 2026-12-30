@@ -1052,7 +1052,7 @@ fn corner(
 /// The corner of a neighbour [`corner`] found to meet nothing, `beside` (the edge before the picked
 /// one, `before`, or the one after it), as it ends at `from` and the picked edge moves in the unit
 /// direction `out` there: where the neighbour heads outward itself (an inside corner), it is met as
-/// it is, nearest `from` along it, by the moved edge's end, else by the moved edge, else by its
+/// it is, nearest `from` along it, by the moved edge or its end, else by the moved edge's
 /// continuation (`moved`, `end`, `away` and `reach` as [`corner`] has them), and cut back to there,
 /// or left out where that is its other end.
 ///
@@ -1110,10 +1110,16 @@ fn cut_back(
         beside
             .curve
             .drop_point(k, &ivl, end, None, tol, None, SolverOperation::Minimize)?;
-    let (point, t, on, added) = if dropped.success && dropped.distance <= tol {
-        (end, Some(end_t), dropped.parameter, None)
-    } else if let Some((p, t, on)) = first_on(moved)? {
+    let ended = (dropped.success && dropped.distance <= tol).then_some(dropped.parameter);
+    // (the end can lie on a neighbour that the moved edge crosses nearer the corner too: what lies
+    // between the two is the sheet's own, and stays only where the first of them is the corner)
+    let crossed = first_on(moved)?.filter(|(p, _, on)| {
+        ended.is_none_or(|e| (on - here).abs() < (e - here).abs() && (*p - end).length() > tol)
+    });
+    let (point, t, on, added) = if let Some((p, t, on)) = crossed {
         (p, Some(t), on, None)
+    } else if let Some(on) = ended {
+        (end, Some(end_t), on, None)
     } else {
         let run_on = geodesic(k, s, dom, end, away, reach, tol)?;
         let Some((p, t, on)) = first_on(&run_on)? else {
@@ -2682,6 +2688,67 @@ mod tests {
         assert!((a - 510.0).abs() < 1e-6 * 510.0, "{a}");
         assert_eq!(out.brep.edge_list().len(), 7);
         assert_eq!((out.added.len(), out.run_on.len()), (1, 1));
+    }
+
+    /// A side the moved edge crosses before the point its own end lies on: x = 15 - 8 t + 16 t^2 and
+    /// y = 10 + (110 t - 240 t^2 + 160 t^3) / 3, which leaves the corner (15, 10) outward and is at y = 15
+    /// three times, at (14, 15), (15, 15), and (18, 15), t = 1/4, 1/2, and 3/4. The edge from (0, 10) to
+    /// (15, 10) moved 5 out ends at the second. The corner is the first: from there to the end the edge
+    /// would run inside the sheet, and the side between the two is the sheet's own outline.
+    #[test]
+    fn a_side_crossed_before_the_moved_edges_end_is_cut_at_the_first_crossing() {
+        let k = Kernel::default();
+        let domain = Extent2d::from_bounds(-50.0, -50.0, 50.0, 50.0);
+        let flat = Surface::from(crate::surface::plane::Plane::new(
+            Point3::ZERO,
+            Vec3::X,
+            Vec3::Y,
+            crate::math::Vec2::new(1.0, 1.0),
+            &domain,
+        ));
+        let dom = flat.natural_uv_domain_with_nurb(&k).unwrap();
+        let net = [
+            (15.0, 10.0),
+            (37.0 / 3.0, 200.0 / 9.0),
+            (15.0, 70.0 / 9.0),
+            (23.0, 20.0),
+        ]
+        .map(|(x, y)| CPoint::new(x, y, 0.0, 1.0));
+        let knots = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+        let side = Curve::from(BSplineCurve::from_data(3, 3, 7, 3, &net, &knots).unwrap());
+        // the loop runs down the side to the corner, then along the edge towards x = 0
+        let beside = Use {
+            edge: EdgeId::from_index(0),
+            interval: side.natural_interval(),
+            curve: side,
+            same: false,
+        };
+        let moved = line([0.0, 15.0, 0.0], [15.0, 15.0, 0.0]);
+        let corner = cut_back(
+            &k,
+            &flat,
+            &dom,
+            (&beside, true),
+            (Point3::new(15.0, 10.0, 0.0), Vec3::Y),
+            &moved,
+            (Point3::new(15.0, 15.0, 0.0), moved.natural_interval().max()),
+            Vec3::X,
+            20.0,
+            TOL,
+        )
+        .unwrap();
+        let first = Point3::new(14.0, 15.0, 0.0);
+        let near = |p: Point3| (p - first).length() < 1e-6;
+        assert!(near(corner.point), "{:?}", corner.point);
+        let on_moved = moved.evaluate_point(&k, corner.t.unwrap()).unwrap();
+        assert!(near(on_moved), "{on_moved:?}");
+        assert!(corner.added.is_none());
+        let Neighbour::Cut(kept) = &corner.neighbour else {
+            panic!("the side stays from the crossing on");
+        };
+        let ivl = kept.natural_interval();
+        assert!(near(kept.evaluate_point(&k, ivl.min()).unwrap()));
+        assert!((ivl.max() - 1.0).abs() < 1e-9, "{}", ivl.max());
     }
 
     /// The flat cut's half face on the whole cylinder (u 0 to 360, periodic), its side x = 10 on

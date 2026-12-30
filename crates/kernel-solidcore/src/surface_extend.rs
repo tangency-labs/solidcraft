@@ -2571,14 +2571,16 @@ fn up_to(body: &Body, at: &[Vec3], picked: &[(usize, usize)], tool: &SplitTool, 
 /// What `search` builds with each strip ending on the wall beside it, or, where that is refused and it
 /// says that one passed the end of its wall, with the strips let go on past there ([`up_to`]).
 fn past_walls_if_refused<T>(body: &Body, mut search: impl FnMut(BuiltFor, &mut bool) -> Result<(Body, T)>) -> Result<(Body, T)> {
+    // (work stopped by a limit of its own shows only in its failure, not on the thread)
+    let stopping = |e: &KernelError| halts(e) || matches!(e, KernelError::Stopped(_));
     let mut passed = false;
     let refused = match search(BuiltFor::Target, &mut passed) {
-        Err(e) if passed && !halts(&e) => e,
+        Err(e) if passed && !stopping(&e) => e,
         out => return out,
     };
     match search(BuiltFor::TargetPastWalls, &mut passed) {
         Ok((out, with)) => Ok((sides_as_they_were(out, body)?, with)),
-        Err(e) if halts(&e) => Err(e),
+        Err(e) if stopping(&e) => Err(e),
         Err(_) => Err(refused),
     }
 }
@@ -4769,6 +4771,28 @@ mod tests {
                 assert!(rel(area(&out), 140.0 * PI) < 1e-7, "{mode:?}: {}", area(&out));
             }
         }
+    }
+
+    /// Work stopped by a limit of its own, which nothing on the thread shows, is not searched on with
+    /// the strips let go, and stays the answer where the second search is the one stopped; a refusal
+    /// of the second gives the first one's.
+    #[test]
+    fn a_stopped_search_is_not_tried_past_the_walls() {
+        let body = crate::box_solid(Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0)).unwrap();
+        let refused = || KernelError::Invalid("refused".into());
+        let limit = || KernelError::Stopped("out of fuel".into());
+        let answer = |first: &dyn Fn() -> KernelError, second: &dyn Fn() -> KernelError| {
+            let mut searches = 0;
+            let out = past_walls_if_refused::<()>(&body, |built, passed| {
+                *passed = true;
+                searches += 1;
+                Err(if built == BuiltFor::Target { first() } else { second() })
+            });
+            (out.err(), searches)
+        };
+        assert_eq!(answer(&limit, &refused), (Some(limit()), 1));
+        assert_eq!(answer(&refused, &limit), (Some(limit()), 2));
+        assert_eq!(answer(&refused, &|| KernelError::Invalid("other".into())), (Some(refused()), 2));
     }
 
     /// The neighbouring piece's conversion for the join keeps its errors, as
