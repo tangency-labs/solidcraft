@@ -109,6 +109,7 @@ dome	false
 dots	false
 draft	false
 draft_analysis	false
+drag_active	false
 drag_assembly	false
 drag_joint	false
 drag_none	false
@@ -399,10 +400,13 @@ status_pin	false
 status_recovery	false
 stretch	false
 style	false
+style_faint_tangents	false
 style_hidden_edges	false
 style_shaded	false
 style_shaded_edges	false
+style_sharp_edges	false
 style_translucent	false
+style_visible_tangents	false
 style_wireframe	false
 suppress	false
 surface	false

@@ -120,6 +120,8 @@ solidcraft-engine-app = { workspace = true, features = ["test-support"] }
 craft-plugin-wasm = { workspace = true }
 dhat = { workspace = true }
 solidcraft-io = { workspace = true }
+# A kernel that never gives a record, for tests of what the UI reads of a body.
+solidcraft-kernel-probe = { workspace = true }
 # Tests report a context locked inside its own lock (#21091).
 egui = { workspace = true, features = ["lock_nesting_report"] }
 # The kit's test fixtures for SolidCraft's tests of the kit with its data.

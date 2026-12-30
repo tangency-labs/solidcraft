@@ -535,6 +535,8 @@ mod tests {
             slot: Arc::new(Mutex::new(Some(scene))),
             sketch_key: 0,
             sketch_slot: empty(),
+            grid_key: 0,
+            grid_slot: Default::default(),
             hl_key: 0,
             hl_slot: empty(),
             pv_key: 0,

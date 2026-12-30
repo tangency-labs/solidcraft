@@ -1328,6 +1328,27 @@ pub fn project_onto_face(
     refused("project onto face")
 }
 
+/// The path spans `path` projected along `direction` onto the face of `body` at `face_at`.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn project_path_onto_face(
+    _body: &Body,
+    _face_at: Vec3,
+    _path: &[PathSeg],
+    _direction: Vec3,
+) -> Result<Vec<(solidcraft_kernel_api::record::brep::Curve, [f64; 2])>> {
+    refused("project onto face")
+}
+
+/// The path spans `path` dropped onto the face of `body` at `face_at` along its normal.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn drop_path_onto_face(_body: &Body, _face_at: Vec3, _path: &[PathSeg]) -> Result<Vec<(solidcraft_kernel_api::record::brep::Curve, [f64; 2])>> {
+    refused("drop onto face")
+}
+
 /// One piece of a projection onto a face and its continuation past the face's edges, as the
 /// solidcore build's `PastFace`.
 #[derive(Debug, Clone, PartialEq)]
@@ -1340,11 +1361,11 @@ pub struct PastFace {
     pub cut: bool,
 }
 
-/// [`project_onto_face`] with each piece continued past the face's edges.
+/// [`project_path_onto_face`] with each piece continued past the face's edges.
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn project_past_face(_body: &Body, _face_at: Vec3, _plane: &Plane, _segs: &[Seg2], _direction: Vec3) -> Result<Vec<PastFace>> {
+pub fn project_past_face(_body: &Body, _face_at: Vec3, _path: &[PathSeg], _direction: Vec3) -> Result<Vec<PastFace>> {
     refused("project past face")
 }
 
@@ -1387,7 +1408,7 @@ pub struct Turning {
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn project_onto_face_with_turns(_body: &Body, _face_at: Vec3, _plane: &Plane, _segs: &[Seg2], _direction: Vec3) -> Result<Vec<Turning>> {
+pub fn project_onto_face_with_turns(_body: &Body, _face_at: Vec3, _path: &[PathSeg], _direction: Vec3) -> Result<Vec<Turning>> {
     refused("project onto face with turns")
 }
 
@@ -1652,6 +1673,25 @@ pub fn replace_matched_face(_base: &Body, _face: usize, _skin: &Body, _cut: bool
 /// # Errors
 /// Always, in the stub build.
 pub fn mutual_trim(_a: &Body, _b: &Body, _keep_a: TrimKeep, _keep_b: TrimKeep, _extend: bool) -> Result<(Body, Body)> {
+    refused("mutual trim")
+}
+
+/// Result of [`mutual_trim_extending_first`].
+pub type SecondTrim = solidcraft_kernel_api::op_values::SecondTrim<Body>;
+
+/// As [`mutual_trim_noted`], except `b` is extended only within `max_second_gap`.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn mutual_trim_extending_first(
+    _a: &Body,
+    _b: &Body,
+    _keep_a: TrimKeep,
+    _keep_b: TrimKeep,
+    _extend_a: bool,
+    _max_second_gap: f64,
+    _sides: ShortSides,
+) -> Result<SecondTrim> {
     refused("mutual trim")
 }
 
@@ -1933,6 +1973,14 @@ pub fn rounded_parts(_body: &Body, _a: Vec3, _b: Vec3) -> Result<(Body, Vec<Body
     refused("rounded parts")
 }
 
+/// Whether the rounds of `rounded` land on `real_faces`.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn rounded_parts_land_on_faces(_rounded: &Body, _a: Vec3, _b: Vec3, _extended_faces: &Body, _real_faces: &Body) -> Result<bool> {
+    refused("rounded parts")
+}
+
 /// Form a symmetric wall by joining two one-sided half walls. Require the join
 /// to keep both offset skins whole and remove the common source skin.
 ///
@@ -2018,6 +2066,14 @@ pub fn shell(_b: &Body, _open: &[Vec3], _thickness: f64) -> Result<Body> {
 /// # Errors
 /// Always, in the stub build.
 pub fn shell_with_walls(_b: &Body, _open: &[Vec3], _thickness: f64) -> Result<(Body, Vec<crate::ThickWall>)> {
+    refused("shell")
+}
+
+/// The body hollowed with walls grown out of its faces, open at the faces nearest `open`.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn shell_outward(_b: &Body, _open: &[Vec3], _thickness: f64) -> Result<Option<(Body, Vec<crate::ThickWall>)>> {
     refused("shell")
 }
 
@@ -3080,14 +3136,15 @@ pub fn cut_to_next(_prism: &Body, _bodies: &[&Body], _along: Vec3) -> Result<ToN
     refused("the extrude To Next")
 }
 
-/// A straight wall run To Next: the solid between the planes of `wall`, its long sides leaning by
-/// `draft`, cut where each part of it first meets the material of `bodies`.
+/// A straight wall run To Next: the solid `wall` describes, its long sides leaning by `draft`, cut where each part of it first meets the material of `bodies`.
 ///
 /// # Errors
 /// Always, in the stub build.
 pub fn wall_to_next(
-    _wall: &cad_geom::plane_geom::WallPlanes,
-    _draft: Option<(&Plane, Vec3, f64)>,
+    _wall: &cad_geom::plane_geom::DirectedWall,
+    _travel: f64,
+    _thickness: f64,
+    _draft: Option<(Vec3, f64)>,
     _bodies: &[&Body],
 ) -> Result<(Body, Vec<cad_geom::plane_geom::WallFace>, ToNextEnd)> {
     refused("the wall To Next")
