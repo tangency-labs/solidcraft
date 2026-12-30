@@ -618,8 +618,57 @@ pub(crate) fn locate_projected_edge_from(b: &ModelBody, saved_body: &str, name: 
             .or_else(|| recover_positional_edge(b, name, near))
             .or_else(|| recover_numbered_rib_edge(b, name, near))
             .or_else(|| recover_edge_past_coplanar_strip(b, name, near))
+            .or_else(|| recover_edge_named_by_synonyms(b, name, near))
             .ok_or(miss)
     })
+}
+
+/// A saved edge whose name holds, inside another face's name, another name of a face of `b`: a
+/// design saved before a sphere's face had a role called it `F1:face:0`, and the rounds of its rims
+/// `F4:blend:F1:face:0|F3:side:l2` for today's `F4:blend(F1:side|F3:side:l2)` (#14785). A face
+/// answers to its synonyms itself, but the names made from its name hold only the one it has. With
+/// each synonym written as that name, the edge is found as a name of today is.
+fn recover_edge_named_by_synonyms(b: &ModelBody, name: &str, near: Vec3) -> Option<EdgeHit> {
+    use crate::persistent_name::{Base, EdgeName, FaceName, Qualifier, Rounds, Suffix};
+    fn rename(names: &Names, face: &mut FaceName, changed: &mut bool) {
+        // A piece's suffixes stay on it: a synonym names the whole face.
+        let whole = FaceName { base: face.base.clone(), suffixes: Vec::new() };
+        let written = whole.to_string();
+        let own = named_now(names, &written);
+        if own != written
+            && let Ok(own) = FaceName::parse(own)
+            && own.suffixes.is_empty()
+        {
+            face.base = own.base;
+            *changed = true;
+        }
+        match &mut face.base {
+            Base::Blend { rounds: Rounds::Edge(edge), .. } => edge.faces.iter_mut().for_each(|face| rename(names, face, changed)),
+            Base::Inner { offsets, .. } => rename(names, offsets, changed),
+            _ => {}
+        }
+        for suffix in &mut face.suffixes {
+            if let Suffix::Piece(piece) = suffix {
+                let mut around = piece.around().to_vec();
+                around.iter_mut().for_each(|face| rename(names, face, changed));
+                around.sort_by_cached_key(ToString::to_string);
+                if let Some(now) = Qualifier::new(around, piece.tie) {
+                    *piece = now;
+                }
+            }
+        }
+    }
+    if b.body.is_mesh() || !crate::persistent_name::holds_a_name(name) {
+        return None;
+    }
+    let names = naming::names(b);
+    if names.info.iter().all(|info| info.synonyms.is_empty()) {
+        return None;
+    }
+    let mut edge = EdgeName::parse(name).ok()?;
+    let mut changed = false;
+    edge.faces.iter_mut().for_each(|face| rename(&names, face, &mut changed));
+    changed.then(|| locate_edge(b, &edge.to_string(), near).ok()).flatten()
 }
 
 /// As [`locate_projected_edge`], for the edge of a fillet or chamfer: also by the name its wall had

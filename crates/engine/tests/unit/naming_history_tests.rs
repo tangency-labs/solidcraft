@@ -2418,6 +2418,52 @@ fn a_design_saved_before_pieces_followed_their_cut_faces_opens_with_its_names() 
     assert_eq!(error(&reopened, "Slot"), None);
 }
 
+/// #14785: a sphere's face was `F1:face:0` before it had a role, and a round of its rim, with the
+/// pieces a later cut leaves of it, was named after that. Edges saved by such names are found.
+#[test]
+fn edges_beside_a_round_named_after_a_sphere_s_old_name_reopen() {
+    let mut s = crate::session();
+    run(&mut s, "solid.sphere", json!({"radius": 15, "center": [0, 0, 0], "name": "Ball"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 4, "height": 40, "base": [0, 0, -20], "axis": "Z", "operation": "cut", "name": "Bore"}));
+    let height = 209f64.sqrt();
+    run(&mut s, "solid.chamfer", json!({"edges": [[4, 0, height]], "distance": 1, "name": "Mouth"}));
+    let (ball, bore, mouth) = (id(&s, "Ball"), id(&s, "Bore"), id(&s, "Mouth"));
+    let edges = run(&mut s, "model.edges", json!({"body": "Body1"}));
+    // The rims of the chamfer, two halves on the ball and two in the bore.
+    let rims: Vec<(String, Value)> = edges["edges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["name"].as_str().unwrap().matches(":blend(").count() == 1)
+        .map(|e| (e["name"].as_str().unwrap().to_owned(), e["mid"].clone()))
+        .collect();
+    assert_eq!(rims.len(), 4, "{rims:?}");
+    run(&mut s, "solid.fillet", json!({"edges": rims.iter().map(|(_, at)| at.clone()).collect::<Vec<_>>(), "radius": 0.2, "name": "Soft"}));
+    let volume = volume_of(&s, "Body1");
+    let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let soft = saved["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "Soft").unwrap();
+    // As 0.40.0 wrote them.
+    let chamfer = format!("F{mouth}:blend(F{ball}:side|F{bore}:side");
+    let old: Vec<String> = rims
+        .iter()
+        .map(|(name, _)| {
+            assert!(name.contains(&chamfer), "{name}");
+            let old = name.replace(&chamfer, &format!("F{mouth}:blend:F{ball}:face:0|F{bore}:side"));
+            old.replace(&format!("F{ball}:side"), &format!("F{ball}:face:0")).replace(')', "")
+        })
+        .collect();
+    soft["edge_names"] = json!(old);
+    soft["edge_refs"] = json!([]);
+    let cold = crate::session_new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+    assert_eq!(error(&cold, "Soft"), None);
+    assert!(has_volume(&cold, "Body1", volume));
+    // Another feature's number is no name of the ball's face.
+    let soft = saved["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "Soft").unwrap();
+    soft["edge_names"] = json!(old.iter().map(|name| name.replace(":face:0", ":face:1")).collect::<Vec<_>>());
+    let lost = crate::session_new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+    assert!(reselect(&lost, "Soft").is_some());
+}
+
 /// The issue's plate (#29302): a 20 x 20 x 2 plate ("Plate") with 2 x 2 x 6 posts joined at z 1
 /// (`posts`: their corners), cut through the posts by a slab at z 2.5 to 3 ("Slab").
 fn slabbed_plate(s: &mut Session, posts: &[[f64; 3]]) {
