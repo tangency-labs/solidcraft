@@ -1,1 +1,0 @@
-offset: a round put back by a face move, as in the fillet: one beside a slot, wider than the wall between them, ends on the slot's near side (#43680)

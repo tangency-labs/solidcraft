@@ -129,7 +129,9 @@ pub(super) fn same_link_target(design: Option<&str>, a: &Path, b: &Path) -> bool
     }
     let real = |p: &Path| {
         let shown = p.to_str()?;
-        solidcraft_io::vfs::check_design_path(shown, design).ok()?;
+        if !solidcraft_io::vfs::may_compare_design_path(shown, design) {
+            return None;
+        }
         // A symlink is told from its own entry, before anything follows it.
         std::fs::symlink_metadata(p).ok().filter(|m| !m.file_type().is_symlink())?;
         #[cfg(not(target_arch = "wasm32"))]
