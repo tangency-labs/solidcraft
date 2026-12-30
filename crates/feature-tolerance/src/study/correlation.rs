@@ -28,6 +28,9 @@ pub struct VarianceTerm {
 pub(super) struct Group {
     pub members: Vec<usize>,
     pub factor: Correlation,
+    /// Study variables with a nonzero off-diagonal entry. An independent row
+    /// keeps its own spread even when the other rows cancel within rounding.
+    pub paired: BTreeSet<usize>,
     pairs: Vec<(usize, usize, f64)>,
 }
 
@@ -43,6 +46,7 @@ impl Group {
         }
         let mut order = Vec::with_capacity(n);
         let mut seen = BTreeSet::new();
+        let mut paired = BTreeSet::new();
         for (i, (&index, row)) in table.variables.iter().zip(&table.matrix).enumerate() {
             let at = i + 1;
             let Some(v) = study.variables.get(index) else {
@@ -69,6 +73,9 @@ impl Group {
                 };
                 return Err(refuse(format!("row {at}, column {}: {why}", j + 1)));
             }
+            if row.iter().enumerate().any(|(j, &r)| i != j && r != 0.0) {
+                paired.insert(index);
+            }
             // The command gives each variable a column derived from its id unless explicitly set.
             order.push((v.draw_number.unwrap_or_else(|| draw_number(&v.name)), i, index));
         }
@@ -91,15 +98,19 @@ impl Group {
             why => refuse(why.to_string()),
         })?;
         let members = order.into_iter().map(|(_, _, index)| index).collect();
-        Ok(Self { members, factor, pairs })
+        Ok(Self { members, factor, paired, pairs })
     }
 
     /// The factor gives the total even when positive and negative terms cancel.
     /// The signed breakdown is for reporting only. Variables outside the group are independent.
-    pub fn project(&self, inputs: &[(usize, f64)]) -> Result<(f64, Vec<VarianceTerm>), ClosingRefusal> {
-        let weighted: BTreeMap<_, _> = inputs.iter().copied().collect();
+    pub fn project(&self, inputs: &[(usize, f64)], rounding: f64) -> Result<(f64, Vec<VarianceTerm>), ClosingRefusal> {
+        let weighted: BTreeMap<_, _> = inputs.iter().copied().filter(|(index, _)| self.paired.contains(index)).collect();
         let spreads: Vec<_> = self.members.iter().map(|index| weighted.get(index).copied().unwrap_or(0.0)).collect();
         let sigma = self.factor.sum_sigma(&spreads).map_err(|_| ClosingRefusal::Overflow)?;
+        // Each factor row has unit length, so the sum of the members' absolute errors bounds
+        // the error in the projected vector. Only a singular table can cancel nonzero weights.
+        let cancels = self.factor.sources() < self.members.len() && sigma <= rounding && spreads.iter().filter(|&&s| s != 0.0).count() > 1;
+        let sigma = if cancels { 0.0 } else { sigma };
         let mut terms: Vec<_> = inputs.iter().map(|&(variable, s)| VarianceTerm { variable, other: None, contribution: s * s }).collect();
         for &(i, j, r) in &self.pairs {
             let (Some(&a), Some(&b)) = (self.members.get(i), self.members.get(j)) else {

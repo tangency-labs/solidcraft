@@ -173,9 +173,11 @@ Reordering the variables or permuting the table's ids and both axes together pre
 measures from the same parts and counts how the attempts end. A variable they use cannot be
 `limits_only`. `trials` is 10,000 by default and at most 500,000.
 
-The same `seed` (default 42) gives the same counts. The random values belong to the variable's id, so
-reordering or renaming the variables or adding one changes no part that is drawn. `draw_number` chooses
-other values for a variable.
+Repeating a study with the same `seed` (default 42) gives the same counts. Each variable's id sets
+its `draw_number` unless you supply one. Keep the draw numbers and the correlation table unchanged
+to compare runs on the same sampled parts. You can rename a variable without changing its id or
+add a variable outside the table. Adding a member to the table can change the samples for existing
+members, even if every correlation with the new member is zero.
 
 An attempt ends in one of four ways, counted apart:
 

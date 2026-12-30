@@ -1,9 +1,10 @@
 //! A repeatable simulation of a study: draws parts from their processes, builds every closing
 //! dimension from them and counts how the attempts end.
 //!
-//! A draw depends on the seed, the variable's [draw number](super::Variable::draw_number) and the attempt's
-//! number only. Splitting the attempts into other batches, reordering the variables or adding one
-//! changes no part that is drawn, so two cases can be compared on the same parts.
+//! The seed, [draw number](super::Variable::draw_number) and attempt number fix each independent
+//! draw. With the same correlation group and entries, changing batch size, reordering variables
+//! or adding a variable outside the group preserves the sampled parts. Adding a group member
+//! can change which draws the factor mixes, even if the new member is uncorrelated.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -166,10 +167,12 @@ pub fn simulate(study: &Study, plan: &Plan, stop: &dyn Fn() -> bool) -> Result<S
         return Err(SimulationRefusal::TooMuchWork { most });
     }
 
+    let measures: Vec<_> =
+        study.closing_dimensions.iter().zip(&closings).map(|(d, c)| (d.equation.for_trials(c), d.requirement, c.rounding)).collect();
     let result = run(plan, &drawn, &causes, study.variables.iter().map(|v| v.nominal).collect(), closings.len(), stop, &|sizes, attempts| {
-        for ((attempt, dimension), closing) in attempts.iter_mut().zip(&study.closing_dimensions).zip(&closings) {
-            *attempt = match dimension.equation.value(sizes) {
-                Ok(value) => judge(value, dimension.requirement, closing.rounding),
+        for (attempt, (equation, requirement, rounding)) in attempts.iter_mut().zip(&measures) {
+            *attempt = match equation.value(sizes) {
+                Ok(value) => judge(value, *requirement, *rounding),
                 Err(why) => Attempt::Unbuilt(why),
             };
         }

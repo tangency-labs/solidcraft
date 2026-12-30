@@ -412,3 +412,45 @@ fn a_joint_draw_is_independent_of_batch_size() {
     let run = |batch| simulate(&study, &Plan { batch, ..plan }, NEVER).unwrap();
     assert_eq!(run(1), run(1024));
 }
+
+/// A table draws every member, even one whose coefficient cancels in the only
+/// measure. Another measure using that same part must not change the first one either.
+#[test]
+fn a_drawn_variable_still_cancels_in_a_measure() {
+    let mut study = gap(Requirement { min: None, max: Some(0.0) });
+    let normal = |sigma| Process::Normal { mean_offset: 1.0, width: NormalWidth::StdDev(sigma) };
+    study.variables[0] = made("X", 0.0, 0.0, normal(0.01));
+    let terms = [0.1, 0.2, -0.3].into_iter().map(|coefficient| Term { variable: 0, coefficient }).collect();
+    study.closing_dimensions[0].equation = Equation::Linear(Linear { terms, constant: 0.0 });
+    let check = |s: &Study| {
+        let run = simulate(s, &Plan { trials: 64, ..Plan::new(42) }, NEVER).unwrap();
+        let gap = &run.closing_dimensions[0];
+        assert_eq!(gap.counts.good, 64);
+        assert_eq!(gap.values.unwrap().seen, Range { min: 0.0, max: 0.0 });
+    };
+    study.correlation = Some(super::super::CorrelationTable { variables: vec![0, 1], matrix: vec![vec![1.0, 0.5], vec![0.5, 1.0]] });
+    check(&study);
+    study.correlation = None;
+    study.variables[0].process = normal(0.0);
+    study.closing_dimensions.push(ClosingDimension {
+        name: "Size".into(),
+        equation: Equation::Linear(Linear { terms: vec![Term { variable: 0, coefficient: 1.0 }], constant: 0.0 }),
+        requirement: None,
+    });
+    check(&study);
+}
+
+#[test]
+fn a_draw_outside_the_table_leaves_the_joint_draw_unchanged() {
+    let mut study = gap(ZERO_TO_ONE);
+    study.correlation = Some(super::super::CorrelationTable { variables: vec![0, 1], matrix: vec![vec![1.0, 0.5], vec![0.5, 1.0]] });
+    let first = |s: &Study| simulate(s, &Plan { trials: 128, ..Plan::new(42) }, NEVER).unwrap().closing_dimensions.remove(0);
+    let before = first(&study);
+    study.variables.push(made("Lid", 2.0, 0.1, Process::default()));
+    study.closing_dimensions.push(ClosingDimension {
+        name: "Lid size".into(),
+        equation: Equation::Linear(Linear { terms: vec![Term { variable: 2, coefficient: 1.0 }], constant: 0.0 }),
+        requirement: None,
+    });
+    assert_eq!(first(&study), before);
+}

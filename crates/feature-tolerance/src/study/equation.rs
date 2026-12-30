@@ -40,6 +40,22 @@ pub enum Equation {
 }
 
 impl Equation {
+    /// Combine repeated terms once, before drawing parts. A variable that cancels here
+    /// may still be drawn for another measure or as a member of a correlation table.
+    pub(super) fn for_trials(&self, closing: &Closing) -> Self {
+        match self {
+            Self::Linear(linear) => {
+                let terms = closing
+                    .influences
+                    .iter()
+                    .filter(|i| i.sensitivity != 0.0)
+                    .map(|i| Term { variable: i.variable, coefficient: i.sensitivity })
+                    .collect();
+                Self::Linear(Linear { terms, constant: linear.constant })
+            }
+        }
+    }
+
     fn kind(&self) -> &dyn EquationKind {
         match self {
             Self::Linear(linear) => linear,

@@ -251,3 +251,62 @@ fn a_table_requires_finite_numbers_and_keeps_unrelated_spreads() {
         }
     }
 }
+
+/// A + B - C has signed spreads 0.1, 0.2 and -0.3 on one source. Only the uniform
+/// variable D remains. A real millionth of a mm left on that source has no ends.
+#[test]
+fn a_cancelled_correlation_keeps_the_uniform_limits() {
+    let mut study = seats(0.2, 1.0, vec![]);
+    let mut d = Variable::new("D", 0.0, Limits::symmetric(0.1));
+    d.process = Process::FromLimits { shape: Shape::Uniform, sigma_level: 3.0 };
+    study.variables = vec![seat("A", 0.1), seat("B", 0.2), seat("C", 0.3), d];
+    study.correlation = Some(super::super::CorrelationTable { variables: vec![0, 1, 2], matrix: vec![vec![1.0; 3]; 3] });
+    let terms = [1.0, 1.0, -1.0, 1.0].into_iter().enumerate().map(|(variable, coefficient)| Term { variable, coefficient }).collect();
+    study.closing_dimensions[0].equation = Equation::Linear(Linear { terms, constant: -10.0 });
+    study.closing_dimensions[0].requirement = Some(Requirement { min: Some(-0.1), max: Some(0.1) });
+
+    let cancelled = result(&study).spread.unwrap();
+    close(cancelled.sigma, 0.1 / 3.0_f64.sqrt());
+    assert_eq!((cancelled.range.min, cancelled.range.max), (-0.1, 0.1));
+    assert_eq!(cancelled.failures.unwrap().outside, 0.0);
+    assert_eq!(cancelled.variance_terms.len(), 7);
+
+    study.variables[2] = seat("C", 0.299_999);
+    let left = result(&study).spread.unwrap();
+    close(left.sigma, (0.01_f64 / 3.0 + 1e-12).sqrt());
+    close(left.range.min, -3.0 * left.sigma);
+    close(left.range.max, 3.0 * left.sigma);
+    assert!(left.failures.unwrap().outside > 0.0);
+}
+
+/// Both the coefficient 100 - 99.9 and the spread (10.3 - 9.7) / 6 are 0.1 on paper.
+#[test]
+fn a_correlation_carries_rounding_from_coefficients_and_limits() {
+    let mut study = seats(0.1, -1.0, vec![]);
+    study.correlation = Some(super::super::CorrelationTable { variables: vec![0, 1], matrix: vec![vec![1.0; 2]; 2] });
+    study.variables[0] = Variable::new("A", 10.0, Limits { lower: 9.7 - 10.0, upper: 10.3 - 10.0 });
+    assert_eq!(result(&study).spread.unwrap().sigma, 0.0);
+
+    study.variables[0] = seat("A", 1.0);
+    let Equation::Linear(eq) = &mut study.closing_dimensions[0].equation;
+    eq.terms[0].coefficient = 100.0;
+    eq.terms.push(Term { variable: 0, coefficient: -99.9 });
+    assert_eq!(result(&study).spread.unwrap().sigma, 0.0);
+}
+
+/// A and B cancel. C has its own independent source even though all three are in
+/// the table. The rounding of A and B must never absorb C's variation.
+#[test]
+fn an_independent_table_member_survives_correlation_rounding() {
+    let mut study = seats(0.02, -1.0, vec![]);
+    study.variables[2] = seat("C", 1e-18);
+    study.correlation = Some(super::super::CorrelationTable {
+        variables: vec![0, 1, 2],
+        matrix: vec![vec![1.0, 1.0, 0.0], vec![1.0, 1.0, 0.0], vec![0.0, 0.0, 1.0]],
+    });
+    let Equation::Linear(eq) = &mut study.closing_dimensions[0].equation;
+    eq.terms.push(Term { variable: 2, coefficient: 1.0 });
+    let spread = result(&study).spread.unwrap();
+    assert_eq!(spread.sigma, 1e-18);
+    assert_eq!(spread.variance_terms.len(), 4);
+}
