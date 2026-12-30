@@ -1092,10 +1092,13 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   two such corners on one short edge do not meet before its chamfers do. The topology is the 3x2
   mixed corner's, which rounds have there too (`fillet_corner/topology/mixed_3x2.rs`)
   (SolidCraft #23136). The plane holds the sharp edge only where that edge is a line, whatever
-  its faces are (#35737). Where it is a curve (an arc where a step meets a cylinder wall), the
-  corner is the cone from X over that curve, from the point on its continuation to the point on
-  it (`create_cone_over_curve`): the sharp edge keeps its place, each line from X to the curve's
-  ends runs along a chamfer, and over a line the cone is that plane (#42911).
+  its faces are (`a_concave_arc_and_a_convex_line_are_chamfered_together_across_a_plane` in
+  `solidcore-ops/tests/blend_chamfer_corner.rs`). Where it is a curve (an arc where a step
+  meets a cylinder wall), the corner is the cone from X over that curve, from the point on its
+  continuation to the point on it (`create_cone_over_curve`): the sharp edge keeps its place,
+  each line from X to the curve's ends runs along a chamfer, and over a line the cone is that
+  plane (`a_mixed_chamfer_corner_whose_sharp_edge_is_an_arc_is_closed_by_a_cone` there). The
+  edge is a line by its whole curve, not by samples, which a narrow bend between them passes.
 - **A seam that cuts a short piece off the chain.** A seam is the surface's parameterisation,
   not a feature, and two pieces of a chain joined at a seam's vertex are blended as two
   solvers joined there. Where the seam of a closed face (a closed B-spline face or an

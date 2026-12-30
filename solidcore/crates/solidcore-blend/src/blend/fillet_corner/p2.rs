@@ -83,6 +83,7 @@
 //!
 //! Every loop runs over a given list once; there is no recursion.
 
+use crate::blend::edge_support::CURVE_TOL;
 use crate::blend::fillet_corner::p1::{
     check_face_complimentary_corner_concavity, test_g1_continuity,
 };
@@ -1111,12 +1112,17 @@ impl FilletCorner {
         &mut self,
         env: &mut CornerPatchEnv<'_, '_>,
     ) -> Result<bool> {
+        // Not upstream (SolidCraft #42911): a corner closed by the cone over its sharp edge
+        // has no other patch that is that cone, so every failure of its surface is passed on
+        let cone_corner = matches!(self.cone_over_sharp_edge(env), Ok(Some(_)));
         match self.analytic_corner_surface(env) {
             Ok(made) => Ok(made),
             // `return sErr` / `return SM_ERR_NULL_POINTER` as an SmBoolean: no surface
             // was added, so they read as FALSE (upstream reads TRUE; WR-254). A
             // certificate past its work budget carries a status but is work given up.
-            Err(e) if e.upstream_status().is_some() && !e.is_not_certified() => Ok(false),
+            Err(e) if !cone_corner && e.upstream_status().is_some() && !e.is_not_certified() => {
+                Ok(false)
+            }
             // `Unported`, `Cancelled`, `InvalidInput`, `PortInvariant`, and every error
             // whose `upstream_status()` is `None` (`NotFound`, `Degenerate`, ...): no
             // surface was added either, and none of them is an upstream FALSE to patch
@@ -1159,10 +1165,7 @@ impl FilletCorner {
                 .curve
                 .as_ref()
                 .ok_or_else(|| no_curve(OP, sharp, SM_ERR))?;
-            if ignored(curve.is_line(env.k, 10, self.approx_tol_3d))?
-                .flatten()
-                .is_some()
-            {
+            if sharp_edge_takes_the_plane(env.k, curve)? {
                 return Ok(None);
             }
             let on_sharp = ends(sharp)?;
@@ -1275,7 +1278,8 @@ impl FilletCorner {
             // Create a 'planar' surface - SmPlane for 3pts, SmBSpline BilinearSurface
             // for 4 pts
             // (not upstream, #42911: the cone over a sharp edge that is no line)
-            // (its failure is passed on: no other patch is that cone)
+            // (its failure is passed on, by `make_analytic_corner_surface_with` too: no other
+            // patch is that cone)
             let made = match &cone_over {
                 Some((_, apex, directrix)) => Some(create_cone_over_curve(
                     env.k,
@@ -2121,6 +2125,20 @@ impl FilletCorner {
 /// A miss of the corner's surface step at `op` ([`BlendFailure::CornerPatchNotMade`]), with
 /// the miss's status.
 #[track_caller]
+/// Not upstream (SolidCraft #23136, #35737, #42911): whether the edge left sharp at a corner of
+/// two chamfers of opposite convexity is a line, so that the plane through the corner's points
+/// holds it; else the corner takes the cone over it. The whole curve is tested
+/// ([`Curve::is_linear`], its control points too), not its samples alone, which a narrow bend
+/// between them passes: such a bend would lie off the plane. The tolerance is the blend's
+/// [`CURVE_TOL`], the one the condition this replaces tested the sharp edge with, so every corner
+/// that took the plane before takes it still.
+///
+/// # Errors
+/// Those of the line test.
+fn sharp_edge_takes_the_plane(k: &Kernel, curve: &Curve) -> Result<bool> {
+    Ok(curve.is_linear(k, CURVE_TOL, false)?.linear)
+}
+
 pub(super) fn patch_miss(op: &'static str, miss: CornerPatchMiss) -> SolidError {
     SolidError::blend(op, BlendFailure::CornerPatchNotMade(miss))
 }
@@ -2604,6 +2622,69 @@ mod tests {
         fe.set_fillet_edge_type(FilletEdgeType::RailRailInterpolation);
         fe.set_original_face(original_face);
         (pseudo, c)
+    }
+
+    /// A degree-1 spline along x from 0 to 1 with a narrow bend, up 0.2 at x = 0.5, between the
+    /// samples of the sampled line test (at ninths of its parameter): those find a line.
+    fn a_line_with_a_narrow_bend() -> Curve {
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::math::CPoint;
+        let net = [[0.0, 0.0], [0.47, 0.0], [0.5, 0.2], [0.53, 0.0], [1.0, 0.0]]
+            .map(|[x, y]| CPoint::from_point(Point3::new(x, y, 0.0)));
+        let knots = [0.0, 0.0, 0.47, 0.5, 0.53, 1.0, 1.0];
+        Curve::from(BSplineCurve::from_data(3, 4, 6, 1, &net, &knots).unwrap())
+    }
+
+    /// #42911: a sharp edge with a narrow bend between the samples takes the cone, not the plane
+    /// the samples alone would give it.
+    #[test]
+    fn a_sharp_edge_bent_between_the_samples_takes_the_cone() {
+        let k = Kernel::default();
+        let bent = a_line_with_a_narrow_bend();
+        assert!(ignored(bent.is_line(&k, 10, 1e-6))
+            .unwrap()
+            .flatten()
+            .is_some());
+        assert!(!sharp_edge_takes_the_plane(&k, &bent).unwrap());
+
+        let (mut pseudo, mut c) = loop_corner(FilletCornerKind::ThreeByTwoMixed, 3);
+        c.chamfer = true;
+        let sharp = c.edges[0];
+        pseudo.brep_mut().edge_mut(sharp).unwrap().curve = Some(bent);
+        let fe = pseudo.fillet_edge_mut(sharp).unwrap();
+        fe.set_fillet_edge_type(FilletEdgeType::OnExtendEdge);
+        let apex = pseudo.vertex_point(c.vertices[2]).unwrap();
+        let cone = with_env(&mut pseudo, |env| {
+            env.with_patch_env(|env| c.cone_over_sharp_edge(env))
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!((cone.0, cone.1), (sharp, apex));
+    }
+
+    /// #42911: where a cone corner's surface fails with an upstream status, the failure is
+    /// passed on, not read as `FALSE`: that would build the Coons patch, which is not the cone.
+    /// The corner's other edges have no curve (`SM_ERR`).
+    #[test]
+    fn a_cone_corner_s_failure_with_a_status_is_passed_on() {
+        let k = Kernel::default();
+        let (mut pseudo, mut c) = loop_corner(FilletCornerKind::ThreeByTwoMixed, 3);
+        c.chamfer = true;
+        let sharp = c.edges[0];
+        let circle = Curve::from(create_analytic_circle(&k, Point3::ZERO, 1.0).unwrap());
+        pseudo.brep_mut().edge_mut(sharp).unwrap().curve = Some(circle);
+        pseudo
+            .fillet_edge_mut(sharp)
+            .unwrap()
+            .set_fillet_edge_type(FilletEdgeType::OnExtendEdge);
+        let e = with_env(&mut pseudo, |env| c.make_analytic_corner_surface(env)).unwrap_err();
+        assert_eq!(e.upstream_status(), Some(SM_ERR), "{e:?}");
+        assert!(c.surfaces.is_empty());
+
+        // the same corner as a round's is read as FALSE, as before
+        let (mut pseudo, mut c) = loop_corner(FilletCornerKind::ThreeByTwoMixed, 3);
+        let r = with_env(&mut pseudo, |env| c.make_analytic_corner_surface(env));
+        assert!(!r.unwrap());
     }
 
     #[test]

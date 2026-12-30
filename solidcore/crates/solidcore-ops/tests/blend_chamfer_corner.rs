@@ -3130,13 +3130,13 @@ fn stepped_cylinder() -> Body {
 ///   to `y_far` (none: to the cylinder).
 fn step_corner_gains(r: f64, c: f64, s: f64, y_far: Option<f64>) -> f64 {
     let xh = r - s;
-    let half = (s / (2.0 * r)).asin();
-    let p = [r * (2.0 * half).sin(), r * (2.0 * half).cos()];
-    let rp = [-c, (r * r - c * c).sqrt()];
+    let half = det::asin(s / (2.0 * r));
+    let p = [r * det::sin(2.0 * half), r * det::cos(2.0 * half)];
+    let rp = [-c, det::sqrt(r * r - c * c)];
     let towards = |q: [f64; 2]| det::atan2(q[1] - xh, q[0]);
     let rho = |f: f64| {
-        let b = xh * f.sin();
-        -b + (b * b - (xh * xh - r * r)).sqrt()
+        let b = xh * det::sin(f);
+        -b + det::sqrt(b * b - (xh * xh - r * r))
     };
     let cone = simpson(|f| c * rho(f) * rho(f) / 6.0, towards(p), towards(rp));
     let high = 10.0
@@ -3146,7 +3146,7 @@ fn step_corner_gains(r: f64, c: f64, s: f64, y_far: Option<f64>) -> f64 {
             std::f64::consts::FRAC_PI_2,
         );
     let line = |x: f64| xh + x / -c * (rp[1] - xh);
-    let far = |x: f64| y_far.unwrap_or_else(|| -(r * r - x * x).sqrt());
+    let far = |x: f64| y_far.unwrap_or_else(|| -det::sqrt(r * r - x * x));
     let wedge = simpson(|x| (c + x) * (line(x) - far(x)), -c, 0.0);
     wedge + cone - high
 }

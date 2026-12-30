@@ -627,7 +627,7 @@ pub fn create_cone_over_curve(
             "a cone corner takes three points",
         ));
     };
-    let base = match directrix.kind() {
+    let mut base = match directrix.kind() {
         CurveKind::BSpline(c) => c.copy(),
         CurveKind::Ellipse(c) => c.base().copy(),
         CurveKind::Hyperbola(c) => c.base().copy(),
@@ -642,6 +642,8 @@ pub fn create_cone_over_curve(
             ))
         }
     };
+    // (a conic's B-spline may not have built its NURB yet)
+    base.make_nurb()?;
     let mut curve = base.nurb_ref()?.clone();
     let mut point = BSplineCurve::create_degenerate_curve(3, apex)?
         .nurb_ref()?
