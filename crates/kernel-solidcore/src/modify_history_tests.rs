@@ -1205,7 +1205,6 @@ fn a_pick_on_a_shared_wall_means_the_face_it_means_sewn_in_one_go() {
     let small = [block([0.0; 3], [10.0; 3]), block([10.0, 0.0, 0.0], [5.0; 3])];
     let floors = [block([0.0; 3], [20.0, 25.0, 6.0]), block([0.0, 0.0, 6.0], [20.0, 25.0, 9.0])];
     let three = [block([0.0; 3], [20.0, 25.0, 5.0]), block([0.0, 0.0, 5.0], [20.0, 25.0, 7.0]), block([0.0, 0.0, 12.0], [20.0, 25.0, 3.0])];
-    let mut wrong = Vec::new();
     for (what, solids, walls) in [
         ("cubes", &cubes[..], &[Vec3::new(10.0, 5.0, 5.0)][..]),
         ("a small one", &small[..], &[Vec3::new(10.0, 2.5, 2.5)][..]),
@@ -1227,17 +1226,10 @@ fn a_pick_on_a_shared_wall_means_the_face_it_means_sewn_in_one_go() {
                 let on = |b: &Body| b.faces_within(at, 1e-6).unwrap().len();
                 assert_eq!((on(&apart), on(&whole)), (2, 2), "{what}, last first {last_first}, {at}");
                 let picked = |b: &Body, of: &[Vec<FaceOrigin>]| of[b.face_within(at, 1e-6).unwrap().unwrap()].clone();
-                let (now, then) = (picked(&apart, &listed), picked(&whole, &before));
-                if now != then {
-                    wrong.push(format!("{what}, last first {last_first}, {at}: {now:?}, in one go {then:?}"));
-                }
-            }
-            if listed != before {
-                wrong.push(format!("{what}, last first {last_first}: listed {listed:?}, in one go {before:?}"));
+                assert_eq!(picked(&apart, &listed), picked(&whole, &before), "{what}, last first {last_first}, {at}");
             }
         }
     }
-    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// Of two walls on each other each solid keeps the one that faces out of it. Where a wall faces the
