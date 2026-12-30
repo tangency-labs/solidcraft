@@ -34,6 +34,7 @@ pub use design::DesignStampFacts;
 pub use design::FileKind;
 pub use design::ImportCache;
 pub use design::KeptLink;
+pub use design::LinkedComponent;
 pub use design::MAX_FORM_DRAFT_BYTES;
 pub use design::OpenPgpSignature;
 pub use design::OpenPgpSigner;
@@ -73,6 +74,7 @@ pub use design::read_design_kept_links_bytes;
 pub use design::read_design_link_paths;
 pub use design::read_design_link_paths_bytes;
 pub use design::read_design_link_paths_file;
+pub use design::read_design_linked_components_file;
 pub use design::read_design_preview;
 pub use design::read_design_provenance;
 pub use design::read_design_provenance_chain;
@@ -146,6 +148,7 @@ pub use native_cad::is_native_cad_path;
 pub use native_cad::is_usd_path;
 pub use native_cad::named_origin;
 pub use native_cad::native_cad_design;
+pub use native_cad::native_cad_history;
 pub use native_cad::native_cad_records;
 pub use native_cad::native_cad_shapeless_sketches;
 pub use native_cad::native_cad_sketches;
@@ -153,6 +156,7 @@ pub use native_cad::native_cad_to_step;
 pub use native_cad::read_usd;
 pub use native_cad::usd_from_design;
 pub use native_cad::usd_records;
+pub use native_cad::{NativeHistory, NativeSketches};
 pub use native_cad::{dialog_extensions, dialog_last_extensions, dialog_patterns};
 pub mod paper;
 mod pat;
@@ -3268,6 +3272,9 @@ pub enum StepAssemblyRoot {
     Design,
     /// Use the design's only child, when the design adds neither geometry nor a placement.
     Component,
+    /// This component, in its own frame, wherever and however often it is placed: with everything
+    /// placed inside it (`contents`), or its own bodies alone.
+    Part { component: u64, contents: bool },
 }
 
 /// Options for writing a STEP assembly ([`step_assembly_with_options`]).
@@ -3402,9 +3409,27 @@ pub fn step_assembly_from(
             Some([(child, _, _)]) => *child,
             _ => return Err(IoError::Invalid("`structure: component` needs exactly one top-level occurrence".into())),
         },
+        StepAssemblyRoot::Part { component, contents } => {
+            let at = *index.get(&component).ok_or_else(|| IoError::Invalid(format!("the design has no component {component}")))?;
+            if let Some(own) = products.get_mut(at).filter(|_| !contents) {
+                own.children.clear();
+            }
+            at
+        }
     };
     notes.extend(tiny_edges_in_products(&products, start));
-    let header = solidcraft_kernel::StepHeader { edition: options.edition, ..step_header(format!("{name}.step"), &doc.metadata) };
+    let mut header = solidcraft_kernel::StepHeader { edition: options.edition, ..step_header(format!("{name}.step"), &doc.metadata) };
+    // A part's file says which part it is, and has the design's author.
+    if let StepAssemblyRoot::Part { component, .. } = root
+        && let Some(part) = doc.components.iter().find(|c| c.id == component)
+    {
+        header = solidcraft_kernel::StepHeader {
+            author: header.author,
+            organization: header.organization,
+            edition: options.edition,
+            ..step_header(header.file_name, &part.metadata)
+        };
+    }
     let mut sets = vec![Vec::new(); products.len()];
     let shared = index.iter().map(|(component, at)| (*component, *at));
     // A component's own arrangement of a posed occurrence holds what the component does.

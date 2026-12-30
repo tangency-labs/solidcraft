@@ -131,6 +131,7 @@ pub mod ring;
 pub mod ring_section;
 pub mod rolling_circle;
 pub mod round_form;
+pub mod round_reach;
 pub mod round_step;
 pub mod rounded_line;
 pub mod run;
@@ -168,6 +169,7 @@ pub mod vec_geom;
 pub mod vector;
 pub mod view_orientation;
 pub mod view_part;
+pub mod wide_ring;
 
 #[cfg(test)]
 mod plate_layout_tests;

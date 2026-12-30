@@ -154,7 +154,10 @@ const MOVES: &[&str] = &[
 
 #[derive(Clone, Debug)]
 pub enum Asm {
-    FromBodies,
+    FromBodies {
+        /// The features and sketches that built each body go into its component too (#37135).
+        history: bool,
+    },
     NewComponent {
         name: String,
         activate: bool,
@@ -580,7 +583,7 @@ impl JointForm {
 impl Asm {
     pub fn title(&self) -> &'static str {
         match self {
-            Asm::FromBodies => "cmd.component_from_bodies",
+            Asm::FromBodies { .. } => "cmd.component_from_bodies",
             Asm::NewComponent { .. } => "NEW COMPONENT",
             Asm::Joint(j) if j.editing.is_some() => "EDIT JOINT",
             Asm::Joint(j) if j.as_built => "AS-BUILT JOINT",
@@ -611,7 +614,7 @@ impl Asm {
 pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
     let s = &app.session;
     let (asm, inputs) = match id {
-        "component.from_bodies" => (Asm::FromBodies, vec![SelInput::new("Bodies", crate::selection::BODY_OR_FEATURE, true)]),
+        "component.from_bodies" => (Asm::FromBodies { history: false }, vec![SelInput::new("Bodies", crate::selection::BODY_OR_FEATURE, true)]),
         "component.create" => (
             Asm::NewComponent { name: String::new(), activate: true },
             vec![SelInput::new("Bodies (optional)", crate::selection::BODY_OR_FEATURE, true)],
@@ -1910,6 +1913,9 @@ pub(crate) fn woken_pick(app: &SolveApp, snaps: bool, sel: Sel) -> Sel {
     if !snaps {
         return sel;
     }
+    if let Some(slot) = woken.slot(&sel) {
+        return placement_of_body(&app.session, &slot.point.body).and_then(|path| slot.sketch_point(&app.session, &path)).unwrap_or(sel);
+    }
     if let (Sel::Edge { body, .. }, Some(Sel::Face { body: face_body, .. })) = (&sel, woken.item.as_ref())
         && body == face_body
         && let Some(own) = picked_snap(app, &sel)
@@ -2005,6 +2011,9 @@ pub(crate) fn face_point_source(
 ) -> Option<(solidcraft_engine::snap::SnapKind, solidcraft_engine::snap::SnapSource)> {
     use solidcraft_engine::snap::SnapKind as Kind;
     let Sel::Vertex { point, .. } = sel else { return None };
+    if snaps && let Some(slot) = app.viewport.woken.slot(sel) {
+        return Some((Kind::Middle, slot.source.clone()));
+    }
     let item = app.viewport.woken.item.as_ref().filter(|i| snaps && matches!(i, Sel::Face { .. }))?;
     let tol = 1e-4 * (1.0 + point.len());
     let scratch = crate::viewport::interaction_session(app);
@@ -2023,6 +2032,14 @@ fn face_tied(s: &Session, sel: &Sel, kind: solidcraft_engine::snap::SnapKind, fr
     let (face, normal) = (from.face?, from.normal?);
     let (kind, param) = match kind {
         Kind::End => (SnapKind::Vertex, json!({"edge": pt(from.edge?), "corner": pt(*point), "on": pt(face)})),
+        // A slot middle belongs to one opening. Keep the pick when its faces lack exact names.
+        Kind::Middle if from.edge.is_none() => {
+            let mut param = json!({"point": pt(*point), "z": pt(normal)});
+            if let Some(names) = from.slot_names(s, body) {
+                param["slot_faces"] = json!(names);
+            }
+            (SnapKind::Vertex, param)
+        }
         Kind::Middle => (SnapKind::EdgeMid, json!({"edge": pt(from.edge?), "on": pt(face)})),
         Kind::Centre => (SnapKind::CircleCenter, json!({"circle": pt(*point), "z": pt(normal)})),
         _ => return None,
@@ -2228,11 +2245,13 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
     let offset_draft = matches!(&*k, Asm::Joint(f) if unfinished_offset(app, f, |id| host.editing_value(id)));
     let problem = joint_problem(app, k, inputs, offset_draft);
     match k {
-        Asm::FromBodies => {
+        Asm::FromBodies { history } => {
             let mut select_all = false;
             host.show([
                 Field::hint("body_hint", tr!(app, "ui.components_from_bodies_hint")),
                 Field::action("select_all", tr!(app, "ui.select_all"), true, &mut select_all),
+                Field::toggle("history", tr!(app, "ui.components_from_bodies_history"), history)
+                    .with_help(tr!(app, "ui.components_from_bodies_history_hint")),
             ]);
             if select_all && let Some(input) = inputs.first_mut() {
                 // Transfers take definition names, rather than the names of repeated placements.
@@ -3744,9 +3763,9 @@ pub(crate) fn alignment_pick(s: &Session, sel: &Sel, center: bool) -> Result<Val
                     .ok_or_else(|| "alignment face has no exact persistent name".into())
             };
             let mut value = if matches!(sel, Sel::Edge { .. }) {
-                let record = b.body.try_record().map_err(|e| e.to_string())?;
-                let edge = record.edges.get(*index).ok_or("alignment edge no longer exists")?;
-                let faces: std::collections::BTreeSet<usize> = edge.uses.iter().map(|u| u.face as usize).collect();
+                use solidcraft_kernel::api::body_values::EdgeCurveKind;
+                let uses = b.body.topology().edge_uses(*index).ok_or("alignment edge no longer exists")?;
+                let faces: std::collections::BTreeSet<usize> = uses.map(|u| u.face as usize).collect();
                 let edge_name = || -> Result<String, String> {
                     let mut names = faces.iter().map(|i| face_name(*i)).collect::<Result<Vec<_>, _>>()?;
                     names.sort();
@@ -3755,8 +3774,8 @@ pub(crate) fn alignment_pick(s: &Session, sel: &Sel, center: bool) -> Result<Val
                     }
                     Ok(names.join("|"))
                 };
-                match &edge.curve {
-                    solidcraft_kernel::api::record::brep::Curve::Circle { .. } => {
+                match b.body.edge_curve_kind(*index) {
+                    EdgeCurveKind::Circle { .. } => {
                         let cylinders: Vec<_> = faces
                             .iter()
                             .copied()
@@ -3778,7 +3797,7 @@ pub(crate) fn alignment_pick(s: &Session, sel: &Sel, center: bool) -> Result<Val
                             _ => return Err("select a circular rim with one cylindrical wall and one end face".into()),
                         }
                     }
-                    solidcraft_kernel::api::record::brep::Curve::Line { .. } => json!({"reference":{"type":"edge","name":edge_name()?}}),
+                    EdgeCurveKind::Line => json!({"reference":{"type":"edge","name":edge_name()?}}),
                     _ => return Err("alignment edge must be an exact line or circle".into()),
                 }
             } else {
@@ -4180,12 +4199,16 @@ pub fn commands(app: &SolveApp, k: &Asm, inputs: &[SelInput]) -> Result<Vec<(Str
     };
     let cmd = |id: &str, p: Value| vec![(id.to_string(), p)];
     Ok(match k {
-        Asm::FromBodies => {
+        Asm::FromBodies { history } => {
             let bodies = crate::dialogs::resolve_sel_body_names(&s.doc, &s.model.state(), sel_items(inputs, 0));
             if bodies.is_empty() {
                 return Err(tr!("ui.components_from_bodies_required").into());
             }
-            cmd("component.from_bodies", json!({ "bodies": bodies }))
+            let mut p = json!({ "bodies": bodies });
+            if *history {
+                p["history"] = json!(true);
+            }
+            cmd("component.from_bodies", p)
         }
         Asm::NewComponent { name, activate } => {
             let picked = sel_items(inputs, 0);
