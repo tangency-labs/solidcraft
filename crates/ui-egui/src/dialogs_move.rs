@@ -2815,6 +2815,16 @@ pub(crate) fn euler_from_axis_angle(axis: Vec3, angle: f64) -> (f64, f64, f64) {
     }
 }
 
+/// The construction axis the turn of a saved move is about, as the pick its edit opens with (#44741).
+/// None for an axis that is not there now (suppressed, failed or deleted): the edit then keeps the
+/// saved one while no other is picked, as it does an edge that is gone.
+pub(crate) fn turn_axis(session: &solidcraft_engine::Session, move_: &solidcraft_engine::doc::FeatureKind) -> Option<Sel> {
+    use solidcraft_engine::doc::{FeatureKind, construct::GeoRef};
+    let FeatureKind::Move { rotate_about: Some(GeoRef::Axis { feature }), .. } = move_ else { return None };
+    solidcraft_engine::view::construction_axes(session).iter().find(|(id, ..)| *id == feature.0)?;
+    session.doc.feature(feature.0).map(solidcraft_engine::browser_find::construction_sel)
+}
+
 /// The dialog for editing a move: Free Move with its translation and, about a world axis
 /// through its saved pivot, its angle (another axis is shown as the Free Move angles that make
 /// the same turn, or kept as it is when the angle does not evaluate to a number).
@@ -2824,6 +2834,7 @@ pub fn for_feature(
     feature: &solidcraft_engine::doc::FeatureKind,
     frame: &solidcraft_engine::doc::Mat,
     followed: Option<(Vec3, Vec<solidcraft_engine::doc::BodyName>)>,
+    turn_axis: Option<Sel>,
 ) {
     let solidcraft_engine::doc::FeatureKind::Move {
         bodies,
@@ -2942,11 +2953,10 @@ pub fn for_feature(
     d.inputs = inputs(mode);
     // A turn about a construction axis opens with that axis picked, where it is now (#44741).
     if mode == ROTATE
-        && let Some(solidcraft_engine::doc::construct::GeoRef::Axis { feature }) = rotate_about
-        && let Some(axis) = doc.feature(feature.0)
+        && let Some(axis) = turn_axis
         && let Some(input) = d.inputs.get_mut(1)
     {
-        input.items = vec![solidcraft_engine::browser_find::construction_sel(axis)];
+        input.items = vec![axis];
     }
     if let Some(origin) = saved_pivot {
         show_saved_pivot(doc, d, origin, mode);

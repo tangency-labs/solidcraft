@@ -12247,9 +12247,6 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
                 reads.geo_with_anchor(doc, f.component, st, r, &mut h, &mut has_captured_anchor);
             }
         }
-        FeatureKind::Move { rotate_about: Some(about), .. } => {
-            reads.geo_with_anchor(doc, f.component, st, about, &mut h, &mut has_captured_anchor);
-        }
         FeatureKind::CapturePosition { moves, joints } => {
             "capture_position".hash(&mut h);
             for m in moves {
@@ -12284,6 +12281,23 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
             return h.finish() | 1;
         }
         _ => {}
+    }
+    // A Move's turn about what it was picked on, whatever else the Move reads above (constructions
+    // carried along, copied bodies).
+    if let FeatureKind::Move { bodies, body_features, rotate_about: Some(about), .. } = &f.kind {
+        reads.geo_with_anchor(doc, f.component, st, about, &mut h, &mut has_captured_anchor);
+        // A construction axis is taken into the turned bodies' frame (`move_turn_line`), so where
+        // those bodies are placed counts too. An edge or face reads every placement as it is.
+        if matches!(about, crate::construct::GeoRef::Axis { .. }) {
+            match st {
+                Some(before) => {
+                    for name in move_turn_bodies(doc, before, bodies, body_features) {
+                        reads.placed_body(st, &name);
+                    }
+                }
+                None => reads.all = true,
+            }
+        }
     }
     // A Frame Member's pairs join points on bodies, sketches and construction points of any
     // component, found again in its own frame (#15705): moving any of them moves the member.
@@ -44660,9 +44674,8 @@ fn designed_world_reusing(doc: &Document, st: &ModelState) -> Result<ModelState>
 }
 
 /// The line a Move's turn picked on the edge, round face or construction axis `about` turns about
-/// now: where `about`
-/// is in the model before the move, pointing the way the saved `axis` does, so the turn keeps its
-/// sense (#17974). `origin` and `axis` are the line saved when it was picked, in the frame of the
+/// now: where `about` is in the model before the move, pointing the way the saved `axis` does, so
+/// the turn keeps its sense (#17974). `origin` and `axis` are the line saved when it was picked, in the frame of the
 /// bodies it moves.
 ///
 /// The edge is found in the Move's own component's frame, as a construction's references are

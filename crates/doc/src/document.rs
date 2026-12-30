@@ -5075,9 +5075,9 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         rotate_axis: Option<Dir>,
         /// The edge or round face of the model (#17974), or the construction axis (#44741), the
-        /// turn was picked on, found again on
-        /// each evaluation ([`crate::construct::model_axis`]), so the turn follows it when an
-        /// earlier step moves the body; `rotate_axis` and `origin` are where it was when picked,
+        /// turn was picked on, found again on each evaluation
+        /// ([`crate::construct::model_axis_in`]), so the turn follows it when an earlier step
+        /// moves it; `rotate_axis` and `origin` are where it was when picked,
         /// and are used when it is not found. Older moves have none and turn about those.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         rotate_about: Option<GeoRef>,

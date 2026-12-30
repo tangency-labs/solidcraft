@@ -436,6 +436,22 @@ fn rotate_about_a_construction_axis_keeps_the_axis() {
     let saved = serde_json::to_value(&h.app.session.doc.feature(turn).unwrap().kind).unwrap();
     assert_eq!(saved["rotate_about"], json!({"type": "axis", "feature": hinge}), "{saved}");
     assert!((lid(&h).min - Vec3::new(80.0, -10.0, 0.0)).len() < 1e-6, "{:?}", lid(&h));
+    // With the hinge suppressed the edit has no axis to show, and still changes the angle: a
+    // quarter turn about the saved line, x = 45. The hinge stays the turn's axis for when it is back.
+    h.app.run("timeline.suppress", json!({"feature": hinge, "suppressed": true})).unwrap();
+    h.settle();
+    let mut d = crate::dialogs::for_feature(&h.app, turn, None).unwrap();
+    assert!(items(&d, 1).is_empty(), "{:?}", items(&d, 1));
+    if let Kind::Move { angle, .. } = &mut d.kind {
+        *angle = "90 deg".into();
+    }
+    for (command, params) in crate::dialogs::apply_commands(&h.app, &d).unwrap() {
+        h.app.run(&command, params).unwrap();
+    }
+    h.settle();
+    let saved = serde_json::to_value(&h.app.session.doc.feature(turn).unwrap().kind).unwrap();
+    assert_eq!(saved["rotate_about"], json!({"type": "axis", "feature": hinge}), "{saved}");
+    assert!((lid(&h).min - Vec3::new(35.0, -45.0, 0.0)).len() < 1e-6, "{:?}", lid(&h));
 }
 
 #[test]

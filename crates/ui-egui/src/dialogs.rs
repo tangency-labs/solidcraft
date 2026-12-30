@@ -18135,7 +18135,8 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 .unwrap_or_else(|| feature_frame(s, f.component));
             // Where a turn that follows its bodies goes now, as the step itself finds it.
             let followed = solidcraft_engine::doc::followed_turn_point(&s.doc, &s.model.state_before(f.id), kind).ok().flatten();
-            crate::dialogs_move::for_feature(&s.doc, &mut d, kind, &frame, followed);
+            let turn_axis = crate::dialogs_move::turn_axis(s, kind);
+            crate::dialogs_move::for_feature(&s.doc, &mut d, kind, &frame, followed, turn_axis);
             d
         }
         FeatureKind::CapturePosition { moves, joints } => {

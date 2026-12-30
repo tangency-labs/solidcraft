@@ -5895,8 +5895,13 @@ fn move_turn_about(s: &Session, p: &Value, cmd: &str) -> Result<Option<solidcraf
     // The turn goes the construction axis's own way, also once it has swung past a right angle,
     // so an `axis` against it would turn the bodies the other way than it says.
     if matches!(geo, GeoRef::Axis { .. }) {
-        let (_, along) =
-            solidcraft_doc::construct::model_axis_in(Some(&s.doc), &s.model.state(), &geo, 0).map_err(|e| bad(cmd, format!("`about`: {e}")))?;
+        let along = match solidcraft_doc::construct::model_axis_in(Some(&s.doc), &s.model.state(), &geo, 0) {
+            Ok((_, along)) => along,
+            // An edit can change the angle of a turn whose axis is suppressed, failed or deleted:
+            // it keeps the axis it was saved with, and turns about the saved line until that is back.
+            Err(_) if saved_turn_reference(s) == Some(&geo) => return Ok(Some(geo)),
+            Err(e) => return Err(bad(cmd, format!("`about`: {e}"))),
+        };
         let first = string_list(cmd, p, "bodies")?.into_iter().next();
         let frames = s.body_frames();
         let frame = first.and_then(|b| frames.iter().find(|(_, own, _)| *own == b)).map_or(solidcraft_doc::IDENTITY, |(.., m)| *m);
@@ -5908,6 +5913,14 @@ fn move_turn_about(s: &Session, p: &Value, cmd: &str) -> Result<Option<solidcraf
         }
     }
     Ok(Some(geo))
+}
+
+/// What the turn of the Move being edited was picked on, as saved.
+fn saved_turn_reference(s: &Session) -> Option<&solidcraft_doc::construct::GeoRef> {
+    match s.redefining.and_then(|id| s.doc.feature(id)).map(|f| &f.kind) {
+        Some(FeatureKind::Move { rotate_about, .. }) => rotate_about.as_ref(),
+        _ => None,
+    }
 }
 
 /// The construction axis `about` names, by its name or id or as saved.

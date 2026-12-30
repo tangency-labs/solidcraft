@@ -889,7 +889,7 @@ fn bodies_of_two_components_turned_together_all_follow_the_construction_axis() {
     let mut s = bar_and_hinge();
     run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
     run(&mut s, "solid.box", json!({"length": 10, "width": 6, "height": 4, "body_name": "Block"}));
-    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [60, 0, 0], "axis": [0, 0, 1], "angle": "90 deg"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [60, 0, 0], "axis": [1, 0, 0], "angle": "90 deg"}));
     run(&mut s, "component.activate", json!({"component": "root"}));
     let turn = json!({"bodies": ["Bar", "Block"], "origin": [20, 0, 0], "axis": [0, 0, 1], "angle": "180 deg", "about": {"axis": "Hinge"}});
     let reply = run(&mut s, "solid.move", turn);
@@ -900,6 +900,64 @@ fn bodies_of_two_components_turned_together_all_follow_the_construction_axis() {
     let further = |(min, max): (Vec3, Vec3)| (min + Vec3::new(30.0, 0.0, 0.0), max + Vec3::new(30.0, 0.0, 0.0));
     assert!(same_box(world_box(&s, "Bar"), further(bar)), "{:?} from {bar:?}", world_box(&s, "Bar"));
     assert!(same_box(world_box(&s, "Block"), further(block)), "{:?} from {block:?}", world_box(&s, "Block"));
+}
+
+#[test]
+fn a_turn_about_a_construction_axis_is_made_again_when_the_part_it_turns_is_moved() {
+    // `Block`, x 0 to 10 in a part, half a turn about the design's own axis at x = 20: x 30 to 40.
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "construct.axis.two_points", json!({"a": {"point": [20, 0, 0]}, "b": {"point": [20, 0, 10]}, "name": "Post"}));
+    let turn = json!({"bodies": ["Block"], "origin": [20, 0, 0], "axis": [0, 0, 1], "angle": "180 deg", "about": {"axis": "Post"}});
+    run(&mut s, "solid.move", turn);
+    let b = world_box(&s, "Block");
+    assert!(same_box(b, (Vec3::new(30.0, -10.0, 0.0), Vec3::new(40.0, 0.0, 10.0))), "{b:?}");
+    // The part 5 mm along X: x 5 to 15 before the turn, so 25 to 35 after it.
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [5, 0, 0]}));
+    let by_hand = (Vec3::new(25.0, -10.0, 0.0), Vec3::new(35.0, 0.0, 10.0));
+    let live = world_box(&s, "Block");
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let opened = world_box(&reopened, "Block");
+    assert!(same_box(live, by_hand) && same_box(opened, by_hand), "live {live:?}, opened again {opened:?}");
+    // A turn that also takes another axis along, about an axis of the part, 25 mm along X now and
+    // 32 once the part has moved 7 mm: the lid, x 0 to 10, goes to 40 to 50 and then to 54 to 64.
+    run(&mut s, "component.activate", json!({"component": "Part"}));
+    run(&mut s, "construct.axis.two_points", json!({"a": {"point": [20, 0, 0]}, "b": {"point": [20, 0, 10]}, "name": "Pin"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Lid"}));
+    let turn = json!({"bodies": ["Lid"], "origin": [25, 0, 0], "axis": [0, 0, 1], "angle": "180 deg", "about": {"axis": "Pin"}, "carry": ["Post"]});
+    run(&mut s, "solid.move", turn);
+    let b = world_box(&s, "Lid");
+    assert!(same_box(b, (Vec3::new(40.0, -10.0, 0.0), Vec3::new(50.0, 0.0, 10.0))), "{b:?}");
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [7, 0, 0]}));
+    let b = world_box(&s, "Lid");
+    assert!(same_box(b, (Vec3::new(54.0, -10.0, 0.0), Vec3::new(64.0, 0.0, 10.0))), "{b:?}");
+}
+
+#[test]
+fn the_angle_of_a_turn_can_be_edited_while_its_construction_axis_is_not_there() {
+    let mut s = bar_and_hinge();
+    let hinge = s.doc.find_feature("Hinge").unwrap().id;
+    let turn = |angle: &str, about: Value| json!({"bodies": ["Bar"], "axis": [0, 0, 1], "origin": [20, 0, 0], "angle": angle, "about": about});
+    let id = run(&mut s, "solid.move", turn("90 deg", json!({"axis": "Hinge"})))["feature"].as_u64().unwrap();
+    run(&mut s, "timeline.suppress", json!({"feature": hinge, "suppressed": true}));
+    let saved = json!({"type": "axis", "feature": hinge});
+    let edit = json!({"feature": id, "command": "solid.move", "params": turn("180 deg", saved.clone()), "world": true});
+    run(&mut s, "timeline.redefine", edit);
+    // The bar, x 6 to 10 and y 4 to 44, half a turn about x = 20.
+    let b = world_box(&s, "Bar");
+    assert!(same_box(b, (Vec3::new(30.0, -44.0, 0.0), Vec3::new(34.0, -4.0, 5.0))), "{b:?}");
+    // It follows the axis again once that is back.
+    run(&mut s, "timeline.suppress", json!({"feature": hinge, "suppressed": false}));
+    run(&mut s, "parameters.change", json!({"name": "off", "expression": "35 mm"}));
+    let b = world_box(&s, "Bar");
+    assert!(same_box(b, (Vec3::new(60.0, -44.0, 0.0), Vec3::new(64.0, -4.0, 5.0))), "{b:?}");
+    // A new turn about an axis that is not there is refused.
+    run(&mut s, "timeline.suppress", json!({"feature": hinge, "suppressed": true}));
+    let e = s.execute("solid.move", &turn("10 deg", saved)).unwrap_err().to_string();
+    assert!(e.contains("`about`") && e.contains("Hinge"), "{e}");
 }
 
 #[test]
