@@ -896,8 +896,9 @@ fn the_preview_of_a_weld_is_built_on_the_designs_own_kernel() {
     use solidcraft_engine::kernel::held_kernel::WorkKernel;
     for (runs_on, builds) in [(RunsOn::default(), true), (RunsOn::only(WorkKernel::only(Arc::new(solidcraft_kernel_probe::ProbeKernel))), false)] {
         let mut app = app();
-        let picks = tee(&mut app, 0);
+        // first: the plates are the design's kernel's too, since a body of solidcore's stays with it
         Arc::make_mut(&mut app.session.doc).runs_on = runs_on;
+        let picks = tee(&mut app, 0);
         let mut d = Dialog::for_command(&app, "weld.create").unwrap();
         d.inputs[0].items = picks;
         follow_picks(&mut app, &mut d);
