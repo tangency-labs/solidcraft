@@ -1,0 +1,1 @@
+boolean: a join measures nearly touching curved faces exactly, so two pieces within the tolerance of each other, a ball by a post, are kept as separate bodies that touch (#23814)

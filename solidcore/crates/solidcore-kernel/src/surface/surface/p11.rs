@@ -105,7 +105,8 @@ use crate::surface::plane::Plane;
 use crate::surface::surface_cache::p1::{BezierPatch, SurfaceCache};
 
 use super::p1::{
-    is_node_valid, surface_to_evaluate, CsGlobalSolver, SsiNormalizeEnfo, SspIntersectEnfo,
+    is_node_valid, surface_to_evaluate, CsGlobalSolver, NormalizeJacobian, SsiNormalizeEnfo,
+    SspIntersectEnfo,
 };
 use super::p2::{cs_are_perpen_disjoint_in, intersect_and_split, original_surface, set_up_breaks};
 use super::p5::{cs_identical_solutions_in, DropPointOptions};
@@ -175,7 +176,8 @@ fn intersect_srf_bndry_crv(
 /// `SmSurface::LocalSurfaceSolve(domain, other, other_domain, op, tol, NULL, vectors,
 /// uv, other_uv, found, solution)` (unit `surface.surface_p3`; not overridden, and
 /// its distance tolerance is unused): `[u, v, other u, other v]` and the solution
-/// value; `None` when not found. `opt_vectors` empty is upstream's `NULL`.
+/// value; `None` when not found. `opt_vectors` empty is upstream's `NULL`. `jacobian` is
+/// the equations' Jacobian entry ([`NormalizeJacobian`]).
 #[allow(clippy::too_many_arguments)]
 fn local_surface_solve(
     k: &Kernel,
@@ -187,8 +189,9 @@ fn local_surface_solve(
     opt_vectors: &[Vec3],
     uv: Point2,
     other_uv: Point2,
+    jacobian: NormalizeJacobian,
 ) -> Result<Option<([f64; 4], f64)>> {
-    let found = surface.local_surface_solve(
+    let found = surface.local_surface_solve_with(
         k,
         uv_domain,
         other,
@@ -197,6 +200,7 @@ fn local_surface_solve(
         opt_vectors,
         uv,
         other_uv,
+        jacobian,
     )?;
     Ok(found.map(|s| ([s.uv.x, s.uv.y, s.other_uv.x, s.other_uv.y], s.distance)))
 }
@@ -714,6 +718,9 @@ impl Surface {
                     &[],
                     uv,
                     uv_other,
+                    // SMLib's entry: the tangent refinement is built on a solve that stops
+                    // short of the tangent point (NormalizeJacobian)
+                    NormalizeJacobian::UpstreamU2,
                 )?;
                 // (SER: checked)
                 let p1 = self.evaluate_point(k, uv)?;
@@ -816,6 +823,8 @@ impl Surface {
                             &[],
                             uv,
                             uv_other,
+                            // SMLib's entry, as for the refinement above (NormalizeJacobian)
+                            NormalizeJacobian::UpstreamU2,
                         )?;
                         if let Some((x, _)) = sol {
                             // get the Surf1Point/Surf2Point gap size (SER: checked)
@@ -1664,6 +1673,7 @@ impl<'t, O: SolutionObject + 't> SsGlobalSolver<'t, '_, O> {
             &self.base.opt_vectors,
             uv_guess1,
             uv_guess2,
+            NormalizeJacobian::Derivative,
         )?;
         // Have to check for normalized answers here
         if let Some((x, _)) = found {
