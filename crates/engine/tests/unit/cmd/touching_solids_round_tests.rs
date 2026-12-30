@@ -343,6 +343,38 @@ fn an_edge_two_stitched_halves_share_is_blended_on_both() {
     assert!(said.contains("2 solids of the body touch along the edge") && !said.contains("where 2 edges meet"), "{said}");
 }
 
+/// Builds before sewed both halves as one, and the edges along their common rim then lay between a face
+/// of the one and a face of the other. A round saved on an edge of such a name is found on the rim, not
+/// on the edge of one of those faces that runs the same way, and it is made on both halves.
+#[test]
+fn a_round_saved_on_an_edge_between_two_solids_is_found_on_their_rim() {
+    let rim = [15.0, 15.0, 20.0];
+    let mut s = crate::session();
+    block(&mut s, "P", ([0.0; 3], [40.0, 30.0, 20.0]));
+    run(&mut s, "solid.split_body", json!({"body": "P", "plane": {"origin": [20, 15, 10], "normal": [1.0, 0.2, 0.5]}}));
+    sew(&mut s, &["P", "P (1)"], 12);
+    let edges = run(&mut s, "model.edges", json!({"body": "Sewn"}));
+    let at_rim: Vec<Vec<String>> = (edges["edges"].as_array().unwrap().iter())
+        .filter(|e| (0..3).all(|k| (e["mid"][k].as_f64().unwrap() - rim[k]).abs() < 1e-6))
+        .map(|e| e["name"].as_str().unwrap().split('|').map(String::from).collect())
+        .collect();
+    let [one, other] = at_rim.as_slice() else { panic!("{at_rim:?}") };
+    assert!(one.len() == 2 && other.len() == 2, "{at_rim:?}");
+    round(&mut s, rim, 1.5);
+    let want = run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    let blend = s.doc.features.last().unwrap().id;
+    for a in one {
+        for b in other {
+            let mut name = [a.as_str(), b.as_str()];
+            name.sort_unstable();
+            let name = name.join("|");
+            s.doc.feature_mut(blend).unwrap().edge_names = vec![name.clone()];
+            run(&mut s, "timeline.compute_all", json!({}));
+            assert_volume(&mut s, want, &name);
+        }
+    }
+}
+
 /// The same where the round is too large for one of the halves only: the message says that another
 /// solid takes it, and splitting, rounding that one and joining them gives the body it says.
 #[test]

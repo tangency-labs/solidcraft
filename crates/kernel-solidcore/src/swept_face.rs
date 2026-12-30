@@ -237,7 +237,9 @@ pub(crate) fn solids_apart(solids: &[Body], changed: &BTreeSet<usize>) -> Result
 
 /// Whether the solids `a` and `b` share no space, though they may touch. Where the test of their
 /// faces does not decide (walls that lie on each other along a slanted cut), their booleans are
-/// asked: nothing is in both, and `a` less `b` holds as much as `a`. `false` where neither tells.
+/// asked: nothing is in both, `a` less `b` holds as much as `a`, and `b` less `a` as much as `b`. Two
+/// of these must say so and none otherwise; the third is asked only where one of the first two is
+/// refused. `false` where they don't tell.
 ///
 /// # Errors
 /// A stop.
@@ -249,13 +251,22 @@ fn share_no_space(a: &Body, b: &Body) -> Result<bool> {
     if let Some(apart) = apart {
         return Ok(apart);
     }
-    if !matches!(unless_stopped(crate::boolean(a, b, BoolOp::Intersect))?, Some(None)) {
-        return Ok(false);
-    }
-    let Some(Some(left)) = unless_stopped(crate::boolean(a, b, BoolOp::Cut))? else { return Ok(false) };
+    // each `None` where it is refused
+    let nothing_in_both = unless_stopped(crate::boolean(a, b, BoolOp::Intersect))?.map(|both| both.is_none());
     let volume = |b: &Body| unless_stopped(b.measured_volume());
-    let (Some(whole), Some(left)) = (volume(a)?, volume(&left)?) else { return Ok(false) };
-    Ok((whole - left).abs() <= SWEPT_SHARE * whole)
+    let kept_whole = |a: &Body, b: &Body| -> Result<Option<bool>> {
+        let Some(left) = unless_stopped(crate::boolean(a, b, BoolOp::Cut))? else { return Ok(None) };
+        let Some(left) = left else { return Ok(Some(false)) };
+        Ok(volume(a)?.zip(volume(&left)?).map(|(whole, left)| (whole - left).abs() <= SWEPT_SHARE * whole))
+    };
+    let mut said = vec![nothing_in_both];
+    if nothing_in_both != Some(false) {
+        said.push(kept_whole(a, b)?);
+    }
+    if said.contains(&None) && !said.contains(&Some(false)) {
+        said.push(kept_whole(b, a)?);
+    }
+    Ok(!said.contains(&Some(false)) && said.iter().flatten().count() >= 2)
 }
 
 /// The body with its flat face moved by `along`, where the kernel refused the move because an edge

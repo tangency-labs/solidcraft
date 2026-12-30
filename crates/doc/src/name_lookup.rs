@@ -248,6 +248,9 @@ fn locate_edge_for(b: &ModelBody, name: &str, near: Vec3, line_only: bool) -> Re
     let numbered = wanted.len() != name.len();
     let gone = || formerly_numbered_edge(b, name, near)?.map(at_pick).ok_or_else(|| format!("edge `{name}` no longer exists"));
     let Some((_, cands)) = best else {
+        if let Some((i, on)) = edge_of_touching_solids(b, &faces, wanted, near, numbered) {
+            return exact(i, on);
+        }
         if let Some(hit) = recover_numbered_sphere_edge(b, &faces, wanted, near) {
             return hit;
         }
@@ -296,6 +299,43 @@ fn locate_edge_for(b: &ModelBody, name: &str, near: Vec3, line_only: bool) -> Re
             .or_else(|| resuffixed_edge(b, lookup.faces(), &faces, wanted, near, false, line_only).map(resuffixed))
             .or_else(|| numbered.then(|| retied_piece(b, &faces, &edges.names, &cands, wanted, near)).flatten().map(|i| Ok(at_pick(i))))
             .unwrap_or_else(|| Err(format!("edge `{name}` is no longer one edge"))),
+    }
+}
+
+/// The edge two solids of `b` share to look at that `wanted` (without its number) names by a face of
+/// one of them and a face of the other, and whether `near` lies on it. Builds before sewed such
+/// solids as one (#43775), and the edges along their common rim then lay between faces of both. Each
+/// solid has an edge of its own there now, one on the other, so either is the place that was meant,
+/// and a blend of it is made on both. Of several such edges it is the one `near` lies on, as it is
+/// for a name that was `numbered`. Asked only where no edge's faces answer to the name.
+fn edge_of_touching_solids(b: &ModelBody, faces: &Names, wanted: &str, near: Vec3, numbered: bool) -> Option<(usize, bool)> {
+    if b.body.is_mesh() || b.body.material_region_count() < 2 {
+        return None;
+    }
+    let topology = b.body.topology();
+    // the edges of the faces that answer to `x` exactly
+    let edges_at = |x: &str| -> Vec<usize> {
+        let named = |f: u32| crate::history_names::matches(faces, f as usize, x).is_some_and(exactly);
+        (0..topology.edge_count()).filter(|i| topology.edge_face_pair(*i).is_some_and(|pair| pair.into_iter().any(named))).collect()
+    };
+    let mut shared: Vec<usize> = Vec::new();
+    for (x, y) in face_splits(wanted) {
+        let of_y = edges_at(y);
+        for i in edges_at(x) {
+            let on_it = |j: &usize| solidcraft_kernel::edges_of_touching_solids(&b.body, &[i, *j]).unwrap_or(false);
+            if !shared.contains(&i) && of_y.iter().any(on_it) {
+                shared.push(i);
+            }
+        }
+    }
+    let lies_on = |i: usize| LookupEdges::of(b).near(i, near).unwrap_or(false);
+    match shared.as_slice() {
+        [] => None,
+        [i] => Some((*i, lies_on(*i))).filter(|(_, on)| *on || !numbered),
+        _ => {
+            let mut at = shared.iter().copied().filter(|i| lies_on(*i));
+            at.next().filter(|_| at.next().is_none()).map(|i| (i, true))
+        }
     }
 }
 
