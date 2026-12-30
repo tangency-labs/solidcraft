@@ -1345,7 +1345,7 @@ mod tests {
     /// same, and a new weld takes its standard, not theirs.
     #[test]
     fn a_chosen_standard_opens_the_same_with_other_preferences() {
-        let mut h = iso_design();
+        let mut h = design();
         h.app.run("document.standards", json!({"standard": "asme"})).unwrap();
         let path = h.dir.join("chosen.sc");
         h.app.run("file.save", json!({"path": path})).unwrap();
