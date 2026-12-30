@@ -618,7 +618,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
             object(
                 json!({
                     "path": string("Output file"),
-                    "format": {"type": "string", "enum": ["step", "stp", "iges", "igs", "3mf", "3mf-tagged", "stl", "stla", "obj", "osd", "glb", "usd", "usda", "usdc", "usdz", "3dm", "urdf", "mjcf", "sdf"]},
+                    "format": {"type": "string", "enum": ["step", "stp", "iges", "igs", "3mf", "3mf-tagged", "stl", "stla", "obj", "osd", "glb", "usd", "usda", "usdc", "usdz", "3dm", "urdf", "mjcf", "sdf", "scad"]},
                     "bodies": {"type": "array", "items": {"type": "string"}, "description": "Body names (default: all; not with urdf or mjcf)"},
                     "writer": {"type": "string", "enum": ["solidcraft", "cadmpeg"], "description": "STEP and IGES only: SolidCraft's own writer (default), or cadmpeg's, which writes STEP AP242 with the components and colours but no solid names, and IGES 5.3 with each body where the design shows it; refused for other formats"},
                     "quality": {"type": "string", "enum": ["standard", "fine", "finest"], "description": "stl, stla, obj, osd, 3mf, glb, usd, 3dm, urdf and sdf: how closely the mesh follows curved faces, a chord tolerance of 2e-4, 5e-5 or 1e-5 of each body's size (default standard)"},
@@ -628,6 +628,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                     "place_meshes": {"type": "boolean", "description": "urdf: write the meshes where mesh_prefix points, making its folder (default false: next to the .urdf)"},
                     "effort": {"type": "number", "description": "urdf: effort limit for joints with none saved, N or N m (default 1000)"},
                     "velocity": {"type": "number", "description": "urdf: velocity limit for joints with none saved, m/s or rad/s (default 10)"},
+                    "face_ids": {"type": "boolean", "description": "glb: true gives every vertex the number of the B-rep face it is on, as the attribute _FACE_ID (0-based, as 3mf-tagged numbers them); refused for other formats (default false)"},
                     "hierarchy": {"type": "boolean", "description": "glb: false writes every body flat under the root in world coordinates, as SolidCraft 0.40 did (default true: a named node per occurrence)"},
                     "instance_suffix": {"type": "boolean", "description": "step: false omits the :1, :2 occurrence index suffix on exported STEP assembly occurrence names to preserve clean base names (default true: keep :n suffixes)"},
                     "sketch_curves": {"anyOf": [{"type": "boolean"}, {"type": "string"}, {"type": "array", "items": {"anyOf": [{"type": "string"}, {"type": "integer", "minimum": 0}]}}], "description": "step and iges, SolidCraft's own writer: also write the curves of sketches, each sketch one named set at its place in the assembly: true for every sketch the view shows, or one sketch by name or a list of them by name or id, shown or not (default false). A design with no bodies then exports too"},
@@ -2748,6 +2749,7 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Map<String, Value>) -> Result<V
                     "place_meshes",
                     "effort",
                     "velocity",
+                    "face_ids",
                     "hierarchy",
                     "instance_suffix",
                     "sketch_curves",
@@ -3183,6 +3185,7 @@ fn batch_step(step: &Value) -> Result<(String, Value, Option<Narrow>), String> {
                     "place_meshes",
                     "effort",
                     "velocity",
+                    "face_ids",
                     "hierarchy",
                     "instance_suffix",
                     "sketch_curves",

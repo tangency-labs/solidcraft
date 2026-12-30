@@ -750,7 +750,14 @@ fn sides_in_turns_leave_shared_vertex_refusals_unchanged() {
         };
         for sides in [[Side::Concave, Side::Convex], [Side::Convex, Side::Concave]] {
             for alone in [false, true] {
-                let made = sides_in_turns(&body, asked, BlendOptions::default(), sides, alone);
+                let made = sides_in_turns(
+                    &body,
+                    asked,
+                    BlendOptions::default(),
+                    sides,
+                    alone,
+                    OntoEarlier::Allowed,
+                );
                 assert!(made.unwrap().is_none());
             }
         }
@@ -813,7 +820,8 @@ fn concave_first_sides_in_turns_refuses_when_convex_turn_touches_concave_round()
         low_asked,
         opts,
         [Side::Concave, Side::Convex],
-        true
+        true,
+        OntoEarlier::Allowed
     )
     .unwrap()
     .is_none());
@@ -825,7 +833,8 @@ fn concave_first_sides_in_turns_refuses_when_convex_turn_touches_concave_round()
         low_asked,
         opts,
         [Side::Convex, Side::Concave],
-        true
+        true,
+        OntoEarlier::Allowed
     )
     .unwrap()
     .is_some());
@@ -856,7 +865,8 @@ fn concave_first_sides_in_turns_refuses_when_convex_turn_touches_concave_round()
         tall_asked,
         opts,
         [Side::Concave, Side::Convex],
-        true
+        true,
+        OntoEarlier::Allowed
     )
     .unwrap()
     .is_some());
@@ -865,7 +875,8 @@ fn concave_first_sides_in_turns_refuses_when_convex_turn_touches_concave_round()
         tall_asked,
         opts,
         [Side::Convex, Side::Concave],
-        true
+        true,
+        OntoEarlier::Allowed
     )
     .unwrap()
     .is_some());
@@ -977,9 +988,12 @@ fn an_edge_left_on_a_crease_is_seen_and_a_rounded_one_is_not() {
     for r in [0.5, 1.0] {
         let out = part.copy().unwrap();
         blend(&out, Blend::Round, &[top], &[r], &[], Corners::Filled).unwrap();
-        assert!(left_sharp(&part, &[foot], &out).unwrap(), "{r}");
-        assert!(left_sharp(&part, &[top, foot], &out).unwrap(), "{r}");
-        assert!(!left_sharp(&part, &[top], &out).unwrap(), "{r}");
+        assert!(left_sharp(&part, &[foot], &out).unwrap().is_some(), "{r}");
+        assert!(
+            left_sharp(&part, &[top, foot], &out).unwrap().is_some(),
+            "{r}"
+        );
+        assert!(left_sharp(&part, &[top], &out).unwrap().is_none(), "{r}");
     }
 }
 
@@ -1077,6 +1091,35 @@ fn a_refused_attempt_leaves_no_narrow_width_for_the_retry_that_builds() {
         width < asked && (asked - 1.5).abs() < 1e-9,
         "{width} of {asked}"
     );
+}
+
+/// A box's top front edge, from (0, 0, 10) to (20, 0, 10), against another box with an edge
+/// from (10, -5, 10) to (10, 5, 10): the two cross at each other's middle, and neither runs
+/// along the other. Against the box itself the edge is named, by its place among those asked.
+#[test]
+fn an_edge_crossing_a_picked_edge_at_its_middle_does_not_leave_it_sharp() {
+    let part = crate::make_box([0.0; 3], [20.0, 10.0, 10.0]).unwrap();
+    let across = crate::make_box([10.0, -5.0, 5.0], [20.0, 10.0, 5.0]).unwrap();
+    let [back, front] = [10.0, 0.0].map(|y| {
+        measure_body("box_edge", &part, |k, b| {
+            let q = Vec3::new(5.0, y, 10.0);
+            for (i, e) in b.edge_list().to_vec().into_iter().enumerate() {
+                if runs_through(k, b, e, (q, 1e-6))? {
+                    return Ok(Ok::<_, Error>(Some(i)));
+                }
+            }
+            Ok(Ok(None))
+        })
+        .unwrap()
+        .unwrap()
+        .unwrap()
+    });
+    assert_eq!(left_sharp(&part, &[front], &across).unwrap(), None);
+    assert_eq!(
+        left_sharp(&part, &[back, front], &part.copy().unwrap()).unwrap(),
+        Some(0)
+    );
+    assert_eq!(left_sharp(&part, &[front], &part).unwrap(), Some(0));
 }
 
 /// Another call's edit of the body right after the picks' places were read, before the rims are
@@ -1318,4 +1361,95 @@ fn an_inconclusive_run_out_probe_leaves_the_session_its_turn_unless_stopped() {
         run_out_if_planned(Err(Error::ChangedMeanwhile), unused),
         Err(Error::ChangedMeanwhile)
     ));
+}
+
+/// #42324: a curvature round is not tried a second time with the vertices of smooth touching
+/// edges set apart, as chamfers are not. The second try is only for rounds.
+///
+/// The pipe foot touching the circle under a dome is a chain that `touches_smooth_edges` finds.
+/// Its curvature round is refused, and the second pass is not run. Without the skip, the
+/// second pass would run once and still leave the round refused.
+#[test]
+fn curvature_rounds_skip_the_touches_apart_second_try() {
+    use crate::affine::{rotation, then, translation};
+    use crate::boolean::boolean;
+    use crate::{make_cylinder, make_sphere, BooleanOp};
+    use solidcore::query::api_queries::edge_closest_point;
+    use solidcore::Vec3;
+
+    assert!(Section::Chamfer {
+        sizes: &[],
+        along: &[]
+    }
+    .skips_touches_apart());
+    assert!(Section::Curvature(&[1.0]).skips_touches_apart());
+    for (what, section) in [
+        ("round", Section::Round(&[1.0])),
+        ("chord", Section::Chord(&[1.0])),
+        ("variable", Section::Variable(1.0)),
+        (
+            "conic",
+            Section::Conic {
+                sizes: &[],
+                along: &[],
+            },
+        ),
+    ] {
+        assert!(!section.skips_touches_apart(), "{what}");
+    }
+
+    crate::session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied())
+        .unwrap();
+    let wall = make_cylinder([0.0; 3], 20.0, 30.0).unwrap();
+    let ball = make_sphere([0.0, 0.0, 30.0], 20.0).unwrap();
+    let tank = boolean(wall, ball, BooleanOp::Union).unwrap().unwrap();
+    let pipe = make_cylinder([0.0; 3], 5.0, 59.0).unwrap();
+    let along = then(
+        &rotation([0.0; 3], [0.0, 1.0, 0.0], std::f64::consts::FRAC_PI_2).unwrap(),
+        &translation([0.0, 0.0, 35.0]).unwrap(),
+    )
+    .unwrap();
+    pipe.transform(&along).unwrap();
+    let part = boolean(tank, pipe, BooleanOp::Union).unwrap().unwrap();
+    // A point on the pipe foot, 2 radians from the pipe's highest point:
+    // y = 5 sin 2, z = 30 + 5 - 5 cos 2, x = sqrt(20^2 - y^2 - (z - 30)^2).
+    let point = Vec3::new(18.1436671644032, 4.546487134128409, 37.08073418273571);
+    let brep = part.copy().unwrap().into_inner();
+    let (edge, distance) = brep
+        .edge_list()
+        .iter()
+        .enumerate()
+        .map(|(i, &e)| {
+            let d = edge_closest_point(&Kernel::default(), &brep, e, point)
+                .unwrap()
+                .closest
+                .distance;
+            (i, d)
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .unwrap();
+    assert!(
+        distance < 1e-4,
+        "the foot edge is {distance} from the point"
+    );
+    let mut probe = part.copy().unwrap().into_inner();
+    assert!(touches_smooth_edges(
+        &Kernel::default(),
+        &mut probe,
+        &[brep.edge_list()[edge]],
+        SMOOTH_TOUCH_DEG,
+    )
+    .unwrap());
+    let _ = take_touches_apart_runs();
+    let refused = blend_with(
+        &part,
+        Blend::Curvature,
+        &[edge],
+        &[2.0],
+        &[],
+        Corners::Filled,
+        BlendOptions::default(),
+    );
+    assert!(refused.is_err(), "{refused:?}");
+    assert_eq!(take_touches_apart_runs(), 0);
 }

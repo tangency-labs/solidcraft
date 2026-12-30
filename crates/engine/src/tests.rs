@@ -1727,6 +1727,25 @@ fn run(s: &mut Session, id: &str, p: Value) -> Value {
     }
 }
 
+/// [`run`] for a Move or Scale whose `p` names each body once, with `bodies` then put in its
+/// feature's list. The commands refuse a body listed twice (#41338), but a design saved before they
+/// did can hold such a list, and is built by it.
+pub(crate) fn run_as_saved(s: &mut Session, id: &str, p: Value, bodies: &[&str]) -> Value {
+    use solidcraft_doc::{BodyName, FeatureKind};
+    let reply = run(s, id, p);
+    let feature = reply["feature"].as_u64().unwrap();
+    match s.doc_mut().feature_mut(feature).map(|f| &mut f.kind) {
+        Some(FeatureKind::Move { bodies: listed, .. } | FeatureKind::Scale { bodies: listed, .. }) => {
+            *listed = bodies.iter().map(|b| BodyName((*b).to_string())).collect();
+        }
+        other => panic!("{id} made {other:?}"),
+    }
+    s.refresh();
+    let error = s.model.result(feature).and_then(|r| r.error.clone());
+    assert!(error.is_none(), "{id} with {bodies:?}: {error:?}");
+    reply
+}
+
 fn volume(s: &mut Session) -> f64 {
     let m = run(s, "inspect.measure", json!({}));
     m["total"]["volume_mm3"].as_f64().unwrap()
@@ -3621,6 +3640,7 @@ mod fillet_keep_edges_saved;
 mod fillet_leaves_narrow_round_sharp_saved;
 mod fillet_of_a_taken_edge_saved;
 mod fillet_reduce_failed;
+mod fillet_rib_top_and_foot_saved;
 mod fillet_rim_touching_a_foot_saved;
 mod fillet_slit_past_a_stepped_wall_saved;
 mod fillet_thin_round_end_saved;
@@ -3743,6 +3763,7 @@ mod round_end_at_square_crease_saved;
 mod round_just_past_a_wall;
 mod round_names_settled;
 mod round_over_two_holes_saved;
+mod round_past_plate_saved;
 mod round_past_slanted_wall_saved;
 mod round_under_taller_wall_saved;
 mod rounded_boxes_join;
@@ -3750,6 +3771,7 @@ mod rounded_end_shell_saved;
 mod rounded_loft_face;
 mod rounds_at_chamfer_size_saved;
 mod rounds_in_turns_left_sharp_saved;
+mod scaled_ball_import_saved;
 mod seam_end_closed_saved;
 mod seam_point_follows_height_saved;
 mod sheet_takes_moved_end;
@@ -6654,7 +6676,7 @@ fn measure_part_offsets_follow_a_preview_with_both_moves_and_poses() {
     s.drag_preview = Some(DragPreview { design: s.doc.clone(), moves: [(outer, shift)].into() });
     s.pending_poses = Some(vec![solidcraft_doc::joints::PlacedPose { occurrence: outer, through: Vec::new(), inner, transform }]);
     let face = |x: i32| json!({"type":"face","body":"Plate","point":[x,0,0]});
-    let r = crate::cmd::measure_sel::measure_items(&s, &json!([face(10), face(14)])).unwrap();
+    let r = crate::cmd::measure_selections(&s, &json!([face(10), face(14)])).unwrap();
     let read = |v: &Value| serde_json::from_value::<Vec3>(v.clone()).unwrap();
     assert!(read(&r["delta"]).dist(Vec3::X * 4.) < 1e-9);
     assert!(read(&r["part_offsets"]["delta"]).dist(Vec3::Z * 4.) < 1e-9);
@@ -15741,6 +15763,55 @@ fn a_revolve_redefined_with_its_stored_to_point_on_a_curved_face_keeps_the_plane
     run(&mut s, "parameters.change", json!({"name": "A", "expression": "30 deg"}));
     let want = ring_turned(turn_to_wall(towards_y, 30.0)) + pin;
     assert!(rel(volume(&mut s), want) < 1e-6, "{} {want}", volume(&mut s));
+}
+
+/// A revolve To a cylinder that touches its axis keeps only the piece before the cylinder (#42580). The
+/// profile, x 0 to 10 and z -5 to 0, has a side on the axis Z. The cylinder, of radius 10 and taller, has its
+/// centre 10 from Z, 100° on from the profile, so at the angle t it runs out to 20 sin(t - 10°). It fills
+/// the profile's reach from t = 40° to 160°. Before it the revolve sweeps 40° of a disc of radius 10 less
+/// what the cylinder has of its last 30°: 5 (50 · 2π/9 - 200 (π/12 - √3/8)) = 5 (25√3 - 50π/9) mm³.
+/// Behind it the revolve leaves another piece, which has the axis too, and that is no contact with the start.
+#[test]
+fn a_revolve_to_a_cylinder_that_touches_its_axis_stops_before_it() {
+    let (_, towards_y) = revolve_reference_ring();
+    let side = if towards_y { 1.0 } else { -1.0 };
+    let at = |degrees: f64, r: f64, z: f64| {
+        let a = degrees.to_radians();
+        json!([r * a.det_cos(), side * r * a.det_sin(), z])
+    };
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "S"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0], [10, 5], [0, 5]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.cylinder", json!({"base": at(100.0, 10.0, -6.0), "radius": 10, "height": 7, "body_name": "Round"}));
+    let round = volume(&mut s);
+    let near = at(25.0, 20.0 * 15_f64.to_radians().det_sin(), -2.5);
+    run(&mut s, "solid.revolve", json!({"sketch": "S", "axis": "Z", "to": near, "operation": "new"}));
+    let made = volume(&mut s) - round;
+    let want = 5.0 * (25.0 * 3_f64.sqrt() - 50.0 * PI / 9.0);
+    assert!(rel(made, want) < 1e-6, "{made} {want}");
+}
+
+/// The profile starts inside the To cylinder, whose side holds the axis: nothing lies between them
+/// (#42580). The cylinder, of radius 45 about a line 45 from the axis at 41.5° from the profile, runs out
+/// to 90 cos(41.5°) = 67.416 along the profile. One 49.778 or 67.3 wide is inside it, one 67.5 wide
+/// reaches past it and is made. A point on the axis has no side, whatever its last digits say: taken as
+/// the profile's, it kept the revolve behind the cylinder, 166 219.1 mm³ for the narrowest.
+#[test]
+fn a_revolve_from_inside_a_cylinder_that_holds_its_axis_has_nothing_to_make() {
+    let base = [33.708_028_069_265_38, 29.812_226_412_692_11, -57.818];
+    let near = [55.851_686_885_445_89, -9.362_489_594_352_422, 17.182];
+    for (width, inside) in [(49.778, true), (67.3, true), (67.5, false)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"base": base, "axis": [0, 0, 1], "radius": 45, "height": 150, "body_name": "B"}));
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "S"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [width, 0], [width, 34.364], [0, 34.364]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        let made = s.execute("solid.revolve", &json!({"sketch": "S", "axis": "y", "to": near, "operation": "new"}));
+        let refused = made.err().map(|e| e.to_string());
+        assert_eq!(refused.is_some(), inside, "{width}: {refused:?}");
+        assert!(refused.is_none_or(|e| e.contains("nothing lies between the profile and the To object")), "{width}");
+    }
 }
 
 /// A redefine that sends the stored point back keeps the plane even when it also moves the axis

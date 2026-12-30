@@ -197,7 +197,7 @@ fn a_reference_is_a_sketchs_by_the_faces_it_names() {
 #[test]
 fn a_dimension_measures_a_sketchs_where_the_sketch_drew_its_ends() {
     let (mut doc, [diameter, from_origin, from_side]) = sketched();
-    let round = |name: &str| DimensionKind::Radial { edge: edge(name), diameter: true };
+    let round = |name: &str| DimensionKind::Radial { edge: edge(name), diameter: true, linear: None };
     let across = |a: &str, b: &str| {
         let [a, b] = [a, b].map(|name| ModelPoint::Body(corner(&[name])));
         DimensionKind::Linear { a, b, direction: LinearDirection::Horizontal, reading: Reading::Projected }
