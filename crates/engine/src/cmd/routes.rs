@@ -8,15 +8,19 @@
 use std::cell::OnceCell;
 use std::collections::HashMap;
 
-use serde_json::Value;
-use solidcraft_doc::routes::{AcceptedInstallation, AcceptedSpan, BranchStart, CableRoute, RouteAnchor, RouteBranch, RouteSection};
+use cad_geom::lean_geom::{GuideProfile, LeanWall, normal_share};
+use serde_json::{Value, json};
+use solidcraft_doc::routes::{AcceptedInstallation, AcceptedSpan, BranchStart, CableRoute, RouteAnchor, RouteBranch, RouteSection, RouteSupport};
 use solidcraft_geom::Vec3Geom;
+use solidcraft_kernel::{self as kernel, EdgeCurveKind, FaceSurface};
 
 use crate::params::{bad, unique_reference, vec3};
 use crate::schema::route_check::RouteAnchorParam;
+use crate::schema::route_check::RouteGuideParam;
 use crate::schema::routes::{
     RouteAcceptParams, RouteAccepted, RouteAcceptedListed, RouteAnchorBroken, RouteAnchorShown, RouteBodyParams, RouteBranchListed, RouteBranchParam,
-    RouteCreateParams, RouteCreated, RouteDeleteParams, RouteDeleted, RouteEditParams, RouteEdited, RouteListed, RouteSectionParam, RouteShown,
+    RouteCreateParams, RouteCreated, RouteDeleteParams, RouteDeleted, RouteEditParams, RouteEdited, RouteGuideReadParams, RouteGuideShown,
+    RouteGuided, RouteListed, RouteSectionParam, RouteShown, RouteSupportShown,
 };
 use crate::{Result, Session, Vec3};
 
@@ -30,17 +34,29 @@ pub(super) const CREATE_DOC: &str = "anchors: [{occurrence: id|name or occurrenc
      occurrence has several parent placements, give the full occurrence path. A rounded corner needs its own `radius`. A part under a linked source also keeps the source's \
      fingerprint, so a re-sourced link breaks the anchor instead of silently moving the point. A cable of a set length: lengths?: [mm, one a span] or cut_length?: mm (shared out over the spans as laid at the pose shown), with each anchor's direction?: [x,y,z] (the cable's world direction there, which turns with the part) and slides?: true (a ring or guide, not a tie; corners only); `route.check` then solves the shape the cable takes. A route with lengths passes through every anchor: `round` is refused with them. A flat cable (ribbon): section?: {kind: ribbon, width, thickness} (mm; no `od`, no \
      lengths), with each anchor's normal?: [x,y,z] (the ribbon's face normal there, world, turning with the part): its face is held \
-     at those anchors and along each rounded corner (flat around the bend without a normal), and twists evenly between them. \
-     One undo step";
+      at those anchors and along each rounded corner (flat around the bend without a normal), and twists evenly between them. \
+     guide?: {occurrence, point: [x,y,z] on the edge before rounding, along: [x,y,z] pointing over the edge, normal: [x,y,z] out of \
+     the support face, radius: mm} — the rounded corner the installed cable wraps (the guide `route.check` reads): solving, \
+     `route.accept` and the Cable body keep the cable around it as the parts move — pushed, never pulled. Needs `od` and \
+     `lengths` or `cut_length`; not with a ribbon `section`. One undo step";
 
 pub(super) const LIST_DOC: &str = "→ routes: [{route, name, od?, section?, from?, branches?, segment_length_mm?, conductor_length_mm?, anchors: [{state: at, anchor, occurrence: name, path, at: [x,y,z] world, radius?, round, direction?, slides, normal?} | \
-     {state: broken, anchor, reason: path|point|component|source|parent}]}]: every saved route, each anchor where it sits now or why it \
-     cannot be read, plus breakout parent/child links and per-branch and end-to-end conductor lengths. Use `path` as `occurrence` and `at` as `point` when reusing a listed anchor. Read-only";
+     {state: broken, anchor, reason: path|point|component|source|parent}], support?: {state: at, occurrence, path, at, along, normal, radius} | \
+     {state: broken, reason}}]: every saved route, each anchor where it sits now or why it cannot be read, its rounded \
+     support where it sits, plus breakout parent/child links and per-branch and end-to-end conductor lengths. Use `path` as `occurrence` and `at` as `point` when reusing a listed anchor. Read-only";
 
 pub(super) const EDIT_DOC: &str = "route: id|name; anchors?: [{occurrence, point, radius?, round?}…] (replace them all, \
      `route.create`'s form); from? ({route, anchor} to branch from a parent anchor, null to detach; omit to keep); a branch of this route stays with the place it starts from as anchors are added, taken out or reordered, and goes with that anchor when it is moved; an edit that takes it out, or makes it `round` or `slides`, is refused; name?; od? (null clears the diameter; omit to keep it); lengths? (null clears them; omit to keep \
-     them) or cut_length? (shared out over the spans as laid at the pose shown); section? (null clears it; omit to keep it) → \
+     them) or cut_length? (shared out over the spans as laid at the pose shown); section? (null clears it; omit to keep it); \
+     guide? (null clears the support; omit to keep it; changing it clears the acceptance) → \
      route (unchanged), name. One undo step";
+
+pub(super) const GUIDE_DOC: &str = "route: id|name; edge: [x,y,z] a world point within 0.001 mm of just one edge as shown. \
+     Pick an end arc or tangent edge of an outside quarter round to read its radius, or a sharp convex right angle with \
+     radius: mm for a virtual round (the part stays sharp). flip?: true swaps the two face directions, not the obstacle. \
+     The guide extends indefinitely along the edge. It does not set a minimum cable bend radius or check the part for \
+     interference: use `route.check` with `solved_against`. Needs the route's `od` and `lengths`. \
+     → route, name, guide: {occurrence, point, normal, along, radius}. Kept like `route.edit`'s `guide`. One undo step";
 
 pub(super) const BODY_DOC: &str = "route: id|name (a route with its od, or a ribbon section); name?, body_name? → the Cable \
 feature: the route's cable swept where the parts are placed, rebuilt as joints move them. A route with lengths lays the shape \
@@ -118,6 +134,12 @@ pub(super) fn saved_route<'a>(s: &'a Session, key: &Value, cmd: &str) -> Result<
 /// Read a saved anchor, naming the route, anchor index and break when that fails.
 pub(super) fn saved_anchor_at(t: &Session, route: &CableRoute, index: usize, anchor: &RouteAnchor, cmd: &str) -> Result<Vec3> {
     anchor_at(t, anchor, false).map_err(|broken| bad(cmd, format!("route `{}` anchor {index} is broken: {}", route.name, broken.word())))
+}
+
+/// Read a saved support, naming the route and the break when that fails: the same identity
+/// guard the listing, the acceptance and the Cable body read.
+pub(super) fn saved_support_at(t: &Session, route: &CableRoute, support: &RouteSupport, cmd: &str) -> Result<(Vec3, Vec3, Vec3)> {
+    support_at(t, support, false).map_err(|broken| bad(cmd, format!("route `{}`'s rounded guide is broken: {}", route.name, broken.word())))
 }
 
 /// The index in the design's routes of the route `p`'s `route` names (id or name).
@@ -248,7 +270,7 @@ fn make_anchor(s: &Session, given: &RouteAnchorParam, cmd: &str) -> Result<Route
 
 /// A direction carried through a placement: the matrix's turn alone, without its move.
 pub(super) fn turned(m: &solidcraft_doc::Mat, d: Vec3) -> Vec3 {
-    solidcraft_doc::apply_point(m, d) - solidcraft_doc::apply_point(m, Vec3::new(0.0, 0.0, 0.0))
+    solidcraft_doc::apply_vector(m, d)
 }
 
 /// A saved anchor's direction as a world direction at the shown placement, if it resolves.
@@ -590,16 +612,121 @@ pub(super) fn create(s: &mut Session, p: &Value) -> Result<Value> {
     let effective = combine_effective_anchors(s, from, &own_anchors, cmd)?;
     Bends::saved_effective(&effective, None, None, cmd)?;
     let section = params.section.map(|given| section_of(given, cmd)).transpose()?;
+    let guide = params.guide.map(|given| make_support(s, given, cmd)).transpose()?;
     let normals_given = params.anchors.iter().any(|anchor| anchor.normal.is_some());
     let given_lengths = (params.lengths.is_some() || params.cut_length.is_some()).then_some(&[][..]);
     section_inputs(section.as_ref(), od, given_lengths, normals_given, cmd)?;
     let lengths = cable_lengths(s, &effective, params.lengths, params.cut_length, cmd)?;
     shape_inputs(&flags(&effective), lengths.as_deref(), cmd)?;
+    guide_inputs(guide.as_ref(), section.as_ref(), od, lengths.as_deref(), cmd)?;
     let count = effective.len();
     let id = s.doc_mut().allocate_id()?;
     let name = params.name.clone().unwrap_or_else(|| super::free_name("Route", s.doc.cable_routes.iter().map(|route| route.name.as_str())));
-    s.doc_mut().cable_routes.push(CableRoute { id, name: name.clone(), anchors: own_anchors, from, od, lengths, section, accepted: None });
+    s.doc_mut().cable_routes.push(CableRoute {
+        id,
+        name: name.clone(),
+        anchors: own_anchors,
+        from,
+        od,
+        lengths,
+        section,
+        support: guide,
+        accepted: None,
+    });
     super::typed_reply(cmd, RouteCreated { route: id, name, anchors: count, param_warnings: Vec::new() })
+}
+
+/// A support as the design saves it, from `route.check`'s guide form: resolved to the part
+/// as shown, like an anchor — the exact placement, the point and directions in the
+/// occurrence's own frame, and the linked sources the support is made against.
+fn make_support(s: &Session, given: RouteGuideParam, cmd: &str) -> Result<RouteSupport> {
+    let occurrence = given.occurrence.as_ref().ok_or_else(|| bad(cmd, "a `guide` needs `occurrence` and `point`"))?;
+    let path = exact_anchor_path(s, occurrence, cmd)?;
+    let at = given.point.as_ref().and_then(vec3).ok_or_else(|| bad(cmd, "`point` must be [x, y, z], a world point"))?;
+    let unit = |field: &str, d: [f64; 3]| -> Result<Vec3> {
+        solidcraft_feature_route::shape::unit_direction(Vec3::new(d[0], d[1], d[2]))
+            .ok_or_else(|| bad(cmd, format!("a `guide`'s `{field}` must be [x, y, z] of some length")))
+    };
+    let along = unit("along", given.along.ok_or_else(|| bad(cmd, "a `guide` needs its `along`"))?)?;
+    let normal = unit("normal", given.normal.ok_or_else(|| bad(cmd, "a `guide` needs its `normal`"))?)?;
+    let radius = radius(given.radius, cmd, "a `guide`'s `radius`")?.unwrap_or(0.0);
+    if !radius.is_finite() || radius <= 0.0 || radius > 1e6 {
+        return Err(bad(cmd, "a `guide`'s `radius` must be above 0 and at most 1e6 mm"));
+    }
+    let (component, point, along, normal) = if path.is_empty() {
+        (0, at, along, normal)
+    } else {
+        let placement = s.shown_occurrence_placement(&path).map_err(|e| bad(cmd, e.to_string()))?;
+        let inverse = solidcraft_doc::mat_inverse(&placement.world)
+            .ok_or_else(|| bad(cmd, "cannot convert the `guide` into the occurrence's local coordinates"))?;
+        let point = Some(solidcraft_doc::apply_point(&inverse, at))
+            .filter(|p| p.is_finite())
+            .ok_or_else(|| bad(cmd, "cannot convert the `guide` into the occurrence's local coordinates"))?;
+        (placement.component, point, turned(&inverse, along), turned(&inverse, normal))
+    };
+    let sources = s.doc.route_sources(&path);
+    if let Some(source) = sources.iter().find(|source| !source.is_known()) {
+        return Err(bad(
+            cmd,
+            format!(
+                "cannot verify the `guide`'s linked source and exact imported bodies (component {}): attach it to a local part, or update the link first",
+                source.link
+            ),
+        ));
+    }
+    Ok(RouteSupport { occurrence: path, component, point, along, normal, radius, sources })
+}
+
+/// What a route's guide asks of the rest: the support holds the solved shape, so the route
+/// needs its diameter and its lengths, and a ribbon (whose shape is not solved) takes none.
+fn guide_inputs(guide: Option<&RouteSupport>, section: Option<&RouteSection>, od: Option<f64>, lengths: Option<&[f64]>, cmd: &str) -> Result<()> {
+    let Some(_) = guide else { return Ok(()) };
+    if !od.is_some_and(|d| d.is_finite() && d > 0.0) {
+        return Err(bad(cmd, "a `guide` holds the centreline a cable radius off the surface: give the route its `od`"));
+    }
+    if lengths.is_none() {
+        return Err(bad(cmd, "a `guide` holds the solved shape: give the route `lengths` or `cut_length`"));
+    }
+    if section.is_some() {
+        return Err(bad(cmd, "a ribbon route's shape is not solved yet: leave `guide` out, or the `section` off"));
+    }
+    // The guide as the solve will build it: the directions' relationship and the radius are
+    // checked here, so nothing is saved that `route.check` and `route.accept` would refuse.
+    let Some(guide) = guide else { return Ok(()) };
+    GuideProfile::over_edge(guide.point, guide.along, guide.normal, guide.radius, od.unwrap_or(0.0) / 2.0)
+        .ok_or_else(|| bad(cmd, "a `guide`'s `along` must be perpendicular to its `normal`"))?;
+    Ok(())
+}
+
+/// A saved support's corner and directions in the world at the shown placement, or why it
+/// cannot be read.
+fn support_at(t: &Session, support: &RouteSupport, shown: bool) -> std::result::Result<(Vec3, Vec3, Vec3), Broken> {
+    if support.occurrence.is_empty() {
+        if support.component != 0 {
+            return Err(Broken::Component);
+        }
+        let ok = |p: Vec3| p.is_finite();
+        return match (ok(support.point), ok(support.along), ok(support.normal)) {
+            (true, true, true) => Ok((support.point, support.along, support.normal)),
+            _ => Err(Broken::Point),
+        };
+    }
+    let placement = if shown { t.shown_occurrence_placement(&support.occurrence) } else { t.occurrence_placement(&support.occurrence) }
+        .map_err(|_| Broken::Path)?;
+    if placement.component != support.component {
+        return Err(Broken::Component);
+    }
+    let sources = t.doc.route_sources(&support.occurrence);
+    if sources.iter().any(|source| !source.is_known()) || sources != support.sources {
+        return Err(Broken::Source);
+    }
+    let point = solidcraft_doc::apply_point(&placement.world, support.point);
+    let turned = |d: Vec3| turned(&placement.world, d);
+    let (along, normal) = (turned(support.along), turned(support.normal));
+    match (point.is_finite(), along.is_finite(), normal.is_finite()) {
+        (true, true, true) => Ok((point, along, normal)),
+        _ => Err(Broken::Point),
+    }
 }
 
 pub(super) fn list(s: &mut Session, _p: &Value) -> Result<Value> {
@@ -656,6 +783,21 @@ pub(super) fn list(s: &mut Session, _p: &Value) -> Result<Value> {
                 anchors,
                 lengths: route.lengths.clone(),
                 section: route.section.map(section_param),
+                support: route.support.as_ref().map(|support| match support_at(s, support, true) {
+                    Ok((at, along, normal)) => RouteSupportShown::At {
+                        occurrence: if support.occurrence.is_empty() {
+                            "root".to_string()
+                        } else {
+                            s.doc.occurrences.iter().find(|o| Some(&o.id) == support.occurrence.last()).map(|o| o.name.clone()).unwrap_or_default()
+                        },
+                        path: support.occurrence.clone(),
+                        at: [at.x, at.y, at.z],
+                        along: [along.x, along.y, along.z],
+                        normal: [normal.x, normal.y, normal.z],
+                        radius: support.radius,
+                    },
+                    Err(broken) => RouteSupportShown::Broken { reason: broken.reason() },
+                }),
                 accepted: route.accepted.as_ref().map(|accepted| RouteAcceptedListed {
                     spans: accepted.spans.len(),
                     length_mm: accepted.spans.iter().map(|span| span.length_mm).sum(),
@@ -677,9 +819,11 @@ pub(super) fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     let index = route_index(s, &key, cmd)?;
     // What the edit replaces, read before the params are moved: an acceptance answers the
     // anchors and lengths as they were.
-    let (re_anchored, re_lengthed) = (params.anchors.is_some(), params.lengths.is_some() || params.cut_length.is_some());
+    let re_anchored = params.anchors.is_some();
+    let re_lengthed = params.lengths.is_some() || params.cut_length.is_some();
     let od = params.od.map(|od| radius(od, cmd, "`od`")).transpose()?;
     let section = params.section.map(|given| given.map(|given| section_of(given, cmd)).transpose()).transpose()?;
+    let guide = params.guide.map(|given| given.map(|given| make_support(s, given, cmd)).transpose()).transpose()?;
     let normals_given = params.anchors.as_ref().is_some_and(|anchors| anchors.iter().any(|anchor| anchor.normal.is_some()));
     let route_id = s.doc.cable_routes[index].id;
     let route_name = s.doc.cable_routes[index].name.clone();
@@ -734,9 +878,12 @@ pub(super) fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     let section = section.unwrap_or(route.section);
     let od = od.unwrap_or(route.od);
     section_inputs(section.as_ref(), od, lengths.as_deref(), normals_given, cmd)?;
+    let guide = guide.unwrap_or_else(|| route.support.clone());
+    guide_inputs(guide.as_ref(), section.as_ref(), od, lengths.as_deref(), cmd)?;
     // An acceptance answers the route's anchors and lengths as they were: replacing either
-    // clears it (a name or diameter edit keeps it, and so does an edit that changes nothing).
-    let accepted = if re_anchored || re_lengthed || re_branched { None } else { route.accepted.clone() };
+    // clears it, and so does a changed support (the acceptance was solved against the old
+    // one). A name or diameter edit keeps it, and so does an edit that changes nothing.
+    let accepted = if re_anchored || re_lengthed || re_branched || guide != route.support { None } else { route.accepted.clone() };
     let updated = CableRoute {
         id: route.id,
         name: params.name.filter(|name| !name.trim().is_empty()).unwrap_or_else(|| route.name.clone()),
@@ -744,6 +891,7 @@ pub(super) fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         from: new_from,
         od,
         lengths,
+        support: guide,
         section,
         accepted,
     };
@@ -765,6 +913,172 @@ pub(super) fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     super::typed_reply(cmd, reply)
+}
+
+/// `route.guide`: read the rounded guide off an edge the parts have, and keep it the way
+/// `route.edit` keeps one given in full.
+pub(super) fn guide(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "route.guide";
+    let params: RouteGuideReadParams = crate::schema::read(cmd, p)?;
+    let key = params.route.ok_or_else(|| bad(cmd, "`route` must be an id or a name"))?;
+    let route = saved_route(s, &key, cmd)?;
+    let at = Vec3::from(params.edge);
+    if !at.is_finite() {
+        return Err(bad(cmd, "`edge` must be [x, y, z], a world point on the edge"));
+    }
+    if params.radius.is_some_and(|r| !(r > 0.0 && r <= 1e6)) {
+        return Err(bad(cmd, "`radius` must be above 0 and at most 1e6 mm"));
+    }
+    let state = s.model.state();
+    let hit = edge_hit(s, &state, at, cmd)?;
+    let guide = guide_of_hit(&hit, params.radius, params.flip.unwrap_or(false), cmd)?;
+    let reply = RouteGuided { route: route.id, name: route.name.clone(), guide };
+    s.execute(
+        "route.edit",
+        &json!({"route": reply.route, "guide": {"occurrence": hit.path, "point": reply.guide.point,
+            "along": reply.guide.along, "normal": reply.guide.normal, "radius": reply.guide.radius}}),
+    )?;
+    super::typed_reply(cmd, reply)
+}
+
+/// One exact edge and its closest point in the body's frame. The frame includes any body
+/// offset, even for a body of the root; the path alone does not recover it.
+struct EdgeHit<'a> {
+    occurrence: String,
+    path: Vec<u64>,
+    frame: solidcraft_doc::Mat,
+    body: &'a kernel::Body,
+    edge: usize,
+    local: Vec3,
+}
+
+fn edge_hit<'a>(s: &Session, state: &'a solidcraft_doc::ModelState, at: Vec3, cmd: &str) -> Result<EdgeHit<'a>> {
+    // World coordinates, not a screen pick: allow rounding to the nearest micron, not a
+    // fraction of the entire part. A second edge in that band makes the pick ambiguous.
+    const SNAP_MM: f64 = 1e-3;
+    let mut bodies = std::collections::HashMap::<u64, Vec<_>>::new();
+    for (body, owner) in state.bodies.iter().zip(s.doc.model_body_components(state)) {
+        if !body.body.is_mesh() {
+            bodies.entry(owner).or_default().push(body);
+        }
+    }
+    // A partial walk cannot establish uniqueness. Resolve each full path as shown, including
+    // pending moves and a joint drag, just as make_support will when saving the pick.
+    let placements = s.doc.all_placements_within(0).ok_or_else(|| bad(cmd, "too many placements to identify one edge"))?;
+    let mut hit = None;
+    for (component, path, _) in placements {
+        let Some(placed) = bodies.get(&component) else { continue };
+        let (occurrence, world) = if path.is_empty() {
+            ("root".to_string(), solidcraft_doc::IDENTITY)
+        } else {
+            let placement = s.shown_occurrence_placement(&path)?;
+            (placement.name, placement.world)
+        };
+        for model in placed {
+            let body = &model.body;
+            let frame = s.doc.placed_body_frame(model, &world);
+            let pick = solidcraft_doc::mat_inverse(&frame)
+                .map(|inverse| solidcraft_doc::apply_point(&inverse, at))
+                .filter(|p| p.is_finite())
+                .ok_or_else(|| bad(cmd, "cannot transform the pick into the body's frame"))?;
+            if let Ok((bounds, _)) = body.conservative_bounds()
+                && !bounds.inflated_outward(SNAP_MM).contains(pick)
+            {
+                continue;
+            }
+            for edge in 0..body.topology().edge_count() {
+                let Some(local) = kernel::edge_closest_point(body, edge, pick)? else { continue };
+                if local.dist(pick) > SNAP_MM {
+                    continue;
+                }
+                if hit.is_some() {
+                    return Err(bad(cmd, "more than one edge at the pick: pick a point along just one edge, away from vertices and other parts"));
+                }
+                hit = Some(EdgeHit { occurrence: occurrence.clone(), path: path.clone(), frame, body, edge, local });
+            }
+        }
+    }
+    hit.ok_or_else(|| bad(cmd, format!("no edge at [{}, {}, {}]: pick a point on an edge of a part", at.x, at.y, at.z)))
+}
+
+/// The guide an edge's faces make, in world mm at the pose shown: the corner's point, the face
+/// the cable leans on, the face beyond the corner and the radius. The corner's own maths lives
+/// in `GuideProfile` (solidcore); this reads the body's faces and asks it.
+fn guide_of_hit(hit: &EdgeHit<'_>, radius: Option<f64>, flip: bool, cmd: &str) -> Result<RouteGuideShown> {
+    use FaceSurface::{Cylinder, Plane};
+    let body = hit.body;
+    let unsupported = || bad(cmd, "pick a convex right angle or an end arc or tangent edge of an outside quarter round");
+    let faces = body.topology().edge_faces(hit.edge);
+    let &[a, b] = faces.as_slice() else { return Err(unsupported()) };
+    let kind = body.edge_curve_kind(hit.edge);
+    if a == b || !matches!(kind, EdgeCurveKind::Line | EdgeCurveKind::Circle { .. }) {
+        return Err(unsupported());
+    }
+    let (point, normal, along, radius) = match (kernel::face_surface(body, a), kernel::face_surface(body, b)) {
+        (Some(Plane { normal: n1, .. }), Some(Plane { normal: n2, .. })) if matches!(kind, EdgeCurveKind::Line) => {
+            let radius = radius.ok_or_else(|| bad(cmd, "a straight corner needs its `radius`, in mm"))?;
+            if kernel::query::Query::of(body).sharp_edge_side(hit.edge, 1e-5, body.tolerance()) != Some(true) {
+                return Err(unsupported());
+            }
+            (hit.local, n1.vec(), n2.vec(), radius)
+        }
+        (Some(Cylinder { .. }), Some(Plane { .. })) => rounded_guide(hit, a, radius, cmd)?,
+        (Some(Plane { .. }), Some(Cylinder { .. })) => rounded_guide(hit, b, radius, cmd)?,
+        _ => return Err(unsupported()),
+    };
+    let (normal, along) = if flip { (along, normal) } else { (normal, along) };
+    Ok(RouteGuideShown {
+        occurrence: hit.occurrence.clone(),
+        point: solidcraft_doc::apply_point(&hit.frame, point).into(),
+        normal: solidcraft_doc::apply_vector(&hit.frame, normal).into(),
+        along: solidcraft_doc::apply_vector(&hit.frame, along).into(),
+        radius,
+    })
+}
+
+/// A line common to a cylinder and a plane is not necessarily a tangent: a radial cut
+/// shares one too. The axis must be a radius behind both outward-facing planes.
+fn rounded_guide(hit: &EdgeHit<'_>, face: usize, given: Option<f64>, cmd: &str) -> Result<(Vec3, Vec3, Vec3, f64)> {
+    use kernel::pull_side::{NormalsPast, Pull};
+    let body = hit.body;
+    let unsupported = || bad(cmd, "the corner must be an outside quarter round tangent to two perpendicular flat faces");
+    let cylinder = kernel::exact_cylinder_face(body, face).filter(|c| !c.internal).ok_or_else(unsupported)?;
+    let (origin, axis, radius) = (cylinder.axis_point, cylinder.axis.vec(), cylinder.radius);
+    if given.is_some_and(|r| (r - radius).abs() > 1e-6 * radius.max(1.0)) {
+        return Err(bad(cmd, format!("the corner's own radius is {radius} mm: leave `radius` out")));
+    }
+    let mut flats = Vec::new();
+    for edge in kernel::face_edge_indices(body, face) {
+        if !matches!(body.edge_curve_kind(edge), EdgeCurveKind::Line) {
+            continue;
+        }
+        let neighbours = body.topology().edge_faces(edge);
+        let &[a, b] = neighbours.as_slice() else { return Err(unsupported()) };
+        let other = if a == face { b } else { a };
+        if flats.iter().any(|&(seen, _)| seen == other) {
+            continue;
+        }
+        let Some(FaceSurface::Plane { point, normal }) = kernel::face_surface(body, other) else { return Err(unsupported()) };
+        let normal = normal.vec();
+        let plane = LeanWall::Plane { point, normal };
+        if normal_share(axis, normal).abs() > 1e-9 || (plane.clearance(origin) + radius).abs() > body.tolerance().min(radius * 1e-6) {
+            return Err(unsupported());
+        }
+        flats.push((other, normal));
+    }
+    let &[(_, n1), (_, n2)] = flats.as_slice() else { return Err(unsupported()) };
+    // The two tangent lines alone also bound the complementary 270° arc. Prove that the
+    // entire trimmed face stays in the quarter facing both normals, even on split rims.
+    for direction in [n1, n2] {
+        let pull = Pull { origin, direction, on_plane: 0.0 };
+        let past = kernel::normals_past(body, &[face], &pull, std::f64::consts::FRAC_PI_2 + 1e-8)?;
+        if !matches!(past.as_slice(), [NormalsPast::Nowhere]) {
+            return Err(unsupported());
+        }
+    }
+    // As with a sharp corner, guide_inputs checks the two directions are perpendicular.
+    let point = GuideProfile::rounded_corner_point(origin, axis, radius, hit.local, n1, n2).ok_or_else(unsupported)?;
+    Ok((point, n1, n2, radius))
 }
 
 /// `route.accept`: solve the route's cable where the parts are placed now and keep that

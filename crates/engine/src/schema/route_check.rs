@@ -142,7 +142,7 @@ pub struct RouteGuideParam {
     pub radius: Option<f64>,
 }
 
-fn guide_radius_schema(_: &mut SchemaGenerator) -> Schema {
+pub(super) fn guide_radius_schema(_: &mut SchemaGenerator) -> Schema {
     schemars::json_schema!({"type": "number", "exclusiveMinimum": 0, "maximum": 1e6})
 }
 
