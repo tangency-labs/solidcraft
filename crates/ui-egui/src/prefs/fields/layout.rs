@@ -33,6 +33,10 @@ macro_rules! layout_preferences {
             /// features, so they are not shown twice. No effect with the History in the Browser, which
             /// has no Features folder. Off by default.
             browser_hide_features_folder: bool = false, PAGE_LAYOUT;
+            /// Collapse component occurrences made by a component pattern or same-component mirror
+            /// under their source placement in the Browser, showing the total count on that row
+            /// (#33375). On by default: turn off to list every copy row.
+            browser_hide_pattern_copies: bool = true, PAGE_LAYOUT;
             /// The Browser draws no Sketches folder (except while searching): the History lists the
             /// sketches, so they are not shown twice. Off by default: every component has its folder.
             browser_hide_sketches_folder: bool = false, PAGE_LAYOUT;

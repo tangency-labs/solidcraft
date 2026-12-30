@@ -39,6 +39,12 @@ pub(super) struct Model {
     pub planes: HashMap<u64, Vec<usize>>,
     pub features: HashMap<u64, Vec<usize>>,
     pub children: HashMap<u64, Vec<u64>>,
+    /// Active component-pattern and same-component mirror copies mapped to their root source
+    /// occurrence within the same parent component (#33375).
+    pub copy_sources: HashMap<u64, u64>,
+    /// Number of active pattern or same-component mirror copies collapsed under each source
+    /// occurrence (#33375).
+    pub source_copy_counts: HashMap<u64, usize>,
     placements: HashMap<Vec<u64>, Option<Arc<OccurrencePlacement>>>,
     /// Each placed body's placement path, by the body's world name (named on first use, on a
     /// worker for a large design).
@@ -117,6 +123,7 @@ impl Model {
         for (parent, ids) in &mut children {
             session.doc.sort_placements(*parent, ids);
         }
+        let (copy_sources, source_copy_counts) = pattern_copy_map(&session.doc);
         Self {
             doc: session.doc.clone(),
             state,
@@ -126,6 +133,8 @@ impl Model {
             planes,
             features,
             children,
+            copy_sources,
+            source_copy_counts,
             placements: HashMap::new(),
             body_paths: None,
             body_paths_job: None,
@@ -371,4 +380,73 @@ impl Model {
     pub fn body_paths_ready(&self) -> bool {
         self.body_paths.is_some()
     }
+}
+
+/// Map every active component-pattern copy and same-component mirror copy to its root source
+/// occurrence within the same parent component, and count how many copies collapse under each
+/// source occurrence (#33375).
+///
+/// Inactive (suppressed or rolled-back) pattern copies are skipped because `active_occurrences`
+/// already excludes them. Opposite-hand mirrors (`copy.component != source.component`) create a
+/// separate component definition with its own bodies and features, so they stay listed on their
+/// own Browser row. So does a copy put in a Browser group its source is not in: hidden, it would
+/// leave that group without it, or empty.
+pub(super) fn pattern_copy_map(doc: &Document) -> (HashMap<u64, u64>, HashMap<u64, usize>) {
+    let mut active_info: HashMap<u64, (u64, u64)> = HashMap::new();
+    for o in doc.active_occurrences() {
+        active_info.insert(o.id, (o.parent, o.component));
+    }
+    if active_info.is_empty() {
+        return (HashMap::new(), HashMap::new());
+    }
+
+    let mut direct: HashMap<u64, u64> = HashMap::new();
+    for (copy, seed) in doc.pattern_occurrence_seeds() {
+        if copy != seed
+            && let (Some(&(copy_parent, _)), Some(&(seed_parent, _))) = (active_info.get(&copy), active_info.get(&seed))
+            && copy_parent == seed_parent
+        {
+            direct.entry(copy).or_insert(seed);
+        }
+    }
+    for mirror in &doc.assembly.mirrors {
+        if mirror.occurrence != mirror.source
+            && let (Some(&(copy_parent, copy_comp)), Some(&(src_parent, src_comp))) =
+                (active_info.get(&mirror.occurrence), active_info.get(&mirror.source))
+            && copy_parent == src_parent
+            && copy_comp == src_comp
+        {
+            direct.entry(mirror.occurrence).or_insert(mirror.source);
+        }
+    }
+    if direct.is_empty() {
+        return (HashMap::new(), HashMap::new());
+    }
+
+    let mut groups = HashMap::new();
+    for group in doc.browser_groups.iter().filter(|g| g.folder == "components") {
+        groups.extend(group.item_keys().filter_map(|key| Some((key.parse::<u64>().ok()?, group.id))));
+    }
+
+    let mut copy_sources: HashMap<u64, u64> = HashMap::with_capacity(direct.len());
+    let mut source_copy_counts: HashMap<u64, usize> = HashMap::new();
+    for &copy in direct.keys() {
+        let mut curr = copy;
+        let mut visited = std::collections::HashSet::new();
+        visited.insert(curr);
+        let mut cycled = false;
+        while let Some(&next) = direct.get(&curr) {
+            if !visited.insert(next) {
+                cycled = true;
+                break;
+            }
+            curr = next;
+        }
+        let in_another_group = groups.get(&copy).is_some_and(|group| groups.get(&curr) != Some(group));
+        if !cycled && curr != copy && !in_another_group {
+            copy_sources.insert(copy, curr);
+            *source_copy_counts.entry(curr).or_insert(0) += 1;
+        }
+    }
+    (copy_sources, source_copy_counts)
 }
