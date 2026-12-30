@@ -91,6 +91,8 @@ fn measurable(sel: &Sel) -> bool {
         Sel::Edge { .. }
             | Sel::Face { .. }
             | Sel::CutFace { .. }
+            | Sel::CutEdge { .. }
+            | Sel::CutVertex { .. }
             | Sel::Vertex { .. }
             | Sel::SketchCurve { .. }
             | Sel::SketchPoint { .. }
@@ -166,7 +168,8 @@ fn start(app: &SolveApp, key: &Key) -> Option<std::sync::mpsc::Receiver<Option<V
 /// pieces of its rim is one edge: alone it measures as that circle, among others it counts once.
 /// `None`: nothing to show.
 fn measure(session: &solidcraft_engine::Session, selection: &[Sel]) -> Option<Value> {
-    let lengths = selection.iter().all(|s| matches!(s, Sel::Edge { .. } | Sel::SketchCurve { .. } | Sel::ExternalSketchCurve { .. }));
+    let lengths =
+        selection.iter().all(|s| matches!(s, Sel::Edge { .. } | Sel::CutEdge { .. } | Sel::SketchCurve { .. } | Sel::ExternalSketchCurve { .. }));
     if selection.len() <= 2 {
         if selection.len() == 2 && lengths {
             let edges = distinct_edges(session, selection)?;
@@ -223,7 +226,7 @@ fn distinct_edges<'a>(session: &solidcraft_engine::Session, selection: &'a [Sel]
             (it["circumference"].as_f64(), triple(&it["center"]), triple(&it["axis"]), it["radius"].as_f64())
         {
             let body = match sel {
-                Sel::Edge { body, .. } => Some(body.as_str()),
+                Sel::Edge { body, .. } | Sel::CutEdge { body, .. } => Some(body.as_str()),
                 _ => None,
             };
             let near = 1e-6 * (1.0 + radius.abs());
@@ -262,54 +265,63 @@ pub(crate) fn item_lines(app: &SolveApp, it: &Value) -> Vec<String> {
 
 /// Measure can add a second unit to each dimensional item value.
 pub(crate) fn item_lines_with_units(app: &SolveApp, it: &Value, dual: bool) -> Vec<String> {
+    item_values(app, it, dual).into_iter().map(|(line, _)| line).collect()
+}
+
+/// The rows of [`item_lines_with_units`], each with the `value` of `measurement.add` that keeps it
+/// (`None`: no kept measurement measures it, such as a perimeter or a position).
+pub(crate) fn item_values(app: &SolveApp, it: &Value, dual: bool) -> Vec<(String, Option<&'static str>)> {
     let mm = |v: &Value| v.as_f64().map(|x| crate::prefs::show_measure(app, x, 1, dual)).unwrap_or_default();
     let component = |v: &Value| v.as_f64().map(|x| crate::prefs::show_mm(app, x, 1)).unwrap_or_default();
-    let mut lines: Vec<String> = Vec::new();
+    let mut lines = Vec::new();
+    // A round edge's length is its circumference or its arc length; a round face has no length.
+    let length = it.get("length_mm").map(|_| "length");
     if it.get("diameter").is_some() {
-        lines.push(format!("{DIAMETER_SIGN}  {}", mm(&it["diameter"])));
-        lines.push(format!("R  {}", mm(&it["radius"])));
+        lines.push((format!("{DIAMETER_SIGN}  {}", mm(&it["diameter"])), Some("diameter")));
+        lines.push((format!("R  {}", mm(&it["radius"])), Some("radius")));
         if it.get("circumference").is_some() {
-            lines.push(format!("{}  {}", tr!("Circumference"), mm(&it["circumference"])));
+            lines.push((format!("{}  {}", tr!("Circumference"), mm(&it["circumference"])), length));
         } else if let Some(a) = it["angle_deg"].as_f64() {
-            lines.push(format!("{}  {}", tr!("Arc length"), mm(&it["arc_length"])));
-            lines.push(format!("{}  {a:.2}°", solidcraft_ui_text::tr_label("Angle")));
+            lines.push((format!("{}  {}", tr!("Arc length"), mm(&it["arc_length"])), length));
+            lines.push((format!("{}  {a:.2}°", solidcraft_ui_text::tr_label("Angle")), Some("angle")));
         }
     }
     if let Some(sl) = it.get("slot") {
-        lines.push(format!("{}  {}", tr!("Slot width"), mm(&sl["width"])));
-        lines.push(format!("{}  {}", tr!("Centre to centre"), mm(&sl["center_distance"])));
-        lines.push(format!("{}  {}", tr!("Overall length"), mm(&sl["overall_length"])));
+        lines.push((format!("{}  {}", tr!("Slot width"), mm(&sl["width"])), None));
+        lines.push((format!("{}  {}", tr!("Centre to centre"), mm(&sl["center_distance"])), None));
+        lines.push((format!("{}  {}", tr!("Overall length"), mm(&sl["overall_length"])), None));
     }
     let round = it.get("diameter").is_some();
     match it["type"].as_str() {
-        Some("edge" | "sketch_curve") if !round => lines.push(format!("{}  {}", tr!("Length"), mm(&it["length_mm"]))),
+        Some("edge" | "sketch_curve") if !round => lines.push((format!("{}  {}", tr!("Length"), mm(&it["length_mm"])), Some("length"))),
         Some("face" | "profile") => {
-            lines.push(format!("{}  {}", tr_by_id("Area"), crate::prefs::show_measure(app, it["area_mm2"].as_f64().unwrap_or(0.0), 2, dual)));
+            let area = crate::prefs::show_measure(app, it["area_mm2"].as_f64().unwrap_or(0.0), 2, dual);
+            lines.push((format!("{}  {area}", tr_by_id("Area")), Some("area")));
             for (id, key) in [
                 ("measure.perimeter", "perimeter_mm"),
                 ("measure.perimeter_outer", "outer_perimeter_mm"),
                 ("measure.perimeter_inner", "inner_perimeter_mm"),
             ] {
                 if it.get(key).is_some() {
-                    lines.push(format!("{}  {}", tr_by_id(id), mm(&it[key])));
+                    lines.push((format!("{}  {}", tr_by_id(id), mm(&it[key])), None));
                 }
             }
         }
         Some("vertex" | "sketch_point" | "point") => {
             let p = &it["position"];
-            lines.push(format!("{}  {}, {}, {}", tr!("measure.at"), mm(&p[0]), mm(&p[1]), mm(&p[2])));
+            lines.push((format!("{}  {}, {}, {}", tr!("measure.at"), mm(&p[0]), mm(&p[1]), mm(&p[2])), None));
         }
         Some("plane") => {
             let p = &it["point"];
-            lines.push(format!("{}  {}, {}, {}", tr!("measure.at"), mm(&p[0]), mm(&p[1]), mm(&p[2])));
+            lines.push((format!("{}  {}, {}, {}", tr!("measure.at"), mm(&p[0]), mm(&p[1]), mm(&p[2])), None));
             let n = &it["normal"];
-            lines.push(format!("Normal  {}, {}, {}", component(&n[0]), component(&n[1]), component(&n[2])));
+            lines.push((format!("Normal  {}, {}, {}", component(&n[0]), component(&n[1]), component(&n[2])), None));
         }
         Some("axis") => {
             let p = &it["origin"];
-            lines.push(format!("{}  {}, {}, {}", tr!("measure.at"), mm(&p[0]), mm(&p[1]), mm(&p[2])));
+            lines.push((format!("{}  {}, {}, {}", tr!("measure.at"), mm(&p[0]), mm(&p[1]), mm(&p[2])), None));
             let d = &it["direction"];
-            lines.push(format!("Direction  {}, {}, {}", component(&d[0]), component(&d[1]), component(&d[2])));
+            lines.push((format!("Direction  {}, {}, {}", component(&d[0]), component(&d[1]), component(&d[2])), None));
         }
         _ => {}
     }
@@ -325,6 +337,18 @@ pub(crate) fn centre_distance_label(r: &Value) -> &'static str {
         Some([a, b]) if (is_circle(a) && is_line(b)) || (is_circle(b) && is_line(a)) => tr!("measure.line_to_centre"),
         _ => tr!("Centre to centre"),
     }
+}
+
+/// Says that a pair's closest distance is approximate, and why, as the measurement gives it
+/// (`closest_exact`, `closest_note`); none for an exact one.
+pub(crate) fn approximate_note(r: &Value) -> Option<String> {
+    if r["closest_exact"].as_bool() != Some(false) {
+        return None;
+    }
+    let note = r["closest_note"].as_str().unwrap_or_default();
+    // The note starts with "approximate" itself.
+    let reason = note.strip_prefix("approximate").unwrap_or(note).trim_start_matches([',', ':', ' ']);
+    Some(if reason.is_empty() { tr!("measure.closest_approximate").to_string() } else { tr!("measure.closest_approximate_why", reason = reason) })
 }
 
 /// The readout's rows for a measurement.
@@ -356,7 +380,8 @@ fn lines(app: &SolveApp, r: &Value) -> Vec<(String, String)> {
         rows.push((centre_distance_label(r).to_string(), crate::prefs::show_mm(app, d, 1)));
     }
     if let Some(d) = r["distance_mm"].as_f64() {
-        rows.push((solidcraft_ui_text::tr_label("Distance").to_string(), crate::prefs::show_mm(app, d, 1)));
+        let about = if approximate_note(r).is_some() { "≈ " } else { "" };
+        rows.push((solidcraft_ui_text::tr_label("Distance").to_string(), format!("{about}{}", crate::prefs::show_mm(app, d, 1))));
     }
     if let Some(a) = r["angle_deg"].as_f64() {
         rows.push((solidcraft_ui_text::tr_label("Angle").to_string(), format!("{a:.2}°")));
@@ -412,6 +437,8 @@ pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, view: egui::Rect, taken: &
     }
     let pair = app.quick_measure.result.as_ref().and_then(ends).is_some();
     let tip = if pair { tr!("measure.quick_copy_xyz") } else { tr!("measure.quick_copy") };
+    let note = app.quick_measure.result.as_ref().and_then(approximate_note);
+    let tip = note.map_or_else(|| tip.to_string(), |note| format!("{note}\n{tip}"));
     let response = ui.interact(r, egui::Id::unique("sc_quick_measure"), egui::Sense::click()).backing_on_hover_text(tip);
     crate::scenario::publish_rect("measure:quick", r);
     painter.rect_filled(r, t.radius_sm, if response.hovered() { t.hover } else { t.overlay });

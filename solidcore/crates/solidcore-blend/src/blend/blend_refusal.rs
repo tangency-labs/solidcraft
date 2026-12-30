@@ -207,6 +207,66 @@ pub fn chains_among(
     Ok(dsu.finish())
 }
 
+/// Which of `edges` only touch each other at a corner ([`corner_touches`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CornerTouches {
+    /// The pairs that touch, each by its places in the edges asked.
+    pub pairs: Vec<[usize; 2]>,
+    /// A place that stands for each edge's group, the same for all of it: the edges joined to
+    /// it, one after the other, by a face that two of them share at a common end.
+    pub group: Vec<usize>,
+}
+
+/// The pairs of `edges` that end at one vertex, share no face and do not run on into each other
+/// there within `tangency` radians (opposite edges of a corner of four), and the groups their
+/// blends must be built in. The blends of such a pair have no wall in common. Two edges with a
+/// common end and a face between them are of one group: their blends meet on that face.
+///
+/// # Errors
+/// The kernel's, reading the edges' ends, faces and end tangents.
+pub fn corner_touches(
+    k: &Kernel,
+    b: &Brep,
+    edges: &[EdgeId],
+    tangency: f64,
+) -> Result<CornerTouches> {
+    let mut at: HashMap<VertexId, Vec<usize>> = HashMap::new();
+    let mut faces = Vec::new();
+    for (i, &e) in edges.iter().enumerate() {
+        faces.push(edge::faces(b, e, None)?);
+        let (start, end) = (edge::start_vertex(b, e)?, edge::end_vertex(b, e)?);
+        for v in start.into_iter().chain(end.filter(|_| end != start)) {
+            at.entry(v).or_default().push(i);
+        }
+    }
+    let mut dsu = ChainDsu::new(edges.len());
+    let mut pairs = Vec::new();
+    for (&v, here) in &at {
+        for (n, &i) in here.iter().enumerate() {
+            for &j in here.iter().skip(n + 1) {
+                let (Some(&e), Some(&f), Some(fe), Some(ff)) =
+                    (edges.get(i), edges.get(j), faces.get(i), faces.get(j))
+                else {
+                    continue;
+                };
+                if fe.iter().any(|x| ff.contains(x))
+                    || vertex::are_edges_tangent(k, b, v, e, f, rad_to_deg(tangency))?
+                {
+                    dsu.union_keep_first(i, j);
+                } else {
+                    pairs.push([i, j]);
+                }
+            }
+        }
+    }
+    pairs.sort_unstable();
+    pairs.dedup();
+    Ok(CornerTouches {
+        pairs,
+        group: dsu.finish(),
+    })
+}
+
 /// The tangent chain of `edges`: `edges` (each once, in order), then every edge with a
 /// blend that one of them runs on into tangentially at a vertex, and so on until no more
 /// do. An edge runs on into another where the blend corner would end a blend of it

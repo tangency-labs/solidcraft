@@ -119,6 +119,10 @@ struct De {
     lines: usize,
     form: i64,
     label: String,
+    /// Status number, digits 1 and 2: the entity is blanked, hidden in the system that wrote it.
+    blank: bool,
+    /// Status number, digits 7 and 8: 1 leaves an entity's status to each of its members.
+    hierarchy: i64,
 }
 
 /// The parsed file: directory entries (by DE sequence number) and their parameter tokens.
@@ -304,6 +308,8 @@ fn parse(bytes: &[u8], decode: &dyn Fn(&[u8]) -> String) -> R<Iges> {
     for (k, pair) in d_lines.chunks(2).enumerate() {
         let [a, b] = pair else { break };
         let number = |card: &[u8], i: usize| std::str::from_utf8(&card[i * 8..i * 8 + 8]).ok().and_then(int).unwrap_or(0);
+        // The status number: four numbers of two digits (columns 65 to 72 of the first line).
+        let status = |i: usize| std::str::from_utf8(&a[64 + 2 * i..66 + 2 * i]).ok().and_then(int).unwrap_or(0);
         let de = De {
             typ: number(a, 0),
             pd: number(a, 1).max(0) as usize,
@@ -312,6 +318,8 @@ fn parse(bytes: &[u8], decode: &dyn Fn(&[u8]) -> String) -> R<Iges> {
             lines: number(b, 3).clamp(0, 1_000_000) as usize,
             form: number(b, 4),
             label: decode(b[56..64].trim_ascii()),
+            blank: status(0) == 1,
+            hierarchy: status(3),
         };
         des.insert(2 * k + 1, de);
     }
@@ -1453,6 +1461,8 @@ struct FaceB {
     color: Option<[f32; 3]>,
     /// The name of the surface it was read from, when it is a surface of its own (#30372).
     name: Option<String>,
+    /// The surface it was read from is a surface of its own that the file hides.
+    hidden: bool,
 }
 
 struct Sewer {
@@ -1815,7 +1825,8 @@ fn note_free_wireframe(t: &mut Tr, seqs: &[usize]) {
     t.warnings.push(note);
 }
 
-/// Sew surfaces within their owning group, keeping different parts separate.
+/// Sew surfaces within their owning group, keeping different parts separate: each body made, and
+/// whether the file hides all its surfaces.
 fn sew_surfaces(
     t: &mut Tr,
     seqs: impl Iterator<Item = usize>,
@@ -1823,7 +1834,7 @@ fn sew_surfaces(
     styles: &mut Vec<(u64, [f32; 3])>,
     faces: &mut Vec<FaceB>,
     sw: &mut Sewer,
-) -> R<Vec<u64>> {
+) -> R<Vec<(u64, bool)>> {
     faces.clear();
     sw.verts.clear();
     sw.grid.clear();
@@ -1860,12 +1871,14 @@ fn sew_surfaces(
             None if k == 0 => group.clone(),
             None => format!("{group} {}", k + 1),
         };
-        items.push(if closed {
+        let hidden = piece.iter().all(|f| f.hidden);
+        let item = if closed {
             t.o.add(format!("MANIFOLD_SOLID_BREP('{name}',#{shell})"))
         } else {
             t.warn(format!("the surfaces do not close into a solid: imported as an open body{}", open_edges_text(sw, &piece)));
             t.o.add(format!("SHELL_BASED_SURFACE_MODEL('{name}',(#{shell}))"))
-        });
+        };
+        items.push((item, hidden));
     }
     Ok(items)
 }
@@ -1965,6 +1978,8 @@ struct Draft {
     color: Option<[f32; 3]>,
     /// The surface entity's name, or else its underlying surface's ([`assembly::entity_name`]).
     name: Option<String>,
+    /// The file hides the surface entity.
+    hidden: bool,
 }
 
 /// Gaps between the pieces of a trim loop wider than this (mm) are left open: past it, the ends
@@ -2077,7 +2092,7 @@ fn sew(t: &mut Tr, sw: &mut Sewer, faces: Vec<Draft>) -> Vec<FaceB> {
                         .collect()
                 })
                 .collect();
-            FaceB { surface: f.surface, sense: true, loops, color: f.color, name: f.name }
+            FaceB { surface: f.surface, sense: true, loops, color: f.color, name: f.name, hidden: f.hidden }
         })
         .collect()
 }
@@ -2107,7 +2122,7 @@ fn trimmed(t: &mut Tr, tol: f64, seq: i64) -> R<Draft> {
             if loops.is_empty() {
                 return Err("no boundary".into());
             }
-            Ok(Draft { surface, loops, color, name: named(seq).or_else(|| named(surf_seq)) })
+            Ok(Draft { surface, loops, color, name: named(seq).or_else(|| named(surf_seq)), hidden: de.blank })
         }
         143 => {
             let surf_seq = t.i(seq, 2)?;
@@ -2123,13 +2138,13 @@ fn trimmed(t: &mut Tr, tol: f64, seq: i64) -> R<Draft> {
             if loops.is_empty() {
                 return Err("no boundary".into());
             }
-            Ok(Draft { surface, loops, color, name: named(seq).or_else(|| named(surf_seq)) })
+            Ok(Draft { surface, loops, color, name: named(seq).or_else(|| named(surf_seq)), hidden: de.blank })
         }
         _ => {
             let surface = t.surface(seq, &Xf::ID)?;
             let outer = t.natural_boundary(seq, &Xf::ID)?;
             let l = loop_of(outer);
-            Ok(Draft { surface, loops: vec![l], color, name: named(seq) })
+            Ok(Draft { surface, loops: vec![l], color, name: named(seq), hidden: de.blank })
         }
     }
 }
@@ -2143,6 +2158,11 @@ fn trimmed(t: &mut Tr, tol: f64, seq: i64) -> R<Draft> {
 /// reversed, so the loop does not close and the face is lost. The pieces are turned to run on,
 /// starting where S(B) starts (the end of the first piece there), so the loop also keeps the
 /// sense the file gives it (outer loop and holes the opposite ways round).
+///
+/// Other exporters list the pieces of both curves from the loop's last to its first, each still
+/// running the way of the loop. Turning them can't mend that: a full circle, whose ends are one
+/// point, shows no side to turn it to. So where the turned pieces don't join and the pieces as
+/// written join when the list is read from its end, the list is read from its end.
 fn cos_curve(t: &mut Tr, seq: i64, xf: &Xf, surface: i64) -> R<Vec<Seg>> {
     let de = t.de(seq)?;
     if de.typ != 142 {
@@ -2156,7 +2176,20 @@ fn cos_curve(t: &mut Tr, seq: i64, xf: &Xf, surface: i64) -> R<Vec<Seg>> {
     let segs = t.curve(c, &x, 0)?;
     let b = t.i(seq, 3).unwrap_or(0);
     let start = if b > 0 { t.param_start(b, 0).and_then(|p| t.surface_point(surface, xf, p[0], p[1])).ok() } else { None };
-    Ok(head_to_tail(segs, start, t.tol))
+    let turned = head_to_tail(segs.clone(), start, t.tol);
+    if !runs_round(&turned, t.tol) {
+        let from_the_end: Vec<Seg> = segs.into_iter().rev().collect();
+        if runs_round(&from_the_end, t.tol) {
+            return Ok(from_the_end);
+        }
+    }
+    Ok(turned)
+}
+
+/// Whether each piece ends where the next one starts, and the last where the first starts,
+/// within `tol`.
+fn runs_round(segs: &[Seg], tol: f64) -> bool {
+    segs.iter().zip(segs.iter().cycle().skip(1)).all(|(s, next)| cad_geom::loop_flatten::within(s.b.into(), next.a.into(), tol))
 }
 
 /// Pieces of a composite curve turned so that each starts where the one before ends, the first
@@ -2344,7 +2377,7 @@ fn brep_face(t: &mut Tr, sw: &mut Sewer, done: &mut HashMap<(i64, i64), (usize, 
     if loops.is_empty() {
         return Err("no loops".into());
     }
-    Ok(FaceB { surface, sense: true, loops, color: color_of(t, seq), name: None })
+    Ok(FaceB { surface, sense: true, loops, color: color_of(t, seq), name: None, hidden: false })
 }
 
 /// Edge `ndx` (1-based) of an edge list (504) as a sewn edge.

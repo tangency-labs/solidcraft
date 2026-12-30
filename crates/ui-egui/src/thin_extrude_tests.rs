@@ -43,7 +43,7 @@ fn turning_on_thin_keeps_an_open_curve_picked_before_extrude() {
         h.step(&json!({"call":"ui.start","params":{"command":"solid.extrude"}})).unwrap();
         h.frames(3);
         assert!(h.app.dialog.as_ref().unwrap().inputs[0].items.is_empty());
-        h.step(&json!({"widget":"Thin Extrude"})).unwrap();
+        h.step(&json!({"widget":"Thin extrude"})).unwrap();
         h.frames(3);
         assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, vec![picked]);
         h.step(&json!({"widget":"OK"})).unwrap();
@@ -73,7 +73,7 @@ fn ordinary_extrude_still_suggests_a_closed_profile_before_thin_is_turned_on() {
     h.step(&json!({"call":"ui.start","params":{"command":"solid.extrude"}})).unwrap();
     h.frames(3);
     assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, [Sel::Profile { sketch, index: 0 }]);
-    h.step(&json!({"widget":"Thin Extrude"})).unwrap();
+    h.step(&json!({"widget":"Thin extrude"})).unwrap();
     h.frames(3);
     assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, [Sel::SketchCurve { id: curve, sketch: Some(sketch) }]);
 }
@@ -85,7 +85,7 @@ fn remembered_thin_extrude_opens_with_the_new_preselected_curve() {
     rectangle(&mut h);
     h.step(&json!({"call":"ui.start","params":{"command":"solid.extrude"}})).unwrap();
     h.frames(3);
-    h.step(&json!({"widget":"Thin Extrude"})).unwrap();
+    h.step(&json!({"widget":"Thin extrude"})).unwrap();
     h.frames(3);
     h.step(&json!({"widget":"OK"})).unwrap();
     assert!(h.app.dialog.is_none(), "{:?}", h.app.session.log);
@@ -111,7 +111,7 @@ fn a_thin_extrude_of_a_picked_profile_follows_its_outline() {
     h.step(&json!({"call":"ui.start","params":{"command":"solid.extrude"}})).unwrap();
     h.frames(3);
     h.app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::Profile { sketch, index: 0 }];
-    h.step(&json!({"widget":"Thin Extrude"})).unwrap();
+    h.step(&json!({"widget":"Thin extrude"})).unwrap();
     h.frames(3);
     assert!(h.widget("Wall Thickness").is_some(), "the wall rows show once Thin is on");
     h.step(&json!({"widget":"OK"})).unwrap();
@@ -185,7 +185,7 @@ fn an_extrude_of_the_whole_sketch_turned_thin_in_its_editor_follows_the_outline(
     h.frames(4);
     h.step(&json!({"call":"ui.editFeature","params":{"feature":"Block"}})).unwrap();
     h.frames(8);
-    h.step(&json!({"widget":"Thin Extrude"})).unwrap();
+    h.step(&json!({"widget":"Thin extrude"})).unwrap();
     h.frames(4);
     assert!(h.app.dialog.as_ref().is_some_and(|d| !d.inputs[0].items.is_empty()), "the pick stays");
     h.step(&json!({"widget":"OK"})).unwrap();
@@ -212,7 +212,7 @@ fn a_thin_extrude_of_a_picked_area_walls_only_its_outline_and_reopens_with_the_a
     h.step(&json!({"call":"ui.start","params":{"command":"solid.extrude"}})).unwrap();
     h.frames(3);
     h.app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::Profile { sketch, index: 0 }];
-    h.step(&json!({"widget":"Thin Extrude"})).unwrap();
+    h.step(&json!({"widget":"Thin extrude"})).unwrap();
     h.frames(3);
     h.step(&json!({"widget":"OK"})).unwrap();
     assert!(h.app.dialog.is_none(), "{:?}", h.app.session.log);

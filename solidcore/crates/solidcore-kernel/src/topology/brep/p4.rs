@@ -112,6 +112,7 @@ use crate::geom::object::{NotifyOperation, ObjectRef};
 use crate::geom::tol::{xsect_tol_3d_from_zones, zone_tol_3d, SmallTopoType, ZONE_TOL_3D};
 use crate::heal::stitch::p1::{DefaultStitchCallback, Stitch, StitchCallback};
 use crate::heal::stitch::p2::{ClosedGap, MinGapRequest};
+use crate::heal::stitch::parted::JoinFirst;
 use crate::kernel::Kernel;
 use crate::math::{Point2, Vec3, EFF_ZERO, EFF_ZERO_PARAM};
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
@@ -2230,6 +2231,13 @@ fn do_stitching(
 /// topology of `faces` when given; `None` entries are skipped) within
 /// `xsect_tol_3d`, with spine edges allowed when `allow_spine_edges`.
 ///
+/// Not upstream: when it ends, each edge the stitch joined is raised to the proved distance of
+/// its UV trims, where that is enclosed, within the B-rep check's limit and its tube reaches
+/// nothing the edge does not bound ([`eu3::cover_joined_trims`]; any other edge keeps its
+/// tolerance, for the check to see). The stitch itself covers only the faces without a trim
+/// ([`eu3::cover_joined_faces`]). A caller that orients the faces afterwards keeps the cover:
+/// reversing a surface mirrors its trims, which moves no point of their images.
+///
 /// # Errors
 ///
 /// Those of the face queries and the stitcher; [`SolidError::Unported`] while the
@@ -2243,7 +2251,10 @@ pub fn stitch_faces(
     faces: Option<&[Option<FaceId>]>,
     allow_spine_edges: bool,
 ) -> Result<StitchOutcome> {
-    stitch_faces_with_identity(k, b, xsect_tol_3d, faces, allow_spine_edges, None)
+    let raises = super::p5::StitchRaises::before(b);
+    let outcome = stitch_faces_with_identity(k, b, xsect_tol_3d, faces, allow_spine_edges, None)?;
+    eu3::cover_joined_trims(k, b, &raises.joined(b))?;
+    Ok(outcome)
 }
 
 pub(crate) fn stitch_faces_with_identity(
@@ -2287,7 +2298,8 @@ pub(crate) fn stitch_faces_exact_sweep_with(
 }
 
 /// Sew at an explicitly requested gap limit. Unlike construction stitching, entity
-/// tolerances do not widen the distance at which vertices and edges can be paired.
+/// tolerances do not widen the distance at which vertices and edges can be paired. Each edge
+/// it joined is raised to its UV trims as in [`stitch_faces`].
 ///
 /// # Errors
 /// Those of [`stitch_faces`].
@@ -2297,8 +2309,9 @@ pub fn stitch_faces_at_requested_tolerance(
     tolerance: f64,
     allow_spine_edges: bool,
 ) -> Result<StitchOutcome> {
+    let raises = super::p5::StitchRaises::before(b);
     let mut callback = DefaultStitchCallback::new();
-    stitch_faces_configured(
+    let outcome = stitch_faces_configured(
         k,
         b,
         tolerance,
@@ -2310,7 +2323,45 @@ pub fn stitch_faces_at_requested_tolerance(
         None,
         false,
         true,
-    )
+        &[],
+    )?;
+    eu3::cover_joined_trims(k, b, &raises.joined(b))?;
+    Ok(outcome)
+}
+
+/// [`stitch_faces`], or [`stitch_faces_at_requested_tolerance`] with `strict_tolerance`, joining
+/// the pairs `join_first` before any other at their seams ([`Stitch::join_first`]). Not upstream:
+/// for a caller that sews its sheets again where the stored order joined others there
+/// ([`crate::heal::stitch::parted`]). Each edge it joined is raised to its UV trims as in
+/// [`stitch_faces`].
+///
+/// # Errors
+/// Those of [`stitch_faces`].
+pub fn stitch_faces_joining_first(
+    k: &mut Kernel,
+    b: &mut Brep,
+    tolerance: f64,
+    strict_tolerance: bool,
+    join_first: &[JoinFirst],
+) -> Result<StitchOutcome> {
+    let raises = super::p5::StitchRaises::before(b);
+    let mut callback = DefaultStitchCallback::new();
+    let outcome = stitch_faces_configured(
+        k,
+        b,
+        tolerance,
+        None,
+        false,
+        None,
+        None,
+        &mut callback,
+        None,
+        false,
+        strict_tolerance,
+        join_first,
+    )?;
+    eu3::cover_joined_trims(k, b, &raises.joined(b))?;
+    Ok(outcome)
 }
 
 /// [`stitch_faces_with_identity`] of every face of a B-rep that holds one solid's faces
@@ -2337,6 +2388,7 @@ pub(crate) fn stitch_one_solid_with_identity(
         Some(outside),
         false,
         false,
+        &[],
     )
 }
 
@@ -2390,6 +2442,7 @@ pub fn stitch_faces_splitting_candidates_with_context<'a>(
         None,
         true,
         false,
+        &[],
     )
 }
 
@@ -2424,6 +2477,7 @@ pub fn stitch_faces_with_callback<'a, C: StitchCallback>(
         None,
         false,
         false,
+        &[],
     )
 }
 
@@ -2442,6 +2496,7 @@ fn stitch_faces_configured<'a, C: StitchCallback>(
     outside: Option<FaceuseId>,
     per_entity_candidate_split: bool,
     strict_tolerance: bool,
+    join_first: &[JoinFirst],
 ) -> Result<StitchOutcome> {
     // lock brep bounding box, until goes out of scope
     let mut lockit = LockBrepBox::new(k, b)?;
@@ -2461,6 +2516,7 @@ fn stitch_faces_configured<'a, C: StitchCallback>(
     stitch.remove_laminar_slivers = true;
     stitch.per_entity_candidate_split = per_entity_candidate_split;
     stitch.strict_tolerance = strict_tolerance;
+    stitch.join_first = join_first.to_vec();
 
     let mut lists = None;
     if let Some(faces) = faces {
