@@ -25412,7 +25412,7 @@ fn noted_shell(body: &Body, open: [f64; 3], wall: f64, case: &str) -> (Body, sup
         &[face],
         -wall,
         Contract::Closed,
-        super::ShellRules::Usual,
+        ShellRules::Usual,
     )
     .unwrap_or_else(|e| panic!("{case}: {e:?}"));
     let report = shelled.check(crate::CheckLevel::All).unwrap();
