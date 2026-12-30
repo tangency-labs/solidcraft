@@ -373,6 +373,7 @@ pub(crate) fn form_item(app: &SolveApp, plane: u64, id: &str) -> Option<ui_kit::
                 .with(json!({ "sketch": plane, "dimension": id, "form": word }))
                 .checked(c.size_form == form);
             item.radio = true;
+            item.icon = Default::default();
             item
         })
         .collect();

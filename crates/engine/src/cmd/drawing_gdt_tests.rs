@@ -2166,9 +2166,17 @@ fn a_size_the_envelope_is_not_checked_for_says_so_and_what_is_no_size_is_refused
     run(&mut s, "sketch.dimension_tolerance", json!({"sketch": plane, "dimension": width, "form": "envelope", "tolerance": null}));
     assert!(form(&mut s, &width)["unchecked"].as_str().unwrap().contains("no tolerance"));
 
-    // From an edge to the hole's centre is a location.
-    let to_centre =
-        add(&mut s, json!({"entities": [{"edge": [0, 0, 15], "body": "Box"}, {"edge": [46, 0, 15], "body": "Box"}], "type": "horizontal"}));
+    // From the hole's centre down to the box's corner is a location.
+    let sketch = &s.doc.annotations.planes[0].sketch;
+    let centre = sketch
+        .curves
+        .iter()
+        .find_map(|c| match c.kind {
+            solidcraft_sketch::CurveKind::Circle { c, .. } => sketch.points.get(c).map(|p| p.id.clone()),
+            _ => None,
+        })
+        .unwrap();
+    let to_centre = add(&mut s, json!({"entities": [centre, {"vertex": [0, 0, 0], "body": "Box"}], "type": "vertical"}));
     assert_eq!(form(&mut s, &to_centre), json!(null));
     assert!(refused(&mut s, "sketch.dimension_tolerance", set(&to_centre, "envelope")).contains("not a size"));
     let before = serde_json::to_string(&*s.doc).unwrap();
@@ -2180,13 +2188,16 @@ fn a_size_the_envelope_is_not_checked_for_says_so_and_what_is_no_size_is_refused
     for wrong in [json!("Envelope"), json!(5), json!("")] {
         refused(&mut s, "sketch.dimension_tolerance", json!({"sketch": plane, "dimension": bore, "form": wrong}));
     }
-    // A sketch's own dimension reads in no standard.
-    let sketch = run(&mut s, "sketch.create", json!({"plane": "XY"}));
-    assert!(sketch.is_object());
-    run(&mut s, "sketch.circle", json!({"center": [0, 0], "radius": 5}));
-    let own = run(&mut s, "sketch.dimension", json!({"entities": ["c1"], "type": "diameter"}));
-    let id = own["constraint"].as_str().or(own["id"].as_str()).unwrap_or("k1").to_owned();
-    assert!(refused(&mut s, "sketch.dimension_tolerance", json!({"dimension": id, "form": "envelope"})).contains("annotation plane"));
+    // The outer rim of a chamfer is on a cone, which has another diameter at every height.
+    let mut chamfered = model_fixture();
+    run(&mut chamfered, "solid.chamfer", json!({"edges": [[46, 0, 15]], "distance": 1}));
+    run(&mut chamfered, "annotation.standard", json!({"standard": "asme"}));
+    let front = run(&mut chamfered, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    let rim = json!({"sketch": front, "entities": [{"edge": [47, 0, 15], "body": "Box"}], "type": "diameter", "text_at": [60, 30], "tolerance": {"plus": 0.1, "minus": 0.1}});
+    run(&mut chamfered, "sketch.dimension", rim);
+    let rim = run(&mut chamfered, "annotation.list", json!({"kind": "dimension"}))["items"][0].clone();
+    assert_eq!(rim["text"], "⌀14 ±0.1");
+    assert!(rim["size_form"]["unchecked"].as_str().unwrap().contains("cylinder"), "{rim}");
 }
 
 /// #36558: `sketch.delete` on an annotation plane takes what it names and nothing else. A diameter whose
@@ -2726,6 +2737,8 @@ fn a_sketch_dimension_carries_a_tolerance_typed_once() {
     let exact = run(&mut s, "sketch.dimension_tolerance", json!({"dimension": c.id, "tolerance": null, "role": "exact"}));
     assert_eq!((exact["role"].as_str(), exact["tolerance"].is_null()), (Some("exact"), true));
     assert!(refused(&mut s, "sketch.dimension_tolerance", json!({"dimension": "nope", "tolerance": null})).contains("no dimension"));
+    // It reads in no standard, so it says nothing of the form (#36548).
+    assert!(refused(&mut s, "sketch.dimension_tolerance", json!({"dimension": c.id, "form": "envelope"})).contains("annotation plane"));
 }
 
 /// Datum A on the plate's bottom, and on the plate's height a symmetry of 0.1 to A, which ISO

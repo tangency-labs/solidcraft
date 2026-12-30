@@ -1240,7 +1240,7 @@ mod tests {
         };
         let start = design(&h);
         asme(&mut h);
-        assert!(h.widget("Also limit the form in ASME Y14.5: 1").is_some());
+        assert!(h.widget("Sizes that also limit form in ASME Y14.5: 1").is_some());
         assert!(h.widget("30 ±0.1").is_some(), "the size is named");
         assert_eq!(design(&h), start, "asked first");
         click(&mut h, "annotation:standard:keep");
@@ -1257,7 +1257,7 @@ mod tests {
         let reply = h.app.run("document.units", json!({"units": "in"})).unwrap();
         crate::annotation_standard::say_units_attention(&mut h.app, &reply);
         let (said, ..) = h.app.status.clone().unwrap();
-        assert!(said.starts_with("In ASME Y14.5, sizes that also limit the form: 1 ("), "{said}");
+        assert!(said.starts_with("In ASME Y14.5, sizes that also limit form: 1 ("), "{said}");
     }
 
     /// #36548: STEP file names the standard of the plane an annotation goes on. Annotation Plane on
