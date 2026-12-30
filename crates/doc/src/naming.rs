@@ -150,14 +150,6 @@ pub(crate) fn retired_thicken_skins(b: &ModelBody) -> Option<Names> {
     crate::history_names::retired_skin_names(b, origin, b.names.lineage.as_deref()?)
 }
 
-/// The edges a fillet or chamfer (`feature`) found on one body.
-#[derive(Debug)]
-pub(crate) struct BlendPicks {
-    pub feature: u64,
-    /// Each edge's place in the feature's `edges`, and its middle.
-    pub middles: Vec<(usize, Vec3)>,
-}
-
 /// The lazily computed names of a body, shared by its clones.
 #[derive(Clone, Debug, Default)]
 pub struct NameCell {
@@ -1359,6 +1351,14 @@ pub(crate) fn names_from_geometry(
         })
         .collect();
     (names, before)
+}
+
+/// The edges a fillet or chamfer (`feature`) found on one body.
+#[derive(Debug)]
+pub(crate) struct BlendPicks {
+    pub feature: u64,
+    /// Each edge's place in the feature's `edges`, and its middle.
+    pub middles: Vec<(usize, Vec3)>,
 }
 
 /// The name of a face new to the blend `f`: the picked edge nearest to it, of those in `picks`.
