@@ -177,7 +177,8 @@ pub static COMMANDS: &[CommandSpec] = &[
          (renamed `w_2` when this design has a `w`); the component keeps its id, name, placements (all of them stay placements \
          of this one component), joints and the looks given here; links inside that design are broken the same way, so nothing \
          stays linked; the design's drawings keep their dimensions, balloons and annotations on the part's edges and \
-         faces, and warnings name a drawing with references the history doesn't build. A design that can't be read \
+         faces, and warnings name a drawing with references the history doesn't build or on a body in a subcomponent \
+         the part places more than once. A design that can't be read \
          (missing, unreadable, not allowed) or whose history can't come in keeps its \
          bodies as they are, without history, and warnings say which file and why; a STEP file or a file an importer read has \
          no history and keeps its bodies. A link that keeps the design's components is the exception: its components \
