@@ -3,7 +3,7 @@
     "forms.prototype.create_primitive_locked": "A new primitive would replace your edits. Undo them, or Cancel Form, to start from another primitive."
   },
   "ar": {
-    "forms.prototype.create_primitive_locked": "سيحل مجسم أولي جديد محل تعديلاتك. تراجع عنها، أو ألغِ الشكل، للبدء من مجسم أولي آخر."
+    "forms.prototype.create_primitive_locked": "سيحل مجسم أولي جديد محل تعديلاتك. تراجع عنها، أو اختر «إلغاء الشكل الحر»، للبدء من مجسم أولي آخر."
   },
   "he": {
     "forms.prototype.create_primitive_locked": "גוף בסיסי חדש יחליף את העריכות שלך. בטל אותן, או בטל את הצורה, כדי להתחיל מגוף בסיסי אחר."

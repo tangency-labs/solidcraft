@@ -393,23 +393,10 @@ pub fn label_lines(painter: &egui::Painter, label: &str, width: f32) -> Vec<Stri
     let normalized = label.split_whitespace().collect::<Vec<_>>().join(" ");
     let label = normalized.as_str();
     if solidcraft_ui_text::bidi::has_rtl(label) {
-        // Display-order right-to-left text reads from its end: the first line takes the words
-        // at the end of the string, the second line the words before them.
-        let breaks = label.char_indices().filter(|(_, c)| c.is_whitespace() || *c == '/').map(|(at, c)| at + c.len_utf8());
-        let mut start = label.len();
-        for cut in std::iter::once(0).chain(breaks).collect::<Vec<_>>().into_iter().rev() {
-            if cut >= start {
-                continue;
-            }
-            if start < label.len() && measure(label.get(cut..).unwrap_or_default().trim()) > width {
-                break;
-            }
-            start = cut;
-        }
-        let (rest, first) = label.split_at(start);
-        let mut lines = vec![first.trim().to_owned()];
-        if !rest.trim().is_empty() {
-            lines.push(rest.trim().to_owned());
+        let (first, rest) = solidcraft_ui_text::bidi::first_line(label, |line| measure(line) <= width);
+        let mut lines = vec![first.to_owned()];
+        if !rest.is_empty() {
+            lines.push(rest.to_owned());
         }
         return lines;
     }
@@ -689,20 +676,37 @@ pub fn paint_reveal(painter: &egui::Painter, rect: Rect, accent: &TabAccent, str
     );
 }
 
-/// A centred single line of ribbon text at `at`, on whole pixels.
-pub fn text(ui: &egui::Ui, at: Pos2, text: &str, size: f32, color: Color32, bold: bool) {
+/// The galley of one line of ribbon text.
+fn line(ui: &egui::Ui, text: &str, size: f32, color: Color32, bold: bool) -> std::sync::Arc<egui::Galley> {
     let text = egui::RichText::new(text).size(size).color(color);
     let text = if bold { text.semibold() } else { text };
-    let galley = egui::WidgetText::from(text).into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Button);
+    egui::WidgetText::from(text).into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Button)
+}
+
+/// A centred single line of ribbon text at `at`, on whole pixels.
+pub fn text(ui: &egui::Ui, at: Pos2, text: &str, size: f32, color: Color32, bold: bool) {
+    let galley = line(ui, text, size, color, bold);
     galley_at(ui, at, galley, color);
+}
+
+/// A centred single line of ribbon text at `at`, on whole pixels, whose ink reads centred as the
+/// kit's other centred labels ([`crate::text::centred_in`]) do: a CJK face leading the row has a
+/// metrics box taller than its glyphs, and centring the box alone leaves the glyphs high (#22947).
+pub fn text_ink(ui: &egui::Ui, at: Pos2, text: &str, size: f32, color: Color32, bold: bool) {
+    let galley = line(ui, text, size, color, bold);
+    let origin = crate::text::centred_in(ui.painter(), &galley, at);
+    ui.painter().galley(snapped(ui, origin), galley, color);
 }
 
 /// `galley` centred at `at`, on whole pixels.
 pub fn galley_at(ui: &egui::Ui, at: Pos2, galley: std::sync::Arc<egui::Galley>, color: Color32) {
-    let origin = at - galley.size() / 2.0;
+    ui.painter().galley(snapped(ui, at - galley.size() / 2.0), galley, color);
+}
+
+/// `at` on whole device pixels, so the glyphs stay crisp.
+fn snapped(ui: &egui::Ui, at: Pos2) -> Pos2 {
     let ppp = ui.ctx().pixels_per_point().max(0.5);
-    let origin = pos2((origin.x * ppp).round() / ppp, (origin.y * ppp).round() / ppp);
-    ui.painter().galley(origin, galley, color);
+    pos2((at.x * ppp).round() / ppp, (at.y * ppp).round() / ppp)
 }
 
 /// The colour a command's icon means, for a pressed gallery cell on the default accent.
@@ -1149,6 +1153,8 @@ pub struct Tabs<'a> {
     pub menu_open_from: &'a dyn Fn(Rect) -> bool,
     /// Room kept at the right for the search field (0: the field is elsewhere).
     pub search_width: f32,
+    /// The search field folds to its magnifier when the tabs need its room (a small window).
+    pub fold_search: bool,
     /// Buttons after the search field.
     pub buttons: Vec<TabButton<'a>>,
     /// The ribbon is a floating card: rounder tabs, concentric with its corners.
@@ -1228,9 +1234,16 @@ pub fn tabs(ui: &mut egui::Ui, row_data: &Tabs, row: Rect) -> TabsOut {
     let corner = if row_data.floating { t.radius_lg.saturating_sub(inset as u8).max(t.radius_sm / 2) } else { t.control_radius.saturating_sub(1) };
     let button_widths: Vec<f32> = row_data.buttons.iter().map(|b| tab_width(ui, b.label)).collect();
     let buttons_width = if row_data.buttons.is_empty() { 0.0 } else { button_widths.iter().sum::<f32>() + 2.0 * t.space_2 };
+    // The field gives its room to the tabs, down to its magnifier, when they would scroll.
+    let tab_room = row.width() - 2.0 * inset - row_data.search_width - 6.0 - buttons_width;
+    let search_width = if row_data.fold_search && row_data.search_width > 0.0 && tabs_width > tab_room {
+        crate::CommandSearch::compact_width(TAB_ROW_HEIGHT - 2.0 * inset).min(row_data.search_width)
+    } else {
+        row_data.search_width
+    };
     let search = Rect::from_min_size(
-        pos2(row.right() - row_data.search_width - inset - buttons_width, row.top() + inset),
-        vec2(row_data.search_width, TAB_ROW_HEIGHT - 2.0 * inset),
+        pos2(row.right() - search_width - inset - buttons_width, row.top() + inset),
+        vec2(search_width, TAB_ROW_HEIGHT - 2.0 * inset),
     );
     let mut actions = Vec::new();
     let mut x = search.right() + t.space_2;
@@ -1254,7 +1267,7 @@ pub fn tabs(ui: &mut egui::Ui, row_data: &Tabs, row: Rect) -> TabsOut {
         d.insert_temp(id, state);
         changed
     });
-    let end = if row_data.search_width > 0.0 { search.left() - 6.0 } else { row.right() - inset };
+    let end = if search_width > 0.0 { search.left() - 6.0 } else { row.right() - inset };
     let span = Rect::from_min_max(row.left_top() + vec2(inset, 0.0), pos2(end.max(row.left() + inset), row.bottom()));
     ui.scope_builder(egui::UiBuilder::new().max_rect(span), |ui| {
         ui.set_clip_rect(span);
@@ -1281,7 +1294,7 @@ pub fn tabs(ui: &mut egui::Ui, row_data: &Tabs, row: Rect) -> TabsOut {
                     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tab.label));
                     let style = tab_style(&t, tab.accent, tab.contextual, active, response.hovered());
                     ui.painter().rect(tr, corner, style.fill, Stroke::new(1.0, style.outline), egui::StrokeKind::Inside);
-                    text(ui, tr.center(), tab.label, t.font_button, style.ink, active || tab.contextual);
+                    text_ink(ui, tr.center(), tab.label, t.font_button, style.ink, active || tab.contextual);
                     if ui.clip_rect().contains(tr.center()) {
                         // The rectangle published for picking is the strip the clip actually shows:
                         // the last partial tab stops at the clip's edge rather than reaching under

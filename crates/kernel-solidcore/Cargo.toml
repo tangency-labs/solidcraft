@@ -10,6 +10,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+solidcore = { workspace = true }
 solidcraft-kernel-services = { workspace = true }
 solidcore-record = { workspace = true }
 solidcore-ops = { workspace = true }
@@ -32,9 +33,7 @@ serde_json = { workspace = true }
 # a failed operation's kernel case: its operand records, gzipped (src/kernel_case.rs)
 flate2 = { workspace = true }
 sha2 = { workspace = true }
-thiserror = { workspace = true }
 log = { workspace = true }
-spade = { workspace = true }
 web-time = { workspace = true }
 
 # Open CASCADE behind its C ABI module, linked dynamically; only with `backend-occt`
@@ -52,9 +51,9 @@ solidcraft-kernel-probe = { workspace = true }
 # Form cages the subdivision chart tests fit (tspline.rs).
 solidcraft-feature-forms = { workspace = true, features = ["solidcore"] }
 solidcraft-profile = { workspace = true, features = ["enabled"] }
-proptest = { version = "1", default-features = false, features = ["std"] }
+proptest = { workspace = true, default-features = false, features = ["std"] }
 # Heap counts of a kept STEP import read back (tests/kept_import_reads_in_place.rs).
-dhat = "0.3.3"
+dhat = { workspace = true }
 
 [features]
 # Solidcore's own profiler, written as JSON Lines through `write_kernel_profiles`.

@@ -9,6 +9,8 @@
 use std::collections::BTreeSet;
 
 use crate::curve::curve::p8::CurveIntersectOptions;
+use solidcore_failure::ErrorKind;
+
 use crate::error::blend::BlendFailure;
 use crate::error::{EntityRef, SolidError, SM_ERR};
 use crate::geom::extent1d::Extent1d;
@@ -68,6 +70,19 @@ pub enum RoundRefusal {
         /// The radius the continued law gives there.
         radius: f64,
     },
+}
+
+impl RoundRefusal {
+    /// The stable [`ErrorKind`] of this refusal.
+    #[must_use]
+    pub const fn kind(&self) -> ErrorKind {
+        match *self {
+            Self::FacesCloseAtBothEnds { .. } => ErrorKind::FaceConsumed,
+            Self::LawRadiusUnusable { .. } => ErrorKind::InvalidInput,
+            Self::RoomRunsOut { .. } | Self::RoundsCross { .. } => ErrorKind::FilletTooLarge,
+            Self::TaperEndUnsupported { .. } => ErrorKind::Unsupported,
+        }
+    }
 }
 
 /// [`SolidError::RoundRefused`] of `refusal`, by `operation`.

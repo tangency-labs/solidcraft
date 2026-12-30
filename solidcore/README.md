@@ -53,6 +53,7 @@ schematics. Start with the first; each ends with "If you're stuck".
 | [The generic blend](docs/generic-blend.md) | Fillets, chamfers, corners and setbacks |
 | [The procedural sweep](docs/procedural-sweep.md) | Swept surfaces, their rotation-minimizing frames, threads |
 | [Surface-surface intersection](docs/ssi.md) | The SSI pipeline, its exact classes, and what the boolean takes from it |
+| [Mesh reduction](docs/mesh-reduce.md) | The input shapes mesh reduction repairs before it starts |
 | [Layers](docs/layers.md) | Which layer each job lives in |
 
 ## Layout

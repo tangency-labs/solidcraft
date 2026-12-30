@@ -38,6 +38,30 @@ fn run(h: &mut Harness, id: &str, params: Value) -> Value {
     out["result"].clone()
 }
 
+/// Runs a command that must be refused: why it was.
+fn refused(h: &mut Harness, id: &str, params: Value) -> String {
+    let out = h.call("engine.execute", json!({ "command": id, "params": params }));
+    assert_eq!(out["ok"], json!(false), "{id}: {out}");
+    out["error"].as_str().unwrap_or_default().to_string()
+}
+
+/// Opens a new tab in front of the design shown: that design's id, now in a background tab.
+fn send_behind(h: &mut Harness) -> String {
+    // An empty design's own tab would be reused.
+    run(h, "parameters.add", json!({"name": "width", "expression": "12 mm"}));
+    let background = h.app.session.document_id.clone();
+    assert_eq!(h.call("ui.documents", json!({"action": "new"}))["ok"], true);
+    assert_ne!(h.app.session.document_id, background, "a tab of its own");
+    background
+}
+
+/// The built-in library's entries of `kind`, by id.
+fn built_in(h: &mut Harness, kind: &str) -> Vec<String> {
+    let listed = run(h, "library.entry.list", json!({"library": "solidcraft.builtin"}));
+    let entries = listed["entries"].as_array().cloned().unwrap_or_default();
+    entries.iter().filter(|e| e["kind"] == kind).filter_map(|e| e["id"].as_str().map(str::to_string)).collect()
+}
+
 /// The places as `library.places.list` gives them, the built-in library left out.
 fn places(h: &mut Harness) -> Vec<Value> {
     let listed = run(h, "library.places.list", json!({}));
@@ -202,4 +226,215 @@ fn the_harness_app_has_no_my_library_after_a_restart() {
         h.step(&json!({"restart": how})).unwrap();
         assert_eq!(h.app.preferences.my_library_folder, "", "{how}");
     }
+}
+
+/// A copy of a library entry goes first in the recent entries, once, at most 32. A material's star
+/// goes into the user's library favourites and an appearance's into the Render library's, by its
+/// look, the key the Appearance panel's own star gives. The next command sees each change.
+#[test]
+fn copies_and_stars_of_library_entries_are_kept_in_the_preferences() {
+    let mut h = Harness::new();
+    run(&mut h, "solid.box", json!({"body_name": "Specimen", "length": 10, "width": 10, "height": 10}));
+    let (materials, looks) = (built_in(&mut h, "material"), built_in(&mut h, "appearance"));
+    assert!(materials.len() > 33 && !looks.is_empty(), "{} materials", materials.len());
+    for id in &materials[..33] {
+        run(&mut h, "material.assign", json!({"bodies": ["Specimen"], "entry": id}));
+    }
+    let recent = &h.app.preferences.library_recent;
+    assert_eq!((recent.len(), recent.front()), (32, Some(&materials[32])), "newest first, the oldest gone");
+    run(&mut h, "material.assign", json!({"bodies": ["Specimen"], "entry": materials[5]}));
+    let recent = &h.app.preferences.library_recent;
+    assert_eq!((recent.len(), recent.front(), recent.iter().filter(|id| **id == materials[5]).count()), (32, Some(&materials[5]), 1));
+    run(&mut h, "appearance.assign", json!({"bodies": ["Specimen"], "entry": looks[0]}));
+    assert_eq!(h.app.preferences.library_recent.front(), Some(&looks[0]), "a look's copy counts too");
+    let picks = run(&mut h, "library.entry.picks", json!({}));
+    assert_eq!(picks["recent"][0]["entry"], json!(looks[0]), "the next command sees it");
+
+    run(&mut h, "library.entry.favorite", json!({"entry": materials[0], "favorite": true}));
+    assert!(h.app.preferences.library_favorites.contains(&materials[0]));
+    let picks = run(&mut h, "library.entry.picks", json!({}));
+    assert_eq!((&picks["favorites"][0]["entry"], &picks["favorites"][0]["state"]), (&json!(materials[0]), &json!("usable")));
+    run(&mut h, "library.entry.favorite", json!({"entry": materials[0], "favorite": false}));
+    assert!(h.app.preferences.library_favorites.is_empty());
+
+    let before = h.app.preferences.render_library_favorites.clone();
+    let starred = run(&mut h, "library.entry.favorite", json!({"entry": looks[0], "favorite": true}));
+    let with_star = h.app.preferences.render_library_favorites.clone();
+    assert_eq!(with_star.len(), before.len() + 1, "one list: the Render library's");
+    assert!(h.app.preferences.library_favorites.is_empty());
+    run(&mut h, "library.entry.favorite", json!({"entry": looks[0], "favorite": false}));
+    assert_eq!(h.app.preferences.render_library_favorites, before);
+    run(&mut h, "appearance.favorite", json!({"look": starred["look"], "favorite": true}));
+    assert_eq!(h.app.preferences.render_library_favorites, with_star, "the Appearance panel's star is the same one");
+}
+
+/// Stars and copies made on a design in a background tab are kept as the shown tab's are, and each
+/// tab's next command lists the picks made on the other (#35760).
+#[test]
+fn picks_made_on_a_background_tab_are_kept_and_every_tab_reads_the_same_ones() {
+    let mut h = Harness::new();
+    run(&mut h, "solid.box", json!({"body_name": "Specimen", "length": 10, "width": 10, "height": 10}));
+    let (materials, looks) = (built_in(&mut h, "material"), built_in(&mut h, "appearance"));
+    let background = send_behind(&mut h);
+    let shown = h.app.session.document_id.clone();
+    let behind = |h: &mut Harness, id: &str, params: Value| -> Value {
+        let out = h.call_queued("engine.execute", json!({"document": background, "command": id, "params": params})).0;
+        assert_eq!(out["ok"], json!(true), "{id}: {out}");
+        out["result"].clone()
+    };
+    let entries = |picks: &Value, list: &str| -> Vec<Value> {
+        picks[list].as_array().map(|rows| rows.iter().map(|row| row["entry"].clone()).collect()).unwrap_or_default()
+    };
+
+    behind(&mut h, "library.entry.favorite", json!({"entry": materials[0], "favorite": true}));
+    assert!(h.app.preferences.library_favorites.contains(&materials[0]), "a background tab's star is kept");
+    assert_eq!(entries(&run(&mut h, "library.entry.picks", json!({})), "favorites"), [json!(materials[0])]);
+    run(&mut h, "library.entry.favorite", json!({"entry": materials[0], "favorite": false}));
+    run(&mut h, "library.entry.favorite", json!({"entry": materials[1], "favorite": true}));
+    let picks = behind(&mut h, "library.entry.picks", json!({}));
+    assert_eq!(entries(&picks, "favorites"), [json!(materials[1])], "the background tab lists the shown tab's star");
+
+    behind(&mut h, "material.assign", json!({"bodies": ["Specimen"], "entry": materials[2]}));
+    behind(&mut h, "appearance.assign", json!({"bodies": ["Specimen"], "entry": looks[0]}));
+    assert_eq!(h.app.preferences.library_recent, [looks[0].clone(), materials[2].clone()], "copies made there are recent, newest first");
+    assert_eq!(entries(&run(&mut h, "library.entry.picks", json!({})), "recent"), [json!(looks[0]), json!(materials[2])]);
+
+    run(&mut h, "solid.box", json!({"body_name": "Front", "length": 10, "width": 10, "height": 10}));
+    run(&mut h, "material.assign", json!({"bodies": ["Front"], "entry": materials[3]}));
+    let picks = behind(&mut h, "library.entry.picks", json!({}));
+    assert_eq!(entries(&picks, "recent").first(), Some(&json!(materials[3])), "the background tab lists the shown tab's copy");
+
+    // A batch's next step sees the step before it.
+    let star = json!({"command": "library.entry.favorite", "params": {"entry": materials[1], "favorite": false}});
+    let steps = json!([star, {"command": "library.entry.picks", "params": {}}]);
+    let out = h.call_queued("engine.batch", json!({"document": background, "commands": steps})).0;
+    assert_eq!(out["result"]["completed"], json!(2), "{out}");
+    assert_eq!(out["result"]["results"][1]["favorites"], json!([]), "{out}");
+
+    // A look's star, by its entry and by the look itself, is the Render library's there too.
+    let before = h.app.preferences.render_library_favorites.clone();
+    let starred = behind(&mut h, "library.entry.favorite", json!({"entry": looks[0], "favorite": true}));
+    assert_eq!(h.app.preferences.render_library_favorites.len(), before.len() + 1);
+    behind(&mut h, "appearance.favorite", json!({"look": starred["look"], "favorite": false}));
+    assert_eq!(h.app.preferences.render_library_favorites, before);
+    assert_eq!(h.app.session.document_id, shown, "the shown tab stayed");
+}
+
+/// With the Render library's 256 favourites kept, another look's star is refused with the limit, by
+/// its entry and by the look, in the shown tab and in a background one; one already kept is starred
+/// again without a change (#35760).
+#[test]
+fn a_look_star_past_the_render_librarys_limit_is_refused() {
+    let mut h = Harness::new();
+    let looks = built_in(&mut h, "appearance");
+    let kept = run(&mut h, "library.entry.favorite", json!({"entry": looks[0], "favorite": true}));
+    for i in h.app.preferences.render_library_favorites.len()..256 {
+        h.app.preferences.render_library_favorites.insert(("surfaces".into(), format!("SURF-{i}")));
+    }
+    let full = h.app.preferences.render_library_favorites.clone();
+    assert_eq!(full.len(), 256);
+    let star = json!({"entry": looks[1], "favorite": true});
+    let why = refused(&mut h, "library.entry.favorite", star.clone());
+    assert!(why.contains("at most 256"), "{why}");
+    let why = refused(&mut h, "appearance.favorite", json!({"look": {"name": "Shop blue", "color": [20, 40, 200]}, "favorite": true}));
+    assert!(why.contains("at most 256"), "{why}");
+    run(&mut h, "library.entry.favorite", json!({"entry": looks[0], "favorite": true}));
+    run(&mut h, "appearance.favorite", json!({"look": kept["look"], "favorite": true}));
+
+    let background = send_behind(&mut h);
+    let look = json!({"look": {"name": "Shop blue", "color": [20, 40, 200]}, "favorite": true});
+    for (id, params) in [("library.entry.favorite", star), ("appearance.favorite", look)] {
+        let out = h.call_queued("engine.execute", json!({"document": background, "command": id, "params": params})).0;
+        assert!(out["error"].as_str().is_some_and(|why| why.contains("at most 256")), "{id}: {out}");
+    }
+    assert_eq!(h.app.preferences.render_library_favorites, full, "nothing was added or lost");
+}
+
+/// While a library can't be read, a material's star still goes, by its id. An appearance's is kept
+/// by its look, which can't be read then: taking it away by its entry is refused and says how to,
+/// never reported as done (#35760).
+#[test]
+fn a_look_star_of_an_offline_library_is_refused_not_reported_gone() {
+    let shop = Shop::new("offline");
+    let mut h = Harness::new();
+    run(&mut h, "library.places.add", json!({"path": shop.path(), "kind": "library"}));
+    h.frame();
+    finish(&mut h);
+    let steel = json!({"kind": "material", "value": {"name": "Steel", "density_g_cm3": 7.85}});
+    let blue = json!({"kind": "appearance", "value": {"name": "Shop blue", "color": [20, 40, 200], "opacity": 1.0}});
+    let steel = run(&mut h, "library.entry.add", json!({"library": "user.offline", "definition": steel}))["entry"].clone();
+    let blue = run(&mut h, "library.entry.add", json!({"library": "user.offline", "definition": blue}))["entry"].clone();
+    run(&mut h, "library.entry.favorite", json!({"entry": steel, "favorite": true}));
+    let look = run(&mut h, "library.entry.favorite", json!({"entry": blue, "favorite": true}))["look"].clone();
+    let with_star = h.app.preferences.render_library_favorites.clone();
+
+    std::fs::remove_dir_all(&shop.0).unwrap();
+    run(&mut h, "library.places.refresh", json!({"path": shop.path()}));
+    h.frame();
+    finish(&mut h);
+    run(&mut h, "library.entry.favorite", json!({"entry": steel, "favorite": false}));
+    assert!(h.app.preferences.library_favorites.is_empty(), "a material's star goes by its id");
+    let why = refused(&mut h, "library.entry.favorite", json!({"entry": blue, "favorite": false}));
+    assert!(why.contains("appearance.favorite"), "it says how to take the star away: {why}");
+    assert_eq!(h.app.preferences.render_library_favorites, with_star);
+    run(&mut h, "appearance.favorite", json!({"look": look, "favorite": false}));
+    assert_eq!(h.app.preferences.render_library_favorites.len(), with_star.len() - 1, "the way it names works");
+    run(&mut h, "library.entry.favorite", json!({"entry": steel, "favorite": false}));
+}
+
+/// A design in a background tab reads the user's libraries as they are now: a library added while
+/// it was behind is starred from, an entry written there is seen by the shown tab, and one changed
+/// in the shown tab is starred by its new look (#35760).
+#[test]
+fn a_background_tab_stars_from_the_libraries_as_they_are_now() {
+    let shop = Shop::new("behind");
+    let mut h = Harness::new();
+    let background = send_behind(&mut h);
+    let behind = |h: &mut Harness, id: &str, params: Value| -> Value {
+        let out = h.call_queued("engine.execute", json!({"document": background, "command": id, "params": params})).0;
+        assert_eq!(out["ok"], json!(true), "{id}: {out}");
+        out["result"].clone()
+    };
+    run(&mut h, "library.places.add", json!({"path": shop.path(), "kind": "library"}));
+    h.frame();
+    finish(&mut h);
+    let blue = |color: [u8; 3]| json!({"kind": "appearance", "value": {"name": "Shop blue", "color": color, "opacity": 1.0}});
+    let added = behind(&mut h, "library.entry.add", json!({"library": "user.behind", "definition": blue([20, 40, 200])}));
+    let listed = run(&mut h, "library.entry.list", json!({"library": "user.behind"}));
+    assert_eq!(listed["entries"][0]["id"], added["entry"], "the shown tab sees the entry written behind it: {listed}");
+    let edit = json!({"entry": added["entry"], "revision": listed["entries"][0]["revision"], "definition": blue([10, 20, 150])});
+    run(&mut h, "library.entry.edit", edit);
+    let starred = behind(&mut h, "library.entry.favorite", json!({"entry": added["entry"], "favorite": true}));
+    assert_eq!(starred["look"]["color"], json!("#0a1496"), "the look as it is now");
+}
+
+/// A dry run's batch (`discard`) leaves the user's picks as they were, in the shown tab and in a
+/// background one: its client puts only the design back.
+#[test]
+fn a_dry_run_leaves_the_picks_as_they_were() {
+    let mut h = Harness::new();
+    run(&mut h, "solid.box", json!({"body_name": "Specimen", "length": 10, "width": 10, "height": 10}));
+    let (materials, looks) = (built_in(&mut h, "material"), built_in(&mut h, "appearance"));
+    let step = |id: &str, params: Value| json!({"command": id, "params": params});
+    let dry = json!({"discard": true, "commands": [
+        step("library.entry.favorite", json!({"entry": materials[0], "favorite": true})),
+        step("library.entry.favorite", json!({"entry": looks[0], "favorite": true})),
+        step("material.assign", json!({"bodies": ["Specimen"], "entry": materials[1]})),
+        step("library.entry.picks", json!({})),
+    ]});
+    let picks = |h: &Harness| {
+        let p = &h.app.preferences;
+        (p.library_favorites.clone(), p.library_recent.clone(), p.render_library_favorites.clone())
+    };
+    let before = picks(&h);
+    let out = h.call("engine.batch", dry.clone());
+    assert_eq!(out["result"]["completed"], json!(4), "{out}");
+    assert_eq!(out["result"]["results"][3]["favorites"][0]["entry"], json!(materials[0]), "its own steps see them: {out}");
+    assert_eq!(picks(&h), before, "in the shown tab");
+
+    let mut behind = dry;
+    behind["document"] = json!(send_behind(&mut h));
+    let out = h.call_queued("engine.batch", behind).0;
+    assert_eq!(out["result"]["completed"], json!(4), "{out}");
+    assert_eq!(picks(&h), before, "in a background tab");
 }
