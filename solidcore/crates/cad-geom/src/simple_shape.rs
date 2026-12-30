@@ -320,8 +320,10 @@ fn ball_through4(p: [f64; 3], q: [f64; 3], s: [f64; 3], t: [f64; 3]) -> Option<(
 }
 
 /// The smallest ball round `points` (Welzl): its centre and radius, the radius out to the
-/// farthest point from that centre whatever the rounding. `None` for no points.
-fn enclosing_ball(points: &[[f64; 3]]) -> Option<([f64; 3], f64)> {
+/// farthest point from that centre whatever the rounding. `None` for no points. Points that
+/// are all the same give that point and the radius 0.
+#[must_use]
+pub fn enclosing_ball(points: &[[f64; 3]]) -> Option<([f64; 3], f64)> {
     let points = shuffled(points);
     let mut ball = (*points.first()?, 0.0);
     for (i, &p) in points.iter().enumerate() {

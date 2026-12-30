@@ -1,1 +1,0 @@
-offset: a moved face's round whose contact line passes beside a ball's pole is solved there when it is put back (#38667)
