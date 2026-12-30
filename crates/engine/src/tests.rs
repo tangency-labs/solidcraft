@@ -6650,6 +6650,185 @@ fn measure_part_offsets_require_the_whole_path_even_with_coincident_copies() {
     assert!((mixed["distance_mm"].as_f64().unwrap() - 2.).abs() < 1e-9);
 }
 
+/// The value at `key` of a reply, in order: `[x, y, z]`, `{square_to, along}` or `{along, across}`.
+fn frame_offset(v: &Value) -> Vec<f64> {
+    let named = |names: [&str; 2]| names.iter().filter_map(|n| v.get(n)?.as_f64()).collect::<Vec<_>>();
+    match v.as_array() {
+        Some(list) => list.iter().filter_map(Value::as_f64).collect(),
+        None if v.get("square_to").is_some() => named(["square_to", "along"]),
+        None => named(["along", "across"]),
+    }
+}
+
+#[track_caller]
+fn assert_offset(v: &Value, wanted: &[f64]) {
+    let found = frame_offset(v);
+    assert!(found.len() == wanted.len() && found.iter().zip(wanted).all(|(a, b)| (a - b).abs() < 1e-9), "{v}, wanted {wanted:?}");
+}
+
+/// Two 10 mm cubes with corners at (0, 0, 0) and (30, 40, 12), and an empty component `Bracket`
+/// at (10, 0, 0), turned 90° about Z: its X runs along the world's Y and its Y against the world's
+/// X. Returns the design, the two corners as items and Bracket's occurrence.
+fn cubes_and_a_turned_bracket() -> (Session, [Value; 2], u64) {
+    let mut s = Session::default();
+    for (body, corner) in [("Body1", [0, 0, 0]), ("Body2", [30, 40, 12])] {
+        run(&mut s, "solid.box", json!({"body_name": body, "corner": corner, "length": 10, "width": 10, "height": 10, "operation": "new"}));
+    }
+    let bracket = run(&mut s, "component.create", json!({"name": "Bracket", "grounded": false}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "occurrence.move", json!({"occurrence": bracket, "axis": [0, 0, 1], "angle": "90 deg", "translate": [10, 0, 0], "capture": true}));
+    let corner = |body: &str, point: [i32; 3]| json!({"type": "vertex", "body": body, "point": point});
+    (s, [corner("Body1", [0, 0, 0]), corner("Body2", [30, 40, 12])], bracket)
+}
+
+/// #44921: the offsets between two corners along a picked frame, and the same distance and world
+/// offsets in every one.
+#[test]
+fn measure_gives_the_offsets_along_a_picked_frame() {
+    let (mut s, [a, b], bracket) = cubes_and_a_turned_bracket();
+    // 30² + 40² + 12² = 51.420²; 30² + 40² = 50²; 40² + 12² = 41.761².
+    let distance = 2644f64.sqrt();
+    let across = 1744f64.sqrt();
+    let face = |body: &str, point: [i32; 3]| json!({"type": "face", "body": body, "point": point});
+    let turned = [40.0, -30.0, 12.0];
+    let origin = |item: &str| crate::origins::key(&[bracket], item);
+    for (frame, kind, wanted) in [
+        (json!({"type": "vertex", "body": "", "point": [0, 0, 0]}), "axes", &[30.0, 40.0, 12.0][..]),
+        (json!({"occurrence": bracket}), "axes", &turned[..]),
+        (json!({"type": "occurrence", "path": [bracket]}), "axes", &turned[..]),
+        (json!({"type": "construction_point", "name": origin("O")}), "axes", &turned[..]),
+        (json!({"plane": "XY"}), "plane", &[12.0, 50.0][..]),
+        // The top of the first cube looks up, its bottom down.
+        (face("Body1", [5, 5, 10]), "plane", &[12.0, 50.0][..]),
+        (face("Body1", [5, 5, 0]), "plane", &[-12.0, 50.0][..]),
+        (json!({"axis": "X"}), "axis", &[30.0, across][..]),
+        (json!({"type": "axis", "name": origin("X")}), "axis", &[40.0, 1044f64.sqrt()][..]),
+        (json!({"type": "plane", "name": origin("YZ")}), "plane", &[40.0, 1044f64.sqrt()][..]),
+    ] {
+        for (items, sign) in [(json!([a, b]), 1.0), (json!([b, a]), -1.0)] {
+            let r = run(&mut s, "inspect.measure", json!({"items": items, "frame": frame}));
+            assert!((r["distance_mm"].as_f64().unwrap() - distance).abs() < 1e-9, "{frame}: {r}");
+            assert_offset(&r["delta"], &[30.0 * sign, 40.0 * sign, 12.0 * sign]);
+            assert_eq!(r["frame"]["kind"], json!(kind), "{frame}");
+            // Turned round, the signed offsets change their sign and the lengths don't.
+            let signed: Vec<f64> = match kind {
+                "axes" => wanted.iter().map(|v| v * sign).collect(),
+                "plane" => vec![wanted[0] * sign, wanted[1]],
+                _ => vec![wanted[0] * sign, wanted[1]],
+            };
+            assert_offset(&r["frame"]["delta"], &signed);
+        }
+    }
+    // A joint origin on the first cube's top looks up; how it is turned about that is its own.
+    run(&mut s, "joint.origin", json!({"name": "Mount", "face": [5, 5, 10]}));
+    for frame in [json!({"joint_origin": "Mount"}), json!({"type": "joint_origin", "name": "Mount"})] {
+        let r = run(&mut s, "inspect.measure", json!({"items": [a, b], "frame": frame}));
+        let found = frame_offset(&r["frame"]["delta"]);
+        assert!(found.len() == 3 && (found[0].hypot(found[1]) - 50.0).abs() < 1e-9 && (found[2] - 12.0).abs() < 1e-9, "{r}");
+        assert_offset(&r["frame"]["origin"], &[5.0, 5.0, 10.0]);
+    }
+    // A straight edge along X runs one way or the other: 30 mm along it either way.
+    let edge = json!({"type": "edge", "body": "Body1", "point": [5, 0, 0]});
+    let r = run(&mut s, "inspect.measure", json!({"items": [a, b], "frame": edge}));
+    let found = frame_offset(&r["frame"]["delta"]);
+    assert!((found[0].abs() - 30.0).abs() < 1e-9 && (found[1] - across).abs() < 1e-9, "{r}");
+}
+
+/// #44921: a frame with no meaning for a measurement is refused with what a frame can be, and one
+/// for whole bodies too.
+#[test]
+fn measure_refuses_what_is_no_frame() {
+    let (mut s, [a, b], _) = cubes_and_a_turned_bracket();
+    run(&mut s, "solid.sphere", json!({"diameter": 10, "center": [100, 0, 0], "body_name": "Ball", "operation": "new"}));
+    for frame in [
+        a.clone(),
+        json!({"type": "body", "name": "Body1"}),
+        json!({"type": "face", "body": "Ball", "point": [105, 0, 0]}),
+        json!({"nonsense": 1}),
+        json!({"occurrence": 99999}),
+        json!({"axis": "Nowhere"}),
+        json!("XY"),
+    ] {
+        assert!(s.execute("inspect.measure", &json!({"items": [a, b], "frame": frame})).is_err(), "{frame}");
+    }
+    let e = s.execute("inspect.measure", &json!({"frame": {"plane": "XY"}})).unwrap_err().to_string();
+    assert!(e.contains("`frame` needs `items`"), "{e}");
+}
+
+/// #44921: one point, seen from a frame.
+#[test]
+fn measure_gives_where_a_point_is_seen_from_a_frame() {
+    let (mut s, [_, b], bracket) = cubes_and_a_turned_bracket();
+    for (frame, wanted) in [
+        (json!({"occurrence": bracket}), &[40.0, -20.0, 12.0][..]),
+        (json!({"plane": "XY"}), &[12.0][..]),
+        (json!({"axis": "X"}), &[1744f64.sqrt()][..]),
+    ] {
+        let r = run(&mut s, "inspect.measure", json!({"items": [b], "frame": frame}));
+        assert_offset(&r["frame"]["point"], wanted);
+        assert!(r["frame"].get("delta").is_none(), "{r}");
+    }
+}
+
+/// #44921: two copies of one component give their own offsets, a frame that moves takes them along,
+/// and center distance, closest and farthest each use their own two points.
+#[test]
+fn measure_along_a_copy_follows_that_copy() {
+    let (mut s, [a, b], bracket) = cubes_and_a_turned_bracket();
+    let copy = run(&mut s, "occurrence.copy", json!({"occurrence": bracket}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "occurrence.move", json!({"occurrence": copy, "axis": [0, 0, 1], "angle": "90 deg", "capture": true}));
+    let along = |s: &mut Session, id: u64| run(s, "inspect.measure", json!({"items": [a, b], "frame": {"occurrence": id}}))["frame"]["delta"].clone();
+    assert_offset(&along(&mut s, bracket), &[40.0, -30.0, 12.0]);
+    // A quarter turn more: its X runs against the world's X, its Y against the world's Y.
+    assert_offset(&along(&mut s, copy), &[-30.0, -40.0, 12.0]);
+    run(&mut s, "occurrence.move", json!({"occurrence": bracket, "axis": [0, 0, 1], "angle": "90 deg", "capture": false}));
+    assert_offset(&along(&mut s, bracket), &[-30.0, -40.0, 12.0]);
+    // Circles of radius 3 at (0, 0) and 5 at (30, 40): 50 between the centres, 42 and 58 along (0.6, 0.8).
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let circles: Vec<Value> = [([0, 0], 3), ([30, 40], 5)]
+        .into_iter()
+        .map(|(center, radius)| run(&mut s, "sketch.circle.center", json!({"center": center, "radius": radius}))["curves"][0].clone())
+        .map(|id| json!({"type": "sketch_curve", "id": id}))
+        .collect();
+    let r = run(&mut s, "inspect.measure", json!({"items": circles, "frame": {"axis": "Y"}}));
+    for (key, length) in [("center_delta", 50.0), ("delta", 42.0), ("max_delta", 58.0)] {
+        assert_offset(&r["frame"][key], &[0.8 * length, 0.6 * length]);
+    }
+}
+
+/// #44921: the window's frame is found again by its lasting name after an edit, and says so when it
+/// is gone, with the distance still there.
+#[test]
+fn a_measured_frame_is_followed_and_its_loss_is_said() {
+    let (mut s, [a, b], bracket) = cubes_and_a_turned_bracket();
+    let items: Vec<Sel> = [a, b].into_iter().map(|v| serde_json::from_value(v).unwrap()).collect();
+    let made =
+        run(&mut s, "solid.box", json!({"body_name": "Post", "corner": [100, 0, 0], "length": 5, "width": 5, "height": 30, "operation": "new"}));
+    let post = made["feature"].as_u64().unwrap();
+    let index = solidcraft_doc::appearance::face_index_at(s.world_state().unwrap().body("Post").unwrap(), Vec3::new(102.0, 2.0, 30.0)).unwrap();
+    let top = Sel::Face { body: "Post".into(), index, point: Vec3::new(102.0, 2.0, 30.0) };
+    let face = crate::MeasureFrame::new(&s, &top);
+    let part = crate::MeasureFrame::new(&s, &Sel::Occurrence { path: vec![bracket] });
+    let z = |s: &Session| s.measure_items_along(&items, &face)["frame"]["origin"][2].as_f64();
+    assert_eq!(z(&s), Some(30.0));
+    // Nothing picked to measure yet: the frame alone.
+    assert_eq!(s.measure_items_along(&[], &face)["frame"]["kind"], json!("plane"));
+    // A cut through the corner numbers the faces anew, and the top is still the frame.
+    run(&mut s, "solid.box", json!({"corner": [100, 0, 0], "length": 2, "width": 2, "height": 30, "operation": "cut", "targets": ["Post"]}));
+    let r = s.measure_items_along(&items, &face);
+    assert_offset(&r["frame"]["delta"], &[12.0, 50.0]);
+    assert_eq!(z(&s), Some(30.0));
+    // Rolled back before the post, and with the component deleted.
+    run(&mut s, "timeline.suppress", json!({"feature": post, "suppressed": true}));
+    run(&mut s, "component.delete", json!({"component": "Bracket"}));
+    for frame in [&face, &part] {
+        let r = s.measure_items_along(&items, frame);
+        assert!(r["frame_error"].as_str().is_some_and(|why| !why.is_empty()), "{r}");
+        assert!(r.get("frame").is_none());
+        assert!((r["distance_mm"].as_f64().unwrap() - 2644f64.sqrt()).abs() < 1e-9);
+    }
+}
+
 /// Three or more round items measure as a row or a bolt circle (#10170): the gaps centre to
 /// centre in order along the row, the span and whether the spacing is even. A 400 × 40 × 5 panel
 /// with 3 mm holes at x = 22.5, 111.25, 200 and 377.5 on y = 20: three at a pitch of 88.75 and

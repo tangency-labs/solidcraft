@@ -1527,7 +1527,18 @@ pub struct MeasureKeys {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "items_schema")]
     pub items: Option<Vec<Value>>,
+    /// With `items`: what the offsets between two items, or the place of one point, follow besides
+    /// the world's axes. A selection, or its short form: `{occurrence: id or path}`,
+    /// `{joint_origin: name}`, `{plane: name}` or `{axis: name}`; or a face or an edge as in
+    /// `items`. A component, a component's origin point and a joint origin give their three axes, a
+    /// plane or a flat face its normal, an axis, a straight edge or a round face its axis.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Map<String, Value>>")]
+    pub frame: Option<Value>,
 }
+
+/// What `inspect.measure` says of a `frame` without `items`.
+pub(crate) const MEASURE_FRAME_ALONE: &str = "`frame` needs `items`: bodies are measured in the world";
 
 /// The most items `inspect.measure` takes.
 pub(crate) const MEASURE_MAX_ITEMS: usize = 64;
@@ -1573,7 +1584,11 @@ impl<'de> Deserialize<'de> for MeasureParams {
                 within: None,
                 mode: None,
                 items: Some(list.clone()),
+                frame: value.get("frame").filter(|f| !f.is_null()).cloned(),
             }));
+        }
+        if value.get("frame").is_some() {
+            return Err(D::Error::custom(whole(MEASURE_FRAME_ALONE)));
         }
         if ["body", "bodies"].iter().all(|k| value.get(k).is_some_and(|v| !v.is_null())) {
             return Err(D::Error::custom(whole(MEASURE_BODY_AND_BODIES)));
@@ -1797,6 +1812,63 @@ pub struct PartOffsets {
     pub center_delta: Option<[f64; 3]>,
 }
 
+/// What a measurement's `frame` gives directions for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum FrameKind {
+    /// A component's, its origin's or a joint origin's X, Y and Z.
+    Axes,
+    /// A plane or a flat face: square to it and along it.
+    Plane,
+    /// An axis, a straight edge or a round face: along the axis and across it.
+    Axis,
+}
+
+/// An offset in mm as a frame has it, from the first item to the second.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, JsonSchema)]
+#[serde(untagged)]
+pub enum FrameOffset {
+    /// Along the frame's X, Y and Z, each with its sign.
+    Axes([f64; 3]),
+    Plane {
+        /// Along the plane's normal, with its sign: a face's normal looks out of its body.
+        square_to: f64,
+        /// In the plane, never negative. Absent for one point.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        along: Option<f64>,
+    },
+    Axis {
+        /// Along the axis, with its sign. Absent for one point.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        along: Option<f64>,
+        /// Square to the axis, never negative.
+        across: f64,
+    },
+}
+
+/// The offsets of `inspect.measure` along its `frame`. Each uses the same two points, in the same
+/// order, as the corresponding world offset, so the distance is the same.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct FrameOffsets {
+    pub kind: FrameKind,
+    /// A point of the frame in the world.
+    pub origin: [f64; 3],
+    /// Its unit directions in the world: X, Y and Z, or the plane's normal, or the axis's direction.
+    pub directions: Vec<[f64; 3]>,
+    /// Closest points.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delta: Option<FrameOffset>,
+    /// Farthest points.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_delta: Option<FrameOffset>,
+    /// Centres or axes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub center_delta: Option<FrameOffset>,
+    /// One item that is a point: where it is, seen from the frame.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub point: Option<FrameOffset>,
+}
+
 /// The picked items measured: each item, then what its shape gives (for one item), what lies
 /// between the two, the spacing of three or more round ones, or the area inside a loop of edges.
 #[derive(Debug, Default, Serialize, JsonSchema)]
@@ -1885,6 +1957,9 @@ pub struct MeasuredItems {
     /// Only for two faces on the same occurrence, alongside their world offsets.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub part_offsets: Option<PartOffsets>,
+    /// With `frame`: the offsets along it, or where one point is, seen from it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frame: Option<FrameOffsets>,
     /// Two items: which distance is the one to read, `center` or `min`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub measure: Option<MeasureKind>,

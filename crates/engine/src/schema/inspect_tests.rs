@@ -405,7 +405,7 @@ fn inspect_schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<CheckBodyParams>(), &["bodies", "tiny_mm"]);
     assert_keys(
         input_schema_for::<MeasureParams>(),
-        &["bodies", "body", "count_only", "items", "limit", "mode", "names_only", "offset", "summary", "within"],
+        &["bodies", "body", "count_only", "frame", "items", "limit", "mode", "names_only", "offset", "summary", "within"],
     );
     assert_keys(input_schema_for::<CommandsParams>(), &[]);
     assert_keys(input_schema_for::<MaterialListParams>(), &[]);

@@ -69,11 +69,11 @@ fn face_tris(m: &Mesh, f: usize) -> Vec<[Vec3; 3]> {
 
 /// A described item: its geometry, direction (planar face normal, straight edge direction),
 /// description and exact shape.
-struct Item {
+pub(super) struct Item {
     geo: Geo,
     dir: Option<Vec3>,
     json: Value,
-    shape: Shape,
+    pub(super) shape: Shape,
     /// A slot this item is one end of (or the outline of).
     slot: Option<Slot>,
     /// The exact geometry used to find the closest points of two items.
@@ -484,7 +484,7 @@ thread_local! {
 }
 
 /// `sel` in the placed model `st`.
-fn describe(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel) -> Option<Item> {
+pub(super) fn describe(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel) -> Option<Item> {
     describe_as(s, st, sel, true)
 }
 
@@ -1350,7 +1350,7 @@ struct Pick {
 
 /// Resolves a face or edge pick to the [`Sel`] it means, merging the two kernel halves of one
 /// visible item (a split cylinder's patches, a circle's two arcs) into one measurement target.
-fn resolve_pick(st: &solidcraft_doc::ModelState, face: bool, value: &Value) -> std::result::Result<Sel, String> {
+pub(super) fn resolve_pick(st: &solidcraft_doc::ModelState, face: bool, value: &Value) -> std::result::Result<Sel, String> {
     let Pick { body, point, index } = serde_json::from_value(value.clone()).map_err(|e| e.to_string())?;
     let b = st.body(&body).ok_or_else(|| format!("no body named '{body}'"))?;
     let m = b.mesh();
@@ -1414,8 +1414,16 @@ fn spacing(cmd: &str, items: &[Item]) -> Result<Spacing> {
 /// `inspect.measure` with `items`: one or two selections, three or more round ones for their
 /// spacing, or the edges of a closed flat loop for the area inside.
 pub(crate) fn measure_selections(s: &Session, items: &Value) -> Result<Value> {
+    measure_selections_along(s, items, None)
+}
+
+/// [`measure_selections`], with the offsets along the picked `frame` too (#44921).
+pub(super) fn measure_selections_along(s: &Session, items: &Value, frame: Option<&Value>) -> Result<Value> {
     let st = s.world_state()?;
-    let (out, _) = measure_items(s, &st, items, true)?;
+    let (mut out, _) = measure_items(s, &st, items, true)?;
+    if let Some(frame) = frame {
+        out.frame = Some(super::measure_frame::offsets(s, &st, frame, &out).map_err(|e| bad("inspect.measure", format!("`frame`: {e}")))?);
+    }
     serde_json::to_value(MeasureResult { measured: Measured::Items(Box::new(out)), param_warnings: Vec::new() })
         .map_err(|e| bad("inspect.measure", e.to_string()))
 }

@@ -2389,6 +2389,11 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
     // Picked components moved earlier and not captured: Revert Position puts just them back.
     let revertible = if placing { crate::dialogs_move::revertible(app, d) } else { Vec::new() };
     let unresolved_axis = unresolved_coil_axis(d, &app.session);
+    let frame_name = matches!(d.kind, Kind::Measure { .. }).then(|| {
+        let input = d.inputs.get(crate::measure_frame::INPUT)?;
+        Some(selection_label(&app.session, app.preferences.origin_plane_names.facing(&app.cam), d, input, input.items.first()?))
+    });
+    let frame_name = frame_name.flatten();
     match &mut d.kind {
         Kind::Revolve { angle, operation, .. } => {
             let cur = usize::from(to_object_on(&d.inputs));
@@ -2966,7 +2971,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         Kind::Gusset(k) => enter |= crate::dialogs_gusset::rows(app, host, k),
         Kind::FramePlate(k) => enter |= crate::dialogs_frame_plate::rows(app, host, k),
         Kind::Assembly(k) => enter |= crate::dialogs_assembly::rows(app, host, k, &mut d.inputs, &mut d.active),
-        Kind::Measure { result, of, show, dual_units, part_axes, spacing, enclosed, labels, .. } => {
+        Kind::Measure { result, of, show, dual_units, frame, spacing, enclosed, labels, .. } => {
             let mut quick = app.preferences.quick_measure;
             render(
                 host,
@@ -2978,13 +2983,19 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
                 let _ = app.run("view.quick_measure", json!({"on":quick}));
             }
             let drawn = labels.hovered_axis;
-            let kept = measure_rows(app, host, result.as_ref(), of, show, (dual_units, part_axes), (spacing, enclosed), &mut labels.hovered_axis);
+            let mut suggested = None;
+            let along = (frame.as_ref().zip(frame_name.as_deref()), &mut suggested);
+            let kept = measure_rows(app, host, result.as_ref(), of, show, (dual_units, along), (spacing, enclosed), &mut labels.hovered_axis);
             // The view was painted before these rows: paint it again for the new hover.
             if labels.hovered_axis != drawn {
                 host.request_repaint();
             }
             if let Some(params) = kept {
                 crate::kept_measurements::keep(app, d, params);
+            }
+            if let Some((input, part)) = d.inputs.get_mut(crate::measure_frame::INPUT).zip(suggested) {
+                input.items = vec![part];
+                host.request_repaint();
             }
             crate::kept_measurements::rows(app, d, host);
         }
@@ -3321,18 +3332,27 @@ fn measure_rows(
     r: Option<&Value>,
     picks: &[Sel],
     show: &mut Option<Shown>,
-    (dual, part_axes): (&mut bool, &mut bool),
+    (dual, (frame, suggested)): (&mut bool, (Option<(&crate::measure_frame::Picked, &str)>, &mut Option<Sel>)),
     (spacing, enclosed): (&mut bool, &mut bool),
     hovered_axis: &mut Option<usize>,
 ) -> Option<Value> {
     *hovered_axis = None;
     let before = (*spacing, *enclosed);
     let distance = r.and_then(|result| shown_distance(result, *show));
-    let part = r.zip(distance).and_then(|(result, (which, ..))| shown_part_offsets(result, which));
-    if part.is_some() {
-        render(host, [Field::toggle("part_axes", tr!("measure.part_axes"), part_axes).target("measure:part_axes")]);
+    if let Some((crate::measure_frame::Picked { found: Err(why), .. }, _)) = frame {
+        render(host, [Field::content("measure_frame", crate::tool_form::Content::Error(&tr!("measure.frame_error", reason = why)))]);
     }
-    let shown_part = part.filter(|_| *part_axes);
+    // Two faces of one placed part: its axes are the likely frame.
+    if frame.is_none()
+        && let Some(path) = r.and_then(|result| serde_json::from_value(result.get("part_offsets")?.get("path")?.clone()).ok())
+    {
+        let mut clicked = false;
+        render(host, [Field::action("part_axes", tr!("measure.part_axes"), true, &mut clicked).target("measure:part_axes")]);
+        if clicked {
+            *suggested = Some(Sel::Occurrence { path });
+        }
+    }
+    let frame = frame.map(|(_, name)| name);
     render(
         host,
         [
@@ -3369,13 +3389,18 @@ fn measure_rows(
     let primary_mm = |value: &Value| value.as_f64().map(|value| crate::prefs::show_mm(app, value, 1)).unwrap_or_default();
     let secondary_mm = |value: &Value| (*dual).then(|| value.as_f64().map(|value| crate::prefs::show_measure_secondary(app, value, 1))).flatten();
     let copy_mm = |value: &Value| value.as_f64().map(|value| crate::prefs::show_measure(app, value, 1, *dual)).unwrap_or_default();
+    let dual_now = *dual;
+    let offset_row = |key: String, name: String, value: f64| {
+        let (primary, secondary, copy) = offset_texts(app, value, dual_now);
+        (key, name, primary, secondary, copy, None, true)
+    };
     let mut rows = Vec::new();
     // The area inside a loop is what was asked for: it comes before the length of every edge.
     let items_last = r["enclosed"].is_object();
     let mut kept = if items_last { None } else { measured_item_rows(app, host, &keep, items, *dual, false) };
     area_moment_rows(app, host, &r["area_moments"], *dual);
     let current = distance.as_ref().map(|(now, ..)| *now);
-    if let Some((_, distance, a, b)) = distance {
+    if let Some((which, distance, a, b)) = distance {
         if r.get("center_distance").is_some() {
             for (which, label, key) in [
                 (Shown::Centre, crate::quick_measure::centre_distance_label(r), "center_distance"),
@@ -3397,27 +3422,30 @@ fn measure_rows(
                 true,
             ));
         }
-        for (axis, value) in AXIS_OFFSETS.into_iter().zip(axis_offsets(a, b)) {
-            let label = if shown_part.is_some() { tr!("measure.world_offset", axis = axis) } else { axis.to_owned() };
-            rows.push((
-                axis.to_owned(),
-                label,
-                crate::prefs::show_mm(app, value, 1),
-                (*dual).then(|| crate::prefs::show_measure_secondary(app, value, 1)),
-                crate::prefs::show_measure(app, value, 1, *dual),
-                None,
-                true,
-            ));
-        }
-        if let Some((name, offsets)) = shown_part {
-            rows.push(("part_frame".to_owned(), tr!("measure.part_frame", name = name), String::new(), None, String::new(), None, false));
-            for ((key, axis), value) in ["part_x", "part_y", "part_z"].into_iter().zip(AXIS_OFFSETS).zip(offsets) {
-                let name = tr!("measure.part_offset", axis = axis);
-                let primary = trim_negative_zero(crate::prefs::show_mm(app, value, 1));
-                let secondary = (*dual).then(|| trim_negative_zero(crate::prefs::show_measure_secondary(app, value, 1)));
-                let copy = secondary.as_ref().map_or_else(|| primary.clone(), |other| format!("{primary} [{other}]"));
-                rows.push((key.to_owned(), name, primary, secondary, copy, None, true));
+        match frame {
+            None => {
+                for (axis, value) in AXIS_OFFSETS.into_iter().zip(axis_offsets(a, b)) {
+                    rows.push((
+                        axis.to_owned(),
+                        axis.to_owned(),
+                        crate::prefs::show_mm(app, value, 1),
+                        (*dual).then(|| crate::prefs::show_measure_secondary(app, value, 1)),
+                        crate::prefs::show_measure(app, value, 1, *dual),
+                        None,
+                        true,
+                    ));
+                }
             }
+            Some(name) => {
+                for (i, leg) in crate::measure_frame::legs(r, which, a, b).into_iter().enumerate() {
+                    rows.push(offset_row(format!("frame_{i}"), crate::measure_frame::row_name(leg.key, name), leg.value));
+                }
+            }
+        }
+    }
+    if let Some(name) = frame {
+        for (key, name, value) in crate::measure_frame::point_rows(r, name) {
+            rows.push(offset_row(key.to_owned(), name, value));
         }
     }
     if let Some(angle) = r["angle_deg"].as_f64().filter(|_| items.len() == 2) {
@@ -3474,9 +3502,9 @@ fn measure_rows(
             crate::tool_form::Accessory::Readouts {
                 namespace: "measure",
                 secondary_label,
-                // Keep both sets of offsets in the panel's own scroll area. A nested
+                // Keep the longer rows of a frame in the panel's own scroll area. A nested
                 // table below two face reports can shrink to just its column headings.
-                wrapped: shown_part.is_some(),
+                wrapped: frame.is_some(),
                 rows: readouts,
                 chosen: &mut chosen,
                 hovered: &mut hovered,
@@ -3499,17 +3527,6 @@ fn measure_rows(
     kept.or_else(|| keep.params(kept_as(&acted.and_then(|i| rows.get(i))?.0)?, None))
 }
 
-/// Follow the distance actually shown, even when the previous choice is unavailable.
-fn shown_part_offsets(r: &Value, which: Shown) -> Option<(&str, [f64; 3])> {
-    let part = r.get("part_offsets")?;
-    let key = match which {
-        Shown::Min => "delta",
-        Shown::Max => "max_delta",
-        Shown::Centre => "center_delta",
-    };
-    Some((part.get("name")?.as_str()?, vec3_of(part.get(key)?)?.into()))
-}
-
 /// A rotation can leave a tiny negative residue. Suppress its sign only when
 /// this unit's formatted value has already rounded to zero.
 fn trim_negative_zero(mut text: String) -> String {
@@ -3519,6 +3536,14 @@ fn trim_negative_zero(mut text: String) -> String {
         text.remove(0);
     }
     text
+}
+
+/// A signed offset as shown: in the design's units, in the second ones when `dual`, and in both.
+pub(crate) fn offset_texts(app: &SolveApp, value: f64, dual: bool) -> (String, Option<String>, String) {
+    let primary = trim_negative_zero(crate::prefs::show_mm(app, value, 1));
+    let secondary = dual.then(|| trim_negative_zero(crate::prefs::show_measure_secondary(app, value, 1)));
+    let both = secondary.as_ref().map_or_else(|| primary.clone(), |other| format!("{primary} [{other}]"));
+    (primary, secondary, both)
 }
 
 /// The rows of a pair's X, Y and Z offsets, in the Measure tool and in quick measurement.
@@ -3531,9 +3556,9 @@ pub(crate) fn axis_offsets(a: Vec3, b: Vec3) -> [f64; 3] {
     [delta.x.abs(), delta.y.abs(), delta.z.abs()]
 }
 
-/// The axis (0, 1, 2) whose offset a Measure row with this key shows.
+/// Which offset (0, 1, 2) a Measure row with this key shows: along the world's axes or a frame's.
 fn offset_axis(key: &str) -> Option<usize> {
-    AXIS_OFFSETS.iter().position(|axis| *axis == key)
+    AXIS_OFFSETS.iter().position(|axis| *axis == key).or_else(|| key.strip_prefix("frame_")?.parse().ok())
 }
 
 /// The origin planes the view sees edge-on, as lines with nothing to click (#17606): in a top
@@ -3605,7 +3630,16 @@ mod tests {
                         },
                         |ui| {
                             crate::ui_kit::scope(ui, |ui| {
-                                measure_rows(&h.app, ui, Some(&r), &[], &mut None, (&mut true, &mut false), (&mut false, &mut false), &mut None)
+                                measure_rows(
+                                    &h.app,
+                                    ui,
+                                    Some(&r),
+                                    &[],
+                                    &mut None,
+                                    (&mut true, (None, &mut None)),
+                                    (&mut false, &mut false),
+                                    &mut None,
+                                )
                             });
                         },
                     );
@@ -3674,7 +3708,7 @@ mod tests {
                     |ui| {
                         ui.set_width(520.0);
                         crate::ui_kit::scope(ui, |ui| {
-                            measure_rows(app, ui, Some(result), &[], shown, (&mut dual, &mut false), (&mut false, &mut false), &mut None)
+                            measure_rows(app, ui, Some(result), &[], shown, (&mut dual, (None, &mut None)), (&mut false, &mut false), &mut None)
                         });
                     },
                 )

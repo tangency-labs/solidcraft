@@ -258,8 +258,23 @@ fn measurement_axis_distances_follow_the_upstream_centre_min_and_max_choices() {
     }
 }
 
+/// The frame Measure's offsets follow, as picked.
+fn frame_pick(h: &Harness) -> Option<Sel> {
+    h.app.dialog.as_ref().unwrap().inputs.get(1).and_then(|i| i.items.first()).cloned()
+}
+
+/// What the rows of the panel show: each row's name with its value.
+fn shown_rows(h: &mut Harness, rows: &[(&str, &str)]) {
+    let texts = painted_text(h);
+    for (name, value) in rows {
+        assert!(texts.iter().any(|t| t == name) && texts.iter().any(|t| t == value), "{name} {value}: {texts:?}");
+    }
+}
+
+/// Two faces of one placed part offer its axes as the frame (#43155, #44921). The plate is 4 mm
+/// thick, and turned 30° about Y its top's middle (0, 0, 4) stands at (2, 0, 2√3).
 #[test]
-fn measure_shows_signed_part_offsets_on_request_without_replacing_world_distances() {
+fn measure_offers_the_axes_of_the_part_both_faces_are_on() {
     let mut h = Harness::new();
     h.app.home.open = false;
     h.app.preferences.language = "en".into();
@@ -280,60 +295,125 @@ fn measure_shows_signed_part_offsets_on_request_without_replacing_world_distance
         })
         .collect();
     h.app.start("inspect.measure");
+    h.frames(5);
     let before = result(&h).clone();
-    check_plate_readout(&mut h, "world", false);
-    h.step(&json!({"click":{"handle":"measure:part_axes"}})).unwrap();
-    check_plate_readout(&mut h, "part", true);
-    assert_eq!(*result(&h), before);
-    h.call("ui.resize", json!({"width":960,"height":600}));
-    check_plate_readout(&mut h, "small", true);
-    h.step(&json!({"click":{"handle":"measure:part_axes"}})).unwrap();
+    shown_rows(&mut h, &[("ΔX", "2.000 mm"), ("ΔZ", "3.464 mm")]);
+    // Drawn again at the size of the window, for the places of its buttons.
     h.frames(3);
-    assert!(crate::scenario::rect_of("dialog:report:part_z").is_none());
-    assert!(crate::scenario::rect_of("dialog:column:measure_results:Value").is_some());
+    press(&mut h, "measure:part_axes");
+    let path = vec![made["occurrence"].as_u64().unwrap()];
+    assert_eq!(frame_pick(&h), Some(Sel::Occurrence { path: path.clone() }));
+    let name = h.app.session.occurrence_placement(&path).unwrap().name;
+    // The rows of the frame are reached by scrolling the panel, in a small window too.
+    for size in [json!({"width":1280,"height":720}), json!({"width":960,"height":600})] {
+        h.call("ui.resize", size);
+        frame_rows_in_reach(&mut h, &[&format!("{name} ΔX"), "0.000 mm", &format!("{name} ΔZ"), "-4.000 mm"]);
+    }
+    h.call("ui.resize", json!({"width":1280,"height":720}));
+    h.frames(5);
+    let texts = painted_text(&mut h);
+    assert!(texts.iter().any(|t| t == "X: 0.000 mm"), "a zero in the view has no sign: {texts:?}");
+    assert!(!texts.iter().any(|t| t == "ΔX"), "the rows follow the frame alone: {texts:?}");
+    for key in ["distance_mm", "from", "to", "delta"] {
+        assert_eq!(result(&h)[key], before[key], "{key} is the world's");
+    }
+    assert!(crate::scenario::rect_of("measure:part_axes").is_none(), "the offer is taken");
+    // The field emptied: the world again.
+    h.frames(3);
+    let at = crate::scenario::rect_of("dialog:body:viewport").unwrap().center();
+    h.call("ui.scroll", json!({"x":at.x,"y":at.y,"delta":1000}));
+    h.frames(28);
+    press(&mut h, "dialog:clear:measure.offsets_along");
+    assert_eq!(*result(&h), before);
+    shown_rows(&mut h, &[("ΔX", "2.000 mm"), ("ΔZ", "3.464 mm")]);
 }
 
-fn check_plate_readout(h: &mut Harness, name: &str, local: bool) {
+/// The three rows of a component's axes, scrolled to in the panel, show the `labels` inside it.
+fn frame_rows_in_reach(h: &mut Harness, labels: &[&str]) {
     use crate::scenario::rect_of;
-    let save = |h: &mut Harness, suffix: &str| {
-        if let Ok(dir) = std::env::var("SOLIDCRAFT_PART_AXES_EVIDENCE") {
-            h.picture().save(std::path::Path::new(&dir).join(format!("{name}{suffix}.png"))).unwrap();
-        }
-    };
     h.frames(5);
-    save(h, "");
-    assert_eq!(rect_of("dialog:report:part_z").is_some(), local);
-    if !local {
-        assert!(rect_of("dialog:column:measure_results:Value").is_some());
-        return;
-    }
     let body = rect_of("dialog:body:viewport").unwrap();
-    let scroll = |h: &mut Harness, delta: f32| {
-        let at = body.center();
-        h.call("ui.scroll", json!({"x":at.x,"y":at.y,"delta":delta}));
-        h.frames(28);
-        h.call("ui.move", json!({"x":5,"y":5}));
-        h.frames(3);
-    };
-    for (first, last, suffix) in [("distance", "ΔZ", "-world"), ("part_frame", "part_z", "-part")] {
-        let cell = |key: &str| rect_of(&format!("dialog:report:{key}")).unwrap();
-        scroll(h, body.center().y - cell(first).union(cell(last)).center().y);
-        save(h, suffix);
-        // Check the text inside the actual scroll viewport at this window size.
-        let visible = |label: &str| {
-            h.shapes.iter().any(|s| {
-                matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == label
-                && s.clip_rect.intersect(body).contains(t.pos + t.galley.size() * 0.5))
-            })
-        };
-        let expected =
-            if first == "distance" { ["World ΔX", "2.000 mm", "3.464 mm", "4.000 mm"] } else { ["Part ΔX", "Part ΔY", "Part ΔZ", "-4.000 mm"] };
-        for label in expected {
-            assert!(visible(label), "{name} {suffix}: {label} in {body:?}");
-        }
-        assert!(!visible("-0.000 mm"));
+    let cell = |key: &str| rect_of(&format!("dialog:report:{key}")).unwrap();
+    let delta = body.center().y - cell("frame_0").union(cell("frame_2")).center().y;
+    h.call("ui.scroll", json!({"x":body.center().x,"y":body.center().y,"delta":delta}));
+    h.frames(28);
+    h.call("ui.move", json!({"x":5,"y":5}));
+    h.frames(3);
+    let shown: Vec<_> = h
+        .shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) if s.clip_rect.intersect(body).contains(t.pos + t.galley.size() * 0.5) => Some(t.galley.text().to_owned()),
+            _ => None,
+        })
+        .collect();
+    for label in labels {
+        assert!(shown.iter().any(|t| t == label), "{label}: {shown:?}");
     }
-    scroll(h, 1000.);
+    assert!(!shown.iter().any(|t| t == "-0.000 mm"), "{shown:?}");
+}
+
+/// Two corners 30, 40 and 12 mm apart on one post, and an empty component `Bracket` at (10, 0, 0)
+/// turned 90° about Z, with Measure open on the two corners.
+fn post_and_a_turned_bracket() -> (Harness, u64) {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.preferences.language = "en".into();
+    h.app.run("solid.box", json!({"length":30,"width":40,"height":12,"corner":[0,0,0],"body_name":"Post"})).unwrap();
+    let id = h.app.run("component.create", json!({"name":"Bracket","grounded":false})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("component.activate", json!({"component":0})).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence":id,"axis":[0,0,1],"angle":"90 deg","translate":[10,0,0],"capture":true})).unwrap();
+    h.app.session.selection = [[0., 0., 0.], [30., 40., 12.]].into_iter().map(|p| Sel::Vertex { body: "Post".into(), point: p.into() }).collect();
+    h.app.start("inspect.measure");
+    h.call("ui.view", json!({"view":"fit"}));
+    h.frames(3);
+    (h, id)
+}
+
+/// Offsets along a frame picked in the Browser or in the view (#44921): the rows and the path in
+/// the view follow it, the distance stays, and the next click measures again.
+#[test]
+fn measure_offsets_follow_a_frame_picked_in_the_browser_and_in_the_view() {
+    let (mut h, id) = post_and_a_turned_bracket();
+    let labels = |h: &mut Harness| painted_text(h);
+    let texts = labels(&mut h);
+    assert!(texts.contains(&"World".into()) && texts.contains(&"X: 30.00 mm".into()), "{texts:?}");
+    press(&mut h, "dialog:measure.offsets_along");
+    press(&mut h, &format!("row:occurrence:{id}"));
+    h.frames(3);
+    assert_eq!(frame_pick(&h), Some(Sel::Occurrence { path: vec![id] }));
+    assert_eq!(h.app.dialog.as_ref().unwrap().active, 0, "the next click measures again");
+    let texts = labels(&mut h);
+    for text in ["Bracket:1 ΔX", "X: 40.00 mm", "Y: -30.00 mm", "Z: 12.00 mm", "51.42 mm"] {
+        assert!(texts.iter().any(|t| t == text), "{text}: {texts:?}");
+    }
+    assert!(crate::scenario::handle_at("measure:frame").is_some(), "the view shows the frame");
+    // The top of the post, picked in the view: 12 mm square to it and 50 mm along it.
+    h.call("ui.view", json!({"view":"top"}));
+    h.frames(3);
+    press(&mut h, "dialog:measure.offsets_along");
+    h.step(&json!({"click":{"world":[20, 10, 12]}})).unwrap();
+    h.frames(3);
+    assert!(matches!(frame_pick(&h), Some(Sel::Face { .. })), "{:?}", frame_pick(&h));
+    let texts = labels(&mut h);
+    for text in ["Square: 12.00 mm", "Along: 50.00 mm", "51.42 mm"] {
+        assert!(texts.iter().any(|t| t == text), "{text}: {texts:?}");
+    }
+}
+
+/// #44921: a frame that is gone is said, and the offsets don't go back to the world's unasked.
+#[test]
+fn measure_says_that_its_frame_is_gone() {
+    let (mut h, id) = post_and_a_turned_bracket();
+    h.app.dialog.as_mut().unwrap().inputs[1].items = vec![Sel::Occurrence { path: vec![id] }];
+    h.frames(3);
+    h.app.run("component.delete", json!({"component":"Bracket"})).unwrap();
+    h.frames(3);
+    let texts = painted_text(&mut h);
+    assert!(texts.iter().any(|t| t.starts_with("No offsets: ")), "{texts:?}");
+    assert!(!texts.iter().any(|t| t == "ΔX" || t.starts_with("X: ")), "{texts:?}");
+    assert!(texts.iter().any(|t| t == "51.42 mm"), "the distance is still there: {texts:?}");
+    assert_eq!(frame_pick(&h), Some(Sel::Occurrence { path: vec![id] }));
 }
 
 #[test]
@@ -1120,6 +1200,12 @@ fn keep_saves_the_value_of_its_row_with_the_design() {
         ("max", "max_distance", "Farthest distance 1", &r["max"]),
     ];
     for (i, (row, value, name, number)) in rows.into_iter().enumerate() {
+        if row == "max" {
+            // The last row of the distances' own list is reached by scrolling it.
+            let at = crate::scenario::handle_at("measure:keep:distance_mm").unwrap();
+            h.call("ui.scroll", json!({"x":at[0],"y":at[1],"delta":-200}));
+            h.frames(28);
+        }
         press(&mut h, &format!("measure:keep:{row}"));
         assert_eq!(kept_in_design(&h).last(), Some(&(name.to_owned(), value.to_owned())), "{row}: {:?}", h.app.status);
         assert_eq!(h.app.session.undo.len(), undo + i + 1, "one undo step each");

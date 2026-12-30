@@ -544,6 +544,22 @@ fn capture_one(s: &Session, scene: &Scene, pick: &MeasurementPick, cmd: &str) ->
     Ok(item)
 }
 
+/// The face or edge `sel` names, as a kept measurement keeps one; `None` for anything else, and for
+/// one with no lasting name.
+pub(super) fn kept_pick(s: &Session, sel: &Sel) -> Option<MeasuredItem> {
+    if matches!(sel, Sel::Body { .. }) {
+        return None;
+    }
+    let pick = serde_json::from_value(s.measurement_item(sel).ok()?).ok()?;
+    capture_one(s, &Scene::new(s).ok()?, &pick, "inspect.measure").ok()
+}
+
+/// Where a pick kept by [`kept_pick`] is now, as `inspect.measure` takes it, or why it can't be found.
+pub(super) fn pick_now(s: &Session, kept: &MeasuredItem) -> std::result::Result<Value, String> {
+    let scene = Scene::new(s).map_err(|e| plain(&e))?;
+    stand(s, &scene, kept).pick
+}
+
 /// The face picked on `shown` and the point of it picked, by its exact surface.
 fn face_picked(scene: &Scene, shown: &ModelBody, index: Option<usize>, at: Option<Vec3>) -> Option<(usize, Vec3)> {
     match (index, at) {

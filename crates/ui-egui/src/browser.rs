@@ -3497,7 +3497,8 @@ fn occurrence_rows_inner(
         crate::dialogs_part_size::open(app, placement.component);
     }
     let rename_here = r.slow_rename && app.dialog.is_none();
-    if r.clicked && (takes_components || crate::dialogs_move::picks_components(app)) {
+    let takes_frame = app.dialog.as_ref().is_some_and(crate::measure_frame::picking);
+    if r.clicked && (takes_components || takes_frame || crate::dialogs_move::picks_components(app)) {
         if let Some(mut d) = app.dialog.take() {
             d.pick(&app.session, Sel::Occurrence { path: path.to_vec() });
             app.dialog = Some(d);
@@ -3919,7 +3920,7 @@ pub(crate) fn joint_origin_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: 
         );
         if r.clicked
             && !r.eye
-            && let Some(d) = app.dialog.as_mut().filter(|d| crate::dialogs_move::coordinates::pick_active(d))
+            && let Some(d) = app.dialog.as_mut().filter(|d| crate::dialogs_move::coordinates::pick_active(d) || crate::measure_frame::picking(d))
         {
             d.pick(&app.session, sel);
             continue;

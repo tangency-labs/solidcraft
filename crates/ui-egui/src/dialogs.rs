@@ -44,7 +44,7 @@ pub(crate) use dense::angle_step;
 pub(crate) use dense::name_row;
 #[cfg(test)]
 pub(crate) use dense::primitive_label;
-pub(crate) use dense::{AXIS_OFFSETS, axis_offsets};
+pub(crate) use dense::{AXIS_OFFSETS, axis_offsets, offset_texts};
 pub(crate) use targets::AutoTargets;
 pub(crate) use tool_definitions::fields as tool_fields;
 #[path = "dialogs_transform_face.rs"]
@@ -658,8 +658,8 @@ crate::dialog_descriptor::dialog_descriptors! {
             Measure {
                 /// Show an additional metric or inch readout without changing design units.
                 dual_units: bool,
-                /// Show signed offsets along the axes of the part that owns both faces.
-                part_axes: bool,
+                /// What the offsets follow besides the world (`measure.offsets_along`, #44921).
+                frame: Option<crate::measure_frame::Picked>,
                 /// Picks add up past two, to measure the spacing of round edges and holes along
                 /// a row or round a bolt circle (#10170). Off, a third pick starts over.
                 spacing: bool,
@@ -2073,7 +2073,7 @@ impl Dialog {
             "inspect.measure" => Dialog::new(
                 Kind::Measure {
                     dual_units: false,
-                    part_axes: false,
+                    frame: None,
                     spacing: false,
                     enclosed: false,
                     result: None,
@@ -2082,7 +2082,8 @@ impl Dialog {
                     show: None,
                     labels: Default::default(),
                 },
-                vec![SelInput::new(
+                vec![
+                    SelInput::new(
                     "Items",
                     FACES
                         | EDGES
@@ -2100,7 +2101,9 @@ impl Dialog {
                         | selection::CLOUD_POINTS
                         | selection::CUT_FACES,
                     true,
-                )],
+                    ),
+                    crate::measure_frame::input(),
+                ],
             ),
             "solid.pattern.rectangular" => Dialog::new(
                 Kind::PatternRect {
@@ -4113,6 +4116,11 @@ impl Dialog {
             inp.items = keep;
         }
         let picked_at = self.active;
+        // Measure's frame is one pick: the next click measures again.
+        if crate::measure_frame::picking(self) && self.inputs.get(picked_at).is_some_and(|i| !i.items.is_empty()) {
+            self.active = 0;
+        }
+        let Some(inp) = self.inputs.get(picked_at) else { return };
         if !inp.multi && !inp.items.is_empty() && self.active + 1 < count {
             if self.attachment_pick(picked_at) {
                 // A local origin leads to the direction, even on a support with optional picks.
@@ -8841,17 +8849,27 @@ const MEASURE_SEVERAL_ITEMS: usize = 64;
 /// never shows the design as it was.
 fn update_measure(app: &SolveApp, d: &mut Dialog) {
     let items: Vec<Sel> = sels(d, 0).to_vec();
+    let along = sels(d, crate::measure_frame::INPUT).first().cloned();
     let now = Some((measured_design(&app.session), crate::cut_face::cut_by(&app.session, &items)));
-    if let Kind::Measure { result, of, at, labels, .. } = &mut d.kind
-        && (*of != items || *at != now)
+    if let Kind::Measure { result, of, at, labels, frame, .. } = &mut d.kind
+        && let new_frame = frame.as_ref().map(|f| f.frame.pick()) != along.as_ref()
+        && (*of != items || *at != now || new_frame)
     {
         // Another measurement: its labels start in their own places.
-        if *of != items {
+        if *of != items || new_frame {
             *labels = Default::default();
+        }
+        if new_frame {
+            *frame = along.map(|pick| crate::measure_frame::Picked {
+                frame: solidcraft_engine::MeasureFrame::new(&app.session, &pick),
+                found: Err(String::new()),
+            });
         }
         // A cut face still being looked for is measured once it is found.
         let ready = !crate::cut_face::awaited(app, &items);
-        *result = (ready && !items.is_empty()).then(|| app.session.measure_items(&items));
+        // With nothing picked to measure yet the frame is looked for all the same: the view shows it.
+        let measured = (ready && (!items.is_empty() || frame.is_some())).then(|| crate::measure_frame::measure(&app.session, &items, frame.as_mut()));
+        *result = measured.filter(|_| !items.is_empty());
         *of = items;
         *at = now.filter(|_| ready);
     }
@@ -10899,6 +10917,9 @@ pub(crate) fn set_combine_offset_faces(inputs: &mut Vec<SelInput>, active: &mut 
 
 /// What an empty pick field says instead of Select: Target Bodies say All ([`targets::empty_prompt`]).
 pub(crate) fn empty_field_prompt(d: &Dialog, inp: &SelInput) -> Option<&'static str> {
+    if matches!(d.kind, Kind::Measure { .. }) && inp.label == "measure.offsets_along" {
+        return Some(tr!("measure.frame_world"));
+    }
     if inp.label == "Edges" { Some(tr!("Select edges")) } else { targets::empty_prompt(d, inp) }
 }
 

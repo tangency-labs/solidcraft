@@ -1,0 +1,26 @@
+{
+  "en": {
+    "measure.frame_error": "No offsets: {reason}",
+    "measure.frame_world": "World",
+    "measure.offsets_along": "Offsets along",
+    "measure.offsets_along_help": "Pick a component, an origin, a joint origin, a plane, a flat face, an axis, a straight edge or a round face in the view or the Browser. The distance stays the same.",
+    "measure.square_to": "Square to {name}",
+    "measure.along": "Along {name}",
+    "measure.across": "Across {name}",
+    "measure.leg_square": "Square",
+    "measure.leg_along": "Along",
+    "measure.leg_across": "Across"
+  },
+  "de": {
+    "measure.frame_error": "Keine Abstände: {reason}",
+    "measure.frame_world": "Welt",
+    "measure.offsets_along": "Abstände entlang",
+    "measure.offsets_along_help": "Komponente, Ursprung, Gelenkursprung, Ebene, ebene Fläche, Achse, gerade Kante oder runde Fläche in der Ansicht oder im Browser wählen. Der Abstand bleibt gleich.",
+    "measure.square_to": "Senkrecht zu {name}",
+    "measure.along": "Entlang {name}",
+    "measure.across": "Quer zu {name}",
+    "measure.leg_square": "Senkrecht",
+    "measure.leg_along": "Entlang",
+    "measure.leg_across": "Quer"
+  }
+}

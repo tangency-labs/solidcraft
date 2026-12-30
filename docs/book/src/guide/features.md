@@ -117,6 +117,21 @@ holes measure together: the gap between each neighbouring pair in order along th
 whether the spacing is even (and the gap that differs when a hole is left out), and for a bolt
 circle its pitch-circle diameter and the angle between holes.
 
+**Offsets along** says what the X, Y and Z offsets of a distance follow. It starts at the world. Click the
+field, then pick something in the view or the Browser:
+
+| Pick | Offsets |
+|---|---|
+| a component, its Origin's point or a joint origin | ΔX, ΔY and ΔZ along its axes |
+| a plane or a flat face | square to it, and along it |
+| an axis, a straight edge or a round face | along the axis, and across it |
+
+Offsets along a pick have a sign, from the first item to the second; the distance stays the same. With one point
+picked, Measure shows where the point is, seen from the pick. The view shows the pick with its axes or one arrow.
+When both items are faces of one component, **Part axes (1 to 2)** picks that component. If the pick is deleted, or
+the history leaves it out, Measure says so and gives no offsets until you pick again or clear the field. Agents pass
+the same as `frame` to `inspect.measure`.
+
 Press **Keep** next to a result in Measure to keep it with the design. **Kept** below the results
 lists what the design keeps and measures it again after every change, so you need not pick the same
 faces twice. Click a row to see what it measures, rename it or pick something else. A value that

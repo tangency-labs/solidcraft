@@ -776,6 +776,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
         return;
     }
     draw_normal_arrows(app, painter, proj, &d);
+    crate::measure_frame::show(&d, painter, proj, app.cam.half_height());
     if let Kind::Measure { result, show, labels, dual_units, .. } = &mut d.kind {
         labels.start_frame();
         if !ui.input(|i| i.pointer.primary_down()) {
@@ -4257,7 +4258,7 @@ fn measure_line(
         measure_spacing(app, ui, painter, proj, sp, labels, dual);
         return;
     }
-    let Some((_, d, a, b)) = crate::dialogs::shown_distance(r, show) else { return };
+    let Some((which, d, a, b)) = crate::dialogs::shown_distance(r, show) else { return };
     if !a.is_finite() || !b.is_finite() || !d.is_finite() {
         return;
     }
@@ -4280,7 +4281,8 @@ fn measure_line(
     pick_numbers(painter, sa, sb, rect);
     crate::scenario::publish_target("measure:label", rect);
     if app.preferences.measure_axis_distances {
-        measure_components(app, ui, painter, proj, a, b, rect, labels, dual);
+        let legs = crate::measure_frame::legs(r, which, a, b);
+        measure_components(app, ui, painter, proj, &legs, rect, labels, dual);
     }
     if rect != own {
         painter.line_segment([mid, rect.clamp(mid)], Stroke::new(1.0, t.manipulator));
@@ -4396,7 +4398,8 @@ fn pick_number_rects(sa: Pos2, sb: Pos2, size: egui::Vec2, label: egui::Rect) ->
     [a, b]
 }
 
-/// A world-axis-aligned chain between the same two measured points. Zero-length and
+/// A chain between the same two measured points, along the world's axes or the picked frame's
+/// ([`crate::measure_frame::legs`]). Zero-length and
 /// view-aligned legs still get a label; labels move apart when their projections coincide, and
 /// the user can drag each away (`labels` 1 to 3).
 #[allow(clippy::too_many_arguments)]
@@ -4405,20 +4408,17 @@ fn measure_components(
     ui: &mut egui::Ui,
     painter: &egui::Painter,
     proj: &Proj,
-    a: Vec3,
-    b: Vec3,
+    legs: &[crate::measure_frame::Leg],
     total: egui::Rect,
     labels: &mut MeasureLabels,
     dual: bool,
 ) {
     let t = Tokens::get();
-    let x = Vec3::new(b.x, a.y, a.z);
-    let y = Vec3::new(b.x, b.y, a.z);
     let mut occupied = vec![total];
-    for (i, (axis, start, end, color)) in [("x", a, x, t.axis_x), ("y", x, y, t.axis_y), ("z", y, b, t.axis_z)].into_iter().enumerate() {
-        let color = color.lerp_to_gamma(t.text, 0.25);
-        let distance = start.dist(end);
-        if !distance.is_finite() {
+    for (i, leg) in legs.iter().enumerate() {
+        let (axis, [start, end]) = (leg.key, leg.ends);
+        let color = leg.color.lerp_to_gamma(t.text, 0.25);
+        if !leg.value.is_finite() {
             continue;
         }
         // Another offset is hovered in the panel: this one keeps its place but is not drawn.
@@ -4442,7 +4442,7 @@ fn measure_components(
         } else {
             (total.center(), vec2(20.0, 20.0))
         };
-        let text = format!("{}: {}", axis.to_uppercase(), crate::prefs::show_measure(app, distance, 1, dual));
+        let text = format!("{}: {}", leg.name, crate::dialogs::offset_texts(app, leg.value, dual).2);
         let galley = painter.layout_no_wrap(text, egui::FontId::proportional(solidcraft_theme::Tokens::get().font_label), t.text);
         let size = galley.size() + vec2(10.0, 6.0);
         let bounds = proj.rect.shrink(4.0);

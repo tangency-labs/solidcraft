@@ -1,50 +1,26 @@
 {
   "en": {
-    "measure.part_axes": "Part axes (1 to 2)",
-    "measure.part_frame": "Part frame · {name}",
-    "measure.part_offset": "Part {axis}",
-    "measure.world_offset": "World {axis}"
+    "measure.part_axes": "Part axes (1 to 2)"
   },
   "ar": {
-    "measure.part_axes": "محاور الجزء (من 1 إلى 2)",
-    "measure.part_frame": "إطار الجزء · {name}",
-    "measure.part_offset": "{axis} للجزء",
-    "measure.world_offset": "{axis} العالمي"
+    "measure.part_axes": "محاور الجزء (من 1 إلى 2)"
   },
   "de": {
-    "measure.part_axes": "Bauteilachsen (1 nach 2)",
-    "measure.part_frame": "Bauteilkoordinaten · {name}",
-    "measure.part_offset": "Bauteil {axis}",
-    "measure.world_offset": "Welt {axis}"
+    "measure.part_axes": "Bauteilachsen (1 nach 2)"
   },
   "he": {
-    "measure.part_axes": "צירי החלק (מ־1 ל־2)",
-    "measure.part_frame": "מערכת צירים של החלק · {name}",
-    "measure.part_offset": "{axis} של החלק",
-    "measure.world_offset": "{axis} עולמי"
+    "measure.part_axes": "צירי החלק (מ־1 ל־2)"
   },
   "ja": {
-    "measure.part_axes": "部品軸（1から2へ）",
-    "measure.part_frame": "部品座標系 · {name}",
-    "measure.part_offset": "部品 {axis}",
-    "measure.world_offset": "ワールド {axis}"
+    "measure.part_axes": "部品軸（1から2へ）"
   },
   "ko": {
-    "measure.part_axes": "부품 축 (1에서 2로)",
-    "measure.part_frame": "부품 좌표계 · {name}",
-    "measure.part_offset": "부품 {axis}",
-    "measure.world_offset": "월드 {axis}"
+    "measure.part_axes": "부품 축 (1에서 2로)"
   },
   "vi": {
-    "measure.part_axes": "Trục chi tiết (từ 1 đến 2)",
-    "measure.part_frame": "Hệ tọa độ chi tiết · {name}",
-    "measure.part_offset": "Chi tiết {axis}",
-    "measure.world_offset": "Toàn cục {axis}"
+    "measure.part_axes": "Trục chi tiết (từ 1 đến 2)"
   },
   "zh": {
-    "measure.part_axes": "零件坐标轴（从 1 到 2）",
-    "measure.part_frame": "零件坐标系 · {name}",
-    "measure.part_offset": "零件 {axis}",
-    "measure.world_offset": "世界 {axis}"
+    "measure.part_axes": "零件坐标轴（从 1 到 2）"
   }
 }
