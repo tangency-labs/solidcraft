@@ -88,8 +88,13 @@ macro_rules! design_preferences {
             /// viewer can move each part on its own (#5296). Off: every body under the root in world
             /// coordinates, named as the model names it, as SolidCraft 0.40 wrote it.
             glb_export_hierarchy: bool = true, PAGE_DESIGN => check_id_help("ui.glb_export_hierarchy", "ui.glb_export_hierarchy_help");
+            /// The ground grid ends at a square of `grid_size` round the origin (#42936). Off: it goes
+            /// as far as the view, as before.
+            grid_ends: bool = false, PAGE_DESIGN;
             /// Viewport grid level `0` tracks the open design's length unit ([`grid_units`] when off).
             grid_match_design_unit: bool = true, PAGE_DESIGN;
+            /// The side of the ground grid's square, in mm, when `grid_ends` is on.
+            grid_size: f64 = 500.0, PAGE_DESIGN, accept(GRID_SIZE_MM);
             /// How many minor grid steps between major lines (default 10); at least 2.
             grid_subdivisions: u32 = 10, PAGE_DESIGN, accept(2..=1000);
             /// Viewport grid level `0` spacing unit when [`grid_match_design_unit`] is off: one of [`UNITS`].

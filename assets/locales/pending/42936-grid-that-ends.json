@@ -1,0 +1,50 @@
+{
+  "en": {
+    "prefs.grid_ends": "Grid ends",
+    "prefs.grid_ends_hint": "The ground grid is a square round the origin, with a line on its edge, instead of going on as far as the view. A sketch's own grid stays without an end.",
+    "prefs.grid_size": "Grid size",
+    "prefs.grid_size_hint": "How long each side of the square is"
+  },
+  "de": {
+    "prefs.grid_ends": "Raster endet",
+    "prefs.grid_ends_hint": "Das Bodenraster ist ein Quadrat um den Ursprung mit einer Linie am Rand, statt so weit zu reichen wie die Ansicht. Das Raster einer Skizze bleibt ohne Ende.",
+    "prefs.grid_size": "Rastergröße",
+    "prefs.grid_size_hint": "Wie lang jede Seite des Quadrats ist"
+  },
+  "fr": {
+    "prefs.grid_ends": "Grille limitée",
+    "prefs.grid_ends_hint": "La grille du sol est un carré autour de l'origine, avec une ligne sur son bord, au lieu de s'étendre aussi loin que la vue. La grille d'une esquisse reste sans limite.",
+    "prefs.grid_size": "Taille de la grille",
+    "prefs.grid_size_hint": "Longueur de chaque côté du carré"
+  },
+  "vi": {
+    "prefs.grid_ends": "Lưới có giới hạn",
+    "prefs.grid_ends_hint": "Lưới mặt đất là một hình vuông quanh gốc tọa độ, có đường viền ở mép, thay vì trải xa hết khung nhìn. Lưới riêng của phác thảo vẫn không có giới hạn.",
+    "prefs.grid_size": "Kích thước lưới",
+    "prefs.grid_size_hint": "Chiều dài mỗi cạnh của hình vuông"
+  },
+  "ja": {
+    "prefs.grid_ends": "グリッドに端を付ける",
+    "prefs.grid_ends_hint": "地面のグリッドを、ビューの端まで続けず、原点を中心とする縁線付きの正方形にします。スケッチのグリッドには端がありません。",
+    "prefs.grid_size": "グリッドのサイズ",
+    "prefs.grid_size_hint": "正方形の一辺の長さ"
+  },
+  "zh": {
+    "prefs.grid_ends": "网格有边界",
+    "prefs.grid_ends_hint": "地面网格是围绕原点的正方形，边缘有一条线，而不是一直延伸到视图尽头。草图自己的网格仍然没有边界。",
+    "prefs.grid_size": "网格大小",
+    "prefs.grid_size_hint": "正方形每条边的长度"
+  },
+  "ar": {
+    "prefs.grid_ends": "شبكة محدودة",
+    "prefs.grid_ends_hint": "تكون شبكة الأرض مربعًا حول نقطة الأصل، بخط على حافته، بدلًا من أن تمتد بقدر امتداد العرض. أما شبكة الرسم نفسها فتبقى بلا نهاية.",
+    "prefs.grid_size": "حجم الشبكة",
+    "prefs.grid_size_hint": "طول كل ضلع من أضلاع المربع"
+  },
+  "he": {
+    "prefs.grid_ends": "רשת מוגבלת",
+    "prefs.grid_ends_hint": "רשת הקרקע היא ריבוע סביב הראשית, עם קו בשוליו, במקום להימשך עד קצה התצוגה. הרשת של הסקיצה עצמה נשארת ללא סוף.",
+    "prefs.grid_size": "גודל הרשת",
+    "prefs.grid_size_hint": "האורך של כל צלע בריבוע"
+  }
+}

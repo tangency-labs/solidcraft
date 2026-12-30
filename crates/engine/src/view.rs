@@ -591,7 +591,8 @@ pub struct GridLineAt {
 /// the grid's centre on that axis, measured from the plane's origin; the lines reach `reach`
 /// either side of it, at most `cap` steps of each level. A line two levels share is drawn once,
 /// with their weights added; a line only one level has is drawn as strongly as that level's own
-/// lines, which from 2 to 5 fade one after the other, never both at once.
+/// lines, which from 2 to 5 fade one after the other, never both at once. A grid with an end
+/// ([`GridLadder::half_size`]) has a major line on its edge and none past it.
 pub fn grid_lines(half_height: f64, at: f64, reach: f64, cap: i64) -> Vec<GridLineAt> {
     grid_lines_with(half_height, at, reach, cap, GridDrawContext::default())
 }
@@ -638,7 +639,18 @@ pub fn grid_lines_with(half_height: f64, at: f64, reach: f64, cap: i64, ctx: Gri
             _ => merged.push((line, own, false)),
         }
     }
-    merged.into_iter().map(|(line, own, shared)| if shared { line } else { GridLineAt { weight: own, ..line } }).filter(|l| l.weight > 0.0).collect()
+    let mut lines: Vec<GridLineAt> = merged
+        .into_iter()
+        .map(|(line, own, shared)| if shared { line } else { GridLineAt { weight: own, ..line } })
+        .filter(|l| l.weight > 0.0)
+        .collect();
+    let half = ctx.ladder.half_size;
+    if half.is_finite() {
+        lines.retain(|l| (l.offset + at).abs() < half - tol);
+        let edges = [-half, half].map(|edge| GridLineAt { offset: edge - at, weight: 1.0, major: 1.0 });
+        lines.extend(edges.into_iter().filter(|l| l.offset.abs() <= reach));
+    }
+    lines
 }
 
 /// The step of the grid's lines the viewport draws at this zoom (#9843).
@@ -1626,8 +1638,10 @@ fn build_scene(
         // Two lines through the point `c + u * t`: one along v, one along u.
         // Minor lines fade by their spacing on the picture, as they do in the window. With no
         // picture height they stay at full strength.
-        let grid_ctx = GridDrawContext { ladder: guides.ladder, viewport_height_px: f64::from(guides.viewport_height_px) };
-        for (along, across, at) in [(v, u, at_u), (u, v, at_v)] {
+        // A sketch's grid has no end: its size is that of the ground's.
+        let ladder = if open_sketch_plane(s)?.is_some() { guides.ladder.endless() } else { guides.ladder };
+        let grid_ctx = GridDrawContext { ladder, viewport_height_px: f64::from(guides.viewport_height_px) };
+        for (along, across, at, at_along) in [(v, u, at_u, at_v), (u, v, at_v, at_u)] {
             for line in grid_lines_with(cam.half_height(), at, fade.end, 400, grid_ctx) {
                 let t = line.offset;
                 // The viewport's widths (pixels). The headless picture keeps the palette's two
@@ -1639,6 +1653,7 @@ fn build_scene(
                         continue;
                     }
                     for (s0, s1, alpha) in fade.pieces(t) {
+                        let Some((s0, s1)) = ladder.on_grid(at_along, s0, s1) else { continue };
                         sc.grid.push(SceneLine {
                             points: vec![w(c + across * t + along * s0), w(c + across * t + along * s1)],
                             color: col,

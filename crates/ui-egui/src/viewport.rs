@@ -1842,6 +1842,7 @@ fn sketch_scene_keys(app: &SolveApp, proj: &Proj, model_key: u64) -> (u64, Optio
         app.session.doc.units.hash(&mut h);
     }
     app.preferences.grid_subdivisions.hash(&mut h);
+    (app.preferences.grid_ends, app.preferences.grid_size.to_bits()).hash(&mut h);
     app.preferences.sketch_halo.hash(&mut h);
     app.preferences.dimension_rim.hash(&mut h);
     // Sketches of other components fade while one is active, when the preference says so.
@@ -5888,7 +5889,11 @@ pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
     // Grid option (Sketch panel) is off (#9147); outside a sketch that option is never off.
     if (sketch_plane.is_some() || app.ui.show_grid) && !active_view(app).hide_grid {
         let viewport_px = f64::from(proj.rect.height().max(1.0)) * f64::from(app.viewport.pixels_per_point());
-        let grid_ctx = crate::prefs::grid_draw_context(&app.preferences, &app.session.doc.units, viewport_px);
+        let mut grid_ctx = crate::prefs::grid_draw_context(&app.preferences, &app.session.doc.units, viewport_px);
+        if sketch_plane.is_some() {
+            // The grid's size is that of the ground's: a sketch has grid wherever it is drawn.
+            grid_ctx.ladder = grid_ctx.ladder.endless();
+        }
         let major = grid_ctx.grid_step(app.cam.half_height()).1;
         // An open sketch has its grid on its own plane, and so does the plane Create Sketch
         // would take; otherwise the ground plane: XY with Z up, XZ with Y up (laid out in the
@@ -5959,7 +5964,7 @@ pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
                 sc.color(rgba)
             }
         };
-        for (along, across, at) in [(v, u, at_u), (u, v, at_v)] {
+        for (along, across, at, at_along) in [(v, u, at_u, at_v), (u, v, at_v, at_u)] {
             let lines = grid_lines_with(app.cam.half_height(), at, fade.end, 300, grid_ctx);
             sc.under.reserve(lines.len() * 25 * crate::gpu::LINE_SIZE);
             for line in lines {
@@ -5970,6 +5975,7 @@ pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
                 let wd = 0.7 + 0.3 * line.major;
                 let base = c + across * t;
                 fade.for_each_piece(t, |s0, s1, alpha| {
+                    let Some((s0, s1)) = grid_ctx.ladder.on_grid(at_along, s0, s1) else { return };
                     let col = grid_color(&mut sc, col, line.major, alpha * line.weight);
                     sc.under_line(w3(base + along * s0), w3(base + along * s1), col, wd);
                 });
@@ -32421,6 +32427,48 @@ mod grid_plane_tests {
             .fold(([f32::MAX; 2], [f32::MIN; 2]), |(lo, hi), p| ([lo[0].min(p[0]), lo[1].min(p[1])], [hi[0].max(p[0]), hi[1].max(p[1])]));
         let (x, y) = (mid.x as f32, mid.y as f32);
         assert!(x > lo[0] && x < hi[0] && y > lo[1] && y < hi[1], "the grid spans {lo:?}..{hi:?}, the middle of the view is at {mid:?}");
+    }
+
+    /// #42936: a ground grid with an end is a square of the size asked for round the origin, with a
+    /// line on its edge, wherever the view looks; the window's picture draws the same one. A
+    /// sketch's grid, and one no end is asked for, go on past it.
+    #[test]
+    fn a_ground_grid_with_an_end_is_a_square_round_the_origin() {
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        app.ui.show_grid = true;
+        app.ui.perspective = false;
+        app.cam.pitch = 40.0_f64.to_radians();
+        app.cam.distance = 400.0;
+        app.preferences.grid_size = 60.0;
+        type Ends = Vec<[f64; 2]>;
+        let window = |app: &SolveApp| -> Ends {
+            let under = build_sketch_scene(app, &projection(app, rect)).under;
+            let ends = under.as_chunks::<32>().0.iter().flat_map(|l| [&l[0..12], &l[12..24]]);
+            ends.map(|b| [0, 4].map(|i| f64::from(f32::from_le_bytes(b[i..i + 4].try_into().unwrap())))).collect()
+        };
+        let picture = |app: &SolveApp| -> Ends {
+            let guides = solidcraft_engine::view::Guides { grid: true, ..crate::control::window_guides(app) };
+            let scene = solidcraft_engine::view::scene_with_guides(&app.session, &app.cam, &[], guides).unwrap();
+            scene.grid.iter().flat_map(|l| &l.points).map(|p| [p.x, p.y]).collect()
+        };
+        let reach = |ends: &Ends| ends.iter().flatten().fold(0.0_f64, |far, x| far.max(x.abs()));
+        assert!(reach(&window(&app)) > 100.0 && reach(&picture(&app)) > 100.0, "no end asked for");
+        app.preferences.grid_ends = true;
+        // The second view looks past the square's corner, which is still in it.
+        for target in [Vec3::ZERO, Vec3::new(45.0, 38.0, 0.0)] {
+            app.cam.target = target;
+            for (what, ends) in [("window", window(&app)), ("picture", picture(&app))] {
+                assert!((reach(&ends) - 30.0).abs() < 1e-4, "the {what}'s grid ends 30 mm from the origin, looking at {target:?}: {}", reach(&ends));
+                for corner in [[30.0, 30.0], [-30.0, 30.0], [30.0, -30.0], [-30.0, -30.0]] {
+                    let near = ends.iter().map(|p| (p[0] - corner[0]).abs().max((p[1] - corner[1]).abs())).fold(f64::MAX, f64::min);
+                    assert!(near < 1e-4, "the {what}'s edge lines meet at {corner:?}, looking at {target:?}: {near} mm off");
+                }
+            }
+        }
+        app.cam.target = Vec3::ZERO;
+        app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        assert!(reach(&window(&app)) > 100.0 && reach(&picture(&app)) > 100.0, "a sketch's grid has no end");
     }
 
     /// #4214: the grid used to stop at a fixed distance from the view, so its edge showed as a
