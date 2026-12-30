@@ -736,6 +736,92 @@ pub fn faces_about_axis(b: &Body, faces: &[usize], on: Vec3, dir: Vec3) -> Resul
     solidcore_ops::axial_section::spread_about_axis(arr(on), arr(dir), &points, &normals).ok_or_else(|| fail("an axis or point that is not usable"))
 }
 
+/// The fewest and the most steps [`farthest_turn_about`] searches an edge from.
+const TURN_EDGE_STEPS: [usize; 2] = [96, 4096];
+/// Those it searches a curved face from, each way.
+const TURN_FACE_STEPS: [usize; 2] = [16, 256];
+
+/// How far `b` goes round the line through `on` along `axis` from the side `towards` lies on: the
+/// greatest angle (radians, right-hand rule) at a vertex or where an exact edge or an exact face
+/// stops rising ([`solidcore_ops::axial_section::AxialTurn`]). 0 when nothing of it lies off the axis.
+///
+/// A whole turn when a curved face crosses that side, or an edge that is curved or beside a curved
+/// face does: it goes all the way up to it. A flat face with straight edges across it counts by its
+/// corners. A whole turn too when an edge or a face can't be read, so the answer is never short for it.
+///
+/// Edges are searched from 96 steps and curved faces from 16 each way, or from 4 a knot span where
+/// that is more, up to 4096 and 256: a bump narrower than a step can be missed.
+///
+/// # Errors
+///
+/// [`KernelError::Invalid`] for a mesh body; [`KernelError::Failed`] for an axis or point that is not
+/// usable and for a held body whose record can't be made; a stop.
+pub fn farthest_turn_about(b: &Body, on: Vec3, axis: Vec3, towards: Vec3) -> Result<f64> {
+    b.brep_query("a turn to an object", || farthest_turn(b, on, axis, towards))
+}
+
+fn farthest_turn(b: &Body, on: Vec3, axis: Vec3, towards: Vec3) -> Result<f64> {
+    use solidcore_ops::axial_section::{AxialTurn, WHOLE, stations};
+    let turn = AxialTurn::new(arr(on), arr(axis), arr(towards))
+        .ok_or_else(|| KernelError::Failed("a turn to an object: its axis or start is not usable".into()))?;
+    let mut far = (0..b.vertex_count()).filter_map(|v| turn.turn_to(arr(b.vertex_point(v)?))).fold(0.0, f64::max);
+    let record = b.record();
+    let curved: Vec<usize> = (0..record.faces.len())
+        .filter(|f| record.faces.get(*f).is_some_and(|f| !matches!(f.surface, Surface::Plane { .. } | Surface::PlaneThrough { .. })))
+        .collect();
+    let beside: std::collections::BTreeSet<usize> = curved.iter().flat_map(|face| face_edge_indices(b, *face)).collect();
+    let [least, most] = TURN_EDGE_STEPS;
+    for edge in 0..b.edge_count() {
+        let Some(curve) = b.edge_curve(edge) else { return Ok(WHOLE) };
+        // A straight edge between flat faces has its ends to say.
+        if curve.kind() == crate::EdgeCurveKind::Line && !beside.contains(&edge) {
+            continue;
+        }
+        let exact = curve.exact();
+        let knots = match exact.as_ref().map(|e| e.parameters()) {
+            Some(Curve::Spline { knots, .. } | Curve::RationalSpline { knots, .. }) => knots.as_slice(),
+            _ => &[],
+        };
+        let from = stations(curve.interval(), knots, least, most);
+        far = turn.along_curve(&from, |t| curve.point(t).map(arr)).map_or(far, |a| far.max(a));
+        if far >= WHOLE {
+            return Ok(WHOLE);
+        }
+    }
+    let [least, most] = TURN_FACE_STEPS;
+    for face in curved {
+        let Some(held) = record.faces.get(face) else { continue };
+        let Ok(surface) = ExactSurface::of(record, face) else { return Ok(WHOLE) };
+        let [u, v] = surface.domain();
+        if !u.iter().chain(&v).all(|x| x.is_finite()) {
+            return Ok(WHOLE);
+        }
+        let (u_knots, v_knots): (&[f64], &[f64]) = match held.nurbs.as_deref().unwrap_or(&held.surface) {
+            Surface::Spline { u_knots, v_knots, .. } | Surface::RationalSpline { u_knots, v_knots, .. } => (u_knots, v_knots),
+            _ => (&[], &[]),
+        };
+        let (us, vs) = (stations(u, u_knots, least, most), stations(v, v_knots, least, most));
+        let Some((tops, crossings)) = turn.over_surface([&us, &vs], |uv| surface.point(uv).ok()) else { return Ok(WHOLE) };
+        // On the face, not only on its surface; a place that can't be told counts as on it.
+        let on_face = |[x, y, z]: [f64; 3]| match b.point_lies_on_face(face, Vec3::new(x, y, z), record.tolerance) {
+            Err(e @ KernelError::Stopped(_)) => Err(e),
+            Err(_) => Ok(true),
+            Ok(found) => Ok(found.is_some()),
+        };
+        for p in crossings {
+            if on_face(p)? {
+                return Ok(WHOLE);
+            }
+        }
+        for (angle, p) in tops {
+            if angle > far && on_face(p)? {
+                far = angle;
+            }
+        }
+    }
+    Ok(far)
+}
+
 /// `count` points `radius` from the line through `on` along `dir`, at `level` along it from
 /// `on`, evenly round it (solidcore's [`solidcore_ops::axial_section::points_round_axis`]): where
 /// to probe the material round a hole. `None` for a number that is not finite or a `dir` of no
@@ -908,6 +994,50 @@ mod tests {
         // samples' spacing: its nearest and farthest points fall between them).
         let s = faces_about_axis(&cyl, &[side], Vec3::new(10.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0)).unwrap();
         assert!((s.near - 5.0).abs() < 0.02 && (s.far - 15.0).abs() < 0.02 && s.gap > 4.0, "{s:?}");
+    }
+
+    /// Round Z from the X side: a ball of radius 5 with its centre 10 from Z at 90° reaches 90° +
+    /// asin(5/10) = 120°, inside its face. Half of it, cut off at 90°, reaches the cut's 90° and
+    /// not the 120° of the surface that is no longer its. A block reaches its farthest corner:
+    /// (-5, 10) at 90° + atan(5/10).
+    #[test]
+    fn a_body_goes_round_an_axis_as_far_as_it_reaches() {
+        let round = |b: &Body| farthest_turn_about(b, Vec3::ZERO, Vec3::Z, Vec3::new(4.0, 0.0, 7.0)).unwrap().to_degrees();
+        let ball = crate::sphere(Vec3::new(0.0, 10.0, 0.0), 5.0).unwrap();
+        assert!((round(&ball) - 120.0).abs() < 1e-6, "{}", round(&ball));
+        let away = crate::box_solid(Vec3::new(-20.0, 0.0, -20.0), Vec3::new(0.0, 40.0, 20.0)).unwrap();
+        let half = crate::boolean(&ball, &away, crate::BoolOp::Cut).unwrap().unwrap();
+        assert!((round(&half) - 90.0).abs() < 1e-6, "{}", round(&half));
+        let block = crate::box_solid(Vec3::new(-5.0, 10.0, 0.0), Vec3::new(5.0, 20.0, 3.0)).unwrap();
+        assert!((round(&block) - (90.0 + 0.5_f64.det_atan2(1.0).to_degrees())).abs() < 1e-9, "{}", round(&block));
+        assert!(farthest_turn_about(&ball, Vec3::ZERO, Vec3::Z, Vec3::Z).is_err());
+        let corners = [Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z];
+        let mesh = crate::mesh_body(&corners, &[[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]]).unwrap();
+        let refused = farthest_turn_about(&mesh, Vec3::ZERO, Vec3::Z, Vec3::X).unwrap_err().to_string();
+        assert!(refused.contains("needs a solid body"), "{refused}");
+    }
+
+    /// Across the side it is measured from, a curved body goes a whole turn and a flat-sided one as
+    /// far as its corners: a cylinder with its centre 10 from Z at 350° whose seam is at 18.3°, off
+    /// that side; a ball there; a block whose corner (10, -5) is at 360° - atan(5/10). The half of the ball beyond
+    /// the plane at 0° doesn't cross it and starts there, up to 350° + 30° = 20°.
+    #[test]
+    fn a_curved_body_across_the_start_goes_a_whole_turn() {
+        let whole = std::f64::consts::TAU;
+        let round = |b: &Body| farthest_turn_about(b, Vec3::ZERO, Vec3::Z, Vec3::X).unwrap();
+        let a = 350_f64.to_radians();
+        let centre = Vec3::new(10.0 * a.det_cos(), 10.0 * a.det_sin(), 0.0);
+        let plane = solidcore_record::Plane { origin: centre, x: Vec3::Y, y: -Vec3::X };
+        let circle = solidcore_record::Region2 { outer: solidcore_record::Loop2::circle(solidcore_record::Vec2::ZERO, 5.0), holes: Vec::new() };
+        let cylinder = crate::extrude(&plane, &[circle], 0.0, 12.0).unwrap().remove(0);
+        assert_eq!(round(&cylinder), whole);
+        let ball = crate::sphere(centre, 5.0).unwrap();
+        assert_eq!(round(&ball), whole);
+        let block = crate::box_solid(Vec3::new(5.0, -5.0, 0.0), Vec3::new(10.0, 5.0, 3.0)).unwrap();
+        assert!((round(&block) - (whole - 0.5_f64.det_atan2(1.0))).abs() < 1e-9, "{}", round(&block));
+        let near = crate::box_solid(Vec3::new(-20.0, -20.0, -20.0), Vec3::new(20.0, 0.0, 20.0)).unwrap();
+        let half = crate::boolean(&ball, &near, crate::BoolOp::Cut).unwrap().unwrap();
+        assert!((round(&half) - 20_f64.to_radians()).abs() < 1e-6, "{}", round(&half).to_degrees());
     }
 
     /// Two like through holes of a plate are one group, a bigger one its own.

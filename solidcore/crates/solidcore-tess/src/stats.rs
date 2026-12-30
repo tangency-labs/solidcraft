@@ -116,9 +116,10 @@ pub struct CappedEdge {
     /// its length over the side asked, its turn over a quarter turn and over the facet angle
     /// (past 1 for a rule broken; a line's, its sides' length over the side asked).
     pub excess: f64,
-    /// The chord tolerance the edge was sampled to (mm).
+    /// The chord tolerance the edge was sampled to (mm); in a plan finer in a box, that of the chord
+    /// that takes the most of the tolerance of its own place.
     pub tol: f64,
-    /// Whether `sag` is within `tol`: the chords follow the curve, and only a side's length or
+    /// Whether every chord's sag is within the tolerance of its place (`tol`, without a box): the chords follow the curve, and only a side's length or
     /// turn is past its rule (as at a corner the facet angle never settles at, or a line).
     pub within: bool,
 }
