@@ -3436,7 +3436,7 @@ fn interference_rows(app: &SolveApp, host: &mut impl ToolBody, r: &Value, (of, m
         return;
     }
     let list = |key: &str| r[key].as_array().map_or(&[][..], Vec::as_slice);
-    let (hits, unchecked, near, intended) = (list("overlaps"), list("unchecked"), list("near"), list("intended"));
+    let (hits, unchecked, intended) = (list("overlaps"), list("unchecked"), list("intended"));
     // `inspect.clearance` says so when it had no pair to check: its empty lists then clear no body
     // (#39277). Its own words name the command's parameters, so the window has others. The bodies it
     // can't check are listed below all the same.
