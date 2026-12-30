@@ -1438,6 +1438,8 @@ fn a_restarted_3d_line_tool_keeps_the_axis_snaps_of_its_chain() {
 /// segments drawn.
 fn draw_axis_legs(h: &mut crate::scenario::Harness, sketch: u64, path: &[[f64; 3]], meets: [f64; 3], past: f32) -> Vec<[Vec3; 2]> {
     h.app.start("sketch.line3d");
+    // The tool's hint could cover a point clicked below.
+    h.app.status = None;
     h.frames(2);
     let at = |h: &crate::scenario::Harness, p: [f64; 3]| {
         let view = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
@@ -1504,6 +1506,7 @@ fn a_3d_line_along_an_axis_lands_on_a_round_face_exactly() {
     // From the same start, a click 8 px out along Y: the leg is as long as it was drawn.
     h.app.run("edit.undo", json!({})).unwrap();
     h.app.start("sketch.line3d");
+    h.app.status = None;
     h.frames(2);
     let view = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
     let [start, out] = [path[0], path[1]].map(|p| view.to_screen(Vec3::new(p[0], p[1], p[2])).unwrap());
@@ -1515,6 +1518,31 @@ fn a_3d_line_along_an_axis_lands_on_a_round_face_exactly() {
     assert_eq!(wires.len(), 1, "{:?}", status(&h));
     let [a, b] = [0, 1].map(|k| view.to_screen(wires[0].fit[k]).unwrap());
     assert!((a.distance(b) - 8.0).abs() < 0.5, "the leg shows {} px long", a.distance(b));
+}
+
+/// #44778: in a component turned 20 degrees about Z and moved, the line along the component's own Y
+/// lands on the turned face, where the component's y is 0.
+#[test]
+fn a_3d_line_in_a_turned_component_lands_on_the_face_it_meets() {
+    let mut h = crate::scenario::Harness::new();
+    let part = h.app.run("component.create", json!({"name":"Part","grounded":false})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"corner":[10,0,5],"length":10,"width":10,"height":5,"body_name":"Turned"})).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence":part,"translate":[5,3,0],"axis":[0,0,1],"angle":"20 deg","capture":true})).unwrap();
+    let sketch = h.app.run("sketch.create", json!({"plane":"XY","name":"AxisInPart"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.options", json!({"sketch_3d":true})).unwrap();
+    h.app.session.visibility.origin_hidden = Some(true);
+    h.call("ui.view", json!({"view":"home"}));
+    h.call("ui.view", json!({"view":"fit"}));
+    h.frames(3);
+    // A point of the component in the world, by hand: turned about Z, then moved. And back.
+    let (sin, cos) = 20.0_f64.to_radians().sin_cos();
+    let world = |[x, y, z]: [f64; 3]| [x * cos - y * sin + 5.0, x * sin + y * cos + 3.0, z];
+    let own = |p: Vec3| Vec3::new((p.x - 5.0) * cos + (p.y - 3.0) * sin, (p.y - 3.0) * cos - (p.x - 5.0) * sin, p.z);
+    let path = [[12.5, 0.0, 6.5], [12.5, -4.0, 6.5], [16.5, -4.0, 6.5]].map(world);
+    let legs = draw_axis_legs(&mut h, sketch, &path, world([16.5, 0.0, 6.5]), 6.0);
+    assert_eq!(legs.len(), 3, "{:?}", status(&h));
+    let to = own(legs[2][1]);
+    assert!(to.dist(Vec3::new(16.5, 0.0, 6.5)) < 1e-3 && to.y.abs() < 1e-6, "{to:?} is not where the line meets the face");
 }
 
 /// Two lines along the box's top, both ending at x = 20 and running on along +X. The ends are
