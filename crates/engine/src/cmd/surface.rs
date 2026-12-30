@@ -8765,6 +8765,84 @@ mod tests {
         }
     }
 
+    /// Two overlapping solids unstitched into 12 loose surfaces and passed to one Stitch are
+    /// refused regardless of pick order: flush sides, shifted corners, all four sides flush,
+    /// partial side overlaps, and a box crossing a non-convex L-block inside its bounding box.
+    /// Clear boxes still stitch to the sum of their volumes (43,200 + 12,320 = 55,520 mm³).
+    #[test]
+    fn stitch_refuses_unstitched_overlapping_boxes_in_either_pick_order() {
+        let cases = [
+            ("one side flush (8,0,15)", [0., 0., 0.], [40., 30., 20.], [8., 0., 15.], [24., 18., 20.]),
+            ("0.001 short of flush", [0., 0., 0.], [40., 30., 20.], [8., 0.001, 15.], [24., 18., 20.]),
+            ("from below", [0., 0., 0.], [40., 30., 20.], [8., 0., -15.], [24., 18., 20.]),
+            ("two sides flush", [0., 0., 0.], [40., 30., 20.], [0., 0., 15.], [24., 18., 20.]),
+            ("four sides flush", [0., 0., 0.], [40., 30., 20.], [0., 0., 15.], [40., 30., 20.]),
+            ("one deep", [0., 0., 0.], [40., 30., 20.], [8., 0., 19.], [24., 18., 20.]),
+            ("no side flush", [0., 0., 0.], [40., 30., 20.], [8., 6., 15.], [24., 18., 20.]),
+            ("beside P flush", [0., 0., 0.], [40., 30., 20.], [35., 0., 5.], [20., 18., 10.]),
+            ("beside P offset", [0., 0., 0.], [40., 30., 20.], [35., 6., 10.], [20., 18., 10.]),
+            ("three sides flush", [0., 0., 0.], [40., 30., 20.], [0., 0., 15.], [40., 18., 20.]),
+            ("wider than P", [0., 0., 0.], [40., 30., 20.], [-5., 0., 15.], [50., 18., 20.]),
+            ("larger than P", [0., 0., 0.], [40., 30., 20.], [-5., 0., 15.], [50., 30., 60.]),
+            ("50x36x24 flush", [0., 0., 0.], [50., 36., 24.], [10., 0., 18.], [28., 20., 22.]),
+            ("50x36x24 inside", [0., 0., 0.], [50., 36., 24.], [10., 8., 18.], [28., 20., 22.]),
+        ];
+        for (what, p_corner, p_size, q_corner, q_size) in cases {
+            for rev in [false, true] {
+                let mut s = Session::default();
+                run(&mut s, "solid.box", json!({"corner": p_corner, "length": p_size[0], "width": p_size[1], "height": p_size[2], "body_name": "P"}));
+                run(&mut s, "solid.box", json!({"corner": q_corner, "length": q_size[0], "width": q_size[1], "height": q_size[2], "body_name": "Q"}));
+                run(&mut s, "surface.unstitch", json!({"body": "P"}));
+                run(&mut s, "surface.unstitch", json!({"body": "Q"}));
+                let mut names: Vec<String> = s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
+                if rev {
+                    names.reverse();
+                }
+                let err = s
+                    .execute("surface.stitch", &json!({"bodies": names, "body_name": "Sewn"}))
+                    .expect_err(&format!("{what} rev={rev} must be refused"))
+                    .to_string();
+                assert!(err.contains("the surfaces close into solids that overlap"), "{what} rev={rev}: {err}");
+            }
+        }
+
+        // Clear of P: 50*36*24 + 28*20*22 = 43200 + 12320 = 55520 mm³.
+        for rev in [false, true] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 50, "width": 36, "height": 24, "body_name": "P"}));
+            run(&mut s, "solid.box", json!({"corner": [10, 0, 40], "length": 28, "width": 20, "height": 22, "body_name": "Q"}));
+            run(&mut s, "surface.unstitch", json!({"body": "P"}));
+            run(&mut s, "surface.unstitch", json!({"body": "Q"}));
+            let mut names: Vec<String> = s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
+            if rev {
+                names.reverse();
+            }
+            run(&mut s, "surface.stitch", json!({"bodies": names, "body_name": "Sewn"}));
+            let got = volume(&s, "Sewn");
+            assert!((got - 55_520.0).abs() < 1e-6, "clear rev={rev}: {got}");
+        }
+
+        // Non-convex L-block crossed by a box whose entire bounding box lies inside the L-block's
+        // bounding box: must still be refused in both pick orders.
+        for rev in [false, true] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 30, "height": 20, "body_name": "L"}));
+            run(&mut s, "solid.box", json!({"corner": [20, 15, 0], "length": 20, "width": 15, "height": 20, "operation": "cut", "targets": ["L"]}));
+            run(&mut s, "solid.box", json!({"corner": [10, 10, 5], "length": 20, "width": 15, "height": 10, "body_name": "Q"}));
+            run(&mut s, "surface.unstitch", json!({"body": "L"}));
+            run(&mut s, "surface.unstitch", json!({"body": "Q"}));
+            let mut names: Vec<String> = s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
+            if rev {
+                names.reverse();
+            }
+            let err = s
+                .execute("surface.stitch", &json!({"bodies": names, "body_name": "Sewn"}))
+                .expect_err(&format!("L-block rev={rev} must be refused"))
+                .to_string();
+            assert!(err.contains("the surfaces close into solids that overlap"), "L-block rev={rev}: {err}");
+        }
+    }
+
     /// The faces of two boxes that cross close into two shells, kept one surface body when asked: it
     /// holds no material, so nothing is counted twice. 12 faces, of 2 (600 + 300 + 200) = 2200 and
     /// 2 (300 + 180 + 60) = 1080 mm². So do two closed surface bodies, which without the option

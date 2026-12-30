@@ -72,6 +72,8 @@
 //! An attempt exposes native status separately for callers that ignore it;
 //! missing dependencies and Rust representation failures remain outer errors.
 
+use std::collections::BTreeSet;
+
 use crate::curve::curve::Curve;
 use crate::error::topology::TopologyFailure;
 use crate::error::{EntityRef, Failure, Result, SolidError, SM_ERR_NULL_POINTER};
@@ -80,7 +82,7 @@ use crate::geom::context::{MarkLock, MarkType, ALL_MARKS};
 use crate::geom::object::{NotifyOperation, ObjectRef};
 use crate::intersect::point_class::PointClassification;
 use crate::kernel::Kernel;
-use crate::math::{Point3, Vec3, EFF_ZERO};
+use crate::math::{Point2, Point3, Vec3, EFF_ZERO};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::query::brep::{self as qbrep, BoundingBoxOptions};
 use crate::surface::surface::Surface;
@@ -1894,17 +1896,20 @@ fn split_closed(
 
     // when faceuses or wires or nested shells remain to be distributed - find and
     // remember an InnerShell for upcoming ray casting
+    let mut inner_faceuses: &[FaceuseId] = &[];
     if faceuses.len() != num_replaced || !wires.is_empty() || shells.len() > 1 {
         // Use IsInnerShell, don't always trust Infinite region. Its status is
         // ignored: a failure leaves UNSURE, which counts as inner.
         let new_is_inner = native(tr::is_inner_shell(k, brep, &replaced))?.unwrap_or(true);
         // For the raycasting to work we need to work with one InnerShell and the OtherShell
         shells_for_rays = Some(if new_is_inner {
+            inner_faceuses = &replaced;
             RayShells {
                 inner: new_shell,
                 other: old_shell,
             }
         } else {
+            inner_faceuses = &other;
             RayShells {
                 inner: old_shell,
                 other: new_shell,
@@ -1929,6 +1934,7 @@ fn split_closed(
             &mut ray_ctx,
             &split,
             rays,
+            inner_faceuses,
             &faceuses,
             &mut replaced_all,
             pieces,
@@ -1938,14 +1944,24 @@ fn split_closed(
     // Next, process all wire edges: classify by ray-firing again.
     if !wires.is_empty() {
         let rays = split_link(shells_for_rays)?;
-        distribute_wires(k, brep, marks, lock, &mut ray_ctx, &split, rays, wires)?;
+        distribute_wires(
+            k,
+            brep,
+            marks,
+            lock,
+            &mut ray_ctx,
+            &split,
+            rays,
+            inner_faceuses,
+            wires,
+        )?;
     }
 
     // Next do shell nesting: the other shells in the region of old_shell (wire and
     // vertex shells too).
     if shells.len() > 1 {
         let rays = split_link(shells_for_rays)?;
-        nest_shells(k, brep, &mut ray_ctx, &split, rays, &shells)?;
+        nest_shells(k, brep, &mut ray_ctx, &split, rays, inner_faceuses, &shells)?;
     }
 
     // Not upstream (WR-18287): the inner shell's region lies inside the split's closed
@@ -2213,13 +2229,22 @@ fn distribute_faceuses(
     ray_ctx: &mut LazySplitRayContext<'_>,
     split: &SplitShells,
     rays: RayShells,
+    inner_faceuses: &[FaceuseId],
     faceuses: &[FaceuseId],
     replaced_all: &mut Vec<FaceuseId>,
     pieces: &mut Vec<FaceuseId>,
 ) -> Result<()> {
     let mark = lock.mark_type();
     let mut more_replaced = Vec::new();
-    let mut target = shell::ShellRayTarget::new(k, brep, BrepId::from_index(0), rays.inner)?;
+    // Classify only against the closed boundary of this split (`inner_faceuses`), not other
+    // already-closed pieces still residing in `old_shell` when `rays.inner == old_shell`.
+    let mut target = shell::ShellRayTarget::from_faceuses(
+        k,
+        brep,
+        BrepId::from_index(0),
+        rays.inner,
+        inner_faceuses,
+    )?;
     // for every unmarked oldShell original faceuse - ray cast to find containing shell
     let mut ii = 0;
     while let Some(&fu) = faceuses.get(ii) {
@@ -2230,90 +2255,136 @@ fn distribute_faceuses(
         }
         // arrive here when a Faceuse was found that is not yet distributed.
         // It will be a faceuse connected to start through a vertexuse not an edgeuse.
-        let edgeuses = eu::faceuse_edgeuses(brep, fu, false, None)?;
-        // get first edgeuse and its edge
-        let Some(&first_eu) = edgeuses.first() else {
-            return Err(SolidError::topology(OP, TopologyFailure::FaceWithoutEdges));
-        };
-        let edge = split_link(brep.edgeuse(first_eu)?.edge)?;
-        let edge_zone_tol = edge_zone_tol_3d(brep, edge)?;
+        // (not upstream, solidcraft#44783) If any vertex or edge of this edge-connected
+        // piece lies strictly outside the inner shell's certified bounding box, the piece
+        // cannot lie inside `rays.inner` and goes directly to `rays.other` without risking
+        // `HitAtRayStart` on a coplanar face.
+        let mut piece = vec![fu];
+        eu::faceuse_collect_adjacent(k, brep, fu, &mut piece, None)?;
+        let brep_zone_tol = brep.tolerance();
+        let samples = faceuse_containment_samples(k, brep, &piece, brep_zone_tol)?;
+        let inside_bbox = samples.within_bbox(&target);
 
-        // classification point locals
-        let mut step_dist = 20.0 * edge_zone_tol;
-        // the last native failure of a step or a ray fire, the cause if no point is placed
-        let mut last_failure = None;
-        let ray = Vec3::new(1.0, 0.0, 0.0);
-        let mut state = ShellRayState {
-            region: None,
-            classification: PointClassification::<CacheObject>::new(edge_zone_tol),
-        };
+        let move_shell = if inside_bbox {
+            let edgeuses = eu::faceuse_edgeuses(brep, fu, false, None)?;
+            // get first edgeuse and its edge
+            let Some(&first_eu) = edgeuses.first() else {
+                return Err(SolidError::topology(OP, TopologyFailure::FaceWithoutEdges));
+            };
+            let edge = split_link(brep.edgeuse(first_eu)?.edge)?;
+            let edge_zone_tol = edge_zone_tol_3d(brep, edge)?;
 
-        // find a point to classify somewhere on the current face, for 100 iterations
-        // with increasing stepOff distances, until the 1st successful rayfire (usually
-        // the 1st iteration) or until we step off a sliver surface (error)
-        for jj in 0..100 {
-            let mut last_try = false;
-            // pick a point on the Face (close to the edge)
-            let parameter = brep.edge(edge)?.interval.evaluate(0.4567);
-            let stepped = native_keeping(
-                eu2::evaluate_binormal_step_off(
-                    k,
-                    brep,
-                    first_eu,
-                    parameter,
-                    step_dist,
-                    &StepOffOptions::default(),
-                ),
-                &mut last_failure,
-            )?;
-            let point = if let Some(eval) = stepped {
-                eval.point
-            } else {
-                // stepped off the surface (or it failed to evaluate): if not the 1st
-                // iteration cascade the error, else give classification one try at a
-                // zero stepOffDistance point
-                if jj > 0 {
-                    return Err(no_classifiable_point(last_failure));
-                }
-                last_try = true;
-                eu3::evaluate_binormal(
-                    k,
-                    brep,
-                    first_eu,
-                    parameter,
-                    false,
-                    &eu3::BinormalOptions::default(),
-                )?
-                .point
+            // classification point locals
+            let mut step_dist = 20.0 * edge_zone_tol;
+            // the last native failure of a step or a ray fire, the cause if no point is placed
+            let mut last_failure = None;
+            let ray = Vec3::new(1.0, 0.0, 0.0);
+            let mut state = ShellRayState {
+                region: None,
+                classification: PointClassification::<CacheObject>::new(edge_zone_tol),
             };
 
-            // fire a ray from faceuse to the shell known to be an InnerShell
-            let (query, brep_radius) = ray_ctx.query_and_radius(k, brep)?;
-            let attempt = fire_at_inner_target(
-                k,
-                brep,
-                query,
-                brep_radius,
-                &mut target,
-                (point, ray, edge_zone_tol),
-                state,
-            );
-            state = attempt.state;
-            if native_keeping(attempt.status, &mut last_failure)?.is_none() {
-                // binormal stepoff failed (maybe a sliver surface) and classification
-                // of the point projected from the edge failed: cascade the error
-                if last_try {
-                    return Err(no_classifiable_point(last_failure));
-                }
-                // else increase binormal step off distance and try again
-                step_dist *= 2.0;
-                continue;
-            }
-            break;
-        }
+            // find a point to classify somewhere on the current face, for 100 iterations
+            // with increasing stepOff distances, until the 1st successful rayfire (usually
+            // the 1st iteration) or until we step off a sliver surface (error)
+            for jj in 0..100 {
+                let mut last_try = false;
+                // pick a point on the Face (close to the edge)
+                let parameter = brep.edge(edge)?.interval.evaluate(0.4567);
+                let stepped = native_keeping(
+                    eu2::evaluate_binormal_step_off(
+                        k,
+                        brep,
+                        first_eu,
+                        parameter,
+                        step_dist,
+                        &StepOffOptions::default(),
+                    ),
+                    &mut last_failure,
+                )?;
+                let point = if let Some(eval) = stepped {
+                    eval.point
+                } else {
+                    // stepped off the surface (or it failed to evaluate): if not the 1st
+                    // iteration cascade the error, else give classification one try at a
+                    // zero stepOffDistance point
+                    if jj > 0 {
+                        return Err(no_classifiable_point(last_failure));
+                    }
+                    last_try = true;
+                    eu3::evaluate_binormal(
+                        k,
+                        brep,
+                        first_eu,
+                        parameter,
+                        false,
+                        &eu3::BinormalOptions::default(),
+                    )?
+                    .point
+                };
 
-        // The faceuse either classifies to the InnerShell or is in the OtherShell
-        let move_shell = split.move_shell(rays, state.region);
+                // fire a ray from faceuse to the shell known to be an InnerShell
+                let (query, brep_radius) = ray_ctx.query_and_radius(k, brep)?;
+                let attempt = fire_at_inner_target(
+                    k,
+                    brep,
+                    query,
+                    brep_radius,
+                    &mut target,
+                    (point, ray, edge_zone_tol),
+                    state,
+                );
+                state = attempt.state;
+                if native_keeping(attempt.status, &mut last_failure)?.is_none() {
+                    // binormal stepoff failed (maybe a sliver surface) and classification
+                    // of the point projected from the edge failed: cascade the error
+                    if last_try {
+                        return Err(no_classifiable_point(last_failure));
+                    }
+                    // else increase binormal step off distance and try again
+                    step_dist *= 2.0;
+                    continue;
+                }
+                break;
+            }
+
+            // The faceuse either classifies to the InnerShell or is in the OtherShell.
+            // (not upstream, solidcraft#44783) A piece that crosses the inner shell inside
+            // its bounding box (non-convex inner shell) can have its first sampled point
+            // inside while another face lies outside; verify all interior samples.
+            let mut chosen = split.move_shell(rays, state.region);
+            if chosen == rays.inner && !samples.interior.is_empty() {
+                let inner_region = split_link(brep.shell(rays.inner)?.region)?;
+                let (query, brep_radius) = ray_ctx.query_and_radius(k, brep)?;
+                if !samples_stay_inside_inner(
+                    k,
+                    brep,
+                    &mut target,
+                    inner_region,
+                    &[],
+                    &samples.interior,
+                    ray,
+                    |k, brep, target, pt, dir, tol| {
+                        fire_nest_ray(dir, tol, |d, st| {
+                            fire_at_inner_target(
+                                k,
+                                brep,
+                                query,
+                                brep_radius,
+                                target,
+                                (pt, d, tol),
+                                st,
+                            )
+                        })
+                    },
+                )? {
+                    chosen = rays.other;
+                }
+            }
+            chosen
+        } else {
+            rays.other
+        };
 
         // mark and move faceuse and all faceuses connected to it through edgeuses to
         // the MoveShell
@@ -2345,6 +2416,7 @@ fn distribute_wires(
     ray_ctx: &mut LazySplitRayContext<'_>,
     split: &SplitShells,
     rays: RayShells,
+    inner_faceuses: &[FaceuseId],
     wires: Vec<EdgeId>,
 ) -> Result<()> {
     let mark = lock.mark_type();
@@ -2354,7 +2426,13 @@ fn distribute_wires(
     let wire_zone_tol = edge_zone_tol_3d(brep, split_link(wire)?)?;
     let mut connected = Vec::new();
 
-    let mut target = shell::ShellRayTarget::new(k, brep, BrepId::from_index(0), rays.inner)?;
+    let mut target = shell::ShellRayTarget::from_faceuses(
+        k,
+        brep,
+        BrepId::from_index(0),
+        rays.inner,
+        inner_faceuses,
+    )?;
     // wires remain to classify and place
     while let Some(current) = wire {
         // increment Mark value
@@ -2457,6 +2535,7 @@ fn nest_shells(
     ray_ctx: &mut LazySplitRayContext<'_>,
     split: &SplitShells,
     rays: RayShells,
+    inner_faceuses: &[FaceuseId],
     shells: &[ShellId],
 ) -> Result<()> {
     // Keep track of whether we move any shells around.
@@ -2476,11 +2555,12 @@ fn nest_shells(
         let point = shell_point(k, brep, shell_id)?;
         let target = match target.as_mut() {
             Some(t) => t,
-            None => target.insert(shell::ShellRayTarget::new(
+            None => target.insert(shell::ShellRayTarget::from_faceuses(
                 k,
                 brep,
                 BrepId::from_index(0),
                 rays.inner,
+                inner_faceuses,
             )?),
         };
 
@@ -2490,40 +2570,81 @@ fn nest_shells(
         // ray when it is culled.
         k.check_cancelled(OP)?;
         let cull_margin = nest_cull_margin(point, brep_zone_tol);
+        let inner_region = split_link(brep.shell(rays.inner)?.region)?;
+        let other_region = split_link(brep.shell(rays.other)?.region)?;
+        // Not upstream (solidcraft#44783): a crossing shell can have its first sampled point
+        // inside (or coplanar with) the inner shell while extending outside; check the whole
+        // shell's certified bounding box before firing a ray, and verify all interior samples
+        // before nesting it into `inner_region`.
         let found = if target.may_contain(point, cull_margin) {
-            let (query, brep_radius) = ray_ctx.query_and_radius(k, brep)?;
-            let hit = fire_nest_ray(ray, brep_zone_tol, |dir, state| {
-                fire_at_inner_target(
-                    k,
-                    brep,
-                    query,
-                    brep_radius,
-                    target,
-                    (point, dir, brep_zone_tol),
-                    state,
-                )
-            })?;
+            let shell_samples = if brep.shell(shell_id)?.is_faceuse_shell() {
+                let fus = brep.shell(shell_id)?.get_faceuses()?;
+                Some(faceuse_containment_samples(k, brep, &fus, brep_zone_tol)?)
+            } else {
+                None
+            };
+            let within_bbox = shell_samples
+                .as_ref()
+                .is_none_or(|samples| samples.within_bbox(target));
+            if within_bbox {
+                let (query, brep_radius) = ray_ctx.query_and_radius(k, brep)?;
+                let hit = fire_nest_ray(ray, brep_zone_tol, |dir, state| {
+                    fire_at_inner_target(
+                        k,
+                        brep,
+                        query,
+                        brep_radius,
+                        target,
+                        (point, dir, brep_zone_tol),
+                        state,
+                    )
+                })?;
 
-            // Default to OtherShell: if the ray-fire didn't hit anything, the shell is in
-            // the OtherShell region.
-            match hit {
-                Some(region) => region,
-                None => split_link(brep.shell(rays.other)?.region)?,
+                // Not upstream (tangency-labs/solidcore#3432): the shell lay in the region
+                // being split, so it goes to one of its two halves. A ray that meets the inner
+                // shell from inside reports the inner shell's region; any other answer means
+                // the point is outside it, in the other half.
+                if hit == Some(inner_region) {
+                    let stays = match shell_samples {
+                        Some(ref samples) if !samples.interior.is_empty() => {
+                            samples_stay_inside_inner(
+                                k,
+                                brep,
+                                target,
+                                inner_region,
+                                &[],
+                                &samples.interior,
+                                ray,
+                                |k, brep, target, pt, dir, tol| {
+                                    fire_nest_ray(dir, tol, |d, state| {
+                                        fire_at_inner_target(
+                                            k,
+                                            brep,
+                                            query,
+                                            brep_radius,
+                                            target,
+                                            (pt, d, tol),
+                                            state,
+                                        )
+                                    })
+                                },
+                            )?
+                        }
+                        _ => true,
+                    };
+                    if stays {
+                        inner_region
+                    } else {
+                        other_region
+                    }
+                } else {
+                    other_region
+                }
+            } else {
+                other_region
             }
         } else {
-            split_link(brep.shell(rays.other)?.region)?
-        };
-        // Not upstream (tangency-labs/solidcore#3432): the shell lay in the region being
-        // split, so it goes to one of its two halves. A ray that meets the inner shell from
-        // inside reports the inner shell's region; any other answer means the point is
-        // outside it, in the other half. Taking the reported region as it is moved a shell
-        // into a third region when the ray crossed that region and met an inner-shell face
-        // shared with it (a box merged flush onto another), making a solid lump a void.
-        let inner_region = split_link(brep.shell(rays.inner)?.region)?;
-        let found = if found == inner_region {
-            found
-        } else {
-            split_link(brep.shell(rays.other)?.region)?
+            other_region
         };
         let old = split_link(brep.shell(shell_id)?.region)?;
         // skip the move when they are the same: it might break 'the region's 1st
@@ -2542,6 +2663,185 @@ fn nest_shells(
         native(shell::order_region_shells(k, brep, split.old_region))?;
     }
     Ok(())
+}
+
+/// Boundary and interior points sampled on a shell or face-use piece to verify containment
+/// inside another closed shell.
+struct ContainmentSamples {
+    boundary: Vec<(Point3, f64)>,
+    interior: Vec<(Point3, f64)>,
+}
+
+impl ContainmentSamples {
+    fn within_bbox(&self, target: &shell::ShellRayTarget) -> bool {
+        self.boundary
+            .iter()
+            .chain(self.interior.iter())
+            .all(|&(pt, tol)| target.may_contain(pt, nest_cull_margin(pt, tol)))
+    }
+}
+
+/// Samples points on `faceuses` to verify containment inside another closed shell:
+/// - `boundary`: every vertex and edge midpoint (plus quarter points on curved edges), checked
+///   against the target's certified bounding box without firing rays;
+/// - `interior`: one binormal step-off point per distinct face, plus a `3x3` UV grid on a
+///   single-loop closed-seam face (whole sphere or torus) whose edges do not span its body.
+fn faceuse_containment_samples(
+    k: &Kernel,
+    brep: &mut Brep,
+    faceuses: &[FaceuseId],
+    brep_zone_tol: f64,
+) -> Result<ContainmentSamples> {
+    let mut seen_faces = BTreeSet::new();
+    let mut face_fus = Vec::new();
+    let mut seen_edges = BTreeSet::new();
+    let mut seen_vertices = BTreeSet::new();
+    for &fu in faceuses {
+        let Some(face) = brep.faceuse(fu)?.face else {
+            continue;
+        };
+        if seen_faces.insert(face) {
+            face_fus.push((face, fu));
+        }
+        for edgeuse in eu::faceuse_edgeuses(brep, fu, false, None)? {
+            if let Some(edge) = brep.edgeuse(edgeuse)?.edge {
+                seen_edges.insert(edge);
+            }
+            if let Some(vu) = brep.edgeuse(edgeuse)?.vertexuse {
+                if let Some(v) = brep.vertexuse(vu)?.vertex {
+                    seen_vertices.insert(v);
+                }
+            }
+        }
+    }
+
+    let mut boundary = Vec::new();
+    for v in seen_vertices {
+        let vrec = brep.vertex(v)?;
+        boundary.push((vrec.point, brep_zone_tol.max(vrec.tolerance)));
+    }
+    for e in seen_edges {
+        let erec = brep.edge(e)?;
+        let Some(curve) = erec.curve.as_ref() else {
+            continue;
+        };
+        let tol = brep_zone_tol.max(erec.tolerance);
+        let params: &[f64] = if curve.degree()? > 1 {
+            &[0.25, 0.5, 0.75]
+        } else {
+            &[0.5]
+        };
+        for &t in params {
+            if let Some(pt) = native(curve.evaluate_point(k, erec.interval.evaluate(t)))? {
+                boundary.push((pt, tol));
+            }
+        }
+    }
+
+    let mut interior = Vec::new();
+    for (face, fu) in face_fus {
+        k.check_cancelled(OP)?;
+        let edgeuses = eu::faceuse_edgeuses(brep, fu, false, None)?;
+        for &edgeuse in &edgeuses {
+            let Some(edge) = brep.edgeuse(edgeuse)?.edge else {
+                continue;
+            };
+            let edge_tol = crate::topology::edge::tolerance(brep, edge)?;
+            let step_dist = 20.0 * edge_tol;
+            let parameter = brep.edge(edge)?.interval.evaluate(0.4567);
+            if let Some(Ok(stepped)) = native(eu2::evaluate_binormal_step_off_or_left_face(
+                k,
+                brep,
+                edgeuse,
+                parameter,
+                step_dist,
+                &StepOffOptions::default(),
+            ))? {
+                interior.push((stepped.point, brep_zone_tol.max(edge_tol)));
+                break;
+            }
+        }
+        // Whole sphere or torus: a single loop whose edges are only seams or poles leaves the
+        // opposite side of the surface unsampled by vertices and edge midpoints.
+        if eu::faceuse_loopuses(brep, fu, false, None)?.len() == 1 {
+            let mut all_seam_or_curveless = true;
+            for &edgeuse in &edgeuses {
+                if let Some(edge) = brep.edgeuse(edgeuse)?.edge {
+                    if brep.edge(edge)?.curve.is_some()
+                        && !crate::topology::vertex::is_seam_edge(brep, edge)?
+                    {
+                        all_seam_or_curveless = false;
+                        break;
+                    }
+                }
+            }
+            if all_seam_or_curveless {
+                if let Some(surface) = brep.face(face)?.surface.as_ref() {
+                    if let Some(dom) = native(surface.natural_uv_domain_with_nurb(k))? {
+                        let min = dom.min();
+                        let max = dom.max();
+                        if dom.is_init()
+                            && min.x.is_finite()
+                            && max.x.is_finite()
+                            && min.y.is_finite()
+                            && max.y.is_finite()
+                        {
+                            let tol = brep_zone_tol.max(brep.face(face)?.tolerance);
+                            for &u_frac in &[0.25, 0.5, 0.75] {
+                                for &v_frac in &[0.25, 0.5, 0.75] {
+                                    let uv = Point2::new(
+                                        min.x + (max.x - min.x) * u_frac,
+                                        min.y + (max.y - min.y) * v_frac,
+                                    );
+                                    if let Some(pt) = native(surface.evaluate_point(k, uv))? {
+                                        interior.push((pt, tol));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(ContainmentSamples { boundary, interior })
+}
+
+/// Whether `boundary` and `interior` points all remain within `target` (`inner_region`): any
+/// point strictly outside `target`'s certified bounding box or definitively classified outside
+/// `inner_region` by a nesting ray refutes containment.
+#[allow(clippy::too_many_arguments)]
+fn samples_stay_inside_inner(
+    k: &mut Kernel,
+    brep: &mut Brep,
+    target: &mut shell::ShellRayTarget,
+    inner_region: RegionId,
+    boundary: &[(Point3, f64)],
+    interior: &[(Point3, f64)],
+    ray: Vec3,
+    mut fire: impl FnMut(
+        &mut Kernel,
+        &mut Brep,
+        &mut shell::ShellRayTarget,
+        Point3,
+        Vec3,
+        f64,
+    ) -> Result<Option<RegionId>>,
+) -> Result<bool> {
+    for &(pt, tol) in boundary.iter().chain(interior.iter()) {
+        if !target.may_contain(pt, nest_cull_margin(pt, tol)) {
+            return Ok(false);
+        }
+    }
+    for &(pt, tol) in interior {
+        k.check_cancelled(OP)?;
+        match fire(k, brep, target, pt, ray, tol) {
+            Ok(region) if region != Some(inner_region) => return Ok(false),
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Ok(_) | Err(_) => {}
+        }
+    }
+    Ok(true)
 }
 
 /// Whether every shell of every region of `brep` is a closed face-use shell
@@ -2606,7 +2906,33 @@ fn skin_containers(
             }
             let hit = fire_at_skin(k, brep, query, target, point, ray, brep_radius)?;
             if hit == Some(region) {
-                inside.push(j);
+                let fus = brep.shell(outer)?.get_faceuses()?;
+                let samples = faceuse_containment_samples(k, brep, &fus, brep_zone_tol)?;
+                let stays = samples_stay_inside_inner(
+                    k,
+                    brep,
+                    target,
+                    region,
+                    &samples.boundary,
+                    &samples.interior,
+                    ray,
+                    |k, brep, target, pt, dir, tol| {
+                        fire_nest_ray(dir, tol, |d, state| {
+                            fire_at_inner_target(
+                                k,
+                                brep,
+                                query,
+                                brep_radius,
+                                target,
+                                (pt, d, tol),
+                                state,
+                            )
+                        })
+                    },
+                )?;
+                if stays {
+                    inside.push(j);
+                }
             }
         }
         containers.push(inside);

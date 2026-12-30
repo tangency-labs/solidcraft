@@ -969,3 +969,133 @@ fn circular_rim_stitches_between_tubes_and_at_a_loft_end() {
         check_rim(&disc, &loft, 1, angle);
     }
 }
+
+/// Loose faces of two overlapping boxes close into two separate positive material spaces in
+/// either pick order, never turning one box into a void of the other or flipping it inside out.
+/// A genuine inner cavity still nests as a void inside the outer box in both orders.
+#[test]
+fn overlapping_box_sheets_close_into_two_positive_solids_in_both_orders() {
+    all_fixes();
+    let box_vol = |lo: [f64; 3], hi: [f64; 3]| (hi[0] - lo[0]) * (hi[1] - lo[1]) * (hi[2] - lo[2]);
+    let cases = [
+        (
+            "flush (8,0,15)",
+            [0., 0., 0.],
+            [40., 30., 20.],
+            [8., 0., 15.],
+            [32., 18., 35.],
+        ),
+        (
+            "0.001 short",
+            [0., 0., 0.],
+            [40., 30., 20.],
+            [8., 0.001, 15.],
+            [32., 18.001, 35.],
+        ),
+        (
+            "from below",
+            [0., 0., 0.],
+            [40., 30., 20.],
+            [8., 0., -15.],
+            [32., 18., 5.],
+        ),
+        (
+            "two flush",
+            [0., 0., 0.],
+            [40., 30., 20.],
+            [0., 0., 15.],
+            [24., 18., 35.],
+        ),
+        (
+            "four flush",
+            [0., 0., 0.],
+            [40., 30., 20.],
+            [0., 0., 15.],
+            [40., 30., 35.],
+        ),
+        (
+            "one deep",
+            [0., 0., 0.],
+            [40., 30., 20.],
+            [8., 0., 19.],
+            [32., 18., 39.],
+        ),
+        (
+            "no flush",
+            [0., 0., 0.],
+            [40., 30., 20.],
+            [8., 6., 15.],
+            [32., 24., 35.],
+        ),
+        (
+            "beside flush",
+            [0., 0., 0.],
+            [40., 30., 20.],
+            [35., 0., 5.],
+            [55., 18., 15.],
+        ),
+        (
+            "beside clear",
+            [0., 0., 0.],
+            [40., 30., 20.],
+            [35., 6., 10.],
+            [55., 24., 20.],
+        ),
+        (
+            "50x36x24 flush",
+            [0., 0., 0.],
+            [50., 36., 24.],
+            [10., 0., 18.],
+            [38., 20., 40.],
+        ),
+        (
+            "50x36x24 inside",
+            [0., 0., 0.],
+            [50., 36., 24.],
+            [10., 8., 18.],
+            [38., 28., 40.],
+        ),
+    ];
+    for (name, p_lo, p_hi, q_lo, q_hi) in cases {
+        let p = box_sheets(p_lo, p_hi);
+        let q = box_sheets(q_lo, q_hi);
+        let want = box_vol(p_lo, p_hi) + box_vol(q_lo, q_hi);
+        for rev in [false, true] {
+            let mut picked: Vec<&Body> = p.iter().chain(q.iter()).collect();
+            if rev {
+                picked.reverse();
+            }
+            let (made, closed) = stitch_sheets(gather(&picked).unwrap(), 1e-6).unwrap();
+            assert!(closed, "{name} rev={rev}");
+            assert_eq!(
+                bounded_spaces(&made),
+                [(false, 6), (false, 6)],
+                "{name} rev={rev}"
+            );
+            let vol = made.volume(1e-6).unwrap();
+            assert!(
+                (vol - want).abs() < 1e-6 * want,
+                "{name} rev={rev}: {vol} against {want}"
+            );
+        }
+    }
+
+    // Genuine cavity strictly inside the outer box stays a hollow solid (6000 - 1200 = 4800).
+    let outer = box_sheets([0., 0., 0.], [30., 20., 10.]);
+    let inner = box_sheets([5., 5., 2.], [25., 15., 8.]);
+    for rev in [false, true] {
+        let mut picked: Vec<&Body> = outer.iter().chain(inner.iter()).collect();
+        if rev {
+            picked.reverse();
+        }
+        let (made, closed) = stitch_sheets(gather(&picked).unwrap(), 1e-6).unwrap();
+        assert!(closed, "cavity rev={rev}");
+        assert_eq!(
+            bounded_spaces(&made),
+            [(false, 12), (true, 6)],
+            "cavity rev={rev}"
+        );
+        let vol = made.volume(1e-6).unwrap();
+        assert!((vol - 4800.0).abs() < 1e-6, "cavity rev={rev}: {vol}");
+    }
+}
