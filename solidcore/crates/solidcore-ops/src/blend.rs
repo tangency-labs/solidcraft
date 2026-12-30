@@ -11,7 +11,7 @@
 //!   that faces a direction most.
 //! - [`fillet_variable`]: one edge rounded with a radius law, from one of its vertices or
 //!   ([`fillet_variable_from`]) from its end nearest a point; [`fillet_variable_chain_from`]
-//!   a tangent chain with one law along it.
+//!   a chain of edges joined end to end, or a closed loop of them, with one law along it.
 //! - [`edge_faces_along`]: the two faces of an edge with how far each faces a direction, for an
 //!   application choosing the face a chamfer's first distance is along.
 //! - [`edges_share_wedge`]: whether the faces of some edges all meet at one angle, for an
@@ -17261,20 +17261,23 @@ pub fn fillet_variable_from_section(
     )
 }
 
-/// The edges of `body` at native edge-list indices `edges`, one tangent chain, rounded in one
-/// pass with one radius law along the whole chain: the law of [`fillet_variable`] running from
-/// the chain's end nearest `start` (0) to its other end (1), each edge taking the part of it
-/// its interval in the joined-curve parameterization gives, scaled by endpoint-speed ratios
-/// so speed agrees at joints (the kernel's `FilletLaw::chain_of_radii`), so the
-/// radius agrees where two edges meet and the rounds run on into each other as a constant
-/// round's do. One edge is [`fillet_variable_from`]'s round.
+/// The edges of `body` at native edge-list indices `edges`, one chain joined end to end,
+/// rounded in one pass with one radius law along the whole chain: the law of
+/// [`fillet_variable`] running from the chain's end nearest `start` (0) to its other end (1),
+/// each edge taking the part of it its interval in the joined-curve parameterization gives,
+/// scaled by endpoint-speed ratios so speed agrees at joints (the kernel's
+/// `FilletLaw::chain_of_radii`), so the radius agrees where two edges meet and the rounds run on
+/// into each other as a constant round's do, or meet at a sharp corner as its do. A closed loop
+/// runs from its vertex nearest `start` back to it, anticlockwise about the world axis it faces
+/// most (the kernel's `FilletLaw::run_of_radii`), whatever the order of `edges`. One edge is
+/// [`fillet_variable_from`]'s round.
 ///
 /// # Errors
 /// [`Error::Argument`] for a law as [`fillet_variable`] refuses it, no edges, an index past
 /// the list, an edge given twice or a start point that is not finite; [`Error::Unsupported`]
-/// for a law whose radius is zero inside the chain, and for edges that are not one open
-/// chain (a closed loop, a branch, edges apart, an edge no longer than the zone tolerance);
-/// the refusals of [`blend`]; those of the result contract ([`Contract::Closed`]).
+/// for a law whose radius is zero inside the chain, and for edges that are neither one open
+/// chain nor one closed loop (a branch, edges apart, an edge no longer than the zone
+/// tolerance); the refusals of [`blend`]; those of the result contract ([`Contract::Closed`]).
 pub fn fillet_variable_chain_from(
     body: &Body,
     edges: &[usize],
@@ -17334,11 +17337,12 @@ pub fn fillet_measured_chain_from(
     })
 }
 
-/// Several open tangent chains rounded in one pass, each with the whole law along it as
+/// Several chains rounded in one pass, each with the whole law along it as
 /// [`fillet_variable_chain_from`] runs it along one: the law of [`fillet_variable`] from the
-/// chain's end nearest `start` to its other end. Where two chains meet, at the corners a notch
-/// makes in a rim, their rounds are joined as a constant round of the same edges joins them,
-/// which a pass a chain cannot always do: the second would end on the first one's round.
+/// chain's end nearest `start` to its other end, or round a closed loop. Where two chains
+/// meet, at the corners a notch makes in a rim, their rounds are joined as a constant round of
+/// the same edges joins them, which a pass a chain cannot always do: the second would end on
+/// the first one's round.
 ///
 /// # Errors
 /// As [`fillet_variable_chain_from`], for each of `chains`; [`Error::Argument`] for none, and
@@ -17500,10 +17504,10 @@ fn fillet_variable_chains_once(
                         }
                         let chain = ids.get(first..).unwrap_or_default();
                         let Some(along) =
-                            FilletLaw::chain_of_radii(k, b, chain, start, degree, knots, radii)?
+                            FilletLaw::run_of_radii(k, b, chain, start, degree, knots, radii)?
                         else {
                             return Ok(Err(Error::Unsupported(
-                                "a radius law along edges that are not one open tangent chain",
+                                "a radius law along edges that are not one open chain or one closed loop",
                             )));
                         };
                         for law in along {

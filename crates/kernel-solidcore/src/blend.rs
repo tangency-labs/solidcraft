@@ -3615,6 +3615,92 @@ pub fn tangent_chain_closes(body: &Body, pick: Vec3) -> Result<bool> {
     Ok(!ends.is_empty() && ends.iter().all(|&(_, n)| n == 2))
 }
 
+/// The picks of a variable round in the groups it rounds them in: each of `units` holds the
+/// edges one pick rounds, each by a point on it (the pick's open tangent chain as
+/// [`tangent_chain`] gives it, or the picked edge alone). Picks whose edges share a vertex,
+/// directly or through other picks, are one run where their edges together make one open
+/// chain or one closed loop (no vertex an end of three of them) and are more than any one
+/// pick's edges: one radius law runs along it ([`crate::fillet_variable_spline_chain`]).
+/// Every other pick is a group of its own, among them the picks of edges that branch. The
+/// groups come in the order of the picks, a run where its first pick is: each with its picks'
+/// indices and, for a run, a point on each of its edges (its middle), each edge once and in
+/// the body's edge order, so that a run is the same whatever the order of its picks.
+/// Picks that find no edge are refused.
+pub fn joined_runs(body: &Body, units: &[Vec<Vec3>]) -> Result<Vec<(Vec<usize>, Vec<Vec3>)>> {
+    let picks: Vec<Vec3> = units.iter().flatten().copied().collect();
+    if units.iter().any(Vec::is_empty) || picks.len() > MAX_BLEND_EDGES || picks.iter().any(|p| !p.is_finite()) {
+        return Err(KernelError::Invalid(format!("select 1…{MAX_BLEND_EDGES} edges by finite points")));
+    }
+    let resolved = if picks.is_empty() { Vec::new() } else { crate::blend_smlib::picked_edges(body, &picks)?.0 };
+    let mut taken = resolved.into_iter();
+    let mut edges: Vec<Vec<usize>> = Vec::new();
+    for unit in units {
+        let mut own: Vec<usize> = taken.by_ref().take(unit.len()).collect();
+        own.sort_unstable();
+        own.dedup();
+        edges.push(own);
+    }
+    let topology = body.topology();
+    let mut ends: Vec<Vec<u32>> = Vec::new();
+    for own in &edges {
+        let mut vertices = Vec::new();
+        for &e in own {
+            vertices.extend(topology.edge_vertices(e).ok_or_else(|| KernelError::Failed("an edge of a pick".into()))?);
+        }
+        ends.push(vertices);
+    }
+    // each pick's group, named by its first pick: picks whose edges share a vertex join
+    let mut group: Vec<usize> = (0..units.len()).collect();
+    for (i, mine) in ends.iter().enumerate() {
+        for (j, theirs) in ends.iter().enumerate().take(i) {
+            let (Some(&a), Some(&b)) = (group.get(i), group.get(j)) else { continue };
+            if a != b && mine.iter().any(|v| theirs.contains(v)) {
+                let (kept, gone) = (a.min(b), a.max(b));
+                for g in &mut group {
+                    if *g == gone {
+                        *g = kept;
+                    }
+                }
+            }
+        }
+    }
+    // each group that is a run, by its first pick: its picks and a point on each of its edges
+    let mut runs: Vec<(usize, Vec<usize>, Vec<Vec3>)> = Vec::new();
+    for (first, _) in group.iter().enumerate().filter(|&(i, &g)| i == g) {
+        let members: Vec<usize> = group.iter().enumerate().filter(|&(_, &g)| g == first).map(|(j, _)| j).collect();
+        let mut run: Vec<usize> = members.iter().filter_map(|&j| edges.get(j)).flatten().copied().collect();
+        run.sort_unstable();
+        run.dedup();
+        let most = members.iter().filter_map(|&j| edges.get(j)).map(Vec::len).max().unwrap_or(0);
+        let mut uses: Vec<(u32, usize)> = Vec::new();
+        for &e in &run {
+            for v in topology.edge_vertices(e).ok_or_else(|| KernelError::Failed("an edge of a pick".into()))? {
+                match uses.iter_mut().find(|(w, _)| *w == v) {
+                    Some((_, n)) => *n += 1,
+                    None => uses.push((v, 1)),
+                }
+            }
+        }
+        if run.len() <= most || uses.iter().any(|&(_, n)| n > 2) {
+            continue;
+        }
+        let mut middles = Vec::new();
+        for &e in &run {
+            middles.push(crate::curvature_comb::edge_middle(body, e)?.ok_or_else(|| KernelError::Failed("a point on a picked edge".into()))?);
+        }
+        runs.push((first, members, middles));
+    }
+    let mut out = Vec::new();
+    for (i, first) in group.into_iter().enumerate() {
+        match runs.iter().find(|(f, ..)| *f == first) {
+            Some((f, members, middles)) if *f == i => out.push((members.clone(), middles.clone())),
+            Some(_) => {}
+            None => out.push((vec![i], Vec::new())),
+        }
+    }
+    Ok(out)
+}
+
 /// Points along each edge that `picks`' tangent chains run on into beyond the picked edges
 /// themselves ([`tangent_chain`]): one list per such edge, in chain order, of `per_edge` points
 /// spread evenly inside the edge, never at its ends (solidcore's

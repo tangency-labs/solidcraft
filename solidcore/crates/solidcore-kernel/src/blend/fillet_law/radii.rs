@@ -6,6 +6,7 @@
 //! (`law_along`). No recursion.
 
 use super::{FilletLaw, FilletLawKind};
+use crate::blend::fillet_corner::g1::{test_g1_continuity, CORNER_TANGENCY_DEG};
 use crate::geom::extent1d::Extent1d;
 use crate::kernel::Kernel;
 use crate::math::EFF_ZERO;
@@ -19,6 +20,7 @@ use crate::{Result, SolidError, Vec3};
 const OP: &str = "blend::fillet_executive::FilletLaw::of_radii";
 const OP_FROM: &str = "blend::fillet_executive::FilletLaw::radii_from";
 const OP_CHAIN: &str = "blend::fillet_executive::FilletLaw::chain_of_radii";
+const OP_BETWEEN: &str = "blend::fillet_executive::FilletLaw::radii_between";
 
 impl FilletLaw {
     /// `knots` and `radii` of a law of `degree` without the control radii that have no effect:
@@ -186,6 +188,77 @@ impl FilletLaw {
         Ok((turned, from))
     }
 
+    /// The knots and control radii of the part of the law of [`FilletLaw::of_radii`] between the
+    /// shares `from` and `to` of its edge (`0 <= from < to <= 1`), as a law of its own from 0
+    /// to 1, and the shares it was cut at: at the share `s` of the part it has the radius the
+    /// law has at `from + s (to - from)`. The part is cut out by knot insertion, which moves no
+    /// radius; past its ends it runs on as its own end pieces do, not as the rest of the law. A
+    /// knot within `EFF_ZERO` of `from` or `to` is taken for it, and is the share it was cut at.
+    ///
+    /// # Errors
+    /// [`SolidError::InvalidInput`] for shares out of order or outside `[0, 1]`; those of
+    /// [`FilletLaw::of_radii`] and of the knot insertion.
+    pub fn radii_between(
+        degree: usize,
+        knots: &[f64],
+        radii: &[f64],
+        from: f64,
+        to: f64,
+    ) -> Result<(Vec<f64>, Vec<f64>, [f64; 2])> {
+        if !(from >= 0.0 && from < to && to <= 1.0) {
+            return Err(SolidError::invalid_input(
+                OP_BETWEEN,
+                "a part of a law lies between two shares of its edge, in order",
+            ));
+        }
+        let mut law = Self::of_radii(degree, knots, radii, false)?;
+        let FilletLawKind::BSpline { law_curve, .. } = &mut law.kind else {
+            return Err(SolidError::invalid_input(OP_BETWEEN, "a law without radii"));
+        };
+        // each end of the part, a knot held `degree` times (the law's own ends are held more)
+        let mut ends = [from, to];
+        for at in &mut ends {
+            let (unique, mults) = law_curve.knots(None)?;
+            let near = unique
+                .iter()
+                .zip(&mults)
+                .find(|(u, _)| (**u - *at).abs() <= EFF_ZERO);
+            let held = near.map_or(0, |(&u, &m)| {
+                *at = u;
+                m
+            });
+            if held < degree {
+                law_curve.insert_one_knot(*at, degree - held)?;
+            }
+        }
+        let [lo, hi] = ends;
+        let (unique, mults) = law_curve.knots(None)?;
+        let all: Vec<f64> = unique
+            .iter()
+            .zip(&mults)
+            .flat_map(|(&u, &m)| std::iter::repeat_n(u, m))
+            .collect();
+        let points = law_curve.control_polygon()?.0;
+        // the control point where the law is at a knot held `degree` times or more
+        let at_knot = |at: f64| all.iter().filter(|&&u| u < at).count().max(1) - 1;
+        let part: Vec<f64> = points
+            .iter()
+            .take(at_knot(hi) + 1)
+            .skip(at_knot(lo))
+            .map(|p| p.x)
+            .collect();
+        let width = hi - lo;
+        let ends_held = degree.saturating_add(1);
+        let mut part_knots: Vec<f64> = std::iter::repeat_n(0.0, ends_held).collect();
+        part_knots.extend(
+            all.iter()
+                .filter(|&&u| u > lo && u < hi)
+                .map(|&u| (u - lo) / width),
+        );
+        part_knots.extend(std::iter::repeat_n(1.0, ends_held));
+        Ok((part_knots, part, [lo, hi]))
+    }
+
     /// One radius law along a tangent chain: the law of [`FilletLaw::of_radii`] running from
     /// the chain's end nearest `start` (0) to its other end (1), each edge of `edges` (of
     /// `b`, in any order) taking the part of it that its share of the chain gives, as its edge
@@ -215,7 +288,54 @@ impl FilletLaw {
         let Some(path) = chain_path(b, edges, start)? else {
             return Ok(None);
         };
-        let Some((lengths, short_proof)) = chain_shares(k, b, edges, &path)? else {
+        Self::along_path(k, b, edges, &path, degree, knots, radii)
+    }
+
+    /// One radius law along a run of edges joined end to end: along an open chain as
+    /// [`FilletLaw::chain_of_radii`] runs it, or round a closed loop from its vertex nearest
+    /// `start` (0) back to that vertex (1). A loop goes round anticlockwise about the world axis
+    /// it faces most: the area vector of the polygon through its vertices and the middles of its
+    /// edges taken in the sense [`Vec3::canonical_axis_direction`] gives it, so a loop in a
+    /// plane square to z runs anticlockwise seen from above, whatever the order of `edges`. Each
+    /// edge takes its part of the law as along a chain. Where the law's two ends differ, the
+    /// loop's last edge ends at another radius than its first edge starts at.
+    ///
+    /// `None` when `edges` are neither one open chain nor one closed loop, or as
+    /// [`FilletLaw::chain_of_radii`].
+    ///
+    /// # Errors
+    /// As [`FilletLaw::chain_of_radii`].
+    pub fn run_of_radii(
+        k: &Kernel,
+        b: &Brep,
+        edges: &[EdgeId],
+        start: Vec3,
+        degree: usize,
+        knots: &[f64],
+        radii: &[f64],
+    ) -> Result<Option<Vec<Self>>> {
+        let path = match chain_path(b, edges, start)? {
+            Some(path) => Some(path),
+            None => loop_path(k, b, edges, start)?,
+        };
+        let Some(path) = path else {
+            return Ok(None);
+        };
+        Self::along_path(k, b, edges, &path, degree, knots, radii)
+    }
+
+    /// The laws of [`FilletLaw::chain_of_radii`] along `path` (of `edges`, as [`chain_path`] or
+    /// [`loop_path`] gives it), in the order of `edges`.
+    fn along_path(
+        k: &Kernel,
+        b: &Brep,
+        edges: &[EdgeId],
+        path: &[(usize, bool)],
+        degree: usize,
+        knots: &[f64],
+        radii: &[f64],
+    ) -> Result<Option<Vec<Self>>> {
+        let Some((lengths, short_proof)) = chain_shares(k, b, edges, path)? else {
             return Ok(None);
         };
         let total: f64 = lengths.iter().sum();
@@ -225,6 +345,7 @@ impl FilletLaw {
                 "chain parameter total is not finite and positive",
             ));
         }
+        let corners = corners_along(k, b, edges, path)?;
         let mut laws: Vec<Option<Self>> = vec![None; edges.len()];
         let mut run = 0.0;
         for (n, (&(i, reversed), &length)) in path.iter().zip(&lengths).enumerate() {
@@ -236,8 +357,24 @@ impl FilletLaw {
             } else {
                 run / total
             };
-            let mut law = Self::of_radii(degree, knots, radii, reversed)?;
-            law.edge_map = chain_law_map(from, to, reversed)?;
+            // past a corner where the next edge does not continue this one, the round runs on
+            // as its own part of the law does, not as the next edge's part
+            let corner_before = n > 0 && corners.get(n - 1).copied().unwrap_or(false);
+            let corner_after = corners.get(n).copied().unwrap_or(false);
+            let mut law = if corner_before || corner_after {
+                let lo = if corner_before { from } else { 0.0 };
+                let hi = if corner_after { to } else { 1.0 };
+                let (part_knots, part_radii, [lo, hi]) =
+                    Self::radii_between(degree, knots, radii, lo, hi)?;
+                let mut law = Self::of_radii(degree, &part_knots, &part_radii, reversed)?;
+                let width = hi - lo;
+                law.edge_map = chain_law_map((from - lo) / width, (to - lo) / width, reversed)?;
+                law
+            } else {
+                let mut law = Self::of_radii(degree, knots, radii, reversed)?;
+                law.edge_map = chain_law_map(from, to, reversed)?;
+                law
+            };
             law.short_proof = short_proof;
             if let Some(slot) = laws.get_mut(i) {
                 *slot = Some(law);
@@ -334,6 +471,34 @@ fn chain_law_map(from: f64, to: f64, reversed: bool) -> Result<Extent1d> {
     Ok(Extent1d::from_min_max(lo, hi))
 }
 
+/// For each joint of `path` (of `edges`, as [`chain_path`] or [`loop_path`] gives it), from the
+/// first edge's end on: whether the two edges make a corner there, the next not continuing the
+/// one before within [`CORNER_TANGENCY_DEG`], as the corner of their rounds is told apart from
+/// a smooth run of them ([`test_g1_continuity`]). A loop's joint where it closes is not one of
+/// them: there the law ends and starts again.
+fn corners_along(
+    k: &Kernel,
+    b: &Brep,
+    edges: &[EdgeId],
+    path: &[(usize, bool)],
+) -> Result<Vec<bool>> {
+    let mut corners = Vec::new();
+    for (&(i, reversed), &(j, _)) in path.iter().zip(path.iter().skip(1)) {
+        let (Some(&e), Some(&next)) = (edges.get(i), edges.get(j)) else {
+            return Err(SolidError::invalid_input(
+                OP_CHAIN,
+                "a joint of edges not given",
+            ));
+        };
+        let (s, t) = topo_edge::start_end_vertices(b, e)?;
+        let joint = if reversed { s } else { t };
+        let (continues, _) =
+            test_g1_continuity(k, b, joint, Some(e), Some(next), CORNER_TANGENCY_DEG)?;
+        corners.push(!continues);
+    }
+    Ok(corners)
+}
+
 /// The edges of `edges` (of `b`) as one open chain from its end nearest `start`: each edge's
 /// index in `edges` and whether its curve runs back along the chain (from its end vertex).
 /// `None` for edges that are not one open chain.
@@ -342,6 +507,97 @@ pub(super) fn chain_path(
     edges: &[EdgeId],
     start: Vec3,
 ) -> Result<Option<Vec<(usize, bool)>>> {
+    let Some((ends, counts)) = edge_ends(b, edges)? else {
+        return Ok(None);
+    };
+    if counts.iter().any(|&(_, c)| c > 2) {
+        return Ok(None);
+    }
+    let open: Vec<VertexId> = counts
+        .iter()
+        .filter(|&&(_, c)| c == 1)
+        .map(|&(v, _)| v)
+        .collect();
+    let [a, z] = open[..] else {
+        return Ok(None);
+    };
+    let near = |v: VertexId| -> Result<f64> { Ok(topo_vertex::point(b, v)?.distance(start)) };
+    let at = if near(z)? < near(a)? { z } else { a };
+    Ok(walk(&ends, at))
+}
+
+/// The edges of `edges` (of `b`) as one closed loop, in the form of [`chain_path`]: from its
+/// vertex nearest `start` (of two as near, the one `edges` names first), round the loop
+/// anticlockwise about the world axis it faces most. That axis is the largest coordinate of the
+/// area vector of the polygon through the loop's vertices and the middles of its edges, and
+/// the loop goes round so that the coordinate is positive, as an axis is given its sense
+/// ([`Vec3::canonical_axis_direction`]): a loop in a plane square to z runs anticlockwise
+/// seen from above. So the way round is the loop's own, whatever the order of `edges` or the
+/// way their curves run. A loop whose polygon has no area goes the way its first edge at the
+/// start runs on from there. `None` for edges that are not one closed loop (each edge's two
+/// vertices distinct, each vertex an end of two of them, all of them joined up).
+///
+/// # Errors
+/// Those of the edges' vertices and curves.
+pub(super) fn loop_path(
+    k: &Kernel,
+    b: &Brep,
+    edges: &[EdgeId],
+    start: Vec3,
+) -> Result<Option<Vec<(usize, bool)>>> {
+    let Some((ends, counts)) = edge_ends(b, edges)? else {
+        return Ok(None);
+    };
+    if counts.is_empty() || counts.iter().any(|&(_, c)| c != 2) {
+        return Ok(None);
+    }
+    let mut at = None;
+    let mut nearest = f64::INFINITY;
+    for &(v, _) in &counts {
+        let d = topo_vertex::point(b, v)?.distance(start);
+        if d < nearest {
+            (at, nearest) = (Some(v), d);
+        }
+    }
+    let Some(at) = at else {
+        return Ok(None);
+    };
+    let Some(mut path) = walk(&ends, at) else {
+        return Ok(None);
+    };
+    // the area vector of the polygon through each edge's first vertex along the loop and its
+    // middle (twice the area: only its signs and sizes are read)
+    let mut points = Vec::new();
+    for &(i, reversed) in &path {
+        let (Some(&e), Some(&[s, t])) = (edges.get(i), ends.get(i)) else {
+            return Ok(None);
+        };
+        points.push(topo_vertex::point(b, if reversed { t } else { s })?);
+        let curve = topo_edge::evaluation_curve(b, e)?
+            .ok_or_else(|| SolidError::invalid_input(OP_CHAIN, "an edge without a curve"))?;
+        points.push(curve.evaluate_point(k, topo_edge::interval(b, e)?.mid())?);
+    }
+    let next = points.iter().cycle().skip(1);
+    let area = points
+        .iter()
+        .zip(next)
+        .fold(Vec3::ZERO, |sum, (&p, &q)| sum + p.cross(q));
+    if area.canonical_axis_direction().dot(area) < 0.0 {
+        path.reverse();
+        for (_, reversed) in &mut path {
+            *reversed = !*reversed;
+        }
+    }
+    Ok(Some(path))
+}
+
+/// Each edge's two vertices, from its curve's start, and each vertex with the number of the
+/// edges' ends on it ([`edge_ends`]).
+type EdgeEnds = (Vec<[VertexId; 2]>, Vec<(VertexId, usize)>);
+
+/// The [`EdgeEnds`] of `edges` (of `b`). `None` for an edge given twice, an edge without two
+/// vertices, or one whose two ends are one vertex.
+fn edge_ends(b: &Brep, edges: &[EdgeId]) -> Result<Option<EdgeEnds>> {
     let mut ends = Vec::new();
     for (n, &e) in edges.iter().enumerate() {
         if edges.get(..n).is_some_and(|before| before.contains(&e)) {
@@ -363,29 +619,20 @@ pub(super) fn chain_path(
             None => counts.push((v, 1)),
         }
     }
-    if counts.iter().any(|&(_, c)| c > 2) {
-        return Ok(None);
-    }
-    let open: Vec<VertexId> = counts
-        .iter()
-        .filter(|&&(_, c)| c == 1)
-        .map(|&(v, _)| v)
-        .collect();
-    let [a, z] = open[..] else {
-        return Ok(None);
-    };
-    let near = |v: VertexId| -> Result<f64> { Ok(topo_vertex::point(b, v)?.distance(start)) };
-    let mut at = if near(z)? < near(a)? { z } else { a };
-    let mut used = vec![false; edges.len()];
+    Ok(Some((ends, counts)))
+}
+
+/// The edges whose vertices are `ends` walked end to end from the vertex `at`, each the first in
+/// `ends` that goes on from where the walk is: each edge's index and whether the walk runs it
+/// from its end vertex. `None` where the walk stops before it has taken every edge.
+fn walk(ends: &[[VertexId; 2]], mut at: VertexId) -> Option<Vec<(usize, bool)>> {
+    let mut used = vec![false; ends.len()];
     let mut path = Vec::new();
-    while path.len() < edges.len() {
-        let Some((i, &[s, t])) = ends
+    while path.len() < ends.len() {
+        let (i, &[s, t]) = ends
             .iter()
             .enumerate()
-            .find(|&(i, [s, t])| !used.get(i).copied().unwrap_or(true) && (*s == at || *t == at))
-        else {
-            return Ok(None);
-        };
+            .find(|&(i, [s, t])| !used.get(i).copied().unwrap_or(true) && (*s == at || *t == at))?;
         let reversed = t == at;
         at = if reversed { s } else { t };
         if let Some(u) = used.get_mut(i) {
@@ -393,7 +640,7 @@ pub(super) fn chain_path(
         }
         path.push((i, reversed));
     }
-    Ok(Some(path))
+    Some(path)
 }
 
 #[cfg(test)]
@@ -438,6 +685,48 @@ mod tests {
         for reversed in [false, true] {
             let map = chain_law_map(0.25, 0.75, reversed).unwrap();
             assert_eq!(map.length(), 0.5);
+        }
+    }
+
+    /// A part of a law is the law between two shares of its edge, read from 0 to 1 and cut out
+    /// without moving a radius. The peak 2 -> 3 -> 2 (knots 0, 0, 1/2, 1, 1) between 20/68 and
+    /// 34/68 is the straight 2 + 20/34 -> 3, its knot at 1/2 the cut there; between 1/4 and 3/4
+    /// it is 2.5 -> 3 -> 2.5, its knot at the middle; whole, it is itself. The quadratic
+    /// 2 + 2 u (1 - u) (control radii 2, 3, 2) from a half is the right half of its de Casteljau
+    /// split: control radii 2.5, 2.5 and 2. Parts out of order or outside the edge are refused.
+    #[test]
+    fn a_part_of_a_law_is_the_law_between_two_shares() {
+        let peak = [0.0, 0.0, 0.5, 1.0, 1.0];
+        let radii = [2.0, 3.0, 2.0];
+        let (knots, part, cut) =
+            FilletLaw::radii_between(1, &peak, &radii, 20.0 / 68.0, 34.0 / 68.0).unwrap();
+        assert_eq!(knots, [0.0, 0.0, 1.0, 1.0]);
+        assert!((part[0] - (2.0 + 20.0 / 34.0)).abs() < 1e-15, "{part:?}");
+        assert_eq!(part[1], 3.0);
+        assert_eq!(cut, [20.0 / 68.0, 0.5]);
+        let (knots, part, _) = FilletLaw::radii_between(1, &peak, &radii, 0.25, 0.75).unwrap();
+        assert_eq!(knots, [0.0, 0.0, 0.5, 1.0, 1.0]);
+        assert_eq!(part, [2.5, 3.0, 2.5]);
+        let (knots, part, cut) = FilletLaw::radii_between(1, &peak, &radii, 0.0, 1.0).unwrap();
+        assert_eq!(
+            (knots.as_slice(), part.as_slice(), cut),
+            (&peak[..], &radii[..], [0.0, 1.0])
+        );
+        let bezier = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let (knots, part, _) = FilletLaw::radii_between(2, &bezier, &radii, 0.5, 1.0).unwrap();
+        assert_eq!(knots, bezier);
+        assert_eq!(part, [2.5, 2.5, 2.0]);
+        for (from, to) in [
+            (0.5, 0.5),
+            (0.6, 0.4),
+            (-0.1, 0.5),
+            (0.5, 1.1),
+            (f64::NAN, 1.0),
+        ] {
+            assert!(
+                FilletLaw::radii_between(1, &peak, &radii, from, to).is_err(),
+                "{from} {to}"
+            );
         }
     }
 

@@ -2077,23 +2077,30 @@ fn law_by_law(
     }
 }
 
-/// A round of `edges` in one blend, each picked edge taking the whole radius `law` along it as
-/// [`law_in_turns`] gives it: along its open tangent chain with `tangent_chain`, otherwise along
-/// the picked edge. `None` where the picks are all of one chain.
+/// A round of `edges` in one blend, the radius `law` running as [`law_in_turns`] runs it: once
+/// along each run of picked edges joined end to end ([`kernel::joined_runs`]), otherwise along
+/// each pick's open tangent chain with `tangent_chain`, or along the picked edge. `None` where
+/// the picks are all of one chain or one run.
 fn law_in_one_blend(body: &Body, edges: &[Vec3], start: Vec3, law: &kernel::RadiusSpline, tangent_chain: bool) -> Result<Option<Body>> {
     let mut chains = Vec::with_capacity(edges.len());
     let mut taken: Vec<usize> = Vec::new();
-    for p in edges {
-        let picked = kernel::pick_edges(body, &[kernel::EdgePick::Point(*p)])?;
-        if picked.iter().any(|e| taken.contains(e)) {
+    for (members, run) in kernel::joined_runs(body, &law_units(body, edges, tangent_chain)?)? {
+        if !run.is_empty() {
+            chains.push(run);
             continue;
         }
-        if tangent_chain && !kernel::tangent_chain_closes(body, *p)? {
-            taken.extend(kernel::tangent_chain_edges(body, &[*p])?);
-            chains.push(kernel::tangent_chain(body, &[*p])?);
-        } else {
-            taken.extend(picked);
-            chains.push(vec![*p]);
+        for p in members.iter().filter_map(|&i| edges.get(i)) {
+            let picked = kernel::pick_edges(body, &[kernel::EdgePick::Point(*p)])?;
+            if picked.iter().any(|e| taken.contains(e)) {
+                continue;
+            }
+            if tangent_chain && !kernel::tangent_chain_closes(body, *p)? {
+                taken.extend(kernel::tangent_chain_edges(body, &[*p])?);
+                chains.push(kernel::tangent_chain(body, &[*p])?);
+            } else {
+                taken.extend(picked);
+                chains.push(vec![*p]);
+            }
         }
     }
     if chains.len() < 2 {
@@ -2102,16 +2109,32 @@ fn law_in_one_blend(body: &Body, edges: &[Vec3], start: Vec3, law: &kernel::Radi
     Ok(Some(kernel::fillet_variable_spline_chains(body, &chains, start, law)?))
 }
 
+/// The edges each of `edges` rounds with a radius law, each by a point on it: with
+/// `tangent_chain`, the pick's open tangent chain ([`kernel::tangent_chain`]), else the picked
+/// edge alone. What [`kernel::joined_runs`] groups.
+fn law_units(body: &Body, edges: &[Vec3], tangent_chain: bool) -> Result<Vec<Vec<Vec3>>> {
+    let mut units = Vec::with_capacity(edges.len());
+    for p in edges {
+        let along = tangent_chain && kernel::tangent_chain_edges(body, &[*p])?.len() > 1 && !kernel::tangent_chain_closes(body, *p)?;
+        units.push(if along { kernel::tangent_chain(body, &[*p])? } else { vec![*p] });
+    }
+    Ok(units)
+}
+
 /// A round of `edges` with the radius `law` from the end nearest `start`, one blend at a time,
 /// each blend's lineage over the one before: the result and the lineage of what the last blend
-/// started from. With `tangent_chain`, each picked edge's open tangent chain takes the law
-/// along its whole length in one blend ([`kernel::fillet_variable_spline_chain`]), so the round
-/// runs on into the edges that continue the picked one as a constant round does; a pick on a
-/// chain an earlier pick took is that chain, rounded once. A pick whose chain closes on itself,
-/// which has no end for the law to start from, and every pick of a round without
-/// `tangent_chain` take the picked edge alone. A chain the kernel cannot round with the law
-/// (SMLib refuses some laws that vary along a chain through a curved edge) falls back to the
-/// picked edge alone, as before chains were followed, with `warning` noting the reason; if that
+/// started from. Picks whose edges join end to end, one open chain or one closed loop, are one
+/// run ([`kernel::joined_runs`]): the law runs once along it, from its end nearest `start`, or
+/// round a loop from its corner nearest `start` (the way the kernel goes round it), in one
+/// blend ([`kernel::fillet_variable_spline_chain`]), so the order of the picks makes no
+/// difference. Of the other picks, with `tangent_chain`, each picked edge's open tangent chain
+/// takes the law along its whole length in one blend, so the round runs on into the edges that
+/// continue the picked one as a constant round does; a pick on a chain an earlier pick took is
+/// that chain, rounded once. A pick whose chain closes on itself, which has no end for the law
+/// to start from, and every pick of a round without `tangent_chain` take the picked edge alone. A chain
+/// or a run the kernel cannot round with the law (SMLib refuses some laws that vary along a
+/// chain through a curved edge) falls back to its picks one at a time, the picked edge alone,
+/// as before chains and runs were followed, with `warning` noting the reason; if that
 /// single-edge fallback also fails (other than an internal error), the chain's own error is
 /// returned rather than a single-edge fallback message. In a run without proofs
 /// ([`kernel::rigor::Rigor::Fast`]) the picked edge is not taken alone where only a shorter way
@@ -2137,45 +2160,73 @@ fn law_in_turns(
         let picked = kernel::pick_edges(&input.body, &[kernel::EdgePick::Point(*p)])?;
         picks.push((*p, along, chain, picked));
     }
+    let mut units = Vec::with_capacity(picks.len());
+    for (p, along, ..) in &picks {
+        units.push(if *along { kernel::tangent_chain(&input.body, &[*p])? } else { vec![*p] });
+    }
+    let groups = kernel::joined_runs(&input.body, &units)?;
     let mut b = input;
     let mut from = None;
-    for (p, along, chain, picked) in picks {
-        if picked.iter().any(|e| taken.contains(e)) {
-            continue;
+    for (members, run) in groups {
+        if !run.is_empty() {
+            match kernel::fillet_variable_spline_chain(&b.body, &run, start, law) {
+                Ok(made) => {
+                    let next = Traced::step(made, &[&b]);
+                    from = Some(std::mem::replace(&mut b, next));
+                    continue;
+                }
+                Err(e @ kernel::KernelError::Internal(_)) => return Err(e.into()),
+                Err(e) => {
+                    let p = run.first().copied().unwrap_or(start);
+                    append_warning(
+                        warning,
+                        format!(
+                            "the radius could not run once along the picked edges joined end to end at ({:.3}, {:.3}, {:.3}), so each pick takes it in turn ({e})",
+                            p.x, p.y, p.z
+                        ),
+                    );
+                }
+            }
         }
-        let chained =
-            if along { Some(kernel::fillet_variable_spline_chain(&b.body, &kernel::tangent_chain(&b.body, &[p])?, start, law)) } else { None };
-        let made = match chained {
-            Some(Ok(made)) => {
-                taken.extend(chain);
-                made
+        for (p, along, chain, picked) in members.iter().filter_map(|&i| picks.get(i)) {
+            let p = *p;
+            if picked.iter().any(|e| taken.contains(e)) {
+                continue;
             }
-            Some(Err(e @ kernel::KernelError::Internal(_))) => return Err(e.into()),
-            Some(Err(e)) => {
-                let alone = {
-                    let fast = kernel::rigor::rigor() == kernel::rigor::Rigor::Fast;
-                    let _held = fast.then(kernel::no_other_run_ons);
-                    kernel::fillet_variable_spline(&b.body, p, start, law)
-                };
-                let made = match alone {
-                    Ok(made) => made,
-                    Err(f @ kernel::KernelError::Internal(_)) => return Err(f.into()),
-                    Err(_) => return Err(e.into()),
-                };
-                append_warning(
-                    warning,
-                    format!(
-                        "the radius could not run along the tangent chain of the edge at ({:.3}, {:.3}, {:.3}), so the round takes that edge alone ({e})",
-                        p.x, p.y, p.z
-                    ),
-                );
-                made
-            }
-            None => kernel::fillet_variable_spline(&b.body, p, start, law)?,
-        };
-        taken.extend(picked);
-        let next = Traced::step(made, &[&b]);
-        from = Some(std::mem::replace(&mut b, next));
+            let chained =
+                if *along { Some(kernel::fillet_variable_spline_chain(&b.body, &kernel::tangent_chain(&b.body, &[p])?, start, law)) } else { None };
+            let made = match chained {
+                Some(Ok(made)) => {
+                    taken.extend(chain);
+                    made
+                }
+                Some(Err(e @ kernel::KernelError::Internal(_))) => return Err(e.into()),
+                Some(Err(e)) => {
+                    let alone = {
+                        let fast = kernel::rigor::rigor() == kernel::rigor::Rigor::Fast;
+                        let _held = fast.then(kernel::no_other_run_ons);
+                        kernel::fillet_variable_spline(&b.body, p, start, law)
+                    };
+                    let made = match alone {
+                        Ok(made) => made,
+                        Err(f @ kernel::KernelError::Internal(_)) => return Err(f.into()),
+                        Err(_) => return Err(e.into()),
+                    };
+                    append_warning(
+                        warning,
+                        format!(
+                            "the radius could not run along the tangent chain of the edge at ({:.3}, {:.3}, {:.3}), so the round takes that edge alone ({e})",
+                            p.x, p.y, p.z
+                        ),
+                    );
+                    made
+                }
+                None => kernel::fillet_variable_spline(&b.body, p, start, law)?,
+            };
+            taken.extend(picked);
+            let next = Traced::step(made, &[&b]);
+            from = Some(std::mem::replace(&mut b, next));
+        }
     }
     match from {
         Some(prev) => Ok((b.body, prev)),

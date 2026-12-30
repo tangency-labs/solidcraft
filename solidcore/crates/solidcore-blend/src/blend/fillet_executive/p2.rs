@@ -660,7 +660,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         }
         let mut tan_tol_deg = params.tan_tol_deg;
         if tan_tol_deg <= EFF_ZERO {
-            tan_tol_deg = 10.0;
+            tan_tol_deg = crate::blend::fillet_corner::g1::CORNER_TANGENCY_DEG;
         }
         // Not upstream (#2864): a seam is the surface's parameterisation, not a feature, so
         // the blend of a picked edge runs on across a seam's vertex into the rest of its own

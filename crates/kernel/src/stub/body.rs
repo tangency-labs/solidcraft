@@ -2424,6 +2424,14 @@ pub fn tangent_chain_closes(_body: &Body, _pick: Vec3) -> Result<bool> {
     refused("a tangent chain")
 }
 
+/// The picks of a variable round grouped into runs of edges joined end to end.
+///
+/// # Errors
+/// Always, in the stub build: it reads no edge.
+pub fn joined_runs(_body: &Body, _units: &[Vec<Vec3>]) -> Result<Vec<(Vec<usize>, Vec<Vec3>)>> {
+    refused("a run of edges")
+}
+
 /// Points along each edge of the tangent chain past the picked edges.
 ///
 /// # Errors

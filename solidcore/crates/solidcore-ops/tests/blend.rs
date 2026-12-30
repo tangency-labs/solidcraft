@@ -6477,6 +6477,165 @@ fn a_variable_round_of_a_rim_cut_by_a_wedge_builds_certified_or_not() {
     }
 }
 
+/// The floor of a pocket 20 x 14 x 8 cut into the top of a 40 x 30 x 20 block, its corner at
+/// (10, 8, 12): its four edges (by their middles: along y = 8, x = 30, y = 22, x = 10, the loop
+/// anticlockwise seen from above), the native index of each, and the body.
+fn floor_of_a_pocket() -> (Body, [usize; 4], [[f64; 3]; 4]) {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    let block = make_box([0.0; 3], [40.0, 30.0, 20.0]).unwrap();
+    // (a little past the top, so that the cut has no face on the block's)
+    let pocket = make_box([10.0, 8.0, 12.0], [20.0, 14.0, 9.0]).unwrap();
+    let b = boolean(block, pocket, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let middles = [
+        [20.0, 8.0, 12.0],
+        [30.0, 15.0, 12.0],
+        [20.0, 22.0, 12.0],
+        [10.0, 15.0, 12.0],
+    ];
+    let edges = middles.map(|p| edge_at(&b, p));
+    (b, edges, middles)
+}
+
+/// How far `p` is from the nearest edge of `b`.
+fn gap_to_an_edge(b: &Body, p: [f64; 3]) -> f64 {
+    let (k, brep) = kernel_copy(b);
+    let q = Vec3::new(p[0], p[1], p[2]);
+    brep.edge_list()
+        .iter()
+        .map(|&e| {
+            edge_closest_point(&k, &brep, e, q)
+                .unwrap()
+                .closest
+                .distance
+        })
+        .fold(f64::INFINITY, f64::min)
+}
+
+/// A variable round of edges joined end to end at sharp corners runs one law along them all,
+/// from the end nearest the start point, whatever the order the edges come in (#44398): the
+/// floor of a pocket ([`floor_of_a_pocket`]), from its corner (10, 8, 12). Between two planes
+/// square to each other the ball of radius r at a point of an edge stands r off both, so the
+/// round leaves the floor r from the wall and the wall r above the floor: at a position s along
+/// the run, the round's edges on the floor and the wall pass through the points r(s) off the
+/// edge on each. The loop is 20 + 14 + 20 + 14 = 68 long, and the middles of its edges lie at
+/// s = 10, 27, 44 and 61.
+///
+/// Round the loop with 2 at the start, 3 half way and 2 back at the start, straight between,
+/// the radius is 2 + s / 34 up to s = 34 and 3 - (s - 34) / 34 after: 2 + 10/34, 2 + 27/34,
+/// 3 - 10/34 and 3 - 27/34 at the middles, and the law's peak at the corner (30, 22, 12) is a
+/// corner of neither round. Every one of the 24 orders of the edges gives the same body, its
+/// faces and its volume, within 1e-12 of it: the round takes the edges in the order given, which
+/// can move the last bit of a sum. Along the open run of the first two edges, 2 at the start
+/// and 3 at the end, 34 long, the middles have 2 + 10/34 and 2 + 27/34, in both orders. Round the loop
+/// with the 3 a quarter of the way round (s = 17), the loop runs anticlockwise seen from above,
+/// so the 3 is on the first edge, 17 from the start (at x = 27), and the middle of the third
+/// edge (s = 44) has 3 - 27/51.
+///
+/// A round of these edges one after the other gave each edge the whole law over what the rounds
+/// before it had left of it, so the shape depended on their order.
+#[test]
+fn a_variable_round_of_edges_joined_end_to_end_runs_one_law_whatever_their_order() {
+    use solidcore_ops::fillet_variable_chain_from;
+    all_fixes();
+    let start = [10.0, 8.0, 12.0];
+    // the round's edge on the floor and on the wall beside edge `i` at its point p, radius r
+    let feet = |i: usize, p: [f64; 3], r: f64| {
+        let [x, y, z] = p;
+        let floor = match i {
+            0 => [x, y + r, z],
+            1 => [x - r, y, z],
+            2 => [x, y - r, z],
+            _ => [x + r, y, z],
+        };
+        [floor, [x, y, z + r]]
+    };
+    let check = |b: &Body, what: &str, at: &[(usize, [f64; 3], f64)]| {
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+        for &(i, p, r) in at {
+            for foot in feet(i, p, r) {
+                let gap = gap_to_an_edge(b, foot);
+                assert!(
+                    gap < 1e-6,
+                    "{what}: edge {i}, radius {r} at {foot:?}: {gap}"
+                );
+            }
+        }
+    };
+    let orders = |n: usize| -> Vec<Vec<usize>> {
+        let mut all: Vec<Vec<usize>> = vec![Vec::new()];
+        for _ in 0..n {
+            all = all
+                .into_iter()
+                .flat_map(|o| {
+                    (0..n)
+                        .filter(|i| !o.contains(i))
+                        .map(|i| [o.clone(), vec![i]].concat())
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+        }
+        all
+    };
+    let round = |order: &[usize], knots: &[f64], radii: &[f64]| {
+        let (b, edges, _) = floor_of_a_pocket();
+        let picked: Vec<usize> = order.iter().map(|&i| edges[i]).collect();
+        fillet_variable_chain_from(&b, &picked, start, 1, knots, radii)
+            .unwrap_or_else(|e| panic!("{order:?}, {radii:?}: {e:?}"));
+        b
+    };
+    let (_, _, middles) = floor_of_a_pocket();
+    let peak = [0.0, 0.0, 0.5, 1.0, 1.0];
+    let loop_radii = [
+        2.0 + 10.0 / 34.0,
+        2.0 + 27.0 / 34.0,
+        3.0 - 10.0 / 34.0,
+        3.0 - 27.0 / 34.0,
+    ];
+    let mut first = None;
+    for order in orders(4) {
+        let b = round(&order, &peak, &[2.0, 3.0, 2.0]);
+        let (v, faces) = (volume(&b), b.to_record().unwrap().0.faces.len());
+        let what = format!("loop {order:?}");
+        match first {
+            None => {
+                let at: Vec<_> = (0..4).map(|i| (i, middles[i], loop_radii[i])).collect();
+                check(&b, &what, &at);
+                first = Some((v, faces));
+            }
+            Some((w, n)) => {
+                assert!(
+                    rel(v, w) < 1e-12 && faces == n,
+                    "{what}: {v} against {w}, {faces} faces against {n}"
+                );
+            }
+        }
+    }
+    let line = [0.0, 0.0, 1.0, 1.0];
+    let mut first = None;
+    for order in [[0, 1], [1, 0]] {
+        let b = round(&order, &line, &[2.0, 3.0]);
+        let v = volume(&b);
+        let what = format!("open {order:?}");
+        let at = [
+            (0, middles[0], 2.0 + 10.0 / 34.0),
+            (1, middles[1], 2.0 + 27.0 / 34.0),
+        ];
+        check(&b, &what, &at);
+        match first {
+            None => first = Some(v),
+            Some(w) => assert!(rel(v, w) < 1e-12, "{what}: {v} against {w}"),
+        }
+    }
+    let b = round(&[2, 0, 3, 1], &[0.0, 0.0, 0.25, 1.0, 1.0], &[2.0, 3.0, 2.0]);
+    let at = [
+        (0, [27.0, 8.0, 12.0], 3.0),
+        (2, middles[2], 3.0 - 27.0 / 51.0),
+    ];
+    check(&b, "a quarter of the way round", &at);
+}
+
 /// A variable round of a closed edge whose law ends at another radius than it starts at is
 /// refused by name, and the body is left as it was: the edge's two ends are one vertex, where
 /// the round would need both radii at once. Both ways round, on a cup's concave floor circle

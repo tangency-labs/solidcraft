@@ -1618,6 +1618,18 @@ given.
   part instead, ending on the end face. Not where the bend first takes that edge to the far side of
   the blended edge continued, deeper than the face's zone tolerance: the part there stands across
   the blend run on, which ends at the vertex (`blend_corner::end`, `run_on_leaves_the_part`).
+- **A radius law over edges joined end to end runs once along them all**, sharp corners
+  included: from the run's end nearest the start point to its other end, each edge taking the
+  part of the law its share of the run gives, so the radius agrees at every corner. Past a corner
+  where the next edge turns more than 10° from it (the tangency a corner of rounds is told by),
+  an edge's round runs on as its own part of the law does, not as the next edge's, so a corner of
+  the law at that vertex (the peak half way round a rectangle) is a corner of neither round. A closed loop
+  runs from its vertex nearest the start point back to it, anticlockwise about the world axis it
+  faces most (the area vector of the polygon through its vertices and the middles of its edges,
+  in the sense an axis is given, `Vec3::canonical_axis_direction`): a loop in a plane square to
+  z runs anticlockwise seen from above. Where the law's two ends differ, the loop's corner at the
+  start has both. The order the edges are picked in, and the way their curves run, never change
+  the round (`FilletLaw::run_of_radii`, `fillet_variable_chain_from`).
 - **Folds are refused, never trimmed**, naming the radius.
 - **The user's geometry is never changed without consent**: no silent shrink, no auto-fit.
 - **The round is stored as its definition** with a certified net.

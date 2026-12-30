@@ -332,6 +332,7 @@ pub use blend::fillet_max_each;
 pub use blend::fillet_max_each_removing;
 pub use blend::fillet_max_why;
 pub use blend::fillet_two_distances;
+pub use blend::joined_runs;
 pub use blend::largest_fit_note;
 pub use blend::named_blend_fit;
 pub use blend::named_fit;

@@ -8,6 +8,11 @@ use crate::topology::{edge, Brep, EdgeId, VertexId};
 
 const OP_G1: &str = "blend::fillet_corner::p1::test_g1_continuity";
 
+/// The angle (degrees) within which two blended edges meeting at a vertex continue each other
+/// ([`test_g1_continuity`]): `SetFilletParameters`' tangency tolerance when none is given. Their
+/// rounds run on into each other there, where they meet at a corner past it.
+pub const CORNER_TANGENCY_DEG: f64 = 10.0;
+
 /// The reason of the inputs upstream dereferences null on.
 pub const NULL_DEREF: &str = "upstream dereferences null";
 
