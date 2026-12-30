@@ -8,6 +8,11 @@ use serde_json::{Value, json};
 
 pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, _bodies: &[String], _at: Pos2) -> bool {
     match item.id.as_str() {
+        "ui.pickHistory" => {
+            if let Some(id) = id_of(p, "feature") {
+                crate::timeline_pick::open(app, id);
+            }
+        }
         "ui.copyMessage" => {
             if let Some(text) = id_of(p, "feature").and_then(|f| crate::timeline::feature_message(app, f)) {
                 crate::edit_clipboard::leave_text(app, text);

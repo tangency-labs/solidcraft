@@ -693,7 +693,7 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
     }
 
     fn offset_surface(&self, body: &dyn HeldBody, faces: &[u64], distance: f64, tolerance: f64) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
-        Self::held(crate::surfaces::offset_faces(Self::own(body)?, &Self::indices(faces)?, distance, tolerance))
+        Self::held(crate::surfaces::offset_faces_as_stitched(Self::own(body)?, &Self::indices(faces)?, distance, tolerance))
     }
 
     fn mutual_trim(
@@ -902,6 +902,209 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
     ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
         use solidcraft_kernel_api::Modelling as _;
         Self::held(crate::backend::Solidcore.loft(sections, rails, fit))
+    }
+
+    fn loft_along_centerline(
+        &self,
+        sections: &[(solidcore_record::Plane, solidcore_record::Loop2)],
+        centerline: &[solidcraft_kernel_api::PathSpan],
+        homogeneous_spacing: bool,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        let made = crate::sweep_api::segs(centerline)
+            .and_then(|path| crate::held_kernel::bypassed(|| crate::loft_along_centerline(sections, &path, homogeneous_spacing)));
+        Self::held(made)
+    }
+
+    fn loft_shaped(
+        &self,
+        sections: &[(solidcore_record::Plane, solidcore_record::Loop2)],
+        joins: &[bool],
+        rails: &[Vec<solidcore_record::Vec3>],
+        fit: solidcraft_kernel_api::RailFit,
+        shape: &solidcraft_kernel_api::op_values::LoftShape,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        Self::held(crate::held_kernel::bypassed(|| crate::loft_with_rails_shaped(sections, joins, rails, fit, shape)))
+    }
+
+    fn loft_regions_shaped(
+        &self,
+        sections: &[(solidcore_record::Plane, solidcore_record::Region2)],
+        joins: &[bool],
+        shape: &solidcraft_kernel_api::op_values::LoftShape,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        Self::held(crate::held_kernel::bypassed(|| crate::loft_regions_shaped(sections, joins, shape)))
+    }
+
+    fn loft_sheet_shaped(
+        &self,
+        sections: &[(solidcore_record::Plane, Vec<solidcore_record::Seg2>)],
+        joins: &[Vec<bool>],
+        rails: &[Vec<solidcore_record::Vec3>],
+        fit: solidcraft_kernel_api::RailFit,
+        faced: bool,
+        shape: &solidcraft_kernel_api::op_values::LoftShape,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        Self::held(crate::held_kernel::bypassed(|| crate::loft_sheet_shaped(sections, joins, rails, fit, faced, shape)))
+    }
+
+    fn loft_sheet_square_ends(
+        &self,
+        sections: &[(solidcore_record::Plane, Vec<solidcore_record::Seg2>)],
+        joins: &[Vec<bool>],
+        faced: bool,
+        crown: [f64; 2],
+        shape: &solidcraft_kernel_api::op_values::LoftShape,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        let (spacing, ends, steady) = (shape.homogeneous_spacing, shape.control_point_ends, shape.steady_halves);
+        let make = || crate::loft_sheet_square_ends(sections, joins, faced, shape.continuity, crown, spacing, ends, steady);
+        Self::held(crate::held_kernel::bypassed(make))
+    }
+
+    fn loft_sheet_planar_g1(
+        &self,
+        sections: &[(solidcore_record::Plane, Vec<solidcore_record::Seg2>); 2],
+        tangent_at: usize,
+        crown: f64,
+        faced: bool,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        Self::held(crate::held_kernel::bypassed(|| crate::loft_sheet_planar_g1(sections, tangent_at, crown, faced)))
+    }
+
+    fn loft_sheet_space(
+        &self,
+        sections: &[solidcraft_kernel_api::op_values::SpaceLoftSection],
+        joins: &[Vec<bool>],
+        guides: solidcraft_kernel_api::op_values::SpaceLoftGuides<'_>,
+        faced: bool,
+        homogeneous_spacing: bool,
+        steady_halves: bool,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        use solidcraft_kernel_api::op_values::SpaceLoftGuides;
+        Self::held(crate::held_kernel::bypassed(|| match guides {
+            SpaceLoftGuides::Rails { rails, fit } if faced => {
+                crate::loft_sheet_space_with_rails_joined(sections, joins, rails, fit, homogeneous_spacing, steady_halves)
+            }
+            SpaceLoftGuides::Rails { rails, fit } => {
+                crate::loft_sheet_space_with_rails_legacy_sides(sections, joins, rails, fit, homogeneous_spacing, steady_halves)
+            }
+            SpaceLoftGuides::Connectors(connectors) => {
+                crate::loft_sheet_space_connected(sections, joins, connectors, faced, homogeneous_spacing, steady_halves)
+            }
+        }))
+    }
+
+    fn loft_blend(
+        &self,
+        strips: &[Vec<Vec<solidcraft_kernel_api::op_values::Frame>>],
+        orders: [solidcraft_kernel_api::Continuity; 2],
+        crown: [f64; 2],
+        samples: usize,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        Self::held(crate::held_kernel::bypassed(|| match strips {
+            [sections] => crate::loft_blend(sections, orders, crown, samples),
+            // Without the sewing's history: the strips aren't operands of the loft.
+            strips => crate::loft_blend_strips(strips, orders, crown, samples).map(Body::without_history),
+        }))
+    }
+
+    fn closed_loft(
+        &self,
+        sections: &[solidcraft_kernel_api::HeldClosedLoftSection<'_>],
+        orders: [solidcraft_kernel_api::Continuity; 2],
+        crown: [f64; 2],
+        samples: usize,
+    ) -> Option<Result<(Arc<dyn HeldBody>, bool), BackendError>> {
+        use crate::ClosedLoftSection::{Curves, Edges};
+        let own = sections
+            .iter()
+            .map(|section| match section {
+                Edges { body, edges } => Self::own(*body).map(|body| Edges { body, edges }),
+                Curves { section, chords } => Some(Curves { section, chords }),
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let made = crate::held_kernel::bypassed(|| crate::closed_loft(&own, orders, crown, samples));
+        Some(made.map(|(body, corners)| (Self::hold_made(body), corners)).map_err(BackendError::from))
+    }
+
+    fn prism_to_next(
+        &self,
+        prism: &dyn HeldBody,
+        ends: Option<&solidcraft_kernel_api::HeldPrismEnds>,
+        bodies: &[&dyn HeldBody],
+        along: solidcore_record::Vec3,
+        keep_inside: bool,
+    ) -> Option<Result<solidcraft_kernel_api::HeldToNextEnd, BackendError>> {
+        use crate::ToNextEnd;
+        use solidcraft_kernel_api::HeldToNextEnd as Found;
+        let bodies = bodies.iter().map(|b| Self::own(*b)).collect::<Option<Vec<_>>>()?;
+        // The loopback's ids are its record's indices.
+        let ends = match ends {
+            Some(e) => {
+                Some(solidcore_ops::stop::PrismEnds { start: Self::indices(&e.start)?, far: Self::indices(&e.far)?, tip: Self::indices(&e.tip)? })
+            }
+            None => None,
+        };
+        let found = crate::surface_trim::prism_to_next(Self::own(prism)?, ends.as_ref(), &bodies, along, keep_inside);
+        let held = |end| match end {
+            ToNextEnd::Stopped { body, hit, inside } => Found::Stopped { body: Self::hold_made(*body), hit, inside },
+            ToNextEnd::Missed { near } => Found::Missed { near },
+            ToNextEnd::RunsOnPast { body, face } => Found::RunsOnPast { body, face: face as u64 },
+            ToNextEnd::Unproved { body, face } => Found::Unproved { body, face: face as u64 },
+            ToNextEnd::Mixed => Found::Mixed,
+            ToNextEnd::NoBody => Found::NoBody,
+        };
+        Some(found.map(held).map_err(BackendError::from))
+    }
+
+    fn straight_wall(
+        &self,
+        wall: &cad_geom::plane_geom::DirectedWall,
+        travel: f64,
+        thickness: f64,
+        draft: Option<(solidcore_record::Vec3, f64)>,
+    ) -> Option<Result<solidcraft_kernel_api::HeldWall, BackendError>> {
+        let made = crate::surface_trim::straight_wall(wall, travel, thickness, draft).map(|made| solidcraft_kernel_api::HeldWall {
+            wall: Self::hold_made(made.body),
+            faces: (0..).zip(made.faces).collect(),
+            tip: made.ends.tip.into_iter().map(|e| e as u64).collect(),
+        });
+        Some(made.map_err(BackendError::from))
+    }
+
+    fn stop_at_bodies(
+        &self,
+        walls: &dyn HeldBody,
+        bodies: &[&dyn HeldBody],
+        starts: &[solidcore_record::Vec3],
+        along: solidcore_record::Vec3,
+    ) -> Option<Result<Option<Arc<dyn HeldBody>>, BackendError>> {
+        let bodies = bodies.iter().map(|b| Self::own(*b)).collect::<Option<Vec<_>>>()?;
+        let made = crate::stop_at_bodies(Self::own(walls)?, &bodies, starts, along);
+        Some(made.map(|(kept, met)| met.then(|| Self::hold_made(kept))).map_err(BackendError::from))
+    }
+
+    fn face_split_if_on_face(
+        &self,
+        tool: &dyn HeldBody,
+        target: &dyn HeldBody,
+        face: u64,
+        near: solidcore_record::Vec3,
+        plane: &solidcraft_kernel_api::Plane,
+        start: f64,
+        far: f64,
+    ) -> Option<Result<Option<Vec<Arc<dyn HeldBody>>>, BackendError>> {
+        let made = crate::face_split_if_on_face(Self::own(tool)?, Self::own(target)?, usize::try_from(face).ok()?, near, plane, start, far);
+        Some(made.map(|parts| parts.map(|p| p.into_iter().map(Self::hold_made).collect())).map_err(BackendError::from))
+    }
+
+    fn loft_sheet_relimited(
+        &self,
+        body: &dyn HeldBody,
+        sections: &[solidcraft_kernel_api::op_values::SpaceLoftSection],
+        keep: [usize; 2],
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        let own = Self::own(body)?;
+        Self::held(crate::held_kernel::bypassed(|| crate::surfaces::loft_sheet_cut_back(own, sections, keep)))
     }
 }
 

@@ -1236,7 +1236,7 @@ mod tests {
         // 7: Rigid bracket on base
         let mut doc = Document {
             occurrences: vec![occ(1, true), occ(4, false), occ(5, false), occ(6, false), occ(7, false)],
-            components: vec![comp(1, "Base"), comp(4, "Link4"), comp(5, "Component5"), comp(6, "Component6"), comp(7, "Component7")],
+            components: vec![comp(1, "Base"), comp(4, "Link4"), comp(5, "Component5"), comp(6, "Component6"), comp(7, "Component7")].into(),
             ..Document::default()
         };
         let (r, v, s) = (JointKind::Rigid, JointKind::Revolute, JointKind::Slider);

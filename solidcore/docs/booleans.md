@@ -860,7 +860,9 @@ Still on the intersection tolerance:
   the other is past it, the curve may cross the edge at their closest approach. Each curve of
   a crossing is asked on its own, and askew or near an edge's end their answers differ, so an
   operation reads it so only on a second try, after the first failed or its result did not
-  pass the check (`session::settling_short_lines`). A curve that stays 1.5e-5 beside the edge,
+  pass the check (`session::settling_short_lines`), or after a union whose first result is
+  sound but joins nothing (`session::settling_short_lines_that_join`): there the edges were
+  read as touching, and a second result that joins the bodies is taken instead. A curve that stays 1.5e-5 beside the edge,
   both ends past the rule, is still along it, and so is a longer one that leaves the edge at a
   smaller angle.
 - a vertex of one operand on a line edge of the other (`split_edges_at_vertices`,
@@ -897,6 +899,16 @@ edge (placed midway), is 1e-5 from where the seam crosses the bar's face beside 
 where to look. Upstream merges everything within it, and points 1.4e-4 to 1.7e-4 apart (a box edge
 crossing a 0.3 mm sphere twice, each crossing fixed to 5e-6) became one vertex: the arc between them
 a loop, the boolean the sphere alone or "no radial sector of the edge takes the new edge use".
+
+On curved edges upstream makes two points one up to five times their summed tolerances apart, and it
+takes a point farther off a face than its tolerance for one outside the face. Both fail beside a
+cylinder's seam (tangency-labs/solidcraft#42578): two walls that cross midway between their seams,
+0.00005 mm from each, had the crossing made one with one seam, within reach of the other, and a seam
+vertex imprinted on the other wall stands off it by just its tolerance, or by a rounding more, and
+went to the wrong half when that wall was split. An operation that is refused after either is done
+once more with points read by their tolerances: two points one only within the sum, and a point past
+its tolerance read at its foot on the surface (`ContactReadings::points_by_tolerance`). The first
+try stays as it is: with the foot read at once, three intersections that were right were refused.
 
 Two intersection curves of one tool face can end at one point that a third runs through. A hole's
 flat floor touches the wall of a bore along a line, and that line is an edge of the floor but not of
@@ -1194,9 +1206,11 @@ cylinder, the circle the cylinder cuts in the prism's end face also lies in that
 the tolerance of the plate's rim, but not of the prism's, which is tighter, so it was imprinted
 beside the prism's rim, and the plate's rim was asked to stand for both. A curve that runs along an
 edge of one operand, in a face of the other that has an edge the first is defined as between the
-same two points, is now that edge, where the two are proved together within the face's or the
-curve's tolerance plus the larger of the two edges' (`mate_of_own_edge_in_face`,
-`proto_topology/p2.rs`). Both edges get that larger tolerance when they are related.
+same two points, is now that edge, where the two are proved together within the largest of the
+face's, the curve's and the two edges' tolerances (`mate_of_own_edge_in_face`,
+`proto_topology/p2.rs`). The tolerances are not added up: the two rims of a sheet two tolerances
+thick are within such a sum and are still two edges. Both edges get the larger of their two
+tolerances when they are related.
 
 **An edge in a face, off it by more than the zone tolerance.** An edge of one operand can lie in
 a face of the other within its own tolerance but further than the system zone tolerance from it:
