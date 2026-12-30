@@ -3746,19 +3746,27 @@ fn a_fillet_saved_by_0_69_0_goes_on_joining_the_halves_of_a_split_face() {
 /// keeps its height. 6 faces, and nothing of the top.
 ///
 /// Off the section it takes `3 sqrt 15`, from the axis' height to the top, less the part of the
-/// disc from 1 to 4 from its axis, `4 pi - sqrt 15 / 2 - 8 asin(1/4)`.
+/// disc from 1 to 4 from its axis, `4 pi - sqrt 15 / 2 - 8 asin(1/4)`. With `roll_past` the axis is
+/// at z = 16: the round takes 4 off the side, leaves the back at `16 + sqrt 15`, and takes `4 * 3`
+/// less that part.
 #[test]
 fn a_fillet_wider_than_a_split_top_still_builds() {
-    let mut s = Session::default();
-    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 3, "width": 30, "height": 20, "body_name": "B"}));
-    let line = json!({"origin": [0, 15, 0], "normal": [0, 1, 0]});
-    run(&mut s, "solid.split_face", json!({"faces": [[1, 3, 20]], "body": "B", "plane": line}));
-    run(&mut s, "solid.fillet", json!({"edges": [[3, 3, 20]], "radius": 4}));
     let under = 4.0 * PI - 15f64.sqrt() / 2.0 - 8.0 * 0.25f64.det_asin();
-    let want = 30.0 * (60.0 - (3.0 * 15f64.sqrt() - under));
-    let got = volume(&mut s);
-    assert!((got - want).abs() < 1e-6, "{got} vs {want}");
-    assert_eq!(s.model.state().bodies.first().unwrap().body.face_count(), 6);
+    for (overflow, above) in [(None, 3.0 * 15f64.sqrt()), (Some("roll_past"), 12.0)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 3, "width": 30, "height": 20, "body_name": "B"}));
+        let line = json!({"origin": [0, 15, 0], "normal": [0, 1, 0]});
+        run(&mut s, "solid.split_face", json!({"faces": [[1, 3, 20]], "body": "B", "plane": line}));
+        let mut round = json!({"edges": [[3, 3, 20]], "radius": 4});
+        if let Some(overflow) = overflow {
+            round["overflow"] = json!(overflow);
+        }
+        run(&mut s, "solid.fillet", round);
+        let want = 30.0 * (60.0 - (above - under));
+        let got = volume(&mut s);
+        assert!((got - want).abs() < 1e-6, "{overflow:?}: {got} vs {want}");
+        assert_eq!(s.model.state().bodies.first().unwrap().body.face_count(), 6, "{overflow:?}");
+    }
 }
 
 /// #37950: a shell whose wall is as thick as the round or thicker, on the block of the test above:
