@@ -804,7 +804,9 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
                 act("ui.deleteAnnotation", "Delete", "delete").key("Del").with(json!({ "annotation": id })),
             ];
             let item = if app.session.doc.annotations.datum(*id).is_some() { PmiRef::Datum { id: *id } } else { PmiRef::Frame { id: *id } };
-            crate::named_view_pmi::with_show_in_view(app, menu, 1, &[item])
+            let mut menu = crate::named_view_pmi::with_show_in_view(app, menu, 1, std::slice::from_ref(&item));
+            menu.splice(1..1, crate::model_gdt::move_to_plane(app, &item));
+            menu
         }
         Target::AnnotationPlane { id } => {
             let menu = vec![

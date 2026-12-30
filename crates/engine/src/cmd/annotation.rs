@@ -30,8 +30,9 @@ use super::drawing_dimension::status_words;
 use crate::params::bad;
 use crate::schema::annotation::{
     ChangeResult, CheckKind, ChoicesParams, ChoicesResult, DatumAddParams, DatumEditParams, DatumParams, FrameAddParams, FrameEditParams,
-    FrameParams, ItemResult, KindParam, ListParams, ListResult, ModelChoiceResult, ModelControlsParam, ModelPickKind, PlaneAddParams,
-    PlaneEditParams, PlaneListParams, PlaneListResult, PlaneOnParam, PlaneParams, PlaneResult, ReferenceResult, StandardParams, StandardResult,
+    FrameParams, ItemResult, KindParam, ListParams, ListResult, ModelChoiceResult, ModelControlsParam, ModelPickKind, MoveParams, MoveResult,
+    PlaneAddParams, PlaneEditParams, PlaneListParams, PlaneListResult, PlaneOnParam, PlaneParams, PlaneResult, ReferenceResult, StandardParams,
+    StandardResult,
 };
 use crate::schema::drawing_gdt::{DatumRefParam, standard_word};
 use crate::schema::{TypedContract, output_schema_for};
@@ -45,6 +46,7 @@ pub(super) use import::add_step_pmi;
 const PLANE_ADD: &str = "annotation.plane.add";
 const PLANE_EDIT: &str = "annotation.plane.edit";
 const PLANE_DELETE: &str = "annotation.plane.delete";
+const MOVE: &str = "annotation.move";
 const PLANE_LIST: &str = "annotation.plane.list";
 const FRAME_ADD: &str = "annotation.frame.add";
 const FRAME_EDIT: &str = "annotation.frame.edit";
@@ -61,6 +63,7 @@ const LIST: &str = "annotation.list";
 const PLANE_ADD_CONTRACT: TypedContract<PlaneAddParams> = TypedContract::new();
 const PLANE_EDIT_CONTRACT: TypedContract<PlaneEditParams> = TypedContract::new();
 const PLANE_CONTRACT: TypedContract<PlaneParams> = TypedContract::new();
+const MOVE_CONTRACT: TypedContract<MoveParams> = TypedContract::new();
 const PLANE_LIST_CONTRACT: TypedContract<PlaneListParams> = TypedContract::new();
 const FRAME_ADD_CONTRACT: TypedContract<FrameAddParams> = TypedContract::new();
 const FRAME_EDIT_CONTRACT: TypedContract<FrameEditParams> = TypedContract::new();
@@ -82,6 +85,9 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new(PLANE_DELETE, "Delete Annotation Plane", crate::checked!("annotation.plane.delete", plane_delete))
         .icon("delete").contract(&PLANE_CONTRACT).output(output_schema_for::<ChangeResult>)
         .params("plane: id → removed, with its dimensions, frames, datums and the notes on it, and needs_attention: frames elsewhere in the component that name its datums' letters. One undo step."),
+    CommandSpec::new(MOVE, "Move Annotations to Plane", crate::checked!("annotation.move", move_items))
+        .icon("plane").contract(&MOVE_CONTRACT).output(output_schema_for::<MoveResult>)
+        .params("items: [{kind: datum|frame, id}] as annotation.list gives them; plane: id, of their component; dry_run? → moved: those that were on another plane. Each keeps its id, what it controls and its views, and goes to the nearest place on the plane. Refused, with nothing moved: a dimension, a datum or frame on a dimension, and an item of another component. One undo step if any moved."),
     CommandSpec::new(PLANE_LIST, "List Annotation Planes", crate::checked!("annotation.plane.list", plane_list))
         .icon("list").noundo().read_only().contract(&PLANE_LIST_CONTRACT).output(output_schema_for::<PlaneListResult>)
         .params("component?: id → planes: [{plane, component, name, on, status (ok|lost), why?, frames, datums, dimensions, hidden}]. Read-only."),
@@ -350,6 +356,61 @@ const SAME_VALUE: f64 = 1e-6;
 fn moved_to(from: &Plane, to: &Plane, at: [f64; 2]) -> [f64; 2] {
     let p = to.to_local(from.to_world(Vec2::new(at[0], at[1])));
     [p.x, p.y]
+}
+
+/// Every datum and frame moved is taken off its plane and put on the new one, at the nearest place.
+fn move_items(s: &mut Session, p: &Value) -> Result<Value> {
+    let request: MoveParams = crate::schema::read(MOVE, p)?;
+    if request.items.is_empty() || request.items.len() > crate::view_pmi::MAX_ITEMS {
+        return Err(bad(MOVE, format!("`items` must list 1 to {} items", crate::view_pmi::MAX_ITEMS)));
+    }
+    let target = plane_of(s, request.plane, MOVE)?;
+    let (vals, state) = (s.doc.evaluation_values(), s.model.state());
+    let to = s.doc.annotation_plane_frame(&vals, &state, &target).map_err(|e| bad(MOVE, e.to_string()))?;
+    let mut after = s.doc.annotations.clone();
+    let mut moved = Vec::new();
+    for item in request.items {
+        let (from, word, id, on_dimension) = match &item {
+            PmiRef::Datum { id } => {
+                let found = after.datum(*id).map(|(plane, d)| (plane, "datum", *id, matches!(d.controls, ModelControls::Dimension { .. })));
+                found.ok_or_else(|| bad(MOVE, format!("no datum {id}")))?
+            }
+            PmiRef::Frame { id } => {
+                let found = after.frame(*id).map(|(plane, f)| (plane, "frame", *id, matches!(f.controls, ModelControls::Dimension { .. })));
+                found.ok_or_else(|| bad(MOVE, format!("no feature control frame {id}")))?
+            }
+            PmiRef::Dimension { id, .. } => {
+                return Err(bad(MOVE, format!("dimension `{id}` measures what its plane sees, so it stays there")));
+            }
+        };
+        if from.id == target.id {
+            continue;
+        }
+        if from.component != target.component {
+            return Err(bad(
+                MOVE,
+                format!("{word} {id} is in component {}, and plane {} in component {}", from.component, target.id, target.component),
+            ));
+        }
+        if on_dimension {
+            return Err(bad(MOVE, format!("{word} {id} is on a dimension, so it stays on the plane with it")));
+        }
+        let (from_id, from) = (from.id, s.doc.annotation_plane_frame(&vals, &state, from).ok());
+        // From a plane whose own place is lost, it goes to the same place on the new one.
+        let place = |at| from.as_ref().map_or(at, |from| moved_to(from, &to, at));
+        let Some(plane) = after.plane_mut(from_id) else { continue };
+        let frame = plane.frames.iter().position(|f| word == "frame" && f.id == id).map(|i| plane.frames.remove(i));
+        let datum = plane.datums.iter().position(|d| word == "datum" && d.id == id).map(|i| plane.datums.remove(i));
+        let Some(plane) = after.plane_mut(target.id) else { continue };
+        plane.frames.extend(frame.map(|f| ModelFrame { at: place(f.at), ..f }));
+        plane.datums.extend(datum.map(|d| ModelDatum { at: place(d.at), ..d }));
+        moved.push(item);
+    }
+    after.validate().map_err(|e| bad(MOVE, e.to_string()))?;
+    if !request.dry_run && !moved.is_empty() {
+        s.doc_mut().annotations = after;
+    }
+    json(MoveResult { plane: request.plane, moved, dry_run: request.dry_run })
 }
 
 fn plane_delete(s: &mut Session, p: &Value) -> Result<Value> {

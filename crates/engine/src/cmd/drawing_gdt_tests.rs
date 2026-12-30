@@ -948,6 +948,62 @@ fn a_plane_moves_with_its_annotations_and_is_not_tilted_when_a_dimension_would_c
     assert_eq!(edit(&mut s, json!({"offset_mm": 0})), json!([]));
 }
 
+/// #36554: a datum and a frame moved to another plane stay the same annotations, in the views that
+/// show them and in the frames that name them; what can't move is refused with nothing moved.
+#[test]
+fn a_datum_and_a_frame_move_to_another_plane_and_stay_what_they_are() {
+    let mut s = model_fixture();
+    let plane = |s: &mut Session, view: &str| run(s, "annotation.plane.add", json!({"on": {"view": view}}))["plane"].as_u64().unwrap();
+    let (top, front) = (plane(&mut s, "top"), plane(&mut s, "front"));
+    let a = run(&mut s, "annotation.datum.add", json!({"plane": top, "controls": {"face": [40, 20, 0]}, "at": [10, 50]}))["id"].clone();
+    let controls = json!({"face": [40, 20, 30]});
+    let frame = run(
+        &mut s,
+        "annotation.frame.add",
+        json!({"plane": top, "controls": controls, "at": [50, 60], "characteristic": "parallelism", "tolerance_mm": 0.1, "datums": [{"letters": "A"}]}),
+    )["id"]
+        .clone();
+    let corners = json!([{"vertex": [0, 0, 0], "body": "Box"}, {"vertex": [80, 0, 0], "body": "Box"}]);
+    run(&mut s, "sketch.dimension", json!({"sketch": top, "entities": corners, "type": "horizontal", "text_at": [40, -20]}));
+    let width = s.doc.annotations.plane(top).unwrap().sketch.constraints.iter().find(|c| c.kind.is_dimension()).unwrap().id.clone();
+    let size = json!({"plane": top, "controls": {"dimension": width}, "at": [90, 0], "characteristic": "straightness", "tolerance_mm": 0.1});
+    let sized = run(&mut s, "annotation.frame.add", size)["id"].clone();
+    let camera = json!({"target": [40, 20, 15], "yaw": 0.4, "pitch": 0.3, "distance": 200});
+    run(&mut s, "view.save", json!({"name": "Both", "camera": camera, "pmi": "shown"}));
+    let (before, views, steps) = (s.doc.annotations.clone(), s.doc.named_views.clone(), s.undo.len());
+    let (datum_a, frame_a) = (json!({"kind": "datum", "id": a}), json!({"kind": "frame", "id": frame}));
+
+    // Refused: each names what stays, and what could have moved with it didn't.
+    for (item, word) in [
+        (json!({"kind": "dimension", "plane": top, "id": width}), "measures"),
+        (json!({"kind": "frame", "id": sized}), "on a dimension"),
+        (json!({"kind": "datum", "id": 999_999}), "no datum"),
+    ] {
+        let why = refused(&mut s, "annotation.move", json!({"items": [datum_a, item], "plane": front}));
+        assert!(why.contains(word), "{why}");
+    }
+    let tried = run(&mut s, "annotation.move", json!({"items": [datum_a], "plane": front, "dry_run": true}));
+    assert_eq!((&tried["moved"], &s.doc.annotations, s.undo.len()), (&json!([datum_a]), &before, steps));
+
+    let moved = run(&mut s, "annotation.move", json!({"items": [datum_a, frame_a], "plane": front}));
+    assert_eq!((&moved["moved"], s.undo.len()), (&json!([datum_a, frame_a]), steps + 1));
+    let on = s.doc.annotations.plane(front).unwrap();
+    // Straight along the front plane's normal: the same x, and at height 0, where the top plane lies.
+    assert!((on.datums[0].at[0] - 10.0).abs() < 1e-9 && on.datums[0].at[1].abs() < 1e-9, "{:?}", on.datums[0].at);
+    assert_eq!((on.datums[0].letters.as_str(), on.frames[0].datums[0].identifier.as_str()), ("A", "A"));
+    assert_eq!(s.doc.named_views, views);
+    let list = run(&mut s, "annotation.list", json!({"plane": front}));
+    assert!(list["items"].as_array().unwrap().iter().all(|i| i["status"] == "ok"), "{list}");
+    assert_eq!(run(&mut s, "annotation.move", json!({"items": [datum_a], "plane": front}))["moved"], json!([]));
+    s.undo().unwrap();
+    assert_eq!(s.doc.annotations, before);
+
+    // A plane belongs to one component.
+    let part = run(&mut s, "component.create", json!({"name": "Part"}))["component"].clone();
+    let theirs = run(&mut s, "annotation.plane.add", json!({"component": part, "on": {"view": "front"}}))["plane"].clone();
+    assert!(refused(&mut s, "annotation.move", json!({"items": [datum_a], "plane": theirs})).contains("component"));
+}
+
 #[test]
 fn annotation_check_lists_what_breaks_each_rule_with_its_fix_and_changes_nothing() {
     let mut s = model_fixture();

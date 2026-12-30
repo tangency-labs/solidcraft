@@ -27,7 +27,7 @@ use cad_values::{Plane, Vec2, Vec3};
 use egui::Pos2;
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
-use solidcraft_engine::doc::annotations::AnnotationPlane;
+use solidcraft_engine::doc::annotations::{AnnotationPlane, ModelControls, PmiRef};
 use solidcraft_engine::drawing_scene;
 use solidcraft_engine::geom::gdt::{self as rules, Standard, Style};
 use solidcraft_engine::geom::prelude::*;
@@ -39,6 +39,7 @@ use crate::drawing_workspace::gdt::{self, Draft, Given, Kind};
 use crate::model_annotations;
 use crate::selection::{self, SelInput};
 use crate::tool_form::Field;
+use crate::ui_kit::Item;
 use crate::viewport::{Hit, Proj};
 
 /// The tools' ids: their ribbon buttons, and the commands a new one runs.
@@ -110,7 +111,17 @@ pub struct Tool {
 
 impl Tool {
     fn new(kind: Kind) -> Tool {
-        Tool { what: What::Gdt, fields: Draft::new(kind), editing: None, offset: String::new(), on: None, at: None, moving: false, clicked: None, component: 0 }
+        Tool {
+            what: What::Gdt,
+            fields: Draft::new(kind),
+            editing: None,
+            offset: String::new(),
+            on: None,
+            at: None,
+            moving: false,
+            clicked: None,
+            component: 0,
+        }
     }
 
     /// The command a new one runs, and the ribbon button that starts the tool.
@@ -359,6 +370,23 @@ pub(crate) fn edit(app: &mut SolveApp, id: u64) {
         }
         d.kind = DialogKind::ModelGdt(Box::new(tool));
     }
+}
+
+/// **Move to Plane** in the menu of a datum or frame: the component's planes, with a tick on the one it
+/// is on. None when there is no other plane, or it is on a dimension, which keeps it on its plane.
+pub(crate) fn move_to_plane(app: &SolveApp, item: &PmiRef) -> Option<Item> {
+    let (PmiRef::Datum { id } | PmiRef::Frame { id }) = item else { return None };
+    let plane = plane_with(app, *id)?;
+    let mut controls = plane.frames.iter().filter(|f| f.id == *id).map(|f| &f.controls);
+    let controls = controls.next().or_else(|| plane.datums.iter().find(|d| d.id == *id).map(|d| &d.controls))?;
+    if matches!(controls, ModelControls::Dimension { .. }) {
+        return None;
+    }
+    let others = app.session.doc.annotations.planes.iter().filter(|p| p.component == plane.component);
+    let children: Vec<Item> = others
+        .map(|p| Item::action("ui.moveToPlane", &p.name, "plane").checked(p.id == plane.id).with(json!({"items": [item], "plane": p.id})))
+        .collect();
+    (children.len() > 1).then(|| Item::submenu("ui.moveToPlanes", tr!("ui.model_gdt.move_to_plane"), "plane", children))
 }
 
 /// Edit annotation plane `id` in Annotation Plane: On picks what it lies on, and with nothing picked it
@@ -1339,6 +1367,24 @@ mod tests {
         let made = h.app.session.doc.annotations.planes.last().unwrap();
         assert!(matches!(made.on, solidcraft_engine::doc::annotations::PlaneSource::Face { .. }), "it follows the face");
         assert_eq!(h.app.session.annotation_plane_active(), Some(made.id));
+    }
+
+    /// #36554: Move to Plane lists the component's planes with a tick on the item's own, and moves it.
+    #[test]
+    fn move_to_plane_puts_a_datum_on_the_plane_chosen() {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"})).unwrap();
+        let front = h.app.run("annotation.plane.add", json!({"on": {"view": "front"}})).unwrap()["plane"].as_u64().unwrap();
+        let datum = json!({"plane": front, "controls": {"face": [40, 20, 0]}, "at": [0, -10]});
+        let id = h.app.run("annotation.datum.add", datum).unwrap()["id"].as_u64().unwrap();
+        let target = crate::context_menu::Target::Annotation { id };
+        let entry = |h: &Harness| crate::context_menu::items(&h.app, &target).into_iter().find(|i| i.id == "ui.moveToPlanes");
+        assert!(entry(&h).is_none(), "there is no other plane");
+        let top = h.app.run("annotation.plane.add", json!({"on": {"view": "top"}})).unwrap()["plane"].as_u64().unwrap();
+        let planes = entry(&h).unwrap().children;
+        assert_eq!(planes.iter().map(|i| (i.label.as_str(), i.checked)).collect::<Vec<_>>(), [("Front", Some(true)), ("Top", Some(false))]);
+        crate::context_menu::run_item(&mut h.app, &planes[1], egui::Pos2::ZERO);
+        assert_eq!(plane_with(&h.app, id).map(|p| p.id), Some(top));
     }
 
     /// #36554: Edit Plane opens the tool with the plane's present values; OK sets it back, or lays it

@@ -1,1 +1,1 @@
-| assets/locales/pending/edit-annotation-plane.json | SolidCraft contributors | Original Edit Plane menu entry and hints for annotation planes, and their translations | MIT OR Apache-2.0 |
+| assets/locales/pending/edit-annotation-plane.json | SolidCraft contributors | Original Edit Plane and Move to Plane menu entries, hints and command name for annotation planes, and their translations | MIT OR Apache-2.0 |

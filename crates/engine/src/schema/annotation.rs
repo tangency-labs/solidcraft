@@ -6,7 +6,9 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use solidcraft_doc::annotations::PmiRef;
 
+use super::browser::PmiItem;
 use super::drawing_dimension::{EdgeParam, FaceParam};
 use super::drawing_gdt::{CharacteristicParam, DatumRefParam, MaterialParam, StandardParam};
 
@@ -62,6 +64,32 @@ pub struct PlaneEditParams {
     pub set: PlaneSet,
     /// Check and answer without changing it.
     #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// What `annotation.move` takes.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct MoveParams {
+    /// The datums and frames to move, as `annotation.list` gives them.
+    #[schemars(with = "Vec<PmiItem>", length(min = 1, max = 10_000))]
+    pub items: Vec<PmiRef>,
+    /// The annotation plane they go to, of the component they are in.
+    pub plane: u64,
+    /// Check and answer without moving.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// What `annotation.move` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct MoveResult {
+    pub plane: u64,
+    /// What moved: the items that were on another plane.
+    #[schemars(with = "Vec<PmiItem>")]
+    pub moved: Vec<PmiRef>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub dry_run: bool,
 }
 
