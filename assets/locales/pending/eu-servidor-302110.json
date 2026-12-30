@@ -1,0 +1,27 @@
+{
+  "eu": {
+    "cmd.annotation.check.compare": "Alderatu oharpen-egiaztapenak",
+    "cmd.sketch_snap_hold": "Eutsi atxikipenari",
+    "cmd.timeline.inspect_pick": "Aztertu hautapena kontrol-puntuan",
+    "dialog.axis_normal_point_tip": "Ardatza igarotzen den puntua. Hutsik utziz gero, ardatza aurpegi lauaren erditik igarotzen da eta aurpegiari jarraitzen dio.",
+    "dialog.middle_of_face": "Aurpegiaren erdia",
+    "dialog.shell_chain_faces": "Hautatutako aurpegiak: {picked}. Kate tangenteak {extra} gehitzen ditu.",
+    "measure.circle_help": "Egin klik ⌀ edo R-n zirkuluan erakusteko. Egin klik berriro ezkutatzeko.",
+    "timeline.pick.checking": "Gordetako erreferentzia egiaztatzen…",
+    "timeline.pick.current": "Uneko sarrera",
+    "timeline.pick.no_state": "Ez dago bat datorren kontrol-punturik edo agerraldirik. Gorde kontrol-puntu bat iturburua editatu aurretik.",
+    "timeline.pick.path": "Agerraldiaren bidea",
+    "timeline.pick.unresolved": "Ebatzi gabe. {reason}",
+    "ui.drawing_panel.padding": "Gelaxkaren tartea",
+    "ui.drawing_panel.padding_horizontal": "Horizontala",
+    "ui.drawing_panel.padding_horizontal_help": "Gelaxka bateko testuaren eta ezkerreko zein eskuineko lerroen arteko tartea.",
+    "ui.drawing_panel.padding_vertical": "Bertikala",
+    "ui.drawing_panel.padding_vertical_help": "Gelaxka bateko testuaren eta goiko zein beheko lerroen arteko tartea. Errenkada bat handitu egiten da bere altuerak tarte txikiagoa uzten duenean.",
+    "ui.save_mesh.curved_faces": "Aurpegi kurbatuak",
+    "ui.save_mesh.curved_faces_tip": "Moldatuak aurpegi kurbatuetako triangeluak estu geratzetik babesten ditu. Trinkoak tolerantziak behar adina triangelu soilik erabiltzen ditu: fitxategi txikiagoa, triangelu luze eta mehearekin.",
+    "ui.save_mesh.quality_custom": "Pertsonalizatua",
+    "ui.save_mesh.tolerance": "Tolerantzia",
+    "ui.save_mesh.tolerance_range": "Tolerantziak {min} eta {max} artean egon behar du",
+    "ui.save_mesh.tolerance_tip": "Sareak aurpegi kurbatu batetik egon dezakeen distantzia handiena. Balio handiagoak triangelu gutxiago eta fitxategi txikiagoa gordetzen ditu."
+  }
+}
