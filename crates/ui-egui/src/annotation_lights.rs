@@ -529,7 +529,11 @@ fn line(app: &mut SolveApp, ui: &mut egui::Ui, view: egui::Rect, lights: &Lights
                 }
                 if count > 0 {
                     ui.horizontal(|ui| {
-                        let text = if count == 1 { tr!(app, "ui.annotation_one_hidden").to_owned() } else { tr!(app, "ui.annotation_more_hidden", count = count) };
+                        let text = if count == 1 {
+                            tr!(app, "ui.annotation_one_hidden").to_owned()
+                        } else {
+                            tr!(app, "ui.annotation_more_hidden", count = &count.to_string())
+                        };
                         crate::ui_kit::text(ui, &text, crate::ui_kit::Text::Inline);
                         let button = crate::ui_kit::text_button(ui, tr!(app, "ui.annotation_show_hidden"), true);
                         crate::scenario::publish_target("annotation:show_hidden", button.rect);

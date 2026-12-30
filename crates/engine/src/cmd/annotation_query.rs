@@ -214,7 +214,11 @@ impl Asked {
     /// Face (or edge) `index` of `body`, one of the model's own bodies, at the placement `path`. None when
     /// the model has no name for it.
     pub(super) fn picked(s: &Session, body: &solidcraft_doc::ModelBody, edge: bool, index: usize, path: Vec<u64>) -> Option<Asked> {
-        let name = if edge { solidcraft_doc::naming::edge_names(body).get(index).cloned() } else { solidcraft_doc::naming::face_names(body).get(index).cloned() };
+        let name = if edge {
+            solidcraft_doc::naming::edge_names(body).get(index).cloned()
+        } else {
+            solidcraft_doc::naming::face_names(body).get(index).cloned()
+        };
         let name = name.filter(|name| !name.is_empty())?;
         let (at, origin_feature) = (body.name.clone(), body.feature);
         let parts = if edge {

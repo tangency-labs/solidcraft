@@ -14521,7 +14521,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // over the model.
     let over_dimension = over_view.is_some_and(|p| crate::model_gdt::dimension_at(app, ui.ctx().viewport_id(), p).is_some());
     // And a frame's, a datum's or a dimension's own text, which a click selects (#44980).
-    let over_annotation = crate::annotation_lights::hover(app, ui.ctx().viewport_id(), &proj, over_view.filter(|_| hover_glyph.is_none() && !navigating));
+    let over_annotation =
+        crate::annotation_lights::hover(app, ui.ctx().viewport_id(), &proj, over_view.filter(|_| hover_glyph.is_none() && !navigating));
     let cand = if hover_glyph.is_some() || over_dimension || over_annotation { None } else { cand };
     let cand = if resp.clicked() { cand.map(|(hit, sel)| clicked_pick(app, hit, sel)) } else { cand };
     // The view moved under a still pointer: the highlight under it stays on the face it

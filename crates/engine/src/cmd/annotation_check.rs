@@ -106,7 +106,15 @@ pub(super) fn measures_askew(doc: &Document, state: &ModelState, plane: &Annotat
 
 /// A finding on record `id` of kind `record` on `plane`.
 fn finding(plane: &AnnotationPlane, kind: CheckKind, record: &str, id: Value, why: String, fix: String) -> CheckFinding {
-    CheckFinding { kind, object: CheckedRecord { kind: record.into(), id }, plane: Some(plane.id), sketch: None, component: plane.component, why, fix }
+    CheckFinding {
+        kind,
+        object: CheckedRecord { kind: record.into(), id },
+        plane: Some(plane.id),
+        sketch: None,
+        component: plane.component,
+        why,
+        fix,
+    }
 }
 
 /// What is wrong with annotation plane `plane` itself: what it lies on isn't found.

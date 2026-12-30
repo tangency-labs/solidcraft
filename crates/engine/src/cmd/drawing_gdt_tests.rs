@@ -7387,9 +7387,8 @@ fn annotated_plate(s: &mut Session, component: u64) -> Plate {
     run(s, "solid.box", json!({"length": 60, "width": 40, "height": 10, "body_name": "Plate", "operation": "new"}));
     run(s, "solid.cylinder", hole);
     let plane = run(s, "annotation.plane.add", json!({"on": {"view": "top"}, "component": component}))["plane"].as_u64().unwrap();
-    let datums = [([50, 30, 0], [70, 0]), ([50, 0, 5], [50, -15]), ([0, 30, 5], [-15, 30])].map(|(face, at)| {
-        run(s, "annotation.datum.add", json!({"plane": plane, "controls": {"face": face}, "at": at}))["id"].as_u64().unwrap()
-    });
+    let datums = [([50, 30, 0], [70, 0]), ([50, 0, 5], [50, -15]), ([0, 30, 5], [-15, 30])]
+        .map(|(face, at)| run(s, "annotation.datum.add", json!({"plane": plane, "controls": {"face": face}, "at": at}))["id"].as_u64().unwrap());
     let entities = json!([{"edge": [25, 15, 10], "body": "Plate"}]);
     run(s, "sketch.dimension", json!({"sketch": plane, "entities": entities, "type": "diameter", "text_at": [30, 50]}));
     let dimension = s.doc.annotations.plane(plane).unwrap().sketch.constraints.last().unwrap().id.clone();

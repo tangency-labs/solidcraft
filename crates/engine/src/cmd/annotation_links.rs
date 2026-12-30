@@ -171,8 +171,12 @@ pub fn annotations_on(s: &Session, picked: &[LinkedPart]) -> Vec<AnnotationOn> {
     let rows: Vec<Row<'_>> = hosts.iter().flat_map(|host| host.records().map(move |record| Row { host, record, through: Vec::new() })).collect();
     let finders: Vec<_> = asked.iter().map(|asked| asked.finder(s, &hosts)).collect();
     let on: Vec<bool> = rows.iter().map(|row| finders.iter().any(|on| on(row))).collect();
-    let datums: Vec<u64> =
-        rows.iter().zip(&on).filter(|(_, on)| **on).filter_map(|(row, _)| if let Record::Datum(d) = row.record { Some(d.id) } else { None }).collect();
+    let datums: Vec<u64> = rows
+        .iter()
+        .zip(&on)
+        .filter(|(_, on)| **on)
+        .filter_map(|(row, _)| if let Record::Datum(d) = row.record { Some(d.id) } else { None })
+        .collect();
     rows.iter()
         .zip(on)
         .filter_map(|(row, on)| {

@@ -637,9 +637,11 @@ pub(crate) fn browser_rows(
             .iter()
             .map(|d| (AnnotationId::Datum(d.id), "drawing_datum", format!("[{}]", d.letters), DATUMS))
             .chain(plane.frames.iter().map(|f| (AnnotationId::Frame(f.id), "drawing_gdt", frame_label(f, standard), FRAMES)))
-            .chain(dimension_labels(app, &plane, &worked).into_iter().map(|(constraint, label)| {
-                (AnnotationId::Dimension { plane: plane.id, constraint }, "dimension", label, DIMENSIONS)
-            }));
+            .chain(
+                dimension_labels(app, &plane, &worked)
+                    .into_iter()
+                    .map(|(constraint, label)| (AnnotationId::Dimension { plane: plane.id, constraint }, "dimension", label, DIMENSIONS)),
+            );
         for (id, icon, label, kind) in children {
             // A kind the type filter hides reads faded, as a hidden plane's do.
             let kind_hidden = app.session.folder_hidden(&kind_key(component, kind));
