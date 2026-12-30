@@ -1144,11 +1144,14 @@ fn hole_presets_dirty_invalid_expression_refuses_overwrite_and_cancel_changes_no
     let doc = h.app.session.doc.to_json();
     dirty_depth(&mut h, "bad length");
     assert!(preset_dirty_save_enabled(&h));
+    // The refusal of the depth, last in the form, first scrolls itself into view. The presets, at its
+    // top, are then a scroll away.
+    h.frames(30);
+    let body = rect_of("dialog:body:viewport").expect("the dialog's body");
+    h.call("ui.scroll", json!({"x": body.center().x, "y": body.center().y, "delta": 2000}));
+    h.frames(30);
     dirty_save(&mut h);
     assert_eq!(serde_json::to_value(&h.app.preferences.hole_presets).unwrap(), saved);
-    let body = rect_of("dialog:body:viewport").expect("the dialog's body");
-    h.call("ui.scroll", json!({"x": body.center().x, "y": body.center().y, "delta": -2000}));
-    h.frames(30);
     h.step(&json!({"expect":{"shown":"Complete the hole parameters using valid expressions of reasonable length."}})).unwrap();
     assert!(preset_dirty_save_enabled(&h));
     h.step(&json!({"click":{"handle":"dialog:cancel"}})).unwrap();

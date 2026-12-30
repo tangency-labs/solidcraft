@@ -19508,16 +19508,21 @@ mod refused_ok_tests {
         }
         set_depth(&mut h, "8 mm");
         h.frames(2);
-        assert!(crate::scenario::rect_of("dialog:widget:ui.hole_far_side").is_some());
+        let below = || {
+            let [row, section] = ["dialog:widget:ui.hole_far_side", "dialog:figure:hole section"].map(|id| crate::scenario::rect_of(id).expect(id));
+            row.top() > section.bottom()
+        };
+        assert!(below(), "the row leaves the section and its sizes where they are");
         assert_eq!(fields(), [false; 4], "no new field until a recess is chosen");
         assert!(sent(&h).get("far").is_none());
-        let width = crate::scenario::rect_of("dialog:window").unwrap().width();
+        let width = crate::scenario::rect_of("dialog:body:viewport").unwrap().width();
         set(&mut h, &|opts| {
             opts.angled = false;
             (opts.far, opts.far_diameter) = (3, "7 mm".into());
         });
         assert_eq!(fields(), [true, true, false, false]);
-        assert_eq!(crate::scenario::rect_of("dialog:window").unwrap().width(), width);
+        assert!(below());
+        assert_eq!(crate::scenario::rect_of("dialog:body:viewport").unwrap().width(), width);
         steps(&mut h, &[json!({"click": {"handle": "dialog:ui.hole_recess_wall"}}), json!({"key": "A", "cmd": true}), json!({"text": "3 mm"})]);
         h.frames(2);
         let far = json!({"type": "recess", "diameter": "7 mm", "wall": "3 mm"});

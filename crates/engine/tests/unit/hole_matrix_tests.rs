@@ -1952,7 +1952,7 @@ fn a_blind_hole_without_a_recess_is_the_one_it_always_was() {
     let mut plain = seat_block(json!({"depth": 6}));
     let want = measure(&mut plain).unwrap();
     let saved = plain.doc.to_json();
-    assert!(!saved.contains("recess") && !saved.contains("\"far\""), "{saved}");
+    assert!(!saved.contains("\"recess\"") && !saved.contains("\"far\""), "{saved}");
     let mut null = seat_block(json!({"depth": 6, "far": null}));
     assert_eq!(measure(&mut null).unwrap(), want);
     let mut old = crate::session_new(solidcraft_doc::Document::from_json(&saved).unwrap());
@@ -2059,10 +2059,10 @@ fn a_rear_recess_that_cannot_be_is_refused_with_its_sizes() {
 fn a_rear_recess_keeps_its_wall_under_a_slanted_or_round_opposite_face() {
     let slanted = |slope: f64| {
         let mut s = crate::session();
-        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Outline"})).unwrap();
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Outline"})).unwrap();
         let outline = json!([[-5, 0], [5, 0], [5, 5.0 * slope - 12.0], [-5, -5.0 * slope - 12.0]]);
         run(&mut s, "sketch.line", json!({"points": outline, "closed": true})).unwrap();
-        run(&mut s, "solid.extrude", json!({"sketch": "Outline", "distance": 20, "symmetric": true, "operation": "new"})).unwrap();
+        run(&mut s, "solid.extrude", json!({"sketch": "Outline", "distance": 20, "direction": "symmetric", "operation": "new"})).unwrap();
         s
     };
     for slope in [0.1, 1.0, 1.32] {
@@ -2097,7 +2097,7 @@ fn a_rear_recess_keeps_its_wall_under_a_slanted_or_round_opposite_face() {
     };
     let mut s = bar(12.0);
     blind(&mut s, json!({})).unwrap();
-    for (x, z, solid) in [(3.99, -8.001, false), (3.99, -7.999, true), (3.99, -23.3, false), (0.0, -6.001, true)] {
+    for (x, z, solid) in [(3.95, -8.001, false), (3.95, -7.999, true), (3.95, -23.3, false), (0.0, -6.001, true)] {
         assert_eq!(solid_at(&s, Vec3::new(x, 0.0, z)), solid, "bar: {x} off the axis at z = {z}");
     }
     // A bar ⌀9 with 1.5 mm to leave: the rim of the bottom, 6 deep, is 4.5 − √(2² + 1.5²) = 2 mm from
@@ -2158,12 +2158,12 @@ fn a_rear_recess_looks_at_all_the_material_behind_its_hole() {
 /// the reason, and one that misses the part is only a miss.
 #[test]
 fn a_rear_recess_follows_the_thickness_at_every_copy() {
-    // 12 mm thick up to x = 20 and 14 from there, stepped at the bottom; 7 mm from x = 60.
+    // 12 mm thick up to x = 20 and 14 from there, stepped at the bottom; 7 mm from x = 40 to 80.
     let stepped = || {
         let mut s = crate::session();
         run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 12, "corner": [-20, -20, -12], "body_name": "Plate"})).unwrap();
         run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 2, "corner": [20, -20, -14], "operation": "join"})).unwrap();
-        run(&mut s, "solid.box", json!({"length": 20, "width": 40, "height": 7, "corner": [40, -20, -7], "operation": "join"})).unwrap();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 7, "corner": [40, -20, -7], "operation": "join"})).unwrap();
         run(&mut s, "solid.box", json!({"length": 20, "width": 40, "height": 7, "corner": [40, -20, -14], "operation": "cut"})).unwrap();
         s
     };
@@ -2198,11 +2198,31 @@ fn a_rear_recess_follows_the_thickness_at_every_copy() {
     assert!((before - measure(&mut s).unwrap().0 - both).abs() < 1e-6 * before, "two points of a sketch");
     floors(&s, "sketch");
 
-    // A third copy where the plate is 7 mm thick, and a third past its end.
+    // A third copy where the plate is 7 mm thick.
     let mut s = stepped();
-    blind(&mut s, json!({"position": [-10, 0, 0]})).unwrap();
+    blind(&mut s, json!({})).unwrap();
     let e = run(&mut s, "solid.pattern.rectangular", row(3)).unwrap_err();
     assert!(e.contains("no room") && e.contains("ends 7 mm"), "{e}");
+    // On the very edge of the step there is no one thickness to go by. Beside it there is: 1 mm on the
+    // thin side the 2 mm are left below the hole and below the recess's floor alike.
+    let mut s = stepped();
+    let e = blind(&mut s, json!({"position": [20, 0, 0]})).unwrap_err();
+    assert!(e.contains("runs along a face or an edge"), "{e}");
+    // So too in a side of the part, or beside it where only the bore's rim cuts: a hole without its
+    // recess is not made in silence.
+    for y in [-20.0, -21.5] {
+        let before = measure(&mut s).unwrap();
+        let e = blind(&mut s, json!({"position": [0, y, 0]})).unwrap_err();
+        assert!(e.contains("or beside it"), "{y}: {e}");
+        assert_eq!(measure(&mut s).unwrap(), before);
+    }
+    blind(&mut s, json!({"position": [19, 0, 0]})).unwrap();
+    for (x, z, solid) in
+        [(19.0, -7.98, true), (19.0, -8.02, false), (15.1, -7.98, true), (15.1, -8.02, false), (22.9, -7.98, true), (22.9, -8.02, false)]
+    {
+        assert_eq!(solid_at(&s, Vec3::new(x, 0.0, z)), solid, "beside the step: x = {x}, z = {z}");
+    }
+    // A third copy past the end of the part.
     let mut s = hung_block(12.0);
     blind(&mut s, json!({"position": [-5, 0, 0], "far": recess(json!({"diameter": 3}))})).unwrap();
     let p = json!({"features": ["H"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 10});

@@ -1675,10 +1675,12 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             }
             // The section through the hole, each size beside its dimension (#2171).
             let to_object = to_object_on(&d.inputs);
-            // A seat on the far side, where a hole that comes out of the part comes out (#17908), or
-            // a recess behind a blind one (#37693); its sizes stand in the section below, at the
-            // bottom of the hole.
-            crate::dialogs_hole::far_side_row(host, opts, to_object);
+            // A seat on the far side, where a hole that comes out of the part comes out (#17908); its
+            // sizes stand in the section below, at the bottom of the hole.
+            let comes_out = crate::dialogs_hole::comes_out(opts, to_object);
+            if comes_out {
+                crate::dialogs_hole::far_side_row(host, opts, to_object);
+            }
             enter |= crate::dialogs_hole::rows(doc, host, &mut d.kind, to_object, &eval);
             enter |= crate::dialogs_hole::wall_rows(app, host, &mut d.kind);
             // A print allowance on the diameter, whatever sizes it, and on a recess the screw's
@@ -1688,6 +1690,13 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 && !(opts.tapped && opts.modeled)
             {
                 enter |= render(host, [Field::expr("allowance", "ui.hole_allowance", &mut opts.allowance, tr!("None"))]);
+            }
+            // A blind hole's recess in the face opposite (#37693). Below the section too, whose sizes
+            // every blind hole has: this row may scroll out of a low window, those must not.
+            if let Kind::Hole { opts, .. } = &mut d.kind
+                && !comes_out
+            {
+                crate::dialogs_hole::far_side_row(host, opts, to_object);
             }
             // A blind hole deeper than its body goes right through: said here while the depth is set, not on the
             // finished hole. So is how deep its rear recess comes out, and from where its wall is measured (#37693).

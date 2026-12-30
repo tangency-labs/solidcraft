@@ -5597,7 +5597,7 @@ impl FeatureResult {
         }
     }
 
-    /// What the Hole window and the command that made a blind Hole with a rear recess (#37693) say of it: how
+    /// What the Hole window says of a blind Hole with a rear recess (#37693) while it is set: how
     /// deep the recess came out, and from where the material left behind the hole is measured.
     pub fn hole_recess_note(&self) -> Option<&str> {
         if self.skipped || self.error.is_some() {
@@ -23936,7 +23936,11 @@ pub(crate) fn hole_spots<'a>(
             } else {
                 None
             };
-            return Ok((vec![HoleSpot { at: start, point: None }], dir, StartReport { moved, problem, shallow: 0, exits: Vec::new() }));
+            return Ok((
+                vec![HoleSpot { at: start, point: None }],
+                dir,
+                StartReport { moved, problem, shallow: 0, exits: Vec::new(), recesses: Vec::new() },
+            ));
         }
     };
     if spots.is_empty() || spots.len() > 10_000 {
@@ -25522,8 +25526,8 @@ struct HoleBottom {
 /// hole's `bottom`: how far along `dir` from `position` it opens, on the first face the material of
 /// the bodies in `cut` ends at behind the hole, and how deep it is from there. The material is
 /// counted from the hole's deepest point, the tip of its drill point where it has one, so no place
-/// between the two bottoms is thinner than it says. `None` for a copy whose axis meets none of the
-/// material, which is a miss. Refused with the sizes when the hole breaks through, when nothing is
+/// between the two bottoms is thinner than it says. `None` for a copy that meets none of the
+/// material, which is a miss; one that only its axis misses is refused, not left without its recess. Refused with the sizes when the hole breaks through, when nothing is
 /// left for the recess, and when the material about the bottom isn't there ([`solid_behind_hole`]).
 fn rear_recess(
     st: &ModelState,
@@ -25551,8 +25555,10 @@ fn rear_recess(
         FarExit::At(t) => t,
         FarExit::NoMaterial | FarExit::Blind => match hole_last_exit(st, position, dir, floor, cut) {
             FarExit::At(t) => t,
-            FarExit::NoMaterial => return Ok(None),
-            FarExit::Blind => return refused("a far-side recess needs a face opposite the hole, and none was found along its axis".into()),
+            FarExit::NoMaterial if !bore_meets_material(st, position, dir, [floor, bottom.radius], cut)? => return Ok(None),
+            FarExit::NoMaterial | FarExit::Blind => {
+                return refused("a far-side recess needs a face opposite the hole, but the hole's axis runs along a face or an edge of the part, or beside it, so the material behind the hole can't be measured. Move the hole into the part".into());
+            }
         },
     };
     let pointed = bottom.tip > 0.0;
@@ -25580,6 +25586,28 @@ fn rear_recess(
         ));
     }
     Ok(Some((exit, RearRecess { depth, wall, pointed })))
+}
+
+/// Whether a bore `deep` long and of this radius, drilling along `dir` from `position`, takes any
+/// material of the bodies in `cut` (every body when empty).
+fn bore_meets_material(st: &ModelState, position: &Vec3, dir: Vec3, [deep, radius]: [f64; 2], cut: &[String]) -> Result<bool> {
+    let middle = *position + dir * (deep / 2.0);
+    let about = Vec2::new(radius, deep / 2.0).length();
+    let near = |b: &&ModelBody| b.body.faces_within(middle, about).map_or(true, |near| !near.is_empty());
+    let mut bore = None;
+    for b in st.bodies.iter().filter(|b| !b.body.is_mesh() && (cut.is_empty() || cut.contains(&b.name))).filter(near) {
+        if bore.is_none() {
+            let plane = Plane::from_normal(*position, -dir).ok_or_else(|| DocError::Invalid("hole axis".into()))?;
+            let disc = Region2 { outer: Loop2::circle_from(Vec2::ZERO, radius, 0.4), holes: vec![] };
+            bore = kernel::extrude(&plane, &[disc], -deep, 0.0)?.pop();
+        }
+        if let Some(bore) = &bore
+            && kernel::boolean(bore, &b.body, BoolOp::Intersect)?.is_some()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Whether all the material nearer than `wall` to a hole's bottom is there, behind its shoulder at

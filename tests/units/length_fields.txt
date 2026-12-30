@@ -1450,6 +1450,8 @@ solid.hole .ease_out<ThreadRunout> LengthExpr
 solid.hole .far.cb_depth LengthExpr
 solid.hole .far.cb_diameter LengthExpr
 solid.hole .far.cs_diameter LengthExpr
+solid.hole .far.diameter LengthExpr
+solid.hole .far.wall LengthExpr
 solid.hole .head_clearance LengthExpr
 solid.hole .head_gap LengthExpr
 solid.hole .position<HolePosition>[] LengthExpr

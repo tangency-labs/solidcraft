@@ -299,6 +299,12 @@ pub(crate) fn far_side_choices(opts: &HoleOpts, to_object: bool) -> Vec<usize> {
     (0..crate::dialogs::FAR_SEAT_LABELS.len()).filter(|far| fits(*far) || *far == opts.far).collect()
 }
 
+/// Whether the hole comes out of the part, or may: Through All, To Object, and one with a seat
+/// there, such as a hole whose depth ends on its far face.
+pub(crate) fn comes_out(opts: &HoleOpts, to_object: bool) -> bool {
+    opts.all || to_object || matches!(opts.far, 1 | 2)
+}
+
 /// The Far Side row: what the hole has on the side opposite the one it enters by.
 pub(crate) fn far_side_row(host: &mut impl ToolBody, opts: &mut HoleOpts, to_object: bool) {
     let choices = far_side_choices(opts, to_object);
