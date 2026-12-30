@@ -1610,6 +1610,7 @@ pub(crate) fn sheet_lineage(before: Option<SheetBefore<'_>>, sheet: &crate::Surf
                         cap_pieces: Vec::new(),
                         pieces: None,
                         placed: Vec::new(),
+                        sewn_as_one: None,
                     }
                 }
                 (None, Some(l)) => l.clone(),
