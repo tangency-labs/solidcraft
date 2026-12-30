@@ -247,6 +247,40 @@ pub(crate) fn tag_edges(b: &mut Brep) -> Result<()> {
     Ok(())
 }
 
+/// Every face, edge and vertex of `b` tagged with its place in `b`'s list of them, after every ops
+/// tag they carried is gone: for a call that makes two bodies of `b` and must tell which entity of
+/// the one is which of the other ([`tags`]). The caller removes the tags when it is done ([`clear`]).
+///
+/// # Errors
+/// The kernel's, from attaching a tag.
+pub(crate) fn tag_all(b: &mut Brep) -> Result<()> {
+    clear(b)?;
+    let faces = b
+        .face_list()
+        .iter()
+        .map(|&f| EntityRef::Face(f))
+        .enumerate();
+    let edges = b
+        .edge_list()
+        .iter()
+        .map(|&e| EntityRef::Edge(e))
+        .enumerate();
+    let vertices = b
+        .vertex_list()
+        .iter()
+        .map(|&v| EntityRef::Vertex(v))
+        .enumerate();
+    let entities: Vec<_> = faces.chain(edges).chain(vertices).collect();
+    for (i, e) in entities {
+        b.add_attribute(
+            e,
+            Attribute::application(ids::OPS_HISTORY, Behavior::Copy, Carried(Operand(vec![i]))),
+        )
+        .map_err(status)?;
+    }
+    Ok(())
+}
+
 /// The edges of `b` that carry no ops tag: after [`tag_edges`] and the caller's edits, the
 /// edges those edits made, whole or in pieces (a piece split off a tagged edge carries its
 /// tag, so it is not one of them).
@@ -258,13 +292,14 @@ pub(crate) fn untagged_edges(b: &Brep) -> Vec<EdgeId> {
         .collect()
 }
 
-/// Every ops tag and offset role on `b`'s faces and edges removed.
+/// Every ops tag and offset role on `b`'s faces, edges and vertices removed.
 pub(crate) fn clear(b: &mut Brep) -> Result<()> {
     let entities: Vec<EntityRef> = b
         .face_list()
         .iter()
         .map(|&f| EntityRef::Face(f))
         .chain(b.edge_list().iter().map(|&e| EntityRef::Edge(e)))
+        .chain(b.vertex_list().iter().map(|&v| EntityRef::Vertex(v)))
         .collect();
     for e in entities {
         let marks: Vec<_> = b
@@ -281,7 +316,7 @@ pub(crate) fn clear(b: &mut Brep) -> Result<()> {
 }
 
 /// The operand indices `e` carries.
-fn tags(b: &Brep, e: EntityRef) -> Vec<usize> {
+pub(crate) fn tags(b: &Brep, e: EntityRef) -> Vec<usize> {
     provenance::read::<Operand>(b, e).map_or_else(Vec::new, |o| o.0)
 }
 
