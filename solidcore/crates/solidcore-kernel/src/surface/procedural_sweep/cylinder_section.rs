@@ -1671,14 +1671,22 @@ fn net_strictly_off_cylinder(
     {
         return Ok(false);
     }
-    net_radial_spans(k, net, sweep, origin, axis, p_bounds, |r_min, r_max| {
-        let margin = tol
-            + off_len
-            + tilt * (r_max + origin_shift + h_abs)
-            + 2.0 * ARC_SLACK * r_max.max(1.0)
-            + 128.0 * f64::EPSILON * (r_max + radius + h_abs + 1.0);
-        margin.is_finite() && (r_max < radius - margin || r_min > radius + margin)
-    })
+    net_radial_spans(
+        k,
+        net,
+        sweep,
+        origin,
+        axis,
+        p_bounds,
+        |r_min, r_max, arc_margin| {
+            let margin = tol
+                + off_len
+                + tilt * (r_max + origin_shift + h_abs)
+                + arc_margin
+                + 128.0 * f64::EPSILON * (r_max + radius + h_abs + 1.0);
+            margin.is_finite() && (r_max < radius - margin || r_min > radius + margin)
+        },
+    )
 }
 
 /// Bound the radius of a trimmed screw net from its own control grid. A label
@@ -1709,10 +1717,8 @@ pub(crate) fn net_radius_upper(
         screw.origin(),
         screw.axis(),
         (p.min(), p.max()),
-        |_, r_max| {
-            let margin =
-                2.0 * ARC_SLACK * r_max.max(1.0) + 128.0 * f64::EPSILON * (2.0 * r_max + 1.0);
-            upper = upper.max((Ivl::from(r_max) + Ivl::from(margin)).hi);
+        |_, r_max, arc_margin| {
+            upper = upper.max((Ivl::from(r_max) + Ivl::from(arc_margin)).hi);
             upper.is_finite()
         },
     )?;
@@ -1720,8 +1726,8 @@ pub(crate) fn net_radius_upper(
 }
 
 /// Verify that the net's turn rows have one rigid radial motion throughout.
-/// `accept` sees the radial extrema of each trimmed generating span before
-/// allowances for the arc representation and rounding.
+/// `accept` sees each trimmed span's radial extrema and the allowance for
+/// control-point movement, weights, and rounding.
 fn net_radial_spans(
     k: &Kernel,
     net: &BSplineSurface,
@@ -1729,7 +1735,7 @@ fn net_radial_spans(
     origin: Point3,
     axis: Vec3,
     (p_lo, p_hi): (f64, f64),
-    mut accept: impl FnMut(f64, f64) -> bool,
+    mut accept: impl FnMut(f64, f64, f64) -> bool,
 ) -> Result<bool> {
     use crate::math::det;
     use crate::nurbs::math::{CPoint, NOW, NOZ};
@@ -1860,7 +1866,16 @@ fn net_radial_spans(
                 }
             }
         }
-        if !accept(r_min, r_max) {
+        // The row check allows ARC_SLACK times the full endpoint radii, even
+        // where the trimmed radii nearly cancel. The weight ratios have two
+        // factors within ARC_SLACK of one. After normalization the relative
+        // change is below 5*ARC_SLACK, applied to arc controls of radius at
+        // most R/cos(MAX_HALF_ANGLE). Eight times the slack covers this and
+        // the point shifts. Use the same full scale for the rounding allowance.
+        let row_radius = safe_len(ra).max(safe_len(rb)).max(1.0);
+        let arc_margin =
+            8.0 * ARC_SLACK * row_radius + 128.0 * f64::EPSILON * (2.0 * row_radius + 1.0);
+        if !accept(r_min, r_max, arc_margin) {
             return Ok(false);
         }
     }
