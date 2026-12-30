@@ -978,8 +978,24 @@ fn unproved(label: &str, why: &str) -> KernelError {
 /// when it closes the gap. Refused when they share no edge.
 pub fn boundary_join(target: &Body, made: &Body) -> Result<Body> {
     target.require_brep("join")?;
-    let joined = crate::surfaces::stitch(&[target, made], CROSS_TOLERANCE)?;
-    if !sewn_together(&joined)? {
+    sewn_along_an_edge(target, made, crate::surfaces::stitch)
+}
+
+/// [`boundary_join`], the two sewn by `stitch` within the tolerance it is given (the router's, for
+/// bodies another kernel holds: that kernel sews them).
+pub fn boundary_join_with(target: &Body, made: &Body, stitch: impl FnOnce(&[&Body], f64) -> Result<Body>) -> Result<Body> {
+    for body in [target, made] {
+        body.refuse_mesh("join")?;
+    }
+    sewn_along_an_edge(target, made, stitch)
+}
+
+/// `target` and `made` sewn by `stitch`, refused where no edge of one joined the other's.
+fn sewn_along_an_edge(target: &Body, made: &Body, stitch: impl FnOnce(&[&Body], f64) -> Result<Body>) -> Result<Body> {
+    let joined = stitch(&[target, made], CROSS_TOLERANCE)?;
+    // A kernel that doesn't say which body each face is from leaves only the edges to count.
+    let together = sewn_together(&joined).unwrap_or_else(|| joined.edge_count() != target.edge_count() + made.edge_count());
+    if !together {
         return Err(KernelError::Invalid("the surface shares no edge with the body it joins".into()));
     }
     Ok(joined)
@@ -987,17 +1003,22 @@ pub fn boundary_join(target: &Body, made: &Body) -> Result<Body> {
 
 /// Whether some edge of `joined`, sewn from two bodies, has faces of both beside it. The numbers of
 /// edges don't tell: a surface sewn on from one end of a longer edge takes one edge away and splits
-/// that one in two (#44508).
-fn sewn_together(joined: &Body) -> Result<bool> {
-    let history = joined.history().ok_or_else(|| KernelError::Failed("join: the sewn body doesn't tell which body its faces are from".into()))?;
-    let from = |face: usize, body: usize| {
-        let origins = history.faces.get(face).map_or(&[][..], |f| f.origins.as_slice());
-        origins.iter().any(|o| matches!(o, FaceOrigin::Face { operand, .. } if *operand == body))
+/// that one in two (#44508). `None` where the body doesn't say of every face which of the two it is
+/// from (another kernel's stitch may keep no history).
+fn sewn_together(joined: &Body) -> Option<bool> {
+    let history = joined.history()?;
+    let operand = |origin: &FaceOrigin| match origin {
+        FaceOrigin::Face { operand, .. } => Some(*operand),
+        _ => None,
     };
+    let from: Vec<Vec<usize>> = history.faces.iter().map(|f| f.origins.iter().filter_map(operand).collect()).collect();
+    if from.len() != joined.face_count() || from.iter().any(Vec::is_empty) {
+        return None;
+    }
     let topology = joined.topology();
-    Ok((0..topology.edge_count()).any(|edge| {
+    Some((0..topology.edge_count()).any(|edge| {
         let faces = topology.edge_faces(edge);
-        [0, 1].into_iter().all(|body| faces.iter().any(|face| from(*face, body)))
+        [0, 1].into_iter().all(|body| faces.iter().any(|face| from.get(*face).is_some_and(|f| f.contains(&body))))
     }))
 }
 

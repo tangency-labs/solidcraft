@@ -61,9 +61,9 @@
 //! loop's set inside p2). Cap faces are built with the caller's result identities.
 //! The executive's creator snapshot keeps its angular tolerance.
 //! `BuildOffsetOfFaceuse` moves the offset surface into `MakeFaceWithCurves` (upstream
-//! hands over the pointer); a failed constructor drops it and, as upstream, relates no
-//! face. Its `SmSSIData` UV curves are cloned into the merge input; a missing entry,
-//! which upstream dereferences, is [`OffsetFailure::SelfIntersectionWithoutUvCurve`].
+//! hands over the pointer). It passes on a failure to copy a stationary boundary with
+//! its 3D curves. Its `SmSSIData` UV curves are cloned into the merge input. A missing
+//! entry, which upstream dereferences, is [`OffsetFailure::SelfIntersectionWithoutUvCurve`].
 //! `GetInfiniteRegion` is the
 //! `Brep` accessor. In the 2D-boolean branch the offset surface goes to the first
 //! resulting face and each later face owns an exact copy (upstream they all share the
@@ -357,6 +357,10 @@ pub struct OffsetExecutive {
     /// and of an inset shell's edges where a wall tangent to an open face has an offset that
     /// crosses the open face ([`Self::record_open_face_crossings`]).
     crossing_edgeuses: BTreeSet<EdgeuseId>,
+    /// Not upstream (solidcraft#38166): the original vertices that open into two in a local
+    /// operation beside a crossing edge, joined by the section of its curved face by a face
+    /// beside it (`offset_geometry_creation.rs`, `opening_corner`).
+    pub(super) opened_corners: BTreeSet<VertexId>,
     /// Not upstream (WR-346): the original faces of an inset whose offset collapses (a
     /// convex round thinner than the wall), mated across instead of offset
     /// (`m_sCollapsedFaces`).
@@ -673,6 +677,7 @@ impl OffsetExecutive {
             kept_edgeuses: BTreeSet::new(),
             kept_faceuses: BTreeSet::new(),
             crossing_edgeuses: BTreeSet::new(),
+            opened_corners: BTreeSet::new(),
             collapsed_faces: Vec::new(),
             collapsed_displacements: Vec::new(),
             open_collapsed_faces: Vec::new(),
@@ -970,14 +975,7 @@ impl OffsetExecutive {
             {
                 continue;
             }
-            let mut all_vertices_kept = true;
-            for v in face_vertices(original, f)? {
-                if !self.keeps_vertex(original, v)? {
-                    all_vertices_kept = false;
-                    break;
-                }
-            }
-            if !all_vertices_kept {
+            if !self.keeps_face_vertices(original, f)? {
                 continue;
             }
             let (primary, mate) = face::faceuses(original, f)?;
@@ -985,6 +983,17 @@ impl OffsetExecutive {
                 .extend([primary, mate].into_iter().flatten());
         }
         Ok(())
+    }
+
+    /// Every surface incident to a vertex of the face stays put, including both
+    /// sides of each boundary edge. This can be checked before the sheets are built.
+    fn keeps_face_vertices(&self, original: &Brep, f: FaceId) -> Result<bool> {
+        for v in face_vertices(original, f)? {
+            if !self.keeps_vertex(original, v)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Not upstream: whether every face at vertex `v` of `original` keeps its surface in a local
@@ -1326,6 +1335,7 @@ impl OffsetExecutive {
         self.left_recesses.clear();
         self.closed_a_recess = false;
         self.crossing_edgeuses.clear();
+        self.opened_corners.clear();
         self.periodic_boundary_ends.clear();
         self.mated_edgeuses.clear();
         self.closed_edgeuses.clear();
@@ -3369,7 +3379,13 @@ impl OffsetExecutive {
     ) -> Result<Brep> {
         self.mark_offset_roles(original, notifications.as_deref_mut())?;
         if !self.merge_results {
-            return self.stitch_assembled_offset(kernel, notifications, self.create_offset_solid);
+            let pairs = self.kept_edge_pairs(original)?;
+            return self.stitch_assembled_offset(
+                kernel,
+                notifications,
+                self.create_offset_solid,
+                pairs.as_ref(),
+            );
         }
 
         // Surfaces are face-owned concrete values. Face ids identify the two sides
@@ -3543,7 +3559,7 @@ impl OffsetExecutive {
         {
             if let Some(trimmed) = planar_inset_ready_for_stitch(kernel, result, &no_ssi)? {
                 self.offset_brep = Some(trimmed);
-                return self.stitch_assembled_offset(kernel, notifications, false);
+                return self.stitch_assembled_offset(kernel, notifications, false, None);
             }
         }
         self.clear_relations();
@@ -3668,11 +3684,66 @@ impl OffsetExecutive {
         Ok(pairs)
     }
 
+    /// Not upstream: keep the identity of the edges `restore_kept_edges` copied
+    /// onto both sheets before the stitch clears the relations. Two different
+    /// such edges can share both ends, e.g. the sides of a thin spherical patch
+    /// at a dip in a round's radius law (solidcraft#40434).
+    fn kept_edge_pairs(&self, original: &Brep) -> Result<Option<BTreeMap<EdgeId, EdgeId>>> {
+        if self.operation != OffsetOperation::LocalOperation
+            || self.create_offset_solid
+            || self.kept_edges.is_empty()
+            || !crate::topology::brep::p2::is_manifold_solid(original)?
+        {
+            return Ok(None);
+        }
+        let offset = self.required_offset_brep()?;
+        let mut pairs = BTreeMap::new();
+        'edges: for &e in &self.kept_edges {
+            // A manifold edge has four uses. One use on each face maps to
+            // the copy on that sheet. A split or shared copy is ambiguous.
+            let mut copies = Vec::with_capacity(2);
+            for &u in &original.edge(e)?.edgeuses {
+                let mapped = self.edgeuse_to_edgeuses.seconds(u);
+                if mapped.is_empty() {
+                    continue;
+                }
+                let &[v] = mapped.as_slice() else {
+                    continue 'edges;
+                };
+                let copy = edge_of(offset, v)?;
+                if !edge::is_lamina(offset, copy)?
+                    || self.edgeuse_to_edgeuses.firsts(v) != [u]
+                    || edge::interval(offset, copy)? != edge::interval(original, e)?
+                {
+                    continue 'edges;
+                }
+                let mate = present(eu::mate(offset, v)?, EU_NO_MATE)?;
+                if !self.edgeuse_to_edgeuses.firsts(mate).is_empty() {
+                    continue 'edges;
+                }
+                let (Some(from), Some(to)) = (eu::face(original, u)?, eu::face(offset, v)?) else {
+                    continue 'edges;
+                };
+                copies.push((from, to, copy));
+            }
+            let &[(a, sheet_a, first), (b, sheet_b, second)] = copies.as_slice() else {
+                continue;
+            };
+            // A seam's two sides belong to the same face.
+            if a != b && sheet_a != sheet_b && first != second {
+                pairs.insert(first, second);
+                pairs.insert(second, first);
+            }
+        }
+        Ok(Some(pairs))
+    }
+
     fn stitch_assembled_offset(
         &mut self,
         kernel: &mut Kernel,
         mut notifications: Option<&mut OffsetNotifications<'_>>,
         create_offset_solid: bool,
+        pairs: Option<&BTreeMap<EdgeId, EdgeId>>,
     ) -> Result<Brep> {
         self.clear_relations();
         let mut result = present(self.offset_brep.take(), NO_OFFSET)?;
@@ -3694,7 +3765,8 @@ impl OffsetExecutive {
                 // (not upstream) each sheet is the image of a face of the input body:
                 // two vertices an edge of a sheet joins stay two however near their
                 // tolerances put them ([`Stitch::keep_edge_ends`])
-                let stitched = stitch::stitch_into_solid_with(kernel, result, edits, true)?;
+                let stitched =
+                    stitch::stitch_into_solid_with_pairs(kernel, result, edits, true, pairs)?;
                 Ok(stitched.produces_a_solid)
             }
         };
@@ -4257,8 +4329,8 @@ impl OffsetExecutive {
     }
 
     /// The contained-domain branch of `BuildOffsetOfFaceuse` (cpp:3613–3762): the
-    /// offset faces to relate to the face use, empty when the face constructor fails
-    /// (upstream ignores that status).
+    /// offset faces to relate to the face use. A failed offset can give no faces
+    /// (upstream ignores that status). A copy of a stationary boundary must build.
     #[allow(clippy::too_many_arguments)]
     fn build_contained_offset_faces(
         &mut self,
@@ -4266,7 +4338,7 @@ impl OffsetExecutive {
         original: &mut Brep,
         face_id: FaceId,
         orientation: OrientType,
-        curves: face::FaceCurves,
+        mut curves: face::FaceCurves,
         surface: Surface,
         offset_domain: &Extent2d,
         self_intersections: &SsiData<Curve>,
@@ -4274,6 +4346,19 @@ impl OffsetExecutive {
         offset_key_of: &dyn Fn(EntityRef) -> ObjectRef,
         offset_curve_ref: &dyn Fn(EdgeId, i64) -> ObjectRef,
     ) -> Result<Vec<FaceId>> {
+        // A UV-only copy fills a gap between uses with a line that has no source
+        // edge. At a pole the line lifts to one point. Even a vertex slot is lifted
+        // before it is discarded, so this can fail with NothingLifted (#40434).
+        // Where the surface and its whole boundary stay put, take one trimmed 3D
+        // curve and its UV trim per original use, with no gap lines in either list.
+        let copy_boundary = !curves.filled_gaps.is_empty()
+            && self.operation == OffsetOperation::LocalOperation
+            && self.keeps_surface(face_id)
+            && self.keeps_face_vertices(original, face_id)?;
+        if copy_boundary {
+            curves =
+                face::create_curves_from_face(kernel, original, face_id, orientation, true, true)?;
+        }
         let mut loops = Vec::new();
         for &count in &curves.curve_loops {
             loops.push(
@@ -4284,8 +4369,7 @@ impl OffsetExecutive {
         // Not upstream: a moved face of a local operation keeps its loops' topology, one
         // edge per original edge use, each mapped to it and rebuilt where the new surfaces
         // meet. A UV gap the copy fills (a pole: two edge uses ending at one vertex at two
-        // parameters) is no edge: on the face's own surface its line lifts to that vertex
-        // and the face constructor drops it, but on the new surface it lifts to a curve.
+        // parameters) is no edge, even when its line lifts to a curve on the new surface.
         // The constructor is told so: the gap's line closes the UV loop and stands for the
         // vertex, made no edge, and its neighbours meet at one vertex there, as the
         // original's edge uses do.
@@ -4307,7 +4391,9 @@ impl OffsetExecutive {
             && !self.moved_faces.contains(&face_id);
         let input = FaceCurvesInput {
             loops,
-            curves_3d: None,
+            curves_3d: curves
+                .curves_3d
+                .map(|curves| curves.into_iter().map(Some).collect()),
             uv_curves: curves.uv_curves,
             orientations: curves.curve_orients,
             loop_points: curves.loop_points,
@@ -4315,9 +4401,8 @@ impl OffsetExecutive {
         let this_face = |face| offset_key_of(EntityRef::Face(face));
         let brep = present(self.offset_brep.as_mut(), NO_OFFSET)?;
         let region = brep.infinite_region();
-        // Only success continues; a failed constructor leaves no face to relate (upstream
-        // ignores its status), but a defect is passed on, never read as no face.
-        // The surface moves into the face constructor and is dropped on failure.
+        // Upstream treats a failed construction as an empty offset. A copied boundary
+        // cannot vanish: it would leave only the neighbouring faces' copies to stitch.
         let mut owners = Vec::new();
         let made = match bp7::make_face_with_curve_owners_at_vertices(
             kernel,
@@ -4335,7 +4420,9 @@ impl OffsetExecutive {
             &mut offset_env(notifications, offset_key_of),
         ) {
             Ok(made) => made,
-            Err(error) if error.is_unported_or_cancelled() || error.is_defect() => {
+            Err(error)
+                if copy_boundary || error.is_unported_or_cancelled() || error.is_defect() =>
+            {
                 return Err(error)
             }
             Err(_) => return Ok(Vec::new()),
