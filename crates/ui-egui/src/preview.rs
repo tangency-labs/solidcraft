@@ -97,6 +97,11 @@ pub struct Colors {
 }
 
 impl Colors {
+    /// The outline of the material a cut removes: a body's edge colour over the red volume
+    /// (#6660), and red where the volume itself is not shown.
+    pub(crate) fn cut_edge(&self) -> [u8; 4] {
+        if self.cut_tint { self.edge } else { [self.removed[0], self.removed[1], self.removed[2], 255] }
+    }
     pub fn from_tokens(t: &Tokens) -> Colors {
         let c = |c: egui::Color32| c.to_srgba_unmultiplied();
         Colors {
@@ -2344,8 +2349,7 @@ fn build_copies(before: &ModelState, after: &ModelState, sources: &[String], c: 
 }
 
 /// Draws `m` as a see-through ghost in `fill`, its triangles `keep` passes, with its edges in
-/// `edge`: depth-tested, as a body's own edges, since the renderer draws no on-top line of a
-/// preview.
+/// `edge`: depth-tested, as a body's own edges.
 fn ghost_mesh(sc: &mut GpuScene, m: &Mesh, fill: crate::gpu::PaletteIndex, edge: crate::gpu::PaletteIndex, keep: impl Fn([Vec3; 3]) -> bool) {
     for t in &m.triangles {
         let Some(corners) = m.tri(t) else { continue };
@@ -2387,7 +2391,7 @@ fn build_tool(before: &ModelState, after: &ModelState, c: Colors, op: &str) -> B
     let removed = sc.color(c.removed);
     let intersect = sc.color([c.added[0], c.added[1], c.added[2], c.removed[3]]);
     let added = sc.color(c.added);
-    let edge = if op == "cut" { sc.color([c.removed[0], c.removed[1], c.removed[2], 255]) } else { sc.color(c.edge) };
+    let edge = sc.color(if op == "cut" { c.cut_edge() } else { c.edge });
     let was = by_name(before);
     for a in after.bodies.iter().filter(|a| !was.contains_key(a.name.as_str())) {
         let m = match a.try_mesh() {
@@ -2898,7 +2902,7 @@ fn build_scene(
             }
             if tool {
                 // A tool's ghost has its outline in its own colour, depth-tested as a body's own
-                // edges (the renderer draws no on-top line of a preview).
+                // edges.
                 let edge = sc.color([colour[0], colour[1], colour[2], 255]);
                 for (ei, e) in m.edges.iter().enumerate() {
                     if m.shaded_edge_visible(ei) {
@@ -4400,8 +4404,7 @@ mod tests {
         assert!(count(&intersect.scene, &intersect.scene.ghost, crate::gpu::TRI_SIZE, c.lost) > 0, "the pin's dropped material");
         assert_eq!(count(&intersect.scene, &intersect.scene.ghost, crate::gpu::TRI_SIZE, c.removed), 0);
         assert_eq!(count(&intersect.scene, &intersect.scene.xray, crate::gpu::TRI_SIZE, c.removed), 0, "what remains is shown as it is");
-        // Each ghosted tool has its outline in its own colour, in the lines the renderer draws for
-        // a preview (it draws no on-top ones); a join's has none.
+        // Each ghosted tool has its outline in its own colour, depth-tested; a join's has none.
         let outline = |colour: [u8; 4]| [colour[0], colour[1], colour[2], 255];
         let lines = |b: &Built, colour: [u8; 4]| count(&b.scene, &b.scene.lines, crate::gpu::LINE_SIZE, outline(colour));
         assert!(lines(&cut, c.removed) > 0, "the red tool's outline");
@@ -4490,7 +4493,7 @@ mod tests {
         for combine in [false, true] {
             let b = compute(&s, &[mirror(30.0, combine)], c).unwrap();
             assert!(count(&b.scene, &b.scene.ghost, crate::gpu::TRI_SIZE, c.mirrored) > 0, "join {combine}: the copy, green and see-through");
-            // Its outline in the lines the renderer draws for a preview (it draws no on-top ones).
+            // Its outline, depth-tested as a body's own edges.
             let outline = [c.mirrored[0], c.mirrored[1], c.mirrored[2], 255];
             assert!(count(&b.scene, &b.scene.lines, crate::gpu::LINE_SIZE, outline) > 0, "join {combine}: the copy's outline");
             assert!(b.scene.overlay.is_empty(), "join {combine}: nothing the renderer leaves out");
