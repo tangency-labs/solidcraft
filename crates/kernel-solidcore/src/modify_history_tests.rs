@@ -2140,20 +2140,18 @@ mod smlib {
 
     /// #18284: a 100 × 100 × 50 block with two r 10 bosses on top, 18 apart, shelled closed.
     /// The bosses' insets, of radius 10 - t on the same axes, miss each other from
-    /// t = (10 + 10 - 18) / 2 = 1 (at 1 itself they touch along a line): the reflex edge where
-    /// the bosses' sides cross has no offset, and the kernel refuses the wall as parting the
-    /// bosses' insets, saying it must be thinner than 1. At 1 and 2 the hint says that and names
-    /// a thinner wall that builds (0.5, whose insets of 9.5 still cross); at 4 and 5, where
-    /// neither thinner wall it tries (half and a quarter) builds, the kernel's own words say
-    /// it. Never a largest wall of 1, which is refused, nor a face that curves too tightly, nor
-    /// a result that is not a solid.
+    /// t = (10 + 10 - 18) / 2 = 1. At 1 itself they touch along a line, which bounds no solid, and
+    /// the kernel refuses the wall as parting the bosses' insets, saying it must be thinner than
+    /// 1; the hint says that and names a thinner wall that builds (0.5, whose insets of 9.5 still
+    /// cross). Never a largest wall of 1, which is refused, nor a result that is not a solid. Past
+    /// 1 each boss holds a hollow of its own, π (10 - t)² by 20: the shell builds, with a cavity.
     #[test]
     fn a_closed_shell_of_crossing_bosses_says_how_thin_the_wall_must_be() {
         let block = box_solid(Vec3::new(-50.0, -50.0, 0.0), Vec3::new(50.0, 50.0, 50.0)).unwrap();
         let boss = |y: f64| cylinder(Vec3::new(20.0, y, 50.0), Vec3::Z, 10.0, 20.0).unwrap();
         let b = boolean(&block, &boss(-9.0), BoolOp::Union).unwrap().unwrap();
         let b = boolean(&b, &boss(9.0), BoolOp::Union).unwrap().unwrap();
-        let refusal = closed_shell_refusal(&b, 2.0);
+        let refusal = closed_shell_refusal(&b, 1.0);
         let parted = |r: &solidcore_ops::Error| {
             matches!(
                 r,
@@ -2164,22 +2162,49 @@ mod smlib {
             matches!(&refusal, solidcraft_smlib::Error::RefusedWithDiagnostic { refusal, .. } | solidcraft_smlib::Error::Refused(refusal) if parted(refusal)),
             "{refusal:?}"
         );
-        for t in [1.0, 2.0] {
-            let e = offset_backend::shell(&b, &[], t).unwrap_err().to_string();
-            let wall = crate::blend::trimmed_mm(t);
-            assert!(
-                e.contains(&format!(
-                    "shell: the kernel refused a wall of {wall} mm: the wall parts the insets of two bosses whose sides cross, so the walls do not \
-                     meet where the sides do; a wall there must be thinner than 1 mm; a wall of 0.5 mm builds"
-                )),
-                "{t}: {e}"
-            );
+        let e = offset_backend::shell(&b, &[], 1.0).unwrap_err().to_string();
+        assert!(
+            e.contains(
+                "shell: the kernel refused a wall of 1 mm: the wall parts the insets of two bosses whose sides cross, so the walls do not \
+                 meet where the sides do; a wall there must be thinner than 1 mm; a wall of 0.5 mm builds"
+            ),
+            "{e}"
+        );
+        assert!(!e.contains("largest wall that fits") && !e.contains("not a manifold solid"), "{e}");
+        for t in [2.0, 4.0, 5.0] {
+            let made = offset_backend::shell(&b, &[], t).unwrap();
+            assert!(made.validity().is_empty(), "{t}: {:?}", made.validity());
+            assert_eq!(made.shell_count(), 2, "{t}: an outside and a cavity");
+            let hollow = (100.0 - 2.0 * t) * (100.0 - 2.0 * t) * (50.0 - 2.0 * t) + 40.0 * std::f64::consts::PI * (10.0 - t) * (10.0 - t);
+            let got = made.measured_volume().unwrap();
+            assert!((got - (512_331.466_986_848_7 - hollow)).abs() < 1e-6, "{t}: {got}");
         }
-        for t in [4.0, 5.0] {
-            let e = offset_backend::shell(&b, &[], t).unwrap_err().to_string();
-            assert!(e.ends_with("a wall must be thinner than 1"), "{t}: {e}");
-            assert!(!e.contains("largest wall that fits"), "{t}: {e}");
-            assert!(!e.contains("curves") && !e.contains("not a manifold solid") && !e.contains("do not close into a solid"), "{t}: {e}");
+    }
+
+    /// Bosses that touch along a line, shelled closed with a wall of 3, are hollowed to the volume
+    /// by hand or refused by name, never made a body that is not valid. By hand: a Ø100 × 50
+    /// cylinder, less its hollow (r 47, 44 high), with each boss's area and that of its inset over
+    /// its height: a pair r 10 that only touches. A third boss
+    /// that touches one of two whose insets part leaves these refused.
+    #[test]
+    fn a_closed_shell_of_touching_bosses_is_right_or_refused() {
+        let on = |bosses: &[(f64, f64, f64, f64)]| {
+            let mut b = cylinder(Vec3::ZERO, Vec3::Z, 50.0, 50.0).unwrap();
+            for &(x, y, r, h) in bosses {
+                let boss = cylinder(Vec3::new(x, y, 50.0), Vec3::Z, r, h).unwrap();
+                b = boolean(&b, &boss, BoolOp::Union).unwrap().unwrap();
+            }
+            b
+        };
+        let made = crate::shell(&on(&[(-10.0, 0.0, 10.0, 20.0), (10.0, 0.0, 10.0, 20.0)]), &[], 3.0).unwrap();
+        assert!(made.validity().is_empty(), "{:?}", made.validity());
+        let want = std::f64::consts::PI * (50.0 * 50.0 * 50.0 - 47.0 * 47.0 * 44.0 + 2.0 * (10.0 * 10.0 - 7.0 * 7.0) * 20.0);
+        let got = made.measured_volume().unwrap();
+        assert!((got - want).abs() < 1e-6 * want, "{got} for {want}");
+        for h in [20.0, 12.0] {
+            let b = on(&[(10.0, 0.0, 8.0, 20.0), (-5.0, 0.0, 8.0, h), (-18.0, 0.0, 5.0, 20.0)]);
+            let e = crate::shell(&b, &[], 3.0).unwrap_err().to_string();
+            assert!(e.contains("the wall parts the insets of two bosses whose sides cross"), "{e}");
         }
     }
 
@@ -2256,6 +2281,115 @@ mod smlib {
             drop(retry);
             assert!(e.contains("shell: the kernel refused a wall of 3 mm: an edge of the wall closes to nothing"), "{e}");
             assert!(e.contains("a wall of 1.5 mm builds"), "{e}");
+        }
+    }
+
+    /// Two bars of radius `r` and length `h` from one point, the second leaning by `deg`, and a
+    /// pick on the outer part of each far end.
+    fn merging_bars(deg: f64, r: f64, h: f64) -> (Body, [Vec3; 2]) {
+        let (s, c) = deg.to_radians().det_sin_cos();
+        let axis = Vec3::new(s, 0.0, c);
+        let bar = |axis: Vec3| cylinder(Vec3::ZERO, axis, r, h).unwrap();
+        let body = boolean(&bar(Vec3::Z), &bar(axis), BoolOp::Union).unwrap().unwrap();
+        (body, [Vec3::new(-5.0 / 13.0 * r, 0.0, h), axis * h + Vec3::new(c, 0.0, -s) * (5.0 / 13.0 * r)])
+    }
+
+    /// The points a refusal names, in the form `solid.shell` takes them.
+    fn points_named(said: &str) -> Vec<Vec3> {
+        said.split('[')
+            .skip(1)
+            .map(|rest| {
+                let xyz: Vec<f64> = rest[..rest.find(']').unwrap()].split(", ").map(|v| v.parse().unwrap()).collect();
+                Vec3::new(xyz[0], xyz[1], xyz[2])
+            })
+            .collect()
+    }
+
+    /// #40915: two bars that merge so narrowly that each passes through the other's far end, so
+    /// each end is two flat faces that meet at corners only. A shell opened at the two large faces
+    /// is refused with a point on each small one, and builds with those points added: the body less
+    /// the bars of the inner radius from the wall up.
+    #[test]
+    fn a_shell_open_at_part_of_a_flat_end_names_the_rest_of_it_which_builds() {
+        use crate::rigor::{Rigor, with_rigor};
+        for deg in [12.0, 12.7, 15.0] {
+            let (body, open) = merging_bars(deg, 13.0, 80.0);
+            for wall in [0.5, 1.0, 2.0] {
+                let shell = |open: &[Vec3]| with_rigor(Rigor::Fast, || offset_backend::shell(&body, open, wall));
+                let e = shell(&open).unwrap_err();
+                assert!(matches!(e, crate::KernelError::Invalid(_)), "{e}");
+                let e = e.to_string();
+                assert!(
+                    e.contains(&format!("at corners only, and the kernel cannot close the end there with a wall of {wall} mm; open them")),
+                    "{e}"
+                );
+                let named = points_named(&e);
+                assert_eq!(named.len(), 2, "{e}");
+                let made = shell(&[&open[..], &named].concat()).unwrap();
+                assert!(made.validity().is_empty(), "{deg} {wall}: {:?}", made.validity());
+                let (s, c) = deg.to_radians().det_sin_cos();
+                let bore = |axis: Vec3| cylinder(axis * wall, axis, 13.0 - wall, 80.0 - wall).unwrap();
+                let inside = boolean(&bore(Vec3::Z), &bore(Vec3::new(s, 0.0, c)), BoolOp::Union).unwrap().unwrap();
+                let volume = |b: &Body| crate::measure_mass(b).unwrap().volume;
+                let (is, want) = (volume(&made), volume(&body) - volume(&inside));
+                assert!((is - want).abs() < 1e-7 * volume(&body), "{deg} {wall}: {is} for {want}");
+            }
+        }
+    }
+
+    /// The same bars where the evaluation would run a refused shell again certified (#40915): from
+    /// the wall that can close no small face on, the fast answer is final. A thinner wall is left to
+    /// the certified run, since a proof may close it: 0.05 mm at 18 degrees builds there.
+    #[test]
+    fn a_fast_shell_names_the_rest_of_a_flat_end_at_once_only_where_no_wall_could_close_it() {
+        use crate::rigor::{CertifiedRetry, Rigor, with_rigor};
+        let (body, open) = merging_bars(12.7, 13.0, 80.0);
+        for (wall, last) in [(0.9, false), (0.95, true), (2.0, true)] {
+            let retry = CertifiedRetry::follows(true);
+            let e = with_rigor(Rigor::Fast, || offset_backend::shell(&body, &open, wall)).unwrap_err();
+            assert_eq!(retry.worded_by_rigor(), !last, "{wall}: {e}");
+            assert_eq!(points_named(&e.to_string()).len(), if last { 2 } else { 0 }, "{wall}: {e}");
+        }
+        let (body, open) = merging_bars(18.0, 13.0, 80.0);
+        // the lids stay: both small faces and the strips beside them are walls, with an inside, so
+        // it has more faces and holds more than the shell with those faces open
+        let lidded = offset_backend::shell(&body, &open, 0.05).unwrap();
+        assert!(lidded.validity().is_empty(), "{:?}", lidded.validity());
+        let small = Vec3::new(12.9, 0.0, 80.0);
+        let (s, c) = 18f64.to_radians().det_sin_cos();
+        let other = Vec3::new(80.0 * s - 12.9 * c, 0.0, 80.0 * c + 12.9 * s);
+        let opened = offset_backend::shell(&body, &[open[0], open[1], small, other], 0.05).unwrap();
+        let volume = |b: &Body| crate::measure_mass(b).unwrap().volume;
+        assert_eq!((lidded.face_count(), opened.face_count()), (28, 22));
+        assert!((volume(&lidded) - volume(&opened) - 0.101934).abs() < 1e-5, "{} {}", volume(&lidded), volume(&opened));
+        for p in [small, other] {
+            assert!(lidded.nearest_face(p).unwrap().0 < 1e-6 && opened.nearest_face(p).unwrap().0 > 1e-3, "{p}");
+        }
+    }
+
+    /// A stop during the extra try, or anywhere before it, comes back as the stop, never as a
+    /// refusal: both where the fast answer is final (2 mm) and where no wall was left out (0.5 mm).
+    #[test]
+    fn a_shell_stopped_while_the_rest_of_a_flat_end_is_tried_is_a_stop() {
+        use crate::rigor::{Rigor, with_rigor};
+        use solidcraft_smlib::stop::within_polls;
+        let (body, open) = merging_bars(12.7, 13.0, 80.0);
+        for wall in [2.0, 0.5] {
+            let shell = |polls| within_polls(polls, || with_rigor(Rigor::Fast, || offset_backend::shell(&body, &open, wall)).unwrap_err());
+            // how many times a whole run checks for a stop, to a twenty-fifth
+            let (mut runs, mut whole) = (0u64, 1u64);
+            while shell(whole).1 {
+                (runs, whole) = (whole, whole * 2);
+            }
+            while whole - runs > whole / 25 + 1 {
+                let mid = runs + (whole - runs) / 2;
+                if shell(mid).1 { runs = mid } else { whole = mid }
+            }
+            for hundredths in [5, 10, 15] {
+                let polls = whole - whole * hundredths / 100;
+                let (e, stopped) = shell(polls);
+                assert!(stopped && matches!(e, crate::KernelError::Stopped(_)), "{wall} mm, stopped at check {polls} of {whole}: {e}");
+            }
         }
     }
 

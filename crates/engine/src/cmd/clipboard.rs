@@ -354,7 +354,12 @@ impl AnchorPaste<'_> {
 /// marker goes in before them: named after one of those bodies, it takes that body's place and the
 /// later features that name it, and the body is renamed.
 pub(in crate::cmd) fn later_body_names(s: &Session) -> std::collections::BTreeSet<String> {
-    let later = s.doc.marker.and_then(|marker| s.doc.features.get(marker..)).unwrap_or_default();
+    body_names_from(s, s.doc.marker.unwrap_or(usize::MAX))
+}
+
+/// The names the features from place `at` on give their bodies.
+pub(in crate::cmd) fn body_names_from(s: &Session, at: usize) -> std::collections::BTreeSet<String> {
+    let later = s.doc.features.get(at..).unwrap_or_default();
     later.iter().flat_map(stored_body_names).cloned().collect()
 }
 
@@ -981,6 +986,8 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             nf.link_faces = f.link_faces.clone();
             // A copied Import keeps its original's closed-surface-model reading (#35269).
             nf.closed_surface_models = f.closed_surface_models;
+            // And its reading of units (#33773).
+            nf.complex_unit_factors = f.complex_unit_factors;
             // The copies a copied Pattern or Mirror makes are numbered as its original's are (#39109).
             nf.copy_places = f.copy_places_with(&sketches, &left_out);
             // A copied Frame Member names its faces as its original does (by line), so a face
@@ -1027,6 +1034,13 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         // Moved away from the bodies it is held to, it may lie over others it leaves alone.
         if translate.is_some_and(|t| t != Vec3::ZERO) && !left.is_empty() {
             notices.push(format!("{new_name} changes only the bodies {} does: {}", f.name, short_list(&left)));
+        }
+        // An import has no point or plane of its own for `translate` to move (#44028).
+        if translate.is_some_and(|t| t != Vec3::ZERO) && matches!(f.kind, FeatureKind::Import { .. } | FeatureKind::MeshImport { .. }) {
+            notices.push(format!(
+                "`translate` doesn't move an import: it was not applied to {new_name}, the copy of {}; move its bodies with Move",
+                f.name
+            ));
         }
         if !split.is_empty() {
             splits.push((id, split));
@@ -2003,6 +2017,27 @@ mod tests {
             let got = measures(&mut s, body)["volume_mm3"].as_f64().unwrap_or(f64::NAN);
             assert!((got - 1_597.853_981_634).abs() < 1e-6, "{body}: {got}, not 1597.853981634");
         }
+    }
+
+    /// An import has no point or plane for `translate` to move, and the reply says so (#44028). Without `translate`, or with a zero one, it says nothing.
+    #[test]
+    fn a_translated_paste_of_an_import_says_it_was_not_moved() {
+        let path = three_box_step("notice", false);
+        let mut s = Session::default();
+        let import = run(&mut s, "file.insert_step", json!({"path": path.to_string_lossy()}))["feature"].clone();
+        run(&mut s, "timeline.copy", json!({"features": [import]}));
+        for p in [json!({}), json!({"translate": [0, 0, 0]})] {
+            let r = run(&mut s, "timeline.paste", p);
+            assert_eq!(r["notices"], json!([]), "{r}");
+        }
+        let r = run(&mut s, "timeline.paste", json!({"translate": [0, 50, 0]}));
+        let notices = r["notices"].as_array().unwrap();
+        assert_eq!(notices.len(), 1, "{r}");
+        let notice = notices[0].as_str().unwrap();
+        let copy = r["pasted"][0]["name"].as_str().unwrap();
+        let original = r["pasted"][0]["from"].as_str().unwrap();
+        assert!(notice.starts_with("`translate` doesn't move an import"), "{notice}");
+        assert!(notice.contains(&format!("applied to {copy}, the copy of {original}")) && notice.ends_with("with Move"), "{notice}");
     }
 
     /// A control: three solids with labels of their own. The pasted features act on the pasted bodies.
