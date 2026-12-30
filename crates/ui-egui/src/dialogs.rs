@@ -45,6 +45,7 @@ pub(crate) use dense::name_row;
 pub(crate) use dense::primitive_label;
 pub(crate) use dense::{AXIS_OFFSETS, axis_offsets};
 pub(crate) use targets::AutoTargets;
+pub(crate) use tool_definitions::fields as tool_fields;
 #[path = "dialogs_transform_face.rs"]
 pub(crate) mod transform_face;
 
