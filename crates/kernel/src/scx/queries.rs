@@ -67,6 +67,13 @@ fn outward(face: Face<'_>) -> Option<f64> {
     }
 }
 
+/// Whether a shell uses `face` along its natural normal: where that points out of the material,
+/// the same in the shell on either side, and for a face with material on both sides or neither (a
+/// sheet's), whose own side it is.
+fn used_forward(face: Face<'_>) -> bool {
+    outward(face).is_none_or(|sign| sign > 0.0)
+}
+
 fn face_of<'a>(b: &'a ScxBody, f: FaceId) -> Result<Face<'a>, BackendError> {
     b.body.face(f).ok_or_else(|| invalid("a face scx's body does not have"))
 }
@@ -415,8 +422,8 @@ pub(crate) fn vertex_tolerance(b: &ScxBody, vertex: u64) -> Option<Result<f64, B
 }
 
 /// The body's topology in its indices ([`ScxBody::ids`]): regions in id order (the outside
-/// first), each shell's faces with whether the shell uses each forward (its normal pointing out
-/// of the shell's region), each face's loops as edge uses (a loop that is only a pole as its
+/// first, which is no void), each shell's faces with whether the natural normal points out of the
+/// material ([`used_forward`]), each face's loops as edge uses (a loop that is only a pole as its
 /// vertex), each edge's end vertices.
 pub(crate) fn topology(b: &ScxBody) -> Result<HeldTopology, BackendError> {
     let ids = b.ids();
@@ -427,7 +434,9 @@ pub(crate) fn topology(b: &ScxBody) -> Result<HeldTopology, BackendError> {
     for r in b.body.regions() {
         let mut shells = Vec::new();
         for sh in r.shells() {
-            let faces = sh.faces().map(|(f, side)| Ok((fi(f.id())?, side == FaceSide::Back))).collect::<Result<Vec<_>, BackendError>>()?;
+            // A face with both sides in this shell (an open sheet's) comes twice, front first: listed once.
+            let once = sh.faces().filter(|(f, side)| *side == FaceSide::Front || f.shell(FaceSide::Front).id() != sh.id());
+            let faces = once.map(|(f, _)| Ok((fi(f.id())?, used_forward(f)))).collect::<Result<Vec<_>, BackendError>>()?;
             let wires = sh.wires().map(|e| ei(e.id())).collect::<Result<Vec<_>, BackendError>>()?;
             let lone = sh.lone_vertices().map(|v| vi(v.id())).collect::<Result<Vec<_>, BackendError>>()?;
             if !faces.is_empty() {
@@ -437,7 +446,7 @@ pub(crate) fn topology(b: &ScxBody) -> Result<HeldTopology, BackendError> {
             }
             shells.extend(lone.into_iter().map(|vertex| HeldShell::Vertex { vertex }));
         }
-        regions.push(HeldRegion { shells, void: !r.is_solid() });
+        regions.push(HeldRegion { shells, void: !r.is_solid() && !r.is_outside() });
     }
     let mut faces = Vec::with_capacity(ids.faces.len());
     for &f in &ids.faces {
@@ -754,6 +763,102 @@ mod store {
         let doc = scx_brep::Document::default();
         let body = scx_record::decode(scx, &doc, scx_record::Limits::DEFAULT).map_err(|e| failed("restore: scx_record", e))?;
         Ok(ScxBody::hold(body))
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic)]
+mod held_topology_tests {
+    use solidcraft_kernel_api::{ClassifiedPoint, HeldRegion, HeldShell, HeldTopology};
+    use solidcraft_values::Vec3;
+
+    use crate::{Body, BoolOp};
+
+    fn cube(half: f64) -> Body {
+        crate::box_solid(Vec3::new(-half, -half, -half), Vec3::new(half, half, half)).unwrap()
+    }
+
+    fn held(b: &Body) -> HeldTopology {
+        b.held_body().unwrap().topology().unwrap().unwrap()
+    }
+
+    /// The faces of a region that is bounded by shells of faces alone, over all its shells.
+    fn faces(region: &HeldRegion) -> Vec<(u64, bool)> {
+        let of = |s: &HeldShell| match s {
+            HeldShell::Faces { faces, wires } if wires.is_empty() => faces.clone(),
+            other => panic!("a shell of faces: {other:?}"),
+        };
+        region.shells.iter().flat_map(of).collect()
+    }
+
+    /// The middle of plane face `f` of `b` and its surface's natural normal.
+    fn middle(b: &Body, t: &HeldTopology, f: usize) -> ([f64; 3], [f64; 3]) {
+        let scx = b.scx().unwrap();
+        let face = scx.face(b.face_id(f).unwrap()).unwrap();
+        let scx_surface::Surface::Plane(p) = face.surface() else { panic!("face {f} is flat") };
+        let n = p.frame().z().as_vec();
+        let mut corners: Vec<u32> =
+            b.topology().face_edge_loops(f).unwrap().iter().flatten().flat_map(|(e, _)| b.topology().edge_vertices(*e as usize).unwrap()).collect();
+        corners.sort_unstable();
+        corners.dedup();
+        assert_eq!((corners.len(), t.faces[f].loops.len()), (4, 1), "face {f} is a rectangle");
+        let sum = corners.iter().map(|&v| b.vertex_point(v as usize).unwrap()).fold(Vec3::ZERO, |a, p| a + p);
+        ([sum.x / 4.0, sum.y / 4.0, sum.z / 4.0], [n.x, n.y, n.z])
+    }
+
+    /// A 40 mm cube with a closed 20 mm void: the infinite region, the material and the void, which
+    /// alone is one. Each face is named once by the region on either side of it, with the same side:
+    /// forward where a step along its surface's natural normal leaves the material. The app's own
+    /// count of the same body: one lump, one void, two shells.
+    #[test]
+    fn only_a_closed_void_is_one_and_a_face_has_one_side() {
+        let solid = cube(20.0);
+        let hollow = crate::boolean(&solid, &cube(10.0), BoolOp::Cut).unwrap().unwrap();
+        for (b, voids, listed) in [(&solid, vec![false, false], vec![6, 6]), (&hollow, vec![false, false, true], vec![6, 12, 6])] {
+            let t = held(b);
+            assert!(!t.regions[0].void, "the infinite region is no void");
+            let mut regions: Vec<(bool, usize)> = t.regions.iter().map(|r| (r.void, faces(r).len())).collect();
+            regions[1..].sort_unstable();
+            assert_eq!(regions, voids.iter().copied().zip(listed).collect::<Vec<_>>());
+            assert_eq!(b.material_region_count(), 1);
+            assert_eq!(b.topology().void_faces().len(), voids.iter().filter(|v| **v).count());
+            assert_eq!(b.topology().face_shell_count(), voids.len() - 1);
+            for f in 0..b.face_count() {
+                let (at, n) = middle(b, &t, f);
+                let step = [0, 1, 2].map(|k| at[k] + 0.5 * n[k]);
+                let out = match b.held_body().unwrap().classify(step).unwrap().unwrap() {
+                    ClassifiedPoint::Outside => true,
+                    ClassifiedPoint::Inside => false,
+                    on => panic!("face {f}: {on:?}"),
+                };
+                let used: Vec<bool> = t.regions.iter().flat_map(faces).filter(|(i, _)| *i == f as u64).map(|(_, forward)| forward).collect();
+                assert_eq!(used, [out, out], "face {f} from either side");
+            }
+        }
+        let t = held(&hollow);
+        assert!(t.regions.iter().flat_map(faces).any(|(_, forward)| !forward), "one of its faces has its natural normal into the material");
+    }
+
+    /// Sheets have material nowhere. An open one is named by the infinite region alone, each face
+    /// once; a closed one by the regions on both sides, the inner one a void. Its own side is its
+    /// natural normal's.
+    #[test]
+    fn a_sheets_faces_are_named_once_a_side_along_their_own_normal() {
+        let solid = cube(10.0);
+        let at = [Vec3::X, Vec3::Y, Vec3::Z].map(|a| [a * 10.0, a * -10.0]).concat();
+        let sides: Vec<Body> = at.iter().map(|p| crate::copy_faces(&solid, &[*p]).unwrap()).collect();
+        let stitched = |n: usize| crate::stitch_as_surface(&sides[..n].iter().collect::<Vec<_>>(), 0.0, false, false).unwrap();
+        for (n, voids) in [(1, vec![false]), (5, vec![false]), (6, vec![false, true])] {
+            let b = stitched(n);
+            assert!(b.is_surface() && b.material_region_count() == 0);
+            let t = held(&b);
+            assert_eq!(t.regions.iter().map(|r| r.void).collect::<Vec<_>>(), voids, "{n} faces");
+            for r in &t.regions {
+                let mut listed = faces(r);
+                listed.sort_unstable();
+                assert_eq!(listed, (0..n as u64).map(|f| (f, true)).collect::<Vec<_>>(), "{n} faces");
+            }
+        }
     }
 }
 
