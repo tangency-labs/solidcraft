@@ -482,6 +482,42 @@ fn circles_tangent_equal_concentric() {
     assert!(sk.center(c3).unwrap().dist(sk.center(c2).unwrap()) < 1e-7);
 }
 
+#[test]
+fn equal_to_an_arc_opens_a_collapsed_line() {
+    for length in [0.0, 0.001] {
+        let mut sk = Sketch::new();
+        let a = sk.add_line(v(0.0, 10.0), v(length, 10.0), None, None, None).unwrap();
+        let b = sk.add_arc(Vec2::ZERO, v(5.0, 0.0), v(-5.0, 0.0), [Some(0), None, None], None).unwrap();
+        sk.curves[b].fixed = true;
+        sk.add_constraint(ConstraintKind::EqualLineArc { a, b }, None).unwrap();
+        let report = solve(&mut sk);
+        assert!(report.ok(), "{report:?}");
+        let (p, q) = sk.curves[a].kind.ends().unwrap();
+        assert!((sk.points[p].pos.dist(sk.points[q].pos) - 5.0 * PI).abs() < 1e-6);
+        if length > 0.0 {
+            assert!((sk.points[p].pos.y - sk.points[q].pos.y).abs() < 1e-6);
+        }
+    }
+}
+
+/// #37699: the free end starts within a derivative step of the start, on either side.
+/// With radius 5 the line calls for a quarter turn or three quarters of a turn.
+#[test]
+fn equal_line_arc_solves_on_both_sides_of_a_full_turn() {
+    for (dy, sweep, y) in [(1e-8, FRAC_PI_2, 5.0), (-1e-8, 3.0 * FRAC_PI_2, -5.0)] {
+        let mut sk = Sketch::new();
+        let a = sk.add_line(v(0.0, 10.0), v(5.0 * sweep, 10.0), None, None, None).unwrap();
+        sk.curves[a].fixed = true;
+        let b = sk.add_arc(Vec2::ZERO, v(5.0, 0.0), v(5.0, dy), [Some(0), None, None], None).unwrap();
+        let (start, end) = sk.curves[b].kind.ends().unwrap();
+        sk.points[start].fixed = true;
+        sk.add_constraint(ConstraintKind::EqualLineArc { a, b }, None).unwrap();
+        let report = solve(&mut sk);
+        assert!(report.ok() && report.dof == 0, "{report:?}");
+        assert!(sk.points[end].pos.dist(v(0.0, y)) < 1e-6, "{:?}", sk.points[end].pos);
+    }
+}
+
 /// The major and minor half-axes of ellipse `e`.
 fn ellipse_axes(sk: &Sketch, e: usize) -> (f64, f64) {
     let CurveKind::Ellipse { c, m, r } = sk.curves[e].kind else { panic!("not an ellipse") };
@@ -7718,6 +7754,24 @@ fn curvature_continuity_without_a_tangent_at_the_joint_still_compares_the_curvat
     let b = sk.add_curve(spline(&ids[3..]), None).unwrap();
     let r = kind_residual(&sk, &ConstraintKind::Smooth { a, b });
     assert!(r > CONSISTENT, "opposite curvatures at a joint without a tangent read as continuous: {r}");
+}
+
+/// #43035: Curvature between a line and a cubic control point spline leaves the spline without
+/// curvature at the joint: its third control point on the line.
+#[test]
+fn curvature_with_a_line_leaves_the_splines_third_control_point_on_the_line() {
+    let mut sk = Sketch::new();
+    let pts: Vec<usize> = [[0.0, 0.0], [10.0, 6.0], [22.0, 5.0], [30.0, -4.0]].iter().map(|p| sk.add_point(v(p[0], p[1]), None).unwrap()).collect();
+    let spline = CurveKind::Spline { pts: pts.clone(), control: true, degree: 3, periodic: false, nurbs: None, handles: Vec::new() };
+    let b = sk.add_curve(spline, None).unwrap();
+    let end = sk.add_point(v(-14.0, -9.0), None).unwrap();
+    let a = sk.add_line_pts(pts[0], end, None).unwrap();
+    sk.add_constraint(ConstraintKind::Smooth { a, b }, None).unwrap();
+    solve(&mut sk);
+    let at = |i: usize| sk.points[i].pos;
+    let u = (at(end) - at(pts[0])).normalized().unwrap();
+    let off = u.cross(at(pts[2]) - at(pts[0])).abs();
+    assert!(off < 1e-8, "{off:e}");
 }
 
 #[test]

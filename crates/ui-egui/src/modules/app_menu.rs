@@ -437,6 +437,7 @@ fn file(menu: &mut Menu<'_>, recent: &[String]) {
             m.format("sdf", "file_menu.sdf", "export");
         });
         m.sep("before_json");
+        m.add("export_scad", msg("file_menu.openscad"), "export", Binding::DesignFile(F::Export("scad")), None);
         m.add("export_json", msg("file_menu.design_json"), "export", Binding::DesignFile(F::Export("json")), None);
         m.native_format("json", "Export Design as JSON…", F::Export("json"));
         let formats = crate::plugin_slots::export_slots(app);
