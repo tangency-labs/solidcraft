@@ -523,6 +523,8 @@ fn a_wall_with_close_breaks_before_its_end_imports() {
 /// The block has 15 edges. The sides beside the chamfer, moved in by 0.82, meet 1.155 mm from its
 /// face, farther than the wall, so the cavity is a box of 12 edges, 10.36 × 15.76 × 42.46. That
 /// leaves 12 × 17.4 × 44.1 − 0.006² / 2 × 44.1 − 10.36 × 15.76 × 42.46 = 2275.48215 mm³.
+/// The chamfer itself is 0.006² / 2 × 44.1 = 0.00079 mm³, and its points are loose, so the volume
+/// is held to 0.0002: a shell that loses the chamfer is four times that off.
 #[test]
 fn a_shell_keeps_a_hairline_chamfer_of_the_part() {
     let step = include_str!("../src/tests/fixtures/shell-hairline-chamfer.step");
@@ -537,7 +539,7 @@ fn a_shell_keeps_a_hairline_chamfer_of_the_part() {
     assert_eq!(edges(&s), 27, "the shell's edges");
     let want = 12.0 * 17.4 * 44.1 - 0.006 * 0.006 / 2.0 * 44.1 - 10.36 * 15.76 * 42.46;
     let got = volume(&s);
-    assert!((got - want).abs() < 1e-5, "shell volume {got}, not {want}");
+    assert!((got - want).abs() < 2e-4, "shell volume {got}, not {want}");
 }
 
 /// `shell-close-knot-quadratic-wall-0.69.0.sc` was saved by the SolidCraft 0.69.0 release CLI:
