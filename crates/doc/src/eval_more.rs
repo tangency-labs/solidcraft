@@ -125,6 +125,16 @@ fn emboss_face_frame(doc: &Document, f: &Feature, face: &EmbossFace, ss: &Solved
     Ok((plane, crate::apply_point(&crate::mat_mul(&inverse, &author_frame), face.at.0)))
 }
 
+/// The saved pick of the Emboss `f` on the picked face `face`, in the frame of `mb`, the body it
+/// picked ([`emboss_face_frame`]'s): it is kept in the frame of the placement the Emboss was made
+/// in, which need not be its component's first.
+pub(super) fn emboss_pick(doc: &Document, f: &Feature, face: &EmbossFace, mb: &ModelBody) -> Result<Vec3> {
+    let body_frame = face.body_frame(doc, mb)?;
+    let inverse = crate::mat_inverse(&body_frame).ok_or_else(|| DocError::Invalid("invalid cylinder body frame".into()))?;
+    let author_frame = EmbossFace::component_frame(doc, f.component, &face.author_path)?;
+    Ok(crate::apply_point(&crate::mat_mul(&inverse, &author_frame), face.at.0))
+}
+
 /// The body `mb` with `regions`, drawn on `plane`, raised from its face `on.0` (`signed > 0`) or
 /// sunk into it, `on.1` a point of that face; all in the body's frame. `place` says in a refusal
 /// which profiles are off the face. A sketch tangent to a cylinder wall, outside or a bore, takes
@@ -145,64 +155,136 @@ fn emboss_on_face(
             let result = solidcraft_feature_plastic::emboss::emboss_cylinder_at(&mb.body, at, plane, regions, signed)?;
             Ok(Traced::step(result, &[&mb.traced()]))
         }
-        _ => {
-            let at = solidcraft_feature_plastic::emboss::emboss_anchor(&mb.body, face, point)?;
-            let pieces = solidcraft_feature_plastic::emboss::emboss_project_pieces(&mb.body, face, at, plane, regions, signed, place)?;
-            // A piece's faces from the slab between the face's offsets are its floor, and
-            // the one that lies just outside the picked face.
-            let (pieces, floors): (Vec<Body>, Vec<_>) = pieces.into_iter().map(|p| (p.body, p.from_slab)).unzip();
-            let floors: Option<Vec<Vec<bool>>> = if signed < 0.0 { floors.into_iter().collect() } else { None };
-            let (cut, floors) = apply_emboss_pieces(mb.traced(), pieces, signed, floors)?;
-            if floors.is_some_and(|floors| floor_left(&[cut.lineage.as_ref()], &floors) == Some(false)) {
-                append_warning(warning, deboss_through_note(&mb.name, signed.abs()));
-            }
-            Ok(cut)
-        }
+        _ => emboss_projected(mb, on, plane, regions, signed, place, warning),
+    }
+}
+
+/// [`emboss_on_face`] for a face the profiles are projected onto.
+fn emboss_projected(
+    mb: &ModelBody,
+    on: (usize, Vec3),
+    plane: &Plane,
+    regions: &[Region2],
+    signed: f64,
+    place: solidcraft_feature_plastic::emboss::Place,
+    warning: &mut Option<String>,
+) -> Result<Traced> {
+    let (face, point) = on;
+    let at = solidcraft_feature_plastic::emboss::emboss_anchor(&mb.body, face, point)?;
+    let pieces = solidcraft_feature_plastic::emboss::emboss_project_pieces(&mb.body, face, at, plane, regions, signed, place)?;
+    // A piece's faces from the slab between the face's offsets are its floor, and
+    // the one that lies just outside the picked face.
+    let (pieces, floors): (Vec<Body>, Vec<_>) = pieces.into_iter().map(|p| (p.body, p.from_slab)).unzip();
+    let floors: Option<Vec<Vec<bool>>> = if signed < 0.0 { floors.into_iter().collect() } else { None };
+    let (cut, floors) = apply_emboss_pieces(mb.traced(), pieces, signed, floors)?;
+    if floors.is_some_and(|floors| floor_left(&[cut.lineage.as_ref()], &floors) == Some(false)) {
+        append_warning(warning, deboss_through_note(&mb.name, signed.abs()));
+    }
+    Ok(cut)
+}
+
+/// The point of the face `hit` found on `body` that lies under the first of `regions`, drawn on
+/// `plane`: where the line through a point inside that profile, square to the plane, meets the
+/// face. Of several meetings (the two sides of a tube) it is the one nearest the point found, the
+/// side the pick is on. Where the line misses the face (a profile wrapped round a wall, past
+/// where its plane touches the wall) it is the face's point nearest the profile's, and the point
+/// found where the kernel gives neither.
+fn under_profiles(body: &Body, hit: &crate::name_lookup::FaceHit, plane: &Plane, regions: &[Region2]) -> Vec3 {
+    let Some(from) = regions.first().map(|region| plane.to_world(region.interior_point())) else { return hit.point };
+    let normal = plane.normal();
+    let met =
+        [normal, -normal].into_iter().flat_map(|dir| body.face_hits_by_ray([from.x, from.y, from.z], [dir.x, dir.y, dir.z]).unwrap_or_default());
+    let on_face = met.filter(|met| met.face == hit.face).map(|met| {
+        let [x, y, z] = met.point;
+        Vec3::new(x, y, z)
+    });
+    if let Some(under) = on_face.min_by(|a, b| a.dist(hit.point).total_cmp(&b.dist(hit.point))) {
+        return under;
+    }
+    match kernel::point_closest(from, body, kernel::Members::Faces(&[hit.face])) {
+        Ok(Some(nearest)) => nearest.to,
+        _ => hit.point,
     }
 }
 
 /// What a pattern's or mirror's copies of an Emboss on a picked face are built from
-/// ([`emboss_copy`]): its sketch, its profiles and its depth, with its sketch's plane and the
-/// point of its face it was laid at, both in the frame of the body it picked.
+/// ([`emboss_copy`]): its sketch, its profiles and its depth, with its sketch's plane and a point
+/// of its face by its profiles, both in the frame of the body it picked.
 pub(super) struct EmbossSeed {
     ss: Arc<SolvedSketch>,
     profiles: EmbossProfiles,
     plane: Plane,
-    /// The point of the picked face the Emboss was laid at.
+    /// A point of the picked face by the Emboss's profiles: under the first of them
+    /// ([`under_profiles`]), or for a wrapped Emboss the point of the wall the wrap reads from
+    /// them. Its copy tells the face a copy lands on. The saved pick does not: it tells the
+    /// Emboss's face and may lie anywhere on it, so its copy can lie off the body, or on another
+    /// copy, where the copied profiles fit.
     pub(super) at: Vec3,
+    /// Whether the Emboss is wrapped round a cylinder wall, not projected onto its face.
+    wrapped: bool,
     deboss: bool,
 }
 
-/// The [`EmbossSeed`] of `src`, an Emboss on the picked face `face`, in `st`, the model its copies
-/// are made in. Its point is where it found its named face in `before`, the model before it ran,
-/// as the Emboss itself did: a face the model has moved since it was picked is followed. Where
-/// that model has no such face it is the pick as saved.
+/// The [`EmbossSeed`] of `src`, an Emboss on the picked face `face`, for the copies `copier`
+/// makes in `st`. It is read where the Emboss was built: on its body in `before`, the model
+/// before it ran, in the frame that body had then, on the face its name and pick find there (a
+/// face the model has moved since it was picked is followed, as by the Emboss itself). A body
+/// transfer since has put the body's shape in another part's frame, and the Emboss on it with it:
+/// its plane and point are carried the same way ([`crate::body_transfer::carried_between`]).
+/// Where `before` has no such face, the plane and the pick are taken as saved, and the Emboss
+/// counts as wrapped where its pick lies on a wall now.
 pub(super) fn emboss_seed(
     doc: &Document,
     vals: &BTreeMap<String, Value>,
     before: &ModelState,
     st: &ModelState,
+    copier: &Feature,
     src: &Feature,
     face: &EmbossFace,
 ) -> Result<EmbossSeed> {
     let (ss, profiles) = emboss_profiles(vals, st, src)?;
-    let mb = st.body(&face.body).ok_or_else(|| DocError::Unknown(format!("emboss body `{}`", face.body)))?;
-    let (plane, pick) = emboss_face_frame(doc, src, face, ss, mb)?;
+    let deboss = matches!(src.kind, FeatureKind::Emboss { deboss: true, .. });
+    let signed = if deboss { -profiles.depth } else { profiles.depth };
     let found = src.face_names.first().filter(|name| !name.is_empty()).zip(before.body(&face.body)).and_then(|(name, was)| {
+        let (plane, pick) = emboss_face_frame(doc, src, face, ss, was).ok()?;
         let mut scoped = ModelState::default();
         scoped.bodies.push(was.clone());
-        crate::name_lookup::locate_face(&scoped, name, pick)
+        Some((was, plane, crate::name_lookup::locate_face(&scoped, name, pick)?))
     });
+    let (plane, at, wrapped) = match found {
+        Some((was, plane, hit)) => {
+            // Wrapped where the Emboss itself was ([`emboss_on_face`]): its pick is on a wall, and
+            // the wrap finds a wall its profiles lie on, with a point of it by them.
+            let on_wall = match solidcraft_feature_plastic::emboss::cylinder_emboss_anchor(&was.body, hit.face, hit.point) {
+                Ok(_) => solidcraft_feature_plastic::emboss::infer_cylinder_emboss(&was.body, &plane, &profiles.regions, signed)?,
+                Err(_) => None,
+            };
+            let at = on_wall.map_or_else(|| under_profiles(&was.body, &hit, &plane, &profiles.regions), |(_, at)| at);
+            let (carry, _) = crate::body_transfer::carried_between(doc, src.id, copier.id, std::slice::from_ref(&face.body.0));
+            if crate::is_identity(&carry) {
+                (plane, at, on_wall.is_some())
+            } else {
+                (placed_plane(&carry, &plane)?, apply_point(&carry, at), on_wall.is_some())
+            }
+        }
+        None => {
+            let mb = st.body(&face.body).ok_or_else(|| DocError::Unknown(format!("emboss body `{}`", face.body)))?;
+            let (plane, pick) = emboss_face_frame(doc, src, face, ss, mb)?;
+            let on_wall = |(_, nearest): (f64, usize)| solidcraft_feature_plastic::emboss::cylinder_emboss_anchor(&mb.body, nearest, pick).is_ok();
+            (plane, pick, mb.body.nearest_face(pick).is_some_and(on_wall))
+        }
+    };
     let ss = st.sketches.iter().find(|s| s.feature == ss.feature).cloned().ok_or_else(|| DocError::Unknown(format!("sketch of {}", src.name)))?;
-    let deboss = matches!(src.kind, FeatureKind::Emboss { deboss: true, .. });
-    Ok(EmbossSeed { ss, profiles, plane, at: found.map_or(pick, |hit| hit.point), deboss })
+    Ok(EmbossSeed { ss, profiles, plane, at, wrapped, deboss })
 }
 
 /// The body `mb` with one copy of the Emboss `seed` on it (#23815): the Emboss built again on the
 /// face of `mb` that its point lands on, with its profiles and their plane moved by `m`, which
 /// takes the Emboss's body's frame to that of `mb`. `at` is the copy of the seed's point. So a
 /// copy is wrapped round a cylinder wall or projected onto its face as the Emboss itself is, at
-/// the same depth, and follows the face it lands on.
+/// the same depth, and follows the face it lands on. A copy of a wrapped Emboss is wrapped round
+/// the wall the wrap finds for the copy's own profiles, as it finds one for an Emboss with no
+/// face picked; where it finds none, the copy is projected onto the face it lands on.
 ///
 /// A mirror turns a plane's normal over: `x × y` of the mirrored axes points against the mirrored
 /// normal, and the wrap reads from the normal which side of a wall the sketch is on. So a mirrored
@@ -219,14 +301,20 @@ pub(super) fn emboss_copy(seed: &EmbossSeed, mb: &ModelBody, m: &crate::Mat, at:
     } else {
         (moved, regions.clone())
     };
+    let signed = if seed.deboss { -*depth } else { *depth };
+    if seed.wrapped
+        && let Some((_, on_wall)) = solidcraft_feature_plastic::emboss::infer_cylinder_emboss(&mb.body, &plane, &regions, signed)?
+    {
+        let result = solidcraft_feature_plastic::emboss::emboss_cylinder_at(&mb.body, on_wall, &plane, &regions, signed)?;
+        return Ok(Traced::step(result, &[&mb.traced()]));
+    }
     // The face the copy lands on, by exact distance, as the Emboss command finds the face of a
     // picked point (#23361).
     let (off, face) = mb.body.nearest_face(at).ok_or_else(|| DocError::Invalid(format!("`{}` has no face for it to lie on", mb.name)))?;
     if off > (mb.body.size() * 1e-3).max(1e-3) {
         return Err(DocError::Invalid(format!("it lands off `{}`: the nearest face is {} mm from where it would lie", mb.name, show_mm(off))));
     }
-    let signed = if seed.deboss { -*depth } else { *depth };
-    emboss_on_face(mb, (face, at), &plane, &regions, signed, &|off| profiles_named(&seed.ss, drawn, &regions, off), warning)
+    emboss_projected(mb, (face, at), &plane, &regions, signed, &|off| profiles_named(&seed.ss, drawn, &regions, off), warning)
 }
 
 /// Why copy `number` of the Emboss `src` was not built, said with the copy: `why` alone reads as

@@ -36300,9 +36300,11 @@ fn pattern_tool_positions(
         // A Remove leaves nothing at its copies to mark: the bodies it removes are gone.
         FeatureKind::Remove { .. } => Ok(Vec::new()),
         FeatureKind::Thread { face, .. } | FeatureKind::TransformFace { face, .. } => Ok(vec![(single, [face.0; 2])]),
-        // An Emboss on a picked face is marked at its pick, which is kept in its own component's frame.
+        // An Emboss on a picked face is marked at its pick, taken from the placement it was made in
+        // to its body's frame, where its copies are made, and shown from there in this one.
         FeatureKind::Emboss { face: Some(face), .. } => {
-            let at = component_in(doc, own, src.component).map_or(face.at.0, |frame| crate::apply_point(&frame, face.at.0));
+            let on = st.body(&face.body).and_then(|b| Some((more::emboss_pick(doc, src, face, b).ok()?, body_in(doc, own, b))));
+            let at = on.map_or(face.at.0, |(pick, frame)| frame.map_or(pick, |frame| crate::apply_point(&frame, pick)));
             Ok(vec![(single, [at; 2])])
         }
         FeatureKind::Pattern { bodies, placements, .. } if !bodies.is_empty() => body_pattern_sources(st, src.id, bodies, placements)
@@ -38983,7 +38985,7 @@ fn replay_planned(
             if let Some(batch) = pending.take() {
                 flush_cut_batch(doc, vals, f, st, &inputs, own, batch, &mut missed, &mut total, warning, sources)?;
             }
-            let seed = more::emboss_seed(doc, vals, inputs.before(sources, src)?, st, src, face)?;
+            let seed = more::emboss_seed(doc, vals, inputs.before(sources, src)?, st, f, src, face)?;
             let body = Some(face.body.clone());
             let picks = PickFrames::on_body(doc, st, own, &face.body);
             let per_instance = instance_body_targets(doc, st, f.id, src.id, &body, mats, true);
