@@ -1,0 +1,51 @@
+{
+  "area": "booleans",
+  "case": "42329-cut-ball-in-tear-bend",
+  "sources": [
+    "tangency-labs/solidcraft#42329"
+  ],
+  "what": "A ball inside a bend with tear reliefs. Its centre (20, 39.2, 1.1) is sqrt(1.2^2 + 0.9^2) = 1.5 mm from the bend axis, 0.5 mm from either wall. V = 50 (76 + 3 pi/4) + 36 (14 - 2 + 3 pi/4). The ball volume is 4 pi (0.3)^3 / 3. The cut leaves V minus the ball volume, with a sealed cavity.",
+  "bodies": {
+    "b0": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b1": {
+      "keeping_splines": false,
+      "trusted": true
+    }
+  },
+  "records": "42329-cut-ball-in-tear-bend.bodies.json.gz",
+  "calls": [
+    {
+      "inputs": [
+        "b0",
+        "b1"
+      ],
+      "op": "boolean_tagged",
+      "outputs": [
+        "b2"
+      ],
+      "params": {
+        "op": "subtract"
+      }
+    }
+  ],
+  "result": [
+    {
+      "body": "tear",
+      "made": "b2"
+    }
+  ],
+  "expected": {
+    "source": "analytic",
+    "method": "Two 38 mm legs and a quarter annulus of radii 1 and 2 are extruded 50 mm. Over 36 mm of the end, replace 2 mm with 14 mm and another quarter annulus.",
+    "body_count": 1,
+    "volume_mm3": 4434.519628821013,
+    "tolerance": {
+      "abs_mm": 1e-07
+    }
+  },
+  "operation_expressible": true,
+  "expressible": true
+}

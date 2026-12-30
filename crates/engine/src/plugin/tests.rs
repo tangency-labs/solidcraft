@@ -5214,6 +5214,36 @@ mod native {
         assert!(s.execute("plugin.run", &params).is_err());
     }
 
+    /// A last failed run belongs to the package that ran: after the plugin is replaced or removed,
+    /// its panel and `plugin.last_failure` do not report it. A dry run installs nothing.
+    #[test]
+    fn replacing_or_removing_a_plugin_forgets_its_last_failed_run() {
+        let f = Fixture::new("call $box");
+        let component = std::fs::read(f.0.join("sample/plugin.wasm")).unwrap();
+        let bytes =
+            solidcraft_io::safe_zip::write(&[("plugin.json", &serde_json::to_vec(&manifest()).unwrap()), ("plugin.wasm", &component)]).unwrap();
+        let zip = f.0.join("package.zip");
+        std::fs::write(&zip, bytes).unwrap();
+        let mut s = Session::default();
+        s.plugin_state.plugins_dir = Some(f.0.join("installed"));
+        s.execute("plugin.install", &json!({"path":zip})).unwrap();
+        let fail = |s: &mut Session| {
+            for plugin in ["sample", "another"] {
+                s.plugin_state.run_failures.record(plugin, "make", "an earlier trap");
+            }
+        };
+        fail(&mut s);
+        s.execute("plugin.install", &json!({"path":zip,"replace":true,"dry_run":true})).unwrap();
+        assert!(s.plugin_state.run_failures.get("sample").is_some(), "a dry run replaces nothing");
+        s.execute("plugin.install", &json!({"path":zip,"replace":true})).unwrap();
+        assert!(s.plugin_state.run_failures.get("sample").is_none(), "replaced");
+        fail(&mut s);
+        s.execute("plugin.remove", &json!({"id":"sample","remove_user_data":false})).unwrap();
+        assert!(s.plugin_state.run_failures.get("sample").is_none(), "removed");
+        assert!(s.plugin_state.run_failures.get("another").is_some(), "another plugin keeps its own");
+        std::fs::remove_dir_all(&f.0).unwrap();
+    }
+
     #[test]
     fn stored_grants_refuse_same_id_packages_with_different_manifest_or_component() {
         let f = Fixture::new("call $box");
@@ -5630,6 +5660,11 @@ mod native {
         assert!(denied.contains("this session"), "{denied}");
         assert!(!denied.contains("private-output") && !denied.contains(tools::APPROVE), "{denied}");
         assert!(structured_tool_error(&denied).is_none(), "{denied}");
+        // It says how to let the agent into the folder: approving the plugin again changes nothing.
+        assert!(denied.contains("needs no new approval") && denied.contains("--allow-path") && !denied.contains("Preferences"), "{denied}");
+        let assistant = call(&mut s, PathScope::default().for_assistant()).unwrap_err().to_string();
+        assert!(assistant.contains("Preferences > Assistant > Allowed folders"), "{assistant}");
+        assert!(!target.exists());
 
         call(&mut s, PathScope::new([parent])).unwrap();
         assert_eq!(std::fs::read(target).unwrap(), b"changed");
@@ -5658,6 +5693,7 @@ mod native {
             Some(json!({"plugin":"sample","grant":"files.write:project","approve":tools::APPROVE})),
             "{missing}"
         );
+        assert!(missing.contains("--keep-plugin-approvals"), "a local run reads stored approvals only with it: {missing}");
         // A read entry with the folder granted for writing is still refused the write.
         m["runtime"]["entries"] = json!([{"name":"make","effect":"read","input_schema":{"type":"object"}}]);
         std::fs::write(f.0.join("sample/plugin.json"), m.to_string()).unwrap();

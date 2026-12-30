@@ -17,6 +17,7 @@ thread_local! {
 }
 
 struct Boundary {
+    /// The loop's curves, those drawn twice ([`drawn_before`]) after the ones `shapes` holds.
     curves: Vec<usize>,
     shapes: Vec<Shape>,
     bounds: Aabb2,
@@ -207,12 +208,37 @@ fn contains(boundary: &Boundary, p: Vec2, tol: f64) -> Option<bool> {
     }
     Some(crossings % 2 == 1)
 }
+/// For each round shape, the earlier one it lies on from end to end. A round wall seen along its
+/// axis projects both of its rims to one circle (#29732), which the link holds twice. The earlier
+/// one is never a copy itself: a shape within the tolerance of a copy alone stands for itself.
+fn drawn_before(shapes: &[Shape]) -> Vec<Option<usize>> {
+    let same = |a: &Shape, b: &Shape| match (*a, *b) {
+        (Shape::Round { c, r, sweep, .. }, Shape::Round { c: d, r: s, sweep: other, .. }) => {
+            let tol = (r * 1e-10).max(1e-7);
+            c.dist(d) <= tol
+                && (r - s).abs() <= tol
+                && (sweep - other).abs() * r <= tol
+                && (sweep >= TAU - 1e-12 || endpoints(a).iter().zip(endpoints(b)).all(|(p, q)| p.dist(q) <= tol))
+        }
+        _ => false,
+    };
+    // Projected faces have at most a few hundred curves; the search stays small.
+    if shapes.len() > 4096 {
+        return vec![None; shapes.len()];
+    }
+    let mut copies: Vec<Option<usize>> = Vec::new();
+    for shape in shapes {
+        let first = shapes.iter().zip(&copies).position(|(earlier, copy)| copy.is_none() && same(shape, earlier));
+        copies.push(first);
+    }
+    copies
+}
 fn boundaries(curves: &[LCurve], pts: &[Vec2]) -> Option<Vec<Boundary>> {
     let get = |i| pts.get(i).copied();
     let mut shapes = Vec::new();
     let mut ends = Vec::new();
     let mut incidence = vec![Vec::new(); pts.len()];
-    for (i, curve) in curves.iter().enumerate() {
+    for curve in curves {
         let (shape, ep) = match *curve {
             LCurve::Line(a, b) => (Shape::Line { a: get(a)?, b: get(b)? }, Some((a, b))),
             LCurve::Arc(c, a, b) => {
@@ -224,12 +250,22 @@ fn boundaries(curves: &[LCurve], pts: &[Vec2]) -> Option<Vec<Boundary>> {
             // Existing free-form identity matching remains conservative and unchanged.
             _ => return None,
         };
-        if let Some((a, b)) = ep {
+        shapes.push(shape);
+        ends.push(ep);
+    }
+    // A curve drawn twice bounds the face once: only its first copy is walked and compared.
+    let copies = drawn_before(&shapes);
+    let mut again: std::collections::BTreeMap<usize, Vec<usize>> = std::collections::BTreeMap::new();
+    for (i, copy) in copies.iter().enumerate() {
+        if let Some(first) = copy {
+            again.entry(*first).or_default().push(i);
+        }
+    }
+    for (i, (ep, copy)) in ends.iter().zip(&copies).enumerate() {
+        if let (Some((a, b)), None) = (*ep, copy) {
             incidence.get_mut(a)?.push(i);
             incidence.get_mut(b)?.push(i);
         }
-        shapes.push(shape);
-        ends.push(ep);
     }
     // Two loops that meet at one vertex share that point: four curves end there. That is a
     // valid solid's face (two joined features touching at a corner), so an even count is read
@@ -240,7 +276,7 @@ fn boundaries(curves: &[LCurve], pts: &[Vec2]) -> Option<Vec<Boundary>> {
     let mut visited = vec![false; curves.len()];
     let mut out = Vec::new();
     for first in 0..curves.len() {
-        if *visited.get(first)? {
+        if *visited.get(first)? || copies.get(first)?.is_some() {
             continue;
         }
         let mut members = Vec::new();
@@ -278,6 +314,9 @@ fn boundaries(curves: &[LCurve], pts: &[Vec2]) -> Option<Vec<Boundary>> {
             }] += 1;
             bound_shapes.push(shape);
         }
+        let mut twice: Vec<usize> = members.iter().filter_map(|i| again.get(i)).flatten().copied().collect();
+        twice.sort_unstable();
+        members.extend(twice);
         out.push(Boundary { curves: members, shapes: bound_shapes, bounds, depth: 0, signature });
     }
     let scale = out.iter().map(|b| b.bounds.diagonal()).fold(1.0, f64::max);
@@ -374,8 +413,8 @@ pub(super) fn depths(curves: &[LCurve], pts: &[Vec2]) -> Option<Vec<usize>> {
 /// loop of its own.
 fn one_chain(curves: &[LCurve], points: usize) -> bool {
     let ends = |curve: &LCurve| match *curve {
-        LCurve::Line(a, b) | LCurve::Arc(_, a, b) | LCurve::Conic(a, b, ..) | LCurve::Spline(a, b, ..) => Some([a, b]),
-        LCurve::Circle(..) | LCurve::Ellipse(..) => None,
+        LCurve::Line(a, b) | LCurve::Arc(_, a, b) | LCurve::Conic(a, b, ..) | LCurve::Spline(a, b, _, _, _, _, false, _) => Some([a, b]),
+        LCurve::Circle(..) | LCurve::Ellipse(..) | LCurve::Spline(.., true, _) => None,
     };
     let mut at = vec![Vec::new(); points];
     for (i, curve) in curves.iter().enumerate() {
