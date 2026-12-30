@@ -2848,6 +2848,187 @@ fn assert_undecided(checked: &Value, reason: &str, why: &str) {
     assert_eq!(checked["worst"], json!([]), "{checked}");
 }
 
+fn flatness_filters(owner: &str, parameters: Value) -> Value {
+    json!([{"kind": "gaussian", "owner": owner, "parameters": parameters}])
+}
+
+#[test]
+fn flatness_filter_edit_keeps_the_old_check_on_its_own_frame_across_views_undo_and_reopen() {
+    let mut s = model_fixture();
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    let a_filter = flatness_filters("tolerance", json!([{"um": 800.0}]));
+    let b_filter = flatness_filters("tolerance", json!([{"mm": 2.5}]));
+    let equivalent = flatness_filters("tolerance", json!([{"mm": 0.8}]));
+    let changed = flatness_filters("tolerance", json!([{"mm": 1.0}]));
+    let add = |s: &mut Session, height: f64, filters: &Value| {
+        run(
+            s,
+            "annotation.frame.add",
+            json!({
+                "plane": plane, "at": [0, height], "controls": {"face": [40, 20, height]},
+                "characteristic": "flatness", "tolerance_mm": 0.020, "filters": filters
+            }),
+        )["id"]
+            .as_u64()
+            .unwrap()
+    };
+    let a = add(&mut s, 30.0, &a_filter);
+    let b = add(&mut s, 0.0, &b_filter);
+    assert_ne!(a, b);
+    for (name, yaw) in [("Inspection A", 0.2), ("Inspection B", 0.8)] {
+        run(&mut s, "view.save", json!({"name": name, "camera": {"target": [40, 20, 15], "yaw": yaw, "pitch": 0.7, "distance": 150}}));
+    }
+    // Both samples lie on planes, so both widths are zero. The first is declared in mm.
+    for (id, z, applied) in [(a, 30.0, &equivalent), (b, 0.0, &b_filter)] {
+        let points = grid(5, |x, y| [80.0 * x, 40.0 * y, z]);
+        let checked = run(&mut s, "annotation.zone.save_check", json!({"frame": id, "points": points, "applied_filters": applied}));
+        assert_width(&checked, "fits", 0.0);
+    }
+    let inspect = |s: &mut Session, id: u64| read_only(s, "annotation.frame.inspect", json!({"frame": id}));
+    let first = inspect(&mut s, a);
+    let second = inspect(&mut s, b);
+    assert_eq!(first["inspection"]["checks"], json!(["matches_requirement"]));
+    assert_eq!(second["inspection"]["checks"], json!(["matches_requirement"]));
+    assert_eq!(first["record"]["checks"][0]["filters"], a_filter);
+    assert_eq!(second["record"]["checks"][0]["filters"], b_filter);
+    assert_ne!(first["record"]["checks"][0]["face"], second["record"]["checks"][0]["face"]);
+    assert_eq!(first["record"]["checks"][0]["standard"], first["inspection"]["standard"]);
+
+    let edit = |s: &mut Session, filters: &Value| run(s, "annotation.frame.edit", json!({"frame": a, "set": {"filters": filters}}));
+    edit(&mut s, &equivalent);
+    assert_eq!(inspect(&mut s, a)["inspection"], first["inspection"]);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(edit(&mut s, &changed)["changed"], json!(["filters"]));
+    let edited = inspect(&mut s, a);
+    assert_eq!(edited["inspection"]["checks"], json!(["historical"]));
+    assert_eq!(edited["record"]["checks"], first["record"]["checks"]);
+    assert_eq!(edited["record"]["filters"], changed);
+    assert_eq!(inspect(&mut s, b), second);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(inspect(&mut s, a), first);
+    run(&mut s, "edit.redo", json!({}));
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("filtered.sc");
+    run(&mut s, "file.save", json!({"path": path}));
+    let mut reopened = Session::default();
+    run(&mut reopened, "doc.open", json!({"path": path}));
+    for view in ["Inspection A", "Inspection B"] {
+        run(&mut reopened, "view.apply", json!({"view": view}));
+        let list = read_only(&mut reopened, "annotation.list", json!({"kind": "frame"}));
+        let items = list["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert!(items.contains(&edited) && items.contains(&second), "{list}");
+    }
+    let points = grid(5, |x, y| [80.0 * x, 40.0 * y, 30.0]);
+    run(&mut reopened, "annotation.zone.save_check", json!({"frame": a, "points": points, "applied_filters": changed}));
+    let again = inspect(&mut reopened, a);
+    assert_eq!(again["inspection"]["checks"], json!(["historical", "matches_requirement"]));
+    assert_eq!(again["record"]["checks"][0], first["record"]["checks"][0]);
+}
+
+#[test]
+fn flatness_filter_allows_one_rounding_step_only_when_converting_units() {
+    let mut s = model_fixture();
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    let id = tolerance_on(&mut s, plane, json!({"face": [40, 20, 30]}), "flatness", 0.020, &[]);
+    let points = grid(5, |x, y| [80.0 * x, 40.0 * y, 30.0]);
+    let um = 2.1_f64;
+    let mm = 0.0021_f64;
+    assert_eq!(um / 1000.0, mm.next_up());
+    let microns = flatness_filters("tolerance", json!([{"um": um}, {"count": 3}]));
+    let millimetres = flatness_filters("tolerance", json!([{"mm": mm}, {"count": 3}]));
+    let edit = |s: &mut Session, filters: &Value| run(s, "annotation.frame.edit", json!({"frame": id, "set": {"filters": filters}}));
+    let check = |filters: &Value| json!({"frame": id, "points": points, "applied_filters": filters});
+    let inspect = |s: &mut Session| read_only(s, "annotation.frame.inspect", json!({"frame": id}));
+    edit(&mut s, &microns);
+    assert_width(&read_only(&mut s, "annotation.zone.check", check(&millimetres)), "fits", 0.0);
+    assert_width(&run(&mut s, "annotation.zone.save_check", check(&millimetres)), "fits", 0.0);
+    let saved = inspect(&mut s)["record"]["checks"].clone();
+    assert_eq!(saved[0]["filters"], microns);
+    for different in [
+        flatness_filters("tolerance", json!([{"um": um.next_up()}, {"count": 3}])),
+        flatness_filters("tolerance", json!([{"mm": mm.next_down()}, {"count": 3}])),
+        flatness_filters("tolerance", json!([{"mm": mm}, {"count": 4}])),
+    ] {
+        assert_undecided(&read_only(&mut s, "annotation.zone.check", check(&different)), "filter_mismatch", "filters");
+    }
+    edit(&mut s, &millimetres);
+    assert_eq!(inspect(&mut s)["inspection"]["checks"], json!(["matches_requirement"]));
+    let adjacent = flatness_filters("tolerance", json!([{"mm": mm.next_up()}, {"count": 3}]));
+    assert_undecided(&read_only(&mut s, "annotation.zone.check", check(&adjacent)), "filter_mismatch", "filters");
+    let changed = flatness_filters("tolerance", json!([{"mm": mm.next_down()}, {"count": 3}]));
+    edit(&mut s, &changed);
+    let item = inspect(&mut s);
+    assert_eq!(item["inspection"]["checks"], json!(["historical"]));
+    assert_eq!(item["record"]["checks"], saved);
+}
+
+#[test]
+fn flatness_filter_checks_require_the_owner_order_and_parameter_kinds_and_never_assume_a_filter() {
+    let mut s = model_fixture();
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    let id = tolerance_on(&mut s, plane, json!({"face": [40, 20, 30]}), "flatness", 0.020, &[]);
+    let points = grid(5, |x, y| [80.0 * x, 40.0 * y, 30.0]);
+    assert_width(&check_points(&mut s, id, &points), "fits", 0.0);
+    let original = read_only(&mut s, "annotation.frame.inspect", json!({"frame": id}));
+    assert!(original["record"].get("filters").is_none() && original["record"].get("checks").is_none());
+    let required = flatness_filters("tolerance", json!([{"mm": 0.8}, {"um": 50.0}, {"count": 3}]));
+    let edit = json!({"frame": id, "set": {"filters": required}});
+    run(&mut s, "annotation.frame.edit", edit);
+    assert_undecided(&check_points(&mut s, id, &points), "filter_mismatch", "filters");
+    let before = s.doc.to_json();
+    for filters in [
+        flatness_filters("feature", json!([{"mm": 0.8}, {"um": 50.0}, {"count": 3}])),
+        flatness_filters("tolerance", json!([{"um": 50.0}, {"mm": 0.8}, {"count": 3}])),
+        flatness_filters("tolerance", json!([{"mm": 0.8}, {"um": 50.0}, {"mm": 3.0}])),
+    ] {
+        let params = json!({"frame": id, "points": points, "applied_filters": filters});
+        assert_undecided(&read_only(&mut s, "annotation.zone.check", params.clone()), "filter_mismatch", "filters");
+        assert!(refused(&mut s, "annotation.zone.save_check", params).contains("filters"));
+    }
+    for invalid in [
+        flatness_filters("tolerance", json!([{"count": 800}])),
+        flatness_filters("tolerance", json!([{"mm": 0}])),
+        json!([{"kind": "unknown", "owner": "feature", "parameters": [{"mm": 1}]}]),
+        json!([required[0], required[0]]),
+    ] {
+        refused(&mut s, "annotation.frame.edit", json!({"frame": id, "set": {"filters": invalid}}));
+    }
+    assert_eq!(s.doc.to_json(), before);
+    // Both owners may have a filter. Parameter order matters within each declaration,
+    // but reversing the two declarations leaves the condition unchanged.
+    let feature = flatness_filters("feature", json!([{"mm": 2.5}]));
+    let both = json!([required[0], feature[0]]);
+    run(&mut s, "annotation.frame.edit", json!({"frame": id, "set": {"filters": both}}));
+    let reversed = json!({"frame": id, "points": points, "applied_filters": [feature[0], required[0]]});
+    assert_width(&read_only(&mut s, "annotation.zone.check", reversed), "fits", 0.0);
+    let reassign = json!({"frame": id, "set": {"controls": {"face": [40, 20, 0]}}});
+    assert!(refused(&mut s, "annotation.frame.edit", reassign).contains("filters"));
+    let item = read_only(&mut s, "annotation.frame.inspect", json!({"frame": id}));
+    assert_eq!(item["record"]["filters"], both);
+    assert_eq!(item["references"], original["references"]);
+    run(&mut s, "annotation.frame.edit", json!({"frame": id, "set": {"filters": []}}));
+    assert_eq!(read_only(&mut s, "annotation.frame.inspect", json!({"frame": id})), original);
+}
+
+#[test]
+fn flatness_filter_is_reported_instead_of_writing_an_unqualified_step_tolerance() {
+    let mut s = model_fixture();
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    let id = tolerance_on(&mut s, plane, json!({"face": [40, 20, 30]}), "flatness", 0.020, &[]);
+    tolerance_on(&mut s, plane, json!({"face": [40, 20, 0]}), "flatness", 0.020, &[]);
+    let filters = flatness_filters("feature", json!([{"mm": 0.8}]));
+    run(&mut s, "annotation.frame.edit", json!({"frame": id, "set": {"filters": filters}}));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("filtered.step");
+    let out = run(&mut s, "file.export_step", json!({"path": path, "pmi": true}));
+    assert_eq!(out["pmi"]["tolerances"], 1, "{out}");
+    let why = out["pmi"]["not_written"][0].as_str().unwrap();
+    assert!(why.contains(&format!("frame {id} ")) && why.contains("filter"), "{why}");
+    assert_eq!(std::fs::read_to_string(path).unwrap().matches("FLATNESS_TOLERANCE(").count(), 1);
+}
+
 /// The box's top, 80 by 40 at z 30, twisted: 0.08 s t up at the shares s and t of its sides. Its
 /// corners are at 0, 0, 0 and 0.08. Level with A, the bottom, they need 0.08. Free to lean by 0.04
 /// along each side, the zone leaves 0.08 (s - 1/2)(t - 1/2) of the twist, ±0.02 at the most, times

@@ -35,6 +35,7 @@ pub(super) fn items(s: &Session, component: Option<u64>) -> Result<Vec<ItemResul
                 sketch: Some(d.sketch),
                 component: d.component,
                 record: json(&d.dimension)?,
+                inspection: None,
                 text: d.dimension.kind.value().map(|value| dimension_text(&d.dimension, value, scale)),
                 references: faces
                     .into_iter()
