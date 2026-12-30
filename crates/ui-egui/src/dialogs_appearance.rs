@@ -6,10 +6,10 @@
 use crate::dialogs::tool_body::ToolBody;
 use crate::tool_form::{Accessory, Content, Field, Numeric, Swatch};
 use serde_json::{Value, json};
-use solidcraft_engine::Sel;
 use solidcraft_engine::doc::emissive::Emissive;
 use solidcraft_engine::doc::pbr_appearance::PbrParameters;
 use solidcraft_engine::doc::{Document, ModelState};
+use solidcraft_engine::{Sel, StepId};
 use std::sync::{Arc, Weak};
 
 use crate::SolveApp;
@@ -252,9 +252,11 @@ pub struct Ap {
     pub remove_override: bool,
     /// The last successful immediate Apply/drop, so OK does not duplicate its undo step.
     pub applied: Option<Value>,
-    /// `applied` came from a live preview (a swatch or colour change): the next change replaces it
+    /// The undo step of the live preview (a swatch or colour change): the next change replaces it
     /// and Cancel takes it back, so OK leaves one undo step.
-    pub live: bool,
+    pub live: Option<StepId>,
+    /// An earlier preview stays: other edits followed it, so it can no longer be taken back alone.
+    kept: bool,
     /// What the last drop or Apply did.
     pub note: Option<String>,
     /// The "In This Design" list, kept until the document or its evaluated bodies are replaced.
@@ -310,7 +312,8 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
                 component: None,
                 remove_override: false,
                 applied: None,
-                live: false,
+                live: None,
+                kept: false,
                 note: None,
                 used: None,
             }),
@@ -557,25 +560,38 @@ fn look_state(k: &Ap) -> LookState {
 /// first, so the whole dialog is one undo step.
 fn live_apply(app: &mut SolveApp, k: &mut Ap, picked: &[Sel]) {
     let Some(p) = selected_params(k, picked) else { return };
-    if k.live {
-        let _ = app.run("edit.undo", json!({}));
-        k.live = false;
+    if k.live.is_some() {
+        take_back(app, k);
         k.applied = None;
     }
+    let newest = app.session.undo.last().map(|step| step.id);
     k.note = Some(match app.run("appearance.assign", p.clone()) {
         Ok(_) => {
             k.applied = Some(p);
-            k.live = true;
+            // An assignment that changed nothing makes no step: there is nothing to take back.
+            k.live = app.session.undo.last().map(|step| step.id).filter(|id| Some(*id) != newest);
             "Appearance applied".into()
         }
         Err(e) => e,
     });
 }
 
+/// Undo the live preview when its step is still the newest. Undone already, there is nothing to
+/// take back; with other edits after it, Undo would take back the last of those instead.
+fn take_back(app: &mut SolveApp, k: &mut Ap) {
+    let Some(preview) = k.live.take() else { return };
+    if app.session.undo.last().is_some_and(|step| step.id == preview) {
+        let _ = app.run("edit.undo", json!({}));
+    } else if app.session.undo.iter().any(|step| step.id == preview) {
+        k.kept = true;
+    }
+}
+
 /// Cancel: takes back the live preview.
 pub fn cancelled(app: &mut SolveApp, k: &mut Ap) {
-    if std::mem::take(&mut k.live) {
-        let _ = app.run("edit.undo", json!({}));
+    take_back(app, k);
+    if std::mem::take(&mut k.kept) {
+        app.set_status(tr!(app, "appearance.preview_kept").to_owned(), false);
     }
 }
 
@@ -694,13 +710,13 @@ pub(crate) fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Ap, inp
         if apply && let Some(p) = selected_params(k, &picked) {
             k.remove_override = false;
             if k.applied.as_ref() == Some(&p) {
-                k.live = false;
+                k.live = None;
                 k.note = Some("Appearance applied".into());
             } else {
                 k.note = Some(match app.run("appearance.assign", p.clone()) {
                     Ok(_) => {
                         k.applied = Some(p);
-                        k.live = false;
+                        k.live = None;
                         "Appearance applied".into()
                     }
                     Err(e) => e,
@@ -712,7 +728,7 @@ pub(crate) fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Ap, inp
                 Ok(_) => {
                     k.remove_override = true;
                     k.applied = None;
-                    k.live = false;
+                    k.live = None;
                     "Inherited appearance restored".into()
                 }
                 Err(e) => e,
@@ -805,7 +821,7 @@ pub(crate) fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Ap, inp
             k.note = Some(match app.run("appearance.assign", p.clone()) {
                 Ok(_) => {
                     k.applied = Some(p);
-                    k.live = false;
+                    k.live = None;
                     format!("{} on {}", look.name, target_names(&targets))
                 }
                 Err(e) => e,
@@ -1440,6 +1456,42 @@ mod tests {
                 } else {
                     assert_eq!(h.app.session.undo.len(), before + 1, "OK adds no second step");
                 }
+            }
+        }
+    }
+
+    /// Cancel takes back the preview and nothing else: not an edit made while the window was
+    /// open, nor, once the preview is undone, the step before it.
+    #[test]
+    fn cancel_takes_back_only_the_preview_not_a_later_edit_or_undo() {
+        for what in ["a later edit", "undo"] {
+            let mut h = crate::scenario::Harness::new();
+            h.call("ui.resize", json!({"width":1600,"height":1400}));
+            h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
+            h.app.session.selection = vec![Sel::Body { name: "Body1".into() }];
+            let before = h.app.session.undo.len();
+            h.app.start("appearance.assign");
+            h.frames(3);
+            let Kind::Appearance(k) = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("appearance editor") };
+            k.search = "starter.metal.gold-warm".into();
+            h.frames(3);
+            h.step(&json!({"click":{"handle":"appearance:preset:starter.metal.gold-warm"}})).unwrap();
+            assert_eq!(h.app.session.undo.len(), before + 1, "{what}: the preview is one step");
+            if what == "undo" {
+                h.app.run("edit.undo", json!({})).unwrap();
+            } else {
+                h.app.run("parameters.add", json!({"name":"w","expression":"5 mm"})).unwrap();
+            }
+            h.step(&json!({"click":{"handle":"dialog:cancel"}})).unwrap();
+            assert!(h.app.dialog.is_none());
+            assert_eq!(h.app.session.doc.features.len(), 1, "{what}: the box stays");
+            if what == "undo" {
+                assert_eq!(h.app.session.undo.len(), before);
+                assert!(h.app.session.doc.appearances.bodies.is_empty());
+            } else {
+                assert_eq!(h.app.session.doc.params.len(), 1, "the parameter added later stays");
+                assert_eq!(h.app.session.undo.len(), before + 2);
+                assert!(h.app.session.doc.appearances.bodies.contains_key("Body1"), "the preview under it stays");
             }
         }
     }
