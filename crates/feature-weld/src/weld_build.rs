@@ -2271,7 +2271,8 @@ fn build_any(settings: &WeldSettings, parts: &[(&str, &Body)], task: Option<&Wel
             if one_foot::on_whole_joint(s) {
                 one_foot::only_clicked(&other, parts, &mut far)?;
             }
-            Ok(far)
+            // (its bead wholly inside another part, as [`build_weld`] refuses a weld alone)
+            if far.bodies.is_empty() { Err(NO_METAL) } else { Ok(far) }
         });
         let mut far = other_side::behind_only(&other, parts, far);
         // (its lengths on past a notch, as those of a weld of one side)

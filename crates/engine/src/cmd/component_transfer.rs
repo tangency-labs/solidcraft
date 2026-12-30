@@ -147,6 +147,7 @@ fn beads_follow(scratch: &mut Session, features: &mut Vec<u64>, cmd: &str) -> Re
     let beads = crate::cmd::weld::bodies_to_follow(scratch)?;
     let frames = unique_frames(scratch, cmd)?;
     for (bead, component) in beads {
+        let bead = Named { given: bead.clone(), own: bead, at: None };
         features.push(transfer(scratch, &bead, component, &frames, cmd)?);
     }
     Ok(())

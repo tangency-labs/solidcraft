@@ -311,7 +311,16 @@ fn runs_closed(s: &Session, settings: &WeldSettings) -> bool {
     if settings.path.is_some() {
         return matches!(settings.weld_type.as_str(), "fillet" | "butt" | "edge") && solidcraft_doc::weld_path::float_closes(settings, &state);
     }
-    settings.picks.values().any(|group| !group.is_empty()) && crate::weld_beads::weld_runs_closed(settings, &state)
+    let closed = |told: &[WeldNotice]| crate::weld_beads::weld_runs_closed(settings, &state, told);
+    if !settings.picks.values().any(|group| !group.is_empty()) || !closed(&[]) {
+        return false;
+    }
+    // (edges picked all the way round are not all around where one of them gets no bead: its build tells)
+    let parts: Vec<(&str, &solidcraft_doc::kernel::Body)> = state.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
+    if !solidcraft_doc::weld_build::fillet_picks_closed(settings, &parts) {
+        return true;
+    }
+    solidcraft_doc::weld_build::build_weld(settings, &parts).map_or(true, |built| closed(&built.notices))
 }
 
 /// Weld Like This (#24180 W61): a new weld at `picks` or along `path` with the settings of weld
@@ -1166,7 +1175,8 @@ fn add(
     // a stud over one of another weld is left out and told, and the others are laid, as within one weld (w831)
     if settings.weld_type == "stud"
         && let Some(laid) = built.laid()
-        && let Some((mut left, told)) = s.studs_left(&settings, laid.clone(), &state)
+        && let Some(again) = built.laid()
+        && let Some((mut left, told)) = s.studs_left(&settings, again, &state)
     {
         let (beads, _, notices) = crate::weld_beads::build_saving_start(&mut left, &state).map_err(|why| bad(cmd, s.weld_text(&why)))?;
         // (a click that stands for another stud too: that one is the user's to take out)

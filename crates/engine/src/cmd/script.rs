@@ -685,7 +685,7 @@ script_fields! {
         param_name_log, remade_log, newer_file, container_generator, weld_touches, beads_rebuilt, kernel, next_id, reserved_body_names, first_box_picks, deleted_feature_names,
         copied_bodies, next_component_color_index, linked_bodies_left_out, plugin_data_omissions,
         // Additional weld and review records.
-        weld_bodies, weld_sequence, markup_images,
+        weld_bodies, weld_sequence, weld_parts, weld_procedures, markup_images,
     ],
 }
 script_fields! {

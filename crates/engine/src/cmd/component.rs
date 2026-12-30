@@ -1408,7 +1408,11 @@ pub(super) fn copy_occurrence(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(a) = apart.first() {
         let (occurrence, component) = (super::features::PlacedApart::now(&apart, id), a.said.component);
         let independent = apart.into_iter().map(|a| a.said).collect();
-        return reply(CopyResult { occurrence, component, independent, param_warnings: Vec::new() });
+        // The welds inside it come along to the copy of its own too.
+        let to = [s.doc.first_path(parent), vec![occurrence]].concat();
+        let bodies = super::weld_along::copied_bodies(s, &[(from, to)], None);
+        let along = super::weld_along::carry(s, &bodies);
+        return reply(CopyResult { occurrence, component, welds: along.welds, weld_notes: along.notes, independent, param_warnings: Vec::new() });
     }
     let to = [s.doc.first_path(parent), vec![id]].concat();
     // The parts and folders hidden inside the source placement are hidden in the copy (#37526).
