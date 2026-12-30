@@ -496,7 +496,12 @@ fn scoped_update_links_asks_only_for_its_components_host() {
     crate::network_prompt::update_links_for(&mut h.app, Some(vec![ids[0]]));
     assert_eq!(
         h.app.network_prompt,
-        Some(NetworkPrompt { hosts: vec!["selected.example".into()], then: Then::UpdateLinks(Some(vec![ids[0]])), design: h.app.session.uid })
+        Some(NetworkPrompt {
+            hosts: vec!["selected.example".into()],
+            then: Then::UpdateLinks(Some(vec![ids[0]])),
+            design: h.app.session.uid,
+            scope: None
+        })
     );
     assert!(h.app.file_load.idle());
     answer(&mut h.app, Answer::Once);
@@ -515,7 +520,8 @@ fn a_pending_network_question_does_nothing_after_its_design_is_replaced() {
     use crate::network_prompt::{Answer, NetworkPrompt, Then, answer};
     let mut h = crate::scenario::Harness::new();
     let asked_for = h.app.session.uid;
-    h.app.network_prompt = Some(NetworkPrompt { hosts: vec!["selected.example".into()], then: Then::UpdateLinks(Some(vec![1])), design: asked_for });
+    h.app.network_prompt =
+        Some(NetworkPrompt { hosts: vec!["selected.example".into()], then: Then::UpdateLinks(Some(vec![1])), design: asked_for, scope: None });
     let active = h.app.docs.active;
     crate::documents::close(&mut h.app, active, true);
     h.settle();
@@ -523,7 +529,8 @@ fn a_pending_network_question_does_nothing_after_its_design_is_replaced() {
     answer(&mut h.app, Answer::Once);
     assert!(h.app.file_load.idle(), "nothing runs for the replaced design");
     assert_eq!(h.app.network_prompt, None);
-    h.app.network_prompt = Some(NetworkPrompt { hosts: vec!["selected.example".into()], then: Then::UpdateLinks(None), design: asked_for });
+    h.app.network_prompt =
+        Some(NetworkPrompt { hosts: vec!["selected.example".into()], then: Then::UpdateLinks(None), design: asked_for, scope: None });
     h.frames(2);
     assert_eq!(h.app.network_prompt, None, "the window drops a question for another design");
 }
@@ -570,7 +577,7 @@ fn update_links_and_open_linked_design_ask_before_a_network_location() {
     // Update Links asks, naming the server, and Cancel reads nothing.
     let assembly = h.app.session.doc.clone();
     h.app.start("component.update_links");
-    let asked = Some(NetworkPrompt { hosts: vec!["evil.example".into()], then: Then::UpdateLinks(None), design: h.app.session.uid });
+    let asked = Some(NetworkPrompt { hosts: vec!["evil.example".into()], then: Then::UpdateLinks(None), design: h.app.session.uid, scope: None });
     assert_eq!(h.app.network_prompt, asked);
     assert!(h.app.file_load.idle(), "nothing is read while it asks");
     h.frames(2);
@@ -614,8 +621,12 @@ fn switching_designs_drops_a_pending_network_question() {
     crate::documents::new_tab(&mut h.app);
     h.settle();
     assert_eq!(h.app.docs.active, 1, "a second design is open");
-    h.app.network_prompt =
-        Some(NetworkPrompt { hosts: vec!["selected.example".into()], then: Then::UpdateLinks(Some(vec![1])), design: h.app.session.uid });
+    h.app.network_prompt = Some(NetworkPrompt {
+        hosts: vec!["selected.example".into()],
+        then: Then::UpdateLinks(Some(vec![1])),
+        design: h.app.session.uid,
+        scope: None,
+    });
     crate::documents::switch(&mut h.app, 0);
     assert_eq!(h.app.docs.active, 0);
     assert_eq!(h.app.network_prompt, None);
@@ -650,7 +661,7 @@ fn reloading_a_point_cloud_on_a_network_location_asks_first() {
     reload_cloud(&mut h.app, id, crafted);
     assert_eq!(
         h.app.network_prompt,
-        Some(NetworkPrompt { hosts: vec!["evil.example".into()], then: Then::ReloadCloud(id), design: h.app.session.uid })
+        Some(NetworkPrompt { hosts: vec!["evil.example".into()], then: Then::ReloadCloud(id), design: h.app.session.uid, scope: None })
     );
     assert!(h.app.file_load.idle(), "nothing is read while it asks");
     answer(&mut h.app, Answer::Cancel);

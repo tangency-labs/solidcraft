@@ -2,14 +2,14 @@
 //! `\\host\share`, named so or reached through a link on this one. On Windows, reading such a
 //! file, or only asking whether it exists, connects to that computer and may send it the user's
 //! Windows sign-in, so the engine refuses those paths until the server is allowed
-//! (`vfs::design_path_refusal`). Update Links, Open Linked Design and Reload from file ask first, naming the server: Allow once, Always allow this server
-//! (Preferences › Design), or Cancel.
+//! (`vfs::design_path_refusal`). Update Links, Open Linked Design and Reload from file ask first,
+//! naming the server: Allow once, Always allow this server (Preferences › Design), or Cancel.
 //!
 //! Only these user actions ask. Commands run programmatically or by an agent never prompt: they
 //! get the engine's error, and `component.links` reports such a link's `found` as unknown.
 
 use serde_json::Value;
-use solidcraft_engine::io::vfs::{Remote, design_path_refusal};
+use solidcraft_engine::io::vfs::{PathScope, Remote, current_scope, design_path_refusal, scoped};
 
 use crate::SolveApp;
 use crate::ui_kit;
@@ -38,6 +38,8 @@ pub struct NetworkPrompt {
     /// question left waiting while another design takes the window (a tab switch, closing the last
     /// design, an open that replaces a blank one) does nothing.
     pub design: u64,
+    /// The folders of the caller that asked for it, which hold for the action after the answer too.
+    pub scope: Option<PathScope>,
 }
 
 /// The answer.
@@ -76,6 +78,8 @@ struct Looking {
     worker: crate::starting::Worker<Vec<String>>,
     then: Then,
     design: u64,
+    /// The folders of the caller, which hold for the action after the look too.
+    scope: Option<PathScope>,
 }
 
 /// Run `then` when every server `paths` lead to is allowed; ask first when one is not.
@@ -114,7 +118,7 @@ fn start_look(app: &mut SolveApp, look: impl FnOnce() -> Vec<String> + Send + 's
         Poll::Done(found) => found_hosts(app, found, then),
         Poll::Running => {
             app.set_localized_status(tr!(app, "network.looking").into(), false);
-            app.network_look.running = Some(Looking { worker, then, design: app.session.uid });
+            app.network_look.running = Some(Looking { worker, then, design: app.session.uid, scope: current_scope() });
         }
         Poll::Failed => app.set_localized_status(tr!(app, "network.look_failed").into(), true),
     }
@@ -125,8 +129,20 @@ fn found_hosts(app: &mut SolveApp, hosts: Vec<String>, then: Then) {
     if hosts.is_empty() {
         run(app, Vec::new(), then);
     } else {
-        app.network_prompt = Some(NetworkPrompt { hosts, then, design: app.session.uid });
+        app.network_prompt = Some(NetworkPrompt { hosts, then, design: app.session.uid, scope: current_scope() });
     }
+}
+
+/// Do `f` with file access confined to the folders of the caller an action waited for.
+fn within<T>(scope: Option<PathScope>, f: impl FnOnce() -> T) -> T {
+    if scope.is_some() { scoped(scope, f) } else { f() }
+}
+
+/// Each frame, clean view or not: go on with what waited for a look.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
+    app.network_look.window.get_or_insert_with(|| ctx.clone());
+    take_look(app);
 }
 
 /// Go on with an action once the servers it needs are known. It waits behind a question that is
@@ -139,7 +155,7 @@ fn take_look(app: &mut SolveApp) {
     }
     let Some(look) = app.network_look.running.take().filter(|look| look.design == app.session.uid) else { return };
     match look.worker.poll() {
-        Poll::Done(found) => found_hosts(app, found, look.then),
+        Poll::Done(found) => within(look.scope, || found_hosts(app, found, look.then)),
         Poll::Running => app.network_look.running = Some(look),
         Poll::Failed => app.set_localized_status(tr!(app, "network.look_failed").into(), true),
     }
@@ -166,8 +182,12 @@ pub(crate) fn open_linked(app: &mut SolveApp, link: &Value) {
     if link["found"].is_null() {
         match link["host"].as_str() {
             Some(host) => {
-                app.network_prompt =
-                    Some(NetworkPrompt { hosts: vec![host.to_string()], then: Then::OpenLinked(file.to_string()), design: app.session.uid })
+                app.network_prompt = Some(NetworkPrompt {
+                    hosts: vec![host.to_string()],
+                    then: Then::OpenLinked(file.to_string()),
+                    design: app.session.uid,
+                    scope: current_scope(),
+                })
             }
             None => {
                 app.set_localized_status(format!("{file}: {}", crate::i18n::tr_diagnostic(link["reason"].as_str().unwrap_or("not a file"))), true)
@@ -233,13 +253,13 @@ fn run(app: &mut SolveApp, hosts: Vec<String>, then: Then) {
 
 /// Act on the answer to the waiting question.
 pub fn answer(app: &mut SolveApp, answer: Answer) {
-    let Some(NetworkPrompt { hosts, then, design }) = app.network_prompt.take() else { return };
+    let Some(NetworkPrompt { hosts, then, design, scope }) = app.network_prompt.take() else { return };
     if design != app.session.uid {
         return;
     }
     match answer {
         Answer::Cancel => {}
-        Answer::Once => run(app, hosts, then),
+        Answer::Once => within(scope, || run(app, hosts, then)),
         Answer::Always => {
             for host in &hosts {
                 if !app.preferences.network_hosts.iter().any(|h| h.eq_ignore_ascii_case(host)) {
@@ -247,18 +267,13 @@ pub fn answer(app: &mut SolveApp, answer: Answer) {
                 }
             }
             crate::prefs::apply_network(&app.preferences);
-            run(app, hosts, then)
+            within(scope, || run(app, hosts, then))
         }
     }
 }
 
 /// The question, when one is waiting.
 pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        app.network_look.window.get_or_insert_with(|| ctx.clone());
-        take_look(app);
-    }
     let Some(prompt) = app.network_prompt.as_ref() else { return };
     if prompt.design != app.session.uid {
         app.network_prompt = None;
@@ -362,7 +377,10 @@ mod tests {
         update_links(&mut app);
         assert_eq!(link_queries.load(std::sync::atomic::Ordering::Relaxed), 0, "update_links must not execute component.links");
         assert_eq!(file_calls(), calls_before, "update_links must make zero VFS calls");
-        assert_eq!(app.network_prompt, Some(NetworkPrompt { hosts: from_command, then: Then::UpdateLinks(None), design: app.session.uid }));
+        assert_eq!(
+            app.network_prompt,
+            Some(NetworkPrompt { hosts: from_command, then: Then::UpdateLinks(None), design: app.session.uid, scope: None })
+        );
 
         // Allowing one host removes only that host, case-insensitively, and a design opened from
         // a host allows links on its own host without prompting.
@@ -401,7 +419,8 @@ mod tests {
 
         let go_on = slow(&mut app);
         assert_eq!(app.status.as_ref().map(|s| s.0.clone()), Some(tr!(app, "network.looking").to_string()));
-        let first = NetworkPrompt { hosts: vec!["first.example".into()], then: Then::OpenLinked("x.sc".into()), design: app.session.uid };
+        let first =
+            NetworkPrompt { hosts: vec!["first.example".into()], then: Then::OpenLinked("x.sc".into()), design: app.session.uid, scope: None };
         app.network_prompt = Some(first.clone());
         while wakes.try_recv().is_ok() {}
         go_on.send(()).unwrap();
@@ -410,13 +429,71 @@ mod tests {
         assert_eq!(app.network_prompt, Some(first), "the open question stays");
         answer(&mut app, Answer::Cancel);
         take_look(&mut app);
-        let second = NetworkPrompt { hosts: vec!["second.example".into()], then: Then::UpdateLinks(None), design: app.session.uid };
+        let second = NetworkPrompt { hosts: vec!["second.example".into()], then: Then::UpdateLinks(None), design: app.session.uid, scope: None };
         assert_eq!(app.network_prompt.take(), Some(second), "then the other server is asked about");
 
         let _go_on = slow(&mut app);
         app.session = Session::default();
         take_look(&mut app);
         assert!(app.network_prompt.is_none() && app.network_look.running.is_none(), "another design: dropped");
+    }
+
+    /// Folders a caller is held to hold for its action too when that waits, for a look or for the
+    /// answer to a question.
+    #[test]
+    fn an_action_that_waits_keeps_its_callers_folders() {
+        let dir = solidcraft_engine::io::vfs::temp_dir();
+        let scope = PathScope::new([dir]);
+        for found in [Vec::new(), vec!["server.example".to_string()]] {
+            let mut app = SolveApp::new(Session::default(), Default::default());
+            let (go_on, held) = std::sync::mpsc::channel::<()>();
+            let (asks, look) = (!found.is_empty(), move || {
+                let _ = held.recv();
+                found
+            });
+            scoped(Some(scope.clone()), || assert!(start_look(&mut app, look, Then::UpdateLinks(None))));
+            assert!(app.network_look.running.is_some() && app.file_load.idle(), "still looking");
+            go_on.send(()).unwrap();
+            let began = std::time::Instant::now();
+            while app.network_look.running.is_some() {
+                assert!(began.elapsed() < std::time::Duration::from_secs(60), "the look for servers went on");
+                take_look(&mut app);
+            }
+            assert_eq!(app.network_prompt.is_some(), asks);
+            if asks {
+                answer(&mut app, Answer::Once);
+            }
+            assert_eq!(app.file_load.current_request().expect("the links are read").scope, Some(scope.clone()), "asked: {asks}");
+            assert!(current_scope().is_none());
+            app.file_load.cancel();
+        }
+    }
+
+    /// Clean view goes on after a look too, and shows its question.
+    #[test]
+    fn a_look_goes_on_in_clean_view() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("tab.window.clean", json!({"window": 0, "on": true})).unwrap();
+        let (go_on, held) = std::sync::mpsc::channel::<()>();
+        let look = move || {
+            let _ = held.recv();
+            vec!["server.example".to_string()]
+        };
+        assert!(start_look(&mut h.app, look, Then::UpdateLinks(None)));
+        h.frames(2);
+        assert!(h.app.network_prompt.is_none() && h.app.network_look.running.is_some(), "still looking");
+        go_on.send(()).unwrap();
+        let began = std::time::Instant::now();
+        while h.app.network_look.running.is_some() {
+            assert!(began.elapsed() < std::time::Duration::from_secs(60), "the look for servers went on");
+            h.frame();
+        }
+        h.frames(2);
+        assert!(crate::view_windows::is_clean(&h.app));
+        assert!(h.widget("Allow once").is_some(), "the question is shown");
+        h.step(&json!({"key": "Escape"})).unwrap();
+        assert!(h.app.network_prompt.is_none() && crate::view_windows::is_clean(&h.app), "Escape answers the question only");
     }
 
     /// Two files behind one link to a server, and one named on it, are one question; a design
@@ -445,7 +522,7 @@ mod tests {
             assert!(began.elapsed() < std::time::Duration::from_secs(60), "the look for servers went on");
             take_look(&mut app);
         }
-        let asked = NetworkPrompt { hosts: vec!["files.invalid".into()], then: Then::UpdateLinks(None), design: app.session.uid };
+        let asked = NetworkPrompt { hosts: vec!["files.invalid".into()], then: Then::UpdateLinks(None), design: app.session.uid, scope: None };
         assert_eq!(app.network_prompt, Some(asked));
         assert!(app.file_load.idle(), "nothing is read while it asks");
         let paths: Vec<String> = app.session.doc.links.values().map(|l| l.path.clone()).collect();

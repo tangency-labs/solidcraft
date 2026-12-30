@@ -3751,7 +3751,7 @@ impl SolveApp {
     /// ([`linked_source::insert_design_options`]).
     pub(crate) fn insert_design_async(&mut self, path: &str, note: Option<String>, options: &[(&str, bool)]) {
         let mut request = file_load::Request::new(path, file_load::Kind::InsertDesign);
-        request.allow_hosts = solidcraft_engine::io::vfs::network_host(path).into_iter().collect();
+        request.picked = true;
         request.note = note;
         request.choose_configuration = true;
         request.tab = Some(self.docs.active_tab());
@@ -6841,6 +6841,8 @@ impl SolveApp {
         render_workspace::tick(self, ctx);
         parts_library::tick(self, ctx);
         file_load::tick(self, ctx);
+        #[cfg(not(target_arch = "wasm32"))]
+        network_prompt::tick(self, ctx);
         dialogs_insert_drawing::tick(self);
         save_job::tick(self, false);
         also_export::tick(self, ctx);
@@ -7438,6 +7440,7 @@ impl SolveApp {
                 dialogs::poll_apply(self, ui.ctx());
             }
             insert_design_options::show(self, ui.ctx());
+            network_prompt::show(self, ui.ctx());
             // Quitting waits for an export, then for its answer, clean view or not. The operations
             // panel is in the clean view too; the card is there for when it can't show the export.
             if self.quit_waits_for_export() {
