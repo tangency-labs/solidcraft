@@ -445,6 +445,8 @@ pub enum RenameWhat {
     Bodies(Vec<String>),
     Feature(u64),
     Component(u64),
+    /// One placement, whose row shows a name of its own (#33891).
+    Occurrence(u64),
     Group(solidcraft_engine::doc::ids::ObjectId),
     TimelineGroup(solidcraft_engine::doc::ids::ObjectId),
     Canvas(solidcraft_engine::doc::ids::ObjectId),
@@ -657,7 +659,8 @@ fn show_all_item(app: &SolveApp) -> Item {
         || !vis.hidden_weld_symbols.is_empty()
         || !vis.hidden_routes.is_empty();
     let key = crate::keymap::display_for(app, "browser.show_all").unwrap_or_default();
-    act("ui.showAll", "Show All", "eye").key(&key).on(anything_hidden)
+    // Even if the last item has been shown by hand, Show All still ends the swap.
+    act("ui.showAll", "Show All", "eye").key(&key).on(anything_hidden || vis.swapped)
 }
 
 /// The empty-space menus' Exit Isolation: the same Unisolate as the toggled Isolate entry on the
@@ -1474,6 +1477,11 @@ fn drawing_items(app: &SolveApp) -> Vec<Item> {
     }
     if !chosen.is_empty() {
         v.push(act("ui.delete", "Delete", "delete").key("Del"));
+        v.push(Item::sep());
+    }
+    // Everything under the right-click, for what lies beneath something else (#37120).
+    if app.menu.over_geometry {
+        v.push(act("ui.selectOther", "Select Other…", "select"));
         v.push(Item::sep());
     }
     if drawing.is_some() {
@@ -2554,6 +2562,17 @@ fn occurrence_items(app: &SolveApp, path: &[u64]) -> Vec<Item> {
     });
     if app.session.selection.iter().any(|s| matches!(s, Sel::Occurrence { path: p } if p.as_slice() == path)) {
         delete_selected(app, &mut entries);
+    }
+    // Rename edits the name this row shows. Where that is the placement's own, the component's name
+    // shows nowhere in the row, so it has a row of the menu to itself (#33891).
+    if app.session.occurrence_has_own_name(placement.occurrence) {
+        each_item(&mut entries, &mut |item: &mut Item| {
+            if let Some(i) = item.children.iter().position(|c| c.id == "ui.rename") {
+                item.children[i].params = Some(json!({ "occurrence": placement.occurrence }));
+                let component = act("ui.rename", solidcraft_ui_text::tr_command("component.rename", "Rename Component"), "rename");
+                item.children.insert(i + 1, component.with(json!({ "component": placement.component })));
+            }
+        });
     }
     if let Some(entry) = entries.iter_mut().find(|item| item.id == "ui.opacity") {
         *entry = crate::opacity_menu::menu(app, &crate::opacity_menu::Targets::paths(crate::browser::selected_occurrence_paths(app, path)));
@@ -3983,7 +4002,7 @@ pub fn rename_selection(app: &mut SolveApp, at: Pos2) -> bool {
         ),
         ([Sel::Feature { id }], [], []) => RenameWhat::Feature(*id),
         ([Sel::Occurrence { path }], [], []) => match app.session.occurrence_placement(path) {
-            Ok(p) => RenameWhat::Component(p.component),
+            Ok(p) => placement_rename(app, p.component, p.occurrence),
             Err(_) => return false,
         },
         ([Sel::Plane { name, feature } | Sel::Axis { name, feature } | Sel::ConstructionPoint { name, feature }], [], []) => {
@@ -4000,6 +4019,13 @@ pub fn rename_selection(app: &mut SolveApp, at: Pos2) -> bool {
     true
 }
 
+/// What renaming the row of placement `occurrence` of `component` changes: the name the row
+/// shows. That is the placement's own where it has one, as an import gives it, and otherwise the
+/// component's, which `Block:2` follows (#33891).
+pub(crate) fn placement_rename(app: &SolveApp, component: u64, occurrence: u64) -> RenameWhat {
+    if app.session.occurrence_has_own_name(occurrence) { RenameWhat::Occurrence(occurrence) } else { RenameWhat::Component(component) }
+}
+
 pub fn start_rename(app: &mut SolveApp, what: RenameWhat, at: Pos2) {
     let doc = &app.session.doc;
     let text = match &what {
@@ -4008,6 +4034,7 @@ pub fn start_rename(app: &mut SolveApp, what: RenameWhat, at: Pos2) {
         RenameWhat::Feature(f) => doc.feature(*f).map(|f| f.name.clone()).unwrap_or_default(),
         RenameWhat::Component(0) => doc.name.clone(),
         RenameWhat::Component(c) => doc.components.iter().find(|x| x.id == *c).map(|x| x.name.clone()).unwrap_or_default(),
+        RenameWhat::Occurrence(o) => doc.occurrences.iter().find(|x| x.id == *o).map(|x| x.name.clone()).unwrap_or_default(),
         RenameWhat::Group(g) => crate::browser::group_name(app, *g).unwrap_or_default(),
         RenameWhat::TimelineGroup(g) => doc.timeline_groups.iter().find(|group| group.id == *g).map(|group| group.name.clone()).unwrap_or_default(),
         RenameWhat::Canvas(c) => doc.canvases.iter().find(|x| x.id == *c).map(|x| x.name.clone()).unwrap_or_default(),
@@ -4051,6 +4078,7 @@ pub(crate) fn commit_rename(app: &mut SolveApp, r: &Rename) -> Result<(), String
             let name = if taken(&name) { solidcraft_engine::doc::copy_name(&name, taken) } else { name };
             app.run("component.rename", json!({ "component": c, "name": name })).map(|_| ())
         }
+        RenameWhat::Occurrence(o) => app.run("occurrence.rename", json!({ "occurrence": o, "name": name })).map(|_| ()),
         RenameWhat::Group(g) => app.run("browser.rename_group", json!({ "group": g, "name": name })).map(|_| ()),
         RenameWhat::TimelineGroup(g) => app.run("timeline.rename_group", json!({ "group": g, "name": name })).map(|_| ()),
         RenameWhat::Canvas(c) => app.run("canvas.edit", json!({ "canvas": c, "name": name })).map(|_| ()),
@@ -4134,26 +4162,48 @@ pub fn open(app: &mut SolveApp, at: Pos2, held: crate::tool_modifiers::Held) {
         return;
     }
     if crate::drawing_workspace::active(app) {
-        let under = crate::drawing_sheet_page::hovered(app);
+        use crate::drawing_sheet_page::{Under, auto_marks};
+        // A parts list lies over the marks: the menu is the list's there.
+        let list = crate::drawing_sheet_page::parts_list_under(app);
+        let all = crate::drawing_sheet_page::everything_under(app, at);
+        // What Select Other chose here before stays what the menu is about (#37120). Otherwise an
+        // automatic centre mark or line under the pointer is picked on its own: the menu is its. Its
+        // ends reach past the view, so it is looked for off the view too, as a click does.
+        let (mark, chosen) = match crate::drawing_sheet_page::chosen_from(app, &all) {
+            Some(Under::AutoMark(which)) => (auto_marks::find(app, &which), None),
+            Some(Under::Object(object)) => (None, Some(object)),
+            None => match all.first() {
+                Some(Under::AutoMark(which)) if list.is_none() && !crate::drawing_sheet_page::over_placed(app) => {
+                    (auto_marks::find(app, which), None)
+                }
+                _ => (None, None),
+            },
+        };
+        let list = list.filter(|list| chosen.is_none_or(|object| object == *list));
+        let chosen =
+            chosen.and_then(|id| app.session.selection.iter().find(|sel| matches!(sel, Sel::Drawing { object, .. } if *object == id)).cloned());
+        let under = chosen.or_else(|| crate::drawing_sheet_page::hovered(app));
         // Over a view on the sheet, the model line under the cursor (Hide in This View, #22107).
         let over_view = match &under {
             Some(Sel::Drawing { object, .. }) => app.session.drawing("drawing.inspect").is_ok_and(|drawing| drawing.view(*object).is_some()),
             _ => false,
         };
-        // A parts list lies over the marks: the menu is the list's there.
-        let list = crate::drawing_sheet_page::parts_list_under(app);
-        // An automatic centre mark or line under the pointer is picked on its own: the menu is its.
-        // Its ends reach past the view, so it is looked for off the view too, as a click does.
-        let mark = if list.is_none() { crate::drawing_sheet_page::auto_mark_under(app, at) } else { None };
         let line = if over_view && mark.is_none() { crate::drawing_sheet_page::line_under(app, at) } else { None };
         let cell = title_cell_under(app, at);
+        let before = app.session.selection.clone();
+        let picks = mark.as_ref().is_some_and(|mark| !auto_marks::is_picked(app, &auto_marks::Which::of(mark)));
         if let Some(mark) = &mark {
-            crate::drawing_sheet_page::auto_marks::pick(app, mark.clone());
+            auto_marks::pick(app, mark.clone());
         }
         open_on_sheet(app, at, held, if mark.is_some() { None } else { under });
+        // The mark took the selection's place: Select Other goes back to what was selected before.
+        if picks {
+            app.menu.picked = Some(MenuSelection { at, before, made: app.session.selection.clone(), ink_paths: Default::default() });
+        }
         app.menu.drawing_line = line;
         app.menu.auto_mark = mark;
         app.menu.parts_list = list;
+        app.menu.over_geometry = !all.is_empty();
         app.menu.title_cell = cell;
         return;
     }
@@ -4286,7 +4336,7 @@ struct MenuSelection {
     made: Vec<Sel>,
     ink_paths: crate::brush_3d::InkPickPaths,
     /// What was picked in the Browser, which the same right-click may let go.
-    in_browser: crate::browser::BrowserPicks,
+    in_browser: crate::browser::PicksUnderMenu,
 }
 
 /// [`open`] in the Drawing workspace: `under` is what the sheet page found under the pointer, or
@@ -4327,6 +4377,9 @@ pub(crate) fn restore_picked(app: &mut SolveApp, at: Pos2) {
     {
         app.viewport.ink_selected_paths.extend(picked.ink_paths);
         crate::browser::put_back_picks(app, picked.in_browser);
+        if app.menu.auto_mark.is_some() && crate::drawing_workspace::active(app) {
+            crate::drawing_sheet_page::auto_marks::clear(app);
+        }
     }
 }
 
@@ -4999,10 +5052,12 @@ mod tests {
         let swap = menu.iter().find(|i| i.id == "browser.swap_visibility").expect("Swap Shown and Hidden").clone();
         assert_eq!(swap.shortcut, crate::ui_kit::chord_label("Ctrl+Shift+B"));
         run_item(&mut h.app, &swap, Pos2::ZERO);
+        assert!(h.app.session.visibility.swapped);
         assert!(h.app.session.body_visible("A") && !h.app.session.body_visible("B"));
         assert!(h.app.origin_shown(), "the Origin the preference hid shows");
         // The key starts the same command: swapped back, exactly as before.
         h.app.start("browser.swap_visibility");
+        assert!(!h.app.session.visibility.swapped);
         assert!(!h.app.session.body_visible("A") && h.app.session.body_visible("B"));
         assert!(!h.app.origin_shown());
         h.app.start("browser.show_all");

@@ -4113,7 +4113,7 @@ pub(crate) fn place(app: &mut SolveApp, d: &mut Dialog) -> Result<(), String> {
                 Ok(()) => state.panel.testing.let_go(),
                 Err(why) => app.set_status(why, true),
             }
-            crate::agent_chat::merge_undo(&mut app.session.undo, &start_doc, &start, &label);
+            crate::undo_merge::merge_undo(&mut app.session.undo, &start_doc, &start, &label);
         }
         // (the "Welds made" list, as [`make_all`] fills it)
         let new: Vec<u64> = made.into_iter().filter(|id| !state.made.contains(id)).collect();

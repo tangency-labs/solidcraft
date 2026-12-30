@@ -589,15 +589,16 @@ pub(crate) fn take_picks(app: &mut SolveApp) -> BrowserPicks {
     }
 }
 
-/// Lets go of the canvases, joints, motion links and section picked in the Browser. They are no part of the
-/// selection, so a click that replaces the selection calls this too: Delete then takes what was
-/// clicked last, and only that. A picked component is left to the caller: the History bar follows it.
+/// Lets go of the canvases, joints, motion links, section and History folders picked. They are no
+/// part of the selection, so a click that replaces the selection calls this too: Delete then takes
+/// what was clicked last, and only that. A picked component is left to the caller: the History bar follows it.
 pub(crate) fn let_go_of_picks(app: &mut SolveApp) {
     let t = &mut app.tree;
     t.picked_canvases.clear();
     t.picked_joints.clear();
     t.picked_links.clear();
     t.picked_section = None;
+    t.picked_timeline_groups.clear();
 }
 
 /// Puts back the picks parked with the design now shown; picks parked with another session (the
@@ -3514,7 +3515,8 @@ fn occurrence_rows_inner(
         }
     }
     if rename_here {
-        start_inline_rename(app, crate::context_menu::RenameWhat::Component(placement.component), r.name_at());
+        let what = crate::context_menu::placement_rename(app, placement.component, placement.occurrence);
+        start_inline_rename(app, what, r.name_at());
     }
     inline_rename(app, rows.ui(), r.name_at(), &placement.label);
     if r.hovered {
@@ -3894,14 +3896,14 @@ fn origin_rows_at(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &
             acts.hover_plane = Some(name.clone());
         }
         if r.hovered && app.preferences.browser_hover_shows_origin {
-            acts.hover_origin = Some(name);
+            acts.hover_origin = Some(name.clone());
         }
         if r.clicked {
             if app.dialog.is_some() {
                 if let Some(x) = sel {
                     pick_from_browser(app, x, r.how.as_ref());
                 }
-            } else {
+            } else if !(r.double && icon == "plane" && crate::dialogs::sketch_on_double_click(app, &name)) {
                 let _ = click_select(app, r.how.as_ref(), sel);
             }
         }
@@ -4993,7 +4995,7 @@ pub(crate) fn set_picked_welds(app: &mut SolveApp, picked: Vec<u64>, last: u64) 
 
 /// What is picked in the Browser beside the view's selection, kept while the menu of a right-click
 /// that replaced it is open ([`browser_picks`], [`put_back_picks`]).
-pub(crate) struct BrowserPicks {
+pub(crate) struct PicksUnderMenu {
     components: Vec<u64>,
     canvases: Vec<ObjectId>,
     joints: Vec<u64>,
@@ -5005,8 +5007,8 @@ pub(crate) struct BrowserPicks {
     weld_symbol: bool,
 }
 
-pub(crate) fn browser_picks(app: &SolveApp) -> BrowserPicks {
-    BrowserPicks {
+pub(crate) fn browser_picks(app: &SolveApp) -> PicksUnderMenu {
+    PicksUnderMenu {
         components: app.tree.picked_components.clone(),
         canvases: app.tree.picked_canvases.clone(),
         joints: app.tree.picked_joints.clone(),
@@ -5019,7 +5021,7 @@ pub(crate) fn browser_picks(app: &SolveApp) -> BrowserPicks {
     }
 }
 
-pub(crate) fn put_back_picks(app: &mut SolveApp, picks: BrowserPicks) {
+pub(crate) fn put_back_picks(app: &mut SolveApp, picks: PicksUnderMenu) {
     app.tree.picked_components = picks.components;
     app.tree.picked_canvases = picks.canvases;
     app.tree.picked_joints = picks.joints;
@@ -5202,7 +5204,7 @@ pub(crate) fn test_label(result: solidcraft_engine::doc::weld::TestResult) -> &'
 fn tests_item(welds: &[&solidcraft_engine::doc::weld::WeldRecord]) -> Item {
     use solidcraft_engine::doc::weld::{MAX_TESTS, NDT_METHODS, TestResult};
     let ids: Vec<u64> = welds.iter().map(|w| w.id).collect();
-    let day = crate::revision_dialog::Date::today();
+    let day = crate::revision_dialog::today();
     let date = format!("{:04}-{:02}-{:02}", day.year, day.month, day.day);
     let room = !welds.is_empty() && welds.iter().all(|w| w.tests.len() < MAX_TESTS);
     let of_method = |method: &&str| {
@@ -5483,11 +5485,24 @@ fn analysis_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &m
     }
 }
 
-/// Whether a saved section is on show: the section has its planes, and they cut (or come back
-/// with the hidden Analysis folder).
+/// The eye is on only if every plane saved as visible cuts now or returns with
+/// the Analysis folder. A removed plane is absent from both live lists.
 pub fn saved_section_shown(app: &SolveApp, name: &str) -> bool {
-    let planes = crate::dialogs::saved_section_planes(app, name);
-    !planes.is_empty() && planes.iter().all(|c| section_plane_shown(app, c.id))
+    let s = &app.session;
+    let Some(saved) = s.doc.saved_sections.iter().find(|x| x.name == name) else { return false };
+    let mut visible = saved.planes.iter().filter(|p| !p.hidden).peekable();
+    visible.peek().is_some()
+        && visible.all(|p| {
+            s.section.iter().chain(&s.section_hidden).any(|c| {
+                // A slot can be reused. Attached planes follow their source even when
+                // the view moves a part away from its position in the design.
+                let matches = match s.section_sources.get(&c.id) {
+                    Some(&source) => p.attachment.is_some() && source == (saved.id, p.id) && s.section_slices.get(&c.id).copied() == p.slice,
+                    None => p.attachment.is_none() && crate::dialogs::same_plane(app, c, p),
+                };
+                matches && section_plane_shown(app, c.id)
+            })
+        })
 }
 
 /// Show a saved section beside the planes on show, or take its planes out of the section.

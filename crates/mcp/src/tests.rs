@@ -8917,6 +8917,7 @@ fn batch_dry_run_refuses_commands_that_write_part_files() {
         ("component.save_part", json!({"component": "Plate", "path": explicit.to_string_lossy()})),
         ("component.save_part", json!({"component": "Plate"})),
         ("component.split_all", json!({})),
+        ("file.export_parts", json!({"folder": dir.path().to_string_lossy()})),
     ] {
         let step = json!({"command": command, "params": params});
         let r = raw_tool(&mut s, "batch", json!({"dry_run": true, "commands": [step]}));

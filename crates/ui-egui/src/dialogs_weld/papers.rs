@@ -4,8 +4,8 @@
 //! for the library's file as the panel opens.
 use super::{Slot, off_thread, request, take};
 use crate::SolveApp;
-use crate::agent_chat::{UndoMark, merge_undo};
 use crate::dialogs::{Dialog, Kind};
+use crate::undo_merge::{UndoMark, merge_undo};
 use serde_json::{Value, json};
 use solidcraft_engine::cmd::weld_papers::WeldPapers;
 use solidcraft_engine::doc::Document;

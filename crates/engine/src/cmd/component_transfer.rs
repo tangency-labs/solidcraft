@@ -175,16 +175,31 @@ pub(super) fn from_bodies(s: &mut Session, p: &Value) -> Result<Value> {
         let component = scratch.doc_mut().add_component(Some(&named.own), parent)?;
         targets.push(component);
     }
+    // Each body's history goes first: a body that can't take it along is transferred as without it.
+    let mut notices = Vec::new();
+    let mut histories = vec![Vec::new(); bodies.len()];
+    if bool_(p, "history").unwrap_or(false) {
+        let found = super::body_history::Histories::of(s);
+        scratch.active_component = s.active_component;
+        for ((named, component), history) in bodies.iter().zip(&targets).zip(&mut histories) {
+            match found.move_along(&mut scratch, &named.own, *component) {
+                Ok(moved) => *history = moved,
+                Err(why) => notices.push(format!("{} moved without its history: {why}", named.own)),
+            }
+        }
+        // The moves above are part of this command's one undo step.
+        scratch.undo.clear();
+    }
     let frames = unique_frames(&scratch, cmd)?;
     let mut features = Vec::new();
-    for (named, component) in bodies.into_iter().zip(targets) {
-        let feature = transfer(&mut scratch, &named, component, &frames, cmd)?;
-        features.push(feature);
-        made.push(BodyComponent { component, body: named.own, feature });
+    for ((named, component), history) in bodies.into_iter().zip(targets).zip(histories) {
+        let feature = if history.is_empty() { Some(transfer(&mut scratch, &named, component, &frames, cmd)?) } else { None };
+        features.extend(feature);
+        made.push(BodyComponent { component, body: named.own, feature, history });
     }
     beads_follow(&mut scratch, &mut features, cmd)?;
     finish(s, &mut scratch, &features, cmd)?;
-    super::reply(FromBodiesResult { components: made, param_warnings: Vec::new() })
+    super::reply(FromBodiesResult { components: made, notices, param_warnings: Vec::new() })
 }
 
 /// A placement path parameter (`component_path`: the target's placement to place by,

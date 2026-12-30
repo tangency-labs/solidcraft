@@ -2100,6 +2100,17 @@ pub fn compact_dropdown_menu(ui: &mut Ui, id: impl egui::AsIdSalt, current: &str
     dropdown_menu_width(ui, id, current, None, true, egui::PopupCloseBehavior::CloseOnClick, add)
 }
 
+/// [`compact_dropdown_menu`] with explicit dismissal behavior, as [`dropdown_menu_with_close_behavior`].
+pub fn compact_dropdown_menu_with_close_behavior(
+    ui: &mut Ui,
+    id: impl egui::AsIdSalt,
+    current: &str,
+    close_behavior: egui::PopupCloseBehavior,
+    add: impl FnOnce(&mut Ui),
+) -> Response {
+    dropdown_menu_width(ui, id, current, None, true, close_behavior, add)
+}
+
 fn dropdown_menu_width(
     ui: &mut Ui,
     id: impl egui::AsIdSalt,

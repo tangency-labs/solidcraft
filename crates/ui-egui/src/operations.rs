@@ -357,7 +357,14 @@ pub fn current(app: &SolveApp) -> Vec<Row> {
     // The history's command computing, then those waiting their turn.
     if let Some(job) = &app.deferred {
         let key = format!("history:{}", job.serial);
-        rows.push(Row { steps: evaluation_steps(&job.progress), cancel: Some(Cancel::History), ..Row::new(key, command_name(&job.command.0)) });
+        // Auto Constrain counts what it has judged of what it may add.
+        let judged = job.progress.item().filter(|(_, _, total)| *total > 0).map(|(_, done, total)| (done, total));
+        rows.push(Row {
+            steps: judged.or_else(|| evaluation_steps(&job.progress)),
+            completed: judged.is_some(),
+            cancel: Some(Cancel::History),
+            ..Row::new(key, command_name(&job.command.0))
+        });
     }
     for (n, (id, _, serial)) in app.deferred_queue.iter().enumerate() {
         // (the first one waiting for a weld's bead says for which)
@@ -1350,6 +1357,18 @@ mod tests {
         let one = feature_check_row(FeatureChecksProgress { serial: 9, done: 0, total: 1, cancelling: true });
         assert_eq!(one.steps, None, "one check: the stripe says it runs");
         assert!(one.cancelling && !one.cancellable());
+    }
+
+    /// Auto Constrain's row counts what it has judged, not the one it is on (#40053).
+    #[test]
+    fn auto_constrains_row_counts_what_it_has_judged() {
+        use solidcraft_engine::doc::progress;
+        let mut h = crate::scenario::Harness::new();
+        let (job, _keep) = crate::deferred::Deferred::held("sketch.auto_constrain");
+        progress::watch(job.progress.clone(), || progress::item(Some(("", 1, 17))));
+        h.app.deferred = Some(job);
+        let status: Vec<_> = current(&h.app).iter().map(Row::status).collect();
+        assert_eq!(status, [Some("1 / 17".to_string())]);
     }
 
     /// An import's SMLib check of its parts, then the heal of the parts it fails, run beside the

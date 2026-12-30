@@ -1572,6 +1572,19 @@ impl WeldSettings {
         self.picks.values().flatten().filter_map(|pick| pick.source.as_ref())
     }
 
+    /// What a new weld must have beside [`Self::validate`]. Designs saved before these were asked for
+    /// hold welds without them, which open and build as they did: a partial plug with no depth fills
+    /// its hole, and a layer count is rounded and capped.
+    pub fn validate_new(&self) -> Result<(), String> {
+        if self.weld_type == "plug" && self.penetration == "partial" && !self.size.contains_key("s") {
+            return Err("a partly filled plug requires s, its depth of filling".into());
+        }
+        if self.weld_type == "surfacing" && self.size.get("n").is_some_and(|n| n.fract() != 0. || *n > MAX_LAYERS) {
+            return Err(format!("n, the layers of a surfacing weld, must be a whole number, {MAX_LAYERS} at most"));
+        }
+        self.other_settings().map_or(Ok(()), |other| other.validate_new().map_err(|e| format!("other side: {e}")))
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if !TYPES.contains(&self.weld_type.as_str()) {
             return Err("unknown weld type".into());
@@ -1720,9 +1733,6 @@ impl WeldSettings {
             }
             depths_valid(&self.depths, self.size.get("s").copied())?;
         }
-        if self.weld_type == "plug" && self.penetration == "partial" && !self.size.contains_key("s") {
-            return Err("a partly filled plug requires s, its depth of filling".into());
-        }
         if self.weld_type == "spot" {
             // a row along an edge (W48) is a spot weld with its inset o; one saved before rows with
             // a `line` pick and no o builds its clicked spots, as it did
@@ -1754,9 +1764,6 @@ impl WeldSettings {
             if !valid {
                 return Err("tack sizes must match its mode; n must be a positive integer".into());
             }
-        }
-        if self.weld_type == "surfacing" && self.size.get("n").is_some_and(|n| n.fract() != 0. || *n > MAX_LAYERS) {
-            return Err(format!("n, the layers of a surfacing weld, must be a whole number, {MAX_LAYERS} at most"));
         }
         if !self.passes.is_empty() {
             if !["fillet", "butt", "edge", "plug", "surfacing"].contains(&self.weld_type.as_str()) {

@@ -3500,6 +3500,7 @@ pub(super) fn extent_param(s: &Session, p: &Value, cmd: &str) -> Result<Extent> 
         to2_ref,
         extend_to_face: extend,
         to_snapped_face: false,
+        to_guessed_end: false,
         to_next: false,
     })
 }
@@ -6247,7 +6248,7 @@ fn move_body_feature(s: &mut Session, p: &Value) -> Result<Value> {
         check_feature_body_frames(s, cmd, &bodies, &body_features, "moved")?;
     }
     let translate = point_param(s, p, "translate", cmd)?.unwrap_or_else(|| point_expr(Vec3::ZERO));
-    let origin = point_param(s, p, "origin", cmd)?;
+    let mut origin = point_param(s, p, "origin", cmd)?;
     let rotate_about = move_turn_about(s, p, cmd)?;
     let follows_bodies = move_follows(s, p, &bodies, &body_features, origin.as_ref())?;
     let copy = bool_(p, "copy").unwrap_or(false);
@@ -6266,6 +6267,13 @@ fn move_body_feature(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "invalid copy placements"));
     }
     let sources = if copy { resolved_body_names(s, &bodies, &body_features) } else { Vec::new() };
+    // A turn about an edge keeps where that edge is, for when it is gone: without an `origin` it
+    // would turn about the design's origin (#17974).
+    if let (Some(about), None, Some(axis)) = (&rotate_about, &origin, p.get("axis").and_then(direction3)) {
+        s.flush_deferred_edits();
+        let names: Vec<BodyName> = resolved_body_names(s, &bodies, &body_features).into_iter().map(BodyName).collect();
+        origin = solidcraft_doc::move_turn_point(&s.doc, &s.model.state(), s.active_component, &names, about, axis).map(point_expr);
+    }
     // The joints on the parts whose bodies move keep them where they are moved (#26624): the
     // refresh that adds the feature solves them.
     if !copy && !s.doc.assembly.joints.is_empty() {
@@ -11829,7 +11837,17 @@ fn scale(s: &mut Session, p: &Value) -> Result<Value> {
     if !body_features.is_empty() {
         check_feature_body_frames(s, cmd, &bodies, &body_features, "scaled")?;
     }
+    let size = p.get("size").filter(|v| !v.is_null());
+    if size.is_some() && ["factor", "factors"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null())) {
+        return Err(bad(cmd, "give `size`, `factor` or `factors`, not two of them"));
+    }
+    if size.is_some() {
+        // The bodies as every earlier step leaves them.
+        s.flush_deferred_edits();
+    }
+    let sized = size.map(|size| super::scale_size::factors(s, size, &bodies, &body_features)).transpose()?;
     let factors: Option<[Expr; 3]> = match p.get("factors").and_then(Value::as_array) {
+        _ if sized.is_some() => sized,
         Some(a) if a.len() == 3 => {
             let e: Vec<String> = a.iter().map(|v| v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string())).collect();
             for x in &e {
@@ -11843,7 +11861,7 @@ fn scale(s: &mut Session, p: &Value) -> Result<Value> {
     let factor = match (&factors, optional_expr(p, "factor", cmd)?) {
         (_, Some(f)) => f,
         (Some(_), None) => "1".into(),
-        (None, None) => return Err(bad(cmd, "give `factor` or `factors`")),
+        (None, None) => return Err(bad(cmd, "give `factor`, `factors` or `size`")),
     };
     check_expr(s, &factor, Kind::Unitless, cmd, "factor")?;
     // Both given: a `factor` beside `factors` was dropped without a word. A `factor` of 1 is the

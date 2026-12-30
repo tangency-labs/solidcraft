@@ -3656,6 +3656,7 @@ pub(crate) fn dry_run_refusal(id: &str, params: Option<&Value>) -> Option<String
             | "file.export_step"
             | "file.export_stl"
             | "file.export_3mf"
+            | "file.export_parts"
             | "file.export_obj"
             | "file.export_urdf"
             | "file.export_urdf_options"

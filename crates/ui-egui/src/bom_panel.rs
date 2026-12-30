@@ -331,7 +331,7 @@ fn body(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut BomPanel) {
             if let Some(id) = d.weld {
                 weld_fields(app, ui, d, id);
             }
-            details(ui, d, row.is_some());
+            details(ui, d, &mut app.preferences.own_finishes, row.is_some());
         });
         editor_extent = scroll.content_size.y.min(EDITOR_MAX_HEIGHT) + 2.0 * ui.spacing().item_spacing.y;
     }
@@ -706,14 +706,14 @@ fn table(ui: &mut egui::Ui, d: &mut BomPanel, rows: &[Value]) {
     });
 }
 
-fn details(ui: &mut egui::Ui, d: &mut BomPanel, selected: bool) {
+fn details(ui: &mut egui::Ui, d: &mut BomPanel, own_finishes: &mut Vec<String>, selected: bool) {
     if selected {
         for (key, field) in edit_keys().zip(d.fields.iter_mut()) {
             let label = field_label(key);
             let name = ui.label(label);
             if key == FINISH {
                 // The pick list sits beside the text, which keeps what is typed as it is.
-                crate::finish_field::editor(ui, "bom_panel", field, ui_kit::text_field);
+                crate::finish_field::editor(ui, "bom_panel", field, own_finishes, ui_kit::text_field);
                 continue;
             }
             let response = crate::ui_kit::cell_editor(ui, ui.make_persistent_id(key), field, label, false).labelled_by(name.id);

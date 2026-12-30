@@ -404,7 +404,7 @@ fn the_inspection_sheet_gives_each_size_of_a_side_w57() {
     let run = |a, long| RunSize { size: size(a), deposited_length_mm: Some(long) };
     let side = Side {
         side: "arrow",
-        weld_type: None,
+        weld_type: "fillet".to_owned(),
         size: size(1.4),
         spans: None,
         deposited_length_mm: Some(204.0),
@@ -620,7 +620,9 @@ fn a_groove_welded_from_both_sides_is_one_length_to_test_w71() {
         passes: None,
         runs: None,
     };
-    let both = |weld_type, other, length| reports::test_length(&[side(weld_type, Some(600.0)), side(other.unwrap_or(weld_type), length)]);
+    let both = |weld_type: &str, other: Option<&str>, length| {
+        reports::test_length(&[side(weld_type, Some(600.0)), side(other.unwrap_or(weld_type), length)])
+    };
     assert_eq!(both("butt", None, Some(600.0)), Some(600.0));
     assert_eq!(both("butt", Some("fillet"), Some(600.0)), Some(1200.0));
     assert_eq!(both("fillet", None, Some(600.0)), Some(1200.0));
@@ -1267,7 +1269,7 @@ fn each_side_lists_the_size_it_is_built_at_w533() {
     let notices = vec![half.clone(), WeldNotice::SideSizes { arrow: Vec::new(), other: vec![half] }];
     let entry = entry(&s.doc.welds[0], Some(&BuiltWeld { bodies: Vec::new(), notices }), None, None, None);
     let listed: Vec<_> = entry.sides.iter().map(|side| (side.side, side.weld_type.clone(), side.size["a"])).collect();
-    assert_eq!(listed, [("arrow", None, 5.), ("other", None, 2.5)]);
+    assert_eq!(listed, [("arrow", "fillet".to_owned(), 5.), ("other", "fillet".to_owned(), 2.5)]);
 }
 
 /// W834: a part 50 x 20 x 20 with a tongue 50 x 20 x 2 beside it, an a 3 with a flat face at its two ends, x 0 and x 100,

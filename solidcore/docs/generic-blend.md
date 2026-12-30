@@ -1114,9 +1114,13 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   first flat's wall only past the round's contact, the other flat is the End under the whole
   round, and that wall runs on down to it as far as the line. The piece is planned from the planes
   before the rounds and joined on after them, where its middle is open air and nothing of its
-  faces against the walls and the cap is left over (`blend/fill_to_mitre.rs`). Constant
-  rounds of an edge between two planes only; an opening in a wall there keeps the End as it is,
-  and so do flats whose line does not run up into the part (an end under an overhang,
+  faces against the walls and the cap is left over (`blend/fill_to_mitre.rs`). Two inside edges end
+  to end at a corner in one pick (a funnel's sloping edge and its outlet's, #43921) are rounded in
+  turns, and each turn does the same; a turn whose piece cannot be joined on is refused. Constant
+  rounds of an edge between two planes only. A round is refused where a hole in a wall or a flat
+  comes into the piece and what is missing of it lies against solid wall beside the hole; an
+  opening that breaks out over a face's own outline, or takes all that is missing, keeps the End as
+  it is, and so do flats whose line does not run up into the part (an end under an overhang,
   `a_blend_on_one_edge_under_an_overhanging_tapered_block_ends_on_the_faces_beyond`,
   `solidcore-ops/tests/blend.rs`).
 
@@ -1456,7 +1460,9 @@ For concave overflow the added material ends flush with the continued cliff face
 original cliff edge, the default of T-FLEX on Parasolid [52]. A concave chamfer can touch a sharp
 rim tangentially where its planar support ends. Its strips share their section on the continued
 support. Where a rail crosses that rim into free space, the continued wall cuts the strip at the
-crease. The crease and the crossed rim edges bound the extension of the wall. A closed strip
+crease. Where the rim bounds a slot or pocket with straight rims and flat walls, one of them leaning, all
+its walls are continued and cut the strip together, so its ends lie on the leaning ones too (`blend.rs`
+`a_foot_round_over_a_slot_ends_on_its_leaning_sides`). The crease and the crossed rim edges bound the extension of the wall. A closed strip
 is divided at an interior section before cutting it at the tangent rim, so the two creases
 keep their separate parameters at the seam. The pieces are sewn together on the same surface.
 The Roll-over's second pass (§3.2) also trims its added material at the crease.
@@ -1495,6 +1501,17 @@ its `FitKind` (a radius, a setback or a setback scale; `blend::fillet_executive`
 
 Each cause is decided from its own geometry, before the construction that it would make fail
 (#2401):
+- **A recess's rim beside a narrow strip.** No corner is built between a round that rolls past the
+  flat face beside its edge and the next round. On the rim of a convex recess with flat walls
+  square to that face, none is needed: the material round the recess is the union of what lies
+  behind each wall's plane, and a ball in it touches one wall at most, so the rounded part is the
+  union of the sides, each with its own edge rounded. The kernel plans it
+  (`solidcore-blend/src/blend/recess_rim.rs`): a ring round the rim and a block along each edge.
+  Ops rounds each edge alone in its block, and takes from the part what the ring has and no block
+  keeps (`solidcore-ops/src/blend/recess_rim.rs`). It is tried where the rounds of one radius
+  together are refused for want of room or a corner. The refusal stands where the recess has a
+  curved or leaning wall or an inward corner, where something stands in it, or where a round
+  alone is refused or ends inside its block (#42295).
 - **A polygon face taken whole.** A plane face bounded by straight edges, every one blended, is taken
   whole once the balls reach its deepest point (`NoteFitOfPolygonsTakenWhole`'s bound). This is
   judged before the corners and the trace, whose rails would have no length. The refusal names

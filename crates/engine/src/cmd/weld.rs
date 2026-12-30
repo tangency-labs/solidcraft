@@ -1779,7 +1779,7 @@ fn settings_from(
     {
         settings = as_saved;
     }
-    settings.validate().map_err(|e| bad(cmd, e))?;
+    settings.validate().and_then(|()| settings.validate_new()).map_err(|e| bad(cmd, e))?;
     clicks_on_the_line(&mut settings);
     // (checked and named on the model by `parse`)
     settings.limits = limits;
@@ -2742,6 +2742,10 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         let mut settings: WeldSettings = serde_json::from_value(raw).map_err(|e| bad(CMD, format!("{name}: {e}")))?;
         settings.drop_expressions_changed_since(&record.settings);
         settings.as_known().validate().map_err(|e| bad(CMD, format!("{name}: {e}")))?;
+        // (a weld saved before a check was added keeps its other settings open to change)
+        if record.settings.validate_new().is_ok() {
+            settings.validate_new().map_err(|e| bad(CMD, format!("{name}: {e}")))?;
+        }
         let symbol = symbol_after(record, &settings);
         edited.push((index, settings, symbol));
     }

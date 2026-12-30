@@ -188,7 +188,7 @@ impl Testing {
             self.open = self.open.min(self.rows.len().saturating_sub(1));
         }
         if add {
-            let day = crate::revision_dialog::Date::today();
+            let day = crate::revision_dialog::today();
             self.open = self.rows.len();
             self.rows.push(ResultRow { date: format!("{:04}-{:02}-{:02}", day.year, day.month, day.day), ..Default::default() });
         }

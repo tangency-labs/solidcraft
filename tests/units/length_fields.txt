@@ -4,6 +4,7 @@
 # `LENGTH_FIELDS_BLESS=1 cargo test -p solidcraft-engine every_length_and_point_field_is_listed` rewrites it.
 # How each family reads a bare number today: `bare_numbers_are_read_as_recorded` in the same file (#23215).
 annotation.zone.check .points[] Point3
+annotation.zone.save_check .points[] Point3
 appearance.assign .faces<FaceSpots>[] Point3
 appearance.assign .faces<FaceSpots>[].point Point3
 appearance.paste .faces<FaceSpots>[] Point3
@@ -1605,6 +1606,7 @@ solid.scale .about<ScaleAboutParam><GeoRef>.plane<Plane>.origin<PointExpr3>[] Le
 solid.scale .about<ScaleAboutParam><GeoRef>.point Point3
 solid.scale .about<ScaleAboutParam><GeoRef>.vertex Point3
 solid.scale .origin Point3
+solid.scale .size<ScaleSize>[] LengthExpr
 solid.shell .faces<FaceRefs>[]<FaceRef> Point3
 solid.shell .faces<FaceRefs>[]<FaceRef>.point Point3
 solid.shell .thickness LengthExpr

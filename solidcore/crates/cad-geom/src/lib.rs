@@ -205,6 +205,7 @@ pub mod vec_geom;
 pub mod vector;
 pub mod view_orientation;
 pub mod view_part;
+pub mod wide_ring;
 
 /// The vector maths traits ([`vec_geom`]), for a glob import.
 pub mod prelude {
