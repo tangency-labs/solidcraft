@@ -2612,6 +2612,13 @@ impl OffsetExecutive {
             // reaching past a corner's two walls), the merge closes a region between them
             // outside the cavity, and kept it as a lump of its own
             let cavities = self.inset_cavities(kernel, original, &mut result)?;
+            // (not upstream, solidcraft#39494) an inset past half the body's thickness: the one
+            // region closed is the body turned inside out, and nothing is left
+            if cavities.as_ref().is_some_and(Vec::is_empty) {
+                remove_every_face(kernel, &mut result)?;
+                let _ = self.take_offset_brep();
+                return Ok(result);
+            }
             // cpp:1009–1027: label the regions only when MakeManifold succeeds.
             if crate::error::ignored(crate::topology::brep::p5::make_manifold(
                 kernel,
@@ -2808,8 +2815,8 @@ impl OffsetExecutive {
                     marked.insert(input_edgeuse_mate(original, across, OP_EXTENDED)?);
                 }
             }
-            // On an inset shell with selected open faces (`shell_faces`), a tangent
-            // edge between an open shell face (offset 0) and a kept face (offset inward
+            // On a shell with selected open faces (`shell_faces`), a tangent
+            // edge between an open shell face (offset 0) and a kept face (offset
             // by `d`) becomes a `d`-wide step rather than a tangent intersection. Skip
             // those pairs in the convex-tangent extension pass and defer them until
             // after non-shell-tangent mapped edges run so adjacent wall mitres settle
@@ -2820,7 +2827,6 @@ impl OffsetExecutive {
             // the edge is mated with the others.
             let shell_faces_list = self.shell_faces().to_vec();
             let tan_tol = self.tangency_tol_degrees();
-            let is_inset = self.inset();
             let crossing: BTreeSet<EdgeuseId> = mapped
                 .iter()
                 .copied()
@@ -2828,7 +2834,7 @@ impl OffsetExecutive {
                 .collect();
             let is_shell_tangent =
                 |k: &Kernel, orig: &mut Brep, eu: EdgeuseId, rad: EdgeuseId| -> Result<bool> {
-                    if !is_inset || shell_faces_list.is_empty() {
+                    if shell_faces_list.is_empty() {
                         return Ok(false);
                     }
                     if crossing.contains(&eu) || crossing.contains(&rad) {
@@ -3152,7 +3158,7 @@ impl OffsetExecutive {
             }
 
             if self.operation() == OffsetOperation::LocalOperation {
-                self.split_edges_at_step_corners(kernel, &gap_ends, notifications)?;
+                self.split_edges_at_step_corners(kernel, original, &gap_ends, notifications)?;
             }
 
             // Not upstream (WR-341, tangency-labs/solidcore#977): the excess faces are found
@@ -3328,12 +3334,18 @@ impl OffsetExecutive {
             // between them, touching the cavity's pieces along edges; kept, the cavity
             // was no manifold solid and the shell failed (1001). (SER.)
             //
-            // Only a choice between two or more finite regions can select anything: with
+            // In a shell only a choice between two or more finite regions can select anything: with
             // one, `make_manifold` keeps it whether it is cavity or not (a lone cavity
             // region is every region; a lone other region leaves no cavity to keep), so
             // the body's point solves are not run for it, nor the live classification
             // whose trims, caches and tolerance growth they would leave on `result`.
             let cavities = self.inset_cavities(kernel, original, &mut result)?;
+            // (not upstream, solidcraft#39494) as in the rounded offset
+            if cavities.as_ref().is_some_and(Vec::is_empty) {
+                remove_every_face(kernel, &mut result)?;
+                let _ = self.take_offset_brep();
+                return Ok(result);
+            }
             let select = cavities.is_some();
             // (not upstream, #18570) a local operation (Offset Face, Draft) keeps the body's
             // cavities: `make_manifold` with no regions given keeps every finite region and
@@ -3582,18 +3594,24 @@ impl OffsetExecutive {
     }
 
     /// WR-667 (tangency-labs/smlib@37af643): the finite regions of an inset's merged offset
-    /// `result` that are cavity ([`super::cavity::is_cavity_region`]), the regions an inset
-    /// keeps; `None` (every finite region kept) for an outset, an operation other than a
-    /// solid offset, fewer than two finite regions, or when every finite region or none is
-    /// cavity. Where the body is no thicker than the wall, or an offset reaches past a corner
-    /// of the body, two offsets cross and the merge closes a region between them that is no
+    /// `result` that are cavity ([`super::cavity::RegionSides::is_cavity`]), the regions an
+    /// inset keeps; `None` (every finite region kept) for an outset, an operation other than a
+    /// solid offset, or when every finite region or none is cavity. Where the body is no
+    /// thicker than the wall, or an offset reaches past a corner of the body, two
+    /// offsets cross and the merge closes a region between them that is no
     /// cavity: its faces have no body face the wall behind them, or have one ahead.
     ///
-    /// Only a choice between two or more finite regions can select anything: with one,
-    /// `make_manifold` keeps it whether it is cavity or not (a lone cavity region is every
+    /// In a shell only a choice between two or more finite regions can select anything: with
+    /// one, `make_manifold` keeps it whether it is cavity or not (a lone cavity region is every
     /// region; a lone other region leaves no cavity to keep), so the body's point solves are
     /// not run for it, nor the live classification whose trims, caches and tolerance growth
     /// they would leave on `result`.
+    ///
+    /// The merged inset of a whole solid (no open face) also leaves out every region proved
+    /// turned inside out ([`super::cavity::RegionSides::turned`], solidcraft#39494), a lone one
+    /// among them; the list is empty where no other region is there: nothing is left of the
+    /// body. A lone region is read on a copy of `result`, which stays as the merge made it, and
+    /// one that cannot be read is kept.
     ///
     /// # Errors
     ///
@@ -3612,27 +3630,47 @@ impl OffsetExecutive {
             .into_iter()
             .filter(|&region| Some(region) != infinite)
             .collect();
-        if finite.len() < 2 {
+        let whole = !self.shell_cavity
+            && self.shell_faces().is_empty()
+            && self.merge_results()
+            && brep_is_manifold_solid(original)?;
+        let wall = self.offset_distance();
+        if let &[lone] = finite.as_slice() {
+            if !whole {
+                return Ok(None);
+            }
+            let sides = crate::error::ignored((|| {
+                let mut copy = result.clone_for_trial()?;
+                let cache = super::p1::make_original_brep_cache(kernel, original)?;
+                super::cavity::region_sides(kernel, original, &cache, &mut copy, lone, wall)
+            })())?;
+            return Ok(sides
+                .is_some_and(super::cavity::RegionSides::turned)
+                .then(Vec::new));
+        }
+        if finite.is_empty() {
             return Ok(None);
         }
         let cache = super::p1::make_original_brep_cache(kernel, original)?;
         let mut cavities = Vec::new();
-        let mut other = false;
+        let mut unknown = Vec::new();
+        let mut turned = false;
         for region in finite {
-            if super::cavity::is_cavity_region(
-                kernel,
-                original,
-                &cache,
-                result,
-                region,
-                self.offset_distance(),
-            )? {
+            let sides =
+                super::cavity::region_sides(kernel, original, &cache, result, region, wall)?;
+            if whole && sides.turned() {
+                turned = true;
+            } else if sides.is_cavity() {
                 cavities.push(region);
             } else {
-                other = true;
+                unknown.push(region);
             }
         }
-        Ok((other && !cavities.is_empty()).then_some(cavities))
+        Ok(if cavities.is_empty() {
+            turned.then_some(unknown)
+        } else {
+            (turned || !unknown.is_empty()).then_some(cavities)
+        })
     }
 
     /// Not upstream (WR-346): whether the face of original edge use `radial` collapsed.
@@ -6963,6 +7001,18 @@ pub(super) fn inset_surface(
     let creator =
         crate::offset::offset_geometry_creation::OffsetGeometryCreation::new(wall, tolerance);
     Ok(super::face::build(kernel, &creator, original, faceuse, true)?.0)
+}
+
+/// Not upstream (solidcraft#39494): takes every face out of `b`, an inset that leaves nothing of
+/// its body: the result without faces an inset whose every face is excess gives (#2092).
+///
+/// # Errors
+///
+/// Those of the removal.
+fn remove_every_face(kernel: &mut Kernel, b: &mut Brep) -> Result<()> {
+    let faces = bp1::faces(b, None)?;
+    b.set_editing_enabled(true);
+    crate::topology::brep::p5::remove_faces(kernel, b, true, &faces)
 }
 
 fn configured_executive(original: &Brep, options: OffsetOptions) -> OffsetExecutive {

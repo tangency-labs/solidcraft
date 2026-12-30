@@ -965,6 +965,12 @@ pub struct Extent {
     /// they keep the bodies they were built with.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub to_snapped_face: bool,
+    /// To Object on a face that is not parallel to the sketch: the end is a face without a history, so
+    /// the whole body is named from geometry once the end meets another face, and with a To offset
+    /// always. Designs saved before the end had the name of the extrude's cap there (`F<id>:top`) open with it set, so
+    /// what they picked is still found (#43436).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub to_guessed_end: bool,
     /// To Next: each part of the profile runs on until it first meets a solid body's material,
     /// or, where it starts inside it, until it leaves it, instead of `distance`. Off in every
     /// design saved before it (`format/v85/extrude-to-next.rs`).
@@ -2108,7 +2114,10 @@ pub enum FeatureKind {
     },
     /// A drilled hole (simple, counterbore or countersink) at a point, into the material.
     Hole {
-        #[walk(pick_if = points.is_none())]
+        /// The hole's place on its face; for a hole at sketch points, the point it was first
+        /// drilled at, unless it is drilled onto its face ([`SketchPoints::onto_face`]), which
+        /// this picks.
+        #[walk(pick_if = points.as_ref().is_none_or(|sp| sp.onto_face))]
         position: FacePick,
         /// The position as length expressions, when it was given that way (#1678): the hole is
         /// drilled where they evaluate, and follows the parameters. `position` keeps the point
@@ -4719,6 +4728,11 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[walk(length = "Tolerance")]
         tolerance: Option<Expr>,
+        /// Walls joined by a root fillet are carried to the sharp corner behind it, where their
+        /// sheets meet (#34068). New midsurfaces save it; in designs saved before it each wall ends
+        /// at its fillet, as it always did, so the steps made from its sheets keep them.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        bridge_root_fillets: bool,
         /// Two sheets that run on into each other across a seam a third ends on are joined there
         /// where the order they are picked in left them facing opposite ways (#38412). Written for
         /// every Midsurface made since. Missing in older designs, whose sheets are sewn as they were,
@@ -6059,6 +6073,12 @@ pub struct SketchPoints {
     /// the hole's `direction` (into the face it was placed on) rather than across the sketch.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub single: bool,
+    /// A Single hole at a point off the face it was placed on, such as a point of a sketch on
+    /// another plane or a projected circle centre (#34771): the point moves along the hole's
+    /// `direction` onto the plane of that face, which the hole's `position` picks, and the hole
+    /// is drilled there. Both the point and the face are followed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub onto_face: bool,
     /// Keep the old position-numbered face names while the original selection is intact.
     /// Once a point is gone, those names would refer to other holes, so use point names.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -7430,6 +7450,7 @@ impl FeatureKind {
             FeatureKind::SplitFace { .. } => DefaultFeatureKind::SplitFace,
             FeatureKind::ConstructionAxis { .. } => DefaultFeatureKind::Axis,
             FeatureKind::ConstructionPoint { .. } => DefaultFeatureKind::Point,
+            FeatureKind::Move { copy: true, .. } => DefaultFeatureKind::CopyMove,
             FeatureKind::Move { .. } => DefaultFeatureKind::Move,
             FeatureKind::Scale { .. } => DefaultFeatureKind::Scale,
             FeatureKind::OffsetFace { .. } => DefaultFeatureKind::OffsetFace,
@@ -7704,6 +7725,7 @@ define_default_feature_kinds!(
     Axis => ("Axis", "feature_name.Axis", Some("ui.axis")),
     Point => ("Point", "feature_name.Point", Some("ui.point")),
     Move => ("Move", "feature_name.Move", Some("ui.move")),
+    CopyMove => ("Copy/Move", "feature_name.Copy/Move", Some("ui.copy_move")),
     Scale => ("Scale", "feature_name.Scale", Some("ui.scale")),
     OffsetFace => ("OffsetFace", "feature_name.OffsetFace", Some("cmd.solid_offset_face")),
     TransformFace => ("TransformFace", "feature_name.TransformFace", Some("cmd.solid_transform_face")),
@@ -9354,6 +9376,10 @@ pub struct Visibility {
     /// stay pickable, so other parts can be sketched and built against them.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub disabled_occurrences: Vec<Vec<u64>>,
+    /// Mark the viewport while shown and hidden items are swapped. Only the session and its
+    /// undo steps remember this, even if the user moves individual items between the two sets.
+    #[serde(skip)]
+    pub swapped: bool,
     /// What Isolate changed, as it was before the first Isolate, for Unisolate. Never saved with
     /// the design: it lives in the session and its undo steps only.
     #[serde(skip)]
@@ -10761,7 +10787,11 @@ impl Document {
     }
 
     /// Propagate body-appearance changes in `changed` (`(body_name, previous_look)`) across
-    /// active copy features (`Pattern`, `Mirror`, `Move` copy), including nested chains.
+    /// copy features (`Pattern`, `Mirror`, `Move` copy), including nested chains.
+    ///
+    /// A copy that isn't in the model now, because its feature is suppressed (in this configuration,
+    /// say) or rolled back, follows all the same: its appearance stays saved under its name, and it
+    /// would come back with the look its seed had before.
     ///
     /// A copy follows its seed's new appearance (or clear) only when its own appearance still
     /// matched the seed's previous appearance; explicit per-copy overrides and explicit clears
@@ -10837,45 +10867,25 @@ impl Document {
         if initial.is_empty() {
             return Vec::new();
         }
-        let has_copy_feature = self.lineage_features().iter().any(|f| {
-            !f.suppressed
-                && match &f.kind {
-                    FeatureKind::Pattern { bodies, components, occurrences, .. } => {
-                        !bodies.is_empty() && components.is_empty() && occurrences.is_empty()
-                    }
-                    FeatureKind::Mirror { bodies, .. } => !bodies.is_empty(),
-                    FeatureKind::Move { bodies, body_features, copy: true, .. } => !bodies.is_empty() || !body_features.is_empty(),
-                    _ => false,
-                }
-        });
-        if !has_copy_feature {
+        let is_copy = |f: &Feature| match &f.kind {
+            FeatureKind::Pattern { bodies, components, occurrences, .. } => !bodies.is_empty() && components.is_empty() && occurrences.is_empty(),
+            FeatureKind::Mirror { bodies, .. } => !bodies.is_empty(),
+            FeatureKind::Move { bodies, body_features, copy: true, .. } => !bodies.is_empty() || !body_features.is_empty(),
+            _ => false,
+        };
+        if !self.features.iter().any(is_copy) {
             return Vec::new();
         }
 
         let links: Vec<(String, OwnedCopySources)> = {
-            let creators = BodyCreators::indexed(self);
+            let creators = BodyCreators::with_inactive(self);
             let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
             let mut links = Vec::new();
-            for f in self.lineage_features() {
-                if f.suppressed {
-                    continue;
-                }
-                let is_copy = match &f.kind {
-                    FeatureKind::Pattern { bodies, components, occurrences, .. } => {
-                        !bodies.is_empty() && components.is_empty() && occurrences.is_empty()
-                    }
-                    FeatureKind::Mirror { bodies, .. } => !bodies.is_empty(),
-                    FeatureKind::Move { bodies, body_features, copy: true, .. } => !bodies.is_empty() || !body_features.is_empty(),
-                    _ => false,
-                };
-                if !is_copy {
-                    continue;
-                }
+            for f in self.features.iter().filter(|f| is_copy(f)) {
                 for name in &f.body_names {
-                    if name.is_empty() || !seen.insert(name.as_str()) {
-                        continue;
-                    }
-                    if !creators.find(name.as_str()).is_some_and(|(owner, _)| owner.id == f.id) {
+                    // Two features can hold one name while one of them is off: the name is the one's
+                    // that `creators` finds.
+                    if name.is_empty() || !creators.find(name.as_str()).is_some_and(|(owner, _)| owner.id == f.id) || !seen.insert(name.as_str()) {
                         continue;
                     }
                     match creators.copy_material_sources(name.as_str()) {
@@ -12344,7 +12354,14 @@ impl Document {
                     };
                 }
                 match self.feature(feature.0) {
-                    Some(Feature { kind: FeatureKind::ConstructionPlane { plane }, component: owner, .. }) => {
+                    Some(Feature { kind: FeatureKind::ConstructionPlane { plane }, component: owner, name, .. }) => {
+                        // Not built (suppressed or failed). One on a body's face saved the frame the
+                        // face had when the plane was made: where the face is now is not known here.
+                        if st.is_some() && crate::face_anchor::plane_face_anchor(plane).is_some() {
+                            return Err(DocError::Invalid(format!(
+                                "construction plane `{name}` is on a face and is not built (suppressed or failed)"
+                            )));
+                        }
                         let resolved = self.resolve_plane_in(vals, plane, depth + 1, if placement.is_some() { *owner } else { component }, st)?;
                         match placement {
                             Some(matrix) => crate::eval::placed_plane(matrix, &resolved),
@@ -12850,6 +12867,9 @@ pub(crate) enum CopyMaterialSources<'a> {
 /// body and each seed it was copied from grew with the bodies times the timeline.
 pub(crate) struct BodyCreators<'a> {
     features: &'a [Feature],
+    /// How many of `features` are before the marker, where a body is looked for among those behind it
+    /// and the suppressed ones too, after the active ones ([`BodyCreators::with_inactive`]).
+    inactive_from: Option<usize>,
     /// [`Document::copied_bodies`].
     copied_bodies: &'a std::collections::BTreeMap<u64, Vec<String>>,
     has_occurrences: bool,
@@ -12862,6 +12882,7 @@ impl<'a> BodyCreators<'a> {
     pub(crate) fn search(doc: &'a Document) -> Self {
         BodyCreators {
             features: doc.lineage_features(),
+            inactive_from: None,
             copied_bodies: &doc.copied_bodies,
             has_occurrences: !doc.occurrences.is_empty(),
             index: None,
@@ -12871,6 +12892,12 @@ impl<'a> BodyCreators<'a> {
     /// For many lookups: the timeline is indexed on the first one.
     pub(crate) fn indexed(doc: &'a Document) -> Self {
         BodyCreators { index: Some(std::cell::OnceCell::new()), ..Self::search(doc) }
+    }
+
+    /// As [`BodyCreators::indexed`], with the bodies that suppressed and rolled back features would
+    /// make. A name an active feature holds is still that one's.
+    fn with_inactive(doc: &'a Document) -> Self {
+        BodyCreators { features: &doc.features[..], inactive_from: Some(doc.lineage_features().len()), ..Self::indexed(doc) }
     }
 
     /// The last active feature whose `body_names` holds `body`, and the first slot it has there.
@@ -12895,7 +12922,9 @@ impl<'a> BodyCreators<'a> {
             #[cfg(test)]
             crate::tests::copy_lineage::count(|c| c.indexes += 1);
             let mut map = std::collections::HashMap::new();
-            for f in features.iter().rev().filter(|f| !f.suppressed) {
+            let (active, behind) = features.split_at(self.inactive_from.unwrap_or(features.len()));
+            let off = behind.iter().rev().chain(active.iter().rev().filter(|f| f.suppressed)).filter(|_| self.inactive_from.is_some());
+            for f in active.iter().rev().filter(|f| !f.suppressed).chain(off) {
                 for (slot, name) in f.body_names.iter().enumerate() {
                     #[cfg(test)]
                     crate::tests::copy_lineage::count(|c| c.indexed += 1);
