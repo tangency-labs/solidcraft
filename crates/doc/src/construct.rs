@@ -1822,7 +1822,8 @@ fn placed_on_path<'a>(ctx: &Ctx<'a>, g: &GeoRef, t: &crate::Expr, by_distance: b
         let fraction = place_of_point(ctx, &run, point(ctx, at)?)?;
         return Ok((run, fraction));
     }
-    let value = Document::eval_in(ctx.vals, t, if by_distance { Kind::Length } else { Kind::Unitless })?;
+    // A bare number beside a parameter is in the design's unit, as in every length (#9015).
+    let value = crate::eval::val(ctx.vals, t, if by_distance { Kind::Length } else { Kind::Unitless })?;
     let run = resolve_path(ctx, g, chain)?;
     if !by_distance {
         return Ok((run, value));

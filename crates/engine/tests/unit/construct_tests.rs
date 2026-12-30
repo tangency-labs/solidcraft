@@ -1780,6 +1780,23 @@ fn a_plane_that_follows_the_curvature_needs_a_bend() {
     assert!(near(o, Vec3::new(15.0, 0.0, 0.0)) && parallel(d, Vec3::new(2.0, -1.0, 0.0)) && d.x > 0.0, "{o:?} {d:?}");
 }
 
+/// #36618: a distance like `1 + w` reads the bare 1 in the design's unit (#9015). In an inch design
+/// with `w` at 0.2 in it is 1.2 in, 30.48 mm: 1.524 radians round the quarter circle of radius 20 mm.
+#[test]
+fn a_distance_beside_a_parameter_is_in_the_designs_unit() {
+    let mut s = crate::session();
+    let path = quarter_circle(&mut s);
+    run(&mut s, "document.units", json!({"units": "in"}));
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "0.2 in"}));
+    run(&mut s, "construct.point.along_path", json!({"path": path, "distance": "1 + w", "name": "P"}));
+    run(&mut s, "construct.axis.edge", json!({"edge": path, "distance": "1 + w", "name": "Tangent"}));
+    run(&mut s, "construct.plane.along_path", json!({"path": path, "distance": "1 + w", "name": "Section"}));
+    let there = round(20.0, 1.524).0;
+    let made = [("P", point(&s, "P")), ("Tangent", axis(&s, "Tangent").0), ("Section", plane(&s, "Section").origin)];
+    let wrong: Vec<_> = made.iter().filter(|(_, at)| at.dist(there) >= 1e-9).collect();
+    assert!(wrong.is_empty(), "not at {there:?}: {wrong:?}");
+}
+
 /// #36618: a place on a path is one of a fraction and a distance, inside the path; a design with
 /// fractions alone saves as before, and one saved without the new fields reads the same.
 #[test]

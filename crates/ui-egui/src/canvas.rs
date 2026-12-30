@@ -5053,7 +5053,14 @@ fn draw_path_plane(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, p
                     Some(length) => {
                         let step = snap_step(app.cam.half_height(), grid_draw_context(app, proj));
                         let decimals = app.preferences.length_decimals;
-                        crate::length_input::model_drag(&app.session.doc, ((moved * length / step).round() * step).min(length), step, decimals)
+                        let snapped = (moved * length / step).round() * step;
+                        // The path's end is on no step: rounded, it would lie short of the end or
+                        // past it, where the plane is refused.
+                        if snapped >= length || moved >= 1.0 {
+                            crate::length_input::model(&app.session.doc, length)
+                        } else {
+                            crate::length_input::model_drag(&app.session.doc, snapped, step, decimals)
+                        }
                     }
                     None => {
                         let digits: usize = if free { 5 } else { 2 };

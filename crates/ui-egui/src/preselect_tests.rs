@@ -7394,6 +7394,62 @@ fn plane_along_path_slides_by_distance_with_the_handle() {
     assert!(plane.origin.dist(Vec3::new(along, 0.0, 0.0)) < 1e-6, "{plane:?}");
 }
 
+/// #36618: dragged past either end of a path 40.9236 mm long, Plane Along Path's handle writes that
+/// end exactly: its length rounded to the fields' decimals would lie short of it or be refused.
+#[test]
+fn plane_along_path_dragged_past_an_end_goes_to_the_end() {
+    let mut ends = Vec::new();
+    for to in [-6.0, 47.0] {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length": 40.9236, "width": 30, "height": 20})).unwrap();
+        h.app.start("construct.plane.along_path");
+        h.frames(2);
+        let d = h.app.dialog.as_mut().unwrap();
+        d.inputs[0].items = vec![crate::dialogs::edge_sel(&h.app.session, Vec3::new(20.0, 0.0, 0.0)).unwrap()];
+        let d = h.app.dialog.as_mut().unwrap();
+        let Kind::PathPlane { place, .. } = &mut d.kind else { panic!("{:?}", d.kind) };
+        (place.by_distance, place.distance) = (true, "20 mm".into());
+        h.frames(4);
+        h.step(&json!({"drag":[{"handle":"path_plane"},{"world":[to,0,0]}]})).unwrap();
+        let d = h.app.dialog.as_ref().unwrap();
+        let Kind::PathPlane { place, .. } = &d.kind else { panic!("{:?}", d.kind) };
+        ends.push(place.distance.trim_end_matches(" mm").parse::<f64>().unwrap());
+        let (cmd, params) = apply_commands(&h.app, d).unwrap().remove(0);
+        h.app.dialog = None;
+        let id = h.app.run(&cmd, params).unwrap()["feature"].as_u64().unwrap();
+        let x = solidcraft_engine::view::construction_planes(&h.app.session).into_iter().find(|p| p.0 == id).map(|p| p.2.origin.x);
+        let end = if to < 0.0 { 0.0 } else { 40.9236 };
+        assert!(x.is_some_and(|x| (x - end).abs() < 1e-9), "dragged to {to}: {x:?}");
+    }
+    // The edge may run either way.
+    ends.sort_by(f64::total_cmp);
+    assert_eq!(ends, [0.0, 40.9236]);
+}
+
+/// #36618: Axis Through Edge at a component's origin, which no vertex or feature stands for, comes
+/// back with that point in its row, and OK without a change keeps it. The rim is 10 mm round
+/// (10, 0, 0), so it runs through the origin.
+#[test]
+fn axis_through_edge_at_a_component_origin_edits_in_place() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    let part = h.app.run("component.create", json!({"name": "Part", "grounded": false})).unwrap();
+    let origin = format!("o:{}/origin/O", part["occurrence"].as_u64().unwrap());
+    h.app.run("solid.cylinder", json!({"base": [10, 0, 0], "radius": 10, "height": 10})).unwrap();
+    let id = h.app.run("construct.axis.edge", json!({"edge": {"edge": [10, 10, 0]}, "at": origin})).unwrap()["feature"].as_u64().unwrap();
+    let before = h.app.session.doc.to_json();
+    h.app.edit_feature(id);
+    h.frames(2);
+    let d = h.app.dialog.as_ref().expect("Edit opens the axis's dialog");
+    assert_eq!((d.inputs[0].items.len(), d.inputs[1].items.len()), (1, 1), "{:?}", d.inputs);
+    let params = apply_commands(&h.app, d).unwrap().remove(0).1;
+    assert!(params["params"].get("at").is_some() && params["params"].get("t").is_none(), "{params}");
+    h.step(&json!({"key":"Enter"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+    assert_eq!(h.app.session.doc.to_json(), before, "OK without a change changes nothing");
+}
+
 /// #36618: Axis Through Edge asks for a place on a curved edge only. On a straight one it sends
 /// the edge alone, as before; on a rim it sends the place, and Edit brings the place back.
 #[test]
@@ -7493,7 +7549,7 @@ fn tools_along_a_path_take_a_point_that_says_where() {
     let mut h = crate::scenario::Harness::new();
     let (arc, mark) = quarter_with_a_mark(&mut h);
     // A quarter of 90° round.
-    let at = Vec3::new(20.0 * std::f64::consts::FRAC_PI_8.cos(), 20.0 * std::f64::consts::FRAC_PI_8.sin(), 0.0);
+    let at = Vec3::new(20.0 * std::f64::consts::FRAC_PI_8.det_cos(), 20.0 * std::f64::consts::FRAC_PI_8.det_sin(), 0.0);
     for (command, path) in [("construct.plane.along_path", "path"), ("construct.point.along_path", "path"), ("construct.axis.edge", "edge")] {
         h.app.start(command);
         h.frames(2);
@@ -7548,7 +7604,7 @@ fn a_point_under_the_handle_is_picked_for_at_point() {
     h.app.dialog.as_mut().unwrap().active = 1;
     h.frames(4);
     assert!(h.app.dialog.as_ref().unwrap().path_plane_grip.is_none(), "it makes way for the pick");
-    let at = [20.0 * std::f64::consts::FRAC_PI_8.cos(), 20.0 * std::f64::consts::FRAC_PI_8.sin(), 0.0];
+    let at = [20.0 * std::f64::consts::FRAC_PI_8.det_cos(), 20.0 * std::f64::consts::FRAC_PI_8.det_sin(), 0.0];
     h.step(&json!({"click": {"world": at}})).unwrap();
     let d = h.app.dialog.as_ref().unwrap();
     let Some(Sel::ConstructionPoint { name, .. }) = d.inputs[1].items.first() else { panic!("{:?}", d.inputs[1].items) };

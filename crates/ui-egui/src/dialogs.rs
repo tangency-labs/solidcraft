@@ -18007,13 +18007,16 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             }
             // An axis along a tangent comes back with its place on the edge too (#36618).
             if let (
-                solidcraft_engine::doc::construct::AxisDef::AlongPath { t, by_distance, chain, .. },
+                solidcraft_engine::doc::construct::AxisDef::AlongPath { t, by_distance, chain, at, .. },
                 Kind::Construct { t: position, place, chain: along_chain, .. },
             ) = (def, &mut d.kind)
             {
                 *position = Some(place.reopen(s, t, *by_distance));
                 *along_chain = Some(*chain);
                 (place.saved, place.hidden) = (true, false);
+                // Its row shows every point, a component's origin too: an empty one gives the
+                // axis its position instead.
+                refill_path_point(s, &mut d, at.as_deref());
             }
             d
         }
