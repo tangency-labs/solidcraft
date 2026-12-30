@@ -1,1 +1,0 @@
-sketch: a round wall projected along its axis keeps its link (#29732)

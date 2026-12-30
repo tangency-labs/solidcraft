@@ -24,6 +24,10 @@ The family and edition travel with each record; conversion is never automatic.
 - One tolerance compartment: width, diameter or spherical diameter, a value in
   millimetres, optional maximum/least material modifier and optional projected
   height. No arbitrary symbol strings or mutually conflicting material modifiers.
+- A text beside the tolerance value (`tolerance_text`, on a drawing's frames), such as
+  `TBD`: up to 24 characters the lettering has, right after the number. It is words,
+  not grammar: nothing here reads it, and the rest of the frame is checked as before. It
+  can't start with a digit, a point or a dash, which would read as part of the number.
 - A surface or derived feature of size is explicitly recorded. Roundness,
   cylindricity, profiles and runout control surfaces in this subset. Position,
   concentricity/coaxiality and symmetry control derived size features here.
@@ -79,6 +83,74 @@ that cited datums exist, are unique within the part, are size features when a
 material modifier requires that, or constrain the intended degrees of freedom.
 Those checks need a document/model context absent from this foundation slice.
 
+## Finding missing checks in a first report
+
+Use `annotation.check.audit` when you have a checklist and a first report for
+one **model annotation plane**. Prepare the complete list of expected checks
+independently, including rules the checker has never implemented. The usual
+`annotation.check` reply lists problems and omits successes. It cannot supply
+either the checklist or positive evidence that a check ran.
+
+For example, the shop expects a comparison of two bore sizes, an exception
+on the second size only and a check of the position frame's datum. Replace the
+example plane, dimension, frame and datum IDs with ones from `annotation.list`.
+The shop rule names and evidence below illustrate the input format.
+
+```json
+{
+  "catalog": {
+    "scope": {"document":"Plate rev A","plane":7,"catalog_version":"shop-1","edition":"iso1101_2017_iso5459_2024"},
+    "obligations": [
+      {"key":{"rule":"size_pair","target":{"dimension":"k1"}}, "dependencies":[{"dimension":"k2"}],
+       "source":"internal_advice","basis":"Compare the two size limits","applicability":"applicable"},
+      {"key":{"rule":"local_exception","target":{"dimension":"k2"}},
+       "source":"internal_advice","basis":"Shop exception on bore two","applicability":"applicable"},
+      {"key":{"rule":"datum_scope","target":{"frame":9}}, "dependencies":[{"datum":8}],
+       "source":"internal_advice","basis":"Check the common datum","applicability":"applicable"}
+    ]
+  },
+  "report": {
+    "scope": {"document":"Plate rev A","plane":7,"catalog_version":"shop-1","edition":"iso1101_2017_iso5459_2024"},
+    "checks": [
+      {"key":{"rule":"datum_scope","target":{"frame":9}},"implementation":"v1","outcome":"passed","evidence":"A found"},
+      {"key":{"rule":"size_pair","target":{"dimension":"k1"}},"implementation":"v1","outcome":"passed","evidence":"Both sizes 11.95 to 12.05"}
+    ]
+  }
+}
+```
+
+With those targets present, the result has three applicable obligations,
+two evaluated, zero violations and one `missing_check` for `local_exception`
+on `k2`. This means the report supplied no check for that key. Look in
+`unmapped` for reported checks outside the catalog. Row order is immaterial.
+The key is the rule and its typed target within the plane.
+
+- Both inputs must name the same document revision, plane, catalog version
+  and edition. The caller maintains the revision identifiers and must pair
+  them with the correct open design. The command checks the plane and its
+  effective edition (`iso1101_2017_iso5459_2024` or `asme_y14_5_2018`).
+  If changing units changes an automatic standard, the previous edition
+  is refused. `explicit_standard` identifies a component override.
+- `declared` includes every obligation. Only `"applicable"` enters `applicable`.
+  Use `{"uncertain":"reason"}` for unresolved applicability and
+  `{"not_applicable":"reason"}` for an exclusion. A check on an excluded
+  target contradicts the catalog. Empty catalogs and duplicate keys are refused.
+- Only `passed` and `finding` count as evaluated. A finding adds a violation.
+  A checker can also report `missing_geometry` or `uncertain` with evidence.
+  Missing or lost targets and dependencies appear in `unavailable` and block
+  evaluation even if a check says it passed. Limit each input to 4096 rows
+  and each obligation to 32 dependencies.
+- The catalog author supplies the basis and labels its source as
+  `normative_requirement`, `exchange_recommendation` or `internal_advice`.
+  An optional `review` names the `implementation`, `positive_test` and
+  `negative_test`. The output marks `review_matches` false for absent or
+  mismatched review evidence. An optional `waiver` records `accepted_by`
+  and `reason` on that obligation without affecting counts.
+
+The command neither verifies the supplied evidence nor certifies the catalog
+as a complete standard. Keep both inputs separately from the design. Reuse
+them only for the same revision. The audit makes no edits.
+
 ## Which tolerances fit a model pick
 
 The grammar above doesn't know what a frame is on. For model annotations, five rules
@@ -102,6 +174,10 @@ cone has no one direction, a ball's outline has a diameter and no one axis, a da
 not be found. Each rule also names the standards it is used for, today ISO and ASME. In a
 standard it doesn't name, it answers `unchecked` too, so another family can be added rule
 by rule. The five follow from the shapes alone and quote no clause of a standard.
+
+`annotation.check` also names a plane on a face as `turned_part` when a version before the plane's sketch kept where
+its part stood (`plane_placement`) saved it on a part standing turned. Its dimensions can measure wrong
+lengths. They are not changed: make the plane and its dimensions again.
 
 Not covered yet: a datum on a hole's wall and a frame on the same hole's diameter
 dimension are told apart by what was picked, so `self_datum` doesn't list that pair.
@@ -166,7 +242,8 @@ to the deferred leader/attachment layer.
 
 All geometry is original code: lines, analytic circular arcs and filled runout
 arrowheads, plus a small original single-stroke alphabet for values, decimal point,
-comma, narrow space (U+202F) and datum letters. Characteristic and modifier Unicode characters are transcriptions only;
+comma, narrow space (U+202F), datum letters and the text beside a tolerance (which also
+has a space and `- / ( ) *`). Characteristic and modifier Unicode characters are transcriptions only;
 no font glyph is used to draw a symbol. No standard's figures, fonts, text or
 commercial CAD assets/code were copied.
 
