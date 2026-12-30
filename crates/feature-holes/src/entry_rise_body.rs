@@ -152,10 +152,11 @@ fn curved_entry_rise(
     let (d0, r_reach) = k::effective_reach(arr(position), arr(foot), arr(normal), reach);
     let max_h = k::max_box_rise(bb, arr(foot), arr(normal), tol);
     let rise_from_foot = if body.takes_exact_queries() {
-        let spline_rise = body.try_record().ok().and_then(|r| r.faces.get(face)).and_then(|rec| {
-            let eval = probe::surface_eval(&rec.surface)?;
+        let spline_rise = body.face_exact(face).and_then(|exact| {
+            let eval = probe::surface_eval(&exact.surface)?;
+            let domain = body.face_domain(face)?;
             probe::probe(body, "spline_face_entry_rise", |p| {
-                k::spline_face_entry_rise(&eval, p, face, rec.domain, arr(foot), face_n, arr(normal), r_reach, tol)
+                k::spline_face_entry_rise(&eval, p, face, domain, arr(foot), face_n, arr(normal), r_reach, tol)
             })
             .ok()
             .flatten()

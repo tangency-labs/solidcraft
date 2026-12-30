@@ -6,6 +6,7 @@
 use std::time::Duration;
 
 use serde_json::json;
+use solidcraft_engine::Sel;
 
 use crate::scenario::Harness;
 
@@ -242,6 +243,81 @@ fn cancel_on_the_computing_toast_gives_up_on_the_move() {
     h.app.run_heavy("timeline.roll_to", json!({"position": 1})).unwrap();
     until_settled(&mut h);
     assert_eq!(marker(&h), Some(1));
+}
+
+/// A sketch being edited with three loose lines in it (12 degrees of freedom), and an Auto
+/// Constrain started from the ribbon that is held computing until the returned sender is used.
+fn auto_constraining() -> (Harness, std::sync::mpsc::Sender<()>) {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.preferences.operations_panel = false;
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    for (a, b) in [([5, 5], [30, 5]), ([40, 8], [40, 25]), ([10, 30], [25, 42])] {
+        h.app.run("sketch.line", json!({"points": [a, b]})).unwrap();
+    }
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    let (go, gate) = std::sync::mpsc::channel();
+    h.app.apply_gate = Some(std::sync::Arc::new(std::sync::Mutex::new(gate)));
+    h.step(&json!({"start": "sketch.auto_constrain"})).unwrap();
+    assert!(h.app.auto_constraining(), "it computes beside the window");
+    (h, go)
+}
+
+/// The constraints and dimensions of the design's only sketch.
+fn constraints(h: &Harness) -> usize {
+    let id = h.app.session.doc.features.first().map(|f| f.id).unwrap();
+    solidcraft_engine::cmd::family_support::read_sketch(&h.app.session.doc, id).unwrap().constraints.len()
+}
+
+/// Auto Constrain solves the sketch up to thousands of times: the window goes on meanwhile, with
+/// the "Computing" toast and its Cancel, and the sketch being edited is no reason to wait (#40053).
+#[test]
+fn auto_constrain_computes_off_the_window_thread_and_lands_in_the_open_sketch() {
+    let (mut h, go) = auto_constraining();
+    h.frames(2);
+    assert_eq!(constraints(&h), 0, "the sketch is as it was while it computes");
+    assert!(crate::scenario::handle_at("toast:computing:cancel").is_some(), "the toast has a Cancel");
+    go.send(()).unwrap();
+    until_settled(&mut h);
+    // One horizontal and one vertical line, then a dimension for each of the 10 freedoms left.
+    assert_eq!(constraints(&h), 12);
+    assert!(h.app.session.active_sketch.is_some(), "the sketch stays open");
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(constraints(&h), 0, "one step to undo");
+}
+
+#[test]
+fn cancel_on_the_computing_toast_gives_up_on_auto_constrain() {
+    let (mut h, go) = auto_constraining();
+    h.frames(2);
+    h.step(&json!({"click": {"handle": "toast:computing:cancel"}})).unwrap();
+    go.send(()).unwrap();
+    until_settled(&mut h);
+    assert!(!h.app.auto_constraining());
+    assert_eq!(constraints(&h), 0);
+    assert!(h.app.session.active_sketch.is_some(), "the sketch stays open");
+}
+
+/// Finish Sketch waits for the Auto Constrain it was asked after; Cancel Sketch gives it up.
+#[test]
+fn leaving_the_sketch_while_auto_constrain_computes() {
+    let (mut h, go) = auto_constraining();
+    h.app.finish_sketch();
+    assert!(h.app.session.active_sketch.is_some(), "Finish waits its turn");
+    // For the Auto Constrain, and for the Finish behind it.
+    go.send(()).unwrap();
+    go.send(()).unwrap();
+    until_settled(&mut h);
+    assert!(h.app.session.active_sketch.is_none());
+    assert_eq!(constraints(&h), 12);
+
+    let (mut h, go) = auto_constraining();
+    h.app.cancel_sketch();
+    drop(go);
+    until_settled(&mut h);
+    assert!(h.app.session.active_sketch.is_none() && !h.app.auto_constraining());
+    assert!(h.app.session.doc.features.is_empty(), "the new sketch is gone");
+    assert!(!h.app.status.as_ref().is_some_and(|(_, _, error)| *error), "{:?}", h.app.status);
 }
 
 /// A feature edit applying has the dialog's own Cancel, so its toast has none.
@@ -4259,4 +4335,480 @@ fn break_links_held_by_a_sketch_keep_their_order() {
         assert_eq!(linked(&h, components), [true, true]);
         let _ = std::fs::remove_dir_all(folder);
     }
+}
+
+/// A design of two components, each a drilled block, both copied; what is computed runs off the
+/// window thread.
+fn two_copied_parts() -> Harness {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    let paths = [("Left", 0), ("Right", 60)].map(|(name, x)| {
+        let made = h.app.run("component.create", json!({"name": name})).unwrap();
+        h.app.run("solid.box", json!({"corner": [x, 0, 0], "length": 40, "width": 30, "height": 20})).unwrap();
+        h.app.run("solid.cylinder", json!({"base": [x + 10, 10, -1], "axis": [0, 0, 1], "radius": 2, "height": 30, "operation": "cut"})).unwrap();
+        h.app.run("component.activate", json!({"component": 0})).unwrap();
+        vec![made["occurrence"].as_u64().unwrap()]
+    });
+    let items: Vec<_> = paths.iter().map(|path| json!({"type": "occurrence", "path": path})).collect();
+    h.app.run("select.set", json!({"items": items})).unwrap();
+    assert!(crate::edit_clipboard::copy(&mut h.app));
+    h.app.status = None;
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    h
+}
+
+fn component_names(h: &Harness) -> Vec<String> {
+    h.app.session.doc.components.iter().map(|c| c.name.clone()).collect()
+}
+
+/// Paste New held the window until every copy was made and checked: most of a minute for four
+/// hundred parts (#35940). The window goes on drawing, nothing is in until a copy is whole, and
+/// then both are, selected whatever was picked meanwhile, with one message and an undo step each.
+#[test]
+fn paste_new_computes_off_the_window_thread_and_then_selects_the_copies() {
+    let mut h = two_copied_parts();
+    let (undo, features) = (h.app.session.undo.len(), h.app.session.doc.features.len());
+    let before = component_names(&h);
+    let release = hold_work(&mut h);
+    assert!(crate::edit_clipboard::paste_as(&mut h.app, None, true));
+    h.frames(3);
+    assert!(h.app.computing_since().is_some(), "it computes beside the window");
+    assert_eq!((component_names(&h), h.app.session.doc.features.len()), (before.clone(), features), "nothing half pasted");
+    h.app.run("select.clear", json!({})).unwrap();
+    drop(release);
+    let window = std::sync::Arc::new(solidcraft_engine::doc::progress::Progress::default());
+    solidcraft_engine::doc::progress::watch(window.clone(), || until_settled(&mut h));
+    assert_eq!(window.features(), (0, 0), "nothing is evaluated on the window thread");
+    assert_eq!(component_names(&h).len(), before.len() + 2, "{:?}", status(&h));
+    assert_eq!(h.app.session.doc.features.len(), 2 * features, "both histories came along");
+    assert_eq!(h.app.session.undo.len(), undo + 2, "a step for each copy");
+    assert_eq!(status(&h), Some(("Pasted a new copy of Left:1, Right:1".into(), false)));
+    let picked: Vec<String> = h
+        .app
+        .session
+        .selection
+        .iter()
+        .map(|sel| {
+            let Sel::Occurrence { path } = sel else { panic!("a component is selected, not {sel:?}") };
+            let component = h.app.session.occurrence_placement(path).unwrap().component;
+            h.app.session.doc.components.iter().find(|c| c.id == component).unwrap().name.clone()
+        })
+        .collect();
+    assert_eq!(picked.len(), 2);
+    assert!(picked.iter().all(|name| !before.contains(name)), "the copies are selected, not {picked:?}");
+    assert!(h.app.pastes.is_empty());
+}
+
+/// A paste waits for the sketch opened while it computed, and an Auto Constrain of that sketch goes
+/// past it: it lands in the open sketch, and after Finish Sketch the copies are in, once.
+#[test]
+fn auto_constrain_goes_past_a_paste_that_waits_for_the_sketch() {
+    let mut h = two_copied_parts();
+    let (before, features) = (component_names(&h), h.app.session.doc.features.len());
+    let release = hold_work(&mut h);
+    assert!(crate::edit_clipboard::paste_as(&mut h.app, None, true));
+    h.app.run("select.clear", json!({})).unwrap();
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    let sketch = h.app.session.active_sketch.unwrap();
+    for (a, b) in [([5, 5], [30, 5]), ([40, 8], [40, 25]), ([10, 30], [25, 42])] {
+        h.app.run("sketch.line", json!({"points": [a, b]})).unwrap();
+    }
+    h.step(&json!({"start": "sketch.auto_constrain"})).unwrap();
+    assert!(h.app.auto_constraining(), "it waits its turn behind the paste that computes");
+    let constraints = |h: &Harness| solidcraft_engine::cmd::family_support::read_sketch(&h.app.session.doc, sketch).unwrap().constraints.len();
+    assert_eq!(constraints(&h), 0);
+    drop(release);
+    for _ in 0..500 {
+        if !h.app.auto_constraining() {
+            break;
+        }
+        h.frames(1);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(constraints(&h), 12, "{:?}", status(&h));
+    assert_eq!(h.app.session.active_sketch, Some(sketch), "the sketch stays open");
+    assert_eq!(component_names(&h), before, "the paste waits for the sketch to close");
+    h.app.finish_sketch();
+    until_settled(&mut h);
+    assert!(h.app.session.active_sketch.is_none());
+    assert_eq!(constraints(&h), 12);
+    assert_eq!(component_names(&h).len(), before.len() + 2, "both copies are in, once: {:?}", status(&h));
+    assert_eq!(h.app.session.doc.features.len(), 2 * features + 1, "their histories, and the sketch");
+}
+
+/// Cancel leaves the design as it was and drops the copies still waiting; the same paste can be
+/// asked for again.
+#[test]
+fn a_cancelled_paste_new_changes_nothing() {
+    let mut h = two_copied_parts();
+    let doc = h.app.session.doc.clone();
+    let release = hold_work(&mut h);
+    assert!(crate::edit_clipboard::paste_as(&mut h.app, None, true));
+    h.app.cancel_computing();
+    drop(release);
+    h.frames(5);
+    assert!(std::sync::Arc::ptr_eq(&doc, &h.app.session.doc) || doc.features == h.app.session.doc.features);
+    assert_eq!((h.app.pastes.len(), h.app.deferred_queue.len(), status(&h)), (0, 0, None));
+    h.app.apply_gate = None;
+    assert!(crate::edit_clipboard::paste_as(&mut h.app, None, true));
+    until_settled(&mut h);
+    assert_eq!(h.app.session.doc.features.len(), 2 * doc.features.len(), "{:?}", status(&h));
+}
+
+/// The first of two copies is in and left a joint behind, and the second is cancelled: what is in and
+/// what it left are said, which only the end of the whole paste said before (#42177 review).
+#[test]
+fn a_paste_cancelled_midway_says_what_its_copy_left_behind() {
+    let mut h = two_copied_parts();
+    h.app.run("joint.as_built", json!({"type": "rigid", "a": "Left:1", "b": "Right:1", "name": "Seat"})).unwrap();
+    h.app.status = None;
+    let before = component_names(&h).len();
+    h.app.apply_off_thread = Some(Duration::from_secs(60));
+    assert!(crate::edit_clipboard::paste_as(&mut h.app, None, true));
+    assert_eq!((component_names(&h).len(), status(&h)), (before + 1, None), "the second computes");
+    h.app.cancel_computing();
+    h.frames(2);
+    assert_eq!((component_names(&h).len(), h.app.pastes.len()), (before + 1, 0));
+    let said = status(&h).expect("a message");
+    assert!(said.0.starts_with("Pasted a new copy of Left:1. ") && said.0.contains("Seat") && !said.1, "{said:?}");
+}
+
+/// A paste of two is cancelled with one copy in, and nothing left behind: that copy is named as well
+/// (#42177 review).
+#[test]
+fn a_paste_cancelled_midway_names_the_copies_that_are_in() {
+    let mut h = two_copied_parts();
+    h.app.status = None;
+    h.app.apply_off_thread = Some(Duration::from_secs(60));
+    assert!(crate::edit_clipboard::paste_as(&mut h.app, None, true));
+    h.app.cancel_computing();
+    h.frames(2);
+    assert_eq!(status(&h), Some(("Pasted a new copy of Left:1".into(), false)));
+}
+
+/// A new design takes the place of one in which the first of two copies is in and the second computes:
+/// nothing is said of a copy in it (#42177 review).
+#[test]
+fn a_new_design_is_not_told_of_a_paste_into_the_old_one() {
+    let mut h = two_copied_parts();
+    h.app.status = None;
+    let before = component_names(&h).len();
+    h.app.apply_off_thread = Some(Duration::from_secs(60));
+    assert!(crate::edit_clipboard::paste_as(&mut h.app, None, true));
+    assert_eq!((component_names(&h).len(), h.app.pastes.len()), (before + 1, 1), "the second computes");
+    h.app.run("file.new", json!({})).unwrap();
+    h.frames(2);
+    assert_eq!((component_names(&h).len(), h.app.pastes.len()), (0, 0));
+    let said = status(&h);
+    assert!(said.as_ref().is_none_or(|(text, _)| !text.contains("Pasted")), "{said:?}");
+}
+
+/// The first of two copies is taken out again while the second computes: the second is selected. With
+/// one that is gone in the list, nothing was (#42177 review).
+#[test]
+fn a_copy_taken_out_during_the_paste_does_not_keep_the_others_unselected() {
+    let mut h = two_copied_parts();
+    let there: Vec<u64> = h.app.session.doc.components.iter().map(|c| c.id).collect();
+    h.app.apply_off_thread = Some(Duration::from_secs(60));
+    assert!(crate::edit_clipboard::paste_as(&mut h.app, None, true));
+    let new = |h: &Harness| -> Vec<u64> { h.app.session.doc.components.iter().map(|c| c.id).filter(|id| !there.contains(id)).collect() };
+    let first = new(&h);
+    assert_eq!(first.len(), 1, "the second computes");
+    h.app.run("component.delete", json!({"component": first[0]})).unwrap();
+    until_settled(&mut h);
+    let second = new(&h);
+    assert_eq!(second.len(), 1, "{:?}", status(&h));
+    let placed = h.app.session.doc.occurrence_of(second[0]).unwrap().id;
+    assert_eq!(h.app.session.selection, [Sel::Occurrence { path: vec![placed] }]);
+}
+
+/// A sheet that took the focus while a paste computed keeps its own picks when the copies are in
+/// (#42177 review). One copy: here the view of the model is the active one, and a second copy that
+/// starts would take the focus back to it, as any command run there does.
+#[test]
+fn a_paste_that_ends_leaves_the_picks_of_a_focused_sheet() {
+    let mut h = two_copied_parts();
+    h.app.copied_placements.truncate(1);
+    let before = component_names(&h).len();
+    let release = hold_work(&mut h);
+    assert!(crate::edit_clipboard::paste_as(&mut h.app, None, true));
+    crate::drawing_workspace::select_receiver(&mut h.app, true);
+    let of_the_sheet = h.app.session.selection.clone();
+    drop(release);
+    let ctx = egui::Context::default();
+    while h.app.deferred.is_some() || !h.app.deferred_queue.is_empty() {
+        h.app.poll_deferred(&ctx);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(component_names(&h).len(), before + 1, "{:?}", status(&h));
+    assert_eq!(h.app.session.selection, of_the_sheet);
+    crate::drawing_workspace::select_receiver(&mut h.app, false);
+    assert_eq!(h.app.session.selection.len(), 2, "the model's own picks, the two parts copied, come back");
+}
+
+/// The window waits for the first of several copies alone, however quick each one is: waited for
+/// one after another, they hold it for as long as all of them take.
+#[test]
+fn many_small_copies_do_not_hold_the_window_one_after_another() {
+    let mut h = two_copied_parts();
+    let before = component_names(&h).len();
+    h.app.apply_off_thread = Some(Duration::from_secs(60));
+    assert!(crate::edit_clipboard::paste_as(&mut h.app, None, true));
+    assert_eq!(component_names(&h).len(), before + 1, "the first is in, the second computes");
+    assert!(h.app.computing_since().is_some());
+    assert_eq!(h.app.apply_off_thread, Some(Duration::from_secs(60)), "what is run next is waited for as before");
+    until_settled(&mut h);
+    assert_eq!(component_names(&h).len(), before + 2);
+    assert_eq!(status(&h), Some(("Pasted a new copy of Left:1, Right:1".into(), false)));
+}
+
+/// Small copies that wait their turn go in together, those done within the moment the window grants
+/// any one command: a frame drawn for each made a paste of hundreds take twice as long (#42177 review).
+/// Two frames here: the one that the paste started beside the window, then the rest.
+#[test]
+fn small_copies_that_wait_go_in_together() {
+    let mut h = two_copied_parts();
+    let before = component_names(&h).len();
+    let again = h.app.copied_placements.first().cloned().unwrap();
+    h.app.copied_placements.extend(std::iter::repeat_n(again, 10));
+    h.app.apply_off_thread = Some(Duration::from_secs(60));
+    assert!(crate::edit_clipboard::paste_as(&mut h.app, None, true));
+    assert_eq!((component_names(&h).len(), h.app.deferred_queue.len()), (before + 1, 10));
+    let ctx = egui::Context::default();
+    while h.app.deferred.is_some() {
+        assert_eq!(h.app.deferred_queue.len(), 10, "none goes before the one that computes");
+        std::thread::sleep(Duration::from_millis(5));
+        h.app.poll_deferred(&ctx);
+    }
+    assert_eq!(component_names(&h).len(), before + 12, "the frame that found the second in took the rest");
+    assert_eq!((h.app.deferred_queue.len(), h.app.pastes.len()), (0, 0));
+}
+
+/// A copy computed beside the window wakes it as soon as it is in. The window looked every 100 ms, and
+/// a paste of hundreds stood idle for most of that in each of its frames (#42177 review).
+#[test]
+fn a_copy_that_is_in_wakes_the_window() {
+    let mut h = two_copied_parts();
+    let release = hold_work(&mut h);
+    assert!(crate::edit_clipboard::paste_as(&mut h.app, None, true));
+    let woken = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let ctx = egui::Context::default();
+    let wakes = woken.clone();
+    ctx.set_request_repaint_callback(move |info| wakes.lock().unwrap().push(info.delay));
+    h.app.poll_deferred(&ctx);
+    h.app.poll_deferred(&ctx);
+    assert!(h.app.deferred.is_some() && !woken.lock().unwrap().contains(&Duration::ZERO), "it still computes");
+    drop(release);
+    let since = std::time::Instant::now();
+    while !woken.lock().unwrap().contains(&Duration::ZERO) {
+        assert!(since.elapsed() < Duration::from_secs(60), "nobody woke the window");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Copies that wait behind one that computes are computed with it, and are still operations of their
+/// own: each has its undo step, and one cancelled meanwhile is not pasted, nor is its name said
+/// (#42177 review).
+#[test]
+fn copies_computed_together_stay_operations_of_their_own() {
+    let mut h = two_copied_parts();
+    let before = component_names(&h).len();
+    let again = h.app.copied_placements.first().cloned().unwrap();
+    h.app.copied_placements.extend(std::iter::repeat_n(again, 4));
+    h.app.apply_off_thread = Some(Duration::from_secs(60));
+    assert!(crate::edit_clipboard::paste_as(&mut h.app, None, true));
+    // The second, alone; then the third with the three behind it, one of which goes meanwhile.
+    let ctx = egui::Context::default();
+    while !h.app.deferred.as_mut().expect("the second computes").finished() {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    h.app.poll_deferred(&ctx);
+    let job = h.app.deferred.as_ref().expect("the third computes");
+    assert_eq!((job.ahead.len(), h.app.deferred_queue.len(), component_names(&h).len()), (3, 3, before + 2));
+    let gone = h.app.deferred_queue.get(1).map(|(_, _, serial)| *serial).unwrap();
+    // It goes only once its copy is among those computed.
+    let job = h.app.deferred.as_mut().unwrap();
+    while !job.finished() {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(job.computed_ahead().contains(&gone), "{gone} is not among {:?}", job.computed_ahead());
+    crate::operations::control(&mut h.app, &json!({ "cancel": format!("history:{gone}") })).unwrap();
+    until_settled(&mut h);
+    assert_eq!(component_names(&h).len(), before + 5, "{:?}", status(&h));
+    assert_eq!(status(&h), Some(("Pasted a new copy of Left:1, Right:1, Left:1, Left:1, Left:1".into(), false)));
+    assert_eq!(h.app.session.selection.len(), 5);
+    h.app.apply_off_thread = None;
+    for left in (0..5).rev() {
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(component_names(&h).len(), before + left, "an undo step each");
+    }
+}
+
+/// What waits goes on by itself: while the next command can start, the next frame is asked for at once,
+/// whether or not anything on screen moves (#42177 review). Here two undos asked for during a paste,
+/// a frame each after its copies, looked at through a context of its own, which nothing else asks.
+#[test]
+fn the_queue_asks_for_the_next_frame_while_a_command_can_start() {
+    let mut h = two_copied_parts();
+    let before = component_names(&h).len();
+    h.app.apply_off_thread = Some(Duration::from_secs(60));
+    assert!(crate::edit_clipboard::paste_as(&mut h.app, None, true));
+    h.app.undo_or_redo("edit.undo");
+    h.app.undo_or_redo("edit.undo");
+    assert_eq!((component_names(&h).len(), h.app.deferred_queue.len()), (before + 1, 2));
+    let mut waited_at_once = Vec::new();
+    while h.app.deferred.is_some() || !h.app.deferred_queue.is_empty() {
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let ctx = egui::Context::default();
+        let asks = asked.clone();
+        ctx.set_request_repaint_callback(move |info| asks.lock().unwrap().push(info.delay));
+        h.app.poll_deferred(&ctx);
+        let (waiting, soonest) = (h.app.deferred_queue.len(), asked.lock().unwrap().iter().min().copied());
+        if h.app.deferred.is_some() {
+            assert!(soonest.is_some_and(|delay| delay <= Duration::from_millis(100)), "{soonest:?} while one computes");
+            std::thread::sleep(Duration::from_millis(5));
+        } else if waiting > 0 {
+            assert_eq!(soonest, Some(Duration::ZERO), "{waiting} can start");
+            waited_at_once.push(waiting);
+        }
+    }
+    assert_eq!(waited_at_once, [1], "an undo in each of the last two frames");
+    assert_eq!(component_names(&h).len(), before, "both copies are taken back");
+}
+
+/// A paste of many parts keeps the operations panel: the first few that wait have a row each and one
+/// row stands for the rest, whose Cancel leaves none of them waiting (#42177 review). A row each made
+/// the panel taller than the view, and then it is not drawn.
+#[test]
+fn many_waiting_copies_keep_the_panel_and_fold_into_one_row() {
+    use crate::operations::MAX_WAITING_SHOWN;
+    let mut h = two_copied_parts();
+    let before = component_names(&h).len();
+    let again = h.app.copied_placements.first().cloned().unwrap();
+    h.app.copied_placements.extend(std::iter::repeat_n(again, 59));
+    let release = hold_work(&mut h);
+    assert!(crate::edit_clipboard::paste_as(&mut h.app, None, true));
+    h.frames(1);
+    assert_eq!(h.app.deferred_queue.len(), 60, "one computes, the rest wait");
+    assert!(h.app.operations.rect.is_some(), "the panel is drawn");
+    let shown = h.app.operations.rows(crate::operations::frame_ms(&h.ctx)).count();
+    assert_eq!(shown, 1 + MAX_WAITING_SHOWN + 1, "the computing one, the first that wait and the row for the rest");
+    crate::operations::cancel(&mut h.app, "history:more").unwrap();
+    assert_eq!(status(&h).map(|said| said.0).as_deref(), Some("56 waiting commands canceled"));
+    assert_eq!(h.app.deferred_queue.len(), MAX_WAITING_SHOWN, "only those with a row of their own wait still");
+    h.frames(1);
+    assert!(h.app.operations.rect.is_some());
+    drop(release);
+    until_settled(&mut h);
+    assert_eq!(component_names(&h).len(), before + 1 + MAX_WAITING_SHOWN);
+}
+
+/// A copy that fails after another is in leaves that one selected and says both: why it failed, and
+/// what was pasted (#42177 review). Here the second part is deleted before its turn.
+#[test]
+fn a_copy_that_fails_after_another_leaves_that_one_said_and_selected() {
+    let mut h = two_copied_parts();
+    let release = hold_work(&mut h);
+    assert!(crate::edit_clipboard::paste_as(&mut h.app, None, true));
+    let right = h.app.copied_placements.last().cloned().unwrap();
+    h.app.run("selection.delete", json!({"occurrences": [right.last().unwrap()]})).unwrap();
+    let left = component_names(&h);
+    drop(release);
+    until_settled(&mut h);
+    assert_eq!(component_names(&h).len(), left.len() + 1, "{:?}", status(&h));
+    let (said, error) = status(&h).expect("a message");
+    assert!(error && said.ends_with(". Pasted a new copy of Left:1") && !said.starts_with("Pasted"), "{said}");
+    assert_eq!((h.app.session.selection.len(), h.app.pastes.len(), h.app.deferred_queue.len()), (1, 0, 0));
+}
+
+/// One of two copies cancelled by its own row is not said to be pasted: only the other one is.
+#[test]
+fn a_paste_new_says_only_the_copies_that_landed() {
+    let mut h = two_copied_parts();
+    let before = component_names(&h);
+    let release = hold_work(&mut h);
+    assert!(crate::edit_clipboard::paste_as(&mut h.app, None, true));
+    let left = format!("history:{}", h.app.deferred.as_ref().unwrap().serial);
+    crate::operations::cancel(&mut h.app, &left).unwrap();
+    drop(release);
+    until_settled(&mut h);
+    assert_eq!(component_names(&h).len(), before.len() + 1, "{:?}", status(&h));
+    assert_eq!(status(&h), Some(("Pasted a new copy of Right:1".into(), false)));
+    assert_eq!((h.app.session.selection.len(), h.app.pastes.len()), (1, 0));
+}
+
+/// An empty design that a paste is computing for, and the paste of the body Alpha into it, held
+/// until the returned sender goes.
+fn paste_on_its_way_into_an_empty_design() -> (Harness, std::sync::mpsc::Sender<()>) {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    let mut other = solidcraft_engine_app::session();
+    other.execute("solid.box", &json!({"length": 4, "width": 5, "height": 6, "body_name": "Alpha"})).unwrap();
+    let copy = std::sync::Arc::new(solidcraft_engine::ForeignCopy::of(&other, vec!["Alpha".into()], Vec::new()).unwrap());
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    let release = hold_work(&mut h);
+    let params = json!({"component": 0, "component_path": [], "placement": "world"});
+    assert!(crate::paste_job::foreign(&mut h.app, copy, params, Vec::new()));
+    (h, release)
+}
+
+/// A design opened while a paste computes for the empty one gets a tab of its own: in the empty
+/// one's place it would take the bodies that were asked for there.
+#[test]
+fn a_design_opened_during_a_paste_does_not_take_its_bodies() {
+    let (mut h, release) = paste_on_its_way_into_an_empty_design();
+    let mut opened = solidcraft_engine_app::session();
+    opened.execute("solid.box", &json!({"length": 1, "width": 1, "height": 1, "body_name": "Opened"})).unwrap();
+    let tabs = h.app.docs.count();
+    assert!(crate::documents::adopt(&mut h.app, opened));
+    assert_eq!(h.app.docs.count(), tabs + 1);
+    drop(release);
+    h.frames(5);
+    let bodies = |h: &Harness| -> Vec<String> { h.app.session.model.state().bodies.iter().map(|b| b.name.to_string()).collect() };
+    assert_eq!(bodies(&h), ["Opened"]);
+    crate::documents::switch(&mut h.app, 0);
+    until_settled(&mut h);
+    assert_eq!(bodies(&h), ["Alpha"], "{:?}", status(&h));
+}
+
+/// Bodies pasted into a browser group that went meanwhile are in, and the message says that they
+/// are not in the group.
+#[test]
+fn a_paste_into_a_group_that_went_says_so() {
+    let (mut h, release) = paste_on_its_way_into_an_empty_design();
+    assert!(crate::paste_job::then_group(&mut h.app, None, json!({"component": 0, "folder": "bodies", "group": 987_654})));
+    drop(release);
+    until_settled(&mut h);
+    let said = status(&h).expect("a message");
+    assert!(said.0.starts_with("Pasted Alpha as imported bodies") && said.0.contains("but not into the group") && said.1, "{said:?}");
+    assert_eq!(h.app.session.model.state().bodies.len(), 1);
+}
+
+/// Bodies copied in another design come in beside the window too, are selected, and go into the
+/// browser group whose menu pasted them. Copying something else meanwhile changes nothing.
+#[test]
+fn bodies_of_another_design_paste_off_the_window_thread_into_a_group() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    let mut other = solidcraft_engine_app::session();
+    other.execute("solid.box", &json!({"length": 4, "width": 5, "height": 6, "body_name": "Alpha"})).unwrap();
+    other.execute("solid.box", &json!({"corner": [20, 0, 0], "length": 1, "width": 1, "height": 1, "body_name": "Beta"})).unwrap();
+    let copied = |name: &str| std::sync::Arc::new(solidcraft_engine::ForeignCopy::of(&other, vec![name.to_string()], Vec::new()).unwrap());
+    let group = h.app.run("browser.group", json!({"component": 0, "folder": "bodies", "name": "Copies"})).unwrap()["group"].clone();
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    let release = hold_work(&mut h);
+    let params = json!({"component": 0, "component_path": [], "placement": "world"});
+    assert!(crate::paste_job::foreign(&mut h.app, copied("Alpha"), params, Vec::new()));
+    assert!(crate::paste_job::then_group(&mut h.app, None, json!({"component": 0, "folder": "bodies", "group": group})));
+    h.app.session.foreign_copy = Some(copied("Beta"));
+    drop(release);
+    until_settled(&mut h);
+    let bodies: Vec<String> = h.app.session.model.state().bodies.iter().map(|b| b.name.to_string()).collect();
+    assert_eq!(bodies, ["Alpha"], "{:?}", status(&h));
+    assert_eq!(h.app.session.selection, [Sel::Body { name: "Alpha".into() }]);
+    let said = status(&h).expect("a message");
+    assert!(said.0.starts_with("Pasted Alpha as imported bodies (without their history)") && !said.1, "{said:?}");
+    let groups = &h.app.session.doc.browser_groups;
+    assert!(groups.len() == 1 && groups.iter().all(|group| group.has_item("Alpha")), "{groups:?}");
 }

@@ -18,7 +18,9 @@
 //!
 //! Break Link opens the linked file as a design of its own, which running it again here would
 //! open and evaluate again on the window thread (#37964). Its worker hands back the finished
-//! commands instead ([`computes_whole`]), and the window takes them as a dialog's OK does.
+//! commands instead ([`computes_whole`]), and the window takes them as a dialog's OK does. So does
+//! Auto Constrain, whose time goes into solving the sketch and not into features (#40053). A paste of
+//! components does the same: its checks of the copy would run here again ([`crate::paste_job`]).
 //!
 //! A delete first checks what it takes with it and what it would make fail (#2678): the
 //! timeline's Delete asks `timeline.dependents`, Delete on the selection runs `selection.delete`
@@ -62,6 +64,41 @@ pub struct Deferred {
     /// The finished command, for one its worker computes whole ([`computes_whole`]): in before
     /// `done` says so.
     whole: Option<std::sync::mpsc::Receiver<Whole>>,
+    /// The window to wake once that is in, given by the first frame that finds it computing.
+    wake: std::sync::Arc<std::sync::OnceLock<egui::Context>>,
+    /// The copies of a paste its worker goes on with ([`crate::paste_job::ahead`]): they stay in the
+    /// queue until they land with it.
+    pub(crate) ahead: Vec<u64>,
+    /// How many of [`Self::ahead`] the worker has computed: it stops after a while, and the rest wait on.
+    pub(crate) computed: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Deferred {
+    /// The copies computed with this one, once it is in: another that waits may be cancelled without
+    /// this one being computed again (#42177 review). Pinned by
+    /// `only_the_copies_computed_with_a_paste_must_wait_still`.
+    pub(crate) fn computed_ahead(&self) -> &[u64] {
+        self.ahead.get(..self.computed.load(std::sync::atomic::Ordering::Relaxed)).unwrap_or(&self.ahead)
+    }
+}
+
+/// Of three copies that wait behind a paste the worker computed one with it: a cancel of the last
+/// leaves what is computed as it is, and a cancel of the first does not (#42177 review).
+#[cfg(test)]
+#[test]
+fn only_the_copies_computed_with_a_paste_must_wait_still() {
+    let (mut job, _held) = Deferred::held("component.paste_new");
+    job.ahead = vec![1, 2, 3];
+    assert!(job.computed_ahead().is_empty());
+    job.computed.store(1, std::sync::atomic::Ordering::Relaxed);
+    let mut app = SolveApp::new(Default::default(), Default::default());
+    let wait = |app: &mut SolveApp, serials: &[u64]| {
+        app.deferred_queue = serials.iter().map(|serial| ("component.paste_new".into(), Value::Null, *serial)).collect();
+    };
+    wait(&mut app, &[1, 2]);
+    assert!(crate::paste_job::still_ahead(&app, job.computed_ahead()));
+    wait(&mut app, &[2, 3]);
+    assert!(!crate::paste_job::still_ahead(&app, job.computed_ahead()));
 }
 
 /// A command computed whole beside the window, or why it failed.
@@ -82,8 +119,19 @@ impl Deferred {
             serial: crate::operations::serial(),
             kept: None,
             whole: None,
+            wake: Default::default(),
+            ahead: Vec::new(),
+            computed: Default::default(),
         };
         (job, tx)
+    }
+
+    /// One computed whole wakes the window of `ctx` once it is in.
+    fn wakes(&mut self, ctx: &egui::Context) {
+        // It may have ended before it knew whom to wake.
+        if self.whole.is_some() && self.wake.set(ctx.clone()).is_ok() && self.finished() {
+            ctx.request_repaint();
+        }
     }
 
     pub(crate) fn finished(&mut self) -> bool {
@@ -114,6 +162,9 @@ impl Deferred {
             serial: crate::operations::serial(),
             kept: None,
             whole: None,
+            wake: Default::default(),
+            ahead: Vec::new(),
+            computed: Default::default(),
         };
         (job, tx)
     }
@@ -217,6 +268,7 @@ pub struct DocJobs {
     delete_check: Option<DeleteCheck>,
     dim_waiting: Vec<crate::dim_view::Waiting>,
     breaking_links: Vec<crate::break_links::BreakLinks>,
+    pastes: Vec<crate::paste_job::Paste>,
     released: Option<crate::joint_drag::Released>,
     pub(crate) chat_jobs: ChatJobs,
 }
@@ -339,7 +391,13 @@ fn replaced_by_a_later_one(id: &str) -> bool {
 /// Commands whose worker hands back the finished result, taken as it is, rather than what it
 /// evaluated for the command to run again here (see the module notes).
 fn computes_whole(id: &str) -> bool {
-    id == crate::break_links::COMMAND
+    id == crate::break_links::COMMAND || crate::paste_job::runs(id) || auto_constrains(id)
+}
+
+/// The Auto Constrain commands: their time goes into solving the sketch, which running them again
+/// here would repeat on the window thread (#40053). They work on the sketch being edited.
+pub(crate) fn auto_constrains(id: &str) -> bool {
+    matches!(id, "sketch.auto_constrain" | "sketch.auto_constrain_from_datum" | "sketch.finish_auto_constrain")
 }
 
 impl DocJobs {
@@ -375,6 +433,7 @@ impl SolveApp {
             delete_check: std::mem::replace(&mut self.delete_check, incoming.delete_check),
             dim_waiting: std::mem::replace(&mut self.dim_waiting, incoming.dim_waiting),
             breaking_links: std::mem::replace(&mut self.breaking_links, incoming.breaking_links),
+            pastes: std::mem::replace(&mut self.pastes, incoming.pastes),
             released: std::mem::replace(&mut self.released, incoming.released),
             chat_jobs: std::mem::replace(&mut self.chat_jobs, incoming.chat_jobs),
         }
@@ -452,7 +511,12 @@ impl SolveApp {
         // while submitting its own next step, then puts it back to wait for that step.
         crate::timeline::stop_playback(self);
         // One computed whole goes behind those asked for before it that still wait to land.
-        let behind = computes_whole(id) && self.deferred_queue.iter().any(|(queued, _, asked)| computes_whole(queued) && *asked < serial);
+        // Auto Constrain goes past one that waits for the sketch to close.
+        let behind = computes_whole(id)
+            && self
+                .deferred_queue
+                .iter()
+                .any(|(queued, _, asked)| computes_whole(queued) && *asked < serial && (self.whole_waits(id) || !self.whole_waits(queued)));
         if self.deferred.is_some() || behind {
             if replaced_by_a_later_one(id) && self.deferred_queue.last().is_some_and(|(q, _, _)| q == id) {
                 self.deferred_queue.pop();
@@ -460,6 +524,7 @@ impl SolveApp {
             self.deferred_queue.push((id.to_string(), params, serial));
             return Ok(Value::Null);
         }
+        crate::paste_job::prepare(self, serial);
         let start = if computes_whole(id) { self.begin_whole(id, &params, serial)? } else { self.begin_deferred(id, &params, serial) };
         match start {
             Start::Later(job) => {
@@ -512,10 +577,31 @@ impl SolveApp {
     fn land_whole(&mut self, id: &str, params: &Value, whole: Whole) -> Result<Value, String> {
         let revision = self.session.revision;
         let selected_before = self.session.selection.clone();
-        let r = whole
-            .and_then(|prepared| self.session.accept_commands(prepared).map_err(|e| e.to_string()))
-            .and_then(|replies| replies.into_iter().next_back().map(|(_, reply)| reply).ok_or_else(|| NO_RESULT.to_string()));
+        let all_bodies = self.session.selection_all_bodies;
+        let r = whole.and_then(|prepared| self.session.accept_commands(prepared).map_err(|e| e.to_string())).and_then(|replies| {
+            let mut replies = replies.into_iter().map(|(_, reply)| reply);
+            let first = replies.next().ok_or_else(|| NO_RESULT.to_string())?;
+            // The copies computed with it ([`crate::paste_job::ahead`]) are the next in the queue.
+            self.landed_with.extend(self.deferred_queue.drain(..replies.len()).zip(replies));
+            Ok(first)
+        });
+        if crate::drawing_workspace::selection_is_drawings(self) {
+            // The command selected in the model, and the picks here are those of a sheet that has the
+            // focus by now. Pinned by `a_paste_that_ends_leaves_the_picks_of_a_focused_sheet`.
+            self.session.selection.clone_from(&selected_before);
+            self.session.selection_all_bodies = all_bodies;
+        }
         self.after_command(id, params, revision, selected_before, r)
+    }
+
+    /// Each copy that landed with the one just finished is finished as if it had landed after it.
+    fn finish_landed_with(&mut self) {
+        for ((id, params, serial), reply) in std::mem::take(&mut self.landed_with) {
+            let selected = self.session.selection.clone();
+            let r = self.after_command(&id, &params, self.session.revision, selected, Ok(reply));
+            crate::paste_job::finished(self, serial, &r);
+            crate::operations::ended(self, &format!("history:{serial}"), crate::operations::Outcome::Done);
+        }
     }
 
     /// A file being read, picked or written, during which no command runs ([`Self::run`]).
@@ -523,15 +609,26 @@ impl SolveApp {
         self.file_load_holds() || self.file_picker.is_some() || self.saving.is_some() || crate::edit_in_place::saving_finish_host(self)
     }
 
-    /// Whether a command computed whole waits before it lands, or starts from the queue: a file
-    /// operation runs, or the person is in a sketch or has just pressed a dialog's OK, which it
-    /// would end or make fail.
-    fn whole_waits(&self) -> bool {
-        self.file_operation_runs()
-            || self.session.active_sketch.is_some()
-            || self.session.active_sheet_sketch.is_some()
-            || self.applying.is_some()
-            || self.pending_feature_edit.is_some()
+    /// Whether `id`, a command computed whole, waits before it lands, or starts from the queue: a
+    /// file operation runs, or the person is in a sketch or has just pressed a dialog's OK, which
+    /// it would end or make fail. Auto Constrain works on that sketch and doesn't wait for it.
+    fn whole_waits(&self, id: &str) -> bool {
+        computes_whole(id)
+            && (self.file_operation_runs()
+                || (!auto_constrains(id) && (self.session.active_sketch.is_some() || self.session.active_sheet_sketch.is_some()))
+                || self.applying.is_some()
+                || self.pending_feature_edit.is_some())
+    }
+
+    /// Whether Auto Constrain computes, or waits its turn.
+    pub(crate) fn auto_constraining(&self) -> bool {
+        self.deferred.as_ref().is_some_and(|job| auto_constrains(&job.command.0)) || self.deferred_queue.iter().any(|(id, _, _)| auto_constrains(id))
+    }
+
+    /// Give up an Auto Constrain that computes or waits its turn: the sketch it is for closes.
+    pub(crate) fn drop_auto_constrain(&mut self) {
+        self.deferred.take_if(|job| auto_constrains(&job.command.0));
+        self.deferred_queue.retain(|(id, _, _)| !auto_constrains(id));
     }
 
     /// Since when a command, or a delete's check, has been computing off the window thread (ms),
@@ -633,7 +730,7 @@ impl SolveApp {
         match replies {
             None => {
                 ended(self, "delete_check", Outcome::Failed("the delete could not be checked".into()));
-                self.set_status("the delete could not be checked", true);
+                self.set_status(tr!(self, "delete.check_failed"), true);
             }
             Some(_) if check.revision != self.session.revision => check.then.restart(self),
             Some(replies) => {
@@ -646,8 +743,10 @@ impl SolveApp {
     fn heavy_finished(&mut self, serial: u64, result: &Result<Value, String>) {
         crate::dim_view::heavy_finished(self, serial, result);
         crate::break_links::finished(self, serial, result);
+        crate::paste_job::finished(self, serial, result);
         crate::joint_drag::heavy_finished(self, serial, result);
         self.finish_plane_change(serial, result);
+        self.finish_landed_with();
     }
 
     /// Run the command computing as the operation `serial` now, waiting for the rest of its
@@ -678,11 +777,32 @@ impl SolveApp {
         crate::operations::ended(self, &format!("history:{serial}"), outcome);
     }
 
+    /// Start the next command waiting its turn, when none computes. True when it was a paste and is in.
+    fn start_next_queued(&mut self) -> bool {
+        // One computed whole waits in the queue while it could not land; the others go past it.
+        let next = self.deferred_queue.iter().position(|(id, _, _)| !self.whole_waits(id));
+        let Some(next) = next.filter(|_| self.deferred.is_none()) else { return false };
+        let (id, params, serial) = self.deferred_queue.remove(next);
+        let param_changes = (id == "parameters.change").then(|| params.clone());
+        let r = self.run_heavy_as(&id, params, serial);
+        if let Some(params) = param_changes
+            && self.deferred.is_none()
+        {
+            crate::params_dialog::deferred_change_finished(self, &params, r.as_ref().err().map(String::as_str));
+        }
+        if self.heavy_waiting(serial) {
+            return false;
+        }
+        self.heavy_finished(serial, &r);
+        crate::paste_job::runs(&id)
+    }
+
     /// Each frame: a command whose evaluation is in runs, then the next one waiting starts.
     pub(crate) fn poll_deferred(&mut self, ctx: &egui::Context) {
         crate::sketch_view::poll_refreshes(self, ctx);
         crate::dim_view::forget_dropped(self);
         crate::break_links::forget_dropped(self);
+        crate::paste_job::forget_dropped(self);
         crate::joint_drag::forget_dropped(self);
         // A drag's release would be refused while a file dialog is open or a file is read or
         // written, and its part go back: it lands after, or before the save that follows.
@@ -693,13 +813,14 @@ impl SolveApp {
         if let Some(job) = &mut self.deferred {
             if !job.finished() {
                 ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                job.wakes(ctx);
                 return;
             }
-            let held = job.whole.is_some() && self.whole_waits();
+            let held = self.deferred.as_ref().is_some_and(|job| job.whole.is_some() && self.whole_waits(&job.command.0));
             if held {
                 // Something asked for since (Finish Sketch, an undo in the sketch) goes first, or
                 // the two would wait for each other; this one is then computed for what it leaves.
-                if self.file_operation_runs() || self.deferred_queue.iter().all(|(id, _, _)| computes_whole(id)) {
+                if self.file_operation_runs() || self.deferred_queue.iter().all(|(id, _, _)| self.whole_waits(id)) {
                     ctx.request_repaint_after(std::time::Duration::from_millis(100));
                     return;
                 }
@@ -716,7 +837,12 @@ impl SolveApp {
                     // What was hidden, turned or picked meanwhile is no change of the design.
                     Some(Ok(prepared)) => {
                         prepared.keep_live_selection(&self.session);
-                        !prepared.is_current(&self.session)
+                        if crate::paste_job::runs(&id) {
+                            // A paste selects what it pasted, whatever was picked before.
+                            prepared.whatever_is_selected(&self.session);
+                        }
+                        // One of the copies computed with it was taken out of the queue.
+                        !prepared.is_current(&self.session) || !crate::paste_job::still_ahead(self, job.computed_ahead())
                     }
                     _ => job.revision != self.session.revision,
                 };
@@ -762,24 +888,29 @@ impl SolveApp {
                 }
             }
         }
-        // One computed whole waits in the queue while it could not land; the others go past it.
-        let next = if self.whole_waits() { self.deferred_queue.iter().position(|(id, _, _)| !computes_whole(id)) } else { Some(0) };
-        if self.deferred.is_none() && next.is_none() && !self.deferred_queue.is_empty() {
-            ctx.request_repaint_after(std::time::Duration::from_millis(100));
-        }
-        if self.deferred.is_none()
-            && let Some(next) = next.filter(|next| *next < self.deferred_queue.len())
+        // Small copies that wait go in together, as many as are done within the wait the window grants
+        // any one command: with a frame drawn for each, hundreds of them took twice as long as
+        // before they left the window's thread (#42177 review).
+        let since = crate::now_ms();
+        let wait = self.apply_off_thread;
+        while self.start_next_queued()
+            && self.deferred_queue.first().is_some_and(|(id, _, _)| crate::paste_job::runs(id))
+            && let Some(wait) = wait
         {
-            let (id, params, serial) = self.deferred_queue.remove(next);
-            let param_changes = (id == "parameters.change").then(|| params.clone());
-            let r = self.run_heavy_as(&id, params, serial);
-            if let Some(params) = param_changes
-                && self.deferred.is_none()
-            {
-                crate::params_dialog::deferred_change_finished(self, &params, r.as_ref().err().map(String::as_str));
-            }
-            if !self.heavy_waiting(serial) {
-                self.heavy_finished(serial, &r);
+            // The next is waited for no longer than what is left of that.
+            let spent = std::time::Duration::from_secs_f64((crate::now_ms() - since).max(0.0) / 1000.0);
+            let Some(left) = wait.checked_sub(spent).filter(|left| !left.is_zero()) else { break };
+            self.apply_off_thread = Some(left);
+        }
+        self.apply_off_thread = wait;
+        // The queue goes on by itself, whether or not anything on screen moves
+        // (#42177 review).
+        if self.deferred.is_none() && self.deferred_queue.iter().any(|(id, _, _)| !self.whole_waits(id)) {
+            ctx.request_repaint();
+        } else if self.deferred.is_some() || !self.deferred_queue.is_empty() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            if let Some(job) = &mut self.deferred {
+                job.wakes(ctx);
             }
         }
         if self.deferred.is_none()
@@ -848,6 +979,9 @@ impl SolveApp {
             serial,
             kept: Some(kept),
             whole: None,
+            wake: Default::default(),
+            ahead: Vec::new(),
+            computed: Default::default(),
         })
     }
 
@@ -869,11 +1003,16 @@ impl SolveApp {
         let copy = self.session.scratch();
         let command = (id.to_string(), params.clone());
         let commands = [command.clone()];
+        let (ahead, after): (Vec<u64>, Vec<Value>) = crate::paste_job::ahead(self, id, serial).unzip();
         let quality = crate::prefs::drawn_quality(self);
         let progress = std::sync::Arc::new(solidcraft_engine::doc::progress::Progress::default());
         let watching = progress.clone();
+        let computed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counting = computed.clone();
         let (tx, done) = std::sync::mpsc::channel();
         let (whole_tx, whole) = std::sync::mpsc::channel::<Whole>();
+        let wake = std::sync::Arc::new(std::sync::OnceLock::<egui::Context>::new());
+        let window = wake.clone();
         #[cfg(test)]
         let gate = self.apply_gate.clone();
         let worker = std::thread::Builder::new().name("history".into());
@@ -882,9 +1021,18 @@ impl SolveApp {
         #[cfg(target_os = "windows")]
         let worker = worker.stack_size(8 * 1024 * 1024);
         let spawned = worker.spawn(move || {
+            let since = std::time::Instant::now();
             let result = solidcraft_engine::doc::progress::watch(watching.clone(), || {
                 files.run(|| {
-                    let prepared = copy.compute_commands(&commands, None).map_err(|e| e.to_string())?;
+                    let mut prepared = copy.compute_commands(&commands, None).map_err(|e| e.to_string())?;
+                    let [(id, _)] = &commands;
+                    for params in after {
+                        // One that fails is computed again alone, and says why.
+                        if watching.is_cancelled() || since.elapsed() > crate::paste_job::TOGETHER || prepared.execute_after(id, &params).is_err() {
+                            break;
+                        }
+                        counting.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
                     // Its meshes only spare the window making them: without them it still lands.
                     let _ = prepared.warm_display(quality, || !watching.is_cancelled());
                     Ok(prepared)
@@ -901,6 +1049,10 @@ impl SolveApp {
                 let _ = whole_tx.send(result);
             }
             let _ = tx.send(None);
+            // Else the window looks up to 100 ms later, once for each frame of a paste of hundreds.
+            if let Some(window) = window.get() {
+                window.request_repaint();
+            }
         });
         if spawned.is_err() {
             return Ok(Start::Now(None, None));
@@ -918,6 +1070,9 @@ impl SolveApp {
             serial,
             kept: None,
             whole: Some(whole),
+            wake,
+            ahead,
+            computed,
         }))
     }
 
@@ -962,6 +1117,9 @@ impl SolveApp {
             serial,
             kept: None,
             whole: None,
+            wake: Default::default(),
+            ahead: Vec::new(),
+            computed: Default::default(),
         })
     }
 }
