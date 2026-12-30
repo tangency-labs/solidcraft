@@ -45,6 +45,7 @@ pub const ALLOWED: &[(&str, &str)] = &[
     ("hlr::prepare", LINES),
     ("hlr::prepare_body_unless_freeform", LINES),
     ("hlr::prepare_cancellable", LINES),
+    ("hlr::prepare_face", LINES),
     ("hlr::prepare_unless_freeform", LINES),
     ("iges_import", READS),
     ("loopback::hold", "solidcore again behind the interface, in builds with its feature only"),
