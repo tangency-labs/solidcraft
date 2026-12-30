@@ -586,8 +586,9 @@ crate::dialog_descriptor::dialog_descriptors! {
                 /// Grow to both sides of the curves (or of the sketch plane).
                 symmetric: bool,
             },
-            /// Delete picked faces, optionally healing the gap left behind.
-            DeleteFaces { heal: bool },
+            /// Delete picked faces, optionally healing the gap left behind or, with `heal` off,
+            /// closing it with a new face (`fill`).
+            DeleteFaces { heal: bool, fill: bool },
             ReplaceFace,
             /// Boundary Fill: the cells the tool bodies make (a point inside, a description, filled
             /// or not), found again when the tools change.
@@ -1927,7 +1928,7 @@ impl Dialog {
                 Kind::ReplaceFace,
                 vec![SelInput::new("Faces", PLANAR_FACES, true), SelInput::new("Target", PLANES | PLANAR_FACES, false)],
             ),
-            "face.delete" => Dialog::new(Kind::DeleteFaces { heal: true }, vec![SelInput::new("Faces", FACES, true).chains()]),
+            "face.delete" => Dialog::new(Kind::DeleteFaces { heal: true, fill: false }, vec![SelInput::new("Faces", FACES, true).chains()]),
             "solid.boundary_fill" => Dialog::new(
                 Kind::BoundaryFill { operation: 0, cells: Vec::new(), of: Vec::new(), at: None },
                 vec![SelInput::new("Tools", FILL_TOOLS, true)],
@@ -13781,9 +13782,13 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             }
             ("solid.replace_face", p)
         }
-        Kind::DeleteFaces { heal } => {
+        Kind::DeleteFaces { heal, fill } => {
             need(0, "faces")?;
-            ("face.delete", with_single_body(json!({"faces": face_points(0), "heal": heal}), sels(d, 0)))
+            let mut p = json!({"faces": face_points(0), "heal": heal});
+            if *fill && !*heal {
+                p["fill"] = json!(true);
+            }
+            ("face.delete", with_single_body(p, sels(d, 0)))
         }
         Kind::Align { .. } => crate::dialogs_align::command(app, d)?,
         Kind::ScanAlign(form) => crate::dialogs_scan_align::command(app, d, form)?,
@@ -18642,9 +18647,9 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             }
             d
         }
-        FeatureKind::DeleteFace { faces, body, heal, .. } => {
+        FeatureKind::DeleteFace { faces, body, heal, fill, .. } => {
             let mut d = start("face.delete")?;
-            d.kind = Kind::DeleteFaces { heal: *heal };
+            d.kind = Kind::DeleteFaces { heal: *heal, fill: *fill };
             if let Some(inp) = d.inputs.first_mut() {
                 inp.items = faces.iter().filter_map(|p| face_sel(s, p.0)).collect();
             }

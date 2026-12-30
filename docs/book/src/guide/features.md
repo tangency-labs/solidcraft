@@ -1092,6 +1092,11 @@ preview; **Esc** discards it.
 Press **Delete** on anything selected (bodies, faces, sketches, features, planes, components,
 canvases). It runs as one undoable step and lists the features that would go with it or fail.
 
+**Delete Face** closes the hole that the deleted faces leave in one of two ways. With **Heal** on, the
+faces around are extended until they meet, as when a fillet or a boss is taken off. With Heal off and
+**Fill** on, a new face closes each hole on its own edges and the faces around stay as they are. With
+both off the hole stays open, and a solid becomes a surface.
+
 **Press Pull** (Q) on a flat face of a solid moves the whole face, as Offset Face does: the faces
 beside it follow, so a flat cut along a round pin stays on the round. To stand straight walls on the
 face's outline instead, use **Extrude** (E). A profile, a flat face of an open body, and flat faces of several bodies are extruded;

@@ -973,3 +973,108 @@ fn each_half_of_a_boss_round_opened_by_a_cut_comes_off_with_one_pick() {
         assert_eq!(measured["bodies"][0]["closed"], json!(true), "{turns:?}: {measured}");
     }
 }
+
+/// The volume of `body`, that it is a closed solid, and how many faces it has.
+fn solid(s: &mut Session, body: &str) -> (f64, usize) {
+    let measured = run(s, "inspect.measure", json!({"bodies": [body]}));
+    assert_eq!(measured["bodies"][0]["closed"], json!(true), "{measured}");
+    (volume(s, body), faces(s, body))
+}
+
+/// #18129: with `fill` a new face closes the hole a deleted boss, bore, pocket, top or chamfer
+/// leaves, the body stays a solid and the faces around stay where they were.
+#[test]
+fn fill_closes_the_hole_with_a_face_and_keeps_the_solid() {
+    let near = |got: (f64, usize), volume: f64, faces: usize| {
+        assert!((got.0 - volume).abs() < 1e-6 * volume && got.1 == faces, "{got:?}, not {volume} with {faces} faces");
+    };
+    let plate = || {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Plate"}));
+        s
+    };
+    let fill = |s: &mut Session, faces: Value| run(s, "face.delete", json!({"faces": faces, "body": "Plate", "fill": true}));
+    // a boss: the plate's top keeps the hole the boss stood in, and a disc closes it
+    let mut s = plate();
+    run(&mut s, "solid.cylinder", json!({"base": [20, 15, 10], "radius": 5, "height": 8, "operation": "join"}));
+    fill(&mut s, json!([[25, 15, 14], [20, 15, 18]]));
+    near(solid(&mut s, "Plate"), 12000.0, 7);
+    // it is saved so, and a design without the key rebuilds as before
+    let json = s.doc.to_json();
+    assert!(json.contains("\"fill\""), "{json}");
+    let mut again = crate::session_new(solidcraft_doc::Document::from_json(&json).unwrap());
+    near(solid(&mut again, "Plate"), 12000.0, 7);
+    // a bore through the plate: a disc at each end
+    let mut s = plate();
+    run(&mut s, "solid.cylinder", json!({"base": [20, 15, -1], "radius": 5, "height": 12, "operation": "cut"}));
+    fill(&mut s, json!([[25, 15, 5]]));
+    near(solid(&mut s, "Plate"), 12000.0, 8);
+    // a pocket
+    let mut s = plate();
+    run(&mut s, "solid.box", json!({"corner": [10, 10, 6], "length": 10, "width": 10, "height": 5, "operation": "cut"}));
+    fill(&mut s, json!([[10, 15, 8], [20, 15, 8], [15, 10, 8], [15, 20, 8], [15, 15, 6]]));
+    near(solid(&mut s, "Plate"), 12000.0, 7);
+    // the top itself comes back; a chamfer's face comes back too, where healing takes it off
+    let mut s = plate();
+    run(&mut s, "solid.chamfer", json!({"edges": [[40, 15, 10]], "distance": 2}));
+    fill(&mut s, json!([[39, 15, 9]]));
+    near(solid(&mut s, "Plate"), 12000.0 - 60.0, 7);
+    fill(&mut s, json!([[10, 15, 10]]));
+    near(solid(&mut s, "Plate"), 12000.0 - 60.0, 7);
+    // edges in no plane: a round's four, closed by a smooth face through them
+    let mut s = plate();
+    run(&mut s, "solid.fillet", json!({"edges": [[40, 15, 10]], "radius": 4}));
+    let round = 40.0 - 4.0 + 4.0 * std::f64::consts::FRAC_1_SQRT_2;
+    fill(&mut s, json!([[round, 15, round - 30.0]]));
+    let (v, n) = solid(&mut s, "Plate");
+    let expected = 12000.0 - 30.0 * 16.0 * (1.0 - std::f64::consts::PI / 4.0);
+    assert!((v - expected).abs() < 1.0 && n == 7, "{v} with {n} faces, not about {expected}");
+}
+
+/// What can't be filled is refused and leaves the body as it was: rims that lie in each other, a
+/// hole that runs out at a surface's own edge, and `heal` and `fill` at once.
+#[test]
+fn fill_refuses_what_a_face_on_the_rims_does_not_close() {
+    let mut s = crate::session();
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": 10, "height": 20, "body_name": "Tube"}));
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, -1], "radius": 6, "height": 22, "operation": "cut"}));
+    let before = solid(&mut s, "Tube");
+    let error = s.execute("face.delete", &json!({"faces": [[8, 0, 20]], "body": "Tube", "fill": true})).unwrap_err().to_string();
+    assert!(error.contains("can't be filled"), "{error}");
+    assert_eq!(solid(&mut s, "Tube"), before);
+    // a pocket's walls alone, with a pin on its floor that stands out of it
+    run(&mut s, "solid.box", json!({"corner": [100, 0, 0], "length": 40, "width": 30, "height": 10, "body_name": "Pocket"}));
+    run(&mut s, "solid.cylinder", json!({"base": [120, 15, 4], "radius": 10, "height": 7, "operation": "cut"}));
+    run(&mut s, "solid.cylinder", json!({"base": [120, 15, 4], "radius": 3, "height": 12, "operation": "join"}));
+    let before = solid(&mut s, "Pocket");
+    // (and the pin's side alone, which leaves its top standing in the air)
+    for side in [[130, 15, 7], [123, 15, 7]] {
+        let error = s.execute("face.delete", &json!({"faces": [side], "body": "Pocket", "fill": true})).unwrap_err().to_string();
+        assert!(error.contains("can't be filled"), "{error}");
+    }
+    assert_eq!(solid(&mut s, "Pocket"), before);
+    let error = s.execute("face.delete", &json!({"faces": [[8, 0, 20]], "fill": true, "heal": true})).unwrap_err().to_string();
+    assert!(error.contains("not both"), "{error}");
+
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Box"}));
+    run(&mut s, "face.delete", json!({"faces": [[10, 15, 10]], "heal": false}));
+    let error = s.execute("face.delete", &json!({"faces": [[0, 15, 5]], "body": "Box", "fill": true})).unwrap_err().to_string();
+    assert!(error.contains("own edge"), "{error}");
+}
+
+/// A pattern of the part and its filled Delete Face fills the copies' holes too.
+#[test]
+fn a_pattern_repeats_a_filled_delete_face() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Plate", "name": "PlateBox"}));
+    run(&mut s, "solid.cylinder", json!({"base": [20, 15, -1], "radius": 5, "height": 12, "operation": "cut", "name": "Bore"}));
+    run(&mut s, "face.delete", json!({"faces": [[25, 15, 5]], "body": "Plate", "fill": true, "name": "Filled"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["PlateBox", "Bore", "Filled"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 60}));
+    let bodies: Vec<String> = s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
+    assert_eq!(bodies.len(), 2, "{bodies:?}");
+    for body in &bodies {
+        let (v, n) = solid(&mut s, body);
+        assert!((v - 12000.0).abs() < 1e-6 && n == 8, "{body}: {v} with {n} faces");
+    }
+}

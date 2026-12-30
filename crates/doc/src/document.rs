@@ -2755,6 +2755,10 @@ pub enum FeatureKind {
         /// open, the faces left a surface body.
         #[serde(default = "yes", skip_serializing_if = "is_yes")]
         heal: bool,
+        /// With `heal` off: close the gap with a new face on its edges, so a solid stays a solid
+        /// (`crate::fill_gap`).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        fill: bool,
         /// Where the healer refuses the pick, also delete the faces a larger selection that heals
         /// needs (`kernel::delete_faces_grown`). Off in a feature saved without it, so a Delete
         /// Face in error in an old design does not start removing faces after an update.

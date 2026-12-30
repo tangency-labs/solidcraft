@@ -173,8 +173,13 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
             Field::expr("to", "To", to, ""),
             Field::section("section_stack_options", "Options", true, vec![Field::toggle("extrude", "Extrude slabs", extrude)]),
         ],
-        Kind::DeleteFaces { heal } => {
-            vec![Field::section("delete_face_options", "Options", true, vec![Field::toggle("heal", "ui.delete_face_heal", heal)])]
+        Kind::DeleteFaces { heal, fill } => {
+            let heals = *heal;
+            let mut options = vec![Field::toggle("heal", "ui.delete_face_heal", heal)];
+            if !heals {
+                options.push(Field::toggle("fill", "ui.delete_face_fill", fill).with_help(tr!("ui.delete_face_fill_tip")));
+            }
+            vec![Field::section("delete_face_options", "Options", true, options)]
         }
         Kind::Stock { margin } => vec![Field::expr("margin", "Margin", margin, "")],
         Kind::OffsetFaces { distance } => vec![Field::expr("distance", "Distance", distance, "")],
