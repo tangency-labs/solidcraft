@@ -5,10 +5,12 @@
 //! stays where it was: the limits, the captured and base positions, typed expressions, motion
 //! links, motion studies, traces, a simulator's drive target and the positions of drawing views.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::{PI, TAU};
 use std::sync::Arc;
 
 use super::{Joint, JointKind, MotionLink, coupling_values, joint_values};
+use crate::drawing::Drawing;
 use crate::drawing_view::{JointPose, Pose};
 use crate::motion::TraceMotion;
 use crate::{DocError, Document, FeatureKind, ModelState, ParamUser, Result};
@@ -40,6 +42,18 @@ struct Shift {
     index: usize,
     by: f64,
     angle: bool,
+}
+
+/// How far the number of each joint value went down since the design was opened, by joint and value
+/// (radians, mm). It says how two states of one design number the same position, and is no part of
+/// what the design holds: two designs that differ in it alone are equal.
+#[derive(Clone, Debug, Default)]
+pub struct ZeroShifts(BTreeMap<(u64, usize), f64>);
+
+impl PartialEq for ZeroShifts {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 /// `x` (radians or mm) as expressions and commands write it: degrees or mm.
@@ -188,6 +202,47 @@ impl Shift {
     }
 }
 
+/// The positions `drawing`'s views of its own design draw it in, with the value shifted: the views
+/// that set it. A view of another design names that design's joints, which may have the same ids.
+fn shift_views(drawing: &mut Arc<Drawing>, shift: &Shift) -> Vec<u64> {
+    let d = &**drawing;
+    let here = |id: u64| d.resolve_view(id).is_ok_and(|v| d.sources.iter().any(|s| s.id == v.source && s.path.is_none()));
+    let mut changed = Vec::new();
+    for (i, v) in d.views.iter().enumerate() {
+        let pose = v.settings.pose.as_ref().and_then(|p| shift.pose(p));
+        let overlays = v.settings.overlays.as_deref().filter(|all| all.iter().any(|p| shift.pose(p).is_some()));
+        let overlays: Option<Arc<[Pose]>> = overlays.map(|all| all.iter().map(|p| shift.pose(p).unwrap_or_else(|| p.clone())).collect());
+        if (pose.is_some() || overlays.is_some()) && here(v.id) {
+            changed.push((i, pose, overlays));
+        }
+    }
+    let mut views = Vec::new();
+    if changed.is_empty() {
+        return views;
+    }
+    let d = Arc::make_mut(drawing);
+    for (i, pose, overlays) in changed {
+        let Some(v) = d.views.get_mut(i).map(Arc::make_mut) else { continue };
+        if pose.is_some() {
+            v.settings.pose = pose;
+        }
+        if overlays.is_some() {
+            v.settings.overlays = overlays;
+        }
+        views.push(v.id);
+    }
+    views
+}
+
+/// Whether two positions are one but for the rounding of a shift there and back.
+fn same_pose(a: &Pose, b: &Pose) -> bool {
+    let (Pose::Joints(a), Pose::Joints(b)) = (a, b) else { return a == b };
+    let same = |a: &JointPose, b: &JointPose| {
+        a.joint == b.joint && a.values.len() == b.values.len() && a.values.iter().zip(&b.values).all(|(x, y)| (x - y).abs() < 1e-9)
+    };
+    a.len() == b.len() && a.iter().zip(b.iter()).all(|(a, b)| same(a, b))
+}
+
 /// [`Document::shift_joint_zero`] for values (and the expressions they follow) kept outside the
 /// design: the ones a joint had before the drive that is not captured yet.
 pub fn shift_saved_values(values: &mut Vec<f64>, exprs: &mut [Option<String>], index: usize, by: f64, angle: bool) {
@@ -251,7 +306,7 @@ impl Document {
     /// it: another joint, a motion link, a motion study, a moved or a mirrored occurrence. A shift
     /// of the number would move that part.
     pub fn param_places_parts(&self, name: &str) -> Vec<ParamUser> {
-        let mut seen = std::collections::BTreeSet::from([name.to_string()]);
+        let mut seen = BTreeSet::from([name.to_string()]);
         let mut pending = vec![name.to_string()];
         let mut out = Vec::new();
         while let Some(at) = pending.pop() {
@@ -288,7 +343,11 @@ impl Document {
         }
         next.shift_links(st, &shift, &was, &mut done)?;
         next.shift_saved_positions(&shift, &mut done);
-        next.shift_drawing_views(&shift, &mut done);
+        for d in &mut next.drawings {
+            let views = shift_views(d, &shift);
+            done.views.extend(views.into_iter().map(|v| (d.id, v)));
+        }
+        *next.assembly.zeros.0.entry((joint, index)).or_default() += by;
         *self = next;
         Ok(done)
     }
@@ -296,7 +355,7 @@ impl Document {
     /// The motion links the value drives or is set by. A link gives b `ratio · a + offset`, so its
     /// offset takes the shift. A cam's table is measured from where its joints have their zeros:
     /// it is worked out again, and the offset holds the follower where the cam had it.
-    fn shift_links(&mut self, st: &ModelState, shift: &Shift, was: &std::collections::BTreeMap<u64, Vec<f64>>, done: &mut ZeroShifted) -> Result<()> {
+    fn shift_links(&mut self, st: &ModelState, shift: &Shift, was: &BTreeMap<u64, Vec<f64>>, done: &mut ZeroShifted) -> Result<()> {
         let mut changed: Vec<(usize, MotionLink)> = Vec::new();
         for (i, l) in self.assembly.links.iter().enumerate() {
             let (drives, driven) = (shift.is(l.a, l.ia), shift.is(l.b, l.ib));
@@ -380,35 +439,46 @@ impl Document {
         }
     }
 
-    /// The positions drawing views draw this design in. A view of another design names that
-    /// design's joints, which may have the same ids.
-    fn shift_drawing_views(&mut self, shift: &Shift, done: &mut ZeroShifted) {
-        for d in &mut self.drawings {
-            let here = |id: u64| d.resolve_view(id).is_ok_and(|v| d.sources.iter().any(|s| s.id == v.source && s.path.is_none()));
-            let mut changed = Vec::new();
-            for (i, v) in d.views.iter().enumerate() {
-                let pose = v.settings.pose.as_ref().and_then(|p| shift.pose(p));
-                let overlays = v.settings.overlays.as_deref().filter(|all| all.iter().any(|p| shift.pose(p).is_some()));
-                let overlays: Option<Arc<[Pose]>> = overlays.map(|all| all.iter().map(|p| shift.pose(p).unwrap_or_else(|| p.clone())).collect());
-                if (pose.is_some() || overlays.is_some()) && here(v.id) {
-                    changed.push((i, pose, overlays));
-                }
+    /// `drawing`, taken from this state of the design, with its views' positions numbered from the
+    /// joint zeros of `other`, another state of it: they stay the same positions. For undo and
+    /// redo, which keep one part's history apart from the other's. `None` when none changes.
+    pub fn drawing_at_zeros(&self, drawing: &Drawing, other: &Document) -> Option<Drawing> {
+        let (from, to) = (&self.assembly.zeros.0, &other.assembly.zeros.0);
+        let values: BTreeSet<(u64, usize)> = from.keys().chain(to.keys()).copied().collect();
+        let at = |zeros: &BTreeMap<(u64, usize), f64>, value: &(u64, usize)| zeros.get(value).copied().unwrap_or(0.0);
+        // Views save plain numbers, which shift alike for an angle and a distance.
+        let shifts = values.iter().map(|v| Shift { joint: v.0, index: v.1, by: at(to, v) - at(from, v), angle: false });
+        let shifts: Vec<Shift> = shifts.filter(|s| s.by.abs() > 1e-12).collect();
+        if shifts.is_empty() {
+            return None;
+        }
+        let mut out = Arc::new(drawing.clone());
+        let mut changed = false;
+        for shift in &shifts {
+            changed |= !shift_views(&mut out, shift).is_empty();
+        }
+        if !changed {
+            return None;
+        }
+        let mut out = Arc::unwrap_or_clone(out);
+        // A number that comes back to the one `other` has is that one, without rounding, so an
+        // undo leaves the drawing as it was.
+        let theirs = other.drawing(out.id);
+        for v in &mut out.views {
+            let Some(was) = theirs.and_then(|d| d.view(v.id)) else { continue };
+            let v = Arc::make_mut(v);
+            if let (Some(a), Some(b)) = (&v.settings.pose, &was.settings.pose)
+                && same_pose(a, b)
+            {
+                v.settings.pose.clone_from(&was.settings.pose);
             }
-            if changed.is_empty() {
-                continue;
-            }
-            let drawing = d.id;
-            let d = Arc::make_mut(d);
-            for (i, pose, overlays) in changed {
-                let Some(v) = d.views.get_mut(i).map(Arc::make_mut) else { continue };
-                if pose.is_some() {
-                    v.settings.pose = pose;
-                }
-                if overlays.is_some() {
-                    v.settings.overlays = overlays;
-                }
-                done.views.push((drawing, v.id));
+            if let (Some(a), Some(b)) = (&v.settings.overlays, &was.settings.overlays)
+                && a.len() == b.len()
+                && a.iter().zip(b.iter()).all(|(a, b)| same_pose(a, b))
+            {
+                v.settings.overlays.clone_from(&was.settings.overlays);
             }
         }
+        Some(out)
     }
 }

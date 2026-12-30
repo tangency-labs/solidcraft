@@ -3738,8 +3738,31 @@ fn a_posed_view_draws_the_same_after_the_joints_zero_is_set() {
     assert_eq!(drawn["joint"], json!(hinge), "{settings}");
     assert!((drawn["values"][0].as_f64().unwrap() - 90.0 - by).abs() < 1e-6, "{settings}");
     assert!((settings["overlays"]["drawn"][0]["drawn"][0]["values"][0].as_f64().unwrap() - 45.0 - by).abs() < 1e-6, "{settings}");
-    run(&mut s, "edit.undo", json!({}));
+    // The joint's step is the model's: with the drawing open, Undo takes back the drawing's own.
+    let zeroed = s.doc.drawings.clone();
+    in_the_model(&mut s, "edit.undo", json!({}));
     assert_eq!(s.doc.drawings, before);
+    assert!((height(&mut s, view) - tall).abs() < 1e-6);
+    in_the_model(&mut s, "edit.redo", json!({}));
+    assert_eq!(s.doc.drawings, zeroed);
+    assert!((height(&mut s, view) - tall).abs() < 1e-6);
+}
+
+/// Undo in the drawing goes past a joint zero set since: the position it brings back is the same
+/// place, numbered from the zero the joint has now, and so is the one Redo brings (#44893).
+#[test]
+fn undo_in_a_drawing_brings_a_position_back_under_the_new_zero() {
+    let (mut s, view, _) = hinge_pair();
+    edit_view(&mut s, view, json!({"pose": [{"joint": "Hinge", "values": [90]}]}));
+    let square = height(&mut s, view);
+    edit_view(&mut s, view, json!({"pose": [{"joint": "Hinge", "values": [30]}]}));
+    let open = height(&mut s, view);
+    assert!((open - square).abs() > 1.0);
+    run(&mut s, "joint.set_zero", json!({"joint": "Hinge", "to": 10}));
+    run(&mut s, "edit.undo", json!({}));
+    assert!((height(&mut s, view) - square).abs() < 1e-6);
+    run(&mut s, "edit.redo", json!({}));
+    assert!((height(&mut s, view) - open).abs() < 1e-6);
 }
 
 /// An overlay grows its view's boundary to hold the parts it draws (#13048): the hinge turned up is

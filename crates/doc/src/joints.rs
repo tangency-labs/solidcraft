@@ -1696,6 +1696,10 @@ pub struct Assembly {
     /// Occurrences placed as the mirror image of others, following them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mirrors: Vec<crate::occurrence_mirror::OccurrenceMirror>,
+    /// How far each value's zero was shifted since the design was opened, for undo and redo: a
+    /// drawing they keep takes the numbers of the zeros they bring back. Never saved.
+    #[serde(skip)]
+    pub zeros: ZeroShifts,
 }
 
 impl Assembly {
@@ -5802,7 +5806,7 @@ pub use rigid_groups::RigidGroup;
 mod rigid_pairs;
 #[path = "joints_zero.rs"]
 mod zero;
-pub use zero::{ZeroShifted, shift_saved_values, shifted_expression, zero_refusal};
+pub use zero::{ZeroShifted, ZeroShifts, shift_saved_values, shifted_expression, zero_refusal};
 #[path = "joints_welded.rs"]
 mod welded;
 pub use welded::{WeldTouches, weld_joint_name};

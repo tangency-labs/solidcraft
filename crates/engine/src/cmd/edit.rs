@@ -718,6 +718,8 @@ fn drawing_from(
         // Bodies and parameters renamed since the step keep their references.
         let then = step.drawing_as_named_in_with(then, &doc, explicit).map_or_else(|| then.clone(), Arc::new);
         let then = drawing::with_params_as_named(&then, params).map_or(then, Arc::new);
+        // And positions keep their place under a joint zero set since.
+        let then = step.drawing_at_zeros(&then, &doc).map_or(then, Arc::new);
         if !doc.drawing(id).is_some_and(|now| Arc::ptr_eq(&then, now)) {
             Arc::make_mut(&mut doc).put_drawing(then);
         }
@@ -729,7 +731,7 @@ fn drawing_from(
 }
 
 /// The model's step `step` with each of its drawings as `now` has it, naming the bodies and the
-/// parameters as the step does.
+/// parameters, and numbering joint positions, as the step does.
 fn drawings_from(
     mut step: Arc<Document>,
     now: &Document,
@@ -740,8 +742,10 @@ fn drawings_from(
         let n = now.drawing(d.id).filter(|n| !Arc::ptr_eq(d, n))?;
         let bodies = now.drawing_as_named_in_with(n, &step, explicit);
         let renamed = drawing::with_params_as_named(bodies.as_ref().unwrap_or(n), params).or(bodies);
+        // Its views' positions numbered from the joint zeros the step has.
+        let renamed = now.drawing_at_zeros(renamed.as_ref().unwrap_or(n), &step).or(renamed);
         match renamed {
-            // The step's own `Arc` when only the rename differs, so the step's design is reused.
+            // The step's own `Arc` when only the rename or the zeros differ, so the step's design is reused.
             Some(renamed) => (renamed != **d).then(|| Arc::new(renamed)),
             None => Some(n.clone()),
         }
