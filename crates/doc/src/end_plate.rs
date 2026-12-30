@@ -191,7 +191,7 @@ pub(crate) fn slot_ends(h: &HoleAt, slot: f64) -> (Vec2, Vec2) {
 
 /// A hole's clockwise loop: a circle of radius `r` round `a` when `a == b`, else the stadium
 /// round the centreline `a`–`b` (two lines and two half circles).
-fn hole_loop(a: Vec2, b: Vec2, r: f64) -> Loop2 {
+pub(crate) fn hole_loop(a: Vec2, b: Vec2, r: f64) -> Loop2 {
     if a.dist(b) < TOL {
         return Loop2::circle(a, r).reversed();
     }
@@ -295,16 +295,17 @@ pub fn plate_region(p: &PlateNums, holes: &[HoleAt]) -> Result<Region2> {
 /// `ch[4]` the same way). Refuses chamfers that are negative or add up to the plate's thickness
 /// or more. The same numbers give the same solid, so one built lately for them is given again
 /// ([`PLATES_KEPT`]): an edit evaluates every connector after it again, and a hole tool or a
-/// symmetric plate's other hand often has a plate's numbers already.
-pub fn plate_solid(p: &PlateNums, holes: &[HoleAt]) -> Result<solidcraft_kernel::Body> {
+/// symmetric plate's other hand often has a plate's numbers already. The parts `removed` (plate
+/// coordinates) are cut off, with what they take of a hole; the new edges get the edge chamfers.
+pub fn plate_solid(p: &PlateNums, holes: &[HoleAt], removed: &[Region2]) -> Result<solidcraft_kernel::Body> {
     #[cfg(test)]
     PLATE_CALLS.set(PLATE_CALLS.get() + 1);
-    let key = PlateKey::of(p, holes);
+    let key = PlateKey::of(p, holes, removed);
     let kept = PLATES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(|k| *k == key);
     if let Some(body) = kept {
         return Ok(body);
     }
-    let body = build_plate_solid(p, holes)?;
+    let body = build_plate_solid(p, holes, removed)?;
     let value = body.clone();
     // Dropped after the lock: the plate another thread put meanwhile, or the oldest.
     let dropped = PLATES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).put(key, value, |k, new| k == new);
@@ -324,6 +325,7 @@ static PLATES: std::sync::Mutex<Recent<PlateKey, Body>> = std::sync::Mutex::new(
 #[derive(PartialEq)]
 struct PlateKey {
     bits: Vec<u64>,
+    removed: Vec<Region2>,
     rigor: kernel::rigor::Rigor,
     heals: bool,
     #[cfg(test)]
@@ -331,7 +333,7 @@ struct PlateKey {
 }
 
 impl PlateKey {
-    fn of(p: &PlateNums, holes: &[HoleAt]) -> PlateKey {
+    fn of(p: &PlateNums, holes: &[HoleAt], removed: &[Region2]) -> PlateKey {
         // Every field by name: a field added to either is a compile error here until keyed.
         let PlateNums { x0, x1, y0, y1, t, hole, slot, limit, ch } = *p;
         let mut bits: Vec<u64> = [x0, x1, y0, y1, t, hole, slot, limit].iter().chain(&ch).map(|v| v.to_bits()).collect();
@@ -340,6 +342,7 @@ impl PlateKey {
         }
         PlateKey {
             bits,
+            removed: removed.to_vec(),
             rigor: kernel::rigor::rigor(),
             heals: kernel::heals_tolerance_defects(),
             #[cfg(test)]
@@ -396,7 +399,7 @@ impl<K, V: Clone> Recent<K, V> {
 }
 
 /// [`plate_solid`], built.
-fn build_plate_solid(p: &PlateNums, holes: &[HoleAt]) -> Result<solidcraft_kernel::Body> {
+fn build_plate_solid(p: &PlateNums, holes: &[HoleAt], removed: &[Region2]) -> Result<solidcraft_kernel::Body> {
     #[cfg(test)]
     PLATE_SOLIDS.set(PLATE_SOLIDS.get() + 1);
     let invalid = DocError::Invalid;
@@ -414,7 +417,20 @@ fn build_plate_solid(p: &PlateNums, holes: &[HoleAt]) -> Result<solidcraft_kerne
     if hole_top + hole_bottom >= p.t - TOL {
         return Err(invalid("The top and bottom hole chamfers add up to the plate thickness or more".into()));
     }
-    let region = plate_region(p, holes)?;
+    let mut region = plate_region(p, holes)?;
+    // The rims of the holes the cut leaves whole, by their boxes: the rest of the loops are edges.
+    let rims: Vec<solidcraft_geom::Aabb2> = region.holes.iter().map(|h| h.polyline(0.05).bounds()).collect();
+    if !removed.is_empty() {
+        let tol = kernel::affine::zone_tolerance_for_size(Vec2::new(p.x1 - p.x0, p.y1 - p.y0).len());
+        let mut left = kernel::planar_regions_boolean(std::slice::from_ref(&region), removed, BoolOp::Cut, tol)?;
+        region = left.pop().filter(|_| left.is_empty()).ok_or_else(|| invalid("the plate is not one solid".into()))?;
+    }
+    let is_rim = |l: &Loop2| {
+        let b = l.polyline(0.05).bounds();
+        rims.iter().any(|r| r.min.dist(b.min) < 0.1 && r.max.dist(b.max) < 0.1)
+    };
+    let (rims, mut edges): (Vec<Loop2>, Vec<Loop2>) = region.holes.iter().cloned().partition(is_rim);
+    edges.push(region.outer.clone());
     let mut bodies = solidcraft_kernel::extrude(&Plane::XY, std::slice::from_ref(&region), 0.0, p.t)?;
     let mut body = bodies.pop().ok_or_else(|| invalid("the plate is not one solid".into()))?;
     if !bodies.is_empty() {
@@ -423,8 +439,7 @@ fn build_plate_solid(p: &PlateNums, holes: &[HoleAt]) -> Result<solidcraft_kerne
     // An edge is picked by the middle of the segment it was swept from, at its face's height.
     let picks =
         |loops: &[Loop2], z: f64| -> Vec<Vec3> { loops.iter().flat_map(|l| &l.segs).map(|s| s.mid()).map(|m| Vec3::new(m.x, m.y, z)).collect() };
-    let outline = std::slice::from_ref(&region.outer);
-    for (loops, d, z) in [(outline, top, p.t), (outline, bottom, 0.0), (&region.holes[..], hole_top, p.t), (&region.holes[..], hole_bottom, 0.0)] {
+    for (loops, d, z) in [(&edges, top, p.t), (&edges, bottom, 0.0), (&rims, hole_top, p.t), (&rims, hole_bottom, 0.0)] {
         if d > TOL && !loops.is_empty() {
             body = solidcraft_kernel::chamfer(&body, &picks(loops, z), d)?;
         }
@@ -761,17 +776,19 @@ pub fn holes_at(vals: &BTreeMap<String, Value>, holes: &[Hole]) -> Result<Vec<Ho
 
 /// The solid `build` makes of a plate (by default [`plate_solid`]) in plate coordinates for each
 /// hand an end has, `[right, left]`: the left-handed one is its mirror image (x negated), so
-/// placing it with its x reversed is a rigid motion.
+/// placing it with its x reversed is a rigid motion. `removed`: the parts of it cut off.
 pub(crate) fn both_hands(
     p: &PlateNums,
     holes: &[HoleAt],
+    removed: &[Region2],
     hands: [bool; 2],
-    build: impl Fn(&PlateNums, &[HoleAt]) -> Result<Body>,
+    build: impl Fn(&PlateNums, &[HoleAt], &[Region2]) -> Result<Body>,
 ) -> Result<[Option<Body>; 2]> {
-    let right = if hands[0] { Some(build(p, holes)?) } else { None };
+    let right = if hands[0] { Some(build(p, holes, removed)?) } else { None };
     let left = if hands[1] {
         let holes: Vec<HoleAt> = holes.iter().map(|h| HoleAt { x: -h.x, ..*h }).collect();
-        Some(build(&PlateNums { x0: -p.x1, x1: -p.x0, ..*p }, &holes)?)
+        let removed: Vec<Region2> = removed.iter().map(frame::mirrored).collect();
+        Some(build(&PlateNums { x0: -p.x1, x1: -p.x0, ..*p }, &holes, &removed)?)
     } else {
         None
     };
@@ -864,12 +881,137 @@ pub fn fresh_marks(doc: &mut Document, ids: &[u64]) {
     }
 }
 
+/// The ends of connector `f` that take a plate on `st` (the state before it made any), each with
+/// its place in the feature's ends and its plate's name; and a line for each that doesn't. `stack`:
+/// how thick the plates are together.
+fn fitted_ends(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    f: &Feature,
+    st: &ModelState,
+    stack: f64,
+) -> (Vec<(usize, String, EndFrame)>, Vec<String>) {
+    let (mut fitted, mut skipped): (Vec<(usize, String, EndFrame)>, Vec<String>) = (Vec::new(), Vec::new());
+    let FeatureKind::FrameEndPlate { mark, variant, ends, direction, .. } = &f.kind else { return (fitted, skipped) };
+    for (i, end) in ends.iter().enumerate() {
+        let name = format!("{mark}.{}", end.number);
+        let fr = match end_frame(doc, vals, f.component, st, end) {
+            Ok(fr) => fr,
+            Err(e) => {
+                skipped.push(format!("{name}: {e}"));
+                continue;
+            }
+        };
+        if let Some(why) = misfit(variant, &fr.variant) {
+            skipped.push(format!("{name}: {why}"));
+            continue;
+        }
+        if *direction == crate::end_cap::Direction::Inward && stack >= fr.back(st) - 1e-3 {
+            skipped.push(format!("{name} needs a longer member for an inward plate {} mm thick", frame::short(stack)));
+            continue;
+        }
+        let out = fr.plane.normal() * f64::from(fr.hand);
+        let same = |o: &EndFrame| {
+            o.body == fr.body
+                && o.plane.origin.dist(fr.plane.origin) < 1e-6
+                && along(Vec3::ZERO, o.plane.normal() * f64::from(o.hand), out) > 1.0 - 1e-9
+        };
+        if let Some((_, other, _)) = fitted.iter().find(|(_, _, o)| same(o)) {
+            skipped.push(format!("{name}: the same end as {other}"));
+            continue;
+        }
+        fitted.push((i, name, fr));
+    }
+    (fitted, skipped)
+}
+
+/// The plate solids of each hand: the end plate's, and the face plate's.
+type Solids = ([Option<Body>; 2], Option<[Option<Body>; 2]>);
+
+/// What connector `f`'s plates have nothing under, and what its Remove unsupported areas makes of
+/// it. Evaluation builds from it and the editor shows it, so the two can't differ.
+pub struct Trimmed {
+    /// Its `why_not` also says when the plates can't be built with the parts cut off.
+    pub unsupported: crate::end_plate_support::Unsupported,
+    /// The cut plates; none when nothing is asked for or it can't be done.
+    solids: Option<Solids>,
+    /// While it is asked for: the holes the cut reaches, or why nothing was cut.
+    pub lines: Vec<String>,
+}
+
+/// [`Trimmed`] of `f` on `st`, the state before it made any plate.
+pub fn trimmed(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    f: &Feature,
+    st: &ModelState,
+    ep: &PlateNums,
+    fp: Option<&PlateNums>,
+    at: &[HoleAt],
+) -> Trimmed {
+    trim(doc, f, st, &fitted_ends(doc, vals, f, st, ep.t + fp.map_or(0.0, |p| p.t)).0, ep, fp, at)
+}
+
+fn trim(
+    doc: &Document,
+    f: &Feature,
+    st: &ModelState,
+    fitted: &[(usize, String, EndFrame)],
+    ep: &PlateNums,
+    fp: Option<&PlateNums>,
+    at: &[HoleAt],
+) -> Trimmed {
+    use crate::end_plate_support::{Unsupported, holes_reached, unsupported};
+    let mut out = Trimmed { unsupported: Unsupported::default(), solids: None, lines: Vec::new() };
+    let FeatureKind::FrameEndPlate { ends, trim_unsupported, direction, .. } = &f.kind else { return out };
+    let numbered: Vec<(u32, EndFrame)> = fitted.iter().filter_map(|(i, _, fr)| Some((ends.get(*i)?.number, fr.clone()))).collect();
+    // What couldn't be read is not "nothing there": it says so instead.
+    out.unsupported = unsupported(doc, st, f, &numbered, ep, fp, at, *direction).unwrap_or_else(|e| Unsupported {
+        supported: true,
+        why_not: Some(e.to_string()),
+        ..Unsupported::default()
+    });
+    if !*trim_unsupported {
+        return out;
+    }
+    let u = &mut out.unsupported;
+    if u.why_not.is_none() {
+        match solids(ep, fp, at, fitted, &u.removed, &u.face_removed) {
+            Ok(made) => out.solids = Some(made),
+            Err(e) => u.why_not = Some(e.to_string()),
+        }
+    }
+    out.lines = match &u.why_not {
+        Some(why) => vec![format!("the unsupported areas were not removed: {why}")],
+        None => {
+            let face = fp.into_iter().flat_map(|p| holes_reached(p, at, &u.face_removed)).map(|l| format!("Face plate: {l}"));
+            holes_reached(ep, at, &u.removed).into_iter().chain(face).collect()
+        }
+    };
+    out
+}
+
+/// Every plate solid the ends `fitted` need, at most one per kind and hand, without the parts
+/// `cut` and `face_cut`; the ends only place copies.
+fn solids(
+    ep: &PlateNums,
+    fp: Option<&PlateNums>,
+    at: &[HoleAt],
+    fitted: &[(usize, String, EndFrame)],
+    cut: &[Region2],
+    face_cut: &[Region2],
+) -> Result<Solids> {
+    let hands = [1, -1].map(|h| fitted.iter().any(|(_, _, fr)| fr.hand == h));
+    let end = both_hands(ep, at, cut, hands, plate_solid)?;
+    Ok((end, fp.map(|p| both_hands(p, at, face_cut, hands, plate_solid)).transpose()?))
+}
+
 /// Builds the plates of a `FrameEndPlate` feature: each plate solid once per hand (see
 /// [`both_hands`]), then per end one placed copy (and the Inward cut). An end that is lost or no
 /// longer fits is skipped and named in `warning`; the feature fails only when every end is.
 pub(crate) fn evaluate(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &mut ModelState, warning: &mut Option<String>) -> Result<()> {
     let invalid = DocError::Invalid;
-    let FeatureKind::FrameEndPlate { mark, variant, ends, plate, holes, bolt, slot, face, mating, direction } = &f.kind else {
+    let FeatureKind::FrameEndPlate { mark, ends, plate, holes, bolt, slot, face, mating, trim_unsupported, direction, .. } = &f.kind else {
         return Err(invalid("not an Endplate Connector".into()));
     };
     if face.is_some() && mating.is_some() {
@@ -895,41 +1037,18 @@ pub(crate) fn evaluate(doc: &Document, vals: &BTreeMap<String, Value>, f: &Featu
     let at = holes_at(vals, holes)?;
     let (t, ft) = (ep.t, fp.map_or(0.0, |p| p.t));
     let inward = *direction == crate::end_cap::Direction::Inward;
-    let mut skipped: Vec<String> = Vec::new();
-    let mut fitted: Vec<(usize, String, EndFrame)> = Vec::with_capacity(ends.len());
-    for (i, end) in ends.iter().enumerate() {
-        let name = format!("{mark}.{}", end.number);
-        let fr = match end_frame(doc, vals, f.component, st, end) {
-            Ok(fr) => fr,
-            Err(e) => {
-                skipped.push(format!("{name}: {e}"));
-                continue;
-            }
-        };
-        if let Some(why) = misfit(variant, &fr.variant) {
-            skipped.push(format!("{name}: {why}"));
-            continue;
-        }
-        if inward && t + ft >= fr.back(st) - 1e-3 {
-            skipped.push(format!("{name} needs a longer member for an inward plate {} mm thick", frame::short(t + ft)));
-            continue;
-        }
-        let out = fr.plane.normal() * f64::from(fr.hand);
-        let same = |o: &EndFrame| {
-            o.body == fr.body
-                && o.plane.origin.dist(fr.plane.origin) < 1e-6
-                && along(Vec3::ZERO, o.plane.normal() * f64::from(o.hand), out) > 1.0 - 1e-9
-        };
-        if let Some((_, other, _)) = fitted.iter().find(|(_, _, o)| same(o)) {
-            skipped.push(format!("{name}: the same end as {other}"));
-            continue;
-        }
-        fitted.push((i, name, fr));
+    let (fitted, mut skipped) = fitted_ends(doc, vals, f, st, t + ft);
+    // What lies under the plates is measured before any is placed, so none supports another.
+    let mut cut = None;
+    if *trim_unsupported && !fitted.is_empty() {
+        let trimmed = trim(doc, f, st, &fitted, &ep, fp.as_ref(), &at);
+        skipped.extend(trimmed.lines.into_iter().map(|l| format!("{mark}: {l}")));
+        cut = trimmed.solids;
     }
-    // Every plate solid is built here, at most once per kind and hand; the ends only place copies.
-    let hands = [1, -1].map(|h| fitted.iter().any(|(_, _, fr)| fr.hand == h));
-    let end_solids = both_hands(&ep, &at, hands, plate_solid)?;
-    let face_solids = fp.map(|p| both_hands(&p, &at, hands, plate_solid)).transpose()?;
+    let (end_solids, face_solids) = match cut {
+        Some(made) => made,
+        None => solids(&ep, fp.as_ref(), &at, &fitted, &[], &[])?,
+    };
     let (end_z, face_z) = if inward { (-(t + ft), -ft) } else { (0.0, t) };
     // Body-name slots are fixed by end: 2·i for end i's plate, 2·i + 1 for its face plate. A
     // stored name (a pin or a rename) in its slot wins.
@@ -1384,27 +1503,27 @@ pub(crate) mod tests {
         let p = PlateNums { t: 10.0, ..nums(0.0) };
         let holes = [at(-30.0, 50.0, false), at(30.0, -50.0, false)];
         let want = plate_region(&p, &holes).unwrap().area() * 10.0;
-        let v = volume(&plate_solid(&p, &holes).unwrap());
+        let v = volume(&plate_solid(&p, &holes, &[]).unwrap());
         assert!((v - want).abs() < 1e-6 * want, "volume {v} want {want}");
     }
 
     #[test]
     fn edge_chamfers_take_their_triangles_off() {
-        let v = volume(&plate_solid(&square(2.0, 0.0), &[]).unwrap());
+        let v = volume(&plate_solid(&square(2.0, 0.0), &[], &[]).unwrap());
         let want = 100.0 * 100.0 * 10.0 - 4.0 * 100.0 * 2.0 * 2.0 / 2.0;
         assert!((v - want).abs() < 1e-3 * want, "volume {v} want {want}");
         // 1 mm hole chamfers take a ring off each end of the Ø18 hole: a 1 × 1 / 2 triangle
         // turned round the axis at its centroid's radius, 9 + 1/3 (Pappus).
-        let plain = volume(&plate_solid(&square(0.0, 0.0), &[at(0.0, 0.0, false)]).unwrap());
+        let plain = volume(&plate_solid(&square(0.0, 0.0), &[at(0.0, 0.0, false)], &[]).unwrap());
         let p = PlateNums { ch: [0.0, 0.0, 0.0, 1.0, 1.0], ..square(0.0, 0.0) };
-        let v = volume(&plate_solid(&p, &[at(0.0, 0.0, false)]).unwrap());
+        let v = volume(&plate_solid(&p, &[at(0.0, 0.0, false)], &[]).unwrap());
         let ring = 2.0 * (0.5 * 2.0 * std::f64::consts::PI * (9.0 + 1.0 / 3.0));
         assert!((plain - v - ring).abs() < 1e-3 * ring, "removed {} want {ring}", plain - v);
         // Every chamfer at once on a chamfered outline with slots both ways.
         let p = PlateNums { ch: [10.0, 1.0, 1.0, 1.0, 1.0], ..nums(30.0) };
         let holes = [at(-30.0, 50.0, true), at(30.0, -50.0, false)];
         let full = plate_region(&p, &holes).unwrap().area() * 12.0;
-        let v = volume(&plate_solid(&p, &holes).unwrap());
+        let v = volume(&plate_solid(&p, &holes, &[]).unwrap());
         assert!(v < full - 1.0, "volume {v} not less than {full}");
     }
 
@@ -1420,12 +1539,12 @@ pub(crate) mod tests {
         let p = PlateNums { ch: [5.0, 1.0, 1.0, 0.5, 0.5], ..nums(20.0) };
         let holes = [at(-30.0, 50.0, true), at(30.0, -50.0, false)];
         PLATE_SOLIDS.set(0);
-        let first = plate_solid(&p, &holes).unwrap();
-        let again = plate_solid(&p, &holes).unwrap();
+        let first = plate_solid(&p, &holes, &[]).unwrap();
+        let again = plate_solid(&p, &holes, &[]).unwrap();
         assert_eq!(PLATE_SOLIDS.get(), 1, "the same numbers are built once");
         assert!(again.same_shape(&first));
         // What is given again is what a fresh build gives.
-        let fresh = build_plate_solid(&p, &holes).unwrap();
+        let fresh = build_plate_solid(&p, &holes, &[]).unwrap();
         assert!(!fresh.same_shape(&first));
         assert!((volume(&fresh) - volume(&first)).abs() < 1e-9 * volume(&first));
         assert!(same_faces(&fresh, &first));
@@ -1439,9 +1558,9 @@ pub(crate) mod tests {
             (p, vec![holes[0], at(30.0, -50.0, true)]),
         ];
         for (n, h) in &changed {
-            let b = plate_solid(n, h).unwrap();
+            let b = plate_solid(n, h, &[]).unwrap();
             assert!(!b.same_shape(&first));
-            assert!(same_faces(&b, &build_plate_solid(n, h).unwrap()));
+            assert!(same_faces(&b, &build_plate_solid(n, h, &[]).unwrap()));
         }
         assert_eq!(PLATE_SOLIDS.get(), 2 * changed.len());
     }
@@ -1474,29 +1593,29 @@ pub(crate) mod tests {
         let p = PlateNums { ch: [5.0, 1.0, 1.0, 0.5, 0.5], ..nums(0.0) };
         let holes = [at(-30.0, 50.0, false)];
         PLATE_SOLIDS.set(0);
-        let fast = kernel::with_rigor(kernel::rigor::Rigor::Fast, || plate_solid(&p, &holes)).unwrap();
-        let certified = kernel::with_rigor(kernel::rigor::Rigor::Certified, || plate_solid(&p, &holes)).unwrap();
+        let fast = kernel::with_rigor(kernel::rigor::Rigor::Fast, || plate_solid(&p, &holes, &[])).unwrap();
+        let certified = kernel::with_rigor(kernel::rigor::Rigor::Certified, || plate_solid(&p, &holes, &[])).unwrap();
         assert_eq!(PLATE_SOLIDS.get(), 2, "each rigor builds its own");
         assert!(!certified.same_shape(&fast));
         assert!(certified.unchecked_faces().is_empty(), "{:?}", certified.unchecked_faces());
         // Each is given again to work of its own rigor.
-        let again = kernel::with_rigor(kernel::rigor::Rigor::Fast, || plate_solid(&p, &holes)).unwrap();
+        let again = kernel::with_rigor(kernel::rigor::Rigor::Fast, || plate_solid(&p, &holes, &[])).unwrap();
         assert!(again.same_shape(&fast));
-        assert!(plate_solid(&p, &holes).unwrap().same_shape(&certified));
+        assert!(plate_solid(&p, &holes, &[]).unwrap().same_shape(&certified));
         assert_eq!(PLATE_SOLIDS.get(), 2);
     }
 
     #[test]
     fn chamfers_adding_past_the_thickness_are_refused() {
-        let err = plate_solid(&square(6.0, 6.0), &[]).unwrap_err().to_string();
+        let err = plate_solid(&square(6.0, 6.0), &[], &[]).unwrap_err().to_string();
         assert!(err.contains("add up to the plate thickness or more"), "{err}");
         // Exactly the thickness leaves a knife edge: refused too.
-        assert!(plate_solid(&square(5.0, 5.0), &[]).is_err());
+        assert!(plate_solid(&square(5.0, 5.0), &[], &[]).is_err());
         let p = PlateNums { ch: [0.0, 0.0, 0.0, 6.0, 6.0], ..square(0.0, 0.0) };
-        let err = plate_solid(&p, &[at(0.0, 0.0, false)]).unwrap_err().to_string();
+        let err = plate_solid(&p, &[at(0.0, 0.0, false)], &[]).unwrap_err().to_string();
         assert!(err.contains("hole chamfers add up to the plate thickness or more"), "{err}");
-        assert!(plate_solid(&PlateNums { t: f64::NAN, ..square(0.0, 0.0) }, &[]).is_err());
-        assert!(plate_solid(&square(-1.0, 0.0), &[]).is_err());
+        assert!(plate_solid(&PlateNums { t: f64::NAN, ..square(0.0, 0.0) }, &[], &[]).is_err());
+        assert!(plate_solid(&square(-1.0, 0.0), &[], &[]).is_err());
     }
 
     /// `v` turned `deg` degrees about X, or about Y.
@@ -1723,7 +1842,19 @@ pub(crate) mod tests {
         direction: crate::end_cap::Direction,
     ) -> FeatureKind {
         let variant = end_frame(doc, &doc.evaluation_values(), 0, st, ends.first().unwrap()).unwrap().variant;
-        FeatureKind::FrameEndPlate { mark: "EP-1".into(), variant, ends, plate, holes, bolt: e("16"), slot: e("0"), face, mating: None, direction }
+        FeatureKind::FrameEndPlate {
+            mark: "EP-1".into(),
+            variant,
+            ends,
+            plate,
+            holes,
+            bolt: e("16"),
+            slot: e("0"),
+            face,
+            mating: None,
+            trim_unsupported: false,
+            direction,
+        }
     }
 
     /// Evaluates `doc`; the end plate feature `fid` must not fail. Its warning and the state.
@@ -2335,6 +2466,7 @@ pub(crate) mod tests {
             slot: e("0"),
             face: Some(FacePlate { plate: Plate { hole: Some(e("20")), edge_limit: Some(e("6")), ..plate() }, slot: e("10") }),
             mating: None,
+            trim_unsupported: false,
             direction: crate::end_cap::Direction::Inward,
         };
         let json = serde_json::to_value(&kind).unwrap();

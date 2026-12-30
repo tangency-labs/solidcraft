@@ -1,0 +1,47 @@
+{
+  "en": {
+    "ui.end_plate.trim_nothing": "Nothing lies under the plate at any end",
+    "ui.end_plate.trim_unsupported": "Remove unsupported areas",
+    "ui.end_plate.unsupported_at": "Unsupported at {ends}"
+  },
+  "ar": {
+    "ui.end_plate.trim_nothing": "لا يوجد شيء أسفل اللوح عند أي طرف",
+    "ui.end_plate.trim_unsupported": "إزالة المناطق غير المدعومة",
+    "ui.end_plate.unsupported_at": "غير مدعوم عند {ends}"
+  },
+  "de": {
+    "ui.end_plate.trim_nothing": "An keinem Ende liegt etwas unter der Platte",
+    "ui.end_plate.trim_unsupported": "Nicht aufliegende Bereiche entfernen",
+    "ui.end_plate.unsupported_at": "Liegt nicht auf bei {ends}"
+  },
+  "fr": {
+    "ui.end_plate.trim_nothing": "Rien ne se trouve sous la platine, à aucune extrémité",
+    "ui.end_plate.trim_unsupported": "Supprimer les zones sans appui",
+    "ui.end_plate.unsupported_at": "Sans appui à {ends}"
+  },
+  "he": {
+    "ui.end_plate.trim_nothing": "אין דבר מתחת ללוח באף קצה",
+    "ui.end_plate.trim_unsupported": "הסרת אזורים ללא תמיכה",
+    "ui.end_plate.unsupported_at": "ללא תמיכה ב-{ends}"
+  },
+  "ja": {
+    "ui.end_plate.trim_nothing": "どの端でもプレートの下に何もありません",
+    "ui.end_plate.trim_unsupported": "支持されない部分を取り除く",
+    "ui.end_plate.unsupported_at": "{ends} で支持なし"
+  },
+  "ko": {
+    "ui.end_plate.trim_nothing": "어느 끝에서도 판 아래에 아무것도 없습니다",
+    "ui.end_plate.trim_unsupported": "받쳐지지 않는 영역 제거",
+    "ui.end_plate.unsupported_at": "{ends}에서 받쳐지지 않음"
+  },
+  "vi": {
+    "ui.end_plate.trim_nothing": "Không có gì bên dưới bản ở bất kỳ đầu nào",
+    "ui.end_plate.trim_unsupported": "Bỏ vùng không được đỡ",
+    "ui.end_plate.unsupported_at": "Không được đỡ tại {ends}"
+  },
+  "zh": {
+    "ui.end_plate.trim_nothing": "所有端部的板下方都没有任何物体",
+    "ui.end_plate.trim_unsupported": "移除无支撑区域",
+    "ui.end_plate.unsupported_at": "在 {ends} 处无支撑"
+  }
+}
