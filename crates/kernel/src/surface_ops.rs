@@ -558,4 +558,29 @@ mod requested_tolerance_tests {
             }
         }
     }
+
+    /// Two boxes, one standing on the other with their fronts flush, taken apart and stitched into
+    /// one body: rounding the lower box's whole front edge takes only the round away. It counted
+    /// the upper box as a hollow of the lower one, twice its volume short, with no warning (#43775).
+    #[test]
+    fn a_round_keeps_a_stitched_on_box_solid() {
+        for (lower, from, to, radius) in [
+            ([100.0, 57.1, 38.0], [25.8, 0.0, 38.0], [74.3, 22.1, 72.9], 1.14),
+            ([100.0, 56.5, 21.0], [10.2, 0.0, 21.0], [89.8, 44.8, 41.7], 0.63),
+            ([40.0, 29.0, 17.8], [0.0, 0.0, 17.8], [22.7, 10.8, 24.2], 0.53),
+        ] {
+            let at = |p: [f64; 3]| Vec3::new(p[0], p[1], p[2]);
+            let mut faces = Vec::new();
+            for (a, b) in [([0.0; 3], lower), (from, to)] {
+                faces.extend(unstitch(&crate::box_solid(at(a), at(b)).unwrap(), &[]).unwrap().0);
+            }
+            let sewn = stitch_at_requested_tolerance(&faces.iter().collect::<Vec<_>>(), 0.0).unwrap();
+            let edge = crate::tangent_chain(&sewn, &[Vec3::new(lower[0] - 1.0, 0.0, lower[2])]).unwrap();
+            let (rounded, _) = crate::fillet_removing(&sewn, &edge, radius, crate::FilletTurn::Mitre).unwrap();
+            let volume = |b: &Body| crate::measure(b).unwrap().volume;
+            let round = radius * radius * (1.0 - std::f64::consts::FRAC_PI_4) * lower[0];
+            let taken = volume(&sewn) - volume(&rounded);
+            assert!((taken - round).abs() < 1e-6, "{lower:?}: took {taken}, the round is {round}");
+        }
+    }
 }
