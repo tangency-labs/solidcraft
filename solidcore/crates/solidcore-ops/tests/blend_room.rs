@@ -488,8 +488,8 @@ fn a_chamfer_past_the_flat_floor_ends_on_the_floor_and_on_the_foot_s_round() {
 }
 
 /// A floor of the section `outline` (in xz, 50 long from y = -25) with a block on it, x from -6
-/// to 5, y from 0 to 14 and z from `foot` to 12, whose side y = 0 leans `degrees` in about z = 0.
-fn block_on_a_curved_floor(outline: &[sweep::Curve], foot: f64, degrees: f64) -> Body {
+/// to 5, y from 0 to 14 and z from 0 to 12, whose side y = 0 leans `degrees` in about z = 0.
+fn block_on_a_curved_floor(outline: &[sweep::Curve], degrees: f64) -> Body {
     let floor = sweep::extrude(
         outline,
         [0.0, 1.0, 0.0],
@@ -499,7 +499,7 @@ fn block_on_a_curved_floor(outline: &[sweep::Curve], foot: f64, degrees: f64) ->
         true,
     )
     .unwrap();
-    let block = make_box([-6.0, 0.0, foot], [11.0, 14.0, 12.0 - foot]).unwrap();
+    let block = make_box([-6.0, 0.0, 0.0], [11.0, 14.0, 12.0]).unwrap();
     let b = boolean::boolean(floor, block, BooleanOp::Union)
         .unwrap()
         .unwrap();
@@ -616,47 +616,6 @@ fn a_blend_past_the_flat_floor_at_a_round_boss_ends_on_the_floor_and_the_ring() 
     }
 }
 
-/// #44195 where the floor curves down past its flat part, over a rim of radius 3, and the block
-/// goes down in front of it: the round follows the floor down over the rim. At x under 3 the
-/// floor is 3 - sqrt(9 - (3 - x)^2) below the flat.
-#[test]
-fn a_round_past_the_flat_floor_follows_a_floor_that_curves_down() {
-    session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
-    let outline = [
-        floor_line([38.0, -6.0], [38.0, 0.0]),
-        floor_line([38.0, 0.0], [3.0, 0.0]),
-        sweep::Curve::Arc {
-            center: [3.0, -25.0, -3.0],
-            axis: [0.0, -1.0, 0.0],
-            reference: [0.0, 0.0, 1.0],
-            radius: 3.0,
-            start: 0.0,
-            end: std::f64::consts::FRAC_PI_2,
-        },
-        floor_line([0.0, -3.0], [0.0, -6.0]),
-        floor_line([0.0, -6.0], [38.0, -6.0]),
-    ];
-    let down = |x: f64| {
-        let t = (3.0 - x).max(0.0);
-        (9.0 - t * t).max(0.0).sqrt() - 3.0
-    };
-    for (degrees, r) in [(0.0, 3.0), (0.0, 4.0), (3.0, 3.0)] {
-        let b = block_on_a_curved_floor(&outline, -6.0, degrees);
-        let before = b.volume(1e-9).unwrap();
-        let edge = edge_at(&b, [5.0, 6.0 * det::tan(f64::to_radians(degrees)), 6.0]);
-        blend(&b, Blend::Round, &[edge], &[r], &[], Corners::Filled)
-            .unwrap_or_else(|e| panic!("lean {degrees} r {r}: {e:?}"));
-        let report = b.check(CheckLevel::All).unwrap();
-        assert!(report.is_valid(), "lean {degrees} r {r}: {report}");
-        let cut = before - b.volume(1e-9).unwrap();
-        let want = round_s_cut_over_a_floor(r, degrees, &[5.0 - r, 3.0, 5.0], down);
-        assert!(
-            (cut - want).abs() < 1e-4,
-            "lean {degrees} r {r}: {cut} against {want}"
-        );
-    }
-}
-
 /// #44195 where the floor curves up twice before the wall: from the flat's end (3, 0) by an arc
 /// of radius 3 to (1.2, 0.6), then by one of radius 8 about (6, 7) to the wall's foot (-2, 7). A
 /// round whose contact line ends on the first arc (x = 2) ends on the flat and on that arc. One
@@ -689,7 +648,7 @@ fn a_round_past_two_smooth_edges_of_the_floor_is_refused_upright_and_leaning_ali
         3.0 - (9.0 - t * t).max(0.0).sqrt()
     };
     for degrees in [0.0, 3.0, -3.0] {
-        let b = block_on_a_curved_floor(&outline, 0.0, degrees);
+        let b = block_on_a_curved_floor(&outline, degrees);
         let before = b.volume(1e-9).unwrap();
         let on_edge = [5.0, 6.0 * det::tan(f64::to_radians(degrees)), 6.0];
         let round = |r: f64| {

@@ -36,6 +36,7 @@
 use super::{invalid, tangent_leaving, CURVE_TOL, DIR_TOL};
 use crate::blend::blend_corner::end::side_edgeuse_across_end_face_run_on;
 use crate::blend::blend_corner::rollover::SeamEnd;
+use crate::blend::fill_past_rim::exact_implicit_of;
 use crate::blend::fillet_corner::p3::FilletCorner;
 use crate::blend::fillet_executive::session::SolverObject;
 use crate::blend::fillet_geom::p1::{FilStatus, FilletBrep, FilletGeomId};
@@ -51,7 +52,7 @@ use crate::intersect::point_class::PointClassType;
 use crate::intersect::surface_intersector::p1::{IntersectionPointType, SrfIndex};
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3};
-use crate::surface::implicit::{AnalyticSupport, Implicit};
+use crate::surface::implicit::Implicit;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
 use crate::topology::edgeuse::p1 as eu1;
@@ -251,7 +252,7 @@ fn roots(a: f64, b: f64, c: f64) -> Option<[f64; 2]> {
     // the root of the larger size first, the other from their product: no cancellation
     let q = -(b + disc.sqrt().copysign(b));
     let (t0, t1) = (q / a, c / q);
-    (t0.is_finite() && t1.is_finite()).then(|| if t0 <= t1 { [t0, t1] } else { [t1, t0] })
+    (t0.is_finite() && t1.is_finite()).then_some(if t0 <= t1 { [t0, t1] } else { [t1, t0] })
 }
 
 /// Whether `q`, on the circle about the origin through the contacts `a0` and `a1`, lies strictly
@@ -411,10 +412,9 @@ fn ring_past(
 ) -> Result<Option<Ring>> {
     let tol = target.tolerance();
     let (centre, axis, radius) = circle;
-    let (Ok(axis), Some(floor), Some(beyond)) = (
+    let (Ok(axis), Some(floor)) = (
         axis.unitize(),
         crate::topology::face::p2::surface(target, end_face)?,
-        crate::topology::face::p2::surface(target, wall)?,
     ) else {
         return Ok(None);
     };
@@ -424,7 +424,7 @@ fn ring_past(
         axis: about,
         major,
         minor,
-    }) = AnalyticSupport::of(beyond).map(|support| support.implicit())
+    }) = exact_implicit_of(k, target, wall)?
     else {
         return Ok(None);
     };
@@ -509,9 +509,8 @@ fn crossing_of_ring(
             (found, [within(t0, v0), within(t1, v1)])
         }
     };
-    let v = match (found, inside) {
-        ([v, _], [true, false]) | ([_, v], [false, true]) => v,
-        _ => return None,
+    let (([v, _], [true, false]) | ([_, v], [false, true])) = (found, inside) else {
+        return None;
     };
     let e = ring.flat(p);
     if !(v.dot(e) > 0.0 && (v - e).dot(out) > tol) {
@@ -680,11 +679,21 @@ pub(super) fn end_across_faces(
             prismatic_profile(k, target, end_face, p, p, frame, tol)?,
             Some(Profile::Line { h, .. }) if h.abs() <= tol
         );
-        let Some(Profile::Circle { c, radius, .. }) =
-            prismatic_profile(k, target, wall, p, p, frame, tol)?
+        // by its shape, not its kind: a wall another step went over is held as a B-spline
+        let Some(Implicit::Cone {
+            origin,
+            axis,
+            radius,
+            tan_angle,
+        }) = exact_implicit_of(k, target, wall)?
         else {
             return Ok(None);
         };
+        let along = axis.cross(out).length();
+        if tan_angle != 0.0 || radius <= tol || along.is_nan() || along > DIR_TOL {
+            return Ok(None);
+        }
+        let c = ((origin - p).dot(x), (origin - p).dot(y));
         let off = (c.0 * c.0 + c.1 * c.1).sqrt() - radius;
         if !flat || off.is_nan() || off.abs() > tol {
             return Ok(None);
@@ -737,7 +746,6 @@ pub(super) fn end_across_faces(
 /// Those of the lookups and the drops onto the round's two faces.
 pub(crate) fn place_rail_end(
     k: &Kernel,
-    target: &Brep,
     pseudo: &mut FilletBrep,
     corner: &FilletCorner,
     solver: &FilletSolver,

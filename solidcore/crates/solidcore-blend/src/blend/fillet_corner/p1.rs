@@ -5112,7 +5112,7 @@ mod tests {
                 ..Kernel::default()
             };
             let h = 0.5_f64.sqrt();
-            let arc = crate::curve::ellipse::Ellipse::circle_from_3_points(
+            let arc = Ellipse::circle_from_3_points(
                 &k,
                 Point3::new(1.0, 0.0, 0.0),
                 Point3::new(h, h, 0.0),

@@ -2043,7 +2043,6 @@ fn live_corner_vertices_geom(
             .ok_or_else(|| invalid("an End's solver is not live"))?;
         crate::blend::fillet_corner::topology::nx1_end::across_faces::place_rail_end(
             k,
-            target,
             pseudo,
             corner,
             solver.base(),
