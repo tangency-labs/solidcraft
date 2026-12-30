@@ -163,6 +163,50 @@ fn an_aligned_sections_second_arm_turns_onto_the_first() {
     assert_eq!(full((0.0, 0.0), (1.0, 0.0), ArrowSide::Left).turn(), None);
 }
 
+/// A flip turns a line's arrows to its other side (#32740). A full or offset line keeps its points;
+/// a half line mirrors its last leg through its turn, so that it still turns away from its arrows.
+/// Flipped twice, a line is as it was, and its section looks the other way.
+#[test]
+fn a_flip_turns_the_arrows_and_mirrors_a_half_lines_last_leg() {
+    use ArrowSide::{Left, Right};
+    let across = full((-10.0, 5.0), (50.0, 5.0), Right);
+    let flipped = across.flipped().unwrap();
+    assert_eq!((flipped.points(), flipped.arrows()), (across.points(), Left));
+    assert_eq!(flipped.first_way().1, -across.first_way().1, "it looks the other way");
+    let half = line(SectionKind::Half, &[(-10.0, 10.0), (50.0, 10.0), (50.0, -10.0)], Left).unwrap();
+    let mirrored = half.flipped().unwrap();
+    assert_eq!(mirrored, line(SectionKind::Half, &[(-10.0, 10.0), (50.0, 10.0), (50.0, 30.0)], Right).unwrap());
+    let offset = line(SectionKind::Offset, &[(30.0, -10.0), (30.0, 10.0), (70.0, 10.0), (70.0, 30.0)], Right).unwrap();
+    assert_eq!((offset.flipped().unwrap().points(), offset.flipped().unwrap().arrows()), (offset.points(), Left));
+    for cut in [across, half, offset] {
+        assert_eq!(cut.flipped().and_then(|once| once.flipped()), Ok(cut.clone()), "twice: {cut:?}");
+    }
+}
+
+/// A full line switched to half turns at its middle, its second half turned a quarter turn away from
+/// its arrows; switched back, its first leg goes on through the turn as far again (#32740, Q6). Its
+/// first segment keeps its way, so its section looks the same way, and there and back gives the line
+/// it started from. A line that would be too short is refused in the rule's words; an offset or
+/// aligned line has no such switch.
+#[test]
+fn a_switch_between_full_and_half_turns_at_the_middle_and_back() {
+    use ArrowSide::{Left, Right};
+    use SectionKind::{Full, Half, Offset};
+    // Arrows to the right of a line drawn left to right point down: the turn goes up, and the other way.
+    for (arrows, end) in [(Right, (20.0, 20.0)), (Left, (20.0, -20.0))] {
+        let cut = full((0.0, 0.0), (40.0, 0.0), arrows);
+        let half = cut.switched(Half).unwrap();
+        assert_eq!(half, line(Half, &[(0.0, 0.0), (20.0, 0.0), end], arrows).unwrap());
+        assert_eq!(half.first_way(), cut.first_way(), "the section looks the same way");
+        assert_eq!(half.switched(Full), Ok(cut.clone()), "there and back");
+        assert_eq!(cut.switched(Full), Ok(cut.clone()), "the kind it is already");
+    }
+    let short = full((0.0, 0.0), (1.5e-6, 0.0), Right);
+    assert_eq!(short.switched(Half).unwrap_err().to_string(), "a cutting line's points are at least 0.000001 mm apart");
+    let offset = line(Offset, &[(30.0, -10.0), (30.0, 10.0), (70.0, 10.0), (70.0, 30.0)], Right).unwrap();
+    assert_eq!(offset.switched(Full).unwrap_err().to_string(), "only a full or a half section's cutting line switches between the two");
+}
+
 /// Every rule refuses with its own message, at and past its bounds; at a tolerance's exact value
 /// the line is kept ([`PARALLEL`] is 1e-9; the second vector of each is of length 1 exactly).
 #[test]
@@ -192,14 +236,14 @@ fn hostile_lines_are_refused() {
     assert_eq!(refused(Half, &[(0.0, 0.0), (1.0, 0.0), (0.5, 0.0)]), square);
     // It turns away from its arrows, so the quarter it takes is inside its corner: a right turn for arrows on its
     // left, a left turn for arrows on its right. Toward them, it would keep only that quarter.
-    let away = "a half section's cutting line turns away from its arrows";
+    let away = "a half section's cutting line must turn away from its arrows";
     assert_eq!(refused(Half, &[(-5.0, 20.0), (20.0, 20.0), (20.0, 45.0)]), away);
     assert_eq!(line(Half, &[(-5.0, 20.0), (20.0, 20.0), (20.0, -5.0)], ArrowSide::Right).unwrap_err().to_string(), away);
     assert_eq!(refused(Offset, &[(0.0, 0.0), (1.0, 0.0), (1.0, 1.0)]), "an offset section's cutting line has an even number of points, 4 or more");
     assert_eq!(refused(Offset, &[(0.0, 0.0), (1.0, 0.0)]), "an offset section's cutting line has an even number of points, 4 or more");
     assert_eq!(refused(Offset, &[(0.0, 0.0), (1.0, 0.0), (1.1, 1.0), (2.0, 1.0)]), "an offset section's cutting line turns only square corners");
     // A leg back the other way, or one off parallel by more than the tolerance (its step square).
-    let along = "an offset section's legs all run the same way as its first";
+    let along = "every leg of an offset section must run the same way as its first one";
     assert_eq!(refused(Offset, &[(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]), along);
     assert!(line(Offset, &[(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (2.0, 1.0)], Left).is_ok());
     let aligned = "an aligned section's arms meet at an angle, not straight on or folded back";

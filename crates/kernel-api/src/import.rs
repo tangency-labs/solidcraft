@@ -284,6 +284,20 @@ pub struct BodyHoles {
     pub holes: Vec<StatedHole>,
 }
 
+/// One record of a STEP work instruction. References are file-local entity numbers,
+/// never design IDs. A SET is reported in entity-number order, without implying precedence.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StepTaskRecord {
+    pub id: u64,
+    pub kind: String,
+    pub text: BTreeMap<String, String>,
+    pub references: BTreeMap<String, Vec<u64>>,
+    /// Marks a link out of a loop back into its body, or a cycle without such a link.
+    pub cycle: Option<String>,
+    /// What could not be followed from this record.
+    pub issues: Vec<String>,
+}
+
 /// What a STEP import read: its bodies, product tree, warnings and the file's header. `B` is the
 /// kernel's body and `C` its check of the parts ([`ImportCheckRun`]).
 #[derive(Clone, Debug)]
@@ -298,6 +312,8 @@ pub struct StepImport<B, C> {
     /// The shapes of each part the file gives several of, with those it names as alternatives
     /// left out; empty for a file that names none.
     pub representations: Vec<PartShape>,
+    /// Work instructions as supplied, for inspection only. Empty for other imports.
+    pub step_tasks: Vec<StepTaskRecord>,
     /// FILE_SCHEMA (e.g. `AUTOMOTIVE_DESIGN`, `CONFIG_CONTROL_DESIGN`, `AP242_…`).
     pub schema: String,
     /// FILE_NAME originating system.
