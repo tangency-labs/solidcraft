@@ -5,35 +5,35 @@
 //! profile swept along a curve and the same profile extruded straight touch along the profile
 //! where the curve runs along the extrusion. At the end of an arc of that profile whose tangent
 //! lies in the plane the curve bends in, the bend has no component along the normal, so the two
-//! have the same curvatures at that one point, and part as the cube of the distance from it
-//! (#15702). [`match_is_one_point`] looks at the pieces of the two surfaces beside such a sample.
+//! have the same curvatures at that one point, and part as the cube of the distance from it.
+//!
+//! [`match_is_one_point`] proves such a pair apart from the definition of one of them. A smooth
+//! piece of a surface (a polynomial or rational patch between knots, a quadric, a torus) is
+//! analytic. If it lay on a cone or a sphere over any patch, it would lie on it all over. So one
+//! point of the piece off the whole cone or sphere, carried on past its face, proves that the two
+//! share no patch beside the sample. The distance to a whole cone or sphere has a closed form,
+//! and its lower bound ([`Cone::misses_by`](crate::surface::cone::Cone::misses_by), [`sphere_distance_lower_bound`]) counts its
+//! rounding. The points looked at are witnesses, not samples of a claim about the points between.
 
 use super::p2::{Surface, SurfaceKind};
-use super::p4::NoObject;
-use super::p5::DropPointOptions;
 use crate::error::Result;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
-use crate::geom::global_solver::SolverOperation;
 use crate::geom::vector2d::Point2;
 use crate::kernel::Kernel;
+use crate::math::Point3;
 use crate::nurbs::b_spline_surface::SurfParamType;
 use crate::surface::bspline_coincide::is_exact_bspline_definition;
+use crate::surface::distance_bound::sphere_distance_lower_bound;
 
 /// The parts of a piece's sides at which points are taken, from near to far.
 const STEPS: [f64; 3] = [0.125, 0.25, 0.5];
 
-/// How many tolerances off the other surface a point lies that shows the two apart. Surfaces
-/// that stay closer (one fitted to the other) keep the sample's answer. So do two that part this
+/// How many tolerances off the other surface a point must be proved to lie. Surfaces that stay
+/// closer (one fitted to the other) keep the sample's answer. So do two that part this
 /// slowly: a strip between them whose thickest part is some tens of tolerances comes out with the
 /// right volume but at times with edges too close for the body check (seen up to 72).
 const CLEARLY_OFF: f64 = 100.0;
-
-/// The least part of the farthest gap that the nearest point shows where two surfaces part from a
-/// contact: over [`STEPS`], a gap that grows as the cube of the distance shrinks to 1/64, one that
-/// grows as its fourth power to 1/256. Where the two are one beside the sample and the far point
-/// drops onto another part of a surface that bends back, the nearest gap is rounding alone.
-const GROWTH: f64 = 1e-3;
 
 /// The smallest part of a piece's side that says something of the piece: a sample nearer to its
 /// end looks the other way.
@@ -79,42 +79,43 @@ fn pieces_at(k: &Kernel, s: &Surface, domain: &Extent2d, uv: Point2) -> Result<O
     ))
 }
 
-/// Whether the surfaces `a` and `b`, which match to second order at `ua` on `a` and `ub` on `b`,
-/// are apart beside that point. Each smooth piece of `a` that holds `ua` is looked at from there
-/// towards its corners, at each of [`STEPS`]: wherever the nearest point drops inside a piece of
-/// `b` that holds `ub`, the gap must grow away from the sample ([`GROWTH`]) until it is clear
-/// ([`CLEARLY_OFF`]). Two smooth pieces that are one over any patch are one wherever both reach, so
-/// a piece seen off is no part of the other surface. `false` where the two stay together, or where
-/// some piece of either one is not seen off the other.
+/// Whether `p` is proved to lie farther than `tol` from the whole cone or sphere `s` is part of.
+/// `false` for another kind, and where the bound is not known. The margin of `1e-9` of the
+/// coordinates' size is `Cone::misses_by`'s: it is far above the rounding of evaluating `p`.
+fn proved_off(s: &Surface, p: Point3, tol: f64) -> bool {
+    match s.kind() {
+        SurfaceKind::Cone(c) => c.misses_by(p, tol),
+        SurfaceKind::Sphere(b) => {
+            let centre = b.base.position.origin();
+            let size = 1.0 + (p - centre).length() + b.radius;
+            sphere_distance_lower_bound(centre, b.radius, p)
+                .is_some_and(|bound| bound > tol + 1.0e-9 * size)
+        }
+        _ => false,
+    }
+}
+
+/// Whether the surface `a`, which matches the cone or sphere `b` to second order at `ua`, is
+/// proved to share no patch with it beside that point: every smooth piece of `a` that holds `ua`
+/// has points off `b` ([`proved_off`], [`CLEARLY_OFF`]) towards each of its corners, at one of
+/// [`STEPS`] from there. One point a piece is proof; one towards every corner keeps the sample's
+/// answer where the two stay together to one side. `false` where nothing is proved.
 ///
 /// # Errors
-/// The kernel's, evaluating `a` and dropping points onto `b`; a cancellation.
+/// The kernel's, evaluating `a`; a cancellation.
 fn apart_beside(
     k: &Kernel,
     (a, da, ua): (&Surface, &Extent2d, Point2),
-    (b, db, ub): (&Surface, &Extent2d, Point2),
+    b: &Surface,
     tol_3d: f64,
 ) -> Result<bool> {
-    let (Some(of_a), Some(of_b)) = (pieces_at(k, a, da, ua)?, pieces_at(k, b, db, ub)?) else {
+    if !matches!(b.kind(), SurfaceKind::Cone(_) | SurfaceKind::Sphere(_)) {
+        return Ok(false);
+    }
+    let Some(pieces) = pieces_at(k, a, da, ua)? else {
         return Ok(false);
     };
-    let inside = |[u, v]: &Piece, p: Point2| p.x > u[0] && p.x < u[1] && p.y > v[0] && p.y < v[1];
-    // the gap from the point of `a` at `uv` to `b`, and the piece of `b` it drops inside
-    let gap_at = |uv: Point2| -> Result<Option<(f64, usize)>> {
-        let drop = b.drop_point::<NoObject>(
-            k,
-            a.evaluate_point(k, uv)?,
-            db,
-            &DropPointOptions {
-                operation: SolverOperation::Minimize,
-                ..DropPointOptions::default()
-            },
-        )?;
-        let onto = of_b.iter().position(|q| inside(q, drop.result_uv));
-        Ok(onto.filter(|_| drop.success).map(|q| (drop.gap, q)))
-    };
-    let mut seen_b = vec![false; of_b.len()];
-    for [u, v] in &of_a {
+    for [u, v] in &pieces {
         let mut seen = false;
         let corners = u
             .iter()
@@ -125,38 +126,29 @@ fn apart_beside(
             }
             // off the piece's diagonal, so that no line of symmetry holds every point
             for (su, sv) in [(1.0, 0.75), (0.6, 1.0)] {
-                let mut nearest: Option<(f64, usize)> = None;
-                let mut farthest = 0.0_f64;
-                for step in STEPS {
+                let mut off = false;
+                for step in STEPS.iter().rev() {
                     let uv = Point2::new(ua.x + step * su * du, ua.y + step * sv * dv);
-                    let Some((gap, onto)) = gap_at(uv)? else {
-                        // a point past `b` ends the look: what lies farther says nothing
+                    off = proved_off(b, a.evaluate_point(k, uv)?, CLEARLY_OFF * tol_3d);
+                    if off {
                         break;
-                    };
-                    nearest = nearest.or(Some((gap, onto)));
-                    farthest = farthest.max(gap);
+                    }
                 }
-                let Some((near, onto)) = nearest else {
-                    continue;
-                };
-                if farthest <= CLEARLY_OFF * tol_3d || near < GROWTH * farthest {
+                if !off {
                     return Ok(false);
                 }
                 seen = true;
-                if let Some(seen_q) = seen_b.get_mut(onto) {
-                    *seen_q = true;
-                }
             }
         }
         if !seen {
             return Ok(false);
         }
     }
-    Ok(!of_a.is_empty() && !seen_b.is_empty() && seen_b.into_iter().all(|q| q))
+    Ok(!pieces.is_empty())
 }
 
-/// Whether two surfaces that match to second order at one sample (`a` at `ua`, `b` at `ub`) match
-/// there alone, seen from the pieces of either one ([`apart_beside`]).
+/// Whether two surfaces that match to second order at one sample (`a` at `ua`, `b` at `ub`) are
+/// proved to share no patch beside it, by either one's definition ([`apart_beside`]).
 ///
 /// # Errors
 /// Those of [`apart_beside`].
@@ -166,5 +158,5 @@ pub(super) fn match_is_one_point(
     b: (&Surface, &Extent2d, Point2),
     tol_3d: f64,
 ) -> Result<bool> {
-    Ok(apart_beside(k, a, b, tol_3d)? || apart_beside(k, b, a, tol_3d)?)
+    Ok(apart_beside(k, a, b.0, tol_3d)? || apart_beside(k, b, a.0, tol_3d)?)
 }

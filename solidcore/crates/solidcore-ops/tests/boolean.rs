@@ -28174,6 +28174,17 @@ fn lead_outline(r: f64, y: f64, dz: f64) -> Vec<Curve> {
 /// block's 35: with t = 17.5/19, 38 sag t^3 / 3 along the parabola and 38 sag (t^3 / 2 - t^4 / 8)
 /// along the natural spline through its three points, the report's path. The last two bends are so
 /// shallow that the strip's edges came out too close for the body check; they stay refused.
+/// Counts. The straight cut leaves a prism on a seven-sided outline: 9 faces, 21 edges, 14 vertices.
+/// - The cut splits its arc and its slope at y = 0 (2 faces and 2 edges more) and the three long
+///   edges beside them (3 edges, 3 vertices).
+/// - The strip is two parts, one to each side, that meet along the arc and the slope at y = 0. Each
+///   has 7 faces, 6 edges round its end, 6 long ones and 6 vertices at its end; the 2 edges and 3
+///   vertices at y = 0 are both parts'.
+/// - The union has the tool's 9 faces, its arc and slope left at both of its ends (2 more), and the
+///   prism's 5 that the tool doesn't touch. Its vertices are the tool's 14, the prism's 4 far from the
+///   tool and the 5 where the tool leaves it on each end; the edges follow from Euler's formula.
+///
+/// The strip of 0.017 is within the tolerance beside the touch, so its own count is not asserted.
 #[test]
 fn a_profile_swept_past_its_own_straight_cut_touches_it_at_one_line() {
     all_fixes();
@@ -28236,10 +28247,10 @@ fn a_profile_swept_past_its_own_straight_cut_touches_it_at_one_line() {
         };
         let (cut, swept) = (volume(&block()), volume(&tool()));
         let taken = 6.7 * 38.0 * sag * bent;
-        for (op, want) in [
-            (BooleanOp::Subtract, cut - taken),
-            (BooleanOp::Intersect, taken),
-            (BooleanOp::Union, cut - taken + swept),
+        for (op, want, counts) in [
+            (BooleanOp::Subtract, cut - taken, [11, 26, 17]),
+            (BooleanOp::Intersect, taken, [14, 26, 15]),
+            (BooleanOp::Union, cut - taken + swept, [16, 42, 28]),
         ] {
             let made = match boolean(block(), tool(), op) {
                 Ok(made) => made.unwrap(),
@@ -28249,6 +28260,9 @@ fn a_profile_swept_past_its_own_straight_cut_touches_it_at_one_line() {
             };
             let report = made.check(CheckLevel::All).unwrap();
             assert!(report.is_valid(), "r {r} sag {sag} {op:?}: {}", report.text);
+            if sag > 0.02 {
+                assert_eq!(made.counts().unwrap(), counts, "r {r} sag {sag} {op:?}");
+            }
             let v = volume(&made);
             // the thinnest strip, 0.017 at most, is within the tolerance beside the touch
             assert!(

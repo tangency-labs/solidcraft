@@ -1295,7 +1295,7 @@ impl Surface {
         caches1.resize_with(bdrys1.len(), || None);
 
         // Not upstream (#15702): a sample where the two match to second order counts only where
-        // they stay together beside it.
+        // they are not proved apart beside it.
         let one_point = |uv0: Point2, uv1: Point2| {
             super::one_point_match::match_is_one_point(
                 k,
