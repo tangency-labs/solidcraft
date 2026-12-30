@@ -25,12 +25,14 @@
 //! | [`create_end_cap_patch`]          | `SmBlendCorner::CreateEndPatchOfEnd`'s `SM_BEND_AT_SMOOTH` branch |
 //! | [`end_awaits_rollover`], [`end_can_await_rollover`], [`end_past_tangent_edge`], `end_rolls_over`, `ends_in_tangent_edge` (private) | none (#2406: the End's rail rolls over a tangent edge first) |
 //! | [`side_edgeuse_across_rolled_edge`] | none (solidcore-native tangent rollover: a rail rolled over a tangent edge the whole length ends on the next side edge) |
+//! | `seam_edgeuse_across_rolled_edge`, `leaves_vertex` (private) | none (#43033: the same where the side edge is a closed wall's seam) |
 //! | `rail_rolls_on_past_side_edge` (private) | none (#15767: a rail past a side edge's end that rolls on over a smooth edge there) |
 //! | `end_section_rolls_over` (private) | none (#15767: the roll-over lies wholly before the end face) |
 //! | [`place_rolled_rail_end`]         | none (#2406: a rail end not reached on the End's plane before the rollover) |
 //! | `side_edge_in_cap` (private)      | none (#2406: a cap edge along a side edge in the cap's plane) |
 //! | [`EndEdges`], `end_face_runs_on_past_side_edge`, `rail_face` (private) | none: an end face running on tangentially past the side edge is the global merge's, not refused |
 //! | `classify_rail_end` (private), `rail_end_on_surfaces` (crate) | none (an End's rail end off its side face at the face's zone solved on the faces, and classified there) |
+//! | [`bend`] | none (tangency-labs/solidcraft#43530: a bend past 2 degrees between straight edges is a corner, not a smooth vertex) |
 //! | `run_on_leaves_the_part` (private) | none (#2656: a blend run on past a smooth vertex that runs out of the part ends on the end face, not capped) |
 //! | `depth_under_edge_continued` (private) | none (a bend at the smooth vertex that takes the continuing edge to the far side of the blended edge continued: the part stands across the blend run on, which is capped) |
 //! | `runs_on_across_seam` (private), [`RUNS_ON_ACROSS_SEAM`] | none (#2864: a round does not end at a seam's vertex; a variable round's End there is refused, every other blend runs on across it) |
@@ -42,6 +44,8 @@
 //! 100 steps and the golden section 200, as the fork's; the side edge's chain at most
 //! [`SIDE_EDGE_CHAIN_STEPS`] (the fork's 64) and `CalcRailIntEdgeuse`'s continuation along
 //! it the same (the fork's recursion there has no bound). No recursion (WR-697).
+
+pub mod bend;
 
 use super::swept::SweptSolvers;
 use super::{
@@ -79,6 +83,7 @@ use crate::intersect::point_class::{PointClassType, PointClassification};
 use crate::kernel::Kernel;
 use crate::math::det;
 use crate::math::{rad_to_deg, Point3, Vec3, BIG_DOUBLE, EFF_ZERO, PI};
+use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::certificate::{on_circle, OnCircle};
 use crate::nurbs::knots::Side;
 use crate::query::brep::{BrepFaceServices, FaceCaches};
@@ -330,6 +335,9 @@ pub fn end_at_smooth_vertex(
 /// it crosses onto E first, and the End is on E. Without such an E (a ball's rim that
 /// touches the face beyond at a point, #2175) the End stays at the smooth vertex.
 ///
+/// Nor does C close where that other edge leaves `vertex` tangent to the blended edge and bends
+/// away from C ([`face_goes_round_vertex`]): C's corner there is a whole turn, not nothing.
+///
 /// # Errors
 /// `SM_ERR_NULL_POINTER` for an edge use without face, radial or edge; those of the tangency
 /// and convexity tests.
@@ -379,11 +387,97 @@ fn blend_face_closes_at(
         for &side in all_eus {
             let side_faces = [face_of(target, side)?, radial_face(target, side)?];
             if side_faces.contains(&open) && side_faces.contains(&beyond) {
+                if face_goes_round_vertex(k, target, fil_eu, closing, other, vertex)? {
+                    break;
+                }
                 return Ok(true);
             }
         }
     }
     Ok(false)
+}
+
+/// Not the fork's: whether the face `c` of the blended edge (of `fil_eu`) goes all the way round
+/// `vertex` between that edge and its edge `other`, which leaves `vertex` along the blended edge
+/// too (the caller's test). The two leave a sliver between them, and `c` is either that sliver,
+/// closing to a point at `vertex`, or all but it. Where the two touch at `vertex`, the side
+/// `other` bends to tells which: away from `c`, the sliver is not `c`'s (a post that touches the
+/// wall under a plate's edge along a line, the air between the two closing to a point: the
+/// plate's top, `c`, lies on both sides of the blended edge continued). The rail on `c` then
+/// passes `vertex` at its own distance, and the end face's edge turns back from there.
+///
+/// `other` stands off the blended edge, towards `c`, by `first x + second x^2` at the distance
+/// `x` along it, to second order ([`touches_and_bends_away`]). `false` where the two leave
+/// `vertex` at an angle the tolerance tells from none: `c` may close there between two edges
+/// that part before they bend, and past a flat wall that leaves at an angle the End is on that
+/// wall continued. `false` too where the second order does not decide (two edges that touch to a
+/// higher one) or cannot be measured: `c` is then taken to close, as before.
+///
+/// # Errors
+/// Those of the topology walks; a cancelled or unported evaluation.
+fn face_goes_round_vertex(
+    k: &Kernel,
+    target: &mut Brep,
+    fil_eu: EdgeuseId,
+    c: FaceId,
+    other: EdgeId,
+    vertex: VertexId,
+) -> Result<bool> {
+    use crate::blend::run_out::leaving_bend;
+    use crate::topology::edgeuse::p3::{evaluate_binormal, BinormalOptions};
+
+    let fil_edge = edge_of(target, fil_eu)?;
+    let on_c = if face_of(target, fil_eu)? == c {
+        fil_eu
+    } else {
+        radial_of(target, fil_eu)?
+    };
+    let ivl = edge::interval(target, fil_edge)?;
+    let t = if edge::start_vertex(target, fil_edge)? == Some(vertex) {
+        ivl.min()
+    } else {
+        ivl.max()
+    };
+    // over the shorter of the two edges' chords from the vertex
+    let at = vertex::point(target, vertex)?;
+    let mut span = BIG_DOUBLE;
+    for e in [fil_edge, other] {
+        if let Some(far) = edge::other_vertex(target, e, Some(vertex))? {
+            span = span.min(vertex::point(target, far)?.distance(at));
+        }
+    }
+    let (Some(along), Some(leave)) = (
+        leaving_vertex(k, target, fil_edge, vertex)?,
+        leaving_vertex(k, target, other, vertex)?,
+    ) else {
+        return Ok(false);
+    };
+    let measured = evaluate_binormal(k, target, on_c, t, true, &BinormalOptions::default())
+        .and_then(|into| {
+            Ok((
+                into.binormal,
+                leaving_bend(k, target, fil_edge, vertex)?,
+                leaving_bend(k, target, other, vertex)?,
+            ))
+        });
+    let (into, own, others) = match measured {
+        Ok((into, Some(own), Some(others))) => (into, own, others),
+        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+        Ok(_) | Err(_) => return Ok(false),
+    };
+    let tol = zone_tol3d(k, target.face(c)?.tolerance);
+    let first = leave.dot(into) / leave.dot(along);
+    let second = 0.5 * (others - own).dot(into);
+    Ok(span < BIG_DOUBLE && touches_and_bends_away(first, second, span, tol))
+}
+
+/// Whether a curve that stands `first x + second x^2` off a line at the distance `x` along it
+/// touches the line at 0, within `tol`, and bends to its negative side: it is more than `tol`
+/// off on that side at `span`, by its second order, and its slope at 0 moves it across the line
+/// by no more than `tol` before (or, run on back past 0, after) it turns: `first^2 / (4 second)`
+/// at `x = -first / (2 second)`. `false` for values that are not numbers.
+fn touches_and_bends_away(first: f64, second: f64, span: f64, tol: f64) -> bool {
+    -second * span * span > tol && first * first <= -4.0 * second * tol
 }
 
 /// Classification of a 1-blend End corner by [`end_at_knife_overhang`].
@@ -2057,6 +2151,8 @@ fn side_edgeuse_across_vertex(
 ///   tangent edges T0 (F0/X0) and T1 (F1/X1) leave `at`, and the fourth edge N lies between X0
 ///   and X1 (as where two adjacent chain rounds both roll over narrow strips onto adjacent
 ///   smooth faces). Returns N's edge use on X1 (so its radial is on X0 = `rolled`).
+/// - At a closed wall's seam (when `rolled` is given): E is the seam of F, T F's closed rim and N
+///   the seam of X ([`seam_edgeuse_across_rolled_edge`]).
 ///
 /// A rail rolled over T onto X the whole length ends on N, not on F's side edge, as a rail
 /// continues across a seam's vertex ([`side_edgeuse_across_seam_vertex`]). Given `rolled`, X must
@@ -2082,6 +2178,17 @@ pub fn side_edgeuse_across_rolled_edge(
     }
     let e_faces = edge::faces(target, e, None)?;
     let edges = vertex::edges(target, at, None)?;
+    if let (&[wall], Some(rolled_face)) = (e_faces.as_slice(), rolled) {
+        return seam_edgeuse_across_rolled_edge(
+            k,
+            target,
+            eu,
+            at,
+            wall,
+            rolled_face,
+            tangency_tol_rad,
+        );
+    }
     if e_faces.len() != 2 {
         return Ok(None);
     }
@@ -2214,6 +2321,87 @@ pub fn side_edgeuse_across_rolled_edge(
         }
     }
     Ok(None)
+}
+
+/// Not the fork's (SolidCraft #43033): [`side_edgeuse_across_rolled_edge`] where the side edge
+/// of `eu` is the seam of a closed face, `wall` (a boss's wall), which lies on both its sides. At
+/// the seam's end `at` the wall's closed rim runs smoothly onto `rolled_face` (the round on the
+/// boss's top edge), whose own seam starts there. A round on the closed edge at the wall's other
+/// end, rolled over the rim onto `rolled_face`, ends on that next seam: the wall seam's parameters
+/// are the wall's, and those past its end name no point of `rolled_face`.
+///
+/// Both uses of the next seam lie on `rolled_face`, one at each end of its period, so the face
+/// does not tell which one continues `eu`: it is the one in `eu`'s shell that leaves `at` where
+/// `eu` arrives there, or arrives where `eu` leaves. Returns that use's radial, as the callers
+/// take the radial. `None` where the edges at `at` are not those three.
+///
+/// # Errors
+/// Those of the topology walks and the tangency test.
+fn seam_edgeuse_across_rolled_edge(
+    k: &Kernel,
+    target: &mut Brep,
+    eu: EdgeuseId,
+    at: VertexId,
+    wall: FaceId,
+    rolled_face: FaceId,
+    tangency_tol_rad: f64,
+) -> Result<Option<EdgeuseId>> {
+    let Some(wall_seam) = eu1::edge(target, eu)? else {
+        return Ok(None);
+    };
+    if wall == rolled_face {
+        return Ok(None);
+    }
+    let mut other_edges = vertex::edges(target, at, None)?;
+    other_edges.retain(|&edge| edge != wall_seam);
+    let &[first, second] = other_edges.as_slice() else {
+        return Ok(None);
+    };
+    // the rim is the closed one of the two
+    let first_is_closed = edge::is_closed(target, first)?;
+    let second_is_closed = edge::is_closed(target, second)?;
+    if first_is_closed == second_is_closed {
+        return Ok(None);
+    }
+    let rim = if first_is_closed { first } else { second };
+    let next_seam = if first_is_closed { second } else { first };
+
+    let rim_faces = edge::faces(target, rim, None)?;
+    let rim_joins_them = rim_faces.contains(&wall) && rim_faces.contains(&rolled_face);
+    let next_seam_faces = edge::faces(target, next_seam, None)?;
+    if !rim_joins_them || next_seam_faces != [rolled_face] {
+        return Ok(None);
+    }
+    let (rim_is_smooth, _) = crate::blend::fillet_solver::p1::test_manifold_tangent_rollover(
+        k,
+        target,
+        rim,
+        tangency_tol_rad,
+    )?;
+    if !rim_is_smooth {
+        return Ok(None);
+    }
+
+    let shell = eu1::shell(target, eu)?;
+    let wall_use_leaves = leaves_vertex(target, eu, wall_seam, at)?;
+    for next_use in edge::edgeuses(target, next_seam, None, None)? {
+        let same_shell = eu1::shell(target, next_use)? == shell;
+        let next_use_leaves = leaves_vertex(target, next_use, next_seam, at)?;
+        if same_shell && next_use_leaves != wall_use_leaves {
+            return eu1::radial(target, next_use);
+        }
+    }
+    Ok(None)
+}
+
+/// Whether the use `eu` of the open edge `edge` starts at `vertex`, one of the edge's ends.
+///
+/// # Errors
+/// Those of the topology queries.
+fn leaves_vertex(target: &Brep, eu: EdgeuseId, edge: EdgeId, vertex: VertexId) -> Result<bool> {
+    let edge_starts_here = edge::start_vertex(target, edge)? == Some(vertex);
+    let runs_with_edge = eu1::orientation(target, eu)? == OrientType::Same;
+    Ok(edge_starts_here == runs_with_edge)
 }
 
 /// Not the fork's (#23834): the side edge of `eu` continued across its end `at` where the end
@@ -5989,6 +6177,36 @@ mod tests {
             -det::tan(b),
             1.0 / (2.0 * big * det::powi(det::cos(b), 3)) + 1.0 / (2.0 * rho),
         )
+    }
+
+    #[test]
+    fn a_curve_touches_a_line_and_bends_away_only_where_its_slope_is_within_the_tolerance() {
+        let tol = 4e-5;
+        // the rim of a post of radius 6 that touches the wall: 1 / 12 off per x^2, on its side
+        let post = -1.0 / 12.0;
+        assert!(touches_and_bends_away(0.0, post, 8.5, tol));
+        // on the face's side, the face is the sliver
+        assert!(!touches_and_bends_away(0.0, -post, 8.5, tol));
+        // the post set into the wall by `depth` crosses it at the slope sqrt(4 depth / 12), and
+        // set off from it by as much run on back would: the tolerance tells both from a touch
+        for (depth, touches) in [(0.9 * tol, true), (1.1 * tol, false)] {
+            let slope = (4.0 * depth / 12.0_f64).sqrt();
+            for first in [slope, -slope] {
+                assert_eq!(touches_and_bends_away(first, post, 8.5, tol), touches);
+            }
+        }
+        // a flat wall that leaves at 5 degrees, on either side; and a lens a disc of radius 200
+        // leaves on a 45 degree cut 5 degrees off its tangent, which bends back to the chord
+        for first in [0.0875, -0.0875] {
+            assert!(!touches_and_bends_away(first, 0.0, 34.0, tol));
+        }
+        assert!(!touches_and_bends_away(0.123, -0.0036, 34.9, tol));
+        // off by less than the tolerance all along, and no number
+        assert!(!touches_and_bends_away(0.0, -1e-9, 34.0, tol));
+        for not in [f64::NAN, f64::INFINITY] {
+            assert!(!touches_and_bends_away(not, post, 8.5, tol));
+            assert!(!touches_and_bends_away(0.0, not, 8.5, tol));
+        }
     }
 
     #[test]

@@ -424,6 +424,8 @@ pub struct Body {
 /// A body's record as solidcore-ops' body, with the order of its entities ([`Body::ops_body`]).
 pub type OpsForm = std::sync::Arc<(solidcore_ops::Body, solidcore_ops::Order)>;
 
+type EdgeSamples = Vec<(Vec<u32>, Vec<Vec3>)>;
+
 /// What a body keeps beside its exact box for rays and edge reads, each worked out on first use;
 /// a moved copy starts with none (each depends on where the body is).
 #[derive(Debug, Default)]
@@ -436,7 +438,7 @@ pub(crate) struct RayKept {
     bounds: std::sync::OnceLock<Aabb3>,
     /// Each edge's faces and polyline points ([`Body::edge_faces_and_points`]): weld picks read
     /// them many times a build (item 20: most of a weld's time on the part-37 frame).
-    edges: std::sync::OnceLock<std::sync::Arc<Vec<(Vec<u32>, Vec<Vec3>)>>>,
+    edges: std::sync::OnceLock<std::sync::Arc<EdgeSamples>>,
 }
 
 /// Which kernel forms (`smlib`, `ops`) a [`Body`] held at a point in time, returned by
@@ -1250,13 +1252,23 @@ pub(crate) fn surface_kind(surface: &solidcore_record::brep::Surface) -> Surface
     }
 }
 
-/// A record prepared for hidden lines with [`OUTLINE_TRIM_SAMPLES`], or why it could not be.
+/// A record prepared for hidden lines with [`OUTLINE_TRIM_SAMPLES`].
 #[derive(Default)]
-pub(crate) struct OutlinePrep(std::sync::OnceLock<Option<crate::hlr::Prepared>>);
+pub(crate) struct OutlinePrep {
+    /// All of it, or `None` when it could not be ([`Body::outline_prepared`]).
+    whole: std::sync::OnceLock<Option<std::sync::Arc<crate::hlr::Prepared>>>,
+    /// The faces asked for one by one so far ([`Body::outline_prepared_for`]).
+    faces: std::sync::Mutex<Option<std::sync::Arc<crate::hlr::Prepared>>>,
+}
+
+/// How a record is prepared for its outline: with [`OUTLINE_TRIM_SAMPLES`] on one thread.
+fn outline_options() -> crate::hlr::Options {
+    crate::hlr::Options { trim_samples: OUTLINE_TRIM_SAMPLES, threads: 1, ..crate::hlr::Options::default() }
+}
 
 impl std::fmt::Debug for OutlinePrep {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(if self.0.get().is_some() { "OutlinePrep(made)" } else { "OutlinePrep" })
+        f.write_str(if self.whole.get().is_some() { "OutlinePrep(made)" } else { "OutlinePrep" })
     }
 }
 
@@ -1323,15 +1335,36 @@ impl Body {
     /// for a mesh body and when the record cannot be prepared.
     pub fn outline_prepared(&self) -> Option<&crate::hlr::Prepared> {
         self.outline
-            .0
+            .whole
             .get_or_init(|| {
                 if self.is_mesh() {
                     return None;
                 }
-                let opts = crate::hlr::Options { trim_samples: OUTLINE_TRIM_SAMPLES, threads: 1, ..crate::hlr::Options::default() };
-                crate::hlr::prepare(self.record(), &opts).ok()
+                crate::hlr::prepare(self.record(), &outline_options()).ok().map(std::sync::Arc::new)
             })
-            .as_ref()
+            .as_deref()
+    }
+
+    /// The record prepared for the silhouettes of `face` ([`crate::hlr::prepare_face`]), for a
+    /// sketch that follows one face: the whole record when that is made already
+    /// ([`Body::outline_prepared`]), else this face with those asked for before, which are not made
+    /// ready again. Shared by clones as the whole is. `face` is one of the body's. None for a mesh
+    /// body and when the record cannot be prepared.
+    pub fn outline_prepared_for(&self, face: usize) -> Option<std::sync::Arc<crate::hlr::Prepared>> {
+        if let Some(whole) = self.outline.whole.get() {
+            return whole.clone();
+        }
+        if self.is_mesh() {
+            return None;
+        }
+        let record = self.record();
+        let mut faces = self.outline.faces.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(made) = faces.as_ref().filter(|p| p.prepared_face(face)) {
+            return Some(made.clone());
+        }
+        let made = std::sync::Arc::new(crate::hlr::prepare_face(record, face, faces.as_deref(), &outline_options()).ok()?);
+        *faces = Some(made.clone());
+        Some(made)
     }
 
     /// A body with `record` and nothing else set.
@@ -2912,11 +2945,41 @@ impl Body {
         if self.is_mesh() {
             return Vec::new();
         }
-        (**self.ray_kept.edges.get_or_init(|| std::sync::Arc::new(self.edge_faces_and_points_made()))).clone()
+        let edges = self.ray_kept.edges.get_or_init(|| {
+            std::sync::Arc::new(
+                self.edge_faces_and_points_made(|e, chord| Some(e.and_then(|e| edge_points(e, chord).ok()).unwrap_or_default())).unwrap_or_default(),
+            )
+        });
+        (**edges).clone()
     }
 
-    /// [`Body::edge_faces_and_points`] worked out.
-    fn edge_faces_and_points_made(&self) -> Vec<(Vec<u32>, Vec<Vec3>)> {
+    /// The same samples as `edge_faces_and_points`, for a cancellable, size-limited read.
+    /// Charge at least one point per edge. Never cache a partial result or clone an
+    /// over-budget cache entry. Naming can reuse the complete samples afterwards.
+    pub fn bounded_edge_faces_and_points(&self, mut left: usize, cancelled: impl Fn() -> bool) -> Option<std::sync::Arc<EdgeSamples>> {
+        if cancelled() || self.is_mesh() || self.edge_count() > left {
+            return None;
+        }
+        if let Some(edges) = self.ray_kept.edges.get() {
+            for (_, points) in edges.iter() {
+                if cancelled() {
+                    return None;
+                }
+                left = left.checked_sub(points.len().max(1))?;
+            }
+            return Some(edges.clone());
+        }
+        let edges = self.edge_faces_and_points_made(|e, chord| {
+            let points = edge_points_while(e?, chord, |count| count <= left && !cancelled()).ok()?;
+            left = left.checked_sub(points.len().max(1))?;
+            Some(points)
+        })?;
+        let edges = std::sync::Arc::new(edges);
+        let _ = self.ray_kept.edges.set(edges.clone());
+        Some(edges)
+    }
+
+    fn edge_faces_and_points_made(&self, mut sample: impl FnMut(Option<&brep::Edge>, f64) -> Option<Vec<Vec3>>) -> Option<EdgeSamples> {
         let chord = (self.size() * 1e-3).max(1e-4);
         // A body another kernel holds: the faces by the topology it gives, the points on the
         // exact curves it gives ([`Body::edge_exact`]).
@@ -2927,8 +2990,7 @@ impl Body {
             return (0..held.edges.len())
                 .map(|e| {
                     let fs: Vec<u32> = topology.edge_faces(e).into_iter().filter_map(|f| u32::try_from(f).ok()).collect();
-                    let pts = self.edge_exact(e).and_then(|x| edge_points(&edge_of_exact(x), chord).ok()).unwrap_or_default();
-                    (fs, pts)
+                    Some((fs, sample(self.edge_exact(e).map(edge_of_exact).as_ref(), chord)?))
                 })
                 .collect();
         }
@@ -2938,8 +3000,7 @@ impl Body {
             .map(|e| {
                 // Each face once: a seam bounds its one face from both sides.
                 let fs: Vec<u32> = crate::history::faces_of(e).into_iter().map(|f| f as u32).collect();
-                let pts = edge_points(e, chord).unwrap_or_default();
-                (fs, pts)
+                Some((fs, sample(Some(e), chord)?))
             })
             .collect()
     }
@@ -3846,6 +3907,12 @@ impl Body {
     /// Is this a mesh body (no B-rep)?
     pub fn is_mesh(&self) -> bool {
         self.mesh.is_some()
+    }
+
+    /// [`Body::require_brep`]'s refusal of a mesh body, reading no record of a body another kernel
+    /// holds: for operations that kernel makes.
+    pub(crate) fn refuse_mesh(&self, what: &str) -> Result<()> {
+        if self.is_mesh() { self.require_brep(what) } else { Ok(()) }
     }
 
     /// Error for operations that need a B-rep.
@@ -6612,6 +6679,32 @@ impl Body {
         Ok(found.into_iter().map(|c| c.map(members_closest)).collect())
     }
 
+    /// The point of each pair's face nearest the pair's point ([`Body::closest_on_faces`]) with the
+    /// face's outward unit normal there ([`solidcore_ops::Body::face_normals_at_points`]), in order:
+    /// two kernel calls, each reading the whole body once, however many pairs. No normal where the
+    /// face has none, which [`Body::face_normal_at`] refuses. A body another kernel holds answers a
+    /// pair at a time itself, so no record is made.
+    ///
+    /// # Errors
+    /// As [`Body::closest_to_points`].
+    pub fn closest_on_faces_with_normals(&self, pairs: &[(usize, Vec3)]) -> Result<Vec<Option<(Vec3, Option<Vec3>)>>> {
+        if self.held_body().is_some() {
+            let one = |&(face, p): &(usize, Vec3)| {
+                let at = crate::point_closest(p, self, crate::Members::Faces(&[face])).ok()??.to;
+                Some((at, self.face_normal_at(face, at).ok().flatten()))
+            };
+            return Ok(pairs.iter().map(one).collect());
+        }
+        let asked: Vec<(usize, [f64; 3])> = pairs.iter().map(|&(face, p)| (face, p.into())).collect();
+        let closest = self.closest_on_faces(&asked)?;
+        let found: Vec<_> = pairs.iter().zip(&closest).filter_map(|((face, _), c)| c.map(|c| (*face, c.to))).collect();
+        let form = self.exact_form("face normals")?;
+        let (body, order) = &*form;
+        let normals = crate::watch::under_stop(|| body.face_normals_at_points(order, &found)).map_err(|e| ops_failure("face normals", e))?;
+        let mut normals = normals.into_iter();
+        Ok(closest.into_iter().map(|c| c.map(|c| (c.to.into(), normals.next().flatten().map(|n| n.value.into())))).collect())
+    }
+
     /// Whether the evaluated Form over `faces` of `cage` keeps an offset from this body, proved for
     /// every point of it ([`solidcore_ops::Body::form_clearance`]). Stops with the work over this
     /// thread.
@@ -7691,7 +7784,15 @@ pub(crate) fn edge_spline(c: &Curve) -> Option<(&[f64], Vec<solidcraft_geom::bsp
 /// points (capped). A spline lies within `chord` of the polyline all along it
 /// ([`solidcraft_geom::bspline::strays`]); another curve is judged at each segment's middle.
 pub(crate) fn edge_points(e: &brep::Edge, chord: f64) -> Result<Vec<Vec3>> {
+    edge_points_while(e, chord, |_| true)
+}
+
+fn edge_points_while(e: &brep::Edge, chord: f64, allowed: impl Fn(usize) -> bool) -> Result<Vec<Vec3>> {
     const MAX_POINTS: usize = 4096;
+    let stopped = || KernelError::Invalid("edge sampling stopped".into());
+    if !allowed(2) {
+        return Err(stopped());
+    }
     let curve = solidcore_ops::eval_curve::ExactCurve::read(e.parameters()).map_err(|err| KernelError::Invalid(err.to_string()))?;
     let [t0, t1] = e.interval;
     let at = |t: f64| {
@@ -7718,6 +7819,10 @@ pub(crate) fn edge_points(e: &brep::Edge, chord: f64) -> Result<Vec<Vec3>> {
     let mut ahead = vec![(t1, at(t1)?)];
     while done.len() + ahead.len() < MAX_POINTS {
         let (Some(&(a, pa)), Some(&(b, pb))) = (done.last(), ahead.last()) else { break };
+        let count = done.len() + ahead.len();
+        if !allowed(count) {
+            return Err(stopped());
+        }
         let m = 0.5 * (a + b);
         let pm = at(m)?;
         let (first, second) = (pa.dist(pm), pm.dist(pb));
@@ -7726,6 +7831,9 @@ pub(crate) fn edge_points(e: &brep::Edge, chord: f64) -> Result<Vec<Vec3>> {
         let turns = first.min(second) > 1e-3 && (across * across - first * first - second * second) / (2.0 * first * second) < half_turn;
         let spline_strays = || spline.as_ref().is_some_and(|(knots, ctrl)| solidcraft_geom::bspline::strays(knots, ctrl, [a, b], [pa, pb], chord));
         if turns || pm.dist(pa.lerp(pb, 0.5)) > chord || spline_strays() || (spline.is_none() && strays(e.parameters(), [a, b], 2.0 * chord)) {
+            if !allowed(count + 1) {
+                return Err(stopped());
+            }
             ahead.push((m, pm));
         } else if let Some(next) = ahead.pop() {
             done.push(next);
