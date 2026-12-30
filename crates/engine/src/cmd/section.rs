@@ -1,19 +1,27 @@
 //! Section Analysis: a view-only cut through the model by up to six planes. Each plane hides
 //! what lies on its positive side, so the part kept is what every plane keeps: two square to
-//! each other keep a quarter. It changes no geometry; each change is an undo step of its own.
+//! each other keep a quarter, and three slices, one square to each axis, keep a box
+//! ([`crate::section_box`]). It changes no geometry; each change is an undo step of its own.
+
+use std::collections::HashSet;
 
 use cad_geom::plane_geom::same_half_space;
 use cad_values::{Plane, Vec3};
 use serde_json::{Value, json};
-use solidcraft_geom::prelude::*;
+use solidcraft_geom::{Aabb3, prelude::*};
+use solidcraft_kernel::Body;
 
 use super::CommandSpec;
 use crate::cut_face::SECTION_JOIN;
 use crate::params::{bad, bool_, expr, expr_problem, str_, string_list};
 use crate::schema::{TypedContract, output_schema_for, section as contract};
 use crate::view::MAX_SECTION_PLANES;
-use crate::{Result, SectionPlane, SectionState, Session};
+use crate::{Result, SLICE_MIN_MM, SectionPlane, SectionState, Session};
 use solidcraft_doc::saved_sections::{MAX_SAVED_SECTIONS, SavedSection, SavedSectionPlane, SectionAttachment};
+
+/// How far a box stands off the parts it is put around, unless `space` says otherwise (mm).
+pub const BOX_SPACE_MM: f64 = 5.0;
+
 const SECTION: TypedContract<contract::SectionParams> = TypedContract::new();
 const SAVE: TypedContract<contract::SectionSaveParams> = TypedContract::new();
 const SHOW: TypedContract<contract::SectionShowParams> = TypedContract::new();
@@ -50,7 +58,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<contract::SectionListResult>)
         .doc_only()
         .params(
-            "no parameters → sections: [{name, planes: [{id, origin, normal, hidden, slice?}], hatch}], the saved sections in the order they were made; \
+            "no parameters → sections: [{name, planes: [{id, origin, normal, hidden, slice?}], box?: {min, max, size}, hatch}], the saved sections in the order they were made; \
              shown: the name of the saved section that is on show exactly as saved (its planes shown and hidden, their slices and its hatch), \
              or null, which it is also while the Analysis folder is hidden",
         ),
@@ -72,7 +80,11 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("inspect.section", "Section Analysis", crate::checked!("inspect.section", section))
     .contract(&SECTION).output(output_schema_for::<contract::SectionResult>)
     .at("SOLID", "INSPECT").icon("section").params(
-        "plane: XY|XZ|YZ | construction plane name or id | {origin, normal}; offset?: expr, how far the cut moves against the plane's \
+        "box: {around?: [body or component names], space?: expr} | {min: [x,y,z], max: [x,y,z]} (hide everything outside a box square to the \
+         world axes: around the exact size of the parts named, or of every visible body, with `space` between on every side, default 5 mm; or from \
+         corner to corner in mm. It is three slices, one square to each axis, so it uses all 6 planes and replaces the section; with add it is \
+         refused while the section has planes; takes hatch and save, and nothing else), or \
+         plane: XY|XZ|YZ | construction plane name or id | {origin, normal}; offset?: expr, how far the cut moves against the plane's \
          normal as given (before any flip), so a positive distance cuts more away: into the part from a face's outward plane \
          (XY: -Z, XZ: -Y, YZ: -X; negative moves it the other way); \
          at?: expr, the cut's world coordinate on the named plane's axis (XY: Z, XZ: Y, YZ: X), instead of offset; \
@@ -87,14 +99,15 @@ pub static COMMANDS: &[CommandSpec] = &[
          section and cuts nothing until shown); or folder: false (hide the Analysis folder: the planes on show stop cutting and \
          come back with folder: true; while it is hidden, hide and show change only which planes come back, and a plane added or \
          moved shows it again, with them, and so does adding a plane it would bring back, which adds none); or clear: true (all planes); save?: a name, to keep the plane made or moved as a saved \
-         section of that name too (one plane; replaces a saved section of that name; saved with the design). Each change is one \
+         section of that name too (one plane, or a box's three; replaces a saved section of that name; saved with the design). Each change is one \
          undo step; the design is untouched unless `save` is given. \
          follow?: true for a unique named construction plane, {feature,path} for a placed plane or axis, {body,face} or {body,edge} \
          for an exact indexed pick, or {saved,plane} to reuse a support. Requires save. An explicit world plane, x_direction and pivot \
          are kept relative to the support. Omit follow to fix a cut in world space. \
          Returns section: the plane made {id, origin, normal, hatch, slice if a slice, and for a named plane axis and at} \
          (null when the section is off, or for remove, hide, show and folder), planes: [{id, origin, normal, hidden, slice?}], every plane \
-         of the section by id, and folder: null, or while the folder is hidden the ids that come back with it",
+         of the section by id, box: {min, max, size, around?, note?} when the planes are the three slices of a box (note: no visible part reaches into \
+         it), and folder: null, or while the folder is hidden the ids that come back with it",
     )];
 
 impl Session {
@@ -111,12 +124,148 @@ impl Session {
     pub(crate) fn section_tried(&self, on_show: &SectionState, params: &Value) -> (Session, bool) {
         let mut copy = self.scratch();
         copy.set_section_state(on_show.clone());
-        let made = section(&mut copy, params).is_ok();
+        let made = apply(&mut copy, params).is_ok();
         (copy, made)
+    }
+
+    /// The parts a box goes around, by body name: the world bodies `names` lists, and those of the
+    /// components it lists with everything inside them, each once. No names: every visible body.
+    pub fn section_box_parts(&self, names: &[String]) -> Result<Vec<(String, Body)>> {
+        let cmd = "inspect.section";
+        let state = self.world_state()?;
+        let mut parts: Vec<&solidcraft_doc::ModelBody> = Vec::new();
+        let mut requested = HashSet::new();
+        let mut expanded = HashSet::new();
+        let mut seen = HashSet::new();
+        for name in names.iter().filter(|name| requested.insert(name.as_str())) {
+            if let Some(b) = state.body(name) {
+                if seen.insert(b.name.as_str()) {
+                    parts.push(b);
+                }
+                continue;
+            }
+            let component = self.doc.resolve_component(name).map_err(|e| bad(cmd, e.to_string()))?;
+            let Some(component) = component else {
+                return Err(bad(cmd, super::no_body(name, state.bodies.iter().map(|b| b.name.as_str()))));
+            };
+            // A component can be named by both its name and its id. Even a component whose
+            // bodies were all picked earlier is a valid request.
+            if !expanded.insert(component) {
+                continue;
+            }
+            let mut members = state.bodies.iter().filter(|b| in_component(&self.doc, self.doc.model_body_component(b), component)).peekable();
+            if members.peek().is_none() {
+                return Err(bad(cmd, format!("the component `{name}` has no body to put the box around")));
+            }
+            parts.extend(members.filter(|b| seen.insert(b.name.as_str())));
+        }
+        if names.is_empty() {
+            parts.extend(state.bodies.iter().filter(|b| self.body_visible(&b.name) && seen.insert(b.name.as_str())));
+        }
+        Ok(parts.into_iter().map(|b| (b.name.clone(), b.body.clone())).collect())
     }
 }
 
+/// The box that just holds `parts` ([`Session::section_box_parts`]): the exact one of the bodies,
+/// not of their display meshes. Measuring a large body for the first time can take long.
+pub fn box_around(parts: &[(String, Body)]) -> Result<Aabb3> {
+    let cmd = "inspect.section";
+    let mut around = Aabb3::EMPTY;
+    for (name, body) in parts {
+        let of = body.exact_bounds().map_err(|e| bad(cmd, format!("the size of `{name}` can't be measured: {e}")))?;
+        around = around.union(&of);
+    }
+    if around.is_empty() || !around.min.is_finite() || !around.max.is_finite() {
+        return Err(bad(cmd, "there is no visible body to put the box around"));
+    }
+    Ok(around)
+}
+
+/// Whether one of `parts` reaches into the box `b`, decided on their exact faces: `false` only
+/// where none does. A body that can't be read that way (a mesh, an open one) counts by its box.
+pub fn box_holds_a_part(parts: &[(String, Body)], b: &Aabb3) -> bool {
+    parts.iter().any(|(_, body)| reaches_into(body, b))
+}
+
+/// Whether `component` is `of` or lies inside it.
+fn in_component(doc: &solidcraft_doc::Document, component: u64, of: u64) -> bool {
+    let mut at = component;
+    // A parent chain is no longer than the list of components, whatever a file says.
+    for _ in 0..=doc.components.len() {
+        if at == of {
+            return true;
+        }
+        let Some(c) = doc.components.iter().find(|c| c.id == at) else { return false };
+        at = c.parent;
+    }
+    false
+}
+
+/// How far a part must reach into a box to be in it (mm): less is touching it from outside. A side
+/// flush with a face, or touching a round, is looked at this far inside the box, as the kernel
+/// refuses a section 0.00001 mm beside a face (it does not close).
+const BOX_TOUCH_MM: f64 = 0.001;
+
+/// Whether `body` has material inside the box `b`: no side of the box that runs through the body
+/// leaves it out, and either there is none, a corner of the body lies between them, or one of them
+/// cuts it there. Touching the box from outside is not inside it.
+fn reaches_into(body: &Body, b: &Aabb3) -> bool {
+    let Ok(of) = body.exact_bounds() else { return true };
+    // The inset can be narrower than a drawable slice. Use its six sides directly.
+    let inset = b.inflated(-BOX_TOUCH_MM);
+    let sides = [
+        (1, inset.max, Vec3::X),
+        (1, inset.min, -Vec3::X),
+        (2, inset.max, Vec3::Y),
+        (2, inset.min, -Vec3::Y),
+        (3, inset.max, Vec3::Z),
+        (3, inset.min, -Vec3::Z),
+    ]
+    .map(|(id, origin, normal)| SectionPlane { id, origin, normal });
+    // The sides are square to the axes, so these two corners are the body's ends across each.
+    let ends = [of.min, of.max];
+    if sides.iter().any(|side| ends.iter().all(|p| !side.keeps(*p, 0.0))) {
+        return false;
+    }
+    let through: Vec<&SectionPlane> = sides.iter().filter(|side| !ends.iter().all(|p| side.keeps(*p, 2.0 * BOX_TOUCH_MM))).collect();
+    if through.is_empty() || body.is_mesh() || body.is_surface() {
+        return true;
+    }
+    let mut corners = (0..body.vertex_count()).filter_map(|v| body.vertex_point(v));
+    if corners.any(|p| through.iter().all(|side| side.keeps(p, 0.0))) {
+        return true;
+    }
+    through.iter().enumerate().any(|(i, side)| {
+        let others: Vec<(Vec3, Vec3)> = through.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, c)| (c.origin, c.normal)).collect();
+        Plane::from_normal(side.origin, side.normal).is_none_or(|at| {
+            solidcraft_kernel::plane_section_regions_within(body, &at, &others, SECTION_JOIN).map_or(true, |found| !found.is_empty())
+        })
+    })
+}
+
+/// A box as the section's planes: its slices square to X, Y and Z, by id, with their thickness.
+/// They are the planes `YZ`, `XZ` and `XY` moved there, so an older version shows the same cut.
+fn box_planes(b: &Aabb3) -> [(SectionPlane, f64); 3] {
+    let [x, y, z] = cad_geom::plane_geom::box_slabs(b, SLICE_MIN_MM);
+    [(1, x), (2, y), (3, z)].map(|(id, (origin, normal, thickness))| (SectionPlane { id, origin, normal }, thickness))
+}
+
 fn section(s: &mut Session, p: &Value) -> Result<Value> {
+    let (made, around) = apply(s, p)?;
+    let mut answer = reply(s, made);
+    if let Some(around) = around
+        && let Some(b) = s.section_box()
+    {
+        let empty = !box_holds_a_part(&s.section_box_parts(&[])?, &b);
+        let note = empty.then(|| "The box contains no part.".to_string());
+        let shown = contract::SectionBox { around, note, ..box_reply(&b) };
+        answer["box"] = serde_json::to_value(shown).map_err(|e| bad("inspect.section", e.to_string()))?;
+    }
+    Ok(answer)
+}
+
+/// Make the change `p` asks for: the plane made, or null, and for a `box` the bodies it is around.
+fn apply(s: &mut Session, p: &Value) -> Result<(Value, Option<Vec<String>>)> {
     let cmd = "inspect.section";
     let save = match p.get("save").filter(|v| !v.is_null()) {
         Some(_) => {
@@ -127,8 +276,12 @@ fn section(s: &mut Session, p: &Value) -> Result<Value> {
         None => None,
     };
     let before: Vec<u64> = s.section.iter().map(|c| c.id).collect();
+    let to_box = p.get("box").filter(|v| !v.is_null() && !flag(p, "clear", cmd).is_ok_and(|c| c == Some(true)));
+    let around = to_box.map(|b| cut_to_box(s, p, b)).transpose()?;
     let mut params = std::borrow::Cow::Borrowed(p);
-    let attachment = if p.get("follow").is_some_and(|v| !v.is_null() && v.as_bool() != Some(false)) {
+    let attachment = if around.is_some() {
+        None
+    } else if p.get("follow").is_some_and(|v| !v.is_null() && v.as_bool() != Some(false)) {
         Some(attachment(s, params.to_mut())?)
     } else {
         if p.get("pivot").is_some() || p.get("x_direction").is_some() {
@@ -136,13 +289,28 @@ fn section(s: &mut Session, p: &Value) -> Result<Value> {
         }
         None
     };
-    let made = change(s, &params)?;
+    let made = if around.is_some() { Value::Null } else { change(s, &params)? };
     prune_slices(s);
     if let Some(name) = save {
-        let id = made.get("id").and_then(Value::as_u64).ok_or_else(|| bad(cmd, "`save` keeps the plane made or moved: give it with `plane`"))?;
-        let c = s.section.iter().chain(&s.section_hidden).find(|c| c.id == id).copied().ok_or_else(|| bad(cmd, "no plane to save"))?;
-        let slice = s.section_slices.get(&c.id).copied();
-        keep(s, name, vec![SavedSectionPlane { id: c.id, origin: c.origin, normal: c.normal, hidden: false, slice, attachment }])?;
+        // The plane made or moved, or a box's three, which follow no reference.
+        let id = made.get("id").and_then(Value::as_u64);
+        if id.is_none() && around.is_none() {
+            return Err(bad(cmd, "`save` keeps the plane made or moved: give it with `plane`"));
+        }
+        let all = s.section.iter().chain(&s.section_hidden).filter(|c| id.is_none_or(|id| c.id == id));
+        let planes = all.map(|c| SavedSectionPlane {
+            id: c.id,
+            origin: c.origin,
+            normal: c.normal,
+            hidden: false,
+            slice: s.section_slices.get(&c.id).copied(),
+            attachment: attachment.clone(),
+        });
+        let planes: Vec<SavedSectionPlane> = planes.collect();
+        if planes.is_empty() {
+            return Err(bad(cmd, "no plane to save"));
+        }
+        keep(s, name, planes)?;
     }
     // A plane on show shows the folder again, with the planes it hid.
     if !s.section.is_empty()
@@ -158,10 +326,87 @@ fn section(s: &mut Session, p: &Value) -> Result<Value> {
     }
     s.status_slot(crate::status_items::StatusId::Section, !s.section.is_empty());
     // A plane made or brought on show makes the section the newest effect.
-    if !made.is_null() || s.section.iter().any(|c| !before.contains(&c.id)) {
+    if !made.is_null() || around.is_some() || s.section.iter().any(|c| !before.contains(&c.id)) {
         s.status_activated(crate::status_items::StatusId::Section);
     }
-    Ok(reply(s, made))
+    Ok((made, around))
+}
+
+/// Cut to the box `b` describes: its three slices, in place of the section on show. Its bodies.
+fn cut_to_box(s: &mut Session, p: &Value, b: &Value) -> Result<Vec<String>> {
+    let cmd = "inspect.section";
+    let (add, hatch) = (flag(p, "add", cmd)?.unwrap_or(false), flag(p, "hatch", cmd)?);
+    for key in ["clear", "flip"] {
+        flag(p, key, cmd)?;
+    }
+    let given = |v: &Value, key: &str| v.get(key).is_some_and(|v| !v.is_null());
+    let others = ["plane", "offset", "at", "flip", "slice", "replace", "remove", "hide", "show", "folder", "follow", "x_direction", "pivot"];
+    if let Some(key) = others.iter().find(|k| given(p, k)) {
+        return Err(bad(cmd, format!("`box` makes the whole section: give it without `{key}`")));
+    }
+    let Some(keys) = b.as_object() else {
+        return Err(bad(cmd, "`box` must be {around, space} or {min, max}"));
+    };
+    if let Some(key) = keys.keys().find(|k| !["around", "space", "min", "max"].contains(&k.as_str())) {
+        return Err(bad(cmd, format!("`box` takes `around` and `space`, or `min` and `max`, not `{key}`")));
+    }
+    if add && !(s.section.is_empty() && s.section_hidden.is_empty()) {
+        return Err(bad(cmd, format!("A box uses all {MAX_SECTION_PLANES} cut planes. Remove the other cuts first.")));
+    }
+    let corner = |key: &str| match b.get(key).filter(|v| !v.is_null()) {
+        None => Ok(None),
+        Some(v) => crate::params::vec3(v)
+            .map(Some)
+            .ok_or_else(|| bad(cmd, format!("the box's `{key}` must be a point [x, y, z] of numbers in mm (each below 1e9 in size)"))),
+    };
+    let (to, around) = match (corner("min")?, corner("max")?) {
+        (Some(min), Some(max)) => {
+            if given(b, "around") || given(b, "space") {
+                return Err(bad(cmd, "give the box either `around` and `space`, or `min` and `max`"));
+            }
+            let size = max - min;
+            if let Some((axis, _)) = [("X", size.x), ("Y", size.y), ("Z", size.z)].into_iter().find(|(_, l)| *l < SLICE_MIN_MM - 1e-9) {
+                return Err(bad(
+                    cmd,
+                    format!("a side of the box can't pass the opposite one: along {axis}, `max` must be at least {SLICE_MIN_MM} mm past `min`"),
+                ));
+            }
+            (Aabb3 { min, max }, Vec::new())
+        }
+        (None, None) => {
+            let names = string_list(cmd, b, "around")?;
+            let space = length(s, b, "space", cmd)?.unwrap_or(BOX_SPACE_MM);
+            if !(0.0..1e9).contains(&space) {
+                return Err(bad(cmd, "the box's `space` must be a length of 0 or more"));
+            }
+            let parts = s.section_box_parts(&names)?;
+            let to = box_around(&parts)?.inflated(space);
+            // The whole design has no list of its bodies.
+            (to, if names.is_empty() { Vec::new() } else { parts.into_iter().map(|(name, _)| name).collect() })
+        }
+        _ => return Err(bad(cmd, "give the box both `min` and `max`")),
+    };
+    let planes = box_planes(&to);
+    s.section = planes.iter().map(|(c, _)| *c).collect();
+    s.section_hidden.clear();
+    s.section_slices = planes.iter().map(|(c, t)| (c.id, *t)).collect();
+    // The box stays where it is: none of its planes takes over the reference of a plane it replaces.
+    s.section_sources.clear();
+    s.section_hatch = hatch.unwrap_or(true);
+    s.refresh_display();
+    Ok(around)
+}
+
+/// A box as the replies give it.
+fn box_reply(b: &Aabb3) -> contract::SectionBox {
+    contract::SectionBox { min: arr(b.min), max: arr(b.max), size: arr(b.size()), around: Vec::new(), note: None }
+}
+
+/// The box a saved section's planes are, hidden ones counted.
+pub fn saved_section_box(planes: &[SavedSectionPlane]) -> Option<Aabb3> {
+    let cuts: Vec<SectionPlane> = planes.iter().map(|c| SectionPlane { id: c.id, origin: c.origin, normal: c.normal }).collect();
+    let slices = planes.iter().filter_map(|c| Some((c.id, c.slice?))).collect();
+    crate::section_box(&cuts, &slices)
 }
 
 /// Move the planes `ids` names between those on show and the hidden ones.
@@ -407,7 +652,11 @@ fn reply(s: &Session, made: Value) -> Value {
         })
         .collect();
     let made = if s.section.is_empty() && s.section_hidden.is_empty() { Value::Null } else { made };
-    json!({"section": made, "planes": planes, "folder": s.section_folder})
+    let mut answer = json!({"section": made, "planes": planes, "folder": s.section_folder});
+    if let Some(b) = s.section_box() {
+        answer["box"] = json!(box_reply(&b));
+    }
+    answer
 }
 
 /// What an `{origin, normal}` plane's `origin` and `normal` may be: three numbers, each below 1e9
@@ -769,8 +1018,14 @@ fn show(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         s.set_section_state(state);
     }
-    serde_json::to_value(contract::SectionShown { section: saved.name, planes: plane_states(s), hatch: s.section_hatch, param_warnings: Vec::new() })
-        .map_err(|e| bad(cmd, e.to_string()))
+    serde_json::to_value(contract::SectionShown {
+        section: saved.name,
+        planes: plane_states(s),
+        to_box: s.section_box().map(|b| box_reply(&b)),
+        hatch: s.section_hatch,
+        param_warnings: Vec::new(),
+    })
+    .map_err(|e| bad(cmd, e.to_string()))
 }
 
 /// Show the saved cuts alongside the current ones. Reuse an existing cut even
@@ -904,6 +1159,7 @@ fn list(s: &mut Session, _p: &Value) -> Result<Value> {
                     slice: c.slice,
                 })
                 .collect(),
+            to_box: saved_section_box(&x.planes).map(|b| box_reply(&b)),
             hatch: x.hatch,
         })
         .collect();

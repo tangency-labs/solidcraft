@@ -333,6 +333,53 @@ mod tests {
         }
     }
 
+    /// #42895: the writer emits a box in each edition. Add an angle to its
+    /// distance context, then change just the angle's name. Reading the solid
+    /// still succeeds, but both directions must report the same WR1 failure.
+    #[test]
+    fn uncertainty_names_are_checked_on_the_emitted_and_imported_exchange() {
+        let body = crate::box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0)).unwrap();
+        let bodies = [ExportBody { name: "Block".into(), body: &body, color: None }];
+        for edition in [Ap242Edition::First, Ap242Edition::Second, Ap242Edition::Third, Ap242Edition::Fourth] {
+            let text = step_export_bodies(&bodies, &StepHeader { edition, ..Default::default() }).unwrap();
+            crate::step_check_uncertainty(&text, edition).unwrap();
+            let other = if edition == Ap242Edition::First { Ap242Edition::Second } else { Ap242Edition::First };
+            assert!(crate::step_check_uncertainty(&text, other).unwrap_err().to_string().contains("expected AP242 edition"));
+            let ex = p21::parse(&text).unwrap();
+            let (&context, entity) = ex.entities.iter().find(|(_, e)| e.has("GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT")).unwrap();
+            let first = entity.record("GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT").unwrap()[0].as_list().unwrap()[0].as_ref_id().unwrap();
+            let rad = ex.entities.iter().find(|(_, e)| e.has("PLANE_ANGLE_UNIT")).unwrap().0;
+            let next = ex.entities.keys().next_back().unwrap() + 1;
+            let distinct = text
+                .replace(
+                    &format!("GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#{first}))"),
+                    &format!("GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#{first},#{next}))"),
+                )
+                .replace("DATA;", &format!("DATA;\n#{next}=UNCERTAINTY_MEASURE_WITH_UNIT(PLANE_ANGLE_MEASURE(0.1),#{rad},'angle_accuracy','');"));
+            crate::step_check_uncertainty(&distinct, edition).unwrap();
+            let clean = crate::step_import(&distinct).unwrap();
+            assert!(clean.warnings.is_empty(), "{:?}", clean.warnings);
+
+            let conflict = distinct.replace("'angle_accuracy'", "'distance_accuracy_value'");
+            let refused = crate::step_check_uncertainty(&conflict, edition).unwrap_err().to_string();
+            let read = crate::step_import(&conflict).unwrap();
+            assert_eq!(read.bodies.len(), 1);
+            let expected = format!(
+                "AP242 edition {} consistent_uncertainty WR1 failed: context #{context} gives measures #{first} and #{next}",
+                edition.number()
+            );
+            assert!(refused.contains(&expected), "{refused}");
+            assert!(
+                read.report
+                    .issues
+                    .iter()
+                    .any(|i| i.kind == crate::IssueKind::File && i.item == Some(read.bodies[0].source_item) && i.detail.contains(&expected)),
+                "{:?}",
+                read.warnings
+            );
+        }
+    }
+
     /// The uncertainty a file states covers every edge and vertex of its bodies (#11997): STEP
     /// keeps no tolerance per edge, so the context's is the only place an edge's deviation goes.
     /// A body whose edge may lie 3e-3 mm off its faces (its tolerance) was written with its
