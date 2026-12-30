@@ -29,15 +29,19 @@ impl SizeWall {
     }
 
     /// The wall when more than the size itself moves it, as when its shape's place or another size
-    /// changes with it: it stands at `here` for a size of `size`, and at `there` for one larger by
-    /// `more`. None when it does not move along its own direction.
+    /// changes with it: it stands at `here` for a size of `size`, and at `there` for sizes larger by
+    /// `more` and by twice that. None when it does not move along its own direction, or not as far
+    /// the second time as the first: no share of the size says where such a wall goes.
     #[must_use]
-    pub fn moving(self, size: f64, here: Vec3, more: f64, there: Vec3) -> Option<SizeWall> {
+    pub fn moving(self, size: f64, here: Vec3, more: f64, there: [Vec3; 2]) -> Option<SizeWall> {
         /// Less than this share of the way (rounding, or a wall that stays) is none.
         const STAYS: f64 = 1e-6;
-        let (way, dir) = (there - here, self.dir);
-        let share = vector::dot([way.x, way.y, way.z], [dir.x, dir.y, dir.z]) / more;
-        if !share.is_finite() || share.abs() < STAYS {
+        let dir = self.dir;
+        let share_of = |way: Vec3| vector::dot([way.x, way.y, way.z], [dir.x, dir.y, dir.z]) / more;
+        let [first, second] = there;
+        let (share, next) = (share_of(first - here), share_of(second - first));
+        let even = (next - share).abs() <= STAYS * share.abs().max(1.0);
+        if !share.is_finite() || share.abs() < STAYS || !even {
             return None;
         }
         // The size's own share, exactly, where nothing else moves the wall.
@@ -298,16 +302,37 @@ mod tests {
             share: 1.0,
         };
         // A box of 20 about its middle by its corner at half its length: half to each side.
-        let half = wall(-10.0).moving(20.0, wall(-10.0).at(20.0), 2.0, wall(-11.0).at(22.0));
+        let half = wall(-10.0).moving(
+            20.0,
+            wall(-10.0).at(20.0),
+            2.0,
+            [wall(-11.0).at(22.0), wall(-12.0).at(24.0)],
+        );
         let half = half.expect("it moves");
         assert_eq!((half.share, half.base), (0.5, v(0.0, 5.0, 0.0)));
         assert_eq!(half.at(30.0), v(15.0, 5.0, 0.0));
         // Nothing else moves it: the wall as it was.
-        let alone = wall(0.0).moving(20.0, wall(0.0).at(20.0), 2.0, wall(0.0).at(22.0));
+        let alone = wall(0.0).moving(
+            20.0,
+            wall(0.0).at(20.0),
+            2.0,
+            [wall(0.0).at(22.0), wall(0.0).at(24.0)],
+        );
         assert_eq!(alone, Some(wall(0.0)));
+        // The corner goes back with the square of the length: no share says how far the wall goes.
+        let square = |size: f64| wall(-size * size / 100.0).at(size);
+        assert_eq!(
+            wall(-4.0).moving(20.0, square(20.0), 2.0, [square(22.0), square(24.0)]),
+            None
+        );
         // The corner goes back as far as the length goes out: the wall stays.
         assert_eq!(
-            wall(-20.0).moving(20.0, wall(-20.0).at(20.0), 2.0, wall(-22.0).at(22.0)),
+            wall(-20.0).moving(
+                20.0,
+                wall(-20.0).at(20.0),
+                2.0,
+                [wall(-22.0).at(22.0), wall(-24.0).at(24.0)]
+            ),
             None
         );
     }

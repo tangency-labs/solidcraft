@@ -84,10 +84,10 @@ fn changes(doc: &Document, d: &Dialog) -> Vec<(String, String)> {
     kept.filter_map(|(name, value)| Some((name.clone(), value_of(doc, name, value.as_str()?)))).collect()
 }
 
-/// `text` as the value of the parameter `name`: a bare number typed for a length is in the
+/// `text` as the value of the parameter `name`, which may be another feature's named input: a bare number typed for a length is in the
 /// design's unit.
 fn value_of(doc: &Document, name: &str, text: &str) -> String {
-    match doc.param(name).map(|p| p.kind()) {
+    match doc.all_param_exprs().into_iter().find(|(known, ..)| known == name).map(|(.., kind)| kind) {
         Some(ValueKind::Unitless) => text.trim().to_string(),
         _ => crate::length_input::expression(doc, text, ValueKind::Length),
     }
@@ -101,8 +101,9 @@ struct Kept {
     made: Option<Arc<Document>>,
 }
 
-/// How many are kept: the window's, and one for each parameter that moves more than its own wall.
-const KEPT: usize = 8;
+/// How many are kept: the window's, and two for each parameter that moves more than its own wall
+/// (a wedge has seven).
+const KEPT: usize = 16;
 
 thread_local! {
     static DOCUMENTS: RefCell<Vec<Kept>> = const { RefCell::new(Vec::new()) };
@@ -226,11 +227,14 @@ pub(crate) fn split(doc: &Document, d: &Dialog) -> Option<(Dialog, Option<(Strin
 
 /// `commands` with the one that sets the parameters: first, so the shape is only ever made with
 /// the sizes the window shows. A shape that is placed from edges of the model finds them where
-/// they were picked, before the parameter can move them, and follows them from there.
+/// they were picked, before the parameter can move them, and follows them from there. An axis typed
+/// as `{origin, dir}` or `{x, y, z}` finds nothing in the model.
 pub(crate) fn with_parameters(mut commands: Vec<(String, Value)>, parameters: (String, Value)) -> Vec<(String, Value)> {
     let picks_edges = commands.first().is_some_and(|(command, params)| {
         let params = if command == "timeline.redefine" { params.get("params").unwrap_or(params) } else { params };
-        params.get("references").is_some() || params.get("axis").is_some_and(Value::is_object)
+        let has = |axis: &Value, keys: &[&str]| keys.iter().any(|key| axis.get(*key).is_some());
+        let typed = |axis: &Value| has(axis, &["dir", "x", "y", "z"]) && !has(axis, &["type", "edge", "face"]);
+        params.get("references").is_some() || params.get("axis").is_some_and(|axis| axis.is_object() && !typed(axis))
     });
     let at = if picks_edges { commands.len() } else { 0 };
     commands.insert(at, parameters);

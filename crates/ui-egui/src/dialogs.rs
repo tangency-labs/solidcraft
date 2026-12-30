@@ -13604,7 +13604,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                                 .extra
                                 .get("axis")
                                 .filter(|a| a.as_array().is_some_and(|c| c.iter().any(Value::is_string)))
-                                .filter(|a| axis_now(s, a).is_some_and(|now| now.dot(n) > 1.0 - 1e-9));
+                                .filter(|a| axis_now(&s.doc, a).is_some_and(|now| now.dot(n) > 1.0 - 1e-9));
                             p.insert("axis".into(), written.cloned().unwrap_or_else(|| pt(n)));
                         }
                         // Reference edges (#6380) place the base by its distances from them.
@@ -15518,7 +15518,7 @@ fn stand_on_face(
     if let (Some(x), Some(y), Some(z)) = (x, y, z)
         && let Some(face @ Sel::Face { .. }) = face_sel(s, Vec3::new(x, y, z))
         && let Sel::Face { body, index, .. } = &face
-        && let Some(now) = axis_now(s, &pt_expr(axis))
+        && let Some(now) = axis_now(&s.doc, &pt_expr(axis))
         && planar_face(s, body, *index)
             .is_some_and(|(_, n)| solidcraft_kernel::affine::distance_along([0.0; 3], [n.x, n.y, n.z], [now.x, now.y, now.z]) > 1.0 - 1e-9)
         && let Kind::Primitive { at, .. } = &mut d.kind
@@ -15546,7 +15546,7 @@ fn cylinder_references_now(s: &Session, id: u64) -> Option<Vec<Value>> {
     if let [r] = references.as_slice()
         && let Some(o) = &r.circle
     {
-        let found = match (x, y, z, axis_now(s, &pt_expr(axis))) {
+        let found = match (x, y, z, axis_now(&s.doc, &pt_expr(axis))) {
             (Some(x), Some(y), Some(z), Some(dir)) => {
                 let name = f.edge_names.first().map(String::as_str);
                 solidcraft_engine::doc::hole_reference::circle_frame(&st, Vec3::new(x, y, z), -dir, (r.edge.0, name), false).ok()
@@ -15557,7 +15557,7 @@ fn cylinder_references_now(s: &Session, id: u64) -> Option<Vec<Value>> {
         return Some(vec![json!({"circle": pt3(now.unwrap_or(r.edge.0)), "offset": [o.x.to_string(), o.y.to_string()]})]);
     }
     let edges: Vec<(Vec3, Option<&str>)> = references.iter().enumerate().map(|(k, r)| (r.edge.0, f.edge_names.get(k).map(String::as_str))).collect();
-    let found = match (x, y, z, axis_now(s, &pt_expr(axis))) {
+    let found = match (x, y, z, axis_now(&s.doc, &pt_expr(axis))) {
         (Some(x), Some(y), Some(z), Some(dir)) => {
             solidcraft_engine::doc::hole_reference::reference_frame(&st, Vec3::new(x, y, z), -dir, &edges, false).ok()
         }
@@ -15572,12 +15572,12 @@ fn cylinder_references_now(s: &Session, id: u64) -> Option<Vec<Value>> {
 }
 
 /// The direction an axis saved as `[x, y, z]` of numbers or unitless expressions (#18822) has
-/// with the parameters as they are now.
-pub(crate) fn axis_now(s: &Session, axis: &Value) -> Option<Vec3> {
+/// with the parameters as `doc` has them.
+pub(crate) fn axis_now(doc: &solidcraft_engine::doc::Document, axis: &Value) -> Option<Vec3> {
     let c = axis.as_array().filter(|a| a.len() == 3)?;
     let v = |i: usize| match c.get(i)? {
         Value::Number(n) => n.as_f64(),
-        Value::String(e) => s.doc.eval(e, ValueKind::Unitless).ok(),
+        Value::String(e) => doc.eval(e, ValueKind::Unitless).ok(),
         _ => None,
     };
     solidcraft_engine::doc::unit_direction(Vec3::new(v(0)?, v(1)?, v(2)?))
@@ -16377,7 +16377,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                             &crate::open_meshing::session_world(s),
                             &f,
                             position.0,
-                            axis_now(s, &pt_expr(direction)).unwrap_or(-Vec3::Z),
+                            axis_now(&s.doc, &pt_expr(direction)).unwrap_or(-Vec3::Z),
                         );
                         face_sel(s, on_face).unwrap_or(Sel::Face { body: String::new(), index: 0, point: on_face })
                     };

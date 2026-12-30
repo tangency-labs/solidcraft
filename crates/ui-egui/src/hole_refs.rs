@@ -21,7 +21,7 @@ use egui::{Color32, Pos2, Stroke, vec2};
 use serde_json::{Value, json};
 use solidcraft_engine::doc::HoleReference;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
-use solidcraft_engine::doc::hole_reference::{CircleFrame, ReferenceFrame, circle_frame, on_reference_face, reference_frame};
+use solidcraft_engine::doc::hole_reference::{CircleFrame, ReferenceFrame, circle_frame, circle_frame_in, on_reference_face, reference_frame};
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::{Sel, Session};
 
@@ -227,7 +227,7 @@ fn direction(s: &Session, d: &Dialog, at: Vec3) -> Option<Vec3> {
     }
     d.extra
         .get("direction")
-        .and_then(|v| crate::dialogs::axis_now(s, v))
+        .and_then(|v| crate::dialogs::axis_now(&s.doc, v))
         .or_else(|| solidcraft_engine::doc::hole_direction_at(&crate::open_meshing::session_world(s), at, &[]))
 }
 
@@ -666,10 +666,18 @@ thread_local! {
 
 /// Where the saved reference edges of the cylinder (or cone) `f` put its base now, as the model
 /// places it: for a window that does not show it on their face, so has none of them picked. `at`
-/// and `axis` are in the world, and `frame` takes what the feature saved there. `at` for one
-/// without references; `None` when they place it nowhere.
-pub(crate) fn base_now(s: &Session, f: &solidcraft_engine::doc::Feature, frame: &solidcraft_engine::doc::Mat, at: Vec3, axis: Vec3) -> Option<Vec3> {
-    use solidcraft_engine::doc::{FeatureKind, apply_point, apply_vector};
+/// and `axis` are in the world, and `frame` takes what the feature saved there. The distances are
+/// read in `doc`, the design with the window's own values for its parameters. `at` for one without
+/// references; `None` when they place it nowhere.
+pub(crate) fn base_now(
+    s: &Session,
+    doc: &solidcraft_engine::doc::Document,
+    f: &solidcraft_engine::doc::Feature,
+    frame: &solidcraft_engine::doc::Mat,
+    at: Vec3,
+    axis: Vec3,
+) -> Option<Vec3> {
+    use solidcraft_engine::doc::{FeatureKind, apply_point};
     let (FeatureKind::Cylinder { references, .. } | FeatureKind::Cone { references, .. }) = &f.kind else { return Some(at) };
     if references.is_empty() {
         return Some(at);
@@ -679,7 +687,7 @@ pub(crate) fn base_now(s: &Session, f: &solidcraft_engine::doc::Feature, frame: 
         Some(o) => vec![&o.x, &o.y],
         None => references.iter().map(|r| &r.distance).collect(),
     };
-    let distances = texts.into_iter().map(|e| s.doc.eval(e.as_ref(), ValueKind::Length).ok()).collect::<Option<Vec<f64>>>()?;
+    let distances = texts.into_iter().map(|e| doc.eval(e.as_ref(), ValueKind::Length).ok()).collect::<Option<Vec<f64>>>()?;
     let st = crate::open_meshing::session_world(s);
     let known = BASE_NOW.with_borrow(|known| {
         let (of, id, from, by, to) = known.as_ref()?;
@@ -692,10 +700,7 @@ pub(crate) fn base_now(s: &Session, f: &solidcraft_engine::doc::Feature, frame: 
         references.iter().enumerate().map(|(k, r)| (apply_point(frame, r.edge.0), f.edge_names.get(k).map(String::as_str))).collect();
     let to = match (circle, distances.as_slice(), edges.first()) {
         // A circle's offset runs along its component's axes: in a turned one the world's differ.
-        (Some(_), [x, y], Some(edge)) => {
-            let turned = [Vec3::X, Vec3::Y, Vec3::Z].iter().any(|a| apply_vector(frame, *a).dist(*a) > 1e-9);
-            (!turned || (*x == 0.0 && *y == 0.0)).then(|| circle_frame(&st, at, -axis, *edge, false).ok()?.place([*x, *y]).ok()).flatten()
-        }
+        (Some(_), [x, y], Some(edge)) => circle_frame_in(&st, frame, at, -axis, *edge, false).ok().and_then(|found| found.place([*x, *y]).ok()),
         _ => reference_frame(&st, at, -axis, &edges, false).ok().and_then(|found| found.place(at, &distances).ok()),
     };
     BASE_NOW.set(Some((std::sync::Arc::downgrade(&st), f.id, [at, axis], distances, to)));

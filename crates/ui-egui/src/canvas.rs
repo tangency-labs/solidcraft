@@ -3634,6 +3634,13 @@ fn px_length(proj: &Proj, half_height: f64, px: f32) -> f64 {
     f64::from(px) * 2.0 * half_height / f64::from(proj.rect.height().max(1.0))
 }
 
+/// [`px_length`] at the depth of the model's point `at`: the view's `half_height` is that at the
+/// camera's target, and in perspective a nearer point is seen larger, a farther one smaller.
+fn px_length_at(proj: &Proj, half_height: f64, at: Vec3, px: f32) -> f64 {
+    let depth = proj.cam.half_height_at(at) / proj.cam.half_height();
+    px_length(proj, if depth.is_finite() && depth > 0.0 { half_height * depth } else { half_height }, px)
+}
+
 /// Where a drag arrow from `base` along `n` showing `l` stands, as (tail, head) in model space,
 /// with `min` its shortest drawn length. A longer value runs from the base to the value's point.
 /// A shorter one is drawn at `min`: from the base, or, with `head_on_value`, ending on the value's
@@ -3726,7 +3733,8 @@ fn drag_arrow_to(
     let ends = |length: f64| {
         if wall.is_some() {
             let tail = base + n * (length * share);
-            return Some((proj.to_screen(tail)?, proj.to_screen(tail + n * min)?));
+            let stub = px_length_at(proj, half_height, tail, ARROW_STUB + clear_px);
+            return Some((proj.to_screen(tail)?, proj.to_screen(tail + n * stub)?));
         }
         let (tail, head) = arrow_ends(base, n, length, min, head_on_value);
         let tail = if head_on_value && length.abs() < min { proj.to_screen(tail)? } else { bs };

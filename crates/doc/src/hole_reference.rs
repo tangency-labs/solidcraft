@@ -177,6 +177,12 @@ impl CircleFrame {
 /// name, else the edge nearest its point. The edge must be a circle or an arc whose axis is along
 /// the drill. Read from the edge's exact curve.
 pub fn circle_frame(st: &ModelState, at: Vec3, dir: Vec3, edge: (Vec3, Option<&str>), exact: bool) -> Result<CircleFrame> {
+    circle_frame_in(st, &crate::IDENTITY, at, dir, edge, exact)
+}
+
+/// [`circle_frame`] with everything in the world, for a hole or cylinder of a component placed by
+/// `component`: its offset runs along the component's axes, which a turned one has its own of.
+pub fn circle_frame_in(st: &ModelState, component: &crate::Mat, at: Vec3, dir: Vec3, edge: (Vec3, Option<&str>), exact: bool) -> Result<CircleFrame> {
     let (p, name) = edge;
     let down: Vec3 = solidcraft_kernel::affine::directed_unit(dir.into()).ok_or_else(|| DocError::Invalid("hole direction".into()))?.into();
     if !at.is_finite() || !p.is_finite() {
@@ -205,8 +211,9 @@ pub fn circle_frame(st: &ModelState, at: Vec3, dir: Vec3, edge: (Vec3, Option<&s
     // The kernel's frame about the drill, its `y` along world X's part square to the drill
     // (world Y's where the drill is along world X): that is the offset's X, and the frame's `x`
     // is the offset's Y, the axis out of the material crossed with it.
-    let [y, x] = solidcraft_kernel::affine::frame_axes(down.into(), [1.0, 0.0, 0.0])
-        .or_else(|_| solidcraft_kernel::affine::frame_axes(down.into(), [0.0, 1.0, 0.0]))
+    let [along_x, along_y] = [Vec3::X, Vec3::Y].map(|axis| crate::apply_vector(component, axis).into());
+    let [y, x] = solidcraft_kernel::affine::frame_axes(down.into(), along_x)
+        .or_else(|_| solidcraft_kernel::affine::frame_axes(down.into(), along_y))
         .map_err(|_| DocError::Invalid("the reference circle's plane".into()))?;
     let (x, y) = (Vec3::from(x), Vec3::from(y));
     // The circle's axis (along the drill) meets the face's plane through the hole's point at the

@@ -183,13 +183,14 @@ fn box_frame(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Vec3)> {
     Some((side(n), n))
 }
 
-fn coil_reference_frame(app: &SolveApp, value: &Value) -> Option<(Vec3, Vec3)> {
+/// Its typed numbers are read in `doc` ([`coil_axis`]).
+fn coil_reference_frame(app: &SolveApp, doc: &Document, value: &Value) -> Option<(Vec3, Vec3)> {
     use solidcraft_engine::doc::{AxisRef, construct};
     let s = &app.session;
     let reference = solidcraft_engine::view::coil_axis_reference(s, value)?;
     match &reference {
         AxisRef::Line { origin, .. } => {
-            let origin = s.doc.eval_point(origin).ok()?;
+            let origin = doc.eval_point(origin).ok()?;
             let direction = serde_json::from_value::<solidcraft_engine::schema::AxisDir>(value.get("dir")?.clone()).ok()?;
             Some((origin, direction.0))
         }
@@ -208,13 +209,14 @@ fn coil_reference_frame(app: &SolveApp, value: &Value) -> Option<(Vec3, Vec3)> {
 }
 
 /// The line a Coil's picked axis or the reference in its parameters has now; none for a direction
-/// that is typed, and for an axis that is not found.
-fn coil_axis(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Vec3)> {
+/// that is typed, and for an axis that is not found. `doc` is the design with the window's own
+/// values for its parameters.
+fn coil_axis(app: &SolveApp, doc: &Document, d: &Dialog) -> Option<(Vec3, Vec3)> {
     d.inputs
         .get(1)
         .and_then(|input| input.items.first())
         .and_then(|sel| crate::dialogs::coil_axis_preview(app, sel))
-        .or_else(|| d.extra.get("axis").and_then(|axis| coil_reference_frame(app, axis)))
+        .or_else(|| d.extra.get("axis").and_then(|axis| coil_reference_frame(app, doc, axis)))
 }
 
 fn frame(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Vec3)> {
@@ -228,7 +230,7 @@ fn frame(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Vec3)> {
             .unwrap_or(Vec3::Z)
     };
     if *cmd == "solid.coil" {
-        let (origin, direction) = coil_axis(app, d).unwrap_or_else(|| {
+        let (origin, direction) = coil_axis(app, &doc, d).unwrap_or_else(|| {
             let origin = d
                 .extra
                 .get("axis")

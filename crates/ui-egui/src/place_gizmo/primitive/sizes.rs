@@ -58,9 +58,9 @@ impl Range {
     /// No limit: the wall that would be one goes along.
     const ANY: Range = Range { low: f64::NEG_INFINITY, high: f64::INFINITY, ends: false };
 
-    /// What both allow.
-    fn and(self, other: Range) -> Range {
-        Range { low: self.low.max(other.low), high: self.high.min(other.high), ends: self.ends && other.ends }
+    /// Whether a size of `v` is in the range.
+    fn takes(self, v: f64) -> bool {
+        if self.ends { (self.low..=self.high).contains(&v) } else { self.low < v && v < self.high }
     }
 
     /// `v` held in the range, `gap` short of an end it may not reach, and whether it was held.
@@ -120,8 +120,9 @@ pub(super) fn texts(d: &Dialog) -> Vec<&str> {
     fields.iter().filter(|(key, _)| !hidden(key)).map(|(_, text)| text.as_str()).chain(height).collect()
 }
 
-/// The texts that place the shape.
-fn place_texts(d: &Dialog) -> Vec<&str> {
+/// The texts that place the shape. The distances from the edges a cylinder or cone was saved with
+/// are among them while the window does not show it on their face (`hole_refs::base_now`).
+fn place_texts<'a>(doc: &'a Document, d: &'a Dialog) -> Vec<&'a str> {
     fn add<'a>(value: &'a Value, to: &mut Vec<&'a str>) {
         match value {
             Value::String(text) => to.push(text),
@@ -134,6 +135,16 @@ fn place_texts(d: &Dialog) -> Vec<&str> {
     for key in ["corner", "center", "base", "axis"] {
         if let Some(value) = d.extra.get(key) {
             add(value, &mut texts);
+        }
+    }
+    if let Some(FeatureKind::Cylinder { references, .. } | FeatureKind::Cone { references, .. }) =
+        d.editing.filter(|_| matches!(d.kind, Kind::Primitive { at: None, .. })).and_then(|(id, _)| doc.feature(id)).map(|f| &f.kind)
+    {
+        for reference in references {
+            match &reference.circle {
+                Some(offset) => texts.extend([offset.x.as_ref(), offset.y.as_ref()]),
+                None => texts.push(reference.distance.as_ref()),
+            }
         }
     }
     texts
@@ -169,28 +180,70 @@ pub(crate) fn sizes(app: &SolveApp, d: &Dialog, side: Side<'_>) -> Vec<Size> {
 }
 
 /// The walls of the parameter `name` where it is more than one size, or places the shape too: each
-/// goes as far as all that follows the parameter takes it, and only as far as every size with its
-/// name may. Such a size does not reach zero, where a formula with it may be nothing.
+/// goes as far as all that follows the parameter takes it, and only as far as every size of the
+/// shape allows. Such a size does not reach zero, where a formula with it may be nothing. A wall
+/// that does not go evenly with the parameter (its square, say, places the shape) has no arrow.
 fn follow(app: &SolveApp, d: &Dialog, side: Side<'_>, name: &str, sizes: &mut [Size]) {
-    /// How much larger (mm) the parameter is for the look at where the walls go.
+    /// How much larger (mm) the parameter is for the first look at where the walls go; twice that
+    /// for the second.
     const MORE: f64 = 1.0;
     let doc = &app.session.doc;
-    let uses = texts(d).into_iter().chain(place_texts(d)).filter(|text| parameters::uses(doc, text, name)).count();
+    let uses = texts(d).into_iter().chain(place_texts(doc, d)).filter(|text| parameters::uses(doc, text, name)).count();
     if uses < 2 {
         return;
     }
     let named = |size: &Size| size.parameter.as_deref() == Some(name);
-    let range = sizes.iter().filter(|size| named(size)).fold(Range { ends: false, ..Range::ANY }, |all, size| all.and(size.range));
     let Some(now) = sizes.iter().find(|size| named(size)).and_then(|size| size.mm) else { return };
-    let there = parameters::document_at(app, d, name, now + MORE).map(|doc| sizes_in(app, d, side, doc)).unwrap_or_default();
+    let [first, second] =
+        [now + MORE, now + 2.0 * MORE].map(|mm| parameters::document_at(app, d, name, mm).map(|doc| sizes_in(app, d, side, doc)).unwrap_or_default());
+    let mut range = Range::ANY;
+    for size in sizes.iter() {
+        if let Some(there) = first.iter().find(|other| other.key == size.key) {
+            limit(&mut range, size, there, now, MORE);
+        }
+    }
+    let moved = |to: &[Size], key: &str, mm: f64| to.iter().find(|other| other.key == key).map(|other| other.wall.at(mm));
     for size in sizes.iter_mut().filter(|size| named(size)) {
-        let moved = there.iter().find(|other| other.key == size.key).map(|other| other.wall.at(now + MORE));
+        let there = moved(&first, size.key, now + MORE).zip(moved(&second, size.key, now + 2.0 * MORE));
         size.range = range;
-        match moved.and_then(|there| size.wall.moving(now, size.wall.at(now), MORE, there)) {
+        match there.and_then(|(first, second)| size.wall.moving(now, size.wall.at(now), MORE, [first, second])) {
             Some(wall) => size.wall = wall,
             None => size.plain = false,
         }
     }
+}
+
+/// Narrows `range`, that of a parameter at `now` (mm), to where `size` keeps inside its own range:
+/// `there` is the size with the parameter larger by `more`. Its ends may move with the parameter
+/// too, as a ring's two radii are each other's.
+fn limit(range: &mut Range, size: &Size, there: &Size, now: f64, more: f64) {
+    /// A room that changes by less than this for each millimetre stays as it is.
+    const STAYS: f64 = 1e-9;
+    let (Some(v), Some(next)) = (size.mm, there.mm) else { return };
+    for (room, then) in [(v - size.range.low, next - there.range.low), (size.range.high - v, there.range.high - next)] {
+        let rate = (then - room) / more;
+        // An end that is not there leaves no number, and no limit.
+        if !rate.is_finite() || rate.abs() < STAYS || room < 0.0 {
+            continue;
+        }
+        let end = now - room / rate;
+        if rate > 0.0 {
+            range.low = range.low.max(end);
+        } else {
+            range.high = range.high.min(end);
+        }
+    }
+}
+
+/// Whether the parameter `name` can be `mm`: every size that is in its range now still is.
+/// [`follow`] finds how far that is where the sizes go evenly with the parameter; this holds for a
+/// formula that does not.
+pub(crate) fn may_be(app: &SolveApp, d: &Dialog, side: Side<'_>, name: &str, mm: f64) -> bool {
+    let Some(doc) = parameters::document_at(app, d, name, mm) else { return false };
+    let there = sizes_in(app, d, side, doc);
+    let fits = |size: &Size| size.mm.is_some_and(|v| size.range.takes(v));
+    let mut now = sizes_in(app, d, side, parameters::document(app, d)).into_iter().filter(fits);
+    now.all(|size| there.iter().any(|other| other.key == size.key && fits(other)))
 }
 
 /// [`sizes`] with the parameters as `doc` has them.
@@ -292,9 +345,9 @@ impl<'a> Shape<'a> {
     /// none the shape stands along its component's Z.
     fn placed_axis(&self, saved: Option<&PointExpr>) -> Option<Vec3> {
         let Some(v) = self.d.extra.get("axis") else { return Some(apply_vector(&self.frame, Vec3::Z)) };
-        let axis = crate::dialogs::axis_now(&self.app.session, v).or_else(|| {
+        let axis = crate::dialogs::axis_now(&self.doc, v).or_else(|| {
             let typed = serde_json::from_value::<solidcraft_engine::schema::AxisDirExpr>(v.clone()).ok()?;
-            crate::dialogs::axis_now(&self.app.session, &crate::dialogs::pt_expr(&typed.0))
+            crate::dialogs::axis_now(&self.doc, &crate::dialogs::pt_expr(&typed.0))
         })?;
         Some(if saved.is_some_and(|s| *v == crate::dialogs::pt_expr(s)) { apply_vector(&self.frame, axis) } else { axis })
     }
@@ -318,7 +371,7 @@ impl<'a> Shape<'a> {
             None => {
                 let (point, axis) = (self.placed_point("base", base)?, self.placed_axis(axis)?);
                 let point = match self.saved {
-                    Some(f) => crate::hole_refs::base_now(&self.app.session, f, &self.frame, point, axis)?,
+                    Some(f) => crate::hole_refs::base_now(&self.app.session, &self.doc, f, &self.frame, point, axis)?,
                     None => point,
                 };
                 Some((point, axis))
@@ -424,7 +477,7 @@ impl<'a> Shape<'a> {
         let (d, s) = (self.d, &self.app.session);
         let reversed = d.extra.get("reversed").and_then(Value::as_bool) == Some(true);
         let climbs = |(point, axis): (Vec3, Vec3)| (point, if reversed { -axis } else { axis });
-        if let Some(line) = super::coil_axis(self.app, d) {
+        if let Some(line) = super::coil_axis(self.app, &self.doc, d) {
             return Some(climbs(line));
         }
         if !crate::dialogs::sels(d, 1).is_empty() {

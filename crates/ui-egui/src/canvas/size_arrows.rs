@@ -20,7 +20,7 @@ use crate::SolveApp;
 use crate::dialogs::{Dialog, Kind};
 use crate::place_gizmo::primitive::{
     parameters,
-    sizes::{Size, sizes, text_mut},
+    sizes::{Size, may_be, sizes, text_mut},
 };
 use crate::viewport::Proj;
 
@@ -153,7 +153,7 @@ pub(super) fn show(
     // A formula typed in the box stays there to be finished; one the field gets elsewhere, whose
     // arrow is gone, takes the box with it.
     let typing = ctx.memory(|m| m.has_focus(value) || m.had_focus_last_frame(value));
-    let shown = hangs.zip(pulled).filter(|((size, _), _)| size.plain || typing);
+    let shown = hangs.zip(pulled).filter(|((size, _), pulled)| size.plain || typing || pulled.held);
     ctx.data_mut(|m| match shown {
         Some((_, p)) => {
             m.insert_temp(pulled_id(), p);
@@ -195,7 +195,7 @@ fn wall(size: &Size, mm: Option<f64>) -> Vec3 {
 /// Where each arrow stands; `None` for a field that holds a formula, or an arrow that points at
 /// the viewer. An arrow whose tip would lie on another, or on the placement marker, starts
 /// further out on its own line until it is free. The one being pulled keeps its place, and the
-/// others make room for it.
+/// others make room for it; it stays to the end of the pull, whatever the size becomes.
 fn stands(app: &SolveApp, ctx: &egui::Context, proj: &Proj, d: &Dialog, sizes: &[Size]) -> Vec<Option<Stand>> {
     let half_height = app.cam.half_height();
     let held = |size: &Size| crate::motion::primary_dragging(ctx, arrow_id(size.key));
@@ -206,11 +206,11 @@ fn stands(app: &SolveApp, ctx: &egui::Context, proj: &Proj, d: &Dialog, sizes: &
     order.sort_by_key(|(_, size)| !held(size));
     let mut found: Vec<(usize, Stand)> = Vec::new();
     for (i, size) in order {
-        let Some(l) = size.mm.filter(|_| size.plain) else { continue };
+        let Some(l) = size.mm.filter(|_| size.plain || held(size)) else { continue };
         let at = wall(size, Some(l));
         let Some(tail) = proj.to_screen(at) else { continue };
         let line = |clear: f32| {
-            let tip = proj.to_screen(at + size.wall.dir * super::px_length(proj, half_height, super::ARROW_STUB + clear))?;
+            let tip = proj.to_screen(at + size.wall.dir * super::px_length_at(proj, half_height, at, super::ARROW_STUB + clear))?;
             Some((super::arrow_start(tail, tip, clear), tip))
         };
         if line(0.0).is_none_or(|(_, tip)| (tip - tail).length() < SHORTEST) && !held(size) {
@@ -284,10 +284,17 @@ fn pull(
     } else {
         let now = crate::length_input::eval(&app.session.doc, &text, solidcraft_engine::doc::expr::Kind::Length).ok();
         match &size.parameter {
-            Some(name) => parameters::pulled(&app.session.doc, d, name, &text),
-            None => *text_mut(d, size.key)? = text,
+            Some(name) if now.is_some_and(|mm| may_be(app, d, &|at, axis| side(app, proj, at, axis), name, mm)) => {
+                parameters::pulled(&app.session.doc, d, name, &text);
+                now
+            }
+            // Another size would be none the shape can have: the last one that was stays.
+            Some(_) => size.mm,
+            None => {
+                *text_mut(d, size.key)? = text;
+                now
+            }
         }
-        now
     };
     Some((super::arrow_start(proj.to_screen(line_wall.at(now?))?, tip, stand.clear), tip))
 }

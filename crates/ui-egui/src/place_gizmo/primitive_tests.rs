@@ -1565,6 +1565,230 @@ fn ok_sets_the_parameter_before_it_makes_the_shape() {
     assert_eq!((value(&h, "ring"), h.app.session.doc.features.len()), (40.0, 1));
 }
 
+/// The points the shape's walls stand at, by field.
+fn wall_points(h: &Harness) -> Vec<(&'static str, Vec3)> {
+    walls(h).into_iter().map(|size| (size.key, size.wall.at(size.mm.expect("a size")))).collect()
+}
+
+/// Opens a window with `open` that uses the parameter `a`, holds 30 mm for it, and checks that the
+/// walls stand during the pull where Edit Feature finds them after OK.
+fn placed_by_its_parameter(open: impl Fn(&mut Harness)) {
+    let mut h = Harness::new();
+    h.app.set_origin_shown(false);
+    h.app.run("parameters.add", json!({"name": "a", "expression": "20 mm"})).unwrap();
+    open(&mut h);
+    h.settle();
+    look(&mut h);
+    let before = wall_points(&h);
+    let d = h.app.dialog.as_mut().expect("its window");
+    super::parameters::pulled(&h.app.session.doc, d, "a", "30 mm");
+    h.settle();
+    let held = wall_points(&h);
+    assert!(held.iter().zip(&before).all(|(held, before)| held.1.dist(before.1) > 1.0), "{held:?} {before:?}");
+    ok(&mut h);
+    assert_eq!(value(&h, "a"), 30.0);
+    edit_last(&mut h);
+    let made = wall_points(&h);
+    let same = |(a, b): (&(&str, Vec3), &(&str, Vec3))| a.0 == b.0 && a.1.dist(b.1) < 1e-6;
+    assert!(held.len() == made.len() && held.iter().zip(&made).all(same), "{held:?} {made:?}");
+}
+
+/// What places the shape reads the value the window holds for the parameter, as its sizes do: here
+/// the origin of a typed axis, with the placement marker on it.
+#[test]
+fn a_pulled_parameter_moves_the_origin_of_a_typed_axis() {
+    let coil = |h: &mut Harness| {
+        start(h, "solid.coil");
+        set_size(h, "diameter", "a");
+        h.app.dialog.as_mut().unwrap().extra.insert("axis".into(), json!({"origin": ["a", "0", "0"], "dir": [0, 0, 1]}));
+    };
+    placed_by_its_parameter(coil);
+    let mut h = Harness::new();
+    h.app.run("parameters.add", json!({"name": "a", "expression": "20 mm"})).unwrap();
+    coil(&mut h);
+    h.settle();
+    let d = h.app.dialog.as_mut().expect("its window");
+    super::parameters::pulled(&h.app.session.doc, d, "a", "30 mm");
+    h.settle();
+    assert!(near(place(&h).0, [30.0, 0.0, 0.0], 1e-9), "{:?}", place(&h));
+}
+
+/// The same for an axis typed as expressions.
+#[test]
+fn a_pulled_parameter_turns_an_axis_typed_as_expressions() {
+    placed_by_its_parameter(|h| {
+        let axis = json!(["0", "sin(a / 1 mm * 1 deg)", "cos(a / 1 mm * 1 deg)"]);
+        h.app.run("solid.cylinder", json!({"radius": 4, "height": "a", "base": [100, 100, 50], "axis": axis, "operation": "new"})).unwrap();
+        edit_last(h);
+    });
+}
+
+/// The same for the distance a cylinder was saved with from an edge. It is tilted, so the window
+/// does not show it on its face with the edge picked.
+#[test]
+fn a_pulled_parameter_moves_a_cylinder_along_its_saved_distance() {
+    placed_by_its_parameter(|h| {
+        h.app.run("solid.box", json!({"length": 80, "width": 50, "height": 10, "operation": "new"})).unwrap();
+        let (axis, references) = (json!(["0", "sin(20 deg)", "cos(20 deg)"]), json!([{"edge": [0, 20, 10], "distance": "a"}]));
+        let p = json!({"radius": 4, "height": "a", "base": [20, 25, 10], "axis": axis, "references": references, "operation": "new"});
+        h.app.run("solid.cylinder", p).unwrap();
+        edit_last(h);
+    });
+}
+
+/// A wall that does not go evenly with the parameter, here by its square, has no arrow: no share
+/// of the value says how far it goes. One that turns uneven during a pull is pulled to its end.
+#[test]
+fn a_wall_that_goes_unevenly_with_its_parameter_has_no_arrow() {
+    let open = |place: &str| {
+        let mut h = sized("solid.box", &[("length", "40"), ("width", "30")]);
+        h.app.run("parameters.add", json!({"name": "a", "expression": "20 mm"})).unwrap();
+        set_size(&mut h, "height", "a");
+        h.app.dialog.as_mut().unwrap().extra.insert("corner".into(), json!(["0", "0", place]));
+        h.settle();
+        look(&mut h);
+        h
+    };
+    assert_eq!(arrows(&mut open("a * a / 40 mm")), ["length", "width"]);
+    let mut h = open("max(a, 25 mm)");
+    assert_eq!(arrows(&mut h), ["height", "length", "width"]);
+    let (from, to) = pull_points(&mut h, "height", [20.0, 15.0, 45.0], [20.0, 15.0, 65.0]);
+    pointer(&mut h, from, None);
+    pointer(&mut h, from, Some(true));
+    for step in 1..=20 {
+        let at = |i: usize| from[i] + (to[i] - from[i]) * f64::from(step) / 20.0;
+        pointer(&mut h, [at(0), at(1)], None);
+    }
+    assert!((shown_mm(&h, "height") - 40.0).abs() < 1e-6, "{}", shown_mm(&h, "height"));
+    pointer(&mut h, to, Some(false));
+}
+
+/// A ring stays open when one parameter moves both its radii: the limit is where they meet, not
+/// where the other one is now, and a formula that brings it nearer unevenly holds the pull too.
+#[test]
+fn a_ring_stays_open_when_a_parameter_moves_both_radii() {
+    for (major, expression, end) in [("30 mm - a", "10 mm", Some(14.0)), ("a + 5 mm", "10 mm", None), ("400 mm / (a / 1 mm)", "10 mm", Some(20.0))] {
+        let mut h = sized("solid.torus", &[]);
+        h.app.run("parameters.add", json!({"name": "a", "expression": expression})).unwrap();
+        set_size(&mut h, "major", major);
+        set_size(&mut h, "minor", "a");
+        h.settle();
+        look(&mut h);
+        pull_to(&mut h, "minor", 25.0);
+        let (minor, ring) = (shown_mm(&h, "minor"), shown_mm(&h, "major"));
+        assert!(minor > 10.0 && minor < ring, "{major}: {minor} in {ring}");
+        match end {
+            Some(end) => assert!(minor <= end, "{major}: {minor}"),
+            None => assert_eq!(minor, 25.0, "{major}: nothing holds it"),
+        }
+        ok(&mut h);
+        assert_eq!((value(&h, "a"), h.app.session.doc.features.len()), (minor, 1), "{major}");
+    }
+}
+
+/// The name of another feature's input that is a plain number, a coil's revolutions, stays one:
+/// it is read in the design's unit, here inches, and no unit is written to it.
+#[test]
+fn a_pull_on_a_features_unitless_input_writes_a_number() {
+    let mut h = Harness::new();
+    h.app.run("solid.coil", json!({"diameter": 40, "revolutions": 4, "pitch": 8, "section_size": 3})).unwrap();
+    h.app.run("document.units", json!({"units": "in"})).unwrap();
+    let doc = h.app.session.doc.clone();
+    let unitless = |x: &(String, String, solidcraft_engine::doc::expr::Kind)| x.2 == solidcraft_engine::doc::expr::Kind::Unitless;
+    let (turns, ..) = doc.all_param_exprs().into_iter().find(unitless).expect("the revolutions");
+    start(&mut h, "solid.box");
+    set_size(&mut h, "height", &turns);
+    h.app.dialog.as_mut().unwrap().extra.insert("corner".into(), json!(["100", "0", "0"]));
+    h.settle();
+    look(&mut h);
+    let d = h.app.dialog.as_mut().expect("its window");
+    super::parameters::pulled(&h.app.session.doc, d, &turns, "7 in");
+    h.settle();
+    assert!((shown_mm(&h, "height") - 7.0 * 25.4).abs() < 1e-9, "{}", shown_mm(&h, "height"));
+    ok(&mut h);
+    let kept = h.app.session.doc.all_param_exprs().into_iter().find(|x| x.0 == turns).expect("the revolutions").1;
+    assert_eq!((kept.as_str(), h.app.session.doc.features.len()), ("7", 2));
+}
+
+/// A typed axis is no pick of the model: OK sets the parameter before it makes the shape, so a
+/// section the coil before the pull was too small for is taken.
+#[test]
+fn ok_sets_the_parameter_before_a_shape_with_a_typed_axis() {
+    let mut h = sized("solid.coil", &[("section_size", "3"), ("pitch", "12"), ("revolutions", "1")]);
+    h.app.run("parameters.add", json!({"name": "ring", "expression": "8 mm"})).unwrap();
+    set_size(&mut h, "diameter", "ring");
+    h.app.dialog.as_mut().unwrap().extra.insert("axis".into(), json!({"origin": [0, 0, 0], "dir": [0, 0, 1]}));
+    h.settle();
+    look(&mut h);
+    pull_to(&mut h, "diameter", 40.0);
+    set_size(&mut h, "section_size", "10");
+    h.settle();
+    assert!(h.app.preview.error.is_none(), "{:?}", h.app.preview.error);
+    ok(&mut h);
+    assert_eq!((value(&h, "ring"), h.app.session.doc.features.len()), (40.0, 1));
+
+    let commands = |command: &str, params: serde_json::Value| {
+        let made = super::parameters::with_parameters(vec![(command.into(), params)], ("parameters.change".into(), json!({})));
+        made.into_iter().map(|(command, _)| command).collect::<Vec<_>>()
+    };
+    for typed in [json!({"origin": ["a", 0, 0], "dir": [0, 0, 1]}), json!({"x": 0, "y": 0, "z": 1}), json!("Z"), json!([0, 0, 1])] {
+        assert_eq!(commands("solid.coil", json!({"axis": typed})), ["parameters.change", "solid.coil"], "{typed}");
+        let edit = json!({"command": "solid.coil", "params": {"axis": typed}});
+        assert_eq!(commands("timeline.redefine", edit), ["parameters.change", "timeline.redefine"], "{typed}");
+    }
+    for picked in [json!({"edge": [0, 0, 5]}), json!({"type": "edge", "at": [0, 0, 5]})] {
+        assert_eq!(commands("solid.coil", json!({"axis": picked})), ["solid.coil", "parameters.change"], "{picked}");
+    }
+}
+
+/// In a turned component a cylinder placed off the middle of a reference circle has its arrows,
+/// where it is built: the offset runs along the component's axes.
+#[test]
+fn the_arrows_of_a_turned_cylinder_on_a_reference_circle_stand_at_it() {
+    let mut h = Harness::new();
+    h.app.set_origin_shown(false);
+    h.app.run("component.create", json!({"name": "A", "grounded": false, "activate": true})).unwrap();
+    // The component's X runs along the world's Y, its Y up.
+    h.app.run("occurrence.move", json!({"occurrence": "A:1", "to_matrix": [0, 0, 1, 0, 1, 0, 0, 0, 0, 1, 0, 0]})).unwrap();
+    h.app.run("solid.box", json!({"length": 60, "width": 60, "height": 10, "corner": [100, 100, 0]})).unwrap();
+    h.app.run("solid.cylinder", json!({"radius": 5, "height": 20, "base": [130, 130, 10], "axis": [0, 0, 1], "operation": "join"})).unwrap();
+    let references = json!([{"circle": [135, 130, 10], "offset": ["15 mm", "8 mm"]}]);
+    for cmd in ["solid.cylinder", "solid.cone"] {
+        let sizes = if cmd == "solid.cone" { json!({"radius": 3, "top_radius": 2}) } else { json!({"radius": 3}) };
+        let mut p = json!({"height": 12, "base": [130, 120, 10], "axis": [0, 0, 1], "references": references, "operation": "new"});
+        p.as_object_mut().unwrap().extend(sizes.as_object().unwrap().clone());
+        h.app.run(cmd, p).unwrap();
+        let (_, low, high) = measured(&mut h);
+        edit_last(&mut h);
+        assert!(h.app.dialog.as_ref().unwrap().inputs[0].items.is_empty(), "{cmd}: not on its face in the window");
+        let height = walls(&h).into_iter().find(|s| s.key == "height").unwrap_or_else(|| panic!("{cmd}: its height"));
+        let middle = (low + high) * 0.5;
+        assert!(near(height.wall.at(12.0), [middle.x, middle.y, high.z], 1e-3), "{cmd}: {:?} in {low:?} {high:?}", height.wall);
+        h.step(&json!({"click": {"handle": "dialog:Cancel"}})).unwrap();
+        h.settle();
+    }
+}
+
+/// In perspective an arrow is as long on the screen as its wall's own depth makes it, wherever the
+/// camera's target is: one moved along the view changes nothing of what is seen.
+#[test]
+fn an_arrow_keeps_its_length_on_the_screen_in_perspective() {
+    let mut h = sized("solid.box", &[("length", "40"), ("width", "30"), ("height", "20")]);
+    h.app.ui.perspective = true;
+    h.app.preferences.perspective_fov = 45_f64.to_radians();
+    h.settle();
+    let tips = |h: &mut Harness| ["length", "width", "height"].map(|key| h.at(&json!({"handle": format!("size:{key}")})).unwrap());
+    let before = tips(&mut h);
+    let away = h.app.cam.distance * 3.0;
+    h.app.cam.target -= h.app.cam.back() * away;
+    h.app.cam.distance += away;
+    h.settle();
+    let after = tips(&mut h);
+    for (a, b) in before.iter().zip(&after) {
+        assert!((a[0] - b[0]).abs() < 0.5 && (a[1] - b[1]).abs() < 0.5, "{before:?} {after:?}");
+    }
+}
+
 #[test]
 fn escape_during_a_pull_puts_the_size_back_and_keeps_the_window() {
     let mut h = sized("solid.box", &[("length", "40"), ("width", "30"), ("height", "20")]);
