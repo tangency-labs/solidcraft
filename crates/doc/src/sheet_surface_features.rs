@@ -3378,21 +3378,34 @@ impl SurfaceSheet {
         let starts = |mine: bool, l: &Loop2| {
             mine.then(|| (l.segs.iter().map(|g| g.start()).collect::<Vec<Vec2>>(), extent(&Region2 { outer: l.clone(), holes: Vec::new() }, u)))
         };
-        let moved_cuts = beyond(self.sheet.cuts.iter().map(|c| starts(c.panel == i, &c.region.outer)).collect(), None)?;
+        let circle = |center: Vec2, r: f64| {
+            let along = center.dot(u);
+            (vec![center + n * r, center - n * r, center + u * r, center - u * r], (along - r, along + r))
+        };
+        // A drill must move as a whole with the seam. Its one arc's start alone
+        // does not say which side it is on, or whether the bend touches the rim.
+        let mut outlines = Vec::new();
+        let mut moved_cuts = Vec::new();
+        for (k, c) in self.sheet.cuts.iter().enumerate() {
+            if let Some(d) = self.seam_drills.iter().find(|d| d.panel == i && d.is_cut(c)) {
+                let (pts, (lo, hi)) = circle(d.center, d.radius);
+                if !pts.iter().all(|q| side(*q) > ba + tol) && !pts.iter().all(|q| side(*q) < -tol) && on_bend(u * lo, u * hi) {
+                    return err("the fold's bend zone reaches a drilled hole on the seam. Move the fold clear of the hole");
+                }
+                // Its centre, or the first point on the rim, can lie on the
+                // roll. The seam's own anchor identifies the moving piece.
+                if let Some(&(_, _, p)) = anchors.iter().find(|(j, _, _)| self.sheet.joints.get(*j).is_some_and(|j| d.on_seam(j))) {
+                    moved_cuts.push((k, p));
+                }
+                outlines.push(None);
+            } else {
+                outlines.push(starts(c.panel == i, &c.region.outer));
+            }
+        }
+        moved_cuts.extend(beyond(outlines, None)?);
         let recesses = beyond(self.recesses.iter().map(|r| starts(r.panel == i, &r.region.outer)).collect(), Some("a pocket"))?;
-        let countersinks = beyond(
-            self.countersinks
-                .iter()
-                .map(|c| {
-                    (c.panel == i).then(|| {
-                        let r = c.outer_radius;
-                        let along = c.center.dot(u);
-                        (vec![c.center + n * r, c.center - n * r, c.center + u * r, c.center - u * r], (along - r, along + r))
-                    })
-                })
-                .collect(),
-            Some("a countersink"),
-        )?;
+        let countersinks =
+            beyond(self.countersinks.iter().map(|c| (c.panel == i).then(|| circle(c.center, c.outer_radius))).collect(), Some("a countersink"))?;
         let loose = beyond(self.loose.iter().map(|l| starts(l.panel == i, &l.region.outer)).collect(), Some("a loose piece of the sheet"))?;
         let t = self.sheet.thickness;
         let beads = beyond(self.beads.iter().map(|b| b.footprint_loop(t).and_then(|l| starts(b.panel == i, &l))).collect(), Some("a bead"))?;
@@ -3420,6 +3433,9 @@ impl SurfaceSheet {
         }
         for (k, p) in moved_cuts {
             if let Some(c) = self.sheet.cuts.get_mut(k) {
+                for drill in self.seam_drills.iter_mut().filter(|d| d.is_cut(c)) {
+                    drill.panel = p;
+                }
                 c.panel = p;
             }
         }
@@ -3665,6 +3681,9 @@ impl SurfaceSheet {
             if let Some(o) = &mut p.outline {
                 *o = o.iter().map(r).collect();
             }
+        }
+        for d in &mut self.seam_drills {
+            d.center = f(d.center);
         }
         for b in &mut self.bores {
             b.base.x = -b.base.x;
