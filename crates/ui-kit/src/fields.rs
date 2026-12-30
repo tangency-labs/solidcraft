@@ -652,8 +652,17 @@ pub fn multiline_text_field(ui: &mut Ui, label: &str, id: egui::Id, value: &mut 
 /// A short text typed in place on the canvas (a model note at its callout): it wraps at
 /// `width` and grows with its lines up to `max_height`, then scrolls (the caret stays in sight).
 /// Shift+Enter starts a new line; a plain Enter, returned with the response, is the caller's (it
-/// commits the text). Tokens: `control_fill`, `form_ink`, `font_small`, `form_inset`, `space_4`.
-pub fn note_field(ui: &mut Ui, id: egui::Id, value: &mut String, hint: &str, width: f32, max_height: f32) -> (Response, bool) {
+/// commits the text). `look` is the fill and the ink of a note with its own colour; without it the
+/// field looks as every other. Tokens: `control_fill`, `form_ink`, `font_small`, `form_inset`, `space_4`.
+pub fn note_field(
+    ui: &mut Ui,
+    id: egui::Id,
+    value: &mut String,
+    hint: &str,
+    look: Option<(egui::Color32, egui::Color32)>,
+    width: f32,
+    max_height: f32,
+) -> (Response, bool) {
     let t = Tokens::get();
     let focused = ui.memory(|m| m.has_focus(id));
     let enter = focused
@@ -670,6 +679,12 @@ pub fn note_field(ui: &mut Ui, id: egui::Id, value: &mut String, hint: &str, wid
         .max_height(dimension(max_height).max(t.control_height))
         .auto_shrink([false, true])
         .show(ui, |ui| {
+            let (fill, ink) = look.unwrap_or((t.input_fill(), t.form_ink));
+            if look.is_some() {
+                // The theme's own caret and hint may not show on the note's colour.
+                ui.visuals_mut().weak_text_color = Some(ink);
+                ui.visuals_mut().text_cursor.stroke.color = ink;
+            }
             ui.add(
                 egui::TextEdit::multiline(value)
                     .id(id)
@@ -678,8 +693,8 @@ pub fn note_field(ui: &mut Ui, id: egui::Id, value: &mut String, hint: &str, wid
                     .desired_width(dimension(width))
                     .desired_rows(1)
                     .margin(vec2(t.form_inset, t.space_4))
-                    .text_color(t.form_ink)
-                    .background_color(t.input_fill())
+                    .text_color(ink)
+                    .background_color(fill)
                     .return_key(egui::KeyboardShortcut::new(egui::Modifiers::SHIFT, egui::Key::Enter)),
             )
         })
@@ -2026,6 +2041,17 @@ pub fn compact_dropdown_menu(ui: &mut Ui, id: impl egui::AsIdSalt, current: &str
     dropdown_menu_width(ui, id, current, None, true, egui::PopupCloseBehavior::CloseOnClick, add)
 }
 
+/// [`compact_dropdown_menu`] with explicit dismissal behavior, as [`dropdown_menu_with_close_behavior`].
+pub fn compact_dropdown_menu_with_close_behavior(
+    ui: &mut Ui,
+    id: impl egui::AsIdSalt,
+    current: &str,
+    close_behavior: egui::PopupCloseBehavior,
+    add: impl FnOnce(&mut Ui),
+) -> Response {
+    dropdown_menu_width(ui, id, current, None, true, close_behavior, add)
+}
+
 fn dropdown_menu_width(
     ui: &mut Ui,
     id: impl egui::AsIdSalt,
@@ -2196,10 +2222,20 @@ fn paired_fields(
 ) -> bool {
     let t = Tokens::get();
     super::row(ui, label, |ui| {
-        let width = ((dimension(ui.available_width()) - t.space_8) / 2.0).max(0.0);
+        // A word before one value only ("to") takes its room from both, so the editors stay alike.
+        let captions = if axes[0].is_empty() == axes[1].is_empty() {
+            [0.0; 2]
+        } else {
+            axes.map(|axis| match axis {
+                "" => 0.0,
+                _ => ui.painter().layout_no_wrap(axis.to_owned(), egui::FontId::proportional(t.font_label), t.dialog_label).size().x + t.space_8,
+            })
+        };
+        let width = ((dimension(ui.available_width()) - t.space_8 - captions[0] - captions[1]) / 2.0).max(0.0);
         let mut enter = false;
         ui.spacing_mut().item_spacing.x = t.space_8;
         for (index, ((axis, value), name)) in axes.into_iter().zip(values).zip(names).enumerate() {
+            let width = width + captions[index];
             ui.allocate_ui_with_layout(vec2(width, row_height()), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 ui.set_clip_rect(ui.clip_rect().intersect(ui.max_rect()));
                 if !axis.is_empty() {

@@ -8,8 +8,10 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-/// Start a new, empty design and make it the current one. Without `new_tab` it replaces the
-/// design that is open (save it first: this does not ask). A name you give is kept by Save As.
+/// Start a new, empty design and make it the current one. It replaces the design that is open. In
+/// the desktop window one with unsaved changes stays open instead, and the new design gets a tab of
+/// its own; the command line and headless servers hold one design, so there those changes are lost
+/// (save it first: this does not ask). A name you give is kept by Save As.
 /// Not an undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
@@ -26,14 +28,30 @@ pub struct NewDesignParams {
     pub new_tab: Option<bool>,
 }
 
+/// A design a command left open with its unsaved changes, and started another one beside.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct KeptOpen {
+    /// Its id, as `document.list` gives it: `document.activate` shows it.
+    pub document_id: String,
+    /// Its name, as its tab shows it.
+    pub name: String,
+}
+
 /// What `file.new` returns.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct NewDesignResult {
     /// The new design's name: the `name` given, else "Untitled".
     pub name: String,
-    /// With `new_tab`: the new design's id, as `document.list` and `document.revision` give it.
+    /// The new design's id, as `document.list` and `document.revision` give it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub document_id: Option<String>,
+    /// The design left open in its own tab because it has unsaved changes, where the new one
+    /// would have replaced it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept_open: Option<KeptOpen>,
+    /// Where there are no tabs: that the design replaced had unsaved changes, which are gone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,

@@ -1,0 +1,1 @@
+offset: Offset Face on an open surface body moves the face itself; at a pocket or a boss it used to add 1 or 4 faces

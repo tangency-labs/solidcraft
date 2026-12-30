@@ -47,11 +47,7 @@ const APP_ELEMENTS: &[Element] = &[
     }),
     element!("visual_style_dropdown", "dialog:row:Visual style", Some("dialog:Visual style"), |ui, s| {
         row(ui, "Visual style", |ui| {
-            let options: Vec<_> = crate::navigation_slots::VISUAL_STYLES
-                .iter()
-                .enumerate()
-                .map(|(index, (_, label))| (*label, crate::navigation_slots::visual_style_icon(index as u8)))
-                .collect();
+            let options = crate::navigation_slots::visual_style_options();
             dropdown_icons(ui, "gallery_visual_style", &mut s.selected, &options);
         });
     }),
@@ -97,12 +93,12 @@ fn visual_style_dropdown_specimen_selects_real_options_and_paints_their_icons() 
         for _ in 0..3 {
             crate::ui_kit::test_support::frame(&ctx, vec![], &mut draw);
         }
-        for (index, (_, label)) in crate::navigation_slots::VISUAL_STYLES.into_iter().enumerate() {
+        for (index, (label, _)) in crate::navigation_slots::visual_style_options().into_iter().enumerate() {
             let trigger = solidcraft_ui_registry::handle_at("dialog:Visual style").unwrap();
             crate::ui_kit::test_support::frame(&ctx, crate::ui_kit::test_support::pointer(trigger, true), &mut draw);
             crate::ui_kit::test_support::frame(&ctx, crate::ui_kit::test_support::pointer(trigger, false), &mut draw);
             crate::ui_kit::test_support::frame(&ctx, vec![], &mut draw);
-            for (option, (_, name)) in crate::navigation_slots::VISUAL_STYLES.into_iter().enumerate() {
+            for (option, (name, _)) in crate::navigation_slots::visual_style_options().into_iter().enumerate() {
                 let rect = solidcraft_ui_registry::rect_of(&format!("dialog:Visual style:{name}")).unwrap();
                 let icon = crate::navigation_slots::visual_style_icon(option as u8);
                 let painted = solidcraft_ui_registry::rect_of(&format!("dialog:dropdown_icon:{icon}")).unwrap();

@@ -1,0 +1,256 @@
+{
+  "area": "surfaces",
+  "bodies": {},
+  "calls": [
+    {
+      "inputs": [],
+      "op": "extrude",
+      "outputs": [
+        "b1"
+      ],
+      "params": {
+        "cap": false,
+        "corner": "curvature",
+        "direction": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "distance": 40.0,
+        "draft": 0.0,
+        "profile": [
+          {
+            "line": {
+              "end": [
+                25.0,
+                0.0,
+                0.0
+              ],
+              "start": [
+                -37.01971297186995,
+                22.573329459494143,
+                0.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                -25.0,
+                0.0,
+                0.0
+              ],
+              "start": [
+                25.0,
+                0.0,
+                0.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                -7.679491924311229,
+                10.000000000000002,
+                0.0
+              ],
+              "start": [
+                -25.0,
+                0.0,
+                0.0
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "continued": true,
+      "error": "a face's offset runs on past the end of one it meets",
+      "inputs": [
+        "b1"
+      ],
+      "op": "offset_sheet_joined",
+      "params": {
+        "distance": 3.75
+      },
+      "refused_as": "a face's offset runs on past the end of one it meets"
+    },
+    {
+      "inputs": [],
+      "op": "extrude",
+      "outputs": [
+        "b2"
+      ],
+      "params": {
+        "cap": false,
+        "corner": "curvature",
+        "direction": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "distance": 40.0,
+        "draft": 0.0,
+        "profile": [
+          {
+            "line": {
+              "end": [
+                25.0,
+                0.0,
+                0.0
+              ],
+              "start": [
+                -37.01971297186995,
+                22.573329459494143,
+                0.0
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "inputs": [
+        "b2"
+      ],
+      "op": "offset_sheet",
+      "outputs": [
+        "b3"
+      ],
+      "params": {
+        "distance": 3.75
+      }
+    },
+    {
+      "inputs": [],
+      "op": "extrude",
+      "outputs": [
+        "b4"
+      ],
+      "params": {
+        "cap": false,
+        "corner": "curvature",
+        "direction": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "distance": 40.0,
+        "draft": 0.0,
+        "profile": [
+          {
+            "line": {
+              "end": [
+                -25.0,
+                0.0,
+                0.0
+              ],
+              "start": [
+                25.0,
+                0.0,
+                0.0
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "inputs": [
+        "b4"
+      ],
+      "op": "offset_sheet",
+      "outputs": [
+        "b5"
+      ],
+      "params": {
+        "distance": 3.75
+      }
+    },
+    {
+      "inputs": [],
+      "op": "extrude",
+      "outputs": [
+        "b6"
+      ],
+      "params": {
+        "cap": false,
+        "corner": "curvature",
+        "direction": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "distance": 40.0,
+        "draft": 0.0,
+        "profile": [
+          {
+            "line": {
+              "end": [
+                -7.679491924311229,
+                10.000000000000002,
+                0.0
+              ],
+              "start": [
+                -25.0,
+                0.0,
+                0.0
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "inputs": [
+        "b6"
+      ],
+      "op": "offset_sheet",
+      "outputs": [
+        "b7"
+      ],
+      "params": {
+        "distance": 3.75
+      }
+    }
+  ],
+  "case": "43256-offset-wall-over-a-short-ones-end-kept-apart",
+  "expected": {
+    "area_mm2": 5440.0,
+    "body_count": 3,
+    "edges": 12,
+    "faces": 3,
+    "method": "The short wall's offset ends at (-5.804, 6.752). The long wall's passes 0.469 above that point, at (-5.804, 7.221), so the two do not cross; but it runs on through the 3.75 thick slab between the short wall and its offset, and out of it again. The faces are not joined, and each is moved on its own: planes as long as before, 66 + 50 + 20 = 136.000000, 40 deep. Area 5440.000000, with 4 edges and 4 vertices to a face. An application moves the faces so and says why.",
+    "source": "analytic",
+    "sources": [
+      "tangency-labs/solidcraft#43256"
+    ],
+    "tolerance": {
+      "rel": 1e-09
+    },
+    "vertices": 12,
+    "what": "a floor 50 wide with a wall 66 long leaning 70 degrees in over one 20 long leaning 60 degrees in, 40 deep, offset 3.75 inwards: the long wall's offset passes the short one's end without crossing it, which would cut a piece out of the long wall"
+  },
+  "expressible": true,
+  "operation_expressible": true,
+  "records": null,
+  "result": [
+    {
+      "body": "Face1",
+      "made": "b3"
+    },
+    {
+      "body": "Face2",
+      "made": "b5"
+    },
+    {
+      "body": "Face3",
+      "made": "b7"
+    }
+  ],
+  "sources": [
+    "tangency-labs/solidcraft#43256"
+  ],
+  "what": "a floor 50 wide with a wall 66 long leaning 70 degrees in over one 20 long leaning 60 degrees in, 40 deep, offset 3.75 inwards: the long wall's offset passes the short one's end without crossing it, which would cut a piece out of the long wall"
+}
