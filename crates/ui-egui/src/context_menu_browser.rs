@@ -52,6 +52,11 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
                 crate::linked_source::extract(app, component);
             }
         }
+        "ui.extractComponentKeep" => {
+            if let Some(component) = id_of(p, "component") {
+                crate::linked_source::extract_with(app, component, true);
+            }
+        }
         "ui.savePartFile" => {
             if let Some(component) = id_of(p, "component") {
                 crate::linked_source::save_part(app, component);
@@ -149,6 +154,8 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
                     return true;
                 }
                 RenameWhat::Feature(f)
+            } else if let Some(o) = id_of(p, "occurrence") {
+                RenameWhat::Occurrence(o)
             } else if let Some(c) = id_of(p, "component") {
                 RenameWhat::Component(c)
             } else if let Some(g) = p.get("group").and_then(ObjectId::from_json) {
@@ -183,6 +190,11 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
             let params = if command == "inspect.measure" { json!({ "bodies": bodies }) } else { p.clone() };
             let fallback = if bodies.len() == 1 { bodies.join("") } else { format!("{} bodies", bodies.len()) };
             crate::design_properties::open_object(app, command, &params, fallback);
+        }
+        "ui.partProperties" => {
+            if let Some(component) = id_of(p, "component") {
+                crate::design_properties::open_component(app, component);
+            }
         }
         "ui.designProperties" => app.start("document.metadata"),
         "ui.export" => {
@@ -277,11 +289,22 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
                 }
             };
             let Some(link) = links["links"].as_array().and_then(|links| links.iter().find(|link| link["component"] == component)) else {
-                app.set_status("This component is no longer linked to a design", true);
+                app.set_status(tr!(app, "link.gone"), true);
                 return true;
             };
             // A link on a network server not allowed yet asks first.
             crate::network_prompt::open_linked(app, link);
+        }
+        // The file a component inside a linked design is made in, found through that design.
+        "ui.openComponentDesign" => {
+            let Some(component) = id_of(p, "component") else { return true };
+            match app.session.execute("component.links", &json!({ "component": component })) {
+                Ok(found) => match found["links"].get(0) {
+                    Some(link) => crate::network_prompt::open_linked(app, link),
+                    None => app.set_status("This component is no longer linked to a design", true),
+                },
+                Err(e) => app.set_status(e.to_string(), true),
+            }
         }
         "ui.moveOccurrence" => {
             if let Some(o) = id_of(p, "occurrence") {
@@ -363,6 +386,7 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
                     k.color = look.color;
                     k.opacity = look.opacity;
                     k.pbr = look.pbr;
+                    k.emissive = look.emissive;
                     k.look = Some(look.name.clone());
                 }
                 k.component = Some(name);
