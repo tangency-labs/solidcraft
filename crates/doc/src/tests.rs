@@ -2,7 +2,7 @@ use cad_geom::det::DetMath;
 use cad_values::{Plane, Vec2, Vec3};
 use solidcraft_geom::Vec3Geom;
 use solidcraft_kernel::measure;
-use solidcraft_sketch::{ConstraintKind, Sketch};
+use solidcraft_sketch::{ConstraintKind, CurveKind, Sketch};
 
 use crate::ids::ObjectId;
 use crate::*;
@@ -1112,6 +1112,43 @@ fn plate_doc() -> (Document, u64) {
     )
     .unwrap();
     (doc, s)
+}
+
+/// #33175: a half disc of radius 20 over a corner at (0, -10), its points fixed with the arc's end
+/// off the circle its start gives it, so the solve can't mend it. The extrude builds: the arc runs
+/// through both its points. The half disc is 200π and the triangle under it 200, 10 high.
+#[test]
+fn an_extrude_of_an_arc_that_ends_off_its_circle_builds() {
+    for off in [0.0, 0.005, 0.03] {
+        let mut doc = Document::new("half disc");
+        let mut sk = Sketch::new();
+        let [c, a, b, corner] = [(0.0, 0.0), (20.0, 0.0), (off - 20.0, 0.0), (0.0, -10.0)].map(|(x, y)| {
+            let p = sk.add_point(Vec2::new(x, y), None).unwrap();
+            sk.points[p].fixed = true;
+            p
+        });
+        sk.add_curve(CurveKind::Arc { c, a, b }, None).unwrap();
+        sk.add_line_pts(b, corner, None).unwrap();
+        sk.add_line_pts(corner, a, None).unwrap();
+        let sketch = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: sk }, None).unwrap();
+        let extrude = FeatureKind::Extrude {
+            thin: None,
+            sketch: SketchId(sketch),
+            profiles: ProfileSel::All,
+            extent: serde_json::from_value(serde_json::json!({"distance": "10 mm"})).unwrap(),
+            operation: Operation::NewBody,
+            targets: vec![],
+            target_features: vec![],
+        };
+        doc.add_feature(extrude, None).unwrap();
+        let mut m = Model::new();
+        m.evaluate(&doc);
+        no_errors(&m);
+        let volume = measure(&m.state().bodies[0].body).unwrap().volume;
+        // The mended arc differs from the half disc by less than the gap along its 63 mm.
+        let exact = (200.0 * std::f64::consts::PI + 200.0) * 10.0;
+        assert!((volume - exact).abs() <= off * 63.0 * 10.0 + 1e-6, "{off}: {volume}");
+    }
 }
 
 #[test]

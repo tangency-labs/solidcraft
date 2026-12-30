@@ -8919,3 +8919,24 @@ fn a_curve_a_side_ends_at_is_not_left_out_for_one_that_passes_beside_the_corner(
     let area: f64 = find_profiles(&sk).iter().map(|p| p.area).sum();
     assert!((area - (2.0 * 0.6 + 2.0 * 0.61)).abs() < 2e-4, "{area}");
 }
+
+/// #33175: the reporter's inner arc ended 0.028 mm off its own circle, on the point it shares
+/// with the next line, so the profile was offered with its outline open there. The arc now runs
+/// through both its points, and the loop closes.
+#[test]
+fn an_arc_whose_end_is_off_its_circle_still_closes_its_profile() {
+    for off in [0.0, 0.005, 0.03, -0.03] {
+        let mut sk = Sketch::new();
+        let [c, a, b, corner] = [(0.0, 0.0), (20.0, 0.0), (off - 20.0, 0.0), (0.0, -10.0)].map(|(x, y)| sk.add_point(Vec2::new(x, y), None).unwrap());
+        sk.add_curve(CurveKind::Arc { c, a, b }, None).unwrap();
+        sk.add_line_pts(b, corner, None).unwrap();
+        sk.add_line_pts(corner, a, None).unwrap();
+        let profiles = find_profiles(&sk);
+        assert_eq!(profiles.len(), 1, "{off}");
+        let segs = &profiles[0].region.outer.segs;
+        for (i, seg) in segs.iter().enumerate() {
+            let gap = seg.end().dist(segs[(i + 1) % segs.len()].start());
+            assert!(gap < 1e-9, "{off}: open by {gap} after segment {i}");
+        }
+    }
+}
