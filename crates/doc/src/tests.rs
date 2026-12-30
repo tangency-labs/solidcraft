@@ -3286,7 +3286,8 @@ impl Edits {
                 let to = self.below(ids.len());
                 if at < doc.features.len() {
                     let f = doc.features.remove(at);
-                    doc.features.insert(to.min(doc.features.len()), f);
+                    let end = doc.features.len();
+                    doc.features.insert(to.min(end), f);
                 }
                 format!("move {id} to {to}")
             }
@@ -10966,7 +10967,7 @@ pub(crate) mod copy_lineage {
 
     fn design(features: Vec<Feature>) -> Document {
         let mut doc = Document::new("lineage");
-        doc.features = features;
+        doc.features = features.into();
         doc
     }
 

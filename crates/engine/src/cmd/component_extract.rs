@@ -1948,7 +1948,8 @@ fn swap_for_link(s: &mut Session, sc: &Scope, file: &Path) -> Result<Swapped> {
         && i != at
     {
         let f = d.features.remove(i);
-        d.features.insert(at.min(d.features.len()), f);
+        let end = d.features.len();
+        d.features.insert(at.min(end), f);
     }
     let source_names = sf.body_names.clone();
     if let Some(f) = d.feature_mut(id) {

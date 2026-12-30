@@ -23462,7 +23462,7 @@ fn a_drive_keeps_a_modelled_thread_on_a_screw_standing_in_a_plate() {
     block(&mut crowded, fixed, Vec3::new(318.0, -2.0, 6.0), [6.0, 4.0, 2.0], "Washer");
     // Before the thread, so that the thread has it to read.
     let at = crowded.features.iter().position(|f| f.id == screw).unwrap() + 1;
-    let moved = crowded.features.remove(crowded.features.len() - 1);
+    let moved = crowded.features.pop().unwrap();
     crowded.features.insert(at, moved);
     let work = counted(|| model.evaluate(&crowded));
     assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()));
