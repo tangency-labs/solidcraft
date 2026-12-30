@@ -1030,6 +1030,7 @@ fn validate_profile_slice(s: &str) -> Result<()> {
         && !s.contains("sided_curves")
         && !s.contains("sides")
         && !s.contains("holes")
+        && !s.contains("beside")
         && !s.contains("mixed")
         && !s.contains("drawn_material")
         && !s.contains("\\u")
@@ -3207,6 +3208,7 @@ fn validate_selection(s: &str, in_mixed: bool) -> Result<()> {
             let mut loops: Option<&'de RawValue> = None;
             let mut sides: Option<&'de RawValue> = None;
             let mut holes: Option<&'de RawValue> = None;
+            let mut beside: Option<&'de RawValue> = None;
             let mut picks: Option<&'de RawValue> = None;
             let mut other_key = false;
             while let Some(key) = map.next_key::<BorrowedKey<'de>>()? {
@@ -3218,6 +3220,7 @@ fn validate_selection(s: &str, in_mixed: bool) -> Result<()> {
                     "loops" => loops = Some(map.next_value::<&'de RawValue>()?),
                     "sides" => sides = Some(map.next_value::<&'de RawValue>()?),
                     "holes" => holes = Some(map.next_value::<&'de RawValue>()?),
+                    "beside" => beside = Some(map.next_value::<&'de RawValue>()?),
                     "picks" => picks = Some(map.next_value::<&'de RawValue>()?),
                     _ => {
                         other_key = true;
@@ -3225,8 +3228,9 @@ fn validate_selection(s: &str, in_mixed: bool) -> Result<()> {
                     }
                 }
             }
-            // `picks` belongs to a mixed list alone. `holes` is read for a curve pick only and
-            // ignored on another kind: a release before it keeps it when the pick is made again.
+            // `picks` belongs to a mixed list alone. `holes` and `beside` are read for a curve pick
+            // only and ignored on another kind: a release before them keeps them when the pick is made
+            // again.
             let other_key = other_key || (picks.is_some() && kind.as_deref() != Some("mixed"));
             match kind.as_deref() {
                 Some("mixed") => {
@@ -3276,6 +3280,11 @@ fn validate_selection(s: &str, in_mixed: bool) -> Result<()> {
                 Some("curves") => {
                     if let Some(holes_raw) = holes
                         && let Err(err) = validate_curve_holes_str(holes_raw.get())
+                    {
+                        return Err(fail(self.0, err));
+                    }
+                    if let Some(beside_raw) = beside
+                        && let Err(err) = validate_outlines_str(beside_raw.get(), &mut { MAX_SIDED_CURVES })
                     {
                         return Err(fail(self.0, err));
                     }
@@ -3475,16 +3484,23 @@ fn validate_curve_holes_str(holes_s: &str) -> Result<()> {
     let holes = parse_raw_list(holes_s, MAX_SIDED_PROFILES)?;
     let mut remaining = MAX_SIDED_CURVES;
     for of_loop in holes {
-        for hole in parse_raw_list(of_loop.get(), MAX_MODEL_WHOLE_HOLES)? {
-            let curves = parse_raw_list(hole.get(), MAX_SIDED_LOOP_CURVES)?;
-            remaining = remaining.checked_sub(curves.len()).ok_or_else(invalid_offset_ref)?;
-            if curves.is_empty() {
-                return Err(invalid_offset_ref());
-            }
-            for curve in curves {
-                let mut de = serde_json::Deserializer::from_str(curve.get());
-                BoundedIdSeed.deserialize(&mut de).map_err(|_| invalid_offset_ref())?;
-            }
+        validate_outlines_str(of_loop.get(), &mut remaining)?;
+    }
+    Ok(())
+}
+
+/// The size of a list of outlines, each a list of curves: the holes of one loop, or a curve pick's
+/// `beside`. `remaining` is how many curves they may still name.
+fn validate_outlines_str(outlines_s: &str, remaining: &mut usize) -> Result<()> {
+    for outline in parse_raw_list(outlines_s, MAX_MODEL_WHOLE_HOLES)? {
+        let curves = parse_raw_list(outline.get(), MAX_SIDED_LOOP_CURVES)?;
+        *remaining = remaining.checked_sub(curves.len()).ok_or_else(invalid_offset_ref)?;
+        if curves.is_empty() {
+            return Err(invalid_offset_ref());
+        }
+        for curve in curves {
+            let mut de = serde_json::Deserializer::from_str(curve.get());
+            BoundedIdSeed.deserialize(&mut de).map_err(|_| invalid_offset_ref())?;
         }
     }
     Ok(())
@@ -4314,7 +4330,13 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         #[serde(default)]
         least_face_piece_order: bool,
         #[serde(default)]
+        guessed_side_names: bool,
+        #[serde(default)]
+        numbered_piece_order: bool,
+        #[serde(default)]
         section_face_order: bool,
+        #[serde(default)]
+        section_whole_sides: bool,
         #[serde(default)]
         pattern_names_in_order: bool,
         #[serde(default)]
@@ -4355,13 +4377,21 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 shell_piece_order: w.shell_piece_order,
                 kernel_piece_order: w.kernel_piece_order,
                 least_face_piece_order: w.least_face_piece_order,
+                guessed_side_names: w.guessed_side_names,
+                numbered_piece_order: w.numbered_piece_order,
                 name_kept_by: None,
                 section_face_order: w.section_face_order,
+                section_whole_sides: w.section_whole_sides,
+                continuous_pipe_seat: false,
                 plate_face_history: false,
+                network_face_history: false,
                 sheet_walls: Vec::new(),
                 closed_surface_models: false,
+                complex_unit_factors: false,
                 pattern_names_in_order: w.pattern_names_in_order,
                 pattern_names_by_place: false,
+                copy_places: Vec::new(),
+                inactive_pattern_pieces: None,
                 made_component: w.made_component,
                 link_faces: w.link_faces,
                 link_threads: w.link_threads,
@@ -4421,9 +4451,17 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         #[serde(default)]
         least_face_piece_order: bool,
         #[serde(default)]
+        guessed_side_names: bool,
+        #[serde(default)]
+        numbered_piece_order: bool,
+        #[serde(default)]
         section_face_order: bool,
         #[serde(default)]
         closed_surface_models: bool,
+        #[serde(default)]
+        complex_unit_factors: bool,
+        #[serde(default)]
+        section_whole_sides: bool,
         #[serde(default)]
         pattern_names_in_order: bool,
         #[serde(default)]
@@ -4474,13 +4512,21 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 shell_piece_order: w.shell_piece_order,
                 kernel_piece_order: w.kernel_piece_order,
                 least_face_piece_order: w.least_face_piece_order,
+                guessed_side_names: w.guessed_side_names,
+                numbered_piece_order: w.numbered_piece_order,
                 name_kept_by: None,
                 section_face_order: w.section_face_order,
+                section_whole_sides: w.section_whole_sides,
+                continuous_pipe_seat: false,
                 plate_face_history: false,
+                network_face_history: false,
                 sheet_walls: Vec::new(),
                 closed_surface_models: w.closed_surface_models,
+                complex_unit_factors: w.complex_unit_factors,
                 pattern_names_in_order: w.pattern_names_in_order,
                 pattern_names_by_place: false,
+                copy_places: Vec::new(),
+                inactive_pattern_pieces: None,
                 made_component: w.made_component,
                 link_faces: w.link_faces,
                 link_threads: w.link_threads,
@@ -4547,7 +4593,13 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         #[serde(default)]
         least_face_piece_order: bool,
         #[serde(default)]
+        guessed_side_names: bool,
+        #[serde(default)]
+        numbered_piece_order: bool,
+        #[serde(default)]
         section_face_order: bool,
+        #[serde(default)]
+        section_whole_sides: bool,
         #[serde(default)]
         pattern_names_in_order: bool,
         #[serde(default)]
@@ -4588,13 +4640,21 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 shell_piece_order: w.shell_piece_order,
                 kernel_piece_order: w.kernel_piece_order,
                 least_face_piece_order: w.least_face_piece_order,
+                guessed_side_names: w.guessed_side_names,
+                numbered_piece_order: w.numbered_piece_order,
                 name_kept_by: None,
                 section_face_order: w.section_face_order,
+                section_whole_sides: w.section_whole_sides,
+                continuous_pipe_seat: false,
                 plate_face_history: false,
+                network_face_history: false,
                 sheet_walls: Vec::new(),
                 closed_surface_models: false,
+                complex_unit_factors: false,
                 pattern_names_in_order: w.pattern_names_in_order,
                 pattern_names_by_place: false,
+                copy_places: Vec::new(),
+                inactive_pattern_pieces: None,
                 made_component: w.made_component,
                 link_faces: w.link_faces,
                 link_threads: w.link_threads,

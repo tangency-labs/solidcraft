@@ -151,6 +151,7 @@ pub(super) fn local_geometry(f: &Feature, components: &HashMap<u64, u64>) -> boo
                 through_all_by_direction: _,
                 taper: _,
                 taper2: _,
+                profile_offset: _,
                 to,
                 to_offset: _,
                 through_all2,
@@ -169,6 +170,7 @@ pub(super) fn local_geometry(f: &Feature, components: &HashMap<u64, u64>) -> boo
                 to2_ref: _,
                 extend_to_face: _,
                 to_snapped_face: _,
+                to_guessed_end: _,
                 to_next,
             } = extent;
             to.is_none()
@@ -642,6 +644,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
                 second_follows_first: _,
                 taper: _,
                 taper2: _,
+                profile_offset: _,
                 corner: _,
                 to,
                 to_offset: _,
@@ -660,6 +663,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
                 to2_ref,
                 extend_to_face: _,
                 to_snapped_face: _,
+                to_guessed_end: _,
                 to_next,
                 through_all_to_corner: _,
                 through_all_by_direction: _,
@@ -972,6 +976,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
             curves: _,
             extend: _,
             whole_curves: _,
+            passed_by_once: _,
         } => {
             let tool_ok = if let Some(trim) = plane_trim {
                 trim.planes.iter().all(|plane| local_plane(plane, 0))
@@ -1034,6 +1039,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
             end_extension: _,
             k_factor: _,
             bend_allowance: _,
+            open_picks: _,
             profile,
         } => {
             // A flange from a profile sketch (#3516) is reused only with its own sketch.
@@ -1148,7 +1154,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
             turns: _,
         } => {
             let profile_ok = match profile {
-                crate::frame::MemberProfile::Library { profile: _ } => true,
+                crate::frame::MemberProfile::Library { profile: _ } | crate::frame::MemberProfile::Custom { .. } => true,
                 crate::frame::MemberProfile::Sketch { sketch, profiles: _ } => own_sketch(doc, components, sketch.0, f.component),
             };
             let fit_ok = !*fit_ends || before.bodies.iter().all(|b| b.frame_member_line.is_none() || owned(doc, components, b, f.component));
@@ -1330,6 +1336,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         rounds_named_before: _,
         renamed_faces: _,
         pieces_never_asked: _,
+        tangents_estimated: _,
         joins_saved_as_one: _,
         // Which parts the built beads touch: read from the beads, never an input.
         weld_touches: _,
@@ -1337,6 +1344,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         copied_bodies: _,
         body_name_log: _,
         param_name_log: _,
+        remade_log: _,
         newer_file: _,
         render,
         format,
@@ -1344,6 +1352,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         name,
         units,
         certify_geometry,
+        runs_on,
         metadata,
         params,
         features,
@@ -1385,6 +1394,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         // Read only by robot exports: no feature's geometry depends on it.
         collision_shapes: _,
         // Display only: no feature's geometry depends on it.
+        body_visual_styles: _,
         edgeless_bodies: _,
         triangle_edge_bodies: _,
         // Read only where mass is worked out: no feature's geometry depends on it.
@@ -1402,6 +1412,8 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         named_views,
         // What is selected again never feeds geometry (#18716).
         named_selections: _,
+        // Measured from the geometry, never an input to it.
+        measurements: _,
         home_view,
         saved_sections,
         visibility,
@@ -1444,15 +1456,16 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         && *name == b.name
         && *units == b.units
         && *certify_geometry == b.certify_geometry
+        && *runs_on == b.runs_on
         && *metadata == b.metadata
         && *params == b.params
-        && features.len() == b.features.len()
-        && features.iter().zip(&b.features).all(|(a, b)| same_feature(a, b))
+        && (features.shared_with(&b.features)
+            || (features.len() == b.features.len() && features.iter().zip(&b.features).all(|(a, b)| same_feature(a, b))))
         && *marker == b.marker
         && *reserved_body_names == b.reserved_body_names
         && *first_box_picks == b.first_box_picks
-        && components.len() == b.components.len()
-        && components.iter().zip(&b.components).all(|(a, b)| same_eval_component(a, b))
+        && (components.shared_with(&b.components)
+            || (components.len() == b.components.len() && components.iter().zip(&b.components).all(|(a, b)| same_eval_component(a, b))))
         && *sheet == b.sheet
         && *plastic == b.plastic
         && *parts == b.parts
@@ -1529,13 +1542,21 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         shell_piece_order,
         kernel_piece_order,
         least_face_piece_order,
+        guessed_side_names,
+        numbered_piece_order,
         name_kept_by,
         section_face_order,
+        section_whole_sides,
+        continuous_pipe_seat,
         plate_face_history,
+        network_face_history,
         sheet_walls,
         closed_surface_models,
+        complex_unit_factors,
         pattern_names_in_order,
         pattern_names_by_place,
+        copy_places,
+        inactive_pattern_pieces: _, // Only used to settle names after rebuilding.
         made_component,
         link_faces,
         link_threads,
@@ -1571,13 +1592,20 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         && *shell_piece_order == b.shell_piece_order
         && *kernel_piece_order == b.kernel_piece_order
         && *least_face_piece_order == b.least_face_piece_order
+        && *guessed_side_names == b.guessed_side_names
+        && *numbered_piece_order == b.numbered_piece_order
         && *name_kept_by == b.name_kept_by
         && *section_face_order == b.section_face_order
+        && *section_whole_sides == b.section_whole_sides
+        && *continuous_pipe_seat == b.continuous_pipe_seat
         && *plate_face_history == b.plate_face_history
+        && *network_face_history == b.network_face_history
         && *sheet_walls == b.sheet_walls
         && *closed_surface_models == b.closed_surface_models
+        && *complex_unit_factors == b.complex_unit_factors
         && *pattern_names_in_order == b.pattern_names_in_order
         && *pattern_names_by_place == b.pattern_names_by_place
+        && *copy_places == b.copy_places
         && *made_component == b.made_component
         && *link_faces == b.link_faces
         && *link_threads == b.link_threads

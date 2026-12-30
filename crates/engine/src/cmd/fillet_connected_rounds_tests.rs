@@ -257,6 +257,69 @@ fn valid_volume(s: &mut Session, body: &str) -> f64 {
     run(s, "inspect.measure", json!({"bodies": [body]}))["bodies"][0]["volume_mm3"].as_f64().unwrap()
 }
 
+/// #40430. The two rim rounds leave a 4.5 mm upright between their mitres. The
+/// parallel sections in solidcore-ops' `upright_between_rims` give the same volume
+/// and area on either outline, with and without rounding that upright.
+#[test]
+fn rounding_the_upright_between_unequal_rims_matches_its_mirror() {
+    for sign in [1.0, -1.0] {
+        let mut s = Session::default();
+        let (x, y) = (50.0 * sign, 25.71150438746157);
+        let points = [[0.0, 0.0], [x, 0.0], [x, y], [30.64177772475912 * sign, y]];
+        run(&mut s, "sketch.create", json!({"plane":"XY", "name":"S"}));
+        run(&mut s, "sketch.line", json!({"points":points,"closed":true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch":"S","distance":12,"operation":"new","body_name":"P"}));
+        for (z, radius) in [(12.0, 5.0), (0.0, 2.5)] {
+            let edges = [
+                [25.0 * sign, 0.0, z],
+                [x, 12.855752193731, z],
+                [40.32088886238 * sign, 25.711504387462, z],
+                [15.32088886238 * sign, 12.855752193731, z],
+            ];
+            run(&mut s, "solid.fillet", json!({"body":"P","edges":edges,"radius":radius,"tangent_chain":false}));
+        }
+        let before = valid_volume(&mut s, "P");
+        assert!((before - 9862.91765538943).abs() < 1e-6, "{sign}: {before}");
+        let out = run(&mut s, "solid.fillet", json!({"body":"P","edges":[[x,y,4.75]],"radius":5,"tangent_chain":true}));
+        assert_eq!(out["picks"][0]["edge"], "F2:side:l2|F2:side:l3");
+        let after = valid_volume(&mut s, "P");
+        assert!((after - 9810.03575138295).abs() < 1e-6, "{sign}: {after}");
+        let area = run(&mut s, "inspect.measure", json!({}))["total"]["area_mm2"].as_f64().unwrap();
+        assert!((area - 2918.10614659325).abs() < 1e-6, "{sign}: {area}");
+    }
+}
+
+/// #43664. A 30 x 20 x 12 block with a 4 mm hole, its top rim rounded 5 and its bottom rim 2.5, and
+/// then its uprights rounded 5 one Fillet after another, each of which blends the earlier rounds
+/// again. The rims take what the closed form at solidcore-ops' `uprights_between_rims` gives, and
+/// every upright the same 52.881904 mm3 more, whichever comes first and however many stand already.
+#[test]
+fn uprights_between_unequal_rims_one_fillet_after_another() {
+    use std::f64::consts::PI;
+    let (k, t) = (1.0 - PI / 4.0, 5.0 / 3.0 - PI / 2.0);
+    let rims = |a: f64, b: f64| 12.0 * (600.0 - 4.0 * PI) - 100.0 * k * (a * a + b * b) + 4.0 * t * (a * a * a + b * b * b);
+    let zone = |r: f64| 25.0 * r - 10.0 * k * r * r + t * r * r * r;
+    let corner = k * (zone(5.0) + zone(2.5) + 25.0 * 4.5);
+    assert!((corner - 52.881904).abs() < 1e-6, "{corner}");
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner":[0,0,0],"length":30,"width":20,"height":12,"body_name":"P"}));
+    run(&mut s, "solid.cylinder", json!({"base":[15,10,-1],"radius":2,"height":14,"operation":"cut","targets":["P"]}));
+    for (z, radius) in [(12.0, 5.0), (0.0, 2.5)] {
+        let edges = [[15.0, 0.0, z], [30.0, 10.0, z], [15.0, 20.0, z], [0.0, 10.0, z]];
+        run(&mut s, "solid.fillet", json!({"body":"P","edges":edges,"radius":radius,"tangent_chain":false}));
+    }
+    let mut want = rims(5.0, 2.5);
+    let got = valid_volume(&mut s, "P");
+    assert!((got - want).abs() < 1e-6, "{got} against {want}");
+    for [x, y] in [[30, 20], [0, 0], [0, 20], [30, 0]] {
+        run(&mut s, "solid.fillet", json!({"body":"P","edges":[[x,y,4.75]],"radius":5,"tangent_chain":true}));
+        want -= corner;
+        let got = valid_volume(&mut s, "P");
+        assert!((got - want).abs() < 1e-6, "{x} {y}: {got} against {want}");
+    }
+}
+
 /// The equal-area G2 section has a 2 mm footprint but a minimum curvature radius
 /// about 1.2072 mm. The top loop's rolling ball cannot fit at r2; its refusal
 /// must retain that bound without offering it as a size that builds.
@@ -2227,6 +2290,45 @@ fn a_round_ending_on_a_pocket_wall_runs_on_across_the_pocket_through_the_command
     }
 }
 
+/// #41236: rounding a boss's foot with a blind cross hole opening on `+X` only must leave the
+/// `-X` side of the round whole and match fillet-first-then-hole (95790.41 mm^3 at 5 mm,
+/// 96106.24 mm^3 at 6 mm, 96933.32 mm^3 at 8 mm).
+#[test]
+fn boss_foot_round_with_blind_cross_hole_leaves_opposite_side_whole() {
+    for radius in [5.0_f64, 6.0, 8.0] {
+        // Reference: fillet first, then cut the blind cross hole.
+        let mut ref_s = Session::default();
+        run(
+            &mut ref_s,
+            "solid.cylinder",
+            json!({"base": [0.0, 0.0, 0.0], "axis": [0.0, 0.0, 1.0], "radius": 40, "height": 12, "operation": "new", "body_name": "Part"}),
+        );
+        run(
+            &mut ref_s,
+            "solid.cylinder",
+            json!({"base": [0.0, 0.0, 12.0], "axis": [0.0, 0.0, 1.0], "radius": 20, "height": 30, "operation": "join"}),
+        );
+        run(&mut ref_s, "solid.fillet", json!({"edges": [[-20.0, 0.0, 12.0]], "radius": radius}));
+        run(&mut ref_s, "solid.cylinder", json!({"base": [0.0, 0.0, 9.0], "axis": [1.0, 0.0, 0.0], "radius": 5.0, "height": 60, "operation": "cut"}));
+        let expected = valid_volume(&mut ref_s, "Part");
+
+        // Actual: cut the blind cross hole first, then fillet the boss's foot.
+        let mut s = Session::default();
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"base": [0.0, 0.0, 0.0], "axis": [0.0, 0.0, 1.0], "radius": 40, "height": 12, "operation": "new", "body_name": "Part"}),
+        );
+        run(&mut s, "solid.cylinder", json!({"base": [0.0, 0.0, 12.0], "axis": [0.0, 0.0, 1.0], "radius": 20, "height": 30, "operation": "join"}));
+        run(&mut s, "solid.cylinder", json!({"base": [0.0, 0.0, 9.0], "axis": [1.0, 0.0, 0.0], "radius": 5.0, "height": 60, "operation": "cut"}));
+        run(&mut s, "solid.fillet", json!({"edges": [[-20.0, 0.0, 12.0]], "radius": radius}));
+        let actual = valid_volume(&mut s, "Part");
+        assert!((actual - expected).abs() < 1e-4, "r={radius}: actual={actual} vs expected={expected}");
+        let measured = run(&mut s, "inspect.measure", json!({"bodies": ["Part"]}));
+        assert_eq!(measured["bodies"][0]["closed"], true, "r={radius}");
+    }
+}
+
 /// Refs #7235: adding a boss must not prevent rounding the untouched cylinder rim.
 #[test]
 fn cylinder_rim_round_with_a_boss_on_its_top() {
@@ -2507,8 +2609,8 @@ fn narrow_shoulder_round_commutes_with_through_holes() {
 /// The rail above, drilled before its rounds, saved by SolidCraft 0.69.0 (`solidcraft-cli run
 /// --save --allow-errors`): the rounds built at 1 mm and were then edited to 4 mm, which that
 /// release refused, so the file keeps the rail with its edges sharp. Opening shows it as saved.
-/// The rebuild now makes the rounds, says the body came out differently, and keeps the saved one;
-/// Undo shows it rounded, at the volume of the same rail rounded first and drilled after (the
+/// The rebuild now makes the rounds and shows the body rounded, which is said; Undo shows it as saved.
+/// It is at the volume of the same rail rounded first and drilled after (the
 /// rounds and the holes take the same material off in either order).
 #[test]
 fn narrow_shoulder_rounds_refused_by_0_69_0_build_when_opened() {
@@ -2521,10 +2623,10 @@ fn narrow_shoulder_rounds_refused_by_0_69_0_build_when_opened() {
     assert!(refused.as_deref().is_some_and(|e| e.contains("a contact line leaves the face it rolls on")), "{refused:?}");
     let saved = valid_volume(&mut s, "Rail");
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("Rail came out differently"), "{said}");
+    crate::tests::rebuilt_then_undone(&mut s, &said, "Rail");
     assert_eq!(error(&s), None, "the rounds build now");
-    assert!((valid_volume(&mut s, "Rail") - saved).abs() < 1e-6, "kept as saved");
-    run(&mut s, "edit.undo", json!({}));
+    assert!((valid_volume(&mut s, "Rail") - saved).abs() < 1e-6, "Undo: as saved");
+    run(&mut s, "edit.redo", json!({}));
     assert_eq!(error(&s), None);
     let rounded = valid_volume(&mut s, "Rail");
     let expected = valid_volume(&mut drilled_rail(false), "Rail");
@@ -2969,18 +3071,17 @@ fn total_volume(s: &mut Session) -> f64 {
 /// 0.3 mm round on the wall's rim up the tunnel's side and arch, which 0.69.0 refused ("the
 /// fillet is larger than the faces beside its edges allow"): along the sliver behind x = 0 the
 /// ball's contact crosses the seam between the side and the arch. Opened now, the round builds
-/// (each piece of the rim edge rolls over whole): the rebuild says the body came out differently,
-/// keeps it as saved, and Undo shows the rounded one, about 0.1176 mm3 smaller, with the round's
-/// two new faces.
+/// (each piece of the rim edge rolls over whole): the rebuild says so and shows the rounded body, about
+/// 0.1176 mm3 smaller, with the round's two new faces; Undo shows it as saved.
 #[test]
 fn a_rim_round_across_a_climbing_tunnel_seam_saved_by_0_69_0_now_builds() {
     let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
     run(&mut opened, "doc.open", json!({"path": fixture("tunnel-rim-round-0.69.0.sc")}));
     let saved = total_volume(&mut opened);
     let said = opened.settle_recheck(true).join(" ");
-    assert!(said.contains("Body1 came out differently") && said.contains("9 faces saved, 11 rebuilt"), "{said}");
-    assert!((total_volume(&mut opened) - saved).abs() < 1e-9, "kept as saved");
-    run(&mut opened, "edit.undo", json!({}));
+    crate::tests::rebuilt_then_undone(&mut opened, &said, "Body1");
+    assert!((total_volume(&mut opened) - saved).abs() < 1e-9, "Undo: as saved");
+    run(&mut opened, "edit.redo", json!({}));
     let round = opened.doc.features.iter().find(|f| f.name == "Rim round").map(|f| f.id).unwrap();
     assert!(opened.model.result(round).is_some_and(|r| r.error.is_none()));
     let state = opened.model.state();
