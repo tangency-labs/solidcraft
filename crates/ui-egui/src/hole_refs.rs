@@ -1177,13 +1177,22 @@ pub(crate) fn base_now(s: &Session, f: &solidcraft_engine::doc::Feature, frame: 
     }
     let edges: Vec<(Vec3, Option<&str>)> =
         references.iter().enumerate().map(|(k, r)| (apply_point(frame, r.edge.0), f.edge_names.get(k).map(String::as_str))).collect();
+    let scope = solidcraft_engine::doc::hole_reference::reference_scope(&st, f);
     let to = match (circle, distances.as_slice(), edges.first()) {
+        // The origin and the axes are no edges of the model: placed as the window places them.
+        _ if references.iter().any(|r| r.datum.is_some()) => {
+            let datums = datum_world(s, f.component, references);
+            datum_place(s, at, -axis, &shown(s, f, None, references), &f.edge_names, datums.as_ref(), &scope)
+        }
         // A circle's offset runs along its component's axes: in a turned one the world's differ.
         (Some(_), [x, y], Some(edge)) => {
             let turned = [Vec3::X, Vec3::Y, Vec3::Z].iter().any(|a| apply_vector(frame, *a).dist(*a) > 1e-9);
-            (!turned || (*x == 0.0 && *y == 0.0)).then(|| circle_frame(&st, at, -axis, *edge, false).ok()?.place([*x, *y]).ok()).flatten()
+            (!turned || (*x == 0.0 && *y == 0.0)).then(|| circle_frame_in(&st, at, -axis, *edge, false, &scope).ok()?.place([*x, *y]).ok()).flatten()
         }
-        _ => reference_frame(&st, at, -axis, &edges, false).ok().and_then(|found| found.place(at, &distances).ok()),
+        _ => {
+            let lines: Vec<LineRef> = edges.iter().map(|&(p, name)| LineRef::Edge(p, name)).collect();
+            reference_frame_in(&st, at, -axis, &lines, false, &scope).ok().and_then(|found| found.place(at, &distances).ok())
+        }
     };
     BASE_NOW.set(Some((std::sync::Arc::downgrade(&st), f.id, [at, axis], distances, to)));
     to
