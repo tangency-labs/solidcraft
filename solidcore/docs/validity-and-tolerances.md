@@ -502,7 +502,7 @@ The offset's loop close (`close_loop_gap` in `solidcore-offset`) is a measured
 growth of the same kind, listed here so it is not taken for a certified one. Where an offset
 face's loop is left open at a vertex, the vertex grows to twice
 an enclosed cover of the gap and of its distance from each face at it (`certified_gap_cover`), where
-that is at most 64 tolerances (so it closes gaps of up to about 32), and
+that is at most 64 tolerances, so that the vertex has 128 at most, and
 only where the grown ball reaches no other vertex or edge of the body (`ball_is_clear`); the copies
 of that vertex which the neighbouring offset faces hold until they are merged are told by the
 corner of the input body they come from, not by how near they lie. The gap
