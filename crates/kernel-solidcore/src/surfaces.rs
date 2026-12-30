@@ -8980,7 +8980,7 @@ mod tests {
             let joins = [vec![false; sides], (0..circle.len()).map(|i| i > 0).collect()];
             let shape = LoftShape { homogeneous_spacing: true, steady_halves: true, ..LoftShape::default() };
             let secs = [(Plane::XY, outline), (Plane::XY.offset(40.0), circle)];
-            let sheet = loft_sheet_shaped(&secs, &joins, &[], crate::RailFit::Scale, true, &shape).unwrap();
+            let (sheet, _) = loft_sheet_shaped(&secs, &joins, &[], crate::RailFit::Scale, true, &shape).unwrap();
             let built = |rigor| {
                 crate::with_rigor(rigor, || {
                     validating(Validation::EachFeature, || {
