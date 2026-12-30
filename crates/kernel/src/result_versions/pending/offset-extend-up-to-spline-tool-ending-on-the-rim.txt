@@ -1,1 +1,0 @@
-offset: a surface extended up to a spline face exactly as wide as the extension is not cut by it in another part (#42540)

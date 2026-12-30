@@ -4,6 +4,7 @@
 # `LENGTH_FIELDS_BLESS=1 cargo test -p solidcraft-engine every_length_and_point_field_is_listed` rewrites it.
 # How each family reads a bare number today: `bare_numbers_are_read_as_recorded` in the same file (#23215).
 annotation.zone.check .points[] Point3
+annotation.zone.save_check .points[] Point3
 appearance.assign .faces<FaceSpots>[] Point3
 appearance.assign .faces<FaceSpots>[].point Point3
 appearance.paste .faces<FaceSpots>[] Point3
@@ -643,6 +644,7 @@ inspect.socket_reach .edge Point3
 inspect.thickness .edge_margin LengthExpr
 inspect.thickness .max LengthExpr
 inspect.thickness .min LengthExpr
+inspect.value_at .at Point3
 joint.edit .offset LengthExpr
 joint.edit .offset_x LengthExpr
 joint.edit .offset_y LengthExpr
@@ -1185,6 +1187,7 @@ sketch.project .refs<ProjectRefs>[]<ProjectRef>.edge Point3
 sketch.project .refs<ProjectRefs>[]<ProjectRef>.face Point3
 sketch.project .refs<ProjectRefs>[]<ProjectRef>.vertex Point3
 sketch.project_to_surface .face Point3
+sketch.project_to_surface .faces<TargetFaces>[].face Point3
 sketch.rectangle.center .center<CornerOrSnap> Point2
 sketch.rectangle.center .center<CornerOrSnap>.on_edge Point3
 sketch.rectangle.center .center<CornerOrSnap>.vertex Point3
@@ -1580,6 +1583,7 @@ solid.revolve .to.plane<Plane>.origin<PointExpr3>.y LengthExpr
 solid.revolve .to.plane<Plane>.origin<PointExpr3>.z LengthExpr
 solid.revolve .to.plane<Plane>.origin<PointExpr3>[] LengthExpr
 solid.rib .depth LengthExpr
+solid.rib .end_offset LengthExpr
 solid.rib .fillet LengthExpr
 solid.rib .growth<RibGrowthParam><GeoRef>.edge Point3
 solid.rib .growth<RibGrowthParam><GeoRef>.face Point3
@@ -1590,6 +1594,7 @@ solid.rib .growth<RibGrowthParam><GeoRef>.plane<Plane>.origin<PointExpr3>.z Leng
 solid.rib .growth<RibGrowthParam><GeoRef>.plane<Plane>.origin<PointExpr3>[] LengthExpr
 solid.rib .growth<RibGrowthParam><GeoRef>.point Point3
 solid.rib .growth<RibGrowthParam><GeoRef>.vertex Point3
+solid.rib .start_offset LengthExpr
 solid.rib .thickness LengthExpr
 solid.scale .about<ScaleAboutParam><GeoRef>.edge Point3
 solid.scale .about<ScaleAboutParam><GeoRef>.face Point3
@@ -1601,6 +1606,7 @@ solid.scale .about<ScaleAboutParam><GeoRef>.plane<Plane>.origin<PointExpr3>[] Le
 solid.scale .about<ScaleAboutParam><GeoRef>.point Point3
 solid.scale .about<ScaleAboutParam><GeoRef>.vertex Point3
 solid.scale .origin Point3
+solid.scale .size<ScaleSize>[] LengthExpr
 solid.shell .faces<FaceRefs>[]<FaceRef> Point3
 solid.shell .faces<FaceRefs>[]<FaceRef>.point Point3
 solid.shell .thickness LengthExpr
@@ -1693,6 +1699,7 @@ solid.vertex_chamfer .distance2 LengthExpr
 solid.vertex_chamfer .distance3 LengthExpr
 solid.vertex_chamfer .vertices<VertexPoints>[] Point3
 solid.web .depth LengthExpr
+solid.web .end_offset LengthExpr
 solid.web .fillet LengthExpr
 solid.web .growth<RibGrowthParam><GeoRef>.edge Point3
 solid.web .growth<RibGrowthParam><GeoRef>.face Point3
@@ -1703,6 +1710,7 @@ solid.web .growth<RibGrowthParam><GeoRef>.plane<Plane>.origin<PointExpr3>.z Leng
 solid.web .growth<RibGrowthParam><GeoRef>.plane<Plane>.origin<PointExpr3>[] LengthExpr
 solid.web .growth<RibGrowthParam><GeoRef>.point Point3
 solid.web .growth<RibGrowthParam><GeoRef>.vertex Point3
+solid.web .start_offset LengthExpr
 solid.web .thickness LengthExpr
 solid.wedge .corner PointExpr3
 solid.wedge .corner<PointExpr3>.x LengthExpr
