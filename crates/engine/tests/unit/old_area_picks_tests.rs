@@ -60,8 +60,8 @@ fn saved_again(s: &Session) -> (tempfile::TempDir, PathBuf) {
 
 /// The sketch each feature before `id` last made, by name.
 fn sketch_of(s: &Session, id: u64) -> String {
-    let sketches = s.doc.features.iter().filter(|f| f.id < id && matches!(f.kind, solidcraft_doc::FeatureKind::Sketch { .. }));
-    sketches.last().unwrap().name.clone()
+    let mut sketches = s.doc.features.iter().filter(|f| f.id < id && matches!(f.kind, solidcraft_doc::FeatureKind::Sketch { .. }));
+    sketches.next_back().unwrap().name.clone()
 }
 
 /// 0.62.0 numbered areas of one size in another order. On main before, 15 of the 73 areas of the design
