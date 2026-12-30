@@ -262,8 +262,8 @@ pub fn start(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
     // A picked point must stay put even in another copy that shares this placement.
     if let Some(d) = &app.dialog {
         let Some(id) = path.last() else { return false };
-        let mut picked = d.inputs.iter().flat_map(|i| &i.items).filter_map(crate::dialogs_assembly::body_of);
-        if group.len() != 1 || picked.any(|name| body_path(app, name).contains(id)) {
+        let mut picked = d.inputs.iter().flat_map(|i| &i.items).filter_map(|sel| crate::dialogs_assembly::joint_pick_path(&app.session, sel));
+        if group.len() != 1 || picked.any(|path| path.contains(id)) {
             return false;
         }
     }

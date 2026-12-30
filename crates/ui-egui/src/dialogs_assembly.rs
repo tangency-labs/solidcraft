@@ -3907,6 +3907,27 @@ pub(crate) fn body_of(sel: &Sel) -> Option<&str> {
     }
 }
 
+/// The placement carrying a Joint pick. Browser origins keep the full path, including
+/// which copy of a subassembly was picked. A snap's occurrence alone loses that detail.
+pub(crate) fn joint_pick_path(s: &Session, pick: &Sel) -> Option<Vec<u64>> {
+    if let Some(body) = body_of(pick) {
+        return placement_of_body(s, body);
+    }
+    if let Sel::Plane { name, .. } | Sel::Axis { name, .. } | Sel::ConstructionPoint { name, .. } = pick
+        && let Some(datum) = solidcraft_engine::origins::datum(name)
+    {
+        return Some(datum.path);
+    }
+    if let Sel::ExternalSketchCurve { sketch, .. } = pick {
+        return s.doc.occurrence_path(feature_occurrence(s, *sketch)?);
+    }
+    let snap = snap_of(s, pick)?;
+    if let Some(path) = snap.param.get("path") {
+        return path.as_array()?.iter().map(Value::as_u64).collect();
+    }
+    s.doc.occurrence_path(snap.param.get("occurrence")?.as_u64()?)
+}
+
 /// Why the Joint dialog's picks, all in, make no joint: without it the preview and OK just go
 /// quiet, and no option seems to do anything (#1239). With it, the bodies Create Components from
 /// Bodies would part (none when that would not help). The usual case is every pick on one

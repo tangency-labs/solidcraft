@@ -173,6 +173,31 @@ fn clearing_a_joint_pick_lets_the_part_move_and_be_picked_again() {
 }
 
 #[test]
+fn a_joint_origin_plane_or_axis_holds_its_part_until_cleared() {
+    for item in ["XY", "Z"] {
+        let (mut h, _, free) = two_parts();
+        h.call("ui.camera", json!({"target": [38, 0, 0]}));
+        h.app.start("joint.create");
+        h.settle();
+        let name = solidcraft_engine::origins::key(&[free], item);
+        let pick = if item == "XY" { Sel::Plane { name, feature: None } } else { Sel::Axis { name, feature: None } };
+        h.app.dialog.as_mut().unwrap().pick(&h.app.session, pick.clone());
+        h.settle();
+        let (a, b) = (screen(&mut h, Vec3::new(25.0, 5.0, 10.0)), screen(&mut h, Vec3::new(25.0, 35.0, 10.0)));
+        press_and_move(&mut h, a, b, Default::default());
+        release(&mut h, b);
+        assert_eq!(origin(&h, &[free]), Vec3::ZERO);
+        assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, [pick]);
+
+        h.step(&json!({"click": {"handle": "dialog:clear:Component 1"}})).unwrap();
+        h.settle();
+        press_and_move(&mut h, a, b, Default::default());
+        release(&mut h, b);
+        assert!(origin(&h, &[free]).dist(Vec3::new(0.0, 30.0, 0.0)) < 0.5);
+    }
+}
+
+#[test]
 fn a_joint_pick_keeps_the_same_part_in_another_copy_in_place() {
     let (mut h, _, holder) = two_parts();
     run(&mut h, "component.activate", json!({"component": "Free"}));
