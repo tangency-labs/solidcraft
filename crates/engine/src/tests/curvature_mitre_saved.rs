@@ -89,6 +89,7 @@ fn curvature_rounds_that_meet_saved_by_0_69_0_reopen_as_the_same_solid() {
     {
         let want = rounded_bar(degrees, r);
         let mut opened = open(file);
+        assert!(opened.rechecking(), "{file}: the saved body is compared with a rebuild");
         let (saved, faces) = bar(&mut opened);
         assert!((saved[0] - want[0]).abs() < 1e-5 && faces == 6, "{file} as saved: {saved:?} against {want:?}, {faces} faces");
         // the area 0.69.0 saved, or the right one where the kernel measures the faces it reads itself
