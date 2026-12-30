@@ -3959,8 +3959,8 @@ mod imp {
             .collect::<Result<_>>()?;
         let how = RailLoft {
             fit: match fit {
-                crate::RailFit::Scale | crate::RailFit::LeaningWarp => SkinFit::Scale,
-                crate::RailFit::Stretch => SkinFit::Stretch,
+                crate::RailFit::Scale | crate::RailFit::LooseScale | crate::RailFit::LeaningWarp => SkinFit::Scale,
+                crate::RailFit::Stretch | crate::RailFit::LooseStretch => SkinFit::Stretch,
             },
             cap,
             ends,

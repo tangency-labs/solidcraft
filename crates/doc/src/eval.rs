@@ -29132,6 +29132,16 @@ pub(crate) fn loft_rail_fit(fit: crate::RailFit, leaning: bool, rails: usize) ->
     if leaning && rails > 2 { kernel::RailFit::LeaningWarp } else { kernel_rail_fit(fit) }
 }
 
+/// [`loft_rail_fit`] for a surface loft; `keep_ends` is its `rails_keep_ends`, which only one or
+/// two rails read.
+pub(crate) fn surface_loft_rail_fit(fit: crate::RailFit, leaning: bool, keep_ends: bool, rails: usize) -> kernel::RailFit {
+    match loft_rail_fit(fit, leaning, rails) {
+        kernel::RailFit::Scale if !keep_ends => kernel::RailFit::LooseScale,
+        kernel::RailFit::Stretch if !keep_ends => kernel::RailFit::LooseStretch,
+        fit => fit,
+    }
+}
+
 /// What `build` makes along the guide `rails` of a loft or sweep whose sections lie in `planes`.
 ///
 /// A rail's samples lie up to 0.01 mm off its curve between them, so a section drawn on the curve

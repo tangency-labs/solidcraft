@@ -1149,6 +1149,9 @@ pub struct SurfaceLoftParams {
     /// of the other, along the line the kept planes run along, by more than about a million
     /// times the distance between the section's two guided points across that line; rails
     /// that grow the section about a million times or more).
+    /// An open section's end that hardly moves between two sections (up to a quarter as far as
+    /// the longest of one or two rails runs between them) stays where the loft without rails has
+    /// it, unless a rail starts there, so sections that meet at their ends still do.
     #[serde(default)]
     pub rail_fit: Option<RailFitParam>,
     /// The walls follow this chain between closed planar sketch sections, as `solid.loft`'s

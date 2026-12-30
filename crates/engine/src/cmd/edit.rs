@@ -6045,7 +6045,8 @@ fn keep_rails_leaning_for_the_same_loft(before: &Feature, after: &mut Feature) -
 /// keeps the spacing it was made with, whatever a redefine changes, its sections and rails too, so
 /// an edit moves only what it changes. Making the loft again gives it the new spacing.
 /// The speeds its ends above g0 leave circles at (`measured_ends`, #38055) are kept the same way.
-/// So is which of two equally long curves it cuts (`steady_halves`, #38790).
+/// So is which of two equally long curves it cuts (`steady_halves`, #38790), and whether a rail
+/// leaves the ends its sections share in place (`rails_keep_ends`, #18246).
 pub(super) fn keep_loft_spacing(before: &FeatureKind, after: &mut FeatureKind) {
     match (before, after) {
         (FeatureKind::Loft { measured_spacing: spacing, measured_ends: ends, .. }, FeatureKind::Loft { measured_spacing, measured_ends, .. }) => {
@@ -6053,12 +6054,13 @@ pub(super) fn keep_loft_spacing(before: &FeatureKind, after: &mut FeatureKind) {
             *measured_ends = *ends;
         }
         (
-            FeatureKind::SurfaceLoft { measured_spacing: spacing, measured_ends: ends, steady_halves: steady, .. },
-            FeatureKind::SurfaceLoft { measured_spacing, measured_ends, steady_halves, .. },
+            FeatureKind::SurfaceLoft { measured_spacing: spacing, measured_ends: ends, steady_halves: steady, rails_keep_ends: keep, .. },
+            FeatureKind::SurfaceLoft { measured_spacing, measured_ends, steady_halves, rails_keep_ends, .. },
         ) => {
             *measured_spacing = *spacing;
             *measured_ends = *ends;
             *steady_halves = *steady;
+            *rails_keep_ends = *keep;
         }
         _ => {}
     }

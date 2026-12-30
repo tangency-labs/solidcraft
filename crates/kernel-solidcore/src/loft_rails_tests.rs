@@ -201,6 +201,73 @@ fn a_sheet_loft_of_lines_follows_its_rail() {
     assert!((m.bbox.max.x - 15.0).abs() < 1e-2 && (m.bbox.min.x + 15.0).abs() < 1e-2, "{:?}", m.bbox);
 }
 
+/// How far apart the ends of [`quarter_ball`]'s sections are.
+const APART: f64 = 0.01;
+
+/// A quarter ball, within [`APART`]: half circles of radius 10 below (from y = −10) and behind (to
+/// z = 10) that meet at x = ±10 but for that much, along the quarter circle between their middles.
+/// Each of `rails` runs on the ball from one place along x to another.
+fn quarter_ball(rails: &[[f64; 2]], fit: RailFit) -> crate::Body {
+    let half = |s: f64| vec![Seg2::Arc { center: Vec2::ZERO, radius: 10.0, start: PI, sweep: s * PI }];
+    let below = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Y };
+    let behind = Plane { origin: Vec3::new(0.0, 0.0, APART), x: Vec3::X, y: Vec3::Z };
+    let rails: Vec<_> = rails.iter().map(|ends| ball_rail(*ends)).collect();
+    loft_sheet_with_rails(&[(below, half(1.0)), (behind, half(-1.0))], &rails, fit).unwrap()
+}
+
+/// A rail of [`quarter_ball`].
+fn ball_rail([from, to]: [f64; 2]) -> Vec<Vec3> {
+    let on = |i: i32| {
+        let part = f64::from(i) / 60.0;
+        let (a, x) = (part * PI / 2.0, from + (to - from) * part);
+        let r = (100.0 - x * x).sqrt();
+        Vec3::new(x, -r * a.det_cos(), (r + APART) * a.det_sin())
+    };
+    (0..=60).map(on).collect()
+}
+
+/// The ends where open sections meet stay where they are along a rail (#18246): the ball's two
+/// poles are its widest points, and every point is 10 from its middle. Fitting to the rail about
+/// each station's own middle, as lofts saved before do, pushes them past both sections.
+#[test]
+fn a_rail_leaves_the_ends_its_sections_share_in_place() {
+    let middle: &[[f64; 2]] = &[[0.0, 0.0]];
+    for (rails, fit) in [
+        (middle, RailFit::Scale),
+        (middle, RailFit::Stretch),
+        (&[[-6.0, -6.0], [6.0, 6.0]], RailFit::Scale),
+        (&[[-6.0, -6.0], [6.0, 6.0]], RailFit::Stretch),
+    ] {
+        let b = quarter_ball(rails, fit);
+        let m = measure(&b).unwrap();
+        assert!((m.bbox.max.x - 10.0).abs() < 1e-3 && (m.bbox.min.x + 10.0).abs() < 1e-3, "{fit:?} {:?}", m.bbox);
+        assert!(close(m.area, 100.0 * PI, 2e-3), "{fit:?} area {} vs {}", m.area, 100.0 * PI);
+        for (i, j) in (1..12).flat_map(|i| (1..12).map(move |j| (i, j))) {
+            let (a, t) = (f64::from(i) * PI / 24.0, f64::from(j) * PI / 12.0);
+            let p = Vec3::new(10.0 * t.det_cos(), -10.0 * t.det_sin() * a.det_cos(), 10.0 * t.det_sin() * a.det_sin());
+            let d = off(&b, p);
+            assert!(d < 2.0 * APART, "{fit:?}: the ball is {d} mm off the sheet at {p:?}");
+        }
+    }
+    let m = measure(&quarter_ball(middle, RailFit::LooseScale)).unwrap();
+    assert!(m.bbox.max.x > 11.0 && m.bbox.min.x < -11.0, "as before: {:?}", m.bbox);
+}
+
+/// A rail that also runs along the line between the ends, as a wing tip's does where its outlines
+/// bend at different places (#18246): the loft follows it and doesn't lean out over its blunt ends.
+#[test]
+fn a_rail_running_along_the_loft_does_not_lean_it_over_its_ends() {
+    for ends in [[2.0, 6.0], [6.0, 2.0], [-5.0, 0.0]] {
+        for fit in [RailFit::Scale, RailFit::Stretch] {
+            let b = quarter_ball(&[ends], fit);
+            let m = measure(&b).unwrap();
+            assert!(m.bbox.max.x < 10.001 && m.bbox.min.x > -10.001, "{ends:?} {fit:?} {:?}", m.bbox);
+            let worst = ball_rail(ends).iter().map(|p| off(&b, *p)).fold(0.0, f64::max);
+            assert!(worst < 5e-3, "{ends:?} {fit:?}: the rail is {worst} mm off the sheet");
+        }
+    }
+}
+
 /// A section that is one straight line lies in every plane through it, so the plane of the
 /// sketch it was drawn in says nothing about the loft. Here the bow's line is drawn on XZ, the
 /// plane the keel rail lies in; the loft still follows both rails, from either end, and stays

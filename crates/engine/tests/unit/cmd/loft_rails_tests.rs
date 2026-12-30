@@ -565,6 +565,54 @@ fn a_rail_of_curves_from_two_sketches_shapes_a_loft_as_one_sketchs_rail_does() {
     assert!((measure(&s, "Backwards").volume - m.volume).abs() < 1e-6 * volume);
 }
 
+/// A wing's tip (#18246): its outline from above and its outline from behind nearly meet at both
+/// ends (half a millimetre apart), and a rail joins their middles. The tip ends where its outlines
+/// do; it ran about 1.7 mm past both. A loft saved before keeps its shape, through its edits too.
+#[test]
+fn a_railed_surface_loft_ends_where_its_outlines_meet() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"name": "Below", "plane": "XY"}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [-10, 0], "end": [10, 0], "through": [0, -10], "id": "c"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let behind = json!({"origin": [0, 0, 0.5], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]});
+    run(&mut s, "sketch.create", json!({"name": "Behind", "plane": behind}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [-10, 0], "end": [10, 0], "through": [0, 10], "id": "c"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let side = json!({"origin": [0, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]});
+    run(&mut s, "sketch.create", json!({"name": "Side", "plane": side}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [-10, 0], "end": [0, 10.5], "through": [-7, 7.35], "id": "rail"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let sections = json!([{"sketch": "Below", "curves": ["c"]}, {"sketch": "Behind", "curves": ["c"]}]);
+    let rails = json!([{"sketch": "Side", "curves": ["rail"]}]);
+    run(&mut s, "surface.loft", json!({"sections": sections, "rails": rails, "name": "Tip"}));
+    let reach = |s: &mut Session| {
+        let bbox = run(s, "inspect.measure", json!({}))["total"]["bbox"].clone();
+        let x = |end: &str| bbox[end][0].as_f64().unwrap();
+        x("max").max(-x("min"))
+    };
+    let new = reach(&mut s);
+    assert!((10.0..10.02).contains(&new), "{new}");
+    // As a version before saved it.
+    let mut doc = solidcraft_doc::Document::clone(&s.doc);
+    for f in &mut doc.features {
+        if let FeatureKind::SurfaceLoft { rails_keep_ends, .. } = &mut f.kind {
+            assert!(*rails_keep_ends, "a new loft has the mark");
+            *rails_keep_ends = false;
+        }
+    }
+    let json = doc.to_json();
+    assert!(!json.contains("rails_keep_ends"), "off, the mark is not in the file");
+    let mut old = Session::new(solidcraft_doc::Document::from_json(&json).unwrap());
+    let before = reach(&mut old);
+    assert!(before > 11.0, "{before}");
+    run(
+        &mut old,
+        "timeline.redefine",
+        json!({"feature": "Tip", "command": "surface.loft", "params": {"sections": sections, "rails": rails, "faced": false}}),
+    );
+    assert!(reach(&mut old) > 11.0, "an edit keeps the saved way");
+}
+
 /// A surface loft follows the same two-sketch rail (#15267) as the whole arc: area 2∫r dz.
 #[test]
 fn a_surface_loft_follows_a_rail_of_curves_from_two_sketches() {

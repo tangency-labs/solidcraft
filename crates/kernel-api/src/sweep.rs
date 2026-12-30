@@ -33,6 +33,13 @@ pub enum RailFit {
     /// the section. Only for lofts in designs saved then, to keep their shape. Three or more rails
     /// fix the size both ways; with fewer this is [`RailFit::Scale`].
     LeaningWarp,
+    /// [`RailFit::Scale`] for a loft along one or two rails as it was made before the ends its
+    /// sections share stayed in place: an open loft's stations then carry them off, past the
+    /// sections. Only for lofts in designs saved then, to keep their shape; elsewhere it is
+    /// [`RailFit::Scale`].
+    LooseScale,
+    /// [`RailFit::Stretch`], as [`RailFit::LooseScale`] is for [`RailFit::Scale`].
+    LooseStretch,
 }
 
 /// A rational Bézier span in space: 2 to 10 homogeneous control points `[x·w, y·w, z·w, w]`

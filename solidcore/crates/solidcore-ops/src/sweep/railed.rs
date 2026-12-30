@@ -354,6 +354,36 @@ pub fn warp_rail_station(
         .map_err(refused)
 }
 
+/// An open loft station's curves moved so that the point one guide rail guides lands on the rail
+/// and the station's two ends keep their places, without the station leaning out over them
+/// ([`solidcore::sweep::loft_rails::move_station_between_ends`]): `pairs` holds the guided point
+/// and the two ends in that order, each with where it goes, at wire parameters `gs`; the rest as
+/// for [`warp_rail_station`].
+///
+/// # Errors
+/// [`Error::Refused`] in the kernel's words: other than three pairs, and what
+/// [`warp_rail_station`] refuses.
+pub fn move_station_between_ends(
+    station: &[super::LoftCurve],
+    gs: &[f64],
+    pairs: &[([f64; 3], [f64; 3])],
+    normal: [f64; 3],
+    size: f64,
+    leaning: bool,
+) -> Result<Vec<super::LoftCurve>> {
+    let v = |p: [f64; 3]| Vec3::new(p[0], p[1], p[2]);
+    let pairs: Vec<(Vec3, Vec3)> = pairs.iter().map(|(p, q)| (v(*p), v(*q))).collect();
+    solidcore::sweep::loft_rails::move_station_between_ends(
+        station,
+        gs,
+        &pairs,
+        v(normal),
+        size,
+        leaning,
+    )
+    .map_err(refused)
+}
+
 /// A plane a railed loft's stations keep: a point of it and its unit normal
 /// ([`solidcore::sweep::loft_rails::side_planes::SidePlane`]).
 #[derive(Clone, Copy, Debug, PartialEq)]

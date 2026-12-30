@@ -4620,6 +4620,13 @@ pub enum FeatureKind {
         /// whatever an edit changes: only a loft made anew has it.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         steady_halves: bool,
+        /// Along one or two guide rails, the ends its open sections share stay where they are
+        /// (#18246), as in every surface loft made since. Off in a loft saved before: following
+        /// the rail carries them off, so it runs past its sections as it did then, and its shape
+        /// stays as it was (`format/pending/surface-loft-rails-keep-ends.rs`), whatever an edit
+        /// changes: only a loft made anew has it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        rails_keep_ends: bool,
     },
     /// The faces at `faces` copied out at a signed `distance` along their normals as a new
     /// surface body (0 copies them); `chain` takes each pick's whole smooth chain of faces;

@@ -114,12 +114,14 @@
 //! chord's own measure of that part (`turn_map`), which the map multiplies them by, so rails
 //! almost in line along the loft land on both. No recursion: the refinement is a loop.
 
+mod between_ends;
 pub mod centerline;
 mod fold;
 mod held;
 pub mod side_planes;
 mod warp;
 
+pub use between_ends::move_station_between_ends;
 pub use fold::{folds_back, span_normal, Fold};
 pub use held::{HeldSections, SectionPoints};
 use side_planes::{directions, kept_map, side_planes, SidePlane};

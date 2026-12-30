@@ -1498,6 +1498,7 @@ pub(super) fn eval(
             omit_construction,
             measured_ends,
             steady_halves,
+            rails_keep_ends,
         } => {
             // How its sections are spaced (#33625): a loft saved before keeps the spacing it had.
             let homogeneous_spacing = !*measured_spacing;
@@ -1664,7 +1665,7 @@ pub(super) fn eval(
                         kernel::SpaceLoftSection::Space(_) => None,
                     })
                     .collect();
-                let fit = crate::eval::loft_rail_fit(*rail_fit, *rails_leaning, rails.len());
+                let fit = crate::eval::surface_loft_rail_fit(*rail_fit, *rails_leaning, *rails_keep_ends, rails.len());
                 let made = crate::eval::along_rails(doc, st, rails, f.component, start, &planes, |rails| {
                     // The pieces of one drawn curve are one curve for the loft (#17014).
                     Ok(if *faced {
@@ -1752,7 +1753,7 @@ pub(super) fn eval(
                 // The rails run from the end at the first section.
                 let start = secs.first().and_then(|(p, c)| c.first().map(|seg| p.to_world(seg.start()))).unwrap_or_default();
                 let planes: Vec<_> = secs.iter().map(|(p, _)| crate::eval::rail_plane(p)).collect();
-                let fit = crate::eval::loft_rail_fit(*rail_fit, *rails_leaning, rails.len());
+                let fit = crate::eval::surface_loft_rail_fit(*rail_fit, *rails_leaning, *rails_keep_ends, rails.len());
                 let shaped: Vec<super::loft_shape::ShapeSection> =
                     sketches.iter().zip(&secs).map(|(ss, (_, chain))| super::loft_shape::ShapeSection { ss, segs: chain.as_slice() }).collect();
                 let shape = kernel::LoftShape {
