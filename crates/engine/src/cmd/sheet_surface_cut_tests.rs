@@ -708,9 +708,11 @@ fn a_hole_at_a_slant_is_cut_from_the_flat_as_its_shadow() {
     run(&mut s, "solid.cylinder", json!({"radius": r, "height": 20, "base": base, "axis": axis, "operation": "cut"}));
     let hole = PI * r * r / tilt.det_cos() + 2.0 * r * T * tilt.det_tan();
     let want = (100.0 * 60.0 - hole) * T;
-    // The outline is at least as long as the drill is round. The ellipses' hull is 18 mm³ more
-    // than one ellipse, thousands of times the slack.
-    assert!((exact_volume(&s) - want).abs() < outline_slack(2.0 * PI * r), "{} vs {want}", exact_volume(&s));
+    // The outline runs once round the ellipse, `long` by `r` (Ramanujan), and twice along what the
+    // two ellipses stand apart. Their hull is 18 mm³ more than one ellipse, 3,000 times the slack.
+    let long = r / tilt.det_cos();
+    let round = PI * (3.0 * (long + r) - ((3.0 * long + r) * (long + 3.0 * r)).sqrt()) + 2.0 * T * tilt.det_tan();
+    assert!((exact_volume(&s) - want).abs() < outline_slack(round), "{} vs {want}", exact_volume(&s));
     // A drill of radius 2 at the same slant, by the same two terms.
     let mut s = plate();
     let r = 2.0;
