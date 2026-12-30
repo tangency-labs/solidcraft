@@ -30,6 +30,7 @@ fn kept(text: &str) -> ImportRecords {
             copy_of: None,
             mesh: None,
             unchecked_faces: Vec::new(),
+            own_form: None,
         })
         .collect();
     let tree = vec![StepNode {
@@ -577,6 +578,7 @@ fn shared_records_wire_compatible_and_ptr_eq_short_circuit() {
         copy_of: None,
         sheet: false,
         unchecked_faces: Vec::new(),
+        own_form: None,
     };
     let nan_raw = ImportRecords::new(vec![nan_body], Vec::new(), Vec::new(), String::new());
     let nan_a = SharedRecords::new(nan_raw.clone());
@@ -625,6 +627,7 @@ fn streaming_digest_matches_serialized_text_key_and_sha256_bit_for_bit() {
         copy_of: None,
         sheet: false,
         unchecked_faces: Vec::new(),
+        own_form: None,
     };
     records.bodies.push(copy);
     records.bodies.push(mesh);
@@ -876,6 +879,7 @@ fn parallel_records_import_matches_serial_and_respects_cancellation() {
             copy_of: Some(orig_index),
             mesh: None,
             unchecked_faces: Vec::new(),
+            own_form: None,
         });
         indices.push(copy_index);
     }
@@ -961,6 +965,7 @@ fn old_records_from_bodies(entries: &[super::NativeRecordBody<'_>]) -> (Vec<Reco
             copy_of: None,
             sheet,
             unchecked_faces: unchecked,
+            own_form: None,
         });
         made.push(body);
     }
