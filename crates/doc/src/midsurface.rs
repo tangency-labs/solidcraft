@@ -2074,6 +2074,29 @@ fn patched_area(wall: &Pair, patches: &[&Pair], sag: f64, slack: f64) -> Option<
     Some(cover.iter().map(|r| r.area()).sum())
 }
 
+/// The share of a flat pair that thinner walls on one of its faces cover together for the pair to
+/// be taken as one across a hollow, whose walls they are: half. Under that (the skin over a small
+/// void in a plate), which of them the part is made of is a decision.
+const HOLLOW_SHARE: f64 = 0.5;
+
+/// The area (mm²) where flat pair `wall` hides a hollow from `across`, a thicker flat pair on one of
+/// its faces that it shares a region with: going in from that face, the wall ends before the other
+/// face of `across` is reached. A pocket open on that side is no hollow: `across` is filled over
+/// there, and its other face is not. `None` where there is none, or it cannot be read.
+fn hollow_behind(wall: &Pair, across: &Pair, tol: f64, sag: f64, slack: f64) -> Option<f64> {
+    let flat = |p: &Pair| p.draft == 0.0 && p.round.is_none();
+    let blocked = wall.marks.iter().any(|(mark, _)| matches!(mark, Mark::FaceBlock(_) | Mark::EdgeBlock(_)));
+    if !flat(wall) || !flat(across) || blocked || wall.thickness >= across.thickness - tol {
+        return None;
+    }
+    let mut on = planar_regions_boolean(&in_frame(wall, &across.frame, sag)?, &across.shared, BoolOp::Intersect, slack).ok()?;
+    if !on.is_empty() && !across.filled.is_empty() {
+        on = planar_regions_boolean(&on, &across.filled, BoolOp::Cut, slack).ok()?;
+    }
+    let area: f64 = on.iter().map(|r| r.area()).sum();
+    (area > 0.0).then_some(area)
+}
+
 /// Pairs that share a face are fine when they cover different parts of it (a flange split by its
 /// web); they compete when what they share overlaps (a stepped wall): that is a decision. Regions
 /// with curved edges are compared on chords; an overlap no wider than the two regions' readings
@@ -2081,6 +2104,10 @@ fn patched_area(wall: &Pair, patches: &[&Pair], sag: f64, slack: f64) -> Option<
 ///
 /// A flat pair whose only competitors are patches on it ([`patch_on`]), together standing on no
 /// more than [`PATCH_SHARE`] of it ([`patched_area`]), is not left for a decision: the patches are.
+///
+/// Nor are walls round a hollow left for one because of the pair straight across it (a square
+/// tube's outer faces, #44385): that pair does not compete with the walls on one of its faces that
+/// hide the hollow ([`hollow_behind`]) over [`HOLLOW_SHARE`] of it or more. The pair itself is.
 /// Returns each such pair with its patches.
 fn rivalries(pairs: &mut [Pair], tol: f64) -> Result<Vec<(usize, Vec<usize>)>> {
     let slack = tol.clamp(1e-9, 1e-4);
@@ -2125,6 +2152,9 @@ fn rivalries(pairs: &mut [Pair], tol: f64) -> Result<Vec<(usize, Vec<usize>)>> {
     checks.sort_unstable();
     // For each pair, the competitors that are patches on it.
     let mut patches: Vec<Vec<usize>> = vec![Vec::new(); pairs.len()];
+    // For each pair and each of its faces, the walls there that hide a hollow from it: the wall, the
+    // area, and the note the wall got.
+    let mut hollows: std::collections::BTreeMap<(usize, usize), Vec<(usize, f64, String)>> = std::collections::BTreeMap::new();
     for (i, j) in checks {
         let (Some(p), Some(r)) = (pairs.get(i), pairs.get(j)) else { continue };
         // A sliver no wider than how far the two regions' readings can stand apart is where the
@@ -2188,11 +2218,29 @@ fn rivalries(pairs: &mut [Pair], tol: f64) -> Result<Vec<(usize, Vec<usize>)>> {
             Err(e) => format!("could not be compared with the pair of faces {other:?} ({e}); choose which to build"),
         };
         let back = note.replace(&format!("{other:?}"), &format!("{:?}", p.faces));
+        for (wall, across, said) in [(i, j, &note), (j, i, &back)] {
+            let (Some(w), Some(a)) = (pairs.get(wall), pairs.get(across)) else { continue };
+            if let Some(area) = hollow_behind(w, a, tol, finer, slack)
+                && let Some(face) = w.faces.into_iter().find(|f| a.faces.contains(f))
+            {
+                hollows.entry((across, face)).or_default().push((wall, area, said.clone()));
+            }
+        }
         if let Some(slot) = rivalry.get_mut(i) {
             slot.push(note);
         }
         if let Some(slot) = rivalry.get_mut(j) {
             slot.push(back);
+        }
+    }
+    for ((across, _), round_it) in hollows {
+        let hidden: f64 = round_it.iter().map(|(_, area, _)| area).sum();
+        if pairs.get(across).is_some_and(|p| hidden >= p.overlap_area * HOLLOW_SHARE * (1.0 - 1e-6)) {
+            for (wall, _, said) in round_it {
+                if let Some(notes) = rivalry.get_mut(wall) {
+                    notes.retain(|n| *n != said);
+                }
+            }
         }
     }
     let mut walls = Vec::new();
