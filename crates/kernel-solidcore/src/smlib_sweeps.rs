@@ -1396,7 +1396,17 @@ mod imp {
         }
         let (runs, closing_corner) = smooth_runs(path)?;
         if runs.len() > 1 || (!translate && closing_corner) {
-            return mitred(plane, pieces, path, &runs, translate);
+            let made = mitred(plane, pieces, path, &runs, translate);
+            if runs.len() == 1
+                && matches!(made, Err(KernelError::Wrapper { .. } | KernelError::Failed(_)))
+                && let Some((plane, path)) = begun_beside_its_corner(plane, path)
+            {
+                return match mitred(&plane, pieces, &path, &smooth_runs(&path)?.0, false) {
+                    Err(e) if !matches!(e, KernelError::Stopped(_)) => made,
+                    beside => beside,
+                };
+            }
+            return made;
         }
         let (brep, [_, middle, last]) = swept_open(plane, pieces, path, translate)?;
         let body = body_of(brep, "sweep")?;
@@ -1413,6 +1423,27 @@ mod imp {
             _ => roles(&body, plane, Some(&placed(plane, &last)), &seeds(plane, pieces, |q| q), &inside, false)?,
         };
         with_history(body, &roles, pieces)
+    }
+
+    /// The closed `path`, smooth but for the corner it starts at, begun instead at the joint
+    /// furthest from that corner along it, and the profile on `plane` carried there. Its one run
+    /// is mitred at both ends at once, which SMLib can fail on where the profile stands inside the
+    /// corner; begun here, the corner lies between two runs and each is mitred at one end. None
+    /// where a segment before every joint is neither a line nor an arc, whose motion
+    /// [`carried_along`] doesn't give.
+    fn begun_beside_its_corner(plane: &Plane, path: &[crate::PathSeg]) -> Option<(Plane, Vec<crate::PathSeg>)> {
+        let total: f64 = path.iter().map(seg_len).sum();
+        let mut furthest: Option<(f64, Plane, Vec<crate::PathSeg>)> = None;
+        for k in 1..path.len() {
+            let Some((before, after)) = path.split_at_checked(k) else { break };
+            let along: f64 = before.iter().map(seg_len).sum();
+            let Some(motion) = carried_along(before, along) else { break };
+            let away = along.min(total - along);
+            if furthest.as_ref().is_none_or(|f| away > f.0) {
+                furthest = Some((away, placed(plane, &motion), after.iter().chain(before).copied().collect()));
+            }
+        }
+        furthest.map(|(_, plane, path)| (plane, path))
     }
 
     /// [`crate::sweep_path::crossing_check`] with `turning` of the profile on `plane`, already where the
