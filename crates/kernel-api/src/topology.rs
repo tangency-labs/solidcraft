@@ -117,6 +117,19 @@ pub struct Topology {
     pub face_shells: usize,
     /// What each shell holds, each shell once ([`BodyTopology::shells`]).
     pub shell_members: Vec<TopoShell>,
+    /// Each region, the infinite one first: its shells (positions in `shell_members`) and
+    /// whether it is a void. A region's first shell is its outer one
+    /// ([`BodyTopology::open_face_shells`]).
+    pub regions: Vec<TopoRegion>,
+}
+
+/// A region of a body in canonical indices ([`Topology::regions`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TopoRegion {
+    /// Its shells, positions in [`Topology::shell_members`], in stored order.
+    pub shells: Vec<u32>,
+    /// Whether it is a void (no material).
+    pub void: bool,
 }
 
 /// What one shell holds, in canonical indices ([`BodyTopology::shells`]).
@@ -305,17 +318,21 @@ pub fn canonical(t: &HeldTopology) -> Result<(Topology, Numbering), TopologyErro
     // Each shell once: one shell bounds the regions on both its sides, so it is listed in each,
     // and is told by the least face, edge or vertex id it holds, whatever order each listing
     // gives them in (a face, an edge or a vertex belongs to one shell).
-    let mut shells = std::collections::HashSet::new();
-    let mut shell_members = Vec::new();
-    for s in t.regions.iter().flat_map(|r| &r.shells) {
-        let key: (u8, Option<u64>) = match s {
+    let shell_key = |s: &HeldShell| -> (u8, Option<u64>) {
+        match s {
             HeldShell::Faces { faces, wires } => (0, faces.iter().map(|f| f.0).min().or_else(|| wires.iter().copied().min())),
             HeldShell::Wire { edges } => (1, edges.iter().copied().min()),
             HeldShell::Vertex { vertex } => (2, Some(*vertex)),
-        };
-        if !shells.insert(key) {
+        }
+    };
+    let mut shells = std::collections::HashMap::new();
+    let mut shell_members = Vec::new();
+    for s in t.regions.iter().flat_map(|r| &r.shells) {
+        let key = shell_key(s);
+        if shells.contains_key(&key) {
             continue;
         }
+        shells.insert(key, u32::try_from(shells.len()).map_err(|_| bad("more shells than 32 bits number"))?);
         let edge = |e: &u64| edge_order.index(*e, "edge");
         shell_members.push(match s {
             HeldShell::Faces { faces, wires } => TopoShell::Faces {
@@ -332,8 +349,17 @@ pub fn canonical(t: &HeldTopology) -> Result<(Topology, Numbering), TopologyErro
         vertices: vertex_order.walked.len(),
         material_regions: t.regions.iter().skip(1).filter(|r| !r.void).count(),
         shells: shells.len(),
-        face_shells: shells.iter().filter(|(kind, _)| *kind == 0).count(),
+        face_shells: shells.keys().filter(|(kind, _)| *kind == 0).count(),
         shell_members,
+        regions: t
+            .regions
+            .iter()
+            .map(|r| {
+                let shells =
+                    r.shells.iter().map(|s| shells.get(&shell_key(s)).copied().ok_or_else(|| bad("a shell lost"))).collect::<Result<_, _>>()?;
+                Ok(TopoRegion { shells, void: r.void })
+            })
+            .collect::<Result<_, TopologyError>>()?,
     };
     for e in &edge_order.walked {
         let held = edges.get(e).ok_or_else(|| bad("an edge lost"))?;
@@ -446,6 +472,14 @@ impl<'a> BodyTopology<'a> {
         }
     }
 
+    /// All regions in the topology, including the infinite region and any bounded voids.
+    pub fn region_count(self) -> usize {
+        match self {
+            BodyTopology::Record(r) => r.regions.len(),
+            BodyTopology::Held(t) => t.regions.len(),
+        }
+    }
+
     /// How many bounded material regions (lumps): regions past the infinite one that are not
     /// voids.
     pub fn material_region_count(self) -> usize {
@@ -479,6 +513,83 @@ impl<'a> BodyTopology<'a> {
             BodyTopology::Record(r) => r.shells.iter().map(record_shell).collect(),
             BodyTopology::Held(t) => t.shell_members.clone(),
         }
+    }
+
+    /// Each region, the infinite one first: its shells (positions as in [`BodyTopology::shells`])
+    /// and whether it is a void.
+    pub fn regions(self) -> Vec<TopoRegion> {
+        match self {
+            BodyTopology::Record(r) => r.regions.iter().map(|region| TopoRegion { shells: region.shells.clone(), void: region.void }).collect(),
+            BodyTopology::Held(t) => t.regions.clone(),
+        }
+    }
+
+    /// The shells of faces that are not closed: each the first shell of no region past the
+    /// infinite one (positions as in [`BodyTopology::shells`]). A body's validity names them.
+    pub fn open_face_shells(self) -> Vec<usize> {
+        let (first, faces): (Vec<u32>, Vec<bool>) = match self {
+            BodyTopology::Record(r) => (
+                r.regions.iter().skip(1).filter_map(|region| region.shells.first().copied()).collect(),
+                r.shells.iter().map(|s| matches!(s, brep::Shell::Faces { .. })).collect(),
+            ),
+            BodyTopology::Held(t) => (
+                t.regions.iter().skip(1).filter_map(|region| region.shells.first().copied()).collect(),
+                t.shell_members.iter().map(|s| matches!(s, TopoShell::Faces { .. })).collect(),
+            ),
+        };
+        faces.into_iter().enumerate().filter(|&(i, face)| face && !u32::try_from(i).is_ok_and(|i| first.contains(&i))).map(|(i, _)| i).collect()
+    }
+
+    /// Faces of each bounded material region, in the order used by [`crate::HeldBody::parts`].
+    /// Walk every shell of the region in stored order, including those around its voids.
+    /// A region with no faces still has a place in the result.
+    pub fn material_region_faces(self) -> Vec<Vec<u32>> {
+        let faces_of = |shells: &[u32]| {
+            let mut out = Vec::new();
+            for &s in shells {
+                match self {
+                    BodyTopology::Record(r) => {
+                        if let Some(brep::Shell::Faces { faces, .. }) = r.shells.get(s as usize) {
+                            out.extend(faces.iter().map(|f| f.face));
+                        }
+                    }
+                    BodyTopology::Held(t) => {
+                        if let Some(TopoShell::Faces { faces, .. }) = t.shell_members.get(s as usize) {
+                            out.extend(faces.iter().map(|&(face, _)| face));
+                        }
+                    }
+                }
+            }
+            out
+        };
+        match self {
+            BodyTopology::Record(r) => r.regions.iter().skip(1).filter(|r| !r.void).map(|r| faces_of(&r.shells)).collect(),
+            BodyTopology::Held(t) => t.regions.iter().skip(1).filter(|r| !r.void).map(|r| faces_of(&r.shells)).collect(),
+        }
+    }
+
+    /// The faces round each closed void of the body: those of the outer shell of each bounded
+    /// region that is empty space.
+    pub fn void_faces(self) -> Vec<Vec<u32>> {
+        let outer: Vec<u32> = match self {
+            BodyTopology::Record(r) => {
+                r.regions.iter().skip(1).filter(|region| region.void).filter_map(|region| region.shells.first().copied()).collect()
+            }
+            BodyTopology::Held(t) => {
+                t.regions.iter().skip(1).filter(|region| region.void).filter_map(|region| region.shells.first().copied()).collect()
+            }
+        };
+        if outer.is_empty() {
+            return Vec::new();
+        }
+        let shells = self.shells();
+        outer
+            .into_iter()
+            .filter_map(|i| match shells.get(usize::try_from(i).ok()?)? {
+                TopoShell::Faces { faces, .. } => Some(faces.iter().map(|&(face, _)| face).collect()),
+                TopoShell::Wire { .. } | TopoShell::Vertex { .. } => None,
+            })
+            .collect()
     }
 
     /// How many places round the faces' loops there are, over every face: each edge of an edge
@@ -545,6 +656,34 @@ impl<'a> BodyTopology<'a> {
                     .collect(),
             ),
         }
+    }
+
+    /// As [`Self::face_loops`], but check both limits before copying any part of the face.
+    /// The use limit is shared by all edge loops. A vertex loop only counts towards the loop limit.
+    pub fn face_loops_bounded(self, f: usize, max_loops: usize, max_uses: usize) -> Option<Vec<TopoLoop>> {
+        match self {
+            BodyTopology::Record(r) => {
+                let loops = &r.faces.get(f)?.loops;
+                if loops.len() > max_loops {
+                    return None;
+                }
+                loops.iter().try_fold(max_uses, |left, wire| match wire {
+                    brep::Loop::Edges { edges } => left.checked_sub(edges.len()),
+                    brep::Loop::Vertex { .. } => Some(left),
+                })?;
+            }
+            BodyTopology::Held(t) => {
+                let loops = t.faces.get(f)?;
+                if loops.len() > max_loops {
+                    return None;
+                }
+                loops.iter().try_fold(max_uses, |left, wire| match wire {
+                    TopoLoop::Edges(edges) => left.checked_sub(edges.len()),
+                    TopoLoop::Vertex(_) => Some(left),
+                })?;
+            }
+        }
+        self.face_loops(f)
     }
 
     /// Face `f`'s loops in stored order, a loop of one vertex included. `None` past the faces.
@@ -661,6 +800,7 @@ pub fn record_topology(r: &Brep) -> Topology {
         shells: r.shells.len(),
         face_shells: r.shells.iter().filter(|s| matches!(s, brep::Shell::Faces { .. })).count(),
         shell_members: r.shells.iter().map(record_shell).collect(),
+        regions: BodyTopology::Record(r).regions(),
     }
 }
 
@@ -676,6 +816,35 @@ fn record_shell(s: &brep::Shell) -> TopoShell {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A solid (outer shell of face 0) with a closed void (shell of faces 1 and 2) and a second
+    /// solid inside that void (face 3): only the void's own shell is round it.
+    #[test]
+    fn a_void_has_the_faces_of_its_outer_shell() {
+        let shell = |faces: &[u32]| TopoShell::Faces { faces: faces.iter().map(|&f| (f, true)).collect(), wires: Vec::new() };
+        let region = |shells: &[u32], void| TopoRegion { shells: shells.to_vec(), void };
+        let t = Topology {
+            shell_members: vec![shell(&[0]), shell(&[1, 2]), shell(&[3])],
+            regions: vec![region(&[0], false), region(&[0, 1], false), region(&[1, 2], true), region(&[2], false)],
+            ..Topology::default()
+        };
+        assert_eq!(BodyTopology::Held(&t).void_faces(), vec![vec![1, 2]]);
+        assert_eq!(BodyTopology::Held(&t).material_region_faces(), vec![vec![0, 1, 2], vec![3]]);
+    }
+
+    #[test]
+    fn a_region_without_faces_keeps_its_place_among_the_material_regions() {
+        let t = Topology {
+            shell_members: vec![
+                TopoShell::Vertex { vertex: 0 },
+                TopoShell::Wire { edges: vec![0] },
+                TopoShell::Faces { faces: vec![(3, false), (1, true)], wires: vec![] },
+            ],
+            regions: vec![TopoRegion::default(), TopoRegion { shells: vec![0, 1], void: false }, TopoRegion { shells: vec![2], void: false }],
+            ..Topology::default()
+        };
+        assert_eq!(BodyTopology::Held(&t).material_region_faces(), vec![vec![], vec![3, 1]]);
+    }
 
     /// One triangular face in a kernel's own ids, listed out of order: numbered as the walk first
     /// meets each (the face, its loop's edges in order, each edge's start then end).
@@ -707,6 +876,7 @@ mod tests {
                 shells: 1,
                 face_shells: 1,
                 shell_members: vec![TopoShell::Faces { faces: vec![(0, true)], wires: Vec::new() }],
+                regions: vec![TopoRegion { shells: vec![0], void: false }],
             }
         );
         let held = BodyTopology::Held(&topology);

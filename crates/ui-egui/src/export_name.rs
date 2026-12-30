@@ -8,95 +8,8 @@
 use std::collections::BTreeSet;
 
 use solidcraft_engine::doc::metadata::{Owner, keys};
-use solidcraft_engine::doc::{BrowserGroup, FeatureKind, MAX_GROUP_NESTING, Metadata};
-
-/// Placeholder name for the design's name.
-const DESIGN: &str = "design";
-/// Placeholder name for the exported body's name.
-const BODY: &str = "body";
-/// Placeholder name for the explicitly exported component.
-const COMPONENT: &str = "component";
-/// Placeholder name for the name, without extension, of the file the export was imported from.
-const SOURCE: &str = "source";
-
-/// Longest name offered, in characters.
-const MAX_CHARS: usize = 200;
-/// Longest name offered, in UTF-8 bytes: common file systems (ext4, APFS, NTFS's UTF-16 aside)
-/// allow 255 bytes for a file name, and this leaves room for the extension an export adds.
-const MAX_BYTES: usize = 240;
-
-/// Windows device names: a file named after one, with any extension (`CON.step`), can't be made.
-const WINDOWS_DEVICES: &[&str] = &[
-    "AUX", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "CON", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7",
-    "LPT8", "LPT9", "NUL", "PRN",
-];
-
-/// What the placeholders of a template stand for in one export.
-pub(crate) struct Names<'a> {
-    pub design: &'a str,
-    /// The exported body (the first one when an export holds several; `None` when the design has
-    /// no body, and `{body}` then reads as the design's name).
-    pub body: Option<&'a str>,
-    /// The explicitly exported component, or the usual export name.
-    pub component: Option<&'a str>,
-    /// The name, without extension, of the file the exported body was imported from (else the
-    /// design's first import); `None` when nothing was imported, and `{source}` then reads as the
-    /// design's name.
-    pub source: Option<&'a str>,
-    /// The design's properties (File › Design Properties); one that is not set reads as empty.
-    pub metadata: &'a Metadata,
-}
-
-impl Names<'_> {
-    /// The value of placeholder `name`, or `None` when it is no placeholder.
-    fn value(&self, name: &str) -> Option<&str> {
-        match name {
-            DESIGN => Some(self.design),
-            BODY => Some(self.body.unwrap_or(self.design)),
-            COMPONENT => Some(self.component.unwrap_or(self.design)),
-            SOURCE => Some(self.source.unwrap_or(self.design)),
-            _ => keys(Owner::Design).find(|k| k.name == name).map(|k| self.metadata.text(k.name).unwrap_or_default()),
-        }
-    }
-}
-
-/// The file name, without extension, offered for an export. `legacy` is the name offered with an
-/// empty template, or when the template leaves nothing usable as a file name.
-pub(crate) fn stem(template: &str, names: &Names, legacy: &str) -> String {
-    if template.trim().is_empty() {
-        return legacy.to_string();
-    }
-    let named = fill(template, names);
-    let mut safe = String::new();
-    for c in named.chars().map(|c| if forbidden(c) { '_' } else { c }).take(MAX_CHARS) {
-        if safe.len() + c.len_utf8() > MAX_BYTES {
-            break;
-        }
-        safe.push(c);
-    }
-    // Windows drops trailing dots and spaces; leading ones hide the file or read as a mistake.
-    let safe = safe.trim_matches(|c: char| c.is_whitespace() || c == '.');
-    if safe.chars().all(|c| c == '_') {
-        legacy.to_string()
-    } else if is_windows_device(safe) {
-        // The `_` in front counts too: the name stays within the byte limit, cut between characters.
-        let mut cut = safe.len().min(MAX_BYTES - 1);
-        while !safe.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        let kept = safe.get(..cut).unwrap_or_default().trim_end_matches(|c: char| c.is_whitespace() || c == '.');
-        format!("_{kept}")
-    } else {
-        safe.to_string()
-    }
-}
-
-/// Whether Windows reserves `name` for a device: its part before the first dot, without trailing
-/// spaces, is one of [`WINDOWS_DEVICES`] in any case (`con`, `NUL.tar`, `Com1 .x`).
-fn is_windows_device(name: &str) -> bool {
-    let base = name.split('.').next().unwrap_or_default().trim_end();
-    WINDOWS_DEVICES.iter().any(|device| device.eq_ignore_ascii_case(base))
-}
+use solidcraft_engine::doc::{BrowserGroup, FeatureKind, MAX_GROUP_NESTING};
+use solidcraft_engine::export_name::{BODY, COMPONENT, DESIGN, Names, SOURCE, stem};
 
 /// The default for an export of `bodies`: when they are exactly the bodies of one browser
 /// group, its name (#26224). Otherwise use the design name when the selection holds
@@ -208,32 +121,6 @@ pub(crate) fn sent(app: &crate::SolveApp, body: Option<&str>) -> Option<String> 
     (!name.is_empty()).then_some(name)
 }
 
-/// `template` with each `{placeholder}` replaced, in one pass: a value that holds braces itself
-/// (a body named `{revision}`) is kept as it is. Other text in braces is kept as typed.
-fn fill(template: &str, names: &Names) -> String {
-    let mut out = String::with_capacity(template.len());
-    let mut rest = template;
-    while let Some((before, after)) = rest.split_once('{') {
-        out.push_str(before);
-        let Some((name, tail)) = after.split_once('}') else {
-            out.push('{');
-            rest = after;
-            continue;
-        };
-        match names.value(name) {
-            Some(value) => out.push_str(value),
-            None => {
-                out.push('{');
-                out.push_str(name);
-                out.push('}');
-            }
-        }
-        rest = tail;
-    }
-    out.push_str(rest);
-    out
-}
-
 /// Every placeholder with what it stands for, one per line, for the setting's help.
 pub(crate) fn placeholder_list() -> String {
     let own = [
@@ -254,15 +141,12 @@ pub(crate) fn first_body(app: &crate::SolveApp) -> Option<String> {
     crate::open_meshing::session_world(&app.session).bodies.first().map(|b| b.name.clone())
 }
 
-/// A character no common file system takes in a file name.
-fn forbidden(c: char) -> bool {
-    c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+    use solidcraft_engine::doc::Metadata;
+    use solidcraft_engine::export_name::{MAX_BYTES, MAX_CHARS, fill};
 
     fn metadata(values: serde_json::Value) -> Metadata {
         serde_json::from_value(values).unwrap()
@@ -382,6 +266,26 @@ mod tests {
         let m = metadata(json!({"revision": "C"}));
         let names = Names { design: "{body}", body: Some("{revision}"), component: None, source: None, metadata: &m };
         assert_eq!(stem("{design}-{body}-{revision}", &names, "x"), "{body}-{revision}-C");
+    }
+
+    #[test]
+    fn a_stray_brace_does_not_swallow_the_placeholders_after_it() {
+        // #32035: `{design]` (mistyped) once took everything up to the next `}` as one unknown name.
+        let m = metadata(json!({"revision": "C"}));
+        let names = Names { design: "Stand", body: Some("Base"), component: None, source: None, metadata: &m };
+        assert_eq!(stem("{design] {revision}", &names, "x"), "{design] C");
+        assert_eq!(stem("{{design}", &names, "x"), "{Stand");
+        assert_eq!(stem("{body} {nosuch} {", &names, "x"), "Base {nosuch} {");
+    }
+
+    #[test]
+    fn a_long_run_of_open_braces_is_read_in_one_pass() {
+        // A template of 200 000 `{` and one `}` once scanned to that `}` again for every `{`.
+        let names = Names { design: "Stand", body: None, component: None, source: None, metadata: &Metadata::default() };
+        let template = format!("{}{}", "{".repeat(200_000), "}");
+        assert_eq!(fill(&template, |name| names.value(name)), template, "kept as typed: the last open brace closes an empty, unknown name");
+        let template = format!("{}design}}", "{".repeat(200_000));
+        assert_eq!(fill(&template, |name| names.value(name)), format!("{}Stand", "{".repeat(199_999)));
     }
 
     #[test]

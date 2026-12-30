@@ -10,11 +10,13 @@ use quick_xml::Reader;
 use quick_xml::events::{BytesRef, BytesStart, Event};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::curves::CubicStanding;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use crate::sketch2d::{Geom2, MAX_DRAWING_BYTES, MAX_ENTITIES};
 use crate::{IoError, Result};
+
+mod css;
 
 const MAX_DEPTH: usize = 256;
 /// The deepest chain of references (`use` inside `use`) read (#15538).
@@ -177,6 +179,54 @@ fn parse_transform(s: &str) -> Tf {
     t
 }
 
+/// The value an element's `style` gives `property`, else its attribute of that name.
+fn styled_or_attr<'a>(a: &'a [(String, String)], property: &str) -> Option<&'a str> {
+    let styled = attr(a, "style").and_then(|s| {
+        s.split(';').filter_map(|d| d.split_once(':')).filter(|(k, _)| k.trim().eq_ignore_ascii_case(property)).map(|(_, v)| v).next_back()
+    });
+    styled.map(|v| v.split('!').next().unwrap_or(v).trim()).or_else(|| attr(a, property).map(str::trim))
+}
+
+/// The point, in user units, an element's `transform` turns and grows about: its
+/// `transform-origin` (CSS Transforms 1, which SVG 2 takes), measured in the viewport it stands
+/// in, `viewBox` or not. `None`, the coordinates' own origin, where it gives none, one that can't
+/// be read, or one measured on its own box (`transform-box: fill-box`), which is not read.
+fn transform_origin(a: &[(String, String)], px_mm: f64, viewport: Viewport) -> Option<Vec2> {
+    if styled_or_attr(a, "transform-box").is_some_and(|b| !b.eq_ignore_ascii_case("view-box")) {
+        return None;
+    }
+    let value = styled_or_attr(a, "transform-origin")?.to_ascii_lowercase();
+    let mut words: Vec<&str> = value.split_whitespace().collect();
+    // A third value is the depth, which a flat drawing has none of.
+    words.truncate(if words.len() == 3 { 2 } else { words.len() });
+    let vertical = |w: &str| matches!(w, "top" | "bottom");
+    let (x, y) = match words[..] {
+        [w] if vertical(w) => ("center", w),
+        [w] => (w, "center"),
+        // Two keywords may stand in either order.
+        [first, second] if vertical(first) || matches!(second, "left" | "right") => (second, first),
+        [first, second] => (first, second),
+        _ => return None,
+    };
+    let along = |w: &str, start: &str, end: &str, whole: Option<f64>| -> Option<f64> {
+        let share = |s: f64| whole.map(|whole| s * whole);
+        match w {
+            "center" => share(0.5),
+            _ if w == start => Some(0.0),
+            _ if w == end => share(1.0),
+            _ => match w.strip_suffix('%') {
+                Some(percent) => share(percent.parse::<f64>().ok()? / 100.0),
+                None => match w.parse::<f64>() {
+                    Ok(user) => Some(user),
+                    Err(_) => length_mm(w, px_mm).map(|mm| mm / px_mm),
+                },
+            },
+        }
+    };
+    let origin = Vec2::new(along(x, "left", "right", viewport.width)?, along(y, "top", "bottom", viewport.height)?);
+    (origin.x.is_finite() && origin.y.is_finite()).then_some(origin)
+}
+
 /// The character a reference in a text stands for: a character reference (`&#65;`, `&#x41;`) or
 /// one of XML's five named ones (`&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;`). `None` for another
 /// name: only a document type could say what it stands for, and that is not read.
@@ -294,6 +344,54 @@ struct Out {
     warnings: Vec<CurveWarning>,
     /// The texts marked as fields: each one's place in `g` and its field's name.
     fields: Vec<(usize, String)>,
+    /// Whether a text marked as a field is kept with no characters, as a template's blank to fill
+    /// in: only [`read_svg_with_fields`] keeps one; any other reading draws no empty text.
+    keep_empty_fields: bool,
+    /// The `text` elements with characters after their first run, which are not read: the text is
+    /// what comes before the first element in it, or else what that element holds.
+    unread_runs: usize,
+    /// The drawn elements that hold no outlines and so are not drawn.
+    left_out: SvgLeftOut,
+}
+
+/// What an SVG holds that is not outlines, and so is left out of the drawing: the drawn elements
+/// (not those in `defs` or hidden) that the reading cannot turn into geometry.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SvgLeftOut {
+    /// `<image>` pictures.
+    pub pictures: usize,
+    /// `<use>` elements that point into another file, which are not followed.
+    pub other_files: usize,
+    /// `<use>` elements that point at an `id` the file does not hold.
+    pub missing_ids: usize,
+    /// `<switch>` elements with no child whose conditions hold (none in English), where the first
+    /// child that draws something was used.
+    pub switch_fallbacks: usize,
+    /// The file's `<style>` sheets have more rules, or ask for more matching, than is read.
+    pub style_sheet_cut: bool,
+}
+
+impl SvgLeftOut {
+    /// One sentence for each kind of element left out (none when nothing was).
+    pub fn warnings(self) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.pictures > 0 {
+            out.push(format!("{} <image> picture(s) are not outlines and were left out", self.pictures));
+        }
+        if self.other_files > 0 {
+            out.push(format!("{} <use> element(s) point into another file, which is not followed, and were left out", self.other_files));
+        }
+        if self.missing_ids > 0 {
+            out.push(format!("{} <use> element(s) point at an id the file does not hold and were left out", self.missing_ids));
+        }
+        if self.switch_fallbacks > 0 {
+            out.push(format!("{} <switch> element(s) have no version in English, so the first one in each was used", self.switch_fallbacks));
+        }
+        if self.style_sheet_cut {
+            out.push("part of the file's style sheet was not read, so some of what it hides or sizes may come in as if it had none".into());
+        }
+        out
+    }
 }
 
 /// A cubic of an imported drawing that is kept as drawn although SolidCraft's curve check
@@ -331,6 +429,8 @@ pub struct SvgDrawing {
     pub geometry: Vec<Geom2>,
     /// One warning for each cubic the curve check refuses or could not check, in order.
     pub warnings: Vec<CurveWarning>,
+    /// What the file holds that is not outlines and was not drawn.
+    pub left_out: SvgLeftOut,
 }
 
 impl Out {
@@ -345,6 +445,12 @@ impl Out {
         }
         self.g.push(g);
         Ok(())
+    }
+    /// Count a `switch` that ends, when it drew something with none of its children holding.
+    fn count_fallback(&mut self, switch: &Switch) {
+        if switch.fallback.is_some_and(|before| self.g.len() > before) {
+            self.left_out.switch_fallbacks = self.left_out.switch_fallbacks.saturating_add(1);
+        }
     }
     fn line(&mut self, t: Tf, a: Vec2, b: Vec2) -> Result<()> {
         let (a, b) = (t.apply(a), t.apply(b));
@@ -390,16 +496,25 @@ impl Out {
         let (a, c, b) = (t.apply(a), t.apply(c), t.apply(b));
         if (b - a).cross(c - a).abs() < 1e-12 { self.push(Geom2::Line(a, b)) } else { self.push(Geom2::Conic { a, apex: c, b, rho: 0.5 }) }
     }
+    /// Counts `piece`, read in a `text` element whose text has already ended (`after` says so), as
+    /// a run that is not read: once for the element, and only when it has something to draw.
+    fn unread(&mut self, after: &mut Option<usize>, piece: &str) {
+        if after.is_some() && !piece.trim().is_empty() {
+            self.unread_runs = self.unread_runs.saturating_add(1);
+            *after = None;
+        }
+    }
     /// The characters of a `text` element, drawn at `at` in its font size `h`: nothing when it
     /// has none. A text marked as a field is recorded under the field's name.
     fn text(&mut self, characters: &str, (t, at, h, field): (Tf, Vec2, f64, Option<String>)) -> Result<()> {
         let text = characters.trim();
-        if text.is_empty() {
+        if text.is_empty() && !(self.keep_empty_fields && field.is_some()) {
             return Ok(());
         }
-        // Text keeps its upright height: under a stretch (`preserveAspectRatio="none"`), the
-        // scale along its up direction.
-        let k = t.uniform().unwrap_or_else(|| t.vec(Vec2::Y).len());
+        // Text keeps its upright height: under a stretch (`preserveAspectRatio="none"`) or a
+        // skew, the scale square to the baseline.
+        let k =
+            t.uniform().unwrap_or_else(|| cad_geom::sketch::width_across(Vec2::ZERO, Vec2::from_angle(t.vec(Vec2::X).angle()), t.vec(Vec2::Y)).abs());
         self.push(Geom2::Text { text: text.to_string(), at: t.apply(at), height: h * 0.7 * k, angle: t.vec(Vec2::X).angle() })?;
         if let Some(field) = field {
             self.fields.push((self.g.len() - 1, field));
@@ -627,6 +742,169 @@ fn hidden(a: &[(String, String)]) -> bool {
             .is_some_and(|s| s.split(';').filter_map(|d| d.split_once(':')).any(|(k, v)| k.trim().eq_ignore_ascii_case("display") && none(v)))
 }
 
+/// Whether a child of a `switch` is one it chooses between: an element that draws, not a `title`,
+/// a `desc` or the like.
+fn switch_candidate(name: &str) -> bool {
+    matches!(
+        name,
+        "a" | "circle"
+            | "ellipse"
+            | "foreignObject"
+            | "g"
+            | "image"
+            | "line"
+            | "path"
+            | "polygon"
+            | "polyline"
+            | "rect"
+            | "svg"
+            | "switch"
+            | "text"
+            | "use"
+    )
+}
+
+/// Whether the conditions of element `name` hold (SVG 1.1, 5.8.2), for a `switch` to choose it. A
+/// `foreignObject` never does, whatever it states: the reader does not draw what it holds, and draw.io
+/// writes each label as one, with the same words as a `text` after it. No extension is supported, so `requiredExtensions` (even an empty one) fails. `systemLanguage` holds
+/// when it lists English, the one language the reader has; an empty list fails. `requiredFeatures`
+/// always holds, as it does in SVG 2.
+fn conditions_hold(name: &str, a: &[(String, String)]) -> bool {
+    if name == "foreignObject" || attr(a, "requiredExtensions").is_some() {
+        return false;
+    }
+    let Some(languages) = attr(a, "systemLanguage") else { return true };
+    languages.split(',').map(str::trim).any(|tag| tag.eq_ignore_ascii_case("en") || tag.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("en-")))
+}
+
+/// The `switch` elements of a file none of whose children holds, each named by the byte its start
+/// tag ends at. The scan stops where the reader would refuse the file.
+fn unheld_switches(text: &str) -> HashSet<usize> {
+    let mut unheld = HashSet::new();
+    let mut rd = Reader::from_reader(text.as_bytes());
+    let mut buf = Vec::new();
+    // The elements that are open: a `switch` by its name here and whether a child of it holds.
+    let mut open: Vec<Option<(usize, bool)>> = Vec::new();
+    loop {
+        let ev = rd.read_event_into(&mut buf);
+        let at = rd.buffer_position() as usize;
+        match &ev {
+            Ok(Event::Start(e) | Event::Empty(e)) => {
+                let name = e.local_name();
+                let name = String::from_utf8_lossy(name.as_ref());
+                if let Some(Some((_, holds))) = open.last_mut()
+                    && !*holds
+                    && switch_candidate(&name)
+                {
+                    *holds = conditions_hold(&name, &attrs(e));
+                }
+                if matches!(ev, Ok(Event::Start(_))) {
+                    if open.len() > MAX_DEPTH {
+                        break;
+                    }
+                    open.push((name == "switch").then_some((at, false)));
+                }
+            }
+            Ok(Event::End(_)) => {
+                if let Some(Some((from, false))) = open.pop() {
+                    unheld.insert(from);
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    unheld.extend(open.into_iter().flatten().filter(|(_, holds)| !holds).map(|(from, _)| from));
+    unheld
+}
+
+/// What an element says of its own `visibility` (SVG 1.1, 11.5), as an attribute or in `style`
+/// (a `style` declaration that is valid wins over the attribute): `Some(false)` for `hidden` and
+/// `collapse`, `Some(true)` for `visible`, and `None` for `inherit` and anything else, which
+/// leaves the value inherited from the parent. In `style` an `!important` declaration beats a
+/// normal one, and of two of the same weight the later wins; an explicit `inherit` there is the
+/// parent's value even where the attribute says otherwise.
+fn own_visibility(a: &[(String, String)]) -> Option<bool> {
+    // `None` for a value the property does not take (a declaration that is dropped).
+    let value = |v: &str| match v.trim().to_ascii_lowercase().as_str() {
+        "hidden" | "collapse" => Some(Some(false)),
+        "visible" => Some(Some(true)),
+        "inherit" => Some(None),
+        _ => None,
+    };
+    let styled = attr(a, "style").and_then(|s| {
+        let mut winner: Option<(bool, Option<bool>)> = None;
+        for (_, v) in s.split(';').filter_map(|d| d.split_once(':')).filter(|(k, _)| k.trim().eq_ignore_ascii_case("visibility")) {
+            let lower = v.trim().to_ascii_lowercase();
+            let (word, important) = match lower.strip_suffix("!important") {
+                Some(word) => (word, true),
+                None => (lower.as_str(), false),
+            };
+            if let Some(read) = value(word)
+                && winner.is_none_or(|(held, _)| important || !held)
+            {
+                winner = Some((important, read));
+            }
+        }
+        winner.map(|(_, read)| read)
+    });
+    match styled {
+        Some(read) => read,
+        None => attr(a, "visibility").and_then(value).flatten(),
+    }
+}
+
+/// The font size of a drawing that gives none, in user units: `medium` in the browsers.
+const DEFAULT_FONT_SIZE: f64 = 16.0;
+
+/// An element's font size in user units (SVG 1.1, 10.10), `parent` being the size it inherits: a
+/// `font-size` declaration in `style` wins over the attribute, by the rules of [`own_visibility`].
+/// One that can't be read is dropped, as a browser does.
+fn font_size(a: &[(String, String)], px_mm: f64, parent: f64) -> f64 {
+    let read = |v: &str| {
+        let v = v.trim();
+        let number = v.trim_end_matches(|c: char| c.is_ascii_alphabetic() || c == '%');
+        let (n, unit) = (number.parse::<f64>().ok(), v.get(number.len()..).unwrap_or(""));
+        let size = match (n, unit) {
+            (Some(n), "%") => n * 0.01 * parent,
+            (Some(n), "em") => n * parent,
+            (Some(n), "" | "px") => n,
+            (Some(_), _) => length_mm(v, px_mm)? / px_mm,
+            (None, "inherit") => parent,
+            // The named sizes, as CSS suggests them (CSS Fonts 3, 3.5).
+            (None, _) => {
+                DEFAULT_FONT_SIZE
+                    * match v {
+                        "xx-small" => 0.6,
+                        "x-small" => 0.75,
+                        "small" => 8.0 / 9.0,
+                        "medium" => 1.0,
+                        "large" => 1.2,
+                        "x-large" => 1.5,
+                        "xx-large" => 2.0,
+                        _ => return None,
+                    }
+            }
+        };
+        (size.is_finite() && size >= 0.0).then_some(size)
+    };
+    let styled = attr(a, "style").and_then(|s| {
+        let mut winner: Option<(bool, f64)> = None;
+        for (_, v) in s.split(';').filter_map(|d| d.split_once(':')).filter(|(k, _)| k.trim().eq_ignore_ascii_case("font-size")) {
+            let lower = v.trim().to_ascii_lowercase();
+            let (value, important) = lower.strip_suffix("!important").map_or((lower.as_str(), false), |v| (v, true));
+            if let Some(size) = read(value)
+                && winner.is_none_or(|(held, _)| important || !held)
+            {
+                winner = Some((important, size));
+            }
+        }
+        winner.map(|(_, size)| size)
+    });
+    styled.or_else(|| attr(a, "font-size").and_then(|v| read(&v.to_ascii_lowercase()))).unwrap_or(parent)
+}
+
 /// Whether an element's contents are only drawn through a reference (#11039): the contents of
 /// `defs`, `clipPath`, `mask`, `symbol`, `marker` and `pattern` are not drawn where they stand.
 fn defined_only(name: &str) -> bool {
@@ -660,6 +938,13 @@ fn corner_radii(l: &Lengths, w: f64, h: f64) -> (f64, f64) {
     if rx > 0.0 && ry > 0.0 { (rx, ry) } else { (0.0, 0.0) }
 }
 
+/// `a * b / c`, taken as `a` times the ratio first so that a `viewBox` of 1e308 does not overflow the
+/// product, and the other way round where that ratio itself overflows.
+fn scaled(a: f64, b: f64, c: f64) -> f64 {
+    let r = a * (b / c);
+    if r.is_finite() { r } else { a / c * b }
+}
+
 /// The root element's transformation (user units to millimetres, y flipped) and its sheet in
 /// user units (`viewBox`, else `width` and `height` as a box at the origin), when it has one.
 /// With both `width` and `height`, the `viewBox` is fitted to that box as the root's
@@ -667,6 +952,14 @@ fn corner_radii(l: &Lengths, w: f64, h: f64) -> (f64, f64) {
 fn root_transform(a: &[(String, String)], px_mm: f64) -> (Tf, Option<[f64; 4]>) {
     let vb = attr(a, "viewBox").map(numbers).filter(|v| v.len() == 4);
     let (w, h) = (attr(a, "width").and_then(|v| length_mm(v, px_mm)), attr(a, "height").and_then(|v| length_mm(v, px_mm)));
+    // With only one of the two given, the other follows from the shape of the `viewBox`, as an `auto`
+    // size takes the intrinsic ratio: a root 100 mm wide with a 200 by 100 `viewBox` is 50 mm high.
+    let missing = |k: &str| attr(a, k).is_none();
+    let (w, h) = match (w, h, &vb) {
+        (Some(w), None, Some(v)) if missing("height") && w > 0.0 && v[2] > 0.0 && v[3] > 0.0 => (Some(w), Some(scaled(w, v[3], v[2]))),
+        (None, Some(h), Some(v)) if missing("width") && h > 0.0 && v[2] > 0.0 && v[3] > 0.0 => (Some(scaled(h, v[2], v[3])), Some(h)),
+        _ => (w, h),
+    };
     let ((sx, sy, tx, ty), ox, oy, sheet) = match (vb, w, h) {
         (Some(v), Some(w), Some(h)) if v[2] > 0.0 && v[3] > 0.0 => (fitted(a, w, h, v[2], v[3]), v[0], v[1], Some([v[0], v[1], v[2], v[3]])),
         (Some(v), _, _) => ((px_mm, px_mm, 0.0, 0.0), v[0], v[1], (v[2] > 0.0 && v[3] > 0.0).then_some([v[0], v[1], v[2], v[3]])),
@@ -846,6 +1139,20 @@ struct Reference {
     size: Viewport,
     /// The viewport the reference stands in, in user units.
     containing: Viewport,
+    /// Whether the reference's own `visibility` is hidden: what it points at inherits that.
+    hidden: bool,
+    /// The reference's own font size, in user units: what it points at inherits that too.
+    font_size: f64,
+}
+
+/// An open `switch`: how deep its children stand and what it has drawn.
+struct Switch {
+    depth: usize,
+    /// A child whose conditions hold has been chosen.
+    chosen: bool,
+    /// For a `switch` none of whose children holds: how many elements were drawn before it. Its
+    /// children are tried in turn until one has drawn something.
+    fallback: Option<usize>,
 }
 
 /// The state of reading an SVG document: the file, the elements its references point at, and the
@@ -861,8 +1168,13 @@ struct SvgReader<'a> {
     /// Whether the elements named with `id` have been indexed yet: a file without a reference
     /// never pays for the index.
     indexed: bool,
+    /// The `switch` elements none of whose children holds, each named by the byte its start tag
+    /// ends at: found in one pass when the first `switch` is met.
+    unheld: Option<HashSet<usize>>,
     /// The geometry read so far.
     out: Out,
+    /// The rules of the file's `<style>` sheets.
+    sheet: css::Sheet,
     /// The references being read, so that a reference that leads back to itself is not read twice.
     chain: Vec<String>,
     /// Elements read while following references.
@@ -881,6 +1193,10 @@ impl SvgReader<'_> {
         let mut rd = Reader::from_reader(part.as_bytes());
         let mut buf = Vec::new();
         let mut stack: Vec<Tf> = Vec::new();
+        // The `visibility` in force inside each open element, in step with `stack`.
+        let mut shown: Vec<bool> = Vec::new();
+        // The font size of each open element, for what it holds.
+        let mut sizes: Vec<f64> = Vec::new();
         let mut root: Option<Tf> = None;
         // The viewport the elements of this range stand in, in user units: the one the reference
         // that points at them stands in, else the one the root element establishes.
@@ -890,6 +1206,9 @@ impl SvgReader<'_> {
         // has ended when the reading is back at that depth.
         let mut text_run = TextRun::default();
         let mut text_depth = 0;
+        // While inside a `text` element whose text has ended before the element did: how deep the
+        // element stands. Characters read there are counted once as an unread run.
+        let mut after_text: Option<usize> = None;
         // The depth of the element whose contents are not drawn (#11039), while inside one.
         let mut skip_from: Option<usize> = None;
         // The nested `svg` elements that are open: how deep each stands, and the viewport to go
@@ -897,6 +1216,9 @@ impl SvgReader<'_> {
         let mut nested: Vec<(usize, Viewport)> = Vec::new();
         // Whether the element being read is the one a reference points at.
         let mut first = true;
+        // The `switch` elements that are open. A `switch` draws the first child whose conditions
+        // hold and no other; when none holds, the first child that draws something.
+        let mut switches: Vec<Switch> = Vec::new();
         loop {
             let ev = rd.read_event_into(&mut buf).map_err(|e| IoError::Invalid(format!("SVG: {e}")))?;
             let (e, empty) = match &ev {
@@ -904,6 +1226,11 @@ impl SvgReader<'_> {
                 Event::Empty(e) => (Some(e.clone()), true),
                 Event::End(_) => {
                     stack.pop();
+                    shown.pop();
+                    sizes.pop();
+                    if after_text.is_some_and(|d| stack.len() <= d) {
+                        after_text = None;
+                    }
                     if skip_from.is_some_and(|d| stack.len() <= d) {
                         skip_from = None;
                     }
@@ -920,6 +1247,14 @@ impl SvgReader<'_> {
                     {
                         self.out.text(&text_run.characters, place)?;
                         text_run = TextRun::default();
+                        if stack.len() > text_depth {
+                            after_text = Some(text_depth);
+                        }
+                    }
+                    while switches.last().is_some_and(|s| stack.len() < s.depth) {
+                        if let Some(switch) = switches.pop() {
+                            self.out.count_fallback(&switch);
+                        }
                     }
                     buf.clear();
                     continue;
@@ -930,21 +1265,26 @@ impl SvgReader<'_> {
                 Event::Text(tx) => {
                     if pending_text.is_some() && skip_from.is_none() {
                         text_run.add(&String::from_utf8_lossy(tx.as_ref()));
+                    } else if skip_from.is_none() {
+                        self.out.unread(&mut after_text, &String::from_utf8_lossy(tx.as_ref()));
                     }
                     (None, false)
                 }
                 Event::CData(tx) => {
                     if pending_text.is_some() && skip_from.is_none() {
                         text_run.add(&String::from_utf8_lossy(tx.as_ref()));
+                    } else if skip_from.is_none() {
+                        self.out.unread(&mut after_text, &String::from_utf8_lossy(tx.as_ref()));
                     }
                     (None, false)
                 }
                 Event::GeneralRef(r) => {
-                    if pending_text.is_some()
-                        && skip_from.is_none()
+                    if skip_from.is_none()
                         && let Some(ch) = reference_char(r)
                     {
-                        text_run.add(ch.encode_utf8(&mut [0; 4]));
+                        let mut bytes = [0; 4];
+                        let piece = ch.encode_utf8(&mut bytes);
+                        if pending_text.is_some() { text_run.add(piece) } else { self.out.unread(&mut after_text, piece) }
                     }
                     (None, false)
                 }
@@ -962,13 +1302,19 @@ impl SvgReader<'_> {
             {
                 self.out.text(&text_run.characters, place)?;
                 text_run = TextRun::default();
+                after_text = Some(text_depth);
             }
-            let a = attrs(&e);
+            let mut a = attrs(&e);
             let parent = stack.last().copied().or(root).unwrap_or(base);
             let name = String::from_utf8_lossy(e.local_name().as_ref()).to_string();
+            self.sheet.apply(&name, &mut a);
             // A `symbol` or `svg` a reference points at is drawn in the box the reference gives it,
             // not where it is defined (#15538).
             let referenced = first && target.is_some() && matches!(name.as_str(), "symbol" | "svg");
+            // `visibility` is inherited, and a descendant may show again what its parent hides
+            // (SVG 1.1, 11.5): a hidden element draws nothing itself but its contents are read.
+            let visible = own_visibility(&a).unwrap_or_else(|| shown.last().copied().unwrap_or(!target.is_some_and(|r| r.hidden)));
+            let size = font_size(&a, self.px_mm, sizes.last().copied().unwrap_or(target.map_or(DEFAULT_FONT_SIZE, |r| r.font_size)));
             first = false;
             if depth > 0 {
                 // A reference multiplies the work: the same element can be drawn many times over.
@@ -992,16 +1338,32 @@ impl SvgReader<'_> {
                 }
             } else if nested_svg {
                 let at = Lengths { a: &a, px_mm: self.px_mm, viewport: containing };
-                match reference_tf(&a, self.px_mm, Reference { size: Viewport::default(), containing }) {
+                match reference_tf(&a, self.px_mm, Reference { size: Viewport::default(), containing, hidden: false, font_size: size }) {
                     Ref::Draw(t, inside) => pointed = Some((Tf::translate(at.x("x"), at.y("y")).mul(t), inside)),
                     Ref::Nothing => nothing = true,
                 }
             }
-            if skip_from.is_some() || nothing || not_drawn(&name, &a, referenced) {
+            // A child of a `switch` is drawn only when no earlier child was and its conditions hold,
+            // or, when no child's hold, while the earlier ones have drawn nothing.
+            let unchosen = match switches.last_mut() {
+                Some(s) if s.depth == stack.len() && skip_from.is_none() && switch_candidate(&name) => {
+                    let draws = match s.fallback {
+                        Some(before) => self.out.g.len() == before,
+                        None => !s.chosen && conditions_hold(&name, &a),
+                    };
+                    s.chosen |= draws;
+                    !draws
+                }
+                _ => false,
+            };
+            // A hidden `text` is left out with what it holds.
+            if skip_from.is_some() || nothing || unchosen || not_drawn(&name, &a, referenced) || (name == "text" && !visible) {
                 // Keep the stack in step with the end tags; draw nothing until this element closes.
                 if !empty {
                     skip_from = skip_from.or(Some(stack.len()));
                     stack.push(parent);
+                    shown.push(visible);
+                    sizes.push(size);
                     if stack.len() > MAX_DEPTH {
                         return Err(IoError::Invalid("SVG nested too deeply".into()));
                     }
@@ -1010,7 +1372,13 @@ impl SvgReader<'_> {
                 continue;
             }
             let mut tf = match attr(&a, "transform") {
-                Some(s) => parent.mul(parse_transform(s)),
+                Some(s) => {
+                    let own = parse_transform(s);
+                    parent.mul(match transform_origin(&a, self.px_mm, containing) {
+                        Some(o) => Tf([1.0, 0.0, 0.0, 1.0, o.x, o.y]).mul(own).mul(Tf([1.0, 0.0, 0.0, 1.0, -o.x, -o.y])),
+                        None => own,
+                    })
+                }
                 None => parent,
             };
             if is_root {
@@ -1035,6 +1403,7 @@ impl SvgReader<'_> {
             // What the element gives as coordinates and lengths, in user units.
             let l = Lengths { a: &a, px_mm: self.px_mm, viewport: containing };
             match name.as_str() {
+                _ if !visible && name != "use" => {}
                 "path" => path(&mut self.out, tf, attr(&a, "d").unwrap_or(""))?,
                 "line" => self.out.line(tf, Vec2::new(l.x("x1"), l.y("y1")), Vec2::new(l.x("x2"), l.y("y2")))?,
                 "rect" => {
@@ -1084,12 +1453,12 @@ impl SvgReader<'_> {
                     }
                 }
                 "text" => {
-                    let size = attr(&a, "font-size").and_then(|v| user_units(v, self.px_mm)).unwrap_or(16.0);
+                    // The first of these names that is not blank.
                     let field = ["data-field", "editable", "EditableText"]
                         .iter()
-                        .find_map(|key| attr(&a, key))
+                        .filter_map(|key| attr(&a, key))
                         .map(|name| name.trim().chars().take(MAX_FIELD_CHARS).collect::<String>())
-                        .filter(|name| !name.is_empty());
+                        .find(|name| !name.is_empty());
                     pending_text = Some((tf, Vec2::new(l.x("x"), l.y("y")), size, field));
                 }
                 "use" => {
@@ -1105,15 +1474,21 @@ impl SvgReader<'_> {
                         }
                         // The size the reference gives the element it points at: an absolute size
                         // as it is, a percentage as that share of the viewport it stands in.
-                        let size = Viewport {
+                        let stated = Viewport {
                             width: length_in(&a, "width", self.px_mm, containing.width),
                             height: length_in(&a, "height", self.px_mm, containing.height),
                         };
                         // The reference's own placement, appended to its transformation.
                         let at = tf.mul(Tf::translate(l.x("x"), l.y("y")));
-                        self.read_reference(id, at, depth, Reference { size, containing })?;
+                        if !self.ids.contains_key(id) {
+                            self.out.left_out.missing_ids += 1;
+                        }
+                        self.read_reference(id, at, depth, Reference { size: stated, containing, hidden: !visible, font_size: size })?;
+                    } else if !href.is_empty() {
+                        self.out.left_out.other_files += 1;
                     }
                 }
+                "image" => self.out.left_out.pictures += 1,
                 _ => {}
             }
             if name == "text" {
@@ -1121,8 +1496,10 @@ impl SvgReader<'_> {
                 // none, and is not left waiting for the text of another element.
                 text_run = TextRun::default();
                 text_depth = stack.len();
-                if empty {
-                    pending_text = None;
+                // An element with no contents has no characters: only a template's blank field
+                // is kept from one.
+                if empty && let Some(place) = pending_text.take() {
+                    self.out.text("", place)?;
                 }
             }
             if !empty {
@@ -1132,8 +1509,16 @@ impl SvgReader<'_> {
                     containing = inside;
                 }
                 stack.push(tf);
+                shown.push(visible);
+                sizes.push(size);
                 if stack.len() > MAX_DEPTH {
                     return Err(IoError::Invalid("SVG nested too deeply".into()));
+                }
+                if name == "switch" {
+                    let at = span.start.saturating_add(rd.buffer_position() as usize);
+                    let unheld = self.unheld.get_or_insert_with(|| unheld_switches(self.text));
+                    let fallback = unheld.contains(&at).then_some(self.out.g.len());
+                    switches.push(Switch { depth: stack.len(), chosen: false, fallback });
                 }
             }
             buf.clear();
@@ -1141,6 +1526,9 @@ impl SvgReader<'_> {
         // A `text` element the file never closes still has the characters it was given.
         if let Some(place) = pending_text.take() {
             self.out.text(&text_run.characters, place)?;
+        }
+        for switch in &switches {
+            self.out.count_fallback(switch);
         }
         Ok(())
     }
@@ -1186,23 +1574,25 @@ pub fn read_svg_drawing(text: &str) -> Result<SvgDrawing> {
 /// `dpi` dots per inch instead of the 96 of CSS: a file drawn at 72 dpi then comes in at the size
 /// it was drawn at (#20240). Lengths with their own unit (`mm`, `in`, `pt`…) keep it.
 pub fn read_svg_drawing_at(text: &str, dpi: f64) -> Result<SvgDrawing> {
-    let out = read_svg_out(text, dpi)?;
-    Ok(SvgDrawing { geometry: out.g, warnings: out.warnings })
+    let out = read_svg_out(text, dpi, false)?;
+    Ok(SvgDrawing { geometry: out.g, warnings: out.warnings, left_out: out.left_out })
 }
 
 /// [`read_svg`], with the texts a template marks as fields that fill in: each one's place in the
 /// geometry and its field's name, from a `data-field` attribute or FreeCAD's documented
 /// `freecad:editable` (`freecad:EditableText` in older files) on the `text` element.
-pub fn read_svg_with_fields(text: &str) -> Result<(Vec<Geom2>, Vec<(usize, String)>)> {
-    let out = read_svg_out(text, SVG_DEFAULT_DPI)?;
-    Ok((out.g, out.fields))
+/// A field with no characters is kept, as a text with none, so that it can be filled in. Also
+/// answers how many texts had characters after their first run, which are not read.
+pub fn read_svg_with_fields(text: &str) -> Result<(Vec<Geom2>, Vec<(usize, String)>, usize)> {
+    let out = read_svg_out(text, SVG_DEFAULT_DPI, true)?;
+    Ok((out.g, out.fields, out.unread_runs))
 }
 
 /// The most characters of a field's name a template's text keeps.
 const MAX_FIELD_CHARS: usize = 64;
 
 /// Read an SVG document at `dpi`: its geometry, the warnings about its curves and the texts marked as fields.
-fn read_svg_out(text: &str, dpi: f64) -> Result<Out> {
+fn read_svg_out(text: &str, dpi: f64, keep_empty_fields: bool) -> Result<Out> {
     if text.len() > MAX_DRAWING_BYTES {
         return Err(IoError::Invalid("the SVG file is too large".into()));
     }
@@ -1211,12 +1601,15 @@ fn read_svg_out(text: &str, dpi: f64) -> Result<Out> {
         px_mm: px_mm_at(dpi),
         ids: HashMap::new(),
         indexed: false,
-        out: Out { g: Vec::new(), warnings: Vec::new(), fields: Vec::new() },
+        unheld: None,
+        sheet: css::Sheet::read(text),
+        out: Out { g: Vec::new(), warnings: Vec::new(), fields: Vec::new(), keep_empty_fields, unread_runs: 0, left_out: SvgLeftOut::default() },
         chain: Vec::new(),
         work: 0,
         use_bytes: 0,
     };
     reader.read_span(0..text.len(), Tf::ID, 0, None)?;
+    reader.out.left_out.style_sheet_cut = reader.sheet.cut;
     Ok(reader.out)
 }
 
@@ -1401,6 +1794,137 @@ mod tests {
         assert!(near(sheet.0, 5.0, -10.0) && near(sheet.1, 15.0, 0.0), "{sheet:?}");
     }
 
+    /// A `switch` draws the first child whose conditions hold and none of the others (SVG 1.1,
+    /// 5.8). Every child was drawn, so a file with a fallback (the way Illustrator and Inkscape write
+    /// one) came in twice.
+    #[test]
+    fn a_switch_draws_its_first_child_whose_conditions_hold() {
+        let ends = |body: &str| -> Vec<f64> {
+            let g = read_svg(&format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="96" height="96" viewBox="0 0 96 96">{body}</svg>"#)).unwrap();
+            g.iter()
+                .map(|g| match g {
+                    Geom2::Line(_, b) => (b.x / PX_MM).round(),
+                    other => panic!("not a line: {other:?}"),
+                })
+                .collect()
+        };
+        let line = |x: u32, extra: &str| format!(r#"<line x2="{x}" {extra}/>"#);
+        // No conditions: the first child, and only it.
+        assert_eq!(ends(&format!("<switch>{}{}</switch>", line(10, ""), line(20, ""))), [10.0]);
+        // A `title` is no choice; a child that states an extension nobody supports (even empty) is passed over.
+        assert_eq!(
+            ends(&format!("<switch><title>t</title>{}{}</switch>", line(10, r#"requiredExtensions="http://ns.example/x""#), line(20, ""))),
+            [20.0]
+        );
+        assert_eq!(ends(&format!("<switch>{}{}</switch>", line(10, r#"requiredExtensions="""#), line(20, ""))), [20.0]);
+        // Languages: English (with or without a region) holds, another does not, an empty list does not.
+        let langs = format!(
+            "<switch>{}{}{}{}</switch>",
+            line(10, r#"systemLanguage="de, fr""#),
+            line(20, r#"systemLanguage="""#),
+            line(30, r#"systemLanguage="de,EN-us""#),
+            line(40, "")
+        );
+        assert_eq!(ends(&langs), [30.0]);
+        // The first child that holds, whatever it holds; a `requiredFeatures` always holds.
+        assert_eq!(
+            ends(&format!("<switch>{}{}</switch>", line(10, r#"requiredFeatures="http://www.w3.org/TR/SVG11/feature#Shape""#), line(20, ""))),
+            [10.0]
+        );
+        // A chosen group draws everything in it; a switch inside a group chooses for itself, and a self-closing one chooses nothing.
+        let nested = format!(
+            "<switch><g>{}{}</g>{}</switch><g><switch>{}{}</switch>{}</g><switch/>",
+            line(1, ""),
+            line(2, ""),
+            line(3, ""),
+            line(4, ""),
+            line(5, ""),
+            line(6, "")
+        );
+        assert_eq!(ends(&nested), [1.0, 2.0, 4.0, 6.0]);
+        // A hidden child that holds is still the choice: the others stay out.
+        assert_eq!(ends(&format!("<switch>{}{}</switch>", line(10, r#"display="none""#), line(20, ""))), Vec::<f64>::new());
+        // No child in English and none without a condition: the first child that draws something,
+        // with a warning (an empty group and a hidden shape draw nothing).
+        let (de, fr) = (r#"systemLanguage="de""#, r#"systemLanguage="fr""#);
+        let drawing = |body: &str| {
+            let d = read_svg_drawing(&format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="96" height="96" viewBox="0 0 96 96">{body}</svg>"#))
+                .unwrap();
+            (d.geometry.len(), d.left_out.warnings())
+        };
+        let warning = "1 <switch> element(s) have no version in English, so the first one in each was used";
+        assert_eq!(ends(&format!("<switch>{}{}</switch>", line(10, de), line(20, fr))), [10.0]);
+        assert_eq!(
+            ends(&format!(
+                r#"<switch><g {de}/>{}<g {fr}>{}{}</g>{}</switch>"#,
+                line(10, r#"systemLanguage="de" display="none""#),
+                line(20, ""),
+                line(30, ""),
+                line(40, fr)
+            )),
+            [20.0, 30.0]
+        );
+        assert_eq!(drawing(&format!("<switch>{}{}</switch>", line(10, de), line(20, fr))), (1, vec![warning.to_string()]));
+        // Text children are tried the same way.
+        let texts = format!("<switch><text {de}>Hallo</text><text {fr}><tspan>Salut</tspan></text></switch>");
+        assert_eq!(drawing(&texts), (1, vec![warning.to_string()]));
+        // A switch reached by a reference falls back too.
+        let referred = format!(r##"<defs><switch id="s">{}{}</switch></defs><use href="#s"/>"##, line(10, de), line(20, fr));
+        assert_eq!(drawing(&referred), (1, vec![warning.to_string()]));
+        // A child that holds is drawn alone, without a warning; so is a switch that draws nothing.
+        assert_eq!(drawing(&format!("<switch>{}{}</switch>", line(10, de), line(20, ""))), (1, Vec::new()));
+        assert_eq!(drawing(&format!("<switch><g {de}/></switch>{}", line(10, ""))), (1, Vec::new()));
+        // A draw.io label is a `switch` of a `foreignObject`, which is not drawn, and the `text` that says the same.
+        let feature = "http://www.w3.org/TR/SVG11/feature#Extensibility";
+        let label = |conditions: &str| {
+            format!(
+                r#"<rect x="0" y="0" width="80" height="60"/><g><switch><foreignObject width="100%" height="100%" {conditions}><div xmlns="http://www.w3.org/1999/xhtml">Pump</div></foreignObject><text x="40" y="34" font-size="12px" text-anchor="middle">Pump</text></switch></g>"#
+            )
+        };
+        for conditions in [format!(r#"requiredFeatures="{feature}""#), String::new()] {
+            let d =
+                read_svg_drawing(&format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="96" height="96">{}</svg>"#, label(&conditions))).unwrap();
+            let texts = d.geometry.iter().filter(|g| matches!(g, Geom2::Text { .. })).count();
+            assert_eq!((d.geometry.len(), texts, d.left_out.warnings()), (5, 1, Vec::new()), "{conditions}");
+        }
+        // draw.io ends a file with a `switch` of an empty group, which keeps the note after it out.
+        let closing = format!(
+            r#"<switch><g requiredFeatures="{feature}"/><a transform="translate(0,-5)" xlink:href="https://www.drawio.com/doc"><text x="50%" y="100%">Text is not SVG - cannot display</text></a></switch>"#
+        );
+        assert_eq!(drawing(&format!("{}{closing}", line(10, ""))), (1, Vec::new()));
+        // Outside a switch every child is drawn.
+        assert_eq!(ends(&format!("{}{}", line(10, ""), line(20, ""))), [10.0, 20.0]);
+    }
+
+    /// A root with a `width` but no `height` (or the reverse) takes the other from the shape of its
+    /// `viewBox`, as an `auto` size does: 100 mm wide over a 200 by 100 `viewBox` is 50 mm high, half a
+    /// millimetre to the unit. It was read at a pixel to the unit, 52.9 mm wide.
+    #[test]
+    fn a_root_with_a_width_or_a_height_alone_takes_the_other_from_its_viewbox() {
+        let near = |a: Vec2, x: f64, y: f64| a.dist(Vec2::new(x, y)) < 1e-9;
+        let line = r#"<line x1="0" y1="0" x2="200" y2="100"/>"#;
+        for size in [r#"width="100mm""#, r#"height="50mm""#, r#"width="3.937007874015748in""#, r#"width="377.9527559055118""#] {
+            let svg = format!(r#"<svg {size} viewBox="0 0 200 100">{line}</svg>"#);
+            let g = read_svg(&svg).unwrap();
+            assert!(matches!(g.as_slice(), [Geom2::Line(a, b)] if near(*a, 0.0, 0.0) && near(*b, 100.0, -50.0)), "{size}: {g:?}");
+            let sheet = svg_sheet(&svg).unwrap();
+            assert!(near(sheet.0, 0.0, -50.0) && near(sheet.1, 100.0, 0.0), "{size}: {sheet:?}");
+        }
+        // With a size in percent, or none, there is no length to follow: a pixel to the unit, as before.
+        for size in [r#"width="100%""#, ""] {
+            let g = read_svg(&format!(r#"<svg {size} viewBox="0 0 200 100">{line}</svg>"#)).unwrap();
+            assert!(matches!(g.as_slice(), [Geom2::Line(_, b)] if near(*b, 200.0 * PX_MM, -100.0 * PX_MM)), "{size}: {g:?}");
+        }
+        // A size so large that the product of length and side overflows before the division: the ratio is 1.
+        for size in [r#"width="100mm""#, r#"height="100mm""#] {
+            let g = read_svg(&format!(r#"<svg {size} viewBox="0 0 1e308 1e308"><line x1="0" y1="0" x2="1e308" y2="1e308"/></svg>"#)).unwrap();
+            assert!(matches!(g.as_slice(), [Geom2::Line(a, b)] if near(*a, 0.0, 0.0) && near(*b, 100.0, -100.0)), "{size}: {g:?}");
+        }
+        // Both given: the box they make, as before.
+        let g = read_svg(&format!(r#"<svg width="100mm" height="100mm" viewBox="0 0 200 100">{line}</svg>"#)).unwrap();
+        assert!(matches!(g.as_slice(), [Geom2::Line(a, b)] if near(*a, 0.0, -25.0) && near(*b, 100.0, -75.0)), "{g:?}");
+    }
+
     /// The parser recurses over groups and reads numbers out of a document the user did not write,
     /// so none of these may panic: `catch_unwind` turns one into a failed test, the way
     /// `hostile_files_never_panic` does for STEP (solidcraft#469).
@@ -1572,6 +2096,79 @@ mod tests {
         }
     }
 
+    /// A `<style>` sheet hides elements and sizes text by class, id or element name, as a
+    /// presentation attribute or the element's own `style` would.
+    #[test]
+    fn a_style_sheet_hides_and_sizes_what_it_names() {
+        // The x of each horizontal line drawn, in user units.
+        let drawn = |sheet: &str, attributes: &[&str]| -> Vec<f64> {
+            let lines: String = attributes.iter().enumerate().map(|(i, a)| format!(r#"<path d="M{i} 0h0.5" {a}/>"#)).collect();
+            let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg">{lines}<style>{sheet}</style></svg>"#);
+            let px = px_mm_at(SVG_DEFAULT_DPI);
+            read_svg(&svg)
+                .unwrap()
+                .iter()
+                .map(|g| match g {
+                    Geom2::Line(a, _) => (a.x / px).round(),
+                    other => panic!("{other:?}"),
+                })
+                .collect()
+        };
+        let sheet = "/* a { */ @media print { .p { display: none } } .st0{fill:none;display:none} path#gone, .a.b {visibility:hidden}";
+        let marked = [r#"class="x st0""#, r#"id="gone""#, r#"class="a b""#, r#"class="a""#, r#"class="p""#];
+        assert_eq!(drawn(sheet, &marked), [3.0, 4.0]);
+        // A sheet beats a presentation attribute; the element's own style beats a sheet, unless
+        // the sheet says `!important`. The id beats the class, the later rule the earlier.
+        let sheet = "<![CDATA[ .h{display:none} .s{display:inline} #k{display:inline} .i{display:none!important} ]]>";
+        let marked = [
+            r#"class="h" display="inline""#,
+            r#"class="h" style="display:inline""#,
+            r#"class="h s""#,
+            r#"class="s h""#,
+            r#"class="h" id="k""#,
+            r#"class="i" style="display:inline""#,
+        ];
+        assert_eq!(drawn(sheet, &marked), [1.0, 2.0, 3.0, 4.0]);
+        // A winning `!important` also beats the element's own `display:none`. Marks inside a
+        // string are not the sheet's structure, a value that is none decides nothing, and two
+        // ids ask for both.
+        assert_eq!(drawn(".a{display:inline!important}", &[r#"class="a" style="display:none""#]), [0.0]);
+        let sheet = r#".o{font-family:"{"} .h{display:none} .q{font-family:"a;display:none;b"}"#;
+        assert_eq!(drawn(sheet, &[r#"class="h""#, r#"class="q""#, r#"class="o""#]), [1.0, 2.0]);
+        let sheet = ".n{visibility:nonsense} #a#b{display:none}";
+        assert_eq!(drawn(sheet, &[r#"class="n" visibility="hidden""#, r#"id="b""#]), [1.0]);
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg"><style>text{font-size:4px} .big{font-size:32px}</style><style type="text/plain">.big{font-size:1px}</style>
+            <text x="0" y="0">a</text><text x="0" y="40" class="big" font-size="2">b</text></svg>"#;
+        let heights: Vec<f64> = read_svg(svg)
+            .unwrap()
+            .iter()
+            .filter_map(|g| match g {
+                Geom2::Text { height, .. } => Some(*height),
+                _ => None,
+            })
+            .collect();
+        assert!(heights.len() == 2 && (heights[1] / heights[0] - 8.0).abs() < 1e-9, "{heights:?}");
+    }
+
+    /// A sheet with more rules than are kept is read up to the limit: the drawing still comes in,
+    /// with a warning.
+    #[test]
+    fn a_style_sheet_past_its_limit_is_read_that_far_and_warned_of() {
+        let svg = |fillers: usize| {
+            let fillers = ".f{display:none}".repeat(fillers);
+            format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg"><style>.first{{display:none}}{fillers}.last{{display:none}}</style>
+                <path class="first" d="M0 0h1"/><path class="last" d="M0 1h1"/><path d="M0 2h1"/></svg>"#
+            )
+        };
+        let whole = read_svg_drawing(&svg(4094)).unwrap();
+        assert_eq!(whole.geometry.len(), 1);
+        assert!(whole.left_out.warnings().is_empty(), "{:?}", whole.left_out);
+        let cut = read_svg_drawing(&svg(4095)).unwrap();
+        assert_eq!(cut.geometry.len(), 2);
+        assert!(cut.left_out.warnings().iter().any(|w| w.contains("style sheet")), "{:?}", cut.left_out);
+    }
+
     /// #9641: a file with nothing to import says why (an embedded picture, shapes from another
     /// file, not an SVG at all), and SVG files saved as UTF-16 or with a byte-order mark read.
     #[test]
@@ -1705,6 +2302,43 @@ mod tests {
         assert_eq!(g.len(), 5, "{g:?}");
     }
 
+    /// `visibility` hides an element's own drawing but not its contents, and a descendant can show
+    /// again what its parent hides (SVG 1.1, 11.5); a reference inherits the reference's value.
+    #[test]
+    fn hidden_visibility_is_not_imported_and_a_descendant_can_show_again() {
+        let doc = |body: &str| {
+            format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="40mm" height="40mm" viewBox="0 0 40 40"><rect x="5" y="5" width="30" height="30"/><defs><circle id="d" cx="20" cy="20" r="3"/></defs>{body}</svg>"##
+            )
+        };
+        for body in [
+            r#"<circle cx="20" cy="20" r="10" visibility="hidden"/>"#,
+            r#"<circle cx="20" cy="20" r="10" style="fill: red; visibility : collapse"/>"#,
+            // An explicit `inherit` in `style` takes the parent's value, whatever the attribute says.
+            r#"<g visibility="hidden"><circle cx="20" cy="20" r="10" visibility="visible" style="visibility:inherit"/></g>"#,
+            // A later declaration of the same weight wins; one that is not valid is dropped.
+            r#"<circle cx="20" cy="20" r="10" style="visibility:visible;visibility:hidden;visibility:nonsense"/>"#,
+            r#"<g visibility="hidden"><circle cx="20" cy="20" r="10"/><g><line x1="0" y1="0" x2="5" y2="5"/></g></g>"#,
+            r#"<circle cx="20" cy="20" r="10" visibility="visible" style="visibility:hidden"/>"#,
+            r##"<use href="#d" visibility="hidden"/>"##,
+            r#"<text x="1" y="1" visibility="hidden">A</text>"#,
+        ] {
+            assert_eq!(read_svg(&doc(body)).unwrap().len(), 4, "{body}");
+        }
+        for body in [
+            r#"<g visibility="hidden"><circle cx="20" cy="20" r="10" visibility="visible"/></g>"#,
+            r#"<circle cx="20" cy="20" r="10" visibility="inherit"/>"#,
+            r#"<circle cx="20" cy="20" r="10" style="visibility:hidden;visibility:inherit"/>"#,
+            // An `!important` declaration beats a later normal one.
+            r#"<circle cx="20" cy="20" r="10" style="visibility:visible!important;visibility:hidden"/>"#,
+            r#"<g visibility="hidden"><circle cx="20" cy="20" r="10" style="visibility:hidden;visibility:visible !important"/></g>"#,
+            r##"<g visibility="hidden"><use href="#d" visibility="visible"/></g>"##,
+            r#"<g style="visibility:hidden"><g><circle cx="20" cy="20" r="10" style="visibility:visible"/></g></g>"#,
+        ] {
+            assert_eq!(read_svg(&doc(body)).unwrap().len(), 5, "{body}");
+        }
+    }
+
     /// A `text` element's characters are all of its character data. XML hands a reference in it
     /// (`&amp;`, `&#65;`) and a CDATA section over apart from the text around them, and each is
     /// part of the text. An element with no characters draws no text, whatever another holds.
@@ -1752,6 +2386,21 @@ mod tests {
         // A text with a reference in it stands where its element puts it, like any other.
         let g = read_svg(r#"<svg width="10mm" height="10mm" viewBox="0 0 10 10"><text x="2" y="3" font-size="1">&gt;</text></svg>"#).unwrap();
         assert!(matches!(&g[..], [Geom2::Text { text, at, .. }] if text == ">" && at.dist(Vec2::new(2.0, -3.0)) < 1e-9), "{g:?}");
+    }
+
+    /// A template's field is named by the first of its attributes that is not blank, a blank field is
+    /// kept to fill in, and the texts with characters after their first run are counted. Any other
+    /// reading draws no empty text.
+    #[test]
+    fn a_templates_fields_keep_blanks_and_count_unread_runs() {
+        let doc = |body: &str| format!(r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:freecad="f">{body}</svg>"#);
+        let body = r#"<text x="0" y="0" data-field=" " freecad:editable="title">T</text><text x="0" y="5" data-field="project"/><text x="0" y="9" data-field="date"></text><text x="0" y="12">ACME <tspan>LTD</tspan></text><text x="0" y="15"><tspan>A</tspan><tspan>B</tspan></text><text x="0" y="18"><tspan display="none">x</tspan>one</text><text x="0" y="21">C<tspan>&amp;</tspan></text><text x="0" y="24">D<tspan>&#x20;</tspan></text>"#;
+        let (g, fields, unread) = read_svg_with_fields(&doc(body)).unwrap();
+        let texts: Vec<&str> = g.iter().filter_map(|g| if let Geom2::Text { text, .. } = g { Some(text.as_str()) } else { None }).collect();
+        assert_eq!(texts, ["T", "", "", "ACME", "A", "one", "C", "D"]);
+        assert_eq!(fields.iter().map(|(at, name)| (*at, name.as_str())).collect::<Vec<_>>(), [(0, "title"), (1, "project"), (2, "date")]);
+        assert_eq!(unread, 3, "a reference counts as characters do, and one that stands for space does not");
+        assert!(read_svg(&doc(r#"<text x="0" y="5" data-field="project"/><text data-field="date"></text>"#)).unwrap().is_empty());
     }
 
     /// #15538: a file that draws its shapes through a reference (a `use` element pointing at a
@@ -1982,6 +2631,59 @@ mod tests {
     /// SVG 1.1, 7.8: a nested `svg` or a `symbol` fits its `viewBox` to its box as its
     /// `preserveAspectRatio` says: `none` stretches it, `meet` fits it inside, `slice` covers the
     /// box, each aligned at the start, the middle or the end along x and y.
+    /// A skew slants a text's up direction without raising its letters: the height is measured
+    /// square to the baseline.
+    #[test]
+    fn skewed_text_keeps_its_height_above_the_baseline() {
+        // The last is a baseline far shorter than any tolerance on a length.
+        for transform in ["", "skewX(45)", "matrix(1e-10 0 0 1 0 0)"] {
+            let g = read_svg(&format!(
+                r#"<svg width="10mm" height="10mm" viewBox="0 0 10 10"><text x="1" y="5" font-size="1" transform="{transform}">A</text></svg>"#
+            ))
+            .unwrap();
+            let height = match g.as_slice() {
+                [Geom2::Text { height, .. }] => *height,
+                other => panic!("{transform}: expected one text, got {other:?}"),
+            };
+            assert!((height - 0.7).abs() < 1e-9, "{transform}: {height}");
+        }
+    }
+
+    /// SVG 1.1, 10.10: a text's size comes from its own `style` (as Inkscape writes it), else its
+    /// `font-size` attribute, else the element it is in. A user unit is a millimetre here, and a
+    /// letter is 0.7 of the font size high.
+    #[test]
+    fn a_text_takes_its_font_size_from_its_style_or_the_element_it_is_in() {
+        for (body, size) in [
+            (r#"<text x="1" y="5" style="font-size:3.175px;line-height:1.25">A</text>"#, 3.175),
+            (r#"<text x="1" y="5" font-size="9" style="fill:#000; Font-Size : 2 ">A</text>"#, 2.0),
+            (r#"<text x="1" y="5" style="font-size:2;font-size:3;font-size:nonsense">A</text>"#, 3.0),
+            (r#"<text x="1" y="5" style="font-size:2 !important;font-size:3">A</text>"#, 2.0),
+            (r#"<g font-size="4"><g><text x="1" y="5">A</text></g></g>"#, 4.0),
+            (r#"<g style="font-size:4px"><text x="1" y="5" font-size="150%">A</text></g>"#, 6.0),
+            (r#"<g font-size="4"><text x="1" y="5" style="font-size:0.5em">A</text></g>"#, 2.0),
+            (r#"<g font-size="4"><text x="1" y="5" font-size="5">A</text></g>"#, 5.0),
+            (r#"<g font-size="4"><line x1="0" y1="0" x2="0" y2="0"/></g><text x="1" y="5">A</text>"#, 16.0),
+            (r#"<text x="1" y="5" font-size="3pt">A</text>"#, 4.0),
+            (r#"<text x="1" y="5" style="font-size:2 !IMPORTANT;font-size:3">A</text>"#, 2.0),
+            // A value that is no size is dropped.
+            (r#"<text x="1" y="5" font-size="5" style="font-size:bogus2">A</text>"#, 5.0),
+            (r#"<text x="1" y="5" font-size="5" style="font-size:2 3;font-size:4rem">A</text>"#, 5.0),
+            // `inherit` and the named sizes are sizes too.
+            (r#"<g font-size="4"><text x="1" y="5" font-size="9" style="font-size:2;font-size:inherit">A</text></g>"#, 4.0),
+            (r#"<g font-size="4"><text x="1" y="5" font-size="medium">A</text></g>"#, 16.0),
+            (r#"<g font-size="4"><text x="1" y="5" style="font-size:xx-large">A</text></g>"#, 32.0),
+            // What a reference points at inherits from the reference, not from where it is written.
+            (r##"<defs font-size="9"><text id="t" x="1" y="5">A</text></defs><g font-size="4"><use href="#t"/></g>"##, 4.0),
+            (r##"<defs><g id="t"><text x="1" y="5" font-size="2em">A</text></g></defs><use href="#t" font-size="1"/>"##, 2.0),
+            (r##"<symbol id="t"><text x="1" y="5">A</text></symbol><use href="#t" style="font-size:3px"/>"##, 3.0),
+        ] {
+            let g = read_svg(&format!(r#"<svg width="100mm" height="100mm" viewBox="0 0 100 100">{body}</svg>"#)).unwrap();
+            let heights: Vec<f64> = g.iter().filter_map(|g| if let Geom2::Text { height, .. } = g { Some(*height) } else { None }).collect();
+            assert!(matches!(heights[..], [h] if (h - 0.7 * size).abs() < 1e-9), "{body}: {heights:?}");
+        }
+    }
+
     #[test]
     fn a_viewbox_is_fitted_to_its_box_as_preserve_aspect_ratio_says() {
         // A user unit of the outer drawing is a millimetre; y is flipped.
@@ -2090,13 +2792,59 @@ mod tests {
                 px_mm: PX_MM,
                 ids: ids.clone(),
                 indexed: true,
-                out: Out { g: Vec::new(), warnings: Vec::new(), fields: Vec::new() },
+                unheld: None,
+                sheet: Default::default(),
+                out: Out {
+                    g: Vec::new(),
+                    warnings: Vec::new(),
+                    fields: Vec::new(),
+                    keep_empty_fields: false,
+                    unread_runs: 0,
+                    left_out: SvgLeftOut::default(),
+                },
                 chain: Vec::new(),
                 work: 0,
                 use_bytes: initial,
             };
             let res = reader.read_span(0..tiny.len(), Tf::ID, 0, None);
             assert_eq!(res.is_ok(), ok, "initial={initial}, span_len={span_len}, res={res:?}");
+        }
+    }
+
+    /// A `transform` turns about the element's `transform-origin`, given as an attribute or in
+    /// its style, in lengths, percentages of the viewport or keywords (CSS Transforms 1).
+    #[test]
+    fn a_transform_turns_about_its_origin() {
+        let near = |a: Vec2, x: f64, y: f64| a.dist(Vec2::new(x, y)) < 1e-9;
+        // The top side of a 10 x 2 box at the page's top left, turned half a turn: where its two
+        // ends land, in millimetres with Y up.
+        let ends = |origin: &str| {
+            let g = read_svg(&format!(
+                r#"<svg width="40mm" height="20mm" viewBox="0 0 40 20"><line x1="0" y1="0" x2="10" y2="0" transform="rotate(180)" {origin}/></svg>"#
+            ))
+            .unwrap();
+            let [Geom2::Line(a, b)] = g[..] else { panic!("{origin}: {g:?}") };
+            (a, b)
+        };
+        for (origin, x, y) in [
+            (r#"transform-origin="5 1""#, 10.0, 2.0),
+            (r#"style="transform-origin: 5px 1px""#, 10.0, 2.0),
+            (r#"transform-origin="center""#, 40.0, 20.0),
+            (r#"transform-origin="50% 50%""#, 40.0, 20.0),
+            (r#"transform-origin="bottom""#, 40.0, 40.0),
+            (r#"transform-origin="bottom right""#, 80.0, 40.0),
+            (r#"transform-origin="5 1 0" style="transform-origin: 10px 0""#, 20.0, 0.0),
+        ] {
+            let (a, b) = ends(origin);
+            assert!(near(a, x, -y) && near(b, x - 10.0, -y), "{origin}: {a:?} {b:?}");
+        }
+        // None, one that can't be read, and one measured on the element's own box, are left at
+        // the coordinates' origin.
+        for origin in
+            ["", r#"transform-origin="middle""#, r#"transform-origin="1em 1em""#, r#"style="transform-box: fill-box; transform-origin: center""#]
+        {
+            let (a, b) = ends(origin);
+            assert!(near(a, 0.0, 0.0) && near(b, -10.0, 0.0), "{origin}: {a:?} {b:?}");
         }
     }
 }

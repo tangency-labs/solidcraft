@@ -39,7 +39,7 @@ fn schemas_and_the_key_check_agree() {
             "translate",
         ],
     );
-    assert_keys(input_schema_for::<UpdateLinksParams>(), &["component", "components", "linked_bodies"]);
+    assert_keys(input_schema_for::<UpdateLinksParams>(), &["allow_failing_features", "component", "components", "keep_units", "linked_bodies"]);
     assert_keys(
         input_schema_for::<RelinkParams>(),
         &["component", "configuration", "configuration_identity", "flexible", "names", "occurrence", "parameters", "path", "structure"],
@@ -47,8 +47,8 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<LinkModeParams>(), &["component", "flexible", "occurrence", "structure"]);
     assert_keys(input_schema_for::<SetLinkParametersParams>(), &["component", "merge", "parameters"]);
     assert_keys(input_schema_for::<BreakLinkParams>(), &["component"]);
-    assert_keys(input_schema_for::<LinksParams>(), &[]);
-    assert_keys(input_schema_for::<ExtractParams>(), &["component", "path"]);
+    assert_keys(input_schema_for::<LinksParams>(), &["component"]);
+    assert_keys(input_schema_for::<ExtractParams>(), &["component", "path", "structure"]);
     assert_keys(input_schema_for::<CopiesParams>(), &["component"]);
     assert_keys(input_schema_for::<ReplaceWithLinkParams>(), &["component", "components", "path", "with"]);
 }
@@ -141,6 +141,11 @@ fn the_schemas_take_what_the_handlers_read() {
             (json!({}), true),
             (json!({"component": "Plate"}), true),
             (json!({"components": ["Plate", 3]}), true),
+            (json!({"allow_failing_features": true}), true),
+            (json!({"allow_failing_features": false}), true),
+            (json!({"allow_failing_features": "yes"}), false),
+            (json!({"keep_units": true}), true),
+            (json!({"keep_units": "yes"}), false),
             (json!({"component": 1, "components": [1]}), false),
             (json!({"components": []}), false),
             (json!({"components": [true]}), false),
@@ -359,6 +364,10 @@ fn link_replies_match_the_output_schema() {
     assert!(listed["links"][0]["found"] == true && listed["links"][0]["changed"] == false, "{listed}");
     matches(output_schema_for::<LinksResult>(), "component.links", &listed);
 
+    let one = run("component.links", json!({"component": "B"}));
+    assert!(one["links"].as_array().map(Vec::len) == Some(1) && one["links"][0]["component"] == second["component"], "{one}");
+    matches(output_schema_for::<LinksResult>(), "component.links", &one);
+
     // The design B links changed, and C's file is gone: B updates, C is named in `failed`.
     save_box(&b, 25);
     std::fs::remove_file(&c).unwrap_or_else(|e| panic!("{e}"));
@@ -439,5 +448,23 @@ fn extract_copies_and_replace_replies_match_the_output_schema() {
     assert!(replaced["component"] == plate && replaced["replaced"].as_array().is_some_and(|r| r.len() == 1), "{replaced}");
     matches(output_schema_for::<ReplaceWithLinkResult>(), "component.replace_with_link", &replaced);
     assert_eq!(run("component.copies", json!({"component": plate}))["copies"], json!([]));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #30404: Extract to File with `structure` is a call the schema knows, and its reply matches.
+#[test]
+fn extract_with_structure_matches_its_schemas() {
+    assert_eq!(crate::schema::issues("component.extract", &json!({"component": 1, "path": "plate.sc", "structure": true})).len(), 0);
+    assert_eq!(crate::schema::issues("component.extract", &json!({"component": 1, "path": "plate.sc", "structure": "yes"})).len(), 1);
+    let dir = folder("extract-structure");
+    let mut s = Session { param_check: ParamCheck::Warn, ..Session::default() };
+    let mut run = |id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+    let unit = run("component.create", json!({"name": "Unit"}))["component"].clone();
+    run("component.create", json!({"name": "Plate", "parent": unit}));
+    run("solid.box", json!({"length": 40, "width": 30, "height": 12, "body_name": "PlateBody"}));
+    run("component.activate", json!({"component": 0}));
+    let extracted = run("component.extract", json!({"component": unit, "path": dir.join("unit.sc"), "structure": true}));
+    assert!(extracted.get("param_warnings").is_none(), "{extracted}");
+    matches(output_schema_for::<ExtractResult>(), "component.extract", &extracted);
     let _ = std::fs::remove_dir_all(&dir);
 }

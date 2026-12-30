@@ -10,11 +10,51 @@ use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 use solidcraft_doc::appearance::Look;
+use solidcraft_doc::emissive::{Emissive, MAX_STRENGTH};
 use solidcraft_doc::pbr_appearance::PbrParameters;
 
 use super::check::whole;
 use super::types::{Point3, StringList};
 use crate::params;
+
+/// Assign an identification colour to exactly one target in the modelling view.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields, transform = identification_target)]
+pub struct IdentificationColorParams {
+    /// Body name. Placements share the definition's colour.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "String")]
+    pub body: Option<String>,
+    /// Feature whose surviving faces to mark, by id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "u64")]
+    pub feature: Option<u64>,
+    /// Component id, or 0 for the design root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "u64")]
+    pub component: Option<u64>,
+    /// Omit or pass null to clear this assignment.
+    #[serde(default)]
+    pub color: Option<ColorParam>,
+    /// Cover local colours without removing them. Only for a body or component with a colour.
+    #[serde(default)]
+    pub uniform: bool,
+}
+
+fn identification_target(schema: &mut Schema) {
+    schema.insert("oneOf".into(), json!([{"required":["body"]},{"required":["feature"]},{"required":["component"]}]));
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct IdentificationColorResult {
+    /// The saved colour, or null when cleared.
+    pub color: Option<[u8; 3]>,
+    pub uniform: bool,
+    /// Whether Component Colors is now on.
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
 
 /// Give bodies, faces or components a look, or clear theirs: a library appearance or a starter
 /// recipe by `appearance`, or a `color`. With neither (or `color: null`) the targets' own looks
@@ -36,6 +76,10 @@ pub struct AppearanceAssignParams {
     /// Components, by name or id, or a placement's name (`K:2`).
     #[serde(default)]
     pub components: Option<StringList>,
+    /// A library appearance entry's id (`library.entry.list`), in place of the look keys: its
+    /// look, copied into the design with a receipt (`library.entry.status`).
+    #[serde(default)]
+    pub entry: Option<String>,
     /// A library appearance's name or a starter recipe's name or stable `starter.*` id (see
     /// `appearance.library`). In the app, also a look's name or entry ID in the local library
     /// the Appearance panel keeps; a name several of its looks share is refused. With `color`
@@ -58,6 +102,10 @@ pub struct AppearanceAssignParams {
     /// recipe keeps its own; `null` clears it.
     #[serde(default)]
     pub pbr: Option<PbrParam>,
+    /// The glow of a lit surface, such as an LED (needs `color` or `appearance`). Left out or
+    /// `null`, the look has none.
+    #[serde(default)]
+    pub emissive: Option<EmissiveParam>,
 }
 
 /// `appearance.assign`'s `faces`: at most 10000, each a point `[x, y, z]` (or `{x, y, z}`),
@@ -186,7 +234,7 @@ impl JsonSchema for PbrParam {
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         json_schema!({
-            "description": "An opaque PBR response.",
+            "description": "An opaque PBR response. All three values are required.",
             "type": "object",
             "properties": {
                 "metallic": {"type": "number", "minimum": 0, "maximum": 1},
@@ -196,6 +244,51 @@ impl JsonSchema for PbrParam {
             "required": ["metallic", "roughness", "dielectric_ior"],
             "additionalProperties": false
         })
+    }
+}
+
+/// A glow, exactly `color` and `strength`, checked as the handler checks it (`emissive_param`),
+/// with its messages. Strength 0 is no glow.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EmissiveParam(pub Option<Emissive>);
+
+impl<'de> Deserialize<'de> for EmissiveParam {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        crate::cmd::inspect::emissive_param(&Value::deserialize(d)?).map(EmissiveParam).map_err(|e| D::Error::custom(whole(e)))
+    }
+}
+
+impl JsonSchema for EmissiveParam {
+    fn schema_name() -> Cow<'static, str> {
+        "Emissive".into()
+    }
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        let color = generator.subschema_for::<ColorParam>();
+        json_schema!({
+            "description": "The glow a surface gives off by itself: its colour, and its strength, where 0 is off and 1 gives off exactly that colour.",
+            "type": "object",
+            "properties": {
+                "color": color,
+                "strength": {"type": "number", "minimum": 0, "maximum": MAX_STRENGTH}
+            },
+            "required": ["color", "strength"],
+            "additionalProperties": false
+        })
+    }
+}
+
+/// A look's glow, as the appearance commands report it.
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct EmissiveReply {
+    /// `"#rrggbb"`.
+    pub color: String,
+    /// Above 0; 1 gives off exactly that colour.
+    pub strength: f64,
+}
+
+impl From<Emissive> for EmissiveReply {
+    fn from(e: Emissive) -> Self {
+        EmissiveReply { color: solidcraft_color::hex::format(e.color()), strength: e.strength() }
     }
 }
 
@@ -226,11 +319,20 @@ pub struct LookReply {
     /// Its opaque PBR response, when it has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pbr: Option<PbrReply>,
+    /// Its glow, when it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emissive: Option<EmissiveReply>,
 }
 
 impl From<&Look> for LookReply {
     fn from(l: &Look) -> Self {
-        LookReply { name: l.name.clone(), color: l.hex(), opacity: l.opacity, pbr: l.pbr.map(PbrReply::from) }
+        LookReply {
+            name: l.name.clone(),
+            color: l.hex(),
+            opacity: l.opacity,
+            pbr: l.pbr.map(PbrReply::from),
+            emissive: l.emissive.map(EmissiveReply::from),
+        }
     }
 }
 
@@ -250,6 +352,9 @@ pub struct AppearanceAssignResult {
     /// The components, by id.
     pub components: Vec<u64>,
     pub appearance: Option<LookReply>,
+    /// The library entry the look was copied from, when `entry` gave it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry: Option<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -431,7 +536,7 @@ pub struct FaceIndexLook {
     pub appearance: LookReply,
 }
 
-/// `appearance.paint` takes a look exactly as `appearance.assign` does — the same five keys, read
+/// `appearance.paint` takes a look exactly as `appearance.assign` does — the same six keys, read
 /// by the same parser (`cmd::appearance_look`) — and `done: true` to end the UI's paint tool.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
@@ -453,6 +558,10 @@ pub struct AppearancePaintParams {
     /// The opaque PBR response (needs `color` or `appearance`, and opacity 1).
     #[serde(default)]
     pub pbr: Option<PbrParam>,
+    /// The glow of a lit surface, such as an LED (needs `color` or `appearance`). Left out or
+    /// `null`, the look has none.
+    #[serde(default)]
+    pub emissive: Option<EmissiveParam>,
     /// `true` ends the UI's paint tool; no look is read.
     #[serde(default)]
     pub done: Option<bool>,
@@ -625,7 +734,7 @@ pub struct AppearanceCopyResult {
     pub param_warnings: Vec<String>,
 }
 
-/// The look `appearance.favorite` asks about: the same five keys `appearance.assign` and
+/// The look `appearance.favorite` asks about: the same six keys `appearance.assign` and
 /// `appearance.paint` take, read by the same parser (`cmd::appearance_look`), so a call either
 /// names a library appearance or a starter recipe, or describes a look by `color`.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -648,6 +757,10 @@ pub struct FavoriteLook {
     /// The opaque PBR response (needs `color` or `appearance`, and opacity 1).
     #[serde(default)]
     pub pbr: Option<PbrParam>,
+    /// The glow of a lit surface, such as an LED (needs `color` or `appearance`). Left out or
+    /// `null`, the look has none.
+    #[serde(default)]
+    pub emissive: Option<EmissiveParam>,
 }
 
 /// `appearance.favorite` takes the look to mark and the preference: `look` is read as
@@ -676,7 +789,7 @@ pub struct AppearanceFavoriteResult {
 }
 
 /// What `appearance.replace` takes as `from` and `to`: either a library appearance's name or a
-/// starter recipe as plain text, or a look object with the same five keys as `appearance.assign`
+/// starter recipe as plain text, or a look object with the same six keys as `appearance.assign`
 /// (the same [`FavoriteLook`] `appearance.favorite` takes). Plain text means `{"appearance": …}`:
 /// a saved look's own label is inert, only an explicit `appearance` selects a recipe. Read as
 /// `cmd::appearance_chain::look` reads it, with its messages.
@@ -697,8 +810,8 @@ impl<'de> Deserialize<'de> for ReplaceLook {
             Value::String(name) => {
                 Ok(ReplaceLook::Recipe(chain_text(&name).ok_or_else(|| D::Error::custom(whole("target name must have 1..4096 bytes")))?.to_string()))
             }
-            // The same five keys `appearance.favorite` takes, read by the same type, so a look
-            // object that is not one of those five is refused as the favourite's is.
+            // The same six keys `appearance.favorite` takes, read by the same type, so a look
+            // object that is not one of those six is refused as the favourite's is.
             Value::Object(_) => FavoriteLook::deserialize(value).map(ReplaceLook::Look).map_err(|e| D::Error::custom(e.to_string())),
             _ => Err(D::Error::custom(whole("from and to must be library names or look objects"))),
         }
@@ -844,7 +957,7 @@ pub struct AppearanceReplaceResult {
 
 /// `appearance.paste` takes the targets of `appearance.assign` and no look of its own: it applies
 /// what `appearance.copy` put in the session's look clipboard. Naming a look here (`appearance`,
-/// `color`, `opacity`, `name` or `pbr`) is refused rather than dropped in silence, and the reply is
+/// `color`, `opacity`, `name`, `pbr` or `emissive`) is refused rather than dropped in silence, and the reply is
 /// the same object `appearance.assign` answers with.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]

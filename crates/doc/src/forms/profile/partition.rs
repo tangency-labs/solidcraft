@@ -2,7 +2,7 @@
 use super::*;
 use solidcraft_geom::{
     bspline::{HPoint, NurbsSurface},
-    tess::{EvalSurface, from_kernel3},
+    tess::EvalSurface,
 };
 use solidcraft_kernel::api::Vec2;
 
@@ -69,8 +69,7 @@ pub(super) fn display_mesh(
         .iter()
         .map(|&point| {
             let uv = support.parameters(placement.point(point), None, tolerance)?;
-            let (point, du, dv) =
-                support.surface.derivs(uv[0], uv[1]).map(from_kernel3).ok_or_else(|| invalid("Surface display lost its fitted guide endpoint"))?;
+            let (point, du, dv) = support.surface.derivs(uv[0], uv[1]).ok_or_else(|| invalid("Surface display lost its fitted guide endpoint"))?;
             let parameter_scale = [0, 1].map(|d| domain.range[d].map_or(uv[d].abs(), |(a, b)| a.abs().max(b.abs()).max(b - a)).max(uv[d].abs()));
             let roundoff = 1024.0 * f64::EPSILON * (point.len() + du.len() * parameter_scale[0] + dv.len() * parameter_scale[1]);
             Ok((point, roundoff))
@@ -79,6 +78,7 @@ pub(super) fn display_mesh(
     let mut guides = Vec::with_capacity(edges.len());
     let mut routes = Vec::with_capacity(edges.len());
     let mut smooth = Vec::with_capacity(edges.len());
+    let mut tangent = Vec::with_capacity(edges.len());
     let mut sharp = Vec::with_capacity(edges.len());
     let mut used = BTreeSet::new();
     for &[a, b] in &edges {
@@ -129,9 +129,11 @@ pub(super) fn display_mesh(
         });
         guides.push(curve);
         smooth.push(mesh.smooth_edges.get(*id).copied().unwrap_or(false));
+        tangent.push(mesh.tangent_edges.get(*id).copied().unwrap_or(false));
         sharp.push(mesh.sharp_edges.get(*id).copied().unwrap_or(false));
     }
     mesh.smooth_edges = smooth;
+    mesh.tangent_edges = tangent;
     mesh.sharp_edges = sharp;
     Ok((mesh, Some(DisplayGuides { samples: guides, exact: super::super::NativeGuides { body: native, edges: routes } })))
 }

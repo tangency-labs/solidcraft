@@ -165,6 +165,39 @@ fn body_missed_by_the_tool() {
     assert!(rel(volume(&back), 1000.0) < 1e-9 && rel(volume(&front), 1000.0) < 1e-9);
 }
 
+/// tangency-labs/solidcraft#40732: a cavity the tool passes by stays in the part whose material
+/// is round it, and the other part has no trace of it. The cube has a ball of radius 1 in its
+/// middle, inside the tool, and a box of 1 x 1 x 2 in a corner, outside it.
+#[test]
+fn body_with_cavities_the_tool_passes_by() {
+    use crate::boolean::{boolean, BooleanOp};
+    let (b, _) = cube();
+    let ball = crate::make_sphere([5.0; 3], 1.0).unwrap();
+    let hollow = boolean(b, ball, BooleanOp::Subtract).unwrap().unwrap();
+    let corner = make_box([1.0, 1.0, 4.0], [1.0, 1.0, 2.0]).unwrap();
+    let hollow = boolean(hollow, corner, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let before = hollow.counts().unwrap();
+    let pi = std::f64::consts::PI;
+    let (core, ball) = (90.0 * pi, 4.0 / 3.0 * pi);
+    let (back, front) = split_body(&hollow, &cylinder_3()).unwrap().unwrap();
+    valid("back", &back);
+    valid("front", &front);
+    assert!(rel(volume(&back), core - ball) < 1e-9, "{}", volume(&back));
+    assert!(
+        rel(volume(&front), 1000.0 - core - 2.0) < 1e-9,
+        "{}",
+        volume(&front)
+    );
+    // the core's side and two ends with the ball's face; the cube's six faces, the hole's side
+    // and the box's six
+    assert_eq!(back.counts().unwrap()[0], 4);
+    assert_eq!(front.counts().unwrap()[0], 13);
+    // the body itself is as it was
+    assert_eq!(hollow.counts().unwrap(), before);
+}
+
 #[test]
 fn bad_asks_are_refused() {
     let (b, o) = cube();
@@ -229,6 +262,27 @@ fn bad_asks_are_refused() {
     );
 }
 
+#[test]
+fn a_contact_search_refuses_a_plane_that_is_none() {
+    let (b, _) = cube();
+    for (origin, normal) in [
+        ([f64::NAN, 0.0, 0.0], [1.0, 0.0, 0.0]),
+        ([0.0, 0.0, 0.0], [f64::INFINITY, 0.0, 0.0]),
+        ([0.0, 0.0, 0.0], [0.0, 0.0, 0.0]),
+    ] {
+        let refused = touch_on_plane(&b, origin, normal).err();
+        assert!(
+            matches!(refused, Some(Error::Refused { reason, .. }) if !reason.is_empty()),
+            "{origin:?} {normal:?}: {refused:?}"
+        );
+    }
+    // a box touches itself nowhere
+    assert_eq!(
+        touch_on_plane(&b, [5.0, 0.0, 0.0], [1.0, 0.0, 0.0]),
+        Ok(None)
+    );
+}
+
 /// A sheet is no solid to split in two.
 #[test]
 fn a_sheet_is_not_split_into_two_bodies() {
@@ -250,6 +304,53 @@ fn body_by_a_tool_ending_inside_is_refused() {
     assert!(split_body(&b, &ends_inside).unwrap().is_none());
     assert_eq!(b.counts().unwrap(), [6, 12, 8]);
     assert!(rel(volume(&b), 1000.0) < 1e-12);
+}
+
+/// A closed B-spline tube, radius 3 about the vertical through (5, 5) (its circle nine
+/// rational points, weights 1 and √½), from z = −2 to 12, as a face tool against the cube: its
+/// ends are outside the cube, and the only sides of its box that meet the cube's inside are
+/// u = 0 and u = 1, its seam, the line through (8, 5), where the surface closes on itself.
+/// Nothing is there to continue, so the tool is as it is, not continued past no side (which
+/// the adapter would refuse for a round as not continued past its own edges).
+#[test]
+fn a_tube_meeting_the_body_only_along_its_seam_is_as_it_is() {
+    let h = std::f64::consts::FRAC_1_SQRT_2;
+    let ring = [
+        (3.0, 0.0, 1.0),
+        (3.0, 3.0, h),
+        (0.0, 3.0, 1.0),
+        (-3.0, 3.0, h),
+        (-3.0, 0.0, 1.0),
+        (-3.0, -3.0, h),
+        (0.0, -3.0, 1.0),
+        (3.0, -3.0, h),
+        (3.0, 0.0, 1.0),
+    ];
+    // column i of the net is the ring's point i, at z = -2 and 12, weighted
+    let homogeneous = ring
+        .iter()
+        .map(|&(x, y, w)| {
+            [-2.0, 12.0]
+                .iter()
+                .map(|&z| [(5.0 + x) * w, (5.0 + y) * w, z * w, w])
+                .collect()
+        })
+        .collect();
+    let tube = Tool {
+        surface: RecordSurface::RationalSpline {
+            u_knots: vec![
+                0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0,
+            ],
+            v_knots: vec![0.0, 0.0, 1.0, 1.0],
+            homogeneous,
+        },
+        domain: [[0.0, 1.0], [0.0, 1.0]],
+    };
+    let (b, o) = cube();
+    assert_eq!(
+        face_tool(&tube, &b, &o, &[], true, None).unwrap(),
+        Reached::AsItIs
+    );
 }
 
 /// A tool that ends in a face of the body cuts it through all the same: the plane x = 3 with
@@ -298,6 +399,78 @@ fn body_by_a_tool_ending_on_edges() {
         assert!(rel(volume(part), 60.0) < 1e-9, "{}", volume(part));
         assert_eq!(part.counts().unwrap(), [5, 9, 6]);
     }
+}
+
+/// A 40 mm cube with the upper 30 x 20 mm corner removed, cut from the inside edge
+/// (x, z) = (10, 20). At the bottom exit x, the right piece is a trapezoid of widths
+/// 30 and 40 - x, height 20, extruded 40. Reversing the sheet exchanges the pieces.
+#[test]
+fn body_by_a_sheet_starting_at_a_concave_edge() {
+    use crate::boolean::{boolean, BooleanOp};
+    use crate::sweep::{planar_faces, Curve};
+
+    let block = make_box([0.0; 3], [40.0; 3]).unwrap();
+    let notch = make_box([10.0, -5.0, 20.0], [35.0, 50.0, 25.0]).unwrap();
+    let body = boolean(block, notch, BooleanOp::Subtract).unwrap().unwrap();
+    for x in [20.0, 30.0, 10.0] {
+        let right = (30.0 + 40.0 - x) / 2.0 * 20.0 * 40.0;
+        for (y, other_y, front) in [(-5.0, 45.0, right), (45.0, -5.0, 40000.0 - right)] {
+            let corners = [
+                [10.0, y, 20.0],
+                [x, y, 0.0],
+                [x, other_y, 0.0],
+                [10.0, other_y, 20.0],
+            ];
+            let edges = [0, 1, 2, 3].map(|i| Curve::Line {
+                start: corners[i],
+                end: corners[(i + 1) % 4],
+            });
+            let sheet = planar_faces(&edges).unwrap();
+            let (a, b) = split_body_by_sheet(&body, &sheet, &sheet.own_order(), 0)
+                .unwrap()
+                .expect("the sheet crosses the block from the inside edge to the bottom");
+            valid("back", &a);
+            valid("front", &b);
+            assert!(rel(volume(&a), 40000.0 - front) < 1e-9, "{}", volume(&a));
+            assert!(rel(volume(&b), front) < 1e-9, "{}", volume(&b));
+        }
+    }
+}
+
+/// Join the two bottom rims of a stepped bore. The cut frees a frustum of height 30
+/// and radii 16 and 7, less the bore of radius 7 running through it.
+#[test]
+fn body_by_a_sheet_between_concave_circular_edges() {
+    use crate::boolean::{boolean, BooleanOp};
+    use crate::sweep::{loft_sheet, Curve};
+    use std::f64::consts::{PI, TAU};
+
+    let mut body = make_box([-30.0, -30.0, 0.0], [60.0; 3]).unwrap();
+    for (radius, z) in [(16.0, 40.0), (7.0, 10.0)] {
+        let tool = crate::make_cylinder([0.0, 0.0, z], radius, 65.0 - z).unwrap();
+        body = boolean(body, tool, BooleanOp::Subtract).unwrap().unwrap();
+    }
+    let ring = |radius, z| {
+        vec![Curve::Arc {
+            center: [0.0, 0.0, z],
+            axis: Z,
+            reference: X,
+            radius,
+            start: 0.0,
+            end: TAU,
+        }]
+    };
+    let (sheet, _) = loft_sheet(&[ring(16.0, 40.0), ring(7.0, 10.0)], 1).unwrap();
+    let (a, b) = split_body_by_sheet(&body, &sheet, &sheet.own_order(), 0)
+        .unwrap()
+        .expect("the sheet joins both rims");
+    valid("back", &a);
+    valid("front", &b);
+    let whole = 216000.0 - PI * (20.0 * 16.0 * 16.0 + 30.0 * 7.0 * 7.0);
+    let annulus = PI * (10.0 * (16.0 * 16.0 + 16.0 * 7.0 + 7.0 * 7.0) - 30.0 * 7.0 * 7.0);
+    let (va, vb) = (volume(&a), volume(&b));
+    assert!(rel(va, annulus) < 1e-9);
+    assert!(rel(vb, whole - annulus) < 1e-9);
 }
 
 /// A tool leaning 60 degrees on the cube's bottom and ending in it, at x = 3 leaning towards
@@ -785,4 +958,758 @@ fn a_face_list_out_of_id_order_splits_the_faces_asked() {
             .map_or(0, |(_, made)| made[0]);
         assert_eq!(made, usize::from(crosses), "record face {i}: {bx:?}");
     }
+}
+
+/// The canopy the tests below split: `[x, y, z]` at `s` in `[-1, 1]` across it and `t` in
+/// `[0, 1]` along it, mm.
+fn canopy_point(s: f64, t: f64) -> [f64; 3] {
+    let t5 = t * t * t * t * t;
+    [
+        550.0 * s * (1.0 - 0.05 * t),
+        1780.0 * t,
+        1200.0 - 70.0 * s * s - 20.0 * t - 390.0 * t5,
+    ]
+}
+
+/// The clamped uniform cubic knots of `n` control points over `[0, 1]`.
+fn cubic_knots(n: usize) -> Vec<f64> {
+    let spans = n - 3;
+    let mut k = vec![0.0; 4];
+    k.extend((1..spans).map(|i| i as f64 / spans as f64));
+    k.extend([1.0; 4]);
+    k
+}
+
+/// A one-face sheet on a cubic B-spline surface of `nu` by `nv` control points, each the
+/// canopy's point at its Greville parameters.
+fn canopy(nu: usize, nv: usize) -> (Body, Order) {
+    let greville = |knots: &[f64], i: usize| (knots[i + 1] + knots[i + 2] + knots[i + 3]) / 3.0;
+    let (ku, kv) = (cubic_knots(nu), cubic_knots(nv));
+    let points: Vec<Vec<[f64; 3]>> = (0..nu)
+        .map(|i| {
+            (0..nv)
+                .map(|j| canopy_point(2.0 * greville(&ku, i) - 1.0, greville(&kv, j)))
+                .collect()
+        })
+        .collect();
+    let spline = RecordSurface::Spline {
+        u_knots: ku,
+        v_knots: kv,
+        points,
+    };
+    let sheet = crate::session::run("sheet", |k| {
+        let (s, _) = from_parameters(
+            k,
+            &solidcore_convert::surface(&spline).unwrap(),
+            [[0.0, 1.0], [0.0, 1.0]],
+        )?;
+        Ok(sheet_on(k, s, 1e-6)?.0)
+    })
+    .map(Body::new)
+    .unwrap();
+    let o = kernel_order(&sheet);
+    (sheet, o)
+}
+
+/// A closed curve of `n` cubic pieces in the plane y = 1900 (a rounded rectangle 760 by 180
+/// about (0, 950)), each piece swept along y from -200 to 2200: `n` strips, each sharing its
+/// two end rulings with its neighbours.
+fn window(n: usize) -> Vec<Tool> {
+    let at = |i: usize| {
+        let a = std::f64::consts::TAU * (i % n) as f64 / n as f64;
+        let (c, s) = (det::cos(a), det::sin(a));
+        [
+            380.0 * c.abs().sqrt().copysign(c),
+            950.0 + 90.0 * s.abs().sqrt().copysign(s),
+        ]
+    };
+    (0..n)
+        .map(|i| {
+            let (before, p0, p1, after) = (at(i + n - 1), at(i), at(i + 1), at(i + 2));
+            let ctrl = [
+                p0,
+                [
+                    p0[0] + (p1[0] - before[0]) / 6.0,
+                    p0[1] + (p1[1] - before[1]) / 6.0,
+                ],
+                [
+                    p1[0] - (after[0] - p0[0]) / 6.0,
+                    p1[1] - (after[1] - p0[1]) / 6.0,
+                ],
+                p1,
+            ];
+            let row = |y: f64| {
+                ctrl.iter()
+                    .map(|[x, z]| [*x, y, *z, 1.0])
+                    .collect::<Vec<_>>()
+            };
+            Tool {
+                surface: RecordSurface::RationalSpline {
+                    u_knots: vec![0.0, 0.0, 1.0, 1.0],
+                    v_knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+                    homogeneous: vec![row(-200.0), row(2200.0)],
+                },
+                domain: [[0.0, 1.0], [0.0, 1.0]],
+            }
+        })
+        .collect()
+}
+
+/// A sheet split by a closed curve of six cubic pieces, each swept into a strip (#26359).
+/// Each strip is cut against the whole face, and the search for the cut's start points
+/// solves the strip's two end rulings against the face's surface cache. Each solve took two
+/// copies of that cache, each a pass over the face's whole decomposition: four for a strip.
+/// The solves of one strip now read one copy. The loop cuts the sheet in two, and the two
+/// faces keep its area.
+#[test]
+fn a_strip_of_a_closed_curve_copies_the_faces_cache_once_for_its_start_points() {
+    let (b, o) = canopy(20, 30);
+    let whole = area(&b);
+    let tools = window(6);
+    let (r, copies) = crate::session::counted(
+        solidcore::kernel::WorkCounters::boundary_solve_cache_copies,
+        || split_faces(&b, &o, &[0], &tools),
+    );
+    let (cut, made) = r.unwrap().expect("the strips cut the sheet");
+    valid("canopy", &cut);
+    assert_eq!(made, [1]);
+    assert!(rel(area(&cut), whole) < 1e-9);
+    assert_eq!(copies, 6, "one copy of the face's cache for each strip");
+}
+
+/// The sheet of the test above, split by the same six strips (#26359). Each strip leaves an
+/// edge in the face, so the face's trimmed cache is made again for the next one, and each
+/// of the six built the surface's decomposition from its whole net before implanting the
+/// boundary. The surface keeps the decomposition its second build makes, and the later
+/// caches start from it.
+#[test]
+fn a_face_cut_by_strips_in_turn_builds_the_surfaces_decomposition_twice() {
+    let (b, o) = canopy(20, 30);
+    let whole = area(&b);
+    let tools = window(6);
+    let (r, builds) = crate::session::counted(
+        solidcore::kernel::WorkCounters::derived_cache_tree_builds,
+        || split_faces(&b, &o, &[0], &tools),
+    );
+    let (cut, made) = r.unwrap().expect("the strips cut the sheet");
+    valid("canopy", &cut);
+    assert_eq!(made, [1]);
+    assert!(rel(area(&cut), whole) < 1e-9);
+    assert_eq!(builds, 2, "the first build is noted, the second kept");
+}
+
+/// The faceted body of `a_faceted_body_cut_on_its_flat_top_splits`: a 20 x 20 x 5 slab with a
+/// 4 x 4 tower to z = 45 on it, as a triangle mesh. The slab's top is flat at z = 5 but for the
+/// tower's corner `b0` = (8, 8), which lies `drop` below it, as a vertex of a scanned or
+/// exported mesh lies off the flat it belongs to. The tower's two walls through `b0` are folded
+/// outward by 0.01 at their top middle, so each has a thin triangle with `b0` as its apex and
+/// its 2 mm base 40 mm up: the plane z = 5 cuts that triangle `drop / 20` long.
+fn slab_and_tower(drop: f64) -> (Vec<solidcore_record::Vec3>, Vec<[u32; 3]>) {
+    let f = 0.01;
+    let points: [[f64; 3]; 18] = [
+        // 0-3: the slab's bottom; 4-7: its top corners
+        [0.0, 0.0, 0.0],
+        [20.0, 0.0, 0.0],
+        [20.0, 20.0, 0.0],
+        [0.0, 20.0, 0.0],
+        [0.0, 0.0, 5.0],
+        [20.0, 0.0, 5.0],
+        [20.0, 20.0, 5.0],
+        [0.0, 20.0, 5.0],
+        // 8-11: the tower's foot, b0 to b3; 12-15: its top, t0 to t3
+        [8.0, 8.0, 5.0 - drop],
+        [12.0, 8.0, 5.0],
+        [12.0, 12.0, 5.0],
+        [8.0, 12.0, 5.0],
+        [8.0, 8.0, 45.0],
+        [12.0, 8.0, 45.0],
+        [12.0, 12.0, 45.0],
+        [8.0, 12.0, 45.0],
+        // 16, 17: the folds' top middles on the walls y = 8 and x = 8
+        [10.0, 8.0 - f, 45.0],
+        [8.0 - f, 10.0, 45.0],
+    ];
+    let (p0, p1, p2, p3, q0, q1, q2, q3) = (0, 1, 2, 3, 4, 5, 6, 7);
+    let (b0, b1, b2, b3, t0, t1, t2, t3, m01, m30) = (8, 9, 10, 11, 12, 13, 14, 15, 16, 17);
+    let triangles = vec![
+        // the slab's bottom and sides
+        [p0, p2, p1],
+        [p0, p3, p2],
+        [p0, p1, q1],
+        [p0, q1, q0],
+        [p1, p2, q2],
+        [p1, q2, q1],
+        [p2, p3, q3],
+        [p2, q3, q2],
+        [p3, p0, q0],
+        [p3, q0, q3],
+        // the slab's top round the tower's foot
+        [q0, q1, b1],
+        [q0, b1, b0],
+        [q1, q2, b2],
+        [q1, b2, b1],
+        [q2, q3, b3],
+        [q2, b3, b2],
+        [q3, q0, b0],
+        [q3, b0, b3],
+        // the tower's walls: y = 8 folded (the thin triangle b0, m01, t0), x = 12, y = 12,
+        // x = 8 folded (the thin triangle b0, t0, m30)
+        [b0, b1, m01],
+        [b1, t1, m01],
+        [b0, m01, t0],
+        [b1, b2, t2],
+        [b1, t2, t1],
+        [b2, b3, t3],
+        [b2, t3, t2],
+        [b3, b0, m30],
+        [b0, t0, m30],
+        [b3, m30, t3],
+        // the tower's top
+        [t2, t3, m30],
+        [t2, m30, t0],
+        [t2, t0, m01],
+        [t2, m01, t1],
+    ];
+    let points = points
+        .iter()
+        .map(|&[x, y, z]| solidcore_record::Vec3::new(x, y, z))
+        .collect();
+    (points, triangles)
+}
+
+/// The volume of the closed triangle mesh `(points, triangles)` above (`above`) or below the
+/// plane z = `at`: the flux of the field (0, 0, z - at) through its boundary, which is zero on
+/// the cut at z = `at`, so only each triangle's piece on that side counts, and whose divergence
+/// is 1 on either side. Exact for planar pieces: the integral of z - at over a triangle is its
+/// area times its centroid's height.
+fn mesh_volume_beside(
+    points: &[solidcore_record::Vec3],
+    triangles: &[[u32; 3]],
+    at: f64,
+    above: bool,
+) -> f64 {
+    let side = |z: f64| if above { z - at } else { at - z };
+    let flux = |a: [f64; 3], b: [f64; 3], c: [f64; 3]| {
+        let nz = 0.5 * ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]));
+        nz * ((a[2] + b[2] + c[2]) / 3.0 - at)
+    };
+    let mut v = 0.0;
+    for t in triangles {
+        let corner = |i: u32| {
+            let p = points[i as usize];
+            [p.x, p.y, p.z]
+        };
+        let tri = [corner(t[0]), corner(t[1]), corner(t[2])];
+        // the triangle clipped to the side: walk its edges, keeping corners on the side and
+        // the crossings of the plane
+        let mut piece: Vec<[f64; 3]> = Vec::new();
+        for i in 0..3 {
+            let (a, b) = (tri[i], tri[(i + 1) % 3]);
+            let (sa, sb) = (side(a[2]), side(b[2]));
+            if sa >= 0.0 {
+                piece.push(a);
+            }
+            if (sa > 0.0 && sb < 0.0) || (sa < 0.0 && sb > 0.0) {
+                let s = sa / (sa - sb);
+                piece.push([0, 1, 2].map(|k| a[k] + s * (b[k] - a[k])));
+            }
+        }
+        for i in 1..piece.len().saturating_sub(1) {
+            v += flux(piece[0], piece[i], piece[i + 1]);
+        }
+    }
+    v
+}
+
+/// A faceted body (a mesh converted facet for facet) split on the plane of its flat top, z = 5,
+/// where one vertex of that flat lies 1.4e-5 below it (tangency-labs/solidcore#3700). The plane
+/// cuts the tower just above its foot, and the two thin wall triangles at that corner each in a
+/// segment 7e-7 long: longer than a vertex's tolerance (5e-7), shorter than two. Both parts are
+/// closed solids whose volumes are the mesh's own on either side of the plane.
+#[test]
+fn a_faceted_body_cut_on_its_flat_top_splits() {
+    rig_fixes();
+    let drop = 1.4e-5;
+    let (points, triangles) = slab_and_tower(drop);
+    let made = crate::mesh_fit::reconstruct_mesh(&points, &triangles, 0.05).unwrap();
+    assert_eq!(made.kind, crate::mesh_fit::ReconstructionKind::Faceted);
+    let (body, _) = Body::from_record(&made.body, true).unwrap();
+    let whole = mesh_volume_beside(&points, &triangles, -1.0, true);
+    assert!(rel(volume(&body), whole) < 1e-12);
+    let tool = plane([0.0, 0.0, 5.0], X, Y, [-50.0, 70.0], [-50.0, 70.0]);
+    let (below, above) = split_body(&body, &tool)
+        .unwrap()
+        .expect("the plane cuts the tower off the slab");
+    valid("below", &below);
+    valid("above", &above);
+    let (v_below, v_above) = (
+        mesh_volume_beside(&points, &triangles, 5.0, false),
+        mesh_volume_beside(&points, &triangles, 5.0, true),
+    );
+    assert!(rel(v_below + v_above, whole) < 1e-12);
+    let (got_below, got_above) = (volume(&below), volume(&above));
+    assert!(rel(got_below, v_below) < 1e-9, "{got_below} {v_below}");
+    assert!(rel(got_above, v_above) < 1e-9, "{got_above} {v_above}");
+    // The cut runs b1, b2, b3 (on the plane), Q on b0-m30, C on b0-t0, P on b0-m01, back to
+    // b1. Below: the slab's bottom and four sides, the flat top (the five triangles at z = 5
+    // as one face), the three triangles tilted to b0, the four wall triangles' slivers at b0
+    // and the cap b1 b2 b3 Q C P: 14 faces; the 12 corners, b0 to b3, P, C and Q: 15
+    // vertices; the slab's 12 edges, q0-b1, b1-b0, b0-q0, q3-b0, b0-b3, q3-b3, b1-b2, b2-b3,
+    // the slivers' b0-P, P-b1, P-C, b0-C, C-Q, b0-Q and Q-b3: 27 edges. Above: the folded
+    // walls' three faces each, the two flat walls, the top (four triangles as one face) and
+    // the cap: 10 faces; t0 to t3, m01, m30, b1 to b3, P, C, Q: 12 vertices; the top's 6
+    // edges, the 8 running down (t0-C, m01-P, m01-b1, t1-b1, t2-b2, t3-b3, m30-b3, m30-Q) and
+    // the cap's 6: 20 edges.
+    assert_eq!(below.counts().unwrap(), [14, 27, 15]);
+    assert_eq!(above.counts().unwrap(), [10, 20, 12]);
+}
+
+/// tangency-labs/solidcraft#35235: a cylinder exactly tangent to a box's top face cuts the box
+/// all the way through into one closed solid below and two closed wedges above that kiss along
+/// the tangent line (y = 0, z = 7). `split_body` and `split_body_by_sheet` must keep the cut
+/// regardless of the cylinder's parametric seam angle, and each separated lump must be a valid
+/// manifold solid matching the closed-form volumes; a cylinder that only kisses the top face from
+/// the outside still returns `None`.
+#[test]
+fn a_cylinder_tangent_to_a_box_top_splits_it_into_closed_solids() {
+    rig_fixes();
+    let body = make_box([0.0, -30.0, 0.0], [700.0, 60.0, 7.0]).unwrap();
+    let r = 250.0_f64;
+    let half_w = 30.0_f64;
+    let wedge_want = 700.0
+        * (r * half_w
+            - 0.5 * (half_w * (r * r - half_w * half_w).sqrt() + r * r * (half_w / r).asin()));
+    let back_want = 294_000.0 - 2.0 * wedge_want;
+    let front_want = 2.0 * wedge_want;
+
+    let check_tangent = |label: &str, back: &Body, front: &Body| {
+        valid(&format!("{label} back"), back);
+        valid(&format!("{label} front"), front);
+        assert!(back.is_manifold_solid().unwrap(), "{label} back manifold");
+        assert_eq!(back.solid_count().unwrap(), 1, "{label} back solids");
+        assert!(
+            rel(volume(back), back_want) < 1e-9,
+            "{label} back vol {} vs {back_want}",
+            volume(back)
+        );
+        assert_eq!(front.solid_count().unwrap(), 2, "{label} front solids");
+        assert!(
+            rel(volume(front), front_want) < 1e-9,
+            "{label} front vol {} vs {front_want}",
+            volume(front)
+        );
+        let (rec, _) = front.to_record().unwrap();
+        let regs = rec.material_regions();
+        assert_eq!(regs.len(), 2, "{label} front material regions");
+        for (i, &reg) in regs.iter().enumerate() {
+            let part = rec.part(&[reg]).unwrap();
+            let (lump, _) = Body::from_record(&part.brep, true).unwrap();
+            valid(&format!("{label} lump {i}"), &lump);
+            assert!(
+                lump.is_manifold_solid().unwrap(),
+                "{label} lump {i} manifold"
+            );
+            assert_eq!(lump.counts().unwrap(), [5, 9, 6], "{label} lump {i} counts");
+            assert!(
+                rel(volume(&lump), wedge_want) < 1e-9,
+                "{label} lump {i} vol {} vs {wedge_want}",
+                volume(&lump)
+            );
+        }
+    };
+
+    for (seam_deg, u_axis, v_axis) in [
+        (0, Y, Z),
+        (90, Z, [0.0, -1.0, 0.0]),
+        (180, [0.0, -1.0, 0.0], [0.0, 0.0, -1.0]),
+        (270, [0.0, 0.0, -1.0], Y),
+    ] {
+        let tool = cylinder(
+            [0.0, 0.0, -243.0],
+            u_axis,
+            v_axis,
+            r,
+            [0.0, 360.0],
+            [-10.0, 710.0],
+        );
+        let (back, front) = split_body(&body, &tool)
+            .unwrap()
+            .unwrap_or_else(|| panic!("split_body seam={seam_deg}: tangent cylinder must split"));
+        check_tangent(&format!("split_body seam={seam_deg}"), &back, &front);
+
+        // Also exercise `split_body_by_sheet` (the path Split Body uses for a sketch circle).
+        let sheet = run_on("tangent_sheet", &[("brep", &body)], |k| {
+            let tol = body.lock().tolerance();
+            let t = made(k, &tool)?;
+            Ok(sheet_on(k, t.surface, tol)?.0)
+        })
+        .map(Body::new)
+        .unwrap();
+        let (s_back, s_front) = split_body_by_sheet(&body, &sheet, &sheet.own_order(), 0)
+            .unwrap()
+            .unwrap_or_else(|| {
+                panic!("split_body_by_sheet seam={seam_deg}: tangent cylinder must split")
+            });
+        check_tangent(
+            &format!("split_body_by_sheet seam={seam_deg}"),
+            &s_back,
+            &s_front,
+        );
+    }
+
+    // A cylinder tangent to the top face from the outside does not cut the box.
+    let outside_kiss = cylinder([0.0, 0.0, 257.0], Y, Z, r, [0.0, 360.0], [-10.0, 710.0]);
+    assert!(
+        split_body(&body, &outside_kiss).unwrap().is_none(),
+        "an exterior tangent cylinder must not split the box"
+    );
+}
+
+/// tangency-labs/solidcraft#41061: a round cut that touches a hole from outside leaves the block
+/// touching itself along the line where they meet, and the record writes that line as two edges,
+/// each with one round wall on both of its sides. A line that touches the same hole and crosses
+/// the round cut then parts a wedge from the block, which meets the rest along the two lines
+/// only: two solids, in whichever order the cuts are made. The slice took the two edges as they
+/// were, so the walls held the wedge to the block and both came back as one solid.
+///
+/// The hole (r 2.5) stands at the origin and the round cut (r 3) touches it at `contact`; the
+/// line touches it a quarter turn on. The wedge's section is the trapezoid of the hole's centre,
+/// its foot on the line, the round cut's crossing of the line and its centre, less a quarter of
+/// the hole and the round cut's sector between the two. The kernel's own cylinders have their
+/// seam at angle 0, so the hole's seam lies on the first contact and on none of the others, and
+/// the round cut's on every contact where `seam` is 0.
+#[test]
+fn a_round_cut_and_a_line_that_touch_one_hole_part_the_wedge_between_them() {
+    rig_fixes();
+    let (a, b, h) = (2.5_f64, 3.0_f64, 20.0_f64);
+    let again = |b: &Body| {
+        Body::from_record(&b.to_record().unwrap().0, true)
+            .unwrap()
+            .0
+    };
+    let lumps = |b: &Body| -> Vec<f64> {
+        let (rec, _) = b.to_record().unwrap();
+        let mut out: Vec<f64> = rec
+            .material_regions()
+            .iter()
+            .map(|&reg| {
+                let (lump, _) = Body::from_record(&rec.part(&[reg]).unwrap().brep, true).unwrap();
+                valid("lump", &lump);
+                volume(&lump)
+            })
+            .collect();
+        out.sort_by(f64::total_cmp);
+        out
+    };
+    let pi = std::f64::consts::PI;
+    // the round cut's centre is `a` from the line, on the hole's side; it crosses at `half`
+    let half = (b * b - a * a).sqrt();
+    let sector = (a / b).asin();
+    let wedge = h * (a * (2.0 * (a + b) - half) / 2.0 - pi * a * a / 4.0 - b * b * sector / 2.0);
+    // the block's part on the hole's side of the line, less the hole and the round cut there
+    let cut_there = pi * b * b - (b * b * (a / b).acos() - a * half);
+    let rest = h * (60.0 * (30.0 + a) - pi * a * a - cut_there) - wedge;
+    for (contact, seam) in [([1.0, 0.0], 0.0), ([0.0, 1.0], 0.0), ([-1.0, 0.0], 50.0)] {
+        let label = format!("contact {contact:?} seam {seam}");
+        let [x, y]: [f64; 2] = contact;
+        // a quarter turn on: the line's touching point, and its normal away from the hole
+        let foot = [-y, x];
+        let block = make_box([-30.0, -30.0, 0.0], [60.0, 60.0, h]).unwrap();
+        let hole = crate::make_cylinder([0.0, 0.0, -5.0], a, 30.0).unwrap();
+        let part = crate::boolean::boolean(block, hole, crate::boolean::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let (s, c) = f64::to_radians(seam).sin_cos();
+        let axis = [-x * c + y * s, -y * c - x * s, 0.0];
+        let ring = cylinder(
+            [x * (a + b), y * (a + b), 0.0],
+            axis,
+            [-axis[1], axis[0], 0.0],
+            b,
+            [0.0, 360.0],
+            [-5.0, 25.0],
+        );
+        let line = plane(
+            [foot[0] * a, foot[1] * a, 0.0],
+            [-foot[1], foot[0], 0.0],
+            Z,
+            [-90.0, 90.0],
+            [-90.0, 90.0],
+        );
+        let check = |order: &str, got: &Body| {
+            valid(&format!("{label} {order}"), got);
+            let got = lumps(got);
+            assert_eq!(got.len(), 2, "{label} {order}: {got:?}");
+            for (got, want) in got.iter().zip([wedge, rest]) {
+                assert!(rel(*got, want) < 1e-8, "{label} {order}: {got} vs {want}");
+            }
+        };
+        let (_, outside) = split_body(&part, &ring).unwrap().unwrap();
+        let outside = again(&outside);
+        let (above, _) = split_body(&outside, &line).unwrap().unwrap();
+        check("round cut, then line", &above);
+        let (above, _) = split_body(&part, &line).unwrap().unwrap();
+        let (_, above) = split_body(&again(&above), &ring).unwrap().unwrap();
+        check("line, then round cut", &above);
+        // a cut and an intersect with a block on one side of the line part it the same
+        let big = make_box([-40.0, -40.0, -5.0], [80.0, 80.0, 30.0]).unwrap();
+        let (keep, drop) = split_body(&big, &line).unwrap().unwrap();
+        let cut = |tool: Body, op| {
+            crate::boolean::boolean(again(&outside), tool, op)
+                .unwrap()
+                .unwrap()
+        };
+        check("cut", &cut(drop, crate::boolean::BooleanOp::Subtract));
+        check(
+            "intersect",
+            &cut(keep, crate::boolean::BooleanOp::Intersect),
+        );
+    }
+}
+
+/// A 40 x 30 x 20 block whose four corners are cubic splines 2 wide and 1.2 deep (each with
+/// its handles 0.6 of the way to the corner), placed ten metres from the origin along each
+/// axis and turned, then written to the record and read back as the app hands a body over.
+/// Split at half height, both halves are valid and each holds half the block. The check held
+/// the stored point of each spline wall's plane to 1e-12 mm (`SmSurfOfExtrusion` test #9),
+/// less than coordinates of 10,000 can carry, so halves were invalid and Split Body refused.
+#[test]
+fn a_block_with_spline_corners_splits_far_from_the_origin() {
+    use crate::sweep::{extrude, Curve, DraftCorner};
+
+    let (w, h, high, rx, ry) = (40.0, 30.0, 20.0, 2.0, 1.2);
+    // each corner takes off 97/500 of its rx by ry box: the area between the cubic and the
+    // corner, the integral of x dy along the curve in closed form
+    let half = (w * h - 4.0 * 97.0 / 500.0 * rx * ry) * high / 2.0;
+    let o = [1e4, -1e4, 1e4];
+    let k = [1.0 / 3.0, 2.0 / 3.0, 2.0 / 3.0];
+    for turn in [0.3, 0.7, 1.1, 1.5, 1.9, 2.3, 2.7, 3.1] {
+        // the frame turned by `turn` about k (Rodrigues)
+        let (c, s) = (f64::cos(turn), f64::sin(turn));
+        let rot = |v: [f64; 3]| -> [f64; 3] {
+            let kv = k[0] * v[0] + k[1] * v[1] + k[2] * v[2];
+            let kxv = [
+                k[1] * v[2] - k[2] * v[1],
+                k[2] * v[0] - k[0] * v[2],
+                k[0] * v[1] - k[1] * v[0],
+            ];
+            std::array::from_fn(|i| v[i] * c + kxv[i] * s + k[i] * kv * (1.0 - c))
+        };
+        let (x, y, z) = (rot(X), rot(Y), rot(Z));
+        let at = |p: [f64; 3]| -> [f64; 3] {
+            std::array::from_fn(|i| o[i] + p[0] * x[i] + p[1] * y[i] + p[2] * z[i])
+        };
+        let p = |u: f64, v: f64| at([u, v, 0.0]);
+        let line = |a: [f64; 3], b: [f64; 3]| Curve::Line { start: a, end: b };
+        let toward = |a: [f64; 3], b: [f64; 3]| -> [f64; 3] {
+            std::array::from_fn(|i| a[i] + (b[i] - a[i]) * 0.6)
+        };
+        let corner = |a: [f64; 3], tip: [f64; 3], b: [f64; 3]| Curve::Nurbs {
+            degree: 3,
+            points: [a, toward(a, tip), toward(b, tip), b]
+                .iter()
+                .map(|q| [q[0], q[1], q[2], 1.0])
+                .collect(),
+            knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        };
+        let profile = [
+            line(p(rx, 0.0), p(w - rx, 0.0)),
+            corner(p(w - rx, 0.0), p(w, 0.0), p(w, ry)),
+            line(p(w, ry), p(w, h - ry)),
+            corner(p(w, h - ry), p(w, h), p(w - rx, h)),
+            line(p(w - rx, h), p(rx, h)),
+            corner(p(rx, h), p(0.0, h), p(0.0, h - ry)),
+            line(p(0.0, h - ry), p(0.0, ry)),
+            corner(p(0.0, ry), p(0.0, 0.0), p(rx, 0.0)),
+        ];
+        let made = extrude(&profile, z, high, 0.0, DraftCorner::Curvature, true).unwrap();
+        let (record, _) = made.to_record().unwrap();
+        let (b, _) = Body::from_record(&record, false).unwrap();
+        let tool = plane(
+            at([0.0, 0.0, high / 2.0]),
+            x,
+            y,
+            [-100.0, 100.0],
+            [-100.0, 100.0],
+        );
+        let (back, front) = split_body(&b, &tool)
+            .unwrap()
+            .expect("the plane cuts the block");
+        valid(&format!("back, turned {turn}"), &back);
+        valid(&format!("front, turned {turn}"), &front);
+        for part in [&back, &front] {
+            assert!(
+                rel(volume(part), half) < 1e-9,
+                "turned {turn}: {}",
+                volume(part)
+            );
+        }
+    }
+}
+
+/// tangency-labs/solidcraft#40941: the side of a post r 20 x 40 with a bar r 5 along x at
+/// mid-height joined to it, or a hole of that size through it, split by a level plane. Where the
+/// plane only touches the bar's or the hole's rim (z = 25 above it, 15 below) the side parts into
+/// two as it does a hair higher or lower. The body's area stays.
+#[test]
+fn a_posts_side_splits_where_the_plane_touches_the_rim_of_a_bar_or_a_hole() {
+    rig_fixes();
+    let mut wrong = Vec::new();
+    let angles = [0.0_f64, 0.6131, std::f64::consts::FRAC_PI_2, 2.5];
+    let mut rows = Vec::new();
+    for hole in [false, true] {
+        for z in [15.0, 25.0] {
+            for seam in angles {
+                rows.extend(angles.map(|turned| (hole, z, seam, turned, 1.0, 0.0)));
+            }
+            // far from the origin, larger and smaller
+            for (scale, far) in [(1.0, 1000.0), (10.0, 0.0), (0.1, 0.0)] {
+                rows.push((hole, z, 0.6131, 0.6131, scale, far));
+            }
+        }
+    }
+    for (hole, z, seam, turned, scale, far) in rows {
+        let row = format!("hole {hole} z {z} seam {seam} turned {turned} x{scale} at {far}");
+        match post_side_split(hole, [20.0, 5.0], 0.0, z, [seam, turned], scale, far) {
+            Ok((1, rel)) if rel < 1e-9 => {}
+            other => wrong.push(format!("{row}: {other:?}")),
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Splits the side of a post of radius `radii[0]` and height 40, its axis at (`far`, `far`),
+/// with a bar of radius `radii[1]` along x at (`y`, 20) joined to it, or a hole there, by the
+/// plane at height `z`: the faces gained and the area's relative change, or the refusal. The
+/// seams lie at `seams` from y (the bar's) and from x (the post's); all is `scale` times as large.
+fn post_side_split(
+    hole: bool,
+    radii: [f64; 2],
+    y: f64,
+    z: f64,
+    seams: [f64; 2],
+    scale: f64,
+    far: f64,
+) -> std::result::Result<(usize, f64), String> {
+    let post = crate::make_cylinder([0.0; 3], radii[0] * scale, 40.0 * scale).unwrap();
+    let (s, c) = seams[1].sin_cos();
+    let at = far * scale;
+    let turn = [
+        [c, s, 0.0, 0.0],
+        [-s, c, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [at, at, 0.0, 1.0],
+    ];
+    post.transform(&turn).unwrap();
+    let reach = 1.5 * radii[0];
+    let (from, length) = if hole {
+        (-reach, 2.0 * reach)
+    } else {
+        (0.0, reach)
+    };
+    let bar = crate::make_cylinder([0.0; 3], radii[1] * scale, length * scale).unwrap();
+    let (s, c) = seams[0].sin_cos();
+    let along_x = [
+        [0.0, c, s, 0.0],
+        [0.0, -s, c, 0.0],
+        [1.0, 0.0, 0.0, 0.0],
+        [at + from * scale, at + y * scale, 20.0 * scale, 1.0],
+    ];
+    bar.transform(&along_x).unwrap();
+    let op = if hole {
+        crate::BooleanOp::Subtract
+    } else {
+        crate::BooleanOp::Union
+    };
+    let b = crate::boolean::boolean(post, bar, op)
+        .map_err(|e| format!("part: {e}"))?
+        .ok_or("no part")?;
+    let o = kernel_order(&b);
+    let faces = o.faces.len();
+    let whole = area(&b);
+    let reach = [-2.0 * radii[0] * scale, 2.0 * radii[0] * scale];
+    let level = |z: f64| plane([at, at, z * scale], X, Y, reach, reach);
+    // the side is the one face a plane near the foot parts
+    let side = (0..faces)
+        .find(|&f| {
+            matches!(split_faces(&b, &o, &[f], &[level(2.0)]),
+                Ok(Some((r, _))) if kernel_order(&r).faces.len() > faces)
+        })
+        .ok_or("no side")?;
+    let (r, _) = split_faces(&b, &o, &[side], &[level(z)])
+        .map_err(|e| e.to_string())?
+        .ok_or("not cut")?;
+    let report = r.check(crate::CheckLevel::All).unwrap();
+    if !report.is_valid() {
+        return Err(report.text);
+    }
+    Ok((kernel_order(&r).faces.len() - faces, rel(area(&r), whole)))
+}
+
+/// A cubic spline sheet over `[0, 1]^2`, its rows of control points at (x, z), straight along y
+/// from 0 to 10, the first row's inner points `waver` to both sides along x.
+fn cubic_sheet(rows: [[f64; 2]; 4], waver: f64) -> Tool {
+    let bezier = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+    let mut points: Vec<Vec<[f64; 3]>> = rows
+        .iter()
+        .map(|[x, z]| {
+            (0..4)
+                .map(|j| [*x, f64::from(j) * 10.0 / 3.0, *z])
+                .collect()
+        })
+        .collect();
+    points[0][1][0] += waver;
+    points[0][2][0] -= waver;
+    Tool {
+        surface: RecordSurface::Spline {
+            u_knots: bezier.clone(),
+            v_knots: bezier,
+            points,
+        },
+        domain: [[0.0, 1.0]; 2],
+    }
+}
+
+/// A sheet from one edge of the cube to the edge across from it, a fit's error off the first,
+/// is put on it; over a part of its box it is left alone, as what came back would cover it all
+/// (solidcraft#41734).
+#[test]
+fn a_tool_is_fitted_over_its_whole_box_only() {
+    let (c, _) = cube();
+    let mut tool = cubic_sheet([[0.0, 10.0], [3.0, 7.0], [6.0, 4.0], [10.0, 0.0]], 1e-3);
+    let made = fitted_tool(&tool, &c, 5e-3).unwrap().expect("a hair off");
+    let RecordSurface::Spline { points, .. } = &made.surface else {
+        panic!("a spline")
+    };
+    let side: Vec<_> = points[0].iter().collect();
+    assert!(
+        side.iter()
+            .all(|p| p[0].abs() < 1e-6 && (p[2] - 10.0).abs() < 1e-6),
+        "{side:?}"
+    );
+    for part in [[[0.25, 0.75], [0.0, 1.0]], [[0.0, 1.0], [0.0, 0.5]]] {
+        tool.domain = part;
+        assert!(fitted_tool(&tool, &c, 5e-3).unwrap().is_none(), "{part:?}");
+    }
+}
+
+/// A sheet that starts at a sharp edge and first runs a hair out of it is past both walls there:
+/// put behind one it is past the other again, so it is left alone (solidcraft#41734). At one
+/// wall only it is kept behind it.
+#[test]
+fn a_tool_past_both_walls_of_a_sharp_edge_is_not_fitted() {
+    use crate::sweep::{extrude, Curve, DraftCorner};
+    let tip = [[0.0, 0.0, 0.0], [20.0, 0.0, 3.5], [20.0, 0.0, -3.5]];
+    let lines: Vec<Curve> = (0..3)
+        .map(|i| Curve::Line {
+            start: tip[i],
+            end: tip[(i + 1) % 3],
+        })
+        .collect();
+    let up = [0.0, 1.0, 0.0];
+    let wedge = extrude(&lines, up, 10.0, 0.0, DraftCorner::Curvature, true).unwrap();
+    let out = cubic_sheet([[0.0, 0.0], [-1e-3, 0.0], [5.0, 0.0], [12.0, 0.0]], 0.0);
+    assert!(fitted_tool(&out, &wedge, 1e-3).unwrap().is_none());
+    let one = cubic_sheet([[0.0, 0.0], [1e-3, 4e-4], [5.0, 0.0], [12.0, 0.0]], 0.0);
+    assert!(fitted_tool(&one, &wedge, 1e-3).unwrap().is_some());
 }

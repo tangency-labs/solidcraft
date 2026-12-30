@@ -1,7 +1,7 @@
 //! Context-menu actions for camera navigation, visibility, and section views.
 
 use crate::SolveApp;
-use crate::context_menu::{RenameWhat, body_feature, id_of, start_rename, strs};
+use crate::context_menu::{RenameWhat, body_feature, id_of, start_rename};
 use crate::ui_kit::Item;
 use egui::Pos2;
 use serde_json::{Value, json};
@@ -22,8 +22,13 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
         }
         "ui.showAllBodies" => {
             // Bodies, placements and the Bodies folders and groups only, in one step: hidden
-            // sketches, construction items and joints stay hidden (#22707).
-            let _ = app.run("browser.visibility", json!({ "folder": "bodies", "visible": true }));
+            // sketches, construction items and joints stay hidden (#22707). On components, those in them
+            // alone (#42087).
+            let mut shown = json!({ "folder": "bodies", "visible": true });
+            if let Some(paths) = p.get("paths") {
+                shown["paths"] = paths.clone();
+            }
+            let _ = app.run("browser.visibility", shown);
         }
         "ui.isolate" => {
             // The picked bodies stay (shown if they were hidden) and everything else goes, other
@@ -185,10 +190,15 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
                 crate::view_gizmo::pick_style(app, style);
             }
         }
+        "ui.navigatorPosition" => {
+            if let Some(position) = p.get("position").and_then(|v| serde_json::from_value(v.clone()).ok()) {
+                app.preferences.navigator_position = position;
+            }
+        }
         "ui.navPreset" => {
             // Picked here, a preset sets what Preferences › Navigation sets for it.
             if let Some(preset) = crate::prefs::NAV_PRESETS.iter().find(|preset| p.get("preset").and_then(Value::as_str) == Some(preset.id)) {
-                crate::prefs::choose_nav_preset(&mut app.preferences, preset);
+                app.preferences.navigation.choose_preset(preset);
             }
         }
         "ui.findJoint" => {
@@ -241,8 +251,15 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
             }
         }
         "ui.groupContentsVisible" => {
-            if let (Some(group), Some(scope)) = (id_of(p, "group"), p.get("scope").and_then(Value::as_str)) {
+            if let (Some(group), Some(scope)) =
+                (p.get("group").and_then(solidcraft_engine::doc::ids::ObjectId::from_json), p.get("scope").and_then(Value::as_str))
+            {
                 crate::browser::toggle_group_contents(app, group, scope);
+            }
+        }
+        "ui.bodiesFolderVisible" => {
+            if let (Some(component), Some(scope)) = (id_of(p, "component"), p.get("scope").and_then(Value::as_str)) {
+                crate::browser::toggle_bodies_folder(app, component, scope);
             }
         }
         "ui.sketchesFolderVisible" => {
@@ -250,20 +267,31 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
                 crate::browser::toggle_sketches_folder(app, component, scope);
             }
         }
+        "ui.canvasesFolderVisible" => crate::browser::toggle_canvases_folder(app),
         "ui.originAll" => {
             app.set_origin_shown(true);
             let _ = app.run("browser.visibility", json!({ "items": ["O", "X", "Y", "Z", "XY", "XZ", "YZ"], "visible": true }));
         }
         "ui.originPart" => {
             let show = p.get("show").and_then(Value::as_bool).unwrap_or(true);
-            let keys = strs(p, "keys");
+            // A construction item goes by its feature id (a number), an origin item by its name:
+            // a name may also be a body's (#28152).
+            let keys: Vec<&Value> =
+                p.get("keys").and_then(Value::as_array).map(|a| a.iter().filter(|k| k.is_string() || k.is_u64()).collect()).unwrap_or_default();
             if !keys.is_empty() {
                 let _ = app.run("browser.visibility", json!({ "items": keys, "visible": show }));
             }
         }
+        "ui.lookAtSection" => {
+            if let Some(section) = p.get("section") {
+                crate::section_look_at::look_at(app, section);
+            }
+        }
         "ui.lookAt" => {
             let st = crate::open_meshing::session_world(&app.session);
-            if let Some(ss) = id_of(p, "sketch").and_then(|id| st.sketch(id)) {
+            if let Some(section) = p.get("section") {
+                crate::section_look_at::look_at(app, section);
+            } else if let Some(ss) = id_of(p, "sketch").and_then(|id| st.sketch(id)) {
                 let to = crate::dialogs::onto_sketch(app.cam.looking_from(ss.plane.normal()), ss);
                 app.animate_to(to);
             } else if let Some(plane) = p.get("plane").and_then(Value::as_str).and_then(|name| crate::dialogs::plane_by_name(&app.session, name)) {

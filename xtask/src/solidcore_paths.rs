@@ -373,7 +373,13 @@ mod tests {
     #[test]
     fn idents_come_from_solidcore_packages() {
         let m = |n: &str| (String::new(), format!("[package]\nname = \"{n}\"\n"));
-        let got = solidcore_idents(&[m("solidcore"), m("solidcore-ops"), m("goldens"), (String::new(), "[workspace]\n".into())]);
+        let got = solidcore_idents(&[
+            m("solidcore"),
+            m("solidcore-ops"),
+            m("solidcore-weld-values"),
+            m("goldens"),
+            (String::new(), "[workspace]\n".into()),
+        ]);
         assert_eq!(got, ["solidcore", "solidcore_ops"]);
     }
 

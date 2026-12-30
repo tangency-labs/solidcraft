@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 use solidcraft_derive::json;
 
-use super::{InsertMeshParams, MeshInserted, StepNamesParam, UpAxis};
+use super::{InsertMeshParams, MeshInserted, StepNamesParam, StlToStepParams, UpAxis};
 use crate::schema::tests::{assert_keys, assert_strict_keeps_todays_errors, conforms};
 use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
 
@@ -67,6 +67,37 @@ fn strict_keeps_todays_errors() {
         // A file that isn't there.
         ("file.insert_mesh", json!({"path": "does-not-exist.stl"})),
         ("file.insert_mesh", json!({"path": "does-not-exist.glb", "up": "Z", "names": " Auto ", "folder": false})),
+    ]);
+}
+
+/// #32368: Convert STL to STEP had no contract, so command search took it for a command that
+/// runs without values and offered it, where it could only fail on its missing `input`.
+#[test]
+fn stl_to_step_has_a_contract_that_requires_its_two_files() {
+    assert_keys(input_schema_for::<StlToStepParams>(), &["input", "output", "tolerance", "units"]);
+    let schema = serde_json::to_value(input_schema_for::<StlToStepParams>()).unwrap();
+    assert_eq!(schema["required"], json!(["input", "output"]));
+    let spec = crate::cmd::command_specs().into_iter().find(|c| c.id == "file.stl_to_step").unwrap();
+    let listed = serde_json::to_value(spec.contract.expect("a contract").input_schema()).unwrap();
+    assert_eq!(listed["required"], json!(["input", "output"]), "the command's own contract is this one");
+    assert!(spec.output.is_some());
+    let long = "x".repeat(4096);
+    assert_strict_keeps_todays_errors(&[
+        ("file.stl_to_step", json!({})),
+        ("file.stl_to_step", json!({"input": "a.stl"})),
+        ("file.stl_to_step", json!({"output": "a.step"})),
+        ("file.stl_to_step", json!({"input": " ", "output": "a.step"})),
+        ("file.stl_to_step", json!({"input": 5, "output": "a.step"})),
+        ("file.stl_to_step", json!({"input": "a.stl", "output": null})),
+        ("file.stl_to_step", json!({"input": long, "output": "a.step"})),
+        ("file.stl_to_step", json!({"input": "a.obj", "output": "a.txt"})),
+        ("file.stl_to_step", json!({"input": "a.stl", "output": "a.txt", "tolerance": 5})),
+        ("file.stl_to_step", json!({"input": "a.STL", "output": "a.STP", "tolerance": 5, "units": "yd"})),
+        ("file.stl_to_step", json!({"input": "a.stl", "output": "a.step", "tolerance": " "})),
+        ("file.stl_to_step", json!({"input": "a.stl", "output": "a.step", "units": "yd"})),
+        ("file.stl_to_step", json!({"input": "a.stl", "output": "a.step", "units": 5})),
+        // A file that isn't there.
+        ("file.stl_to_step", json!({"input": "does-not-exist.stl", "output": "a.step", "units": "MM", "tolerance": "0.1 mm"})),
     ]);
 }
 

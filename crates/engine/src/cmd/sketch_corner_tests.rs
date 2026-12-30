@@ -349,6 +349,43 @@ fn a_chamfer_where_two_lines_lie_in_line_is_refused() {
     }
 }
 
+/// A chamfer distance of zero or less is refused as a wrong size, not as "too large for these
+/// lines" (which is what a corner too short for the distance says), for each of the three chamfers.
+#[test]
+fn a_chamfer_distance_of_zero_or_less_is_refused_as_not_positive() {
+    let mut s = new_sketch();
+    let c = curves(&run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]})));
+    let n = sk(&s).curves.len();
+    let cases = [
+        ("sketch.chamfer.equal_distance", json!({"distance": 0}), "distance"),
+        ("sketch.chamfer.equal_distance", json!({"distance": -1}), "distance"),
+        ("sketch.chamfer.two_distance", json!({"distance": 0, "distance2": 2}), "distance"),
+        ("sketch.chamfer.two_distance", json!({"distance": 2, "distance2": 0}), "distance2"),
+        ("sketch.chamfer.two_distance", json!({"distance": 2, "distance2": -3}), "distance2"),
+        ("sketch.chamfer.distance_angle", json!({"distance": 0, "angle": 45}), "distance"),
+        ("sketch.chamfer.distance_angle", json!({"distance": -2, "angle": 45}), "distance"),
+    ];
+    for (cmd, mut p, name) in cases {
+        p["a"] = json!(c[0]);
+        p["b"] = json!(c[1]);
+        let e = s.execute(cmd, &p).unwrap_err().to_string();
+        assert!(e.contains(&format!("`{name}` must be positive")), "{cmd} {p}: {e}");
+        assert_eq!(sk(&s).curves.len(), n, "{cmd} {p}");
+        // The same distances on several corners at once are refused alike.
+        let mut many = p.clone();
+        many["points"] = json!([{"a": c[0], "b": c[1]}, {"a": c[1], "b": c[2]}]);
+        if let Some(o) = many.as_object_mut() {
+            o.remove("a");
+            o.remove("b");
+        }
+        let e = s.execute(cmd, &many).unwrap_err().to_string();
+        assert!(e.contains("must be positive"), "{cmd} {many}: {e}");
+    }
+    // A corner too short for a positive distance still says so.
+    let e = s.execute("sketch.chamfer.equal_distance", &json!({"a": c[0], "b": c[1], "distance": 25})).unwrap_err().to_string();
+    assert!(e.contains("too large"), "{e}");
+}
+
 /// A round that would use up a whole arc is refused, as one too large for two lines is: a
 /// quarter arc of radius 5 running into a line along it, rounded with radius 5, was left as an
 /// arc of no length (found by a local trim fuzzer).
@@ -656,6 +693,50 @@ fn a_fillet_brings_two_offset_lines_that_do_not_meet_to_their_corner() {
     assert!(u0.dist(Vec2::new(-50.0, 10.0)) < 1e-6 || u1.dist(Vec2::new(-50.0, 10.0)) < 1e-6, "undo: {u0:?} {u1:?}");
 }
 
+/// #34795: a square stands on a plate whose top edge runs past the square's corner on both sides.
+/// A solved sketch leaves the square's corner a few millionths of a millimetre off the plate's
+/// top edge (the solver accepts such a residual, and profiles count the end as touching), and
+/// Sketch Fillet refused the corner as if the two lines did not meet: "doesn't reach the other
+/// line, and its end that would move there is held by other geometry". It refused the same way
+/// after Break split the plate's edge at the corner. The corner is rounded, the plate's edge is
+/// split there and its far piece is kept.
+#[test]
+fn a_fillet_rounds_a_corner_standing_a_hair_off_an_edge_that_runs_past_it() {
+    let off = 5e-6;
+    let side = |r: &Value, k: &str| r["sides"][k].as_str().unwrap().to_string();
+    for broken in [false, true] {
+        let mut s = new_sketch();
+        let sq = run(&mut s, "sketch.rectangle.center", json!({"center": [0, 0], "corner": [17, 17]}));
+        let plate = run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-45, -21], "p1": [35, -17.0 - off]}));
+        let (left, top) = (side(&sq, "left"), side(&plate, "top"));
+        if broken {
+            run(&mut s, "sketch.break", json!({"curve": top, "points": [[-17.0, -17.0 - off]]}));
+        }
+        let r = s.execute("sketch.fillet", &json!({"a": top, "b": left, "end": "start", "radius": 2}));
+        let r = r.unwrap_or_else(|e| panic!("broken {broken}: {e}"));
+        assert!(solved(&s), "broken {broken}: {r}");
+        let k = sk(&s);
+        let arc = k.curve_index(&curves(&r)[0]).unwrap();
+        let CurveKind::Arc { c, .. } = k.curves[arc].kind else { panic!("an arc") };
+        assert!((k.radius(arc).unwrap() - 2.0).abs() < 1e-7, "broken {broken}");
+        assert!(k.point(c).unwrap().dist(Vec2::new(-15.0, -15.0)) < 1e-4, "broken {broken}: centre {:?}", k.point(c));
+        // The plate's edge still reaches its far corner (-45, -17): its piece past the corner is kept.
+        let reaches = k.curves.iter().any(|cv| {
+            matches!(cv.kind, CurveKind::Line { a, b } if [a, b].iter().any(|&e| k.point(e).is_some_and(|q| q.dist(Vec2::new(-45.0, -17.0)) < 1e-4))
+                && [a, b].iter().any(|&e| k.point(e).is_some_and(|q| q.dist(Vec2::new(-17.0, -17.0)) < 1e-4)))
+        });
+        assert!(reaches, "broken {broken}: the plate's edge from the corner to (-45, -17) is kept");
+    }
+    // An end exactly on a line, 5e-6 mm from the line's held end (the origin): still a T-junction
+    // split there, as before, though that end lies within `END_TOL` of the origin.
+    let mut s = new_sketch();
+    let line = |s: &mut Session, pts: Value| curves(&run(s, "sketch.line", json!({"points": pts, "connect": false, "infer": false})))[0].clone();
+    let bar = line(&mut s, json!(["origin", [10, 0]]));
+    let stem = line(&mut s, json!([[5e-6, 0], [5e-6, 10]]));
+    let r = run(&mut s, "sketch.fillet", json!({"a": bar, "b": stem, "end": "end", "radius": 0.1}));
+    assert!(solved(&s), "{r}");
+}
+
 /// Two parallel lines are joined by a half circle at the chosen end, tangent to both, and each
 /// line is cut back to its ends (#16238). Lines that lie on each other, or that do not overlap,
 /// are refused, and an ordinary corner fillet is as before.
@@ -930,6 +1011,15 @@ fn a_fillet_rounds_an_arc_and_conic_corner_and_both_corners_of_one_conic() {
     let before = sk(&s);
     let f = run(&mut s, "sketch.fillet", json!({"a": arc, "b": c, "radius": 1}));
     check_round(&s, &before, &curves(&f)[0], [&arc, &c], 1.0);
+
+    // Cutting back the arc would shorten a separate line held equal to it.
+    run(&mut s, "edit.undo", json!({}));
+    let line = curves(&run(&mut s, "sketch.line", json!({"points": [[0, 25], [14, 25]], "infer": false})))[0].clone();
+    run(&mut s, "sketch.constraint.equal", json!({"a": arc, "b": line}));
+    let before = sk(&s);
+    let e = s.execute("sketch.fillet", &json!({"a": arc, "b": c, "radius": 1})).unwrap_err().to_string();
+    assert!(e.contains("measures how far"), "{e}");
+    assert_eq!(sk(&s), before);
 
     let mut s = new_sketch();
     let a = curves(&run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "connect": false})))[0].clone();
@@ -1552,12 +1642,28 @@ fn a_fillet_of_two_crossing_circles_rounds_both_crossings() {
         assert!(e.contains(why), "{circles}: {e}");
         assert_eq!(s.doc.to_json(), before, "{circles}");
     }
-    // A circle and a line are still not a corner.
+    // A crossing circle and line now form a supported corner; the circle opens into an arc.
     let mut s = new_sketch();
     let c = curves(&run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 30})))[0].clone();
     let l = curves(&run(&mut s, "sketch.line", json!({"points": [[-40, 10], [40, 10]], "connect": false})))[0].clone();
-    let e = s.execute("sketch.fillet", &json!({"a": l, "b": c, "radius": 5})).unwrap_err().to_string();
-    assert!(e.contains(&format!("`{c}` is a circle")), "{e}");
+    let before = s.doc.to_json();
+    let f = run(&mut s, "sketch.fillet", json!({"a": l, "b": c, "radius": 5}));
+    assert_eq!(curves(&f).len(), 1);
+    assert!(solved(&s));
+    let k = sk(&s);
+    let ci = k.curve_index(&c).unwrap();
+    assert!(matches!(k.curves[ci].kind, CurveKind::Arc { .. }));
+    assert!((k.radius(ci).unwrap() - 30.0).abs() < 1e-7);
+    let fi = k.curve_index(&curves(&f)[0]).unwrap();
+    assert!((k.radius(fi).unwrap() - 5.0).abs() < 1e-7);
+    // Tangency to y=10 places the round's centre exactly 5 mm from that line.
+    let centre = k.center(fi).unwrap();
+    assert!(((centre.y - 10.0).abs() - 5.0).abs() < 1e-7);
+    // Tangency to R30 requires an internal R25 or external R35 centre distance.
+    let distance = centre.dist(k.center(ci).unwrap());
+    assert!((distance - 25.0).abs().min((distance - 35.0).abs()) < 1e-7);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.to_json(), before);
 }
 
 /// A small circle that lies mostly inside a large one keeps its inner piece, its longer one
@@ -1788,4 +1894,666 @@ fn fillet_rounds_arcs_and_lines_meeting_at_a_t_junction_or_crossing() {
         assert!(err.contains("share a corner point"), "{err}");
         assert_eq!(s.doc.to_json(), before);
     }
+}
+
+/// #27442: A 3D filleted route tied to included points from a moving component solves with 0 DOF
+/// across large hinge rotations and rebuilds the swept pipe cleanly instead of leaving stale
+/// curves behind.
+#[test]
+fn a_3d_filleted_route_tied_to_moving_parts_solves_and_sweeps_across_hinge_angles() {
+    use std::f64::consts::PI;
+
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 20, "height": 10, "corner": [-30, -30, -40], "operation": "new", "body_name": "BaseBox"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [-5, -25, -5], "operation": "new", "body_name": "ArmBox"}));
+    run(&mut s, "component.create", json!({"name": "Base", "grounded": true, "activate": false}));
+    run(&mut s, "component.move_bodies", json!({"bodies": ["BaseBox"], "component": "Base"}));
+    run(&mut s, "component.create", json!({"name": "Arm", "activate": false}));
+    run(&mut s, "component.move_bodies", json!({"bodies": ["ArmBox"], "component": "Arm"}));
+    run(
+        &mut s,
+        "joint.create",
+        json!({
+            "type": "revolute",
+            "name": "Hinge",
+            "flip": true,
+            "limits": [[-10, 100]],
+            "a": {"occurrence": "Base:1", "point": [0, 0, 0], "z": [0, 1, 0]},
+            "b": {"occurrence": "Arm:1", "point": [0, 0, 0], "z": [0, 1, 0]}
+        }),
+    );
+    run(&mut s, "component.activate", json!({"component": "Arm"}));
+    run(&mut s, "sketch.create3d", json!({"name": "Mk_arm"}));
+    run(&mut s, "sketch.point3d", json!({"point": [0, 0, -10]}));
+    run(&mut s, "sketch.point3d", json!({"point": [0, 0, -20]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "component.activate", json!({"component": "Base"}));
+    run(&mut s, "sketch.create3d", json!({"name": "Mk_base"}));
+    run(&mut s, "sketch.point3d", json!({"point": [20, 0, -10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 50, "name": "B_plane"}));
+    let route = run(&mut s, "sketch.create", json!({"plane": "B_plane", "name": "B_route"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+    let included = run(
+        &mut s,
+        "sketch.include_3d",
+        json!({"refs": [{"point": "q2", "sketch": "Mk_arm"}, {"point": "q1", "sketch": "Mk_arm"}, {"point": "q1", "sketch": "Mk_base"}]}),
+    );
+    let links: Vec<String> = included["links"].as_array().unwrap().iter().map(|l| l["link"].as_str().unwrap().to_string()).collect();
+    let q_wires: Vec<String> = {
+        let k = sk(&s);
+        links.iter().map(|link| k.wires[k.link_wires(link)[0]].id.clone()).collect()
+    };
+    let lines = curves(&run(&mut s, "sketch.line3d", json!({"points": [[0, 0, -20], [0, 0, -10], [20, 0, -10]]})));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": format!("{}.start", lines[0]), "b": &q_wires[0]}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": format!("{}.end", lines[0]), "b": &q_wires[1]}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": format!("{}.end", lines[1]), "b": &q_wires[2]}));
+    let arc = curves(&run(&mut s, "sketch.fillet", json!({"a": &lines[0], "b": &lines[1], "radius": 3})))[0].clone();
+    run(&mut s, "sketch.finish", json!({}));
+
+    run(&mut s, "construct.plane.along_path", json!({"path": {"curve": &lines[0], "sketch": "B_route"}, "t": 0, "name": "B_start"}));
+    run(&mut s, "sketch.create", json!({"plane": "B_start", "name": "B_section"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 1}));
+    run(&mut s, "sketch.finish", json!({}));
+    let sweep = run(
+        &mut s,
+        "solid.sweep",
+        json!({"name": "B_sweep", "sketch": "B_section", "path_sketch": "B_route", "path": [&lines[0], &arc, &lines[1]], "operation": "new", "body_name": "B_pipe"}),
+    )["feature"]
+        .as_u64()
+        .unwrap();
+
+    for deg in [0.0_f64, 5.0, 10.0, 20.0, 40.0, 60.0, 0.0] {
+        run(&mut s, "joint.drive", json!({"joint": "Hinge", "value": deg}));
+        let route_res = s.model.result(route).unwrap();
+        assert!(route_res.error.is_none() && route_res.warning.is_none(), "deg={deg}: route={route_res:?}");
+        let sweep_res = s.model.result(sweep).unwrap();
+        assert!(sweep_res.error.is_none() && sweep_res.warning.is_none(), "deg={deg}: sweep={sweep_res:?}");
+
+        let st = s.model.state();
+        let ss = st.sketch(route).unwrap();
+        let wires_rep = ss.report.wires.as_ref().expect("wire solve report");
+        assert!(wires_rep.ok && wires_rep.dof == 0, "deg={deg}: {wires_rep:?}");
+
+        let pt = |id: &str| ss.sketch.wires.iter().find(|w| w.id == id).unwrap().pts[0];
+        let (p0, p1, p2) = (pt(&q_wires[0]), pt(&q_wires[1]), pt(&q_wires[2]));
+        // Independently derive expected world positions from the hinge angle (rotation by
+        // `deg` about +Y at the origin) rather than trusting sketch anchors alone.
+        let (s_rad, c_rad) = deg.to_radians().det_sin_cos();
+        let expected_p0 = cad_values::Vec3::new(-20.0 * s_rad, 0.0, -20.0 * c_rad);
+        let expected_p1 = cad_values::Vec3::new(-10.0 * s_rad, 0.0, -10.0 * c_rad);
+        let expected_p2 = cad_values::Vec3::new(20.0, 0.0, -10.0);
+        assert!(p0.dist(expected_p0) < 1e-6, "deg={deg}: p0={p0:?} expected={expected_p0:?}");
+        assert!(p1.dist(expected_p1) < 1e-6, "deg={deg}: p1={p1:?} expected={expected_p1:?}");
+        assert!(p2.dist(expected_p2) < 1e-6, "deg={deg}: p2={p2:?} expected={expected_p2:?}");
+        let (u, v) = ((expected_p0 - expected_p1).normalized().unwrap(), (expected_p2 - expected_p1).normalized().unwrap());
+        let alpha = u.cross(v).len().det_atan2(u.dot(v));
+        let setback = 3.0 / (0.5 * alpha).det_tan();
+        let expected_len = (expected_p0.dist(expected_p1) - setback) + 3.0 * (PI - alpha) + (expected_p2.dist(expected_p1) - setback);
+        let expected_vol = PI * expected_len;
+
+        let body = &st.body("B_pipe").expect("B_pipe built").body;
+        assert_eq!(body.topology().face_count(), 5, "deg={deg}: expected 5 faces");
+        let measured = solidcraft_kernel::measure(body).unwrap();
+        assert!((measured.volume - expected_vol).abs() < 0.05, "deg={deg}: measured={} vs expected={expected_vol}", measured.volume);
+    }
+}
+
+/// #31467: a fillet by corner point leaves out a projected line. The refusal names it and says to
+/// use Break Link, and nothing changes. After Break Link the corner rounds.
+#[test]
+fn a_fillet_by_point_names_the_projected_line_it_left_out() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": "10 mm", "operation": "new"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": "10 mm"}));
+    let link = run(&mut s, "sketch.project", json!({"refs": [{"edge": [20, 0, 10]}]}))["links"][0]["link"].as_str().unwrap().to_string();
+    let k = sk(&s);
+    let edge = k.curves.iter().enumerate().find(|(i, _)| k.is_linked_curve(*i)).map(|(_, c)| c.id.clone()).expect("the edge is projected");
+    let corner = k.points.iter().find(|p| p.link.is_some() && p.pos.dist(Vec2::new(40.0, 0.0)) < 1e-6).map(|p| p.id.clone()).expect("its end");
+    run(&mut s, "sketch.line", json!({"points": [corner, [40, -20]]}));
+    let before = s.doc.to_json();
+    let e = s.execute("sketch.fillet", &json!({"points": [corner], "radius": "3 mm"})).unwrap_err().to_string();
+    assert!(e.contains(&format!("`{edge}` is projected")) && e.contains("Break Link"), "{e}");
+    assert_eq!(s.doc.to_json(), before, "nothing changed");
+    run(&mut s, "sketch.break_link", json!({"link": link}));
+    let f = run(&mut s, "sketch.fillet", json!({"points": [corner], "radius": "3 mm"}));
+    assert_eq!(curves(&f).len(), 1, "{f}");
+}
+
+#[test]
+fn a_corner_given_by_a_missing_or_repeated_curve_says_so() {
+    let mut s = new_sketch();
+    let c = curves(&run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]})));
+    let before = s.doc.to_json();
+    // A curve that is not in the sketch is named; it used to be reported as "must be a line".
+    // The same curve twice used to be reported as "the lines are parallel".
+    for command in ["sketch.fillet", "sketch.chamfer.equal_distance"] {
+        let size = if command == "sketch.fillet" { json!({"radius": 2}) } else { json!({"distance": 2}) };
+        let mut ask = |a: &str, b: &str| {
+            let mut p = size.clone();
+            p["a"] = json!(a);
+            p["b"] = json!(b);
+            s.execute(command, &p).unwrap_err().to_string()
+        };
+        let e = ask(&c[0], "l99");
+        assert!(e.contains("unknown curve `l99`"), "{command}: {e}");
+        let e = ask("l99", &c[1]);
+        assert!(e.contains("unknown curve `l99`"), "{command}: {e}");
+        let e = ask(&c[0], &c[0]);
+        assert!(e.contains("two different curves") && !e.contains("parallel"), "{command}: {e}");
+        // A side left out is still asked for.
+        let mut p = size.clone();
+        p["a"] = json!(c[0]);
+        let e = s.execute(command, &p).unwrap_err().to_string();
+        assert!(e.contains("`b` must be a line"), "{command}: {e}");
+        assert_eq!(s.doc.to_json(), before, "{command}: a refusal changes nothing");
+        // A later corner of the same call is named the same way, and nothing is cut.
+        let mut p = size.clone();
+        p["points"] = json!([{"a": c[0], "b": c[1]}, {"a": c[2], "b": "l99"}]);
+        let e = s.execute(command, &p).unwrap_err().to_string();
+        assert!(e.contains("unknown curve `l99`"), "{command}: {e}");
+        assert_eq!(s.doc.to_json(), before, "{command}: a refusal changes nothing");
+    }
+    run(&mut s, "sketch.fillet", json!({"a": c[0], "b": c[1], "radius": 2}));
+}
+
+/// The refusal for a curve that is not there does not depend on which side it is given as, nor on
+/// the other side being a curve of a group (a group's corner refusal came first for a chamfer).
+#[test]
+fn an_unknown_curve_is_named_on_either_side_and_before_a_groups_refusal() {
+    let mut s = new_sketch();
+    run(
+        &mut s,
+        "sketch.insert_svg",
+        json!({"text": r#"<svg xmlns="http://www.w3.org/2000/svg" width="40mm" height="40mm" viewBox="0 0 40 40"><path d="M5 5 H35 V35 H5 Z"/></svg>"#, "group": true}),
+    );
+    let ids: Vec<String> = sk(&s).curves.iter().map(|c| c.id.clone()).collect();
+    assert!(ids.len() >= 2, "{ids:?}");
+    let before = s.doc.to_json();
+    for command in ["sketch.fillet", "sketch.chamfer.equal_distance"] {
+        let size = if command == "sketch.fillet" { json!({"radius": 2}) } else { json!({"distance": 2}) };
+        for (a, b) in [(ids[0].as_str(), "l99"), ("l99", ids[1].as_str())] {
+            let mut p = size.clone();
+            p["a"] = json!(a);
+            p["b"] = json!(b);
+            let e = s.execute(command, &p).unwrap_err().to_string();
+            assert!(e.contains("unknown curve `l99`"), "{command} {a} {b}: {e}");
+        }
+        assert_eq!(s.doc.to_json(), before, "{command}: a refusal changes nothing");
+    }
+}
+
+/// #35322: a fillet by corner point rounds a line and an arc when a construction line ends at the
+/// corner too, as the `a`, `b` form does.
+#[test]
+fn a_fillet_by_point_rounds_a_line_and_an_arc_beside_a_construction_line() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, -10]]}));
+    run(&mut s, "sketch.line", json!({"points": ["l1.end", [0, -20]]}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": "l1.end", "end": "l1.start", "through": [-5, -5]}));
+    run(&mut s, "sketch.construction", json!({"value": true, "curves": ["l1"]}));
+    let f = run(&mut s, "sketch.fillet", json!({"points": ["l1.end"], "radius": "1 mm"}));
+    assert_eq!(curves(&f).len(), 1, "{f}");
+}
+
+/// Construction lines and centerlines are never part of a profile, so the round or chamfer added
+/// between two of them is construction too. A corner with a solid side gets a solid curve.
+#[test]
+fn a_fillet_or_chamfer_between_guide_curves_is_construction() {
+    let flags = |s: &Session, reply: &Value| {
+        let sk = sk(s);
+        curves(reply).iter().map(|id| sk.curves[sk.curve_index(id).unwrap()].construction).collect::<Vec<_>>()
+    };
+    let corner = |line_type: &str, sides: [bool; 2]| {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.line", json!({"points": [[0, 20], [0, 0], [20, 0]], "ids": ["a", "b"]}));
+        let picked: Vec<_> = ["a", "b"].into_iter().zip(sides).filter_map(|(id, on)| on.then_some(id)).collect();
+        if !picked.is_empty() {
+            run(&mut s, line_type, json!({"value": true, "curves": picked}));
+        }
+        s
+    };
+    for (command, size) in [
+        ("sketch.fillet", json!({"radius": 2})),
+        ("sketch.chamfer.equal_distance", json!({"distance": 2})),
+        ("sketch.chamfer.two_distance", json!({"distance": 2, "distance2": 3})),
+        ("sketch.chamfer.distance_angle", json!({"distance": 2, "angle": 30})),
+    ] {
+        let mut p = size;
+        p["a"] = json!("a");
+        p["b"] = json!("b");
+        for line_type in ["sketch.construction", "sketch.centerline"] {
+            for (sides, want) in [([true, true], true), ([true, false], false), ([false, true], false)] {
+                let mut s = corner(line_type, sides);
+                let r = run(&mut s, command, p.clone());
+                assert_eq!(flags(&s, &r), [want], "{command} {line_type} {sides:?}");
+            }
+        }
+    }
+
+    // Two parallel construction lines joined by a half circle.
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0]], "construction": true, "ids": ["a"]}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 10], [20, 10]], "construction": true, "ids": ["b"]}));
+    let r = run(&mut s, "sketch.fillet", json!({"a": "a", "b": "b", "radius": 5}));
+    assert_eq!(flags(&s, &r), [true], "parallel lines");
+
+    // A line meeting an arc, and a line meeting a conic.
+    for conic in [false, true] {
+        for command in ["sketch.fillet", "sketch.chamfer.equal_distance"] {
+            // A chamfer of a line and an arc goes the same way as one with a conic.
+            let mut s = new_sketch();
+            run(&mut s, "sketch.line", json!({"points": [[-20, 2], [0, 5]], "construction": true, "ids": ["a"]}));
+            let side = if conic {
+                run(&mut s, "sketch.conic", json!({"start": "a.end", "apex": [0, 15], "end": [10, 15], "rho": 0.5}))
+            } else {
+                run(&mut s, "sketch.arc.three_point", json!({"start": "a.end", "end": [10, 15], "through": [2.9289322, 12.0710678]}))
+            };
+            let side = curves(&side)[0].clone();
+            run(&mut s, "sketch.construction", json!({"value": true, "curves": [side]}));
+            let r = run(&mut s, command, json!({"a": "a", "b": side, "radius": 2, "distance": 2}));
+            assert_eq!(flags(&s, &r), [true], "{command} conic: {conic}");
+        }
+    }
+
+    // A radius that uses up the middle line joins the first round, construction or not: no
+    // extra construction line is left in its place.
+    let u = |construction: bool| {
+        let mut s = new_sketch();
+        let points = [[0, 10], [0, 0], [10, 0], [10, 10]];
+        run(&mut s, "sketch.line", json!({"points": points, "construction": construction, "ids": ["a", "b", "c"]}));
+        run(&mut s, "sketch.fillet", json!({"a": "a", "b": "b", "radius": 5}));
+        run(&mut s, "sketch.fillet", json!({"a": "b", "b": "c", "radius": 5}));
+        sk(&s)
+    };
+    let (solid, guide) = (u(false), u(true));
+    assert_eq!(guide.curves.len(), solid.curves.len());
+    assert!(guide.curves.iter().all(|c| c.construction), "{:?}", guide.curves);
+}
+
+/// A fillet or chamfer keeps a pattern copy's corner, or the original's, as a virtual sharp
+/// corner under a new name (the pattern relation still places it). The pattern must follow the
+/// new name: it named the old one, so a pattern whose Quantity is an expression was refused
+/// with "invalid sketch pattern instance" at the next evaluation, and one without lost its
+/// association silently (#34813).
+#[test]
+fn fillet_and_chamfer_at_a_circular_pattern_corner_keep_the_pattern() {
+    let mut s = new_sketch();
+    run(&mut s, "parameters.add", json!({"name":"N","expression":"4","unit":""}));
+    run(&mut s, "sketch.line", json!({"points":[[0,173.5],[26.5,173.5],[26.5,200]],"ids":["la","lb"]}));
+    run(&mut s, "sketch.pattern.circular", json!({"entities":["la","lb"],"center":[100,100],"count":"N"}));
+    let at = |s: &Session, x: f64, y: f64| {
+        let sk = sk(s);
+        let found: Vec<_> = sk.points.iter().filter(|p| p.pos.dist(Vec2::new(x, y)) < 1e-6).map(|p| p.id.clone()).collect();
+        assert_eq!(found.len(), 1, "one point at ({x}, {y}): {found:?}");
+        found[0].clone()
+    };
+    // The copy turned half a turn about (100, 100) has its corner at (173.5, 26.5).
+    let copy_corner = at(&s, 173.5, 26.5);
+    let fillet = run(&mut s, "sketch.fillet", json!({"points":[copy_corner],"radius":"4"}));
+    // The original's corner, chamfered.
+    let original_corner = at(&s, 26.5, 173.5);
+    run(&mut s, "sketch.chamfer.equal_distance", json!({"points":[original_corner],"distance":3}));
+    let check = |sketch: &solidcraft_sketch::Sketch, copies: usize| {
+        assert_eq!(sketch.patterns.len(), 1, "the pattern is kept");
+        assert_eq!(sketch.patterns[0].instances.len(), copies - 1);
+        sketch.validate_patterns().unwrap();
+        for instance in &sketch.patterns[0].instances {
+            for (seed, copy) in &instance.points {
+                assert!(sketch.resolve_point(seed).is_some() && sketch.resolve_point(copy).is_some(), "{seed} {copy}");
+            }
+        }
+    };
+    check(&sk(&s), 4);
+    assert!(solved(&s));
+    let arc = sk(&s).curve_index(fillet["curves"][0].as_str().unwrap()).unwrap();
+    assert!((sk(&s).radius(arc).unwrap() - 4.0).abs() < 1e-6);
+    // The Quantity still follows its parameter, and the filleted copy keeps its round.
+    run(&mut s, "parameters.change", json!({"name":"N","expression":"5"}));
+    check(&sk(&s), 5);
+    assert!(solved(&s));
+    assert!(sk(&s).curve_index(fillet["curves"][0].as_str().unwrap()).is_some());
+    let reopened = solidcraft_doc::format::read(&s.doc.to_json()).unwrap();
+    check(reopened.sketch(s.active_sketch.unwrap()).unwrap(), 5);
+}
+
+/// A fillet at a pattern copy's line-arc corner trims the copied arc to the fillet's tangent
+/// point. The pattern keeps the copy (#34813), and its upkeep before each solve must not move
+/// the copied arc's end back to the virtual sharp corner the seed's arc end maps to.
+#[test]
+fn fillet_at_a_pattern_copy_line_arc_corner_keeps_the_trimmed_arc() {
+    let mut s = new_sketch();
+    let l = curves(&run(&mut s, "sketch.line", json!({"points": [[0, 20], [0, 10]]})))[0].clone();
+    let a = curves(&run(&mut s, "sketch.arc.three_point", json!({"start": format!("{l}.end"), "end": [10, 0], "through": [7.0710678, 7.0710678]})))
+        [0]
+    .clone();
+    run(&mut s, "sketch.pattern.circular", json!({"entities": [l, a], "center": [100, 100], "count": 4}));
+    // The copy turned half a turn about (100, 100) has its corner at (200, 190).
+    let corner: Vec<_> = sk(&s).points.iter().filter(|p| p.pos.dist(Vec2::new(200.0, 190.0)) < 1e-6).map(|p| p.id.clone()).collect();
+    assert_eq!(corner.len(), 1, "{corner:?}");
+    let fillet = run(&mut s, "sketch.fillet", json!({"points": [corner[0]], "radius": 2}));
+    let fillet = sk(&s).curve_index(fillet["curves"][0].as_str().unwrap()).unwrap();
+    assert!(solved(&s));
+    let sketch = sk(&s);
+    assert_eq!(sketch.patterns.len(), 1, "the pattern is kept");
+    let Some(CurveKind::Arc { a: fa, b: fb, .. }) = sketch.curves.get(fillet).map(|c| c.kind.clone()) else { panic!("fillet arc") };
+    // Each fillet end is shared with exactly one other curve: the trimmed line and the trimmed arc.
+    for end in [fa, fb] {
+        let users = sketch.curves.iter().enumerate().filter(|(i, c)| *i != fillet && c.kind.point_ids().contains(&end)).count();
+        assert_eq!(users, 1, "fillet end {end} is joined to one curve");
+    }
+    assert!((sketch.radius(fillet).unwrap() - 2.0).abs() < 1e-6);
+}
+
+/// A pattern copy whose corner was filleted, retired by a smaller Quantity, takes its fillet arc
+/// with it: the arc's ends are its own, not the copy's recorded points, and must not be left
+/// behind as loose geometry (#34813).
+#[test]
+fn a_retired_pattern_copy_takes_its_fillet_with_it() {
+    let mut s = new_sketch();
+    run(&mut s, "parameters.add", json!({"name":"N","expression":"4","unit":""}));
+    run(&mut s, "sketch.line", json!({"points":[[0,173.5],[26.5,173.5],[26.5,200]],"ids":["la","lb"]}));
+    run(&mut s, "sketch.pattern.circular", json!({"entities":["la","lb"],"center":[100,100],"count":"N"}));
+    let corner: Vec<_> = sk(&s).points.iter().filter(|p| p.pos.dist(Vec2::new(173.5, 26.5)) < 1e-6).map(|p| p.id.clone()).collect();
+    assert_eq!(corner.len(), 1, "{corner:?}");
+    let fillet = run(&mut s, "sketch.fillet", json!({"points":[corner[0]],"radius":"4"}));
+    let fillet = fillet["curves"][0].as_str().unwrap().to_string();
+    // With two copies the half-turn slot is the first copy's; the filleted third slot retires.
+    run(&mut s, "parameters.change", json!({"name":"N","expression":"2"}));
+    let sketch = sk(&s);
+    assert_eq!(sketch.patterns.len(), 1, "the pattern is kept");
+    assert_eq!(sketch.patterns[0].instances.len(), 1);
+    assert!(sketch.curve_index(&fillet).is_none(), "the retired copy's fillet is removed");
+    assert_eq!(sketch.curves.len(), 4, "the original and one copy, two lines each");
+    assert!(solved(&s));
+}
+
+/// Every line and arc end in the sketch meets exactly one other: each outline is closed.
+fn closed_outlines(sketch: &solidcraft_sketch::Sketch) {
+    let mut ends = Vec::new();
+    for c in sketch.curves.iter().filter(|c| !c.construction) {
+        if let CurveKind::Line { a, b } | CurveKind::Arc { a, b, .. } = c.kind {
+            ends.extend([sketch.point(a).unwrap(), sketch.point(b).unwrap()]);
+        }
+    }
+    for at in &ends {
+        let meet = ends.iter().filter(|p| p.dist(*at) < 1e-6).count();
+        assert_eq!(meet, 2, "the outline is open at ({}, {})", at.x, at.y);
+    }
+}
+
+/// When the original and every copy have a round, no copy is left as the pattern made it. A
+/// new copy must still get the sharp corner: its lines end at the copy of the original's kept
+/// corner, not at two shortened ends with nothing between them. The same holds when the
+/// Quantity goes down to 2 and up again with only the original and the first copy rounded.
+#[test]
+fn a_new_pattern_copy_is_sharp_when_every_copy_was_rounded() {
+    let corner_at = |s: &Session, x: f64, y: f64| {
+        let found: Vec<_> = sk(s).points.iter().filter(|p| p.pos.dist(Vec2::new(x, y)) < 1e-6).map(|p| p.id.clone()).collect();
+        assert_eq!(found.len(), 1, "one point at ({x}, {y}): {found:?}");
+        found[0].clone()
+    };
+    let triangles = |n: &str| {
+        let mut s = new_sketch();
+        run(&mut s, "parameters.add", json!({"name":"N","expression":n,"unit":""}));
+        run(&mut s, "sketch.line", json!({"points":[[60,-8],[90,0],[60,8],[60,-8]],"ids":["al0","al1","al2"]}));
+        run(&mut s, "sketch.pattern.rectangular", json!({"entities":["al0","al1","al2"],"count":"N","spacing":"100 mm","dir":[1,0]}));
+        s
+    };
+    let check = |s: &Session, copies: usize| {
+        let sketch = sk(s);
+        assert_eq!(sketch.patterns.len(), 1, "the pattern is kept");
+        assert_eq!(sketch.patterns[0].instances.len(), copies - 1);
+        closed_outlines(&sketch);
+        assert!(solved(s));
+    };
+    let mut s = triangles("3");
+    for x in [90.0, 190.0, 290.0] {
+        let corner = corner_at(&s, x, 0.0);
+        run(&mut s, "sketch.fillet", json!({"points":[corner],"radius":2.5}));
+    }
+    run(&mut s, "parameters.change", json!({"name":"N","expression":"5"}));
+    check(&s, 5);
+    // The new copies' tips are sharp, where the original's kept corner maps.
+    corner_at(&s, 390.0, 0.0);
+    corner_at(&s, 490.0, 0.0);
+
+    let mut s = triangles("3");
+    for x in [90.0, 190.0] {
+        let corner = corner_at(&s, x, 0.0);
+        run(&mut s, "sketch.fillet", json!({"points":[corner],"radius":2.5}));
+    }
+    run(&mut s, "parameters.change", json!({"name":"N","expression":"2"}));
+    run(&mut s, "parameters.change", json!({"name":"N","expression":"3"}));
+    check(&s, 3);
+    corner_at(&s, 290.0, 0.0);
+    // Down to the original alone, which leaves no copy to tell its corner by.
+    run(&mut s, "parameters.change", json!({"name":"N","expression":"1"}));
+    run(&mut s, "parameters.change", json!({"name":"N","expression":"3"}));
+    check(&s, 3);
+    corner_at(&s, 190.0, 0.0);
+    corner_at(&s, 290.0, 0.0);
+}
+
+/// The copies of a rounded original follow its sharp corner, which none of its curves ends at.
+/// Moving the original with its round takes that corner along, so neither it nor its copies bend.
+#[test]
+fn moving_a_rounded_original_keeps_its_copies_in_shape() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points":[[0,173.5],[26.5,173.5],[26.5,200]],"ids":["la","lb"]}));
+    run(&mut s, "sketch.pattern.circular", json!({"entities":["la","lb"],"center":[100,100],"count":4}));
+    let fillet = run(&mut s, "sketch.fillet", json!({"points":["la.end"],"radius":"4"}));
+    run(&mut s, "sketch.move", json!({"entities":["la","lb",curves(&fillet)[0]],"translate":[3,2]}));
+    assert!(solved(&s));
+    let sketch = sk(&s);
+    // The original's far ends and tangent points, and the half-turn copy's three points.
+    for (x, y) in [(3.0, 175.5), (25.5, 175.5), (29.5, 179.5), (29.5, 202.0), (197.0, 24.5), (170.5, 24.5), (170.5, -2.0)] {
+        let near = sketch.points.iter().any(|p| p.pos.dist(Vec2::new(x, y)) < 1e-6);
+        assert!(near, "no point at ({x}, {y})");
+    }
+}
+
+/// Moving the original moves its copies with it before the solve. A copy's round has ends of
+/// its own, not recorded copies of the original's points; they must move with the copy too, or
+/// the solver settles the difference by bending the original.
+#[test]
+fn moving_the_original_keeps_its_shape_when_a_copy_is_rounded() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points":[[0,173.5],[26.5,173.5],[26.5,200]],"ids":["la","lb"]}));
+    run(&mut s, "sketch.pattern.circular", json!({"entities":["la","lb"],"center":[100,100],"count":4}));
+    let corner: Vec<_> = sk(&s).points.iter().filter(|p| p.pos.dist(Vec2::new(173.5, 26.5)) < 1e-6).map(|p| p.id.clone()).collect();
+    assert_eq!(corner.len(), 1, "{corner:?}");
+    let fillet = run(&mut s, "sketch.fillet", json!({"points":[corner[0]],"radius":"4"}));
+    let fillet = fillet["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.move", json!({"entities":["la","lb"],"translate":[3,2]}));
+    assert!(solved(&s));
+    let sketch = sk(&s);
+    let ends = |id: &str| {
+        let Some((a, b)) = sketch.curve_index(id).and_then(|i| sketch.curves.get(i)).and_then(|c| match c.kind {
+            CurveKind::Line { a, b } => Some((a, b)),
+            _ => None,
+        }) else {
+            panic!("{id}")
+        };
+        (sketch.point(a).unwrap(), sketch.point(b).unwrap())
+    };
+    let near = |p: Vec2, x: f64, y: f64| assert!(p.dist(Vec2::new(x, y)) < 1e-6, "({}, {}) is not ({x}, {y})", p.x, p.y);
+    let (a0, a1) = ends("la");
+    let (b0, b1) = ends("lb");
+    near(a0, 3.0, 175.5);
+    near(a1, 29.5, 175.5);
+    near(b0, 29.5, 175.5);
+    near(b1, 29.5, 202.0);
+    let arc = sketch.curve_index(&fillet).unwrap();
+    assert!((sketch.radius(arc).unwrap() - 4.0).abs() < 1e-6);
+}
+
+/// The point of line `id` at each end.
+fn line_ends(sketch: &solidcraft_sketch::Sketch, id: &str) -> [Vec2; 2] {
+    let Some(CurveKind::Line { a, b }) = sketch.curve_index(id).and_then(|i| sketch.curves.get(i)).map(|c| c.kind.clone()) else { panic!("{id}") };
+    [sketch.point(a).unwrap(), sketch.point(b).unwrap()]
+}
+
+/// Scaling a pattern's original gives it exactly the size asked for while a copy has a fillet
+/// or chamfer, and the copies follow. The round keeps its own size, as the dimension it has. A
+/// scale the round has no room for is refused and changes nothing.
+#[test]
+fn scaling_the_original_is_exact_when_a_copy_is_rounded() {
+    let (tip, half) = (24.866f64, 11.159f64);
+    // Half the angle at the tip, and what a cut takes off there.
+    let angle = (half / tip).det_atan();
+    let fillet = 1.94f64.det_powi(2) * (1.0 / angle.det_tan() - (std::f64::consts::FRAC_PI_2 - angle));
+    let chamfer = 1.94f64.det_powi(2) * (2.0 * angle).det_sin() / 2.0;
+    let cuts = [
+        ("sketch.fillet", json!({"points":["p2"],"radius":1.94}), fillet),
+        ("sketch.chamfer.equal_distance", json!({"points":["p2"],"distance":1.94}), chamfer),
+    ];
+    for (cmd, params, cut) in cuts {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.line", json!({"points":[[60,-half],[60.0 + tip,0],[60,half],[60,-half]],"ids":["al0","al1","al2"]}));
+        run(&mut s, "sketch.pattern.rectangular", json!({"entities":["al0","al1","al2"],"count":3,"spacing":"100 mm","dir":[1,0]}));
+        run(&mut s, cmd, params);
+        let scale = |k: f64| json!({"entities":["al0","al1","al2"],"base":[60,0],"factor":k});
+        let before = sk(&s);
+        assert!(s.execute("sketch.scale", &scale(0.05)).is_err(), "{cmd}: no room for the cut");
+        assert!(sk(&s) == before, "{cmd}: a refused scale changes nothing");
+        run(&mut s, "sketch.scale", scale(0.8));
+        assert!(solved(&s));
+        let sketch = sk(&s);
+        assert_eq!(sketch.patterns.len(), 1, "the pattern is kept");
+        closed_outlines(&sketch);
+        let (a, b, c) = (Vec2::new(60.0, -0.8 * half), Vec2::new(60.0 + 0.8 * tip, 0.0), Vec2::new(60.0, 0.8 * half));
+        for (id, ends) in [("al0", [a, b]), ("al1", [b, c]), ("al2", [c, a])] {
+            for (p, q) in line_ends(&sketch, id).into_iter().zip(ends) {
+                assert!(p.dist(q) < 1e-6, "{cmd}: {id} ends at ({}, {}), not ({}, {})", p.x, p.y, q.x, q.y);
+            }
+        }
+        let expected = 3.0 * half * tip * 0.64 - cut;
+        assert!((area(&s) - expected).abs() < 1e-5, "{cmd}: {} is not {expected}", area(&s));
+    }
+}
+
+/// A different width and height keep the size of the original's round, as a copy's: its corner
+/// goes with the lines, and the round is fitted there, with closed outlines on every copy.
+#[test]
+fn stretching_only_the_lines_of_a_rounded_original_keeps_the_size_of_its_round() {
+    let (tip, half) = (24.866f64, 11.159f64);
+    for (cmd, params, fillet) in [
+        ("sketch.fillet", json!({"points":["al0.end"],"radius":1.94}), true),
+        ("sketch.chamfer.equal_distance", json!({"points":["al0.end"],"distance":1.94}), false),
+    ] {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.line", json!({"points":[[60,-half],[60.0 + tip,0],[60,half],[60,-half]],"ids":["al0","al1","al2"]}));
+        run(&mut s, "sketch.pattern.rectangular", json!({"entities":["al0","al1","al2"],"count":3,"spacing":"100 mm","dir":[1,0]}));
+        run(&mut s, cmd, params);
+        run(&mut s, "sketch.transform", json!({"entities":["al0","al1","al2"],"center":[60,0],"scale_x":0.8,"scale_y":1.1}));
+        assert!(solved(&s));
+        let sketch = sk(&s);
+        assert_eq!(sketch.patterns.len(), 1, "the pattern is kept");
+        closed_outlines(&sketch);
+        let angle = (1.1 * half / (0.8 * tip)).det_atan();
+        let cut =
+            1.94f64.det_powi(2) * if fillet { 1.0 / angle.det_tan() - (std::f64::consts::FRAC_PI_2 - angle) } else { (2.0 * angle).det_sin() / 2.0 };
+        let expected = 3.0 * half * tip * 0.88 - cut;
+        assert!((area(&s) - expected).abs() < 1e-5, "{cmd}: {} is not {expected}", area(&s));
+    }
+    // A length up to the cut corner can't be kept, as without the round.
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points":[[60,-half],[60.0 + tip,0],[60,half],[60,-half]],"ids":["al0","al1","al2"]}));
+    run(&mut s, "sketch.dimension", json!({"entities":["al0"],"value":tip.det_hypot(half)}));
+    run(&mut s, "sketch.pattern.rectangular", json!({"entities":["al0","al1","al2"],"count":3,"spacing":"100 mm","dir":[1,0]}));
+    run(&mut s, "sketch.fillet", json!({"points":["al0.end"],"radius":1.94}));
+    let before = sk(&s);
+    let stretch = json!({"entities":["al0","al1","al2"],"center":[60,0],"scale_x":0.8,"scale_y":1.1});
+    let refused = s.execute("sketch.transform", &stretch).unwrap_err().to_string();
+    assert!(refused.contains("cannot keep the dimension"), "{refused}");
+    assert!(sk(&s) == before, "a refused stretch changes nothing");
+}
+
+/// Moving only the lines of a rounded original takes its round along: the original and every
+/// copy keep their shape, with closed outlines. Left behind, the round would bend them all.
+#[test]
+fn moving_only_the_lines_of_a_rounded_original_takes_its_round_along() {
+    for (cmd, params) in [
+        ("sketch.fillet", json!({"points":["al0.end"],"radius":2.423})),
+        ("sketch.chamfer.equal_distance", json!({"points":["al0.end"],"distance":2.423})),
+    ] {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.line", json!({"points":[[60,-6.697],[91.139,0],[60,6.697],[60,-6.697]],"ids":["al0","al1","al2"]}));
+        run(&mut s, "sketch.pattern.rectangular", json!({"entities":["al0","al1","al2"],"count":5,"spacing":"100 mm","dir":[1,0]}));
+        run(&mut s, cmd, params);
+        let (before, was) = (sk(&s), area(&s));
+        run(&mut s, "sketch.move", json!({"entities":["al0","al1","al2"],"translate":[-2.091,0.799]}));
+        assert!(solved(&s));
+        let sketch = sk(&s);
+        closed_outlines(&sketch);
+        assert!((area(&s) - was).abs() < 1e-6, "{cmd}: {} is not {was}", area(&s));
+        let by = Vec2::new(-2.091, 0.799);
+        for c in &before.curves {
+            let CurveKind::Line { .. } = c.kind else { continue };
+            for (p, q) in line_ends(&sketch, &c.id).into_iter().zip(line_ends(&before, &c.id)) {
+                assert!(p.dist(q + by) < 1e-6, "{cmd}: {} ends at ({}, {})", c.id, p.x, p.y);
+            }
+        }
+    }
+}
+
+/// A changed seed list makes every copy anew: a rounded copy goes with its round, which must not
+/// be left behind as loose geometry, and the new copies are sharp (#34813).
+#[test]
+fn a_changed_seed_list_takes_a_copys_round_with_the_old_copy() {
+    for (cmd, params) in
+        [("sketch.fillet", json!({"points":["p2"],"radius":2})), ("sketch.chamfer.equal_distance", json!({"points":["p2"],"distance":2}))]
+    {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.line", json!({"points":[[60,-8],[90,0],[60,8],[60,-8]],"ids":["al0","al1","al2"]}));
+        let pattern = json!({"entities":["al0","al1","al2"],"count":3,"spacing":"100 mm","dir":[1,0]});
+        let made = run(&mut s, "sketch.pattern.rectangular", pattern.clone());
+        let corner: Vec<_> = sk(&s).points.iter().filter(|p| p.pos.dist(Vec2::new(190.0, 0.0)) < 1e-6).map(|p| p.id.clone()).collect();
+        assert_eq!(corner.len(), 1, "{corner:?}");
+        let mut params = params;
+        params["points"] = json!([corner[0]]);
+        let cut = curves(&run(&mut s, cmd, params))[0].clone();
+        run(&mut s, "sketch.circle.center", json!({"center":[68,0],"radius":2,"id":"hole"}));
+        let mut changed = pattern;
+        changed["pattern"] = made["pattern"].clone();
+        changed["entities"] = json!(["al0", "al1", "al2", "hole"]);
+        run(&mut s, "sketch.pattern.rectangular", changed);
+        assert!(solved(&s));
+        let sketch = sk(&s);
+        assert!(sketch.curve_index(&cut).is_none(), "{cmd}: the old copy's round is removed");
+        assert_eq!(sketch.curves.len(), 12, "{cmd}: three triangles, each with its hole");
+        closed_outlines(&sketch);
+    }
+}
+
+/// A closed group keeps the shape of a pattern in it, the round of a copy included: it moves and
+/// scales with everything else in the group, and the pattern stays.
+#[test]
+fn a_group_with_a_rounded_pattern_copy_moves_and_scales_as_one() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points":[[60,-8],[90,0],[60,8],[60,-8]],"ids":["al0","al1","al2"]}));
+    run(&mut s, "sketch.pattern.rectangular", json!({"entities":["al0","al1","al2"],"count":3,"spacing":"100 mm","dir":[1,0]}));
+    let corner: Vec<_> = sk(&s).points.iter().filter(|p| p.pos.dist(Vec2::new(190.0, 0.0)) < 1e-6).map(|p| p.id.clone()).collect();
+    assert_eq!(corner.len(), 1, "{corner:?}");
+    run(&mut s, "sketch.fillet", json!({"points":[corner[0]],"radius":2}));
+    let (was, all) = (area(&s), sk(&s).curves.iter().map(|c| c.id.clone()).collect::<Vec<_>>());
+    run(&mut s, "sketch.group.make", json!({"curves":all,"scale":"free"}));
+    let check = |s: &Session, expected: f64, step: &str| {
+        assert!(solved(s), "{step}");
+        let sketch = sk(s);
+        assert_eq!(sketch.patterns.len(), 1, "{step}: the pattern is kept");
+        closed_outlines(&sketch);
+        assert!((area(s) - expected).abs() < 1e-5, "{step}: {} is not {expected}", area(s));
+    };
+    check(&s, was, "grouped");
+    run(&mut s, "sketch.move", json!({"entities":["al0"],"translate":[3,2]}));
+    check(&s, was, "moved");
+    run(&mut s, "sketch.scale", json!({"entities":["al0"],"base":[60,0],"factor":0.8}));
+    check(&s, was * 0.64, "scaled");
 }

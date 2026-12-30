@@ -7,13 +7,81 @@
 //! path segment is it. The code moved here from the adapter unchanged, operation for operation,
 //! so its results are bit-identical (pinned in the tests below).
 
-use cad_values::{Plane, Seg2, Vec2, Vec3};
+use cad_values::{MAX_BEZIER_CTRL, Plane, Seg2, Vec2, Vec3};
 
 use crate::bezier::{HPoint, SpaceBezier};
+use crate::profile::Seg2Geom as _;
 use crate::sketch::{
     cross3, len3, plane_dir_to_world, plane_new, plane_normal, plane_to_world, seg_end,
-    seg_end_tangent, seg_polyline, seg_reversed, seg_start, seg_start_tangent, unit3,
+    seg_end_tangent, seg_point_at, seg_polyline, seg_polyline_steps, seg_reversed, seg_start,
+    seg_start_tangent, unit3,
 };
+use crate::vec_geom::Vec2Geom as _;
+
+/// Dash phase carried along consecutive pieces of one path. The caller decides when a source
+/// or visibility change starts a new run, and whether two endpoints share its canonical grid cell.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DashPhase {
+    phase: f64,
+    end: Option<Vec2>,
+}
+
+impl DashPhase {
+    /// The preceding piece's endpoint, for a caller's canonical grid comparison.
+    #[must_use]
+    pub fn end(&self) -> Option<Vec2> {
+        self.end
+    }
+
+    /// Start a new independent run.
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// The phase at this piece's start, then retain its endpoint and advanced phase. Segment
+    /// lengths are supplied by the caller's existing curve-length evaluator, in path order.
+    /// Closed pieces begin and end their own run. Invalid numbers reset the run and return None.
+    pub fn advance(
+        &mut self,
+        ends: [Vec2; 2],
+        closed: bool,
+        lengths: impl IntoIterator<Item = f64>,
+        pattern: &[f64],
+        join_tolerance: f64,
+        same_cell: bool,
+    ) -> Option<f64> {
+        let previous = *self;
+        self.reset();
+        if !ends.iter().all(|p| p.is_finite())
+            || !join_tolerance.is_finite()
+            || join_tolerance < 0.0
+            || !pattern
+                .iter()
+                .all(|length| length.is_finite() && *length >= 0.0)
+        {
+            return None;
+        }
+        let length = lengths.into_iter().try_fold(0.0, |sum, length| {
+            (length.is_finite() && length >= 0.0).then_some(sum + length)
+        })?;
+        let period: f64 = pattern.iter().sum();
+        if !(length.is_finite() && period.is_finite() && period > 0.0) {
+            return None;
+        }
+        let connected = !closed
+            && previous
+                .end
+                .is_some_and(|end| end.dist(ends[0]) <= join_tolerance || same_cell);
+        let phase = if connected { previous.phase } else { 0.0 };
+        let next = (phase + length).rem_euclid(period);
+        if !next.is_finite() {
+            return None;
+        }
+        self.phase = next;
+        self.end = (!closed).then_some(ends[1]);
+        Some(phase)
+    }
+}
 
 /// A 3D path segment of a sweep.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -56,6 +124,44 @@ pub fn rotate_about(p: Vec3, center: Vec3, k: Vec3, angle: f64) -> Vec3 {
 }
 
 impl PathSpan {
+    /// The segment made longer along its own curve by `before` mm at its start and `after` mm at
+    /// its end: an arc turned further about its axis, a free-form span carried on past its
+    /// parameters ([`SpaceBezier::extended`]). `None` for a line (move its end instead), for an
+    /// arc of no radius or made longer than a whole turn, and where a span can't be carried on.
+    #[must_use]
+    pub fn lengthened(&self, before: f64, after: f64) -> Option<PathSpan> {
+        match *self {
+            PathSpan::Line { .. } => None,
+            PathSpan::Arc {
+                a,
+                center,
+                axis,
+                angle,
+            } => {
+                let k = unit3(axis)?;
+                let spoke = cross3(k, a - center);
+                let radius = len3(spoke);
+                // a negative angle runs the other way round the axis
+                let s = if angle < 0.0 { -1.0 } else { 1.0 };
+                let turned = angle + s * (before + after) / radius;
+                (radius > 0.0 && turned.abs() <= std::f64::consts::TAU).then(|| PathSpan::Arc {
+                    a: rotate_about(a, center, k, -s * before / radius),
+                    center,
+                    axis,
+                    angle: turned,
+                })
+            }
+            PathSpan::Curve {
+                plane,
+                seg: seg @ (Seg2::Line { .. } | Seg2::Arc { .. }),
+            } => PathSpan::of_sketch(&plane, &seg).lengthened(before, after),
+            PathSpan::Curve { .. } | PathSpan::Bezier(_) => self
+                .space_bezier()?
+                .extended(before, after)
+                .map(PathSpan::Bezier),
+        }
+    }
+
     /// Where the segment starts.
     #[must_use]
     pub fn start(&self) -> Vec3 {
@@ -98,9 +204,11 @@ impl PathSpan {
             } => {
                 let k = unit3(axis)?;
                 let end = rotate_about(a, center, k, angle);
+                // a negative angle runs the other way round the axis
+                let s = if angle < 0.0 { -1.0 } else { 1.0 };
                 Some((
-                    unit3(cross3(k, a - center))?,
-                    unit3(cross3(k, end - center))?,
+                    unit3(cross3(k, a - center) * s)?,
+                    unit3(cross3(k, end - center) * s)?,
                 ))
             }
             PathSpan::Curve { plane, seg } => Some((
@@ -144,6 +252,72 @@ impl PathSpan {
             } => SpaceBezier::new(&[w(a, 1.0), w(apex, weight), w(b, 1.0)]),
             Seg2::Line { .. } | Seg2::Arc { .. } => None,
         }
+    }
+
+    /// A Bézier span that lies in one plane as the sketch curve on that plane that is the same
+    /// curve, the other way from [`PathSpan::space_bezier`]: its controls within a picometre of the
+    /// plane, and its weights what a sketch segment holds (all alike, or a conic's three).
+    /// `None` for any other span (one that leaves every plane, or a straight one, which lies in
+    /// many) and any other segment.
+    #[must_use]
+    pub fn flat(&self) -> Option<PathSpan> {
+        let PathSpan::Bezier(b) = self else {
+            return None;
+        };
+        let points: Vec<Vec3> = b
+            .ctrl()
+            .iter()
+            .map(|q| q.project())
+            .collect::<Option<_>>()?;
+        let a = *points.first()?;
+        let wide = |n: &Vec3| crate::vector::dot((*n).into(), (*n).into());
+        // The widest triangle the controls make with the first, its normal the plane's.
+        let (along, normal) = points
+            .iter()
+            .flat_map(|p| points.iter().map(move |q| (*p - a, cross3(*p - a, *q - a))))
+            .max_by(|(_, m), (_, n)| wide(m).total_cmp(&wide(n)))?;
+        let size = points.iter().map(|p| len3(*p - a)).fold(0.0, f64::max);
+        if len3(normal) <= 1e-6 * size * size {
+            return None;
+        }
+        let plane = plane_new(a, along, cross3(normal, along))?;
+        let on = |d: Vec3, axis: Vec3| crate::vector::dot(d.into(), axis.into());
+        let up = plane_normal(&plane);
+        if points.iter().any(|p| on(*p - a, up).abs() > 1e-9) {
+            return None;
+        }
+        let flat: Vec<Vec2> = points
+            .iter()
+            .map(|p| Vec2::new(on(*p - a, plane.x), on(*p - a, plane.y)))
+            .collect();
+        let weights: Vec<f64> = b.ctrl().iter().map(|q| q.w).collect();
+        let first = weights.first()?;
+        let alike = weights.iter().all(|w| (w - first).abs() <= 1e-15 * first);
+        let seg = match (flat.as_slice(), weights.as_slice()) {
+            // (the weights of a conic's ends scaled to one, which only moves its parameter)
+            ([a, apex, b], [w0, w1, w2]) => Seg2::Conic {
+                a: *a,
+                apex: *apex,
+                b: *b,
+                w: w1 / (w0 * w2).sqrt(),
+            },
+            ([p0, p1, p2, p3], _) if alike => Seg2::Cubic {
+                p0: *p0,
+                p1: *p1,
+                p2: *p2,
+                p3: *p3,
+            },
+            (ctrl, _) if alike => {
+                let mut p = [Vec2::new(0.0, 0.0); MAX_BEZIER_CTRL];
+                p.get_mut(..ctrl.len())?.copy_from_slice(ctrl);
+                Seg2::Bezier {
+                    n: u8::try_from(b.degree()).ok()?,
+                    p,
+                }
+            }
+            _ => return None,
+        };
+        Some(PathSpan::Curve { plane, seg })
     }
 
     /// The segment's length: a line's and an arc's in closed form, a free-form span's by its
@@ -195,6 +369,218 @@ impl PathSpan {
         }
     }
 
+    /// How far along `spans`, a path leading away from `corner` (each span starting where the
+    /// one before it ends), it first lies more than `clear` beyond the plane through `corner`
+    /// square to the unit `normal`, on the side the normal points to: arc length from the
+    /// corner, exact on a line and over by at most a sixteenth of `clear` on a curve, and the whole
+    /// length where the path never gets there. So a profile reaching no further than `clear` from
+    /// the path cannot cross the plane at the first point found, which bounds where a mitre at the
+    /// corner cuts its walls.
+    ///
+    /// Along a line the distance beyond the plane changes evenly, so the point is solved for. Along
+    /// a curve it changes no faster than the arc length, so each step goes as far as the path
+    /// still needs and cannot pass the first such point by more than the least step. `None` where a
+    /// span does not evaluate or `clear` is not positive.
+    #[must_use]
+    pub fn length_until_beyond(
+        spans: impl IntoIterator<Item = PathSpan>,
+        corner: Vec3,
+        normal: Vec3,
+        clear: f64,
+    ) -> Option<f64> {
+        /// The most steps taken on curves; past them the rest of a curve counts by its whole length.
+        const MOST: usize = 4096;
+        let least = clear / 16.0;
+        if least.is_nan() || least <= 0.0 {
+            return None;
+        }
+        let beyond = |p: Vec3| crate::vector::dot((p - corner).into(), normal.into());
+        let mut walked = 0.0;
+        let mut steps = 0;
+        for span in spans {
+            let span = match span {
+                PathSpan::Curve {
+                    plane,
+                    seg: seg @ Seg2::Line { .. },
+                } => PathSpan::of_sketch(&plane, &seg),
+                other => other,
+            };
+            let length = span.length()?;
+            if let PathSpan::Line { a, b } = span {
+                let (from, to) = (beyond(a), beyond(b));
+                if from > clear {
+                    return Some(walked);
+                }
+                if to > clear {
+                    return Some(walked + length * ((clear - from) / (to - from)));
+                }
+                walked += length;
+                continue;
+            }
+            let mut s = 0.0;
+            loop {
+                let (p, _) = span.along(if length > 0.0 { s / length } else { 1.0 })?;
+                let short = clear - beyond(p);
+                if short < 0.0 {
+                    return Some(walked + s);
+                }
+                if s >= length || steps >= MOST {
+                    break;
+                }
+                steps += 1;
+                s = (s + short.max(least)).min(length);
+            }
+            walked += length;
+        }
+        Some(walked)
+    }
+
+    /// Whether, further than `from` along `spans` (each starting where the one before ends, lengths
+    /// measured from the first's start), the path has a point both no more than `clear` beyond the
+    /// plane through `corner` square to the unit `normal`, on the side the normal points to, and no
+    /// further than `within` from `corner`: whether it comes back to where a mitre there cuts.
+    ///
+    /// Both distances change no faster than the arc length, so each step goes as far as the path
+    /// still needs. A step is at least a sixteenth of `clear`, so only a point that far inside both
+    /// limits is certain to be found. `true` where that cannot be measured.
+    #[must_use]
+    pub fn comes_back(
+        spans: &[PathSpan],
+        from: f64,
+        corner: Vec3,
+        normal: Vec3,
+        clear: f64,
+        within: f64,
+    ) -> bool {
+        /// The most steps taken; past them the path counts as coming back.
+        const MOST: usize = 4096;
+        let least = clear / 16.0;
+        if least.is_nan() || least <= 0.0 {
+            return true;
+        }
+        let mut walked = 0.0;
+        let mut at = from;
+        let mut steps = 0;
+        for span in spans {
+            let span = span.plain();
+            let Some(length) = span.length() else {
+                return true;
+            };
+            while at < walked + length {
+                let f = if length > 0.0 {
+                    (at - walked) / length
+                } else {
+                    1.0
+                };
+                let Some((p, _)) = span.along(f) else {
+                    return true;
+                };
+                let beyond = crate::vector::dot((p - corner).into(), normal.into());
+                let short = (beyond - clear).max(len3(p - corner) - within);
+                if short <= 0.0 || steps >= MOST {
+                    return true;
+                }
+                steps += 1;
+                at += short.max(least);
+            }
+            walked += length;
+        }
+        false
+    }
+
+    /// The path of `spans` split at each length of `at` along it (from the first span's start):
+    /// each part with the lengths it runs from and to. A split at a joint falls between the two
+    /// spans, and one within 10⁻⁶ of an end or of the split before it is left out. `None` for a
+    /// path with a free-form span, which is not split here.
+    #[must_use]
+    pub fn split_by_length(
+        spans: &[PathSpan],
+        at: &[f64],
+    ) -> Option<Vec<(f64, f64, Vec<PathSpan>)>> {
+        const JOINT: f64 = 1e-6;
+        let mut at: Vec<f64> = at.to_vec();
+        at.sort_by(f64::total_cmp);
+        let mut next = at.into_iter().peekable();
+        let mut parts = Vec::new();
+        let mut part = Vec::new();
+        let (mut from, mut walked) = (0.0, 0.0);
+        for span in spans {
+            let mut rest = span.plain();
+            if !matches!(rest, PathSpan::Line { .. } | PathSpan::Arc { .. }) {
+                return None;
+            }
+            let length = rest.length()?;
+            // how much of this span is in parts already closed
+            let mut done = 0.0;
+            while let Some(x) = next.next_if(|x| *x <= walked + length - JOINT) {
+                if x - from <= JOINT {
+                    continue;
+                }
+                if x - (walked + done) > JOINT {
+                    let (head, tail) = rest.split((x - walked - done) / (length - done))?;
+                    part.push(head);
+                    rest = tail;
+                    done = x - walked;
+                }
+                parts.push((from, x, std::mem::take(&mut part)));
+                from = x;
+            }
+            part.push(rest);
+            walked += length;
+        }
+        parts.push((from, walked, part));
+        Some(parts)
+    }
+
+    /// A sketch line or arc as the line or arc in space it is; any other span as it is.
+    fn plain(&self) -> PathSpan {
+        match *self {
+            PathSpan::Curve {
+                plane,
+                seg: seg @ (Seg2::Line { .. } | Seg2::Arc { .. }),
+            } => PathSpan::of_sketch(&plane, &seg),
+            other => other,
+        }
+    }
+
+    /// A line or an arc cut in two the share `f` of the way along it; `None` for any other span.
+    fn split(&self, f: f64) -> Option<(PathSpan, PathSpan)> {
+        let (mid, _) = self.along(f)?;
+        match *self {
+            PathSpan::Line { a, b } => {
+                Some((PathSpan::Line { a, b: mid }, PathSpan::Line { a: mid, b }))
+            }
+            PathSpan::Arc {
+                a,
+                center,
+                axis,
+                angle,
+            } => Some((
+                PathSpan::Arc {
+                    a,
+                    center,
+                    axis,
+                    angle: angle * f,
+                },
+                PathSpan::Arc {
+                    a: mid,
+                    center,
+                    axis,
+                    angle: angle * (1.0 - f),
+                },
+            )),
+            PathSpan::Curve { .. } | PathSpan::Bezier(_) => None,
+        }
+    }
+
+    /// Whether `p` lies on or beyond the plane through `corner` square to `normal`, on the side
+    /// the normal points to, and no further than `reach` from the corner: what a mitre there cuts
+    /// away of a wall, whose path may cross the plane again further off.
+    #[must_use]
+    pub fn beyond_corner(p: Vec3, corner: Vec3, normal: Vec3, reach: f64) -> bool {
+        crate::vector::dot((p - corner).into(), normal.into()) >= 0.0 && len3(p - corner) <= reach
+    }
+
     /// The segment the other way round.
     #[must_use]
     pub fn reversed(&self) -> PathSpan {
@@ -216,6 +602,79 @@ impl PathSpan {
                 seg: seg_reversed(&seg),
             },
             PathSpan::Bezier(b) => PathSpan::Bezier(b.reversed()),
+        }
+    }
+
+    /// The segment moved to start at `start`, its end where it is, to close a small gap before it:
+    /// a line runs from `start`, a free-form span's first control point moves there (no point of it
+    /// moves further than the gap), and an arc is turned and scaled about its end, so it stays an
+    /// arc of the same angle. `None` where a point of the segment would move further than `most`
+    /// (an arc of nearly a full turn), or for a start that is not finite.
+    #[must_use]
+    pub fn starting_at(&self, start: Vec3, most: f64) -> Option<PathSpan> {
+        let gap = start - self.start();
+        let moved = len3(gap);
+        if moved.is_nan() || moved > most {
+            return None;
+        }
+        let bezier = |b: &SpaceBezier| {
+            let mut ctrl = b.ctrl().to_vec();
+            let first = ctrl.first_mut()?;
+            *first = HPoint::weighted(start, first.w);
+            SpaceBezier::new(&ctrl).map(PathSpan::Bezier)
+        };
+        match *self {
+            PathSpan::Line { b, .. } => Some(PathSpan::Line { a: start, b }),
+            PathSpan::Bezier(ref b) => bezier(b),
+            PathSpan::Curve {
+                seg: Seg2::Line { .. },
+                ..
+            } => Some(PathSpan::Line {
+                a: start,
+                b: self.end(),
+            }),
+            PathSpan::Curve {
+                plane,
+                seg: seg @ Seg2::Arc { .. },
+            } => PathSpan::of_sketch(&plane, &seg).starting_at(start, most),
+            PathSpan::Curve { .. } => bezier(&self.space_bezier()?),
+            PathSpan::Arc {
+                a,
+                center,
+                axis,
+                angle,
+            } => {
+                let end = self.end();
+                let (from, to) = (a - end, start - end);
+                let (l0, l1) = (len3(from), len3(to));
+                // The farthest point of the arc from its end: its start up to half a turn, then
+                // the point across the circle. A point moves its distance from the end times the
+                // gap over the chord.
+                let far = if angle <= std::f64::consts::PI {
+                    l0
+                } else {
+                    2.0 * len3(a - center)
+                };
+                if !(l0 > 0.0 && l1 > 0.0 && far * len3(gap) <= most * l0) {
+                    return None;
+                }
+                // The turn of `from` onto `to`: its cosine, and its axis times its sine.
+                let scale = 1.0 / (l0 * l1);
+                let c = crate::vector::dot(from.into(), to.into()) * scale;
+                if c.is_nan() || c <= 0.0 {
+                    return None;
+                }
+                let k = cross3(from, to) * scale;
+                let turned = |v: Vec3| {
+                    v * c + cross3(k, v) + k * (crate::vector::dot(k.into(), v.into()) / (1.0 + c))
+                };
+                Some(PathSpan::Arc {
+                    a: start,
+                    center: end + turned(center - end) * (l1 / l0),
+                    axis: turned(axis),
+                    angle,
+                })
+            }
         }
     }
 
@@ -292,6 +751,137 @@ impl PathSpan {
             .collect()
     }
 
+    /// Point at native parameter `t` in `[0, 1]`.
+    #[must_use]
+    pub fn point_on(&self, t: f64) -> Option<Vec3> {
+        let t = t.clamp(0.0, 1.0);
+        match *self {
+            PathSpan::Line { a, b } => Some(a + (b - a) * t),
+            PathSpan::Arc {
+                a,
+                center,
+                axis,
+                angle,
+            } => Some(rotate_about(a, center, unit3(axis)?, angle * t)),
+            PathSpan::Curve { plane, seg } => Some(plane_to_world(&plane, seg_point_at(&seg, t))),
+            PathSpan::Bezier(b) => b.point(t),
+        }
+    }
+
+    /// Exact interior parameter values `t` in `(0, 1)` where this span meets the plane through
+    /// `origin` with normal `normal`.
+    ///
+    /// Returns an empty vector when the plane normal is degenerate, the span lies in or parallel
+    /// to the plane, or no interior meeting point exists.
+    #[must_use]
+    pub fn plane_crossings(&self, origin: Vec3, normal: Vec3) -> Vec<f64> {
+        let Some(n) = unit3(normal) else {
+            return Vec::new();
+        };
+        if !origin.is_finite() {
+            return Vec::new();
+        }
+        let dot = |v: Vec3| crate::vector::dot(v.into(), n.into());
+        match *self {
+            PathSpan::Line { a, b } => {
+                let d = b - a;
+                let denom = dot(d);
+                if denom.abs() <= 1e-12 * len3(d).max(1.0) {
+                    return Vec::new();
+                }
+                let t = dot(origin - a) / denom;
+                if t > 1e-12 && t < 1.0 - 1e-12 {
+                    vec![t]
+                } else {
+                    Vec::new()
+                }
+            }
+            PathSpan::Arc {
+                a,
+                center,
+                axis,
+                angle,
+            } => {
+                let Some(k) = unit3(axis) else {
+                    return Vec::new();
+                };
+                if !(angle.is_finite() && angle.abs() > 1e-12) {
+                    return Vec::new();
+                }
+                let v = a - center;
+                let v_par = k * crate::vector::dot(k.into(), v.into());
+                let u = v - v_par;
+                let w = cross3(k, u);
+                let radius = len3(u);
+                if !(radius > 1e-12 && radius.is_finite()) {
+                    return Vec::new();
+                }
+                let c0 = dot(center + v_par - origin);
+                let ca = dot(u);
+                let cb = dot(w);
+                let amp = crate::det::hypot(ca, cb);
+                if amp <= 1e-12 * radius {
+                    return Vec::new();
+                }
+                let ratio = -c0 / amp;
+                if ratio.abs() > 1.0 + 1e-12 {
+                    return Vec::new();
+                }
+                let phi = crate::det::atan2(cb, ca);
+                let delta = crate::det::acos(ratio.clamp(-1.0, 1.0));
+                let lo = angle.min(0.0);
+                let hi = angle.max(0.0);
+                let tau = std::f64::consts::TAU;
+                let mut roots = Vec::new();
+                for base in [phi + delta, phi - delta] {
+                    let m_lo = ((lo - base) / tau).floor() as i64 - 1;
+                    let m_hi = ((hi - base) / tau).ceil() as i64 + 1;
+                    // Guard against absurdly huge turn counts.
+                    if m_hi.saturating_sub(m_lo) > 2048 {
+                        continue;
+                    }
+                    for m in m_lo..=m_hi {
+                        let theta = base + (m as f64) * tau;
+                        let t = theta / angle;
+                        if t > 1e-12 && t < 1.0 - 1e-12 {
+                            roots.push(t);
+                        }
+                    }
+                }
+                dedup_params(&mut roots, 1e-11);
+                roots
+            }
+            PathSpan::Curve {
+                plane,
+                seg: seg @ (Seg2::Line { .. } | Seg2::Arc { .. }),
+            } => PathSpan::of_sketch(&plane, &seg).plane_crossings(origin, normal),
+            PathSpan::Curve { .. } | PathSpan::Bezier(_) => {
+                let Some(b) = self.space_bezier() else {
+                    return Vec::new();
+                };
+                let ctrl = b.ctrl();
+                let w_scale = ctrl.iter().fold(0.0_f64, |m, h| m.max(h.w.abs()));
+                if !(w_scale > 0.0 && w_scale.is_finite()) {
+                    return Vec::new();
+                }
+                let coeffs: Vec<f64> = ctrl
+                    .iter()
+                    .map(|h| dot(h.xyz() - origin * h.w) / w_scale)
+                    .collect();
+                let max_coord = ctrl.iter().fold(1.0_f64, |m, h| {
+                    let p = h.xyz() / w_scale;
+                    m.max(p.x.abs()).max(p.y.abs()).max(p.z.abs())
+                });
+                let max_coeff = coeffs.iter().fold(0.0_f64, |m, &c| m.max(c.abs()));
+                if !(max_coeff > 1e-12 * max_coord && max_coeff.is_finite()) {
+                    return Vec::new();
+                }
+                let normalized: Vec<f64> = coeffs.iter().map(|&c| c / max_coeff).collect();
+                bernstein_interior_roots(&normalized)
+            }
+        }
+    }
+
     /// Points along the segment (an arc within `tol` of its chords), without its start.
     #[must_use]
     pub fn points_after_start(&self, tol: f64) -> Vec<Vec3> {
@@ -323,19 +913,298 @@ impl PathSpan {
             }
         }
     }
+
+    /// As [`PathSpan::points_after_start`], also including exact interior crossing points with
+    /// each plane `(origin, normal)` in `planes` in parameter order.
+    ///
+    /// When no curved span crosses any given plane strictly in its interior, returns the exact
+    /// same points as [`PathSpan::points_after_start`].
+    #[must_use]
+    pub fn points_after_start_at_planes(&self, tol: f64, planes: &[(Vec3, Vec3)]) -> Vec<Vec3> {
+        let straight = matches!(
+            *self,
+            PathSpan::Line { .. }
+                | PathSpan::Curve {
+                    seg: Seg2::Line { .. },
+                    ..
+                }
+        );
+        if straight
+            || planes
+                .iter()
+                .all(|&(origin, normal)| self.plane_crossings(origin, normal).is_empty())
+        {
+            return self.points_after_start(tol);
+        }
+        let steps = match *self {
+            PathSpan::Line { .. } => 1,
+            PathSpan::Curve { seg, .. } => seg_polyline_steps(&seg, tol),
+            PathSpan::Bezier(b) => b.polyline_steps(tol),
+            PathSpan::Arc {
+                a,
+                center,
+                axis,
+                angle,
+            } => {
+                if unit3(axis).is_none() {
+                    return vec![a];
+                }
+                let r = len3(a - center);
+                let step = if r > tol {
+                    2.0 * crate::det::acos(1.0 - tol / r)
+                } else {
+                    angle.abs()
+                };
+                ((angle.abs() / step.max(1e-6)).ceil() as usize).clamp(1, 512)
+            }
+        };
+        self.points_after_start_with_steps_at_planes(steps, tol, planes)
+    }
+
+    /// Uniform `steps` samples along the span (without its start), augmented with exact interior
+    /// plane crossings from `planes` in parameter order.
+    #[must_use]
+    pub fn points_after_start_with_steps_at_planes(
+        &self,
+        steps: usize,
+        tol: f64,
+        planes: &[(Vec3, Vec3)],
+    ) -> Vec<Vec3> {
+        let mut crossings = Vec::new();
+        for &(origin, normal) in planes {
+            crossings.extend(self.plane_crossings(origin, normal));
+        }
+        dedup_params(&mut crossings, 1e-9);
+        if crossings.is_empty() {
+            return if steps == 0 {
+                self.points_after_start(tol)
+            } else {
+                (1..=steps)
+                    .filter_map(|i| self.point_on(i as f64 / steps as f64))
+                    .collect()
+            };
+        }
+        let steps = steps.max(1);
+        let unit_planes: Vec<(Vec3, Vec3)> = planes
+            .iter()
+            .filter_map(|&(o, n)| unit3(n).map(|u| (o, u)))
+            .collect();
+        let min_plane_dist = |t: f64| -> f64 {
+            let Some(p) = self.point_on(t) else {
+                return f64::INFINITY;
+            };
+            unit_planes
+                .iter()
+                .map(|&(o, n)| {
+                    let d = p - o;
+                    (d.x * n.x + d.y * n.y + d.z * n.z).abs()
+                })
+                .fold(f64::INFINITY, f64::min)
+        };
+        let mut params = Vec::with_capacity(steps + crossings.len());
+        let mut drop_crossing = vec![false; crossings.len()];
+        for i in 1..steps {
+            let t = i as f64 / steps as f64;
+            let mut has_near = false;
+            let mut uniform_better = true;
+            let mut dt_cache: Option<f64> = None;
+            for &c in &crossings {
+                if (t - c).abs() <= 1e-6 {
+                    has_near = true;
+                    let dt = *dt_cache.get_or_insert_with(|| min_plane_dist(t));
+                    let dc = min_plane_dist(c);
+                    if dt > dc || (dt > 0.0 && dt == dc) {
+                        uniform_better = false;
+                        break;
+                    }
+                }
+            }
+            if !has_near {
+                params.push(t);
+            } else if uniform_better {
+                params.push(t);
+                for (c, drop) in crossings.iter().zip(&mut drop_crossing) {
+                    if (t - *c).abs() <= 1e-6 {
+                        *drop = true;
+                    }
+                }
+            }
+        }
+        for (&c, &drop) in crossings.iter().zip(&drop_crossing) {
+            if !drop {
+                params.push(c);
+            }
+        }
+        params.sort_by(f64::total_cmp);
+        params.push(1.0);
+        params
+            .into_iter()
+            .filter_map(|t| {
+                if t >= 1.0 {
+                    Some(self.end())
+                } else {
+                    self.point_on(t)
+                }
+            })
+            .collect()
+    }
+}
+
+fn dedup_params(params: &mut Vec<f64>, tol: f64) {
+    params.sort_by(f64::total_cmp);
+    let mut kept: Vec<f64> = Vec::with_capacity(params.len());
+    for &t in params.iter() {
+        if kept.last().is_none_or(|&prev| t - prev > tol) {
+            kept.push(t);
+        }
+    }
+    *params = kept;
+}
+
+/// Evaluate a 1D Bernstein polynomial at `t` in `[0, 1]` by de Casteljau's algorithm.
+fn eval_bernstein(coeffs: &[f64], t: f64) -> f64 {
+    let mut work = coeffs.to_vec();
+    let u = 1.0 - t;
+    while work.len() > 1 {
+        let mut next = Vec::with_capacity(work.len() - 1);
+        for pair in work.windows(2) {
+            if let [a, b] = *pair {
+                next.push(a * u + b * t);
+            }
+        }
+        work = next;
+    }
+    work.first().copied().unwrap_or(0.0)
+}
+
+/// Split a 1D Bernstein polynomial at its midpoint `0.5` into its left and right halves.
+fn split_bernstein_mid(coeffs: &[f64]) -> (Vec<f64>, Vec<f64>) {
+    let mut left = Vec::with_capacity(coeffs.len());
+    let mut right = Vec::with_capacity(coeffs.len());
+    let mut work = coeffs.to_vec();
+    while let (Some(&f), Some(&l)) = (work.first(), work.last()) {
+        left.push(f);
+        right.push(l);
+        let mut next = Vec::with_capacity(work.len().saturating_sub(1));
+        for pair in work.windows(2) {
+            if let [a, b] = *pair {
+                next.push(0.5 * (a + b));
+            }
+        }
+        work = next;
+    }
+    right.reverse();
+    (left, right)
+}
+
+/// Count sign changes among nonzero Bernstein coefficients.
+fn bernstein_sign_changes(coeffs: &[f64]) -> usize {
+    let mut changes = 0usize;
+    let mut prev: Option<f64> = None;
+    for &c in coeffs {
+        if c == 0.0 {
+            continue;
+        }
+        if let Some(p) = prev
+            && (p < 0.0) != (c < 0.0)
+        {
+            changes += 1;
+        }
+        prev = Some(c);
+    }
+    changes
+}
+
+/// Isolate all interior roots in `(0, 1)` of a 1D Bernstein polynomial `coeffs`.
+fn bernstein_interior_roots(coeffs: &[f64]) -> Vec<f64> {
+    const MAX_DEPTH: usize = 52;
+    const MAX_SUBDIVISIONS: usize = 4096;
+    if coeffs.len() < 2 || !coeffs.iter().all(|c| c.is_finite()) {
+        return Vec::new();
+    }
+    let scale = coeffs.iter().fold(0.0_f64, |m, &c| m.max(c.abs()));
+    if !(scale > 0.0 && scale.is_finite()) {
+        return Vec::new();
+    }
+    let mut roots = Vec::new();
+    let mut stack: Vec<(Vec<f64>, f64, f64, usize)> = vec![(coeffs.to_vec(), 0.0, 1.0, 0)];
+    let mut subdivisions = 0usize;
+    while let Some((c, lo, hi, depth)) = stack.pop() {
+        if c.iter().all(|&v| v > 0.0) || c.iter().all(|&v| v < 0.0) {
+            continue;
+        }
+        let changes = bernstein_sign_changes(&c);
+        let (Some(&first), Some(&last)) = (c.first(), c.last()) else {
+            continue;
+        };
+        // Variation diminishing: a single sign change with opposite nonzero endpoints guarantees
+        // one unique simple root in (lo, hi); bisect directly on the original polynomial.
+        if changes == 1 && first != 0.0 && last != 0.0 && ((first < 0.0) != (last < 0.0)) {
+            let mut a = lo;
+            let mut b = hi;
+            let mut fa = eval_bernstein(coeffs, a);
+            for _ in 0..64 {
+                let mid = 0.5 * (a + b);
+                if b - a <= 1e-14 {
+                    break;
+                }
+                let fm = eval_bernstein(coeffs, mid);
+                if fm == 0.0 {
+                    a = mid;
+                    b = mid;
+                    break;
+                }
+                if (fa < 0.0) == (fm < 0.0) {
+                    a = mid;
+                    fa = fm;
+                } else {
+                    b = mid;
+                }
+            }
+            let r = 0.5 * (a + b);
+            if r > 1e-12 && r < 1.0 - 1e-12 {
+                roots.push(r);
+            }
+            continue;
+        }
+        if hi - lo <= 1e-13 || depth >= MAX_DEPTH || subdivisions >= MAX_SUBDIVISIONS {
+            let mid = 0.5 * (lo + hi);
+            if mid > 1e-12 && mid < 1.0 - 1e-12 && eval_bernstein(coeffs, mid).abs() <= 1e-9 * scale
+            {
+                roots.push(mid);
+            }
+            continue;
+        }
+        subdivisions += 1;
+        let mid = 0.5 * (lo + hi);
+        let (left, right) = split_bernstein_mid(&c);
+        if mid > 1e-12
+            && mid < 1.0 - 1e-12
+            && left.last().is_some_and(|&v| v == 0.0)
+            && eval_bernstein(coeffs, mid) == 0.0
+        {
+            roots.push(mid);
+        }
+        stack.push((right, mid, hi, depth + 1));
+        stack.push((left, lo, mid, depth + 1));
+    }
+    dedup_params(&mut roots, 1e-11);
+    roots
 }
 
 /// Whether `path` runs square to `normal` all the way: at `samples + 1` evenly spaced stations of
 /// every span ([`PathSpan::along`]), its direction of travel is within `tol` (the sine of the
-/// angle) of square to the normal. `false` for an empty path, a zero normal, or a span that does
-/// not evaluate. A profile on a plane with that normal, carried along such a path with the path's
-/// turns, stays in its plane (#29057).
+/// angle) of square to the normal. A curve drawn on a plane square to the normal is looked at in
+/// its ends only, so a cusp on its way does not count against it. `false` for an empty path, a
+/// zero normal, or a span that does not evaluate. A profile on a plane with that normal, carried
+/// along such a path with the path's turns, stays in its plane (#29057).
 #[must_use]
 pub fn runs_square_to(path: &[PathSpan], normal: Vec3, samples: usize, tol: f64) -> bool {
     let Some(n) = unit3(normal) else { return false };
     let samples = samples.max(1);
     !path.is_empty()
         && path.iter().all(|s| {
+            let samples = pieces_to_look_at(s, n, samples, tol);
             (0..=samples).all(|i| {
                 s.along(i as f64 / samples as f64)
                     .is_some_and(|(_, t)| crate::vector::dot(n.into(), t.into()).abs() < tol)
@@ -343,11 +1212,357 @@ pub fn runs_square_to(path: &[PathSpan], normal: Vec3, samples: usize, tol: f64)
         })
 }
 
+/// The pieces [`runs_square_to`] cuts `span` into, asked for `samples`, to look at the direction of
+/// travel at their ends. One is enough, to tell whether the span evaluates, for a curve drawn on a
+/// plane square to the unit `n`: every direction of travel is one of that plane's, so its sine to
+/// `n` is at most the sum of those of the plane's two axes. Half of `tol` is asked of the sum, so
+/// that rounding cannot tell this answer from the one all the stations give.
+fn pieces_to_look_at(span: &PathSpan, n: Vec3, samples: usize, tol: f64) -> usize {
+    let off = |axis: Vec3| crate::vector::dot(n.into(), axis.into()).abs();
+    match span {
+        PathSpan::Curve { plane, .. } if off(plane.x) + off(plane.y) < 0.5 * tol => 1,
+        _ => samples,
+    }
+}
+
+/// Where a path bends more tightly than a section swept along it allows ([`folding_bend`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FoldingBend {
+    /// The point on the path.
+    pub at: Vec3,
+    /// The path's radius of curvature there.
+    pub radius: f64,
+    /// How far the section reaches from the path there towards the inside of the bend, square to
+    /// the path.
+    pub reach: f64,
+    /// The most it may reach there, square to the path, tilted to the path as it is: `radius`
+    /// for a section square to the path, less for a tilted one, which folds sooner.
+    pub allowed: f64,
+}
+
+/// Stations a free-form span's curvature is read at by [`folding_bend`].
+const BEND_STATIONS: u32 = 256;
+
+/// The free-form bend of `path` at which a section swept along it, turning with it, folds back
+/// through itself, the worst of them. The section is the outlines `segs` drawn on `plane`, where
+/// the path starts.
+///
+/// Along a path in one plane the section keeps its offsets along the direction of travel `T` and
+/// across it, `N = up × T`. A point carried at offsets `a` and `b` moves at `(1 − κb) T + κa N`,
+/// which passes through the section's plane (normal `n`) as `n_T (1 − κ (b − a n_N / n_T))`: it
+/// turns back where `κ` times its offset along `d = N − T n_N / n_T` exceeds one. The section
+/// folds where that holds for part of it and not for the rest.
+///
+/// The offset along `d` decides, but it is a distance from the path only where the section is
+/// square to it (`n_N = 0`). So the answer gives the reach along `N`, and as the most allowed
+/// that reach shrunk in the ratio of the radius to the offset along `d`: the section scaled
+/// about the start to that size folds no longer.
+///
+/// Curvature is read at 257 stations of each free-form span lying in a plane; lines
+/// and arcs are not looked at (the sweep turns a section about an arc's own axis). `None` when no
+/// station folds, when the path leaves a plane, or when the section lies along the path.
+#[must_use]
+pub fn folding_bend(path: &[PathSpan], plane: &Plane, segs: &[Seg2]) -> Option<FoldingBend> {
+    let curve = |s: &PathSpan| match s.flat().unwrap_or(*s) {
+        PathSpan::Curve {
+            plane,
+            seg: seg @ (Seg2::Cubic { .. } | Seg2::Conic { .. } | Seg2::Bezier { .. }),
+        } => Some((plane, seg)),
+        PathSpan::Curve { .. }
+        | PathSpan::Line { .. }
+        | PathSpan::Arc { .. }
+        | PathSpan::Bezier(_) => None,
+    };
+    let up = plane_normal(&path.iter().find_map(curve)?.0);
+    if !runs_square_to(path, up, 64, 1e-6) {
+        return None;
+    }
+    let dot = |a: Vec3, b: Vec3| crate::vector::dot(a.into(), b.into());
+    let t = path.first()?.tangents()?.0;
+    let across = cross3(up, t);
+    let n = unit3(plane_normal(plane))?;
+    let through = dot(n, t);
+    if through.abs() < 1e-6 {
+        return None;
+    }
+    let d = across - t * (dot(n, across) / through);
+    let start = path.first()?.start();
+    let extent = |d: Vec3| section_reach(plane, segs, start, d);
+    let (most, least) = (extent(d), -extent(d * -1.0));
+    let mut worst: Option<(f64, FoldingBend)> = None;
+    for (plane, seg) in path.iter().filter_map(curve) {
+        for i in 0..=BEND_STATIONS {
+            let u = f64::from(i) / f64::from(BEND_STATIONS);
+            let ds = seg.derivatives(u, 2)?;
+            let first = plane_dir_to_world(&plane, *ds.first()?);
+            let second = plane_dir_to_world(&plane, *ds.get(1)?);
+            let speed = len3(first);
+            if speed <= 1e-9 {
+                continue;
+            }
+            let k = dot(cross3(first, second), up) / (speed * speed * speed);
+            let (far, near, offset, inward) = if k > 0.0 {
+                (k * most, k * least, most, across)
+            } else {
+                (k * least, k * most, -least, across * -1.0)
+            };
+            if far > 1.0 + 1e-6 && near < 1.0 && worst.is_none_or(|(w, _)| far > w) {
+                let radius = 1.0 / k.abs();
+                let reach = extent(inward);
+                let bend = FoldingBend {
+                    at: plane_to_world(&plane, seg.point_at(u)),
+                    radius,
+                    reach,
+                    allowed: radius * reach / offset,
+                };
+                worst = Some((far, bend));
+            }
+        }
+    }
+    worst.map(|(_, b)| b)
+}
+
+/// The farthest the outlines `segs` on `plane` reach from `start` along `d`, never more than
+/// they really do: exactly for lines and arcs, by 65 points on a free-form piece.
+fn section_reach(plane: &Plane, segs: &[Seg2], start: Vec3, d: Vec3) -> f64 {
+    let along = |q: Vec2| crate::vector::dot((plane_to_world(plane, q) - start).into(), d.into());
+    let toward = Vec2::new(
+        crate::vector::dot(plane.x.into(), d.into()),
+        crate::vector::dot(plane.y.into(), d.into()),
+    );
+    segs.iter().fold(f64::MIN, |most, seg| match *seg {
+        Seg2::Line { a, b } => most.max(along(a)).max(along(b)),
+        Seg2::Arc {
+            center,
+            radius,
+            start: from,
+            sweep,
+        } => {
+            let ends = most
+                .max(along(seg.point_at(0.0)))
+                .max(along(seg.point_at(1.0)));
+            let at = crate::det::atan2(toward.y, toward.x);
+            let turned = if sweep >= 0.0 { at - from } else { from - at };
+            match toward.normalized() {
+                Some(u) if turned.rem_euclid(std::f64::consts::TAU) <= sweep.abs() => {
+                    ends.max(along(center + u * radius))
+                }
+                Some(_) | None => ends,
+            }
+        }
+        Seg2::Cubic { .. } | Seg2::Conic { .. } | Seg2::Bezier { .. } => (0..=64)
+            .map(|i| along(seg.point_at(f64::from(i) / 64.0)))
+            .fold(most, f64::max),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     use cad_values::Vec2;
+
+    /// A path leaving a right-angle corner along x, the mitre plane halving the corner (normal
+    /// (1, 1, 0)/√2): a point `s` along it is `s/√2` beyond the plane, so it is first 1 beyond
+    /// at `s = √2`. Turning back before it gets there, the whole length (0.5 out and 0.5 back)
+    /// counts, and a later span is measured on from the ones before it. A line leaving the plane
+    /// at 0.0006 of its length is 1 beyond it at 1/0.0006, however long it runs on. A half circle
+    /// of radius 2 from the corner, leaving along x and turning to y, is `2 sin t` along x, so 1
+    /// beyond a plane square to x at `t = π/6`, 2t along it, found no more than a sixteenth over.
+    #[test]
+    fn a_path_is_followed_until_it_is_clear_of_a_plane() {
+        let n = Vec3::new(
+            std::f64::consts::FRAC_1_SQRT_2,
+            std::f64::consts::FRAC_1_SQRT_2,
+            0.0,
+        );
+        let line = |a: f64, b: f64| PathSpan::Line {
+            a: Vec3::new(a, 0.0, 0.0),
+            b: Vec3::new(b, 0.0, 0.0),
+        };
+        let want = std::f64::consts::SQRT_2;
+        for spans in [vec![line(0.0, 10.0)], vec![line(0.0, 0.5), line(0.5, 10.0)]] {
+            let s = PathSpan::length_until_beyond(spans, Vec3::new(0.0, 0.0, 0.0), n, 1.0).unwrap();
+            assert!((s - want).abs() < 1e-12, "{s}");
+        }
+        let back = [line(0.0, 0.5), line(0.5, 0.0)];
+        let s = PathSpan::length_until_beyond(back, Vec3::new(0.0, 0.0, 0.0), n, 1.0).unwrap();
+        assert!((s - 1.0).abs() < 1e-12, "{s}");
+        let shallow = Vec3::new(0.0006, 0.999_999_82, 0.0);
+        let s =
+            PathSpan::length_until_beyond([line(0.0, 4000.0)], Vec3::ZERO, shallow, 1.0).unwrap();
+        assert!((s - 1.0 / 0.0006).abs() < 1e-9, "{s}");
+        let round = PathSpan::Arc {
+            a: Vec3::ZERO,
+            center: Vec3::new(0.0, 2.0, 0.0),
+            axis: Vec3::new(0.0, 0.0, 1.0),
+            angle: std::f64::consts::PI,
+        };
+        let s = PathSpan::length_until_beyond([round], Vec3::ZERO, Vec3::new(1.0, 0.0, 0.0), 1.0);
+        let (s, want) = (s.unwrap(), std::f64::consts::FRAC_PI_3);
+        assert!(s >= want - 1e-12 && s <= want + 1.0 / 16.0, "{s}");
+    }
+
+    /// A path from the origin 10 along x, then 3 up y, then 10 back: past length 4 it is at
+    /// least 4 from the origin until the way back, which ends at (0, 3), 3 from it and 0 beyond
+    /// a plane square to x. So it comes back within 3.5 and 1 of the plane, not within 2.5.
+    /// Split 4 and 11.5 along (on the first span, and half way up the second, which is 10 to 13
+    /// along), it is three parts, 0–4, 4–11.5 and 11.5–23; a split at the joint 10 along cuts no
+    /// span, and one at the end is left out.
+    #[test]
+    fn a_path_that_comes_back_is_found_and_split_by_length() {
+        let p = |x: f64, y: f64| Vec3::new(x, y, 0.0);
+        let line = |a: Vec3, b: Vec3| PathSpan::Line { a, b };
+        let path = [
+            line(p(0.0, 0.0), p(10.0, 0.0)),
+            line(p(10.0, 0.0), p(10.0, 3.0)),
+            line(p(10.0, 3.0), p(0.0, 3.0)),
+        ];
+        let x = p(1.0, 0.0);
+        assert!(PathSpan::comes_back(&path, 4.0, Vec3::ZERO, x, 1.0, 3.5));
+        assert!(!PathSpan::comes_back(&path, 4.0, Vec3::ZERO, x, 1.0, 2.5));
+        let parts = PathSpan::split_by_length(&path, &[11.5, 4.0]).unwrap();
+        let ran: Vec<(f64, f64, usize)> = parts.iter().map(|(a, b, s)| (*a, *b, s.len())).collect();
+        assert_eq!(ran, [(0.0, 4.0, 1), (4.0, 11.5, 2), (11.5, 23.0, 2)]);
+        let joint = PathSpan::split_by_length(&path, &[10.0, 23.0]).unwrap();
+        let ran: Vec<(f64, f64, usize)> = joint.iter().map(|(a, b, s)| (*a, *b, s.len())).collect();
+        assert_eq!(ran, [(0.0, 10.0, 1), (10.0, 23.0, 2)]);
+        // a half circle of radius 2 (2π long) cut in the middle: two quarters
+        let round = PathSpan::Arc {
+            a: Vec3::ZERO,
+            center: p(0.0, 2.0),
+            axis: Vec3::new(0.0, 0.0, 1.0),
+            angle: std::f64::consts::PI,
+        };
+        let parts = PathSpan::split_by_length(&[round], &[std::f64::consts::PI]).unwrap();
+        let ends: Vec<Vec3> = parts
+            .iter()
+            .flat_map(|(_, _, s)| s)
+            .map(PathSpan::end)
+            .collect();
+        assert_eq!(ends.len(), 2);
+        assert!(len3(ends[0] - p(2.0, 2.0)) < 1e-12 && len3(ends[1] - p(0.0, 4.0)) < 1e-12);
+    }
+
+    /// A mitre at the origin whose normal is x, reaching 2: a point on its plane or beyond it is
+    /// cut away up to 2 from the corner, one before the plane or further off is not.
+    #[test]
+    fn a_mitre_cuts_away_only_what_is_beyond_it_and_near_its_corner() {
+        let corner = Vec3::new(0.0, 0.0, 0.0);
+        let normal = Vec3::new(1.0, 0.0, 0.0);
+        let cut =
+            |x: f64, y: f64| PathSpan::beyond_corner(Vec3::new(x, y, 0.0), corner, normal, 2.0);
+        assert!(cut(1.0, 1.0) && cut(0.0, 2.0));
+        assert!(!cut(-0.1, 0.0) && !cut(3.0, 0.0));
+    }
+
+    /// A span moved to a start 0.0006 (0.0004, 0.0004, 0.0002) away starts there, ends where it did
+    /// and moves by no more than that anywhere, at the same parameter; an arc stays an arc of its
+    /// angle. Half a turn is the longest arc whose points all keep to it; one of 350 degrees (a
+    /// chord of 2 sin 5 degrees = 0.174 radii, so its far side would move 2 / 0.174 = 11 times the
+    /// gap) is moved only where that much is allowed. A start past the limit moves nothing.
+    #[test]
+    fn a_span_starts_at_a_point_near_its_start() {
+        let off = Vec3::new(4e-4, 4e-4, 2e-4);
+        let arc = |angle: f64| PathSpan::Arc {
+            a: Vec3::new(35.0, 2.0, 1.0),
+            center: Vec3::new(30.0, 2.0, 1.0),
+            axis: Vec3::new(0.0, 0.6, 0.8),
+            angle,
+        };
+        let curve = SpaceBezier::new(&[
+            HPoint::weighted(Vec3::new(1.0, 0.0, 0.0), 1.0),
+            HPoint::weighted(Vec3::new(4.0, 5.0, 1.0), 0.5),
+            HPoint::weighted(Vec3::new(9.0, 0.0, 3.0), 1.0),
+        ])
+        .unwrap();
+        let line = PathSpan::Line {
+            a: Vec3::new(1.0, 2.0, 3.0),
+            b: Vec3::new(-4.0, 0.0, 5.0),
+        };
+        for span in [
+            line,
+            PathSpan::Bezier(curve),
+            arc(1.2),
+            arc(std::f64::consts::PI),
+        ] {
+            let moved = span.starting_at(span.start() + off, 1e-3).unwrap();
+            assert!(len3(moved.start() - span.start() - off) < 1e-12);
+            assert!(len3(moved.end() - span.end()) < 1e-12, "{moved:?}");
+            for i in 0..=20 {
+                let f = f64::from(i) / 20.0;
+                let (p, q) = (span.along(f).unwrap().0, moved.along(f).unwrap().0);
+                assert!(len3(q - p) < 1.2 * len3(off), "{span:?} at {f}");
+            }
+            if let PathSpan::Arc { a, center, .. } = moved {
+                assert!(len3(center - moved.end()) - len3(a - center) < 1e-12);
+            }
+            assert!(span.starting_at(span.start() + off, 5e-4).is_none());
+            assert!(
+                span.starting_at(Vec3::new(f64::NAN, 0.0, 0.0), 1e-3)
+                    .is_none()
+            );
+        }
+        let long = arc(350f64.to_radians());
+        assert!(long.starting_at(long.start() + off, 1e-3).is_none());
+        assert!(long.starting_at(long.start() + off, 1e-2).is_some());
+    }
+
+    /// #30862 review. The quadratic (0, 0), (5, 0), (5, 5) starts along +x and turns towards +y;
+    /// its tightest bend is at its middle, (3.75, 1.25), curvature sqrt 2 / 5, radius
+    /// 5 / sqrt 2. A rectangle of half-width 4 along (-1, 1, 0) / sqrt 2 stands on a plane with
+    /// normal (1, 1, 0) / sqrt 2, at 45 degrees to the path. Its corner reaches 4 / sqrt 2 =
+    /// 2 sqrt 2 square to the path, within the radius, but its offset along d = (-1, 1, 0) is
+    /// 4 sqrt 2, past it: it folds, and at half that size (offset 2 sqrt 2) it would not, so it
+    /// may reach sqrt 2 square to the path at half-width 2, and at most 2 sqrt 2 * radius /
+    /// (4 sqrt 2) = radius / 2 at the tightest point. Square to the path (the plane of y and z)
+    /// it reaches 4 and may reach the radius.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // the test's own expected values
+    fn a_tilted_section_is_told_its_reach_and_limit_square_to_the_path() {
+        let seg = Seg2::Conic {
+            a: Vec2::new(0.0, 0.0),
+            apex: Vec2::new(5.0, 0.0),
+            b: Vec2::new(5.0, 5.0),
+            w: 1.0,
+        };
+        let path = [PathSpan::Curve {
+            plane: Plane::XY,
+            seg,
+        }];
+        let rect = |x: Vec3| {
+            let plane = Plane {
+                origin: Vec3::new(0.0, 0.0, 0.0),
+                x,
+                y: Vec3::new(0.0, 0.0, 1.0),
+            };
+            let c =
+                [(-4.0, -1.0), (4.0, -1.0), (4.0, 1.0), (-4.0, 1.0)].map(|(x, y)| Vec2::new(x, y));
+            let sides: Vec<Seg2> = (0..4)
+                .map(|i| Seg2::Line {
+                    a: c[i],
+                    b: c[(i + 1) % 4],
+                })
+                .collect();
+            folding_bend(&path, &plane, &sides).unwrap()
+        };
+        let radius = 5.0 / 2f64.sqrt();
+        let half = std::f64::consts::FRAC_1_SQRT_2;
+        let tilted = rect(Vec3::new(-half, half, 0.0));
+        assert!(
+            len3(tilted.at - Vec3::new(3.75, 1.25, 0.0)) < 1e-9,
+            "{tilted:?}"
+        );
+        assert!((tilted.radius - radius).abs() < 1e-9, "{tilted:?}");
+        assert!(
+            (tilted.reach - 2.0 * 2f64.sqrt()).abs() < 1e-9,
+            "{tilted:?}"
+        );
+        assert!((tilted.allowed - radius / 2.0).abs() < 1e-9, "{tilted:?}");
+        let square = rect(Vec3::new(0.0, 1.0, 0.0));
+        assert!((square.reach - 4.0).abs() < 1e-9, "{square:?}");
+        assert!((square.allowed - radius).abs() < 1e-9, "{square:?}");
+    }
 
     /// #29057: a circle and a line on XY run square to Z; a line that rises does not; nothing
     /// runs square to a zero normal, and an empty path runs nowhere.
@@ -383,6 +1598,109 @@ mod tests {
             1e-6
         ));
         assert!(!runs_square_to(&[], z, 16, 1e-6));
+    }
+
+    /// `seg` drawn on a plane that the X axis runs in and that rises by `tilt` along Y.
+    fn drawn_on_a_tilted_plane(tilt: f64, seg: Seg2) -> PathSpan {
+        let y = Vec3::new(0.0, 1.0, tilt);
+        let plane = plane_new(Vec3::ZERO, Vec3::X, y).unwrap();
+        PathSpan::Curve { plane, seg }
+    }
+
+    /// Of a wave and a bow drawn on that plane: the pieces looked at to tell whether they run
+    /// square to Z, and whether they do, which has to be what all their stations say.
+    fn square_to_z(tilt: f64) -> [(usize, bool); 2] {
+        let v = Vec2::new;
+        let n = Vec3::new(0.0, 0.0, 1.0);
+        let wave = Seg2::Cubic {
+            p0: v(0.0, 0.0),
+            p1: v(3.0, 5.0),
+            p2: v(6.0, -5.0),
+            p3: v(9.0, 1.0),
+        };
+        let bow = Seg2::Conic {
+            a: v(0.0, 0.0),
+            apex: v(4.0, 6.0),
+            b: v(9.0, 0.0),
+            w: 0.7,
+        };
+        [wave, bow].map(|seg| {
+            let span = drawn_on_a_tilted_plane(tilt, seg);
+            let square = runs_square_to(&[span], n, 64, 1e-6);
+            let stations = (0..=64).all(|i| {
+                let (_, t) = span.along(f64::from(i) / 64.0).unwrap();
+                t.z.abs() < 1e-6
+            });
+            assert_eq!(square, stations, "{tilt}");
+            (pieces_to_look_at(&span, n, 64, 1e-6), square)
+        })
+    }
+
+    /// A curve drawn on a plane is square to that plane's normal all along, which its ends and the
+    /// plane tell, on a plane tilted by less than half the tolerance too. One drawn into a point
+    /// has no direction, and runs nowhere.
+    #[test]
+    fn a_curve_drawn_on_a_plane_is_square_to_its_normal_by_the_plane_alone() {
+        for tilt in [0.0, 4e-7] {
+            assert_eq!(square_to_z(tilt), [(1, true); 2], "{tilt}");
+        }
+        let v = Vec2::new;
+        let n = Vec3::new(0.0, 0.0, 1.0);
+        let p = v(2.0, 3.0);
+        let point = Seg2::Cubic {
+            p0: p,
+            p1: p,
+            p2: p,
+            p3: p,
+        };
+        let point = drawn_on_a_tilted_plane(0.0, point);
+        assert!(!runs_square_to(&[point], n, 64, 1e-6));
+        // This curve stands still halfway, at one of the stations, where it has no direction or
+        // only one that rounding gives.
+        let cusp = Seg2::Cubic {
+            p0: v(0.0, 0.0),
+            p1: v(1.0, 1.0),
+            p2: v(0.0, 1.0),
+            p3: v(1.0, 0.0),
+        };
+        let cusp = drawn_on_a_tilted_plane(0.0, cusp);
+        assert!(runs_square_to(&[cusp], n, 64, 1e-6));
+    }
+
+    /// On a plane tilted by more than half the tolerance the plane alone does not tell: all the
+    /// stations of the curve are looked at, and they decide.
+    #[test]
+    fn a_curve_drawn_on_a_tilted_plane_is_square_to_a_direction_where_its_stations_are() {
+        for (tilt, square) in [(9e-7, true), (3e-6, false), (1.0, false)] {
+            assert_eq!(square_to_z(tilt), [(64, square); 2], "{tilt}");
+        }
+    }
+
+    /// An arc of negative angle runs the other way round its axis, and its tangents say so:
+    /// a quarter turn clockwise from (0, 3.5) about Z starts along +x and ends along -y, as the
+    /// same arc reversed (axis flipped, angle kept) does backwards; so it meets a line on along
+    /// -y smoothly, not turning back.
+    #[test]
+    fn an_arc_of_negative_angle_has_its_tangents_the_way_it_runs() {
+        let arc = PathSpan::Arc {
+            a: Vec3::new(0.0, 3.5, 0.0),
+            center: Vec3::new(0.0, 0.0, 0.0),
+            axis: Vec3::new(0.0, 0.0, 1.0),
+            angle: -std::f64::consts::FRAC_PI_2,
+        };
+        let near = |p: Vec3, q: [f64; 3]| {
+            (p.x - q[0]).abs() + (p.y - q[1]).abs() + (p.z - q[2]).abs() < 1e-12
+        };
+        let (t0, t1) = arc.tangents().unwrap();
+        assert!(
+            near(t0, [1.0, 0.0, 0.0]) && near(t1, [0.0, -1.0, 0.0]),
+            "{t0:?} {t1:?}"
+        );
+        let (r0, r1) = arc.reversed().tangents().unwrap();
+        assert!(
+            near(r0, [0.0, 1.0, 0.0]) && near(r1, [-1.0, 0.0, 0.0]),
+            "{r0:?} {r1:?}"
+        );
     }
 
     fn bits(v: Vec3) -> [u64; 3] {
@@ -636,6 +1954,307 @@ mod tests {
             assert_eq!(bits(s.reversed().start()), pin.reversed_start);
             assert_eq!(bits(m.end()), pin.mapped_end);
             assert_eq!(bits(m.along(0.81).unwrap().1), pin.mapped_along);
+        }
+    }
+
+    #[test]
+    fn dash_phase_tracks_lengths_and_resets_independent_runs() {
+        let mut phase = DashPhase::default();
+        let pattern = [3.0, 0.75];
+        let a = Vec2::new(0.0, 0.0);
+        let b = Vec2::new(4.0, 0.0);
+        let c = Vec2::new(5.0, 0.0);
+        assert_eq!(
+            phase.advance([a, b], false, [1.0, 3.0], &pattern, 1e-9, false),
+            Some(0.0)
+        );
+        assert_eq!(
+            phase.advance([b, c], false, [1.0], &pattern, 1e-9, false),
+            Some(0.25)
+        );
+        assert_eq!(
+            phase.advance([b, c], false, [1.0], &pattern, 1e-9, false),
+            Some(0.0),
+            "a physical gap starts again"
+        );
+        phase.reset();
+        assert_eq!(
+            phase.advance([c, a], false, [5.0], &pattern, 1e-9, false),
+            Some(0.0)
+        );
+        assert_eq!(
+            phase.advance([a, a], true, [2.0], &pattern, 1e-9, false),
+            Some(0.0)
+        );
+        assert_eq!(phase.end(), None, "a closed piece finishes its run");
+    }
+
+    #[test]
+    fn dash_phase_accepts_tolerant_and_canonical_joins_without_moving_points() {
+        let pattern = [3.0, 0.75];
+        for (next, same_cell, expected) in [
+            (1.0 + 5e-10, false, 1.0),
+            (1.0 + 5e-7, true, 1.0),
+            (1.0 + 5e-7, false, 0.0),
+        ] {
+            let mut phase = DashPhase::default();
+            phase
+                .advance(
+                    [Vec2::ZERO, Vec2::new(1.0, 0.0)],
+                    false,
+                    [1.0],
+                    &pattern,
+                    1e-9,
+                    false,
+                )
+                .unwrap();
+            let end = Vec2::new(2.0, 0.0);
+            assert_eq!(
+                phase.advance(
+                    [Vec2::new(next, 0.0), end],
+                    false,
+                    [1.0],
+                    &pattern,
+                    1e-9,
+                    same_cell
+                ),
+                Some(expected)
+            );
+            assert_eq!(phase.end(), Some(end));
+        }
+        let mut phase = DashPhase::default();
+        for lengths in [[f64::NAN], [f64::INFINITY], [-1.0]] {
+            assert_eq!(
+                phase.advance(
+                    [Vec2::ZERO, Vec2::new(1.0, 0.0)],
+                    false,
+                    lengths,
+                    &pattern,
+                    1e-9,
+                    false
+                ),
+                None
+            );
+            assert_eq!(phase.end(), None);
+        }
+        assert_eq!(
+            phase.advance([Vec2::ZERO; 2], false, [1.0], &[0.0], 1e-9, false),
+            None
+        );
+        assert_eq!(
+            phase.advance(
+                [Vec2::new(f64::NAN, 0.0); 2],
+                false,
+                [1.0],
+                &pattern,
+                1e-9,
+                false
+            ),
+            None
+        );
+    }
+
+    /// A cubic, a conic (its weights scaled, which keeps the curve) and a quintic drawn on a tilted
+    /// plane and carried into space come back as a sketch curve that is the same curve there; a
+    /// cubic that leaves its plane by a thousandth, a straight one and a line do not.
+    #[test]
+    fn a_span_in_one_plane_is_its_sketch_curve() {
+        let tilted = plane_new(
+            Vec3::new(3.0, -4.0, 5.0),
+            Vec3::new(1.0, 2.0, 2.0),
+            Vec3::new(-2.0, 1.0, 0.5),
+        )
+        .unwrap();
+        let q = Vec2::new;
+        let mut p = [q(0.0, 0.0); MAX_BEZIER_CTRL];
+        for (slot, at) in p.iter_mut().zip([
+            q(0.0, 0.0),
+            q(5.0, 9.0),
+            q(14.0, -8.0),
+            q(20.0, 3.0),
+            q(33.0, 1.0),
+            q(40.0, 12.0),
+        ]) {
+            *slot = at;
+        }
+        let cubic = Seg2::Cubic {
+            p0: q(0.0, 0.0),
+            p1: q(10.0, 10.0),
+            p2: q(20.0, -10.0),
+            p3: q(30.0, 0.0),
+        };
+        let conic = Seg2::Conic {
+            a: q(50.0, 0.0),
+            apex: q(50.0, 50.0),
+            b: q(0.0, 50.0),
+            w: 0.6,
+        };
+        for seg in [cubic, conic, Seg2::Bezier { n: 5, p }] {
+            let span = PathSpan::Curve { plane: tilted, seg }
+                .space_bezier()
+                .unwrap();
+            let scaled: Vec<HPoint> = span.ctrl().iter().map(|h| *h * 3.0).collect();
+            let span = PathSpan::Bezier(SpaceBezier::new(&scaled).unwrap());
+            let flat = span.flat().unwrap();
+            assert!(matches!(flat, PathSpan::Curve { .. }), "{flat:?}");
+            for f in [0.0, 0.2, 0.5, 0.9, 1.0] {
+                let ((a, _), (b, _)) = (span.along(f).unwrap(), flat.along(f).unwrap());
+                assert!(len3(a - b) < 1e-9, "{f}: {a:?} {b:?}");
+            }
+        }
+        let v = Vec3::new;
+        let lifted = [
+            v(0.0, 0.0, 0.0),
+            v(10.0, 10.0, 0.0),
+            v(20.0, -10.0, 1e-3),
+            v(30.0, 0.0, 0.0),
+        ];
+        let straight = [0.0, 4.0, 7.0, 9.0].map(|s| v(s, 2.0 * s, -s));
+        for ctrl in [lifted, straight] {
+            assert_eq!(
+                PathSpan::Bezier(SpaceBezier::cubic(ctrl).unwrap()).flat(),
+                None
+            );
+        }
+        assert_eq!(
+            PathSpan::Line {
+                a: v(0.0, 0.0, 0.0),
+                b: v(1.0, 0.0, 0.0)
+            }
+            .flat(),
+            None
+        );
+    }
+
+    /// Exact plane crossings on a cubic, a circular arc, a conic and an S-curve land on the plane
+    /// to rounding and are preserved in `points_after_start_at_planes`; when no plane crosses the
+    /// span's interior, the polyline is bit-identical to `points_after_start`.
+    #[test]
+    fn plane_crossings_and_polyline_insertion_are_exact() {
+        let xy = plane_new(Vec3::new(0.0, 0.0, 0.0), Vec3::X, Vec3::Y).unwrap();
+        let cubic = PathSpan::Curve {
+            plane: xy,
+            seg: Seg2::Cubic {
+                p0: Vec2::new(4.0, 3.0),
+                p1: Vec2::new(6.0, 3.0),
+                p2: Vec2::new(8.0, 1.0),
+                p3: Vec2::new(10.0, 0.0),
+            },
+        };
+        let plane_x6 = (Vec3::new(6.0, 0.0, 0.0), Vec3::X);
+        let ts = cubic.plane_crossings(plane_x6.0, plane_x6.1);
+        assert_eq!(ts.len(), 1, "{ts:?}");
+        let exact = cubic.point_on(ts[0]).unwrap();
+        assert!((exact.x - 6.0).abs() < 1e-12, "{exact:?}");
+        let pts = cubic.points_after_start_at_planes(1e-2, &[plane_x6]);
+        let min_d = pts
+            .iter()
+            .map(|&p| len3(p - exact))
+            .fold(f64::INFINITY, f64::min);
+        assert!(min_d < 1e-12, "exact crossing missing: min_d={min_d:e}");
+        // No interior crossing -> bit-identical to points_after_start.
+        assert_eq!(
+            cubic.points_after_start_at_planes(1e-2, &[(Vec3::new(10.0, 0.0, 0.0), Vec3::X)]),
+            cubic.points_after_start(1e-2)
+        );
+        // The same for an arc and a line, bit for bit, whichever planes miss them.
+        let miss = [
+            (Vec3::new(0.0, 0.0, 3.0), Vec3::Z),
+            (Vec3::new(50.0, 0.0, 0.0), Vec3::X),
+        ];
+        let bits = |pts: Vec<Vec3>| -> Vec<[u64; 3]> {
+            pts.iter()
+                .map(|p| [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()])
+                .collect()
+        };
+        for span in [
+            PathSpan::Arc {
+                a: Vec3::new(10.1, 0.3, 0.0),
+                center: Vec3::new(0.7, 0.2, 0.0),
+                axis: Vec3::Z,
+                angle: 1.3,
+            },
+            PathSpan::Line {
+                a: Vec3::new(0.1, 0.2, 0.0),
+                b: Vec3::new(7.3, 0.4, 0.0),
+            },
+        ] {
+            assert_eq!(
+                bits(span.points_after_start_at_planes(1e-2, &miss)),
+                bits(span.points_after_start(1e-2))
+            );
+        }
+        // Circular arc of radius 10 in XY crossing x = 5 at (5, sqrt(75), 0).
+        let arc = PathSpan::Arc {
+            a: Vec3::new(10.0, 0.0, 0.0),
+            center: Vec3::new(0.0, 0.0, 0.0),
+            axis: Vec3::Z,
+            angle: std::f64::consts::FRAC_PI_2,
+        };
+        let arc_ts = arc.plane_crossings(Vec3::new(5.0, 0.0, 0.0), Vec3::X);
+        assert_eq!(arc_ts.len(), 1, "{arc_ts:?}");
+        let arc_p = arc.point_on(arc_ts[0]).unwrap();
+        assert!((arc_p.x - 5.0).abs() < 1e-12 && (arc_p.y - 75.0_f64.sqrt()).abs() < 1e-12);
+        // S-curve crossing y = 0 twice in its interior.
+        let s_curve = PathSpan::Curve {
+            plane: xy,
+            seg: Seg2::Cubic {
+                p0: Vec2::new(0.0, 1.0),
+                p1: Vec2::new(3.0, -4.0),
+                p2: Vec2::new(7.0, 4.0),
+                p3: Vec2::new(10.0, -1.0),
+            },
+        };
+        let s_ts = s_curve.plane_crossings(Vec3::new(0.0, 0.0, 0.0), Vec3::Y);
+        assert_eq!(s_ts.len(), 3, "{s_ts:?}");
+        for t in s_ts {
+            assert!(s_curve.point_on(t).unwrap().y.abs() < 1e-12);
+        }
+
+        // Quadratic tangent to y = 0 at t = 0.5: must retain the exact y == 0.0 sample rather
+        // than replacing it with a nearby off-plane approximation.
+        let tangent_quad = PathSpan::Bezier(
+            SpaceBezier::new(&[
+                HPoint::weighted(Vec3::new(0.0, 1.0, 0.0), 1.0),
+                HPoint::weighted(Vec3::new(5.0, -1.0, 0.0), 1.0),
+                HPoint::weighted(Vec3::new(10.0, 1.0, 0.0), 1.0),
+            ])
+            .unwrap(),
+        );
+        let tangent_pts = tangent_quad.points_after_start_at_planes(1e-2, &[(Vec3::ZERO, Vec3::Y)]);
+        assert!(
+            tangent_pts.iter().any(|p| p.y == 0.0),
+            "tangent quadratic must keep exact y == 0.0 sample: {tangent_pts:?}"
+        );
+
+        // Homogeneous scaling invariance: multiplying every homogeneous control point by 1e-13
+        // represents the same cubic curve and must still find both interior y = 0 crossings.
+        let unscaled = PathSpan::Bezier(
+            SpaceBezier::cubic([
+                Vec3::new(0.0, 1.0, 0.0),
+                Vec3::new(3.0, -1.0, 0.0),
+                Vec3::new(7.0, -1.0, 0.0),
+                Vec3::new(10.0, 1.0, 0.0),
+            ])
+            .unwrap(),
+        );
+        let scaled_factor = 1e-13;
+        let scaled_ctrl: Vec<HPoint> = [
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(3.0, -1.0, 0.0),
+            Vec3::new(7.0, -1.0, 0.0),
+            Vec3::new(10.0, 1.0, 0.0),
+        ]
+        .into_iter()
+        .map(|p| HPoint::weighted(p, scaled_factor))
+        .collect();
+        let scaled = PathSpan::Bezier(SpaceBezier::new(&scaled_ctrl).unwrap());
+        let ts_unscaled = unscaled.plane_crossings(Vec3::ZERO, Vec3::Y);
+        let ts_scaled = scaled.plane_crossings(Vec3::ZERO, Vec3::Y);
+        assert_eq!(ts_unscaled.len(), 2, "{ts_unscaled:?}");
+        assert_eq!(ts_scaled.len(), 2, "{ts_scaled:?}");
+        for (a, b) in ts_unscaled.iter().zip(&ts_scaled) {
+            assert!((a - b).abs() < 1e-11, "{ts_unscaled:?} vs {ts_scaled:?}");
         }
     }
 }

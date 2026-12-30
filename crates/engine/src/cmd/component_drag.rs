@@ -37,18 +37,144 @@ fn refused(message: String) -> EngineError {
 }
 
 impl Session {
+    pub(crate) fn can_keep_drag_solution(&self) -> bool {
+        !self.is_copy
+            && !self.model.is_shown_only()
+            && !self.stop.is_stopped()
+            && !self.deferred_dirty
+            && self.deferred_edits.is_empty()
+            && !self.live_drag_open()
+            && self.active_sketch.is_none()
+            && self.pending_moves.is_empty()
+            && self.pending_move_records.is_empty()
+            && self.pending_joint_bases.is_empty()
+            && self.pending_poses.is_none()
+            && self.hold_after_body_move.is_empty()
+            && self.exploded_view.is_none()
+            && self.drag_preview.is_none()
+            && self.play_preview.is_none()
+            && self.joint_issues().is_empty()
+            && !self.model.is_stale()
+            && !self.model.no_cache
+            && self.model.primed_count() == 0
+            && !self.model.checking_features()
+            && !self.model.has_pending_import_checks()
+    }
+
+    /// A drag in Assemble can append to a final Capture Position. Its evaluation would
+    /// solve the same joints before and after the move. They are already at a fixed point
+    /// throughout this timeline if none of their endpoints has a different starting pose
+    /// or appears in the marker. The live design always retains its joints and links.
+    pub(crate) fn captured_drag_inputs(&self) -> Option<std::sync::Arc<solidcraft_doc::Document>> {
+        use solidcraft_doc::FeatureKind;
+        let placed = self.joints_settled.as_ref()?;
+        if placed.drag != crate::DragProof::Captured
+            || !self.assembling()
+            || !std::sync::Arc::ptr_eq(&placed.doc, &self.doc)
+            || placed.model.as_ptr() != std::sync::Arc::as_ptr(&self.model.state())
+            || !self.can_keep_drag_solution()
+        {
+            return None;
+        }
+        let (last, before) = self.doc.features.split_last()?;
+        let FeatureKind::CapturePosition { moves, joints } = &last.kind else { return None };
+        if last.suppressed || !joints.is_empty() || moves.is_empty() || before.iter().any(|f| matches!(f.kind, FeatureKind::CapturePosition { .. })) {
+            return None;
+        }
+        let moving: HashSet<_> = moves.iter().map(|m| m.occurrence).collect();
+        if self.doc.occurrences.iter().any(|o| o.base_transform.is_some() && !moving.contains(&o.id))
+            || self.doc.assembly.joints.iter().any(|j| moving.contains(&j.a.occurrence) || moving.contains(&j.b.occurrence))
+        {
+            return None;
+        }
+        let mut inputs = (*self.doc).clone();
+        inputs.assembly.joints.clear();
+        inputs.assembly.links.clear();
+        Some(std::sync::Arc::new(inputs))
+    }
+
+    /// A one-member drag group alone is not enough: an origin can refer to a child or
+    /// read another part's datum. Restrict this proof to flat placements and explicit
+    /// frames. Numerical motion links between other joints do not read the moved part.
+    fn independent_drag(&self, id: u64) -> bool {
+        use solidcraft_doc::joints::{JointKind, Snap};
+        let Some(placed) = &self.joints_settled else { return false };
+        if placed.drag != crate::DragProof::Unchanged
+            || !std::sync::Arc::ptr_eq(&placed.doc, &self.doc)
+            || placed.model.as_ptr() != std::sync::Arc::as_ptr(&self.model.state())
+            || !self.can_keep_drag_solution()
+        {
+            return false;
+        }
+        let d = &self.doc;
+        let a = &d.assembly;
+        if id == 0
+            || a.joints.is_empty()
+            || a.contact_enabled
+            || a.contact_all
+            || !a.contact_sets.is_empty()
+            || !a.intended_contacts.is_empty()
+            || !d.collision_shapes.is_empty()
+            || !d.configs.suppressed_occurrences.is_empty()
+            || !d.links.is_empty()
+            || !d.welds.is_empty()
+            || !a.rigid_groups.is_empty()
+            || !a.poses.is_empty()
+            || !a.mirrors.is_empty()
+            || !a.traces.is_empty()
+            || !a.studies.is_empty()
+            || d.marker.is_some()
+            || crate::has_component_pattern(d)
+            || d.components.iter().any(|c| c.parent != 0)
+        {
+            return false;
+        }
+        let mut ids = HashSet::with_capacity(d.occurrences.len());
+        for o in &d.occurrences {
+            if o.id == 0 || !ids.insert(o.id) || o.parent != 0 || !o.expressed_moves.is_empty() || (o.id == id && o.grounded) {
+                return false;
+            }
+        }
+        ids.contains(&id)
+            && a.links.iter().all(|l| l.coupling.is_none() && l.offset_expr.is_none() && !l.carried_cam && l.lift.is_empty())
+            && a.joints.iter().all(|j| {
+                matches!(j.kind, JointKind::Rigid | JointKind::Revolute)
+                    && !j.suppressed
+                    && j.starts_at.is_none()
+                    && j.constraint.is_none()
+                    && j.exprs.is_empty()
+                    && j.base_values.is_none()
+                    && j.captured.is_none()
+                    && [&j.a, &j.b].into_iter().all(|side| {
+                        side.occurrence != id
+                            && (side.occurrence == 0 || ids.contains(&side.occurrence))
+                            && side.inside.is_empty()
+                            && matches!(side.snap, Snap::Point { .. } | Snap::Frame { .. })
+                    })
+            })
+    }
+
     /// The placements a drag on the placement `path` moves, each by its exact path: that
     /// placement first, then those a chain of joints joined to nothing fixed carries along with
     /// it. An error says why it can't be dragged (grounded, held by joints to something fixed,
     /// or held in a rigid group). Shared definitions move in all of their placements.
     pub fn drag_group(&self, path: &[u64]) -> Result<Vec<Vec<u64>>> {
         let placement = self.occurrence_placement(path)?;
-        let doc = &self.doc;
-        let name = |id: u64| doc.occurrences.iter().find(|o| o.id == id).map_or_else(|| id.to_string(), |o| o.name.clone());
-        let dragged = placement.occurrence;
         if placement.grounded {
             return Err(refused(format!("{} is grounded", placement.name)));
         }
+        self.carried_group(path)
+    }
+
+    /// The placements that go with the placement `path` when it is moved on purpose (Move/Copy,
+    /// `occurrence.move` with `move_grounded`): as [`Session::drag_group`], but a grounded
+    /// placement is moved too and carries the chain of joints joined to it. An error says why the
+    /// chain can't go with it (held by joints to something else fixed, or held in a rigid group).
+    pub fn carried_group(&self, path: &[u64]) -> Result<Vec<Vec<u64>>> {
+        let placement = self.occurrence_placement(path)?;
+        let doc = &self.doc;
+        let name = |id: u64| doc.occurrences.iter().find(|o| o.id == id).map_or_else(|| id.to_string(), |o| o.name.clone());
+        let dragged = placement.occurrence;
         if let Some(group) = self.held_by_rigid_group(dragged) {
             let group = doc.components.iter().find(|c| c.id == group).map(|c| c.name.clone()).unwrap_or_default();
             // Inside a linked subassembly there is nothing to unlock: the linked design places it.
@@ -80,7 +206,9 @@ impl Session {
         }
         #[cfg(test)]
         probe(doc.occurrences.len() + doc.components.len());
-        let joints: Vec<_> = doc.assembly.joints.iter().filter(|j| !j.suppressed).collect();
+        // Welded parts move as one: each weld between two placements is a rigid joint of the chain.
+        let welded = doc.weld_joints(&self.model.state(), &[]);
+        let joints: Vec<_> = doc.assembly.joints.iter().filter(|j| !j.suppressed).chain(&welded).collect();
         let mut by_parent: HashMap<u64, Vec<u64>> = HashMap::new();
         let mut around: HashMap<u64, Vec<u64>> = HashMap::new();
         for id in std::iter::once(dragged).chain(joints.iter().flat_map(|j| [j.a.occurrence, j.b.occurrence])) {
@@ -207,7 +335,7 @@ pub(super) fn drag(s: &mut Session, p: &Value) -> Result<Value> {
         s.occurrence_placement(&path).map_err(|e| bad(cmd, e.to_string()))?;
         path
     };
-    // A move by `point - at`, or a turn about a world line (`rotate`, the right-button drag).
+    // A move by `point - at`, or a turn about a world line (`rotate`, Assemble mode's Alt drag).
     let (world_move, t, turn) = if let Some(r) = p.get("rotate") {
         if p.get("at").is_some() || p.get("point").is_some() {
             return Err(bad(cmd, "give either `rotate` or `at` and `point`, not both"));
@@ -260,6 +388,7 @@ pub(super) fn drag(s: &mut Session, p: &Value) -> Result<Value> {
         // it still build with the parts where they stood. A run of drags adds to one marker.
         // Elsewhere the drag moves the part's timeline start with it, as before.
         let assembling = s.assembling();
+        let independent = path.len() == 1 && moves.len() == 1 && s.independent_drag(dragged.occurrence);
         let mut moved = Vec::with_capacity(moves.len());
         for (id, next) in moves {
             s.clear_pending_move(id);
@@ -273,8 +402,9 @@ pub(super) fn drag(s: &mut Session, p: &Value) -> Result<Value> {
                 }
             }
         }
-        if !moved.is_empty() {
-            super::capture_now(s, &moved, &[], &[])?;
+        let captured = !moved.is_empty() && super::capture_now(s, &moved, &[], &[])?.is_some();
+        if independent {
+            s.remember_placement(if captured { crate::DragProof::Captured } else { crate::DragProof::Moved });
         }
     }
     let continuous = p.get("continuous").and_then(Value::as_bool).unwrap_or(false);

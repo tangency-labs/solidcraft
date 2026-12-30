@@ -98,7 +98,7 @@ macro_rules! point_key {
         fn $name<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Point2>, D::Error> {
             params::vec2(&Value::deserialize(d)?)
                 .map(|p| Some(Point2(p)))
-                .ok_or_else(|| refuse(concat!("`", $key, "` must be a point [x, y]")))
+                .ok_or_else(|| refuse(concat!("`", $key, "` must be a point [x, y] of numbers (each below 1e9 in size)")))
         }
     )+};
 }
@@ -109,7 +109,7 @@ point_key!(to_point: "to", at_point: "at");
 fn from_point<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Point2>, D::Error> {
     match Value::deserialize(d)? {
         Value::Null => Ok(None),
-        v => params::vec2(&v).map(|p| Some(Point2(p))).ok_or_else(|| refuse("`from` must be a point [x, y]")),
+        v => params::vec2(&v).map(|p| Some(Point2(p))).ok_or_else(|| refuse("`from` must be a point [x, y] of numbers (each below 1e9 in size)")),
     }
 }
 
@@ -125,12 +125,16 @@ fn entity_ids<'de, D: Deserializer<'de>>(d: D, key: &str, empty: &str) -> Result
     if list.is_empty() { Err(refuse(empty)) } else { Ok(Some(EntityIds(list))) }
 }
 
+/// What `sketch.construction` needs, in the handler's words. The handler refuses a call whose
+/// `curves` and `points` both list nothing; the schema refuses an empty list with the same words.
+pub(crate) const CONSTRUCTION_IDS_FORM: &str = "`curves` or `points` must list ids";
+
 fn curves<'de, D: Deserializer<'de>>(d: D) -> Result<Option<EntityIds>, D::Error> {
-    entity_ids(d, "curves", "`curves` must list curve ids")
+    entity_ids(d, "curves", CONSTRUCTION_IDS_FORM)
 }
 
 fn construction_points<'de, D: Deserializer<'de>>(d: D) -> Result<Option<EntityIds>, D::Error> {
-    entity_ids(d, "points", "`points` must list point ids")
+    entity_ids(d, "points", CONSTRUCTION_IDS_FORM)
 }
 
 fn entities<'de, D: Deserializer<'de>>(d: D) -> Result<Option<EntityIds>, D::Error> {
@@ -359,6 +363,9 @@ impl JsonSchema for InsidePlane {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct CreateKeys {
+    /// Optional local origin, axis alignment, offsets and rotations on the support.
+    #[serde(default)]
+    pub attachment: Option<super::construct::AttachmentParams>,
     /// Open Model view to edit in; defaults to the focused or most recent Model view.
     #[serde(default)]
     #[schemars(range(min = 1, max = 9007199254740992_u64))]
@@ -457,7 +464,7 @@ impl<'de> Deserialize<'de> for CreateParams {
         if !face && let Some(keys) = value.as_object_mut() {
             keys.remove("project_edges");
         }
-        serde_path_to_error::deserialize(&value).map(CreateParams).map_err(|e| D::Error::custom(located(&e)))
+        super::path_de::deserialize_value(&value).map(CreateParams).map_err(|e| D::Error::custom(located(&e)))
     }
 }
 
@@ -563,7 +570,7 @@ pub struct ConstructionParams {
 /// What `sketch.construction` returns.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ConstructionResult {
-    /// How many curves changed.
+    /// How many curves and points changed.
     pub changed: usize,
     /// Whether they are construction now.
     pub construction: bool,
@@ -579,7 +586,9 @@ pub struct ConstructionResult {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = entities_required)]
 pub struct DeleteParams {
-    /// Keep identifiable surviving projection edges linked. Default: false, break the remaining link.
+    /// Keep identifiable surviving projection edges linked. Default: false, break the remaining
+    /// link; but true when the delete takes the last piece cut from a projected edge, so the link
+    /// stays for its other edges.
     #[serde(default)]
     pub preserve_projection_link: bool,
     // Optional in the type and required in the schema (`entities_required`).
@@ -605,6 +614,10 @@ pub struct DeleteResult {
     /// what remained of each is normal geometry now.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub broken_links: Vec<BrokenLink>,
+    /// The ids of the sketch patterns the delete released: the copies left are ordinary geometry
+    /// now, and no longer follow the pattern's quantity or spacing. Left out when there is none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub released_patterns: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -781,9 +794,17 @@ impl MoveOne {
     /// `near` when the key is there (`near: null` is refused), and `point` only without it.
     /// `k` is the entry's position, which the handler's messages name.
     fn read(m: &Value, k: usize) -> Result<Self, String> {
-        let to = m.get("to").and_then(params::vec2).map(Point2).ok_or_else(|| format!("moves[{k}]: `to` must be a point [x, y]"))?;
+        let to = m
+            .get("to")
+            .and_then(params::vec2)
+            .map(Point2)
+            .ok_or_else(|| format!("moves[{k}]: `to` must be a point [x, y] of numbers (each below 1e9 in size)"))?;
         let near = match m.get("near") {
-            Some(v) => Some(params::vec2(v).map(Point2).ok_or_else(|| format!("moves[{k}]: `near` must be a point [x, y]"))?),
+            Some(v) => Some(
+                params::vec2(v)
+                    .map(Point2)
+                    .ok_or_else(|| format!("moves[{k}]: `near` must be a point [x, y] of numbers (each below 1e9 in size)"))?,
+            ),
             None => None,
         };
         let point = match (near, m.get("point")) {
@@ -904,7 +925,8 @@ fn drag_required(schema: &mut Schema) {
 /// Drag a sketch point or curve from where it was grabbed to a position: points and the
 /// material point grabbed on a line move toward it within the design constraints, and when exact
 /// placement is impossible, bounded feasible steps minimize the cursor distance. Splines slide
-/// by `to` minus `from`; a circle or arc grabbed on its edge takes the radius to `to`. Long
+/// by `to` minus `from`; a circle or arc grabbed on its edge takes the radius to `to`, or moves by `to` minus `from`
+/// when the constraints hold its radius. Long
 /// moves keep the solution branch, and arcs cannot sweep through their starts. With
 /// `live: true` (one frame of a drag; such calls are not checked against this schema yet), later
 /// features stay stale until `sketch.drag_end`, and `dof` stays from before the drag.
@@ -1066,7 +1088,7 @@ impl<'de> Deserialize<'de> for DimensionTextParams {
         {
             keys.remove("at");
         }
-        serde_path_to_error::deserialize(&value).map(DimensionTextParams).map_err(|e| D::Error::custom(located(&e)))
+        super::path_de::deserialize_value(&value).map(DimensionTextParams).map_err(|e| D::Error::custom(located(&e)))
     }
 }
 

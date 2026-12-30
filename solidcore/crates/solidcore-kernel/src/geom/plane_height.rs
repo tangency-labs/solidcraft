@@ -76,6 +76,36 @@ pub fn faces_back(before_normal: Vec3, before_middle: Vec3, normal: Vec3, middle
     (a < 0.0 && b > 0.0) || (a > 0.0 && b < 0.0)
 }
 
+/// `v` turned by the least rotation taking the unit normal `from` onto the unit normal `to`;
+/// as it is where the two are parallel or opposite.
+#[must_use]
+pub fn turned_between(v: Vec3, from: Vec3, to: Vec3) -> Vec3 {
+    let k = from.cross(to);
+    let (sin, cos) = (k.dot(k).sqrt(), from.dot(to));
+    if sin > 1e-12 {
+        let k = k * (1.0 / sin);
+        v * cos + k.cross(v) * sin + k * (k.dot(v) * (1.0 - cos))
+    } else {
+        v
+    }
+}
+
+/// `axis` (perpendicular to unit normal `from`) carried to the plane with unit normal
+/// `to` by the least rotation taking `from` onto `to`. Shared by closed-section matching
+/// and the skin's automatic seam alignment. Opposite normals keep the in-plane axis.
+#[must_use]
+pub fn carry_section_axis(axis: Vec3, from: Vec3, to: Vec3) -> Vec3 {
+    let unit = |v: Vec3| {
+        let length = v.dot(v).sqrt();
+        (length > 1e-300 && length.is_finite()).then(|| v * (1.0 / length))
+    };
+    let turned = turned_between(axis, from, to);
+    unit(turned - to * to.dot(turned)).unwrap_or_else(|| {
+        let other = if to.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
+        unit(to.cross(other)).unwrap_or(Vec3::X)
+    })
+}
+
 /// Where the polyline `points` leaves the plane through `origin` with unit normal `normal`, in
 /// order along it: each as the index of the segment it is on and the point. A segment leaves
 /// the plane where it crosses it (its ends on opposite sides, each farther than `tol`: the
@@ -125,9 +155,80 @@ pub fn three_planes_meet(planes: [(Vec3, f64); 3]) -> Option<Vec3> {
         .filter(|x| x.x.is_finite() && x.y.is_finite() && x.z.is_finite())
 }
 
+/// Where the line through `from` and `to` meets each plane `normal · x = height` of `planes`
+/// (unit normals), with each point's distance from `from`: none for a plane the line runs
+/// along (`|normal · (to − from)|` within 1e-9 of the segment's length), and none at all when
+/// `from` and `to` lie within `close` of each other.
+#[must_use]
+pub fn line_planes_meet(
+    from: Vec3,
+    to: Vec3,
+    planes: &[(Vec3, f64)],
+    close: f64,
+) -> Vec<(f64, Vec3)> {
+    let dir = to - from;
+    let len = dir.length();
+    if len.is_nan() || len <= close {
+        return Vec::new();
+    }
+    planes
+        .iter()
+        .filter_map(|&(n, d)| {
+            let along = n.dot(dir);
+            if along.abs() <= 1e-9 * len {
+                return None;
+            }
+            let x = from + dir * ((d - n.dot(from)) / along);
+            (x.x.is_finite() && x.y.is_finite() && x.z.is_finite()).then(|| (x.distance(from), x))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Carrying X about Z from the XZ plane to the radial plane at 120 degrees
+    /// gives (-1/2, sqrt(3)/2, 0), not the axis of the nearer, oppositely facing plane.
+    #[test]
+    fn a_section_axis_is_carried_through_obtuse_turns_and_back() {
+        let sin = 3.0_f64.sqrt() / 2.0;
+        let from = -Vec3::Y;
+        let to = Vec3::new(sin, 0.5, 0.0);
+        let expected = Vec3::new(-0.5, sin, 0.0);
+        let carried = carry_section_axis(Vec3::X, from, to);
+        assert!((carried - expected).length() < 1e-14);
+        assert!((carry_section_axis(carried, to, from) - Vec3::X).length() < 1e-14);
+        assert_eq!(carry_section_axis(Vec3::X, from, from), Vec3::X);
+        assert_eq!(carry_section_axis(Vec3::X, from, -from), Vec3::X);
+        assert_eq!(carry_section_axis(Vec3::Z, from, to), Vec3::Z);
+    }
+
+    #[test]
+    fn a_line_meets_the_planes_it_crosses_and_not_one_it_runs_along() {
+        let (x, y, z) = (
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+        );
+        // The line along x through (0, 1, 2): it crosses x = 5 at distance 5, runs along
+        // y = 1 and z = 0.
+        let met = line_planes_meet(
+            Vec3::new(0.0, 1.0, 2.0),
+            Vec3::new(1.0, 1.0, 2.0),
+            &[(x, 5.0), (y, 1.0), (z, 0.0)],
+            1e-9,
+        );
+        assert_eq!(met, vec![(5.0, Vec3::new(5.0, 1.0, 2.0))]);
+        // A segment of no length meets nothing.
+        assert!(line_planes_meet(
+            Vec3::new(0.0, 1.0, 2.0),
+            Vec3::new(0.0, 1.0, 2.0),
+            &[(x, 5.0)],
+            1e-9
+        )
+        .is_empty());
+    }
 
     #[test]
     fn three_planes_meet_at_a_box_corner_and_not_along_a_ridge() {

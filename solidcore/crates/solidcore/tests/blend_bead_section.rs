@@ -44,7 +44,9 @@ use solidcore::primitive::api_curves::{create_arc, create_line_segment};
 use solidcore::primitive::api_primitives::{create_box, create_cylinder};
 use solidcore::query::api_queries::edge_closest_point;
 use solidcore::surface::procedural_blend::bead::{
-    equal_legs_for_throat, BeadArc, BeadDefinition, BeadSpan,
+    equal_legs_for_throat, half_bound, half_rows, half_sagitta_bound, legs_for_throat,
+    other_face_bound, sagitta_bound, section_area_of, throat_of, BeadArc, BeadDefinition, BeadFace,
+    BeadSpan,
 };
 use solidcore::surface::procedural_blend::chamfer::{ChamferDefinition, ChamferSize};
 use solidcore::surface::procedural_blend::convert::exact_to_record;
@@ -934,6 +936,139 @@ fn the_arc_rows_are_the_arc() {
     }
 }
 
+/// [`half_rows`]: two pieces meeting on the chord's middle, a 1 mm convex half (its apex 1 mm
+/// over its half-chord's middle) and a flat one (the straight piece, weight 1).
+#[test]
+fn half_rows_meet_on_the_chord_middle() {
+    let (p, w) = half_rows(
+        Point3::new(0.0, 0.0, 0.0),
+        Point3::new(10.0, 0.0, 0.0),
+        Vec3::new(0.0, 0.0, 1.0),
+        Vec3::new(0.0, 1.0, 0.0),
+        [1.0, 0.0],
+    )
+    .unwrap();
+    assert!(
+        (p[2] - Point3::new(5.0, 0.0, 0.0)).length() <= 1e-15,
+        "{p:?}"
+    );
+    assert!(
+        (p[3] - Point3::new(7.5, 0.0, 0.0)).length() <= 1e-15,
+        "{p:?}"
+    );
+    assert_eq!((w[0], w[2], w[3], w[4]), (1.0, 1.0, 1.0, 1.0));
+    let apex = rational_quadratic([p[0], p[1], p[2]], [w[0], w[1], w[2]], 0.5);
+    assert!(
+        (apex - Point3::new(2.5, 1.0, 0.0)).length() <= 1e-12,
+        "{apex:?}"
+    );
+    // the first piece lies on its half-arc's circle
+    let arc = BeadArc::new(
+        p[0],
+        p[2],
+        Vec3::new(0.0, 0.0, 1.0),
+        Vec3::new(0.0, 1.0, 0.0),
+        1.0,
+    )
+    .unwrap();
+    for i in 0..=64 {
+        let q = rational_quadratic([p[0], p[1], p[2]], [w[0], w[1], w[2]], f64::from(i) / 64.0);
+        assert!(
+            ((q - arc.centre).length() - arc.radius).abs() <= 1e-12,
+            "{i}"
+        );
+    }
+}
+
+/// A concave half beside a convex one: each piece bulges its own way from the chord.
+#[test]
+fn half_rows_of_a_concave_and_a_convex_half_bulge_both_ways() {
+    let (p, w) = half_rows(
+        Point3::new(0.0, 0.0, 0.0),
+        Point3::new(10.0, 0.0, 0.0),
+        Vec3::new(0.0, 0.0, 1.0),
+        Vec3::new(0.0, 1.0, 0.0),
+        [-0.5, 0.8],
+    )
+    .unwrap();
+    let one = rational_quadratic([p[0], p[1], p[2]], [w[0], w[1], w[2]], 0.5);
+    let two = rational_quadratic([p[2], p[3], p[4]], [w[2], w[3], w[4]], 0.5);
+    assert!(
+        (one - Point3::new(2.5, -0.5, 0.0)).length() <= 1e-12,
+        "{one:?}"
+    );
+    assert!(
+        (two - Point3::new(7.5, 0.8, 0.0)).length() <= 1e-12,
+        "{two:?}"
+    );
+    // the concave piece lies on its half-arc's circle
+    let arc = BeadArc::new(
+        p[0],
+        p[2],
+        Vec3::new(0.0, 0.0, 1.0),
+        Vec3::new(0.0, 1.0, 0.0),
+        -0.5,
+    )
+    .unwrap();
+    for i in 0..=64 {
+        let q = rational_quadratic([p[0], p[1], p[2]], [w[0], w[1], w[2]], f64::from(i) / 64.0);
+        assert!(
+            ((q - arc.centre).length() - arc.radius).abs() <= 1e-12,
+            "{i}"
+        );
+    }
+}
+
+/// A shallow half away from the origin keeps its corner: read off its half-chord's middle, not
+/// off a circle's centre billions of mm away, so `2 h / (1 - x^2)` off that middle to within
+/// rounding of the feet (the centre's form missed it by about 1e-5 mm at a 1e-10 mm sagitta).
+#[test]
+fn a_shallow_half_far_from_the_origin_keeps_its_corner() {
+    let f1 = Point3::new(1000.0, 2000.0, -500.0);
+    let f2 = f1 + Vec3::new(10.0, 0.0, 0.0);
+    for h in [1e-10, -1e-13, 1e-16] {
+        let (p, w) = half_rows(
+            f1,
+            f2,
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            [h, 0.0],
+        )
+        .unwrap();
+        let x = 2.0 * h / 5.0;
+        let want = f1 + Vec3::new(2.5, 2.0 * h / (1.0 - x * x), 0.0);
+        assert!((p[1] - want).length() <= 1e-12, "{h}: {:?} {want:?}", p[1]);
+        assert!((w[1] - 1.0).abs() <= 1e-15, "{h}: {w:?}");
+    }
+}
+
+/// A half stops short of a half circle: its piece's weight stays at least `MIN_HALF_WEIGHT`
+/// (0.05), so its sagitta at most `half_circle_bound`, `(l / 2) sqrt(0.95 / 1.05)`. On a 5 mm
+/// half-chord a half at the float below that bound is drawn, its weight at the floor; one a
+/// thousandth past it, still under the half circle, is refused; `half_bound` takes the same
+/// bound where the half's own toe and the other face allow more. Flat halves still need a
+/// `convex` off the chord and the edge.
+#[test]
+fn a_half_stops_short_of_a_half_circle() {
+    use solidcore::surface::procedural_blend::bead::{half_circle_bound, MIN_HALF_WEIGHT};
+    let (f1, f2) = (Point3::new(0.0, 0.0, 0.0), Point3::new(10.0, 0.0, 0.0));
+    let (along, convex) = (Vec3::new(0.0, 0.0, 1.0), Vec3::new(0.0, 1.0, 0.0));
+    let bound = half_circle_bound(5.0);
+    assert!(
+        (bound - 2.5 * (0.95_f64 / 1.05).sqrt()).abs() <= 1e-15,
+        "{bound}"
+    );
+    let fit = f64::from_bits(bound.to_bits() - 1);
+    let (_, w) = half_rows(f1, f2, along, convex, [fit, 0.0]).unwrap();
+    assert!((w[1] - MIN_HALF_WEIGHT).abs() <= 1e-9, "{w:?}");
+    assert!(half_rows(f1, f2, along, convex, [1.001 * bound, 0.0]).is_err());
+    assert!(half_rows(f1, f2, along, convex, [0.0, -1.001 * bound]).is_err());
+    assert_eq!(half_bound(10.0, 5.0, FRAC_PI_2, 1.0), bound);
+    // a flat face still reads its plane
+    assert!(half_rows(f1, f2, along, Vec3::new(1.0, 0.0, 0.0), [0.0, 0.0]).is_err());
+    assert!(half_rows(f1, f2, along, along, [0.0, 0.0]).is_err());
+}
+
 /// The throat `a` by hand: 5 mm legs at 90 degrees give 5 / sqrt 2 = 3.535534; the 1/4 x 1/2
 /// inch unequal legs 0.25 x 0.5 / sqrt(0.3125) = 0.223607 (root to the line between the toes);
 /// 4 and 6 mm at 60 degrees 24 sin 60 / sqrt 28 = 3.927922. Convexity does not count; a concave
@@ -1098,6 +1233,192 @@ fn equal_legs_come_back_from_their_throat() {
     assert!((equal_legs_for_throat(3.0, FRAC_PI_2, 0.5) - 3.0 * 2f64.sqrt()).abs() <= 1e-12);
 }
 
+/// A half-arc over a half-chord of 5 is an arc over a chord of 5: the same bound, on its toe.
+#[test]
+fn a_half_bound_is_the_arc_bound_on_its_half_chord() {
+    for toe in [FRAC_PI_3, FRAC_PI_2] {
+        for s in [-1.0, 1.0] {
+            assert_eq!(
+                half_sagitta_bound(5.0, toe, s),
+                sagitta_bound(5.0, [toe, toe], s),
+                "{toe} {s}"
+            );
+        }
+        // by hand: (l / 2) tan(toe / 2) concave, (l / 2) tan((pi - toe) / 2) convex
+        let concave = 2.5 * det::tan(toe / 2.0);
+        let convex = 2.5 * det::tan((PI - toe) / 2.0);
+        assert!(
+            (half_sagitta_bound(5.0, toe, -1.0) - concave).abs() <= 1e-14,
+            "{toe}"
+        );
+        assert!(
+            (half_sagitta_bound(5.0, toe, 1.0) - convex).abs() <= 1e-14,
+            "{toe}"
+        );
+    }
+}
+
+/// The other face's bound is where a half's arc first reaches the other face's line: the chord
+/// along x (half-chord 2: foot 1 at -2, the middle at 0, foot 2 at 2), the line through foot 2
+/// at `gamma` to the chord, towards the root above it. A concave first half (dipping towards
+/// the root) at a thousandth under `other_face_bound` stays on the bead's side of the line and
+/// at a thousandth over it crosses (sampled at 10001 points); so does a convex half (away from
+/// the root) beside a very obtuse `gamma`, against the line's part beyond foot 2.
+#[test]
+fn the_other_face_bound_is_where_a_half_reaches_the_other_face_s_line() {
+    let (f1, m, f2) = (
+        Point3::new(-2.0, 0.0, 0.0),
+        Point3::new(0.0, 0.0, 0.0),
+        Point3::new(2.0, 0.0, 0.0),
+    );
+    let along = Vec3::new(0.0, 0.0, 1.0);
+    // away from the root, which lies above the chord
+    let away = Vec3::new(0.0, -1.0, 0.0);
+    for (deg, sign) in [
+        (5.0_f64, -1.0),
+        (10.0, -1.0),
+        (15.0, -1.0),
+        (165.0, 1.0),
+        (170.0, 1.0),
+    ] {
+        let gamma = deg.to_radians();
+        let into = Vec3::new(-det::sin(gamma), -det::cos(gamma), 0.0);
+        let bound = other_face_bound(2.0, gamma, sign);
+        assert!(bound < 1.0, "{deg}: {bound} not under the half circle");
+        for (share, crosses) in [(0.999, false), (1.001, true)] {
+            let arc = BeadArc::new(f1, m, along, away, sign * share * bound).unwrap();
+            let least = (0..=10_000)
+                .map(|i| (arc.point(arc.turn * f64::from(i) / 10_000.0) - f2).dot(into))
+                .fold(f64::INFINITY, f64::min);
+            assert_eq!(least < 0.0, crosses, "{deg} {share}: {least}");
+        }
+    }
+}
+
+/// The face's nearest point to `root` over both halves between `f1` and `f2`, sampled at
+/// 10001 points a half (a verification of the closed form, not a certificate).
+fn sampled_face_reach(root: Point3, f: [Point3; 2], sagittas: [f64; 2]) -> f64 {
+    let m = f[0] + (f[1] - f[0]) * 0.5;
+    let away = m - root;
+    let along = Vec3::new(0.0, 0.0, 1.0);
+    let mut nearest = f64::INFINITY;
+    for (a, b, s) in [(f[0], m, sagittas[0]), (m, f[1], sagittas[1])] {
+        for i in 0..=10_000 {
+            let t = f64::from(i) / 10_000.0;
+            let q = if s == 0.0 {
+                a + (b - a) * t
+            } else {
+                let arc = BeadArc::new(a, b, along, away, s).unwrap();
+                arc.point(arc.turn * t)
+            };
+            nearest = nearest.min((q - root).length());
+        }
+    }
+    nearest
+}
+
+/// Two halves on a 90 degree wedge with 6 mm legs: flat halves are the chord (area 18, throat
+/// 3 sqrt 2); a convex half adds its own segment over the half-chord 3 sqrt 2 and leaves the
+/// throat; a concave half takes its segment and brings the face nearer the root, the throat
+/// the root's distance to its nearest point. Equal legs come back from the throat.
+#[test]
+fn halves_area_and_throat_match_closed_forms() {
+    let chamfer = ChamferDefinition::new(ChamferSize::Distances([6.0; 2]), FRAC_PI_2).unwrap();
+    let half = 3.0 * 2f64.sqrt();
+    let flat = BeadFace::Halves([0.0, 0.0]);
+    assert!((section_area_of(&chamfer, flat) - 18.0).abs() <= 1e-12);
+    assert!((throat_of(&chamfer, flat) - half).abs() <= 1e-12);
+    let h = 0.8;
+    let convex = BeadFace::Halves([h, 0.0]);
+    let want = 18.0 + segment_area(half, h);
+    assert!((section_area_of(&chamfer, convex) - want).abs() <= 1e-12);
+    assert!((throat_of(&chamfer, convex) - half).abs() <= 1e-12);
+    let both = BeadFace::Halves([h, -0.5]);
+    let want = 18.0 + segment_area(half, h) - segment_area(half, 0.5);
+    assert!((section_area_of(&chamfer, both) - want).abs() <= 1e-12);
+    // an arc as a face is the bead's own
+    let arc = BeadDefinition {
+        chamfer,
+        sagitta: -1.0,
+    };
+    assert_eq!(throat_of(&chamfer, BeadFace::Arc(-1.0)), arc.throat());
+    assert_eq!(
+        section_area_of(&chamfer, BeadFace::Arc(-1.0)),
+        arc.section_area()
+    );
+    let root = Point3::new(0.0, 0.0, 0.0);
+    for (alpha, d, s) in [
+        (FRAC_PI_2, [6.0, 6.0], [-h, 0.0]),
+        (FRAC_PI_2, [6.0, 6.0], [0.0, -h]),
+        (FRAC_PI_2, [4.0, 7.0], [-0.3, -0.5]),
+        (FRAC_PI_3, [5.0, 3.0], [-0.4, 0.0]),
+        (FRAC_PI_3, [5.0, 3.0], [0.0, -0.4]),
+        (2.0 * FRAC_PI_3, [6.0, 4.0], [-0.5, -0.2]),
+        // the root over the chord near foot 1, far off the concave second half: that half's
+        // circle is nearest the root off its arc, so its reach is its nearer end's (the middle)
+        (FRAC_PI_2, [2.0, 8.0], [0.0, -0.5]),
+    ] {
+        let chamfer = ChamferDefinition::new(ChamferSize::Distances(d), alpha).unwrap();
+        let (sn, cs) = det::sin_cos(alpha);
+        let f = [
+            Point3::new(d[0], 0.0, 0.0),
+            Point3::new(d[1] * cs, d[1] * sn, 0.0),
+        ];
+        let nearest = sampled_face_reach(root, f, s);
+        let a = throat_of(&chamfer, BeadFace::Halves(s));
+        assert!(
+            nearest >= a - 1e-12,
+            "{alpha} {d:?} {s:?}: a point at {nearest} under {a}"
+        );
+        assert!(
+            nearest - a <= 1e-6,
+            "{alpha} {d:?} {s:?}: nearest {nearest} against {a}"
+        );
+        if d == [2.0, 8.0] {
+            // the end the branch takes is no nearer than the chord: the throat is the height
+            let height = d[0] * d[1] * sn / (d[0] * d[0] + d[1] * d[1]).sqrt();
+            assert!((a - height).abs() <= 1e-12, "{a} against {height}");
+        }
+        if d[0] == d[1] {
+            let z = legs_for_throat(a, alpha, BeadFace::Halves(s)).unwrap();
+            assert!((z - d[0]).abs() <= 1e-9, "{alpha} {s:?}: legs {z}");
+        }
+    }
+}
+
+/// An arc's legs for a throat are the equal legs today's closed form gives, to the bit.
+#[test]
+fn legs_for_throat_of_an_arc_is_equal_legs_for_throat() {
+    for (a, alpha, h) in [
+        (3.0, FRAC_PI_2, 0.5),
+        (3.0, FRAC_PI_2, -1.0),
+        (2.5, FRAC_PI_3, 0.0),
+        (4.0, 2.0 * FRAC_PI_3, -0.3),
+    ] {
+        assert_eq!(
+            legs_for_throat(a, alpha, BeadFace::Arc(h)).unwrap(),
+            equal_legs_for_throat(a, alpha, h),
+            "{a} {alpha} {h}"
+        );
+    }
+    assert!(legs_for_throat(f64::NAN, FRAC_PI_2, BeadFace::Halves([0.0, 1.0])).is_err());
+    for (a, alpha, h) in [
+        (f64::NAN, FRAC_PI_2, 0.5),
+        (0.0, FRAC_PI_2, 0.5),
+        (-1.0, FRAC_PI_2, 0.5),
+        (3.0, 0.0, 0.5),
+        (3.0, PI, 0.5),
+        (3.0, f64::NAN, 0.5),
+        (3.0, FRAC_PI_2, f64::NAN),
+    ] {
+        assert!(
+            legs_for_throat(a, alpha, BeadFace::Arc(h)).is_err(),
+            "{a} {alpha} {h}"
+        );
+    }
+    assert!(legs_for_throat(3.0, FRAC_PI_2, BeadFace::Halves([0.0, f64::NAN])).is_err());
+}
+
 // ---- the weld's bead body (`weld_bead::bead_body`, on the foot blend) ----
 //
 // `bead_body` builds the bead's own faces on the foot blend, on flat and curved faces alike,
@@ -1169,6 +1490,23 @@ impl Tube {
     }
 }
 
+/// The tube `t` as a solid round bar, turned about its own axis by `spin` (radians) first: the
+/// same tube, its seam elsewhere.
+fn tube_body(k: &mut Kernel, t: Tube, spin: f64) -> Brep {
+    let mut c = create_cylinder(k, Point3::new(0.0, 0.0, 0.0), t.r, t.len).unwrap();
+    let helper = if t.d.z.abs() < 0.9 {
+        Vec3::new(0.0, 0.0, 1.0)
+    } else {
+        Vec3::new(1.0, 0.0, 0.0)
+    };
+    let x0 = helper.cross(t.d).unitize().unwrap();
+    let (sin, cos) = det::sin_cos(spin);
+    let x = x0 * cos + t.d.cross(x0) * sin;
+    let pl = Axis2Placement::new(t.o, x, t.d.cross(x));
+    solidcore::topology::brep::p5::transform(k, &mut c, &pl, None, false).unwrap();
+    c
+}
+
 /// The tubes united, and their joint lines: the edges lying on two of them.
 fn tubes(k: &mut Kernel, tubes: &[Tube]) -> (Brep, Vec<EdgeId>) {
     let spun: Vec<(Tube, f64)> = tubes.iter().map(|&t| (t, 0.0)).collect();
@@ -1178,23 +1516,9 @@ fn tubes(k: &mut Kernel, tubes: &[Tube]) -> (Brep, Vec<EdgeId>) {
 /// [`tubes`], each turned about its own axis by its angle (radians) first: the same tubes,
 /// their seams elsewhere.
 fn spun_tubes(k: &mut Kernel, tubes: &[(Tube, f64)]) -> (Brep, Vec<EdgeId>) {
-    let body = |k: &mut Kernel, t: Tube, spin: f64| {
-        let mut c = create_cylinder(k, Point3::new(0.0, 0.0, 0.0), t.r, t.len).unwrap();
-        let helper = if t.d.z.abs() < 0.9 {
-            Vec3::new(0.0, 0.0, 1.0)
-        } else {
-            Vec3::new(1.0, 0.0, 0.0)
-        };
-        let x0 = helper.cross(t.d).unitize().unwrap();
-        let (sin, cos) = det::sin_cos(spin);
-        let x = x0 * cos + t.d.cross(x0) * sin;
-        let pl = Axis2Placement::new(t.o, x, t.d.cross(x));
-        solidcore::topology::brep::p5::transform(k, &mut c, &pl, None, false).unwrap();
-        c
-    };
-    let mut b = body(k, tubes[0].0, tubes[0].1);
+    let mut b = tube_body(k, tubes[0].0, tubes[0].1);
     for &(t, spin) in &tubes[1..] {
-        let c = body(k, t, spin);
+        let c = tube_body(k, t, spin);
         b = boolean_union(k, b, c).unwrap();
     }
     let joints = b
@@ -1251,6 +1575,537 @@ fn a_bead_body_runs_round_a_tube_joint() {
     assert!((got - 526.83).abs() <= 0.05, "{got}");
 }
 
+/// Round a branch of diameter 20 square on a main tube of 40 the angle between the tubes'
+/// faces changes all the way round (#24180 W20): 90 degrees where the plane of the two axes
+/// cuts the joint (y = 0: the main's normal is x, the branch's z), and 120 at the sides (z = 0:
+/// the normals `(sqrt 300, 10, 0) / 20` and `(0, 1, 0)` are `acos(10 / 20)` = 60 degrees apart,
+/// so the faces open at 180 - 60).
+#[test]
+fn the_angle_round_a_tube_on_a_tube_runs_from_90_to_120_degrees() {
+    let mut k = kernel();
+    let (part, joints) = tubes(&mut k, &branch_on_main(10.0, Vec3::new(1.0, 0.0, 0.0)));
+    assert_eq!(joints.len(), 1);
+    let blend = FootBlend::of_edge(&k, &part, joints[0], None).unwrap();
+    let [(least, at_least), (most, at_most)] = blend.angle_range(&k).unwrap();
+    // 64 steps round the joint read each extreme short by under a thousandth of the swing
+    assert!(
+        (least.to_degrees() - 90.0).abs() < 0.05,
+        "{}",
+        least.to_degrees()
+    );
+    assert!(
+        (most.to_degrees() - 120.0).abs() < 0.05,
+        "{}",
+        most.to_degrees()
+    );
+    assert!(at_least.y.abs() < 2.0, "{at_least:?}");
+    assert!(at_most.z.abs() < 2.0, "{at_most:?}");
+}
+
+/// The parameter of `edge` of `part` at `share` of its length from the start of its interval
+/// (as a span's ends are placed).
+fn param_at_share(k: &Kernel, part: &Brep, edge: EdgeId, share: f64) -> f64 {
+    let ivl = edge::interval(part, edge).unwrap();
+    let curve = edge::evaluation_curve(part, edge).unwrap().unwrap();
+    let length = curve.length(k, &ivl, 1e-12).unwrap();
+    let found = curve
+        .find_parameter_at_arc_length(k, ivl.min(), share * length)
+        .unwrap();
+    assert!(found.converged && !found.past_end, "{share}");
+    found.end_param
+}
+
+/// The angle (radians) between the faces at `edge` of `part`, read with the bead's pair at
+/// `share` of the edge's length from the start of its interval (as a span's ends are placed).
+fn angle_at_share(k: &Kernel, part: &Brep, edge: EdgeId, share: f64) -> f64 {
+    use solidcore::blend::foot_blend::bead_end::bead_pair;
+    let t = param_at_share(k, part, edge, share);
+    let [a, b] = bead_pair(k, part, edge, None, t).unwrap();
+    det::atan2(a.into.cross(b.into).length(), a.into.dot(b.into))
+}
+
+/// Round a branch of diameter 40 square on a main tube of 40 (#24180 W20) the joint is two
+/// half-ellipses (the cylinders `x^2 + y^2 = 20^2` and `y^2 + z^2 = 20^2` meet in the planes
+/// `z = x` and `z = -x`), each from one point where the tubes touch, `(0, -20, 0)`, to the
+/// other. The faces open at 90 degrees where the plane of the two axes cuts each (`y = 0`) and
+/// at 180 where the tubes touch (both normals `(0, +-1, 0)`), so a fillet weld, which stops
+/// past 135 degrees, has one stretch on each edge, inside both ends: the angle read back at
+/// each of its ends is 135 degrees within 1e-6 rad. The crossing is placed to 1e-9 of the
+/// interval (about 1e-9 rad), but reading it back goes through the arc-length solve, which
+/// holds to about the edge's tolerance along it, and there the angle turns about 0.04 rad per
+/// mm (a quarter turn over a quarter of the 77 mm half-ellipse): about 1e-7 rad. With the
+/// toes checked at the bead's 2 mm legs, both stops are still the angle's (each toe lies 2 mm
+/// up a tube 60 long), each telling the angle there, 135 degrees on the inside within 1e-9
+/// rad. The flat bead with 2 mm legs built within those stretches stops short of both
+/// vertices, so no corner is asked for there (before, refused as one not built yet, #17916),
+/// and the tubes are unchanged.
+#[test]
+fn a_bead_round_a_tube_on_a_tube_of_its_diameter_stops_where_the_angle_passes_135_degrees() {
+    use solidcore::blend::weld_bead::{bead_body_within, bead_stretches, StopCause};
+    let mut k = kernel();
+    let (mut part, joints) = tubes(&mut k, &branch_on_main(20.0, Vec3::new(1.0, 0.0, 0.0)));
+    assert_eq!(joints.len(), 2);
+    let limit = 135f64.to_radians();
+    let mut within = Vec::new();
+    for &e in &joints {
+        let stretches = bead_stretches(&k, &part, e, None, limit, Some([2.0; 2])).unwrap();
+        assert_eq!(stretches.len(), 1, "{stretches:?}");
+        let [from, to] = stretches[0].span;
+        assert!(0.0 < from && from < to && to < 1.0, "{stretches:?}");
+        for (share, stop) in [from, to].into_iter().zip(stretches[0].stops) {
+            let stop = stop.unwrap();
+            assert_eq!(stop.cause, StopCause::Angle, "{share}");
+            assert!(
+                stop.angle <= limit && limit - stop.angle < 1e-9,
+                "{share}: {}",
+                stop.angle.to_degrees()
+            );
+            let angle = angle_at_share(&k, &part, e, share);
+            assert!(
+                (angle - limit).abs() < 1e-6,
+                "{share}: {}",
+                angle.to_degrees()
+            );
+        }
+        within.push(Some(vec![[from, to]]));
+    }
+    let before = smb(&k, &part);
+    let sizes = [ChamferSize::Distances([2.0; 2]); 2];
+    let (mut body, _) = bead_body_within(
+        &mut k,
+        &mut part,
+        &joints,
+        &sizes,
+        0.0,
+        &[],
+        &[],
+        &within,
+        SQUARE,
+        OutsideCorner::default(),
+    )
+    .unwrap();
+    assert!(smb(&k, &part) == before, "the tubes changed");
+    assert_sound(&mut k, &mut body, "the beads round the saddle");
+}
+
+/// Round a branch of half the main's diameter the angle stays within 90 to 120 degrees
+/// ([`the_angle_round_a_tube_on_a_tube_runs_from_90_to_120_degrees`]), never past 135, and
+/// on a branch 60 long the toes at 3 or 4 mm legs stay on their faces (up the branch they
+/// reach x = 23 at most, [`a_bead_round_a_short_branch_stops_where_its_toe_runs_off_it`]):
+/// the stretch is the whole joint with no stop, and the bead built within it is the one built
+/// without ([`a_bead_body_runs_round_a_tube_joint`]: 526.83 mm3 at 4 mm legs).
+#[test]
+fn a_bead_round_a_half_diameter_branch_runs_the_whole_joint_within_135_degrees() {
+    use solidcore::blend::weld_bead::{bead_body_within, bead_stretches, BeadStretch};
+    let mut k = kernel();
+    let (mut part, joints) = tubes(&mut k, &branch_on_main(10.0, Vec3::new(1.0, 0.0, 0.0)));
+    assert_eq!(joints.len(), 1);
+    let limit = 135f64.to_radians();
+    for leg in [3.0, 4.0] {
+        let found = bead_stretches(&k, &part, joints[0], None, limit, Some([leg; 2])).unwrap();
+        let whole = BeadStretch {
+            span: [0.0, 1.0],
+            stops: [None, None],
+        };
+        assert_eq!(found, vec![whole], "{leg}");
+    }
+    let stretches = vec![[0.0, 1.0]];
+    let size = ChamferSize::Distances([4.0; 2]);
+    let (mut body, _) = bead_body_within(
+        &mut k,
+        &mut part,
+        &joints,
+        &[size],
+        0.0,
+        &[],
+        &[],
+        &[Some(stretches)],
+        SQUARE,
+        OutsideCorner::default(),
+    )
+    .unwrap();
+    let got = volume_to(&k, &mut body, 1e-5);
+    assert!((got - 526.83).abs() <= 0.05, "{got}");
+}
+
+/// Round a branch of diameter 20 on a main of 40 whose end is 22 from the main's axis (#24180
+/// W20), the joint runs `(sqrt(400 - 100 cos^2 th), 10 cos th, 10 sin th)`: x = sqrt 300 =
+/// 17.32 at the sides (th = 0, 180 degrees) to 20 where the plane of the axes cuts it (th = 90,
+/// 270). A toe up the branch at a 3 mm leg is the point of the branch 3 from the root in the
+/// plane square to the joint: where the plane of the axes cuts it the joint runs round the
+/// branch (its tangent has no x), so the toe is at x = 20 + 3 = 23, past the end cap at x = 22,
+/// and at the sides it is at x = 20.32 (independently, a bisection on those two equations in
+/// the angle round the branch). It passes 22 at th = 53.3907 degrees, and at the three
+/// mirror places, where the faces open at `180 - acos(cos^2 th / 2)` = 100.2428 degrees (the
+/// normals `(x, y, 0) / 20` and `(0, y, z) / 10` are both square to the joint), well inside
+/// 135. So the bead's stretches stop four times, each where its leg runs off its face, each
+/// telling that angle (to 1e-5 rad, read within 1e-6: the toe's x turns about 2.6 mm a
+/// radian there and the faces' angle 0.5 radians a radian, so a toe held a few millionths of
+/// a millimetre past the cap's edge by the classification's tolerance moves the angle about
+/// 1e-6), read back at the stop's share as the faces' angle, and
+/// the toe check flips across each: held a ten-thousandth of the interval inside, off that far
+/// outside. The bead within those stretches builds sound and the part is unchanged.
+#[test]
+fn a_bead_round_a_short_branch_stops_where_its_toe_runs_off_it() {
+    use solidcore::blend::weld_bead::{bead_body_within, bead_stretches, StopCause};
+    let mut k = kernel();
+    let [main, mut branch] = branch_on_main(10.0, Vec3::new(1.0, 0.0, 0.0));
+    branch.len = 22.0;
+    let (mut part, joints) = tubes(&mut k, &[main, branch]);
+    assert_eq!(joints.len(), 1);
+    let e = joints[0];
+    let before = smb(&k, &part);
+    let legs = [3.0; 2];
+    let found = bead_stretches(&k, &part, e, None, 135f64.to_radians(), Some(legs)).unwrap();
+    let want = 100.2428_f64.to_radians();
+    let blend = FootBlend::of_edge(&k, &part, e, None).unwrap();
+    let ivl = edge::interval(&part, e).unwrap();
+    let step = 1e-4 * (ivl.max() - ivl.min());
+    let mut stops = 0;
+    for s in &found {
+        for (end, (&share, stop)) in s.span.iter().zip(s.stops).enumerate() {
+            let Some(stop) = stop else {
+                assert!(share == 0.0 || share == 1.0, "{found:?}");
+                continue;
+            };
+            stops += 1;
+            assert_eq!(stop.cause, StopCause::LegOffFace, "{found:?}");
+            assert!(
+                (stop.angle - want).abs() < 1e-5,
+                "{share}: {}",
+                stop.angle.to_degrees()
+            );
+            let read = angle_at_share(&k, &part, e, share);
+            assert!((read - stop.angle).abs() < 1e-6, "{share}: {read}");
+            let t = param_at_share(&k, &part, e, share);
+            let out = if end == 0 { -step } else { step };
+            assert!(
+                blend
+                    .toes_on_faces_at(&k, &mut part, legs, t - out)
+                    .unwrap(),
+                "{share}"
+            );
+            assert!(
+                !blend
+                    .toes_on_faces_at(&k, &mut part, legs, t + out)
+                    .unwrap(),
+                "{share}"
+            );
+        }
+    }
+    assert_eq!(stops, 4, "{found:?}");
+    assert!(
+        smb(&k, &part) == before,
+        "the toes' check changed the tubes"
+    );
+    let within = vec![Some(found.iter().map(|s| s.span).collect())];
+    let (mut body, _) = bead_body_within(
+        &mut k,
+        &mut part,
+        &joints,
+        &[ChamferSize::Distances(legs)],
+        0.0,
+        &[],
+        &[],
+        &within,
+        SQUARE,
+        OutsideCorner::default(),
+    )
+    .unwrap();
+    assert!(smb(&k, &part) == before, "the tubes changed");
+    assert_sound(&mut k, &mut body, "the beads round the short branch");
+}
+
+/// A main tube and a branch as two bodies (#24180 W20, the usual weldment): `[main, branch]`,
+/// the branch cut by the main so its end is the saddle on the main's side; each one's round
+/// side face, `[main's, branch's]`; and the joints where the branch's side meets the main's
+/// (`joints_between`), as the kernel's joints between the two (the branch's face first, part 1
+/// of `[main, branch]`).
+fn tubes_apart(
+    k: &mut Kernel,
+    [main, branch]: [Tube; 2],
+) -> (
+    [Brep; 2],
+    [FaceId; 2],
+    Vec<solidcore::blend::weld_bead::BeadJoint>,
+) {
+    use solidcore::blend::weld_bead::{joints_between, BeadJoint};
+    use solidcore::boolean::api_brep::boolean_difference;
+    use solidcore::query::api_queries::face_internal_point;
+    let mut main_body = tube_body(k, main, 0.0);
+    let bar = tube_body(k, branch, 0.0);
+    let cut = tube_body(k, main, 0.0);
+    let mut branch_body = boolean_difference(k, bar, cut).unwrap();
+    // the face whose inner point lies on the tube's own round side
+    let side = |k: &Kernel, b: &mut Brep, t: Tube| -> FaceId {
+        let faces: Vec<FaceId> = b.face_list().to_vec();
+        faces
+            .into_iter()
+            .find(|&f| t.off(face_internal_point(k, b, f).unwrap()) < 1e-6)
+            .unwrap()
+    };
+    let m = side(k, &mut main_body, main);
+    let b = side(k, &mut branch_body, branch);
+    let joints = joints_between(k, &branch_body, b, &main_body, m)
+        .unwrap()
+        .into_iter()
+        .map(|c| BeadJoint::Faces {
+            bodies: [1, 0],
+            faces: [b, m],
+            joint: Box::new(c),
+        })
+        .collect();
+    ([main_body, branch_body], [m, b], joints)
+}
+
+/// The angle (radians) between the supports of the joint `joint` between two of `parts`, read
+/// with its foot blend at `share` of its length along the blend's leader from the start of its
+/// interval (as a span's ends are placed on it).
+fn joint_angle_at_share(
+    k: &Kernel,
+    parts: &[&mut Brep],
+    joint: &solidcore::blend::weld_bead::BeadJoint,
+    share: f64,
+) -> f64 {
+    use solidcore::blend::weld_bead::BeadJoint;
+    let BeadJoint::Faces {
+        bodies: [a, b],
+        faces: [f, g],
+        joint,
+    } = joint
+    else {
+        panic!("a joint between two parts");
+    };
+    let blend = FootBlend::of_faces(k, &*parts[*a], *f, &*parts[*b], *g, joint).unwrap();
+    let curve = Curve::from(blend.leader().clone());
+    let ivl = blend.interval();
+    let length = curve.length(k, ivl, 1e-12).unwrap();
+    let found = curve
+        .find_parameter_at_arc_length(k, ivl.min(), share * length)
+        .unwrap();
+    assert!(found.converged && !found.past_end, "{share}");
+    blend.angle_at(k, found.end_param).unwrap()
+}
+
+/// The stretches of the joints between a main tube of diameter 40 and a branch of radius `r`
+/// as two bodies ([`tubes_apart`]) at 2 mm legs, stopping past 135 degrees (#24180 W20): `n`
+/// joints, each stop the angle's, telling 135 degrees on the inside within 1e-9 rad and read back
+/// at the stop's share with the joint's foot blend within 1e-6 rad (the arc-length solve, as on
+/// one body, [`a_bead_round_a_tube_on_a_tube_of_its_diameter_stops_where_the_angle_passes_135_degrees`]);
+/// `stops` stops in all, the others at the joints' own ends. The beads built within those
+/// stretches are sound, and neither tube changes.
+fn branch_apart_stops_at_135_degrees(r: f64, n: usize, stops: usize) {
+    use solidcore::blend::weld_bead::{beads_among_within, joint_stretches, StopCause};
+    let mut k = kernel();
+    let ([mut main, mut branch], _, joints) =
+        tubes_apart(&mut k, branch_on_main(r, Vec3::new(1.0, 0.0, 0.0)));
+    assert_eq!(joints.len(), n);
+    let before = [smb(&k, &main), smb(&k, &branch)];
+    let limit = 135f64.to_radians();
+    let mut within = Vec::new();
+    let mut seen = 0;
+    {
+        let refs: Vec<&mut Brep> = vec![&mut main, &mut branch];
+        for j in &joints {
+            let found = joint_stretches(&k, &refs, j, limit, Some([2.0; 2])).unwrap();
+            assert!(!found.is_empty(), "{found:?}");
+            for s in &found {
+                for (&share, stop) in s.span.iter().zip(s.stops) {
+                    let Some(stop) = stop else {
+                        assert!(share == 0.0 || share == 1.0, "{found:?}");
+                        continue;
+                    };
+                    seen += 1;
+                    assert!(0.0 < share && share < 1.0, "{found:?}");
+                    assert_eq!(stop.cause, StopCause::Angle, "{share}");
+                    assert!(
+                        stop.angle <= limit && limit - stop.angle < 1e-9,
+                        "{share}: {}",
+                        stop.angle.to_degrees()
+                    );
+                    let angle = joint_angle_at_share(&k, &refs, j, share);
+                    assert!(
+                        (angle - limit).abs() < 1e-6,
+                        "{share}: {}",
+                        angle.to_degrees()
+                    );
+                }
+            }
+            within.push(Some(found.iter().map(|s| s.span).collect()));
+        }
+    }
+    assert_eq!(seen, stops, "{within:?}");
+    assert!(
+        [smb(&k, &main), smb(&k, &branch)] == before,
+        "the stretches changed a tube"
+    );
+    let sizes = vec![ChamferSize::Distances([2.0; 2]); n];
+    let (mut body, _) = {
+        let mut refs: Vec<&mut Brep> = vec![&mut main, &mut branch];
+        beads_among_within(
+            &mut k,
+            &mut refs,
+            &joints,
+            &sizes,
+            0.0,
+            &[],
+            &within,
+            SQUARE,
+            OutsideCorner::default(),
+        )
+        .unwrap()
+    };
+    assert!(
+        [smb(&k, &main), smb(&k, &branch)] == before,
+        "the beads changed a tube"
+    );
+    assert_sound(&mut k, &mut body, "the beads round the saddle, two parts");
+}
+
+/// A branch of diameter 38 on a main of 40 as two bodies (#24180 W20): the faces open from 90
+/// degrees where the plane of the axes cuts the joint to `180 - acos(19 / 20)` = 161.81 at the
+/// sides (the normals `(sqrt(400 - 361), 19, 0) / 20` and `(0, 1, 0)`,
+/// [`the_angle_round_a_tube_on_a_tube_runs_from_90_to_120_degrees`]), past 135 but never
+/// tangent, so the one joint round the saddle stops four times, each where the faces pass 135
+/// degrees ([`branch_apart_stops_at_135_degrees`]).
+#[test]
+fn a_bead_between_a_main_tube_and_a_branch_nearly_its_diameter_stops_where_the_angle_passes_135_degrees(
+) {
+    branch_apart_stops_at_135_degrees(19.0, 1, 4);
+}
+
+/// A branch of diameter 40 on a main of 40 as two bodies: as on one body, two half-ellipses each
+/// stopping at both ends ([`branch_apart_stops_at_135_degrees`]).
+#[test]
+#[ignore = "#24180 W80: FootBlend::of_faces reads the inside corner at stations that include the joint's ends, and refuses a joint whose ends are tangent (the tubes touch there at 180 degrees), so joints_between finds no joint between two tubes of one diameter; one body (of_edge) takes it"]
+fn a_bead_between_a_main_tube_and_a_branch_of_its_diameter_stops_where_the_angle_passes_135_degrees(
+) {
+    branch_apart_stops_at_135_degrees(20.0, 2, 4);
+}
+
+/// A branch of diameter 20 on a main of 40 as two bodies (#24180 W20): the angle stays within
+/// 90 to 120 degrees and the toes at 4 mm legs stay on the branch 60 long, so the stretch is the
+/// whole joint with no stop, as on one body
+/// ([`a_bead_round_a_half_diameter_branch_runs_the_whole_joint_within_135_degrees`]). The bead
+/// built within it is the one built without (`beads_among_with_notices`), to 1e-9 of its volume,
+/// and that is the one body's bead, 526.83 mm3 ([`a_bead_body_runs_round_a_tube_joint`]).
+#[test]
+fn a_bead_between_a_main_tube_and_a_half_diameter_branch_runs_the_whole_joint() {
+    use solidcore::blend::weld_bead::{
+        beads_among_with_notices, beads_among_within, joint_stretches, BeadStretch,
+    };
+    let mut k = kernel();
+    let ([mut main, mut branch], _, joints) =
+        tubes_apart(&mut k, branch_on_main(10.0, Vec3::new(1.0, 0.0, 0.0)));
+    assert_eq!(joints.len(), 1);
+    let limit = 135f64.to_radians();
+    let legs = [4.0; 2];
+    let found = {
+        let refs: Vec<&mut Brep> = vec![&mut main, &mut branch];
+        joint_stretches(&k, &refs, &joints[0], limit, Some(legs)).unwrap()
+    };
+    let whole = BeadStretch {
+        span: [0.0, 1.0],
+        stops: [None, None],
+    };
+    assert_eq!(found, vec![whole]);
+    let size = [ChamferSize::Distances(legs)];
+    let mut refs: Vec<&mut Brep> = vec![&mut main, &mut branch];
+    let within = [Some(vec![whole.span])];
+    let (mut cut, _) = beads_among_within(
+        &mut k,
+        &mut refs,
+        &joints,
+        &size,
+        0.0,
+        &[],
+        &within,
+        SQUARE,
+        OutsideCorner::default(),
+    )
+    .unwrap();
+    let (mut plain, _) = beads_among_with_notices(
+        &mut k,
+        &mut refs,
+        &joints,
+        &size,
+        0.0,
+        &[],
+        SQUARE,
+        OutsideCorner::default(),
+    )
+    .unwrap();
+    let got = volume_to(&k, &mut cut, 1e-5);
+    let want = volume_to(&k, &mut plain, 1e-5);
+    assert!((got - want).abs() <= 1e-9 * want, "{got} {want}");
+    assert!((got - 526.83).abs() <= 0.05, "{got}");
+}
+
+/// A bead within stretches of its edge is the weld's spans cut to each: along the straight edge
+/// of a square inside corner (100 long, legs 5: the triangle `5^2 / 2` along it), within
+/// `[0.25, 0.75]` the bead is half the whole one, and with a span `[0, 0.5]` it runs
+/// `[0.25, 0.5]`, a quarter; within `[0.1, 0.3]` and `[0.6, 0.8]` it is two pieces, 0.4 of
+/// it. With no stretch it is the whole bead, as without `within`. Stretches that hold none of
+/// the weld, or that overlap, are refused as invalid input.
+#[test]
+fn a_bead_within_a_stretch_is_its_spans_cut_to_the_stretch() {
+    use solidcore::blend::weld_bead::bead_body_within;
+    let whole = SETBACK * SETBACK / 2.0 * LENGTH;
+    let size = ChamferSize::Distances([SETBACK; 2]);
+    for (spans, within, share) in [
+        (vec![], None, 1.0),
+        (vec![], Some(vec![[0.25, 0.75]]), 0.5),
+        (
+            vec![BeadSpan::new(0.0, 0.5).unwrap()],
+            Some(vec![[0.25, 0.75]]),
+            0.25,
+        ),
+        (vec![], Some(vec![[0.1, 0.3], [0.6, 0.8]]), 0.4),
+    ] {
+        let mut k = kernel();
+        let (mut part, at) = corner(&mut k, FRAC_PI_2);
+        let edge = pick(&k, &part, at);
+        let (mut body, _) = bead_body_within(
+            &mut k,
+            &mut part,
+            &[edge],
+            &[size],
+            0.0,
+            &[],
+            &spans,
+            std::slice::from_ref(&within),
+            SQUARE,
+            OutsideCorner::default(),
+        )
+        .unwrap();
+        assert_sound(&mut k, &mut body, "the bead within its stretch");
+        let got = volume(&k, &mut body);
+        let want = share * whole;
+        assert!((got - want).abs() < 1e-6 * want, "{within:?}: {got} {want}");
+    }
+    // a stretch that holds none of the weld leaves nothing to build: refused, not an empty
+    // body; and stretches that overlap
+    for within in [vec![[0.5, 0.5]], vec![[0.1, 0.5], [0.4, 0.8]]] {
+        let mut k = kernel();
+        let (mut part, at) = corner(&mut k, FRAC_PI_2);
+        let edge = pick(&k, &part, at);
+        let refused = bead_body_within(
+            &mut k,
+            &mut part,
+            &[edge],
+            &[size],
+            0.0,
+            &[],
+            &[],
+            &[Some(within)],
+            SQUARE,
+            OutsideCorner::default(),
+        )
+        .unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::InvalidInput, "{refused:?}");
+    }
+}
+
 /// A rod of radius 15 standing on a plate (one body): the bead round its circular joint (the
 /// leader a rational circle) is a sound body, flat and convex, and the part's file is
 /// unchanged. Its section faces are fitted to the weld's fit tolerance, so their edges carry up
@@ -1276,6 +2131,55 @@ fn a_bead_round_a_rod_on_a_plate_is_sound() {
             let got = volume_to(&k, &mut body, 1e-5);
             assert!((got - want).abs() < 1e-3 * want, "{got} {want}");
         }
+    }
+}
+
+/// A bead's root edges are the joint's own curve: round the rod of radius 15 on its plate every
+/// point of them lies on the circle of radius 15 about (50, 50) at z = 10 to rounding, and they
+/// carry no more than the body's own tolerance. The whole ring has four (its quarters); a span
+/// over half of it, tapered at its start and rounded at its end, has three (the two zones and
+/// the rest between, which runs over a knot of the rational circle). A cubic through the
+/// stations was up to 0.01 mm off, the weld's fit tolerance, and the edge's tolerance grew with
+/// it, so the union with a bead that ends on the exact circle there failed.
+#[test]
+fn a_bead_s_root_edges_lie_on_the_joint_itself() {
+    let half = BeadSpan::along(&[(0.1, 0.6)]).unwrap();
+    for (spans, ends, count) in [
+        (vec![], SQUARE, 4),
+        (half, [BeadEnd::Taper, BeadEnd::Round], 3),
+    ] {
+        let mut k = kernel();
+        let plate = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 100.0, 100.0, 10.0).unwrap();
+        let rod = create_cylinder(&mut k, Point3::new(50.0, 50.0, 10.0), 15.0, 40.0).unwrap();
+        let mut part = boolean_union(&mut k, plate, rod).unwrap();
+        let joint = pick(&k, &part, [65.0, 50.0, 10.0]);
+        let size = ChamferSize::Distances([6.0; 2]);
+        let mut body =
+            weld_bead_body(&mut k, &mut part, &[joint], &[size], 0.0, &[], &spans, ends).unwrap();
+        assert_sound(&mut k, &mut body, &format!("{count} root edges"));
+        // how far a point is from the circle
+        let off = |p: Point3| det::hypot(det::hypot(p.x - 50.0, p.y - 50.0) - 15.0, p.z - 10.0);
+        let mut roots = 0;
+        for &e in body.edge_list() {
+            let curve = edge::curve(&body, e).unwrap().unwrap();
+            let over = edge::interval(&body, e).unwrap();
+            let at = |f: f64| off(curve.evaluate_point(&k, over.evaluate(f)).unwrap());
+            // any other edge has its middle about half a leg, 3 mm, from the circle or more
+            if at(0.5) > 1.0 {
+                continue;
+            }
+            roots += 1;
+            for i in 0..=16 {
+                let gap = at(f64::from(i) / 16.0);
+                assert!(gap <= 1e-9, "{count}: {gap} off the circle at {i}/16");
+            }
+            let (own, whole) = (edge::tolerance(&body, e).unwrap(), body.tolerance());
+            assert!(
+                own <= whole,
+                "{count}: a root edge of {own}, the body's {whole}"
+            );
+        }
+        assert_eq!(roots, count);
     }
 }
 
@@ -1401,6 +2305,68 @@ fn beads_round_a_stud_and_a_pipe_away_from_the_origin_are_sound() {
         let want = l * l / 2.0 * 2.0 * PI * (r + l / 3.0);
         let got = volume_to(&k, &mut body, 1e-5);
         assert!((got - want).abs() < 1e-3 * want, "{what}: {got} {want}");
+    }
+}
+
+/// The bead round one rounded corner (radius 6) of a post on a plate, legs 5, the part turned 37
+/// degrees about (1, 2, 3): the same sound body where it stands and moved by (1000, -1000, 500).
+/// Its volume is the triangle swept a quarter turn round the corner's axis (Pappus):
+/// `5^2 / 2 * pi / 2 * (6 + 5 / 3)` = 150.53. The proof that the toes stay on the faces enclosed
+/// the joint's speed about the origin, over a hundred times too high there, so the margin at the
+/// joint's ends shrank by as much and the corner face's two upright edges, which rise from those
+/// ends, used up its pairs: the leg was refused as not proved. A whole ring has no ends, and
+/// upright the edges are exactly square to the joint; neither shows it.
+#[test]
+fn a_bead_round_a_rounded_corner_is_the_same_far_from_the_origin() {
+    let (r, l) = (6.0, 5.0);
+    let line = |a: [f64; 2], b: [f64; 2]| {
+        Curve::from(
+            create_line_segment(Vec3::new(a[0], a[1], 0.0), Vec3::new(b[0], b[1], 0.0)).unwrap(),
+        )
+    };
+    let (s, c) = det::sin_cos(37.0_f64.to_radians());
+    let n = 14.0_f64.sqrt();
+    let (x, y, z, v) = (1.0 / n, 2.0 / n, 3.0 / n, 1.0 - c);
+    let want = l * l / 2.0 * FRAC_PI_2 * (r + l / 3.0);
+    for to in [[0.0; 3], [1000.0, -1000.0, 500.0]] {
+        let mut k = kernel();
+        let sides = [
+            line([0.0, 0.0], [40.0 - r, 0.0]),
+            Curve::from(create_arc(Point3::new(40.0 - r, r, 0.0), r, -90.0, 0.0).unwrap()),
+            line([40.0, r], [40.0, 40.0]),
+            line([40.0, 40.0], [0.0, 40.0]),
+            line([0.0, 40.0], [0.0, 0.0]),
+        ];
+        let sides: Vec<Option<&Curve>> = sides.iter().map(Some).collect();
+        let post =
+            create_linear_sweep(&mut k, &sides, Vec3::new(0.0, 0.0, 1.0), 30.0, true).unwrap();
+        let plate =
+            create_box(&mut k, Point3::new(-30.0, -30.0, -10.0), 100.0, 100.0, 10.0).unwrap();
+        let mut part = boolean_union(&mut k, plate, post).unwrap();
+        // the rows are the images of x, y and z, then the move
+        let m = [
+            [c + v * x * x, v * x * y + s * z, v * x * z - s * y, 0.0],
+            [v * x * y - s * z, c + v * y * y, v * y * z + s * x, 0.0],
+            [v * x * z + s * y, v * y * z - s * x, c + v * z * z, 0.0],
+            [to[0], to[1], to[2], 1.0],
+        ];
+        transform_matrix(&mut k, &mut part, &m, true).unwrap();
+        // the middle of the corner's foot, at z = 0
+        let (px, py) = (
+            40.0 - r + r * std::f64::consts::FRAC_1_SQRT_2,
+            r - r * std::f64::consts::FRAC_1_SQRT_2,
+        );
+        let at = [0, 1, 2].map(|j| px * m[0][j] + py * m[1][j] + m[3][j]);
+        let joint = pick(&k, &part, at);
+        let size = ChamferSize::Distances([l; 2]);
+        let mut body = weld_bead_body(&mut k, &mut part, &[joint], &[size], 0.0, &[], &[], SQUARE)
+            .unwrap_or_else(|e| panic!("moved by {to:?}: {e}"));
+        assert_sound(&mut k, &mut body, &format!("moved by {to:?}"));
+        let got = volume_to(&k, &mut body, 1e-5);
+        assert!(
+            (got - want).abs() < 1e-3 * want,
+            "moved by {to:?}: {got} {want}"
+        );
     }
 }
 
@@ -1689,6 +2655,98 @@ fn a_convex_and_a_concave_bead_run_round_a_tube_joint() {
         }
         assert_eq!(checked, 4, "h {h}: four bead faces");
     }
+}
+
+/// A face of two halves round the tube T-joint: at three stations the section is two pieces
+/// meeting on the chord's middle, the first rising 0.4 off its half-chord away from the root
+/// (convex) and the second dipping 0.3 towards it (concave), each to rounding; the section
+/// face holds that section (its feet, the chord's middle and each half's middle) within the
+/// fit tolerance along the joint, between its stations; the body is sound (a face per half,
+/// the ridge an edge between them), more than the chord's (the convex half adds more than the
+/// concave one takes), and the tubes' file is unchanged. (The convex half is 0.4, not 0.8: with
+/// 4 mm legs round this joint a convex half's overhang bound, `(l / 2) tan((90 - beta) / 2)` at
+/// toes near 45 degrees, is about 0.586, so 0.8 is refused.)
+#[test]
+fn a_two_half_bead_runs_round_a_tube_joint() {
+    use solidcore::blend::foot_blend::WELD_FIT_TOLERANCE;
+    let tol = WELD_FIT_TOLERANCE;
+    let (face, legs) = (BeadFace::Halves([0.4, -0.3]), [4.0; 2]);
+    let mut k = kernel();
+    let (part, joints) = tubes(&mut k, &branch_on_main(10.0, Vec3::new(1.0, 0.0, 0.0)));
+    let before = smb(&k, &part);
+    let blend = FootBlend::of_edge(&k, &part, joints[0], None).unwrap();
+    let (lo, hi) = (blend.interval().min(), blend.interval().max());
+    for f in [0.13, 0.5, 0.87] {
+        let t = lo + f * (hi - lo);
+        let s = blend.station(&k, t, legs, None).unwrap();
+        let section = blend.end_section(&k, t, legs, face).unwrap();
+        let p = |v: f64| section.evaluate_point(v).unwrap();
+        let m = s.feet[0] + (s.feet[1] - s.feet[0]) * 0.5;
+        assert!(p(0.5).distance(m) <= 1e-9, "f {f}: {}", p(0.5).distance(m));
+        for (v, (a, b), h) in [(0.25, (s.feet[0], m), 0.4), (0.75, (m, s.feet[1]), -0.3)] {
+            let rise = p(v) - (a + (b - a) * 0.5);
+            assert!(
+                (rise.length() - f64::abs(h)).abs() <= 1e-9,
+                "f {f} v {v}: {}",
+                rise.length()
+            );
+            assert!(
+                rise.dot(m - s.root) * h > 0.0,
+                "f {f} v {v}: the wrong side"
+            );
+        }
+    }
+    let net = blend.section_face(&k, legs, face, tol).unwrap();
+    // the net holds each station's row (exact at its stations, certified or sampled between
+    // them), and every knot of the leader inside the joint is a station, as are its ends: at the
+    // ends and at an inner knot the net's middle column lies on the chord, at its middle
+    let (leader_knots, _) = blend.leader().knots(None).unwrap();
+    let inner: Vec<f64> = leader_knots
+        .into_iter()
+        .filter(|&x| x > lo + 1e-9 * (hi - lo) && x < hi - 1e-9 * (hi - lo))
+        .collect();
+    assert!(!inner.is_empty(), "the tube joint's leader has inner knots");
+    let knots = [lo, inner[inner.len() / 2], hi];
+    for t in knots {
+        let p = |v: f64| {
+            net.evaluate_point(&k, solidcore::math::Point2::new(t, v))
+                .unwrap()
+        };
+        let chord_middle = p(0.0) + (p(1.0) - p(0.0)) * 0.5;
+        assert!(
+            p(0.5).distance(chord_middle) <= 1e-9,
+            "t {t}: {}",
+            p(0.5).distance(chord_middle)
+        );
+    }
+    for i in 0..61 {
+        let t = lo + (hi - lo) * (f64::from(i) + 0.37) / 61.0;
+        let section = blend.end_section(&k, t, legs, face).unwrap();
+        let p = |v: f64| {
+            net.evaluate_point(&k, solidcore::math::Point2::new(t, v))
+                .unwrap()
+        };
+        for v in [0.0, 0.25, 0.5, 0.75, 1.0] {
+            let want = section.evaluate_point(v).unwrap();
+            assert!(
+                p(v).distance(want) <= tol,
+                "t {t} v {v}: {}",
+                p(v).distance(want)
+            );
+        }
+    }
+    let mut flat = blend.body(&mut k, legs, 0.0, tol).unwrap();
+    let mut body = blend.body(&mut k, legs, face, tol).unwrap();
+    assert_sound(&mut k, &mut body, "the two-half bead round the joint");
+    // a face per half: the ring's four section faces are eight, every other face as the chord's
+    assert_eq!(foot_faces(&body).len(), 8);
+    assert_eq!(body.face_list().len(), flat.face_list().len() + 4);
+    let (chord, got) = (
+        volume_to(&k, &mut flat, 1e-5),
+        volume_to(&k, &mut body, 1e-5),
+    );
+    assert!(got > chord, "{got} against the chord's {chord}");
+    assert!(smb(&k, &part) == before, "the tubes changed");
 }
 
 /// A concave bead whose arc would cut into a tube somewhere along the joint is refused, and
@@ -2057,6 +3115,112 @@ fn a_bead_face_keeps_the_foot_blend_and_rebuilds_from_its_record() {
     }
 }
 
+/// A bead of two halves is a face per half, meeting on an edge along the chord's middle (the
+/// ridge): between planes it has exactly one face more than the same bead as one arc, and an
+/// edge of the body lies between its two section faces. Each face keeps the two halves and
+/// which half it is in its definition and record: the record holds the first half as its
+/// `sagitta`, the second as `second_half` and the face's half as `half`, reads back equal, and
+/// rebuilds the same half; a single arc's record has neither key (its JSON is as it was). A
+/// face whose own half's sagitta changed is not the net's, nor is the other half (a face's net
+/// is its own half's only); a second half that is not finite, a half without a second half
+/// (and the other way round) and a half past 1 are refused.
+#[test]
+fn a_two_half_bead_rebuilds_from_its_record() {
+    use solidcore::blend::foot_blend::WELD_FIT_TOLERANCE;
+    use solidcore::surface::procedural_blend::convert::{foot_blend_rebuild, foot_blend_to_record};
+    use solidcore::surface::procedural_blend::record::FootBlendRecord;
+    let face = BeadFace::Halves([0.5, -0.4]);
+    let mut k = kernel();
+    let (b, at) = corner(&mut k, FRAC_PI_2);
+    let edge = pick(&k, &b, at);
+    let blend = FootBlend::of_edge(&k, &b, edge, None).unwrap();
+    let legs = [4.0, 6.0];
+    let mut halves = blend.body(&mut k, legs, face, WELD_FIT_TOLERANCE).unwrap();
+    let arc = blend.body(&mut k, legs, 1.0, WELD_FIT_TOLERANCE).unwrap();
+    // the halves' net is certified (each half's rows enclosed as series), within the tolerance
+    let bound = blend
+        .section_bound(&k, legs, face, WELD_FIT_TOLERANCE)
+        .unwrap();
+    assert!(bound.is_some_and(|b| b <= WELD_FIT_TOLERANCE), "{bound:?}");
+    drop(b);
+    assert_sound(&mut k, &mut halves, "the two-half bead between planes");
+    assert_eq!(halves.face_list().len(), arc.face_list().len() + 1);
+    let section: Vec<FaceId> = foot_faces(&halves).into_iter().map(|(f, _)| f).collect();
+    let ridge = halves.edge_list().iter().any(|&e| {
+        let faces = edge::faces(&halves, e, None).unwrap();
+        faces.len() == 2 && faces.iter().all(|f| section.contains(f))
+    });
+    assert!(ridge, "no edge between the two halves' faces");
+    for (body, want, halves_of) in [(halves, face, 2), (arc, BeadFace::Arc(1.0), 1)] {
+        let found = foot_faces(&body);
+        assert_eq!(found.len(), halves_of, "{want:?}");
+        let mut named = Vec::new();
+        for (_, s) in found {
+            let blend = s.procedural_blend().unwrap();
+            let def = blend.foot_blend().unwrap();
+            assert_eq!(def.face(), want);
+            named.push(def.half());
+            assert_eq!(blend.recertify(&k).unwrap(), WELD_FIT_TOLERANCE, "{want:?}");
+            let rec = foot_blend_to_record(&k, &s).unwrap();
+            let json = serde_json::to_string(&rec).unwrap();
+            match want {
+                BeadFace::Halves([first, second]) => {
+                    assert_eq!((rec.sagitta, rec.second_half), (first, Some(second)));
+                    assert_eq!(rec.half.map(usize::from), def.half());
+                    assert!(json.contains("\"second_half\""), "{json}");
+                    assert!(json.contains("\"half\""), "{json}");
+                }
+                BeadFace::Arc(h) => {
+                    assert_eq!((rec.sagitta, rec.second_half, rec.half), (h, None, None));
+                    assert!(!json.contains("half"), "{json}");
+                }
+            }
+            let back: FootBlendRecord = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, rec, "{want:?}");
+            let rebuilt = foot_blend_rebuild(&k, &back).unwrap();
+            let again = rebuilt.procedural_blend().unwrap().foot_blend().unwrap();
+            assert_eq!((again.face(), again.half()), (want, def.half()));
+            if let (Some(second), Some(half)) = (rec.second_half, rec.half) {
+                // a face's net is its own half's: its own sagitta changed is not its net
+                let mut off = rec.clone();
+                if half == 0 {
+                    off.sagitta *= 1.1;
+                } else {
+                    off.second_half = Some(second * 1.1);
+                }
+                assert!(foot_blend_rebuild(&k, &off).is_err(), "its half changed");
+                off = rec.clone();
+                let mut other = rec.clone();
+                other.half = Some(1 - half);
+                assert!(
+                    foot_blend_rebuild(&k, &other).is_err(),
+                    "the other half's net"
+                );
+                off.second_half = Some(f64::NAN);
+                assert!(off.validate().is_err(), "a second half that is not finite");
+                let err = foot_blend_rebuild(&k, &off).err().unwrap();
+                assert_eq!(err.kind(), ErrorKind::InvalidInput, "{err:?}");
+                for (second_half, half) in [
+                    (None, Some(half)),
+                    (Some(second), None),
+                    (Some(second), Some(2)),
+                ] {
+                    let mut bad = rec.clone();
+                    (bad.second_half, bad.half) = (second_half, half);
+                    assert!(bad.validate().is_err(), "{second_half:?} {half:?}");
+                }
+            }
+        }
+        named.sort();
+        let want_named = if halves_of == 2 {
+            vec![Some(0), Some(1)]
+        } else {
+            vec![None]
+        };
+        assert_eq!(named, want_named);
+    }
+}
+
 /// A flat bead's section face that a boolean copies keeps its record. A flat bead (legs 4 and
 /// 6) on the straight joint of a square corner between two planes is united with a block over
 /// its end, the bead as either operand. The union copies the bead's face as a plane, and
@@ -2270,6 +3434,117 @@ fn a_sagitta_past_its_bound_is_refused_with_the_sagitta_that_fits() {
     assert!(smb(&k, &part) == before, "the tubes changed");
 }
 
+/// A half past its bound is refused with that half's fit. Between planes at 90 degrees with 5
+/// mm legs (half-chords of `5 / sqrt 2`): a concave second half past its own toe's bound,
+/// `(l / 2) tan(22.5 degrees)`, names the second half and the float below that bound, at which
+/// it builds; a convex first half past what one piece can turn (`half_circle_bound`, a little
+/// under the half circle `l / 2`; its own toe would allow `(l / 2) tan(67.5 degrees)`) names
+/// the first half and the float below that bound, never a bare invalid input, and builds at
+/// it. The fit is the refusal's remedy. The corner does not change.
+#[test]
+fn a_half_past_its_bound_is_refused_with_that_half_s_fit() {
+    use solidcore::blend::foot_blend::WELD_FIT_TOLERANCE;
+    let tol = WELD_FIT_TOLERANCE;
+    let mut k = kernel();
+    let (b, at) = corner(&mut k, FRAC_PI_2);
+    let edge = pick(&k, &b, at);
+    let before = smb(&k, &b);
+    let blend = FootBlend::of_edge(&k, &b, edge, None).unwrap();
+    let legs = [5.0; 2];
+    let half = 5.0 * 2f64.sqrt() / 2.0;
+    let err = blend
+        .body(&mut k, legs, BeadFace::Halves([0.2, -1.0]), tol)
+        .err()
+        .unwrap();
+    assert_eq!(err.kind(), ErrorKind::FilletTooLarge, "{err}");
+    let fit = err.fit().unwrap();
+    assert_eq!(fit.measure, FitMeasure::SagittaSecondHalf, "{err}");
+    assert_eq!(
+        err.failure().and_then(Failure::remedy),
+        Some(Remedy::Resize { fit: Some(fit) }),
+        "{err}"
+    );
+    let bound = half_sagitta_bound(half, PI / 4.0, -1.0);
+    assert!(
+        fit.size < bound && bound - fit.size <= 1e-6,
+        "{err}: against {bound}"
+    );
+    assert!(blend
+        .body(&mut k, legs, BeadFace::Halves([0.2, -fit.size]), tol)
+        .is_ok());
+
+    let err = blend
+        .body(&mut k, legs, BeadFace::Halves([2.0, 0.0]), tol)
+        .err()
+        .unwrap();
+    assert_eq!(err.kind(), ErrorKind::FilletTooLarge, "{err}");
+    let fit = err.fit().unwrap();
+    assert_eq!(fit.measure, FitMeasure::SagittaFirstHalf, "{err}");
+    let circle = solidcore::surface::procedural_blend::bead::half_circle_bound(half);
+    assert!(
+        fit.size < circle && circle - fit.size <= 1e-6,
+        "{err}: against the half circle's floor {circle}"
+    );
+    assert!(blend
+        .body(&mut k, legs, BeadFace::Halves([fit.size, 0.0]), tol)
+        .is_ok());
+    assert!(smb(&k, &b) == before, "the corner changed");
+}
+
+/// A half's bound keeps it inside the bead's triangle, not only off its own face: between
+/// planes at 90 degrees with legs 1 and `tan(80 degrees)` (toes of 80 and 10 degrees) a concave
+/// first half is bounded at its own toe (80 degrees) by `(l / 2) tan(40 degrees)`, but dips
+/// past the other face's line (through the root and foot 2, 10 degrees off the chord) above
+/// `other_face_bound`, which is lower. A first half between the two is refused with the first
+/// half's fit, the float below the other face's bound, at which it builds.
+#[test]
+fn a_concave_half_past_the_other_face_s_line_is_refused_with_that_line_s_fit() {
+    use solidcore::blend::foot_blend::WELD_FIT_TOLERANCE;
+    let legs = [1.0, det::tan(80f64.to_radians())];
+    let chamfer = ChamferDefinition::new(ChamferSize::Distances(legs), FRAC_PI_2).unwrap();
+    let flat = BeadDefinition {
+        chamfer,
+        sagitta: 0.0,
+    };
+    let [b1, b2] = flat.toe_angles();
+    assert!((b1.to_degrees() - 80.0).abs() < 1e-9 && (b2.to_degrees() - 10.0).abs() < 1e-9);
+    let half = flat.chord() / 2.0;
+    let own = half_sagitta_bound(half, b1, -1.0);
+    let other = other_face_bound(half, b2, -1.0);
+    assert!(other < own && other < half / 2.0, "{other} {own} {half}");
+    assert_eq!(half_bound(own, half, b2, -1.0), other);
+
+    let mut k = kernel();
+    let (b, at) = corner(&mut k, FRAC_PI_2);
+    let edge = pick(&k, &b, at);
+    let blend = FootBlend::of_edge(&k, &b, edge, None).unwrap();
+    let asked = 0.5 * (own + other);
+    let err = blend
+        .body(
+            &mut k,
+            legs,
+            BeadFace::Halves([-asked, 0.0]),
+            WELD_FIT_TOLERANCE,
+        )
+        .err()
+        .unwrap();
+    assert_eq!(err.kind(), ErrorKind::FilletTooLarge, "{err}");
+    let fit = err.fit().unwrap();
+    assert_eq!(fit.measure, FitMeasure::SagittaFirstHalf, "{err}");
+    assert!(
+        fit.size < other && other - fit.size <= 1e-6,
+        "{err}: against {other}"
+    );
+    assert!(blend
+        .body(
+            &mut k,
+            legs,
+            BeadFace::Halves([-fit.size, 0.0]),
+            WELD_FIT_TOLERANCE
+        )
+        .is_ok());
+}
+
 /// Between two planes the bead takes every sagitta the planar bead takes, and no other: at
 /// 90, 60 and 120 degrees, with 4 mm legs and with legs of 3 and 5 mm, the first along each
 /// face in turn, concave and convex, a bead too deep or too high is refused with the planar
@@ -2408,20 +3683,20 @@ fn a_tolerance_the_net_cannot_hold_is_refused_at_the_station_cap() {
     }
 }
 
-/// A sagitta's fit is named only where the feet are proved: on a branch off the main tube's
-/// axis (main r 20, branch r 10 from (0, 6, 0) along (1, 0, 0.3)) the feet at legs of 4 are
-/// not, and a bead with a sagitta is refused without a sagitta to retry at, concave and
-/// convex. The refusal is the feet's proof's own (`NotCertified`: a piece of one side's feet
-/// stays unproved after its halvings), the proof the build and the sagitta's search both run
-/// before a size is named; it names no size. The part does not change.
+/// A sagitta too large is refused with a sagitta that builds, where the feet are proved: on a
+/// branch off the main tube's axis (main r 20, branch r 10 from (0, 6, 0) along (1, 0, 0.3))
+/// the feet at legs of 4 are proved, and a bead with a sagitta past what the faces allow is
+/// refused as `BeadCutsFace` (`FilletTooLarge`), naming a sagitta (a magnitude, smaller than
+/// the one asked for) at which the bead, with the sign asked for, builds, concave and convex.
+/// The part does not change, and the bead at the sagitta named is sound (its strip across the
+/// branch's seam is #29434's).
 ///
-/// The joint is #22763's: at one of its check stations a foot's Newton does not converge, so
-/// no bound on the sagitta is enclosed over it either. That defect is still there, but it is
-/// not what this refusal reports any more: the proof makes its own stations and fails first.
-/// When #22763 is fixed this joint should build, or be refused with a size that builds, and
-/// this test is to be rewritten.
+/// The joint is #22763's. Its feet were not proved before the chain's steps were halved up the
+/// leg (#24180 W80), and the bead was refused as `NotCertified` with no size; its foot's
+/// Newton that did not converge at a check station was the one past the branch's seam.
 #[test]
-fn a_sagitta_s_fit_is_named_only_where_the_feet_are_proved() {
+fn a_sagitta_too_large_is_refused_with_a_sagitta_that_builds() {
+    use solidcore::blend::fillet_executive::NoRoomReason;
     let mut k = kernel();
     let offset = [
         Tube {
@@ -2443,18 +3718,34 @@ fn a_sagitta_s_fit_is_named_only_where_the_feet_are_proved() {
     for h in [-0.5, 1.0] {
         let err = weld_bead_body(&mut k, &mut part, &joints, &[size], h, &[], &[], SQUARE)
             .err()
-            .unwrap();
+            .unwrap_or_else(|| panic!("sagitta {h} builds"));
         println!("sagitta {h}: {err}");
         assert!(
-            err.fit()
-                .is_none_or(|fit| fit.measure != FitMeasure::Sagitta),
+            matches!(
+                err.blend_failure(),
+                Some(BlendFailure::NoRoom(NoRoomReason::BeadCutsFace))
+            ),
             "{err:?}"
         );
+        assert_eq!(err.kind(), ErrorKind::FilletTooLarge, "{err}");
+        let fit = err
+            .fit()
+            .unwrap_or_else(|| panic!("no size named: {err:?}"));
+        assert_eq!(fit.measure, FitMeasure::Sagitta, "{err:?}");
         assert!(
-            matches!(err.blend_failure(), Some(BlendFailure::NotCertified { .. })),
-            "{err:?}"
+            fit.size > 0.0 && fit.size < h.abs(),
+            "sagitta {h}: {}",
+            fit.size
         );
-        assert_eq!(err.kind(), ErrorKind::NotWithinTolerance, "{err}");
+        let named = fit.size.copysign(h);
+        match weld_bead_body(&mut k, &mut part, &joints, &[size], named, &[], &[], SQUARE) {
+            Ok(mut body) => assert_sound(
+                &mut k,
+                &mut body,
+                &format!("the bead at the sagitta named, {named}"),
+            ),
+            Err(e) => panic!("the bead at the sagitta named, {named}: {e}"),
+        }
     }
     assert!(smb(&k, &part) == before, "the tubes changed");
 }
@@ -2486,13 +3777,15 @@ fn trough(k: &mut Kernel) -> (Brep, [f64; 3]) {
 }
 
 /// A concave arc is built only where the bound at its toes is proved to keep it off the
-/// faces: on a plane and on the outside of a cylinder, a cone or a sphere. On any other face
+/// faces: on a plane and on the outside of a cylinder, a cone or a sphere, and on another face
+/// whose section turns little round the toe ([`arcs_build_on_walls_that_bend_both_ways`]). Else
 /// the arc tangent to the face at the toe can come back into it between the toe and the
 /// edge, as in the trough (a free-form face, flat at the root and tighter towards the toe of
 /// a leg of 8). There a concave bead is refused as not built yet, naming the edge and the
-/// same face whichever face the first leg runs along and however shallow the arc; in a blind
-/// hole (the inside of a cylinder, against the hole's flat bottom) likewise. Neither part
-/// changes.
+/// same face whichever face the first leg runs along and however shallow the arc; the trough
+/// does not change. In a blind hole (the inside of a cylinder, against its flat bottom square
+/// to the axis) the bound is proved (SM14: each station cuts the bore in two rulings, the
+/// arc clear of the near one as of a plane and short of the far one) and the bead builds.
 #[test]
 fn a_concave_bead_is_refused_where_its_bound_is_not_proved() {
     use solidcore::boolean::api_brep::boolean_difference;
@@ -2523,24 +3816,64 @@ fn a_concave_bead_is_refused_where_its_bound_is_not_proved() {
     let hole = create_cylinder(&mut k, Point3::new(0.0, 0.0, 10.0), 15.0, 40.0).unwrap();
     let mut cup = boolean_difference(&mut k, cup, hole).unwrap();
     let joint = pick(&k, &cup, [0.0, 15.0, 10.0]);
-    let before = smb(&k, &cup);
     let size = ChamferSize::Distances([3.0; 2]);
-    let err = weld_bead_body(&mut k, &mut cup, &[joint], &[size], -0.5, &[], &[], SQUARE)
-        .err()
-        .unwrap();
-    assert_not_built(&err, WeldGap::ConcaveNotProved);
-    assert_eq!(named_edge(&err), Some(joint), "{err:?}");
-    assert!(smb(&k, &cup) == before, "the cup changed");
+    if let Err(err) = weld_bead_body(&mut k, &mut cup, &[joint], &[size], -0.5, &[], &[], SQUARE) {
+        panic!("a concave bead in the blind hole's corner builds: {err:?}");
+    }
+}
+
+/// A face of two halves with a concave half builds where the concave bound is proved, whichever
+/// half is the concave one: in a blind hole (the inside of a cylinder, against its flat bottom
+/// square to the axis, SM14), as a concave arc does. It was refused there as not proved. A half
+/// deeper than its toe allows is refused as too large with that half's fit (SM15: -0.5 on legs
+/// of 3 cuts the bore, the fit 0.439), never as not proved, and builds at the fit.
+#[test]
+fn a_concave_half_in_a_blind_hole_s_corner_builds() {
+    use solidcore::blend::foot_blend::WELD_FIT_TOLERANCE;
+    use solidcore::boolean::api_brep::boolean_difference;
+    let mut k = kernel();
+    let cup = create_cylinder(&mut k, Point3::new(0.0, 0.0, 0.0), 20.0, 40.0).unwrap();
+    let hole = create_cylinder(&mut k, Point3::new(0.0, 0.0, 10.0), 15.0, 40.0).unwrap();
+    let cup = boolean_difference(&mut k, cup, hole).unwrap();
+    let joint = pick(&k, &cup, [0.0, 15.0, 10.0]);
+    let blend = FootBlend::of_edge(&k, &cup, joint, None).unwrap();
+    let tol = WELD_FIT_TOLERANCE;
+    for halves in [[0.5, -0.5], [-0.5, 0.5]] {
+        // each half refused at most once, then at its fit
+        let mut at = halves;
+        for _ in 0..3 {
+            let Err(err) = blend.body(&mut k, [3.0; 2], BeadFace::Halves(at), tol) else {
+                break;
+            };
+            assert_eq!(err.kind(), ErrorKind::FilletTooLarge, "{at:?}: {err:?}");
+            let fit = err.fit().unwrap();
+            let i = match fit.measure {
+                FitMeasure::SagittaFirstHalf => 0,
+                FitMeasure::SagittaSecondHalf => 1,
+                _ => panic!("{at:?}: a fit of one half: {err:?}"),
+            };
+            assert!(fit.size > 0.0 && fit.size < at[i].abs(), "{at:?}: {err:?}");
+            at[i] = fit.size.copysign(at[i]);
+        }
+        assert!(
+            blend
+                .body(&mut k, [3.0; 2], BeadFace::Halves(at), tol)
+                .is_ok(),
+            "{at:?} from {halves:?} builds"
+        );
+    }
 }
 
 /// A convex arc, on a joint that is not straight between two planes, is built only where the
-/// overhang bound at its toes is proved to keep it off the faces, as a concave arc is: on a
-/// plane and on the outside of a cylinder, a cone or a sphere. On any other face the face's
+/// overhang bound at its toes is proved to keep it off the faces, as a concave arc is. On a
+/// face that turns more than a little round the toe the face's
 /// section can rise on the bead's side beyond the toe and come back across the toe's normal
 /// into the arc: in the trough, whose end stands 0.099 inside the arc of the sagitta that
 /// used to fit legs of 8 (3.857), a convex bead is refused as not built yet, naming the edge
-/// and the same face whichever face the first leg runs along and however low the arc; in a
-/// blind hole (the inside of a cylinder) likewise. Neither part changes.
+/// and the same face whichever face the first leg runs along and however low the arc; the
+/// trough does not change. In a blind hole (the inside of a cylinder, against its flat bottom
+/// square to the axis) the bound is proved (SM14, B3 SM33's bulkhead in a bent channel) and
+/// the bead builds.
 #[test]
 fn a_convex_bead_is_refused_where_its_bound_is_not_proved() {
     use solidcore::boolean::api_brep::boolean_difference;
@@ -2573,14 +3906,451 @@ fn a_convex_bead_is_refused_where_its_bound_is_not_proved() {
     let hole = create_cylinder(&mut k, Point3::new(0.0, 0.0, 10.0), 15.0, 40.0).unwrap();
     let mut cup = boolean_difference(&mut k, cup, hole).unwrap();
     let joint = pick(&k, &cup, [0.0, 15.0, 10.0]);
-    let before = smb(&k, &cup);
     let size = ChamferSize::Distances([3.0; 2]);
-    let err = weld_bead_body(&mut k, &mut cup, &[joint], &[size], 0.5, &[], &[], SQUARE)
+    if let Err(err) = weld_bead_body(&mut k, &mut cup, &[joint], &[size], 0.5, &[], &[], SQUARE) {
+        panic!("a convex bead in the blind hole's corner builds: {err:?}");
+    }
+}
+
+/// One polynomial patch over the unit square, its control points row by row, as a B-spline
+/// surface of the degrees `[p, q]`.
+fn patch(net: &[Point3], [p, q]: [usize; 2]) -> solidcore::surface::surface::Surface {
+    use solidcore::nurbs::b_spline_curve::KnotType;
+    use solidcore::nurbs::b_spline_surface::{
+        BSplineSurface, BSplineSurfaceForm, CanonicalSurfaceData,
+    };
+    solidcore::surface::surface::Surface::from(
+        BSplineSurface::create_canonical(&CanonicalSurfaceData {
+            u_degree: p,
+            v_degree: q,
+            control_points: net,
+            form: BSplineSurfaceForm::Unspecified,
+            u_multiplicities: &[p + 1, p + 1],
+            v_multiplicities: &[q + 1, q + 1],
+            u_knots: &[0.0, 1.0],
+            v_knots: &[0.0, 1.0],
+            knot_type: KnotType::Unspecified,
+            weights: None,
+            uv_domain: None,
+        })
+        .unwrap(),
+    )
+}
+
+/// The foot blend of a web, the plane x = 0, standing on `wall` along the cubic `joint` (its
+/// control points, running along +y), on the side of +x: the wall the first support, `at` a
+/// place of the joint on it. No part.
+fn web_on(
+    k: &Kernel,
+    wall: solidcore::surface::surface::Surface,
+    at: solidcore::math::Point2,
+    joint: &[Point3; 4],
+) -> FootBlend {
+    use solidcore::blend::foot_blend::{normal_at, FootBlendDefinition, FootBlendParts};
+    use solidcore::surface::surface::Surface;
+    let web = Surface::from(solidcore::surface::plane::Plane::from_normal(
+        Point3::ZERO,
+        Vec3::new(1.0, 0.0, 0.0),
+    ));
+    // the side along which each leaves the joint
+    let side = |s: &Surface, uv: solidcore::math::Point2, into: Vec3| {
+        let n = normal_at(k, s, uv).unwrap().unwrap();
+        if n.cross(Vec3::new(0.0, 1.0, 0.0)).dot(into) < 0.0 {
+            -1.0
+        } else {
+            1.0
+        }
+    };
+    let sides = [
+        side(&wall, at, Vec3::new(1.0, 0.0, 0.0)),
+        side(
+            &web,
+            solidcore::math::Point2::new(0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+        ),
+    ];
+    FootBlendDefinition::from_parts(FootBlendParts {
+        supports: [wall, web],
+        sides,
+        leader: solidcore::primitive::api_curves::create_curve(joint).unwrap(),
+        interval: [0.0, 1.0],
+        legs: [6.0; 2],
+        face: BeadFace::Arc(0.0),
+        spans: vec![[0.0, 1.0]],
+        ends: SQUARE,
+        ramp: None,
+        half: None,
+        tol: solidcore::blend::foot_blend::WELD_FIT_TOLERANCE,
+        motions: Vec::new(),
+    })
+    .blend()
+    .unwrap()
+}
+
+/// [`web_on`] the wall `z = a x^2 + b y^2 + c x^2 y`, exact as a patch over x from -40 to 40
+/// and y from 10 before `y0` to 10 past `y1`, along the joint `(0, y, b y^2)`, y from `y0` to
+/// `y1`.
+fn web_on_a_bent_wall(k: &Kernel, [a, b, c]: [f64; 3], [y0, y1]: [f64; 2]) -> FootBlend {
+    // the control values of x and x^2, of y and y^2
+    let xs = [(-40.0, 1600.0), (0.0, -1600.0), (40.0, 1600.0)];
+    let (v0, v1) = (y0 - 10.0, y1 + 10.0);
+    let ys = [(v0, v0 * v0), (0.5 * (v0 + v1), v0 * v1), (v1, v1 * v1)];
+    let net: Vec<Point3> = xs
+        .iter()
+        .flat_map(|&(x, xx)| ys.map(|(y, yy)| Point3::new(x, y, a * xx + b * yy + c * xx * y)))
+        .collect();
+    let cross = 2.0 * y0 * y1;
+    let joint = [
+        (y0, y0 * y0),
+        ((2.0 * y0 + y1) / 3.0, (y0 * y0 + cross) / 3.0),
+        ((y0 + 2.0 * y1) / 3.0, (cross + y1 * y1) / 3.0),
+        (y1, y1 * y1),
+    ]
+    .map(|(y, yy)| Point3::new(0.0, y, b * yy));
+    let at = solidcore::math::Point2::new(0.5, 0.5);
+    web_on(k, patch(&net, [2, 2]), at, &joint)
+}
+
+/// Convex and concave beads on walls that bend both ways, legs 6, 0.6 high and 0.6 deep. A web
+/// stands on a saddle (`z = (x^2 - y^2) / 160`: it curves towards the bead across the joint
+/// and away along it), inside a dished head and on the outside of one (`z = +-(x^2 + y^2) /
+/// 160`), and on the loft from `z = x^2 / 80` to `z = -x^2 / 80` over 60, whose section turns
+/// from hollow to humped. They were refused as not proved.
+///
+/// The numbers are worked out apart from the kernel, section by section in the planes square
+/// to the joint: the toe solved at 6 from the root, the area between the wall, the web and the
+/// arc, and the volume `integral of (A - kappa M) ds` along the joint (`kappa` its curvature,
+/// `M` the section's first moment about the root towards its centre), by Simpson's rule, the
+/// same in 100 and 200 steps to 0.003. The largest sagittas are the ones at which the arc
+/// would run along the line from the toe to some point of the wall's section (concave) or
+/// lean square to the wall (convex) on some section. The bound proved is below them, and
+/// within a tenth. Every point of the built arc stands over the wall and off the web.
+///
+/// The bound is proved too over two pieces 0.002 to 0.003 long about the middle station, as a
+/// joint traced between two faces can have: far shorter than the smallest cell the rest of the
+/// wall is searched in (0.0195: a 4096th of the wall's 80).
+#[test]
+fn arcs_build_on_walls_that_bend_both_ways() {
+    use solidcore::blend::foot_blend::WELD_FIT_TOLERANCE;
+    let r = 1.0 / 160.0;
+    let walls = [
+        (
+            "a saddle",
+            [r, -r, 0.0],
+            [-20.0, 20.0],
+            [894.740, 614.231],
+            [1.5889, 1.7696],
+            342.0,
+        ),
+        (
+            "inside a dished head",
+            [r, r, 0.0],
+            [-20.0, 20.0],
+            [847.398, 587.281],
+            [1.5889, 1.7696],
+            342.0,
+        ),
+        (
+            "on a dished head",
+            [-r, -r, 0.0],
+            [-20.0, 20.0],
+            [880.348, 590.083],
+            [1.8352, 1.6496],
+            354.0,
+        ),
+        (
+            "a loft",
+            [2.0 * r, 0.0, -1.0 / 2400.0],
+            [0.0, 60.0],
+            [1283.405, 874.581],
+            [1.4305, 1.5415],
+            516.0,
+        ),
+    ];
+    let legs = [6.0; 2];
+    for (what, wall, ends, volumes, limits, area) in walls {
+        let mut k = kernel();
+        let blend = web_on_a_bent_wall(&k, wall, ends);
+        let [a, b, c] = wall;
+        for ((h, want), limit) in [0.6, -0.6].into_iter().zip(volumes).zip(limits) {
+            let (lower, _) = blend
+                .bound_over(&k, legs, h, [0.0, 1.0])
+                .unwrap_or_else(|e| panic!("{what} {h}: {e}"))
+                .unwrap_or_else(|why| panic!("{what} {h}: {why}"));
+            assert!(
+                lower <= limit && lower >= 0.9 * limit,
+                "{what} {h}: {lower} against {limit}"
+            );
+            let (short, _) = blend
+                .bound_over(&k, legs, h, [0.5 - 5e-5, 0.5 + 5e-5])
+                .unwrap_or_else(|e| panic!("{what} {h}, short pieces: {e}"))
+                .unwrap_or_else(|why| panic!("{what} {h}, short pieces: {why}"));
+            assert!(short >= 0.9 * limit, "{what} {h}, short pieces: {short}");
+            let net = blend.section_face(&k, legs, h, WELD_FIT_TOLERANCE).unwrap();
+            for (i, j) in (0..=20).flat_map(|i| (1..20).map(move |j| (i, j))) {
+                let at = solidcore::math::Point2::new(f64::from(i) / 20.0, f64::from(j) / 20.0);
+                let p = net.evaluate_point(&k, at).unwrap();
+                let over = p.z - (a * p.x * p.x + b * p.y * p.y + c * p.x * p.x * p.y);
+                assert!(over > 0.0 && p.x > 0.0, "{what} {h} at {at:?}: {p:?}");
+            }
+            let mut body = blend
+                .body(&mut k, legs, h, WELD_FIT_TOLERANCE)
+                .unwrap_or_else(|e| panic!("{what} {h}: {e}"));
+            assert_sound(&mut k, &mut body, &format!("{what} {h}"));
+            let got = volume_to(&k, &mut body, 1e-6);
+            assert!(
+                (got - want).abs() <= WELD_FIT_TOLERANCE * area + 0.01,
+                "{what} {h}: {got} against {want}"
+            );
+        }
+        // past the bound the sagitta that fits is named, as on any other face
+        let err = blend
+            .body(&mut k, legs, -2.5, WELD_FIT_TOLERANCE)
+            .err()
+            .unwrap();
+        assert_eq!(err.kind(), ErrorKind::FilletTooLarge, "{what}: {err:?}");
+        let fit = err.fit().unwrap().size;
+        assert!(fit <= limits[1] && fit >= 0.9 * limits[1], "{what}: {fit}");
+    }
+}
+
+/// A face in two halves on those walls, legs 6, each half 0.6 high or deep over its own half of the
+/// chord. First a flat square corner written as B-splines, 10 long: the triangle's 18 mm2 and a
+/// segment of 1.72391 mm2 for each half of 0.6, 0.85191 for each of 0.3. Then the saddle and the
+/// inside of the dished head of `arcs_build_on_walls_that_bend_both_ways`, the volumes worked out
+/// the same way, apart from the kernel. Every point of the face stands over the wall and off the
+/// web.
+///
+/// On the saddle a concave first half may be 0.8848 deep before it runs along a line from the toe
+/// to the wall (half of the whole arc's 1.7696), and 1.0 stands 0.004 in the wall: refused, with a
+/// size within a tenth below that, which builds.
+#[test]
+fn half_faces_build_on_walls_that_bend_both_ways() {
+    use solidcore::blend::foot_blend::WELD_FIT_TOLERANCE;
+    let r = 1.0 / 160.0;
+    let legs = [6.0; 2];
+    let (flat, saddle, head) = ([0.0; 3], [r, -r, 0.0], [r, r, 0.0]);
+    for (what, wall, ends, halves, want) in [
+        ("flat", flat, [0.0, 10.0], [0.6, 0.6], 214.478),
+        ("flat", flat, [0.0, 10.0], [-0.3, -0.3], 162.962),
+        ("flat", flat, [0.0, 10.0], [0.3, -0.3], 180.0),
+        ("saddle", saddle, [-20.0, 20.0], [0.6, 0.6], 896.461),
+        ("saddle", saddle, [-20.0, 20.0], [-0.6, -0.6], 612.520),
+        ("saddle", saddle, [-20.0, 20.0], [0.6, -0.6], 752.095),
+        ("head", head, [-20.0, 20.0], [0.6, 0.6], 848.985),
+        ("head", head, [-20.0, 20.0], [-0.6, -0.6], 585.685),
+        ("head", head, [-20.0, 20.0], [0.6, -0.6], 719.731),
+    ] {
+        let mut k = kernel();
+        let blend = web_on_a_bent_wall(&k, wall, ends);
+        let [a, b, _] = wall;
+        // the face is less than 9 wide
+        let area = 9.0 * (ends[1] - ends[0]);
+        let face = BeadFace::Halves(halves);
+        let net = blend
+            .section_face(&k, legs, face, WELD_FIT_TOLERANCE)
+            .unwrap_or_else(|e| panic!("{what} {halves:?}: {e}"));
+        for (i, j) in (0..=20).flat_map(|i| (1..20).map(move |j| (i, j))) {
+            let at = solidcore::math::Point2::new(f64::from(i) / 20.0, f64::from(j) / 20.0);
+            let p = net.evaluate_point(&k, at).unwrap();
+            let over = p.z - (a * p.x * p.x + b * p.y * p.y);
+            assert!(
+                over > 0.0 && p.x > 0.0,
+                "{what} {halves:?} at {at:?}: {p:?}"
+            );
+        }
+        let mut body = blend.body(&mut k, legs, face, WELD_FIT_TOLERANCE).unwrap();
+        assert_sound(&mut k, &mut body, &format!("{what} {halves:?}"));
+        let got = volume_to(&k, &mut body, 1e-6);
+        assert!(
+            (got - want).abs() <= WELD_FIT_TOLERANCE * area + 0.01,
+            "{what} {halves:?}: {got} against {want}"
+        );
+    }
+
+    let mut k = kernel();
+    let blend = web_on_a_bent_wall(&k, saddle, [-20.0, 20.0]);
+    let deep = BeadFace::Halves([-1.0, 0.0]);
+    let err = blend
+        .body(&mut k, legs, deep, WELD_FIT_TOLERANCE)
         .err()
         .unwrap();
-    assert_not_built(&err, WeldGap::ConvexNotProved);
-    assert_eq!(named_edge(&err), Some(joint), "{err:?}");
-    assert!(smb(&k, &cup) == before, "the cup changed");
+    assert_eq!(err.kind(), ErrorKind::FilletTooLarge, "{err:?}");
+    let fit = err.fit().unwrap();
+    assert_eq!(fit.measure, FitMeasure::SagittaFirstHalf, "{err}");
+    assert!((0.9 * 0.8848..=0.8848).contains(&fit.size), "{err}");
+    let fits = BeadFace::Halves([-fit.size, 0.0]);
+    assert!(blend.body(&mut k, legs, fits, WELD_FIT_TOLERANCE).is_ok());
+}
+
+/// The same on a part: a rod of radius 10 standing in a dished head and on one (`z = +-rho^2 /
+/// 200` turned round the axis), united, legs 5, 0.5 high and 0.5 deep. The joint is a circle
+/// and every section the same, so the volume is Pappus': 2 pi times the section's first moment
+/// about the axis, the toe solved at 5 from the root.
+#[test]
+fn arcs_build_round_a_rod_on_a_dished_head() {
+    use solidcore::blend::foot_blend::WELD_FIT_TOLERANCE;
+    use solidcore::primitive::api_curves::create_curve;
+    use solidcore::sweep::api_brep::create_rotational_sweep;
+    let cases = [
+        (
+            "in the head",
+            1.0,
+            -10.0,
+            [(0.5, 1091.871, 537.0), (-0.5, 744.273, 518.0)],
+        ),
+        (
+            "on the head",
+            -1.0,
+            -30.0,
+            [(0.5, 1099.270, 607.0), (-0.5, 705.986, 583.0)],
+        ),
+    ];
+    for (what, s, low, beads) in cases {
+        let mut k = kernel();
+        let p = |x: f64, z: f64| Point3::new(x, 0.0, z);
+        let line = |a, b| Curve::from(create_line_segment(a, b).unwrap());
+        // z = s rho^2 / 200 out to 60 as a cubic, and the block below it
+        let top = [
+            p(0.0, 0.0),
+            p(20.0, 0.0),
+            p(40.0, 6.0 * s),
+            p(60.0, 18.0 * s),
+        ];
+        let sides = [
+            Curve::from(create_curve(&top).unwrap()),
+            line(p(60.0, 18.0 * s), p(60.0, low)),
+            line(p(60.0, low), p(0.0, low)),
+            line(p(0.0, low), p(0.0, 0.0)),
+        ];
+        let refs: Vec<Option<&Curve>> = sides.iter().map(Some).collect();
+        let axis = Vec3::new(0.0, 0.0, 1.0);
+        let head =
+            create_rotational_sweep(&mut k, &refs, Point3::ZERO, axis, 360.0, false).unwrap();
+        let rod = create_cylinder(&mut k, Point3::new(0.0, 0.0, -5.0), 10.0, 45.0).unwrap();
+        let mut part = boolean_union(&mut k, head, rod).unwrap();
+        let joint = pick(&k, &part, [0.0, 10.0, 0.5 * s]);
+        let size = ChamferSize::Distances([5.0; 2]);
+        for (h, want, area) in beads {
+            let mut body =
+                weld_bead_body(&mut k, &mut part, &[joint], &[size], h, &[], &[], SQUARE)
+                    .unwrap_or_else(|e| panic!("{what} {h}: {e}"));
+            assert_sound(&mut k, &mut body, &format!("{what} {h}"));
+            let got = volume_to(&k, &mut body, 1e-6);
+            assert!(
+                (got - want).abs() <= WELD_FIT_TOLERANCE * area + 0.01,
+                "{what} {h}: {got} against {want}"
+            );
+        }
+    }
+}
+
+/// A wall that folds back over the bead is still refused: the web stands on the lower leaf of
+/// the fold `x = -10 + 150 u - 150 u^2`, `z = h (3 u^2 - 2 u^3)`, at x = 0, where the upper leaf
+/// stands `h` less twice 0.0147 `h` over the root. For `h` = 4 that is 3.88, nearer than the
+/// legs of 4, so it could cut the bead though the section round the toe is nearly straight:
+/// convex and concave are refused as not built yet, however low the arc. For `h` = 12 it is
+/// 11.65 and out of reach, and both are proved, to a little under the flat corner's 1.17.
+#[test]
+fn an_arc_under_a_wall_that_folds_back_over_it_is_refused() {
+    let u = 0.5 * (1.0 - (11.0_f64 / 15.0).sqrt());
+    for (h, clear) in [(4.0, false), (12.0, true)] {
+        let k = kernel();
+        let net: Vec<Point3> = [(-10.0, 0.0), (40.0, 0.0), (40.0, h), (-10.0, h)]
+            .iter()
+            .flat_map(|&(x, z)| [-5.0, 15.0].map(|y| Point3::new(x, y, z)))
+            .collect();
+        let z = h * (3.0 * u * u - 2.0 * u * u * u);
+        let joint = [0.0, 10.0 / 3.0, 20.0 / 3.0, 10.0].map(|y| Point3::new(0.0, y, z));
+        let at = solidcore::math::Point2::new(u, 0.5);
+        let blend = web_on(&k, patch(&net, [3, 1]), at, &joint);
+        for (sagitta, gap) in [
+            (-1e-3, WeldGap::ConcaveNotProved),
+            (1e-3, WeldGap::ConvexNotProved),
+        ] {
+            let got = blend.bound_over(&k, [4.0; 2], sagitta, [0.0, 1.0]);
+            if clear {
+                let (lower, _) = got.unwrap().unwrap();
+                assert!(lower > 1.0 && lower < 1.18, "{sagitta}: {lower}");
+            } else {
+                assert_not_built(&got.unwrap_err(), gap);
+            }
+        }
+    }
+}
+
+/// A wall that humps up beyond the toe and stands over the bead's chord: a concave arc there is
+/// refused. The web stands 20 degrees off the wall's line, legs 2.5 on the wall and 12 on the
+/// web, the joint 5 long. The wall is a cubic B-spline over s from -2 to 13 along that line, flat
+/// to s = 1, its control heights `hump` at s = 3 to 11. Worked out apart: the toe's angle is 167.5
+/// degrees; beyond the toe the wall stands up to 0.234 over the chord and 0.249 short of the web,
+/// and its section turns towards the bead by up to 41 degrees there, past a half turn together.
+/// The other toe's angle, 4.47, alone would let 0.188 through, and round the toe the wall stays 64.9
+/// at most off its tangent, so only that half turn refuses 0.1. With no hump the same net is flat
+/// and 0.1 builds (the most there is `4.844 tan 2.53` = 0.214): the triangle `15 sin 20` = 5.1303
+/// less the arc's segment on the chord 9.6886, 0.6460, is 4.4843, over 5 long 22.4217.
+#[test]
+fn an_arc_under_a_wall_that_humps_over_its_chord_is_refused() {
+    use solidcore::blend::foot_blend::WELD_FIT_TOLERANCE;
+    use solidcore::nurbs::b_spline_curve::KnotType;
+    use solidcore::nurbs::b_spline_surface::{
+        BSplineSurface, BSplineSurfaceForm, CanonicalSurfaceData,
+    };
+    let hump = [0.2, 0.7, 1.4, 2.0, 2.2, 1.8, 1.2, 0.6, 0.2];
+    let lean = 20.0_f64.to_radians();
+    let (sin, cos) = (det::sin(lean), det::cos(lean));
+    // the control points' places along the wall: x is then linear in the parameter
+    let mut places = vec![-2.0, -5.0 / 3.0];
+    places.extend((-1..=12).map(f64::from));
+    places.extend([38.0 / 3.0, 13.0]);
+    let knots: Vec<f64> = (-2..=13).map(f64::from).collect();
+    let mut repeats = vec![1; knots.len()];
+    repeats[0] = 4;
+    repeats[knots.len() - 1] = 4;
+    for high in [1.0, 0.0] {
+        let mut k = kernel();
+        // (the first height, at s = 3, is the seventh control point's)
+        let net: Vec<Point3> = places
+            .iter()
+            .enumerate()
+            .flat_map(|(i, &s)| {
+                let up = i.checked_sub(6).and_then(|j| hump.get(j)).unwrap_or(&0.0) * high;
+                [-5.0, 10.0].map(|y| Point3::new(s * sin - up * cos, y, s * cos + up * sin))
+            })
+            .collect();
+        let wall = solidcore::surface::surface::Surface::from(
+            BSplineSurface::create_canonical(&CanonicalSurfaceData {
+                u_degree: 3,
+                v_degree: 1,
+                control_points: &net,
+                form: BSplineSurfaceForm::Unspecified,
+                u_multiplicities: &repeats,
+                v_multiplicities: &[2, 2],
+                u_knots: &knots,
+                v_knots: &[0.0, 1.0],
+                knot_type: KnotType::Unspecified,
+                weights: None,
+                uv_domain: None,
+            })
+            .unwrap(),
+        );
+        let joint = [0.0, 5.0 / 3.0, 10.0 / 3.0, 5.0].map(|y| Point3::new(0.0, y, 0.0));
+        let blend = web_on(&k, wall, solidcore::math::Point2::new(0.0, 0.5), &joint);
+        let made = blend.body(&mut k, [2.5, 12.0], -0.1, WELD_FIT_TOLERANCE);
+        if high > 0.0 {
+            let err = made.expect_err("the bead under the hump was built");
+            assert_not_built(&err, WeldGap::ConcaveNotProved);
+        } else {
+            let mut body = made.unwrap_or_else(|e| panic!("beside the flat wall: {e}"));
+            assert_sound(&mut k, &mut body, "beside the flat wall");
+            let got = volume_to(&k, &mut body, 1e-6);
+            // the arc's face, 9.7 by 5, within the fit tolerance
+            assert!(
+                (got - 22.4217).abs() <= WELD_FIT_TOLERANCE * 48.5 + 0.01,
+                "{got}"
+            );
+        }
+    }
 }
 
 /// A convex bead is not built where another face of the part stands over it beyond a toe.
@@ -2960,6 +4730,202 @@ fn a_tapered_end_shrinks_the_section_to_the_tip_over_the_bead_height() {
     }
 }
 
+/// On unequal legs the bead's height is square to its face, not along the line to the face's
+/// middle: legs 6 and 10 on a right angle stand 60 / sqrt(6^2 + 10^2) high, so two tapers on a
+/// 50 mm span keep `30 (50 - 4 L / 3)` with that `L`, whichever face has the longer leg.
+#[test]
+fn a_taper_on_unequal_legs_is_as_long_as_the_bead_is_high() {
+    let height = 60.0 / 136.0_f64.sqrt();
+    let want = 30.0 * (0.5 * LENGTH - 4.0 * height / 3.0);
+    for legs in [[6.0, 10.0], [10.0, 6.0]] {
+        let mut k = kernel();
+        let (mut b, at) = corner(&mut k, FRAC_PI_2);
+        let edge = pick(&k, &b, at);
+        let size = ChamferSize::Distances(legs);
+        let spans = BeadSpan::along(&[(0.1, 0.6)]).unwrap();
+        let ends = [BeadEnd::Taper; 2];
+        let mut body =
+            weld_bead_body(&mut k, &mut b, &[edge], &[size], 0.0, &[], &spans, ends).unwrap();
+        assert_sound(&mut k, &mut body, &format!("tapered legs {legs:?}"));
+        let got = volume_to(&k, &mut body, 1e-8);
+        assert!(
+            ((got - want) / want).abs() <= 1e-5,
+            "legs {legs:?}: {got} against {want}"
+        );
+        let mut zones = 0;
+        for (_, s) in foot_faces(&body) {
+            let def = s.procedural_blend().unwrap().foot_blend().unwrap();
+            if let Some(r) = def.ramp() {
+                zones += 1;
+                let long = zone_length(def, r);
+                assert!(
+                    (long - height).abs() <= 1e-6,
+                    "legs {legs:?}: a zone of {long} not {height}"
+                );
+            }
+        }
+        assert_eq!(zones, 2, "legs {legs:?}");
+    }
+}
+
+/// A tapered end of a face of two halves shrinks both halves with the legs, by one share: the
+/// section stays the whole one scaled about the root (no half flips its side), so two tapers on
+/// a 50 mm span keep `A (50 - 4 L / 3)` as an arc's do, `A` the two halves' section area and `L`
+/// the bead's height (the chord's middle, plus the convex half's rise over its half-chord).
+/// The body is sound (a face per half, six section faces), and each section face keeps the two
+/// halves and which it is (the zones with their leg law, each as long as the bead is high).
+#[test]
+fn a_tapered_two_half_bead_shrinks_both_halves() {
+    use solidcore::blend::foot_blend::{close_bead_body, BeadWeld, WELD_FIT_TOLERANCE};
+    let face = BeadFace::Halves([0.6, -0.4]);
+    let tol = WELD_FIT_TOLERANCE;
+    let mut k = kernel();
+    let (b, at) = corner(&mut k, FRAC_PI_2);
+    let edge = pick(&k, &b, at);
+    let before = smb(&k, &b);
+    let blend = FootBlend::of_edge(&k, &b, edge, None).unwrap();
+    let (lo, hi) = (blend.interval().min(), blend.interval().max());
+    let span = [lo + 0.1 * (hi - lo), lo + 0.6 * (hi - lo)];
+    let (legs, ends) = ([SETBACK; 2], [BeadEnd::Taper; 2]);
+    let mut body = Brep::new_with_infinite_region().unwrap();
+    body.set_editing_enabled(true);
+    let made = blend
+        .add_span(&mut k, &mut body, legs, face, tol, span, ends)
+        .unwrap();
+    close_bead_body(&mut k, &mut body, tol).unwrap();
+    let weld = BeadWeld {
+        legs,
+        face,
+        spans: vec![span],
+        ends,
+        tol,
+    };
+    blend.define_faces(&mut body, &made, &weld).unwrap();
+    assert!(smb(&k, &b) == before, "the corner changed");
+    assert_sound(&mut k, &mut body, "the tapered two-half bead");
+    let chamfer = ChamferDefinition::new(ChamferSize::Distances(legs), FRAC_PI_2).unwrap();
+    let area = section_area_of(&chamfer, face);
+    let height = SETBACK * std::f64::consts::FRAC_1_SQRT_2 + 0.6;
+    let want = area * (0.5 * LENGTH - 4.0 * height / 3.0);
+    let got = volume_to(&k, &mut body, 1e-8);
+    assert!(((got - want) / want).abs() <= 1e-5, "{got} against {want}");
+    let found = foot_faces(&body);
+    assert_eq!(found.len(), 6, "two zones and the middle, a face per half");
+    let mut zones = 0;
+    for (_, s) in &found {
+        let def = s.procedural_blend().unwrap().foot_blend().unwrap();
+        assert_eq!(def.face(), face);
+        assert!(def.half().is_some());
+        if let Some(r) = def.ramp() {
+            zones += 1;
+            let long = zone_length(def, r);
+            assert!(
+                (long - height).abs() <= 1e-6,
+                "a zone of {long} not {height}"
+            );
+        }
+    }
+    assert_eq!(zones, 4, "two zones, a face per half");
+}
+
+/// A rounded end of a face of two halves shrinks both halves with the legs, as a tapered one
+/// does: a round over the bead's reach `R` (the feet, `SETBACK` from the edge: each half's
+/// farthest point is nearer), so two rounds on a 50 mm span keep `A (50 - 2 R / 3)`, `A` the two
+/// halves' section area. The body is sound (a face per half, six section faces), and each
+/// section face keeps the two halves and which it is (the zones with their leg law, each as long
+/// as the reach).
+#[test]
+fn a_rounded_two_half_bead_shrinks_both_halves() {
+    use solidcore::blend::foot_blend::{close_bead_body, BeadWeld, WELD_FIT_TOLERANCE};
+    let face = BeadFace::Halves([0.6, -0.4]);
+    let tol = WELD_FIT_TOLERANCE;
+    let mut k = kernel();
+    let (b, at) = corner(&mut k, FRAC_PI_2);
+    let edge = pick(&k, &b, at);
+    let before = smb(&k, &b);
+    let blend = FootBlend::of_edge(&k, &b, edge, None).unwrap();
+    let (lo, hi) = (blend.interval().min(), blend.interval().max());
+    let span = [lo + 0.1 * (hi - lo), lo + 0.6 * (hi - lo)];
+    let (legs, ends) = ([SETBACK; 2], [BeadEnd::Round; 2]);
+    let mut body = Brep::new_with_infinite_region().unwrap();
+    body.set_editing_enabled(true);
+    let made = blend
+        .add_span(&mut k, &mut body, legs, face, tol, span, ends)
+        .unwrap();
+    close_bead_body(&mut k, &mut body, tol).unwrap();
+    let weld = BeadWeld {
+        legs,
+        face,
+        spans: vec![span],
+        ends,
+        tol,
+    };
+    blend.define_faces(&mut body, &made, &weld).unwrap();
+    assert!(smb(&k, &b) == before, "the corner changed");
+    assert_sound(&mut k, &mut body, "the rounded two-half bead");
+    let chamfer = ChamferDefinition::new(ChamferSize::Distances(legs), FRAC_PI_2).unwrap();
+    let area = section_area_of(&chamfer, face);
+    let reach = SETBACK;
+    let want = area * (0.5 * LENGTH - 2.0 * reach / 3.0);
+    let got = volume_to(&k, &mut body, 1e-8);
+    assert!(((got - want) / want).abs() <= 1e-4, "{got} against {want}");
+    let found = foot_faces(&body);
+    assert_eq!(found.len(), 6, "two zones and the middle, a face per half");
+    let mut zones = 0;
+    for (_, s) in &found {
+        let def = s.procedural_blend().unwrap().foot_blend().unwrap();
+        assert_eq!(def.face(), face);
+        assert!(def.half().is_some());
+        if let Some(r) = def.ramp() {
+            zones += 1;
+            assert_eq!(r.shape, BeadEnd::Round);
+            let long = zone_length(def, r);
+            assert!((long - reach).abs() <= 1e-6, "a zone of {long} not {reach}");
+        }
+    }
+    assert_eq!(zones, 4, "two zones, a face per half");
+}
+
+/// Unequal legs (4 and 6) under a face of two halves: each foot at its own leg from the root,
+/// and the halves meet on the chord's middle, at the section's middle point and, at the joint's
+/// ends (stations) and between them, on the section face's middle column.
+#[test]
+fn unequal_legs_with_two_halves_meet_on_the_chord_middle() {
+    use solidcore::blend::foot_blend::WELD_FIT_TOLERANCE;
+    let (face, legs) = (BeadFace::Halves([0.4, -0.3]), [4.0, 6.0]);
+    let mut k = kernel();
+    let (b, at) = corner(&mut k, FRAC_PI_2);
+    let edge = pick(&k, &b, at);
+    let blend = FootBlend::of_edge(&k, &b, edge, None).unwrap();
+    let (lo, hi) = (blend.interval().min(), blend.interval().max());
+    let net = blend
+        .section_face(&k, legs, face, WELD_FIT_TOLERANCE)
+        .unwrap();
+    for (f, within) in [(0.0, 1e-9), (0.37, WELD_FIT_TOLERANCE), (1.0, 1e-9)] {
+        let t = lo + f * (hi - lo);
+        let s = blend.station(&k, t, legs, None).unwrap();
+        for (foot, leg) in s.feet.iter().zip(legs) {
+            assert!(
+                (foot.distance(s.root) - leg).abs() <= 1e-9,
+                "f {f}: a foot {} from the root, not {leg}",
+                foot.distance(s.root)
+            );
+        }
+        let m = s.feet[0] + (s.feet[1] - s.feet[0]) * 0.5;
+        let section = blend.end_section(&k, t, legs, face).unwrap();
+        let off = section.evaluate_point(0.5).unwrap().distance(m);
+        assert!(off <= 1e-9, "f {f}: the section's middle {off} off");
+        let p = net
+            .evaluate_point(&k, solidcore::math::Point2::new(t, 0.5))
+            .unwrap();
+        assert!(
+            p.distance(m) <= within,
+            "f {f}: the face's middle column {} off",
+            p.distance(m)
+        );
+    }
+}
+
 /// A rounded end is a leg law over one bead reach `R`: the share `sin(theta)` with the zone's
 /// fraction from the tip `x = 1 - cos(theta)`, so on the plates each toe at its distance `d`
 /// from the edge, `(1 - x) R` back from where the zone starts, keeps `d^2 + ((1 - x) R)^2 =
@@ -3264,12 +5230,212 @@ fn a_moved_bead_keeps_its_motion_and_a_scale_or_mirror_leaves_its_definition() {
     }
 }
 
-/// A toe on its face's surface but off the face, in a notch cut out of one arm (x from 30 mm,
-/// z from 40 to 60 mm), is refused before anything is built, naming that face, with the
-/// largest leg on its side whose toes stay on it: 30 mm, which builds. A span clear of the
-/// notch builds at the full legs. The part is unchanged.
+/// An opening under a toe keeps the legs asked, wherever it lies and however long it is (#24180,
+/// 24 Dec 2026): the arm cut back from 40 to 30 mm over a length of the edge, legs 35. A notch 1
+/// wide between two of the stations (every 3.125 mm) and one with the station at z 50 in it give
+/// the same body, as one 60 long and one that runs out at the edge's end do: the triangle
+/// 35 x 35 / 2 along the 100, 61250 mm3. Each is told once, with a point of its rim. Cut back all
+/// along, the toe is off its face at every place: refused before anything is built, naming the
+/// face, with the leg that fits, 30 mm, which builds and tells of nothing. A weld over a span
+/// inside the long opening is off all along too. The part is unchanged.
 #[test]
-fn a_toe_in_a_notch_of_its_face_is_refused_with_the_leg_that_fits() {
+fn an_opening_under_a_toe_keeps_the_legs_asked() {
+    use solidcore::boolean::api_brep::boolean_difference;
+    let mut k = kernel();
+    let size = ChamferSize::Distances([35.0, 35.0]);
+    let cut_back = |k: &mut Kernel, from: f64, to: f64| {
+        let (b, at) = corner(k, FRAC_PI_2);
+        let cut = create_box(k, Point3::new(30.0, -12.0, from), 15.0, 13.0, to - from).unwrap();
+        let b = boolean_difference(k, b, cut).unwrap();
+        let edge = pick(k, &b, at);
+        (b, edge)
+    };
+    for (from, to) in [(51.0, 52.0), (49.5, 50.5), (20.0, 80.0), (60.0, 101.0)] {
+        let (mut b, edge) = cut_back(&mut k, from, to);
+        let before = smb(&k, &b);
+        let (mut bead, notices) = bead_body_with_notices(
+            &mut k,
+            &mut b,
+            &[edge],
+            &[size],
+            0.0,
+            &[],
+            &[],
+            SQUARE,
+            OutsideCorner::Wrap,
+        )
+        .unwrap_or_else(|e| panic!("z {from} to {to}: {e:?}"));
+        assert!(smb(&k, &b) == before, "the part changed");
+        let got = volume(&k, &mut bead);
+        assert!(
+            (got - 61_250.0).abs() <= 1e-9 * 61_250.0,
+            "z {from} to {to}: {got}"
+        );
+        let [BeadNotice::ToeNotProved {
+            joint: 0,
+            at: Some(at),
+        }] = notices[..]
+        else {
+            panic!("z {from} to {to}: {notices:?}");
+        };
+        assert!(
+            (30.0 - 1e-6..=35.0).contains(&at.x) && (from - 1e-6..=to + 1e-6).contains(&at.z),
+            "{at:?}"
+        );
+    }
+    let (mut b, edge) = cut_back(&mut k, -1.0, 101.0);
+    // 0.01 past the arm all along, where the proof's line lies on the arm's edge, and a hair more
+    for leg in [30.01, 30.015] {
+        let past = ChamferSize::Distances([leg, leg]);
+        let err = weld_bead_body(&mut k, &mut b, &[edge], &[past], 0.0, &[], &[], SQUARE)
+            .err()
+            .unwrap();
+        assert!(err.fit().unwrap().size <= 30.0 + 1e-3, "{leg}: {err}");
+    }
+    let (mut opened, inside) = cut_back(&mut k, 20.0, 80.0);
+    let within = [BeadSpan::new(0.4, 0.6).unwrap()];
+    for (b, edge, spans) in [(&mut b, edge, &[][..]), (&mut opened, inside, &within[..])] {
+        let err = weld_bead_body(&mut k, b, &[edge], &[size], 0.0, &[], spans, SQUARE)
+            .err()
+            .unwrap();
+        assert_eq!(err.kind(), ErrorKind::FilletTooLarge, "{err}");
+        let fit = err.fit().unwrap();
+        assert_eq!(fit.measure, FitMeasure::Leg, "{err}");
+        assert!(fit.size > 29.9 && fit.size <= 30.0 + 1e-3, "{err}");
+        assert!(err.site().is_some_and(|s| s.face.is_some()), "{err:?}");
+        assert!(format!("{err:?}").contains("LegPastFace"), "{err:?}");
+        let fits = ChamferSize::Distances([fit.size, fit.size]);
+        let (_, notices) = bead_body_with_notices(
+            &mut k,
+            b,
+            &[edge],
+            &[fits],
+            0.0,
+            &[],
+            spans,
+            SQUARE,
+            OutsideCorner::Wrap,
+        )
+        .unwrap();
+        assert!(notices.is_empty(), "{notices:?}");
+    }
+}
+
+/// The arm's own outer edge at a slant to the joint against a corner cut off it (#24180, 24 Dec 2026).
+/// From 10 mm wide at one end to 38 at the other, legs 35: the toe is on the arm only inside that one
+/// edge, so refused with the largest leg that fits along all of the weld, 10, from legs of 30 as well;
+/// it builds and tells of nothing. With tapered ends the toe is on its way back to the joint at the narrow end:
+/// the leg L that fits is 10 + 0.28 h at the taper's length h = 35 L / sqrt(L^2 + 35^2), 13.535.
+/// The arm 40 wide with its corner cut off at 45 degrees, from 40 at z 90 to 30 at z 100: over most of
+/// the weld the arm ends at 40, clear of the toe, so the cut is an opening. The legs of 35 stay, 61250
+/// mm3, told once where the toe is past the cut, z 95 up.
+#[test]
+fn an_outer_edge_at_a_slant_gets_the_leg_that_fits_and_a_cut_corner_keeps_it() {
+    use solidcore::boolean::api_brep::boolean_difference;
+    let mut k = kernel();
+    // the arm less the prism over the corners (z, x) given, 13 thick from y -12
+    let cut = |k: &mut Kernel, corners: [[f64; 2]; 4]| {
+        let (b, at) = corner(k, FRAC_PI_2);
+        let point = |j: usize| Vec3::new(corners[j % 4][1], -12.0, corners[j % 4][0]);
+        let sides =
+            [0, 1, 2, 3].map(|j| Curve::from(create_line_segment(point(j), point(j + 1)).unwrap()));
+        let sides: Vec<Option<&Curve>> = sides.iter().map(Some).collect();
+        let off = create_linear_sweep(k, &sides, Vec3::new(0.0, 1.0, 0.0), 13.0, true).unwrap();
+        let b = boolean_difference(k, b, off).unwrap();
+        let edge = pick(k, &b, at);
+        (b, edge)
+    };
+    let slant = [[-5.0, 8.6], [105.0, 39.4], [105.0, 60.0], [-5.0, 60.0]];
+    let (mut b, edge) = cut(&mut k, slant);
+    let both = [ChamferSize::Distances([35.0; 2])];
+    let err = weld_bead_body(&mut k, &mut b, &[edge], &both, 0.0, &[], &[], SQUARE)
+        .err()
+        .unwrap();
+    // the first leg along the slanted arm, the face the refusal names
+    let arm = err.site().and_then(|s| s.face).unwrap().id();
+    let along = [Some(pair_first(&b, edge, arm))];
+    for (leg, ends, fits) in [
+        (35.0, SQUARE, 10.0),
+        (30.0, SQUARE, 10.0),
+        (35.0, [BeadEnd::Taper; 2], 13.5346),
+    ] {
+        let size = ChamferSize::Distances([leg, 35.0]);
+        let err = weld_bead_body(&mut k, &mut b, &[edge], &[size], 0.0, &along, &[], ends)
+            .err()
+            .unwrap();
+        let fit = err.fit().unwrap().size;
+        assert!((fit - fits).abs() < 1e-3, "legs of {leg}, {ends:?}: {err}");
+        let (_, notices) = bead_body_with_notices(
+            &mut k,
+            &mut b,
+            &[edge],
+            &[ChamferSize::Distances([fit, 35.0])],
+            0.0,
+            &along,
+            &[],
+            ends,
+            OutsideCorner::Wrap,
+        )
+        .unwrap_or_else(|e| panic!("refused at the leg named, {fit}: {e:?}"));
+        assert!(notices.is_empty(), "{notices:?}");
+    }
+    let (mut b, edge) = cut(
+        &mut k,
+        [[85.0, 45.0], [105.0, 25.0], [105.0, 60.0], [85.0, 60.0]],
+    );
+    let (mut bead, notices) = bead_body_with_notices(
+        &mut k,
+        &mut b,
+        &[edge],
+        &both,
+        0.0,
+        &[],
+        &[],
+        SQUARE,
+        OutsideCorner::Wrap,
+    )
+    .unwrap();
+    let got = volume(&k, &mut bead);
+    assert!((got - 61_250.0).abs() <= 1e-9 * 61_250.0, "{got}");
+    let [BeadNotice::ToeNotProved { at: Some(at), .. }] = notices[..] else {
+        panic!("{notices:?}");
+    };
+    assert!(at.z > 94.9 && at.x > 29.9 && at.x < 35.1, "{at:?}");
+}
+
+/// The bead over an opening unites with its part afterwards: the notch at z 49.5 to 50.5 of
+/// [`an_opening_under_a_toe_keeps_the_legs_asked`]. Its foot lies on the arm but over the notch,
+/// where it hangs free, so nothing is shared: one sound body of the part's volume and the bead's,
+/// 35 x 35 / 2 along the 100 = 61250 mm3, with no edge left where the joint was.
+#[test]
+fn a_bead_over_an_opening_unites_with_its_part() {
+    use solidcore::boolean::api_brep::boolean_difference;
+    let mut k = kernel();
+    let (b, at) = corner(&mut k, FRAC_PI_2);
+    let notch = create_box(&mut k, Point3::new(30.0, -12.0, 49.5), 15.0, 13.0, 1.0).unwrap();
+    let mut b = boolean_difference(&mut k, b, notch).unwrap();
+    let edge = pick(&k, &b, at);
+    let size = ChamferSize::Distances([35.0, 35.0]);
+    let bead = weld_bead_body(&mut k, &mut b, &[edge], &[size], 0.0, &[], &[], SQUARE).unwrap();
+    let want = volume(&k, &mut b) + 61_250.0;
+    let mut both = boolean_union(&mut k, b, bead).unwrap();
+    assert_sound(&mut k, &mut both, "the part and its bead");
+    let got = volume(&k, &mut both);
+    assert!((got - want).abs() <= 1e-6 * want, "{got} not {want}");
+    let root = Point3::new(0.0, 0.0, 25.0);
+    for &e in both.edge_list() {
+        let far = edge_closest_point(&k, &both, e, root)
+            .unwrap()
+            .closest
+            .distance;
+        assert!(far > 1.0, "{e:?} still runs along the joint, {far} from it");
+    }
+}
+
+/// A span clear of a notch under the toe (x from 30 mm, z from 40 to 60 mm) builds at the legs of
+/// 35, with square ends and with a tapered one.
+#[test]
+fn a_span_clear_of_a_notch_builds_at_the_full_legs() {
     use solidcore::boolean::api_brep::boolean_difference;
     let mut k = kernel();
     let (b, at) = corner(&mut k, FRAC_PI_2);
@@ -3278,18 +5444,6 @@ fn a_toe_in_a_notch_of_its_face_is_refused_with_the_leg_that_fits() {
     let edge = pick(&k, &b, at);
     let before = smb(&k, &b);
     let size = ChamferSize::Distances([35.0, 35.0]);
-    let err = weld_bead_body(&mut k, &mut b, &[edge], &[size], 0.0, &[], &[], SQUARE)
-        .err()
-        .unwrap();
-    assert!(smb(&k, &b) == before, "the part changed");
-    assert_eq!(err.kind(), ErrorKind::FilletTooLarge, "{err}");
-    let fit = err.fit().unwrap();
-    assert_eq!(fit.measure, FitMeasure::Leg, "{err}");
-    assert!(fit.size > 29.9 && fit.size <= 30.0 + 1e-3, "{err}");
-    assert!(err.site().is_some_and(|s| s.face.is_some()), "{err:?}");
-    assert!(format!("{err:?}").contains("LegPastFace"), "{err:?}");
-    let fits = ChamferSize::Distances([fit.size, fit.size]);
-    assert!(weld_bead_body(&mut k, &mut b, &[edge], &[fits], 0.0, &[], &[], SQUARE).is_ok());
     // a span clear of the notch (z 0 to 25 or 75 to 100, either way along the edge) builds at
     // the full legs: only the toes the bead covers are checked
     let clear = [BeadSpan::new(0.0, 0.25).unwrap()];
@@ -3306,20 +5460,256 @@ fn a_toe_in_a_notch_of_its_face_is_refused_with_the_leg_that_fits() {
     assert!(smb(&k, &b) == before, "the part changed");
 }
 
-/// A tapered end's toes are checked under its leg law (#18495's review, finding 3): at each
-/// station of the end's zone with the zone's own legs, not the span's full legs. The square
-/// corner's +x arm is cut back over the last 20 mm of the edge (z from 80), and a bead of legs
-/// 35 runs the whole edge, flat. Its taper is as long as the bead is high, h = 35 / sqrt(2) =
-/// 24.75 mm, so at z 80 its legs have fallen to 35 (100 - 80) / h = 28.3 mm and less beyond.
+/// A toe in a notch of its face narrower than the stations' step (3.125 mm: 32 pieces of the
+/// 100 mm edge) is missed by the stations: two notches 1 wide, from z 20.5 (stations at 18.75 and
+/// 21.875) and from z 51 (50 and 53.125), each from 30 mm off the root out through the arm's end.
+/// Legs of 35 are built as they always were, the triangle 35 x 35 / 2 along 100 mm = 61250 mm3, and
+/// both places are told, each with a point of its notch: by the planar bead, and the second by the
+/// foot blend over a span (z 40 to 60, 12250 mm3; its own stations, 3.125 mm apart, miss it too).
+/// Nothing is told of legs of 29, nor of a span clear of the notches. The part is unchanged.
+#[test]
+fn a_toe_over_a_notch_between_the_stations_is_built_and_told() {
+    use solidcore::boolean::api_brep::boolean_difference;
+    let mut k = kernel();
+    let (mut b, at) = corner(&mut k, FRAC_PI_2);
+    for z in [20.5, 51.0] {
+        let notch = create_box(&mut k, Point3::new(30.0, -12.0, z), 15.0, 13.0, 1.0).unwrap();
+        b = boolean_difference(&mut k, b, notch).unwrap();
+    }
+    let edge = pick(&k, &b, at);
+    let before = smb(&k, &b);
+    let mut build = |leg: f64, spans: &[BeadSpan]| {
+        let size = ChamferSize::Distances([leg; 2]);
+        let (mut body, notices) = bead_body_with_notices(
+            &mut k,
+            &mut b,
+            &[edge],
+            &[size],
+            0.0,
+            &[],
+            spans,
+            SQUARE,
+            OutsideCorner::Wrap,
+        )
+        .unwrap_or_else(|e| panic!("legs {leg}: {e:?}"));
+        assert!(smb(&k, &b) == before, "the part changed");
+        (volume(&k, &mut body), notices)
+    };
+    let over = [BeadSpan::new(0.4, 0.6).unwrap()];
+    for (spans, want, from) in [
+        (&[][..], 61_250.0, &[20.5, 51.0][..]),
+        (&over[..], 12_250.0, &[51.0][..]),
+    ] {
+        let (got, notices) = build(35.0, spans);
+        assert!((got - want).abs() <= 1e-5 * want, "{got} against {want}");
+        assert_eq!(notices.len(), from.len(), "{notices:?}");
+        // the edge may run either way along z: each notch has its one notice
+        for z in from {
+            let here = |n: &&BeadNotice| match n {
+                BeadNotice::ToeNotProved {
+                    joint: 0,
+                    at: Some(p),
+                } => {
+                    (30.0 - 1e-6..=35.0).contains(&p.x)
+                        && p.y.abs() < 1e-6
+                        && (z - 1e-6..=z + 1.0 + 1e-6).contains(&p.z)
+                }
+                _ => false,
+            };
+            assert_eq!(notices.iter().filter(here).count(), 1, "{z}: {notices:?}");
+        }
+    }
+    // z 30 to 47, or 53 to 70 where the edge runs the other way: clear of both notches
+    let clear = [BeadSpan::new(0.3, 0.47).unwrap()];
+    for (leg, spans) in [(29.0, &[][..]), (35.0, &clear[..])] {
+        let (_, notices) = build(leg, spans);
+        assert!(notices.is_empty(), "legs {leg}: {notices:?}");
+    }
+}
+
+/// A toe the proof can show neither on its face nor off it is told, with its place: the arm's end
+/// has a V cut into it whose tip, at z 51.5 between two stations, stands 34.99 from the root, just
+/// where the proof of legs of 35 stops asking (0.01 mm short of the toe). The toe runs over the tip
+/// by that 0.01. Built at 61250 mm3.
+#[test]
+fn a_toe_not_decided_at_the_tip_of_a_v_is_built_and_told() {
+    let mut k = kernel();
+    // the notched arm swept through its 10 mm thickness, up to y = 0
+    let rim = [
+        (0.0, 0.0),
+        (0.0, 100.0),
+        (40.0, 100.0),
+        (40.0, 52.0),
+        (34.99, 51.5),
+        (40.0, 51.0),
+        (40.0, 0.0),
+    ];
+    let sides: Vec<Curve> = (0..rim.len())
+        .map(|i| {
+            let (a, b) = (rim[i], rim[(i + 1) % rim.len()]);
+            let at = |(x, z): (f64, f64)| Vec3::new(x, -10.0, z);
+            Curve::from(create_line_segment(at(a), at(b)).unwrap())
+        })
+        .collect();
+    let refs: Vec<Option<&Curve>> = sides.iter().map(Some).collect();
+    let arm = create_linear_sweep(&mut k, &refs, Vec3::new(0.0, 1.0, 0.0), 10.0, true).unwrap();
+    let wall = create_box(&mut k, Point3::new(-10.0, -10.0, 0.0), 10.0, 50.0, 100.0).unwrap();
+    let mut part = boolean_union(&mut k, arm, wall).unwrap();
+    let edge = pick(&k, &part, [0.0, 0.0, 50.0]);
+    let (mut body, notices) = bead_body_with_notices(
+        &mut k,
+        &mut part,
+        &[edge],
+        &[ChamferSize::Distances([35.0; 2])],
+        0.0,
+        &[],
+        &[],
+        SQUARE,
+        OutsideCorner::Wrap,
+    )
+    .unwrap();
+    let got = volume(&k, &mut body);
+    assert!((got - 61_250.0).abs() <= 1e-5 * 61_250.0, "{got}");
+    let [BeadNotice::ToeNotProved {
+        joint: 0,
+        at: Some(at),
+    }] = notices[..]
+    else {
+        panic!("{notices:?}");
+    };
+    let tip = Point3::new(34.99, 0.0, 51.5);
+    assert!(at.distance(tip) < 1e-6, "{at:?}");
+}
+
+/// Edges of a toe's face that run beside the root from the joint's one end to its other say
+/// nothing where they are no fault. A web 3 thick and 60 long stands inside a plate: at legs of 5
+/// its far foot runs 3 mm behind the root, nearer than the toe, on the other side. In the corner
+/// with arms of 40, legs of 40 end on the arms' own edges. Both are built, the triangles 5 x 5 / 2
+/// along 60 mm = 750 mm3 and 40 x 40 / 2 along 100 mm = 80000 mm3, with nothing told.
+#[test]
+fn an_edge_beside_the_root_all_along_is_not_told_of_a_toe_on_its_face() {
+    let mut k = kernel();
+    let plate = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 100.0, 100.0, 10.0).unwrap();
+    let web = create_box(&mut k, Point3::new(48.0, 20.0, 10.0), 3.0, 60.0, 40.0).unwrap();
+    let thin = boolean_union(&mut k, plate, web).unwrap();
+    let foot = [48.0, 50.0, 10.0];
+    let (arms, root) = corner(&mut k, FRAC_PI_2);
+    for (mut part, at, leg, want) in [(thin, foot, 5.0, 750.0), (arms, root, 40.0, 80_000.0)] {
+        told_of_nothing(&mut k, &mut part, at, leg, want, 1e-6);
+    }
+}
+
+/// The bead of legs `leg` along the edge of `part` nearest `at` is built, its volume `want` within
+/// the share `within`, with nothing told.
+fn told_of_nothing(
+    k: &mut Kernel,
+    part: &mut Brep,
+    at: [f64; 3],
+    leg: f64,
+    want: f64,
+    within: f64,
+) {
+    let edge = pick(k, part, at);
+    let (mut body, notices) = bead_body_with_notices(
+        k,
+        part,
+        &[edge],
+        &[ChamferSize::Distances([leg; 2])],
+        0.0,
+        &[],
+        &[],
+        SQUARE,
+        OutsideCorner::Wrap,
+    )
+    .unwrap_or_else(|e| panic!("legs {leg}: {e:?}"));
+    let got = volume_to(k, &mut body, 1e-6);
+    assert!((got - want).abs() <= within * want, "{got} against {want}");
+    assert!(notices.is_empty(), "legs {leg}: {notices:?}");
+}
+
+/// A bent web on a plate, one part: the far foot runs beside the joint round the same axis, 3 or 4
+/// behind the root and nearer than the toe, and both circles are cut at the same angles. The bend
+/// of a U web (outside radius 20, wall 3, straight 30 on both sides, legs 5) and a half pipe
+/// (radius 30, wall 4, legs 6) are built with nothing told. Pappus: the triangle's area times half
+/// a turn at a third of the leg outside the wall, 12.5 x pi x (20 + 5 / 3) = 850.85 mm3 and
+/// 18 x pi x 32 = 1809.56 mm3, to a thousandth (the fit's 0.01 mm).
+#[test]
+fn a_bent_web_s_far_foot_is_not_told_of_its_toe() {
+    let mut k = kernel();
+    for (r, wall, straight, leg) in [(20.0, 3.0, 30.0, 5.0), (30.0, 4.0, 0.0, 6.0)] {
+        let inside = r - wall;
+        let line = |a: [f64; 2], b: [f64; 2]| {
+            Curve::from(
+                create_line_segment(Vec3::new(a[0], a[1], 10.0), Vec3::new(b[0], b[1], 10.0))
+                    .unwrap(),
+            )
+        };
+        let arc =
+            |r: f64| Curve::from(create_arc(Point3::new(0.0, 0.0, 10.0), r, 0.0, 180.0).unwrap());
+        let mut sides = vec![arc(r)];
+        if straight > 0.0 {
+            sides.push(line([-r, 0.0], [-r, -straight]));
+        }
+        sides.push(line([-r, -straight], [-inside, -straight]));
+        if straight > 0.0 {
+            sides.push(line([-inside, -straight], [-inside, 0.0]));
+        }
+        sides.push(arc(inside));
+        if straight > 0.0 {
+            sides.push(line([inside, 0.0], [inside, -straight]));
+        }
+        sides.push(line([inside, -straight], [r, -straight]));
+        if straight > 0.0 {
+            sides.push(line([r, -straight], [r, 0.0]));
+        }
+        let refs: Vec<Option<&Curve>> = sides.iter().map(Some).collect();
+        let web = create_linear_sweep(&mut k, &refs, Vec3::new(0.0, 0.0, 1.0), 40.0, true).unwrap();
+        let plate = create_box(&mut k, Point3::new(-60.0, -60.0, 0.0), 120.0, 120.0, 10.0).unwrap();
+        let mut part = boolean_union(&mut k, plate, web).unwrap();
+        let want = leg * leg / 2.0 * PI * (r + leg / 3.0);
+        told_of_nothing(&mut k, &mut part, [0.0, r, 10.0], leg, want, 1e-3);
+    }
+}
+
+/// A ring whose toe lies right on the rim: a rod of radius 20 on a disc of radius 25, one part,
+/// legs 5. The rim runs beside the joint from the same seam, at the toe itself, and the bead is
+/// built with nothing told: 12.5 x 2 pi x (20 + 5 / 3) = 1701.70 mm3 (Pappus), to a thousandth.
+#[test]
+fn a_ring_with_its_toe_on_the_rim_is_told_of_nothing() {
+    let mut k = kernel();
+    let disc = create_cylinder(&mut k, Point3::new(0.0, 0.0, 0.0), 25.0, 10.0).unwrap();
+    let rod = create_cylinder(&mut k, Point3::new(0.0, 0.0, 10.0), 20.0, 30.0).unwrap();
+    let mut part = boolean_union(&mut k, disc, rod).unwrap();
+    let want = 12.5 * 2.0 * PI * (20.0 + 5.0 / 3.0);
+    told_of_nothing(&mut k, &mut part, [0.0, 20.0, 10.0], 5.0, want, 1e-3);
+}
+
+/// A shaped end's toes are checked under its leg law (#18495's review, finding 3), over their whole
+/// length and not at the stations (every 3.125 mm) only, and an opening under them keeps the legs
+/// asked (#24180, 24 Dec 2026). The square corner's +x arm, 40 wide, is cut back over a length of the
+/// edge, and a bead of legs 35 runs the whole edge, flat. Its taper is as long as the bead is high,
+/// h = 35 / sqrt(2) = 24.75 mm, so its toe at z is (100 - z) sqrt(2) there: 28.28 mm at z 80, less
+/// beyond. The body is always the same, 612.5 (100 - 4 h / 3) = 41038.5 mm3.
 ///
-/// - The arm cut back to 30 mm: with square ends a toe lies in the cut, refused
-///   `LegPastFace` naming 30 mm (the toes at full legs, as before); with both ends tapered
-///   every toe in the cut is below 28.3 mm, so the bead builds.
-/// - The arm cut back to 20 mm: the tapered bead is still refused `LegPastFace`, naming the
-///   face, and the leg named is searched under the leg law, each leg tried with its own zone
-///   (the zone of legs [L, 35] is 1225 / sqrt(L^2 + 1225) long, so L (100 - z) / that is the
-///   toe at z): above 25 mm, where square ends would name 20 mm. A retry at it along that
-///   face builds.
+/// - The arm cut back to 30 mm: with square ends the toe runs over the cut, an opening that runs
+///   out at the edge's end, and the bead is built at its legs; with both ends tapered
+///   every toe in the cut is below 28.3 mm, so the bead builds and nothing is told.
+/// - Cut back to 24 mm from z 81.2 up: the toe is over the cut from 26.59 mm at z 81.2 until it is
+///   down to 24 mm, at z = 100 - 24 / sqrt(2) = 83.03; the station at z 81.25 is in it. Told once.
+/// - Cut back to 27 mm from z 80 up: over it until z = 100 - 27 / sqrt(2) = 80.91, between the
+///   stations at 78.125 and 81.25. Told once.
+/// - Rounded ends, a zone 35 long with the toe at 35 sqrt(x (2 - x)), x = (100 - z) / 35; cut back
+///   to 24 mm from z 88 up: over it from 26.38 mm at z 88 to z 90.47, between the stations at 87.5 and
+///   90.625. Told once; 612.5 (100 - 2 x 35 / 3) = 46958.3 mm3.
+/// - A tapered span 51.1 long (z 20 to 71.1, or 28.9 to 80 where the edge runs the other way): its
+///   whole legs' part, 1.6 long, holds no station, and is on the face; a slot at z 50 to 52, 24 mm
+///   from the root, is over 21.1 mm or less from one tip, the toe past 27 mm there. Built, told once:
+///   612.5 (51.1 - 4 h / 3) = 11087.3 mm3. The same with a slot at z 44 to 56, which takes in all of
+///   the whole legs' part (z 44.75 to 46.35, or 53.65 to 55.25): the legs of 35 would have their toe on
+///   the face at both tips, so it is an opening and the body is the same.
+/// - The arm 30 wide all along: the toe is off its face wherever the legs are whole, though it is
+///   back on it in the tapers. Refused `LegPastFace`, naming the face, with the leg that fits, 30 mm;
+///   a retry at it along that face builds, with nothing told.
 ///
 /// The part is unchanged.
 #[test]
@@ -3345,26 +5735,86 @@ fn a_tapered_end_s_toes_are_checked_under_its_leg_law() {
             .map(solidcore::error::TargetFace::id);
         (fit.size, face.unwrap())
     };
-    // the arm cut back to 30 mm: square ends refused, tapered ends built
+    // the arm cut back to 30 mm: built with square ends and with tapered ones
     let mut k = kernel();
     let (b, at) = corner(&mut k, FRAC_PI_2);
     let cut = create_box(&mut k, Point3::new(30.0, -12.0, 80.0), 15.0, 13.0, 25.0).unwrap();
     let mut b = boolean_difference(&mut k, b, cut).unwrap();
     let edge = pick(&k, &b, at);
     let before = smb(&k, &b);
-    let err = weld_bead_body(&mut k, &mut b, &[edge], &[size], 0.0, &[], &[], SQUARE)
-        .err()
-        .unwrap();
-    let (fit, _) = refused_past_face(&err);
-    assert!(fit > 29.9 && fit <= 30.0 + 1e-3, "{err:?}");
+    if let Err(e) = weld_bead_body(&mut k, &mut b, &[edge], &[size], 0.0, &[], &[], SQUARE) {
+        panic!("the bead with square ends over the cut: {e:?}");
+    }
     if let Err(e) = weld_bead_body(&mut k, &mut b, &[edge], &[size], 0.0, &[], &[], tapers) {
         panic!("the tapered bead, its toes in the cut below 28.3 mm: {e:?}");
     }
     assert!(smb(&k, &b) == before, "the part changed");
-    // the arm cut back to 20 mm: tapered ends refused, the leg named under the leg law
+    // an opening under an end's toe keeps the legs: the cut's x and its z from and to, the spans and
+    // ends, and the most the toe's x and the cut's z are where it is over the opening
+    let rounds = [BeadEnd::Round, BeadEnd::Round];
+    let span = [BeadSpan::new(0.2, 0.711).unwrap()];
+    let (all, part): (&[BeadSpan], &[BeadSpan]) = (&[], &span);
+    for (x, from, to, spans, ends, over) in [
+        (30.0, 80.0, 105.0, all, tapers, None),
+        (24.0, 81.2, 105.0, all, tapers, Some((26.6, 83.04))),
+        (27.0, 80.0, 105.0, all, tapers, Some((28.3, 80.92))),
+        (24.0, 88.0, 105.0, all, rounds, Some((26.4, 90.49))),
+        (24.0, 50.0, 52.0, part, tapers, Some((32.7, 52.01))),
+        (24.0, 44.0, 56.0, part, tapers, Some((35.01, 56.01))),
+    ] {
+        let mut k = kernel();
+        let (b, at) = corner(&mut k, FRAC_PI_2);
+        let cut = create_box(&mut k, Point3::new(x, -12.0, from), 25.0, 13.0, to - from).unwrap();
+        let mut b = boolean_difference(&mut k, b, cut).unwrap();
+        let edge = pick(&k, &b, at);
+        let before = smb(&k, &b);
+        let what = format!("cut back to {x} from z {from}, {ends:?}");
+        let (mut bead, notices) = bead_body_with_notices(
+            &mut k,
+            &mut b,
+            &[edge],
+            &[size],
+            0.0,
+            &[],
+            spans,
+            ends,
+            OutsideCorner::Wrap,
+        )
+        .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        assert!(smb(&k, &b) == before, "{what}: the part changed");
+        // the ends' two zones hold a third of their prism each tapered, two thirds rounded
+        let long = if spans.is_empty() { 100.0 } else { 51.1 };
+        let (less, within) = if ends == rounds {
+            (2.0 * 35.0 / 3.0, 1e-4)
+        } else {
+            (4.0 * 35.0 / 2.0_f64.sqrt() / 3.0, 1e-5)
+        };
+        let want = 612.5 * (long - less);
+        let got = volume_to(&k, &mut bead, 1e-8);
+        assert!((got - want).abs() <= within * want, "{what}: {got}, {want}");
+        assert_eq!(
+            notices.len(),
+            usize::from(over.is_some()),
+            "{what}: {notices:?}"
+        );
+        for (notice, (toe, last)) in notices.iter().zip(over) {
+            let BeadNotice::ToeNotProved {
+                joint: 0,
+                at: Some(p),
+            } = notice
+            else {
+                panic!("{what}: {notice:?}");
+            };
+            assert!(
+                (x - 1e-6..=toe).contains(&p.x) && (from - 1e-6..=last).contains(&p.z),
+                "{what}: {p:?}"
+            );
+        }
+    }
+    // the arm 30 wide all along: refused with the leg that fits, which builds
     let mut k = kernel();
     let (b, at) = corner(&mut k, FRAC_PI_2);
-    let cut = create_box(&mut k, Point3::new(20.0, -12.0, 80.0), 25.0, 13.0, 25.0).unwrap();
+    let cut = create_box(&mut k, Point3::new(30.0, -12.0, -1.0), 15.0, 13.0, 102.0).unwrap();
     let mut b = boolean_difference(&mut k, b, cut).unwrap();
     let edge = pick(&k, &b, at);
     let before = smb(&k, &b);
@@ -3372,14 +5822,80 @@ fn a_tapered_end_s_toes_are_checked_under_its_leg_law() {
         .err()
         .unwrap();
     let (fit, face) = refused_past_face(&err);
-    println!("a tapered bead of legs 35 by a cut at 20 mm: {fit} fits along {face:?}");
-    assert!(fit > 25.0 && fit < 35.0, "{err:?}");
+    assert!(fit > 29.9 && fit <= 30.0 + 1e-3, "{err:?}");
     let along = [Some(pair_first(&b, edge, face))];
     let fits = ChamferSize::Distances([fit, 35.0]);
-    if let Err(e) = weld_bead_body(&mut k, &mut b, &[edge], &[fits], 0.0, &along, &[], tapers) {
-        panic!("refused at the leg named, {fit}: {e:?}");
-    }
+    let (_, notices) = bead_body_with_notices(
+        &mut k,
+        &mut b,
+        &[edge],
+        &[fits],
+        0.0,
+        &along,
+        &[],
+        tapers,
+        OutsideCorner::Wrap,
+    )
+    .unwrap_or_else(|e| panic!("refused at the leg named, {fit}: {e:?}"));
+    assert!(notices.is_empty(), "{notices:?}");
     assert!(smb(&k, &b) == before, "the part changed");
+}
+
+/// A notch over all of a short tapered piece's whole legs keeps them: legs 10, the piece 30 long (z 35
+/// to 65), each taper h = 10 / sqrt(2) = 7.071 long, so whole from z 42.07 to 57.93; the notch from z 40
+/// to 60, its floor 3 mm from the joint. Built, told once: 50 (30 - 4 h / 3) = 1028.60 mm3. The arm cut
+/// back to 8 mm all along as well, the toe is on it nowhere: refused with the leg that fits, 8 mm, not
+/// one that clears the notch; a retry at it is told of the notch, once.
+#[test]
+fn a_notch_over_all_the_whole_legs_of_a_tapered_piece_keeps_them() {
+    use solidcore::boolean::api_brep::boolean_difference;
+    let (tapers, span) = ([BeadEnd::Taper; 2], [BeadSpan::new(0.35, 0.65).unwrap()]);
+    let size = |leg: f64| ChamferSize::Distances([leg, 10.0]);
+    let mut k = kernel();
+    let (b, at) = corner(&mut k, FRAC_PI_2);
+    let notch = create_box(&mut k, Point3::new(3.0, -12.0, 40.0), 40.0, 13.0, 20.0).unwrap();
+    let mut b = boolean_difference(&mut k, b, notch).unwrap();
+    let edge = pick(&k, &b, at);
+    let (sizes, wrap) = ([size(10.0)], OutsideCorner::Wrap);
+    let (mut bead, notices) = bead_body_with_notices(
+        &mut k,
+        &mut b,
+        &[edge],
+        &sizes,
+        0.0,
+        &[],
+        &span,
+        tapers,
+        wrap,
+    )
+    .unwrap();
+    let want = 50.0 * (30.0 - 4.0 * 10.0 / 2.0_f64.sqrt() / 3.0);
+    let got = volume_to(&k, &mut bead, 1e-8);
+    assert!((got - want).abs() <= 1e-5 * want, "{got} not {want}");
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    let narrow = create_box(&mut k, Point3::new(8.0, -12.0, -1.0), 40.0, 13.0, 102.0).unwrap();
+    let mut b = boolean_difference(&mut k, b, narrow).unwrap();
+    let edge = pick(&k, &b, at);
+    let err = weld_bead_body(&mut k, &mut b, &[edge], &sizes, 0.0, &[], &span, tapers)
+        .err()
+        .unwrap();
+    let fit = err.fit().unwrap().size;
+    let face = err.site().and_then(|s| s.face).unwrap().id();
+    assert!(fit > 7.9 && fit <= 8.0 + 1e-3, "{err:?}");
+    let along = [Some(pair_first(&b, edge, face))];
+    let (_, notices) = bead_body_with_notices(
+        &mut k,
+        &mut b,
+        &[edge],
+        &[size(fit)],
+        0.0,
+        &along,
+        &span,
+        tapers,
+        wrap,
+    )
+    .unwrap_or_else(|e| panic!("refused at the leg named, {fit}: {e:?}"));
+    assert_eq!(notices.len(), 1, "{notices:?}");
 }
 
 // ---- the feet proved over a segment (the certificate, step 1) ----
@@ -3445,6 +5961,43 @@ fn the_feet_series_in_a_corner_are_the_leader_s() {
         .expect("the piece is proved");
     let cn = NurbsCurve::of(blend.leader()).unwrap();
     let d = curve_derivs_over(&cn, Ivl::new(ta, tb), 1, None).unwrap();
+    for foot in &series {
+        for (got, want) in [
+            (foot[1].x, d[1].x),
+            (foot[1].y, d[1].y),
+            (foot[1].z, d[1].z),
+        ] {
+            assert!(
+                got.lo <= want.hi + 1e-9 && want.lo <= got.hi + 1e-9,
+                "{got:?} {want:?}"
+            );
+        }
+        for a in &foot[2..=FEET_SERIES_ORDER] {
+            for c in [a.x, a.y, a.z] {
+                assert!(c.lo <= 0.0 && c.hi >= 0.0 && c.mag() < 1e-6, "{a:?}");
+            }
+        }
+    }
+}
+
+/// Over the whole square corner, tried as one piece, the feet's series are still the leader's:
+/// its rate, and 0 past it.
+#[test]
+fn the_feet_series_over_a_whole_corner_are_the_leader_s() {
+    use solidcore::blend::fillet_section::certificate::{curve_derivs_over, NurbsCurve};
+    use solidcore::blend::fillet_section::interval::Ivl;
+    use solidcore::blend::foot_blend::{FootBlend, FEET_SERIES_ORDER};
+    let mut k = kernel();
+    let (b, at) = corner(&mut k, FRAC_PI_2);
+    let edge = pick(&k, &b, at);
+    let blend = FootBlend::of_edge(&k, &b, edge, None).unwrap();
+    let (lo, hi) = (blend.interval().min(), blend.interval().max());
+    let series = blend
+        .feet_series(&k, [SETBACK, 3.0], lo, hi)
+        .unwrap()
+        .expect("the corner is proved");
+    let cn = NurbsCurve::of(blend.leader()).unwrap();
+    let d = curve_derivs_over(&cn, Ivl::new(lo, hi), 1, None).unwrap();
     for foot in &series {
         for (got, want) in [
             (foot[1].x, d[1].x),
@@ -3904,6 +6457,77 @@ fn a_leg_far_past_a_narrow_face_is_refused_with_the_leg_that_fits() {
     {
         panic!("refused at the leg named, {fit}: {refused:?}");
     }
+}
+
+/// A step of the chain from the root to the foot whose test fails over the whole step is
+/// halved in `ρ` (#24180 W80): near the root a step's box spans a fair part of a small
+/// tube's turn. A bead of legs 2 round a branch of diameter 10 leaning 50 degrees on a main
+/// tube of 40 failed its first step; one of legs 6 round a branch of diameter 20 turned 45
+/// degrees about its axis failed a step near the toe. Neither is refused as not certified
+/// now: each bead builds and is sound (with #29389's foot solve past the branch's seam and
+/// #29434's strip across it), and the tubes are unchanged.
+#[test]
+fn a_chain_step_not_proved_whole_is_halved_up_the_leg() {
+    let (sin, cos) = det::sin_cos(50.0_f64.to_radians());
+    let cases = [
+        (
+            "a branch of 10 leaning 50",
+            5.0,
+            Vec3::new(sin, 0.0, cos),
+            0.0_f64,
+            2.0,
+        ),
+        (
+            "a branch of 20 turned 45",
+            10.0,
+            Vec3::new(1.0, 0.0, 0.0),
+            45.0,
+            6.0,
+        ),
+    ];
+    for (what, r, d, turn, legs) in cases {
+        let [main, branch] = branch_on_main(r, d);
+        let mut k = kernel();
+        let (mut part, joints) = spun_tubes(&mut k, &[(main, 0.0), (branch, turn.to_radians())]);
+        assert_eq!(joints.len(), 1, "{what}");
+        let before = smb(&k, &part);
+        let size = ChamferSize::Distances([legs; 2]);
+        let mut body = weld_bead_body(&mut k, &mut part, &joints, &[size], 0.0, &[], &[], SQUARE)
+            .unwrap_or_else(|e| panic!("{what}, legs {legs}: {e}"));
+        assert_sound(&mut k, &mut body, &format!("{what}, legs {legs}"));
+        assert!(smb(&k, &part) == before, "{what}: the tubes changed");
+    }
+}
+
+/// The chain from the root to the foot is proved where the joint starts exactly on the
+/// support's seam (#24180 W80): round the tee (a branch of diameter 20 on a main tube of 40)
+/// the joint's closed edge starts on the branch's seam, so its first piece's root path ends
+/// on the seam of the branch's form. The bead of legs 3 is certified and sound.
+#[test]
+fn a_chain_that_starts_on_the_support_s_seam_is_proved() {
+    let [main, branch] = branch_on_main(10.0, Vec3::new(1.0, 0.0, 0.0));
+    let mut k = kernel();
+    let (mut part, joints) = spun_tubes(&mut k, &[(main, 0.0), (branch, 0.0)]);
+    assert_eq!(joints.len(), 1);
+    // the joint's start, at its angle about the branch's axis from where the branch's seam
+    // lies (`spun_tubes`' X axis for a tube not turned)
+    let lo = edge::interval(&part, joints[0]).unwrap().min();
+    let curve = edge::curve(&part, joints[0]).unwrap().unwrap();
+    let start = curve.evaluate(&k, lo, 0, true, false).unwrap()[0];
+    let seam = Vec3::new(0.0, 0.0, 1.0).cross(branch.d).unitize().unwrap();
+    let w = start - branch.o;
+    let w = w - branch.d * w.dot(branch.d);
+    let off = det::atan2(w.dot(branch.d.cross(seam)), w.dot(seam)).to_degrees();
+    assert!(
+        off.abs() <= 1e-6,
+        "the joint starts {off} degrees off the seam"
+    );
+    let before = smb(&k, &part);
+    let size = ChamferSize::Distances([3.0; 2]);
+    let mut body = weld_bead_body(&mut k, &mut part, &joints, &[size], 0.0, &[], &[], SQUARE)
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert!(smb(&k, &part) == before, "the tubes changed");
+    assert_sound(&mut k, &mut body, "legs 3 round the tee");
 }
 
 /// A leg is named only where that side's feet are proved at it, by the proof the build runs
@@ -4589,6 +7213,73 @@ mod corners {
         assert!((got - want).abs() < 1e-6 * want, "{got} {want}");
     }
 
+    /// A bead cut at a wall (the 60 degree inside corner above) or carried on to a mitre (round a
+    /// square outside corner) is asked for its toes between the stations too: a notch of the floor
+    /// 0.45 wide, from 3 off the first wall out through the floor's side, lies under the first bead's
+    /// toe (at 5) at x 16.35 to 16.8, between the stations at 29 and 30 32nds of 18 (16.31 and
+    /// 16.88), and past the second bead's reach. Built as without it, the volumes of the tests above
+    /// and below, and told once, at the notch; the whole floor tells of nothing, though the other
+    /// wall stands in the strip of a bead that is cut there.
+    #[test]
+    fn a_notch_under_a_bead_cut_or_mitred_at_a_corner_is_told() {
+        use solidcore::boolean::api_brep::boolean_difference;
+        let l3 = det::powi(L, 3);
+        let t = 60.0_f64.to_radians();
+        let cut = 2.0 * FLAT * WALL - l3 / (3.0 * det::tan(t)) - l3 / (3.0 * det::sin(t));
+        let mitred = 2.0 * FLAT * WALL + l3 / 3.0;
+        for (theta, from, want) in [(60.0, 3.0, cut), (90.0, -26.0, mitred)] {
+            for notched in [false, true] {
+                let mut k = kernel();
+                let mut part = if theta < 90.0 {
+                    inside(&mut k, theta)
+                } else {
+                    outside(&mut k, theta)
+                };
+                if notched {
+                    let at = Point3::new(16.35, from, -5.0);
+                    let notch = create_box(&mut k, at, 0.45, 23.0, 6.0).unwrap();
+                    part = boolean_difference(&mut k, part, notch).unwrap();
+                }
+                let edges = joints(&k, &part, theta, false);
+                let sizes = [ChamferSize::Distances([L; 2]); 2];
+                let (mut body, notices) = bead_body_with_notices(
+                    &mut k,
+                    &mut part,
+                    &edges,
+                    &sizes,
+                    0.0,
+                    &[],
+                    &[],
+                    SQUARE,
+                    OutsideCorner::Mitre,
+                )
+                .unwrap_or_else(|e| panic!("{theta} {notched}: {e:?}"));
+                let got = volume_to(&k, &mut body, 1e-8);
+                assert!((got - want).abs() < 1e-6 * want, "{theta} {got} {want}");
+                let told: Vec<_> = notices
+                    .iter()
+                    .filter(|n| matches!(n, BeadNotice::ToeNotProved { .. }))
+                    .collect();
+                assert_eq!(told.len(), usize::from(notched), "{theta}: {notices:?}");
+                for n in told {
+                    let BeadNotice::ToeNotProved {
+                        joint: 0,
+                        at: Some(p),
+                    } = n
+                    else {
+                        panic!("{theta}: {n:?}");
+                    };
+                    assert!(
+                        (16.35 - 1e-6..=16.8 + 1e-6).contains(&p.x)
+                            && (3.0 - 1e-6..=5.0).contains(&p.y.abs())
+                            && p.z.abs() < 1e-6,
+                        "{theta}: {p:?}"
+                    );
+                }
+            }
+        }
+    }
+
     /// Two flat beads round a square outside corner: their sections along the walls and the
     /// wrap-around, the end section turned a quarter turn about the corner's upright (Pappus: the
     /// triangle's area times its centroid's path, L / 3 from the axis).
@@ -5183,12 +7874,13 @@ mod corners {
     /// Round an outside corner, a wall leaning within the fit tolerance. One wall leans
     /// 0.0012 rad out over its bead: its bead's foot is `L sin` of that, 0.006 mm, off the
     /// floor's normal through the root, within the fit tolerance (0.01 mm): the corner is
-    /// built with no notice and no cut, the part unchanged. With a convex arc of 2.5 the beads
-    /// are refused by the convex gate as they are built: the leaning wall's joint is not the
-    /// planar bead's straight edge between two planes, so the arc is gated
-    /// ([`WeldGap::ConvexNotProved`]) as on any support where its bound is not proved (at
-    /// every sagitta from 0.5 to 2.5 and at a lean of 0.0015 too, swept on the PC, 30 Nov).
-    /// Between square walls a sagitta of 2.5 is built.
+    /// built with no notice and no cut, the part unchanged. Both walls are planes (the sweep
+    /// makes the wall along x, whose lines are oblique to it, its exact plane, #31191), so
+    /// each joint is the planar bead's straight edge between two planes, whose convex arc is
+    /// not gated: a convex arc of 2.5 is built as between square walls, sound. With the wall
+    /// along x written as a flat B-spline surface its joint is not that edge, and the arc is
+    /// held to the overhang bound, at two 45-degree toes `(5 sqrt 2 / 2) tan 22.5` = 1.4645:
+    /// 2.5 is refused with that size, less the ten-thousandth the proof stops within.
     #[test]
     fn a_wall_leaning_within_the_fit_tolerance_builds_flat_round_an_outside_corner() {
         let sizes = [ChamferSize::Distances([L; 2]); 2];
@@ -5206,11 +7898,20 @@ mod corners {
             panic!("the flat beads round the leaning wall: {e:?}");
         }
         assert!(smb(&k, &part) == before, "the part changed");
+        // sound, the part unchanged
+        let (_, notices) = beads_sized(&mut k, &mut part, &edges, &sizes, 2.5);
+        assert!(notices.is_empty(), "{notices:?}");
+        let mut k = kernel();
+        let mut part = outside_leaning_spline_wall(&mut k, 0.0012, 0.0);
+        let edges = joints(&k, &part, 90.0, false);
+        let before = smb(&k, &part);
         let err = weld_bead_body(&mut k, &mut part, &edges, &sizes, 2.5, &[], &[], SQUARE)
             .err()
-            .unwrap_or_else(|| panic!("the convex beads round the leaning wall were built"));
+            .unwrap_or_else(|| panic!("the convex beads beside the B-spline wall were built"));
         assert!(smb(&k, &part) == before, "the part changed");
-        assert_not_built(&err, WeldGap::ConvexNotProved);
+        assert_eq!(err.kind(), ErrorKind::FilletTooLarge, "{err:?}");
+        let fit = err.fit().unwrap().size;
+        assert!(fit < 1.46447 && fit > 1.46447 * (1.0 - 3e-4), "{fit}");
     }
 
     /// [`outside_leaning`] with the upright wall's outer face (the plane `y = 0`, whatever
@@ -5567,13 +8268,18 @@ mod corners {
         clear_of(&k, &body, &|p, e| in_rod(p, -8.0, e) || in_rod(p, 8.0, e));
     }
 
-    /// T29: a rod's bead no longer than the bound on its part behind the gusset's wall (only
-    /// the piece of the foot up to the seam named, 5.2 mm, against `lead / sin` = 6.9 mm at
-    /// legs 6) is refused naming the corner, the part unchanged. The bound is a plane's: the
-    /// cut at the gusset would leave some of this bead (its outer toe near the seam lies in
-    /// front of the gusset), so this refusal is conservative, not a body that vanished.
+    /// A rod's bead no longer than the bound on its part behind the gusset's wall (only the
+    /// piece of the foot up to the seam named, 5.2 mm, against `lead / sin` = 6.9 mm at legs 6)
+    /// is cut at the gusset and keeps the rest: its root runs out from the corner in front of the
+    /// gusset, 5 mm in front at the seam. One sound body, the part unchanged, the weld clear of
+    /// it. Both beads are heights over the floor, `1 + y` along the gusset (`-1 <= y <= 5`,
+    /// `8.66 <= x <= 30`, outside the rod) and `16 - r` round the rod (`10 <= r <= 16`, 0 to 30
+    /// degrees, `y <= 5`); the larger of the two summed over the floor, on a grid of 0.7 um,
+    /// gives 391.417 mm3. A bead that keeps nothing is refused (`keeps_material`'s unit test in
+    /// `weld_bead`), as is a run that reaches a gap
+    /// ([`a_rod_s_bead_whose_run_has_a_gap_before_the_seam_is_refused_at_the_corner`]).
     #[test]
-    fn a_rod_s_bead_no_longer_than_its_part_behind_the_gusset_is_refused_at_the_corner() {
+    fn a_rod_s_bead_no_longer_than_its_part_behind_the_gusset_keeps_what_the_cut_leaves() {
         let mut k = kernel();
         let mut part = rod_and_gusset_as_one(&mut k);
         let c = near_corner();
@@ -5582,8 +8288,15 @@ mod corners {
             pick_at(&k, &part, on_rod(det::atan2(GAP, c.x) - 0.4)),
         ];
         let sizes = [ChamferSize::Distances([6.0; 2]); 2];
-        let err = refused_at_a_vertex(&mut k, &mut part, &edges, &sizes, SQUARE);
-        assert_not_built(&err, WeldGap::BeadsMeetAtVertex);
+        let before = smb(&k, &part);
+        let mut body =
+            weld_bead_body(&mut k, &mut part, &edges, &sizes, 0.0, &[], &[], SQUARE).unwrap();
+        assert!(smb(&k, &part) == before, "the part changed");
+        let checked = check_brep(&mut k, &mut body, CheckLevel::Level2).unwrap();
+        assert_eq!(checked.failures().count(), 0, "{checked:?}");
+        clear_of(&k, &body, &in_rod_or_gusset);
+        let got = volume_to(&k, &mut body, 1e-5);
+        assert!((got - 391.417).abs() < 1e-3 * 391.417, "{got}");
     }
 
     /// #26921 review: the rod's bead in the corner is cut on into the next piece of the foot
@@ -7241,6 +9954,133 @@ mod among {
                 assert!(v > 0.0, "h {h}");
             }
         }
+    }
+
+    /// The four joints of [`l_joints`], the faces along the L's second arm (`x = 0`) named floor
+    /// first where `floor_first` (so the plate's top takes those beads' first half), the sheet's
+    /// face first otherwise, as [`l_joints`] names them all.
+    fn l_joints_ordered(k: &Kernel, parts: &[Brep], floor_first: bool) -> Vec<BeadJoint> {
+        let mut joints = l_joints(k, parts);
+        if floor_first {
+            for (i, j) in joints.iter_mut().enumerate() {
+                if let (1 | 3, BeadJoint::Faces { bodies, faces, .. }) = (i, j) {
+                    bodies.reverse();
+                    faces.reverse();
+                }
+            }
+        }
+        joints
+    }
+
+    /// Whether `p` lies in `b`'s material.
+    fn inside_of(k: &Kernel, b: &Brep, p: Point3) -> bool {
+        use solidcore::query::brep::BrepClassifier;
+        let c = BrepClassifier::of_brep(b)
+            .point_3d_classify(k, p, 1e-6, false)
+            .unwrap();
+        match c.object() {
+            Some(EntityRef::Region(r)) => b.region(r).unwrap().is_void() == 0,
+            _ => false,
+        }
+    }
+
+    /// Probes of the L's beads of two halves: in the section at `(x, y, 0)` on the plate whose
+    /// floor's toe lies along `out` (a unit vector on the plate, away from the sheet), the wall's
+    /// half's middle `off_wall` and the floor's half's middle `off_floor` out from their chords
+    /// (toward the bead's outside, the legs `L`).
+    fn l_probes(at: [f64; 2], out: [f64; 2], off_wall: f64, off_floor: f64) -> [Point3; 2] {
+        let n = 0.5_f64.sqrt();
+        let point = |along: f64, up: f64, off: f64| {
+            Point3::new(
+                at[0] + out[0] * (along + off * n),
+                at[1] + out[1] * (along + off * n),
+                up + off * n,
+            )
+        };
+        [
+            point(L / 4.0, 3.0 * L / 4.0, off_wall),
+            point(3.0 * L / 4.0, L / 4.0, off_floor),
+        ]
+    }
+
+    /// Beads of two halves (`BeadFace::Halves`) on the L of sheets welded on both sides: the
+    /// outside pair mitred at the corner, each half on its own face. Every joint names the
+    /// sheet's face first, so every bead's first half (convex 0.5) is on the sheet and its second
+    /// (concave, 0.3) on the plate. Sound; at the middle of each arm on both sides, and in each
+    /// outside bead's part carried past the corner (in its own cell), the sheet's half bulges
+    /// (a point 0.25 out from its chord is in the bead) and the plate's dips (its chord's middle
+    /// is not).
+    #[test]
+    fn an_l_of_sheets_welded_with_two_halves_mitres_each_half_on_its_own_face() {
+        let mut k = kernel();
+        let mut parts = l_of_sheets(&mut k);
+        let joints = l_joints_ordered(&k, &parts, false);
+        let sizes = vec![ChamferSize::Distances([L; 2]); joints.len()];
+        let mut refs: Vec<&mut Brep> = parts.iter_mut().collect();
+        let face = BeadFace::Halves([0.5, -0.3]);
+        let mut body = beads_among(&mut k, &mut refs, &joints, &sizes, face, &[], SQUARE)
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        assert_sound(&mut k, &mut body, "the L welded with two halves");
+        // each section: where it lies and the way its floor's toe lies
+        for (at, out) in [
+            ([-12.0, 0.0], [0.0, -1.0]),
+            ([-12.0, 0.0], [0.0, 1.0]),
+            ([0.0, 12.0], [1.0, 0.0]),
+            ([0.0, 12.0], [-1.0, 0.0]),
+            // the outside pair past the corner, each in its own cell
+            ([1.0, 0.0], [0.0, -1.0]),
+            ([0.0, -1.0], [1.0, 0.0]),
+        ] {
+            let [wall, floor] = l_probes(at, out, 0.25, 0.0);
+            assert!(
+                inside_of(&k, &body, wall),
+                "{at:?} {out:?}: the sheet's half"
+            );
+            assert!(
+                !inside_of(&k, &body, floor),
+                "{at:?} {out:?}: the plate's half"
+            );
+        }
+    }
+
+    /// The L of two halves with the second arm's faces named floor first: the halves are each
+    /// their own face's, so at the mitre the outside pair have different halves on the plate.
+    /// Two equal halves agree on every face and the corner builds (sound, both halves bulging on
+    /// every bead); two that differ are refused, naming the halves
+    /// ([`WeldGap::HalvesDifferAtCorner`]), not as a corner not built.
+    #[test]
+    fn an_l_of_sheets_with_faces_named_in_other_orders_mitres_only_halves_that_agree() {
+        let mut k = kernel();
+        let mut parts = l_of_sheets(&mut k);
+        let joints = l_joints_ordered(&k, &parts, true);
+        let sizes = vec![ChamferSize::Distances([L; 2]); joints.len()];
+        let mut refs: Vec<&mut Brep> = parts.iter_mut().collect();
+        let same = BeadFace::Halves([0.4, 0.4]);
+        let mut body = beads_among(&mut k, &mut refs, &joints, &sizes, same, &[], SQUARE)
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        assert_sound(&mut k, &mut body, "the L welded with two equal halves");
+        for (at, out) in [
+            ([-12.0, 0.0], [0.0, -1.0]),
+            ([0.0, 12.0], [1.0, 0.0]),
+            ([1.0, 0.0], [0.0, -1.0]),
+            ([0.0, -1.0], [1.0, 0.0]),
+        ] {
+            for p in l_probes(at, out, 0.2, 0.2) {
+                assert!(inside_of(&k, &body, p), "{at:?} {out:?}: {p:?}");
+            }
+        }
+        let differ = BeadFace::Halves([0.5, -0.3]);
+        let got = beads_among(&mut k, &mut refs, &joints, &sizes, differ, &[], SQUARE);
+        let Err(e) = got else {
+            panic!("halves that differ on the plate were mitred")
+        };
+        assert!(
+            matches!(
+                e.blend_failure(),
+                Some(BlendFailure::WeldNotBuilt(WeldGap::HalvesDifferAtCorner))
+            ),
+            "{e:?}"
+        );
     }
 
     /// `p` turned 37 degrees about `(1, 2, 3)` and moved by `(10, -20, 5)`, and the matrix that

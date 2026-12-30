@@ -18,6 +18,7 @@ fn cube_mesh(s: f64) -> Mesh {
         display_only_edges: false,
         seams: vec![],
         smooth_edges: vec![],
+        tangent_edges: vec![],
         sharp_edges: vec![],
         edge_faces: vec![],
     }
@@ -94,6 +95,7 @@ fn display_edge_masks_keep_identity_and_break_only_certified_sharp_patches() {
     let stored = serde_json::to_value(&mesh).unwrap();
     assert_eq!(mesh.surface_patch(0), vec![0, 1, 2]);
     mesh.smooth_edges = vec![true, false];
+    mesh.tangent_edges = vec![false, true];
     assert_eq!(mesh.surface_patch(0), vec![0, 1, 2]);
     assert!(!mesh.shaded_edge_visible(0));
     mesh.smooth_edges[0] = false;
@@ -111,6 +113,7 @@ fn display_edge_masks_keep_identity_and_break_only_certified_sharp_patches() {
     assert_eq!(serde_json::to_value(&mesh).unwrap(), stored);
     let reopened: Mesh = serde_json::from_value(stored).unwrap();
     assert!(reopened.smooth_edges.is_empty() && reopened.sharp_edges.is_empty());
+    assert!(reopened.tangent_edges.is_empty());
     assert!(Mesh::default().shaded_edge_visible(0));
 }
 
@@ -120,6 +123,57 @@ fn cube_measure() {
     assert!((m.volume - 8.0).abs() < 1e-12);
     assert!((m.area - 24.0).abs() < 1e-12);
     assert!(m.centroid.dist(Vec3::new(1.0, 1.0, 1.0)) < 1e-12);
+}
+
+/// A part far from the origin (an imported scan or site model) measures as it does at the origin:
+/// a 10 mm cube 1 km away holds 1000 mm³ with its centre 5 mm in from each corner.
+#[test]
+fn cube_measure_far_from_the_origin() {
+    for far in [1.0e5, 1.0e6, 1.0e7] {
+        let corner = Vec3::new(far + 0.37, 0.7 * far + 0.11, 0.3 * far + 0.53);
+        let mut cube = cube_mesh(10.0);
+        let mut turned = cube.positions.clone();
+        // Turned about z, so the corners are not whole numbers that multiply exactly.
+        let (sin, cos) = (0.6, 0.8);
+        for p in &mut turned {
+            *p = corner + Vec3::new(cos * p.x - sin * p.y, sin * p.x + cos * p.y, p.z);
+        }
+        cube.positions = turned;
+        let m = cube.measure();
+        assert!((m.volume - 1000.0).abs() < 1e-6, "{far}: volume {}", m.volume);
+        assert!((m.area - 600.0).abs() < 1e-6, "{far}: area {}", m.area);
+        let centre = corner + Vec3::new(cos * 5.0 - sin * 5.0, sin * 5.0 + cos * 5.0, 5.0);
+        assert!(m.centroid.dist(centre) < 1e-6, "{far}: centroid {:?}, expected {centre:?}", m.centroid);
+    }
+}
+
+/// A closed mesh is measured from one of its triangles' corners, not from its first position: a
+/// position no triangle uses, 1e9 mm away, leaves a 10 mm cube's 1000 mm³ and centre as they are.
+#[test]
+fn cube_measure_ignores_an_unused_far_position() {
+    let mut cube = cube_mesh(10.0);
+    cube.positions.insert(0, Vec3::new(1.0e9, 1.0e9, 1.0e9));
+    cube.normals.insert(0, Vec3::Z);
+    for t in &mut cube.triangles {
+        *t = t.map(|i| i + 1);
+    }
+    let m = cube.measure();
+    assert!((m.volume - 1000.0).abs() < 1e-9, "volume {}", m.volume);
+    assert!(m.centroid.dist(Vec3::new(5.0, 5.0, 5.0)) < 1e-9, "centroid {:?}", m.centroid);
+}
+
+/// An open mesh bounds no volume of its own: it is measured from the coordinate origin as it
+/// always was, so a 10 mm square at z = 10 facing down still measures inside out (the cone to the
+/// origin, -1000/3 mm³), and a bill of materials leaves its mass unknown.
+#[test]
+fn an_open_mesh_is_measured_from_the_origin() {
+    let mut square = cube_mesh(10.0);
+    square.positions = [[0., 0.], [0., 10.], [10., 10.], [10., 0.]].iter().map(|[x, y]| Vec3::new(*x, *y, 10.0)).collect();
+    square.normals = vec![Vec3::new(0.0, 0.0, -1.0); 4];
+    square.triangles = vec![[0, 1, 2], [0, 2, 3]];
+    square.tri_face = vec![0; 2];
+    let m = square.measure();
+    assert!((m.volume + 1000.0 / 3.0).abs() < 1e-9, "volume {}", m.volume);
 }
 
 #[test]
@@ -777,8 +831,10 @@ fn surface_patch_matches_reference_across_seams_sharp_multiface_and_disconnected
     assert_eq!(m.surface_patch(15), vec![14, 15]);
     assert_eq!(m.surface_patch(99), vec![99]);
 
+    let patches = m.surface_patches();
     for f in (0..=16).chain([99]) {
         assert_eq!(m.surface_patch(f), reference_surface_patch(&m, f), "full seams face {f}");
+        assert_eq!(patches.patch(f), reference_surface_patch(&m, f), "links read once, face {f}");
     }
 
     // Shorter `seams` than `edge_faces` and longer `seams` than `edge_faces`.
@@ -795,6 +851,23 @@ fn surface_patch_matches_reference_across_seams_sharp_multiface_and_disconnected
     m.seams.clear();
     for f in [0, 4, 12, 99] {
         assert_eq!(m.surface_patch(f), reference_surface_patch(&m, f), "empty seams face {f}");
+    }
+}
+
+/// #7961: each piece of a thread's crest is told from a piece of a circle's rim by its own
+/// points. Selecting the crest asks it of every piece, and each answer walked the whole chain,
+/// which reads the whole mesh first.
+#[test]
+fn a_helix_piece_is_told_from_a_rim_without_its_chain() {
+    let m = helix(300);
+    let before = crate::mesh::CHAIN_CANDIDATES.with(std::cell::Cell::get);
+    for e in 0..300 {
+        assert_eq!(m.circular_rim(e), vec![e], "piece {e}");
+    }
+    let looked = crate::mesh::CHAIN_CANDIDATES.with(std::cell::Cell::get) - before;
+    assert_eq!(looked, 0, "no chain was walked");
+    for e in [0, 150, 299] {
+        assert_eq!(m.circular_rim(e), reference_circular_rim(&m, e), "parity of piece {e}");
     }
 }
 

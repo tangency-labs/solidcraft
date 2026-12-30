@@ -183,6 +183,66 @@ fn quarter_ellipse_nurbs(radius_x: f64, radius_y: f64) -> eval::Curve {
 }
 
 #[test]
+fn large_sketch_ellipse_has_certified_path_stations() {
+    let k = Kernel::default();
+    let tol = Tolerances::of_model(&k);
+    let w = std::f64::consts::FRAC_1_SQRT_2;
+    for (a, b) in [(10_000.0, 5_000.0), (4_000.0, 4_000.0), (4_000.0, 2_000.0)] {
+        // A sketch represents an ellipse by four rational quadratic quarter arcs.
+        let axes = [[a, 0.0], [0.0, b], [-a, 0.0], [0.0, -b], [a, 0.0]];
+        let arcs = axes.windows(2).map(|ends| {
+            let ([x0, y0], [x1, y1]) = (ends[0], ends[1]);
+            eval::Curve::RationalSpline {
+                knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                homogeneous: vec![
+                    [x0, y0, 0.0, 1.0],
+                    [(x0 + x1) * w, (y0 + y1) * w, 0.0, w],
+                    [x1, y1, 0.0, 1.0],
+                ],
+            }
+        });
+        let arcs: Vec<_> = arcs.collect();
+        let path: Vec<_> = arcs.iter().map(|arc| (arc, [0.0, 1.0])).collect();
+        // Reflection makes all four quarters equally long. At half length the ellipse
+        // reaches its opposite vertex, travelling down. The circle also has linear angle.
+        let mut stations = vec![(0.5, Point3::new(-a, 0.0, 0.0), -Vec3::Y, 0.0)];
+        if a == b {
+            stations.push((
+                0.125,
+                Point3::new(a * w, a * w, 0.0),
+                Vec3::new(-w, w, 0.0),
+                0.0,
+            ));
+        } else if a == 4_000.0 {
+            // Reflect the 0.1 station across X. Independently integrate the analytic
+            // speed b * sqrt(1 + 3 sin² θ) and solve for 0.4 of its quarter length.
+            // Composite Simpson with 8192 panels on [0, π/2] and |f''''| < 273 b
+            // bounds the integration error below 1e-11 mm. Allow 1e-9 mm for rounding.
+            stations.push((
+                0.9,
+                Point3::new(2822.734355209418, -1417.0542297245076, 0.0),
+                Vec3::new(0.8951445319035723, 0.4457760278470955, 0.0),
+                1e-9,
+            ));
+        }
+        for (fraction, point, tangent, reference_error) in stations {
+            let along = point_at_fraction_of_chain(&k, &path, fraction, &tol)
+                .unwrap_or_else(|e| panic!("ellipse {a} x {b}, fraction {fraction}: {e}"));
+            let distance = along.bound + reference_error;
+            assert!((along.point - point).length() <= distance, "{along:?}");
+            assert!(along.bound <= tol.linear, "{along:?}");
+            // The maximum curvature is a/b², so the tangent rotates by at most
+            // that times the length error. Allow rounding of the test's unit vector.
+            let tangent_bound = a / (b * b) * distance + gamma(32);
+            assert!(
+                (along.tangent - tangent).length() <= tangent_bound,
+                "{along:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn a_rational_ellipse_is_not_circular() {
     let refusal = circle_of(&quarter_ellipse_nurbs(5.0, 3.0))
         .err()
@@ -271,9 +331,11 @@ fn the_middle_of_a_symmetric_bezier() -> Result<()> {
     assert!((along.tangent - Vec3::new(1.0, 0.0, 0.0)).length() < 1e-6);
 
     // A tolerance finer than the certified length can be (its brackets are no narrower than
-    // their pieces' rounding, summed) is refused with the floor, not estimated.
+    // their pieces' rounding, summed) is refused with the floor, not estimated. Simpson's rule
+    // brackets this cubic to a half-width of 2.0e-10 (measured), so 1e-9 is reached; the
+    // floor, 1.9e-10, is still about twice 1e-10.
     let fine = Tolerances {
-        linear: 1e-9,
+        linear: 1e-10,
         reach: tol.reach,
     };
     let refused = point_at_fraction(&k, &edge, [0.0, 1.0], 0.5, &fine).err();
@@ -655,8 +717,10 @@ fn a_chain_too_short_or_too_fine_is_refused_by_variant() -> Result<()> {
         [30.0, 10.0, 0.0],
         [40.0, 0.0, 0.0],
     ]);
+    // (the cubic's half-width is 2.0e-10 under Simpson's rule, measured: 1.75 times it is
+    // 3.5e-10, past 1e-10 but inside 1e-9)
     let fine = Tolerances {
-        linear: 1e-9,
+        linear: 1e-10,
         reach: model.reach,
     };
     // the precondition, read off the brackets the chain asks for: the cubic's own half-width
@@ -686,4 +750,59 @@ fn an_empty_chain_is_invalid_input() {
     let tol = Tolerances::of_model(&k);
     let err = point_at_fraction_of_chain(&k, &[], 0.5, &tol).err();
     assert_eq!(err.map(|e| e.kind()), Some(ErrorKind::InvalidInput));
+}
+
+/// The edge from (0, 0, 0) to (4, 0, 0) beside (7, 0.5, 0): its line passes 0.5 away, and the
+/// point lies 3 past the end, whose distance is the root of 9.25. Beside (1, 0.5, 0) it is 0 past.
+#[test]
+fn a_line_runs_beside_a_point_past_its_end() -> Result<()> {
+    let k = Kernel::default();
+    let tol = Tolerances::of_model(&k);
+    let edge = eval::Curve::Line {
+        start: [0.0, 0.0, 0.0],
+        end: [4.0, 0.0, 0.0],
+    };
+    let far = beside(&edge, Point3::new(7.0, 0.5, 0.0), 9.25_f64.sqrt(), &tol)?;
+    let far = far.expect("a line");
+    assert_eq!(far.tangent, Vec3::new(1.0, 0.0, 0.0));
+    assert!((far.across - 0.5).abs() < 1e-14 && (far.past - 3.0).abs() < 1e-12);
+    let on = beside(&edge, Point3::new(1.0, 0.5, 0.0), 0.5, &tol)?.expect("a line");
+    assert!((on.across - 0.5).abs() < 1e-14 && on.past < 1e-6);
+    Ok(())
+}
+
+/// The circle of radius 5 about the Z axis at height 10, beside (0, 6, 10): 1 across, running
+/// along X there. Its quarter from (5, 0, 10) to (0, 5, 10) left out, the other end of the piece
+/// at (-5, 0, 10) is the root of 61 away: past the end. On the axis no direction is meant.
+#[test]
+fn a_circle_runs_beside_a_point_past_its_end() -> Result<()> {
+    let k = Kernel::default();
+    let tol = Tolerances::of_model(&k);
+    let edge = eval::Curve::Circle {
+        frame: frame([0.0, 0.0, 10.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+        radius: 5.0,
+    };
+    let at = Point3::new(0.0, 6.0, 10.0);
+    let near = beside(&edge, at, 1.0, &tol)?.expect("a circle");
+    assert!((near.tangent - Vec3::new(-1.0, 0.0, 0.0)).length() < 1e-14);
+    assert!((near.across - 1.0).abs() < 1e-14 && near.past < 1e-6);
+    let far = beside(&edge, at, 61.0_f64.sqrt(), &tol)?.expect("a circle");
+    assert!((far.past - 60.0_f64.sqrt()).abs() < 1e-12);
+    let axis = beside(&edge, Point3::new(0.0, 0.0, 10.0), 5.0, &tol)?;
+    assert_eq!(axis, None);
+    Ok(())
+}
+
+#[test]
+fn a_bent_spline_is_no_line_or_circle_beside_a_point() -> Result<()> {
+    let k = Kernel::default();
+    let tol = Tolerances::of_model(&k);
+    let bent = cubic(vec![
+        [0.0, 0.0, 0.0],
+        [1.0, 2.0, 0.0],
+        [3.0, 2.0, 0.0],
+        [4.0, 0.0, 0.0],
+    ]);
+    assert_eq!(beside(&bent, Point3::new(2.0, 3.0, 0.0), 1.5, &tol)?, None);
+    Ok(())
 }

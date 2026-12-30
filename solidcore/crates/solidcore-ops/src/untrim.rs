@@ -1,30 +1,38 @@
 //! Untrim: a face restored towards its surface. The holes asked for are taken away
 //! (`SmFace::DeleteInnerLoop`, on a copy where they are lamina); with `outer`, the outer boundary
 //! goes back to a box of the surface's parameters (a free-form surface's own, an analytic one's
-//! the box of the face's outer loop, the union of the kernel's boxes of its trims), and the holes
+//! the box of the face's outer loop, the union of the kernel's boxes of its trims; asked
+//! [`Outer::Full`], a cylinder, cone, sphere or torus grown past that box to its full turn, and to its
+//! poles, wherever it closes: the kernel's [`closed_whole`]), and the holes
 //! kept are rebuilt in that face from their own edges' curves and intervals (closing a loop splits
 //! off the face inside it, which is deleted). The new face and the rebuilt edges carry the
 //! attributes of the face and edges they stand for.
+//!
+//! A hole can be the last opening of its shell. The space inside is then a region of its own, as
+//! empty as it was ([`part_enclosed_space`]): the sheet closes, and stays a sheet.
 //!
 //! The face and the holes are record indices ([`Order`]): a hole is named by any record edge of
 //! its loop. Which face or hole a pick means is the application's. Ops sequences the kernel's
 //! calls and compares what they return; it computes nothing.
 
 use solidcore::curve::curve::Curve;
+use solidcore::error::native_failure;
 use solidcore::geom::extent1d::Extent1d;
 use solidcore::geom::tol::USE_DEFAULT;
 use solidcore::geom::vector3d::Point3;
 use solidcore::kernel::Kernel;
 use solidcore::nurbs::b_spline_surface_n_lib::p2::OrientType;
-use solidcore::surface::surface::SurfaceKind;
+use solidcore::surface::surface::{Surface, SurfaceKind};
+use solidcore::topology::brep::p1::regions;
 use solidcore::topology::brep::p2::{copy_source_ref, CopyNotifyState};
 use solidcore::topology::brep::p3::{
     brep_copy_mapped, delete_face, new_brep, with_kernel_callbacks, DeleteFaceOptions,
 };
 use solidcore::topology::brep::p5::{make_edge_in_face, EdgeInFace};
+use solidcore::topology::brep::p6::test_closure_split_region;
 use solidcore::topology::brep::p7::copy_faces_from;
 use solidcore::topology::brep::p9::make_vertex_loop;
-use solidcore::topology::brep::sheet::face_on;
+use solidcore::topology::brep::sheet::{closed_whole, face_on};
 use solidcore::topology::edgeuse::p1 as eu_p1;
 use solidcore::topology::face::{p1 as face_p1, p2 as face_p2};
 use solidcore::topology::loopuse::{loop_edges, loop_loopuses, loop_uv_span, notify_ref};
@@ -46,6 +54,48 @@ pub enum Holes<'a> {
     All,
     /// The inner loop each record edge (an index into the body's [`Order`]) lies on.
     Along(&'a [usize]),
+}
+
+/// What [`untrim_face`] does with the face's outer boundary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outer {
+    /// Kept as it is.
+    Kept,
+    /// Back on the surface's parameter box: a free-form surface's own, an analytic one's the
+    /// box of the face's span.
+    Span,
+    /// As [`Outer::Span`], a cylinder, cone, sphere or torus grown past the face's span in each direction where it closes (a full turn) or ends
+    /// at points on both sides (a sphere's poles), the kernel's [`closed_whole`]; a direction
+    /// that does neither (a cylinder's height) keeps the span, and a surface of any other kind is
+    /// as [`Outer::Span`] has it.
+    Full,
+}
+
+impl From<bool> for Outer {
+    /// `true`: [`Outer::Span`] (what `outer` asked before [`Outer::Full`]); `false`:
+    /// [`Outer::Kept`].
+    fn from(outer: bool) -> Self {
+        if outer {
+            Self::Span
+        } else {
+            Self::Kept
+        }
+    }
+}
+
+/// The refusal of [`Outer::Full`] where the kernel cannot grow the face's surface past its span
+/// ([`closed_whole`] fails other than by a defect or a stop): `outer: true` still restores the
+/// span.
+pub const NOT_GROWN: &str =
+    "growing this face's surface to its full turn (outer: true restores its span)";
+
+/// [`closed_whole`]'s answer `r` for [`Outer::Full`]: the surface grown (or `None`, nothing
+/// grows), or, where the kernel cannot grow it, the refusal [`NOT_GROWN`] naming why; a defect
+/// of the port or a stop (`native_failure`'s) passes as the kernel's error.
+fn grown_or_refused(
+    r: solidcore::error::Result<Option<Surface>>,
+) -> solidcore::error::Result<std::result::Result<Option<Surface>, Error>> {
+    Ok(native_failure(r)?.ok_or(Error::Unsupported(NOT_GROWN)))
 }
 
 /// A rebuilt hole that did not close as one loop round one disc.
@@ -214,10 +264,44 @@ fn rebuild_hole(
     done
 }
 
+/// Where taking holes out of `f` left its shell with no open edge, the space the shell now
+/// encloses made a region of its own (the kernel's [`test_closure_split_region`], as a stitch's
+/// last glue makes it): a closed shell stands between two regions. Both keep what their space
+/// was before, void or material, so a sheet that closes stays a sheet, with nothing inside
+/// (tangency-labs/solidcraft#41746). A shell still open is left as it is.
+fn part_enclosed_space(k: &mut Kernel, b: &mut Brep, f: FaceId) -> solidcore::Result<()> {
+    let ([Some(beside), Some(across)], (Some(side), _)) =
+        (face_p2::face_side_regions(b, f)?, face_p2::faceuses(b, f)?)
+    else {
+        return Ok(());
+    };
+    if beside != across {
+        return Ok(());
+    }
+    let mut was = Vec::new();
+    for r in regions(b, None)? {
+        was.push((r, b.region(r)?.is_void()));
+    }
+    let void = b.region(beside)?.is_void();
+    let split = with_kernel_callbacks(k, b, |k, b, env| {
+        test_closure_split_region(k, b, &mut Marks::default(), env, true, side)
+    })?;
+    if split.1.is_none() {
+        return Ok(());
+    }
+    // the split takes the space inside for a solid's
+    for r in regions(b, None)? {
+        let kept = was.iter().find(|(old, _)| *old == r).map_or(void, |w| w.1);
+        b.region_mut(r)?.set_is_void(kept);
+    }
+    Ok(())
+}
+
 /// Record face `face` of `body` (an index into `order`) restored towards its surface: the holes
-/// `holes` names taken away and, with `outer`, its outer boundary back on its surface's
-/// parameter box (a free-form surface's own, an analytic one's the box of the face's outer
-/// loop). The face alone in a body of its own, or with `in_place` the whole body with it
+/// `holes` names taken away and its outer boundary as `outer` says ([`Outer`]: kept, back on
+/// its surface's parameter box, a free-form surface's own, an analytic one's the box of the
+/// face's outer loop, or with a cylinder, cone, sphere or torus grown to its full turn and poles where it
+/// closes). The face alone in a body of its own, or with `in_place` the whole body with it
 /// replaced. The new face and its rebuilt edges carry the attributes of those they stand for;
 /// the face faces the way it did. `body` is unchanged.
 ///
@@ -234,14 +318,15 @@ pub fn untrim_face(
     order: &Order,
     face: usize,
     holes: Holes<'_>,
-    outer: bool,
+    outer: impl Into<Outer>,
     in_place: bool,
 ) -> Result<Body> {
+    let outer = outer.into();
     let src = *order.faces.get(face).ok_or(Error::Argument)?;
     let along: Option<Vec<EdgeId>> = match holes {
         Holes::All => None,
         Holes::Along(edges) => {
-            if edges.is_empty() && !outer {
+            if edges.is_empty() && outer == Outer::Kept {
                 return Err(Error::Argument);
             }
             let mut out = Vec::new();
@@ -357,12 +442,16 @@ pub fn untrim_face(
             .iter()
             .filter_map(|&i| inner.get(i).copied())
             .collect();
-        if !outer {
+        if outer == Outer::Kept {
             for &l in &removed {
                 // a hole whose edges another face of the body uses is no hole of a sheet
                 if face_p1::delete_inner_loop_with_kernel_callbacks(k, &mut w, f, l).is_err() {
                     return Ok(Err(Error::Unsupported("a hole another face uses")));
                 }
+            }
+            w.refresh_cached_topology();
+            if let Err(e) = part_enclosed_space(k, &mut w, f) {
+                return Ok(Err(status(e)));
             }
             w.refresh_cached_topology();
             return Ok(Ok(w));
@@ -372,13 +461,29 @@ pub fn untrim_face(
         let Some(surf) = face_p2::surface(&w, f)?.cloned() else {
             return Ok(Err(Error::Unsupported("a face with no surface")));
         };
-        let bx = if matches!(surf.kind(), SurfaceKind::BSpline(_)) {
+        let span = if matches!(surf.kind(), SurfaceKind::BSpline(_)) {
             surf.natural_uv_domain_with_nurb(k)?
         } else {
             match loop_uv_span(k, &mut w, outer_loop)? {
                 Some(s) => s,
                 None => return Ok(Err(Error::Unsupported("an outer loop with no box"))),
             }
+        };
+        // asked the full boundary, a cylinder, cone, sphere or torus grown where it closes: the face on
+        // the whole of the grown surface; else a copy of the surface over the span
+        let whole = match outer {
+            Outer::Full => match grown_or_refused(closed_whole(k, &surf, &span, w.tolerance()))? {
+                Ok(grown) => grown,
+                Err(refused) => return Ok(Err(refused)),
+            },
+            Outer::Kept | Outer::Span => None,
+        };
+        let (copy, bx) = match whole {
+            Some(grown) => {
+                let bx = grown.natural_uv_domain_with_nurb(k)?;
+                (grown, bx)
+            }
+            None => (surf.copy(k)?, span),
         };
         let mut kept = Vec::new();
         for &l in inner {
@@ -390,7 +495,6 @@ pub fn untrim_face(
                 None => return Ok(Err(Error::Unsupported("a hole edge with no curve"))),
             }
         }
-        let copy = surf.copy(k)?;
         let was = upward(&w, f)?;
         let mut r = if in_place {
             None
@@ -399,11 +503,7 @@ pub fn untrim_face(
             r.set_tolerance(w.tolerance());
             Some(r)
         };
-        let made = face_on(k, r.as_mut().unwrap_or(&mut w), copy, &bx);
-        let mut nf = match made {
-            Ok(nf) => nf,
-            Err(e) => return Ok(Err(status(e))),
-        };
+        let mut nf = face_on(k, r.as_mut().unwrap_or(&mut w), copy, &bx)?;
         for hole in &kept {
             let done = match r.as_mut() {
                 Some(r) => rebuild_hole(k, Some(&w), r, &mut nf, hole)?,

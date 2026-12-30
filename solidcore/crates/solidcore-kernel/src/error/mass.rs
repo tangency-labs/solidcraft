@@ -156,6 +156,8 @@ impl MassFailure {
 }
 
 impl core::fmt::Display for MassFailure {
+    #[cold]
+    #[inline(never)]
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Defect { why } => write!(f, "{}: {why}", ErrorKind::StageFailed),
@@ -189,7 +191,9 @@ impl crate::SolidError {
     /// `failure`.
     #[must_use]
     #[track_caller]
-    pub(crate) fn mass(operation: &'static str, failure: MassFailure) -> Self {
+    #[cold]
+    #[inline(never)]
+    pub fn mass(operation: &'static str, failure: MassFailure) -> Self {
         Failure::new(operation, failure).into_error()
     }
 

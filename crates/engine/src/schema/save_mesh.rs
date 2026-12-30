@@ -9,11 +9,11 @@
 //! `path` is the one key the handler refuses when it is left out: it is optional in the type, so the
 //! handler keeps its message, and required in the schema.
 //!
-//! Two keys are read only in some cases, and the contract reads them in the same cases: `ascii`
-//! only when `format` is `stl` (in any case), and `single_instance` only when `slicer` is text. A
-//! value of the wrong type that the handler reads as if the key were left out (`ascii: "yes"` next
-//! to `format: "stl"`, a number for `slicer`) is refused by the contract, as schemas.md has it: that
-//! difference is what warn and strict report.
+//! Two keys are type-checked only in some cases: `ascii` only when `format` is `stl` (in any
+//! case; the handler also takes `ascii: true` for an STL named by `path` alone), and
+//! `single_instance` only when `slicer` is text. A value of the wrong type that the handler reads
+//! as if the key were left out (`ascii: "yes"` next to `format: "stl"`, a number for `slicer`) is
+//! refused by the contract, as schemas.md has it: that difference is what warn and strict report.
 
 use std::borrow::Cow;
 
@@ -47,7 +47,8 @@ pub struct SaveMeshKeys {
     /// The bodies to save, by name. Default: every body.
     #[serde(default)]
     pub bodies: Option<MeshBodies>,
-    /// STL only (read only when `format` is `stl`): true writes ASCII STL instead of binary.
+    /// STL only: true writes ASCII STL instead of binary, whether `format` is `stl` or the
+    /// STL format comes from `path`. Its type is checked only when `format` is `stl`.
     /// Default: false.
     #[serde(default)]
     pub ascii: Option<bool>,
@@ -66,6 +67,15 @@ pub struct SaveMeshKeys {
     /// or `finest`, a chord tolerance of 2e-4, 5e-5 or 1e-5 of each body's size. Default: standard.
     #[serde(default)]
     pub quality: Option<MeshQualityParam>,
+    /// How the faces on a plane are meshed: shaped (as every curved face) or compact (from the
+    /// face's boundary alone; a box is 12 triangles). Default: shaped.
+    #[serde(default)]
+    pub flat_faces: Option<super::file::FlatFacesParam>,
+    /// How the curved faces are meshed: shaped (refined to the chord, then shaped to a smallest
+    /// angle of 25 degrees) or chord (refined to the chord alone; far fewer triangles on narrow
+    /// or long faces, within the chord asked). Default: shaped.
+    #[serde(default)]
+    pub curved_faces: Option<super::file::CurvedFacesParam>,
     /// 3MF only: `body` is one object per body; `component` is one object for each placed
     /// component with two or more bodies, with those bodies as its parts, so a slicer loads them as
     /// one object with parts (other bodies stay objects of their own). `component` is refused for
@@ -97,7 +107,7 @@ fn leave_unread(value: &mut Value) {
 fn read_keys<'de, D: Deserializer<'de>>(d: D) -> Result<SaveMeshKeys, D::Error> {
     let mut value = Value::deserialize(d)?;
     leave_unread(&mut value);
-    serde_path_to_error::deserialize(&value).map_err(|e| D::Error::custom(located(&e)))
+    super::path_de::deserialize_value(&value).map_err(|e| D::Error::custom(located(&e)))
 }
 
 /// Save bodies as a mesh file: binary or ASCII STL, 3MF, or 3MF with a face tag on each triangle.
@@ -324,7 +334,8 @@ impl JsonSchema for MeshObjects {
     }
 }
 
-/// What happened when the saved file was handed to `slicer`. Only the one that applies is there.
+/// What happened when the saved file was handed to `slicer`. Only the one that applies is there,
+/// with `one_window_setting` beside `slicer` when it applies too.
 #[derive(Debug, Default, Serialize, JsonSchema)]
 pub struct SlicerDelivery {
     /// The slicer's name: the file was opened there.
@@ -341,6 +352,12 @@ pub struct SlicerDelivery {
     /// not sent. The file is saved.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub slicer_timeout: Option<String>,
+    /// Beside `slicer`: the name of the slicer's own setting that keeps one window, when the
+    /// file was to go to a slicer already running but the slicer's settings file says that
+    /// setting is off, so the slicer opens each file in a window of its own (OrcaSlicer, Bambu
+    /// Studio; #22558).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub one_window_setting: Option<String>,
 }
 
 /// What `file.save_mesh` returns.

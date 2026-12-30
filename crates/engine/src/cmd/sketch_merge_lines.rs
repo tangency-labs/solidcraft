@@ -43,6 +43,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("sketch.merge_lines", "
         "curves: [line ids] (at least two, joined end to end on one straight line). The first keeps its id and runs from one outer end of the run to the other; the others go. ",
         "Direction relations of the pieces move onto it, their lengths go, and a point between pieces that another curve or a constraint uses stays on it. ",
         "Frame Members built on the sketch name it in place of the lines that went, and Rotate steps on those lines turn it. Returns line: the merged line's id, removed: [ids], frames: [Frame Members and Rotate steps changed]",
+        sketch_target_doc!(),
         created_doc!()
     ))];
 
@@ -174,6 +175,7 @@ fn merge(sk: &mut Sketch, ids: &[String], cmd: &str) -> Result<(String, Vec<Stri
             ConstraintKind::LineAngle { l, value } if reversed.contains(&l) => {
                 k.kind = ConstraintKind::LineAngle { l, value: (value + 2.0 * PI).rem_euclid(TAU) - PI };
             }
+            ConstraintKind::EqualLineArc { a, .. } if in_run(a) => return false,
             ConstraintKind::Equal { a, b } | ConstraintKind::SlotOverallLength { a, b, .. } if in_run(a) || in_run(b) => return false,
             _ => {}
         }

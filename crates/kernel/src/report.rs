@@ -3,15 +3,22 @@
 //! ([`active_backend`]), whose caches it trusts ([`persistent_cache_backend`]), and the route
 //! with the kernel the composition root registered ([`kernel_route`], [`route_spelling`]).
 
+/// The stub build's backend: no kernel ([`crate::stub`]), so a design it saves records that no
+/// kernel built it, and a report says so.
+#[cfg(not(feature = "solidcore"))]
+pub const STUB_BACKEND: &str = "stub";
+
 /// The selected geometry backend for this process, including the opt-in measurement backend and
 /// the loopback (`SOLIDCRAFT_KERNEL=loopback`): its bodies are stored in its own form, so the
-/// caches it writes are its own, never solidcore's.
+/// caches it writes are its own, never solidcore's. In the stub build, `"stub"`.
 pub fn active_backend() -> &'static str {
+    #[cfg(not(feature = "solidcore"))]
+    return STUB_BACKEND;
     #[cfg(feature = "backend-occt")]
     {
         crate::foreign::kernel().name()
     }
-    #[cfg(not(feature = "backend-occt"))]
+    #[cfg(all(feature = "solidcore", not(feature = "backend-occt")))]
     {
         #[cfg(feature = "backend-loopback")]
         if solidcraft_kernel_solidcore::loopback::on() {
@@ -46,8 +53,13 @@ impl KernelRoute {
 /// composition root registered, if any.
 pub fn kernel_route() -> KernelRoute {
     let built_in = env!("CARGO_PKG_VERSION").to_owned();
-    let mut versions = std::collections::BTreeMap::from([("solidcore".to_owned(), built_in.clone())]);
     let backend = active_backend();
+    // The stub build has no solidcore to name; every other build has it, as the kernel that
+    // makes what the route sends nowhere else.
+    let mut versions = std::collections::BTreeMap::new();
+    if cfg!(feature = "solidcore") {
+        versions.insert("solidcore".to_owned(), built_in.clone());
+    }
     if backend != "solidcore" {
         versions.insert(backend.to_owned(), built_in);
     }
@@ -64,6 +76,8 @@ pub fn kernel_route() -> KernelRoute {
             }
         }
         None if backend == "solidcore" => "all solidcore".to_owned(),
+        // The stub build: nothing makes bodies.
+        None if !cfg!(feature = "solidcore") => "no kernel".to_owned(),
         // The loopback holds every body; Open CASCADE takes only the operations it supports.
         None if backend == "loopback" => backend.to_owned(),
         None => format!("{backend} first, solidcore the rest"),
@@ -103,9 +117,40 @@ pub fn persistent_cache_backend() -> Option<&'static str> {
     }
 }
 
-#[cfg(test)]
+/// The kernel a persistent geometry cache records as the one that computed it, and is taken only
+/// under: [`persistent_cache_backend`], with the route when the route asks a registered kernel
+/// first for any operation (`route:*=other`), so a model computed while another kernel made the
+/// bodies is not taken for this one's, nor this one's for it (Preferences' Kernel switches the
+/// route while the program runs). On the all-solidcore route it is the backend's name alone, the
+/// name every cache has today. `None` as [`persistent_cache_backend`].
+pub fn persistent_cache_kernel() -> Option<String> {
+    let backend = persistent_cache_backend()?;
+    Some(cache_kernel_name(backend, &solidcraft_kernel_api::asked::route().spelling()))
+}
+
+/// [`persistent_cache_kernel`] of `backend` on the route `spelling` spells.
+fn cache_kernel_name(backend: &str, spelling: &std::collections::BTreeMap<String, String>) -> String {
+    if spelling.is_empty() {
+        return backend.to_owned();
+    }
+    let spelled: Vec<String> = spelling.iter().map(|(op, k)| format!("{op}={k}")).collect();
+    format!("{backend} route:{}", spelled.join(","))
+}
+
+#[cfg(all(test, feature = "solidcore"))]
 mod tests {
     use super::*;
+
+    /// A cache made on the all-solidcore route keeps the name every cache has; one made while a
+    /// registered kernel was asked first names that route, so neither is taken for the other.
+    #[test]
+    fn a_cache_names_the_route_that_made_it_when_another_kernel_is_asked() {
+        assert_eq!(cache_kernel_name("solidcore", &std::collections::BTreeMap::new()), "solidcore");
+        let other = std::collections::BTreeMap::from([("*".to_owned(), "other".to_owned())]);
+        assert_eq!(cache_kernel_name("solidcore", &other), "solidcore route:*=other");
+        let fillet = std::collections::BTreeMap::from([("fillet".to_owned(), "other".to_owned())]);
+        assert_eq!(cache_kernel_name("solidcore", &fillet), "solidcore route:fillet=other");
+    }
 
     /// A report names the route: "all solidcore" when nothing else makes bodies, with
     /// solidcore's version, and a registered kernel by name and version (or "unknown").

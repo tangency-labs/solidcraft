@@ -119,6 +119,34 @@ impl Bvh {
         self.nodes.first().map_or(Aabb3::EMPTY, |n| n.bounds)
     }
 
+    /// [`Bvh::visit`] carrying a state down the hierarchy, on the caller's `stack` (cleared first, so
+    /// one can serve many calls): `enter` gets a box and its parent's state (`start` at the root)
+    /// and gives the box's own, `None` to skip it; `item` gets each item of an entered leaf with
+    /// the leaf's state. Boxes and items come in the order [`Bvh::visit`] gives.
+    pub fn visit_with<S: Copy>(
+        &self,
+        stack: &mut Vec<(usize, S)>,
+        start: S,
+        mut enter: impl FnMut(&Aabb3, S) -> Option<S>,
+        mut item: impl FnMut(u32, S),
+    ) {
+        stack.clear();
+        stack.push((0, start));
+        while let Some((n, parent)) = stack.pop() {
+            let Some(node) = self.nodes.get(n) else { continue };
+            let Some(state) = enter(&node.bounds, parent) else { continue };
+            if node.count > 0 {
+                let (a, b) = (node.first as usize, node.first as usize + node.count as usize);
+                for &i in self.order.get(a..b).unwrap_or(&[]) {
+                    item(i, state);
+                }
+            } else {
+                stack.push((node.first as usize + 1, state));
+                stack.push((node.first as usize, state));
+            }
+        }
+    }
+
     /// Calls `item` with every item in a leaf whose box, and every box above it, `enter` accepts.
     pub fn visit(&self, mut enter: impl FnMut(&Aabb3) -> bool, mut item: impl FnMut(u32)) {
         let mut stack = vec![0usize];
@@ -713,6 +741,14 @@ impl MeshIndex {
     /// For a mesh other than the one indexed, the plain scan answers.
     pub fn raycast(&self, mesh: &Mesh, o: Vec3, dir: Vec3) -> Option<(f64, usize)> {
         self.first_triangle(mesh, o, dir)
+    }
+
+    /// Successive ray crossings through this mesh's triangle index, with the first
+    /// beyond `limit`, bounded by `maximum` hits. Shared with modelling mesh walls.
+    pub fn crossing_distances(&self, mesh: &Mesh, o: Vec3, dir: Vec3, limit: f64, tol: f64, maximum: usize) -> Vec<f64> {
+        cad_geom::ray_frame::crossing_distances(o, dir, limit, tol, maximum, |origin, direction| {
+            self.first_triangle(mesh, origin, direction).map(|(distance, _)| distance)
+        })
     }
 
     fn first_triangle(&self, mesh: &Mesh, o: Vec3, dir: Vec3) -> Option<(f64, usize)> {

@@ -161,8 +161,9 @@ enum EnvelopeParam {
 pub struct InsertStepKeys {
     // Optional in the type and required in the schema (`insert_step_schema`): left out, the
     // handler refuses the call with its own message.
-    /// The file to insert: `.step`, `.stp`, `.igs`, `.iges`, `.fcstd` or `.3dm` (any case), not
-    /// blank and fewer than 4096 UTF-8 bytes; also accepts files an installed importer reads.
+    /// The file to insert: `.step`, `.stp`, `.stpz` or `.step.gz` (a packed STEP file), `.stpx`
+    /// (STEP XML), `.igs`, `.iges`, `.fcstd` or `.3dm` (any case), not blank and fewer than 4096
+    /// UTF-8 bytes; also accepts files an installed importer reads.
     #[serde(default, deserialize_with = "path_key", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
     pub path: Option<String>,
@@ -179,7 +180,8 @@ pub struct InsertStepKeys {
     /// Importer placement, as component.insert_design accepts it.
     #[serde(default)]
     pub parent: Option<super::component_link::ComponentRef>,
-    /// Importer placement, as component.insert_design accepts it.
+    /// Translation in mm (`[x, y, z]` or `{"x", "y", "z"}`), applied after `up` as
+    /// `component.insert_design` accepts it (also with `split_to_files`). Not with `matrix`.
     #[serde(default)]
     pub translate: Option<super::component_link::Translation>,
     /// Importer placement, as component.insert_design accepts it.
@@ -230,7 +232,8 @@ pub struct InsertStepKeys {
     pub body_index: Option<usize>,
     /// For a STEP file read by SolidCraft's own reader: true brings its AP242 semantic PMI in as
     /// model annotations (datums and geometric tolerances on the imported faces and edges, on a
-    /// new annotation plane), as `file.export_step` with `pmi: true` writes it. Default: false.
+    /// new annotation plane of each component whose bodies have some), as `file.export_step` with
+    /// `pmi: true` writes it. Default: false.
     #[serde(default, deserialize_with = "pmi_key", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<bool>")]
     pub pmi: Option<bool>,
@@ -316,7 +319,7 @@ fn leave_unread(value: &mut Value) {
     }
 }
 
-/// Insert a STEP, IGES, FreeCAD or Rhino file into the design as an Import base feature, in a new
+/// Insert a STEP, IGES, FreeCAD, Rhino or Creo file into the design as an Import base feature, in a new
 /// component named after the file and placed in the active component. An assembly's products
 /// become nested components held as one rigid group until `component.unlock`, and a part the file
 /// places more than once becomes one component with an occurrence per placement; with `flatten` every
@@ -332,10 +335,13 @@ impl<'de> Deserialize<'de> for InsertStepParams {
             && !path.and_then(Value::as_str).is_some_and(crate::cmd::usable_path)
         {
             let only = json!({"path": path.cloned().unwrap_or(Value::Null)});
-            return serde_path_to_error::deserialize::<_, InsertStepKeys>(&only).map(InsertStepParams).map_err(|e| D::Error::custom(located(&e)));
+            return super::path_de::deserialize_value::<InsertStepKeys>(&only).map(InsertStepParams).map_err(|e| D::Error::custom(located(&e)));
         }
         leave_unread(&mut value);
-        serde_path_to_error::deserialize(&value).map(InsertStepParams).map_err(|e| D::Error::custom(located(&e)))
+        if value.get("matrix").is_some_and(|v| !v.is_null()) && value.get("translate").is_some_and(|v| !v.is_null()) {
+            return Err(D::Error::custom(whole("give either matrix or translate, not both")));
+        }
+        super::path_de::deserialize_value(&value).map(InsertStepParams).map_err(|e| D::Error::custom(located(&e)))
     }
 }
 
@@ -350,7 +356,7 @@ impl JsonSchema for InsertStepParams {
     }
 }
 
-const INSERT_STEP: &str = "Insert a STEP, IGES, FreeCAD or Rhino file into the design as an Import base feature, in a new component named after the file and placed in the active component. An assembly's products become nested components held as one rigid group until `component.unlock`, and a part the file places more than once becomes one component with an occurrence per placement. With `flatten`, every solid is a body of the import's own component instead, with no subcomponents or joints.";
+const INSERT_STEP: &str = "Insert a STEP, IGES, FreeCAD, Rhino or Creo file into the design as an Import base feature, in a new component named after the file and placed in the active component. An assembly's products become nested components held as one rigid group until `component.unlock`, and a part the file places more than once becomes one component with an occurrence per placement. With `flatten`, every solid is a body of the import's own component instead, with no subcomponents or joints.";
 
 /// `path` is required, as the handler has it (not blank, fewer than 4096 bytes; `maxLength`
 /// counts characters, so 4095 is as close as the schema gets). `tolerance` has its shape only
@@ -393,15 +399,16 @@ pub struct StepInserted {
     pub bodies: Vec<String>,
     /// The same names as `bodies`.
     pub created_bodies: Vec<String>,
-    /// What the file reader noticed and put right.
+    /// What the file reader noticed and put right, then each part SMLib's check of the parts
+    /// finds needs repair (when the session waits for that check).
     pub warnings: Vec<String>,
     /// A FreeCAD file only: `"features"` when its sketches and features were rebuilt;
     /// `"sketches"` when its solids came in as one Import feature with its sketches beside them;
     /// absent when its solids came in alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history: Option<String>,
-    /// FreeCAD only, with `history: features` or `sketches`: the ids of the features the rebuild
-    /// added (with `sketches`, the sketches).
+    /// FreeCAD, with `history: features` or `sketches`: the ids of the features the rebuild added
+    /// (with `sketches`, the sketches). STEP XML with more than one part file: every Import feature.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub features_added: Option<Vec<u64>>,
     /// The program the file's header names as writing it.
@@ -433,9 +440,11 @@ pub struct StepInserted {
     /// With `folder: true`: the history folder the import's feature went into. Only for an
     /// assembly's import.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub group: Option<u64>,
-    /// With `matrix`: the import's placement in the active component after the move, as the design
-    /// stores a placement: 4 rows of 4 numbers, its translation in the last row.
+    #[schemars(with = "Option<u64>")]
+    pub group: Option<solidcraft_doc::ids::ObjectId>,
+    /// With `matrix` or `translate` (without `split_to_files`): the import's placement in the
+    /// active component after the move, as the design stores a placement: 4 rows of 4 numbers, its
+    /// translation in the last row.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transform: Option<[[f64; 4]; 4]>,
     /// With `envelope`: the envelope body's name.
@@ -459,6 +468,14 @@ pub struct StepInserted {
     /// why. Only when there are some.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub surface_bodies: Vec<SurfaceBody>,
+    /// For each part the file gives several shapes of, naming all but one as alternatives (a mesh
+    /// `LOD_1` beside the exact solid): every shape, and which one the part's bodies come from.
+    /// Only for a STEP file that names alternatives.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub representations: Vec<StepRepresentation>,
+    /// AP242 Edition 4 work instructions, as file-local records for inspection only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub step_tasks: Vec<StepTask>,
     /// The STEP header the file gives, for `split_to_files` to write into the top-level `.sc` as
     /// `step.import`. Only for a STEP file read by SolidCraft's own reader.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -468,12 +485,51 @@ pub struct StepInserted {
     pub pmi: Option<PmiRead>,
 }
 
+/// A supplied task, relationship, condition or target. References never denote design objects.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct StepTask {
+    /// For STEP XML, the selected part file relative to the assembly. All references stay in that file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_file: Option<String>,
+    /// Part 21 entity number within this file.
+    pub id: u64,
+    /// STEP entity type, including the distinction between concurrent and simultaneous groups.
+    pub kind: String,
+    /// Literal attributes, including relationship names and condition descriptions.
+    pub text: std::collections::BTreeMap<String, String>,
+    /// Named references, each with one entity number or the members of a SET in id order.
+    pub references: std::collections::BTreeMap<String, Vec<u64>>,
+    /// For links in cycles: `loop_return` leaving a loop element, or `unmarked` for a cycle without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cycle: Option<String>,
+    /// Missing and unsupported references or invalid records. Conditions are never evaluated.
+    pub issues: Vec<String>,
+}
+
+impl StepTask {
+    pub(crate) fn from_record(record: &solidcraft_kernel::api::import::StepTaskRecord, source_file: Option<&str>) -> Self {
+        Self {
+            source_file: source_file.map(str::to_owned),
+            id: record.id,
+            kind: record.kind.clone(),
+            text: record.text.clone(),
+            references: record.references.clone(),
+            cycle: record.cycle.clone(),
+            issues: record.issues.clone(),
+        }
+    }
+}
+
 /// What `file.insert_step` with `pmi: true` brought in of the file's semantic PMI.
-#[derive(Debug, Default, Serialize, JsonSchema)]
+#[derive(Debug, Default, Serialize, serde::Deserialize, JsonSchema)]
 pub struct PmiRead {
-    /// The annotation plane they were put on; none when nothing came in.
+    /// The annotation plane they were put on, on the component of the bodies they are on (the first
+    /// of `planes` when several components have some); none when nothing came in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plane: Option<u64>,
+    /// Every annotation plane made, one on each component that has some. Only when there are several.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub planes: Vec<u64>,
     /// Datums added, each on its datum feature's faces or edges.
     pub datums: usize,
     /// Feature control frames added.
@@ -505,6 +561,51 @@ pub struct SurfaceBody {
     /// Why no solid could be made of it, as the import's warning says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+}
+
+/// One shape of a part a STEP file gives several shapes of.
+#[derive(Debug, Serialize, serde::Deserialize, JsonSchema)]
+pub struct StepRepresentation {
+    /// The part's name in the file.
+    pub part: String,
+    /// The shape's own name in the file (`LOD_1`); left out when it has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// What the shape is made of.
+    pub kind: RepresentationKind,
+    /// Whether it came in.
+    pub status: RepresentationStatus,
+}
+
+/// What a shape of a STEP file is made of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RepresentationKind {
+    /// Exact solids or surfaces.
+    Exact,
+    /// Triangles only.
+    Tessellated,
+}
+
+/// Whether a shape of a STEP file came in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RepresentationStatus {
+    /// The part's bodies were made of it.
+    Used,
+    /// It shows the same part once more, and is not in the design.
+    LeftOut,
+}
+
+impl From<&solidcraft_kernel::PartShape> for StepRepresentation {
+    fn from(shape: &solidcraft_kernel::PartShape) -> Self {
+        Self {
+            part: shape.part.clone(),
+            name: Some(shape.name.clone()).filter(|name| !name.is_empty()),
+            kind: if shape.tessellated { RepresentationKind::Tessellated } else { RepresentationKind::Exact },
+            status: if shape.used { RepresentationStatus::Used } else { RepresentationStatus::LeftOut },
+        }
+    }
 }
 
 #[cfg(test)]

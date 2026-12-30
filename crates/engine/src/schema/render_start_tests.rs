@@ -427,6 +427,8 @@ fn replies_match_the_output_schemas() {
             let id: JobId = serde_json::from_value(job["job"].clone()).unwrap_or_else(|e| panic!("{e}"));
             let mut status = json!(s.render_jobs.status(id).unwrap_or_else(|e| panic!("{e}")));
             status["ignored_controls"] = ignored.clone().unwrap_or_default();
+            // A raster job takes no job options: the reply leaves out the defaults it never uses (#30303).
+            status.as_object_mut().and_then(|status| status.remove("options")).unwrap_or_else(|| panic!("{status}"));
             assert_eq!(job, status);
         }
     }

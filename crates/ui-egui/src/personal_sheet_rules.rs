@@ -20,6 +20,7 @@ const MAX_EXPRESSION: usize = 512;
 
 const INVALID_NAME: &str = "sheet.personal_rules.invalid_name";
 const INVALID_VALUES: &str = "sheet.personal_rules.invalid_values";
+const NUMBER_WITHOUT_UNIT: &str = "sheet.personal_rules.number_without_unit";
 
 /// A personal rule: a rule's name and values. Every length carries its unit, so the rule gives
 /// the same sheet in a millimetre or an inch design; `Thickness` and other expressions are kept
@@ -87,8 +88,9 @@ fn field<'a>(values: &'a [String], key: &str) -> &'a str {
     RULE_FIELDS.iter().position(|(k, _)| *k == key).and_then(|i| values.get(i)).map_or("", |v| v.trim())
 }
 
-/// A length as the rule keeps it: a bare number takes the design's unit, and an expression
-/// without a unit is read in it, as the manager's OK would; anything else is kept as written.
+/// A length as the rule keeps it, its numbers without a unit read in `unit`, as the manager's OK
+/// would: a bare number takes the unit, an expression without a unit is read in it, and a number
+/// added to a length gets it (`Thickness + 0.02 in`). Anything else is kept as written.
 fn portable_length(text: &str, unit: &str, lookup: &dyn Fn(&str) -> Result<expr::Value, DocError>) -> Result<String, &'static str> {
     let text = text.trim();
     // A definition (`T = 2`) would name a parameter of this design only.
@@ -99,7 +101,16 @@ fn portable_length(text: &str, unit: &str, lookup: &dyn Fn(&str) -> Result<expr:
         return Ok(format!("{text} {unit}"));
     }
     let value = expr::eval_with(text, lookup).map_err(|_| INVALID_VALUES)?;
-    Ok(if value.unitless() { format!("({text}) * 1 {unit}") } else { text.into() })
+    let units_given = expr::eval_with_units_given(text, lookup).is_some();
+    if value.unitless() {
+        // (`(Thickness + 0.02) / Thickness`: the unit after it says nothing of the 0.02)
+        return if units_given { Ok(format!("({text}) * 1 {unit}")) } else { Err(NUMBER_WITHOUT_UNIT) };
+    }
+    if !units_given {
+        let scale = expr::unit_info(unit).map_or(1.0, |(_, scale)| scale);
+        return expr::with_unit_on_added_numbers(text, unit, scale, lookup).ok_or(NUMBER_WITHOUT_UNIT);
+    }
+    Ok(text.into())
 }
 
 impl Rule {
@@ -140,6 +151,9 @@ impl Rule {
             material: self.material.clone(),
             unfold_method: self.unfold_method.clone(),
             unfold_value: self.unfold_value.clone(),
+            // A personal rule's lengths carry their unit (`portable_length`); the manager's OK
+            // gives the design's rule the design's unit.
+            units: String::new(),
         }
     }
 
@@ -201,18 +215,26 @@ impl Rule {
     /// The rule the manager shows, under `name`. The design must accept it as the manager's OK
     /// would: a positive thickness and a K factor from 0 to 1.
     fn capture(sm: &Sm, name: &str, doc: &Document) -> Result<Self, &'static str> {
-        let Sm::Rules { values, relief, bend_relief, angles, unfold, material, .. } = sm else {
+        let Sm::Rules { pick, values, relief, bend_relief, angles, unfold, material, .. } = sm else {
             return Err(INVALID_VALUES);
         };
         let unfold_method = UNFOLD_METHODS.get(*unfold).copied().unwrap_or("k_factor");
         let (vals, _) = doc.param_values();
-        let unit = expr::length_unit_or_mm(&doc.units);
+        // What a person types is in the design's unit. An expression the design's rule has already
+        // is in the rule's own, which stays when the design's unit changes.
+        let shown = design_rules(doc).into_iter().nth(*pick);
+        let unit = |key: &str| {
+            let text = field(values, key);
+            let rule =
+                shown.as_ref().filter(|rule| !expr::is_bare_number(text) && rule.fields().iter().any(|(k, e, _)| *k == key && e.trim() == text));
+            expr::length_unit_or_mm(rule.map_or(&doc.units, |rule| &rule.units))
+        };
         let lookup = |n: &str| vals.get(n).copied().ok_or_else(|| DocError::Expr(format!("unknown parameter `{n}`")));
-        let thickness = portable_length(field(values, "thickness"), unit, &lookup)?;
+        let thickness = portable_length(field(values, "thickness"), unit("thickness"), &lookup)?;
         let t = expr::eval_with(&thickness, &lookup).and_then(|v| v.to_kind(expr::Kind::Length)).map_err(|_| INVALID_VALUES)?;
         // The other values may use the rule's own thickness, as `rule_values` reads them.
         let with_t = |n: &str| if n == "Thickness" && !vals.contains_key("Thickness") { Ok(expr::Value::length(t)) } else { lookup(n) };
-        let length = |key: &str| portable_length(field(values, key), unit, &with_t);
+        let length = |key: &str| portable_length(field(values, key), unit(key), &with_t);
         let k_factor = field(values, "k_factor");
         if k_factor.is_empty() || !valid_text(k_factor, MAX_EXPRESSION) || expr::definition(k_factor).is_some() {
             return Err(INVALID_VALUES);
@@ -381,18 +403,28 @@ impl Library {
         self.0.is_empty()
     }
 
-    fn rename(&mut self, old: &str, new: &str) -> Result<(), &'static str> {
+    fn rename_matching(&mut self, old: &str, new: &str, expected: Option<&serde_json::Value>) -> Result<(), &'static str> {
         let new = new.trim();
         if !valid_name(new) {
             return Err(INVALID_NAME);
         }
         let index = self.find(old).ok_or("sheet.personal_rules.missing")?;
+        if let Some(expected) = expected
+            && !self.0.get(index).is_some_and(|item| crate::tool_form::presets::same_record(item, expected))
+        {
+            return Err("sheet.personal_rules.missing");
+        }
         if self.find(new).is_some_and(|other| other != index) {
             return Err("sheet.personal_rules.name_exists");
         }
         let rule = self.0.get_mut(index).ok_or("sheet.personal_rules.missing")?;
         rule.name = new.into();
         Ok(())
+    }
+
+    #[cfg(test)]
+    fn rename(&mut self, old: &str, new: &str) -> Result<(), &'static str> {
+        self.rename_matching(old, new, None)
     }
 }
 
@@ -422,7 +454,7 @@ pub(crate) fn rows(host: &mut impl crate::dialogs::tool_body::ToolBody, d: &mut 
             active: library.find(&state.selected),
             selected: &state.selected,
             modified: library.modified(&state.selected, sm, doc),
-            confirming: state.confirming_delete,
+            confirming: state.confirming_delete.is_some(),
             error: state.error.filter(|_| state.prompt.is_none()),
         },
     );
@@ -432,28 +464,41 @@ pub(crate) fn rows(host: &mut impl crate::dialogs::tool_body::ToolBody, d: &mut 
         state.selected = selected;
         state.error = library.find(&state.selected).and_then(|index| library.0.get(index)).and_then(|item| item.recall(sm, doc).err());
         state.prompt = None;
-        state.confirming_delete = false;
+        state.confirming_delete = None;
     }
     if intent.overwrite {
         state.error = library.overwrite(&state.selected, sm, doc).err();
-        state.confirming_delete = false;
+        state.confirming_delete = None;
     }
     if intent.save || intent.rename {
-        state.prompt = Some(NamePrompt { name: if intent.rename { state.selected.clone() } else { shown_name(sm, doc) }, renaming: intent.rename });
+        let target = intent
+            .rename
+            .then(|| library.find(&state.selected).and_then(|i| library.0.get(i)).and_then(|item| serde_json::to_value(item).ok()))
+            .flatten();
+        state.prompt =
+            Some(NamePrompt { name: if intent.rename { state.selected.clone() } else { shown_name(sm, doc) }, renaming: intent.rename, target });
         state.error = None;
-        state.confirming_delete = false;
+        state.confirming_delete = None;
     }
     if intent.delete {
-        state.confirming_delete = true;
+        state.confirming_delete = library.find(&state.selected).and_then(|i| library.0.get(i)).and_then(|item| serde_json::to_value(item).ok());
         state.error = None;
     }
     if intent.confirm {
-        if let Some(index) = library.find(&state.selected) {
+        let matched = state.confirming_delete.as_ref().and_then(|expected| {
+            let index = library.find(&state.selected)?;
+            let item = library.0.get(index)?;
+            crate::tool_form::presets::same_record(item, expected).then_some(index)
+        });
+        if let Some(index) = matched {
             library.0.remove(index);
+            **state = PersonalState::default();
+        } else {
+            state.confirming_delete = None;
+            state.error = Some("sheet.personal_rules.missing");
         }
-        **state = PersonalState::default();
     } else if intent.cancel {
-        state.confirming_delete = false;
+        state.confirming_delete = None;
     }
 }
 
@@ -493,7 +538,11 @@ pub(crate) fn name_prompt(ctx: &egui::Context, d: &mut Dialog, library: &mut Lib
     if closed || action == ui_kit::Action::Cancel {
         state.error = None;
     } else if action == ui_kit::Action::Ok {
-        state.error = if prompt.renaming { library.rename(&state.selected, &prompt.name).err() } else { library.save(sm, &prompt.name, doc).err() };
+        state.error = if prompt.renaming {
+            library.rename_matching(&state.selected, &prompt.name, prompt.target.as_ref()).err()
+        } else {
+            library.save(sm, &prompt.name, doc).err()
+        };
         if state.error.is_none() {
             state.selected = prompt.name.trim().into();
         } else {

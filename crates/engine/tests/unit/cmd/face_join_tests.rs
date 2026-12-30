@@ -2,6 +2,7 @@
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 use crate::Session;
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_derive::json;
@@ -172,7 +173,7 @@ fn face_join_of_a_step_import_keeps_all_32_neighbours_unchanged() {
     for i in 0..31 {
         run(&mut source, "solid.box", json!({"corner":[100+20*i,100,0],"length":5,"width":5,"height":5,"body_name":format!("Distant{i}")}));
     }
-    let step = solidcraft_io::export(&source.model.state(), &[], solidcraft_io::Format::Step, "Original assembly").unwrap();
+    let step = solidcraft_io::export(&source.model.state(), &[], solidcraft_io::Format::STEP, "Original assembly").unwrap();
     let imported = solidcraft_io::step_import_feature(&step, "original-assembly.step").unwrap();
     let mut doc = Document::new("Imported assembly");
     let feature = doc.add_feature(imported.kind, None).unwrap();
@@ -766,4 +767,58 @@ fn face_fillet_infers_body_in_multi_body_model() {
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     let vol_b_after = solidcraft_kernel::measure(&s.model.state().body("B").unwrap().body).unwrap().volume;
     assert!((vol_b_after - vol_b).abs() < 1e-6, "B volume changed: {vol_b} -> {vol_b_after}");
+}
+
+/// Refs #2418: the three inward slabs already lie inside the 26 × 26 × 10 box.
+#[test]
+fn inward_face_joins_preserve_the_existing_box() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-10, -10], "p1": [16, 16]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 10, "body_name": "Body1"}));
+    run(&mut s, "solid.extrude", json!({"distance": -1, "operation": "join", "faces": [[3, 3, 10], [3, -10, 5], [-10, 3, 5]], "face_body": "Body1"}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()));
+    // Each slab adds nothing, and its join says so instead of passing in silence.
+    let said: Vec<_> = s.model.results.iter().filter_map(|r| r.warning.as_deref()).collect();
+    let note = "the join adds no material: what it builds lies inside `Body1` already; check where its profile lies, the direction and the distance";
+    assert_eq!(said, [note; 3]);
+    let state = s.model.state();
+    assert_eq!(state.bodies.len(), 1);
+    let body = &state.body("Body1").unwrap().body;
+    let measure = solidcraft_kernel::measure(body).unwrap();
+    assert!((measure.volume - 26.0 * 26.0 * 10.0).abs() < 1e-6, "{measure:?}");
+    assert!(measure.bbox.min.dist(Vec3::new(-10.0, -10.0, 0.0)) < 1e-6);
+    assert!(measure.bbox.max.dist(Vec3::new(16.0, 16.0, 10.0)) < 1e-6);
+}
+
+/// An extrude that runs To Object ends on the face the picked point is exactly nearest, not the
+/// face whose display mesh is nearest. The cup's conical wall is 0.4 mm thick: near its narrow rim
+/// the outer wall's mesh lies nearer a point on the inner wall than the inner wall's own mesh, so
+/// the extrude ended on the outer wall, 0.4 mm too high.
+#[test]
+fn an_extrude_to_a_point_on_the_inner_wall_of_a_thin_cone_ends_on_the_inner_wall() {
+    let mut wrong = Vec::new();
+    for step in 0..24 {
+        let azimuth = f64::from(step) * 7.31_f64.to_radians() + 0.0137;
+        let mut s = crate::session();
+        run(&mut s, "solid.cone", json!({"base": [0, 0, 0], "axis": [0, 0, 1], "radius": 100, "top_radius": 60, "height": 40, "body_name": "Cup"}));
+        run(
+            &mut s,
+            "solid.cone",
+            json!({"base": [0, 0, 0], "axis": [0, 0, 1], "radius": 99.6, "top_radius": 59.6, "height": 40, "operation": "cut"}),
+        );
+        // Near the narrow rim: the inner wall at radius 61 is at height 38.6. The rod's circle reaches
+        // in to radius 60, where the inner wall is at 39.6 and the outer wall at 40.
+        let (x, y) = (61.0 * azimuth.det_cos(), 61.0 * azimuth.det_sin());
+        let sketch = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+        run(&mut s, "sketch.circle.center", json!({"center": [x, y], "radius": 1}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": sketch, "to": [x, y, 38.6], "operation": "new", "body_name": "Rod"}));
+        let top = s.model.state().body("Rod").unwrap().mesh().bounds().max.z;
+        if (top - 39.6).abs() > 0.15 {
+            wrong.push((azimuth.to_degrees().round(), top));
+        }
+    }
+    assert!(wrong.is_empty(), "{} extrudes did not end on the inner wall (top 39.6): {wrong:?}", wrong.len());
 }

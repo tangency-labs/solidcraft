@@ -482,18 +482,16 @@ fn edge_name(app: &SolveApp, body: &str, index: usize) -> Option<String> {
     solidcraft_engine::doc::naming::edge_names(b).get(index).filter(|n| !n.is_empty()).cloned()
 }
 
-/// The body a markup names, else the one body its feature made (renamed since), as
-/// `markup.list` finds it.
-fn body_of<'a>(st: &'a solidcraft_engine::doc::ModelState, row: &Row) -> Option<&'a solidcraft_engine::doc::ModelBody> {
-    let name = row.text_of("body");
-    st.body(&name).filter(|b| !b.body.is_mesh()).or_else(|| {
-        let maker = row.anchor.get("maker").and_then(Value::as_u64).filter(|m| *m != 0)?;
-        let mut made = st.bodies.iter().filter(|b| b.feature == maker && !b.body.is_mesh());
-        match (made.next(), made.next()) {
-            (Some(b), None) => Some(b),
-            _ => None,
-        }
-    })
+/// The body a markup is on, as `markup.list` finds it.
+fn body_of<'a>(
+    doc: &solidcraft_engine::doc::Document,
+    st: &'a solidcraft_engine::doc::ModelState,
+    row: &Row,
+) -> Option<&'a solidcraft_engine::doc::ModelBody> {
+    let text = |k| row.anchor.get(k).and_then(Value::as_str);
+    let maker = row.anchor.get("maker").and_then(Value::as_u64).unwrap_or_default();
+    let at = row.anchor.get("at").and_then(|a| serde_json::from_value(a.clone()).ok());
+    solidcraft_engine::marked_body(doc, st, &row.text_of("body"), maker, text("face"), text("edge"), at)
 }
 
 /// The camera now, as a markup keeps it: angles in degrees.
@@ -532,7 +530,7 @@ fn select(app: &mut SolveApp, row: &Row) {
     let item = match row.kind() {
         kind @ ("face" | "edge" | "body") => {
             let Ok(st) = app.session.world_state() else { return };
-            let Some(b) = body_of(&st, row) else { return };
+            let Some(b) = body_of(&app.session.doc, &st, row) else { return };
             let body = b.name.clone();
             match kind {
                 "face" => {

@@ -121,6 +121,12 @@ pub(crate) fn placing(app: &SolveApp) -> bool {
     })
 }
 
+/// Does a Single hole's pick near a sketch point off the picked face take the point, where it lands
+/// on the face (the option `hole_off_face_points` of the Hole dialog is on, #34771)?
+pub(crate) fn drops_off_face(app: &SolveApp) -> bool {
+    app.preferences.hole_off_face_points
+}
+
 /// Do picks snap while a Single hole is placed (the preference is on)?
 pub(crate) fn snapping(app: &SolveApp) -> bool {
     app.preferences.hole_snaps && placing(app)
@@ -402,7 +408,7 @@ pub(crate) fn group_made(app: &mut SolveApp, d: &Dialog, made: Vec<u64>) {
     let made_count = made.len();
     match app.run("timeline.group", serde_json::json!({"name": "Holes", "features": made, "parent": parent})) {
         Ok(reply) => {
-            if let Some(id) = reply.get("group").and_then(serde_json::Value::as_u64) {
+            if let Some(id) = reply.get("group").and_then(solidcraft_engine::doc::ids::ObjectId::from_json) {
                 crate::timeline_folders::set_open(app, id, false);
             }
             // Keep one Undo step for all holes from this dialog, with folder creation after it.

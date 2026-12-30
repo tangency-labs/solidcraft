@@ -29,7 +29,7 @@ use crate::schema::types::Point3;
 /// The most components `component.update_links` and `component.replace_with_link` read from a
 /// list, as the handlers do.
 const MAX_UPDATE: usize = 10_000;
-const MAX_REPLACE: usize = 1_000;
+pub(crate) const MAX_REPLACE: usize = 1_000;
 
 /// A component by its id (a number) or its name, as `component_key` reads it.
 #[derive(Clone, Debug, PartialEq)]
@@ -275,8 +275,8 @@ pub struct InsertDesignKeys {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Direction3")]
     pub axis: Option<Direction3>,
-    /// The turn about `axis`: radians (a number) or an angle expression such as "90 deg". Default: 0.
-    /// Not with `matrix` or `to_matrix`.
+    /// The turn about `axis`: radians (a number; the reply adds `angle_note` saying so) or an
+    /// angle expression such as "90 deg". Default: 0. Not with `matrix` or `to_matrix`.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "MoveAngle")]
     pub angle: Option<MoveAngle>,
@@ -339,7 +339,7 @@ impl<'de> Deserialize<'de> for InsertDesignParams {
         {
             return Err(D::Error::custom(whole(format!("give either {key} or {k}, not both"))));
         }
-        let keys: InsertDesignKeys = serde_path_to_error::deserialize(&value).map_err(|e| D::Error::custom(located(&e)))?;
+        let keys: InsertDesignKeys = super::path_de::deserialize_value(&value).map_err(|e| D::Error::custom(located(&e)))?;
         if keys.configuration_identity.is_some() && keys.configuration.is_none() {
             return Err(D::Error::custom(whole("`configuration_identity` requires an explicit, non-null `configuration`")));
         }
@@ -368,6 +368,10 @@ impl JsonSchema for InsertDesignParams {
 pub struct InsertDesignResult {
     #[serde(flatten)]
     pub inserted: DesignInserted,
+    /// When `angle` was a plain number: that it was read as radians, the turn in degrees, and
+    /// how to give degrees instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub angle_note: Option<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -473,6 +477,16 @@ pub struct UpdateLinksKeys {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "ComponentList")]
     pub components: Option<ComponentList>,
+    /// Allow linked designs that currently have failing features to update using their surviving
+    /// solid bodies instead of refusing them, reporting those failing features in `warnings`.
+    /// Default `false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_failing_features: Option<bool>,
+    /// A STEP part saved by a version that read an inch as 1 mm where the file writes it as a
+    /// complex instance (up to 0.73.0) keeps the size it was saved with, also where its file
+    /// changed. Default `false`: it gets its real size, with a warning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_units: Option<bool>,
     /// For a linked design that was itself saved without the bodies of its linked designs: which
     /// of those files are read for them. `all` (the default): every file the caller may read.
     /// `folder`: only files in this design's folder or the linked design's own; a linked design
@@ -497,7 +511,7 @@ impl<'de> Deserialize<'de> for UpdateLinksParams {
         if value.get("component").is_some() && value.get("components").is_some() {
             return Err(D::Error::custom(whole("give `component` or `components`, not both")));
         }
-        serde_path_to_error::deserialize(&value).map(UpdateLinksParams).map_err(|e| D::Error::custom(located(&e)))
+        super::path_de::deserialize_value(&value).map(UpdateLinksParams).map_err(|e| D::Error::custom(located(&e)))
     }
 }
 
@@ -688,9 +702,31 @@ pub struct RelinkResult {
     pub joint_deviations: Vec<JointDeviation>,
     /// Occurrences whose solved world pose moved after the relink.
     pub moved_occurrences: Vec<MovedOccurrence>,
+    /// Joints the relink removed (their part is gone, or the linked design no longer has them),
+    /// with why.
+    pub removed_joints: Vec<JointDiagnostic>,
+    /// Motion links (couplings between two joints) the relink removed, with why.
+    pub removed_motion_links: Vec<RemovedMotionLink>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+}
+
+/// A motion link a relink removed: the two joints it coupled, by id and name, and the value of
+/// each it tied (two links between the same joints tie different values).
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RemovedMotionLink {
+    /// The driving joint, by id.
+    pub a: u64,
+    /// The driving value's index, as `joint.list` gives it for the link.
+    pub ia: usize,
+    pub a_name: String,
+    /// The driven joint, by id.
+    pub b: u64,
+    /// The driven value's index, as `joint.list` gives it for the link.
+    pub ib: usize,
+    pub b_name: String,
+    pub why: String,
 }
 
 /// A joint the solver reports after a relink.
@@ -770,7 +806,9 @@ pub struct BreakLinkResult {
     /// What stayed behind or came in as it was: joints to the linked design's own bodies, STEP
     /// links that have no history.
     pub notices: Vec<String>,
-    /// What went wrong: a linked file that could not be read, so its history did not come in.
+    /// What went wrong or was lost: a linked file that could not be read, so its history did not
+    /// come in; the joints a flexible occurrence had from its design, which Break Link removes;
+    /// components the link held that can now move on their own.
     pub warnings: Vec<String>,
     /// Those of `warnings` that say a link's history did not come in (File → Package reports
     /// them apart). Not part of the reply.
@@ -791,10 +829,19 @@ pub struct RenamedParameter {
     pub to: String,
 }
 
-/// `component.links` takes no parameters.
+/// List the linked components, or find the design file one component is made in.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
-pub struct LinksParams {}
+pub struct LinksParams {
+    /// Only the design file this component, by id or name, is made in. A linked component gives
+    /// its own link. A component that a linked design keeps inside it gives the file of the
+    /// design it is linked to there, at any depth, or of the design that holds it when it is no
+    /// link there; `path` is then relative to this design, and `changed` is null. Any other
+    /// component gives no link. Default: every linked component.
+    #[serde(default, deserialize_with = "component", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "ComponentRef")]
+    pub component: Option<ComponentRef>,
+}
 
 /// What `component.links` returns: every linked component and whether its file is there.
 #[derive(Debug, Serialize, JsonSchema)]
@@ -929,6 +976,11 @@ pub struct ExtractParams {
     #[serde(default, deserialize_with = "path_required", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "path_schema")]
     pub path: Option<String>,
+    /// Keep the component's own subcomponents as components inside it (a linked subassembly).
+    /// Default: false: every body goes into the one linked component. With true the reply names
+    /// no `copies`, which `component.replace_with_link` can't link to such a link.
+    #[serde(default)]
+    pub structure: Option<bool>,
 }
 
 /// What `component.extract` returns.
@@ -1055,7 +1107,7 @@ impl<'de> Deserialize<'de> for ReplaceWithLinkParams {
         if let Some(keys) = value.as_object_mut().filter(|o| o.contains_key("with")) {
             keys.remove("path");
         }
-        serde_path_to_error::deserialize(&value).map(ReplaceWithLinkParams).map_err(|e| D::Error::custom(located(&e)))
+        super::path_de::deserialize_value(&value).map(ReplaceWithLinkParams).map_err(|e| D::Error::custom(located(&e)))
     }
 }
 
@@ -1081,7 +1133,7 @@ pub struct ReplaceWithLinkResult {
     pub name: String,
     /// The components that went, by name.
     pub replaced: Vec<String>,
-    /// Joints to check.
+    /// Joints to check, and how many entries of an overlong `components` were ignored.
     pub warnings: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

@@ -50,6 +50,13 @@ pub trait Runtime: Backend {
     fn set_thread_rigor(&self, _rigor: crate::Rigor) -> crate::Rigor {
         crate::Rigor::Certified
     }
+    /// Whether this thread's calls of the kernel from now on try work again whose result the body
+    /// check refused, giving what it was before, for the caller to put back: the kernel then
+    /// answers with no result it knows to be less exact than the refused one. A kernel with no
+    /// such results ignores it and always gives `false`.
+    fn set_thread_second_try(&self, _on: bool) -> bool {
+        false
+    }
     /// Forgets the last failed call on this thread, before the work whose failure is asked about.
     /// A kernel that keeps no failure codes has nothing to forget.
     fn clear_failures(&self) {}
@@ -71,61 +78,17 @@ pub trait Runtime: Backend {
     fn corner_edges_not_computed(&self, _code: &crate::ErrorCode) -> bool {
         false
     }
-}
-
-/// A failed kernel call's stable code: the call, the kernel's number for the kind of failure,
-/// the kernel routine and the kernel's class of the error. Every part is a static string or a
-/// number, nothing from the model, so two failures of one kind carry equal codes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct FailureCode {
-    /// The call that failed (`"fillet"`, `"frame_member"`).
-    pub call: &'static str,
-    /// The kernel's stable number of the kind of failure; [`FailureCode::OPS`] for a failure the
-    /// kernel's operations decided themselves, with no kernel error behind it.
-    pub kind: u16,
-    /// The kernel routine that failed, a module path; for [`FailureCode::OPS`], the name of the
-    /// operations' error.
-    pub operation: &'static str,
-    /// The kernel's class of the error, as the kernel gives it.
-    pub class: ErrorClass,
-}
-
-impl FailureCode {
-    /// The kind of a failure the kernel's operations decided themselves.
-    pub const OPS: u16 = 0;
-}
-
-/// What a kernel's error says about its way out.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum ErrorClass {
-    /// A fact of the geometry: the way out is a different input.
-    Refusal,
-    /// The kernel's fault: report it.
-    Defect,
-    /// A part of the kernel not there yet, or a preparation the caller skipped.
-    PortFailure,
-    /// None of the classes, claiming nothing.
-    Unclassed,
-}
-
-impl ErrorClass {
-    /// The class's stable name: `refusal`, `defect`, `port_failure` or `unclassed`.
-    #[must_use]
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Refusal => "refusal",
-            Self::Defect => "defect",
-            Self::PortFailure => "port_failure",
-            Self::Unclassed => "unclassed",
-        }
+    /// Whether `code` is a result refused because it is not a closed solid.
+    fn not_a_closed_solid(&self, _code: &crate::ErrorCode) -> bool {
+        false
     }
 }
 
-impl std::fmt::Display for ErrorClass {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.name())
-    }
-}
+/// A failed kernel call's stable code (the call, the kernel's number for the kind of failure, the
+/// kernel routine) and the class of its error: solidcore-failure's, the one definition every
+/// kernel and solidcore-ops give (RFC 0024 §14.2). Every part is a static string or a number,
+/// nothing from the model, so two failures of one kind carry equal codes.
+pub use solidcore_failure::{ErrorClass, FailureCode};
 
 /// A failed kernel call's code as data to keep and send, with any kernel's code: the call
 /// (`"blend"`), the kernel's stable number for the kind of failure (`kind`), the kernel routine

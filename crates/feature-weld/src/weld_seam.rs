@@ -214,7 +214,7 @@ pub struct SeamWeld {
 }
 
 /// Something about a seam the user should know, though it builds.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum SeamNotice {
     /// The path turns a sharp corner at joint `joint` (the end of piece `joint - 1`), by `angle`
     /// radians about `normal`: a seam wheel cannot follow it; the band is rounded there.
@@ -987,7 +987,7 @@ fn under(sheet: &Body, column: &Body, u: [f64; 3]) -> Result<Under> {
         };
         // a point inside the edge: its middle polyline point, or a straight edge's middle
         let mid = match along[..] {
-            [a, b] => solidcraft_kernel::api::record::Vec3::new((a.x + b.x) / 2.0, (a.y + b.y) / 2.0, (a.z + b.z) / 2.0),
+            [a, b] => (a + b) / 2.0,
             [] | [_] => continue,
             _ => along[along.len() / 2],
         };
@@ -1014,7 +1014,7 @@ fn flat_stack(sheets: &[&Body], site: &SeamSite) -> Result<bool> {
 }
 
 impl SeamPiece {
-    fn to(&self) -> [f64; 3] {
+    pub(crate) fn to(&self) -> [f64; 3] {
         match *self {
             Self::Line { to } | Self::Arc { to, .. } => to,
         }

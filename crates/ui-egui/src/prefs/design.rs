@@ -12,6 +12,9 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
         "ui.mass_unit",
         "ui.mass_decimals",
         "prefs.parameter_list_rows",
+        "prefs.grid_match_design_unit",
+        "prefs.grid_step",
+        "prefs.grid_unit",
         "prefs.origin_plane_names",
         "prefs.origin_plane_size",
         "prefs.stand_up_unknown",
@@ -108,6 +111,12 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
             });
             for (setting, help, target, legacy) in [
                 (
+                    setting::default_units_for_imports as fn(&mut SolveApp, &mut egui::Ui) -> egui::Response,
+                    "prefs.default_units_for_imports_tip",
+                    "default_units_for_imports",
+                    "Open STEP and other files in the units of new designs",
+                ),
+                (
                     setting::step_values as fn(&mut SolveApp, &mut egui::Ui) -> egui::Response,
                     "ui.step_values_tip",
                     "step_values",
@@ -121,13 +130,31 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                 ),
             ] {
                 ui.horizontal_wrapped(|ui| {
-                    let response = setting(app, ui).backing_on_hover_text(app.tr_by_id(help));
+                    let response = setting(app, ui);
+                    let show_wheel = target == "step_values" && app.preferences.step_values;
+                    let help = if show_wheel && app.preferences.wheel_focused_only { "prefs.wheel_focused_only_tip" } else { help };
+                    let response = response.backing_on_hover_text(app.tr_by_id(help));
                     crate::scenario::publish_target(&format!("prefs:{target}"), response.rect);
                     crate::scenario::publish_target(&format!("dialog:{legacy}"), response.rect);
                     if !crate::ui_kit::settings_search::suppress_chrome(ui) {
                         ui_kit::help_icon(ui, app.tr_by_id(help));
                     }
+                    if show_wheel {
+                        let mut choice = usize::from(app.preferences.wheel_focused_only);
+                        let options = [tr!(app, "prefs.wheel_on_hover"), tr!(app, "prefs.wheel_focused_only")];
+                        let segments = ui_kit::Segments {
+                            intrinsic: true,
+                            targets: &["prefs:wheel_focused_only:hover", "prefs:wheel_focused_only:focused"],
+                            ..Default::default()
+                        };
+                        if ui_kit::segmented(ui, &mut choice, &options, segments) {
+                            app.preferences.wheel_focused_only = choice == 1;
+                        }
+                    }
                 });
+                if target == "step_values" {
+                    fine_step_key(app, ui);
+                }
             }
         });
         // When SMLib's full check runs while features are computed (`diagnostics.validation`).
@@ -160,6 +187,14 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                         app.preferences.default_projection = *projection;
                     }
                 });
+                ui.horizontal_wrapped(|ui| {
+                    let help = tr!(app, "prefs.warn_other_projection_help");
+                    let response = setting::warn_other_projection(app, ui).backing_on_hover_text(help);
+                    crate::scenario::publish_target("prefs:warn_other_projection", response.rect);
+                    if !crate::ui_kit::settings_search::suppress_chrome(ui) {
+                        ui_kit::help_icon(ui, help);
+                    }
+                });
                 // Each kind's built-ins, by size: the kind is the row's, so each shows its paper's title.
                 // A template file chosen (#22120) is the list's first entry, by its file name; Choose
                 // File… picks one.
@@ -171,8 +206,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                     ("ui.template_for_new_assembly_drawings", "pref_assembly_drawing_template", &mut p.assembly_drawing_template, true),
                 ] {
                     let file = super::is_template_file(chosen).then(|| chosen.clone());
-                    let mut names: Vec<String> =
-                        template::BUILT_INS.iter().copied().filter(|name| super::is_template_for(name, assembly)).map(str::to_string).collect();
+                    let mut names: Vec<String> = super::templates_for(assembly).into_iter().map(str::to_string).collect();
                     let mut titles: Vec<String> = names.iter().filter_map(|name| template::title(name)).collect();
                     if let Some(file) = &file {
                         let shown = std::path::Path::new(file).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| file.clone());
@@ -204,10 +238,11 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                     });
                 }
                 if let Some(assembly) = browse {
+                    let session = app.prefs_window.session();
                     app.pick_open_for(&[solidcraft_engine::io::TEMPLATE_EXT, solidcraft_engine::io::DRAWING_EXT, "json"], move |app, path| {
                         // Preferences closed (Cancel or OK) while the dialog was open: its answer
-                        // belongs to nothing any more.
-                        if !app.prefs_window.shell.open {
+                        // belongs to nothing any more, also once Preferences is opened again.
+                        if app.prefs_window.session() != session {
                             return;
                         }
                         let Some(path) = path.filter(|path| super::is_template_file(path)) else { return };
@@ -217,6 +252,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                 }
                 let label = tr!(app, "ui.sheet_page.colour").to_owned();
                 ui_kit::row(ui, &label, |ui| crate::drawing_sheet_page::colour_choice(app, ui));
+                crate::drawing_sheet_page::line_colour_rows(app, ui);
                 let label = tr!(app, "ui.drawing_sheets.visibility").to_string();
                 ui_kit::row(ui, &label, |ui| crate::drawing_workspace::sheets_visibility_choice(app, ui));
                 setting::drawing_calibration(app, ui);
@@ -303,9 +339,8 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
         export_name(app, ui, label_width);
         folders(app, ui, label_width);
         origin_plane_names(app, ui, label_width);
+        viewport_grid(app, ui, label_width);
         ui_kit::settings_section(ui, "forms", tr!(app, "prefs.forms"), |ui| {
-            let response = setting::forms_compact_editor(app, ui).backing_on_hover_text(tr!(app, "prefs.forms_compact_editor_help"));
-            crate::scenario::publish_target("prefs:forms_compact_editor", response.rect);
             let response = setting::forms_drag_feedback(app, ui).backing_on_hover_text(tr!(app, "prefs.forms_drag_feedback_help"));
             crate::scenario::publish_target("prefs:forms_drag_feedback", response.rect);
             if cfg!(not(target_arch = "wasm32")) {
@@ -315,7 +350,8 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
             setting::forms_greedy_selection(app, ui);
             let response = setting::forms_preserve_selection(app, ui).backing_on_hover_text(tr!(app, "prefs.forms_preserve_selection_help"));
             crate::scenario::publish_target("prefs:forms_preserve_selection", response.rect);
-            let response = setting::forms_region_selection(app, ui).backing_on_hover_text(tr!(app, "forms.prototype.region_help"));
+            let help = crate::tool_modifiers::mac_key_names(ui.ctx(), tr!(app, "forms.prototype.region_help")).into_owned();
+            let response = setting::forms_region_selection(app, ui).backing_on_hover_text(help);
             crate::scenario::publish_target("prefs:forms_region_selection", response.rect);
             setting::forms_match_adjacent(app, ui);
             setting::forms_surface_partition(app, ui);
@@ -421,6 +457,14 @@ fn export_name(app: &mut SolveApp, ui: &mut egui::Ui, label_width: f32) {
                 ui_kit::help_icon(ui, tr!(app, "ui.glb_export_hierarchy_help"));
             }
         });
+        // STEP assembly export occurrence `:n` index suffixes (#31153).
+        ui.horizontal_wrapped(|ui| {
+            let response = setting::step_export_instance_suffix(app, ui);
+            crate::scenario::publish_target("prefs:step_export_instance_suffix", response.rect);
+            if !crate::ui_kit::settings_search::suppress_chrome(ui) {
+                ui_kit::help_icon(ui, tr!(app, "ui.step_export_instance_suffix_help"));
+            }
+        });
     });
 }
 
@@ -477,8 +521,9 @@ fn folder_row(app: &mut SolveApp, ui: &mut egui::Ui, folder: Folder) {
             crate::scenario::publish_target(&format!("prefs:{name}:browse"), response.rect);
             if response.clicked() {
                 let current = folder.value(&mut app.preferences).clone();
+                let session = app.prefs_window.session();
                 app.pick_folder(&current, move |app, path| {
-                    if let Some(path) = path {
+                    if let Some(path) = path.filter(|_| app.prefs_window.session() == session) {
                         *folder.value(&mut app.preferences) = path;
                     }
                 });
@@ -492,6 +537,46 @@ fn folder_row(app: &mut SolveApp, ui: &mut egui::Ui, folder: Folder) {
             }
             let (_, response) = ui_kit::text_field_reserving(ui, folder.value(&mut app.preferences), &hint, 0.0);
             crate::scenario::publish_target(&format!("prefs:{name}"), response.rect);
+        });
+    });
+}
+
+fn viewport_grid(app: &mut SolveApp, ui: &mut egui::Ui, label_width: f32) {
+    ui_kit::settings_section(ui, "viewport_grid", tr!(app, "prefs.grid"), |ui| {
+        ui_kit::settings_form(ui, label_width, |ui| {
+            let match_unit =
+                ui_kit::row(ui, tr!(app, "prefs.grid_match_design_unit"), |ui| ui_kit::checkbox(ui, "", &mut app.preferences.grid_match_design_unit))
+                    .backing_on_hover_text(tr!(app, "prefs.grid_match_design_unit_hint"));
+            crate::scenario::publish_target("prefs:grid_match_design_unit", match_unit.rect);
+            ui_kit::row(ui, tr!(app, "prefs.grid_unit"), |ui| {
+                let shown = crate::prefs::grid_length_unit(&app.preferences, &app.session.doc.units);
+                let mut selected = UNITS.iter().position(|u| **u == *shown).unwrap_or(0);
+                ui.add_enabled_ui(!app.preferences.grid_match_design_unit, |ui| {
+                    if ui_kit::segmented(
+                        ui,
+                        &mut selected,
+                        UNITS,
+                        ui_kit::Segments {
+                            intrinsic: true,
+                            targets: &[
+                                "prefs:grid_units:mm",
+                                "prefs:grid_units:cm",
+                                "prefs:grid_units:m",
+                                "prefs:grid_units:in",
+                                "prefs:grid_units:ft",
+                            ],
+                            ..Default::default()
+                        },
+                    ) && let Some(unit) = UNITS.get(selected)
+                    {
+                        app.preferences.grid_units = (*unit).into();
+                    }
+                })
+                .response
+            })
+            .backing_on_hover_text(tr!(app, "prefs.grid_unit_hint"));
+            ui_kit::row(ui, tr!(app, "prefs.grid_step"), |ui| ui_kit::whole_number_field(ui, &mut app.preferences.grid_subdivisions, 2..=1000, ""))
+                .backing_on_hover_text(tr!(app, "prefs.grid_subdivisions_hint"));
         });
     });
 }
@@ -565,4 +650,25 @@ fn origin_plane_names(app: &mut SolveApp, ui: &mut egui::Ui, label_width: f32) {
 /// The Length decimals example: 12.5 in `units` (not 12.5 mm), with `decimals`.
 pub(super) fn length_decimals_sample(units: &str, decimals: u8) -> String {
     format_length(12.5 / unit_scale(units).0, units, decimals)
+}
+
+/// The key held for fine steps, under the stepping it belongs to (#37117). Shown with stepping off
+/// too: the dimension window steps then as well.
+fn fine_step_key(app: &mut SolveApp, ui: &mut egui::Ui) {
+    let help = if app.preferences.fine_step_key == FineStepKey::Shift {
+        tr!(app, "prefs.fine_step_key_tip_alt", alt = &FineStepKey::Alt.label()).to_string()
+    } else {
+        tr!(app, "prefs.fine_step_key_tip", shift = &FineStepKey::Shift.label()).to_string()
+    };
+    ui_kit::settings_row_help(ui, tr!(app, "prefs.fine_step_key"), &help, |ui| {
+        let labels = FineStepKey::ALL.map(FineStepKey::label);
+        let options = labels.each_ref().map(String::as_str);
+        let mut choice = FineStepKey::ALL.iter().position(|k| *k == app.preferences.fine_step_key).unwrap_or(0);
+        let targets = &["prefs:fine_step_key:alt", "prefs:fine_step_key:shift", "prefs:fine_step_key:ctrl"];
+        if ui_kit::segmented(ui, &mut choice, &options, ui_kit::Segments { intrinsic: true, targets, ..Default::default() })
+            && let Some(key) = FineStepKey::ALL.get(choice)
+        {
+            app.preferences.fine_step_key = *key;
+        }
+    });
 }

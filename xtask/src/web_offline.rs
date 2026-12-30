@@ -23,6 +23,9 @@ const BUILD: &str = "build.json";
 /// subsets under `fonts/` in apps/solidcraft-web): not kept for offline use, so not every user
 /// downloads them. The worker leaves them to the network.
 const ON_DEMAND: &[&str] = &["fonts/"];
+/// A file larger than this is listed with the SHA-256 of each of its parts of this size, and kept part
+/// by part (sw.js `keepParts`): a phone hasn't the memory to hold the app's wasm whole (#42290).
+pub const PART_SIZE: usize = 16 * 1024 * 1024;
 /// The version that makes sw.js retire (the template's own).
 const RETIRE_VERSION: &str = "dev";
 
@@ -53,7 +56,7 @@ pub fn generate(root: &Path, dir: &Path) -> Result<(String, usize), String> {
     if !files.iter().any(|(name, _)| name == "index.html") {
         return Err(format!("web-offline: {} has no index.html", dir.display()));
     }
-    let manifest: Vec<Value> = files.iter().map(|(name, bytes)| json!({ "file": name, "sha256": sha256(bytes) })).collect();
+    let manifest: Vec<Value> = files.iter().map(|(name, bytes)| entry(name, bytes, PART_SIZE)).collect();
     let manifest = Value::Array(manifest);
     let digest = sha256(manifest.to_string().as_bytes());
     let version = format!("{}-{}", env!("CARGO_PKG_VERSION"), digest.get(..16).unwrap_or(&digest));
@@ -99,8 +102,18 @@ fn list(dir: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
     Ok(out)
 }
 
+/// How `sw.js` and `build.json` list a file.
+fn entry(name: &str, bytes: &[u8], part_size: usize) -> Value {
+    let mut entry = json!({ "file": name, "sha256": sha256(bytes), "size": bytes.len() });
+    if bytes.len() > part_size {
+        entry["part_size"] = part_size.into();
+        entry["parts"] = bytes.chunks(part_size).map(sha256).collect();
+    }
+    entry
+}
+
 /// Lower-case hex SHA-256, as the worker's `crypto.subtle.digest` check computes it.
-fn sha256(bytes: &[u8]) -> String {
+pub fn sha256(bytes: &[u8]) -> String {
     Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -154,6 +167,13 @@ mod tests {
     }
 
     #[test]
+    fn a_large_file_is_listed_with_its_parts() {
+        assert_eq!(entry("a", b"abc", 3), json!({ "file": "a", "sha256": sha256(b"abc"), "size": 3 }));
+        let parts = [sha256(b"abc"), sha256(b"abc"), sha256(b"d")];
+        assert_eq!(entry("a", b"abcabcd", 3), json!({ "file": "a", "sha256": sha256(b"abcabcd"), "size": 7, "part_size": 3, "parts": parts }));
+    }
+
+    #[test]
     fn generate_lists_every_file_with_its_digest() {
         let dir = std::env::temp_dir().join(format!("solidcraft-web-offline-unit-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -169,8 +189,23 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(n, 2, "on-demand files aren't listed");
         assert_eq!(build["version"], version.as_str());
-        assert_eq!(build["files"][1], json!({ "file": "snippets/a.js", "sha256": sha256(b"abc") }));
+        assert_eq!(build["files"][1], json!({ "file": "snippets/a.js", "sha256": sha256(b"abc"), "size": 3 }));
         assert_eq!(build["files"][0]["file"], "index.html");
+    }
+
+    /// The page must not preload the wasm (Safari then keeps a second copy, #42290), but the app finds
+    /// the files it starts its compute worker with, and the key of its mesh cache, in these links.
+    #[test]
+    fn the_page_names_its_wasm_without_preloading_it() {
+        let read = |path: &str| std::fs::read_to_string(crate::root().join("apps/solidcraft-web").join(path)).unwrap();
+        let trunk: toml::Table = read("Trunk.toml").parse().unwrap();
+        let links = trunk["build"]["pattern_preload"].as_str().unwrap();
+        assert!(links.contains(r#"<link rel="modulepreload" href="{base}{js}""#), "{links}");
+        assert!(links.contains(r#"<link rel="solidcraft-wasm" href="{base}{wasm}">"#), "{links}");
+        assert_eq!(links.matches("{wasm}").count(), 1, "{links}");
+        for source in ["src/form_check_worker.rs", "src/mesh_loader.rs"] {
+            assert!(read(source).contains("link[rel='solidcraft-wasm'][href$='_bg.wasm']"), "{source}");
+        }
     }
 
     #[test]

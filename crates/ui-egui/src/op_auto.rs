@@ -15,6 +15,9 @@
 //! - A Join the window does not choose (picked by hand, or with the preference off) is evaluated
 //!   ahead the same way, so OK takes it rather than running the boolean then (T-4536). An edit
 //!   is not.
+//! - A Cut is evaluated beside its window as well, in a check of its own (`SolveApp::cut_check`), a
+//!   new one or an edit: its preview shows only the tool, so this is what tells the window that the
+//!   cut leaves a closed cavity (#35111). OK doesn't wait for it, and takes a new cut it has done.
 //! - A check for inputs since changed is asked to stop rather than run to its end, and the new
 //!   inputs start once they stand still for [`QUIET_MS`] (T-4536). Inputs that change while
 //!   nothing runs start at once.
@@ -95,8 +98,16 @@ pub fn start_new_body(app: &SolveApp, d: &mut Dialog) {
     d.op_auto.manual = true;
 }
 
-/// What a check found, with the Join it evaluated when the material joins.
-type Found = (Option<Addition>, Option<solidcraft_engine::Evaluated>);
+/// What a check found.
+#[derive(Default)]
+struct Found {
+    /// What the material does, when the window chooses by it.
+    addition: Option<Addition>,
+    /// The Join, when the material joins, or the Cut it evaluated.
+    evaluated: Option<solidcraft_engine::Evaluated>,
+    /// The bodies that Cut leaves a closed cavity in.
+    sealed: Vec<String>,
+}
 
 /// How long a window's inputs stand still before their check starts, when they changed while the
 /// check of the inputs before them still ran (T-4536): a value typed digit by digit costs one
@@ -115,6 +126,8 @@ enum Check {
     Choose { inside: bool },
     /// A Join the window keeps: evaluated ahead for OK.
     Join,
+    /// The window's Cut, and the bodies it leaves a closed cavity in (#35111).
+    Cut,
 }
 
 /// The finished checks and the one running, for the open window.
@@ -128,12 +141,43 @@ pub struct OpCheck {
     /// The Join the last check evaluated, with its commands and the design revision: OK of the
     /// same commands takes it rather than computing it again.
     joined: Option<(Vec<(String, Value)>, u64, solidcraft_engine::Evaluated)>,
+    /// The bodies the last finished check's Cut leaves a closed cavity in ([`Self::sealed`]).
+    sealed: Vec<String>,
+    /// The window ([`Dialog::opened`]) and the design revision `sealed` is about ([`cut_ahead`]).
+    cut_of: Option<(u64, u64)>,
     /// Checks for inputs since changed, asked to stop: dropped once they end ([`DETACHED`]).
     detached: Vec<std::sync::mpsc::Receiver<Found>>,
     /// Inputs waiting to stand still and when they changed to them (ms), for [`QUIET_MS`].
     inputs: Option<(u64, f64)>,
     /// Inputs are waiting to stand still before their check starts.
     waiting: bool,
+    /// Test only: a latch the next check started waits on before it evaluates (that start
+    /// takes it), so a test knows the check is still running.
+    #[cfg(test)]
+    held: Option<std::sync::Arc<Latch>>,
+}
+
+/// Test only: closed until [`Latch::open`]; a check started with it held waits there first.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct Latch {
+    open: std::sync::Mutex<bool>,
+    opened: std::sync::Condvar,
+}
+
+#[cfg(test)]
+impl Latch {
+    fn wait(&self) {
+        let mut open = self.open.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        while !*open {
+            open = self.opened.wait(open).unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+
+    pub(crate) fn open(&self) {
+        *self.open.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+        self.opened.notify_all();
+    }
 }
 
 impl OpCheck {
@@ -151,6 +195,7 @@ impl OpCheck {
         self.running = None;
         self.done = None;
         self.joined = None;
+        self.sealed.clear();
         self.detached.clear();
         self.inputs = None;
         self.waiting = false;
@@ -175,16 +220,24 @@ impl OpCheck {
         // A detached check's result is never used: drop it once it is done.
         self.detached.retain(|rx| matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
         let Some((key, _, _, rx)) = &self.running else { return };
-        let (result, evaluated) = match rx.try_recv() {
+        let found = match rx.try_recv() {
             Ok(found) => found,
             Err(std::sync::mpsc::TryRecvError::Empty) => return,
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => (None, None),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Found::default(),
         };
-        self.done = Some((*key, result));
+        self.done = Some((*key, found.addition));
+        self.sealed = found.sealed;
         self.progress = None;
         if let Some((_, cmds, revision, _)) = self.running.take() {
-            self.joined = evaluated.map(|e| (cmds, revision, e));
+            self.joined = found.evaluated.map(|e| (cmds, revision, e));
         }
+    }
+
+    /// The bodies the window's Cut leaves a closed cavity in, as the last finished check found them:
+    /// they stay while the Cut of newer inputs is worked out, so a value typed digit by digit or
+    /// dragged doesn't take the window's warning away and bring it back.
+    pub(crate) fn sealed(&self) -> &[String] {
+        &self.sealed
     }
 
     /// A check of exactly `cmds` at `revision` is running.
@@ -249,11 +302,17 @@ impl OpCheck {
         let job = cmds.clone();
         let progress = std::sync::Arc::new(solidcraft_engine::doc::progress::Progress::default());
         let watching = progress.clone();
+        #[cfg(test)]
+        let held = self.held.take();
         let spawned = std::thread::Builder::new().name("operation check".into()).spawn(move || {
+            #[cfg(test)]
+            if let Some(latch) = &held {
+                latch.wait();
+            }
             let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 solidcraft_engine::doc::progress::watch(watching, || run(ahead, &job, check))
             }))
-            .unwrap_or((None, None));
+            .unwrap_or_default();
             let _ = tx.send(found);
         });
         match spawned {
@@ -261,60 +320,77 @@ impl OpCheck {
                 self.running = Some((key, cmds, revision, rx));
                 self.progress = Some(progress);
             }
-            Err(_) => self.done = Some((key, None)),
+            Err(_) => {
+                self.done = Some((key, None));
+                self.sealed.clear();
+            }
         }
     }
 
     /// No threads on the web: check right away.
     #[cfg(target_arch = "wasm32")]
     fn start(&mut self, key: u64, ahead: solidcraft_engine::Ahead, cmds: Vec<(String, Value)>, revision: u64, check: Check) {
-        let (result, evaluated) = run(ahead, &cmds, check);
-        self.done = Some((key, result));
-        self.joined = evaluated.map(|e| (cmds, revision, e));
+        let found = run(ahead, &cmds, check);
+        self.done = Some((key, found.addition));
+        self.sealed = found.sealed;
+        self.joined = found.evaluated.map(|e| (cmds, revision, e));
     }
 }
 
 /// What `check` finds of `cmds`.
 fn run(ahead: solidcraft_engine::Ahead, cmds: &[(String, Value)], check: Check) -> Found {
     match check {
-        Check::Choose { inside } => ahead.addition(cmds, inside),
-        Check::Join => (None, ahead.evaluate(cmds).ok()),
+        Check::Choose { inside } => {
+            let (addition, evaluated) = ahead.addition(cmds, inside);
+            Found { addition, evaluated, ..Found::default() }
+        }
+        Check::Join => Found { evaluated: ahead.evaluate(cmds).ok(), ..Found::default() },
+        Check::Cut => {
+            ahead.evaluate_cut(cmds).map_or_else(|_| Found::default(), |(e, sealed)| Found { evaluated: Some(e), sealed, ..Found::default() })
+        }
     }
 }
 
 /// The window's commands as the check runs them (New Body, Join or a Cut this window chose all
-/// run as a Join), with what tells them from other inputs.
-fn check_commands(cmds: &[(String, Value)], revision: u64, shown: Option<Vec<String>>) -> (Vec<(String, Value)>, u64) {
+/// run as the same Join), with what tells them from other inputs.
+fn check_commands(cmds: &[(String, Value)], revision: u64, shown: Option<Vec<String>>, join_targets: &[String]) -> (Vec<(String, Value)>, u64) {
     let mut out = cmds.to_vec();
     for (command, p) in &mut out {
-        let mut was_new = false;
-        if let Some(op) = p.get_mut("operation")
-            && op.as_str().is_some_and(|o| matches!(o, "new" | "join" | "cut"))
-        {
-            was_new = op.as_str() == Some("new");
-            *op = Value::from("join");
-            // Only a cut keeps the material it removes (#29393): the Join the check runs keeps none,
-            // and is refused with it.
-            if let Some(map) = p.as_object_mut() {
-                map.remove("keep_removed");
-            }
-        }
         let Some(map) = p.as_object_mut() else { continue };
-        // Extrude's New Body checks as the Join its window sends with Target Bodies at All, To
-        // body apart included: a change between the two keeps the check (and the Join OK takes).
-        if was_new && command == "solid.extrude" && !map.contains_key("targets") && !map.contains_key("participants") {
-            map.insert("participants".into(), Value::Array(Vec::new()));
-            map.insert("all_bodies_touched".into(), Value::Bool(true));
-            if map.contains_key("to") || map.contains_key("to2") {
-                map.insert("to_body_apart".into(), Value::Bool(true));
+        let has_auto_op = map.get_mut("operation").is_some_and(|op| {
+            let matches = op.as_str().is_some_and(|o| matches!(o, "new" | "join" | "cut"));
+            if matches {
+                *op = Value::from("join");
             }
+            matches
+        });
+        if !has_auto_op {
+            continue;
         }
-        // The choice goes by what is shown, as it does for every window, though Target Bodies' All
-        // takes hidden bodies too once made.
-        if let Some(shown) = &shown
-            && map.remove("all_bodies_touched").is_some()
-        {
+        // Only a cut keeps the material it removes (#29393): the Join the check runs keeps none,
+        // and is refused with it. Body Name is only sent for New Body (or a cut keeping removed
+        // material), so drop it here so every operation shares one check key.
+        map.remove("keep_removed");
+        map.remove("body_name");
+        // Every window that chooses its operation sends Target Bodies on Join/Cut and omits them
+        // on New Body, and a Join from a profile on a body's face defaults to that body (including
+        // a moved subcomponent's body, #32041) while Cut defaults to All. Normalize every
+        // operation to the same Join target scope so New Body, Join and Cut share one check key
+        // (and the Join OK takes) instead of oscillating (#35310). The choice still goes by shown
+        // bodies when some are hidden, though Target Bodies' All takes hidden bodies once made.
+        map.remove("targets");
+        map.remove("target_features");
+        map.remove("all_bodies_touched");
+        map.insert("participants".into(), Value::Array(Vec::new()));
+        if !join_targets.is_empty() {
+            map.insert("targets".into(), Value::from(join_targets.to_vec()));
+        } else if let Some(shown) = &shown {
             map.insert("targets".into(), Value::from(shown.clone()));
+        } else {
+            map.insert("all_bodies_touched".into(), Value::Bool(true));
+        }
+        if command == "solid.extrude" && (map.contains_key("to") || map.contains_key("to2")) {
+            map.insert("to_body_apart".into(), Value::Bool(true));
         }
     }
     use std::hash::{Hash, Hasher};
@@ -325,8 +401,14 @@ fn check_commands(cmds: &[(String, Value)], revision: u64, shown: Option<Vec<Str
 }
 
 /// Bring the window's operation in step with its material (once per frame, after Extrude's own
-/// choice and before the window is drawn).
+/// choice and before the window is drawn), then work out its Cut beside it.
 pub fn update(app: &mut SolveApp, d: &mut Dialog) {
+    choose(app, d);
+    cut_ahead(app, d);
+}
+
+/// The window's own choice of operation, and the Join it is evaluated by.
+fn choose(app: &mut SolveApp, d: &mut Dialog) {
     d.op_auto.pending = false;
     // A check still running is taken in whatever the window does now, so it never looks busy.
     app.op_check.poll();
@@ -349,7 +431,7 @@ pub fn update(app: &mut SolveApp, d: &mut Dialog) {
         return;
     }
     let changed = if rule.extrude { !matches!(d.kind, Kind::Extrude { auto_op: true, .. }) } else { d.op_auto.set.is_some_and(|set| set != op) };
-    if picked || changed {
+    if picked || changed || crate::dialogs::targets::picked_by_hand(&d.inputs, &d.auto_targets) {
         d.op_auto.manual = true;
         // Extrude's own choice stops too.
         if let Kind::Extrude { auto_op, .. } = &mut d.kind {
@@ -378,7 +460,8 @@ pub fn update(app: &mut SolveApp, d: &mut Dialog) {
         d.op_auto.set = Some(op);
         return;
     };
-    let (cmds, key) = check_commands(&cmds, app.session.revision, solidcraft_engine::shown_scope(&app.session));
+    let join_targets = crate::dialogs::targets::join_default_targets(&app.session, d);
+    let (cmds, key) = check_commands(&cmds, app.session.revision, solidcraft_engine::shown_scope(&app.session), &join_targets);
     let session = &app.session;
     let found = app.op_check.result(key, || session.ahead(), cmds, session.revision, Check::Choose { inside: rule.cut });
     let chosen = match found {
@@ -436,6 +519,74 @@ fn join_ahead(app: &mut SolveApp, d: &mut Dialog, op: usize) {
     d.op_auto.pending = found.is_none();
 }
 
+impl SolveApp {
+    /// What was evaluated beside the window `d` for exactly `cmds`, for its OK to take: its Join, or
+    /// a new feature's Cut. An edit runs on the design as it was before the window opened, so it
+    /// computes its own.
+    pub(crate) fn evaluated_beside(&self, d: &Dialog, cmds: &[(String, Value)]) -> Option<solidcraft_engine::Evaluated> {
+        let revision = self.session.revision;
+        let cut = || if d.editing.is_none() { self.cut_check.joined_for(cmds, revision) } else { None };
+        self.op_check.joined_for(cmds, revision).or_else(cut)
+    }
+}
+
+/// Whether the window is set to Cut: the commands of any other are not worked out for its cut,
+/// which [`cut_ahead`] would do on every frame.
+fn set_to_cut(kind: &Kind) -> bool {
+    match kind {
+        // The one window with an Operation and no Target Bodies.
+        Kind::BoundaryFill { operation, .. } => *operation == CUT,
+        kind => crate::dialogs::targets::operation(kind) == Some(CUT),
+    }
+}
+
+/// Whether what the window makes can cut: a window with an Operation when that is Cut, and one
+/// without (a Pattern, a Mirror) always, as the features it copies may.
+pub(crate) fn may_cut(kind: &Kind) -> bool {
+    let operation = match kind {
+        Kind::BoundaryFill { operation, .. } | Kind::Combine { operation, .. } => Some(*operation),
+        kind => crate::dialogs::targets::operation(kind),
+    };
+    operation.is_none_or(|operation| operation == CUT)
+}
+
+/// Forgets what was found about a cut in another window than the one `opened`, or in the design as
+/// it was before. Asked by [`cut_ahead`], and by a preview before it runs: on the web a preview is
+/// worked out at once, so asked only afterwards, the names it had just found went with the old ones.
+pub(crate) fn forget_sealed_of_others(app: &mut SolveApp, opened: u64) {
+    let of = Some((opened, app.session.revision));
+    if app.cut_check.cut_of != of {
+        app.cut_check.abandon();
+        app.cut_check.cut_of = of;
+        // (what a preview that runs its cut found goes the same way)
+        app.preview.sealed.clear();
+    }
+}
+
+/// The Cut an open window makes or edits, evaluated on a copy of the design off the window thread:
+/// its preview draws the tool alone, so only this tells the window that the cut leaves a closed
+/// cavity (#35111). A new cut's OK takes it when it is done (`Dialog::editing` runs its own), and
+/// doesn't wait for it. What it finds goes with its window, and with the design it was found in
+/// (an Apply changes that): the note of one cut never stands in the window of another. Nothing
+/// runs for a window whose preview is off, nor on the web, where it would hold the window at every
+/// change of the inputs.
+fn cut_ahead(app: &mut SolveApp, d: &Dialog) {
+    app.cut_check.poll();
+    app.cut_check.waiting = false;
+    forget_sealed_of_others(app, d.opened);
+    let shows = !cfg!(target_arch = "wasm32") && set_to_cut(&d.kind) && d.previews() && d.preview_enabled;
+    let cut = shows.then(|| crate::dialogs::apply_commands(app, d).ok()).flatten().filter(|cmds| crate::preview::cuts_with_a_tool(cmds));
+    let Some(cmds) = cut else {
+        app.cut_check.abandon();
+        return;
+    };
+    use std::hash::{Hash, Hasher};
+    let session = &app.session;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    ("cut", serde_json::to_string(&cmds).unwrap_or_default(), session.revision).hash(&mut h);
+    app.cut_check.result(h.finish(), || session.ahead(), cmds, session.revision, Check::Cut);
+}
+
 /// Where a pick in an Operation row is noted for the next [`update`]. A Join, Cut or Intersect
 /// shows Target Bodies right under the row.
 pub fn op_row(host: &mut impl crate::dialogs::tool_body::ToolBody, id: &str, operation: &mut usize, auto: &mut OpAuto) -> bool {
@@ -477,6 +628,15 @@ pub fn hold_ok(d: &mut Dialog, ok: bool, again: &mut bool, cancel: bool) -> bool
     ok
 }
 
+/// The message of [`scope_targets`]'s refusal.
+const NO_SHOWN_BODY: &str = "dialog.no_shown_body_show_one";
+
+/// Whether `error` is [`scope_targets`]'s refusal: every body is hidden, so there is nothing to
+/// change.
+pub fn no_shown_body(error: &str) -> bool {
+    error == solidcraft_ui_text::tr_by_id(NO_SHOWN_BODY)
+}
+
 /// The shown bodies as the `targets` of a new Emboss or Deboss that names none, when some bodies
 /// are hidden: a hidden body is left alone. With none shown, it has nothing to change. An edit
 /// keeps what it was saved with. Every other window with an operation names its bodies in
@@ -485,7 +645,10 @@ pub fn scope_targets(app: &SolveApp, d: &Dialog, cmds: &mut [(String, Value)]) -
     if !matches!(d.kind, Kind::Emboss { .. }) || d.editing.is_some() {
         return Ok(());
     }
-    let Some(shown) = solidcraft_engine::shown_scope(&app.session) else { return Ok(()) };
+    // A Deboss is a cut: a shown mesh body beside a solid is not one of its targets (#33717).
+    let deboss = matches!(d.kind, Kind::Emboss { deboss: true, .. });
+    let operation = if deboss { solidcraft_engine::doc::Operation::Cut } else { solidcraft_engine::doc::Operation::Join };
+    let Some(shown) = solidcraft_engine::shown_scope_for(&app.session, operation) else { return Ok(()) };
     for (_, p) in cmds {
         // With a Target Face an Emboss names that face's body as its target, so it is left as it is.
         let named = ["targets", "participants"].iter().any(|k| p.get(*k).and_then(Value::as_array).is_some_and(|a| !a.is_empty()));
@@ -493,7 +656,7 @@ pub fn scope_targets(app: &SolveApp, d: &Dialog, cmds: &mut [(String, Value)]) -
             continue;
         }
         if shown.is_empty() {
-            return Err(solidcraft_ui_text::tr_by_id("dialog.no_shown_body_show_one").to_string());
+            return Err(solidcraft_ui_text::tr_by_id(NO_SHOWN_BODY).to_string());
         }
         if let Some(map) = p.as_object_mut() {
             map.insert("targets".into(), Value::from(shown.clone()));

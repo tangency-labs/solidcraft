@@ -78,11 +78,29 @@ use crate::nurbs::math::gamma;
 use crate::nurbs::srf_adv::p6::SweepTrace;
 use crate::surface::procedural_blend::{BlendRef, NetScope};
 
+/// Whether a section plane is square to a screw axis, with exact parallelism.
+/// No angular tolerance is introduced: oblique planes keep their original seam
+/// and their circular-section Boolean exemption.
+pub fn section_plane_is_square_to_axis(normal: Vec3, axis: Vec3) -> bool {
+    let length = normal.length();
+    length > 0.0 && length.is_finite() && !((normal * (1.0 / length)).cross(axis).length() > 0.0)
+}
+
 pub(crate) mod cylinder_section;
 pub mod meridian_separator;
 pub mod path;
 pub mod record;
 mod refined_net;
+
+/// Axial lift representation of the retained screw chart.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ScrewAxialLift {
+    /// The original rational quadratic support.
+    #[default]
+    Quadratic,
+    /// The compact rational cubic support.
+    Cubic,
+}
 pub mod screw_offset;
 pub mod section_order;
 
@@ -387,6 +405,9 @@ struct NormalSection {
     source: NormalOffsetSource,
     exact: ScrewOffsetSection,
     profile_bound: f64,
+    /// A refined net's bound to the ideal screw of the fitted profile. Set
+    /// along with that net, and cleared when its space coordinates change.
+    fitted_net_bound: Option<f64>,
 }
 
 /// A swept wall by its definition (module docs).
@@ -729,6 +750,7 @@ impl ProceduralSweep {
             source,
             exact,
             profile_bound,
+            fitted_net_bound: None,
         }));
         sweep.bound = sweep.certify()?;
         Ok(sweep)
@@ -748,6 +770,34 @@ impl ProceduralSweep {
         station_limit: usize,
         point_limit: usize,
     ) -> Result<BSplineSurface> {
+        self.refined_normal_support_with_lift(
+            k,
+            divisions,
+            tolerance,
+            station_limit,
+            point_limit,
+            ScrewAxialLift::Quadratic,
+        )
+    }
+
+    /// Build a retained normal-offset support with a specified axial lift representation.
+    ///
+    /// Both representations keep the original angular chart. The degree is retained by the
+    /// control net and lets a reader rebuild older quadratic nets with their original coefficients.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::refined_normal_support`].
+    #[allow(clippy::too_many_arguments)] // The support budget and chart belong to the same build.
+    pub fn refined_normal_support_with_lift(
+        &mut self,
+        k: &Kernel,
+        divisions: Option<usize>,
+        tolerance: f64,
+        station_limit: usize,
+        point_limit: usize,
+        lift: ScrewAxialLift,
+    ) -> Result<BSplineSurface> {
         if !(tolerance.is_finite() && tolerance > 0.0) {
             return Err(SolidError::invalid_input(
                 OP_CREATE,
@@ -758,17 +808,23 @@ impl ProceduralSweep {
         let point_limit = point_limit.min(4_000_000);
         let divisions = match divisions {
             Some(n) => n,
+            None if lift == ScrewAxialLift::Cubic => {
+                refined_net::cubic_subdivisions(self, station_limit, tolerance * 0.5)?
+            }
             None => refined_net::subdivisions(self, station_limit, tolerance * 0.5)?,
         };
-        let (net, bound) = refined_net::build(k, self, divisions, station_limit, point_limit)?;
-        if bound > tolerance {
+        let refined = refined_net::build(k, self, divisions, station_limit, point_limit, lift)?;
+        if refined.normal_offset_error > tolerance {
             return Err(SolidError::invalid_input(
                 OP_CREATE,
                 "the retained screw chart cannot meet the net tolerance",
             ));
         }
-        self.bound = bound;
-        Ok(net)
+        self.bound = refined.normal_offset_error;
+        if let Some(normal) = &mut self.normal {
+            normal.fitted_net_bound = Some(refined.fitted_profile_error);
+        }
+        Ok(refined.net)
     }
 
     /// Verify every saved control coefficient against the rebuilt screw net.
@@ -1374,6 +1430,7 @@ impl ProceduralSweep {
         };
         *m = ScrewMotion::new(origin, axis, m.pitch * factor, law)?;
         if let Some(normal) = &mut self.normal {
+            normal.fitted_net_bound = None;
             normal.source.points = normal
                 .source
                 .points
@@ -1401,6 +1458,9 @@ impl ProceduralSweep {
     /// Those of reading the net.
     pub(crate) fn add_motion_rounding(&mut self, net: &BSplineSurface) -> Result<()> {
         self.bound = round_up(self.bound + transform_rounding(net)?);
+        if let Some(normal) = &mut self.normal {
+            normal.fitted_net_bound = None;
+        }
         Ok(())
     }
 

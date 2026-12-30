@@ -37,6 +37,7 @@ pub fn made_from(made: Arc<dyn HeldBody>, body: &Body) -> Result<Body> {
         Some(Err(e)) => Err(e),
         None => Ok(result),
     }
+    .map(|made| made.inherit_split_lines(&[body]))
 }
 
 /// A body the registered kernel made from all of `bodies` (a stitch of them, say), held, with its
@@ -51,12 +52,50 @@ pub fn made_of(made: Arc<dyn HeldBody>, bodies: &[&Body]) -> Result<Body> {
         Some(Err(e)) => Err(e),
         None => Ok(result),
     }
+    .map(|made| made.inherit_split_lines(bodies))
+}
+
+/// Another kernel's join of `bodies` (apart from each other) into one body of several pieces
+/// (`made`), adopted as [`made_of`], with what solidcore's join keeps on its result: each face's
+/// construction source and whether it is unchecked, from the face of the piece it is (by the
+/// history), and the pieces' regularization protection. `with_history` keeps the history after, as
+/// solidcore's join of a union keeps it ([`crate::join_apart`]); solidcore's plain join of pieces
+/// keeps none ([`crate::ops::join_pieces`]), so the result names its faces as solidcore's does.
+///
+/// # Errors
+/// The history the kernel gives does not check.
+pub fn joined_pieces(made: Arc<dyn HeldBody>, bodies: &[&Body], with_history: bool) -> Result<Body> {
+    use crate::history::FaceOrigin;
+    let mut body = made_of(made, bodies)?;
+    body.regularization_protected = bodies.iter().any(|b| b.regularization_protected);
+    if bodies.iter().any(|b| b.face_sources().is_some()) {
+        let sources = body.history().map(|history| {
+            let source = |f: usize| match history.faces.get(f).map(|p| p.origins.as_slice()) {
+                Some([FaceOrigin::Face { operand, face }]) => bodies.get(*operand)?.face_sources()?.get(*face)?.clone(),
+                _ => None,
+            };
+            (0..body.face_count()).map(source).collect::<Vec<_>>()
+        });
+        match sources {
+            Some(sources) if sources.iter().any(Option::is_some) => body = body.with_face_sources(Some(Arc::new(sources))),
+            Some(_) => {}
+            None => log::warn!("join pieces: the registered kernel gives no history; the faces have no construction sources"),
+        }
+    }
+    if let Some(unchecked) = body.history().map(|h| crate::rigor::unchecked_from(h, bodies)) {
+        body = body.with_unchecked_faces(unchecked);
+    }
+    if !with_history {
+        body.history = None;
+        body.rounds = None;
+    }
+    Ok(body)
 }
 
 /// A morph's options as the kernel interface spells them, `faces` the kernel's ids of the target
 /// faces it moves (none: every face).
-pub fn held_morph(options: &solidcore_ops::morph::MorphOptions, faces: Option<Vec<u64>>) -> solidcraft_kernel_api::HeldMorph {
-    use solidcore_ops::morph::{MorphMapMode, MorphProjection};
+pub fn held_morph(options: &solidcraft_kernel_api::op_values::MorphOptions, faces: Option<Vec<u64>>) -> solidcraft_kernel_api::HeldMorph {
+    use solidcraft_kernel_api::op_values::{MorphMapMode, MorphProjection};
     solidcraft_kernel_api::HeldMorph {
         along: match options.projection {
             MorphProjection::Normal => None,
@@ -91,10 +130,20 @@ pub fn pieces(made: Vec<Arc<dyn HeldBody>>, body: &Body) -> Result<Vec<Body>> {
     made.into_iter().map(|m| made_from(m, body)).collect()
 }
 
-/// A body a kernel imported from its record for an operation the route sends it ([`import`]):
-/// the body as that kernel holds it. Kept with the record it came from while that lives, so the
-/// result's history ([`made_from`] and the rest) and the faces an operation names ([`face_ids`])
-/// read the import's ids of the record's faces and edges.
+/// What solidcore's record of `body` does not hold of it, by its own face and edge indices, where its
+/// kernel gives no record and solidcore read it from the neutral model: a round that crossed as its
+/// spline, say. Nothing before the record is first read, and for any other body.
+pub fn record_not_kept(body: &Body) -> &[solidcraft_kernel_api::NotKept] {
+    match &body.record {
+        crate::body::RecordCell::Held(cell) => cell.not_kept(),
+        crate::body::RecordCell::Ready(_) | crate::body::RecordCell::Moved(_) => &[],
+    }
+}
+
+/// A body a kernel took over for an operation the route sends it ([`import`]), from its record or
+/// from the neutral model: the body as that kernel holds it. Kept with the record it came from while
+/// that lives, so the result's history ([`made_from`] and the rest) and the faces an operation names
+/// ([`face_ids`]) read the import's ids of the record's faces and edges.
 #[derive(Clone, Debug)]
 pub struct Import(Arc<crate::held::Exchanged>);
 
@@ -102,6 +151,12 @@ impl Import {
     /// The body as the kernel holds it, to ask it for the operation.
     pub fn held(&self) -> &dyn HeldBody {
         &*self.0.cell.body
+    }
+
+    /// What did not cross whole, by the body's own face and edge indices: a round that crossed as
+    /// its spline, say. Nothing for a body imported from its record.
+    pub fn not_kept(&self) -> &[solidcraft_kernel_api::NotKept] {
+        &self.0.not_kept
     }
 }
 
@@ -111,26 +166,40 @@ impl Import {
 /// time it is asked for, and kept by the record's identity while the record lives
 /// ([`crate::held::imports`]). Another kernel's body is imported from the record it exports,
 /// which is in canonical order (the body's own face and edge indices), so the import's ids map to
-/// those exactly as a solidcore record's do. `Ok(None)` when the kernel imports nothing (or the
+/// those exactly as a solidcore record's do. A kernel that imports no record is handed the body in
+/// the neutral model ([`solidcraft_kernel_api::HeldKernel::from_neutral`]), and what did not cross
+/// whole is named ([`Import::not_kept`]). `Ok(None)` when the kernel takes neither (or the
 /// body has no faces: a mesh); an error when the export or the import failed, panicked or maps
-/// the record's faces and edges other than one to one ([`crate::held::Exchanged::of`]). Which
+/// the body's faces and edges other than one to one ([`crate::held::Exchanged::of`]). An error is
+/// kept as an import is, so the kernel is not asked again; one that was stopped is not. Which
 /// kernel to import into, and when, is the router's call.
 pub fn import(body: &Body, kernel: &dyn solidcraft_kernel_api::HeldKernel) -> (std::result::Result<Option<Import>, String>, bool) {
     if body.is_mesh() {
         return (Ok(None), false);
     }
+    let stopped = std::cell::Cell::new(false);
     let import = || {
         let made = crate::guard("import into a routed kernel", || {
             // Another kernel's body exports its record here (a read, counted where it is made).
             let record = body.record.arc();
             body.record_failed("import into a routed kernel")?;
             let exported = solidcraft_kernel_api::Exported { record: (**record).clone(), history: None };
-            let Some(imported) = solidcraft_kernel_api::asked::bypassed(|| kernel.import(&exported)) else { return Ok(None) };
-            crate::held::Exchanged::of(imported.map_err(crate::KernelError::from)?, record).map(|e| Some(Arc::new(e)))
+            if let Some(imported) = solidcraft_kernel_api::asked::bypassed(|| kernel.import(&exported)) {
+                return crate::held::Exchanged::of(imported.map_err(crate::crossing::failed)?, record).map(|e| Some(Arc::new(e)));
+            }
+            let Some(crossed) = crate::crossing::crossed(body, kernel)? else { return Ok(None) };
+            let exchanged = crate::held::Exchanged::numbered(crossed.imported, record.faces.len(), record.edges.len())?;
+            Ok(Some(Arc::new(crate::held::Exchanged { not_kept: crossed.not_kept, ..exchanged })))
         });
-        made.map_err(|e| e.to_string())
+        made.map_err(|e| {
+            stopped.set(matches!(e, crate::KernelError::Stopped(_)));
+            e.to_string()
+        })
     };
     let (made, fresh) = crate::held::imports::imported(kernel.backend().0, &body.record, import);
+    if stopped.get() {
+        crate::held::imports::forget(kernel.backend().0, &body.record);
+    }
     (made.map(|m| m.map(Import)), fresh)
 }
 
@@ -156,7 +225,7 @@ pub fn split_tool<'a>(tool: &'a SplitTool, sheet: Option<&'a dyn HeldBody>, kern
     Some(match tool {
         SplitTool::Plane(p) => HeldSplitTool::Plane(*p),
         SplitTool::Face { body, face } => HeldSplitTool::Face { body: sheet?, face: body.held_face_ids(kernel, &[*face])?.first().copied()? },
-        SplitTool::Curves { plane, curves, along } => HeldSplitTool::Curves { plane: *plane, curves, along: *along },
+        SplitTool::Curves { plane, curves, along, one_curve } => HeldSplitTool::Curves { plane: *plane, curves, along: *along, one_curve },
         SplitTool::Curves3d { wires } => HeldSplitTool::Curves3d { wires },
     })
 }
@@ -318,6 +387,15 @@ pub fn boolean(a: &Body, b: &Body, op: BoolOp, made: Option<Arc<dyn HeldBody>>) 
     crate::ops::with_operand_roles(a, b, op, Ok(Some(body)))
 }
 
+/// Another kernel's union of `bodies` in one operation (`made`), adopted as [`made_of`], with
+/// what solidcore's union keeps on its result beside the shape (`ops::with_union_roles`).
+///
+/// # Errors
+/// The history the kernel gives does not check.
+pub fn union_all(made: Arc<dyn HeldBody>, bodies: &[&Body]) -> Result<Body> {
+    crate::ops::with_union_roles(made_of(made, bodies)?, bodies)
+}
+
 /// Another kernel's primitive `p`, adopted: with the history the kernel gives, renumbered and
 /// checked over no operands as any body it makes from nothing, and named as solidcore names its
 /// own.
@@ -388,11 +466,6 @@ pub fn sweep_path(path: &[crate::PathSeg]) -> Vec<solidcraft_kernel_api::PathSpa
     crate::sweep_api::spans(path)
 }
 
-/// Sweep options as the kernel interface's plain data, field for field, to ask a kernel with.
-pub fn sweep_options(ctl: &crate::SweepControl) -> solidcraft_kernel_api::SweepOptions {
-    crate::sweep_api::options(ctl)
-}
-
 /// A path through 3D sketch curves as the kernel interface's plain data, piece for piece, to ask
 /// a kernel with.
 pub fn point_path(path: &crate::PointPath) -> solidcraft_kernel_api::PointPath {
@@ -405,7 +478,7 @@ pub fn point_path(path: &crate::PointPath) -> solidcraft_kernel_api::PointPath {
 /// # Errors
 /// A path with no segment, or one that is not finite.
 pub fn point_path_segs(path: &crate::PointPath) -> crate::Result<Vec<crate::PathSeg>> {
-    path.segs()
+    crate::point_path::path_segs(path)
 }
 
 /// The lines a sweep follows along a 3D polyline through `points`, repeated points dropped.

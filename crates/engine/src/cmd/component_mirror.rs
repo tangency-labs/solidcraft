@@ -2,7 +2,7 @@
 //! as the same part or as a new opposite-hand part, following their source
 //! (`solidcraft_doc::occurrence_mirror`).
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use solidcraft_doc::occurrence_mirror::{self, OccurrenceMirror};
 use solidcraft_doc::{BodyName, FeatureKind, PlaneRef};
 use solidcraft_geom::prelude::*;
@@ -65,9 +65,13 @@ pub(crate) fn mirror(s: &mut Session, p: &Value, cmd: &str, frame: u64) -> Resul
     }
     let mut sources: Vec<u64> = Vec::new();
     for n in &names {
-        let id = source_occurrence(s, n).ok_or_else(|| bad(cmd, format!("no component or occurrence `{n}`")))?;
+        let id =
+            source_occurrence(s, n).map_err(|e| bad(cmd, e.to_string()))?.ok_or_else(|| bad(cmd, format!("no component or occurrence `{n}`")))?;
         if s.doc.inactive_pattern_occurrences().contains(&id) {
-            return Err(bad(cmd, format!("`{n}` is a copy of a suppressed or rolled-back pattern")));
+            return Err(bad(
+                cmd,
+                format!("`{n}` is not placed now: its pattern is suppressed or rolled back, or the active configuration suppresses it"),
+            ));
         }
         if !sources.contains(&id) {
             sources.push(id);
@@ -171,20 +175,44 @@ pub(crate) fn mirror(s: &mut Session, p: &Value, cmd: &str, frame: u64) -> Resul
     if let Some(e) = mirrored.iter().filter_map(|m| m.feature).find_map(|f| s.model.result(f).and_then(|r| r.error.clone())) {
         return Err(EngineError::Other(e));
     }
-    let reply = MirrorComponentsResult { occurrences: mirrored.iter().map(|m| m.occurrence).collect(), mirrored, param_warnings: Vec::new() };
+    // A new opposite-hand part looks like its source and keeps its print faces, as a mirrored body does.
+    for feature in mirrored.iter().filter_map(|m| m.feature) {
+        let Some(FeatureKind::Mirror { bodies, .. }) = s.doc.feature(feature).map(|f| &f.kind) else { continue };
+        let sources: Vec<String> = bodies.iter().map(|b| b.0.clone()).collect();
+        let reply = json!({"feature": feature});
+        super::super::print_face::copies_keep_print_faces(s, &reply, &sources);
+        super::super::features::copies_keep_looks(s, &reply, &sources)?;
+    }
+    // An image of a part a Combine used up a body of is a copy of the part of its own.
+    let made: Vec<u64> = mirrored.iter().filter(|m| m.feature.is_none()).map(|m| m.occurrence).collect();
+    let apart = super::super::features::place_used_parts_apart(s, cmd, &made, None)?;
+    if !apart.is_empty() {
+        for m in &mut mirrored {
+            m.occurrence = super::super::features::PlacedApart::now(&apart, m.occurrence);
+            if let Some(o) = s.doc.occurrences.iter().find(|o| o.id == m.occurrence) {
+                (m.component, m.name) = (o.component, o.name.clone());
+            }
+            m.follows &= s.doc.assembly.mirrors.iter().any(|r| r.occurrence == m.occurrence);
+        }
+    }
+    let independent = apart.into_iter().map(|a| a.said).collect();
+    let reply =
+        MirrorComponentsResult { occurrences: mirrored.iter().map(|m| m.occurrence).collect(), mirrored, independent, param_warnings: Vec::new() };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
 
-/// The occurrence a name means: an occurrence by name or id, else a component's first one.
-fn source_occurrence(s: &Session, key: &str) -> Option<u64> {
+/// The occurrence a name means: an occurrence by name or id, else a component's first one. A
+/// component name several components share is refused with their ids, as other component
+/// commands refuse it ([`solidcraft_doc::Document::resolve_component`]).
+fn source_occurrence(s: &Session, key: &str) -> solidcraft_doc::Result<Option<u64>> {
     let key = key.trim();
     if key.is_empty() || key == "0" || key.eq_ignore_ascii_case("root") {
-        return None;
+        return Ok(None);
     }
     if let Some(o) = s.doc.occurrences.iter().find(|o| o.name == key || o.id.to_string() == key) {
-        return Some(o.id);
+        return Ok(Some(o.id));
     }
-    s.doc.find_component(key).filter(|c| *c != 0).and_then(|c| s.doc.occurrence_of(c)).map(|o| o.id)
+    Ok(s.doc.resolve_component(key)?.filter(|c| *c != 0).and_then(|c| s.doc.occurrence_of(c)).map(|o| o.id))
 }
 
 /// A new component `<part> (mirror)` in `parent`, holding a Mirror feature of `component`'s own

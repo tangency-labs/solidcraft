@@ -131,6 +131,18 @@ fn dragging_a_free_part_moves_it_in_one_undo_step() {
     assert!(origin(&h, &[free]).dist(Vec3::ZERO) < 1e-9, "{:?}", origin(&h, &[free]));
 }
 
+#[test]
+fn freecad_gesture_dragging_a_free_part_moves_it_without_orbiting() {
+    let (mut h, _, free) = two_parts();
+    h.app.preferences.navigation.nav = crate::prefs::FREECAD_GESTURE_NAV.to_owned();
+    let cam = h.app.cam;
+    let (a, b) = (screen(&mut h, Vec3::new(25.0, 5.0, 10.0)), screen(&mut h, Vec3::new(25.0, 35.0, 10.0)));
+    press_and_move(&mut h, a, b, Default::default());
+    release(&mut h, b);
+    assert!(origin(&h, &[free]).dist(Vec3::new(0.0, 30.0, 0.0)) < 0.5, "{:?}", origin(&h, &[free]));
+    assert_eq!(h.app.cam, cam, "the part drag leaves the camera in place");
+}
+
 /// Only the primary button drags a part (owner, 12-04): outside Assemble mode (where the right
 /// button spins a free part instead) a right drag and a middle drag on the free part leave it where
 /// it was, start no part drag and add no undo step; the middle one pans the view instead. A left
@@ -184,8 +196,8 @@ fn outside_assemble_mode_a_drag_on_a_free_part_moves_nothing() {
     assert_eq!(h.app.session.undo.len(), undo);
 }
 
-/// A drag from empty space, or with Shift, Ctrl or Alt held on a free part, draws a selection box
-/// and moves nothing.
+/// A drag from empty space, with Alt held there, or with Shift or Ctrl held on a free part, draws
+/// a selection box and moves nothing. (Alt held on a free part turns it: `occurrence_rotate`.)
 #[test]
 fn empty_space_and_modifier_drags_draw_a_selection_box() {
     let (mut h, base, free) = two_parts();
@@ -194,7 +206,7 @@ fn empty_space_and_modifier_drags_draw_a_selection_box() {
         (Vec3::new(25.0, 5.0, 10.0), egui::Modifiers::SHIFT),
         (Vec3::new(25.0, 5.0, 10.0), egui::Modifiers::CTRL),
         (Vec3::new(25.0, 5.0, 10.0), egui::Modifiers { command: true, mac_cmd: true, ..Default::default() }),
-        (Vec3::new(25.0, 5.0, 10.0), egui::Modifiers::ALT),
+        (Vec3::new(-40.0, 40.0, 0.0), egui::Modifiers::ALT),
     ];
     for (at, modifiers) in cases {
         let undo = h.app.session.undo.len();
@@ -329,6 +341,226 @@ fn in_assemble_mode_the_outermost_free_placement_moves() {
     release(&mut h, b);
     assert!(origin(&h, &[free]).dist(Vec3::new(10.0, 20.0, 0.0)) < 0.5, "the active assembly moves too: {:?}", origin(&h, &[free]));
     assert!(origin(&h, &[free, leaf]).dist(Vec3::new(10.0, 20.0, 0.0)) < 0.5, "with its part: {:?}", origin(&h, &[free, leaf]));
+}
+
+/// The world placement of `path`, exactly.
+fn world(h: &Harness, path: &[u64]) -> solidcraft_engine::doc::Mat {
+    h.app.session.occurrence_placement(path).expect("placement").world
+}
+
+/// With Drag set to Subassembly or Local joint, a drag and an Alt-turn on a free part inside a
+/// free subassembly move the part inside it and leave the subassembly's own placement exactly
+/// where it is; on Whole assembly the same drag moves the subassembly, as before.
+#[test]
+fn on_subassembly_a_part_in_a_free_subassembly_moves_inside_it() {
+    let (mut h, _, free) = two_parts();
+    let asm = h.app.session.doc.occurrences.iter().find(|o| o.id == free).map_or(0, |o| o.component);
+    run(&mut h, "component.activate", json!({"component": asm}));
+    let leaf = run(&mut h, "component.create", json!({"name": "Leaf"}))["occurrence"].as_u64().expect("occurrence");
+    run(&mut h, "solid.box", json!({"length": 4, "width": 4, "height": 4, "corner": [40, 0, 0]}));
+    run(&mut h, "component.activate", json!({"component": "root"}));
+    h.frames(2);
+    let (a, b) = (screen(&mut h, Vec3::new(42.0, 2.0, 4.0)), screen(&mut h, Vec3::new(42.0, 22.0, 4.0)));
+    let (stays, leaf_at) = (world(&h, &[free]), world(&h, &[free, leaf]));
+    for scope in ["subassembly", "joint"] {
+        run(&mut h, "assembly.drag_scope", json!({ "scope": scope }));
+        press_and_move(&mut h, a, b, Default::default());
+        release(&mut h, b);
+        assert_eq!(world(&h, &[free]), stays, "{scope}: the subassembly stays");
+        assert!(
+            origin(&h, &[free, leaf]).dist(Vec3::new(0.0, 20.0, 0.0)) < 0.5,
+            "{scope}: the part moves inside it: {:?}",
+            origin(&h, &[free, leaf])
+        );
+        run(&mut h, "edit.undo", json!({}));
+        press_and_move(&mut h, a, b, egui::Modifiers::ALT);
+        release(&mut h, b);
+        assert_eq!(world(&h, &[free]), stays, "{scope}: an Alt-turn leaves the subassembly too");
+        assert_ne!(world(&h, &[free, leaf]), leaf_at, "{scope}: the part turns");
+        run(&mut h, "edit.undo", json!({}));
+        assert_eq!(world(&h, &[free, leaf]), leaf_at);
+    }
+    run(&mut h, "assembly.drag_scope", json!({"scope": "assembly"}));
+    press_and_move(&mut h, a, b, Default::default());
+    release(&mut h, b);
+    assert!(origin(&h, &[free]).dist(Vec3::new(0.0, 20.0, 0.0)) < 0.5, "Whole assembly moves the subassembly: {:?}", origin(&h, &[free]));
+}
+
+/// With Drag set to Active component's parts, the active component says what a drag moves: a tool
+/// head with no body of its own, holding a hot end of two parts, inside a free printer. With the
+/// printer active the tool head moves as one group, with the tool head active the hot end does,
+/// with the design active the printer does, and a part outside the active component stays.
+#[test]
+fn on_active_component_a_nested_subassembly_moves_as_a_group() {
+    let (mut h, base, printer) = two_parts();
+    let component = |h: &Harness, occurrence: u64| h.app.session.doc.occurrences.iter().find(|o| o.id == occurrence).map_or(0, |o| o.component);
+    let inside = |h: &mut Harness, parent: u64, name: &str| {
+        run(h, "component.activate", json!({ "component": component(h, parent) }));
+        run(h, "component.create", json!({ "name": name }))["occurrence"].as_u64().expect("occurrence")
+    };
+    let head = inside(&mut h, printer, "Tool head");
+    let hot_end = inside(&mut h, head, "Hot end");
+    let nozzle = inside(&mut h, hot_end, "Nozzle");
+    run(&mut h, "solid.box", json!({"length": 4, "width": 4, "height": 4, "corner": [40, 0, 0]}));
+    let heater = inside(&mut h, hot_end, "Heater");
+    run(&mut h, "solid.box", json!({"length": 4, "width": 4, "height": 4, "corner": [50, 0, 0]}));
+    let paths = [
+        vec![printer],
+        vec![printer, head],
+        vec![printer, head, hot_end],
+        vec![printer, head, hot_end, nozzle],
+        vec![printer, head, hot_end, heater],
+    ];
+    run(&mut h, "assembly.drag_scope", json!({"scope": "active"}));
+    // The occurrence whose component is active, and how many of `paths` stay: those above what moves.
+    for (active, stay) in [(0, 0), (printer, 1), (head, 2), (hot_end, 3)] {
+        let target = component(&h, active);
+        run(&mut h, "component.activate", json!({ "component": target }));
+        h.frames(2);
+        let before: Vec<Vec3> = paths.iter().map(|p| origin(&h, p)).collect();
+        let (a, b) = (screen(&mut h, Vec3::new(42.0, 2.0, 4.0)), screen(&mut h, Vec3::new(42.0, 22.0, 4.0)));
+        press_and_move(&mut h, a, b, Default::default());
+        release(&mut h, b);
+        for (k, (path, was)) in paths.iter().zip(&before).enumerate() {
+            // Inside the hot end the nozzle moves on its own, and the heater beside it stays.
+            let moves = k >= stay && !(active == hot_end && path.last() == Some(&heater));
+            let by = origin(&h, path) - *was;
+            let wanted = Vec3::new(0.0, if moves { 20.0 } else { 0.0 }, 0.0);
+            assert!(by.dist(wanted) < 0.5, "active {active}, {path:?}: {by:?}, not {wanted:?}");
+        }
+        run(&mut h, "edit.undo", json!({}));
+        assert!(paths.iter().zip(&before).all(|(p, was)| origin(&h, p).dist(*was) < 1e-9), "one undo step");
+    }
+    // The base is not inside the active tool head: it stays, and the status line says why.
+    run(&mut h, "occurrence.ground", json!({"occurrence": base, "grounded": false}));
+    let target = component(&h, head);
+    run(&mut h, "component.activate", json!({ "component": target }));
+    h.frames(2);
+    let (stays, steps) = (world(&h, &[base]), h.app.session.undo.len());
+    let (a, b) = (screen(&mut h, Vec3::new(0.0, 0.0, 10.0)), screen(&mut h, Vec3::new(0.0, 20.0, 10.0)));
+    press_and_move(&mut h, a, b, Default::default());
+    release(&mut h, b);
+    assert_eq!((world(&h, &[base]), h.app.session.undo.len()), (stays, steps));
+    assert!(status(&h).contains("Active component's parts"), "{}", status(&h));
+}
+
+/// With Drag set to Active component's parts, a free part inside the active component that a joint
+/// ties to a part outside it would carry that part along: nothing moves, and the status line names
+/// the part outside (#30824).
+#[test]
+fn on_active_component_a_part_joined_to_one_outside_stays() {
+    let (mut h, base, holder) = two_parts();
+    run(&mut h, "component.activate", json!({"component": "Free"}));
+    let inner = run(&mut h, "component.create", json!({"name": "Inner"}))["occurrence"].as_u64().expect("occurrence");
+    run(&mut h, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [40, 0, 0]}));
+    run(&mut h, "occurrence.ground", json!({"occurrence": base, "grounded": false}));
+    let at = |o: u64| json!({"occurrence": o, "point": [30, 5, 10], "z": [0, 0, 1]});
+    run(&mut h, "joint.create", json!({"type": "revolute", "a": at(base), "b": at(inner), "flip": true, "name": "Hinge"}));
+    run(&mut h, "component.activate", json!({"component": "Free"}));
+    run(&mut h, "assembly.drag_scope", json!({"scope": "active"}));
+    h.frames(3);
+    let paths = [vec![base], vec![holder], vec![holder, inner]];
+    let places = |h: &Harness| paths.iter().map(|p| world(h, p)).collect::<Vec<_>>();
+    let (before, undo) = (places(&h), h.app.session.undo.len());
+    let (a, b) = (screen(&mut h, Vec3::new(45.0, 5.0, 10.0)), screen(&mut h, Vec3::new(45.0, 25.0, 10.0)));
+    press_and_move(&mut h, a, b, Default::default());
+    release(&mut h, b);
+    assert_eq!((places(&h), h.app.session.undo.len()), (before, undo));
+    assert!(status(&h).contains("joints would carry Base:1 along"), "{}", status(&h));
+}
+
+/// With Drag set to Active component's parts and the second placement of a component active, two
+/// free parts a joint ties together inside it move as one, whichever placement names the other
+/// part (#30824).
+#[test]
+fn on_active_component_joined_parts_move_together_in_a_second_copy() {
+    let (mut h, _, holder) = two_parts();
+    let mut parts = Vec::new();
+    for (name, corner) in [("Left", [40, 0, 0]), ("Right", [55, 0, 0])] {
+        run(&mut h, "component.activate", json!({"component": "Free"}));
+        parts.push(run(&mut h, "component.create", json!({ "name": name }))["occurrence"].as_u64().expect("occurrence"));
+        run(&mut h, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": corner}));
+    }
+    let at = |o: u64| json!({"occurrence": o, "point": [52, 5, 10], "z": [0, 0, 1]});
+    run(&mut h, "joint.create", json!({"type": "revolute", "a": at(parts[0]), "b": at(parts[1]), "flip": true, "name": "Hinge"}));
+    run(&mut h, "component.activate", json!({"component": "root"}));
+    let copy = run(&mut h, "occurrence.copy", json!({"component": "Free", "translate": [0, -40, 0]}))["occurrence"].as_u64().expect("occurrence");
+    let component = h.app.session.doc.occurrences.iter().find(|o| o.id == copy).map_or(0, |o| o.component);
+    run(&mut h, "component.activate", json!({"component": component, "occurrence": copy, "path": [copy]}));
+    run(&mut h, "assembly.drag_scope", json!({"scope": "active"}));
+    h.frames(3);
+    let stays = [world(&h, &[holder]), world(&h, &[copy])];
+    let before = parts.iter().map(|p| origin(&h, &[copy, *p])).collect::<Vec<_>>();
+    // On Left in the second placement: x 40 to 50, y -40 to -30.
+    let (a, b) = (screen(&mut h, Vec3::new(43.0, -37.0, 10.0)), screen(&mut h, Vec3::new(43.0, -17.0, 10.0)));
+    press_and_move(&mut h, a, b, Default::default());
+    release(&mut h, b);
+    assert!(!status(&h).contains("not inside the active component"), "{}", status(&h));
+    for (part, was) in parts.iter().zip(before) {
+        let by = origin(&h, &[copy, *part]) - was;
+        assert!(by.dist(Vec3::new(0.0, 20.0, 0.0)) < 0.5, "{part}: {by:?}");
+    }
+    assert_eq!([world(&h, &[holder]), world(&h, &[copy])], stays, "both placements stay");
+}
+
+/// Align follows the Drag choice as a drag does: on Subassembly, aligning a face of a free part
+/// inside a free subassembly to the base's top moves the part, flush, and leaves the
+/// subassembly's placement exactly where it is.
+#[test]
+fn on_subassembly_align_moves_a_part_in_a_free_subassembly_not_the_subassembly() {
+    let (mut h, _, free) = two_parts();
+    let asm = h.app.session.doc.occurrences.iter().find(|o| o.id == free).map_or(0, |o| o.component);
+    run(&mut h, "component.activate", json!({"component": asm}));
+    let leaf = run(&mut h, "component.create", json!({"name": "Leaf"}))["occurrence"].as_u64().expect("occurrence");
+    run(&mut h, "solid.box", json!({"length": 4, "width": 4, "height": 4, "corner": [40, 0, 0]}));
+    run(&mut h, "component.activate", json!({"component": "root"}));
+    run(&mut h, "assembly.drag_scope", json!({"scope": "subassembly"}));
+    h.frames(2);
+    let stays = world(&h, &[free]);
+    // Off the faces' centres and edges, so the clicks take the faces, not a snap point.
+    let (from, to) = (Vec3::new(41.0, 3.0, 4.0), Vec3::new(1.0, -2.0, 10.0));
+    crate::test_support::click(&mut h, "button:occurrence.align");
+    for p in [from, to] {
+        let at = screen(&mut h, p);
+        h.call("ui.click", json!({"x": at.x, "y": at.y}));
+        h.frames(2);
+    }
+    h.step(&json!({"click": {"handle": "dialog:ok"}})).expect("OK");
+    h.frames(2);
+    assert!(h.app.dialog.is_none(), "OK closes it: {:?}", h.app.status);
+    assert_eq!(world(&h, &[free]), stays, "the subassembly stays");
+    let moved = solidcraft_engine::doc::apply_point(&world(&h, &[free, leaf]), from);
+    assert!((moved.z - 10.0).abs() < 1e-6, "the part's top face lies in the base's top plane: {moved:?}");
+}
+
+/// A free subassembly with a hinge inside it: on Subassembly, a drag and an Alt-turn on the arm
+/// leave the subassembly's placement exactly where it is.
+#[test]
+fn on_subassembly_a_hinge_in_a_free_subassembly_leaves_its_placement() {
+    let (mut h, _, free) = two_parts();
+    let asm = h.app.session.doc.occurrences.iter().find(|o| o.id == free).map_or(0, |o| o.component);
+    let mut parts = Vec::new();
+    for (name, corner, length) in [("Hub", [40, 0, 0], 4), ("Arm", [44, 0, 0], 20)] {
+        run(&mut h, "component.activate", json!({"component": asm}));
+        parts.push(run(&mut h, "component.create", json!({"name": name}))["occurrence"].as_u64().expect("occurrence"));
+        run(&mut h, "solid.box", json!({"length": length, "width": 4, "height": 4, "corner": corner}));
+    }
+    run(&mut h, "component.activate", json!({"component": "root"}));
+    let at = |o: u64| json!({"occurrence": o, "point": [44, 2, 0], "z": [0, 0, 1]});
+    run(&mut h, "joint.create", json!({"type": "revolute", "a": at(parts[0]), "b": at(parts[1]), "flip": true, "name": "Hinge"}));
+    run(&mut h, "assembly.drag_scope", json!({"scope": "subassembly"}));
+    h.frames(2);
+    let (a, b) = (screen(&mut h, Vec3::new(60.0, 2.0, 4.0)), screen(&mut h, Vec3::new(60.0, 22.0, 4.0)));
+    let stays = world(&h, &[free]);
+    for modifiers in [egui::Modifiers::NONE, egui::Modifiers::ALT] {
+        let steps = h.app.session.undo.len();
+        press_and_move(&mut h, a, b, modifiers);
+        release(&mut h, b);
+        assert_eq!(world(&h, &[free]), stays, "{modifiers:?}: the subassembly stays");
+        if h.app.session.undo.len() > steps {
+            run(&mut h, "edit.undo", json!({}));
+        }
+    }
 }
 
 #[test]
@@ -613,6 +845,60 @@ fn in_assemble_mode_a_dragged_part_snaps_centre_to_centre() {
     assert!(origin(&h, &[free]).dist(Vec3::ZERO) < 1e-9);
 }
 
+/// A part dragged where no other part is shown, as a whole assembly is, has nothing to snap to: no
+/// face is read when the drag begins, and it moves as before (#35177).
+#[test]
+fn a_part_dragged_alone_reads_no_faces_for_snaps() {
+    let (mut h, base, free) = two_parts();
+    let body = h.app.session.model.state().bodies.iter().map(|b| b.name.clone()).next_back().expect("the free cube");
+    let read = |h: &Harness| crate::assemble_snap::gather(&h.app, &[free], &[], &body, 0, Vec3::new(25.0, 5.0, 10.0));
+    let both = read(&h);
+    assert!(!both.own.is_empty() && !both.targets.is_empty(), "beside the base both parts' faces are read");
+    run(&mut h, "browser.visibility", json!({"paths": [[base]], "visible": false}));
+    h.frames(2);
+    let alone = read(&h);
+    assert!(alone.own.is_empty() && alone.own_faces.is_empty() && alone.targets.is_empty(), "{alone:?}");
+    let grab = Vec3::new(25.0, 5.0, 10.0);
+    let (a, b) = (screen(&mut h, grab), screen(&mut h, grab + Vec3::new(12.0, 7.0, 0.0)));
+    press_and_move(&mut h, a, b, Default::default());
+    release(&mut h, b);
+    assert!(origin(&h, &[free]).dist(Vec3::new(12.0, 7.0, 0.0)) < 0.5, "moved {:?}", origin(&h, &[free]));
+}
+
+/// The faces read for snaps, body by body: six of each cube and none of the mesh body between them,
+/// which has no exact faces and takes nothing from the budget. A budget of eight ends two faces into
+/// the second cube.
+#[test]
+fn a_mesh_body_offers_no_faces_for_snaps_and_uses_none_of_the_budget() {
+    use solidcraft_engine::doc::ModelBody;
+    use solidcraft_engine::kernel::{MeshTolerance, box_solid, mesh_body};
+    let cube = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    let shown = cube.mesh(&MeshTolerance::chord(0.01)).unwrap();
+    let mesh = mesh_body(&shown.positions, &shown.triangles).unwrap();
+    assert!(mesh.is_mesh());
+    let bodies = [ModelBody::new("Base".into(), cube.clone(), 1), ModelBody::new("Mesh".into(), mesh, 2), ModelBody::new("Free".into(), cube, 3)];
+    for (budget, free) in [(20, 6), (8, 2)] {
+        let (mut left, mut read) = ([budget], Vec::new());
+        crate::assemble_snap::for_each_face(&bodies, &mut left, |_| Some(0), |b, _, f| read.push((b.name.clone(), f)));
+        let want: Vec<(String, usize)> = (0..6).map(|f| ("Base".to_string(), f)).chain((0..free).map(|f| ("Free".to_string(), f))).collect();
+        assert_eq!(read, want, "a budget of {budget}");
+        assert_eq!(left, [budget - 6 - free]);
+    }
+}
+
+/// A body another kernel holds (the probe kernel's box, which never gives a record) offers its six
+/// faces for snaps like any other, and is not asked for its record.
+#[test]
+fn a_body_another_kernel_holds_offers_its_faces_for_snaps() {
+    let probe = std::sync::Arc::new(solidcraft_kernel_probe::ProbeBox::new([0.0; 3], [10.0; 3]).unwrap());
+    let body = solidcraft_engine::doc::ModelBody::new("Held".into(), solidcraft_engine::kernel::Body::held(probe.clone()), 1);
+    let (mut left, mut read) = ([20], Vec::new());
+    crate::assemble_snap::for_each_face(&[body], &mut left, |_| Some(0), |b, _, f| read.push((b.name.clone(), f)));
+    let want: Vec<(String, usize)> = (0..6).map(|f| ("Held".to_string(), f)).collect();
+    assert_eq!((read, left), (want, [14]));
+    assert_eq!(probe.exports(), 0, "its record was asked for");
+}
+
 /// The snap bar shows in Assemble mode's options panel; with every kind turned off there, the same
 /// drop lands where the pointer let go. The bar leaves with the mode.
 #[test]
@@ -620,7 +906,7 @@ fn the_snap_bar_turns_snapping_off() {
     let (mut h, _, free) = two_parts();
     run(&mut h, "assemble.begin", json!({}));
     h.frames(3);
-    let kinds = ["centres", "middles", "corners", "axes"];
+    let kinds = ["centres", "middles", "corners", "axes", "faces"];
     for kind in kinds {
         let at = crate::scenario::handle_at(&format!("sketch_palette:toggle:assemble_snap_{kind}")).expect("the snap bar shows in Assemble mode");
         h.call("ui.click", json!({"x": at.x, "y": at.y}));
@@ -631,4 +917,269 @@ fn the_snap_bar_turns_snapping_off() {
     run(&mut h, "assemble.finish", json!({}));
     h.frames(3);
     assert!(crate::scenario::handle_at("sketch_palette:toggle:assemble_snap_centres").is_none(), "the bar leaves with the mode");
+}
+
+/// A grounded base (-5..5, -5..5, 0..10) and a free 10 mm cube over a corner of it, its bottom
+/// 2 mm above the base's top (0..10, 0..10, 12..22), seen from the front, in Assemble mode with
+/// only the face snap on: (harness, free occurrence).
+fn cube_over_base() -> (Harness, u64) {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    let mut occurrences = Vec::new();
+    for (name, corner) in [("Base", [-5, -5, 0]), ("Free", [0, 0, 12])] {
+        run(&mut h, "component.activate", json!({"component": "root"}));
+        occurrences.push(run(&mut h, "component.create", json!({"name": name}))["occurrence"].as_u64().expect("occurrence"));
+        run(&mut h, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": corner}));
+    }
+    run(&mut h, "component.activate", json!({"component": "root"}));
+    run(&mut h, "assemble.begin", json!({}));
+    h.app.viewport.assemble_snap = crate::assemble_snap::Kinds { centres: false, middles: false, corners: false, axes: false, faces: true };
+    h.call("ui.view", json!({"view": "front"}));
+    h.app.cam.distance = 200.0;
+    h.frames(3);
+    (h, occurrences[1])
+}
+
+/// While a part is dragged it is drawn see-through, so the faces behind it show, and the rest stay
+/// solid. Brought down to half a millimetre over the base's top face, which it faces and overlaps,
+/// its bottom face lands flush on it, exactly, and both faces are lit; the sideways part of the drag
+/// is kept. With Faces off in the snap bar the same drop stops where the pointer let go.
+#[test]
+fn a_dragged_part_is_see_through_and_lands_flush_on_a_face_it_faces() {
+    for faces in [true, false] {
+        let (mut h, free) = cube_over_base();
+        h.app.viewport.assemble_snap.faces = faces;
+        let (a, b) = (screen(&mut h, Vec3::new(7.0, 0.0, 17.0)), screen(&mut h, Vec3::new(8.0, 0.0, 15.5)));
+        press_and_move(&mut h, a, b, Default::default());
+        let st = h.app.session.model.state();
+        let ghosted: Vec<bool> = st.bodies.iter().map(|body| crate::viewport::assemble_ghosted(&h.app, body)).collect();
+        assert_eq!(ghosted.iter().filter(|g| **g).count(), 1, "only the dragged part is see-through: {ghosted:?}");
+        let flush = h.app.viewport.occurrence_drag.as_ref().and_then(|d| d.flush.clone());
+        assert_eq!(flush.is_some(), faces, "both faces are lit while flush: {flush:?}");
+        release(&mut h, b);
+        let st = h.app.session.model.state();
+        assert!(st.bodies.iter().all(|body| !crate::viewport::assemble_ghosted(&h.app, body)), "solid again once let go");
+        let moved = origin(&h, &[free]);
+        assert!((moved.x - 1.0).abs() < 0.3, "the sideways move is kept: {moved:?}");
+        if faces {
+            assert!((moved.z + 2.0).abs() < 1e-9, "flush on the base's top: {moved:?}");
+        } else {
+            assert!((moved.z + 1.5).abs() < 0.3 && (moved.z + 2.0).abs() > 1e-3, "where it was let go: {moved:?}");
+        }
+    }
+}
+
+/// Align on the Assemble Mode tab opens the Align dialog for components, starting at From: a face
+/// of the part to move, then a face of another part, and the part is the one holding the first
+/// face. It turns and moves so the first face lies flush on the second, facing it (the free cube's
+/// top face down on the base's top, so it stands on the base), in one undo step; Flip puts them
+/// back to back, in one plane (the cube slides beside the base without turning). A second face on
+/// the part that moves is refused.
+#[test]
+fn align_on_the_mode_tab_puts_a_face_flush_on_another_parts_face() {
+    // Off the faces' centres and edges, so the clicks take the faces, not a snap point.
+    let (from, to) = (Vec3::new(23.0, 4.0, 10.0), Vec3::new(1.0, -2.0, 10.0));
+    for flip in [false, true] {
+        let (mut h, _, free) = two_parts();
+        // Align sends a part across the To face's plane only along its normal, and Flip puts it
+        // back to back, which is where the cube already stands: lift it, so Align has a move to
+        // record (a move that changes nothing is no undo step).
+        if flip {
+            run(&mut h, "occurrence.move", json!({"occurrence": free, "translate": [0, 0, 5]}));
+            h.frames(2);
+        }
+        let undo = h.app.session.undo.len();
+        crate::test_support::click(&mut h, "button:occurrence.align");
+        let d = h.app.dialog.as_mut().expect("Align opens");
+        assert!(matches!(d.kind, crate::dialogs::Kind::Align { components: true, .. }), "the components Align");
+        assert_eq!(d.active, 1, "it starts at From");
+        if let crate::dialogs::Kind::Align { flip: on, .. } = &mut d.kind {
+            *on = flip;
+        }
+        for p in [from, to] {
+            let at = screen(&mut h, p);
+            h.call("ui.click", json!({"x": at.x, "y": at.y}));
+            h.frames(2);
+        }
+        h.step(&json!({"click": {"handle": "dialog:ok"}})).expect("OK");
+        h.frames(2);
+        assert!(h.app.dialog.is_none(), "OK closes it: {:?}", h.app.status);
+        let w = h.app.session.occurrence_placement(&[free]).expect("placement").world;
+        let corner = solidcraft_engine::doc::apply_point(&w, Vec3::new(20.0, 0.0, 0.0));
+        // Where on the faces the clicks land is the view's (a snap point near the pointer may take
+        // them); the faces' planes meet exactly.
+        let moved = solidcraft_engine::doc::apply_point(&w, from);
+        assert!((moved.z - 10.0).abs() < 1e-6, "the top face lies in the base's top plane: {moved:?}");
+        let want = if flip { 0.0 } else { 20.0 };
+        assert!((corner.z - want).abs() < 1e-6, "flip {flip}: a bottom corner at z {want}: {corner:?}");
+        assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step");
+        assert!(h.app.session.assembling(), "still in Assemble mode");
+    }
+    let (mut h, _, free) = two_parts();
+    crate::test_support::click(&mut h, "button:occurrence.align");
+    for p in [from, Vec3::new(27.0, 6.0, 10.0)] {
+        let at = screen(&mut h, p);
+        h.call("ui.click", json!({"x": at.x, "y": at.y}));
+        h.frames(2);
+    }
+    h.step(&json!({"click": {"handle": "dialog:ok"}})).ok();
+    h.frames(2);
+    assert!(
+        h.app.session.occurrence_placement(&[free]).expect("placement").world == solidcraft_engine::doc::IDENTITY,
+        "both faces on the part that moves: refused"
+    );
+}
+
+/// Draw as on a GPU, with the display refinement held: refinement follows the wall clock and can
+/// change the key with nothing built, so it is held, as joint_drag's test holds it, and a test
+/// sees only what the drag builds.
+fn on_a_gpu(h: &mut Harness) {
+    h.app.viewport.gpu = Some(crate::gpu::GpuTarget {
+        format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm,
+        depth: None,
+        samples: 1,
+        tess: false,
+        oit: false,
+        edges: false,
+    });
+    h.app.viewport.suspend_refinement = true;
+    h.frames(3);
+}
+
+/// On a GPU, a part dragged in Assemble mode is drawn as the drag layer (#35177): the drag places
+/// the component in the design at every step, yet the layer's scene is built once, when the drag
+/// begins, and every later step only moves the part on the GPU. Before, such a drag was not drawn
+/// as a layer and the whole model scene was built at every step, which held a 426-part assembly
+/// to about 7 frames a second. Once the part is let go, the layer ends.
+#[test]
+fn a_part_dragged_in_assemble_mode_on_a_gpu_builds_no_model_scene_per_step() {
+    let (mut h, _, free) = two_parts();
+    on_a_gpu(&mut h);
+    let (a, b, c) =
+        (screen(&mut h, Vec3::new(25.0, 5.0, 10.0)), screen(&mut h, Vec3::new(25.0, 20.0, 10.0)), screen(&mut h, Vec3::new(25.0, 35.0, 10.0)));
+    press_and_move(&mut h, a, b, Default::default());
+    assert!(crate::occurrence_drag::owns_design(&h.app), "the drag has moved the part and its undo step is on top");
+    let layer = h.app.viewport.drag_layer_for_test();
+    assert!(layer.is_some(), "the drag is drawn as the layer");
+    let moved = origin(&h, &[free]);
+    for k in 1..=6 {
+        h.app.synthetic.push(egui::Event::PointerMoved(b + (c - b) * (k as f32 / 6.0)));
+        play(&mut h);
+        assert_eq!(h.app.viewport.drag_layer_for_test(), layer, "step {k} of the drag built the layer's scene again");
+    }
+    assert!(origin(&h, &[free]).dist(moved) > 5.0, "the part kept moving: {:?} -> {:?}", moved, origin(&h, &[free]));
+    release(&mut h, c);
+    assert!(!crate::occurrence_drag::owns_design(&h.app), "the drag is over");
+    assert_eq!(h.app.viewport.drag_layer_for_test(), None, "the layer ends with the drag");
+}
+
+/// A step of a drag in Assemble mode works out no body's box from its mesh (#35177): the boxes of
+/// the dragged part move with it, for the picking and the camera as for the choice of the parts
+/// too thin on the screen for their edges. Before, every step walked every body of the design
+/// for both. The boxes moved with the drag lie where boxes worked out anew do.
+#[test]
+fn a_step_of_a_drag_in_assemble_mode_works_out_no_body_box() {
+    let (mut h, _, free) = two_parts();
+    on_a_gpu(&mut h);
+    let (a, b, c) =
+        (screen(&mut h, Vec3::new(25.0, 5.0, 10.0)), screen(&mut h, Vec3::new(25.0, 20.0, 10.0)), screen(&mut h, Vec3::new(25.0, 35.0, 10.0)));
+    press_and_move(&mut h, a, b, Default::default());
+    assert!(h.app.viewport.drag_layer_for_test().is_some(), "the drag is drawn as the layer");
+    let (moved, walks) = (origin(&h, &[free]), crate::viewport::body_box_walks());
+    for k in 1..=6 {
+        h.app.synthetic.push(egui::Event::PointerMoved(b + (c - b) * (k as f32 / 6.0)));
+        play(&mut h);
+    }
+    assert!(origin(&h, &[free]).dist(moved) > 5.0, "the part kept moving");
+    assert_eq!(crate::viewport::body_box_walks() - walks, 0, "bodies' boxes worked out from meshes in 6 steps");
+    let (kept, anew) = (crate::viewport::thin_box_corners(&h.app, false), crate::viewport::thin_box_corners(&h.app, true));
+    assert_eq!(kept.len(), 2);
+    for ((name, kept), (again, anew)) in kept.iter().zip(&anew) {
+        assert!(name == again && kept.iter().zip(anew).all(|(p, q)| p.dist(*q) < 1e-9), "{name}: {kept:?} against {anew:?}");
+    }
+    release(&mut h, c);
+}
+
+/// A part let go is drawn from the triangles it was drawn from before (#35177), on a GPU that makes
+/// a body's faces from its plan too: a part placed once is an instance of its shared mesh, as one
+/// placed many times is. Before, it was planned and sent to the GPU again at every new place, as
+/// were its edges, which held the window when a large assembly was picked up and let go.
+#[test]
+fn a_part_placed_once_keeps_its_triangles_where_it_is_let_go() {
+    let (mut h, _, free) = two_parts();
+    on_a_gpu(&mut h);
+    h.app.viewport.gpu = h.app.viewport.gpu.map(|gpu| crate::gpu::GpuTarget { tess: true, ..gpu });
+    run(&mut h, "occurrence.move", json!({"occurrence": free, "translate": [2, 0, 0]}));
+    h.frames(3);
+    let (plans, before) = crate::viewport::drawn_from(&h.app);
+    assert_eq!((plans, before.len()), (1, 1), "the base where it was made from its plan, the placed part from its shared mesh");
+    let at = origin(&h, &[free]);
+    let (a, b) = (screen(&mut h, Vec3::new(27.0, 5.0, 10.0)), screen(&mut h, Vec3::new(27.0, 35.0, 10.0)));
+    press_and_move(&mut h, a, b, Default::default());
+    release(&mut h, b);
+    h.frames(3);
+    assert!(origin(&h, &[free]).dist(at) > 5.0, "the part was moved");
+    let (plans, after) = crate::viewport::drawn_from(&h.app);
+    assert_eq!((plans, after.len()), (1, 1));
+    assert!(std::sync::Arc::ptr_eq(&after[0], &before[0]), "other triangles at its new place");
+}
+
+/// A part with a painted face is drawn as one piece per look, and see-through, in one colour,
+/// while it is dragged (#35177). Both are drawn from the pieces made before: the whole mesh was
+/// packed again at each press, and the pieces at each release, which held the window for most of
+/// a second in an assembly of hundreds of parts.
+#[test]
+fn a_part_with_a_painted_face_packs_no_triangles_when_it_is_picked_up_and_let_go() {
+    let (mut h, _, free) = two_parts();
+    on_a_gpu(&mut h);
+    h.app.viewport.gpu = h.app.viewport.gpu.map(|gpu| crate::gpu::GpuTarget { oit: true, edges: true, ..gpu });
+    run(&mut h, "occurrence.move", json!({"occurrence": free, "translate": [2, 0, 0]}));
+    let world = h.app.session.world_state().expect("world");
+    let body = world.bodies.get(1).expect("the free part's body");
+    let (name, corners) = (body.name.clone(), body.mesh().triangles.len() * 3);
+    run(&mut h, "appearance.assign", json!({"body": name, "faces": [[27, 5, 10]], "appearance": "ABS - Red"}));
+    h.frames(3);
+    let drawn = |h: &Harness| crate::viewport::drawn_from(&h.app).1;
+    let made_before = |tris: &[std::sync::Arc<crate::gpu::SharedTris>], before: &[std::sync::Arc<crate::gpu::SharedTris>]| {
+        tris.iter().all(|t| before.iter().any(|b| std::sync::Arc::ptr_eq(t, b)))
+    };
+    let before = drawn(&h);
+    assert!(before.len() >= 2, "the painted face and the others are pieces of their own: {}", before.len());
+    let at = origin(&h, &[free]);
+    let (a, b) = (screen(&mut h, Vec3::new(27.0, 5.0, 10.0)), screen(&mut h, Vec3::new(27.0, 35.0, 10.0)));
+    press_and_move(&mut h, a, b, Default::default());
+    let (held, with_edges) = crate::viewport::dragged_from(&h.app).expect("the dragged part has a layer of its own");
+    assert!(!held.is_empty() && made_before(&held, &before), "triangles packed when the part was picked up");
+    assert_eq!(held.iter().map(|t| t.indices.len()).sum::<usize>(), corners, "every piece of it is held, each once");
+    assert!(held.iter().enumerate().all(|(i, t)| held.iter().skip(i + 1).all(|u| !std::sync::Arc::ptr_eq(t, u))), "a piece is held twice");
+    assert_eq!(with_edges, 1, "its edges are the mesh's shared ones, once");
+    release(&mut h, b);
+    h.frames(3);
+    assert!(origin(&h, &[free]).dist(at) > 5.0, "the part was moved");
+    let after = drawn(&h);
+    assert_eq!(after.len(), before.len());
+    assert!(made_before(&after, &before), "triangles packed when the part was let go");
+}
+
+/// Surface Types switched on while a part is dragged ends the layer built with the old colours
+/// (#35185 review): Assemble mode lets the command run mid-drag, and the whole scene's key holds
+/// the colouring, while the layer's key did not, so the layer went on drawing the part and the
+/// model with the colours they had before the switch until the part was let go. Now the next
+/// step of the drag draws from a scene with the new colours.
+#[test]
+fn surface_types_switched_on_mid_drag_ends_the_layer_drawn_in_the_old_colours() {
+    let (mut h, _, _) = two_parts();
+    on_a_gpu(&mut h);
+    let (a, b, c) =
+        (screen(&mut h, Vec3::new(25.0, 5.0, 10.0)), screen(&mut h, Vec3::new(25.0, 20.0, 10.0)), screen(&mut h, Vec3::new(25.0, 35.0, 10.0)));
+    press_and_move(&mut h, a, b, Default::default());
+    let layer = h.app.viewport.drag_layer_for_test();
+    assert!(layer.is_some(), "the drag is drawn as the layer");
+    h.app.run("inspect.surface_types", json!({"enabled": true})).expect("Surface Types runs in Assemble mode");
+    assert!(h.app.session.surface_types && crate::occurrence_drag::owns_design(&h.app), "Surface Types is on and the drag goes on");
+    h.app.synthetic.push(egui::Event::PointerMoved(c));
+    play(&mut h);
+    assert!(crate::occurrence_drag::owns_design(&h.app), "the drag still goes on");
+    assert_ne!(h.app.viewport.drag_layer_for_test(), layer, "the layer built before Surface Types was switched on is not drawn on");
+    release(&mut h, c);
 }

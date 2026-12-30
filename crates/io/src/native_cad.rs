@@ -1,5 +1,5 @@
 //! Other CAD formats read through [cadmpeg](https://github.com/cadmpeg/cadmpeg): FreeCAD
-//! `.FCStd` files are read, and Rhino `.3dm` and OpenUSD files read and written
+//! `.FCStd` and Creo `.prt`/`.asm` files are read, and Rhino `.3dm` and OpenUSD files read and written
 //! ([`usd`], [`cadmpeg_export`]); STEP and IGES files are read when the cadmpeg reader is
 //! chosen ([`cadmpeg_step_records`], [`cadmpeg_iges_records`]) and written through it. cadmpeg decodes the file into its neutral model (CADIR). By default
 //! cadmpeg's STEP writer restates that as STEP, which the Import feature then reads and keeps like
@@ -7,9 +7,14 @@
 //! switch "Import with cadmpeg", off by default) the model is read straight into B-rep records
 //! ([`native_cad_records`]) and the Import feature keeps those records, with no STEP text in between.
 //!
-//! Only codecs for open formats are compiled in (the workspace enables cadmpeg-registry's
-//! `fcstd`, `iges`, `rhino`, `step` and `usd` features alone). cadmpeg's codecs for commercial formats, and its
-//! `sat` codec (a ShapeManager stream decoder that reads ACIS as one dialect), are not built.
+//! Only the codecs SolidCraft reads with are compiled in (cadmpeg-registry's `creo`, `fcstd`,
+//! `iges`, `rhino`, `step` and `usd` features alone). cadmpeg's other codecs for commercial formats,
+//! and its `sat` codec (a ShapeManager stream decoder that reads ACIS as one dialect), are not built.
+//!
+//! A Creo file always takes the records route ([`native_cad_records`]): an assembly's parts are
+//! files of their own, read from the assembly's folder where there is one (not in the browser),
+//! and placed as the assembly places them. Creo saves each version as its own file (`part.prt.3`):
+//! the version is not part of the extension ([`cad_extension`]).
 //!
 //! Every file is decoded, and every model read into records, by `crates/cadmpeg`
 //! ([`solidcraft_cadmpeg::import`], and `solidcraft_cadmpeg::staged` for the routes that have not
@@ -19,11 +24,75 @@
 //! compare with our own STEP reader, without changing that reader.
 
 /// File extensions read through cadmpeg (lower case).
-pub const NATIVE_CAD_EXTS: [&str; 2] = ["fcstd", "3dm"];
+pub const NATIVE_CAD_EXTS: [&str; 4] = ["fcstd", "3dm", "prt", "asm"];
 
-/// Is this a FreeCAD or Rhino file name (any case)?
+/// Creo's extensions (lower case): a part and an assembly.
+const CREO_EXTS: [&str; 2] = ["prt", "asm"];
+
+/// A file name's extension, lower case, as a format is chosen by it: a Creo version number after
+/// it (`part.prt.3`, `top.ASM.12`) is not the extension, and a STEP file packed with GZip has both
+/// its endings (`part.step.gz` is `step.gz`). `None` without one.
+pub fn cad_extension(path: &str) -> Option<String> {
+    let path = std::path::Path::new(path);
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    let inner = || Some(std::path::Path::new(path.file_stem()?).extension()?.to_str()?.to_ascii_lowercase());
+    if !ext.is_empty() && ext.bytes().all(|b| b.is_ascii_digit()) {
+        let inner = inner()?;
+        if CREO_EXTS.contains(&inner.as_str()) {
+            return Some(inner);
+        }
+    }
+    if ext == "gz"
+        && let Some(inner) = inner().filter(|e| matches!(e.as_str(), "step" | "stp"))
+    {
+        return Some(format!("{inner}.gz"));
+    }
+    Some(ext)
+}
+
+/// `file` without a Creo version number after its extension: `part.prt.3` is `part.prt`; any
+/// other name is itself.
+pub fn creo_unversioned(file: &str) -> String {
+    match file.rsplit_once('.') {
+        Some((rest, version)) if !version.is_empty() && version.bytes().all(|b| b.is_ascii_digit()) && is_creo_path(rest) => rest.to_string(),
+        _ => file.to_string(),
+    }
+}
+
+/// What a file dialog with wildcards lists for the extension `ext`, given as a pattern after `*.`:
+/// itself, and for a Creo one each version of a file too (`prt.1*` to `prt.9*`: `part.prt.12`). A
+/// version starts with a digit, so `part.prt.bak` is not listed.
+pub fn dialog_patterns(ext: &str) -> Vec<String> {
+    let versions = 1..=if CREO_EXTS.contains(&ext) { 9 } else { 0 };
+    std::iter::once(ext.to_string()).chain(versions.map(|digit| format!("{ext}.{digit}*"))).collect()
+}
+
+/// [`dialog_patterns`] for a dialog without wildcards (a browser's): the extension, and for a Creo
+/// one its first 99 versions (`prt.1` to `prt.99`). Later ones are under the dialog's "All files".
+pub fn dialog_extensions(ext: &str) -> Vec<String> {
+    let versions = 1..=if CREO_EXTS.contains(&ext) { 99 } else { 0 };
+    std::iter::once(ext.to_string()).chain(versions.map(|version| format!("{ext}.{version}"))).collect()
+}
+
+/// [`dialog_patterns`] for a dialog that goes by a name's last extension alone (macOS's): the
+/// extension, and for a Creo one its first 99 versions, which is all such a dialog sees of
+/// `part.prt.12`, as `gz` is all it sees of `part.step.gz`. It matches other files ending in such
+/// a number too, and macOS's panel matches folders, so the app gives that panel no list holding
+/// them.
+pub fn dialog_last_extensions(ext: &str) -> Vec<String> {
+    let ext = ext.rsplit('.').next().unwrap_or(ext);
+    let versions = 1..=if CREO_EXTS.contains(&ext) { 99 } else { 0 };
+    std::iter::once(ext.to_string()).chain(versions.map(|version: u32| version.to_string())).collect()
+}
+
+/// Is this a FreeCAD, Rhino or Creo file name (any case, a Creo version number allowed)?
 pub fn is_native_cad_path(path: &str) -> bool {
-    std::path::Path::new(path).extension().and_then(|e| e.to_str()).is_some_and(|e| NATIVE_CAD_EXTS.iter().any(|x| e.eq_ignore_ascii_case(x)))
+    cad_extension(path).is_some_and(|e| NATIVE_CAD_EXTS.contains(&e.as_str()))
+}
+
+/// Is this a Creo part or assembly file name (`.prt`, `.asm`, any case, a version number allowed)?
+pub fn is_creo_path(path: &str) -> bool {
+    cad_extension(path).is_some_and(|e| CREO_EXTS.contains(&e.as_str()))
 }
 
 /// Is this a FreeCAD file name (any case)?
@@ -70,7 +139,7 @@ const STEP_HEADER_ENDS: usize = 64;
 
 /// A STEP file's FILE_NAME originating system and preprocessor version and its FILE_DESCRIPTION,
 /// read by SolidCraft's own STEP parser from the file's HEADER section alone, so they are exactly
-/// what a read of the whole file with SolidCraft's reader gives. cadmpeg's STEP decoder (0.6.12)
+/// what a read of the whole file with SolidCraft's reader gives. cadmpeg's STEP decoder (0.7.0)
 /// checks the header and keeps none of it. The header ends at an `ENDSEC`; one inside a string or
 /// comment is not it, so each is tried in turn until the header parses. Empty when the start of
 /// the file holds no header that parses.
@@ -430,7 +499,7 @@ fn is_valid_schema_oid_name(value: &str) -> bool {
 }
 
 /// The size limit every file is read with through `crates/cadmpeg`, which scales cadmpeg's decode
-/// caps: the import limit ("Largest file to open").
+/// caps: the import limit ("File size limits").
 fn cadmpeg_limit() -> u64 {
     crate::limits::Kind::Step.limit()
 }
@@ -451,9 +520,9 @@ fn file_name(file: &str) -> String {
     std::path::Path::new(file).file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| file.to_string())
 }
 
-/// `name`'s extension, lower case.
+/// `name`'s extension, lower case ([`cad_extension`]: a Creo version number is not it).
 fn extension(name: &str) -> String {
-    name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default()
+    cad_extension(name).unwrap_or_default()
 }
 
 /// `imported` as an import kept as B-rep records, with what cadmpeg could not bring over.
@@ -467,23 +536,74 @@ fn records_read(imported: solidcraft_cadmpeg::Imported) -> RecordsRead {
     }
 }
 
-/// Read a FreeCAD or Rhino file (`file` is its name) into an import kept as B-rep records,
-/// with what cadmpeg could not bring over, and whether its contents are a FreeCAD design: the
-/// contents say which of the two it is (a Rhino file can be called `.FCStd`), the name only where
-/// they do not. Panics inside cadmpeg or the reader become errors.
+/// Read a FreeCAD, Rhino or Creo file (`file` is its name; its path, for a Creo assembly whose
+/// parts are read from beside it) into an import kept as B-rep records, with what cadmpeg could
+/// not bring over, and whether its contents are a FreeCAD design: the contents say which format
+/// it is (a Rhino file can be called `.FCStd`), the name only where they do not. Panics inside
+/// cadmpeg or the reader become errors.
 pub fn native_cad_records(bytes: &[u8], file: &str) -> Result<RecordsRead, String> {
     use solidcraft_cadmpeg::Format;
-    let name = file_name(file);
+    let name = creo_unversioned(&file_name(file));
     let ext = extension(&name);
     if !NATIVE_CAD_EXTS.contains(&ext.as_str()) {
-        return Err(format!("{name}: not supported (FreeCAD .FCStd and Rhino .3dm only)"));
+        return Err(format!("{name}: not supported (FreeCAD .FCStd, Rhino .3dm and Creo .prt and .asm only)"));
     }
-    let format = match solidcraft_cadmpeg::detect(bytes) {
-        Some(f @ (Format::FreeCad | Format::Rhino)) => f,
+    let detected = solidcraft_cadmpeg::detect(bytes);
+    let format = match detected {
+        Some(f @ (Format::FreeCad | Format::Rhino | Format::Creo)) => f,
         _ if ext == "fcstd" => Format::FreeCad,
+        _ if CREO_EXTS.contains(&ext.as_str()) => Format::Creo,
         _ => Format::Rhino,
     };
-    solidcraft_cadmpeg::import(bytes, format, &cadmpeg_options(&name)).map(records_read).map_err(|e| e.to_string())
+    let options = solidcraft_cadmpeg::ImportOptions { siblings: creo_siblings(file), ..cadmpeg_options(&name) };
+    solidcraft_cadmpeg::import(bytes, format, &options).map(records_read).map_err(|e| {
+        // Other programs save parts and assemblies under the same extensions.
+        if format == Format::Creo && detected.is_none() {
+            format!("{name}: not a Creo file, though it is named like one")
+        } else {
+            crate::limits::import_error(e)
+        }
+    })
+}
+
+/// Where a Creo assembly at `file` reads the parts it places: the files in its folder, matched by
+/// the model name the assembly stores and the extension, any case, the highest version where
+/// Creo kept several (`bracket.prt.3` over `bracket.prt.2` and `bracket.prt`). The name comes
+/// from the file being read, so it is only compared with the names the folder lists, never joined
+/// onto a path. Each file is read under the import limit and, as the assembly itself is, within
+/// the folders the caller may read ([`crate::vfs`]). `None` without a folder, and in the browser,
+/// which has none.
+fn creo_siblings(file: &str) -> Option<solidcraft_cadmpeg::Siblings> {
+    let dir = creo_folder(file).filter(|dir| dir.is_dir() && dir.to_str().is_some_and(|d| crate::vfs::check(d).is_ok()))?;
+    Some(solidcraft_cadmpeg::Siblings(std::sync::Arc::new(move |object: &str, ext: &str| {
+        let object = object.to_ascii_lowercase();
+        let exts: &[&str] = if ext.is_empty() { &CREO_EXTS } else { &[ext] };
+        let mut best: Option<(u64, std::path::PathBuf, String)> = None;
+        for entry in std::fs::read_dir(&dir).ok()?.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let unversioned = creo_unversioned(&name);
+            let version = if unversioned.len() < name.len() { name.get(unversioned.len() + 1..)?.parse::<u64>().unwrap_or(0) } else { 0 };
+            let Some((stem, e)) = unversioned.rsplit_once('.') else { continue };
+            if stem.to_ascii_lowercase() != object || !exts.iter().any(|x| e.eq_ignore_ascii_case(x)) {
+                continue;
+            }
+            if best.as_ref().is_none_or(|(v, ..)| version > *v) {
+                best = Some((version, entry.path(), name));
+            }
+        }
+        let (_, path, name) = best?;
+        Some((name, crate::vfs::read(path.to_str()?, usize::try_from(cadmpeg_limit()).unwrap_or(usize::MAX)).ok()?))
+    })))
+}
+
+/// The folder of the Creo assembly at `file`: the current one for a bare name (`top.asm`), as the
+/// assembly itself is opened from there. `None` in the browser, where a name has no folder.
+fn creo_folder(file: &str) -> Option<std::path::PathBuf> {
+    if cfg!(target_arch = "wasm32") {
+        return None;
+    }
+    let dir = std::path::Path::new(file).parent()?;
+    Some(if dir.as_os_str().is_empty() { std::path::PathBuf::from(".") } else { dir.to_path_buf() })
 }
 
 /// Read a STEP file (`file` is its name) with cadmpeg's STEP decoder into an import kept as
@@ -510,7 +630,8 @@ fn step_records(name: &str, bytes: &[u8]) -> Result<RecordsRead, String> {
     crate::limits::check(crate::limits::Kind::Step, bytes.len() as u64).map_err(|e| format!("{name}: {e}"))?;
     let prepared = normalize_step_file_schema(bytes);
     let producer = step_producer(&prepared);
-    let (records, warnings) = solidcraft_cadmpeg::staged::step_records(name, &prepared, &producer.system, limit)?;
+    let (records, warnings) =
+        solidcraft_cadmpeg::staged::step_records(name, &prepared, &producer.system, limit).map_err(crate::limits::import_error)?;
     Ok(RecordsRead { records, warnings, freecad: false, preprocessor: producer.preprocessor, description: producer.description })
 }
 
@@ -523,52 +644,101 @@ pub fn cadmpeg_iges_records(bytes: &[u8], file: &str) -> Result<RecordsRead, Str
     if !matches!(extension(&name).as_str(), "igs" | "iges") {
         return Err(format!("{name}: not an IGES file (.igs or .iges)"));
     }
-    solidcraft_cadmpeg::import(bytes, solidcraft_cadmpeg::Format::Iges, &cadmpeg_options(&name)).map(records_read).map_err(|e| e.to_string())
+    solidcraft_cadmpeg::import(bytes, solidcraft_cadmpeg::Format::Iges, &cadmpeg_options(&name))
+        .map(records_read)
+        .map_err(crate::limits::import_error)
 }
 
-/// A FreeCAD file's design history rebuilt as features (sketches, Pad and Pocket, Revolution and
-/// Groove, Fillet and Chamfer), checked against the file's own solids: each rebuilt body has the
-/// volume and extent of one of them. The error says why the history was not rebuilt; the file's
-/// solids then import as before ([`native_cad_to_step`], or [`native_cad_records`] with the
-/// cadmpeg reader). Rhino files carry no such history.
-pub fn native_cad_design(bytes: &[u8], file: &str) -> Result<NativeDesign, String> {
-    let name = std::path::Path::new(file).file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| file.to_string());
-    let design = solidcraft_kernel::guard("cadmpeg design", || convert::design(&name, bytes).map_err(solidcraft_kernel::KernelError::Invalid))
-        .map_err(|e| match e {
-            solidcraft_kernel::KernelError::Invalid(m) => m,
-            e => e.to_string(),
-        })?;
-    let rebuilt = design::evaluate(&design.doc)?;
-    let file_solids = crate::step_import_feature(bytes, file).map_err(|e| e.to_string())?;
-    let skip = match &file_solids.kind {
-        solidcraft_doc::FeatureKind::Import { skip, .. } => skip.clone(),
-        _ => Vec::new(),
-    };
-    let theirs: Vec<_> = file_solids.import.bodies.iter().zip(0u64..).filter(|(_, i)| !skip.contains(i)).map(|(b, _)| b.body.clone()).collect();
-    design::check_against(&rebuilt, &theirs)?;
-    Ok(design)
+/// A FreeCAD file's design history, read from the file once for all that is made of it: the rebuild
+/// as features and, where that fails, the sketches alone. Reading it takes a large part of the time
+/// a large file's import does.
+pub struct NativeHistory {
+    /// The history; an error when the design cannot be read, and for a Rhino file, which has none.
+    read: Result<solidcraft_cadmpeg::DesignHistory, String>,
+    /// [`NativeHistory::design`] has run, and let go of shapes that it would need again.
+    rebuilt: bool,
 }
 
-/// A FreeCAD file's sketches alone, as [`native_cad_design`] makes them, for a file whose history
-/// is not rebuilt: its solids come in as an Import feature and these sketches beside them. A
-/// sketch that cannot be read is left out with a warning; an error when none can be.
-pub fn native_cad_sketches(bytes: &[u8], file: &str) -> Result<NativeDesign, String> {
-    let name = std::path::Path::new(file).file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| file.to_string());
-    solidcraft_kernel::guard("cadmpeg sketches", || convert::sketches(&name, bytes).map_err(solidcraft_kernel::KernelError::Invalid)).map_err(|e| {
-        match e {
-            solidcraft_kernel::KernelError::Invalid(m) => m,
-            e => e.to_string(),
-        }
+/// A FreeCAD file's sketches alone ([`NativeHistory::into_sketches`]).
+pub struct NativeSketches {
+    /// The sketches, as the rebuild makes them. A sketch that cannot be read is left out with a
+    /// warning; an error when none can be.
+    pub read: Result<NativeDesign, String>,
+    /// The design was read and holds no solid or surface, only sketches or other edges (#26882): a
+    /// solids import finds nothing to build, and the sketches are what there is.
+    pub alone: bool,
+}
+
+/// What `f` makes of a FreeCAD file's design, a panic inside cadmpeg an error.
+fn guarded<T>(what: &'static str, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    solidcraft_kernel::guard(what, || f().map_err(solidcraft_kernel::KernelError::Invalid)).map_err(|e| match e {
+        solidcraft_kernel::KernelError::Invalid(m) => m,
+        e => e.to_string(),
     })
 }
 
-/// The sketches of a FreeCAD file that holds no solid or surface, only sketches or other edges
-/// (#26882), as [`native_cad_sketches`] makes them, for a file whose solids import finds nothing
-/// to build: `None` when the file holds a face, or when its design cannot be read (the import's
-/// own error then stands); else the sketches, or why none can be read.
+/// Read the design history of the FreeCAD file `file`.
+pub fn native_cad_history(bytes: &[u8], file: &str) -> NativeHistory {
+    let _span = solidcraft_profile::span("import", "native_cad_history");
+    let name = file_name(file);
+    NativeHistory { read: guarded("cadmpeg design", || convert::history(&name, bytes)), rebuilt: false }
+}
+
+impl NativeHistory {
+    /// The history of `file` (`bytes`) rebuilt as features (sketches, Pad and Pocket, Revolution
+    /// and Groove, Fillet and Chamfer), checked against the file's own solids: each rebuilt body
+    /// has the volume and extent of one of them. The error says why the history was not rebuilt;
+    /// the file's solids then import as before ([`native_cad_to_step`], or [`native_cad_records`]
+    /// with the cadmpeg reader). Rhino files carry no such history. The shapes the file stores for
+    /// the states of its design are let go of here, before its solids are read, so this runs once: a
+    /// second call is an error.
+    pub fn design(&mut self, bytes: &[u8], file: &str) -> Result<NativeDesign, String> {
+        let history = self.read.as_mut().map_err(|e| e.clone())?;
+        if std::mem::replace(&mut self.rebuilt, true) {
+            return Err("the design history was already rebuilt from this reading".into());
+        }
+        let design = guarded("cadmpeg design", || design::rebuild(history, &file_name(file)));
+        history.stored = Default::default();
+        let mut design = design?;
+        // The file's drawings do not come in, whether its history is rebuilt or not. First: the window
+        // names only the first warning, and this one says that something is missing.
+        design.warnings.splice(0..0, history.drawings_note.clone());
+        let rebuilt = design::evaluate(&design.doc)?;
+        let file_solids = crate::step_import_feature(bytes, file).map_err(|e| e.to_string())?;
+        let skip = match &file_solids.kind {
+            solidcraft_doc::FeatureKind::Import { skip, .. } => skip.clone(),
+            _ => Vec::new(),
+        };
+        let theirs: Vec<_> = file_solids.import.bodies.iter().zip(0u64..).filter(|(_, i)| !skip.contains(i)).map(|(b, _)| b.body.clone()).collect();
+        design::check_against(&rebuilt, &theirs)?;
+        Ok(design)
+    }
+
+    /// The file's sketches, for a file whose history is not rebuilt: its solids come in as an
+    /// Import feature and these sketches beside them, or alone.
+    pub fn into_sketches(self) -> NativeSketches {
+        let alone = self.read.as_ref().is_ok_and(|h| h.faces == 0);
+        NativeSketches { read: self.read.and_then(|h| guarded("cadmpeg sketches", || design::sketches(&h))), alone }
+    }
+}
+
+/// A FreeCAD file's history rebuilt as features ([`NativeHistory::design`]).
+pub fn native_cad_design(bytes: &[u8], file: &str) -> Result<NativeDesign, String> {
+    native_cad_history(bytes, file).design(bytes, file)
+}
+
+/// A FreeCAD file's sketches alone ([`NativeHistory::into_sketches`]).
+pub fn native_cad_sketches(bytes: &[u8], file: &str) -> Result<NativeDesign, String> {
+    native_cad_history(bytes, file).into_sketches().read
+}
+
+/// The sketches of a FreeCAD file that holds no solid or surface ([`NativeSketches::alone`]), for a
+/// file whose solids import finds nothing to build: `None` when the file holds a face, or when its
+/// design cannot be read (the import's own error then stands); else the sketches, or why none can
+/// be read.
 pub fn native_cad_shapeless_sketches(bytes: &[u8], file: &str) -> Option<Result<NativeDesign, String>> {
-    let name = std::path::Path::new(file).file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| file.to_string());
-    solidcraft_kernel::guard("cadmpeg sketches", || Ok(convert::shapeless_sketches(&name, bytes))).ok().flatten()
+    let sketches = native_cad_history(bytes, file).into_sketches();
+    sketches.alone.then_some(sketches.read)
 }
 
 mod design;
@@ -579,6 +749,7 @@ pub use usd::{USD_EXTS, is_usd_path};
 
 mod cadir_out;
 mod cadir_physics;
+pub use cadir_physics::named_origin;
 mod export;
 
 /// What the design's view hides, for an export that writes it: bodies by their world name
@@ -606,24 +777,42 @@ pub struct CadmpegOptions {
     /// OpenUSD: each body as its mesh alone, without its exact shape (B-rep), for a file a
     /// viewer or a game engine shows rather than a CAD program edits.
     pub meshes_only: bool,
+    /// OpenUSD: how the physics is written for a simulator.
+    pub simulation: Simulation,
+    /// OpenUSD: the root prim's name. Default: the design's name.
+    pub root_name: Option<String>,
+    /// OpenUSD: each placement of a component placed once is named after the component.
+    pub component_names: bool,
+    /// OpenUSD physics: the named joint origin whose point the link of its placement is written
+    /// about (`base_frame`).
+    pub base_frame: Option<String>,
+    /// OpenUSD: the stage has Y up, the design turned to stand in it, as phone viewers and game
+    /// engines have it; Z up, as the design has it, when physics is written.
+    pub y_up: bool,
+    /// OpenUSD: the colour (sRGB) of a material for each body with no look and no colour, so a
+    /// viewer does not show it in a look of its own; `None` writes such a body with no material.
+    pub default_colour: Option<[u8; 3]>,
+    /// STEP: omit the trailing `:1`, `:2`, ... occurrence index suffix on exported assembly
+    /// occurrence names (#31153).
+    pub omit_instance_suffix: bool,
 }
 
-pub use solidcraft_cadmpeg::{DecalPlan, OpticsPlan, SurfaceMap, SurfacePlan};
+pub use solidcraft_cadmpeg::{CouplingForm, DecalPlan, OpticsPlan, Simulation, SurfaceMap, SurfacePlan};
 
 impl CadmpegOptions {
     /// Whether an export of `bodies` (all when empty) of `doc` writes the physics
     /// [`Self::physics`] asks for: only the whole design, with its components, each placed
-    /// rigidly. Otherwise each body is written where the world shows it, without physics.
+    /// rigidly and the same way in every copy of what holds it. Otherwise each body is written
+    /// where the world shows it, without physics.
     pub fn physics_fits(doc: &solidcraft_doc::Document, bodies: &[String]) -> bool {
-        bodies.is_empty() && !doc.occurrences.is_empty() && doc.occurrences.iter().all(|o| solidcraft_doc::is_placement(&o.transform))
+        bodies.is_empty() && !doc.occurrences.is_empty() && cadir_out::shown_transforms(doc).is_ok()
     }
 }
-pub(crate) use export::FREECAD_REFUSED;
 
 /// The bodies of `world` (the design's model placed in the world; all of them when `bodies` is
-/// empty) as a `format` file called `file`, written by cadmpeg: OpenUSD ([`crate::Format::Usd`],
-/// the extension picking the encoding), Rhino ([`crate::Format::Rhino`]), or STEP and IGES
-/// ([`crate::Format::Step`], [`crate::Format::Iges`]: SolidCraft's own writers are the default; this is
+/// empty) as a `format` file called `file`, written by cadmpeg: OpenUSD ([`crate::Format::USD`],
+/// the extension picking the encoding), Rhino ([`crate::Format::RHINO`]), or STEP and IGES
+/// ([`crate::Format::STEP`], [`crate::Format::IGES`]: SolidCraft's own writers are the default; this is
 /// the choice of writing them with cadmpeg); FreeCAD is refused,
 /// as cadmpeg cannot write a new FreeCAD file yet. With no bodies chosen, a design with components
 /// keeps them where the format holds them: `model`, the model before placing, holds each
@@ -660,7 +849,7 @@ pub fn usd_from_design(
     file: &str,
     quality: crate::MeshQuality,
 ) -> Result<(Vec<u8>, Vec<String>), String> {
-    cadmpeg_export(doc, model, world, bodies, options, file, quality, crate::Format::Usd)
+    cadmpeg_export(doc, model, world, bodies, options, file, quality, crate::Format::USD)
 }
 
 /// An OpenUSD file (`file` is its name) read for an import of its exact geometry, kept as records
@@ -673,7 +862,8 @@ pub fn usd_from_design(
 pub fn usd_records(bytes: &[u8], file: &str) -> Result<(solidcraft_kernel::ImportRecords, Vec<String>, bool), String> {
     let name = file_name(file);
     crate::limits::check(crate::limits::Kind::Step, bytes.len() as u64).map_err(|e| format!("{name}: {e}"))?;
-    let imported = solidcraft_cadmpeg::import(bytes, solidcraft_cadmpeg::Format::Usd, &cadmpeg_options(&name)).map_err(|e| e.to_string())?;
+    let imported =
+        solidcraft_cadmpeg::import(bytes, solidcraft_cadmpeg::Format::Usd, &cadmpeg_options(&name)).map_err(crate::limits::import_error)?;
     Ok((imported.records, imported.warnings, imported.y_up))
 }
 
@@ -695,28 +885,11 @@ mod convert {
 
     /// The design history of a FreeCAD file (`name`), as `crates/cadmpeg` reads it, whether or not
     /// the file's bodies read.
-    fn history(name: &str, bytes: &[u8]) -> Result<solidcraft_cadmpeg::DesignHistory, String> {
+    pub(super) fn history(name: &str, bytes: &[u8]) -> Result<solidcraft_cadmpeg::DesignHistory, String> {
         let format = solidcraft_cadmpeg::detect(bytes).unwrap_or(solidcraft_cadmpeg::Format::FreeCad);
         let options = solidcraft_cadmpeg::ImportOptions { bodies: false, history: true, ..super::cadmpeg_options(name) };
-        let imported = solidcraft_cadmpeg::import(bytes, format, &options).map_err(|e| e.to_string())?;
+        let imported = solidcraft_cadmpeg::import(bytes, format, &options).map_err(crate::limits::import_error)?;
         imported.history.unwrap_or_else(|| Err(format!("{} files carry no feature history to rebuild", imported.format.info().name.to_lowercase())))
-    }
-
-    /// The design history of a FreeCAD file (`name`), rebuilt.
-    pub(super) fn design(name: &str, bytes: &[u8]) -> Result<super::NativeDesign, String> {
-        super::design::rebuild(&history(name, bytes)?)
-    }
-
-    /// The sketches of a FreeCAD file (`name`) alone.
-    pub(super) fn sketches(name: &str, bytes: &[u8]) -> Result<super::NativeDesign, String> {
-        super::design::sketches(&history(name, bytes)?)
-    }
-
-    /// The sketches of a FreeCAD file (`name`) that holds no face; `None` when it holds one, or
-    /// when its design cannot be read.
-    pub(super) fn shapeless_sketches(name: &str, bytes: &[u8]) -> Option<Result<super::NativeDesign, String>> {
-        let arenas = history(name, bytes).ok()?;
-        (arenas.faces == 0).then(|| super::design::sketches(&arenas))
     }
 }
 

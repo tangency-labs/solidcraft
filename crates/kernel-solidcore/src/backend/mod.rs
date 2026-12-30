@@ -28,6 +28,7 @@ mod nets;
 #[cfg(feature = "backend-occt")]
 mod occt;
 mod picks;
+mod pipe;
 mod planar;
 mod points;
 mod probe;
@@ -40,6 +41,7 @@ mod sections;
 mod tessellate;
 mod threads;
 mod topology;
+mod tsplines;
 
 pub use query::QueryForm;
 

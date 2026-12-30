@@ -29,7 +29,7 @@ pub(in crate::cmd) fn capture(s: &Session, value: &Value, cmd: &str) -> Result<P
 
 /// [`capture`], with how the pick's face index is read.
 pub(in crate::cmd) fn capture_with(s: &Session, value: &Value, cmd: &str, index: IndexMode) -> Result<PlaneRef> {
-    capture_attempt(s, value, cmd, false, index, false)
+    capture_attempt(s, value, cmd, false, index, false, None)
 }
 
 /// [`capture`], with the plane's origin at the middle of the face (its area centroid) instead of
@@ -37,12 +37,13 @@ pub(in crate::cmd) fn capture_with(s: &Session, value: &Value, cmd: &str, index:
 /// the face's middle as the face changes ([`PlaneRef::Face`]'s `centred`); fixed, it stays where
 /// the middle is now.
 pub(in crate::cmd) fn capture_centred(s: &Session, value: &Value, cmd: &str) -> Result<PlaneRef> {
-    capture_attempt(s, value, cmd, false, IndexMode::Exact, true)
+    capture_attempt(s, value, cmd, false, IndexMode::Exact, true, None)
 }
 
-/// Internal face-profile compatibility only; never exposed as a command parameter.
-pub(in crate::cmd) fn capture_internal(s: &Session, value: &Value, cmd: &str) -> Result<PlaneRef> {
-    capture_attempt(s, value, cmd, true, IndexMode::Exact, false)
+/// Internal face-profile compatibility only; never exposed as a command parameter. `clicked` is
+/// where the user picked the face, in its body's own coordinates, when `value` has another point of it.
+pub(in crate::cmd) fn capture_internal(s: &Session, value: &Value, cmd: &str, clicked: Option<cad_values::Vec3>) -> Result<PlaneRef> {
+    capture_attempt(s, value, cmd, true, IndexMode::Exact, false, clicked)
 }
 
 /// A planar face pick `{face, fixed?, body?, index?, path?}` as [`capture`] reads it before it
@@ -99,7 +100,8 @@ pub(crate) fn face_pick_form(value: &Value) -> std::result::Result<FacePickForm<
     Ok(FacePickForm { point, fixed, body, index, path })
 }
 
-/// The message when no face holds the picked point (and, given, carries the picked index).
+/// The message when no face of the picked body that holds the picked point carries the picked
+/// index. A pick by its point alone that no face holds says where it is instead.
 const NO_SUCH_FACE: &str = "the selected planar face no longer exists; choose another face or an explicit fixed plane";
 
 /// No face holds the picked point (or carries the picked index): the one refusal a stale face
@@ -111,8 +113,40 @@ struct NoSuchFace(crate::EngineError);
 /// that is not where the face is shown, so the sketch would not be on the face picked.
 const POSED: &str = "that face is inside a flexible occurrence of a linked subassembly that does not stand as its design has it: make the occurrence rigid (component.link_mode) first, or sketch in the linked design";
 
-fn capture_attempt(s: &Session, value: &Value, cmd: &str, internal: bool, index: IndexMode, centred: bool) -> Result<PlaneRef> {
-    let NoSuchFace(refused) = match capture_impl(s, value, cmd, internal, true, centred)? {
+/// The refusal of a pick at `point` that two flat faces hold, the first of body `first` and the
+/// second of body `second` (world names): it names the bodies and the way out. Two bodies hold a
+/// face at one point where they touch flush, as the halves of a split do at their cut.
+fn ambiguous_pick(point: cad_values::Vec3, first: &str, second: &str) -> String {
+    let at = format!("[{}, {}, {}]", point.x, point.y, point.z);
+    if first == second {
+        format!("the face pick {at} is ambiguous: it is on two faces of {first}, where they meet; pick a point inside one of them")
+    } else {
+        format!(
+            "the face pick {at} is ambiguous: it is on a face of {first} and a face of {second}; give the pick the `body` and face `index` of the one to use"
+        )
+    }
+}
+
+/// The refusal of a pick at `at` whose face index `requested` is not a face holding the point:
+/// the faces that do hold it, each with its body, so the index isn't read as a lost face. A pick
+/// by its point alone drops `body` too: the two go together.
+fn wrong_index(requested: usize, at: String, holding: &[(String, usize)]) -> String {
+    let faces = holding.iter().map(|(body, index)| format!("face {index} of {body}")).collect::<Vec<_>>().join(", ");
+    format!(
+        "face index {requested} is not the face at {at}, which is on {faces}; give that body and index, or, where the command takes a point alone, leave out both `body` and `index`"
+    )
+}
+
+fn capture_attempt(
+    s: &Session,
+    value: &Value,
+    cmd: &str,
+    internal: bool,
+    index: IndexMode,
+    centred: bool,
+    clicked: Option<cad_values::Vec3>,
+) -> Result<PlaneRef> {
+    let NoSuchFace(refused) = match capture_impl(s, value, cmd, internal, true, centred, clicked)? {
         Ok(plane) => return Ok(plane),
         Err(none) => none,
     };
@@ -122,7 +156,7 @@ fn capture_attempt(s: &Session, value: &Value, cmd: &str, internal: bool, index:
     // Only a caller that says so retries by the point on the same body, and the retry's own
     // refusal is the answer (two faces holding the point are refused as ambiguous).
     if index == IndexMode::MayBeStale && value.get("index").is_some() {
-        return capture_impl(s, value, cmd, internal, false, centred)?.map_err(|NoSuchFace(error)| error);
+        return capture_impl(s, value, cmd, internal, false, centred, clicked)?.map_err(|NoSuchFace(error)| error);
     }
     Err(refused)
 }
@@ -131,7 +165,7 @@ fn capture_attempt(s: &Session, value: &Value, cmd: &str, internal: bool, index:
 /// plane to sketch on in the active component's frame: attached to the face, which it then
 /// follows, or with `fixed` as the plane is now. `internal` lets a face that cannot keep an
 /// attachment through without one, for `capture_internal` alone. `centred` puts the origin at the
-/// face's middle ([`capture_centred`]).
+/// face's middle ([`capture_centred`]). `clicked` is as in [`capture_internal`].
 fn capture_impl(
     s: &Session,
     value: &Value,
@@ -139,6 +173,7 @@ fn capture_impl(
     internal: bool,
     use_index: bool,
     centred: bool,
+    clicked: Option<cad_values::Vec3>,
 ) -> Result<std::result::Result<PlaneRef, NoSuchFace>> {
     let FacePickForm { point, fixed, body: requested_body, index: requested_index, path: requested_path } =
         face_pick_form(value).map_err(|why| bad(cmd, why))?;
@@ -171,12 +206,19 @@ fn capture_impl(
         by_component.entry(doc.model_body_component(body)).or_default().push(body);
     }
     let mut chosen = None;
+    // The world name of the chosen face's body, for the refusal of a second face at the point.
+    let mut chosen_name: Option<String> = None;
     // A face holds the picked point but has no exact plane: a curved face (or a flat one the kernel does not know as a plane), not a missing one.
     let mut curved = false;
     // The first body whose faces the kernel could not be asked, for when no other body has the face.
     let mut unread: Option<String> = None;
     // A flat face that a default placement cannot anchor: refused only when no other face is chosen.
     let mut needs_fixed: Option<String> = None;
+    // A mesh body holds the picked point (or was named explicitly): it has no exact planar faces.
+    let mut mesh_body: Option<String> = None;
+    // The faces holding the point whose index isn't the one asked for, with their body's world
+    // name: a pick whose index names another face is told which face the point is on.
+    let mut elsewhere: Vec<(String, usize)> = Vec::new();
     let mut work = state.bodies.len().saturating_add(doc.occurrences.len());
     for (component, path, placement) in placements {
         let Some(bodies) = by_component.get(&component) else {
@@ -202,6 +244,12 @@ fn capture_impl(
             let inverse = mat_inverse(&frame).ok_or_else(|| bad(cmd, "invalid selected face frame"))?;
             let local_point = apply_point(&inverse, point);
             let tolerance = (body.body.size() * 1e-4).max(1e-5);
+            if body.body.is_mesh() {
+                if requested_body.is_some() || solidcraft_doc::construct::lies_on_mesh(body, local_point) {
+                    mesh_body.get_or_insert_with(|| doc.world_body_name(&state, &body.name, component, &path));
+                }
+                continue;
+            }
             // The cost of asking a body for its faces grows with their number (a large body of
             // B-spline faces is the slow case), so each body is charged by its faces.
             work = work.saturating_add(body.body.face_count());
@@ -226,6 +274,7 @@ fn capture_impl(
             work = work.saturating_add(holding.len());
             for (index, _) in holding {
                 if requested_index.is_some_and(|requested| requested != index) {
+                    elsewhere.push((doc.world_body_name(&state, &body.name, component, &path), index));
                     continue;
                 }
                 let known = if fixed {
@@ -260,8 +309,9 @@ fn capture_impl(
                 };
                 let normal = exact_plane.normal();
                 let on_plane = exact_plane.origin;
-                if chosen.is_some() {
-                    return Err(bad(cmd, "face point is ambiguous; pick an exact body and face index"));
+                let world_name = doc.world_body_name(&state, &body.name, component, &path);
+                if let Some(first) = &chosen_name {
+                    return Err(bad(cmd, ambiguous_pick(point, first, &world_name)));
                 }
                 if doc.path_is_posed(&path) {
                     return Err(bad(cmd, POSED));
@@ -285,29 +335,52 @@ fn capture_impl(
                     }
                     None => picked,
                 };
-                chosen = Some((body, index, path.clone(), picked));
+                chosen = Some((body, index, path.clone(), picked, clicked.unwrap_or(local_point)));
+                chosen_name = Some(world_name);
             }
         }
     }
-    let Some((body, index, path, plane)) = chosen else {
+    let Some((body, index, path, plane, local_click)) = chosen else {
         if let Some(message) = needs_fixed {
             return Err(bad(cmd, message));
         }
         if curved {
             return Err(bad(cmd, "the selected face is curved or is not an exact plane; choose a flat face or an explicit fixed plane"));
         }
+        if let Some(name) = mesh_body {
+            return Err(bad(
+                cmd,
+                format!(
+                    "`{name}` is a mesh body and has no exact planar faces; convert it to a solid with Convert Mesh (`mesh.convert`) first, or choose a flat face on a solid"
+                ),
+            ));
+        }
         if let Some(why) = unread {
             return Err(bad(cmd, format!("face capture: {why}")));
         }
-        return Ok(Err(NoSuchFace(bad(cmd, NO_SUCH_FACE))));
+        // A pick by its point alone that no face holds was picked off every face, not lost.
+        let at = format!("[{}, {}, {}]", point.x, point.y, point.z);
+        let missing = match (requested_index, requested_body) {
+            (Some(requested), _) if !elsewhere.is_empty() => wrong_index(requested, at, &elsewhere),
+            (Some(_), _) => NO_SUCH_FACE.to_string(),
+            (None, Some(body)) => format!("no face of {body} is at {at}; pick a point on one of its flat faces, or a plane"),
+            (None, None) => format!("no face of a body is at {at}; pick a point on a flat face, or a plane"),
+        };
+        return Ok(Err(NoSuchFace(bad(cmd, missing))));
     };
+    // The face, or the component the sketch would be made in, is where an exploded view shows
+    // it, which is not where the design has it (#31065).
+    refuse_exploded(s, path.iter().chain(&author_path), cmd)?;
     if fixed {
         return Ok(Ok(PlaneRef::Custom { plane }));
     }
     let at = apply_point(&author_inverse, point);
-    let name = solidcraft_doc::naming::face_names(body).get(index).cloned();
-    let anchor = match doc.capture_face_anchor(body, index, &plane, &path, s.active_component, &author_path) {
-        Ok(anchor) => Some(Box::new(anchor)),
+    let name = body.picked_face_name(index, local_click);
+    let anchor = match doc.capture_face_anchor_at((&state, local_click), body, index, &plane, &path, s.active_component, &author_path) {
+        Ok(mut anchor) => {
+            solidcraft_doc::Document::hold_to_bend(&mut anchor, &state, body, index);
+            Some(Box::new(anchor))
+        }
         Err(solidcraft_doc::DocError::Invalid(message))
             if internal
                 && matches!(
@@ -316,7 +389,9 @@ fn capture_impl(
                         | "this face has no supported construction certificate; choose a fixed plane instead"
                 ) =>
         {
-            if path.iter().any(|id| s.pending_moves.contains_key(id) && !author_path.contains(id)) {
+            // An exploded view's entry that got this far moves nothing (a zero move): no position
+            // to capture, and Capture Position would not take it.
+            if path.iter().any(|id| s.pending_moves.contains_key(id) && !view_entry(s, *id) && !author_path.contains(id)) {
                 return Err(bad(cmd, "capture the source occurrence position before generating a legacy face profile across components"));
             }
             None
@@ -344,9 +419,11 @@ fn capture_impl(
 pub(in crate::cmd) fn anchor(mut plane: &PlaneRef) -> Option<&solidcraft_doc::FaceAnchor> {
     loop {
         match plane {
-            PlaneRef::Offset { base, .. } | PlaneRef::ThroughPoint { base, .. } | PlaneRef::AtAngle { base, .. } | PlaneRef::Flipped { base, .. } => {
-                plane = base
-            }
+            PlaneRef::Offset { base, .. }
+            | PlaneRef::Attached { base, .. }
+            | PlaneRef::ThroughPoint { base, .. }
+            | PlaneRef::AtAngle { base, .. }
+            | PlaneRef::Flipped { base, .. } => plane = base,
             PlaneRef::Face { anchor, .. } => return anchor.as_deref(),
             _ => return None,
         }
@@ -356,13 +433,59 @@ pub(in crate::cmd) fn anchor(mut plane: &PlaneRef) -> Option<&solidcraft_doc::Fa
 pub(in crate::cmd) fn anchor_mut(mut plane: &mut PlaneRef) -> Option<&mut solidcraft_doc::FaceAnchor> {
     loop {
         match plane {
-            PlaneRef::Offset { base, .. } | PlaneRef::ThroughPoint { base, .. } | PlaneRef::AtAngle { base, .. } | PlaneRef::Flipped { base, .. } => {
-                plane = base
-            }
+            PlaneRef::Offset { base, .. }
+            | PlaneRef::Attached { base, .. }
+            | PlaneRef::ThroughPoint { base, .. }
+            | PlaneRef::AtAngle { base, .. }
+            | PlaneRef::Flipped { base, .. } => plane = base,
             PlaneRef::Face { anchor, .. } => return anchor.as_deref_mut(),
             _ => return None,
         }
     }
+}
+
+/// Occurrence `id`'s entry of `pending_moves` is an exploded view's placement, not a move of the
+/// user's own: still the one `explode.show` put there ([`Session::uncaptured_moves`]).
+pub(crate) fn view_entry(s: &Session, id: u64) -> bool {
+    s.pending_moves.get(&id).is_some_and(|m| s.exploded.get(&id) == Some(m))
+}
+
+/// Occurrence `id` is shown by an exploded view elsewhere than the design places it: its entry of
+/// `pending_moves` is the view's ([`view_entry`]) and differs from the design's placement. A part
+/// the view lists with no move (the middle of an automatic view, a zero move) stands where the
+/// design has it.
+fn shown_only(s: &Session, id: u64) -> bool {
+    view_entry(s, id)
+        && s.pending_moves.get(&id).is_some_and(|m| s.doc.occurrences.iter().find(|o| o.id == id).is_none_or(|o| !same_place(&o.transform, m)))
+}
+
+/// Two placements are the same place within the model's tolerances: the translations within
+/// [`solidcraft_geom::LINEAR_TOL`], the axes within [`solidcraft_doc::ROTATION_TOLERANCE`]. An
+/// automatic exploded view leaves the part it does not move with a rounding residue, and a joint
+/// solve under a shown view works the view's entries out again with rounding (`joints.rs`, where
+/// a shown entry follows the part the solve moves) (#31065).
+pub(crate) fn same_place(a: &solidcraft_doc::Mat, b: &solidcraft_doc::Mat) -> bool {
+    a.iter().zip(b).enumerate().all(|(row, (a, b))| {
+        let tolerance = if row == 3 { solidcraft_geom::LINEAR_TOL } else { solidcraft_doc::ROTATION_TOLERANCE };
+        a.iter().zip(b).all(|(a, b)| (a - b).abs() <= tolerance)
+    })
+}
+
+/// Refuses a face pick when one of the occurrences `ids` is where an exploded view shows it,
+/// which is not where the design has it, in the words Pattern, Mirror and body copy refuse such a
+/// source with (`features::shown_as_placed`). Unlike them, a part the view lists with no move
+/// (a zero move, the middle of an automatic view) is not refused here: it stands where the design
+/// has it.
+fn refuse_exploded<'a>(s: &Session, ids: impl IntoIterator<Item = &'a u64>, cmd: &str) -> Result<()> {
+    let Some(id) = ids.into_iter().copied().find(|id| shown_only(s, *id)) else {
+        return Ok(());
+    };
+    let name = s.doc.occurrences.iter().find(|o| o.id == id).map_or_else(|| id.to_string(), |o| o.name.clone());
+    let view = crate::cmd::motion::exploded_view_placing(s, id)
+        .map_or_else(|| "an exploded view".to_string(), |v| format!("the exploded view `{}`", v.name));
+    // Showing the design assembled keeps the moves not captured yet (`explode.show` with no view),
+    // so that is the one advice, with or without such a move.
+    Err(bad(cmd, format!("`{name}` is shown in {view}: show it assembled (explode.show with no view) first")))
 }
 
 pub(in crate::cmd) fn capture_positions(s: &mut Session, plane: &PlaneRef) -> Result<()> {
@@ -373,7 +496,14 @@ pub(in crate::cmd) fn capture_positions(s: &mut Session, plane: &PlaneRef) -> Re
     } else {
         involved.extend(s.active_occurrence_path.clone().unwrap_or_else(|| s.doc.first_path(s.active_component)));
     }
-    let changes: Vec<_> = involved.into_iter().filter_map(|id| s.pending_moves.get(&id).copied().map(|matrix| (id, matrix))).collect();
+    // An exploded view's placements are display only: they are never written into the design.
+    // A backstop: a face pick is refused before this (`capture_impl`), but a caller may pass a
+    // plane captured earlier.
+    refuse_exploded(s, &involved, "sketch attachment")?;
+    // A view's entry that gets this far moves nothing (a zero move, with its rounding residue): it
+    // is left to the view, never written into the design.
+    let changes: Vec<_> =
+        involved.into_iter().filter(|id| !view_entry(s, *id)).filter_map(|id| s.pending_moves.get(&id).copied().map(|matrix| (id, matrix))).collect();
     for (id, matrix) in &changes {
         let occurrence = s
             .doc_mut()

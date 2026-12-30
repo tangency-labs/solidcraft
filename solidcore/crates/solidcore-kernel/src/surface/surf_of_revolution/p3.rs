@@ -81,7 +81,7 @@ use crate::curve::curve::p2::CurvePropertyType;
 use crate::curve::curve::p4::is_degenerate_base;
 use crate::curve::curve::p5::local_property_analysis;
 use crate::curve::curve::p8::CurveIntersectOptions;
-use crate::curve::curve::Curve;
+use crate::curve::curve::{Curve, CurveKind};
 use crate::curve::ellipse::{Ellipse, EllipseOptions, PolarConversion};
 use crate::curve::iso_curve::IsoCurve;
 use crate::error::surface::{AnalyticCheck, SurfaceFailure};
@@ -89,14 +89,14 @@ use crate::error::{ignore_status, ignored, Failure, Result, SolidError, SM_ERR_N
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
-use crate::geom::geom_utility::p1::line_point_distance;
+use crate::geom::geom_utility::p1::{line_point_distance, StartPlanePoint};
 use crate::geom::global_solver::{
     GlobalSolve, GlobalSolver, OperationCategory, SolutionRequested, SolverOperation,
 };
 use crate::geom::solution_array::{
     ObjectKind, Solution, SolutionArray, SolutionObject, SolutionType, SortKey,
 };
-use crate::geom::tol::{are_same, contact_tol_3d};
+use crate::geom::tol::{are_same, contact_tol_3d, is_degenerate_curve};
 use crate::geom::vector2d::Point2;
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::kernel::Kernel;
@@ -131,6 +131,17 @@ const OP_ISECT: &str =
 
 /// `ANALYTIC_TOL_SCALE` (`SmConfig.h`).
 const ANALYTIC_TOL_SCALE: f64 = 100.0;
+
+fn set_trimmed_generator_intervals(
+    k: &Kernel,
+    gen: &mut Curve,
+    step: &Extent1d,
+    nurb: &Extent1d,
+) -> Result<()> {
+    gen_adjust_step_interval(k, gen, step)?;
+    let base = gen_base_mut(gen).ok_or_else(not_b_spline)?;
+    ignore_status(base.scale_knot_vector(nurb.min(), nurb.max()))
+}
 
 /// A surface derived from `SmSurfOfRevolution` (the plain surface, and `SmCone` /
 /// `SmSphere` / `SmTorus` once ported), as the other operand of the intersections.
@@ -474,13 +485,11 @@ impl SurfOfRevolution {
         self.anal_uv_domain.add_point(min_anal_uv);
         self.anal_uv_domain.add_point(max_anal_uv);
 
-        // set GenCurve analytic domain from V part of new surface domain
-        let v_ivl = self.anal_uv_domain.v_interval();
+        let step = self.anal_uv_domain.v_interval();
         let gen = self
             .gen_curve
             .as_mut()
             .ok_or_else(|| SolidError::surface(OP_GEN, SurfaceFailure::SurfaceWithoutGenerator))?;
-        gen_adjust_step_interval(k, gen, &v_ivl)?;
 
         // make sure m_pGenCurve Nurb domain matches crNewNurbsDomain (status ignored)
         let gen_ivl = if self.swap_uv {
@@ -488,9 +497,32 @@ impl SurfOfRevolution {
         } else {
             new_nurbs_domain.v_interval()
         };
-        let base = gen_base_mut(gen).ok_or_else(not_b_spline)?;
-        ignore_status(base.scale_knot_vector(gen_ivl.min(), gen_ivl.max()))?;
-        Ok(())
+        set_trimmed_generator_intervals(k, gen, &step, &gen_ivl)
+    }
+
+    /// Whether a straight generator that passed the revolution check becomes degenerate
+    /// on the proposed intervals. Apply the trim's interval edits to the generator only.
+    pub(crate) fn straight_generator_trim_degenerates(
+        &self,
+        k: &Kernel,
+        step: &Extent1d,
+        nurb: &Extent1d,
+    ) -> Result<bool> {
+        let Some(gen) = self.gen_curve() else {
+            return Ok(false);
+        };
+        if !matches!(gen.kind(), CurveKind::Line(_)) {
+            return Ok(false);
+        }
+        let mut trimmed = gen.clone_exact_bounded();
+        set_trimmed_generator_intervals(k, &mut trimmed, step, nurb)?;
+        // The surface's reparameterization edits the generator once more after rebuilding
+        // the net. This is the same edit, with the same endpoints used by test #15.
+        ignore_status(trimmed.edit_parameterization(k, nurb))?;
+        let trimmed_degenerates =
+            is_degenerate_curve(k, Some(&trimmed), &trimmed.natural_interval(), None)?;
+        Ok(trimmed_degenerates
+            && !is_degenerate_curve(k, Some(gen), &gen.natural_interval(), None)?)
     }
 
     // ---- parameter conversion -------------------------------------------------------
@@ -755,6 +787,21 @@ impl SurfOfRevolution {
             &opts,
         )?;
 
+        // not upstream (SCX catalogue 85): a generator that reaches past the axis (a spindle
+        // torus's tube) puts the points it has there on the far side, at the opposite swing
+        // angle. Upstream drops the point only at its own angle, which misses them: the
+        // surface's points at the opposite angle are the generator's points seen from the
+        // point mirrored across the axis in the start plane, so that point is dropped too.
+        let far_side = self.far_side_drop(
+            k,
+            gen,
+            &gen_nurb_ivl,
+            &sp,
+            operation,
+            distance_tolerance,
+            &opts,
+        )?;
+
         // init a solution object
         let mut sol: Solution<O> = Solution::new();
         sol.solution_type = SolutionType::SingleValue;
@@ -766,10 +813,19 @@ impl SurfOfRevolution {
         let circle = self
             .polar_curve()
             .ok_or_else(|| SolidError::surface(OP_DROP, SurfaceFailure::NoPolarConverter))?;
-        let num_gen = gen_solutions.len();
+        let mut passes: Vec<(f64, &SolutionArray<GenHandle>)> = angles_deg
+            .iter()
+            .take(num_angles)
+            .map(|&angle| (angle, &gen_solutions))
+            .collect();
+        if let Some((angle, solutions)) = &far_side {
+            passes.push((*angle, solutions));
+        }
 
-        // for every rotation angle (normally 1, 2 for points on seams)
-        for &angle in angles_deg.iter().take(num_angles) {
+        // for every rotation angle (normally 1, 2 for points on seams; one more for a
+        // generator past the axis)
+        for (angle, gen_solutions) in passes {
+            let num_gen = gen_solutions.len();
             // convert the angles (degrees) to NURBS parameters
             let (mut u_parameter, exact_conversion) = self
                 .polar
@@ -896,6 +952,84 @@ impl SurfOfRevolution {
 
         // all done
         Ok(gs.set_solutions(SolutionArray::new()))
+    }
+
+    /// Not upstream (SCX catalogue 85): the drops onto the generator of the point `sp`
+    /// mirrored across the axis in the start plane, with the swing angle opposite the
+    /// point's, mapped into the sweep. A generator point past the axis (radial coordinate
+    /// `-rho`) at swing angle `a` is the surface point at radius `rho` on the side of angle
+    /// `a + 180`, so the distance from the point at angle `a + 180` to the surface's
+    /// points on its own side, swung back by 180 degrees, is the distance from the mirrored
+    /// point to the generator; only the drops on the generator's part past the axis are
+    /// kept. `None` when the generator keeps to the point's side of the axis (its whole
+    /// hull's radial coordinates are all above `-distance_tolerance`) or its hull is not
+    /// known, when the point is on the axis, when the opposite angle is outside the sweep,
+    /// or when no drop lies past the axis.
+    #[allow(clippy::too_many_arguments)] // the drop's own arguments
+    fn far_side_drop(
+        &self,
+        k: &Kernel,
+        gen: &Curve,
+        gen_nurb_ivl: &Extent1d,
+        sp: &StartPlanePoint,
+        operation: SolverOperation,
+        distance_tolerance: f64,
+        opts: &GlobalPointSolveOptions<'_, GenHandle>,
+    ) -> Result<Option<(f64, SolutionArray<GenHandle>)>> {
+        let origin = self.position.origin();
+        let x_axis = self.position.x_axis();
+        let z_axis = self.position.z_axis();
+        if sp.dist_to_z_axis <= distance_tolerance {
+            return Ok(None);
+        }
+        // the whole generator's hull: a generator whose hull is not known, or keeps to the
+        // point's side of the axis, has no points past it, and upstream's drop stands
+        let Some(hull) = gen.piece_hull_points(&gen.natural_interval()) else {
+            return Ok(None);
+        };
+        let past_axis = hull
+            .iter()
+            .any(|&(p, err)| (p - origin).dot(x_axis) + err < -distance_tolerance);
+        if !past_axis {
+            return Ok(None);
+        }
+        let Some(&angle) = sp.angles_deg.first() else {
+            return Ok(None);
+        };
+        let opposite =
+            self.anal_uv_domain
+                .u_interval()
+                .contains_periodic_value(angle + 180.0, 360.0, -1.0);
+        if !opposite.contained {
+            return Ok(None);
+        }
+        let foot = origin + z_axis * (sp.point - origin).dot(z_axis);
+        let mirrored = foot * 2.0 - sp.point;
+        // every drop, then only those on the generator's part past the axis: they are the
+        // surface's points on the point's own side. A drop on the generator's near part is
+        // a point on the far side of the surface (a saddle of the distance, not a nearest
+        // point), which upstream's own drop already covers from the point's side.
+        let all = gen.global_point_solve(
+            k,
+            gen_nurb_ivl,
+            operation,
+            mirrored,
+            distance_tolerance,
+            SolutionRequested::All,
+            opts,
+        )?;
+        let mut solutions = SolutionArray::new();
+        for sol in all.as_slice() {
+            let t = sol.start.param(0)?;
+            let p = gen.evaluate_point(k, t)?;
+            if (p - origin).dot(x_axis) < -distance_tolerance {
+                solutions.add(sol);
+            }
+        }
+        if solutions.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some((opposite.periodic_value, solutions)))
     }
 
     // ---- intersections --------------------------------------------------------------
@@ -2032,5 +2166,271 @@ mod tests {
         s.update_analytical_domain(&k, &d).unwrap();
         let a = s.step_uv_domain();
         assert!((a.max().x - 360.0).abs() < 1e-9 && (a.max().y - 1.0).abs() < 1e-12);
+    }
+
+    /// The degree-1 V profile `(1, 0, -1) -> (2, 0, 0) -> (1, 0, 1)` revolved a full turn
+    /// about z: a crease circle of radius 2 at `z = 0`, on the profile's knot. The profile
+    /// runs in v, or in u with `swap_uv`.
+    fn v_profile_revolution(k: &Kernel, swap_uv: bool) -> Surface {
+        use crate::nurbs::crv_basic::Curve as NurbCurve;
+        use crate::nurbs::math::{CPoint, NOW};
+        let pw: Vec<CPoint> = [(1.0, 0.0, -1.0), (2.0, 0.0, 0.0), (1.0, 0.0, 1.0)]
+            .iter()
+            .map(|&(x, y, z)| CPoint::new(x, y, z, NOW))
+            .collect();
+        let profile = NurbCurve::new(pw, 1, vec![0.0, 0.0, 1.0, 2.0, 2.0]).unwrap();
+        Surface::from(
+            SurfOfRevolution::create_canonical(
+                k,
+                Curve::from(BSplineCurve::from_nurb(profile, 3, false)),
+                Vec3::ZERO,
+                Vec3::Z,
+                swap_uv,
+            )
+            .unwrap(),
+        )
+    }
+
+    /// The plane `x = x0 + 0.1 z` over `|y| <= 3`, `|z| <= 2`, as a bilinear B-spline, so
+    /// the general intersection runs.
+    fn tilted_plane(x0: f64) -> Surface {
+        let on_plane = |y: f64, z: f64| Vec3::new(x0 + 0.1 * z, y, z);
+        Surface::from(
+            BSplineSurface::create_bilinear_surface(
+                on_plane(-3.0, -2.0),
+                on_plane(3.0, -2.0),
+                on_plane(-3.0, 2.0),
+                on_plane(3.0, 2.0),
+            )
+            .unwrap(),
+        )
+    }
+
+    /// tangency-labs/solidcraft#18488: the V profile's revolution
+    /// ([`v_profile_revolution`], the profile in v and in u) cut by the plane
+    /// `x = 1.5 + 0.1 z` is one closed loop: `sqrt(x^2 + y^2) = 2 - |z|` from `z = 5/11`
+    /// down to `z = -5/9`, through the crease at `(1.5, +-sqrt(7)/2, 0)`. The sweep's seam
+    /// (`y = 0`, `x > 0`) parts it at its top and bottom, so it is two curves, mirror images
+    /// in `y`, each from one seam point across the crease to the other: the trace turns its
+    /// corner on the profile's knot line as on an extrusion's. Before, each half stopped at
+    /// the crease from both sides: four curves.
+    #[test]
+    fn a_crease_of_a_revolved_degree_1_profile_is_crossed() {
+        let k = k();
+        for swap_uv in [false, true] {
+            let rev = v_profile_revolution(&k, swap_uv);
+            let on_plane = |y: f64, z: f64| Vec3::new(1.5 + 0.1 * z, y, z);
+            let cut = tilted_plane(1.5);
+            let d = rev.natural_uv_domain_with_nurb(&k).unwrap();
+            let od = cut.natural_uv_domain_with_nurb(&k).unwrap();
+            let (top, bottom) = (on_plane(0.0, 5.0 / 11.0), on_plane(0.0, -5.0 / 9.0));
+            for tol in [1e-3, 1e-6] {
+                for swap in [false, true] {
+                    let r = if swap {
+                        cut.global_surface_intersect(
+                            &k,
+                            &od,
+                            &rev,
+                            &d,
+                            [true, true],
+                            Some(tol),
+                            None,
+                        )
+                    } else {
+                        rev.global_surface_intersect(
+                            &k,
+                            &d,
+                            &cut,
+                            &od,
+                            [true, true],
+                            Some(tol),
+                            None,
+                        )
+                    }
+                    .unwrap();
+                    let at = format!("swap_uv {swap_uv} tol {tol} swap {swap}");
+                    assert_eq!(
+                        r.curve_types,
+                        [TsectCurveType::Crossing; 2],
+                        "{at}: one curve each side of the seam"
+                    );
+                    let mut sides = Vec::new();
+                    for c in &r.curves_3d {
+                        let ivl = c.natural_interval();
+                        let n = 2000;
+                        let ends = [
+                            c.evaluate_point(&k, ivl.min()).unwrap(),
+                            c.evaluate_point(&k, ivl.max()).unwrap(),
+                        ];
+                        let ends_ok = |p: Vec3, q: Vec3| {
+                            ends[0].distance(p) < tol && ends[1].distance(q) < tol
+                        };
+                        assert!(
+                            ends_ok(top, bottom) || ends_ok(bottom, top),
+                            "{at}: {ends:?}"
+                        );
+                        let (mut y_min, mut y_max) = (f64::MAX, f64::MIN);
+                        for i in 0..=n {
+                            let t =
+                                ivl.min() + (ivl.max() - ivl.min()) * f64::from(i) / f64::from(n);
+                            let p = c.evaluate_point(&k, t).unwrap();
+                            let radius = (p.x * p.x + p.y * p.y).sqrt();
+                            let off = (radius - (2.0 - p.z.abs()))
+                                .abs()
+                                .max((p.x - 1.5 - 0.1 * p.z).abs());
+                            assert!(off < tol, "{at}: {p:?} is {off:e} off the loop");
+                            y_min = y_min.min(p.y);
+                            y_max = y_max.max(p.y);
+                        }
+                        // the whole half, across the crease at |y| = sqrt(7)/2
+                        let crease = 7.0_f64.sqrt() / 2.0;
+                        if y_min > -tol {
+                            assert!((y_max - crease).abs() < 1e-2, "{at}: {y_max}");
+                            sides.push(1.0);
+                        } else {
+                            assert!(
+                                y_max < tol && (y_min + crease).abs() < 1e-2,
+                                "{at}: {y_min}"
+                            );
+                            sides.push(-1.0);
+                        }
+                    }
+                    sides.sort_by(f64::total_cmp);
+                    assert_eq!(sides, [-1.0, 1.0], "{at}: one curve on each side of y = 0");
+                }
+            }
+        }
+    }
+
+    /// tangency-labs/solidcraft#18488: the plane `x = 0.1 z` cuts the V profile's
+    /// revolution ([`v_profile_revolution`], the profile in v and in u) in two curves,
+    /// mirror images in `y`:
+    /// `sqrt(x^2 + y^2) = 2 - |z|` with `x = 0.1 z`, each from the top rim
+    /// `(0.1, +-sqrt(0.99), 1)` to the bottom rim `(-0.1, +-sqrt(0.99), -1)`, through the
+    /// crease at `(0, +-2, 0)`, never on the seam `y = 0`. There the crease circle meets a
+    /// double knot of the base's sweep circle (checked first), across which the base is
+    /// smooth: the trace turns its corner on the profile's line, and the sweep's line
+    /// through the same point does not hide it.
+    #[test]
+    fn a_crease_on_a_sweep_circle_knot_is_crossed() {
+        use crate::surface::surface::p2::SurfaceKind;
+        let k = k();
+        for swap_uv in [false, true] {
+            let rev = v_profile_revolution(&k, swap_uv);
+            let SurfaceKind::SurfOfRevolution(r) = rev.kind_with_nurb(&k).unwrap() else {
+                panic!("a surface of revolution");
+            };
+            let (_, gen) = r.gen_dir_param_extent();
+            assert_eq!(gen == SurfParamType::U, swap_uv, "the profile's direction");
+            let sweep = if gen == SurfParamType::U {
+                SurfParamType::V
+            } else {
+                SurfParamType::U
+            };
+            let interior = |direction, least: usize| {
+                let (knots, mults) = r.base().knots(direction, None).unwrap();
+                let (first, last) = (knots[0], knots[knots.len() - 1]);
+                knots
+                    .iter()
+                    .zip(&mults)
+                    .filter(|&(&t, &m)| m >= least && t > first && t < last)
+                    .map(|(&t, _)| t)
+                    .collect::<Vec<_>>()
+            };
+            let [crease] = interior(gen, 1)[..] else {
+                panic!("one profile knot");
+            };
+            let on_sweep_knots: Vec<Vec3> = interior(sweep, 2)
+                .into_iter()
+                .map(|t| {
+                    let uv = if gen == SurfParamType::U {
+                        Point2::new(crease, t)
+                    } else {
+                        Point2::new(t, crease)
+                    };
+                    rev.evaluate_point(&k, uv).unwrap()
+                })
+                .collect();
+            for y in [2.0, -2.0] {
+                let p = Vec3::new(0.0, y, 0.0);
+                assert!(
+                    on_sweep_knots.iter().any(|q| q.distance(p) < 1e-12),
+                    "{p:?} is not on a sweep double knot: {on_sweep_knots:?}"
+                );
+            }
+            let cut = tilted_plane(0.0);
+            let d = rev.natural_uv_domain_with_nurb(&k).unwrap();
+            let od = cut.natural_uv_domain_with_nurb(&k).unwrap();
+            let rim = 0.99_f64.sqrt();
+            for tol in [1e-3, 1e-6] {
+                for swap in [false, true] {
+                    let r = if swap {
+                        cut.global_surface_intersect(
+                            &k,
+                            &od,
+                            &rev,
+                            &d,
+                            [true, true],
+                            Some(tol),
+                            None,
+                        )
+                    } else {
+                        rev.global_surface_intersect(
+                            &k,
+                            &d,
+                            &cut,
+                            &od,
+                            [true, true],
+                            Some(tol),
+                            None,
+                        )
+                    }
+                    .unwrap();
+                    let at = format!("swap_uv {swap_uv} tol {tol} swap {swap}");
+                    assert_eq!(
+                        r.curve_types,
+                        [TsectCurveType::Crossing; 2],
+                        "{at}: one curve each side of y = 0"
+                    );
+                    let mut sides = Vec::new();
+                    for c in &r.curves_3d {
+                        let ivl = c.natural_interval();
+                        let ends = [
+                            c.evaluate_point(&k, ivl.min()).unwrap(),
+                            c.evaluate_point(&k, ivl.max()).unwrap(),
+                        ];
+                        let side = ends[0].y.signum();
+                        let top = Vec3::new(0.1, side * rim, 1.0);
+                        let bottom = Vec3::new(-0.1, side * rim, -1.0);
+                        let ends_ok = |p: Vec3, q: Vec3| {
+                            ends[0].distance(p) < tol && ends[1].distance(q) < tol
+                        };
+                        assert!(
+                            ends_ok(top, bottom) || ends_ok(bottom, top),
+                            "{at}: {ends:?}"
+                        );
+                        let n = 2000;
+                        let mut widest = 0.0_f64;
+                        for i in 0..=n {
+                            let t =
+                                ivl.min() + (ivl.max() - ivl.min()) * f64::from(i) / f64::from(n);
+                            let p = c.evaluate_point(&k, t).unwrap();
+                            let radius = (p.x * p.x + p.y * p.y).sqrt();
+                            let off = (radius - (2.0 - p.z.abs()))
+                                .abs()
+                                .max((p.x - 0.1 * p.z).abs());
+                            assert!(off < tol, "{at}: {p:?} is {off:e} off the curve");
+                            assert!(p.y * side > 0.0, "{at}: {p:?} crosses y = 0");
+                            widest = widest.max(p.y.abs());
+                        }
+                        // across the crease, where |y| is largest: 2
+                        assert!((widest - 2.0).abs() < 1e-2, "{at}: {widest}");
+                        sides.push(side);
+                    }
+                    sides.sort_by(f64::total_cmp);
+                    assert_eq!(sides, [-1.0, 1.0], "{at}: one curve on each side of y = 0");
+                }
+            }
+        }
     }
 }

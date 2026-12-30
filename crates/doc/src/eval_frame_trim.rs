@@ -4,7 +4,7 @@
 //! where it is instead, so its other end keeps its corner cut, cope or fit ([`recut`]).
 
 use super::*;
-use crate::frame::{MemberRecord, Side, TrimEnd, TrimMemberRef, TrimTarget};
+use crate::frame::{FittedEnd, MemberRecord, Side, TrimEnd, TrimMemberRef, TrimTarget};
 use crate::frame_corners::EndCut;
 use kernel::Body;
 use solidcraft_feature_frames::frame_data::{self as data, MemberData};
@@ -187,7 +187,15 @@ fn build(m: &Laid, ends: &[Option<Plane>; 2], (feature, kernel_order): (u64, boo
 
 /// The record of a member just built.
 pub(super) fn record(feature: u64, line: &str, body: &str, ends: [Option<Plane>; 2], built: &Body) -> MemberRecord {
-    MemberRecord { feature, line: line.to_string(), body: body.to_string(), ends, built: Some(built.clone()) }
+    MemberRecord {
+        feature,
+        line: line.to_string(),
+        body: body.to_string(),
+        ends,
+        fitted: [None, None],
+        joint_stock: None,
+        built: Some(built.clone()),
+    }
 }
 
 /// Each end of the member `rec`, laid as `laid`, as a trim starts from it (normals out of the member):
@@ -293,14 +301,24 @@ struct Found {
     name: String,
 }
 
+impl Found {
+    fn laid<'a>(&self, st: &ModelState, layouts: &'a BTreeMap<u64, Layout>) -> Result<&'a Laid> {
+        st.frame_members
+            .get(self.record)
+            .and_then(|r| layouts.get(&self.feature)?.member(&r.line))
+            .ok_or_else(|| DocError::Invalid("member layout".into()))
+    }
+}
+
 /// What a trim cuts to: a side of a member, a plane, a point or a line (its point and unit
 /// direction), or a body a member's end is coped to.
+#[allow(clippy::large_enum_variant)] // Cope holds a whole body; a trim reads a few tools once per rebuild
 enum Tool {
     Member { at: Found, side: Option<Side> },
     Plane(Plane),
     Point(Vec3),
     Line(Vec3, Vec3),
-    Cope(Cope),
+    Cope(Box<Cope>),
 }
 
 /// A body an end is coped to: cut by the surface of its face `face` (extended), or, with no
@@ -310,8 +328,907 @@ struct Cope {
     face: Option<usize>,
     /// The body's name in the model.
     source: String,
+    /// A whole, unchanged frame body can supply a planar corner face.
+    member: Option<Found>,
     /// What the target is called in refusals.
     name: String,
+}
+
+/// A corner stop is finite. Its two sides can meet inside the stock even
+/// when the stock's middle line misses one or both target axes.
+struct CornerStop {
+    which: usize,
+    /// The stock end before the cut, or the final plane for a flat stop.
+    end: Plane,
+    targets: Vec<usize>,
+    cut: CornerCut,
+}
+
+enum CornerCut {
+    Pending,
+    Flat,
+    /// The picked end already includes the gap. Material can only move it back.
+    Bounded {
+        target: usize,
+    },
+    Planes {
+        faces: Vec<(usize, Plane)>,
+        ridge: bool,
+        check: SeatCheck,
+    },
+    Cylinder(crate::frame_cope::Cylinder),
+}
+
+enum SeatCheck {
+    /// The offset seam itself determines which mitre planes made the cut.
+    Mitre,
+    /// Tangents can miss a curved surface at a finite end.
+    Contact,
+    /// A square stop on the first material can seat a post at a spatial joint or open section.
+    Material,
+}
+
+impl Tool {
+    fn bounds_seat(&self) -> bool {
+        matches!(self, Self::Plane(_) | Self::Member { side: Some(_), .. } | Self::Line(..) | Self::Point(_))
+    }
+
+    /// Explicit sides and surfaces name an extended plane or surface, so
+    /// only whole solids participate in a corner.
+    fn solid<'a>(&'a self, st: &'a ModelState) -> Option<(&'a str, &'a Body)> {
+        match self {
+            Self::Member { at, side: None } => Some((&at.name, &st.body(&at.name)?.body)),
+            Self::Cope(c) if c.face.is_none() && !c.body.is_surface() => Some((&c.source, &c.body)),
+            _ => None,
+        }
+    }
+}
+
+/// Pairs whose exact boxes overlap, in body name order for repeatable cuts.
+fn corner_candidates(tools: &[Tool], st: &ModelState) -> Vec<[usize; 2]> {
+    let mut solids: Vec<_> = tools.iter().enumerate().filter_map(|(k, t)| t.solid(st).map(|(n, b)| (n, k, b))).collect();
+    if solids.len() < 2 {
+        return Vec::new();
+    }
+    solids.sort_by_key(|s| s.0);
+    let bodies: Vec<_> = solids.iter().map(|s| s.2.clone()).collect();
+    kernel::overlapping_piece_pairs(&bodies)
+        .into_iter()
+        .filter_map(|[a, b]| {
+            let (a, b) = (solids.get(a)?, solids.get(b)?);
+            (a.0 != b.0).then_some([a.1, b.1])
+        })
+        .collect()
+}
+
+/// Reject a target whose exact box misses either strip of the extended section.
+/// The extrusion is unbounded along the member, even when the post is short.
+fn may_cross(laid: &Laid, body: &Body, gap: f64) -> Result<bool> {
+    let m = &laid.member;
+    for (axis, lo, hi) in [(m.frame.x, m.lo.x, m.hi.x), (m.frame.y, m.lo.y, m.hi.y)] {
+        let Some(plane) = Plane::from_normal(m.frame.origin, axis) else { continue };
+        let [low, high] = kernel::box_levels(body, &plane)?;
+        if high < lo - gap - body.tolerance() || low > hi + gap + body.tolerance() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// For a straight butt, pick the outer side facing the retained stock. End
+/// faces (especially the mitre itself) and the inside of a tube aren't sides.
+/// A pipe uses its profile tangent instead.
+fn facing_side(body: &Body, along: Vec3, keep: Vec3) -> Result<Option<Plane>> {
+    let mut best = None;
+    let mut alignment = 1e-6;
+    for face in (0..body.face_count()).filter_map(|i| body.planar_face(i)) {
+        let n = face.normal();
+        let Some(cos) = kernel::direction_cosine(n.into(), keep.into()) else { continue };
+        if cos < alignment || kernel::direction_cosine(n.into(), along.into()).is_none_or(|c| c.abs() > 1e-9) {
+            continue;
+        }
+        if !kernel::reaches_past_plane(body, &face, body.tolerance())? {
+            best = Some(face);
+            alignment = cos;
+        }
+    }
+    Ok(best)
+}
+
+fn same_face(a: &Plane, b: &Plane) -> bool {
+    a.matches_oriented_face(b.origin, b.normal(), 1.0 - 1e-12, 1e-6)
+}
+
+/// A pipe has a tangent in each of the four profile directions used
+/// by an ordinary butt. Choose the one facing the retained stock.
+fn tangent(rail: &Body, laid: &Laid, keep: Vec3) -> Result<Plane> {
+    let (x, y) = (laid.plane.x, laid.plane.y);
+    let alignment = |n: &Vec3| kernel::direction_cosine((*n).into(), keep.into()).unwrap_or_default();
+    let side = [x, -x, y, -y].into_iter().max_by(|a, b| alignment(a).total_cmp(&alignment(b)));
+    let p = side.and_then(|n| Plane::from_normal(laid.plane.origin, n)).ok_or_else(no_seat)?;
+    Ok(p.offset(kernel::levels_along(rail, &p)?[1]))
+}
+
+fn no_seat() -> DocError {
+    DocError::Invalid("these targets cannot support the whole end together. Pick one member or a cutting plane".into())
+}
+
+fn pipe_radius(laid: &Laid) -> Option<f64> {
+    match laid.region.outer.segs.as_slice() {
+        [Seg2::Arc { radius, .. }] => Some(*radius),
+        _ => None,
+    }
+}
+
+impl CornerStop {
+    /// A ridge lies behind every facing plane, so only stock behind all
+    /// of them is removed. In a valley the stock stays in front of each.
+    fn straighten(&mut self, stock: &Laid, post: &Body, tools: &[Tool], st: &ModelState, layouts: &BTreeMap<u64, Layout>, gap: f64) -> Result<()> {
+        if !matches!(self.cut, CornerCut::Pending) {
+            return Ok(());
+        }
+        let keep = -self.end.normal();
+        let mut faces = Vec::new();
+        let mut rails = Vec::new();
+        let mut section = None;
+        let mut spatial = false;
+        let mut curved = false;
+        let mut whole = false;
+        let mut names = BTreeSet::new();
+        let mut open = frame_multi_trim::is_open(std::slice::from_ref(&stock.region));
+        let mut mitred = true;
+        let mut preferred = BTreeSet::new();
+        for &k in &self.targets {
+            let at = match tools.get(k) {
+                Some(Tool::Member { at, .. }) => at,
+                Some(Tool::Cope(c)) => {
+                    whole = true;
+                    c.member.as_ref().ok_or_else(no_seat)?
+                }
+                _ => return Err(no_seat()),
+            };
+            let rail = &st.body(&at.name).ok_or_else(no_seat)?.body;
+            let laid = at.laid(st, layouts)?;
+            if cad_geom::affine::directions_parallel(laid.member.dir.into(), keep.into(), 1e-6) {
+                continue;
+            }
+            let across = Plane::new(stock.plane.origin, keep, laid.member.dir).ok_or_else(no_seat)?;
+            let first = section.get_or_insert(across.normal());
+            spatial |= !cad_geom::affine::directions_parallel((*first).into(), across.normal().into(), 1e-6);
+            if matches!(tools.get(k), Some(Tool::Cope(_))) {
+                // A body pick cannot extend a side past the edge of the body.
+                let [lo, hi] = kernel::levels_along(rail, &across)?;
+                let [a, b] = kernel::levels_along(post, &across)?;
+                if a < lo - post.tolerance() || b > hi + post.tolerance() {
+                    return Err(no_seat());
+                }
+            }
+            names.insert(&at.name);
+            open |= frame_multi_trim::is_open(std::slice::from_ref(&laid.region));
+            let face = if pipe_radius(laid).is_some() {
+                mitred &=
+                    st.member_ends(at.feature).iter().any(|e| e.body == at.name && e.ends.iter().any(|end| matches!(end, EndCut::Plane { .. })));
+                curved = true;
+                let rec = st.frame_members.get(at.record).ok_or_else(no_seat)?;
+                let ends = current_ends(st, rec, laid);
+                let target = Target::Member { member: &laid.member, ends: &ends, side: None };
+                let end = if self.which == 0 { data::End::Start } else { data::End::End };
+                let standard = solidcraft_feature_frames::frames_route::trim_member_indexed(&stock.member, &[None; 2], end, &[target], 0.0);
+                if let Some((_, cut)) = standard.ok().into_iter().flatten().flatten().next() {
+                    preferred.insert(k);
+                    Plane::from_normal(cut.origin, -cut.normal).ok_or_else(no_seat)?
+                } else {
+                    tangent(rail, laid, keep)?
+                }
+            } else if let Some(face) = facing_side(rail, laid.member.dir, keep)? {
+                face
+            } else if self.targets.iter().all(|&i| matches!(tools.get(i), Some(Tool::Member { .. }))) {
+                // An oval or rounded end of a slot has no planar corner to
+                // follow. Leave these rails to the ordinary profile-box butt.
+                return Ok(());
+            } else {
+                return Err(no_seat());
+            };
+            rails.push(rail);
+            faces.push((k, face));
+        }
+        let &(_, first) = faces.first().ok_or_else(no_seat)?;
+        self.targets = faces.iter().map(|(k, _)| *k).collect();
+        if whole && (curved || spatial || names.len() != 2) {
+            return Err(no_seat());
+        }
+        if faces.iter().all(|(_, face)| same_face(&first, face)) {
+            if whole {
+                return Err(no_seat());
+            }
+            self.single_plane(first, gap, open || (curved && names.len() == 1));
+            return Ok(());
+        }
+        // Level rails of different sizes still have one nearest plane.
+        // For competing slopes require a pair in one section or a
+        // mitred pair under a post leaning sideways.
+        if curved
+            && (names.len() != 2 || (spatial && !mitred))
+            && !faces.iter().all(|(_, face)| cad_geom::affine::directions_parallel(first.normal().into(), face.normal().into(), 1e-9))
+        {
+            return Err(no_seat());
+        }
+        // A ridge needs a shared crest. A leg ending below a beam can
+        // lie behind its top plane without ever reaching that crest.
+        let mut supporting = Vec::new();
+        for &(k, face) in &faces {
+            let mut shared = true;
+            let mut bounds = true;
+            for rail in &rails {
+                let high = kernel::levels_along(rail, &face)?[1];
+                if high > rail.tolerance() {
+                    bounds = false;
+                    break;
+                }
+                shared &= high >= -rail.tolerance();
+            }
+            if bounds {
+                supporting.push((k, face, shared));
+            }
+        }
+        let ridge = !supporting.is_empty();
+        if ridge && (curved || supporting.len() < faces.len() || supporting.iter().any(|p| !p.2)) {
+            // A single butt is enough if its plane clears every finite rail.
+            let alignment = |p: &Plane| kernel::direction_cosine(p.normal().into(), keep.into()).unwrap_or_default();
+            if !mitred {
+                // Without a mitre choose the squarest supporting butt.
+                preferred.clear();
+            }
+            supporting
+                .sort_by(|a, b| preferred.contains(&a.0).cmp(&preferred.contains(&b.0)).then_with(|| alignment(&a.1).total_cmp(&alignment(&b.1))));
+            let (_, face, _) = supporting.last().ok_or_else(no_seat)?;
+            self.single_plane(*face, gap, open);
+            return Ok(());
+        }
+        for (_, face) in &mut faces {
+            *face = face.offset(gap).flipped(false);
+        }
+        let check = if curved {
+            SeatCheck::Contact
+        } else if spatial {
+            SeatCheck::Material
+        } else {
+            SeatCheck::Mitre
+        };
+        self.cut = CornerCut::Planes { faces, ridge, check };
+        Ok(())
+    }
+
+    fn single_plane(&mut self, face: Plane, gap: f64, check_material: bool) {
+        let plane = face.offset(gap).flipped(false);
+        if check_material {
+            // An angle or channel may only reach a lower flange. Keep
+            // stock behind the plane until the actual walls are checked.
+            let faces = self.targets.iter().map(|&k| (k, plane)).collect();
+            self.cut = CornerCut::Planes { faces, ridge: false, check: SeatCheck::Material };
+        } else {
+            self.end = plane;
+            self.cut = CornerCut::Flat;
+        }
+    }
+
+    /// A common supporting plane can pass above a finite rail's end.
+    /// Only the rails the cut actually reaches contribute to the trim.
+    fn contacts(&self, post: &Body, tools: &[Tool], st: &ModelState, gap: f64) -> Result<(Vec<usize>, f64)> {
+        let mut used = Vec::new();
+        let mut shortfall = 0.0_f64;
+        let tolerance = if let CornerCut::Bounded { target } = &self.cut {
+            // The ordinary cut plane already includes the requested gap.
+            // Resolve a competing wall to sub-micron precision. The larger
+            // sewing tolerance can count both stops even when one misses.
+            let tol = post.tolerance().min(1e-7);
+            let past = kernel::levels_along(post, &self.end)?[1];
+            if past > tol {
+                shortfall = past;
+            } else if past >= -tol {
+                used.push(*target);
+            }
+            tol
+        } else {
+            f64::INFINITY
+        };
+        for &k in &self.targets {
+            let (_, rail) = tools.get(k).and_then(|t| t.solid(st)).ok_or_else(no_seat)?;
+            if gap == 0.0 {
+                if crate::eval::bodies_touch(post, rail)? {
+                    used.push(k);
+                }
+            } else {
+                let tol = post.tolerance().max(rail.tolerance()).min(tolerance);
+                let faces = |b: &Body| (0..b.face_count()).collect::<Vec<_>>();
+                let d = kernel::faces_closest(post, &faces(post), rail, &faces(rail))?.filter(|d| d.exact).ok_or_else(no_seat)?;
+                if d.distance < gap - tol {
+                    shortfall = shortfall.max(gap - d.distance);
+                } else if d.distance <= gap + tol {
+                    used.push(k);
+                }
+            }
+        }
+        Ok((used, shortfall))
+    }
+
+    /// Stop parallel to the stock end at the first material under the walls of the post.
+    /// The hollow centre of a tube cannot provide a seat.
+    fn seat(&self, stock: &Traced, tools: &[Tool], st: &ModelState, gap: f64, name: &str) -> Result<(Traced, Plane, Vec<usize>)> {
+        let bounded = matches!(self.cut, CornerCut::Bounded { .. });
+        let mut high = if bounded { 0.0 } else { f64::INFINITY };
+        for &k in &self.targets {
+            let Some((_, rail)) = tools.get(k).and_then(|t| t.solid(st)) else { continue };
+            if let Some(hit) = kernel::boolean(&stock.body, rail, BoolOp::Intersect).map_err(|_| no_seat())? {
+                // At a sloping pick, moving the plane by the full gap can
+                // overshoot. Measure the shortfall at first contact instead.
+                let first = kernel::levels_along(&hit, &self.end)?[0];
+                high = high.min(if bounded { first } else { first - gap });
+            }
+        }
+        if !high.is_finite() {
+            return Err(DocError::Invalid(format!("`{name}` meets none of the targets")));
+        }
+        // On a nearly parallel flange the shortfall can stay constant
+        // over the full depth of the section. Removing more stock can
+        // only increase clearance. Bracket the requested gap between the
+        // first hit and the retained end, then bisect that interval.
+        let mut low = kernel::levels_along(&stock.body, &self.end)?[0];
+        let mut level = high;
+        for step in 0..64 {
+            let seat = self.end.offset(level);
+            let part = if level == 0.0 { stock.clone() } else { cut_planes(stock.clone(), &[seat], false, name)? };
+            let (touching, missing) = self.contacts(&part.body, tools, st, gap)?;
+            if missing > 0.0 {
+                high = level;
+                // The measured shortfall is a safe first step and often
+                // gives the exact gap without searching.
+                if step < 8 {
+                    level -= missing;
+                    continue;
+                }
+            } else if !touching.is_empty() {
+                return Ok((part, seat, touching));
+            } else if level == high {
+                return Err(no_seat());
+            } else {
+                low = level;
+            }
+            level = low.midpoint(high);
+        }
+        Err(no_seat())
+    }
+}
+
+/// Use the kernel's common half-space region as a cutter for a ridge
+/// and as the kept region for a valley. The offset faces meet directly,
+/// without growing a rail's mitred end into the next rail.
+fn cut_planes(member: Traced, faces: &[Plane], ridge: bool, name: &str) -> Result<Traced> {
+    let mut sides = Vec::new();
+    for face in faces {
+        let side = if ridge { face.flipped(false) } else { *face };
+        if !sides.iter().any(|p| same_face(p, &side)) {
+            sides.push(side);
+        }
+    }
+    let (inside, region) = kernel::behind_planes(&member.body, &sides)?;
+    let gone = || DocError::Invalid(format!("trimming leaves nothing of `{name}`"));
+    let Some(region) = region else {
+        return if inside.is_some() != ridge { Ok(member) } else { Err(gone()) };
+    };
+    let part = if ridge { kernel::boolean(&member.body, &region, BoolOp::Cut)? } else { inside };
+    let cut = Traced::step(part.ok_or_else(gone)?, &[&member, &crate::lineage::numbered_tool(region)]);
+    if cut.lineage.is_none() {
+        return Err(DocError::Invalid("the trimmed member's face identities could not be preserved".into()));
+    }
+    if cut.body.lumps()?.len() != 1 {
+        return Err(no_seat());
+    }
+    Ok(cut)
+}
+
+/// Axial spans of two collinear lengths meeting end to end. The
+/// smaller rim can lie in the larger bore without touching its walls.
+fn split_spans(a: &Laid, left: &Body, b: &Laid, right: &Body) -> Result<Option<[[f64; 2]; 2]>> {
+    let axis = a.member.dir;
+    let tol = left.tolerance().max(right.tolerance());
+    if cad_geom::affine::lines_angle_deg(axis.into(), b.member.dir.into()).is_none_or(|angle| angle > 1e-7)
+        || kernel::distance_to_line(a.axis(&[None; 2])?.centre.into(), axis.into(), b.axis(&[None; 2])?.centre.into()) > tol
+    {
+        return Ok(None);
+    }
+    let first = kernel::levels_along(left, &a.plane)?;
+    let second = kernel::levels_along(right, &a.plane)?;
+    let meets = (first[1] - second[0]).abs() <= tol || (second[1] - first[0]).abs() <= tol;
+    Ok(meets.then_some([first, second]))
+}
+
+/// Two square-ended lengths of the same pipe have one continuous outside
+/// surface. No target/stock intersections are needed to locate this joint.
+fn split_pipe(
+    laid: &Laid,
+    current: &[Option<Plane>; 2],
+    end: data::End,
+    gap: f64,
+    pair: [(usize, &Laid, &Body); 2],
+    post: &Body,
+) -> Result<Option<CornerStop>> {
+    let [(i, a, left), (j, b, right)] = pair;
+    let Some(radius) = pipe_radius(a) else { return Ok(None) };
+    let axis = a.member.dir;
+    let tol = left.tolerance().max(right.tolerance());
+    if pipe_radius(b) != Some(radius) || kernel::direction_cosine(axis.into(), laid.member.dir.into()).is_none_or(|c| c.abs() > 1e-9) {
+        return Ok(None);
+    }
+    let Some([[lo, hi], [start, finish]]) = split_spans(a, left, b, right)? else { return Ok(None) };
+    let [p, q] = kernel::levels_along(post, &a.plane)?;
+    let (from, to) = (lo.min(start), hi.max(finish));
+    if p <= from + tol || q >= to - tol || p >= lo.max(start) - tol || q <= hi.min(finish) + tol {
+        return Ok(None);
+    }
+    let across = Plane::new(a.axis(&[None; 2])?.centre, laid.member.dir, axis).ok_or_else(no_seat)?;
+    let [low, high] = kernel::levels_along(post, &across)?;
+    // A wall reaching only the flank needs a material check, just as
+    // on an unsplit pipe. Its tangent is not a contact.
+    if low > tol || high < -tol {
+        return Ok(None);
+    }
+    let centre = Plane::from_normal(across.origin, laid.member.dir).ok_or_else(no_seat)?;
+    let hits = solidcraft_feature_frames::frames_route::trim_member_indexed(&laid.member, current, end, &[Target::Plane(&centre)], 0.0)
+        .map_err(|_| no_seat())?;
+    let (which, cut) = hits.into_iter().enumerate().find_map(|(k, hit)| hit.map(|(_, c)| (k, c))).ok_or_else(no_seat)?;
+    let stock = Plane::from_normal(cut.origin, cut.normal).ok_or_else(no_seat)?;
+    let targets = vec![i, j];
+    // A splice under just the rounded return of a tube ends short of
+    // its straight side walls. Keep the ordinary tangent butt there.
+    let seam = a.plane.offset(lo.max(start));
+    let mut straight = false;
+    let crosses = laid.region.outer.segs.iter().any(|seg| {
+        let Seg2::Line { a, b } = seg else { return false };
+        straight = true;
+        let [u, v] = [a, b].map(|p| seam.height(laid.plane.to_world(*p)));
+        u.min(v) < -tol && u.max(v) > tol
+    });
+    if low <= -radius + tol || high >= radius - tol || (straight && !crosses) {
+        return Ok(Some(CornerStop { which, end: stock.offset(-radius - gap), targets, cut: CornerCut::Flat }));
+    }
+    // Only inside the silhouette, stop stock at the axis and cut once.
+    // No material can survive around a rim or past the far side.
+    let tool = crate::frame_cope::Cylinder {
+        origin: Plane::from_normal(across.origin, axis).ok_or_else(no_seat)?.offset(from).origin,
+        axis,
+        radius: radius + gap,
+        length: to - from,
+    };
+    Ok(Some(CornerStop { which, end: stock, targets, cut: CornerCut::Cylinder(tool) }))
+}
+
+fn replay_fit(member: Traced, fit: &FittedEnd, name: &str) -> Result<Traced> {
+    match fit {
+        FittedEnd::Planes { faces, ridge, .. } => cut_planes(member, faces, *ridge, name),
+        FittedEnd::Cylinder { tool, .. } => {
+            let cutter = crate::lineage::numbered_tool(kernel::cylinder(tool.origin, tool.axis, tool.radius, tool.length)?);
+            let part = kernel::boolean(&member.body, &cutter.body, BoolOp::Cut).map_err(|_| no_seat())?.ok_or_else(no_seat)?;
+            let cut = Traced::step(part, &[&member, &cutter]);
+            if cut.lineage.is_none() || cut.body.lumps()?.len() != 1 {
+                return Err(no_seat());
+            }
+            Ok(cut)
+        }
+    }
+}
+
+/// Clip each target to the extended section before choosing the nearer end:
+/// the centre of a long sloping rail can be nearer the other end.
+fn corner_stops(
+    laid: &Laid,
+    current: &[Option<Plane>; 2],
+    (end, gap, continuous_pipe_seat): (data::End, f64, bool),
+    tools: &[Tool],
+    pairs: &[[usize; 2]],
+    (st, layouts): (&ModelState, &BTreeMap<u64, Layout>),
+    name: &str,
+) -> Result<Vec<CornerStop>> {
+    if tools.len() < 2 {
+        return Ok(Vec::new());
+    }
+    let mut candidates = BTreeMap::new();
+    for k in 0..tools.len() {
+        let Some((source, body)) = tools.get(k).and_then(|t| t.solid(st)) else { continue };
+        if source == name {
+            return Err(DocError::Invalid(format!("`{name}` can't be trimmed to itself")));
+        }
+        if may_cross(laid, body, gap)? {
+            candidates.insert(k, (source, body));
+        }
+    }
+    let mut stops = Vec::new();
+    let mut continuous = BTreeSet::new();
+    // A branch sharing either piece must be considered with both.
+    let local: Vec<_> = pairs.iter().filter(|pair| pair.iter().all(|k| candidates.contains_key(k))).collect();
+    let mut neighbours = BTreeMap::<usize, BTreeSet<usize>>::new();
+    for &&[i, j] in &local {
+        neighbours.entry(i).or_default().insert(j);
+        neighbours.entry(j).or_default().insert(i);
+    }
+    for &&[i, j] in &local {
+        let rail = |k| -> Option<_> {
+            let Tool::Member { at, .. } = tools.get(k)? else { return None };
+            Some((at, at.laid(st, layouts).ok()?, st.body(&at.name)?))
+        };
+        let (Some((one, a, left)), Some((two, b, right))) = (rail(i), rail(j)) else { continue };
+        let (Some(of_i), Some(of_j)) = (neighbours.get(&i), neighbours.get(&j)) else { continue };
+        let pipes = of_i.len() == 1 && of_j.len() == 1 && left.round_member().is_ok() && right.round_member().is_ok();
+        if pipes && continuous_pipe_seat {
+            let post = st.body(name).ok_or_else(no_seat)?;
+            if let Some(stop) = split_pipe(laid, current, end, gap, [(i, a, &left.body), (j, b, &right.body)], &post.body)? {
+                stops.push(stop);
+                continuous.extend([i, j]);
+                continue;
+            }
+        }
+        // An oblique brace can share one butt across a split chord.
+        // Prove the plane clears both lengths before intersecting the
+        // brace with either rim (coincident walls can leave open loops).
+        let saved_butt = pipes && !continuous_pipe_seat && pipe_radius(a).is_some_and(|r| pipe_radius(b) == Some(r));
+        let oblique = kernel::direction_cosine(a.member.dir.into(), laid.member.dir.into()).is_some_and(|c| c.abs() > 1e-9);
+        if !(saved_butt || oblique) || split_spans(a, &left.body, b, &right.body)?.is_none() {
+            continue;
+        }
+        let ends = |at: &Found, m: &Laid| st.frame_members.get(at.record).map(|r| current_ends(st, r, m)).ok_or_else(no_seat);
+        let targets = [
+            Target::Member { member: &a.member, ends: &ends(one, a)?, side: None },
+            Target::Member { member: &b.member, ends: &ends(two, b)?, side: None },
+        ];
+        let Ok(hits) = solidcraft_feature_frames::frames_route::trim_member_indexed(&laid.member, current, end, &targets, gap) else { continue };
+        if saved_butt {
+            // The original centre-line trim succeeded. Leave these two picks
+            // to that same ordinary cut, including its cap name and gap.
+            continuous.extend([i, j]);
+            continue;
+        }
+        let (which, cut) = match hits {
+            [Some((_, cut)), None] => (0, cut),
+            [None, Some((_, cut))] => (1, cut),
+            _ => continue,
+        };
+        let plane = Plane::from_normal(cut.origin, cut.normal).ok_or_else(no_seat)?;
+        let stop = CornerStop { which, end: plane, targets: vec![i, j], cut: CornerCut::Flat };
+        // A step or branch can project above the plane but miss the
+        // finite brace altogether. Check the retained solid in that case.
+        let mut check: BTreeSet<_> = of_i.union(of_j).copied().filter(|&k| k != i && k != j).collect();
+        let mut stepped = false;
+        for (k, rail) in [(i, &left.body), (j, &right.body)] {
+            let low = kernel::levels_along(rail, &plane)?[0];
+            if low < gap - rail.tolerance() {
+                check.insert(k);
+            }
+            stepped |= (low - gap).abs() > rail.tolerance();
+        }
+        // Open flanges can miss the brace at the profile-box plane.
+        let open = |m: &Laid| pipe_radius(m).is_none() && frame_multi_trim::is_open(std::slice::from_ref(&m.region));
+        if stepped || !check.is_empty() || open(a) || open(b) {
+            let mut ends = *current;
+            *ends.get_mut(which).ok_or_else(no_seat)? = Some(plane);
+            let Ok(brace) = build(laid, &ends, (0, true)) else { continue };
+            let clear = check.iter().all(|k| {
+                let Some((_, other)) = candidates.get(k) else { return false };
+                let faces = |b: &Body| (0..b.face_count()).collect::<Vec<_>>();
+                kernel::faces_closest(&brace.body, &faces(&brace.body), other, &faces(other))
+                    .is_ok_and(|d| d.is_some_and(|d| d.exact && d.distance > gap + other.tolerance()))
+                    && matches!(kernel::boolean(&brace.body, other, BoolOp::Intersect), Ok(None))
+            });
+            let seats = stop.contacts(&brace.body, tools, st, gap).is_ok_and(|(touching, missing)| !touching.is_empty() && missing == 0.0);
+            if !clear || !seats {
+                continue;
+            }
+        }
+        stops.push(stop);
+        continuous.extend([i, j]);
+    }
+    // Only query contact for pairs still near this section. Use the
+    // whole rails here: hollow walls can meet outside the post footprint.
+    let mut contacts = Vec::new();
+    for &[a, b] in local {
+        if continuous.contains(&a) || continuous.contains(&b) {
+            continue;
+        }
+        let (Some((_, left)), Some((_, right))) = (candidates.get(&a), candidates.get(&b)) else { continue };
+        if crate::eval::bodies_touch(left, right)? {
+            contacts.push([a, b]);
+            continue;
+        }
+        if let (Some(Tool::Member { at: one, .. }), Some(Tool::Member { at: two, .. })) = (tools.get(a), tools.get(b))
+            && split_spans(one.laid(st, layouts)?, left, two.laid(st, layouts)?, right)?.is_some()
+        {
+            contacts.push([a, b]);
+        }
+    }
+    // Separate parallel rails can catch opposite walls of the post.
+    // Include a lone length alongside a split rail on the same terms
+    // as a split one. Only their intersections with this section count.
+    let mut individual = BTreeSet::new();
+    let mut nearby = Vec::new();
+    for &k in candidates.keys() {
+        let Some(Tool::Member { at, side: None }) = tools.get(k) else { continue };
+        let rail = at.laid(st, layouts)?;
+        if continuous.contains(&k) || kernel::direction_cosine(rail.member.dir.into(), laid.member.dir.into()).is_none_or(|c| c.abs() > 1e-9) {
+            continue;
+        }
+        let axis = rail.member.dir;
+        let centre = rail.axis(&[None; 2])?.centre;
+        let across = Plane::new(centre, axis, laid.member.dir).ok_or_else(no_seat)?;
+        if pipe_radius(rail).is_some() {
+            // A post offset to one side can miss a pipe's tangent.
+            // Seat it on the first material under its nearest wall.
+            let post = st.body(name).ok_or_else(no_seat)?;
+            let [lo, hi] = kernel::levels_along(&post.body, &across)?;
+            if lo > post.body.tolerance() || hi < -post.body.tolerance() {
+                individual.insert(k);
+            }
+            continue;
+        }
+        for &(j, other, point) in &nearby {
+            if cad_geom::affine::directions_parallel(axis.into(), other, 1e-9) && across.height(point).abs() > 1e-6 {
+                individual.extend([k, j]);
+            }
+        }
+        nearby.push((k, axis.into(), centre));
+    }
+    let mut hits = BTreeMap::new();
+    for k in contacts.iter().flatten().copied().chain(individual.iter().copied()).collect::<BTreeSet<_>>() {
+        let Some(&(source, body)) = candidates.get(&k) else { continue };
+        let [from, to] = kernel::box_levels(body, &laid.plane)?;
+        let stock = frame_multi_trim::coped_tool(&laid.plane, std::slice::from_ref(&laid.region), from, to, &[], 0.0)?;
+        let part = kernel::boolean(&stock.body, body, BoolOp::Intersect).map_err(|_| no_seat())?;
+        let (lo, hi) = if let Some(part) = &part {
+            let b = part.exact_bounds()?;
+            (b.min, b.max)
+        } else if gap > 0.0 {
+            // Only a mitre shares an offset seam. An unmitred rail
+            // outside the section must not displace the butt that reaches it.
+            let Some(Tool::Member { at, .. }) = tools.get(k) else { continue };
+            if !st.member_ends(at.feature).iter().any(|e| e.body == at.name && e.ends.iter().any(|end| matches!(end, EndCut::Plane { .. }))) {
+                continue;
+            }
+            // Locate the bare mitre by its nearest point.
+            let faces = |b: &Body| (0..b.face_count()).collect::<Vec<_>>();
+            let Some(d) = kernel::faces_closest(&stock.body, &faces(&stock.body), body, &faces(body))? else { continue };
+            if !d.exact || d.distance > gap {
+                continue;
+            }
+            (d.to, d.to)
+        } else {
+            continue;
+        };
+        let run = solidcraft_feature_frames::frames_route::member_run_on(&laid.member, current, end, lo, hi, laid.region.interior_point())
+            .map_err(|why| refused(&laid.id, why))?;
+        hits.insert(k, (source, part, run));
+    }
+    // A pipe against the side of a sloping rail is a clearance constraint.
+    // Keep the rail's ordinary butt separate, just as for a picked face,
+    // so shared_seat checks the finite pipes before moving the cut back.
+    let sloping_seat = |targets: &[usize], which: usize| -> Option<usize> {
+        if targets.len() < 2 {
+            return None;
+        }
+        let mut seat = None;
+        for &k in targets {
+            let Tool::Member { at, side: None } = tools.get(k)? else { return None };
+            let rail = at.laid(st, layouts).ok()?;
+            if pipe_radius(rail).is_some() {
+                if kernel::direction_cosine(rail.member.dir.into(), laid.member.dir.into())?.abs() > 1e-9 {
+                    return None;
+                }
+            } else if seat.replace((k, at, rail)).is_some() {
+                return None;
+            }
+        }
+        let (k, at, rail) = seat?;
+        let ends = current_ends(st, st.frame_members.get(at.record)?, rail);
+        let target = Target::Member { member: &rail.member, ends: &ends, side: None };
+        let cuts = solidcraft_feature_frames::frames_route::trim_member_indexed(&laid.member, current, end, &[target], gap).ok()?;
+        let (_, cut) = cuts.get(which).copied().flatten()?;
+        if cad_geom::affine::directions_parallel(cut.normal.into(), laid.member.dir.into(), 1e-7) {
+            return None;
+        }
+        // The profile box alone cannot supply a planar seat on a rounded section.
+        let face = facing_side(&st.body(&at.name)?.body, rail.member.dir, -cut.normal).ok()??;
+        face.offset(gap).matches_oriented_face(cut.origin, -cut.normal, 1.0 - 1e-12, 1e-6).then_some(k)
+    };
+    for which in [0, 1] {
+        let mut neighbours: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for &[a, b] in &contacts {
+            if [a, b].iter().all(|k| hits.get(k).is_some_and(|(_, _, run)| run.which == which))
+                && [a, b].iter().any(|k| hits.get(k).is_some_and(|(_, part, _)| part.is_some()))
+            {
+                neighbours.entry(a).or_default().push(b);
+                neighbours.entry(b).or_default().push(a);
+            }
+        }
+        for &k in &individual {
+            if hits.get(&k).is_some_and(|(_, part, run)| part.is_some() && run.which == which) {
+                neighbours.entry(k).or_default();
+            }
+        }
+        let plane = if which == 0 { laid.plane.flipped(false) } else { laid.plane };
+        while let Some(&first) = neighbours.keys().next() {
+            let mut far = f64::NEG_INFINITY;
+            let mut targets = Vec::new();
+            let mut pending = vec![first];
+            while let Some(k) = pending.pop() {
+                let Some(next) = neighbours.remove(&k) else { continue };
+                pending.extend(next);
+                if let Some((source, part, _)) = hits.get(&k) {
+                    if let Some(part) = part {
+                        let [_, hi] = kernel::levels_along(part, &plane)?;
+                        far = far.max(hi);
+                    }
+                    targets.push((*source, k));
+                }
+            }
+            targets.sort_unstable();
+            let mut targets: Vec<_> = targets.into_iter().map(|(_, k)| k).collect();
+            if let Some(seat) = sloping_seat(&targets, which) {
+                targets.retain(|&k| k != seat);
+            }
+            stops.push(CornerStop { which, end: plane.offset(far), targets, cut: CornerCut::Pending });
+        }
+    }
+    Ok(stops)
+}
+
+/// The kernel's extent check tests the separation of the two planes
+/// at corresponding corners of the section. Flip the farther stop to
+/// bound a slice of stock between them. A crossing pair has no such slice.
+fn before_stop(laid: &Laid, which: usize, near: Plane, far: Plane) -> bool {
+    let bounds = if which == 0 { [Some(far), Some(near.flipped(false))] } else { [Some(near.flipped(false)), Some(far)] };
+    solidcraft_feature_frames::frames_route::member_extent(&laid.member, &bounds).is_ok()
+}
+
+impl CornerStop {
+    fn limits(&self) -> Vec<Plane> {
+        match &self.cut {
+            CornerCut::Planes { faces, .. } => faces.iter().map(|(_, face)| *face).collect(),
+            CornerCut::Cylinder(tool) => vec![self.end, self.end.offset(-tool.radius)],
+            _ => vec![self.end],
+        }
+    }
+}
+
+/// An offset pipe's tangent is only an upper bound on its reach.
+/// A picked seat sets both the angle and the furthest extent of the cut.
+/// Without one, try the nearest square support before searching the rails.
+fn shared_seat(
+    laid: &Laid,
+    which: usize,
+    corners: &[CornerStop],
+    cut: Option<(usize, Plane)>,
+    tools: &[Tool],
+    st: &ModelState,
+) -> Result<Option<CornerStop>> {
+    let axis = if which == 0 { laid.plane.flipped(false) } else { laid.plane };
+    let square = |plane: &Plane| cad_geom::affine::directions_parallel(axis.normal().into(), plane.normal().into(), 1e-7);
+    let mut targets = Vec::new();
+    let mut planes = Vec::new();
+    let mut bound = None;
+    if let Some((k, plane)) = cut {
+        match tools.get(k) {
+            // A whole rail can supply a sloping butt just like a named
+            // side. Only a square butt can join the level supports.
+            Some(Tool::Member { side: None, .. }) if square(&plane) => {
+                targets.push(k);
+                planes.push(plane);
+            }
+            Some(Tool::Cope(_)) | None => return Ok(None),
+            Some(_) => bound = Some((k, plane)),
+        }
+    }
+    // A sloping seat can cross a level support plane outside the
+    // actual tube. Only material under the post can move the cut back.
+    let mut needs_material = bound.is_some_and(|(_, end)| !square(&end));
+    for stop in corners.iter().filter(|s| s.which == which) {
+        let plane = match &stop.cut {
+            CornerCut::Flat => stop.end,
+            CornerCut::Planes { faces, ridge, .. } => {
+                let Some((_, p)) = faces.iter().find(|(_, p)| square(p)) else { return Ok(None) };
+                if !ridge && !faces.iter().all(|(_, q)| same_face(p, q)) {
+                    return Ok(None);
+                }
+                needs_material = true;
+                *p
+            }
+            _ => return Ok(None),
+        };
+        planes.push(plane);
+        targets.extend_from_slice(&stop.targets);
+    }
+    if !needs_material || !planes.iter().all(square) {
+        return Ok(None);
+    }
+    if let Some((target, end)) = bound {
+        return Ok(Some(CornerStop { which, end, targets, cut: CornerCut::Bounded { target } }));
+    }
+    let Some(plane) = planes.into_iter().min_by(|a, b| axis.height(a.origin).total_cmp(&axis.height(b.origin))) else { return Ok(None) };
+    let mut far = f64::NEG_INFINITY;
+    for &k in &targets {
+        let Some(Tool::Member { at, side: None }) = tools.get(k) else { return Ok(None) };
+        let rail = st.body(&at.name).ok_or_else(no_seat)?;
+        far = far.max(kernel::levels_along(&rail.body, &axis)?[1]);
+    }
+    let faces = targets.iter().map(|&k| (k, plane)).collect();
+    let cut = CornerCut::Planes { faces, ridge: false, check: SeatCheck::Material };
+    Ok(Some(CornerStop { which, end: axis.offset(far), targets, cut }))
+}
+
+/// Resolve each end independently. A deeper target hidden behind an
+/// entire cut cannot change that cut, even if the deeper rail is split.
+fn resolve_stops(
+    laid: &Laid,
+    corners: &mut Vec<CornerStop>,
+    cuts: &mut [Option<(usize, Plane)>; 2],
+    tools: &[Tool],
+    st: &ModelState,
+    name: &str,
+) -> Result<()> {
+    for (which, cut) in cuts.iter_mut().enumerate() {
+        let mut options = Vec::new();
+        if let Some((_, p)) = cut {
+            options.push((vec![*p], false));
+        }
+        for stop in corners.iter().filter(|s| s.which == which) {
+            options.push((stop.limits(), matches!(stop.cut, CornerCut::Planes { ridge: true, .. })));
+        }
+        if options.len() < 2 {
+            continue;
+        }
+        // A ridge is the intersection of its two half-spaces. A stop
+        // clearing either one clears the ridge, including a level crest.
+        // A valley can rise on either side, so it must clear both.
+        let covers = |a: &[Plane], b: &[Plane], ridge: bool| {
+            a.iter().all(|&p| {
+                if ridge && a.len() == 1 {
+                    b.iter().any(|&q| same_face(&p, &q) || before_stop(laid, which, p, q))
+                } else {
+                    b.iter().all(|&q| before_stop(laid, which, p, q))
+                }
+            })
+        };
+        let winner = options.iter().find(|(a, _)| {
+            options.iter().all(|(b, ridge)| std::ptr::eq(a, b) || covers(a, b, *ridge) || matches!((&a[..], &b[..]), ([p], [q]) if same_face(p, q)))
+        });
+        // Keep a ridge that already clears every other stop. Otherwise
+        // resolve competing supports together, including ties.
+        if !matches!(winner, Some((_, true)))
+            && let Some(seat) = shared_seat(laid, which, corners, *cut, tools, st)?
+        {
+            *cut = None;
+            corners.retain(|s| s.which != which);
+            corners.push(seat);
+            continue;
+        }
+        let (winner, _) = winner.ok_or_else(|| DocError::Invalid(format!("a corner and another target both trim the same end of `{name}`")))?;
+        if cut.is_some_and(|(_, p)| covers(winner, &[p], false)) {
+            *cut = None;
+        }
+        corners.retain(|s| s.which != which || !covers(winner, &s.limits(), matches!(s.cut, CornerCut::Planes { ridge: true, .. })));
+        // Several lengths can share one plane. Test contact across the
+        // whole seat, since an offset pipe may miss its own tangent.
+        let mut targets = Vec::new();
+        corners.retain(|s| {
+            if s.which == which && matches!(s.cut, CornerCut::Flat) {
+                targets.extend_from_slice(&s.targets);
+                false
+            } else {
+                true
+            }
+        });
+        if !targets.is_empty() {
+            let [plane] = winner.as_slice() else { return Err(no_seat()) };
+            corners.push(CornerStop { which, end: *plane, targets, cut: CornerCut::Flat });
+        }
+    }
+    Ok(())
 }
 
 /// Evaluate a `FrameTrim` feature: rebuild each member with the end that meets each target moved
@@ -333,6 +1250,9 @@ pub(super) fn trim(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
     if !(0.0..=frame::MAX_TRIM_GAP).contains(&gap) {
         return Err(DocError::Invalid(format!("the gap must be 0…{} mm", frame::MAX_TRIM_GAP)));
     }
+    // Copes (to a body or a face's surface) move their target by the gap only when the trim
+    // offsets at all: the one test a saved trim's offset family is required by.
+    let offset_by = frame::trim_offsets(to, gap).then_some(gap);
     // Each member feature laid out once.
     let mut layouts: BTreeMap<u64, Layout> = BTreeMap::new();
     // Points and lines are found as a Frame Member's pairs find theirs: in this feature's frame.
@@ -368,48 +1288,73 @@ pub(super) fn trim(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     let ctx = ctx.as_ref().ok_or_else(|| DocError::Invalid("trim reference state".into()))?;
                     let (b, face) = crate::construct::face_pick(ctx.st, &surface.0)
                         .map_err(|e| DocError::Invalid(format!("the face to trim to is gone ({e})")))?;
-                    Ok(Tool::Cope(Cope { body: b.body.clone(), face: Some(face), source: b.name.clone(), name: format!("the face of `{}`", b.name) }))
+                    Ok(Tool::Cope(Box::new(Cope {
+                        body: b.body.clone(),
+                        face: Some(face),
+                        member: None,
+                        source: b.name.clone(),
+                        name: format!("the face of `{}`", b.name),
+                    })))
                 }
                 TrimTarget::Body { body } => {
                     let b = st.body(&body.0).ok_or_else(|| DocError::Unknown(format!("body `{}`", body.0)))?;
                     if b.body.is_mesh() {
                         return Err(DocError::Invalid(format!("not supported yet: trimming to the mesh body `{}`", b.name)));
                     }
-                    Ok(Tool::Cope(Cope { body: b.body.clone(), face: None, source: b.name.clone(), name: format!("`{}`", b.name) }))
+                    let member = st.frame_members.iter().find(|r| r.body == b.name && r.is_unchanged(&b.body)).and_then(|r| {
+                        let id = TrimMemberRef { feature: r.feature.into(), line: r.line.clone() };
+                        find(doc, vals, f, st, &mut layouts, &id).ok()
+                    });
+                    Ok(Tool::Cope(Box::new(Cope { body: b.body.clone(), face: None, source: b.name.clone(), member, name: format!("`{}`", b.name) })))
                 }
             })
             .collect::<Result<Vec<_>>>()?
     };
+    let pairs = corner_candidates(&tools, st);
     let mut seen = HashSet::new();
+    let mut batch = Vec::with_capacity(members.len());
     for r in members {
         if !seen.insert(r) {
             return Err(DocError::Invalid(format!("member `{}` of {} is listed twice", r.line, doc.feature_label(r.feature.0))));
         }
-        let m = find(doc, vals, f, st, &mut layouts, r)?;
+        batch.push(find(doc, vals, f, st, &mut layouts, r)?);
+    }
+    // Every member sees the same targets. A member cannot trim to
+    // itself, so no valid cut depends on another result of this batch.
+    let target_ends: Vec<[Option<Plane>; 2]> = tools
+        .iter()
+        .map(|t| match t {
+            Tool::Member { at, .. } => st
+                .frame_members
+                .get(at.record)
+                .and_then(|r| Some(current_ends(st, r, layouts.get(&at.feature)?.member(&r.line)?)))
+                .unwrap_or([None, None]),
+            _ => [None, None],
+        })
+        .collect();
+    let trim_one = |m: &Found| -> Result<_> {
+        let mut used = BTreeSet::new();
         let rec = st.frame_members.get(m.record).cloned().ok_or_else(|| DocError::Invalid("member record".into()))?;
         let lay = layouts.get(&m.feature).ok_or_else(|| DocError::Invalid("member layout".into()))?;
-        let laid = lay.member(&rec.line).ok_or_else(|| DocError::Unknown(format!("line `{}` of {}", rec.line, doc.feature_label(r.feature.0))))?;
+        let laid = lay.member(&rec.line).ok_or_else(|| DocError::Unknown(format!("line `{}` of {}", rec.line, doc.feature_label(m.feature))))?;
         let current = current_ends(st, &rec, laid);
         // Its own ends are checked before its targets, as they always were.
         laid.axis(&current)?;
-        // A member target's ends as they are now, as its own.
-        let target_ends: Vec<[Option<Plane>; 2]> = tools
-            .iter()
-            .map(|t| match t {
-                Tool::Member { at, .. } => st
-                    .frame_members
-                    .get(at.record)
-                    .and_then(|r| Some(current_ends(st, r, layouts.get(&at.feature)?.member(&r.line)?)))
-                    .unwrap_or([None, None]),
-                _ => [None, None],
-            })
-            .collect();
+        let mut corners = corner_stops(laid, &current, (end_choice(*end), gap, f.continuous_pipe_seat), &tools, &pairs, (st, &layouts), &m.name)?;
+        if !corners.is_empty() {
+            let post = st.body(&rec.body).ok_or_else(|| DocError::Unknown(format!("body `{}`", rec.body)))?;
+            for stop in &mut corners {
+                stop.straighten(laid, &post.body, &tools, st, &layouts, gap)?;
+            }
+            corners.retain(|s| !matches!(s.cut, CornerCut::Pending));
+        }
+        let grouped: BTreeSet<_> = corners.iter().flat_map(|c| c.targets.iter().copied()).collect();
         // The targets as the trim workflow takes them: a member (its layout and its ends as they
         // are now) or a plane; copes are made after (`index`: each kernel target's tool).
         let mut targets = Vec::with_capacity(tools.len());
         let mut index = Vec::with_capacity(tools.len());
         for (k, tool) in tools.iter().enumerate() {
-            if matches!(tool, Tool::Cope(_)) {
+            if grouped.contains(&k) || matches!(tool, Tool::Cope(_)) {
                 continue;
             }
             index.push(k);
@@ -432,11 +1377,16 @@ pub(super) fn trim(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             });
         }
         let tool_of = |k: usize| index.get(k).copied().unwrap_or(k);
-        let cuts = if targets.is_empty() {
+        let hits = if targets.is_empty() {
             [None, None]
         } else {
-            solidcraft_feature_frames::frames_route::trim_member(&laid.member, &current, end_choice(*end), &targets, gap).map_err(
-                |why| match why {
+            let result = solidcraft_feature_frames::frames_route::trim_member_indexed(&laid.member, &current, end_choice(*end), &targets, gap);
+            result
+                .or_else(|why| match why {
+                    TrimRefusal::MeetsNone if !corners.is_empty() || tools.iter().any(|t| matches!(t, Tool::Cope(_))) => Ok([None, None]),
+                    _ => Err(why),
+                })
+                .map_err(|why| match why {
                     TrimRefusal::Member { target: None, why } => refused(&rec.line, why),
                     TrimRefusal::Member { target: Some(k), why } => match (tools.get(tool_of(k)), why) {
                         (Some(Tool::Member { at, .. }), MemberRefusal::FacesAway) => {
@@ -456,22 +1406,36 @@ pub(super) fn trim(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                         m.name
                     )),
                     TrimRefusal::MeetsNone => DocError::Invalid(format!("`{}` meets none of the targets", m.name)),
-                },
-            )?
+                })?
         };
+        let mut cuts = [None, None];
+        for (slot, hit) in cuts.iter_mut().zip(hits) {
+            if let Some((k, cut)) = hit {
+                *slot = Some((tool_of(k), Plane::from_normal(cut.origin, cut.normal).ok_or_else(no_seat)?));
+            }
+        }
+        let requested = cuts;
+        resolve_stops(laid, &mut corners, &mut cuts, &tools, st, &m.name)?;
         let mut moved = cuts.map(|c| c.is_some());
         let mut ends = current;
         for (e, cut) in ends.iter_mut().zip(cuts) {
-            if let Some(cut) = cut {
-                *e = Some(Plane::from_normal(cut.origin, cut.normal).ok_or_else(|| DocError::Invalid("the cut plane is degenerate".into()))?);
+            if let Some((k, plane)) = cut {
+                used.insert(k);
+                *e = Some(plane);
             }
         }
-        let copes: Vec<&Cope> = tools.iter().filter_map(|t| if let Tool::Cope(c) = t { Some(c) } else { None }).collect();
-        // Each coped end is run on past its target, then cut there ([`cope`]). The record keeps the
-        // ends as they were before: a coped end is no plane.
-        let before = ends;
-        let mut runs = Vec::with_capacity(copes.len());
-        for c in copes {
+        for stop in &corners {
+            *moved.get_mut(stop.which).ok_or_else(no_seat)? = true;
+            *ends.get_mut(stop.which).ok_or_else(no_seat)? = Some(stop.end);
+        }
+        let mut before = ends;
+        let mut runs = Vec::new();
+        for (k, tool) in tools.iter().enumerate() {
+            let Tool::Cope(c) = tool else { continue };
+            if grouped.contains(&k) {
+                continue;
+            }
+            used.insert(k);
             if rec.body == c.source {
                 return Err(DocError::Invalid(format!("`{}` can't be trimmed to itself", m.name)));
             }
@@ -502,27 +1466,153 @@ pub(super) fn trim(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             runs.push((c, run));
         }
         let kernel_order = doc.feature(rec.feature).is_none_or(|f| !f.section_face_order);
-        // An unjointed member is its stock: rebuilt between its ends. A jointed one is cut where it
-        // is, end by end, so what its frame cut elsewhere stays.
-        let mut body = if doc.feature(rec.feature).is_some_and(|mf| unjointed(&mf.kind, &rec.line)) {
-            build(laid, &ends, (rec.feature, kernel_order))?
-        } else {
-            let mut body = st.body(&rec.body).ok_or_else(|| DocError::Unknown(format!("body `{}`", rec.body)))?.traced();
-            for (k, (moved, end)) in moved.iter().zip(ends).enumerate() {
-                if let (true, Some(end)) = (moved, end) {
-                    body = recut(laid, &current, end, k, body, (rec.feature, kernel_order), &m.name)?;
+        // A tip plane locates an end, but does not describe its fit.
+        // Discard the replaced fits and replay the others on full stock,
+        // including when the opposite end is a frame's original mitre.
+        let mut fitted = rec.fitted.clone();
+        let mut stock_ends = current;
+        for (((fit, end), old), moved) in fitted.iter_mut().zip(&mut ends).zip(&mut stock_ends).zip(moved) {
+            if let Some(FittedEnd::Planes { stock, .. } | FittedEnd::Cylinder { stock, .. }) = fit {
+                *old = Some(*stock);
+                if moved {
+                    *fit = None;
+                } else {
+                    *end = *old;
                 }
             }
-            body
+        }
+        let plain = doc.feature(rec.feature).is_some_and(|mf| unjointed(&mf.kind, &rec.line));
+        let make_stock = |ends: [Option<Plane>; 2]| -> Result<Traced> {
+            if plain {
+                return build(laid, &ends, (rec.feature, kernel_order));
+            }
+            let mut stock_ends = stock_ends;
+            let live = st.body(&rec.body).ok_or_else(|| DocError::Unknown(format!("body `{}`", rec.body)))?;
+            // The fitted body can have a different face order under the same name.
+            let mut body = rec.joint_stock.as_deref().map_or_else(|| live.traced(), ModelBody::historical_operand);
+            for (k, (moved, end)) in moved.iter().zip(ends).enumerate() {
+                if let (true, Some(end)) = (moved, end) {
+                    body = recut(laid, &stock_ends, end, k, body, (rec.feature, kernel_order), &m.name)?;
+                    if let Some(slot) = stock_ends.get_mut(k) {
+                        *slot = Some(end);
+                    }
+                }
+            }
+            Ok(body)
         };
+        let mut body = make_stock(ends)?;
+        let mut stock = (!plain).then(|| body.clone());
+        let mut rebuild = false;
+        for fit in fitted.iter().flatten() {
+            body = replay_fit(body, fit, &m.name)?;
+        }
+        for stop in &corners {
+            let fit = match &stop.cut {
+                CornerCut::Pending => return Err(no_seat()),
+                CornerCut::Bounded { .. } => {
+                    // Stock was built to the pick itself. Test that finite cut,
+                    // since the pipe tangent can cross it outside the post.
+                    let (seated, plane, touching) = stop.seat(&body, &tools, st, gap, &m.name)?;
+                    used.extend(touching);
+                    if plane == stop.end {
+                        continue;
+                    }
+                    body = seated;
+                    FittedEnd::Planes { stock: stop.end, faces: vec![plane], ridge: false }
+                }
+                CornerCut::Flat => {
+                    let (contacts, _) = stop.contacts(&body.body, &tools, st, gap)?;
+                    if contacts.is_empty() && cuts.get(stop.which).is_none_or(Option::is_none) {
+                        return Err(no_seat());
+                    }
+                    used.extend(contacts);
+                    continue;
+                }
+                CornerCut::Cylinder(tool) => {
+                    let fit = FittedEnd::Cylinder { stock: stop.end, tool: tool.clone() };
+                    body = replay_fit(body, &fit, &m.name)?;
+                    used.extend(&stop.targets);
+                    fit
+                }
+                CornerCut::Planes { faces, ridge, check } => {
+                    let planes = faces.iter().map(|(_, plane)| *plane).collect::<Vec<_>>();
+                    let mut fit = FittedEnd::Planes { stock: stop.end, faces: planes, ridge: *ridge };
+                    let mut cut = replay_fit(body.clone(), &fit, &m.name)?;
+                    if matches!(check, SeatCheck::Mitre) {
+                        // A mitre's offset seam can enter the post even when
+                        // the bare rail falls outside the section.
+                        for &(k, plane) in faces {
+                            if (0..cut.body.face_count()).filter_map(|i| cut.body.planar_face(i)).any(|p| same_face(&p, &plane)) {
+                                used.insert(k);
+                            }
+                        }
+                    } else {
+                        let (contacts, missing) = stop.contacts(&cut.body, &tools, st, gap)?;
+                        if contacts.is_empty() || missing > 0.0 {
+                            if matches!(check, SeatCheck::Contact) {
+                                return Err(no_seat());
+                            }
+                            let (seated, plane, touching) = stop.seat(&body, &tools, st, gap, &m.name)?;
+                            cut = seated;
+                            fit = FittedEnd::Planes { stock: stop.end, faces: vec![plane], ridge: false };
+                            used.extend(touching);
+                        } else {
+                            used.extend(contacts);
+                        }
+                    }
+                    body = cut;
+                    fit
+                }
+            };
+            // A single plane replaces the stock cap, including at a
+            // slant. Build it with the same role as an ordinary butt.
+            if let [plane] = fit.exposed_planes(&body.body).as_slice() {
+                *ends.get_mut(stop.which).ok_or_else(no_seat)? = Some(*plane);
+                *before.get_mut(stop.which).ok_or_else(no_seat)? = Some(*plane);
+                rebuild = true;
+                continue;
+            }
+            if let Some(slot) = fitted.get_mut(stop.which) {
+                *slot = Some(fit);
+            }
+        }
+        if rebuild {
+            body = make_stock(ends)?;
+            stock = (!plain).then(|| body.clone());
+            for fit in fitted.iter().flatten() {
+                body = replay_fit(body, fit, &m.name)?;
+            }
+        }
+        // Later end selection uses the actual tip, not the run-on stock.
+        for (which, (slot, fit)) in before.iter_mut().zip(&fitted).enumerate() {
+            if fit.is_some() {
+                let outward = if which == 0 { laid.plane.flipped(false) } else { laid.plane };
+                *slot = Some(outward.offset(kernel::levels_along(&body.body, &outward)?[1]));
+            }
+        }
         for (c, run) in &runs {
-            body = cope(body, c, gap, run.cut.normal, run.keep, run.past, &m.name)?;
+            body = cope(body, c, offset_by, run.cut.normal, run.keep, run.past, &m.name)?;
+        }
+        // Competing slopes need not admit a shared square seat. A
+        // material cut replacing a tangent must still clear the pick.
+        for (original, resolved) in requested.into_iter().zip(cuts) {
+            if let (Some((k, plane)), None) = (original, resolved)
+                && (tools.get(k).is_some_and(Tool::bounds_seat)
+                    || corners.iter().any(|s| matches!(s.cut, CornerCut::Bounded { target } if target == k)))
+                && kernel::reaches_past_plane(&body.body, &plane, body.body.tolerance())?
+            {
+                return Err(no_seat());
+            }
         }
         let i = st.bodies.iter().position(|b| b.name == rec.body).ok_or_else(|| DocError::Unknown(format!("body `{}`", rec.body)))?;
         let Some(mb) = st.bodies.get(i) else { return Err(DocError::Unknown(format!("body `{}`", rec.body))) };
-        let mut made = record(rec.feature, &rec.line, &rec.body, if runs.is_empty() { ends } else { before }, &body.body);
-        // A coped end is no plane: rebuilt from the ends, the member would lose it, so it reads as
-        // changed, and a later trim of it is refused as one of a changed member is.
+        let mut made = record(rec.feature, &rec.line, &rec.body, before, &body.body);
+        if fitted.iter().any(Option::is_some) {
+            made.joint_stock = stock.map(|stock| std::sync::Arc::new(mb.remade(stock)));
+        }
+        made.fitted = fitted;
+        // Only a free-form cope lacks a replayable cut. A planar joint
+        // remains a member even when the rails were picked as bodies.
         if !runs.is_empty() {
             made.built = None;
         }
@@ -531,9 +1621,27 @@ pub(super) fn trim(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
         let mut rebuilt = ModelBody::traced_new(mb.name.clone(), body, mb.feature);
         // Trimming preserves this physical member, which later gusset/plate attachments identify.
         rebuilt.frame_member_line = mb.frame_member_line.clone();
+        Ok((i, rebuilt, made, used))
+    };
+    let trimmed = kernel::map_on_threads(&batch, FIT_THREADS, trim_one);
+    let mut used = BTreeSet::new();
+    // Apply the replacements and report errors in the original pick order.
+    for (m, result) in batch.iter().zip(trimmed) {
+        let (i, rebuilt, made, contacts) = result.ok_or_else(|| DocError::Invalid(format!("trimming `{}` failed", m.name)))??;
+        used.extend(contacts);
         if let (Some(slot), Some(r)) = (st.bodies.get_mut(i), st.frame_members.get_mut(m.record)) {
             *slot = rebuilt;
             *r = made;
+        }
+    }
+    for (k, tool) in tools.iter().enumerate() {
+        if !used.contains(&k) {
+            let target = match tool {
+                Tool::Member { at, .. } => format!("`{}`", at.name),
+                Tool::Cope(c) => c.name.clone(),
+                _ => format!("target {}", k + 1),
+            };
+            crate::eval::append_warning(warning, format!("Trim/Extend did not use {target}: no member end met it"));
         }
     }
     Ok(())
@@ -542,12 +1650,13 @@ pub(super) fn trim(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
 /// `member` coped to `c`: cut by its face's surface (extended), or by the whole body (a solid cut
 /// out, a surface body cutting it), keeping the piece that holds `keep`. Refused when the target
 /// does not cut across the member (the piece kept still holds `past`, in the run-on material past
-/// the target) or leaves nothing at `keep`.
-fn cope(member: Traced, c: &Cope, gap: f64, out: Vec3, keep: Vec3, past: Vec3, name: &str) -> Result<Traced> {
+/// the target) or leaves nothing at `keep`. `offset_by` is the weld gap when the trim offsets its
+/// targets ([`frame::trim_offsets`]), `None` otherwise.
+fn cope(member: Traced, c: &Cope, offset_by: Option<f64>, out: Vec3, keep: Vec3, past: Vec3, name: &str) -> Result<Traced> {
     let across = || DocError::Invalid(format!("{} doesn't cut across `{name}`: it must reach across the member's whole section", c.name));
     // With a gap, the target moved `gap` towards the member: a face's or a surface body's offset
     // sheet on the side of the piece kept, a solid grown all round.
-    let offset = || -> Result<(Body, Option<usize>)> {
+    let offset = |gap: f64| -> Result<(Body, Option<usize>)> {
         if c.face.is_none() && !c.body.is_surface() {
             return Ok((kernel::offset_tool(&c.body, None, gap, None)?, None));
         }
@@ -569,8 +1678,8 @@ fn cope(member: Traced, c: &Cope, gap: f64, out: Vec3, keep: Vec3, past: Vec3, n
     // More solids cut from the member with the target (a solid's fallback below).
     let mut also = Vec::new();
     let grown;
-    let (body, face) = if gap > 0.0 {
-        let offset = match offset() {
+    let (body, face) = if let Some(gap) = offset_by {
+        let offset = match offset(gap) {
             Ok(g) => Some(g),
             // A solid that can't be grown (a channel's root rounds) is cut again by copies of
             // itself moved out off its flat faces and the corners between them
@@ -606,8 +1715,18 @@ fn cope(member: Traced, c: &Cope, gap: f64, out: Vec3, keep: Vec3, past: Vec3, n
             (member, pieces)
         }
         None if body.is_surface() => {
-            let pieces = kernel::split_body_by_sheet_where_it_cuts(&member.body, body, 0)?.ok_or_else(across)?;
-            (member, pieces)
+            // Offset across a sharp corner, a surface body's faces move apart into two separate sheets that the
+            // kernel's split refuses (#35163): the target moved back along the member cuts instead, when that
+            // gives the gap. The kernel gives no typed error to tell this refusal from another, so otherwise
+            // the first error is the one returned.
+            let split = match kernel::split_body_by_sheet_where_it_cuts(&member.body, body, 0) {
+                Err(first) => match offset_by {
+                    Some(gap) if c.face.is_none() => Some(split_moved_back(&member.body, &c.body, out, keep, gap).ok_or(first)?),
+                    _ => return Err(first.into()),
+                },
+                Ok(split) => split,
+            };
+            (member, split.ok_or_else(across)?)
         }
         None => {
             let mut left = member;
@@ -637,6 +1756,38 @@ fn cope(member: Traced, c: &Cope, gap: f64, out: Vec3, keep: Vec3, past: Vec3, n
         }
     }
     Err(DocError::Invalid(format!("coping to {} leaves nothing of `{name}` near its other end", c.name)))
+}
+
+/// `member` split by the flat-faced sheet `target` moved back along `out` far enough that a face the
+/// member is cut by stands `gap` off it: `gap / |cos a|`, `a` between `out` and the face's normal. None
+/// unless every face the piece holding `keep` is cut by gets exactly the gap that way.
+fn split_moved_back(member: &Body, target: &Body, out: Vec3, keep: Vec3, gap: f64) -> Option<Vec<Body>> {
+    let planes = (0..target.face_count()).map(|f| target.planar_face(f)).collect::<Option<Vec<_>>>()?;
+    let cosine = |n: Vec3| kernel::direction_cosine(n.into(), out.into()).map_or(0.0, f64::abs);
+    let mut cosines: Vec<f64> = planes.iter().map(|p| cosine(p.normal())).filter(|c| *c > 0.1).collect();
+    cosines.sort_by(|a, b| b.total_cmp(a));
+    cosines.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
+    cosines.into_iter().find_map(|cos| {
+        let back = out * (-gap / cos);
+        let moved = kernel::transform(target, back, Vec3::ZERO, Vec3::new(0.0, 0.0, 1.0), 0.0).ok()?;
+        let pieces = kernel::split_body_by_sheet_where_it_cuts(member, &moved, 0).ok()??;
+        let kept = pieces.iter().find(|p| p.classify_point(keep).is_ok_and(|c| c == kernel::PointClass::Inside))?;
+        let mut cut = false;
+        for face in (0..kept.face_count()).filter_map(|f| kept.planar_face(f)) {
+            for p in &planes {
+                let n = p.normal();
+                if cad_geom::affine::directions_parallel(face.normal().into(), n.into(), 1e-6)
+                    && kernel::affine::distance_along((p.origin + back).into(), n.into(), face.origin.into()).abs() < 1e-4
+                {
+                    if (gap / cos * cosine(n) - gap).abs() > 1e-4 {
+                        return None;
+                    }
+                    cut = true;
+                }
+            }
+        }
+        cut.then_some(pieces)
+    })
 }
 
 /// A plane a member is trimmed to, where it is now: a body face's plane follows the face, as a

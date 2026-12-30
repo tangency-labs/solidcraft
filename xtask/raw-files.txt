@@ -1,0 +1,36 @@
+# Engine files that call the disk directly instead of through solidcraft_io::vfs, one a line:
+# `<file> <what it reaches directly>`. Sorted. `cargo xtask raw-files` (xtask/src/raw_files.rs)
+# fails on a non-test file of crates/engine/src with such a call that this list does not name, and
+# on a listed one without. Prefer vfs: it holds the rules on where a command may read and write.
+# Add a file only when it reaches the app's own files or an installed program, or looks at a path
+# vfs has already allowed. `--print` lists the calls.
+crates/engine/src/agent_setup.rs settings files of the AI apps it sets up, and its own wrapper script
+crates/engine/src/cmd/also_export.rs its own staging folder, and whether the target is a link
+crates/engine/src/cmd/design_link.rs where a link's file really is, to compare two paths
+crates/engine/src/cmd/file.rs installed KiCad versions, and where a path given to a command leads
+crates/engine/src/cmd/file_send.rs whether two paths are the same file
+crates/engine/src/cmd/file_split_step.rs the names already in the output folder, and whether one is a link
+crates/engine/src/cmd/link_reads_cache.rs the app's own cache of linked designs
+crates/engine/src/cmd/plugin.rs the installed plugins' folder
+crates/engine/src/cmd/split_files.rs whether a file is already there
+crates/engine/src/crash.rs the app's own crash reports and session journals, and the design open in the crash
+crates/engine/src/crash_symbols.rs the symbol index beside the app
+crates/engine/src/generator/installed.rs the installed generators' folders
+crates/engine/src/generator/package.rs files inside a generator's own package folder
+crates/engine/src/gpg.rs its own temporary folder for GnuPG
+crates/engine/src/plugin.rs whether a plugin's layout file is a link, after vfs::check
+crates/engine/src/plugin/check.rs the files of the plugin folder being checked, after vfs::check
+crates/engine/src/plugin/export.rs whether the export target is a folder
+crates/engine/src/plugin/folders.rs where a folder the user chose really is, after vfs::check
+crates/engine/src/plugin/github.rs downloaded plugin packages, in the temporary folder it makes
+crates/engine/src/plugin/github_http.rs the file a download is written to
+crates/engine/src/plugin/grant_store.rs the app's own records of approved plugins
+crates/engine/src/plugin/import.rs the installed plugins' folder, and whether the chosen file is a link
+crates/engine/src/plugin/install.rs the installed plugins' folder
+crates/engine/src/plugin/package.rs a folder the user granted, after vfs::check, and the installed plugins' folder
+crates/engine/src/plugin/user_storage.rs the app's own plugin settings
+crates/engine/src/recovery.rs the app's own recovery folder
+crates/engine/src/schema/record.rs the audit log of a test build
+crates/engine/src/slicer_files.rs the folder files are sent to slicers from
+crates/engine/src/slicer_icon.rs installed slicers' icons
+crates/engine/src/slicers.rs installed slicers

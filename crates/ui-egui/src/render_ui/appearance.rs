@@ -45,6 +45,7 @@ impl Targets {
             // Assignment's existing target form accepts component names or string IDs.
             params["components"] = json!(self.components.iter().map(u64::to_string).collect::<Vec<_>>());
         }
+        dialogs_appearance::add_emissive(&mut params, look.emissive);
         Some(params)
     }
     fn queries(&self) -> Vec<Value> {
@@ -129,10 +130,12 @@ pub(super) fn targets(app: &SolveApp, step: LookStep) -> Targets {
 
 fn decode_look(value: &Value) -> Option<Look> {
     Some(Look {
+        origin: None,
         name: value.get("name")?.as_str()?.into(),
         color: dialogs_appearance::parse_color(value.get("color")?)?,
         opacity: value.get("opacity")?.as_f64()?,
         pbr: value.get("pbr").filter(|v| !v.is_null()).and_then(|p| serde_json::from_value(p.clone()).ok()),
+        emissive: value.get("emissive").and_then(dialogs_appearance::parse_emissive),
     })
 }
 pub(super) fn chains(app: &mut SolveApp, targets: &Targets) -> Result<Vec<[Option<Look>; 4]>, String> {
@@ -152,10 +155,13 @@ pub(super) fn chains(app: &mut SolveApp, targets: &Targets) -> Result<Vec<[Optio
         .collect()
 }
 fn look_params(look: &Look) -> Value {
-    json!({"name":look.name,"color":look.color,"opacity":look.opacity,"pbr":look.pbr})
+    let mut params = json!({"name":look.name,"color":look.color,"opacity":look.opacity,"pbr":look.pbr});
+    dialogs_appearance::add_emissive(&mut params, look.emissive);
+    params
 }
 pub(super) fn users(app: &SolveApp, look: &Look) -> usize {
-    assigned_looks(app).filter(|l| *l == look).count()
+    // The same rule `appearance.replace` matches by: a copy with a library receipt counts as its look.
+    assigned_looks(app).filter(|l| l.matches(look)).count()
 }
 fn assigned_looks(app: &SolveApp) -> impl Iterator<Item = &Look> {
     let appearances = &app.session.doc.appearances;
@@ -499,7 +505,7 @@ fn draw(app: &mut SolveApp, ui: &mut egui::Ui, view: &mut View, selected: &Targe
         return Ok(());
     }
     if let Some(to) = replacement.and_then(|id| id.parse::<usize>().ok()).and_then(|index| replacements.get(index)) {
-        let to = Look { name: to.name.clone(), color: to.color, opacity: to.opacity, pbr: to.pbr };
+        let to = Look { name: to.name.clone(), color: to.color, opacity: to.opacity, pbr: to.pbr, emissive: to.emissive, origin: None };
         let step = view.inspected.filter(|step| *step != LookStep::Material).unwrap_or(mode_step(view.mode));
         let replace_targets = targets(app, step);
         assign(app, &replace_targets, from, &to, view.all_users)?;

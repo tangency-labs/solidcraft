@@ -11,11 +11,15 @@ use serde_json::json;
 use crate::SolveApp;
 use crate::ui_kit;
 
-/// A new design in a new tab or the blank one, its first Save offering `extension`.
+/// A new design in a new tab or the blank one, its first Save offering `extension`, started
+/// where a file of that kind opens (`file_kind_start`).
 fn new_with_extension(app: &mut SolveApp, extension: &'static str) {
     crate::documents::new_design(app);
     if !app.home.open && crate::documents::active_is_blank(app) {
         app.session.save_extension = Some(extension);
+        if let Some(start) = crate::file_kind_start::start_of_extension(extension) {
+            crate::file_kind_start::begin(app, start);
+        }
     }
 }
 
@@ -92,8 +96,9 @@ pub(crate) fn after_open(app: &mut SolveApp) {
     if !app.session.path.as_deref().is_some_and(|p| crate::documents::same_path(p, &design)) {
         return;
     }
-    let made =
-        app.run("drawing.create", json!({})).and_then(|made| app.run("drawing.save_file", json!({"path": drawing})).map(|saved| (made, saved)));
+    // In the app's language, as New Drawing's (#19884).
+    let params = crate::prefs::drawing_started_in_app(app, json!({}));
+    let made = app.run("drawing.create", params).and_then(|made| app.run("drawing.save_file", json!({"path": drawing})).map(|saved| (made, saved)));
     match made {
         Ok((made, saved)) => {
             if let Some(id) = made["id"].as_str().and_then(solidcraft_engine::doc::ids::decode) {
@@ -171,6 +176,10 @@ mod tests {
             h.app.home.open = false;
             new(&mut h.app);
             assert_eq!(h.app.session.save_extension, Some(extension));
+            // A new assembly starts in Assemble mode, where geometry waits for Finish.
+            if h.app.session.assembling() {
+                h.app.run("assemble.finish", json!({})).unwrap();
+            }
             h.app.run("solid.box", json!({"length":2,"width":3,"height":4})).unwrap();
             crate::toolbar::FileAction::Save.run(&mut h.app);
             h.frames(3);
@@ -181,6 +190,34 @@ mod tests {
             crate::documents::new_design(&mut h.app);
             assert_eq!(h.app.session.save_extension, None, "New Design is a Unified design again");
         }
+    }
+
+    /// New Assembly starts in Assemble mode and New Part on the MODEL tab, as their files open
+    /// (`file_kind_start`); New Design starts as before. Finish leaves the mode as usual.
+    #[test]
+    fn new_part_and_assembly_start_where_their_files_open() {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.ui.tab = "INSPECT".into();
+        new_assembly(&mut h.app);
+        h.frames(2);
+        assert!(h.app.session.assembling(), "New Assembly starts in Assemble mode");
+        assert_eq!(h.app.ui.tab, crate::workspace::ASSEMBLE_MODE_TAB);
+        h.app.run("assemble.finish", json!({})).unwrap();
+        h.frames(2);
+        assert_eq!(h.app.ui.tab, "ASSEMBLE");
+
+        h.app.ui.tab = "INSPECT".into();
+        new_part(&mut h.app);
+        h.frames(2);
+        assert!(!h.app.session.assembling());
+        assert_eq!(h.app.ui.tab, "MODEL", "New Part starts modelling");
+
+        h.app.ui.tab = "INSPECT".into();
+        crate::documents::new_design(&mut h.app);
+        h.frames(2);
+        assert!(!h.app.session.assembling());
+        assert_eq!(h.app.ui.tab, "INSPECT", "New Design starts as before");
     }
 
     /// New Drawing File of a saved part: its drawing is kept in `<part>.scdwg` beside it, open in
@@ -204,5 +241,19 @@ mod tests {
         assert_eq!(h.app.existing_drawing, Some((part.clone(), drawing.to_string_lossy().into_owned())), "asks first");
         h.app.existing_drawing = None;
         assert_eq!(drawing_file_for(&part, true), h.dir.join("bracket 2.scdwg").to_string_lossy());
+    }
+
+    /// New Drawing File writes its drawing in the app's language, as New Drawing does (#19884).
+    #[test]
+    fn new_drawing_file_takes_the_apps_language() {
+        crate::i18n::install();
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        let part = saved_part(&mut h, "bracket.scprt");
+        h.app.preferences.language = "fr".into();
+        make_drawing_file(&mut h.app, &part);
+        h.frames(2);
+        assert_eq!(h.app.session.drawing("test").unwrap().language, "fr");
+        assert!(h.dir.join("bracket.scdwg").is_file());
     }
 }

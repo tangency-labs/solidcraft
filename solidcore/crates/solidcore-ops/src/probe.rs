@@ -12,9 +12,10 @@ use solidcore::eval::{EvalSurface, SurfaceEval};
 use solidcore::geom::tol::{brep_zone_tol_3d, size_estimate_to_zone_tol_3d, SmallTopoType};
 use solidcore::geom::vector3d::Point3;
 use solidcore::kernel::Kernel;
-use solidcore::mass::integrator::properties::region_material;
-use solidcore::query::brep::{face_hits, BrepClassifier, Ray};
+use solidcore::line_layers;
+use solidcore::query::brep::{face_hits_kept, BrepClassifier, KeptRays, Ray};
 use solidcore::query::face::p1 as face_p1;
+use solidcore::surface::surface::SurfaceKind;
 use solidcore::topology::{Brep, FaceId};
 use solidcore_record::brep::Surface;
 
@@ -48,6 +49,9 @@ pub struct Probe<'s> {
     b: &'s mut Brep,
     order: &'s Order,
     index: Option<HashMap<FaceId, usize>>,
+    rays: usize,
+    /// The body's queries the rays share ([`KeptRays`]): its cache is built once a session.
+    kept: KeptRays,
 }
 
 fn p3(p: [f64; 3]) -> Point3 {
@@ -70,8 +74,9 @@ impl Probe<'_> {
     /// order (`query::brep::face_hits`). `None` for a ray the kernel refuses (a point or
     /// direction that is not finite, a direction of no length) or a query that fails.
     pub fn ray_hits(&mut self, origin: [f64; 3], direction: [f64; 3]) -> Option<Vec<ProbeHit>> {
+        self.rays = self.rays.saturating_add(1);
         let ray = Ray::new(p3(origin), p3(direction)).ok()?;
-        let hits = face_hits(self.k, self.b, ray).ok()?;
+        let hits = face_hits_kept(self.k, self.b, ray, &mut self.kept).ok()?;
         let order = self.order;
         let index = self.index.get_or_insert_with(|| {
             order
@@ -90,6 +95,34 @@ impl Probe<'_> {
                 })
                 .collect(),
         )
+    }
+
+    /// The least and the most layers of material the line through `through` along `direction`
+    /// runs in: from `reach` before `through`, which the caller puts outside the body, a face
+    /// met against its outward normal starts a layer and one met along it ends one. A body
+    /// whose faces do not run through each other has 0 at least and 1 at most on every line. One
+    /// that an edit ran through itself has more, or fewer: a pocket sunk past a bore takes the
+    /// bore's air away a second time, and the line has -1 there. `None` where the line does not
+    /// tell: it touches a face without crossing it, meets two at one place (an edge), or does
+    /// not end outside; or a query fails.
+    pub fn layers_along(
+        &mut self,
+        through: [f64; 3],
+        direction: [f64; 3],
+        reach: f64,
+    ) -> Option<[i32; 2]> {
+        let v = |p: [f64; 3]| solidcore::Vec3::new(p[0], p[1], p[2]);
+        let line = line_layers::line(v(through), v(direction), reach)?;
+        let a = |v: solidcore::Vec3| [v.x, v.y, v.z];
+        let hits = self.ray_hits(a(line.start), a(line.direction))?;
+        let met = hits
+            .into_iter()
+            .map(|hit| {
+                let normal = self.outward_normal(hit.face?, hit.point)?;
+                Some((hit.distance, v(normal)))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        line_layers::layers(line.direction, &met, self.zone_tolerance())
     }
 
     /// The normal of record face `face` at `p`, out of the material, as the face is used by
@@ -118,6 +151,69 @@ impl Probe<'_> {
         )
     }
 
+    /// Whether `p`, within `tolerance` of record face `face`'s surface, lies inside the face's
+    /// outer boundary or on it, over an opening its inner loops cut too
+    /// (`query::face::p1::point_within_face_outline`); a point farther from the surface is not.
+    /// `None` for a face past the record's or a query that fails.
+    pub fn within_outline(&mut self, face: usize, p: [f64; 3], tolerance: f64) -> Option<bool> {
+        let f = self.face(face)?;
+        face_p1::point_within_face_outline(self.k, self.b, f, p3(p), tolerance)
+            .ok()
+            .map(|n| n.is_some())
+    }
+
+    /// Whether record face `face` lies on a plane: its surface is the kernel's plane. `false`
+    /// for a face past the record's or one without a surface.
+    pub fn planar(&mut self, face: usize) -> bool {
+        let Some(f) = self.face(face) else {
+            return false;
+        };
+        matches!(
+            solidcore::topology::face::surface(self.b, f),
+            Ok(Some(s)) if matches!(s.kind(), SurfaceKind::Plane(_))
+        )
+    }
+
+    /// How many rays [`Probe::ray_hits`] has cast in this session.
+    #[must_use]
+    pub fn rays(&self) -> usize {
+        self.rays
+    }
+
+    /// Whether the record names face `face`.
+    #[must_use]
+    pub fn has_face(&self, face: usize) -> bool {
+        self.face(face).is_some()
+    }
+
+    /// The tight box `(min, max)` of record face `face`
+    /// (`query::api_queries::face_bounding_box`); `None` for a face past the record's or a
+    /// query that fails.
+    pub fn face_box(&mut self, face: usize) -> Option<([f64; 3], [f64; 3])> {
+        let f = self.face(face)?;
+        let e = solidcore::query::api_queries::face_bounding_box(self.k, self.b, f, true).ok()?;
+        Some(([e.min.x, e.min.y, e.min.z], [e.max.x, e.max.y, e.max.z]))
+    }
+
+    /// The principal curvatures `(k1, k2)` (1/mm, `k1 >= k2`) of record face `face` where `p`
+    /// drops on its surface, signed convex positive against the face's outward normal
+    /// (`query::continuity::principal_curvatures_on_use` on its outer use): a solid cylinder's
+    /// side reads `(1/r, 0)`, a bore's `(0, -1/r)`, a plane `(0, 0)`. `None` for a face past the
+    /// record's, a face with material on both sides, a singular point or a query that fails.
+    pub fn principal_curvatures(&mut self, face: usize, p: [f64; 3]) -> Option<(f64, f64)> {
+        let f = self.face(face)?;
+        let outer = crate::measure::outer_faceuse(self.b, f).ok()?.ok()?;
+        let pr = solidcore::query::continuity::principal_curvatures_on_use(
+            self.k,
+            self.b,
+            f,
+            outer,
+            p3(p),
+        )
+        .ok()??;
+        Some((pr.k1, pr.k2))
+    }
+
     /// The body's point classifier ([`Classifier`]); while it lives, the probe asks nothing
     /// else.
     pub fn classifier(&mut self) -> Classifier<'_> {
@@ -140,14 +236,7 @@ impl Classifier<'_> {
     /// (`Some(false)`), classified within `tolerance`; `None` for a point on a face, an edge or
     /// a vertex, or a classification that fails.
     pub fn material_at(&mut self, p: [f64; 3], tolerance: f64) -> Option<bool> {
-        let pc = self
-            .c
-            .point_3d_classify(self.k, p3(p), tolerance, true)
-            .ok()?;
-        let Some(solidcore::error::EntityRef::Region(region)) = pc.object() else {
-            return None;
-        };
-        region_material(self.c.brep(), region).ok()
+        solidcore::query::api_queries::classified_material(self.k, &mut self.c, p3(p), tolerance)
     }
 }
 
@@ -172,10 +261,40 @@ impl Body {
                 b,
                 order,
                 index: None,
+                rays: 0,
+                kept: KeptRays::default(),
             }));
             Ok(())
         })?;
         out.ok_or(crate::Error::Exception)
+    }
+
+    /// Whether each of `points` lies in the material ([`Classifier::material_at`], within the
+    /// body's own zone tolerance), for many points at once, neighbours one after the other.
+    /// `clear` holds for each point a distance no face of the body is nearer than (0 where none is
+    /// known, [`Body::surface_distances`] less its slack): where two points are nearer to each
+    /// other than their clear distances together, the balls of those round them overlap and hold
+    /// no face, so the points are on the same side, and the second is not classified. One kernel
+    /// call.
+    ///
+    /// # Errors
+    /// [`crate::Error::Argument`] for a coordinate that is not finite or a `clear` that does not
+    /// hold a distance for each point; [`crate::Error::Cancelled`] when the token over the call
+    /// stops it; those of [`with_body`].
+    pub fn material_at_points(
+        &self,
+        points: &[[f64; 3]],
+        clear: &[f64],
+    ) -> Result<Vec<Option<bool>>> {
+        let finite = points.iter().flatten().all(|x| x.is_finite());
+        let distances = points.len() == clear.len() && clear.iter().all(|d| *d >= 0.0);
+        if !(finite && distances) {
+            return Err(crate::Error::Argument);
+        }
+        let points: Vec<Point3> = points.iter().map(|p| p3(*p)).collect();
+        with_body("material_at_points", self, |k, b| {
+            solidcore::query::api_queries::material_at_points(k, b, &points, clear)
+        })
     }
 }
 
@@ -208,7 +327,7 @@ impl SurfaceEvaluator {
     /// The point and its first derivatives along u and v at `(u, v)`.
     #[must_use]
     pub fn derivs(&self, u: f64, v: f64) -> Option<([f64; 3], [f64; 3], [f64; 3])> {
-        let a = |v: solidcore::math::Vec3| [v.x, v.y, v.z];
+        let a = |v: solidcore::Vec3| [v.x, v.y, v.z];
         self.0.derivs(u, v).map(|(p, du, dv)| (a(p), a(du), a(dv)))
     }
 

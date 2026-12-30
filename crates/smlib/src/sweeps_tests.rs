@@ -35,6 +35,24 @@ fn extrusions_straight_and_drafted() {
     assert_close(solid_volume(&b, "frustum"), PI * 4.0 / 3.0 * (25.0 + r2 * r2 + 5.0 * r2), 1e-6, "drafted disc");
 }
 
+/// #32256: a body read back is checked twice, as the document does after an operation that judged
+/// its own result. The first check raises the tolerances it builds the missing trims under; the
+/// second skips the tests the first passed, and refused an edge whose end is that far from its
+/// vertex ("Test #17").
+#[test]
+fn a_body_that_passed_its_check_passes_it_again() {
+    let outline = polygon(&[[7.04428, 30.1587, 0.0], [-25.86076, 10.39724, 0.0], [-34.68866, -10.29224, 0.0], [33.57132, -14.03161, 0.0]]);
+    let taper = 54.67888620961474f64.to_radians();
+    solidcore_ops::session::certifying(false, || {
+        let made = Brep::extrude(&outline, [0.0, 0.0, 1.0], 12.657563350286646, taper, DraftCorner::Tangent, true).unwrap();
+        let (record, _) = made.to_native_ordered().unwrap();
+        for time in ["first", "second", "third"] {
+            let report = Brep::from_record(&record, true).unwrap().check_owned(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{time} check: {}", report.text);
+        }
+    });
+}
+
 /// #29629: a section from a drawing with two consecutive arcs of nearly one circle (centres
 /// 6.4e-6 apart, radii 0.5 and 0.5000059) and three lines, extruded 100. The arcs join into one
 /// that ends where the lines start, and the prism is a valid closed solid of the section's area
@@ -293,6 +311,48 @@ fn a_horn_torus_comes_out_as_its_nurbs() {
     let record = b.to_native().unwrap();
     solidcore_ops::record_check::validate(&record).unwrap();
     assert!(record.faces.iter().all(|f| !matches!(f.surface, solidcore_record::brep::Surface::Torus { .. })), "a torus label on a horn torus");
+}
+
+/// #27927: a thread starts 40 mm up a 60 mm shaft and runs off the far end.
+#[test]
+fn all_lateral_faces_of_a_partial_thread_offset_together() {
+    use solidcore_record::brep::Surface;
+
+    let axis = [0.0, 0.0, 1.0];
+    let seam = 0.6131;
+    let root_radius = 3.6468353065868144;
+    let outer_radius = 5.0;
+    let stock_profile = [Curve::Arc { center: [0.0; 3], axis, reference: [1.0, 0.0, 0.0], radius: outer_radius, start: seam, end: seam + TAU }];
+    let stock = Brep::extrude(&stock_profile, axis, 60.0, 0.0, DraftCorner::default(), true).unwrap();
+    let stock = Brep::from_round_shaft_record(&stock.to_native().unwrap(), true, &[]).unwrap().expect("a single round shaft");
+    // The groove section has the modeled thread's 2.5 mm pitch and continues beyond the shaft.
+    let section =
+        polygon(&[[0.0, root_radius, 39.6875], [0.0, 5.125, 38.834081216351294], [0.0, 5.125, 41.165918783648706], [0.0, root_radius, 40.3125]]);
+    let settings = ScrewSweepOptions { law: None, join_spline_walls: true, tolerance: 0.00025 };
+    let cutter = Brep::screw_sweep_with_options(&section, [0.0, 0.0, 40.0], axis, 2.5, 9.000000000000004, settings).unwrap();
+    let cutter = Brep::from_record(&cutter.to_native().unwrap(), true).unwrap();
+    let cut = stock.boolean(&cutter, crate::BooleanOp::Subtract).unwrap().unwrap();
+    let design = cut.to_native().unwrap();
+    let selected: Vec<_> =
+        design.faces.iter().enumerate().filter(|(_, face)| !matches!(face.surface, Surface::Plane { .. })).map(|(index, _)| index).collect();
+    assert_eq!(selected.len(), 27, "all cylindrical and screw-swept surfaces");
+    for &face in &selected {
+        if let Surface::Cylinder { frame, radius } = &design.faces[face].surface {
+            let [x, y, _] = frame.origin;
+            assert_eq!((x, y), (0.0, 0.0), "face {face} must keep the construction axis");
+            assert!([root_radius, outer_radius].contains(radius), "face {face} must keep its construction radius, was {radius:.17}");
+        }
+    }
+    let cut = Brep::from_record(&design, true).unwrap();
+    let (moved, _) = cut.offset_faces_by_index(&selected, -0.2).expect("all 27 lateral faces must move together");
+    let record = moved.to_native().unwrap();
+    let reopened = Brep::from_record(&record, true).unwrap();
+    // A solid has a bounded material region as well as the infinite exterior region.
+    let [_, material] = record.regions.as_slice() else { panic!("the offset must keep one bounded region") };
+    assert!(!material.void);
+    assert_eq!(material.shells.len(), 1);
+    assert_eq!(record.shells.len(), 1);
+    assert!(solid_volume(&reopened, "reopened offset thread") < cut.volume(1e-7).unwrap());
 }
 
 #[test]

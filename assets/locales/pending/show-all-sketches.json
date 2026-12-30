@@ -1,0 +1,29 @@
+{
+  "en": {
+    "ui.show_all_sketches": "Show All Sketches"
+  },
+  "ar": {
+    "ui.show_all_sketches": "إظهار كل الرسومات التخطيطية"
+  },
+  "de": {
+    "ui.show_all_sketches": "Alle Skizzen einblenden"
+  },
+  "he": {
+    "ui.show_all_sketches": "הצג את כל הסקיצות"
+  },
+  "ja": {
+    "ui.show_all_sketches": "すべてのスケッチを表示"
+  },
+  "ko": {
+    "ui.show_all_sketches": "모든 스케치 표시"
+  },
+  "ru": {
+    "ui.show_all_sketches": "Показать все эскизы"
+  },
+  "vi": {
+    "ui.show_all_sketches": "Hiện tất cả bản phác thảo"
+  },
+  "zh": {
+    "ui.show_all_sketches": "显示所有草图"
+  }
+}

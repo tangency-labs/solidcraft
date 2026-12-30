@@ -33,7 +33,6 @@ use super::certify::{
 };
 use super::convexity::{patch_curvatures, sector_conditions, sector_rows, SectorConditions};
 use super::qp::{dual_qp_rows_with_stats, dual_qp_source, QpOutcome, QpStats};
-use super::scale::WORKER_STACK;
 use super::{
     affine_solutions, along_line, axpy, bern_elevate, bern_mul, binomial, corner_step, el, el_mut,
     el_ref, monomials, over_patch, past_table, second_on, smax, tensor_elevate, Face, Fill,
@@ -475,6 +474,9 @@ pub(super) fn graph_gk(
                    stats: &mut FillStats,
                    mut probe: Option<&mut Probe>|
      -> core::result::Result<Step, Refusal> {
+        if super::attempt_stopped() {
+            return Err(super::attempt_stop_error().into());
+        }
         let mono = monomials(d);
         let big_m = mono.len();
         // the unknowns: h's coefficients
@@ -983,6 +985,9 @@ pub(super) fn graph_gk(
             };
             return margin.map(Step::Return);
         }
+        if super::attempt_stopped() {
+            return Err(super::attempt_stop_error().into());
+        }
         let rows = sector_rows(&patches, &curvatures, &kernel, &yp, &zn, free)?;
         stats.solves += 1;
         let mut work = QpStats::default();
@@ -1009,65 +1014,123 @@ pub(super) fn graph_gk(
         Ok(Step::Certified(nets))
     };
     // The degrees in their order, each step as the loop takes it: where a caller asks
-    // (`Probe::lower_beside`; never on wasm or with fewer than three threads), the degrees
+    // (`Probe::lower_beside`; never with fewer than three threads), the degrees
     // below 9 run in order on a scoped thread while 9 runs here, up to the first that would
     // end the search, and are taken from there in the same order. Where 9 ends the search
     // the worker is told to stop before its next degree and what it made is dropped. A step
     // reads only its degree, so the fill, its refusal and its work are the same either way.
     let certify_only = probe.as_ref().is_some_and(|p| p.certify_only);
-    let lower_beside = !cfg!(target_arch = "wasm32")
-        && degrees.len() > 1
+    let lower_beside = degrees.len() > 1
         && probe.as_ref().is_some_and(|p| p.lower_beside)
-        && std::thread::available_parallelism().map_or(1, usize::from) >= 3;
+        && solidcore_par::threads() >= 3;
     let mut made: Vec<Option<Made>> = (0..degrees.len()).map(|_| None).collect();
+    // A fill, or only whether some degree certifies (the scale search's attempts and the
+    // growth's trials): the cheap degrees first (up to CHEAP_DEGREE, a fraction of 9's work:
+    // 55 unknowns at 9, 21 at 5), in order, before 9, where the degrees run one at a time:
+    // the least that is
+    // certified is the search's answer, as 9 tried first would leave it (a degree that
+    // meets the sector conditions meets them raised to 9, so 9 is not proven unmet beside
+    // it). One not certified is kept for the loop below, which tries 9 first and takes the
+    // kept steps in their order, so that a search none of them ends goes as before: 9's
+    // proof stops it, and a cheap degree's refusal is the answer only where 9 does not end
+    // the search first.
+    if !lower_beside && !probe_only {
+        for (i, &d) in degrees.iter().enumerate().skip(1) {
+            if d > CHEAP_DEGREE {
+                break;
+            }
+            let mut work = FillStats::default();
+            let step = attempt(d, &mut work, probe.as_deref_mut());
+            match step {
+                Ok(Step::Certified(mut nets)) => {
+                    // the work of the cheap degrees tried before it, and its own
+                    let mut works: Vec<FillStats> = Vec::new();
+                    for (_, w) in made.iter().flatten() {
+                        works.push(*w);
+                    }
+                    works.push(work);
+                    for w in &works {
+                        stats.solves += w.solves;
+                        stats.qp_rows_built = stats.qp_rows_built.saturating_add(w.qp_rows_built);
+                        stats.qp_peak_rows_held = stats.qp_peak_rows_held.max(w.qp_peak_rows_held);
+                        stats.qp_steps = stats.qp_steps.saturating_add(w.qp_steps);
+                    }
+                    if certify_only {
+                        return Ok(Fill::default());
+                    }
+                    to_world(&mut nets)?;
+                    return Ok(fill_from(&nets, cycle_round, cycle_face, cycle_rev, d)?);
+                }
+                Ok(Step::Skip) => {
+                    if let Some(slot) = made.get_mut(i) {
+                        *slot = Some((step, work));
+                    }
+                }
+                other => {
+                    if let Some(slot) = made.get_mut(i) {
+                        *slot = Some((other, work));
+                    }
+                    break;
+                }
+            }
+        }
+    }
     if lower_beside {
+        use std::sync::{Mutex, PoisonError};
         let flags = probe.as_deref().copied();
         let lower = degrees.get(1..).unwrap_or(&[]);
         let attempt = &attempt;
         let stop = &core::sync::atomic::AtomicBool::new(false);
-        std::thread::scope(|scope| {
-            let worker = std::thread::Builder::new()
-                .stack_size(WORKER_STACK)
-                .spawn_scoped(scope, move || {
-                    let mut out = Vec::new();
-                    for &d in lower {
-                        if stop.load(core::sync::atomic::Ordering::Relaxed) {
-                            break;
-                        }
-                        let mut work = FillStats::default();
-                        let mut copy = flags;
-                        let step = attempt(d, &mut work, copy.as_mut());
-                        let ends = !matches!(step, Ok(Step::Skip));
-                        out.push((step, work));
-                        if ends {
-                            break;
-                        }
+        let first_probe = Mutex::new(probe.as_deref_mut());
+        let (first, rest) = (Mutex::new(None), Mutex::new(None));
+        // (copy 0 runs 9, copy 1 the degrees below it: on threads of their own where there
+        // are threads, solidcore_par::run, the browser's worker pool included)
+        let one = |copy: usize| {
+            if copy == 0 {
+                if let Some(&d) = degrees.first() {
+                    let mut work = FillStats::default();
+                    let mut held = first_probe.lock().unwrap_or_else(PoisonError::into_inner);
+                    let step = attempt(d, &mut work, held.as_deref_mut());
+                    // 9 ends the search: its proof, a probe's answer, a refusal, or (certify
+                    // only) its certificate
+                    let ends = match &step {
+                        Ok(Step::Skip) => false,
+                        Ok(Step::Certified(_)) => certify_only,
+                        _ => true,
+                    };
+                    if ends {
+                        stop.store(true, core::sync::atomic::Ordering::Relaxed);
                     }
-                    out
-                })
-                .ok();
-            if let (Some(&d), Some(slot)) = (degrees.first(), made.first_mut()) {
+                    *first.lock().unwrap_or_else(PoisonError::into_inner) = Some((step, work));
+                }
+                return;
+            }
+            let mut out = Vec::new();
+            for &d in lower {
+                if stop.load(core::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
                 let mut work = FillStats::default();
-                let step = attempt(d, &mut work, probe.as_deref_mut());
-                // 9 ends the search: its proof, a probe's answer, a refusal, or (certify
-                // only) its certificate
-                let ends = match &step {
-                    Ok(Step::Skip) => false,
-                    Ok(Step::Certified(_)) => certify_only,
-                    _ => true,
-                };
+                let mut copy = flags;
+                let step = attempt(d, &mut work, copy.as_mut());
+                let ends = !matches!(step, Ok(Step::Skip));
+                out.push((step, work));
                 if ends {
-                    stop.store(true, core::sync::atomic::Ordering::Relaxed);
-                }
-                *slot = Some((step, work));
-            }
-            // a worker that did not start or finish leaves its degrees to this thread
-            if let Some(out) = worker.and_then(|w| w.join().ok()) {
-                for (slot, step) in made.iter_mut().skip(1).zip(out) {
-                    *slot = Some(step);
+                    break;
                 }
             }
-        });
+            *rest.lock().unwrap_or_else(PoisonError::into_inner) = Some(out);
+        };
+        let _ = solidcore_par::run("solidcore-setback", 2, &one);
+        if let Some(slot) = made.first_mut() {
+            *slot = first.into_inner().unwrap_or_else(PoisonError::into_inner);
+        }
+        // a copy that did not finish leaves its degrees to this thread
+        if let Some(out) = rest.into_inner().unwrap_or_else(PoisonError::into_inner) {
+            for (slot, step) in made.iter_mut().skip(1).zip(out) {
+                *slot = Some(step);
+            }
+        }
     }
     let mut top: Option<(Vec<Net>, usize)> = None;
     for (i, &d) in degrees.iter().enumerate() {
@@ -1109,6 +1172,9 @@ pub(super) fn graph_gk(
         },
     ))
 }
+
+/// The highest degree [`graph_gk`] tries before 9 where it tries them one at a time.
+pub(super) const CHEAP_DEGREE: usize = 5;
 
 /// One degree's step of [`graph_gk`]'s search.
 enum Step {

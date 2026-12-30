@@ -428,7 +428,7 @@ pub(crate) fn navigate(app: &mut SolveApp, ctx: &egui::Context, entity: &EntityR
             if app.tree.picked_joints != [*id] {
                 crate::dialogs_assembly::pick_joint(app, *id, false);
             }
-            crate::browser::reveal_joints(app);
+            crate::browser::reveal_joint(app, *id);
             if let Some(bounds) = joint_bounds(app, *id) {
                 app.frame_bounds(bounds);
             }

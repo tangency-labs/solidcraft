@@ -19,7 +19,7 @@
 use cad_geom::det::DetMath;
 use std::cell::OnceCell;
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use cad_values::{Seg2, Vec2, Vec3};
 use solidcraft_doc::ModelState;
@@ -27,10 +27,9 @@ use solidcraft_geom::drawing_view::ViewFrame;
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::section::CurveAccuracy;
 use solidcraft_geom::{Aabb2, EPS, Similarity2};
-use solidcraft_kernel::api::record::brep::Brep;
 use solidcraft_kernel::hlr::{self, HlrError, Source, Visibility};
 
-use super::lines::{LineRequest, Piece, ViewLine, continues, joined_sweep, on_arc, within};
+use super::lines::{LineRequest, Piece, ViewLine, continues, flatten_paper_arc, joined_sweep, on_arc, paper_arc_fits, within};
 use super::{SectionEdges, ShownSet};
 use crate::mesh_lines::{self, Index, KeptMeshes, Placed, Scene, Stage};
 
@@ -72,6 +71,8 @@ pub(super) struct Exact {
     /// The edges of bodies drawn exact that the view draws and `hlr` doesn't, by shown body and edge:
     /// splits between two faces of one surface (#2455). The caller draws them from the mesh.
     pub split: Vec<(usize, usize)>,
+    /// Exact edges omitted under another stroke. Pick-only, in paper coordinates.
+    pub covered_edges: Vec<(usize, Source, Seg2)>,
     /// Pieces drawn by another piece, left out.
     pub covered: usize,
     /// Pieces whose visibility `hlr` couldn't tell, drawn as visible.
@@ -103,10 +104,23 @@ impl Group {
 /// when the first view that shows it asks, and lent to the views after it that treat tangent edges
 /// alike (a view hiding them leaves them out of the body, so none covers a line on it). A view of another model
 /// state prepares its own and lends nothing. A cancelled prepare leaves nothing behind.
+///
+/// Views drawn at the same time share them (#43319): a view holds the lock while it prepares or meshes,
+/// so a body is prepared once, and never while `hlr` works out its lines.
 #[derive(Default)]
 pub struct PreparedBodies {
+    /// The state they were carried to last ([`Self::carry`]), read without the lock: the window asks
+    /// while a view prepares.
+    carried_to: Option<Arc<ModelState>>,
+    bodies: Mutex<Bodies>,
+}
+
+/// What [`PreparedBodies`] keeps.
+#[derive(Default)]
+struct Bodies {
     state: Option<Arc<ModelState>>,
-    defs: Vec<hlr::Prepared>,
+    /// Shared with the views drawing from them, so a body is only added while none is.
+    defs: Arc<Vec<hlr::Prepared>>,
     /// Per body, by its index among the state's bodies and whether its views hide tangent edges: its
     /// edge flags and its optional index in `defs`, or why it can't be drawn exact.
     bodies: BTreeMap<(usize, bool), std::result::Result<Group, Fallback>>,
@@ -115,6 +129,8 @@ pub struct PreparedBodies {
     meshes: Option<(MeshesOf, Scene, Arc<Index>)>,
     /// The bodies' meshes, each kept on its own: a design change meshes only the bodies it changed.
     body_meshes: KeptMeshes,
+    /// Model-only mesh views, oldest first. Like the index, these can go under sheet pressure.
+    projections: Vec<Projection>,
     /// What `hlr` drew of scenes of these bodies, the latest last ([`FoundOf`]): a view that asks
     /// for a scene again, at another scale or in another style, draws from it.
     found: Vec<(FoundOf, Arc<hlr::Drawing>)>,
@@ -124,7 +140,7 @@ pub struct PreparedBodies {
 /// much ([`PreparedBodies::shrink`]): what is quickest to make again for the bytes it holds goes first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum KeptKind {
-    /// What finds the lines of the bodies' meshes: welding and sorting them again is quick.
+    /// The mesh index and any intervals a view kept for another style.
     Index,
     /// The bodies' meshes.
     Meshes,
@@ -142,11 +158,14 @@ impl KeptKind {
 /// Which hidden-line drawing a view asks `hlr` for: the scene's bodies in its order (each by its
 /// index among the state's bodies, the index of the body its geometry is prepared from, and where
 /// it is from that one, in bits), prepared with their tangent edges left out or not, seen along the
-/// view's axes (their bits), with `hlr`'s options (as they print). Neither the view's scale nor
+/// view's axes (their bits), with `hlr`'s options (as they print), drawing the lines of the bodies
+/// `lines_of` marks (a body drawn from the mesh only hides the others). Neither the view's scale nor
 /// what it shows of the lines comes into it.
 #[derive(Clone, PartialEq, Eq)]
 struct FoundOf {
     bodies: Vec<(usize, usize, Vec<u64>)>,
+    /// Per body of `bodies`, whether its lines were drawn: the others only hide what is behind them.
+    lines_of: Vec<bool>,
     hides: bool,
     axes: [u64; 6],
     opts: String,
@@ -157,9 +176,68 @@ struct FoundOf {
 /// tangent edges drawn or not.
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct MeshesOf {
-    pub bodies: Vec<usize>,
-    pub chord: u64,
-    pub tangent_edges: bool,
+    bodies: Arc<[MeshPlacement]>,
+    chord: u64,
+    tangent_edges: bool,
+}
+
+/// The same model can be drawn against another configuration's definitions, changing
+/// which placements share a mesh. The scene and its projected intervals must agree.
+#[derive(PartialEq, Eq)]
+struct MeshPlacement {
+    index: usize,
+    group: usize,
+    transform: [[u64; 4]; 4],
+}
+
+impl MeshesOf {
+    pub(super) fn new(shown: &ShownSet, placed: &[Placed<'_>], chord: f64, tangent_edges: bool) -> Self {
+        let bodies = shown
+            .bodies
+            .iter()
+            .zip(placed)
+            .map(|(body, p)| MeshPlacement { index: body.index, group: p.group, transform: p.transform.map(|row| row.map(f64::to_bits)) })
+            .collect();
+        Self { bodies, chord: chord.to_bits(), tangent_edges }
+    }
+}
+
+/// A mesh view is tied to one immutable model state. Its ordered bodies, sampling,
+/// orientation and all relative placements must match. Paper placement and the choice
+/// of which owners to draw take effect only after the merge.
+#[derive(PartialEq, Eq)]
+pub(super) struct ProjectionOf {
+    meshes: MeshesOf,
+    basis: [[u64; 3]; 3],
+}
+
+impl ProjectionOf {
+    pub(super) fn new(meshes: MeshesOf, basis: &cad_values::Plane) -> Self {
+        Self { meshes, basis: [basis.origin, basis.x, basis.y].map(|v| [v.x, v.y, v.z].map(f64::to_bits)) }
+    }
+}
+
+/// What the sheet still needs once the meshes and their index have gone.
+pub(super) struct Sources {
+    pub tangent: Vec<Vec<bool>>,
+    pub shared_meshes: usize,
+    pub triangles: usize,
+}
+
+pub(super) struct Projection {
+    pub of: ProjectionOf,
+    pub intervals: mesh_lines::Intervals,
+    pub sources: Arc<Sources>,
+}
+
+impl Projection {
+    fn bytes(&self) -> usize {
+        let tangent = &self.sources.tangent;
+        let rows = tangent.capacity().saturating_mul(size_of::<Vec<bool>>());
+        let bodies = std::mem::size_of_val(&*self.of.meshes.bodies).saturating_add(2 * size_of::<usize>());
+        let sources = size_of::<Sources>() + 2 * size_of::<usize>();
+        tangent.iter().map(Vec::capacity).chain([rows, bodies, sources, self.intervals.bytes()]).fold(0, usize::saturating_add)
+    }
 }
 
 impl PreparedBodies {
@@ -171,16 +249,127 @@ impl PreparedBodies {
     /// well under a count of 200,000 kept about 7.5 GB.
     pub(crate) const KEPT_BYTES: usize = 256 << 20;
 
+    fn lock(&self) -> MutexGuard<'_, Bodies> {
+        self.bodies.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn get(&mut self) -> &mut Bodies {
+        self.bodies.get_mut().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether these are, or can now become, the bodies of `state`.
+    pub(super) fn serves(&self, state: &Arc<ModelState>) -> bool {
+        self.lock().serves(state)
+    }
+
+    /// What `read` reads of the projection kept for `of`.
+    pub(super) fn projection<R>(&self, of: &ProjectionOf, read: impl FnOnce(&Projection) -> R) -> Option<R> {
+        self.lock().projection(of).map(read)
+    }
+
+    /// [`Bodies::keep_projection`].
+    pub(super) fn keep_projection(&self, view: Projection) {
+        self.lock().keep_projection(view);
+    }
+
+    /// [`Bodies::meshes`]: a view that asks while another makes them waits, and draws from the same ones.
+    pub(super) fn meshes(
+        &self,
+        state: &Arc<ModelState>,
+        of: MeshesOf,
+        make: impl FnOnce(&mut KeptMeshes) -> crate::Result<(Scene, Index)>,
+    ) -> crate::Result<(Scene, Arc<Index>)> {
+        self.lock().meshes(state, of, make)
+    }
+
+    /// [`Bodies::rest`].
+    pub fn rest(&mut self) {
+        self.get().rest();
+    }
+
+    /// [`Bodies::kept_bytes`].
+    pub(crate) fn kept_bytes(&self, kind: KeptKind) -> usize {
+        self.lock().kept_bytes(kind)
+    }
+
+    /// [`Bodies::shrink`].
+    pub(crate) fn shrink(&mut self, kind: KeptKind, most: usize) {
+        self.get().shrink(kind, most);
+    }
+
+    /// [`Bodies::retained_hlr`].
+    pub(crate) fn retained_hlr(&self) -> (usize, usize) {
+        self.lock().retained_hlr()
+    }
+
+    /// [`Bodies::carry`].
+    pub fn carry(&mut self, state: &Arc<ModelState>) {
+        self.get().carry(state);
+        self.carried_to = Some(state.clone());
+    }
+
+    /// Whether they were carried to `state` last. Never waits for a view that prepares.
+    pub(crate) fn carried_to(&self, state: &Arc<ModelState>) -> bool {
+        self.carried_to.as_ref().is_some_and(|carried| Arc::ptr_eq(carried, state))
+    }
+
+    /// Runs `f` as if a view were preparing bodies on another thread, for a test of what doesn't wait.
+    #[cfg(test)]
+    pub(crate) fn while_preparing<R>(&self, f: impl FnOnce() -> R) -> R {
+        let _held = self.lock();
+        f()
+    }
+
+    /// Whether the meshes of a view's mesh projection are kept.
+    #[cfg(test)]
+    pub fn holds_meshes(&self) -> bool {
+        self.lock().meshes.is_some()
+    }
+}
+
+impl Bodies {
     /// Whether these are, or can now become, the bodies of `state`.
     fn serves(&mut self, state: &Arc<ModelState>) -> bool {
         Arc::ptr_eq(self.state.get_or_insert_with(|| state.clone()), state)
+    }
+
+    fn projection(&self, of: &ProjectionOf) -> Option<&Projection> {
+        self.projections.iter().find(|view| view.of == *of)
+    }
+
+    /// At most four views together, also charged to the sheet's overall limit.
+    fn keep_projection(&mut self, view: Projection) {
+        const MAX_VIEWS: usize = 4;
+        const MAX_BYTES: usize = 64 << 20;
+        if view.bytes().saturating_add(MAX_VIEWS * size_of::<Projection>()) > MAX_BYTES {
+            return;
+        }
+        if self.projections.len() == MAX_VIEWS {
+            self.projections.remove(0);
+        }
+        self.projections.push(view);
+        self.trim_projections(MAX_BYTES);
+    }
+
+    fn projection_bytes(&self) -> usize {
+        let slots = self.projections.capacity().saturating_mul(size_of::<Projection>());
+        self.projections.iter().map(Projection::bytes).fold(slots, usize::saturating_add)
+    }
+
+    fn trim_projections(&mut self, most: usize) {
+        while !self.projections.is_empty() && self.projection_bytes() > most {
+            self.projections.remove(0);
+        }
+        if self.projections.is_empty() {
+            self.projections = Vec::new();
+        }
     }
 
     /// The meshes `of` asks for and what finds their lines, as `make` makes them from the bodies'
     /// meshes kept so far: the last view's when it asked for the same ones of `state`, and kept for
     /// the next view. The meshing is the same for every view of one scale, and on freeform bodies it
     /// is most of a view's work (#25781).
-    pub(super) fn meshes(
+    fn meshes(
         &mut self,
         state: &Arc<ModelState>,
         of: MeshesOf,
@@ -200,18 +389,18 @@ impl PreparedBodies {
     }
 
     /// Lets go of what only a view still to draw is worth keeping for: the meshes as a scene (each
-    /// body's stays, [`KeptMeshes`]), and the prepared bodies when they hold more than [`Self::KEPT_BYTES`]. What stays serves the next view of this model
+    /// body's stays, [`KeptMeshes`]), and the prepared bodies when they hold more than [`PreparedBodies::KEPT_BYTES`]. What stays serves the next view of this model
     /// state without preparing a body again or asking `hlr` for a scene it drew: a view whose scale
     /// or style changes, or a view added to the sheet.
-    pub fn rest(&mut self) {
-        self.rest_within(Self::KEPT_BYTES);
+    fn rest(&mut self) {
+        self.rest_within(PreparedBodies::KEPT_BYTES);
     }
 
-    /// [`PreparedBodies::rest`], keeping the prepared bodies while they hold at most `most` bytes.
+    /// [`Bodies::rest`], keeping the prepared bodies while they hold at most `most` bytes.
     fn rest_within(&mut self, most: usize) {
         self.meshes = None;
         if self.retained_body_bytes() > most {
-            self.defs = Vec::new();
+            self.defs = Arc::default();
             // Edge flags can serve projections that outlive their expensive trim data.
             let mut left = most;
             self.bodies.retain(|_, body| match body {
@@ -235,9 +424,9 @@ impl PreparedBodies {
     }
 
     /// The heap what is kept of `kind` holds once these rest.
-    pub(crate) fn kept_bytes(&self, kind: KeptKind) -> usize {
+    fn kept_bytes(&self, kind: KeptKind) -> usize {
         match kind {
-            KeptKind::Index => self.body_meshes.index.bytes(),
+            KeptKind::Index => self.body_meshes.index.bytes().saturating_add(self.projection_bytes()),
             KeptKind::Meshes => self.body_meshes.bytes(),
             KeptKind::Prepared => self.retained_body_bytes(),
             KeptKind::Found => self.found.iter().map(|(_, drawing)| found_bytes(drawing)).fold(0, usize::saturating_add),
@@ -246,10 +435,13 @@ impl PreparedBodies {
 
     /// Lets go of what is kept of `kind` until it holds at most `most` bytes: the oldest meshes,
     /// indexes and scenes first, and the prepared bodies all at once (their edge flags stay while
-    /// they fit, as [`PreparedBodies::rest`] keeps them).
-    pub(crate) fn shrink(&mut self, kind: KeptKind, most: usize) {
+    /// they fit, as [`Bodies::rest`] keeps them).
+    fn shrink(&mut self, kind: KeptKind, most: usize) {
         match kind {
-            KeptKind::Index => self.body_meshes.index.trim(most),
+            KeptKind::Index => {
+                self.body_meshes.index.trim(most.saturating_sub(self.projection_bytes()));
+                self.trim_projections(most.saturating_sub(self.body_meshes.index.bytes()));
+            }
             KeptKind::Meshes => self.body_meshes.trim(most),
             KeptKind::Prepared => self.rest_within(most),
             KeptKind::Found => {
@@ -262,18 +454,18 @@ impl PreparedBodies {
     }
 
     /// Retained HLR work, counted across the section caches as well as within each one.
-    pub(crate) fn retained_hlr(&self) -> (usize, usize) {
+    fn retained_hlr(&self) -> (usize, usize) {
         let bytes = self.retained_body_bytes();
         let lines = self.found.iter().map(|(_, drawing)| drawing.lines.len()).fold(0, usize::saturating_add);
         (bytes, lines)
     }
 
-    /// Keeps `drawing` as what `hlr` drew for `of`, within [`Self::KEPT_LINES`].
+    /// Keeps `drawing` as what `hlr` drew for `of`, within [`PreparedBodies::KEPT_LINES`].
     fn keep_found(found: &mut Vec<(FoundOf, Arc<hlr::Drawing>)>, of: FoundOf, drawing: Arc<hlr::Drawing>) {
         found.retain(|(kept, _)| *kept != of);
         found.push((of, drawing));
         let mut lines = found.iter().map(|(_, d)| d.lines.len()).fold(0usize, usize::saturating_add);
-        while lines > Self::KEPT_LINES && found.len() > 1 {
+        while lines > PreparedBodies::KEPT_LINES && found.len() > 1 {
             lines -= found.remove(0).1.lines.len();
         }
     }
@@ -284,9 +476,10 @@ impl PreparedBodies {
     /// stays prepared, or stays known as one `hlr` can't draw. A scene stays as `hlr` drew it when
     /// every body in it does. The meshes go as a scene, and so does what was prepared or meshed of
     /// bodies that changed.
-    pub fn carry(&mut self, state: &Arc<ModelState>) {
+    fn carry(&mut self, state: &Arc<ModelState>) {
         let Some(old) = self.state.clone().filter(|old| !Arc::ptr_eq(old, state)) else { return };
         self.meshes = None;
+        self.projections = Vec::new();
         self.body_meshes.only_of(state);
         let at: BTreeMap<&str, usize> = state.bodies.iter().enumerate().map(|(index, body)| (body.name.as_str(), index)).collect();
         let cell = |body: &solidcraft_doc::ModelBody| Arc::as_ptr(&body.display_identity()) as *const ();
@@ -299,7 +492,8 @@ impl PreparedBodies {
         };
         let mut defs = Vec::new();
         let mut moved: BTreeMap<usize, usize> = BTreeMap::new();
-        let mut taken: Vec<Option<hlr::Prepared>> = std::mem::take(&mut self.defs).into_iter().map(Some).collect();
+        let mut taken: Vec<Option<hlr::Prepared>> =
+            Arc::try_unwrap(std::mem::take(&mut self.defs)).unwrap_or_default().into_iter().map(Some).collect();
         self.bodies = std::mem::take(&mut self.bodies)
             .into_iter()
             .filter_map(|((index, hides), def)| {
@@ -324,7 +518,7 @@ impl PreparedBodies {
                 Some(((now, hides), def))
             })
             .collect();
-        self.defs = defs;
+        self.defs = Arc::new(defs);
         self.found = std::mem::take(&mut self.found)
             .into_iter()
             .filter_map(|(mut of, drawing)| {
@@ -334,18 +528,19 @@ impl PreparedBodies {
             .collect();
         self.state = Some(state.clone());
     }
-
-    /// Whether the meshes of a view's mesh projection are kept.
-    #[cfg(test)]
-    pub fn holds_meshes(&self) -> bool {
-        self.meshes.is_some()
-    }
 }
 
 /// What a view asks of `hlr`: every edge it can draw (the view's rule picks which are kept), no
-/// freeform faces (their bodies fall back), on the meshes' own worker cap, within `hlr`'s budgets.
+/// freeform faces (their bodies fall back), on [`hlr_workers`], within `hlr`'s budgets.
 pub(super) fn options() -> hlr::Options {
-    hlr::Options { tangent_edges: true, freeform: false, threads: mesh_lines::WORKERS, ..hlr::Options::default() }
+    hlr::Options { tangent_edges: true, freeform: false, threads: hlr_workers(), ..hlr::Options::default() }
+}
+
+/// The threads hidden lines and preparing bodies for them run on: every core the process may use
+/// ([`mesh_lines::every_core`]), at most `hlr`'s own cap. Their work is curves, rays and trims;
+/// the drawing is the same on any number of threads.
+fn hlr_workers() -> usize {
+    mesh_lines::every_core().min(hlr::MAX_THREADS)
 }
 
 /// The exact lines of the bodies `placed` holds, one per shown body of `shown` and in its order, in
@@ -359,16 +554,16 @@ pub(super) fn lines(
     request: &LineRequest,
     opts: &hlr::Options,
     edges: &Edges,
-    prepared: &mut PreparedBodies,
+    prepared: &PreparedBodies,
 ) -> Option<Exact> {
     let started = web_time::Instant::now();
     let stage = Stage::new("hidden_lines", placed.len());
     let cancel = || stage.check().is_err();
-    let mut own = PreparedBodies::default();
-    let prepared = if prepared.serves(&shown.state) { prepared } else { &mut own };
+    let own = PreparedBodies::default();
+    let prepared = if prepared.serves(&shown.state) { prepared } else { &own };
     let draw = |groups: &[std::result::Result<Group, Fallback>],
                 defs: Option<&[hlr::Prepared]>,
-                found: &mut Vec<(FoundOf, Arc<hlr::Drawing>)>,
+                prepared: &PreparedBodies,
                 made|
      -> std::result::Result<Exact, DrawError> {
         let prepare_ms = started.elapsed().as_secs_f64() * 1000.;
@@ -384,7 +579,7 @@ pub(super) fn lines(
         let boxes = || {
             boxes
                 .get_or_init(|| {
-                    solidcraft_kernel::map_on_threads(placed, mesh_lines::WORKERS, |item| view_box(item, &basis))
+                    solidcraft_kernel::map_on_threads(placed, mesh_lines::every_core(), |item| view_box(item, &basis))
                         .into_iter()
                         .map(Option::flatten)
                         .collect::<Vec<ViewBox>>()
@@ -397,6 +592,7 @@ pub(super) fn lines(
         let mut exact = Exact {
             drawn,
             split: Vec::new(),
+            covered_edges: Vec::new(),
             covered: 0,
             uncertain: 0,
             prepared: made,
@@ -419,7 +615,7 @@ pub(super) fn lines(
             placed,
             indices: &indices,
             firsts: &firsts,
-            found,
+            prepared,
             reference: &reference,
             frame,
             request,
@@ -447,15 +643,21 @@ pub(super) fn lines(
     stage.check().ok()?;
     let hides = !request.tangent_edges;
     // Try the retained model-space projections before rebuilding any evicted trim data.
-    if let Some(groups) = placed
-        .iter()
-        .enumerate()
-        .filter(|(_, item)| item.first)
-        .map(|(i, _)| prepared.bodies.get(&(shown.bodies.get(i)?.index, hides)).cloned())
-        .collect::<Option<Vec<_>>>()
-    {
-        let defs = groups.iter().all(|g| !matches!(g, Ok(Group { def: None, .. }))).then_some(prepared.defs.as_slice());
-        match draw(&groups, defs, &mut prepared.found, 0) {
+    let kept = {
+        let kept = prepared.lock();
+        let groups = placed
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| item.first)
+            .map(|(i, _)| kept.bodies.get(&(shown.bodies.get(i)?.index, hides)).cloned())
+            .collect::<Option<Vec<_>>>();
+        groups.map(|groups| {
+            let defs = groups.iter().all(|g| !matches!(g, Ok(Group { def: None, .. }))).then(|| kept.defs.clone());
+            (groups, defs)
+        })
+    };
+    if let Some((groups, defs)) = kept {
+        match draw(&groups, defs.as_ref().map(|defs| defs.as_slice()), prepared, 0) {
             Ok(exact) => {
                 stage.advance(placed.len()).ok()?;
                 return Some(exact);
@@ -465,21 +667,38 @@ pub(super) fn lines(
         }
     }
 
-    let made = prepared.defs.len();
-    let groups = prepare(
-        placed,
-        shown,
-        opts,
-        hides,
-        edges,
-        &cancel,
-        &|| {
-            let _ = stage.advance(1);
-        },
-        prepared,
-    )?;
-    let made = prepared.defs.len() - made;
-    let exact = draw(&groups, Some(&prepared.defs), &mut prepared.found, made).ok()?;
+    let prepare_in = |bodies: &mut Bodies| {
+        let before = bodies.defs.len();
+        let groups = prepare(
+            placed,
+            shown,
+            opts,
+            hides,
+            edges,
+            &cancel,
+            &|| {
+                let _ = stage.advance(1);
+            },
+            bodies,
+        )?;
+        Some((groups, bodies.defs.clone(), bodies.defs.len() - before))
+    };
+    let shared = {
+        let mut bodies = prepared.lock();
+        // Another view may have prepared them all while this one waited. While one draws from them none
+        // can be added: a view that shows other bodies prepares its own, and waits for nobody.
+        let ready = |i: usize| {
+            let body = shown.bodies.get(i).and_then(|b| bodies.bodies.get(&(b.index, hides)));
+            body.is_some_and(|body| !matches!(body, Ok(Group { def: None, .. })))
+        };
+        let complete = placed.iter().enumerate().filter(|(_, item)| item.first).all(|(i, _)| ready(i));
+        if complete || Arc::get_mut(&mut bodies.defs).is_some() { Some(prepare_in(&mut bodies)?) } else { None }
+    };
+    let (prepared, (groups, defs, made)) = match shared {
+        Some(made) => (prepared, made),
+        None => (&own, prepare_in(&mut own.lock())?),
+    };
+    let exact = draw(&groups, Some(&defs), prepared, made).ok()?;
     stage.advance(placed.len()).ok()?;
     Some(exact)
 }
@@ -499,8 +718,8 @@ struct Calls<'a> {
     /// Per placement group, the index among the state's bodies of its first body, whose geometry
     /// the group shares.
     firsts: &'a [usize],
-    /// What `hlr` drew before of scenes of these bodies, and what this view has it draw.
-    found: &'a mut Vec<(FoundOf, Arc<hlr::Drawing>)>,
+    /// Keeps what `hlr` drew before of scenes of these bodies, and what this view has it draw.
+    prepared: &'a PreparedBodies,
     /// Per shown body, whether it is a reference part.
     reference: &'a [bool],
     frame: &'a ViewFrame,
@@ -549,13 +768,16 @@ impl Calls<'_> {
             refuse(exact, |i| keep.get(i) == Some(&true));
             return Ok(());
         };
+        // Only the lines kept are drawn: the other bodies are in the scene to hide what is behind them.
+        let lines_of: Vec<bool> = shown_at.iter().map(|i| keep.get(*i) == Some(&true)).collect();
         let of = FoundOf {
             bodies,
+            lines_of: lines_of.clone(),
             hides: !self.request.tangent_edges,
             axes: [self.view.x, self.view.y].map(|v| [v.x, v.y, v.z].map(f64::to_bits)).concat().try_into().unwrap_or_default(),
             opts: format!("{:?}", self.opts),
         };
-        let kept = self.found.iter().find(|(kept, _)| *kept == of).map(|(_, drawing)| drawing.clone());
+        let kept = self.prepared.lock().found.iter().find(|(kept, _)| *kept == of).map(|(_, drawing)| drawing.clone());
         let found = match kept {
             Some(found) => found,
             None => {
@@ -570,7 +792,7 @@ impl Calls<'_> {
                     refuse(exact, |i| keep.get(i) == Some(&true));
                     return Ok(());
                 };
-                let found = match hlr::hidden_lines(defs, &scene, &self.view, self.opts, cancel) {
+                let found = match hlr::hidden_lines_of(defs, &scene, &lines_of, &self.view, self.opts, cancel) {
                     Ok(found) => Arc::new(found),
                     Err(HlrError::Cancelled) => return Err(DrawError::Cancelled),
                     Err(_) => {
@@ -582,7 +804,7 @@ impl Calls<'_> {
                 exact.projection_ms += traced + crossed;
                 exact.occlusion_ms += classified + covered;
                 exact.scenes += 1;
-                PreparedBodies::keep_found(self.found, of, found.clone());
+                Bodies::keep_found(&mut self.prepared.lock().found, of, found.clone());
                 found
             }
         };
@@ -615,6 +837,25 @@ impl Calls<'_> {
             let mut pieces = Vec::with_capacity(line.pieces.len());
             for piece in &line.pieces {
                 let Some(visibility) = shown_as(piece.visibility, piece.covered, hidden, &mut exact.covered, &mut exact.uncertain) else {
+                    // HLR drops coincident strokes. Keep their model references separate from
+                    // the painted paths, bounded per view. Never pick an end-on edge or a chord.
+                    const MAX_COVERED_EDGES: usize = 8192;
+                    if hidden
+                        && !of_reference
+                        && piece.covered
+                        // A coincident trim can be uncertain even when the cover pass has paired it.
+                        && matches!(piece.visibility, Visibility::Hidden | Visibility::Uncertain)
+                        && exact.covered_edges.len() < MAX_COVERED_EDGES
+                        && matches!(source, Source::Edge { .. })
+                    {
+                        let remaining = MAX_COVERED_EDGES - exact.covered_edges.len();
+                        for seg in covered_segments(piece).take(remaining) {
+                            let paper = self.frame.seg_to_paper(&seg.similar(&self.shift));
+                            if paper_arc_fits(&paper) {
+                                exact.covered_edges.push((i, source, paper));
+                            }
+                        }
+                    }
                     continue;
                 };
                 // An edge seen end on is a point on the lines that meet at its ends, so `hlr` gives it
@@ -635,6 +876,24 @@ impl Calls<'_> {
         }
         Ok(())
     }
+}
+
+/// HLR can split one circular edge into several rational quadratics. Keep each
+/// exact span with its edge, without flattening other conics or accepting chords.
+fn covered_segments(piece: &hlr::Piece) -> impl Iterator<Item = Seg2> {
+    let geometry = match piece.accuracy {
+        CurveAccuracy::Analytic => piece.geometry.as_slice(),
+        _ => &[],
+    };
+    geometry.iter().filter_map(move |&seg| {
+        let seg = match seg {
+            Seg2::Line { .. } if geometry.len() == 1 => seg,
+            Seg2::Arc { .. } => seg,
+            Seg2::Conic { a, apex, b, w } => circular(a, apex, b, w)?,
+            _ => return None,
+        };
+        (seg.length() > EPS).then_some(seg)
+    })
 }
 
 /// The parts of `path` (on the view's plane) inside `area`, each run end to end, and whether it was
@@ -769,14 +1028,14 @@ fn prepare(
     edges: &Edges,
     cancel: &(dyn Fn() -> bool + Sync),
     done: &(dyn Fn() + Sync),
-    prepared: &mut PreparedBodies,
+    prepared: &mut Bodies,
 ) -> Option<Vec<std::result::Result<Group, Fallback>>> {
     let firsts: Vec<(usize, &Placed)> = placed.iter().enumerate().filter(|(_, item)| item.first).collect();
     let index_of = |i: usize| shown.bodies.get(i).map(|b| (b.index, hides));
     let ready = |i| index_of(i).and_then(|index| prepared.bodies.get(&index)).filter(|body| !matches!(body, Ok(Group { def: None, .. })));
     // Classify drawn and tangent edges side by side: on a many-body assembly with cold display
     // meshes, calling `edges(item)` serially tessellates every unique body on one thread (#20484).
-    let results = solidcraft_kernel::map_on_threads(&firsts, mesh_lines::WORKERS, |(i, item)| {
+    let results = solidcraft_kernel::map_on_threads(&firsts, mesh_lines::every_core(), |(i, item)| {
         if cancel() {
             return None;
         }
@@ -807,7 +1066,7 @@ fn prepare(
             result => classified.push(result.flatten()),
         }
     }
-    // The records of the classified bodies still to prepare, in order (`None` for a mesh body),
+    // The classified bodies still to prepare, in order (`None` for a mesh body),
     // with the section's edges and the tangent edges left out.
     let wanted: Vec<_> = firsts
         .iter()
@@ -820,23 +1079,34 @@ fn prepare(
             } else {
                 Vec::new()
             };
-            Some(((!item.body.body.is_mesh()).then(|| item.body.body.record()), omit, left_out))
+            Some(((!item.body.body.is_mesh()).then_some(&item.body.body), omit, left_out))
         })
         .collect();
-    let mut made = solidcraft_kernel::map_on_threads(&wanted, mesh_lines::WORKERS, |(record, omit, left_out)| {
+    // The bodies with the most faces start first: one large body prepared last would keep the
+    // view waiting on it alone while the other workers have finished.
+    let order = mesh_lines::heaviest_first(wanted.iter().map(|(body, ..)| body.map_or(0, |b| b.face_count())));
+    let jobs: Vec<_> = order.iter().filter_map(|&k| wanted.get(k)).collect();
+    let in_order = solidcraft_kernel::map_on_threads(&jobs, hlr_workers(), |(body, omit, left_out)| {
         // A body not started by the time of a cancel is not prepared at all: the workers take
         // every queued body, and preparing one reads and copies it before the kernel looks.
         if cancel() {
             return None;
         }
-        let made = prepare_body(*record, opts, cancel, *omit, left_out);
+        let made = prepare_body(*body, opts, cancel, *omit, left_out);
         // Only a finished body moves the count; a cancelled one is told by the next check.
         if made.is_some() {
             done();
         }
         made
-    })
-    .into_iter();
+    });
+    // Back in the bodies' order.
+    let mut made: Vec<Option<Option<Made>>> = (0..wanted.len()).map(|_| None).collect();
+    for (k, result) in order.into_iter().zip(in_order) {
+        if let Some(slot) = made.get_mut(k) {
+            *slot = result;
+        }
+    }
+    let mut made = made.into_iter();
     let mut cancelled = false;
     let mut groups = Vec::with_capacity(firsts.len());
     // Groups are numbered in the order of their first bodies.
@@ -855,8 +1125,13 @@ fn prepare(
         };
         let group = match made.next().flatten() {
             Some(Some(Made::Def(def))) if def.report.edges == drawn.len() => {
-                prepared.defs.push(*def);
-                Ok(Group { def: Some(prepared.defs.len() - 1), drawn, tangent })
+                // Nothing draws from them now ([`lines`]).
+                let Some(defs) = Arc::get_mut(&mut prepared.defs) else {
+                    groups.push(Err(Fallback::Unread));
+                    continue;
+                };
+                defs.push(*def);
+                Ok(Group { def: Some(defs.len() - 1), drawn, tangent })
             }
             Some(Some(Made::Fallback(why))) => Err(why),
             Some(None) => {
@@ -885,18 +1160,18 @@ enum Made {
     Fallback(Fallback),
 }
 
-/// `record` (`None` for a mesh body) prepared for `hlr` with `opts`. `None` when cancelled.
+/// `body` (`None` for a mesh body) prepared for `hlr` with `opts`. `None` when cancelled.
 ///  `omit` is the section's edges that draw differently ([`SectionEdges`]), `left_out` the tangent
 /// edges a view hiding them leaves out.
 fn prepare_body(
-    record: Option<&Brep>,
+    body: Option<&solidcraft_kernel::Body>,
     opts: &hlr::Options,
     cancel: &(dyn Fn() -> bool + Sync),
     omit: Option<&SectionEdges>,
     left_out: &[usize],
 ) -> Option<Made> {
-    let Some(record) = record else { return Some(Made::Fallback(Fallback::MeshBody)) };
-    Some(match hlr::prepare_unless_freeform(record, opts, cancel) {
+    let Some(body) = body else { return Some(Made::Fallback(Fallback::MeshBody)) };
+    Some(match hlr::prepare_body_unless_freeform(body, opts, cancel) {
         Err(HlrError::Cancelled) => return None,
         Err(_) => Made::Fallback(Fallback::Unread),
         Ok(None) => Made::Fallback(Fallback::Unsupported),
@@ -972,26 +1247,33 @@ fn in_front(reference: &[bool], hide_model: bool, boxes: &[ViewBox], drawn: &mut
 /// (a shaft's end circle in a side view) is the line it covers ([`edge_on`], #29148); another conic (a
 /// circle seen at an angle) is cut into chords within `chord` on paper, a proven bound. Anything else
 /// is chords of its polyline, sampled, as is geometry already `chorded` by [`clipped`].
-fn on_paper(geometry: &[Seg2], accuracy: CurveAccuracy, frame: &ViewFrame, chord: f64, chorded: bool) -> (Vec<Seg2>, CurveAccuracy) {
+pub(super) fn on_paper(geometry: &[Seg2], accuracy: CurveAccuracy, frame: &ViewFrame, chord: f64, chorded: bool) -> (Vec<Seg2>, CurveAccuracy) {
     let mut path: Vec<Seg2> = Vec::with_capacity(geometry.len());
     let (mut flattened, mut proven) = (chorded, !chorded);
     for seg in geometry {
         match frame.seg_to_paper(seg) {
-            seg @ (Seg2::Line { .. } | Seg2::Arc { .. }) => joined(&mut path, seg),
-            Seg2::Conic { a, apex, b, w } => match circular(a, apex, b, w).map(|arc| vec![arc]).or_else(|| edge_on(a, apex, b, w)) {
-                Some(segs) => segs.into_iter().for_each(|seg| joined(&mut path, seg)),
-                None => {
-                    flattened = true;
-                    proven &= chords(Seg2::Conic { a, apex, b, w }, chord, 0, &mut path);
+            seg @ Seg2::Line { .. } => joined(&mut path, seg),
+            seg @ Seg2::Arc { .. } if paper_arc_fits(&seg) => joined(&mut path, seg),
+            seg @ Seg2::Arc { .. } => {
+                flattened = true;
+                proven &= flatten_paper_arc(seg, chord, &mut path);
+            }
+            Seg2::Conic { a, apex, b, w } => {
+                match circular(a, apex, b, w).filter(paper_arc_fits).map(|arc| vec![arc]).or_else(|| edge_on(a, apex, b, w)) {
+                    Some(segs) => segs.into_iter().for_each(|seg| joined(&mut path, seg)),
+                    None => {
+                        flattened = true;
+                        proven &= chords(Seg2::Conic { a, apex, b, w }, chord, 0, &mut path);
+                    }
                 }
-            },
+            }
             other => {
                 (flattened, proven) = (true, false);
                 path.extend(other.polyline(chord).windows(2).filter_map(|w| Some(Seg2::Line { a: *w.first()?, b: *w.get(1)? })));
             }
         }
     }
-    let accuracy = match (hlr::accuracy_on_paper(frame, accuracy), flattened, proven) {
+    let accuracy = match (hlr::scaled(accuracy, frame.paper_map().scale()), flattened, proven) {
         (on_paper, false, _) => on_paper,
         (CurveAccuracy::Analytic, true, true) => CurveAccuracy::Bounded { max_deviation_mm: chord },
         (CurveAccuracy::Bounded { max_deviation_mm }, true, true) => CurveAccuracy::Bounded { max_deviation_mm: max_deviation_mm + chord },
@@ -1046,22 +1328,25 @@ fn edge_on(a: Vec2, apex: Vec2, b: Vec2, w: f64) -> Option<Vec<Seg2>> {
 }
 
 /// The circular arc the conic from `a` round `apex` to `b` with weight `w` is, or `None` when it
-/// is another conic: its legs are equal, and `w` is the cosine of the angle each makes with the
-/// chord, both to 1e-9.
+/// is another conic: its legs are equal, to 1e-9 of their length, and `w` is the cosine of the
+/// angle each makes with the chord, that angle and `w`'s arccosine within 1e-9 of each other.
 fn circular(a: Vec2, apex: Vec2, b: Vec2, w: f64) -> Option<Seg2> {
     let (leg, chord) = (apex - a, b - a);
     let (length, across) = (leg.len(), chord.len());
     if !(length > 0.0 && across > 0.0 && w > 0.0 && w < 1.0) || ((b - apex).len() - length).abs() > 1e-9 * length {
         return None;
     }
-    if (leg.dot(chord) / (length * across) - w).abs() > 1e-9 {
+    // The angles themselves, not their cosines: a cosine is flat near 0, so on a conic that is nearly
+    // straight every weight near 1 matched it, and a long flat ellipse passed for an arc of a circle
+    // far off the sheet (#33502). Angles within 1e-9 have cosines within 1e-9 too.
+    let (half, turn) = (w.det_acos(), leg.perp().dot(chord));
+    if (turn.abs().det_atan2(leg.dot(chord)) - half).abs() > 1e-9 {
         return None;
     }
     // Half the turn is the angle between a leg and the chord, and the centre lies along the normal
     // to the leg at `a`, on the chord's side.
-    let half = w.det_acos();
     let radius = length / half.det_tan();
-    let side = if leg.perp().dot(chord) >= 0.0 { 1.0 } else { -1.0 };
+    let side = if turn >= 0.0 { 1.0 } else { -1.0 };
     let center = a + leg.perp() * (side * radius / length);
     let arc = Seg2::Arc { center, radius, start: (a - center).angle(), sweep: side * 2.0 * half };
     (arc.end().dist(b) <= 1e-9 * (radius + across)).then_some(arc)
@@ -1127,7 +1412,7 @@ mod tests {
         let placed = mesh_lines::placed(&s, &shown.state, |_| true, "test").unwrap();
         let ask = mesh_lines::Ask { tangent_edges: false, sources: true, tangent_joins: true };
         let edges = |item: &Placed| mesh_lines::drawn_edges(&item.body.body, &item.body.mesh(), ask);
-        let mut prepared = PreparedBodies::default();
+        let mut prepared = Bodies::default();
         assert!(prepare(&placed, &shown, &options(), true, &edges, &|| true, &|| {}, &mut prepared).is_none());
         assert!(prepared.defs.is_empty() && prepared.bodies.is_empty());
         let groups = prepare(&placed, &shown, &options(), true, &edges, &|| false, &|| {}, &mut prepared).unwrap();
@@ -1147,7 +1432,7 @@ mod tests {
         let shown = crate::drawing_view::shown(&s).unwrap();
         let placed = mesh_lines::placed(&s, &shown.state, |_| true, "test").unwrap();
         let lost = |_: &Placed| -> (Vec<bool>, Vec<bool>) { panic!("classifying lost") };
-        let mut prepared = PreparedBodies::default();
+        let mut prepared = Bodies::default();
         let groups = prepare(&placed, &shown, &options(), true, &lost, &|| false, &|| {}, &mut prepared).unwrap();
         assert!(matches!(groups.as_slice(), [Err(Fallback::Unread)]));
         assert!(prepared.defs.is_empty() && prepared.bodies.is_empty());
@@ -1172,7 +1457,7 @@ mod tests {
         let ask = mesh_lines::Ask { tangent_edges: false, sources: true, tangent_joins: true };
         let edges = |item: &Placed| mesh_lines::drawn_edges(&item.body.body, &item.body.mesh(), ask);
         let prepare_once = || {
-            let mut prepared = PreparedBodies::default();
+            let mut prepared = Bodies::default();
             prepare(&placed, &shown, &options(), false, &edges, &|| false, &|| {}, &mut prepared).unwrap();
             prepared.bodies.insert((usize::MAX, false), Err(Fallback::MeshBody));
             prepared
@@ -1217,8 +1502,8 @@ mod tests {
         let first = draw(NamedView::IsoFrontRight, "1:1", &mut prepared);
         assert_eq!((first.prepared, first.scenes), (1, 1));
         // Use a small retention budget to exercise the same eviction as a large imported body.
-        prepared.rest_within(64);
-        assert!(prepared.defs.is_empty());
+        prepared.get().rest_within(64);
+        assert!(prepared.get().defs.is_empty());
         let scaled = draw(NamedView::IsoFrontRight, "1:2", &mut prepared);
         assert_eq!((scaled.prepared, scaled.scenes), (0, 0), "scaling should do no HLR preparation or solve");
         let fresh = draw(NamedView::IsoFrontRight, "1:2", &mut PreparedBodies::default());
@@ -1229,6 +1514,48 @@ mod tests {
         let top = draw(NamedView::Top, "1:2", &mut prepared);
         assert_eq!((top.prepared, top.scenes), (1, 1));
         assert_eq!(top.drawn, draw(NamedView::Top, "1:2", &mut PreparedBodies::default()).drawn);
+    }
+
+    /// While a view draws from the prepared bodies none is added to them (#43319): a view that shows one
+    /// more prepares its own, without waiting, and draws the same lines. Once nothing draws from them
+    /// it adds the body.
+    #[test]
+    fn a_view_of_other_bodies_waits_for_no_other_view() {
+        use solidcraft_geom::drawing_view::NamedView;
+
+        let mut s = crate::Session::default();
+        for (name, x) in [("One", 0), ("Two", 50)] {
+            let p = serde_json::json!({"length": 20, "width": 20, "height": 20, "corner": [x, 0, 0], "body_name": name, "operation": "new"});
+            s.execute("solid.box", &p).unwrap();
+        }
+        let all = crate::drawing_view::shown(&s).unwrap();
+        let mut one = all.clone();
+        one.bodies.truncate(1);
+        let ask = mesh_lines::Ask { tangent_edges: false, sources: true, tangent_joins: true };
+        let edges = |item: &Placed| mesh_lines::drawn_edges(&item.body.body, &item.body.mesh(), ask);
+        let basis = NamedView::Front.basis();
+        let extents = crate::drawing_view::measure(&all, &basis).unwrap();
+        let frame = ViewFrame::new(basis, "1:1".parse().unwrap(), extents.model.center(), Vec2::ZERO).unwrap();
+        let request = LineRequest {
+            shows: extents.model,
+            hidden: true,
+            reference_hidden: false,
+            reference_hides_model: false,
+            tangent_edges: false,
+            chord_mm: super::super::CHORD_MM,
+        };
+        let draw = |shown: &ShownSet, prepared: &PreparedBodies| {
+            let placed = mesh_lines::placed(&s, &shown.state, |body| shown.bodies.len() > 1 || body.name == "One", "test").unwrap();
+            super::lines(&placed, shown, &frame, &request, &options(), &edges, prepared).unwrap()
+        };
+        let prepared = PreparedBodies::default();
+        assert_eq!(draw(&one, &prepared).prepared, 1);
+        let drawing = prepared.lock().defs.clone();
+        let beside = draw(&all, &prepared);
+        assert_eq!((beside.prepared, prepared.lock().defs.len()), (2, 1), "its own two, and the shared one stays alone");
+        assert_eq!(beside.drawn, draw(&all, &PreparedBodies::default()).drawn);
+        drop(drawing);
+        assert_eq!((draw(&all, &prepared).prepared, prepared.lock().defs.len()), (1, 2));
     }
 
     /// A view's meshes are made once for the views of one state that ask for the same ones (#25781):
@@ -1243,9 +1570,15 @@ mod tests {
             let index = mesh_lines::index(&scene, &[]).map_err(|e| crate::EngineError::BadParams { cmd: "test".into(), msg: e.to_string() })?;
             Ok((scene, index))
         };
-        let of = |chord: f64| MeshesOf { bodies: vec![0, 2], chord: chord.to_bits(), tangent_edges: true };
+        let of = |chord: f64| MeshesOf {
+            bodies: [0, 2]
+                .map(|index| MeshPlacement { index, group: index, transform: solidcraft_doc::IDENTITY.map(|row| row.map(f64::to_bits)) })
+                .into(),
+            chord: chord.to_bits(),
+            tangent_edges: true,
+        };
         let (state, other) = (Arc::new(ModelState::default()), Arc::new(ModelState::default()));
-        let mut prepared = PreparedBodies::default();
+        let mut prepared = Bodies::default();
         let first = prepared.meshes(&state, of(0.05), make).unwrap().1;
         let again = prepared.meshes(&state, of(0.05), make).unwrap().1;
         assert!(made.get() == 1 && Arc::ptr_eq(&first, &again));
@@ -1276,7 +1609,7 @@ mod tests {
         let placed = mesh_lines::placed(&s, &shown.state, |_| true, "test").unwrap();
         let ask = mesh_lines::Ask { tangent_edges: false, sources: true, tangent_joins: true };
         let edges = |item: &Placed| mesh_lines::drawn_edges(&item.body.body, &item.body.mesh(), ask);
-        let mut prepared = PreparedBodies::default();
+        let mut prepared = Bodies::default();
         let reported = AtomicUsize::new(0);
         let groups = prepare(
             &placed,
@@ -1319,6 +1652,31 @@ mod tests {
         if clockwise { (b, c + Vec2::new(5.0, 5.0), a) } else { (a, c + Vec2::new(5.0, 5.0), b) }
     }
 
+    #[test]
+    fn covered_picks_keep_both_quarters_of_a_circle_but_no_ellipse_or_sampled_path() {
+        let (a, apex, b) = quarter(false);
+        let w = FRAC_1_SQRT_2;
+        let mut piece = hlr::Piece {
+            t: [0.0, 1.0],
+            visibility: Visibility::Hidden,
+            covered: true,
+            geometry: vec![Seg2::Conic { a, apex, b, w }, Seg2::Conic { a: b, apex: Vec2::new(-4.0, 7.0), b: Vec2::new(-4.0, 2.0), w }],
+            accuracy: CurveAccuracy::Analytic,
+        };
+        let arcs: Vec<_> = covered_segments(&piece).collect();
+        assert_eq!(arcs.len(), 2);
+        assert!(arcs[0].start().dist(a) < EPS && arcs[1].end().dist(Vec2::new(-4.0, 2.0)) < EPS);
+        for arc in arcs {
+            let Seg2::Arc { center, radius, sweep, .. } = arc else { panic!("expected an analytic arc") };
+            assert!(center.dist(Vec2::new(1.0, 2.0)) < EPS && (radius - 5.0).abs() < EPS && (sweep - FRAC_PI_2).abs() < EPS);
+        }
+        piece.geometry = vec![Seg2::Conic { a, apex, b: Vec2::new(1.0, 5.0), w }];
+        assert!(covered_segments(&piece).next().is_none());
+        piece.geometry = vec![Seg2::Line { a, b }];
+        piece.accuracy = CurveAccuracy::Sampled { max_sample_deviation_mm: 0.01 };
+        assert!(covered_segments(&piece).next().is_none());
+    }
+
     /// An uncertain piece is drawn as a visible stroke and counted; a covered piece is left out and
     /// counted; a hidden piece is drawn only when hidden lines are asked for. Tested here on the
     /// pieces' values, because no body drawn exact can leave `hlr` uncertain through commands: a
@@ -1352,6 +1710,47 @@ mod tests {
         let (a, apex, b) = quarter(false);
         assert_eq!(circular(squashed(a), squashed(apex), squashed(b), FRAC_1_SQRT_2), None);
         assert_eq!(circular(a, apex, b, 0.8), None);
+    }
+
+    /// A piece of a long, flat ellipse 6 mm across, which bows 0.01 µm off its chord (the edge where a
+    /// hole meets a wall leaning by 2.5 µm, #33502), is no arc: its weight's cosine matched the legs'
+    /// to 1e-9 but not its angle, and the arc it made had a radius past the sheet's limit. It is drawn
+    /// as its chord, which the sheet takes.
+    #[test]
+    fn a_flat_piece_of_ellipse_is_no_arc_of_a_huge_circle() {
+        let (a, apex, b) = (Vec2::new(0.0, 0.0), Vec2::new(3.0, 1e-5), Vec2::new(6.0, 0.0));
+        let w = 1.0 - 1e-10;
+        let basis = solidcraft_geom::drawing_view::NamedView::Front.basis();
+        let frame = ViewFrame::new(basis, "1:1".parse().unwrap(), Vec2::ZERO, Vec2::ZERO).unwrap();
+        assert_eq!(circular(a, apex, b, w), None);
+        let (path, _) = on_paper(&[Seg2::Conic { a, apex, b, w }], CurveAccuracy::Analytic, &frame, 0.01, false);
+        assert!(solidcraft_geom::paper::check_path(&path, false).is_ok(), "{path:?}");
+        let chord = frame.seg_to_paper(&Seg2::Line { a, b });
+        assert!(path.first().is_some_and(|s| s.start().dist(chord.start()) < 1e-9), "{path:?}");
+        assert!(path.last().is_some_and(|s| s.end().dist(chord.end()) < 1e-9), "{path:?}");
+    }
+
+    /// A genuine circular arc (or circular conic) whose paper centre or radius lies past the paper
+    /// scene's coordinate limit (#34580) is drawn as chords so the sheet accepts it.
+    #[test]
+    fn a_huge_radius_arc_or_circular_conic_draws_as_chords_on_paper() {
+        let basis = solidcraft_geom::drawing_view::NamedView::Front.basis();
+        let frame = ViewFrame::new(basis, "1:1".parse().unwrap(), Vec2::ZERO, Vec2::ZERO).unwrap();
+        let r = 200_000.0;
+        let sweep = 20.0 / r;
+        let arc = Seg2::Arc { center: Vec2::new(-r, 0.0), radius: r, start: -sweep / 2.0, sweep };
+        let (path, _) = on_paper(&[arc], CurveAccuracy::Analytic, &frame, 0.01, false);
+        assert!(solidcraft_geom::paper::check_path(&path, false).is_ok(), "{path:?}");
+        assert!(path.iter().all(|s| matches!(s, Seg2::Line { .. })), "{path:?}");
+
+        let half = sweep / 2.0;
+        let a = arc.start();
+        let b = arc.end();
+        let apex = Vec2::new(r * (1.0 / half.det_cos() - 1.0), 0.0);
+        let conic = Seg2::Conic { a, apex, b, w: half.det_cos() };
+        let (cpath, _) = on_paper(&[conic], CurveAccuracy::Analytic, &frame, 0.01, false);
+        assert!(solidcraft_geom::paper::check_path(&cpath, false).is_ok(), "{cpath:?}");
+        assert!(cpath.iter().all(|s| matches!(s, Seg2::Line { .. })), "{cpath:?}");
     }
 
     /// A circle of radius 2 seen edge-on, cut into quarters 20 degrees out of phase with the view
@@ -1489,9 +1888,9 @@ mod tests {
         let ask = mesh_lines::Ask { tangent_edges: false, sources: true, tangent_joins: true };
         let edges = |item: &Placed| mesh_lines::drawn_edges(&item.body.body, &item.body.mesh(), ask);
 
-        let parallel = super::lines(&placed, &shown, &frame, &request, &options(), &edges, &mut PreparedBodies::default()).unwrap();
+        let parallel = super::lines(&placed, &shown, &frame, &request, &options(), &edges, &PreparedBodies::default()).unwrap();
         let serial_opts = hlr::Options { threads: 1, ..options() };
-        let serial = super::lines(&placed, &shown, &frame, &request, &serial_opts, &edges, &mut PreparedBodies::default()).unwrap();
+        let serial = super::lines(&placed, &shown, &frame, &request, &serial_opts, &edges, &PreparedBodies::default()).unwrap();
 
         assert_eq!(parallel.drawn.len(), 24);
         assert!(parallel.drawn.iter().all(Result::is_ok));

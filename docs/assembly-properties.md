@@ -19,6 +19,12 @@ While the window is open it follows the selection: selecting another component p
 that placement, and selecting bodies shows theirs, so two parts are compared without reopening
 it. Selecting nothing, or a face, an edge or a sketch, leaves the window as it is.
 
+With several component placements selected in the Browser the window measures them together:
+it is titled by their count, the figures are their totals, and **Placements** lists each one
+with its mass and volume. Position and Rotation are left out, being one placement's. A
+selection that holds a placement and another inside it is not measured (its bodies would count
+twice), and the window stays as it was.
+
 The same measurements are available through commands:
 
 ```json
@@ -34,6 +40,16 @@ The same measurements are available through commands:
 several instances of its parent; supply `path` (the complete list of occurrence ids from the
 root) to choose one of those placements. An ambiguous occurrence without a path returns an
 error. Both commands accept `descendants: false` to measure only directly owned bodies.
+
+`occurrence.properties` takes `with`, a list of other placements (each a path of occurrence ids
+from the root) measured together with the one asked for: `bodies` and `total` then cover them
+all, and `placements` has a row for each, the one asked for first, with its `occurrence`,
+`path`, `name`, `body_count`, `mass_g`, `volume_mm3` and `area_mm2`. A placement listed twice
+counts once; one inside another of them is refused.
+
+```json
+{"command":"occurrence.properties","params":{"occurrence":5,"with":[[8],[11]]}}
+```
 
 `occurrence.properties` also says where the instance sits, as `placement`: `in_parent` (its own
 placement in the component it is placed in) and `world` (every placement above it applied),
@@ -91,8 +107,46 @@ in world axes, in g·mm². The `total` object has:
   first × the second, so the three make a right-handed frame. Moments within 0.1% of the largest
   count as equal, as a round body's two equal moments do. Their axes are then the world axes
   nearest the plane they share.
-- `inertia_about`, only when the command has `about: [x, y, z]` (mm, world): `{point,
-  inertia_g_mm2}`, the tensor about that point in world axes.
+- `inertia_about`, only when the command has `about` (see below): the inertia about a point or an
+  axis you name.
+
+`about` takes a point or an axis:
+
+- `[x, y, z]` (mm, world), or `{"point": …}` with a vertex (`{"vertex": [x, y, z]}`) or a
+  construction point's name. The reply is `{point, inertia_g_mm2}`: the whole tensor about that
+  point, in world axes.
+- `{"axis": …}` with a straight or circular edge (`{"edge": [x, y, z]}`, a point on it), a
+  cylinder, cone or torus face (`{"face": [x, y, z]}`), `X`, `Y`, `Z`, a construction axis's name,
+  a sketch line (`{"sketch", "curve"}`) or `{"origin", "dir"}`. The reply is
+  `{axis: {origin, direction}, moment_g_mm2, radius_of_gyration_mm}`: one moment, about that
+  line, the same whichever way it points, and the distance from the line at which the whole mass
+  would have it, √(moment / mass).
+
+A 40 × 20 × 10 mm block of 10.32 g with a corner at the origin, about its bottom edge along X
+(m (20² + 10²) / 3):
+
+```json
+{"component": "Block", "about": {"axis": {"edge": [20, 0, 0]}}}
+```
+
+The reply has it in `total`, beside the other totals (left out here, and the radius is rounded):
+
+```json
+{"total": {"inertia_about": {"axis": {"origin": [0, 0, 0], "direction": [1, 0, 0]}, "moment_g_mm2": 1720.0, "radius_of_gyration_mm": 12.91}}}
+```
+
+A picked point is in world coordinates, where the design has the part; an exploded view does not
+move it. Of a part placed several times, the pick is on the placement it touches. Where two of
+them touch, `"body"` beside the pick, with the body's name as the view shows it (`Block
+(Block:2)`), says which. A sketch line or construction geometry
+of the part measured is the one of the placement measured; of any other part it is where the
+view draws it. A 3D sketch line that an older design keeps in world coordinates stays there for
+every placement. A pick that finds no edge, face or vertex, or an edge with no axis, is
+refused with the reason and gives no value. While `total.inertia_g_mm2` is null, so are the values
+in `total.inertia_about`: `inertia_g_mm2` about a point, `moment_g_mm2` and
+`radius_of_gyration_mm` about an axis. The point or the axis is still there.
+`total.inertia_omitted_bodies` names the closed bodies whose inertia is unknown. It is left out
+when there are none, as for a part that has open bodies only.
 
 The tensor is the matrix that turns an angular velocity into angular momentum. Its diagonal holds
 the moments of inertia (Ixx = ∫ (y² + z²) dm …), and the off-diagonal terms are the negated

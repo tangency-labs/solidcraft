@@ -15,16 +15,17 @@ pub enum WeldGap {
     /// that differ at an outside corner; the failure's site names the vertex.
     BeadsMeetAtVertex,
     /// A concave bead (sagitta below 0) on a face where the bound on its sagitta is not proved
-    /// to keep the arc off the face between the toe and the edge: any face but a plane and the
-    /// outside of a cylinder, a cone or a sphere
-    /// (`crate::blend::foot_blend::FootBlend::station_bound`). The failure's site names the
-    /// edge, the face and the toe.
+    /// to keep the arc off the face between the toe and the edge. It is on a plane and on the
+    /// outside of a cylinder, a cone or a sphere, and on any other face whose section turns
+    /// little enough round the toe and that does not fold back over the bead
+    /// (`crate::blend::foot_blend::FootBlend::station_bound`); not yet for a bead's face in two
+    /// halves there. The failure's site names the edge, the face and the toe.
     ConcaveNotProved,
     /// A convex bead (sagitta above 0), on a joint that is not a straight edge between two
     /// planes, on a face where the overhang bound on its sagitta is not proved to keep the
-    /// arc off the face: any face but a plane and the outside of a cylinder, a cone or a
-    /// sphere (`crate::blend::foot_blend::FootBlend::station_bound`). The failure's site
-    /// names the edge, the face and the toe.
+    /// arc off the face, as for [`WeldGap::ConcaveNotProved`]
+    /// (`crate::blend::foot_blend::FootBlend::station_bound`). The failure's site names the
+    /// edge, the face and the toe.
     ConvexNotProved,
     /// A joint that is not a straight edge between two planes for the exact planar bead
     /// (`solidcore_blend::blend::weld_bead::beads_apart`); the bead on any joint is the foot blend's
@@ -36,6 +37,11 @@ pub enum WeldGap {
     /// `crate::blend::foot_blend::FootBlend::toe_normals_clear`). The failure's site names
     /// the edge, that face and the point.
     FaceBeyondToe,
+    /// Two beads of two halves (`BeadFace::Halves`) mitred at an outside corner with different
+    /// halves on a face both lie on: each half is its own face's (the face named first takes
+    /// the first half), and the beads' faces are named in other orders, so the halves that
+    /// would meet at the mitre differ. The failure's site names the corner.
+    HalvesDifferAtCorner,
     /// A bead whose toe on one face is obtuse (its second leg at most its first times the
     /// cosine of the angle between the faces, or the other way round): the exact planar
     /// bead's surface is read through the chamfer's ball, which such legs fold. The failure's

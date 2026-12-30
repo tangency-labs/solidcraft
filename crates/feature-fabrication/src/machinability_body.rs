@@ -6,7 +6,7 @@
 //! - [`analyse`]: a body's rounds, sharp corners, undercuts and thin walls against the setups
 //!   (directions the cutter comes from).
 
-pub use crate::ops::machinability::{Corner, Gap, MAX_SETUPS, Report, Round, ThinWall, Undercut};
+pub use crate::ops::machinability::{Corner, Gap, MAX_SETUPS, Report, Round, ThinWall, Undercut, Unjudged};
 
 use solidcraft_kernel::Body;
 use solidcraft_kernel::{KernelError, Result, guard};
@@ -17,16 +17,18 @@ use solidcraft_kernel::{KernelError, Result, guard};
 /// many planar faces to compare for thin walls or gaps is not refused: the pass is skipped
 /// (`Report::thin_walls_checked` / `Report::gaps_checked` is false). A body with too many faces for
 /// the shadow test, or a face a ray cannot be tested against, is judged by orientation alone
-/// (`Report::shadows` is false), and no extra setup then clears a corner or a round.
+/// (`Report::shadows` is false), and no extra setup then clears a corner or a round. A face that is
+/// not a plane or a cylinder is not judged for reach: it is listed in `Report::unjudged`.
 ///
 /// # Errors
 /// [`KernelError::Invalid`] for a mesh body, no setups or more than [`MAX_SETUPS`], a setup with
 /// no direction, a wall or gap limit outside 0 to 10⁶ mm, or a body of more than 20000 faces;
-/// [`KernelError::Internal`] for a panic in the kernel.
+/// [`KernelError::Failed`] for a body another kernel holds that needed solidcore's record of it
+/// where none could be made; [`KernelError::Internal`] for a panic in the kernel.
 pub fn analyse(body: &Body, setups: &[[f64; 3]], min_wall: f64, max_gap: f64) -> Result<Report> {
-    body.require_brep("a machinability check")?;
-    guard("machinability", || {
-        crate::ops::machinability::analyse(body.try_record()?, setups, min_wall, max_gap)
-            .map_err(|e| KernelError::Invalid(format!("machinability: {e}")))
+    body.brep_query("a machinability check", || {
+        guard("machinability", || {
+            crate::ops::machinability::analyse(body, setups, min_wall, max_gap).map_err(|e| KernelError::Invalid(format!("machinability: {e}")))
+        })
     })
 }

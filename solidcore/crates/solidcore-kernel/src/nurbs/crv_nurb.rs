@@ -81,7 +81,7 @@ use crate::nurbs::geom::{
     vectors_angle, vectors_cos_angle, Interval, MinMaxBox, Plane, LINE_TOL,
 };
 use crate::nurbs::index::{get, get2, oob, set, set2, sx};
-use crate::nurbs::knots::{Side, MAX_DEGREE};
+use crate::nurbs::knots::{KnotVector, Side, MAX_DEGREE};
 use crate::nurbs::math::{
     combine2_pts, float_op_is_bad, CPoint, FloatOp, RealMatrix, BIGD, MAX_DERIVATIVE, MODEL_TOL,
     NOW, NOZ,
@@ -352,9 +352,12 @@ impl Curve {
     fn derivs_on(&self, u: f64, side: Side, der: usize, check: bool) -> Result<Vec<Vec3>> {
         const OP: &str = "nurbs::crv_nurb::Curve::derivs";
         const NP: usize = MAX_DEGREE + 1;
+        /// Table sizes for degrees and orders below 4 (cubics) and below 8, as the surface
+        /// derivatives size theirs (`srf_nurb`).
+        const TINY_NP: usize = 4;
+        const SMALL_NP: usize = 8;
         let pu = self.degree();
         check_short_degree(pu, OP)?;
-        let p = sx(pu, OP)?;
         let knt = self.knot_vector()?;
         let uk = self.knots();
         let m = sx(self.m(), OP)?;
@@ -387,6 +390,34 @@ impl Curve {
             });
         }
         let der = sx(der, OP)?;
+        // The tables sized to the degree and the order (every index is at most both), so a
+        // low-degree curve does not clear an 18 x 18 table per call: the same arithmetic in
+        // the same order, so the same bits.
+        if pu < TINY_NP && der < TINY_NP as isize {
+            self.derivs_span::<TINY_NP>(u, side, der, knt, uk, pw)
+        } else if pu < SMALL_NP && der < SMALL_NP as isize {
+            self.derivs_span::<SMALL_NP>(u, side, der, knt, uk, pw)
+        } else {
+            self.derivs_span::<NP>(u, side, der, knt, uk, pw)
+        }
+    }
+
+    /// The tables of [`Curve::derivs_on`] for degree and derivative order below `NP`.
+    fn derivs_span<const NP: usize>(
+        &self,
+        u: f64,
+        side: Side,
+        der: isize,
+        knt: KnotVector<'_>,
+        uk: &[f64],
+        pw: &[CPoint],
+    ) -> Result<Vec<Vec3>> {
+        const OP: &str = "nurbs::crv_nurb::Curve::derivs";
+        let pu = self.degree();
+        let p = sx(pu, OP)?;
+        if pu >= NP || der >= NP as isize {
+            return Err(oob(OP));
+        }
 
         // `left`, `right` and `dd` alias the rows of `a`, as upstream.
         let mut a = [[0.0_f64; NP]; 2];

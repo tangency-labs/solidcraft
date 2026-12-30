@@ -49,9 +49,10 @@ use crate::geom::tol::{is_zero, ScaledZero, ANG_TOL_DEG, ZONE_TOL_3D};
 use crate::kernel::Kernel;
 use crate::math::{rad_to_deg, Point3, EFF_ZERO, PI, UNDEF_DOUBLE};
 use crate::nurbs::b_spline_curve::p3::{DerivedOverrides, EdgeEnds};
-use crate::nurbs::b_spline_surface::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
+use crate::surface::cone::ConeSection;
 use crate::surface::surface::{Surface, SurfaceKind};
+use crate::topology::brep::validation::EDGE_CURVE_SPACE;
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::edgeuse::p3::{evaluate_binormal, BinormalOptions};
 use crate::topology::{
@@ -89,6 +90,18 @@ pub(super) fn curve(
     )
 }
 
+/// Whether [`ensure_curve_nurb`] needs to mutate `c` to materialize a missing NURB.
+fn needs_curve_nurb(c: &Curve, level: u8) -> bool {
+    let given = level == super::LEVEL_GIVEN;
+    match c.kind() {
+        CurveKind::Line(x) if !given => x.base().nurb.is_none(),
+        CurveKind::Ellipse(x) if !given => x.base().nurb.is_none(),
+        CurveKind::Parabola(x) => x.base().nurb.is_none(),
+        CurveKind::Hyperbola(x) => x.base().nurb.is_none(),
+        _ => false,
+    }
+}
+
 /// Materializes any missing NURB cached on `c` before [`curve_readonly_in_walk`] runs
 /// (the only mutation the virtual curve check performs).
 fn ensure_curve_nurb(k: &Kernel, c: &mut Curve, level: u8) -> Result<()> {
@@ -105,6 +118,27 @@ fn ensure_curve_nurb(k: &Kernel, c: &mut Curve, level: u8) -> Result<()> {
         }
         _ => Ok(()),
     }
+}
+
+/// [`ensure_curve_nurb`] on the curve of edge `e`, written only where a NURB is missing, so a
+/// check that builds none leaves the B-rep's write stamps as they are.
+fn give_edge_nurb(k: &Kernel, b: &mut Brep, e: EdgeId, level: u8) -> Result<()> {
+    if (b.edge(e)?.curve.as_ref()).is_some_and(|c| needs_curve_nurb(c, level)) {
+        if let Some(c) = b.edge_mut(e)?.curve.as_mut() {
+            ensure_curve_nurb(k, c, level)?;
+        }
+    }
+    Ok(())
+}
+
+/// [`give_edge_nurb`] for the UV trim of edge use `eu`.
+fn give_trim_nurb(k: &Kernel, b: &mut Brep, eu: EdgeuseId, level: u8) -> Result<()> {
+    if (b.edgeuse(eu)?.uv_trim_curve.as_ref()).is_some_and(|c| needs_curve_nurb(c, level)) {
+        if let Some(c) = b.edgeuse_mut(eu)?.uv_trim_curve.as_mut() {
+            ensure_curve_nurb(k, c, level)?;
+        }
+    }
+    Ok(())
 }
 
 /// [`curve`] within the walk `walk` over an outer curve's contained objects.
@@ -261,7 +295,61 @@ pub(crate) fn edge_ends(k: &Kernel, b: &Brep, e: EdgeId) -> Result<EdgeEnds> {
             faces_tangent_at(k, b, e, interval.max()),
         ],
         bounds_plane: bounds_plane(b, e)?,
+        section: section(k, b, e)?,
     })
+}
+
+/// The conic in which a plane and a cone of the edge `e`'s faces meet
+/// ([`crate::surface::cone::Cone::section`]), the widest where there are more such pairs. `None`
+/// without one.
+///
+/// # Errors
+///
+/// The arena lookups'.
+fn section(k: &Kernel, b: &Brep, e: EdgeId) -> Result<Option<ConeSection>> {
+    let mut faces = Vec::new();
+    for &eu in &b.edge(e)?.edgeuses {
+        if let Some(f) = eu1::face(b, eu)? {
+            faces.extend(b.face(f)?.surface.as_ref().map(Surface::kind));
+        }
+    }
+    let mut widest: Option<ConeSection> = None;
+    for cone in &faces {
+        let SurfaceKind::Cone(cone) = cone else {
+            continue;
+        };
+        for plane in &faces {
+            if let SurfaceKind::Plane(plane) = plane {
+                let at = plane.position();
+                let conic =
+                    crate::error::ignored(cone.section(k, at.origin(), at.z_axis()))?.flatten();
+                if let Some(c) = conic {
+                    if widest.is_none_or(|w| c.least_radius() > w.least_radius()) {
+                        widest = Some(c);
+                    }
+                }
+            }
+        }
+    }
+    Ok(widest)
+}
+
+/// Whether a face of the edge `e` lies on a cone, so that its curve's check may read
+/// [`EdgeEnds::section`].
+///
+/// # Errors
+///
+/// The arena lookups'.
+fn on_cone(b: &Brep, e: EdgeId) -> Result<bool> {
+    for &eu in &b.edge(e)?.edgeuses {
+        let Some(f) = eu1::face(b, eu)? else {
+            continue;
+        };
+        if let Some(SurfaceKind::Cone(_)) = b.face(f)?.surface.as_ref().map(Surface::kind) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Whether the edge bounds a planar outline, excluding an edge supported entirely
@@ -339,41 +427,215 @@ fn faces_tangent_at(k: &Kernel, b: &Brep, e: EdgeId, edge_end: f64) -> Result<bo
     Ok(faces >= 2)
 }
 
+/// Whether checking curve `c` through [`curve_readonly_in_walk`] can read the ends in
+/// [`EdgeEnds`] (`is_zero_speed_tangent_end`, WR-668): only `BSpline`, `Parabola`, and
+/// `Hyperbola` checks pass `edge_ends`, and `is_zero_speed_tangent_end` returns `false`
+/// before reading `edge_ends` unless the NURB has `n >= 2` and a start or end control
+/// point pair coincides within `EFF_ZERO * (1 + max_dimension)`.
+fn curve_may_read_edge_ends(c: &Curve) -> bool {
+    let base = match c.kind() {
+        CurveKind::BSpline(b) => b,
+        CurveKind::Parabola(p) => p.base(),
+        CurveKind::Hyperbola(h) => h.base(),
+        _ => return false,
+    };
+    let Some(nurb) = base.nurb.as_ref() else {
+        // Parabola / Hyperbola may materialize their NURB inside `ensure_curve_nurb`.
+        return matches!(c.kind(), CurveKind::Parabola(_) | CurveKind::Hyperbola(_));
+    };
+    let n = nurb.n();
+    if n < 2 {
+        return false;
+    }
+    let pw = nurb.cpts();
+    let end_coincident = |i_end: usize, i_next: usize| {
+        let (Some(&p_end), Some(&p_next)) = (pw.get(i_end), pw.get(i_next)) else {
+            return true;
+        };
+        let euclid = p_end.to_euclid();
+        let scaled_zero = EFF_ZERO * (1.0 + euclid.max_dimension());
+        let dist = crate::nurbs::geom::dist_cpt_cpt(p_end, p_next);
+        !(dist.is_finite() && scaled_zero.is_finite())
+            || crate::geom::tol::is_zero_to_tol(dist, scaled_zero)
+    };
+    end_coincident(0, 1) || end_coincident(n, n - 1)
+}
+
 /// Runs the edge's curve check through [`curve`] on the curve held by the edge.
 fn edge_curve_check(
     k: &Kernel,
     b: &mut Brep,
     cx: &mut Cx<'_>,
     e: EdgeId,
-    ends: Option<&EdgeEnds>,
+    shared_ends: &mut Option<EdgeEnds>,
 ) -> Result<bool> {
     let level = cx.rep.level;
-    let computed;
-    let ends = if let Some(ends) = ends {
-        ends
+    let needs_ends = b
+        .edge(e)?
+        .curve
+        .as_ref()
+        .is_some_and(curve_may_read_edge_ends)
+        || on_cone(b, e)?;
+    let ends = if needs_ends {
+        if shared_ends.is_none() {
+            *shared_ends = Some(edge_ends(k, b, e)?);
+        }
+        shared_ends.as_ref()
     } else {
-        computed = edge_ends(k, b, e)?;
-        &computed
+        None
     };
+    give_edge_nurb(k, b, e, level)?;
     let list = cx.rep.array.as_deref_mut();
-    let Some(c) = b.edge_mut(e)?.curve.as_mut() else {
+    let Some(c) = b.edge(e)?.curve.as_ref() else {
         return Ok(true);
     };
-    curve(
+    curve_readonly(
         k,
         c,
         list,
         level,
-        geometry_key(20001, e.index()),
+        geometry_key(EDGE_CURVE_SPACE, e.index()),
         geometry_key(20004, e.index()),
         None,
-        Some(ends),
+        ends,
     )
+}
+
+/// Read-only curve check results for one dirty edge, precomputed directly on `&Brep` by
+/// [`precompute_edges_readonly`].
+pub(super) struct EdgeCurvesPrecomputed {
+    ends: Option<EdgeEnds>,
+    edge_curve: Option<(bool, Option<AssertArray>)>,
+    trims: BTreeMap<EdgeuseId, (bool, Option<AssertArray>)>,
+}
+
+/// `c` as the walk checks it, once [`ensure_curve_nurb`] has run on it: `c` itself where that
+/// builds nothing, else an evaluation copy given the NURB, so the B-rep is not written before
+/// the walk comes to the curve (the walk builds the same NURB on the curve itself there).
+fn as_checked<'c>(k: &Kernel, c: &'c Curve, level: u8) -> Result<std::borrow::Cow<'c, Curve>> {
+    if !needs_curve_nurb(c, level) {
+        return Ok(std::borrow::Cow::Borrowed(c));
+    }
+    let mut copy = c.clone_for_evaluation()?;
+    ensure_curve_nurb(k, &mut copy, level)?;
+    Ok(std::borrow::Cow::Owned(copy))
+}
+
+/// Precomputes [`edge_ends`], 3D edge `curve_readonly`, and edgeuse UV trim `curve_readonly`
+/// for dirty edges directly on `&Brep` via [`crate::beside::work_beside`] without cloning the
+/// body or duplicating the edge validation pass. Nothing is written to `b`: a curve the walk
+/// gives a NURB is checked on a copy given the same NURB, and the walk builds it on the curve
+/// itself when it comes to it, as a walk on one thread does; each worker polls the cancel token
+/// before each edge and each use.
+pub(super) fn precompute_edges_readonly(
+    k: &mut Kernel,
+    b: &Brep,
+    edges: &[EdgeId],
+    level: u8,
+    keep_reports: bool,
+) -> Result<BTreeMap<EdgeId, Result<EdgeCurvesPrecomputed>>> {
+    if edges.len() < 4 || crate::beside::declines(k) {
+        return Ok(BTreeMap::new());
+    }
+    let dirty: Vec<EdgeId> = edges
+        .iter()
+        .copied()
+        .filter(|&e| !crate::geom::check_memo::edge_clean(k, e))
+        .collect();
+    super::precompute(k, &dirty, |wk, &e| {
+        (e, precompute_edge(wk, b, e, level, keep_reports))
+    })
+}
+
+fn precompute_edge(
+    wk: &Kernel,
+    b: &Brep,
+    e: EdgeId,
+    level: u8,
+    keep_reports: bool,
+) -> Result<EdgeCurvesPrecomputed> {
+    const OP: &str = "topology::brep::validation::assert_valid::edge";
+    wk.check_cancelled(OP)?;
+    let rec = b.edge(e)?;
+    // (only where a check below can read them, as the walk works them out)
+    let trim_reads_ends = |&eu: &EdgeuseId| {
+        b.edgeuse(eu).is_ok_and(|r| {
+            r.edge == Some(e)
+                && r.uv_trim_curve
+                    .as_ref()
+                    .is_some_and(curve_may_read_edge_ends)
+        })
+    };
+    let ends = if rec.curve.as_ref().is_some_and(curve_may_read_edge_ends)
+        || rec.edgeuses.iter().any(trim_reads_ends)
+        || on_cone(b, e)?
+    {
+        Some(edge_ends(wk, b, e)?)
+    } else {
+        None
+    };
+    let edge_curve = if let Some(c) = rec.curve.as_ref() {
+        let c = as_checked(wk, c, level)?;
+        let mut arr = keep_reports.then(AssertArray::new);
+        let ok = curve_readonly(
+            wk,
+            &c,
+            arr.as_mut(),
+            level,
+            geometry_key(EDGE_CURVE_SPACE, e.index()),
+            geometry_key(20004, e.index()),
+            None,
+            ends.as_ref(),
+        )?;
+        Some((ok, arr))
+    } else {
+        None
+    };
+    let mut trims = BTreeMap::new();
+    for &eu in &rec.edgeuses {
+        wk.check_cancelled(OP)?;
+        let use_rec = b.edgeuse(eu)?;
+        // (a use listed here whose edge is another is checked with that edge's ends, as the
+        // walk's edge use check reads them: left to it)
+        if use_rec.edge != Some(e) {
+            continue;
+        }
+        if let Some(c) = use_rec.uv_trim_curve.as_ref() {
+            let trim_surface = match eu1::face(b, eu)? {
+                Some(f) => b.face(f)?.surface.as_ref(),
+                None => None,
+            };
+            let c = as_checked(wk, c, level)?;
+            let mut arr = keep_reports.then(AssertArray::new);
+            let ok = curve_readonly(
+                wk,
+                &c,
+                arr.as_mut(),
+                level,
+                super::uv_trim_reporter(eu),
+                geometry_key(20005, eu.index()),
+                trim_surface,
+                ends.as_ref(),
+            )?;
+            trims.insert(eu, (ok, arr));
+        }
+    }
+    Ok(EdgeCurvesPrecomputed {
+        ends,
+        edge_curve,
+        trims,
+    })
 }
 
 /// `SmEdge::AssertValid(SM_NO_WALK)`.
 #[allow(clippy::too_many_lines)]
-pub(super) fn edge(k: &mut Kernel, b: &mut Brep, cx: &mut Cx<'_>, e: EdgeId) -> Result<bool> {
+pub(super) fn edge(
+    k: &mut Kernel,
+    b: &mut Brep,
+    cx: &mut Cx<'_>,
+    e: EdgeId,
+    pre: Option<Result<EdgeCurvesPrecomputed>>,
+) -> Result<bool> {
     const C: i64 = class::EDGE;
     let this = EntityRef::Edge(e);
     let mut rtn = true;
@@ -401,23 +663,31 @@ pub(super) fn edge(k: &mut Kernel, b: &mut Brep, cx: &mut Cx<'_>, e: EdgeId) -> 
     // body before are skipped ([`crate::geom::check_memo`]); the structural ones run
     let geo = !crate::geom::check_memo::edge_clean(k, e);
 
-    // Check all connected Edgeuses (precompute `edge_ends` once for the edge and all its
-    // edgeuses instead of recomputing it per edgeuse).
+    // Check all connected Edgeuses (`edge_ends` is computed lazily at most once for the edge
+    // and its edgeuses, only if a curve or UV trim can actually read it).
     let edgeuses = b.edge(e)?.edgeuses.clone();
-    let shared_ends = if geo
-        && (has_curve
-            || edgeuses
-                .iter()
-                .any(|&eu| b.edgeuse(eu).is_ok_and(|r| r.uv_trim_curve.is_some())))
-    {
-        Some(edge_ends(k, b, e)?)
-    } else {
-        None
+    // (a precomputed failure is the walk's to meet: it checks the edge itself, so the failure
+    // comes where a walk on one thread meets it, after the reports and NURBs before it)
+    let mut pre = match pre {
+        Some(Ok(p)) if geo => Some(p),
+        _ => None,
     };
+    let mut shared_ends = pre.as_mut().and_then(|p| p.ends.take());
 
     // Check Edge->Curve
     if has_curve && geo {
-        rtn &= edge_curve_check(k, b, cx, e, shared_ends.as_ref())?;
+        if let Some((ok, arr)) = pre.as_mut().and_then(|p| p.edge_curve.take()) {
+            // (the NURB the check of the curve builds, built here as the walk builds it)
+            give_edge_nurb(k, b, e, cx.rep.level)?;
+            if let (Some(dst), Some(src)) = (cx.rep.array.as_deref_mut(), arr) {
+                for report in src.reports() {
+                    dst.add_unique_delete_duplicate(report.clone());
+                }
+            }
+            rtn &= ok;
+        } else {
+            rtn &= edge_curve_check(k, b, cx, e, &mut shared_ends)?;
+        }
     }
 
     // 3: Edges must have uses
@@ -428,7 +698,17 @@ pub(super) fn edge(k: &mut Kernel, b: &mut Brep, cx: &mut Cx<'_>, e: EdgeId) -> 
     // B-rep is unwritten (see [`Binormals`])
     let mut binormals = Binormals::default();
     for &eu in &edgeuses {
-        rtn &= edgeuse(k, b, cx, eu, &mut binormals, Some(e), shared_ends.as_ref())?;
+        let trim_pre = pre.as_mut().and_then(|p| p.trims.remove(&eu));
+        rtn &= edgeuse(
+            k,
+            b,
+            cx,
+            eu,
+            &mut binormals,
+            Some(e),
+            &mut shared_ends,
+            trim_pre,
+        )?;
     }
 
     let edge_tol = tedge::tolerance(b, e)?;
@@ -474,7 +754,10 @@ pub(super) fn edge(k: &mut Kernel, b: &mut Brep, cx: &mut Cx<'_>, e: EdgeId) -> 
     rtn &= cx
         .rep
         .this_bool(b, C, this, 15, !need || num_verts == 1 || num_verts == 2)?;
-    if (num_verts == 1 || num_verts == 2) && has_curve {
+    // not upstream: with the edge's other geometric tests, these two are skipped where they
+    // passed on a body before. Those tests can raise the tolerances of a body that lacks its
+    // trims, so without them a gap that passed the first check of a body failed its second.
+    if (num_verts == 1 || num_verts == 2) && has_curve && geo {
         if let Some(start) = tedge::start_vertex(b, e)? {
             let (vtx_pt, vtx_tol) = (b.vertex(start)?.point, b.vertex(start)?.tolerance);
             let edge_pt = edge_point(k, b, e, interval.min())?;
@@ -497,7 +780,8 @@ pub(super) fn edge(k: &mut Kernel, b: &mut Brep, cx: &mut Cx<'_>, e: EdgeId) -> 
 
     // radial ordering of the faceuses round a manifold or spine edge
     if tedge::is_manifold(b, e)? || tedge::is_spine(b, e)? {
-        let geo = geo || !radial_faces_clean(k, b, e)?;
+        let geo = geo
+            || !(crate::geom::check_memo::radial_order_apart(k, e) || radial_faces_clean(k, b, e)?);
         rtn &= radial_order(k, b, cx, e, &vertices, &mut binormals, geo)?;
     }
 
@@ -663,7 +947,8 @@ pub(super) fn radial_order_alone(
 /// binormals of `e`'s uses read `e`'s curve, the uses' trims and the faces' surfaces (`e`'s
 /// digest), and where two of them tie, the step into the faces certified past their contact
 /// band ([`super::tangent_sections`]) reads the faces' other boundaries, their edges' curves,
-/// intervals and tolerances and their vertices (the faces' digests). A use without a face
+/// intervals and tolerances and their vertices (the faces' digests). Where none tie, `e`'s
+/// digest is enough ([`crate::geom::check_memo::radial_order_apart`]). A use without a face
 /// counts as not clean.
 fn radial_faces_clean(k: &Kernel, b: &Brep, e: EdgeId) -> Result<bool> {
     for &eu in &b.edge(e)?.edgeuses {
@@ -677,8 +962,8 @@ fn radial_faces_clean(k: &Kernel, b: &Brep, e: EdgeId) -> Result<bool> {
 
 /// The radial edge-use walk of `SmEdge::AssertValid` (tests 8-11). (not upstream) Without
 /// `geo` the walk runs and tests 8 and 11 with it, and the angle tests 9 and 10, which
-/// passed on the same neighbourhood before ([`radial_faces_clean`]), are skipped with the
-/// binormals they read.
+/// passed on the same neighbourhood before ([`radial_faces_clean`],
+/// [`crate::geom::check_memo::radial_order_apart`]), are skipped with the binormals they read.
 fn radial_order(
     k: &mut Kernel,
     b: &mut Brep,
@@ -860,6 +1145,10 @@ fn radial_order(
         target = super::super::required(eu1::mate(b, radial)?)?;
         radial = super::super::required(eu1::radial(b, target)?)?;
     }
+    // (not upstream) no face was stepped into, so the angles came of the binormals alone
+    if geo && !step_off {
+        crate::geom::check_memo::note_radial_order_apart(k, e);
+    }
     Ok(rtn)
 }
 
@@ -892,6 +1181,11 @@ fn sampled_edge13_passes_on_net(
             None => tol::zone_tol_3d(k, SmallTopoType::NormalSize),
         };
         let xsect_tol_3d = tol::xsect_tol_3d_from_zones(k, edge_zone, face_zone);
+        if let Some(&upper) = net_gaps.sampled_edge_face.get(&eu) {
+            if upper <= xsect_tol_3d {
+                continue;
+            }
+        }
         let cached = b.edgeuse(eu)?.max_edge_face_gap;
         if cached.is_init() {
             if cached.gap_3d > xsect_tol_3d {
@@ -991,6 +1285,69 @@ fn in_wire_shell(
     }))
 }
 
+/// 5-segment polyline length of `trim` lifted onto `surface` over `interval`: matches
+/// `CrvOnSurf::new(trim.clone_for_evaluation(), s.clone_for_evaluation(), None, 0)` +
+/// `approximate_length(k, &on_surface, interval, 5, false)` bit-for-bit without cloning
+/// `trim` or `surface` or allocating a `CrvOnSurf`.
+fn uv_trim_approx_length_on_surface(
+    k: &Kernel,
+    trim: &Curve,
+    surface: &Surface,
+    interval: &Extent1d,
+) -> Result<f64> {
+    let leaf_trim = matches!(
+        trim.kind(),
+        CurveKind::BSpline(_)
+            | CurveKind::Line(_)
+            | CurveKind::Ellipse(_)
+            | CurveKind::Parabola(_)
+            | CurveKind::Hyperbola(_)
+    );
+    if !leaf_trim {
+        Surface::check_curve_evaluation_copy_depth(trim, 1)?;
+    }
+    let leaf_surface = matches!(
+        surface.kind(),
+        SurfaceKind::BSpline(_)
+            | SurfaceKind::Plane(_)
+            | SurfaceKind::Cone(_)
+            | SurfaceKind::Sphere(_)
+            | SurfaceKind::Torus(_)
+    );
+    if !leaf_surface {
+        surface.check_evaluation_copy_depth(1)?;
+    }
+    let eval_point = |t: f64| -> Result<Option<Point3>> {
+        let p = match trim.evaluate_point(k, t) {
+            Ok(p) => p,
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => return Ok(None),
+        };
+        match surface.evaluate_point(k, crate::geom::vector2d::Point2::new(p.x, p.y)) {
+            Ok(pt) => Ok(Some(pt)),
+            Err(e) if e.is_unported_or_cancelled() => Err(e),
+            Err(_) => Ok(None),
+        }
+    };
+    let Some(mut last) = eval_point(interval.min())? else {
+        return Ok(UNDEF_DOUBLE);
+    };
+    let mut length = 0.0;
+    for ii in 1..=5_usize {
+        let param = if ii < 5 {
+            interval.evaluate(ii as f64 / 5.0)
+        } else {
+            interval.max()
+        };
+        let Some(curr) = eval_point(param)? else {
+            return Ok(UNDEF_DOUBLE);
+        };
+        length += curr.distance(last);
+        last = curr;
+    }
+    Ok(length)
+}
+
 /// The UV trim checks of `SmEdgeuse::AssertValid` (tests 11, 6, 7, 25, 26) for an edge
 /// use holding a UV trim curve.
 fn uv_trim_checks(
@@ -1005,8 +1362,15 @@ fn uv_trim_checks(
     let mut rtn = true;
     let need = cx.rep.need(0);
 
-    // get connected surface and its closed/open state in U and V directions
+    // get connected surface and its closed/open state in U and V directions (cached per face)
     let face = eu1::face(b, eu)?;
+    let (domain, closed_u, closed_v) = match face {
+        Some(f) => cx
+            .face_surfaces
+            .get_or_compute(k, b, f)?
+            .unwrap_or_else(|| (Extent2d::new(), false, false)),
+        None => (Extent2d::new(), false, false),
+    };
     let e = b.edgeuse(eu)?.edge;
     let trim = super::super::required(b.edgeuse(eu)?.uv_trim_curve.as_ref())?;
     let uv_ivl = trim.natural_interval();
@@ -1022,13 +1386,6 @@ fn uv_trim_checks(
         Some(f) => b.face(f)?.surface.as_ref(),
         None => None,
     };
-    let mut domain = Extent2d::new();
-    let (mut closed_u, mut closed_v) = (false, false);
-    if let Some(s) = surface {
-        domain = s.natural_uv_domain_with_nurb(k)?;
-        closed_u = s.is_closed(k, &domain, SurfParamType::U, None, false)?.0;
-        closed_v = s.is_closed(k, &domain, SurfParamType::V, None, false)?.0;
-    }
     let tol_3d = match (e, face) {
         (Some(e), _) => b.edge(e)?.tolerance,
         (None, Some(f)) => b.face(f)?.tolerance,
@@ -1047,7 +1404,7 @@ fn uv_trim_checks(
         // procedural supports or evaluating S.
         let certified_ok = if k.memoize_curve_caches {
             if let Some(bound) = crate::heal::gap::certified_net_bound(k, s) {
-                let dom = s.natural_uv_domain_with_nurb(k)?;
+                let dom = domain;
                 let mut pts = [Point3::UNDEF; 6];
                 let mut valid = true;
                 for (ii, slot) in pts.iter_mut().enumerate() {
@@ -1117,15 +1474,7 @@ fn uv_trim_checks(
             // 11: UVTrimCurve cannot have zero length
             rtn &= cx.rep.this_value(b, C, this, 11, true, tol_3d, || tol_3d)?;
         } else {
-            let on_surface = crate::curve::crv_on_surf::CrvOnSurf::new(
-                k,
-                trim.clone_for_evaluation()?,
-                s.clone_for_evaluation()?,
-                None,
-                0,
-            )?;
-            let length =
-                crate::curve::curve::p2::approximate_length(k, &on_surface, &edge_ivl, 5, false)?.0;
+            let length = uv_trim_approx_length_on_surface(k, trim, s, &edge_ivl)?;
             // 11: UVTrimCurve cannot have zero length
             let ok = !need || length >= tol_3d;
             rtn &= cx.rep.this_value(b, C, this, 11, ok, tol_3d, || length)?;
@@ -1173,7 +1522,8 @@ fn edgeuse(
     eu: EdgeuseId,
     binormals: &mut Binormals,
     parent_edge: Option<EdgeId>,
-    parent_ends: Option<&EdgeEnds>,
+    parent_ends: &mut Option<EdgeEnds>,
+    trim_pre: Option<(bool, Option<AssertArray>)>,
 ) -> Result<bool> {
     const C: i64 = class::EDGEUSE;
     let this = EntityRef::Edgeuse(eu);
@@ -1334,21 +1684,31 @@ fn edgeuse(
                     let target = binormals.eval(k, b, eu, t)?;
                     let radial_eval = binormals.eval(k, b, r, t)?;
 
-                    // tangent sector orientation consistency (no new UV trim curves)
-                    let tangent_sector = crate::topology::edgeuse::p2::is_tangent_sector(
-                        k, b, eu, 5.0, false, false,
-                    )?;
-
-                    // 9: in a TangentSector both Faceuse Normals point the same way
                     let dot = target.face_normal.dot(radial_eval.face_normal);
-                    let ok = !need || !tangent_sector || dot > -EFF_ZERO;
-                    rtn &= cx.rep.this_value(b, C, this, 9, ok, EFF_ZERO, || dot)?;
-
-                    // 10: in a nonTangentSector both Faceuse Normals point into the sector
                     let triple = target
                         .binormal
                         .cross(radial_eval.binormal)
                         .dot(target.face_normal.cross(radial_eval.face_normal));
+
+                    // When both test 9 (`dot > -EFF_ZERO`) and test 10 (`triple < EFF_ZERO`)
+                    // pass unconditionally, `tangent_sector` cannot change either verdict
+                    // (skipping the 2..10 extra `evaluate_binormal` calls in `is_tangent_sector`
+                    // under `memoize_curve_caches`, which never creates trims with ok_to_make=false).
+                    let both_pass = !need || (dot > -EFF_ZERO && triple < EFF_ZERO);
+                    let tangent_sector = if k.memoize_curve_caches && both_pass {
+                        false
+                    } else {
+                        // tangent sector orientation consistency (no new UV trim curves)
+                        crate::topology::edgeuse::p2::is_tangent_sector(
+                            k, b, eu, 5.0, false, false,
+                        )?
+                    };
+
+                    // 9: in a TangentSector both Faceuse Normals point the same way
+                    let ok = !need || !tangent_sector || dot > -EFF_ZERO;
+                    rtn &= cx.rep.this_value(b, C, this, 9, ok, EFF_ZERO, || dot)?;
+
+                    // 10: in a nonTangentSector both Faceuse Normals point into the sector
                     let ok = !need || tangent_sector || triple < EFF_ZERO;
                     rtn &= cx.rep.this_value(b, C, this, 10, ok, EFF_ZERO, || triple)?;
 
@@ -1363,42 +1723,65 @@ fn edgeuse(
 
     // when Edgeuse has a UVTrimCurve - Check that it's valid
     if has_trim && geo {
-        let level = cx.rep.level;
-        // Ensure any missing NURB on the trim curve first so the check itself borrows
-        // both the curve and the face's surface immutably without cloning the surface.
-        if let Some(c) = b.edgeuse_mut(eu)?.uv_trim_curve.as_mut() {
-            ensure_curve_nurb(k, c, level)?;
-        }
-        // not upstream (WR-560): the trim is measured on its face's surface
-        // (`GetEdgeuse()->GetFace()->GetSurface()`)
-        let trim_surface = match eu1::face(b, eu)? {
-            Some(f) => b.face(f)?.surface.as_ref(),
-            None => None,
-        };
-        // not upstream (WR-668): the trim's edge (`GetEdgeuse()->GetEdge()`)
-        let eu_edge = eu1::edge(b, eu)?;
-        let computed_ends = match eu_edge {
-            Some(e) if parent_edge == Some(e) && parent_ends.is_some() => None,
-            Some(e) => Some(edge_ends(k, b, e)?),
-            None => None,
-        };
-        let ends = match eu_edge {
-            Some(e) if parent_edge == Some(e) && parent_ends.is_some() => parent_ends,
-            Some(_) => computed_ends.as_ref(),
-            None => None,
-        };
-        let list = cx.rep.array.as_deref_mut();
-        if let Some(c) = b.edgeuse(eu)?.uv_trim_curve.as_ref() {
-            rtn &= curve_readonly(
-                k,
-                c,
-                list,
-                level,
-                super::uv_trim_reporter(eu),
-                geometry_key(20005, eu.index()),
-                trim_surface,
-                ends,
-            )?;
+        if let Some((ok, arr)) = trim_pre {
+            // (the NURB the check of the trim builds, built here as the walk builds it)
+            give_trim_nurb(k, b, eu, cx.rep.level)?;
+            if let (Some(dst), Some(src)) = (cx.rep.array.as_deref_mut(), arr) {
+                for report in src.reports() {
+                    dst.add_unique_delete_duplicate(report.clone());
+                }
+            }
+            rtn &= ok;
+        } else {
+            let level = cx.rep.level;
+            // Ensure any missing NURB on the trim curve first (only taking a mutable borrow
+            // when a NURB must be materialized so read-only checks do not bump write stamps),
+            // then borrow both the curve and the face's surface immutably without cloning.
+            give_trim_nurb(k, b, eu, level)?;
+            // not upstream (WR-668): compute `edge_ends` lazily only when this trim can read it.
+            let needs_ends = b
+                .edgeuse(eu)?
+                .uv_trim_curve
+                .as_ref()
+                .is_some_and(curve_may_read_edge_ends);
+            let eu_edge = match eu1::edge(b, eu)? {
+                Some(e) if needs_ends || on_cone(b, e)? => Some(e),
+                _ => None,
+            };
+            let computed_ends = match eu_edge {
+                Some(e) if parent_edge == Some(e) => {
+                    if parent_ends.is_none() {
+                        *parent_ends = Some(edge_ends(k, b, e)?);
+                    }
+                    None
+                }
+                Some(e) => Some(edge_ends(k, b, e)?),
+                None => None,
+            };
+            let ends = match eu_edge {
+                Some(e) if parent_edge == Some(e) => parent_ends.as_ref(),
+                Some(_) => computed_ends.as_ref(),
+                None => None,
+            };
+            // not upstream (WR-560): the trim is measured on its face's surface
+            // (`GetEdgeuse()->GetFace()->GetSurface()`)
+            let trim_surface = match eu1::face(b, eu)? {
+                Some(f) => b.face(f)?.surface.as_ref(),
+                None => None,
+            };
+            let list = cx.rep.array.as_deref_mut();
+            if let Some(c) = b.edgeuse(eu)?.uv_trim_curve.as_ref() {
+                rtn &= curve_readonly(
+                    k,
+                    c,
+                    list,
+                    level,
+                    super::uv_trim_reporter(eu),
+                    geometry_key(20005, eu.index()),
+                    trim_surface,
+                    ends,
+                )?;
+            }
         }
     }
 
@@ -1479,6 +1862,127 @@ mod tests {
         let cut = boolean_difference(&mut k, block, pin).unwrap();
         let (tangent, _) = tangent_edges(&k, &cut);
         assert!(tangent >= 1, "{tangent}");
+    }
+
+    /// The edges' curve checks worked out beside each other write nothing to the B-rep: a line
+    /// the walk gives a NURB is checked on a copy, so a walk stopped (by a failure or a cancel)
+    /// before a later edge leaves that edge as a walk on one thread leaves it; and a cancelled
+    /// precompute stops with nothing written (F13, F30, F58).
+    #[test]
+    fn edge_precompute_writes_nothing_to_the_brep() {
+        let mut k = Kernel::default();
+        if crate::beside::declines(&k) {
+            return;
+        }
+        let b = create_box(&mut k, Point3::ZERO, 10.0, 20.0, 30.0).unwrap();
+        let edges = b.edge_list().to_vec();
+        let lacking = |b: &Brep| {
+            edges
+                .iter()
+                .filter(|&&e| {
+                    b.edge(e).unwrap().curve.as_ref().is_some_and(
+                        |c| matches!(c.kind(), CurveKind::Line(x) if x.base().nurb.is_none()),
+                    )
+                })
+                .count()
+        };
+        let before = (b.write_stamps(), lacking(&b));
+        let made = precompute_edges_readonly(&mut k, &b, &edges, 2, true).unwrap();
+        assert_eq!((b.write_stamps(), lacking(&b)), before);
+        drop(made);
+        let token = crate::kernel::CancelToken::new();
+        token.cancel();
+        k.cancel = Some(token);
+        // (the kept pool may be busy with another test's call: then nothing is worked out)
+        match precompute_edges_readonly(&mut k, &b, &edges, 2, true) {
+            Err(err) => assert!(err.is_cancelled(), "{err:?}"),
+            Ok(made) => assert!(made.is_empty(), "{} edges worked out", made.len()),
+        }
+        assert_eq!((b.write_stamps(), lacking(&b)), before);
+    }
+
+    /// [`edge`] of edge `e` on a copy of `b` at level 2 with `pre` precomputed: its result and
+    /// its reports, as text.
+    fn edge_checked(
+        k: &mut Kernel,
+        b: &Brep,
+        e: EdgeId,
+        pre: Option<Result<EdgeCurvesPrecomputed>>,
+    ) -> (String, Vec<String>) {
+        let mut b = b.clone_standing_for_self().unwrap();
+        let keys = |x: EntityRef| {
+            crate::topology::owner_identity_of(crate::topology::NamingScheme::Notify, None, x)
+        };
+        let index = base::Index::new(&b);
+        let given = BTreeSet::new();
+        let mut reports = AssertArray::new();
+        let got = {
+            let mut cx = Cx {
+                rep: super::super::Rep {
+                    array: Some(&mut reports),
+                    level: 2,
+                    stitched: false,
+                },
+                keys: &keys,
+                given: &given,
+                index,
+                edge_sets: EdgeSets::default(),
+                net_gaps: super::super::NetGapCache::default(),
+                face_surfaces: super::super::FaceSurfaceCache::default(),
+            };
+            format!("{:?}", edge(k, &mut b, &mut cx, e, pre))
+        };
+        let lines = reports.reports().iter().map(|r| format!("{r:?}")).collect();
+        (got, lines)
+    }
+
+    /// An edge whose precomputed check failed is checked by the walk itself (F14): the same
+    /// result and reports as with nothing precomputed, not the failure ahead of the reports a
+    /// walk on one thread writes before it.
+    #[test]
+    fn a_precomputed_edge_failure_is_left_to_the_walk() {
+        let mut k = Kernel::default();
+        let b = create_box(&mut k, Point3::ZERO, 10.0, 20.0, 30.0).unwrap();
+        for &e in b.edge_list() {
+            let want = edge_checked(&mut k, &b, e, None);
+            let failed = Err(crate::SolidError::invalid_input(
+                "test",
+                "a trim check failed",
+            ));
+            assert_eq!(edge_checked(&mut k, &b, e, Some(failed)), want, "{e:?}");
+        }
+    }
+
+    /// A use listed under an edge but linked to another edge is not precomputed with the
+    /// listing edge's ends (F31, F95): the walk's edge use check reads the ends of the use's own
+    /// edge, so that trim is left to it; the edge's own uses are precomputed.
+    #[test]
+    fn a_foreign_use_is_left_to_the_walk() {
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Point3::ZERO, 10.0, 20.0, 30.0).unwrap();
+        let edges = b.edge_list().to_vec();
+        let owned = |b: &Brep, e: EdgeId| -> Vec<EdgeuseId> {
+            b.edge(e)
+                .unwrap()
+                .edgeuses
+                .iter()
+                .copied()
+                .filter(|&eu| b.edgeuse(eu).unwrap().uv_trim_curve.is_some())
+                .collect()
+        };
+        let a = edges[0];
+        let foreign = edges[1..]
+            .iter()
+            .find_map(|&e| owned(&b, e).first().copied())
+            .expect("a use holding its trim");
+        let own = owned(&b, a);
+        assert!(!own.is_empty());
+        b.edge_mut(a).unwrap().edgeuses.push(foreign);
+        let pre = precompute_edge(&k, &b, a, 2, true).unwrap();
+        assert!(!pre.trims.contains_key(&foreign));
+        for eu in own {
+            assert!(pre.trims.contains_key(&eu), "{eu:?}");
+        }
     }
 
     /// The bodies of [`kept_binormals_are_the_evaluated_ones`]: a box, a cylinder, a box

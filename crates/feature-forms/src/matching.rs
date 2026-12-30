@@ -235,7 +235,7 @@ pub fn quadratic_extension(cage: &Cage) -> Result<Cage> {
     let start = out.points.len();
     for ((&v, &a), &b) in ring.iter().zip(&inner).zip(&second) {
         out.points.push(
-            solidcraft_geom::form_services::form_match::quadratic_extension(cage.point(v)?, cage.point(a)?, cage.point(b)?)
+            solidcraft_kernel::form_services::form_match::quadratic_extension(cage.point(v)?, cage.point(a)?, cage.point(b)?)
                 .map_err(|e| bad(&e.to_string()))?,
         );
     }
@@ -311,13 +311,7 @@ fn jets_in_patches(patches: &[solidcraft_geom::bspline::NurbsSurface], stations:
     let surfaces: Vec<_> = patches.iter().map(solidcraft_geom::tess::nurbs_surface).collect();
     stations
         .iter()
-        .map(|s| {
-            surfaces
-                .get(s.root)
-                .and_then(|surface| surface.jet(s.uv[0], s.uv[1]))
-                .map(SurfaceJet::from_kernel)
-                .ok_or_else(|| bad("Match has no analytic boundary jet"))
-        })
+        .map(|s| surfaces.get(s.root).and_then(|surface| surface.jet(s.uv[0], s.uv[1])).ok_or_else(|| bad("Match has no analytic boundary jet")))
         .collect()
 }
 fn nearby(domain: Domain<'_>, ring: &[usize], order: usize) -> Result<Vec<usize>> {
@@ -361,7 +355,7 @@ fn score(r: &Report, c: &Config) -> f64 {
     score.sqrt()
 }
 fn closest(point: Vec3, station: &Station, at: impl Fn(f64) -> Result<Target>) -> Result<Target> {
-    solidcraft_geom::form_services::form_match::closest(point, station.interval, at, |target| target.point)
+    solidcraft_kernel::form_services::form_match::closest(point, station.interval, at, |target| target.point)
 }
 struct CheckContext<'a, F> {
     stations: &'a [Station],
@@ -376,13 +370,13 @@ fn measure<F: Fn(f64) -> Result<Target>>(jets: &[SurfaceJet], check: &CheckConte
     let mut out = Report { position_mm: 0.0, tangent_deg: 0.0, curvature_relative: 0.0, iterations, controls: check.controls };
     for ((jet, original_target), station) in jets.iter().zip(check.targets).zip(check.stations) {
         let target = if station.vertex
-            || solidcraft_geom::form_services::form_match::retain_station(jet.point, original_target.point, config.tolerances.position_mm)
+            || solidcraft_kernel::form_services::form_match::retain_station(jet.point, original_target.point, config.tolerances.position_mm)
         {
             *original_target
         } else {
             closest(jet.point, station, check.at)?
         };
-        let convert = |j: &SurfaceJet| solidcraft_geom::form_services::form_match::Jet {
+        let convert = |j: &SurfaceJet| solidcraft_kernel::form_services::form_match::Jet {
             point: j.point,
             du: j.du,
             dv: j.dv,
@@ -390,15 +384,16 @@ fn measure<F: Fn(f64) -> Result<Target>>(jets: &[SurfaceJet], check: &CheckConte
             duv: j.duv,
             dvv: j.dvv,
         };
-        let target = solidcraft_geom::form_services::form_match::Target {
+        let target = solidcraft_kernel::form_services::form_match::Target {
             corner: target.corner,
             point: target.point,
             tangent: target.tangent,
             normal: target.normal,
             support: convert(&target.support),
         };
-        let [position, tangent, curvature] = solidcraft_geom::form_services::form_match::residual(convert(jet), target, config.order, check.diagonal)
-            .map_err(|e| bad(&e.to_string()))?;
+        let [position, tangent, curvature] =
+            solidcraft_kernel::form_services::form_match::residual(convert(jet), target, config.order, check.diagonal)
+                .map_err(|e| bad(&e.to_string()))?;
         out.position_mm = out.position_mm.max(position);
         out.tangent_deg = out.tangent_deg.max(tangent);
         out.curvature_relative = out.curvature_relative.max(curvature);

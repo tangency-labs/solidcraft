@@ -141,7 +141,7 @@ fn fresh_frame(h: &mut crate::scenario::Harness) -> (Vec<egui::epaint::ClippedSh
         });
         for (id, delta) in out.textures_delta.set.iter().flat_map(|(id, deltas)| deltas.iter().map(move |d| (id, d))) {
             let egui::ImageData::Color(image) = &delta.image;
-            let mut colours: Vec<[u8; 4]> = image.pixels.iter().filter(|p| p.a() == 255).map(|p| p.to_array()).collect();
+            let mut colours: Vec<[u8; 4]> = image.pixels().iter().filter(|p| p.a() == 255).map(|p| p.to_array()).collect();
             colours.sort_unstable();
             colours.dedup();
             textures.insert(*id, colours);
@@ -350,6 +350,8 @@ fn a_failed_features_tooltip_shows_its_whole_error_in_the_error_colour_wherever_
     let fillet = h.app.session.doc.find_feature("Fillet1").unwrap().id;
     let tip = crate::timeline::feature_tip(&h.app, fillet).unwrap();
     let error = tip.error.clone().unwrap();
+    // The mark's tooltip names the type as the History's does, not `FilletFeature` (#9076).
+    assert_eq!(tip.head, "Fillet1  (Fillet)");
     // Copy Error Message still copies it as plain text.
     assert_eq!(crate::timeline::feature_message(&h.app, fillet).unwrap(), format!("{}\n{error}", tip.head));
     let red = solidcraft_theme::Tokens::get().error;
@@ -378,6 +380,30 @@ fn a_failed_features_tooltip_shows_its_whole_error_in_the_error_colour_wherever_
     }
 }
 
+/// The 2D History's tooltip names a feature's type in words and in the user's language, as the
+/// other Histories do, not `FilletFeature` (#9076).
+#[test]
+fn the_2d_historys_tooltip_names_the_type_as_the_user_reads_it() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.session.run_script(&solidcraft_engine::sample::script()).unwrap();
+    h.app.preferences.timeline_2d = true;
+    h.settle();
+    h.step(&json!({"move": {"handle": "timeline_2d:Fillet1"}})).unwrap();
+    h.frames(60);
+    assert!(painted_as(&mut h, "Fillet1  (Fillet)").is_some(), "the type in words");
+    assert!(painted_as(&mut h, "FilletFeature").is_none(), "no internal name");
+    // The default name reads in the user's language too, beside the type.
+    h.app.preferences.language = "de".into();
+    h.frames(60);
+    let german = {
+        let _de = solidcraft_ui_text::scope("de");
+        crate::timeline::type_label(h.app.session.doc.find_feature("Fillet1").unwrap().kind.default_name_kind())
+    };
+    assert_ne!(german, "Fillet");
+    assert!(painted_as(&mut h, &format!("  ({german})")).is_some(), "the type in German");
+}
+
 /// #17697: SMLib's check of an inserted STEP part runs on after the design shows. When it ends
 /// with a part to repair, the import's History chip warns and the status line says so, once.
 #[test]
@@ -385,7 +411,7 @@ fn a_part_the_check_fails_after_the_import_shows_raises_the_chip_and_the_status_
     let dir = std::env::temp_dir().join(format!("solidcraft-17697-ui-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("block.step");
-    std::fs::write(&path, solidcraft_kernel::STEP_BLOCK_EDGE_OFF_ITS_FACE).unwrap();
+    std::fs::copy(solidcraft_kernel::STEP_BLOCK_EDGE_OFF_ITS_FACE_PATH, &path).unwrap();
     let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
     app.insert_path_with(&path.to_string_lossy(), &Default::default(), false).unwrap();
     let id = app.session.doc.features.iter().find(|f| matches!(f.kind, solidcraft_engine::doc::FeatureKind::Import { .. })).expect("the import").id;
@@ -416,7 +442,7 @@ fn a_running_imports_check_asks_for_no_frames_and_its_end_wakes_the_window_once(
     let dir = std::env::temp_dir().join(format!("solidcraft-20633-ui-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("block.step");
-    std::fs::write(&path, solidcraft_kernel::STEP_BLOCK_EDGE_OFF_ITS_FACE).unwrap();
+    std::fs::copy(solidcraft_kernel::STEP_BLOCK_EDGE_OFF_ITS_FACE_PATH, &path).unwrap();
     let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
     app.insert_path_with(&path.to_string_lossy(), &Default::default(), false).unwrap();
     let id = app.session.doc.features.iter().find(|f| matches!(f.kind, solidcraft_engine::doc::FeatureKind::Import { .. })).expect("the import").id;

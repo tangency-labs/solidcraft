@@ -2,7 +2,7 @@
 use crate::{DocError, Mat, Result};
 use serde::{Deserialize, Serialize};
 use solidcraft_kernel::api::Vec3;
-use solidcraft_kernel::services::form_affine as affine;
+use solidcraft_kernel::form_maths as affine;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -30,6 +30,16 @@ impl Placement {
         let p = Self { origin: column(3), axes: [column(0), column(1), column(2)] };
         p.validate()?;
         Ok(p)
+    }
+    /// The placement of the copy of a Form that is moved by `m`, where the copy is rebuilt from
+    /// its source moved by `rebuilt` already: the rest of the move, so the cage is not moved
+    /// twice. One that places nothing stays so when the rebuild carries the whole move.
+    pub fn moved_after_rebuild(&self, m: &Mat, rebuilt: &Mat) -> Result<Self> {
+        if self.is_identity() && m == rebuilt {
+            return Ok(self.clone());
+        }
+        let back = crate::mat_inverse(rebuilt).ok_or_else(|| DocError::Invalid("the Form's move cannot be inverted".into()))?;
+        Self::from_matrix(&crate::mat_mul(&crate::mat_mul(m, &self.matrix()), &back))
     }
     pub fn validate(&self) -> Result<()> {
         if !self.origin.is_finite()

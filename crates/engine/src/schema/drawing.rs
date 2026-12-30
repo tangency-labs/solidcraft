@@ -4,9 +4,12 @@
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
+use solidcraft_doc::display_units::AlternateUnit;
+use solidcraft_doc::drawing::dimension::SecondUnit;
 use solidcraft_doc::drawing::{Units, Updates};
 use solidcraft_geom::cell::Projection;
+use solidcraft_geom::date::DateFormat;
 use solidcraft_geom::revision::Numbering;
 
 use super::check::whole;
@@ -56,6 +59,12 @@ pub struct DrawingCreateParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "LineGroupParam")]
     pub line_group: Option<LineGroupParam>,
+    /// Line weights by layer (`visible`, `hidden`, `tangent`, `centre`, `dimension`,
+    /// `section_line`, `hatching`, `section_outline`, `sketch`): each a width in millimetres from 0.05 to 2.11, or text
+    /// with `mm`, `in` or `"`; `null` for a layer follows the line group.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Value")]
+    pub line_weights: Option<Value>,
     /// Whether its views draw tangent edges unless a view chooses: hide or show (the template's when
     /// not given; hide for the built-ins).
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
@@ -65,11 +74,61 @@ pub struct DrawingCreateParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
     pub font: Option<String>,
+    /// The height its dimension texts are set at, in millimetres (the template's when not given).
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "f64")]
+    pub text_height: Option<f64>,
     /// Another design file to draw instead of this design, which may then be empty: a design
     /// file's path, at most 4096 bytes. A template with a parts list requires the current design.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
     pub source: Option<String>,
+    /// What to return: `full`, as `drawing.inspect`, or `short`, the drawing's id and name and
+    /// each sheet's id, name and view count. Default: full.
+    #[serde(default)]
+    pub reply: DrawingReplyKind,
+}
+
+/// Open one of the design's drawings.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct DrawingOpenParams {
+    /// Its id (`drawing.list`), or a name only one drawing has.
+    pub drawing: String,
+    /// What to return: `full`, as `drawing.inspect`, or `short`, the drawing's id and name and
+    /// each sheet's id, name and view count. Default: full.
+    #[serde(default)]
+    pub reply: DrawingReplyKind,
+}
+
+/// How creating or opening a drawing replies.
+#[derive(Clone, Copy, Debug, Default, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum DrawingReplyKind {
+    /// The whole drawing inspection.
+    #[default]
+    Full,
+    /// The drawing and sheet identities, with view counts.
+    Short,
+}
+
+/// A short reply when a drawing is created or opened (`reply: short`).
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct DrawingShortReply {
+    /// The drawing's id, as `drawing.list` gives it.
+    pub id: String,
+    pub name: String,
+    /// The sheets, in their saved order.
+    pub sheets: Vec<DrawingSheetShortReply>,
+}
+
+/// One sheet in a drawing's short reply.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct DrawingSheetShortReply {
+    pub id: String,
+    pub name: String,
+    /// The number of views on this sheet.
+    pub views: usize,
 }
 
 /// Change the open drawing's own settings: one undo step.
@@ -77,6 +136,10 @@ pub struct DrawingCreateParams {
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct DrawingSetParams {
+    /// A built-in id or complete profile record, copied into this drawing to format its dimensions.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "ProfileParam")]
+    pub profile: Option<ProfileParam>,
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
     pub name: Option<String>,
@@ -98,6 +161,12 @@ pub struct DrawingSetParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "LineGroupParam")]
     pub line_group: Option<LineGroupParam>,
+    /// Line weights by layer (`visible`, `hidden`, `tangent`, `centre`, `dimension`,
+    /// `section_line`, `hatching`, `section_outline`, `sketch`): each a width in millimetres from 0.05 to 2.11, or text
+    /// with `mm`, `in` or `"`; `null` for a layer follows the line group.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Value")]
+    pub line_weights: Option<Value>,
     /// Whether its views draw tangent edges unless a view chooses: hide or show.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "TangentEdgesParam")]
@@ -106,6 +175,10 @@ pub struct DrawingSetParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
     pub font: Option<String>,
+    /// The height its dimension texts are set at, in millimetres; a dimension may still set its own.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "f64")]
+    pub text_height: Option<f64>,
     #[serde(default, deserialize_with = "revision_numbering", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "revision_numbering_schema")]
     pub revision_numbering: Option<Numbering>,
@@ -121,6 +194,130 @@ pub struct DrawingSetParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "u8")]
     pub fraction_denominator: Option<u8>,
+    /// Whether a dimension writes the unit after its length, as `80 mm`.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub show_units: Option<bool>,
+    /// The second unit its dimensions' lengths show (#22084), or `null` for none.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<SecondUnitParam>")]
+    pub alternate_unit: Option<Option<SecondUnitParam>>,
+    /// How its revision dates show (#22084).
+    #[serde(default, deserialize_with = "dates", skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "dates_schema")]
+    pub dates: Option<DateFormat>,
+}
+
+/// The JSON schema of a second unit (#22084), as a drawing saves it.
+fn second_unit_schema() -> Schema {
+    json_schema!({"type":"object","additionalProperties":false,"required":["unit","decimals","place"],"properties":{
+        "unit":{"type":"string","description":"a length unit, such as in or mm"},
+        "decimals":{"type":"integer","minimum":0,"maximum":solidcraft_doc::display_units::MAX_DECIMALS},
+        "place":{"type":"string","enum":["brackets","below"],"description":"after the first value, in brackets, or on a line under it"}}})
+}
+
+/// A second unit (#22084), `{unit, decimals, place}` as a drawing saves it, checked as it does.
+#[derive(Clone, Debug)]
+pub struct SecondUnitParam(pub AlternateUnit);
+
+impl<'de> Deserialize<'de> for SecondUnitParam {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let unit = AlternateUnit::deserialize(d)?;
+        unit.validate().map_err(D::Error::custom)?;
+        Ok(SecondUnitParam(unit))
+    }
+}
+
+impl JsonSchema for SecondUnitParam {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "SecondUnitParam".into()
+    }
+
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        second_unit_schema()
+    }
+}
+
+/// A dimension's second unit (#22084): `drawing` (the drawing's), `none`, or a unit of its own.
+#[derive(Clone, Debug)]
+pub struct SecondUnitChoice(pub Option<SecondUnit>);
+
+impl<'de> Deserialize<'de> for SecondUnitChoice {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(d)?;
+        match value.as_str() {
+            Some("drawing") => Ok(SecondUnitChoice(None)),
+            Some("none") => Ok(SecondUnitChoice(Some(SecondUnit::None))),
+            Some(_) => Err(D::Error::custom("a second unit is drawing, none or {unit, decimals, place}")),
+            None => SecondUnitParam::deserialize(value).map(|unit| SecondUnitChoice(Some(SecondUnit::Unit(unit.0)))).map_err(D::Error::custom),
+        }
+    }
+}
+
+impl JsonSchema for SecondUnitChoice {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "SecondUnitChoice".into()
+    }
+
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({"oneOf":[{"type":"string","enum":["drawing","none"]}, second_unit_schema()]})
+    }
+}
+
+/// A checked full profile, including when the caller supplied a library id.
+#[derive(Debug)]
+pub struct ProfileParam(pub solidcraft_doc::drafting_profile::DraftingProfile);
+
+impl<'de> Deserialize<'de> for ProfileParam {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use solidcraft_doc::drafting_profile::DraftingProfile;
+        let value = Value::deserialize(d)?;
+        let profile = if let Some(id) = value.as_str() {
+            DraftingProfile::library().into_iter().find(|p| p.id == id).ok_or_else(|| D::Error::custom("unknown drafting profile id"))?
+        } else {
+            DraftingProfile::from_record(value).map_err(D::Error::custom)?
+        };
+        Ok(ProfileParam(profile))
+    }
+}
+
+impl JsonSchema for ProfileParam {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "DraftingProfileParam".into()
+    }
+
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        let ids: Vec<String> = solidcraft_doc::drafting_profile::DraftingProfile::library().into_iter().map(|p| p.id).collect();
+        let decimals = json!({"type":"integer", "minimum":0, "maximum":solidcraft_doc::display_units::MAX_DECIMALS});
+        let general = json!({"oneOf":[{"const":"none"},
+            {"type":"object","required":["by_decimals"],"additionalProperties":false,"properties":{"by_decimals":{
+                "type":"object","required":["unit","linear"],"additionalProperties":false,"properties":{
+                    "unit":{"type":"string"},"angle":{"type":["number","null"]},"linear":{"type":"array","items":{
+                        "type":"object","required":["decimals","deviation"],"additionalProperties":false,
+                        "properties":{"decimals":decimals,"deviation":{"type":"number"}}}}}}}},
+            {"type":"object","required":["by_range"],"additionalProperties":false,"properties":{"by_range":{
+                "type":"object","required":["unit","ranges"],"additionalProperties":false,"properties":{
+                    "unit":{"type":"string"},"angle":{"type":["number","null"]},"ranges":{"type":"array","items":{
+                        "type":"object","required":["deviation"],"additionalProperties":false,
+                        "properties":{"up_to":{"type":["number","null"]},"deviation":{"type":"number"}}}}}}}}]});
+        let border_zones = json!({"type":["object","null"],"additionalProperties":false,
+            "required":["cap_mm","min_cap_mm","strip_mm","tight_strip_mm"],"properties":{
+                "cap_mm":{"type":"number","minimum":2,"maximum":5000},"min_cap_mm":{"type":"number","minimum":2,"maximum":5000},
+                "strip_mm":{"type":"number","minimum":1,"maximum":5000},"tight_strip_mm":{"type":"number","minimum":1,"maximum":5000}}});
+        json_schema!({"oneOf":[{"type":"string","enum":ids},{
+        "type":"object","additionalProperties":false,
+        "required":["id","version","name","edition","number","length_decimals","angle_decimals","tolerance_decimals","repeat"],
+        "properties":{
+            "id":{"type":"string","pattern":"^[a-z][a-z0-9_]{0,63}$"},"version":{"type":"integer","minimum":1,"maximum":u32::MAX},
+            "name":{"type":"string","minLength":1,"maxLength":128},"edition":{"type":"string","maxLength":128},
+            "number":{"type":"object","additionalProperties":false,"properties":{
+                "marker":{"enum":["point","comma"]},"groups":{"type":"boolean"},"leading_zero":{"type":"boolean"},
+                "trailing_zeros":{"type":"boolean"},"ties":{"enum":["half_even","half_away_from_zero"]}}},
+            "length_decimals":decimals,"angle_decimals":decimals,"tolerance_decimals":decimals,
+            "repeat":{"enum":["times","x"]},"general_tolerance":general,"trailing_zeros_outside_mm":{"type":"boolean"},
+            "border_zones":border_zones
+        }}]})
+    }
 }
 
 /// `units` as given: `follow_model`, or a length unit the drawing's rules check.
@@ -143,6 +340,21 @@ fn projection<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Projection>, D::
 
 fn projection_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({"description": "First or third angle projection.", "type": "string", "enum": ["first", "third"]})
+}
+
+/// `dates` as given: a format of a day, or the computer's own.
+fn dates<'de, D: Deserializer<'de>>(d: D) -> Result<Option<DateFormat>, D::Error> {
+    serde_json::from_value(Value::deserialize(d)?)
+        .map(Some)
+        .map_err(|_| D::Error::custom(whole("`dates` is iso, day_month_year_slash, month_day_year_slash, day_month_year_dot or computer")))
+}
+
+fn dates_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({
+        "description": "How its revision dates show: iso (2026-12-21), day_month_year_slash (21/12/2026), month_day_year_slash (12/21/2026), day_month_year_dot (21.12.2026), or computer: as typed, those the app fills in as the computer's region writes dates.",
+        "type": "string",
+        "enum": ["iso", "day_month_year_slash", "month_day_year_slash", "day_month_year_dot", "computer"]
+    })
 }
 
 /// `updates` as given: when the views follow a changed model.

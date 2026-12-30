@@ -18,9 +18,10 @@ use crate::{EngineError, Result, Session};
 const CMD: &str = "file.split_step";
 const STEM_MAX_BYTES: usize = 120;
 
-/// A STEP file the split option applies to (`.step` / `.stp`), not IGES or a native CAD path.
+/// A STEP file the split option applies to (`.step` / `.stp`, or one packed as `.stpZ` or
+/// `.step.gz`), not IGES or a native CAD path.
 pub(super) fn is_step_file(path: &str) -> bool {
-    Path::new(path).extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("step") || e.eq_ignore_ascii_case("stp"))
+    solidcraft_io::is_step_file_path(path)
 }
 
 /// What [`write`] put on disk.
@@ -42,6 +43,11 @@ pub(crate) struct Written {
     /// The imported bodies that fell back to open surfaces, as `file.insert_step` replies list them
     /// (`surface_bodies`); empty when none did.
     pub surface_bodies: Vec<Value>,
+    /// The shapes of the parts the file gives alternatives of, as `file.insert_step` replies list
+    /// them (`representations`); empty when it names none.
+    pub representations: Vec<Value>,
+    /// Original STEP ids, never the ids of the split components.
+    pub step_tasks: Vec<Value>,
     /// False when the STEP was a single leaf (one part file). Insert of that root must not pass
     /// `structure: true`: the part file has one Import component, and keeping it would nest it.
     pub assembly: bool,
@@ -83,6 +89,7 @@ pub(super) fn write(path: &str, options: &StepOptions, folder: &Path, overwrite:
     let content_sha256 = imported["content_sha256"].as_str().unwrap_or("").to_string();
     let step_import = imported.get("step_import").cloned();
     let surface_bodies: Vec<Value> = imported["surface_bodies"].as_array().cloned().unwrap_or_default();
+    let representations: Vec<Value> = imported["representations"].as_array().cloned().unwrap_or_default();
     let step_meta = |warnings: Vec<String>| Written {
         step_path: path.to_string(),
         root: PathBuf::new(),
@@ -92,6 +99,8 @@ pub(super) fn write(path: &str, options: &StepOptions, folder: &Path, overwrite:
         system: system.clone(),
         content_sha256: content_sha256.clone(),
         surface_bodies: surface_bodies.clone(),
+        representations: representations.clone(),
+        step_tasks: imported["step_tasks"].as_array().cloned().unwrap_or_default(),
         assembly: false,
     };
 
@@ -101,7 +110,6 @@ pub(super) fn write(path: &str, options: &StepOptions, folder: &Path, overwrite:
         warnings.push("the cadmpeg reader does not provide product metadata; the split files have none".into());
     }
 
-    let children_of = |doc: &Document, parent: u64| -> Vec<u64> { doc.components.iter().filter(|c| c.parent == parent).map(|c| c.id).collect() };
     let is_leaf = |doc: &Document, id: u64| children_of(doc, id).is_empty();
 
     // Unique components under `top`, leaves first (post-order).
@@ -244,12 +252,15 @@ fn file_stem(path: &str, options: &StepOptions) -> String {
     if let Some(n) = options.split_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         return sanitize_stem(n);
     }
-    Path::new(path).file_stem().map(|s| sanitize_stem(&s.to_string_lossy())).unwrap_or_else(|| "Part".into())
+    Path::new(solidcraft_io::step_package::unpacked_name(path))
+        .file_stem()
+        .map(|s| sanitize_stem(&s.to_string_lossy()))
+        .unwrap_or_else(|| "Part".into())
 }
 
 /// Safe file-name stem for a product: separators → `_`, drop controls/format/bidi, trim dots and
 /// spaces, rename Windows device names with a leading `_`, empty → `Part`.
-fn sanitize_stem(name: &str) -> String {
+pub(crate) fn sanitize_stem(name: &str) -> String {
     let mut out = String::new();
     for ch in name.trim().chars() {
         match ch {
@@ -294,9 +305,10 @@ fn is_format_or_bidi(c: char) -> bool {
     )
 }
 
-/// ASCII case-folded key so `Gear.sc` and `gear.sc` collide (Windows / macOS; also within one run on Linux).
+/// Case-folded, NFC key so `Gear.sc` and `gear.sc`, `Étagère.sc` and `étagère.sc`, and one name in
+/// its composed and decomposed forms collide (Windows / macOS; also within one run on Linux).
 fn name_key(name: &str) -> String {
-    name.to_ascii_lowercase()
+    solidcraft_io::vfs::name_key(name)
 }
 
 /// File / directory names already in `folder`, keyed by [`name_key`]. Missing folder → empty.
@@ -497,6 +509,14 @@ pub(crate) fn test_fail_clear() {
 }
 
 /// Body names owned by `component` (ownership map first, then model bodies).
+/// The components `parent` holds: those made under it, and those it only places, such as a part
+/// it shares with a subassembly read before it (#30170).
+fn children_of(doc: &Document, parent: u64) -> Vec<u64> {
+    // Gathered once: asking the occurrences again for every component is cubic over a big walk.
+    let placed: HashSet<u64> = doc.occurrences.iter().filter(|o| o.parent == parent).map(|o| o.component).collect();
+    doc.components.iter().filter(|c| c.parent == parent || placed.contains(&c.id)).map(|c| c.id).collect()
+}
+
 fn owned_body_names(source: &Session, component: u64) -> Vec<String> {
     let mut body_names: Vec<String> = source.doc.body_components.iter().filter(|(_, c)| **c == component).map(|(n, _)| n.clone()).collect();
     if body_names.is_empty() {
@@ -520,10 +540,11 @@ fn export_owned_bodies<'a>(
         if let Some(turn) = turn {
             offset = solidcraft_doc::mat_mul(&turn, &offset);
         }
+        let base = body.exchange_body().map_err(|e| EngineError::Other(format!("split: {e}")))?;
         let local = if solidcraft_doc::is_identity(&offset) {
-            body.body.clone()
+            base.into_owned()
         } else {
-            solidcraft_kernel::place_matrix(&body.body, offset).map_err(|e| EngineError::Other(format!("split: {e}")))?
+            solidcraft_kernel::place_matrix(&base, offset).map_err(|e| EngineError::Other(format!("split: {e}")))?
         };
         let color = source.doc.body_color(body);
         locals.push((bname.clone(), local, color));
@@ -541,8 +562,20 @@ fn add_exported_bodies(dest: &mut Session, name: &str, export: &[ExportBody<'_>]
     let step = step_export_bodies(export, &header).map_err(|e| EngineError::Other(format!("split: {e}")))?;
     let sf = solidcraft_io::step_import_feature(step.as_bytes(), &format!("{name}.step")).map_err(|e| EngineError::Other(format!("split: {e}")))?;
     let layers: Vec<Option<String>> = sf.import.bodies.iter().map(|b| b.layer.clone()).collect();
+    let materials: Vec<Option<solidcraft_kernel::FileMaterial>> = sf.import.bodies.iter().map(|b| b.material.clone()).collect();
     if wrap {
-        let _ = import::add_in_component(dest, sf.kind, name, sf.body_names, &sf.invisible, &layers, name, import::Tree::Step(&sf.import), false)?;
+        let _ = import::add_in_component(
+            dest,
+            sf.kind,
+            name,
+            sf.body_names,
+            &sf.invisible,
+            &layers,
+            &materials,
+            name,
+            import::Tree::Step(&sf.import),
+            false,
+        )?;
     } else {
         let _ = import::add_into_component(
             dest,
@@ -553,6 +586,7 @@ fn add_exported_bodies(dest: &mut Session, name: &str, export: &[ExportBody<'_>]
             sf.body_names,
             &sf.invisible,
             &layers,
+            &materials,
             import::Tree::StepFlat(&sf.import),
             false,
         )?;
@@ -728,7 +762,7 @@ fn save_assembly(
         });
         // A leaf part file has one Import component; keeping it would nest that envelope inside
         // the link. Only a child that is itself an assembly gets `structure`.
-        let child_is_assembly = source.doc.components.iter().any(|c| c.parent == child);
+        let child_is_assembly = !children_of(&source.doc, child).is_empty();
         if structure && child_is_assembly {
             params["structure"] = json!(true);
         }
@@ -790,6 +824,12 @@ pub(super) fn annotate(reply: &mut Value, written: &Written) {
     reply["split_files"] = json!(written.files.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>());
     if !written.surface_bodies.is_empty() {
         reply["surface_bodies"] = json!(written.surface_bodies);
+    }
+    if !written.step_tasks.is_empty() {
+        reply["step_tasks"] = json!(written.step_tasks);
+    }
+    if !written.representations.is_empty() {
+        reply["representations"] = json!(written.representations);
     }
     if !written.warnings.is_empty() {
         match reply.get_mut("warnings").and_then(Value::as_array_mut) {

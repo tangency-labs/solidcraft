@@ -1,7 +1,8 @@
 //! The surface analysis hooks a surface modeller drives, drawn headless with the viewport's
 //! pipelines: the zebra's bars along a direction of the caller's (+Z stands them upright, as the
 //! picture always was; +X lays them down, turning the stripes a quarter turn) and its white
-//! share; and a mesh coloured by its vertices' values. Skipped, with the reason printed, on a
+//! share; the isophotes, which follow the light and not the view; and a mesh coloured by its
+//! vertices' values. Skipped, with the reason printed, on a
 //! machine without a GPU adapter (`SOLIDCRAFT_REQUIRE_GPU=1` makes that a failure).
 // Display only: drawing, colour and interaction maths that never reaches a design, so the
 // platform's libm is fine here (the workspace bans it elsewhere, #13866).
@@ -13,6 +14,7 @@
 use solidcraft_color::AnalysisColors;
 use solidcraft_engine::geom::Mesh;
 use solidcraft_kernel_api::Vec3;
+use solidcraft_viewport::vec::Vec3Ops;
 use solidcraft_viewport::{AnalysisMode, Camera, Rgb, Scene, SceneAnalysis, SceneMesh, StandardView};
 use solidcraft_viewport_gpu::GpuError;
 use solidcraft_viewport_gpu::capture::{self, Capturer};
@@ -83,9 +85,12 @@ fn disc() -> (f64, f64, f64) {
 
 /// `mesh` (with `values` at its positions) shaded by `mode`, seen from the front.
 fn picture(c: &Capturer, mesh: Mesh, values: Option<Vec<f32>>, mode: AnalysisMode) -> Vec<u8> {
+    picture_with_colors(c, mesh, values, mode, AnalysisColors::DEFAULT)
+}
+
+fn picture_with_colors(c: &Capturer, mesh: Mesh, values: Option<Vec<f32>>, mode: AnalysisMode, colors: AnalysisColors) -> Vec<u8> {
     let body = SceneMesh { values: values.map(Arc::new), ..SceneMesh::solid(Arc::new(mesh), Rgb(160, 165, 175)) };
-    let scene =
-        Scene { meshes: vec![body], radius: RADIUS, analysis: Some(SceneAnalysis { mode, colors: AnalysisColors::DEFAULT }), ..Default::default() };
+    let scene = Scene { meshes: vec![body], radius: RADIUS, analysis: Some(SceneAnalysis { mode, colors }), ..Default::default() };
     c.rgba(&scene, &camera(), SIDE, SIDE).unwrap()
 }
 
@@ -102,6 +107,43 @@ fn shade(p: [u8; 4]) -> Option<u8> {
         Some(0)
     } else {
         None
+    }
+}
+
+/// The shade of an isophote pattern where the surface's normal is `n`: 1 white, 0 black, None too
+/// near the edge between two bands to tell in a picture of [`SIDE`] pixels. Written from the
+/// definition (equal bands of `n · light`, white about each whole number), not from the shader.
+fn isophote_shade(n: Vec3, light: Vec3, stripes: f64) -> Option<u8> {
+    let bands = n.dot(light) * stripes / 2.0;
+    let off = (bands - bands.round()).abs();
+    ((off - 0.25).abs() > 0.08).then_some(u8::from(off < 0.25))
+}
+
+/// Unit normals spread evenly over a sphere, 3° and more apart.
+fn normals() -> Vec<Vec3> {
+    let mut out = Vec::new();
+    for i in 1..30 {
+        let lat = (f64::from(i) * 6.0 - 90.0).to_radians();
+        for j in 0..60 {
+            let lon = (f64::from(j) * 6.0).to_radians();
+            out.push(Vec3::new(lat.cos() * lon.cos(), lat.cos() * lon.sin(), lat.sin()));
+        }
+    }
+    out
+}
+
+/// `scene` seen by `cam`, and the shade it shows at world point `p`.
+fn view_of(c: &Capturer, mesh: Mesh, mode: AnalysisMode, cam: Camera) -> impl Fn(Vec3) -> Option<u8> {
+    let scene = Scene {
+        meshes: vec![SceneMesh::solid(Arc::new(mesh), Rgb(160, 165, 175))],
+        radius: RADIUS,
+        analysis: Some(SceneAnalysis { mode, colors: AnalysisColors::DEFAULT }),
+        ..Default::default()
+    };
+    let img = c.rgba(&scene, &cam, SIDE, SIDE).unwrap();
+    move |p| {
+        let (x, y, _) = cam.to_screen(p, f64::from(SIDE), f64::from(SIDE), RADIUS)?;
+        shade(pixel(&img, x as u32, y as u32))
     }
 }
 
@@ -166,6 +208,104 @@ fn the_white_share_widens_the_white_stripes() {
     assert!(wide > 2 * narrow, "white pixels: {narrow} at 0.2, {wide} at 0.8");
 }
 
+/// Isophotes with the light along Z ring a sphere at equal heights: every point shows the shade
+/// its height gives, whatever its longitude.
+#[test]
+fn isophotes_ring_a_sphere_at_equal_heights() {
+    let Some(c) = capturer() else { return };
+    let (light, stripes) = (Vec3::Z, 6.0);
+    let shown = view_of(c, sphere(), AnalysisMode::Isophotes { stripes, light }, camera());
+    let (mut black, mut white) = (0, 0);
+    for n in normals().into_iter().filter(|n| n.dot(camera().back()) > 0.6) {
+        let Some(want) = isophote_shade(n, light, stripes) else { continue };
+        assert_eq!(shown(n * 15.0), Some(want), "at height {} on the sphere, normal {n:?}", 15.0 * n.z);
+        if want == 1 { white += 1 } else { black += 1 }
+    }
+    assert!(black > 50 && white > 50, "{black} black, {white} white points");
+}
+
+/// The same place on the model shows the same shade from two views 35° and more apart, where the
+/// reflection's stripes have moved.
+#[test]
+fn isophotes_stay_on_the_model_as_the_view_turns() {
+    let Some(c) = capturer() else { return };
+    let front = camera();
+    let turned = Camera { yaw: front.yaw + 0.6, pitch: front.pitch + 0.3, ..front };
+    assert!(front.back().dot(turned.back()) < 35.0_f64.to_radians().cos());
+    let (light, stripes) = (Vec3::new(1.0, -2.0, 3.0).normalized().unwrap(), 6.0);
+    let places: Vec<Vec3> = normals().into_iter().filter(|n| [front, turned].iter().all(|cam| n.dot(cam.back()) > 0.6)).collect();
+    let isophotes = AnalysisMode::Isophotes { stripes, light };
+    let (first, second) = (view_of(c, sphere(), isophotes, front), view_of(c, sphere(), isophotes, turned));
+    let mut seen = [0, 0];
+    for &n in &places {
+        let Some(want) = isophote_shade(n, light, stripes) else { continue };
+        assert_eq!((first(n * 15.0), second(n * 15.0)), (Some(want), Some(want)), "normal {n:?}");
+        seen[usize::from(want)] += 1;
+    }
+    assert!(seen.iter().all(|&count| count > 30), "{seen:?} black and white places");
+
+    let reflection = zebra(Vec3::Z, 0.5);
+    let (first, second) = (view_of(c, sphere(), reflection, front), view_of(c, sphere(), reflection, turned));
+    let moved = places.iter().filter(|&&n| first(n * 15.0).zip(second(n * 15.0)).is_some_and(|(a, b)| a != b)).count();
+    assert!(moved * 5 > places.len(), "the reflection moved at {moved} of {} places", places.len());
+}
+
+/// A ⌀20 rod with a round end: the two meet tangentially with different curvature, so the lines
+/// run on across the join (the shade beside it is the same on both sides) but bend there: they
+/// run straight along the rod and turn away on the round end.
+#[test]
+fn isophotes_bend_but_do_not_break_where_a_rod_meets_its_round_end() {
+    let Some(c) = capturer() else { return };
+    let around = 96u32;
+    // Each ring's height, radius and the slope of its normal, from the rod's foot to the tip.
+    let foot = std::iter::once((-15.0, 10.0, 0.0));
+    let cap = (0..=24).map(|k| (f64::from(k) * 3.75).to_radians()).map(|lat| (10.0 * lat.sin(), 10.0 * lat.cos(), lat));
+    let mut mesh = Mesh::default();
+    for (z, r, lat) in foot.chain(cap) {
+        for j in 0..=around {
+            let lon = std::f64::consts::TAU * f64::from(j) / f64::from(around);
+            mesh.positions.push(Vec3::new(r * lon.cos(), r * lon.sin(), z));
+            mesh.normals.push(Vec3::new(lat.cos() * lon.cos(), lat.cos() * lon.sin(), lat.sin()));
+        }
+    }
+    for i in 0..25 {
+        for j in 0..around {
+            let at = |i: u32, j: u32| i * (around + 1) + j;
+            mesh.triangles.push([at(i, j), at(i, j + 1), at(i + 1, j + 1)]);
+            mesh.triangles.push([at(i, j), at(i + 1, j + 1), at(i + 1, j)]);
+        }
+    }
+    mesh.tri_face = vec![0; mesh.triangles.len()];
+
+    let (light, stripes) = (Vec3::new(2.0, -1.0, 2.0).normalized().unwrap(), 6.0);
+    let shown = view_of(c, mesh, AnalysisMode::Isophotes { stripes, light }, camera());
+    let (mut black, mut white, mut bent) = (0, 0, 0);
+    for step in -26..=26 {
+        // Across the side the front view sees.
+        let lon = (f64::from(step) * 2.0 - 90.0).to_radians();
+        let side = Vec3::new(lon.cos(), lon.sin(), 0.0);
+        let on_cap = |lat: f64| side * lat.cos() + Vec3::Z * lat.sin();
+        let Some(want) = isophote_shade(side, light, stripes) else { continue };
+        if want == 1 {
+            white += 1
+        } else {
+            black += 1
+        }
+        for z in [-14.0, -7.0, -0.4] {
+            assert_eq!(shown(side * 10.0 + Vec3::Z * z), Some(want), "straight along the rod, {step} at {z}");
+        }
+        assert_eq!(shown(on_cap(0.04) * 10.0), Some(want), "just past the join, {step}");
+        // Here the light's height adds 0.59 bands, about half the way to the same shade again.
+        let high = on_cap(0.3);
+        if let Some(turned) = isophote_shade(high, light, stripes) {
+            assert_eq!(shown(high * 10.0), Some(turned), "on the round end, {step}");
+            bent += usize::from(turned != want);
+        }
+    }
+    assert!(black > 5 && white > 5, "{black} black, {white} white");
+    assert!(bent > 25, "the lines turn away on the round end: {bent} places changed");
+}
+
 /// A 30 mm square facing the view, its values -1 at the left, 1 at the right (0 down the
 /// middle), coloured from -1 to 1: flat's colour at the left, the middle colour in the middle,
 /// tight's at the right.
@@ -192,4 +332,84 @@ fn values_ramp_through_the_curvature_colours() {
     assert!(near(left, flat), "left {left:?}, flat {flat:?}");
     assert!(near(mid, middle), "middle {mid:?}, {middle:?}");
     assert!(near(right, tight), "right {right:?}, tight {tight:?}");
+}
+
+/// Thickness mode (#27198): below `min` clips to black with a light +45° hatch (even when colour
+/// vision hatch is off), above `max` clips to shaded white with a dark −45° hatch (only when
+/// `clip_low` is set), `focus` leaves in-range faces in the body's own colour, and `NaN` values
+/// draw in the body's own colour.
+#[test]
+fn thickness_clips_out_of_range_with_hatch_and_focus_mode() {
+    let Some(c) = capturer() else { return };
+    let quad = || Mesh {
+        positions: vec![Vec3::new(-15.0, 0.0, -15.0), Vec3::new(15.0, 0.0, -15.0), Vec3::new(15.0, 0.0, 15.0), Vec3::new(-15.0, 0.0, 15.0)],
+        normals: vec![Vec3::new(0.0, -1.0, 0.0); 4],
+        triangles: vec![[0, 1, 2], [0, 2, 3]],
+        tri_face: vec![0, 0],
+        ..Default::default()
+    };
+    let sample_patch = |img: &[u8], world_x: f64| -> Vec<[u8; 4]> {
+        let (cx, cy) = screen(Vec3::new(world_x, 0.0, 0.0));
+        let (cx, cy) = (cx.round() as i32, cy.round() as i32);
+        let mut out = Vec::new();
+        for dy in -8..=8 {
+            for dx in -4..=4 {
+                let (x, y) = ((cx + dx).max(0) as u32, (cy + dy).max(0) as u32);
+                out.push(pixel(img, x, y));
+            }
+        }
+        out
+    };
+    let luma = |p: [u8; 4]| (u32::from(p[0]) + u32::from(p[1]) + u32::from(p[2])) / 3;
+
+    // Values across X: left = -5.0 (5 mm, > max=4), middle = -3.0 (3 mm, in-range), right = -1.0 (1 mm, < min=2).
+    let vals = vec![-5.0, -1.0, -1.0, -5.0];
+    for hatch in [false, true] {
+        let colors = AnalysisColors { hatch, ..AnalysisColors::DEFAULT };
+        let img = picture_with_colors(
+            c,
+            quad(),
+            Some(vals.clone()),
+            AnalysisMode::Thickness { low: -4.0, high: -2.0, clip_low: true, focus: false },
+            colors,
+        );
+        // Right side (< min): black background with always-on light contrast hatch lines.
+        let thin = sample_patch(&img, 12.0);
+        let thin_min = thin.iter().map(|&p| luma(p)).min().unwrap();
+        let thin_max = thin.iter().map(|&p| luma(p)).max().unwrap();
+        assert!(
+            thin_min < 25 && thin_max > thin_min + 60,
+            "hatch={hatch}: thin clip should be black with light hatch, got min={thin_min} max={thin_max}"
+        );
+
+        // Left side (> max): shaded white background with always-on dark contrast hatch lines.
+        let thick = sample_patch(&img, -12.0);
+        let thick_min = thick.iter().map(|&p| luma(p)).min().unwrap();
+        let thick_max = thick.iter().map(|&p| luma(p)).max().unwrap();
+        assert!(
+            thick_max > 190 && thick_max > thick_min + 50,
+            "hatch={hatch}: thick clip should be shaded white with dark hatch, got min={thick_min} max={thick_max}"
+        );
+    }
+
+    // Without `max` (`clip_low: false`): thick side is NOT clipped white; it stays dark blue (blue > red).
+    let no_max = picture(c, quad(), Some(vals.clone()), AnalysisMode::Thickness { low: -4.0, high: -2.0, clip_low: false, focus: false });
+    let thick_no_max = sample_patch(&no_max, -12.0);
+    let avg_r = thick_no_max.iter().map(|p| u32::from(p[0])).sum::<u32>() / thick_no_max.len() as u32;
+    let avg_b = thick_no_max.iter().map(|p| u32::from(p[2])).sum::<u32>() / thick_no_max.len() as u32;
+    assert!(avg_b > avg_r + 30 && avg_r < 120, "without max, thick side should stay dark blue: avg_r={avg_r} avg_b={avg_b}");
+
+    // Plain un-analysed body colour (and NaN values in Thickness mode).
+    let nan_img = picture(c, quad(), Some(vec![f32::NAN; 4]), AnalysisMode::Thickness { low: -4.0, high: -2.0, clip_low: true, focus: false });
+    let body_px = sample_patch(&nan_img, 0.0)[0];
+
+    // Focus mode: in-range middle draws in the body's own colour, while `< min` and `> max` remain clipped & hatched.
+    let focus_img = picture(c, quad(), Some(vals), AnalysisMode::Thickness { low: -4.0, high: -2.0, clip_low: true, focus: true });
+    let focus_mid = sample_patch(&focus_img, 0.0)[0];
+    let diff = (0..3).map(|k| (i32::from(focus_mid[k]) - i32::from(body_px[k])).abs()).max().unwrap();
+    assert!(diff <= 4, "focus in-range should match body colour: focus={focus_mid:?}, body={body_px:?}");
+    let focus_thin = sample_patch(&focus_img, 12.0);
+    assert!(focus_thin.iter().map(|&p| luma(p)).min().unwrap() < 25, "focus mode keeps < min clipped black");
+    let focus_thick = sample_patch(&focus_img, -12.0);
+    assert!(focus_thick.iter().map(|&p| luma(p)).max().unwrap() > 190, "focus mode keeps > max clipped white");
 }

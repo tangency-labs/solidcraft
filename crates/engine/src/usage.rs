@@ -145,10 +145,12 @@ pub fn error_kind(error: &crate::EngineError) -> Option<String> {
     let kind = match error {
         E::Cancelled(_) => return None,
         E::Feature(failure) => {
-            let call: String =
-                failure.code.call.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' }).take(40).collect();
-            let call = if call.starts_with(|c: char| c.is_ascii_lowercase()) { call } else { format!("k{call}") };
-            return Some(format!("kernel.{call}.{}", failure.code.kind));
+            if let Some(code) = &failure.code {
+                let call: String = code.call.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' }).take(40).collect();
+                let call = if call.starts_with(|c: char| c.is_ascii_lowercase()) { call } else { format!("k{call}") };
+                return Some(format!("kernel.{call}.{}", code.kind));
+            }
+            "other"
         }
         E::UnknownCommand(_) => "unknown_command",
         E::Disabled(..) => "disabled",

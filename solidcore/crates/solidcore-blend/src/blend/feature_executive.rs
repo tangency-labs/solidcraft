@@ -73,8 +73,8 @@
 //!   undefined behaviour upstream) the two agree.
 //! - **`ValidatePatch`'s intersection test.** Upstream compares
 //!   `sPtClass.GetClassType()` (the static class id) with `SM_PC_FACE`, so the test never
-//!   rejects a patch (WR-640). The port keeps this except when two independently
-//!   closed patches intersect. Their joint reconstruction checks the trimmed
+//!   rejects a patch (WR-640). The port leaves the intersection out, so a patch is not
+//!   refused for it either, except when two independently closed patches intersect. Their joint reconstruction checks the trimmed
 //!   intersection intervals on both faces and rejects isolated contacts with
 //!   retained faces away from the original rims.
 //! - **Open base.** Upstream's `DoDefeature` returns success when a feature's base patch
@@ -92,6 +92,8 @@
 //!   (`SM_NO_COPY`), as upstream's live on the objects.
 //! - No recursion.
 
+use std::collections::BTreeMap;
+
 use crate::boolean::merge::p3::BooleanDriver;
 use crate::curve::curve::Curve;
 use crate::error::blend::BlendFailure;
@@ -108,11 +110,9 @@ use crate::geom::global_solver::SolverOperation;
 use crate::geom::tol::{self, SmallTopoType};
 use crate::intersect::point_class::{PointClassType, PointClassification};
 use crate::kernel::Kernel;
-use crate::math::Point3;
+use crate::math::{Point3, Vec3};
 use crate::topology::brep::p1 as bp1;
-use crate::topology::face::p3::{
-    FaceBreps, FaceIntersectOptions, FaceIntersection, IntersectObjects,
-};
+use crate::topology::face::p3::{FaceBreps, FaceIntersectOptions, FaceIntersection};
 use crate::topology::topology_traverser::{self as traverser, Entity, Marks};
 use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, LoopId, VertexId};
 
@@ -288,6 +288,166 @@ impl FeatureLoop {
     }
 }
 
+/// Not upstream: a face along a loop that the base patch closes with a flat cap in a plane
+/// instead of extending it. A round removed from the middle of a tangent chain leaves the next
+/// round running smoothly into the gap at one of its ends, where its extension only touches
+/// the others; the cap across the round's end, in the plane of that end, closes the gap there.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EndCap {
+    /// The face along the loop that is capped rather than extended.
+    pub face: FaceId,
+    /// The centre of the round's end section, in the cap's plane.
+    pub origin: Point3,
+    /// The cap plane's unit normal.
+    pub normal: Vec3,
+    /// The radius of the round's end section: the cap is open within that circle, so the
+    /// section's arc along the loop bounds the piece of the cap the patch keeps.
+    pub radius: f64,
+}
+
+/// Not upstream: a round's surface as [`round_section`] reads it, from its frame (an origin and
+/// the frame's x and y axes, its axis their cross product).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RoundSurface {
+    /// Radius `radius` about the axis through `origin`.
+    Cylinder {
+        /// A point of the axis.
+        origin: Point3,
+        /// The frame's x axis.
+        x_axis: Vec3,
+        /// The frame's y axis.
+        y_axis: Vec3,
+        /// The radius.
+        radius: f64,
+    },
+    /// Circles of `minor_radius` about the spine, the circle of `major_radius` about `centre`
+    /// square to the axis.
+    Torus {
+        /// The centre of the spine.
+        centre: Point3,
+        /// The frame's x axis.
+        x_axis: Vec3,
+        /// The frame's y axis.
+        y_axis: Vec3,
+        /// The spine's radius.
+        major_radius: f64,
+        /// The sections' radius (its sign ignored).
+        minor_radius: f64,
+    },
+}
+
+/// Not upstream: one of a round's sections, a circle square to its run: its centre, the unit
+/// normal of its plane and its radius. A cylinder's sections are the circles of its radius about
+/// its axis, square to it; a torus's the circles of its minor radius about its spine, in the
+/// planes through its axis.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RoundSection {
+    /// The circle's centre.
+    pub centre: Point3,
+    /// The unit normal of its plane.
+    pub normal: Vec3,
+    /// Its radius.
+    pub radius: f64,
+}
+
+impl RoundSection {
+    /// Whether the two sections lie in one plane within `tol`.
+    #[must_use]
+    pub fn same_plane(&self, other: &Self, tol: f64) -> bool {
+        self.normal.cross(other.normal).length() <= tol
+            && (other.centre - self.centre).dot(self.normal).abs() <= tol
+    }
+
+    /// The cap across the round's end at this section, closing face `face`.
+    #[must_use]
+    pub fn cap(&self, face: FaceId) -> EndCap {
+        EndCap {
+            face,
+            origin: self.centre,
+            normal: self.normal,
+            radius: self.radius,
+        }
+    }
+}
+
+/// Not upstream: shorter distances to extend a feature's neighbours by where the automatic one
+/// leaves its patch open (a long round's loop extends a curved neighbour round past where it
+/// meets the others): a quarter, a sixteenth and a sixty-fourth of the diagonal of `b`'s exact
+/// box, longest first.
+///
+/// # Errors
+/// The box's error.
+pub fn shorter_ext_dists(k: &Kernel, b: &Brep) -> Result<[f64; 3]> {
+    let size = crate::query::brep::calculate_tight_bounding_box(k, b)?
+        .size()
+        .length()
+        .max(1e-9);
+    Ok([size / 4.0, size / 16.0, size / 64.0])
+}
+
+/// Not upstream: the tolerance an edge's points are tested on a round's section with, ten times
+/// the larger of the body's and the edge's.
+#[must_use]
+pub fn round_section_tolerance(body: f64, edge: f64) -> f64 {
+    10.0 * body.max(edge)
+}
+
+/// Not upstream: the section of `surface` that every one of `points` lies on within `tol`;
+/// `None` when they are not on one of its sections (or the frame has no axis).
+#[must_use]
+pub fn round_section(surface: &RoundSurface, points: &[Point3], tol: f64) -> Option<RoundSection> {
+    let first = *points.first()?;
+    match *surface {
+        RoundSurface::Cylinder {
+            origin,
+            x_axis,
+            y_axis,
+            radius,
+        } => {
+            let z = x_axis.cross(y_axis).unitize().ok()?;
+            let station = (first - origin).dot(z);
+            points
+                .iter()
+                .all(|&q| {
+                    let along = (q - origin).dot(z);
+                    let off = (q - origin) - z * along;
+                    (along - station).abs() <= tol && (off.length() - radius).abs() <= tol
+                })
+                .then_some(RoundSection {
+                    centre: origin + z * station,
+                    normal: z,
+                    radius,
+                })
+        }
+        RoundSurface::Torus {
+            centre,
+            x_axis,
+            y_axis,
+            major_radius,
+            minor_radius,
+        } => {
+            let z = x_axis.cross(y_axis).unitize().ok()?;
+            let flat = (first - centre) - z * (first - centre).dot(z);
+            let out = flat.unitize().ok()?;
+            let normal = z.cross(out).unitize().ok()?;
+            let spine = centre + out * major_radius;
+            let minor = minor_radius.abs();
+            points
+                .iter()
+                .all(|&q| {
+                    (q - centre).dot(normal).abs() <= tol
+                        && (q - centre).dot(out) > 0.0
+                        && ((q - spine).length() - minor).abs() <= tol
+                })
+                .then_some(RoundSection {
+                    centre: spine,
+                    normal,
+                    radius: minor,
+                })
+        }
+    }
+}
+
 /// A feature: connected faces of a B-rep bounded by feature loops (`SmFeature`).
 #[derive(Debug, Default)]
 #[allow(clippy::struct_excessive_bools)] // upstream's SmFeature flags
@@ -319,6 +479,9 @@ pub struct Feature {
     pub trimmed_crossing_base_patches: bool,
     /// `m_bUseBPatchForF`.
     pub use_b_patch_for_f: bool,
+    /// Not upstream: the faces of the base along the loops capped, not extended, by the base
+    /// patch ([`EndCap`]).
+    pub end_caps: Vec<EndCap>,
 }
 
 impl Feature {
@@ -511,6 +674,14 @@ impl<'a> FeatureExecutive<'a> {
     pub fn set_base_ext_dist(&mut self, ext_distance: f64) {
         for f in &mut self.features {
             f.set_base_ext_dist(ext_distance);
+        }
+    }
+
+    /// Not upstream: every feature's base patch caps `caps`' faces instead of extending them
+    /// ([`EndCap`]).
+    pub fn set_end_caps(&mut self, caps: &[EndCap]) {
+        for f in &mut self.features {
+            f.end_caps = caps.to_vec();
         }
     }
 
@@ -723,6 +894,34 @@ impl<'a> FeatureExecutive<'a> {
         self.marks = Marks::default();
     }
 
+    /// Whether the one feature is a ring, between two loops, whose removal must shrink a face
+    /// along it ([`trim_neighbours::ring_has_shrinking_neighbour`]): [`Self::do_defeature`] only
+    /// extends them, and [`Self::take_off_shrinking_ring`] is for these.
+    ///
+    /// # Errors
+    ///
+    /// Those of the topology reads.
+    pub fn ring_shrinks_a_neighbour(&self, k: &Kernel) -> Result<bool> {
+        match self.features.as_slice() {
+            [ring] => trim_neighbours::ring_has_shrinking_neighbour(k, self.base, ring),
+            _ => Ok(false),
+        }
+    }
+
+    /// Removes the one feature, a ring between two loops, by rebuilding the faces along it whole
+    /// ([`trim_neighbours::remove`]). `Ok(false)` where they do not close; the base is then as it
+    /// was.
+    ///
+    /// # Errors
+    ///
+    /// Those of the kernel calls it makes, unported and cancelled ones among them.
+    pub fn take_off_shrinking_ring(&mut self, k: &mut Kernel) -> Result<bool> {
+        match self.features.as_mut_slice() {
+            [ring] => trim_neighbours::remove(k, self.base, ring, &mut []),
+            _ => Ok(false),
+        }
+    }
+
     /// [`Self::do_defeature`]'s work on the base, which the caller puts back on any error.
     fn take_off(&mut self, k: &mut Kernel) -> Result<Vec<KeptFeature>> {
         let mut kept: Vec<KeptFeature> = Vec::new();
@@ -772,18 +971,21 @@ impl<'a> FeatureExecutive<'a> {
             // root round): `ext_surface_rebuild`'s `manifold_xor` punches a hole out of shrinking
             // neighbours, so this branch handles that geometric class directly without attempting
             // and catching the growing-neighbour patch builder.
-            if trim_neighbours::has_shrinking_neighbour(k, self.base, feature)? {
+            let shrinks = trim_neighbours::has_shrinking_neighbour(k, self.base, feature)?;
+            if shrinks != trim_neighbours::Shrinks::No {
                 if trim_neighbours::remove(k, self.base, feature, pending)? {
                     off += 1;
-                } else {
+                    continue;
+                }
+                if shrinks == trim_neighbours::Shrinks::InsideEdge {
                     untouched.push(i);
                     kept.push(KeptFeature {
                         feature: i,
                         open_loop: open_loop_edge(feature),
                         limit: None,
                     });
+                    continue;
                 }
-                continue;
             }
             // Partition cuts the selected faces out even when no patch can be built.
             // Only a batch with a joint patch needs the original arena ids put back here.
@@ -794,7 +996,7 @@ impl<'a> FeatureExecutive<'a> {
             };
             let first_patch = self.patches.len();
             let material_faces = retained_material_faces(self.base, feature);
-            keep_unported(partition_feature(k, self.base, feature))?;
+            ignore_status(partition_feature(k, self.base, feature))?;
             build_patches(k, self.base, feature, &mut self.patches)?;
             // `build_patches` marks the feature rebuilt before it refuses an unpartitioned
             // one, so both are read
@@ -811,7 +1013,7 @@ impl<'a> FeatureExecutive<'a> {
                 if feature.trimmed_crossing_base_patches {
                     applied?;
                 } else {
-                    keep_unported(applied)?;
+                    ignore_status(applied)?;
                 }
                 if feature.base_rebuilt {
                     off += 1;
@@ -964,14 +1166,6 @@ pub fn defeature_and_rebuild(
     }
     ex.do_defeature(k)?;
     Ok(ex.into_feature_breps().into_iter().next().flatten())
-}
-
-/// A status upstream ignores, but an unported callee still surfaces.
-fn keep_unported(r: Result<()>) -> Result<()> {
-    match r {
-        Err(e) if e.is_unported_or_cancelled() => Err(e),
-        _ => Ok(()),
-    }
 }
 
 /// Not upstream (WR-656): a feature [`FeatureExecutive::do_defeature`] kept on the base
@@ -1183,7 +1377,7 @@ fn partition_feature(k: &mut Kernel, base: &mut Brep, feature: &mut Feature) -> 
             ));
         }
         // Collect the loop edges on the Feature Brep
-        keep_unported(collect_feature_loop_edges(k, base, feature))?;
+        ignore_status(collect_feature_loop_edges(k, base, feature))?;
         // Remove the faces from BaseBrep
         remove_faces(k, base, &feature.faces)?;
         Ok(())
@@ -1214,7 +1408,7 @@ fn build_patches(
     patches: &mut Vec<Option<Brep>>,
 ) -> Result<()> {
     if let Err(e) = build_base_patches(k, base, feature, patches) {
-        return keep_unported(Err(e));
+        return ignore_status::<()>(Err(e));
     }
     if !feature.is_partitioned {
         return Ok(());
@@ -1235,7 +1429,7 @@ fn build_patches(
             }
             Ok(())
         }
-        status => keep_unported(status),
+        status => ignore_status(status),
     }
 }
 
@@ -1267,7 +1461,7 @@ fn build_base_patches(
         } else {
             build_patch(k, base, feature, patches, true, ii)
         };
-        keep_unported(stat.clone().map(drop))?;
+        ignore_status(stat.clone().map(drop))?;
         let ok = matches!(stat, Ok(true));
         let l = feature
             .loops
@@ -1298,7 +1492,7 @@ fn finish_patches(
         join_patches(k, base, feature, patches, Side::Base, true)?;
         feature.trimmed_crossing_base_patches = true;
     } else if !feature.base_rebuilt && n_loops > 1 {
-        keep_unported(join_patches(k, base, feature, patches, Side::Base, false))?;
+        ignore_status(join_patches(k, base, feature, patches, Side::Base, false))?;
     }
 
     // Check if we are using the base patch for the feature
@@ -1361,7 +1555,7 @@ fn finish_patches(
             } else {
                 build_patch(k, base, feature, patches, false, ii)
             };
-            keep_unported(stat.clone().map(drop))?;
+            ignore_status(stat.clone().map(drop))?;
             let ok = matches!(stat, Ok(true));
             let l = feature
                 .loops
@@ -1375,7 +1569,7 @@ fn finish_patches(
             }
         }
         if !feature.feat_rebuilt && n_loops > 1 {
-            keep_unported(join_patches(
+            ignore_status(join_patches(
                 k,
                 base,
                 feature,
@@ -1552,8 +1746,14 @@ fn build_patch(
         crate::topology::brep::p2::set_tolerance(k, &mut patch, tol, true, true)?;
         let save_patch = patch.editing_enabled();
         patch.set_editing_enabled(true);
+        // the caps name faces of the base: only a patch built from the base takes them
+        let caps = if base_is_source {
+            feature.end_caps.clone()
+        } else {
+            Vec::new()
+        };
         let src = side_brep_mut(base, feature, source)?;
-        let r = rebuild_brep(k, &mut patch, &edges, rebuild_type, ext_dist, src);
+        let r = rebuild_brep(k, &mut patch, &edges, rebuild_type, ext_dist, &caps, src);
         patch.set_editing_enabled(save_patch);
         // SER_MSG(.., "Could not build patch for void"): the patch is deleted
         match r {
@@ -1591,7 +1791,7 @@ fn build_patch(
             ok => ok,
         }
     };
-    keep_unported(stat.clone())?;
+    ignore_status(stat.clone())?;
 
     // Save patch
     let l = feature
@@ -1818,7 +2018,7 @@ fn apply_patch_faces(
         return Ok(Vec::new());
     }
     if !crossing {
-        keep_unported(copy_faces_carrying(k, patch, &faces, target, true).map(drop))?;
+        ignore_status(copy_faces_carrying(k, patch, &faces, target, true).map(drop))?;
         return Ok(Vec::new());
     }
     let copies = crate::topology::brep::p7::copy_faces_carrying_checked(
@@ -1908,7 +2108,7 @@ fn restore_feature(k: &mut Kernel, base: &mut Brep, feature: &mut Feature) -> Re
             .take()
             .ok_or_else(|| broken_link(FEATURE_BREP_GONE))?;
         let faces = bp1::faces(&fbrep, None)?;
-        keep_unported(copy_faces_carrying(k, &mut fbrep, &faces, base, true).map(drop))?;
+        ignore_status(copy_faces_carrying(k, &mut fbrep, &faces, base, true).map(drop))?;
         ignore_status(stitch_and_orient(k, base))?;
         feature.is_partitioned = false;
         feature.defeature_ready = false;
@@ -2103,7 +2303,7 @@ fn join_patches(
         if crossing {
             trimmed?;
         } else {
-            keep_unported(trimmed)?;
+            ignore_status(trimmed)?;
         }
     }
 
@@ -2112,7 +2312,7 @@ fn join_patches(
         let tgt = side_brep_mut(base, feature, target)?;
         validate_patch(k, tgt, &mut patch, &curves, None, crossing)
     };
-    keep_unported(stat.clone())?;
+    ignore_status(stat.clone())?;
     // not upstream (#3218): the joined patch's limit, for the base loops that have none
     if let (true, Err(e)) = (base_loops, &stat) {
         let limit = limit_of(e);
@@ -2232,6 +2432,13 @@ fn validate_patch(
         return Err(limit_error(limit, None));
     }
 
+    // Quality test 2: Check that the patch isn't intersecting pBrep internally. Only for crossing
+    // sheets (solidcraft#41730): upstream's own test never fails (module docs), and finding the
+    // curves for it was most of the time a removal took.
+    if !crossing {
+        return Ok(());
+    }
+
     // Get bounding boxes of Faces in sFaces
     let faces = bp1::faces(target, None)?;
     let mut boxes = Vec::new();
@@ -2239,23 +2446,20 @@ fn validate_patch(
         boxes.push(face_box(k, target, f));
     }
 
-    // Quality test 2: Check that the patch isn't intersecting pBrep internally
     for &pf in &patch_faces {
         let patch_box = face_box(k, patch, pf);
         for (jj, &f) in faces.iter().enumerate() {
             // Quick check via bounding boxes
             let face_bbox = boxes.get(jj).copied().unwrap_or_else(Extent3d::new);
             let usable = !patch_box.has_negative_volume() && !face_bbox.has_negative_volume();
-            if (!crossing || usable)
-                && patch_box.are_disjoint(&face_bbox, if crossing { tol } else { 0.0 })
-            {
+            if usable && patch_box.are_disjoint(&face_bbox, tol) {
                 continue;
             }
             // intersect the faces (Method shouldn't force ApproxTol3d)
             let options = FaceIntersectOptions {
-                want_points: crossing,
+                want_points: true,
                 want_this_classes: true,
-                want_other_classes: crossing,
+                want_other_classes: true,
                 want_cc_curves: true,
                 ..FaceIntersectOptions::default()
             };
@@ -2269,35 +2473,11 @@ fn validate_patch(
                 20.0,
                 &options,
             )?;
-            if crossing && patch_meets_face(k, &out, loop_curves, tol)? {
+            if patch_meets_face(k, &out, loop_curves, tol)? {
                 return Err(limit_error(
                     DefeatureFailure::PatchIntersectsFace { face: f },
                     None,
                 ));
-            }
-            let cc_curves = out.cc_curves_3d.unwrap_or_default();
-            let uv1 = out.cc_this_uv_curves.unwrap_or_default();
-            let geometry = IntersectObjects {
-                b: patch,
-                other: target,
-                side: false,
-                curves_3d: &cc_curves,
-                uv1: &uv1,
-                uv2: &[],
-            };
-            // Check the midpoint of each curve classification
-            for cc in out.this_classes.unwrap_or_default() {
-                let curve = cc_curve(&geometry, &cc)?;
-                let param = curve.natural_interval().mid();
-                // FindPointClass (status ignored)
-                match cc.find_point_class(k, &geometry, param, tol) {
-                    Err(e) if e.is_unported_or_cancelled() => return Err(e),
-                    _ => {}
-                }
-                // If the curve is internal to the face, then the new face is a bad result:
-                // AERN_MSG(sPtClass.GetClassType() != SM_PC_FACE, ..). GetClassType() is the
-                // static SM_COMMON class id (SmPointClassification_TYPE), not the point
-                // class, so the test never fails upstream (WR record in the module docs).
             }
         }
     }
@@ -2332,6 +2512,7 @@ fn rebuild_brep(
     loop_edges: &[EdgeId],
     rebuild_type: RebuildBrepType,
     ext_dist: f64,
+    caps: &[EndCap],
     source: &mut Brep,
 ) -> Result<Option<f64>> {
     // If rebuilding from surface, use the InnerLoop method if possible
@@ -2354,7 +2535,7 @@ fn rebuild_brep(
             Ok(None)
         }
         RebuildBrepType::ExtendSurface => {
-            ext_surface_rebuild(k, patch, source, loop_edges, ext_dist).map(Some)
+            ext_surface_rebuild(k, patch, source, loop_edges, ext_dist, caps).map(Some)
         }
         RebuildBrepType::None | RebuildBrepType::FromOtherBrep => Ok(None),
     }
@@ -2396,6 +2577,54 @@ fn planar_cap_rebuild(k: &mut Kernel, patch: &mut Brep, loop_curves: &[LoopCurve
     Ok(())
 }
 
+/// Two unit directions square to each other in `cap`'s plane.
+fn cap_axes(cap: &EndCap) -> Result<(Vec3, Vec3)> {
+    let n = cap.normal.unitize()?;
+    // across from the axis the normal is least along
+    let least = if n.x.abs() <= n.y.abs() && n.x.abs() <= n.z.abs() {
+        Vec3::X
+    } else if n.y.abs() <= n.z.abs() {
+        Vec3::Y
+    } else {
+        Vec3::Z
+    };
+    let u = n.cross(least).unitize()?;
+    Ok((u, n.cross(u)))
+}
+
+/// The whole circle of `cap`'s round section.
+fn cap_section(k: &Kernel, cap: &EndCap) -> Result<Curve> {
+    let (u, v) = cap_axes(cap)?;
+    let circle = crate::curve::ellipse::Ellipse::new_circle(
+        k,
+        cap.origin,
+        u,
+        v,
+        // the ellipse's domain is in degrees
+        Extent1d::from_min_max(0.0, 360.0),
+        cap.radius,
+        &crate::curve::ellipse::EllipseOptions::default(),
+    )?;
+    Ok(Curve::from(circle))
+}
+
+/// The four sides of the square `reach` either way of `cap`'s origin in its plane.
+fn cap_square(cap: &EndCap, reach: f64) -> Result<Vec<Curve>> {
+    let (u, v) = cap_axes(cap)?;
+    let corner = |a: f64, b: f64| cap.origin + u * (a * reach) + v * (b * reach);
+    let corners = [
+        corner(-1.0, -1.0),
+        corner(1.0, -1.0),
+        corner(1.0, 1.0),
+        corner(-1.0, 1.0),
+    ];
+    Ok(corners
+        .iter()
+        .zip(corners.iter().cycle().skip(1))
+        .map(|(&a, &b)| Curve::from(crate::curve::line::Line::from_points(a, b, 3)))
+        .collect())
+}
+
 /// The requested extension, or twice the loop's box size for the automatic distance.
 fn extension_distance(k: &Kernel, source: &Brep, loop_edges: &[EdgeId], requested: f64) -> f64 {
     if requested < 0.0 {
@@ -2420,6 +2649,7 @@ fn ext_surface_rebuild(
     source: &mut Brep,
     loop_edges: &[EdgeId],
     ext_dist: f64,
+    caps: &[EndCap],
 ) -> Result<f64> {
     let tol = source.tolerance();
     let mut faces: Vec<FaceId> = Vec::new();
@@ -2440,6 +2670,14 @@ fn ext_surface_rebuild(
 
     // Set the distance to extend surfaces
     let ext = extension_distance(k, source, loop_edges, ext_dist);
+    // not upstream: a cap reaches as far round its centre as the extensions reach past the loop
+    let cap_reach = {
+        let mut bounds = Extent3d::new();
+        for &e in loop_edges {
+            bounds = edge_box(k, source, e).union(&bounds);
+        }
+        ext + bounds.max_length()
+    };
 
     for (&face, &pe) in faces.iter().zip(&face_loop_edge) {
         // make a brep for the new face
@@ -2455,41 +2693,20 @@ fn ext_surface_rebuild(
             .filter(|e| outer_edges.contains(e))
             .collect();
 
-        if common.is_empty() {
+        if let Some(cap) = caps.iter().find(|c| c.face == face) {
+            // not upstream: a flat cap in the plane across the face's end, square round its
+            // centre, in place of the face's extension; the trim cuts it to the loop
+            planar_face(k, &mut face_brep, &cap_square(cap, cap_reach)?, tol)?;
+            let mut section = new_brep(k)?;
+            crate::topology::brep::p2::set_tolerance(k, &mut section, tol, true, true)?;
+            section.set_editing_enabled(true);
+            planar_face(k, &mut section, &[cap_section(k, cap)?], tol)?;
+            face_brep = manifold_xor(k, face_brep, section)?;
+        } else if common.is_empty() {
             // Get an edge on this face that is part of crLoopEdges: `pe`, the first loop
             // edge the face was collected from
 
-            // Get the loops of the face to copy
-            let loops = crate::topology::face::p2::loops(source, face, false, None)?;
-
-            // For the face to copy, remove all loops except the inner loop that shares an
-            // edge w/ crLoopEdges. Make that one loop the outer loop by flipping it.
-            let mut this_loop: Option<LoopId> = None;
-            for &lp in &loops {
-                let l_edges = crate::topology::loopuse::loop_edges(source, lp)?;
-                if l_edges.contains(&Some(pe)) {
-                    crate::topology::loopuse::flip_loop_orientation(source, lp)?;
-                    this_loop = Some(lp);
-                } else {
-                    crate::topology::face::p1::remove_loop(source, face, lp)?;
-                }
-            }
-
-            // Place a copy of this face into pFaceBrep
-            keep_unported(copy_faces_carrying(k, source, &[face], &mut face_brep, true).map(drop))?;
-
-            // Put the face back together for subsequent testing
-            let this_loop = this_loop.ok_or_else(|| {
-                broken_link(
-                    "no loop of the face holds the loop edge it was collected from, though \
-                     that edge is one of the face's edges",
-                )
-            })?;
-            crate::topology::loopuse::flip_loop_orientation(source, this_loop)?;
-            crate::topology::face::p1::remove_loop(source, face, this_loop)?;
-            for &lp in &loops {
-                crate::topology::face::p1::insert_loop(source, face, lp)?;
-            }
+            ignore_status(copy_filled_loop(k, source, face, pe, &mut face_brep)?.map(drop))?;
         } else {
             // Extend the surface (status ignored; upstream dereferences the NULL result)
             let surface = source.face(face)?.surface.clone().ok_or_else(|| {
@@ -2519,7 +2736,7 @@ fn ext_surface_rebuild(
                 })?;
 
             // Make a face from pSurface
-            keep_unported(
+            ignore_status(
                 crate::blend::fillet_executive::api::create_face_from_surface(
                     k,
                     &mut face_brep,
@@ -2530,7 +2747,7 @@ fn ext_surface_rebuild(
 
             // Make the outer loop of pFace into an inner loop of pNewFace
             let mut remove_brep = new_brep(k)?;
-            keep_unported(
+            ignore_status(
                 copy_faces_carrying(k, source, &[face], &mut remove_brep, true).map(drop),
             )?;
             face_brep = manifold_xor(k, face_brep, remove_brep)?;
@@ -2538,7 +2755,7 @@ fn ext_surface_rebuild(
 
         // Copy faces from pFaceBrep to pTempPatch
         let these = bp1::faces(&face_brep, None)?;
-        keep_unported(
+        ignore_status(
             copy_faces_carrying(k, &mut face_brep, &these, &mut temp_patch, true).map(drop),
         )?;
         test_merge_at_end = true;
@@ -2548,12 +2765,12 @@ fn ext_surface_rebuild(
         let taken = std::mem::replace(patch, Brep::new());
         let (merged, _temp, stat) = piecewise_merge(k, taken, temp_patch, tol)?;
         *patch = merged;
-        keep_unported(stat)?;
+        ignore_status(stat)?;
     }
 
     // Delete the faces we don't want in the patch
     let curves = edge_curves(source, loop_edges)?;
-    keep_unported(trim_patches(k, patch, &curves, source, &faces))?;
+    ignore_status(trim_patches(k, patch, &curves, source, &faces))?;
 
     // Stitch and orient locals
     ignore_status(stitch_and_orient(k, patch))?;
@@ -2561,6 +2778,50 @@ fn ext_surface_rebuild(
     // Extended surfaces are likely much larger than the faces, so fix this.
     ignore_status(crate::topology::brep::p4::shrink_geometry(k, patch))?;
     Ok(ext)
+}
+
+/// Copies into `into` the part of `face`'s surface inside the inner loop that uses `loop_edge`: the
+/// face with that loop, flipped, as its outer one and no other. `source` is put back as it was.
+/// The inner result is the copy's own, whether it is whole as [`copy_faces_carrying`] says.
+fn copy_filled_loop(
+    k: &mut Kernel,
+    source: &mut Brep,
+    face: FaceId,
+    loop_edge: EdgeId,
+    into: &mut Brep,
+) -> Result<Result<bool>> {
+    // Get the loops of the face to copy
+    let loops = crate::topology::face::p2::loops(source, face, false, None)?;
+
+    // For the face to copy, remove all loops except the inner loop that shares an
+    // edge w/ crLoopEdges. Make that one loop the outer loop by flipping it.
+    let mut this_loop: Option<LoopId> = None;
+    for &lp in &loops {
+        let l_edges = crate::topology::loopuse::loop_edges(source, lp)?;
+        if l_edges.contains(&Some(loop_edge)) {
+            crate::topology::loopuse::flip_loop_orientation(source, lp)?;
+            this_loop = Some(lp);
+        } else {
+            crate::topology::face::p1::remove_loop(source, face, lp)?;
+        }
+    }
+
+    // Place a copy of this face into pFaceBrep
+    let copied = copy_faces_carrying(k, source, &[face], into, true).map(|(_, whole)| whole);
+
+    // Put the face back together for subsequent testing
+    let this_loop = this_loop.ok_or_else(|| {
+        broken_link(
+            "no loop of the face holds the loop edge it was collected from, though \
+             that edge is one of the face's edges",
+        )
+    })?;
+    crate::topology::loopuse::flip_loop_orientation(source, this_loop)?;
+    crate::topology::face::p1::remove_loop(source, face, this_loop)?;
+    for &lp in &loops {
+        crate::topology::face::p1::insert_loop(source, face, lp)?;
+    }
+    Ok(copied)
 }
 
 /// `sm_TrimPatches`: removes the patch faces that use no loop curve and those whose
@@ -2595,20 +2856,23 @@ fn trim_patches(
             }
 
             // Get one point in this patch face
-            let (puv, ppt) = match crate::topology::face::p2::points_in_face(k, patch, pf, 1) {
-                Ok(p) => {
-                    if let (Some(&uv), Some(&pt)) = (p.uv.first(), p.pv.first()) {
-                        (uv, pt)
-                    } else {
+            let found = match crate::topology::face::p2::points_in_face(k, patch, pf, 1) {
+                Ok(p) => p.uv.first().copied().zip(p.pv.first().copied()),
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                Err(_) => None,
+            };
+            let (puv, ppt) = match found {
+                Some((uv, pt)) => (Some(uv), pt),
+                // not upstream (#42125): one line across the box of the face's trims can miss a
+                // face bounded by an arc, whose control points reach far past it
+                None => match crate::query::api_queries::face_internal_point(k, patch, pf) {
+                    Ok(pt) => (None, pt),
+                    Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                    Err(_) => {
                         to_delete.push(pf);
                         continue;
                     }
-                }
-                Err(e) if e.is_unported_or_cancelled() => return Err(e),
-                Err(_) => {
-                    to_delete.push(pf);
-                    continue;
-                }
+                },
             };
 
             // Compare with every face that should be done already
@@ -2628,7 +2892,7 @@ fn trim_patches(
                         Err(e) if e.is_unported_or_cancelled() => return Err(e),
                         Err(_) => continue,
                     };
-                if point_in_face(k, patch, pf, tpt, tol, tuv)? {
+                if point_in_face(k, patch, pf, tpt, tol, Some(tuv))? {
                     delete_face = true;
                     break;
                 }
@@ -2652,11 +2916,11 @@ fn point_in_face(
     f: FaceId,
     pt: Point3,
     tol: f64,
-    uv: crate::geom::vector2d::Point2,
+    uv: Option<crate::geom::vector2d::Point2>,
 ) -> Result<bool> {
     let mut pc = PointClassification::new(tol);
     let opts = crate::query::face::p1::Point3dClassifyOptions {
-        guess_uv: Some(uv),
+        guess_uv: uv,
         ..Default::default()
     };
     ignore_status(crate::query::face::p1::point_3d_classify(
@@ -2685,16 +2949,16 @@ pub fn fix_edge_chain_list(
     };
     // SER_MSG(SM_ERR, "Edge chains cannot intersect (e.g., no figure-8 allowed)")
     let figure8 = |vertex| SolidError::blend(OP, BlendFailure::LoopEdgesBranch { vertex });
-    let common = |unused: &[EdgeId], local: &[EdgeId]| -> Vec<EdgeId> {
+    let common = |unused: &UnusedEdges, local: &[EdgeId]| -> Vec<EdgeId> {
         local
             .iter()
             .copied()
-            .filter(|e| unused.contains(e))
+            .filter(|&e| unused.contains(e))
             .collect()
     };
 
     let mut chain_start_count = 0usize;
-    let mut unused = edges.clone();
+    let mut unused = UnusedEdges::new(edges.clone());
     let mut e = first; // Arbitrary starting edge
     let (start_vertex, mut v) = edge_vertices(b, e)?;
 
@@ -2728,10 +2992,7 @@ pub fn fix_edge_chain_list(
         }
 
         // Remove Edge from list sUnusedEdges
-        let id = unused.iter().position(|&x| x == e).unwrap_or(0);
-        if id < unused.len() {
-            unused.remove(id);
-        }
+        unused.take(e);
 
         // Add to output
         edges.push(e);
@@ -2749,7 +3010,7 @@ pub fn fix_edge_chain_list(
         }
 
         // Start a new chain if needed
-        if let Some(&first) = unused.first() {
+        if let Some(first) = unused.first() {
             e = first;
             let (sv, nv) = edge_vertices(b, e)?;
             v = nv;
@@ -2763,6 +3024,85 @@ pub fn fix_edge_chain_list(
         }
     }
     Ok(())
+}
+
+/// The edges `fix_edge_chain_list` has not chained yet, in their input order. Asking for
+/// an edge, taking one and finding the first one left cost a map lookup each, not a walk
+/// of the list, so ordering E edges is no longer quadratic in E (#35835). An id given
+/// more than once counts once per copy, and taking an id takes its earliest copy left,
+/// as removing it from the list did.
+struct UnusedEdges {
+    /// The input edges, in order.
+    order: Vec<EdgeId>,
+    /// For each input position, how many copies of its edge come before it.
+    copy: Vec<usize>,
+    /// For each edge, how many of its copies have been taken.
+    taken: BTreeMap<EdgeId, usize>,
+    /// For each edge, how many of its copies are left.
+    left: BTreeMap<EdgeId, usize>,
+    /// How many copies are left in all.
+    count: usize,
+    /// No position before this one is left.
+    next: usize,
+}
+
+impl UnusedEdges {
+    fn new(order: Vec<EdgeId>) -> Self {
+        let mut left = BTreeMap::new();
+        let copy = order
+            .iter()
+            .map(|&e| {
+                let seen = left.entry(e).or_insert(0usize);
+                *seen += 1;
+                *seen - 1
+            })
+            .collect();
+        Self {
+            count: order.len(),
+            order,
+            copy,
+            taken: BTreeMap::new(),
+            left,
+            next: 0,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    fn contains(&self, e: EdgeId) -> bool {
+        self.left.get(&e).is_some_and(|&n| n > 0)
+    }
+
+    /// The first edge left in input order.
+    fn first(&mut self) -> Option<EdgeId> {
+        while let (Some(&e), Some(&copy)) = (self.order.get(self.next), self.copy.get(self.next)) {
+            if copy >= self.taken.get(&e).copied().unwrap_or(0) {
+                return Some(e);
+            }
+            self.next += 1;
+        }
+        None
+    }
+
+    /// Takes the earliest copy of `e` left. When none is left this takes the first edge
+    /// left instead, as `FindElement`'s index 0 did.
+    fn take(&mut self, e: EdgeId) {
+        let e = if self.contains(e) {
+            e
+        } else {
+            match self.first() {
+                Some(first) => first,
+                None => return,
+            }
+        };
+        if let Some(n) = self.left.get_mut(&e) {
+            *n -= 1;
+        }
+        *self.taken.entry(e).or_insert(0) += 1;
+        self.count -= 1;
+    }
 }
 
 /// `SmEdge::GetEdgeNumberInBrep` (CO-PORTED): the index of `e` in its B-rep's
@@ -2855,28 +3195,6 @@ fn edge_box(k: &Kernel, b: &Brep, e: EdgeId) -> Extent3d {
         .ok()
         .and_then(|bb| bb.normal)
         .unwrap_or_default()
-}
-
-/// The curve a face-intersection classification classifies (`GetCurve`).
-fn cc_curve<'c>(
-    geometry: &'c IntersectObjects<'_>,
-    cc: &crate::intersect::curve_class::p1::CurveClassification<
-        crate::topology::face::p3::IntersectObject,
-    >,
-) -> Result<&'c Curve> {
-    use crate::intersect::point_class::ClassGeometry;
-    let handle = cc.curve().ok_or_else(|| {
-        broken_link(
-            "a curve classification of the face intersection names no curve, though the \
-             intersection classifies each of its curves",
-        )
-    })?;
-    geometry.curve(handle).ok_or_else(|| {
-        broken_link(
-            "the face intersection's geometry does not hold a curve its classification names, \
-             though the classification was made of that geometry's curves",
-        )
-    })
 }
 
 /// `CopyFaces` from one B-rep into another with both B-reps' own attributes
@@ -3098,6 +3416,120 @@ mod tests {
         fix_edge_chain_list(&b, &mut edges, &mut starts).unwrap();
         assert_eq!(edges, closed);
         assert_eq!(starts, vec![0, 1]);
+    }
+
+    /// `fix_edge_chain_list` as it was before #35835, walking a list of the unused edges.
+    fn fix_edge_chain_list_by_list(
+        b: &Brep,
+        edges: &mut Vec<EdgeId>,
+        chain_start: &mut Vec<usize>,
+    ) -> Result<()> {
+        let Some(&first) = edges.first() else {
+            chain_start.clear();
+            return Ok(());
+        };
+        let figure8 = |vertex| SolidError::blend(OP, BlendFailure::LoopEdgesBranch { vertex });
+        let common = |unused: &[EdgeId], local: &[EdgeId]| -> Vec<EdgeId> {
+            local
+                .iter()
+                .copied()
+                .filter(|e| unused.contains(e))
+                .collect()
+        };
+        let mut chain_start_count = 0usize;
+        let mut unused = edges.clone();
+        let mut e = first;
+        let (start_vertex, mut v) = edge_vertices(b, e)?;
+        edges.clear();
+        chain_start.clear();
+        chain_start.push(0);
+        let local = vertex::edges(b, start_vertex, None)?;
+        if common(&unused, &local).len() > 2 {
+            return Err(figure8(start_vertex));
+        }
+        while !unused.is_empty() {
+            chain_start_count += 1;
+            let mut local = vertex::edges(b, v, None)?;
+            let id = local.iter().position(|&x| x == e).unwrap_or(0);
+            if id < local.len() {
+                local.remove(id);
+            }
+            let connected = common(&unused, &local);
+            if connected.len() > 1 {
+                return Err(figure8(v));
+            }
+            let id = unused.iter().position(|&x| x == e).unwrap_or(0);
+            if id < unused.len() {
+                unused.remove(id);
+            }
+            edges.push(e);
+            if let [next] = connected.as_slice() {
+                e = *next;
+                v = edge::other_vertex(b, e, Some(v))?.unwrap();
+                continue;
+            }
+            if let Some(&first) = unused.first() {
+                e = first;
+                let (sv, nv) = edge_vertices(b, e)?;
+                v = nv;
+                chain_start.push(chain_start_count);
+                let local = vertex::edges(b, sv, None)?;
+                if common(&unused, &local).len() > 2 {
+                    return Err(figure8(sv));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The edge sets tracked by id give the same chains, chain starts and refusals as the
+    /// list they replace (#35835): two face loops of a box, shuffled, with repeated ids,
+    /// and every edge of the box (three meet at each corner, a figure 8).
+    #[test]
+    fn fix_edge_chain_list_matches_the_list_it_replaces() {
+        let mut k = Kernel::default();
+        let b = create_box(&mut k, Point3::ZERO, 1.0, 2.0, 3.0).unwrap();
+        let faces = bp1::faces(&b, None).unwrap();
+        let loops: Vec<Vec<EdgeId>> = faces
+            .iter()
+            .map(|&f| face_edges(&b, f, false).unwrap())
+            .collect();
+        // Two faces that share no edge.
+        let other = loops[1..]
+            .iter()
+            .find(|l| l.iter().all(|e| !loops[0].contains(e)))
+            .unwrap();
+        let two: Vec<EdgeId> = loops[0].iter().chain(other).copied().collect();
+        let mut cases = vec![
+            loops[0].clone(),
+            two.clone(),
+            bp1::edges(&b, None).unwrap(),
+            vec![two[0], two[0]],
+            vec![two[0], two[1], two[0], two[5], two[1]],
+            vec![two[2], two[6], two[2], two[4], two[0], two[6]],
+        ];
+        // Deterministic shuffles of the two loops.
+        for step in [3usize, 5, 7] {
+            let n = two.len();
+            cases.push((0..n).map(|i| two[(i * step) % n]).collect());
+        }
+        // The refusals differ only in the line that made them.
+        let shown = |result: Result<()>| {
+            let text = format!("{result:?}");
+            text.split(", origin:")
+                .next()
+                .unwrap_or_default()
+                .to_owned()
+        };
+        for case in cases {
+            let (mut new, mut new_starts) = (case.clone(), vec![9]);
+            let (mut old, mut old_starts) = (case.clone(), vec![9]);
+            let new_result = fix_edge_chain_list(&b, &mut new, &mut new_starts);
+            let old_result = fix_edge_chain_list_by_list(&b, &mut old, &mut old_starts);
+            assert_eq!(shown(new_result), shown(old_result), "{case:?}");
+            assert_eq!(new, old, "{case:?}");
+            assert_eq!(new_starts, old_starts, "{case:?}");
+        }
     }
 
     #[test]

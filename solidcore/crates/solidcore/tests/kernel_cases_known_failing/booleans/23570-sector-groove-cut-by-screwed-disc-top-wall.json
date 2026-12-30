@@ -1,5 +1,5 @@
 {
   "issue": "tangency-labs/solidcraft#23885",
-  "reason": "refused by name, a loop left open across the cut (the growth check refuses it first on macOS, the witness check on Linux; both share one message): the swept disc's and the groove's walls are nets about 4e-5 off their exact screw surfaces, which touch exactly here, so the contact comes out in pieces; building the cut, V = 479 pi / 24, is the filed follow-up (nets at 2e-6 build it: the -tight-nets case)",
-  "fails": "call 4 (boolean) refused: the intersection loop is left open across the cut: the curves where the two bodies meet do not close within a tolerance the result can carry, so the faces on either side of the gap cannot take one class"
+  "reason": "refused by name (`ResultBoundsNoMaterial`, #31708): with det's platform-independent maths (#13866), the swept disc's and the groove's walls are nets about 4e-5 off their exact screw surfaces, so the cut leaves faces whose regions are all void and `solid_result_holds` refuses it by name on every platform; building the cut, V = 479 pi / 24, is the filed follow-up (nets at 2e-6 build it: the -tight-nets case)",
+  "fails": "call 4 (boolean) refused: the result of two solids keeps faces that bound no material: every region of it is void, so its volume is 0 though faces are left"
 }

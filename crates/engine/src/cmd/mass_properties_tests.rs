@@ -418,6 +418,74 @@ fn repeated_occurrences_report_world_body_names_matching_measure() {
     assert!(names.contains(&"Bolt (2) (Part:2)"), "{names:?}");
 }
 
+/// A body its feature failed to build is measured as not built, with the feature's error, under
+/// its own name and under its name in the component's second placement (#30248).
+#[test]
+fn measuring_a_body_its_feature_failed_to_build_names_the_failure_in_every_placement() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "10 mm"}));
+    let part = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    let comp = part["component"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length": "w", "width": 10, "height": 10, "name": "Box", "body_name": "Box"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.copy", json!({"component": comp, "translate": [0, 40, 0]}));
+    let measured = run(&mut s, "inspect.measure", json!({"names_only": true}));
+    let names: Vec<&str> = measured["bodies"].as_array().unwrap().iter().filter_map(|b| b["name"].as_str()).collect();
+    assert!(names.contains(&"Box") && names.contains(&"Box (Part:2)"), "{names:?}");
+    run(&mut s, "parameters.change", json!({"name": "w", "expression": "0 mm"}));
+    let feature = s.doc.features.iter().find(|f| f.name == "Box").map(|f| f.id).unwrap();
+    assert!(s.model.result(feature).is_some_and(|r| r.error.is_some()), "the box of no length fails");
+    for name in ["Box", "Box (Part:2)"] {
+        let e = s.execute("inspect.measure", &json!({"bodies": [name]})).unwrap_err().to_string();
+        assert!(e.contains(&format!("body `{name}` is not built: feature `Box` failed")), "{name}: {e}");
+    }
+    let e = s.execute("inspect.measure", &json!({"bodies": ["Box (Part:3)"]})).unwrap_err().to_string();
+    assert!(e.contains("unknown body name"), "{e}");
+}
+
+/// So is a body a feature keeps the name of apart from those it makes: one a join left apart, and the
+/// material a cut kept; and the second body of a cut.
+#[test]
+fn measuring_a_body_a_failed_join_or_cut_left_names_the_failure() {
+    let block = json!({"length": 8, "width": 10, "height": 10, "corner": [20, 10, 0], "operation": "join", "targets": ["Bar"], "name": "Second"});
+    let slot = json!({"length": 1, "width": 30, "height": 30, "corner": [6, -10, -10], "operation": "cut", "targets": ["Bar"], "name": "Second"});
+    let mut kept = slot.clone();
+    kept["keep_removed"] = json!(true);
+    for (what, second, body) in [("join", block, "Bar (1)"), ("cut", slot, "Bar (1)"), ("kept material", kept, "Body1")] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 10, "name": "Bar", "body_name": "Bar"}));
+        run(&mut s, "solid.box", second);
+        run(&mut s, "body.rename", json!({"body": body, "name": "Lug"}));
+        run(&mut s, "inspect.measure", json!({"bodies": ["Lug"]}));
+        run(&mut s, "timeline.suppress", json!({"feature": "Bar", "suppressed": true}));
+        let e = s.execute("inspect.measure", &json!({"bodies": ["Lug"]})).unwrap_err().to_string();
+        assert!(e.contains("body `Lug` is not built: feature `Second` failed"), "{what}: {e}");
+    }
+}
+
+/// A body named twice in `bodies` is measured once, as `inspect.center_of_mass` and
+/// `inspect.clearance` take it; it is not refused as an unknown name. A name no body has is
+/// refused and named.
+#[test]
+fn measuring_a_body_named_twice_measures_it_once() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 20, "height": 30, "body_name": "A"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [50, 0, 0], "operation": "new", "body_name": "B"}));
+    let once = run(&mut s, "inspect.measure", json!({"bodies": ["A"]}));
+    let twice = run(&mut s, "inspect.measure", json!({"bodies": ["A", "A"]}));
+    assert_eq!(twice, once);
+    assert_eq!(twice["bodies"].as_array().map(Vec::len), Some(1), "{twice}");
+    assert_eq!(num(&twice["total"]["volume_mm3"]), 6000.0, "{twice}");
+    let mixed = run(&mut s, "inspect.measure", json!({"bodies": ["B", "A", "B"], "count_only": true}));
+    assert_eq!(mixed["body_count"], 2, "{mixed}");
+    let e = s.execute("inspect.measure", &json!({"bodies": ["A", "A", "Nope"]})).unwrap_err().to_string();
+    assert!(e.contains("unknown body name `Nope`"), "{e}");
+    // Picked as items, a body that is not there is named too, not called an item that can't be measured.
+    let e =
+        s.execute("inspect.measure", &json!({"items": [{"type": "body", "name": "A"}, {"type": "body", "name": "Nope"}]})).unwrap_err().to_string();
+    assert!(e.contains("no body named 'Nope'"), "{e}");
+}
+
 #[test]
 fn nested_repeated_subassembly_reports_canonical_paths_warnings_and_mass() {
     let mut s = Session::default();

@@ -4,6 +4,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::schema::surface_analysis::{ZebraLight, ZebraPattern};
 use crate::{Session, SurfaceAnalysis};
 
 /// Stable identity of an effect slot, retained when its analysis is replaced.
@@ -35,6 +36,12 @@ pub enum StatusKind {
 pub enum StatusSetting {
     Zebra {
         stripes: f64,
+        /// Left out for the reflection.
+        #[serde(default, skip_serializing_if = "ZebraPattern::is_reflection")]
+        pattern: ZebraPattern,
+        /// The light of the isophotes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        light: Option<ZebraLight>,
     },
     Draft {
         /// Normalised pull direction.
@@ -64,6 +71,15 @@ pub enum StatusSetting {
         min_mm: f64,
         /// The thickest wall wanted, if one is.
         max_mm: Option<f64>,
+        /// Measurement method (`ray` or `ball`).
+        #[serde(default)]
+        method: crate::ThicknessMethod,
+        /// Focus mode: show in-range faces in body shading and colour only out-of-range regions.
+        #[serde(default)]
+        focus: bool,
+        /// Margin (mm) around sharp convex edges excluded from thin-wall counts and shading.
+        #[serde(default)]
+        edge_margin_mm: f64,
     },
     Continuity {
         /// Number of persistent seam records currently shaded.
@@ -224,7 +240,10 @@ impl Session {
         let analysis = self
             .analysis
             .map(|a| match a {
-                SurfaceAnalysis::Zebra { stripes } => ("inspect.zebra", StatusSetting::Zebra { stripes }, false),
+                SurfaceAnalysis::Zebra { stripes, light } => {
+                    let (pattern, light) = ZebraLight::shown(light);
+                    ("inspect.zebra", StatusSetting::Zebra { stripes, pattern, light }, false)
+                }
                 SurfaceAnalysis::Draft { pull, angle } => ("inspect.draft", StatusSetting::Draft { pull: pull.into(), angle_deg: angle }, true),
                 SurfaceAnalysis::Overhang { direction, angle, angle_tolerance_deg } => {
                     ("inspect.overhang", StatusSetting::Overhang { direction: direction.into(), angle_deg: angle, angle_tolerance_deg }, true)
@@ -232,7 +251,9 @@ impl Session {
                 SurfaceAnalysis::Environment => ("inspect.environment_map", StatusSetting::Environment, false),
                 SurfaceAnalysis::Access { dir } => ("inspect.accessibility", StatusSetting::Accessibility { direction: dir.into() }, true),
                 SurfaceAnalysis::Curvature { radius } => ("inspect.curvature_map", StatusSetting::Curvature { radius_mm: radius }, true),
-                SurfaceAnalysis::Thickness { min, max } => ("inspect.thickness", StatusSetting::Thickness { min_mm: min, max_mm: max }, true),
+                SurfaceAnalysis::Thickness { min, max, method, focus, edge_margin } => {
+                    ("inspect.thickness", StatusSetting::Thickness { min_mm: min, max_mm: max, method, focus, edge_margin_mm: edge_margin }, true)
+                }
             })
             .or_else(|| {
                 (self.single_surface_analysis && !self.continuity.is_empty()).then_some((

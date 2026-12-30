@@ -96,13 +96,14 @@ use crate::blend::fillet_corner::p3::{
 use crate::blend::fillet_corner::topology::{corner_input, no_original_face, set_up};
 use crate::blend::fillet_custom_solver::SurfaceId;
 use crate::blend::fillet_executive::p3::{ErrorInfo, FilletExecutive};
-use crate::blend::fillet_geom::p1::FilletErrorType;
 use crate::blend::fillet_geom::p1::{
     FilStatus, FilletBrep, FilletCornerId, FilletCornerType, FilletEdgeType, FilletGeomId,
     FilletGeomType, FilletSolverId, FilletVertex, FilletVertexType,
 };
+use crate::blend::fillet_geom::p1::{FilletErrorType, SplitHints};
 use crate::blend::fillet_geom::p2::{srf_srf_intersection, SrfSrfOptions};
 use crate::blend::fillet_geom::p4::set_edge_curve;
+use crate::blend::fillet_geom::p5::FilletEdgeContext;
 use crate::blend::fillet_section::section::{GnSectionFsg, GN_DEFAULT_THUMBWEIGHT};
 use crate::blend::fillet_solver::p1::{
     FilletExecutiveRef, FilletSolver, FilletSolverType, FilletSurfaceGenerator,
@@ -113,7 +114,6 @@ use crate::curve::curve::p1::GlobalPointSolveOptions;
 use crate::curve::curve::{Curve, CurveKind};
 use crate::error::blend::{BlendFailure, CornerInput, CornerPatchMiss, FilletSetUp, SolverFailure};
 use crate::error::{ignored, EntityRef, Failure, Result, SolidError, SM_ERR, SM_ERR_NULL_POINTER};
-use crate::geom::extent3d::Extent3d;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::geom::solution_array::SolutionObject;
 use crate::geom::vector2d::Point2;
@@ -124,6 +124,8 @@ use crate::kernel::Kernel;
 use crate::math::{rad_to_deg, Point3, Vec3, BIG_DOUBLE, EFF_ZERO, PI};
 use crate::nurbs::b_spline_surface::BSplineSurface;
 use crate::nurbs::knots::Side;
+use crate::surface::surface::p4::NoObject;
+use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::Surface;
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::face::p2 as face_p2;
@@ -274,7 +276,13 @@ impl FilletCorner {
         corners: &[FilletCorner],
     ) -> Result<()> {
         self.update_split_face_with_breps_apart_from(
-            k, pseudo, target, orig_face, split_face, corners, None,
+            k,
+            pseudo,
+            target,
+            orig_face,
+            split_face,
+            corners,
+            SplitHints::default(),
         )
     }
 
@@ -289,19 +297,13 @@ impl FilletCorner {
         orig_face: FaceId,
         split_face: FaceId,
         corners: &[FilletCorner],
-        new_face_box: Option<&Extent3d>,
+        split: SplitHints<'_>,
     ) -> Result<()> {
         for &v in &self.vertices {
-            pseudo.update_split_face_apart_from(
-                k,
-                v,
-                target,
-                orig_face,
-                split_face,
-                new_face_box,
-            )?;
+            pseudo.update_split_face_apart_from(k, v, target, orig_face, split_face, split)?;
         }
-        for &e in &self.edges {
+        // (the rib's pieces past the end face's corner lie on the side face too)
+        for &e in self.edges.iter().chain(&self.foot_ribs) {
             pseudo.update_edge_split_face_apart_from(
                 k,
                 e,
@@ -309,7 +311,7 @@ impl FilletCorner {
                 Some(split_face),
                 target,
                 corners,
-                new_face_box,
+                split,
             )?;
         }
         Ok(())
@@ -400,14 +402,31 @@ impl FilletCorner {
         let edge_param2 = pseudo.fillet_vertexuse(vu2)?.tsect_pnt().curve_parameter;
         let side_edge =
             eu1::edge(target, side_eu1)?.ok_or_else(|| null_deref("side edge use without edge"))?;
-        let side_edge_curve = target
-            .edge(side_edge)?
+        let (side_eu_for_1, step1) = pseudo
+            .fillet_vertexuse(vu1)?
+            .side_edgeuse()
+            .unwrap_or((side_eu1, 0));
+        let (side_eu_for_2, step2) = match pseudo.fillet_vertexuse(vu2)?.side_edgeuse() {
+            Some(pair) => pair,
+            None => (side_eu1, 0),
+        };
+        let side_edge1 = eu1::edge(target, side_eu_for_1)?
+            .ok_or_else(|| null_deref("side edge use without edge"))?;
+        let side_edge2 = eu1::edge(target, side_eu_for_2)?
+            .ok_or_else(|| null_deref("side edge use without edge"))?;
+        let side_edge_curve1 = target
+            .edge(side_edge1)?
+            .curve
+            .as_ref()
+            .ok_or_else(|| null_deref("side edge without curve"))?;
+        let side_edge_curve2 = target
+            .edge(side_edge2)?
             .curve
             .as_ref()
             .ok_or_else(|| null_deref("side edge without curve"))?;
         // fork 66b02de passes these on (SER)
-        let pnt1 = side_edge_curve.evaluate_point(k, edge_param1)?;
-        let pnt2 = side_edge_curve.evaluate_point(k, edge_param2)?;
+        let pnt1 = side_edge_curve1.evaluate_point(k, edge_param1)?;
+        let pnt2 = side_edge_curve2.evaluate_point(k, edge_param2)?;
 
         // See if we have coincident geometry, i.e. two rails intersect at this vertex.
         let gap_dist = pnt1.distance(pnt2);
@@ -425,11 +444,29 @@ impl FilletCorner {
                     .ok_or_else(|| null_deref("m_cpVertex is NULL"))?,
             )?
             .point;
-        let near1 = pnt1.distance(vert_pnt) < pnt2.distance(vert_pnt);
-        let (pnt_l, t_l, pnt_s, t_s) = if near1 {
-            (pnt2, edge_param2, pnt1, edge_param1)
+        let near1 = if step1 == step2 {
+            pnt1.distance(vert_pnt) < pnt2.distance(vert_pnt)
         } else {
-            (pnt1, edge_param1, pnt2, edge_param2)
+            step1 < step2
+        };
+        let (pnt_l, t_l, eu_l, pnt_s, t_s, eu_s) = if near1 {
+            (
+                pnt2,
+                edge_param2,
+                (side_edge2 != side_edge).then_some(side_eu_for_2),
+                pnt1,
+                edge_param1,
+                (side_edge1 != side_edge).then_some(side_eu_for_1),
+            )
+        } else {
+            (
+                pnt1,
+                edge_param1,
+                (side_edge1 != side_edge).then_some(side_eu_for_1),
+                pnt2,
+                edge_param2,
+                (side_edge2 != side_edge).then_some(side_eu_for_2),
+            )
         };
         let (large_fg, small_fg, vu_on_large_fg, vu_on_small_fg) = if near1 {
             (fillet_geom2, fillet_geom1, vu2, vu1)
@@ -437,11 +474,15 @@ impl FilletCorner {
             (fillet_geom1, fillet_geom2, vu1, vu2)
         };
         let side_face = if near1 {
-            eu1::face(target, side_eu1)?
+            eu1::face(target, side_eu_for_1)?
         } else {
-            let radial = eu1::radial(target, side_eu1)?
-                .ok_or_else(|| null_deref("side edge use without radial partner"))?;
-            eu1::face(target, radial)?
+            let eu2_on_face = if pseudo.fillet_vertexuse(vu2)?.side_edgeuse().is_some() {
+                side_eu_for_2
+            } else {
+                eu1::radial(target, side_eu1)?
+                    .ok_or_else(|| null_deref("side edge use without radial partner"))?
+            };
+            eu1::face(target, eu2_on_face)?
         };
 
         // Need to extend the side surface (made here, before anything changes, so that its
@@ -452,20 +493,13 @@ impl FilletCorner {
             .surface
             .as_ref()
             .ok_or_else(|| null_deref("side face without surface"))?;
-        // Not upstream (which extends, then copies as an analytic surface when it can): the
-        // side surface is taken as what it is first (a planar net as its plane), and that is
-        // extended. The same surface, a plane widened as a plane by any distance, where the
-        // continuation of its degree-1 net is measured only so far beside the net (a model at
-        // 1e5 whose rails meet the side edge 3e4 apart asks 3e5 of a net that gives 2e5).
-        let new_analytic_surface = side_surface
-            .copy_and_add_analytics(k)?
-            .extended_sides(
-                k,
-                &crate::surface::side::BoxSide::ALL,
-                crate::surface::extend::Continuity::Tangent,
-                10.0 * gap_dist,
-            )?
-            .surface;
+        // Take the side surface as its analytic kind first so planar B-spline nets widen
+        // as planes by any distance. When that produces (or starts from) an open surface
+        // of revolution whose generator is not a circle arc, `extended_sides` leaves the
+        // sides around the axis untouched (`SideExtension::AroundAxis`), so widen its
+        // angular sweep around the axis before extending along the generator.
+        let new_analytic_surface =
+            extend_concave_side_surface(k, side_surface, [pnt_l, pnt_s], 10.0 * gap_dist)?;
 
         // pAdjustVert comes in with two mates, in the common face: the other ends of its
         // SM_FE_CROSS_SECTION FilletEdges. Each cross section's fillet geometry (its edge
@@ -502,6 +536,16 @@ impl FilletCorner {
         // Create two new FilletVertices where each rail hits the side edge.
         let new_vert_l = new_rail_x_edgeuse_vertex_in(k, pseudo, corner, pnt_l, t_l)?; // "Large"
         let new_vert_s = new_rail_x_edgeuse_vertex_in(k, pseudo, corner, pnt_s, t_s)?; // "Small"
+        if let Some(eu) = eu_l {
+            pseudo
+                .fillet_vertex_mut(new_vert_l)?
+                .set_point_class(PointClassType::Edgeuse, Some(EntityRef::Edgeuse(eu)));
+        }
+        if let Some(eu) = eu_s {
+            pseudo
+                .fillet_vertex_mut(new_vert_s)?
+                .set_point_class(PointClassType::Edgeuse, Some(EntityRef::Edgeuse(eu)));
+        }
         self.vertices.push(new_vert_l);
         self.vertices.push(new_vert_s);
 
@@ -573,6 +617,248 @@ impl FilletCorner {
 
         Ok(())
     }
+
+    /// Not upstream (tangency-labs/solidcraft#39736): the side face of a mitre's gap
+    /// ([`FilletCorner::bevel_gap_patch`]) continued straight along its end tangents
+    /// ([`Continuity::Ruled`](crate::surface::extend::Continuity::Ruled)), and that face, for
+    /// the side cut `cut`, where the gap lies on it and not on the surface `context` holds.
+    ///
+    /// The rounds are traced on offsets of the faces, and an offset surface carries a
+    /// free-form base on straight ([`crate::surface::offset_surface`]). The mitre's end, where
+    /// the smaller round's rail meets the larger round past the side edge, lies on that
+    /// continuation. [`FilletCorner::adjust_concave_corner_topology`] mirrors the face instead
+    /// (`Continuity::Tangent`), which leaves the straight one with the square of the distance:
+    /// at the foot of a curved, leaning blade the end stood 1.6e-4 off it at a radius of 0.3,
+    /// and the cut had no curve through its ends.
+    ///
+    /// The rule is where the mitre's end lies: the straight surface is taken when the end is
+    /// farther than the corner's tolerance from the held one and within it of the straight one.
+    /// `None`, and the held surface stays, otherwise, for any other edge or corner, for an end
+    /// not placed yet, for a face that both continue alike (a cylinder, cone, sphere, torus or
+    /// revolved circle, as itself), and for one that cannot be continued straight.
+    ///
+    /// Rounds only: chamfers that meet on one face can get one offset for the whole edge, so one
+    /// let through here could come out the wrong size (tangency-labs/solidcraft#41144). Chamfers
+    /// that need this surface stay refused; those that build without it are not touched.
+    ///
+    /// # Errors
+    /// Those of the topology reads, of the drops and of the extension.
+    pub(crate) fn straight_gap_side(
+        &self,
+        k: &Kernel,
+        target: &Brep,
+        pseudo: &FilletBrep,
+        cut: EdgeId,
+        context: &impl FilletEdgeContext,
+    ) -> Result<Option<(FaceId, Surface)>> {
+        if !self.bevel_gap_patch
+            || pseudo.fillet_edge(cut)?.fillet_edge_type() != FilletEdgeType::FilletXSideFace
+            || !cuts_a_round(pseudo, cut, context)?
+        {
+            return Ok(None);
+        }
+        let Some(face) = pseudo.fillet_edge(cut)?.original_face() else {
+            return Ok(None);
+        };
+        let (Some(mirrored), Some(own)) = (
+            context.extended_surface(self, face)?,
+            target.face(face)?.surface.as_ref(),
+        ) else {
+            return Ok(None);
+        };
+        // the mitre's end, and the gap along the side edge between the two rails
+        let mut mitre_end = None;
+        for v in edge_ends(pseudo, cut)?.into_iter().flatten() {
+            let record = pseudo.fillet_vertex(v)?;
+            if record.fillet_vertex_type() == FilletVertexType::FilletXFillet
+                && record.is_processed()
+            {
+                mitre_end = Some(pseudo.vertex_point(v)?);
+            }
+        }
+        let mut gap = None;
+        for &e in &self.edges {
+            if pseudo.fillet_edge(e)?.fillet_edge_type() == FilletEdgeType::OnEdge {
+                if let [Some(a), Some(b)] = edge_ends(pseudo, e)? {
+                    gap = Some(pseudo.vertex_point(a)?.distance(pseudo.vertex_point(b)?));
+                }
+            }
+        }
+        let (Some(end), Some(gap)) = (mitre_end, gap) else {
+            return Ok(None);
+        };
+        let holds_end = |surface: &Surface| -> Result<bool> {
+            let domain = surface.natural_uv_domain_with_nurb(k)?;
+            let foot =
+                surface.drop_point::<NoObject>(k, end, &domain, &DropPointOptions::default())?;
+            Ok(foot.success
+                && surface.evaluate_point(k, foot.result_uv)?.distance(end) <= self.approx_tol_3d)
+        };
+        let own = own.copy_and_add_analytics(k)?;
+        if crate::surface::offset_surface::closed_turn(k, &own)?.is_some() || holds_end(mirrored)? {
+            return Ok(None);
+        }
+        let straight = match own.extended_sides(
+            k,
+            &crate::surface::side::BoxSide::ALL,
+            crate::surface::extend::Continuity::Ruled,
+            GAP_SIDE_REACH * gap,
+        ) {
+            Err(SolidError::ExtendRefused { .. }) => return Ok(None),
+            extended => extended?.surface,
+        };
+        Ok(holds_end(&straight)?.then_some((face, straight)))
+    }
+}
+
+/// How far [`FilletCorner::straight_gap_side`] extends the side face past its sides, in lengths
+/// of the gap between the two rails on the side edge: as far as
+/// [`FilletCorner::adjust_concave_corner_topology`] does.
+const GAP_SIDE_REACH: f64 = 10.0;
+
+/// Whether every blend that fillet edge `e` bounds is a round: not a chamfer, nor any other
+/// blend sized by a chamfer's setbacks.
+fn cuts_a_round(pseudo: &FilletBrep, e: EdgeId, context: &impl FilletEdgeContext) -> Result<bool> {
+    let mut round = false;
+    for eu in edge::edgeuses(pseudo.brep(), e, None, None)? {
+        let Some(geom) = pseudo.fillet_edgeuse(eu)?.fillet_geom() else {
+            continue;
+        };
+        let Some(solver) = pseudo.geom(geom)?.fillet_solver() else {
+            continue;
+        };
+        let solver = context.solver(solver)?;
+        let linear = solver.fillet_surface_generator().is_none_or(|g| {
+            g.fillet_surface_generator_type() == FilletSurfaceGeneratorType::Linear
+        });
+        if linear || solver.chamfer.is_some() {
+            return Ok(false);
+        }
+        round = true;
+    }
+    Ok(round)
+}
+
+/// The start and end vertices of fillet edge `e`.
+fn edge_ends(pseudo: &FilletBrep, e: EdgeId) -> Result<[Option<VertexId>; 2]> {
+    let (start, end) = edge::start_end_vertices(pseudo.brep(), e)?;
+    Ok([start, end])
+}
+
+/// Extends a concave corner's side surface past every side of its natural domain by
+/// `distance`.
+///
+/// The surface is converted to its analytic kind first so planar B-spline nets widen as
+/// planes by any distance. When that produces (or starts from) an open surface of
+/// revolution whose generator is not a circle arc, [`Surface::extended_sides`] leaves the
+/// sides around the axis unextended (`SideExtension::AroundAxis`). In that case, widen
+/// the revolution's angular sweep around its axis by the angle corresponding to
+/// `distance` at `corner_points` (capped at a quarter of the open turn on each side so the
+/// widened sweep stays strictly below a full turn) before extending along the generator.
+fn extend_concave_side_surface(
+    k: &Kernel,
+    side_surface: &Surface,
+    corner_points: [Point3; 2],
+    distance: f64,
+) -> Result<Surface> {
+    let analytic = side_surface.copy_and_add_analytics(k)?;
+    let extended = analytic.extended_sides(
+        k,
+        &crate::surface::side::BoxSide::ALL,
+        crate::surface::extend::Continuity::Tangent,
+        distance,
+    )?;
+    if !extended
+        .sides
+        .contains(&crate::surface::extend::SideExtension::AroundAxis)
+    {
+        return Ok(extended.surface);
+    }
+    let Some(widened) = widen_revolution_sweep_around_axis(k, &analytic, corner_points, distance)?
+    else {
+        return Ok(extended.surface);
+    };
+    widened
+        .extended_sides(
+            k,
+            &crate::surface::side::BoxSide::ALL,
+            crate::surface::extend::Continuity::Tangent,
+            distance,
+        )?
+        .surface
+        .copy_and_add_analytics(k)
+}
+
+/// Widens an open [`crate::surface::surf_of_revolution::SurfOfRevolution`] (or offset
+/// stack wrapping one) around its revolution axis on both sweep ends by the angle
+/// corresponding to arc length `distance` at `corner_points`, capped at a quarter of the
+/// remaining open turn on each side. Returns `Ok(None)` when the surface is not an open
+/// surface of revolution or no positive widening applies.
+fn widen_revolution_sweep_around_axis(
+    k: &Kernel,
+    surface: &Surface,
+    corner_points: [Point3; 2],
+    distance: f64,
+) -> Result<Option<Surface>> {
+    if !(distance.is_finite() && distance > 0.0) {
+        return Ok(None);
+    }
+    let mut offsets = Vec::new();
+    let mut carrier = surface;
+    while let crate::surface::surface::SurfaceKind::OffsetSurface(o) = carrier.kind() {
+        offsets.push(o.offset_distance());
+        carrier = o.base_surface();
+    }
+    let crate::surface::surface::SurfaceKind::SurfOfRevolution(rev) = carrier.kind() else {
+        return Ok(None);
+    };
+    let dom = rev.step_uv_domain();
+    let u_min = dom.min().x;
+    let u_max = dom.max().x;
+    let open_deg = 360.0 - (u_max - u_min);
+    if !(open_deg.is_finite() && open_deg > 0.0) {
+        return Ok(None);
+    }
+    let pos = rev.position();
+    let origin = pos.origin();
+    let axis = pos.z_axis().unitize_or_z();
+    let mut min_radius: Option<f64> = None;
+    for p in corner_points {
+        let v = p - origin;
+        let rad = (v - axis * v.dot(axis)).length();
+        if rad.is_finite() && rad > EFF_ZERO {
+            min_radius = Some(match min_radius {
+                Some(cur) => cur.min(rad),
+                None => rad,
+            });
+        }
+    }
+    let Some(radius) = min_radius else {
+        return Ok(None);
+    };
+    let delta_deg = rad_to_deg(distance / radius).min(0.25 * open_deg);
+    if !(delta_deg.is_finite() && delta_deg > EFF_ZERO) {
+        return Ok(None);
+    }
+    let mut widened = rev.clone_exact();
+    let new_dom = crate::geom::extent2d::Extent2d::from_bounds(
+        u_min - delta_deg,
+        dom.min().y,
+        u_max + delta_deg,
+        dom.max().y,
+    );
+    widened.adjust_step_uv_domain(k, &new_dom)?;
+    let mut out = Surface::from(widened);
+    for &d in offsets.iter().rev() {
+        out = Surface::from(crate::surface::offset_surface::OffsetSurface::new(
+            k,
+            d,
+            out,
+            true,
+            crate::surface::offset_surface::SS_UNKNOWN,
+        )?);
+    }
+    Ok(Some(out))
 }
 
 impl FilletCorner {
@@ -1590,18 +1876,7 @@ impl FilletCorner {
         let law = if opposite_fsg_type == FilletSurfaceGeneratorType::Linear {
             return Err(miss(CornerPatchMiss::LinearOppositeFillet)); // Not yet handled
         } else {
-            if opposite_rad <= end_rad || opposite_rad <= start_rad {
-                return Err(miss(CornerPatchMiss::OppositeRadiusNotLarger));
-            }
-            FilletLaw::bspline_elliptical(
-                start_rad,
-                end_rad,
-                opposite_rad,
-                angle_span,
-                0.0,
-                0.0,
-                None,
-            )?
+            corner_fillet_law(start_rad, end_rad, opposite_rad, angle_span)?
         };
 
         // the temporary solver's identity: past the solver table
@@ -2182,6 +2457,48 @@ fn new_rail_x_edgeuse_vertex_in(
     Ok(v)
 }
 
+/// Radius law for [`FilletCorner::make_variable_radius_fillet_with`].
+///
+/// Not upstream (#30530): `start_rad`, `end_rad` and `opposite_rad` are computed numerically
+/// from curve/surface drops (`~1e-14` rounding). When both flanking cross-sections share the
+/// same radius `r` within the `1e-8` relative tolerance already used to check each cross
+/// section's circularity, [`FilletLaw::bspline_elliptical`] collapses identically to the
+/// constant radius `r` for every `outer_radius > r`; returning a constant [`FilletLaw::linear`]
+/// whenever `opposite_rad` reaches `r` within `rad_tol` avoids `0 / 0` cancellation and stops
+/// rounding at `opposite_rad == r` from flipping mirror-symmetric corners between variable-radius
+/// and Coons patches. When the flanking radii differ, `opposite_rad` must clear both by `rad_tol`
+/// so both semi-axes of the elliptical law remain non-degenerate.
+fn corner_fillet_law(
+    start_rad: f64,
+    end_rad: f64,
+    opposite_rad: f64,
+    angle_span: f64,
+) -> Result<FilletLaw> {
+    let miss = || patch_miss(OP_VAR_RAD, CornerPatchMiss::OppositeRadiusNotLarger);
+    if !start_rad.is_finite()
+        || !end_rad.is_finite()
+        || !opposite_rad.is_finite()
+        || start_rad <= 0.0
+        || end_rad <= 0.0
+    {
+        return Err(miss());
+    }
+    let max_flank = start_rad.max(end_rad);
+    let rad_tol = max_flank * 1.0e-8;
+    if (start_rad - end_rad).abs() <= rad_tol {
+        if opposite_rad + rad_tol < max_flank {
+            return Err(miss());
+        }
+        let r = 0.5 * (start_rad + end_rad);
+        Ok(FilletLaw::linear(r, r, None))
+    } else {
+        if opposite_rad <= max_flank + rad_tol {
+            return Err(miss());
+        }
+        FilletLaw::bspline_elliptical(start_rad, end_rad, opposite_rad, angle_span, 0.0, 0.0, None)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2760,5 +3077,49 @@ mod tests {
         let v = VertexId::from_index(0);
         let r = find_concave_edgeuses(&k, &mut b, v, &[eu]);
         assert!(matches!(r, Err(SolidError::InvalidInput { .. })), "{r:?}");
+    }
+
+    /// #30530: when both flanking cross-sections share radius `r` and `opposite_rad` matches `r`
+    /// within floating-point rounding (`±1e-14`), `corner_fillet_law` returns a constant `r`
+    /// linear law regardless of sign of `opposite_rad - r`; when `opposite_rad` is genuinely
+    /// smaller, or when flanking radii differ and `opposite_rad` sits at `max(start, end)`,
+    /// it returns `OppositeRadiusNotLarger`.
+    #[test]
+    fn corner_fillet_law_handles_equal_radii_without_rounding_flip() {
+        use crate::geom::extent1d::Extent1d;
+        let r = 0.9_f64;
+        let ivl = Extent1d::from_min_max(0.0, 1.0);
+        for opp in [r - 6.66e-16, r, r + 1.99e-14, 1.5] {
+            let mut law = corner_fillet_law(r, r, opp, PI / 2.0).unwrap();
+            for t in [0.0, 0.25, 0.5, 0.75, 1.0] {
+                let v = law.evaluate(t, &ivl, false).unwrap();
+                assert!((v[0] - r).abs() < 1e-12, "opp={opp} t={t}: got {}", v[0]);
+            }
+        }
+        // Genuinely smaller opposite radius is refused.
+        let err = corner_fillet_law(r, r, 0.5, PI / 2.0).unwrap_err();
+        assert_eq!(
+            err.blend_failure(),
+            Some(&BlendFailure::CornerPatchNotMade(
+                CornerPatchMiss::OppositeRadiusNotLarger
+            ))
+        );
+        // Unequal flanking radii with opposite_rad sitting at max(start, end) ± rounding is refused
+        // instead of producing a degenerate zero-axis ellipse.
+        for opp in [0.9 - 1e-14, 0.9, 0.9 + 1e-14] {
+            let err = corner_fillet_law(0.5, 0.9, opp, PI / 2.0).unwrap_err();
+            assert_eq!(
+                err.blend_failure(),
+                Some(&BlendFailure::CornerPatchNotMade(
+                    CornerPatchMiss::OppositeRadiusNotLarger
+                ))
+            );
+        }
+        // Unequal flanking radii with strictly larger opposite radius uses the elliptical blend.
+        let mut law = corner_fillet_law(0.5, 0.9, 1.5, PI / 2.0).unwrap();
+        let v0 = law.evaluate(0.0, &ivl, false).unwrap();
+        let v1 = law.evaluate(1.0, &ivl, false).unwrap();
+        assert!((v0[0] - 0.5).abs() < 1e-6, "start {}", v0[0]);
+        assert!((v1[0] - 0.9).abs() < 1e-6, "end {}", v1[0]);
     }
 }

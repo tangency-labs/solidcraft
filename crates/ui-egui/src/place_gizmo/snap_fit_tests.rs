@@ -76,3 +76,27 @@ fn marker_drags_the_snap_fit_onto_a_sketch_point_and_the_grip_points_the_catch()
     assert!(hook.0.dist(a) < 1e-9, "the catch direction: {:?}", hook.0);
     h.step(&json!({"expect": {"errors": 0, "bodies": 1}})).unwrap();
 }
+
+/// Edit Feature on a snap fit whose catch points none of the four ways the combo lists: the grip
+/// shows the feature's own catch, which OK keeps, not the first listed direction.
+#[test]
+fn grip_shows_a_catch_the_combo_does_not_list_on_edit_feature() {
+    let mut h = plate();
+    h.call("ui.camera", json!({"target":[40,25,5],"distance":175}));
+    let made = h
+        .app
+        .run(
+            "plastic.snap_fit",
+            json!({"position": [40, 25, 10], "hook": [1, 1, 0], "length": 8, "thickness": 1.5, "width": 4, "catch_depth": 1, "catch_length": 2}),
+        )
+        .unwrap();
+    let name = made["name"].as_str().unwrap().to_string();
+    h.settle();
+    h.step(&json!({"call": "ui.editFeature", "params": {"feature": name}})).unwrap();
+    h.settle();
+    let ball = h.at(&json!({"handle": "snap_fit:position"})).unwrap();
+    let grip = h.at(&json!({"handle": "snap_fit:rotate"})).unwrap();
+    let (dx, dy) = (grip[0] - ball[0], grip[1] - ball[1]);
+    assert!(dx.det_hypot(dy) > 20.0, "the grip stands off the marker: {grip:?} {ball:?}");
+    assert!((dx.abs() - dy.abs()).abs() < 0.05 * dx.det_hypot(dy), "the grip points the diagonal catch: {dx} {dy}");
+}

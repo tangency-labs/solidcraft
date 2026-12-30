@@ -41,6 +41,9 @@ mod recovery;
 
 #[path = "p5/end_sections_fit.rs"]
 mod end_sections_fit;
+
+#[path = "p5/edge_ride.rs"]
+mod edge_ride;
 pub use end_sections_fit::MixedEndRun;
 
 #[path = "p5/rails_fit.rs"]
@@ -94,6 +97,26 @@ pub trait RailClassificationContext {
     /// (`FilletSession::set_concave_overflow_trim`); on everywhere else.
     fn trims_concave_overflow(&self) -> bool {
         true
+    }
+    /// Not the fork's (#32426): whether an open concave round whose rail leaves its face across
+    /// the rim beside the edge's end wall is trimmed by both walls, where that run is otherwise
+    /// passed to the end or refused ([`RailsFit::end_rim_passed`]). The live session's says what
+    /// its caller set (`FilletSession::set_end_rim_trim`); off everywhere else.
+    fn trims_end_rims(&self) -> bool {
+        false
+    }
+    /// Not the fork's (#16948): whether a concave round whose rail leaves its face partway
+    /// across a sharp convex edge rides that edge ([`RailsFit::rides_edge`]) instead of being
+    /// judged as running off its face. The live session's says what its caller set
+    /// (`FilletSession::set_ride_edges`); off everywhere else.
+    fn rides_edges(&self) -> bool {
+        false
+    }
+    /// Not upstream: whether a round whose rail crosses a gap in its face, out over the edge past
+    /// the side edge at an end and back over it, runs on past the gap instead of ending there
+    /// (`FilletSession::set_run_on_past_gaps`); off everywhere else.
+    fn runs_on_past_gaps(&self) -> bool {
+        false
     }
     /// The planar cliff closing this rim at the blend's joined endpoint.
     fn continued_cliff(
@@ -333,6 +356,11 @@ impl FilletSolver {
     ) -> Result<()> {
         let geoms = solver.solver().fillet_geoms();
         for id in geoms {
+            // a piece of a planned End that its end face cuts: its rails are the plan's, one
+            // of them off its face, and nothing rolls over
+            if fillets.geom(id)?.end_cut.is_some() {
+                continue;
+            }
             for ii in 0..2 {
                 let rail = fillets
                     .geom(id)?
@@ -390,6 +418,52 @@ impl FilletSolver {
                     adjusted_corners,
                     ownership,
                 )
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Not upstream: the pieces of the solver's planned end, after its trace
+    /// (`Recovery::apply_end_plan`). A plan is held by its body vertex: the solver's
+    /// edge use is turned between the plan and the corner topology, and from there on the
+    /// rails run from the solver's vertex 0 to its vertex 1.
+    ///
+    /// # Errors
+    /// Those of the pieces' construction; a defect for a plan at neither vertex of the solver.
+    pub fn apply_end_plans_with_ops(
+        solver: &mut dyn FilletSolverOps,
+        k: &Kernel,
+        target: &mut Brep,
+        fillets: &mut FilletBrep,
+        context: &mut impl RailClassificationContext,
+        ownership: &mut impl RolloverOwnership,
+    ) -> Result<()> {
+        for slot in 0..2 {
+            let Some(plan) = solver.solver().end_plans.get(slot).cloned().flatten() else {
+                continue;
+            };
+            let end = usize::from(solver.solver().vertex(target, 1)? == Some(plan.at));
+            if solver.solver().vertex(target, end)? != Some(plan.at) {
+                return Err(SolidError::blend_null_defect(
+                    OP,
+                    "a planned end is at neither vertex of its solver's edge",
+                ));
+            }
+            // the plan is an End's: its last piece ends at Q and R, a radius past the bound
+            let Some(last) = recovery::planned::LastPieceEnd::of_end(solver.solver(), &plan)?
+            else {
+                continue;
+            };
+            context.with_split_corners(&mut |corners| {
+                recovery::Recovery {
+                    solver,
+                    k,
+                    target,
+                    fillets,
+                    corners,
+                    ownership,
+                }
+                .apply_end_plan(end, &plan, &last)
             })?;
         }
         Ok(())
@@ -628,6 +702,42 @@ mod tests {
     use crate::blend::fillet_geom::p1::{FilletEdge, FilletGeom, FilletVertex};
     use crate::intersect::point_class::PointClassType;
     use crate::math::Vec3;
+
+    #[test]
+    fn a_coplanar_split_is_not_an_end_wall() {
+        use crate::boolean::{api_brep::boolean_with_options, merge::MergeOptions};
+        use crate::geom::a_object::BooleanOperation;
+        use crate::primitive::api_primitives::create_box;
+
+        let mut k = Kernel::default();
+        let block = create_box(&mut k, Vec3::ZERO, 10.0, 10.0, 10.0).unwrap();
+        let tool = create_box(&mut k, Vec3::new(5.0, -1.0, -1.0), 6.0, 12.0, 12.0).unwrap();
+        let mut body = boolean_with_options(
+            &mut k,
+            block,
+            tool,
+            BooleanOperation::Imprint,
+            MergeOptions::new(false, true, false, false, true),
+        )
+        .unwrap()
+        .result;
+        // The imprint splits the four long edges and adds four flat seams at x = 5.
+        let edges: Vec<_> = body.edges().ids().collect();
+        assert_eq!(edges.len(), 20);
+        for e in edges {
+            let t = edge::interval(&body, e).unwrap().evaluate(0.5);
+            let mid = edge::curve(&body, e)
+                .unwrap()
+                .unwrap()
+                .evaluate_point(&k, t)
+                .unwrap();
+            assert_eq!(
+                rails_fit::convex_end_side(&k, &mut body, e).unwrap(),
+                (mid.x - 5.0).abs() > 1e-8,
+                "edge at {mid:?}"
+            );
+        }
+    }
 
     /// A corner store resolving only corner types, through `F`; a blend corner (`NByTwo`)
     /// is one closed blend meeting itself.

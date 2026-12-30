@@ -9,12 +9,19 @@
 //! ends of an obround slot; a countersink or a chamfer that opens out of a wall's end is a
 //! coaxial `Cone` face whose narrow rim is the wall's own circle, and the wall's extent runs on
 //! through it. A cylinder with two whole circular rims gets its axial extent from the
-//! rim planes, even when the face's NURBS swaps U and V. Other extents use the faces'
+//! rim planes, even when the face's NURBS swaps U and V. A wall whose NURBS puts the angle in
+//! `v` (its seam or sides run along `u`) and whose rims are not two whole circles gets its axial
+//! extent from the kernel's cylinder boundary-extent query, refusing a capped result that did not
+//! meet [`SAG`]. Other extents use the faces'
 //! `v` domains held to the `v` their loops' pcurves' control points bound. Axes, radii
 //! and rims come from the faces' analytic data, the rest from
 //! the boundary edges' evaluated ends and middles. Nothing here meshes the body, and no `u`
 //! parameter or edge interval value is read for its own meaning: an interval only says where
 //! an edge's points are.
+//!
+//! A body another kernel holds ([`body_bores`]) is read the same way from what its kernel gives,
+//! its record not made. Its walls' extents are the heights of their faces' boundaries along the
+//! axis: no kernel gives pcurves, and the parameter box it gives may be larger than the face.
 //!
 //! Within one body the slot ends are paired by comparing each pair (bounded by
 //! [`MAX_FACES`]). Across bodies the round holes join through buckets of their lines' feet
@@ -31,10 +38,14 @@
 //! Deviations: none (no upstream counterpart). No recursion.
 
 use cad_geom::det::DetMath;
+use std::cell::{Cell, OnceCell};
 use std::collections::BTreeMap;
 
 use cad_values::Vec3;
+use solidcraft_kernel::Body;
 use solidcraft_kernel::api::record::brep::{Brep, Curve, Curve2, Edge, Face, Frame, Loop, Shell, Surface};
+use solidcraft_kernel::api::topology::{TopoLoop, TopoShell};
+use solidcraft_kernel::query::Query;
 use solidcraft_math::prelude::*;
 
 pub use crate::hole_stacks_data::{Layer, Lone, Slot, Stack, Stacks};
@@ -61,6 +72,11 @@ const KEYWAY_OVER: f64 = 0.1;
 const MAX_CROSSES: u64 = 4_000_000;
 /// Two axes are parallel when their unit vectors' dot is this close to one either way round.
 const PARALLEL: f64 = 1.0 - 1e-5;
+/// Axial-extent tolerance, in mm, requested from the kernel's cylinder boundary-extent query:
+/// a hundredth of the micrometre holes compare at.
+const SAG: f64 = 1e-5;
+/// Heights along an axis this close, in mm, are one: rounding alone parts them.
+const LEVEL: f64 = 1e-9;
 
 /// One bore of one body: a round hole, or an obround slot (`slot`).
 #[derive(Clone, Debug, PartialEq)]
@@ -158,17 +174,18 @@ fn union(a: &[usize], b: &[usize]) -> Vec<usize> {
     all
 }
 
-/// How many times a face's loops use each edge.
-fn edge_uses(f: &Face) -> BTreeMap<usize, usize> {
+/// How many times each of `edges`, a face's loops' edges, is used.
+fn count_uses(edges: impl Iterator<Item = u32>) -> BTreeMap<usize, usize> {
     let mut uses: BTreeMap<usize, usize> = BTreeMap::new();
-    for l in &f.loops {
-        let Loop::Edges { edges } = l else { continue };
-        for u in edges {
-            let n = uses.entry(u.edge as usize).or_insert(0);
-            *n += 1;
-        }
+    for e in edges {
+        *uses.entry(e as usize).or_insert(0) += 1;
     }
     uses
+}
+
+/// How many times a face's loops use each edge.
+fn edge_uses(f: &Face) -> BTreeMap<usize, usize> {
+    count_uses(f.loops.iter().filter_map(|l| if let Loop::Edges { edges } = l { Some(edges) } else { None }).flatten().map(|u| u.edge))
 }
 
 /// The edges of a face that run round `axis` at one height: used once by its loops (a seam is
@@ -230,37 +247,172 @@ pub fn bores(record: &Brep) -> Result<Vec<Bore>> {
     }
     let edges: Vec<Option<([Vec3; 2], Vec3)>> = record.edges.iter().map(|e| edge_points(Some(e.parameters()), e.interval)).collect();
     let forward = label_forward(record);
-    let mut walls = Vec::new();
-    let mut cones = Vec::new();
+    // Made the first time a wall's extent needs points of its edges.
+    let query = OnceCell::new();
+    let mut found = Rounds::default();
     for (face, (f, forward)) in record.faces.iter().zip(forward).enumerate() {
-        match &f.surface {
-            Surface::Cylinder { frame, radius } if material_outside(forward) => {
-                if let Some(w) = wall(face, f, frame, *radius, &record.edges, &edges) {
-                    walls.push(w);
+        if !material_outside(forward) || !matches!(f.surface, Surface::Cylinder { .. } | Surface::Cone { .. }) {
+            continue;
+        }
+        let uses = edge_uses(f);
+        found.read(face, &f.surface, &uses, &edges, |point, axis| match &f.surface {
+            Surface::Cylinder { radius, .. } => record_wall_extent(face, f, &uses, (point, axis, *radius), record, &query),
+            _ => frame_extent(f),
+        });
+    }
+    Ok(found.bores())
+}
+
+/// [`bores`] of `body`: its record's where solidcore holds it, else read from what the kernel
+/// holding it gives, with no record made. Where that kernel does not give how far a wall or a cone
+/// whose material lies outside it reaches, the whole answer is its record's: a hole left out would
+/// look like no hole. (A record that cannot be made stands in as an empty one, which a caller finds
+/// with [`Body::brep_query`].)
+///
+/// # Errors
+/// As [`bores`], and where such a body has no record in this build.
+pub fn body_bores(body: &Body) -> Result<Vec<Bore>> {
+    if body.held_body().is_none()
+        && let Ok(record) = body.try_record()
+    {
+        return bores(record);
+    }
+    let topology = body.topology();
+    if topology.face_count() > MAX_FACES {
+        return Err(Refused { operation: OP, reason: "a body of more than 20000 faces" });
+    }
+    let edges: Vec<Option<([Vec3; 2], Vec3)>> =
+        (0..topology.edge_count()).map(|e| body.edge_exact(e).and_then(|x| edge_points(Some(x.parameters()), x.interval))).collect();
+    // The last use a shell makes of each face, as `label_forward` reads it, and whether it is the
+    // way of the first, which `Body::face_sense` answers for.
+    let mut used: Vec<Option<[bool; 2]>> = vec![None; topology.face_count()];
+    for shell in topology.shells() {
+        if let TopoShell::Faces { faces, .. } = shell {
+            for (face, forward) in faces {
+                if let Some(slot) = used.get_mut(face as usize) {
+                    *slot = Some([slot.map_or(forward, |[first, _]| first), forward]);
                 }
             }
-            Surface::Cone { frame, radius_at_origin, half_angle }
-                if material_outside(forward) && radius_at_origin.is_finite() && half_angle.is_finite() =>
-            {
+        }
+    }
+    let (query, unread) = (OnceCell::new(), Cell::new(false));
+    let mut found = Rounds::default();
+    for (face, used) in used.into_iter().enumerate() {
+        let Some([first, last]) = used else { continue };
+        if !material_outside(body.face_sense(face).map(|sense| sense != (first != last))) {
+            continue;
+        }
+        let Some(surface) = body.face_exact(face).map(|exact| exact.surface) else { continue };
+        if !matches!(surface, Surface::Cylinder { .. } | Surface::Cone { .. }) {
+            continue;
+        }
+        let Some(loops) = topology.face_loops(face) else { continue };
+        let uses =
+            count_uses(loops.iter().filter_map(|l| if let TopoLoop::Edges(edges) = l { Some(edges) } else { None }).flatten().map(|&(e, _)| e));
+        found.read(face, &surface, &uses, &edges, |point, axis| {
+            let extent = boundary_extent(body, &query, &loops, point, axis);
+            unread.set(unread.get() || extent.is_none());
+            extent
+        });
+        if unread.get() {
+            let record = body.try_record().map_err(|_| Refused { operation: OP, reason: "a hole whose depth the body's kernel does not give" })?;
+            return bores(record);
+        }
+    }
+    Ok(found.bores())
+}
+
+/// The walls and cones read so far, whose material lies outside them.
+#[derive(Default)]
+struct Rounds {
+    walls: Vec<Wall>,
+    cones: Vec<Cone>,
+}
+
+impl Rounds {
+    /// Takes face `face` on `surface`, whose loops use the edges `uses`, when it is a wall or a
+    /// cone that can be read. `extent` gives how far it reaches along the axis it is handed, from
+    /// the point on it.
+    fn read(
+        &mut self,
+        face: usize,
+        surface: &Surface,
+        uses: &BTreeMap<usize, usize>,
+        edges: &[Option<([Vec3; 2], Vec3)>],
+        extent: impl FnOnce(Vec3, Vec3) -> Option<[f64; 2]>,
+    ) {
+        match surface {
+            Surface::Cylinder { frame, radius } => self.walls.extend(wall(face, uses, frame, *radius, edges, extent)),
+            Surface::Cone { frame, radius_at_origin, half_angle } if radius_at_origin.is_finite() && half_angle.is_finite() => {
                 if let Some((point, axis)) = frame_axis(frame)
-                    && let Some(t) = frame_extent(f)
+                    && let Some(t) = extent(point, axis)
                 {
-                    cones.push(Cone {
+                    self.cones.push(Cone {
                         point,
                         axis,
                         radius_at_origin: *radius_at_origin,
                         half_angle: *half_angle,
                         t,
                         face,
-                        rims: rim_edges(&edge_uses(f), axis, &edges),
+                        rims: rim_edges(uses, axis, edges),
                     });
                 }
             }
             _ => {}
         }
     }
-    through_cones(&mut walls, &cones);
-    Ok(pair_walls(&walls))
+
+    /// The bores they make.
+    fn bores(mut self) -> Vec<Bore> {
+        through_cones(&mut self.walls, &self.cones);
+        pair_walls(&self.walls)
+    }
+}
+
+/// How far the boundary of a face of `body` reaches along `axis` from `point`: the face too, as a
+/// cylinder's or an open cone's height is greatest and least on its boundary. An edge that stays at
+/// one height or is straight is read exactly, any other from points within [`SAG`] of it. `None`
+/// where a loop cannot be read or has no height.
+fn boundary_extent<'a>(body: &'a Body, query: &OnceCell<Query<'a>>, loops: &[TopoLoop], point: Vec3, axis: Vec3) -> Option<[f64; 2]> {
+    // A point is a box of no size: both ends of its span are its height.
+    let height = |p: Vec3| {
+        let [h, _] = cad_geom::vec_geom::span_along(p, p, point, axis);
+        h.is_finite().then_some(h)
+    };
+    let mut heights = Vec::new();
+    for l in loops {
+        let edges = match l {
+            TopoLoop::Vertex(v) => {
+                heights.push(height(body.vertex_point(*v as usize)?)?);
+                continue;
+            }
+            TopoLoop::Edges(edges) => edges,
+        };
+        for &(e, _) in edges {
+            let exact = body.edge_exact(e as usize)?;
+            let [a, b] = exact.interval;
+            let at = |s: f64| height(solidcraft_kernel::curves::curve_point(exact.parameters(), a + (b - a) * s)?);
+            let read = match exact.curve {
+                Curve::Line { .. } => Some([at(0.0)?, at(1.0)?]),
+                // Three points of a circle at one height: all of it is.
+                Curve::Circle { .. } => {
+                    let [x, y, z] = [at(0.0)?, at(1.0 / 3.0)?, at(2.0 / 3.0)?];
+                    ((y - x).abs() <= LEVEL && (z - x).abs() <= LEVEL).then_some([x, x])
+                }
+                _ => None,
+            };
+            match read {
+                Some(ends) => heights.extend(ends),
+                None => {
+                    for (_, p) in query.get_or_init(|| Query::of(body)).edge_points(e as usize, SAG)? {
+                        heights.push(height(p)?);
+                    }
+                }
+            }
+        }
+    }
+    let (lo, hi) = heights.into_iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), h| (lo.min(h), hi.max(h)));
+    (lo < hi).then_some([lo, hi])
 }
 
 /// The bores the walls make: the halves of one cylinder close into round holes, facing slot ends
@@ -547,30 +699,36 @@ impl Mates {
     }
 }
 
-/// The wall of one cylinder face, `face` of the record: a whole turn, a slot's end (two sides on
+/// The wall of one cylinder face, `face` of the body, whose loops use each edge as often as `uses`
+/// says: a whole turn, a slot's end (two sides on
 /// one diameter, with an opening between them), or a piece of a hole a keyway or notch
 /// interrupts (any other partial wall; it counts only with its neighbours, see [`KEYWAY_OVER`]).
-/// `None` when its sides or rim cannot be read.
-fn wall(face: usize, f: &Face, frame: &Frame, radius: f64, raw_edges: &[Edge], edges: &[Option<([Vec3; 2], Vec3)>]) -> Option<Wall> {
+/// `extent` gives how far it reaches along its axis. `None` when that, its sides or its rim cannot
+/// be read.
+fn wall(
+    face: usize,
+    uses: &BTreeMap<usize, usize>,
+    frame: &Frame,
+    radius: f64,
+    edges: &[Option<([Vec3; 2], Vec3)>],
+    extent: impl FnOnce(Vec3, Vec3) -> Option<[f64; 2]>,
+) -> Option<Wall> {
     if !radius.is_finite() || radius <= 0.0 {
         return None;
     }
     let (point, axis) = frame_axis(frame)?;
     let x = Vec3::from(frame.x_axis);
     let y = Vec3::from(frame.y_axis);
-    // The edges of the face's loops, each with how many times this face uses it.
-    let uses = edge_uses(f);
     let seam = uses.values().any(|n| *n >= 2);
-    let t = circular_rim_extent(&uses, raw_edges, point, axis, radius).or_else(|| frame_extent(f))?;
     let mut sides = Vec::new();
     let mut rim = None;
-    for (e, n) in &uses {
+    for (e, n) in uses {
         let ([a, b], mid) = edges.get(*e).and_then(|x| x.as_ref())?;
-        let along = (*b - *a).dot(axis);
-        let perp = (*b - *a) - axis * along;
         if *n >= 2 {
             continue; // the seam, in its two uses
         }
+        let along = (*b - *a).dot(axis);
+        let perp = (*b - *a) - axis * along;
         if perp.len() <= NEAR {
             if along.abs() > NEAR {
                 sides.push(*a); // an edge along the axis: its end carries its angle
@@ -580,7 +738,8 @@ fn wall(face: usize, f: &Face, frame: &Frame, radius: f64, raw_edges: &[Edge], e
             rim = Some(*mid);
         }
     }
-    let rims = rim_edges(&uses, axis, edges);
+    let t = extent(point, axis)?;
+    let rims = rim_edges(uses, axis, edges);
     let whole = |covered: f64, piece: bool, opening: Option<Vec3>| Wall {
         point,
         axis,
@@ -632,6 +791,31 @@ fn wall(face: usize, f: &Face, frame: &Frame, radius: f64, raw_edges: &[Edge], e
     Some(whole(covered, false, Some(-radial)))
 }
 
+/// The extent of a record's cylinder face `f`, its face `face`, along the axis (`round`: a point on
+/// it, its direction and the radius).
+fn record_wall_extent<'a>(
+    face: usize,
+    f: &Face,
+    uses: &BTreeMap<usize, usize>,
+    round: (Vec3, Vec3, f64),
+    record: &'a Brep,
+    query: &OnceCell<Query<'a>>,
+) -> Option<[f64; 2]> {
+    let (point, axis, radius) = round;
+    if let Some(t) = circular_rim_extent(uses, &record.edges, point, axis, radius) {
+        return Some(t);
+    }
+    // A form with the angle in `v` has no height in its `v` domain: reading it would give the
+    // wall's circumference as its extent. Ask the kernel for its boundary extent and do not treat
+    // a capped result as exact.
+    let q = query.get_or_init(|| Query::new(record));
+    if q.cylinder_angle_in_v(face) == Some(true) {
+        let extent = q.cylinder_axial_extent(face, SAG)?;
+        return extent.within_tolerance.then_some(extent.range);
+    }
+    frame_extent(f)
+}
+
 /// For a wall bounded by one seam and two whole circular rims, project the two
 /// circle centres onto the axis. The face domain is in NURBS parameters and may
 /// put its angular coordinate in V (an extruded washer's bore does).
@@ -679,7 +863,9 @@ pub fn frame_axis(frame: &Frame) -> Option<(Vec3, Vec3)> {
 /// rectangle around the loops, and a body rebuilt later in a design's timeline can hold it
 /// looser than the face's own boundary, so the loops' pcurves' control points bound it too
 /// (a spline or rational spline lies within its control points' `v`, held inside the domain):
-/// the tighter of the two holds. A face with no loops takes its domain.
+/// the tighter of the two holds. A face with no loops takes its domain. On a face held on a NURBS
+/// form the span is in the form's `v`, and the extent is the heights of its two ends along the
+/// label's axis ([`form_heights`]).
 fn frame_extent(f: &Face) -> Option<[f64; 2]> {
     let (d0, d1) = (f.domain[1][0], f.domain[1][1]);
     if !(d0.is_finite() && d1.is_finite() && d0 < d1) {
@@ -693,7 +879,7 @@ fn frame_extent(f: &Face) -> Option<[f64; 2]> {
     for l in &f.loops {
         let Loop::Edges { edges } = l else { continue };
         for u in edges {
-            let vs: Vec<Option<f64>> = match &u.pcurve {
+            let vs: Vec<Option<f64>> = match &*u.pcurve {
                 Curve2::Spline { points, .. } => points.iter().map(|p| Some(p[1])).collect(),
                 Curve2::RationalSpline { homogeneous, .. } => {
                     homogeneous.iter().map(|h| (h[2].is_finite() && h[2] > 0.0).then(|| h[1] / h[2])).collect()
@@ -722,7 +908,33 @@ fn frame_extent(f: &Face) -> Option<[f64; 2]> {
     // No loops at all, or one the hull cannot bound: the domain is all the face says about
     // its extent.
     let (lo, hi) = if whole && lo < hi { (d0.max(lo), d1.min(hi)) } else { (d0, d1) };
-    (lo < hi).then_some([lo, hi])
+    let [lo, hi] = (lo < hi).then_some([lo, hi])?;
+    Some(form_heights(f, [lo, hi]).unwrap_or([lo, hi]))
+}
+
+/// The heights along the axis of a cylinder or cone face's label (from its frame's origin, as
+/// [`frame_axis`] gives them) of the face's NURBS form at `v` = `vs[0]` and `vs[1]`, low to high.
+/// The form's `v` runs along the axis, but from its own start and either way along it: a body
+/// mirror reflects the form, and the label it comes back with may run the other way from another
+/// origin, so the form's `v` read as the label's height puts the wall off the body. `None` without
+/// a form, on another label, where the form does not evaluate, or where its points at the two `v`
+/// lie at one height (a form with the angle round the axis in `v`): the `v` then stand as read.
+fn form_heights(f: &Face, vs: [f64; 2]) -> Option<[f64; 2]> {
+    let form = f.nurbs.as_deref()?;
+    let (Surface::Cylinder { frame, .. } | Surface::Cone { frame, .. }) = &f.surface else {
+        return None;
+    };
+    let (point, axis) = frame_axis(frame)?;
+    // Any angle will do: every point of the form at one `v` is at one height.
+    let u = 0.5 * (f.domain[0][0] + f.domain[0][1]);
+    let height = |v: f64| {
+        let p = solidcraft_kernel::evaluate::surface_at(form, [u, v]).ok()??;
+        // A point is a box of no size: both ends of its span are its height.
+        let [h, _] = cad_geom::vec_geom::span_along(p, p, point, axis);
+        h.is_finite().then_some(h)
+    };
+    let [a, b] = [height(vs[0])?, height(vs[1])?];
+    ((b - a).abs() > NEAR).then_some([a.min(b), a.max(b)])
 }
 
 /// Whether two partial walls are two halves of one cylinder: one axis line, one radius, one
@@ -1191,6 +1403,30 @@ fn apart(a: &Bore, b: &Bore) -> f64 {
         (w - b.axis * w.dot(b.axis)).len()
     };
     at(a.t[0]).max(at(a.t[1])).max(at(b0)).max(at(b1))
+}
+
+/// `bores` with each of `whole` in place of the pieces of it: a bore the faces give only in
+/// part (a modelled thread's groove breaks its wall into strips) is given by the caller whole.
+/// The round bores of its diameter on its line that meet it are those pieces; their extent
+/// joins its own.
+#[must_use]
+pub fn with_whole(mut bores: Vec<Bore>, whole: &[Bore]) -> Vec<Bore> {
+    for w in whole {
+        let mut w = w.clone();
+        bores.retain(|b| {
+            if b.slot.is_some() || (b.d - w.d).abs() > NEAR || !parallel(b.axis, w.axis) || apart(&w, b) > COAXIAL {
+                return true;
+            }
+            let (lo, hi) = extent(b, w.point, w.axis);
+            if hi < w.t[0] - COAXIAL || lo > w.t[1] + COAXIAL {
+                return true;
+            }
+            w.t = [w.t[0].min(lo), w.t[1].max(hi)];
+            false
+        });
+        bores.push(w);
+    }
+    bores
 }
 
 /// Whether a slot lies along the line through `p` along `axis`: parallel, within `tol` across.

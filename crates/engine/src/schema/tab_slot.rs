@@ -1,7 +1,8 @@
 //! Contract of `solid.tab_slot` (`cmd/tab_slot.rs`).
 
-use schemars::JsonSchema;
+use schemars::{JsonSchema, Schema};
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 
 use super::features::FeatureResult;
 use super::types::{DogboneSideParam, FeatureCommon, LengthExpr, NumberExpr, Point3, TabSlotReliefParam, feature_common};
@@ -18,7 +19,24 @@ pub enum PlateParam {
         body: String,
         #[serde(default)]
         near: Option<Point3>,
+        /// The plate's key, a whole number from 1 that names its tabs or slots and is kept on an
+        /// edit. Default: the next free key.
+        #[serde(default)]
+        #[schemars(with = "Option<u32>", range(min = 1))]
+        key: Option<Value>,
     },
+}
+
+/// Each side needs its plates by name, by upstream feature, or both: the handler refuses a call
+/// with neither, so the contract says so before the call.
+fn plates_or_plate_features(schema: &mut Schema) {
+    schema.insert(
+        "allOf".into(),
+        json!([
+            {"anyOf": [{"required": ["tab_plates"]}, {"required": ["tab_plate_features"]}]},
+            {"anyOf": [{"required": ["slot_plates"]}, {"required": ["slot_plate_features"]}]}
+        ]),
+    );
 }
 
 /// Tabs on the tab plates' edges where they meet the slot plates, and matching slots cut through
@@ -28,12 +46,24 @@ pub enum PlateParam {
 /// feature made it so) has its pairs skipped as waiting for the sheet metal route, not built yet
 /// (`sheet_route_not_built`); one that is a mesh body then has its pairs skipped as `not_solid`.
 #[derive(Debug, Deserialize, JsonSchema)]
-#[schemars(deny_unknown_fields)]
+#[schemars(deny_unknown_fields, transform = plates_or_plate_features)]
 pub struct TabSlotParams {
-    /// The plates that get tabs, 1 to 64, each once and not a slot plate.
+    /// The plates that get tabs, 1 to 64, each once and not a slot plate. May be omitted when
+    /// `tab_plate_features` is given.
+    #[serde(default)]
     pub tab_plates: Vec<PlateParam>,
-    /// The plates that get slots, 1 to 64, each once.
+    /// Upstream features whose live created bodies are resolved as tab plates alongside
+    /// `tab_plates`, tracked across rebuilds as their body counts change.
+    #[serde(default)]
+    pub tab_plate_features: Option<super::types::FeatureRefList>,
+    /// The plates that get slots, 1 to 64, each once. May be omitted when `slot_plate_features`
+    /// is given.
+    #[serde(default)]
     pub slot_plates: Vec<PlateParam>,
+    /// Upstream features whose live created bodies are resolved as slot plates alongside
+    /// `slot_plates`, tracked across rebuilds as their body counts change.
+    #[serde(default)]
+    pub slot_plate_features: Option<super::types::FeatureRefList>,
     /// Tabs per stretch, a whole number 1 to 100. Not with `spacing`. Default: as many as fit.
     #[serde(default)]
     pub count: Option<NumberExpr>,
@@ -85,6 +115,11 @@ pub struct TabSlotParams {
     /// Also relieve each tab's two roots on the tab plate. Only with a `relief`. Default: true.
     #[serde(default)]
     pub relief_tab_roots: Option<bool>,
+    /// The lowest key a new plate may get. The feature stores it, and Edit Feature sends it back,
+    /// so an edit never hands out a removed plate's key again. Default: 1.
+    #[serde(default)]
+    #[schemars(with = "Option<u32>")]
+    pub next_plate_key: Option<Value>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }

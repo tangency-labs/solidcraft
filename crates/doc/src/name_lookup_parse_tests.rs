@@ -1,5 +1,8 @@
-//! `locate_in` reads the wanted name once per search, not once per face of every body: parity with
-//! the loop that read it for each face, and the count of reads.
+//! `locate_in` reads the wanted name once per search, not once per face of every body, and compares
+//! it with the faces of the bodies it can be on only: parity with the loop that read it for each
+//! face of every body, and the counts.
+
+use std::collections::BTreeSet;
 
 use super::*;
 use crate::history_names::FaceInfo;
@@ -222,7 +225,7 @@ fn matches_is_matches_read_of_the_parsed_name_even_when_it_does_not_parse() {
                 ..FaceInfo::default()
             })
             .collect();
-        let names = Names { faces: Arc::new(faces), info: if rng.below(2) == 0 { info } else { Vec::new() } };
+        let names = Names::new(faces, if rng.below(2) == 0 { info } else { Vec::new() });
         for name in WANTED {
             let wanted = FaceName::parse(name).ok();
             for face in 0..8 {
@@ -233,6 +236,57 @@ fn matches_is_matches_read_of_the_parsed_name_even_when_it_does_not_parse() {
         }
     }
     assert!(WANTED.iter().any(|n| FaceName::parse(n).is_err()), "some wanted names must not parse");
+}
+
+/// A feature's name is compared with the faces of the bodies that feature named a face of, and
+/// with no other: in a large design, a name that finds nothing was compared with every face of it.
+#[test]
+fn a_name_is_compared_with_the_faces_of_its_features_bodies() {
+    let compared = || crate::history_names::COMPARED.with(|n| n.get());
+    let mut bodies = plain_bodies(50, 6);
+    let mut info = vec![FaceInfo::default(); 6];
+    info[0].synonyms.push("F90:top".into());
+    info[1].aliases.push("F91:top".into());
+    info[2].former = Some("F92:top".into());
+    let faces = naming::names(&bodies[3]).faces.to_vec();
+    bodies[3].names = NameCell::saved(Arc::new(Names::new(faces, info)), None);
+    let pick = Some(Vec3::new(1., 1., 1.));
+    for (name, faces) in [
+        ("F20:side:l2", 6),
+        ("F20:side:l2#[F20:side:l1]", 6),
+        ("F20:end", 6),
+        ("F99:link:1b02716a67587f54", 0),
+        ("F90:top", 6),
+        ("F91:top", 6),
+        ("F92:top", 6),
+        ("B3:face:1", 50 * 6),
+    ] {
+        let before = compared();
+        let now = shown(locate_in(bodies.iter().enumerate(), name, pick));
+        assert_eq!(compared() - before, faces, "{name}");
+        assert_eq!(now, shown(locate_in_old(bodies.iter().enumerate(), name, pick)), "{name}");
+    }
+}
+
+/// The names faces answer to besides their own, and the pieces, blends and copies of a face, are
+/// found as by the loop over every face, whatever feature each name is of.
+#[test]
+fn the_bodies_left_out_have_no_face_that_matches() {
+    let mut rng = Lcg(30_458);
+    let mut found = 0;
+    for _ in 0..2000 {
+        let faces: Vec<String> = (0..4).map(|_| POOL[rng.below(POOL.len())].to_string()).collect();
+        let mut some = |n: usize| -> Vec<String> { (0..rng.below(n)).map(|_| WANTED[rng.below(WANTED.len())].into()).collect() };
+        let info = (0..4).map(|_| FaceInfo { aliases: some(2), synonyms: some(2), former: some(2).pop(), ..FaceInfo::default() }).collect();
+        let names = Names::new(faces, info);
+        for name in POOL.iter().chain(&WANTED) {
+            let any = (0..4).any(|face| crate::history_names::matches(&names, face, name).is_some());
+            found += usize::from(any);
+            let maker = crate::persistent_name::made_by(name);
+            assert!(!any || maker.is_none_or(|maker| names.answers_to(maker)), "{name:?} in {names:?}");
+        }
+    }
+    assert!(found > 1000, "the cases must reach matches too: {found}");
 }
 
 /// Faces of `bodies` bodies, none of them blend or inner, so only the wanted name is read.
@@ -303,4 +357,148 @@ fn bench_reads_of_the_wanted_name() {
     println!("| FaceName::parse calls | {old} | {new} | {}x |", old / new.max(1));
     assert_eq!(new, searches);
     assert_eq!(old, bodies * faces * searches);
+}
+
+/// The edge names in the quoted strings of `text`, each without its body and its own number.
+fn edge_names_in(text: &str) -> impl Iterator<Item = &str> {
+    let quoted = text.split('"').filter(|s| s.contains('|') && s.contains(':') && !s.contains(|c: char| c.is_whitespace() || "\\{}".contains(c)));
+    let named = |s: &str| s.split(['|', '(', '[', ',']).any(|face| crate::persistent_name::made_by(face).is_some());
+    quoted.map(|s| strip_edge_number(s.rsplit_once('/').map_or(s, |(_, edge)| edge).trim_start_matches('?'))).filter(move |s| named(s))
+}
+
+/// The names of the test files are split as they were before, at every `|`, so they find what they found.
+/// A long one is split only where both halves read as a face: over the same names, that is where the way
+/// for long names splits them too, and no body has a face for each half of a split that leaves out. The
+/// faces are those of the names around it, with their stems, and each has all the others beside it.
+#[test]
+fn an_edge_name_finds_the_faces_it_found_split_at_every_bar() {
+    let rounds = "F13:side:l5@F14.1|F4:inner(F2:start)#[F4:inner(F2:side:l1),F4:inner(F3:blend(F2:side:l1|F2:side:l2)),F4:inner(F3:blend(F2:side:l3|F2:side:l4))]";
+    let files = [
+        include_str!("clipboard.rs"),
+        include_str!("drawing/dimension_tests.rs"),
+        include_str!("history_names_tests.rs"),
+        include_str!("name_lookup.rs"),
+        include_str!("named_projection_tests.rs"),
+        include_str!("persistent_name/tests.rs"),
+        include_str!("../../../tests/action_matrix/baseline.json"),
+    ];
+    let names: Vec<&str> = files.into_iter().flat_map(edge_names_in).chain([rounds]).collect::<BTreeSet<_>>().into_iter().collect();
+    let mut left_out = 0;
+    for some in names.chunks(16) {
+        let sides = some.iter().flat_map(|name| read_splits(name)).flat_map(|(x, y)| [x, y]);
+        let faces: BTreeSet<String> = sides.flat_map(|face| [face.to_string(), strip_piece(face).to_string()]).collect();
+        let beside = FaceInfo { bounds: faces.iter().cloned().collect(), ..FaceInfo::default() };
+        let body = Names::new(faces.iter().cloned().collect(), vec![beside; faces.len()]);
+        let answered = |half: &str| (0..faces.len()).any(|face| crate::history_names::matches(&body, face, half).is_some());
+        for name in some {
+            assert_eq!(face_splits(name), every_split(name).collect::<Vec<_>>(), "a name in the test files is past MAX_SPLIT_TEXT");
+            let read = split_where_both_read(name);
+            for (x, y) in every_split(name).filter(|split| !read.contains(split)) {
+                left_out += 1;
+                assert!(!(answered(x) && answered(y)), "{name}: `{x}` and `{y}`");
+            }
+        }
+    }
+    assert!(names.len() > 1000 && left_out > 100, "{} names, {left_out} splits left out", names.len());
+}
+
+/// The splits of `name` whose halves both read as a face, by reading each half of each. Reading the name
+/// once has to give the same.
+fn split_where_both_read(name: &str) -> Vec<(&str, &str)> {
+    let reads = |half: &str| FaceName::parse(half).is_ok();
+    let both: Vec<_> = every_split(name).filter(|(x, y)| reads(x) && reads(y)).collect();
+    assert_eq!(read_splits(name).collect::<Vec<_>>(), both, "{name}");
+    both
+}
+
+/// So it is for texts put together at random from what names are made of: curves with `:blend:` in their
+/// id, numbered blends, blends in the older form of one face, of two and of each other, names that nest
+/// about as deep as they may, and texts that are no names.
+#[test]
+fn a_name_read_once_is_split_where_both_halves_read() {
+    const BEFORE: [&str; 7] = ["", "", "", "F5:blend:", "F6:blend:F5:blend:", "F4:inner:", "F6:edge:"];
+    const FACES: [&str; 11] = [
+        "F2:side:l1",
+        "F2:side:x:blend:y",
+        "x:blend:y",
+        "F3:blend:3",
+        "F5:blend(F2:side:l1|F2:top)",
+        "F1:+z#[F5:blend:F2:side:l1|F2:top,F1:+x]",
+        "F4:relief(F2:side:l1|F2:side:l2)",
+        "Body1:face:3",
+        "F2:side:c(1",
+        "F5:blend(F2:top",
+        "",
+    ];
+    const AFTER: [&str; 8] = ["", "", "", "#2", "@F9.1", "#[F1:-x|F1:+x]", "~2", "]"];
+    let deep = [format!("{}F2:top{}", "F4:inner(".repeat(30), ")".repeat(30)), format!("{}F2:top", "F5:blend:".repeat(15))];
+    let faces: Vec<&str> = FACES.into_iter().chain(deep.iter().map(String::as_str)).collect();
+    let mut rng = Lcg(5857);
+    let mut count = [0; 3];
+    for _ in 0..30_000 {
+        let faces: Vec<String> = (0..2 + rng.below(4))
+            .map(|_| [BEFORE[rng.below(BEFORE.len())], faces[rng.below(faces.len())], AFTER[rng.below(AFTER.len())]].concat())
+            .collect();
+        let name = faces.join("|");
+        count[split_where_both_read(&name).len().min(2)] += 1;
+    }
+    assert!(count.iter().all(|n| *n > 100), "no split, one and several: {count:?}");
+}
+
+/// The curve a face is swept from can have `:blend:` in its id, and a blend of a design saved long ago can
+/// have a number for its edge or be written in the older form. Beside a face with many fillets around it,
+/// whose name is past the limit, its edge is found as beside one with two, whichever face comes first.
+#[test]
+fn a_long_edge_name_finds_its_edge_beside_any_face_that_reads() {
+    let near = Vec3::new(5., 0., 4.);
+    for (own, saved) in [
+        ("F2:side:x:blend:y", "F2:side:x:blend:y"),
+        ("F3:blend:3", "F3:blend:3"),
+        ("F5:blend:3", "F5:blend:3"),
+        ("F5:blend(3)", "F5:blend:3"),
+        ("F5:blend(F2:side:l1)", "F5:blend:F2:side:l1"),
+        ("F5:blend(F2:side:l1|F2:top)", "F5:blend:F2:side:l1|F2:top"),
+    ] {
+        let mut found = Vec::new();
+        for (neighbours, long) in [(2, false), (300, true)] {
+            let around: Vec<String> = (1..=neighbours).map(|i| format!("F5:blend(F2:side:l{i}|F2:top)")).collect();
+            let top = format!("F1:+z#[{}]", around.join(","));
+            let body = named_body("Box", &["F1:-x", "F1:+x", own, "F1:+y", "F1:-z", &top]);
+            for name in [format!("{top}|{saved}"), format!("{saved}|{top}")] {
+                assert_eq!(face_splits(&name).len() < every_split(&name).count(), long, "{saved}: {} bytes", name.len());
+                found.push(locate_edge(&body, &name, near).ok().map(|hit| hit.edge));
+            }
+        }
+        assert!(found[0].is_some() && found.iter().all(|edge| *edge == found[0]), "{saved}: {found:?}");
+    }
+}
+
+/// A long name is compared no more often than one ten times as long: the neighbours a piece is named after
+/// hold a `|` each where they are fillets. It still finds its edge, and a name of nothing but `|` finds
+/// nothing without a comparison.
+#[test]
+fn a_long_edge_name_is_compared_once_for_each_edge() {
+    let work = || (crate::history_names::COMPARED.with(|n| n.get()), parses());
+    let near = Vec3::new(5., 0., 0.);
+    let cost = |body: &ModelBody, name: &str| {
+        let before = work();
+        let _ = successor_edge(body, name, near, Vec3::X, &[]);
+        let hit = locate_edge(body, name, near).ok().map(|hit| hit.edge);
+        let after = work();
+        (hit, after.0 - before.0, after.1 - before.1)
+    };
+    let engraved = |neighbours: usize| {
+        let around: Vec<String> = (1..=neighbours).map(|i| format!("F5:blend(F2:side:l{i}|F2:top)")).collect();
+        let top = format!("F1:+z#[{}]", around.join(","));
+        let body = named_body("Box", &["F1:-x", "F1:+x", "F1:-y", "F1:+y", "F1:-z", &top]);
+        [format!("{top}|F1:-y"), format!("F1:-y|{top}"), format!("{top}|F1:gone")].map(|name| cost(&body, &name))
+    };
+    let [one, other, gone] = engraved(300);
+    assert!(one.0.is_some() && one.0 == other.0 && gone.0.is_none(), "{one:?}, {other:?}, {gone:?}");
+    assert_eq!([one, other, gone], engraved(3000));
+    let body = named_body("Box", &["F1:-x", "F1:+x", "F1:-y", "F1:+y", "F1:-z", "F1:+z#[F1:-x]"]);
+    for many in ["|".repeat(20_000), vec!["a"; 20_001].join("|"), vec!["F1:+z#[F1:-x]"; 20_001].join("|")] {
+        let (hit, compared, read) = cost(&body, &many);
+        assert_eq!((hit, compared, read), (None, 0, 0), "{} bytes", many.len());
+    }
 }

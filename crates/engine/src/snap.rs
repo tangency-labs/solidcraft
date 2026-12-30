@@ -12,12 +12,12 @@
 //! outward normal and the edge, so a tool can keep the point by name and turn a frame to the face.
 
 use serde::Serialize;
+use solidcraft_doc::joints::{MAX_OUTLINE_EDGES, slot_middles};
 use solidcraft_geom::UnitVec3;
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel::api::eval::{CurveEval as _, RecordEval as _};
 use solidcraft_kernel::api::record::Vec3;
-use solidcraft_kernel::api::record::brep::{Brep, Curve, Loop};
-use solidcraft_kernel::{Body, EdgeCircle};
+use solidcraft_kernel::api::topology::TopoLoop;
+use solidcraft_kernel::{Body, EdgeCircle, EdgeCurveKind};
 
 use crate::cmd::Shape;
 use crate::{Sel, Session};
@@ -28,7 +28,7 @@ use crate::{Sel, Session};
 pub enum SnapKind {
     /// The centre of a circle, an arc, a sphere or a torus, or of one end of a cylinder or cone.
     Centre,
-    /// The middle of an edge (along its length).
+    /// The middle of an edge or, for a joint, of a straight slot.
     Middle,
     /// One end of an edge.
     End,
@@ -65,6 +65,24 @@ pub struct SnapSource {
     /// middle halves, the round edge a centre is the centre of, or the picked edge itself.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub edge: Option<Vec3>,
+    /// Indices on the body that offered a straight slot. Only a pick needs their names.
+    #[serde(skip)]
+    pub slot_faces: Option<[usize; 3]>,
+}
+
+impl SnapSource {
+    /// The rim and both end walls, only if their history is exact. An ordinary point stays fixed.
+    pub fn slot_names(&self, s: &Session, body: &str) -> Option<[String; 3]> {
+        let [rim, a, b] = self.slot_faces?;
+        let st = s.world_state().ok()?;
+        let body = st.body(body)?;
+        let names = solidcraft_doc::naming::face_names(body);
+        let name = |i| {
+            let n: &String = names.get(i)?;
+            (solidcraft_doc::naming::face_name_exact(body, i) && !n.is_empty() && names.iter().filter(|x| *x == n).count() == 1).then(|| n.clone())
+        };
+        Some([name(rim)?, name(a)?, name(b)?])
+    }
 }
 
 /// Two round edges' radii closer than this (relative to the radii) are one circle.
@@ -75,10 +93,6 @@ const SAME: f64 = 1e-6;
 /// edge, so a point found twice is one, and far below any feature, so distinct points stay apart
 /// far from the origin too (0.06 µm at 60 m, where `SAME` would be 0.06 mm).
 const SAME_PLACE: f64 = 1e-9;
-
-/// The most edges of one face whose points a flat face offers: a face with more (an imported
-/// lattice) offers those of its first edges.
-const MAX_OUTLINE_EDGES: usize = 4096;
 
 /// A point found on an item, its kind and where it came from.
 pub(crate) type Found = (Vec3, SnapKind, SnapSource);
@@ -104,6 +118,83 @@ pub fn snap_points_from(s: &Session, sel: &Sel) -> Vec<(SnapPoint, SnapSource)> 
         _ => Vec::new(),
     };
     merged(found, &body)
+}
+
+/// The middle of a slot on one rim (#40328). The two end walls identify
+/// the sketch that made the hole when the design still has that sketch.
+#[derive(Clone, Debug, PartialEq)]
+pub struct JointSlot {
+    pub point: SnapPoint,
+    pub source: SnapSource,
+}
+
+impl JointSlot {
+    /// Keep a slot's own sketch point when it also gives this rim's position and normal.
+    /// Only a pick on the middle needs names. Hovering the plate never walks its history.
+    pub fn sketch_point(&self, s: &Session, path: &[u64]) -> Option<Sel> {
+        use solidcraft_doc::persistent_name::{Base, FaceName, Role};
+        use solidcraft_sketch::{ConstraintKind, CurveKind};
+
+        let st = s.world_state().ok()?;
+        let body = st.body(&self.point.body)?;
+        let names = solidcraft_doc::naming::face_names(body);
+        let wall = |i: usize| {
+            let name = FaceName::parse(names.get(i)?).ok()?;
+            let Base::Made { feature, role: Role::Side { curve, .. } } = name.base else { return None };
+            (name.suffixes.is_empty() && solidcraft_doc::naming::face_name_exact(body, i)).then_some((feature.0, curve))
+        };
+        let [_, a, b] = self.source.slot_faces?;
+        let (feature, first) = wall(a)?;
+        let (other, second) = wall(b)?;
+        let cut = s.doc.feature(feature)?;
+        let solidcraft_doc::FeatureKind::Extrude { sketch, .. } = &cut.kind else { return None };
+        if feature != other || cut.component != s.doc.model_body_component(body) || s.doc.feature(sketch.0)?.component != cut.component {
+            return None;
+        }
+        let ss = st.sketch(sketch.0)?;
+        let sk = &ss.sketch;
+        let a = sk.resolve_point(&format!("{first}.center"))?;
+        let b = sk.resolve_point(&format!("{second}.center"))?;
+        let mut middles = sk.constraints.iter().filter_map(|constraint| {
+            let ConstraintKind::Midpoint { p, l } = constraint.kind else { return None };
+            let line = sk.curves.get(l)?;
+            let CurveKind::Line { a: x, b: y } = line.kind else { return None };
+            (line.construction && ((a, b) == (x, y) || (a, b) == (y, x))).then_some(p)
+        });
+        let middle = middles.next()?;
+        if middles.next().is_some() {
+            return None;
+        }
+        let id = &sk.points.get(middle)?.id;
+        let (pick, at, z) = if s.feature_path(cut.component) == path {
+            (Sel::SketchPoint { id: format!("{}:{id}", sketch.0) }, ss.plane.to_world(sk.point(middle)?), ss.plane.normal())
+        } else {
+            let (at, z) = st.placed_sketch_point(sketch.0, path, id)?;
+            (Sel::PlacedSketchPoint { sketch: sketch.0, id: id.clone(), path: path.to_vec() }, at, z)
+        };
+        (at.dist(self.point.at) <= SAME && z.dist(self.source.normal?) <= SAME_PLACE).then_some(pick)
+    }
+}
+
+/// A joint can start halfway along an obround hole. Keep the ordinary picks
+/// first, including both end centres. The middle has no single edge.
+pub fn joint_slot_points(s: &Session, sel: &Sel, points: &[(SnapPoint, SnapSource)]) -> Vec<JointSlot> {
+    let Sel::Face { body, index, point } = sel else { return Vec::new() };
+    let mut ends = points.iter().filter(|(p, from)| p.kind == SnapKind::Centre && from.edge.is_some() && &p.body == body);
+    let Some(normal) = ends.next().and_then(|(_, from)| from.normal) else { return Vec::new() };
+    if ends.next().is_none() || !point.is_finite() {
+        return Vec::new();
+    }
+    let Ok(st) = s.world_state() else { return Vec::new() };
+    let Some(b) = st.body(body) else { return Vec::new() };
+    slot_middles(&b.body, *index)
+        .into_iter()
+        .filter(|(at, _)| !points.iter().any(|(p, _)| p.at.dist(*at) <= SAME_PLACE * (1.0 + at.len())))
+        .map(|(at, [a, b])| JointSlot {
+            point: SnapPoint { at, kind: SnapKind::Middle, body: body.clone() },
+            source: SnapSource { face: Some(*point), normal: Some(normal), edge: None, slot_faces: Some([*index, a, b]) },
+        })
+        .collect()
 }
 
 /// The points found on an item as snap points, a point found twice kept once.
@@ -249,7 +340,7 @@ fn face_points(s: &Session, sel: &Sel) -> Vec<Found> {
     let verts: Vec<Vec3> = tris.iter().flat_map(|t| t.iter().copied()).collect();
     let on = SnapSource { face: Some(*point), ..SnapSource::default() };
     let tagged = |points: Vec<(Vec3, SnapKind)>| -> Vec<Found> { points.into_iter().map(|(at, kind)| (at, kind, on.clone())).collect() };
-    match solidcraft_kernel::face_surface(&b.body, *index) {
+    match crate::cmd::face_surface_of(b, *index) {
         Some(solidcraft_kernel::FaceSurface::Sphere { center, .. } | solidcraft_kernel::FaceSurface::Torus { center, .. }) => {
             return tagged(vec![(center, SnapKind::Centre)]);
         }
@@ -268,37 +359,37 @@ fn face_points(s: &Session, sel: &Sel) -> Vec<Found> {
     }
 }
 
-/// A flat face's outline from the exact record: every corner (where one edge ends and another
+/// A flat face's outline from the body's exact edges: every corner (where one edge ends and another
 /// begins, but not where a round edge runs on into the next piece of its circle, nor on a closed
 /// circle's seam), the middle of every straight edge and the centre of every round edge, holes
 /// included. Each comes with a point inside the edge it belongs to, which finds that edge again.
 fn outline_points(body: &Body, face: usize) -> Vec<(Vec3, SnapKind, Vec3)> {
-    let record = body.record();
-    let Some(f) = record.faces.get(face) else { return Vec::new() };
+    let topology = body.topology();
+    let Some(loops) = topology.face_loops(face) else { return Vec::new() };
     let tol = (body.size() * 1e-7).max(1e-9) * 100.0;
     let mut out = Vec::new();
     let mut left = MAX_OUTLINE_EDGES;
-    for l in &f.loops {
-        let Loop::Edges { edges } = l else { continue };
+    for l in &loops {
+        let TopoLoop::Edges(edges) = l else { continue };
         let edges = &edges[..edges.len().min(left)];
         left -= edges.len();
-        let circles: Vec<Option<EdgeCircle>> = edges.iter().map(|oe| solidcraft_kernel::edge_circle(body, oe.edge as usize)).collect();
-        for (i, oe) in edges.iter().enumerate() {
-            let Some(e) = record.edges.get(oe.edge as usize) else { continue };
-            let Some(c) = solidcraft_kernel::record_eval().curve(e.parameters()).ok() else { continue };
-            let [t0, t1] = e.interval;
+        let circles: Vec<Option<EdgeCircle>> = edges.iter().map(|&(e, _)| solidcraft_kernel::edge_circle(body, e as usize)).collect();
+        for (i, &(edge, forward)) in edges.iter().enumerate() {
+            let Some(ends) = topology.edge_vertices(edge as usize) else { continue };
+            let Some(c) = body.edge_curve(edge as usize) else { continue };
+            let [t0, t1] = c.interval();
             let Some(inside) = c.point((t0 + t1) * 0.5) else { continue };
-            match (circles.get(i).and_then(Option::as_ref), &e.curve) {
-                (Some(circle), _) => out.push((circle.center, SnapKind::Centre, inside)),
-                (None, Curve::Line { .. }) => {
+            match circles.get(i).and_then(Option::as_ref) {
+                Some(circle) => out.push((circle.center, SnapKind::Centre, inside)),
+                None if matches!(c.kind(), EdgeCurveKind::Line) => {
                     if let (Some(a), Some(b)) = (c.point(t0), c.point(t1)) {
                         out.push((a.lerp(b, 0.5), SnapKind::Middle, inside));
                     }
                 }
-                _ => {}
+                None => {}
             }
             // The corner this edge starts from in the loop.
-            if e.vertices[0] == e.vertices[1] {
+            if ends[0] == ends[1] {
                 continue;
             }
             let previous = i.checked_sub(1).unwrap_or(edges.len().saturating_sub(1));
@@ -306,8 +397,8 @@ fn outline_points(body: &Body, face: usize) -> Vec<(Vec3, SnapKind, Vec3)> {
                 (Some(a), Some(b)) if previous != i => same_circle(a, b, tol),
                 _ => false,
             };
-            let start = if oe.forward { e.vertices[0] } else { e.vertices[1] };
-            if let (false, Some(p)) = (runs_on, vertex(record, start)) {
+            let start = if forward { ends[0] } else { ends[1] };
+            if let (false, Some(p)) = (runs_on, body.vertex_point(start as usize).filter(|p| p.is_finite())) {
                 out.push((p, SnapKind::End, inside));
             }
         }
@@ -321,11 +412,6 @@ fn outline_points(body: &Body, face: usize) -> Vec<(Vec3, SnapKind, Vec3)> {
 /// Whether two round edges lie on one circle: one circle the kernel split into pieces.
 fn same_circle(a: &EdgeCircle, b: &EdgeCircle, tol: f64) -> bool {
     a.center.dist(b.center) <= tol && (a.radius - b.radius).abs() <= tol && a.axis.dot(b.axis).abs() >= 1.0 - 1e-9
-}
-
-/// Vertex `i`'s point.
-fn vertex(record: &Brep, i: u32) -> Option<Vec3> {
-    record.vertices.get(i as usize).map(|v| Vec3::from(v.point)).filter(|p| p.is_finite())
 }
 
 /// A round face's two end centres (lower along `axis` first), each with the axis pointing out of

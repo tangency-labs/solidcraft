@@ -28,6 +28,19 @@ library entry, starts with scalar shading unless a `pbr` block is supplied.
 Supplying `pbr: null` explicitly selects scalar shading. Assignment replaces a
 look; it is not a partial parameter patch.
 
+`emissive` gives a surface a glow of its own, as a lit LED has: a `color` and a
+`strength` from 0 (off) to 10000, where 1 gives off exactly that colour. It needs a
+`color` or an `appearance`, and works with or without `pbr`.
+
+```json
+{"command":"appearance.assign","params":{"bodies":["Led"],"color":"#c81e1e","emissive":{"color":"#ff2800","strength":2}}}
+```
+
+The glow is saved with the look, copied and pasted with it, and written to GLB. The
+views, Render, and the Appearance editor do not show it yet; the editor keeps it when
+you change the look's other values. A library file cannot hold a glowing look, so
+saving one there is refused.
+
 Use `name` with an explicit `color` to copy an inert look label, including labels
 that happen to equal a `starter.*` ID. `name` and `appearance` are mutually
 exclusive. The Appearance editor uses `name` for owned looks and `appearance`
@@ -38,7 +51,11 @@ still refuse; an inert label never enables refraction.
 `material.create/edit` accept the same optional `pbr` block alongside a default
 appearance/color. A named PBR default also requires opacity exactly one, even
 when the command omits `pbr`; invalid combinations refuse before creating or
-editing the material. A density-only edit retains the entire existing look. Visual
+editing the material. A density-only edit retains the entire existing look.
+`material.edit` with `opacity` or `pbr` but no `appearance` or `color` changes the
+material's current look; a PBR look made translucent needs `pbr: null` too, and a
+material without a look needs a `color` (the colour its bodies show depends on the
+theme, so none is assumed). Visual
 response changes do not modify density, geometry, placement or engineering axes.
 No grade-specific optical or mechanical values are inferred from a name or color.
 
@@ -68,7 +85,7 @@ name/ID:
 
 The result contains four `steps`, ordered `face`, `body`, `component`, `material`.
 Each step contains `step` and `look`: either null or the full saved look
-(`name`, hex `color`, `opacity`, and optional `pbr`). `active` names the first
+(`name`, hex `color`, `opacity`, and optional `pbr` and `emissive`). `active` names the first
 nonempty step, or is null. Body reads have no face step. Component reads have
 no face/body steps. Physical materials belong to bodies; a component's material
 step shows the common material look of its directly owned bodies, or null for

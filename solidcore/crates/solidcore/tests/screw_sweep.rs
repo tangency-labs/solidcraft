@@ -1762,6 +1762,138 @@ fn disjoint_coaxial_cylinder_intersection_uses_zero_ssi_starts() {
     }
 }
 
+/// The disc in #23886 has a regular screw wall, but at its radial extrema
+/// the profile and motion tangents meet at atan(0.5 / (TAU * 11)) < 0.5 degrees.
+/// A free circle seam must not put a surface corner on those iso lines.
+#[test]
+fn issue_23886_square_disc_screw_has_no_flat_seam_corner() {
+    let mut k = Kernel::default();
+    for axis in [Z, -Z] {
+        for reference in [Vec3::X, Vec3::Y] {
+            let frame =
+                Axis2Placement::new(Point3::new(10.0, 0.0, 0.0), reference, Z.cross(reference));
+            let disc = Curve::from(
+                BSplineCurve::create_circle_segment(
+                    3,
+                    &frame,
+                    1.0,
+                    0.0,
+                    360.0,
+                    NurbCircleParam::Quadratic,
+                )
+                .unwrap(),
+            );
+            for layout in [Walls::Pieces, Walls::Joined] {
+                let mut body = screw_sweep_with(
+                    &mut k,
+                    std::slice::from_ref(&disc),
+                    O,
+                    axis,
+                    0.5,
+                    280.0 / 360.0,
+                    None,
+                    1e-4,
+                    layout,
+                )
+                .unwrap();
+                let checked = check_brep(&mut k, &mut body, CheckLevel::Level0).unwrap();
+                assert!(checked.is_valid(), "{:?}", checked.lines());
+                assert!(p2::is_manifold_solid(&body).unwrap());
+                // F(x,y,theta) = R(theta)(x,y,0) + Z*pitch*theta/TAU.
+                // det(F_x,F_y,F_theta) = pitch/TAU: rotation is in-plane.
+                // Integrating over the disc and angle gives area * axial lift,
+                // not area times the centroid helix length (an oblique sweep).
+                let expected = PI * 0.5 * (280.0 / 360.0);
+                let got = union_volume(&k, &mut body).abs();
+                assert!(
+                    (got - expected).abs() <= expected * 1e-9,
+                    "volume {got}, expected {expected}"
+                );
+            }
+        }
+    }
+}
+
+/// A 32-span rational circle with one pole moved between recognition samples.
+#[test]
+fn screw_keeps_an_off_sample_quadratic_section_displacement() {
+    use solidcore::curve::ellipse::Ellipse;
+    use solidcore::nurbs::b_spline_curve::{BSplineCurveForm, CanonicalData, KnotType};
+
+    let mut k = Kernel::default();
+    let half = PI / 32.0;
+    let w = det::cos(half);
+    let mut points = Vec::new();
+    let mut weights = Vec::new();
+    for i in 0..=64 {
+        let angle = f64::from(i) * half;
+        let scale = if i % 2 == 0 { 1.0 } else { 1.0 / w };
+        points.push(Point3::new(
+            10.0 + scale * det::cos(angle),
+            scale * det::sin(angle),
+            0.0,
+        ));
+        weights.push(if i % 2 == 0 { 1.0 } else { w });
+    }
+    points[64] = points[0];
+    let pole = points[3];
+    points[3].x += 0.05;
+    let knots: Vec<_> = (0..=32).map(|i| f64::from(i) / 32.0).collect();
+    let mut multiplicities = vec![2; 33];
+    multiplicities[0] = 3;
+    multiplicities[32] = 3;
+    let section = Curve::from(
+        BSplineCurve::create_canonical(&CanonicalData {
+            dim: 3,
+            degree: 2,
+            control_points: &points,
+            form: BSplineCurveForm::CircularArc,
+            knot_multiplicities: &multiplicities,
+            knots: &knots,
+            knot_type: KnotType::default(),
+            weights: Some(&weights),
+            trim: None,
+        })
+        .unwrap(),
+    );
+    // This is exactly the old acceptance predicate: restoring the old seam
+    // reconstruction loses the displacement despite passing this recognition.
+    assert!(Ellipse::is_nurb_curve_circle(&k, &section, None)
+        .unwrap()
+        .is_some());
+    let t = 1.5 / 32.0;
+    // At the span midpoint Bernstein weights are (1/4, 1/2, 1/4).
+    let base = Point3::new(
+        (points[2].x + 2.0 * w * pole.x + points[4].x) / (2.0 + 2.0 * w),
+        (points[2].y + 2.0 * w * pole.y + points[4].y) / (2.0 + 2.0 * w),
+        0.0,
+    );
+    let expected = base + Vec3::X * (0.05 * w / (1.0 + w));
+    assert!((section.evaluate_point(&k, t).unwrap() - expected).length() < 1e-12);
+    let body = solidcore::sweep::screw::screw_sweep_with_body(
+        &mut k,
+        &[section],
+        O,
+        Z,
+        0.5,
+        0.125,
+        None,
+        1e-4,
+        Walls::Joined,
+    )
+    .unwrap();
+    let surfaces = walls(&body);
+    assert!(!surfaces.is_empty());
+    for wall in surfaces {
+        let sweep = wall.procedural_sweep().unwrap();
+        let got = sweep.definition().profile().evaluate_point(t).unwrap();
+        assert!(
+            (got - expected).length() < 1e-12,
+            "section changed: {got:?}"
+        );
+    }
+}
+
 /// A normal offset of an M20 thread and its lands has shallow cap intersections.
 /// A coarse cap–flank rail can miss the land's corner even when its fit passes
 /// the face tolerance, leaving the exact attempt to fall back to spline faces.
@@ -1844,4 +1976,471 @@ fn an_inward_offset_keeps_the_exact_flanks_at_the_m20_caps() {
         })
         .count();
     assert_eq!(moved, flanks);
+}
+
+/// A rod of radius 5 and height 6 with an M10x1.5 groove cut along `axis` (a unit vector),
+/// one flank offset by `distance`: the body's volume before and after, and the moved
+/// flank's area.
+fn m10_rod_flank_offset(axis: Vec3, distance: f64) -> solidcore::Result<(f64, f64, f64)> {
+    use solidcore::boolean::api_brep::boolean_difference;
+    use solidcore::mass::integrator::properties::face_area;
+    use solidcore::offset::offset_faces::OffsetFacesExecutive;
+    use solidcore::primitive::api_primitives::create_cylinder_on;
+
+    let mut k = Kernel {
+        fixes: solidcore::kernel::UpstreamFixes::all(),
+        ..Kernel::default()
+    };
+    let p = 1.5;
+    // a radial direction square to the axis, and the third of the rod's frame
+    let x = if axis.x.abs() < 0.5 { Vec3::X } else { Vec3::Y };
+    let x = x - axis * x.dot(axis);
+    let x = x * (1.0 / x.length());
+    let y = axis.cross(x);
+    let stock = create_cylinder_on(&mut k, &Axis2Placement::new(O, x, y), 5.0, 6.0)?;
+    let Meridian::Polygon(section) = m10_groove(p) else {
+        unreachable!("the groove is a polygon")
+    };
+    let corners: Vec<Point3> = section.iter().map(|&(r, z)| O + x * r + axis * z).collect();
+    let curves = corners
+        .iter()
+        .zip(corners.iter().cycle().skip(1))
+        .map(|(&a, &b)| create_line_segment(a, b).map(Curve::from))
+        .collect::<solidcore::Result<Vec<_>>>()?;
+    // from a pitch below the base to past the top
+    let tool = screw_sweep_with(
+        &mut k,
+        &curves,
+        O,
+        axis,
+        p,
+        6.0,
+        None,
+        p * 1e-4,
+        Walls::Joined,
+    )?;
+    let mut body = boolean_difference(&mut k, stock, tool)?;
+    let before = volume(&k, &mut body);
+    let flank = body
+        .faces()
+        .iter()
+        .find(|(_, face)| {
+            face.surface
+                .as_ref()
+                .is_some_and(|s| s.kept_sweep().is_some())
+        })
+        .map(|(id, _)| id)
+        .expect("the groove has flanks");
+    let area = face_area(&k, &mut body, flank, 1e-6)?;
+    OffsetFacesExecutive::new().offset_faces(&mut k, &mut body, &[flank], distance)?;
+    let check = check_brep(&mut k, &mut body, CheckLevel::Level2)?;
+    assert!(check.lines().is_empty(), "{:?}", check.lines());
+    assert!(p2::is_manifold_solid(&body)?);
+    Ok((before, volume(&k, &mut body), area))
+}
+
+/// tangency-labs/solidcraft#30105: a thread flank on a rod turned off the world axes is
+/// moved as on the same rod along Z. The groove's root cylinder comes in pieces whose axes,
+/// computed apart, are a few roundings apart; at the corners where the flank meets two of
+/// them they are one surface (near-parallel, as the edges and the corners of quadrics alone
+/// take them), not refused as two quadrics with no certified meeting with the flank.
+#[test]
+fn issue_30105_a_flank_on_a_tilted_rod_moves_as_on_a_z_rod() {
+    // the axis SolidCraft's cylinder along (0, 1, 1) carries, a few roundings off the unit
+    // vector
+    let tilted = Vec3::new(
+        -1.387_778_780_781_445_7e-16,
+        0.707_106_781_186_547_7,
+        0.707_106_781_186_547_5,
+    );
+    let (z_before, z_after, z_area) = m10_rod_flank_offset(Z, -0.05).unwrap();
+    let (before, after, area) = m10_rod_flank_offset(tilted, -0.05).unwrap();
+    // a rigid motion keeps volumes and areas: the rods agree within the rig's relative 1e-3
+    // (`tests/kernel_cases/README.md`), far below the 0.05 x 108 = 5.4 mm³ the flank takes
+    for (tilted, along_z) in [(before, z_before), (area, z_area), (after, z_after)] {
+        assert!(
+            (tilted - along_z).abs() <= 1e-3 * along_z,
+            "tilted {tilted} against {along_z} along Z"
+        );
+    }
+    // moved into the material by 0.05, the flank takes about 0.05 times its area
+    assert!(after < before - 0.5 * 0.05 * area, "{before} -> {after}");
+}
+
+fn m6_external_thread_profile(pitch: f64, radius: f64, z0: f64) -> Vec<Curve> {
+    let h = 3.0_f64.sqrt() / 2.0 * pitch;
+    let root_r = radius - (5.0 / 8.0) * h;
+    let outer_r = radius + 0.1 * pitch;
+    let half_root = pitch / 8.0;
+    let half_outer = half_root + (outer_r - root_r) * det::tan(30.0_f64.to_radians());
+    let pts = [
+        (root_r, -half_root),
+        (outer_r, -half_outer),
+        (outer_r, half_outer),
+        (root_r, half_root),
+    ];
+    pts.iter()
+        .zip(pts.iter().cycle().skip(1))
+        .map(|(&(ar, az), &(br, bz))| {
+            Curve::from(
+                create_line_segment(Point3::new(ar, 0.0, z0 + az), Point3::new(br, 0.0, z0 + bz))
+                    .unwrap(),
+            )
+        })
+        .collect()
+}
+
+fn build_m6_16mm_thread(k: &mut Kernel, runout_turns: f64, left_hand: bool) -> (Brep, Brep) {
+    use solidcore::boolean::api_brep::boolean_difference;
+    use solidcore::primitive::api_primitives::create_cylinder;
+
+    let pitch = 1.0;
+    let radius = 3.0;
+    let length = 16.0;
+    let turns = length / pitch + 1.0;
+    let shaft = create_cylinder(k, O, radius, length).unwrap();
+    let z0 = if left_hand { length + pitch } else { -pitch };
+    let profile = m6_external_thread_profile(pitch, radius, z0);
+    let h = 3.0_f64.sqrt() / 2.0 * pitch;
+    let fade_offset = (5.0 / 8.0) * h + 0.1 * pitch;
+    let law_vec = if runout_turns > 0.0 {
+        vec![
+            (0.0, 0.0),
+            (turns - runout_turns, 0.0),
+            (turns, fade_offset),
+        ]
+    } else {
+        Vec::new()
+    };
+    let law = (!law_vec.is_empty()).then_some(law_vec.as_slice());
+    let groove = screw_sweep_with(
+        k,
+        &profile,
+        O,
+        Z,
+        if left_hand { -pitch } else { pitch },
+        turns,
+        law,
+        1e-4,
+        Walls::Joined,
+    )
+    .unwrap();
+    let cut = boolean_difference(
+        k,
+        shaft,
+        groove.clone_for_trial_keeping_definitions().unwrap(),
+    )
+    .unwrap();
+    (groove, cut)
+}
+
+/// A 16-turn M6x1 external thread, both hands, with and without a runout: a valid solid with the
+/// face counts and volumes recorded from this construction (a stitched screw sweep cut from the
+/// shaft), not values worked out in closed form.
+#[test]
+fn m6_16mm_external_thread_keeps_its_recorded_faces_and_volume() {
+    for &(runout, expected_tool_faces, expected_cut_faces, expected_vol) in &[
+        (0.0_f64, 72_usize, 55_usize, 367.733_643_899_f64),
+        (2.0_f64, 68_usize, 52_usize, 374.212_918_189_f64),
+    ] {
+        for left_hand in [false, true] {
+            let mut k = Kernel::default();
+            let (groove, mut cut) = build_m6_16mm_thread(&mut k, runout, left_hand);
+            assert!(p2::is_manifold_solid(&groove).unwrap());
+            assert!(p2::is_manifold_solid(&cut).unwrap());
+            assert_eq!(
+                p1::faces(&groove, None).unwrap().len(),
+                expected_tool_faces,
+                "tool faces runout={runout} left_hand={left_hand}"
+            );
+            assert_eq!(
+                p1::faces(&cut, None).unwrap().len(),
+                expected_cut_faces,
+                "cut faces runout={runout} left_hand={left_hand}"
+            );
+            let check = check_brep(&mut k, &mut cut, CheckLevel::Level2).unwrap();
+            assert!(
+                check.lines().is_empty(),
+                "Level2 check failed runout={runout} left_hand={left_hand}: {:?}",
+                check.lines()
+            );
+            let vol = volume(&k, &mut cut);
+            assert!(
+                (vol - expected_vol).abs() <= 1e-5,
+                "volume mismatch runout={runout} left_hand={left_hand}: got {vol}, expected {expected_vol}"
+            );
+        }
+    }
+}
+
+/// Verifies that the read-only parallel `check_brep(Level2)` precomputations produce exact
+/// agreement with serial execution (`CancelToken::after_polls(u64::MAX)`, which forces
+/// `beside::declines`) on both a clean multi-turn threaded solid and a perturbed defective copy.
+#[test]
+fn parallel_and_serial_level2_check_agree_on_clean_and_defective_threads() {
+    use solidcore::kernel::CancelToken;
+
+    let mut k_build = Kernel::default();
+    let (_, clean_template) = build_m6_16mm_thread(&mut k_build, 2.0, false);
+
+    // 1. Clean threaded solid: parallel and serial must both pass with zero reports.
+    let mut clean_par = clean_template
+        .clone_for_trial_keeping_definitions()
+        .unwrap();
+    let mut clean_ser = clean_template
+        .clone_for_trial_keeping_definitions()
+        .unwrap();
+    let mut k_par = Kernel::default();
+    let mut k_ser = Kernel::default();
+    k_ser.set_cancel_token(CancelToken::after_polls(u64::MAX));
+    let rep_par = check_brep(&mut k_par, &mut clean_par, CheckLevel::Level2).unwrap();
+    let rep_ser = check_brep(&mut k_ser, &mut clean_ser, CheckLevel::Level2).unwrap();
+    assert!(rep_par.lines().is_empty());
+    assert_eq!(rep_par.lines(), rep_ser.lines());
+
+    // 2. Deliberately perturbed solid (vertex displaced past tolerance): parallel and serial
+    // must report the exact same defects in the exact same order.
+    let mut bad_template = clean_template
+        .clone_for_trial_keeping_definitions()
+        .unwrap();
+    let first_v = p1::vertices(&bad_template, None).unwrap()[0];
+    bad_template.vertex_mut(first_v).unwrap().point += Vec3::new(0.05, 0.0, 0.0);
+    let mut bad_par = bad_template.clone_for_trial_keeping_definitions().unwrap();
+    let mut bad_ser = bad_template;
+    let mut k_par = Kernel::default();
+    let mut k_ser = Kernel::default();
+    k_ser.set_cancel_token(CancelToken::after_polls(u64::MAX));
+    let bad_rep_par = check_brep(&mut k_par, &mut bad_par, CheckLevel::Level2).unwrap();
+    let bad_rep_ser = check_brep(&mut k_ser, &mut bad_ser, CheckLevel::Level2).unwrap();
+    assert!(
+        !bad_rep_par.lines().is_empty(),
+        "perturbed vertex should produce Level2 validation reports"
+    );
+    assert_eq!(
+        bad_rep_par.lines(),
+        bad_rep_ser.lines(),
+        "parallel and serial Level2 reports diverged on defective body"
+    );
+}
+
+/// Verifies that the parallel and serial (`CancelToken::after_polls(u64::MAX)`, which forces
+/// `beside::declines`) Boolean paths agree on topology, volume, Level2 validation, and work
+/// counters on M6x16 external threads across both hands and both runout settings.
+#[test]
+fn parallel_and_serial_m6_thread_boolean_agree() {
+    use solidcore::kernel::CancelToken;
+
+    for runout in [0.0, 2.0] {
+        for left_hand in [false, true] {
+            let mut k_par = Kernel::default();
+            let (_, mut cut_par) = build_m6_16mm_thread(&mut k_par, runout, left_hand);
+            let mut k_ser = Kernel::default();
+            k_ser.set_cancel_token(CancelToken::after_polls(u64::MAX));
+            let (_, mut cut_ser) = build_m6_16mm_thread(&mut k_ser, runout, left_hand);
+
+            assert_eq!(
+                p1::faces(&cut_par, None).unwrap().len(),
+                p1::faces(&cut_ser, None).unwrap().len()
+            );
+            assert_eq!(
+                p1::edges(&cut_par, None).unwrap().len(),
+                p1::edges(&cut_ser, None).unwrap().len()
+            );
+            assert_eq!(
+                p1::vertices(&cut_par, None).unwrap().len(),
+                p1::vertices(&cut_ser, None).unwrap().len()
+            );
+            let vol_par = volume(&k_par, &mut cut_par);
+            let vol_ser = volume(&k_ser, &mut cut_ser);
+            assert!(
+                (vol_par - vol_ser).abs() <= 1e-11,
+                "volume diverged runout={runout} lh={left_hand}: par={vol_par} ser={vol_ser}"
+            );
+            assert_eq!(
+                k_par.work_counters.face_pairs(),
+                k_ser.work_counters.face_pairs()
+            );
+            assert_eq!(
+                k_par.work_counters.face_intersections(),
+                k_ser.work_counters.face_intersections()
+            );
+            assert_eq!(
+                k_par.work_counters.split_face_classifications(),
+                k_ser.work_counters.split_face_classifications()
+            );
+            assert!(check_brep(&mut k_ser, &mut cut_ser, CheckLevel::Level2)
+                .unwrap()
+                .lines()
+                .is_empty());
+            let chk = check_brep(&mut k_par, &mut cut_par, CheckLevel::Level2).unwrap();
+            assert!(
+                chk.lines().is_empty(),
+                "Level2 failed on parallel cut runout={runout} lh={left_hand}: {:?}",
+                chk.lines()
+            );
+        }
+    }
+}
+
+/// A block cut by a prism of many sides, whose every crossing lies on one face of the block
+/// (#38292): where the workers are free the splits work their points out beside each other, and
+/// give the body of a run on one thread with as many classifications and no more edge uses
+/// looked at. (That a batch takes the faces' indices is checked in the kernel, where its answer
+/// is asked for directly: `points_beside_each_other_look_at_the_edge_uses_near_them_only`.)
+#[test]
+fn parallel_and_serial_cut_by_a_many_sided_tool_agree() {
+    use solidcore::boolean::api_brep::boolean_difference;
+    use solidcore::kernel::CancelToken;
+    use solidcore::primitive::api_primitives::create_box;
+    use solidcore::sweep::api_brep::create_linear_sweep;
+
+    let sides = 240;
+    let corners: Vec<Point3> = (0..sides)
+        .map(|i| {
+            let t = TAU * f64::from(i) / f64::from(sides);
+            let r = 40.0 + 3.0 * det::sin(12.0 * t);
+            Point3::new(r * det::cos(t), r * det::sin(t), 0.0)
+        })
+        .collect();
+    let next = |i: usize| corners[(i + 1) % corners.len()];
+    let outline: Vec<Curve> = corners
+        .iter()
+        .enumerate()
+        .map(|(i, &p)| Curve::from(create_line_segment(p, next(i)).unwrap()))
+        .collect();
+    let area: f64 = corners
+        .iter()
+        .enumerate()
+        .map(|(i, p)| 0.5 * (p.x * next(i).y - next(i).x * p.y))
+        .sum();
+    let cut = |k: &mut Kernel| {
+        let block = create_box(k, Point3::new(-50.0, -50.0, 0.0), 100.0, 100.0, 20.0).unwrap();
+        let sides: Vec<Option<&Curve>> = outline.iter().map(Some).collect();
+        let tool = create_linear_sweep(k, &sides, Z, 10.0, true).unwrap();
+        k.work_counters.reset();
+        let mut cut = boolean_difference(k, block, tool).unwrap();
+        let counted = [
+            k.work_counters.split_face_classifications(),
+            k.work_counters.loop_walk_candidates(),
+        ];
+        let volume = volume(k, &mut cut);
+        let expected = 200_000.0 - 10.0 * area;
+        assert!(
+            (volume - expected).abs() < 1e-9 * expected,
+            "{volume} against {expected}"
+        );
+        assert!(check_brep(k, &mut cut, CheckLevel::Level2)
+            .unwrap()
+            .lines()
+            .is_empty());
+        (p1::faces(&cut, None).unwrap().len(), counted)
+    };
+    let mut in_turn = Kernel::default();
+    in_turn.set_cancel_token(CancelToken::after_polls(u64::MAX));
+    let (serial_faces, [serial_points, serial_looked_at]) = cut(&mut in_turn);
+    let (faces, [points, looked_at]) = cut(&mut Kernel::default());
+    assert_eq!((faces, serial_faces), (247, 247));
+    assert_eq!(points, serial_points);
+    assert!(
+        looked_at <= serial_looked_at,
+        "{looked_at} edge uses for {points} points, {serial_looked_at} in turn"
+    );
+}
+
+/// ISO 68-1 external grooves, M3 to M20: the section inside the major radius.
+/// This keeps the geometric oracle in the kernel; command tests check the reply.
+#[test]
+fn modelled_external_threads_m3_to_m20_volume() {
+    let sizes = [
+        (3.0, 0.5),
+        (4.0, 0.7),
+        (5.0, 0.8),
+        (6.0, 1.0),
+        (8.0, 1.25),
+        (10.0, 1.5),
+        (12.0, 1.75),
+        (16.0, 2.0),
+        (20.0, 2.5),
+    ];
+    for (d, p) in sizes {
+        let mut k = Kernel::default();
+        let major = d / 2.0;
+        let depth = 5.0 * (p * 3f64.sqrt() / 2.0) / 8.0;
+        let root = major - depth;
+        let slope = det::tan(PI / 6.0);
+        let half_root = p / 8.0;
+        let half_crest = half_root + depth * slope;
+        let section = Meridian::Polygon(vec![
+            (root, -half_root),
+            (major, -half_crest),
+            (major, half_crest),
+            (root, half_root),
+        ]);
+        let mut groove = screw_sweep(
+            &mut k,
+            &section.curves(),
+            O,
+            Z,
+            p,
+            4.0,
+            (p * 1e-6).max(1e-6),
+        )
+        .unwrap();
+        // H = sqrt(3) P/2, root = d/2 - 5H/8. The groove width is
+        // w(r) = P/4 + 2(r-root)tan(30 degrees). With t = r-root,
+        // integral r*w(r) dr = P/4*(root*depth + depth^2/2)
+        // + 2*slope*(root*depth^2/2 + depth^3/3). A screw's Jacobian
+        // gives 2*pi times this integral per turn; the run is four turns.
+        let integral = p / 4.0 * (root * depth + depth * depth / 2.0)
+            + 2.0 * slope * (root * depth * depth / 2.0 + depth * depth * depth / 3.0);
+        let want = 2.0 * PI * integral * 4.0;
+        let got = volume(&k, &mut groove);
+        assert!(
+            (got - want).abs() < want * 1e-4,
+            "M{d}: removed {got}, ISO profile {want}"
+        );
+    }
+}
+
+/// An oblique circle keeps main's seam and circular-wall exemption. Half-turn
+/// pieces provide the same cut with the original seam and never reach the long
+/// screw-wall refusal; joining those pieces must preserve the solid and volume.
+#[test]
+fn an_oblique_circle_screw_cut_keeps_the_circular_wall_exemption() {
+    use solidcore::boolean::api_brep::boolean_difference;
+    use solidcore::primitive::api_primitives::create_cylinder;
+
+    let mut k = Kernel::default();
+    let frame = Axis2Placement::new(
+        Point3::new(10.0, 0.0, 0.0),
+        Vec3::X,
+        Vec3::new(0.0, 1.0, 1.0),
+    );
+    let circle = Curve::from(
+        BSplineCurve::create_circle_segment(3, &frame, 0.5, 0.0, 360.0, NurbCircleParam::Quadratic)
+            .unwrap(),
+    );
+    let mut volumes = Vec::new();
+    for layout in [Walls::Pieces, Walls::Joined] {
+        let coil = screw_sweep_with(
+            &mut k,
+            std::slice::from_ref(&circle),
+            O,
+            Z,
+            4.0,
+            0.75,
+            None,
+            1e-4,
+            layout,
+        )
+        .unwrap();
+        let cutter = create_cylinder(&mut k, Point3::new(0.0, 0.0, -3.0), 10.0, 10.0).unwrap();
+        let mut cut = boolean_difference(&mut k, coil, cutter).unwrap();
+        let checked = check_brep(&mut k, &mut cut, CheckLevel::Level0).unwrap();
+        assert!(checked.is_valid(), "{:?}", checked.lines());
+        assert!(p2::is_manifold_solid(&cut).unwrap());
+        volumes.push(union_volume(&k, &mut cut).abs());
+    }
+    assert!(volumes[0] > 0.0);
+    assert!((volumes[1] - volumes[0]).abs() <= 1e-3 * volumes[0]);
 }

@@ -32,6 +32,8 @@
 mod curve;
 pub mod eval;
 #[cfg(test)]
+mod feature_simplify_tests;
+#[cfg(test)]
 mod fixtures;
 // The mesher's map hasher, cad-geom's (it came from `simplify`'s welding index, which is cad-geom's).
 use cad_geom::hash;
@@ -56,18 +58,21 @@ mod stats;
 mod tolerance;
 mod vec;
 
-pub use curve::curve_points;
+pub use curve::{curve_points, edge_curve_points};
 pub use iso::MAX_ISOPARMS;
 pub use iso::isoparms;
 pub use mesh::Mesh;
 pub use mesh::MeshBufferLimits;
+pub use mesh::facet_inside;
 pub use mesh::faceted;
+pub use mesh::subdivide_flat_edges;
 pub use mesher::MAX_ANGLE_BOUNDARY;
 pub use mesher::guided::DisplayGuide;
 pub use mesher::guided::DisplayGuidePoint;
 pub use mesher::guided::GuidedMesh;
 pub use mesher::guided::mesh_with_guides;
 pub use mesher::plan;
+pub use mesher::plan_finer_in;
 pub use par::guarded;
 pub use plan::FacePlan;
 pub use plan::TessPlan;
@@ -77,8 +82,11 @@ pub use pole::PoleRule;
 pub use spec::MAX_MESH_MIN_ANGLE;
 pub use spec::MESH_MIN_ANGLE;
 pub use spec::MeshSpec;
+pub use spec::PlanarFaces;
 pub use spec::WeldedMesh;
 pub use spec::mesh;
+pub use spec::mesh_with_planar;
+pub use spec::{CurvedFaces, FaceModes};
 pub use stats::Cap;
 pub use stats::CappedEdge;
 pub use stats::EdgeCap;
@@ -301,14 +309,14 @@ mod reexport_tests {
     #[test]
     fn a_plans_surfaces_are_built_and_read_through_this_crate() {
         let plane = crate::EvalSurface::Plane {
-            origin: crate::vec3(Vec3::new(1.0, 2.0, 3.0)),
-            du: crate::vec3(Vec3::new(1.0, 0.0, 0.0)),
-            dv: crate::vec3(Vec3::new(0.0, 1.0, 0.0)),
+            origin: Vec3::new(1.0, 2.0, 3.0),
+            du: Vec3::new(1.0, 0.0, 0.0),
+            dv: Vec3::new(0.0, 1.0, 0.0),
         };
         let crate::EvalSurface::Plane { origin, .. } = &plane else {
             panic!("{plane:?}")
         };
-        assert_eq!(crate::record_vec3(*origin), Vec3::new(1.0, 2.0, 3.0));
+        assert_eq!(*origin, Vec3::new(1.0, 2.0, 3.0));
         let plan = crate::TessPlan {
             surfaces: vec![plane.clone()],
             ..Default::default()

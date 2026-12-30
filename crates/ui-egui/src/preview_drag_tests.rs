@@ -17,7 +17,9 @@ fn colors() -> Colors {
         cut_tint: true,
         replaced_ghost: true,
         glass_new: false,
-        wireframe: false,
+        style: 0,
+        wire_edge: [0, 0, 0, 255],
+        hidden_edge: [0, 0, 0, 255],
     }
 }
 
@@ -47,7 +49,7 @@ fn check_drag(s: &Session, commands: impl Fn(i32) -> Vec<(String, Value)>, base_
         pv.running_tool = as_new_body(&old).is_some();
         pv.running_stream_key = stream_key(&old, s.revision, colors());
         let built = compute_tool(s, &old, colors()).unwrap();
-        tx.send(Ok(built)).unwrap();
+        tx.send(WorkerResult::settled(Ok(built))).unwrap();
         pv.poll(key, stream_key(&new, s.revision, colors()));
         assert!(pv.active && pv.error.is_none(), "completed geometry must show during the drag: {:?}", pv.error);
         assert!((pv.bounds.max.z - base_z - f64::from(finished)).abs() < 1e-8);
@@ -177,7 +179,7 @@ fn distance_results_reject_other_setups_and_obsolete_errors() {
             running_stream_key: stream_key(&old, s.revision, colors()),
             ..Default::default()
         };
-        tx.send(Ok(built)).unwrap();
+        tx.send(WorkerResult::settled(Ok(built))).unwrap();
         pv.poll(job_key(&current, revision, colors()), stream_key(&current, revision, colors()));
         assert!(!pv.active && pv.error.is_none() && pv.shown_key.is_none());
     }
@@ -203,11 +205,152 @@ fn fillet_preview_keeps_moving_while_its_radius_changes() {
         pv.running = Some((old_key, rx));
         pv.running_tool = false;
         pv.running_stream_key = stream_key(&old, s.revision, colors());
-        tx.send(compute(&s, &old, colors())).unwrap();
+        tx.send(WorkerResult::settled(compute(&s, &old, colors()))).unwrap();
         pv.poll(key, stream_key(&new, s.revision, colors()));
         assert!(pv.active && pv.error.is_none(), "the finished radius shows during the drag: {:?}", pv.error);
         assert_eq!(pv.shown_key, Some(old_key));
         assert!(pv.running.is_none());
+    }
+}
+
+/// A coil's pitch dragged (#34540): each finished coil shows while the next pitch computes, as a
+/// distance does; before, every one was dropped until the slider held still. Its height above
+/// the base grows by `revolutions` times the pitch step, so the shown coil is the finished one.
+#[test]
+fn coil_preview_keeps_moving_while_its_pitch_changes() {
+    let s = solidcraft_engine_app::session_new(solidcraft_engine::doc::Document::new("Coil drag"));
+    let coil = |pitch: i32| vec![("solid.coil".into(), json!({"diameter":40,"revolutions":2,"pitch":pitch,"section_size":3}))];
+    let mut pv = PreviewState::default();
+    let mut tops = Vec::new();
+    for (finished, wanted) in [(8, 9), (9, 10), (10, 10)] {
+        let (old, new) = (coil(finished), coil(wanted));
+        let old_key = job_key(&old, s.revision, colors());
+        let key = job_key(&new, s.revision, colors());
+        assert!(stream_key(&old, s.revision, colors()).is_some(), "a coil's pitch streams");
+        let (tx, rx) = std::sync::mpsc::channel();
+        pv.running = Some((old_key, rx));
+        pv.running_tool = false;
+        pv.running_stream_key = stream_key(&old, s.revision, colors());
+        tx.send(WorkerResult::settled(compute(&s, &old, colors()))).unwrap();
+        pv.poll(key, stream_key(&new, s.revision, colors()));
+        assert!(pv.active && pv.error.is_none(), "the finished pitch shows during the drag: {:?}", pv.error);
+        assert_eq!(pv.shown_key, Some(old_key));
+        assert_eq!(pv.shown_key == Some(key), finished == wanted, "only the final pitch satisfies the latest request");
+        assert!(pv.running.is_none());
+        tops.push(pv.bounds.max.z);
+    }
+    // Two turns: one more mm of pitch lifts the helix's end by 2 mm. The top is read off the
+    // drawn mesh's end cap, whose tilt follows the pitch, so within a quarter mm.
+    assert!(tops.windows(2).all(|w| (w[1] - w[0] - 2.0).abs() < 0.25), "{tops:?}");
+    let base = coil(8);
+    for (field, value) in
+        [("axis", json!("X")), ("section", json!("square")), ("clockwise", json!(true)), ("base", json!([5, 0, 0])), ("operation", json!("new"))]
+    {
+        let mut changed = base.clone();
+        changed[0].1[field] = value;
+        assert_ne!(stream_key(&base, 7, colors()), stream_key(&changed, 7, colors()), "changed {field} is another setup");
+    }
+    for (command, field, from, to) in [
+        ("solid.box", "height", 10, 20),
+        ("solid.cylinder", "diameter", 4, 6),
+        ("solid.cone", "top_radius", 1, 2),
+        ("solid.sphere", "radius", 3, 5),
+        ("solid.torus", "minor", 1, 2),
+        ("solid.wedge", "length", 10, 12),
+    ] {
+        let at = |v: i32| vec![(command.to_string(), json!({ field: v }))];
+        assert!(stream_key(&at(from), 7, colors()).is_some(), "{command} {field} streams");
+        assert_eq!(stream_key(&at(from), 7, colors()), stream_key(&at(to), 7, colors()), "{command} {field}");
+    }
+}
+
+/// Takes the finished preview of each size while the next one is asked for, and returns the top of
+/// what is shown after each.
+fn tops_while_dragged(s: &Session, commands: impl Fn(i32) -> Vec<(String, Value)>, sizes: [i32; 3]) -> Vec<f64> {
+    let [a, b, c] = sizes;
+    let mut pv = PreviewState::default();
+    let mut tops = Vec::new();
+    for (finished, wanted) in [(a, b), (b, c), (c, c)] {
+        let (old, new) = (commands(finished), commands(wanted));
+        let (old_key, key) = (job_key(&old, s.revision, colors()), job_key(&new, s.revision, colors()));
+        let (tx, rx) = std::sync::mpsc::channel();
+        pv.running = Some((old_key, rx));
+        pv.running_tool = false;
+        pv.running_stream_key = stream_key(&old, s.revision, colors());
+        assert!(pv.running_stream_key.is_some(), "{old:?} streams");
+        tx.send(WorkerResult::settled(compute(s, &old, colors()))).unwrap();
+        pv.poll(key, stream_key(&new, s.revision, colors()));
+        assert!(pv.active && pv.error.is_none(), "{old:?} shows during the drag: {:?}", pv.error);
+        assert_eq!(pv.shown_key, Some(old_key));
+        assert_eq!(pv.shown_key == Some(key), finished == wanted, "only the final size satisfies the latest request");
+        tops.push(pv.bounds.max.z);
+    }
+    tops
+}
+
+/// A size of Revolve, Pipe or Hole dragged (#37089): each finished preview shows while the next
+/// computes; before, every one was dropped until the slider held still.
+#[test]
+fn feature_previews_keep_moving_while_a_size_changes() {
+    // The 10 mm square turned up about the X axis: its far edge stands at 10 sin(angle).
+    let turned = |angle: i32| vec![("solid.revolve".into(), json!({"sketch":"Profile","axis":"X","angle":format!("{angle} deg"),"operation":"new"}))];
+    let tops = tops_while_dragged(&fixture(), turned, [30, 45, 60]);
+    assert!(tops.iter().zip([5.0, 7.071068, 8.660254]).all(|(top, want)| (top - want).abs() < 1e-3), "{tops:?}");
+
+    let mut s = solidcraft_engine_app::session_new(solidcraft_engine::doc::Document::new("Feature drag"));
+    let body = s.execute("solid.box", &json!({"length":10,"width":10,"height":10,"body_name":"Block"})).unwrap();
+    assert!(body.is_object(), "{body}");
+    // Round the block's top edge: half the pipe stands above it.
+    let pipe = |d: i32| vec![("solid.pipe".into(), json!({"path_body":"Block","path_edges":[[5,0,10]],"diameter":d,"operation":"new"}))];
+    let tops = tops_while_dragged(&s, pipe, [2, 4, 6]);
+    assert!(tops.iter().zip([11.0, 12.0, 13.0]).all(|(top, want)| (top - want).abs() < 0.05), "{tops:?}");
+    let hole = |d: i32| vec![("solid.hole".into(), json!({"position":[5,5,10],"type":"simple","diameter":d,"depth":4}))];
+    tops_while_dragged(&s, hole, [2, 3, 4]);
+}
+
+/// Which values of these features stream (#37089), in Edit Feature too; everything else is their
+/// setup, whose change starts a fresh preview.
+#[test]
+fn feature_sizes_stream_and_their_setup_does_not() {
+    let cases = [
+        ("solid.revolve", json!({"sketch":"P","axis":"X","angle":1,"angle2":1}), &["angle", "angle2"][..], &["sketch", "axis", "direction"][..]),
+        (
+            "solid.hole",
+            json!({"position":[0,0,0],"type":"simple","diameter":1,"depth":1,"cb_diameter":1,"cb_depth":1,"cs_diameter":1,"cs_angle":1,"tip_angle":1,"thread_depth":1}),
+            &["diameter", "depth", "cb_diameter", "cb_depth", "cs_diameter", "cs_angle", "tip_angle", "thread_depth"][..],
+            &["position", "type", "thread", "clearance", "to"][..],
+        ),
+        (
+            "solid.thread",
+            json!({"faces":[],"length":1,"offset":1,"clearance":1,"chamfer_depth":1,"chamfer_angle":1}),
+            &["length", "offset", "clearance", "chamfer_depth", "chamfer_angle"][..],
+            &["faces", "designation", "modeled"][..],
+        ),
+        ("solid.pipe", json!({"path_edges":[],"diameter":1,"wall":1}), &["diameter", "wall"][..], &["path_edges", "section"][..]),
+        ("solid.sweep", json!({"sketch":"P","path":[],"twist":1,"scale":1}), &["twist", "scale"][..], &["sketch", "path", "orientation"][..]),
+        ("solid.rib", json!({"curves":[],"thickness":1,"depth":1,"draft":1}), &["thickness", "depth", "draft"][..], &["curves", "flip"][..]),
+        ("solid.web", json!({"curves":[],"thickness":1,"depth":1,"draft":1}), &["thickness", "depth", "draft"][..], &["curves", "extend"][..]),
+        ("surface.offset", json!({"body":"S","faces":[],"distance":1}), &["distance"][..], &["faces", "chain"][..]),
+    ];
+    let key = |command: &str, params: &Value| stream_key(&[(command.to_string(), params.clone())], 7, colors());
+    let edit = |command: &str, params: &Value| {
+        stream_key(&[("timeline.redefine".into(), json!({"feature":3,"command":command,"params":params}))], 7, colors())
+    };
+    for (command, params, sizes, setup) in cases {
+        assert!(key(command, &params).is_some() && edit(command, &params).is_some(), "{command} streams");
+        for size in sizes {
+            let mut changed = params.clone();
+            changed[*size] = json!(2);
+            assert_eq!(key(command, &params), key(command, &changed), "{command} {size}");
+            assert_eq!(edit(command, &params), edit(command, &changed), "{command} {size}, edited");
+            changed.as_object_mut().unwrap().remove(*size);
+            assert_ne!(key(command, &params), key(command, &changed), "{command} without {size} is another setup");
+        }
+        for field in setup {
+            let mut changed = params.clone();
+            changed[*field] = json!("other");
+            assert_ne!(key(command, &params), key(command, &changed), "{command} {field}");
+        }
     }
 }
 
@@ -226,7 +369,7 @@ fn a_new_selection_does_not_wait_for_the_previous_selections_preview() {
         .collect();
     let keys = |c: &[(String, Value)]| (job_key(c, s.revision, colors()), stream_key(c, s.revision, colors()));
     let running = |pv: &mut PreviewState, c: &[(String, Value)]| {
-        let (tx, rx) = std::sync::mpsc::channel::<Job>();
+        let (tx, rx) = std::sync::mpsc::channel::<WorkerResult>();
         let progress = Arc::new(Progress::default());
         pv.running = Some((keys(c).0, rx));
         pv.running_progress = Some(progress.clone());
@@ -249,7 +392,7 @@ fn a_new_selection_does_not_wait_for_the_previous_selections_preview() {
     assert!(pv.running.is_some() && !waited.is_cancelled(), "with {DETACHED} jobs left behind, the next obsolete one is waited for");
 
     // One that was left behind ends: its result is dropped and its place is free again.
-    left[0].0.send(Err("stopped".into())).unwrap();
+    left[0].0.send(WorkerResult::settled(Err("stopped".into()))).unwrap();
     pv.poll(key, stream);
     assert!(pv.detached.len() == DETACHED && waited.is_cancelled(), "the waited one is left behind in turn");
     assert!(pv.running.is_none() && pv.shown_key.is_none() && pv.error.is_none(), "no obsolete result is shown");
@@ -344,7 +487,7 @@ fn a_rectangular_pattern_preview_leaves_runs_for_old_values_behind() {
     assert_eq!(one, stream_key(&pattern("1 mm"), 7, colors()));
     let s = fixture();
     let mut pv = PreviewState::default();
-    let (tx, rx) = std::sync::mpsc::channel::<Job>();
+    let (tx, rx) = std::sync::mpsc::channel::<WorkerResult>();
     pv.running = Some((job_key(&pattern("1 mm"), s.revision, colors()), rx));
     pv.running_stream_key = stream_key(&pattern("1 mm"), s.revision, colors());
     pv.poll(job_key(&pattern("15 mm"), s.revision, colors()), stream_key(&pattern("15 mm"), s.revision, colors()));
@@ -352,11 +495,12 @@ fn a_rectangular_pattern_preview_leaves_runs_for_old_values_behind() {
     drop(tx);
 }
 
-/// A loft preview left behind by a dragged end arrow stops inside the kernel's check that its
-/// walls do not fold (#28187). Both ends turned in by 60 degrees at strength 2.9 fold, and the
-/// kernel takes about 6 seconds (on an M1 Pro) to refuse that. Cancelled once the loft is being
-/// built, the job ends within moments, so the drag's latest value need not wait for it: the
-/// check stops at its next patch, not after it ran out its budget.
+/// A loft preview left behind by a dragged end arrow stops within moments of being cancelled
+/// (#28187), so the drag's latest value need not wait for it. Both ends turned in by 60 degrees at
+/// strength 2.9 fold. The kernel's check that the walls do not fold used to take about 6 seconds
+/// (on an M1 Pro) to refuse that; since solidcore#3767 its search gives up once it stops making
+/// progress, well under a second. Cancelled as soon as the loft is being built, the job ends either
+/// cancelled inside its kernel work or with the loft's fold refusal, and either way within 2 s.
 #[test]
 fn a_folding_loft_preview_left_behind_stops_inside_its_check() {
     let mut s = solidcraft_engine_app::session_new(solidcraft_engine::doc::Document::new("Folding loft"));
@@ -384,16 +528,24 @@ fn a_folding_loft_preview_left_behind_stops_inside_its_check() {
         assert!(t0.elapsed() < std::time::Duration::from_secs(30), "the preview never reached the loft");
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
-    std::thread::sleep(std::time::Duration::from_millis(300));
     progress.cancel();
     let cancelled = std::time::Instant::now();
     let job = rx.recv_timeout(std::time::Duration::from_secs(60)).expect("the cancelled preview ends");
     let stopped = cancelled.elapsed();
-    let error = match &job {
+    let error = match &job.job {
         Ok(built) => built.error.clone(),
         Err(e) => Some(e.clone()),
     };
     let error = error.expect("a cancelled loft builds nothing");
-    assert!(error.contains("cancelled"), "the loft ends cancelled: {error}");
+    assert!(error.contains("cancelled") || error.contains("may fold"), "the loft ends cancelled or refused as folding: {error}");
     assert!(stopped < std::time::Duration::from_secs(2), "the check ran on for {stopped:?} after the cancel");
+}
+
+/// #31181: a Cell Grid value typed over another drops that one's preview, so its key is a stream
+/// key, and each value is its own setup.
+#[test]
+fn a_typed_over_cell_grid_value_is_not_waited_for() {
+    let grid = |irregularity| vec![("solid.cell_grid".into(), json!({"size":"6 mm","irregularity":irregularity}))];
+    assert!(stream_key(&grid("1"), 7, colors()).is_some());
+    assert_ne!(stream_key(&grid("1"), 7, colors()), stream_key(&grid("2"), 7, colors()));
 }

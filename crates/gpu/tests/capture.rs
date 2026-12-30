@@ -77,7 +77,20 @@ fn opengl_viewport_pipelines_render_a_model() {
     let c = Capturer::new(&adapter, device, queue).unwrap();
     let s = session(&[("solid.box", json!({"length": 40, "width": 30, "height": 20}))]);
     let cam = view::home_camera(&s).unwrap();
-    let img = c.rgba(&view::scene_with_guides(&s, &cam, &[], Guides { grid: false, axes: false }).unwrap(), &cam, 160, 100).unwrap();
+    let img = c
+        .rgba(
+            &view::scene_with_guides(
+                &s,
+                &cam,
+                &[],
+                Guides { grid: false, axes: false, viewport_height_px: 0, ladder: solidcraft_engine::view::GridLadder::DEFAULT },
+            )
+            .unwrap(),
+            &cam,
+            160,
+            100,
+        )
+        .unwrap();
     let empty = c.rgba(&Default::default(), &cam, 160, 100).unwrap();
     let changed = pixels(&img).zip(pixels(&empty)).filter(|(a, b)| a != b).count();
     assert!(changed > 500, "the model covers only {changed} pixels");
@@ -109,7 +122,13 @@ fn the_renderer_counts_what_it_draws() {
     let Some(c) = capturer() else { return };
     let drawn = |s: &Session| {
         let cam = view::home_camera(s).unwrap();
-        let scene = view::scene_with_guides(s, &cam, &[], Guides { grid: false, axes: false }).unwrap();
+        let scene = view::scene_with_guides(
+            s,
+            &cam,
+            &[],
+            Guides { grid: false, axes: false, viewport_height_px: 0, ladder: solidcraft_engine::view::GridLadder::DEFAULT },
+        )
+        .unwrap();
         let triangles: usize = scene.meshes.iter().map(|m| m.mesh.triangles.len()).sum();
         let (_, stats) = c.rgba_with_stats(&scene, &cam, 160, 100).unwrap();
         (stats, triangles as u64)
@@ -136,7 +155,16 @@ fn pictures_drawn_at_once_each_count_their_own() {
     let Some(c) = capturer() else { return };
     let scene = |s: &Session| {
         let cam = view::home_camera(s).unwrap();
-        (view::scene_with_guides(s, &cam, &[], Guides { grid: false, axes: false }).unwrap(), cam)
+        (
+            view::scene_with_guides(
+                s,
+                &cam,
+                &[],
+                Guides { grid: false, axes: false, viewport_height_px: 0, ladder: solidcraft_engine::view::GridLadder::DEFAULT },
+            )
+            .unwrap(),
+            cam,
+        )
     };
     let empty = scene(&solidcraft_engine_app::session());
     let solid = scene(&session(&[("solid.box", json!({"length": 40, "width": 30, "height": 20}))]));
@@ -162,7 +190,13 @@ fn one_section_plane_draws_no_hole() {
     let mut s = session(&[("solid.box", json!({"length": 40, "width": 30, "height": 20}))]);
     let drawn = |s: &Session| {
         let cam = view::home_camera(s).unwrap();
-        let scene = view::scene_with_guides(s, &cam, &s.section, Guides { grid: false, axes: false }).unwrap();
+        let scene = view::scene_with_guides(
+            s,
+            &cam,
+            &s.section,
+            Guides { grid: false, axes: false, viewport_height_px: 0, ladder: solidcraft_engine::view::GridLadder::DEFAULT },
+        )
+        .unwrap();
         let triangles: usize = scene.meshes.iter().map(|m| m.mesh.triangles.len()).sum();
         let (_, stats) = c.rgba_with_stats(&scene, &cam, 160, 100).unwrap();
         (stats.triangles, triangles as u64)
@@ -181,7 +215,21 @@ fn guides_change_the_picture() {
     let Some(c) = capturer() else { return };
     let s = session(&[("solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [10, -15, -10]}))]);
     let cam = view::home_camera(&s).unwrap();
-    let picture = |grid, axes| c.rgba(&view::scene_with_guides(&s, &cam, &[], Guides { grid, axes }).unwrap(), &cam, 160, 100).unwrap();
+    let picture = |grid, axes| {
+        c.rgba(
+            &view::scene_with_guides(
+                &s,
+                &cam,
+                &[],
+                Guides { grid, axes, viewport_height_px: 0, ladder: solidcraft_engine::view::GridLadder::DEFAULT },
+            )
+            .unwrap(),
+            &cam,
+            160,
+            100,
+        )
+        .unwrap()
+    };
     let (all, no_grid, no_axes, bare) = (picture(true, true), picture(false, true), picture(true, false), picture(false, false));
     assert!(all != no_grid && all != no_axes && no_grid != bare && no_axes != bare);
 }
@@ -192,7 +240,20 @@ fn pictures_draw_silhouettes_on_curved_surfaces() {
     let Some(c) = capturer() else { return };
     let s = session(&[("solid.sphere", json!({"diameter": 20}))]);
     let cam = view::home_camera(&s).unwrap();
-    let img = c.rgba(&view::scene_with_guides(&s, &cam, &[], Guides { grid: false, axes: false }).unwrap(), &cam, 400, 400).unwrap();
+    let img = c
+        .rgba(
+            &view::scene_with_guides(
+                &s,
+                &cam,
+                &[],
+                Guides { grid: false, axes: false, viewport_height_px: 0, ladder: solidcraft_engine::view::GridLadder::DEFAULT },
+            )
+            .unwrap(),
+            &cam,
+            400,
+            400,
+        )
+        .unwrap();
     let dark = pixels(&img).filter(|p| p[0] < 90 && p[1] < 90 && p[2] < 95).count();
     assert!(dark > 40, "silhouette pixels: {dark}");
 }
@@ -225,6 +286,7 @@ fn pictures_show_the_section_and_its_cap() {
             width: 3.0,
             on_top: false,
             motion_slot: 0,
+            sides: None,
         });
         let img = c.rgba(&sc, &cam, 300, 220).unwrap();
         let marker = pixels(&img).filter(|p| p[0] > 200 && p[1] < 60 && p[2] < 60).count();
@@ -272,6 +334,7 @@ fn a_see_through_body_shows_its_section_cap_and_hatch() {
                 width: 3.0,
                 on_top: false,
                 motion_slot: 0,
+                sides: None,
             });
             let img = c.rgba(&sc, &cam, 300, 220).unwrap();
             let marker = pixels(&img).filter(|p| p[0] > 200 && p[1] < 60 && p[2] < 60).count();
@@ -364,6 +427,7 @@ fn pictures_cut_with_two_planes() {
             width: 3.0,
             on_top: false,
             motion_slot: 0,
+            sides: None,
         });
         let img = c.rgba(&sc, &cam, 300, 220).unwrap();
         let marker = pixels(&img).filter(|p| p[0] > 200 && p[1] < 60 && p[2] < 60).count();
@@ -418,7 +482,13 @@ fn pictures_cap_a_cut_that_reaches_past_another_plane() {
         for fov in [0.0, 0.5] {
             let mut cam = view::home_camera(&s).unwrap().looking_from(Vec3::new(1.0, 0.5, 0.7));
             cam.fov = fov;
-            let mut sc = view::scene_with_guides(&s, &cam, &s.section, Guides { grid: false, axes: false }).unwrap();
+            let mut sc = view::scene_with_guides(
+                &s,
+                &cam,
+                &s.section,
+                Guides { grid: false, axes: false, viewport_height_px: 0, ladder: solidcraft_engine::view::GridLadder::DEFAULT },
+            )
+            .unwrap();
             sc.part_hatch = None;
             let img = c.rgba(&sc, &cam, size.0 as u32, size.1 as u32).unwrap();
             let cpu = solidcraft_viewport::render(&sc, &cam, size.0, size.1).rgba;
@@ -483,7 +553,13 @@ fn a_hidden_surface_body_shows_no_cap() {
             let mut cam = view::home_camera(&s).unwrap().looking_from(from);
             cam.fov = fov;
             let picture = |s: &Session| {
-                let sc = view::scene_with_guides(s, &cam, &s.section, Guides { grid: false, axes: false }).unwrap();
+                let sc = view::scene_with_guides(
+                    s,
+                    &cam,
+                    &s.section,
+                    Guides { grid: false, axes: false, viewport_height_px: 0, ladder: solidcraft_engine::view::GridLadder::DEFAULT },
+                )
+                .unwrap();
                 (c.rgba(&sc, &cam, size.0 as u32, size.1 as u32).unwrap(), solidcraft_viewport::render(&sc, &cam, size.0, size.1).rgba)
             };
             let ((gpu, cpu), (want_gpu, want_cpu)) = (picture(&s), picture(&alone));
@@ -512,7 +588,7 @@ fn hidden_material_casts_no_occlusion() {
     for fov in [0.0, 0.5] {
         let mut cam = view::home_camera(&cut).unwrap().looking_from(Vec3::new(1.0, -0.4, 0.9));
         cam.fov = fov;
-        let guides = Guides { grid: false, axes: false };
+        let guides = Guides { grid: false, axes: false, viewport_height_px: 0, ladder: solidcraft_engine::view::GridLadder::DEFAULT };
         let a = view::scene_with_guides(&cut, &cam, &cut.section, guides).unwrap();
         let b = view::scene_with_guides(&short, &cam, &[], guides).unwrap();
         // The viewport's radius for the cut design.
@@ -621,7 +697,13 @@ fn a_surface_inside_a_cut_solid_hides_under_the_cap() {
                 let mut cam = view::home_camera(&alone).unwrap().looking_from(from);
                 cam.fov = fov;
                 let picture = |s: &Session| {
-                    let sc = view::scene_with_guides(s, &cam, &s.section, Guides { grid: false, axes: false }).unwrap();
+                    let sc = view::scene_with_guides(
+                        s,
+                        &cam,
+                        &s.section,
+                        Guides { grid: false, axes: false, viewport_height_px: 0, ladder: solidcraft_engine::view::GridLadder::DEFAULT },
+                    )
+                    .unwrap();
                     (c.rgba(&sc, &cam, 300, 220).unwrap(), solidcraft_viewport::render(&sc, &cam, 300, 220).rgba, sc.radius)
                 };
                 let ((gpu, cpu, radius), (want_gpu, want_cpu, _)) = (picture(&with), picture(&alone));
@@ -668,6 +750,7 @@ fn pictures_blend_a_line_that_is_not_opaque() {
             width: 1.4,
             on_top: false,
             motion_slot: 0,
+            sides: None,
         });
         let img = c.rgba(&sc, &cam, 64, 64).unwrap();
         pixels(&img).map(|p| i32::from(p[0])).min().unwrap_or(255)
@@ -689,7 +772,21 @@ fn pictures_show_the_surface_analysis() {
         ("solid.hole", json!({"position": [30, 20, 20], "diameter": 10, "depth": 20})),
     ]);
     let cam = view::home_camera(&s).unwrap();
-    let picture = |s: &Session| c.rgba(&view::scene_with_guides(s, &cam, &[], Guides { grid: false, axes: false }).unwrap(), &cam, 320, 200).unwrap();
+    let picture = |s: &Session| {
+        c.rgba(
+            &view::scene_with_guides(
+                s,
+                &cam,
+                &[],
+                Guides { grid: false, axes: false, viewport_height_px: 0, ladder: solidcraft_engine::view::GridLadder::DEFAULT },
+            )
+            .unwrap(),
+            &cam,
+            320,
+            200,
+        )
+        .unwrap()
+    };
     let plain = picture(&s);
     s.execute("inspect.curvature_map", &json!({})).unwrap();
     let curvature = picture(&s);
@@ -728,13 +825,84 @@ fn zebra_on_flat_faces_holds_still_while_the_view_turns() {
         .map(|step| {
             let mut cam = home;
             cam.yaw += f64::from(step) * 0.11_f64.to_radians();
-            let img = c.rgba(&view::scene_with_guides(&s, &cam, &[], Guides { grid: false, axes: false }).unwrap(), &cam, 320, 200).unwrap();
+            let img = c
+                .rgba(
+                    &view::scene_with_guides(
+                        &s,
+                        &cam,
+                        &[],
+                        Guides { grid: false, axes: false, viewport_height_px: 0, ladder: solidcraft_engine::view::GridLadder::DEFAULT },
+                    )
+                    .unwrap(),
+                    &cam,
+                    320,
+                    200,
+                )
+                .unwrap();
             pixels(&img).filter(|p| p[0] > 225 && p[1] > 225 && p[2] > 225).count()
         })
         .collect();
     let (least, most) = (whites.iter().min().copied().unwrap_or(0), whites.iter().max().copied().unwrap_or(0));
     assert!(most > 1000, "white stripes: {whites:?}");
     assert!((most - least) * 10 < most, "white pixels jump while the view turns by 0.11 degree steps: {whites:?}");
+}
+
+/// Zebra's isophotes on a real part: each flat face has one colour, a ⌀20 round takes over the
+/// colour of the face it leaves tangentially, and a chamfer in its place shows a break. Asking for
+/// the reflection by name gives the picture Zebra always gave.
+#[test]
+fn isophotes_run_from_a_flat_face_into_a_round_and_break_at_a_chamfer() {
+    let Some(c) = capturer() else { return };
+    const SIZE: (u32, u32) = (640, 400);
+    let picture = |s: &Session, cam: &Camera| {
+        let guides = Guides { grid: false, axes: false, viewport_height_px: 0, ladder: solidcraft_engine::view::GridLadder::DEFAULT };
+        let scene = view::scene_with_guides(s, cam, &[], guides).unwrap();
+        (c.rgba(&scene, cam, SIZE.0, SIZE.1).unwrap(), scene.radius)
+    };
+    let box_with =
+        |command: &str, params: serde_json::Value| session(&[("solid.box", json!({"length": 60, "width": 40, "height": 20})), (command, params)]);
+    // Value at a normal n: 2 (n . light), so 1.5 on top (black), 0.6 at the right (black), 1.18 at
+    // the front (white) and 1.89 on a 45 degree chamfer between top and front (white).
+    let light = json!({"direction": [0.3, -0.589_406, 0.75]});
+    let isophotes = json!({"pattern": "isophote", "light": light, "stripes": 4});
+    // The colour at a point: black or white, else the pixel itself fails the test.
+    let shown = |s: &mut Session, points: &[Vec3]| -> Vec<bool> {
+        s.execute("inspect.zebra", &isophotes).unwrap();
+        let cam = view::home_camera(s).unwrap();
+        let (img, radius) = picture(s, &cam);
+        let at = |p: Vec3| {
+            let (x, y, _) = cam.to_screen(p, f64::from(SIZE.0), f64::from(SIZE.1), radius).unwrap();
+            let p = pixels(&img).nth((y as u32 * SIZE.0 + x as u32) as usize).unwrap();
+            assert!(p[..3].iter().all(|&v| v > 225) || p[..3].iter().all(|&v| v < 40), "neither black nor white: {p:?}");
+            p[0] > 225
+        };
+        points.iter().map(|&p| at(p)).collect()
+    };
+    let along = |y: f64, z: f64| (0..9).map(move |k| Vec3::new(10.0 + 5.0 * f64::from(k), y, z));
+
+    let mut round = box_with("solid.fillet", json!({"edges": [[30, 0, 20]], "radius": 10}));
+    let top: Vec<Vec3> = [12.0, 20.0, 28.0, 36.0].into_iter().flat_map(|y| along(y, 20.0)).collect();
+    assert!(shown(&mut round, &top).iter().all(|white| !white), "the top is one black");
+    let front: Vec<Vec3> = [2.0, 5.0, 8.0].into_iter().flat_map(|z| along(0.0, z)).collect();
+    assert!(shown(&mut round, &front).iter().all(|white| *white), "the front is one white");
+    let right: Vec<Vec3> = [15.0, 25.0, 35.0].into_iter().flat_map(|y| [3.0, 8.0].map(|z| Vec3::new(60.0, y, z))).collect();
+    assert!(shown(&mut round, &right).iter().all(|white| !white), "the right side is one black");
+    // 5 degrees into the round, 0.87 mm from where it leaves the top.
+    let (sin, cos) = 5.0_f64.to_radians().sin_cos();
+    let into_round: Vec<Vec3> = along(10.0 - 10.0 * sin, 10.0 + 10.0 * cos).collect();
+    assert!(shown(&mut round, &into_round).iter().all(|white| !white), "the round goes on in the top's black");
+
+    let mut chamfered = box_with("solid.chamfer", json!({"edges": [[30, 0, 20]], "distance": 10}));
+    let beside: Vec<Vec3> = along(10.8, 20.0).collect();
+    assert!(shown(&mut chamfered, &beside).iter().all(|white| !white), "the top is black up to the chamfer");
+    let on_chamfer: Vec<Vec3> = along(9.2, 19.2).collect();
+    assert!(shown(&mut chamfered, &on_chamfer).iter().all(|white| *white), "the chamfer starts white");
+
+    round.execute("inspect.zebra", &json!({})).unwrap();
+    let cam = view::home_camera(&round).unwrap();
+    let default = picture(&round, &cam).0;
+    round.execute("inspect.zebra", &json!({"pattern": "reflection"})).unwrap();
+    assert!(picture(&round, &cam).0 == default, "the reflection by name is the default picture");
 }
 
 fn colors_of(c: [[f32; 3]; 2]) -> [[u8; 3]; 2] {

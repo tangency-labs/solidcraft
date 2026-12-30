@@ -12,11 +12,14 @@ use super::CommandSpec;
 use crate::params::{bad, bool_, num, str_, vec2};
 use crate::schema::canvas::{
     CanvasCalibrateParams, CanvasCalibrated, CanvasDecalParams, CanvasDeleteParams, CanvasDeleted, CanvasEditParams, CanvasEdited, CanvasFrame,
-    CanvasFrameSketchParams, CanvasFramed, CanvasInsertParams, CanvasPlaced, CanvasStraightenParams, CanvasStraightened,
+    CanvasFrameSketchParams, CanvasFramed, CanvasInsertParams, CanvasPlaced, CanvasStraightenParams, CanvasStraightened, DimensionCheck,
+    TracedDimensions, width_problem,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
 
+const CHECK: &str = "canvas.check_dimensions";
+const CHECK_CONTRACT: TypedContract<TracedDimensions> = TypedContract::new();
 const INSERT_CONTRACT: TypedContract<CanvasInsertParams> = TypedContract::new();
 const DECAL_CONTRACT: TypedContract<CanvasDecalParams> = TypedContract::new();
 const EDIT_CONTRACT: TypedContract<CanvasEditParams> = TypedContract::new();
@@ -48,12 +51,20 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("canvas")
         .contract(&EDIT_CONTRACT)
         .output(output_schema_for::<CanvasEdited>)
-        .params("canvas: id or name; center?, width?, angle?: deg, opacity?, flip?, visible?, name?, locked? (a locked canvas refuses center, width, angle, flip, Calibrate and Delete); anchor?: {sketch: id, bottom_left, bottom_right: point ids, top_left?: point id} | null (the sketch points the image's corners follow; without top_left the height follows the image; an anchored canvas refuses center, width, angle, Calibrate and Straighten)"),
-    CommandSpec::new("canvas.frame_sketch", "Frame Sketch", crate::checked!("canvas.frame_sketch", frame_sketch)).begins_edit()
+        .params("canvas: id or name; center?, width?, height?: mm | null (null resets to the image's aspect), angle?: deg, opacity?, flip?, visible?, name?, locked? (a locked canvas refuses center, width, height, angle, flip, Calibrate and Delete); anchor?: {sketch: id, bottom_left, bottom_right: point ids, top_left?: point id} | null (the sketch points the image's corners follow; without top_left the height follows the image; an anchored canvas refuses center, width, height, angle, Calibrate and Straighten)"),
+    CommandSpec::new("canvas.frame_sketch", "Frame Sketch", crate::checked!("canvas.frame_sketch", frame_sketch))
+        .begins_edit()
         .icon("canvas")
         .contract(&FRAME_SKETCH_CONTRACT)
         .output(output_schema_for::<CanvasFramed>)
         .params("canvas: id or name; name?: the new sketch's name. Draws a construction rectangle exactly around the image, in the sketch being edited (the image must lie on its plane) or else in a new sketch on the canvas's plane, and anchors the image's corners to it: dimension and constrain that rectangle to place and size the image → sketch, bottom_left, bottom_right, top_left (point ids)"),
+    CommandSpec::new(CHECK, "Check Traced Dimensions", crate::checked!("canvas.check_dimensions", check_dimensions))
+        .icon("inspect")
+        .noundo()
+        .read_only()
+        .contract(&CHECK_CONTRACT)
+        .output(output_schema_for::<DimensionCheck>)
+        .params("canvas, sketch: ids; chain: 2 to 256 consecutive lengths; overall: length across the same stations. Each is {from, to: traced line ids, pixel: [x,y] from the top left of the upright source image, mm: positive number, confirmed: true}. Returns readings, sum_mm and any mismatch. Checks the entered numbers only and changes nothing."),
     CommandSpec::new("canvas.calibrate", "Calibrate Canvas", crate::checked!("canvas.calibrate", calibrate))
         .icon("measure")
         .contract(&CALIBRATE_CONTRACT)
@@ -70,6 +81,69 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<CanvasDeleted>)
         .params("canvas: id or name"),
 ];
+
+/// The reviewer supplies the station order. Validate the trace and the sources, but
+/// never fit the readings to the sketch or use the image scale to resolve a conflict.
+fn check_dimensions(s: &mut Session, p: &Value) -> Result<Value> {
+    use std::collections::BTreeSet;
+
+    if p.get("chain").and_then(Value::as_array).is_none_or(|a| !(2..=256).contains(&a.len())) {
+        return Err(bad(CHECK, "give a chain of 2 to 256 lengths"));
+    }
+    let readings: TracedDimensions = crate::schema::read(CHECK, p)?;
+    let canvas = s
+        .doc
+        .canvases
+        .iter()
+        .find(|c| c.id == solidcraft_doc::ids::ObjectId::numbered(readings.canvas))
+        .ok_or_else(|| bad(CHECK, "no such canvas"))?;
+    let sketch = super::sketch_store::read(&s.doc, readings.sketch).map_err(|e| bad(CHECK, e.to_string()))?;
+    if s.doc.feature(readings.sketch).is_none_or(|f| f.component != canvas.component)
+        || corners_in_sketch(s, canvas, readings.sketch, CHECK)?.is_none()
+    {
+        return Err(bad(CHECK, "trace the lines on the canvas plane in the same component"));
+    }
+
+    let [width, height] = canvas.shown_pixels();
+    let mut sources = BTreeSet::new();
+    for length in readings.chain.iter().chain([&readings.overall]) {
+        let [x, y] = length.pixel;
+        if x >= width || y >= height || !sources.insert(length.pixel) {
+            return Err(bad(CHECK, "give each reading its own pixel inside the image"));
+        }
+        if !length.confirmed || !length.mm.is_finite() || length.mm <= 0.0 {
+            return Err(bad(CHECK, "confirm each positive length in mm at its source"));
+        }
+    }
+
+    let mut station = &readings.overall.from;
+    let mut lines = BTreeSet::from([station]);
+    let mut sum_mm = 0.0;
+    for segment in &readings.chain {
+        if &segment.from != station || !lines.insert(&segment.to) {
+            return Err(bad(CHECK, "the chain must follow consecutive lines without revisiting a line"));
+        }
+        station = &segment.to;
+        sum_mm += segment.mm;
+    }
+    if station != &readings.overall.to || !sum_mm.is_finite() {
+        return Err(bad(CHECK, "the chain must span the overall length and have a finite sum"));
+    }
+    for id in lines {
+        let curve = sketch.curve_index(id).and_then(|i| sketch.curves.get(i));
+        if !curve.is_some_and(|c| matches!(c.kind, solidcraft_sketch::CurveKind::Line { .. })) {
+            return Err(bad(CHECK, format!("no traced line `{id}` in this sketch")));
+        }
+    }
+    // Allow only the roundoff of summing positive floating-point readings (e.g. 0.1 + 0.2).
+    let overall = readings.overall.mm;
+    let roundoff = f64::EPSILON * readings.chain.len() as f64 * sum_mm;
+    let mismatch = ((sum_mm - overall).abs() > roundoff).then(|| {
+        let terms = readings.chain.iter().map(|d| d.mm.to_string()).collect::<Vec<_>>().join(" + ");
+        format!("{terms} = {sum_mm}, but the overall length says {overall}.")
+    });
+    canvas_reply(CHECK, DimensionCheck { readings, sum_mm, mismatch })
+}
 
 /// The image file `path` names. An image is never taken as text in the parameters: a caller
 /// with the bytes in hand writes them to a file and gives its path.
@@ -136,7 +210,7 @@ pub(crate) fn place(s: &mut Session, p: &Value, cmd: &str, decal: bool, mut byte
         // Flip the whole reference so an offset still moves along the original normal.
         plane = PlaneRef::Flipped { base: Box::new(plane), about_y: false };
     }
-    let (vals, _) = s.doc.param_values();
+    let vals = s.doc.evaluation_values();
     let pl = s.doc.resolve_plane_in(&vals, &plane, 0, s.active_component, Some(&s.model.state()))?;
     // A decal (or canvas on a picked face) sits where the face was picked; `plane.face` stays in
     // world coordinates for face capture, whereas `at` is already in the active component's frame.
@@ -154,9 +228,10 @@ pub(crate) fn place(s: &mut Session, p: &Value, cmd: &str, decal: bool, mut byte
         })
         .map(|q| pl.to_local(q));
     let center = p.get("center").and_then(vec2).or(at).unwrap_or(Vec2::ZERO);
-    let width = num(p, "width").unwrap_or(100.0);
+    // A number of 1e9 or more is no `num`: it is out of range, not left out.
+    let width = num(p, "width").or_else(|| p.get("width").and_then(Value::as_f64)).unwrap_or(100.0);
     if !(width > 1e-6 && width < 1e7) {
-        return Err(bad(cmd, "`width` must be positive"));
+        return Err(bad(cmd, format!("`width` {}", width_problem(width))));
     }
     let opacity = num(p, "opacity").unwrap_or(if decal { 1.0 } else { 0.5 }).clamp(0.0, 1.0);
     // `"auto"`: framed in the sketch being edited only when the image lies on its plane, as the
@@ -169,7 +244,7 @@ pub(crate) fn place(s: &mut Session, p: &Value, cmd: &str, decal: bool, mut byte
     // It belongs to the active component (its plane is in that frame) and moves with it.
     let component = s.active_component;
     let doc = s.doc_mut();
-    let id = doc.allocate_id()?;
+    let id = doc.new_object_id()?;
     let base = if decal { "Decal" } else { "Canvas" };
     let name = str_(p, "name").map(str::to_string).unwrap_or_else(|| {
         let names: std::collections::BTreeSet<_> = doc.canvases.iter().map(|c| c.name.as_str()).collect();
@@ -187,6 +262,7 @@ pub(crate) fn place(s: &mut Session, p: &Value, cmd: &str, decal: bool, mut byte
         plane,
         center,
         width,
+        height: None,
         angle: num(p, "angle").unwrap_or(0.0).to_radians(),
         opacity,
         flip: bool_(p, "flip").unwrap_or(false),
@@ -230,13 +306,19 @@ fn add_decal(s: &mut Session, p: &Value) -> Result<Value> {
     make(s, &q, cmd, true)
 }
 
+/// The index of the canvas `key` (an id or a name) stands for, `None` when there is none.
+pub(super) fn index_of(s: &Session, key: &Value, cmd: &str) -> Result<Option<usize>> {
+    crate::params::item_index(cmd, "canvas", key, s.doc.canvases.iter().map(|c| (c.id, c.name.as_str())))
+}
+
+/// The index of the canvas a command's `canvas` stands for.
 fn find(s: &Session, p: &Value, cmd: &str) -> Result<usize> {
-    let key = match p.get("canvas") {
-        Some(Value::Number(n)) => n.to_string(),
-        Some(Value::String(x)) => x.clone(),
+    let (key, text) = match p.get("canvas") {
+        Some(v @ Value::Number(n)) => (v, n.to_string()),
+        Some(v @ Value::String(x)) => (v, x.clone()),
         _ => return Err(bad(cmd, "`canvas` must be an id or a name")),
     };
-    s.doc.canvases.iter().position(|c| c.id.to_string() == key || c.name == key).ok_or_else(|| bad(cmd, format!("no canvas `{key}`")))
+    index_of(s, key, cmd)?.ok_or_else(|| bad(cmd, format!("no canvas `{text}`")))
 }
 
 /// A locked canvas (#12310) keeps its place and is not deleted: the refusal names it.
@@ -286,18 +368,29 @@ fn anchor_param(p: &Value, cmd: &str) -> Result<Option<Option<CanvasAnchor>>> {
 fn edit_canvas(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "canvas.edit";
     let i = find(s, p, cmd)?;
-    let width = num(p, "width");
-    if width.is_some_and(|w| !(w > 1e-6 && w < 1e7)) {
-        return Err(bad(cmd, "`width` must be positive"));
+    let width = num(p, "width").or_else(|| p.get("width").and_then(Value::as_f64));
+    if let Some(w) = width.filter(|w| !(*w > 1e-6 && *w < 1e7)) {
+        return Err(bad(cmd, format!("`width` {}", width_problem(w))));
     }
+    let height = match p.get("height") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(_) => {
+            let h = num(p, "height");
+            if h.is_some_and(|h| !(h > 1e-6 && h < 1e7)) {
+                return Err(bad(cmd, "`height` must be positive"));
+            }
+            h.map(Some)
+        }
+    };
     let anchor = anchor_param(p, cmd)?;
     // Unlocking in the same call lets the other changes through.
-    let moves = ["center", "width", "angle", "flip"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null()));
+    let moves = ["center", "width", "angle", "flip"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null())) || height.is_some();
     if (moves || anchor.is_some()) && bool_(p, "locked") != Some(false) {
         refuse_locked(s, i, cmd)?;
     }
     // Clearing the anchor in the same call lets its own placement through.
-    let places = ["center", "width", "angle"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null()));
+    let places = ["center", "width", "angle"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null())) || height.is_some();
     if places && anchor != Some(None) {
         if anchor.is_some() {
             return Err(bad(cmd, "give either `anchor` or `center`, `width` and `angle`: the anchor's sketch places the image"));
@@ -314,6 +407,12 @@ fn edit_canvas(s: &mut Session, p: &Value) -> Result<Value> {
         c.locked = l;
     }
     if let Some(a) = anchor {
+        // An anchored image takes its shape from its sketch's points: a stretch set before
+        // goes, so it neither shapes the image where the frame does not (an inserted part's
+        // image) nor comes back when the anchor is cleared.
+        if a.is_some() {
+            c.height = None;
+        }
         c.anchor = a;
     }
     if let Some(v) = p.get("center").and_then(vec2) {
@@ -321,6 +420,9 @@ fn edit_canvas(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if let Some(w) = width {
         c.width = w;
+    }
+    if let Some(h) = height {
+        c.height = h;
     }
     if let Some(a) = num(p, "angle") {
         c.angle = a.to_radians();
@@ -345,17 +447,30 @@ fn calibrate(s: &mut Session, p: &Value) -> Result<Value> {
     let i = find(s, p, cmd)?;
     let (a, b) = (p.get("a").and_then(vec2), p.get("b").and_then(vec2));
     let (Some(a), Some(b)) = (a, b) else { return Err(bad(cmd, "`a` and `b` must be points [x,y]")) };
-    let d = num(p, "distance").filter(|d| *d > 1e-9).ok_or_else(|| bad(cmd, "`distance` must be positive"))?;
+    if !a.x.is_finite() || !a.y.is_finite() || !b.x.is_finite() || !b.y.is_finite() {
+        return Err(bad(cmd, "`a` and `b` must contain finite coordinates"));
+    }
+    let d = num(p, "distance").filter(|d| d.is_finite() && *d > 1e-9).ok_or_else(|| bad(cmd, "`distance` must be positive"))?;
     let now = a.dist(b);
-    if now < 1e-9 {
+    if !now.is_finite() || now < 1e-9 {
         return Err(bad(cmd, "the points must differ"));
     }
     let k = d / now;
     refuse_locked(s, i, cmd)?;
     refuse_anchored(s, i, cmd)?;
+    let old = s.doc.canvases.get(i).ok_or_else(|| bad(cmd, "canvas"))?;
+    let width = old.width * k;
+    let height = old.height.map(|h| h * k);
+    let center = a + (old.center - a) * k;
+    if !(width > 1e-6 && width < 1e7 && width.is_finite() && center.x.is_finite() && center.y.is_finite())
+        || height.is_some_and(|h| !(h > 1e-6 && h < 1e7 && h.is_finite()))
+    {
+        return Err(bad(cmd, "the calibrated canvas size is outside the supported range"));
+    }
     let c = s.doc_mut().canvases.get_mut(i).ok_or_else(|| bad(cmd, "canvas"))?;
-    c.width *= k;
-    c.center = a + (c.center - a) * k;
+    c.width = width;
+    c.height = height;
+    c.center = center;
     canvas_reply(cmd, CanvasCalibrated { canvas: c.id, width: c.width, param_warnings: Vec::new() })
 }
 
@@ -681,6 +796,7 @@ mod tests {
     use cad_geom::det::DetMath;
     use cad_values::Vec3;
     use serde_json::json;
+    use solidcraft_doc::ids::ObjectId;
     use solidcraft_geom::PlaneGeom as _;
 
     use crate::Session;
@@ -692,6 +808,83 @@ mod tests {
         b.extend(h.to_be_bytes());
         b.extend([8, 6, 0, 0, 0, 0, 0, 0, 0]);
         image_file(&b)
+    }
+
+    #[test]
+    fn traced_dimensions_keep_the_confirmed_sources_and_never_drive_the_sketch() {
+        let mut s = Session::default();
+        let canvas = s.execute("canvas.insert", &json!({"path": png(100, 50)})).unwrap()["canvas"].clone();
+        let sketch = s.execute("sketch.create", &json!({"plane": "XY"})).unwrap()["sketch"].clone();
+        // Intentionally not to scale.
+        for (line, x) in [("a", -40), ("b", -15), ("c", 10), ("d", 40)] {
+            s.execute("sketch.line", &json!({"points": [[x, -10], [x, 10]], "ids": [line]})).unwrap();
+        }
+        s.execute("sketch.finish", &json!({})).unwrap();
+        let before = s.doc.to_json();
+        let history = (s.undo.len(), s.redo.len());
+        let length = |from: &str, to: &str, x: u32, mm: u32| json!({"from":from, "to":to, "pixel":[x, 6], "mm":mm, "confirmed":true});
+        let mut p = json!({"canvas":canvas, "sketch":sketch, "chain":[length("a","b",20,20), length("b","c",45,35), length("c","d",80,15)],
+            "overall":length("a","d",50,70)});
+        for total in [70, 72] {
+            p["overall"]["mm"] = json!(total);
+            let r = s.execute(super::CHECK, &p).unwrap();
+            assert_eq!(r["sum_mm"], 70.0);
+            let expected = (total == 72).then_some("20 + 35 + 15 = 70, but the overall length says 72.");
+            assert_eq!(r.get("mismatch").and_then(|v| v.as_str()), expected);
+            for (row, input) in r["readings"]["chain"].as_array().unwrap().iter().zip(p["chain"].as_array().unwrap()) {
+                assert_eq!(row["mm"].as_f64(), input["mm"].as_f64());
+                assert_eq!(row["pixel"], input["pixel"]);
+            }
+            assert_eq!(r["readings"]["overall"]["mm"].as_f64(), Some(f64::from(total)));
+            assert_eq!(s.execute(super::CHECK, &r["readings"]).unwrap(), r);
+        }
+        for (key, value) in [
+            ("/chain/0/confirmed", json!(false)),
+            ("/overall/confirmed", json!(false)),
+            ("/chain/1/from", json!("a")),
+            ("/chain/2/to", json!("b")),
+            ("/overall/to", json!("c")),
+            ("/chain/0/mm", json!(0)),
+            ("/overall/mm", json!(-1)),
+            ("/overall/pixel", json!([100, 0])),
+            ("/chain/1/pixel", json!([20, 6])),
+            ("/chain", json!([])),
+            ("/canvas", json!(999)),
+            ("/sketch", json!(999)),
+            ("/chain/0/pixel", json!(null)),
+        ] {
+            let mut bad = p.clone();
+            *bad.pointer_mut(key).unwrap() = value;
+            assert!(s.execute(super::CHECK, &bad).is_err(), "{bad}");
+        }
+        p["chain"][1]["to"] = json!("lost");
+        p["chain"][2]["from"] = json!("lost");
+        assert!(s.execute(super::CHECK, &p).is_err());
+        assert_eq!(s.doc.to_json(), before);
+        assert_eq!((s.undo.len(), s.redo.len()), history);
+    }
+
+    #[test]
+    fn an_image_width_outside_the_limits_is_named_as_out_of_range_not_as_not_positive() {
+        let mut s = Session::default();
+        for width in [0.0, -5.0, 1e-7, 1e7, 1e12] {
+            let e = s.execute("canvas.insert", &json!({"path": png(40, 20), "width": width})).unwrap_err().to_string();
+            if width <= 0.0 {
+                assert!(e.contains("`width` must be positive"), "insert {width}: {e}");
+            } else {
+                assert!(e.contains("`width` must be between 1e-6 and 1e7"), "insert {width}: {e}");
+            }
+        }
+        assert!(s.doc.canvases.is_empty(), "nothing was placed");
+        let canvas = s.execute("canvas.insert", &json!({"path": png(40, 20), "width": 40})).unwrap()["canvas"].as_u64().unwrap();
+        for width in [0.0, -5.0, 1e-7, 1e7, 1e12] {
+            let e = s.execute("canvas.edit", &json!({"canvas": canvas, "width": width})).unwrap_err().to_string();
+            if width <= 0.0 {
+                assert!(e.contains("`width` must be positive"), "edit {width}: {e}");
+            } else {
+                assert!(e.contains("`width` must be between 1e-6 and 1e7"), "edit {width}: {e}");
+            }
+        }
     }
 
     #[test]
@@ -924,6 +1117,40 @@ mod tests {
         assert_eq!(by_name.is_ok(), marked.is_ok(), "marked: {marked:?}, found by name: {by_name:?}");
     }
 
+    #[test]
+    fn deleting_a_component_takes_its_images_and_decals() {
+        let mut s = Session::new(solidcraft_doc::Document::default());
+        s.execute("canvas.insert", &json!({"path": png(40, 20), "name": "Plan"})).unwrap();
+        s.execute("solid.box", &json!({"width": 40, "length": 30, "height": 10})).unwrap();
+        s.execute("component.from_bodies", &json!({"bodies": ["Body1"]})).unwrap();
+        let part = s.doc.components.last().unwrap().id;
+        s.execute("component.activate", &json!({"component": part})).unwrap();
+        s.execute("canvas.decal", &json!({"path": png(40, 20), "face": [20, 15, 10], "name": "Label", "width": 20})).unwrap();
+        s.execute("canvas.insert", &json!({"path": png(40, 20), "name": "Locked"})).unwrap();
+        s.execute("canvas.edit", &json!({"canvas": "Locked", "locked": true})).unwrap();
+        s.execute("component.create", &json!({"name": "Inner"})).unwrap();
+        s.execute("canvas.insert", &json!({"path": png(40, 20), "name": "Nested"})).unwrap();
+        s.execute("component.activate", &json!({"component": "root"})).unwrap();
+        let names = |s: &Session| s.doc.canvases.iter().map(|c| c.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&s), ["Plan", "Label", "Locked", "Nested"]);
+
+        s.execute("component.delete", &json!({"component": part})).unwrap();
+        assert_eq!(names(&s), ["Plan"]);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(names(&s), ["Plan", "Label", "Locked", "Nested"]);
+
+        // Selected together with their component, in the Browser or by a box.
+        let id = |s: &Session, name: &str| s.doc.canvases.iter().find(|c| c.name == name).unwrap().id;
+        for picked in [json!([id(&s, "Label"), "Locked"]), json!([id(&s, "Label"), id(&s, "Plan")])] {
+            let with_plan = picked[1] != "Locked";
+            s.execute("selection.delete", &json!({"components": [part], "canvases": picked})).unwrap();
+            assert_eq!(names(&s), if with_plan { vec![] } else { vec!["Plan".to_string()] });
+            assert!(s.doc.components.iter().all(|c| c.id != part));
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!(names(&s), ["Plan", "Label", "Locked", "Nested"]);
+        }
+    }
+
     /// Renaming a body keeps the canvases and decals on its faces, through undo, redo and
     /// reopening; they go on following the face under the new name.
     #[test]
@@ -997,10 +1224,10 @@ mod tests {
         check(&s);
     }
 
-    /// A piece a join split off a body is named after it, so a canvas on the piece follows the
-    /// body's rename.
+    /// A canvas on a face that a join left on a piece of its own stays on it when the body the face was on
+    /// is renamed, and when the piece is: the piece keeps its name through the first.
     #[test]
-    fn a_canvas_on_a_piece_a_join_splits_off_follows_the_body_rename() {
+    fn a_canvas_on_a_piece_a_join_splits_off_stays_on_it_through_a_rename_of_the_body() {
         let mut s = Session::default();
         for (command, params) in [
             ("parameters.add", json!({"name": "d", "expression": "60 mm"})),
@@ -1022,7 +1249,7 @@ mod tests {
         let check = |s: &Session, body: &str| {
             let state = s.model.state();
             let names: Vec<&str> = state.bodies.iter().map(|b| b.name.as_str()).collect();
-            assert_eq!(names, [body.to_string(), format!("{body} (1)")]);
+            assert_eq!(names, [body, "Body1 (1)"]);
             let (vals, _) = s.doc.param_values();
             let plane = s.doc.canvas_plane(&vals, &s.doc.canvases[0], &state).unwrap_or_else(|e| panic!("{body}: {e}"));
             assert!((plane.origin.z - 20.0).abs() < 1e-9, "{body}: {:?}", plane.origin);
@@ -1032,6 +1259,10 @@ mod tests {
         check(&s, "Board");
         s.execute("edit.undo", &json!({})).unwrap();
         check(&s, "Body1");
+        s.execute("body.rename", &json!({"body": "Body1 (1)", "name": "Post"})).unwrap();
+        let (vals, _) = s.doc.param_values();
+        let plane = s.doc.canvas_plane(&vals, &s.doc.canvases[0], &s.model.state()).unwrap();
+        assert!((plane.origin.z - 20.0).abs() < 1e-9, "{:?}", plane.origin);
     }
 
     #[test]
@@ -1119,6 +1350,67 @@ mod tests {
         assert!(s.execute("canvas.edit", &json!({"canvas": first, "width": 500})).is_err());
     }
 
+    /// A name two canvases share is refused with their ids by every command that takes a canvas,
+    /// and nothing changes; their ids and a name of one canvas alone still work (#9738).
+    #[test]
+    fn a_name_two_canvases_share_is_refused_and_an_id_is_never_read_as_a_name() {
+        let mut s = Session::default();
+        let path = png(10, 10);
+        let mut insert = |name: &str| s.execute("canvas.insert", &json!({"path": path, "name": name})).unwrap()["canvas"].as_u64().unwrap();
+        let (first, second, alone) = (insert("Plan"), insert("Plan"), insert("Alone"));
+        let before = s.doc.clone();
+        let ids = format!("matching IDs: {first}, {second};");
+        for (command, params) in [
+            ("canvas.edit", json!({"canvas": "Plan", "width": 50})),
+            ("canvas.frame_sketch", json!({"canvas": "Plan"})),
+            ("canvas.calibrate", json!({"canvas": "Plan", "a": [0, 0], "b": [10, 0], "distance": 20})),
+            ("canvas.straighten", json!({"canvas": "Plan", "a": [0, 0], "b": [10, 5]})),
+            ("canvas.to_sketch", json!({"canvas": "Plan"})),
+            ("canvas.delete", json!({"canvas": "Plan"})),
+            ("selection.delete", json!({"canvases": ["Plan"]})),
+            ("selection.delete", json!({"canvases": ["Alone", "Plan"]})),
+        ] {
+            let e = s.execute(command, &params).unwrap_err().to_string();
+            assert!(e.contains("ambiguous canvas `Plan`") && e.contains(&ids), "{command} {params}: {e}");
+            assert_eq!(s.doc, before, "{command} {params}");
+        }
+        // The first canvas, named like the second one's id, is not taken for it.
+        s.execute("canvas.edit", &json!({"canvas": first, "name": second.to_string()})).unwrap();
+        let left = |s: &Session| s.doc.canvases.iter().filter_map(|c| c.id.number()).collect::<Vec<_>>();
+        for (command, params) in [("canvas.delete", json!({"canvas": second})), ("selection.delete", json!({"canvases": [second]}))] {
+            s.execute(command, &params).unwrap();
+            assert_eq!(left(&s), [first, alone], "{command}");
+            s.execute("edit.undo", &json!({})).unwrap();
+        }
+        // The same id as a text is a name first.
+        s.execute("canvas.delete", &json!({"canvas": second.to_string()})).unwrap();
+        assert_eq!(left(&s), [second, alone]);
+        s.execute("selection.delete", &json!({"canvases": ["Alone", second.to_string()]})).unwrap();
+        assert!(s.doc.canvases.is_empty());
+    }
+
+    /// A canvas given twice in one `selection.delete` goes once, with the answer and the one undo
+    /// step of giving it once: a canvas named like its id stays (#9738).
+    #[test]
+    fn a_canvas_given_twice_to_delete_takes_no_canvas_named_like_its_id() {
+        let mut s = Session::default();
+        let path = png(10, 10);
+        let mut insert = |name: &str| s.execute("canvas.insert", &json!({"path": path, "name": name})).unwrap()["canvas"].as_u64().unwrap();
+        let first = insert("Plan");
+        let (namesake, alone) = (insert(&first.to_string()), insert("Alone"));
+        let left = |s: &Session| s.doc.canvases.iter().filter_map(|c| c.id.number()).collect::<Vec<_>>();
+        let once = s.execute("selection.delete", &json!({"canvases": [first]})).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        for canvases in [json!([first, first]), json!(["Plan", first]), json!([first, "Plan"])] {
+            let depth = s.undo.len();
+            let r = s.execute("selection.delete", &json!({"canvases": canvases})).unwrap();
+            assert_eq!(left(&s), [namesake, alone], "{canvases}");
+            assert_eq!(r, once, "{canvases}: the answer");
+            assert_eq!(s.undo.len(), depth + 1, "{canvases}: one undo step");
+            s.execute("edit.undo", &json!({})).unwrap();
+        }
+    }
+
     /// A locked canvas (#12310) refuses a move, a resize, a turn, a flip, Calibrate and Delete,
     /// keeps taking opacity, visibility and a new name, is saved locked, and moves again once
     /// unlocked. Delete of a selection with it deletes the rest and says why it stayed.
@@ -1153,7 +1445,7 @@ mod tests {
         // Delete of both deletes the unlocked one and names the locked one.
         let r = s.execute("selection.delete", &json!({"canvases": [id, other]})).unwrap();
         assert_eq!(r["skipped"], json!(["Blueprint is locked; unlock it first"]));
-        assert_eq!(s.doc.canvases.iter().map(|c| c.id).collect::<Vec<_>>(), [id]);
+        assert_eq!(s.doc.canvases.iter().map(|c| c.id).collect::<Vec<_>>(), [ObjectId::numbered(id)]);
         assert!(s.execute("selection.delete", &json!({"canvases": [id]})).is_err());
         // Unlocking in the same call lets the move through.
         s.execute("canvas.edit", &json!({"canvas": id, "locked": false, "width": 80})).unwrap();
@@ -1171,8 +1463,12 @@ mod tests {
         assert_eq!(c.pixels, [400, 200]);
         assert!((c.height() - 40.0).abs() < 1e-12);
         // Two points 20 apart on the image are really 50 apart.
-        s.execute("canvas.calibrate", &json!({"canvas": id, "a": [0, 0], "b": [20, 0], "distance": 50})).unwrap();
+        let calibrated = s.execute("canvas.calibrate", &json!({"canvas": id, "a": [0, 0], "b": [20, 0], "distance": 50})).unwrap();
         assert!((s.doc.canvases[0].width - 200.0).abs() < 1e-9);
+        assert!((calibrated["width"].as_f64().unwrap() / c.width - 2.5).abs() < 1e-12);
+        // Point A is the calibration anchor: its position on the canvas does not move.
+        assert!((s.doc.canvases[0].center.x - c.center.x * 2.5).abs() < 1e-9);
+        assert!((s.doc.canvases[0].center.y - c.center.y * 2.5).abs() < 1e-9);
         s.execute("canvas.edit", &json!({"canvas": "Canvas1", "opacity": 0.8, "angle": 90})).unwrap();
         // Undo-able and saved with the design.
         let back = solidcraft_io::read_design(&solidcraft_io::write_design_container(&s.doc).unwrap()).unwrap();
@@ -1191,8 +1487,183 @@ mod tests {
         assert!(r["canvas"].is_u64());
     }
 
+    #[test]
+    fn calibrate_maths_and_validation() {
+        let mut s = Session::default();
+        let r = s.execute("canvas.insert", &json!({"path": png(200, 100), "plane": "XY", "width": 100})).unwrap();
+        let id = r["canvas"].as_u64().unwrap();
+        let orig_c = s.doc.canvases[0].clone();
+
+        // 1. Valid calibration with non-origin anchor Point A:
+        // A is at (10, 20), B is at (40, 60). Distance measured = 50.
+        // True desired distance = 100. Scale k = 2.0.
+        let cal = s
+            .execute(
+                "canvas.calibrate",
+                &json!({
+                    "canvas": id,
+                    "a": [10.0, 20.0],
+                    "b": [40.0, 60.0],
+                    "distance": 100.0
+                }),
+            )
+            .unwrap();
+        assert_eq!(cal["width"].as_f64().unwrap(), 200.0);
+        assert_eq!(s.doc.canvases[0].width, 200.0);
+
+        // Point A position on image must stay fixed: center' = A + (center - A) * k
+        let expected_center_x = 10.0 + (orig_c.center.x - 10.0) * 2.0;
+        let expected_center_y = 20.0 + (orig_c.center.y - 20.0) * 2.0;
+        assert!((s.doc.canvases[0].center.x - expected_center_x).abs() < 1e-9);
+        assert!((s.doc.canvases[0].center.y - expected_center_y).abs() < 1e-9);
+
+        // 2. Reject identical points (zero distance):
+        assert!(
+            s.execute(
+                "canvas.calibrate",
+                &json!({
+                    "canvas": id, "a": [5.0, 5.0], "b": [5.0, 5.0], "distance": 50.0
+                })
+            )
+            .is_err()
+        );
+
+        // 3. Reject non-positive distance:
+        assert!(
+            s.execute(
+                "canvas.calibrate",
+                &json!({
+                    "canvas": id, "a": [0.0, 0.0], "b": [10.0, 0.0], "distance": 0.0
+                })
+            )
+            .is_err()
+        );
+        assert!(
+            s.execute(
+                "canvas.calibrate",
+                &json!({
+                    "canvas": id, "a": [0.0, 0.0], "b": [10.0, 0.0], "distance": -10.0
+                })
+            )
+            .is_err()
+        );
+
+        // 4. Reject NaN / infinite coordinates:
+        assert!(
+            s.execute(
+                "canvas.calibrate",
+                &json!({
+                    "canvas": id, "a": [f64::NAN, 0.0], "b": [10.0, 0.0], "distance": 50.0
+                })
+            )
+            .is_err()
+        );
+        assert!(
+            s.execute(
+                "canvas.calibrate",
+                &json!({
+                    "canvas": id, "a": [0.0, 0.0], "b": [10.0, f64::INFINITY], "distance": 50.0
+                })
+            )
+            .is_err()
+        );
+        assert!(
+            s.execute(
+                "canvas.calibrate",
+                &json!({
+                    "canvas": id, "a": [0.0, 0.0], "b": [10.0, 0.0], "distance": f64::INFINITY
+                })
+            )
+            .is_err()
+        );
+
+        // 5. Reject extreme out-of-range sizes:
+        assert!(
+            s.execute(
+                "canvas.calibrate",
+                &json!({
+                    "canvas": id, "a": [0.0, 0.0], "b": [10.0, 0.0], "distance": 1e8
+                })
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn calibrate_stretched_canvas_preserves_aspect_along_diagonal() {
+        let mut s = Session::default();
+        let id = s
+            .execute("canvas.insert", &json!({"path": png(200, 100), "plane": "XY", "center": [15.0, -10.0], "width": 100.0, "angle": 25.0}))
+            .unwrap()["canvas"]
+            .as_u64()
+            .unwrap();
+        s.execute("canvas.edit", &json!({"canvas": id, "height": 80.0})).unwrap();
+
+        let before = s.doc.canvases[0].clone();
+        assert_eq!(before.height, Some(80.0));
+        let ratio_before = before.height() / before.width;
+        let on_image = |c: &solidcraft_doc::canvas::Canvas, u: f64, v: f64| {
+            let [bl, br, _, tl] = c.corners();
+            bl + (br - bl) * u + (tl - bl) * v
+        };
+        let a_before = on_image(&before, 0.2, 0.25);
+        let b_before = on_image(&before, 0.8, 0.75);
+        let target = 150.0;
+
+        s.execute(
+            "canvas.calibrate",
+            &json!({
+                "canvas": id,
+                "a": [a_before.x, a_before.y],
+                "b": [b_before.x, b_before.y],
+                "distance": target
+            }),
+        )
+        .unwrap();
+
+        let after = &s.doc.canvases[0];
+        assert!(after.height.is_some(), "explicit height remains set and scaled");
+        let a_after = on_image(after, 0.2, 0.25);
+        let b_after = on_image(after, 0.8, 0.75);
+        assert!((a_after.dist(b_after) - target).abs() < 1e-9, "diagonal distance must match entered distance: {}", a_after.dist(b_after));
+        assert!(a_after.dist(a_before) < 1e-9, "point A must stay fixed on the plane");
+        assert!((after.height() / after.width - ratio_before).abs() < 1e-9, "height/width ratio must stay unchanged");
+
+        // Reject calibration when scaled height exceeds supported range even if width stays within it.
+        s.execute("canvas.edit", &json!({"canvas": id, "width": 10.0, "height": 1e6})).unwrap();
+        assert!(s.execute("canvas.calibrate", &json!({"canvas": id, "a": [0.0, 0.0], "b": [10.0, 0.0], "distance": 200.0})).is_err());
+    }
+
+    #[test]
+    fn edit_canvas_height_null_resets_aspect_and_respects_lock_and_anchor() {
+        let mut s = Session::default();
+        let id = s.execute("canvas.insert", &json!({"path": png(200, 100), "plane": "XY", "width": 100.0})).unwrap()["canvas"].as_u64().unwrap();
+        assert_eq!(s.doc.canvases[0].height, None);
+        assert!((s.doc.canvases[0].height() - 50.0).abs() < 1e-9);
+
+        // Stretch height explicitly.
+        s.execute("canvas.edit", &json!({"canvas": id, "height": 90.0})).unwrap();
+        assert_eq!(s.doc.canvases[0].height, Some(90.0));
+        assert!((s.doc.canvases[0].height() - 90.0).abs() < 1e-9);
+
+        // Locked canvas refuses resetting height to null.
+        s.execute("canvas.edit", &json!({"canvas": id, "locked": true})).unwrap();
+        assert!(s.execute("canvas.edit", &json!({"canvas": id, "height": null})).is_err());
+        assert_eq!(s.doc.canvases[0].height, Some(90.0));
+
+        // Unlocking lets height: null clear explicit height back to natural image aspect.
+        s.execute("canvas.edit", &json!({"canvas": id, "locked": false, "height": null})).unwrap();
+        assert_eq!(s.doc.canvases[0].height, None);
+        assert!((s.doc.canvases[0].height() - 50.0).abs() < 1e-9);
+
+        // Anchored canvas also refuses height: null.
+        s.execute("canvas.edit", &json!({"canvas": id, "height": 90.0})).unwrap();
+        s.execute("canvas.frame_sketch", &json!({"canvas": id})).unwrap();
+        assert!(s.execute("canvas.edit", &json!({"canvas": id, "height": null})).is_err());
+    }
+
     /// #18422: a decal on a curved face says the face is curved, not that it no longer exists;
-    /// a point that is on no face still gets the old words.
+    /// a point that is on no face says where it is (it was picked off every face, not lost).
     #[test]
     fn a_decal_on_a_curved_face_says_the_face_is_curved() {
         let mut s = Session::default();
@@ -1201,9 +1672,46 @@ mod tests {
         assert!(curved.contains("curved or is not an exact plane"), "{curved}");
         assert!(!curved.contains("no longer exists"), "{curved}");
         let nowhere = s.execute("canvas.decal", &json!({"path": png(10, 10), "face": [100, 100, 100], "width": 5})).unwrap_err().to_string();
-        assert!(nowhere.contains("no longer exists"), "{nowhere}");
+        assert!(nowhere.contains("no face of a body is at [100, 100, 100]"), "{nowhere}");
+        assert!(!nowhere.contains("no longer exists"), "{nowhere}");
         // The flat end of the same cylinder still takes a decal.
         assert!(s.execute("canvas.decal", &json!({"path": png(10, 10), "face": [0, 0, 10], "width": 5})).is_ok());
+    }
+
+    /// #32416: a decal on a mesh body explains that the body is a mesh with no exact planar faces
+    /// and points to Convert Mesh (`mesh.convert`), rather than reporting a stale face.
+    #[test]
+    fn a_decal_on_a_mesh_body_says_to_convert_it_first() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-decal-mesh-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let stl = dir.join("box.stl");
+        let mut src = Session::default();
+        src.execute("solid.box", &json!({"length": 100, "width": 60, "height": 10, "name": "Base", "body_name": "Base"})).unwrap();
+        src.execute("file.export_stl", &json!({"path": stl.to_string_lossy()})).unwrap();
+
+        let mut s = Session::default();
+        s.execute("file.insert_mesh", &json!({"path": stl.to_string_lossy()})).unwrap();
+        let body = s.world_state().unwrap().bodies.iter().find(|b| b.body.is_mesh()).unwrap().name.clone();
+        let img = png(10, 10);
+
+        for pick in [
+            json!({"body": body, "face": [50, 30, 10], "index": 0}),
+            json!({"body": body, "face": [50, 30, 10], "index": 0, "fixed": true}),
+            json!([50, 30, 10]),
+        ] {
+            let err = s.execute("canvas.decal", &json!({"path": img, "face": pick, "width": 10})).unwrap_err().to_string();
+            assert!(err.contains("mesh body") && err.contains("mesh.convert"), "{pick}: {err}");
+            assert!(!err.contains("no longer exists"), "{pick}: {err}");
+        }
+        // A point off every body still reports no face at that point.
+        let nowhere = s.execute("canvas.decal", &json!({"path": img, "face": [200, 200, 200], "width": 10})).unwrap_err().to_string();
+        assert!(nowhere.contains("no face of a body is at [200, 200, 200]"), "{nowhere}");
+
+        // Converting the mesh to a solid lets the decal attach cleanly.
+        s.execute("mesh.convert", &json!({"body": body})).unwrap();
+        assert!(s.execute("canvas.decal", &json!({"path": img, "face": [50, 30, 10], "width": 10})).is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Where a point of the plane is on the image, as fractions (s, t) of its bottom and left
@@ -1317,7 +1825,7 @@ mod tests {
     /// A canvas's world corners as the viewport and URDF export take them.
     fn world_corners(s: &Session, id: u64) -> [cad_values::Vec3; 4] {
         let (vals, _) = s.doc.param_values();
-        let c = s.doc.canvases.iter().find(|c| c.id == id).unwrap();
+        let c = s.doc.canvases.iter().find(|c| c.id == ObjectId::numbered(id)).unwrap();
         s.doc.canvas_corners(&vals, c, &s.model.state()).unwrap()
     }
 
@@ -1373,7 +1881,7 @@ mod tests {
         .unwrap();
         assert!(near(world_corners(&s, id)[3], [0.0, 30.0, 0.0]), "{:?}", world_corners(&s, id));
         s.execute("canvas.edit", &json!({"canvas": id, "anchor": null, "center": [1, 1]})).unwrap();
-        let c = s.doc.canvases.iter().find(|c| c.id == id).unwrap();
+        let c = s.doc.canvases.iter().find(|c| c.id == ObjectId::numbered(id)).unwrap();
         assert!(c.anchor.is_none() && c.center == Vec2::new(1.0, 1.0));
     }
 
@@ -1389,7 +1897,7 @@ mod tests {
             let id = r["canvas"].as_u64().unwrap();
             let before = world_corners(&s, id);
             let framed = s.execute("canvas.frame_sketch", &json!({"canvas": id})).unwrap();
-            let c = s.doc.canvases.iter().find(|c| c.id == id).unwrap();
+            let c = s.doc.canvases.iter().find(|c| c.id == ObjectId::numbered(id)).unwrap();
             let anchor = c.anchor.clone().unwrap();
             assert_eq!(Some(anchor.sketch), framed["sketch"].as_u64());
             assert_eq!(anchor.top_left.as_deref(), framed["top_left"].as_str());
@@ -1399,6 +1907,33 @@ mod tests {
             assert_eq!(sketch.curves.iter().filter(|c| c.construction).count(), 4, "four construction sides");
             assert!(s.execute("canvas.frame_sketch", &json!({"canvas": id})).is_err(), "already anchored");
         }
+    }
+
+    /// Before a sketch goes, `timeline.dependents` and the dry run of `selection.delete` name the
+    /// canvases that take their size and place from it (#24348). Other features name none, nor does
+    /// a delete that takes the canvas too.
+    #[test]
+    fn deleting_a_sketch_says_which_canvases_follow_it() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 40, "width": 30, "height": 10, "corner": [0, 0, 0], "name": "Base"})).unwrap();
+        let r = s.execute("canvas.insert", &json!({"path": png(40, 20), "plane": "XY", "width": 20})).unwrap();
+        let id = r["canvas"].as_u64().unwrap();
+        let sketch = s.execute("canvas.frame_sketch", &json!({"canvas": id})).unwrap()["sketch"].as_u64().unwrap();
+        if s.active_sketch.is_some() {
+            s.execute("sketch.finish", &json!({})).unwrap();
+        }
+        let name = s.doc.canvases[0].name.clone();
+        let deps = s.execute("timeline.dependents", &json!({"feature": sketch})).unwrap();
+        assert_eq!((&deps["lost_canvases"], &deps["would_fail"]), (&json!([name]), &json!([])), "{deps}");
+        assert!(s.execute("timeline.dependents", &json!({"feature": "Base"})).unwrap().get("lost_canvases").is_none());
+        let items = json!([{"type": "feature", "id": sketch}]);
+        let dry = s.execute("selection.delete", &json!({"items": items, "dry_run": true})).unwrap();
+        assert_eq!(dry["lost_canvases"], json!([name]), "{dry}");
+        let both = s.execute("selection.delete", &json!({"items": items, "canvases": [id], "dry_run": true})).unwrap();
+        assert!(both.get("lost_canvases").is_none(), "{both}");
+        let done = s.execute("selection.delete", &json!({"items": items})).unwrap();
+        assert_eq!(done["lost_canvases"], json!([name]), "{done}");
+        assert!(s.doc.feature(sketch).is_none() && s.doc.canvases.len() == 1, "the canvas stays");
     }
 
     /// An image put into the sketch being edited with `frame` gets its rectangle in that sketch,

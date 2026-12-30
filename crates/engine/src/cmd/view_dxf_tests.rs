@@ -189,7 +189,7 @@ fn view_dxf_keeps_every_occurrence_while_sharing_geometry() {
     let result = export(&mut s, camera(StandardView::Top), "dashed");
     assert_eq!(result["stats"]["bodies"], 3);
     assert_eq!(result["stats"]["shared_meshes"], 1);
-    assert_eq!(result["stats"]["worker_limit"], mesh_lines::WORKERS);
+    assert_eq!(result["stats"]["worker_limit"], mesh_lines::every_core());
     assert!(result["hidden"].as_u64().unwrap() > 0);
     let lines = solidcraft_io::read_dxf(result["dxf"].as_str().unwrap()).unwrap();
     let mut centers = std::collections::BTreeSet::new();
@@ -250,6 +250,56 @@ fn view_dxf_draws_a_holes_rim_once() {
             assert!(off(c).max(off(d)) > 1e-5 || overlap < 1e-4, "drawn twice: {a:?} {b:?} and {c:?} {d:?}");
         }
     }
+}
+
+/// #37109: `tangent_edges: false` leaves out the 1 mm lines across a chamfer where its flat strips
+/// run into the ones around the rounded corners, and nothing else; what isn't said keeps them.
+#[test]
+fn view_dxf_leaves_out_tangent_edges() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":80,"width":60,"height":5,"body_name":"Plate"}));
+    run(&mut s, "solid.fillet", json!({"edges":[[0,0,2.5],[80,0,2.5],[80,60,2.5],[0,60,2.5]],"radius":5}));
+    let edges = json!([[40, 0, 5], [80, 30, 5], [40, 60, 5], [0, 30, 5]]);
+    run(&mut s, "solid.chamfer", json!({"edges":edges,"distance":1}));
+    let mut c = Camera { target: Vec3::new(40., 30., 0.), fov: 0., distance: 200., ..Default::default() };
+    c.set_view(StandardView::Top);
+    let mut draw = |tangent: Value| {
+        let mut p = json!({"camera":c,"curves":"arcs"});
+        if !tangent.is_null() {
+            p["tangent_edges"] = tangent;
+        }
+        run(&mut s, CMD, p)
+    };
+    let across = |v: &Value| lines(v).iter().filter(|(a, b)| (a.dist(*b) - 1.).abs() < 1e-3).count();
+    let (whole, without) = (draw(Value::Null), draw(json!(false)));
+    assert_eq!(draw(json!(true))["dxf"], whole["dxf"], "as when it isn't given");
+    assert_eq!((across(&whole), across(&without)), (8, 0));
+    // The outline and the chamfer's inner edge stay, each four lines and four arcs.
+    assert_eq!((lines(&whole).len(), lines(&without).len()), (16, 8));
+    assert_eq!(without["visible"].as_u64().unwrap() + 8, whole["visible"].as_u64().unwrap());
+    assert!(s.execute(CMD, &json!({"camera":c,"tangent_edges":"omit"})).is_err());
+}
+
+/// #37109: a tangent edge that is also the outline is still drawn: from above, a plate whose top
+/// edges are rounded ends where the rounding meets its walls.
+#[test]
+fn view_dxf_keeps_a_tangent_edge_on_the_outline() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":40,"width":30,"height":10,"body_name":"Plate"}));
+    run(&mut s, "solid.fillet", json!({"edges":[[20,0,10],[40,15,10],[20,30,10],[0,15,10]],"radius":3}));
+    let v = run(&mut s, CMD, json!({"camera":camera(StandardView::Top),"tangent_edges":false}));
+    let lines = lines(&v);
+    // Each side of the outline is drawn, less the corners the roundings meet at.
+    for (axis, at, long) in [(0, -20., 30.), (0, 20., 30.), (1, -15., 40.), (1, 15., 40.)] {
+        let c = |p: Vec2| if axis == 0 { p.x } else { p.y };
+        let drawn: f64 = lines.iter().filter(|(a, b)| (c(*a) - at).abs() < 1e-3 && (c(*b) - at).abs() < 1e-3).map(|(a, b)| a.dist(*b)).sum();
+        assert!(drawn > long - 6.5, "side {axis} {at}: {drawn} mm of {long} in {lines:?}");
+    }
+    // Where the flat top runs into the rounding there is no line.
+    assert!(
+        !lines.iter().any(|(a, b)| [a, b].iter().all(|p| (p.x.abs() - 17.).abs() < 1e-3) || [a, b].iter().all(|p| (p.y.abs() - 12.).abs() < 1e-3)),
+        "{lines:?}"
+    );
 }
 
 /// A bend seen end on draws each of its arcs once. The plate is 2 mm sheet, bent up 60° or 90° on its x = 60
@@ -696,6 +746,75 @@ fn view_dxf_arcs_turn_a_run_of_lines_into_an_arc_that_runs_counter_clockwise() {
     let straight: Vec<(Vec2, Vec2)> = (0..10).map(|i| (Vec2::new(i as f64, 0.), Vec2::new(i as f64 + 1., 0.))).collect();
     assert_eq!(arcs::recognise(straight, 0.01).len(), 10);
     assert_eq!(arcs::recognise(ring(c, 10., 3, 0., quarter), 0.01).len(), 3);
+}
+
+/// An almost straight edge stays lines: an 80 x 10 plate whose long edge bows by 0.00005 mm exports
+/// with arcs on. Its edge fits a circle about 16 km across as well as it fits a line, and as an
+/// arc its centre was past what the DXF writer takes, so no file was written (#30869).
+#[test]
+fn view_dxf_arcs_keep_an_almost_straight_edge_as_lines() {
+    let corners = [(0., 0.), (20., 0.000_037_5), (40., 0.000_05), (60., 0.000_037_5), (80., 0.), (80., 10.), (0., 10.)];
+    let at = |i: usize| Vec2::new(corners[i % corners.len()].0, corners[i % corners.len()].1);
+    let outline: Vec<(Vec2, Vec2)> = (0..corners.len()).map(|i| (at(i), at(i + 1))).collect();
+    let shapes = arcs::recognise(outline, 0.01);
+    assert!(shapes.len() == 7 && shapes.iter().all(|shape| matches!(shape, DxfShape::Line(..))), "{shapes:?}");
+
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane":"XY","name":"Plate"}));
+    let points: Vec<[f64; 2]> = corners.iter().map(|(x, y)| [*x, *y]).collect();
+    run(&mut s, "sketch.line", json!({"points": points, "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch":"Plate","distance":5,"body_name":"Plate"}));
+    let mut top = camera(StandardView::Top);
+    top.target = Vec3::new(40., 5., 2.5);
+    let exported = s.execute(CMD, &json!({"camera": top, "curves": "arcs"})).unwrap_or_else(|e| panic!("{e}"));
+    let file = solidcraft_io::read_dxf_file(exported["dxf"].as_str().unwrap()).unwrap();
+    assert!(!file.entities().is_empty());
+    assert!(file.entities().iter().all(|entity| matches!(entity.geometry(), DxfShape::Line(..))), "{:?}", file.entities());
+}
+
+/// A gentle curve too big for the file stays lines: a 2000 x 100 plate whose long side bows by
+/// 0.05 mm through eight chords exports with arcs on. The bow sags more than the tolerance, so it
+/// is a curve, but of a circle 10 km in radius, past the 9,000,000 mm a DXF file holds; as an arc
+/// the writer refused it and wrote no file (#30869, after #30929). The same side bowed 0.1 mm, a
+/// circle 5 km in radius, is within the file's range and stays one arc.
+#[test]
+fn view_dxf_arcs_keep_a_gentle_curve_too_big_for_the_file_as_lines() {
+    let side = |radius: f64| -> Vec<[f64; 2]> {
+        let below = |dx: f64| dx * dx / (radius + (radius * radius - dx * dx).sqrt());
+        (0..=8).map(|i| 250.0 * f64::from(i)).map(|x| [x, below(x - 1000.) - below(1000.)]).collect()
+    };
+    let chords = |points: &[[f64; 2]]| -> Vec<(Vec2, Vec2)> {
+        points.windows(2).map(|w| (Vec2::new(w[0][0], w[0][1]), Vec2::new(w[1][0], w[1][1]))).collect()
+    };
+    let shapes = arcs::recognise(chords(&side(1e7)), 0.01);
+    assert!(shapes.len() == 8 && shapes.iter().all(|shape| matches!(shape, DxfShape::Line(..))), "{shapes:?}");
+    let shapes = arcs::recognise(chords(&side(5e6)), 0.01);
+    assert!(matches!(shapes.as_slice(), [DxfShape::Arc { r, .. }] if (r - 5e6).abs() < 1.), "{shapes:?}");
+
+    let export = |radius: f64| -> Vec<DxfShape> {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane":"XY","name":"Plate"}));
+        let mut points = side(radius);
+        points.extend([[2000., 100.], [0., 100.]]);
+        run(&mut s, "sketch.line", json!({"points": points, "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch":"Plate","distance":5,"body_name":"Plate"}));
+        let mut top = camera(StandardView::Top);
+        top.target = Vec3::new(1000., 50., 2.5);
+        let exported = s.execute(CMD, &json!({"camera": top, "curves": "arcs", "tolerance": 0.01})).unwrap_or_else(|e| panic!("R{radius}: {e}"));
+        let file = solidcraft_io::read_dxf_file(exported["dxf"].as_str().unwrap()).unwrap();
+        file.entities().iter().map(|entity| entity.geometry().clone()).collect()
+    };
+    // The bowed side's eight chords and the three straight sides are all in the file, as lines.
+    let shapes = export(1e7);
+    assert!(shapes.len() >= 11 && shapes.iter().all(|shape| matches!(shape, DxfShape::Line(..))), "{shapes:?}");
+    // The drawing's points are rounded a little, and so gentle a curve's radius moves a lot with
+    // them (about 4,999,840 mm here): it is checked to within a thousandth.
+    let shapes = export(5e6);
+    let arcs: Vec<_> = shapes.iter().filter(|shape| !matches!(shape, DxfShape::Line(..))).collect();
+    assert!(matches!(arcs.as_slice(), [DxfShape::Arc { r, .. }] if (r / 5e6 - 1.).abs() < 1e-3), "{shapes:?}");
+    assert!(shapes.len() >= 4, "{shapes:?}");
 }
 
 /// An outline of straight edges and rounded corners is one closed chain: its corners are arcs and

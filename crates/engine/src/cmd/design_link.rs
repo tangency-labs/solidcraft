@@ -32,7 +32,7 @@ fn parent_dir(path: &Path) -> Option<PathBuf> {
     if let Some(shown) = path.to_str()
         && !shown.contains("://")
         && solidcraft_io::vfs::remote(shown).is_none()
-        && solidcraft_io::vfs::check_new(shown).is_ok()
+        && solidcraft_io::vfs::check_new_read(shown).is_ok()
         && let Ok(full) = std::path::absolute(path)
     {
         let mut parent = full.parent();
@@ -112,6 +112,38 @@ pub(super) fn stored(design: Option<&str>, file: &Path) -> String {
 /// A link's absolute target, resolving directory aliases while keeping file symlinks distinct.
 pub(super) fn link_target(file: &Path) -> PathBuf {
     parent_dir(file).zip(file.file_name()).map(|(dir, name)| dir.join(name)).unwrap_or_else(|| absolute(file))
+}
+
+/// Whether two [`link_target`]s are one link target: the same path, or names that differ only as a
+/// disk that ignores case and Unicode form takes them to differ (macOS, Windows), in one folder, that
+/// the disk says are one file. Neither may be a symlink: a link target keeps those distinct. Only
+/// such a pair is asked of the disk, so a folder of unlike names costs no reads, and only when the
+/// design saved at `design` may reach both paths: others are compared by their text.
+pub(super) fn same_link_target(design: Option<&str>, a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    let (Some(x), Some(y)) = (a.file_name().and_then(|n| n.to_str()), b.file_name().and_then(|n| n.to_str())) else { return false };
+    if a.parent() != b.parent() || solidcraft_io::vfs::name_key(x) != solidcraft_io::vfs::name_key(y) {
+        return false;
+    }
+    let real = |p: &Path| {
+        let shown = p.to_str()?;
+        if !solidcraft_io::vfs::may_compare_design_path(shown, design) {
+            return None;
+        }
+        // A symlink is told from its own entry, before anything follows it.
+        std::fs::symlink_metadata(p).ok().filter(|m| !m.file_type().is_symlink())?;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            solidcraft_io::vfs::canonicalize(shown).ok()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            None::<PathBuf>
+        }
+    };
+    matches!((real(a), real(b)), (Some(p), Some(q)) if p == q)
 }
 
 /// The place `file` really is, every link in its path followed (`None`: it cannot be resolved, as
@@ -208,6 +240,18 @@ pub(super) fn located(doc: &mut Document, from: Option<&str>) {
     if let Some(changed) = fonts {
         *doc = changed;
     }
+    // So is the drawing or design a Frame Member's section was picked from.
+    let sections = {
+        let mut seen = Cow::Borrowed(&*doc);
+        section_paths_through(&mut seen, |path| absolute(&resolve(from, path)).to_string_lossy().into_owned());
+        match seen {
+            Cow::Owned(changed) => Some(changed),
+            Cow::Borrowed(_) => None,
+        }
+    };
+    if let Some(changed) = sections {
+        *doc = changed;
+    }
 }
 
 /// `design`'s link paths as its file at `to` keeps them, its paths taken against `from`
@@ -216,6 +260,30 @@ pub(super) fn filed(design: &mut Cow<'_, Document>, from: Option<&str>, to: &str
     map_paths(design, |path| rebase(path, from, to));
     let base = base_dir(Some(to));
     font_paths_through(design, |font| kept_font(base.as_deref(), font));
+    section_paths_through(design, |path| rebase(path, from, to));
+}
+
+/// The source file path of every Frame Member section picked from a file put through `map`: kept
+/// as a link's path is, relative to the design's folder in the file, so it moves with the design
+/// and names no more of this computer than it has to. The design is copied only when one changes.
+fn section_paths_through(design: &mut Cow<'_, Document>, map: impl Fn(&str) -> String) {
+    use solidcraft_doc::frame::MemberProfile;
+    let changes = design.features.iter().any(|f| match &f.kind {
+        FeatureKind::FrameMember { profile: MemberProfile::Custom { origin: Some(origin), .. }, .. } => {
+            origin.file_path.as_deref().is_some_and(|path| map(path) != path)
+        }
+        _ => false,
+    });
+    if !changes {
+        return;
+    }
+    for feature in &mut design.to_mut().features {
+        if let FeatureKind::FrameMember { profile: MemberProfile::Custom { origin: Some(origin), .. }, .. } = &mut feature.kind
+            && let Some(path) = &mut origin.file_path
+        {
+            *path = map(path);
+        }
+    }
 }
 
 /// A font file path of a sketch text as the design keeps it in memory: relative to the design's
@@ -341,9 +409,24 @@ fn sources_through(drawings: &mut [Arc<Drawing>], map: impl Fn(&str) -> String) 
 }
 
 /// Whether two paths name one file: the same path, or (on native hosts) the same file through a
-/// symlink or a path with different case. A design can't link itself under either.
+/// symlink or a path with different case. A design can't link itself under either. Paths come from
+/// design and drawing files, so a path the design-path rules refuse for the other (a network
+/// location not allowed, a device) is compared by its text only and never resolved, as
+/// [`solidcraft_io::vfs::same_file`] does: on Windows resolving it connects to the host.
 pub(super) fn same_file(a: &Path, b: &Path) -> bool {
-    absolute(a) == absolute(b) || matches!((a.canonicalize(), b.canonicalize()), (Ok(x), Ok(y)) if x == y)
+    if absolute(a) == absolute(b) {
+        return true;
+    }
+    match (a.to_str(), b.to_str()) {
+        (Some(a), Some(b)) => solidcraft_io::vfs::same_file(a, b),
+        // A name that is not Unicode: judged on its lossy text, which keeps a network or device
+        // prefix, before the disk is asked.
+        _ => {
+            let (x, y) = (a.to_string_lossy(), b.to_string_lossy());
+            let reachable = |p: &str, other: &str| solidcraft_io::vfs::design_path_refusal(p, Some(other)).is_none();
+            reachable(&x, &y) && reachable(&y, &x) && matches!((a.canonicalize(), b.canonicalize()), (Ok(x), Ok(y)) if x == y)
+        }
+    }
 }
 
 /// A component dependency cycle, with the repeated path closing the chain.
@@ -1046,6 +1129,70 @@ mod tests {
             std::os::unix::fs::symlink(&file, &alias).unwrap();
             assert!(same_file(&file, &alias));
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A path stored in a design or drawing file that names a network location not allowed, or a
+    /// device, is never resolved to compare it with another file: on Windows that connects to the
+    /// host before any question. Its text is still compared, and an allowed path still resolves.
+    #[test]
+    fn a_refused_path_is_never_resolved_to_compare_it() {
+        let dir = folder("same-refused");
+        let file = dir.join("a.sc");
+        std::fs::write(&file, b"{}").unwrap();
+        let calls = solidcraft_io::vfs::file_calls();
+        for refused in [r"\\server\share\a.sc", "//server/share/a.sc", r"\\?\UNC\server\share\a.sc", r"\\.\pipe\a.sc"] {
+            assert!(!same_file(Path::new(refused), &file), "{refused}");
+            assert!(!same_file(&file, Path::new(refused)), "{refused}");
+            assert!(same_file(Path::new(refused), Path::new(refused)), "{refused}: equal text is the same file");
+        }
+        assert_eq!(solidcraft_io::vfs::file_calls(), calls, "a refused path asked the file system");
+        #[cfg(unix)]
+        {
+            let alias = dir.join("alias.sc");
+            std::os::unix::fs::symlink(&file, &alias).unwrap();
+            let calls = solidcraft_io::vfs::file_calls();
+            assert!(same_file(&file, &alias));
+            assert!(solidcraft_io::vfs::file_calls() > calls, "an allowed path is resolved");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two links whose names differ only in case are asked of the disk when the design may reach
+    /// them, and compared by their text when it may not.
+    #[test]
+    fn link_targets_a_design_may_not_reach_are_compared_by_their_text() {
+        let dir = folder("same-target");
+        let (file, other) = (dir.join("a.sc"), dir.join("A.sc"));
+        std::fs::write(&file, b"{}").unwrap();
+        let calls = solidcraft_io::vfs::file_calls();
+        for folder in [r"\\server\share\", "//server/share/", r"\\?\UNC\server\share\", r"\\.\pipe\"] {
+            // One folder and two names on every system: elsewhere `\` is part of a name.
+            let (a, b) = (Path::new(folder).join("a.sc"), Path::new(folder).join("A.sc"));
+            assert!(!same_link_target(None, &a, &b), "{folder}");
+            assert!(!same_link_target(file.to_str(), &a, &b), "{folder}");
+            assert!(same_link_target(None, &a, &a), "{folder}: equal text is the same target");
+        }
+        assert_eq!(solidcraft_io::vfs::file_calls(), calls, "a refused path asked the file system");
+        // Written as on a server, `//tmp/...` is there to be found on these systems.
+        #[cfg(unix)]
+        {
+            let twin = folder("same-target-there");
+            std::fs::write(twin.join("a.sc"), b"{}").unwrap();
+            std::fs::write(twin.join("A.sc"), b"{}").unwrap();
+            let there = PathBuf::from(format!("/{}", twin.display()));
+            let (a, b) = (there.join("a.sc"), there.join("A.sc"));
+            assert!(a.exists() && b.exists());
+            assert!(!same_link_target(None, &a, &b));
+            assert_eq!(solidcraft_io::vfs::file_calls(), calls, "a refused path that is there asked the file system");
+            same_link_target(there.join("own.sc").to_str(), &a, &b);
+            assert!(solidcraft_io::vfs::file_calls() > calls, "a design on the same server may reach them");
+            let _ = std::fs::remove_dir_all(&twin);
+        }
+        let calls = solidcraft_io::vfs::file_calls();
+        let one_file = std::fs::canonicalize(&other).is_ok();
+        assert_eq!(same_link_target(None, &file, &other), one_file, "the disk says whether the two names are one file");
+        assert!(solidcraft_io::vfs::file_calls() > calls, "an allowed path is resolved");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

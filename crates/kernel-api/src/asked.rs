@@ -10,7 +10,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
 
 use crate::HeldKernel;
 use crate::route::Route;
@@ -22,10 +22,126 @@ static ROUTE: RwLock<Route> = RwLock::new(Route { first: None, ops: BTreeMap::ne
 
 static FALLBACKS: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
 
+/// The kernels the program may be switched to while it runs ([`offer`], [`switch`]), besides
+/// solidcore.
+static OFFERED: RwLock<Vec<Arc<dyn HeldKernel>>> = RwLock::new(Vec::new());
+
+/// The kernels and route the program started with, kept by the first [`switch`] so
+/// [`switch_to_start`] can go back to them.
+#[allow(clippy::type_complexity)]
+static START: RwLock<Option<(Vec<Arc<dyn HeldKernel>>, Route)>> = RwLock::new(None);
+
 thread_local! {
     static SCOPED: RefCell<Option<Arc<dyn HeldKernel>>> = const { RefCell::new(None) };
     static BYPASSED: Cell<bool> = const { Cell::new(false) };
     static SCOPED_FALLBACK: Cell<Option<Fallback>> = const { Cell::new(None) };
+    static WORK: RefCell<Option<WorkKernel>> = const { RefCell::new(None) };
+}
+
+/// The one kernel a piece of work runs on ([`WorkKernel::run`]), whatever the program's route
+/// says: solidcore, or a kernel the program has. Two designs open side by side can each run on
+/// their own.
+///
+/// What the router asks that kernel for, it makes or refuses: solidcore does not answer in its
+/// place ([`Fallback::Refuse`]). Two things are still solidcore's: an operation the router does
+/// not ask any kernel for, and one it only offers a kernel, where solidcore's way is the designed
+/// one (a raised band the kernel does not take is built from solidcore's form of the body).
+#[derive(Clone, Debug, Default)]
+pub struct WorkKernel(Option<Arc<dyn HeldKernel>>);
+
+impl WorkKernel {
+    /// Solidcore alone: no other kernel is asked.
+    #[must_use]
+    pub fn solidcore() -> WorkKernel {
+        WorkKernel(None)
+    }
+
+    /// `kernel` alone.
+    #[must_use]
+    pub fn only(kernel: Arc<dyn HeldKernel>) -> WorkKernel {
+        WorkKernel(Some(kernel))
+    }
+
+    /// The kernel called `name`: solidcore, or one this program offers ([`offer`]).
+    ///
+    /// # Errors
+    /// The program has no kernel of that name.
+    pub fn named(name: &str) -> Result<WorkKernel, String> {
+        let name = name.trim();
+        if name == crate::route::SOLIDCORE {
+            return Ok(WorkKernel::solidcore());
+        }
+        offered_kernel(name).map(WorkKernel::only).ok_or_else(|| format!("no kernel {name} (this program has {:?} besides solidcore)", offered()))
+    }
+
+    /// The kernel's name.
+    #[must_use]
+    pub fn name(&self) -> &'static str {
+        self.0.as_ref().map_or(crate::route::SOLIDCORE, |k| k.backend().0)
+    }
+
+    /// `f` run on this kernel, on this thread and on the worker threads the kernel's helpers start
+    /// for it ([`ThreadKernels`]). A kernel or a fallback the caller set on the thread ([`with`],
+    /// [`with_fallback`]) does not reach into it; inside a kernel's own work ([`bypassed`]) no
+    /// kernel is asked here either. The thread's earlier choice comes back after, even when `f`
+    /// panics.
+    pub fn run<R>(&self, f: impl FnOnce() -> R) -> R {
+        ThreadKernels { work: Some(self.clone()), scoped: None, fallback: None, bypassed: thread_kernels().bypassed }.within(f)
+    }
+}
+
+/// Which kernels one thread asks ([`thread_kernels`]): what [`WorkKernel::run`], [`with`],
+/// [`bypassed`] and [`with_fallback`] set on it. A helper that hands work to other threads runs
+/// it there [`within`](ThreadKernels::within) the caller's, or those threads would ask the
+/// program's kernels instead.
+#[derive(Clone, Debug, Default)]
+pub struct ThreadKernels {
+    work: Option<WorkKernel>,
+    scoped: Option<Arc<dyn HeldKernel>>,
+    bypassed: bool,
+    fallback: Option<Fallback>,
+}
+
+/// This thread's [`ThreadKernels`], to run work under on another thread.
+#[must_use]
+pub fn thread_kernels() -> ThreadKernels {
+    ThreadKernels {
+        work: work(),
+        scoped: SCOPED.with(|s| s.borrow().clone()),
+        bypassed: BYPASSED.with(Cell::get),
+        fallback: SCOPED_FALLBACK.with(Cell::get),
+    }
+}
+
+impl ThreadKernels {
+    /// Makes these this thread's own, and gives those it had.
+    fn set(self) -> ThreadKernels {
+        ThreadKernels {
+            work: WORK.with(|w| w.replace(self.work)),
+            scoped: SCOPED.with(|s| s.replace(self.scoped)),
+            bypassed: BYPASSED.with(|b| b.replace(self.bypassed)),
+            fallback: SCOPED_FALLBACK.with(|s| s.replace(self.fallback)),
+        }
+    }
+
+    /// `f` run with these as this thread's kernels. The thread's own come back after, even when
+    /// `f` panics.
+    pub fn within<R>(&self, f: impl FnOnce() -> R) -> R {
+        struct Restore(ThreadKernels);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let _ = std::mem::take(&mut self.0).set();
+            }
+        }
+        let _restore = Restore(self.clone().set());
+        f()
+    }
+}
+
+/// The kernel this thread's work runs on ([`WorkKernel::run`]); `None` where the program's route
+/// decides.
+pub fn work() -> Option<WorkKernel> {
+    WORK.with(|w| w.borrow().clone())
 }
 
 /// Registers `kernel` for the whole program and asks it first for every operation it takes
@@ -44,8 +160,79 @@ pub fn install(kernels: Vec<Arc<dyn HeldKernel>>, route: Route) {
     *ROUTE.write().unwrap_or_else(PoisonError::into_inner) = route;
 }
 
-/// The route the program runs ([`install`]): all solidcore unless the composition root set one.
+/// Offers `kernels` (each by its own name) as the ones the program may be switched to while it
+/// runs ([`switch`]): the composition root offers every kernel the binary has, registered by it
+/// or compiled in, whichever the route asks first at start. Solidcore is always one; it is not
+/// in the list.
+pub fn offer(kernels: Vec<Arc<dyn HeldKernel>>) {
+    *OFFERED.write().unwrap_or_else(PoisonError::into_inner) = kernels;
+}
+
+/// The names of the kernels the program may be switched to ([`offer`]), solidcore not among
+/// them: none in the builds we ship.
+pub fn offered() -> Vec<&'static str> {
+    OFFERED.read().unwrap_or_else(PoisonError::into_inner).iter().map(|k| k.backend().0).collect()
+}
+
+/// The kernel called `name` among those offered ([`offer`]).
+fn offered_kernel(name: &str) -> Option<Arc<dyn HeldKernel>> {
+    OFFERED.read().unwrap_or_else(PoisonError::into_inner).iter().find(|k| k.backend().0 == name).cloned()
+}
+
+/// Switches the program to the offered kernel `name`: every operation from now on is asked of
+/// it first, and what it does not take runs on solidcore as before ([`register`]). `None`, an
+/// empty name or `solidcore` switches back to solidcore alone (no kernel asked). The bodies
+/// already made stay whose they are: a design is built again to move to the new kernel. An
+/// error names a kernel the program was not offered, and changes nothing.
+pub fn switch(name: Option<&str>) -> Result<(), String> {
+    {
+        let mut start = START.write().unwrap_or_else(PoisonError::into_inner);
+        if start.is_none() {
+            *start = Some((REGISTERED.read().unwrap_or_else(PoisonError::into_inner).clone(), program_route()));
+        }
+    }
+    let Some(name) = name.map(str::trim).filter(|n| !n.is_empty() && *n != crate::route::SOLIDCORE) else {
+        install(Vec::new(), Route::default());
+        return Ok(());
+    };
+    match offered_kernel(name) {
+        Some(kernel) => {
+            register(kernel);
+            Ok(())
+        }
+        None => Err(format!("no kernel {name} to switch to (this program has {:?} besides solidcore)", offered())),
+    }
+}
+
+/// Switches the program back to the kernels and route it started with (the composition root's
+/// [`install`] or [`register`]: a `--kernel` or `--kernel-route` choice), as they were before
+/// the first [`switch`]. `false`, changing nothing, when no switch was made or the program runs
+/// them already; `true` when it switched, and a design is built again to move back.
+pub fn switch_to_start() -> bool {
+    let Some((kernels, start)) = START.read().unwrap_or_else(PoisonError::into_inner).clone() else { return false };
+    let names = |ks: &[Arc<dyn HeldKernel>]| ks.iter().map(|k| k.backend().0).collect::<Vec<_>>();
+    let same = program_route() == start && names(&REGISTERED.read().unwrap_or_else(PoisonError::into_inner)) == names(&kernels);
+    if !same {
+        install(kernels, start);
+    }
+    !same
+}
+
+/// The kernel asked first for every operation with no route of its own, by name: this thread's
+/// work's ([`WorkKernel::run`]), else the program's. `None` while solidcore runs them
+/// ([`switch`], [`install`]).
+pub fn first() -> Option<String> {
+    route().first
+}
+
+/// The route this thread's work runs on: its one kernel for everything ([`WorkKernel::run`]),
+/// else the program's ([`install`]), all solidcore unless the composition root set one.
 pub fn route() -> Route {
+    work().map_or_else(program_route, |w| Route::first(Some(w.name())))
+}
+
+/// The program's own route ([`install`]), whatever this thread's work runs on.
+fn program_route() -> Route {
     ROUTE.read().unwrap_or_else(PoisonError::into_inner).clone()
 }
 
@@ -87,7 +274,8 @@ pub fn active() -> Option<Arc<dyn HeldKernel>> {
 
 /// The kernel asked first on this thread for operation `op` (as [`crate::OpKind::name`] spells
 /// it, or the router's own name for an operation with none): none while [`bypassed`], else the
-/// one [`with`] set, else the registered kernel the route names for `op`.
+/// one [`with`] set, else the one its work runs on ([`WorkKernel::run`]), else the registered
+/// kernel the route names for `op`.
 pub fn active_for(op: &str) -> Option<Arc<dyn HeldKernel>> {
     if BYPASSED.with(Cell::get) {
         return None;
@@ -95,13 +283,17 @@ pub fn active_for(op: &str) -> Option<Arc<dyn HeldKernel>> {
     if let Some(scoped) = SCOPED.with(|s| s.borrow().clone()) {
         return Some(scoped);
     }
+    if let Some(work) = work() {
+        return work.0;
+    }
     let route = ROUTE.read().unwrap_or_else(PoisonError::into_inner);
     let name = route.kernel_for(op)?;
     REGISTERED.read().unwrap_or_else(PoisonError::into_inner).iter().find(|k| k.backend().0 == name).cloned()
 }
 
 /// Whether a kernel named `backend` is asked first on this thread for any operation: the one
-/// [`with`] set, or a registered kernel the route names (never while [`bypassed`]). A body that
+/// [`with`] set, the one its work runs on ([`WorkKernel::run`]), or a registered kernel the route
+/// names (never while [`bypassed`]). A body that
 /// kernel holds may be operated on by it; which operations, [`active_for`] says.
 pub fn asks(backend: crate::BackendId) -> bool {
     if BYPASSED.with(Cell::get) {
@@ -110,14 +302,21 @@ pub fn asks(backend: crate::BackendId) -> bool {
     if let Some(scoped) = SCOPED.with(|s| s.borrow().clone()) {
         return scoped.backend() == backend;
     }
+    if let Some(work) = work() {
+        return work.0.is_some_and(|k| k.backend() == backend);
+    }
     ROUTE.read().unwrap_or_else(PoisonError::into_inner).kernels().contains(&backend.0)
         && REGISTERED.read().unwrap_or_else(PoisonError::into_inner).iter().any(|k| k.backend() == backend)
 }
 
-/// The kernel registered for the whole program and asked first ([`register`], [`install`]: the
-/// route's first, else the first kernel it routes any operation to), whatever a thread set with
+/// The kernel this thread's work runs on ([`WorkKernel::run`]; `None` for solidcore), else the one
+/// registered for the whole program and asked first ([`register`], [`install`]: the route's
+/// first, else the first kernel it routes any operation to), whatever a thread set with
 /// [`with`]: what a report records.
 pub fn registered() -> Option<Arc<dyn HeldKernel>> {
+    if let Some(work) = work() {
+        return work.0;
+    }
     let all = REGISTERED.read().unwrap_or_else(PoisonError::into_inner);
     let route = ROUTE.read().unwrap_or_else(PoisonError::into_inner);
     route.first.as_deref().and_then(|f| all.iter().find(|k| k.backend().0 == f)).or(all.first()).cloned()
@@ -155,10 +354,14 @@ pub fn set_fallback(fallback: Fallback) {
 }
 
 /// What happens to an operation the routed kernel does not make on this thread: what
-/// [`with_fallback`] set, else the program's ([`set_fallback`]).
+/// [`with_fallback`] set, else refused where the thread's work runs on one kernel
+/// ([`WorkKernel::run`]), else the program's ([`set_fallback`]).
 pub fn fallback() -> Fallback {
     if let Some(scoped) = SCOPED_FALLBACK.with(Cell::get) {
         return scoped;
+    }
+    if WORK.with(|w| w.borrow().is_some()) {
+        return Fallback::Refuse;
     }
     if REFUSE.load(Ordering::Relaxed) { Fallback::Refuse } else { Fallback::Solidcore }
 }
@@ -216,14 +419,94 @@ static COUNTS: Mutex<BTreeMap<(String, String), Counts>> = Mutex::new(BTreeMap::
 
 /// Counts one ask of `kernel` for operation `op` and its outcome.
 pub fn counted(op: &str, kernel: &str, outcome: Outcome) {
-    let mut all = COUNTS.lock().unwrap_or_else(PoisonError::into_inner);
-    let c = all.entry((op.to_owned(), kernel.to_owned())).or_default();
-    match outcome {
-        Outcome::Made => c.made += 1,
-        Outcome::Declined => c.declined += 1,
-        Outcome::Failed => c.failed += 1,
-        Outcome::NotHeld => c.not_held += 1,
-        Outcome::Imported => c.imported += 1,
+    counted_with(op, kernel, outcome, None);
+}
+
+/// [`counted`], with the router's words for why solidcore ran it (`does not take it`,
+/// `failed (<error>)`, `does not hold its operand (<why>)`), for the op sink ([`OpEvent::reason`]).
+pub fn counted_with(op: &str, kernel: &str, outcome: Outcome, reason: Option<&str>) {
+    {
+        let mut all = COUNTS.lock().unwrap_or_else(PoisonError::into_inner);
+        let c = all.entry((op.to_owned(), kernel.to_owned())).or_default();
+        match outcome {
+            Outcome::Made => c.made += 1,
+            Outcome::Declined => c.declined += 1,
+            Outcome::Failed => c.failed += 1,
+            Outcome::NotHeld => c.not_held += 1,
+            Outcome::Imported => c.imported += 1,
+        }
+    }
+    if let Some(sink) = OP_SINK.get() {
+        // Taken out first, so a sink that opens a feature scope itself does not meet the borrow.
+        let feature = FEATURE.with(|f| f.borrow().clone());
+        sink(&OpEvent { feature: feature.as_deref(), op, kernel, outcome, reason });
+    }
+}
+
+/// One operation the route asked of a registered kernel and what came of it, as the op sink
+/// receives it ([`set_op_sink`]), the moment it is counted ([`counted`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OpEvent<'a> {
+    /// The feature being built on this thread when it was asked ([`feature_scope`]), if any. Work
+    /// a feature hands to other threads is reported without one. It is the user's own name for
+    /// the feature: a sink that reports anything off the machine leaves it out.
+    pub feature: Option<&'a str>,
+    /// The operation, as the counts name it (`fillet`, `boolean`, `join pieces`).
+    pub op: &'a str,
+    /// The kernel asked, by name.
+    pub kernel: &'a str,
+    /// What it did: made it, or solidcore ran it and why ([`Outcome`]).
+    pub outcome: Outcome,
+    /// When solidcore ran it, the router's words for why: `does not take it`, `failed (<error>)`,
+    /// `does not hold its operand (<why>)`. `None` when the kernel made it, or for a count with no
+    /// words ([`counted`]).
+    pub reason: Option<&'a str>,
+}
+
+/// Where each operation asked of a registered kernel is reported ([`set_op_sink`]).
+pub type OpSink = Box<dyn Fn(&OpEvent<'_>) + Send + Sync>;
+
+static OP_SINK: OnceLock<OpSink> = OnceLock::new();
+
+thread_local! {
+    static FEATURE: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// Reports every operation asked of a registered kernel to `sink` from now on, with the feature
+/// it was asked for: for a composition root that keeps a log of which kernel made what (writing
+/// it is the sink's business; nothing in the tree writes one). Set once per program: a second
+/// sink is refused.
+///
+/// A sink only listens: it never marks a feature itself (the feature's build opens the
+/// [`feature_scope`]). [`OpEvent::feature`] is the user's own name for the feature, so a sink
+/// that reports anything off the machine (problem reports, usage statistics) drops it.
+///
+/// # Errors
+/// A sink was set already.
+pub fn set_op_sink(sink: OpSink) -> Result<(), String> {
+    OP_SINK.set(sink).map_err(|_| "an operation sink is set already".to_owned())
+}
+
+/// The feature named `name` is being built on this thread until the returned guard drops: the
+/// operations asked meanwhile are reported with it ([`OpEvent::feature`]). Nothing is kept when no
+/// op sink is set ([`set_op_sink`]), so a build without one pays nothing for it.
+pub fn feature_scope(name: &str) -> FeatureScope {
+    if OP_SINK.get().is_none() {
+        return FeatureScope(None);
+    }
+    FeatureScope(Some(FEATURE.with(|f| f.borrow_mut().replace(name.to_owned()))))
+}
+
+/// The feature reported before a [`feature_scope`], back when the scope ends, even when the
+/// feature's build panics.
+#[must_use = "the feature is reported only while the scope lives"]
+pub struct FeatureScope(Option<Option<String>>);
+
+impl Drop for FeatureScope {
+    fn drop(&mut self) {
+        if let Some(before) = self.0.take() {
+            FEATURE.with(|f| *f.borrow_mut() = before);
+        }
     }
 }
 
@@ -265,6 +548,14 @@ pub fn fallbacks() -> Vec<(String, u64)> {
     FALLBACKS.lock().unwrap_or_else(PoisonError::into_inner).iter().map(|(k, &n)| (k.clone(), n)).collect()
 }
 
+/// Held by every test in this crate that reads or installs the program's route: the route is the
+/// process's, and tests run side by side on other threads.
+#[cfg(test)]
+pub(crate) fn routing() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -283,12 +574,6 @@ mod tests {
         active().map(|k| k.backend().0)
     }
 
-    /// Held by every test that reads or installs the program's route: it is the process's.
-    fn routing() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: Mutex<()> = Mutex::new(());
-        LOCK.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
     /// A scoped kernel is asked on its thread only while `with` runs, and `bypassed` asks none,
     /// both restoring the earlier state after.
     #[test]
@@ -303,6 +588,151 @@ mod tests {
             assert_eq!(active_name(), Some("probe"));
         });
         assert_eq!(active_name(), None);
+    }
+
+    /// The program switches to an offered kernel and back to solidcore while it runs: each
+    /// operation is then asked of that kernel first, or of none. A kernel it was not offered is
+    /// refused and changes nothing.
+    #[test]
+    fn the_program_switches_between_solidcore_and_an_offered_kernel() {
+        let _routing = routing();
+        offer(vec![Arc::new(Named("alt"))]);
+        assert_eq!(offered(), ["alt"]);
+        let asked = || active_for("fillet").map(|k| k.backend().0);
+        switch(Some("alt")).unwrap();
+        assert_eq!((first().as_deref(), asked()), (Some("alt"), Some("alt")));
+        assert!(switch(Some("missing")).unwrap_err().contains("no kernel missing"));
+        assert_eq!(asked(), Some("alt"), "a refused switch changes nothing");
+        switch(Some(" solidcore ")).unwrap();
+        assert_eq!((first(), asked()), (None, None));
+        switch(Some("alt")).unwrap();
+        switch(None).unwrap();
+        assert_eq!((first(), asked()), (None, None));
+        assert!(route().is_all_solidcore());
+        offer(Vec::new());
+    }
+
+    /// An empty Kernel preference goes back to the kernel the program started with: the first
+    /// switch keeps the start-up kernels and route, and switching back to them says it did once.
+    #[test]
+    fn the_program_switches_back_to_the_kernel_it_started_with() {
+        let _routing = routing();
+        *START.write().unwrap() = None;
+        assert!(!switch_to_start(), "no switch made: nothing to go back to");
+        install(vec![Arc::new(Named("start"))], Route::first(Some("start")));
+        offer(vec![Arc::new(Named("alt"))]);
+        let asked = || active_for("fillet").map(|k| k.backend().0);
+        switch(Some("alt")).unwrap();
+        switch(Some("solidcore")).unwrap();
+        assert_eq!(asked(), None);
+        assert!(switch_to_start());
+        assert_eq!((first().as_deref(), asked()), (Some("start"), Some("start")));
+        assert!(!switch_to_start(), "already there");
+        offer(Vec::new());
+        install(Vec::new(), Route::default());
+        *START.write().unwrap() = None;
+    }
+
+    /// What this thread's kernel choice answers: who is asked for a fillet, the route's first, the
+    /// kernel a report names, and whether solidcore may answer instead.
+    fn chosen() -> (Option<&'static str>, Option<String>, Option<&'static str>, Fallback) {
+        (active_for("fillet").map(|k| k.backend().0), first(), registered().map(|k| k.backend().0), fallback())
+    }
+
+    /// Work on one kernel asks that kernel alone, whatever the program's route: for every
+    /// operation, with no solidcore in its place. Work on solidcore asks no other. The program's
+    /// own choice stands outside it, also after a panic.
+    #[test]
+    fn work_runs_on_its_own_kernel_whatever_the_programs_route() {
+        let _routing = routing();
+        let (route_of_program, _) = Route::parse("*=alt,boolean=solidcore");
+        install(vec![Arc::new(Named("alt"))], route_of_program.clone());
+        let program = (Some("alt"), Some("alt".to_owned()), Some("alt"), Fallback::Solidcore);
+        assert_eq!(chosen(), program);
+        let probe = WorkKernel::only(Arc::new(Named("probe")));
+        probe.run(|| {
+            assert_eq!(chosen(), (Some("probe"), Some("probe".to_owned()), Some("probe"), Fallback::Refuse));
+            assert_eq!(active_for("boolean").map(|k| k.backend().0), Some("probe"), "the program's pin is not the work's");
+            assert!(asks(BackendId("probe")) && !asks(BackendId("alt")));
+            WorkKernel::solidcore().run(|| {
+                assert_eq!(chosen(), (None, None, None, Fallback::Refuse));
+                assert!(!asks(BackendId("probe")) && !asks(BackendId("alt")) && route().is_all_solidcore());
+            });
+            assert_eq!(chosen().0, Some("probe"), "the outer work's kernel is back");
+            bypassed(|| assert_eq!(active_name(), None, "a kernel's own work is not asked for again"));
+            with(Arc::new(Named("inner")), || assert_eq!(active_name(), Some("inner")));
+            with_fallback(Fallback::Solidcore, || assert_eq!(fallback(), Fallback::Solidcore));
+        });
+        assert_eq!(chosen(), program);
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| probe.run(|| panic!("the work failed"))));
+        assert!(failed.is_err());
+        assert_eq!((chosen(), route()), (program, route_of_program));
+        install(Vec::new(), Route::default());
+    }
+
+    /// Switching the program inside a piece of work switches the program, not the work, and the
+    /// kernel to go back to is the program's.
+    #[test]
+    fn a_switch_inside_work_is_the_programs() {
+        let _routing = routing();
+        *START.write().unwrap() = None;
+        offer(vec![Arc::new(Named("alt"))]);
+        WorkKernel::only(Arc::new(Named("probe"))).run(|| {
+            switch(Some("alt")).unwrap();
+            assert_eq!(first().as_deref(), Some("probe"));
+        });
+        assert_eq!(first().as_deref(), Some("alt"));
+        assert!(switch_to_start());
+        assert_eq!(first(), None, "the program started on solidcore, not on the work's kernel");
+        offer(Vec::new());
+        *START.write().unwrap() = None;
+    }
+
+    /// What a caller set on the thread does not reach into work on one kernel: not another kernel
+    /// ([`with`]), not solidcore answering in its place ([`with_fallback`]). Both are back after.
+    /// Inside a kernel's own work ([`bypassed`]) no kernel is asked there either.
+    #[test]
+    fn work_on_one_kernel_leaves_out_what_its_caller_set() {
+        let asked = || active_for("boolean").map(|k| k.backend().0);
+        let probe = WorkKernel::only(Arc::new(Named("probe")));
+        with(Arc::new(Named("alt")), || {
+            with_fallback(Fallback::Solidcore, || {
+                probe.run(|| assert_eq!((asked(), fallback()), (Some("probe"), Fallback::Refuse)));
+                WorkKernel::solidcore().run(|| assert_eq!((asked(), fallback()), (None, Fallback::Refuse)));
+                assert_eq!((asked(), fallback()), (Some("alt"), Fallback::Solidcore));
+            });
+        });
+        bypassed(|| probe.run(|| assert_eq!(asked(), None)));
+    }
+
+    /// A kernel for work is found by name among those offered; solidcore always is.
+    #[test]
+    fn a_kernel_for_work_is_found_by_its_name() {
+        let _routing = routing();
+        offer(vec![Arc::new(Named("alt"))]);
+        assert_eq!(WorkKernel::named(" alt ").unwrap().name(), "alt");
+        assert_eq!(WorkKernel::named("solidcore").unwrap().name(), "solidcore");
+        assert!(WorkKernel::named("missing").unwrap_err().contains("no kernel missing"));
+        offer(Vec::new());
+    }
+
+    /// Everything a thread was told of kernels goes with work handed to another thread, which has
+    /// its own back after.
+    #[test]
+    fn another_thread_takes_over_the_callers_kernels() {
+        let handed = WorkKernel::only(Arc::new(Named("probe"))).run(|| {
+            let all = thread_kernels();
+            (all, bypassed(thread_kernels), with(Arc::new(Named("inner")), || with_fallback(Fallback::Solidcore, thread_kernels)))
+        });
+        let (work, own, scoped) = handed;
+        std::thread::spawn(move || {
+            assert_eq!(work.within(|| (active_name(), fallback())), (Some("probe"), Fallback::Refuse));
+            assert_eq!(own.within(active_name), None);
+            assert_eq!(scoped.within(|| (active_name(), fallback())), (Some("inner"), Fallback::Solidcore));
+            assert!(super::work().is_none() && SCOPED.with(|s| s.borrow().is_none()) && !BYPASSED.with(Cell::get));
+        })
+        .join()
+        .unwrap();
     }
 
     /// A failure solidcore refuses too takes its fallback back and is counted as that.
@@ -390,5 +820,48 @@ mod tests {
         assert_eq!(fallback(), Fallback::Solidcore);
         with_fallback(Fallback::Refuse, || assert_eq!(fallback(), Fallback::Refuse));
         assert_eq!(fallback(), Fallback::Solidcore, "the thread's policy comes back");
+    }
+
+    /// Once an op sink is set, each counted operation reaches it with the feature whose scope
+    /// is open on its thread (none outside one, the earlier one back when a scope ends) and the
+    /// router's reason when it gives one; a second sink is refused.
+    #[test]
+    fn an_op_sink_hears_each_operation_with_its_feature() {
+        type Heard = (Option<String>, Outcome, Option<String>);
+        let heard: Arc<Mutex<Vec<Heard>>> = Arc::default();
+        let into = heard.clone();
+        let sink: OpSink = Box::new(move |e: &OpEvent<'_>| {
+            if e.op.starts_with("asked::tests sink") {
+                into.lock().unwrap().push((e.feature.map(str::to_owned), e.outcome, e.reason.map(str::to_owned)));
+            }
+        });
+        // Another test may have set it in this process: then this one's checks still hold.
+        if set_op_sink(sink).is_err() {
+            return;
+        }
+        assert!(set_op_sink(Box::new(|_: &OpEvent<'_>| {})).is_err(), "one sink per program");
+        counted("asked::tests sink a", "probe", Outcome::Made);
+        {
+            let _outer = feature_scope("Fillet1");
+            counted("asked::tests sink b", "probe", Outcome::Declined);
+            {
+                let _inner = feature_scope("Shell2");
+                counted("asked::tests sink c", "probe", Outcome::NotHeld);
+            }
+            counted_with("asked::tests sink d", "probe", Outcome::Failed, Some("failed (no)"));
+        }
+        counted("asked::tests sink e", "probe", Outcome::Made);
+        let some = |f: &str| Some(f.to_owned());
+        let got = heard.lock().unwrap().clone();
+        assert_eq!(
+            got,
+            [
+                (None, Outcome::Made, None),
+                (some("Fillet1"), Outcome::Declined, None),
+                (some("Shell2"), Outcome::NotHeld, None),
+                (some("Fillet1"), Outcome::Failed, some("failed (no)")),
+                (None, Outcome::Made, None)
+            ]
+        );
     }
 }

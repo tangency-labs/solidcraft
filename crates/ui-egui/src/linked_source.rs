@@ -146,6 +146,12 @@ pub(crate) fn start_with(app: &mut SolveApp, component: u64, occurrence: Option<
 
 /// Ask where the component's design goes, then move its history there and link it.
 pub(crate) fn extract(app: &mut SolveApp, component: u64) {
+    extract_with(app, component, false);
+}
+
+/// [`extract`]; `keep` keeps the component's subcomponents here, inside the linked component (a
+/// linked subassembly).
+pub(crate) fn extract_with(app: &mut SolveApp, component: u64, keep: bool) {
     if app.file_picker_busy() || app.file_load_holds() {
         return;
     }
@@ -161,7 +167,13 @@ pub(crate) fn extract(app: &mut SolveApp, component: u64) {
         if std::path::Path::new(&path).extension().is_none() {
             path = format!("{path}.{ext}");
         }
-        if let Ok(result) = app.run("component.extract", json!({"component": component, "path": path})) {
+        let mut params = json!({"component": component, "path": &path});
+        for (option, on) in insert_design_options(keep, false) {
+            params[option] = json!(on);
+        }
+        // Picked in the file dialog: its server is the user's choice.
+        let hosts: Vec<String> = solidcraft_engine::io::vfs::network_host(&path).into_iter().collect();
+        if let Ok(result) = solidcraft_engine::io::vfs::allowing_hosts(&hosts, || app.run("component.extract", params)) {
             report(app, &result, "ui.extract_done");
             let copies: Vec<(u64, String)> = result["copies"]
                 .as_array()
@@ -194,7 +206,9 @@ pub(crate) fn save_part(app: &mut SolveApp, component: u64) {
         if std::path::Path::new(&path).extension().is_none() {
             path = format!("{path}.{ext}");
         }
-        if let Ok(result) = app.run("component.save_part", json!({"component": component, "path": path})) {
+        let hosts: Vec<String> = solidcraft_engine::io::vfs::network_host(&path).into_iter().collect();
+        let params = json!({"component": component, "path": path});
+        if let Ok(result) = solidcraft_engine::io::vfs::allowing_hosts(&hosts, || app.run("component.save_part", params)) {
             report(app, &result, "ui.save_part_file_done");
         }
     });
@@ -465,6 +479,9 @@ fn begin_read(app: &mut SolveApp, components: Vec<u64>, scope: Option<solidcraft
     // A linked design saved without the bodies of its own links reads them no further than this
     // design's folder and its own: the user allowed those two, not what the design names.
     request.options.insert("linked_bodies".into(), json!("folder"));
+    // Nobody asked for this read: a part an older version read at the wrong size, which may be
+    // scaled to correct it since, is resized by Update Links alone (#33773).
+    request.options.insert("keep_units".into(), json!(true));
     request.design.clone_from(&app.session.path);
     let _ = crate::file_load::begin_request(app, request);
 }
@@ -618,7 +635,7 @@ mod tests {
     use std::path::PathBuf;
 
     fn fixture(name: &str) -> (SolveApp, u64, u64, PathBuf, PathBuf) {
-        let folder = std::env::temp_dir().join(format!("solidcraft-relink-ui-{name}-{}", std::process::id()));
+        let folder = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-relink-ui-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
         let source = folder.join("source.solidcraft");
         let moved = folder.join("moved.solidcraft");
@@ -727,7 +744,7 @@ mod tests {
     /// flexible, and a component it gave opens the design it is changed in.
     #[test]
     fn a_linked_assemblys_menu_makes_it_flexible_and_rigid_again() {
-        let folder = std::env::temp_dir().join(format!("solidcraft-link-mode-ui-{}", std::process::id()));
+        let folder = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-link-mode-ui-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(&folder).unwrap();
         let (plate, unit) = (folder.join("plate.sc"), folder.join("unit.sc"));
@@ -788,6 +805,40 @@ mod tests {
         let open = items.iter().find(|i| i.id == "ui.openLinkedDesign").unwrap();
         assert_eq!(open.params, Some(json!({"component": linked})));
         assert!(items.iter().all(|i| i.id != "ui.editInPlace" && i.id != "component.link_mode"));
+        // The plate has a file of its own, which the unit links: a second row opens that one,
+        // also in the menus of the plate's body, its face and its edge in the 3D view (#26482, #33740).
+        let own_file = |app: &SolveApp, target: Target| context_menu::entries(app, &target).into_iter().find(|i| i.id == "ui.openComponentDesign");
+        let row = own_file(&app, Target::Component { id: kept }).unwrap();
+        assert_eq!((row.label.as_str(), &row.params), ("Open This Component's Design", &Some(json!({"component": kept}))));
+        assert!(own_file(&app, Target::Component { id: linked }).is_none(), "Open Linked Design opens that one");
+        let world = app.session.world_state().unwrap();
+        let body = world.bodies.iter().find(|b| app.session.doc.model_body_component(b) == kept).map(|b| b.name.clone()).unwrap();
+        let in_view = [
+            solidcraft_engine::Sel::Body { name: body.clone() },
+            solidcraft_engine::Sel::Face { body: body.clone(), index: 0, point: Default::default() },
+            solidcraft_engine::Sel::Edge { body: body.clone(), index: 0, point: Default::default() },
+        ];
+        // The rows inside the submenu `label` of a menu as it is shown.
+        let inside = |app: &SolveApp, target: &Target, label: &str| -> Vec<String> {
+            let menu = context_menu::shown(app, target);
+            menu.into_iter().find(|i| i.label == label).map(|i| i.children.into_iter().map(|row| row.id).collect()).unwrap_or_default()
+        };
+        let both = ["ui.openLinkedDesign", "ui.openComponentDesign"];
+        for picked in in_view {
+            app.session.selection = vec![picked.clone()];
+            assert_eq!(own_file(&app, Target::Viewport).map(|i| i.params), Some(row.params.clone()), "{picked:?}");
+            let modify = inside(&app, &Target::Viewport, "Modify");
+            assert!(both.iter().all(|id| modify.iter().any(|row| row == id)), "{picked:?}: {modify:?}");
+        }
+        // A placement picked in the 3D view has the two alone in its Modify submenu.
+        let path = app.session.doc.first_path(kept);
+        app.session.selection = vec![solidcraft_engine::Sel::Occurrence { path }];
+        assert_eq!(inside(&app, &Target::Viewport, "Modify"), both);
+        app.session.selection.clear();
+        // The component's own menu keeps Open Linked Design in the list, the other in Component.
+        let menu = context_menu::shown(&app, &Target::Component { id: kept });
+        assert!(menu.iter().any(|i| i.id == both[0]) && menu.iter().all(|i| i.id != both[1]));
+        assert!(inside(&app, &Target::Component { id: kept }, "Component").iter().any(|row| row == both[1]));
         assert!(!items.iter().find(|i| i.id == "ui.moveOccurrence").unwrap().enabled, "held where the unit's design has it");
         // A link that keeps the design in one component offers to keep its components.
         app.run("component.link_mode", json!({"component": linked, "structure": false})).unwrap();
@@ -801,7 +852,7 @@ mod tests {
     /// keeps what the design has, so the offer is not made again.
     #[test]
     fn keep_its_components_is_offered_whatever_the_link_holds() {
-        let folder = std::env::temp_dir().join(format!("solidcraft-keep-components-ui-{}", std::process::id()));
+        let folder = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-keep-components-ui-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(&folder).unwrap();
         let (plate, unit) = (folder.join("plate.sc"), folder.join("unit.sc"));
@@ -1016,7 +1067,7 @@ mod tests {
 
     #[test]
     fn extract_menu_asks_where_to_save_and_links_the_component_there() {
-        let folder = std::env::temp_dir().join(format!("solidcraft-extract-ui-{}", std::process::id()));
+        let folder = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-extract-ui-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
         let mut app = SolveApp::new(Session::default(), Default::default());
         let made = app.run("component.create", json!({"name": "Bracket", "grounded": false})).unwrap();
@@ -1058,9 +1109,52 @@ mod tests {
         let _ = std::fs::remove_dir_all(folder);
     }
 
+    /// #37056: A is a 40 x 40 x 10 box from z = 30, and B is extruded from a 10 x 10 rectangle
+    /// on XY up to A's underside, so B reads A's history. Extract to File on A is off, saying
+    /// what the command says, once the check beside the window has answered. With B a box of a
+    /// given height instead, it stays on.
+    #[test]
+    fn extract_menu_is_off_when_a_later_feature_depends_on_the_component() {
+        for (extent, why) in [(json!({"to": [0, 0, 30]}), Some("Extrude2 depends on the history of A")), (json!({"distance": 30}), None)] {
+            let mut app = SolveApp::new(Session::default(), Default::default());
+            let a = app.run("component.create", json!({"name": "A"})).unwrap()["component"].as_u64().unwrap();
+            app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+            app.run("sketch.rectangle.two_point", json!({"p0": [-20, -20], "p1": [20, 20]})).unwrap();
+            app.run("sketch.finish", json!({})).unwrap();
+            app.run("solid.extrude", json!({"distance": 10, "start_offset": 30, "operation": "new"})).unwrap();
+            app.run("component.activate", json!({"component": 0})).unwrap();
+            app.run("component.create", json!({"name": "B"})).unwrap();
+            app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+            app.run("sketch.rectangle.two_point", json!({"p0": [-5, -5], "p1": [5, 5]})).unwrap();
+            app.run("sketch.finish", json!({})).unwrap();
+            let mut extrude = extent;
+            extrude["operation"] = json!("new");
+            app.run("solid.extrude", extrude).unwrap();
+            let before = app.session.revision;
+            let target = Target::Component { id: a };
+            let find = |app: &SolveApp| context_menu::entries(app, &target).into_iter().find(|i| i.id == "ui.extractComponent").unwrap();
+            // Building the entry runs no full check: it is on until the menu's own has answered.
+            assert!(find(&app).enabled);
+            app.menu.target = target.clone();
+            app.viewport.context_menu = Some(egui::Pos2::ZERO);
+            let ctx = egui::Context::default();
+            context_menu::refresh_extract_trial(&mut app, &ctx);
+            while app.menu.extract_trial.busy() {
+                std::thread::yield_now();
+                context_menu::refresh_extract_trial(&mut app, &ctx);
+            }
+            let item = find(&app);
+            assert_eq!(item.enabled, why.is_none());
+            assert_eq!(item.tip.as_deref(), why);
+            // Asking changes nothing.
+            assert_eq!(app.session.revision, before);
+            assert!(!app.session.doc.links.contains_key(&a));
+        }
+    }
+
     #[test]
     fn extract_offers_to_link_identical_copies() {
-        let folder = std::env::temp_dir().join(format!("solidcraft-extract-copies-ui-{}", std::process::id()));
+        let folder = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-extract-copies-ui-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
         let mut app = SolveApp::new(Session::default(), Default::default());
         let made = app.run("component.create", json!({"name": "Bracket"})).unwrap();
@@ -1089,9 +1183,41 @@ mod tests {
         let _ = std::fs::remove_dir_all(folder);
     }
 
+    /// #30404: a component with a component inside it can also be extracted with that one kept in
+    /// this design. One without components has no such entry.
+    #[test]
+    fn extract_menu_offers_to_keep_the_components_of_a_component_that_has_some() {
+        let folder = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-extract-keep-ui-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut app = SolveApp::new(Session::default(), Default::default());
+        let outer = app.run("component.create", json!({"name": "Bracket"})).unwrap()["component"].as_u64().unwrap();
+        app.run("solid.box", json!({"length": 10, "width": 20, "height": 30})).unwrap();
+        let find =
+            |app: &SolveApp, id: u64| context_menu::entries(app, &Target::Component { id }).into_iter().find(|i| i.id == "ui.extractComponentKeep");
+        assert!(find(&app, outer).is_none(), "no components inside it");
+        let inner = app.run("component.create", json!({"name": "Pin", "parent": outer})).unwrap()["component"].as_u64().unwrap();
+        app.run("solid.box", json!({"length": 5, "width": 5, "height": 5})).unwrap();
+        app.run("component.activate", json!({"component": 0})).unwrap();
+        assert!(find(&app, inner).is_none());
+        let item = find(&app, outer).unwrap();
+        assert!(item.enabled, "{:?}", item.tip);
+        let chosen = folder.join("bracket.sc").to_string_lossy().into_owned();
+        app.services.pick_save = Some(Box::new(move |_, _| {
+            let result = Some(chosen.clone());
+            Box::pin(async move { result })
+        }));
+        context_menu::run_item(&mut app, &item, egui::Pos2::ZERO);
+        crate::file_picker::tick(&mut app, &egui::Context::default());
+        assert!(app.session.doc.links[&outer].tree.as_ref().is_some_and(|tree| tree.components.len() == 1));
+        assert!(app.session.doc.components.iter().any(|c| c.name == "Pin" && app.session.doc.component_within(c.id, outer)));
+        assert!(app.status.as_ref().is_some_and(|(s, _, error)| s.contains("its own design") && !error), "{:?}", app.status);
+        assert!(find(&app, outer).is_none(), "linked already");
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
     #[test]
     fn changed_linked_designs_update_the_assembly_when_its_tab_returns() {
-        let folder = std::env::temp_dir().join(format!("solidcraft-changed-link-ui-{}", std::process::id()));
+        let folder = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-changed-link-ui-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
         let file = folder.join("plate.solidcraft");
         let mut part = solidcraft_engine_app::session();
@@ -1161,7 +1287,7 @@ mod tests {
     /// second tab to step away to; the helpers save a part, settle the background work and
     /// measure the assembly.
     fn two_links(name: &str) -> (SolveApp, std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
-        let folder = std::env::temp_dir().join(format!("solidcraft-two-links-{name}-{}", std::process::id()));
+        let folder = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-two-links-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(&folder).unwrap();
         let (plate, cube) = (folder.join("plate.solidcraft"), folder.join("cube.solidcraft"));
@@ -1336,7 +1462,7 @@ mod tests {
     /// Links, so a received design can't copy another of the user's designs into itself.
     #[test]
     fn opening_a_design_reads_unasked_only_links_inside_its_folder() {
-        let folder = std::env::temp_dir().join(format!("solidcraft-links-outside-{}", std::process::id()));
+        let folder = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-links-outside-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(folder.join("received")).unwrap();
         let outside = folder.join("housing.solidcraft");
@@ -1378,7 +1504,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn resolves_like_the_reader_for_relative_links() {
-        let top = std::env::temp_dir().join(format!("solidcraft-links-reader-{}", std::process::id()));
+        let top = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-links-reader-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&top);
         let real = top.join("a").join("r");
         std::fs::create_dir_all(real.join("sub")).unwrap();
@@ -1423,7 +1549,7 @@ mod tests {
     /// A received design in `<root>/received` linking `<root>/parts/housing.solidcraft`, whose file
     /// changed after the design last read it (6000 mm³ when read, 6250 now).
     fn outside_link(name: &str) -> (std::path::PathBuf, std::path::PathBuf, String) {
-        let root = std::env::temp_dir().join(format!("solidcraft-link-folders-{name}-{}", std::process::id()));
+        let root = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-link-folders-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("received")).unwrap();
         std::fs::create_dir_all(root.join("parts")).unwrap();
@@ -1490,7 +1616,7 @@ mod tests {
     /// no bodies until Load reads its file, which is the same question a changed file asks.
     #[test]
     fn a_design_saved_without_linked_bodies_asks_before_it_reads_a_link_in_another_folder() {
-        let root = std::env::temp_dir().join(format!("solidcraft-link-folders-left-out-{}", std::process::id()));
+        let root = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-link-folders-left-out-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("received")).unwrap();
         std::fs::create_dir_all(root.join("parts")).unwrap();
@@ -1521,7 +1647,7 @@ mod tests {
     /// another folder that the autosaved copy has no bodies of is not read until Load.
     #[test]
     fn recovering_a_design_saved_without_linked_bodies_asks_before_it_reads_a_link_in_another_folder() {
-        let root = std::env::temp_dir().join(format!("solidcraft-link-folders-left-out-recover-{}", std::process::id()));
+        let root = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-link-folders-left-out-recover-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("received")).unwrap();
         std::fs::create_dir_all(root.join("parts")).unwrap();
@@ -1721,7 +1847,7 @@ mod tests {
     /// made a link to a folder outside them, where its part changed (`a/b` → `elsewhere`).
     #[cfg(unix)]
     fn design_whose_link_moved_outside(name: &str) -> (std::path::PathBuf, std::path::PathBuf, solidcraft_engine::io::vfs::PathScope) {
-        let root = std::env::temp_dir().join(format!("solidcraft-links-scope-{name}-{}", std::process::id()));
+        let root = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-links-scope-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("a").join("b")).unwrap();
         let part = root.join("a").join("b").join("part.solidcraft");
@@ -1796,12 +1922,47 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// The same for a design such a model recovers behind the one in front ("follow tabs" off, over
+    /// unsaved work): shown later, it reads its links within the model's folders.
+    #[cfg(unix)]
+    #[test]
+    fn links_of_a_design_recovered_behind_stay_within_the_models_folders() {
+        for app_only in [true, false] {
+            let (root, case, scope) = design_whose_link_moved_outside(&format!("behind-{app_only}"));
+            let recovery = root.join("a").join("recovery");
+            let mut lost = solidcraft_engine_app::session();
+            solidcraft_engine::io::vfs::scoped(Some(scope.clone()), || lost.execute("doc.open", &json!({"path": case}))).unwrap();
+            lost.execute("parameters.change", &json!({"name": "changed", "expression": "1", "unit": ""})).unwrap();
+            let mut saver = solidcraft_engine::recovery::Autosaver::new(&recovery, std::time::Duration::ZERO).unwrap();
+            assert!(saver.save(&lost).unwrap());
+            drop(saver);
+            let id = solidcraft_engine::recovery::orphans(&recovery).pop().unwrap().id;
+            let mut app = SolveApp::new(solidcraft_engine_app::session(), Default::default());
+            app.run("solid.box", json!({"length": 1, "width": 1, "height": 1})).unwrap();
+            app.preferences.agent_follow_opened_tabs = false;
+            app.agent_chat.following_document = true;
+            app.docs.app_only_caller = app_only;
+            let recover = json!({"dir": recovery, "id": id});
+            let reply = solidcraft_engine::io::vfs::scoped(Some(scope), || crate::documents::run_beside(&mut app, "doc.recover", recover));
+            app.agent_chat.following_document = false;
+            app.docs.app_only_caller = false;
+            assert!(reply.as_ref().is_ok_and(|r| r["kept_open"].is_object()), "{reply:?}");
+            assert_eq!((app.docs.count(), app.docs.active), (2, 0), "it opened behind");
+            crate::documents::switch(&mut app, 1);
+            settle(&mut app);
+            assert_eq!(app.docs.link_scope.is_some(), app_only, "only such a model's folders stay with it");
+            let read = if app_only { 6000.0 } else { 6250.0 };
+            assert!((volume(&app) - read).abs() < 1e-6, "app only: {app_only}: {}", volume(&app));
+            let _ = std::fs::remove_dir_all(root);
+        }
+    }
+
     /// A link a plugin inserted is read by itself later within the folders that plugin could read:
     /// once its file resolves outside them, the design the user opened leaves it as it was.
     #[cfg(unix)]
     #[test]
     fn links_a_plugin_inserted_are_read_within_its_folders() {
-        let root = std::env::temp_dir().join(format!("solidcraft-links-plugin-scope-{}", std::process::id()));
+        let root = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-links-plugin-scope-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("a").join("b")).unwrap();
         let part = root.join("a").join("b").join("part.solidcraft");
@@ -1963,7 +2124,7 @@ mod tests {
     /// design, which has no folder).
     #[test]
     fn a_saved_designs_step_link_outside_its_folder_asks_on_tab_return_and_reads_nothing() {
-        let root = std::env::temp_dir().join(format!("solidcraft-step-link-folders-{}", std::process::id()));
+        let root = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-step-link-folders-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("received")).unwrap();
         std::fs::create_dir_all(root.join("parts")).unwrap();
@@ -1998,7 +2159,7 @@ mod tests {
 
     #[test]
     fn a_link_read_by_an_importer_plugin_waits_for_update_links_on_tab_return() {
-        let folder = std::env::temp_dir().join(format!("solidcraft-importer-links-ui-{}", std::process::id()));
+        let folder = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-importer-links-ui-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
         let source = folder.join("bracket.step");
         let export = |length| {
@@ -2045,7 +2206,7 @@ mod tests {
                 }
             }
         };
-        let folder = std::env::temp_dir().join(format!("solidcraft-step-links-ui-{}", std::process::id()));
+        let folder = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-step-links-ui-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
         let source = folder.join("bracket.step");
         let export = |length| {
@@ -2149,7 +2310,7 @@ mod tests {
     /// open or `document.activate`, so it stays clean and closes cleanly via `document.close` (#30071).
     #[test]
     fn a_read_only_design_never_updates_changed_links_on_open_or_activate_and_closes_cleanly() {
-        let root = std::env::temp_dir().join(format!("solidcraft-links-ro-{}", std::process::id()));
+        let root = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-links-ro-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let part = root.join("part.solidcraft");
@@ -2194,7 +2355,7 @@ mod tests {
     /// before switching to it, so `update_changed` does not fire and dirty the tab (#30071).
     #[test]
     fn reusing_a_clean_open_tab_as_read_only_does_not_auto_update_changed_links() {
-        let root = std::env::temp_dir().join(format!("solidcraft-links-ro-reuse-{}", std::process::id()));
+        let root = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-links-ro-reuse-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let part = root.join("part.solidcraft");

@@ -9,6 +9,7 @@ use serde_json::json;
 use crate::context_menu::{self, Target};
 use crate::scenario::Harness;
 use crate::test_support::click;
+use solidcraft_engine::doc::ids::ObjectId;
 use solidcraft_engine::doc::weld_symbol_place::{Resolved, weld_tie};
 use solidcraft_engine::kernel::Body;
 
@@ -20,7 +21,7 @@ fn joint_shapes(h: &Harness) -> Vec<egui::Shape> {
     let proj = crate::viewport::Proj { cam, vp: cam.view_proj(4.0 / 3.0, 100.0), rect, bounds: None };
     let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
         let painter = ui.painter().clone();
-        crate::dialogs_assembly::joint_glyphs(&h.app, &painter, &proj);
+        crate::dialogs_assembly::joint_glyphs(&h.app, &painter, &proj, &crate::dialogs_assembly::world_frames(&h.app.session));
     });
     out.textures_delta.clear();
     out.shapes.into_iter().map(|clipped| clipped.shape).collect()
@@ -212,7 +213,18 @@ fn drivable_joints_exclude_rigid_suppressed_self_and_zero_dof_pairs() {
         j.limits = vec![Some((-1.0, 1.0)); limits];
         j
     };
-    let link = |a: u64, b: u64| MotionLink { a, ia: 0, b, ib: 0, ratio: 1.0, offset: 0.0, coupling: None, lift: Vec::new(), carried_cam: false };
+    let link = |a: u64, b: u64| MotionLink {
+        a,
+        ia: 0,
+        b,
+        ib: 0,
+        ratio: 1.0,
+        offset: 0.0,
+        coupling: None,
+        lift: Vec::new(),
+        carried_cam: false,
+        offset_expr: None,
+    };
     let pair = (ground.min(part), ground.max(part));
     let other_pair = (part.min(other), part.max(other));
     let dof = BTreeMap::from([(ground, 0), (part, 1), (other, 2)]);
@@ -350,6 +362,79 @@ fn eyes_hide_and_show_joints_and_the_folder_keeps_their_state() {
     assert!(!h.app.session.folder_hidden("c0/joints"));
 }
 
+/// The Cable routes folder: a row per saved route with an eye that hides its centreline, and
+/// the folder's own eye that hides them all and keeps each route's.
+#[test]
+fn eyes_hide_and_show_cable_routes_and_the_folder_keeps_their_state() {
+    let mut h = harness();
+    for (name, x) in [("Lead", 10), ("Spare", 20)] {
+        h.app
+            .run(
+                "route.create",
+                json!({"name": name, "anchors": [{"occurrence": "A:1", "point": [x, 10, 10]}, {"occurrence": "B:1", "point": [x + 30, 10, 10]}]}),
+            )
+            .unwrap();
+    }
+    h.frames(3);
+    let shown = |h: &Harness| h.app.session.shown_routes().into_iter().map(|(n, _)| n).collect::<Vec<_>>();
+    assert_eq!(shown(&h), ["Lead", "Spare"], "every route draws by default");
+    click(&mut h, "eye:Lead");
+    assert_eq!(shown(&h), ["Spare"], "a hidden route isn't drawn");
+    assert!(crate::scenario::handle_at("row:Lead").is_some(), "a hidden route stays listed");
+    click(&mut h, "eye:Cable routes");
+    assert!(shown(&h).is_empty());
+    assert!(h.app.session.folder_hidden("c0/routes"));
+    click(&mut h, "eye:Cable routes");
+    assert_eq!(shown(&h), ["Spare"], "the folder shown again, Lead stays hidden");
+    // With only a route hidden the view's menu offers Show All, and a swap turns the routes round.
+    let show_all = |h: &Harness| {
+        let menu = context_menu::items(&h.app, &Target::Viewport);
+        menu.into_iter().find(|i| i.id == "ui.showAll").expect("Show All").enabled
+    };
+    assert!(show_all(&h), "Show All brings back a hidden route");
+    h.app.run("browser.swap_visibility", json!({})).unwrap();
+    assert_eq!(shown(&h), ["Lead"], "the hidden route shows and the shown one is hidden");
+    h.app.run("browser.swap_visibility", json!({})).unwrap();
+    assert_eq!(shown(&h), ["Spare"], "swapped back");
+    h.app.run("browser.show_all", json!({})).unwrap();
+    assert_eq!(shown(&h), ["Lead", "Spare"]);
+    assert!(!show_all(&h), "nothing is hidden any more");
+    click(&mut h, "eye:Lead");
+    assert_eq!(shown(&h), ["Spare"]);
+    click(&mut h, "eye:Lead");
+    assert_eq!(shown(&h), ["Lead", "Spare"]);
+}
+
+/// #31863: dimming alone cannot distinguish a suppressed joint when every row is dim.
+#[test]
+fn hidden_joints_folder_explains_placement_eyes_and_keeps_suppression_visible() {
+    let mut h = harness();
+    h.ctx.global_style_mut(|style| style.interaction.tooltip_delay = 0.0);
+    let b = occurrence(&h, "B:1");
+    h.app.tree.expanded.insert(format!("o:{b}/joints"));
+    h.app.run("joint.edit", json!({"joint":"Hinge","suppressed":true})).unwrap();
+    h.settle();
+    click(&mut h, "eye:Joints");
+    assert!(drawn(&h).is_empty());
+    h.step(&json!({"move":{"handle":"eye:Hinge"}})).unwrap();
+    h.frames(6);
+    let mut labels = Vec::new();
+    for clipped in &h.shapes {
+        crate::test_support::each_shape(&clipped.shape, &mut |shape| {
+            if let egui::Shape::Text(text) = shape {
+                labels.push(text.galley.job.text.clone());
+            }
+        });
+    }
+    assert!(labels.iter().any(|s| s.contains("Hidden by the folder Joints")), "{labels:?}");
+    assert_eq!(labels.iter().filter(|s| *s == "Suppressed").count(), 2, "root and placement rows, only for Hinge");
+    click(&mut h, "eye:Hinge");
+    assert!(!h.app.session.joint_visible(id(&h, "Hinge")));
+    assert!(h.app.session.folder_hidden("c0/joints"));
+    click(&mut h, "eye:Joints");
+    assert_eq!(drawn(&h), [(id(&h, "Glue"), false)]);
+}
+
 #[test]
 fn a_hidden_joint_still_drives_and_shows_while_picked() {
     let mut h = harness();
@@ -373,6 +458,34 @@ fn a_hidden_joint_still_drives_and_shows_while_picked() {
     crate::viewport::select(&mut h.app, None, false, false);
     assert!(h.app.tree.picked_joints.is_empty());
     assert!(!drawn(&h).iter().any(|(j, _)| *j == hinge));
+}
+
+/// Shift-click picks the rows from the last one clicked instead of what was picked before, a joint
+/// included, so Delete can't take the joint with them. With Ctrl as well the rows are added to it.
+#[test]
+fn a_range_of_other_rows_lets_go_of_a_picked_joint_unless_it_is_added() {
+    for add in [false, true] {
+        let mut h = harness();
+        let hinge = id(&h, "Hinge");
+        click(&mut h, "row:Hinge");
+        h.step(&json!({"click": {"handle": "row:A:1"}, "ctrl": true})).unwrap();
+        h.frames(3);
+        assert_eq!(h.app.tree.picked_joints, [hinge], "Ctrl-click adds to the joint");
+        h.step(&json!({"click": {"handle": "row:C:1"}, "shift": true, "ctrl": add})).unwrap();
+        h.frames(3);
+        let picked: Vec<u64> = h
+            .app
+            .session
+            .selection
+            .iter()
+            .filter_map(|sel| match sel {
+                solidcraft_engine::Sel::Occurrence { path } => path.last().copied(),
+                _ => None,
+            })
+            .collect();
+        assert!(["A:1", "B:1", "C:1"].iter().all(|name| picked.contains(&occurrence(&h, name))), "add={add}: {picked:?}");
+        assert_eq!(h.app.tree.picked_joints, if add { vec![hinge] } else { Vec::new() }, "add={add}");
+    }
 }
 
 #[test]
@@ -420,6 +533,98 @@ fn the_menu_and_the_v_key_hide_and_show_picked_joints() {
     assert!(h.app.session.joint_visible(hinge) && h.app.session.joint_visible(glue));
 }
 
+/// #32824: even a design with no joints has a row for each named joint origin.
+#[test]
+fn joint_origin_browser_eyes_selection_delete_and_undo() {
+    use crate::dialogs_assembly::origin_drawn;
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.ui.show_browser = true;
+    h.app.run("solid.box", json!({"length":20,"width":20,"height":10,"body_name":"Plate"})).unwrap();
+    h.app.run("joint.origin", json!({"face":[10,10,10]})).unwrap();
+    h.app.run("joint.origin", json!({"face":[10,10,0],"name":"Base"})).unwrap();
+    h.frames(3);
+    let name = "Joint Origin1";
+    assert!(origin_drawn(&h.app.session, name));
+    click(&mut h, "eye:Joint Origin1");
+    assert!(!origin_drawn(&h.app.session, name));
+    assert!(origin_drawn(&h.app.session, "Base"));
+    click(&mut h, "eye:Joints");
+    assert!(!origin_drawn(&h.app.session, "Base"));
+    click(&mut h, "eye:Joints");
+    assert!(origin_drawn(&h.app.session, "Base"));
+    assert!(!origin_drawn(&h.app.session, name), "the folder keeps each eye's state");
+
+    h.app.run("select.set", json!({"items":[{"type":"body","name":"Plate"}]})).unwrap();
+    click(&mut h, "row:Joint Origin1");
+    assert_eq!(h.app.session.selection, [solidcraft_engine::Sel::JointOrigin { name: name.into() }]);
+    h.step(&json!({"key":"V"})).unwrap();
+    assert!(origin_drawn(&h.app.session, name));
+    h.step(&json!({"key":"Delete"})).unwrap();
+    h.frames(3);
+    assert!(crate::scenario::handle_at("row:Joint Origin1").is_none());
+    assert!(h.app.session.model.state().body("Plate").is_some(), "the body selected before the row was clicked is not deleted");
+    assert!(origin_drawn(&h.app.session, "Base"));
+    assert_eq!(h.app.session.doc.assembly.origins.len(), 1);
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.frames(3);
+    assert!(crate::scenario::handle_at("row:Joint Origin1").is_some());
+    assert!(origin_drawn(&h.app.session, name));
+}
+
+#[test]
+fn joint_origin_browser_menu_leaves_a_joint_of_the_same_name_alone() {
+    let mut h = harness();
+    let hinge = id(&h, "Hinge");
+    h.app.run("joint.origin", json!({"name":"Hinge","occurrence":"A:1","face":[10,10,10]})).unwrap();
+    let target = Target::JointOrigin { name: "Hinge".into() };
+    for action in ["browser.visibility", "ui.delete"] {
+        let items = context_menu::items(&h.app, &target);
+        let item = items.iter().find(|i| i.id == action).unwrap();
+        context_menu::run_item(&mut h.app, item, pos2(0.0, 0.0));
+        if action == "browser.visibility" {
+            assert!(!h.app.session.joint_origin_visible("Hinge"));
+        }
+        assert!(h.app.session.joint_visible(hinge));
+        assert_eq!(id(&h, "Hinge"), hinge);
+    }
+    assert!(h.app.session.doc.assembly.origins.is_empty());
+}
+
+/// The badges after each placement's name, by its label ("A:1" → ["pin"]), as drawn this frame.
+fn row_badges() -> std::collections::BTreeMap<String, Vec<String>> {
+    let mut out: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+    for (name, _) in solidcraft_ui_registry::rects("row_badge:") {
+        if let Some((badge, row)) = name.trim_start_matches("row_badge:").split_once(':') {
+            out.entry(row.to_string()).or_default().push(badge.to_string());
+        }
+    }
+    out
+}
+
+/// A placement that can still move shows the free badge where a grounded one shows its pin
+/// (#33827): the hinged part can turn, the glued one and the grounded one can't, and a part
+/// with no joint at all is free. Grounding the hinged part swaps its badge for the pin.
+#[test]
+fn a_placement_that_can_still_move_shows_the_free_badge() {
+    let mut h = harness();
+    let badges = |h: &mut Harness| {
+        h.frames(2);
+        let all = row_badges();
+        ["A:1", "B:1", "C:1", "D:1"].map(|row| all.get(row).cloned().unwrap_or_default())
+    };
+    let none: Vec<String> = Vec::new();
+    assert_eq!(badges(&mut h), [vec!["pin".to_string()], vec!["free".to_string()], none.clone(), none]);
+    assert_eq!(crate::joint_symbols::free_placements(&h.app.session).get(&occurrence(&h, "B:1")), Some(&1), "a hinge leaves one turn");
+
+    crate::test_support::grounded_boxes(&[("D", 90)], |id, p| h.app.run(id, p).unwrap());
+    assert_eq!(badges(&mut h)[3], ["free"], "a placement with no joint is free");
+    assert_eq!(crate::joint_symbols::free_placements(&h.app.session).get(&occurrence(&h, "D:1")), Some(&6));
+
+    h.app.run("occurrence.ground", json!({"occurrence": "B:1", "grounded": true})).unwrap();
+    assert_eq!(badges(&mut h)[1], ["pin"], "grounding the hinged part swaps its badge for the pin");
+}
+
 /// Each placement has a Joints folder listing the joints that attach it, beside the placement
 /// each joins it to (#9130). Its rows are the root folder's joints: a click picks, the eye
 /// hides, a double-click edits and the menu acts on the same joint.
@@ -444,8 +649,21 @@ fn each_placement_lists_the_joints_that_attach_it() {
 
     // The folders start closed: only the root's lists rows.
     let rows = |label: &str| crate::browser::drawn_rows().into_iter().filter(|r| r.0 == label).map(|r| r.1.center().y).collect::<Vec<_>>();
-    assert_eq!(rows("Joints").len(), 4, "the root's Joints folder and one per placement");
+    // A placement's folder is named after the design the joints belong to.
+    let joints_in = format!("Joints in {}", crate::documents::tab_name(&h.app, &h.app.session));
+    assert_eq!((rows("Joints").len(), rows(&joints_in).len()), (1, 3), "the root's Joints row and a folder per placement");
     assert_eq!(rows("Hinge").len(), 1);
+    // Each folder heads its tree: the root's is above the design's Origin, and a placement's
+    // closed folder is the row just above its own Origin.
+    let order: Vec<String> = crate::browser::drawn_rows().into_iter().map(|r| r.0).collect();
+    let origin = order.iter().position(|l| l == "Origin");
+    assert!(
+        origin.is_some_and(|o| order.iter().position(|l| l == "Joints").is_some_and(|j| j < o)),
+        "the root's Joints row is above Origin: {order:?}"
+    );
+    for (i, _) in order.iter().enumerate().filter(|(_, l)| **l == joints_in) {
+        assert_eq!(order.get(i + 1).map(String::as_str), Some("Origin"), "a placement's Joints folder is above its Origin: {order:?}");
+    }
 
     // Opened, B's folder lists Hinge a second time, below the root's.
     h.app.tree.expanded.insert(format!("o:{b}/joints"));
@@ -487,7 +705,265 @@ fn each_placement_lists_the_joints_that_attach_it() {
     h.frames(3);
     assert!(h.app.session.doc.assembly.joints.iter().all(|j| j.id != hinge));
     assert!(listed(&h, b).is_empty());
-    assert_eq!(rows("Joints").len(), 3, "the root's, A's and C's");
+    assert_eq!((rows("Joints").len(), rows(&joints_in).len()), (1, 2), "the root's, then A's and C's");
+}
+
+/// A subassembly lists the joints between its own parts in a Joints row of its own, and the
+/// design's Joints row lists only the design's. Each placement lists the joints of the assembly
+/// it is placed in, one level up: a joint from the design to a part inside the subassembly is the
+/// design's and attaches the subassembly's placement, not the part; the part lists S's joint.
+#[test]
+fn a_subassembly_lists_its_own_joints_apart_from_the_designs() {
+    let mut h = harness();
+    let mut run = |id: &str, p: serde_json::Value| h.app.run(id, p).unwrap();
+    run("component.activate", json!({"component": "root"}));
+    let s = run("component.create", json!({"name": "S"}));
+    let (s_component, s_occurrence) = (s["component"].as_u64().unwrap(), s["occurrence"].as_u64().unwrap());
+    run("component.create", json!({"name": "P"}));
+    run("solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [0, 40, 0]}));
+    run("component.activate", json!({"component": s_component}));
+    run("component.create", json!({"name": "Q"}));
+    run("solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [30, 40, 0]}));
+    run("component.activate", json!({"component": "root"}));
+    run(
+        "joint.create",
+        json!({"type": "slider", "name": "Slide", "a": {"occurrence": "P:1", "face": [10, 50, 10]}, "b": {"occurrence": "Q:1", "face": [40, 50, 0]}}),
+    );
+    run(
+        "joint.create",
+        json!({"type": "rigid", "name": "Bolt", "a": {"occurrence": "C:1", "face": [70, 20, 5]}, "b": {"occurrence": "P:1", "face": [10, 40, 5]}}),
+    );
+    h.frames(3);
+
+    let doc = h.app.session.doc.clone();
+    let p = occurrence(&h, "P:1");
+    assert_eq!(doc.occurrences.iter().find(|o| o.id == p).map(|o| o.parent), Some(s_component), "P is inside S");
+    for joint in ["Hinge", "Glue", "Bolt"] {
+        assert!(crate::dialogs_assembly::design_owns_joint(&doc, id(&h, joint)), "{joint} is the design's");
+    }
+    assert!(!crate::dialogs_assembly::design_owns_joint(&doc, id(&h, "Slide")), "Slide is S's");
+    let named = |list: Vec<crate::dialogs_assembly::PlacementJoint>| list.into_iter().map(|j| (j.name, j.other)).collect::<Vec<_>>();
+    let pair = |name: &str, other: &str| (name.to_string(), other.to_string());
+    // S's own row names both parts each joint joins.
+    assert_eq!(named(crate::dialogs_assembly::owned_joints(&doc, &[s_occurrence], s_component)), [pair("Slide", "P:1 – Q:1")]);
+    // P lists S's joint, one level up; the design's Bolt attaches S, two levels up from P.
+    assert_eq!(named(crate::dialogs_assembly::placement_joints(&doc, &[s_occurrence, p]).to_vec()), [pair("Slide", "Q:1")]);
+    assert_eq!(named(crate::dialogs_assembly::placement_joints(&doc, &[s_occurrence]).to_vec()), [pair("Bolt", "C:1")]);
+    assert_eq!(crate::dialogs_assembly::joined_names(&doc, id(&h, "Bolt")), "C:1 – S:1", "the design's row names Bolt's placements");
+    let labels: Vec<String> = crate::browser::drawn_rows().into_iter().map(|r| r.0).collect();
+    let design = format!("Joints in {}", crate::documents::tab_name(&h.app, &h.app.session));
+    assert!(labels.iter().any(|l| l == "Joints in S") && labels.contains(&design), "{labels:?}");
+
+    // The design's row lists Bolt but not Slide; S's own row, opened, lists Slide above its Origin.
+    let rows = |label: &str| crate::browser::drawn_rows().into_iter().filter(|r| r.0 == label).count();
+    assert_eq!((rows("Bolt"), rows("Slide")), (1, 0));
+    // A link to Slide (an assistant's answer) opens S and its own Joints row, even with S closed.
+    h.app.tree.expanded.remove(&format!("o:{s_occurrence}"));
+    h.app.tree.collapsed.insert(format!("o:{s_occurrence}"));
+    let slide_id = id(&h, "Slide");
+    assert_eq!(h.app.session.doc.assembly.joints.iter().find(|j| j.id == slide_id).unwrap().owner_path(&doc), [s_occurrence]);
+    crate::browser::reveal_joint(&mut h.app, slide_id);
+    h.frames(3);
+    assert_eq!(rows("Slide"), 1);
+    let order: Vec<String> = crate::browser::drawn_rows().into_iter().map(|r| r.0).collect();
+    let slide = order.iter().position(|l| l == "Slide").unwrap();
+    assert_eq!((order[slide - 1].as_str(), order[slide + 1].as_str()), ("Joints", "Origin"), "{order:?}");
+}
+
+/// #38107: a subassembly's Joints row has an eye, as the design's has: it hides the joints the
+/// subassembly owns and no other, keeps each joint's own eye, and is one undo step. The design's
+/// Joints folder still hides them all, and says so at the subassembly's eye.
+#[test]
+fn a_subassemblys_joints_row_has_an_eye_for_its_own_joints() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.ui.show_browser = true;
+    let mut run = |id: &str, p: serde_json::Value| h.app.run(id, p).unwrap();
+    let part = |run: &mut dyn FnMut(&str, serde_json::Value) -> serde_json::Value, inside: serde_json::Value, name: &str, x: i32| {
+        run("component.activate", json!({"component": inside}));
+        run("component.create", json!({"name": name}));
+        run("solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [x, 0, 0]}));
+        run("component.activate", json!({"component": "root"}));
+    };
+    let s = run("component.create", json!({"name": "S"}));
+    let (component, placed) = (s["component"].as_u64().unwrap(), s["occurrence"].as_u64().unwrap());
+    for (name, x) in [("P", 0), ("Q", 30), ("R", 60)] {
+        part(&mut run, json!(component), name, x);
+    }
+    part(&mut run, json!("root"), "Base", 90);
+    for (name, a, at, b, to) in [
+        ("Slide", "P:1", [10, 10, 10], "Q:1", [40, 10, 0]),
+        ("Pin", "P:1", [10, 0, 5], "R:1", [70, 0, 5]),
+        ("Bolt", "Base:1", [100, 20, 5], "P:1", [10, 20, 5]),
+    ] {
+        run("joint.create", json!({"type": "rigid", "name": name, "a": {"occurrence": a, "face": at}, "b": {"occurrence": b, "face": to}}));
+    }
+    let [slide, pin, bolt] = ["Slide", "Pin", "Bolt"].map(|n| id(&h, n));
+    let folder = format!("o:{placed}/joints");
+    // The same row, reached as a user does: S open, its Joints row the lower of the two.
+    crate::browser::reveal_joint(&mut h.app, slide);
+    h.frames(3);
+    let eye = |h: &Harness| {
+        let rows: Vec<_> = crate::browser::drawn_rows().into_iter().filter(|r| r.0 == "Joints").map(|r| r.1.center().y).collect();
+        assert_eq!(rows.len(), 2, "the design's Joints row and S's");
+        let at = crate::scenario::handle_at("eye:Joints").expect("the lower row has an eye");
+        assert_eq!(at.y, rows[1], "the eye is S's");
+        assert_eq!(h.app.session.doc.assembly.joints.len(), 3);
+        at
+    };
+    let shown = |h: &Harness| drawn(h).into_iter().map(|(j, _)| j).collect::<Vec<_>>();
+    assert_eq!(shown(&h), [slide, pin, bolt]);
+
+    click(&mut h, "eye:Pin");
+    let steps = h.app.session.undo.len();
+    let at = eye(&h);
+    h.step(&json!({"click": [at.x, at.y]})).unwrap();
+    h.frames(3);
+    assert!(h.app.session.folder_hidden(&folder));
+    assert_eq!(shown(&h), [bolt], "S's joints are hidden, the design's stays");
+    assert!([slide, pin, bolt].iter().all(|j| h.app.session.joint_drawn(*j) == (*j == bolt)), "the engine says the same");
+    assert!(h.app.session.joint_visible(slide) && !h.app.session.joint_visible(pin), "each joint keeps its own eye");
+    assert_eq!(h.app.session.undo.len(), steps + 1, "one undo step");
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.frames(3);
+    assert_eq!(shown(&h), [slide, bolt]);
+    h.app.run("edit.redo", json!({})).unwrap();
+    h.frames(3);
+    assert_eq!(shown(&h), [bolt]);
+    let at = eye(&h);
+    h.step(&json!({"click": [at.x, at.y]})).unwrap();
+    h.frames(3);
+    assert_eq!(shown(&h), [slide, bolt], "shown again, with Pin still off");
+
+    // A named origin on S goes with S's folder, and its row, in the design's folder, says so.
+    h.app.run("component.activate", json!({"component": component})).unwrap();
+    h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [0, 40, 0]})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    h.app.run("joint.origin", json!({"occurrence": "S:1", "face": [10, 50, 10], "name": "Tip"})).unwrap();
+    assert_eq!(h.app.session.doc.assembly.origins[0].origin.occurrence, placed, "on S itself");
+    h.frames(3);
+    let tip = |h: &Harness| (crate::dialogs_assembly::origin_drawn(&h.app.session, "Tip"), h.app.session.joint_origin_folders_shown("Tip"));
+    assert_eq!(tip(&h), (true, true));
+    h.app.run("browser.visibility", json!({"tree_folders": [folder], "visible": false})).unwrap();
+    assert_eq!(tip(&h), (false, false));
+    assert!(h.app.session.joint_origin_visible("Tip"), "its own eye stays on");
+    h.app.run("browser.visibility", json!({"tree_folders": [folder], "visible": true})).unwrap();
+
+    // The design's folder hides S's joints too, whatever S's eye says, and showing every joint
+    // brings S's folder back.
+    h.app.run("browser.visibility", json!({"tree_folders": ["c0/joints"], "visible": false})).unwrap();
+    assert!(shown(&h).is_empty() && !h.app.session.folder_hidden(&folder));
+    h.app.run("browser.visibility", json!({"tree_folders": [folder], "visible": false})).unwrap();
+    h.app.run("browser.visibility", json!({"folder": "joints", "visible": true})).unwrap();
+    assert_eq!(shown(&h), [slide, pin, bolt]);
+}
+
+/// An assembly in an assembly: each placement lists only the joints of the assembly it is placed
+/// in, one level up. XY, between X and Y inside A2 (inside A1), is A2's: X and Y list it. Bolt,
+/// from the design's C to X, is the design's: it attaches A1, and neither A2 nor X lists it.
+#[test]
+fn a_nested_subassembly_lists_joints_one_level_deep() {
+    let mut h = harness();
+    let mut run = |id: &str, p: serde_json::Value| h.app.run(id, p).unwrap();
+    run("component.activate", json!({"component": "root"}));
+    run("component.create", json!({"name": "A1"}));
+    let a2 = run("component.create", json!({"name": "A2"}));
+    let a2_component = a2["component"].as_u64().unwrap();
+    run("component.create", json!({"name": "X"}));
+    run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [100, 0, 0]}));
+    run("component.activate", json!({"component": a2_component}));
+    run("component.create", json!({"name": "Y"}));
+    run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [100, 0, 10]}));
+    run("component.activate", json!({"component": "root"}));
+    run(
+        "joint.create",
+        json!({"type": "rigid", "name": "XY", "a": {"occurrence": "X:1", "face": [105, 5, 10]}, "b": {"occurrence": "Y:1", "face": [105, 5, 10]}}),
+    );
+    run(
+        "joint.create",
+        json!({"type": "rigid", "name": "Bolt", "a": {"occurrence": "C:1", "face": [70, 20, 5]}, "b": {"occurrence": "X:1", "face": [105, 5, 0]}}),
+    );
+    h.frames(3);
+
+    let doc = h.app.session.doc.clone();
+    let (a1, a2, x, y) = (occurrence(&h, "A1:1"), occurrence(&h, "A2:1"), occurrence(&h, "X:1"), occurrence(&h, "Y:1"));
+    let names =
+        |path: &[u64]| crate::dialogs_assembly::placement_joints(&doc, path).iter().map(|j| (j.name.clone(), j.other.clone())).collect::<Vec<_>>();
+    let pair = |name: &str, other: &str| (name.to_string(), other.to_string());
+    let owned: Vec<String> = crate::dialogs_assembly::owned_joints(&doc, &[a1, a2], a2_component).into_iter().map(|j| j.name).collect();
+    assert_eq!(owned, ["XY"], "A2 owns XY");
+    assert_eq!(names(&[a1]), [pair("Bolt", "C:1")], "the design's Bolt attaches A1, placed in the design");
+    assert!(names(&[a1, a2]).is_empty(), "A2 is placed in A1, which owns no joint");
+    assert_eq!(names(&[a1, a2, x]), [pair("XY", "Y:1")], "X lists A2's joint, not the design's Bolt");
+    assert_eq!(names(&[a1, a2, y]), [pair("XY", "X:1")]);
+    assert_eq!(crate::dialogs_assembly::joined_names(&doc, id(&h, "Bolt")), "C:1 – A1:1");
+    // The top Joints row lists the design's own joints (A2's own row starts closed).
+    let rows = |label: &str| crate::browser::drawn_rows().into_iter().filter(|r| r.0 == label).count();
+    assert_eq!((rows("Hinge"), rows("XY")), (1, 0));
+
+    // Editing A2 in place, or a part inside it, the top Joints row still lists the design's joints
+    // and none of A2's (#42091). A2's own row lists XY: it opens, and so do the rows down to it.
+    let keys = [format!("o:{a1}"), format!("o:{a1}/{a2}")];
+    for (component, path) in [("A2", vec![a1, a2]), ("X", vec![a1, a2, x])] {
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        h.frames(3);
+        for key in &keys {
+            h.app.tree.expanded.remove(key);
+            h.app.tree.collapsed.insert(key.clone());
+        }
+        h.frames(3);
+        assert_eq!((rows("A2:1"), rows("XY")), (0, 0), "A1 is closed");
+        h.app.run("component.activate", json!({"component": component, "occurrence": path.last(), "path": path})).unwrap();
+        h.frames(3);
+        assert_eq!((rows("Hinge"), rows("Bolt"), rows("XY")), (1, 1, 1), "editing {component} in place");
+        let order: Vec<String> = crate::browser::drawn_rows().into_iter().map(|r| r.0).collect();
+        let at = |label: &str| order.iter().position(|l| l == label).unwrap_or_else(|| panic!("{label} in {order:?}"));
+        assert!(at("Hinge") < at("A2:1") && at("A2:1") < at("XY") && order[at("XY") - 1] == "Joints", "XY under A2 only: {order:?}");
+        // Closed by hand it stays closed while A2 is edited.
+        let own = format!("{}/own-joints", keys[1]);
+        crate::browser::toggle(&mut h.app, &own, true);
+        h.frames(3);
+        assert_eq!(rows("XY"), 0, "closed by hand");
+        crate::browser::toggle(&mut h.app, &own, true);
+        h.frames(3);
+        assert_eq!(rows("XY"), 1, "and opened again");
+        h.app.tree.expanded.remove(&own);
+    }
+    // A link to the design's Bolt (an assistant's answer) shows it in the top row, once.
+    let bolt = id(&h, "Bolt");
+    let open = crate::browser::rows_start_open(&h.app);
+    crate::browser::toggle(&mut h.app, "c0/joints", open);
+    h.frames(3);
+    assert_eq!(rows("Bolt"), 0, "the top row is closed");
+    crate::browser::reveal_joint(&mut h.app, bolt);
+    h.frames(3);
+    assert_eq!((rows("Bolt"), rows("XY")), (1, 1), "the link shows Bolt, and A2's XY stays in A2's row");
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    h.frames(3);
+    assert_eq!((rows("Hinge"), rows("XY")), (1, 0), "back in the design");
+
+    // In a group of components that is closed, the rows down to A2 show only with the group open: by
+    // editing A2 in place, and by a link to its joint.
+    let group = h.app.run("browser.group", json!({"folder": "components", "name": "Units", "items": [a1.to_string()]})).unwrap();
+    let group = format!("c0/g{}", group["group"].as_u64().unwrap());
+    let xy = id(&h, "XY");
+    for by_link in [false, true] {
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        h.frames(3);
+        for key in keys.iter().chain([&group]) {
+            h.app.tree.expanded.remove(key);
+            h.app.tree.collapsed.insert(key.clone());
+        }
+        h.frames(3);
+        assert_eq!((rows("Units"), rows("A1:1"), rows("XY")), (1, 0, 0), "the group is closed");
+        if by_link {
+            crate::browser::reveal_joint(&mut h.app, xy);
+        } else {
+            h.app.run("component.activate", json!({"component": "A2", "occurrence": a2, "path": [a1, a2]})).unwrap();
+        }
+        h.frames(3);
+        assert_eq!((rows("A2:1"), rows("XY")), (1, 1), "in the group, by a link: {by_link}");
+    }
 }
 
 /// A joint lights the faces it was picked on (#27919): each side's face on its own placement's
@@ -659,6 +1135,85 @@ mod delete {
         assert_eq!(features(&h), before);
     }
 
+    /// #38098: Shift-click picks the joints from the one clicked last to this one, either way
+    /// round, as it does for features; Ctrl+Shift adds them. The range starts from a joint in a
+    /// placement's folder too, where a joint listed twice is picked once, and Delete takes it all.
+    #[test]
+    fn shift_click_picks_a_range_of_joints() {
+        let mut h = assembly();
+        for (name, x) in [("D", 90), ("E", 120)] {
+            h.app.run("component.activate", json!({"component": "root"})).unwrap();
+            h.app.run("component.create", json!({"name": name})).unwrap();
+            h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [x, 0, 0]})).unwrap();
+            h.app.run("component.activate", json!({"component": "root"})).unwrap();
+            let b = json!({"occurrence": format!("{name}:1"), "face": [x + 10, 10, 0]});
+            let a = json!({"occurrence": "A:1", "face": [10, 10, 10]});
+            h.app.run("joint.create", json!({"type": "rigid", "name": format!("Fix {name}"), "a": a, "b": b})).unwrap();
+        }
+        h.frames(3);
+        let [hinge, glue, d, e] = ["Hinge", "Glue", "Fix D", "Fix E"].map(|n| joint(&h, n));
+        let shift = |h: &mut Harness, row: &str, ctrl: bool| {
+            h.step(&json!({"click": {"handle": row}, "shift": true, "ctrl": ctrl})).unwrap();
+            h.frames(3);
+        };
+
+        click(&mut h, "row:Hinge");
+        shift(&mut h, "row:Fix D", false);
+        assert_eq!(h.app.tree.picked_joints, [hinge, glue, d], "from the first to the third");
+        shift(&mut h, "row:Glue", false);
+        assert_eq!(h.app.tree.picked_joints, [hinge, glue], "the range starts from the same joint again");
+        click(&mut h, "row:Fix E");
+        shift(&mut h, "row:Fix D", false);
+        assert_eq!(h.app.tree.picked_joints, [d, e], "upwards, and only the new range");
+        h.step(&json!({"click": {"handle": "row:Hinge"}, "ctrl": true})).unwrap();
+        h.frames(3);
+        shift(&mut h, "row:Glue", true);
+        assert_eq!(h.app.tree.picked_joints, [d, e, hinge, glue], "Ctrl+Shift adds the range from the joint Ctrl picked");
+
+        // Shift with an arrow key takes the joints on the way, as on any row.
+        click(&mut h, "row:Glue");
+        h.step(&json!({"key": "ArrowDown", "shift": true})).unwrap();
+        h.frames(3);
+        assert_eq!(h.app.tree.picked_joints, [glue, d]);
+
+        // The range replaces a selection made since the first click, and hides and deletes as one.
+        click(&mut h, "row:Hinge");
+        h.app.run("select.set", json!({"items": [{"type": "body", "name": "Body1"}]})).unwrap();
+        h.frames(3);
+        shift(&mut h, "row:Fix D", false);
+        assert!(h.app.session.selection.is_empty(), "{:?}", h.app.session.selection);
+        assert_eq!(h.app.tree.picked_joints, [hinge, glue, d]);
+        h.step(&json!({"key": "V"})).unwrap();
+        h.frames(3);
+        assert_eq!([hinge, glue, d, e].map(|j| h.app.session.joint_visible(j)), [false, false, false, true]);
+
+        // From the design's folder down into A's own, which lists all four again: each once.
+        let a = h.app.session.doc.occurrences.iter().find(|o| o.name == "A:1").unwrap().id;
+        h.app.tree.expanded.insert(format!("o:{a}"));
+        h.app.tree.expanded.insert(format!("o:{a}/joints"));
+        h.frames(3);
+        let rows =
+            |name: &str| -> Vec<egui::Pos2> { crate::browser::drawn_rows().into_iter().filter(|r| r.0 == name).map(|r| r.1.center()).collect() };
+        // The range starts and ends at Fix D: its two rows are both in it.
+        let (from, to) = (rows("Fix D"), rows("Fix D"));
+        assert_eq!((from.len(), to.len()), (2, 2), "each joint has a row in both folders");
+        h.step(&json!({"click": [from[0].x, from[0].y]})).unwrap();
+        h.frames(3);
+        h.step(&json!({"click": [to[1].x, to[1].y], "shift": true})).unwrap();
+        h.frames(3);
+        assert_eq!(h.app.tree.picked_joints, [d, e, hinge, glue], "across the two folders");
+        click(&mut h, "row:Hinge");
+        shift(&mut h, "row:Glue", false);
+        assert_eq!(h.app.tree.picked_joints, [hinge, glue], "a range inside a placement's folder");
+
+        let before = features(&h);
+        h.step(&json!({"key": "Delete"})).unwrap();
+        assert_eq!(h.app.session.doc.assembly.joints.iter().map(|j| j.id).collect::<Vec<_>>(), [d, e]);
+        assert_eq!(features(&h), before);
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(h.app.session.doc.assembly.joints.len(), 4, "one undo step brings them back");
+    }
+
     #[test]
     fn picking_a_feature_after_a_joint_replaces_the_joint_selection() {
         for left in [false, true] {
@@ -717,6 +1272,39 @@ mod delete {
             assert!(h.app.session.doc.assembly.joints.iter().any(|j| j.id == glue));
             assert_eq!(features(&h), before);
         }
+    }
+
+    /// A joint between two parts of an imported assembly says on the status line that they are
+    /// locked together, and what to unlock, as it is made and as it is driven (#40329).
+    #[test]
+    fn a_joint_between_locked_parts_says_so_on_the_status_line() {
+        let path = std::env::temp_dir().join(format!("solidcraft-locked-joint-{}.step", std::process::id()));
+        assembly().app.run("file.export", json!({"path": path.to_string_lossy()})).unwrap();
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("file.insert_step", json!({"path": path.to_string_lossy()})).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let part = |h: &Harness, name: &str| h.app.session.doc.occurrences.iter().find(|o| o.name.starts_with(name)).unwrap().id;
+        let (a, b) = (part(&h, "A"), part(&h, "B"));
+        let told = |h: &Harness| h.app.status.as_ref().is_some_and(|s| s.0.contains("locked together") && s.0.contains("Unlock Contents"));
+        assert!(!told(&h));
+        h.app.run("joint.as_built", json!({"type": "revolute", "a": a, "b": b, "name": "Turn"})).unwrap();
+        assert!(told(&h), "{:?}", h.app.status);
+        // The place it names is there: Placement > Unlock Contents, on the menu of what holds both.
+        let holder = h.app.session.doc.occurrences.iter().find(|o| o.id == a).unwrap().parent;
+        let menu = crate::context_menu::items(&h.app, &crate::context_menu::Target::Component { id: holder });
+        let placement = menu.iter().find(|i| i.label == "Placement").unwrap();
+        assert!(placement.children.iter().any(|i| i.id == "component.unlock" && i.label == "Unlock Contents"));
+        let reply = h.app.run("joint.drive", json!({"joint": "Turn", "value": 30})).unwrap();
+        assert!(crate::dialogs_assembly::drive_stop(&reply).is_some_and(|why| why.contains("Unlock Contents")), "{reply}");
+
+        // A joint that would also have to pull the parts apart doesn't hold: an error, said once.
+        h.app.messages.clear();
+        // A's underside is 10 mm below B's, which stands on A.
+        let (a, b) = (json!({"occurrence": a, "face": [10, 10, 0]}), json!({"occurrence": b, "face": [10, 10, 10]}));
+        h.app.run("joint.create", json!({"type": "revolute", "a": a, "b": b, "name": "Pin"})).unwrap();
+        assert!(told(&h) && h.app.status.as_ref().is_some_and(|s| s.2), "{:?}", h.app.status);
+        assert_eq!(h.app.messages.iter().filter(|m| m.text.contains("locked together")).count(), 1);
     }
 
     #[test]
@@ -786,7 +1374,8 @@ mod delete {
         h.app.ui.show_browser = false;
         h.app.preferences.timeline_left = true;
         let feature = h.app.session.doc.features[0].id;
-        let group = h.app.run("timeline.group", json!({"name": "History", "features": [feature]})).unwrap()["group"].as_u64().unwrap();
+        let reply = h.app.run("timeline.group", json!({"name": "History", "features": [feature]})).unwrap();
+        let group = solidcraft_engine::doc::ids::ObjectId::from_json(&reply["group"]).unwrap();
         h.app.tree.picked_timeline_groups.push(group);
         h.frames(3);
         let before = features(&h);
@@ -823,6 +1412,152 @@ fn edit_joint_limits_opens_the_limits_and_has_its_own_id() {
         h.frames(3);
         assert!(h.app.dialog.is_some(), "{item} opens the joint's dialog");
         assert_eq!(h.widget("Angle limits").is_some(), limits, "{item}: the Limits section open");
+    }
+}
+
+fn limits_form(h: &mut Harness) -> &mut crate::dialogs_assembly::JointForm {
+    let crate::dialogs::Kind::Assembly(crate::dialogs_assembly::Asm::Joint(form)) = &mut h.app.dialog.as_mut().unwrap().kind else {
+        panic!("expected Edit Joint");
+    };
+    form
+}
+
+#[test]
+fn joint_limits_reopens_without_a_frame_gap_and_reach_preserves_the_edit() {
+    let mut h = harness();
+    h.app.start("joint.limits");
+    h.frames(4);
+    let first = limits_form(&mut h).limits_first_frame.unwrap();
+    h.app.start("joint.limits");
+    h.frames(2);
+    assert!(limits_form(&mut h).limits_first_frame.unwrap() > first);
+    h.app.start("joint.reach");
+    assert_eq!(h.app.status.as_ref().unwrap().0, tr!("ui.reach_finish_edit"));
+    let form = limits_form(&mut h);
+    let original = form.kind;
+    form.kind = crate::dialogs_assembly::TYPES.iter().position(|t| *t == "rigid").unwrap();
+    h.frames(2);
+    assert_eq!(limits_form(&mut h).limits_first_frame, None);
+    limits_form(&mut h).kind = original;
+    h.frames(2);
+    assert_eq!(limits_form(&mut h).limits_first_frame, None);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn joint_limits_chooser_keeps_the_tool_in_the_detached_window() {
+    let mut h = harness();
+    h.app.run("joint.edit", json!({"joint": "Glue", "type": "slider"})).unwrap();
+    let main = h.app.docs.views.active().id;
+    let view = crate::documents::view_duplicate(&mut h.app, main).unwrap();
+    h.app.run("tab.view.move_to_window", json!({"view": view})).unwrap();
+    let window = h.app.docs.views.window_of(view).unwrap();
+    crate::view_windows::with_strip(&mut h.app, Some(window), |app| {
+        let rows = context_menu::items(app, &Target::JointLimits);
+        context_menu::run_item(app, &rows[1], pos2(0.0, 0.0));
+        assert_eq!(app.view_windows.child_tool_owner(app.docs.current_tab()), Some(window));
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn suppressed_joints_are_still_editable_but_not_offered_for_motion() {
+    let mut h = harness();
+    let hinge = id(&h, "Hinge");
+    h.app.run("joint.edit", json!({"joint": hinge, "suppressed": true})).unwrap();
+    assert!(crate::dialogs_assembly::limit_choices(&h.app).is_empty());
+    assert!(crate::dialogs_assembly::edit_joint_limits(&h.app, hinge).is_some());
+    for command in ["joint.limits", "joint.reach"] {
+        h.app.start(command);
+        assert!(h.app.dialog.is_none());
+        assert_eq!(h.app.status.as_ref().unwrap().0, tr!("ui.joints_none_move"));
+    }
+
+    // Picking it gives Reach Point nothing to drag.
+    h.app.tree.picked_joints = vec![hinge];
+    h.app.status = None;
+    h.app.start("joint.reach");
+    assert_eq!(h.app.status.as_ref().unwrap().0, tr!("ui.joints_none_move"));
+
+    // Joint Limits opens it while it is picked, also beside a joint that moves.
+    h.app.run("joint.edit", json!({"joint": "Glue", "type": "slider"})).unwrap();
+    let glue = id(&h, "Glue");
+    for (picked, opens) in [(vec![], glue), (vec![hinge], hinge)] {
+        h.app.tree.picked_joints = picked;
+        h.app.start("joint.limits");
+        h.frames(3);
+        assert_eq!(limits_form(&mut h).editing, Some(opens));
+        crate::dialogs::cancel(&mut h.app);
+    }
+}
+
+/// #39151: Joint Limits started from the ribbon has no joint to work on. It opens the limits of the
+/// picked joint, or of the only one that moves, and otherwise lists those that move. Reach Point
+/// says to drag the part. Neither ends in the engine's "must be an id or a name".
+#[test]
+fn joint_limits_and_reach_point_work_from_the_ribbon() {
+    let mut h = harness();
+    let hinge = id(&h, "Hinge");
+    let no_error = |h: &Harness| assert!(!h.app.status.as_ref().is_some_and(|(_, _, error)| *error), "{:?}", h.app.status);
+
+    h.call("ui.resize", json!({"width": 1280, "height": 720}));
+    h.app.start("joint.limits");
+    // The scroll is animated.
+    h.frames(30);
+    assert!(h.widget("Angle limits").is_some(), "the hinge is the only joint that moves");
+    let rect = |name: &str| crate::scenario::rect_of(name).unwrap_or_else(|| panic!("{name} is drawn"));
+    let (form, limits) = (rect("dialog:body:viewport"), rect("dialog:control:Angle limits"));
+    assert!(form.contains_rect(limits), "the form opens scrolled to them: {limits:?} in {form:?}");
+    no_error(&h);
+    crate::dialogs::cancel(&mut h.app);
+
+    // The rigid joint has no limits: picked, it is not swapped for the hinge without asking.
+    h.app.tree.picked_joints = vec![id(&h, "Glue")];
+    h.app.start("joint.limits");
+    h.frames(3);
+    assert!(h.app.dialog.is_none());
+    assert_eq!(h.app.menu.target, Target::JointLimits);
+
+    h.app.run("joint.edit", json!({"joint": "Glue", "type": "slider"})).unwrap();
+    h.app.tree.picked_joints.clear();
+    h.frames(2);
+    let rows = context_menu::items(&h.app, &Target::JointLimits);
+    assert_eq!(rows.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(), ["Hinge (Revolute)", "Glue (Slider)"]);
+    h.app.start("joint.limits");
+    h.frames(3);
+    assert!(h.app.dialog.is_none(), "with two that move, the list asks which");
+    let menu = h.call("ui.menu", json!({}));
+    let items = &menu["result"]["items"];
+    assert_ne!(items[0]["id"], items[1]["id"]);
+    assert_eq!(h.call("ui.menuPick", json!({"item": items[1]["id"]}))["ok"], true);
+    let glue = id(&h, "Glue");
+    assert_eq!(limits_form(&mut h).editing, Some(glue));
+    crate::dialogs::cancel(&mut h.app);
+
+    h.app.tree.picked_joints = vec![hinge];
+    h.app.start("joint.limits");
+    h.frames(3);
+    assert!(h.widget("Angle limits").is_some(), "the picked joint opens without the list");
+    crate::dialogs::cancel(&mut h.app);
+
+    let hint = |h: &mut Harness, id: &str| {
+        h.app.status = None;
+        h.app.start(id);
+        h.frames(2);
+        no_error(h);
+        assert!(h.app.dialog.is_none(), "{id}");
+        h.app.status.clone().map(|(text, ..)| text).unwrap_or_default()
+    };
+    assert_eq!(hint(&mut h, "joint.reach"), tr!("ui.reach_by_dragging"));
+    h.app.run("assembly.drag_scope", json!({"scope": "none"})).unwrap();
+    assert_eq!(hint(&mut h, "joint.reach"), tr!("ui.reach_enable_drag"));
+    assert!(!crate::drag_scope::moves_parts(&h.app));
+    for joint in ["Hinge", "Glue"] {
+        h.app.run("joint.delete", json!({"joint": joint})).unwrap();
+    }
+    for id in ["joint.limits", "joint.reach"] {
+        assert_eq!(hint(&mut h, id), tr!("ui.joints_none_move"), "{id}");
     }
 }
 
@@ -943,11 +1678,142 @@ fn with_mate() -> Harness {
     h
 }
 
+/// A name may have one or more copy numbers. The rule (including Center) takes priority over
+/// the type of joint it is stored as. A similar name, or a name from another type, stays as typed.
+#[test]
+fn browser_names_follow_the_actual_joint_and_rule() {
+    use crate::dialogs_assembly::{TYPES, browser_joint_name, joint_look, kind_label};
+    use solidcraft_engine::doc::joints::{Constraint, JointKind};
+    crate::i18n::install();
+    let _ja = solidcraft_ui_text::scope("ja");
+    let doc = solidcraft_engine::doc::Document::default();
+    for ty in TYPES {
+        let kind = JointKind::parse(ty).unwrap();
+        let name = solidcraft_engine::cmd::automatic_joint_name(&doc, kind);
+        let label = solidcraft_ui_text::locale().label(kind_label(kind));
+        assert_ne!(label, kind_label(kind));
+        assert_eq!(browser_joint_name(&name, kind, None), Some(format!("{label}ジョイント1")));
+        assert_eq!(joint_look(kind, None).1, format!("{label}ジョイント"));
+    }
+    for (rule, name) in [
+        (Constraint::Mate, "Mate"),
+        (Constraint::Flush, "Flush"),
+        (Constraint::Distance, "Distance"),
+        (Constraint::Concentric, "Concentric"),
+        (Constraint::Insert, "Insert"),
+        (Constraint::Parallel, "Parallel"),
+        (Constraint::Perpendicular, "Perpendicular"),
+        (Constraint::Angle, "Angle"),
+        (Constraint::Tangent, "Tangent"),
+        (Constraint::PointOnAxis, "Point on axis"),
+        (Constraint::Center, "Center"),
+    ] {
+        let shown = browser_joint_name(&format!("{name}12 (2)(3)"), JointKind::Planar, Some(rule));
+        assert_eq!(shown, Some(format!("{}12 (2)(3)", crate::dialogs_constrain::label(rule))));
+    }
+    for name in ["Mate", "Mate0", "Mate01", "Mate１", "Mate 2", "Mate1(2)", "Mate1 (0)", "Mate1 (2) extra", "My Mate1", "Flush1"] {
+        assert_eq!(browser_joint_name(name, JointKind::Planar, Some(Constraint::Mate)), None, "{name}");
+    }
+    assert_eq!(browser_joint_name("Hinge", JointKind::Revolute, None), None);
+    assert_eq!(browser_joint_name("Rigid Joint1", JointKind::Revolute, None), None);
+    let _en = solidcraft_ui_text::scope("en");
+    assert_eq!(browser_joint_name("Mate1", JointKind::Planar, Some(Constraint::Mate)), None);
+}
+
+/// Changing the language changes what is painted, without renaming the joint or its automation handle.
+#[test]
+fn japanese_browser_shows_the_rule_and_joint_names_without_renaming_them() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.ui.show_browser = true;
+    crate::test_support::grounded_boxes(&[("A", 0), ("B", 30), ("C", 60)], |id, p| h.app.run(id, p).unwrap());
+    h.app
+        .run(
+            "joint.create",
+            json!({"type": "revolute", "a": {"occurrence": "A:1", "face": [10, 10, 10]}, "b": {"occurrence": "B:1", "face": [40, 10, 0]}}),
+        )
+        .unwrap();
+    h.app
+        .run(
+            "assembly.constraint.create",
+            json!({"type": "mate", "a": {"occurrence": "A:1", "face": [10, 10, 10]}, "b": {"occurrence": "C:1", "face": [70, 10, 0]}}),
+        )
+        .unwrap();
+    let mate = id(&h, "Mate1");
+    let hinge = id(&h, "Revolute Joint1");
+    let painted = |h: &Harness, label: &str| {
+        let mut found = false;
+        for clipped in &h.shapes {
+            crate::test_support::each_shape(&clipped.shape, &mut |shape| {
+                found |= matches!(shape, egui::Shape::Text(t) if t.galley.text() == label);
+            });
+        }
+        found
+    };
+    h.app.preferences.language = "ja".into();
+    let evidence = std::env::var_os("SOLIDCRAFT_BROWSER_JOINT_NAMES_EVIDENCE");
+    if evidence.is_some() {
+        // The offscreen harness normally installs bundled fonts only. Include the desktop CJK fallback.
+        crate::fonts::setup_fonts_for(&h.ctx, "ja", "");
+    }
+    h.app.preferences.browser_width = 350.0;
+    for (width, height) in [(1280, 720), (900, 600)] {
+        h.call("ui.resize", json!({"width": width, "height": height}));
+        h.frames(3);
+        h.ctx.global_style_mut(|style| style.interaction.tooltip_delay = 0.0);
+        h.step(&json!({"move":{"handle":"row:Mate1"}})).unwrap();
+        h.frames(6);
+        if let Some(dir) = &evidence {
+            h.picture().save(std::path::Path::new(dir).join(format!("browser-{width}.png"))).unwrap();
+        }
+        assert!(painted(&h, "合致1"), "missing the Mate label at {width}");
+        assert!(painted(&h, "回転ジョイント1"), "missing the Revolute label at {width}");
+        assert!(crate::scenario::handle_at("row:Mate1").is_some());
+    }
+    assert_eq!(id(&h, "Mate1"), mate);
+    assert_eq!(id(&h, "Revolute Joint1"), hinge);
+    h.app.preferences.language = "en".into();
+    h.frames(3);
+    assert!(painted(&h, "Mate1") && painted(&h, "Revolute Joint1"));
+}
+
+/// The Browser highlights the matching text in the name it paints. A number matches both
+/// spellings, so it can stay highlighted in Japanese. Wildcards have no highlighted span.
+#[test]
+fn a_joint_search_shows_the_stored_match_only_when_the_translation_lacks_it() {
+    use egui::epaint::text::ByteRangeExt;
+
+    let mut h = with_mate();
+    let mate = id(&h, "Mate1");
+    h.app.preferences.language = "ja".into();
+    for (query, label, expected) in
+        [("mAtE", "Mate1", Some("Mate")), ("1", "合致1", Some("1")), ("ing", "Hinge", Some("ing")), ("Mate*", "合致1", None), ("", "合致1", None)]
+    {
+        h.app.tree.search.show();
+        h.app.tree.search.text = query.to_owned();
+        h.frames(3);
+        let mut painted = false;
+        for clipped in &h.shapes {
+            crate::test_support::each_shape(&clipped.shape, &mut |shape| {
+                if let egui::Shape::Text(t) = shape
+                    && t.galley.text() == label
+                {
+                    let strong = t.galley.job.sections.iter().find(|s| s.format.font_id == crate::ui_kit::type_face::semibold(s.format.font_id.size));
+                    painted |= strong.map(|s| s.byte_range.slice(label)) == expected;
+                }
+            });
+        }
+        assert!(painted, "{query:?} should show {label} with {expected:?} emphasized");
+        assert_eq!(id(&h, "Mate1"), mate);
+    }
+}
+
 /// Every rule has its own icon (two of them aliases of the sketch constraints' masters) and its own
 /// tooltip; a plain joint keeps the joint icon and names its kind.
 #[test]
 fn a_constraint_row_shows_its_rule() {
     use solidcraft_engine::doc::joints::{Constraint, JointKind};
+    crate::i18n::install();
     let (icon, tip) = crate::dialogs_assembly::joint_look(JointKind::Planar, Some(Constraint::Mate));
     assert_eq!(icon, "constraint_mate");
     assert_eq!(tip, tr!("constrain.row_tip", rule = crate::dialogs_constrain::label(Constraint::Mate)));
@@ -1079,6 +1945,35 @@ fn a_joint_in_error_is_marked_in_the_browser_and_the_history() {
     h.frames(3);
     assert!(h.app.session.joint_issues().is_empty(), "{:?}", h.app.session.joint_issues());
     assert!(crate::scenario::handles("status:error:").is_empty(), "every mark goes: {:?}", crate::scenario::handles("status:"));
+}
+
+/// #31221: an annotation plane on XY offset by `1 - w` in an inch design (`w` at 0.2 in) is drawn
+/// where the features would put that plane, 0.8 in (20.32 mm) up, not at the millimetre reading
+/// (-4.08 mm).
+#[test]
+fn an_annotation_plane_offset_beside_a_parameter_is_drawn_in_the_designs_unit() {
+    use solidcraft_engine::doc::annotations::{AnnotationPlane, PlaneSource};
+    let mut h = Harness::new();
+    h.app.run("document.units", json!({"units": "in"})).unwrap();
+    h.app.run("parameters.add", json!({"name": "w", "expression": "0.2"})).unwrap();
+    let doc = h.app.session.doc_mut();
+    let id = doc.allocate_id().unwrap();
+    let on = solidcraft_engine::doc::PlaneRef::Offset {
+        base: Box::new(solidcraft_engine::doc::PlaneRef::Origin { name: "XY".into() }),
+        distance: solidcraft_engine::doc::expr::Expr::new("1 - w"),
+    };
+    doc.annotations.planes.push(AnnotationPlane {
+        id,
+        component: 0,
+        name: "Shelf".into(),
+        on: PlaneSource::Plane { plane: on },
+        sketch: solidcraft_engine::doc::sketch::Sketch::new(),
+        frames: Vec::new(),
+        datums: Vec::new(),
+        hidden: false,
+    });
+    let z = crate::model_annotations::plane_of(&h.app, id).map_or(f64::NAN, |p| p.origin.z);
+    assert!((z - 20.32).abs() < 1e-9, "the annotation plane is drawn at z {z}");
 }
 
 /// RFC 0025: beside Joints, a component with annotation planes gets an Annotations folder; each
@@ -1282,7 +2177,7 @@ fn a_right_click_on_an_annotation_opens_its_menu_and_delete_removes_it() {
         .unwrap();
     let entities = json!([{"vertex": [0, 0, 0], "body": "Box"}, {"vertex": [0, 0, 30], "body": "Box"}]);
     h.app.run("sketch.dimension", json!({"sketch": plane, "entities": entities, "type": "vertical", "text_at": [-20, 15]})).unwrap();
-    let note = h.app.run("note.add", json!({"anchor": [40, 20, 30], "text": "Deburr"})).unwrap()["note"].as_u64().unwrap();
+    let note = ObjectId::from_json(&h.app.run("note.add", json!({"anchor": [40, 20, 30], "text": "Deburr"})).unwrap()["note"]).unwrap();
     h.frames(3);
 
     let row = |name: &str| crate::scenario::handle_at(&format!("row:{name}")).unwrap_or_else(|| panic!("no row {name}"));
@@ -1325,7 +2220,7 @@ fn a_note_written_in_annotate_mode_lies_on_its_plane() {
     let cmds = crate::model_notes::commands(&h.app, &draft, &[]).unwrap();
     assert_eq!(cmds[0].1["plane"], json!(plane), "on the mode's plane");
     h.app.run(&cmds[0].0, cmds[0].1.clone()).unwrap();
-    let loose = h.app.run("note.add", json!({"anchor": [0, 0, 30], "text": "Loose note"})).unwrap()["note"].as_u64().unwrap();
+    let loose = ObjectId::from_json(&h.app.run("note.add", json!({"anchor": [0, 0, 30], "text": "Loose note"})).unwrap()["note"]).unwrap();
     let note = &h.app.session.doc.notes[0];
     assert_eq!((note.component, note.plane), (0, Some(plane)));
     h.frames(3);
@@ -1335,8 +2230,9 @@ fn a_note_written_in_annotate_mode_lies_on_its_plane() {
     assert!(at("Notes") < at("Loose note"), "a note on no plane stays in Notes");
     // Hiding the plane hides its note; the loose one stays.
     h.app.run("annotation.plane.edit", json!({"plane": plane, "set": {"hidden": true}})).unwrap();
-    let shown =
-        |h: &Harness, id: u64| h.app.session.doc.notes.iter().find(|n| n.id == id).is_some_and(|n| crate::model_annotations::note_shown(&h.app, n));
+    let shown = |h: &Harness, id: ObjectId| {
+        h.app.session.doc.notes.iter().find(|n| n.id == id).is_some_and(|n| crate::model_annotations::note_shown(&h.app, n))
+    };
     let first = h.app.session.doc.notes[0].id;
     assert!(!shown(&h, first) && shown(&h, loose));
     // Deleting the plane takes its note, one step that Undo brings back.
@@ -1380,23 +2276,225 @@ fn dragging_a_datum_moves_it_on_its_plane_in_one_step() {
 #[test]
 fn a_welds_symbol_is_drawn_at_its_joint_and_its_eye_hides_it() {
     let mut h = Harness::new();
-    h.app.home.open = false;
     h.app.ui.show_browser = true;
-    h.app.run("solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"})).unwrap();
-    let id = h.app.run("weld.create", json!({"weld_type": "fillet", "size": {"a": "4"}, "picks": {"line": [{"point": [40, 0, 30]}]}})).unwrap()["id"]
-        .as_u64()
-        .unwrap();
+    // a weld is placed on its joint (no weld placed nowhere, 18 Dec): a plate on a base
+    let [id] = plated_base(&mut h, 1, 20.0, false)[..] else { panic!("one weld") };
     h.frames(3);
     let rect = crate::model_weld_symbols::drawn_rect(id).expect("the symbol is drawn");
     assert!(rect.width() > 10.0 && rect.height() > 10.0, "{rect:?}");
     assert!(crate::scenario::handle_at("row:Weld Symbols").is_some(), "{:?}", crate::browser::drawn_rows());
     assert!(crate::scenario::handle_at("row:W1").is_some());
+    // its row says its size and shape (W87), and its own eye hides it alone
+    let caption = crate::model_weld_symbols::caption(&crate::model_weld_symbols::worked(&h.app)[0], |_| true);
+    assert!(caption.starts_with("W1 ") && caption.contains('4') && caption.contains('⊿'), "{caption}");
+    click(&mut h, "eye:W1");
+    h.frames(2);
+    assert!(crate::model_weld_symbols::drawn_rect(id).is_none(), "its own eye hides it");
+    assert!(crate::model_weld_symbols::shown(&h.app), "the group stays shown");
+    click(&mut h, "eye:W1");
+    h.frames(2);
+    assert!(crate::model_weld_symbols::drawn_rect(id).is_some());
     let steps = h.app.session.undo.len();
     click(&mut h, "eye:Weld Symbols");
     h.frames(2);
     assert!(!crate::model_weld_symbols::shown(&h.app), "the group's eye hides them");
     assert!(crate::model_weld_symbols::drawn_rect(id).is_none());
     assert_eq!(h.app.session.undo.len(), steps + 1);
+}
+
+/// A spot weld on a box's top, seen from the front, and its symbol drawn: the harness and the id.
+fn front_spot_weld() -> (Harness, u64) {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"})).unwrap();
+    let spot = json!({"weld_type": "spot", "size": {"d": "6"}, "picks": {"point": [{"point": [40, 20, 30]}]}});
+    let id = h.app.run("weld.create", spot).unwrap()["id"].as_u64().unwrap();
+    h.step(&json!({"camera": {"yaw": 0.0, "pitch": 0.0}})).unwrap();
+    h.frames(3);
+    (h, id)
+}
+
+/// W17 (#28067): dragging a weld's symbol moves its elbow with the shared drag, on the plane of
+/// the joint's frame that faces the screen, and saves the place in that frame
+/// (`weld.symbol.place {offset}`): one undo step for the whole drag, and the symbol is drawn where
+/// it was dropped.
+#[test]
+fn dragging_a_weld_symbol_moves_its_elbow_in_the_welds_frame_in_one_step() {
+    let (mut h, id) = front_spot_weld();
+    let before = crate::model_weld_symbols::drawn_rect(id).expect("the symbol is drawn");
+    let (from, to) = (before.center(), before.center() + egui::vec2(80.0, 0.0));
+    let steps = h.app.session.undo.len();
+    h.step(&json!({"drag": [[from.x, from.y], [to.x, to.y]], "steps": 6})).unwrap();
+    h.frames(2);
+    // The point's frame: along x, toward the side (up, z), across both (-y, toward the viewer).
+    let offset = h.app.session.doc.welds[0].symbol_place.and_then(|p| p.offset).expect("the drag saved a place");
+    assert!(offset[0] > 1.0 && offset[1] > 0.0 && offset[2] == 0.0, "moved on the face-on plane, right and still above: {offset:?}");
+    assert_eq!(h.app.session.undo.len(), steps + 1, "one undo step for the whole drag");
+    assert!(crate::dim_view::dragged().is_none(), "the drag ended");
+    let after = crate::model_weld_symbols::drawn_rect(id).expect("still drawn");
+    assert!((after.center().x - to.x).abs() < 4.0 && (after.center().y - to.y).abs() < 4.0, "drawn where it was dropped: {after:?} vs {to:?}");
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(h.app.session.doc.welds[0].symbol_place, None);
+}
+
+/// W17: the arrowhead of a weld at a point has nowhere to slide; dragging it moves the symbol and
+/// never the part under it (a one-face groove's plate was dragged away, 14 Dec).
+#[test]
+fn dragging_a_point_welds_arrowhead_moves_its_symbol_not_the_part() {
+    let (mut h, id) = front_spot_weld();
+    let arrow = crate::model_weld_symbols::drawn_arrow(id).expect("the symbol is drawn");
+    let to = arrow + egui::vec2(60.0, -20.0);
+    let steps = h.app.session.undo.len();
+    h.step(&json!({"drag": [[arrow.x, arrow.y], [to.x, to.y]], "steps": 6})).unwrap();
+    h.frames(2);
+    let place = h.app.session.doc.welds[0].symbol_place.expect("the drag moved the symbol");
+    assert!(place.offset.is_some() && place.along.is_none(), "{place:?}");
+    assert_eq!(h.app.session.undo.len(), steps + 1, "one step, the symbol's alone");
+}
+
+/// W17: a click on a weld's symbol selects its weld, as its Welds row does, and the symbol glows;
+/// a double-click opens the weld in the Weld panel.
+#[test]
+fn a_click_on_a_weld_symbol_selects_its_weld_and_a_double_click_edits_it() {
+    let (mut h, id) = front_spot_weld();
+    let at = crate::model_weld_symbols::drawn_rect(id).expect("the symbol is drawn").center();
+    assert!(!crate::model_weld_symbols::drawn_glow(id), "no glow before it is picked");
+    h.step(&json!({"click": [at.x, at.y]})).unwrap();
+    h.frames(1);
+    assert_eq!(h.app.tree.selected_weld, Some(id));
+    assert!(crate::model_weld_symbols::drawn_glow(id), "the selected weld's symbol is drawn glowing");
+    assert!(h.app.dialog.is_none(), "a click opens nothing");
+    h.step(&json!({"click": [at.x, at.y], "double": true})).unwrap();
+    h.frames(1);
+    let editing = match h.app.dialog.as_ref().map(|d| &d.kind) {
+        Some(crate::dialogs::Kind::Weld(state)) => state.editing,
+        _ => None,
+    };
+    assert_eq!(editing, Some(id), "the double-click opened the weld in its panel");
+}
+
+/// W17 (#28080): dragging a weld symbol's arrowhead slides it along its joint
+/// (`weld.symbol.place {along}`), one undo step, and the symbol stays where it was.
+#[test]
+fn dragging_a_weld_symbols_arrow_slides_it_along_the_joint_in_one_step() {
+    use solidcraft_engine::geom::prelude::*;
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length": 80, "width": 60, "height": 8, "body_name": "Base"})).unwrap();
+    h.app.run("solid.box", json!({"length": 8, "width": 40, "height": 50, "corner": [36, 10, 8], "operation": "new", "body_name": "Plate"})).unwrap();
+    // The face of `body` whose outward normal is `n`.
+    let face = |h: &Harness, body: &str, n: [f64; 3]| {
+        let state = h.app.session.model.state();
+        let b = &state.body(body).unwrap().body;
+        (0..b.face_count())
+            .find(|&f| b.planar_face(f).and_then(|p| p.x.cross(p.y).normalized()).is_some_and(|m| m.dot(cad_values::Vec3::from(n)) > 1.0 - 1e-9))
+            .unwrap()
+    };
+    let (top, side) = (face(&h, "Base", [0.0, 0.0, 1.0]), face(&h, "Plate", [1.0, 0.0, 0.0]));
+    let picks = json!({"line": [{"face": [60, 30, 8], "body": "Base", "index": top}, {"face": [44, 30, 30], "body": "Plate", "index": side}]});
+    let id = h.app.run("weld.create", json!({"weld_type": "fillet", "size": {"a": "4"}, "picks": picks})).unwrap()["id"].as_u64().unwrap();
+    h.step(&json!({"camera": {"yaw": -0.785, "pitch": 0.615}})).unwrap();
+    h.frames(3);
+    let arrow = crate::model_weld_symbols::drawn_arrow(id).expect("the symbol is drawn at its joint");
+    let steps = h.app.session.undo.len();
+    let to = arrow + egui::vec2(40.0, -25.0);
+    h.step(&json!({"drag": [[arrow.x, arrow.y], [to.x, to.y]], "steps": 6})).unwrap();
+    h.frames(2);
+    let place = h.app.session.doc.welds[0].symbol_place.expect("the drag saved a place");
+    let along = place.along.expect("the arrow's place along the run");
+    assert!((along - 0.5).abs() > 0.05 && (0.0..=1.0).contains(&along), "slid along the joint: {along}");
+    assert_eq!(place.offset, None, "the symbol itself stays where it was");
+    assert_eq!(h.app.session.undo.len(), steps + 1, "one undo step for the whole drag");
+    assert!(crate::dim_view::dragged().is_none(), "the drag ended");
+}
+
+/// pg2 group 6: the symbols on the model are drawn as the weld panel draws them, ISO 2553 A's
+/// dashed line below on either side (pg2-2); the weld open in its panel draws the panel's symbol
+/// as it stands, before Done (W3); three spots in one weld draw a symbol each, and grouped, the
+/// even row draws one, d ○ n (e) (6.3).
+#[test]
+fn weld_symbols_on_the_model_follow_the_panel_and_draw_each_spot() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"})).unwrap();
+    let points = |y: f64| json!({"point": [{"point": [10, y, 30]}, {"point": [30, y, 30]}, {"point": [50, y, 30]}]});
+    let each = h.app.run("weld.create", json!({"weld_type": "spot", "size": {"d": "6"}, "picks": points(10.0)})).unwrap()["id"].as_u64().unwrap();
+    // a row of its own: the same spots twice are one weld already there (edit it instead)
+    let once =
+        h.app.run("weld.create", json!({"weld_type": "spot", "size": {"d": "6"}, "picks": points(30.0), "spots_grouped": true})).unwrap()["id"]
+            .as_u64()
+            .unwrap();
+    h.frames(3);
+    assert_eq!(crate::model_weld_symbols::drawn_count(each), 3);
+    assert_eq!(crate::model_weld_symbols::drawn_count(once), 1);
+    let mut record = h.app.session.doc.welds[0].clone();
+    for side in ["arrow", "other"] {
+        record.settings.side = side.into();
+        let below = solidcraft_feature_weld::symbol_drawing::Convention::Iso2553_2019A {
+            identification: solidcraft_feature_weld::symbol_drawing::IdentificationLine::Below,
+        };
+        assert_eq!(crate::model_weld_symbols::convention(&record), below, "{side}");
+    }
+    crate::dialogs_weld::edit(&mut h.app, once);
+    h.frames(2);
+    let saved = crate::model_weld_symbols::drawn_rect(once).expect("drawn while it is edited");
+    if let Some(crate::dialogs::Kind::Weld(state)) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        state.panel.process = "135 tail shown at once".into();
+    }
+    h.frames(2);
+    let live = crate::model_weld_symbols::drawn_rect(once).expect("drawn while it is edited");
+    assert!(live.width() > saved.width() + 20.0, "the tail typed in the panel is drawn: {saved:?} -> {live:?}");
+    assert_eq!(crate::model_weld_symbols::drawn_count(once), 1, "the panel keeps the row grouped");
+}
+
+/// W79: the design's default font size scales every weld symbol on the model, a weld's own size wins
+/// over it, and the look set in the open panel shows before Done.
+#[test]
+fn weld_symbols_on_the_model_take_their_own_look_over_the_designs() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"})).unwrap();
+    let spot = |at: i32, look: serde_json::Value| json!({"weld_type": "spot", "size": {"d": "6"}, "picks": {"point": [{"point": [at, 20, 30]}]}, "symbol_look": look});
+    let plain = h.app.run("weld.create", spot(20, serde_json::Value::Null)).unwrap()["id"].as_u64().unwrap();
+    let own = h.app.run("weld.create", spot(60, json!({"font_size": 10}))).unwrap()["id"].as_u64().unwrap();
+    h.frames(3);
+    let height = |id: u64| crate::model_weld_symbols::drawn_rect(id).expect("drawn").height();
+    let (plain_before, own_before) = (height(plain), height(own));
+    h.app.run("weld.symbol.look", json!({"look": {"font_size": 40, "colour": [200, 30, 30]}})).unwrap();
+    h.frames(2);
+    assert!(height(plain) > 1.8 * plain_before, "the design's size scales it: {plain_before} -> {}", height(plain));
+    assert!((height(own) - own_before).abs() < 0.5, "its own size wins: {own_before} -> {}", height(own));
+    crate::dialogs_weld::edit(&mut h.app, own);
+    h.frames(2);
+    if let Some(crate::dialogs::Kind::Weld(state)) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        state.panel.symbol_look.font_size = Some(40.0);
+    }
+    h.frames(2);
+    assert!(height(own) > 1.8 * own_before, "the panel's size shows before Done: {own_before} -> {}", height(own));
+}
+
+/// #24180 W18: each weld's row under Weld Symbols has its own eye. It hides that weld's symbol
+/// only, one undo step, and the row stays (faded) so the symbol comes back from it.
+#[test]
+fn a_weld_rows_eye_hides_only_its_own_symbol() {
+    let mut h = Harness::new();
+    h.app.ui.show_browser = true;
+    // two welds each placed on a joint of its own (no weld placed nowhere, 18 Dec)
+    let [first, second] = plated_base(&mut h, 2, 40.0, false)[..] else { panic!("two welds") };
+    h.frames(3);
+    assert!(crate::model_weld_symbols::drawn_rect(first).is_some() && crate::model_weld_symbols::drawn_rect(second).is_some());
+    let steps = h.app.session.undo.len();
+    click(&mut h, "eye:W2");
+    h.frames(2);
+    assert!(h.app.session.visibility.hidden_weld_symbols.contains(&second), "W2's own symbol is hidden");
+    assert!(crate::model_weld_symbols::drawn_rect(second).is_none(), "W2's symbol is not drawn");
+    assert!(crate::model_weld_symbols::drawn_rect(first).is_some(), "W1's still is");
+    assert!(crate::model_weld_symbols::shown(&h.app), "the group stays shown");
+    assert_eq!(h.app.session.undo.len(), steps + 1);
+    assert!(crate::scenario::handle_at("row:W2").is_some(), "its row stays, to bring it back");
+    click(&mut h, "eye:W2");
+    h.frames(2);
+    assert!(crate::model_weld_symbols::drawn_rect(second).is_some(), "the row's eye shows it again");
 }
 
 /// `n` plates standing on a base `pitch` mm apart, a fillet weld on each (`holes`: the base is also
@@ -1416,34 +2514,28 @@ fn plated_base(h: &mut Harness, n: usize, pitch: f64, holes: bool) -> Vec<u64> {
         h.app
             .run(
                 "solid.box",
-                json!({"length": 8, "width": 40, "height": 32, "corner": [at(i), -20, 8], "operation": "new", "body_name": format!("P{i}")}),
+                json!({"length": 8, "width": 40, "height": 32, "corner": [at(i), -20, 8], "operation": "new", "body_name": format!("P{i}"), "name": format!("p{i}")}),
             )
             .unwrap();
     }
+    (0..n).map(|i| weld_plate(h, "Base", &format!("P{i}"), at(i))).collect()
+}
+
+/// A fillet weld where the plate `plate`, 8 mm thick from `x`, stands on the top (z = 8) of
+/// `base`, on the plate's +x side: the weld id.
+fn weld_plate(h: &mut Harness, base: &str, plate: &str, x: f64) -> u64 {
     let state = h.app.session.model.state();
-    let base = &state.body("Base").unwrap().body;
-    let picks: Vec<_> = (0..n)
-        .map(|i| {
-            let plate = &state.body(&format!("P{i}")).unwrap().body;
-            let side = plate
-                .face_hits_by_ray([at(i) + 14.0, 0.0, 20.0], [-1.0, 0.0, 0.0])
-                .unwrap()
-                .into_iter()
-                .find(|hit| (hit.point[0] - at(i) - 8.0).abs() < 1e-6)
-                .unwrap();
-            let top = base
-                .face_hits_by_ray([at(i) + 14.0, 0.0, 50.0], [0.0, 0.0, -1.0])
-                .unwrap()
-                .into_iter()
-                .find(|hit| (hit.point[2] - 8.0).abs() < 1e-6)
-                .unwrap();
-            json!({"weld_type": "fillet", "size": {"a": 4}, "process": "135", "picks": {"line": [
-                {"face": side.point, "body": format!("P{i}"), "index": side.face},
-                {"face": top.point, "body": "Base", "index": top.face}
-            ]}})
-        })
-        .collect();
-    picks.into_iter().map(|p| h.app.run("weld.create", p).unwrap()["id"].as_u64().unwrap()).collect()
+    let hit = |body: &str, from: [f64; 3], dir: [f64; 3], axis: usize, at: f64| {
+        let hits = state.body(body).unwrap().body.face_hits_by_ray(from, dir).unwrap();
+        hits.into_iter().find(|hit| (hit.point[axis] - at).abs() < 1e-6).unwrap()
+    };
+    let side = hit(plate, [x + 14.0, 0.0, 20.0], [-1.0, 0.0, 0.0], 0, x + 8.0);
+    let top = hit(base, [x + 14.0, 0.0, 50.0], [0.0, 0.0, -1.0], 2, 8.0);
+    let weld = json!({"weld_type": "fillet", "size": {"a": 4}, "process": "135", "picks": {"line": [
+        {"face": side.point, "body": plate, "index": side.face},
+        {"face": top.point, "body": base, "index": top.face}
+    ]}});
+    h.app.run("weld.create", weld).unwrap()["id"].as_u64().unwrap()
 }
 
 /// Each weld's id and where its symbol stands, as the view works them out now.
@@ -1468,11 +2560,18 @@ fn place_direct(h: &Harness, id: u64) -> Option<Resolved> {
 
 /// A change that touches no weld, or one only of them, finds again only the joints it touches:
 /// adding a parameter finds none; moving a part finds its weld's, equal to asking the kernel
-/// directly, and undoing the move finds it once more.
+/// directly, and undoing the move finds it once more. The joints are apart, each on a base of its
+/// own: a part takes every part welded to it along (W85), and with one base both joints would move.
 #[test]
 fn weld_symbols_find_again_only_the_joints_a_change_touches() {
     let mut h = Harness::new();
-    let ids = plated_base(&mut h, 2, 20.0, false);
+    let mut ids = plated_base(&mut h, 1, 20.0, false);
+    for (name, corner, size) in [("Base2", [90, -20, 0], [30, 40, 8]), ("P1", [100, -20, 8], [8, 40, 32])] {
+        let [length, width, height] = size;
+        let plate = json!({"length": length, "width": width, "height": height, "corner": corner, "operation": "new", "body_name": name});
+        h.app.run("solid.box", plate).unwrap();
+    }
+    ids.push(weld_plate(&mut h, "Base2", "P1", 100.0));
     let first = places(&h);
     assert!(first.iter().all(|p| p.1.is_some()), "{first:?}");
     let calls = crate::model_weld_symbols::tie_calls();
@@ -1492,6 +2591,58 @@ fn weld_symbols_find_again_only_the_joints_a_change_touches() {
     h.app.run("edit.undo", json!({})).unwrap();
     assert_eq!(places(&h), first, "back where it was");
     assert!(crate::model_weld_symbols::tie_calls() <= calls + 2, "the undone weld alone is found again");
+}
+
+/// A configuration row that turns a weld off leaves no symbol for it on the model, and turning it
+/// back on brings the symbol back where it was (#24180 W36).
+#[test]
+fn a_weld_a_configuration_suppresses_shows_no_symbol() {
+    let mut h = Harness::new();
+    let ids = plated_base(&mut h, 2, 20.0, false);
+    let first = places(&h);
+    assert_eq!(first.iter().map(|p| p.0).collect::<Vec<_>>(), ids, "both symbols");
+    h.app.run("config.configure", json!({"welds": [ids[0]]})).unwrap();
+    h.app.run("config.row", json!({"name": "Without W1", "values": {"suppress_weld:W1": true}})).unwrap();
+
+    // (a suppressed weld is listed with its place, but not drawn)
+    let drawn = |h: &Harness| crate::model_weld_symbols::worked(&h.app).iter().filter(|w| !w.suppressed).map(|w| w.id).collect::<Vec<_>>();
+    h.app.run("config.activate", json!({"row": "Without W1"})).unwrap();
+    assert_eq!(drawn(&h), [ids[1]], "W1 is off: no symbol");
+    h.app.run("config.activate", json!({"row": "Default"})).unwrap();
+    assert_eq!((drawn(&h), places(&h)), (ids, first), "W1 is on again: its symbol is back");
+}
+
+/// A weld column in the configurations panel works like the other suppression columns: its heading
+/// says what it does, its cells are check boxes, and × takes it out with its cells.
+#[test]
+fn a_weld_column_in_the_configurations_panel_has_boxes_and_can_be_removed() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.call("ui.resize", json!({"width": 1600, "height": 1200}));
+    let ids = plated_base(&mut h, 2, 20.0, false);
+    h.app.run("config.configure", json!({"welds": ids})).unwrap();
+    h.app.run("config.row", json!({"name": "Bare"})).unwrap();
+    h.app.start("config.table");
+    h.frames(4);
+
+    h.step(&json!({"click": {"handle": "config:cell:Bare:suppress_weld:W1"}})).unwrap();
+    h.frames(2);
+    let suppressed = |h: &Harness| h.app.session.doc.welds.iter().map(|w| w.suppressed).collect::<Vec<_>>();
+    h.step(&json!({"click": {"handle": "config:activate:Bare"}})).unwrap();
+    h.frames(4);
+    assert_eq!(suppressed(&h), [true, false], "the box ticked for W1 alone");
+    h.step(&json!({"click": {"handle": "config:activate:Default"}})).unwrap();
+    h.frames(4);
+
+    let heading = crate::scenario::rect_of("dialog:column:configuration_table:Suppress Weld: W1").unwrap();
+    h.step(&json!({"move": [heading.center().x, heading.center().y]})).unwrap();
+    h.frames(2);
+    let remove = crate::scenario::rect_of("dialog:button:Suppress Weld: W1:×").unwrap();
+    h.step(&json!({"click": [remove.center().x, remove.center().y]})).unwrap();
+    h.frames(4);
+    let configs = &h.app.session.doc.configs;
+    assert_eq!(configs.columns, [solidcraft_engine::doc::config::Column::SuppressWeld(ids[1])]);
+    assert!(configs.rows.iter().all(|row| row.cells.len() == 1), "its cells went with it");
 }
 
 /// Moving a symbol by `weld.symbol.place` asks the kernel for nothing: the joint is where it was.
@@ -1651,4 +2802,90 @@ fn a_plane_dimension_fades_edge_on_and_its_text_drags_on_its_plane() {
     h.settle();
     h.frames(3);
     assert!(crate::dim_view::model_drawn().iter().all(|d| d.0 != plane), "{:?}", crate::dim_view::model_drawn());
+}
+
+/// The arrow keys reach joints (#27402 follow-up): a joint's row is an item, so Down and Up pick
+/// the joints in turn, Up from the first stops on the Joints folder without changing the pick,
+/// and a key back onto the joint picked alone keeps it picked, where a second plain click would
+/// unpick it. Left goes out to the folder and closes it; Enter on a joint edits it.
+#[test]
+fn the_arrow_keys_pick_joints_and_stop_on_their_folder() {
+    let mut h = harness();
+    let (hinge, glue) = (id(&h, "Hinge"), id(&h, "Glue"));
+    let key = |h: &mut Harness, key: &str| {
+        h.step(&json!({"key": key})).unwrap();
+        h.frames(2);
+    };
+    click(&mut h, "row:Hinge");
+    assert_eq!(h.app.tree.picked_joints, [hinge]);
+    // A motion link picked as well is let go: the joint a key moves onto is the pick alone.
+    h.app.tree.picked_links = vec![0];
+    key(&mut h, "ArrowDown");
+    assert_eq!(h.app.tree.picked_joints, [glue], "Down picks the next joint");
+    assert!(h.app.tree.picked_links.is_empty(), "alone: the link is let go");
+    key(&mut h, "ArrowUp");
+    assert_eq!(h.app.tree.picked_joints, [hinge]);
+    key(&mut h, "ArrowUp");
+    assert_eq!(h.app.tree.picked_joints, [hinge], "on the Joints folder the pick stays");
+    key(&mut h, "ArrowDown");
+    assert_eq!(h.app.tree.picked_joints, [hinge], "back onto the joint picked alone: still picked");
+    key(&mut h, "ArrowLeft");
+    assert_eq!(h.app.tree.picked_joints, [hinge], "out to the folder");
+    key(&mut h, "ArrowLeft");
+    assert!(crate::scenario::handle_at("row:Hinge").is_none(), "Left again closes the folder");
+    key(&mut h, "ArrowRight");
+    key(&mut h, "ArrowRight");
+    assert_eq!(h.app.tree.picked_joints, [hinge], "Right opens it and goes in to Hinge");
+    key(&mut h, "Enter");
+    let editing = match h.app.dialog.as_ref().map(|d| &d.kind) {
+        Some(crate::dialogs::Kind::Assembly(crate::dialogs_assembly::Asm::Joint(f))) => f.editing,
+        _ => None,
+    };
+    assert_eq!(editing, Some(hinge), "Enter edits the joint, as a double click does");
+}
+
+/// A joint picked in the browser is no part of the view's selection, yet Delete takes it: the
+/// ring's Delete and a mouse gesture's are on whenever the Delete key has something to act on.
+#[test]
+fn the_rings_delete_is_on_for_a_joint_picked_in_the_browser() {
+    let mut h = harness();
+    let hinge = id(&h, "Hinge");
+    h.step(&json!({"click": {"handle": "row:Hinge"}})).unwrap();
+    h.frames(3);
+    assert_eq!(h.app.tree.picked_joints, [hinge]);
+    assert!(!h.app.session.has_selection());
+    let ring = crate::context_menu::radial_items(&h.app).into_iter().find(|i| i.id == "ui.delete").unwrap();
+    assert!(ring.enabled, "the ring's Delete");
+    assert!(crate::mouse_gesture::item(&h.app, "delete").unwrap().enabled, "a gesture's Delete");
+    crate::context_menu::run_item(&mut h.app, &ring, egui::pos2(300.0, 300.0));
+    h.frames(3);
+    assert!(h.app.session.doc.assembly.joints.iter().all(|j| j.id != hinge));
+}
+
+/// A note selected, then a joint picked in the browser: Delete takes the joint, and the note stays.
+#[test]
+fn delete_after_picking_a_joint_leaves_the_note_that_was_selected() {
+    let mut h = harness();
+    let hinge = id(&h, "Hinge");
+    let note = ObjectId::from_json(&h.app.run("note.add", json!({"anchor": [0, 0, 10], "text": "Keep me"})).unwrap()["note"]).unwrap();
+    h.frames(3);
+    crate::model_notes::select(&mut h.app, Some(note));
+    h.frames(2);
+    h.step(&json!({"click": {"handle": "row:Hinge"}})).unwrap();
+    h.frames(3);
+    assert_eq!(h.app.tree.picked_joints, [hinge]);
+    h.step(&json!({"key": "Delete"})).unwrap();
+    h.frames(3);
+    assert_eq!(h.app.session.doc.notes.len(), 1, "the note stays");
+    assert!(h.app.session.doc.assembly.joints.iter().all(|j| j.id != hinge), "the joint goes");
+    // In a workspace with no model view, nothing has let the note go before the key.
+    let glue = id(&h, "Glue");
+    crate::model_notes::select(&mut h.app, Some(note));
+    h.app.tree.picked_joints = vec![glue];
+    crate::delete::delete_selection(&mut h.app);
+    assert_eq!(h.app.session.doc.notes.len(), 1, "the note still stays");
+    // A History folder picked earlier goes when a note is selected: Delete takes the note.
+    h.app.tree.picked_timeline_groups = vec![solidcraft_engine::doc::ids::ObjectId::numbered(1)];
+    crate::model_notes::select(&mut h.app, Some(note));
+    assert!(h.app.tree.picked_timeline_groups.is_empty());
 }

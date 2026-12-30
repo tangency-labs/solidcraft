@@ -9,8 +9,12 @@ mod bracket_example;
 mod check_drawing;
 #[path = "cli_ergonomics.rs"]
 mod cli_ergonomics;
+#[path = "support/cli.rs"]
+mod cli_support;
 #[path = "commands_output.rs"]
 mod commands_output;
+#[path = "compare_designs.rs"]
+mod compare_designs;
 #[path = "design_corpus.rs"]
 mod design_corpus;
 #[path = "designs_in_git.rs"]
@@ -23,6 +27,8 @@ mod fuzz_range;
 mod help_output;
 #[path = "json_out.rs"]
 mod json_out;
+#[path = "kernel_switch.rs"]
+mod kernel_switch;
 #[path = "kill_mid_save.rs"]
 mod kill_mid_save;
 #[path = "main_stack.rs"]

@@ -16,24 +16,37 @@
 //!   datum feature and its datum.
 //! - A distance's end projected from a model corner is written on that corner's `VERTEX_POINT`.
 //! - A datum or a frame on a model edge is written on that edge's `EDGE_CURVE`.
+//! - A dimension of an ordinary sketch with a tolerance, or an exact one, is written as one on a
+//!   plane is, on the faces its sketch made ([`solidcraft_doc::sketch_pmi`]).
 //! - Not written yet, each listed with why: a frame on a dimension
 //!   that is not a Ø or R of a model circle, a projected zone, annotations on parts placed in an
-//!   assembly, frames naming a datum that is not written, frames the standard's grammar refuses,
+//!   assembly, a datum whose letter another component's datum took (the file holds each letter
+//!   once), frames naming a datum of their component that is not written, frames the standard's
+//!   grammar refuses,
+//!   a distance whose two ends on the model are not as far apart as it says, as of a horizontal one between two corners,
 //!   an angle from the sketch's own axes, arc sweeps and other dimension kinds, distances from a circle's centre, counts
 //!   of like features, a basic dimension with a tolerance, and a fit between two classes.
 
+use cad_geom::vec_geom::line_point_distance;
+use cad_values::Vec3;
 use solidcraft_doc::ModelBody;
-use solidcraft_doc::annotations::{AnnotationPlane, Annotations, ModelControls, annotated_face};
-use solidcraft_doc::model_ref::{ModelEdge, ModelFace};
+use solidcraft_doc::annotations::{AnnotationPlane, Annotations, ModelControls, annotated_face, annotated_face_match};
+use solidcraft_doc::model_ref::{ModelEdge, ModelFace, Status};
+use solidcraft_doc::sketch_pmi::{End, On, SketchPmi};
+use solidcraft_geom::Vec3Geom;
 use solidcraft_geom::gdt::{Characteristic, MaterialModifier, ZoneShape};
 use solidcraft_kernel::{
     FaceSurface, PmiDatum, PmiDatumRef, PmiDimension, PmiEdge, PmiFace, PmiFit, PmiItem, PmiMaterial, PmiMeasured, PmiQualifier, PmiSize,
     PmiTolerance, PmiToleranceKind, PmiVertex, PmiZone, StepPmi,
 };
-use solidcraft_sketch::{Constraint, ConstraintKind, CurveKind, DimensionRole, DimensionTolerance, LinkSource, Sketch};
+use solidcraft_sketch::{Constraint, ConstraintKind, CurveKind, DimensionRole, DimensionTolerance, LinkKind, LinkSource, Sketch};
 
 /// How far a Ø or R dimension's saved model point may lie off its face and still find it, mm.
 const ON_FACE: f64 = 1e-4;
+
+/// How far a distance on a plane and that between its ends on the model may differ and still be one, mm: what a STEP
+/// file says two of its points may be apart and be one.
+const SAME_LENGTH: f64 = 2e-5;
 
 /// What a STEP export with PMI wrote, and what it could not.
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
@@ -87,7 +100,13 @@ fn face_of(bodies: &[&ModelBody], face: &ModelFace) -> Result<PmiFace, String> {
         .enumerate()
         .find(|(_, b)| b.name == face.body && b.feature == face.origin_feature)
         .ok_or_else(|| format!("body `{}` is not in the export", face.body))?;
-    let found = annotated_face(b, &face.name).ok_or_else(|| format!("face `{}` is not found as one face", face.name))?;
+    let (found, exact) = annotated_face_match(b, &face.name).ok_or_else(|| format!("face `{}` is not found as one face", face.name))?;
+    if !exact {
+        if !solidcraft_doc::naming::face_name_exact(b, found) {
+            return Err(format!("exact history is unavailable for face `{}`. Its geometry alone cannot confirm the match", face.name));
+        }
+        return Err(format!("exact history no longer matches the saved name `{}`. Pick the intended face again", face.name));
+    }
     Ok(PmiFace { body: index, face: found })
 }
 
@@ -116,7 +135,7 @@ fn size_faces(bodies: &[&ModelBody], plane: &AnnotationPlane, constraint: &str) 
     let sketch = &plane.sketch;
     let c = sketch.constraints.iter().find(|c| c.id == constraint).ok_or_else(|| format!("its dimension `{constraint}` is gone"))?;
     let (ConstraintKind::Diameter { c: curve, .. } | ConstraintKind::Radius { c: curve, .. }) = c.kind else {
-        return Err("its dimension is not a Ø or R; other sizes are not written yet".into());
+        return Err("its dimension is not a ⌀ or R; other sizes are not written yet".into());
     };
     circle_faces(bodies, sketch, curve)
 }
@@ -183,7 +202,7 @@ fn end_edge(bodies: &[&ModelBody], sketch: &Sketch, link: &str, curve: Option<us
         LinkSource::Edge { body, at } => (body, *at, link.edge_name.clone()),
         LinkSource::Face { body, at } => {
             let index = curve.and_then(|c| sketch.link_curves(&link.id).iter().position(|x| *x == c));
-            (body, *at, index.and_then(|i| link.curve_edges.get(i)).filter(|n| !n.is_empty()).cloned())
+            (body, *at, index.and_then(|i| link.curve_edges.get(i)).filter(|n| !n.is_empty() && link.kind != LinkKind::Intersect).cloned())
         }
         LinkSource::Vertex { body, at } => return end_vertex(bodies, body, *at, link.vertex_name.as_deref()),
         _ => return Err("one of its ends is not on a model edge or face".into()),
@@ -223,21 +242,102 @@ fn end_vertex(bodies: &[&ModelBody], body: &str, at: cad_values::Vec3, name: Opt
     Ok(PmiItem::Vertex(PmiVertex { body: index, vertex }))
 }
 
-/// A plane dimension as a STEP dimension: a Ø or R on the faces of its circle, or a distance or
-/// an angle between the model edges its two ends lie on.
-fn dimension(bodies: &[&ModelBody], plane: &AnnotationPlane, c: &Constraint) -> Result<PmiDimension, String> {
-    let qualifier = match c.role {
+/// How many like features `c` measures, when more than one: a ⌀ or R only.
+fn count(c: &Constraint) -> Result<Option<u32>, String> {
+    let count = c.count.filter(|n| *n > 1);
+    if count.is_some() && !matches!(c.kind, ConstraintKind::Diameter { .. } | ConstraintKind::Radius { .. }) {
+        return Err("a count of like features is written on a ⌀ or R only".into());
+    }
+    Ok(count)
+}
+
+/// A ⌀ or R on `faces`, or on each of the `count` like features of theirs.
+fn size(bodies: &[&ModelBody], c: &Constraint, faces: Vec<PmiFace>, count: Option<u32>) -> Result<PmiMeasured, String> {
+    let size = if matches!(c.kind, ConstraintKind::Radius { .. }) { PmiSize::Radius } else { PmiSize::Diameter };
+    Ok(match count {
+        None => PmiMeasured::Size { size, items: faces.into_iter().map(PmiItem::Face).collect() },
+        Some(n) => PmiMeasured::PatternSize { size, features: like_features(bodies, &faces, n)? },
+    })
+}
+
+/// A dimension of value `value` on what it measures: its role `role`, and its tolerance `tolerance`,
+/// which is told beside that value, as deviations or a fit.
+fn annotated(role: DimensionRole, tolerance: Option<&DimensionTolerance>, measured: PmiMeasured, value: f64) -> Result<PmiDimension, String> {
+    let qualifier = match role {
         DimensionRole::Normal => None,
         DimensionRole::Exact => Some(PmiQualifier::Theoretical),
         DimensionRole::Auxiliary => Some(PmiQualifier::Auxiliary),
     };
-    if qualifier == Some(PmiQualifier::Theoretical) && c.tolerance.is_some() {
+    let (deviations, fit) = match tolerance {
+        None => (None, None),
+        Some(DimensionTolerance::PlusMinus { plus, minus }) => (Some([*plus, -*minus]), None),
+        Some(DimensionTolerance::Limits { upper, lower }) => (Some([upper - value, lower - value]), None),
+        Some(DimensionTolerance::Fit { fit }) => (None, Some(fit_class(fit)?)),
+    };
+    Ok(PmiDimension { measured, value, deviations, qualifier, fit, datum: None })
+}
+
+/// Refuses an exact dimension with a tolerance: a file a hand edit made can hold one.
+fn exact_or_toleranced(c: &Constraint) -> Result<(), String> {
+    if c.role == DimensionRole::Exact && c.tolerance.is_some() {
         return Err("it is exact (basic) and has a tolerance; a basic dimension has none".into());
     }
-    let count = c.count.filter(|n| *n > 1);
-    if count.is_some() && !matches!(c.kind, ConstraintKind::Diameter { .. } | ConstraintKind::Radius { .. }) {
-        return Err("a count of like features is written on a Ø or R only".into());
+    Ok(())
+}
+
+/// An angle dimension's value, when STEP can hold it.
+fn angle_value(c: &Constraint, value: f64) -> Result<f64, String> {
+    let value = value.abs();
+    if !(value > 0.0 && value < std::f64::consts::TAU) {
+        return Err(format!("its angle {}° is not between 0 and 360°", value.to_degrees()));
     }
+    if matches!(c.tolerance, Some(DimensionTolerance::Fit { .. })) {
+        return Err("an ISO 286 class is for a length, not an angle".into());
+    }
+    Ok(value)
+}
+
+/// A length's value, when STEP can hold it. What a solve leaves of a length of 0 is 0 too.
+fn length_value(value: f64) -> Result<f64, String> {
+    let value = value.abs();
+    if value.is_finite() && value > 1e-9 { Ok(value) } else { Err("its length is 0; a STEP dimension's length is above 0".into()) }
+}
+
+/// A dimension of an ordinary sketch as a STEP dimension, on the faces its sketch made. A sketch
+/// gives a length or an angle a sign for the way it runs, which STEP has none for: the tolerance is
+/// told again beside the value without it.
+fn sketch_dimension(bodies: &[&ModelBody], pmi: &SketchPmi) -> Result<PmiDimension, String> {
+    let c = &pmi.dimension;
+    exact_or_toleranced(c)?;
+    let on = pmi.on.as_ref().map_err(|status| match status {
+        Status::Ok | Status::Overridden => "it is not found on the part".to_owned(),
+        Status::Ambiguous(found) => format!("{} faces, on several bodies, fit it, and none is chosen", found.len()),
+        Status::Suppressed => "a feature it depends on is suppressed or rolled back".into(),
+        Status::Failed(why) => format!("a feature it depends on failed: {why}"),
+        Status::Lost(why, _) | Status::Unmeasurable(why) => why.clone(),
+    })?;
+    let faces = |named: &[ModelFace]| named.iter().map(|face| face_of(bodies, face)).collect::<Result<Vec<PmiFace>, String>>();
+    let items = |named: &[ModelFace]| Ok::<_, String>(faces(named)?.into_iter().map(PmiItem::Face).collect::<Vec<_>>());
+    let end = |end: &End| match end {
+        End::Flat(named) => items(named),
+        End::Axis(face) => Ok(vec![PmiItem::Centre(face_of(bodies, face)?)]),
+    };
+    let value = c.kind.value().ok_or_else(|| "it has no value".to_owned())?;
+    let count = count(c)?;
+    let (measured, shown) = match on {
+        On::Round(named) => (size(bodies, c, faces(named)?, count)?, length_value(value)?),
+        On::Between(from, to) => (PmiMeasured::Distance { from: end(from)?, to: end(to)? }, length_value(value)?),
+        On::Angle(from, to) => (PmiMeasured::Angle { from: items(from)?, to: items(to)? }, angle_value(c, value)?),
+    };
+    let tolerance = c.tolerance.as_ref().map(|t| t.beside(value, shown));
+    annotated(c.role, tolerance.as_ref(), measured, shown)
+}
+
+/// A plane dimension as a STEP dimension: a ⌀ or R on the faces of its circle, or a distance or
+/// an angle between the model edges its two ends lie on.
+fn dimension(bodies: &[&ModelBody], plane: &AnnotationPlane, c: &Constraint) -> Result<PmiDimension, String> {
+    exact_or_toleranced(c)?;
+    let count = count(c)?;
     let sketch = &plane.sketch;
     // The circle or arc whose centre point `p` is (an ellipse's centre is not written).
     let centre = |p: usize| -> Option<usize> {
@@ -268,42 +368,103 @@ fn dimension(bodies: &[&ModelBody], plane: &AnnotationPlane, c: &Constraint) -> 
     };
     let (measured, value) = match c.kind {
         ConstraintKind::Diameter { value, .. } | ConstraintKind::Radius { value, .. } => {
-            let size = if matches!(c.kind, ConstraintKind::Diameter { .. }) { PmiSize::Diameter } else { PmiSize::Radius };
-            let faces = size_faces(bodies, plane, &c.id)?;
-            match count {
-                None => (PmiMeasured::Size { size, items: faces.into_iter().map(PmiItem::Face).collect() }, value),
-                Some(n) => (PmiMeasured::PatternSize { size, features: like_features(bodies, &faces, n)? }, value),
-            }
+            (size(bodies, c, size_faces(bodies, plane, &c.id)?, count)?, value)
         }
         ConstraintKind::Distance { p, q, value } | ConstraintKind::DistanceX { p, q, value } | ConstraintKind::DistanceY { p, q, value } => {
             (PmiMeasured::Distance { from: vec![point_end(p)?], to: vec![point_end(q)?] }, value)
         }
         ConstraintKind::PointLineDistance { p, l, value } => (PmiMeasured::Distance { from: vec![point_end(p)?], to: vec![curve_end(l)?] }, value),
         ConstraintKind::Angle { a, b, value, .. } => {
-            let value = value.abs();
-            if !(value > 0.0 && value < std::f64::consts::TAU) {
-                return Err(format!("its angle {}° is not between 0 and 360°", value.to_degrees()));
-            }
-            if matches!(c.tolerance, Some(DimensionTolerance::Fit { .. })) {
-                return Err("an ISO 286 class is for a length, not an angle".into());
-            }
+            let value = angle_value(c, value)?;
             (PmiMeasured::Angle { from: vec![curve_end(a)?], to: vec![curve_end(b)?] }, value)
         }
         ConstraintKind::LineAngle { .. } => return Err("it is an angle from the sketch's own axis, which is not on the model".into()),
-        _ => return Err("only Ø, R, linear distances and angles between two edges are written yet".into()),
+        _ => return Err("only ⌀, R, linear distances and angles between two edges are written yet".into()),
     };
     if let PmiMeasured::Distance { from, to } | PmiMeasured::Angle { from, to } = &measured
         && from == to
     {
         return Err("both its ends are on one model edge; an edge's own length is not written yet".into());
     }
-    let (deviations, fit) = match &c.tolerance {
-        None => (None, None),
-        Some(DimensionTolerance::PlusMinus { plus, minus }) => (Some([*plus, -*minus]), None),
-        Some(DimensionTolerance::Limits { upper, lower }) => (Some([upper - value, lower - value]), None),
-        Some(DimensionTolerance::Fit { fit }) => (None, Some(fit_class(fit)?)),
+    if let PmiMeasured::Distance { from, to } = &measured
+        && let ([from], [to]) = (from.as_slice(), to.as_slice())
+        && let Some(apart) = apart_otherwise(bodies, from, to, value.abs())
+    {
+        let mm = |v: f64| (v * 1e5).round() / 1e5;
+        return Err(format!(
+            "it measures {} mm as its plane shows it, and its two ends on the model are {} mm apart; only the straight distance between them is written yet",
+            mm(value.abs()),
+            mm(apart)
+        ));
+    }
+    annotated(c.role, c.tolerance.as_ref(), measured, value)
+}
+
+/// What a distance's end is on the model, as the file names it.
+enum Place {
+    Corner(Vec3),
+    /// The line of a straight edge, with the edge's ends, or a cylinder's axis, which has none.
+    Line {
+        at: Vec3,
+        along: Vec3,
+        ends: Option<[Vec3; 2]>,
+    },
+}
+
+fn place(bodies: &[&ModelBody], item: &PmiItem) -> Option<Place> {
+    Some(match item {
+        PmiItem::Vertex(v) => Place::Corner(bodies.get(v.body)?.body.vertex_point(v.vertex)?),
+        PmiItem::Edge(e) => {
+            let line = bodies.get(e.body)?.body.edge_line(e.edge)?;
+            Place::Line { at: line.start, along: line.direction, ends: Some([line.start, line.end]) }
+        }
+        PmiItem::Centre(f) => {
+            let FaceSurface::Cylinder { origin, axis, .. } = solidcraft_kernel::face_surface(&bodies.get(f.body)?.body, f.face)? else {
+                return None;
+            };
+            Place::Line { at: origin, along: axis.vec(), ends: None }
+        }
+        PmiItem::Face(_) => return None,
+    })
+}
+
+/// How far apart `from` and `to`, the two ends of a distance, are on the model when that is not `value`: the
+/// dimension runs one way only, or its ends lie at different depths of its plane, and a file that gives it between
+/// them would say that they are `value` apart. `None` when they are, or where it isn't told: for an end that is no
+/// corner, straight edge or axis, and between two edges, which a dimension is put on for the faces they bound.
+///
+/// Both are read where the export has them, so it is the same wherever their part stands.
+fn apart_otherwise(bodies: &[&ModelBody], from: &PmiItem, to: &PmiItem, value: f64) -> Option<f64> {
+    if matches!((from, to), (PmiItem::Edge(_), PmiItem::Edge(_))) {
+        return None;
+    }
+    // To an edge: to its line, or to its nearer end where the foot lies past it.
+    let to_line = |p: Vec3, at: Vec3, along: Vec3, ends: Option<[Vec3; 2]>| {
+        let past = ends.into_iter().flatten().map(move |end| end.dist(p));
+        std::iter::once(line_point_distance(at, along, p)).chain(past).collect::<Vec<f64>>()
     };
-    Ok(PmiDimension { measured, value, deviations, qualifier, fit, datum: None })
+    let gaps = match (place(bodies, from)?, place(bodies, to)?) {
+        (Place::Corner(a), Place::Corner(b)) => vec![a.dist(b)],
+        (Place::Corner(p), Place::Line { at, along, ends }) | (Place::Line { at, along, ends }, Place::Corner(p)) => to_line(p, at, along, ends),
+        (Place::Line { at: p, along: u, ends }, Place::Line { at: q, along: v, ends: other }) => {
+            let lines = match solidcraft_kernel::lines::line_line_closest(p.into(), u.into(), q.into(), v.into()) {
+                Some((t, s)) => (p + u * t).dist(q + v * s),
+                None => line_point_distance(p, u, q),
+            };
+            let ends = ends.into_iter().flatten().map(|end| line_point_distance(q, v, end));
+            let other = other.into_iter().flatten().map(|end| line_point_distance(p, u, end));
+            std::iter::once(lines).chain(ends).chain(other).collect()
+        }
+    };
+    let own = |item: &PmiItem| match item {
+        PmiItem::Vertex(v) => bodies.get(v.body),
+        PmiItem::Edge(e) => bodies.get(e.body),
+        PmiItem::Face(f) | PmiItem::Centre(f) => bodies.get(f.body),
+    };
+    // Two points of a body that are this near are one.
+    let near = own(from)?.body.tolerance().max(own(to)?.body.tolerance()).max(SAME_LENGTH);
+    let apart = *gaps.first()?;
+    (apart.is_finite() && gaps.iter().all(|gap| (gap - value).abs() > near)).then_some(apart)
 }
 
 /// An ISO 286 class (`H7`, `js6`) split into its deviation letters and its grade.
@@ -329,18 +490,20 @@ fn items(bodies: &[&ModelBody], plane: &AnnotationPlane, controls: &ModelControl
     }
 }
 
-/// The PMI for `annotations` on the export's `bodies` (in export order), and the report of what
-/// it leaves out.
-pub(crate) fn step_pmi(annotations: &Annotations, units: &str, bodies: &[&ModelBody]) -> (StepPmi, PmiReport) {
+/// The PMI for `annotations` and the sketch dimensions `sketches` on the export's `bodies` (in
+/// export order), and the report of what it leaves out.
+pub(crate) fn step_pmi(annotations: &Annotations, sketches: &[SketchPmi], units: &str, bodies: &[&ModelBody]) -> (StepPmi, PmiReport) {
     let mut pmi = StepPmi::default();
     let mut report = PmiReport::default();
     // Datums on a Ø or R dimension that is written: (plane, dimension id, letters). The dimension
     // carries them, as one size with datum feature.
     let mut on_sizes: Vec<(usize, String, String)> = Vec::new();
-    let mut letters: Vec<String> = Vec::new();
+    // Datums written, each with its component: the file holds a letter once, and a frame names only
+    // its own component's datum.
+    let mut letters: Vec<(u64, &str)> = Vec::new();
     for (index, plane) in annotations.planes.iter().enumerate() {
         for d in &plane.datums {
-            if letters.contains(&d.letters) {
+            if letters.iter().any(|(_, l)| *l == d.letters) {
                 report.not_written.push(format!("datum {} on {}: another datum {} is written already", d.letters, plane.name, d.letters));
                 continue;
             }
@@ -351,7 +514,7 @@ pub(crate) fn step_pmi(annotations: &Annotations, units: &str, bodies: &[&ModelB
                 match dimension(bodies, plane, c) {
                     Ok(PmiDimension { measured: PmiMeasured::Size { .. }, .. }) => {
                         on_sizes.push((index, constraint.clone(), d.letters.clone()));
-                        letters.push(d.letters.clone());
+                        letters.push((plane.component, &d.letters));
                         continue;
                     }
                     Ok(PmiDimension { measured: PmiMeasured::PatternSize { .. }, .. }) => {
@@ -365,7 +528,7 @@ pub(crate) fn step_pmi(annotations: &Annotations, units: &str, bodies: &[&ModelB
             }
             match items(bodies, plane, &d.controls) {
                 Ok(items) => {
-                    letters.push(d.letters.clone());
+                    letters.push((plane.component, &d.letters));
                     pmi.datums.push(PmiDatum { label: d.letters.clone(), items });
                 }
                 Err(why) => report.not_written.push(format!("datum {} on {}: {why}", d.letters, plane.name)),
@@ -378,11 +541,19 @@ pub(crate) fn step_pmi(annotations: &Annotations, units: &str, bodies: &[&ModelB
             let what = format!("{} frame {} on {}", f.characteristic.text(), f.id, plane.name);
             let written = (|| {
                 f.frame(standard).validate().map_err(|e| e.to_string())?;
+                if !f.filters.is_empty() {
+                    return Err("the flatness filter cannot be written to STEP".to_owned());
+                }
                 if f.zone.projected_height_mm.is_some() {
                     return Err("a projected zone is not written yet".to_owned());
                 }
-                if let Some(missing) = f.datums.iter().find(|r| !letters.contains(&r.identifier)) {
-                    return Err(format!("it names datum {}, which is not written", missing.identifier));
+                if let Some(missing) = f.datums.iter().find(|r| !letters.contains(&(plane.component, &r.identifier))) {
+                    let label = &missing.identifier;
+                    return Err(if letters.iter().any(|(_, l)| l == label) {
+                        format!("it names datum {label} of its own component, which is not written; the file's datum {label} is another component's")
+                    } else {
+                        format!("it names datum {label}, which is not written")
+                    });
                 }
                 let items = items(bodies, plane, &f.controls)?;
                 let on_size = matches!(f.controls, ModelControls::Dimension { .. });
@@ -415,6 +586,12 @@ pub(crate) fn step_pmi(annotations: &Annotations, units: &str, bodies: &[&ModelB
                 }
                 Err(why) => report.not_written.push(format!("dimension {} on {}: {why}", c.id, plane.name)),
             }
+        }
+    }
+    for of in sketches {
+        match sketch_dimension(bodies, of) {
+            Ok(d) => pmi.dimensions.push(d),
+            Err(why) => report.not_written.push(format!("dimension {} of sketch {}: {why}", of.dimension.id, of.name)),
         }
     }
     report.datums = letters.len();

@@ -1,0 +1,67 @@
+{
+  "id": "material-birch-plywood",
+  "look": "starter.wood.birch-cream",
+  "card": {
+    "schema_version": 2,
+    "designation": "Birch plywood",
+    "family": "wood",
+    "description": "Sanded all-birch structural plywood, veneers arranged crosswise, bonding class 3 (EN 314-2): UPM's declared performance to EN 13986. The card keeps only the values the declaration gives for every thickness; strength and stiffness change with thickness and belong to the plywood stock items.\nThe density is printed as a mean value, kept as typical. The characteristic density (650 kg/m3) is left off, as the card holds one density.",
+    "sources": [
+      {
+        "id": "UPM-007",
+        "title": "UPM Plywood, Declaration of Performance No. UPM007CPR, \"Structural birch plywood, veneers arranged crosswise, uncoated or coated, 6,5–50 mm\", 1 January 2026",
+        "kind": "public_reference",
+        "license": "Facts cited from UPM's public page; the page is not copied or redistributed.",
+        "reference": "https://www.wisa.com/siteassets/documents/dop/upm007cpr-2026-01-01-en.pdf"
+      }
+    ],
+    "properties": [
+      {
+        "data": {
+          "kind": "density",
+          "kg_m3": 680
+        },
+        "source_id": "UPM-007",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "printed \"Mean density 680 kg/m3\"; one value for all thicknesses"
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "shear_strength",
+          "pa": 9500000.0
+        },
+        "source_id": "UPM-007",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"Char. panel shear\" (N/mm2), printed 9,5 for every thickness, parallel and perpendicular; in-plane panel shear"
+        },
+        "basis": "characteristic"
+      },
+      {
+        "data": {
+          "kind": "thermal_conductivity",
+          "w_m_k": [
+            0.17,
+            0.17,
+            0.17
+          ],
+          "axes": "material123"
+        },
+        "source_id": "UPM-007",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; printed \"Thermal conductivity λ 0,17 W/mK\"; no direction given, so written on all three axes"
+        }
+      }
+    ]
+  }
+}

@@ -8,15 +8,19 @@ use std::io::Write;
 use std::io::{BufReader, Cursor, Read, Seek, SeekFrom};
 use std::sync::Arc;
 
+mod deflate;
 mod drawing;
 mod import_cache;
 mod native_cache;
 mod provenance;
+mod repeats;
 mod text;
 mod thumbnail;
 pub use drawing::{FileKind, file_kind, read_drawing, read_drawing_file, write_drawing_container};
 pub use import_cache::ImportCache;
-pub use native_cache::{CacheStanding, read_design_geometry, take_last_cache_partial, take_last_cache_refusal};
+pub use native_cache::{
+    CacheStanding, import_store_identity, max_model_records, read_design_geometry, take_last_cache_partial, take_last_cache_refusal,
+};
 pub use provenance::{
     OpenPgpSignature, OpenPgpSigner, ProvenanceChain, ProvenanceRecord, ProvenanceReport, ProvenanceSave, ProvenanceSigner, ProvenanceStatus,
     ProvenanceSummary, SignatureSource, Signer,
@@ -32,11 +36,13 @@ use crate::{IoError, Result, design_metadata::replace};
 
 const VERSION: &str = "solidcraft-container/1";
 const LEGACY_VERSION: &str = "solvecraft-container/1";
-const PREVIEW_VERSION: &str = "solidcraft-preview/1";
+const PREVIEW_VERSION: &str = "solidcraft-preview/2";
 const FORM_DRAFT_ENTRY: &str = "recovery/form.json";
 /// Maximum expanded size of the editor source in a recovery package.
 pub const MAX_FORM_DRAFT_BYTES: usize = 64 << 20;
-const MAX_ENTRIES: usize = 10_000;
+/// The most entries of a design file: what a ZIP without ZIP64 can say. Each different mesh is one,
+/// so a design of many small bodies has thousands. 0.70 and earlier read at most 10,000.
+const MAX_ENTRIES: usize = 65_534;
 /// The design file limit in force ([`crate::limits`]): the largest design file read or saved.
 fn max_design() -> usize {
     crate::limits::max_design_bytes()
@@ -75,10 +81,10 @@ const MAX_PREVIEW_BYTES: usize = 8 << 20;
 const MAX_PREVIEW_TRIANGLES: usize = 100_000;
 /// The most bodies the import records parts of one design may hold together. A part is counted
 /// once however many imports name it, since they share what it holds ([`RecordsParts`]). An import
-/// holds at most [`solidcraft_kernel::IMPORT_MAX_BODIES`] (10,000), so this is a hundred imports
+/// holds at most [`solidcraft_kernel::IMPORT_MAX_BODIES`] (100,000), so this is ten imports
 /// of the most bodies one can have, far more than any design keeps. A body takes about 512 bytes
 /// in memory, so the bodies of a design's records parts stay near 512 MB, and the bodies of one
-/// part more (5 MB) while it is refused. Records written inline in `document.json` are not counted
+/// part more (51 MB) while it is refused. Records written inline in `document.json` are not counted
 /// here, as they are read with it. Without this bound, some 6,000 different parts of 10,000 tiny
 /// bodies each fit in what a design may expand to, each about a kilobyte compressed, so a design
 /// file of a few megabytes would fill some 30 GB. Only the bodies are bounded so. The other lists
@@ -94,7 +100,64 @@ const MAX_RECORD_BODIES: usize = 1_000_000;
 /// Untrusted, display-only evaluated meshes. Never used for editing, picking or measurement.
 #[derive(Default)]
 pub struct DesignPreview {
+    /// One mesh per body, in the design's coordinates. A read preview holds every mesh in full.
     pub meshes: Vec<MeshData>,
+    /// For a writer: `instances[i]` says that `meshes[i]` is an earlier mesh placed again, so the
+    /// file keeps that mesh once and this one's placement (a part placed twenty times, #31607).
+    /// Such a mesh needs only its name and colour here. Shorter than `meshes`, or empty: the rest
+    /// are stored in full. Always empty in a read preview.
+    pub instances: Vec<Option<PreviewInstance>>,
+}
+
+/// A display mesh that is another one of the same [`DesignPreview`], moved.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PreviewInstance {
+    /// Index of the mesh shown: an earlier one, stored in full.
+    pub of: usize,
+    /// Where it goes: a point `p` of that mesh shows at `[p.x p.y p.z 1] · placement`
+    /// (`solidcraft_doc::Mat`, `cad_geom::affine::Matrix`).
+    pub placement: [[f64; 4]; 4],
+}
+
+/// A preview entry that is an earlier entry placed again: this magic, the entry's index (u64) and
+/// its placement's sixteen numbers, row by row (f64), all little-endian.
+const PLACED_COPY_MAGIC: &[u8; 8] = b"SCCOPY01";
+const PLACED_COPY_LEN: usize = 8 + 8 + 16 * 8;
+
+fn encode_placed_copy(copy: &PreviewInstance) -> Result<Vec<u8>> {
+    if copy.placement.as_flattened().iter().any(|v| !v.is_finite() || v.abs() > 1e9) {
+        return Err(invalid("preview placement"));
+    }
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(PLACED_COPY_MAGIC);
+    bytes.extend_from_slice(&u64::try_from(copy.of).map_err(invalid)?.to_le_bytes());
+    for v in copy.placement.as_flattened() {
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    Ok(bytes)
+}
+
+/// The copy `bytes` describe, when they are a placed copy's entry; its numbers are checked, its
+/// index is the caller's to check.
+fn decode_placed_copy(bytes: &[u8]) -> Option<Result<PreviewInstance>> {
+    let rest = bytes.strip_prefix(PLACED_COPY_MAGIC)?;
+    Some((|| {
+        if bytes.len() != PLACED_COPY_LEN {
+            return Err(invalid("preview placement length"));
+        }
+        let mut numbers = rest.as_chunks::<8>().0.iter();
+        let of =
+            numbers.next().map(|b| u64::from_le_bytes(*b)).and_then(|n| usize::try_from(n).ok()).ok_or_else(|| invalid("preview placement index"))?;
+        let mut placement = [[0.0; 4]; 4];
+        for cell in placement.as_flattened_mut() {
+            *cell = numbers
+                .next()
+                .map(|b| f64::from_le_bytes(*b))
+                .filter(|v| v.is_finite() && v.abs() <= 1e9)
+                .ok_or_else(|| invalid("preview placement"))?;
+        }
+        Ok(PreviewInstance { of, placement })
+    })())
 }
 
 /// Fast favors interactive file operations; Compact trades CPU time for space.
@@ -115,10 +178,21 @@ impl From<solidcraft_format::FormatError> for IoError {
     fn from(e: solidcraft_format::FormatError) -> Self {
         match e {
             solidcraft_format::FormatError::Cancelled => cancelled(),
+            solidcraft_format::FormatError::TooLarge { size, limit } => invalid(format!(
+                "expanded package too large ({} unpacked; the limit is {}). {}",
+                crate::limits::describe(size),
+                crate::limits::describe(limit),
+                crate::limits::how_to_raise()
+            )),
             e => invalid(e),
         }
     }
 }
+
+/// What opening a drawing file as a design says. Which kind a file is comes from its name, so a
+/// drawing saved under a design's name opens once it has a drawing's (#34211).
+pub(crate) const DRAWING_NOT_A_DESIGN: &str =
+    "this file is a SolidCraft drawing, not a design: give it a .scdwg name and open that (the design it draws opens with it)";
 
 /// Detect the package signature independently of the file name.
 pub fn is_design_container(bytes: &[u8]) -> bool {
@@ -202,6 +276,11 @@ fn part_level(name: &str, length: usize) -> i64 {
     }
 }
 
+/// [`part_level`] as the Deflate encoder takes it.
+fn deflate_level(name: &str, length: usize) -> u32 {
+    u32::try_from(part_level(name, length).clamp(0, 9)).unwrap_or(1)
+}
+
 /// A design container being written, within [`LIMITS`].
 struct PackageWriter(Writer);
 
@@ -235,6 +314,21 @@ fn part_limit(name: &str) -> usize {
 impl PackageWriter {
     fn new() -> PackageWriter {
         PackageWriter(Writer::for_save(SAVE_LIMITS, max_expanded))
+    }
+    /// Add a part of the saved model, compressed: a large one on several threads ([`deflate`]).
+    fn model_part(&mut self, name: &str, bytes: &[u8]) -> Result<()> {
+        if deflate::in_pieces(bytes.len()) {
+            Ok(self.0.deflated_part(name, bytes, &deflate::deflated(bytes, deflate_level(name, bytes.len()))?)?)
+        } else {
+            Ok(self.0.part(name, bytes, true)?)
+        }
+    }
+    /// [`Self::model_part`] for the packed bodies ([`repeats::pack`]), counted as long as they are
+    /// unpacked, so the parts after them leave the reader room to unpack them.
+    fn model_bodies(&mut self, name: &str, packed: &[u8]) -> Result<()> {
+        self.model_part(name, packed)?;
+        self.0.count_unpacked(packed.len(), repeats::unpacked_length(packed).unwrap_or(packed.len()));
+        Ok(())
     }
     fn finish(self) -> Result<Vec<u8>> {
         Ok(self.0.finish()?)
@@ -305,16 +399,75 @@ pub fn write_design_container_with_thumbnail(
 /// The design as it is, for a report (a crash, a bug report): written even when this build would
 /// not open it again, since that may be the fault being reported. Saving uses the writers above.
 pub fn write_design_container_as_is(doc: &Document) -> Result<Vec<u8>> {
-    write_container(doc, DesignCompression::Fast, None, None, None, max_design(), ContainerContents::Design, None)
+    write_container(doc, DesignCompression::Fast, None, None, None, max_design(), ContainerContents::AsIs, None)
+}
+
+/// How container payload blobs are validated when reading a design back.
+///
+/// External opens (`read_design`, `open`) always use [`Self::Full`]: every blob is inflated,
+/// SHA-256 verified against its content-addressed `blobs/<sha256>.<ext>` name, and decoded.
+/// [`reopens`] — the self-check immediately after [`write_container`] — uses
+/// [`Self::WrittenStructureOnly`]: `write_container` just serialized, SHA-256-hashed, and
+/// compressed (or verified byte-for-byte in `copy_part` when reusing) every `step_blob`,
+/// `records_blob`, and `mesh_blob` in the same call, so re-inflating and re-hashing those
+/// compressed payloads seconds later is redundant. Structure-only mode still parses and validates
+/// the full ZIP directory, local headers, `container.json`, `document.json` (and every
+/// `Document` schema/validation rule), `drawings/`, and every blob reference's existence,
+/// `blobs/<sha256>.<ext>` name, part limit, and resolved budget.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BlobReadMode {
+    Full,
+    WrittenStructureOnly,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Count of `step_blob`, `records_blob`, and `mesh_blob` payloads inflated from the ZIP on
+    /// this thread during `read_document` / `reopens` (used by unit tests).
+    static REOPENS_BLOBS_INFLATED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn reset_reopens_blobs_inflated() {
+    REOPENS_BLOBS_INFLATED.with(|count| count.set(0));
+}
+
+#[cfg(test)]
+fn reopens_blobs_inflated() -> usize {
+    REOPENS_BLOBS_INFLATED.with(std::cell::Cell::get)
+}
+
+/// Verify local ZIP headers for optional sidecar entries (`provenance`, `preview`, `thumbnail`,
+/// `saved_model`) when present, without inflating compressed payloads.
+fn check_written_container_parts<R: Read + Seek>(reader: &mut PackageReader<R>) -> Result<()> {
+    for name in [provenance::ENTRY, "cache/preview.json", "cache/preview.bin", "cache/thumbnail.json", "cache/thumbnail.png"]
+        .into_iter()
+        .chain(native_cache::ENTRIES)
+    {
+        if reader.has_part(name) {
+            reader.check_part_header(name, part_limit(name))?;
+        }
+    }
+    Ok(())
 }
 
 /// Design file bytes, refused when this build would not open them again (a value a command let
 /// through that the reader refuses): the save says why instead of writing a file that will not
-/// reopen. They are read as opening the file reads them, but without the size limits for opening
-/// a file: a save is never refused for its size (#18686).
+/// reopen. They are read without the open-size limits (#18686), and for a container just written
+/// by [`write_container`], blob inflation/re-hashing of `step_blob`, `records_blob`, and
+/// `mesh_blob` is skipped while keeping full ZIP directory, manifest, `document.json`, and blob
+/// reference checks.
 pub(crate) fn reopens(bytes: Vec<u8>) -> Result<Vec<u8>> {
-    crate::limits::reading_back(|| crate::read_design(&bytes))
-        .map_err(|e| IoError::Invalid(format!("this design would not open again, so it was not written: {e}")))?;
+    crate::limits::reading_back(|| {
+        if is_design_container(&bytes) {
+            let mut reader = DesignContainerReader::new(Cursor::new(bytes.as_slice()))?;
+            check_written_container_parts(&mut reader.reader)?;
+            read_document_within(&mut reader.reader, MAX_RECORD_BODIES, BlobReadMode::WrittenStructureOnly)
+        } else {
+            crate::read_design(&bytes)
+        }
+    })
+    .map_err(|e| IoError::Invalid(format!("this design would not open again, so it was not written: {e}")))?;
     Ok(bytes)
 }
 
@@ -379,6 +532,7 @@ pub fn write_design_container_with_provenance(
 
 enum ContainerContents<'a> {
     Design,
+    AsIs,
     Recovery(Option<&'a [u8]>),
     Signed(&'a ProvenanceSave<'a>),
 }
@@ -395,6 +549,13 @@ fn write_container(
     contents: ContainerContents<'_>,
     reuse: Option<&[u8]>,
 ) -> Result<Vec<u8>> {
+    let saved = if matches!(contents, ContainerContents::AsIs) { std::borrow::Cow::Borrowed(doc) } else { doc.with_closed_pattern_seeds()? };
+    // Caches built for the open edit may still show the old copies.
+    let (preview, geometry, thumbnail) = match &saved {
+        std::borrow::Cow::Borrowed(_) => (preview, geometry, thumbnail),
+        std::borrow::Cow::Owned(_) => (None, None, None),
+    };
+    let doc = saved.as_ref();
     doc.render.validate().map_err(invalid)?;
     if doc.plugin_data.keys().filter(|key| solidcraft_doc::plugin_data::valid_key(key)).take(solidcraft_doc::plugin_data::MAX_FILES + 1).count()
         > solidcraft_doc::plugin_data::MAX_FILES
@@ -407,8 +568,15 @@ fn write_container(
     if matches!(contents, ContainerContents::Signed(_)) {
         writer.track_parts(provenance::is_authoritative);
     }
-    let mut features = Vec::with_capacity(doc.features.len());
-    for feature in &doc.features {
+    let enforce_record_limits = !matches!(contents, ContainerContents::AsIs);
+    let mut record_bodies = 0usize;
+    let mut seen_record_blobs = std::collections::BTreeSet::<String>::new();
+    // Each feature's record goes to text as it is made: as JSON values the features of a large design
+    // take many times their text. A newer build's file is put back together from their values.
+    let whole = doc.newer_file.is_some();
+    let mut features = Vec::new();
+    let mut features_text = Vec::new();
+    for feature in &solidcraft_doc::in_file(doc).features {
         let replacements = match &feature.kind {
             FeatureKind::Import { step, records, .. } => {
                 // STEP is text and shrinks several times: always compressed, so an import as large
@@ -417,9 +585,26 @@ fn write_container(
                 let mut replaced = fields([("step", Value::String(String::new())), ("step_blob", blob)]);
                 // An import kept as records: they go in a part of their own, compressed as STEP.
                 if let Some(r) = records {
+                    if enforce_record_limits && r.bodies.len() > solidcraft_kernel::IMPORT_MAX_BODIES {
+                        return Err(invalid(format!("import has more than {} bodies", solidcraft_kernel::IMPORT_MAX_BODIES)));
+                    }
                     let text = solidcraft_kernel::records_text(r)?;
+                    let (rec_blob, copied) = blob_reusing_copied(&mut writer, reuse.as_mut(), text.as_bytes(), "records", true)?;
+                    if enforce_record_limits
+                        && let Some(name) = rec_blob.as_str()
+                        && seen_record_blobs.insert(name.to_owned())
+                    {
+                        record_bodies = record_bodies.saturating_add(r.bodies.len());
+                        if record_bodies > MAX_RECORD_BODIES {
+                            return Err(invalid(format!("imports of more than {} bodies in all", MAX_RECORD_BODIES)));
+                        }
+                        if !copied {
+                            let _: solidcraft_kernel::ImportRecords =
+                                serde_json::from_str(&text).map_err(|e| invalid(format!("import records would not open again: {e}")))?;
+                        }
+                    }
                     replaced.insert("records".into(), Value::Null);
-                    replaced.insert("records_blob".into(), blob_reusing(&mut writer, reuse.as_mut(), text.as_bytes(), "records", true)?);
+                    replaced.insert("records_blob".into(), rec_blob);
                 }
                 replaced
             }
@@ -444,13 +629,18 @@ fn write_container(
         // Extra reference fields are added after serializing existing fields.
         let step_blob = replacements.get("step_blob").cloned();
         let records_blob = replacements.get("records_blob").cloned();
-        let mut value = replace(feature, replacements).map_err(invalid)?;
+        let mut value = replace(feature.as_saved().as_ref(), replacements).map_err(invalid)?;
         for (key, blob) in [("step_blob", step_blob), ("records_blob", records_blob)] {
             if let Some(blob) = blob {
                 value.as_object_mut().ok_or_else(|| invalid("feature metadata"))?.insert(key.into(), blob);
             }
         }
-        features.push(value);
+        if whole {
+            features.push(value);
+        } else {
+            features_text.push(if features_text.is_empty() { b'[' } else { b',' });
+            serde_json::to_writer(&mut features_text, &value).map_err(invalid)?;
+        }
     }
     let mut canvases = Vec::with_capacity(doc.canvases.len());
     for canvas in &doc.canvases {
@@ -530,9 +720,15 @@ fn write_container(
             object.insert("drawing_parts".into(), json!(parts));
         }
     }
+    doc.write_identification_slots(&mut metadata).map_err(invalid)?;
     solidcraft_doc::newer_file::restore(doc, &mut metadata);
     doc.plugin_data.write_omissions(&mut metadata);
-    let metadata = serde_json::to_vec(&metadata).map_err(invalid)?;
+    let features_text = (!whole && !doc.features.is_empty()).then(|| {
+        features_text.push(b']');
+        features_text
+    });
+    // The tree takes many times its text: not held while the model cache is made (#37011).
+    let metadata = design_json(metadata, features_text)?;
     writer.part("document.json", &metadata, true)?;
     // What a newer build's file holds beside the design goes back as it came.
     let mut container = doc.newer_file.as_ref().and_then(|file| file.container.clone()).unwrap_or_else(|| json!({"format": VERSION}));
@@ -569,7 +765,7 @@ fn write_container(
     match contents {
         ContainerContents::Recovery(Some(draft)) => writer.part(FORM_DRAFT_ENTRY, draft, true)?,
         ContainerContents::Signed(save) => provenance::write(save, &mut writer, &metadata, &container_bytes, &doc.format, &doc.format_pending)?,
-        ContainerContents::Design | ContainerContents::Recovery(None) => {}
+        ContainerContents::Design | ContainerContents::AsIs | ContainerContents::Recovery(None) => {}
     }
     // The model cache is optional: one that does not fit the container keeps fewer states, or is
     // left out, never a failed save. Encoding it is a save's longest step: not begun once cancelled.
@@ -591,8 +787,8 @@ fn write_container(
         let [manifest_entry, payload_entry] = native_cache::ENTRIES;
         // Deflated whatever the policy: the encoded bodies shrink about fourfold to tenfold, faster
         // than the extra bytes would be written and read.
-        writer.part(manifest_entry, &manifest, true)?;
-        writer.part(payload_entry, &data, true)?;
+        writer.model_part(manifest_entry, &manifest)?;
+        writer.model_bodies(payload_entry, &data)?;
     }
     if let Some((manifest, data)) = preview.and_then(|p| encode_preview(p, &metadata).ok())
         && writer.room(2, manifest.len().saturating_add(data.len()), budget)
@@ -607,6 +803,24 @@ fn write_container(
     }
     let bytes = writer.finish()?;
     Ok(bytes)
+}
+
+/// A design's record as text, with `features`, the text of its features, in place of the ones it has.
+fn design_json(record: Value, features: Option<Vec<u8>>) -> Result<Vec<u8>> {
+    let (Value::Object(fields), Some(features)) = (&record, features) else { return serde_json::to_vec(&record).map_err(invalid) };
+    let mut out = Vec::with_capacity(features.len() + 4096);
+    for (key, value) in fields {
+        out.push(if out.is_empty() { b'{' } else { b',' });
+        serde_json::to_writer(&mut out, key).map_err(invalid)?;
+        out.push(b':');
+        if key == "features" {
+            out.extend_from_slice(&features);
+        } else {
+            serde_json::to_writer(&mut out, value).map_err(invalid)?;
+        }
+    }
+    out.push(b'}');
+    Ok(out)
 }
 
 fn validate_mesh(mesh: &MeshData) -> Result<()> {
@@ -822,6 +1036,24 @@ fn decode_cloud(bytes: &[u8], cloud: &mut solidcraft_doc::point_cloud::PointClou
     cloud.check().map_err(invalid)
 }
 
+/// Fills `cloud`, read from its record with empty points and numbers, from the parts its record
+/// names, and checks it whole. Every reader of a container reads its clouds here.
+fn hydrate_cloud<R: Read + Seek>(
+    reader: &mut PackageReader<R>,
+    refs: Option<&PointCloudBlobRefs>,
+    cloud: &mut solidcraft_doc::point_cloud::PointCloud,
+) -> Result<()> {
+    if !cloud.points.is_empty() || !cloud.colors.is_empty() {
+        return Err(invalid("ambiguous embedded points and blob"));
+    }
+    if let Some(BlobField::Present(opt)) = refs.map(|r| &r.complex_blob) {
+        let complex_name = opt.as_deref().ok_or_else(|| invalid("missing `complex_blob` reference"))?;
+        decode_complex(reader.blob_named(complex_name, "complex")?, &mut cloud.complex)?;
+    }
+    let points_name = refs.and_then(|r| r.points_blob.as_deref()).ok_or_else(|| invalid("missing `points_blob` reference"))?;
+    decode_cloud(reader.blob_named(points_name, "points")?, cloud)
+}
+
 /// A design container being read, within [`LIMITS`].
 struct PackageReader<R: Read + Seek>(Reader<R>);
 
@@ -852,6 +1084,16 @@ fn blob_reusing(
     writer.blob_reusing(bytes, extension, compressed, reuse.map(|r| &mut r.0)).map_err(IoError::from)
 }
 
+fn blob_reusing_copied(
+    writer: &mut PackageWriter,
+    reuse: Option<&mut PackageReader<Cursor<&[u8]>>>,
+    bytes: &[u8],
+    extension: &str,
+    compressed: bool,
+) -> Result<(Value, bool)> {
+    writer.blob_reusing_copied(bytes, extension, compressed, reuse.map(|r| &mut r.0)).map_err(IoError::from)
+}
+
 impl<R: Read + Seek> PackageReader<R> {
     fn new(source: R) -> Result<Self> {
         Ok(Self(Reader::new(source, LIMITS)?))
@@ -865,19 +1107,51 @@ fn encode_preview(preview: &DesignPreview, document: &[u8]) -> Result<(Vec<u8>, 
     let mut data = Vec::new();
     let mut entries = Vec::new();
     let mut triangles = 0usize;
-    for mesh in &preview.meshes {
-        triangles = triangles.saturating_add(mesh.triangles.len() / 3);
-        let size = mesh
+    // The bounds count what a reader gets back: a placed copy as the whole mesh it shows, so the
+    // same designs keep a preview as when every copy was stored in full. `full[i]` is entry i's
+    // length stored in full, `None` for a copy.
+    let mut expanded = 0usize;
+    let mut full: Vec<Option<usize>> = Vec::new();
+    for (index, mesh) in preview.meshes.iter().enumerate() {
+        let copy = preview.instances.get(index).and_then(Option::as_ref);
+        let (shown, shown_len) = match copy {
+            // Only an earlier mesh stored in full can be shown again.
+            Some(copy) => match (preview.meshes.get(copy.of), full.get(copy.of).copied().flatten()) {
+                (Some(shown), Some(len)) => (shown, Some(len)),
+                _ => return Err(invalid("preview placed copy")),
+            },
+            None => (mesh, None),
+        };
+        triangles = triangles.saturating_add(shown.triangles.len() / 3);
+        let size = shown
             .positions
             .len()
             .saturating_mul(8)
-            .saturating_add(mesh.triangles.len().saturating_mul(4))
-            .saturating_add(mesh.corner_normals.len().saturating_mul(8))
+            .saturating_add(shown.triangles.len().saturating_mul(4))
+            .saturating_add(shown.corner_normals.len().saturating_mul(8))
             .saturating_add(32);
-        if data.len().saturating_add(size) > MAX_PREVIEW_BYTES || triangles > MAX_PREVIEW_TRIANGLES || mesh.name.len() > 1024 {
+        if expanded.saturating_add(size) > MAX_PREVIEW_BYTES || triangles > MAX_PREVIEW_TRIANGLES || mesh.name.len() > 1024 {
             return Err(invalid("preview budget"));
         }
-        let bytes = encode_mesh(mesh)?;
+        // A mesh smaller than a placement is written whole where it is placed: the stored bytes
+        // then never pass the bytes a reader gets back.
+        let placement = copy.filter(|_| shown_len.is_some_and(|len| len >= PLACED_COPY_LEN));
+        let bytes = match (placement, copy) {
+            (Some(copy), _) => encode_placed_copy(copy)?,
+            (None, Some(copy)) => {
+                let mut whole = shown.clone();
+                whole.positions = cad_geom::placed_copy::placed_points(&copy.placement, &shown.positions).into();
+                whole.corner_normals = cad_geom::placed_copy::placed_directions(&copy.placement, &shown.corner_normals).into();
+                encode_mesh(&whole)?
+            }
+            (None, None) => encode_mesh(mesh)?,
+        };
+        // The reader refuses a payload past the bound, so a preview it could not read is not written.
+        if data.len().saturating_add(bytes.len()) > MAX_PREVIEW_BYTES {
+            return Err(invalid("preview payload budget"));
+        }
+        expanded = expanded.saturating_add(shown_len.unwrap_or(bytes.len()));
+        full.push(placement.is_none().then_some(bytes.len()));
         entries.push(json!({"name":mesh.name,"color":mesh.color,"offset":data.len(),"length":bytes.len()}));
         data.extend_from_slice(&bytes);
     }
@@ -998,6 +1272,11 @@ fn read_preview<R: Read + Seek>(reader: &mut PackageReader<R>) -> Result<DesignP
     let mut preview = DesignPreview::default();
     let mut end = 0usize;
     let mut triangles = 0usize;
+    // As the writer counts them: a placed copy is the whole mesh it shows, so a small file cannot
+    // unfold into more than a preview may hold. `full[i]` is entry i's length stored in full,
+    // `None` for a copy.
+    let mut expanded = 0usize;
+    let mut full: Vec<Option<usize>> = Vec::new();
     for entry in entries {
         let offset = entry.get("offset").and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok()).ok_or_else(|| invalid("preview offset"))?;
         let length = entry.get("length").and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok()).ok_or_else(|| invalid("preview length"))?;
@@ -1013,9 +1292,33 @@ fn read_preview<R: Read + Seek>(reader: &mut PackageReader<R>) -> Result<DesignP
             corner_normals: Default::default(),
             fan_diagonals: Default::default(),
         };
-        decode_mesh(data.get(offset..end).ok_or_else(|| invalid("truncated preview"))?, &mut mesh)?;
+        let bytes = data.get(offset..end).ok_or_else(|| invalid("truncated preview"))?;
+        let shown_len = match decode_placed_copy(bytes) {
+            // An earlier mesh stored in full, placed again: this body's mesh is that one, moved.
+            Some(copy) => {
+                let copy = copy?;
+                let (Some(shown), Some(len)) = (preview.meshes.get(copy.of), full.get(copy.of).copied().flatten()) else {
+                    return Err(invalid("preview placed copy"));
+                };
+                // The shape is the earlier mesh's; the name and colour are this entry's, read below.
+                mesh = shown.clone();
+                mesh.name = String::new();
+                mesh.color = None;
+                mesh.positions = cad_geom::placed_copy::placed_points(&copy.placement, &shown.positions).into();
+                mesh.corner_normals = cad_geom::placed_copy::placed_directions(&copy.placement, &shown.corner_normals).into();
+                validate_mesh(&mesh)?;
+                full.push(None);
+                len
+            }
+            None => {
+                decode_mesh(bytes, &mut mesh)?;
+                full.push(Some(length));
+                length
+            }
+        };
+        expanded = expanded.saturating_add(shown_len);
         triangles = triangles.saturating_add(mesh.triangles.len() / 3);
-        if triangles > MAX_PREVIEW_TRIANGLES {
+        if triangles > MAX_PREVIEW_TRIANGLES || expanded > MAX_PREVIEW_BYTES {
             return Err(invalid("preview triangles"));
         }
         mesh.name = entry.get("name").and_then(Value::as_str).filter(|n| n.len() <= 1024).ok_or_else(|| invalid("preview name"))?.into();
@@ -1043,13 +1346,16 @@ fn read_preview<R: Read + Seek>(reader: &mut PackageReader<R>) -> Result<DesignP
 /// This type does not turn untrusted cached data into editable geometry.
 pub struct DesignContainerReader<R: Read + Seek> {
     reader: PackageReader<R>,
+    /// The fitted rounds of a model cache another build wrote, once a cache's manifest was read:
+    /// [`Self::read_document`] keeps their radii.
+    other_rounds: Option<native_cache::OtherRounds>,
 }
 
 impl<'a> DesignContainerReader<Cursor<&'a [u8]>> {
     /// Inspect only bytes this process just wrote. Report the expanded opening limit separately so
     /// an oversized save can still inspect its cache and keep its provenance chain.
     pub fn from_written_bytes(bytes: &'a [u8]) -> Result<Self> {
-        Ok(Self { reader: PackageReader(Reader::with_open_limits(Cursor::new(bytes), WRITTEN_LIMITS, Some(LIMITS))?) })
+        Ok(Self { reader: PackageReader(Reader::with_open_limits(Cursor::new(bytes), WRITTEN_LIMITS, Some(LIMITS))?), other_rounds: None })
     }
 
     /// Whether the directory of the just-written container exceeds a part or total opening limit.
@@ -1061,7 +1367,7 @@ impl<'a> DesignContainerReader<Cursor<&'a [u8]>> {
 impl<R: Read + Seek> DesignContainerReader<R> {
     /// Open a container (not plain JSON), enforcing the same budgets as byte IO.
     pub fn new(source: R) -> Result<Self> {
-        Ok(Self { reader: PackageReader::new(source)? })
+        Ok(Self { reader: PackageReader::new(source)?, other_rounds: None })
     }
 
     /// Optional display-only data. Corruption or incompatibility is a cache miss.
@@ -1072,6 +1378,12 @@ impl<R: Read + Seek> DesignContainerReader<R> {
             let document = self.reader.document(16 << 20).ok()?;
             native_cache::geometry_preview(&document, &self.geometry()?).ok()
         })
+    }
+
+    /// The preview mesh the file holds, `None` when it has none: unlike [`Self::preview`], none is
+    /// made from the model cache.
+    pub fn stored_preview(&mut self) -> Option<DesignPreview> {
+        read_preview(&mut self.reader).ok()
     }
 
     /// Portable PNG picture only; no source blobs or geometry are evaluated.
@@ -1115,19 +1427,72 @@ impl<R: Read + Seek> DesignContainerReader<R> {
         native_cache::read_geometry_any_build(&mut self.reader, &document).ok()
     }
 
-    /// Consume the reader, resolving every required blob before returning a document.
+    /// Consume the reader, resolving every required blob before returning a document. A fillet
+    /// that reduces its radius to fit keeps the one it had in a model another build saved
+    /// ([`solidcraft_doc::SavedRadii`]).
     pub fn read_document(mut self) -> Result<Document> {
-        read_document(&mut self.reader)
+        let mut doc = read_document(&mut self.reader)?;
+        self.keep_saved_radii(&mut doc);
+        Ok(doc)
+    }
+
+    /// Give `doc`'s reduced fillets the radii another build's model cache in this file has for
+    /// them. A signed file's cache is not covered by its signature, so its fillets get none.
+    fn keep_saved_radii(&mut self, doc: &mut Document) {
+        if !doc.reduces_fillets() {
+            return;
+        }
+        let signed = self.has_provenance();
+        if !signed && self.other_rounds.is_none() {
+            // The caller read no cache: its manifest is read here.
+            let _ = self.manifest_before_document();
+        }
+        // Only the bodies a reduced round was made on are read.
+        let kept = self.other_rounds.take().filter(|_| !signed).map(|rounds| (rounds.by_another(), rounds.keep(&mut self.reader, doc)));
+        let (by_another, fillets, why) = match kept {
+            Some((by_another, unknown)) => (by_another, unknown, "the file's model does not hold it"),
+            // A design in this version's format was reduced by it, or nearly so.
+            None if !self.reader.document(max_design()).is_ok_and(|bytes| older_format(&bytes)) => return,
+            None => {
+                let why = if signed { "a signed file's model is not read" } else { "the file was saved without its model" };
+                (true, doc.fillets_without_saved_radii().into_iter().map(|n| format!("`{n}`")).collect(), why)
+            }
+        };
+        if !fillets.is_empty() {
+            doc.load_warnings.push(format!(
+                "{}: the radius is reduced to fit, and the round it was saved with is not known ({why}), so it is the largest that fits now, which can be larger than it was",
+                first_few(&fillets)
+            ));
+        }
+        // No model has a size for a fillet that was suppressed when it was saved.
+        let suppressed: Vec<String> =
+            if by_another { doc.suppressed_fillets_without_saved_radii().into_iter().map(|n| format!("`{n}`")).collect() } else { Vec::new() };
+        if !suppressed.is_empty() {
+            doc.load_warnings.push(format!(
+                "{}: suppressed when the file was saved, so a radius it was reduced to before is not known; unsuppressed, it gets the largest that fits now, which can be larger than it was",
+                first_few(&suppressed)
+            ));
+        }
+    }
+
+    /// The model cache's manifest and how it stands, noting its fitted rounds when another
+    /// build wrote it ([`Self::read_document`]).
+    fn manifest_before_document(&mut self) -> Option<(Value, CacheStanding)> {
+        if !self.has_model_cache() {
+            return None;
+        }
+        // Opening needs these same bytes for the authoritative document anyway. Point cloud
+        // properties can exceed the metadata budget of a standalone preview.
+        let document = self.reader.document(max_design()).ok()?;
+        let (manifest, standing) = native_cache::read_manifest(&mut self.reader, &document).ok()?;
+        self.other_rounds = Some(native_cache::OtherRounds::of(&manifest));
+        Some((manifest, standing))
     }
 
     /// [`Self::cache_before_document`], a stale cache's bodies left unread: `Err` with its
     /// manifest, read and checked as that reads it ([`UnreadStale`]).
     fn cache_or_stale_manifest(&mut self) -> Option<std::result::Result<(solidcraft_doc::SavedModel, CacheStanding), Value>> {
-        if !self.has_model_cache() {
-            return None;
-        }
-        let document = self.reader.document(max_design()).ok()?;
-        match native_cache::read_manifest(&mut self.reader, &document).ok()? {
+        match self.manifest_before_document()? {
             (manifest, CacheStanding::Stale) => Some(Err(manifest)),
             (manifest, standing) => native_cache::decode_geometry(&mut self.reader, manifest).ok().map(|model| Ok((model, standing))),
         }
@@ -1135,21 +1500,27 @@ impl<R: Read + Seek> DesignContainerReader<R> {
 
     /// [`Self::geometry`] when [`Self::read_document`] follows: it validates the document.
     fn geometry_before_document(&mut self) -> Option<solidcraft_doc::SavedModel> {
-        match self.cache_before_document()? {
-            (model, CacheStanding::Current) => Some(model),
-            (_, CacheStanding::Stale) => None,
+        // This caller never displays stale bodies, so stop at their manifest.
+        self.cache_or_stale_manifest()?.ok().map(|(model, _)| model)
+    }
+
+    /// The model cache another build wrote for exactly this document, decoded. `None` for a signed
+    /// file, and for a cache this build takes, which is told by its manifest and not decoded.
+    fn stale_geometry(&mut self) -> Option<solidcraft_doc::SavedModel> {
+        if self.has_provenance() || !self.has_model_cache() {
+            return None;
+        }
+        let document = self.reader.document(max_design()).ok()?;
+        match native_cache::read_manifest(&mut self.reader, &document).ok()? {
+            (manifest, CacheStanding::Stale) => native_cache::decode_geometry(&mut self.reader, manifest).ok(),
+            (_, CacheStanding::Current) => None,
         }
     }
 
     /// [`Self::geometry_before_document`], a stale cache too, saying which it read.
     fn cache_before_document(&mut self) -> Option<(solidcraft_doc::SavedModel, CacheStanding)> {
-        if !self.has_model_cache() {
-            return None;
-        }
-        // Opening needs these same bytes for the authoritative document anyway. Point cloud
-        // properties can exceed the metadata budget of a standalone preview.
-        let document = self.reader.document(max_design()).ok()?;
-        native_cache::read_geometry_before_document(&mut self.reader, &document).ok()
+        let (manifest, standing) = self.manifest_before_document()?;
+        native_cache::decode_geometry(&mut self.reader, manifest).ok().map(|model| (model, standing))
     }
 
     /// What this container's design is read from, as a digest: `document.json` and every other
@@ -1282,6 +1653,12 @@ pub fn design_content_sha256(bytes: &[u8]) -> Result<String> {
 #[derive(serde::Deserialize)]
 struct LinkPath {
     path: String,
+    /// The fingerprint of the file as the design last read it (`DesignLink::file_sha256`).
+    #[serde(default)]
+    file_sha256: Option<String>,
+    /// Present when an importer read the file (`DesignLink::importer`).
+    #[serde(default)]
+    importer: Option<serde::de::IgnoredAny>,
 }
 
 /// Serde skips the rest of the document, including any inline geometry.
@@ -1291,36 +1668,83 @@ struct ComponentLinks {
     format: Option<String>,
     #[serde(default)]
     links: std::collections::BTreeMap<u64, LinkPath>,
+    /// The design was saved without its linked bodies (`Document::linked_bodies_left_out`).
+    #[serde(default)]
+    linked_bodies_left_out: bool,
+}
+
+/// A component link of a design that keeps its linked bodies in its own file
+/// ([`read_design_kept_links_bytes`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeptLink {
+    /// The file the link names, as the design stores it (relative to its own folder once saved).
+    pub path: String,
+    /// The fingerprint of that file as the design last read it; `None` for a link made before
+    /// one was kept.
+    pub file_sha256: Option<String>,
+    /// An importer read the file, which then has no content fingerprint.
+    pub importer: bool,
 }
 
 fn design_format_tag<'de, D: serde::Deserializer<'de>>(input: D) -> std::result::Result<Option<String>, D::Error> {
     <String as serde::Deserialize>::deserialize(input).map(Some)
 }
 
+/// Whether a document with this format tag is a design. The design reader also accepts untagged
+/// format 1 documents.
+fn check_design_format(tag: Option<&str>) -> Result<()> {
+    if tag.is_some_and(|tag| solidcraft_doc::format::version_of(tag).is_none_or(|n| n == 0)) {
+        return Err(invalid("this file is not a SolidCraft design"));
+    }
+    Ok(())
+}
+
 impl ComponentLinks {
+    fn checked(self) -> Result<Self> {
+        check_design_format(self.format.as_deref())?;
+        Ok(self)
+    }
+
     fn paths(self) -> Result<Vec<String>> {
-        // The design reader also accepts untagged format 1 documents.
-        if self.format.as_deref().is_some_and(|tag| solidcraft_doc::format::version_of(tag).is_none_or(|n| n == 0)) {
-            return Err(invalid("this file is not a SolidCraft design"));
-        }
-        Ok(self.links.into_values().map(|link| link.path).collect())
+        Ok(self.checked()?.links.into_values().map(|link| link.path).collect())
     }
 }
 
-fn read_package_component_links(reader: &mut PackageReader<impl Read + Seek>) -> Result<ComponentLinks> {
+/// What `T` takes of a package's document; serde skips the rest.
+fn read_package_document_part<T: serde::de::DeserializeOwned>(reader: &mut PackageReader<impl Read + Seek>) -> Result<T> {
     reader.read_part_with("document.json", max_design(), |part, _| serde_json::from_reader(BufReader::new(part)).map_err(invalid))
 }
 
 /// Read only the component links from an already read design. There is no evaluation or blob
 /// hydration.
 pub fn read_design_link_paths_bytes(bytes: &[u8]) -> Result<Vec<String>> {
+    component_links_bytes(bytes)?.paths()
+}
+
+fn component_links_bytes(bytes: &[u8]) -> Result<ComponentLinks> {
     crate::limits::check(crate::limits::Kind::Design, bytes.len() as u64).map_err(invalid)?;
-    let links: ComponentLinks = if is_design_container(bytes) {
-        read_package_component_links(&mut PackageReader::new(Cursor::new(bytes))?)?
+    if is_design_container(bytes) {
+        read_package_document_part(&mut PackageReader::new(Cursor::new(bytes))?)
     } else {
-        serde_json::from_slice(bytes).map_err(invalid)?
-    };
-    links.paths()
+        serde_json::from_slice(bytes).map_err(invalid)
+    }
+}
+
+/// The component links of an already read design whose bodies the design holds in its own file,
+/// each with the fingerprint of the file it read them from, read from `document.json` alone. A
+/// design saved without its linked bodies reads them from their files again as it opens, so it
+/// gives none; so does a link to a design that came from the session (no file).
+pub fn read_design_kept_links_bytes(bytes: &[u8]) -> Result<Vec<KeptLink>> {
+    let links = component_links_bytes(bytes)?.checked()?;
+    if links.linked_bodies_left_out {
+        return Ok(Vec::new());
+    }
+    Ok(links
+        .links
+        .into_values()
+        .filter(|link| !link.path.is_empty())
+        .map(|link| KeptLink { path: link.path, file_sha256: link.file_sha256, importer: link.importer.is_some() })
+        .collect())
 }
 
 /// Inspect a design's component link paths and authored content SHA-256 fingerprint in a single
@@ -1366,34 +1790,94 @@ pub fn inspect_design_links_and_content_sha256(bytes: &[u8]) -> (Result<Vec<Stri
 /// container payloads. Paths a design names must pass the design-path policy first. Skip a
 /// document that would exceed the remaining scan budget and return `None`.
 pub fn read_design_link_paths_file(path: &str, from: Option<&str>, scan_left: &mut u64) -> Result<Option<Vec<String>>> {
-    let mut charge = |length| {
+    let links: Option<ComponentLinks> = read_document_part_file(path, from, |length| {
         let Some(left) = scan_left.checked_sub(length) else { return false };
         *scan_left = left;
         true
-    };
+    })?;
+    links.map(ComponentLinks::paths).transpose()
+}
+
+/// What `T` takes of the document of the design file at `path`, which the design at `from` names,
+/// with nothing else of the file read. `None`: `charge`, asked with the document's length, said
+/// no.
+fn read_document_part_file<T: serde::de::DeserializeOwned>(path: &str, from: Option<&str>, mut charge: impl FnMut(u64) -> bool) -> Result<Option<T>> {
     crate::vfs::check_design_path(path, from).map_err(invalid)?;
     let mut source = open_regular_file(path)?;
-    let links: ComponentLinks = if is_container_source(&mut source)? {
+    if is_container_source(&mut source)? {
         let mut reader = PackageReader::new(source)?;
         if !charge(reader.part_length("document.json")?) {
             return Ok(None);
         }
-        read_package_component_links(&mut reader)?
-    } else {
-        let length = source.seek(SeekFrom::End(0)).map_err(invalid)?;
-        crate::limits::check(crate::limits::Kind::Design, length).map_err(invalid)?;
-        if !charge(length) {
-            return Ok(None);
-        }
-        source.seek(SeekFrom::Start(0)).map_err(invalid)?;
-        let mut source = source.take(length + 1);
-        let links = serde_json::from_reader(BufReader::new(&mut source)).map_err(invalid)?;
-        if source.limit() != 1 {
-            return Err(invalid("design length changed while checking links"));
-        }
-        links
-    };
-    links.paths().map(Some)
+        return read_package_document_part(&mut reader).map(Some);
+    }
+    let length = source.seek(SeekFrom::End(0)).map_err(invalid)?;
+    crate::limits::check(crate::limits::Kind::Design, length).map_err(invalid)?;
+    if !charge(length) {
+        return Ok(None);
+    }
+    source.seek(SeekFrom::Start(0)).map_err(invalid)?;
+    let mut source = source.take(length + 1);
+    let part = serde_json::from_reader(BufReader::new(&mut source)).map_err(invalid)?;
+    if source.limit() != 1 {
+        return Err(invalid("design length changed while checking links"));
+    }
+    Ok(Some(part))
+}
+
+/// A component of a design that is a link, as [`read_design_linked_components_file`] reads it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkedComponent {
+    /// The file the link names, as the design stores it (relative to its own folder once saved).
+    /// Empty for a design that came from the session and has no file.
+    pub path: String,
+    /// The file is a design, not a STEP file or one an importer read.
+    pub design: bool,
+    /// The selected row of that design's configurations, by id.
+    pub configuration: Option<u64>,
+    /// The components the link keeps for the ones of its design: the component in this design,
+    /// by the linked design's component id. `None`: the link keeps no components.
+    pub components: Option<std::collections::BTreeMap<u64, u64>>,
+}
+
+/// The linked components of the design file at `path`, which the design at `from` names, by
+/// component id. Only the links are read, no geometry, as in [`read_design_link_paths_file`].
+pub fn read_design_linked_components_file(path: &str, from: Option<&str>) -> Result<std::collections::BTreeMap<u64, LinkedComponent>> {
+    #[derive(serde::Deserialize)]
+    struct Tree {
+        #[serde(default)]
+        components: std::collections::BTreeMap<u64, u64>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Link {
+        path: String,
+        #[serde(default)]
+        step_names: Option<serde::de::IgnoredAny>,
+        #[serde(default)]
+        importer: Option<serde::de::IgnoredAny>,
+        #[serde(default)]
+        configuration: Option<u64>,
+        #[serde(default)]
+        tree: Option<Tree>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Links {
+        #[serde(default, deserialize_with = "design_format_tag")]
+        format: Option<String>,
+        #[serde(default)]
+        links: std::collections::BTreeMap<u64, Link>,
+    }
+    let read: Option<Links> = read_document_part_file(path, from, |_| true)?;
+    let read = read.ok_or_else(|| invalid("the design's links were not read"))?;
+    check_design_format(read.format.as_deref())?;
+    Ok(read
+        .links
+        .into_iter()
+        .map(|(id, link)| {
+            let design = link.step_names.is_none() && link.importer.is_none();
+            (id, LinkedComponent { path: link.path, design, configuration: link.configuration, components: link.tree.map(|tree| tree.components) })
+        })
+        .collect())
 }
 
 pub(super) fn read(bytes: &[u8]) -> Result<Document> {
@@ -1415,8 +1899,10 @@ pub fn read_recovery_container(bytes: &[u8]) -> Result<(Document, Option<Vec<u8>
     if !is_design_container(bytes) {
         return Ok((crate::read_design(bytes)?, None));
     }
-    let mut reader = PackageReader::new(Cursor::new(bytes))?;
-    let doc = read_document(&mut reader)?;
+    let mut container = DesignContainerReader::new(Cursor::new(bytes))?;
+    let mut doc = read_document(&mut container.reader)?;
+    container.keep_saved_radii(&mut doc);
+    let reader = &mut container.reader;
     let draft = reader.has_part(FORM_DRAFT_ENTRY).then(|| reader.limited_part(FORM_DRAFT_ENTRY, MAX_FORM_DRAFT_BYTES)).transpose()?;
     Ok((doc, draft))
 }
@@ -1452,10 +1938,53 @@ pub fn read_design_file(path: &str, notify: Option<impl FnOnce(DesignPreview)>) 
 /// evaluated from its timeline, never from a cache its signature does not cover. The entry and
 /// the model come from the same bytes, so the decision is about the file the model came from.
 pub fn read_design_with_model(bytes: &[u8]) -> Result<(Document, Option<solidcraft_doc::SavedModel>)> {
+    let (doc, model, _) = read_design_for_rebuild(bytes, false)?;
+    Ok((doc, model))
+}
+
+/// As [`read_design_with_model`], optionally identifying a rebuild for reuse. The key
+/// comes from the same reader as the document. Signed containers never supply either
+/// a model or a key, even when their provenance cannot be decoded.
+pub fn read_design_for_rebuild(bytes: &[u8], identify: bool) -> Result<(Document, Option<solidcraft_doc::SavedModel>, Option<String>)> {
     let _span = solidcraft_profile::span("io", "read_design_file");
     let mut reader = DesignContainerReader::new(Cursor::new(bytes))?;
-    let model = if reader.has_provenance() { None } else { reader.geometry_before_document() };
-    Ok((reader.read_document()?, model))
+    if reader.has_provenance() {
+        return Ok((reader.read_document()?, None, None));
+    }
+    let model = reader.geometry_before_document();
+    let read = if identify && model.is_none() { reader.content_digest().ok() } else { None };
+    // A rebuild that ignores a file's older geometry must never satisfy an Open
+    // that compares the two and keeps differing saved bodies. Separate their keys
+    // without decoding obsolete geometry (#32539). With no model, both can share.
+    let separate = reader.has_model_cache();
+    let doc = reader.read_document()?;
+    let key = read.map(|read| {
+        let content = content_digest(&read, &doc);
+        if separate { format!("rebuild:{content}") } else { content }
+    });
+    Ok((doc, model, key))
+}
+
+/// A design container already in memory, with the model cache another build wrote for exactly
+/// its document ([`DesignFile::stale`]), which [`read_design_with_model`] leaves out. `None` for a
+/// plain JSON design, a signed one, one without a cache, or one whose cache this build takes.
+pub fn read_design_with_stale_model(bytes: &[u8]) -> Option<(Document, solidcraft_doc::SavedModel)> {
+    if !is_design_container(bytes) {
+        return None;
+    }
+    let mut reader = DesignContainerReader::new(Cursor::new(bytes)).ok()?;
+    let model = reader.stale_geometry()?;
+    Some((reader.read_document().ok()?, model))
+}
+
+/// The model of [`read_design_with_stale_model`] without its document, for a caller that has read
+/// the design from these `bytes`. A cache this build takes is told by its manifest, so its bodies
+/// are not decoded a second time.
+pub fn read_stale_model(bytes: &[u8]) -> Option<solidcraft_doc::SavedModel> {
+    if !is_design_container(bytes) {
+        return None;
+    }
+    DesignContainerReader::new(Cursor::new(bytes)).ok()?.stale_geometry()
 }
 
 /// A design file read for opening ([`read_design_file_once`]): its document, the model it keeps,
@@ -1571,7 +2100,7 @@ impl UnreadStale {
 /// Another handle on the open file `source`, to read a stale cache later from ([`UnreadStale`]).
 #[cfg(not(target_arch = "wasm32"))]
 fn spare_handle(source: &FileSource) -> Option<FileSource> {
-    source.try_clone().ok()
+    source.0.try_clone().ok().map(crate::vfs::NotedFile)
 }
 
 /// None in a browser, which reads a stale cache at once.
@@ -1618,7 +2147,7 @@ fn read_design_file_for(
     let _span = solidcraft_profile::span("io", "read_design_file");
     let mut source = open_regular_file(path)?;
     #[cfg(not(target_arch = "wasm32"))]
-    let disk = crate::design_lock::FileStamp::from_file(&source);
+    let disk = crate::design_lock::FileStamp::from_file(&source.0);
     #[cfg(target_arch = "wasm32")]
     let disk: Option<crate::design_lock::FileStamp> = None;
     if !is_container_source(&mut source)? {
@@ -1674,12 +2203,12 @@ fn read_design_file_for(
     // Read the same open file, after notifying the caller of its preview. The container
     // reader seeks between entries, so the bytes it visits need not cover the whole file.
     #[cfg(not(target_arch = "wasm32"))]
-    let disk = disk.map(|stamp| stamp.with_file_digest(&mut source));
+    let disk = disk.map(|stamp| stamp.with_file_digest(&mut source.0));
     Ok(DesignFile { doc, disk, model, signed, chain, report, stale, shown, content })
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-type FileSource = std::fs::File;
+type FileSource = crate::vfs::NotedFile;
 #[cfg(target_arch = "wasm32")]
 type FileSource = Cursor<Vec<u8>>;
 
@@ -1689,16 +2218,16 @@ fn open_regular_file(path: &str) -> Result<FileSource> {
     #[cfg(not(target_arch = "wasm32"))]
     let mut source = {
         crate::vfs::check(path).map_err(invalid)?;
-        let metadata = std::fs::metadata(path).map_err(invalid)?;
+        let metadata = std::fs::metadata(path).inspect_err(crate::vfs::unread).map_err(invalid)?;
         if !metadata.is_file() {
             return Err(invalid("not a regular file"));
         }
         crate::limits::check(crate::limits::Kind::Design, metadata.len()).map_err(invalid)?;
-        let file = std::fs::File::open(path).map_err(invalid)?;
+        let file = std::fs::File::open(path).inspect_err(crate::vfs::unread).map_err(invalid)?;
         if !file.metadata().map_err(invalid)?.is_file() {
             return Err(invalid("not a regular file"));
         }
-        file
+        crate::vfs::NotedFile(file)
     };
     #[cfg(target_arch = "wasm32")]
     let mut source = Cursor::new(crate::vfs::read(path, max_design()).map_err(invalid)?);
@@ -1755,21 +2284,77 @@ struct RecordsParts {
     newer: bool,
 }
 
+/// Inflate and SHA-256-verify a `step`, `records`, or `mesh` blob, recording actual inflations
+/// in tests so `reopens()` can assert zero redundant payload decompression.
+fn read_inflated_blob<'a, R: Read + Seek>(reader: &'a mut PackageReader<R>, name: &str, extension: &str) -> Result<&'a [u8]> {
+    #[cfg(test)]
+    let was_cached = reader.has_cached_blob(name);
+    let bytes = reader.blob_named(name, extension)?;
+    #[cfg(test)]
+    if !was_cached {
+        REOPENS_BLOBS_INFLATED.with(|count| count.set(count.get() + 1));
+    }
+    Ok(bytes)
+}
+
+fn resolve_import_blobs<R: Read + Seek>(
+    reader: &mut PackageReader<R>,
+    records_parts: &mut RecordsParts,
+    step: &mut Arc<str>,
+    records: &mut Option<solidcraft_kernel::SharedRecords>,
+    step_name: Option<&str>,
+    records_name: Option<Option<&str>>,
+    mode: BlobReadMode,
+) -> Result<()> {
+    if !step.is_empty() {
+        return Err(invalid("ambiguous embedded STEP and blob"));
+    }
+    let step_name = step_name.ok_or_else(|| invalid("missing `step_blob` reference"))?;
+    match mode {
+        BlobReadMode::Full => {
+            *step = std::str::from_utf8(read_inflated_blob(reader, step_name, "step")?).map_err(invalid)?.into();
+        }
+        BlobReadMode::WrittenStructureOnly => {
+            reader.check_blob_named(step_name, "step")?;
+        }
+    }
+    if let Some(opt) = records_name {
+        if records.is_some() {
+            return Err(invalid("ambiguous embedded import records and blob"));
+        }
+        let rec_name = opt.ok_or_else(|| invalid("missing `records_blob` reference"))?;
+        match mode {
+            BlobReadMode::Full => {
+                *records = Some(solidcraft_kernel::SharedRecords::from(records_parts.get_named(reader, rec_name)?));
+            }
+            BlobReadMode::WrittenStructureOnly => {
+                reader.check_blob_named(rec_name, "records")?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn resolve_mesh_blob<R: Read + Seek>(reader: &mut PackageReader<R>, mesh: &mut MeshData, mesh_name: Option<&str>, mode: BlobReadMode) -> Result<()> {
+    let mesh_name = mesh_name.ok_or_else(|| invalid("missing `mesh_blob` reference"))?;
+    match mode {
+        BlobReadMode::Full => decode_mesh(read_inflated_blob(reader, mesh_name, "mesh")?, mesh),
+        BlobReadMode::WrittenStructureOnly => {
+            reader.check_blob_named(mesh_name, "mesh")?;
+            Ok(())
+        }
+    }
+}
+
 impl RecordsParts {
     fn new(newer: bool, limit: usize) -> Self {
         Self { read: BTreeMap::new(), bodies: 0, limit, newer }
     }
 
-    /// The records of the part the feature `value` names in its `records_blob`.
-    fn get<R: Read + Seek>(&mut self, reader: &mut PackageReader<R>, value: &Value) -> Result<Arc<solidcraft_kernel::ImportRecords>> {
-        let name = value.get("records_blob").and_then(Value::as_str).ok_or_else(|| invalid("missing `records_blob` reference"))?;
-        self.get_named(reader, name)
-    }
-
     /// The records of the part named `name`.
     fn get_named<R: Read + Seek>(&mut self, reader: &mut PackageReader<R>, name: &str) -> Result<Arc<solidcraft_kernel::ImportRecords>> {
         // Every reference still counts against what a design may expand to.
-        let text = reader.blob_named(name, "records")?;
+        let text = read_inflated_blob(reader, name, "records")?;
         if let Some(read) = self.read.get(name) {
             return read.clone().map_err(IoError::Invalid);
         }
@@ -1796,13 +2381,17 @@ impl RecordsParts {
 }
 
 /// A newer build's container: a feature, picture or point cloud whose payload doesn't read here
-/// is kept as the file has it, and so is every part this build has no use for.
+/// is kept as the file has it, and so is every part this build has no use for. `clouds` are the
+/// records of the design's point clouds, each with its place in the file; those of the clouds left
+/// out here leave it too.
 fn hydrate_newer<R: Read + Seek>(
     doc: &mut Document,
     metadata: &Value,
+    clouds: &mut Vec<(usize, &Value)>,
     container: Value,
     reader: &mut PackageReader<R>,
     records: &mut RecordsParts,
+    mode: BlobReadMode,
 ) -> Result<()> {
     let file = Arc::make_mut(doc.newer_file.as_mut().ok_or_else(|| invalid("not a newer design"))?);
     for (index, feature) in doc.features.iter_mut().enumerate() {
@@ -1812,22 +2401,35 @@ fn hydrate_newer<R: Read + Seek>(
             // records may hold, or the import is kept as the file has it rather than failing the
             // whole design when it is hydrated, or losing on save what this build does not read of
             // them. The records read here are the ones the import is given below.
-            FeatureKind::Import { .. } => reader.blob(value, "step_blob", "step").map(|_| ()).map_err(IoError::from).and_then(|()| {
-                if value.get("records_blob").is_some() {
-                    return records.get(reader, value).map(|_| ());
-                }
-                // Records a newer build wrote inline are held to the same reading: saving would
-                // move them to a part of their own, without what this build does not read.
-                match value.get("records").filter(|r| !r.is_null()) {
-                    Some(inline) => records_read_whole(&serde_json::to_vec(inline).map_err(invalid)?),
-                    None => Ok(()),
-                }
-            }),
+            FeatureKind::Import { .. } => {
+                let step_name = value.get("step_blob").and_then(Value::as_str).ok_or_else(|| invalid("missing `step_blob` reference"));
+                step_name
+                    .and_then(|name| match mode {
+                        BlobReadMode::Full => read_inflated_blob(reader, name, "step").map(|_| ()),
+                        BlobReadMode::WrittenStructureOnly => reader.check_blob_named(name, "step").map(|_| ()).map_err(IoError::from),
+                    })
+                    .and_then(|()| {
+                        if let Some(rec_val) = value.get("records_blob") {
+                            let rec_name = rec_val.as_str().ok_or_else(|| invalid("missing `records_blob` reference"))?;
+                            return match mode {
+                                BlobReadMode::Full => records.get_named(reader, rec_name).map(|_| ()),
+                                BlobReadMode::WrittenStructureOnly => reader.check_blob_named(rec_name, "records").map(|_| ()).map_err(IoError::from),
+                            };
+                        }
+                        // Records a newer build wrote inline are held to the same reading: saving would
+                        // move them to a part of their own, without what this build does not read.
+                        match value.get("records").filter(|r| !r.is_null()) {
+                            Some(inline) => records_read_whole(&serde_json::to_vec(inline).map_err(invalid)?),
+                            None => Ok(()),
+                        }
+                    })
+            }
             FeatureKind::MeshImport { meshes, .. } => {
                 let mut check = meshes.clone();
                 check.iter_mut().enumerate().try_for_each(|(i, mesh)| {
-                    let value = value.get("meshes").and_then(|v| v.get(i)).ok_or_else(|| invalid("missing mesh metadata"))?;
-                    decode_mesh(reader.blob(value, "mesh_blob", "mesh")?, mesh)
+                    let mesh_entry = value.get("meshes").and_then(|v| v.get(i)).ok_or_else(|| invalid("missing mesh metadata"))?;
+                    let mesh_name = mesh_entry.get("mesh_blob").and_then(Value::as_str);
+                    resolve_mesh_blob(reader, mesh, mesh_name, mode)
                 })
             }
             _ => Ok(()),
@@ -1846,17 +2448,24 @@ fn hydrate_newer<R: Read + Seek>(
         doc.canvases.clear();
         file.keep_section("canvases", metadata.get("canvases").cloned().unwrap_or_default(), Some(json!([])), "pictures this version can't read");
     }
-    let clouds_read = doc.point_clouds.iter().enumerate().all(|(i, cloud)| {
-        let mut check = cloud.clone();
-        metadata.get("point_clouds").and_then(|v| v.get(i)).is_some_and(|v| match reader.blob(v, "points_blob", "points") {
-            Ok(bytes) => decode_cloud(bytes, &mut check).is_ok(),
-            Err(_) => false,
-        })
-    });
-    if !clouds_read {
-        doc.point_clouds.clear();
-        file.keep_section("point_clouds", metadata.get("point_clouds").cloned().unwrap_or_default(), None, "point clouds this version can't read");
+    // A cloud that doesn't read is left out by itself: the others open.
+    let mut read = Vec::with_capacity(doc.point_clouds.len());
+    let mut read_from = Vec::with_capacity(doc.point_clouds.len());
+    for (index, cloud) in std::mem::take(&mut doc.point_clouds).into_iter().enumerate() {
+        let &(at, record) = clouds.get(index).ok_or_else(|| invalid("missing point cloud metadata"))?;
+        match hydrate_cloud(reader, Some(&PointCloudBlobRefs::of(record)), &mut cloud.clone()) {
+            Ok(()) => {
+                read.push(cloud);
+                read_from.push((at, record));
+            }
+            Err(why) => {
+                let note = solidcraft_doc::newer_file::cloud_note(record, &why.to_string());
+                file.keep_record("point_clouds", at, record.clone(), note);
+            }
+        }
     }
+    doc.point_clouds = read;
+    *clouds = read_from;
     // The container's own note, when it says something this build doesn't know.
     if !is_known_container(&container) {
         file.container = Some(container);
@@ -1942,15 +2551,32 @@ pub(crate) fn is_container_version(format: &str) -> bool {
     format == LEGACY_VERSION || format.strip_prefix("solidcraft-container/").is_some_and(|n| n.parse::<u32>().is_ok())
 }
 
+/// The first five of `names`, and how many more there are.
+fn first_few(names: &[String]) -> String {
+    let shown = names.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
+    if names.len() > 5 { format!("{shown} and {} more", names.len() - 5) } else { shown }
+}
+
+/// Whether the design in `document` was written in an earlier format than this build writes.
+fn older_format(document: &[u8]) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Head<'a> {
+        #[serde(borrow, default)]
+        format: std::borrow::Cow<'a, str>,
+    }
+    let head = serde_json::from_slice::<Head>(document).ok();
+    head.and_then(|head| solidcraft_doc::format::version_of(&head.format)).is_some_and(|v| v < solidcraft_doc::format::FORMAT)
+}
+
 fn read_document<R: Read + Seek>(reader: &mut PackageReader<R>) -> Result<Document> {
-    read_document_within(reader, MAX_RECORD_BODIES)
+    read_document_within(reader, MAX_RECORD_BODIES, BlobReadMode::Full)
 }
 
 /// [`read_document`] with at most `record_bodies` bodies in the import records parts it keeps
 /// (tests read with fewer than [`MAX_RECORD_BODIES`]).
-fn read_document_within<R: Read + Seek>(reader: &mut PackageReader<R>, record_bodies: usize) -> Result<Document> {
+fn read_document_within<R: Read + Seek>(reader: &mut PackageReader<R>, record_bodies: usize, mode: BlobReadMode) -> Result<Document> {
     if drawing::container_kind(reader)? == FileKind::Drawing {
-        return Err(IoError::Invalid("this file is a SolidCraft drawing, not a design: open it as a drawing".into()));
+        return Err(IoError::Invalid(crate::design::DRAWING_NOT_A_DESIGN.into()));
     }
     let bytes = reader.document(max_design())?;
     let container: Value = serde_json::from_slice(&reader.limited_part("container.json", 4096)?).map_err(invalid)?;
@@ -1977,9 +2603,9 @@ fn read_document_within<R: Read + Seek>(reader: &mut PackageReader<R>, record_bo
         Ok(())
     };
     let mut doc = if newer {
-        read_newer_document(reader, &bytes, container, newer_container, unknown_parts, record_bodies, &check_empty_mesh)?
+        read_newer_document(reader, &bytes, container, newer_container, unknown_parts, record_bodies, &check_empty_mesh, mode)?
     } else {
-        read_known_document(reader, &bytes, text, record_bodies, &check_empty_mesh)?
+        read_known_document(reader, &bytes, text, record_bodies, &check_empty_mesh, mode)?
     };
     doc.container_generator = generator;
     let (drawings, kept) = drawing::read(reader)?;
@@ -2016,6 +2642,7 @@ fn read_known_document<R: Read + Seek>(
     text: &str,
     record_bodies: usize,
     check_empty_mesh: &impl Fn(&MeshData) -> Result<()>,
+    mode: BlobReadMode,
 ) -> Result<Document> {
     check_hdr_manifest(bytes)?;
     check_texture_manifest(bytes)?;
@@ -2036,25 +2663,18 @@ fn read_known_document<R: Read + Seek>(
         let fref = refs.features.get(&index);
         match &mut feature.kind {
             FeatureKind::Import { step, records, .. } => {
-                if !step.is_empty() {
-                    return Err(invalid("ambiguous embedded STEP and blob"));
-                }
-                let step_name = fref.and_then(|r| r.step_blob.as_deref()).ok_or_else(|| invalid("missing `step_blob` reference"))?;
-                *step = std::str::from_utf8(reader.blob_named(step_name, "step")?).map_err(invalid)?.into();
-                if let Some(BlobField::Present(opt)) = fref.map(|r| &r.records_blob) {
-                    if records.is_some() {
-                        return Err(invalid("ambiguous embedded import records and blob"));
-                    }
-                    let rec_name = opt.as_deref().ok_or_else(|| invalid("missing `records_blob` reference"))?;
-                    *records = Some(solidcraft_kernel::SharedRecords::from(records_parts.get_named(reader, rec_name)?));
-                }
+                let step_name = fref.and_then(|r| r.step_blob.as_deref());
+                let records_name = match fref.map(|r| &r.records_blob) {
+                    Some(BlobField::Present(opt)) => Some(opt.as_deref()),
+                    Some(BlobField::Absent) | None => None,
+                };
+                resolve_import_blobs(reader, &mut records_parts, step, records, step_name, records_name, mode)?;
             }
             FeatureKind::MeshImport { meshes, .. } => {
                 for (mi, mesh) in meshes.iter_mut().enumerate() {
                     check_empty_mesh(mesh)?;
-                    let mesh_name =
-                        fref.and_then(|r| r.meshes.get(&mi)).map(String::as_str).ok_or_else(|| invalid("missing `mesh_blob` reference"))?;
-                    decode_mesh(reader.blob_named(mesh_name, "mesh")?, mesh)?;
+                    let mesh_name = fref.and_then(|r| r.meshes.get(&mi)).map(String::as_str);
+                    resolve_mesh_blob(reader, mesh, mesh_name, mode)?;
                 }
             }
             _ => {}
@@ -2072,16 +2692,7 @@ fn read_known_document<R: Read + Seek>(
         canvas.data = bytes.into();
     }
     for (index, cloud) in doc.point_clouds.iter_mut().enumerate() {
-        if !cloud.points.is_empty() || !cloud.colors.is_empty() {
-            return Err(invalid("ambiguous embedded points and blob"));
-        }
-        let cref = refs.point_clouds.get(&index);
-        if let Some(BlobField::Present(opt)) = cref.map(|c| &c.complex_blob) {
-            let complex_name = opt.as_deref().ok_or_else(|| invalid("missing `complex_blob` reference"))?;
-            decode_complex(reader.blob_named(complex_name, "complex")?, &mut cloud.complex)?;
-        }
-        let points_name = cref.and_then(|c| c.points_blob.as_deref()).ok_or_else(|| invalid("missing `points_blob` reference"))?;
-        decode_cloud(reader.blob_named(points_name, "points")?, cloud)?;
+        hydrate_cloud(reader, refs.point_clouds.get(&index), cloud)?;
     }
     Ok(doc)
 }
@@ -2096,6 +2707,7 @@ fn read_newer_document<R: Read + Seek>(
     unknown_parts: bool,
     record_bodies: usize,
     check_empty_mesh: &impl Fn(&MeshData) -> Result<()>,
+    mode: BlobReadMode,
 ) -> Result<Document> {
     let mut metadata: Value =
         solidcraft_doc::json_budget::from_slice_bounded(bytes, solidcraft_doc::json_budget::MAX_VALUE_MEMORY_BYTES).map_err(invalid)?;
@@ -2114,6 +2726,7 @@ fn read_newer_document<R: Read + Seek>(
     if done.is_ok() {
         parts = found;
     }
+    parts.defer_point_cloud_complex = true;
     let hydrated_text;
     let text = if named_drawing_parts {
         hydrated_text = serde_json::to_string(&metadata).map_err(invalid)?;
@@ -2137,9 +2750,13 @@ fn read_newer_document<R: Read + Seek>(
         });
         doc.newer_file = Some(Arc::new(file));
     }
+    // The record of each point cloud the design has: the file's, but for those already left out.
+    let left_out = doc.newer_file.as_ref().map(|file| file.left_out("point_clouds")).unwrap_or_default();
+    let records = metadata.get("point_clouds").and_then(Value::as_array).into_iter().flatten().enumerate();
+    let mut clouds: Vec<(usize, &Value)> = records.filter(|(at, _)| !left_out.contains(at)).collect();
     let mut records_parts = RecordsParts::new(doc.newer_file.is_some(), record_bodies);
     if doc.newer_file.is_some() {
-        hydrate_newer(&mut doc, &metadata, container, reader, &mut records_parts)?;
+        hydrate_newer(&mut doc, &metadata, &mut clouds, container, reader, &mut records_parts, mode)?;
     }
     hydrate_plugin_data(&mut doc, reader);
     hydrate_markup_images(&mut doc, reader);
@@ -2147,22 +2764,16 @@ fn read_newer_document<R: Read + Seek>(
         let value = metadata.get("features").and_then(|v| v.get(index)).ok_or_else(|| invalid("missing feature metadata"))?;
         match &mut feature.kind {
             FeatureKind::Import { step, records, .. } => {
-                if !step.is_empty() {
-                    return Err(invalid("ambiguous embedded STEP and blob"));
-                }
-                *step = std::str::from_utf8(reader.blob(value, "step_blob", "step")?).map_err(invalid)?.into();
-                if value.get("records_blob").is_some() {
-                    if records.is_some() {
-                        return Err(invalid("ambiguous embedded import records and blob"));
-                    }
-                    *records = Some(solidcraft_kernel::SharedRecords::from(records_parts.get(reader, value)?));
-                }
+                let step_name = value.get("step_blob").and_then(Value::as_str);
+                let records_name = value.get("records_blob").map(Value::as_str);
+                resolve_import_blobs(reader, &mut records_parts, step, records, step_name, records_name, mode)?;
             }
             FeatureKind::MeshImport { meshes, .. } => {
                 for (index, mesh) in meshes.iter_mut().enumerate() {
                     check_empty_mesh(mesh)?;
-                    let value = value.get("meshes").and_then(|v| v.get(index)).ok_or_else(|| invalid("missing mesh metadata"))?;
-                    decode_mesh(reader.blob(value, "mesh_blob", "mesh")?, mesh)?;
+                    let mesh_entry = value.get("meshes").and_then(|v| v.get(index)).ok_or_else(|| invalid("missing mesh metadata"))?;
+                    let mesh_name = mesh_entry.get("mesh_blob").and_then(Value::as_str);
+                    resolve_mesh_blob(reader, mesh, mesh_name, mode)?;
                 }
             }
             _ => {}
@@ -2180,11 +2791,8 @@ fn read_newer_document<R: Read + Seek>(
         canvas.data = bytes.into();
     }
     for (index, cloud) in doc.point_clouds.iter_mut().enumerate() {
-        if !cloud.points.is_empty() || !cloud.colors.is_empty() {
-            return Err(invalid("ambiguous embedded points and blob"));
-        }
-        let value = metadata.get("point_clouds").and_then(|v| v.get(index)).ok_or_else(|| invalid("missing point cloud metadata"))?;
-        decode_cloud(reader.blob(value, "points_blob", "points")?, cloud)?;
+        let (_, record) = clouds.get(index).ok_or_else(|| invalid("missing point cloud metadata"))?;
+        hydrate_cloud(reader, Some(&PointCloudBlobRefs::of(record)), cloud)?;
     }
     Ok(doc)
 }
@@ -2216,6 +2824,15 @@ struct PointCloudBlobRefs {
 }
 
 impl PointCloudBlobRefs {
+    /// The parts the record `value` of a point cloud names.
+    fn of(value: &Value) -> Self {
+        let name = |value: &Value| value.as_str().map(str::to_owned);
+        Self {
+            points_blob: value.get("points_blob").and_then(name),
+            complex_blob: value.get("complex_blob").map_or(BlobField::Absent, |value| BlobField::Present(name(value))),
+        }
+    }
+
     fn is_empty(&self) -> bool {
         self.points_blob.is_none() && matches!(self.complex_blob, BlobField::Absent)
     }
@@ -3236,7 +3853,7 @@ mod tests {
         crate::limits::test_cap::set(Some(1 << 20));
         let n = max_design() / 15 + 1;
         let cloud = PointCloud {
-            id: 1,
+            id: solidcraft_doc::ids::ObjectId::numbered(1),
             name: "Scan".into(),
             file: "scan.ply".into(),
             origin: cad_values::Vec3::new(0.0, 0.0, 0.0),
@@ -3281,7 +3898,7 @@ mod tests {
             None,
         )
         .unwrap();
-        let preview = DesignPreview { meshes: vec![mesh()] };
+        let preview = DesignPreview { meshes: vec![mesh()], ..Default::default() };
         let bytes = write_design_container_with_preview(&doc, DesignCompression::Fast, Some(&preview)).unwrap();
         let count = std::rc::Rc::new(std::cell::Cell::new(0));
         let source = CountingReader { source: Cursor::new(bytes), count: count.clone() };
@@ -3298,7 +3915,7 @@ mod tests {
     #[test]
     fn seekable_reader_validates_required_blobs_after_preview() {
         let doc = document();
-        let preview = DesignPreview { meshes: vec![mesh()] };
+        let preview = DesignPreview { meshes: vec![mesh()], ..Default::default() };
         let mut bytes = write_design_container_with_preview(&doc, DesignCompression::Fast, Some(&preview)).unwrap();
         // The first part written is the (compressed) STEP source: damage its data.
         let name = u16::from_le_bytes([bytes[26], bytes[27]]) as usize;
@@ -3361,374 +3978,9 @@ mod tests {
         assert!(native_cache::source_trusted("0123abc", false));
     }
 
-    /// The model cache is keyed by the source of the crates a model is computed from (#7168):
-    /// each one `doc` is built from must be in it, or an update that changed one would open
-    /// designs with the model the code before it computed.
-    #[test]
-    fn the_cache_key_covers_every_crate_the_model_is_computed_from() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let read = |p: std::path::PathBuf| std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
-        let workspace = read(root.join("Cargo.toml"));
-        // `solidcraft-geom = { path = "crates/geom" }`: a workspace crate's folder.
-        let folder = |name: &str| {
-            let prefix = format!("{name} = {{ path = \"crates/");
-            workspace.lines().find_map(|l| l.strip_prefix(prefix.as_str())?.split('"').next().map(str::to_string))
-        };
-        let keyed: Vec<&str> = env!("SOLIDCRAFT_EVALUATION_CRATES").split(',').collect();
-        // The display crates are deliberately not keyed (see `EVALUATION_CRATES`): the cache holds
-        // the kernel-encoded bodies and the placement shares, and the display plans are derived on
-        // open from those, so a change to either cannot change a cached model.
-        const DISPLAY: [&str; 2] = ["viewport", "render"];
-        let (mut todo, mut seen) = (vec!["doc".to_string()], BTreeSet::new());
-        while let Some(krate) = todo.pop() {
-            if DISPLAY.contains(&krate.as_str()) {
-                continue;
-            }
-            if !seen.insert(krate.clone()) {
-                continue;
-            }
-            assert!(keyed.contains(&krate.as_str()), "crates/{krate} computes models: add it to EVALUATION_CRATES in crates/io/build.rs");
-            let mut built_with = false;
-            for line in read(root.join("crates").join(&krate).join("Cargo.toml")).lines() {
-                if line.starts_with('[') {
-                    built_with = line.ends_with("dependencies]") && !line.contains("dev-dependencies");
-                } else if built_with && let Some(dir) = line.split(" = ").next().filter(|n| n.starts_with("solidcraft-")).and_then(folder) {
-                    todo.push(dir);
-                }
-            }
-        }
-        assert_eq!(seen.len(), keyed.len(), "{seen:?} computed from, {keyed:?} keyed");
-    }
-
-    /// Builds without `.git` (Docker, Nix, source archives) still get a deterministic evaluation
-    /// source digest from disk, ignoring build/editor artifacts and release version bumps while
-    /// changing whenever any model-computing input changes.
-    #[cfg(not(target_arch = "wasm32"))]
-    #[test]
-    fn evaluation_source_hashes_disk_tree_without_git() {
-        use crate::build_script;
-        struct Scratch(std::path::PathBuf);
-        impl Drop for Scratch {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
-        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let dir = Scratch(std::env::temp_dir().join(format!(
-            "solidcraft-eval-source-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        )));
-        let put = |rel: &str, text: &str| {
-            let path = dir.0.join(rel);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, text).unwrap();
-        };
-        for c in build_script::EVALUATION_CRATES {
-            put(&format!("crates/{c}/src/lib.rs"), &format!("pub const CRATE: &str = \"{c}\";\n"));
-        }
-        for t in build_script::EVALUATION_TREES {
-            put(&format!("{t}/src/lib.rs"), "pub fn kernel() {}\n");
-        }
-        for f in build_script::EVALUATION_FILES {
-            put(f, "// evaluation file\n");
-        }
-        put("vendor/winit/src/lib.rs", "pub fn window() {}\n");
-        put("vendor/egui-wgpu/src/lib.rs", "pub fn ui_only() {}\n");
-        put("vendor/README.md", "notes\n");
-        let lock_v = |app_ver: &str, dep_ver: &str| {
-            format!(
-                "# lock\n\n[[package]]\nname = \"solidcraft\"\nversion = \"{app_ver}\"\n\n[[package]]\nname = \"sha2\"\nversion = \"{dep_ver}\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n"
-            )
-        };
-        let manifest_v = |app_ver: &str, opt: u8| {
-            format!("[workspace.package]\nversion = \"{app_ver}\"\nedition = \"2024\"\n\n[profile.release]\nopt-level = {opt}\n")
-        };
-        put("Cargo.lock", &lock_v("0.40.1", "0.10.9"));
-        put("Cargo.toml", &manifest_v("0.40.1", 3));
-
-        // Without `.git`, git-based hashing returns None while disk hashing yields a trusted SHA-256.
-        assert_eq!(build_script::evaluation_source(&dir.0), None);
-        let base = build_script::evaluation_source_from_disk(&dir.0, false).expect("complete source tree hashes without git");
-        assert_eq!(base.len(), 64);
-        assert!(base.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()), "{base}");
-        assert!(native_cache::source_trusted(&base, false));
-
-        // CRLF checkouts, build outputs, excluded vendor crates, and release version bumps keep the digest.
-        put("crates/doc/src/lib.rs", "pub const CRATE: &str = \"doc\";\r\n");
-        put("Cargo.lock", &lock_v("0.41.0", "0.10.9").replace('\n', "\r\n"));
-        put("Cargo.toml", &manifest_v("0.41.0", 3).replace('\n', "\r\n"));
-        put("crates/doc/target/artifact.bin", "ignored");
-        put("solidcore/.git/HEAD", "ref: refs/heads/main\n");
-        put("vendor/egui-wgpu/src/lib.rs", "pub fn changed_ui_renderer() {}\n");
-        put("vendor/README.md", "updated notes\n");
-        assert_eq!(build_script::evaluation_source_from_disk(&dir.0, false).as_deref(), Some(base.as_str()));
-
-        // An edit to a Rust file's comments alone keeps the digest (#23132).
-        put("crates/doc/src/lib.rs", "/// The crate's name.\npub const CRATE: &str = \"doc\"; // noted\n");
-        assert_eq!(build_script::evaluation_source_from_disk(&dir.0, false).as_deref(), Some(base.as_str()), "a comment computes no model");
-        put("crates/doc/src/lib.rs", "pub const CRATE: &str = \"doc\";\n");
-
-        // Every model-computing input invalidates the digest when changed.
-        for (rel, altered, original) in [
-            ("crates/doc/src/lib.rs", "pub const CRATE: &str = \"doc_v2\";\n".to_string(), "pub const CRATE: &str = \"doc\";\n".to_string()),
-            ("solidcore/src/lib.rs", "pub fn kernel() { let _ = 1; }\n".into(), "pub fn kernel() {}\n".into()),
-            (".cargo/config.toml", "[build]\nrustflags = [\"-C\", \"target-cpu=native\"]\n".into(), "// evaluation file\n".into()),
-            ("vendor/winit/src/lib.rs", "pub fn window_v2() {}\n".into(), "pub fn window() {}\n".into()),
-            ("Cargo.lock", lock_v("0.41.0", "0.10.10"), lock_v("0.41.0", "0.10.9")),
-            ("Cargo.toml", manifest_v("0.41.0", 2), manifest_v("0.41.0", 3)),
-        ] {
-            put(rel, &altered);
-            let changed = build_script::evaluation_source_from_disk(&dir.0, false).unwrap();
-            assert_ne!(changed, base, "{rel} must change the evaluation digest");
-            put(rel, &original);
-            assert_eq!(build_script::evaluation_source_from_disk(&dir.0, false).as_deref(), Some(base.as_str()));
-        }
-
-        // Only build-output directories (`target`, `target-<name>`) are left out: source whose name
-        // merely starts with `target` is hashed like any other, so editing it changes the digest.
-        put("crates/doc/target-wt/artifact.bin", "ignored");
-        assert_eq!(build_script::evaluation_source_from_disk(&dir.0, false).as_deref(), Some(base.as_str()));
-        put("crates/doc/src/target_x.rs", "pub fn target() {}\n");
-        let with_file = build_script::evaluation_source_from_disk(&dir.0, false).unwrap();
-        assert_ne!(with_file, base, "a source file named target_x.rs is hashed");
-        put("crates/doc/src/target_x.rs", "pub fn target_v2() {}\n");
-        let edited = build_script::evaluation_source_from_disk(&dir.0, false).unwrap();
-        assert_ne!(edited, with_file, "editing target_x.rs changes the digest");
-        std::fs::remove_file(dir.0.join("crates/doc/src/target_x.rs")).unwrap();
-        assert_eq!(build_script::evaluation_source_from_disk(&dir.0, false).as_deref(), Some(base.as_str()));
-
-        // A vendored package has no source workspace: neither digest path may trust it.
-        let missing = dir.0.join("vendored-io");
-        std::fs::create_dir_all(&missing).unwrap();
-        assert_eq!(build_script::evaluation_source(&missing), None);
-        assert_eq!(build_script::evaluation_source_from_disk(&missing, false), None);
-
-        // Missing required inputs fail closed (`None` -> `"unknown"`).
-        std::fs::remove_file(dir.0.join("Cargo.lock")).unwrap();
-        assert_eq!(build_script::evaluation_source_from_disk(&dir.0, false), None);
-    }
-
-    /// What the model cache's key covers in a git checkout (`crates/io/build.rs`): the source a
-    /// model is computed from, committed and uncommitted, and nothing else.
     #[cfg(not(target_arch = "wasm32"))]
     mod evaluation_scope {
-        use crate::build_script;
         use std::fs;
-        use std::path::{Path, PathBuf};
-        use std::process::Command;
-
-        fn git_in(root: &Path, args: &[&str]) {
-            let out = Command::new("git").arg("-C").arg(root).args(args).output().unwrap();
-            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-        }
-
-        fn write(root: &Path, path: &str, text: &str) {
-            let p = root.join(path);
-            fs::create_dir_all(p.parent().unwrap()).unwrap();
-            fs::write(p, text).unwrap();
-        }
-
-        fn repo(name: &str) -> PathBuf {
-            let root = std::env::temp_dir().join(format!("solidcraft-evaluation-{name}-{}", std::process::id()));
-            let _ = fs::remove_dir_all(&root);
-            fs::create_dir_all(&root).unwrap();
-            for krate in build_script::EVALUATION_CRATES {
-                write(&root, &format!("crates/{krate}/src/lib.rs"), "pub fn x() {}\n");
-            }
-            write(&root, "crates/io/build.rs", "fn main() {}\n");
-            write(&root, "crates/viewport/src/lib.rs", "pub fn camera() {}\n");
-            write(&root, "crates/render/src/lib.rs", "pub fn look() {}\n");
-            write(&root, "crates/io/src/design/native_cache.rs", "pub fn y() {}\n");
-            write(&root, ".cargo/config.toml", "[build]\n");
-            write(&root, "solidcore/Cargo.toml", "[workspace]\n");
-            write(&root, "solidcore/Cargo.lock", "version = 4\n");
-            write(&root, "solidcore/crates/solidcore/src/lib.rs", "pub fn kernel() {}\n");
-            write(&root, "solidcore/crates/solidcore/tests/a.rs", "fn t() {}\n");
-            write(&root, "solidcore/crates/goldens/src/lib.rs", "pub fn g() {}\n");
-            write(&root, "solidcore/docs/reference.md", "# reference\n");
-            write(&root, "solidcore/plan/STATUS.md", "status\n");
-            write(&root, "solidcore/fixtures/a/b.step", "ISO\n");
-            write(&root, "vendor/README.md", "notes\n");
-            write(&root, "vendor/egui/src/lib.rs", "pub fn e() {}\n");
-            write(&root, "Cargo.lock", "version = 4\n");
-            write(&root, "Cargo.toml", "[workspace.package]\nversion = \"0.46.2\"\n");
-            git_in(&root, &["init", "-q"]);
-            commit(&root, "one");
-            root
-        }
-
-        fn commit(root: &Path, message: &str) {
-            git_in(root, &["add", "-A"]);
-            let out = Command::new("git")
-                .arg("-C")
-                .arg(root)
-                .args(["-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-q", "-m", message])
-                .output()
-                .unwrap();
-            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-        }
-
-        /// A change to a file the kernel's model is not computed from keeps the digest, and a change
-        /// to one it is computed from moves it; a clean tree has one digest.
-        #[test]
-        fn only_the_source_the_model_is_computed_from_is_keyed() {
-            let root = repo("scope");
-            let clean = build_script::evaluation_source(&root).expect("a clean digest");
-            assert_eq!(build_script::evaluation_source(&root).as_deref(), Some(clean.as_str()), "a clean tree has one digest");
-            for outside in [
-                "solidcore/docs/reference.md",
-                "solidcore/plan/STATUS.md",
-                "solidcore/fixtures/a/b.step",
-                "solidcore/crates/solidcore/tests/a.rs",
-                "solidcore/crates/goldens/src/lib.rs",
-            ] {
-                write(&root, outside, "changed\n");
-                commit(&root, outside);
-                assert_eq!(build_script::evaluation_source(&root).as_deref(), Some(clean.as_str()), "{outside} computes no model");
-            }
-            write(&root, "solidcore/crates/solidcore/src/lib.rs", "pub fn kernel() { }\n");
-            commit(&root, "kernel");
-            let kernel = build_script::evaluation_source(&root).expect("a digest");
-            assert_ne!(kernel, clean, "the kernel computes the model");
-            // A file whose name git would quote (not ASCII) is keyed like any other.
-            write(&root, "solidcore/crates/solidcore/src/\u{66f2}\u{7dda}.rs", "pub fn curve() {}\n");
-            commit(&root, "curve");
-            let curve = build_script::evaluation_source(&root).expect("a digest");
-            assert_ne!(curve, kernel, "a new kernel file with a non-ASCII name");
-            write(&root, "solidcore/crates/solidcore/src/\u{66f2}\u{7dda}.rs", "pub fn curve() { }\n");
-            commit(&root, "curve edited");
-            assert_ne!(build_script::evaluation_source(&root).as_deref(), Some(curve.as_str()), "an edit to it");
-            let _ = fs::remove_dir_all(&root);
-        }
-
-        /// An edit to comments alone, committed or not, keeps the digest: the model it computes is
-        /// the same, so every saved cache stays valid after an update (#23132). An edit to code,
-        /// a string literal that looks like a comment included, moves it.
-        #[test]
-        fn comments_alone_keep_the_digest() {
-            let root = repo("comments");
-            let clean = build_script::evaluation_source(&root).expect("a clean digest");
-            let documented = "//! The kernel.\n\n/// Does nothing.\npub fn x() {} // yet\n/* a /* nested */ note */\n";
-            write(&root, "crates/kernel/src/lib.rs", documented);
-            assert_eq!(build_script::evaluation_source(&root).as_deref(), Some(clean.as_str()), "an uncommitted comment");
-            commit(&root, "comments");
-            assert_eq!(build_script::evaluation_source(&root).as_deref(), Some(clean.as_str()), "a committed comment");
-            write(&root, "solidcore/crates/solidcore/src/lib.rs", "/// The kernel.\npub fn kernel() {}\n");
-            commit(&root, "kernel comment");
-            assert_eq!(build_script::evaluation_source(&root).as_deref(), Some(clean.as_str()), "a comment in the kernel");
-            write(&root, "crates/kernel/src/lib.rs", "pub fn x() { let _ = \"// yet\"; }\n");
-            let literal = build_script::evaluation_source(&root).expect("a digest");
-            assert_ne!(literal, clean, "a string literal is code, though it reads as a comment");
-            commit(&root, "literal");
-            let literal = build_script::evaluation_source(&root).expect("a digest");
-            assert_ne!(literal, clean, "and so is the commit of it");
-            write(&root, "crates/kernel/src/lib.rs", "pub fn x() { let _ = \"// now\"; }\n");
-            commit(&root, "literal edited");
-            assert_ne!(build_script::evaluation_source(&root).as_deref(), Some(literal.as_str()), "an edit to the literal");
-            write(&root, "crates/kernel/Cargo.toml", "# a comment in TOML is hashed as it is\n");
-            commit(&root, "manifest");
-            let manifest = build_script::evaluation_source(&root).expect("a digest");
-            write(&root, "crates/kernel/Cargo.toml", "# edited\n");
-            commit(&root, "manifest edited");
-            assert_ne!(build_script::evaluation_source(&root).as_deref(), Some(manifest.as_str()), "only Rust files are read without comments");
-            let _ = fs::remove_dir_all(&root);
-        }
-
-        /// What the digest reads of a Rust file: comments and spacing go, literals stay as written.
-        #[test]
-        fn rust_code_drops_comments_and_keeps_literals() {
-            let code = build_script::rust_code;
-            assert_eq!(code("/// Doc.\nfn f() {} // end\n"), "fn f() {}");
-            assert_eq!(code("//! Crate.\n/** Block doc. */ fn f() {}"), "fn f() {}");
-            assert_eq!(code("a /* one /* two */ still */ b"), "a b");
-            assert_eq!(code("a/*x*/b"), "a b", "a comment between tokens still separates them");
-            assert_eq!(code("let  s =\n\t\"a  // b\";"), "let s = \"a  // b\";");
-            assert_eq!(code("let s = \"a \\\" /* b */\";"), "let s = \"a \\\" /* b */\";", "an escaped quote");
-            assert_eq!(code("let s = r#\"a \" // b\"#; // c"), "let s = r#\"a \" // b\"#;");
-            assert_eq!(code("let s = br\"/* x */\";"), "let s = br\"/* x */\";");
-            assert_eq!(code("let r#type = 1; // c"), "let r#type = 1;", "a raw identifier");
-            assert_eq!(code("let c = '\"'; // c\nlet d = '/';"), "let c = '\"'; let d = '/';");
-            assert_eq!(code("let q = '\\''; // c"), "let q = '\\'';");
-            assert_eq!(code("fn f<'a>(x: &'a str) {} // c"), "fn f<'a>(x: &'a str) {}", "a lifetime is not a character");
-            assert_eq!(code("let e = '\u{e9}'; let u = \"\u{2014}\"; // c"), "let e = '\u{e9}'; let u = \"\u{2014}\";");
-            assert_ne!(code("fn f() { 1 }"), code("fn f() { 2 }"));
-        }
-
-        /// A working tree with uncommitted changes has a digest of its own, and the committed one comes
-        /// back when they are reverted: a build from a changed tree cannot write a cache a clean build
-        /// of the same commit trusts. Two different changes have different digests, so a build with
-        /// one cannot write a cache a build with the other trusts, and a new file a change adds counts.
-        #[test]
-        fn a_changed_working_tree_has_its_own_digest() {
-            let root = repo("dirty");
-            let clean = build_script::evaluation_source(&root).expect("a clean digest");
-            write(&root, "solidcore/crates/solidcore/src/lib.rs", "pub fn kernel() { edited }\n");
-            let one = build_script::evaluation_source(&root).expect("a digest");
-            assert_ne!(one, clean, "a changed working tree is not the commit");
-            write(&root, "solidcore/crates/solidcore/src/lib.rs", "pub fn kernel() { other }\n");
-            let other = build_script::evaluation_source(&root).expect("a digest");
-            assert_ne!(other, clean, "a changed working tree is not the commit");
-            assert_ne!(other, one, "two changes are two digests");
-            write(&root, "solidcore/crates/solidcore/src/lib.rs", "pub fn kernel() {}\n");
-            assert_eq!(build_script::evaluation_source(&root).as_deref(), Some(clean.as_str()), "reverting restores the commit's digest");
-            write(&root, "crates/kernel/src/new.rs", "pub fn one() {}\n");
-            let added = build_script::evaluation_source(&root).expect("a digest");
-            assert_ne!(added, clean, "an untracked file in a crate that computes models counts");
-            write(&root, "crates/kernel/src/new.rs", "pub fn two() {}\n");
-            assert_ne!(build_script::evaluation_source(&root).as_deref(), Some(added.as_str()), "and so does its content");
-            fs::remove_file(root.join("crates/kernel/src/new.rs")).unwrap();
-            // A change outside what computes models keeps the commit's digest, as a commit of it does.
-            write(&root, "solidcore/docs/reference.md", "# changed\n");
-            write(&root, "solidcore/crates/solidcore/tests/a.rs", "fn t() { edited }\n");
-            write(&root, "solidcore/crates/goldens/src/lib.rs", "pub fn g() { edited }\n");
-            write(&root, "crates/viewport/src/lib.rs", "pub fn camera() { edited }\n");
-            assert_eq!(
-                build_script::evaluation_source(&root).as_deref(),
-                Some(clean.as_str()),
-                "the interface, notes, tests and goldens compute no model"
-            );
-            let _ = fs::remove_dir_all(&root);
-        }
-
-        /// Each working-tree record names its file and length, so the bytes of one changed file can
-        /// never read as the next record: two working trees whose records run together into the same
-        /// bytes still have two digests, and so do a deleted file and one that holds `deleted`.
-        #[test]
-        fn working_tree_records_never_run_together() {
-            let root = repo("records");
-            write(&root, "crates/kernel/a.bin", "a");
-            write(&root, "crates/kernel/b.bin", "b");
-            commit(&root, "data");
-            write(&root, "crates/kernel/a.bin", "xworking crates/kernel/b.bin\ny");
-            let one = build_script::evaluation_source(&root).expect("a digest");
-            write(&root, "crates/kernel/a.bin", "x");
-            write(&root, "crates/kernel/b.bin", "y");
-            assert_ne!(build_script::evaluation_source(&root).as_deref(), Some(one.as_str()), "one file's bytes are not the next record");
-            write(&root, "crates/kernel/b.bin", "b");
-            fs::remove_file(root.join("crates/kernel/a.bin")).unwrap();
-            let deleted = build_script::evaluation_source(&root).expect("a digest");
-            write(&root, "crates/kernel/a.bin", "deleted\n");
-            assert_ne!(build_script::evaluation_source(&root).as_deref(), Some(deleted.as_str()), "a deleted file is not one that says so");
-            let _ = fs::remove_dir_all(&root);
-        }
-
-        /// The display crates derive plans, and plans are not cached: a change there keeps the model
-        /// cache, while a change to a crate that computes the bodies moves it.
-        #[test]
-        fn a_display_crate_does_not_move_the_digest() {
-            let root = repo("display");
-            let clean = build_script::evaluation_source(&root).expect("a clean digest");
-            for outside in ["crates/viewport/src/lib.rs", "crates/render/src/lib.rs"] {
-                write(&root, outside, "pub fn changed() {}\n");
-                commit(&root, outside);
-                assert_eq!(build_script::evaluation_source(&root).as_deref(), Some(clean.as_str()), "{outside} derives plans, which are not cached");
-            }
-            write(&root, "crates/kernel/src/lib.rs", "pub fn kernel() { }\n");
-            commit(&root, "kernel");
-            assert_ne!(build_script::evaluation_source(&root).as_deref(), Some(clean.as_str()), "the kernel computes the bodies");
-            let _ = fs::remove_dir_all(&root);
-        }
 
         /// doc stores display values, and these are the modules that carry them. A model is computed
         /// by doc's own code, which must not name the display crates: the cache is keyed by doc and
@@ -3884,6 +4136,25 @@ mod tests {
         assert_eq!(read.bodies[0].fan_diagonals().unwrap(), &[[0, 2]]);
     }
 
+    /// Two evaluations of the same feature can take different times. Only the time changes
+    /// here, not the document name, the geometry, or the choice of states to keep (#33202).
+    #[test]
+    fn feature_timings_do_not_change_saved_design_bytes() {
+        let doc = document();
+        let mut model = native_geometry();
+        let save = |model: &solidcraft_doc::SavedModel| write_design_container_with_cache(&doc, DesignCompression::Fast, None, Some(model)).unwrap();
+        model.records["features"][0]["ms"] = json!(4.19);
+        let first = save(&model);
+        model.records["features"][0]["ms"] = json!(0.36);
+        let second = save(&model);
+        assert!(first == second, "feature timing changed the saved design");
+        assert_eq!(model.records["features"][0]["ms"], 0.36, "the running model keeps its timing");
+        let reopened = DesignContainerReader::new(Cursor::new(&first)).unwrap().geometry().unwrap();
+        assert_eq!(reopened.records["features"][0]["ms"], 0.0);
+        assert_eq!(reopened.final_state().unwrap().bodies.len(), 1);
+        assert!(first == save(&reopened), "resaving the cache changed the design");
+    }
+
     /// The model cache's manifest, written straight from the model's records (not copied into a
     /// JSON tree first), is byte for byte what writing it as a tree wrote: the same keys in the
     /// same (sorted) order, the same numbers.
@@ -3900,7 +4171,7 @@ mod tests {
         let tree: Value = serde_json::from_slice(manifest).unwrap();
         assert_eq!(serde_json::to_vec(&tree).unwrap(), *manifest);
         assert_eq!(tree["model"], model.records);
-        assert_eq!(tree.as_object().unwrap().len(), 12, "{:?}", tree.as_object().unwrap().keys().collect::<Vec<_>>());
+        assert_eq!(tree.as_object().unwrap().len(), 13, "{:?}", tree.as_object().unwrap().keys().collect::<Vec<_>>());
     }
 
     /// An import kept as B-rep records (a FreeCAD or Rhino file read through cadmpeg) is saved in
@@ -4045,15 +4316,18 @@ mod tests {
         // cache miss or another mesh, never a crash.
         let range = |i: usize| manifest["slices"][1][i].as_u64().unwrap() as usize;
         let (start, length) = (range(0), range(1));
-        let payload = entries["cache/bodies.bin"].clone();
+        let unpacked = manifest["unpacked"].as_u64().unwrap() as usize;
+        let payload = repeats::unpack(&entries["cache/bodies.bin"], unpacked).unwrap();
         assert_eq!(payload.len(), start + length, "the mesh slice is the last");
         let with = |payload: &[u8], length: usize| {
             let mut entries = entries.clone();
             let mut manifest = manifest.clone();
-            manifest["payload"] = json!(digest(payload));
+            let packed = repeats::pack(payload);
+            manifest["payload"] = json!(digest(&packed));
+            manifest["unpacked"] = json!(payload.len());
             manifest["slices"][1][1] = json!(length);
             entries.insert("cache/model.json".into(), serde_json::to_vec(&manifest).unwrap());
-            entries.insert("cache/bodies.bin".into(), payload.to_vec());
+            entries.insert("cache/bodies.bin".into(), packed);
             package(&entries)
         };
         assert!(read_design_geometry(&with(&payload, length)).is_some(), "signed again as it was, it reads");
@@ -4068,6 +4342,26 @@ mod tests {
 
     /// A model cache that does not fit the design file is left out: the save succeeds, and the
     /// design reads back as saved.
+    /// The features' text is put into the design's record as it is made: `document.json` is what
+    /// writing the whole record as one JSON value gives, its fields in the same order.
+    #[test]
+    fn a_design_is_written_a_feature_at_a_time_as_it_is_whole() {
+        let mut one = Document::new("One");
+        one.add_feature(
+            serde_json::from_value(json!({"type": "box", "corner": [0.0, 0.0, 0.0], "length": "1", "width": "2", "height": "3"})).unwrap(),
+            Some("B"),
+        )
+        .unwrap();
+        for doc in [Document::new("Empty"), one, document()] {
+            let bytes = write_design_container(&doc).unwrap();
+            let text = parts(&bytes).remove("document.json").unwrap();
+            let whole: Value = serde_json::from_slice(&text).unwrap();
+            assert_eq!(whole["features"].as_array().map(Vec::len), Some(doc.features.len()), "{}", doc.name);
+            assert!(serde_json::to_vec(&whole).unwrap() == text, "{}", doc.name);
+            assert_eq!(crate::read_design(&bytes).unwrap().to_json(), doc.to_json(), "{}", doc.name);
+        }
+    }
+
     #[test]
     fn a_model_cache_too_big_for_the_file_is_left_out_not_a_failed_save() {
         let doc = document();
@@ -4115,7 +4409,7 @@ mod tests {
         // Both imports fit individually. Together the required entries leave at most one
         // byte for optional parts, despite plenty of space in the compressed file.
         crate::limits::test_cap::set(Some(expanded.div_ceil(2)));
-        let preview = DesignPreview { meshes: vec![mesh()] };
+        let preview = DesignPreview { meshes: vec![mesh()], ..Default::default() };
         let bytes = write_design_container_with_cache(&doc, DesignCompression::Fast, Some(&preview), Some(&native_geometry())).unwrap();
         let reopened = crate::read_design(&bytes);
         assert!(!DesignContainerReader::from_written_bytes(&bytes).unwrap().exceeds_expanded_open_limit());
@@ -4343,6 +4637,128 @@ mod tests {
     }
 
     #[test]
+    fn a_saved_body_past_the_file_item_budget_reopens_from_the_saved_model() -> Result<()> {
+        // A body the kernel built with more items than the fixed cap on a record from outside it,
+        // as Convert Mesh makes of 200 000 triangles: the box with five of its edges polylines
+        // that together hold more points than that cap, each within the file's list budget (as
+        // the converted part's many faces and edges are). The saved model keeps it (its file pays
+        // for its items), so the design opens with it instead of evaluating its history again.
+        use cad_values::Vec3;
+        use solidcraft_kernel::api::record::brep::{Curve, MAX_ITEMS};
+
+        let per_edge = MAX_ITEMS / 5 + 1;
+        let mut record = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0))?.try_record().unwrap().clone();
+        for edge in &mut record.edges[..5] {
+            edge.curve = Curve::Polyline { points: (0..per_edge).map(|i| [i as f64 * 1e-6, 0., 0.]).collect() };
+        }
+        assert!(record.validate().is_err(), "the record must be past the fixed item cap");
+        let body = solidcraft_kernel::Body::from_record(record)?;
+
+        let model = saved_model(vec![body]);
+        let bytes = write_design_container_with_cache(&document(), DesignCompression::Fast, None, Some(&model))?;
+        assert_eq!(native_cache::take_last_cache_refusal(), None);
+        let reopened = DesignContainerReader::new(Cursor::new(&bytes))?.geometry().ok_or_else(|| invalid("the saved model was dropped"))?;
+        assert_eq!(reopened.bodies.len(), 1);
+        let back = reopened.bodies[0].try_record().unwrap();
+        assert_eq!(back.faces.len(), 6);
+        for edge in &back.edges[..5] {
+            assert!(matches!(&edge.curve, Curve::Polyline { points } if points.len() == per_edge));
+        }
+        Ok(())
+    }
+
+    /// W206: a weld's bead that cannot be stored is left out, and nothing is encoded again for it: a part, the
+    /// bead that fails and a sound one are three encodings. The part and the sound bead are kept, and the
+    /// model's own states lack nothing to tell of.
+    #[test]
+    fn a_bead_that_cannot_be_stored_encodes_nothing_twice_w558() -> Result<()> {
+        use solidcraft_doc::weld_beads::SavedBeads;
+        let cube = |size: f64| solidcraft_kernel::box_solid(cad_values::Vec3::ZERO, cad_values::Vec3::new(size, 20., 30.));
+        let bead = |weld, body| SavedBeads { weld, bodies: vec![body], notices: Vec::new(), region: Vec::new(), touches: Default::default() };
+        let model = saved_model(vec![cube(10.)?]).with_weld_beads(vec![bead(1, unencodable_box()), bead(2, cube(5.)?)]);
+        take_last_cache_partial();
+        let before = native_cache::ENCODED_UNIQUE.with(std::cell::Cell::get);
+        let (manifest, _) = native_cache::encode_model(&model, b"{}", usize::MAX)?;
+        assert_eq!(native_cache::ENCODED_UNIQUE.with(std::cell::Cell::get) - before, 3);
+        assert!(take_last_cache_partial().is_none(), "no state of the model is left out");
+        let manifest: Value = serde_json::from_slice(&manifest).map_err(invalid)?;
+        assert_eq!(manifest["model"]["features"][0]["state"], json!(0));
+        assert_eq!([&manifest["bodies"], &manifest["slices"]].map(|l| l.as_array().map(Vec::len)), [Some(2); 2]);
+        let beads = manifest["model"]["weld_beads"].as_array().ok_or_else(|| invalid("beads"))?;
+        assert_eq!(beads.iter().map(|b| (&b["weld"], &b["bodies"])).collect::<Vec<_>>(), [(&json!(2), &json!([1]))]);
+        Ok(())
+    }
+
+    /// A weld of two beads, one that cannot be stored: the sound one is left out with it, and its bytes, kept
+    /// for the next save, stay whole. The second save, of the same model, writes the same; a third one,
+    /// with that bead a body of its own, takes the kept bytes and they open as the solid they were.
+    #[test]
+    fn a_bead_left_out_of_one_save_is_whole_in_the_next() -> Result<()> {
+        use solidcraft_doc::weld_beads::SavedBeads;
+        let cube = |size: f64| solidcraft_kernel::box_solid(cad_values::Vec3::ZERO, cad_values::Vec3::new(size, 20., 30.));
+        let saved = |model: &solidcraft_doc::SavedModel| -> Result<(usize, (Vec<u8>, Vec<u8>))> {
+            let before = native_cache::ENCODED_UNIQUE.with(std::cell::Cell::get);
+            let written = native_cache::encode_model(model, b"{}", usize::MAX)?;
+            Ok((native_cache::ENCODED_UNIQUE.with(std::cell::Cell::get) - before, written))
+        };
+        let (part, sound) = (cube(10.)?, cube(5.)?);
+        let beads = SavedBeads {
+            weld: 1,
+            bodies: vec![unencodable_box(), sound.clone()],
+            notices: Vec::new(),
+            region: Vec::new(),
+            touches: Default::default(),
+        };
+        let model = saved_model(vec![part.clone()]).with_weld_beads(vec![beads]);
+        let (first, written) = saved(&model)?;
+        let manifest: Value = serde_json::from_slice(&written.0).map_err(invalid)?;
+        assert_eq!((first, manifest["bodies"].as_array().map(Vec::len)), (3, Some(1)), "the part alone is stored");
+        let (second, again) = saved(&model)?;
+        assert_eq!(second, 1, "only the bead that cannot be stored is tried again");
+        assert!(again == written, "and the same bytes are written");
+
+        let alone = saved_model(vec![part, sound]);
+        assert_eq!(saved(&alone)?.0, 0, "both are kept from the save before");
+        let bytes = write_design_container_with_cache(&document(), DesignCompression::Fast, None, Some(&alone))?;
+        let opened = DesignContainerReader::new(Cursor::new(&bytes))?.geometry().ok_or_else(|| invalid("missing cache"))?;
+        let volumes: Vec<_> = opened.bodies.iter().map(|b| b.volume_at(1e-9).unwrap_or(0.).round()).collect();
+        assert_eq!(volumes, [6000., 3000.]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_second_save_encodes_only_the_bodies_changed_since_the_first() -> Result<()> {
+        use cad_values::Vec3;
+
+        let encoded = |model: &solidcraft_doc::SavedModel| -> Result<(usize, Vec<u8>, Vec<u8>)> {
+            let before = native_cache::ENCODED_UNIQUE.with(std::cell::Cell::get);
+            let (manifest, payload) = native_cache::encode_model(model, b"{}", usize::MAX)?;
+            Ok((native_cache::ENCODED_UNIQUE.with(std::cell::Cell::get) - before, manifest, payload))
+        };
+        let a = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0))?;
+        let b = solidcraft_kernel::box_solid(Vec3::new(20.0, 0.0, 0.0), Vec3::new(30.0, 5.0, 5.0))?;
+        let model = saved_model(vec![a.clone(), b.clone()]);
+        let (first, manifest, payload) = encoded(&model)?;
+        assert_eq!(first, 2);
+        let (second, manifest_again, payload_again) = encoded(&model)?;
+        assert_eq!(second, 0, "a save of unchanged bodies encodes none of them again");
+        assert_eq!((manifest_again, payload_again), (manifest.clone(), payload.clone()), "and writes the same bytes");
+
+        // One body recoloured: only it is encoded again.
+        let recoloured = saved_model(vec![a.clone(), b.clone().with_color(Some([0.2, 0.4, 0.6]))]);
+        let (third, _, payload_recoloured) = encoded(&recoloured)?;
+        assert_eq!(third, 1);
+        assert_ne!(payload_recoloured, payload);
+
+        // The cache keeps the last save only: `b` as it was is encoded again, and the bytes are
+        // those of a save that kept nothing.
+        let (fourth, manifest_back, payload_back) = encoded(&model)?;
+        assert_eq!(fourth, 1);
+        assert_eq!((manifest_back, payload_back), (manifest, payload));
+        Ok(())
+    }
+
+    #[test]
     fn native_cache_prededup_encodes_unique_bodies_once_and_preserves_metadata() -> Result<()> {
         use cad_values::Vec3;
         use solidcraft_kernel::{DisplayShare, FacePaint, Paint};
@@ -4406,7 +4822,7 @@ mod tests {
         // numbers are a binary part of their own now, beside the points, and the metadata small.
         let count = 1_100_000;
         let values = Floats(vec![1.0; count].into());
-        let id = doc.allocate_id().unwrap();
+        let id = doc.new_object_id().unwrap();
         doc.point_clouds.push(PointCloud {
             id,
             name: "Scan".into(),
@@ -4542,6 +4958,13 @@ mod tests {
         }
     }
 
+    /// How long the bodies of a cache are unpacked, or its payload where that is longer: what the
+    /// budgets count, as opening the design takes that much.
+    fn bodies_len(manifest: &[u8], payload: &[u8]) -> usize {
+        let unpacked = serde_json::from_slice::<Value>(manifest).unwrap()["unpacked"].as_u64().unwrap() as usize;
+        unpacked.max(payload.len())
+    }
+
     /// A model cache too big for the file keeps fewer states rather than none (#3220): the final
     /// state and as many of the slowest others as fit, then the final state only, and nothing
     /// only when not even that fits.
@@ -4551,7 +4974,7 @@ mod tests {
         let document = b"{}";
         let states = |space| {
             let (manifest, payload) = native_cache::encode_model(&model, document, space).ok()?;
-            assert!(manifest.len() + payload.len() <= space);
+            assert!(manifest.len() + bodies_len(&manifest, &payload) <= space);
             Some(kept_states(&serde_json::from_slice::<Value>(&manifest).unwrap()["model"]))
         };
         // The cache of the states room for so many bodies picks, at its own size.
@@ -4559,7 +4982,7 @@ mod tests {
         let cache = |bodies: usize| {
             let (thin, _, _) = model.thinned(&pieces, bodies * BODY + BODY / 2).unwrap();
             let (manifest, payload) = native_cache::encode_model(&thin, document, usize::MAX).unwrap();
-            (manifest.len(), payload.len())
+            (manifest.len(), bodies_len(&manifest, &payload))
         };
         let encoded = |i: usize| solidcraft_kernel::encode_native_body(&model.bodies[i]).unwrap().len();
         // What a state's own bodies add: more than the records of the caches below, so the sizes
@@ -4574,6 +4997,98 @@ mod tests {
         assert_eq!(states(one.0 + one.1 - 1), None);
     }
 
+    /// A model whose bodies alone are over the design file limit keeps as many states as fit it, found at
+    /// the first try and with nothing packed only to learn its size (#41291). It counted the room for
+    /// the records too, was refused, and went on with half: 144 MB of the 256 allowed.
+    #[test]
+    fn a_model_whose_bodies_pass_the_design_limit_fills_it() {
+        let model = timeline_model();
+        let document = b"{}";
+        let pieces: Vec<Vec<(usize, usize)>> = (0..40).map(|i| vec![(i, BODY)]).collect();
+        // What the bodies take of the states room for so many picks.
+        let bodies = |count: usize| {
+            let (thin, _, _) = model.thinned(&pieces, count * BODY + BODY / 2).unwrap();
+            let (manifest, payload) = native_cache::encode_model(&thin, document, usize::MAX).unwrap();
+            bodies_len(&manifest, &payload)
+        };
+        let (all, three, two) = (bodies(40), bodies(32), bodies(24));
+        // The last: a file with about as much room as the limit, as one without other large parts has.
+        for (limit, file_space, states) in [
+            (all, usize::MAX, [true; 4]),
+            (all - 1, usize::MAX, [false, true, true, true]),
+            (three, usize::MAX, [false, true, true, true]),
+            (three - 1, usize::MAX, [false, true, false, true]),
+            (two - 1, usize::MAX, [false, false, false, true]),
+            (all - 1, all, [false, true, true, true]),
+        ] {
+            crate::limits::test_cap::set(Some(limit));
+            native_cache::tries::take();
+            let cache = native_cache::encode_model_with_budget(&model, document, file_space, usize::MAX);
+            let tries = native_cache::tries::take();
+            crate::limits::test_cap::set(None);
+            let (manifest, payload) = cache.unwrap();
+            let bodies = bodies_len(&manifest, &payload);
+            assert!(bodies <= limit && manifest.len() + payload.len() <= file_space, "{bodies} bytes, limit {limit}");
+            assert_eq!(kept_states(&serde_json::from_slice::<Value>(&manifest).unwrap()["model"]), states, "limit {limit} of {all}");
+            assert_eq!(tries, (1, 0), "made once, nothing packed to measure it: limit {limit} of {all}");
+        }
+    }
+
+    /// A cache that leaves states out keeps its features' times, so a design opened from it and
+    /// saved again keeps the same states: the slowest features', which opening would take longest
+    /// to evaluate again. With zeros there too, the features taken from the file had no time, the
+    /// ones evaluated while opening outranked them, and every other save dropped the slowest
+    /// feature's state. A cache of every state keeps no times (#33202).
+    #[test]
+    fn a_thinned_cache_keeps_the_same_states_when_saved_again_after_opening() {
+        let document = b"{}";
+        let costs = [5., 50., 20., 1.];
+        // Room for the final state and one other, as in the test above.
+        let pieces: Vec<Vec<(usize, usize)>> = (0..40).map(|i| vec![(i, BODY)]).collect();
+        let (two, _, _) = timeline_model().thinned(&pieces, 24 * BODY + BODY / 2).unwrap();
+        let (manifest, payload) = native_cache::encode_model(&two, document, usize::MAX).unwrap();
+        let space = manifest.len() + bodies_len(&manifest, &payload);
+        let mut model = timeline_model();
+        for save in 0..4 {
+            let (manifest, _) = native_cache::encode_model(&model, document, space).unwrap();
+            let written = serde_json::from_slice::<Value>(&manifest).unwrap()["model"].clone();
+            let kept = kept_states(&written);
+            assert_eq!(kept, vec![false, true, false, true], "save {save}: the final state and the slowest other");
+            assert_eq!((&written["features"][1]["ms"], &written["features"][3]["ms"]), (&json!(50.0), &json!(1.0)), "save {save}: with their times");
+            // Opened from that file: a feature whose state it kept has the file's time, and the
+            // others are evaluated while opening, which times them.
+            model = timeline_model();
+            for (i, feature) in model.records["features"].as_array_mut().unwrap().iter_mut().enumerate() {
+                feature["ms"] = if kept[i] { written["features"][i]["ms"].clone() } else { json!(costs[i]) };
+            }
+        }
+        let (manifest, _) = native_cache::encode_model(&timeline_model(), document, usize::MAX).unwrap();
+        let whole = serde_json::from_slice::<Value>(&manifest).unwrap()["model"].clone();
+        assert_eq!(kept_states(&whole), vec![true; 4]);
+        assert!(whole["features"].as_array().unwrap().iter().all(|feature| feature["ms"] == 0.0), "a cache of every state keeps no times");
+    }
+
+    /// A design opened from a file that keeps no times and then grown past the budget: a state
+    /// whose time is not known counts as slower than one timed at 20 ms and faster than one timed
+    /// at 500 ms, and its feature is still written without a time (#33202). Counted as zero, the
+    /// states taken from the file, the slow ones too, were the first left out.
+    #[test]
+    fn a_thinned_model_does_not_take_a_state_without_a_time_for_the_fastest() {
+        let pieces: Vec<Vec<(usize, usize)>> = (0..40).map(|i| vec![(i, BODY)]).collect();
+        // Room for the final state and one other.
+        let kept = |times: [f64; 4]| {
+            let mut model = timeline_model();
+            for (feature, ms) in model.records["features"].as_array_mut().unwrap().iter_mut().zip(times) {
+                feature["ms"] = json!(ms);
+            }
+            let (thin, _, _) = model.thinned(&pieces, 24 * BODY + BODY / 2).unwrap();
+            assert_eq!(thin.records["features"][1]["ms"], 0.0, "no time is made up for it");
+            kept_states(&thin.records)
+        };
+        assert_eq!(kept([5., 0., 20., 1.]), vec![false, true, false, true]);
+        assert_eq!(kept([5., 0., 500., 1.]), vec![false, false, true, true]);
+    }
+
     /// A model whose bodies are all one part stores it once: its records, not its bodies, fill the
     /// room. When those of every state do not fit, the final state is still kept if it fits.
     #[test]
@@ -4584,7 +5099,10 @@ mod tests {
         let document = b"{}";
         let size = |m: &solidcraft_doc::SavedModel| {
             let (manifest, payload) = native_cache::encode_model(m, document, usize::MAX).unwrap();
-            (manifest.len() + payload.len(), serde_json::from_slice::<Value>(&manifest).unwrap()["slices"].as_array().unwrap().len())
+            (
+                manifest.len() + bodies_len(&manifest, &payload),
+                serde_json::from_slice::<Value>(&manifest).unwrap()["slices"].as_array().unwrap().len(),
+            )
         };
         let pieces: Vec<Vec<(usize, usize)>> = (0..40).map(|i| vec![(i, BODY)]).collect();
         let (last, _, _) = model.thinned(&pieces, 16 * BODY + BODY / 2).unwrap();
@@ -4607,7 +5125,7 @@ mod tests {
         let model = timeline_model();
         let doc_bytes = b"{}";
         let (full_manifest, full_payload) = native_cache::encode_model(&model, doc_bytes, usize::MAX).unwrap();
-        let raw = full_manifest.len() + full_payload.len();
+        let raw = full_manifest.len() + bodies_len(&full_manifest, &full_payload);
         let [manifest_entry, payload_entry] = native_cache::ENTRIES;
         let compressed =
             native_cache::deflated_len(&full_manifest, manifest_entry).unwrap() + native_cache::deflated_len(&full_payload, payload_entry).unwrap();
@@ -4616,7 +5134,7 @@ mod tests {
         let file_space = compressed + (raw - compressed) / 2;
         assert!(compressed < file_space && file_space < raw);
         let (kept_manifest, kept_payload) = native_cache::encode_model_with_budget(&model, doc_bytes, file_space, raw).unwrap();
-        assert_eq!(kept_manifest.len() + kept_payload.len(), raw, "all states fit once compressed");
+        assert_eq!(kept_manifest.len() + bodies_len(&kept_manifest, &kept_payload), raw, "all states fit once compressed");
         assert_eq!(kept_states(&serde_json::from_slice::<Value>(&kept_manifest).unwrap()["model"]), vec![true; 4]);
 
         // When even the compressed final state exceeds `file_space`, it is dropped with a clear refusal.
@@ -4629,7 +5147,7 @@ mod tests {
         let pieces: Vec<Vec<(usize, usize)>> = (0..40).map(|i| vec![(i, BODY)]).collect();
         let (last_only, _, _) = model.thinned(&pieces, 16 * BODY + BODY / 2).unwrap();
         let (one_manifest, one_payload) = native_cache::encode_model(&last_only, doc_bytes, usize::MAX).unwrap();
-        let one_raw = one_manifest.len() + one_payload.len();
+        let one_raw = one_manifest.len() + bodies_len(&one_manifest, &one_payload);
         take_last_cache_refusal();
         assert!(native_cache::encode_model_with_budget(&model, doc_bytes, raw, one_raw - 1).is_err());
         let refusal = take_last_cache_refusal().expect("unpacked-size refusal recorded");
@@ -4829,7 +5347,7 @@ mod tests {
             .unwrap();
         let second = "b".repeat(64);
         cache.write(&second, &doc, &saved, &reply).unwrap();
-        assert!(cache.read(&key).is_some());
+        assert!(path.exists());
         let third = "c".repeat(64);
         cache.write(&third, &doc, &saved, &reply).unwrap();
         assert!(cache.read(&key).is_none(), "oldest entry evicted without touching recent ones");
@@ -4851,6 +5369,167 @@ mod tests {
             assert_eq!(std::fs::read(&target).unwrap(), b"keep this design");
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// #35637: entries written by earlier SolidCraft versions are dropped once they have gone
+    /// unused for the other-build grace period (7 days), while fresh entries of another version
+    /// used side by side stay intact and `read()` refreshes an entry's modified time.
+    #[test]
+    fn import_cache_drops_earlier_build_entries_before_budget_is_full() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-import-stale-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = ImportCache::new(dir.clone());
+        let body = native_geometry().bodies.remove(0);
+        let text = solidcraft_kernel::step_export_bodies(
+            &[solidcraft_kernel::ExportBody { body: &body, name: "Box".into(), color: None }],
+            &solidcraft_kernel::StepHeader::default(),
+        )
+        .unwrap();
+        let mut doc = Document::new("Box");
+        doc.add_feature(crate::step_import_feature(text.as_bytes(), "box.step").unwrap().kind, None).unwrap();
+        let mut model = solidcraft_doc::Model::new();
+        model.evaluate(&doc);
+        let saved = model.saved(&doc).unwrap();
+        let reply = json!({"content_sha256": digest(text.as_bytes())});
+        let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(8 * 24 * 60 * 60);
+        let age_entry = |p: &std::path::Path| {
+            std::fs::File::options().write(true).open(p).unwrap().set_modified(old_time).unwrap();
+        };
+
+        // Write a real entry, then rewrite its manifest to look like an earlier SolidCraft version
+        // (0.66.0, different commit & evaluation source, no `identity` in cache/import.json).
+        let old_legacy_key = "1".repeat(64);
+        cache.write(&old_legacy_key, &doc, &saved, &reply).unwrap();
+        let old_legacy_path = dir.join(format!("{old_legacy_key}.sc"));
+        let make_stale_entry = |src: &std::path::Path, dst: &std::path::Path, version: &str, keep_binding_id: bool| {
+            let mut entries = parts(&std::fs::read(src).unwrap());
+            let mut manifest: Value = serde_json::from_slice(&entries["cache/model.json"]).unwrap();
+            manifest["app"] = json!(version);
+            manifest["build"] = json!("0000000000000000000000000000000000000000/x86_64-linux");
+            manifest["evaluation"] = json!(format!("{}/x86_64-linux", "0".repeat(64)));
+            entries.insert("cache/model.json".into(), serde_json::to_vec(&manifest).unwrap());
+            let mut binding: Value = serde_json::from_slice(&entries["cache/import.json"]).unwrap();
+            if let Some(obj) = binding.as_object_mut() {
+                if keep_binding_id {
+                    obj.insert("identity".into(), json!(["solidcraft-model-cache/10", "solidcraft-truck-adapter/4", version, "old/x86_64-linux"]));
+                    obj.insert("evaluation".into(), json!(format!("{}/x86_64-linux", "0".repeat(64))));
+                } else {
+                    obj.remove("identity");
+                    obj.remove("evaluation");
+                }
+            }
+            entries.insert("cache/import.json".into(), serde_json::to_vec(&binding).unwrap());
+            std::fs::write(dst, package(&entries)).unwrap();
+        };
+        make_stale_entry(&old_legacy_path, &old_legacy_path, "0.66.0", false);
+        age_entry(&old_legacy_path);
+
+        // Also place an aged tagged earlier-version entry (with `"identity"` in `cache/import.json`).
+        let old_tagged_key = "2".repeat(64);
+        let old_tagged_path = dir.join(format!("{old_tagged_key}.sc"));
+        make_stale_entry(&old_legacy_path, &old_tagged_path, "0.67.0", true);
+        age_entry(&old_tagged_path);
+
+        // Also place an aged legacy unframed `.step-import` (as 0.55–0.71 wrote) and an aged
+        // framed `.step-import` from another build alongside a current one.
+        let old_legacy_step_path = dir.join(format!("{}.step-import", "7".repeat(64)));
+        std::fs::write(&old_legacy_step_path, b"raw-legacy-deflate-bytes").unwrap();
+        age_entry(&old_legacy_step_path);
+        let old_framed_step_path = dir.join(format!("{}.step-import", "8".repeat(64)));
+        let write_other_framed_step = |dst: &std::path::Path| {
+            let old_id = b"[\"solidcraft-model-cache/10\",\"solidcraft-truck-adapter/4\",\"solidcore\",\"0000/x86_64-linux\"]";
+            let mut framed = Vec::new();
+            framed.extend_from_slice(b"SCIMP01\0");
+            framed.extend_from_slice(&(old_id.len() as u32).to_le_bytes());
+            framed.extend_from_slice(old_id);
+            framed.extend_from_slice(b"payload");
+            std::fs::write(dst, framed).unwrap();
+        };
+        write_other_framed_step(&old_framed_step_path);
+        age_entry(&old_framed_step_path);
+
+        // Place fresh entries from another build used side by side (both `.sc` and `.step-import`):
+        // these must NOT be dropped while still within the 7-day grace period.
+        let fresh_other_sc_path = dir.join(format!("{}.sc", "a".repeat(64)));
+        make_stale_entry(&old_legacy_path, &fresh_other_sc_path, "0.71.0", true);
+        let fresh_other_step_path = dir.join(format!("{}.step-import", "b".repeat(64)));
+        write_other_framed_step(&fresh_other_step_path);
+        let fresh_unframed_step_path = dir.join(format!("{}.step-import", "c".repeat(64)));
+        std::fs::write(&fresh_unframed_step_path, b"fresh-0.71-deflate-bytes").unwrap();
+
+        // Keep an unrelated file and a current-build `.step-import` entry alongside the cache.
+        let unrelated = dir.join("my-design.sc");
+        std::fs::write(&unrelated, b"leave me").unwrap();
+        let store = cache.step_store().expect("test build trusts step import store");
+        let stored_key = "3".repeat(64);
+        store.write(&stored_key, b"converted-step-bytes");
+
+        // Write two current-build entries with plenty of budget left (default 512 MiB).
+        let current_key = ImportCache::key(text.as_bytes(), "box.step", &json!({}));
+        let second_current_key = "4".repeat(64);
+        cache.write(&current_key, &doc, &saved, &reply).unwrap();
+        cache.write(&second_current_key, &doc, &saved, &reply).unwrap();
+
+        assert!(!old_legacy_path.exists(), "aged legacy earlier-version .sc entry must be dropped when a new entry is written");
+        assert!(!old_tagged_path.exists(), "aged tagged earlier-version .sc entry must be dropped when a new entry is written");
+        assert!(!old_legacy_step_path.exists(), "aged legacy unframed .step-import entry must be dropped when a new entry is written");
+        assert!(!old_framed_step_path.exists(), "aged earlier-build framed .step-import entry must be dropped when a new entry is written");
+        assert!(fresh_other_sc_path.exists(), "fresh other-build .sc entry must stay while within grace period");
+        assert!(fresh_other_step_path.exists(), "fresh other-build framed .step-import entry must stay while within grace period");
+        assert!(fresh_unframed_step_path.exists(), "fresh other-build unframed .step-import entry must stay while within grace period");
+        assert!(cache.read(&current_key).is_some(), "first current-build entry must remain readable");
+        assert!(cache.read(&second_current_key).is_some(), "second current-build entry must remain readable");
+        assert_eq!(store.read(&stored_key).as_deref(), Some(b"converted-step-bytes".as_slice()), "current-build stored step import stays intact");
+        assert_eq!(std::fs::read(&unrelated).unwrap(), b"leave me", "unrelated files must stay untouched");
+
+        // An aged current-build `.sc` entry stays intact on `prune_stale()`, and `read()` refreshes
+        // its modified time so another build sharing the folder sees it as recently used.
+        let current_path = dir.join(format!("{current_key}.sc"));
+        age_entry(&current_path);
+        assert_eq!(cache.prune_stale().unwrap(), 0, "fresh other-build and aged current-build entries stay on prune_stale");
+        assert!(current_path.exists(), "aged current-build .sc entry must stay");
+        assert!(cache.read(&current_key).is_some(), "aged current-build .sc entry remains readable");
+        let refreshed = std::fs::metadata(&current_path).unwrap().modified().unwrap();
+        assert!(
+            std::time::SystemTime::now().duration_since(refreshed).unwrap_or_default() < std::time::Duration::from_secs(60),
+            "read() must refresh modified time on .sc cache hit"
+        );
+
+        // `prune_stale()` drops aged other-build `.sc` and `.step-import` entries at startup
+        // without needing a new write, while keeping fresh other-build entries intact.
+        let startup_stale_sc = dir.join(format!("{}.sc", "5".repeat(64)));
+        make_stale_entry(&current_path, &startup_stale_sc, "0.55.0", false);
+        age_entry(&startup_stale_sc);
+        let startup_stale_step = dir.join(format!("{}.step-import", "9".repeat(64)));
+        std::fs::write(&startup_stale_step, b"legacy-step-import").unwrap();
+        age_entry(&startup_stale_step);
+        assert!(startup_stale_sc.exists() && startup_stale_step.exists());
+        assert_eq!(cache.prune_stale().unwrap(), 2, "prune_stale drops both aged dead entries");
+        assert!(!startup_stale_sc.exists() && !startup_stale_step.exists());
+        assert!(
+            fresh_other_sc_path.exists() && fresh_other_step_path.exists() && fresh_unframed_step_path.exists(),
+            "fresh other-build entries stay after prune_stale"
+        );
+        assert!(cache.read(&current_key).is_some());
+        assert!(cache.read(&second_current_key).is_some());
+        assert_eq!(store.read(&stored_key).as_deref(), Some(b"converted-step-bytes".as_slice()));
+        assert_eq!(cache.prune_stale().unwrap(), 0, "second prune_stale is a no-op");
+
+        // A `keep_other_builds()` sub-cache (like `opened-designs`) keeps older-build entries even
+        // past the grace period so `read_design` can still adopt them across updates.
+        let cross = cache.within("opened-designs").keep_other_builds();
+        let cross_key = ImportCache::design_key(&doc.to_json(), "/designs/box.sc");
+        cross.write(&cross_key, &doc, &saved, &json!({})).unwrap();
+        let cross_path = dir.join("opened-designs").join(format!("{cross_key}.sc"));
+        make_stale_entry(&cross_path, &cross_path, "0.66.0", false);
+        age_entry(&cross_path);
+        assert_eq!(cross.prune_stale().unwrap(), 0, "keep_other_builds must not prune older-build entries");
+        let cross_other_key = "6".repeat(64);
+        cross.write(&cross_other_key, &doc, &saved, &json!({})).unwrap();
+        assert!(cross_path.exists(), "keep_other_builds must retain older-build entry across writes");
+        let (_, is_current) = cross.read_design(&cross_key).expect("older-build opened-design entry remains readable");
+        assert!(!is_current, "older-build opened-design entry is reported as stale");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// #17697 review: a pending import-cache write stays visible to every reader until it is
@@ -4898,6 +5577,233 @@ mod tests {
         assert_eq!(first.join().unwrap(), Some(reply.clone()));
         assert_eq!(second.join().unwrap(), Some(reply));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A 10 x 20 x 5 box and `sketches` sketches of a `2 * teeth`-sided comb outline that no
+    /// feature uses: a design whose document is large beside the model it keeps.
+    fn sketched_box(sketches: usize, teeth: usize) -> Document {
+        let mut doc = Document::new("Sketched box");
+        doc.add_feature(
+            FeatureKind::Box {
+                corner: solidcraft_doc::point_expr(cad_values::Vec3::ZERO),
+                length: "10".into(),
+                width: "20".into(),
+                height: "5".into(),
+                operation: solidcraft_doc::Operation::NewBody,
+                centred: false,
+                turn: None,
+            },
+            None,
+        )
+        .unwrap();
+        for _ in 0..sketches {
+            let mut sketch = solidcraft_sketch::Sketch::new();
+            let bottom = (0..teeth).map(|i| Vec2::new(i as f64, 0.0));
+            let top = (0..teeth).map(|i| Vec2::new((teeth - 1 - i) as f64, if i % 2 == 0 { 10.0 } else { 11.0 }));
+            let points: Vec<usize> = bottom.chain(top).map(|p| sketch.add_point(p, None).unwrap()).collect();
+            for (i, &p) in points.iter().enumerate() {
+                sketch.add_line_pts(p, points[(i + 1) % points.len()], None).unwrap();
+            }
+            doc.add_feature(FeatureKind::Sketch { plane: solidcraft_doc::PlaneRef::Origin { name: "XY".into() }, sketch }, None).unwrap();
+        }
+        doc
+    }
+
+    /// `doc` evaluated, its model kept in `cache` as an open keeps it ([`ImportCache::design_key`]),
+    /// and the key and file of the entry.
+    fn keep_design(cache: &ImportCache, dir: &std::path::Path, doc: &Document) -> (String, std::path::PathBuf) {
+        let mut model = solidcraft_doc::Model::new();
+        model.evaluate(doc);
+        let saved = model.saved(doc).unwrap();
+        let key = ImportCache::design_key(&doc.to_json(), "/designs/sketched-box.sc");
+        cache.write(&key, doc, &saved, &json!({})).unwrap();
+        let path = dir.join(format!("{key}.sc"));
+        (key, path)
+    }
+
+    /// The model an open kept for a design is read back with its document validated once, where
+    /// the document is read: reading the model first parsed and validated it a second time. It is
+    /// the model the entry holds, and an entry whose document is broken is still a miss.
+    #[test]
+    fn a_kept_design_model_validates_its_document_once() {
+        let validated = || native_cache::VALIDATED.with(std::cell::Cell::get);
+        let dir = std::env::temp_dir().join(format!("solidcraft-kept-design-once-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = ImportCache::new(dir.clone());
+        let doc = sketched_box(2, 8);
+        let (key, path) = keep_design(&cache, &dir, &doc);
+        let entry = std::fs::read(&path).unwrap();
+        let before = validated();
+        let (model, current) = cache.read_design(&key).expect("the kept model reads back");
+        assert_eq!(validated(), before, "read_document validates the document; the model leaves it to it");
+        assert!(current);
+        let (alone, standing) = DesignContainerReader::new(Cursor::new(&entry)).unwrap().geometry_any_build().unwrap();
+        assert_eq!(standing, CacheStanding::Current);
+        assert_eq!(model.records, alone.records);
+        assert_eq!(model.bodies.len(), alone.bodies.len());
+        assert_eq!(solidcraft_doc::Model::adopt(&doc, &model).unwrap().last_recomputed, 0);
+
+        // A broken document whose cache is signed for it: a miss, as when the model checked it.
+        let mut entries = parts(&entry);
+        let mut manifest: Value = serde_json::from_slice(&entries["cache/model.json"]).unwrap();
+        let mut metadata: Value = serde_json::from_slice(&entries["document.json"]).unwrap();
+        metadata["features"] = json!(5);
+        let broken = serde_json::to_vec(&metadata).unwrap();
+        manifest["document"] = json!(digest(&broken));
+        entries.insert("cache/model.json".into(), serde_json::to_vec(&manifest).unwrap());
+        entries.insert("document.json".into(), broken);
+        std::fs::write(&path, package(&entries)).unwrap();
+        assert!(cache.read_design(&key).is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The model kept for a design whose document is past 16 MiB (what a standalone preview reads
+    /// of a document) is read back: its entry is written under the design file limit, and refusing
+    /// it on every read had each open rebuild the design and write its model again.
+    #[test]
+    fn a_kept_design_model_reads_back_with_a_document_past_16_mib() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-kept-design-large-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = ImportCache::new(dir.clone());
+        let mut doc = sketched_box(0, 0);
+        // The names of deleted features are kept as they are: they make the document large
+        // without a model to match.
+        for _ in 0..18 {
+            let id = doc.allocate_id().unwrap();
+            doc.deleted_feature_names.insert(id, "x".repeat(1 << 20));
+        }
+        let (key, path) = keep_design(&cache, &dir, &doc);
+        let document = parts(&std::fs::read(&path).unwrap())["document.json"].len();
+        assert!(document > 16 << 20, "{document} bytes is not past 16 MiB");
+        let (model, current) = cache.read_design(&key).expect("the kept model reads back");
+        assert!(current);
+        assert_eq!(solidcraft_doc::Model::adopt(&doc, &model).unwrap().last_recomputed, 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// What reading back the model kept for a sketched design costs: how often a read validates
+    /// its document, and the fastest read.
+    /// `cargo test -p solidcraft-io --lib -- design::tests::kept_design_read_cost --ignored --nocapture`
+    #[test]
+    #[ignore = "measurement"]
+    fn kept_design_read_cost() {
+        let validated = || native_cache::VALIDATED.with(std::cell::Cell::get);
+        let root = std::env::var_os("CARGO_TARGET_DIR").map_or_else(std::env::temp_dir, |d| std::path::PathBuf::from(d).join("perf-tmp"));
+        let dir = root.join(format!("solidcraft-kept-design-cost-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = ImportCache::new(dir.clone());
+        let doc = sketched_box(100, 250);
+        let (key, path) = keep_design(&cache, &dir, &doc);
+        let document = parts(&std::fs::read(&path).unwrap())["document.json"].len();
+        let reads = 5;
+        let before = validated();
+        let mut best = f64::MAX;
+        for _ in 0..reads {
+            let start = std::time::Instant::now();
+            assert!(cache.read_design(&key).is_some(), "the kept model reads back");
+            best = best.min(start.elapsed().as_secs_f64() * 1e3);
+        }
+        let per_read = (validated() - before) / reads;
+        println!("KEPT_DESIGN_READ document_bytes={document} reads={reads} validated_per_read={per_read} best_ms={best:.1}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The bodies of a cache are packed since format /12 ([`repeats`]), /13 with an inclined wall: a
+    /// file of /10 or /11, whose bodies are not, still opens from its cache. A number that says
+    /// otherwise than the file, and a packed one whose length is wrong or past the limit, is a miss.
+    #[test]
+    fn a_model_cache_reads_with_its_bodies_packed_or_not() {
+        let doc = document();
+        let bytes = write_design_container_with_cache(&doc, DesignCompression::Fast, None, Some(&native_geometry())).unwrap();
+        let original = parts(&bytes);
+        let manifest: Value = serde_json::from_slice(&original["cache/model.json"]).unwrap();
+        assert_eq!(manifest["format"], "solidcraft-model-cache/12");
+        let faces = |bytes: &[u8]| read_design_geometry(bytes).map(|state| state.bodies[0].body.face_count());
+        let expected = faces(&bytes);
+        assert!(expected.is_some());
+        let length = manifest["unpacked"].as_u64().unwrap() as usize;
+        let bodies = repeats::unpack(&original["cache/bodies.bin"], length).unwrap();
+        for (inclined, packed_name, plain_name) in [(false, 12, 10), (true, 13, 11)] {
+            let mut packed = manifest.clone();
+            if inclined {
+                packed["model"]["rib_growth_records"] = json!(1);
+            }
+            let mut plain = packed.clone();
+            plain["payload"] = json!(digest(&bodies));
+            plain.as_object_mut().unwrap().remove("unpacked");
+            for (manifest, payload, name) in [(packed, &original["cache/bodies.bin"], packed_name), (plain, &bodies, plain_name)] {
+                for number in 10..=13 {
+                    let mut manifest = manifest.clone();
+                    manifest["format"] = json!(format!("solidcraft-model-cache/{number}"));
+                    let mut entries = original.clone();
+                    entries.insert("cache/model.json".into(), serde_json::to_vec(&manifest).unwrap());
+                    entries.insert("cache/bodies.bin".into(), payload.clone());
+                    assert_eq!(faces(&package(&entries)), expected.filter(|_| number == name), "/{number} for /{name}");
+                }
+            }
+        }
+        for wrong in [json!(length - 1), json!(length + 1), json!(max_design() + 1), json!(u64::MAX), json!(-1), json!("long")] {
+            let mut damaged = manifest.clone();
+            damaged["unpacked"] = wrong.clone();
+            let mut entries = original.clone();
+            entries.insert("cache/model.json".into(), serde_json::to_vec(&damaged).unwrap());
+            let bytes = package(&entries);
+            assert!(read_design_geometry(&bytes).is_none(), "{wrong}");
+            assert_eq!(crate::read_design(&bytes).unwrap().to_json(), doc.to_json());
+        }
+    }
+
+    /// The bodies of a cache count against the expanded budget of the whole file as large as they
+    /// are unpacked, as the writer counts them: the ZIP directory only knows them packed.
+    #[test]
+    fn a_model_cache_counts_unpacked_against_the_whole_files_budget() {
+        let doc = document();
+        let bytes = write_design_container_with_cache(&doc, DesignCompression::Fast, None, Some(&native_geometry())).unwrap();
+        let mut entries = parts(&bytes);
+        let mut manifest: Value = serde_json::from_slice(&entries["cache/model.json"]).unwrap();
+        let bodies = vec![7; 100_000];
+        let packed = repeats::pack(&bodies);
+        let more = (bodies.len() - packed.len()) as u64;
+        assert!(more > 0);
+        manifest["unpacked"] = json!(bodies.len());
+        manifest["payload"] = json!(digest(&packed));
+        entries.insert("cache/model.json".into(), serde_json::to_vec(&manifest).unwrap());
+        entries.insert("cache/bodies.bin".into(), packed);
+        let bytes = package(&entries);
+        let mut reader = PackageReader::new(Cursor::new(&bytes)).unwrap();
+        assert_eq!(reader.expanded, entries.values().map(|part| part.len() as u64).sum::<u64>());
+        let (payload, unpacked) = (&manifest["payload"], &manifest["unpacked"]);
+        reader.expanded = max_expanded() as u64 - more;
+        assert_eq!(native_cache::read_bodies(&mut reader, payload, unpacked).unwrap(), bodies);
+        reader.expanded += 1;
+        assert!(native_cache::read_bodies(&mut reader, payload, unpacked).is_err());
+        let mut writer = PackageWriter::new();
+        let before = writer.expanded_space(1);
+        writer.model_bodies("cache/bodies.bin", &entries["cache/bodies.bin"]).unwrap();
+        assert_eq!(before - writer.expanded_space(1), bodies.len(), "a preview gets the room that is left");
+    }
+
+    #[test]
+    fn native_cache_marks_inclined_walls_even_for_stale_recovery() {
+        let doc = document();
+        let mut model = native_geometry();
+        for (inclined, expected) in [(false, "solidcraft-model-cache/12"), (true, "solidcraft-model-cache/13")] {
+            if inclined {
+                model.records["rib_growth_records"] = json!(1);
+            }
+            let bytes = write_design_container_with_cache(&doc, DesignCompression::Fast, None, Some(&model)).unwrap();
+            let mut entries = parts(&bytes);
+            let mut manifest: Value = serde_json::from_slice(&entries["cache/model.json"]).unwrap();
+            assert_eq!(manifest["format"], expected);
+            manifest["evaluation"] = json!("a-different-build");
+            entries.insert("cache/model.json".into(), serde_json::to_vec(&manifest).unwrap());
+            assert!(read_design_with_stale_model(&package(&entries)).is_some());
+            if inclined {
+                manifest["format"] = json!("solidcraft-model-cache/12");
+                entries.insert("cache/model.json".into(), serde_json::to_vec(&manifest).unwrap());
+                assert!(read_design_with_stale_model(&package(&entries)).is_none());
+            }
+        }
     }
 
     #[test]
@@ -4986,7 +5892,16 @@ mod tests {
             let (stale, standing) = reader.cache_before_document().expect("a stale cache is read for showing");
             assert_eq!(standing, CacheStanding::Stale, "{changed}");
             assert_eq!(stale.bodies[0].face_count(), geometry.bodies[0].face_count());
-            assert!(DesignContainerReader::new(Cursor::new(&bytes)).unwrap().geometry_before_document().is_none());
+            // CLI --in accepts only current geometry. It should read just as much as the
+            // manifest check, even though this file has a usable display model.
+            let count = std::rc::Rc::new(std::cell::Cell::new(0));
+            let open = || DesignContainerReader::new(CountingReader { source: Cursor::new(bytes.clone()), count: count.clone() }).unwrap();
+            assert!(matches!(open().cache_or_stale_manifest(), Some(Err(_))));
+            let manifest_reads = count.replace(0);
+            let mut reader = open();
+            assert!(reader.geometry_before_document().is_none());
+            assert_eq!(count.get(), manifest_reads, "{changed}");
+            assert_eq!(reader.read_document().unwrap().to_json(), doc.to_json());
         }
         assert_eq!(DesignContainerReader::new(Cursor::new(&bytes)).unwrap().cache_before_document().map(|(_, s)| s), Some(CacheStanding::Current));
         // Another format, producer, kernel or document is not shown either.
@@ -5078,7 +5993,7 @@ mod tests {
             }
         }
         let doc = document();
-        let preview = DesignPreview { meshes: vec![mesh()] };
+        let preview = DesignPreview { meshes: vec![mesh()], ..Default::default() };
         let bytes = write_design_container_with_preview(&doc, DesignCompression::Fast, Some(&preview)).unwrap();
         let offset = zip::ZipArchive::new(Cursor::new(&bytes)).unwrap().by_name("document.json").unwrap().data_start().unwrap() as usize;
         let bytes = Rc::new(RefCell::new(bytes));
@@ -5213,7 +6128,7 @@ mod tests {
         other.name = "Same triangles, separate appearance".into();
         other.color = None;
         doc.add_feature(FeatureKind::MeshImport { file: "example.obj".into(), meshes: vec![mesh(), other] }, None).unwrap();
-        let id = doc.allocate_id().unwrap();
+        let id = doc.new_object_id().unwrap();
         doc.canvases.push(solidcraft_doc::canvas::Canvas {
             id,
             name: "Reference".into(),
@@ -5224,6 +6139,7 @@ mod tests {
             plane: solidcraft_doc::PlaneRef::Origin { name: "XY".into() },
             center: Vec2::new(0.0, 0.0),
             width: 10.0,
+            height: None,
             angle: 0.0,
             opacity: 0.5,
             flip: false,
@@ -5240,6 +6156,52 @@ mod tests {
         let mut plain = doc.clone();
         plain.canvases.clear();
         plain
+    }
+
+    /// A Thicken whose thickness varies (#34045), 1 at x = 0 and 3 at x = 20, in a container: its
+    /// file says what the varying thickness goes with, so one an older build then made 2 thick
+    /// opens 2 everywhere with a warning, and one nothing changed opens as it was with nothing
+    /// said. Compact or fast, and in a newer build's file, whose features are put together otherwise.
+    #[test]
+    fn a_containers_varying_thickness_is_dropped_once_an_older_build_changed_the_one() {
+        use solidcraft_doc::FeatureKind;
+        let mut doc = Document::new("Sheet");
+        let sheet = doc.add_feature(serde_json::from_value(json!({"type": "patch"})).unwrap(), Some("Sheet")).unwrap();
+        doc.feature_mut(sheet).unwrap().body_names = vec!["Sheet".into()];
+        let slab = json!({
+            "type": "thicken", "bodies": ["Sheet"], "thickness": "1", "operation": "new_body",
+            "varying": {"at": [0, 0, 0], "then": [{"at": [20, 0, 0], "size": "3"}]}
+        });
+        doc.add_feature(serde_json::from_value(slab).unwrap(), Some("Slab")).unwrap();
+        for (compression, newer) in [(DesignCompression::Compact, false), (DesignCompression::Fast, false), (DesignCompression::Fast, true)] {
+            let changed = |bytes: &[u8], change: &dyn Fn(&mut Value)| {
+                let mut entries = parts(bytes);
+                let mut metadata: Value = serde_json::from_slice(&entries["document.json"]).unwrap();
+                change(&mut metadata);
+                entries.insert("document.json".into(), serde_json::to_vec(&metadata).unwrap());
+                package(&entries)
+            };
+            let mut saved = write_design_container_with_compression(&doc, compression).unwrap();
+            if newer {
+                let format = solidcraft_doc::format::format_string(solidcraft_doc::format::FORMAT + 1);
+                let opened = crate::read_design(&changed(&saved, &|file| file["format"] = json!(format))).unwrap();
+                assert!(opened.newer_file.is_some());
+                saved = write_design_container_with_compression(&opened, compression).unwrap();
+            }
+            let what = format!("{compression:?}, newer: {newer}");
+            let file: Value = serde_json::from_slice(&parts(&saved)["document.json"]).unwrap();
+            let inputs = json!({"units": "mm", "names": [doc.features[1].param_names[1]]});
+            let note = json!({"distance": "1", "settings": {"bodies": [[sheet, 0]]}, "inputs": inputs});
+            assert_eq!(file["features"][1]["distances_saved_with"], note, "{what}");
+            for thickness in ["1", "2"] {
+                let opened = crate::read_design(&changed(&saved, &|file| file["features"][1]["thickness"] = json!(thickness))).unwrap();
+                let FeatureKind::Thicken { thickness: one, varying, .. } = &opened.features[1].kind else { panic!("{what}") };
+                let said = opened.load_warnings.join(" ");
+                let kept = thickness == "1";
+                assert_eq!((one.to_string().as_str(), varying.is_some()), (thickness, kept), "{what}");
+                assert_eq!(said.contains("Slab: changed in an older SolidCraft") && said.contains("(1 mm, 3 mm)"), !kept, "{what}: {said}");
+            }
+        }
     }
 
     /// A newer build's container: its feature this build can't read, that feature's blob, a part
@@ -5326,8 +6288,7 @@ mod tests {
         // blobs/4. Typed reading drops both, so they are kept as fields.
         metadata["features"][0]["future_field"] = json!({"refs": every(5)});
         metadata["future_top_field"] = json!([[{"part": "blobs/4"}]]);
-        // A point cloud this build can't read leaves its section out whole, and only it names
-        // blobs/7.
+        // A point cloud this build can't read is left out of the list, and only it names blobs/7.
         metadata["point_clouds"] = json!([{"id": 9001, "name": "Scan", "points_blob": "blobs/7", "complex": {"columns": {"nz": "packed"}}}]);
         // A parameter this build can't read is left out of the list, and only it names blobs/8.
         metadata["params"].as_array_mut().unwrap().push(json!({"name": "Lookup", "expression": {"kind": "table", "rows": ["blobs/8"]}}));
@@ -5339,7 +6300,7 @@ mod tests {
         let opened = crate::read_design(&package(&entries)).unwrap();
         let file = opened.newer_file.as_ref().unwrap();
         let unread = &file.not_understood;
-        assert!(unread.iter().any(|what| what.starts_with("section `point_clouds`")), "{unread:?}");
+        assert!(unread.iter().any(|what| what.starts_with("point cloud `Scan`")), "{unread:?}");
         assert!(unread.iter().any(|what| what.starts_with("parameter `Lookup`")), "{unread:?}");
         let kept: BTreeSet<&str> = file.parts.iter().map(|(name, _)| name.as_str()).collect();
         let named: BTreeSet<&str> =
@@ -5390,6 +6351,13 @@ mod tests {
         let old = import["records_blob"].as_str().unwrap().to_string();
         let ours: Value = serde_json::from_slice(&entries[&old]).unwrap();
         assert!(records_read_whole(&entries[&old]).is_ok(), "this build's own records");
+        // Read from their part, whose name in the feature is then nothing unknown.
+        let mut unchanged = entries.clone();
+        unchanged.insert("document.json".into(), serde_json::to_vec(&metadata).unwrap());
+        let opened = crate::read_design(&package(&unchanged)).unwrap();
+        assert!(opened.features.iter().any(|f| matches!(f.kind, FeatureKind::Import { records: Some(_), .. })));
+        let said = &opened.newer_file.as_ref().unwrap().not_understood;
+        assert!(!said.iter().any(|what| what.contains("records_blob")), "{said:?}");
         let mut top = ours.clone();
         top["future_metadata"] = json!({"keep": true});
         let mut within = ours.clone();
@@ -5580,7 +6548,7 @@ mod tests {
         let metadata: Value = serde_json::from_slice(&written["document.json"]).unwrap();
         let last = metadata["features"][parts_count - 1]["records_blob"].as_str().unwrap().to_string();
         let open = |entries: &BTreeMap<String, Vec<u8>>, limit: usize| {
-            read_document_within(&mut PackageReader::new(Cursor::new(package(entries))).unwrap(), limit)
+            read_document_within(&mut PackageReader::new(Cursor::new(package(entries))).unwrap(), limit, BlobReadMode::Full)
         };
         for newer in [false, true] {
             let mut entries = written.clone();
@@ -5933,18 +6901,16 @@ mod tests {
         assert!(damaged.canvases[0].bytes().is_empty(), "a damaged image reads as none; the design still opens");
     }
 
-    /// A newer build's point cloud with numbers, an edge and a face (#14572): a field this build
-    /// doesn't know inside them, or numbers it can't read at all, still open and save back.
-    #[test]
-    fn a_newer_builds_point_cloud_numbers_open_and_save_back_whole() {
+    /// A scan of three points, `size` apart along X and Y, with an edge, a face and a number on
+    /// each point.
+    fn triangle_scan(id: u64, size: f32) -> solidcraft_doc::point_cloud::PointCloud {
         use solidcraft_doc::point_cloud::{ColorBy, Colors, Column, Complex, Floats, Indices, On, PointCloud, Points};
-        let mut doc = Document::new("Scan");
-        doc.point_clouds.push(PointCloud {
-            id: 7,
+        PointCloud {
+            id: solidcraft_doc::ids::ObjectId::numbered(id),
             name: "Scan".into(),
             file: "scan.ply".into(),
             origin: cad_values::Vec3::new(0.0, 0.0, 0.0),
-            points: Points::new(vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0].into()),
+            points: Points::new(vec![0.0, 0.0, 0.0, size, 0.0, 0.0, 0.0, size, 0.0].into()),
             colors: Colors::default(),
             source_points: 3,
             units: "mm".into(),
@@ -5965,7 +6931,15 @@ mod tests {
             filters: Vec::new(),
             source: String::new(),
             max_points: None,
-        });
+        }
+    }
+
+    /// A newer build's point cloud with numbers, an edge and a face (#14572): a field this build
+    /// doesn't know inside them, or numbers it can't read at all, still open and save back.
+    #[test]
+    fn a_newer_builds_point_cloud_numbers_open_and_save_back_whole() {
+        let mut doc = Document::new("Scan");
+        doc.point_clouds.push(triangle_scan(7, 1.0));
         // This build reads its own file whole.
         let file = write_design_container(&doc).unwrap();
         assert_eq!(crate::read_design(&file).unwrap().point_clouds, doc.point_clouds);
@@ -6003,11 +6977,193 @@ mod tests {
             entries.insert("document.json".into(), serde_json::to_vec(&metadata).unwrap());
 
             let opened = crate::read_design(&package(&entries)).unwrap_or_else(|e| panic!("{complex}: {e}"));
+            // What this build can read of the cloud is there, its numbers with it (#39386), and only
+            // what it can't read is named.
+            let said = &opened.newer_file.as_ref().unwrap().not_understood;
+            if complex == json!("future curvature") {
+                assert_eq!(opened.point_clouds, doc.point_clouds);
+                assert_eq!(*said, ["field `point_clouds[Scan].complex.curvature`"]);
+            } else {
+                assert!(opened.point_clouds.is_empty());
+                assert!(said.len() == 1 && said[0].starts_with("point cloud `Scan` ("), "{said:?}");
+            }
             let resaved = parts(&write_design_container(&opened).unwrap());
             let again: Value = serde_json::from_slice(&resaved["document.json"]).unwrap();
             assert_eq!(again["point_clouds"][0]["complex"], original, "{complex}");
             let blob = metadata["point_clouds"][0]["points_blob"].as_str().unwrap();
             assert_eq!(resaved[blob], entries[blob], "{complex}");
+        }
+    }
+
+    /// Whatever a newer build's point cloud holds (numbers, names, segments, triangles, none or all
+    /// of them), nothing this build reads is named, each field it doesn't know is named where it is,
+    /// and saving puts each back there once, also after an edit that empties the cloud's `complex`.
+    /// Numbers of one name on the points and on the triangles stay apart, as the PLY reader makes
+    /// them of a file with a `quality` on both.
+    #[test]
+    fn a_newer_builds_point_cloud_of_any_shape_saves_back_whole() {
+        use solidcraft_doc::point_cloud::{Column, Complex, Filter, Floats, Keep, Names, On};
+        let newer = solidcraft_doc::format::format_string(solidcraft_doc::format::FORMAT + 1);
+        let record_of = |file: &[u8]| -> Value {
+            let saved: Value = serde_json::from_slice(&parts(file)["document.json"]).unwrap();
+            assert_eq!(saved["point_clouds"].as_array().unwrap().len(), 1);
+            saved["point_clouds"][0].clone()
+        };
+        let said = |doc: &Document| {
+            let mut said = doc.newer_file.as_ref().unwrap().not_understood.clone();
+            said.sort();
+            said
+        };
+        let Complex { segments, triangles, .. } = triangle_scan(7, 1.0).complex;
+        let quality = |on: On, count: usize| Column { name: "quality".into(), on, integer: false, values: Floats(vec![2.0; count].into()) };
+        let names = vec![Names { property: "role".into(), values: vec![(0, "wall".into())] }];
+        let on_all = vec![quality(On::Point, 3), quality(On::Segment, 1), quality(On::Triangle, 1), quality(On::Triangle, 1)];
+        for (shape, complex, columns) in [
+            ("nothing", Complex::default(), vec![]),
+            ("segments", Complex { segments: segments.clone(), ..Default::default() }, vec![]),
+            ("triangles", Complex { triangles: triangles.clone(), ..Default::default() }, vec![]),
+            ("numbers", Complex { columns: vec![quality(On::Point, 3)], ..Default::default() }, vec!["point"]),
+            ("names", Complex { names: names.clone(), ..Default::default() }, vec![]),
+            ("all", Complex { segments, triangles, columns: on_all, names }, vec!["point", "segment", "triangle", "triangle, 2"]),
+        ] {
+            let mut doc = Document::new("Scan");
+            let mut cloud = triangle_scan(7, 1.0);
+            cloud.complex = complex;
+            cloud.filters = vec![Filter { property: "x".into(), keep: Keep::Range { range: [0.0, 5.0] } }];
+            doc.point_clouds.push(cloud);
+            let mut entries = parts(&write_design_container(&doc).unwrap());
+            let mut metadata: Value = serde_json::from_slice(&entries["document.json"]).unwrap();
+            metadata["format"] = json!(newer);
+            entries.insert("document.json".into(), serde_json::to_vec(&metadata).unwrap());
+
+            // Nothing unknown: nothing is named, and it saves back as it was.
+            let opened = crate::read_design(&package(&entries)).unwrap();
+            assert_eq!(opened.point_clouds, doc.point_clouds, "{shape}");
+            assert!(said(&opened).is_empty(), "{shape}: {:?}", said(&opened));
+            assert_eq!(record_of(&write_design_container(&opened).unwrap()), metadata["point_clouds"][0], "{shape}");
+
+            // A field this build doesn't know at every level.
+            let record = &mut metadata["point_clouds"][0];
+            record["license"] = json!("free");
+            record["filters"][0]["invert"] = json!(true);
+            record["complex"]["curvature"] = json!([0.5, 0.25]);
+            let mut named = vec!["license".to_string(), "filters[0].invert".into(), "complex.curvature".into()];
+            for (i, on) in columns.iter().enumerate() {
+                record["complex"]["columns"][i]["unit"] = json!(format!("unit {i}"));
+                named.push(format!("complex.columns[quality ({on})].unit"));
+            }
+            if record["complex"].get("names").is_some() {
+                record["complex"]["names"][0]["language"] = json!("en");
+                named.push("complex.names[0].language".into());
+            }
+            let mut named: Vec<String> = named.iter().map(|path| format!("field `point_clouds[Scan].{path}`")).collect();
+            named.sort();
+            let mut record = record.clone();
+            entries.insert("document.json".into(), serde_json::to_vec(&metadata).unwrap());
+
+            let mut opened = crate::read_design(&package(&entries)).unwrap();
+            assert_eq!(opened.point_clouds, doc.point_clouds, "{shape}");
+            assert_eq!(said(&opened), named, "{shape}");
+            opened.point_clouds[0].visible = false;
+            record["visible"] = json!(false);
+            assert!(solidcraft_doc::newer_file::not_kept(&opened).is_empty(), "{shape}");
+            let resaved = write_design_container(&opened).unwrap();
+            assert_eq!(record_of(&resaved), record, "{shape}");
+            // Again from the saved file.
+            let mut twice = crate::read_design(&resaved).unwrap();
+            assert_eq!(twice.point_clouds, opened.point_clouds, "{shape}");
+            assert_eq!(said(&twice), named, "{shape}");
+            assert_eq!(record_of(&write_design_container(&twice).unwrap()), record, "{shape}");
+
+            // Read again from a file that has only points: the cloud's own unknown fields stay.
+            twice.point_clouds[0].complex = Complex::default();
+            assert!(solidcraft_doc::newer_file::not_kept(&twice).is_empty(), "{shape}");
+            let emptied = write_design_container(&twice).unwrap();
+            assert_eq!(record_of(&emptied)["complex"]["curvature"], record["complex"]["curvature"], "{shape}");
+            assert_eq!(crate::read_design(&emptied).unwrap().point_clouds, twice.point_clouds, "{shape}");
+        }
+    }
+
+    /// The numbers' names go back as they were, brackets and all, on a cloud this build reads and
+    /// on one it leaves out.
+    #[test]
+    fn a_newer_builds_point_cloud_numbers_keep_names_with_brackets() {
+        let mut doc = Document::new("Scans");
+        for id in [7, 8] {
+            let mut cloud = triangle_scan(id, 1.0);
+            cloud.complex.columns[0].name = "speed (mm/s)".into();
+            doc.point_clouds.push(cloud);
+        }
+        let mut entries = parts(&write_design_container(&doc).unwrap());
+        let mut metadata: Value = serde_json::from_slice(&entries["document.json"]).unwrap();
+        metadata["format"] = json!(solidcraft_doc::format::format_string(solidcraft_doc::format::FORMAT + 1));
+        metadata["point_clouds"][1]["units"] = json!("a later unit");
+        entries.insert("document.json".into(), serde_json::to_vec(&metadata).unwrap());
+        let opened = crate::read_design(&package(&entries)).unwrap();
+        assert_eq!(opened.point_clouds, doc.point_clouds[..1]);
+        let again: Value = serde_json::from_slice(&parts(&write_design_container(&opened).unwrap())["document.json"]).unwrap();
+        assert_eq!(again["point_clouds"], metadata["point_clouds"]);
+    }
+
+    /// A cloud of a newer build's design that this build can't read is left out by itself (#39386),
+    /// whether its record or one of its parts doesn't read. The others open, each with its own
+    /// points, and saving keeps the one left out even after another cloud was added, though all of
+    /// them share a name.
+    #[test]
+    fn a_newer_builds_unreadable_point_cloud_leaves_the_others_open() {
+        let mut doc = Document::new("Scans");
+        doc.point_clouds.extend([triangle_scan(7, 1.0), triangle_scan(8, 2.0), triangle_scan(9, 3.0)]);
+        let mut entries = parts(&write_design_container(&doc).unwrap());
+        let mut metadata: Value = serde_json::from_slice(&entries["document.json"]).unwrap();
+        // The same file with nothing unknown in it opens whole, with nothing to say.
+        metadata["format"] = json!(solidcraft_doc::format::format_string(solidcraft_doc::format::FORMAT + 1));
+        entries.insert("document.json".into(), serde_json::to_vec(&metadata).unwrap());
+        let whole = crate::read_design(&package(&entries)).unwrap();
+        assert_eq!(whole.point_clouds, doc.point_clouds);
+        assert!(whole.newer_file.as_ref().unwrap().not_understood.is_empty());
+
+        // Parts in encodings this build doesn't have.
+        let [points, complex] = ["points", "complex"].map(|extension| {
+            let bytes = format!("a later encoding of {extension}").into_bytes();
+            let name = format!("blobs/{}.{extension}", digest(&bytes));
+            entries.insert(name.clone(), bytes);
+            name
+        });
+        for (field, value) in [
+            ("points_blob", json!(points)),
+            ("complex_blob", json!(complex)),
+            ("complex_blob", json!({"parts": [complex]})),
+            ("color_by", json!("a later colouring")),
+            ("units", json!("a later unit")),
+        ] {
+            // The first and the last cloud in turn: those after one left out keep their own parts.
+            for unread in [0usize, 2] {
+                let mut metadata = metadata.clone();
+                metadata["point_clouds"][unread][field] = value.clone();
+                let record = metadata["point_clouds"][unread].clone();
+                let mut entries = entries.clone();
+                entries.insert("document.json".into(), serde_json::to_vec(&metadata).unwrap());
+
+                let mut opened = crate::read_design(&package(&entries)).unwrap_or_else(|e| panic!("{field}: {e}"));
+                let mut others = doc.point_clouds.clone();
+                others.remove(unread);
+                assert_eq!(opened.point_clouds, others, "{field}");
+                let said = &opened.newer_file.as_ref().unwrap().not_understood;
+                assert!(said.len() == 1 && said[0].starts_with("point cloud `Scan` ("), "{field}: {said:?}");
+
+                opened.point_clouds.push(triangle_scan(10, 4.0));
+                assert!(solidcraft_doc::newer_file::not_kept(&opened).is_empty(), "{field}");
+                let resaved = parts(&write_design_container(&opened).unwrap());
+                let again: Value = serde_json::from_slice(&resaved["document.json"]).unwrap();
+                let clouds = again["point_clouds"].as_array().unwrap();
+                assert_eq!(clouds.len(), 4, "{field}");
+                assert!(clouds.contains(&record), "{field}: {clouds:?}");
+                for name in ["points_blob", "complex_blob"].into_iter().filter_map(|key| record[key].as_str()) {
+                    assert_eq!(resaved[name], entries[name], "{field}");
+                }
+                let twice = crate::read_design(&package(&resaved)).unwrap();
+                assert_eq!(twice.point_clouds, opened.point_clouds, "{field}");
+            }
         }
     }
 
@@ -6090,7 +7246,7 @@ mod tests {
     #[test]
     fn optional_preview_is_bounded_keyed_and_never_authoritative() {
         let doc = Document::from_json(&document().to_json()).unwrap();
-        let preview = DesignPreview { meshes: vec![mesh()] };
+        let preview = DesignPreview { meshes: vec![mesh()], ..Default::default() };
         let bytes = write_design_container_with_preview(&doc, DesignCompression::Fast, Some(&preview)).unwrap();
         let loaded = read_design_preview(&bytes).unwrap();
         assert_eq!(loaded.meshes, preview.meshes);
@@ -6134,10 +7290,199 @@ mod tests {
         }
         let mut too_large = mesh();
         too_large.triangles = vec![0; (MAX_PREVIEW_TRIANGLES + 1) * 3].into();
-        let bytes = write_design_container_with_preview(&doc, DesignCompression::Fast, Some(&DesignPreview { meshes: vec![too_large] })).unwrap();
+        let bytes = write_design_container_with_preview(
+            &doc,
+            DesignCompression::Fast,
+            Some(&DesignPreview { meshes: vec![too_large], ..Default::default() }),
+        )
+        .unwrap();
         assert!(read_design_preview(&bytes).is_none());
         assert_eq!(crate::read_design(&bytes).unwrap(), doc);
         assert!(read_design_preview(&crate::write_design(&doc).unwrap()).is_none());
+    }
+
+    /// A quarter turn about Z, then a move: a rigid placement (`cad_geom::affine::Matrix`).
+    fn turned_and_moved(by: [f64; 3]) -> [[f64; 4]; 4] {
+        [[0.0, 1.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [by[0], by[1], by[2], 1.0]]
+    }
+
+    /// A mesh with shading normals, and two placed copies of it around another
+    /// mesh stored in full.
+    fn preview_with_placed_copies() -> DesignPreview {
+        let mut part = mesh();
+        part.corner_normals = vec![0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0].into();
+        let named = |name: &str, color| MeshData {
+            name: name.into(),
+            positions: Vec::new().into(),
+            triangles: Vec::new().into(),
+            color,
+            corner_normals: Default::default(),
+            fan_diagonals: Default::default(),
+        };
+        DesignPreview {
+            meshes: vec![part, mesh(), named("Second", None), named("Third", Some([1.0, 0.0, 0.0]))],
+            instances: vec![
+                None,
+                None,
+                Some(PreviewInstance { of: 0, placement: turned_and_moved([40.0, 0.0, 0.0]) }),
+                Some(PreviewInstance { of: 0, placement: turned_and_moved([2.0e6, -3.0e6, 5.0]) }),
+            ],
+        }
+    }
+
+    /// #31607: a part placed again is stored as its placement, and read back as its whole mesh.
+    #[test]
+    fn preview_keeps_a_placed_copy_as_its_placement_and_reads_the_whole_mesh() {
+        let doc = Document::from_json(&document().to_json()).unwrap();
+        let preview = preview_with_placed_copies();
+        let bytes = write_design_container_with_preview(&doc, DesignCompression::Fast, Some(&preview)).unwrap();
+        let entries = parts(&bytes);
+        let manifest: Value = serde_json::from_slice(&entries["cache/preview.json"]).unwrap();
+        assert_eq!(manifest["format"], "solidcraft-preview/2");
+        let lengths: Vec<u64> = manifest["meshes"].as_array().unwrap().iter().map(|m| m["length"].as_u64().unwrap()).collect();
+        assert_eq!(lengths[2..], [PLACED_COPY_LEN as u64; 2], "a copy costs its placement, not its mesh: {lengths:?}");
+        let loaded = read_design_preview(&bytes).unwrap();
+        assert!(loaded.instances.is_empty(), "a read preview holds every mesh in full");
+        assert_eq!(loaded.meshes.len(), 4);
+        assert_eq!(loaded.meshes[..2], preview.meshes[..2]);
+        let part = &preview.meshes[0];
+        for (index, by) in [(2, [40.0, 0.0, 0.0]), (3, [2.0e6, -3.0e6, 5.0])] {
+            let copy = &loaded.meshes[index];
+            assert_eq!((&copy.name, copy.color), (&preview.meshes[index].name, preview.meshes[index].color));
+            assert_eq!(copy.triangles, part.triangles);
+            // (x, y, z) turns to (-y, x, z), then moves.
+            for (p, q) in part.positions.as_chunks::<3>().0.iter().zip(copy.positions.as_chunks::<3>().0) {
+                let expected = [by[0] - p[1], by[1] + p[0], by[2] + p[2]];
+                assert!(expected.iter().zip(q).all(|(e, q)| (e - q).abs() <= 1e-12 * e.abs().max(1.0)), "{expected:?} {q:?}");
+            }
+            // Normals turn and do not move.
+            assert_eq!(&*copy.corner_normals, [0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0]);
+        }
+        assert_eq!(crate::read_design(&bytes).unwrap(), doc);
+    }
+
+    /// A mesh smaller than a placement's 144 bytes is written whole where it is placed, so what a
+    /// file stores never passes what a reader gets back from it.
+    #[test]
+    fn preview_writes_a_placed_copy_of_a_tiny_mesh_whole() {
+        let doc = Document::from_json(&document().to_json()).unwrap();
+        let mut copy = mesh();
+        copy.name = "Copy".into();
+        copy.positions = Vec::new().into();
+        copy.triangles = Vec::new().into();
+        let placed = Some(PreviewInstance { of: 0, placement: turned_and_moved([40.0, 0.0, 0.0]) });
+        let preview = DesignPreview { meshes: vec![mesh(), copy.clone(), copy], instances: vec![None, placed, placed] };
+        let bytes = write_design_container_with_preview(&doc, DesignCompression::Fast, Some(&preview)).unwrap();
+        let entries = parts(&bytes);
+        let manifest: Value = serde_json::from_slice(&entries["cache/preview.json"]).unwrap();
+        let lengths: Vec<u64> = manifest["meshes"].as_array().unwrap().iter().map(|m| m["length"].as_u64().unwrap()).collect();
+        assert!(lengths[0] < PLACED_COPY_LEN as u64, "{lengths:?}");
+        assert_eq!(lengths, [lengths[0]; 3], "each copy as a whole mesh of the same size");
+        let loaded = read_design_preview(&bytes).unwrap();
+        assert_eq!(loaded.meshes.len(), 3);
+        // (x, y, z) turns to (-y, x, z), then moves by 40 along X.
+        for placed in &loaded.meshes[1..] {
+            assert_eq!(placed.name, "Copy");
+            assert_eq!(placed.triangles, loaded.meshes[0].triangles);
+            for (p, q) in loaded.meshes[0].positions.as_chunks::<3>().0.iter().zip(placed.positions.as_chunks::<3>().0) {
+                assert_eq!([40.0 - p[1], p[0], p[2]], *q);
+            }
+        }
+    }
+
+    /// The copy entry `change` rewrites, back in its container with a matching checksum.
+    fn with_changed_copy(bytes: &[u8], change: impl FnOnce(&mut [u8])) -> Vec<u8> {
+        let mut entries = parts(bytes);
+        let mut manifest: Value = serde_json::from_slice(&entries["cache/preview.json"]).unwrap();
+        let offset = manifest["meshes"][2]["offset"].as_u64().unwrap() as usize;
+        let data = entries.get_mut("cache/preview.bin").unwrap();
+        change(&mut data[offset..offset + PLACED_COPY_LEN]);
+        manifest["payload"] = json!(digest(data));
+        entries.insert("cache/preview.json".into(), serde_json::to_vec(&manifest).unwrap());
+        package(&entries)
+    }
+
+    #[test]
+    fn a_damaged_placed_copy_is_a_preview_miss_and_never_unfolds_past_the_bounds() {
+        let doc = Document::from_json(&document().to_json()).unwrap();
+        let preview = preview_with_placed_copies();
+        let bytes = write_design_container_with_preview(&doc, DesignCompression::Fast, Some(&preview)).unwrap();
+        assert!(read_design_preview(&with_changed_copy(&bytes, |_| {})).is_some(), "the unchanged copy reads");
+        // The copy is entry 2 of four: itself, a later entry, one past the end and nothing sensible.
+        for of in [2u64, 3, 4, u64::MAX] {
+            let changed = with_changed_copy(&bytes, |copy| copy[8..16].copy_from_slice(&of.to_le_bytes()));
+            assert!(read_design_preview(&changed).is_none(), "copy of entry {of}");
+            assert_eq!(crate::read_design(&changed).unwrap(), doc);
+        }
+        // A number that is not one, a placement out of reach and, below, one that flattens the normals.
+        for (cell, value) in [(0, f64::NAN), (12, f64::INFINITY), (12, 2.0e9)] {
+            let changed = with_changed_copy(&bytes, |copy| copy[16 + cell * 8..24 + cell * 8].copy_from_slice(&value.to_le_bytes()));
+            assert!(read_design_preview(&changed).is_none(), "placement cell {cell} = {value}");
+        }
+        let flat = with_changed_copy(&bytes, |copy| copy[16..].fill(0));
+        assert!(read_design_preview(&flat).is_none(), "normals of no length");
+        // A copy of a copy is refused by the reader and by the writer.
+        let chained = with_changed_copy(&bytes, |_| {});
+        let mut entries = parts(&chained);
+        let mut manifest: Value = serde_json::from_slice(&entries["cache/preview.json"]).unwrap();
+        let offset = manifest["meshes"][3]["offset"].as_u64().unwrap() as usize;
+        let data = entries.get_mut("cache/preview.bin").unwrap();
+        data[offset + 8..offset + 16].copy_from_slice(&2u64.to_le_bytes());
+        manifest["payload"] = json!(digest(data));
+        entries.insert("cache/preview.json".into(), serde_json::to_vec(&manifest).unwrap());
+        assert!(read_design_preview(&package(&entries)).is_none(), "a copy of a copy");
+        for instances in [
+            vec![
+                None,
+                None,
+                Some(PreviewInstance { of: 0, placement: turned_and_moved([0.0; 3]) }),
+                Some(PreviewInstance { of: 2, placement: turned_and_moved([0.0; 3]) }),
+            ],
+            vec![Some(PreviewInstance { of: 0, placement: turned_and_moved([0.0; 3]) })],
+            vec![Some(PreviewInstance { of: 1, placement: turned_and_moved([0.0; 3]) })],
+            vec![None, None, Some(PreviewInstance { of: 9, placement: turned_and_moved([0.0; 3]) })],
+            vec![None, None, Some(PreviewInstance { of: 0, placement: turned_and_moved([f64::NAN, 0.0, 0.0]) })],
+        ] {
+            let refused = DesignPreview { meshes: preview_with_placed_copies().meshes, instances };
+            let written = write_design_container_with_preview(&doc, DesignCompression::Fast, Some(&refused)).unwrap();
+            assert!(!parts(&written).contains_key("cache/preview.bin"), "a preview that cannot be written is left out");
+        }
+        // The triangle bound counts every copy as the mesh it shows: 60,000 triangles twice are
+        // past it, written or read.
+        let mut large = mesh();
+        large.triangles = vec![0; 60_000 * 3].into();
+        let mut twice = DesignPreview {
+            meshes: vec![large.clone(), mesh()],
+            instances: vec![None, Some(PreviewInstance { of: 0, placement: turned_and_moved([0.0; 3]) })],
+        };
+        let written = write_design_container_with_preview(&doc, DesignCompression::Fast, Some(&twice)).unwrap();
+        assert!(!parts(&written).contains_key("cache/preview.bin"));
+        // Read: a file whose two entries are within the bound, the second then pointed at the first.
+        // The small mesh has shading normals, so its copy is kept as a placement.
+        twice.meshes[0] = preview_with_placed_copies().meshes.swap_remove(0);
+        twice.meshes.push(large);
+        twice.instances = vec![None, Some(PreviewInstance { of: 0, placement: turned_and_moved([0.0; 3]) })];
+        let within = write_design_container_with_preview(&doc, DesignCompression::Fast, Some(&twice)).unwrap();
+        assert_eq!(read_design_preview(&within).unwrap().meshes.len(), 3);
+        let mut entries = parts(&within);
+        let mut manifest: Value = serde_json::from_slice(&entries["cache/preview.json"]).unwrap();
+        // The same three slices in another order: the large mesh, the copy (which now names
+        // it), the small mesh.
+        let (small, copy, big) = (manifest["meshes"][0].clone(), manifest["meshes"][1].clone(), manifest["meshes"][2].clone());
+        let slice = |m: &Value, data: &[u8]| data[m["offset"].as_u64().unwrap() as usize..][..m["length"].as_u64().unwrap() as usize].to_vec();
+        let data = entries["cache/preview.bin"].clone();
+        let (small_bytes, copy_bytes, big_bytes) = (slice(&small, &data), slice(&copy, &data), slice(&big, &data));
+        let mut rebuilt = Vec::new();
+        let mut meshes = Vec::new();
+        for (name, bytes) in [("big", &big_bytes), ("copy", &copy_bytes), ("small", &small_bytes)] {
+            meshes.push(json!({"name": name, "color": null, "offset": rebuilt.len(), "length": bytes.len()}));
+            rebuilt.extend_from_slice(bytes);
+        }
+        manifest["meshes"] = json!(meshes);
+        manifest["payload"] = json!(digest(&rebuilt));
+        entries.insert("cache/preview.bin".into(), rebuilt);
+        entries.insert("cache/preview.json".into(), serde_json::to_vec(&manifest).unwrap());
+        assert!(read_design_preview(&package(&entries)).is_none(), "120,000 triangles once unfolded");
     }
 
     #[test]
@@ -6159,6 +7504,25 @@ mod tests {
         assert_eq!(write_design_container(&source).unwrap(), bytes, "deterministic archive");
         let compact = write_design_container_with_compression(&source, DesignCompression::Compact).unwrap();
         assert_eq!(crate::read_design(&compact).unwrap(), source);
+    }
+
+    /// #37576: each different mesh is an entry of the file, and a design of 10,000 of them could
+    /// not be saved.
+    #[test]
+    fn a_design_of_more_than_ten_thousand_meshes_is_saved() {
+        let mut doc = document();
+        let FeatureKind::MeshImport { meshes, .. } = &mut doc.features[2].kind else { panic!() };
+        let mesh = |i: u32| {
+            let mut positions = meshes[0].positions.to_vec();
+            positions[0] = f64::from(i);
+            MeshData { positions: positions.into(), ..meshes[0].clone() }
+        };
+        let many: Vec<_> = (0..10_050).map(mesh).collect();
+        *meshes = many;
+        let source = Document::from_json(&doc.to_json()).unwrap();
+        let bytes = write_design_container(&source).unwrap();
+        assert!(zip::ZipArchive::new(Cursor::new(&bytes)).unwrap().len() > 10_050);
+        assert!(crate::read_design(&bytes).unwrap() == source);
     }
 
     #[test]
@@ -6349,6 +7713,43 @@ mod tests {
         assert!(crate::read_design(&excessive).is_err());
     }
 
+    #[test]
+    fn an_unpacked_size_refusal_names_the_size_the_limit_and_the_remedy() {
+        let mut bomb = write_design_container(&document()).unwrap();
+        let central = bomb.windows(4).position(|v| v == b"PK\x01\x02").unwrap();
+        let name_length = u16::from_le_bytes([bomb[central + 28], bomb[central + 29]]) as usize;
+        let name = String::from_utf8(bomb[central + 46..central + 46 + name_length].to_vec()).unwrap();
+        let size = part_limit(&name) + 1;
+        bomb[central + 24..central + 28].copy_from_slice(&(size as u32).to_le_bytes());
+        let message = crate::read_design(&bomb).unwrap_err().to_string();
+        assert!(message.contains("expanded package too large"), "{message}");
+        assert!(message.contains(&crate::limits::describe(size as u64)), "{message}");
+        assert!(message.contains(&crate::limits::describe(part_limit(&name) as u64)), "{message}");
+        assert!(message.contains(crate::limits::how_to_raise()), "{message}");
+    }
+
+    #[test]
+    fn a_total_unpacked_size_refusal_names_the_whole_total() {
+        const MIB: usize = 1 << 20;
+        let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let mut total = 0;
+        for i in 0..4 {
+            zip.start_file(format!("cache/{i}.bin"), options).unwrap();
+            zip.write_all(&vec![0; 5 * MIB]).unwrap();
+            total += 5 * MIB;
+        }
+        let bytes = zip.finish().unwrap().into_inner();
+        crate::limits::test_cap::set(Some(8 * MIB));
+        let limit = max_expanded();
+        let message = crate::read_design(&bytes).unwrap_err().to_string();
+        crate::limits::test_cap::set(None);
+        assert!(message.contains("expanded package too large"), "{message}");
+        assert!(message.contains(&crate::limits::describe(total as u64)), "{message}");
+        assert!(message.contains(&crate::limits::describe(limit as u64)), "{message}");
+        assert!(message.contains(crate::limits::how_to_raise()), "{message}");
+    }
+
     /// Printable text that compresses poorly (93 characters: about 6.5 bits each). No `*`, so
     /// it never ends a STEP comment.
     pub(super) fn noise(length: usize) -> String {
@@ -6505,6 +7906,27 @@ mod tests {
         for level in SAVED_MODEL_LEVELS {
             assert_eq!(saved_model_level(Some(level), None, None), level);
         }
+    }
+
+    /// A saved model large enough to be deflated on several threads is one Deflate entry like any
+    /// other, as long as the budget check counted, and reads back as it was.
+    #[test]
+    fn a_large_saved_model_deflated_in_pieces_reads_back() {
+        let mut model = native_geometry();
+        let name: String = (0..9u32 << 20).map(|i| char::from(b'a' + (i.wrapping_mul(2_654_435_761) >> 28) as u8)).collect();
+        model.records["model_bodies"][0]["name"] = json!(name);
+        let bytes = write_design_container_with_cache(&document(), DesignCompression::Fast, None, Some(&model)).unwrap();
+        let [manifest, _] = native_cache::ENTRIES;
+        let raw = parts(&bytes);
+        assert!(deflate::in_pieces(raw[manifest].len()), "the manifest holds the long name");
+        let mut archive = zip::ZipArchive::new(Cursor::new(bytes.as_slice())).unwrap();
+        let entry = archive.by_name(manifest).unwrap();
+        assert_eq!(entry.compression(), zip::CompressionMethod::Deflated);
+        assert_eq!(entry.compressed_size(), native_cache::deflated_len(&raw[manifest], manifest).unwrap() as u64);
+        drop(entry);
+        let back = DesignContainerReader::new(Cursor::new(&bytes)).unwrap().geometry().unwrap();
+        assert_eq!(back.records["model_bodies"][0]["name"], json!(name));
+        assert_eq!(back.bodies.len(), model.bodies.len());
     }
 
     /// The saved model is deflated at [`SAVED_MODEL_LEVEL`] by a plain save and a compact one
@@ -6699,7 +8121,7 @@ mod tests {
 
     #[test]
     fn deterministic_archive_mutations_never_panic() {
-        let preview = DesignPreview { meshes: vec![mesh()] };
+        let preview = DesignPreview { meshes: vec![mesh()], ..Default::default() };
         let bytes = write_design_container_with_preview(&document(), DesignCompression::Fast, Some(&preview)).unwrap();
         assert!(read_design_preview(&bytes).is_some());
         for end in 0..bytes.len() {
@@ -6753,6 +8175,7 @@ mod tests {
             round: false,
             direction: None,
             slides: false,
+            normal: None,
             sources: vec![],
         };
         doc.cable_routes.push(CableRoute {
@@ -6761,6 +8184,7 @@ mod tests {
             anchors: vec![anchor(Vec3::ZERO), anchor(Vec3::new(25.0, 0.0, 0.0))],
             od: Some(3.0),
             lengths: None,
+            section: None,
             accepted: None,
         });
         let plain = crate::write_design(&doc).unwrap();
@@ -6798,9 +8222,17 @@ mod tests {
         use cad_values::Vec3;
         let mut doc = Document::new("Sections");
         assert!(!String::from_utf8_lossy(&crate::write_design(&doc).unwrap()).contains("saved_sections"), "none saved, nothing written");
-        let plane = solidcraft_doc::SavedSectionPlane { id: 1, origin: Vec3::new(0.0, 15.0, 0.0), normal: Vec3::Y, hidden: false, slice: None };
-        doc.saved_sections.push(solidcraft_doc::SavedSection { name: "Wall".into(), planes: vec![plane.clone()], hatch: true });
+        let plane = solidcraft_doc::SavedSectionPlane {
+            attachment: None,
+            id: 1,
+            origin: Vec3::new(0.0, 15.0, 0.0),
+            normal: Vec3::Y,
+            hidden: false,
+            slice: None,
+        };
+        doc.saved_sections.push(solidcraft_doc::SavedSection { id: 0, name: "Wall".into(), planes: vec![plane.clone()], hatch: true });
         doc.saved_sections.push(solidcraft_doc::SavedSection {
+            id: 0,
             name: "Hidden".into(),
             planes: vec![solidcraft_doc::SavedSectionPlane { hidden: true, ..plane }],
             hatch: false,
@@ -6811,6 +8243,25 @@ mod tests {
         // A design written before sections could be saved opens with none.
         let old = Document::new("Old");
         assert!(crate::read_design(&crate::write_design(&old).unwrap()).unwrap().saved_sections.is_empty());
+    }
+
+    /// A Remove that opening a design added stays marked through a save, also once the bodies it
+    /// takes away changed after the open: its mark is saved with the bodies it has then (#38071).
+    #[test]
+    fn a_remove_the_open_added_stays_marked_through_saves_with_the_bodies_it_has_then() {
+        let mut doc = Document::new("Kept");
+        let id = doc.add_remove_for_open(vec!["Block".into()], "Remove Block").unwrap();
+        for more in [None, Some("Block (2)")] {
+            if let (Some(name), Some(FeatureKind::Remove { bodies, .. })) = (more, doc.feature_mut(id).map(|f| &mut f.kind)) {
+                bodies.push(name.into());
+            }
+            for bytes in [write_design_container(&doc).unwrap(), crate::write_design(&doc).unwrap()] {
+                let opened = crate::read_design(&bytes).unwrap();
+                assert!(opened.features[0].added_by_open.is_some(), "{more:?}: {:?}", opened.features[0]);
+                assert_eq!(opened, doc);
+            }
+            doc = crate::read_design(&write_design_container(&doc).unwrap()).unwrap();
+        }
     }
 
     #[test]
@@ -7262,6 +8713,200 @@ mod tests {
         assert!(design_content_sha256(untagged).is_err());
     }
 
+    struct ReopensTestSigner(ed25519_dalek::SigningKey);
+
+    impl Signer for ReopensTestSigner {
+        fn public_key(&self) -> [u8; 32] {
+            self.0.verifying_key().to_bytes()
+        }
+        fn sign(&self, message: &[u8]) -> Result<[u8; 64]> {
+            use ed25519_dalek::Signer as _;
+            Ok(self.0.sign(message).to_bytes())
+        }
+    }
+
+    fn doc_with_step_records_and_mesh() -> Document {
+        let mut doc = Document::new("Reopens blobs");
+        doc.add_feature(
+            FeatureKind::Import {
+                file: "part.step".into(),
+                step: "ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\nENDSEC;\nEND-ISO-10303-21;\n".repeat(16).into(),
+                components: Vec::new(),
+                skip: Vec::new(),
+                records: None,
+                body_index: None,
+            },
+            None,
+        )
+        .unwrap();
+        let records = Arc::new(tiny_records(3, "FreeCAD"));
+        doc.add_feature(records_import(&records), Some("Records import")).unwrap();
+        doc.add_feature(FeatureKind::MeshImport { file: "part.obj".into(), meshes: vec![mesh()] }, None).unwrap();
+        doc
+    }
+
+    fn test_thumbnail_png() -> Vec<u8> {
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        for side in crate::THUMBNAIL_SIZE {
+            png.extend((side as u32).to_be_bytes());
+        }
+        png
+    }
+
+    #[test]
+    fn reopens_skips_blob_inflation_for_step_records_and_mesh_while_round_tripping() {
+        let doc = doc_with_step_records_and_mesh();
+        let preview = DesignPreview { meshes: vec![mesh()], ..Default::default() };
+        let png = test_thumbnail_png();
+
+        for compression in [DesignCompression::Fast, DesignCompression::Compact] {
+            reset_reopens_blobs_inflated();
+            let written = write_design_container_with_thumbnail(&doc, compression, Some(&preview), None, Some(&png)).unwrap();
+            assert_eq!(reopens_blobs_inflated(), 0, "write_design_container_with_thumbnail ({compression:?}) must not inflate blobs");
+
+            // Container bytes remain byte-for-byte identical to `write_container`.
+            let raw = write_container(&doc, compression, Some(&preview), None, Some(&png), max_design(), ContainerContents::Design, None).unwrap();
+            assert_eq!(written, raw);
+
+            reset_reopens_blobs_inflated();
+            let reused = write_design_container_reusing(&doc, compression, Some(&preview), None, Some(&png), &written).unwrap();
+            assert_eq!(reopens_blobs_inflated(), 0, "write_design_container_reusing ({compression:?}) must not inflate blobs in reopens");
+            assert_eq!(reused, written);
+
+            let signer = ReopensTestSigner(ed25519_dalek::SigningKey::from_bytes(&[19; 32]));
+            let save = ProvenanceSave {
+                source: Some(SignatureSource::Cose(&signer)),
+                chain: &ProvenanceChain::default(),
+                author: Some("Ada"),
+                tool: Some("test"),
+                note: None,
+                created: Some(1_700_000_000),
+            };
+            reset_reopens_blobs_inflated();
+            let signed = write_design_container_with_provenance(&doc, compression, Some(&preview), None, Some(&png), &save).unwrap();
+            assert_eq!(reopens_blobs_inflated(), 0, "write_design_container_with_provenance ({compression:?}) must not inflate blobs");
+
+            // Full read_design on saved bytes still inflates, verifies, and round-trips identically.
+            for saved in [&written, &reused, &signed] {
+                reset_reopens_blobs_inflated();
+                let restored = crate::read_design(saved).unwrap();
+                assert_eq!(reopens_blobs_inflated(), 4, "full read_design must inflate STEP, records, and mesh blobs");
+                assert_eq!(restored, doc);
+            }
+        }
+
+        // Newer-format containers also skip blob inflation during `reopens` while full `read_design` still inflates.
+        let mut newer_entries = parts(&write_design_container(&doc).unwrap());
+        mark_newer(&mut newer_entries);
+        let newer_bytes = package(&newer_entries);
+        reset_reopens_blobs_inflated();
+        let checked = reopens(newer_bytes.clone()).unwrap();
+        assert_eq!(reopens_blobs_inflated(), 0);
+        assert_eq!(checked, newer_bytes);
+        reset_reopens_blobs_inflated();
+        let reopened = crate::read_design(&checked).unwrap();
+        assert_eq!(reopens_blobs_inflated(), 4);
+        assert!(reopened.newer_file.is_some());
+    }
+
+    #[test]
+    fn reopens_still_rejects_malformed_document_and_missing_or_invalid_blobs() {
+        let mut bad_doc = doc_with_step_records_and_mesh();
+        let valid_bytes = write_design_container(&bad_doc).unwrap();
+        bad_doc.named_views.push(solidcraft_doc::NamedView {
+            name: "TooFar".into(),
+            target: cad_values::Vec3::new(1e12, 0.0, 0.0),
+            distance: 1.0,
+            ..Default::default()
+        });
+
+        let signer = ReopensTestSigner(ed25519_dalek::SigningKey::from_bytes(&[23; 32]));
+        let save = ProvenanceSave {
+            source: Some(SignatureSource::Cose(&signer)),
+            chain: &ProvenanceChain::default(),
+            author: Some("Ada"),
+            tool: Some("test"),
+            note: None,
+            created: Some(1_700_000_000),
+        };
+        assert!(write_design_container_with_thumbnail(&bad_doc, DesignCompression::Fast, None, None, None).is_err());
+        assert!(write_design_container_reusing(&bad_doc, DesignCompression::Fast, None, None, None, &valid_bytes).is_err());
+        assert!(write_design_container_with_provenance(&bad_doc, DesignCompression::Fast, None, None, None, &save).is_err());
+
+        let original = parts(&valid_bytes);
+
+        // Malformed document.json is still rejected.
+        let mut bad_json = original.clone();
+        bad_json.insert("document.json".into(), b"{not valid json".to_vec());
+        assert!(reopens(package(&bad_json)).is_err());
+
+        // Malformed container.json is still rejected.
+        let mut bad_container = original.clone();
+        bad_container.insert("container.json".into(), br#"{"format":"bad"}"#.to_vec());
+        assert!(reopens(package(&bad_container)).is_err());
+
+        // Removing any required STEP, records, or mesh blob entry is rejected.
+        for ext in [".step", ".records", ".mesh"] {
+            let mut missing = original.clone();
+            let key = missing.keys().find(|name| name.ends_with(ext)).unwrap().clone();
+            missing.remove(&key);
+            assert!(reopens(package(&missing)).is_err(), "missing {ext} blob must be rejected");
+        }
+
+        // Missing or invalid blob reference in document.json is rejected.
+        let metadata: Value = serde_json::from_slice(&original["document.json"]).unwrap();
+        for (idx, field, bad_val) in [
+            (0usize, "step_blob", Value::Null),
+            (0usize, "step_blob", json!("blobs/not-a-sha.step")),
+            (1usize, "records_blob", Value::Null),
+            (1usize, "records_blob", json!("blobs/not-a-sha.records")),
+        ] {
+            let mut changed = metadata.clone();
+            if bad_val.is_null() && field == "step_blob" {
+                changed["features"][idx].as_object_mut().unwrap().remove(field);
+            } else {
+                changed["features"][idx][field] = bad_val;
+            }
+            let mut entries = original.clone();
+            entries.insert("document.json".into(), serde_json::to_vec(&changed).unwrap());
+            assert!(reopens(package(&entries)).is_err(), "invalid {field} reference must be rejected");
+        }
+        let mut changed_mesh = metadata;
+        changed_mesh["features"][2]["meshes"][0].as_object_mut().unwrap().remove("mesh_blob");
+        let mut missing_mesh_ref = original;
+        missing_mesh_ref.insert("document.json".into(), serde_json::to_vec(&changed_mesh).unwrap());
+        assert!(reopens(package(&missing_mesh_ref)).is_err(), "missing mesh_blob reference must be rejected");
+
+        // Corrupting only the compressed payload of step_blob leaves headers intact: `reopens`
+        // skips inflating it, while external `read_design` still inflates and rejects it.
+        let mut corrupted = valid_bytes.clone();
+        let (start, length) = {
+            let mut zip = zip::ZipArchive::new(Cursor::new(corrupted.as_slice())).unwrap();
+            let step_name = (0..zip.len())
+                .find_map(|i| zip.name_for_index(i).and_then(|n| n.ok()).filter(|n| n.ends_with(".step")).map(std::borrow::Cow::into_owned))
+                .unwrap();
+            let part = zip.by_name(&step_name).unwrap();
+            (part.data_start().unwrap() as usize, part.compressed_size() as usize)
+        };
+        for byte in &mut corrupted[start..start + length] {
+            *byte ^= 0x5a;
+        }
+        reset_reopens_blobs_inflated();
+        assert!(reopens(corrupted.clone()).is_ok());
+        assert_eq!(reopens_blobs_inflated(), 0);
+        assert!(crate::read_design(&corrupted).is_err());
+    }
+
+    #[test]
+    fn write_design_rejects_import_records_above_body_limit() {
+        let max = solidcraft_kernel::IMPORT_MAX_BODIES;
+        let records = Arc::new(tiny_records(max + 1, "oversized"));
+        let mut doc = Document::new("Records");
+        doc.add_feature(records_import(&records), Some("Too many")).unwrap();
+        let err = write_design_container(&doc).unwrap_err().to_string();
+        assert!(err.contains(&format!("more than {max} bodies")), "{err}");
+    }
+
     /// An autosave copies an import's STEP from the copy it replaces instead of deflating it again,
     /// and writes the same bytes (#29329). Another import, or a copy that cannot be read, is not
     /// copied from: the copy is written as with nothing to copy from.
@@ -7314,6 +8959,136 @@ mod tests {
         assert_eq!(stored(&copied), stored(&planted), "the part was copied, not deflated again");
         let (back, back_draft) = read_recovery_container(&copied).unwrap();
         assert_eq!((back.to_json(), back_draft.as_deref()), (doc.to_json(), draft));
+    }
+
+    #[test]
+    fn write_design_container_reusing_recovers_from_damaged_step_and_records_parts() {
+        fn le_u16(b: &[u8], at: usize) -> u16 {
+            u16::from_le_bytes([b[at], b[at + 1]])
+        }
+        fn le_u32(b: &[u8], at: usize) -> u32 {
+            u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
+        }
+        fn put_u32(b: &mut [u8], at: usize, v: u32) {
+            b[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        #[derive(Clone, Copy)]
+        enum Damage {
+            BytesChanged,
+            PartCutShort,
+            UncompressedSize(i64),
+            CompressedSize(i64),
+        }
+        fn damage_zip_part(bytes: &[u8], suffix: &str, damage: Damage) -> Vec<u8> {
+            let mut out = bytes.to_vec();
+            let eocd = out.windows(4).rposition(|w| w == b"PK\x05\x06").expect("EOCD");
+            let cd_size = le_u32(&out, eocd + 12) as usize;
+            let cd_offset = le_u32(&out, eocd + 16) as usize;
+            let mut cur = cd_offset;
+            let mut entries = Vec::new();
+            while cur < cd_offset + cd_size {
+                assert_eq!(&out[cur..cur + 4], b"PK\x01\x02");
+                let comp = le_u32(&out, cur + 20) as usize;
+                let uncomp = le_u32(&out, cur + 24) as usize;
+                let nlen = le_u16(&out, cur + 28) as usize;
+                let elen = le_u16(&out, cur + 30) as usize;
+                let clen = le_u16(&out, cur + 32) as usize;
+                let lfh = le_u32(&out, cur + 42) as usize;
+                let name = std::str::from_utf8(&out[cur + 46..cur + 46 + nlen]).unwrap().to_owned();
+                entries.push((cur, comp, uncomp, lfh, name));
+                cur += 46 + nlen + elen + clen;
+            }
+            let &(cd_pos, comp, uncomp, lfh, _) = entries.iter().find(|e| e.4.ends_with(suffix)).expect("target part");
+            assert_eq!(&out[lfh..lfh + 4], b"PK\x03\x04");
+            let lfh_nlen = le_u16(&out, lfh + 26) as usize;
+            let lfh_elen = le_u16(&out, lfh + 28) as usize;
+            let data_start = lfh + 30 + lfh_nlen + lfh_elen;
+            assert!(comp >= 8, "compressed part must be non-trivial ({comp})");
+
+            match damage {
+                Damage::BytesChanged => {
+                    out[data_start + comp / 2] ^= 0x5A;
+                }
+                Damage::PartCutShort => {
+                    let kept = (comp / 2).max(1);
+                    let cut = comp - kept;
+                    put_u32(&mut out, lfh + 18, kept as u32);
+                    put_u32(&mut out, cd_pos + 20, kept as u32);
+                    for &(pos, _, _, other_lfh, _) in &entries {
+                        if other_lfh > lfh {
+                            put_u32(&mut out, pos + 42, (other_lfh - cut) as u32);
+                        }
+                    }
+                    put_u32(&mut out, eocd + 16, (cd_offset - cut) as u32);
+                    out.drain(data_start + kept..data_start + comp);
+                }
+                Damage::UncompressedSize(delta) => {
+                    let edited = u32::try_from((uncomp as i64 + delta).max(1)).unwrap();
+                    put_u32(&mut out, cd_pos + 24, edited);
+                }
+                Damage::CompressedSize(delta) => {
+                    let edited = u32::try_from((comp as i64 + delta).max(1)).unwrap();
+                    put_u32(&mut out, cd_pos + 20, edited);
+                }
+            }
+            out
+        }
+
+        let mut doc = Document::new("Damaged reuse");
+        let step: String = (0..64).map(|i| format!("#{i}=CARTESIAN_POINT('',({i}.0,1.5,0.0));\n")).collect();
+        doc.add_feature(
+            FeatureKind::Import {
+                file: "part.step".into(),
+                step: step.into(),
+                components: Vec::new(),
+                skip: Vec::new(),
+                records: None,
+                body_index: None,
+            },
+            None,
+        )
+        .unwrap();
+        let records = Arc::new(tiny_records(8, "FreeCAD"));
+        doc.add_feature(records_import(&records), Some("Records import")).unwrap();
+
+        let saved = write_design_container(&doc).unwrap();
+        let fresh = write_design_container_reusing(&doc, DesignCompression::Fast, None, None, None, &[]).unwrap();
+        assert_eq!(fresh, saved);
+
+        let damages = [
+            ("bytes changed", Damage::BytesChanged, true),
+            ("cut short", Damage::PartCutShort, true),
+            ("uncompressed size too small", Damage::UncompressedSize(-1), true),
+            ("uncompressed size too large", Damage::UncompressedSize(1), true),
+            ("compressed size too small", Damage::CompressedSize(-4), false),
+            ("compressed size too large", Damage::CompressedSize(4), false),
+        ];
+
+        for suffix in [".step", ".records"] {
+            for (label, damage, exact_match) in damages {
+                let corrupted = damage_zip_part(&saved, suffix, damage);
+                let resaved = write_design_container_reusing(&doc, DesignCompression::Fast, None, None, None, &corrupted)
+                    .unwrap_or_else(|e| panic!("{suffix} / {label}: save failed: {e}"));
+                assert_eq!(crate::read_design(&resaved).unwrap(), doc, "{suffix} / {label}: reopened design differs");
+                if exact_match {
+                    assert_eq!(resaved, fresh, "{suffix} / {label}: expected byte-for-byte match with fresh save");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn non_finite_import_record_placement_is_refused_on_save() {
+        let mut records = tiny_records(1, "FreeCAD");
+        records.bodies[0].placement = Some([[f64::NAN, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]);
+        let records = Arc::new(records);
+        let mut doc = Document::new("NaN placement");
+        doc.add_feature(records_import(&records), Some("NaN import")).unwrap();
+
+        let valid_reuse = write_design_container(&doc_with_step_records_and_mesh()).unwrap();
+        let err = write_design_container_reusing(&doc, DesignCompression::Fast, None, None, None, &valid_reuse).unwrap_err().to_string();
+        assert!(err.contains("import records") || err.contains("would not open again"), "{err}");
+        assert!(write_design_container(&doc).is_err());
     }
 
     /// The model an open keeps for a design is named by what its file holds

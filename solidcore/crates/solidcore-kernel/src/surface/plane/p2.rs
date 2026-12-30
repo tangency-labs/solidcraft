@@ -273,6 +273,26 @@ fn zone_tolerance(owner: PlaneOwner) -> Result<f64> {
     }
 }
 
+/// Not upstream (#33610): whether a graze `point` of a clipped curve already lies on the
+/// clip's output, within `tol`: on a touch made before, or on an end of a kept stretch (a
+/// side tangent where the curve crosses into the domain). A point curve must not lie on
+/// another curve, so no touch is made there.
+fn graze_lies_on_output(point: Point3, touches: &[Point3], kept_ends: &[Point3], tol: f64) -> bool {
+    touches
+        .iter()
+        .chain(kept_ends)
+        .any(|q| q.distance(point) <= tol)
+}
+
+/// The part of an ellipse [`Plane::runs_inside_between_corners`] reads: its centre, its two half
+/// axes and their lengths.
+struct CornerEllipse {
+    center: Point3,
+    x: Vec3,
+    y: Vec3,
+    radii: [f64; 2],
+}
+
 impl Plane {
     // ---- new surfaces -----------------------------------------------------------------
 
@@ -294,6 +314,39 @@ impl Plane {
 
         // set output
         Ok(off_plane)
+    }
+
+    /// Translate the plane and its form without re-fitting its analytic axes.
+    ///
+    /// An exact-mating operation needs the same parameter directions before
+    /// and after movement. Transforming the spline and re-recognising a plane
+    /// can change those directions by rounding even for a pure translation.
+    ///
+    /// # Errors
+    /// A non-finite displacement or a failure to make or translate the spline form.
+    pub fn offset_preserving_frame(&self, distance: f64) -> Result<Self> {
+        let movement = self.position.z_axis() * distance;
+        if ![movement.x, movement.y, movement.z]
+            .into_iter()
+            .all(f64::is_finite)
+        {
+            return Err(SolidError::surface(
+                "plane::offset_preserving_frame",
+                SurfaceFailure::PlaneOffsetDisplacementNotFinite,
+            ));
+        }
+        let mut transform = Axis2Placement::IDENTITY;
+        transform.translate(movement);
+        let mut offset = self.copy();
+        if transform.is_identity(EFF_ZERO) {
+            return Ok(offset);
+        }
+        offset.base_with_nurb()?;
+        offset
+            .base
+            .transform_notifying(&transform, None, &mut |_| Ok(()))?;
+        offset.position.translate(movement);
+        Ok(offset)
     }
 
     // ---- edits ------------------------------------------------------------------------
@@ -1032,6 +1085,12 @@ impl Plane {
     /// interval becomes a trimmed copy of the curve (coincident ranges are kept); two
     /// consecutive outside intervals give a degenerate curve at their common end.
     ///
+    /// Not upstream (#32270): a `uv_domain` running past the plane's own is clamped into
+    /// it for the classification too (upstream clamps only the boundary corners, keeping a
+    /// stretch between the two), and overlapping coincident ranges (a plane narrower than
+    /// `tol_3d`) give one piece. A `tol_3d` of zero or less is the scaled zero of the
+    /// domain (#32305).
+    ///
     /// # Errors
     ///
     /// Those of the curve evaluations, copies and degenerate curves (statuses upstream
@@ -1087,10 +1146,24 @@ impl Plane {
         let mut proper_crossings = true;
         // init output
         let mut curves_3d = Vec::new();
+        // Not upstream (#33610): the curve parameters of the skipped grazing solutions
+        let mut grazes: Vec<f64> = Vec::new();
 
         // locals
         let ivl = curve.natural_interval();
         let mut solutions: SolutionArray<CurveHandle> = SolutionArray::new();
+
+        // Not upstream (#32270): the region the boundary lines bound. `evaluate_point` clamps
+        // the corners into the plane's own domain, so a `uv_domain` running past it is
+        // trimmed to the requested domain clamped into the plane's own; the intervals are
+        // classified against that same region below, or a stretch between the two is kept.
+        let region = self.evaluation_domain().map_or(*uv_domain, |own| {
+            Extent2d::from_points(
+                own.clamp_point(uv_domain.min()),
+                own.clamp_point(uv_domain.max()),
+            )
+        });
+        let uv_domain = &region;
 
         // get Plane domain corners
         let min_x = uv_domain.min().x;
@@ -1101,6 +1174,19 @@ impl Plane {
         let p01 = self.evaluate_point(Point2::new(min_x, max_y));
         let p10 = self.evaluate_point(Point2::new(max_x, min_y));
         let p11 = self.evaluate_point(Point2::new(max_x, max_y));
+
+        // Not upstream (#32305): no tolerance (zero or less) is the scaled zero of the
+        // domain. Points the solvers compute are never exactly on both curves, so at zero
+        // the boundary intersections find no crossing and the one interval left, classified
+        // by its midpoint, kept a whole curve running outside the domain.
+        let tol_3d = if tol_3d > 0.0 {
+            tol_3d
+        } else {
+            let size = [p00, p01, p10, p11]
+                .iter()
+                .fold(0.0, |m: f64, p| max2(m, p.max_dimension()));
+            EFF_ZERO * (1.0 + size)
+        };
 
         // Sides that coincide within the model tolerance cannot distinguish a
         // crossing from a point contact. Let the surface intersector classify them.
@@ -1177,6 +1263,7 @@ impl Plane {
                     )?
                 {
                     proper_crossings = false;
+                    grazes.push(solution.start.param(0)?);
                     continue;
                 }
 
@@ -1199,6 +1286,21 @@ impl Plane {
             // get curve interval from last boundary to start of this solution
             let s_param = ends.last().copied().unwrap_or_else(|| ivl.min());
             let e_param = solution.start.param(0)?;
+
+            // Not upstream (#32270): a solution starting inside the coincident range before
+            // it (two boundary lines within the tolerance of one stretch, as on a plane
+            // narrower than the tolerance) extends that range; an interval back to its
+            // start would report the stretch twice.
+            if e_param < s_param && keeps.last() == Some(&1) {
+                proper_crossings = false;
+                if solution.solution_type == SolutionType::RangeOfValues {
+                    let end = solution.end.param(0)?;
+                    if let Some(last) = ends.last_mut() {
+                        *last = max2(*last, end);
+                    }
+                }
+                continue;
+            }
 
             // skip zero length intervals at the curve start, curve end, and
             // PlaneCorner/curve intersections (statuses ignored)
@@ -1312,18 +1414,56 @@ impl Plane {
 
         // build an output curve for every keeper interval
         let mut prev_keep: Option<u8> = None;
+        let mut touches: Vec<Point3> = Vec::new();
+        // Not upstream (#33610): the ends of the kept stretches. A graze there (a side
+        // tangent at the point where the curve crosses into the domain) is on a kept
+        // curve already, and a point curve must not lie on another curve.
+        let mut kept_ends: Vec<Point3> = Vec::new();
+        if purpose != ClipPurpose::Section && !grazes.is_empty() {
+            for ((&s_param, &e_param), &keep) in starts.iter().zip(&ends).zip(&keeps) {
+                if keep == 1 {
+                    kept_ends.push(curve.evaluate_point(k, s_param)?);
+                    kept_ends.push(curve.evaluate_point(k, e_param)?);
+                }
+            }
+        }
         for ((&s_param, &e_param), &keep) in starts.iter().zip(&ends).zip(&keeps) {
             // degenerate curves for tangency intersections
             if keep == 0 && prev_keep == Some(0) {
                 // Create a degenerate curve - at the curve point (statuses ignored)
                 let point = curve.evaluate_point(k, s_param)?;
-                let bsp = BSplineCurve::create_degenerate_curve(3, point)?;
-                curves_3d.push(Curve::from(bsp));
+                // Not upstream (#33610): a graze kept from the stretch before may be this
+                // same point; one touch is made of it.
+                if !touches.iter().any(|q| q.distance(point) <= tol_3d) {
+                    let bsp = BSplineCurve::create_degenerate_curve(3, point)?;
+                    curves_3d.push(Curve::from(bsp));
+                    touches.push(point);
+                }
             }
             prev_keep = Some(keep);
 
             // skip intervals outside the square
             if keep == 0 {
+                // Not upstream (#33610): a grazing solution skipped above, in a stretch
+                // outside the domain, is where the curve touches a side from outside: the
+                // stretch's only point in the domain, a touch. Upstream drops it, so a
+                // circle tangent to a side of a bounded plane from outside (a sphere's section
+                // through the plane, grazing the face's side) left no intersection at all.
+                // A section leaves such a pair to the surface intersector (`proper_crossings`).
+                if purpose != ClipPurpose::Section {
+                    for &t in &grazes {
+                        if t < s_param || t > e_param {
+                            continue;
+                        }
+                        let point = curve.evaluate_point(k, t)?;
+                        if graze_lies_on_output(point, &touches, &kept_ends, tol_3d) {
+                            continue;
+                        }
+                        let bsp = BSplineCurve::create_degenerate_curve(3, point)?;
+                        curves_3d.push(Curve::from(bsp));
+                        touches.push(point);
+                    }
+                }
                 continue;
             }
 
@@ -1446,6 +1586,75 @@ impl Plane {
         self.make_new_plane_ellipse_in_contact(
             k, uv_domain, center, radius_x, radius_y, x_axis, y_axis, anal_ivl, tol, 0.0,
         )
+    }
+
+    /// Whether an ellipse in this plane that crosses no side of `uv_domain` still runs inside it
+    /// between corners it passes within `contact_tol` (not upstream, #41364): a point at a quarter,
+    /// a half or three quarters of one of the stretches of `interval` (degrees) between those
+    /// corners lies inside the domain, farther than `contact_tol` from its sides.
+    fn runs_inside_between_corners(
+        &self,
+        uv_domain: &Extent2d,
+        ellipse: &CornerEllipse,
+        interval: &Extent1d,
+        contact_tol: f64,
+    ) -> bool {
+        let CornerEllipse {
+            center,
+            x,
+            y,
+            radii: [radius_x, radius_y],
+        } = *ellipse;
+        let at = |degrees: f64| {
+            let t = degrees * (PI / 180.0);
+            center + det::cos(t) * x + det::sin(t) * y
+        };
+        let (min, max) = (uv_domain.min(), uv_domain.max());
+        let corners = [
+            Point2::new(min.x, min.y),
+            Point2::new(max.x, min.y),
+            Point2::new(max.x, max.y),
+            Point2::new(min.x, max.y),
+        ];
+        let size = center.max_dimension() + max2(radius_x, radius_y);
+        let mut cuts = Vec::with_capacity(6);
+        for corner in corners {
+            let p = self.evaluate_point_fast(corner);
+            let from_center = p - center;
+            let dx = from_center.dot(x) / radius_x;
+            let dy = from_center.dot(y) / radius_y;
+            let start = det::atan2(radius_x / radius_y * dy, dx);
+            let foot = foot_angle(dx, dy, radius_x, radius_y, start) * (180.0 / PI);
+            if within_contact_tol(at(foot).distance(p), contact_tol, size) {
+                let found = interval.contains_periodic_value(foot, 360.0, -1.0);
+                cuts.push(found.periodic_value.max(interval.min()).min(interval.max()));
+            }
+        }
+        if cuts.is_empty() {
+            return false;
+        }
+        cuts.extend([interval.min(), interval.max()]);
+        cuts.sort_by(f64::total_cmp);
+        let stretches = cuts.iter().zip(cuts.iter().skip(1));
+        let mut samples = stretches.flat_map(|(a, b)| [0.25, 0.5, 0.75].map(|f| a + f * (b - a)));
+        samples.any(|degrees| {
+            let p = at(degrees);
+            let uv = self.project_point_to_uv_domain(p);
+            let depth = [
+                Point2::new(min.x, uv.y),
+                Point2::new(max.x, uv.y),
+                Point2::new(uv.x, min.y),
+                Point2::new(uv.x, max.y),
+            ];
+            uv_domain.contains_point(uv, 0.0)
+                && depth.iter().all(|&side| {
+                    !within_contact_tol(
+                        self.evaluate_point_fast(side).distance(p),
+                        contact_tol,
+                        size,
+                    )
+                })
+        })
     }
 
     /// [`Plane::make_new_plane_ellipse`] where an ellipse overlapping a side of the domain
@@ -1690,6 +1899,21 @@ impl Plane {
                 tangent_inside = uv_domain.contains_point(circle_uv, 0.0);
             }
 
+            // Not upstream (#41364): an ellipse through a corner of the domain, within the contact,
+            // may leave it there with no crossing on either side: a touch of the one side lies
+            // past the corner, as does the crossing of the other. One point then does not
+            // speak for the whole ellipse, but one of each stretch between such corners does.
+            if !tangent_inside && contact_tol > 0.0 {
+                let ellipse = CornerEllipse {
+                    center,
+                    x: radius_x * x_axis,
+                    y: radius_y * y_axis,
+                    radii: [radius_x, radius_y],
+                };
+                tangent_inside =
+                    self.runs_inside_between_corners(uv_domain, &ellipse, anal_ivl, contact_tol);
+            }
+
             // and the circle is in the plane
             if tangent_inside {
                 // build 1 full circle or ellipse
@@ -1924,6 +2148,7 @@ pub(crate) fn global_surface_intersect_into<O: SolutionObject + Copy + PartialEq
                 PlaneOwner::of(this)?,
                 uv_domain,
                 approx_tol_3d,
+                &mut Vec::new(),
             )?;
             core::mem::swap(&mut x.surface1_uv_curves, &mut x.surface2_uv_curves);
             need_nurb_intersection = x.needs_more_intersections;
@@ -1977,6 +2202,32 @@ pub(crate) fn global_surface_intersect_into<O: SolutionObject + Copy + PartialEq
 mod tests {
     use super::*;
     use crate::error::SM_ERR_WARNING;
+
+    #[test]
+    fn frame_preserving_offset_moves_both_plane_representations() {
+        let plane = rect();
+        let uv = Point2::new(0.25, 0.75);
+        let before = plane.evaluate_point(uv);
+        for distance in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let error = plane.offset_preserving_frame(distance).unwrap_err();
+            assert_eq!(
+                error.surface_failure(),
+                Some(&SurfaceFailure::PlaneOffsetDisplacementNotFinite)
+            );
+        }
+        for distance in [0.0, EFF_ZERO * 0.5, EFF_ZERO * 2.0, -0.2] {
+            let offset = plane.offset_preserving_frame(distance).unwrap();
+            let expected = if distance.abs() > EFF_ZERO {
+                distance
+            } else {
+                0.0
+            };
+            let analytic = offset.evaluate_point(uv);
+            let spline = offset.base_with_nurb().unwrap().evaluate_point(uv).unwrap();
+            assert!((analytic.z - before.z - expected).abs() <= f64::EPSILON);
+            assert!((spline.z - analytic.z).abs() <= f64::EPSILON);
+        }
+    }
 
     #[test]
     fn translated_spline_rows_give_one_section_in_either_parameter_direction() {
@@ -2063,6 +2314,155 @@ mod tests {
             row[1].z += 0.125;
         }
         assert!(defers(&rows));
+    }
+
+    /// A spline wall turned off level, cut square to its rulings by a plane turned with it: the
+    /// turn's rounding leaves the net's rows a hair off their heights, and the section is still
+    /// the isocurve with the profile's own knots, not a curve fitted along it. A row off its
+    /// height, or off the translate, by more than rounding still defers.
+    #[test]
+    fn a_turned_walls_square_section_keeps_the_profiles_knots() {
+        use crate::nurbs::math::CPoint;
+        use crate::surface::plane::spline_section;
+
+        let k = Kernel::default();
+        let profile = [
+            (0.0, -80.0),
+            (100.0, 90.0),
+            (300.0, -130.0),
+            (450.0, 60.0),
+            (600.0, -40.0),
+        ];
+        let knots = [0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0];
+        let mut uneven = 0;
+        for degrees in [1.0_f64, 37.0, 73.0, 118.0, 160.0] {
+            for axis in [
+                Vec3::new(1.0, 2.0, 3.0),
+                Vec3::new(-2.0, 1.0, 0.5),
+                Vec3::new(0.3, -1.0, 7.0),
+            ] {
+                let axis = axis.unitize().unwrap();
+                let angle = degrees.to_radians();
+                let (sin, cos) = (det::sin(angle), det::cos(angle));
+                let turn =
+                    |p: Vec3| p * cos + axis.cross(p) * sin + axis * (axis.dot(p) * (1.0 - cos));
+                let up = turn(Vec3::Z);
+                let row = |z: f64| -> Vec<CPoint> {
+                    profile
+                        .map(|(x, y)| CPoint::from_point(turn(Vec3::new(x, y, z))))
+                        .to_vec()
+                };
+                let rows = [row(0.0), row(300.0)];
+                let make = |rows: &[Vec<CPoint>]| {
+                    let ruling = [0.0, 0.0, 300.0, 300.0];
+                    BSplineSurface::from_data(1, 4, 1, 3, 3, 8, rows, &ruling, &knots).unwrap()
+                };
+                let box_ = Extent2d::from_bounds(-2000.0, -2000.0, 2000.0, 2000.0);
+                let plane = Plane::new(
+                    turn(Vec3::new(0.0, 0.0, 150.0)),
+                    turn(Vec3::X),
+                    turn(Vec3::Y),
+                    Vec2::new(1.0, 1.0),
+                    &box_,
+                );
+                let cut = |rows: &[Vec<CPoint>]| {
+                    let wall = make(rows);
+                    let domain = wall.natural_uv_domain();
+                    spline_section::intersect(&k, &wall, &domain, &plane, &box_, 1e-6).unwrap()
+                };
+                let section = cut(&rows).unwrap();
+                assert_eq!(section.curve_types, [TsectCurveType::Crossing]);
+                let c = &section.curves_3d[0];
+                let CurveKind::BSpline(spline) = c.kind() else {
+                    panic!("the section is the wall's isocurve");
+                };
+                let net = spline.gw_nurb().unwrap();
+                assert_eq!((net.degree(), net.knots()), (3, &knots[..]));
+                for (p, (x, y)) in net.cpts().iter().zip(profile) {
+                    let expected = turn(Vec3::new(x, y, 150.0));
+                    assert!(Vec3::new(p.x, p.y, p.z).distance(expected) < 1e-11);
+                }
+                let origin = plane.position().origin();
+                let normal = plane.position().z_axis();
+                let height = |p: &CPoint| (Vec3::new(p.x, p.y, p.z) - origin).dot(normal);
+                #[allow(clippy::float_cmp)] // whether the turn's rounding shows at all
+                if rows[1].iter().any(|p| height(p) != height(&rows[1][0])) {
+                    uneven += 1;
+                }
+                // The end of a row 1e-9 off its height, and off the translate along the row.
+                for off in [up, turn(Vec3::X)] {
+                    let mut bent = rows.clone();
+                    let p = &mut bent[1][4];
+                    *p = CPoint::from_point(Vec3::new(p.x, p.y, p.z) + off * 1e-9);
+                    assert!(cut(&bent).is_none());
+                }
+            }
+        }
+        assert!(
+            uneven > 10,
+            "the turns must leave the rows uneven: {uneven}"
+        );
+    }
+
+    /// A turned wall whose isocurve is no edge's curve is left to the general way: a profile with
+    /// a kink, one with a bend far too tight for its length, and one of more waves than the walk
+    /// round a face's edges steps along. The same walls without those keep their isocurve.
+    #[test]
+    fn a_turned_wall_with_a_kink_a_tight_bend_or_many_waves_defers() {
+        use crate::nurbs::math::CPoint;
+        use crate::surface::plane::spline_section;
+
+        let k = Kernel::default();
+        let axis = Vec3::new(1.0, 2.0, 3.0).unitize().unwrap();
+        let angle = 37.0_f64.to_radians();
+        let (sin, cos) = (det::sin(angle), det::cos(angle));
+        let turn = |p: Vec3| p * cos + axis.cross(p) * sin + axis * (axis.dot(p) * (1.0 - cos));
+        let box_ = Extent2d::from_bounds(-2000.0, -2000.0, 2000.0, 2000.0);
+        let plane = Plane::new(
+            turn(Vec3::new(0.0, 0.0, 2.0)),
+            turn(Vec3::X),
+            turn(Vec3::Y),
+            Vec2::new(1.0, 1.0),
+            &box_,
+        );
+        // cubic pieces from point to point, each `lean` high a third of the way from its ends
+        let has_section = |points: &[(f64, f64)], lean: f64| {
+            let (&(first, _), pieces) = (points.first().unwrap(), points.len() - 1);
+            let mut profile = vec![*points.first().unwrap()];
+            let mut knots = vec![first; 4];
+            for w in points.windows(2) {
+                let [(x, y), (u, v)] = [w[0], w[1]];
+                let third = (u - x) / 3.0;
+                profile.extend([(x + third, y + lean), (u - third, v + lean), (u, v)]);
+                knots.extend([u; 3]);
+            }
+            knots.push(knots[knots.len() - 1]);
+            let row = |z: f64| -> Vec<CPoint> {
+                let place = |&(x, y): &(f64, f64)| turn(Vec3::new(x, y, z));
+                profile.iter().map(place).map(CPoint::from_point).collect()
+            };
+            let last = 3 * pieces;
+            let ruling = [0.0, 0.0, 5.0, 5.0];
+            let rows = [row(0.0), row(5.0)];
+            let wall =
+                BSplineSurface::from_data(1, last, 1, 3, 3, last + 4, &rows, &ruling, &knots)
+                    .unwrap();
+            let domain = wall.natural_uv_domain();
+            spline_section::intersect(&k, &wall, &domain, &plane, &box_, 1e-6)
+                .unwrap()
+                .is_some()
+        };
+        let waves = |halves: u32, high: f64| -> Vec<(f64, f64)> {
+            let point = |i: u32| (1.5 * f64::from(i), if i % 2 == 0 { 0.0 } else { high });
+            (0..=halves).map(point).collect()
+        };
+        // level at every point, so smooth there; `lean` makes a corner of it
+        assert!(has_section(&waves(4, 3.0), 0.0));
+        assert!(!has_section(&waves(4, 3.0), 1.0));
+        // 400 mm up in 1.5 mm: the crest's radius is a thousandth of a millimetre
+        assert!(!has_section(&waves(4, 400.0), 0.0));
+        assert!(has_section(&waves(20, 3.0), 0.0));
+        assert!(!has_section(&waves(21, 3.0), 0.0));
     }
 
     /// #22808: multi-span degree-1 translated closed spline extrusion (such as a periodic
@@ -2211,6 +2611,150 @@ mod tests {
         )
         .unwrap()
         .is_none());
+    }
+
+    /// Two triple knots 2e-9 apart leave four control points within 1e-7 of each other, a piece too
+    /// short to be a curve. The section is the isocurve before it and the isocurve after it, each
+    /// at its own points and parameters, 1e-7 apart. One triple knot, a true corner of the profile,
+    /// and two that turn a corner together keep the isocurve as it is. Two double knots are no full
+    /// breaks, so the general intersector traces that section.
+    #[test]
+    fn a_profile_with_two_breaks_a_hair_apart_loses_the_piece_between_them() {
+        use crate::nurbs::math::CPoint;
+        use crate::surface::plane::spline_section;
+
+        let k = Kernel::default();
+        let plane = rect();
+        let section = |xy: &[(f64, f64)], knots: &[f64]| {
+            let rows: Vec<Vec<CPoint>> = [-1.0, 1.0]
+                .iter()
+                .map(|&z| {
+                    xy.iter()
+                        .map(|&(x, y)| CPoint::from_point(Vec3::new(x, y, z)))
+                        .collect()
+                })
+                .collect();
+            let spline = BSplineSurface::from_data(
+                1,
+                xy.len() - 1,
+                1,
+                3,
+                3,
+                knots.len() - 1,
+                &rows,
+                &[0.0, 0.0, 1.0, 1.0],
+                knots,
+            )
+            .unwrap();
+            spline_section::intersect(
+                &k,
+                &spline,
+                &spline.natural_uv_domain(),
+                &plane,
+                &plane.natural_uv_domain(),
+                2.5e-7,
+            )
+            .unwrap()
+        };
+        let corner = [
+            (-3.0, 0.0),
+            (-2.0, 1.0),
+            (-1.0, 1.0),
+            (0.0, 0.0),
+            (1.0, 1.0),
+            (2.0, 1.0),
+            (3.0, 0.0),
+        ];
+        assert!(section(&corner, &[0., 0., 0., 0., 0.5, 0.5, 0.5, 1., 1., 1., 1.]).is_some());
+        // a smooth wall split twice, the middle piece 1e-7 long
+        let hair = [
+            (-3.0, 0.0),
+            (-2.0, 1.0),
+            (-1.0, 0.0),
+            (0.0, 0.0),
+            (3e-8, 0.0),
+            (7e-8, 0.0),
+            (1e-7, 0.0),
+            (1.0, 0.0),
+            (2.0, -1.0),
+            (3.0, 0.0),
+        ];
+        let knots = [
+            0.,
+            0.,
+            0.,
+            0.,
+            0.5,
+            0.5,
+            0.5,
+            0.500_000_002,
+            0.500_000_002,
+            0.500_000_002,
+            1.,
+            1.,
+            1.,
+            1.,
+        ];
+        let holds_a_piece = |s: &SurfaceIntersection| {
+            let CurveKind::BSpline(c) = s.curves_3d[0].kind() else {
+                panic!("the section is a spline");
+            };
+            c.has_internal_pole(&k, 1e-7).unwrap()
+        };
+        let cut = section(&hair, &knots).unwrap();
+        assert_eq!(cut.curves_3d.len(), 2);
+        assert!(cut.deviations.iter().all(|&gap| gap < 1e-12));
+        assert!(cut.surface1_uv_curves.iter().all(Option::is_some));
+        assert!(cut.surface2_uv_curves.iter().all(Option::is_some));
+        // the surface keeps two knots a little further apart than they are given here
+        let parts = [0, 1].map(|part: usize| cut.curves_3d[part].natural_interval());
+        assert!(parts[1].min() - parts[0].max() < 2e-8);
+        // each part is one cubic Bezier piece, here at its ends and its middle: the left one's is
+        // (-3 - 3 * 2 - 3 * 1 + 0) / 8 = -1.5 and 3 * 1 / 8 = 0.375, the right one's the same turned
+        // about the origin, but for the 1e-7 its first point is off it
+        for (part, share, x, y) in [
+            (0, 0.0, -3.0, 0.0),
+            (0, 0.5, -1.5, 0.375),
+            (0, 1.0, 0.0, 0.0),
+            (1, 0.0, 1e-7, 0.0),
+            (1, 0.5, 1.5 + 1e-7 / 8.0, -0.375),
+            (1, 1.0, 3.0, 0.0),
+        ] {
+            let at = parts[part].evaluate(share);
+            let at = cut.curves_3d[part].evaluate_point(&k, at).unwrap();
+            assert!(
+                at.distance(Vec3::new(x, y, 0.0)) < 1e-12,
+                "{part} {share}: {at:?}"
+            );
+        }
+        let mut turned = hair;
+        turned[7] = (1e-7, 1.0);
+        assert!(holds_a_piece(&section(&turned, &knots).unwrap()));
+        let double = [
+            (-3.0, 0.0),
+            (-2.0, 1.0),
+            (0.0, 0.0),
+            (3e-8, 0.0),
+            (6e-8, 0.0),
+            (9e-8, 0.0),
+            (2.0, -1.0),
+            (3.0, 0.0),
+        ];
+        let double_knots = [
+            0.,
+            0.,
+            0.,
+            0.,
+            0.5,
+            0.5,
+            0.500_000_002,
+            0.500_000_002,
+            1.,
+            1.,
+            1.,
+            1.,
+        ];
+        assert!(section(&double, &double_knots).is_none());
     }
 
     #[test]
@@ -2711,6 +3255,204 @@ mod tests {
     }
 
     #[test]
+    fn zero_tolerance_trim_keeps_only_the_in_domain_arcs() {
+        // #32305: a radius-4 circle about the origin crosses v = ±3 four times. At zero
+        // tolerance the trim kept the whole circle, up to 1.0 outside the domain. It must
+        // keep the arcs inside (the right one split at the circle's seam, at (4, 0)), as a
+        // trim at a small positive tolerance does.
+        let k = Kernel::default();
+        let circle = Curve::from(
+            Ellipse::new_circle(
+                &k,
+                Vec3::ZERO,
+                Vec3::X,
+                Vec3::Y,
+                Extent1d::from_min_max(0.0, 360.0),
+                4.0,
+                &EllipseOptions::default(),
+            )
+            .unwrap(),
+        );
+        let pieces = rect()
+            .trim_curve_to_plane_domain(&k, &dom(), &circle, 0.0)
+            .unwrap();
+        let reference = rect()
+            .trim_curve_to_plane_domain(&k, &dom(), &circle, 1e-9)
+            .unwrap();
+        assert_eq!(
+            pieces.len(),
+            3,
+            "the left arc and the right arc in two at the seam"
+        );
+        assert_eq!(pieces.len(), reference.len());
+        for (piece, at_tol) in pieces.iter().zip(&reference) {
+            let (a, b) = (piece.natural_interval(), at_tol.natural_interval());
+            assert!((a.min() - b.min()).abs() < 1e-9 && (a.max() - b.max()).abs() < 1e-9);
+        }
+        for piece in &pieces {
+            let ivl = piece.natural_interval();
+            for i in 0..=64 {
+                let t = ivl.min() + (ivl.max() - ivl.min()) * f64::from(i) / 64.0;
+                let p = piece.evaluate_point(&k, t).unwrap();
+                assert!(p.y.abs() <= 3.0 + 1e-9, "piece leaves the domain at {p:?}");
+            }
+        }
+    }
+
+    /// #33610: a circle tangent to a side of the domain from outside meets the domain in its
+    /// tangent point only, a touch; one tangent from inside stays whole, and one clear of the
+    /// domain gives nothing.
+    #[test]
+    fn a_circle_grazing_a_side_from_outside_is_a_touch() {
+        let k = Kernel::default();
+        let circle = |centre: Vec3, radius: f64| {
+            Curve::from(
+                Ellipse::new_circle(
+                    &k,
+                    centre,
+                    Vec3::X,
+                    Vec3::Y,
+                    Extent1d::from_min_max(0.0, 360.0),
+                    radius,
+                    &EllipseOptions::default(),
+                )
+                .unwrap(),
+            )
+        };
+        let tolerance = 1e-6;
+        for (centre, touch) in [
+            (Vec3::new(6.0, 0.0, 0.0), Vec3::new(5.0, 0.0, 0.0)),
+            (Vec3::new(-6.0, 1.0, 0.0), Vec3::new(-5.0, 1.0, 0.0)),
+            (Vec3::new(2.0, 4.0, 0.0), Vec3::new(2.0, 3.0, 0.0)),
+            (Vec3::new(-1.0, -4.0, 0.0), Vec3::new(-1.0, -3.0, 0.0)),
+        ] {
+            let pieces = rect()
+                .trim_curve_to_plane_domain(&k, &dom(), &circle(centre, 1.0), tolerance)
+                .unwrap();
+            assert_eq!(pieces.len(), 1, "{centre:?}");
+            let ivl = pieces[0].natural_interval();
+            for t in [ivl.min(), ivl.mid(), ivl.max()] {
+                let p = pieces[0].evaluate_point(&k, t).unwrap();
+                assert!(p.distance(touch) < tolerance, "{centre:?}: {p:?}");
+            }
+        }
+        // tangent to a side at the domain's corner, crossing the other side there: one touch
+        let corner = rect()
+            .trim_curve_to_plane_domain(
+                &k,
+                &dom(),
+                &circle(Vec3::new(-5.0, 4.0, 0.0), 1.0),
+                tolerance,
+            )
+            .unwrap();
+        assert_eq!(corner.len(), 1, "a touch at the corner, once");
+        let ivl = corner[0].natural_interval();
+        assert!(
+            corner[0]
+                .evaluate_point(&k, ivl.mid())
+                .unwrap()
+                .distance(Vec3::new(-5.0, 3.0, 0.0))
+                < tolerance
+        );
+        // tangent to both long sides from inside: the whole circle
+        let inside = rect()
+            .trim_curve_to_plane_domain(&k, &dom(), &circle(Vec3::ZERO, 3.0), tolerance)
+            .unwrap();
+        assert_eq!(inside.len(), 1);
+        assert!(!inside[0].is_degenerate(&k, tolerance, None).unwrap());
+        // clear of the domain: nothing
+        let clear = rect()
+            .trim_curve_to_plane_domain(
+                &k,
+                &dom(),
+                &circle(Vec3::new(7.0, 0.0, 0.0), 1.0),
+                tolerance,
+            )
+            .unwrap();
+        assert!(clear.is_empty());
+    }
+
+    /// #33610: a unit circle clipped to x = [0, 2], y = [-1, 1] is tangent to the top and
+    /// bottom sides at (0, ±1), where it crosses the left side. Those grazes are the ends
+    /// of the two kept arcs, so no point curve is made there: two arcs and nothing else.
+    #[test]
+    fn a_graze_at_a_kept_arc_end_is_no_touch() {
+        let k = Kernel::default();
+        let circle = Curve::from(
+            Ellipse::new_circle(
+                &k,
+                Vec3::ZERO,
+                Vec3::X,
+                Vec3::Y,
+                Extent1d::from_min_max(0.0, 360.0),
+                1.0,
+                &EllipseOptions::default(),
+            )
+            .unwrap(),
+        );
+        let tolerance = 1e-6;
+        let domain = Extent2d::from_bounds(0.0, -1.0, 2.0, 1.0);
+        let plane = rect();
+        for (name, pieces) in [
+            (
+                "trim",
+                plane
+                    .trim_curve_to_plane_domain(&k, &domain, &circle, tolerance)
+                    .unwrap(),
+            ),
+            (
+                "joined",
+                plane
+                    .trim_curve_to_plane_domain_joined(&k, &domain, &circle, tolerance)
+                    .unwrap(),
+            ),
+        ] {
+            assert_eq!(pieces.len(), 2, "{name}: the two arcs only");
+            for piece in &pieces {
+                assert!(
+                    !piece.is_degenerate(&k, tolerance, None).unwrap(),
+                    "{name}: a point curve on a kept arc's end"
+                );
+                let ivl = piece.natural_interval();
+                let mid = piece.evaluate_point(&k, ivl.mid()).unwrap();
+                assert!(mid.x > 0.5, "{name}: {mid:?} is on the kept side");
+            }
+        }
+    }
+
+    /// #33610: the decision behind `a_graze_at_a_kept_arc_end_is_no_touch`, which depends
+    /// there on where the solver's graze root rounds: a graze on a kept stretch's end, or
+    /// within the tolerance of it, is on the output already; one on an earlier touch too;
+    /// one clear of both is a new touch.
+    #[test]
+    fn a_graze_on_a_kept_end_or_a_touch_lies_on_the_output() {
+        let tol = 1e-6;
+        let top = Vec3::new(0.0, 1.0, 0.0);
+        let bottom = Vec3::new(0.0, -1.0, 0.0);
+        let kept_ends = [
+            Vec3::new(1.0, 0.0, 0.0),
+            top,
+            bottom,
+            Vec3::new(1.0, 0.0, 0.0),
+        ];
+        assert!(graze_lies_on_output(top, &[], &kept_ends, tol));
+        assert!(graze_lies_on_output(
+            Vec3::new(0.5e-6, -1.0, 0.0),
+            &[],
+            &kept_ends,
+            tol
+        ));
+        assert!(graze_lies_on_output(bottom, &[bottom], &[], tol));
+        assert!(!graze_lies_on_output(
+            Vec3::new(5.0, 0.0, 0.0),
+            &[top],
+            &kept_ends,
+            tol
+        ));
+        assert!(!graze_lies_on_output(top, &[], &[], tol));
+    }
+
+    #[test]
     fn clipped_sub_tolerance_tails_are_point_contacts() {
         let k = Kernel::default();
         let plane = rect();
@@ -2774,6 +3516,50 @@ mod tests {
             .unwrap();
         assert_eq!(curves.len(), 1);
         assert!(!curves[0].is_degenerate(&k, tolerance, None).unwrap());
+    }
+
+    /// #41364: a circle through both top corners of the domain, 1e-7 past them, runs inside below
+    /// them; one through a corner that only passes it by has no part in the domain.
+    #[test]
+    fn a_circle_through_two_corners_is_kept_between_them() {
+        let k = Kernel::default();
+        let domain = Extent2d::from_bounds(-5.0, 0.0, 5.0, 5.0);
+        let mut p = Plane::new(Vec3::ZERO, Vec3::X, Vec3::Y, Vec2::new(1.0, 1.0), &domain);
+        p.make_nurb().unwrap();
+        let circle = |center: Point3, radius: f64, contact: f64| {
+            let turn = Extent1d::from_min_max(125.0, 485.0);
+            p.make_new_plane_ellipse_in_contact(
+                &k,
+                &domain,
+                center,
+                radius,
+                radius,
+                Vec3::X,
+                Vec3::Y,
+                &turn,
+                1e-5,
+                contact,
+            )
+            .unwrap()
+        };
+        for (y, over) in [(5.0001, 1e-7), (5.002, 1e-6), (5.0, 1e-7)] {
+            let kept = circle(Point3::new(0.0, y, 0.0), 5.0 + over, 1e-5);
+            assert_eq!(kept.len(), 1, "centre {y}, {over} wider");
+            // its lowest point, to the depth an arc of a tenth of a degree has
+            let lowest = (0..=3600)
+                .map(|t| kept[0].evaluate_point(&k, f64::from(t) / 3600.0).unwrap().y)
+                .fold(f64::INFINITY, f64::min);
+            assert!(
+                (lowest - (y - 5.0 - over)).abs() < 1e-5,
+                "centre {y}: {lowest}"
+            );
+        }
+        // past the corner (5, 5) alone, on its outside
+        let beside = circle(Point3::new(10.0, 10.0, 0.0), 50.0_f64.sqrt() + 1e-7, 1e-5);
+        assert!(beside.iter().all(|c| {
+            let ends = [0.0, 0.3, 0.6].map(|t| c.evaluate_point(&k, t).unwrap());
+            ends[0].distance(ends[1]) < 1e-2 && ends[0].distance(ends[2]) < 1e-2
+        }));
     }
 
     #[test]
@@ -2915,6 +3701,175 @@ mod tests {
             (4, 2, 2),
             "{ends:?}"
         );
+    }
+
+    /// The plane, requested domain and degree-1 B-spline of a `surface.plane_p2` golden
+    /// `TrimCurve` case whose requested domain runs past the plane's own.
+    fn past_own_case(
+        o: [f64; 3],
+        x: [f64; 3],
+        y: [f64; 3],
+        scale: [f64; 2],
+        own: [f64; 4],
+        cpts: &[[f64; 3]],
+        knots: &[f64],
+    ) -> (Plane, Curve) {
+        use crate::nurbs::math::CPoint;
+        let v = |a: [f64; 3]| Vec3::new(a[0], a[1], a[2]);
+        let mut plane = Plane::new(
+            v(o),
+            v(x),
+            v(y),
+            Vec2::new(scale[0], scale[1]),
+            &Extent2d::from_bounds(own[0], own[1], own[2], own[3]),
+        );
+        plane.make_nurb().unwrap();
+        let pw: Vec<CPoint> = cpts
+            .iter()
+            .map(|q| CPoint::new(q[0], q[1], q[2], 1.0))
+            .collect();
+        let curve =
+            BSplineCurve::from_data(3, pw.len() - 1, knots.len() - 1, 1, &pw, knots).unwrap();
+        (plane, Curve::from(curve))
+    }
+
+    /// Trims `curve` to `dom` and checks the pieces against the requested domain clamped
+    /// into the plane's own (where the boundary lines run): sampled along each piece,
+    /// every point projects within `slack_uv` of that region; the pieces' intervals are
+    /// in order and disjoint; and every curve sample more than `slack_uv` inside the
+    /// region is in a piece. Returns the pieces' intervals.
+    fn trim_keeps_exactly_the_region(
+        plane: &Plane,
+        dom: Extent2d,
+        curve: &Curve,
+        tol: f64,
+        slack_uv: f64,
+    ) -> Vec<[f64; 2]> {
+        let k = Kernel::default();
+        let own = plane.step_uv_domain();
+        let region = Extent2d::from_points(own.clamp_point(dom.min()), own.clamp_point(dom.max()));
+        let depth = |q: Point3| {
+            let uv = plane.project_point_to_uv_domain(q);
+            (uv.x - region.min().x)
+                .min(region.max().x - uv.x)
+                .min(uv.y - region.min().y)
+                .min(region.max().y - uv.y)
+        };
+        let pieces = plane
+            .trim_curve_to_plane_domain(&k, &dom, curve, tol)
+            .unwrap();
+        let ivls: Vec<[f64; 2]> = pieces
+            .iter()
+            .map(|p| [p.natural_interval().min(), p.natural_interval().max()])
+            .collect();
+        for (p, w) in pieces.iter().zip(&ivls) {
+            for i in 0..=64 {
+                let t = w[0] + (w[1] - w[0]) * f64::from(i) / 64.0;
+                let q = p.evaluate_point(&k, t).unwrap();
+                assert!(
+                    depth(q) >= -slack_uv,
+                    "{ivls:?}: t = {t} is {} outside",
+                    -depth(q)
+                );
+            }
+        }
+        for pair in ivls.windows(2) {
+            assert!(pair[0][1] <= pair[1][0], "overlapping pieces {ivls:?}");
+        }
+        let ivl = curve.natural_interval();
+        for i in 0..=4096 {
+            let t = ivl.min() + (ivl.max() - ivl.min()) * f64::from(i) / 4096.0;
+            if depth(curve.evaluate_point(&k, t).unwrap()) > slack_uv {
+                assert!(
+                    ivls.iter().any(|w| w[0] <= t && t <= w[1]),
+                    "t = {t} dropped: {ivls:?}"
+                );
+            }
+        }
+        ivls
+    }
+
+    #[test]
+    fn issue_32270_a_trim_past_the_planes_domain_keeps_only_the_stretch_inside_it() {
+        // `surface.plane_p2` gen0099: the plane's own domain ends at u = 1.6009, the
+        // requested one at u = 2.1008. The curve crosses the clamped side at t = 0.43215
+        // and its end, 0.93 past that side, was kept (classified against the request).
+        let (plane, curve) = past_own_case(
+            [-4.0, -0.5294544605043185, 7.5717618940076825],
+            [1.0, 0.0, 0.0],
+            [0.0, -0.7532335190079053, -0.657753195235848],
+            [1.7423625996674648, 1.127066941561294],
+            [
+                -3.9215573627500717,
+                6.090965504666794,
+                1.6008288487933848,
+                14.031358999986777,
+            ],
+            &[
+                [
+                    -2.7668224029283373,
+                    -11.194707213013476,
+                    -1.7415571484063044,
+                ],
+                [-0.9664805643209382, -6.9629744784989, 1.9537586564150198],
+                [
+                    -0.2785182034896212,
+                    -12.071663349435132,
+                    -2.5073498093234203,
+                ],
+            ],
+            &[0.0, 0.0, 0.5, 1.0, 1.0],
+        );
+        let dom = Extent2d::from_bounds(
+            -4.921557362750072,
+            6.090965504666794,
+            2.100828848793385,
+            14.031358999986777,
+        );
+        // 1e-6 in 3D is under 1e-6 in u and v (both scales exceed 1)
+        let ivls = trim_keeps_exactly_the_region(&plane, dom, &curve, 1e-6, 1e-6);
+        assert_eq!(ivls.len(), 1, "{ivls:?}");
+        assert!(
+            (ivls[0][1] - 0.432_153_128_968_631_84).abs() < 1e-9,
+            "{ivls:?}"
+        );
+    }
+
+    #[test]
+    fn issue_32270_a_plane_narrower_than_the_tolerance_reports_a_stretch_once() {
+        // `surface.plane_p2` gen0045: the plane is a strip 1e-9 wide in u, the request
+        // 1.5 wide. The curve runs to and fro along the strip within the tolerance of
+        // both its long sides, whose coincident ranges overlap: the trim gave
+        // [0.2162, 0.8717] twice and [0.2162, 0.8] once.
+        let (plane, curve) = past_own_case(
+            [-7.673284185446436, 1.0, 2.361333337460863],
+            [
+                -0.07558446526557686,
+                -0.8076566983543954,
+                0.5847885482922812,
+            ],
+            [
+                0.9683111759836065,
+                -0.1994511698872656,
+                -0.15030867338861664,
+            ],
+            [1.0, 1.0],
+            [9.040643442796586, 1.0, 9.040643443796586, 4.417901219996068],
+            &[
+                [-2.7699011566722875, -7.452478802139559, 6.780985387333013],
+                [-4.00268792035274, -7.198551378187589, 6.972347985877828],
+                [-4.940740262817355, -7.005332873898697, 7.117959651496452],
+                [-4.236744701117591, -7.150340740014963, 7.008680070429417],
+                [-4.653831587659791, -7.06442985809462, 7.073423490119097],
+                [-3.049650923383421, -7.394856396415257, 6.824410286807627],
+            ],
+            &[0.0, 0.0, 0.2, 0.4, 0.6, 0.8, 1.0, 1.0],
+        );
+        let dom =
+            Extent2d::from_bounds(8.040643442796586, 1.0, 9.540643443796586, 4.417901219996068);
+        // the strip is narrower than the tolerance: a piece lies within it to 1e-6
+        let ivls = trim_keeps_exactly_the_region(&plane, dom, &curve, 1e-6, 1e-6);
+        assert!(!ivls.is_empty());
     }
 
     #[test]

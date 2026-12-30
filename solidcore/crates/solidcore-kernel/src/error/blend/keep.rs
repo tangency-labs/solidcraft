@@ -16,12 +16,18 @@ pub enum KeepStop {
     /// continued down only along a planar face's normal (#26006; [`ErrorKind::Unsupported`];
     /// noted `NotExact`).
     BossOnCurvedFace,
+    /// The round kept round a tube would take out the tube, or a boss or a hole beside it
+    /// ([`ErrorKind::NotFound`]; noted `BadMerge`).
+    FeatureLost,
     /// The kept round's rails and creases enclose no part of the body, or all of it
     /// ([`ErrorKind::NotFound`]; noted `BadMerge`).
     RoundNotClosed,
     /// The kept round does not sew into the body as a manifold solid
     /// ([`ErrorKind::Failed`]; noted `BadMerge`).
     RoundNotSewn,
+    /// A round's band reaches an opening of a sheet, whose rim bounds no material: it has no
+    /// wall to carry to the round (#37539; [`ErrorKind::Unsupported`]; noted `NotExact`).
+    SheetOpeningInBand,
     /// A kept boss's wall continued down meets no round ([`ErrorKind::NotFound`]; noted
     /// `BadMerge`).
     WallMeetsNoRound,
@@ -43,8 +49,10 @@ impl KeepStop {
     pub const fn class(self) -> ErrorKind {
         match self {
             Self::BossOnCurvedFace => ErrorKind::Unsupported,
+            Self::FeatureLost => ErrorKind::NotFound,
             Self::RoundNotClosed => ErrorKind::NotFound,
             Self::RoundNotSewn => ErrorKind::Failed,
+            Self::SheetOpeningInBand => ErrorKind::Unsupported,
             Self::WallMeetsNoRound => ErrorKind::NotFound,
             Self::WallsNotAllCopied => ErrorKind::Failed,
             Self::WallsNotUpright => ErrorKind::Unsupported,
@@ -56,8 +64,14 @@ impl KeepStop {
             Self::BossOnCurvedFace => {
                 "a round reaches a kept boss standing on a curved face, whose walls are not continued down a curved face"
             }
+            Self::FeatureLost => {
+                "a round kept round a tube would take out the tube, or a boss or a hole beside it"
+            }
             Self::RoundNotClosed => "a round kept round a feature does not close on the body",
             Self::RoundNotSewn => "a round kept round a feature does not sew into the body",
+            Self::SheetOpeningInBand => {
+                "a round's band reaches a hole of a sheet, which has no wall to carry to the round"
+            }
             Self::WallMeetsNoRound => "a kept boss's wall continued down meets no round",
             Self::WallsNotAllCopied => "not every face of a kept boss's walls continued is copied",
             Self::WallsNotUpright => {

@@ -9,7 +9,7 @@
     "ui.wedge_top_z_max": "Top Z max"
   },
   "ar": {
-    "help.solid.wedge": "ينشئ إسفينًا من أبعاد صندوق وامتدادَي X وZ لوجهه على طول Y، بدءًا من نقطة زاوية. استخدمه للمنحدرات والكتل المستدقة والمواشير المثلثة دون رسم مخطط أولًا.",
+    "help.solid.wedge": "ينشئ إسفينًا من أبعاد صندوق وامتدادَي X وZ لوجهه على طول Y، بدءًا من نقطة زاوية. استخدمه للمنحدرات والكتل المستدقة والمواشير المثلثة دون إنشاء رسم أولًا.",
     "ui.wedge_title": "إسفين",
     "ui.wedge_top_face": "الوجه العلوي",
     "ui.wedge_top_x_min": "أدنى X علوي",
@@ -20,7 +20,7 @@
   "de": {
     "help.solid.wedge": "Erzeugt einen Keil aus Quadermaßen sowie den X- und Z-Bereichen seiner Fläche entlang Y, ausgehend von einem Eckpunkt. Für Rampen, verjüngte Blöcke und Dreiecksprismen ohne vorherige Skizze.",
     "ui.wedge_title": "KEIL",
-    "ui.wedge_top_face": "Oberfläche",
+    "ui.wedge_top_face": "Obere Fläche",
     "ui.wedge_top_x_min": "Oben X min",
     "ui.wedge_top_x_max": "Oben X max",
     "ui.wedge_top_z_min": "Oben Z min",

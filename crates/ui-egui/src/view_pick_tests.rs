@@ -53,6 +53,48 @@ fn the_centre_pixel_of_a_box_hits_its_facing_face() {
     assert_eq!(r["hits"][1], serde_json::Value::Null);
 }
 
+#[test]
+fn body_visual_style_lets_a_pick_through_a_wireframe_cover() {
+    let mut h = top_view();
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":1,"corner":[0,0,15],"operation":"new","body_name":"Cover"})).unwrap();
+    let zoom_height = |h: &mut Harness| {
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960., 600.));
+        let proj = crate::viewport::projection(&h.app, rect);
+        crate::viewport::surface_under(&mut h.app, &proj, rect.center()).unwrap().z
+    };
+    let ray = json!({"rays":[{"origin":[5,5,50],"dir":[0,0,-1]}]});
+    let front = |h: &mut Harness| pick(h, ray.clone())["hits"][0]["point"][2].as_f64().unwrap();
+    assert!((front(&mut h) - 16.).abs() < 1e-8);
+    assert!((zoom_height(&mut h) - 16.).abs() < 1e-6);
+    h.app.run("body.visual_style", json!({"body":"Cover","style":"wireframe"})).unwrap();
+    assert!((front(&mut h) - 10.).abs() < 1e-8);
+    assert!((zoom_height(&mut h) - 10.).abs() < 1e-6);
+    h.app.run("view.body_styles", json!({"enabled":false})).unwrap();
+    assert!((front(&mut h) - 16.).abs() < 1e-8);
+    assert!((zoom_height(&mut h) - 16.).abs() < 1e-6);
+}
+
+#[test]
+fn body_visual_style_picks_wire_edges_and_vertices_in_front_of_a_shaded_face() {
+    let mut h = top_view();
+    h.app.run("solid.box", json!({"length":6,"width":6,"height":1,"corner":[2,2,15],"operation":"new","body_name":"Cover"})).unwrap();
+    h.app.run("body.visual_style", json!({"body":"Cover","style":"wireframe"})).unwrap();
+    let proj = crate::viewport::projection(&h.app, egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960., 600.)));
+    let px = |x, y| {
+        let p = proj.to_screen(Vec3::new(x, y, 16.)).unwrap();
+        [p.x, p.y]
+    };
+    let r = pick(&mut h, json!({"pixels":[px(2.,5.),px(2.,2.),px(5.,5.)],"width":960,"height":600}));
+    let hits = &r["hits"];
+    for i in [0, 1] {
+        assert_eq!(hits[i]["body"], "Cover", "{hits}");
+        assert!(hits[i]["face"].is_null());
+    }
+    assert!(hits[0]["edge"]["index"].is_number());
+    assert!(hits[1]["vertex"]["point"].is_array());
+    assert!((hits[2]["point"][2].as_f64().unwrap() - 10.).abs() < 1e-8);
+}
+
 /// Perspective and orthographic agree on the centre pixel's face and point.
 #[test]
 fn perspective_and_orthographic_agree_on_the_centre_pixel() {
@@ -307,6 +349,47 @@ fn the_mouse_picker_stops_at_a_section_cap() {
         Some(Hit::Face { point, .. }) => assert!((point.z - 10.0).abs() < 1e-6, "{point:?}"),
         other => panic!("the top face: {other:?}"),
     }
+}
+
+/// Orbit around the cursor, for a mouse drag and for the 3D mouse: with the pointer on a section's
+/// cut face, the view turns around the point of the cut under the pointer. The mouse picker
+/// answers no hit on the cut face, so the turn counted as one over empty space and went around
+/// the middle of the bodies in view. Where the section plane crosses no material, nothing answers.
+#[test]
+fn the_point_to_orbit_around_on_a_section_cap_is_the_point_under_the_pointer() {
+    use crate::prefs::{model_point_under, pivot_under};
+    use crate::viewport::projection;
+    let mut h = top_view();
+    h.call(
+        "engine.execute",
+        json!({"command": "solid.box", "params": {"length": 4, "width": 4, "height": 4, "corner": [3, 3, 6], "operation": "cut"}}),
+    );
+    h.call("engine.execute", json!({"command": "inspect.section", "params": {"plane": {"origin": [0, 0, 8], "normal": [0, 0, 1]}}}));
+    let at = |p: Vec3, [x, y, z]: [f64; 3]| (p.x - x).abs() < 1e-6 && (p.y - y).abs() < 1e-6 && (p.z - z).abs() < 1e-6;
+    let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(600.0, 600.0));
+    let proj = projection(&h.app, rect);
+    // Over the cut material, between the pocket and the box's side: the cut's point at z = 8,
+    // not the middle of the box.
+    let on_cut = Vec3::new(1.5, 5.0, 8.0);
+    let pivot = pivot_under(&h.app, &proj, proj.to_screen(on_cut).unwrap());
+    assert!(at(pivot, [1.5, 5.0, 8.0]), "{pivot:?}");
+    // Over the pocket the cut opens: the pocket's floor at z = 6, as before.
+    let floor = pivot_under(&h.app, &proj, proj.to_screen(Vec3::new(5.0, 5.0, 8.0)).unwrap());
+    assert!(at(floor, [5.0, 5.0, 6.0]), "{floor:?}");
+    // Beside the box the section plane cuts nothing: empty space, as before.
+    let beside = proj.to_screen(Vec3::new(-2.0, 5.0, 8.0)).unwrap();
+    assert!(rect.contains(beside), "{beside:?}");
+    assert_eq!(model_point_under(&h.app, &proj, beside), None);
+    // Without the section, the box's top face answers over the same spot.
+    h.call("engine.execute", json!({"command": "inspect.section", "params": {"clear": true}}));
+    let top = pivot_under(&h.app, &proj, proj.to_screen(on_cut).unwrap());
+    assert!(at(top, [1.5, 5.0, 10.0]), "{top:?}");
+    // With another component active the box is drawn faded: its cut face answers all the same.
+    h.call("engine.execute", json!({"command": "inspect.section", "params": {"plane": {"origin": [0, 0, 8], "normal": [0, 0, 1]}}}));
+    h.call("engine.execute", json!({"command": "component.create", "params": {"name": "Other", "grounded": false}}));
+    h.settle();
+    let faded = pivot_under(&h.app, &proj, proj.to_screen(on_cut).unwrap());
+    assert!(at(faded, [1.5, 5.0, 8.0]), "{faded:?}");
 }
 
 /// A closed profile lying on the section's own plane (#20638) stays pickable for a feature, and is
@@ -578,6 +661,41 @@ fn a_covered_profile_picked_in_select_other_stays_visible_before_extrude() {
     assert!(!build_highlight(&h.app).merged().xray.is_empty(), "Extrude adopts the preselected profile and its highlight");
 }
 
+/// #36849: a body in front of a selected profile reads as in front: the fill is faint over the body
+/// and whole where nothing covers it. The outline still shows through, as the sketch's curves do.
+#[test]
+fn a_selected_profiles_fill_is_faint_where_a_body_covers_it() {
+    use crate::gpu::TRI_SIZE;
+    use crate::viewport::build_highlight;
+    use solidcraft_engine::Sel;
+
+    /// The opacities of the triangles in `bytes`, one per vertex, all in the selection's colour.
+    fn opacities(sc: &crate::gpu::GpuScene, bytes: &[u8]) -> Vec<u8> {
+        let [r, g, b, _] = crate::viewport::c4(solidcraft_theme::Tokens::get().sel_profile);
+        let colours = bytes.chunks(TRI_SIZE).map(|v| {
+            let index = u32::from_le_bytes(v[24..28].try_into().unwrap());
+            sc.palette.get(crate::gpu::PaletteIndex(index)).unwrap()
+        });
+        colours.map(|c| if c[..3] == [r, g, b] { c[3] } else { panic!("another colour: {c:?}") }).collect()
+    }
+    let (mut h, sketch) = covered_sketch(10);
+    h.app.session.selection = vec![Sel::Profile { sketch, index: 0 }];
+    h.frames(2);
+    let lit = build_highlight(&h.app).merged();
+    let (whole, faint) = (opacities(&lit, &lit.trans), opacities(&lit, &lit.xray));
+    assert!(!whole.is_empty() && whole.len() == faint.len(), "the same fill, behind the body and through it");
+    assert!(whole.iter().all(|a| *a == 255), "whole where nothing covers it");
+    assert!(faint.iter().all(|a| (1..=80).contains(a)), "faint through the body: {faint:?}");
+    assert!(!lit.overlay.is_empty(), "outlined through the body");
+
+    // With no body on show nothing can cover it, and it is drawn once.
+    h.app.run("browser.visibility", json!({"items":["Cover"],"visible":false})).unwrap();
+    h.frames(2);
+    let lit = build_highlight(&h.app).merged();
+    assert!(lit.xray.is_empty());
+    assert!(!lit.trans.is_empty());
+}
+
 #[test]
 fn an_extrude_profile_only_hovers_through_the_cover_on_its_hidden_side() {
     use crate::viewport::{Hit, build_highlight, highlight_key};
@@ -676,7 +794,7 @@ fn a_covered_surface_extrude_profile_is_visible_during_hover_and_selection() {
 #[test]
 fn a_covered_thin_extrude_profile_is_visible_during_hover_and_selection() {
     let (mut h, sketch) = profile_dialog_over_a_covered_sketch("solid.extrude", 20);
-    h.step(&json!({"widget":"Thin Extrude"})).unwrap();
+    h.step(&json!({"widget":"Thin extrude"})).unwrap();
     assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].label, "Profiles/Curves");
     assert_covered_profile_feedback(&mut h, sketch);
 }
@@ -730,8 +848,9 @@ fn point_cloud_points_pick_in_view_pick_viewport_and_construct_tools() {
     let mut h = Harness::new();
     // Three points on the z = 12 plane plus one point (index 0) on a back wall at z = 2 behind index 1.
     // Cloud origin is (10, 0, 0), so local (0, 0, 12) -> world (10, 0, 12).
+    let one = solidcraft_engine::doc::ids::ObjectId::numbered(1);
     let cloud = PointCloud {
-        id: 1,
+        id: one,
         name: "Scan".into(),
         file: "scan.ply".into(),
         origin: Vec3::new(10.0, 0.0, 0.0),
@@ -797,13 +916,13 @@ fn point_cloud_points_pick_in_view_pick_viewport_and_construct_tools() {
     let hits = crate::viewport::pick(&h.app, &proj, sp1);
     assert!(
         hits.iter().any(
-            |x| matches!(x, crate::viewport::Hit::PointCloudPoint { cloud: 1, index: 1, point, .. } if point.dist(Vec3::new(10.0, 0.0, 12.0)) < 1e-9)
+            |x| matches!(x, crate::viewport::Hit::PointCloudPoint { cloud, index: 1, point, .. } if *cloud == one && point.dist(Vec3::new(10.0, 0.0, 12.0)) < 1e-9)
         ),
         "{hits:?}"
     );
     h.app.start("construct.point.vertex");
     let picked = crate::viewport::candidate(&h.app, &hits).expect("construct.point.vertex accepts cloud points");
-    assert!(matches!(picked.1, solidcraft_engine::Sel::PointCloudPoint { cloud: 1, index: 1, .. }), "{picked:?}");
+    assert!(matches!(picked.1, solidcraft_engine::Sel::PointCloudPoint { cloud, index: 1, .. } if cloud == one), "{picked:?}");
     let cref = crate::dialogs::construct_ref(&h.app, &picked.1).expect("construct_ref produces {point}");
     assert_eq!(cref, json!({"point": [10.0, 0.0, 12.0]}));
     h.app.dialog = None;
@@ -815,7 +934,7 @@ fn point_cloud_points_pick_in_view_pick_viewport_and_construct_tools() {
         let phits = crate::viewport::pick(&h.app, &proj, sp);
         h.app.start("construct.plane.three_points");
         let cand = crate::viewport::candidate(&h.app, &phits).expect("construct.plane.three_points accepts cloud points");
-        assert!(matches!(cand.1, solidcraft_engine::Sel::PointCloudPoint { cloud: 1, index, .. } if index == want_idx), "{cand:?}");
+        assert!(matches!(cand.1, solidcraft_engine::Sel::PointCloudPoint { cloud, index, .. } if cloud == one && index == want_idx), "{cand:?}");
         plane_refs.push(crate::dialogs::construct_ref(&h.app, &cand.1).expect("construct_ref"));
         h.app.dialog = None;
     }
@@ -998,4 +1117,34 @@ fn bodies_picks_among_the_named_bodies_only() {
     assert!(v.to_string().contains("no body `Lwo`"), "{v}");
     let v = h.call("ui.pick", json!({"frame": "model", "rays": down, "bodies": [3]}));
     assert_eq!(v["ok"], false, "{v}");
+}
+
+/// A weld's bead is drawn but is no body (#29046): a ray through it is not a pick of the bead,
+/// it goes on to the part behind it, as the mouse picker does.
+#[test]
+fn a_ray_through_a_weld_bead_picks_the_part_behind_it() {
+    let mut h = Harness::new();
+    let run = |h: &mut Harness, command: &str, params: serde_json::Value| {
+        let v = h.call("engine.execute", json!({"command": command, "params": params}));
+        assert_eq!(v["ok"], true, "{v}");
+        v["result"].clone()
+    };
+    run(&mut h, "solid.box", json!({"length":100,"width":100,"height":10,"corner":[0,0,0],"body_name":"Base"}));
+    run(&mut h, "solid.box", json!({"length":100,"width":10,"height":60,"corner":[0,45,10],"operation":"new","body_name":"Stem"}));
+    let picks = json!({"line":[{"face":[50,30,10],"body":"Base","index":0},{"face":[50,45,40],"body":"Stem","index":3}]});
+    run(&mut h, "weld.create", json!({"weld_type":"fillet","size":{"a":"4 mm"},"face":"flat","picks":picks}));
+    // the bead (legs 4√2 in the corner, y 39.3 to 45 at the base's top) is drawn across the ray
+    let drawn = crate::open_meshing::drawn_world(&h.app.session);
+    let bead = drawn.body("W1 fillet 1").expect("the bead is drawn");
+    assert!(crate::viewport::weld_bead(&h.app, bead));
+    assert!(!crate::viewport::weld_bead(&h.app, drawn.body("Stem").unwrap()));
+    // 1 mm over the base, along +y: through the bead, onto the stem's face at y = 45
+    let r = pick(&mut h, json!({"rays": [{"origin": [50.0, 0.0, 11.0], "dir": [0.0, 1.0, 0.0]}]}));
+    let hit = &r["hits"][0];
+    assert_eq!(hit["body"], "Stem", "{hit}");
+    assert!((hit["point"][1].as_f64().unwrap() - 45.0).abs() < 1e-6, "{hit}");
+    // a hand-edited design whose weld shares the stem's feature id: the stem stays pickable
+    let stem = drawn.body("Stem").unwrap().clone();
+    std::sync::Arc::make_mut(&mut h.app.session.doc).welds[0].id = stem.feature;
+    assert!(!crate::viewport::weld_bead(&h.app, &stem));
 }

@@ -56,6 +56,27 @@ fn the_payload_round_trips_with_the_process_identity() {
 }
 
 #[test]
+#[allow(clippy::permissions_set_readonly_false)]
+fn a_design_is_writable_again_once_its_file_is_and_no_other_app_has_it_open() {
+    let dir = folder();
+    let design = dir.path().join("Bracket.sc");
+    let now = now_secs();
+    assert!(!writable_again(&design, now), "a missing file is not writable");
+    std::fs::write(&design, b"design").unwrap();
+    let mut mode = std::fs::metadata(&design).unwrap().permissions();
+    mode.set_readonly(true);
+    std::fs::set_permissions(&design, mode.clone()).unwrap();
+    assert!(!writable_again(&design, now), "a read-only file is not writable");
+    mode.set_readonly(false);
+    std::fs::set_permissions(&design, mode).unwrap();
+    assert!(writable_again(&design, now));
+    write(&design, &Lock { host: "WORKSHOP-PC".into(), ..theirs(now) }).unwrap();
+    assert!(!writable_again(&design, now), "another app has the design open");
+    std::fs::remove_file(lock_path(&design)).unwrap();
+    assert!(writable_again(&design, now));
+}
+
+#[test]
 fn a_lock_written_by_an_older_version_still_reads_and_is_judged_by_its_pid() {
     let now = now_secs();
     let base = Lock { process_started: None, process_exe: None, ..theirs(now) };
@@ -230,4 +251,18 @@ fn statuses_and_reasons_have_their_words() {
         [StaleReason::Expired, StaleReason::DeadProcess, StaleReason::RecycledPid].map(StaleReason::key),
         ["expired", "dead_process", "recycled_pid"]
     );
+}
+
+/// A design whose name is as long as a file system allows still gets a lock, under a shorter name
+/// of its own; a short name's lock keeps the name it always had.
+#[test]
+fn a_design_with_a_very_long_name_is_locked() {
+    let folder = folder();
+    let [a, b] = ["x", "y"].map(|end| folder.path().join(format!("{}{end}.sc", "l".repeat(251))));
+    let lock = Lock::mine(now_secs());
+    write(&a, &lock).unwrap();
+    assert_eq!(read(&a), Some(lock));
+    assert_eq!(read(&b), None);
+    assert!(lock_path(&a).file_name().unwrap().len() <= 255);
+    assert_eq!(lock_path(Path::new("plate.sc")), Path::new(".~plate.sc.lock"));
 }

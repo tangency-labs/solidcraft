@@ -538,6 +538,9 @@ pub(crate) fn classify_loops_cached<O: LoopObject>(
     let mut start_on_seam = false;
     let mut stop_on_seam = false;
     let n_loops = loops.len();
+    if n_loops > 2 {
+        cache.set_eager_boundary(true);
+    }
 
     // Keep incomplete trees local until every loop has been classified.
     let mut looptree: Option<Looptree> = None;

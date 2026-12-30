@@ -37,10 +37,16 @@ fn schemas_and_the_key_check_agree() {
         "align",
         "angle",
         "at",
+        "at_z",
+        "by_layer",
         "dpi",
         "fixed",
+        "flatten",
+        "flip_x",
+        "flip_y",
         "group",
         "height",
+        "layers",
         "name",
         "path",
         "plane",
@@ -49,11 +55,15 @@ fn schemas_and_the_key_check_agree() {
         "size_from",
         "sketch",
         "text",
+        "text_sketch",
+        "three_d",
         "tolerance",
         "width",
     ];
+    let dxf_only = ["at_z", "by_layer", "flatten", "layers", "text_sketch", "three_d"];
+    let svg: Vec<&str> = insert.iter().copied().filter(|k| !dxf_only.contains(k)).collect();
     assert_keys(input_schema_for::<InsertDxfParams>(), &insert);
-    assert_keys(input_schema_for::<InsertSvgParams>(), &insert);
+    assert_keys(input_schema_for::<InsertSvgParams>(), &svg);
     assert_keys(
         input_schema_for::<InsertAirfoilParams>(),
         &["angle", "at", "chord", "flip", "format", "name", "path", "pivot", "plane", "sketch", "text", "tolerance"],
@@ -79,6 +89,10 @@ fn strict_keeps_todays_errors() {
         ("sketch.insert_svg", json!({"path": " "})),
         ("sketch.insert_svg", json!({"text": null})),
         ("sketch.insert_svg", json!({"group": "yes", "text": SVG})),
+        ("sketch.insert_svg", json!({"flip_x": "yes", "text": SVG})),
+        ("sketch.insert_svg", json!({"flip_y": 1, "text": SVG})),
+        ("sketch.insert_dxf", json!({"flip_x": true, "text": DXF})),
+        ("sketch.insert_dxf", json!({"flip_y": false, "text": DXF})),
         ("sketch.insert_dxf", json!({"group": 1, "text": DXF})),
         ("sketch.insert_dxf", json!({"group": [true], "text": DXF})),
         ("sketch.drawing_bounds", json!({})),
@@ -549,4 +563,32 @@ fn replies_match_the_output_schema() {
     s.param_check = ParamCheck::Strict;
     let error = s.execute("sketch.insert_dxf", &p).err().map(|e| e.to_string()).unwrap_or_default();
     assert!(error.contains("`wdth`") && error.contains("did you mean `width`"), "{error}");
+}
+
+/// `at_z` is a published key of the DXF insert: Strict takes it with a 3D import, zero included
+/// (the window sends it for every Keep Z import), and the SVG insert refuses it.
+#[test]
+fn at_z_is_part_of_the_dxf_contract() {
+    for at_z in [0.0, 5.0, -1978.0] {
+        let mut s = Session { param_check: ParamCheck::Strict, ..Session::default() };
+        let r = s.execute("sketch.insert_dxf", &json!({"text": DXF, "three_d": true, "at_z": at_z}));
+        assert!(r.is_ok(), "at_z {at_z}: {:?}", r.err().map(|e| e.to_string()));
+    }
+    let mut s = Session { param_check: ParamCheck::Strict, ..Session::default() };
+    let error = s.execute("sketch.insert_svg", &json!({"text": SVG, "at_z": 5})).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(error.contains("`at_z`"), "{error}");
+}
+
+/// `text_sketch` is a published key of the DXF insert (Strict takes it, a flat or a 3D import
+/// alike) and the SVG insert refuses it.
+#[test]
+fn text_sketch_is_part_of_the_dxf_contract() {
+    for three_d in [false, true] {
+        let mut s = Session { param_check: ParamCheck::Strict, ..Session::default() };
+        let r = s.execute("sketch.insert_dxf", &json!({"text": DXF, "three_d": three_d, "text_sketch": true}));
+        assert!(r.is_ok(), "three_d {three_d}: {:?}", r.err().map(|e| e.to_string()));
+    }
+    let mut s = Session { param_check: ParamCheck::Strict, ..Session::default() };
+    let error = s.execute("sketch.insert_svg", &json!({"text": SVG, "text_sketch": true})).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(error.contains("`text_sketch`"), "{error}");
 }

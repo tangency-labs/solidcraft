@@ -17,7 +17,7 @@
 
 use serde_json::{Value, json};
 
-use solidcraft_doc::{ModelBody, ModelState, persistent_name};
+use solidcraft_doc::{Document, FeatureKind, ModelBody, ModelState, persistent_name};
 use solidcraft_geom::prelude::*;
 use solidcraft_io::markups::{self as set, Anchor, Image, Markup, Message, Outcome, Set, Status, View};
 use solidcraft_kernel::api::record::Vec3;
@@ -169,7 +169,7 @@ fn which(s: &Set, p: &Value) -> std::result::Result<u64, String> {
     }
 }
 
-fn point(v: Vec3) -> [f64; 3] {
+pub(super) fn point(v: Vec3) -> [f64; 3] {
     [v.x, v.y, v.z]
 }
 
@@ -178,23 +178,127 @@ fn vec(p: [f64; 3]) -> Vec3 {
 }
 
 /// How far a picked point may lie from a body's exact face and still be on it.
-fn reach(b: &ModelBody) -> f64 {
+pub(super) fn reach(b: &ModelBody) -> f64 {
     (b.body.size() * 2e-3).max(1e-3)
 }
 
-/// The body called `name`, else the one body the feature `maker` made (a body renamed since).
-fn find_body<'a>(st: &'a ModelState, name: &str, maker: u64) -> Option<&'a ModelBody> {
-    st.body(name).filter(|b| !b.body.is_mesh()).or_else(|| {
-        let mut made = st.bodies.iter().filter(|b| b.feature == maker && maker != 0 && !b.body.is_mesh());
-        match (made.next(), made.next()) {
-            (Some(b), None) => Some(b),
-            _ => None,
+/// The body called `name` that the feature `maker` made (a later body can be given a gone one's
+/// name), else, where a rename since can be unknown (`renamed`, [`Words::renamed`]), the one of that
+/// name that Convert to Sheet Metal has remade or the one body `maker` made. A record that follows
+/// its body says itself which sheet it is now.
+fn find_body<'a>(doc: &Document, st: &'a ModelState, name: &str, maker: u64, renamed: bool) -> Option<&'a ModelBody> {
+    let named = st.body(name).filter(|b| maker == 0 || b.feature == maker || (renamed && converted(doc, b, maker)));
+    if named.is_some() || !renamed {
+        return named;
+    }
+    let mut made = st.bodies.iter().filter(|b| b.feature == maker && maker != 0);
+    match (made.next(), made.next()) {
+        (Some(b), None) => Some(b),
+        _ => None,
+    }
+}
+
+/// Whether `b` is the sheet converted from the body of its own name, with `maker` still in the design.
+pub(super) fn converted(doc: &Document, b: &ModelBody, maker: u64) -> bool {
+    doc.feature(maker).is_some()
+        && doc.feature(b.feature).is_some_and(
+            |f| matches!(&f.kind, FeatureKind::SheetConvert { body, .. } | FeatureKind::SheetSurfaceConvert { body, .. } if *body == b.name),
+        )
+}
+
+/// The body a markup is on now, as `markup.list` finds it; `face` or `edge` is the saved name of
+/// what was marked on it and `at` the point marked. The window selects through this too.
+pub fn marked_body<'a>(
+    doc: &Document,
+    st: &'a ModelState,
+    body: &str,
+    maker: u64,
+    face: Option<&str>,
+    edge: Option<&str>,
+    at: Option<[f64; 3]>,
+) -> Option<&'a ModelBody> {
+    let at = at.map(vec);
+    match (face, edge, at) {
+        (Some(face), _, Some(at)) => find_face(doc, st, body, maker, face, &|_| at, true).map(|(b, _)| b),
+        (_, Some(edge), Some(at)) => find_edge(doc, st, body, maker, edge, &|_| at, true).map(|(b, _)| b),
+        _ => find_body(doc, st, body, maker, true),
+    }
+}
+
+/// The body with the face named `face` marked at `at` of each body, and its faces of that name.
+fn find_face<'a>(
+    doc: &Document,
+    st: &'a ModelState,
+    body: &str,
+    maker: u64,
+    face: &str,
+    at: &dyn Fn(&ModelBody) -> Vec3,
+    renamed: bool,
+) -> Option<(&'a ModelBody, Vec<usize>)> {
+    find_marked(doc, st, (body, maker, renamed), |b| faces_named(b, face), |b, f| nearest_on_face(b, f, at(b)).map(|(_, d)| d))
+}
+
+/// The body with the edge named `edge` marked at `at` of each body, and its edges of that name.
+fn find_edge<'a>(
+    doc: &Document,
+    st: &'a ModelState,
+    body: &str,
+    maker: u64,
+    edge: &str,
+    at: &dyn Fn(&ModelBody) -> Vec3,
+    renamed: bool,
+) -> Option<(&'a ModelBody, Vec<usize>)> {
+    let of =
+        |b: &ModelBody| edge_face_names(b).iter().enumerate().filter(|(_, n)| !n.is_empty() && same_edge_faces(n, edge)).map(|(i, _)| i).collect();
+    find_marked(doc, st, (body, maker, renamed), of, |b, i| solidcraft_kernel::edge_distance(&b.body, i, at(b)).ok().flatten())
+}
+
+/// The body a marked face or edge is on now, and which of its faces or edges carry the saved name
+/// (`of`; `off` is how far one lies from the point marked). The body called `name` comes first,
+/// unless the point is no longer on it and is on another body of `maker` (the bodies of one feature
+/// share face names, and renames can swap theirs). Without it, a body that has it where it was
+/// marked, `maker`'s first (renamed, or joined into another), else `maker`'s one body (renamed and
+/// moved). A record that follows its body's renames (`renamed` is false) keeps to the body called
+/// `name` while that has it, and never takes `maker`'s one body for it. Each body's reach goes by
+/// its size, so it is tested before distances are compared.
+fn find_marked<'a>(
+    doc: &Document,
+    st: &'a ModelState,
+    (name, maker, renamed): (&str, u64, bool),
+    of: impl Fn(&ModelBody) -> Vec<usize>,
+    off: impl Fn(&ModelBody, usize) -> Option<f64>,
+) -> Option<(&'a ModelBody, Vec<usize>)> {
+    let away = |b: &ModelBody, found: &[usize]| found.iter().filter_map(|i| off(b, *i)).min_by(f64::total_cmp);
+    let named = find_body(doc, st, name, maker, renamed).filter(|b| !b.body.is_mesh()).map(|b| (b, of(b))).filter(|(_, found)| !found.is_empty());
+    let by_name = named.as_ref().is_some_and(|(b, _)| b.name == name);
+    if let Some((b, found)) = &named
+        && by_name
+        && (!renamed || away(b, found).is_some_and(|d| d <= reach(b)))
+    {
+        return named;
+    }
+    // One copy of a pattern is never another, even where a closer spacing puts it in its place.
+    let copies = !renamed && doc.feature(maker).is_some_and(|f| matches!(f.kind, FeatureKind::Pattern { .. }));
+    let mut sibling: Option<(f64, &ModelBody, Vec<usize>)> = None;
+    let mut other: Option<(f64, &ModelBody, Vec<usize>)> = None;
+    for b in st.bodies.iter().filter(|b| !b.body.is_mesh() && !(copies && b.feature == maker)) {
+        let found = of(b);
+        let Some(d) = away(b, &found).filter(|d| *d <= reach(b)) else { continue };
+        let best = if maker != 0 && b.feature == maker { &mut sibling } else { &mut other };
+        if best.as_ref().is_none_or(|(bd, ..)| d < *bd) {
+            *best = Some((d, b, found));
         }
-    })
+    }
+    let held = |c: Option<(f64, &'a ModelBody, Vec<usize>)>| c.map(|(_, b, found)| (b, found));
+    match held(sibling) {
+        Some(there) => Some(there),
+        None if by_name => named,
+        None => held(other).or(named),
+    }
 }
 
 /// The faces of `b` with the lasting name `name`, by B-rep face index.
-fn faces_named(b: &ModelBody, name: &str) -> Vec<usize> {
+pub(super) fn faces_named(b: &ModelBody, name: &str) -> Vec<usize> {
     solidcraft_doc::naming::face_names(b)
         .iter()
         .enumerate()
@@ -205,14 +309,12 @@ fn faces_named(b: &ModelBody, name: &str) -> Vec<usize> {
 
 /// The name of each B-rep edge of `b`: its faces' lasting names, sorted, joined by `|` (as
 /// `model.edges` lists them, without the number that tells repeated ones apart).
-fn edge_face_names(b: &ModelBody) -> Vec<String> {
+pub(super) fn edge_face_names(b: &ModelBody) -> Vec<String> {
     let faces = solidcraft_doc::naming::face_names(b);
-    b.body
-        .record()
-        .edges
-        .iter()
+    let topology = b.body.topology();
+    (0..topology.edge_count())
         .map(|e| {
-            let mut n: Vec<&str> = e.uses.iter().filter_map(|u| faces.get(u.face as usize).map(String::as_str)).collect();
+            let mut n: Vec<&str> = topology.edge_faces(e).iter().filter_map(|&f| faces.get(f).map(String::as_str)).collect();
             n.sort_unstable();
             n.dedup();
             n.join("|")
@@ -226,7 +328,7 @@ fn edge_stem(name: &str) -> &str {
 }
 
 /// Whether two edge names are the same pair of faces, in either text form.
-fn same_edge_faces(a: &str, b: &str) -> bool {
+pub(super) fn same_edge_faces(a: &str, b: &str) -> bool {
     let (a, b) = (edge_stem(a), edge_stem(b));
     if a == b {
         return true;
@@ -248,7 +350,7 @@ fn nearest_on_face(b: &ModelBody, face: usize, p: Vec3) -> Option<(Vec3, f64)> {
 /// A point on edge `edge` of `b` near `p`, exactly: `p` taken onto the edge's two faces in turn
 /// until it lies on both (an edge is where they meet).
 fn near_edge(b: &ModelBody, edge: usize, p: Vec3) -> Option<Vec3> {
-    let faces: Vec<usize> = b.body.record().edges.get(edge)?.uses.iter().map(|u| u.face as usize).collect();
+    let faces: Vec<usize> = b.body.topology().edge_uses(edge)?.map(|u| u.face as usize).collect();
     let (first, second) = (*faces.first()?, *faces.get(1).or(faces.first())?);
     let mut q = p;
     for _ in 0..8 {
@@ -262,13 +364,13 @@ fn near_edge(b: &ModelBody, edge: usize, p: Vec3) -> Option<Vec3> {
 }
 
 /// A point on face `face` of `b`: the one nearest the middle of the body.
-fn point_on(b: &ModelBody, face: usize) -> Option<Vec3> {
+pub(super) fn point_on(b: &ModelBody, face: usize) -> Option<Vec3> {
     let middle = b.body.exact_bounds().ok()?.center();
     nearest_on_face(b, face, middle).map(|(q, _)| q)
 }
 
 /// The face of a body nearest `p` within a pick's reach, exactly: body, face, the point on it.
-fn face_at<'a>(st: &'a ModelState, body: Option<&'a ModelBody>, p: Vec3) -> Option<(&'a ModelBody, usize, Vec3)> {
+pub(super) fn face_at<'a>(st: &'a ModelState, body: Option<&'a ModelBody>, p: Vec3) -> Option<(&'a ModelBody, usize, Vec3)> {
     let bodies: Vec<&ModelBody> = match body {
         Some(b) => vec![b],
         None => st.bodies.iter().filter(|b| !b.body.is_mesh()).collect(),
@@ -412,8 +514,8 @@ fn capture(s: &Session, p: &Value, cmd: &str) -> Result<Option<Anchor>> {
         // A point on the body marks the face it lies on; a body alone, the body.
         if let Some(a) = at {
             let (b, f, q) = face_at(&st, Some(b), a).ok_or_else(|| bad(cmd, format!("`at` does not lie on `{}`", b.name)))?;
-            if let Some(face) = solidcraft_doc::naming::face_names(b).get(f).filter(|n| !n.is_empty()) {
-                return Ok(Some(Anchor::Face { body: b.name.clone(), maker: b.feature, face: face.clone(), at: point(q), config }));
+            if let Some(face) = b.picked_face_name(f, q) {
+                return Ok(Some(Anchor::Face { body: b.name.clone(), maker: b.feature, face, at: point(q), config }));
             }
             return Ok(Some(Anchor::Body { body: b.name.clone(), maker: b.feature, at: Some(point(q)), config }));
         }
@@ -422,9 +524,9 @@ fn capture(s: &Session, p: &Value, cmd: &str) -> Result<Option<Anchor>> {
     // A point alone: the face it lies on, or the point in space.
     if let Some(a) = at {
         if let Some((b, f, q)) = face_at(&st, None, a)
-            && let Some(face) = solidcraft_doc::naming::face_names(b).get(f).filter(|n| !n.is_empty())
+            && let Some(face) = b.picked_face_name(f, q)
         {
-            return Ok(Some(Anchor::Face { body: b.name.clone(), maker: b.feature, face: face.clone(), at: point(q), config }));
+            return Ok(Some(Anchor::Face { body: b.name.clone(), maker: b.feature, face, at: point(q), config }));
         }
         return Ok(Some(Anchor::Point { at: point(a) }));
     }
@@ -439,7 +541,7 @@ fn from_selection(s: &Session) -> Option<Anchor> {
     match one {
         crate::Sel::Face { body, index, point: at } => {
             let b = st.body(body).filter(|b| !b.body.is_mesh())?;
-            let face = solidcraft_doc::naming::face_names(b).get(*index).filter(|n| !n.is_empty())?.clone();
+            let face = b.picked_face_name(*index, *at)?;
             let q = b.body.point_lies_on_face(*index, *at, reach(b)).ok().flatten().unwrap_or(*at);
             Some(Anchor::Face { body: b.name.clone(), maker: b.feature, face, at: point(q), config })
         }
@@ -460,13 +562,13 @@ fn from_selection(s: &Session) -> Option<Anchor> {
     }
 }
 
-/// The name of the placed component at `path`, when each step is a child of the one before.
+/// The name of the placed component at `path`, when each step sits in the component before it.
 fn occurrence_name(s: &Session, path: &[u64]) -> Option<String> {
     let mut parent = 0;
     let mut name = None;
     for id in path {
         let o = s.doc.occurrences.iter().find(|o| o.id == *id && o.parent == parent)?;
-        parent = o.id;
+        parent = o.component;
         name = Some(o.name.clone());
     }
     name
@@ -536,10 +638,27 @@ impl Found {
     }
 }
 
+/// How [`stand`] looks for what was marked and how a reason speaks of it: a markup is on a face, a
+/// kept measurement measures it (`measurement.list`, which finds its faces and edges here too).
+pub(super) struct Words {
+    /// Whether the record may still call its body by a name it had: a set of markups lies beside
+    /// the design, where a rename does not reach it. A kept measurement is in the design and
+    /// follows every rename, so a body of another name is another body.
+    pub renamed: bool,
+    /// After "the face of `Pin`", for the face a record names.
+    pub on_it: &'static str,
+    /// What was done to it, before the configuration it was done in.
+    pub done: &'static str,
+    /// What became of something no feature makes any more.
+    pub gone: &'static str,
+}
+
+pub(super) const MARKUP: Words = Words { renamed: true, on_it: " it was on", done: "marked", gone: "was deleted or replaced" };
+
 /// Why a face, edge or body that is not in the model is hidden rather than gone: the features
 /// that make it are all still in the design, and the history marker, a suppression or another
 /// configuration leaves one of them out. `None`: it is gone.
-fn hidden_why(s: &Session, features: &[u64], config: Option<&str>, what: &str) -> Option<String> {
+pub(super) fn hidden_why(s: &Session, features: &[u64], config: Option<&str>, what: &str, words: &Words) -> Option<String> {
     let doc = &s.doc;
     let mut out = None;
     for id in features.iter().filter(|id| **id != 0) {
@@ -556,7 +675,7 @@ fn hidden_why(s: &Session, features: &[u64], config: Option<&str>, what: &str) -
     if out.is_none() && config != doc.configs.active.as_deref() {
         let marked = config.map_or_else(|| "with no configuration".to_string(), |c| format!("in configuration `{c}`"));
         let now = doc.configs.active.as_deref().map_or_else(|| "none is active now".to_string(), |c| format!("`{c}` is active now"));
-        out = Some(format!("{what} was marked {marked}; {now}"));
+        out = Some(format!("{what} was {} {marked}; {now}", words.done));
     }
     out
 }
@@ -568,90 +687,127 @@ fn face_features(name: &str) -> Vec<u64> {
 
 /// Where `anchor` stands in the session's model now.
 pub(crate) fn found(s: &Session, st: &ModelState, anchor: &Anchor) -> Found {
+    stand(s, st, anchor, &MARKUP).0
+}
+
+/// Where `anchor` stands in the model `st` now, in `words`, and for a face, edge or body that is
+/// there, its body and its index on it (the one nearest the point marked, of several with the name).
+pub(super) fn stand<'a>(s: &Session, st: &'a ModelState, anchor: &Anchor, words: &Words) -> (Found, Option<(&'a ModelBody, Option<usize>)>) {
+    stand_on(s, st, anchor, words, &|_, at| at)
+}
+
+/// [`stand`], with where the point marked lies on each body now (`on`).
+pub(super) fn stand_on<'a>(
+    s: &Session,
+    st: &'a ModelState,
+    anchor: &Anchor,
+    words: &Words,
+    on: &dyn Fn(&ModelBody, Vec3) -> Vec3,
+) -> (Found, Option<(&'a ModelBody, Option<usize>)>) {
+    let hidden_or_gone = |features: &[u64], config: &Option<String>, what: &str, was: Option<[f64; 3]>| {
+        let found = match hidden_why(s, features, config.as_deref(), what, words) {
+            Some(why) => Found::Hidden { why, was },
+            None => Found::Gone { why: format!("{what} {}", words.gone), was },
+        };
+        (found, None)
+    };
     match anchor {
         Anchor::Face { body, maker, face, at, config } => {
-            let gone_or_hidden = |what: &str| {
+            let Some((b, faces)) = find_face(&s.doc, st, body, *maker, face, &|b| on(b, vec(*at)), words.renamed) else {
                 let mut features = face_features(face);
                 features.push(*maker);
-                let was = Some(*at);
-                match hidden_why(s, &features, config.as_deref(), what) {
-                    Some(why) => Found::Hidden { why, was },
-                    None => Found::Gone { why: format!("{what} was deleted or replaced"), was },
-                }
+                let what = match find_body(&s.doc, st, body, *maker, words.renamed) {
+                    Some(b) => format!("the face of `{}`{}", b.name, words.on_it),
+                    None => format!("the body `{body}` this face was on"),
+                };
+                return hidden_or_gone(&features, config, &what, Some(*at));
             };
-            let Some(b) = find_body(st, body, *maker) else { return gone_or_hidden(&format!("the body `{body}` this face was on")) };
-            let faces = faces_named(b, face);
-            if faces.is_empty() {
-                return gone_or_hidden(&format!("the face of `{}` it was on", b.name));
-            }
-            let p = vec(*at);
-            let r = reach(b);
-            let mut best: Option<(Vec3, f64)> = None;
-            for f in &faces {
-                if let Some((q, d)) = nearest_on_face(b, *f, p)
-                    && best.is_none_or(|(_, bd)| d < bd)
-                {
-                    best = Some((q, d));
-                }
-            }
-            match best {
-                Some((_, d)) if d <= r => Found::Anchored { at: Some(*at) },
-                Some((q, d)) => Found::Moved { at: point(q), was: *at, moved_by: d },
-                None => Found::Unchecked { why: format!("the face of `{}` could not be measured", b.name) },
+            let p = on(b, vec(*at));
+            let mut near: Vec<(f64, Vec3, usize)> = faces.iter().filter_map(|f| nearest_on_face(b, *f, p).map(|(q, d)| (d, q, *f))).collect();
+            near.sort_by(|a, b| a.0.total_cmp(&b.0));
+            match near.first() {
+                Some((d, ..)) if !words.renamed && !told_apart(*d, near.get(1).map(|n| n.0)) => (one_of_several(b, "face"), None),
+                Some((d, _, f)) if *d <= reach(b) => (Found::Anchored { at: Some(point(p)) }, Some((b, Some(*f)))),
+                Some((d, q, f)) => (Found::Moved { at: point(*q), was: point(p), moved_by: *d }, Some((b, Some(*f)))),
+                None => (Found::Unchecked { why: format!("the face of `{}` could not be measured", b.name) }, None),
             }
         }
         Anchor::Edge { body, maker, edge, at, config } => {
-            let gone_or_hidden = |what: &str| {
+            let Some((b, edges)) = find_edge(&s.doc, st, body, *maker, edge, &|b| on(b, vec(*at)), words.renamed) else {
                 let mut features: Vec<u64> = edge_stem(edge).split('|').flat_map(face_features).collect();
                 features.push(*maker);
-                let was = Some(*at);
-                match hidden_why(s, &features, config.as_deref(), what) {
-                    Some(why) => Found::Hidden { why, was },
-                    None => Found::Gone { why: format!("{what} was deleted or replaced"), was },
-                }
+                let what = match find_body(&s.doc, st, body, *maker, words.renamed) {
+                    Some(b) => format!("the edge of `{}`{}", b.name, words.on_it),
+                    None => format!("the body `{body}` this edge was on"),
+                };
+                return hidden_or_gone(&features, config, &what, Some(*at));
             };
-            let Some(b) = find_body(st, body, *maker) else { return gone_or_hidden(&format!("the body `{body}` this edge was on")) };
-            let p = vec(*at);
-            let edges: Vec<usize> =
-                edge_face_names(b).iter().enumerate().filter(|(_, n)| !n.is_empty() && same_edge_faces(n, edge)).map(|(i, _)| i).collect();
-            if edges.is_empty() {
-                return gone_or_hidden(&format!("the edge of `{}` it was on", b.name));
-            }
-            let nearest = edges
-                .iter()
-                .filter_map(|i| solidcraft_kernel::edge_distance(&b.body, *i, p).ok().flatten().map(|d| (d, *i)))
-                .min_by(|x, y| x.0.total_cmp(&y.0));
-            match nearest {
-                Some((d, _)) if d <= reach(b) => Found::Anchored { at: Some(*at) },
-                Some((_, i)) => match near_edge(b, i, p) {
-                    Some(q) => Found::Moved { at: point(q), was: *at, moved_by: q.dist(p) },
-                    None => Found::Unchecked { why: format!("the edge of `{}` could not be measured", b.name) },
+            let p = on(b, vec(*at));
+            let mut near: Vec<(f64, usize)> =
+                edges.iter().filter_map(|i| solidcraft_kernel::edge_distance(&b.body, *i, p).ok().flatten().map(|d| (d, *i))).collect();
+            near.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let unchecked = || (Found::Unchecked { why: format!("the edge of `{}` could not be measured", b.name) }, None);
+            match near.first() {
+                Some((d, _)) if !words.renamed && !told_apart(*d, near.get(1).map(|n| n.0)) => (one_of_several(b, "edge"), None),
+                Some((d, i)) if *d <= reach(b) => (Found::Anchored { at: Some(point(p)) }, Some((b, Some(*i)))),
+                Some((_, i)) => match near_edge(b, *i, p) {
+                    Some(q) => (Found::Moved { at: point(q), was: point(p), moved_by: q.dist(p) }, Some((b, Some(*i)))),
+                    None => unchecked(),
                 },
-                None => Found::Unchecked { why: format!("the edge of `{}` could not be measured", b.name) },
+                None => unchecked(),
             }
         }
-        Anchor::Body { body, maker, at, config } => match find_body(st, body, *maker) {
-            Some(_) => Found::Anchored { at: *at },
-            None => {
-                let what = format!("the body `{body}`");
-                match hidden_why(s, &[*maker], config.as_deref(), &what) {
-                    Some(why) => Found::Hidden { why, was: *at },
-                    None => Found::Gone { why: format!("{what} was deleted or replaced"), was: *at },
-                }
-            }
+        Anchor::Body { body, maker, at, config } => match find_body(&s.doc, st, body, *maker, words.renamed) {
+            Some(b) => (Found::Anchored { at: *at }, Some((b, None))),
+            None => hidden_or_gone(&[*maker], config, &format!("the body `{body}`"), *at),
         },
         Anchor::Feature { feature, name, at } => match s.doc.features.iter().find(|f| f.id == *feature) {
-            Some(_) => Found::Anchored { at: *at },
-            None => Found::Gone { why: format!("the feature `{name}` was deleted"), was: *at },
+            Some(_) => (Found::Anchored { at: *at }, None),
+            None => {
+                let name = s.doc.deleted_feature_names.get(feature).unwrap_or(name);
+                (Found::Gone { why: format!("the feature `{name}` was deleted"), was: *at }, None)
+            }
         },
         Anchor::Occurrence { path, name, at } => match occurrence_name(s, path) {
-            Some(_) => Found::Anchored { at: *at },
-            None => Found::Gone { why: format!("the component `{name}` was removed from the assembly"), was: *at },
+            Some(_) => (Found::Anchored { at: *at }, None),
+            None => (Found::Gone { why: format!("the component `{name}` was removed from the assembly"), was: *at }, None),
         },
-        Anchor::Point { at } => Found::Anchored { at: Some(*at) },
-        Anchor::View {} => Found::Anchored { at: None },
-        Anchor::Unanchored { why, .. } => Found::Gone { why: why.clone(), was: None },
+        Anchor::Point { at } => (Found::Anchored { at: Some(*at) }, None),
+        Anchor::View {} => (Found::Anchored { at: None }, None),
+        Anchor::Unanchored { why, .. } => (Found::Gone { why: why.clone(), was: None }, None),
     }
+}
+
+/// Whether the nearest of several faces or edges of one name, `d` from the point marked, is surely
+/// the one marked: the `next` is at least twice as far, and does not meet it at the point.
+pub(super) fn told_apart(d: f64, next: Option<f64>) -> bool {
+    next.is_none_or(|next| next > 1e-6 && 2.0 * d <= next)
+}
+
+/// `b` has several of `what` with the name marked, and which of them was can't be told.
+fn one_of_several(b: &ModelBody, what: &str) -> Found {
+    Found::Gone { why: format!("`{}` has more than one {what} of that name now, and which one was measured can't be told", b.name), was: None }
+}
+
+/// `anchor` under the name its feature or component has now (a deleted feature: its last one),
+/// not the one it had when it was marked.
+fn named_now(s: &Session, anchor: &Anchor) -> Anchor {
+    let mut now = anchor.clone();
+    match &mut now {
+        Anchor::Feature { feature, name, .. } => {
+            let live = s.doc.feature(*feature).map(|f| &f.name);
+            if let Some(last) = live.or_else(|| s.doc.deleted_feature_names.get(feature)) {
+                name.clone_from(last);
+            }
+        }
+        Anchor::Occurrence { path, name, .. } => {
+            if let Some(current) = occurrence_name(s, path) {
+                *name = current;
+            }
+        }
+        _ => {}
+    }
+    now
 }
 
 /// One markup as `markup.list` gives it.
@@ -668,7 +824,7 @@ fn row(s: &Session, st: &ModelState, m: &Markup) -> Value {
         "status": m.status.word(),
         "note": m.note(),
         "thread": thread,
-        "anchor": serde_json::to_value(&m.anchor).unwrap_or(Value::Null),
+        "anchor": serde_json::to_value(named_now(s, &m.anchor)).unwrap_or(Value::Null),
         "found": found(s, st, &m.anchor).to_value(),
         "images": images,
         "by": m.by,
