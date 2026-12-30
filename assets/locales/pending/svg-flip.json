@@ -1,0 +1,50 @@
+{
+  "en": {
+    "ui.insert_drawing.flip_horizontal": "Flip horizontal",
+    "ui.insert_drawing.flip_horizontal_tip": "Mirror the SVG from left to right about the anchor before turning.",
+    "ui.insert_drawing.flip_vertical": "Flip vertical",
+    "ui.insert_drawing.flip_vertical_tip": "Mirror the SVG from top to bottom about the anchor before turning."
+  },
+  "ar": {
+    "ui.insert_drawing.flip_horizontal": "عكس أفقي",
+    "ui.insert_drawing.flip_horizontal_tip": "يعكس رسم SVG من اليسار إلى اليمين حول نقطة التثبيت قبل التدوير.",
+    "ui.insert_drawing.flip_vertical": "عكس عمودي",
+    "ui.insert_drawing.flip_vertical_tip": "يعكس رسم SVG من الأعلى إلى الأسفل حول نقطة التثبيت قبل التدوير."
+  },
+  "de": {
+    "ui.insert_drawing.flip_horizontal": "Horizontal spiegeln",
+    "ui.insert_drawing.flip_horizontal_tip": "Spiegelt die SVG-Zeichnung vor dem Drehen von links nach rechts am Ankerpunkt.",
+    "ui.insert_drawing.flip_vertical": "Vertikal spiegeln",
+    "ui.insert_drawing.flip_vertical_tip": "Spiegelt die SVG-Zeichnung vor dem Drehen von oben nach unten am Ankerpunkt."
+  },
+  "he": {
+    "ui.insert_drawing.flip_horizontal": "היפוך אופקי",
+    "ui.insert_drawing.flip_horizontal_tip": "משקף את ה-SVG משמאל לימין סביב נקודת העיגון לפני הסיבוב.",
+    "ui.insert_drawing.flip_vertical": "היפוך אנכי",
+    "ui.insert_drawing.flip_vertical_tip": "משקף את ה-SVG מלמעלה למטה סביב נקודת העיגון לפני הסיבוב."
+  },
+  "ja": {
+    "ui.insert_drawing.flip_horizontal": "左右反転",
+    "ui.insert_drawing.flip_horizontal_tip": "回転の前に、基準点を軸にして SVG を左右に反転します。",
+    "ui.insert_drawing.flip_vertical": "上下反転",
+    "ui.insert_drawing.flip_vertical_tip": "回転の前に、基準点を軸にして SVG を上下に反転します。"
+  },
+  "ko": {
+    "ui.insert_drawing.flip_horizontal": "가로 뒤집기",
+    "ui.insert_drawing.flip_horizontal_tip": "회전하기 전에 기준점을 중심으로 SVG를 좌우로 반전합니다.",
+    "ui.insert_drawing.flip_vertical": "세로 뒤집기",
+    "ui.insert_drawing.flip_vertical_tip": "회전하기 전에 기준점을 중심으로 SVG를 상하로 반전합니다."
+  },
+  "vi": {
+    "ui.insert_drawing.flip_horizontal": "Lật ngang",
+    "ui.insert_drawing.flip_horizontal_tip": "Lật gương SVG từ trái sang phải quanh điểm neo trước khi xoay.",
+    "ui.insert_drawing.flip_vertical": "Lật dọc",
+    "ui.insert_drawing.flip_vertical_tip": "Lật gương SVG từ trên xuống dưới quanh điểm neo trước khi xoay."
+  },
+  "zh": {
+    "ui.insert_drawing.flip_horizontal": "水平翻转",
+    "ui.insert_drawing.flip_horizontal_tip": "在旋转前绕锚点左右镜像 SVG。",
+    "ui.insert_drawing.flip_vertical": "垂直翻转",
+    "ui.insert_drawing.flip_vertical_tip": "在旋转前绕锚点上下镜像 SVG。"
+  }
+}
