@@ -247,13 +247,16 @@ fn a_reply_names_the_previous_file_only_when_the_save_kept_one() {
     run(&mut s, "solid.box", json!({"length": 10, "width": 20, "height": 5}));
     let mut file: Value = serde_json::from_str(&s.doc.to_json()).unwrap_or_default();
     file["format"] = json!(solidcraft_doc::format::format_string(solidcraft_doc::format::FORMAT + 1));
-    file["features"][0]["draft_v2"] = json!({"angle": 3.0});
+    let unread = json!({"name": "future", "expression": {"kind": "table"}});
+    match file["params"].as_array_mut() {
+        Some(params) => params.push(unread),
+        None => file["params"] = json!([unread]),
+    }
     let newer = dir.join("newer.json");
     std::fs::write(&newer, file.to_string()).unwrap_or_else(|e| panic!("{e}"));
     run(&mut s, "doc.open", json!({"path": newer}));
-    // The newer field goes with its feature, so no save can keep it.
-    let feature = s.doc.features[0].name.clone();
-    run(&mut s, "timeline.delete", json!({"feature": feature}));
+    // A parameter made here takes the unread one's name, so no save can keep that one.
+    run(&mut s, "parameters.add", json!({"name": "future", "expression": "5"}));
     let copy = dir.join("copy.json");
     let backup = solidcraft_io::backup_path(&copy);
     let first = run(&mut s, "file.save_as", json!({"path": copy}));
