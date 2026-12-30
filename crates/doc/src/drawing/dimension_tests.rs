@@ -1323,6 +1323,39 @@ fn a_point_on_an_edge_finds_it_on_a_placed_body() {
     }
 }
 
+/// An edge that is only nearly round has no centre to pick (#42580). The rod's rim is an ellipse
+/// with half axes 10 and 10.012, in quarters. The circle through a quarter's ends and middle leaves
+/// it by 0.001 halfway between them, and a centre is read only to a hundred-thousandth of the part's
+/// size, 0.0003 here. By its index and by a point on it, it is no circle. The same rod with one
+/// radius, 10, has a centre at every quarter.
+#[test]
+fn a_nearly_round_edge_has_no_centre_to_pick() {
+    for (across, round) in [(10.012, false), (10.0, true)] {
+        let corner = |x: f64, y: f64| Vec2::new(x * 10.0, y * across);
+        let turn = [(1.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (0.0, -1.0), (1.0, 0.0)].map(|(x, y)| corner(x, y));
+        let quarter = |k: usize| Seg2::Conic { a: turn[k], apex: turn[k] + turn[k + 1], b: turn[k + 1], w: 0.5f64.sqrt() };
+        let outer = cad_values::Loop2 { segs: (0..4).map(quarter).collect() };
+        let rod = solidcraft_kernel::extrude(&Plane::XY, &[cad_values::Region2 { outer, holes: vec![] }], 0.0, 8.0).unwrap().pop().unwrap();
+        let b = ModelBody::new(BODY.into(), rod, FEATURE);
+        let (doc, _, _) = dimension_cylinder(false, crate::IDENTITY);
+        let mut doc = doc;
+        doc.body_offsets.clear();
+        let model = Model::showing(&doc, Arc::new(crate::ModelState::default().with_bodies(vec![b.clone()])));
+        let mut rims = 0;
+        for index in 0..b.body.edge_count() {
+            let curve = b.body.edge_curve(index).unwrap();
+            let [t0, t1] = curve.interval();
+            let at = curve.point(t0 + (t1 - t0) * 0.37).unwrap();
+            let rim = curve.point(t0).unwrap().z == curve.point(t1).unwrap().z;
+            rims += usize::from(rim);
+            for pick in [EdgePick::Index { body: BODY.into(), index }, EdgePick::Point(at)] {
+                assert_eq!(doc.edge_is_round(&model, &pick, &[]), rim && round, "{across}, edge {index}");
+            }
+        }
+        assert!(rims >= 2, "{across}: {rims} rims");
+    }
+}
+
 /// A cylinder's two end discs, each written as a radius revolved about the axis with the disc's own
 /// plane as its net, are flat faces (#36626). The ends of a cylinder of radius 5 from z 0 to z 8 have
 /// their middles on the axis there, and face out of the material: down at z 0 and up at z 8,

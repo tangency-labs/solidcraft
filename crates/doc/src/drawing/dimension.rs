@@ -5487,17 +5487,6 @@ fn runs_on(body: &solidcraft_kernel::Body, edges: &[usize], circle: &EdgeCircle,
     }
 }
 
-/// Points of edge `edge` of `body` on its exact curve, [`ROUND_STEPS`] even steps of its parameter
-/// from end to end; none for an edge without a curve.
-fn curve_points(body: &solidcraft_kernel::Body, edge: usize) -> Vec<Vec3> {
-    let Some(curve) = body.edge_curve(edge) else { return Vec::new() };
-    let [t0, t1] = curve.interval();
-    (0..=ROUND_STEPS).filter_map(|k| curve.point(t0 + (t1 - t0) * f64::from(k) / f64::from(ROUND_STEPS))).collect()
-}
-
-/// The steps [`curve_points`] takes along an edge to tell whether it is round.
-const ROUND_STEPS: u32 = 32;
-
 /// One command's picks on the bodies placed through one occurrence path. Each body's place is
 /// worked out once, and only the body picked has its edge names worked out.
 struct Picker<'a> {
@@ -5689,13 +5678,11 @@ impl<'a> Picker<'a> {
         }
     }
 
-    /// Body `body`'s edge `edge` is a circle or an arc: read from the exact curve ([`edge_circle`])
-    /// when it is one, else from points on that curve (for a spline-held circle such as where a
-    /// countersink meets its bore, #22308).
+    /// Body `body`'s edge `edge` is a circle or an arc, read from the exact curve ([`edge_circle`]) as
+    /// its centre is ([`Lookup::centre`]): a circle held as a spline too, such as where a countersink
+    /// meets its bore (#22308).
     fn round(&mut self, body: usize, edge: usize) -> Result<()> {
-        let placed = self.placed(body).is_some();
-        let b = self.state.bodies.get(body).map(|b| &b.body);
-        let round = b.is_some_and(|b| edge_circle(b, edge).is_some() || (placed && as_circle(&curve_points(b, edge)).is_some()));
+        let round = self.state.bodies.get(body).is_some_and(|b| edge_circle(&b.body, edge).is_some());
         require(round, || format!("edge {edge} isn't a circle or an arc: a centre is a circle's or an arc's"))
     }
 
@@ -5786,7 +5773,7 @@ fn as_line(pts: &[Vec3]) -> Option<(Vec3, Vec3)> {
 }
 
 /// A polyline on a circle: (centre, unit normal, radius). Fitted to a drawing view's projected
-/// polyline, which has no edge curve, and to points of an edge's own curve ([`curve_points`]).
+/// polyline, which has no edge curve.
 fn as_circle(pts: &[Vec3]) -> Option<(Vec3, Vec3, f64)> {
     let n = pts.len();
     if n < 4 {
