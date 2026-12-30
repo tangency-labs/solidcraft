@@ -1,0 +1,29 @@
+{
+  "en": {
+    "cmd.markup_from_clash": "Mark a Clash"
+  },
+  "ar": {
+    "cmd.markup_from_clash": "وضع علامة على تداخل"
+  },
+  "de": {
+    "cmd.markup_from_clash": "Kollision markieren"
+  },
+  "fr": {
+    "cmd.markup_from_clash": "Marquer une interférence"
+  },
+  "he": {
+    "cmd.markup_from_clash": "סימון התנגשות"
+  },
+  "ja": {
+    "cmd.markup_from_clash": "干渉にマークを付ける"
+  },
+  "ko": {
+    "cmd.markup_from_clash": "간섭 표시"
+  },
+  "vi": {
+    "cmd.markup_from_clash": "Đánh dấu va chạm"
+  },
+  "zh": {
+    "cmd.markup_from_clash": "标记干涉"
+  }
+}

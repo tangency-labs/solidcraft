@@ -24,6 +24,7 @@ use solidcraft_kernel::api::record::Vec3;
 
 use super::CommandSpec;
 use crate::params::{bad, str_, vec3};
+use crate::schema::clash_review::ClashMarkupParams;
 use crate::schema::markups::{
     MarkupAddParams, MarkupChanged, MarkupCloseParams, MarkupDeleteParams, MarkupDeleted, MarkupEditParams, MarkupImageParams, MarkupList,
     MarkupListParams, MarkupMade, MarkupReopenParams, MarkupReplyParams,
@@ -33,6 +34,7 @@ use crate::{Result, Session};
 
 const LIST: TypedContract<MarkupListParams> = TypedContract::new();
 const ADD: TypedContract<MarkupAddParams> = TypedContract::new();
+const FROM_CLASH: TypedContract<ClashMarkupParams> = TypedContract::new();
 const EDIT: TypedContract<MarkupEditParams> = TypedContract::new();
 const REPLY: TypedContract<MarkupReplyParams> = TypedContract::new();
 const IMAGE: TypedContract<MarkupImageParams> = TypedContract::new();
@@ -79,6 +81,12 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<MarkupChanged>)
         .doc_only()
         .params("markup: id or guid; file?: a PNG or JPEG path (+ name?) | remove?: a picture's entry; by?; set? → markup, status, image?"),
+    CommandSpec::new("markup.from_clash", "Mark a Clash", crate::checked!("markup.from_clash", markup_from_clash))
+        .icon("text")
+        .contract(&FROM_CLASH)
+        .output(output_schema_for::<MarkupMade>)
+        .noundo()
+        .params("finding: the whole review.markup object from inspect.clearance with review: true; text?: a comment; view?, by?, set?: as markup.add → markup, guid, set, anchor, found. Checks that pair again and opens a discussion at its current overlap centre or first exact gap point. Leaves the decision and design history alone"),
     CommandSpec::new("markup.resolve", "Resolve Markup", crate::checked!("markup.resolve", markup_resolve))
         .icon("finish")
         .contract(&CLOSE)
@@ -931,6 +939,58 @@ fn markup_reply(s: &mut Session, p: &Value) -> Result<Value> {
         say(m, &by, &text, at)?;
         Ok(Value::Null)
     })
+}
+
+fn markup_from_clash(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "markup.from_clash";
+    let args: ClashMarkupParams = crate::schema::read(CMD, p)?;
+    let path = set_path(s, p, CMD)?;
+    let by = who(p, CMD)?;
+    let view = view_of(p, CMD)?;
+    let (at, mut text) = super::clash_review::for_markup(s, &args.finding, CMD)?;
+    if let Some(comment) = args.text {
+        set::check_text(&comment, set::MAX_NOTE).map_err(|e| bad(CMD, e))?;
+        text.push_str("\n\n");
+        text.push_str(&comment);
+    }
+    set::check_text(&text, set::MAX_NOTE).map_err(|e| bad(CMD, e))?;
+    // The overlap centre can be inside both bodies. Never snap to a nearby face or the
+    // current selection. The thread records the two placements at the time of the check.
+    let anchor = Anchor::Point { at };
+    let st = s.world_state()?;
+    let location = found(s, &st, &anchor).to_value();
+    let encoded = serde_json::to_value(&anchor).map_err(|e| bad(CMD, e.to_string()))?;
+    let guid = new_guid();
+    let made = now();
+    let id = set::update(&path, |the_set| {
+        if the_set.markups.len() >= set::MAX_MARKUPS {
+            return Err(format!("a set holds at most {} markups", set::MAX_MARKUPS));
+        }
+        let id = the_set.next_id;
+        let next = id.checked_add(1).ok_or("the set has no numbers left")?;
+        // A cancellation can arrive while waiting for the set lock. Once the write wins,
+        // keep its reply so that a late Cancel cannot prompt a duplicate discussion.
+        if super::caller_cancelled() || solidcraft_kernel::watch::current().is_some_and(|watch| !watch.begin_commit()) {
+            return Err("the clash check was stopped before the markup could be saved".into());
+        }
+        the_set.next_id = next;
+        the_set.markups.push(Markup {
+            id,
+            guid: guid.clone(),
+            status: Status::Open,
+            thread: vec![Message { by: by.clone(), at: made, text }],
+            anchor: anchor.clone(),
+            view,
+            images: Vec::new(),
+            by,
+            made,
+            changed: made,
+            outcome: None,
+        });
+        Ok(id)
+    })
+    .map_err(|e| bad(CMD, e))?;
+    Ok(json!({"markup": id, "guid": guid, "set": path, "anchor": encoded, "found": location}))
 }
 
 fn close(s: &mut Session, p: &Value, cmd: &str, to: Status) -> Result<Value> {

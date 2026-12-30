@@ -3474,3 +3474,202 @@ fn two_cylinders_side_by_side_report_the_gap_between_them() {
         assert!((f(&c["near"][0]["distance_mm"]) - gap).abs() < 1e-6, "gap {gap}: {c}");
     }
 }
+
+fn markup_folder(tag: &str) -> std::path::PathBuf {
+    let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let dir = solidcraft_io::vfs::temp_dir().join(format!("solidcraft-clash-markup-{tag}-{}-{n}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn a_clash_markup_opens_at_the_current_center_without_deciding_or_editing_the_design() {
+    let dir = markup_folder("center");
+    let path = dir.join("plate.sc");
+    let mut s = clash_on_a_plate();
+    set(&mut s, "Clash", "Plate", "accepted", "press fit");
+    save_check(&mut s);
+    let old = reviewed(&mut s)["intended"][0]["review"]["markup"].clone();
+    slide(&mut s, "Clash", [-5.0, 0.0, 0.0]);
+    run(&mut s, "file.save", json!({"path": path}));
+    let before = std::fs::read(&path).unwrap();
+    let report = reviewed(&mut s);
+    let row = &report["intended"][0];
+    assert!((f(&row["volume_mm3"]) - 500.0).abs() < 1e-6);
+    assert!((f(&row["review"]["moved_mm"]) - 5.0).abs() < 1e-6);
+    let finding = &row["review"]["markup"];
+    assert!(finding.is_object() && old.is_object(), "{report}");
+    assert_ne!(finding, &old);
+    assert!(s.execute("markup.from_clash", &json!({"finding": old})).is_err());
+    assert!(!dir.join("plate.sc.markups.json").exists());
+
+    let (doc, undo, redo) = (s.doc.clone(), s.undo.len(), s.redo.len());
+    let p = json!({"finding": finding, "text": "Check the fit.", "by": "Reviewer"});
+    let made = run(&mut s, "markup.from_clash", p);
+    assert_eq!(made["anchor"]["kind"], "point");
+    for (i, want) in [50.0, 35.0, 7.5].into_iter().enumerate() {
+        assert!((f(&made["found"]["at"][i]) - want).abs() < 1e-6, "{made}");
+    }
+    assert_eq!(s.doc, doc);
+    assert_eq!((s.undo.len(), s.redo.len()), (undo, redo));
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert_eq!(steady(reviewed(&mut s)), steady(report));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(state(&reviewed(&mut s), "Clash", "Plate"), "accepted");
+
+    let mut reopened = Session::default();
+    run(&mut reopened, "doc.open", json!({"path": path}));
+    let list = run(&mut reopened, "markup.list", json!({}));
+    let m = &list["markups"][0];
+    assert_eq!(m["guid"], made["guid"]);
+    assert_eq!(m["found"], made["found"]);
+    assert_eq!(m["by"], "Reviewer");
+    assert_eq!(m["status"], "open");
+    let note = m["note"].as_str().unwrap();
+    for word in ["Plate", "Clash", "Overlap", "mm³", "Changed", "accepted", "press fit", "Previous overlap", "Moved by", "Check the fit."] {
+        assert!(note.contains(word), "{note}");
+    }
+    assert_eq!(reopened.doc.assembly, doc.assembly);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_gap_markup_uses_the_checked_endpoints_and_session_reason_without_saving_it() {
+    let dir = markup_folder("gap");
+    let path = dir.join("gap.markups.json");
+    let mut s = clash_on_a_plate();
+    slide(&mut s, "Clash", [10.25, 0.0, 0.0]);
+    let near = reviewed(&mut s)["near"][0].clone();
+    assert!((f(&near["distance_mm"]) - 0.25).abs() < 1e-6, "{near}");
+    let finding = &near["review"]["markup"];
+    let mark = run(&mut s, "markup.from_clash", json!({"finding": finding, "set": path}));
+    assert_eq!(mark["anchor"]["at"], near["from"]);
+    run(&mut s, "inspect.interference", json!({"exclude_pairs": [["Clash", "Plate", "allow this gap"]]}));
+    let now = reviewed(&mut s)["intended"][0]["review"]["markup"].clone();
+    assert!(s.execute("markup.from_clash", &json!({"finding": finding, "set": path})).is_err());
+    let again = run(&mut s, "markup.from_clash", json!({"finding": now, "set": path}));
+    assert_eq!(again["anchor"]["at"], near["from"]);
+    let list = run(&mut s, "markup.list", json!({"set": path}));
+    let note = list["markups"][1]["note"].as_str().unwrap();
+    assert!(note.contains("Gap") && note.contains(" to ") && note.contains("0.5 mm"), "{note}");
+    assert!(note.contains("allow this gap") && note.contains("Saved decision: none"), "{note}");
+    assert!(s.doc.assembly.clash_review.is_empty());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_markup_cannot_follow_a_deleted_copy_by_name_or_a_stale_decision() {
+    let dir = markup_folder("copies");
+    let path = dir.join("copies.markups.json");
+    let mut s = Session::default();
+    let first = run(&mut s, "component.create", json!({"name": "K"}))["occurrence"].as_u64().unwrap();
+    cube(&mut s, "KB", 10.0, [0.0, 0.0, 5.0]);
+    let second = run(&mut s, "occurrence.copy", json!({"occurrence": first}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 10, "corner": [0, 0, 0], "operation": "new", "body_name": "Plate"}));
+    // Coincident copies share the name of their source, the feature and the measurement.
+    let check = |s: &mut Session| reviewed_with(s, json!({"pairs": [["KB", "Plate"]]}))["overlaps"][0]["review"]["markup"].clone();
+    let old = check(&mut s);
+    assert!(old.is_object());
+    run(&mut s, "selection.delete", json!({"occurrences": [first]}));
+    let current = check(&mut s);
+    assert!(current.is_object());
+    assert_ne!(old, current);
+    assert!(s.execute("markup.from_clash", &json!({"finding": old, "set": path})).is_err());
+    set(&mut s, "KB", "Plate", "to_fix", "too deep");
+    assert!(s.execute("markup.from_clash", &json!({"finding": current, "set": path})).is_err());
+    assert!(!path.exists());
+    let current = check(&mut s);
+    run(&mut s, "markup.from_clash", json!({"finding": current, "set": path}));
+    let list = run(&mut s, "markup.list", json!({"set": path}));
+    let note = list["markups"][0]["note"].as_str().unwrap();
+    assert!(note.contains(&format!("occurrence [{second}]")) && note.contains("too deep"), "{note}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_renamed_clash_needs_a_current_row_and_a_fixed_one_has_no_pin() {
+    let dir = markup_folder("rename");
+    let path = dir.join("rename.markups.json");
+    let mut s = clash_on_a_plate();
+    save_check(&mut s);
+    let old = reviewed(&mut s)["overlaps"][0]["review"]["markup"].clone();
+    run(&mut s, "body.rename", json!({"body": "Clash", "name": "Pin"}));
+    assert!(s.execute("markup.from_clash", &json!({"finding": old, "set": path})).is_err());
+    let new = reviewed(&mut s)["overlaps"][0]["review"]["markup"].clone();
+    run(&mut s, "timeline.suppress", json!({"feature": "ClashBox", "suppressed": true}));
+    let hidden = reviewed(&mut s);
+    let missing = &hidden["review"]["not_checked"][0];
+    assert!(missing.is_object() && missing.get("markup").is_none(), "{hidden}");
+    assert!(s.execute("markup.from_clash", &json!({"finding": new, "set": path})).is_err());
+    run(&mut s, "timeline.suppress", json!({"feature": "ClashBox", "suppressed": false}));
+    let new = reviewed(&mut s)["overlaps"][0]["review"]["markup"].clone();
+    run(&mut s, "markup.from_clash", json!({"finding": new, "set": path}));
+    let bytes = std::fs::read(&path).unwrap();
+    run(&mut s, "timeline.delete", json!({"feature": "ClashBox"}));
+    let report = reviewed(&mut s);
+    let fixed = &report["review"]["fixed"][0];
+    assert_eq!(fixed["gone"], json!(["Pin"]));
+    assert!(fixed.get("markup").is_none());
+    for stale in [&new, fixed, &fixed["was"]] {
+        assert!(s.execute("markup.from_clash", &json!({"finding": stale, "set": path})).is_err());
+    }
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn partial_clearance_reports_offer_no_markup_until_the_pair_is_checked_on_its_own() {
+    let mut s = clash_on_a_plate();
+    insert_two_mesh_cubes(&mut s, "partial-review");
+    let partial = reviewed(&mut s);
+    assert_eq!(partial["unchecked_count"], 2);
+    let row = &partial["overlaps"][0]["review"];
+    assert!(row.is_object() && row.get("markup").is_none(), "{partial}");
+    let alone = reviewed_with(&mut s, json!({"pairs": [["Clash", "Plate"]]}));
+    assert!(alone["overlaps"][0]["review"]["markup"].is_object(), "{alone}");
+}
+
+#[test]
+fn stopped_or_invalid_clash_markups_leave_the_entire_set_alone() {
+    let dir = markup_folder("stop");
+    let path = dir.join("test.markups.json");
+    let mut s = clash_on_a_plate();
+    run(&mut s, "markup.add", json!({"set": path, "body": "Plate", "text": "Keep this."}));
+    let bytes = std::fs::read(&path).unwrap();
+    let report = reviewed(&mut s);
+    let finding = &report["overlaps"][0]["review"]["markup"];
+    assert!(finding.is_object(), "{report}");
+    let p = json!({"set": path, "finding": finding});
+    let progress = std::sync::Arc::new(solidcraft_doc::progress::Progress::default());
+    progress.cancel();
+    assert!(solidcraft_doc::progress::watch(progress, || s.execute("markup.from_clash", &p)).is_err());
+    // A check can finish and still lose the race with Cancel while waiting for the lock.
+    struct CancelAtCommit;
+    impl solidcraft_kernel::watch::Watch for CancelAtCommit {
+        fn cancelled(&self) -> bool {
+            false
+        }
+        fn begin_commit(&self) -> bool {
+            false
+        }
+        fn progress(&self, _: &'static str, _: usize, _: usize) {}
+    }
+    let stopped = solidcraft_kernel::watch::watching(std::sync::Arc::new(CancelAtCommit), || s.execute("markup.from_clash", &p));
+    assert!(stopped.unwrap_err().to_string().contains("stopped before the markup"));
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    let mut tampered = p.clone();
+    tampered["finding"]["check"]["min_volume"] = json!(0.125);
+    let too_long = "x".repeat(solidcraft_io::markups::MAX_NOTE);
+    for bad in [tampered, json!({"set": path, "finding": finding, "at": [0, 0, 0]}), json!({"set": path, "finding": finding, "text": too_long})] {
+        assert!(s.execute("markup.from_clash", &bad).is_err());
+    }
+    let coarse = reviewed_with(&mut s, json!({"min_volume": 600, "clearance": 0.5}));
+    assert!(coarse["near"][0]["review"].is_object() && coarse["near"][0]["review"].get("markup").is_none(), "{coarse}");
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    // Failing to read the set under the lock cannot replace it with a new set either.
+    std::fs::write(&path, b"incomplete").unwrap();
+    assert!(s.execute("markup.from_clash", &p).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), b"incomplete");
+    let _ = std::fs::remove_dir_all(dir);
+}

@@ -48,6 +48,7 @@ A body renamed since is found again by the feature that made it, and a face or a
 |---|---|
 | `markup.list` | the set, each markup with its thread, anchor, `found`, view, pictures and outcome; `status` keeps one status |
 | `markup.add` | a new open markup with its note (`text`), on what the call names |
+| `markup.from_clash` | opens a discussion at the measured location of a current overlap or gap |
 | `markup.edit` | changes the note (its maker only), pins it again, or changes its view |
 | `markup.reply` | adds a message to the thread |
 | `markup.image` | attaches a picture from a PNG or JPEG `file` (its bytes go in the design) or takes one off (`remove`) |
@@ -63,6 +64,30 @@ A markup is named by its number or its guid (`markup`). `by` says who writes; wi
   {"command": "markup.resolve", "params": {"markup": 3, "reason": "Wall now 4 mm"}}
 ]}
 ```
+
+### Discuss a clash from a script or MCP
+
+Run `inspect.clearance` with `review: true`. Choose a row in `overlaps`, `near` or
+`intended` and pass its entire `review.markup` object as `finding` to
+`markup.from_clash`. You can add a comment in `text` and supply `by`, `view` or
+`set` as for `markup.add`. The command returns the new markup number, guid, set,
+anchor and location. Use `markup.list` to read the note.
+
+The command checks the two placements again with the same limits. If a body was
+renamed, moved or replaced, or the decision changed, run the review again and
+select the current row. A fixed or unchecked pair has no pin. If the check was
+incomplete, check just the two bodies with `pairs`. Each body must have an
+identifiable feature and a measured placement. An approximate mesh distance
+or a small overlap counted as contact supplies no exact gap points.
+
+For example, slide a 10 mm cube 5 mm along a plate while it still shares 500 mm³
+with the plate. If the overlap centre moves from (55, 35, 7.5) to (50, 35, 7.5) mm,
+the pin opens at (50, 35, 7.5) mm. For an exact gap it opens at `from` on the first
+body and the note records both endpoints. The pin stays at that point in space
+after later edits. The note records the two placements, measurement, change and
+saved decision. A reason given only for this session is identified separately.
+The command writes only the markup set. It neither saves a check nor creates an
+Undo step.
 
 ## In the window
 

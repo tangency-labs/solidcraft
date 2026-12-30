@@ -18,7 +18,7 @@ use solidcraft_doc::motion::{ContactSide, IntendedContact};
 use solidcraft_doc::{Document, ModelState};
 
 use super::CommandSpec;
-use super::clearance::{Checked, PairAnswer, clearance_worker_limit};
+use super::clearance::{Checked, MeasuredPair, Measurement, PairAnswer, clearance_worker_limit};
 use super::intended_contacts::{saved_pair, side_info, sides};
 use super::interference::{Decided, Declared};
 use crate::params::{bad, bool_, finite, num, str_};
@@ -30,6 +30,9 @@ use crate::schema::clearance::{Clearance, MAX_CLEARANCE, REVIEW_MESSAGE};
 use crate::schema::intended_contacts::MAX_REASON;
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session};
+
+mod markup;
+pub(super) use markup::for_markup;
 
 const SET_CONTRACT: TypedContract<ClashReviewSetParams> = TypedContract::new();
 const SAVE_CHECK_CONTRACT: TypedContract<ClashReviewSaveCheckParams> = TypedContract::new();
@@ -320,6 +323,8 @@ impl From<Decided<'_>> for Kept {
 struct FoundPair {
     /// The two bodies as the check names them.
     names: (String, String),
+    /// In the order of `names`, even when the saved finding is in the other order.
+    measurement: Option<Measurement>,
     /// How they meet now, the bodies in the order of the saved finding when there is one.
     now: SavedFinding,
     /// Its place in the saved findings, when it has one.
@@ -411,7 +416,7 @@ fn compare(s: &Session, p: &Value, cmd: &str) -> Result<Compared> {
     // Each body's volume, shape and place once, in parallel: placed copies share their part's.
     let used: Vec<usize> = {
         let mut seen = HashSet::new();
-        found.iter().flat_map(|(a, b, _)| [a, b]).filter_map(|n| bodies.by_name.get(n.as_str()).copied()).filter(|i| seen.insert(*i)).collect()
+        found.iter().flat_map(|p| [&p.a, &p.b]).filter_map(|n| bodies.by_name.get(n.as_str()).copied()).filter(|i| seen.insert(*i)).collect()
     };
     let threads = clearance_worker_limit(used.len(), solidcraft_kernel::available_memory_bytes());
     let measured = solidcraft_kernel::map_with_local_pools(&used, threads, |&i| Ok(bodies.seen(i)));
@@ -428,7 +433,7 @@ fn compare(s: &Session, p: &Value, cmd: &str) -> Result<Compared> {
 
     let mut was_found = HashSet::new();
     let mut pairs = Vec::with_capacity(found.len());
-    for (a, b, value) in found {
+    for MeasuredPair { a, b, value, measurement } in found {
         let (Some(&i), Some(&j)) = (bodies.by_name.get(a.as_str()), bodies.by_name.get(b.as_str())) else { continue };
         let (Some(first), Some(second)) = (seen.get(&i).cloned(), seen.get(&j).cloned()) else { continue };
         let mut now = SavedFinding {
@@ -450,7 +455,7 @@ fn compare(s: &Session, p: &Value, cmd: &str) -> Result<Compared> {
         let decision = decided.decided(&saved.sides_now(&bodies, i), &saved.sides_now(&bodies, j)).map(Kept::from);
         let was = at.and_then(|k| saved.list.get(k));
         let Some(state) = review(decision.as_ref().map(|d| d.state), was, Answer::Found(&now), &check) else { continue };
-        pairs.push(FoundPair { names: (a, b), now, saved: at, decision, state });
+        pairs.push(FoundPair { names: (a, b), measurement, now, saved: at, decision, state });
     }
 
     let mut absent = Vec::new();
@@ -543,6 +548,7 @@ fn pair_review(f: &FoundPair, was: Option<&SavedFinding>) -> PairReview {
         change: change.map(|c| if c.moved.is_some() { ClashChange::Moved } else { ClashChange::Value }),
         was: change.and(was).map(|w| w.value.into()),
         moved_mm: change.and_then(|c| c.moved),
+        markup: None,
     }
 }
 
@@ -553,9 +559,12 @@ pub(super) fn reviewed(s: &Session, p: &Value, cmd: &str) -> Result<Clearance> {
     let kept = &s.doc.assembly.clash_review;
     let counts = compared.counts();
     let mut states: HashMap<(&str, &str), PairReview> = HashMap::new();
+    let places = markup::Places::new(&compared);
     for f in &compared.found {
         let was = f.saved.and_then(|k| kept.findings.get(k));
-        states.insert((f.names.0.as_str(), f.names.1.as_str()), pair_review(f, was));
+        let mut row = pair_review(f, was);
+        row.markup = places.reference(f, &row);
+        states.insert((f.names.0.as_str(), f.names.1.as_str()), row);
     }
     let mut fixed = Vec::new();
     let mut not_checked = Vec::new();

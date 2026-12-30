@@ -110,7 +110,8 @@ pub struct ClearanceParams {
     /// (`assembly.clash_review.save_check`): new, changed, open, to fix or accepted, and lists the
     /// saved findings that are fixed or could not be checked. `clearance`, `min_volume`,
     /// `tolerance`, `skip_within`, `envelopes` and `ignore_thread_engagement` are then the saved
-    /// check's where they are left out. Only reads. Default false.
+    /// check's where they are left out. Pass a current row's `review.markup` to
+    /// `markup.from_clash` as `finding` to discuss it. Only reads. Default false.
     #[serde(default, deserialize_with = "review_key")]
     pub review: Option<bool>,
 }
@@ -191,7 +192,8 @@ up_to!(nearest, nearest_schema, "nearest", MAX_NEAREST as f64);
 
 /// Pairs not to check: of bodies of one occurrence (`occurrence`), or inside one placed
 /// component, its subcomponents included (`component`). `null` checks every pair.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum SkipWithin {
     Occurrence,
     Component,

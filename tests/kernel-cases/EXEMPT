@@ -446,6 +446,7 @@ library.places.set                material libraries: tested in crates/engine/sr
 markup.add                        review markups: crates/engine/src/cmd/markups_tests.rs
 markup.delete                     review markups: crates/engine/src/cmd/markups_tests.rs
 markup.edit                       review markups: crates/engine/src/cmd/markups_tests.rs
+markup.from_clash                 measured clash markups: crates/engine/src/cmd/clearance_tests.rs
 markup.image                      review markups: crates/engine/src/cmd/markups_tests.rs
 markup.list                       review markups: crates/engine/src/cmd/markups_tests.rs
 markup.reject                     review markups: crates/engine/src/cmd/markups_tests.rs

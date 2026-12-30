@@ -38,7 +38,7 @@ pub struct ClashReviewSetParams {
 /// Check the whole design and save what it finds as the check to compare later ones with. A
 /// decided pair keeps the values it was decided on, so a changed one stays changed until it is
 /// decided again; a finding that could not be checked is kept as it was. One undo step.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ClashReviewSaveCheckParams {
     /// Pairs closer than this are findings, in mm: 0 to 1 000 000. As every setting here, it is
@@ -181,6 +181,41 @@ pub struct PairReview {
     /// For a pair that moved: how far (mm).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub moved_mm: Option<f64>,
+    /// Pass this whole object as `finding` to `markup.from_clash`. Only a current, exactly
+    /// measured pair in a complete check has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub markup: Option<ClashMarkup>,
+}
+
+/// What to check again. No position, measurement or decision comes from the caller.
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ClashMarkup {
+    pub a: String,
+    pub b: String,
+    pub check: ClashReviewSaveCheckParams,
+    /// Identifies both placements and the reviewed result at the time it was read.
+    pub key: String,
+}
+
+/// Open a discussion at a measured clash. The design and its saved decisions stay as they are.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ClashMarkupParams {
+    /// The complete `review.markup` of an overlap, near pair or intended pair from inspect.clearance.
+    pub finding: ClashMarkup,
+    /// An optional comment after the measured result.
+    #[serde(default)]
+    pub text: Option<String>,
+    /// The camera to recall when opening the markup.
+    #[serde(default)]
+    pub view: Option<super::markups::MarkupView>,
+    /// Who is leaving the note (default: agent).
+    #[serde(default)]
+    pub by: Option<String>,
+    /// A markup set file. Defaults to the one beside the design.
+    #[serde(default)]
+    pub set: Option<String>,
 }
 
 /// How a check compares with the last saved one.
