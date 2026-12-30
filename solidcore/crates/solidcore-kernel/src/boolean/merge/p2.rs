@@ -119,7 +119,7 @@ use crate::geom::object::{NotifyOperation, ObjectRef};
 use crate::geom::solution_array::{ObjectKind, SolutionObject};
 use crate::geom::vector2d::Point2;
 use crate::intersect::point_class::{ClassObject, ClassObjectKind};
-use crate::kernel::Kernel;
+use crate::kernel::{Counted, Kernel};
 use crate::math::{max2, min2, BIG_DOUBLE, EFF_ZERO, PI};
 use crate::nurbs::b_spline_curve::p1::BSplineCurve;
 use crate::nurbs::b_spline_surface::p1::SurfParamType;
@@ -766,8 +766,94 @@ pub fn make_faceuse_with(
     copy: &mut TopologyCopy<'_>,
     new_faces: Option<&mut Vec<FaceId>>,
 ) -> Result<MadeFaceuse> {
-    let attempt = make_faceuse_attempt_with(
-        ctx, brep, other, faceuse, region, relations, copy, new_faces,
+    make_faceuse_with_precomputed(
+        ctx, brep, other, faceuse, region, relations, copy, new_faces, None,
+    )
+}
+
+/// Opaque cache of precomputed read-only surface copies (`copy_and_add_analytics`) for
+/// `make_other_faces`, computed in parallel over the immutable `other` B-rep and consumed in
+/// serial face order. The UV trim carry checks (`trim_same_parameter_deviation_bound`) are not
+/// worked out ahead: the checks of a face's edges read and keep the same cone net residuals in
+/// the kernel's certificates, which checks worked out beside each other would each sweep, so
+/// the work counted would follow the threads (the offset test
+/// `issue_1253_shell_mates_worked_out_ahead_build_what_alone_builds`).
+#[derive(Default)]
+pub struct MakeFaceusePrecomputed {
+    surfaces: BTreeMap<FaceId, (Surface, Counted)>,
+}
+
+/// Precompute `copy_and_add_analytics` across all kept faces of `other` in parallel
+/// (`work_beside`), preserving exact serial results and work counts.
+pub(crate) fn precompute_other_faces(
+    k: &Kernel,
+    other: &Brep,
+    faces: &[FaceId],
+) -> Result<MakeFaceusePrecomputed> {
+    let mut out = MakeFaceusePrecomputed::default();
+    if faces.len() < 2 || crate::beside::declines(k) {
+        return Ok(out);
+    }
+
+    // `copy_and_add_analytics` for every kept face that has a surface
+    k.check_cancelled(OP_FACEUSE)?;
+    let mut surf_faces: Vec<FaceId> = Vec::with_capacity(faces.len());
+    for &f in faces {
+        if other
+            .face(f)
+            .ok()
+            .and_then(|r| r.surface.as_ref())
+            .is_some()
+        {
+            surf_faces.push(f);
+        }
+    }
+    if surf_faces.len() >= 2 {
+        if let Some(made) =
+            crate::beside::work_beside(k, surf_faces.len(), |wk, idx| -> Result<Option<Surface>> {
+                let Some(&f) = surf_faces.get(idx) else {
+                    return Ok(None);
+                };
+                let Some(surface) = other.face(f)?.surface.as_ref() else {
+                    return Ok(None);
+                };
+                Ok(Some(copy_face_surface(wk, other, f, surface)?))
+            })
+        {
+            for (&f, (res, counted)) in surf_faces.iter().zip(made) {
+                if let Ok(Some(surf)) = res {
+                    out.surfaces.insert(f, (surf, counted));
+                }
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+/// [`make_faceuse_with`] reusing precomputed read-only surface copies.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn make_faceuse_with_precomputed(
+    ctx: MergeContext<'_>,
+    brep: &mut Brep,
+    other: &mut Brep,
+    faceuse: FaceuseId,
+    region: Option<RegionId>,
+    relations: &mut Relations,
+    copy: &mut TopologyCopy<'_>,
+    new_faces: Option<&mut Vec<FaceId>>,
+    precomputed: Option<&mut MakeFaceusePrecomputed>,
+) -> Result<MadeFaceuse> {
+    let attempt = make_faceuse_attempt_with_precomputed(
+        ctx,
+        brep,
+        other,
+        faceuse,
+        region,
+        relations,
+        copy,
+        new_faces,
+        precomputed,
     )?;
     attempt.status?;
     Ok(MadeFaceuse {
@@ -778,6 +864,22 @@ pub fn make_faceuse_with(
 
 /// [`make_faceuse_with`] attempt variant preserving partial outputs.
 pub fn make_faceuse_attempt_with(
+    ctx: MergeContext<'_>,
+    brep: &mut Brep,
+    other: &mut Brep,
+    faceuse: FaceuseId,
+    region: Option<RegionId>,
+    relations: &mut Relations,
+    copy: &mut TopologyCopy<'_>,
+    new_faces: Option<&mut Vec<FaceId>>,
+) -> Result<MakeFaceuseAttempt> {
+    make_faceuse_attempt_with_precomputed(
+        ctx, brep, other, faceuse, region, relations, copy, new_faces, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_faceuse_attempt_with_precomputed(
     mut ctx: MergeContext<'_>,
     brep: &mut Brep,
     other: &mut Brep,
@@ -786,6 +888,7 @@ pub fn make_faceuse_attempt_with(
     relations: &mut Relations,
     copy: &mut TopologyCopy<'_>,
     mut new_faces: Option<&mut Vec<FaceId>>,
+    precomputed: Option<&mut MakeFaceusePrecomputed>,
 ) -> Result<MakeFaceuseAttempt> {
     // init output
     if let Some(list) = new_faces.as_deref_mut() {
@@ -970,7 +1073,13 @@ pub fn make_faceuse_attempt_with(
         .surface
         .as_ref()
         .ok_or(dangling(OP_FACEUSE, "face without surface"))?;
-    let new_surface = copy_face_surface(ctx.kernel(), other, face_to_make, other_surface)?;
+    let new_surface =
+        if let Some((surf, counted)) = precomputed.and_then(|p| p.surfaces.remove(&face_to_make)) {
+            ctx.kernel().work_counters.add_counted(&counted);
+            surf
+        } else {
+            copy_face_surface(ctx.kernel(), other, face_to_make, other_surface)?
+        };
     // The copy is in the other surface's parameterisation where it is of the same kind:
     // `CopyAndAddAnalytics` returns every kind but the B-spline, and a B-spline it does
     // not replace by a recognised analytic (which has its own parameterisation), as a
@@ -1226,7 +1335,12 @@ fn copy_uv_trim_curves_of_other_face(
         // An edge the other operand holds on this surface's seam stays on the side of the seam
         // its face is on (tangency-labs/solidcraft#31802)
         if !relations.copied_edges.contains(&new_edge) {
-            if let Some(seam) = trim_back_on_seam(k, brep, new_eu, new_face, trim)? {
+            let held = other.edge(other_edge)?.tolerance;
+            if let Some((seam, gap)) = trim_back_on_seam(k, brep, new_eu, new_face, trim, held)? {
+                // the edge now stands for the piece of the seam too, so it covers the proved gap
+                // between them (`docs/validity-and-tolerances.md` §8), as a re-mated edge does;
+                // an edge that covers it already keeps its tolerance
+                edge::set_tolerance(brep, new_edge, gap, true, true)?;
                 eu::set_uv_trim_curve(
                     brep,
                     new_eu,
@@ -1400,14 +1514,19 @@ fn copy_uv_trim_curves_of_other_face(
 /// An intersection curve that touches the other operand's seam runs within tolerance of it for
 /// a short stretch, and there the other operand's edge is a piece of the seam (a ball whose pole
 /// lies on a round post's wall: the last few thousandths of a millimetre into the pole). The
-/// primary edge it merged with keeps the intersection's own curve, up to the tolerance beside
-/// the seam. Where that is across the seam from the face, the drop gives the parameter at the
-/// far end of the period, and the face's loop jumps by the period there and back. On the seam
-/// it is where the face had it, its other parameter (the one along the seam) that of the drop.
+/// primary edge it merged with keeps the intersection's own curve, beside the seam by up to the
+/// tolerance the two were made one within: the sum of both edges' tolerances
+/// ([`tol::constructed_gap_bound`](crate::geom::tol::constructed_gap_bound)). Where that is
+/// across the seam from the face, the drop gives the parameter at the far end of the period, and
+/// the face's loop jumps by the period there and back. On the seam it is where the face had it,
+/// its other parameter (the one along the seam) that of the drop.
 ///
 /// `None` where `trim` does not lie along a seam, where the dropped trim is on its side, and
-/// where the moved trim is not proved within the edge's tolerance of the edge at equal
-/// parameters ([`eu3::trim_same_parameter_deviation_bound`]).
+/// where the moved trim is not proved within that sum of the edge at equal parameters
+/// ([`eu3::trim_same_parameter_deviation_bound`]); `other_tolerance` is the other operand's
+/// edge's. With the trim comes the proved gap, which the caller has the edge cover: held to the
+/// edge's own tolerance, a run that left the seam between one tolerance and the sum kept its trim
+/// at the far end of the period (#32499: a post's wall 1.33e-5 beside the seam of a ball).
 ///
 /// # Errors
 ///
@@ -1419,7 +1538,8 @@ fn trim_back_on_seam(
     new_eu: EdgeuseId,
     new_face: FaceId,
     trim: &Curve,
-) -> Result<Option<Curve>> {
+    other_tolerance: f64,
+) -> Result<Option<(Curve, f64)>> {
     let Some(surface) = brep.face(new_face)?.surface.as_ref() else {
         return Ok(None);
     };
@@ -1475,16 +1595,20 @@ fn trim_back_on_seam(
         return Ok(None);
     };
     let tolerance = brep.edge(e)?.tolerance;
+    let limit = crate::geom::tol::constructed_gap_bound(k, tolerance, other_tolerance);
     let gap = eu3::trim_same_parameter_deviation_bound(
         k,
         brep,
         new_eu,
         &moved,
         tolerance,
-        [tolerance, tolerance],
+        [tolerance, limit],
         Some(CARRY_PIECES),
     )?;
-    Ok(gap.is_some_and(|g| g <= tolerance).then_some(moved))
+    // (a NaN or infinite gap is proved within nothing)
+    Ok(gap
+        .filter(|&g| g.is_finite() && g <= limit)
+        .map(|g| (moved, g)))
 }
 
 /// The control net of a UV trim that is a B-spline or a line; `None` for any other.

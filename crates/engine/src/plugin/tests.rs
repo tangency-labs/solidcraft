@@ -524,6 +524,42 @@ fn layout_file_matches_inline_for_install_and_package_reads() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// `plugin.json` and its layout files saved with a byte order mark install and load. What the user
+/// approves still covers the files as they are, layout files included.
+#[test]
+fn a_package_saved_with_a_byte_order_mark_loads_and_keeps_its_approval_rules() {
+    let root = solidcraft_io::vfs::temp_dir().join(format!("sc-plugin-bom-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let dir = root.join("sample");
+    std::fs::create_dir_all(dir.join("layouts")).unwrap();
+    let marked = |bytes: Vec<u8>| [b"\xEF\xBB\xBF".to_vec(), bytes].concat();
+    let mut m = panel_manifest();
+    let layout = marked(serde_json::to_vec(&m["runtime"]["ui"]["panels"][0]["layout"]).unwrap());
+    m["runtime"]["ui"]["panels"][0]["layout"] = json!({"file":"layouts/operations.json"});
+    let text = marked(serde_json::to_vec(&m).unwrap());
+    std::fs::write(dir.join("plugin.json"), &text).unwrap();
+    std::fs::write(dir.join("plugin.wasm"), b"\0asm").unwrap();
+    std::fs::write(dir.join("layouts/operations.json"), &layout).unwrap();
+    let package = read_package(&dir.to_string_lossy()).unwrap();
+    assert_eq!(package.requested_limits.as_ref(), Some(&m["runtime"]["limits"]));
+    let session = Session::default();
+    assert_eq!(messages::format_limits(&session, &dir.to_string_lossy()), package.requested_limits);
+    let zip = solidcraft_io::safe_zip::write(&[
+        ("plugin.json", text.as_slice()),
+        ("plugin.wasm", b"\0asm"),
+        ("layouts/operations.json", layout.as_slice()),
+    ])
+    .unwrap();
+    let unpacked = install::unpack(&zip).unwrap();
+    assert_eq!((unpacked.manifest.id.as_str(), &unpacked.approval), ("sample", &package.approval));
+    let published = install::with_repository(unpacked, "maker/sample").unwrap();
+    assert_eq!(published.manifest.updates.unwrap().github, "maker/sample");
+    let changed = json!({"root":0,"nodes":[{"widget":{"text":"Changed"}}]});
+    std::fs::write(dir.join("layouts/operations.json"), changed.to_string()).unwrap();
+    assert_ne!(package.approval, read_package(&dir.to_string_lossy()).unwrap().approval);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn layout_file_refuses_missing_unreadable_invalid_oversized_and_escaping_paths() {
     let root = solidcraft_io::vfs::temp_dir().join(format!("sc-layout-file-refusals-{}", std::process::id()));
@@ -1085,6 +1121,27 @@ fn panel_actions_resolve_only_the_declared_entry_and_binding() {
 }
 
 #[test]
+fn named_calls_refuse_a_key_outside_the_call_envelope() {
+    let mut session = Session::default();
+    session.plugin_state.packages.insert("sample".into(), "sample-folder".into());
+    // An entry's parameter written beside `approval` never reached the plugin: it ran on defaults.
+    let refused = session.execute("sample.make", &json!({"approval":"reviewed","width":5})).unwrap_err().to_string();
+    assert!(refused.contains("`width`") && refused.contains("`params`"), "{refused}");
+    // Nor do plugin.run's other keys: `preview` here would have run the entry for real.
+    for key in ["param", "preview", "path", "entry", "named"] {
+        let mut call = json!({"approval":"reviewed","params":{}});
+        call[key] = json!(true);
+        let refused = resolve_call(&session, "sample.make", &call).unwrap_err().to_string();
+        assert!(refused.contains(&format!("`{key}`")), "{refused}");
+    }
+    let design = json!({"document_id":"d","revision":"r"});
+    let call = json!({"approval":"reviewed","params":{"width":5},"ui_event":null,"expected_design":design});
+    let call = resolve_call(&session, "sample.make", &call).unwrap().unwrap();
+    assert_eq!(call["params"], json!({"width":5}));
+    assert_eq!(call["expected_design"], design);
+}
+
+#[test]
 fn panel_named_calls_keep_the_explicit_event_envelope_separate_from_entry_params() {
     let mut session = Session::default();
     session.plugin_state.packages.insert("sample".into(), "sample-folder".into());
@@ -1142,6 +1199,20 @@ fn an_importer_checks_its_own_design_apart_from_the_open_one() {
     assert!(host.session.doc.features.is_empty(), "the open design is untouched");
     host.evaluate_close();
     assert!(host.evaluate_run("inspect.measure", &json!({})).is_err(), "nothing stays open");
+    // A later design shares the evaluation cache and measures as it would on its own.
+    let measure = |host: &mut SolidCraftHost, s: &Session| {
+        host.evaluate_open(&solidcraft_io::write_design(&s.doc).unwrap()).unwrap();
+        let measured = host.evaluate_run("inspect.measure", &json!({})).unwrap();
+        host.evaluate_close();
+        measured["bodies"].clone()
+    };
+    let alone = made.execute("inspect.measure", &json!({})).unwrap()["bodies"].clone();
+    made.execute("solid.cylinder", &json!({"base":[5,5,5],"radius":2,"height":3,"operation":"join"})).unwrap();
+    let grown = made.execute("inspect.measure", &json!({})).unwrap()["bodies"].clone();
+    assert_ne!(alone, grown);
+    assert_eq!(measure(&mut host, &made), grown);
+    made.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(measure(&mut host, &made), alone);
     assert!(matches!(host.evaluate_open(b"not a design"), Err(HostError::InvalidInput { .. })));
 }
 
@@ -1920,6 +1991,33 @@ fn guest_deadline_messages_preserve_the_exact_millisecond_budget() {
     }
 }
 
+/// #39250: a plugin stopped at the most memory any plugin can have is told so. Its own request is
+/// left out, as an importer gets the most whatever it asks for, and so is the advice to raise a
+/// limit. One MiB below, the ordinary advice stands.
+#[test]
+fn a_stop_at_the_most_memory_there_is_asks_for_no_higher_limit() {
+    let most = craft_plugin::MAX_MEMORY_MIB as u64;
+    for requested in [None, Some(2048), Some(most)] {
+        let text = |allowed: u64| {
+            PluginFailure {
+                requested_limits: requested.map(|mib| json!({"memory_mib": mib})),
+                fixed_budget: false,
+                messages: Vec::new(),
+                plugin: "Sample".into(),
+                file: Some("part.f3d".into()),
+                exporting: false,
+                error: HostError::Exhausted { limit: "memory_mib".into(), allowed },
+            }
+            .text()
+        };
+        let stopped = text(most);
+        assert!(stopped.contains("4,096 MiB of memory, the most any plugin can have") && stopped.contains("smaller file"), "{stopped}");
+        assert!(["2,048", "runtime.limits", "Preferences", "approve"].iter().all(|part| !stopped.contains(part)), "{stopped}");
+        let below = text(most - 1);
+        assert!(below.contains("runtime.limits") || below.contains("Preferences"), "{below}");
+    }
+}
+
 #[test]
 fn limit_stop_advice_identifies_the_budget_that_must_change() {
     for limit in ["fuel", "memory_mib", "deadline_ms"] {
@@ -2061,6 +2159,35 @@ mod native {
             s.execute("plugin.install", &json!({"path":zip,"replace":true,"approve":approve})).unwrap()["folder"].as_str().unwrap().into()
         }
     }
+    /// A call that names an entry the plugin lacks is told which entries it has; it was told only
+    /// "unknown entry", naming neither the entry it gave nor the right ones.
+    #[test]
+    fn a_mistyped_entry_names_the_entries_the_plugin_has() {
+        let fixture = Fixture::new("call $box");
+        let mut s = Session::new(solidcraft_doc::Document::new("P"));
+        s.plugin_state.plugins_dir = Some(fixture.0.join("installed"));
+        let approval = s.execute("plugin.inspect", &json!({"path": fixture.path()})).unwrap()["approval"].clone();
+        let run = |s: &mut Session, entry: &str| {
+            s.execute("plugin.run", &json!({"path": fixture.path(), "approval": approval, "entry": entry, "params": {}}))
+        };
+        let message = run(&mut s, "mak").unwrap_err().to_string();
+        assert!(message.contains("Sample") && message.contains("no entry `mak`; the plugin has make"), "{message}");
+        // With a form guard the same refusal is still a bad parameter of `plugin.run`, as it was.
+        let (document_id, revision) = (s.document_id.clone(), s.design_revision());
+        let guarded = s.execute(
+            "plugin.run",
+            &json!({"path": fixture.path(), "approval": approval, "entry": "mak", "params": {},
+                "form_guard": {"document_id": document_id, "revision": revision}}),
+        );
+        assert!(
+            matches!(&guarded, Err(EngineError::BadParams { cmd, msg }) if cmd == "plugin.run" && msg.contains("no entry `mak`; the plugin has make")),
+            "{guarded:?}"
+        );
+        let message = run(&mut s, &"x".repeat(5000)).unwrap_err().to_string();
+        assert!(message.contains("no entry `xxxx") && message.len() < 400, "an entry name is cut: {}", message.len());
+        assert!(run(&mut s, "make").is_ok(), "the right name still runs");
+    }
+
     #[test]
     fn limit_messages_preserve_explicit_requests_and_omit_missing_requests() {
         let fixture = Fixture::new("(loop $forever br $forever)");
@@ -5075,6 +5202,36 @@ mod native {
         assert!(s.execute("plugin.run", &params).is_err());
     }
 
+    /// A last failed run belongs to the package that ran: after the plugin is replaced or removed,
+    /// its panel and `plugin.last_failure` do not report it. A dry run installs nothing.
+    #[test]
+    fn replacing_or_removing_a_plugin_forgets_its_last_failed_run() {
+        let f = Fixture::new("call $box");
+        let component = std::fs::read(f.0.join("sample/plugin.wasm")).unwrap();
+        let bytes =
+            solidcraft_io::safe_zip::write(&[("plugin.json", &serde_json::to_vec(&manifest()).unwrap()), ("plugin.wasm", &component)]).unwrap();
+        let zip = f.0.join("package.zip");
+        std::fs::write(&zip, bytes).unwrap();
+        let mut s = Session::default();
+        s.plugin_state.plugins_dir = Some(f.0.join("installed"));
+        s.execute("plugin.install", &json!({"path":zip})).unwrap();
+        let fail = |s: &mut Session| {
+            for plugin in ["sample", "another"] {
+                s.plugin_state.run_failures.record(plugin, "make", "an earlier trap");
+            }
+        };
+        fail(&mut s);
+        s.execute("plugin.install", &json!({"path":zip,"replace":true,"dry_run":true})).unwrap();
+        assert!(s.plugin_state.run_failures.get("sample").is_some(), "a dry run replaces nothing");
+        s.execute("plugin.install", &json!({"path":zip,"replace":true})).unwrap();
+        assert!(s.plugin_state.run_failures.get("sample").is_none(), "replaced");
+        fail(&mut s);
+        s.execute("plugin.remove", &json!({"id":"sample","remove_user_data":false})).unwrap();
+        assert!(s.plugin_state.run_failures.get("sample").is_none(), "removed");
+        assert!(s.plugin_state.run_failures.get("another").is_some(), "another plugin keeps its own");
+        std::fs::remove_dir_all(&f.0).unwrap();
+    }
+
     #[test]
     fn stored_grants_refuse_same_id_packages_with_different_manifest_or_component() {
         let f = Fixture::new("call $box");
@@ -5491,6 +5648,11 @@ mod native {
         assert!(denied.contains("this session"), "{denied}");
         assert!(!denied.contains("private-output") && !denied.contains(tools::APPROVE), "{denied}");
         assert!(structured_tool_error(&denied).is_none(), "{denied}");
+        // It says how to let the agent into the folder: approving the plugin again changes nothing.
+        assert!(denied.contains("needs no new approval") && denied.contains("--allow-path") && !denied.contains("Preferences"), "{denied}");
+        let assistant = call(&mut s, PathScope::default().for_assistant()).unwrap_err().to_string();
+        assert!(assistant.contains("Preferences > Assistant > Allowed folders"), "{assistant}");
+        assert!(!target.exists());
 
         call(&mut s, PathScope::new([parent])).unwrap();
         assert_eq!(std::fs::read(target).unwrap(), b"changed");
@@ -5519,6 +5681,7 @@ mod native {
             Some(json!({"plugin":"sample","grant":"files.write:project","approve":tools::APPROVE})),
             "{missing}"
         );
+        assert!(missing.contains("--keep-plugin-approvals"), "a local run reads stored approvals only with it: {missing}");
         // A read entry with the folder granted for writing is still refused the write.
         m["runtime"]["entries"] = json!([{"name":"make","effect":"read","input_schema":{"type":"object"}}]);
         std::fs::write(f.0.join("sample/plugin.json"), m.to_string()).unwrap();
@@ -6103,6 +6266,38 @@ mod importers {
         let refused = s.execute("component.update_links", &json!({"component": comp})).unwrap_err().to_string();
         assert!(refused.contains("Sample Importer"), "{refused}");
         assert!((total_volume(&mut s) - 1000.0).abs() < 1e-6);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Two links of one file through two importers: each is read again by its own importer. What
+    /// the other one gave is not taken for it, even where it is what this link holds now.
+    #[test]
+    fn update_links_reads_a_changed_file_again_through_each_links_own_importer() {
+        let (mut s, root) = installed("two-importers", &[("smp", &["smp"], true), ("alt", &["smp"], true)]);
+        // The second importer reads another file beside the one it is given.
+        let (package, version) = API.split_once('@').unwrap();
+        let other = include_str!("importer_fixture.wat").replace("__PACKAGE__", package).replace("__VERSION__", version);
+        assert!(other.contains("\"part.bin\""));
+        std::fs::write(root.join("plugins/alt/importer.wasm"), wat::parse_str(other.replace("\"part.bin\"", "\"more.bin\"")).unwrap()).unwrap();
+        for plugin in ["smp", "alt"] {
+            let package = read_package(&root.join("plugins").join(plugin).to_string_lossy()).unwrap();
+            let grants = Grants { package_hash: Some(package.approval.clone()), input_folder: true, ..Default::default() };
+            s.plugin_state.grants.insert(plugin.into(), grants);
+        }
+        let file = put(&root, "bracket.smp", b"S1");
+        put(&root, "part.bin", &sized_design(10.0));
+        put(&root, "more.bin", &sized_design(20.0));
+        let first = s.execute("component.insert_design", &json!({"path": file, "format": "smp.convert", "name": "First"})).unwrap();
+        let second = s.execute("component.insert_design", &json!({"path": file, "format": "alt.convert", "name": "Second"})).unwrap();
+        assert!(first["component"] != second["component"]);
+        assert!((total_volume(&mut s) - 3000.0).abs() < 1e-6, "{}", total_volume(&mut s));
+        // The new file gives the first link what the second one holds, and the second what the first held.
+        put(&root, "bracket.smp", b"S2");
+        put(&root, "part.bin", &sized_design(20.0));
+        put(&root, "more.bin", &sized_design(10.0));
+        let updated = s.execute("component.update_links", &json!({})).unwrap();
+        assert_eq!(updated["updated"], json!(["First", "Second"]), "{updated}");
+        assert!((total_volume(&mut s) - 3000.0).abs() < 1e-6, "{}", total_volume(&mut s));
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -7014,6 +7209,31 @@ mod importers {
         }
     }
 
+    /// The files beside an import leave out the names every other file access of a plugin does.
+    #[test]
+    fn an_import_reads_no_hidden_folder_beside_its_file() {
+        let (package, version) = API.split_once('@').unwrap();
+        for (part, read) in [("parts/part.bin", true), (".private/part.bin", false), ("AppData/part.bin", !cfg!(windows))] {
+            let (mut s, root) = installed("hidden-beside", &[("smp", &["smp"], true)]);
+            let source = include_str!("importer_fixture.wat").replace("__PACKAGE__", package).replace("__VERSION__", version);
+            let length = "i32.const 2048\n        i32.const 8\n";
+            assert!(source.contains(length) && source.contains("\"part.bin\""), "the fixture's path");
+            let source =
+                source.replace(length, &format!("i32.const 2048\n        i32.const {}\n", part.len())).replace("\"part.bin\"", &format!("{part:?}"));
+            std::fs::write(root.join("plugins/smp/importer.wasm"), wat::parse_str(source).unwrap()).unwrap();
+            let approval = read_package(&root.join("plugins/smp").to_string_lossy()).unwrap().approval;
+            s.plugin_state.grants.insert("smp".into(), Grants { package_hash: Some(approval), input_folder: true, ..Default::default() });
+            std::fs::create_dir_all(root.join("files").join(part).parent().unwrap()).unwrap();
+            put(&root, part, &design());
+            let reply = s.execute("doc.open", &json!({"path": put(&root, "assembly.smp", b"S")}));
+            match read {
+                true => assert_eq!(reply.unwrap()["bodies"], 1, "{part}"),
+                false => assert!(reply.unwrap_err().to_string().contains("is not a plain path inside the folder"), "{part}"),
+            }
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
     /// A session that keeps its grants in the store of `plugins`, as the command line's do.
     fn stored_session(plugins: &Path) -> Session {
         let mut s = Session::default();
@@ -7547,6 +7767,41 @@ mod install_zip {
         let path = package.to_string_lossy();
         let message = crate::plugin::install::oversized(&path, limit as u64 + 1);
         assert_eq!(message, format!("{path} is too large for a plugin package: 81 MiB, where a package may be at most 80 MiB"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A package folder that can't be read is named in the error, with the file: the operating
+    /// system's words alone ("No such file or directory") named neither the plugin nor the file.
+    #[test]
+    fn a_package_that_cannot_be_read_is_named_in_the_error() {
+        let (mut s, root) = session("unreadable");
+        let missing = root.join("plugins/ghost").to_string_lossy().into_owned();
+        for (command, params) in
+            [("plugin.inspect", json!({"path": missing})), ("plugin.run", json!({"path": missing, "approval": "x", "entry": "make", "params": {}}))]
+        {
+            let message = s.execute(command, &params).unwrap_err().to_string();
+            assert!(message.contains("could not read") && message.contains("ghost") && message.contains("plugin.json"), "{command}: {message}");
+        }
+        let big = root.join("plugins/big");
+        std::fs::create_dir_all(&big).unwrap();
+        std::fs::write(big.join("plugin.json"), vec![b' '; MAX_MANIFEST_BYTES + 1]).unwrap();
+        let message = s.execute("plugin.inspect", &json!({"path": big.to_string_lossy()})).unwrap_err().to_string();
+        assert!(message.contains("big") && message.contains("plugin.json") && message.contains("too large"), "{message}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Removing a plugin that is not installed, or giving what is not a plugin id, names the id and
+    /// says what an id is; both said "invalid ..." with no id, or the operating system's words.
+    #[test]
+    fn removing_what_is_not_installed_names_the_id() {
+        let (mut s, root) = session("remove-unknown");
+        std::fs::create_dir_all(root.join("plugins")).unwrap();
+        let message = s.execute("plugin.remove", &json!({"id": "ghost"})).unwrap_err().to_string();
+        assert!(message.contains("no plugin `ghost` is installed"), "{message}");
+        let message = s.execute("plugin.remove", &json!({"id": "Sample"})).unwrap_err().to_string();
+        assert!(message.contains("`Sample` is not a plugin id") && message.contains("lowercase"), "{message}");
+        let message = s.execute("plugin.remove", &json!({"id": "x".repeat(5000) + "!"})).unwrap_err().to_string();
+        assert!(message.contains("is not a plugin id") && message.len() < 400, "an id is cut: {}", message.len());
         let _ = std::fs::remove_dir_all(root);
     }
 

@@ -37,8 +37,25 @@ pub struct BodyDistance {
     /// On the second body.
     pub to: Vec3,
     /// Measured on the exact faces and edges (false: on the meshes, for a mesh body or where the
-    /// exact geometry gave no answer).
+    /// exact geometry gave no answer; or on the faces, by a search that ended while the gap was
+    /// still closing).
     pub exact: bool,
+    /// How much less the distance between two edges could still be, where the kernel's search
+    /// stopped before it proved it the least one (#42337): infinite where nothing is known. 0 where
+    /// it is proved, and for everything but two edges, where no search says so.
+    pub unproved: f64,
+}
+
+/// A bounded minimum distance between two solid bodies in their placements.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum BodyGap {
+    /// The gap is beyond the requested cutoff.
+    Apart,
+    /// Distance, its absolute error bound, and witness points on or in the two solids.
+    Within { distance: f64, error: f64, at: [Vec3; 2] },
+    /// The search did not decide the gap within its work allowance.
+    WorkLimit,
 }
 
 /// What a search for the deepest penetration of two bodies found.
@@ -223,6 +240,33 @@ pub struct EdgeLine {
     pub direction: Vec3,
 }
 
+/// How the kernel stores one edge use's UV curve. A straight spline is still a spline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UseCurveKind {
+    Line,
+    /// Counts include repeated knots and all control points.
+    Spline {
+        knots: usize,
+        controls: usize,
+        rational: bool,
+    },
+    /// A known curve of another kind. A missing curve gives no answer.
+    Other,
+}
+
+/// One edge use's UV curve, described without fetching its coefficients.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct UseCurveInfo {
+    pub kind: UseCurveKind,
+    /// Start and end parameters of the edge, independent of the direction of this use. The
+    /// `parameter` of [`HeldBody::use_curve_uv`](crate::HeldBody::use_curve_uv) always lies in it.
+    pub edge_interval: [f64; 2],
+    /// The curve's own active interval, when available. It is in the same parameter as the edge's
+    /// but can differ from it by rounding, and the curve may give no point outside its own. So
+    /// clamp an edge parameter to this interval before evaluating; never rescale it.
+    pub interval: Option<[f64; 2]>,
+}
+
 /// One use of an edge round a face's loop with its pcurve (a body's `face_pcurves`): the edge
 /// (canonical index), whether the loop runs along it, and the edge in the face's (u, v), on the
 /// edge's own interval and running from its start to its end whatever `forward` says.
@@ -267,6 +311,16 @@ impl EdgeLines {
     #[must_use]
     pub fn new(lines: Vec<(usize, Vec<Vec3>)>) -> EdgeLines {
         EdgeLines(lines)
+    }
+
+    /// The bytes these polylines hold on the heap, by capacity: for a cache with a byte budget,
+    /// as a mesh's `heap_bytes` is.
+    #[must_use]
+    pub fn heap_bytes(&self) -> usize {
+        let list = |bytes: usize, item: usize| bytes.saturating_mul(item);
+        self.0.iter().fold(list(self.0.capacity(), std::mem::size_of::<(usize, Vec<Vec3>)>()), |n, (_, pts)| {
+            n.saturating_add(list(pts.capacity(), std::mem::size_of::<Vec3>()))
+        })
     }
 
     /// The edge nearest `p` (the first of equally near ones), or `None` when there is none or
@@ -353,4 +407,17 @@ pub struct RimCircle {
     pub axis: cad_geom::UnitVec3,
     /// The circle's radius (mm).
     pub radius: f64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The heap edge polylines hold: the list of edges by its capacity, and each polyline's points.
+    #[test]
+    fn edge_lines_heap_bytes_counts_the_list_and_every_polyline() {
+        let lines = EdgeLines::new(vec![(0, vec![Vec3::ZERO, Vec3::X]), (3, vec![Vec3::Y])]);
+        assert_eq!(lines.heap_bytes(), 2 * size_of::<(usize, Vec<Vec3>)>() + 3 * size_of::<Vec3>());
+        assert_eq!(EdgeLines::default().heap_bytes(), 0);
+    }
 }

@@ -12,7 +12,8 @@
 //! Only after the move refuses, and only for a plain hole: one cylinder wall (its seam may cut
 //! it into pieces) about an axis along the plane's normal, and one flat floor facing out
 //! along that normal below the plane, the floor bounded only by the wall and the wall only
-//! by the floor and the faces the hole opens on (the moved plane and the rounds on it). Any
+//! by the floor and the faces the hole opens on (the moved plane and the rounds on it). Neither the
+//! wall nor the floor is itself moved: such a hole drilled again would stand where it was. Any
 //! failure on the way leaves the move's first refusal standing.
 
 use super::{
@@ -50,10 +51,49 @@ pub(super) struct Hole {
 /// frame where it has one (so a drill along it starts its seam where the wall does).
 #[derive(Clone, Copy)]
 pub(super) struct Cylinder {
-    origin: Vec3,
+    pub(super) origin: Vec3,
     pub(super) axis: Vec3,
-    radius: f64,
-    x_axis: Option<Vec3>,
+    pub(super) radius: f64,
+    pub(super) x_axis: Option<Vec3>,
+}
+
+impl Cylinder {
+    /// Its radius.
+    pub(super) fn radius(&self) -> f64 {
+        self.radius
+    }
+
+    /// How far along the axis `p` is from the origin.
+    pub(super) fn along(&self, p: Vec3) -> f64 {
+        (p - self.origin).dot(self.axis)
+    }
+
+    /// How far `p` is from the axis.
+    pub(super) fn off_axis(&self, p: Vec3) -> f64 {
+        let off = p - self.origin;
+        (off - self.axis * off.dot(self.axis)).length()
+    }
+
+    /// Whether a plane with the unit normal `normal` is square to the axis.
+    pub(super) fn is_square_to(&self, normal: Vec3) -> bool {
+        parallel(self.axis, normal)
+    }
+
+    /// The frame of a drill that starts `along` the axis from the origin, its x axis the wall's
+    /// own where it has one.
+    pub(super) fn frame_at(&self, along: f64) -> Option<Axis2Placement> {
+        let axis = self.axis;
+        let x = match self.x_axis {
+            Some(x) => x,
+            None if axis.x.abs() < 0.9 => axis.normal_in_plane(Vec3::new(1.0, 0.0, 0.0)),
+            None => axis.normal_in_plane(Vec3::new(0.0, 1.0, 0.0)),
+        };
+        let mut frame = Axis2Placement::default();
+        frame
+            .set_canonical(self.origin + axis * along, x, axis.cross(x))
+            .ok()?;
+        Some(frame)
+    }
 }
 
 /// The cylinder face `f` lies on, exactly ([`analytic_of`]: its own surface, or a NURBS or
@@ -103,7 +143,7 @@ fn parallel(a: Vec3, b: Vec3) -> bool {
 
 /// Whether `p` and `q` are one cylinder: parallel axes, each origin within `tol` of the
 /// other's axis, and radii within `tol`.
-fn same_cylinder(p: &Cylinder, q: &Cylinder, tol: f64) -> bool {
+pub(super) fn same_cylinder(p: &Cylinder, q: &Cylinder, tol: f64) -> bool {
     if !parallel(p.axis, q.axis) || (p.radius - q.radius).abs() > tol {
         return false;
     }
@@ -228,7 +268,7 @@ fn hole_from(
 
 impl OffsetFacesExecutive {
     /// (not in the fork, #24675) The plain holes opening on the moved planes `moved` or on
-    /// their rounds, each once.
+    /// their rounds, each once; none whose own wall or floor is moved.
     ///
     /// # Errors
     ///
@@ -253,7 +293,10 @@ impl OffsetFacesExecutive {
                     if mouth.contains(&g) || holes.iter().any(|h| h.faces.contains(&g)) {
                         continue;
                     }
-                    if let Some(hole) = hole_from(k, b, g, &mouth, plane, tol)? {
+                    // (a hole whose wall or floor moves too is not drilled again as it was)
+                    if let Some(hole) = hole_from(k, b, g, &mouth, plane, tol)?
+                        .filter(|hole| !hole.faces.iter().any(|x| moved.contains(x)))
+                    {
                         holes.push(hole);
                     }
                 }
@@ -431,7 +474,7 @@ impl OffsetFacesExecutive {
         self.move_faces(k, b, distance, tol)?;
         if !blends.is_empty() {
             self.reblend(k, b, &blends)?;
-            Self::restore(b, &blends)?;
+            Self::restore(k, b, &blends)?;
         }
         FollowedBlendMark::remove_from_topology(b)?;
 
