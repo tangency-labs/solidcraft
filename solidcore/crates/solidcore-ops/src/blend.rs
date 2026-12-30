@@ -147,6 +147,7 @@ mod band_features;
 mod bore_cone;
 mod carry_on;
 mod consume;
+mod end_past_bend;
 mod exact_round;
 mod fill_past_flat;
 mod fill_to_mitre;
@@ -8254,6 +8255,48 @@ fn blend_routes(
                 let note = crate::session::note();
                 match crate::attempts::run_opt("ops.blend.round_past_opening", || {
                     past_opening::round_past_opening(body, order, edges, &each, options, split)
+                }) {
+                    Ok(Some(made)) => {
+                        return Ok(Blended {
+                            dropped: vec![false; edges.len()],
+                            holes: Vec::new(),
+                            made,
+                        });
+                    }
+                    Err(
+                        e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile),
+                    ) => return Err(e),
+                    Ok(None) | Err(_) => crate::session::note_back(note),
+                }
+            }
+            // (#41856) a convex blend whose contact line rolls over a smooth bend of the wall
+            // beside its edge just past the edge's end, the end face cutting the blend's section
+            // there: the blend with that end face raised past the bend, cut off again
+            // ([`end_past_bend::blend_past_bend`])
+            let past_bend = in_turn == InTurn::No
+                && matches!(kind, Blend::Round | Blend::Chamfer)
+                && corners == Corners::Filled
+                && edge_turns.is_empty()
+                && !any_swept(turn, edge_turns)
+                && matches!(
+                    refused,
+                    Error::NoRoom
+                        | Error::TooLarge {
+                            why: None | Some(RoomReason::RailLeavesFace),
+                            ..
+                        }
+                );
+            if past_bend {
+                let asked = Asked {
+                    order,
+                    edges,
+                    each: &each,
+                    edge_turns,
+                    split,
+                };
+                let note = crate::session::note();
+                match crate::attempts::run_opt("ops.blend.end_past_bend", || {
+                    end_past_bend::blend_past_bend(body, asked, kind, options)
                 }) {
                     Ok(Some(made)) => {
                         return Ok(Blended {

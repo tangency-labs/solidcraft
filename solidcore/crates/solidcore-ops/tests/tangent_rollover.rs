@@ -5803,8 +5803,20 @@ fn narrowing_wall() -> Body {
     narrowing_wall_between(0.0, 3.8)
 }
 
+/// The edges that go on smoothly from the edge `e` of `b`, with it.
+fn chain(b: &Body, e: usize) -> Vec<usize> {
+    solidcore_ops::blend::tangent_chain(b, None, &[e], &[], 2_f64.to_radians())
+        .unwrap()
+        .members
+}
+
 /// [`narrowing_wall`] with its cut from height `a` at y = -16 to `b` at y = 16.
 fn narrowing_wall_between(a: f64, b: f64) -> Body {
+    narrowing_wall_longer(a, b, 0.0)
+}
+
+/// [`narrowing_wall_between`], the bar and its cut running on by `more` past y = 16.
+fn narrowing_wall_longer(a: f64, b: f64, more: f64) -> Body {
     use solidcore_ops::prism::extrude_planar_regions;
     use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
     let v = Vec2::new;
@@ -5837,9 +5849,11 @@ fn narrowing_wall_between(a: f64, b: f64) -> Body {
         },
         holes: vec![],
     };
-    let bar = extrude_planar_regions(&Plane::XZ, &[section], -16.0, 16.0).unwrap();
+    let bar = extrude_planar_regions(&Plane::XZ, &[section], -16.0, 16.0 + more).unwrap();
+    let end = b + (b - a) / 32.0 * more;
+    let far = 16.0 + more;
     let below = Region2 {
-        outer: Loop2::polygon(&[v(-16.0, a), v(-16.0, -2.0), v(16.0, -2.0), v(16.0, b)]),
+        outer: Loop2::polygon(&[v(-16.0, a), v(-16.0, -2.0), v(far, -2.0), v(far, end)]),
         holes: vec![],
     };
     let cutter = extrude_planar_regions(&Plane::YZ, &[below], -20.0, 20.0).unwrap();
@@ -5976,25 +5990,30 @@ fn a_round_whose_wall_contact_crosses_a_tangent_edge_partway_rolls_onto_the_cyli
     }
 }
 
-/// The fit margin: a thousand of the edge's tolerance, 1e-5.
-const NARROWING_FIT_MARGIN: f64 = 1000.0 * 1e-5;
+/// The radius a refused round of [`narrowing_wall`] names. A round's rail stays on the wall as far
+/// as its top corner (10, 16, 4) up to `0.2 / q`, and up to the kernel's bound `0.2 q` the
+/// roll-over crosses the end face
+/// ([`a_round_whose_roll_over_crosses_the_end_face_is_a_longer_bar_s_cut_off`]) and builds. The
+/// refusal names the largest size of three decimals under the bound that builds: 0.201, as
+/// `0.2 q` is 0.201405.
+fn narrowing_wall_named_radius() -> f64 {
+    let (named, bound) = (0.201, 0.2 * slope_q());
+    assert!(named < bound && bound < named + 0.001);
+    named
+}
 
 /// SolidCraft #15767 (review of #20757): the app-built [`narrowing_wall`] rounded wider than
 /// its R3 cylinder. The rail leaves the wall across the smooth edge onto the cylinder at the
 /// end face's side edge, but no ball of radius r > 3 touches the convex cylinder there from the
 /// round's side: the cylinder's offset by the ball, `1 - r / 3` times its motion around it,
-/// folds back. So the rail does not roll over there, and the round stays refused as on main,
-/// naming the radius on the wall of
-/// [`a_round_whose_rolled_rail_cannot_be_rolled_is_refused_naming_the_radius_on_the_wall`] with
-/// the same derivation and allowance (the app body's edge has the same length; measured: 4.5e-16
-/// from the test body's size at r 3.5). Before the fold test, r 3.5 rolled over and failed to
+/// folds back. So the rail does not roll over there, and the round stays refused, naming
+/// [`narrowing_wall_named_radius`]. Before the fold test, r 3.5 rolled over and failed to
 /// build the round's side intersection (a bare `BlendFailed`).
 #[test]
 fn the_app_built_narrowing_wall_wider_than_its_cylinder_stays_refused_naming_the_radius_on_the_wall(
 ) {
     fixes();
-    let q = slope_q();
-    let want = 0.2 * q - NARROWING_FIT_MARGIN + 2e-9 * 32.0 * q * SLOPE;
+    let want = narrowing_wall_named_radius();
     for r in [3.25, 3.5, 3.75] {
         let b = Body::from_smb(
             include_bytes!("data/issue_15767_narrowing_wall_from_the_app.smb").to_vec(),
@@ -6023,18 +6042,12 @@ fn the_app_built_narrowing_wall_wider_than_its_cylinder_stays_refused_naming_the
 /// which its rail stays on the wall: the ball touching the wall's top edge z = 4 and the cut, in
 /// the section square to the edge through its end (10, 16, 3.8). Its centre is r from the wall
 /// at z = 4 and that section's plane `(y - 16) + s (z - 3.8) = 0` puts it at y = 16 - 0.2 s,
-/// where the cut is `1.9 + s y` high: `(4 - 1.9 - s y) / q = (0.2 + 0.2 s^2) / q = 0.2 q`. Less
-/// the fit margin, as on main (0.1914), plus the search's inset (below). The named size builds.
+/// where the cut is `1.9 + s y` high: `(4 - 1.9 - s y) / q = (0.2 + 0.2 s^2) / q = 0.2 q`. That
+/// is rounded down to three decimals ([`narrowing_wall_named_radius`]). The named size builds.
 #[test]
 fn a_round_whose_rolled_rail_cannot_be_rolled_is_refused_naming_the_radius_on_the_wall() {
     fixes();
-    // The search (`largest_size_on_its_faces`) keeps the ball's centre inside the rounded
-    // edge's ends by `1e-9 (1 + length)` of its parameter. That interval is [0, 1], so 2e-9 of
-    // it. The edge is 32 q long, so that is 2e-9 * 32 q along it, and the limiting radius
-    // `(2.1 - s y) q` falls by s per unit along it (y runs 1 / q per unit). The inset raises
-    // the size by 2e-9 * 32 q s = 7.653e-9 (measured: 2.4e-14 off it).
-    let q = slope_q();
-    let want = 0.2 * q - NARROWING_FIT_MARGIN + 2e-9 * 32.0 * q * SLOPE;
+    let want = narrowing_wall_named_radius();
     for r in [2.0, 2.5, 3.0, 3.5, 5.0] {
         let b = narrowing_wall();
         let before = b.volume(1e-9).unwrap();
@@ -6042,15 +6055,6 @@ fn a_round_whose_rolled_rail_cannot_be_rolled_is_refused_naming_the_radius_on_th
         match blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled) {
             Err(Error::TooLarge { size, why, .. }) => {
                 assert_eq!(why, Some(RoomReason::RailLeavesFace), "r {r}");
-                // The allowance, term by term:
-                // - the golden-section bracket: 2 / 32 of the side edge's [0, 1] after 32
-                //   samples, times 0.618^60 = 2.9e-13 after 60 steps, along 32 q at rate s:
-                //   (2 / 32) 2.9e-13 * 32 * q * s = 7e-14;
-                // - the centre's drop onto the rounded edge, to 1e-12 (EFF_ZERO) of distance,
-                //   at rate s: 1.2e-13;
-                // - rounding of the sizes near 0.2 through about 64 operations on coordinates
-                //   up to 16: 64 * 2.2e-16 * 16 = 2.3e-13.
-                // Together 4.2e-13; allowed 1e-12.
                 assert!((size - want).abs() <= 1e-12, "r {r}: {size} against {want}");
             }
             Err(err) => panic!("r {r}: {err:?}"),
@@ -6130,21 +6134,18 @@ fn the_app_built_narrowing_wall_rounds_with_the_section_on_the_rolled_piece() {
     }
 }
 
-/// SolidCraft #15767 (review of #20757): a round of [`narrowing_wall_between`]`(a, b)` whose
-/// rail crosses the wall's top edge z = 4 so near the end face y = 16 that its roll-over does
-/// not lie wholly before the end face. The end face's wall is `h = 4 - b` high. In the band
+/// SolidCraft #15767 (review of #20757), #41856: a round of [`narrowing_wall_between`]`(a, b)`
+/// whose rail crosses the wall's top edge z = 4 so near the end face y = 16 that its roll-over
+/// does not lie wholly before the end face. The end face's wall is `h = 4 - b` high. In the band
 /// `h / q < r < h q` the rail passes the side edge's top P = (10, 16, 4), yet the ball of the
 /// round touching the cut at its end on the end face still touches the flat wall below z = 4:
 /// the section square to the edge through the rail's roll-over point meets the cut past the end
-/// face. The round's two pieces would then part along a seam that crosses the end face, the
-/// rolled piece three-sided, which the corner does not build. It stays refused as on main,
-/// naming the radius at which the rail reaches P: the ball touching the wall at P has its centre
-/// at (10 - rho, 16, 4), whose distance to the cut is `h / q` whatever rho, so `rho = h / q`.
-/// That root is bisected until its bracket is under `1e-12 (1 + r)` (`ball_touching_on`), and
-/// the distances near 4 carry rounding under 1e-14. A round a fiftieth smaller builds.
+/// face. The round's two pieces part along a seam that crosses the end face, the rolled piece
+/// three-sided. The end face only cuts the round off, so the round is that of a bar that runs on
+/// past y = 16 ([`narrowing_wall_longer`]), whose roll-over lies wholly before its end, cut off
+/// at y = 16. A round a fiftieth smaller than `h / q` stays on the wall and builds too.
 #[test]
-fn a_round_whose_roll_over_crosses_the_end_face_stays_refused_naming_the_radius_reaching_its_side_edge(
-) {
+fn a_round_whose_roll_over_crosses_the_end_face_is_a_longer_bar_s_cut_off() {
     fixes();
     for (a, cut_b, r) in [
         (0.0_f64, 3.8_f64, 0.2_f64),
@@ -6161,22 +6162,24 @@ fn a_round_whose_roll_over_crosses_the_end_face_stays_refused_naming_the_radius_
             want < r && r < (4.0 - cut_b) * q,
             "({a}, {cut_b}) r {r}: not in the band"
         );
+        let on_edge = [10.0, 0.0, 0.5 * (a + cut_b)];
         let b = narrowing_wall_between(a, cut_b);
-        let before = b.volume(1e-9).unwrap();
-        let e = edge_at(&b, [10.0, 0.0, 0.5 * (a + cut_b)]);
-        match blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled) {
-            Err(Error::TooLarge { size, why, .. }) => {
-                assert_eq!(why, None, "({a}, {cut_b}) r {r}");
-                let allowed = 1e-12 * (1.0 + r) + 1e-14;
-                assert!(
-                    (size - want).abs() <= allowed,
-                    "({a}, {cut_b}) r {r}: {size} against {want}"
-                );
-            }
-            Err(err) => panic!("({a}, {cut_b}) r {r}: {err:?}"),
-            Ok(_) => panic!("({a}, {cut_b}) r {r}: built"),
-        }
-        assert_eq!(b.volume(1e-9).unwrap().to_bits(), before.to_bits());
+        let e = edge_at(&b, on_edge);
+        blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled)
+            .unwrap_or_else(|err| panic!("({a}, {cut_b}) r {r}: {err:?}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "({a}, {cut_b}) r {r}: {report}");
+        let long = narrowing_wall_longer(a, cut_b, 1.5);
+        let edges = chain(&long, edge_at(&long, on_edge));
+        let sizes = vec![r; edges.len()];
+        blend(&long, Blend::Round, &edges, &sizes, &[], Corners::Filled).unwrap();
+        let past = make_box([-1.0, 16.0, -1.0], [12.0, 4.0, 9.0]).unwrap();
+        let cut = boolean(long, past, BooleanOp::Subtract).unwrap().unwrap();
+        let (volume, cut) = (b.volume(1e-9).unwrap(), cut.volume(1e-9).unwrap());
+        assert!(
+            (volume - cut).abs() < 1e-7,
+            "({a}, {cut_b}) r {r}: {volume}, not {cut}"
+        );
         let smaller = narrowing_wall_between(a, cut_b);
         let e = edge_at(&smaller, [10.0, 0.0, 0.5 * (a + cut_b)]);
         blend(
@@ -12712,5 +12715,320 @@ mod round_consumes_small_arc {
             };
             check(&b, want);
         }
+    }
+}
+
+/// A blend whose contact line rolls over a smooth bend of the wall beside its edge just past the
+/// edge's end, where the end face cuts the blend's section at the bend (SolidCraft #41856).
+///
+/// The part is a block `16 x 20 x 14` with the slope `z = y + 4` cut down from its top. Its wall
+/// `x = 0` runs straight up to `y = 12`, 2 past the end `(0, 10, 14)` of the slope's edge, and
+/// goes on as an arc of radius 8 about `(8, 12)`.
+mod bend_past_the_end {
+    use super::*;
+    use solidcore_ops::prism::extrude_planar_regions;
+    use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
+
+    const BEND: f64 = 12.0;
+    const RADIUS: f64 = 8.0;
+    const TOP: f64 = 14.0;
+
+    fn prism(plane: &Plane, outer: Loop2, from: f64, to: f64) -> Body {
+        let holes = Vec::new();
+        extrude_planar_regions(plane, &[Region2 { outer, holes }], from, to).unwrap()
+    }
+
+    fn polygon(points: &[[f64; 2]]) -> Loop2 {
+        Loop2::polygon(
+            &points
+                .iter()
+                .map(|q| Vec2::new(q[0], q[1]))
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    /// The part, `top` high; its wall bends at `y = 12` (`bends`) or runs straight on. And the
+    /// slope's edge on the wall.
+    fn part(bends: bool, top: f64) -> (Body, usize) {
+        fixes();
+        let mut outline = polygon(&[[0.0, 20.0], [0.0, 0.0], [16.0, 0.0], [16.0, 20.0]]);
+        if bends {
+            outline = polygon(&[
+                [0.0, BEND],
+                [0.0, 0.0],
+                [16.0, 0.0],
+                [16.0, 20.0],
+                [8.0, 20.0],
+            ]);
+            outline.segs.pop();
+            outline.segs.push(Seg2::Arc {
+                center: Vec2::new(RADIUS, BEND),
+                radius: RADIUS,
+                start: PI / 2.0,
+                sweep: PI / 2.0,
+            });
+        }
+        let block = prism(&Plane::XY, outline, 0.0, top);
+        let over = polygon(&[[0.0, 4.0], [top - 4.0, top], [0.0, top]]);
+        let over = prism(&Plane::YZ, over, -1.0, 17.0);
+        let b = boolean(block, over, BooleanOp::Subtract).unwrap().unwrap();
+        let e = edge_at(&b, [0.0, 5.0, 9.0]);
+        (b, e)
+    }
+
+    /// What the chamfer `d`, one flat cut, takes off the part: over each point of the plan, the
+    /// height between the slope or the top and the plane `x + (y + 4 - z) / sqrt 2 = d`, summed
+    /// across the plan in closed form and along it by Simpson's rule in `s`, `y = 12 - 8 sin s`
+    /// past the bend.
+    fn chamfer_removed(bends: bool, d: f64) -> f64 {
+        let strip = |y: f64, wall: f64| {
+            let across = d + (TOP.min(y + 4.0) - (y + 4.0)) / 2_f64.sqrt() - wall;
+            across.max(0.0) * across.max(0.0) / 2_f64.sqrt()
+        };
+        let simpson = |from: f64, to: f64, f: &dyn Fn(f64) -> f64| {
+            let n = 2000_u32;
+            let h = (to - from) / f64::from(n);
+            (0..=n)
+                .map(|i| {
+                    let weight = match i {
+                        0 => 1.0,
+                        i if i == n => 1.0,
+                        i if i % 2 == 1 => 4.0,
+                        _ => 2.0,
+                    };
+                    weight * f(from + h * f64::from(i))
+                })
+                .sum::<f64>()
+                * h
+                / 3.0
+        };
+        let beyond: &dyn Fn(f64) -> f64 = if bends {
+            &|s| {
+                strip(BEND + RADIUS * det::sin(s), RADIUS * (1.0 - det::cos(s)))
+                    * RADIUS
+                    * det::cos(s)
+            }
+        } else {
+            &|s| strip(BEND + RADIUS * det::sin(s), 0.0) * RADIUS * det::cos(s)
+        };
+        // the slope's strip is `d` wide all along, `y` from 0 to 10
+        d * d / 2_f64.sqrt() * 10.0
+            + simpson(10.0, BEND, &|y| strip(y, 0.0))
+            + simpson(0.0, PI / 2.0, beyond)
+    }
+
+    fn blended(b: &Body, e: usize, kind: Blend, size: f64) -> f64 {
+        blend(b, kind, &[e], &[size], &[], Corners::Filled)
+            .unwrap_or_else(|err| panic!("{kind:?} {size}: {err:?}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{kind:?} {size}: {report}");
+        b.volume(1e-9).unwrap()
+    }
+
+    /// Below `sqrt 2` the contact line ends before the bend; past it, it crosses the bend.
+    #[test]
+    fn a_chamfer_past_a_smooth_bend_is_one_flat_cut() {
+        for bends in [false, true] {
+            for d in [1.0, 1.41, 1.42, 2.0, 2.5] {
+                let (b, e) = part(bends, TOP);
+                let (faces, before) = (b.counts().unwrap()[0], b.volume(1e-9).unwrap());
+                let taken = before - blended(&b, e, Blend::Chamfer, d);
+                let want = chamfer_removed(bends, d);
+                assert!(
+                    (taken - want).abs() < 1e-5,
+                    "bends {bends} d {d}: takes {taken}, not {want}"
+                );
+                assert_eq!(b.counts().unwrap()[0], faces + 1, "bends {bends} d {d}");
+            }
+        }
+    }
+
+    /// The round is the one of the taller part, whose edge runs on past the bend, cut off at the
+    /// top. The volumes at 2 and 2.5 are those of a ball rolled on the slope and the wall, the
+    /// bend among it, integrated apart from the kernel.
+    #[test]
+    fn a_round_past_a_smooth_bend_goes_on_over_it() {
+        for (bends, r, want) in [
+            (false, 2.0, 3667.0933),
+            (false, 2.5, 3659.5337),
+            (true, 1.0, 3484.5860),
+            (true, 1.41, 3481.4143),
+            (true, 1.42, 0.0),
+            (true, 2.0, 3474.8068),
+            (true, 2.5, 3467.2077),
+        ] {
+            let (b, e) = part(bends, TOP);
+            let volume = blended(&b, e, Blend::Round, r);
+            let (tall, e) = part(bends, 30.0);
+            let edges = chain(&tall, e);
+            let sizes = vec![r; edges.len()];
+            blend(&tall, Blend::Round, &edges, &sizes, &[], Corners::Filled).unwrap();
+            let above = make_box([-1.0, -1.0, TOP], [18.0, 22.0, 20.0]).unwrap();
+            let cut = boolean(tall, above, BooleanOp::Subtract).unwrap().unwrap();
+            let cut = cut.volume(1e-9).unwrap();
+            assert!(
+                (volume - cut).abs() < 1e-4,
+                "bends {bends} r {r}: {volume}, not {cut}"
+            );
+            if want > 0.0 {
+                assert!(
+                    (volume - want).abs() < 2e-4,
+                    "bends {bends} r {r}: {volume}, not {want}"
+                );
+            }
+        }
+    }
+
+    /// A slope that starts low over the part's bottom: the round's contact line leaves the wall
+    /// over the bottom at that end, and crosses the wall's bend past the other. The round is the
+    /// one of the taller part, whose edge runs on past the bend, cut off at the top.
+    #[test]
+    fn a_round_that_starts_low_goes_on_over_the_bend_past_its_end() {
+        const SLOPE: f64 = 0.6;
+        const START: f64 = 1.7;
+        const HIGH: f64 = 22.0;
+        const ROUND: f64 = 1.9;
+        fixes();
+        let end = (HIGH - START) / SLOPE;
+        let made = |top: f64| {
+            let (bend, turn) = (end + 2.2, 6.0);
+            let mut outline = polygon(&[
+                [0.0, bend],
+                [0.0, 0.0],
+                [20.0, 0.0],
+                [20.0, 80.0],
+                [turn, 80.0],
+                [turn, bend + turn],
+            ]);
+            outline.segs.pop();
+            outline.segs.push(Seg2::Arc {
+                center: Vec2::new(turn, bend),
+                radius: turn,
+                start: PI / 2.0,
+                sweep: PI / 2.0,
+            });
+            let (front, over) = (-10.0, 90.0);
+            let above = polygon(&[
+                [front, START + SLOPE * front],
+                [(over - START) / SLOPE, over],
+                [front, over],
+            ]);
+            let above = prism(&Plane::YZ, above, -1.0, 21.0);
+            let block = prism(&Plane::XY, outline, 0.0, top);
+            let b = boolean(block, above, BooleanOp::Subtract).unwrap().unwrap();
+            let e = edge_at(&b, [0.0, end / 2.0, START + SLOPE * end / 2.0]);
+            (b, e)
+        };
+        let (b, e) = made(HIGH);
+        let volume = blended(&b, e, Blend::Round, ROUND);
+        let (tall, e) = made(HIGH + 8.0);
+        let edges = chain(&tall, e);
+        let sizes = vec![ROUND; edges.len()];
+        blend(&tall, Blend::Round, &edges, &sizes, &[], Corners::Filled).unwrap();
+        let above = make_box([-1.0, -1.0, HIGH], [30.0, 90.0, 20.0]).unwrap();
+        let cut = boolean(tall, above, BooleanOp::Subtract).unwrap().unwrap();
+        let cut = cut.volume(1e-9).unwrap();
+        assert!((volume - cut).abs() < 1e-4, "{volume}, not {cut}");
+    }
+
+    /// A boss on the top, `gap` past the slope's end: the raised slope would run into it where the
+    /// top is raised by more than `gap`. The blend takes off what it does without the boss, or is
+    /// refused; it takes nothing of the boss.
+    #[test]
+    fn a_boss_beside_the_slope_keeps_its_material() {
+        for (gap, sizes) in [(0.6, [1.42, 2.0, 2.5]), (3.0, [1.42, 2.0, 2.5])] {
+            for r in sizes {
+                let (b, e) = part(true, TOP);
+                let taken = b.volume(1e-9).unwrap() - blended(&b, e, Blend::Round, r);
+                let (b, _) = part(true, TOP);
+                let boss = make_cylinder([10.0, 11.0 + gap, TOP - 1.0], 1.0, 4.0).unwrap();
+                let b = boolean(b, boss, BooleanOp::Union).unwrap().unwrap();
+                let e = edge_at(&b, [0.0, 5.0, 9.0]);
+                let before = b.volume(1e-9).unwrap();
+                match blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled) {
+                    Ok(_) => {
+                        assert!(b.check(CheckLevel::All).unwrap().is_valid());
+                        let with_boss = before - b.volume(1e-9).unwrap();
+                        assert!(
+                            (with_boss - taken).abs() < 1e-5,
+                            "gap {gap} r {r}: {with_boss}, not {taken}"
+                        );
+                    }
+                    Err(e) => assert!(gap < 1.0 && r < 2.5, "gap {gap} r {r}: {e:?}"),
+                }
+            }
+        }
+    }
+
+    /// A lug whose slope runs on into an arc below: the end face `y = -end`, the wall `x = 0`
+    /// bent towards the top by a round of radius 4 that starts at `z = 1.1`. And the edges of the
+    /// slope and the arc on the wall (and, where they reach the bend, on it).
+    fn lug(end: f64) -> (Body, Vec<usize>) {
+        fixes();
+        let mut outline = polygon(&[
+            [4.964_466_094_067_263, -7.035_533_905_932_737],
+            [20.0, -7.035_533_905_932_737],
+            [20.0, 5.1],
+            [-end, 5.1],
+            [-end, end],
+            [3.5, -3.5],
+        ]);
+        outline.segs.pop();
+        outline.segs.push(Seg2::Arc {
+            center: Vec2::new(-0.035_533_905_932_737, -7.035_533_905_932_737),
+            radius: 5.0,
+            start: PI / 4.0,
+            sweep: -PI / 4.0,
+        });
+        let b = prism(&Plane::YZ, outline, -8.0, 0.0);
+        let rim = edge_at(&b, [0.0, (20.0 - end) / 2.0, 5.1]);
+        blend(&b, Blend::Round, &[rim], &[4.0], &[], Corners::Filled).unwrap();
+        let edges = chain(&b, edge_at(&b, [0.0, 2.0, -2.0]));
+        (b, edges)
+    }
+
+    /// The blends of the lug's slope and arc go on over the bend past the slope's end: those of
+    /// the lug whose slope itself runs on past the bend, cut off at the end face.
+    #[test]
+    fn a_tangent_chain_ending_before_a_smooth_bend_is_blended_over_it() {
+        for kind in [Blend::Round, Blend::Chamfer] {
+            for size in [0.7, 0.85, 1.0, 1.2] {
+                let (b, edges) = lug(0.0);
+                let sizes = vec![size; edges.len()];
+                blend(&b, kind, &edges, &sizes, &[], Corners::Filled)
+                    .unwrap_or_else(|err| panic!("{kind:?} {size}: {err:?}"));
+                assert!(b.check(CheckLevel::All).unwrap().is_valid());
+                let volume = b.volume(1e-9).unwrap();
+                let (long, edges) = lug(2.0);
+                let sizes = vec![size; edges.len()];
+                blend(&long, kind, &edges, &sizes, &[], Corners::Filled).unwrap();
+                let past = make_box([-9.0, -4.0, -8.0], [10.0, 4.0, 14.0]).unwrap();
+                let cut = boolean(long, past, BooleanOp::Subtract).unwrap().unwrap();
+                let cut = cut.volume(1e-9).unwrap();
+                assert!(
+                    (volume - cut).abs() < 1e-4,
+                    "{kind:?} {size}: {volume}, not {cut}"
+                );
+            }
+        }
+    }
+
+    /// A ball larger than the bend's own room is still refused, naming a size that builds, and a
+    /// chamfer that would take the whole part is refused; either leaves the part as it was.
+    #[test]
+    fn a_blend_with_no_room_past_a_smooth_bend_is_refused() {
+        let (b, e) = part(true, TOP);
+        let before = b.volume(1e-9).unwrap();
+        let round = blend(&b, Blend::Round, &[e], &[7.0], &[], Corners::Filled);
+        let chamfer = blend(&b, Blend::Chamfer, &[e], &[60.0], &[], Corners::Filled);
+        assert!(chamfer.is_err());
+        assert_eq!(b.volume(1e-9).unwrap().to_bits(), before.to_bits());
+        let Err(Error::TooLarge {
+            below: Some(below), ..
+        }) = round
+        else {
+            panic!("a round of 7 is not refused with a size: {:?}", round.err());
+        };
+        blended(&b, e, Blend::Round, below * 0.999);
     }
 }

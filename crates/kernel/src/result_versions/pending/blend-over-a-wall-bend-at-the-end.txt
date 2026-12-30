@@ -1,0 +1,1 @@
+blend: a round reduced to fit, where the wall beside it bends smoothly just past its edge's end, takes the larger size that builds there now (#41856)
