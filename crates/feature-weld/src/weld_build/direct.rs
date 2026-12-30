@@ -73,16 +73,29 @@ fn stretches(on: [(&Body, Track); 2], ends: Option<[f64; 2]>, least: f64) -> Opt
         let asked: Vec<Vec3> = pieces.iter().flat_map(places).collect();
         let found = body.points_within_faces(&asked, TOUCH).ok().filter(|found| found.len() == asked.len())?;
         let asked = found.chunks(3).zip(asked.chunks(3));
+        let mut unheld = Vec::new();
         for ((held, &[from, to]), (found, asked)) in held.iter_mut().zip(&pieces).zip(asked) {
             let (&[middle, start, end], Some(&p)) = (found, asked.first()) else { return None };
-            let bends = start && !rim(from) || end && !rim(to);
-            if !middle && (bends || !matches!(body.classify_point(p), Ok(PointClass::Outside))) {
-                return None;
+            if !middle {
+                if start && !rim(from) || end && !rim(to) {
+                    return None;
+                }
+                unheld.push(p);
             }
             *held &= middle;
         }
+        if !all_outside(body, &unheld) {
+            return None;
+        }
     }
     Some(track::stretches(&pieces, &held, ends.is_none(), least))
+}
+
+/// Whether every one of `points` is outside `body`, asked all at once: a row of holes leaves as many
+/// pieces as holes, and a point at a time each one reads the whole body again (#44336).
+fn all_outside(body: &Body, points: &[Vec3]) -> bool {
+    points.is_empty()
+        || body.classify_points(points).is_ok_and(|found| found.len() == points.len() && found.iter().all(|c| *c == PointClass::Outside))
 }
 
 /// The places where an edge of `body` lying in the face of `track` crosses it. `None` where an edge has
