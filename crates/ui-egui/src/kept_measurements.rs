@@ -250,7 +250,7 @@ fn by_id(list: Value) -> HashMap<ObjectId, Value> {
 
 /// Measure on a copy of the session, off the window's thread (the web has no threads: here).
 fn start(app: &mut SolveApp, design: Design) {
-    let mut copy = crate::control_job::copy_session_for_read(&app.session, "measurement.list");
+    let mut copy = crate::control_job::copy_session_for_read(&app.session, "measurement.list", &Value::Null);
     let progress = Arc::new(Progress::default());
     let watched = progress.clone();
     let (tx, reply) = std::sync::mpsc::channel();
