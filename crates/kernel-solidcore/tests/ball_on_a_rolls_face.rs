@@ -38,6 +38,7 @@ fn ends(e: &EdgeSpec) -> (Vec3, Vec3) {
     match e {
         EdgeSpec::Line { a, b } | EdgeSpec::Arc { a, b, .. } => (*a, *b),
         EdgeSpec::Chain { ctrl, .. } => (ctrl.first().copied().unwrap_or_default(), ctrl.last().copied().unwrap_or_default()),
+        EdgeSpec::Rational(s) => (s.start(), s.end()),
     }
 }
 

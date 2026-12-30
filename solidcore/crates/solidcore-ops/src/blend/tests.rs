@@ -25,6 +25,120 @@ fn laws_are_checked_as_their_data() {
     ));
 }
 
+/// A ball of radius 10 with a bore of radius 6 through its centre leaning 45 degrees, and the
+/// bore's rim on the upper side (#41978). A pole of the ball lies 1.418 from it, so a round of 1
+/// is refused until the ball is placed with its poles off the rim.
+#[allow(clippy::disallowed_methods)] // finds the edges the test picks, not ops computing geometry
+fn ball_with_a_leaning_bore() -> (Body, Vec<usize>) {
+    let tool = crate::make_cylinder([0.0, 0.0, -20.0], 6.0, 40.0).unwrap();
+    let lean = crate::affine::rotation([0.0; 3], [0.0, 1.0, 0.0], std::f64::consts::FRAC_PI_4);
+    tool.transform(&lean.unwrap()).unwrap();
+    let ball = crate::make_sphere([0.0; 3], 10.0).unwrap();
+    let part = crate::boolean::boolean(ball, tool, crate::BooleanOp::Subtract);
+    let part = part.unwrap().unwrap();
+    let rim = measure_body("rim", &part, |k, b| {
+        let mut rim = Vec::new();
+        for (i, e) in b.edge_list().to_vec().into_iter().enumerate() {
+            let along = edge::interval(b, e)?;
+            let Some(curve) = edge::curve(b, e)? else {
+                continue;
+            };
+            let at = curve.evaluate_point(k, along.evaluate(0.5))?;
+            let height = (at.x + at.z) * std::f64::consts::FRAC_1_SQRT_2;
+            if edge::faces(b, e, None)?.len() == 2 && (height - 8.0).abs() < 1e-6 {
+                rim.push(i);
+            }
+        }
+        Ok(rim)
+    })
+    .unwrap();
+    assert!(!rim.is_empty());
+    (part, rim)
+}
+
+/// One run of a round of 1 on `rim`, with none of the tries around it.
+fn round_once(body: &Body, rim: &[usize]) -> Result<Blended> {
+    blend_routes(
+        body,
+        None,
+        Blend::Round,
+        rim,
+        &[1.0],
+        &[],
+        &[],
+        Corners::Filled,
+        BlendOptions::default(),
+        InTurn::No,
+        SplitEnds::No,
+    )
+}
+
+/// Of two refusals beside a ball's pole the one returned comes with its own words: the first's,
+/// or the second's where its largest fit is larger and builds.
+#[test]
+fn a_refusal_beside_a_ball_s_pole_keeps_its_own_words() {
+    let (body, rim) = ball_with_a_leaning_bore();
+    let too_large = |size: f64| Error::TooLarge {
+        size,
+        kind: FitKind::Radius,
+        at: None,
+        face: None,
+        why: None,
+        builds: false,
+        below: None,
+    };
+    for (size, builds, words) in [
+        (0.2, true, "first"),
+        (0.9, true, "second"),
+        (0.9, false, "first"),
+    ] {
+        let second = too_large(size);
+        let runs = std::cell::Cell::new(0);
+        let asked = SecondRun::Edges(&body, &rim, picked_ends(&body, &rim));
+        let made = or_with_poles_off(
+            &asked,
+            |at| Ok(builds && at == size),
+            || {
+                runs.set(runs.get() + 1);
+                if runs.get() == 1 {
+                    assert!(round_once(&body, &rim).is_err());
+                    crate::session::failure_back((None, Some("first".into())));
+                    Err::<(), _>(too_large(0.5))
+                } else {
+                    crate::session::failure_back((None, Some("second".into())));
+                    Err(second.clone())
+                }
+            },
+        );
+        assert_eq!(runs.get(), 2, "a pole beside the rim");
+        let first = words == "first";
+        assert_eq!(made, Err(if first { too_large(0.5) } else { second }));
+        assert_eq!(crate::session::failed_so_far().1.as_deref(), Some(words));
+    }
+}
+
+/// Another call that changes the body between the two runs beside a ball's pole: the picks may
+/// name other edges now, so the second run doesn't start.
+#[test]
+fn a_body_changed_before_the_second_run_beside_a_pole_is_left_alone() {
+    let (body, rim) = ball_with_a_leaning_bore();
+    let runs = std::cell::Cell::new(0);
+    let asked = SecondRun::Edges(&body, &rim, picked_ends(&body, &rim));
+    let made = or_with_poles_off(
+        &asked,
+        |_| Ok(false),
+        || {
+            runs.set(runs.get() + 1);
+            let made = round_once(&body, &rim);
+            body.transform(&crate::affine::translation([1.0, 0.0, 0.0]).unwrap())
+                .unwrap();
+            made
+        },
+    );
+    assert_eq!(made.err(), Some(Error::ChangedMeanwhile));
+    assert_eq!(runs.get(), 1);
+}
+
 /// The crease trim's refusal (a blend past its faces would crease the face that runs on
 /// tangentially from a face it rolls on) names why: its rail leaves the face it rolls on.
 #[test]
@@ -636,7 +750,14 @@ fn sides_in_turns_leave_shared_vertex_refusals_unchanged() {
         };
         for sides in [[Side::Concave, Side::Convex], [Side::Convex, Side::Concave]] {
             for alone in [false, true] {
-                let made = sides_in_turns(&body, asked, BlendOptions::default(), sides, alone);
+                let made = sides_in_turns(
+                    &body,
+                    asked,
+                    BlendOptions::default(),
+                    sides,
+                    alone,
+                    OntoEarlier::Allowed,
+                );
                 assert!(made.unwrap().is_none());
             }
         }
@@ -699,7 +820,8 @@ fn concave_first_sides_in_turns_refuses_when_convex_turn_touches_concave_round()
         low_asked,
         opts,
         [Side::Concave, Side::Convex],
-        true
+        true,
+        OntoEarlier::Allowed
     )
     .unwrap()
     .is_none());
@@ -711,7 +833,8 @@ fn concave_first_sides_in_turns_refuses_when_convex_turn_touches_concave_round()
         low_asked,
         opts,
         [Side::Convex, Side::Concave],
-        true
+        true,
+        OntoEarlier::Allowed
     )
     .unwrap()
     .is_some());
@@ -742,7 +865,8 @@ fn concave_first_sides_in_turns_refuses_when_convex_turn_touches_concave_round()
         tall_asked,
         opts,
         [Side::Concave, Side::Convex],
-        true
+        true,
+        OntoEarlier::Allowed
     )
     .unwrap()
     .is_some());
@@ -751,7 +875,8 @@ fn concave_first_sides_in_turns_refuses_when_convex_turn_touches_concave_round()
         tall_asked,
         opts,
         [Side::Convex, Side::Concave],
-        true
+        true,
+        OntoEarlier::Allowed
     )
     .unwrap()
     .is_some());
@@ -863,9 +988,12 @@ fn an_edge_left_on_a_crease_is_seen_and_a_rounded_one_is_not() {
     for r in [0.5, 1.0] {
         let out = part.copy().unwrap();
         blend(&out, Blend::Round, &[top], &[r], &[], Corners::Filled).unwrap();
-        assert!(left_sharp(&part, &[foot], &out).unwrap(), "{r}");
-        assert!(left_sharp(&part, &[top, foot], &out).unwrap(), "{r}");
-        assert!(!left_sharp(&part, &[top], &out).unwrap(), "{r}");
+        assert!(left_sharp(&part, &[foot], &out).unwrap().is_some(), "{r}");
+        assert!(
+            left_sharp(&part, &[top, foot], &out).unwrap().is_some(),
+            "{r}"
+        );
+        assert!(left_sharp(&part, &[top], &out).unwrap().is_none(), "{r}");
     }
 }
 
@@ -923,8 +1051,10 @@ fn a_refused_attempt_leaves_no_narrow_width_for_the_retry_that_builds() {
 
     let runs = std::cell::Cell::new(0);
     let made = held_or_one_offset(
+        Blend::Chamfer,
         &part,
         true,
+        |_| Ok(false),
         || {
             runs.set(runs.get() + 1);
             if runs.get() == 1 {
@@ -947,12 +1077,49 @@ fn a_refused_attempt_leaves_no_narrow_width_for_the_retry_that_builds() {
     assert_eq!((made, runs.get()), (Ok(()), 2));
     assert_eq!(take_narrow_rim_chamfer(), None);
 
-    held_or_one_offset(&part, true, || rolled().map(|_| ()), || Ok(None)).unwrap();
+    held_or_one_offset(
+        Blend::Chamfer,
+        &part,
+        true,
+        |_| Ok(false),
+        || rolled().map(|_| ()),
+        || Ok(None),
+    )
+    .unwrap();
     let [width, asked] = take_narrow_rim_chamfer().expect("the built chamfer's width");
     assert!(
         width < asked && (asked - 1.5).abs() < 1e-9,
         "{width} of {asked}"
     );
+}
+
+/// A box's top front edge, from (0, 0, 10) to (20, 0, 10), against another box with an edge
+/// from (10, -5, 10) to (10, 5, 10): the two cross at each other's middle, and neither runs
+/// along the other. Against the box itself the edge is named, by its place among those asked.
+#[test]
+fn an_edge_crossing_a_picked_edge_at_its_middle_does_not_leave_it_sharp() {
+    let part = crate::make_box([0.0; 3], [20.0, 10.0, 10.0]).unwrap();
+    let across = crate::make_box([10.0, -5.0, 5.0], [20.0, 10.0, 5.0]).unwrap();
+    let [back, front] = [10.0, 0.0].map(|y| {
+        measure_body("box_edge", &part, |k, b| {
+            let q = Vec3::new(5.0, y, 10.0);
+            for (i, e) in b.edge_list().to_vec().into_iter().enumerate() {
+                if runs_through(k, b, e, (q, 1e-6))? {
+                    return Ok(Ok::<_, Error>(Some(i)));
+                }
+            }
+            Ok(Ok(None))
+        })
+        .unwrap()
+        .unwrap()
+        .unwrap()
+    });
+    assert_eq!(left_sharp(&part, &[front], &across).unwrap(), None);
+    assert_eq!(
+        left_sharp(&part, &[back, front], &part.copy().unwrap()).unwrap(),
+        Some(0)
+    );
+    assert_eq!(left_sharp(&part, &[front], &part).unwrap(), Some(0));
 }
 
 /// Another call's edit of the body right after the picks' places were read, before the rims are
@@ -1194,4 +1361,95 @@ fn an_inconclusive_run_out_probe_leaves_the_session_its_turn_unless_stopped() {
         run_out_if_planned(Err(Error::ChangedMeanwhile), unused),
         Err(Error::ChangedMeanwhile)
     ));
+}
+
+/// #42324: a curvature round is not tried a second time with the vertices of smooth touching
+/// edges set apart, as chamfers are not. The second try is only for rounds.
+///
+/// The pipe foot touching the circle under a dome is a chain that `touches_smooth_edges` finds.
+/// Its curvature round is refused, and the second pass is not run. Without the skip, the
+/// second pass would run once and still leave the round refused.
+#[test]
+fn curvature_rounds_skip_the_touches_apart_second_try() {
+    use crate::affine::{rotation, then, translation};
+    use crate::boolean::boolean;
+    use crate::{make_cylinder, make_sphere, BooleanOp};
+    use solidcore::query::api_queries::edge_closest_point;
+    use solidcore::Vec3;
+
+    assert!(Section::Chamfer {
+        sizes: &[],
+        along: &[]
+    }
+    .skips_touches_apart());
+    assert!(Section::Curvature(&[1.0]).skips_touches_apart());
+    for (what, section) in [
+        ("round", Section::Round(&[1.0])),
+        ("chord", Section::Chord(&[1.0])),
+        ("variable", Section::Variable(1.0)),
+        (
+            "conic",
+            Section::Conic {
+                sizes: &[],
+                along: &[],
+            },
+        ),
+    ] {
+        assert!(!section.skips_touches_apart(), "{what}");
+    }
+
+    crate::session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied())
+        .unwrap();
+    let wall = make_cylinder([0.0; 3], 20.0, 30.0).unwrap();
+    let ball = make_sphere([0.0, 0.0, 30.0], 20.0).unwrap();
+    let tank = boolean(wall, ball, BooleanOp::Union).unwrap().unwrap();
+    let pipe = make_cylinder([0.0; 3], 5.0, 59.0).unwrap();
+    let along = then(
+        &rotation([0.0; 3], [0.0, 1.0, 0.0], std::f64::consts::FRAC_PI_2).unwrap(),
+        &translation([0.0, 0.0, 35.0]).unwrap(),
+    )
+    .unwrap();
+    pipe.transform(&along).unwrap();
+    let part = boolean(tank, pipe, BooleanOp::Union).unwrap().unwrap();
+    // A point on the pipe foot, 2 radians from the pipe's highest point:
+    // y = 5 sin 2, z = 30 + 5 - 5 cos 2, x = sqrt(20^2 - y^2 - (z - 30)^2).
+    let point = Vec3::new(18.1436671644032, 4.546487134128409, 37.08073418273571);
+    let brep = part.copy().unwrap().into_inner();
+    let (edge, distance) = brep
+        .edge_list()
+        .iter()
+        .enumerate()
+        .map(|(i, &e)| {
+            let d = edge_closest_point(&Kernel::default(), &brep, e, point)
+                .unwrap()
+                .closest
+                .distance;
+            (i, d)
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .unwrap();
+    assert!(
+        distance < 1e-4,
+        "the foot edge is {distance} from the point"
+    );
+    let mut probe = part.copy().unwrap().into_inner();
+    assert!(touches_smooth_edges(
+        &Kernel::default(),
+        &mut probe,
+        &[brep.edge_list()[edge]],
+        SMOOTH_TOUCH_DEG,
+    )
+    .unwrap());
+    let _ = take_touches_apart_runs();
+    let refused = blend_with(
+        &part,
+        Blend::Curvature,
+        &[edge],
+        &[2.0],
+        &[],
+        Corners::Filled,
+        BlendOptions::default(),
+    );
+    assert!(refused.is_err(), "{refused:?}");
+    assert_eq!(take_touches_apart_runs(), 0);
 }

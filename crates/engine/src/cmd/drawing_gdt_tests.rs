@@ -722,6 +722,50 @@ fn the_sheet_writes_a_frames_tolerance_in_the_drawings_units() {
     assert_ne!(drawn(0.127, "in"), drawn(0.127, "mm"), "not 0.127");
 }
 
+/// #30321: a frame carries words beside its tolerance: added, edited, taken away, saved and drawn,
+/// while its grammar is checked as before. A frame without them saves as it did.
+#[test]
+fn a_frame_carries_a_text_beside_its_tolerance() {
+    let (mut s, view, top, _) = fixture();
+    let frame = |text: Value, extra: Value| {
+        let mut p =
+            json!({"view": view, "controls": edge(top), "at": [10, 40], "characteristic": "flatness", "tolerance_mm": 0.1, "tolerance_text": text});
+        p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        p
+    };
+    let added = run(&mut s, FRAME_ADD, frame(json!(" TBD "), json!({})));
+    assert_eq!((added["text"].as_str(), &added["record"]["tolerance_text"]), (Some("⏥ | 0.1 TBD"), &json!("TBD")));
+    let id = added["frame"].clone();
+    let width = |reply: &Value| reply["layout"]["text_box"][1][0].as_f64().unwrap() - reply["layout"]["text_box"][0][0].as_f64().unwrap();
+
+    // The view's copy and the saved design keep it.
+    let saved = s.drawing("test").unwrap().to_json().unwrap();
+    assert_eq!(Drawing::from_json(&saved).unwrap().feature_frames.iter().next().unwrap().tolerance_text, "TBD");
+
+    // An edit of something else leaves it; "" takes it away, and the record is as one that never had it.
+    let moved = run(&mut s, FRAME_EDIT, json!({"frame": id, "set": {"tolerance_mm": 0.2}}));
+    assert_eq!(moved["changed"], json!(["zone"]));
+    assert_eq!(run(&mut s, FRAME_INSPECT, json!({"frame": id}))["text"], "⏥ | 0.2 TBD");
+    let cleared = run(&mut s, FRAME_EDIT, json!({"frame": id, "set": {"tolerance_text": ""}}));
+    assert_eq!(cleared["changed"], json!(["tolerance_text"]));
+    assert!(width(&cleared) + 8.0 < width(&moved), "{cleared} {moved}");
+    let plain = run(&mut s, FRAME_INSPECT, json!({"frame": id}));
+    assert_eq!(plain["text"], "⏥ | 0.2");
+    assert!(plain["record"].get("tolerance_text").is_none(), "{plain}");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(run(&mut s, FRAME_INSPECT, json!({"frame": id}))["text"], "⏥ | 0.2 TBD");
+
+    // The standard still refuses what it did, and a text that reads as the number or isn't in the
+    // lettering is refused.
+    let before = s.drawing("test").unwrap().to_json().unwrap();
+    assert!(refused(&mut s, FRAME_ADD, frame(json!("TBD"), json!({"diameter": true}))).contains("diameter zone"));
+    for text in ["5", "tbd", "🦀"] {
+        assert!(refused(&mut s, FRAME_ADD, frame(json!(text), json!({}))).contains("beside the tolerance"), "{text}");
+        assert!(refused(&mut s, FRAME_EDIT, json!({"frame": id, "set": {"tolerance_text": text}})).contains("beside the tolerance"), "{text}");
+    }
+    assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before);
+}
+
 /// A view copied to a sheet brings its feature control frames, as it brings its dimensions, each on
 /// the copy and a frame on a size on the copy's dimension. A datum feature isn't copied: its letter
 /// names one feature on the drawing, and the copied frames still name it.
@@ -1058,6 +1102,166 @@ fn a_model_frame_whose_face_is_lost_is_kept_and_marked_lost_and_a_deleted_datum_
     assert!(s.doc.annotations.planes.is_empty());
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(s.doc.annotations.planes.len(), 1);
+}
+
+const AUDIT: &str = "annotation.check.audit";
+
+/// A shop checklist, independent of the installed checker. Two identical Ø12 ±0.05
+/// bores, a note about the second size only, and a position frame referencing A.
+fn first_bore_report() -> (Session, Value) {
+    let mut s = model_fixture();
+    run(&mut s, "solid.cylinder", json!({"radius":6,"height":42,"base":[60,-1,15],"axis":"Y","operation":"cut","targets":["Box"],"name":"Second"}));
+    let plane = run(&mut s, "annotation.plane.add", json!({"on":{"view":"front"}}))["plane"].as_u64().unwrap();
+    let mut diameter = |x: i32| {
+        run(
+            &mut s,
+            "sketch.dimension",
+            json!({"sketch":plane,"entities":[{"edge":[x,0,15],"body":"Box"}],"type":"diameter","text_at":[x,35],
+            "tolerance":{"plus":0.05,"minus":0.05}}),
+        );
+        let sketch = &s.doc.annotations.plane(plane).unwrap().sketch;
+        sketch.constraints.iter().rev().find(|c| c.kind.is_dimension()).unwrap().id.clone()
+    };
+    let first = diameter(46);
+    let second = diameter(66);
+    assert_ne!(first, second);
+    let datum = datum_on(&mut s, plane, [40.0, 20.0, 0.0]);
+    let frame = run(
+        &mut s,
+        "annotation.frame.add",
+        json!({"plane":plane,"controls":{"dimension":second},"at":[70,40],
+        "characteristic":"position","diameter":true,"tolerance_mm":0.1,"datums":[{"letters":"A"}]}),
+    )["id"]
+        .clone();
+    let scope = json!({"document":"Plate rev A","plane":plane,"catalog_version":"shop-1","edition":"iso1101_2017_iso5459_2024"});
+    let sizes = json!({"rule":"size_pair","target":{"dimension":first}});
+    let exception = json!({"rule":"local_exception","target":{"dimension":second}});
+    let reference = json!({"rule":"datum_scope","target":{"frame":frame}});
+    let catalog = json!({"scope":scope,"obligations":[
+        {"key":sizes,"source":"internal_advice","basis":"Compare the two size limits","applicability":"applicable","dependencies":[{"dimension":second}],
+         "review":{"implementation":"v1","positive_test":"equal","negative_test":"different"}},
+        {"key":exception,"source":"internal_advice","basis":"Shop exception on bore two","applicability":"applicable"},
+        {"key":reference,"source":"internal_advice","basis":"Check the common datum","applicability":"applicable","dependencies":[{"datum":datum}]}
+    ]});
+    let report = json!({"scope":scope,"checks":[
+        {"key":reference,"implementation":"v1","outcome":"passed","evidence":"A found"},
+        {"key":sizes,"implementation":"v1","outcome":"passed","evidence":"Both sizes 11.95 to 12.05"}
+    ]});
+    (s, json!({"catalog":catalog,"report":report}))
+}
+
+fn audit_row<'a>(result: &'a Value, rule: &str) -> &'a Value {
+    result["rows"].as_array().unwrap().iter().find(|row| row["obligation"]["key"]["rule"] == rule).unwrap()
+}
+
+#[test]
+fn annotation_check_audit_finds_the_omission_in_the_first_report() {
+    let (mut s, mut p) = first_bore_report();
+    run(&mut s, "annotation.standard", json!({"standard":"iso"}));
+    let saved = (s.doc.to_json(), s.undo.len(), s.redo.len());
+    let result = run(&mut s, AUDIT, p.clone());
+    let schema = crate::schema::output_schema_for::<crate::schema::annotation_audit::AuditResult>();
+    assert!(crate::schema::tests::conforms(schema.as_value(), schema.as_value(), &result), "{result}");
+    assert_eq!(result["declared"], 3);
+    assert_eq!(result["applicable"], 3);
+    assert_eq!(result["evaluated"], 2);
+    assert_eq!(result["violations"], 0);
+    assert_eq!(result["missing_checks"], 1);
+    let missing = audit_row(&result, "local_exception");
+    assert_eq!(missing["assessment"], "missing_check");
+    assert_eq!(missing["obligation"]["key"], p["catalog"]["obligations"][1]["key"]);
+    assert!(missing["check"].is_null());
+    assert_eq!(audit_row(&result, "size_pair")["review_matches"], true);
+    assert_eq!(audit_row(&result, "datum_scope")["review_matches"], false);
+    assert_eq!(saved, (s.doc.to_json(), s.undo.len(), s.redo.len()));
+    // A check for the other bore cannot discharge this exception, even under the same rule ID.
+    let mut wrong_bore = p.clone();
+    let first = &p["catalog"]["obligations"][0]["key"]["target"];
+    wrong_bore["report"]["checks"].as_array_mut().unwrap().push(json!({
+        "key":{"rule":"local_exception","target":first},"implementation":"v2","outcome":"passed","evidence":"First bore only"
+    }));
+    let wrong = run(&mut s, AUDIT, wrong_bore);
+    assert_eq!(wrong["missing_checks"], 1);
+    assert_eq!(wrong["unmapped"][0]["key"]["target"], *first);
+
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&saved.0).unwrap());
+    p["report"]["checks"].as_array_mut().unwrap().reverse();
+    p["catalog"]["obligations"].as_array_mut().unwrap().reverse();
+    assert_eq!(run(&mut reopened, AUDIT, p), result);
+}
+
+#[test]
+fn annotation_check_audit_keeps_waivers_and_unmapped_checks_out_of_the_count() {
+    let (mut s, mut p) = first_bore_report();
+    let waiver = json!({"accepted_by":"Inspection lead","reason":"Manual review scheduled"});
+    p["catalog"]["obligations"][1]["waiver"] = waiver.clone();
+    let waived = run(&mut s, AUDIT, p.clone());
+    assert_eq!(waived["missing_checks"], 1);
+    assert_eq!(waived["evaluated"], 2);
+    assert_eq!(audit_row(&waived, "local_exception")["obligation"]["waiver"], waiver);
+    let key = p["catalog"]["obligations"][1]["key"].clone();
+    let check = json!({"key":key,"implementation":"v2","outcome":"finding","evidence":"Exception applied to both bores"});
+    p["report"]["checks"].as_array_mut().unwrap().push(check.clone());
+    let checked = run(&mut s, AUDIT, p.clone());
+    assert_eq!(checked["evaluated"], 3);
+    assert_eq!(checked["violations"], 1);
+    assert_eq!(audit_row(&checked, "local_exception")["assessment"], "finding");
+    p["catalog"]["obligations"].as_array_mut().unwrap().remove(1);
+    let unmapped = run(&mut s, AUDIT, p);
+    assert_eq!(unmapped["evaluated"], 2);
+    assert_eq!(unmapped["unmapped"], json!([check]));
+}
+
+#[test]
+fn annotation_check_audit_does_not_count_uncertainty_or_lost_dependencies() {
+    let (mut s, mut p) = first_bore_report();
+    p["catalog"]["obligations"][1]["applicability"] = json!({"uncertain":"Source note illegible"});
+    p["report"]["checks"][1]["outcome"] = json!("missing_geometry");
+    let uncertain = run(&mut s, AUDIT, p.clone());
+    assert_eq!(uncertain["evaluated"], 1);
+    assert_eq!(audit_row(&uncertain, "local_exception")["assessment"], "unknown_applicability");
+    assert_eq!(audit_row(&uncertain, "size_pair")["assessment"], "missing_geometry");
+    p["catalog"]["obligations"][1]["applicability"] = json!({"not_applicable":"Exception withdrawn"});
+    p["report"]["checks"][1]["outcome"] = json!("passed");
+    p["report"]["checks"][1]["implementation"] = json!("v2");
+    let datum = p["catalog"]["obligations"][2]["dependencies"][0].clone();
+    run(&mut s, "annotation.datum.delete", datum.clone());
+    let lost = run(&mut s, AUDIT, p);
+    assert_eq!(lost["evaluated"], 1);
+    assert_eq!(audit_row(&lost, "size_pair")["review_matches"], false);
+    assert_eq!(audit_row(&lost, "local_exception")["assessment"], "not_applicable");
+    assert_eq!(audit_row(&lost, "datum_scope")["assessment"], "missing_geometry");
+    assert_eq!(audit_row(&lost, "datum_scope")["unavailable"], json!([datum]));
+}
+
+#[test]
+fn annotation_check_audit_pins_the_edition_and_rejects_bad_declarations() {
+    let (mut s, mut p) = first_bore_report();
+    assert_eq!(run(&mut s, AUDIT, p.clone())["explicit_standard"], false);
+    run(&mut s, "document.units", json!({"units":"in"}));
+    assert!(refused(&mut s, AUDIT, p.clone()).contains("edition"));
+    run(&mut s, "annotation.standard", json!({"standard":"asme"}));
+    for side in ["catalog", "report"] {
+        p[side]["scope"]["edition"] = json!("asme_y14_5_2018");
+    }
+    run(&mut s, "document.units", json!({"units":"mm"}));
+    let asme = run(&mut s, AUDIT, p.clone());
+    assert_eq!(asme["explicit_standard"], true);
+    assert_eq!(asme["evaluated"], 2);
+    for (field, value) in [
+        ("/catalog/obligations", json!([])),
+        ("/catalog/scope/edition", json!("unknown")),
+        ("/report/scope/catalog_version", json!("other")),
+        ("/report/scope/document", json!("other")),
+        ("/catalog/obligations/1/applicability", json!({"not_applicable":""})),
+        ("/catalog/obligations/0/applicability", json!({"not_applicable":"excluded"})),
+        ("/catalog/obligations/1/key", p["catalog"]["obligations"][0]["key"].clone()),
+        ("/report/checks/0/key", p["report"]["checks"][1]["key"].clone()),
+    ] {
+        let mut bad = p.clone();
+        *bad.pointer_mut(field).unwrap() = value;
+        refused(&mut s, AUDIT, bad);
+    }
 }
 
 /// `annotation.check` (RFC 0025, S5): every finding with its fix, and nothing refused or changed.
@@ -2846,6 +3050,187 @@ fn assert_undecided(checked: &Value, reason: &str, why: &str) {
         assert!(checked.get(key).is_none(), "{key} is a guess: {checked}");
     }
     assert_eq!(checked["worst"], json!([]), "{checked}");
+}
+
+fn flatness_filters(owner: &str, parameters: Value) -> Value {
+    json!([{"kind": "gaussian", "owner": owner, "parameters": parameters}])
+}
+
+#[test]
+fn flatness_filter_edit_keeps_the_old_check_on_its_own_frame_across_views_undo_and_reopen() {
+    let mut s = model_fixture();
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    let a_filter = flatness_filters("tolerance", json!([{"um": 800.0}]));
+    let b_filter = flatness_filters("tolerance", json!([{"mm": 2.5}]));
+    let equivalent = flatness_filters("tolerance", json!([{"mm": 0.8}]));
+    let changed = flatness_filters("tolerance", json!([{"mm": 1.0}]));
+    let add = |s: &mut Session, height: f64, filters: &Value| {
+        run(
+            s,
+            "annotation.frame.add",
+            json!({
+                "plane": plane, "at": [0, height], "controls": {"face": [40, 20, height]},
+                "characteristic": "flatness", "tolerance_mm": 0.020, "filters": filters
+            }),
+        )["id"]
+            .as_u64()
+            .unwrap()
+    };
+    let a = add(&mut s, 30.0, &a_filter);
+    let b = add(&mut s, 0.0, &b_filter);
+    assert_ne!(a, b);
+    for (name, yaw) in [("Inspection A", 0.2), ("Inspection B", 0.8)] {
+        run(&mut s, "view.save", json!({"name": name, "camera": {"target": [40, 20, 15], "yaw": yaw, "pitch": 0.7, "distance": 150}}));
+    }
+    // Both samples lie on planes, so both widths are zero. The first is declared in mm.
+    for (id, z, applied) in [(a, 30.0, &equivalent), (b, 0.0, &b_filter)] {
+        let points = grid(5, |x, y| [80.0 * x, 40.0 * y, z]);
+        let checked = run(&mut s, "annotation.zone.save_check", json!({"frame": id, "points": points, "applied_filters": applied}));
+        assert_width(&checked, "fits", 0.0);
+    }
+    let inspect = |s: &mut Session, id: u64| read_only(s, "annotation.frame.inspect", json!({"frame": id}));
+    let first = inspect(&mut s, a);
+    let second = inspect(&mut s, b);
+    assert_eq!(first["inspection"]["checks"], json!(["matches_requirement"]));
+    assert_eq!(second["inspection"]["checks"], json!(["matches_requirement"]));
+    assert_eq!(first["record"]["checks"][0]["filters"], a_filter);
+    assert_eq!(second["record"]["checks"][0]["filters"], b_filter);
+    assert_ne!(first["record"]["checks"][0]["face"], second["record"]["checks"][0]["face"]);
+    assert_eq!(first["record"]["checks"][0]["standard"], first["inspection"]["standard"]);
+
+    let edit = |s: &mut Session, filters: &Value| run(s, "annotation.frame.edit", json!({"frame": a, "set": {"filters": filters}}));
+    edit(&mut s, &equivalent);
+    assert_eq!(inspect(&mut s, a)["inspection"], first["inspection"]);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(edit(&mut s, &changed)["changed"], json!(["filters"]));
+    let edited = inspect(&mut s, a);
+    assert_eq!(edited["inspection"]["checks"], json!(["historical"]));
+    assert_eq!(edited["record"]["checks"], first["record"]["checks"]);
+    assert_eq!(edited["record"]["filters"], changed);
+    assert_eq!(inspect(&mut s, b), second);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(inspect(&mut s, a), first);
+    run(&mut s, "edit.redo", json!({}));
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("filtered.sc");
+    run(&mut s, "file.save", json!({"path": path}));
+    let mut reopened = Session::default();
+    run(&mut reopened, "doc.open", json!({"path": path}));
+    for view in ["Inspection A", "Inspection B"] {
+        run(&mut reopened, "view.apply", json!({"view": view}));
+        let list = read_only(&mut reopened, "annotation.list", json!({"kind": "frame"}));
+        let items = list["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert!(items.contains(&edited) && items.contains(&second), "{list}");
+    }
+    let points = grid(5, |x, y| [80.0 * x, 40.0 * y, 30.0]);
+    run(&mut reopened, "annotation.zone.save_check", json!({"frame": a, "points": points, "applied_filters": changed}));
+    let again = inspect(&mut reopened, a);
+    assert_eq!(again["inspection"]["checks"], json!(["historical", "matches_requirement"]));
+    assert_eq!(again["record"]["checks"][0], first["record"]["checks"][0]);
+}
+
+#[test]
+fn flatness_filter_allows_one_rounding_step_only_when_converting_units() {
+    let mut s = model_fixture();
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    let id = tolerance_on(&mut s, plane, json!({"face": [40, 20, 30]}), "flatness", 0.020, &[]);
+    let points = grid(5, |x, y| [80.0 * x, 40.0 * y, 30.0]);
+    let um = 2.1_f64;
+    let mm = 0.0021_f64;
+    assert_eq!(um / 1000.0, mm.next_up());
+    let microns = flatness_filters("tolerance", json!([{"um": um}, {"count": 3}]));
+    let millimetres = flatness_filters("tolerance", json!([{"mm": mm}, {"count": 3}]));
+    let edit = |s: &mut Session, filters: &Value| run(s, "annotation.frame.edit", json!({"frame": id, "set": {"filters": filters}}));
+    let check = |filters: &Value| json!({"frame": id, "points": points, "applied_filters": filters});
+    let inspect = |s: &mut Session| read_only(s, "annotation.frame.inspect", json!({"frame": id}));
+    edit(&mut s, &microns);
+    assert_width(&read_only(&mut s, "annotation.zone.check", check(&millimetres)), "fits", 0.0);
+    assert_width(&run(&mut s, "annotation.zone.save_check", check(&millimetres)), "fits", 0.0);
+    let saved = inspect(&mut s)["record"]["checks"].clone();
+    assert_eq!(saved[0]["filters"], microns);
+    for different in [
+        flatness_filters("tolerance", json!([{"um": um.next_up()}, {"count": 3}])),
+        flatness_filters("tolerance", json!([{"mm": mm.next_down()}, {"count": 3}])),
+        flatness_filters("tolerance", json!([{"mm": mm}, {"count": 4}])),
+    ] {
+        assert_undecided(&read_only(&mut s, "annotation.zone.check", check(&different)), "filter_mismatch", "filters");
+    }
+    edit(&mut s, &millimetres);
+    assert_eq!(inspect(&mut s)["inspection"]["checks"], json!(["matches_requirement"]));
+    let adjacent = flatness_filters("tolerance", json!([{"mm": mm.next_up()}, {"count": 3}]));
+    assert_undecided(&read_only(&mut s, "annotation.zone.check", check(&adjacent)), "filter_mismatch", "filters");
+    let changed = flatness_filters("tolerance", json!([{"mm": mm.next_down()}, {"count": 3}]));
+    edit(&mut s, &changed);
+    let item = inspect(&mut s);
+    assert_eq!(item["inspection"]["checks"], json!(["historical"]));
+    assert_eq!(item["record"]["checks"], saved);
+}
+
+#[test]
+fn flatness_filter_checks_require_the_owner_order_and_parameter_kinds_and_never_assume_a_filter() {
+    let mut s = model_fixture();
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    let id = tolerance_on(&mut s, plane, json!({"face": [40, 20, 30]}), "flatness", 0.020, &[]);
+    let points = grid(5, |x, y| [80.0 * x, 40.0 * y, 30.0]);
+    assert_width(&check_points(&mut s, id, &points), "fits", 0.0);
+    let original = read_only(&mut s, "annotation.frame.inspect", json!({"frame": id}));
+    assert!(original["record"].get("filters").is_none() && original["record"].get("checks").is_none());
+    let required = flatness_filters("tolerance", json!([{"mm": 0.8}, {"um": 50.0}, {"count": 3}]));
+    let edit = json!({"frame": id, "set": {"filters": required}});
+    run(&mut s, "annotation.frame.edit", edit);
+    assert_undecided(&check_points(&mut s, id, &points), "filter_mismatch", "filters");
+    let before = s.doc.to_json();
+    for filters in [
+        flatness_filters("feature", json!([{"mm": 0.8}, {"um": 50.0}, {"count": 3}])),
+        flatness_filters("tolerance", json!([{"um": 50.0}, {"mm": 0.8}, {"count": 3}])),
+        flatness_filters("tolerance", json!([{"mm": 0.8}, {"um": 50.0}, {"mm": 3.0}])),
+    ] {
+        let params = json!({"frame": id, "points": points, "applied_filters": filters});
+        assert_undecided(&read_only(&mut s, "annotation.zone.check", params.clone()), "filter_mismatch", "filters");
+        assert!(refused(&mut s, "annotation.zone.save_check", params).contains("filters"));
+    }
+    for invalid in [
+        flatness_filters("tolerance", json!([{"count": 800}])),
+        flatness_filters("tolerance", json!([{"mm": 0}])),
+        json!([{"kind": "unknown", "owner": "feature", "parameters": [{"mm": 1}]}]),
+        json!([required[0], required[0]]),
+    ] {
+        refused(&mut s, "annotation.frame.edit", json!({"frame": id, "set": {"filters": invalid}}));
+    }
+    assert_eq!(s.doc.to_json(), before);
+    // Both owners may have a filter. Parameter order matters within each declaration,
+    // but reversing the two declarations leaves the condition unchanged.
+    let feature = flatness_filters("feature", json!([{"mm": 2.5}]));
+    let both = json!([required[0], feature[0]]);
+    run(&mut s, "annotation.frame.edit", json!({"frame": id, "set": {"filters": both}}));
+    let reversed = json!({"frame": id, "points": points, "applied_filters": [feature[0], required[0]]});
+    assert_width(&read_only(&mut s, "annotation.zone.check", reversed), "fits", 0.0);
+    let reassign = json!({"frame": id, "set": {"controls": {"face": [40, 20, 0]}}});
+    assert!(refused(&mut s, "annotation.frame.edit", reassign).contains("filters"));
+    let item = read_only(&mut s, "annotation.frame.inspect", json!({"frame": id}));
+    assert_eq!(item["record"]["filters"], both);
+    assert_eq!(item["references"], original["references"]);
+    run(&mut s, "annotation.frame.edit", json!({"frame": id, "set": {"filters": []}}));
+    assert_eq!(read_only(&mut s, "annotation.frame.inspect", json!({"frame": id})), original);
+}
+
+#[test]
+fn flatness_filter_is_reported_instead_of_writing_an_unqualified_step_tolerance() {
+    let mut s = model_fixture();
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    let id = tolerance_on(&mut s, plane, json!({"face": [40, 20, 30]}), "flatness", 0.020, &[]);
+    tolerance_on(&mut s, plane, json!({"face": [40, 20, 0]}), "flatness", 0.020, &[]);
+    let filters = flatness_filters("feature", json!([{"mm": 0.8}]));
+    run(&mut s, "annotation.frame.edit", json!({"frame": id, "set": {"filters": filters}}));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("filtered.step");
+    let out = run(&mut s, "file.export_step", json!({"path": path, "pmi": true}));
+    assert_eq!(out["pmi"]["tolerances"], 1, "{out}");
+    let why = out["pmi"]["not_written"][0].as_str().unwrap();
+    assert!(why.contains(&format!("frame {id} ")) && why.contains("filter"), "{why}");
+    assert_eq!(std::fs::read_to_string(path).unwrap().matches("FLATNESS_TOLERANCE(").count(), 1);
 }
 
 /// The box's top, 80 by 40 at z 30, twisted: 0.08 s t up at the shares s and t of its sides. Its
@@ -4891,13 +5276,7 @@ fn a_plane_angle_keeps_its_angle_when_an_edit_leans_its_edge_the_other_way() {
     reads(&mut s, "lost", "leaning the other way with the hole gone");
 }
 
-/// RFC 0025 S3: `file.export_step {pmi: true}` writes plane dimensions as AP242 dimensions: the
-/// hole's Ø12 +0.1/-0.05 as a diameter size on its cylinder face, the 80 ±0.2 between the box's
-/// two side edges as a linear distance between those very edges, and the vertex-to-vertex height
-/// as a linear distance between the two corners' `VERTEX_POINT`s. Then the Ø gets the class H7 and the 80 becomes basic: the class is a
-/// limits-and-fits tolerance and the 80 is qualified as theoretical, with no tolerance.
-#[test]
-fn step_export_with_pmi_writes_plane_dimensions_on_their_faces_and_edges() {
+fn model_with_dimensioned_bore() -> (Session, u64) {
     let mut s = model_fixture();
     let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
     run(
@@ -4905,6 +5284,53 @@ fn step_export_with_pmi_writes_plane_dimensions_on_their_faces_and_edges() {
         "sketch.dimension",
         json!({"sketch": plane, "entities": [{"edge": [46, 0, 15], "body": "Box"}], "type": "diameter", "text_at": [60, 30], "tolerance": {"plus": 0.1, "minus": 0.05}}),
     );
+    (s, plane)
+}
+
+/// #41641: the diameter and its two limits still refer to the bore after an Edition 2 export.
+#[test]
+fn step_edition_two_keeps_the_bore_diameter_and_limits_on_its_cylinder() {
+    use solidcraft_kernel::api::record::step::{p21, protocol};
+    use solidcraft_kernel::{Ap242Edition, PmiItem, PmiMeasured, PmiSize};
+
+    let (mut s, _) = model_with_dimensioned_bore();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bore.step");
+    let reply = run(&mut s, "file.export_step", json!({"path": path.to_string_lossy(), "pmi": true, "ap242_edition": 2}));
+    assert_eq!(reply["ap242_edition"], 2);
+    assert_eq!(reply["pmi"]["dimensions"], 1);
+    assert!(reply["pmi"].get("not_written").is_none(), "{reply}");
+
+    let text = std::fs::read_to_string(path).unwrap();
+    let ex = p21::parse(&text).unwrap();
+    assert_eq!(protocol::declared(&ex.schemas).protocol, protocol::Protocol::Ap242(Some(Ap242Edition::Second)));
+    let read = solidcraft_kernel::step_import(&text).unwrap();
+    assert_eq!((read.report.parts, read.report.solids), (1, 1));
+    assert!(read.warnings.is_empty(), "{:?}", read.warnings);
+    let annotations = solidcraft_kernel::step_read_pmi(&text, &read.bodies).unwrap();
+    assert!(annotations.not_read.is_empty(), "{:?}", annotations.not_read);
+    let [dimension] = annotations.pmi.dimensions.as_slice() else { panic!("expected one bore dimension") };
+    assert!((dimension.value - 12.0).abs() < 1e-9);
+    assert_eq!(dimension.deviations, Some([0.1, -0.05]));
+    let PmiMeasured::Size { size: PmiSize::Diameter, items } = &dimension.measured else { panic!("{dimension:?}") };
+    assert!(!items.is_empty());
+    for item in items {
+        let PmiItem::Face(f) = item else { panic!("{item:?}") };
+        let face = ex.get(read.bodies[f.body].face_origin[f.face]).unwrap();
+        let surface = ex.get(face.params()[2].as_ref_id().unwrap()).unwrap();
+        assert_eq!(surface.name(), "CYLINDRICAL_SURFACE");
+        assert!(surface.params()[2].as_f64().is_some_and(|r| (r - 6.0).abs() < 1e-9), "{text}");
+    }
+}
+
+/// RFC 0025 S3: `file.export_step {pmi: true}` writes plane dimensions as AP242 dimensions: the
+/// hole's Ø12 +0.1/-0.05 as a diameter size on its cylinder face, the 80 ±0.2 between the box's
+/// two side edges as a linear distance between those very edges, and the vertex-to-vertex height
+/// as a linear distance between the two corners' `VERTEX_POINT`s. Then the Ø gets the class H7 and the 80 becomes basic: the class is a
+/// limits-and-fits tolerance and the 80 is qualified as theoretical, with no tolerance.
+#[test]
+fn step_export_with_pmi_writes_plane_dimensions_on_their_faces_and_edges() {
+    let (mut s, plane) = model_with_dimensioned_bore();
     run(
         &mut s,
         "sketch.dimension",
@@ -5103,6 +5529,73 @@ fn step_export_with_pmi_writes_a_counted_diameter_on_a_pattern_of_like_holes() {
     assert!(reply["pmi"]["not_written"][0].as_str().unwrap().contains("has 2 like features"), "{reply}");
 }
 
+/// #43696: a STEP `linear distance` has two ends and no direction, so a dimension is written only where its ends on the
+/// model are as far apart as it says. A plate 60 x 40 x 8 mm with a wall up to z = 28 along x = 0 to 10, seen from the
+/// top, as it lies and with its part turned on its side.
+#[test]
+fn step_export_with_pmi_leaves_out_a_distance_that_its_two_ends_do_not_have() {
+    for turned in [false, true] {
+        let mut s = Session::default();
+        let part = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+        run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 8, "operation": "new", "body_name": "Plate"}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 40, "height": 20, "corner": [0, 0, 8], "operation": "join", "targets": ["Plate"]}));
+        for (x, y) in [(20, 10), (50, 30)] {
+            let hole = json!({"radius": 3, "height": 20, "base": [x, y, -5], "operation": "cut", "targets": ["Plate"]});
+            run(&mut s, "solid.cylinder", hole);
+        }
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        let plane = run(&mut s, "annotation.plane.add", json!({"component": part["component"], "on": {"view": "top"}}))["plane"].as_u64().unwrap();
+        // (sketch.project takes its points in the part's own frame)
+        let [near, far] = [[23, 10, 8], [53, 30, 8]].map(|rim| {
+            let made = run(&mut s, "sketch.project", json!({"sketch": plane, "refs": [{"edge": rim, "body": "Plate"}]}));
+            json!(format!("{}.center", made["links"][0]["curves"][0].as_str().unwrap()))
+        });
+        if turned {
+            let turn = json!({"occurrence": part["occurrence"], "space": "world", "axis": [1, 0, 0], "angle": "90 deg", "origin": [0, 0, 0]});
+            run(&mut s, "occurrence.move", turn);
+        }
+        // Where the turn takes a point of the part.
+        let at = |[x, y, z]: [f64; 3]| if turned { [x, -z, y] } else { [x, y, z] };
+        let corner = |p| json!({"vertex": at(p), "body": "Plate"});
+        let edge = |p| json!({"edge": at(p), "body": "Plate"});
+        let (high, low, step) = (corner([0.0, 0.0, 28.0]), corner([60.0, 40.0, 8.0]), corner([10.0, 0.0, 8.0]));
+        let (side, wall) = (edge([60.0, 20.0, 8.0]), edge([10.0, 20.0, 8.0]));
+        // What is dimensioned, how, what it measures, and how far apart its ends are where that is not the same.
+        let cases = [
+            (&high, &low, "horizontal", "60", Some("74.83315")),
+            (&high, &low, "vertical", "40", Some("74.83315")),
+            (&high, &low, "aligned", "72.11103", Some("74.83315")),
+            (&step, &low, "aligned", "64.03124", None),
+            (&step, &low, "horizontal", "50", Some("64.03124")),
+            (&near, &far, "horizontal", "30", Some("36.05551")),
+            (&near, &far, "aligned", "36.05551", None),
+            (&high, &side, "", "60", Some("63.24555")),
+            (&step, &side, "", "50", None),
+            (&wall, &side, "", "50", None),
+        ];
+        let mut written = 0;
+        let mut left_out = Vec::new();
+        for (from, to, kind, measures, apart) in cases {
+            let mut params = json!({"sketch": plane, "entities": [from, to], "text_at": [30, -20], "tolerance": {"plus": 0.1, "minus": 0.2}});
+            if !kind.is_empty() {
+                params["type"] = json!(kind);
+            }
+            run(&mut s, "sketch.dimension", params);
+            let sketch = &s.doc.annotations.plane(plane).unwrap().sketch;
+            let id = sketch.constraints.iter().rfind(|c| c.kind.is_dimension()).unwrap().id.clone();
+            match apart {
+                None => written += 1,
+                Some(apart) => left_out.push(format!(
+                    "dimension {id} on Top: it measures {measures} mm as its plane shows it, and its two ends on the model are {apart} mm apart; only the straight distance between them is written yet"
+                )),
+            }
+        }
+        let (pmi, text) = export_pmi(&mut s, json!({"visible_only": true}));
+        assert_eq!((&pmi["not_written"], pmi["dimensions"].as_u64()), (&json!(left_out), Some(written)), "turned: {turned}, {pmi}");
+        assert_eq!(text.matches("=DIMENSIONAL_LOCATION('linear distance'").count(), written as usize, "turned: {turned}");
+    }
+}
+
 #[test]
 fn sketch_project_names_an_annotation_plane_and_a_spacing_is_measured_between_centres() {
     // RFC 0025: `sketch.project {sketch: <plane>}` brings model edges onto a plane that is never
@@ -5227,4 +5720,454 @@ fn a_plane_dimensions_text_reads_in_the_designs_unit_as_the_window_does() {
     };
     assert_eq!(text("mm").as_deref(), Some("⌀12 ±0.05"));
     assert_eq!(text("in").as_deref(), Some("⌀0.4724 ±0.05"));
+}
+
+// #43408: dimensions on a plane that lies on a face of a part standing moved or turned.
+
+/// A plate 60 x 40 x 8 mm, body `P`, in component `Plate` of `parent`: the component's id and its placement's. The design's
+/// root is active.
+fn plate(s: &mut Session, parent: u64) -> (u64, u64) {
+    let made = run(s, "component.create", json!({"name": "Plate", "parent": parent, "grounded": false}));
+    run(s, "solid.box", json!({"length": 60, "width": 40, "height": 8, "body_name": "P", "operation": "new"}));
+    run(s, "component.activate", json!({"component": 0}));
+    (made["component"].as_u64().unwrap(), made["occurrence"].as_u64().unwrap())
+}
+
+fn move_by(s: &mut Session, occurrence: u64, by: [i32; 3]) {
+    run(s, "occurrence.move", json!({"occurrence": occurrence, "space": "world", "translate": by}));
+}
+
+/// Turn a placement about an axis through the design's origin: 90 degrees about x takes (x, y, z) to (x, -z, y).
+fn turn(s: &mut Session, occurrence: u64, axis: [i32; 3], angle: &str) {
+    run(s, "occurrence.move", json!({"occurrence": occurrence, "space": "world", "axis": axis, "angle": angle, "origin": [0, 0, 0]}));
+}
+
+fn plane_on(s: &mut Session, component: u64, face: Value) -> u64 {
+    run(s, "annotation.plane.add", json!({"component": component, "name": "Top", "on": {"face": face}}))["plane"].as_u64().unwrap()
+}
+
+/// The dimension between two corners of the plate.
+fn between(s: &mut Session, plane: u64, a: [f64; 3], b: [f64; 3]) {
+    let ends = json!([{"vertex": a, "body": "P"}, {"vertex": b, "body": "P"}]);
+    run(s, "sketch.dimension", json!({"sketch": plane, "entities": ends, "type": "aligned", "text_at": [10, 10]}));
+}
+
+/// What the dimensions of `plane` read.
+fn plane_texts(s: &mut Session, plane: u64) -> Vec<String> {
+    let listed = run(s, "annotation.list", json!({}));
+    let items = listed["items"].as_array().unwrap().iter().filter(|i| i["plane"] == plane);
+    items.map(|i| i["text"].as_str().unwrap().to_string()).collect()
+}
+
+/// The ends of the first dimension of `plane` where they are drawn are `want`.
+fn ends_at(s: &Session, plane: u64, want: [[f64; 3]; 2]) {
+    let plane = s.doc.annotations.plane(plane).unwrap();
+    let sketch = crate::cmd::annotation::plane_now(s, plane).sketch;
+    let frame = s.doc.annotation_plane_frame(&s.doc.evaluation_values(), &s.model.state(), plane).unwrap();
+    for (i, [x, y, z]) in want.into_iter().enumerate() {
+        let at = frame.to_world(sketch.point(i + 1).unwrap());
+        assert!(at.dist(Vec3::new(x, y, z)) < 1e-6, "end {i}: {at:?}, not {:?}", [x, y, z]);
+    }
+}
+
+/// Nothing is wrong with the annotations, and a reopened design reads the same.
+fn nothing_wrong(s: &mut Session, plane: u64) {
+    assert_eq!(run(s, "annotation.check", json!({}))["findings"], json!([]));
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    reopened.refresh();
+    assert_eq!(reopened.doc.annotations, s.doc.annotations);
+    assert_eq!(plane_texts(&mut reopened, plane), plane_texts(s, plane));
+}
+
+/// Lying on its side: the edge of 40 mm, the diagonal, and what a STEP file says of the edge.
+#[test]
+fn a_dimension_on_a_face_of_a_turned_part_measures_the_face() {
+    let mut s = Session::default();
+    let (part, placed) = plate(&mut s, 0);
+    turn(&mut s, placed, [1, 0, 0], "90 deg");
+    let top = plane_on(&mut s, part, json!([30, -8, 20]));
+    between(&mut s, top, [0.0, -8.0, 0.0], [0.0, -8.0, 40.0]);
+    between(&mut s, top, [0.0, -8.0, 0.0], [60.0, -8.0, 40.0]);
+    assert_eq!(plane_texts(&mut s, top), ["40", "72.111"]);
+    ends_at(&s, top, [[0.0, -8.0, 0.0], [0.0, -8.0, 40.0]]);
+    nothing_wrong(&mut s, top);
+
+    let path = std::env::temp_dir().join(format!("solidcraft-turned-part-pmi-{}.step", std::process::id()));
+    let reply = run(&mut s, "file.export_step", json!({"path": path, "bodies": ["P"], "pmi": true}));
+    assert_eq!(reply["pmi"]["dimensions"], 2, "{reply}");
+    let step = std::fs::read_to_string(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+    let nominal = step.split(';').filter(|record| record.contains("'nominal value'"));
+    let mut values: Vec<f64> =
+        nominal.map(|record| record.split("LENGTH_MEASURE(").nth(1).unwrap().split(')').next().unwrap().trim().parse().unwrap()).collect();
+    values.sort_by(f64::total_cmp);
+    assert!(values.len() == 2 && (values[0] - 40.0).abs() < 1e-6 && (values[1] - 72.111_025_509_279_78).abs() < 1e-6, "{values:?}");
+}
+
+/// A plate 90 x 55 x 12 mm turned by 30 degrees, as the issue was confirmed with: its edge of 55 mm read 47.6314 and the
+/// diagonal of the face, √(90² + 55²) = 105.4751, read 101.8271.
+#[test]
+fn a_dimension_on_a_face_of_a_tilted_part_measures_the_face() {
+    let mut s = Session::default();
+    let made = run(&mut s, "component.create", json!({"name": "Plate", "parent": 0, "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 90, "width": 55, "height": 12, "body_name": "P", "operation": "new"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    turn(&mut s, made["occurrence"].as_u64().unwrap(), [1, 0, 0], "30 deg");
+    // Where the turn takes (x, y, 12), on the plate's top.
+    let (cos, sin) = (0.866_025_403_784_438_6, 0.5);
+    let on_top = |x: f64, y: f64| [x, y * cos - 12.0 * sin, y * sin + 12.0 * cos];
+    let top = plane_on(&mut s, made["component"].as_u64().unwrap(), json!(on_top(45.0, 27.5)));
+    between(&mut s, top, on_top(0.0, 0.0), on_top(0.0, 55.0));
+    between(&mut s, top, on_top(0.0, 0.0), on_top(90.0, 55.0));
+    assert_eq!(plane_texts(&mut s, top), ["55", "105.4751"]);
+    ends_at(&s, top, [on_top(0.0, 0.0), on_top(0.0, 55.0)]);
+    nothing_wrong(&mut s, top);
+}
+
+/// Moved, and turned about the face's own normal: the dimension is on the part.
+#[test]
+fn a_dimension_on_a_face_of_a_moved_part_is_drawn_on_it() {
+    let mut s = Session::default();
+    let (part, placed) = plate(&mut s, 0);
+    move_by(&mut s, placed, [100, 0, 0]);
+    let top = plane_on(&mut s, part, json!([130, 20, 8]));
+    between(&mut s, top, [100.0, 0.0, 8.0], [100.0, 40.0, 8.0]);
+    assert_eq!(plane_texts(&mut s, top), ["40"]);
+    ends_at(&s, top, [[100.0, 0.0, 8.0], [100.0, 40.0, 8.0]]);
+    nothing_wrong(&mut s, top);
+
+    // A quarter turn takes (x, y) to (-y, x): the edge lies along x.
+    let mut s = Session::default();
+    let (part, placed) = plate(&mut s, 0);
+    turn(&mut s, placed, [0, 0, 1], "90 deg");
+    let top = plane_on(&mut s, part, json!([-20, 30, 8]));
+    between(&mut s, top, [0.0, 0.0, 8.0], [-40.0, 0.0, 8.0]);
+    assert_eq!(plane_texts(&mut s, top), ["40"]);
+    ends_at(&s, top, [[0.0, 0.0, 8.0], [-40.0, 0.0, 8.0]]);
+    nothing_wrong(&mut s, top);
+}
+
+/// The plane is on the second placement of a part, which lies on its side 100 mm up; and a part in a unit that was turned.
+#[test]
+fn the_placement_the_face_was_picked_on_counts() {
+    let mut s = Session::default();
+    let (part, _) = plate(&mut s, 0);
+    let second = run(&mut s, "occurrence.copy", json!({"component": part}))["occurrence"].as_u64().unwrap();
+    turn(&mut s, second, [1, 0, 0], "90 deg");
+    move_by(&mut s, second, [0, 0, 100]);
+    let top = plane_on(&mut s, part, json!({"point": [30, -8, 120], "path": [second]}));
+    between(&mut s, top, [0.0, 0.0, 8.0], [0.0, 40.0, 8.0]);
+    assert_eq!(plane_texts(&mut s, top), ["40"]);
+    ends_at(&s, top, [[0.0, -8.0, 100.0], [0.0, -8.0, 140.0]]);
+    nothing_wrong(&mut s, top);
+
+    let mut s = Session::default();
+    let made = run(&mut s, "component.create", json!({"name": "Unit", "parent": 0, "grounded": false}));
+    let (unit, unit_placed) = (made["component"].as_u64().unwrap(), made["occurrence"].as_u64().unwrap());
+    let (part, placed) = plate(&mut s, unit);
+    turn(&mut s, unit_placed, [1, 0, 0], "90 deg");
+    move_by(&mut s, placed, [5, 0, 0]);
+    let top = plane_on(&mut s, part, json!([35, -8, 20]));
+    between(&mut s, top, [5.0, -8.0, 0.0], [5.0, -8.0, 40.0]);
+    assert_eq!(plane_texts(&mut s, top), ["40"]);
+    ends_at(&s, top, [[5.0, -8.0, 0.0], [5.0, -8.0, 40.0]]);
+    nothing_wrong(&mut s, top);
+}
+
+/// A dimension measures the part and not where it stands: turned afterwards, twice, it reads the same, and so does one
+/// added then. One made on a turned part reads the same when the part is put back.
+#[test]
+fn a_dimension_reads_the_same_when_the_part_is_turned_afterwards() {
+    let mut s = Session::default();
+    let (part, placed) = plate(&mut s, 0);
+    let top = plane_on(&mut s, part, json!([30, 20, 8]));
+    assert_eq!(s.doc.annotations.plane(top).unwrap().sketch, solidcraft_sketch::Sketch::new(), "nothing new is saved");
+    between(&mut s, top, [0.0, 0.0, 8.0], [0.0, 40.0, 8.0]);
+    turn(&mut s, placed, [1, 0, 0], "90 deg");
+    assert_eq!(plane_texts(&mut s, top), ["40"]);
+    between(&mut s, top, [0.0, -8.0, 0.0], [60.0, -8.0, 40.0]);
+    nothing_wrong(&mut s, top);
+    // A second plane, made now.
+    let turned = plane_on(&mut s, part, json!([30, -8, 20]));
+    between(&mut s, turned, [0.0, -8.0, 0.0], [0.0, -8.0, 40.0]);
+    for (axis, angle) in [([0, 1, 0], "30 deg"), ([0, 1, 0], "-30 deg"), ([1, 0, 0], "-90 deg")] {
+        turn(&mut s, placed, axis, angle);
+        assert_eq!(
+            (plane_texts(&mut s, top), plane_texts(&mut s, turned)),
+            (vec!["40".into(), "72.111".into()], vec!["40".to_string()]),
+            "{axis:?} {angle}"
+        );
+    }
+    nothing_wrong(&mut s, turned);
+}
+
+/// The copy of a turned part has the plane too, and a dimension put on it measures the copy.
+#[test]
+fn a_dimension_on_the_plane_of_a_copied_turned_part_measures_it() {
+    let mut s = Session::default();
+    let (part, placed) = plate(&mut s, 0);
+    turn(&mut s, placed, [1, 0, 0], "90 deg");
+    plane_on(&mut s, part, json!([30, -8, 20]));
+    let copy = run(&mut s, "component.paste_new", json!({"component": part, "translate": [0, 0, 60]}));
+    let copied = s.doc.annotations.planes.last().unwrap();
+    assert_eq!(copied.component, copy["component"].as_u64().unwrap());
+    let top = copied.id;
+    let ends_on = |body: &str| json!([{"vertex": [0, -8, 60], "body": body}, {"vertex": [0, -8, 100], "body": body}]);
+    let params = json!({"sketch": top, "entities": ends_on("P (2)"), "type": "aligned", "text_at": [10, 10]});
+    run(&mut s, "sketch.dimension", params);
+    assert_eq!(plane_texts(&mut s, top), ["40"]);
+    ends_at(&s, top, [[0.0, -8.0, 60.0], [0.0, -8.0, 100.0]]);
+}
+
+/// SolidCraft 0.76.0 saved `annotation-plane-on-turned-part-0.76.0.sc`: the plate with a plane and a dimension of 40 mm,
+/// then turned, then a second plane with that edge, which read 0, and the diagonal, which read 60. No value changes;
+/// the check names the second plane, and one made again measures.
+#[test]
+fn a_plane_saved_on_a_turned_part_by_0_76_0_reads_as_it_did_and_is_named() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/annotation-plane-on-turned-part-0.76.0.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    let [before, after] = [0, 1].map(|i| s.doc.annotations.planes[i].id);
+    assert_eq!((plane_texts(&mut s, before), plane_texts(&mut s, after)), (vec!["40".to_string()], vec!["0".into(), "60".into()]));
+    let checked = run(&mut s, "annotation.check", json!({}));
+    let findings: Vec<_> = checked["findings"].as_array().unwrap().iter().map(|f| (f["kind"].as_str().unwrap(), f["object"].clone())).collect();
+    assert_eq!(findings, [("turned_part", json!({"kind": "plane", "id": after}))], "{checked}");
+
+    let part = s.doc.annotations.planes[1].component;
+    let again = plane_on(&mut s, part, json!([30, -8, 20]));
+    between(&mut s, again, [0.0, -8.0, 0.0], [0.0, -8.0, 40.0]);
+    run(&mut s, "annotation.plane.delete", json!({"plane": after}));
+    assert_eq!(plane_texts(&mut s, again), ["40"]);
+    nothing_wrong(&mut s, again);
+}
+
+/// A bevel of 4 x 4 mm with a plane on it, then 4 x 6: the face has tilted and the saved plane has not. The dimension
+/// along it is right, and the part was never turned: it is not named.
+#[test]
+fn a_plane_on_a_face_that_an_edit_tilted_is_not_said_to_be_on_a_turned_part() {
+    let mut s = Session::default();
+    let (part, _) = plate(&mut s, 0);
+    run(&mut s, "component.activate", json!({"component": part}));
+    run(&mut s, "solid.chamfer", json!({"edges": [[0, 20, 8]], "distance": 4, "distance2": 4, "name": "Bevel"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let bevel = plane_on(&mut s, part, json!([2, 20, 6]));
+    between(&mut s, bevel, [4.0, 0.0, 8.0], [4.0, 40.0, 8.0]);
+    run(&mut s, "timeline.edit", json!({"feature": "Bevel", "set": {"distance2": 6}}));
+    assert_eq!(plane_texts(&mut s, bevel), ["40"]);
+    nothing_wrong(&mut s, bevel);
+}
+
+/// Each placement is within the tolerance of a rotation, and the two together are not: the plane is made all the same.
+#[test]
+fn a_plane_is_put_on_a_part_whose_placements_are_rounded() {
+    let mut s = Session::default();
+    let unit = run(&mut s, "component.create", json!({"name": "Unit", "parent": 0, "grounded": false}))["component"].as_u64().unwrap();
+    let (part, _) = plate(&mut s, unit);
+    for occurrence in &mut s.doc_mut().occurrences {
+        for (i, axis) in occurrence.transform.iter_mut().take(3).enumerate() {
+            axis[i] = 1.000_006;
+        }
+        assert!(solidcraft_doc::is_placement(&occurrence.transform));
+    }
+    s.refresh();
+    // (1.000006 twice is 1.000012)
+    let (y, z) = (40.0 * 1.000_012, 8.0 * 1.000_012);
+    let top = plane_on(&mut s, part, json!([30.0, 20.0, z]));
+    let kept = s.doc.annotations.plane(top).unwrap().sketch.plane_placement;
+    assert!(kept.is_none_or(|kept| solidcraft_doc::is_placement(&kept)), "{kept:?}");
+    between(&mut s, top, [0.0, 0.0, z], [0.0, y, z]);
+    assert_eq!(plane_texts(&mut s, top), ["40"]);
+}
+
+/// The plane that 0.76.0 saved on the turned plate, copied: a dimension put on the copy's plane measures the copy.
+#[test]
+fn a_copied_plane_of_0_76_0_on_a_turned_part_knows_where_the_copy_stands() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/annotation-plane-on-turned-part-0.76.0.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    let part = s.doc.annotations.planes[1].component;
+    let new = run(&mut s, "component.paste_new", json!({"component": part, "translate": [0, 0, 60]}))["component"].as_u64().unwrap();
+    let copied: Vec<u64> = s.doc.annotations.planes.iter().filter(|p| p.component == new).map(|p| p.id).collect();
+    let on_copy = json!([{"vertex": [0, -8, 60], "body": "P (2)"}, {"vertex": [0, -8, 100], "body": "P (2)"}]);
+    for plane in copied.iter().copied() {
+        run(&mut s, "sketch.dimension", json!({"sketch": plane, "entities": on_copy, "type": "aligned", "text_at": [10, 10]}));
+        assert_eq!(plane_texts(&mut s, plane), ["40"]);
+    }
+    assert_eq!(copied.len(), 2);
+    ends_at(&s, copied[1], [[0.0, -8.0, 60.0], [0.0, -8.0, 100.0]]);
+}
+
+/// The import keeps the source, including text that disagrees. Reviewing it changes neither
+/// annotation.list nor the undo history, and works after reopening without the supplier file.
+#[cfg(feature = "solidcore")]
+#[test]
+fn drawn_pmi_text_survives_search_review_and_reopening() {
+    let source = solidcraft_kernel::STEP_WASHER;
+    let records = r"#200=DRAUGHTING_CALLOUT('Bore',(#201,#202));
+#201=ANNOTATION_TEXT_OCCURRENCE('',(),#203);
+#202=ANNOTATION_CURVE_OCCURRENCE('',(),#204);
+#203=TEXT_LITERAL('', '(\X2\2300\X0\10) +0.02 -0.01',#205,'',.RIGHT.,$);
+#204=GEOMETRIC_CURVE_SET('diameter',());
+#205=AXIS2_PLACEMENT_3D('',#14,#15,#206);
+#206=DIRECTION('',(0.,1.,0.));
+#207=ANNOTATION_PLANE('',(),$,(#201,#202));
+#208=SHAPE_ASPECT('','',#13,.T.);
+#209=GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#208,#100,#61);
+#210=DRAUGHTING_MODEL_ITEM_ASSOCIATION('','',#208,#100,#200);
+#211=(CHARACTERIZED_ITEM_WITHIN_REPRESENTATION(#200,#100) CHARACTERIZED_OBJECT('',''));
+#212=PROPERTY_DEFINITION('pmi validation property','',#211);
+#213=PROPERTY_DEFINITION_REPRESENTATION(#212,#214);
+#214=REPRESENTATION('',(#215,#216),#5);
+#215=DESCRIPTIVE_REPRESENTATION_ITEM('equivalent unicode string','(\X2\2300\X0\10) +0.03 -0.01');
+#216=DESCRIPTIVE_REPRESENTATION_ITEM('other','ignore');
+#220=ANNOTATION_TEXT_OCCURRENCE('Unknown',(),#221);
+#221=TEXT_LITERAL('','\X2\25AF\X0\ 8',#17,'',.RIGHT.,$);
+#230=DRAUGHTING_CALLOUT('Note',(#231));
+#231=ANNOTATION_TEXT_OCCURRENCE('',(),#232);
+#232=TEXT_LITERAL('','A-B',#17,'',.RIGHT.,$);
+#240=DRAUGHTING_CALLOUT('Linked',(#241));
+#241=ANNOTATION_TEXT_OCCURRENCE('',(),#242);
+#242=TEXT_LITERAL('','FCF\\w\\w.015',#17,'',.RIGHT.,$);
+#243=DIMENSIONAL_SIZE(#208,'diameter');
+#244=DRAUGHTING_MODEL_ITEM_ASSOCIATION('','',#243,#100,#241);
+";
+    let step = source.replace("ENDSEC;\nEND-ISO", &format!("{records}ENDSEC;\nEND-ISO"));
+    let path = std::env::temp_dir().join(format!("solidcraft-drawn-pmi-{}.step", std::process::id()));
+    std::fs::write(&path, step).unwrap();
+    let mut s = Session::default();
+    let inserted = run(&mut s, "file.insert_step", json!({"path": path.to_string_lossy(), "pmi": true}));
+    std::fs::remove_file(path).unwrap();
+    let feature = inserted["feature"].as_u64().unwrap();
+    let cmd = "annotation.graphics.read";
+    let saved = s.doc.to_json_checked().unwrap();
+    let all = run(&mut s, cmd, json!({"feature": feature}));
+    let rows = all["readings"].as_array().unwrap();
+    assert_eq!(rows.len(), 4, "{all}");
+    let bore = &rows[0];
+    assert_eq!(bore["item"], 200);
+    assert_eq!(bore["occurrences"], json!([201, 202]));
+    assert_eq!(bore["planes"], json!([207]));
+    assert_eq!(bore["faces"], json!([61]));
+    assert_eq!(bore["state"], "unknown");
+    assert_eq!(bore["reasons"], json!(["different_texts", "confirm_target_and_units"]));
+    assert_eq!(bore["texts"].as_array().unwrap().len(), 2);
+    assert_eq!(bore["texts"][0]["source"], "validation");
+    assert_eq!(bore["texts"][0]["record"], 215);
+    assert_eq!(bore["texts"][0]["text"], "(⌀10) +0.03 -0.01");
+    assert_eq!(bore["texts"][1]["owner"], 201);
+    assert_eq!(bore["texts"][1]["placement"], 205);
+    assert_eq!(bore["texts"][1]["text"], "(⌀10) +0.02 -0.01");
+    assert_eq!(rows[1]["texts"][0]["text"], "▯ 8");
+    assert_eq!(rows[1]["state"], "unknown");
+    assert_eq!(rows[1]["reasons"][0], "unknown_symbol");
+    assert_eq!(rows[2]["state"], "check");
+    assert_eq!(rows[2]["texts"][0]["text"], "A-B");
+    assert_eq!(rows[3]["state"], "linked");
+    assert_eq!(rows[3]["semantic"], json!([243]));
+    assert_eq!(rows[3]["texts"][0]["text"], r"FCF\w\w.015");
+    assert_eq!(rows[3]["reasons"][0], "unknown_symbol");
+    for search in ["bOrE", "DIAMETER", "⌀10", "+0.03", "-0.01"] {
+        let found = run(&mut s, cmd, json!({"feature": feature, "search": search}));
+        assert_eq!(found["readings"], json!([bore]));
+    }
+    let one = run(&mut s, cmd, json!({"feature": feature, "items": [220, 220]}));
+    assert_eq!(one["readings"], json!([rows[1]]));
+    assert_eq!(run(&mut s, cmd, json!({"feature": feature, "items": []}))["readings"], json!([]));
+    assert!(refused(&mut s, cmd, json!({"feature": feature, "items": [200, 999]})).contains("#999"));
+    assert!(refused(&mut s, cmd, json!({"feature": feature, "confirm": true})).contains("confirm"));
+    assert_eq!(run(&mut s, "annotation.list", json!({}))["items"], json!([]));
+    assert_eq!(saved, s.doc.to_json_checked().unwrap());
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
+    // A live sketch drag leaves geometry stale. The stored import text needs no rebuild.
+    reopened.model.results[0].stale = true;
+    assert_eq!(run(&mut reopened, cmd, json!({"feature": feature})), all);
+    assert!(reopened.model.is_stale());
+    run(&mut s, "edit.undo", json!({}));
+    assert!(refused(&mut s, cmd, json!({"feature": feature})).contains("STEP import"));
+}
+
+#[cfg(feature = "solidcore")]
+#[test]
+fn drawn_pmi_validation_follows_simple_and_complex_owners() {
+    for owner in [
+        "CHARACTERIZED_ITEM_WITHIN_REPRESENTATION('','',#200,#100)",
+        "(CHARACTERIZED_ITEM_WITHIN_REPRESENTATION(#200,#100) CHARACTERIZED_OBJECT('',''))",
+    ] {
+        let records = format!(
+            "#200=DRAUGHTING_CALLOUT('Bore',(#201));
+#201=ANNOTATION_TEXT_OCCURRENCE('',(),#202);
+#202=TEXT_LITERAL('','10',#17,'',.RIGHT.,$);
+#211={owner};
+#212=PROPERTY_DEFINITION('pmi validation property','',#211);
+#213=PROPERTY_DEFINITION_REPRESENTATION(#212,#214);
+#214=REPRESENTATION('',(#215,#216),#5);
+#215=DESCRIPTIVE_REPRESENTATION_ITEM('equivalent unicode string','11');
+#216=DESCRIPTIVE_REPRESENTATION_ITEM('other','ignore');
+"
+        );
+        let file = solidcraft_kernel::STEP_WASHER.replace("ENDSEC;\nEND-ISO", &format!("{records}ENDSEC;\nEND-ISO"));
+        let imported = solidcraft_io::step_import_feature(file.as_bytes(), "bore.step").unwrap();
+        let mut doc = solidcraft_doc::Document::new("Bore");
+        let feature = doc.add_feature(imported.kind, None).unwrap();
+        doc.feature_mut(feature).unwrap().body_names = imported.body_names;
+        let mut s = Session::new(doc);
+        let cmd = "annotation.graphics.read";
+        let found = run(&mut s, cmd, json!({"feature":feature,"search":"11"}));
+        let row = &found["readings"][0];
+        assert_eq!(row["item"], 200, "{owner}");
+        assert_eq!(row["state"], "unknown");
+        assert_eq!(row["reasons"][0], "different_texts");
+        assert_eq!(row["missing"], json!([]));
+        assert_eq!(row["texts"].as_array().unwrap().len(), 2);
+        assert_eq!(row["texts"][0]["record"], 215);
+        assert_eq!(row["texts"][0]["text"], "11");
+        assert_eq!(row["texts"][1]["record"], 202);
+        assert_eq!(row["texts"][1]["text"], "10");
+
+        // Leave the literal intact, but break the reference to the validation text.
+        let import = s.doc_mut().feature_mut(feature).unwrap();
+        let solidcraft_doc::FeatureKind::Import { step, .. } = &mut import.kind else { panic!("expected a STEP import") };
+        *step = file.replace("#215=", "#217=").into();
+        let incomplete = run(&mut s, cmd, json!({"feature":feature}));
+        let row = &incomplete["readings"][0];
+        assert_eq!(row["missing"], json!([215]));
+        assert_eq!(row["state"], "unknown");
+        assert_eq!(row["reasons"][0], "missing_record");
+        assert_eq!(row["texts"].as_array().unwrap().len(), 1);
+        assert_eq!(row["texts"][0]["text"], "10");
+    }
+}
+
+#[cfg(feature = "solidcore")]
+#[test]
+fn drawn_pmi_reports_conflicting_text_on_a_complex_occurrence() {
+    let records = "#200=DRAUGHTING_CALLOUT('Bore',(#201));
+#201=(ANNOTATION_OCCURRENCE() ANNOTATION_TEXT_OCCURRENCE() DRAUGHTING_ANNOTATION_OCCURRENCE()
+      GEOMETRIC_REPRESENTATION_ITEM() REPRESENTATION_ITEM('lbl') STYLED_ITEM((),#202));
+#202=TEXT_LITERAL('','10',#17,'',.RIGHT.,$);
+#211=CHARACTERIZED_ITEM_WITHIN_REPRESENTATION('','',#200,#100);
+#212=PROPERTY_DEFINITION('pmi validation property','',#211);
+#213=PROPERTY_DEFINITION_REPRESENTATION(#212,#214);
+#214=REPRESENTATION('',(#215),#5);
+#215=DESCRIPTIVE_REPRESENTATION_ITEM('equivalent unicode string','11');
+";
+    let file = solidcraft_kernel::STEP_WASHER.replace("ENDSEC;\nEND-ISO", &format!("{records}ENDSEC;\nEND-ISO"));
+    let imported = solidcraft_io::step_import_feature(file.as_bytes(), "bore.step").unwrap();
+    let mut doc = solidcraft_doc::Document::new("Bore");
+    let feature = doc.add_feature(imported.kind, None).unwrap();
+    doc.feature_mut(feature).unwrap().body_names = imported.body_names;
+    let mut s = Session::new(doc);
+    let found = run(&mut s, "annotation.graphics.read", json!({"feature": feature, "search": "10"}));
+    let row = &found["readings"][0];
+    assert_eq!(row["name"], "Bore");
+    assert_eq!(row["state"], "unknown");
+    assert_eq!(row["reasons"][0], "different_texts");
+    assert_eq!(row["texts"].as_array().unwrap().len(), 2);
+    let validation = &row["texts"][0];
+    assert_eq!(validation["record"], 215);
+    assert_eq!(validation["text"], "11");
+    let literal = &row["texts"][1];
+    assert_eq!(literal["owner"], 201);
+    assert_eq!(literal["record"], 202);
+    assert_eq!(literal["text"], "10");
 }
