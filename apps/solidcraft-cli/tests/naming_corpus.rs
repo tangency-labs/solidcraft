@@ -421,6 +421,8 @@ struct Build {
     refs: Vec<(String, bool)>,
     /// A pick on every face and edge, for another kernel's build to look up ([`Picks::Make`]).
     picks: Vec<Pick>,
+    /// The faces and edges no pick could be made on, with why: the comparison has to name them.
+    unpicked: Vec<String>,
     /// What each of those picks finds in this build, in their order.
     found: Vec<Found>,
     /// Whether the design, saved as JSON, opened and saved again, is the same bytes.
@@ -521,24 +523,25 @@ fn same_shape(a: &Shape, b: &Shape, open: bool) -> bool {
     near(a[0], b[0], a[0], strip) && near(a[4], b[4], a[4], 0.0) && (1..4).all(|i| near(a[i], b[i], far.max(a[4]), centre))
 }
 
-/// A pick on every face and edge of the bodies of `st`, at a point on it.
-fn make_picks(st: &ModelState) -> Vec<Pick> {
-    let mut out = Vec::new();
+/// A pick on every face and edge of the bodies of `st`, at a point on it, and those the kernel
+/// gives no such point for, with why.
+fn make_picks(st: &ModelState) -> (Vec<Pick>, Vec<String>) {
+    let (mut out, mut unpicked) = (Vec::new(), Vec::new());
     for b in st.bodies.iter().filter(|b| !b.body.is_mesh()) {
-        let mut pick = |face: bool, name: &str, at: Option<Vec3>, shape: Option<Shape>| {
-            // Without a point there is no pick: the kernel can't place one there.
-            if let Some(at) = at {
-                out.push(Pick { body: b.name.to_string(), face, name: name.to_owned(), at, shape });
-            }
+        let mut pick = |face: bool, name: &str, at: Result<Vec3, String>, shape: Option<Shape>| match at {
+            Ok(at) => out.push(Pick { body: b.name.to_string(), face, name: name.to_owned(), at, shape }),
+            Err(why) => unpicked.push(format!("{} {} {name}: {why}", b.name, if face { "face" } else { "edge" })),
         };
         for (i, name) in naming::face_names(b).iter().enumerate() {
-            pick(true, name, b.body.point_inside_face(i).ok(), face_shape(b, i));
+            pick(true, name, b.body.point_inside_face(i).map_err(|e| e.to_string()), face_shape(b, i));
         }
         for (i, name) in naming::edge_names(b).iter().enumerate() {
-            pick(false, name, solidcraft_kernel::edge_middle(&b.body, i).ok().flatten(), edge_shape(b, i));
+            let at =
+                solidcraft_kernel::edge_middle(&b.body, i).map_err(|e| e.to_string()).and_then(|at| at.ok_or_else(|| "it has no middle".to_owned()));
+            pick(false, name, at, edge_shape(b, i));
         }
     }
-    out
+    (out, unpicked)
 }
 
 /// What `pick` finds in `st`, by the look-up a feature uses for the name and point it saved.
@@ -577,6 +580,8 @@ enum Outcome {
     Another,
     /// On solidcore the pick doesn't find what was picked either, or that can't be measured there.
     NotJudged,
+    /// No pick could be made on it ([`Build::unpicked`]).
+    NotTried,
 }
 
 impl Outcome {
@@ -587,6 +592,7 @@ impl Outcome {
             Outcome::Nothing => "nothing",
             Outcome::Another => "another one",
             Outcome::NotJudged => "not judged",
+            Outcome::NotTried => "not tried",
         }
     }
 }
@@ -666,6 +672,10 @@ fn judge_picks(name: &str, ours: &Build, there: &[Found]) -> (BTreeMap<Outcome, 
             let (body, picked, shape) = (&pick.body, &pick.name, &pick.shape);
             lines.push(format!("{name}: a pick on {body} {kind} {picked} {shape:?} finds {}: {}{on_solidcore}", how.words(), said(there)));
         }
+    }
+    for what in &ours.unpicked {
+        *counts.entry(Outcome::NotTried).or_insert(0) += 1;
+        lines.push(format!("{name}: no pick on {what}"));
     }
     (counts, lines)
 }
@@ -843,7 +853,9 @@ fn plate_with_bosses(x: f64, r: f64, second: bool) -> Session {
 /// the comparison has to tell them.
 #[test]
 fn a_pick_that_finds_something_else_on_another_build_is_told() {
-    let ours = build(plate_with_bosses(10.0, 3.0, true), &Picks::Make);
+    let mut ours = build(plate_with_bosses(10.0, 3.0, true), &Picks::Make);
+    let entities = ours.names.len();
+    assert_eq!((ours.picks.len(), ours.unpicked.len()), (entities, 0), "a pick on every face and edge");
     let top = |name: &str| ours.picks.iter().position(|p| p.face && p.name == name).unwrap_or_else(|| panic!("no pick on {name}"));
     let area = ours.picks[top("F2:top")].shape.expect("a flat top is measured")[0];
     assert!((area - 9.0 * std::f64::consts::PI).abs() < 1e-6, "a top of radius 3 has 9π mm², not {area}");
@@ -861,6 +873,11 @@ fn a_pick_that_finds_something_else_on_another_build_is_told() {
     assert_eq!(on(20.0, 3.0, true)[top("F2:top")], Outcome::Another);
     let without = on(10.0, 3.0, false);
     assert_eq!((without[top("F3:top")], without[top("F2:top")]), (Outcome::Nothing, Outcome::Same));
+    // A face no pick could be made on is counted and named, not left out.
+    ours.unpicked.push("P face F9:top: no point".to_owned());
+    let (counts, lines) = judge_picks("d", &ours, &ours.found);
+    assert_eq!((counts.get(&Outcome::Same), counts.get(&Outcome::NotTried)), (Some(&entities), Some(&1)));
+    assert_eq!(lines, ["d: no pick on P face F9:top: no point"]);
 }
 
 /// A face of 10 × 10 whose edges may lie 0.0001 mm off it is the same with 0.003 mm² more, which is
@@ -991,7 +1008,8 @@ fn kernel_run(results: &[(String, Result<(Build, Build), String>)], kernel: &str
             && how != Compared::FailsToBuild
         {
             let (outcomes, lines) = judge_picks(name, first, found.get(name.as_str()).map(Vec::as_slice).unwrap_or_default());
-            if how == Compared::Identical && outcomes.keys().any(|o| !matches!(o, Outcome::Same | Outcome::SameWithinTolerance | Outcome::NotJudged))
+            if how == Compared::Identical
+                && outcomes.keys().any(|o| !matches!(o, Outcome::Same | Outcome::SameWithinTolerance | Outcome::NotJudged | Outcome::NotTried))
             {
                 how = Compared::PicksDiffer;
             }
@@ -1046,20 +1064,20 @@ fn record_reads_report() -> Option<String> {
 /// marker are not built where it was saved, and their names must find their faces and edges once
 /// they are.
 fn build(mut s: Session, picks: &Picks) -> Build {
-    let (picks, found) = {
+    let (picks, unpicked, found) = {
         let st = s.model.state();
         let find = |picks: &[Pick]| -> Vec<Found> {
             let edge_names: Vec<Vec<String>> = st.bodies.iter().map(naming::edge_names).collect();
             picks.iter().map(|p| look_up(&st, &edge_names, p)).collect()
         };
         match picks {
-            Picks::None => (Vec::new(), Vec::new()),
+            Picks::None => (Vec::new(), Vec::new(), Vec::new()),
             Picks::Make => {
-                let made = make_picks(&st);
+                let (made, unpicked) = make_picks(&st);
                 let found = find(&made);
-                (made, found)
+                (made, unpicked, found)
             }
-            Picks::Find(picks) => (Vec::new(), find(picks)),
+            Picks::Find(picks) => (Vec::new(), Vec::new(), find(picks)),
         }
     };
     let names = s.model.state().bodies.iter().flat_map(placed_names).collect();
@@ -1080,7 +1098,7 @@ fn build(mut s: Session, picks: &Picks) -> Build {
             refs.iter_mut().skip(from).for_each(|(_, ok)| *ok = true);
         }
     }
-    Build { names, refs, picks, found, saves_alike }
+    Build { names, refs, picks, unpicked, found, saves_alike }
 }
 
 /// Where two builds name their faces and edges apart (at most `cap` of them): a name only one
