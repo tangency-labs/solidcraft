@@ -70,6 +70,7 @@ pub mod facet_side;
 pub mod facing;
 pub mod failure_limit;
 pub mod fair_chain;
+pub mod fillet_reach;
 pub mod flat_loop;
 pub mod forms;
 pub mod frame;

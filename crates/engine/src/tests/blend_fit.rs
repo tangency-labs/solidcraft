@@ -5074,3 +5074,86 @@ fn a_round_past_both_rims_saved_by_0_75_0_with_a_ledge_is_said_and_made_again() 
     let rebuilt = volume(&mut opened);
     assert!((rebuilt - 4_366.191_552_673_5).abs() < 1e-4, "{rebuilt}");
 }
+
+/// #42385: rounds as deep as the edge between them, through the commands: the issue's recess, three
+/// edges at its corner at its depth, and a plate's corner with a radius per edge, the top ones the
+/// plate's thickness. An offset of one of the new round faces is stored by that face's name and still
+/// finds it when it is edited.
+///
+/// With `q = 1 - pi/4`, the recess gains `q R^2` along its upright edge of 3, and each rim loses
+/// `q R^2` along the 27 the upright round leaves of its 30. The round between them turns a quarter
+/// about the upright round's axis and takes `R^3 (3/2 - pi/2 + 1/3)` per radian. The plate loses
+/// `q 3^2` along its upright edge of 2 and `q 2^2` along the 23 and 15 left of its top edges. Per radian the
+/// round between them takes the square from 1 to 3 out and 2 down, moment `2^2 * 2`, less the quarter
+/// disc about its inner lower corner, `pi * 1 + 8/3`.
+#[cfg(feature = "solidcore")]
+#[test]
+fn rounds_as_deep_as_the_edge_at_their_corner_build_and_keep_their_names() {
+    let q = 1.0 - PI / 4.0;
+    let recess = 40.0 * 40.0 * 4.0 - 30.0 * 30.0 * 3.0 + 27.0 * q - 2.0 * 27.0 * 9.0 * q - PI / 2.0 * 27.0 * (1.5 - PI / 2.0 + 1.0 / 3.0);
+    let plate = 26.0 * 18.0 * 2.0 - 18.0 * q - (23.0 + 15.0) * 4.0 * q - PI / 2.0 * (8.0 - PI - 8.0 / 3.0);
+    let half = 0.5_f64.sqrt();
+    // the steps, the volume, a point on a rim's round, and that round's radius and length
+    let cases = [
+        (
+            vec![
+                ("solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 40, "height": 4, "body_name": "Plate"})),
+                (
+                    "solid.box",
+                    json!({
+                        "corner": [10, 10, 1], "length": 30, "width": 30, "height": 3,
+                        "operation": "cut", "targets": ["Plate"], "name": "Recess",
+                    }),
+                ),
+                ("solid.fillet", json!({"body": "Plate", "edges": [[25, 10, 4], [10, 25, 4], [10, 10, 2.5]], "radius": 3, "name": "Rounds"})),
+            ],
+            recess,
+            [25.0, 7.0 + 3.0 * half, 1.0 + 3.0 * half],
+            (3.0, 27.0),
+        ),
+        (
+            vec![
+                ("solid.box", json!({"corner": [0, 0, 0], "length": 26, "width": 18, "height": 2, "body_name": "Plate"})),
+                (
+                    "solid.fillet",
+                    json!({
+                        "body": "Plate", "edges": [[26, 18, 1], [13, 18, 2], [26, 9, 2]],
+                        "radius": 3, "edge_radii": [3, 2, 2], "tangent_chain": false, "name": "Rounds",
+                    }),
+                ),
+            ],
+            plate,
+            [11.5, 16.0 + 2.0 * half, 2.0 * half],
+            (2.0, 23.0),
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (steps, want, on, (radius, length)) in cases {
+        let mut s = Session::default();
+        for (id, p) in steps {
+            run(&mut s, id, p);
+        }
+        let got = volume(&mut s);
+        if rel(got, want) > 5e-6 {
+            wrong.push(format!("R{radius}: volume {got}, not {want}"));
+        }
+        run(&mut s, "surface.offset", json!({"body": "Plate", "faces": [on], "distance": 0.5, "body_name": "Off", "name": "Offset"}));
+        let rounds = s.doc.find_feature("Rounds").unwrap().id;
+        let offset = s.doc.find_feature("Offset").unwrap();
+        let (id, names) = (offset.id, offset.face_names.clone());
+        if names.len() != 1 || !names[0].starts_with(&format!("F{rounds}:blend(")) {
+            wrong.push(format!("R{radius}: the pick is stored as {names:?}"));
+        }
+        // a quarter of a cylinder's side, `out` further out than the round
+        for out in [0.75, 1.0] {
+            run(&mut s, "timeline.edit", json!({"feature": id, "set": {"distance": format!("{out} mm")}}));
+            let failed: Vec<_> = s.model.results.iter().filter_map(|r| r.error.as_ref()).collect();
+            let sheet = s.world_state().unwrap().body("Off").map(|b| solidcraft_kernel::measure(&b.body).unwrap().area);
+            let side = PI / 2.0 * (radius + out) * length;
+            if !failed.is_empty() || sheet.is_none_or(|a| rel(a, side) > 1e-5) {
+                wrong.push(format!("R{radius}, offset {out}: area {sheet:?}, not {side}; {failed:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
