@@ -5830,6 +5830,10 @@ pub struct EditFaceBase {
     pub same_sense: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub domain: Option<[[f64; 2]; 2]>,
+    /// The four corners of an analytic face's net as solidcore had it, read from the model of a
+    /// design saved there ([`crate::saved_net_corners`]); an edit made here has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub corners: Option<crate::saved_net_corners::Corners>,
 }
 
 /// The net of a sheet loft a net edit was made on in solidcore, whose nets of such lofts run

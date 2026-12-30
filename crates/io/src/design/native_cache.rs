@@ -991,6 +991,8 @@ fn standing(manifest: &Value, document: &[u8]) -> Option<CacheStanding> {
 pub(super) struct OtherRounds {
     /// `None` where this build wrote the cache.
     rounds: Option<solidcraft_doc::saved_radii::RecordedRounds>,
+    /// The bodies before and after each feature.
+    held: solidcraft_doc::saved_net_corners::RecordedBodies,
     slices: Value,
     bodies: Value,
     payload: Value,
@@ -1003,8 +1005,9 @@ impl OtherRounds {
         if rounds.is_none() {
             return Self::default();
         }
+        let held = manifest.get("model").map(solidcraft_doc::saved_net_corners::bodies_in_records).unwrap_or_default();
         let part = |k: &str| manifest.get(k).cloned().unwrap_or(Value::Null);
-        Self { rounds, slices: part("slices"), bodies: part("bodies"), payload: part("payload") }
+        Self { rounds, held, slices: part("slices"), bodies: part("bodies"), payload: part("payload") }
     }
 
     /// Whether another build wrote the cache.
@@ -1017,9 +1020,19 @@ impl OtherRounds {
     /// round is not all here are returned ([`Document::keep_saved_radii`]).
     pub(super) fn keep<R: Read + Seek>(&self, reader: &mut PackageReader<R>, doc: &mut Document) -> Vec<String> {
         let Some(rounds) = &self.rounds else { return Vec::new() };
+        doc.keep_saved_radii(rounds, &mut self.bodies(reader))
+    }
+
+    /// Give `doc`'s edits of analytic faces the corners those had here ([`Document::keep_edited_corners`]).
+    pub(super) fn keep_corners<R: Read + Seek>(&self, reader: &mut PackageReader<R>, doc: &mut Document) {
+        doc.keep_edited_corners(&self.held, &mut self.bodies(reader));
+    }
+
+    /// Reads a body by its index in the cache, each once.
+    fn bodies<'a, R: Read + Seek>(&'a self, reader: &'a mut PackageReader<R>) -> impl FnMut(usize) -> Option<solidcraft_kernel::Body> + 'a {
         let mut data: Option<Option<Vec<u8>>> = None;
         let mut read = std::collections::BTreeMap::new();
-        let mut body = |i: usize| -> Option<solidcraft_kernel::Body> {
+        move |i: usize| -> Option<solidcraft_kernel::Body> {
             let number = |v: Option<&Value>| v.and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok());
             let slice = number(self.bodies.get(i)?.get(0))?;
             let data = data.get_or_insert_with(|| {
@@ -1034,8 +1047,7 @@ impl OtherRounds {
                     decode_cached_body(data.get(offset..offset.checked_add(length)?)?, true).map(|read| read.body)
                 })
                 .clone()
-        };
-        doc.keep_saved_radii(rounds, &mut body)
+        }
     }
 }
 

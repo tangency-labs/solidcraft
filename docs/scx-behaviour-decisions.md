@@ -2152,3 +2152,13 @@ these ends only, where Run on was refused.
 - **Unchanged:** another edge picked, another radius asked or another shape beside the edge still works the size out again.
 - **Decided:** this port, 2026-12-30.
 - **Tests:** doc `the_pieces_of_a_parted_edge_are_one_round`; engine `a_reduced_foot_round_saved_by_0_69_0_keeps_its_size_though_a_new_one_is_reduced_too`, `a_reduced_round_saved_by_0_69_0_whose_radius_parameter_changes_says_so`, and doc `a_boundary_is_the_same_wherever_its_edges_end`, `the_arcs_of_a_parted_circle_are_one_run`.
+
+### 260. An Edit Face saved on solidcore raises the corner it was made at (APP-198)
+- **The case:** an edit of a flat face names the points of the face's net by their index. solidcore starts the net on the top of an extruded outline at another corner than scx.
+- **Before:** the edit moved the corner scx has at that index. On the prism (0, 0), (20, 0), (18, 9), (2, 12), 8 mm tall, with the corner at (20, 0) raised by 2, that gave 1598 mm³ for 1605. On a triangle the volume stays equal and only the corner is wrong. SolidCraft said that the body came out differently.
+- **Now:** as the file opens, the places of the net's four corners are read from the saved model (the edited face less the edit) and kept with the edit. Each displacement goes to the corner nearest the one it was made at, also after a dimension changes.
+- **Refused:** where the face has changed so much that two ways of matching the corners are about as near, the edit asks to be made again, rather than raise some corner.
+- **Limit:** corners are matched by place, not by name. A design changed after opening so that the face turns half or more of the way to its next corner can raise another corner, or be refused. As it opens the corner is exact.
+- **Not covered:** a file saved without its model, a signed one, and one an earlier build of this port has already saved again. There the index is taken, as before. Edits made on scx are unchanged.
+- **Decided:** this port, 2026-12-30.
+- **Tests:** doc `a_triangles_corner_is_raised_wherever_its_net_starts`, `a_quadrilaterals_corner_is_raised_wherever_its_net_starts`, `the_corners_an_edit_was_made_at_are_read_from_the_edited_body`; engine `an_edit_face_saved_by_0_77_0_raises_the_corner_it_was_made_at`, `an_edit_face_of_a_triangle_saved_by_0_70_0_opens_the_same`.

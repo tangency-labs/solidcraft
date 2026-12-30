@@ -94,6 +94,7 @@ crates/engine/src/cmd/drawing_dimension_tests.rs::a_round_edges_near_and_far_sid
 crates/engine/src/cmd/drawing_dimension_tests.rs::a_split_arcs_far_side_is_dimensioned_to_from_either_piece unknown the join leaves the arc whole, so the test splits it
 crates/engine/src/cmd/drawing_gdt_tests.rs::step_export_with_pmi_writes_a_datum_on_a_size_as_a_size_with_datum_feature PF5358 AP242's WR1 has the size apply to itself by reference, not `*`, and the letters are on its datum
 crates/engine/src/cmd/edit_face_tests.rs::an_edit_face_keeps_the_face_s_directions_so_an_earlier_one_can_be_suppressed D210 scx's sheet loft has u along the drawn curves, solidcore's across the sections: the net's own order is read first
+crates/engine/src/cmd/edit_face_tests.rs::an_edit_face_of_a_triangle_saved_by_0_70_0_opens_the_same D260 scx draws the net to another corner, so its points are found by their place and the raised corner is named
 crates/engine/src/cmd/edit_tests.rs::remove_history_keeps_step_fallback_when_body_fails_the_check D11 on solidcore the block failed the check, so its STEP was kept and no records written
 crates/engine/src/cmd/face_tests.rs::a_face_attachment_follows_its_face_into_the_piece_a_join_splits_off PF2957+PF3404+PF3639 the piece is split off by a cut, not by a line touch whose join depends on scx's line-meet ruling
 crates/engine/src/cmd/face_tests.rs::a_face_extrude_follows_every_piece_of_the_face_it_was_made_on D94 the extrude followed only the picked piece (840 mm², 9350); every piece now (9335)
