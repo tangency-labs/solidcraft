@@ -224,7 +224,11 @@ mod smlib {
             &[a, b],
             made,
             || attempt(None),
-            |r| leaving_no_form(r.as_ref().ok().and_then(Option::as_ref), || passes(r) && agrees(a, b, op, r.as_ref().map(Option::as_ref))),
+            |r| {
+                // (a union that leaves the bodies in touching pieces is no answer: the refusal stands)
+                let whole = op != BoolOp::Union || r.as_ref().map_or(true, |made| joined(made.as_ref(), &[a, b]));
+                whole && leaving_no_form(r.as_ref().ok().and_then(Option::as_ref), || passes(r) && agrees(a, b, op, r.as_ref().map(Option::as_ref)))
+            },
         );
         if lost(&made) {
             return Err(if op == BoolOp::Union { lost_material() } else { added_material(op) });
@@ -563,6 +567,13 @@ mod smlib {
         made.is_none_or(|made| made.material_region_count() <= of.material_region_count().max(1))
     }
 
+    /// Whether the union `made` is in fewer pieces than `bodies` are together. Where it is not and
+    /// a short line was taken as running along an edge, two edges may cross by a hair and be read as
+    /// touching at a point, which joins nothing (#29806).
+    fn joined(made: Option<&Body>, bodies: &[&Body]) -> bool {
+        made.is_none_or(|made| made.material_region_count() < bodies.iter().map(|b| b.material_region_count()).sum())
+    }
+
     /// Whether the answer of a boolean stands, asked where a contact in it was in doubt: a body
     /// the full check accepts, an empty result, or stopped work. A step that leaves its check to
     /// the end of the feature is checked here, while the operation can still be done another way.
@@ -591,7 +602,11 @@ mod smlib {
         if turn.is_some() {
             return boolean_once(a, b, op, turn);
         }
-        solidcore_ops::session::settling_short_lines(|| boolean_once(a, b, op, None), |r| stands(r.as_ref().map(Option::as_ref)))
+        solidcore_ops::session::settling_short_lines_that_join(
+            || boolean_once(a, b, op, None),
+            |r| stands(r.as_ref().map(Option::as_ref)),
+            |r| op != BoolOp::Union || r.as_ref().map_or(true, |made| joined(made.as_ref(), &[a, b])),
+        )
     }
 
     /// One try of [`boolean_as_read`].
@@ -743,7 +758,12 @@ mod smlib {
                     |r| leaving_no_form(r.as_ref().ok(), || disproved(a, b, BoolOp::Union, r.as_ref().map(Some)).map(Err)),
                     |r| leaving_no_form(r.as_ref().ok(), || agrees(r)),
                 );
-                past_sunk_cylinders(bodies, made, || once(None), |r| leaving_no_form(r.as_ref().ok(), || passes(r) && agrees(r)))
+                past_sunk_cylinders(
+                    bodies,
+                    made,
+                    || once(None),
+                    |r| r.as_ref().map_or(true, |made| joined(Some(made), bodies)) && leaving_no_form(r.as_ref().ok(), || passes(r) && agrees(r)),
+                )
             }
             // More than two that are refused go back as they are: a join then takes its tools one at
             // a time (`join_union_batch` in solidcraft-doc), and each pair gets the try above.
@@ -758,7 +778,11 @@ mod smlib {
         if turn.is_some() {
             return union_all_once(bodies, turn);
         }
-        solidcore_ops::session::settling_short_lines(|| union_all_once(bodies, None), |r| stands(r.as_ref().map(Some)))
+        solidcore_ops::session::settling_short_lines_that_join(
+            || union_all_once(bodies, None),
+            |r| stands(r.as_ref().map(Some)),
+            |r| r.as_ref().map_or(true, |made| joined(Some(made), bodies)),
+        )
     }
 
     /// One try of [`union_all_as_read`].
