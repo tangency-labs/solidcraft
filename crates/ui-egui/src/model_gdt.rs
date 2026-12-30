@@ -585,10 +585,12 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Tool, inputs: 
     false
 }
 
-/// The component's standard, with what the file of the plane it goes on names.
+/// The component's standard, with what the file of the plane it goes on names. A new plane on
+/// something picked came from no file.
 fn standard_rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Tool, inputs: &[SelInput], component: u64) {
+    let new_plane = k.what == What::Plane && !selection::items(inputs, 0).is_empty();
     let plane = match on(app, k, inputs) {
-        Some((On::Plane(id), _)) => Some(id),
+        Some((On::Plane(id), _)) if !new_plane => Some(id),
         _ => None,
     };
     crate::annotation_standard::rows(app, host, component, plane, &mut k.standard);
@@ -1210,6 +1212,30 @@ mod tests {
             h.app.run("edit.undo", json!({})).unwrap();
         }
         assert_eq!((design(&h), marked(&h)), (start, Some((false, false))));
+    }
+
+    /// #36548: STEP file names the standard of the plane an annotation goes on. Annotation Plane on
+    /// a face picked makes a plane of its own, which came from no file.
+    #[test]
+    fn the_step_files_standard_shows_only_for_the_plane_the_tool_uses() {
+        let (mut h, _) = symmetry();
+        h.app.session.doc_mut().annotations.planes[0].source_standards = Some(vec!["ASME Y14.5-2009".into()]);
+        let said = |h: &Harness| h.widget("ASME Y14.5-2009").is_some();
+        let pick = |h: &mut Harness, sel: Sel| {
+            h.app.dialog.as_mut().unwrap().inputs[0].items.push(sel);
+            h.frames(3);
+        };
+        let face = Sel::Face { body: "Box".into(), index: 0, point: Vec3::new(40.0, 20.0, 30.0) };
+        for id in [PLANE, DATUM] {
+            h.app.start(id);
+            h.frames(4);
+            assert!(said(&h), "{id}: on the imported plane");
+            pick(&mut h, face.clone());
+            assert_eq!(said(&h), id == DATUM, "{id}: with a face picked");
+            crate::dialogs::cancel(&mut h.app);
+            h.app.dialog = None;
+            h.frames(2);
+        }
     }
 
     /// #36548: with the standard on Automatic, a change of units says which tolerances the other

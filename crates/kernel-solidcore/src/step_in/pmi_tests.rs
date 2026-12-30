@@ -396,5 +396,17 @@ fn the_standard_a_file_names_is_read_in_its_own_words() {
     assert!(read(&iso("x").replace("geometrical dimensioning and tolerancing representation", "material specification")).is_empty());
     // Whatever a file holds there: a dangling reference, a product standing for itself, no end of text.
     assert!(read("#90005=APPLIED_DOCUMENT_REFERENCE(#90004,'',(#90002,$,'x'));\n#90008=DOCUMENT_PRODUCT_EQUIVALENCE($,$,$);\n").is_empty());
-    assert_eq!(read(&asme(&"ASME ".repeat(500)))[0].chars().count(), 64);
+    // Cut to 64 characters, which here ends in a space: 12 times "ASME " and "ASME".
+    assert_eq!(read(&asme(&"ASME ".repeat(500))), [["ASME"; 13].join(" ")]);
+    // Control characters around a space leave nothing to name; the product's number is next.
+    assert_eq!(read(&asme(r"\X2\000100200001\X0\")), ["ASME Y14.5"]);
+    assert!(read(&context.replace("DOCUMENT(' '", r"DOCUMENT('\X2\000100200001\X0\'")).is_empty());
+    assert_eq!(read(&asme(r"\X2\00010020\X0\ASME Y14.5-2018\X2\00200001\X0\")), ["ASME Y14.5-2018"]);
+    // Many references to one document name it once, and a ninth standard is left out.
+    let many: String = (0..2000).map(|k| format!("#{}=APPLIED_DOCUMENT_REFERENCE(#90004,'',(#90002));\n", 91000 + k)).collect();
+    assert_eq!(read(&format!("{}{many}", asme(&"Y".repeat(1 << 16)))), ["Y".repeat(64)]);
+    let nine: String = (0..9)
+        .map(|k| format!("#{}=DOCUMENT('S{k}','','',#90003);\n#{}=APPLIED_DOCUMENT_REFERENCE(#{0},'',(#90002));\n", 91000 + k, 92000 + k))
+        .collect();
+    assert_eq!(read(&format!("{context}{nine}")), ["S0", "S1", "S2", "S3", "S4", "S5", "S6", "S7"]);
 }

@@ -390,7 +390,8 @@ pub(crate) fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> std::result
     Ok(annotations)
 }
 
-fn is_source_standard(name: &str) -> bool {
+/// Whether [`AnnotationPlane::source_standards`] can hold `name`: something to read, of one line.
+pub fn is_source_standard(name: &str) -> bool {
     !name.trim().is_empty() && name.chars().count() <= MAX_SOURCE_STANDARD_CHARS && !name.chars().any(char::is_control)
 }
 

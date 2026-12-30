@@ -15,7 +15,7 @@
 //! leader ends at. Not brought in yet, each listed with why: dimensions (they are plane dimensions
 //! on projected model edges), spherical zones, and frames on a datum that did not come in.
 
-use solidcraft_doc::annotations::{MAX_SOURCE_STANDARD_CHARS, MAX_SOURCE_STANDARDS, ModelControls, ModelDatum, ModelFrame};
+use solidcraft_doc::annotations::{MAX_SOURCE_STANDARDS, ModelControls, ModelDatum, ModelFrame, is_source_standard};
 use solidcraft_doc::model_ref::{ModelEdge, ModelFace};
 use solidcraft_doc::naming::{edge_names, face_names, face_spot};
 use solidcraft_geom::PlaneGeom;
@@ -68,8 +68,8 @@ pub(in crate::cmd) fn add_step_pmi(s: &mut Session, text: &str, import: &StepImp
         }
     };
     out.not_read = read.not_read;
-    // As the design keeps them (`AnnotationPlane::source_standards`).
-    out.standards = read.standards.iter().take(MAX_SOURCE_STANDARDS).map(|name| name.chars().take(MAX_SOURCE_STANDARD_CHARS).collect()).collect();
+    // Only what the design can hold, or it could be saved and not opened again.
+    out.standards = read.standards.iter().filter(|name| is_source_standard(name)).take(MAX_SOURCE_STANDARDS).cloned().collect();
     let pmi = read.pmi;
     for d in &pmi.dimensions {
         let what = match &d.measured {

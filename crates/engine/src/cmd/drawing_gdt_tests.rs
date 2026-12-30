@@ -2972,6 +2972,18 @@ fn a_step_file_names_the_standard_and_an_import_keeps_it_apart_from_the_componen
     let saved = serde_json::to_string(&*s.doc).unwrap();
     let reopened: solidcraft_doc::Document = serde_json::from_str(&saved).unwrap();
     assert_eq!(reopened.annotations.planes[0].source_standards, Some(Vec::new()));
+    // A name of nothing but control characters and a space is none: the PMI comes in on a plane
+    // the saved design opens with.
+    let blank = iso.replace("'ISO 1101:2017'", r"'\X2\000100200001\X0\'").replace("'ISO 1101'", r"'\X2\000100200001\X0\'");
+    assert!(blank != iso && !blank.contains("ISO 1101"));
+    let (mut hostile, pmi) = insert(&blank, "mm");
+    assert_eq!((pmi["standards"].clone(), pmi["datums"].as_u64(), pmi["tolerances"].as_u64()), (json!([]), Some(1), Some(1)), "{pmi}");
+    assert_eq!(stated(&mut hostile), json!([]));
+    let path = dir.path().join("Blank.solidcraft");
+    run(&mut hostile, "file.save", json!({"path": path.to_string_lossy()}));
+    let mut again = Session::default();
+    run(&mut again, "doc.open", json!({"path": path.to_string_lossy()}));
+    assert_eq!(again.doc.annotations, hostile.doc.annotations);
     // A plane made here came in from no file.
     run(&mut s, "annotation.plane.add", json!({"on": {"view": "top"}}));
     assert_eq!(run(&mut s, "annotation.plane.list", json!({}))["planes"][1].get("source_standards"), None);

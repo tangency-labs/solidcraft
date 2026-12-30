@@ -94,48 +94,66 @@ const MAX_STANDARDS: usize = 8;
 /// the version it stands for (`ASME Y14.5-2009`), else the product (`ISO 1101:2017`, or its number
 /// alone), else the document's own number.
 fn standards(ex: &Exchange) -> Vec<String> {
-    let at = |id: u64, name: &str, param: usize| ex.get(id).filter(|e| e.name() == name)?.params().get(param).cloned();
-    let text = |id: u64, name: &str, param: usize| -> Option<String> {
-        let text: String = at(id, name, param)?.as_str()?.trim().chars().filter(|c| !c.is_control()).take(MAX_STANDARD_CHARS).collect();
-        (!text.is_empty()).then_some(text)
-    };
     let mut stands_for: BTreeMap<u64, u64> = BTreeMap::new();
     for e in ex.entities.values().filter(|e| e.name() == "DOCUMENT_PRODUCT_EQUIVALENCE") {
         if let (Some(document), Some(product)) = (e.params().get(2).and_then(Param::as_ref_id), e.params().get(3).and_then(Param::as_ref_id)) {
             stands_for.entry(document).or_insert(product);
         }
     }
-    let product_name = |id: u64| {
-        let (number, name) = (text(id, "PRODUCT", 0)?, text(id, "PRODUCT", 1));
-        Some(name.filter(|name| name.starts_with(&number)).unwrap_or(number))
-    };
     let mut out: Vec<String> = Vec::new();
+    // Each document and each context is read once, however many references name it.
+    let mut read: BTreeSet<u64> = BTreeSet::new();
+    let mut contexts: BTreeMap<u64, bool> = BTreeMap::new();
     for e in ex.entities.values().filter(|e| e.name() == "APPLIED_DOCUMENT_REFERENCE") {
-        let Some(document) = e.params().first().and_then(Param::as_ref_id) else { continue };
-        let for_pmi = e.params().get(2).and_then(Param::as_list).unwrap_or(&[]).iter().filter_map(Param::as_ref_id).any(|item| {
-            at(item, "PRODUCT_DEFINITION_CONTEXT", 1)
-                .and_then(|context| text(context.as_ref_id()?, "APPLICATION_CONTEXT", 0))
-                .is_some_and(|application| application.to_ascii_lowercase().starts_with("geometrical dimensioning and tolerancing"))
-        });
-        if !for_pmi {
+        if out.len() >= MAX_STANDARDS {
+            break;
+        }
+        let Some(document) = e.params().first().and_then(Param::as_ref_id).filter(|id| !read.contains(id)) else { continue };
+        let items = e.params().get(2).and_then(Param::as_list).unwrap_or(&[]);
+        if !items.iter().filter_map(Param::as_ref_id).any(|item| *contexts.entry(item).or_insert_with(|| is_pmi_context(ex, item))) {
             continue;
         }
-        let name = stands_for
-            .get(&document)
-            .and_then(|id| {
-                text(*id, "PRODUCT_DEFINITION_FORMATION", 0)
-                    .or_else(|| product_name(at(*id, "PRODUCT_DEFINITION_FORMATION", 2)?.as_ref_id()?))
-                    .or_else(|| product_name(*id))
-            })
-            .or_else(|| text(document, "DOCUMENT", 0));
+        read.insert(document);
+        let name = stands_for.get(&document).and_then(|id| edition_name(ex, *id)).or_else(|| standard_text(ex, document, "DOCUMENT", 0));
         if let Some(name) = name
-            && out.len() < MAX_STANDARDS
             && !out.contains(&name)
         {
             out.push(name);
         }
     }
     out
+}
+
+/// Parameter `param` of entity `id`, when that is a `name`.
+fn param_of<'a>(ex: &'a Exchange, id: u64, name: &str, param: usize) -> Option<&'a Param> {
+    ex.get(id).filter(|e| e.name() == name)?.params().get(param)
+}
+
+/// The text there as a design can keep it: without control characters, then without space at its
+/// ends, and cut short; `None` when nothing is left.
+fn standard_text(ex: &Exchange, id: u64, name: &str, param: usize) -> Option<String> {
+    let visible = param_of(ex, id, name, param)?.as_str()?.chars().filter(|c| !c.is_control());
+    let mut text: String = visible.skip_while(|c| c.is_whitespace()).take(MAX_STANDARD_CHARS).collect();
+    text.truncate(text.trim_end().len());
+    (!text.is_empty()).then_some(text)
+}
+
+/// Whether product definition context `id` is the one for dimensioning and tolerancing.
+fn is_pmi_context(ex: &Exchange, id: u64) -> bool {
+    param_of(ex, id, "PRODUCT_DEFINITION_CONTEXT", 1)
+        .and_then(|context| standard_text(ex, context.as_ref_id()?, "APPLICATION_CONTEXT", 0))
+        .is_some_and(|application| application.to_ascii_lowercase().starts_with("geometrical dimensioning and tolerancing"))
+}
+
+/// The name of the version or the product `id` a document stands for.
+fn edition_name(ex: &Exchange, id: u64) -> Option<String> {
+    let product = |id: u64| {
+        let (number, name) = (standard_text(ex, id, "PRODUCT", 0)?, standard_text(ex, id, "PRODUCT", 1));
+        Some(name.filter(|name| name.starts_with(&number)).unwrap_or(number))
+    };
+    standard_text(ex, id, "PRODUCT_DEFINITION_FORMATION", 0)
+        .or_else(|| product(param_of(ex, id, "PRODUCT_DEFINITION_FORMATION", 2)?.as_ref_id()?))
+        .or_else(|| product(id))
 }
 
 fn item_words(item: &PmiItem) -> String {
