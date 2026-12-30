@@ -206,8 +206,8 @@ pub fn system(app: &SolveApp, ctx: Option<&egui::Context>) -> (serde_json::Map<S
         s.push_str(&format!("Window: {w}\n"));
         f.insert("window".into(), json!(w));
     }
-    // Which kernel made the bodies, the default route included, so triage knows.
-    let kernel = solidcraft_kernel::kernel_route();
+    // Which kernel made the design's bodies, the default route included, so triage knows.
+    let kernel = app.session.doc.runs_on.run(solidcraft_kernel::kernel_route);
     s.push_str(&kernel.line());
     s.push('\n');
     f.insert("kernel".into(), json!(kernel));
