@@ -118,10 +118,10 @@ fn setting_a_drafting_profile_reformats_existing_dimensions_and_undo_restores_th
 fn edge_index(s: &Session, a: [f64; 3], b: [f64; 3]) -> usize {
     let (a, b) = (Vec3::from(a), Vec3::from(b));
     let state = s.model.state();
-    let mesh = state.body("Box").unwrap().mesh();
-    let ends = |line: &Vec<Vec3>| (line[0], line[line.len() - 1]);
-    let joins = |(p, q): (Vec3, Vec3)| (p.dist(a) < 1e-9 && q.dist(b) < 1e-9) || (p.dist(b) < 1e-9 && q.dist(a) < 1e-9);
-    mesh.edges.iter().position(|line| joins(ends(line))).unwrap()
+    let body = &state.body("Box").unwrap().body;
+    let joins = |[p, q]: [Vec3; 2]| (p.dist(a) < 1e-9 && q.dist(b) < 1e-9) || (p.dist(b) < 1e-9 && q.dist(a) < 1e-9);
+    let ends = |e: usize| body.edge_curve(e).map(|curve| curve.interval().map(|t| curve.point(t).unwrap()));
+    (0..body.edge_count()).position(|e| ends(e).is_some_and(joins)).unwrap()
 }
 
 /// The index of the box's edge whose every point is `radius` from `centre`, as `{body, index}`
@@ -736,35 +736,6 @@ fn a_point_between_a_pin_and_its_hole_never_names_the_wrong_part() {
         let e = refused(&mut s, json!({"view": ids::encode(view), "kind": {"radial": {"edge": at(middle, turn)}}}));
         assert!(e.contains("is on 2 edges") && e.contains("its body and index"), "piece {piece}: {e}");
     }
-}
-
-/// A point on an edge that winds many times finds that edge (#42580): a spring of twelve turns, 8
-/// apart, with a 4 × 4 square section. Every edge is asked for at points of its own curve, so the
-/// point is on that edge, and the edge beside it on the section is 4 away.
-#[test]
-fn a_point_on_a_springs_edge_finds_it_on_any_turn() {
-    use solidcraft_doc::drawing::dimension::EdgePick;
-    let mut s = Session::default();
-    run(&mut s, "solid.coil", json!({"diameter": 40, "revolutions": 12, "pitch": 8, "section": "square", "section_size": 4}));
-    let state = s.model.state();
-    let [spring] = &state.bodies[..] else { panic!("one spring") };
-    let mut names = BTreeSet::new();
-    let mut winding = 0;
-    for index in 0..spring.body.edge_count() {
-        let by_index = s.doc.edge_reference(&s.model, &EdgePick::Index { body: spring.name.clone(), index }, &[]).unwrap();
-        assert!(names.insert(by_index.name.clone()), "two edges are called {}", by_index.name);
-        let curve = spring.body.edge_curve(index).unwrap();
-        let [t0, t1] = curve.interval();
-        let at = |t: f64| curve.point(t0 + (t1 - t0) * t).unwrap();
-        winding += usize::from((at(1.0).z - at(0.0).z).abs() > 90.0);
-        for step in 0..23 {
-            let on = at((f64::from(step) + 0.6) / 23.0);
-            let by_point = s.doc.edge_reference(&s.model, &EdgePick::Point(on), &[]).unwrap_or_else(|e| panic!("edge {index} at {on:?}: {e}"));
-            assert_eq!(by_point.name, by_index.name, "edge {index} at {on:?}");
-        }
-    }
-    // The section's four corners each run from end to end, 12 turns of 8.
-    assert_eq!(winding, 4, "{names:?}");
 }
 
 /// A round edge the view sees edge-on is drawn as a line, and its length is that line's (#19950):

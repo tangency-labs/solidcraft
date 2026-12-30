@@ -3355,9 +3355,8 @@ impl Body {
     ///
     /// An edge is ruled out by the box that holds its curve ([`edge_curve_bounds`]), never by
     /// points along it, and each edge left is searched as a whole
-    /// ([`crate::curvature_comb::edge_closest_point`]), so the right turn of a spring's edge is
-    /// found. A body another kernel holds is measured by its kernel, or on the curves it gives,
-    /// and its record is not made for it.
+    /// ([`crate::curvature_comb::edge_closest_point`]). A body another kernel holds is measured by
+    /// its kernel, or on the curves it gives, and its record is not made for it.
     ///
     /// # Errors
     /// The kernel's refusal to measure an edge that can be within reach, or its stop.
