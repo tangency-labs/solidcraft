@@ -1,4 +1,5 @@
 use super::*;
+use cad_geom::det::DetMath;
 use solidcraft_derive::json;
 use solidcraft_kernel::api::record::Vec3;
 use solidcraft_viewport::{Camera, StandardView};
@@ -60,7 +61,7 @@ fn round_edges_are_smooth_curves_at_their_size() {
         let mut at: Vec<[f64; 2]> = numbers.chunks_exact(2).map(|p| [p[0], p[1]]).collect();
         let start = at.remove(0);
         for p in std::iter::once(&start).chain(at.iter().skip(2).step_by(3)) {
-            radii.push((p[0] - 35.125).hypot(p[1] - 35.125));
+            radii.push((p[0] - 35.125).det_hypot(p[1] - 35.125));
         }
     }
     assert!(radii.iter().all(|r| (r - 30.0).abs() < 0.02 || (r - 27.0).abs() < 0.02), "{radii:?}");
