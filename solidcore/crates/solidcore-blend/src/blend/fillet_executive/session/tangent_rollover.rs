@@ -2208,14 +2208,23 @@ fn sides_wholly_off(
                         candidates.get(rail).map_or(&[][..], Vec::as_slice),
                         section.uv_pos(side_of(rail)),
                     )?;
-                // (#41919) at an end, a contact on the face's boundary that every section between
-                // the ends has off the face: a rib as high as the slot beside it ends level with
-                // the slot, where the contact lies on the slot's end edge. The ball rests on the
-                // rim there as it does all along
-                let on_boundary_at_end = at_end
+                // (#41919) at an end, a contact on another sharp edge of the face that every section
+                // between the ends has off the face: a rib as high as the slot beside it ends level
+                // with the slot, where the contact lies on the slot's end edge. The ball rests on
+                // the rim there as it does all along
+                let on_sharp_edge = at_end
                     && onto.get(rail) == Some(&true)
-                    && matches!(cl, PointClassType::Edge | PointClassType::Vertex);
-                *off_face = off(cl) || on_far_edge || on_boundary_at_end;
+                    && matches!(cl, PointClassType::Edge | PointClassType::Vertex)
+                    && end_on_sharp_edge(
+                        k,
+                        on,
+                        solver,
+                        inputs,
+                        rail,
+                        candidates.get(rail).map_or(&[][..], Vec::as_slice),
+                        section.uv_pos(side_of(rail)),
+                    )?;
+                *off_face = off(cl) || on_far_edge || on_sharp_edge;
             }
         }
         if wholly_off.iter().all(|&w| !w) {
@@ -2392,6 +2401,40 @@ fn end_on_far_edge(
     }
     for r in candidates.iter().filter(|r| !r.onto_edge) {
         if face_within(k, target, r.face, contact, want)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether the contact `uv` of the ball on rail `rail`, on its face's boundary at an end of the
+/// round's edge, lies on one of the sharp far edges of `candidates` that does not start at the
+/// round's own edge: on the face beyond it too, within the body's tolerance. A slot's end edge is
+/// one. A boss's own seam is none, and nor is the side edge the round itself ends at, so a plain
+/// foot asks for no further section (#41919).
+///
+/// # Errors
+/// Those of the topology queries, the evaluation and the distance bound.
+fn end_on_sharp_edge(
+    k: &Kernel,
+    target: &mut Brep,
+    solver: &SolverObject,
+    inputs: &Inputs,
+    rail: usize,
+    candidates: &[Rollover],
+    uv: Point2,
+) -> Result<bool> {
+    let Some(slot) = solver.base().surface(rail)? else {
+        return Ok(false);
+    };
+    let contact = slot.surface.surface.base_point_extending_for_call(k, uv)?;
+    let own = edge::vertices(target, inputs.edge, None)?;
+    for r in candidates.iter().filter(|r| r.onto_edge) {
+        let at_own_end = edge::vertices(target, r.edge, None)?
+            .iter()
+            .flatten()
+            .any(|v| own.iter().flatten().any(|o| o == v));
+        if !at_own_end && face_within(k, target, r.face, contact, target.tolerance())? {
             return Ok(true);
         }
     }
