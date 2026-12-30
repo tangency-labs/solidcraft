@@ -641,6 +641,8 @@ crate::dialog_descriptor::dialog_descriptors! {
             Measure {
                 /// Show an additional metric or inch readout without changing design units.
                 dual_units: bool,
+                /// Show signed offsets along the axes of the part that owns both faces.
+                part_axes: bool,
                 /// Picks add up past two, to measure the spacing of round edges and holes along
                 /// a row or round a bolt circle (#10170). Off, a third pick starts over.
                 spacing: bool,
@@ -2030,6 +2032,7 @@ impl Dialog {
             "inspect.measure" => Dialog::new(
                 Kind::Measure {
                     dual_units: false,
+                    part_axes: false,
                     spacing: false,
                     enclosed: false,
                     result: None,
