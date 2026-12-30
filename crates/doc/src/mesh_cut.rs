@@ -52,10 +52,11 @@ impl MeshCutReport {
 
 /// The warning for contours left open where a cap was asked for: how many, and why.
 fn open_warning(rims: &[MeshCutRim]) -> Option<String> {
-    const WHY: [(MeshCutOpen, &str, &str); 4] = [
+    const WHY: [(MeshCutOpen, &str, &str); 5] = [
         (MeshCutOpen::Chain, "contour ends at an opening of the mesh", "contours end at openings of the mesh"),
         (MeshCutOpen::Branch, "contour ends where the cut branches", "contours end where the cut branches"),
         (MeshCutOpen::Winding, "loop runs along triangles that face opposite ways", "loops run along triangles that face opposite ways"),
+        (MeshCutOpen::Hole, "loop is a hole whose outline is not closed", "loops are holes whose outline is not closed"),
         (MeshCutOpen::Unclear, "loop touches or crosses itself or another one", "loops touch or cross themselves or another one"),
     ];
     let reasons: Vec<String> = WHY

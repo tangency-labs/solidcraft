@@ -210,6 +210,7 @@ pub fn cut_mesh(body: &Body, origin: Vec3, normal: Vec3, keep: MeshCutKeep, cap:
                 Uncapped::Open => MeshCutOpen::Chain,
                 Uncapped::Branch => MeshCutOpen::Branch,
                 Uncapped::Winding => MeshCutOpen::Winding,
+                Uncapped::Hole => MeshCutOpen::Hole,
                 Uncapped::Unclear => MeshCutOpen::Unclear,
             });
         }

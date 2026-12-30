@@ -17,7 +17,9 @@ pub enum Uncapped {
     Branch,
     /// Triangles along it are wound against each other, so it has no inside.
     Winding,
-    /// It touches or crosses itself or another loop, encloses nothing, or is a hole in nothing.
+    /// It is a hole, and the outline round it is open: the material is outside it.
+    Hole,
+    /// It touches or crosses itself or another loop, or encloses nothing.
     Unclear,
 }
 
@@ -195,7 +197,8 @@ fn add(
 ///
 /// The largest loop bounds material, as does every loop that turns the same way; the others are
 /// holes, each in the smallest loop round it. Two shells that run through each other keep a cap
-/// each, as they keep their walls.
+/// each, as they keep their walls. Where a contour is open the largest loop may be a hole in it,
+/// so there the triangles say which loops bound material: they face out of it.
 ///
 /// # Errors
 /// More triangles than `limit` in a piece, no memory, or cancellation.
@@ -244,7 +247,12 @@ pub fn cap(
     else {
         return Ok(capped);
     };
-    let left = largest.area > 0.0;
+    // Which way an outline turns.
+    let left = if cut.rims.iter().all(|rim| rim.closed) {
+        largest.area > 0.0
+    } else {
+        normal.to_array().get(axis).is_some_and(|x| *x > 0.0)
+    };
     let outline = |l: &Loop| (l.area > 0.0) == left;
     let mut regions: Vec<Region> = Vec::new();
     // From the smallest up, so the first loop found round a hole is the one it is in.
@@ -276,9 +284,10 @@ pub fn cap(
                 _ => None,
             }
         });
-        match round.flatten() {
-            Some(region) => region.holes.push(i),
-            None => capped.open.push((hole.rim, Uncapped::Unclear)),
+        match round {
+            Some(Some(region)) => region.holes.push(i),
+            Some(None) => capped.open.push((hole.rim, Uncapped::Unclear)),
+            None => capped.open.push((hole.rim, Uncapped::Hole)),
         }
     }
     // Back in the order of the contours, so the result does not hang on their sizes.
@@ -433,8 +442,8 @@ mod tests {
             assert_eq!((open_sides(&up), open_sides(&down)), (16, 16));
             // 100 - 36 + 4 + 9, facing away from each piece.
             let want = if normal[2] > 0. { 77. } else { -77. };
-            assert!((area(&up, added.triangles) + want).abs() < 1e-9);
-            assert!((area(&down, added.triangles) - want).abs() < 1e-9);
+            assert!((area(&up, added.added) + want).abs() < 1e-9);
+            assert!((area(&down, added.added) - want).abs() < 1e-9);
         }
     }
 
@@ -448,7 +457,7 @@ mod tests {
         let (cut, added) = capped(&(positions, triangles), [0., 0., 2.], &normals);
         let (up, down) = (cut.positive.unwrap(), cut.negative.unwrap());
         assert_eq!((open_sides(&up), open_sides(&down)), (8, 8));
-        assert!((area(&up, added.triangles) - 64.).abs() < 1e-9);
+        assert!((area(&up, added.added) - 64.).abs() < 1e-9);
         assert_eq!(up.normals.last(), Some(&[[0., 0., 1.]; 3]));
         assert_eq!(down.normals.last(), Some(&[[0., 0., -1.]; 3]));
     }
@@ -460,20 +469,31 @@ mod tests {
         mesh.1.drain(0..2);
         let (cut, added) = capped(&mesh, [0., 0., 1.], &[]);
         assert_eq!(added.open, [(0, Uncapped::Open)]);
-        assert!((area(&cut.negative.unwrap(), added.triangles) - 4.).abs() < 1e-9);
+        assert!((area(&cut.negative.unwrap(), added.added) - 4.).abs() < 1e-9);
         // One wall wound the other way.
         let mut mesh = tubes(&[(0., 0., 1., true)]);
         mesh.1[0].swap(1, 2);
         mesh.1[1].swap(1, 2);
         let (_, added) = capped(&mesh, [0., 0., 1.], &[]);
-        assert_eq!(
-            (added.triangles, added.open),
-            (0, vec![(0, Uncapped::Winding)])
-        );
+        assert_eq!((added.added, added.open), (0, vec![(0, Uncapped::Winding)]));
         // A hole in nothing, and one that touches its outline.
-        for hole in [(50., 0., 1., false), (0., 1., 1., false)] {
+        for (hole, why) in [
+            ((50., 0., 1., false), Uncapped::Hole),
+            ((0., 1., 1., false), Uncapped::Unclear),
+        ] {
             let (_, added) = capped(&tubes(&[(0., 0., 4., true), hole]), [0., 0., 1.], &[]);
-            assert!(added.open.contains(&(1, Uncapped::Unclear)), "{added:?}");
+            assert!(added.open.contains(&(1, why)), "{added:?}");
+        }
+        // A tube with a wall missing: the hole through it stays one, the post in the hole is capped.
+        for normal in [[0., 0., 1.], [0., 0., -1.], [0.1, 0.2, -3.]] {
+            let mut mesh = tubes(&[(0., 0., 10., true), (2., 2., 6., false), (4., 4., 2., true)]);
+            mesh.1.drain(0..2);
+            let (cut, added) = capped(&mesh, normal, &[]);
+            let mut reasons: Vec<_> = added.open.iter().map(|&(_, why)| why).collect();
+            reasons.sort_by_key(|why| *why as u8);
+            assert_eq!(reasons, [Uncapped::Open, Uncapped::Hole], "{normal:?}");
+            let post = area(&cut.negative.unwrap(), added.added);
+            assert!((post.abs() - 4.).abs() < 1e-9, "{normal:?}: {post}");
         }
         // A bow tie crosses itself: whatever the filler makes of it is not taken.
         let mut mesh = tubes(&[(0., 0., 4., true)]);
@@ -482,10 +502,7 @@ mod tests {
             mesh.0[k + 2][0] += 1.;
         }
         let (_, added) = capped(&mesh, [0., 0., 1.], &[]);
-        assert_eq!(
-            (added.triangles, added.open),
-            (0, vec![(0, Uncapped::Unclear)])
-        );
+        assert_eq!((added.added, added.open), (0, vec![(0, Uncapped::Unclear)]));
     }
 
     #[test]

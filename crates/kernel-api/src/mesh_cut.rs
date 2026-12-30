@@ -24,6 +24,8 @@ pub enum MeshCutOpen {
     Branch,
     /// The triangles along it are wound against each other.
     Winding,
+    /// It is a hole, and the outline round it is open.
+    Hole,
     /// It touches or crosses itself or another loop, or bounds nothing.
     Unclear,
 }

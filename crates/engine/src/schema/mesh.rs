@@ -221,6 +221,8 @@ pub enum MeshCutReason {
     Branch,
     /// It runs along triangles that face opposite ways.
     Winding,
+    /// It is a hole, and the outline round it is not closed.
+    Hole,
     /// It touches or crosses itself or another one, so what is inside is not certain.
     Unclear,
 }
@@ -232,6 +234,7 @@ impl From<solidcraft_kernel::MeshCutOpen> for MeshCutReason {
             Open::Chain => Self::Chain,
             Open::Branch => Self::Branch,
             Open::Winding => Self::Winding,
+            Open::Hole => Self::Hole,
             Open::Unclear => Self::Unclear,
         }
     }

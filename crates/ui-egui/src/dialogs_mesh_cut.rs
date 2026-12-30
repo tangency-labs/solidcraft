@@ -21,10 +21,11 @@ use crate::tool_form::{Content, Control, Field, Report};
 pub(crate) const KEEP: [(&str, &str); 3] = [("ui.mesh_cut.both", "both"), ("ui.mesh_cut.positive", "positive"), ("ui.mesh_cut.negative", "negative")];
 
 /// Why a contour can't be filled, and the message that counts such contours.
-const REASONS: [(MeshCutOpen, &str); 4] = [
+const REASONS: [(MeshCutOpen, &str); 5] = [
     (MeshCutOpen::Chain, "ui.mesh_cut.open_chain"),
     (MeshCutOpen::Branch, "ui.mesh_cut.open_branch"),
     (MeshCutOpen::Winding, "ui.mesh_cut.open_winding"),
+    (MeshCutOpen::Hole, "ui.mesh_cut.open_hole"),
     (MeshCutOpen::Unclear, "ui.mesh_cut.open_unclear"),
 ];
 
@@ -201,12 +202,13 @@ pub(crate) fn report_lines(found: &Found, capped: bool) -> (Vec<(&'static str, S
 fn summary(app: &SolveApp, host: &mut impl ToolBody, capped: bool) {
     let Some(found) = app.preview.mesh_cut.as_ref().filter(|_| app.preview.error.is_none()) else { return };
     let (lines, open) = report_lines(found, capped);
-    let lines: Vec<Report> = lines.into_iter().map(|(id, line)| Report::line(id, line)).collect();
-    render(host, [Field::content("mesh_cut_summary", Content::Report(&lines))]);
+    // First, so a low window does not hide what the cut leaves open.
     if !open.is_empty() {
         let text = open.join("\n");
         render(host, [Field::warning("mesh_cut_open", &text)]);
     }
+    let lines: Vec<Report> = lines.into_iter().map(|(id, line)| Report::line(id, line)).collect();
+    render(host, [Field::content("mesh_cut_summary", Content::Report(&lines))]);
 }
 
 /// The dialog's `mesh.cut`, with its plane given as `plane`.
@@ -281,7 +283,7 @@ pub(crate) fn draw(app: &SolveApp, painter: &Painter, proj: &crate::viewport::Pr
 }
 
 /// The most triangles of a fill shown with their edges: more would merge into a surface.
-const EDGES_SHOWN: usize = 4000;
+const EDGES_SHOWN: usize = 1000;
 
 /// The triangles that fill a cut, with their edges. Each edge is a line of its own: a fill has
 /// triangles as thin as a hair, and an outline's joined corners would stick out of them far across

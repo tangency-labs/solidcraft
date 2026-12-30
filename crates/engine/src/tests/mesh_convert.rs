@@ -3979,6 +3979,16 @@ fn a_cut_leaves_an_open_scans_own_openings_and_says_what_it_cannot_cap() {
     let rim: Vec<_> = before.iter().filter(|(a, b)| f64::from_bits(a[2]) == 10. && f64::from_bits(b[2]) == 10.).collect();
     assert_eq!(rim.len(), 3);
     assert!(rim.iter().all(|edge| upper.contains(edge)));
+    // With a shaft through it: the shaft is closed, but no less a hole for its open outline.
+    let shaft = box_facets([10., 5., 0.], [15., 10., 10.]).into_iter().filter(|f| !f.iter().all(|p| p[2] == f[0][2]));
+    let mut facets = facets;
+    facets.extend(shaft.map(|[a, b, c]| [a, c, b]));
+    let mut s = mesh_of_facets(&facets);
+    let reply = run(&mut s, "mesh.cut", json!({"body": "Mesh", "plane": plane, "cap": true}));
+    assert_eq!((&reply["loops"], &reply["cap_triangles"]), (&json!(1), &json!(0)));
+    let mut reasons: Vec<_> = reply["open"].as_array().unwrap().iter().map(|open| open["reason"].as_str().unwrap()).collect();
+    reasons.sort_unstable();
+    assert_eq!(reasons, ["chain", "hole"]);
     // Cut the other way, below the opening's reach, an open tray still has one loop to fill.
     let facets: Vec<_> = box_facets([0.; 3], [30., 20., 10.]).into_iter().filter(|f| !f.iter().all(|p| p[2] == 10.)).collect();
     let mut s = mesh_of_facets(&facets);
