@@ -1211,20 +1211,21 @@ fn mark_piece_names(d: &mut Document, version: u32, applied: Option<&[String]>) 
     }
 }
 
-/// The change since which a fillet's bead stops at a hole that leaves no room for its leg.
-const BEADS_STOP_AT_HOLES: &str = "weld-beads-stop-at-holes";
+/// The newest change that gives welds saved before it other beads. A later one that does so too takes this
+/// one's place: a design from before either is told.
+const WELD_BEADS_CHANGED: &str = "weld-rows-run-on-past-notches";
 
-/// Say of `d`, just read from a design from before then, that its welds can differ in size: their beads are
-/// built again as it opens. Only where it shows one: a suppressed weld has no bead, and one converted to
+/// Say of `d`, just read from a design from before then, that its welds can differ in size, length or number:
+/// their beads are built again as it opens. Only where it shows one: a suppressed weld has no bead, and one converted to
 /// bodies keeps those as they were saved.
 fn tell_rebuilt_welds(d: &mut Document, version: u32, applied: Option<&[String]>) {
-    if !DESIGN.predates_change(version, applied, BEADS_STOP_AT_HOLES) {
+    if !DESIGN.predates_change(version, applied, WELD_BEADS_CHANGED) {
         return;
     }
     let shown = |feature: u64| d.features.iter().any(|f| f.id == feature && !f.suppressed);
     let converted = |weld: u64| d.weld_bodies.iter().any(|b| b.weld == weld && shown(b.feature));
     if d.welds.iter().any(|w| !w.suppressed && !converted(w.id)) {
-        d.load_warnings.push("Welds were built again in this version and can differ in size. Check their sizes.".into());
+        d.load_warnings.push("Welds were built again in this version and can differ in size, length or number. Check them.".into());
     }
 }
 
@@ -4686,11 +4687,11 @@ mod tests {
         assert!(!d.to_json().contains("pieces_named_before"));
     }
 
-    /// A design with welds saved before beads stopped at holes says once that they were built again:
+    /// A design with welds saved before their beads last changed says once that they were built again:
     /// saved by a release, or by a build without the change. Not one this build saved, and not where no
     /// weld shows a bead: none in the design, a suppressed one, one converted to bodies.
     #[test]
-    fn a_design_with_welds_from_before_beads_stopped_at_holes_says_they_were_built_again() {
+    fn a_design_with_welds_from_before_their_beads_changed_says_they_were_built_again() {
         let weld = |id: u64, suppressed: bool| serde_json::json!({"id": id, "number": id, "settings": crate::weld::WeldSettings::default(), "symbol": null, "suppressed": suppressed});
         let block = |suppressed: bool| {
             let mut d = Document::default();
@@ -4715,7 +4716,10 @@ mod tests {
                 }
             }
             let d = read(&v.to_string()).unwrap();
-            let told = |d: &Document| d.load_warnings.iter().filter(|w| w.contains("Welds were built again")).count();
+            let told = |d: &Document| {
+                let whole = "Welds were built again in this version and can differ in size, length or number. Check them.";
+                d.load_warnings.iter().filter(|w| w.as_str() == whole).count()
+            };
             assert_eq!(told(&read(&d.to_json()).unwrap()), 0, "saved again");
             told(&d)
         };
@@ -4724,6 +4728,9 @@ mod tests {
         let shown = || serde_json::json!([weld(1, false)]);
         assert_eq!(told(shown(), None, before()), 1, "saved by the last release");
         assert_eq!(told(shown(), None, Some((108, &["closed-corner-picks"][..]))), 1, "saved by a build before the change");
+        // (a release that had only the change before the newest, beads that stop at holes)
+        assert_eq!(told(shown(), None, Some((108, &["weld-beads-stop-at-holes"][..]))), 1, "saved by the version before");
+        assert_eq!(told(shown(), None, Some((108, &["weld-beads-stop-at-holes", super::WELD_BEADS_CHANGED][..]))), 0, "saved by this version");
         assert_eq!(told(shown(), None, None), 0, "saved by this build");
         assert_eq!(told(serde_json::json!([]), None, before()), 0, "no weld");
         assert_eq!(told(serde_json::json!([weld(1, true)]), None, before()), 0, "a suppressed weld");
