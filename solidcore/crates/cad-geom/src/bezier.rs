@@ -373,6 +373,219 @@ const GAUSS_8: [(f64, f64); 8] = [
     (0.960_289_856_497_536_2, 0.101_228_536_290_376_26),
 ];
 
+/// A span with its length known to a bound ([`SpaceBezier::measured`]), for finding the point at a
+/// length along it.
+#[derive(Clone, Debug)]
+pub struct MeasuredBezier {
+    stretches: Vec<Stretch>,
+    length: f64,
+}
+
+/// A stretch of a span short enough to be measured by one rule.
+#[derive(Clone, Debug)]
+struct Stretch {
+    /// Its control points, from its own start.
+    ctrl: Vec<HPoint>,
+    /// The span's parameters it runs between.
+    range: (f64, f64),
+    /// The length before it, and its own.
+    before: f64,
+    length: f64,
+    /// Whether it is as good as straight, so its chord is its length.
+    straight: bool,
+}
+
+/// The most stretches a span is measured in.
+const MOST_STRETCHES: usize = 4096;
+
+impl MeasuredBezier {
+    /// The span's length.
+    #[must_use]
+    pub fn length(&self) -> f64 {
+        self.length
+    }
+
+    /// The parameter at which the span is `along` long, from its start (its ends for a length past
+    /// them).
+    #[must_use]
+    pub fn parameter_at(&self, along: f64) -> Option<f64> {
+        if along.is_nan() {
+            return None;
+        }
+        let k = self
+            .stretches
+            .partition_point(|s| s.before + s.length < along)
+            .min(self.stretches.len().checked_sub(1)?);
+        let s = self.stretches.get(k)?;
+        let want = along - s.before;
+        let (mut lo, mut hi) = (0.0_f64, 1.0_f64);
+        let speed = if s.straight {
+            None
+        } else {
+            Some(EvenSpeed::of(&s.ctrl)?)
+        };
+        // Halved until neighbouring numbers are met.
+        for _ in 0..64 {
+            let x = 0.5 * (lo + hi);
+            if x <= lo || x >= hi {
+                break;
+            }
+            let run = match &speed {
+                Some(v) => v.length_to(x),
+                None => len(bezier_point(&s.ctrl, x).project()?),
+            };
+            if run < want {
+                lo = x;
+            } else {
+                hi = x;
+            }
+        }
+        let x = if want >= s.length {
+            1.0
+        } else {
+            0.5 * (lo + hi)
+        };
+        Some(s.range.0 + (s.range.1 - s.range.0) * x)
+    }
+}
+
+/// The chord and the control polygon of a Bézier curve with positive weights, which its length lies
+/// between.
+fn chord_and_polygon(ctrl: &[HPoint]) -> Option<(f64, f64)> {
+    let points: Vec<Vec3> = ctrl.iter().map(|q| q.project()).collect::<Option<_>>()?;
+    let chord = len(*points.last()? - *points.first()?);
+    let polygon: f64 = points
+        .windows(2)
+        .map(|w| if let [a, b] = w { len(*b - *a) } else { 0.0 })
+        .sum();
+    polygon.is_finite().then_some((chord, polygon))
+}
+
+/// Cuts the curve over `ctrl`, the part of a span over the parameters `range`, into stretches each
+/// measured to a bound: one whose control polygon is no more than `floor` longer than its chord, or
+/// whose speed is even enough for one rule ([`EvenSpeed`]); any other is halved.
+fn measure_stretches(
+    ctrl: &[HPoint],
+    range: (f64, f64),
+    floor: f64,
+    depth: u8,
+    out: &mut Vec<Stretch>,
+) -> Option<()> {
+    if out.len() >= MOST_STRETCHES {
+        return None;
+    }
+    // From its own start, so that a short stretch keeps its digits far from the origin.
+    let start = ctrl.first()?.project()?;
+    let ctrl: Vec<HPoint> = ctrl
+        .iter()
+        .map(|q| *q - HPoint::weighted(start, q.w) + HPoint::weighted(Vec3::ZERO, q.w))
+        .collect();
+    let (chord, polygon) = chord_and_polygon(&ctrl)?;
+    let straight = polygon - chord <= floor;
+    let length = if straight {
+        Some(0.5 * (chord + polygon))
+    } else {
+        EvenSpeed::of(&ctrl).map(|v| v.length_to(1.0).clamp(chord, polygon))
+    };
+    if let Some(length) = length {
+        out.push(Stretch {
+            ctrl,
+            range,
+            before: out.last().map_or(0.0, |s| s.before + s.length),
+            length,
+            straight,
+        });
+        return Some(());
+    }
+    let next = depth.checked_sub(1)?;
+    let middle = 0.5 * (range.0 + range.1);
+    let (left, right) = split(&ctrl, 0.5);
+    measure_stretches(&left, (range.0, middle), floor, next, out)?;
+    measure_stretches(&right, (middle, range.1), floor, next, out)
+}
+
+/// The speed of a rational Bézier curve whose length one rule reads to a bound: |N(u)| / W(u)² with
+/// N = X′W − XW′ and W polynomials in u = 2t − 1, X(u)/W(u) the curve.
+///
+/// On the disk |u| ≤ 8 neither N nor W strays from its value at the middle by more than a third of
+/// it. N·N then strays by at most 2/3 + 1/9 of |N(0)|², so the speed is analytic there and at most
+/// 4/3 |N(0)| / (2/3 W(0))² = 3 |N(0)| / W(0)². An 8 point Gauss rule is exact to degree 15, and
+/// what Taylor's series has beyond that is at most 8⁻¹⁶ · 8/7 of the bound anywhere on the stretch:
+/// over the integral and the rule's sum some 10⁻¹³ of the length.
+struct EvenSpeed {
+    /// N's coefficients in u, and W's.
+    velocity: Vec<Vec3>,
+    weight: Vec<f64>,
+}
+
+impl EvenSpeed {
+    /// `None` where the speed strays further than the rule's bound allows.
+    fn of(ctrl: &[HPoint]) -> Option<EvenSpeed> {
+        // The homogeneous curve's coefficients in u: its k-th differences at the middle.
+        let n = ctrl.len().checked_sub(1)?;
+        let mut differences = ctrl.to_vec();
+        let mut scale = 1.0;
+        let mut c = Vec::with_capacity(n + 1);
+        for k in 0..=n {
+            c.push(bezier_point(&differences, 0.5) * scale);
+            scale *= (n - k) as f64 / (2.0 * (k + 1) as f64);
+            differences = differences
+                .windows(2)
+                .map(|w| {
+                    if let [a, b] = w {
+                        *b - *a
+                    } else {
+                        HPoint::ZERO
+                    }
+                })
+                .collect();
+        }
+        let mut velocity = vec![Vec3::ZERO; (2 * n).max(1)];
+        for (i, x) in c.iter().enumerate() {
+            for (j, y) in c.iter().enumerate() {
+                // x′ of the first with the weight of the second, less the other way round.
+                if let Some(slot) = (i + j).checked_sub(1).and_then(|k| velocity.get_mut(k)) {
+                    *slot += x.xyz() * (y.w * (i as f64 - j as f64));
+                }
+            }
+        }
+        let weight: Vec<f64> = c.iter().map(|q| q.w).collect();
+        let strays = |sizes: &mut dyn Iterator<Item = f64>| {
+            let middle = sizes.next().unwrap_or(0.0);
+            let mut reach = 1.0;
+            let rest = sizes.fold(0.0, |sum, size| {
+                reach *= 8.0;
+                sum + size * reach
+            });
+            !(middle > 0.0 && rest <= middle / 3.0)
+        };
+        if strays(&mut velocity.iter().map(|v| len(*v)))
+            || strays(&mut weight.iter().map(|w| w.abs()))
+        {
+            return None;
+        }
+        Some(EvenSpeed { velocity, weight })
+    }
+
+    /// The length from the start to `x` (0…1) of the way through the parameter.
+    fn length_to(&self, x: f64) -> f64 {
+        // u runs from -1 to 2x - 1: `x` to either side of x - 1.
+        let speed = |u: f64| {
+            let v = self
+                .velocity
+                .iter()
+                .rev()
+                .fold(Vec3::ZERO, |sum, c| sum * u + *c);
+            let w = self.weight.iter().rev().fold(0.0, |sum, c| sum * u + c);
+            len(v) / (w * w)
+        };
+        GAUSS_8
+            .iter()
+            .map(|(at, w)| w * x * speed(x - 1.0 + x * at))
+            .sum()
+    }
+}
+
 impl SpaceBezier {
     /// The span over `ctrl` (2…[`MAX_BEZIER_CTRL`] finite homogeneous points, positive weights).
     pub fn new(ctrl: &[HPoint]) -> Option<SpaceBezier> {
@@ -580,6 +793,20 @@ impl SpaceBezier {
             }
         }
         Some(0.5 * (lo + hi))
+    }
+
+    /// The span measured to within about 10⁻¹² of its length, however unevenly its parameter runs
+    /// along it; `None` where that takes more work than a drawn curve needs. [`Self::length`] reads
+    /// the speed at fixed parameters, which misses a run crowded between two of them.
+    pub fn measured(&self) -> Option<MeasuredBezier> {
+        let ctrl = self.ctrl().to_vec();
+        let floor = 1e-14 * chord_and_polygon(&ctrl)?.1;
+        let mut stretches = Vec::new();
+        measure_stretches(&ctrl, (0.0, 1.0), floor, 64, &mut stretches)?;
+        let length = stretches.last().map(|s| s.before + s.length)?;
+        length
+            .is_finite()
+            .then_some(MeasuredBezier { stretches, length })
     }
 
     /// Number of uniform chord steps along the span that keep every chord within `tol` of it.

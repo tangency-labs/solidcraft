@@ -954,57 +954,7 @@ impl Seg2Geom for Seg2 {
     }
     const MIN_SPLIT: f64 = 1e-9;
     fn split_at(&self, t: f64) -> (Seg2, Seg2) {
-        let t = t.clamp(Self::MIN_SPLIT, 1.0 - Self::MIN_SPLIT);
-        match *self {
-            Seg2::Line { a, b } => {
-                let m = a.lerp(b, t);
-                (Seg2::Line { a, b: m }, Seg2::Line { a: m, b })
-            }
-            Seg2::Arc {
-                center,
-                radius,
-                start,
-                sweep,
-            } => (
-                Seg2::Arc {
-                    center,
-                    radius,
-                    start,
-                    sweep: sweep * t,
-                },
-                Seg2::Arc {
-                    center,
-                    radius,
-                    start: start + sweep * t,
-                    sweep: sweep * (1.0 - t),
-                },
-            ),
-            Seg2::Cubic { p0, p1, p2, p3 } => {
-                let (a, b, c) = (p0.lerp(p1, t), p1.lerp(p2, t), p2.lerp(p3, t));
-                let (d, e) = (a.lerp(b, t), b.lerp(c, t));
-                let m = d.lerp(e, t);
-                (
-                    Seg2::Cubic {
-                        p0,
-                        p1: a,
-                        p2: d,
-                        p3: m,
-                    },
-                    Seg2::Cubic {
-                        p0: m,
-                        p1: e,
-                        p2: c,
-                        p3,
-                    },
-                )
-            }
-            Seg2::Conic { a, apex, b, w } => split_conic(a, apex, b, w, t),
-            Seg2::Bezier { n, ref p } => {
-                let (_, l, r) = casteljau(bez(n, p), t);
-                let mk = |c: &[Vec2]| bezier(c).unwrap_or(*self);
-                (mk(&l), mk(&r))
-            }
-        }
+        split_unguarded(self, t.clamp(Self::MIN_SPLIT, 1.0 - Self::MIN_SPLIT))
     }
     fn part(&self, t0: f64, t1: f64) -> Seg2 {
         let tail = if t0 > 0.0 { self.split_at(t0).1 } else { *self };
@@ -2347,6 +2297,62 @@ pub fn path_end_ray(
         (segment.end(), segment.end_tangent())
     };
     Some((plane.to_world(point), plane.dir_to_world(direction)))
+}
+
+/// `s` split at the parameter `t` in (0, 1), however near an end: for a caller that has held the
+/// two parts to a length of their own, which [`Seg2Geom::split_at`]'s least parameter would not
+/// keep on a long curve.
+pub(crate) fn split_unguarded(s: &Seg2, t: f64) -> (Seg2, Seg2) {
+    match *s {
+        Seg2::Line { a, b } => {
+            let m = a.lerp(b, t);
+            (Seg2::Line { a, b: m }, Seg2::Line { a: m, b })
+        }
+        Seg2::Arc {
+            center,
+            radius,
+            start,
+            sweep,
+        } => (
+            Seg2::Arc {
+                center,
+                radius,
+                start,
+                sweep: sweep * t,
+            },
+            Seg2::Arc {
+                center,
+                radius,
+                start: start + sweep * t,
+                sweep: sweep * (1.0 - t),
+            },
+        ),
+        Seg2::Cubic { p0, p1, p2, p3 } => {
+            let (a, b, c) = (p0.lerp(p1, t), p1.lerp(p2, t), p2.lerp(p3, t));
+            let (d, e) = (a.lerp(b, t), b.lerp(c, t));
+            let m = d.lerp(e, t);
+            (
+                Seg2::Cubic {
+                    p0,
+                    p1: a,
+                    p2: d,
+                    p3: m,
+                },
+                Seg2::Cubic {
+                    p0: m,
+                    p1: e,
+                    p2: c,
+                    p3,
+                },
+            )
+        }
+        Seg2::Conic { a, apex, b, w } => split_conic(a, apex, b, w, t),
+        Seg2::Bezier { n, ref p } => {
+            let (_, l, r) = casteljau(bez(n, p), t);
+            let mk = |c: &[Vec2]| bezier(c).unwrap_or(*s);
+            (mk(&l), mk(&r))
+        }
+    }
 }
 
 // The generic splitter guards its parameter against the endpoints. A physical

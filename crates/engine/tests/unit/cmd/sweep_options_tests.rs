@@ -1442,7 +1442,8 @@ fn sweep_on(s: &mut Session, sketch: &str, path: &[&str], body: &str, extra: Val
 /// #37695, the issue's example: a circle of radius 2 swept along a line from (0, 0) to (50, 0),
 /// 200π. 5 past its start and 10 before its end it runs from X 5 to 40: 35 · 4π = 140π. The path's
 /// sketch is not changed, the faces keep the plain sweep's names, either end alone may be given,
-/// and a path drawn the other way round is still measured from the profile's end.
+/// and a path drawn the other way round is still measured from the profile's end, also where it is
+/// two lines listed from the far end, from (50, 0) over (25, 0) to the profile.
 #[test]
 fn a_sweep_stops_short_of_its_paths_ends() {
     let mut s = crate::session();
@@ -1468,6 +1469,22 @@ fn a_sweep_stops_short_of_its_paths_ends() {
         assert_measures(&s, body, (to - from) * 4.0 * PI, [0.5 * (from + to), 0.0, 0.0]);
         assert_runs(&s, body, 0, from, to);
         assert_eq!(face_names(&mut s, body), face_names(&mut s, "Whole"), "{body}");
+    }
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Two"}));
+    run(&mut s, "sketch.line", json!({"points": [[50, 0], [25, 0], [0, 0]], "ids": ["far", "near"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    for (body, path, short, from, to) in [
+        ("TwoWhole", ["far", "near"], json!({}), 0.0, 50.0),
+        ("TwoFar", ["far", "near"], json!({"start_offset": 5, "end_offset": 10}), 5.0, 40.0),
+        ("TwoNear", ["near", "far"], json!({"start_offset": 5, "end_offset": 10}), 5.0, 40.0),
+        ("TwoPast", ["far", "near"], json!({"start_offset": 30}), 30.0, 50.0),
+        ("TwoEnd", ["far", "near"], json!({"end_offset": 30}), 0.0, 20.0),
+    ] {
+        let mut p = short;
+        p["path_sketch"] = json!("Two");
+        sweep_on(&mut s, "Circle", &path, body, p).unwrap();
+        assert_measures(&s, body, (to - from) * 4.0 * PI, [0.5 * (from + to), 0.0, 0.0]);
+        assert_runs(&s, body, 0, from, to);
     }
     assert_eq!(s.doc.find_feature("T").unwrap().kind, drawn.kind);
 }
@@ -1532,6 +1549,24 @@ fn a_sweep_stops_short_of_a_splines_ends_by_arc_length() {
         let got = [[b.min.x, b.max.x], [b.min.y, b.max.y]][axis];
         assert!((got[0] - from).abs() < 1e-3 && (got[1] - to).abs() < 1e-3, "axis {axis}: {got:?}, not {from} to {to}");
     }
+}
+
+/// Along a sharp conic too, whose length crowds into slivers of its parameter: (0, 0), (50, 10),
+/// (100, 0) with rho 0.99 is 101.949516958327 long, worked out apart with 30 digits. 60 short of its
+/// end the bar stops on its first leg, 16 mm² by what is left (Pappus).
+#[test]
+fn a_sweep_stops_short_of_a_sharp_conics_end_by_arc_length() {
+    let mut s = crate::session();
+    let k = 26f64.sqrt();
+    square_at(&mut s, "Sq", [0.0; 3], [-1.0 / k, 5.0 / k, 0.0], [0.0, 0.0, 1.0]);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "T"}));
+    let r = run(&mut s, "sketch.conic", json!({"start": [0, 0], "apex": [50, 10], "end": [100, 0], "rho": 0.99, "connect": false}));
+    let curve = r["curves"][0].as_str().unwrap_or_else(|| panic!("{r}")).to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    sweep_on(&mut s, "Sq", &[&curve], "Bar", json!({"end_offset": 60})).unwrap();
+    let want = 16.0 * 41.949_516_958_327;
+    let v = measure(&s, "Bar").volume;
+    assert!((v - want).abs() < 1e-5 * want, "{v} vs {want}");
 }
 
 /// Along a path with a corner, 20 along x and then 20 along y, the profile is carried round it as
@@ -1661,6 +1696,120 @@ fn a_sweep_round_a_closed_path_stops_short_on_both_sides_of_its_profile() {
     assert!(e.contains("leaves nothing of the 240 mm long path"), "{e}");
 }
 
+/// The gap is at the profile also where a closed path is listed from the point across from it, on the
+/// profile's plane too: the square of 60 above, from the middle of its lower side, with the profile
+/// at the middle of its upper one, both on X = 30. There the path runs along -X, so 7 past the
+/// profile and 5 before it leave a gap from X 23 to 35. The same where the path is the curves of two
+/// sketches whose frames differ, listed from there and from a corner.
+#[test]
+fn a_sweep_round_a_closed_path_leaves_its_gap_at_the_profile_across_from_the_paths_start() {
+    let mut s = crate::session();
+    square_at(&mut s, "Sq", [30.0, 60.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "T"}));
+    let halves = json!({"points": [[30, 0], [60, 0], [60, 60], [0, 60], [0, 0]], "closed": true, "ids": ["a", "b", "c", "d", "e"]});
+    run(&mut s, "sketch.line", halves);
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Right"}));
+    run(&mut s, "sketch.line", json!({"points": [[30, 0], [60, 0], [60, 60]], "ids": ["a", "b"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    // Its x is world Y and its y world -X.
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [0, 1, 0], "y_dir": [-1, 0, 0]}, "name": "Left"}));
+    run(&mut s, "sketch.line", json!({"points": [[60, -60], [60, 0], [0, 0], [0, -30]], "ids": ["c", "d", "e"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let [right, left] = ["Right", "Left"].map(|sketch| move |curve: &str| json!({"sketch": sketch, "curve": curve}));
+    let volume = 16.0 * 228.0;
+    let centre = [30.0 + 16.0 * 12.0 / volume, 30.0 - 16.0 * 12.0 * 30.0 / volume, 0.0];
+    for (body, path_sketch, path) in [
+        ("One", "T", json!(["a", "b", "c", "d", "e"])),
+        ("Two", "Right", json!([right("a"), right("b"), left("c"), left("d"), left("e")])),
+        ("TwoFromCorner", "Right", json!([right("b"), left("c"), left("d"), left("e"), right("a")])),
+    ] {
+        let p = json!({"sketch": "Sq", "path_sketch": path_sketch, "path": path, "operation": "new", "body_name": body,
+            "start_offset": 7, "end_offset": 5});
+        run(&mut s, "solid.sweep", p);
+        assert_measures(&s, body, volume, centre);
+        assert_runs(&s, body, 0, -2.0, 62.0);
+        assert_runs(&s, body, 1, -2.0, 62.0);
+    }
+}
+
+/// Kept to a direction, the profile turns with the path at a corner and turns back to the direction
+/// evenly over the line after it, and a sweep that starts on that line is the piece of the whole one
+/// from there. A 4 (Y) by 8 (Z) profile along 20 of X, then 20 of Y, kept to (1, 1, 1): the corner
+/// takes Y to -X and keeps Z, the direction's frames take Y to Z and Z to X, a quarter turn about Y
+/// apart. So on the second line the 4 lies along X at the corner, half way between -X and Z at its
+/// middle and along Z at its end. A third line along X brings the profile back to 4 by 8 as drawn.
+#[test]
+fn a_sweep_kept_to_a_direction_starts_past_a_corner_as_the_whole_one_runs_there() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "Flat"}));
+    run(&mut s, "sketch.rectangle.center", json!({"center": [0, 0], "corner": [2, 4]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "T"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0], [20, 20], [40, 20]], "ids": ["x", "y", "z"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let start_at = |s: &mut Session, path: &[&str], body: &str, start: u32| {
+        let mut p = json!({"orientation": [1, 1, 1]});
+        if start > 0 {
+            p["start_offset"] = json!(start);
+        }
+        sweep_on(s, "Flat", path, body, p).unwrap();
+    };
+    // How far `body` reaches from (20, 20, 0) along `d`, on the section where `axis` is `at`.
+    let reach = |s: &Session, body: &str, (axis, at): (usize, f64), d: [f64; 3]| {
+        let mesh = s.world_state().unwrap().body(body).unwrap().body.mesh(&solidcraft_kernel::MeshTolerance::chord(0.01)).unwrap();
+        let on = mesh.positions.iter().map(|p| [p.x, p.y, p.z]).filter(|p| (p[axis] - at).abs() < 1e-6);
+        on.map(|p| (p[0] - 20.0) * d[0] + (p[1] - 20.0) * d[1] + p[2] * d[2]).fold(f64::MIN, f64::max)
+    };
+    let near = |got: f64, want: f64, what: &str| assert!((got - want).abs() < 1e-6, "{what}: {got}, not {want}");
+    let (x, z) = ([1.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+    for (body, start) in [("Whole", 0), ("From20", 20), ("From25", 25), ("From30", 30)] {
+        start_at(&mut s, &["x", "y"], body, start);
+        near(reach(&s, body, (1, 20.0), x), 4.0, body);
+        near(reach(&s, body, (1, 20.0), z), 2.0, body);
+    }
+    near(reach(&s, "From20", (1, 0.0), x), 2.0, "at the corner, along X");
+    near(reach(&s, "From20", (1, 0.0), z), 4.0, "at the corner, along Z");
+    let half = FRAC_1_SQRT_2;
+    near(reach(&s, "From30", (1, 10.0), [-half, 0.0, half]), 2.0, "half way, between -X and Z");
+    near(reach(&s, "From30", (1, 10.0), [half, 0.0, half]), 4.0, "half way, between X and Z");
+
+    // The whole one and the one from the corner, cut 25 along the path, are the one from there: the
+    // same section at the cut, and the same solid of 32 mm² by 15.
+    for body in ["Whole", "From20"] {
+        run(&mut s, "solid.box", json!({"corner": [-20, -20, -20], "length": 60, "width": 25, "height": 40, "operation": "cut", "targets": [body]}));
+    }
+    let m = measure(&s, "From25");
+    for body in ["Whole", "From20", "From25"] {
+        let got = measure(&s, body);
+        assert!((got.volume - 480.0).abs() < 0.01, "{body}: {}", got.volume);
+        assert!(got.centroid.dist(m.centroid) < 1e-4, "{body}: {:?}, not {:?}", got.centroid, m.centroid);
+        for i in 0..12 {
+            // The corners of the section, a quarter of the quarter turn on from the corner's.
+            let a = f64::from(i) * PI / 6.0;
+            let turn = PI / 8.0;
+            let (u, v) = ((a - turn).det_cos(), (a - turn).det_sin());
+            near(reach(&s, body, (1, 5.0), [a.det_cos(), 0.0, -a.det_sin()]), 2.0 * u.abs() + 4.0 * v.abs(), body);
+        }
+    }
+    // Stopped 5 short of the second line's end the profile has a quarter of the turn still to go, as
+    // the whole sweep has there, whether it starts at the profile, at the corner or on that line.
+    for (body, start) in [("End", 0), ("CornerEnd", 20), ("BothEnds", 25)] {
+        let p = json!({"orientation": [1, 1, 1], "start_offset": start, "end_offset": 5});
+        sweep_on(&mut s, "Flat", &["x", "y"], body, p).unwrap();
+        for i in 0..12 {
+            let a = f64::from(i) * PI / 6.0;
+            let (u, v) = ((a - 3.0 * PI / 8.0).det_cos(), (a - 3.0 * PI / 8.0).det_sin());
+            near(reach(&s, body, (1, 15.0), [a.det_cos(), 0.0, -a.det_sin()]), 2.0 * u.abs() + 4.0 * v.abs(), body);
+        }
+    }
+    for (body, start) in [("Three", 0), ("ThreeFrom", 30)] {
+        start_at(&mut s, &["x", "y", "z"], body, start);
+        near(reach(&s, body, (0, 40.0), [0.0, 1.0, 0.0]), 2.0, body);
+        near(reach(&s, body, (0, 40.0), z), 4.0, body);
+    }
+}
+
 /// The path may be a 3D sketch's lines or a body's edges: 10 past the start and 5 before the end
 /// of a line 40 up, and of a block's 40 long edge.
 #[test]
@@ -1677,7 +1826,14 @@ fn a_sweep_stops_short_along_a_3d_sketch_and_a_bodys_edge() {
     let mut p = json!({"sketch": "Q", "path_body": "Block", "path_edges": [[0, 0, 20]], "operation": "new", "body_name": "Edged"});
     p.as_object_mut().unwrap().extend(short.as_object().unwrap().clone());
     run(&mut s, "solid.sweep", p);
-    for body in ["Routed", "Edged"] {
+    // The same lines drawn down to the profile.
+    run(&mut s, "sketch.create3d", json!({"name": "Down"}));
+    let lines = run(&mut s, "sketch.line3d", json!({"points": [[0, 0, 40], [0, 0, 15], [0, 0, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let mut p = json!({"start_offset": 10, "end_offset": 5});
+    (p["path_sketch"], p["path"]) = (json!("Down"), lines["curves"].clone());
+    sweep(&mut s, "Q", "FromAbove", p).unwrap();
+    for body in ["Routed", "Edged", "FromAbove"] {
         assert_measures(&s, body, 2500.0, [0.0, 0.0, 22.5]);
         assert_runs(&s, body, 2, 10.0, 35.0);
     }

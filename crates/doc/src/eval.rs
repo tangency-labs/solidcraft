@@ -26311,7 +26311,7 @@ fn swept_region(
 ) -> Result<Body> {
     // Without a distance, the profile and the path as they always were.
     let trimmed = if short == [0.0; 2] { None } else { Some(kernel::trimmed_sweep(&ss.plane, r, segs, ctl, short)?) };
-    let (plane, segs) = trimmed.as_ref().map_or((&ss.plane, segs), |(plane, kept)| (plane, kept.as_slice()));
+    let (plane, segs, ctl) = trimmed.as_ref().map_or((&ss.plane, segs, ctl), |(plane, kept, ctl)| (plane, kept.as_slice(), ctl));
     if !whole_curves {
         return Ok(kernel::sweep_with(plane, r, segs, ctl)?);
     }
@@ -28962,7 +28962,7 @@ pub(crate) fn sweep_control(
         Some(k) => val(vals, k, Kind::Unitless)?,
         None => 1.0,
     };
-    let ctl = kernel::SweepOptions { orientation, twist, scale, rails, rail_fit: kernel_rail_fit(rail_fit) };
+    let ctl = kernel::SweepOptions { orientation, twist, scale, rails, rail_fit: kernel_rail_fit(rail_fit), ..kernel::SweepOptions::default() };
     ctl.check()?;
     Ok(ctl)
 }
