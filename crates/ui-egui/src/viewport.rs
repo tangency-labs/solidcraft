@@ -19118,7 +19118,7 @@ mod tests {
         h.call("ui.view", json!({"view":"top"}));
         h.call("ui.camera", json!({"target":[5,5,0],"distance":250}));
         h.frames(2);
-        let mut taken = |h: &mut crate::scenario::Harness| {
+        let taken = |h: &mut crate::scenario::Harness| {
             let proj = projection(&h.app, h.app.viewport.rect.unwrap());
             let screen = |x: f64, y: f64| proj.to_screen(Vec3::new(x, y, 0.0)).unwrap();
             h.app.session.selection.clear();
