@@ -6168,6 +6168,12 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // which is refused now (#37943): they rebuild once too.
         "sheet-unfolded-flare-in-bend-37943".hash(&mut h);
     }
+    if matches!(f.kind, FeatureKind::Mirror { .. }) {
+        // Saved mirrors predating a mirrored body keeping its edges' curves on each face and the
+        // numbers of its round faces (#41017) rebuild once: a mirror into a new body calls no
+        // numbered kernel family, so no result number covers it.
+        "mirror-keeps-edge-curves-41017".hash(&mut h);
+    }
     if matches!(f.kind, FeatureKind::SurfaceExtend { up_to: Some(crate::ExtendTo::Body(_) | crate::ExtendTo::Face(_)), .. })
         && !(doc.occurrences.is_empty() && doc.body_offsets.is_empty())
     {
