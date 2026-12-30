@@ -67,6 +67,12 @@ pub struct SaveMeshKeys {
     /// or `finest`, a chord tolerance of 2e-4, 5e-5 or 1e-5 of each body's size. Default: standard.
     #[serde(default)]
     pub quality: Option<MeshQualityParam>,
+    /// Instead of `quality`: one chord tolerance for every body, in mm, from 0.001 to 1000 (the
+    /// farthest a facet may stand off a curved face; coarser gives fewer triangles). Refused with
+    /// `quality`. Default: none, `quality` decides.
+    #[serde(default, deserialize_with = "super::file::chord_mm")]
+    #[schemars(schema_with = "super::file::chord_schema")]
+    pub chord: Option<f64>,
     /// How the faces on a plane are meshed: shaped (as every curved face) or compact (from the
     /// face's boundary alone; a box is 12 triangles). Default: shaped.
     #[serde(default)]

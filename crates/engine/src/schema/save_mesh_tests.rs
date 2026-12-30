@@ -29,6 +29,7 @@ fn schemas_and_the_key_check_agree() {
         &[
             "ascii",
             "bodies",
+            "chord",
             "curved_faces",
             "flat_faces",
             "format",

@@ -1029,6 +1029,116 @@ fn model_datums_and_a_position_frame_attach_to_faces_by_name_save_reopen_and_und
     assert_eq!(s.doc.annotations, before);
 }
 
+/// #39544: the leader of a model annotation stays on its face when a change moves the face, makes it
+/// smaller or cuts a hole where it ended: it ends at the point of the face nearest the picked one, which
+/// itself stays as it was picked. On a face that is lost it stays at the picked point.
+#[test]
+fn a_model_annotations_leader_stays_on_its_face_when_the_face_changes() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "height", "expression": "10", "unit": "mm"}));
+    run(&mut s, "parameters.add", json!({"name": "length", "expression": "80", "unit": "mm"}));
+    run(&mut s, "solid.box", json!({"length": "length", "width": 40, "height": "height", "body_name": "Plate"}));
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    run(&mut s, "annotation.datum.add", json!({"plane": plane, "controls": {"face": [60, 20, 10]}, "at": [60, 19]}));
+    let flatness = json!({"plane": plane, "controls": {"face": [15, 0, 5]}, "at": [24, 19], "characteristic": "flatness", "tolerance_mm": 0.05});
+    run(&mut s, "annotation.frame.add", flatness);
+    let picked = s.doc.annotations.clone();
+    // Where datum A's leader and the flatness frame's end, and the faces' normals there.
+    let ends = |s: &Session| {
+        let (plane, found) = (&s.doc.annotations.planes[0], s.doc.resolve_annotations(&s.model));
+        [plane.datums[0].id, plane.frames[0].id].map(|id| {
+            let (status, end) = &found[&id];
+            (matches!(status, solidcraft_doc::drawing::dimension::Status::Ok), end.map(|end| (end.at, end.normal)))
+        })
+    };
+    let check = |s: &Session, datum: [f64; 3], frame: [f64; 3], why: &str| {
+        for ((found, end), (at, normal)) in ends(s).into_iter().zip([(datum, [0.0, 0.0, 1.0]), (frame, [0.0, -1.0, 0.0])]) {
+            let (end, out) = end.unwrap_or_else(|| panic!("{why}: no end"));
+            assert!(found && end.dist(Vec3::from(at)) < 1e-6, "{why}: {end:?}, not {at:?}");
+            assert!(out.is_some_and(|out| out.dist(Vec3::from(normal)) < 1e-9), "{why}: {out:?}, not {normal:?}");
+        }
+        assert_eq!(s.doc.annotations, picked, "{why}: the picked points are kept");
+    };
+    check(&s, [60.0, 20.0, 10.0], [15.0, 0.0, 5.0], "as picked");
+    // The top face moves up 20 mm: straight above the picked point. The front face grows round its own.
+    run(&mut s, "parameters.change", json!({"name": "height", "expression": "30 mm"}));
+    check(&s, [60.0, 20.0, 30.0], [15.0, 0.0, 5.0], "a higher plate");
+    run(&mut s, "edit.undo", json!({}));
+    // The plate ends at x = 50, 10 mm short of the picked point: the nearest one is on that end.
+    run(&mut s, "parameters.change", json!({"name": "length", "expression": "50 mm"}));
+    check(&s, [50.0, 20.0, 10.0], [15.0, 0.0, 5.0], "a shorter plate");
+    run(&mut s, "edit.undo", json!({}));
+    // A hole of radius 6 round (58, 20) takes the picked point, 2 mm from its axis towards +x: the nearest
+    // point left of the face is on the rim that way, at x = 58 + 6.
+    let hole = json!({"radius": 6, "height": 12, "base": [58, 20, -1], "axis": "Z", "operation": "cut", "targets": ["Plate"], "name": "Hole"});
+    run(&mut s, "solid.cylinder", hole);
+    check(&s, [64.0, 20.0, 10.0], [15.0, 0.0, 5.0], "a hole there");
+    // The picked points are what is saved, and the ends are found again from them.
+    let reopened: solidcraft_doc::Document = serde_json::from_str(&serde_json::to_string(&*s.doc).unwrap()).unwrap();
+    assert_eq!(reopened.annotations, picked);
+    // Without the plate there is no face: lost, and still at the picked points.
+    let base = s.doc.features[0].id;
+    run(&mut s, "timeline.suppress", json!({"feature": base, "suppressed": true}));
+    let lost = [[60.0, 20.0, 10.0], [15.0, 0.0, 5.0]].map(|at| (false, Some((Vec3::from(at), None))));
+    assert_eq!(ends(&s), lost);
+}
+
+/// The kernel is asked where model annotations' leaders end once a body, for all its faces together, and
+/// not again after every change to the design: a change to another body, before or after it in the
+/// timeline, asks nothing, and one to their own body asks for them anew. Whether they are lost needs no end
+/// and asks nothing.
+#[test]
+fn model_annotations_leaders_are_asked_for_again_only_when_their_body_face_or_point_changes() {
+    use solidcraft_doc::annotations::{LeaderEnd, leader_end_calls};
+    let mut s = Session::default();
+    for (name, value) in [("before", "5"), ("height", "10"), ("after", "5")] {
+        run(&mut s, "parameters.add", json!({"name": name, "expression": value, "unit": "mm"}));
+    }
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": "before", "corner": [200, 0, 0], "operation": "new", "body_name": "First"}));
+    run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": "height", "body_name": "Plate"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": "after", "corner": [300, 0, 0], "operation": "new", "body_name": "Last"}));
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    run(&mut s, "annotation.datum.add", json!({"plane": plane, "controls": {"face": [60, 20, 10]}, "at": [60, 19]}));
+    let flatness = json!({"plane": plane, "controls": {"face": [15, 0, 5]}, "at": [24, 19], "characteristic": "flatness", "tolerance_mm": 0.05});
+    run(&mut s, "annotation.frame.add", flatness);
+    // Where the datum's leader and the frame's end, each on its own face, and how often the kernel was called.
+    let check = |s: &Session, top: f64, calls: usize, why: &str| {
+        let (before, plane) = (leader_end_calls(), &s.doc.annotations.planes[0]);
+        let found = s.doc.resolve_annotations(&s.model);
+        for (id, at) in [(plane.datums[0].id, [60.0, 20.0, top]), (plane.frames[0].id, [15.0, 0.0, 5.0])] {
+            let end = found[&id].1.unwrap_or_else(|| panic!("{why}: no end"));
+            assert!(end.at.dist(Vec3::from(at)) < 1e-6, "{why}: {:?}, not {at:?}", end.at);
+        }
+        assert_eq!(leader_end_calls() - before, calls, "{why}");
+    };
+    assert_eq!(leader_end_calls(), 0, "placing them needs no end");
+    check(&s, 10.0, 1, "as placed");
+    for name in ["before", "after"] {
+        run(&mut s, "parameters.change", json!({"name": name, "expression": "8 mm"}));
+        check(&s, 10.0, 0, name);
+    }
+    run(&mut s, "parameters.change", json!({"name": "height", "expression": "30 mm"}));
+    let before = leader_end_calls();
+    let list = run(&mut s, "annotation.list", json!({}));
+    assert!(list["items"].as_array().unwrap().iter().all(|i| i["status"] == "ok"), "{list}");
+    run(&mut s, "annotation.check", json!({}));
+    assert_eq!(leader_end_calls(), before, "listing and checking them");
+    check(&s, 30.0, 1, "a higher plate");
+    check(&s, 30.0, 0, "the same plate");
+    // Another point of a face, and the same point for another face: the front one ends right below it.
+    let plate = &s.model.state().body("Plate").unwrap().body.clone();
+    let face = |at: [f64; 3]| plate.faces_within(at.into(), 1e-6).unwrap()[0].0;
+    let (top, front) = (face([60.0, 20.0, 30.0]), face([15.0, 0.0, 5.0]));
+    for (index, near, at) in [(top, [50.0, 20.0, 31.0], [50.0, 20.0, 30.0]), (front, [50.0, 20.0, 31.0], [50.0, 0.0, 30.0])] {
+        let before = leader_end_calls();
+        for _ in 0..2 {
+            let end = LeaderEnd::on_face(plate, index, near.into()).unwrap();
+            assert!(end.face == Some(index) && end.at.dist(Vec3::from(at)) < 1e-6, "{end:?}, not {at:?}");
+        }
+        assert_eq!(leader_end_calls() - before, 1, "{near:?} on face {index}");
+    }
+}
+
 /// Annotate mode: what is done in it is one undo step at Finish; Cancel puts the design back as
 /// it was when the mode began, in one step Undo brings back; another edit finishes it first.
 #[test]
@@ -5722,6 +5832,230 @@ fn a_plane_dimensions_text_reads_in_the_designs_unit_as_the_window_does() {
     assert_eq!(text("in").as_deref(), Some("⌀0.4724 ±0.05"));
 }
 
+/// A cylindrical wall on two placements of the same block. The ordinary reply stays empty.
+#[test]
+fn annotation_check_coverage_on_two_bores_is_opt_in() {
+    let mut s = Session::default();
+    let made = run(&mut s, "component.create", json!({"name":"Private part"}));
+    let part = made["component"].as_u64().unwrap();
+    let first = made["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length":80,"width":40,"height":30,"body_name":"Box"}));
+    run(&mut s, "solid.cylinder", json!({"radius":6,"height":42,"base":[40,-1,15],"axis":"Y","operation":"cut","targets":["Box"],"name":"Hole"}));
+    let plane = run(&mut s, "annotation.plane.add", json!({"component":part,"on":{"view":"front"}}))["plane"].as_u64().unwrap();
+    let frame = tolerance_on(&mut s, plane, json!({"face":[46,20,15]}), "cylindricity", 0.1, &[]);
+    run(&mut s, "component.activate", json!({"component":0}));
+    let second = run(&mut s, "occurrence.copy", json!({"component":part,"translate":[200,0,0]}))["occurrence"].as_u64().unwrap();
+    let saved = (s.doc.to_json(), s.undo.len(), s.redo.len());
+    let ordinary = run(&mut s, "annotation.check", json!({}));
+    assert_eq!(ordinary, json!({"findings":[],"counts":[]}));
+    assert_eq!(run(&mut s, "annotation.check", json!({"coverage":false})), ordinary);
+    let mut result = run(&mut s, "annotation.check", json!({"coverage":true}));
+    let report = result.as_object_mut().unwrap().remove("coverage").unwrap();
+    assert_eq!(result, ordinary);
+    assert_eq!(report, run(&mut s, "annotation.check", json!({"coverage":true}))["coverage"]);
+    assert!(!report.to_string().contains("Private part"));
+    let rows = report["rows"].as_array().unwrap();
+    let shape: Vec<_> = rows.iter().filter(|r| r["key"]["rule"] == "shape_mismatch").collect();
+    assert_eq!(shape.len(), 2);
+    for id in [first, second] {
+        let row = shape.iter().find(|r| r["key"]["occurrence"] == json!([id])).unwrap();
+        assert_eq!(row["key"]["id"], frame.to_string());
+        assert_eq!(row["key"]["component"], part);
+        assert_eq!(row["outcome"], "evaluated");
+        assert!(row["key"]["target"].as_str().unwrap().starts_with("face:"));
+    }
+    assert!(rows.iter().any(|r| r["key"]["rule"] == "self_datum" && r["outcome"] == "not_applicable"));
+    let empty = run(&mut Session::default(), "annotation.check.compare", json!({"before":report,"after":report}));
+    assert!(empty.as_object().unwrap().values().all(|v| v == &json!([])));
+    assert_eq!(saved, (s.doc.to_json(), s.undo.len(), s.redo.len()));
+    run(&mut s, "timeline.delete", json!({"feature":"Hole"}));
+    let lost = run(&mut s, "annotation.check", json!({"coverage":true}));
+    assert_ne!(lost["coverage"]["design_sha256"], report["design_sha256"]);
+    assert!(
+        lost["coverage"]["rows"].as_array().unwrap().iter().any(|r| r["key"]["rule"] == "shape_mismatch" && r["outcome"]["unchecked"].is_string()),
+        "{lost}"
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn annotation_check_coverage_uses_the_file_bytes_across_checker_versions() {
+    use sha2::{Digest, Sha256};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("plate.sc");
+    let report = |s: &mut Session| run(s, "annotation.check", json!({"coverage":true}))["coverage"].clone();
+    let mut s = Session::default();
+    run(&mut s, "annotation.plane.add", json!({"on":{"view":"front"}}));
+    assert!(report(&mut s)["design_sha256"].as_str().unwrap().starts_with("unsaved:"));
+    run(&mut s, "file.save", json!({"path":path}));
+    let hash = Sha256::digest(std::fs::read(&path).unwrap());
+    let expected = format!("{hash:x}");
+    assert_eq!(report(&mut s)["design_sha256"], expected);
+
+    let open = || {
+        let mut opened = Session::default();
+        run(&mut opened, "doc.open", json!({"path":path}));
+        assert_eq!(opened.disk.unwrap().sha256(), Some(<[u8; 32]>::from(hash)));
+        opened
+    };
+    let before = report(&mut open());
+    let mut reopened = open();
+    let mut after = report(&mut reopened);
+    assert_eq!(before["design_sha256"], expected);
+    assert_eq!(after["design_sha256"], expected);
+    after["checker_version"] = json!("next");
+    let diff = run(&mut s, "annotation.check.compare", json!({"before":before,"after":after}));
+    assert!(diff.as_object().unwrap().values().all(|v| v == &json!([])));
+
+    // A stamp without a digest cannot establish identity from a path, time or length.
+    s.disk = solidcraft_io::design_lock::stamp(path.to_str().unwrap());
+    assert!(report(&mut s)["design_sha256"].as_str().unwrap().starts_with("unsaved:"));
+    run(&mut reopened, "annotation.plane.add", json!({"on":{"view":"top"}}));
+    let edited = report(&mut reopened);
+    assert!(edited["design_sha256"].as_str().unwrap().starts_with("unsaved:"));
+    let mixed = run(&mut s, "annotation.check.compare", json!({"before":before,"after":edited}));
+    assert!(mixed["incompatible"][0].as_str().unwrap().contains("save first"));
+    run(&mut reopened, "edit.undo", json!({}));
+    assert_eq!(report(&mut reopened)["design_sha256"], expected);
+}
+
+/// Two saved reports, independent of the installed rule list and of any open document.
+fn bore_reports() -> (Value, Value) {
+    let row = |path: [u64; 2]| {
+        json!({"key":{"component":3,"occurrence":path,"plane":7,"sketch":null,"kind":"frame","id":"9",
+        "target":"face:bore","rule":"shape_mismatch"},"revision":1,"outcome":"evaluated"})
+    };
+    let before = json!({"format":1,"design_sha256":"a".repeat(64),"scope":"all","checker_version":"1.0",
+        "standards":[{"component":3,"standard":"iso","edition":"ISO 1101:2017 + ISO 5459:2024"}],
+        "rows":[row([1,4]),row([2,4])]});
+    let mut after = before.clone();
+    after["checker_version"] = json!("2.0");
+    for r in after["rows"].as_array_mut().unwrap() {
+        r["revision"] = json!(2);
+    }
+    after["rows"][1]["outcome"] = json!({"unchecked":"insufficient geometry information"});
+    (before, after)
+}
+
+#[test]
+fn annotation_check_coverage_lost_with_zero_findings() {
+    let mut s = Session::default();
+    let (mut before, mut after) = bore_reports();
+    let compare = |s: &mut Session, a: &Value, b: &Value| run(s, "annotation.check.compare", json!({"before":a,"after":b}));
+    let diff = compare(&mut s, &before, &after);
+    assert_eq!(
+        diff,
+        json!({"incompatible":[],"lost_coverage":[{"key":before["rows"][1]["key"],"before":"evaluated",
+        "after":{"unchecked":"insufficient geometry information"}}],"newly_evaluated":[],"changed_findings":[],"unknown":[]})
+    );
+    before["rows"].as_array_mut().unwrap().reverse();
+    assert_eq!(compare(&mut s, &before, &after), diff);
+    after["rows"].as_array_mut().unwrap().reverse();
+    assert_eq!(compare(&mut s, &before, &after), diff);
+    let reverse = compare(&mut s, &after, &before);
+    assert_eq!(reverse["newly_evaluated"][0]["key"]["occurrence"], json!([2, 4]));
+    assert_eq!(reverse["changed_findings"], json!([]));
+    after["rows"][1]["outcome"] = json!({"finding":"not cylindrical"});
+    before["rows"].as_array_mut().unwrap().remove(0);
+    let missing = compare(&mut s, &before, &after);
+    assert_eq!(missing["unknown"][0]["key"]["occurrence"], json!([2, 4]));
+    assert_eq!(missing["changed_findings"][0]["key"]["occurrence"], json!([1, 4]));
+    assert_eq!(missing["newly_evaluated"], json!([]));
+    assert_eq!(missing["lost_coverage"], json!([]));
+    assert_eq!(compare(&mut s, &after, &before)["changed_findings"][0]["after"], "evaluated");
+}
+
+#[test]
+fn annotation_check_coverage_limits_unsaved_fingerprints_to_one_version() {
+    let mut s = Session::default();
+    let (mut before, mut after) = bore_reports();
+    let hash = format!("unsaved:{}", "a".repeat(64));
+    before["design_sha256"] = json!(hash);
+    after["design_sha256"] = json!(hash);
+    let diff = run(&mut s, "annotation.check.compare", json!({"before":before,"after":after}));
+    assert!(diff["incompatible"][0].as_str().unwrap().contains("save first"));
+    assert_eq!(diff["lost_coverage"], json!([]));
+    after["checker_version"] = before["checker_version"].clone();
+    let diff = run(&mut s, "annotation.check.compare", json!({"before":before,"after":after}));
+    assert_eq!(diff["incompatible"], json!([]));
+    assert_eq!(diff["lost_coverage"][0]["key"]["occurrence"], json!([2, 4]));
+    for bad in ["unsaved:".to_owned(), format!("unsaved:{hash}"), format!("unsaved:{}", "g".repeat(64))] {
+        after["design_sha256"] = json!(bad);
+        assert!(refused(&mut s, "annotation.check.compare", json!({"before":before,"after":after})).contains("fingerprint"));
+    }
+}
+
+#[test]
+fn annotation_check_coverage_rejects_bad_evidence_before_comparing() {
+    let mut s = Session::default();
+    let (before, after) = bore_reports();
+    for (field, replacement, reason) in [
+        ("/design_sha256", json!("b".repeat(64)), "fingerprint"),
+        ("/standards/0/standard", json!("asme"), "standards"),
+        ("/standards/0/edition", json!("other"), "editions"),
+        ("/scope", json!("component:3"), "scopes"),
+        ("/format", json!(2), "format"),
+    ] {
+        let mut other = after.clone();
+        *other.pointer_mut(field).unwrap() = replacement;
+        let diff = run(&mut s, "annotation.check.compare", json!({"before":before,"after":other}));
+        assert!(diff["incompatible"][0].as_str().unwrap().contains(reason));
+        for group in ["lost_coverage", "changed_findings", "newly_evaluated", "unknown"] {
+            assert_eq!(diff[group], json!([]));
+        }
+    }
+    let mut bad = after.clone();
+    bad["rows"][0]["key"] = after["rows"][1]["key"].clone();
+    assert!(refused(&mut s, "annotation.check.compare", json!({"before":before,"after":bad})).contains("duplicate"));
+    let mut bad = after;
+    bad["rows"][1]["outcome"] = json!({"unchecked":""});
+    assert!(refused(&mut s, "annotation.check.compare", json!({"before":before,"after":bad})).contains("reason"));
+}
+
+#[test]
+fn annotation_check_coverage_keeps_the_judges_reasons() {
+    let (mut s, plane, diameter, _) = rules_fixture();
+    let wave = tolerance_on(&mut s, plane, json!({"face":[20,108,2.5]}), "cylindricity", 0.1, &[]);
+    let size = tolerance_on(&mut s, plane, json!({"dimension":diameter}), "flatness", 0.1, &[]);
+    let mut reply = run(&mut s, "annotation.check", json!({"coverage":true}));
+    let coverage = reply.as_object_mut().unwrap().remove("coverage").unwrap();
+    assert_eq!(reply, run(&mut s, "annotation.check", json!({})));
+    let rows = coverage["rows"].as_array().unwrap();
+    let outcome = |frame: u64, rule: &str| {
+        let id = frame.to_string();
+        let row = rows.iter().find(|r| r["key"]["kind"] == "frame" && r["key"]["id"] == id && r["key"]["rule"] == rule).unwrap();
+        &row["outcome"]
+    };
+    assert_eq!(reply["unchecked"][0]["object"]["id"], wave);
+    assert_eq!(outcome(wave, "shape_mismatch")["unchecked"], reply["unchecked"][0]["why"]);
+    assert_eq!(reply["findings"][0]["object"]["id"], size);
+    assert_eq!(outcome(size, "shape_mismatch")["finding"], reply["findings"][0]["why"]);
+    assert_eq!(outcome(size, "not_a_size"), "evaluated");
+}
+
+#[test]
+fn annotation_check_coverage_tracks_a_picked_plane_and_uncaptured_moves() {
+    let mut s = Session::default();
+    let part = run(&mut s, "component.create", json!({"name":"Plate"}));
+    run(&mut s, "solid.box", json!({"length":40,"width":20,"height":10,"body_name":"Plate"}));
+    run(&mut s, "component.activate", json!({"component":0}));
+    let copy = run(&mut s, "occurrence.copy", json!({"component":part["component"],"translate":[100,0,0]}));
+    let path = json!([copy["occurrence"]]);
+    let face = json!({"point":[140,10,5],"path":path});
+    run(&mut s, "annotation.plane.add", json!({"on":{"face":face}}));
+    let before = run(&mut s, "annotation.check", json!({"coverage":true}));
+    let row = &before["coverage"]["rows"][0];
+    assert_eq!(row["key"]["kind"], "plane");
+    assert_eq!(row["key"]["occurrence"], path);
+    let saved = s.doc.to_json();
+    run(&mut s, "occurrence.move", json!({"occurrence":copy["occurrence"],"translate":[5,0,0],"capture":false}));
+    assert_eq!(s.doc.to_json(), saved);
+    let after = run(&mut s, "annotation.check", json!({"coverage":true}));
+    let diff = run(&mut s, "annotation.check.compare", json!({"before":before["coverage"],"after":after["coverage"]}));
+    assert_eq!(diff["incompatible"], json!(["different design fingerprints"]));
+}
+
 // #43408: dimensions on a plane that lies on a face of a part standing moved or turned.
 
 /// A plate 60 x 40 x 8 mm, body `P`, in component `Plate` of `parent`: the component's id and its placement's. The design's
@@ -5744,6 +6078,14 @@ fn turn(s: &mut Session, occurrence: u64, axis: [i32; 3], angle: &str) {
 
 fn plane_on(s: &mut Session, component: u64, face: Value) -> u64 {
     run(s, "annotation.plane.add", json!({"component": component, "name": "Top", "on": {"face": face}}))["plane"].as_u64().unwrap()
+}
+
+/// The outcomes that the coverage report of `annotation.check` has for the rule turned_part on `plane`.
+fn turned_part_rows(s: &mut Session, plane: u64) -> Vec<Value> {
+    let report = run(s, "annotation.check", json!({"coverage": true}))["coverage"].clone();
+    let id = plane.to_string();
+    let of = |r: &&Value| r["key"]["rule"] == "turned_part" && r["key"]["id"] == id;
+    report["rows"].as_array().unwrap().iter().filter(of).map(|r| r["outcome"].clone()).collect()
 }
 
 /// The dimension between two corners of the plate.
@@ -5932,6 +6274,9 @@ fn a_plane_saved_on_a_turned_part_by_0_76_0_reads_as_it_did_and_is_named() {
     let checked = run(&mut s, "annotation.check", json!({}));
     let findings: Vec<_> = checked["findings"].as_array().unwrap().iter().map(|f| (f["kind"].as_str().unwrap(), f["object"].clone())).collect();
     assert_eq!(findings, [("turned_part", json!({"kind": "plane", "id": after}))], "{checked}");
+    // The coverage report has the rule on each plane: the first was put there before the turn, and is right.
+    assert_eq!(turned_part_rows(&mut s, after), [json!({"finding": "turned_part"})]);
+    assert_eq!(turned_part_rows(&mut s, before), [json!("evaluated")]);
 
     let part = s.doc.annotations.planes[1].component;
     let again = plane_on(&mut s, part, json!([30, -8, 20]));
@@ -5942,7 +6287,8 @@ fn a_plane_saved_on_a_turned_part_by_0_76_0_reads_as_it_did_and_is_named() {
 }
 
 /// A bevel of 4 x 4 mm with a plane on it, then 4 x 6: the face has tilted and the saved plane has not. The dimension
-/// along it is right, and the part was never turned: it is not named.
+/// along it is right, and the part was never turned: it is not named. The coverage report says that it can't be told,
+/// and before there was a dimension, that there was nothing to check.
 #[test]
 fn a_plane_on_a_face_that_an_edit_tilted_is_not_said_to_be_on_a_turned_part() {
     let mut s = Session::default();
@@ -5951,10 +6297,13 @@ fn a_plane_on_a_face_that_an_edit_tilted_is_not_said_to_be_on_a_turned_part() {
     run(&mut s, "solid.chamfer", json!({"edges": [[0, 20, 8]], "distance": 4, "distance2": 4, "name": "Bevel"}));
     run(&mut s, "component.activate", json!({"component": 0}));
     let bevel = plane_on(&mut s, part, json!([2, 20, 6]));
+    assert_eq!(turned_part_rows(&mut s, bevel), [json!("not_applicable")]);
     between(&mut s, bevel, [4.0, 0.0, 8.0], [4.0, 40.0, 8.0]);
     run(&mut s, "timeline.edit", json!({"feature": "Bevel", "set": {"distance2": 6}}));
     assert_eq!(plane_texts(&mut s, bevel), ["40"]);
     nothing_wrong(&mut s, bevel);
+    let rows = turned_part_rows(&mut s, bevel);
+    assert!(rows.len() == 1 && rows[0]["unchecked"].as_str().is_some_and(|why| why.contains("can't be told")), "{rows:?}");
 }
 
 /// Each placement is within the tolerance of a rotation, and the two together are not: the plane is made all the same.
