@@ -5445,6 +5445,12 @@ ENDSEC;END-ISO-10303-21;";
         selected.save(&destination).unwrap();
         assert_eq!(std::fs::read(destination.join("parts/pin.P21")).unwrap(), bytes);
         assert_eq!(std::fs::read(destination.join("assembly.step")).unwrap(), parent.as_bytes());
+        let manifest = std::fs::read(destination.join("selection.json")).unwrap();
+        let restored = assembly.reopen_selection(destination.to_str().unwrap(), &manifest).unwrap();
+        assert!(matches!(restored.geometry(1, 7), Some(Geometry::Loaded(_))));
+        assert_eq!(restored.usage().member_reads, 1);
+        std::fs::write(destination.join("parts/pin.P21"), step.as_bytes()).unwrap();
+        assert!(assembly.reopen_selection(destination.to_str().unwrap(), &manifest).is_err());
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -5622,6 +5628,120 @@ ENDSEC;END-ISO",
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
+    fn linked_step_reopens_only_the_saved_occurrence_of_the_original_delivery() {
+        use crate::linked_step_fixture::{member, parent};
+        use solidcraft_kernel::api::record::step::product::{Frame, Transformation};
+        use step_links::{Assembly, Geometry, inspect};
+
+        fn position(assembly: &Assembly<'_>, row: usize) -> f64 {
+            let tree = assembly.structure();
+            let occurrence = &tree.occurrences[assembly.instances()[row].occurrence.unwrap()];
+            let link = &tree.links[occurrence.placements[0]];
+            let Some(Transformation::Items { item_2: Frame::Placement(at), .. }) = &link.transformation else { panic!("missing placement") };
+            at.origin[0]
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        let part = "parts/pin-000.step";
+        std::fs::create_dir(dir.path().join("parts")).unwrap();
+        std::fs::write(dir.path().join(part), member(0, 64 * 1024).unwrap()).unwrap();
+        let original = parent(1, 2, None).unwrap().replace("(10.,0.,0.)", "(80.,0.,0.)");
+        let destination = dir.path().join("selection");
+        let folder = destination.to_str().unwrap();
+        inspect(original.as_bytes(), Default::default()).unwrap().load_branch(root, 2).unwrap().save(&destination).unwrap();
+
+        let bytes = std::fs::read(destination.join("assembly.step")).unwrap();
+        let manifest = std::fs::read(destination.join("selection.json")).unwrap();
+        let inventory = inspect(&bytes, Default::default()).unwrap();
+        let restored = inventory.reopen_selection(folder, &manifest).unwrap();
+        assert_eq!([position(&inventory, 1), position(&inventory, 2)], [0., 80.]);
+        assert_eq!(restored.excluded_paths().collect::<Vec<_>>(), [0]);
+        assert!(matches!(restored.geometry(1, 1003), Some(Geometry::Pending)));
+        assert!(matches!(restored.geometry(2, 1003), Some(Geometry::Loaded(_))));
+        assert_eq!(restored.usage().member_reads, 1);
+
+        // Swap occurrence ids and their references together. The same two
+        // placements now occur in reverse order, with identical row counts.
+        let reversed = original.replace("#10002", "#99999").replace("#10012", "#10002").replace("#99999", "#10012");
+        let revised = inspect(reversed.as_bytes(), Default::default()).unwrap();
+        assert_eq!(revised.instances().len(), inventory.instances().len());
+        assert!(matches!(revised.reopen_selection(folder, &manifest), Err(e) if e.to_string().contains("stale")));
+        assert_eq!([position(&revised, 1), position(&revised, 2)], [80., 0.]);
+
+        // Another delivery has the same parent and filenames but different
+        // part bytes. Copying its manifest alone must not select the first pin.
+        let other = dir.path().join("other");
+        let replacement = member(1, 64 * 1024).unwrap();
+        std::fs::write(dir.path().join(part), &replacement).unwrap();
+        inventory.load_branch(root, 1).unwrap().save(&other).unwrap();
+        let foreign = std::fs::read(other.join("selection.json")).unwrap();
+        assert!(matches!(inventory.reopen_selection(folder, &foreign), Err(e) if e.to_string().contains("stale")));
+        std::fs::write(destination.join(part), replacement).unwrap();
+        assert!(matches!(inventory.reopen_selection(folder, &manifest), Err(e) if e.to_string().contains("stale")));
+        assert_eq!(inventory.branch(0).unwrap(), 0..3);
+        assert_eq!(position(&inventory, 2), 80.);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn linked_step_rejects_unverifiable_selections_before_loading_members() {
+        use serde_json::json;
+        use step_links::{Limits, inspect};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        std::fs::create_dir(dir.path().join("parts")).unwrap();
+        std::fs::write(dir.path().join("parts/pin.step"), frame_step()).unwrap();
+        let destination = dir.path().join("selection");
+        inspect(LINKED_STEP, Limits::default()).unwrap().load_branch(root, 2).unwrap().save(&destination).unwrap();
+        let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(destination.join("selection.json")).unwrap()).unwrap();
+        // Any member read would hit the byte limit before checking its digest.
+        let inventory = inspect(LINKED_STEP, Limits { bytes: LINKED_STEP.len(), ..Default::default() }).unwrap();
+        let reject = |value: &serde_json::Value| {
+            let result = inventory.reopen_selection(destination.to_str().unwrap(), &serde_json::to_vec(value).unwrap());
+            assert!(matches!(result, Err(e) if e.to_string().contains("stale")), "{value}");
+        };
+        let mut legacy = manifest.clone();
+        legacy.as_object_mut().unwrap().remove("version");
+        legacy.as_object_mut().unwrap().remove("parent_sha256");
+        legacy["documents"][0].as_object_mut().unwrap().remove("sha256");
+        reject(&legacy);
+        for (field, value) in [
+            ("version", json!(2)),
+            ("parent", json!("../assembly.step")),
+            ("parent_sha256", json!("0".repeat(64))),
+            ("excluded_rows", json!([1, 0])),
+            ("excluded_rows", json!([0, 1, 3])),
+            ("excluded_rows", json!([0, 1, 1])),
+            ("excluded_rows", json!([1])),
+            ("excluded_paths", json!([1])),
+            ("documents", json!([])),
+        ] {
+            let mut bad = manifest.clone();
+            bad[field] = value;
+            reject(&bad);
+        }
+        for (field, value) in [("document", json!(8)), ("definition", json!(3)), ("sha256", json!(null)), ("path", json!("../pin.step"))] {
+            let mut bad = manifest.clone();
+            bad["documents"][0][field] = value;
+            reject(&bad);
+        }
+        assert_eq!(inventory.branch(0).unwrap(), 0..3);
+
+        // Even a matching fingerprint cannot authorize following a symlink.
+        #[cfg(unix)]
+        {
+            std::fs::rename(destination.join("parts"), destination.join("saved-parts")).unwrap();
+            std::os::unix::fs::symlink(dir.path().join("parts"), destination.join("parts")).unwrap();
+            let fresh = inspect(LINKED_STEP, Limits::default()).unwrap();
+            let result = fresh.reopen_selection(destination.to_str().unwrap(), &serde_json::to_vec(&manifest).unwrap());
+            assert!(matches!(result, Err(e) if e.to_string().contains("stale")));
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
     fn linked_step_multi_selection_keeps_missing_references_on_save() {
         use step_links::{Geometry, Limits, inspect};
         let dir = tempfile::tempdir().unwrap();
@@ -5650,7 +5770,8 @@ ENDSEC;END-ISO",
         assert_eq!(saved, parent.as_bytes());
         assert_eq!(std::fs::read(destination.join("parts/pin.step")).unwrap(), pin.as_bytes());
         assert!(!destination.join("parts/missing.step").exists());
-        let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(destination.join("selection.json")).unwrap()).unwrap();
+        let bytes = std::fs::read(destination.join("selection.json")).unwrap();
+        let manifest: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(manifest["excluded_rows"], serde_json::json!([0, 2]));
         assert_eq!(manifest["excluded_paths"], serde_json::json!([1]));
         assert_eq!(manifest["documents"][1]["state"], "missing");
@@ -5661,6 +5782,13 @@ ENDSEC;END-ISO",
         assert_eq!(complete.usage().definitions_loaded, 1);
         assert_eq!(complete.excluded().count(), 0);
         assert!(matches!(complete.geometry(3, 12), Some(Geometry::Missing)));
+        std::fs::write(destination.join("parts/missing.step"), &pin).unwrap();
+        let restored = reopened.reopen_selection(destination.to_str().unwrap(), &bytes).unwrap();
+        assert_eq!(restored.excluded_paths().collect::<Vec<_>>(), [1]);
+        assert!(matches!(restored.geometry(1, 7), Some(Geometry::Loaded(_))));
+        assert!(matches!(restored.geometry(2, 7), Some(Geometry::Pending)));
+        assert!(matches!(restored.geometry(3, 12), Some(Geometry::Missing)));
+        assert_eq!(restored.usage().member_reads, 1);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -5701,6 +5829,13 @@ ENDSEC;END-ISO",
         assert!(std::sync::Arc::ptr_eq(&left, &feature(2, 7)));
         assert!(!std::sync::Arc::ptr_eq(&left, &feature(3, 7)));
         assert!(!std::sync::Arc::ptr_eq(&left, &feature(4, 14)));
+        let destination = dir.path().join("selection");
+        selected.save(&destination).unwrap();
+        let manifest = std::fs::read(destination.join("selection.json")).unwrap();
+        let restored = assembly.reopen_selection(destination.to_str().unwrap(), &manifest).unwrap();
+        assert_eq!(restored.usage().member_reads, 1);
+        assert_eq!(restored.usage().definitions_loaded, 3);
+        assert!(matches!(restored.geometry(4, 15), Some(Geometry::Pending)));
     }
 
     #[test]

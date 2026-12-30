@@ -585,6 +585,7 @@ fn sheet_sketch_strokes_refuse_hostile_geometry_without_a_polyline_fallback() {
             variable_unit: Default::default(),
             radians_trig: false,
             units: None,
+            coordinates: Default::default(),
         })
     });
     for bad in cases {
@@ -4819,6 +4820,39 @@ fn indexed_line_picks_match_a_scan_and_skip_distant_strokes() {
                 let scan = nearest_indexed_stroke(items.iter().enumerate().filter(|(at, _)| *at != 1024), p, band);
                 assert_eq!(owners.nearest(&items, p, band), scan, "point {p:?}, band {band}");
             }
+        }
+    }
+}
+
+#[test]
+fn hidden_picks_share_the_index_and_preserve_scan_ties_and_gaps() {
+    let stroke = |x, dashed: bool| Item::Stroke {
+        path: vec![Seg2::Line { a: Vec2::new(x, -2.0), b: Vec2::new(x, 2.0) }],
+        closed: false,
+        width_mm: 0.25,
+        pattern: dashed.then(|| Dashes { lengths_mm: vec![1.0, 2.0], phase_mm: 0.0 }),
+    };
+    let mut items: Vec<_> = (0..2048).map(|i| stroke(f64::from(i) + 100., true)).collect();
+    items[0] = stroke(1.0, true);
+    items[3] = stroke(0.0, false);
+    items[137] = stroke(-1.0, true);
+    items[2047] = stroke(0.0, true);
+    let mut sources = vec![Some((0, Source::Edge { edge: 0, tangent: false })); items.len()];
+    sources[2047] = None;
+    let owners = Owners { bodies: Vec::new(), items: sources, covered_edges: Vec::new(), picks: Default::default() };
+    let dashed = |item: &Item| matches!(item, Item::Stroke { pattern: Some(_), .. });
+    let visited = std::cell::Cell::new(0);
+    let hidden = owners.nearest_matching(&items, Vec2::ZERO, 1.0, |item| {
+        visited.set(visited.get() + 1);
+        dashed(item)
+    });
+    assert_eq!(hidden, Some((137, 1.0)));
+    assert!(visited.get() < 64);
+    assert_eq!(owners.nearest(&items, Vec2::ZERO, 1.0), Some((3, 0.0)));
+    for point in [Vec2::ZERO, Vec2::new(0.25, 0.0), Vec2::new(100.5, 0.0)] {
+        for band in [0.0, 0.5, 1.0_f64.next_down(), 1.0, 5.0] {
+            let scan = items.iter().enumerate().filter(|(i, item)| owners.items[*i].is_some() && dashed(item));
+            assert_eq!(owners.nearest_matching(&items, point, band, dashed), nearest_indexed_stroke(scan, point, band));
         }
     }
 }
