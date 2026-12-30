@@ -74,8 +74,8 @@ pub(crate) fn unsure_picks<'a>(picks: impl Iterator<Item = (u64, u64, &'a Profil
 }
 
 /// The words after the name of the one step, and after those of several, in [`check_picks_message`].
-const CHECK_PICK: &str = ": check which area it uses: it may be another one than before. This design was saved by an old version that numbered areas of equal size differently.";
-const CHECK_PICKS: &str = ": check which areas these steps use: they may be others than before. This design was saved by an old version that numbered areas of equal size differently.";
+const CHECK_PICK: &str = ": check which area it uses: it may not be the same one as before. This design was saved by an old version that numbered areas of equal size differently.";
+const CHECK_PICKS: &str = ": check which areas these steps use: they may not be the same ones as before. This design was saved by an old version that numbered areas of equal size differently.";
 
 /// How many steps [`PicksToCheck::short`] names.
 const NAMED: usize = 3;

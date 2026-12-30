@@ -1432,15 +1432,18 @@ pub(super) fn stored_sketches_differing(s: &Session) -> Vec<String> {
 }
 
 /// What to say of the steps of a design just opened whose picked areas may be others than they were
-/// ([`Document::unsure_picks`]). Not where the rebuild is compared with `saved`, the file's model, which
-/// says what came out differently: a model too old to be read is compared with nothing. One message for the
-/// design, with every such step.
+/// ([`Document::unsure_picks`]). Where the rebuild is compared with `saved`, the file's model, that says
+/// what came out differently, and only the steps that aren't built are named: they are in neither, and
+/// the design saved again says nothing more of them. A model too old to be read is compared with
+/// nothing. One message for the design, with every such step.
 pub(super) fn picks_to_check(s: &Session, saved: Option<&SavedModel>) -> Option<String> {
-    if s.doc.unsure_picks.is_empty() || saved.is_some_and(|saved| is_compared(&s.doc, saved)) {
+    if s.doc.unsure_picks.is_empty() {
         return None;
     }
-    let steps = s.doc.unsure_picks.iter().filter_map(|id| s.doc.feature(*id)).filter(|f| !f.suppressed);
-    let steps: Vec<&str> = steps.map(|f| f.name.as_str()).collect();
+    let compared = saved.is_some_and(|saved| is_compared(&s.doc, saved));
+    let built = |at: usize, f: &solidcraft_doc::Feature| !f.suppressed && s.doc.marker.is_none_or(|marker| at < marker);
+    let steps = s.doc.features.iter().enumerate().filter(|(at, f)| s.doc.unsure_picks.contains(&f.id) && !(compared && built(*at, f)));
+    let steps: Vec<&str> = steps.map(|(_, f)| f.name.as_str()).collect();
     (!steps.is_empty()).then(|| solidcraft_doc::old_profile_places::PicksToCheck { steps, more: 0 }.message())
 }
 

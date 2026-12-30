@@ -1,8 +1,8 @@
 {
   "en": {
-    "diagnostic.check_picked_area": "{steps}: check which area it uses: it may be another one than before. This design was saved by an old version that numbered areas of equal size differently.",
-    "diagnostic.check_picked_areas": "{steps}: check which areas these steps use: they may be others than before. This design was saved by an old version that numbered areas of equal size differently.",
-    "diagnostic.check_picked_areas_more": "{steps} and {count} more: check which areas these steps use: they may be others than before. This design was saved by an old version that numbered areas of equal size differently."
+    "diagnostic.check_picked_area": "{steps}: check which area it uses: it may not be the same one as before. This design was saved by an old version that numbered areas of equal size differently.",
+    "diagnostic.check_picked_areas": "{steps}: check which areas these steps use: they may not be the same ones as before. This design was saved by an old version that numbered areas of equal size differently.",
+    "diagnostic.check_picked_areas_more": "{steps} and {count} more: check which areas these steps use: they may not be the same ones as before. This design was saved by an old version that numbered areas of equal size differently."
   },
   "ar": {
     "diagnostic.check_picked_area": "{steps}: تحقّق من المساحة التي يستخدمها، فقد تكون غير المساحة السابقة. حُفظ هذا التصميم بإصدار قديم كان يرقّم المساحات المتساوية الحجم بطريقة مختلفة.",

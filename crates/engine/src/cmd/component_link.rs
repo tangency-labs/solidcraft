@@ -3314,6 +3314,8 @@ fn evaluate_parsed_design(
         to_check.retain(|note| !note.contains(super::KEPT_AS_ONE));
     }
     to_check.extend(super::kept_body::settle_linked(&mut part, bytes));
+    // Nothing here compares the part with the model an older build saved in its file.
+    to_check.extend(super::open_saved_model::picks_to_check(&part, None));
     // What to check is said at each read, so an evaluation that says it is not kept.
     if fresh
         && to_check.is_empty()

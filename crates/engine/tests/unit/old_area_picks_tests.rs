@@ -121,10 +121,15 @@ fn an_area_of_an_older_design_keeps_its_side_where_it_is_placed_and_pasted() {
     let run = |s: &mut Session, command: &str, params: Value| s.execute(command, &params).unwrap_or_else(|e| panic!("{command}: {e}"));
 
     let mut host = crate::session();
-    run(&mut host, "component.insert_design", json!({"path": path.to_string_lossy()}));
+    // Said at each read of the file: the part's own number is as its old release saved it.
+    let told = |said: Value| {
+        let named = |w: &str| w.contains("three-circles") && w.contains("`P`: check which area it uses");
+        assert_eq!(said["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).filter(|w| named(w)).count(), 1, "{said}");
+    };
+    told(run(&mut host, "component.insert_design", json!({"path": path.to_string_lossy()})));
     assert_eq!(host.model.state().bodies.len(), 1);
     assert!((lobe_x(&host, 0) - 3.717).abs() < 1e-3, "placed");
-    run(&mut host, "component.update_links", json!({"force": true}));
+    told(run(&mut host, "component.update_links", json!({"force": true})));
     assert!((lobe_x(&host, 0) - 3.717).abs() < 1e-3, "placed, read again");
 
     // Opened itself, the lobe made in a component of its own, and that copied with its history.
@@ -186,6 +191,48 @@ fn an_older_design_with_its_model_is_judged_by_that() {
     let bounds = solidcraft_kernel::measure(&body.body).unwrap().bbox;
     assert!(bounds.min.x > 100.0, "the lobe on the right of the middle at x = 100: {bounds:?}");
     assert_eq!(open(&fixture("equal-lobe-with-model-0.40.0.sc")).1, ["Lobe"]);
+}
+
+/// A suppressed step and one after the timeline marker have no body to compare, and the design saved again
+/// says nothing more: the open names them, also where the model 0.60.2 saved is compared with the rebuild,
+/// at once or, in a window, beside it, or was at an earlier open. Without that model it names the built one
+/// too. Each wall is [`a_thin_extrude_of_an_area_picked_by_number_stays_on_its_side`]'s, or the one across.
+#[test]
+fn a_step_that_is_not_built_is_named_whatever_model_the_design_has() {
+    let path = fixture("walls-not-built-with-model-0.60.2.sc");
+    let (s, check, opened) = open(&path);
+    assert_eq!((s.model.state().bodies.len(), s.doc.marker), (1, Some(3)));
+    assert!((lobe_x(&s, 0) - 3.6).abs() < 0.01, "{}", lobe_x(&s, 0));
+    assert_eq!(check, ["Wall not built", "Wall after the marker"], "{opened}");
+
+    // Again with the model this build kept at that open, and in a window: with 0.60.2's model taken
+    // (`reuse_import` false: not the one kept here), with the one kept here, and in steps.
+    assert_eq!(open(&path).1, check, "opened again");
+    for (reuse, stepped) in [(false, false), (true, false), (true, true)] {
+        let mut window = crate::session();
+        window.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+        let params = json!({"path": path.to_string_lossy(), "reuse_import": reuse});
+        let opened = if stepped {
+            let mut steps = crate::OpenSteps::start(&params, window.validation()).unwrap().unwrap();
+            while steps.step() {}
+            steps.finish(&mut window).unwrap()
+        } else {
+            window.execute("doc.open", &params).unwrap()
+        };
+        assert!(reuse || window.rechecking(), "0.60.2's model is taken, and the design rebuilt beside the window");
+        let said: Vec<_> = opened["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).filter(|w| w.contains("check which")).collect();
+        assert!(matches!(said[..], [one] if one.starts_with("`Wall not built`, `Wall after the marker`: ")), "{reuse} {stepped}: {opened}");
+    }
+
+    // Its steps alone, as 0.60.2 has them.
+    let dir = tempfile::tempdir().unwrap();
+    let steps = dir.path().join("walls.sc");
+    let mut container = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
+    let text = std::io::read_to_string(container.by_name("document.json").unwrap()).unwrap();
+    std::fs::write(&steps, text).unwrap();
+    assert_eq!(open(&steps).1, ["Wall", "Wall not built", "Wall after the marker"]);
+    let (_dir, again) = saved_again(&s);
+    assert_eq!(open(&again).1, [""; 0]);
 }
 
 /// Such a design says nothing when the picked area has no other of its size to be taken for: here the lens of

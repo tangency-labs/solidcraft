@@ -826,14 +826,18 @@ fn a_whole_turn_revolve_cut_from_a_whole_turn_revolve_body_builds() {
 /// disc's sphere and by cones through its centre, so the union is r³/3 times the solid angle the
 /// two cover: 6178.83 mm³. The design is the owner's (`revolve-360-join-other-axis.sc`, format 36).
 /// Its body is the sector it was saved with again (#19163), the one opposite the sector 0.62.0 and
-/// later took: polar angles 42.47° to 131.33° about `l3`, and the tool's 0 to 48.67° about `l2`.
-/// With the other sector it was 6298.80 mm³.
+/// later took: polar angles 48.67° to 137.53° from the saved end of `l3`, and the tool's 131.33° to
+/// 180° from that of `l2`. With the other sector it was 6298.80 mm³.
 #[test]
 fn a_whole_turn_revolve_joined_to_a_whole_turn_revolve_body_about_another_axis_builds() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/revolve-360-join-other-axis.sc");
     let mut s = crate::session();
     let opened = s.execute("doc.open", &json!({"path": path.to_string_lossy()})).unwrap();
     assert_eq!(opened["errors"], 0, "{opened}");
+    // The body the design was saved with, by its centre: with both sectors the opposite ones the union
+    // would be as large.
+    let centre = solidcraft_kernel::measure(&s.model.state().body("Body1").unwrap().body).unwrap().centroid;
+    assert!((centre.x - 0.27).abs() < 0.01 && (centre.y + 0.242).abs() < 0.01, "{centre:?}");
     let joined = s.execute("solid.revolve", &json!({"angle": "360 deg", "axis": "l2", "operation": "join", "profiles": [2], "sketch": 1}));
     let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
     assert!(joined.is_ok() && errors.is_empty(), "{joined:?} {errors:?}");
@@ -847,9 +851,9 @@ fn a_whole_turn_revolve_joined_to_a_whole_turn_revolve_body_about_another_axis_b
 /// plane about the disc's centre so that the axis it was revolved about (`l3`) is shown on the
 /// tool's (`l2`). The body's record keeps its own frame: the tool's axis and plane are compared
 /// with its seams there, as the join meets it, and the join builds. In the body's frame the two
-/// solids cover the polar angles 0 to 131.33° about `l3`, the angle between `l3` and `l2`:
-/// (2π r³/3)(1 - cos 131.33°) = 6791.86 mm³. With the opposite sector, which 0.62.0 and later took
-/// for the saved one (#19163), it was 137.53°, to `l1`, and 7108.13 mm³.
+/// solids cover the polar angles 48.67° to 180° from the saved end of `l3`, so 131.33° from the
+/// other: (2π r³/3)(1 - cos 131.33°) = 6791.86 mm³. With the opposite sector, which 0.62.0 and later
+/// took for the saved one (#19163), it was 137.53°, and 7108.13 mm³.
 #[test]
 fn a_whole_turn_revolve_joined_to_a_body_placed_onto_its_axis_by_an_offset_builds() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/revolve-360-join-other-axis.sc");
