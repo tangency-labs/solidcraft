@@ -149,6 +149,37 @@ impl JsonSchema for ScaleFactors {
     }
 }
 
+/// Scale's `size`: three lengths, along X, Y and Z, each a [`LengthExpr`], or null for an axis that
+/// keeps its size.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScaleSize(pub [Option<LengthExpr>; 3]);
+
+impl<'de> Deserialize<'de> for ScaleSize {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let Value::Array(given) = Value::deserialize(d)? else {
+            return Err(D::Error::custom("must be three lengths, null for an axis that keeps its size"));
+        };
+        let lengths = given.into_iter().map(|v| Option::<LengthExpr>::deserialize(v).map_err(D::Error::custom)).collect::<Result<Vec<_>, _>>()?;
+        <[Option<LengthExpr>; 3]>::try_from(lengths).map(ScaleSize).map_err(|_| D::Error::custom(whole("`size` must have three values")))
+    }
+}
+
+impl JsonSchema for ScaleSize {
+    fn schema_name() -> Cow<'static, str> {
+        "ScaleSize".into()
+    }
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        let length = generator.subschema_for::<LengthExpr>();
+        json_schema!({
+            "description": "Sizes along X, Y and Z: three lengths, null for an axis that keeps its size.",
+            "type": "array",
+            "items": {"anyOf": [length, {"type": "null"}]},
+            "minItems": 3,
+            "maxItems": 3
+        })
+    }
+}
+
 /// A point in mm: `[x, y, z]` or `{x, y, z}` of finite numbers (read by `params::vec3`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Point3(pub Vec3);
@@ -990,9 +1021,9 @@ keyword_param!(
     /// `solid.rib`'s and `solid.web`'s `direction`.
     RibDirectionParam,
     "direction",
-    &["in_plane", "plane", "normal"],
-    "in_plane or normal",
-    "Which way the wall grows from the curves: in_plane (the default; plane is an alias), across the sketch plane, or normal, along the sketch plane's normal. Matching ignores case."
+    &["in_plane", "plane", "normal", "custom"],
+    "in_plane, normal or custom",
+    "Which way the wall grows: in_plane (the default; plane is an alias), normal to the sketch, or custom along the given growth vector or reference. Matching ignores case."
 );
 keyword_param!(
     /// Operation for a rib or web.
@@ -1104,7 +1135,7 @@ keyword_param!(
     "overflow",
     &["keep_edges", "roll_past"],
     "keep_edges or roll_past",
-    "What a chamfer bigger than a face beside its edge does at that face's far edge: roll_past (the default) cuts on past the edge at the same angle, also into the floor beside a low step; keep_edges runs the chamfer from its distance on the wider face to that far edge, so the edge and the face beyond it stay where they are and the chamfer is flatter or steeper than an equal one. Applies to one straight edge chamfered by equal distances; other chamfers cut past. The edge is kept only at the foot of a step: where the narrow face ends at an outside edge, such as the bottom of a plate, or where both faces beside the edge are narrower than the chamfer, it cuts past without a message. Matching ignores case."
+    "What a chamfer bigger than a face beside its edge does at that face's far edge: roll_past (the default) cuts on past the edge at the same angle, also into the floor beside a low step; keep_edges runs the chamfer from its distance on the wider face to that far edge, so the edge and the face beyond it stay where they are and the chamfer is flatter or steeper than an equal one. Applies to one straight edge chamfered by equal distances; other chamfers cut past. The edge is kept only at the foot of a step: where the narrow face ends at an outside edge, such as the bottom of a plate, where both faces beside the edge are narrower than the chamfer, or where something stands on the step or is cut into it across the line the chamfer starts on, it cuts past with a warning. Matching ignores case."
 );
 keyword_param!(
     /// `solid.fillet`'s `overflow`.
@@ -2071,7 +2102,7 @@ const SAVED_REFS: &[&str] = &[
 ];
 
 /// `{key: point}`, unless it has `type` (then it is a saved reference).
-fn picked_at(key: &str, point: &Schema) -> Value {
+pub(super) fn picked_at(key: &str, point: &Schema) -> Value {
     json!({"type": "object", "properties": {key: point}, "required": [key], "not": {"required": ["type"]}})
 }
 
@@ -2654,7 +2685,7 @@ pub struct FeatureCommon {
 /// theirs, including a missing key.
 pub fn feature_common<'de, D: Deserializer<'de>, T: serde::de::DeserializeOwned>(d: D) -> Result<T, D::Error> {
     let v = Value::deserialize(d)?;
-    serde_path_to_error::deserialize(&v).map_err(|e| D::Error::custom(super::check::located(&e)))
+    super::path_de::deserialize_value(&v).map_err(|e| D::Error::custom(super::check::located(&e)))
 }
 
 /// Deserializes any flattened part of a contract as [`feature_common`] does `FeatureCommon`:

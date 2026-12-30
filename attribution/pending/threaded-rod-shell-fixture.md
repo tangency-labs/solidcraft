@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/threaded-rod-shell-0.69.0.sc` | SolidCraft | made for the test, not from anyone's model: a rod with a modelled M12 thread, a closed shell and a hole in its top, saved with SolidCraft 0.69.0 | MIT OR Apache-2.0 |

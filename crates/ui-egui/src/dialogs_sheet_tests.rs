@@ -759,6 +759,92 @@ fn pocket_export_button_uses_the_picker_and_preserves_depth_layers() {
     }
 }
 
+/// Export Flat Pattern as DXF in a design with two sheet metal bodies (#43406): it starts on the
+/// last one, any other can be chosen, and all of them go to a folder, a file each. A file already
+/// there is kept, and then none is written.
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn dxf_export_offers_each_sheet_body_and_all_of_them() {
+    for mode in [crate::ui_kit::LayoutMode::Floating, crate::ui_kit::LayoutMode::Docked] {
+        let mut h = crate::scenario::Harness::new();
+        h.call("ui.set", json!({"layout": mode}));
+        h.app.session.doc_mut().name = "Box 1/2".into();
+        let sheet = |h: &mut crate::scenario::Harness, name: &str, x: f64| {
+            for (command, params) in [
+                ("sketch.create", json!({"plane": "XY", "name": name})),
+                ("sketch.rectangle.two_point", json!({"p0": [x, 0], "p1": [x + 50.0, 40]})),
+                ("sketch.finish", json!({})),
+                ("sheet.flange", json!({"sketch": name, "body_name": name})),
+            ] {
+                h.app.run(command, params).unwrap();
+            }
+        };
+        let choice = |h: &crate::scenario::Harness| match h.app.dialog.as_ref().map(|d| &d.kind) {
+            Some(Kind::Sheet(Sm::ExportDxf { body, every, .. })) => (body.clone(), *every),
+            _ => panic!("the export window is open"),
+        };
+        let choose = |h: &mut crate::scenario::Harness, name: &str, all: bool| {
+            if let Some(Kind::Sheet(Sm::ExportDxf { body, every, .. })) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+                *body = name.to_string();
+                *every = all;
+            }
+            h.frames(2);
+        };
+        let folder = h.dir.clone();
+        let answer = folder.to_string_lossy().into_owned();
+        h.app.services.pick_folder = Some(Box::new(move |_| Box::pin(std::future::ready(Some(answer.clone())))));
+
+        // One sheet metal body: nothing to choose, whatever was asked.
+        sheet(&mut h, "Lid", 0.0);
+        assert!(start_export(&mut h.app, "sheet.export_dxf"));
+        h.frames(2);
+        choose(&mut h, "Lid", true);
+        assert_eq!(choice(&h), ("Lid".to_string(), false));
+        crate::dialogs::cancel(&mut h.app);
+
+        sheet(&mut h, "Side Wall", 100.0);
+        assert!(start_export(&mut h.app, "sheet.export_dxf"));
+        h.frames(2);
+        assert_eq!(choice(&h), ("Side Wall".to_string(), false), "it starts on the last body, as before");
+        choose(&mut h, "Lid", false);
+        assert_eq!(choice(&h), ("Lid".to_string(), false));
+        // A body that is gone gives way to the last one.
+        choose(&mut h, "Gone", false);
+        assert_eq!(choice(&h), ("Side Wall".to_string(), false));
+
+        // Every body, but one file is there already: it stays, and the other isn't written.
+        let (lid, wall) = (folder.join("Box 1_2-Lid.dxf"), folder.join("Box 1_2-Side Wall.dxf"));
+        std::fs::write(&wall, "mine").unwrap();
+        let undo = h.app.session.undo.len();
+        choose(&mut h, "Lid", true);
+        assert_eq!(choice(&h), ("Lid".to_string(), true));
+        let export = |h: &mut crate::scenario::Harness| {
+            export_every_flat(&mut h.app, DxfExportOptions { units: 1, ..DxfExportOptions::default() });
+            h.frames(2);
+        };
+        export(&mut h);
+        assert!(!lid.exists());
+        assert_eq!(std::fs::read_to_string(&wall).unwrap(), "mine");
+        let said = h.app.status.clone().unwrap();
+        assert!(said.2 && said.0.contains("Box 1_2-Side Wall.dxf"), "{}", said.0);
+
+        std::fs::remove_file(&wall).unwrap();
+        export(&mut h);
+        for (path, body) in [(&lid, "Lid"), (&wall, "Side Wall")] {
+            let one = h.app.session.execute("sheet.export_dxf", &json!({"body": body, "units": "inches"})).unwrap();
+            assert_eq!(Some(std::fs::read_to_string(path).unwrap().as_str()), one["dxf"].as_str(), "{body}");
+        }
+        let said = h.app.status.clone().unwrap();
+        assert!(!said.2 && said.0.starts_with('2'), "{}", said.0);
+        assert_eq!(h.app.session.undo.len(), undo, "export does not alter the design");
+
+        // Where no folder can be picked, only single bodies are offered.
+        h.app.services.pick_folder = None;
+        choose(&mut h, "Lid", true);
+        assert!(!choice(&h).1);
+    }
+}
+
 #[test]
 #[cfg(not(target_arch = "wasm32"))]
 fn bend_table_picker_writes_the_current_body() {
@@ -2259,8 +2345,8 @@ fn flat_app(preset: &str, mode: crate::ui_kit::LayoutMode) -> SolveApp {
     app.start("sheet.flat_pattern");
     let Some(Kind::Sheet(Sm::FlatPattern { data, .. })) = app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("flat dialog") };
     *data = Some(Ok(flat));
-    app.preferences.nav = preset.into();
-    app.preferences.zoom_to_cursor = true;
+    app.preferences.navigation.nav = preset.into();
+    app.preferences.navigation.zoom_to_cursor = true;
     app
 }
 
@@ -2303,8 +2389,8 @@ fn flat_pattern_pans_and_zooms_like_the_design_viewport() {
                 let mut design = flat_app(preset, mode);
                 design.dialog = None;
                 for app in [&mut flat, &mut design] {
-                    app.preferences.zoom_reverse = reverse;
-                    app.preferences.zoom_to_cursor = to_cursor;
+                    app.preferences.navigation.zoom_reverse = reverse;
+                    app.preferences.navigation.zoom_to_cursor = to_cursor;
                 }
                 let (mut ft, mut dt) = (0.0, 0.0);
                 frame(&mut flat, &flat_ctx, &mut ft, none, vec![]);
@@ -2935,6 +3021,21 @@ fn an_edge_flange_can_be_split_into_segments() {
         "{:?}",
         c[0].1
     );
+    // Fractions typed with a decimal comma are the same stretches (#1347), and splitting or
+    // removing one reads them too instead of falling back to equal stretches.
+    let mut typed = d.clone();
+    if let Kind::Sheet(Sm::Flange { segments, .. }) = &mut typed.kind {
+        let list = &mut segments[0].1;
+        (list[0].to, list[1].from) = ("0,25".into(), "0,25".into());
+        list.iter_mut().for_each(|row| row.equal = false);
+        let mut split = list.clone();
+        split[1].to = "0,75".into();
+        add_segment(&mut split);
+        assert_eq!((split[1].to.as_str(), split[2].to.as_str()), ("0.5", "0.75"));
+    }
+    let comma = apply_commands(&app, &typed).unwrap();
+    let ends = |i: usize| (&comma[0].1["edges"][0]["segments"][i]["from"], &comma[0].1["edges"][0]["segments"][i]["to"]);
+    assert_eq!((ends(0), ends(1)), ((&json!(0.0), &json!(0.25)), (&json!(0.25), &json!(1.0))));
     run_all(&mut app, c);
     let bends = app.session.execute("sheet.flat_pattern", &json!({})).unwrap()["bends"].clone();
     assert_eq!(bends.as_array().map(Vec::len), Some(2), "{bends}");
@@ -4101,6 +4202,42 @@ fn flange_dialog_passes_picked_body_when_multiple_sheets_share_an_edge() {
         3,
         "flange picked on the translated second occurrence must transform into ChildSheet's definition frame"
     );
+}
+
+/// #24409: a line on two sheets that lie on each other bends the one whose face is picked as the
+/// side that stays. With no face picked, OK is refused and says to pick it.
+#[test]
+fn fold_and_jog_dialogs_bend_the_sheet_whose_face_is_picked() {
+    for (id, row) in [("sheet.fold", "Fixed Face"), ("sheet.jog", "Stationary Side")] {
+        let mut app = SolveApp::new(Session::default(), Services::default());
+        app.home.open = false;
+        app.run("sheet.manage_rules", json!({"name": "Two", "thickness": 2, "bend_radius": 2, "active": true})).unwrap();
+        for (body, z) in [("Lower", 0), ("Upper", 2)] {
+            app.run("sketch.create", json!({"plane": "XY", "offset": z, "name": format!("{body}Sk")})).unwrap();
+            app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]})).unwrap();
+            app.run("sketch.finish", json!({})).unwrap();
+            app.run("sheet.flange", json!({"type": "base", "sketch": format!("{body}Sk"), "body_name": body})).unwrap();
+        }
+        app.run("sketch.create", json!({"plane": "XY", "offset": 2, "name": "LineSk"})).unwrap();
+        app.run("sketch.line", json!({"points": [[40, 0], [40, 60]], "ids": ["bend"]})).unwrap();
+        app.run("sketch.finish", json!({})).unwrap();
+        let sketch = app.session.doc.find_feature("LineSk").unwrap().id;
+        app.start(id);
+        app.dialog.as_mut().unwrap().inputs[0].items.push(Sel::SketchCurve { id: "bend".into(), sketch: Some(sketch) });
+        let cmds = apply_commands(&app, app.dialog.as_ref().unwrap()).unwrap();
+        assert_eq!(cmds[0].1.get("body"), None, "{id}: {}", cmds[0].1);
+        let refused = app.session.execute(id, &cmds[0].1).unwrap_err().to_string();
+        assert!(refused.contains("Lower and Upper") && refused.contains(&format!("pick the {row}")), "{id}: {refused}");
+
+        app.dialog.as_mut().unwrap().inputs[1].items.push(Sel::Face { body: "Upper".into(), index: 0, point: Vec3::new(20.0, 30.0, 4.0) });
+        let cmds = apply_commands(&app, app.dialog.as_ref().unwrap()).unwrap();
+        assert_eq!(cmds[0].1["body"], "Upper", "{id}: {}", cmds[0].1);
+        run_all(&mut app, cmds);
+        let st = app.session.model.state();
+        let panels = |body: &str| st.surface_sheets.iter().find(|sh| sh.body == body).unwrap().sheet.panels.len();
+        assert_eq!(panels("Lower"), 1, "{id}");
+        assert!(panels("Upper") > 1, "{id}");
+    }
 }
 
 /// A stretch's relief describes the junction at its own far end, so splitting the stretch in two

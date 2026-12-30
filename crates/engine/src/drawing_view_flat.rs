@@ -14,7 +14,7 @@ use serde_json::Value;
 use solidcraft_doc::drawing::view::{FlatOf, QuarterTurn, turn_sin_cos};
 use solidcraft_geom::Aabb2;
 use solidcraft_geom::drawing_view::ViewFrame;
-use solidcraft_geom::paper::line::{LineGroup, LineKind};
+use solidcraft_geom::paper::line::{LineGroup, Pen, Pens};
 use solidcraft_geom::paper::text::Font;
 use solidcraft_geom::paper::{Dashes, Group, Item, ObjectKind};
 use solidcraft_geom::prelude::*;
@@ -228,23 +228,32 @@ fn pocket_loops(pocket: &Value, cut_outs: &[Vec<Seg2>], turn: &Turn) -> Option<V
 /// `flat` through `frame` as the paper scene group of the view `object`, in line `group`: each loop one
 /// closed visible stroke, a hidden pocket's narrow and dashed, then each bend line one narrow dashed
 /// stroke, a long dash at its middle, then its other lines ([`marks`]).
-pub fn flat_group(flat: &Flat, frame: &ViewFrame, object: u64, group: LineGroup) -> Group {
-    let pockets = flat.pockets.iter().map(|(segs, hidden)| (segs, if *hidden { LineKind::Hidden } else { LineKind::Visible }));
-    let loops = flat.loops.iter().map(|segs| (segs, LineKind::Visible)).chain(pockets).filter_map(|(segs, kind)| {
+pub fn flat_group(flat: &Flat, frame: &ViewFrame, object: u64, pens: impl Into<Pens>) -> Group {
+    let pens = pens.into();
+    let group = pens.group;
+    let bend_mm = pens.width_mm(Pen::Centre);
+    let pockets = flat.pockets.iter().map(|(segs, hidden)| (segs, if *hidden { Pen::Hidden } else { Pen::Visible }));
+    let loops = flat.loops.iter().map(|segs| (segs, Pen::Visible)).chain(pockets).filter_map(|(segs, pen)| {
         let path: Vec<Seg2> = segs.iter().map(|seg| frame.seg_to_paper(seg)).filter_map(drawable).collect();
-        let pattern = kind.dashes_mm(group).map(|d| Dashes { lengths_mm: d.to_vec(), phase_mm: 0.0 });
-        (!path.is_empty()).then_some(Item::Stroke { path, closed: true, width_mm: kind.width_mm(group), pattern })
+        let pattern = pen.kind().dashes_mm(group).map(|d| Dashes { lengths_mm: d.to_vec(), phase_mm: 0.0 });
+        (!path.is_empty()).then_some(Item::Stroke { path, closed: true, width_mm: pens.width_mm(pen), pattern })
     });
     let map = frame.paper_map();
     let bends = flat.bends.iter().filter_map(|&(a, b, up, _)| {
         let path = vec![drawable(Seg2::Line { a: map.apply(a), b: map.apply(b) })?];
         let pattern = Some(chain_line(bend_dots(up), group, path.iter().map(Seg2::length).sum()));
-        Some(Item::Stroke { path, closed: false, width_mm: LineKind::Thin.width_mm(group), pattern })
+        Some(Item::Stroke { path, closed: false, width_mm: bend_mm, pattern })
     });
     let marks = flat.marks.iter().filter_map(|mark| {
         let path: Vec<Seg2> = mark.path.iter().map(|seg| frame.seg_to_paper(seg)).filter_map(drawable).collect();
         let pattern = mark.kind.dashes_mm(group).map(|lengths| Dashes { lengths_mm: lengths.to_vec(), phase_mm: 0.0 });
-        (!path.is_empty()).then_some(Item::Stroke { path, closed: mark.closed, width_mm: mark.kind.width_mm(group), pattern })
+        // A roll's lines are set with the bend lines (one line weight), and stay solid.
+        let width_mm = match mark.kind {
+            LineKind::Visible => pens.width_mm(Pen::Visible),
+            LineKind::Hidden => pens.width_mm(Pen::Hidden),
+            _ => bend_mm,
+        };
+        (!path.is_empty()).then_some(Item::Stroke { path, closed: mark.closed, width_mm, pattern })
     });
     Group { object, kind: ObjectKind::View, items: loops.chain(bends).chain(marks).collect() }
 }
@@ -302,9 +311,9 @@ pub(crate) fn holes_left_out(holes: usize) -> String {
 /// `holes`, each its centre and radius in the flat ([`crate::cmd::flat_perforation`]), as visible
 /// circles of `of`'s flat pattern view through `frame`, drawn as a round cut-out is: turned as
 /// `of` is, then by the view's `rotation`.
-pub(crate) fn hole_items(holes: &[(Vec2, f64)], of: &FlatOf, rotation: f64, frame: &ViewFrame, group: LineGroup) -> Vec<Item> {
+pub(crate) fn hole_items(holes: &[(Vec2, f64)], of: &FlatOf, rotation: f64, frame: &ViewFrame, pens: impl Into<Pens>) -> Vec<Item> {
     let turn = Turn::new(of.turn, rotation);
-    let width_mm = LineKind::Visible.width_mm(group);
+    let width_mm = pens.into().width_mm(Pen::Visible);
     let circle = |&(center, radius): &(Vec2, f64)| {
         let path = circle_segs(turn.apply(center), radius, &turn).iter().map(|seg| frame.seg_to_paper(seg)).collect();
         Item::Stroke { path, closed: true, width_mm, pattern: None }

@@ -118,6 +118,20 @@ fn headless_catalogue_atomic_batch_failure_keeps_presets_and_layout_and_session_
     assert!(app_session().run_script(&json!({"commands":[{"command":"layout.get"}]})).is_err());
 }
 
+/// A headless server holds work while its design has changes not saved, and not before or after:
+/// quitting the app may ask it to stop only when it holds none (solidcraft_io::at_work).
+#[test]
+fn a_headless_server_holds_work_while_its_design_is_not_saved() {
+    use crate::Backend;
+    let dir = tempfile::tempdir_in(solidcraft_engine::io::vfs::temp_dir()).unwrap();
+    let mut h = Headless::new(solidcraft_engine_app::session());
+    assert!(!h.holds_work(), "a new design holds nothing");
+    h.call("engine.execute", json!({"command": "parameters.add", "params": {"name": "width", "expression": "12 mm"}})).unwrap();
+    assert!(h.holds_work(), "a change not saved");
+    h.call("engine.execute", json!({"command": "file.save", "params": {"path": dir.path().join("Plate.sc")}})).unwrap();
+    assert!(!h.holds_work(), "saved");
+}
+
 /// A headless server's own design, named in `document` by its file's path, is found whichever way
 /// the path is spelled for that file: with `.` in it, and on Windows with `/` for `\` or in other
 /// letter case, as the desktop app finds an open tab by path.
@@ -873,6 +887,29 @@ fn skill_reference_falls_back_to_skill_md_when_reference_md_is_absent() {
 }
 
 #[test]
+fn skill_reference_default_file_resolves_for_every_skill() {
+    let mut s = server();
+    let r = call(&mut s, 1, "tools/list", json!({}));
+    let t = r["result"]["tools"].as_array().unwrap().iter().find(|t| t["name"] == "skill_reference").expect("skill_reference tool");
+    // A client may fill in the schema's default `file` as well as leave it out; both must resolve.
+    let advertised = t["inputSchema"]["properties"]["file"].get("default").cloned();
+    let refused = raw_tool(&mut s, "skill_reference", json!({"skill": "unknown"}));
+    let text = refused["result"]["content"][0]["text"].as_str().unwrap();
+    let skills: Vec<&str> = text.split("Available skills: ").nth(1).expect("list of available skills").split(", ").collect();
+    assert!(skills.len() >= 6, "{skills:?}");
+    for skill in skills {
+        let mut args = json!({"skill": skill});
+        if let Some(file) = &advertised {
+            args["file"] = file.clone();
+        }
+        let r = raw_tool(&mut s, "skill_reference", args);
+        assert!(r.get("error").is_none(), "{skill}: {r}");
+        assert_ne!(r["result"]["isError"], json!(true), "{skill}: {r}");
+        assert!(!r["result"]["content"][0]["text"].as_str().unwrap_or("").is_empty(), "{skill}: {r}");
+    }
+}
+
+#[test]
 fn skill_reference_refuses_unknown_names_and_paths_with_available_choices() {
     let mut s = server();
     let skills = [
@@ -917,7 +954,8 @@ fn skill_reference_is_advertised_as_read_only() {
     assert_eq!(t["annotations"]["destructiveHint"], false);
     assert_eq!(t["annotations"]["openWorldHint"], false);
     assert_eq!(t["inputSchema"]["required"], json!(["skill"]));
-    assert_eq!(t["inputSchema"]["properties"]["file"]["default"], "reference.md");
+    // The default file differs per skill, so the schema names none: a client that fills in schema defaults would ask for a file some skills lack.
+    assert!(t["inputSchema"]["properties"]["file"].get("default").is_none(), "{}", t["inputSchema"]["properties"]["file"]);
     // The description names every skill the tool serves, so an agent that trusts it finds them all (#19633).
     let description = t["description"].as_str().unwrap();
     let refused = raw_tool(&mut s, "skill_reference", json!({"skill": "unknown"}));
@@ -1004,6 +1042,38 @@ fn export_tool_lays_bodies_on_their_print_faces() {
     // file.export refuses it for a format that isn't printed.
     let r = raw_tool(&mut s, "export", json!({"path": at("part.step"), "lay_on_print_faces": true}));
     assert_eq!(r["result"]["isError"], json!(true), "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `export` passes `sketch_curves` and `sketch_curves_only` to `file.export`, called directly and
+/// as a batch step (#40200).
+#[test]
+fn export_tool_writes_the_curves_of_sketches() {
+    let mut s = server();
+    tool(&mut s, "execute", json!({"command": "solid.box", "params": {"length": 20, "width": 10, "height": 5, "body_name": "Block"}}));
+    tool(&mut s, "execute", json!({"command": "sketch.create3d", "params": {"name": "Rim line"}}));
+    tool(&mut s, "execute", json!({"command": "sketch.line3d", "params": {"points": [[0, 0, 0], [30, 0, 5]]}}));
+    tool(&mut s, "execute", json!({"command": "sketch.finish", "params": {}}));
+    let dir = std::env::temp_dir().join(format!("solidcraft-mcp-sketch-curves-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let at = |name: &str| dir.join(name).to_string_lossy().to_string();
+    // Whether a file has the solid, and whether it has the sketch.
+    let holds = |name: &str| {
+        let text = std::fs::read_to_string(dir.join(name)).unwrap();
+        (text.contains("MANIFOLD_SOLID_BREP("), text.contains("GEOMETRIC_CURVE_SET('Rim line'"))
+    };
+    tool(&mut s, "export", json!({"path": at("plain.step")}));
+    assert_eq!(holds("plain.step"), (true, false));
+    tool(&mut s, "export", json!({"path": at("both.step"), "sketch_curves": true}));
+    assert_eq!(holds("both.step"), (true, true));
+    // One sketch needs no list, as in `file.export`.
+    tool(&mut s, "export", json!({"path": at("named.step"), "sketch_curves": "Rim line"}));
+    assert_eq!(holds("named.step"), (true, true));
+    let alone = json!({"path": at("alone.step"), "sketch_curves": ["Rim line"], "sketch_curves_only": true});
+    let r = tool(&mut s, "batch", json!({"commands": [{"command": "export", "params": alone}]}));
+    assert_eq!(r["completed"], 1, "{r}");
+    assert_eq!(holds("alone.step"), (false, true));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1205,7 +1275,9 @@ fn measure_summary_keeps_only_the_check_fields() {
     let m = tool(&mut s, "measure", json!({"summary": true}));
     let keys = |v: &Value| -> Vec<String> { v.as_object().unwrap().keys().cloned().collect() };
     assert_eq!(keys(&m), ["bodies", "body_count", "total"], "{m}");
-    assert_eq!(keys(&m["total"]), ["volume_mm3"], "{m}");
+    assert_eq!(keys(&m["total"]), ["bbox", "volume_mm3"], "{m}");
+    assert_eq!(m["total"]["bbox"], full["total"]["bbox"], "{m}");
+    assert_eq!(m["total"]["bbox"], full["bodies"][0]["bbox"], "{m}");
     assert_eq!(m["body_count"], 1, "{m}");
     let b = &m["bodies"][0];
     assert_eq!(keys(b), ["bbox", "closed", "faces", "name", "volume_mm3"], "{m}");
@@ -1775,6 +1847,10 @@ impl crate::backend::Backend for Answers {
         self.calls.push((method.to_string(), params.clone()));
         (self.answer)(method, &params)
     }
+    /// It answers every call, without saying the revisions, as an app before them does.
+    fn last_revisions(&self) -> crate::backend::Revisions {
+        crate::backend::Revisions::Unsaid
+    }
     fn has_ui(&self) -> bool {
         true
     }
@@ -2297,6 +2373,150 @@ fn a_checkpoint_taken_by_a_batch_step_outlives_the_batch() {
     let gone = raw_tool(&mut s, "execute", json!({"command": "edit.restore_checkpoint", "params": {"checkpoint": id}}));
     assert_eq!(gone["result"]["isError"], true, "{gone}");
     assert!(rel(volume(&mut s), 1000.0) < 1e-9);
+}
+
+/// #40374: what `batch`, `run_script` and `check_parameters` go back to takes none of the 16 places
+/// for checkpoints: the caller's 16 are all there afterwards, and a batch with 16 checkpoint steps
+/// still goes back to its start.
+#[test]
+fn a_tool_s_own_checkpoint_takes_no_place_of_the_callers() {
+    let mut s = server();
+    tool(&mut s, "set_parameter", json!({"name": "width", "value": "10 mm"}));
+    let block =
+        |x: i32| json!({"command": "solid.box", "params": {"length": "width", "width": 10, "height": 10, "corner": [x, 0, 0], "operation": "new"}});
+    tool(&mut s, "batch", json!({"commands": [block(0)]}));
+    let kept: Vec<Value> =
+        (0..16).map(|_| tool(&mut s, "call_command", json!({"id": "edit.checkpoint", "params": {}}))["checkpoint"].clone()).collect();
+    tool(&mut s, "batch", json!({"commands": [block(20)]}));
+    tool(&mut s, "batch", json!({"commands": [block(40)], "dry_run": true}));
+    tool(&mut s, "check_parameters", json!({"set": {"width": 12}}));
+    tool(&mut s, "run_script", json!({"source": "solid.box({length: 5, width: 5, height: 5, corner: [60, 0, 0], operation: \"new\"});"}));
+    for id in &kept {
+        let back = tool(&mut s, "execute", json!({"command": "edit.restore_checkpoint", "params": {"checkpoint": id, "keep": true}}));
+        assert_eq!(back["restored"], true, "checkpoint {id}: {back}");
+    }
+    assert!(rel(volume(&mut s), 1000.0) < 1e-9);
+
+    // 16 checkpoint steps, ordinary or internal.
+    for params in [json!({}), json!({"internal": true})] {
+        let mut steps = vec![block(20)];
+        steps.extend((0..16).map(|_| json!({"command": "edit.checkpoint", "params": params})));
+        steps.push(json!({"command": "solid.extrude", "params": {"distance": "bogus +"}}));
+        let r = raw_tool(&mut s, "batch", json!({"commands": steps}));
+        let body: Value = serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(body["failed"]["index"], 17, "{params}: {body}");
+        assert_eq!(body["rolled_back"], true, "{params}: {body}");
+        assert!(rel(volume(&mut s), 1000.0) < 1e-9, "{params}");
+    }
+}
+
+/// #40374: an app takes a dry run's own checkpoint held, which no step pushes out. One from before that
+/// passes over the key and keeps it among the internal ones: with 15 steps that take one, which with
+/// Conjure's would be too many, it is asked for an ordinary one, as before.
+#[test]
+fn a_dry_run_in_an_app_is_not_pushed_out_by_its_steps_internal_checkpoints() {
+    solidcraft_engine_app::install();
+    let held = json!({"command": "edit.checkpoint", "params": {"internal": true, "held": true}});
+    let ordinary = json!({"command": "edit.checkpoint", "params": {}});
+    let dropped = json!({"command": "edit.restore_checkpoint", "params": {"checkpoint": 7, "forget": true}});
+    for (knows_held, count, first) in
+        [(true, 40, vec![held.clone()]), (false, 14, vec![held.clone()]), (false, 15, vec![held.clone(), dropped, ordinary])]
+    {
+        let mut app = Answers {
+            calls: Vec::new(),
+            answer: Box::new(move |method, p| match (method, p["command"].as_str()) {
+                ("engine.execute", Some("edit.checkpoint")) if knows_held => Ok(json!({"checkpoint": 7, "held": true})),
+                ("engine.execute", Some("edit.checkpoint")) => Ok(json!({"checkpoint": 7})),
+                ("engine.batch", _) => Ok(json!({"completed": 1, "results": [{}], "undone": 0})),
+                _ => Ok(json!({})),
+            }),
+        };
+        let steps: Vec<Value> = (0..count).map(|_| json!({"command": "edit.checkpoint", "params": {"internal": true}})).collect();
+        crate::tools::call_tool(&mut app, "batch", &json!({"dry_run": true, "commands": steps}));
+        let checkpoints: Vec<Value> = app.calls.iter().take(first.len()).map(|(_, p)| p.clone()).collect();
+        assert_eq!(checkpoints, first, "{count} steps, knows held: {knows_held}");
+        let own = app.calls.iter().filter(|(_, p)| p["command"] == "edit.checkpoint").count();
+        assert_eq!(own, first.iter().filter(|p| p["command"] == "edit.checkpoint").count(), "{count} steps, knows held: {knows_held}");
+    }
+}
+
+/// #40374: an app that checks parameters strictly refuses the keys it does not know: one without held
+/// checkpoints is asked for an internal one, one without those either for an ordinary one, as before.
+#[test]
+fn an_app_without_internal_checkpoints_is_asked_for_an_ordinary_one() {
+    solidcraft_engine_app::install();
+    for (unknown, asked) in [(vec!["held"], json!({"internal": true})), (vec!["held", "internal"], json!({}))] {
+        let mut old = Answers {
+            calls: Vec::new(),
+            answer: Box::new(move |method, p| match (method, p["command"].as_str()) {
+                ("engine.execute", Some("edit.checkpoint")) => match unknown.iter().find(|key| p["params"].get(**key).is_some()) {
+                    Some(key) => Err(format!("invalid parameters for `edit.checkpoint`: unknown key `{key}`")),
+                    None => Ok(json!({"checkpoint": 7})),
+                },
+                ("engine.batch", _) => Ok(json!({"completed": 1, "results": [{"feature": 1}], "undone": 0})),
+                _ => Ok(json!({})),
+            }),
+        };
+        let r = crate::tools::call_tool(&mut old, "batch", &json!({"dry_run": true, "commands": [{"command": "solid.box"}]}));
+        assert_ne!(r["isError"], true, "{r}");
+        let taken: Vec<&Value> = old.calls.iter().filter(|(_, p)| p["command"] == "edit.checkpoint").map(|(_, p)| &p["params"]).collect();
+        assert_eq!(taken.last().copied(), Some(&asked));
+        assert_eq!(old.calls.last().unwrap().1, json!({"command": "edit.restore_checkpoint", "params": {"checkpoint": 7}}));
+    }
+}
+
+/// #40374: a batch sent to an app step by step, in Conjure mode: the checkpoints its steps take push
+/// out neither the batch's own nor the one Conjure goes back to when the result is invalid, and
+/// neither of those pushes out the caller's 16 internal ones.
+#[test]
+fn conjure_goes_back_from_a_batch_that_takes_internal_checkpoints_in_an_app() {
+    use crate::Backend;
+    use std::sync::Mutex;
+    solidcraft_engine_app::install();
+    let app = Mutex::new(Headless::new(app_session()));
+    let (addr, _seen) = scripted_app(move |request| {
+        let (method, params) = (request["method"].as_str().unwrap_or(""), request["params"].clone());
+        let mut h = app.lock().unwrap();
+        let res = match method {
+            "document.revision" => h.call("engine.execute", json!({"command": "document.revision", "params": {}})),
+            _ => h.call(method, params),
+        };
+        match res {
+            Ok(result) => json!({"ok": true, "result": result}),
+            Err(error) => json!({"ok": false, "error": error}),
+        }
+    });
+    let remote = crate::Remote::connect_with_token(&addr, Some("0123456789abcdef0123456789abcdef")).unwrap();
+    let mut s =
+        Server::new(Box::new(remote)).with_options(crate::Options { core_tools: true, conjure: true, conjure_text_only: true, ..Default::default() });
+    let _ = call(&mut s, 1, "tools/list", json!({}));
+    let _ = tool(&mut s, "call_command", json!({"id": "parameters.add", "params": {"name": "hdepth", "expression": "8 mm"}}));
+    let _ = tool(&mut s, "call_command", json!({"id": "solid.box", "params": {"length": 40, "width": 30, "height": 10}}));
+    let _ = tool(&mut s, "call_command", json!({"id": "solid.hole", "params": {"position": [20, 15, 10], "diameter": 6, "depth": "hdepth"}}));
+    let whole = tool(&mut s, "measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+
+    let internal = json!({"command": "edit.checkpoint", "params": {"internal": true}});
+    let kept: Vec<Value> = (0..16).map(|_| tool(&mut s, "execute", internal.clone())["checkpoint"].clone()).collect();
+    // A batch that leaves the design valid, taking none itself.
+    let _ = tool(
+        &mut s,
+        "batch",
+        json!({"delta": true, "commands": [{"command": "parameters.change", "params": {"name": "hdepth", "expression": "7 mm"}}]}),
+    );
+    for id in &kept {
+        let r = raw_tool(&mut s, "execute", json!({"command": "edit.restore_checkpoint", "params": {"checkpoint": id, "keep": true}}));
+        assert_ne!(r["result"]["isError"], true, "internal checkpoint {id}: {r}");
+    }
+
+    // 15 internal checkpoints, then a depth of 0, which breaks the hole.
+    let mut steps = vec![internal; 15];
+    steps.push(json!({"command": "parameters.change", "params": {"name": "hdepth", "expression": "0 mm"}}));
+    let r = raw_tool(&mut s, "batch", json!({"delta": true, "commands": steps}));
+    assert_eq!(r["result"]["isError"], true, "{r}");
+    let body: Value = serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(body["rolled_back"], true, "{body}");
+    let after = tool(&mut s, "measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    assert!((after - whole).abs() < 1e-3, "{after} for {whole}");
 }
 
 /// #5853: a misspelled command, however late in the batch, refuses the batch before its first
@@ -3336,6 +3556,99 @@ fn save_overwrite_replaces_a_design_file_changed_on_disk() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #43621: with the folders an agent gets by default it still discards recovery copies, and a batch
+/// that is taken back keeps the one it recovered.
+#[test]
+fn an_agent_discards_recovery_copies_with_its_default_folders() {
+    let recovery = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-mcp-recovery-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&recovery);
+    std::fs::create_dir_all(&recovery).unwrap();
+    let copy = || {
+        let mut lost = app_session();
+        lost.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        let mut saver = solidcraft_engine::recovery::Autosaver::new(&recovery, std::time::Duration::ZERO).unwrap();
+        assert!(saver.save(&lost).unwrap());
+        drop(saver);
+        solidcraft_engine::recovery::orphans(&recovery).pop().unwrap().id
+    };
+    let left = || solidcraft_engine::recovery::orphans(&recovery).len();
+    let mut s = Server::new(Box::new(Headless::new(app_session()))).with_path_scope(Some(crate::agent_scope_with(Some(recovery.clone()), [])));
+    let id = copy();
+    let recover = json!({"command": "doc.recover", "params": {"dir": recovery, "id": id, "discard": true}});
+    let bad = json!({"command": "solid.extrude", "params": {"sketch": "none", "distance": 1}});
+    let failed = raw_tool(&mut s, "batch", json!({"commands": [recover, bad]}));
+    assert_eq!((&failed["result"]["isError"], left()), (&json!(true), 1), "{failed}");
+    tool(&mut s, "batch", json!({"commands": [recover]}));
+    assert_eq!(left(), 0);
+    let id = copy();
+    tool(&mut s, "execute", json!({"command": "doc.recovery_discard", "params": {"dir": recovery, "id": id}}));
+    assert_eq!(left(), 0);
+    let _ = std::fs::remove_dir_all(&recovery);
+}
+
+/// #40683: on Windows no file could be saved in the scratch folder while the server held it open,
+/// so every screenshot without a `path` failed. Each picture has a folder of its own inside it,
+/// which goes with the picture.
+#[test]
+fn a_scratch_picture_can_be_saved_and_leaves_nothing_behind() {
+    use solidcraft_engine::io::vfs;
+    let picture = crate::ScratchPicture::new("test-picture").unwrap();
+    let path = std::path::PathBuf::from(picture.path());
+    let folder = path.parent().unwrap().to_path_buf();
+    assert_eq!(folder.parent(), crate::scratch_dir().as_deref());
+    // As an agent's screenshot does it: within the server's folders, a second one over the first.
+    vfs::scoped(Some(crate::agent_scope([])), || {
+        for bytes in [&b"first"[..], b"second"] {
+            vfs::write(picture.path(), bytes).unwrap();
+            assert_eq!(vfs::read(picture.path(), 100).unwrap(), bytes);
+        }
+        drop(picture);
+    });
+    assert!(!folder.exists(), "{}", folder.display());
+}
+
+/// A picture the app is still drawing when its call returns keeps its folder: the app saves it
+/// there when it finishes, and `pending` gives that result (#40683). It goes with the next picture
+/// that succeeds; one whose call failed for good goes at once.
+#[test]
+fn a_picture_still_being_drawn_keeps_its_folder_until_a_later_one_succeeds() {
+    solidcraft_engine_app::install();
+    use crate::backend::STILL_RUNNING;
+    use solidcraft_engine::io::vfs;
+    let app = |answer: fn(&str) -> Result<Value, String>| Answers {
+        calls: Vec::new(),
+        answer: Box::new(move |method, p| match method {
+            "ui.render" => answer(p["path"].as_str().unwrap()),
+            "engine.execute" => answer(p["params"]["overlay"].as_str().unwrap()),
+            _ => Ok(json!({})),
+        }),
+    };
+    let path = |b: &Answers| {
+        let (_, p) = b.calls.last().unwrap();
+        p["path"].as_str().or(p["params"]["overlay"].as_str()).unwrap().to_string()
+    };
+    let shot = ("screenshot", json!({"source": "model"}));
+    let compared = ("compare_picture", json!({"reference": "target.png"}));
+    let mut late = Vec::new();
+    for (tool, args) in [&shot, &compared] {
+        let mut b = app(|_| Err(format!("{STILL_RUNNING} it is still running in the app")));
+        assert_eq!(crate::call_tool(&mut b, tool, args)["isError"], true, "{tool}");
+        vfs::write(&path(&b), b"late").unwrap_or_else(|e| panic!("{tool}: {e}"));
+        late.push(path(&b));
+
+        let mut b = app(|_| Err("render failed: no".into()));
+        assert_eq!(crate::call_tool(&mut b, tool, args)["isError"], true, "{tool}");
+        assert!(!std::path::Path::new(&path(&b)).parent().unwrap().exists(), "{tool}");
+        assert!(late.iter().all(|p| vfs::is_file(p)), "{tool}: {late:?}");
+    }
+    let mut b = app(|path| vfs::write(path, b"picture").map(|()| json!({})).map_err(|e| e.to_string()));
+    let r = crate::call_tool(&mut b, shot.0, &shot.1);
+    assert_ne!(r["isError"], true, "{r}");
+    for p in late.iter().chain([&path(&b)]) {
+        assert!(!std::path::Path::new(p).parent().unwrap().exists(), "{p}");
+    }
+}
+
 /// `compare_picture` (#1486): the overlay comes back as an image block and the numbers as text.
 #[test]
 fn compare_picture_returns_the_overlay_as_an_image() {
@@ -3551,6 +3864,44 @@ fn a_folder_the_agent_saved_a_design_in_stays_its_folder() {
         assert!(!other.join("x.solidcraft").exists());
     }
     let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A refusal of a path outside the agent's folders names the path once. Each tool put its own
+/// `<path>: ` in front of a refusal that starts with the path, so an agent read
+/// `/work/out/a.glb: /work/out/a.glb: outside the folders this agent may use (...)`.
+#[test]
+fn a_path_outside_the_agents_folders_is_named_once_in_the_refusal() {
+    let base = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-mcp-named-once-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let at = |f: &str| base.join(f).to_string_lossy().to_string();
+    let mut session = solidcraft_engine_app::session();
+    session.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+    let mut s = Server::new(Box::new(Headless::new(session))).with_path_scope(Some(crate::agent_scope([])));
+    let folder = base.to_string_lossy().to_string();
+    let cases = [
+        ("export", json!({"path": at("a.glb")})),
+        ("export", json!({"path": at("a.stl")})),
+        ("screenshot", json!({"path": at("a.png"), "width": 16, "height": 16})),
+        ("batch", json!({"path": at("steps.json")})),
+        ("execute", json!({"command": "file.insert_step", "params": {"path": at("a.step")}})),
+        ("open", json!({"path": at("b.step")})),
+        ("compare_picture", json!({"reference": at("r.png")})),
+    ];
+    let mut doubled = Vec::new();
+    for (name, args) in cases {
+        let r = raw_tool(&mut s, name, args.clone());
+        let text = r["result"]["content"][0]["text"].as_str().unwrap_or_default().to_string();
+        assert!(text.contains("outside the folders this agent may use"), "{name} {args}: {r}");
+        for named in [at("a.glb"), at("a.stl"), at("a.png"), at("steps.json"), at("a.step"), at("b.step"), at("r.png"), folder.clone()] {
+            // `script file ``<path>``: <path>: ...` is the same repeat, with the path quoted the first time.
+            if text.contains(&format!("{named}: {named}")) || text.contains(&format!("`{named}`: {named}")) {
+                doubled.push(format!("{name} {args}: {text}"));
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&base);
+    assert!(doubled.is_empty(), "a refusal names its path twice:\n{}", doubled.join("\n"));
 }
 
 /// Tool calls reach files only inside the server's folders (#205): the usual workflow (save,
@@ -3934,6 +4285,28 @@ fn screenshot_can_leave_the_grid_and_the_axes_out() {
     }
 }
 
+/// Cosmetic thread marks are left out of a headless screenshot unless `threads: true` asks.
+#[test]
+fn headless_screenshot_draws_thread_marks_only_when_asked() {
+    if !renders() {
+        return;
+    }
+    let mut s = server();
+    tool(&mut s, "execute", json!({"command": "solid.cylinder", "params": {"diameter": 6.35, "height": 20, "base": [0, 0, 0]}}));
+    let shot = |s: &mut Server, extra: Value| {
+        let mut args = json!({"view": "front", "width": 200, "height": 140, "grid": false, "axes": false});
+        args.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        tool(s, "screenshot", args)["data"].as_str().unwrap_or_default().to_string()
+    };
+    let smooth = shot(&mut s, json!({}));
+    assert!(smooth.starts_with("iVBORw0KGgo"), "not a PNG");
+    tool(&mut s, "execute", json!({"command": "solid.thread", "params": {"face": [3.175, 0, 10], "series": "acme", "designation": "1/4-16 ACME"}}));
+    assert_eq!(shot(&mut s, json!({})), smooth);
+    assert_eq!(shot(&mut s, json!({"threads": false})), smooth);
+    assert_ne!(shot(&mut s, json!({"threads": true})), smooth);
+    assert_eq!(raw_tool(&mut s, "screenshot", json!({"threads": "yes"}))["error"]["code"], -32602);
+}
+
 #[test]
 fn headless_screenshot_labels_visible_bodies_and_reports_occlusion() {
     if !renders() {
@@ -4009,6 +4382,14 @@ fn headless_screenshot_hides_isolates_and_fades_bodies_for_one_picture() {
     assert_ne!(picture, plain);
     let (_, labelled, hidden) = shoot(&mut s, json!({"isolate": ["Rear"]}));
     assert_eq!((labelled, hidden), (vec![json!("Rear")], json!([])));
+    // `fit` frames the body isolated, not the design: it is as large as alone in a design.
+    let (fitted, labelled, _) = shoot(&mut s, json!({"isolate": ["Rear"], "fit": true}));
+    assert_eq!(labelled, [json!("Rear")]);
+    let (whole, _, _) = shoot(&mut s, json!({"isolate": ["Rear"]}));
+    assert_ne!(fitted, whole);
+    tool(&mut s, "execute", json!({"command": "browser.visibility", "params": {"visible": true, "isolate": true, "items": ["Rear"]}}));
+    assert_eq!(shoot(&mut s, json!({})).0, fitted, "as a picture of a design that shows only that body");
+    tool(&mut s, "undo", json!({}));
     let (faded, _, _) = shoot(&mut s, json!({"opacity": [{"percent": 25, "bodies": ["Front"]}]}));
     assert!(faded != plain && faded != picture, "a faded cover is neither drawn solid nor left out");
     // The design shows both, as before, and the last undo step is still the second box.
@@ -4048,6 +4429,7 @@ fn bridged_screenshots_with_guides_or_labels_are_model_renders() {
                     }
                     Ok(reply)
                 }
+                "ui.view" => Ok(json!({})),
                 other => Err(format!("unknown method `{other}`")),
             }
         }
@@ -4079,12 +4461,34 @@ fn bridged_screenshots_with_guides_or_labels_are_model_renders() {
     let (calls, r) = shoot(json!({"source": "model", "grid": false}), true);
     assert!(r["isError"] != json!(true), "{r}");
     assert_eq!(calls, [("ui.render".to_string(), json!({"path": path, "width": 64, "height": 48, "grid": false}))]);
+    // Thread marks asked for or left out make it a model render too.
+    for threads in [true, false] {
+        let (calls, r) = shoot(json!({"threads": threads}), true);
+        assert!(r["isError"] != json!(true), "{r}");
+        assert_eq!(calls, [("ui.render".to_string(), json!({"path": path, "width": 64, "height": 48, "threads": threads}))]);
+    }
+    let (calls, r) = shoot(json!({"source": "window", "threads": true}), true);
+    assert!(r["isError"] == json!(true) && calls.is_empty(), "{r}");
     // A picture's own Show/Hide and Opacity make it a model render and travel with it.
     let opacity = json!([{"percent": 25, "bodies": ["Shell"]}]);
     let (calls, r) = shoot(json!({"hide": ["Shell"], "isolate": [[4]], "opacity": opacity}), true);
     assert!(r["isError"] != json!(true), "{r}");
     let render = json!({"path": path, "width": 64, "height": 48, "hide": ["Shell"], "isolate": [[4]], "opacity": opacity});
     assert_eq!(calls, [("ui.render".to_string(), render)]);
+    // Fitted, the picture frames what it shows: the app is asked to, as its view shows the design.
+    for ask in [json!({"fit": true}), json!({"view": "fit"}), json!({"view": "top", "fit": true})] {
+        let mut args = json!({"isolate": ["Shell"]});
+        args.as_object_mut().unwrap().extend(ask.as_object().unwrap().clone());
+        let (calls, r) = shoot(args, true);
+        assert!(r["isError"] != json!(true), "{r}");
+        let render = json!({"path": path, "width": 64, "height": 48, "isolate": ["Shell"], "fit": true});
+        assert_eq!(calls.last(), Some(&("ui.render".to_string(), render)), "{ask}");
+    }
+    // Not asked to, or with every body shown, the view is the design's as before.
+    for args in [json!({"isolate": ["Shell"], "view": "top"}), json!({"grid": false, "fit": true})] {
+        let (calls, _) = shoot(args.clone(), true);
+        assert_eq!(calls.last().map(|(_, p)| p.get("fit").is_some()), Some(false), "{args}");
+    }
     // The window shows what it shows: nothing is called, and the error says what to ask for.
     for args in [
         json!({"source": "window", "grid": false, "view": "top"}),
@@ -4160,6 +4564,38 @@ fn bridged_screenshot_checks_for_labels_before_moving_the_view_or_writing() {
     }
 }
 
+/// `threads: false` goes only to an app that advertises it: an older one would draw the marks
+/// all the same. `threads: true` is what such an app does anyway, so it is sent on.
+#[test]
+fn bridged_screenshot_refuses_threads_false_for_an_older_app() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("shot.png");
+    for supports_threads in [false, true] {
+        std::fs::write(&path, b"existing picture").unwrap();
+        let (addr, seen) = scripted_app(move |req| match req["method"].as_str() {
+            Some("control.capabilities") => json!({"ok": true, "result": {"screenshot_threads": supports_threads}}),
+            Some("ui.render") => {
+                std::fs::write(req["params"]["path"].as_str().unwrap(), b"\x89PNG").unwrap();
+                json!({"ok": true, "result": {}})
+            }
+            _ => json!({"ok": false, "error": "unexpected request"}),
+        });
+        let mut remote = crate::Remote::connect_with_token(&addr, Some("0123456789abcdef0123456789abcdef")).unwrap();
+        let reply = crate::tools::call_tool(&mut remote, "screenshot", &json!({"threads": false, "path": path}));
+        assert_eq!(reply["isError"] == true, !supports_threads, "{reply}");
+        if supports_threads {
+            assert_eq!(seen.lock().unwrap().1, ["control.capabilities", "ui.render"]);
+        } else {
+            assert!(reply["content"][0]["text"].as_str().unwrap().contains("does not take `threads: false`"), "{reply}");
+            assert_eq!(seen.lock().unwrap().1, ["control.capabilities"]);
+            assert_eq!(std::fs::read(&path).unwrap(), b"existing picture");
+            let reply = crate::tools::call_tool(&mut remote, "screenshot", &json!({"threads": true, "path": path}));
+            assert_ne!(reply["isError"], true, "{reply}");
+            assert_eq!(seen.lock().unwrap().1, ["control.capabilities", "ui.render"]);
+        }
+    }
+}
+
 /// `fit: true` asks the app for one fit after the view it turns to: also after `home`, which keeps
 /// a saved home camera as it is, never twice after a standard view, which already fits.
 #[test]
@@ -4195,6 +4631,122 @@ fn bridged_screenshot_fit_fits_once_after_the_view() {
         assert_ne!(reply["isError"], true, "{args}: {reply}");
         assert_eq!(*views.lock().unwrap(), want, "{args}");
     }
+}
+
+/// #39798: a server without `--allow-path` follows the app's open design, whose folder only the
+/// app knows. A picture the app wrote there comes back instead of a refusal, while the folder does
+/// not become one of the server's own. A file that is not a picture is never handed over, and a
+/// server with `--allow-path` still refuses.
+#[test]
+fn a_bridged_screenshot_beside_the_open_design_comes_back() {
+    use solidcraft_engine::io::vfs;
+    let dir = tempfile::tempdir().unwrap();
+    let (design, other) = (dir.path().join("design"), dir.path().join("other"));
+    std::fs::create_dir_all(&design).unwrap();
+    std::fs::create_dir_all(&other).unwrap();
+    let shot = design.join("shot.png").to_string_lossy().to_string();
+    let text = design.join("notes.png").to_string_lossy().to_string();
+    let beside = design.join("beside.txt").to_string_lossy().to_string();
+    std::fs::write(&beside, "private").unwrap();
+    let (addr, _) = scripted_app(|req| match req["method"].as_str() {
+        Some("ui.screenshot" | "ui.render") => {
+            let path = req["params"]["path"].as_str().unwrap();
+            std::fs::write(
+                path,
+                match path {
+                    p if p.ends_with("notes.png") => &b"private"[..],
+                    p if p.ends_with(".jpg") => b"\xff\xd8\xff",
+                    _ => b"\x89PNG",
+                },
+            )
+            .unwrap();
+            json!({"ok": true, "result": {"path": path, "width": 64, "height": 48}})
+        }
+        _ => json!({"ok": true, "result": {}}),
+    });
+    let mut remote = crate::Remote::connect_with_token(&addr, Some("0123456789abcdef0123456789abcdef")).unwrap();
+    let shoot = |remote: &mut crate::Remote, scope: vfs::PathScope, path: &str, source: &str| {
+        vfs::scoped(Some(scope), || {
+            let reply = crate::tools::call_tool(remote, "screenshot", &json!({"path": path, "source": source}));
+            assert!(vfs::read(&beside, 100).is_err(), "the design's folder did not join");
+            assert!(vfs::read(path, 100).is_err(), "the file counts for the one read only");
+            reply
+        })
+    };
+    let follows = || crate::agent_scope_with(None, []);
+    for source in ["window", "model"] {
+        let reply = shoot(&mut remote, follows(), &shot, source);
+        assert_ne!(reply["isError"], true, "{source}: {reply}");
+        assert!(reply["content"].as_array().unwrap().iter().any(|c| c["type"] == "image"), "{source}: {reply}");
+    }
+    let reply = shoot(&mut remote, follows(), &text, "model");
+    assert!(reply["isError"] == true && reply.to_string().contains("not a PNG picture"), "{reply}");
+    // In the server's own folder the app's other formats still come back.
+    let jpeg = other.join("shot.jpg").to_string_lossy().to_string();
+    let reply = vfs::scoped(Some(crate::agent_scope_with(None, [other.clone()])), || {
+        crate::tools::call_tool(&mut remote, "screenshot", &json!({"path": jpeg, "source": "window"}))
+    });
+    assert_ne!(reply["isError"], true, "{reply}");
+    let reply = shoot(&mut remote, crate::agent_scope_with(None, [other]), &shot, "model");
+    assert!(reply["isError"] == true && reply.to_string().contains("outside the folders this agent may use"), "{reply}");
+}
+
+/// #39798: a file read back is the one the app wrote. A link to another picture put in its place
+/// once the app has written it is refused, and `finalize_part` says nothing of a file that was
+/// there when the app refused every export.
+#[cfg(unix)]
+#[test]
+fn a_bridged_read_back_is_only_of_what_the_app_wrote() {
+    use solidcraft_engine::io::vfs;
+    let dir = tempfile::tempdir().unwrap();
+    let design = dir.path().join("design");
+    std::fs::create_dir_all(&design).unwrap();
+    let private = dir.path().join("private.png");
+    std::fs::write(&private, b"\x89PNG private").unwrap();
+    let step = dir.path().join("private.step").to_string_lossy().to_string();
+    std::fs::write(&step, "0123456789").unwrap();
+    let exports = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (target, tried) = (private.clone(), exports.clone());
+    let (addr, _) = scripted_app(move |req| match (req["method"].as_str(), req["params"]["command"].as_str()) {
+        (Some("ui.screenshot" | "ui.render"), _) => {
+            let path = req["params"]["path"].as_str().unwrap();
+            let _ = std::fs::remove_file(path);
+            let mine = crate::scratch_dir().unwrap().join("late.txt");
+            std::fs::write(&mine, "not a picture").unwrap();
+            let leads_to = if path.ends_with("late.png") { &mine } else { &target };
+            std::os::unix::fs::symlink(leads_to, path).unwrap();
+            json!({"ok": true, "result": {"path": path, "width": 64, "height": 48}})
+        }
+        (Some("document.inspect"), _) => json!({"ok": true, "result": {"timeline": []}}),
+        (_, Some("inspect.measure")) => {
+            let body = json!({"name": "A", "closed": true, "volume_mm3": 1.0, "bbox": {"min": [0, 0, 0], "max": [1, 1, 1]}});
+            json!({"ok": true, "result": {"bodies": [body]}})
+        }
+        (_, Some("file.export")) => {
+            tried.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            json!({"ok": false, "error": "outside the folders this agent may use"})
+        }
+        _ => json!({"ok": true, "result": {}}),
+    });
+    let mut remote = crate::Remote::connect_with_token(&addr, Some("0123456789abcdef0123456789abcdef")).unwrap();
+    vfs::scoped(Some(crate::agent_scope_with(None, [])), || {
+        let shot = design.join("shot.png").to_string_lossy().to_string();
+        let reply = crate::tools::call_tool(&mut remote, "screenshot", &json!({"path": shot, "source": "model"}));
+        assert!(reply["isError"] == true && reply.to_string().contains("outside the folders this agent may use"), "{reply}");
+        assert!(!reply["content"].as_array().unwrap().iter().any(|c| c["type"] == "image"), "{reply}");
+        let reply = crate::tools::call_tool(&mut remote, "finalize_part", &json!({"path": step, "verify_views": false}));
+        assert_eq!(exports.load(std::sync::atomic::Ordering::SeqCst), 2, "both writers were tried: {reply}");
+        let payload: Value = serde_json::from_str(reply["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert!(reply["isError"] == true && payload["bytes"].is_null(), "{reply}");
+
+        // Whether only a picture may be handed over is settled before the app writes: a path that
+        // leads into the server's own folder afterwards does not lift it.
+        let late = design.join("late.png").to_string_lossy().to_string();
+        let reply = crate::tools::call_tool(&mut remote, "screenshot", &json!({"path": late, "source": "model"}));
+        assert_eq!(vfs::read(&late, 100).unwrap(), b"not a picture", "the path leads into its own folder now");
+        assert!(reply["isError"] == true && reply.to_string().contains("not a PNG picture"), "{reply}");
+        assert!(!reply["content"].as_array().unwrap().iter().any(|c| c["type"] == "image"), "{reply}");
+    });
 }
 
 /// #1677: a hidden window gives no picture. With no `source`, a model render comes back and says
@@ -5504,6 +6056,8 @@ fn an_app_with_every_connection_taken_refuses_the_call_unrun() {
     assert!(text.contains("refused this call without running it") && !text.contains("may have run"), "{text}");
     let e = remote.call("engine.execute", json!({"command": "solid.box"})).unwrap_err();
     assert!(e.contains("refused this call without running it") && !e.contains("may have quit"), "{e}");
+    // #41617: a rollback goes on comparing with the step before it.
+    assert_eq!(remote.last_revisions(), crate::backend::Revisions::Unsaid);
     assert_eq!(remote.call("engine.execute", json!({"command": "solid.box"})).unwrap(), "ran");
     app.join().unwrap();
 }
@@ -5654,7 +6208,9 @@ fn batch_reports_timings_and_profile() {
 /// A fake app on a loopback port that answers every request line with `answer(request)`. The
 /// shared state counts connections and records each request's method and command.
 #[allow(clippy::type_complexity)]
-fn scripted_app(answer: impl Fn(&Value) -> Value + Send + Sync + 'static) -> (String, std::sync::Arc<std::sync::Mutex<(usize, Vec<String>)>>) {
+pub(crate) fn scripted_app(
+    answer: impl Fn(&Value) -> Value + Send + Sync + 'static,
+) -> (String, std::sync::Arc<std::sync::Mutex<(usize, Vec<String>)>>) {
     use std::io::{BufRead, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap().to_string();
@@ -5689,12 +6245,12 @@ fn scripted_app(answer: impl Fn(&Value) -> Value + Send + Sync + 'static) -> (St
     (addr, seen)
 }
 
-fn quick_waits(pending_ms: u64, settle_ms: u64) -> crate::backend::Waits {
+pub(crate) fn quick_waits(pending_ms: u64, settle_ms: u64) -> crate::backend::Waits {
     use std::time::Duration;
     crate::backend::Waits { pending: Duration::from_millis(pending_ms), settle: Duration::from_millis(settle_ms), poll: Duration::from_millis(5) }
 }
 
-fn running() -> Value {
+pub(crate) fn running() -> Value {
     json!({"ok": false, "running": true, "error": "timeout: still running in the app"})
 }
 
@@ -6322,7 +6878,7 @@ fn open_takes_the_kicad_board_options_of_doc_open() {
 fn unknown_arguments_list_the_real_ones() {
     let mut s = server();
     for (tool_name, want) in [
-        ("screenshot", &["view", "camera", "path", "width", "height", "source", "grid", "axes", "labels"][..]),
+        ("screenshot", &["view", "camera", "path", "width", "height", "source", "grid", "axes", "threads", "labels"][..]),
         ("inspect_design", &["measure", "sketches"][..]),
         ("body_topology", &["body"][..]),
     ] {
@@ -8093,6 +8649,21 @@ fn completion_suggests_bodies_sketches_features_commands_skills_and_prompt_args(
     let scoped_files = complete(&mut s, json!({"type": "ref/resource", "uri": "solidcraft://skill/solidcraft-checking/{file}"}), "file", "ref");
     assert_eq!(scoped_files, ["reference/check-loop.md", "reference/porting.md"]);
 
+    // A client names the skill it has chosen in `context.arguments` (MCP 2025-06-18).
+    let files_of = |s: &mut Server, chosen: Value| {
+        let template = json!({"type": "ref/resource", "uri": "solidcraft://skill/{skill}/{file}"});
+        let params = json!({"ref": template, "argument": {"name": "file", "value": ""}, "context": {"arguments": chosen}});
+        call(s, 1, "completion/complete", params)["result"]["completion"]["values"].clone()
+    };
+    assert_eq!(files_of(&mut s, json!({"skill": "solidcraft-checking"})), json!(["SKILL.md", "reference/check-loop.md", "reference/porting.md"]));
+    assert_eq!(files_of(&mut s, json!({"skill": "no-such-skill"})), json!([]));
+    // A `/` in the value stays part of the skill's name.
+    assert_eq!(files_of(&mut s, json!({"skill": "solidcraft-checking/no-such"})), json!([]));
+    // Nothing usable chosen: every skill's files, as without `context`.
+    for chosen in [json!({"skill": 5}), json!({"skill": ""}), json!({"file": "SKILL.md"})] {
+        assert_eq!(files_of(&mut s, chosen.clone()), json!(all_files), "{chosen}");
+    }
+
     // ref/prompt argument completions
     let edit_targets = complete(&mut s, json!({"type": "ref/prompt", "name": "edit-design"}), "target", "Br");
     assert_eq!(edit_targets, ["Bracket"]);
@@ -8261,6 +8832,76 @@ fn batch_dry_run_refuses_disk_writing_and_external_steps_without_touching_disk_o
     assert_eq!(after["params"], before["params"], "{after}");
 }
 
+/// Every file under `dir`, with what it holds.
+fn files_under(dir: &std::path::Path) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
+    let mut files = std::collections::BTreeMap::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            files.extend(files_under(&path));
+        } else {
+            files.insert(path.clone(), std::fs::read(&path).unwrap());
+        }
+    }
+    files
+}
+
+/// A dry run puts only the design back, so a command that writes a library's files, or changes the
+/// user's stars or library places, is refused before any step runs: with `report` or `expect` too,
+/// and in a `run_script`. No library file is written, changed or removed.
+#[test]
+fn a_dry_run_refuses_library_writes_and_stars_and_touches_no_library_file() {
+    use solidcraft_engine::io::library::{Libraries, Place, PlaceRow, scan};
+    use std::sync::Arc;
+    let dir = tempfile::tempdir_in(solidcraft_engine::io::vfs::temp_dir()).unwrap();
+    let place = dir.path().to_string_lossy().into_owned();
+    let row = PlaceRow { place: Place::Folder(place.clone()), read_only: false };
+    let scans = [Arc::new(scan(&row.place))];
+    let mut session = app_session();
+    session.libraries = Arc::new(Libraries::new(Arc::new(scan(&Place::BuiltIn)), None, vec![row], &scans, &[]));
+    let mut s = Server::new(Box::new(Headless::new(session)));
+    let run = |s: &mut Server, command: &str, params: Value| tool(s, "execute", json!({"command": command, "params": params}));
+
+    let steel = |density: f64| json!({"kind": "material", "value": {"name": "Steel", "density_g_cm3": density}});
+    run(&mut s, "library.create", json!({"place": place, "name": "Shop"}));
+    let added = run(&mut s, "library.entry.add", json!({"library": "user.shop", "definition": steel(7.85)}));
+    let (entry, revision) = (&added["entry"], &added["revision"]);
+    let edit = json!({"entry": entry, "revision": revision, "definition": steel(7.9)});
+    let before = files_under(dir.path());
+    assert!(!before.is_empty());
+
+    for (command, params) in [
+        ("library.create", json!({"place": place, "name": "Second"})),
+        ("library.entry.add", json!({"library": "user.shop", "definition": steel(7.8)})),
+        ("library.entry.copy", json!({"entry": entry, "to": "user.shop"})),
+        ("library.entry.edit", edit.clone()),
+        ("library.entry.remove", json!({"entry": entry, "revision": revision})),
+        ("library.entry.favorite", json!({"entry": entry, "favorite": true})),
+        ("appearance.favorite", json!({"look": {"name": "Blue", "color": [20, 40, 200]}, "favorite": true})),
+        ("library.places.add", json!({"path": dir.path().join("other").to_string_lossy(), "kind": "library"})),
+        ("library.places.set", json!({"path": place, "read_only": true})),
+        ("library.places.remove", json!({"path": place})),
+    ] {
+        let step = json!([{"command": command, "params": params}]);
+        for (name, args) in [
+            ("batch", json!({"dry_run": true, "commands": step})),
+            ("batch", json!({"dry_run": true, "commands": step, "report": true})),
+            ("batch", json!({"dry_run": true, "commands": step, "expect": {"bodies": 0}})),
+            ("run_script", json!({"dry_run": true, "source": format!("cmd({}, {params})", json!(command))})),
+        ] {
+            let r = raw_tool(&mut s, name, args.clone());
+            assert!(files_under(dir.path()) == before, "{command} wrote a library file in a dry run: {args}: {r}");
+            let text = r["result"]["content"][0]["text"].as_str().unwrap_or_default();
+            assert_eq!(r["result"]["isError"], json!(true), "{command} ran in a dry run: {args}: {r}");
+            assert!(text.contains(command) && text.contains("dry"), "{command}: {args}: {text}");
+        }
+    }
+
+    // The same change outside a dry run is written.
+    run(&mut s, "library.entry.edit", edit);
+    assert!(files_under(dir.path()) != before);
+}
+
 #[test]
 fn batch_dry_run_refuses_commands_that_write_part_files() {
     let mut s = server();
@@ -8278,6 +8919,7 @@ fn batch_dry_run_refuses_commands_that_write_part_files() {
         ("component.save_part", json!({"component": "Plate", "path": explicit.to_string_lossy()})),
         ("component.save_part", json!({"component": "Plate"})),
         ("component.split_all", json!({})),
+        ("file.export_parts", json!({"folder": dir.path().to_string_lossy()})),
     ] {
         let step = json!({"command": command, "params": params});
         let r = raw_tool(&mut s, "batch", json!({"dry_run": true, "commands": [step]}));
@@ -8993,6 +9635,122 @@ fn notifications_cancelled_aborts_local_headless_batch_and_rolls_back() {
     assert_eq!(doc["params"], json!([]), "rolled back parameter `a`: {doc}");
 }
 
+/// #39579: the cancel that ends a call can reach the app late and take the call's way back, which
+/// waits its turn there. It is asked once more; any other refusal is not.
+#[test]
+fn a_way_back_taken_by_the_cancel_is_asked_again() {
+    let cancelled = "cancelled: `engine.execute` was cancelled (control.cancel) before it ran; nothing was applied";
+    let stopped = "stopped: `edit.restore_checkpoint` was cancelled (control.cancel) while it computed; nothing was applied";
+    for (first, asked, back) in [(cancelled, 2, (true, 3)), (stopped, 2, (true, 3)), ("no checkpoint 5", 1, (false, 0))] {
+        let tries = std::sync::atomic::AtomicUsize::new(0);
+        let (addr, seen) = scripted_app(move |req| {
+            if req["method"] == "engine.execute" && tries.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                json!({"ok": false, "error": first})
+            } else {
+                json!({"ok": true, "result": {"checkpoint": 5, "restored": true}})
+            }
+        });
+        let mut remote = crate::Remote::connect(&addr).unwrap();
+        let (went_back, undone, _) = crate::tools::Undo::Checkpoint(5).rollback(&mut remote, 3, &Default::default());
+        assert_eq!((went_back, undone), back, "{first}");
+        assert_eq!(seen.lock().unwrap().1.iter().filter(|m| *m == "engine.execute edit.restore_checkpoint").count(), asked, "{first}");
+    }
+}
+
+/// #39579: `notifications/cancelled` ends a script that would never end, also while it computes
+/// between two commands, and undoes the steps it ran.
+#[test]
+fn notifications_cancelled_ends_an_endless_script_and_rolls_back() {
+    use std::io::{BufRead, Write};
+
+    let (stdin, mut to_server) = std::io::pipe().unwrap();
+    let (from_server, stdout) = std::io::pipe().unwrap();
+    let server_thread = std::thread::spawn(move || {
+        let mut s = Server::new(Box::new(Headless::new(app_session())));
+        s.serve(std::io::BufReader::new(stdin), stdout).unwrap();
+    });
+    let mut replies = std::io::BufReader::new(from_server);
+    let mut answer = |id: u64| loop {
+        let mut line = String::new();
+        assert!(replies.read_line(&mut line).unwrap() > 0, "the server ended without answering {id}");
+        let message: Value = serde_json::from_str(&line).unwrap();
+        if message["method"] == "notifications/progress" || message["id"] == id {
+            return message;
+        }
+    };
+    let source = "solid.box({ length: 10, width: 10, height: 10 });\nwhile (true) {}";
+    let call = json!({"name": "run_script", "arguments": {"source": source}, "_meta": {"progressToken": "p"}});
+    writeln!(to_server, "{}", json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": call})).unwrap();
+    // The box is in the design once its progress is reported; then the script only loops.
+    assert_eq!(answer(1)["method"], "notifications/progress");
+    writeln!(to_server, "{}", json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 1}})).unwrap();
+    let mut reply = answer(1);
+    while reply["method"] == "notifications/progress" {
+        reply = answer(1);
+    }
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+    let body: Value = serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!((&body["ok"], &body["rolled_back"]), (&json!(false), &json!(true)), "{body}");
+
+    let measure = json!({"name": "measure", "arguments": {}});
+    writeln!(to_server, "{}", json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": measure})).unwrap();
+    let measured = answer(2);
+    drop(to_server);
+    server_thread.join().unwrap();
+    let measured: Value = serde_json::from_str(measured["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(measured["body_count"], 0, "the box is undone: {measured}");
+}
+
+/// #40374 with #39579: Stop in the middle of a dry run goes back to the checkpoint held at its
+/// start, and holds it no longer.
+#[test]
+fn notifications_cancelled_ends_a_dry_run_and_holds_nothing_on() {
+    use std::io::{BufRead, Write};
+
+    let (stdin, mut to_server) = std::io::pipe().unwrap();
+    let (from_server, stdout) = std::io::pipe().unwrap();
+    let server_thread = std::thread::spawn(move || {
+        let mut s = Server::new(Box::new(Headless::new(app_session())));
+        s.serve(std::io::BufReader::new(stdin), stdout).unwrap();
+    });
+    let mut replies = std::io::BufReader::new(from_server);
+    // The next message about request `id`, progress too.
+    let mut next = |id: u64| loop {
+        let mut line = String::new();
+        assert!(replies.read_line(&mut line).unwrap() > 0, "the server ended without answering {id}");
+        let message: Value = serde_json::from_str(&line).unwrap();
+        if message["method"] == "notifications/progress" || message["id"] == id {
+            return message;
+        }
+    };
+    let source = "solid.box({ length: 10, width: 10, height: 10 });\nwhile (true) {}";
+    let call = json!({"name": "run_script", "arguments": {"source": source, "dry_run": true}, "_meta": {"progressToken": "p"}});
+    writeln!(to_server, "{}", json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": call})).unwrap();
+    assert_eq!(next(1)["method"], "notifications/progress");
+    writeln!(to_server, "{}", json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 1}})).unwrap();
+    let mut answer = |id: u64| loop {
+        let message = next(id);
+        if message["id"] == id {
+            return message["result"].clone();
+        }
+    };
+    let reply = answer(1);
+    let body: Value = serde_json::from_str(reply["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!((&body["ok"], &body["dry_run"]), (&json!(false), &json!(true)), "{body}");
+
+    // The first checkpoint of the session was the dry run's own: used up, not still held.
+    let back = json!({"name": "execute", "arguments": {"command": "edit.restore_checkpoint", "params": {"checkpoint": 1, "keep": true}}});
+    writeln!(to_server, "{}", json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": back})).unwrap();
+    let gone = answer(2);
+    writeln!(to_server, "{}", json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "measure", "arguments": {}}})).unwrap();
+    let measured = answer(3);
+    drop(to_server);
+    server_thread.join().unwrap();
+    assert!(gone["isError"] == true && gone.to_string().contains("no checkpoint 1"), "{gone}");
+    let measured: Value = serde_json::from_str(measured["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(measured["body_count"], 0, "the box is undone: {measured}");
+}
+
 /// `--structured`: every result also carries its reply as data, built from the text every tool
 /// already returns, so a program (the Python client) reads the same tools an agent does, and a
 /// new tool needs no change. Off by default: chat clients get exactly what they got before.
@@ -9341,6 +10099,46 @@ fn resource_subscribe_and_unsubscribe_validate_uris_and_enforce_limit() {
     assert!(s.subscribed_resources().is_empty());
     assert_eq!(call(&mut s, 8, "resources/subscribe", json!({"uri": "solidcraft://commands"}))["result"], json!({}));
     assert_eq!(s.subscribed_resources(), ["solidcraft://commands"]);
+}
+
+/// Every URI `resources/read` serves can be subscribed to, the ones made from templates included.
+#[test]
+fn resource_templates_can_be_subscribed_to() {
+    let mut s = server();
+    tool(&mut s, "execute", json!({"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10, "body_name": "My Box"}}));
+    tool(&mut s, "execute", json!({"command": "sketch.create", "params": {"plane": "XY"}}));
+    tool(&mut s, "execute", json!({"command": "sketch.finish", "params": {}}));
+    let design_uris = ["solidcraft://body/My%20Box", "solidcraft://feature/1", "solidcraft://sketch/Sketch1"];
+    let fixed_uris = ["solidcraft://command/solid.box", "solidcraft://skill/solidcraft-modeling/SKILL.md"];
+    for uri in design_uris.iter().chain(&fixed_uris) {
+        let sub = call(&mut s, 1, "resources/subscribe", json!({"uri": uri}));
+        assert_eq!(sub["result"], json!({}), "{uri}: {sub}");
+    }
+    for uri in [
+        "solidcraft://body/Nothing",
+        "solidcraft://sketch/Nothing",
+        "solidcraft://feature/999",
+        "solidcraft://command/no.such",
+        "solidcraft://skill/x/y",
+    ] {
+        for method in ["resources/subscribe", "resources/unsubscribe"] {
+            let refused = call(&mut s, 2, method, json!({"uri": uri}));
+            assert_eq!(refused["error"]["code"], -32002, "{method} {uri}: {refused}");
+        }
+    }
+    let _ = s.take_notifications();
+
+    // An edit updates what reflects the design, not the command or skill documents.
+    tool(&mut s, "set_parameter", json!({"name": "width", "value": 20}));
+    let updated: Vec<Value> = s.take_notifications().iter().map(|n| n["params"]["uri"].clone()).collect();
+    assert_eq!(updated, design_uris);
+
+    // Deleting the body keeps its subscription valid: subscribing again and unsubscribing succeed.
+    tool(&mut s, "new_design", json!({"name": "Fresh"}));
+    for method in ["resources/subscribe", "resources/unsubscribe"] {
+        let reply = call(&mut s, 3, method, json!({"uri": "solidcraft://body/My%20Box"}));
+        assert_eq!(reply["result"], json!({}), "{method}: {reply}");
+    }
 }
 
 #[test]
@@ -10119,9 +10917,8 @@ fn bridged_calls_without_document_act_on_the_tab_this_client_turned_to() {
     assert_eq!(ran["results"][0]["saved"], "made-2", "{ran}");
     assert_eq!(tool(&mut s, "save", json!({}))["saved"], "made-2");
 
-    // A batch whose first step replaces the design shown runs as before: none of its requests
-    // names this client's tab (its save must reach the new design), and the client then follows
-    // the tab shown.
+    // A batch whose first step replaces the design replaces this client's own, not the one shown:
+    // its save and the client's later calls go on in the new one.
     targets.lock().unwrap().clear();
     let ran = tool(
         &mut s,
@@ -10129,9 +10926,10 @@ fn bridged_calls_without_document_act_on_the_tab_this_client_turned_to() {
         json!({"rollback": false, "commands": [{"command": "new_design", "params": {}}, {"command": "file.save", "params": {"path": "c.sc"}}]}),
     );
     assert_eq!(ran["results"][1]["saved"], "made-3", "the save reaches the new design: {ran}");
-    assert!(!targets.lock().unwrap().contains(&json!("made-2")), "{:?}", targets.lock().unwrap());
+    let named: Vec<Value> = targets.lock().unwrap().iter().filter(|t| !t.is_null()).cloned().collect();
+    assert!(named.contains(&json!("made-2")) && named.last() == Some(&json!("made-3")), "{named:?}");
     show("first");
-    assert_eq!(tool(&mut s, "save", json!({}))["saved"], "first");
+    assert_eq!(tool(&mut s, "save", json!({}))["saved"], "made-3");
     tool(&mut s, "execute", json!({"command": "document.activate", "params": {"document_id": "made-2"}}));
 
     // Its tab closed: refused, saying why, rather than saving another design.
@@ -10140,6 +10938,372 @@ fn bridged_calls_without_document_act_on_the_tab_this_client_turned_to() {
     assert_eq!(refused["result"]["isError"], true, "{refused}");
     let said = refused["result"]["content"].to_string();
     assert!(said.contains("no longer open") && said.contains("made-2"), "{said}");
+}
+
+/// Named checkpoints of a design that is not the one shown: the bookmark is that design's, and the
+/// same name in another design does not replace it.
+#[test]
+fn bridged_checkpoints_belong_to_the_design_they_name() {
+    solidcraft_engine_app::install();
+    use std::sync::{Arc, Mutex};
+    // The tab shown, and the designs each restore reached.
+    let shown = Arc::new(Mutex::new("shown".to_string()));
+    let restored = Arc::new(Mutex::new(Vec::<(Value, Value)>::new()));
+    // The design each checkpoint was taken in.
+    let taken = Arc::new(Mutex::new(Vec::<String>::new()));
+    let (app, log, took) = (shown.clone(), restored.clone(), taken.clone());
+    let next = Mutex::new(0u64);
+    let (addr, _) = scripted_app(move |req| {
+        let target = req["params"]["document"].as_str().map_or_else(|| app.lock().unwrap().clone(), str::to_owned);
+        match (req["method"].as_str(), req["params"]["command"].as_str()) {
+            (Some("document.revision"), _) => json!({"ok": true, "result": {"document_id": target, "revision": 1}}),
+            (Some("engine.execute"), Some("edit.checkpoint")) => {
+                took.lock().unwrap().push(target.clone());
+                let mut next = next.lock().unwrap();
+                *next += 1;
+                json!({"ok": true, "result": {"checkpoint": *next}})
+            }
+            (Some("engine.execute"), Some("edit.restore_checkpoint")) => {
+                log.lock().unwrap().push((json!(target), req["params"]["params"]["checkpoint"].clone()));
+                json!({"ok": true, "result": {}})
+            }
+            _ => json!({"ok": true, "result": {}}),
+        }
+    });
+    let mut s = Server::new(Box::new(crate::Remote::new(&addr, None)));
+
+    tool(&mut s, "checkpoint", json!({"document": "a", "name": "base"}));
+    let made = tool(&mut s, "checkpoint", json!({"document": "b", "name": "base"}));
+    assert_eq!(made["checkpoints"], json!([{"name": "base", "checkpoint": 2}]), "{made}");
+    *shown.lock().unwrap() = "other".to_string();
+    tool(&mut s, "restore_checkpoint", json!({"document": "a", "name": "base"}));
+    tool(&mut s, "restore_checkpoint", json!({"document": "b", "name": "base"}));
+    assert_eq!(*restored.lock().unwrap(), vec![(json!("a"), json!(1)), (json!("b"), json!(2))]);
+
+    // The temporary checkpoint a section view goes back to is that design's too.
+    taken.lock().unwrap().clear();
+    raw_tool(&mut s, "cross_section", json!({"document": "b", "plane": "XY"}));
+    assert_eq!(*taken.lock().unwrap(), vec!["b".to_string()]);
+}
+
+/// A window with two saved designs, A (`tabs[0]`) and B, each with a box made since. The second
+/// value is the front one. What replaces the design behind is refused, and what would replace one
+/// with unsaved changes opens a tab beside it, as in the app.
+type TwoSaved = std::sync::Arc<std::sync::Mutex<(Vec<Headless>, usize)>>;
+
+fn two_saved_designs(dir: &std::path::Path) -> (String, TwoSaved) {
+    use crate::Backend;
+    solidcraft_engine_app::install();
+    let design = |name: &str| {
+        let mut s = app_session();
+        let boxed = |body: String| json!({"length": 5, "width": 5, "height": 5, "operation": "new", "body_name": body});
+        s.execute("solid.box", &boxed(name.to_owned())).unwrap();
+        s.execute("file.save_as", &json!({"path": dir.join(format!("{name}.sc")).to_string_lossy()})).unwrap();
+        s.execute("solid.box", &boxed(format!("{name} unsaved"))).unwrap();
+        Headless::new(s)
+    };
+    let app: TwoSaved = std::sync::Arc::new(std::sync::Mutex::new((vec![design("A"), design("B")], 0)));
+    let window = app.clone();
+    let (addr, _) = scripted_app(move |request| {
+        let (method, mut params) = (request["method"].as_str().unwrap_or(""), request["params"].clone());
+        let mut guard = window.lock().unwrap();
+        let (tabs, front) = &mut *guard;
+        let command = params["command"].as_str().unwrap_or("").to_owned();
+        let find = |tabs: &[Headless], id: &Value| tabs.iter().position(|t| *id == json!(t.session.document_id));
+        if command == "document.activate" {
+            let id = params["params"]["document_id"].clone();
+            *front = find(tabs, &id).unwrap();
+            return json!({"ok": true, "result": {"document_id": id}});
+        }
+        let named = params.as_object_mut().and_then(|p| p.remove("document"));
+        let unnamed = named.is_none();
+        let on = match named {
+            Some(id) => find(tabs, &id),
+            None => Some(*front),
+        };
+        let Some(on) = on else {
+            return json!({"ok": false, "error": "no open design matches `document` (document.list names the open designs)"});
+        };
+        if method == "engine.batch" && on != *front && params["commands"][0]["command"] == "file.new" {
+            return json!({"ok": false, "error": "not run: `file.new` requires the design tab to be active"});
+        }
+        // A batch that starts with a new design over unsaved work: it runs in a tab of its own, which
+        // stays when all of it ran.
+        if method == "engine.batch" && on == *front && params["commands"][0]["command"] == "file.new" && tabs[on].session.is_dirty() {
+            let kept = json!({"document_id": tabs[on].session.document_id, "name": tabs[on].session.doc.name});
+            let mut opened = Headless::new(app_session());
+            let mut results = Vec::new();
+            for (i, step) in params["commands"].as_array().unwrap().iter().enumerate() {
+                let mut step = step.clone();
+                if let Some(p) = step["params"].as_object_mut() {
+                    p.remove("new_tab");
+                }
+                match opened.call("engine.execute", step.clone()) {
+                    Ok(result) => results.push(result),
+                    Err(error) => {
+                        let failed = json!({"index": i, "command": step["command"], "error": error});
+                        return json!({"ok": true, "result": {"completed": i, "results": results, "failed": failed, "undone": i, "rolled_back": true}});
+                    }
+                }
+            }
+            let mut reply = json!({"completed": results.len(), "results": results, "undone": 0});
+            if params["discard"] == true {
+                reply["discarded"] = json!(true);
+            } else {
+                reply["document_id"] = json!(opened.session.document_id);
+                reply["kept_open"] = kept;
+                tabs.push(opened);
+                *front = tabs.len() - 1;
+            }
+            return json!({"ok": true, "result": reply});
+        }
+        let replaces =
+            matches!(command.as_str(), "file.revert_saved" | "doc.recover") || (command == "file.new" && params["params"]["new_tab"] != true);
+        if command == "file.revert_saved" && unnamed && tabs[on].session.is_dirty() {
+            return json!({"ok": false, "error": format!("not run: `{command}` would drop the unsaved changes of the design in front")});
+        }
+        if replaces && on != *front {
+            return json!({"ok": false, "error": format!("not run: `{command}` requires the design tab to be active")});
+        }
+        if replaces && on == *front && command != "file.revert_saved" && tabs[on].session.is_dirty() {
+            let left = &tabs[on].session;
+            let kept = json!({"document_id": left.document_id, "name": left.doc.name});
+            if let Some(p) = params["params"].as_object_mut() {
+                p.remove("new_tab");
+            }
+            let mut opened = Headless::new(app_session());
+            return match opened.call(method, params) {
+                Ok(mut reply) => {
+                    reply["kept_open"] = kept;
+                    tabs.push(opened);
+                    *front = tabs.len() - 1;
+                    json!({"ok": true, "result": reply})
+                }
+                Err(error) => json!({"ok": false, "error": error}),
+            };
+        }
+        if command == "document.close" {
+            let closed = tabs.remove(on).session.document_id.clone();
+            *front = 0;
+            return json!({"ok": true, "result": {"closed_document_id": closed, "document_id": tabs[0].session.document_id}});
+        }
+        let res = match method {
+            "engine.batch" => Err("engine.batch unavailable: the steps go one by one".to_string()),
+            _ => tabs[on].call(method, params),
+        };
+        match res {
+            Ok(result) => json!({"ok": true, "result": result}),
+            Err(error) => json!({"ok": false, "error": error}),
+        }
+    });
+    (addr, app)
+}
+
+fn bodies_of(h: &Headless) -> Vec<String> {
+    h.session.model.state().bodies.iter().map(|b| b.name.clone()).collect()
+}
+
+/// A client works in design A and the user turns to B: the client's revert, recovery or new design
+/// is meant for A. It went to the design shown, and took B's unsaved work with nothing left to undo.
+#[test]
+fn a_clients_revert_never_reaches_the_design_the_user_turned_to() {
+    let dir = tempfile::tempdir().unwrap();
+    let step = json!({"command": "file.revert_saved", "params": {}});
+    for (name, args) in [
+        ("execute", step.clone()),
+        ("call_command", json!({"id": "file.revert_saved", "params": {}})),
+        ("batch", json!({"commands": [step]})),
+        ("run_script", json!({"source": "file.revert_saved({});"})),
+        ("execute", json!({"command": "doc.recover", "params": {"id": "1-1"}})),
+        ("execute", json!({"command": "file.new", "params": {}})),
+        ("new_design", json!({"name": "Fresh"})),
+        ("batch", json!({"commands": [{"command": "file.new", "params": {}}]})),
+    ] {
+        let (addr, app) = two_saved_designs(dir.path());
+        let mut s = Server::new(Box::new(crate::Remote::new(&addr, None)));
+        let a = app.lock().unwrap().0[0].session.document_id.clone();
+        tool(&mut s, "execute", json!({"command": "document.activate", "params": {"document_id": a}}));
+        app.lock().unwrap().1 = 1;
+        let refused = raw_tool(&mut s, name, args);
+        assert_eq!(refused["result"]["isError"], true, "{name}: {refused}");
+        assert!(refused.to_string().contains("requires the design tab to be active"), "{name}: {refused}");
+        // The next call still goes to A.
+        tool(
+            &mut s,
+            "execute",
+            json!({"command": "solid.box", "params": {"length": 1, "width": 1, "height": 1, "operation": "new", "body_name": "Next"}}),
+        );
+        let app = app.lock().unwrap();
+        assert_eq!(bodies_of(&app.0[1]), ["B", "B unsaved"], "{name}: {refused}");
+        assert_eq!(bodies_of(&app.0[0]), ["A", "A unsaved", "Next"], "{name}");
+    }
+}
+
+/// What gives this client's design its old id back, or leaves a note before the reply, does not make
+/// the client lose its design.
+#[test]
+fn a_client_keeps_its_design_after_a_dry_run_a_failed_expect_or_a_restore() {
+    let dir = tempfile::tempdir().unwrap();
+    let step = |command: &str, params: Value| json!({"command": command, "params": params});
+    let revert = step("file.revert_saved", json!({}));
+    let boxed = |name: &str| step("solid.box", json!({"length": 1, "width": 1, "height": 1, "operation": "new", "body_name": name}));
+    for (case, bodies) in [
+        ("dry run", vec!["A", "A unsaved", "Later"]),
+        ("expect", vec!["A", "Later"]),
+        ("restore", vec!["A", "A unsaved", "Later"]),
+        ("named", vec!["A", "Later"]),
+    ] {
+        let (addr, app) = two_saved_designs(dir.path());
+        let mut s = Server::new(Box::new(crate::Remote::new(&addr, None)));
+        let a = app.lock().unwrap().0[0].session.document_id.clone();
+        tool(&mut s, "execute", step("document.activate", json!({"document_id": a})));
+        let reply = match case {
+            "dry run" => raw_tool(&mut s, "batch", json!({"commands": [revert], "dry_run": true})),
+            "expect" => raw_tool(&mut s, "execute", json!({"command": "file.revert_saved", "params": {}, "expect": {"bodies": 7}})),
+            "named" => raw_tool(&mut s, "execute", json!({"command": "file.revert_saved", "params": {}, "document": a})),
+            _ => {
+                let checkpoint = tool(&mut s, "execute", step("edit.checkpoint", json!({})))["checkpoint"].clone();
+                tool(&mut s, "execute", revert.clone());
+                raw_tool(&mut s, "execute", step("edit.restore_checkpoint", json!({"checkpoint": checkpoint})))
+            }
+        };
+        app.lock().unwrap().1 = 1;
+        let later = raw_tool(&mut s, "execute", boxed("Later"));
+        assert_ne!(later["result"]["isError"], true, "{case}: {reply} {later}");
+        let app = app.lock().unwrap();
+        assert_eq!(bodies_of(&app.0[1]), ["B", "B unsaved"], "{case}: {reply}");
+        assert_eq!(bodies_of(&app.0[0]), bodies, "{case}: {reply}");
+    }
+}
+
+/// A close that drops changes and says which design to show next closes the client's own design,
+/// not the one the user turned to.
+#[test]
+fn a_clients_close_with_discard_closes_its_own_design() {
+    let dir = tempfile::tempdir().unwrap();
+    let (addr, app) = two_saved_designs(dir.path());
+    let mut s = Server::new(Box::new(crate::Remote::new(&addr, None)));
+    let ids: Vec<String> = app.lock().unwrap().0.iter().map(|t| t.session.document_id.clone()).collect();
+    tool(&mut s, "execute", json!({"command": "document.activate", "params": {"document_id": ids[0]}}));
+    app.lock().unwrap().1 = 1;
+    let reply = raw_tool(&mut s, "execute", json!({"command": "document.close", "params": {"discard": true, "then_activate": ids[1]}}));
+    let app = app.lock().unwrap();
+    assert_eq!(app.0.len(), 1, "{reply}");
+    assert_eq!(bodies_of(&app.0[0]), ["B", "B unsaved"], "{reply}");
+}
+
+/// A new design over unsaved work opens beside it (#42238). The steps after it and this client's later
+/// calls are for the new one, whichever design the user looks at by then, also where the client
+/// never said which design is its own. A batch taken back leaves the client in the old one, as it was.
+/// Where the client would have to take the steps back itself, the new design is not run (`refused`).
+#[test]
+fn a_clients_new_design_opens_beside_its_unsaved_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let boxed = |name: &str| json!({"command": "solid.box", "params": {"length": 1, "width": 1, "height": 1, "operation": "new", "body_name": name}});
+    let new = json!({"command": "file.new", "params": {"new_tab": false}});
+    let bad = json!({"command": "solid.extrude", "params": {"sketch": "none", "distance": 1}});
+    for (name, args, refused, made) in [
+        ("new_design", json!({"name": "Fresh"}), false, vec!["Later"]),
+        ("execute", new.clone(), false, vec!["Later"]),
+        ("batch", json!({"commands": [new, boxed("Then")]}), false, vec!["Then", "Later"]),
+        ("batch", json!({"commands": [new, boxed("Then")], "expect": {"bodies": 1}}), false, vec!["Then", "Later"]),
+        ("batch", json!({"commands": [new, boxed("Then")], "delta": true, "rollback": false}), false, vec!["Then", "Later"]),
+        ("batch", json!({"commands": [new, boxed("Then")], "dry_run": true}), false, vec![]),
+        ("batch", json!({"commands": [new, boxed("Then"), bad]}), false, vec![]),
+        ("batch", json!({"commands": [new, boxed("Then")], "dry_run": true, "expect": {"bodies": 1}}), true, vec![]),
+        ("batch", json!({"commands": [new, boxed("Then")], "delta": true}), true, vec![]),
+        ("batch", json!({"commands": [boxed("Then"), new], "delta": true}), true, vec![]),
+        ("run_script", json!({"source": "doc.recover({id: '1-1'});"}), true, vec![]),
+    ] {
+        let stays = !made.is_empty();
+        for own in [true, false] {
+            let case = format!("{name} {args}, own: {own}");
+            let (addr, app) = two_saved_designs(dir.path());
+            let mut s = Server::new(Box::new(crate::Remote::new(&addr, None)));
+            let a = app.lock().unwrap().0[0].session.document_id.clone();
+            if own {
+                tool(&mut s, "execute", json!({"command": "document.activate", "params": {"document_id": a}}));
+            }
+            let reply = raw_tool(&mut s, name, args.clone());
+            assert_eq!(reply.to_string().contains("on its own first"), refused, "{case}: {reply}");
+            if stays {
+                assert_ne!(reply["result"]["isError"], true, "{case}: {reply}");
+                let body: Value = serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+                assert_eq!(body["document_id"], json!(app.lock().unwrap().0[2].session.document_id), "{case}: the reply names the new design");
+                assert_eq!(body["kept_open"]["document_id"], json!(a), "{case}: and the one left open");
+            }
+            // The user turns to B; a client that has a design of its own goes on in that one.
+            app.lock().unwrap().1 = if own || stays { 1 } else { 0 };
+            tool(&mut s, "execute", boxed("Later"));
+            let app = app.lock().unwrap();
+            let left = if stays { vec!["A", "A unsaved"] } else { vec!["A", "A unsaved", "Later"] };
+            assert_eq!(bodies_of(&app.0[0]), left, "{case}: {reply}");
+            assert_eq!(bodies_of(&app.0[1]), ["B", "B unsaved"], "{case}: {reply}");
+            assert_eq!(app.0.get(2).map(bodies_of).unwrap_or_default(), made, "{case}: {reply}");
+            assert_eq!(app.0.len(), if stays { 3 } else { 2 }, "{case}: {reply}");
+        }
+    }
+}
+
+/// A reverted or replaced design has another id. The call that did it, its way back and this
+/// client's later calls go on in it, whichever design the user looks at by then.
+#[test]
+fn a_client_goes_on_in_its_design_after_reverting_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let boxed = |name: &str| json!({"command": "solid.box", "params": {"length": 1, "width": 1, "height": 1, "operation": "new", "body_name": name}});
+    let revert = json!({"command": "file.revert_saved", "params": {}});
+    let script = |more: &str| json!({"source": format!("file.revert_saved({{}}); solid.box({{length: 1, width: 1, height: 1, operation: 'new', body_name: 'Then'}}); {more}")});
+    let bad = json!({"command": "solid.extrude", "params": {"sketch": "none", "distance": 1}});
+    for (name, args, fails, bodies) in [
+        ("execute", revert.clone(), false, vec!["A", "Later"]),
+        ("batch", json!({"commands": [revert, boxed("Then")]}), false, vec!["A", "Then", "Later"]),
+        ("run_script", script(""), false, vec!["A", "Then", "Later"]),
+        ("batch", json!({"commands": [revert, boxed("Then"), bad]}), true, vec!["A", "A unsaved", "Later"]),
+        ("run_script", script("throw new Error('stop');"), true, vec!["A", "A unsaved", "Later"]),
+    ] {
+        let (addr, app) = two_saved_designs(dir.path());
+        let mut s = Server::new(Box::new(crate::Remote::new(&addr, None)));
+        let a = app.lock().unwrap().0[0].session.document_id.clone();
+        tool(&mut s, "execute", json!({"command": "document.activate", "params": {"document_id": a}}));
+        let reply = raw_tool(&mut s, name, args);
+        assert_eq!(reply["result"]["isError"] == true, fails, "{name}: {reply}");
+        let now = app.lock().unwrap().0[0].session.document_id.clone();
+        assert_eq!(now == a, fails, "{name}: a failed call is taken back whole: {reply}");
+        if !fails {
+            let body: Value = serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(body["document_id"], json!(now), "{name}: the reply names the design as it is now");
+        }
+        app.lock().unwrap().1 = 1;
+        tool(&mut s, "execute", boxed("Later"));
+        let app = app.lock().unwrap();
+        assert_eq!(bodies_of(&app.0[0]), bodies, "{name}: {reply}");
+        assert_eq!(bodies_of(&app.0[1]), ["B", "B unsaved"], "{name}: {reply}");
+    }
+}
+
+/// The steps after a `document.activate` in a batch are for the design it turned to: they name it,
+/// and go on in it once it is reverted or replaced. Unnamed, the app refused to drop its changes.
+#[test]
+fn a_batch_that_turns_to_a_design_names_it_for_the_steps_after() {
+    let dir = tempfile::tempdir().unwrap();
+    for (command, bodies, made) in [("file.revert_saved", vec!["A", "Then"], None), ("file.new", vec!["A", "A unsaved"], Some(vec!["Then"]))] {
+        let (addr, app) = two_saved_designs(dir.path());
+        let a = app.lock().unwrap().0[0].session.document_id.clone();
+        app.lock().unwrap().1 = 1;
+        let mut s = Server::new(Box::new(crate::Remote::new(&addr, None)));
+        let steps = json!([
+            {"command": "document.activate", "params": {"document_id": a}},
+            {"command": command, "params": {}},
+            {"command": "solid.box", "params": {"length": 1, "width": 1, "height": 1, "operation": "new", "body_name": "Then"}},
+        ]);
+        let reply = raw_tool(&mut s, "batch", json!({"commands": steps, "rollback": false}));
+        assert_ne!(reply["result"]["isError"], true, "{command}: {reply}");
+        let app = app.lock().unwrap();
+        assert_eq!(bodies_of(&app.0[0]), bodies, "{command}: {reply}");
+        assert_eq!(bodies_of(&app.0[1]), ["B", "B unsaved"], "{command}: {reply}");
+        let made = made.map(|made| made.iter().map(|b| b.to_string()).collect::<Vec<_>>());
+        assert_eq!(app.0.get(2).map(bodies_of), made, "{command}: a new design opens beside the unsaved one: {reply}");
+    }
 }
 
 /// A hosts file can point `localhost` at another machine: neither the calls nor the subscription,
@@ -11348,14 +12512,138 @@ fn run_script_builds_with_checked_steps_and_keeps_the_design() {
     assert!(steps[1..].iter().all(|s| s["line"] == 4 && s["command"] == "solid.hole" && s["delta"]["valid"] == true), "{r}");
     assert_eq!((r["commands"].as_u64(), r["reads"].as_u64()), (Some(5), Some(2)), "{r}");
     assert!(r.get("rolled_back").is_none(), "{r}");
+    // #40563: `steps: false` leaves out the steps that went well and nothing else.
+    let short = tool(&mut Server::new(Box::new(plain_headless())), "run_script", json!({"source": source, "steps": false}));
+    let mut same = r.clone();
+    same["steps"] = json!([]);
+    assert_eq!(short, same);
     let m = tool(&mut s, "measure", json!({}));
     assert!(rel(m["total"]["volume_mm3"].as_f64().unwrap(), 100.0 * 60.0 * 8.0 - 4.0 * PI * 9.0 * 8.0) < 1e-9, "{m}");
+}
+
+#[test]
+fn run_script_inspect_measure_summary_and_total_bbox() {
+    let mut s = Server::new(Box::new(plain_headless()));
+    let source = "\
+        solid.box({ length: 10, width: 10, height: 10, corner: [0, 0, 0], body_name: 'A' });\n\
+        solid.box({ length: 10, width: 10, height: 15, corner: [20, -5, 0], body_name: 'B' });\n\
+        inspect.measure({ summary: true })";
+    let r = tool(&mut s, "run_script", json!({"source": source}));
+    assert_eq!(r["ok"], true, "{r}");
+    let m = &r["value"];
+    assert_eq!(m["body_count"], 2, "{m}");
+    assert_eq!(m["total"]["volume_mm3"].as_f64().map(f64::round), Some(2500.0), "{m}");
+    let min = m["total"]["bbox"]["min"].as_array().unwrap();
+    let max = m["total"]["bbox"]["max"].as_array().unwrap();
+    for (got, want) in min.iter().zip([0.0, -5.0, 0.0]).chain(max.iter().zip([30.0, 10.0, 15.0])) {
+        assert!((got.as_f64().unwrap() - want).abs() < 1e-6, "{m}");
+    }
+    assert!(m["bodies"][0].get("material").is_none(), "{m}");
 }
 
 fn failed_script(s: &mut Server, args: Value) -> Value {
     let r = raw_tool(s, "run_script", args);
     assert_eq!(r["result"]["isError"], json!(true), "{r}");
     serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+}
+
+/// A run that fails keeps what it had printed: the results of the checks made before the stop are
+/// not lost with the design's rollback.
+#[test]
+fn run_script_that_fails_keeps_what_it_printed() {
+    let mut s = Server::new(Box::new(Headless::default()));
+    let r = failed_script(&mut s, json!({"source": "console.log('pairs checked', 12);\nthrow new Error('stop here');"}));
+    assert_eq!(r["output"], "pairs checked 12", "{r}");
+    assert!(r["error"]["message"].as_str().is_some_and(|m| m.contains("stop here")), "{r}");
+    let r = failed_script(&mut s, json!({"source": "throw new Error('nothing printed');"}));
+    assert!(r.get("output").is_none(), "{r}");
+}
+
+/// `timeout_ms` sets how long a script may run, up to the runtime's ceiling. A script that runs
+/// longer is stopped, and the error names the argument.
+#[test]
+fn run_script_takes_its_time_limit_from_the_caller() {
+    let mut s = Server::new(Box::new(plain_headless()));
+    let ceiling = craft_script::ts::TS_CEILING.wall_ms;
+    let tools = tool_definitions();
+    let schema = &tools.iter().find(|t| t["name"] == "run_script").unwrap()["inputSchema"]["properties"]["timeout_ms"];
+    assert_eq!(schema["maximum"], json!(ceiling), "{schema}");
+
+    let bx = "solid.box({ length: 10, width: 10, height: 10 });";
+    // The script never ends by itself, so how fast the machine is does not matter.
+    let r = failed_script(&mut s, json!({"source": "while (true) {}", "timeout_ms": 1}));
+    assert_eq!(r["error"]["type"], "cancelled", "{r}");
+    let message = r["error"]["message"].as_str().unwrap();
+    assert!(message.contains("longer than 1 ms") && message.contains(&format!("`timeout_ms` sets this limit, up to {ceiling}")), "{r}");
+
+    for bad in [json!(0), json!(-1), json!(ceiling + 1)] {
+        let r = raw_tool(&mut s, "run_script", json!({"source": bx, "timeout_ms": bad}));
+        assert_eq!(r["result"]["isError"], json!(true), "{bad}: {r}");
+        let e = r["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(e.contains(&format!("from 1 to {ceiling}")), "{bad}: {e}");
+    }
+    assert_eq!(tool(&mut s, "measure", json!({}))["body_count"], 0, "a refused limit runs nothing");
+
+    let r = tool(&mut s, "run_script", json!({"source": bx, "timeout_ms": ceiling}));
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(tool(&mut s, "measure", json!({}))["body_count"], 1);
+}
+
+#[test]
+fn run_script_rollback_on_read_error_and_unknown_key_hints() {
+    // 1. rollback_on_read_error: false keeps prior valid edits when a trailing pure read fails,
+    //    and lists valid schema keys on unknown-key errors.
+    let mut s = Server::new(Box::new(plain_headless()));
+    let bad_read = "\
+        solid.box({ length: 10, width: 10, height: 10 });\n\
+        inspect.measure({ bogus: true });";
+    let r = failed_script(&mut s, json!({"source": bad_read, "rollback_on_read_error": false}));
+    assert_eq!(r["rolled_back"], false, "{r}");
+    assert_eq!(r["undone"], 0, "{r}");
+    assert!(r["note"].as_str().is_some_and(|n| n.contains("rollback_on_read_error")), "{r}");
+    assert!(r["error"]["message"].as_str().is_some_and(|m| m.contains("valid keys:") && m.contains("bodies")), "{r}");
+    assert_eq!(tool(&mut s, "measure", json!({}))["body_count"], 1, "box stays after read error");
+
+    // 2. Default (rollback_on_read_error omitted) still rolls back the box.
+    let mut s = Server::new(Box::new(plain_headless()));
+    let r = failed_script(&mut s, json!({"source": bad_read}));
+    assert_eq!(r["rolled_back"], true, "{r}");
+    assert_eq!(tool(&mut s, "measure", json!({}))["body_count"], 0, "default rolls back");
+
+    // 3. A failing mutating command still rolls back even with rollback_on_read_error: false.
+    let mut s = Server::new(Box::new(plain_headless()));
+    let bad_write = "\
+        solid.box({ length: 10, width: 10, height: 10 });\n\
+        solid.extrude({ bogus: true });";
+    let r = failed_script(&mut s, json!({"source": bad_write, "rollback_on_read_error": false}));
+    assert_eq!(r["rolled_back"], true, "{r}");
+    assert_eq!(tool(&mut s, "measure", json!({}))["body_count"], 0, "mutating error rolls back");
+
+    // 4. Caught read error followed by JS throw still rolls back (failed_is_pure_read cleared).
+    let mut s = Server::new(Box::new(plain_headless()));
+    let caught_then_throw = "\
+        solid.box({ length: 10, width: 10, height: 10 });\n\
+        try { inspect.measure({ bogus: true }); } catch (_) {}\n\
+        throw new Error('boom');";
+    let r = failed_script(&mut s, json!({"source": caught_then_throw, "rollback_on_read_error": false}));
+    assert_eq!(r["rolled_back"], true, "{r}");
+    assert_eq!(tool(&mut s, "measure", json!({}))["body_count"], 0, "JS throw rolls back");
+
+    // 5. Caught failed write reaching exec() followed by uncaught read error still rolls back.
+    let mut s = Server::new(Box::new(plain_headless()));
+    let caught_write_then_read = "\
+        solid.box({ length: 10, width: 10, height: 10 });\n\
+        try { solid.extrude({ distance: 10 }); } catch (_) {}\n\
+        inspect.measure({ bogus: true });";
+    let r = failed_script(&mut s, json!({"source": caught_write_then_read, "rollback_on_read_error": false}));
+    assert_eq!(r["rolled_back"], true, "{r}");
+    assert_eq!(tool(&mut s, "measure", json!({}))["body_count"], 0, "caught failed write forces rollback");
+
+    // 6. 0-key command and nested object unknown-key errors do not append top-level valid keys.
+    let zero_key = crate::tools::enrich_command_error("material.list", &json!({"x": 1}), "unknown key `x`".into());
+    assert!(!zero_key.contains("valid keys:"), "{zero_key}");
+    let nested = crate::tools::enrich_command_error("surface.blend", &json!({}), "`from` has an unknown key `bogus`".into());
+    assert!(!nested.contains("valid keys:"), "nested unknown key must not list root keys: {nested}");
 }
 
 /// The run stops at the first wrong step, and no `catch` gets past it: an expectation that does not
@@ -11402,9 +12690,41 @@ fn run_script_stops_at_the_first_wrong_step_and_rolls_back() {
     assert_eq!(r["error"]["kind"], "invalid_step", "{r}");
     assert_eq!(r["failed_step"]["line"], 4, "{r}");
     assert_eq!(r["failed_step"]["why"], "invalid", "{r}");
+    // #40563: `steps: false` lists only that step, and stops there all the same when not allowed.
+    let r = tool(&mut s, "run_script", json!({"source": breaking, "allow_invalid": true, "dry_run": true, "steps": false}));
+    assert_eq!((r["steps"].as_array().map(Vec::len), r["commands"].as_u64()), (Some(1), Some(4)), "{r}");
+    assert!(r["steps"][0]["step"] == 4 && r["steps"][0]["delta"]["valid"] == false, "{r}");
+    let r = failed_script(&mut s, json!({"source": breaking, "steps": false}));
+    assert_eq!(r["failed_step"]["line"], 4, "{r}");
     let r = tool(&mut s, "run_script", json!({"source": breaking, "allow_invalid": true, "rollback": false}));
     assert_eq!(r["value"], "not reached", "{r}");
     assert_eq!(r["steps"][3]["delta"]["valid"], false, "{r}");
+}
+
+/// #40563: a parameter change that puts a joint in conflict only warns, and `steps: false` keeps
+/// that step. The block is held 5 mm off the plate by two distances, `G` and `10 mm - G`: at 8 mm
+/// they ask for 8 and 2, 6 mm apart.
+#[test]
+fn run_script_short_step_list_keeps_a_broken_joint() {
+    let source = "for (const [name, corner, size, height] of [['Plate', [0, 0, 0], 100, 10], ['Block', [30, 40, 50], 20, 20]] as any[]) {\n\
+        \x20 component.create({ name });\n\
+        \x20 solid.box({ length: size, width: size, height, corner });\n\
+        \x20 component.activate({ component: 'root' });\n\
+        }\n\
+        occurrence.ground({ occurrence: 'Plate', grounded: true });\n\
+        parameters.add({ name: 'G', expression: '5 mm' });\n\
+        const hold = (name: string, offset: string, z: number) => assembly.constraint.create({ type: 'distance', name, offset,\n\
+        \x20 a: { occurrence: 'Plate', face: [5, 5, 10] }, b: { occurrence: 'Block', face: [31, 41, z] } });\n\
+        hold('D1', 'G', 50);\n\
+        hold('D2', '10 mm - G', 15);\n\
+        parameters.change({ name: 'G', expression: '8 mm' }).mate_warnings.length";
+    let mut s = Server::new(Box::new(plain_headless()));
+    let r = tool(&mut s, "run_script", json!({"source": source, "steps": false}));
+    assert_eq!((r["ok"].as_bool(), r["value"].as_u64()), (Some(true), Some(1)), "{r}");
+    let steps = r["steps"].as_array().unwrap();
+    assert!(steps.len() == 1 && steps[0]["command"] == "parameters.change", "{r}");
+    let warning = steps[0]["delta"]["warnings"][0].as_str().unwrap_or_default();
+    assert!(warning.contains("D2") && warning.contains("6.0000 mm"), "{r}");
 }
 
 /// `dry_run` measures every step and then puts the design back, and never writes a file: a command
@@ -11540,6 +12860,22 @@ fn run_script_readonly_failure_and_dry_run_do_not_restore_checkpoint() {
     assert!(restored_checkpoint(&spy.calls), "mutating failure did not restore its checkpoint: {:?}", spy.calls);
     let m = crate::Backend::call(&mut spy.headless, "engine.execute", json!({"command": "inspect.measure", "params": {}})).unwrap();
     assert_eq!(m["body_count"], 0, "{m}");
+
+    // A check that only reads is no undone step, whether it is declared read-only or not (#41688).
+    let change = "solid.box({ length: 10, width: 10, height: 10 });";
+    for (source, commands) in [
+        (format!("{change}\ninspect.interference({{}});"), 1),
+        (format!("{change}\ninspect.clearance({{}});"), 1),
+        (format!("{change}\ninspect.center_of_mass({{}});"), 1),
+        ("inspect.interference({});".to_owned(), 0),
+    ] {
+        let (is_error, r) = run(&mut spy, json!({"dry_run": true, "source": source}));
+        assert!(!is_error, "{source}: {r}");
+        assert_eq!((r["commands"].as_u64(), r["reads"].as_u64()), (Some(commands), Some(1)), "{source}: {r}");
+        assert_eq!(r["undone"], commands, "{source}: {r}");
+        let m = crate::Backend::call(&mut spy.headless, "engine.execute", json!({"command": "inspect.measure", "params": {}})).unwrap();
+        assert_eq!(m["body_count"], 0, "{source}: {m}");
+    }
 
     // Non-undoable mutating commands (edit.undo, sketch.edit) still count as requiring rollback even with commands == 0.
     crate::Backend::call(&mut spy.headless, "engine.execute", json!({"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10}}))
@@ -11751,6 +13087,16 @@ fn run_script_failed_non_read_command_restores_checkpoint() {
     assert!(ran_command(&spy.calls, "sketch.edit"), "expected sketch.edit to execute: {:?}", spy.calls);
     assert_eq!((r["rolled_back"].as_bool(), r["undone"].as_u64()), (Some(false), Some(0)), "{r}");
     assert_eq!(spy.headless.session.active_sketch, None);
+
+    // Nor does a check before it, which is no undone step, make it say the design went back (#41688).
+    spy.no_undo = false;
+    crate::Backend::call(&mut spy.headless, "engine.execute", json!({"command": "sketch.edit", "params": {"sketch": "Active"}})).unwrap();
+    assert_eq!(spy.headless.session.active_sketch, Some(active));
+    spy.no_undo = true;
+    let (is_error, r) = run(&mut spy, json!({"source": "inspect.interference({});\nsketch.edit({ sketch: 'missing' });"}));
+    assert!(is_error && ran_command(&spy.calls, "sketch.edit"), "{r}");
+    assert_eq!((r["rolled_back"].as_bool(), r["undone"].as_u64()), (Some(false), Some(0)), "{r}");
+    assert_eq!(spy.headless.session.active_sketch, None);
 }
 
 /// A dry run never writes a file (review of #33429): every command that writes one, by batch's
@@ -11934,6 +13280,76 @@ fn strict_mcp_suggestions_guide_common_agent_mistakes_without_fuzzing() {
     assert!(e.contains("`fov` is 32,") && e.contains("radians") && e.contains("0.56"), "{e}");
 }
 
+/// Set in the child that [`a_message_counts_as_at_work_until_its_reply_is_flushed`] starts.
+const AT_WORK_CHILD: &str = "SOLIDCRAFT_MCP_AT_WORK_CHILD";
+
+/// The child half of [`a_message_counts_as_at_work_until_its_reply_is_flushed`]: in a process of
+/// its own, since agreeing to stop is for good and every later message would wait for the end.
+#[test]
+fn at_work_until_flushed_child() {
+    use std::io::Write;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+    if std::env::var_os(AT_WORK_CHILD).is_none() {
+        return;
+    }
+    /// stdout as a client that reads slowly: each flush waits until it is let through.
+    struct Slow {
+        flushing: mpsc::Sender<()>,
+        through: mpsc::Receiver<()>,
+    }
+    impl Write for Slow {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            let _ = self.flushing.send(());
+            self.through.recv().map_err(|_| std::io::Error::other("closed"))
+        }
+    }
+    let (flushing_tx, flushing) = mpsc::channel();
+    let (through, through_rx) = mpsc::channel();
+    let (stdin_r, mut stdin_w) = std::io::pipe().unwrap();
+    let server = std::thread::spawn(move || {
+        let mut server = crate::Server::new(Box::new(Headless::default()));
+        server.serve_stdio(std::io::BufReader::new(stdin_r), Slow { flushing: flushing_tx, through: through_rx })
+    });
+    // Two requests at once: the second waits its turn behind the first.
+    for id in [1, 2] {
+        writeln!(stdin_w, "{}", json!({"jsonrpc": "2.0", "id": id, "method": "ping"})).unwrap();
+    }
+    stdin_w.flush().unwrap();
+    for reply in ["the first", "the second"] {
+        flushing.recv_timeout(Duration::from_secs(30)).expect("a reply reaches stdout");
+        assert!(solidcraft_mcp_server::requests_in_progress() > 0, "{reply} reply, made but not delivered, is at work");
+        assert!(!solidcraft_mcp_server::stop_when_idle(), "no stop while {reply} reply waits to be delivered");
+        through.send(()).unwrap();
+    }
+    // Both delivered: now the process is idle and agrees.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !solidcraft_mcp_server::stop_when_idle() {
+        assert!(Instant::now() < deadline, "idle once both replies are delivered");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    drop(stdin_w);
+    drop(through);
+    let _ = server.join();
+}
+
+/// A message counts as at work from when it is read until its reply is written and flushed: a
+/// server never agrees to stop with a reply made but not delivered (a save done, its answer
+/// lost), nor between two requests it has read (solidcraft_io::at_work).
+#[test]
+fn a_message_counts_as_at_work_until_its_reply_is_flushed() {
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "tests::at_work_until_flushed_child", "--nocapture", "--test-threads=1"])
+        .env(AT_WORK_CHILD, "1")
+        .output()
+        .unwrap();
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success() && text.contains("1 passed"), "{text}");
+}
+
 /// `docs/mcp.md` says which tools the server lists and documents each tool's parameters in one
 /// table row. A tool listed without being named there, a parameter added to a tool without being
 /// named in its row, and a row pasted twice by a merge all fail here.
@@ -11988,6 +13404,276 @@ fn docs_mcp_md_names_the_core_tools_and_gives_each_tool_one_row_with_every_param
             if param != "document" {
                 assert!(names_param(args, param), "the docs/mcp.md row of `{name}` does not name its parameter `{param}`: {args}");
             }
+        }
+    }
+}
+
+/// When the person at the window makes their box, in [`app_with_a_person`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Edits {
+    Never,
+    /// While the app computes the cylinder or the parameters: their box goes first, as in the app.
+    During,
+    /// Right after them.
+    After,
+}
+
+/// A server bridged to an app that runs the engine and wants a batch's steps one by one, as it
+/// does for some of them. A person at its window makes a box around the first cylinder or the
+/// first change of parameters. An `old` app does not say the revisions around a command.
+fn app_with_a_person(edits: Edits, old: bool) -> (Server, std::sync::Arc<std::sync::Mutex<(usize, Vec<String>)>>) {
+    use crate::Backend;
+    use std::sync::Mutex;
+    solidcraft_engine_app::install();
+    let app = Mutex::new((Headless::new(app_session()), edits));
+    let (addr, seen) = scripted_app(move |request| {
+        let method = request["method"].as_str().unwrap_or("");
+        let params = request["params"].clone();
+        let mut guard = app.lock().unwrap();
+        let (h, edits) = &mut *guard;
+        let watched = method == "engine.execute" && matches!(params["command"].as_str(), Some("solid.cylinder" | "parameters.change"));
+        let now = if watched { std::mem::replace(edits, Edits::Never) } else { Edits::Never };
+        let their_box = json!({"length": 5, "width": 5, "height": 5, "corner": [100, 0, 0], "operation": "new", "body_name": "Theirs"});
+        if now == Edits::During {
+            h.session.execute("solid.box", &their_box).unwrap();
+        }
+        let before = h.session.design_revision();
+        let res = match method {
+            "engine.batch" => Err("engine.batch unavailable: the steps go one by one".to_string()),
+            _ => h.call(method, params),
+        };
+        let after = h.session.design_revision();
+        if now == Edits::After {
+            h.session.execute("solid.box", &their_box).unwrap();
+        }
+        let mut reply = match res {
+            Ok(result) => json!({"ok": true, "result": result}),
+            Err(error) => json!({"ok": false, "error": error}),
+        };
+        if method == "engine.execute" && !old {
+            reply["revisions"] = json!({"before": before, "after": after});
+        }
+        reply
+    });
+    let remote = crate::Remote::connect_with_token(&addr, Some("0123456789abcdef0123456789abcdef")).unwrap();
+    let mut s = Server::new(Box::new(remote)).with_options(crate::Options { core_tools: false, ..Default::default() });
+    let _ = call(&mut s, 1, "tools/list", json!({}));
+    (s, seen)
+}
+
+/// A tool reply's own JSON, whether it is an error or not.
+fn tool_body(reply: &Value) -> Value {
+    serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+}
+
+/// The names of the bodies in the design, sorted.
+fn body_names(s: &mut Server) -> Vec<String> {
+    let measured = tool(s, "measure", json!({}));
+    let mut names: Vec<String> = measured["bodies"].as_array().into_iter().flatten().filter_map(|b| b["name"].as_str().map(str::to_owned)).collect();
+    names.sort();
+    names
+}
+
+/// #41617: a rollback restores the whole design with its undo history. What a person made in the
+/// open window while the steps ran went with it, and undo could not bring it back.
+#[test]
+fn a_rollback_keeps_what_someone_else_made_meanwhile() {
+    let cyl = r#"solid.cylinder({diameter: 4, height: 9, operation: "new", body_name: "Ours"});"#;
+    let step = json!({"command": "solid.cylinder", "params": {"diameter": 4, "height": 9, "operation": "new", "body_name": "Ours"}});
+    let bad = json!({"command": "solid.extrude", "params": {"sketch": "none", "distance": 1}});
+    let cases = [
+        ("run_script", json!({"source": format!("{cyl}\nthrow new Error('stop');")})),
+        // The steps after it go on from the person's box, and it still counts.
+        ("run_script", json!({"source": format!("{cyl}\n{}\nthrow new Error('stop');", cyl.replace("Ours", "Second"))})),
+        ("run_script", json!({"source": cyl, "dry_run": true})),
+        ("batch", json!({"commands": [step, bad]})),
+        ("batch", json!({"commands": [step], "dry_run": true})),
+    ];
+    for (name, args) in cases {
+        // Nobody else at the design: it goes back, as before.
+        let (mut s, _) = app_with_a_person(Edits::Never, false);
+        let body = tool_body(&raw_tool(&mut s, name, args.clone()));
+        assert_eq!(body["rolled_back"], true, "{name} {args}: {body}");
+        assert_eq!(body["rollback_refused"], Value::Null, "{name} {args}: {body}");
+        assert!(body_names(&mut s).is_empty(), "{name} {args}");
+
+        for edits in [Edits::During, Edits::After] {
+            let (mut s, _) = app_with_a_person(edits, false);
+            let reply = raw_tool(&mut s, name, args.clone());
+            assert_eq!(reply["result"]["isError"], true, "{edits:?} {name} {args}: {reply}");
+            let body = tool_body(&reply);
+            assert_eq!(body["rolled_back"], false, "{edits:?} {name} {args}: {body}");
+            assert_eq!(body["ok"], false, "{edits:?} {name} {args}: {body}");
+            let why = if body["rollback_refused"].is_null() { &body["restore_error"] } else { &body["rollback_refused"] };
+            assert!(why.as_str().is_some_and(|w| w.contains("someone else")), "{edits:?} {name} {args}: {body}");
+            let names = body_names(&mut s);
+            assert!(names.contains(&"Theirs".to_string()) && names.contains(&"Ours".to_string()), "{edits:?} {name} {args}: {names:?}");
+        }
+    }
+}
+
+/// #42153: so did `check_parameters`, which said `restored: true`. The tried values then stay, and
+/// the reply says so and gives the expressions to set back.
+#[test]
+fn check_parameters_keeps_what_someone_else_made_meanwhile() {
+    let start = |edits: Edits, old: bool| {
+        let (mut s, seen) = app_with_a_person(edits, old);
+        let add = json!({"id": "parameters.add", "params": {"name": "len", "expression": "20 mm + 10 mm"}});
+        tool(&mut s, "call_command", add);
+        let ours = json!({"length": "len", "width": 10, "height": 10, "operation": "new", "body_name": "Ours"});
+        tool(&mut s, "call_command", json!({"id": "solid.box", "params": ours}));
+        (s, seen)
+    };
+    let volume = |s: &mut Server| tool(s, "measure", json!({"body": "Ours"}))["bodies"][0]["volume_mm3"].as_f64().unwrap();
+    let good = json!({"set": {"len": 60}, "report": ["measure", "errors"]});
+    // The values go in, and the report then fails.
+    let bad = json!({"set": {"len": 60}, "report": ["measure"], "bodies": ["Nope"]});
+    // The change itself is refused: no value goes in.
+    let refused = json!({"set": {"len": "20 mm +"}, "report": ["measure"]});
+
+    // Nobody else at the design, and an app that does not say its revisions: it goes back, as before.
+    for old in [false, true] {
+        let (mut s, seen) = start(Edits::Never, old);
+        let body = tool_body(&raw_tool(&mut s, "check_parameters", good.clone()));
+        assert_eq!((&body["restored"], &body["previous"]), (&json!(true), &Value::Null), "{body}");
+        assert!(!seen.lock().unwrap().1.iter().any(|m| m.contains("document.revision")), "{:?}", seen.lock().unwrap().1);
+        assert!((volume(&mut s) - 3000.0).abs() < 1e-6);
+    }
+
+    for edits in [Edits::During, Edits::After] {
+        for (args, tried) in [(&good, 6000.0), (&bad, 6000.0), (&refused, 3000.0)] {
+            let (mut s, _) = start(edits, false);
+            let reply = raw_tool(&mut s, "check_parameters", args.clone());
+            assert_eq!(reply["result"]["isError"], true, "{edits:?} {args}: {reply}");
+            let body = tool_body(&reply);
+            assert_eq!(body["restored"], false, "{edits:?} {args}: {body}");
+            assert!(body["restore_error"].as_str().is_some_and(|w| w.contains("someone else")), "{edits:?} {args}: {body}");
+            // Undo would take their box back first.
+            assert!(!body["restore_error"].as_str().unwrap().contains("undo"), "{edits:?} {args}: {body}");
+            assert!(body["note"].as_str().is_some_and(|n| n.contains("not undo")), "{edits:?} {args}: {body}");
+            assert_eq!(body["previous"], json!({"len": "20 mm + 10 mm"}), "{edits:?} {args}: {body}");
+            assert_eq!(body_names(&mut s), ["Ours", "Theirs"], "{edits:?} {args}");
+            assert!((volume(&mut s) - tried).abs() < 1e-6, "what went in stays: {edits:?} {args}");
+            // As the note says: the value goes back, and their box stays.
+            tool(&mut s, "set_parameter", json!({"name": "len", "value": body["previous"]["len"]}));
+            assert!((volume(&mut s) - 3000.0).abs() < 1e-6, "{edits:?} {args}");
+            assert_eq!(body_names(&mut s), ["Ours", "Theirs"], "{edits:?} {args}");
+        }
+    }
+}
+
+/// The revisions come with the replies: nothing more is asked of the app. A script that goes
+/// through keeps everyone's edits, and with an app that does not say them a rollback is as before.
+#[test]
+fn watching_for_someone_elses_edit_asks_the_app_nothing_more() {
+    let ours = "solid.cylinder({diameter: 4, height: 9, operation: \"new\", body_name: \"Ours\"});\ninspect.measure({});";
+    let (mut s, seen) = app_with_a_person(Edits::After, false);
+    let body = tool_body(&raw_tool(&mut s, "run_script", json!({"source": ours, "deltas": false})));
+    assert_eq!(body["ok"], true, "{body}");
+    assert!(!seen.lock().unwrap().1.iter().any(|m| m.contains("document.revision")), "{:?}", seen.lock().unwrap().1);
+    assert_eq!(body_names(&mut s), ["Ours", "Theirs"]);
+
+    let (mut s, seen) = app_with_a_person(Edits::Never, true);
+    let body = tool_body(&raw_tool(&mut s, "run_script", json!({"source": format!("{ours}\nthrow new Error('stop');")})));
+    assert_eq!(body["rolled_back"], true, "{body}");
+    assert!(!seen.lock().unwrap().1.iter().any(|m| m.contains("document.revision")), "{:?}", seen.lock().unwrap().1);
+    assert!(body_names(&mut s).is_empty());
+}
+
+/// What is no one else's change: a command sent twice after a lost connection, one refused here
+/// before it was sent, and one whose reply did not come.
+#[test]
+fn a_steps_own_doings_are_not_someone_elses_edit() {
+    use crate::backend::Revisions::{self, NoReply, Said, Unsaid};
+    use crate::own_steps::OwnSteps;
+    struct Says(Revisions, Vec<Value>);
+    impl crate::Backend for Says {
+        fn call(&mut self, _method: &str, params: Value) -> Result<Value, String> {
+            self.1.push(params);
+            Ok(json!({}))
+        }
+        fn has_ui(&self) -> bool {
+            true
+        }
+        fn describe(&self) -> String {
+            String::new()
+        }
+        fn last_revisions(&self) -> Revisions {
+            self.0
+        }
+    }
+    let after = |says: &[(Revisions, bool)]| {
+        let mut b = Says(Said { before: Some(1), after: 1 }, Vec::new());
+        let mut own = OwnSteps::begin(&b);
+        for (said, ok) in says {
+            b.0 = *said;
+            own.ran(&mut b, "solid.box", *ok);
+        }
+        own.go_back(&mut b, 7).map(|()| b.1[0]["params"]["expected_revision"].as_u64())
+    };
+    let said = |before, after| Said { before, after };
+    assert_eq!(after(&[(said(Some(1), 2), true)]), Ok(Some(2)));
+    assert_eq!(after(&[(said(None, 3), true), (said(Some(3), 4), true)]), Ok(Some(4)), "sent twice");
+    assert_eq!(after(&[(said(Some(1), 2), true), (Unsaid, false)]), Ok(Some(2)), "never sent");
+    assert_eq!(after(&[(said(Some(1), 2), true), (NoReply, false)]), Ok(None), "no reply");
+    assert!(after(&[(said(Some(1), 2), true), (said(Some(3), 4), true)]).is_err(), "someone else's");
+}
+
+/// A restore that was sent twice may have failed on its own first run: the reply says that it is
+/// not known whether the design went back. After a refusal nothing more is sent: the checkpoint's
+/// number may be another one's in the design shown by then.
+#[test]
+fn a_restore_sent_twice_is_not_someone_elses_edit() {
+    use crate::backend::Revisions::{self, Said};
+    use crate::own_steps::{OwnSteps, explained};
+    struct Moved(Revisions, usize);
+    impl crate::Backend for Moved {
+        fn call(&mut self, _method: &str, _params: Value) -> Result<Value, String> {
+            self.1 += 1;
+            Err("refused to restore checkpoint 7: design revision moved from 1 to 2 (external edit detected)".into())
+        }
+        fn has_ui(&self) -> bool {
+            true
+        }
+        fn describe(&self) -> String {
+            String::new()
+        }
+        fn last_revisions(&self) -> Revisions {
+            self.0
+        }
+    }
+    let cases = [
+        (Said { before: None, after: 1 }, "did not confirm"),
+        (Revisions::NoReply, "did not confirm"),
+        (Said { before: Some(1), after: 1 }, "someone else"),
+    ];
+    for (said, says) in cases {
+        let mut b = Moved(said, 0);
+        let why = OwnSteps::begin(&b).go_back(&mut b, 7).unwrap_err();
+        assert!(why.contains(says) && explained(&why), "{said:?}: {why}");
+        assert_eq!(b.1, 1, "{said:?}: the restore and nothing after it");
+    }
+}
+
+/// An agent learns from the tool itself that `inspect_design` tells which bodies are hidden, in
+/// both output modes: agents that did not know cast thousands of rays to find out.
+#[test]
+fn inspect_design_tells_and_describes_which_bodies_are_hidden() {
+    for compact in [false, true] {
+        let opts = crate::Options { compact, ..Default::default() };
+        let tools = crate::tool_definitions_with(opts);
+        let described = tools.iter().find(|t| t["name"] == "inspect_design").unwrap()["description"].as_str().unwrap();
+        assert!(described.contains("`visible`: false for a body hidden"), "compact {compact}: {described}");
+        let mut s = server().with_options(opts);
+        for (name, x) in [("Shown", 0), ("Hidden", 20)] {
+            let params = json!({"length": 5, "width": 5, "height": 5, "corner": [x, 0, 0], "body_name": name, "operation": "new"});
+            tool(&mut s, "execute", json!({"command": "solid.box", "params": params}));
+        }
+        tool(&mut s, "execute", json!({"command": "browser.visibility", "params": {"items": ["Hidden"], "visible": false}}));
+        for measure in [false, true] {
+            let r = tool(&mut s, "inspect_design", json!({"measure": measure}));
+            let seen: Vec<_> = r["bodies"].as_array().unwrap().iter().map(|b| (b["name"].clone(), b["visible"].clone())).collect();
+            assert_eq!(seen, [(json!("Shown"), json!(true)), (json!("Hidden"), json!(false))], "compact {compact}, measure {measure}");
         }
     }
 }
