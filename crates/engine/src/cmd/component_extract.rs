@@ -1175,12 +1175,21 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
     // parts placed inside it and elsewhere come along as they are
     let goes = |c: &u64| sc.subtree.contains(c) || sc.along.contains(c);
     let to_root = |c: u64| if c == comp || !goes(&c) { 0 } else { c };
+    // A placement in the new design. What was built in a component that stays here, for a body moved
+    // in from it, is at the new design's root, which has no placement.
+    let outside: BTreeSet<u64> = source.occurrences.iter().filter(|o| !goes(&o.component)).map(|o| o.id).collect();
+    let rebase_path = |path: &mut Vec<u64>| {
+        local_path(path, &sc.own);
+        if path.last().is_some_and(|o| outside.contains(o)) {
+            path.clear();
+        }
+    };
     // A plane on a face of the component is on that face in the new design.
     let rebase = |plane: &mut PlaneRef| {
         if let Some(anchor) = crate::cmd::sketch::face::anchor_mut(plane) {
             anchor.component = to_root(anchor.component);
-            local_path(&mut anchor.path, &sc.own);
-            local_path(&mut anchor.author_path, &sc.own);
+            rebase_path(&mut anchor.path);
+            rebase_path(&mut anchor.author_path);
         }
     };
     let mut part = (**source).clone();
@@ -1229,14 +1238,10 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
                 *to = to_root(*to);
             }
             FeatureKind::Mirror { placements, .. } => {
-                for path in placements {
-                    local_path(path, &sc.own);
-                }
+                placements.iter_mut().for_each(rebase_path);
             }
             FeatureKind::Pattern { pattern, placements, .. } => {
-                for path in placements {
-                    local_path(path, &sc.own);
-                }
+                placements.iter_mut().for_each(rebase_path);
                 let members = match pattern {
                     solidcraft_doc::PatternKind::Rectangular { skip_members, .. }
                     | solidcraft_doc::PatternKind::Circular { skip_members, .. }
@@ -1246,13 +1251,13 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
                 // Rebase dormant identities too, so they can match when the copy returns.
                 for member in members {
                     if let solidcraft_doc::PatternMemberKey::Stable(solidcraft_doc::PatternMemberIdentity::Body { path, .. }) = &mut member.2 {
-                        local_path(path, &sc.own);
+                        rebase_path(path);
                     }
                 }
             }
             FeatureKind::Emboss { face: Some(face), .. } => {
-                local_path(&mut face.path, &sc.own);
-                local_path(&mut face.author_path, &sc.own);
+                rebase_path(&mut face.path);
+                rebase_path(&mut face.author_path);
             }
             _ => {}
         }
@@ -4858,6 +4863,52 @@ mod tests {
         run(&mut s, "sketch.finish", json!({}));
         run(&mut s, "solid.revolve", json!({"sketch": "Ring", "axis": "Z", "operation": "new", "to": {"face": [0, 11, 0]}, "body_name": "Bend"}));
         extracts_unchanged(s, "revolve to a face", 2);
+    }
+
+    /// A body built in one component and moved into another takes the features on its own faces
+    /// along when that one is extracted (#45154).
+    #[test]
+    fn a_body_moved_in_goes_with_the_features_on_its_own_faces() {
+        let circle = |s: &mut Session, plane: Value| {
+            run(s, "sketch.create", json!({"plane": plane, "name": "Circle"}));
+            run(s, "sketch.circle.center", json!({"center": [10, 10], "radius": 5}));
+            run(s, "sketch.finish", json!({}));
+        };
+        let boss = |s: &mut Session| {
+            circle(s, json!({"face": [20, 15, 10]}));
+            run(s, "solid.extrude", json!({"sketch": "Circle", "distance": 4, "operation": "join"}));
+        };
+        let mirror = |s: &mut Session| drop(run(s, "solid.mirror", json!({"bodies": ["Plate"], "plane": {"face": [40, 15, 5]}})));
+        let emboss = |s: &mut Session| {
+            circle(s, json!("XY"));
+            run(s, "solid.emboss", json!({"sketch": "Circle", "face": [20, 15, 10], "depth": 1}));
+        };
+        // A ring's quarter, turned about z from the xz plane to the plate's near end.
+        let turn = |s: &mut Session| {
+            run(s, "sketch.create", json!({"plane": "XZ", "name": "Ring"}));
+            run(s, "sketch.rectangle.two_point", json!({"p0": [50, 0], "p1": [55, 4]}));
+            run(s, "sketch.finish", json!({}));
+            let to = json!({"face": [0, 15, 5]});
+            run(s, "solid.revolve", json!({"sketch": "Ring", "axis": "Z", "operation": "new", "to": to, "body_name": "Bend"}));
+        };
+        let kinds: [(&str, &dyn Fn(&mut Session), usize); 4] =
+            [("boss", &boss, 1), ("mirror", &mirror, 2), ("emboss", &emboss, 1), ("turn", &turn, 2)];
+        for (kind, build, bodies) in kinds {
+            for nested in [false, true] {
+                let mut s = Session::default();
+                if nested {
+                    run(&mut s, "component.create", json!({"name": "Bench"}));
+                }
+                run(&mut s, "component.create", json!({"name": "Maker"}));
+                run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Plate"}));
+                build(&mut s);
+                run(&mut s, "component.activate", json!({"component": 0}));
+                run(&mut s, "component.create", json!({"name": "Part", "activate": false}));
+                let names: Vec<String> = volumes(&s).into_keys().collect();
+                run(&mut s, "component.move_bodies", json!({"bodies": names, "component": "Part"}));
+                extracts_unchanged(s, &format!("moved in {kind} {nested}"), bodies);
+            }
+        }
     }
 
     /// A picture on a face of the component is on that face in the new design.
