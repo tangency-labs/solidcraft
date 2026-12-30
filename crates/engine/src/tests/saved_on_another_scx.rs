@@ -1,6 +1,7 @@
 //! Designs saved by builds on an earlier scx (behaviour decision 174, APP-99): their saved bodies are read,
 //! whatever record format of scx's they are in, and held against the rebuild as those a release saved are.
-//! `scx-record-31` files were saved by the CLI of round 42, `scx-record-27` ones by round 41's.
+//! `scx-record-37` files were saved by the CLI of round 54, the last on scx 0.4.0, `scx-record-31` ones by
+//! round 42's, `scx-record-27` ones by round 41's.
 
 use super::*;
 
@@ -27,7 +28,7 @@ fn saved_volumes(file: &str) -> Vec<f64> {
 /// A block of 10 x 20 x 30 comes out as it was saved, and so nothing is said.
 #[test]
 fn a_block_saved_on_an_earlier_scx_is_held_against_its_rebuild() {
-    for file in ["block-scx-record-27.sc", "block-scx-record-31.sc"] {
+    for file in ["block-scx-record-27.sc", "block-scx-record-31.sc", "block-scx-record-37.sc"] {
         let saved = saved_volumes(file);
         assert!(saved.len() == 1 && (saved[0] - 6000.0).abs() < 1e-9, "{file}: {saved:?}");
         let (mut s, said) = opened(file);
@@ -56,7 +57,8 @@ fn a_body_that_differs_from_what_an_earlier_scx_saved_is_kept_as_saved() {
 #[test]
 fn a_body_without_its_history_saved_on_an_earlier_scx_opens_with_its_shape() {
     let want = 6000.0 - 120.0 * PI;
-    for file in ["block-without-history-scx-record-27.sc", "block-without-history-scx-record-31.sc"] {
+    for record in [27, 31, 37] {
+        let file = &format!("block-without-history-scx-record-{record}.sc");
         let saved = saved_volumes(file);
         assert!(saved.len() == 1 && (saved[0] - want).abs() < 1e-6, "{file}: {saved:?}");
         let (mut s, said) = opened(file);
