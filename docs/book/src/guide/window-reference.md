@@ -159,7 +159,7 @@ tree are also in the Browser panel's **⋯** menu and can be rebound in **Prefer
 Shortcuts**. Browser search (`Ctrl+F`) matches group names too.
 
 Components start closed, so a large assembly opens as a
-short list; open one with its fold arrow, or use **Find in Browser** on a body to open the rows
+short list; open one with its fold arrow, or use **Find in › Find in Browser** on a body to open the rows
 down to it (**Preferences › Interface › Components start open** opens every component from the
 start, as before). **Preferences › Layout › Browser rows start closed** (off by default) starts
 folders closed too, and components whatever **Components start open** says: they open with
@@ -424,7 +424,17 @@ different folders, the sketch keeps a row of its own. The timeline along the bot
 features in creation order, so picking **Under their feature** while the History is only at the
 bottom also turns on **Show History in the Browser**.
 
-Feature Folders can contain joints as well as features; closing a folder hides both behind one tile.
+**Folders** keep the features of a long History together. Right-click a feature, or one of several
+selected features, in the History or in the Browser's Features folder:
+
+- **New Folder** puts them in a new folder and asks for its name. The features must be next to each
+  other in the History.
+- **Move to Folder** lists the design's folders. Features that are not next to the folder move there;
+  SolidCraft refuses the move when a feature would fail in its new place.
+- **Move out of Folder** takes them out again.
+
+The same entries are in a folder's own menu, and **New Folder** and **Move to Folder** are in the
+command search. A folder can hold joints as well as features; closing it hides both.
 
 Click the view button in the History's header, with History placed at the **Bottom**, for a multi-track
 component matrix view that maps features across their owning components, visualizes cross-component actions

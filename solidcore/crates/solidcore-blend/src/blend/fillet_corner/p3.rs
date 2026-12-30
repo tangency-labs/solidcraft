@@ -690,7 +690,8 @@ impl FilletCorner {
         if !self.extended_surface_patch {
             let shape = if self.seam_cap.is_some() {
                 Some(CornerShape::SeamCapEndFaceNotExtended)
-            } else if self.wide_cap() {
+            } else if self.wide_cap() || !self.foot_ribs.is_empty() {
+                // (a turned-back cap that stops where the foot edge starts has three edges)
                 Some(CornerShape::WideCapEndFaceNotExtended)
             } else {
                 None
@@ -2235,6 +2236,10 @@ impl FilletCorner {
         let mut curve1 = bspline_curve(env.pseudo, fe_on_extended_edge)?;
         let mut curve2 = bspline_curve(env.pseudo, fe_on_edge)?;
 
+        // Not upstream: the patch takes the joined curve's parameter as its own, so the pieces
+        // meet at one speed
+        match_speed_at_join(&curve1, &mut curve2)?;
+
         // join the 2 curves (JoinWith is virtual: SmLine and SmEllipse override it)
         join_with(&*env.k, &mut curve1, true, &mut curve2, false)?;
         // upstream joins the edges' curve objects in place: the edits go back into the
@@ -2987,6 +2992,43 @@ impl FilletCorner {
         // all done
         Ok(())
     }
+}
+
+/// Not upstream: rescales `next`'s parameter so that it starts at the speed `first` ends at;
+/// neither curve's shape changes. A join shifts the second piece's parameter to follow on the
+/// first's but keeps its scale. The two pieces of a 3x2 mixed corner's side edge come from
+/// different places (the traced intersection of its extended faces, and the body's own edge),
+/// so their speeds can differ twentyfold at the corner's vertex. A patch filled along a side
+/// with such a jump has the faster piece in a sliver of its domain, and its control net folds
+/// back on itself there. Two ellipses are left alone (their own join makes one of them), and
+/// so is a piece without a speed at the join.
+///
+/// # Errors
+/// Those of the evaluations.
+fn match_speed_at_join(first: &Curve, next: &mut Curve) -> Result<()> {
+    let CurveKind::BSpline(first) = first.kind() else {
+        return Ok(());
+    };
+    if let Some(net) = bspline_part(next) {
+        *next = Curve::from(net);
+    }
+    let CurveKind::BSpline(next) = next.kind_mut() else {
+        return Ok(());
+    };
+    let speed = |c: &BSplineCurve, t: f64, from_left: bool| -> Result<f64> {
+        let at = c.evaluate(t, 1, from_left, false)?;
+        Ok(at.get(1).map_or(0.0, |d| d.length()))
+    };
+    let span = next.natural_interval();
+    let ends_at = speed(first, first.natural_interval().max(), true)?;
+    let starts_at = speed(next, span.min(), false)?;
+    let length = span.length() * (starts_at / ends_at);
+    let end = span.min() + length;
+    // Far from zero a short length can round away: `end` is then the start itself.
+    if end.is_finite() && length > crate::math::EFF_ZERO && end > span.min() {
+        next.scale_knot_vector(span.min(), end)?;
+    }
+    Ok(())
 }
 
 /// `SmBSplineCurve::JoinWith` (virtual) on an edge's curve: the `SmLine` and `SmEllipse`
@@ -3832,13 +3874,13 @@ mod tests {
         let fil = add_eu(&mut b, e_fil, OrientType::Same, v);
         let fil_radial = add_eu(&mut b, e_fil, OrientType::Opposite, w);
         let side1 = add_eu(&mut b, e_side, OrientType::Same, v);
-        let _side1_mate = add_eu(&mut b, e_side, OrientType::Opposite, w);
+        let side1_mate = add_eu(&mut b, e_side, OrientType::Opposite, w);
         // the clockwise neighbour of the filleted edge use and the counter-clockwise
         // neighbour of its radial coincide: the 2x1 case, the second side is its mate
         b.edgeuse_mut(fil).unwrap().cw = Some(side1);
         b.edgeuse_mut(fil_radial).unwrap().ccw = Some(side1);
         // Create's walk closes through the mate's clockwise neighbour
-        b.edgeuse_mut(_side1_mate).unwrap().cw = Some(fil_radial);
+        b.edgeuse_mut(side1_mate).unwrap().cw = Some(fil_radial);
 
         let raw = p1::check_nx1_degeneracy(&k, &mut b, v, fil);
         assert!(
@@ -3948,7 +3990,7 @@ mod tests {
             v,
             EdgeuseOwner::Loopuse(None),
         );
-        let _side1_mate = add_eu(
+        let side1_mate = add_eu(
             &mut b,
             e_side,
             OrientType::Opposite,
@@ -3957,7 +3999,7 @@ mod tests {
         );
         b.edgeuse_mut(fil).unwrap().cw = Some(side1);
         b.edgeuse_mut(fil_radial).unwrap().ccw = Some(side1);
-        b.edgeuse_mut(_side1_mate).unwrap().cw = Some(fil_radial);
+        b.edgeuse_mut(side1_mate).unwrap().cw = Some(fil_radial);
 
         let raw = p1::check_nx1_degeneracy(&k, &mut b, v, fil);
         assert!(
@@ -4145,6 +4187,28 @@ mod tests {
         }
         assert!(corner.surfaces.is_empty());
         assert!(corner.surface_faces.is_empty());
+    }
+
+    /// A cap that stops at the end face's corner has three edges, as a plain cap has, and
+    /// the rib's piece past the corner beside them. It needs its end patch all the same;
+    /// a plain cap of three edges does not.
+    #[test]
+    fn a_cap_that_stops_at_the_corner_needs_its_end_patch() {
+        let mut corner = FilletCorner::new(FilletCornerKind::NByOne, None, None, None, 1e-3, 0.1);
+        corner.edges = (0..3).map(EdgeId::from_index).collect();
+        corner.extended_surface_patch = false;
+        assert!(corner.cap_needs_its_end_patch().is_ok());
+        corner.foot_ribs = vec![EdgeId::from_index(3)];
+        assert!(!corner.wide_cap());
+        let e = corner.cap_needs_its_end_patch().unwrap_err();
+        assert_eq!(
+            e.blend_failure(),
+            Some(&BlendFailure::CornerShapeNotBuilt(
+                CornerShape::WideCapEndFaceNotExtended,
+            ))
+        );
+        corner.extended_surface_patch = true;
+        assert!(corner.cap_needs_its_end_patch().is_ok());
     }
 
     #[test]

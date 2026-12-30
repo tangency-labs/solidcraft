@@ -17,7 +17,7 @@ use solidcraft_engine::Sel;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::geom::prelude::*;
 
-use super::{Freedom, Place, PlaceSource, Spec, circle, face_pick, vec3_of};
+use super::{Freedom, Place, PlaceSource, Spec, circle, face_pick_hit, vec3_of};
 use crate::SolveApp;
 use crate::dialogs::{Dialog, Kind};
 use crate::viewport::Hit;
@@ -84,7 +84,8 @@ fn places(app: &SolveApp, d: &Dialog) -> Vec<Place> {
 /// refused with why.
 fn move_to(app: &SolveApp, d: &mut Dialog, hits: &[Hit], key: usize) -> bool {
     let s = &app.session;
-    let Some(to) = face_pick(d, s, hits) else { return false };
+    let Some((hit, to)) = face_pick_hit(app, d, hits) else { return false };
+    crate::dialogs::keep_picked_point(d, &hit, &to);
     match crate::hole_refs::freedom(s, d, key) {
         Freedom::Plane if crate::hole_place::several(app, d) => crate::hole_place::several_change_item(s, d, key, Some(to)),
         Freedom::Plane => crate::hole_place::move_place(d, s, key, to),
@@ -104,15 +105,15 @@ fn move_to(app: &SolveApp, d: &mut Dialog, hits: &[Hit], key: usize) -> bool {
 }
 
 /// The hole's mouth on the face: the counterbore's or countersink's diameter, else the bore's (a
-/// tapped hole's tap drill).
+/// tapped hole's tap drill), each as it is cut with the print allowance (#36051).
 fn footprint(app: &SolveApp, d: &Dialog, base: Vec3, n: Vec3) -> Vec<Vec3> {
     let Kind::Hole { diameter, kind, cb_diameter, cs_diameter, opts, .. } = &d.kind else { return Vec::new() };
     let doc = &app.session.doc;
     let changed = crate::hole_params::values(doc, &d.kind);
     let read = |text: &str, kind: ValueKind| crate::hole_params::read(doc, changed.as_ref(), text, kind);
     let mouth = match kind {
-        1 => read(cb_diameter, ValueKind::Length),
-        2 => read(cs_diameter, ValueKind::Length),
+        1 => crate::dialogs_hole::recess_diameter(doc, opts, 1, cb_diameter, &read),
+        2 => crate::dialogs_hole::recess_diameter(doc, opts, 2, cs_diameter, &read),
         _ => crate::dialogs_hole::bore_diameter(doc, diameter, opts, &read),
     };
     circle(base, n, mouth.unwrap_or(0.0).abs() * 0.5)

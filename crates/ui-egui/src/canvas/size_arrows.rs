@@ -28,7 +28,7 @@ pub(crate) mod hole;
 const SHORTEST: f32 = 10.0;
 
 /// How far out an arrow in the way of another moves at a time (logical points), and how many
-/// places it tries.
+/// places it tries, at the arrows' usual size.
 const STEP_OUT: f32 = 20.0;
 const PLACES: u8 = 8;
 
@@ -142,6 +142,7 @@ pub(super) fn show(
         return covered;
     }
     let ctx = ui.ctx().clone();
+    let scale = super::arrow_scale(&ctx);
     let before = ctx.data(|m| m.get_temp::<Pulled>(pulled_id())).filter(|p| p.opened == d.opened);
     let mut pulled = before.map(|p| Pulled { held: false, ..p });
     // Where the value box of the size pulled last hangs: the arrow's tail and tip.
@@ -150,7 +151,7 @@ pub(super) fn show(
     for (size, stand) in sizes.iter().zip(stands) {
         let drawn = stand.and_then(|stand| pull(app, ui, painter, proj, d, size, stand, first_inks(), grid_ctx));
         if let Some(line) = drawn {
-            covered.push(super::arrow_grab(line.0, line.1));
+            covered.push(super::arrow_grab(line.0, line.1, scale));
         }
         let id = arrow_id(size.key);
         if pulling(&ctx, d, id) {
@@ -179,8 +180,8 @@ pub(super) fn show(
     let label = crate::dialogs::primitive_label(size.key);
     let mut obstacles = crate::place_gizmo::value_box_obstacles(app, d);
     obstacles.extend_from_slice(&covered);
-    let place = BoxPlace { handles: Some(super::arrow_grab(tail, tip)), handle_obstacles: &obstacles, ..super::box_place(app, proj) };
-    let rect = super::keep_in_view(super::past_arrow(tail, tip, super::box_size(ui, area, label, None)), place.view);
+    let place = BoxPlace { handles: Some(super::arrow_grab(tail, tip, scale)), handle_obstacles: &obstacles, ..super::box_place(app, proj) };
+    let rect = super::keep_in_view(super::past_arrow(tail, tip, super::box_size(ui, area, label, None), scale), place.view);
     let at = crate::place_gizmo::yield_box(ui, tip, super::clear_of_dialog(rect, place).min);
     if let Some(text) = text_mut(d, size.key) {
         super::value_box_with(ui, label, text, at, pulled.held, false, BoxPlace { dialog: None, ..place });
@@ -206,7 +207,8 @@ fn stands(app: &SolveApp, ctx: &egui::Context, proj: &Proj, d: &Dialog, sizes: &
     let half_height = app.cam.half_height();
     let held = |size: &Size| crate::motion::primary_dragging(ctx, arrow_id(size.key));
     // As near as a press on one arrow's tip and one on another's stem come.
-    let apart = super::ARROW_TIP * 0.5 + super::ARROW_STEM_REACH;
+    let scale = super::arrow_scale(ctx);
+    let apart = (super::ARROW_TIP * 0.5 + super::ARROW_STEM_REACH) * scale;
     let mut taken: Vec<(Pos2, Pos2)> = Vec::new();
     let mut order: Vec<(usize, &Size)> = sizes.iter().enumerate().collect();
     order.sort_by_key(|(_, size)| !held(size));
@@ -216,7 +218,7 @@ fn stands(app: &SolveApp, ctx: &egui::Context, proj: &Proj, d: &Dialog, sizes: &
         let at = wall(size, Some(l));
         let Some(tail) = proj.to_screen(at) else { continue };
         let line = |clear: f32| {
-            let tip = proj.to_screen(at + size.wall.dir * super::px_length(proj, half_height, super::ARROW_STUB + clear))?;
+            let tip = proj.to_screen(at + size.wall.dir * super::px_length(proj, half_height, super::ARROW_SHORTEST * scale + clear))?;
             Some((super::arrow_start(tail, tip, clear), tip))
         };
         if line(0.0).is_none_or(|(_, tip)| (tip - tail).length() < SHORTEST) && !held(size) {
@@ -232,7 +234,7 @@ fn stands(app: &SolveApp, ctx: &egui::Context, proj: &Proj, d: &Dialog, sizes: &
         let clear = if held(size) {
             ctx.data(|m| m.get_temp::<f32>(kept)).unwrap_or(first)
         } else {
-            (0..PLACES).map(|k| first + STEP_OUT * f32::from(k)).find(|clear| line(*clear).is_some_and(free)).unwrap_or(first)
+            (0..PLACES).map(|k| first + STEP_OUT * scale * f32::from(k)).find(|clear| line(*clear).is_some_and(free)).unwrap_or(first)
         };
         ctx.data_mut(|m| m.insert_temp(kept, clear));
         taken.extend(line(clear));
@@ -272,6 +274,7 @@ fn pull(
         l,
         signed: false,
         clear_px: stand.clear,
+        keep_clear: false,
         look: ArrowLook::Plain,
         max: None,
         head_on_value: false,

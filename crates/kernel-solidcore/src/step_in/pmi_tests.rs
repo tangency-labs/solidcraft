@@ -145,7 +145,7 @@ fn the_pmi_the_writer_writes_reads_back_as_given() {
     let (bodies, pmi) = every_kind();
     let written = export(&bodies, &pmi);
     let ex = p21::parse(&written.text).unwrap();
-    let (read, not_read) = read_ids(&ex);
+    let (read, _, not_read) = read_ids(&ex);
     assert_eq!(not_read, Vec::<String>::new());
     let ids = renamed(&pmi, |item| match item {
         PmiItem::Face(f) => PmiItem::Face(PmiFace { body: 0, face: written.face_ids[f.body][f.face] as usize }),
@@ -190,7 +190,7 @@ fn runouts_and_datum_sizes_of_older_exports_read_as_todays_do() {
         let imported = crate::step_import(text).unwrap();
         (read_ids(&p21::parse(text).unwrap()), step_read_pmi(text, &imported.bodies).unwrap())
     };
-    let ((ids, unread), on_bodies) = read(&today);
+    let ((ids, datum_ids, unread), on_bodies) = read(&today);
     assert_eq!((unread, &on_bodies.not_read), (vec![], &vec![]));
     let runouts: Vec<_> = ids.tolerances.iter().filter(|t| t.kind == PmiToleranceKind::CircularRunout).collect();
     assert_eq!(
@@ -199,7 +199,7 @@ fn runouts_and_datum_sizes_of_older_exports_read_as_todays_do() {
     );
     assert!(runouts.iter().all(|t| t.datums == [PmiDatumRef { label: "C".into(), material: None }]), "{runouts:?}");
     assert_eq!(ids.dimensions.iter().filter_map(|d| d.datum.as_deref()).collect::<Vec<_>>(), ["C"]);
-    assert_eq!(read(&older), ((ids, vec![]), on_bodies));
+    assert_eq!(read(&older), ((ids, datum_ids, vec![]), on_bodies));
 }
 
 /// RFC 0025 S4: export, import, read: every annotation comes back on the imported faces, edges
@@ -241,6 +241,30 @@ fn the_pmi_of_an_export_reads_back_on_the_imported_bodies() {
     assert_eq!(got, expected);
 }
 
+/// #38933: two parts of one file may each have a datum A, and each tolerance says which `DATUM` it
+/// names. The writer gives a letter once, so its datum B is relettered to A in the text. F2 names
+/// the first A (the block's bottom), and F3, which named A, B and C, now names both: its first two
+/// letters are the same and their ids are not.
+#[test]
+fn a_tolerance_says_which_of_two_datums_of_one_letter_it_names() {
+    let (bodies, pmi) = every_kind();
+    let written = export(&bodies, &pmi);
+    let relettered = written.text.replace("DATUM_FEATURE('B'", "DATUM_FEATURE('A'").replace(".F.,'B')", ".F.,'A')");
+    assert_ne!(relettered, written.text);
+    let imported = crate::step_import(&relettered).unwrap();
+    let read = step_read_pmi(&relettered, &imported.bodies).unwrap();
+    assert_eq!(read.not_read, Vec::<String>::new());
+    assert_eq!(read.pmi.datums.iter().map(|d| d.label.as_str()).collect::<Vec<_>>(), ["A", "A"]);
+    let ids = &read.datum_ids;
+    let [Some(first), Some(second)] = ids.datums[..] else { panic!("both have their DATUM: {ids:?}") };
+    assert_ne!(first, second);
+    // Datum C is the first size's; no other dimension establishes one.
+    let c = ids.dimensions[0].unwrap();
+    assert_eq!(ids.dimensions, [Some(c), None, None, None, None, None]);
+    // F1 to F6, as `every_kind` gives their datums.
+    assert_eq!(ids.tolerances, [vec![], vec![first], vec![first, second, c], vec![c], vec![], vec![first]]);
+}
+
 /// #36562: the file reads back the same whichever AP242 edition it declares, its bodies and every
 /// kind of PMI.
 #[test]
@@ -259,7 +283,7 @@ fn bodies_and_pmi_read_back_the_same_from_every_edition() {
     };
     let (first, geometry, annotations) = read(crate::Ap242Edition::First);
     assert_eq!((geometry.len(), annotations.pmi.datums.is_empty()), (3, false));
-    for edition in [crate::Ap242Edition::Third, crate::Ap242Edition::Fourth] {
+    for edition in [crate::Ap242Edition::Second, crate::Ap242Edition::Third, crate::Ap242Edition::Fourth] {
         let (text, bodies, pmi) = read(edition);
         assert!(text.contains(&edition.schema()) && !first.contains(&edition.schema()));
         assert_eq!((bodies, pmi), (geometry.clone(), annotations.clone()), "{edition:?}");
@@ -283,6 +307,11 @@ fn a_file_without_pmi_reads_none_and_what_cannot_be_read_is_listed() {
     assert_eq!(read.pmi.dimensions.len(), 3, "{:?}", read.not_read);
     assert_eq!(read.not_read.len(), 4, "{:?}", read.not_read);
     assert!(read.not_read.iter().any(|w| w.starts_with("tolerance `F3`") && w.contains("did not come in")), "{:?}", read.not_read);
+    // Datum C, on a pin's size, is left out, and `F4`, the third tolerance read, names it: the file
+    // still ties it to its feature.
+    let c = read.datum_ids.tolerances[2][0];
+    assert!(!read.datum_ids.dimensions.contains(&Some(c)) && read.datum_ids.established.contains(&c), "{:?}", read.datum_ids);
+    assert_eq!(read.datum_ids.established.len(), 3, "A, B and C: {:?}", read.datum_ids);
     assert!(step_read_pmi("not a step file", &[]).is_err());
 }
 
@@ -677,6 +706,12 @@ fn a_datum_with_letters_without_end_is_listed_by_their_start() {
     assert_eq!(read.pmi.datums.iter().map(|d| d.label.as_str()).collect::<Vec<_>>(), ["B"]);
     assert_eq!(read.pmi.dimensions.iter().map(|d| (d.value, d.datum.as_deref())).collect::<Vec<_>>(), [(8.0, None)]);
     assert_eq!(tolerance_names(&read), ["F1"]);
+    // Each list of ids is as long as the list it is for: B's `DATUM`, a size without its datum, and F1.
+    let ids = &read.datum_ids;
+    assert_eq!(ids.datums, [Some(220)]);
+    assert_eq!(ids.dimensions, [None]);
+    assert_eq!(ids.tolerances, [Vec::<u64>::new()]);
+    assert_eq!(ids.established.iter().copied().collect::<Vec<_>>(), [216, 220]);
 }
 
 /// #38934: a file whose PMI is only drawn says how much there is, whether callouts hold the
@@ -739,5 +774,97 @@ fn damaged_pmi_records_never_panic() {
         let text = sample.replace(END, &format!("{records}{END}"));
         let read = step_read_pmi(&text, &bodies).unwrap();
         assert!(!read.not_read.is_empty(), "values {i}");
+    }
+}
+
+#[test]
+fn drawn_pmi_text_keeps_links_on_members_and_does_not_infer_values_from_names() {
+    let records = r"#200=DRAUGHTING_CALLOUT('diameter 12',(#201,#202));
+#201=(ANNOTATION_CURVE_OCCURRENCE() ANNOTATION_OCCURRENCE() STYLED_ITEM('',(),#203));
+#203=GEOMETRIC_CURVE_SET('diameter',());
+#204=DIMENSIONAL_SIZE(#205,'diameter');
+#205=SHAPE_ASPECT('','',#13,.T.);
+#206=DRAUGHTING_MODEL_ITEM_ASSOCIATION('','',#204,#100,#201);
+#207=DRAUGHTING_MODEL_ITEM_ASSOCIATION('','',#204,#100,#200);
+#208=ANNOTATION_CURVE_OCCURRENCE('Flatness.1',(),#203);
+";
+    let file = |lines: &str| crate::STEP_WASHER.replace("ENDSEC;\nEND-ISO", &format!("{lines}ENDSEC;\nEND-ISO"));
+    let readings = step_read_callout_text(&file(records)).unwrap();
+    assert_eq!(readings.len(), 2);
+    assert_eq!(readings[0].semantic, [204]);
+    assert_eq!(readings[0].missing, [202]);
+    assert_eq!(readings[0].kinds, ["diameter"]);
+    assert!(readings[0].texts.is_empty());
+    assert_eq!(readings[1].item, 208);
+    assert!(readings[1].semantic.is_empty());
+    assert!(readings[1].texts.is_empty());
+    let duplicate = file("#200=DRAUGHTING_CALLOUT('a',());\n#200=DRAUGHTING_CALLOUT('b',());\n");
+    assert!(step_read_callout_text(&duplicate).is_err());
+}
+
+#[test]
+fn drawn_pmi_text_bounds_the_work_of_repeated_references() {
+    // The text itself fits. Expanding one long literal for every occurrence does not.
+    let text = "1".repeat(4096);
+    let members = vec!["#201"; 1025].join(",");
+    let records = format!(
+        "#200=DRAUGHTING_CALLOUT('a',({members}));\n#201=ANNOTATION_TEXT_OCCURRENCE('',(),#202);\n\
+         #202=TEXT_LITERAL('','{text}',#17,'',.RIGHT.,$);\n"
+    );
+    let file = crate::STEP_WASHER.replace("ENDSEC;\nEND-ISO", &format!("{records}ENDSEC;\nEND-ISO"));
+    let error = step_read_callout_text(&file).unwrap_err();
+    assert!(error.to_string().contains("too much STEP annotation text"), "{error}");
+}
+
+#[test]
+fn drawn_pmi_keeps_validation_text_and_missing_links_on_their_own_callout() {
+    let records = "#200=DRAUGHTING_CALLOUT('A',(#201));
+#201=ANNOTATION_CURVE_OCCURRENCE('',(),#202);
+#202=GEOMETRIC_CURVE_SET('',());
+#203=CHARACTERIZED_ITEM_WITHIN_REPRESENTATION('','',#201,#100);
+#204=PROPERTY_DEFINITION('pmi validation property','',#203);
+#205=PROPERTY_DEFINITION_REPRESENTATION(#204,#206);
+#206=REPRESENTATION('',(#207,#208,#209),#5);
+#207=DESCRIPTIVE_REPRESENTATION_ITEM('equivalent unicode string','12');
+#208=DESCRIPTIVE_REPRESENTATION_ITEM('count','1');
+#210=DRAUGHTING_CALLOUT('B',(#211));
+#211=ANNOTATION_CURVE_OCCURRENCE('',(),#202);
+#212=CHARACTERIZED_ITEM_WITHIN_REPRESENTATION('','',#210,#100);
+#213=PROPERTY_DEFINITION('pmi validation property','',#212);
+#214=PROPERTY_DEFINITION_REPRESENTATION(#213,#215);
+";
+    let file = crate::STEP_WASHER.replace("ENDSEC;\nEND-ISO", &format!("{records}ENDSEC;\nEND-ISO"));
+    let readings = step_read_callout_text(&file).unwrap();
+    assert_eq!(readings.len(), 2);
+    assert_eq!(readings[0].item, 200);
+    assert_eq!(readings[0].missing, [209]);
+    assert_eq!(readings[0].texts.len(), 1);
+    let text = &readings[0].texts[0];
+    assert_eq!((text.owner, text.record, text.text.as_str()), (201, 207, "12"));
+    assert_eq!(readings[1].item, 210);
+    assert_eq!(readings[1].missing, [215]);
+    assert!(readings[1].texts.is_empty());
+}
+
+#[test]
+fn drawn_pmi_reads_names_and_literals_on_simple_and_complex_items() {
+    let records = "#200=(DRAUGHTING_CALLOUT((#201)) GEOMETRICAL_TOLERANCE_CALLOUT() REPRESENTATION_ITEM('Bore'));
+#201=ANNOTATION_TEXT_OCCURRENCE('Label',(#204),#202);
+#202=TEXT_LITERAL('','10',#17,'',.RIGHT.,$);
+#203=(ANNOTATION_OCCURRENCE() ANNOTATION_TEXT_OCCURRENCE() DRAUGHTING_ANNOTATION_OCCURRENCE()
+      GEOMETRIC_REPRESENTATION_ITEM() REPRESENTATION_ITEM('Note') STYLED_ITEM((#204),#202));
+#204=PRESENTATION_STYLE_ASSIGNMENT(());
+#205=ANNOTATION_TEXT_OCCURRENCE('Free',(#204),#202);
+";
+    let file = crate::STEP_WASHER.replace("ENDSEC;\nEND-ISO", &format!("{records}ENDSEC;\nEND-ISO"));
+    let readings = step_read_callout_text(&file).unwrap();
+    assert_eq!(readings.len(), 3);
+    for (row, (item, name, owner)) in readings.iter().zip([(200, "Bore", 201), (203, "Note", 203), (205, "Free", 205)]) {
+        assert_eq!((row.item, row.name.as_str()), (item, name));
+        assert_eq!(row.occurrences, [owner]);
+        assert!(row.missing.is_empty());
+        assert_eq!(row.texts.len(), 1);
+        let text = &row.texts[0];
+        assert_eq!((text.owner, text.record, text.text.as_str(), text.placement), (owner, 202, "10", Some(17)));
     }
 }
