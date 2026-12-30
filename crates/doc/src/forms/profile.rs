@@ -59,6 +59,9 @@ pub struct ProfileFit {
     pub patch: kernel::Body,
     pub solid: kernel::Body,
     pub report: kernel::PatchReport,
+    /// The farthest the patch is from the rim and the guides it was fitted to
+    /// ([`kernel::PatchReport::farthest`]).
+    pub farthest: f64,
 }
 fn invalid(message: impl Into<String>) -> DocError {
     DocError::Invalid(message.into())
@@ -118,7 +121,7 @@ impl Profile {
         let mut mesh = patch.mesh(&kernel::MeshTolerance::chord(tolerance.min(0.05)))?;
         let (display_mesh, shared_guides) = partition::display_mesh(&patch, roots.as_deref(), self, cage, placement, tolerance, mesh)?;
         mesh = display_mesh;
-        let mut maximum = fit.report.gap.max(fit.report.point_gap);
+        let mut maximum = fit.farthest;
         let edges = cage.edges().map_err(|e| invalid(e.to_string()))?;
         let mut exact_guides = super::SelectionGuides::Unmapped("exact Form Surface fallback guide routing is unavailable".into());
         mesh.edges = if let Some(guides) = shared_guides {
@@ -427,7 +430,8 @@ impl Profile {
                 ..Default::default()
             };
             let (patch, report) = kernel::patch_edges_report(&open, &picks, &spec)?;
-            if report.gap > tolerance || report.point_gap > tolerance {
+            let farthest = report.farthest().ok_or_else(|| invalid("how closely the Form Surface fits is not known"))?;
+            if farthest > tolerance {
                 return Err(invalid("the Form Surface fit exceeds its requested tolerance"));
             }
             let missing: Vec<_> = kernel::trimmed_guides(&patch, &guides, tolerance)?
@@ -442,13 +446,13 @@ impl Profile {
                     && solid.shell_count() == 1
                     && solid.validity().is_empty()
                 {
-                    return Ok(ProfileFit { open, patch: partition.body, solid, report, patch_roots: Some(partition.roots) });
+                    return Ok(ProfileFit { open, patch: partition.body, solid, report, farthest, patch_roots: Some(partition.roots) });
                 }
                 let solid = kernel::stitch(&[&open, &patch], tolerance)?;
                 if solid.is_surface() || solid.shell_count() != 1 || !solid.validity().is_empty() {
                     return Err(invalid("the Form Surface did not sew into one valid solid"));
                 }
-                return Ok(ProfileFit { open, patch, solid, report, patch_roots: None });
+                return Ok(ProfileFit { open, patch, solid, report, farthest, patch_roots: None });
             }
             let previous = selected.len();
             for i in missing {

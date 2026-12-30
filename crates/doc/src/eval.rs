@@ -2231,7 +2231,8 @@ pub(crate) fn append_warning(warning: &mut Option<String>, note: String) {
 /// Say in `warning` how far `what` ("patch", "surface"), filled over a loop, leaves the heights of
 /// that loop, where the fill's `report` tells it ([`kernel::PatchReport::past`]).
 fn note_past_loop(warning: &mut Option<String>, what: &str, report: &kernel::PatchReport) {
-    let Some(past) = report.past else { return };
+    // A kernel that didn't measure it has nothing to say here.
+    let kernel::PastHeights::Past(past) = report.past else { return };
     // Found to a thousandth of itself: three figures.
     let mm = |v: f64| show_mm(format!("{v:.2e}").parse().unwrap_or(v));
     append_warning(

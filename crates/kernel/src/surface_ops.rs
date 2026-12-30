@@ -425,6 +425,17 @@ mod tests {
         (sheet, [Vec3::new(0.0, -5.0, 0.0), Vec3::new(5.0, 0.0, 0.0), Vec3::new(0.0, 5.0, 0.0), Vec3::new(-5.0, 0.0, 0.0)])
     }
 
+    /// The round side of a cylinder of radius 20 along x with a hole of radius 5 drilled down into it
+    /// from above, and four points of the hole's rim, which isn't flat.
+    fn holed_cylinder() -> (Body, [Vec3; 4]) {
+        let round = crate::cylinder(Vec3::new(-30.0, 0.0, 0.0), Vec3::X, 20.0, 60.0).unwrap();
+        let drill = crate::cylinder(Vec3::ZERO, Vec3::Z, 5.0, 30.0).unwrap();
+        let drilled = crate::boolean(&round, &drill, crate::BoolOp::Cut).unwrap().unwrap();
+        let low = (400.0f64 - 25.0).sqrt();
+        let rim = [Vec3::new(5.0, 0.0, 20.0), Vec3::new(0.0, 5.0, low), Vec3::new(-5.0, 0.0, 20.0), Vec3::new(0.0, -5.0, low)];
+        (copy_faces(&drilled, &[Vec3::new(20.0, 0.0, 20.0)]).unwrap(), rim)
+    }
+
     /// Two L-shaped walls 5 high whose top edges close the square 0..10 at z = 5, and the middle of
     /// each top edge: two on the first wall, two on the second.
     fn two_walls() -> ([Body; 2], [Vec3; 4]) {
@@ -437,12 +448,12 @@ mod tests {
         (walls, [Vec3::new(5.0, 0.0, 5.0), Vec3::new(10.0, 5.0, 5.0), Vec3::new(5.0, 10.0, 5.0), Vec3::new(0.0, 5.0, 5.0)])
     }
 
-    /// Patches of the hole of [`holed_sheet`] (`sheet`) and across [`two_walls`] (`walls`), each with
+    /// Patches of the holes of [`holed_sheet`] (`sheet`) and [`holed_cylinder`] (`round`) and across [`two_walls`] (`walls`), each with
     /// its area where that is known by hand: the hole's 100 mm² where nothing lifts the patch out of
     /// the sheet's plane, and the square between the walls.
     #[allow(clippy::type_complexity)]
-    fn patches(sheet: &Body, walls: &[Body; 2]) -> Vec<(&'static str, Option<f64>, Result<(Body, PatchReport)>)> {
-        let ((_, rim), (_, tops)) = (holed_sheet(), two_walls());
+    fn patches(sheet: &Body, round: &Body, walls: &[Body; 2]) -> Vec<(&'static str, Option<f64>, Result<(Body, PatchReport)>)> {
+        let ((_, rim), (_, saddle), (_, tops)) = (holed_sheet(), holed_cylinder(), two_walls());
         let g1 = PatchSpec { continuity: Continuity::G1, ..Default::default() };
         let hole = |spec: &PatchSpec| patch_edges_report(sheet, &rim, spec);
         vec![
@@ -450,13 +461,14 @@ mod tests {
             ("tangent", Some(100.0), hole(&g1)),
             ("tangent but for one edge", Some(100.0), hole(&PatchSpec { edges: vec![(rim[0], Continuity::G0)], ..g1.clone() })),
             ("through a point 1 above", None, hole(&PatchSpec { points: vec![Vec3::new(0.0, 0.0, 1.0)], ..g1.clone() })),
-            ("crowned", None, hole(&PatchSpec { crown: 0.2, ..g1 })),
+            ("crowned", None, patch_edges_report(round, &saddle, &PatchSpec { crown: 0.2, ..Default::default() })),
             ("across two walls", Some(100.0), patch_edges_across(&[&walls[0], &walls[1]], &tops, &PatchSpec::default())),
             ("the hole, beside a wall", Some(100.0), patch_edges_across(&[sheet, &walls[0]], &rim, &PatchSpec::default())),
         ]
     }
 
-    /// The patches come out as asked: flat ones with the area by hand, the others lifted.
+    /// The patches come out as asked: flat ones with the area by hand, the others higher than their
+    /// loops are (0 for the flat hole, 20 - √(20² - 5²) = 0.635 for the one in the cylinder).
     fn patched_as_asked(made: &[(&'static str, Option<f64>, Result<(Body, PatchReport)>)]) {
         for (what, area, made) in made {
             let (patch, report) = made.as_ref().unwrap_or_else(|e| panic!("{what}: {e}"));
@@ -464,15 +476,26 @@ mod tests {
             assert!(patch.is_surface(), "{what}: the patch alone");
             match area {
                 Some(area) => assert!((m.area / area - 1.0).abs() < 1e-6, "{what}: {} for {area}", m.area),
-                None => assert!(m.area > 100.0 && m.bbox.max.z > 0.99, "{what}: {m:?}"),
+                None => assert!(m.bbox.max.z - m.bbox.min.z > 0.99, "{what}: {m:?}"),
             }
-            assert!(report.gap < 1e-3 && report.point_gap < 1e-3, "{what}: {report:?}");
+            assert!(report.farthest().is_some_and(|d| d < 1e-3), "{what}: {report:?}");
+        }
+    }
+
+    /// A report that doesn't know one of its two distances has no farthest one: what isn't known
+    /// can't pass for 0.
+    #[test]
+    fn a_patch_report_that_does_not_know_a_distance_has_no_farthest() {
+        let known = PatchReport { gap: Some(0.25), point_gap: Some(0.5), ..Default::default() };
+        assert_eq!(known.farthest(), Some(0.5));
+        for unknown in [PatchReport { gap: None, ..known }, PatchReport { point_gap: None, ..known }, PatchReport::default()] {
+            assert_eq!(unknown.farthest(), None, "{unknown:?}");
         }
     }
 
     #[test]
     fn a_patch_on_edges_is_filled_as_asked() {
-        patched_as_asked(&patches(&holed_sheet().0, &two_walls().0));
+        patched_as_asked(&patches(&holed_sheet().0, &holed_cylinder().0, &two_walls().0));
     }
 
     /// In work on the kernel that holds the surfaces, that kernel makes each patch and the sewing
@@ -481,10 +504,10 @@ mod tests {
     #[test]
     fn a_patch_on_edges_runs_on_the_kernel_that_holds_the_surfaces() {
         use solidcraft_kernel_solidcore::loopback::{LoopbackKernel, NAME, hold};
-        let (sheet, walls) = (holed_sheet().0, two_walls().0);
-        let want = patches(&sheet, &walls);
-        let (held, held_walls) = (hold(sheet), walls.map(hold));
-        let got = crate::held_kernel::WorkKernel::only(Arc::new(LoopbackKernel)).run(|| patches(&held, &held_walls));
+        let (sheet, round, walls) = (holed_sheet().0, holed_cylinder().0, two_walls().0);
+        let want = patches(&sheet, &round, &walls);
+        let (held, held_round, held_walls) = (hold(sheet), hold(round), walls.map(hold));
+        let got = crate::held_kernel::WorkKernel::only(Arc::new(LoopbackKernel)).run(|| patches(&held, &held_round, &held_walls));
         patched_as_asked(&got);
         for ((what, _, got), (.., want)) in got.iter().zip(&want) {
             let ((got, report), (want, want_report)) = (got.as_ref().unwrap(), want.as_ref().unwrap());
@@ -494,7 +517,7 @@ mod tests {
             assert_eq!(got.history(), want.history(), "{what}");
             assert_eq!(report, want_report, "{what}");
         }
-        for body in [&held, &held_walls[0], &held_walls[1]] {
+        for body in [&held, &held_round, &held_walls[0], &held_walls[1]] {
             assert!(!body.held_record_reads().is_some_and(|(made, _)| made), "{:?}", crate::record_reads().sites);
         }
     }

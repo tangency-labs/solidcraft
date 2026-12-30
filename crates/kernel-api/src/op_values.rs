@@ -1270,14 +1270,28 @@ impl PatchSpec {
 
 pub use solidcore_nurbs::loop_bulge::PastLoop;
 
+/// How far a patch leaves the heights of its loop.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum PastHeights {
+    /// The kernel didn't look: no number, and no word that it stays within them.
+    #[default]
+    NotMeasured,
+    /// By nothing worth telling, or by no more than its crown asks for.
+    Within,
+    /// By this much.
+    Past(PastLoop),
+}
+
 /// What a general fill achieved (all zero for a planar or height-field patch, which meet their
-/// edges within `face_tolerance` and ask nothing else, but for `past`).
+/// edges within `face_tolerance` and ask nothing else, but for `past`). The default knows nothing:
+/// `gap` and `point_gap` are `None` and `past` is not measured.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct PatchReport {
     /// Whether the general fill made the face.
     pub general: bool,
-    /// The farthest loop station from the surface.
-    pub gap: f64,
+    /// The farthest loop station from the surface. `None`: the kernel doesn't know, which is not
+    /// the same as 0. Solidcore gives 0 for an edge met within its face tolerance.
+    pub gap: Option<f64>,
     /// The largest angle (degrees) between the patch's normal and a G1/G2 neighbour's, away from
     /// corners where the neighbours themselves disagree, and anywhere.
     pub normal_deviation_deg: f64,
@@ -1290,15 +1304,23 @@ pub struct PatchReport {
     /// neighbour (1/mmᵏ⁻¹): the normal curvature (k = 2), its rate of change
     /// (3) and that rate's (4) (the general fill's `Achieved::jumps`).
     pub jumps: [f64; solidcore_nurbs::form_fill::linkage::MAX_CONTINUITY + 1],
-    /// The farthest point from the surface.
-    pub point_gap: f64,
+    /// The farthest point from the surface, 0 with no points asked. `None`: the kernel doesn't know.
+    pub point_gap: Option<f64>,
     /// The corners near which the patch is only tangent (G1) where curvature (G2) or more was
     /// asked: an edge asked only for position (G0) curves differently there from the face beside
     /// the other edge, and no surface meets both.
     pub tangent_corners: usize,
     /// How far a patch that only has to meet its edges (G0, no points) leaves the heights of its
-    /// loop, where that is worth telling and more than its crown asks for.
-    pub past: Option<PastLoop>,
+    /// loop.
+    pub past: PastHeights,
+}
+
+impl PatchReport {
+    /// The farthest the patch is from its loop and from the points it passes through: `None` where
+    /// the kernel doesn't know one of the two.
+    pub fn farthest(&self) -> Option<f64> {
+        Some(self.gap?.max(self.point_gap?))
+    }
 }
 
 /// Where a curve of a boundary surface comes from, `B` the kernel's body.
