@@ -341,8 +341,10 @@ fn remove_conditional_rows(
             global_max(kq, i, &mut error)?
         };
 
-        // Try to remove one knot along each row.
-        for line in lines.iter_mut() {
+        // Try to remove one knot along each row. The new points are kept aside until every row
+        // has passed: a row that fails leaves the net as its knots describe it.
+        let mut passed: Vec<Vec<CPoint>> = Vec::with_capacity(lines.len());
+        for line in lines.iter() {
             let mut i = first;
             let mut j = last;
             let mut ii: isize = 1;
@@ -423,20 +425,24 @@ fn remove_conditional_rows(
                 }
             }
 
-            // Save new control points.
-            let mut i = first;
-            let mut j = last;
-            while j - i > k {
-                put(line, i, at(&rw, i - off, op)?, op)?;
-                put(line, j, at(&rw, j - off, op)?, op)?;
-                i += 1;
-                j -= 1;
-            }
+            passed.push(rw.clone());
         }
 
         // See if knot was removable for each row.
         if !rmf {
             break;
+        }
+
+        // Save new control points.
+        for (line, new) in lines.iter_mut().zip(&passed) {
+            let mut i = first;
+            let mut j = last;
+            while j - i > k {
+                put(line, i, at(new, i - off, op)?, op)?;
+                put(line, j, at(new, j - off, op)?, op)?;
+                i += 1;
+                j -= 1;
+            }
         }
 
         // Successful removal -> shift down knots.
@@ -1055,6 +1061,28 @@ mod tests {
             remove_knot_conditional(&s, 0.0, 1, 1.0, Direction::U),
             Err(ref e) if matches!(e.nurbs_failure(), Some(NurbsFailure::Parameter))
         ));
+    }
+
+    /// Two rows of a cubic with three knots at 0.5. The first row is one plain cubic, so all three
+    /// can go from it; the second changes its third derivative there, so only two can. The third
+    /// try fails in the second row and must leave the first row alone: both keep their curves.
+    #[test]
+    fn a_removal_one_row_refuses_changes_no_row() {
+        let row = |y: f64| {
+            [(0.0, 0.0), (1.0, 2.0), (3.0, 2.0), (4.0, 0.0)]
+                .map(|(x, z)| CPoint::new(x, y, z, NOW))
+                .to_vec()
+        };
+        let v = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+        let plain =
+            Surface::new(vec![row(0.0), row(1.0)], 1, 3, vec![0.0, 0.0, 1.0, 1.0], v).unwrap();
+        let two = super::super::p1::insert_knot(&plain, 0.5, 2, Direction::V).unwrap();
+        let mut bent = two.clone();
+        bent.cpt_mut(1, 0).unwrap().z += 1.0;
+        let three = super::super::p1::insert_knot(&bent, 0.5, 1, Direction::V).unwrap();
+        let out = remove_knot_conditional(&three, 0.5, 3, 1e-9, Direction::V).unwrap();
+        assert_eq!(out.removed, 2);
+        assert!(max_dist(&out.surface, &three) < 1e-9);
     }
 
     #[test]
