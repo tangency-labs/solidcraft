@@ -8730,6 +8730,7 @@ mod tests {
             ("stand_up_unknown", json!("ask"), PAGE_DESIGN),
             ("hide_origin", json!(true), PAGE_DESIGN),
             ("update_changed_links", json!(false), PAGE_DESIGN),
+            ("ask_changed_links", json!(true), PAGE_DESIGN),
             ("double_click_components", json!(false), PAGE_DESIGN),
             ("insert_lists_open_designs", json!(false), PAGE_DESIGN),
             ("theme", json!("light"), PAGE_APPEARANCE),

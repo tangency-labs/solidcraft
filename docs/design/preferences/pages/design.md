@@ -47,6 +47,7 @@ profile" tag. Source today: Design page (`prefs/design.rs`).
 | Label | Control | Edits | Default | Hover | Figure | Notes |
 |---|---|---|---|---|---|---|
 | Update changed links when a tab comes back | Checkbox | `Prefs.update_changed_links` | `true` | none | none | |
+| Ask before updating them | Checkbox | `Prefs.ask_changed_links` | `false` | "A question lists the changed linked designs, and you pick which to update." | none | Off by default. Greyed while the row above is off. |
 | Double-click a component to activate it | Checkbox | `Prefs.double_click_components` | `true` | "Or to edit a linked one in place." | none | |
 | Insert Design lists open designs first | Checkbox | `Prefs.insert_lists_open_designs` | `true` | none | none | |
 

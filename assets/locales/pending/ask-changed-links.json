@@ -1,0 +1,58 @@
+{
+  "en": {
+    "prefs.ask_changed_links": "Ask before updating them",
+    "prefs.ask_changed_links_tip": "When you open a design or come back to its tab, a question lists the linked designs that changed, and you pick which to update. Off: they are updated without asking.",
+    "changed_links.title": "Update linked designs?",
+    "changed_links.detail": "These linked designs changed since this design last read them. Those you leave out stay as they are now, and you are asked again the next time its tab comes back.",
+    "changed_links.update": "Update"
+  },
+  "ar": {
+    "prefs.ask_changed_links": "السؤال قبل تحديثها",
+    "prefs.ask_changed_links_tip": "عند فتح تصميم أو العودة إلى علامة تبويبه، يعرض سؤال التصاميم المرتبطة التي تغيّرت، وتختار ما يُحدَّث منها. عند الإيقاف: تُحدَّث دون سؤال.",
+    "changed_links.title": "هل تريد تحديث التصاميم المرتبطة؟",
+    "changed_links.detail": "تغيّرت هذه التصاميم المرتبطة منذ آخر مرة قرأها هذا التصميم. ما تستبعده يبقى كما هو الآن، وسيُطرح السؤال مجددًا عند العودة التالية إلى علامة التبويب.",
+    "changed_links.update": "تحديث"
+  },
+  "de": {
+    "prefs.ask_changed_links": "Vor dem Aktualisieren fragen",
+    "prefs.ask_changed_links_tip": "Wenn Sie eine Konstruktion öffnen oder zu ihrem Tab zurückkehren, listet eine Frage die geänderten verknüpften Konstruktionen auf, und Sie wählen, welche aktualisiert werden. Aus: Sie werden ohne Frage aktualisiert.",
+    "changed_links.title": "Verknüpfte Konstruktionen aktualisieren?",
+    "changed_links.detail": "Diese verknüpften Konstruktionen haben sich geändert, seit diese Konstruktion sie zuletzt gelesen hat. Was Sie auslassen, bleibt wie jetzt, und Sie werden bei der nächsten Rückkehr zum Tab wieder gefragt.",
+    "changed_links.update": "Aktualisieren"
+  },
+  "he": {
+    "prefs.ask_changed_links": "לשאול לפני העדכון שלהם",
+    "prefs.ask_changed_links_tip": "כשפותחים תכן או חוזרים ללשונית שלו, שאלה מציגה את התכנים המקושרים שהשתנו, ובוחרים אילו לעדכן. כבוי: הם מתעדכנים בלי שאלה.",
+    "changed_links.title": "לעדכן תכנים מקושרים?",
+    "changed_links.detail": "התכנים המקושרים האלה השתנו מאז שהתכן הזה קרא אותם לאחרונה. מה שלא ייבחר יישאר כפי שהוא עכשיו, והשאלה תופיע שוב בחזרה הבאה ללשונית.",
+    "changed_links.update": "עדכון"
+  },
+  "ja": {
+    "prefs.ask_changed_links": "更新する前に確認する",
+    "prefs.ask_changed_links_tip": "デザインを開いたとき、またはそのタブに戻ったときに、変更されたリンク先デザインの一覧が表示され、更新するものを選べます。オフ: 確認せずに更新します。",
+    "changed_links.title": "リンク先デザインを更新しますか?",
+    "changed_links.detail": "これらのリンク先デザインは、このデザインが最後に読み込んだ後に変更されました。選ばなかったものは今のまま残り、次にタブに戻ったときにもう一度確認します。",
+    "changed_links.update": "更新"
+  },
+  "ko": {
+    "prefs.ask_changed_links": "업데이트하기 전에 묻기",
+    "prefs.ask_changed_links_tip": "설계를 열거나 해당 탭으로 돌아오면 변경된 링크된 설계 목록이 표시되고, 업데이트할 항목을 고를 수 있습니다. 끔: 묻지 않고 업데이트합니다.",
+    "changed_links.title": "링크된 설계를 업데이트할까요?",
+    "changed_links.detail": "이 설계가 마지막으로 읽은 뒤 다음 링크된 설계가 변경되었습니다. 선택하지 않은 항목은 지금 그대로 유지되며, 다음에 탭으로 돌아올 때 다시 묻습니다.",
+    "changed_links.update": "업데이트"
+  },
+  "vi": {
+    "prefs.ask_changed_links": "Hỏi trước khi cập nhật",
+    "prefs.ask_changed_links_tip": "Khi bạn mở một thiết kế hoặc quay lại tab của nó, một câu hỏi liệt kê các thiết kế được liên kết đã thay đổi để bạn chọn cái nào được cập nhật. Tắt: chúng được cập nhật mà không hỏi.",
+    "changed_links.title": "Cập nhật các thiết kế được liên kết?",
+    "changed_links.detail": "Các thiết kế được liên kết này đã thay đổi kể từ lần cuối thiết kế này đọc chúng. Những cái bạn bỏ chọn giữ nguyên như hiện tại, và bạn sẽ được hỏi lại khi quay lại tab lần sau.",
+    "changed_links.update": "Cập nhật"
+  },
+  "zh": {
+    "prefs.ask_changed_links": "更新前先询问",
+    "prefs.ask_changed_links_tip": "打开设计或回到其标签页时,会列出已更改的链接设计,由您选择要更新哪些。关闭:不询问直接更新。",
+    "changed_links.title": "更新链接的设计?",
+    "changed_links.detail": "自此设计上次读取以来,这些链接的设计已更改。未勾选的保持现状,下次回到该标签页时会再次询问。",
+    "changed_links.update": "更新"
+  }
+}

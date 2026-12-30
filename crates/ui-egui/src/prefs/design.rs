@@ -351,6 +351,8 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
             let response = setting::update_changed_links(app, ui);
             crate::scenario::publish_target("prefs:update_changed_links", response.rect);
             crate::scenario::publish_target("dialog:Update changed linked designs when a tab comes back", response.rect);
+            let asks = ui.add_enabled_ui(app.preferences.update_changed_links, |ui| setting::ask_changed_links(app, ui)).inner;
+            crate::scenario::publish_target("prefs:ask_changed_links", asks.rect);
             ui.horizontal_wrapped(|ui| {
                 let response = setting::double_click_components(app, ui).backing_on_hover_text(tr!(app, "prefs.design_tools.double_click_help"));
                 crate::scenario::publish_target("prefs:double_click_components", response.rect);

@@ -116,6 +116,15 @@ pub(crate) fn merge_undo(undo: &mut Vec<Snapshot>, start_doc: &Arc<Document>, st
     steps
 }
 
+/// Fold the last step into the one before it when that is `earlier`: both are the work of one
+/// request. A step made in between, by whatever means, keeps them apart.
+pub(crate) fn join_last(undo: &mut Vec<Snapshot>, earlier: StepId) {
+    let Some(before) = undo.len().checked_sub(2) else { return };
+    let Some((doc, label)) = undo.get(before).filter(|step| step.id == earlier).map(|step| (step.doc.clone(), step.label.clone())) else { return };
+    let start = UndoMark::of(undo.get(..before).unwrap_or_default());
+    merge_undo(undo, &doc, &start, &label);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -140,6 +149,23 @@ mod tests {
         assert_eq!(ids(&undo), ids(&steps[2..3]), "joined to the step before it");
         start.fold(&mut undo);
         assert_eq!(ids(&undo), ids(&steps[2..3]), "a gesture that made no step folds nothing");
+    }
+
+    /// Two steps of one request become one; any other step in between keeps them apart.
+    #[test]
+    fn the_last_step_joins_only_the_one_right_before_it() {
+        let steps: Vec<_> = (0..4).map(|_| step()).collect();
+        let mut undo = steps.clone();
+        join_last(&mut undo, steps[1].id);
+        assert_eq!(ids(&undo), ids(&steps), "another step came between");
+        join_last(&mut undo, steps[2].id);
+        assert_eq!(ids(&undo), ids(&steps[..3]), "back to before the first of the two");
+        assert_eq!(undo[2].steps, steps[2].steps + steps[3].steps);
+        let mut undo = steps[..2].to_vec();
+        join_last(&mut undo, steps[0].id);
+        assert_eq!(ids(&undo), ids(&steps[..1]), "with nothing before them");
+        join_last(&mut undo, steps[0].id);
+        assert_eq!(undo.len(), 1);
     }
 
     /// An open card whose starting step was undone folds the steps it makes after that.

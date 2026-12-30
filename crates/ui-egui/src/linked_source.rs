@@ -410,11 +410,19 @@ pub(crate) fn update_changed(app: &mut SolveApp) {
         }
     }
     crate::link_folders_prompt::ask(app, ask);
+    // Asked first (`ask_changed_links`): the links stay marked as not read, so a tab that comes
+    // back asks about those left out again. A program that opens a design is asked nothing.
+    if app.preferences.ask_changed_links {
+        if !app.docs.quiet_open {
+            crate::changed_links_prompt::ask(app, &changed);
+        }
+        return;
+    }
     // No room to wait: they are still changed when the tab next comes back.
     if changed.is_empty() || app.file_load.room() == 0 {
         return;
     }
-    read_unasked(app, changed);
+    let _ = read_unasked(app, changed);
 }
 
 /// Remember the links in `after` that `before` did not have, or that name another file now, as
@@ -436,13 +444,14 @@ pub(crate) fn remember_links_brought_in(
 /// Read `components`, links of the shown design, again off the window thread (Update Links for
 /// those alone), as the user asked to (Load in the linked-folders question).
 pub(crate) fn read(app: &mut SolveApp, components: Vec<u64>) {
-    begin_read(app, components, None);
+    begin_read(app, components, None, None);
 }
 
 /// [`read`], for the reads the design makes by itself (its tab came back, it was just opened):
 /// within the folders of the program that opened the design, if one did. Otherwise a link a
-/// plugin inserted is read within the folders that plugin could read, on its own.
-fn read_unasked(app: &mut SolveApp, components: Vec<u64>) {
+/// plugin inserted is read within the folders that plugin could read, on its own. All of it is one
+/// undo step. Gives back the links there was no room to queue (the status line says so).
+pub(crate) fn read_unasked(app: &mut SolveApp, components: Vec<u64>) -> Vec<u64> {
     let (mut plain, mut scoped) = (Vec::new(), Vec::new());
     for c in components {
         let plugin = app
@@ -456,17 +465,25 @@ fn read_unasked(app: &mut SolveApp, components: Vec<u64>) {
             None => plain.push(c),
         }
     }
+    let mut reads = Vec::new();
     if !plain.is_empty() {
-        let scope = app.docs.link_scope.clone();
-        begin_read(app, plain, scope);
+        reads.push((plain, app.docs.link_scope.clone()));
     }
-    for (components, scope) in scoped {
-        begin_read(app, components, Some(scope));
+    reads.extend(scoped.into_iter().map(|(components, scope)| (components, Some(scope))));
+    let group = (reads.len() > 1).then(crate::operations::serial);
+    let mut left = Vec::new();
+    for (components, scope) in reads {
+        // The first refusal said why; the rest would be refused for the same reason.
+        if !left.is_empty() || !begin_read(app, components.clone(), scope, group) {
+            left.extend(components);
+        }
     }
+    left
 }
 
-/// One Update Links run for `components`, within `scope` when given (otherwise the caller's own).
-fn begin_read(app: &mut SolveApp, components: Vec<u64>, scope: Option<solidcraft_engine::io::vfs::PathScope>) {
+/// One Update Links run for `components`, within `scope` when given (otherwise the caller's own);
+/// runs with the same `group` are one undo step. Whether it was taken up.
+fn begin_read(app: &mut SolveApp, components: Vec<u64>, scope: Option<solidcraft_engine::io::vfs::PathScope>, group: Option<u64>) -> bool {
     let mut request = crate::file_load::Request::new("", crate::file_load::Kind::UpdateLinks);
     if scope.is_some() {
         request.scope = scope;
@@ -479,7 +496,8 @@ fn begin_read(app: &mut SolveApp, components: Vec<u64>, scope: Option<solidcraft
     // scaled to correct it since, is resized by Update Links alone (#33773).
     request.options.insert("keep_units".into(), json!(true));
     request.design.clone_from(&app.session.path);
-    let _ = crate::file_load::begin_request(app, request);
+    request.undo_group = group;
+    crate::file_load::begin_request(app, request).is_ok()
 }
 
 /// `p` with `.` and `..` taken out, judged from the text alone.
@@ -1670,6 +1688,182 @@ mod tests {
         settle(&mut app);
         assert!((volume(&app) - 8000.0).abs() < 1e-6, "Update Links reads it: {}", volume(&app));
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// With Ask before updating them on (#19299), an assembly whose parts changed reads none as it
+    /// opens: a question lists them, Update reads the ticked ones only, and what was left out keeps
+    /// its bodies and is asked about again when the tab comes back. A program that opens the design
+    /// is asked nothing, and with the setting off the parts are read by themselves.
+    #[test]
+    fn changed_links_ask_first_and_only_the_ticked_ones_are_read() {
+        let root = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-ask-changed-links-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let (plate, block, case) = (root.join("plate.sc"), root.join("block.sc"), root.join("case.sc"));
+        save_part(&plate, [10.0, 20.0, 30.0], false);
+        save_part(&block, [10.0, 10.0, 10.0], false);
+        let mut app = SolveApp::new(Session::default(), Default::default());
+        for part in [&plate, &block] {
+            app.run("component.insert_design", json!({"path": part})).unwrap();
+        }
+        app.run("file.save", json!({"path": case})).unwrap();
+        drop(app);
+        save_part(&plate, [10.0, 20.0, 40.0], false);
+        save_part(&block, [10.0, 10.0, 25.0], false);
+        let ask = || {
+            let mut app = SolveApp::new(Session::default(), Default::default());
+            app.preferences.ask_changed_links = true;
+            app
+        };
+        let near = |app: &SolveApp, expected: f64| assert!((volume(app) - expected).abs() < 1e-6, "{} is not {expected}", volume(app));
+
+        let mut app = ask();
+        open(&mut app, &case, false);
+        near(&app, 7000.0);
+        let prompt = app.changed_links_prompt.first().cloned().expect("asked");
+        assert_eq!((prompt.session, prompt.links.len()), (app.session.uid, 2));
+        assert!(prompt.links.iter().all(|(_, on)| *on), "all are ticked at first: {prompt:?}");
+        let block_link = *app.session.doc.links.iter().find(|(_, l)| l.path.ends_with("block.sc")).unwrap().0;
+        for (component, on) in &mut app.changed_links_prompt[0].links {
+            *on = *component != block_link;
+        }
+        // Asked again meanwhile, the tick taken out stays out.
+        update_changed(&mut app);
+        assert!(app.changed_links_prompt.len() == 1 && app.changed_links_prompt[0].links.contains(&(block_link, false)));
+        crate::changed_links_prompt::answer(&mut app, true);
+        settle(&mut app);
+        near(&app, 9000.0);
+        assert!(app.changed_links_prompt.is_empty());
+
+        // The block is asked about again; Not now keeps it.
+        update_changed(&mut app);
+        assert_eq!(app.changed_links_prompt[0].links, [(block_link, true)]);
+        crate::changed_links_prompt::answer(&mut app, false);
+        settle(&mut app);
+        near(&app, 9000.0);
+        update_changed(&mut app);
+        crate::changed_links_prompt::answer(&mut app, true);
+        settle(&mut app);
+        near(&app, 10500.0);
+        update_changed(&mut app);
+        assert!(app.changed_links_prompt.is_empty() && app.file_load.idle(), "nothing has changed any more");
+
+        // The saved design still holds the old parts. A program opens it: no question, nothing read.
+        let mut app = ask();
+        open(&mut app, &case, true);
+        assert!(app.changed_links_prompt.is_empty() && app.file_load.idle());
+        near(&app, 7000.0);
+        assert!(out_of_date(&mut app));
+        // As it is without the setting: read by themselves.
+        let mut app = SolveApp::new(Session::default(), Default::default());
+        open(&mut app, &case, false);
+        assert!(app.changed_links_prompt.is_empty());
+        near(&app, 10500.0);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// One Update is one undo step (#19299), also where a plugin brought in one of its links, which
+    /// is read on its own within that plugin's folders.
+    #[test]
+    fn an_update_of_links_with_different_folders_is_one_undo_step() {
+        let (mut app, folder, plate, cube) = two_links("one-undo");
+        let link = app.session.doc.links.values().find(|l| l.path.ends_with("cube.solidcraft")).unwrap().path.clone();
+        solidcraft_engine::plugin::remember_link_scope(&link, solidcraft_engine::io::vfs::PathScope::new([folder.canonicalize().unwrap()]));
+        app.preferences.ask_changed_links = true;
+        come_back(&mut app);
+        save_part(&plate, [10.0, 20.0, 40.0], false);
+        save_part(&cube, [10.0, 10.0, 25.0], false);
+        come_back(&mut app);
+        assert_eq!(app.changed_links_prompt[0].links.len(), 2);
+        let steps = app.session.undo.len();
+        crate::changed_links_prompt::answer(&mut app, true);
+        assert!(app.file_load.queued.len() == 1, "the second read waits for the first");
+        settle(&mut app);
+        assert!((volume(&app) - 10500.0).abs() < 1e-6, "both are read: {}", volume(&app));
+        assert_eq!(app.session.undo.len(), steps + 1);
+        app.run("edit.undo", json!({})).unwrap();
+        assert!((volume(&app) - 7000.0).abs() < 1e-6, "one Undo takes both back: {}", volume(&app));
+        app.run("edit.redo", json!({})).unwrap();
+        assert!((volume(&app) - 10500.0).abs() < 1e-6, "{}", volume(&app));
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    /// The question about changed links (#19299) stays, ticks and all, when too many files wait to
+    /// be read, and a link broken while it was open doesn't keep the others from being read.
+    #[test]
+    fn an_update_that_finds_no_room_asks_on_and_a_broken_link_is_left_out() {
+        let (mut app, folder, plate, cube) = two_links("no-room");
+        app.preferences.ask_changed_links = true;
+        come_back(&mut app);
+        save_part(&plate, [10.0, 20.0, 40.0], false);
+        save_part(&cube, [10.0, 10.0, 25.0], false);
+        come_back(&mut app);
+        let asked = app.changed_links_prompt.clone();
+        assert_eq!(asked[0].links.len(), 2);
+        while app.file_load.room() > 0 {
+            app.file_load.queued.push_back(crate::file_load::Request::new("waiting.solidcraft", crate::file_load::Kind::Open));
+        }
+        crate::changed_links_prompt::answer(&mut app, true);
+        assert_eq!(app.changed_links_prompt, asked, "nothing was read, so it is still asked");
+        app.file_load.queued.clear();
+        let broken = *app.session.doc.links.iter().find(|(_, l)| l.path.ends_with("cube.solidcraft")).unwrap().0;
+        app.run("component.break_link", json!({"component": broken})).unwrap();
+        crate::changed_links_prompt::answer(&mut app, true);
+        settle(&mut app);
+        assert!((volume(&app) - 9000.0).abs() < 1e-6, "the plate is read: {}", volume(&app));
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    /// A program that opens a design already open in another tab shows it and asks nothing about
+    /// its changed links (#19299); the user's own open does.
+    #[test]
+    fn a_program_that_shows_an_open_design_asks_nothing_about_its_links() {
+        let (mut app, folder, plate, _) = two_links("reused");
+        app.preferences.ask_changed_links = true;
+        come_back(&mut app);
+        save_part(&plate, [10.0, 20.0, 40.0], false);
+        let case = folder.join("case.solidcraft");
+        for program in [true, false] {
+            crate::documents::switch(&mut app, 1);
+            open(&mut app, &case, program);
+            assert!(app.session.path.as_deref().is_some_and(|p| p.ends_with("case.solidcraft")), "the open design is shown");
+            assert_eq!(app.changed_links_prompt.is_empty(), program);
+            assert!(!app.docs.quiet_open, "only that open is quiet");
+        }
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    /// The questions about folders and about changed files (#19299) come one at a time, in a clean
+    /// window too: each Escape answers only the one on screen.
+    #[test]
+    fn linked_file_questions_come_one_at_a_time_also_in_a_clean_window() {
+        let (assembly, folder, ..) = two_links("in-turn");
+        for clean in [false, true] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            h.app.session = assembly.session.scratch();
+            if clean {
+                let key = (h.app.docs.current_tab(), h.app.view_windows.current_window());
+                h.app.view_windows.clean.insert(key);
+            }
+            h.frames(2);
+            let session = h.app.session.uid;
+            let links: Vec<(u64, bool)> = h.app.session.doc.links.keys().map(|c| (*c, true)).collect();
+            h.app.link_folders_prompt =
+                vec![crate::link_folders_prompt::LinkFoldersPrompt { session, folders: vec!["parts".into()], components: vec![links[0].0] }];
+            h.app.changed_links_prompt = vec![crate::changed_links_prompt::ChangedLinksPrompt { session, links }];
+            h.frames(3);
+            assert!(crate::scenario::rect_of("dialog:changed_link:0").is_none(), "clean {clean}: folders first");
+            h.step(&json!({"key": "Escape"})).unwrap();
+            h.frames(3);
+            assert!(h.app.link_folders_prompt.is_empty() && h.app.changed_links_prompt.len() == 1, "clean {clean}: only one is answered");
+            assert!(crate::scenario::rect_of("dialog:changed_link:0").is_some(), "clean {clean}: then the files");
+            h.step(&json!({"key": "Escape"})).unwrap();
+            h.frames(3);
+            assert!(h.app.changed_links_prompt.is_empty(), "clean {clean}");
+        }
+        drop(assembly);
+        let _ = std::fs::remove_dir_all(folder);
     }
 
     /// On Windows a drive folder matches its `\\?\` spelling either way round, and a verbatim

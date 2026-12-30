@@ -735,7 +735,11 @@ changed since it last read them, whether the part was saved in another tab, anot
 a checkout. The parts it reads come in as one step, so one **Undo** takes them all back. A part
 that cannot be read keeps its bodies, is tried again the next time, and holds up no other.
 **Update changed linked designs when a tab comes back** (Preferences, Design,
-`update_changed_links`) turns this off.
+`update_changed_links`) turns this off. To decide each time, leave it on and turn on **Ask before
+updating them** (`ask_changed_links`): a question lists the linked designs that changed, with a
+tick each. **Update** reads the ticked ones. The others, and all of them after **Not now**, keep the
+version the assembly holds until the tab next comes back, when you are asked again.
+**Update Links** works at any time.
 
 **Insert STEP** also links `.step` and `.stp` files on disk. Its component shows the same link
 in the Browser, and **Update Links** and **Break Link** (Insert › Links) work on it. Saving the assembly stores
