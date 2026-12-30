@@ -15193,14 +15193,29 @@ fn body_face_sels(s: &Session, body: Option<&str>, faces: &[solidcraft_engine::d
     faces.iter().filter_map(|p| face_sel_on(s, only, p.0)).collect()
 }
 
-/// The face picks `faces` of feature `f` as the feature finds them: by their saved names, else at
-/// their points as [`body_face_sels`] does. A point alone also lies on another part's body that
-/// has a face there in its own frame, and OK then moved the feature to that part (#44854).
+/// The face picks `faces` of feature `f`, on the feature's own body only: by their saved names, else
+/// at their points. Another body can have a face of that name (a tool kept after it cut a pocket)
+/// or, in its own frame, at that point, and OK then moved the feature there (#44854). A face that
+/// moved off its point gets one clear of its edges, as OK finds the face again by the point alone.
 fn saved_face_sels(s: &Session, f: &solidcraft_engine::doc::Feature, faces: &[solidcraft_engine::doc::FacePick]) -> Vec<Sel> {
-    let body = f.kind.face_body();
+    use solidcraft_engine::doc::naming;
+
+    let st = s.model.state();
+    let Some(source) = f.kind.face_body().and_then(|name| st.body(name)) else {
+        // No body saved, or none of that name now: wherever the face is found.
+        let one = |(i, p): (usize, &solidcraft_engine::doc::FacePick)| {
+            let named = f.face_names.get(i).and_then(|name| named_refill(s, None, name, p.0, false));
+            named.or_else(|| face_sel(s, p.0))
+        };
+        return faces.iter().enumerate().filter_map(one).collect();
+    };
+    let frames = s.doc.body_frames_with_source(&st);
+    let shown = frames.iter().find(|(_, definition, ..)| definition == source.definition_name());
+    let shown = shown.map_or(source.name.as_str(), |(world, ..)| world.as_str());
     let one = |(i, p): (usize, &solidcraft_engine::doc::FacePick)| {
-        let named = f.face_names.get(i).and_then(|name| named_refill(s, body, name, p.0, false));
-        named.or_else(|| body_face_sels(s, body, std::slice::from_ref(p)).pop())
+        let named = f.face_names.get(i).filter(|name| !name.is_empty());
+        let named = named.and_then(|name| naming::face_pick_on_body(&st, &source.name, name, p.0));
+        named.and_then(|(index, point)| world_sel(s, &st, source, index, point, false)).or_else(|| face_sel_on(s, Some(shown), p.0))
     };
     faces.iter().enumerate().filter_map(one).collect()
 }
