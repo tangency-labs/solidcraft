@@ -351,6 +351,24 @@ fn break_link_brings_the_history_in_where_a_note_has_no_room() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The trace of an origin plane is copied by whatever name it was projected, and so are all bodies of a feature of the
+/// part.
+#[test]
+fn a_copy_has_what_was_projected_from_an_origin_plane_or_a_feature() {
+    for of in [json!({"plane": "XZ"}), json!({"plane": "xz"}), json!({"plane": "front"}), json!({"plane": "Top"}), json!({"feature": "Slab"})] {
+        let mut s = Session::default();
+        let part = run(&mut s, "component.create", json!({"name": "Plate", "parent": 0, "grounded": false}))["component"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 8, "body_name": "P", "operation": "new", "name": "Slab"}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let side = plane(&mut s, part, "Side", json!({"view": "right"}));
+        run(&mut s, "sketch.project", json!({"sketch": side, "refs": [of.clone()]}));
+        let reply = run(&mut s, "component.paste_new", json!({"component": part, "translate": [0, 60, 0]}));
+        let [original, copy] = [part, reply["component"].as_u64().unwrap()].map(|c| planes(&s, c)[0].sketch.clone());
+        assert_eq!((original.links.len(), copy.links.len()), (1, 1), "{of}: {reply}");
+        assert_eq!(copy.curves.len(), original.curves.len(), "{of}");
+    }
+}
+
 /// The plate's height on a plane for a view, and the width of its hole on a plane on its top, each with a datum or a frame
 /// on it. The copy's measure the copy, are drawn on it, and follow it alone when it is changed.
 #[test]
