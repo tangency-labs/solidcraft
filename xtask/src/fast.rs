@@ -146,7 +146,10 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     if manifests {
         step("licences --check", crate::licences::run(root, true));
     }
-    if changed("crates/look/icons/") || changed("tests/tools/") {
+    // The last three: what `document_icons::check` compares with the icon masters.
+    let icon_inputs =
+        ["crates/look/icons/", "tests/tools/", "crates/color/inputs/palette.toml", "crates/ui-egui/src/home.rs", "assets/icons/documents/"];
+    if icon_inputs.iter().any(|input| changed(input)) {
         step("icons", crate::icons::run(root));
     }
 

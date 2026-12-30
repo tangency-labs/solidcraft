@@ -1695,20 +1695,28 @@ fn start_body(app: &SolveApp) -> start_page::Start<'_, FileAction> {
     }
 }
 
+/// The textures of [`design_icon`], by their size in pixels.
+#[derive(Clone, Default)]
+struct DesignIcons(std::collections::BTreeMap<usize, egui::TextureHandle>);
+
+/// Drop the textures of [`design_icon`], so the next frame uploads them again.
+pub(crate) fn forget_design_icon(ctx: &egui::Context) {
+    ctx.data_mut(|data| data.remove::<DesignIcons>(egui::Id::NULL));
+}
+
 /// The app icon, which a `.sc` design shows in the file manager, at the kit icons' optical size.
-fn design_icon(painter: &egui::Painter, rect: egui::Rect, opacity: f32) {
+pub(crate) fn design_icon(painter: &egui::Painter, rect: egui::Rect, opacity: f32) {
     let ctx = painter.ctx();
     let ppp = ctx.pixels_per_point();
     let px = (rect.width() * 58.0 / 64.0 * ppp).round().clamp(8.0, 512.0) as usize;
-    let id = egui::Id::unique("home_design_icon").with(px);
-    let cached = ctx.data(|data| data.get_temp::<egui::TextureHandle>(id));
+    let cached = ctx.data(|data| data.get_temp::<DesignIcons>(egui::Id::NULL)).and_then(|icons| icons.0.get(&px).cloned());
     let texture = match cached {
         Some(texture) => texture,
         None => {
             let Ok(rgba) = solidcraft_viewport::app_icon::rgba(px) else { return };
             let image = egui::ColorImage::from_rgba_unmultiplied([px, px], &rgba);
             let texture = ctx.load_texture("home:design_icon", image, egui::TextureOptions::LINEAR);
-            ctx.data_mut(|data| data.insert_temp(id, texture.clone()));
+            ctx.data_mut(|data| data.get_temp_mut_or_default::<DesignIcons>(egui::Id::NULL).0.insert(px, texture.clone()));
             texture
         }
     };

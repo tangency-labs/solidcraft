@@ -45,6 +45,7 @@ impl Pace {
 pub fn after_long_pause(ctx: &egui::Context) {
     refresh_font_atlas(ctx);
     crate::icons::clear_texture_cache(ctx);
+    crate::home::forget_design_icon(ctx);
     ctx.forget_all_images();
     ctx.request_repaint();
 }
@@ -96,6 +97,24 @@ mod tests {
         h.frames_at_rest(60.0, 0.0);
         let drawn = h.frames_at_rest(60.0, 2.0);
         assert!(drawn <= 6, "{drawn} frames in a minute at rest");
+    }
+
+    /// The New design cards' picture is a texture of its own: it is uploaded once, and again after a wake.
+    #[test]
+    fn after_long_pause_uploads_the_design_icon_again() {
+        let ctx = egui::Context::default();
+        let uploads = || {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                crate::home::design_icon(ui.painter(), egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::splat(64.0)), 1.0);
+            });
+            let uploads = out.textures_delta.set.keys().filter(|id| **id != TextureId::default()).count();
+            out.textures_delta.clear();
+            uploads
+        };
+        assert_eq!(uploads(), 1);
+        assert_eq!(uploads(), 0, "kept from frame to frame");
+        after_long_pause(&ctx);
+        assert_eq!(uploads(), 1);
     }
 
     #[test]

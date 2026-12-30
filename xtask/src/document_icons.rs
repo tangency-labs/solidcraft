@@ -182,30 +182,64 @@ fn painted(svg: &str, colours: &[(String, String)]) -> String {
     painted
 }
 
-/// Whether two exports hold the same pictures. Another processor may round an edge pixel
-/// differently, so a channel may differ by 2 of 255.
+/// Whether two exports hold the same pictures under the same entries. Another processor may round an
+/// edge pixel differently, so a channel may differ by 2 of 255.
 fn same_images(a: &[u8], b: &[u8]) -> Result<bool, String> {
     let (a, b) = (images(a)?, images(b)?);
-    Ok(a.len() == b.len()
-        && a.iter()
-            .zip(&b)
-            .all(|((size_a, a), (size_b, b))| size_a == size_b && a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.abs_diff(*b) <= 2)))
+    let same = |(a, b): (&Image, &Image)| {
+        a.entry == b.entry && a.size == b.size && a.pixels.len() == b.pixels.len() && a.pixels.iter().zip(&b.pixels).all(|(a, b)| a.abs_diff(*b) <= 2)
+    };
+    Ok(a.len() == b.len() && a.iter().zip(&b).all(same))
 }
 
-/// A decoded image: its width and height, and its pixels.
-type Image = ((u32, u32), Vec<u8>);
+/// A picture in an export.
+struct Image {
+    /// What its container says of it: an `.ico` entry's size and format, or an `.icns` entry's type.
+    entry: Vec<u8>,
+    size: (u32, u32),
+    pixels: Vec<u8>,
+}
 
-/// The PNG images in a `.png`, `.ico` or `.icns` export.
+/// The images in a `.png`, `.ico` or `.icns` export, found as a reader finds them: by the `.ico`
+/// directory's offsets and the `.icns` entries' lengths.
 fn images(file: &[u8]) -> Result<Vec<Image>, String> {
-    const SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
-    let starts = file.windows(SIGNATURE.len()).enumerate().filter(|(_, bytes)| *bytes == SIGNATURE).map(|(at, _)| at);
-    starts
-        .map(|at| {
-            let mut reader = png::Decoder::new(std::io::Cursor::new(&file[at..])).read_info().map_err(|e| e.to_string())?;
+    let mut parts: Vec<(&[u8], &[u8])> = Vec::new();
+    if file.starts_with(b"\x89PNG") {
+        parts.push((&[], file));
+    } else if let Some(directory) = file.strip_prefix(&[0, 0, 1, 0]) {
+        let (count, mut entries) = directory.split_first_chunk::<2>().ok_or("no .ico directory")?;
+        for _ in 0..u16::from_le_bytes(*count) {
+            let (entry, rest) = entries.split_first_chunk::<16>().ok_or("the .ico directory is cut short")?;
+            let [.., l0, l1, l2, l3, o0, o1, o2, o3] = *entry;
+            let (length, offset) = (u32::from_le_bytes([l0, l1, l2, l3]) as usize, u32::from_le_bytes([o0, o1, o2, o3]) as usize);
+            let data = file.get(offset..).and_then(|data| data.get(..length)).ok_or("an .ico entry points outside the file")?;
+            parts.push((entry.get(..8).unwrap_or_default(), data));
+            entries = rest;
+        }
+    } else if let Some(body) = file.strip_prefix(b"icns") {
+        let (length, mut entries) = body.split_first_chunk::<4>().ok_or("no .icns length")?;
+        if u32::from_be_bytes(*length) as usize != file.len() {
+            return Err("the .icns length is not the file's".into());
+        }
+        while let Some((kind, rest)) = entries.split_first_chunk::<4>() {
+            let (length, rest) = rest.split_first_chunk::<4>().ok_or("an .icns entry is cut short")?;
+            // The length counts the entry's own type and length.
+            let length = (u32::from_be_bytes(*length) as usize).checked_sub(8).ok_or("an .icns entry is too short")?;
+            let (data, rest) = rest.split_at_checked(length).ok_or("an .icns entry runs past the file")?;
+            parts.push((kind, data));
+            entries = rest;
+        }
+    } else {
+        return Err("not a .png, .ico or .icns file".into());
+    }
+    parts
+        .into_iter()
+        .map(|(entry, data)| {
+            let mut reader = png::Decoder::new(std::io::Cursor::new(data)).read_info().map_err(|e| e.to_string())?;
             let mut pixels = vec![0; reader.output_buffer_size().ok_or("image too large")?];
             let info = reader.next_frame(&mut pixels).map_err(|e| e.to_string())?;
             pixels.truncate(info.buffer_size());
-            Ok(((info.width, info.height), pixels))
+            Ok(Image { entry: entry.to_vec(), size: (info.width, info.height), pixels })
         })
         .collect()
 }
@@ -305,8 +339,30 @@ mod tests {
         assert!(card_shows(page, "home:new_part", "Kit(\"box\")"));
         assert!(!card_shows(page, "home:new_part", "Kit(\"component\")"));
         let read = |name: &str| std::fs::read(root.join(format!("assets/icons/documents/windows/exports/{name}.ico"))).unwrap();
-        assert_eq!(images(&read("part")).unwrap().iter().map(|(size, _)| size.0).collect::<Vec<_>>(), WINDOWS);
+        assert_eq!(images(&read("part")).unwrap().iter().map(|image| image.size.0).collect::<Vec<_>>(), WINDOWS);
         assert!(!same_images(&read("part"), &read("assembly")).unwrap());
+    }
+
+    /// The pictures alone do not make two exports the same: a reader finds them by their entries.
+    #[test]
+    fn a_wrong_container_entry_is_noticed() {
+        let tree = parse(b"<svg xmlns='http://www.w3.org/2000/svg' width='64' height='64'><path d='M8 8h48v48z'/></svg>").unwrap();
+        let image = png(&tree, 16).unwrap();
+        let good = ico(&[(16, image.clone())]).unwrap();
+        assert!(same_images(&good, &good).unwrap());
+        assert!(!same_images(&good, &ico(&[(32, image.clone())]).unwrap()).unwrap(), "another size in the directory");
+        let mut moved = good.clone();
+        moved[18..22].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(same_images(&moved, &good).is_err(), "an offset outside the file");
+        let good = icns(&[(*b"icp4", image.clone())]).unwrap();
+        assert!(same_images(&good, &good).unwrap());
+        assert!(!same_images(&good, &icns(&[(*b"icp5", image)]).unwrap()).unwrap(), "another type");
+        let mut short = good.clone();
+        short[7] ^= 1;
+        assert!(same_images(&short, &good).is_err(), "a wrong length");
+        let mut unnamed = good.clone();
+        unnamed[0] = b'x';
+        assert!(same_images(&unnamed, &good).is_err(), "no .icns header");
     }
 
     /// Each role is painted once: a role's new colour is not taken for another role's identifier.
