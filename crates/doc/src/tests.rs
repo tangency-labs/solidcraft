@@ -3286,7 +3286,8 @@ impl Edits {
                 let to = self.below(ids.len());
                 if at < doc.features.len() {
                     let f = doc.features.remove(at);
-                    doc.features.insert(to.min(doc.features.len()), f);
+                    let end = doc.features.len();
+                    doc.features.insert(to.min(end), f);
                 }
                 format!("move {id} to {to}")
             }
@@ -4077,6 +4078,7 @@ fn parameters_named_after_units_are_renamed_as_an_older_build_read_them() {
         variable_unit: Default::default(),
         radians_trig: false,
         units: None,
+        coordinates: Default::default(),
     });
     let curve = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch }, None).unwrap();
     let names = ["mm".to_string(), "deg".into(), "mm".into(), "width".into()];
@@ -5851,6 +5853,7 @@ fn split_body_plane_trim_selects_one_of_two_disconnected_pieces_on_the_same_side
                 curves: Vec::new(),
                 extend: true,
                 whole_curves: false,
+                passed_by_once: true,
             },
             None,
         )
@@ -10966,7 +10969,7 @@ pub(crate) mod copy_lineage {
 
     fn design(features: Vec<Feature>) -> Document {
         let mut doc = Document::new("lineage");
-        doc.features = features;
+        doc.features = features.into();
         doc
     }
 

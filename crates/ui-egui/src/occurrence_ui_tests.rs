@@ -906,6 +906,81 @@ fn a_folded_folders_menu_items_move_to_the_placements_menu() {
     assert!(!has(&h, "component.from_bodies"), "Always: on the folder's own menu");
 }
 
+/// #42087: Show All Bodies on a component brings back what is hidden in it: a body, one of a component inside it, a
+/// component inside it and a group of bodies. What is hidden in another component, or in the design, stays hidden. With
+/// two components selected it is for both; on the design's row it brings back everything, as before.
+#[test]
+fn show_all_bodies_on_a_component_leaves_the_others_as_they_are() {
+    let mut h = Harness::new();
+    let mut run = |id: &str, p: serde_json::Value| h.app.run(id, p).unwrap();
+    let mut made = |name: &str, parent: u64, x: f64, bodies: [&str; 2]| {
+        run("component.activate", json!({"component": parent}));
+        let out = run("component.create", json!({"name": name}));
+        for (i, body) in bodies.into_iter().enumerate() {
+            run("solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [x, 10 * i, 0], "body_name": body}));
+        }
+        (out["component"].as_u64().unwrap(), out["occurrence"].as_u64().unwrap())
+    };
+    let (a, a_at) = made("A", 0, 0.0, ["A1", "A2"]);
+    let (inner, inner_at) = made("Inner", a, 20.0, ["I1", "I2"]);
+    let (_, b_at) = made("B", 0, 40.0, ["B1", "B2"]);
+    run("component.activate", json!({"component": 0}));
+    run("solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [60, 0, 0], "body_name": "Own"}));
+    let group = run("browser.group", json!({"component": inner, "folder": "bodies", "items": ["I2"], "name": "Held"}))["group"].as_u64().unwrap();
+    let in_a = h.app.session.occurrence_bodies(&[a_at], true).unwrap();
+    let in_b = h.app.session.occurrence_bodies(&[b_at], true).unwrap();
+    assert_eq!((in_a.len(), in_b.len()), (4, 2));
+    let hide = |h: &mut Harness| {
+        for hidden in [
+            json!({"items": [in_a[0].clone(), "I1", in_b[0].clone(), "Own"], "visible": false}),
+            json!({"paths": [[a_at, inner_at], [b_at]], "visible": false}),
+            json!({"tree_folders": [format!("o:{a_at}/{inner_at}/g{group}"), format!("o:{b_at}/bodies")], "visible": false}),
+        ] {
+            h.app.run("browser.visibility", hidden).unwrap();
+        }
+    };
+    let shown = |h: &Harness, bodies: &[String]| bodies.iter().filter(|b| h.app.session.body_visible(b)).count();
+    let counts = |h: &Harness| (shown(h, &in_a), shown(h, &in_b), shown(h, &["Own".to_string()]));
+    let click = |h: &mut Harness, target: &Target| {
+        let item = context_menu::items(&h.app, target).into_iter().find(|i| i.id == "ui.showAllBodies").expect("something is hidden there");
+        let undo = h.app.session.undo.len();
+        context_menu::run_item(&mut h.app, &item, egui::Pos2::ZERO);
+        assert!(h.app.session.undo.len() <= undo + 1, "one step");
+        item
+    };
+    let offered = |h: &Harness, target: &Target| context_menu::items(&h.app, target).iter().any(|i| i.id == "ui.showAllBodies");
+    let (on_a, on_b) = (Target::Occurrence { path: vec![a_at] }, Target::Occurrence { path: vec![b_at] });
+
+    hide(&mut h);
+    assert_eq!(counts(&h), (1, 0, 0), "A2 alone is left of A, nothing of B");
+    let item = click(&mut h, &on_a);
+    assert_eq!(counts(&h), (4, 0, 0), "all of A and of what is in it, and nothing else");
+    assert!(item.tip.as_deref().is_some_and(|tip| !tip.is_empty()), "the menu says what it is for");
+    assert!(!offered(&h, &on_a) && offered(&h, &on_b), "nothing is hidden in A any more");
+
+    // Both selected: both.
+    hide(&mut h);
+    h.app.session.selection = vec![Sel::Occurrence { path: vec![a_at] }, Sel::Occurrence { path: vec![b_at] }];
+    click(&mut h, &on_b);
+    assert_eq!(counts(&h), (4, 2, 0), "both components, not the design's own body");
+
+    // The design's own row: everything.
+    h.app.session.selection.clear();
+    hide(&mut h);
+    click(&mut h, &Target::Component { id: 0 });
+    assert_eq!(counts(&h), (4, 2, 1));
+
+    // The command refuses what it has no meaning for.
+    for wrong in [
+        json!({"folder": "bodies", "paths": [[a_at]], "visible": false}),
+        json!({"folder": "bodies", "paths": [[a_at]], "visible": true, "isolate": true}),
+        json!({"folder": "sketches", "paths": [[a_at]], "visible": true}),
+    ] {
+        assert!(h.app.session.execute("browser.visibility", &wrong).is_err(), "{wrong}");
+    }
+    assert_eq!(counts(&h), (4, 2, 1), "and changes nothing");
+}
+
 /// #5164: dragging a placement row onto another moves it into that component. The command
 /// underneath is `occurrence.reparent`, which keeps the placement's world position. Dragging it
 /// back onto the design row moves it out to the design.

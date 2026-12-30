@@ -1,0 +1,1 @@
+blend: a round on a step's edge as large as the step is high builds after the round of the step's front edge, where it was refused or made smaller (#41316)
