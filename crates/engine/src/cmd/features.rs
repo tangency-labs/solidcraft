@@ -11829,7 +11829,17 @@ fn scale(s: &mut Session, p: &Value) -> Result<Value> {
     if !body_features.is_empty() {
         check_feature_body_frames(s, cmd, &bodies, &body_features, "scaled")?;
     }
+    let size = p.get("size").filter(|v| !v.is_null());
+    if size.is_some() && ["factor", "factors"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null())) {
+        return Err(bad(cmd, "give `size`, `factor` or `factors`, not two of them"));
+    }
+    if size.is_some() {
+        // The bodies as every earlier step leaves them.
+        s.flush_deferred_edits();
+    }
+    let sized = size.map(|size| super::scale_size::factors(s, size, &bodies, &body_features)).transpose()?;
     let factors: Option<[Expr; 3]> = match p.get("factors").and_then(Value::as_array) {
+        _ if sized.is_some() => sized,
         Some(a) if a.len() == 3 => {
             let e: Vec<String> = a.iter().map(|v| v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string())).collect();
             for x in &e {
@@ -11843,7 +11853,7 @@ fn scale(s: &mut Session, p: &Value) -> Result<Value> {
     let factor = match (&factors, optional_expr(p, "factor", cmd)?) {
         (_, Some(f)) => f,
         (Some(_), None) => "1".into(),
-        (None, None) => return Err(bad(cmd, "give `factor` or `factors`")),
+        (None, None) => return Err(bad(cmd, "give `factor`, `factors` or `size`")),
     };
     check_expr(s, &factor, Kind::Unitless, cmd, "factor")?;
     // Both given: a `factor` beside `factors` was dropped without a word. A `factor` of 1 is the
