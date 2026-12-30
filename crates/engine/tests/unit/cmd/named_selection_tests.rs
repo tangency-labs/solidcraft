@@ -1,5 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use crate::{Sel, Session};
+use cad_geom::det::DetMath;
 use serde_json::{Value, json};
 
 #[track_caller]
@@ -775,7 +776,7 @@ fn an_offset_face_follows_a_selection_of_faces() {
 /// opposite side the same again.
 #[test]
 fn a_draft_follows_a_selection_of_faces() {
-    let prism = 6_000.0 * 10f64.to_radians().tan();
+    let prism = 6_000.0 * 10f64.to_radians().det_tan();
     let mut s = block();
     let one = run(&mut s, "solid.draft", json!({"faces": [RIGHT], "angle": 10, "neutral": "XY"}));
     let sign = if volume("Block")(&s) > 24_000.0 { 1.0 } else { -1.0 };
