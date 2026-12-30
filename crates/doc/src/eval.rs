@@ -11936,7 +11936,7 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
     let mut h = std::collections::hash_map::DefaultHasher::new();
     let mut has_captured_profile = false;
     let mut has_captured_anchor = false;
-    if let FeatureKind::Mirror { plane, .. } = &f.kind
+    if let FeatureKind::Mirror { plane, .. } | FeatureKind::Draft { neutral: plane, .. } | FeatureKind::PartingDraft { plane, .. } = &f.kind
         && let Some(anchor) = crate::face_anchor::plane_face_anchor(plane)
     {
         hash_captured_face_anchor(doc, f.component, anchor, st, &mut h);
@@ -44024,15 +44024,19 @@ fn eval_feature_kind(
         }
         FeatureKind::Draft { faces, angle, neutral, pull, tangent, body } => {
             let a = val(vals, angle, Kind::Angle)?;
-            let pl = doc.resolve_plane_in(vals, neutral, 0, f.component, Some(st))?;
             let i = body_at(st, body, &crate::plain(faces))?;
             let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
+            let (pl, note) = crate::draft_plane::resolve(doc, vals, st, f, neutral, Some(&mb))?;
+            if let Some(note) = note {
+                append_warning(warning, note);
+            }
+            let pull = crate::draft_plane::pull(neutral, &pl, pull.0);
             let nb = if *tangent {
-                crate::tangent_draft::draft(&mb, &crate::plain(faces), &pl, pull.0, a)?
+                crate::tangent_draft::draft(&mb, &crate::plain(faces), &pl, pull, a)?
             } else {
                 // A face the kernel refuses is listed by the dialog and lit in the view.
-                let drafted = kernel::draft(&mb.body, &crate::plain(faces), &pl, pull.0, a).map_err(|e| {
-                    let along = kernel::pull_side::Pull { origin: pl.origin, direction: pull.0, on_plane: (mb.body.size() * 1e-9).max(1e-9) };
+                let drafted = kernel::draft(&mb.body, &crate::plain(faces), &pl, pull, a).map_err(|e| {
+                    let along = kernel::pull_side::Pull { origin: pl.origin, direction: pull, on_plane: (mb.body.size() * 1e-9).max(1e-9) };
                     crate::refused_faces::of_kernel(doc, &mb, e, crate::RefusedHead::Draft { degrees: a.to_degrees() }, &along)
                 })?;
                 Traced::step(drafted, &[&mb.traced()])
@@ -44043,6 +44047,22 @@ fn eval_feature_kind(
             Ok(())
         }
         FeatureKind::PartingDraft { plane, angle, angle2, method, split, normal, body, exclude } => {
+            // On a body face: where that face is now.
+            let on_face = match crate::face_anchor::plane_face_anchor(plane) {
+                Some(_) => {
+                    let drafted = match body {
+                        Some(name) => st.body(&name.0),
+                        None => st.bodies.first(),
+                    };
+                    let (plane, note) = crate::draft_plane::resolve(doc, vals, st, f, plane, drafted)?;
+                    if let Some(note) = note {
+                        append_warning(warning, note);
+                    }
+                    Some(PlaneRef::Custom { plane })
+                }
+                None => None,
+            };
+            let plane = on_face.as_ref().unwrap_or(plane);
             crate::parting_draft::evaluate(doc, vals, st, f, plane, angle, angle2.as_deref(), *method, *split, normal.0, body, &crate::plain(exclude))
         }
         FeatureKind::ConstructionPlane { plane } => {

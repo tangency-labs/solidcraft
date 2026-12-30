@@ -48,6 +48,7 @@ pub mod display_quality;
 pub mod display_units;
 mod document;
 pub mod dogbone;
+pub mod draft_plane;
 pub mod drafting_profile;
 pub mod drawing;
 pub mod drawing_view;

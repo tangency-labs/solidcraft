@@ -10644,6 +10644,68 @@ fn shell(s: &mut Session, p: &Value) -> Result<Value> {
     )
 }
 
+/// The plane parameter `key` of a draft: a plane as every command takes it, or a planar face of a
+/// body (`{face: [x, y, z], body?, index?, path?, fixed?}`), which the draft of `body` then follows
+/// (#39321). `None` for `body` is the only body there is. The second value is the note for a face
+/// it cannot follow.
+///
+/// A draft keeps its plane in the coordinates of the body it drafts, so it follows a face only
+/// where those are the active component's; on a body of another component the plane stays fixed.
+pub(super) fn draft_plane(
+    s: &Session,
+    p: &Value,
+    cmd: &str,
+    key: &str,
+    body: Option<&str>,
+) -> Result<(solidcraft_doc::PlaneRef, Option<&'static str>)> {
+    use solidcraft_doc::PlaneRef;
+    let Some(face) = p.get(key).filter(|v| v.get("face").is_some() && explicit_plane(v, Vec3::ZERO).is_none()) else {
+        return Ok((plane_param_named(s, p.get(key), cmd, key)?, None));
+    };
+    let (plane, note) = super::sketch::face::capture_or_fixed(s, face, cmd)?;
+    let state = s.model.state();
+    let drafted = body.map_or_else(|| state.bodies.first(), |name| state.body(name));
+    match plane {
+        PlaneRef::Face { plane, .. } if drafted.is_some_and(|b| s.doc.model_body_component(b) != s.active_component) => Ok((
+            PlaneRef::Custom { plane },
+            Some("the drafted body is in another component, so the plane stays where the picked face is now; activate that component to follow the face"),
+        )),
+        plane => Ok((plane, note)),
+    }
+}
+
+/// The plane of the flat face `value` picks as it is now, in the active component's frame.
+pub(crate) fn picked_face_plane(s: &Session, value: &Value, cmd: &str) -> Result<cad_values::Plane> {
+    let mut fixed = value.clone();
+    if let Some(pick) = fixed.as_object_mut() {
+        pick.insert("fixed".into(), Value::Bool(true));
+    }
+    match super::sketch::face::capture_with(s, &fixed, cmd, super::sketch::face::IndexMode::MayBeStale)? {
+        solidcraft_doc::PlaneRef::Custom { plane } => Ok(plane),
+        _ => Err(bad(cmd, "the picked face gives no plane")),
+    }
+}
+
+/// Add a draft whose plane [`draft_plane`] read. A plane that follows a face is in the active
+/// component's frame already, with whatever was taken from it: `kept` puts both back once the rest
+/// of the feature is mapped there.
+pub(super) fn add_draft(s: &mut Session, p: &Value, mut kind: FeatureKind, kept: impl FnOnce(&mut FeatureKind)) -> Result<Value> {
+    let plane = match &kind {
+        FeatureKind::Draft { neutral: plane, .. } | FeatureKind::PartingDraft { plane, .. } => plane.clone(),
+        _ => return add_feature(s, p, kind),
+    };
+    if super::sketch::face::anchor(&plane).is_none() {
+        return add_feature(s, p, kind);
+    }
+    super::sketch::face::capture_positions(s, &plane)?;
+    super::component::to_active_frame(s, &mut kind);
+    if let FeatureKind::Draft { neutral: slot, .. } | FeatureKind::PartingDraft { plane: slot, .. } = &mut kind {
+        *slot = plane;
+    }
+    kept(&mut kind);
+    add_feature_in(s, p, kind, false)
+}
+
 fn draft(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "solid.draft";
     let faces = face_points(s, p, cmd)?;
@@ -10654,29 +10716,39 @@ fn draft(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let angle = req_expr(cmd, p, "angle")?;
     let radians = s.doc.eval(&angle, Kind::Angle).map_err(|e| bad(cmd, format!("angle: {e}")))?;
-    let neutral = plane_param_named(s, p.get("neutral"), cmd, "neutral")?;
+    let (neutral, note) = draft_plane(s, p, cmd, "neutral", picked.body.as_deref())?;
     let vals = s.doc.evaluation_values();
     let pl = s.doc.resolve_plane_in(&vals, &neutral, 0, s.active_component, Some(&s.model.state()))?;
-    let pull = match p.get("pull") {
-        Some(v) if tangent && !v.is_null() => direction3(v).ok_or_else(|| bad(cmd, "`pull` must be a nonzero direction"))?,
-        v => v.and_then(direction3).unwrap_or_else(|| pl.normal()),
+    let given = match p.get("pull") {
+        Some(v) if tangent && !v.is_null() => Some(direction3(v).ok_or_else(|| bad(cmd, "`pull` must be a nonzero direction"))?),
+        v => v.and_then(direction3),
     };
+    let square = pl.normal();
+    let pull = given.unwrap_or(square);
     if tangent {
         cad_geom::tangent_draft::direction(&pl, pull, radians).map_err(|why| bad(cmd, format!("invalid tangent draft `angle` or `pull`: {why}")))?;
     }
-    add_face_feature(
-        &picked,
-        s,
-        p,
-        FeatureKind::Draft {
-            faces: faces.into_iter().map(FacePick).collect(),
-            angle,
-            neutral,
-            pull: Dir(pull),
-            tangent,
-            body: picked.body.clone().map(BodyName),
-        },
-    )
+    let kind = FeatureKind::Draft {
+        faces: faces.into_iter().map(FacePick).collect(),
+        angle,
+        neutral,
+        pull: Dir(pull),
+        tangent,
+        body: picked.body.clone().map(BodyName),
+    };
+    let made = add_draft(s, p, kind, |kind| {
+        if let (None, FeatureKind::Draft { pull, .. }) = (given, kind) {
+            *pull = Dir(square);
+        }
+    });
+    let mut reply = match made {
+        Ok(out) => picked.warn(out),
+        Err(e) => return Err(picked.explain(s, e)),
+    };
+    if let Some(note) = note {
+        append_reply_warning(&mut reply, note);
+    }
+    Ok(reply)
 }
 
 pub(super) fn sketch_id(s: &Session, v: Option<&Value>, cmd: &str, what: &str) -> Result<u64> {

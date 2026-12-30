@@ -76,7 +76,7 @@ fn parting_draft(s: &mut Session, p: &Value) -> Result<Value> {
     if asked.len() > 2 {
         return Err(bad(cmd, "`body_names` takes at most two names: the side the plane's normal points to, then the other"));
     }
-    let plane = super::features::plane_param_named(s, p.get("plane"), cmd, "plane")?;
+    let (plane, fixed_note) = super::features::draft_plane(s, p, cmd, "plane", str_(p, "body"))?;
     // The plane's normal as it is now names the two sides from here on.
     let (vals, _) = s.doc.param_values();
     let normal = s.doc.resolve_plane_in(&vals, &plane, 0, s.active_component, Some(&s.model.state()))?.normal();
@@ -92,8 +92,12 @@ fn parting_draft(s: &mut Session, p: &Value) -> Result<Value> {
     // Split on a plane that only touches the body has nothing on the other side: say so.
     let one_side = split && p.get("plane").is_some_and(|pl| s.parting_draft_flat_back(pl, str_(p, "body"), None));
     let mut out =
-        super::features::add_feature(s, p, FeatureKind::PartingDraft { plane, angle, angle2, method, split, normal: Dir(normal), body, exclude })?;
-    let mut notes: Vec<String> = Vec::new();
+        super::features::add_draft(s, p, FeatureKind::PartingDraft { plane, angle, angle2, method, split, normal: Dir(normal), body, exclude }, |kind| {
+            if let FeatureKind::PartingDraft { normal: slot, .. } = kind {
+                *slot = Dir(normal);
+            }
+        })?;
+    let mut notes: Vec<String> = fixed_note.map(str::to_string).into_iter().collect();
     if one_side {
         notes.push("split made one body: the parting plane lies on a face of it, so there is nothing on the other side".into());
     }
@@ -157,7 +161,8 @@ impl Session {
     /// read in that component's own frame, which is not where the view shows it; a plane picked
     /// in the view goes through [`Session::parting_draft_flat_back_shown`].
     pub fn parting_draft_flat_back(&self, plane: &Value, body: Option<&str>, editing: Option<u64>) -> bool {
-        let Ok(plane) = super::features::plane_param_named(self, Some(plane), "solid.parting_draft", "plane") else { return false };
+        let given = serde_json::json!({ "plane": plane });
+        let Ok((plane, _)) = super::features::draft_plane(self, &given, "solid.parting_draft", "plane", body) else { return false };
         let (vals, _) = self.doc.param_values();
         let st = match editing {
             Some(id) => self.model.state_before(id),

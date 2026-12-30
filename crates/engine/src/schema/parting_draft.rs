@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use super::features::FeatureResult;
 
-use super::types::{AngleExpr, FaceRef, FeatureCommon, PlaneParam, feature_common};
+use super::types::{AngleExpr, FaceRef, FeatureCommon, PlaneOrFace, feature_common};
 
 /// How the walls are drafted.
 #[derive(Clone, Copy, Debug, Deserialize, JsonSchema)]
@@ -27,7 +27,7 @@ pub enum PartingDraftMethod {
 pub struct PartingDraftParams {
     /// The parting plane. Each side is drafted away from it. A plane that misses the body is
     /// refused; one on a face of it (a flat-back pattern) drafts the whole body away from it.
-    pub plane: PlaneParam,
+    pub plane: PlaneOrFace,
     /// The angle on the side the plane normal points to, more than 0 deg and less than 45 deg.
     pub angle: AngleExpr,
     /// The angle on the opposite side, in the same range. Omit to use `angle` on both sides.

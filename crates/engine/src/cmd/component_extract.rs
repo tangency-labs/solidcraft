@@ -937,7 +937,9 @@ fn face_anchors(f: &solidcraft_doc::Feature) -> Vec<&solidcraft_doc::FaceAnchor>
         FeatureKind::Sketch { plane, .. }
         | FeatureKind::ConstructionPlane { plane }
         | FeatureKind::FramePlate { plane, .. }
-        | FeatureKind::Mirror { plane, .. } => out.extend(anchor(plane)),
+        | FeatureKind::Mirror { plane, .. }
+        | FeatureKind::Draft { neutral: plane, .. }
+        | FeatureKind::PartingDraft { plane, .. } => out.extend(anchor(plane)),
         FeatureKind::Revolve { to_ref: Some(ObjectRef(GeoRef::Plane { plane })), .. } => out.extend(anchor(plane)),
         FeatureKind::FrameEndCap { ends, .. } => out.extend(ends.iter().filter_map(|end| anchor(&end.plane))),
         FeatureKind::FrameEndPlate { ends, .. } => out.extend(ends.iter().filter_map(|end| anchor(&end.plane))),
@@ -959,6 +961,8 @@ fn attached_planes(kind: &mut FeatureKind) -> Vec<&mut PlaneRef> {
         | FeatureKind::ConstructionPlane { plane }
         | FeatureKind::FramePlate { plane, .. }
         | FeatureKind::Mirror { plane, .. }
+        | FeatureKind::Draft { neutral: plane, .. }
+        | FeatureKind::PartingDraft { plane, .. }
         | FeatureKind::Revolve { to_ref: Some(ObjectRef(GeoRef::Plane { plane })), .. } => vec![plane],
         FeatureKind::FrameEndCap { ends, .. } => ends.iter_mut().map(|end| &mut end.plane).collect(),
         FeatureKind::FrameEndPlate { ends, .. } => ends.iter_mut().map(|end| &mut end.plane).collect(),

@@ -3895,7 +3895,7 @@ fn remap_feature_bodies(f: &mut solidcraft_doc::Feature, cmd: &str, renames: &BT
             }
         }
     }
-    if let FeatureKind::FramePlate { plane, .. } = &mut f.kind
+    if let FeatureKind::FramePlate { plane, .. } | FeatureKind::Draft { neutral: plane, .. } | FeatureKind::PartingDraft { plane, .. } = &mut f.kind
         && let Some(anchor) = super::sketch::face::anchor_mut(plane)
         && renames.contains_key(&anchor.target.body)
     {

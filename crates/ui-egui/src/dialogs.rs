@@ -13183,7 +13183,10 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 Some(saved) => saved.clone(),
                 None => {
                     need(1, "the neutral plane")?;
-                    plane_value(s, sels(d, 1).first()).ok_or("the neutral plane must be a plane or a planar face")?
+                    let picked = sels(d, 1).first();
+                    // A flat face is sent as itself, so the draft follows it (#39321).
+                    let face = picked.and_then(|x| crate::sketch_attachment_ui::followed_face(app, x));
+                    face.or_else(|| plane_value(s, picked)).ok_or("the neutral plane must be a plane or a planar face")?
                 }
             };
             ("solid.draft", json!({"body": body, "faces": face_points(0), "neutral": neutral}))
@@ -13194,7 +13197,9 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 Some(saved) => saved.clone(),
                 None => {
                     need(0, "the parting plane")?;
-                    parting_draft_picked_plane(app, &d.inputs, d.editing.map(|(id, _)| id))
+                    // A flat face is sent as itself, so the draft follows it (#39321).
+                    let face = sels(d, 0).first().and_then(|x| crate::sketch_attachment_ui::followed_face(app, x));
+                    face.or_else(|| parting_draft_picked_plane(app, &d.inputs, d.editing.map(|(id, _)| id)))
                         .ok_or("the parting plane must be a plane or a planar face")?
                 }
             };
@@ -16372,6 +16377,17 @@ fn refill_plane_input(s: &Session, d: &mut Dialog, component: u64, base: &PlaneR
     }
 }
 
+/// Refill the face a draft's plane follows with that face where it is now, found by its name: the
+/// point it was picked at can be off it once the model has changed.
+fn refill_followed_face(s: &Session, d: &mut Dialog, plane: &PlaneRef, input_index: usize) {
+    if let PlaneRef::Face { anchor: Some(anchor), name: Some(name), at, .. } = plane
+        && let Some(face) = named_refill_on_body(s, &anchor.target.body, name, *at)
+        && let Some(input) = d.inputs.get_mut(input_index)
+    {
+        input.items = vec![face];
+    }
+}
+
 fn refill_offset_base(s: &Session, d: &mut Dialog, component: u64, base: &PlaneRef) {
     refill_plane_input(s, d, component, base, 0, "base");
     // A face plane made before planes took the face's middle keeps its origin while the same
@@ -17060,6 +17076,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             // An explicit plane (one given by its origin and axes) is kept as it was until another
             // plane is picked; it need not lie on a face.
             refill_plane_input(s, &mut d, f.component, plane, 0, "plane");
+            refill_followed_face(s, &mut d, plane, 0);
             if let (Some(inp), Some(name)) = (d.inputs.get_mut(1), body) {
                 inp.items = vec![Sel::Body { name: name.0.clone() }];
             }
@@ -17093,9 +17110,12 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             } else if let Some(inp) = d.inputs.get_mut(1) {
                 inp.items = plane_sel(s, neutral).into_iter().collect();
             }
+            refill_followed_face(s, &mut d, neutral, 1);
             // The pull turns with the part, as the neutral plane does, and the command maps it
-            // back from the world into the feature's component.
-            d.extra.insert("pull".into(), pt3(solidcraft_engine::doc::apply_vector(&feature_frame(s, f.component), pull.0)));
+            // back from the world into the feature's component. One square to a face the draft
+            // follows is where that face has turned it to.
+            let pull = solidcraft_engine::doc::draft_plane::pull_now(&s.doc, &s.model.state_before(f.id), &f).unwrap_or(pull.0);
+            d.extra.insert("pull".into(), pt3(solidcraft_engine::doc::apply_vector(&feature_frame(s, f.component), pull)));
             d
         }
         // The mounting hole of press-in hardware is edited in the Hardware window, which keeps the hardware.

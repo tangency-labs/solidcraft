@@ -2520,11 +2520,14 @@ fn faces_and_neutral_required(schema: &mut Schema) {
     require(schema, "neutral");
 }
 
-fn neutral_plane<'de, D: Deserializer<'de>>(d: D) -> Result<Option<PlaneParam>, D::Error> {
+fn neutral_plane<'de, D: Deserializer<'de>>(d: D) -> Result<Option<PlaneOrFace>, D::Error> {
     let v = Value::deserialize(d)?;
+    if v.get("face").is_some() {
+        return PlaneOrFace::deserialize(v).map(Some).map_err(D::Error::custom);
+    }
     match super::types::plane_problem_named(&v, "neutral") {
         Some(why) => Err(D::Error::custom(why)),
-        None => Ok(Some(PlaneParam(v))),
+        None => Ok(Some(PlaneOrFace(v))),
     }
 }
 
@@ -2540,10 +2543,11 @@ pub struct DraftParams {
     /// The draft angle. Added to the wall's own slope. Tangent draft measures it from the pull
     /// direction instead, from 0° (the silhouette) up to but excluding 90°.
     pub angle: AngleExpr,
-    /// The plane where tilted faces keep their size, or where a tangent draft ends.
+    /// The plane where tilted faces keep their size, or where a tangent draft ends. A picked
+    /// planar face is followed on rebuild.
     #[serde(default, deserialize_with = "neutral_plane")]
-    #[schemars(with = "PlaneParam")]
-    pub neutral: Option<PlaneParam>,
+    #[schemars(with = "PlaneOrFace")]
+    pub neutral: Option<PlaneOrFace>,
     /// The pull direction, [x, y, z]. Defaults to the neutral plane's normal.
     /// Tangent draft allows either direction perpendicular to that plane.
     #[serde(default)]

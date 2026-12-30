@@ -1734,10 +1734,16 @@ fn build_to(
         };
         let feature_comp = f.component;
         if let (
-            FeatureKind::Sketch { plane, .. } | FeatureKind::ConstructionPlane { plane } | FeatureKind::FramePlate { plane, .. },
+            FeatureKind::Sketch { plane, .. }
+            | FeatureKind::ConstructionPlane { plane }
+            | FeatureKind::FramePlate { plane, .. }
+            | FeatureKind::Draft { neutral: plane, .. }
+            | FeatureKind::PartingDraft { plane, .. },
             FeatureKind::Sketch { plane: old_plane, .. }
             | FeatureKind::ConstructionPlane { plane: old_plane }
-            | FeatureKind::FramePlate { plane: old_plane, .. },
+            | FeatureKind::FramePlate { plane: old_plane, .. }
+            | FeatureKind::Draft { neutral: old_plane, .. }
+            | FeatureKind::PartingDraft { plane: old_plane, .. },
         ) = (&mut f.kind, &old.kind)
             && let (Some(anchor), Some(original)) = (super::sketch::face::anchor_mut(plane), super::sketch::face::anchor(old_plane))
         {
@@ -2272,9 +2278,11 @@ fn build_to(
             }
         }
         let (sketch_plane, attached): (_, Vec<&solidcraft_doc::PlaneRef>) = match &feature.kind {
-            FeatureKind::Sketch { plane, .. } | FeatureKind::ConstructionPlane { plane } | FeatureKind::FramePlate { plane, .. } => {
-                (Some(plane), Vec::new())
-            }
+            FeatureKind::Sketch { plane, .. }
+            | FeatureKind::ConstructionPlane { plane }
+            | FeatureKind::FramePlate { plane, .. }
+            | FeatureKind::Draft { neutral: plane, .. }
+            | FeatureKind::PartingDraft { plane, .. } => (Some(plane), Vec::new()),
             FeatureKind::Revolve { to_ref: Some(solidcraft_doc::ObjectRef(solidcraft_doc::construct::GeoRef::Plane { plane })), .. } => {
                 (Some(plane), Vec::new())
             }

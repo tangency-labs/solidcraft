@@ -951,3 +951,48 @@ fn a_revolve_to_a_flat_face_follows_the_face() {
         check(s, 60.0);
     }
 }
+
+/// The side y = 0 of the block, `len` long, drafted 5° about its far end: the side leans out
+/// towards x = 0 when the plane it turns in is at `plane`, by tan 5° for each mm from it.
+fn drafted_block(len: f64, plane: f64) -> f64 {
+    let wedge = |from: f64| from * from / 2.0 * 20.0 * 5f64.to_radians().det_tan();
+    len * 30.0 * 20.0 + wedge(plane) - wedge(len - plane)
+}
+
+#[test]
+fn a_draft_follows_the_face_it_was_given_as_its_neutral_plane() {
+    for followed in [true, false] {
+        let mut s = growing_block();
+        let neutral = if followed { json!({"face": [40, 15, 10]}) } else { json!({"origin": [40, 0, 0], "normal": [1, 0, 0]}) };
+        run(&mut s, "solid.draft", json!({"faces": [[20, 0, 10]], "angle": "5 deg", "neutral": neutral, "name": "Lean"}));
+        let want = drafted_block(40.0, 40.0);
+        assert!(rel(volume(&mut s), want) < 1e-6, "{} against {want}", volume(&mut s));
+        let mut again = reopened(&s);
+        for s in [&mut s, &mut again] {
+            make_60_long(s);
+            let want = drafted_block(60.0, if followed { 60.0 } else { 40.0 });
+            assert!(rel(volume(s), want) < 1e-6, "followed {followed}: {} against {want}", volume(s));
+        }
+    }
+}
+
+#[test]
+fn a_parting_draft_follows_the_face_it_was_given_as_its_parting_plane() {
+    // A 110 × 20 × 20 bar parted at x = `at`, its sides leaning in by tan 3° each way:
+    // the integral of (20 − 2 d tan 3°)² over the distance d from the parting plane.
+    let parted = |at: f64| {
+        let t = 3f64.to_radians().det_tan();
+        let half = |h: f64| 400.0 * h - 40.0 * t * h * h + 4.0 / 3.0 * t * t * h * h * h;
+        half(at) + half(110.0 - at)
+    };
+    for followed in [true, false] {
+        let mut s = growing_block();
+        run(&mut s, "solid.box", json!({"length": 110, "width": 20, "height": 20, "corner": [0, 50, 0], "body_name": "Bar"}));
+        let plane = if followed { json!({"face": [40, 15, 10]}) } else { json!({"origin": [40, 0, 0], "normal": [1, 0, 0]}) };
+        run(&mut s, "solid.parting_draft", json!({"plane": plane, "angle": "3 deg", "method": "shrink", "body": "Bar", "name": "Parting"}));
+        assert!(rel(body_volume(&s, "Bar"), parted(40.0)) < 1e-6, "{} against {}", body_volume(&s, "Bar"), parted(40.0));
+        make_60_long(&mut s);
+        let want = parted(if followed { 60.0 } else { 40.0 });
+        assert!(rel(body_volume(&s, "Bar"), want) < 1e-6, "followed {followed}: {} against {want}", body_volume(&s, "Bar"));
+    }
+}
