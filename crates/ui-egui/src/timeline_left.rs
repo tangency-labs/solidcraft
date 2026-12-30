@@ -262,13 +262,23 @@ fn select_item(app: &mut SolveApp, ui: &egui::Ui, item: TimelineItem, order: &[T
             group_ids.dedup();
         }
         app.tree.picked_timeline_groups = group_ids;
-        let items: Vec<_> = range
-            .iter()
-            .filter_map(|entry| match entry {
-                TimelineItem::Feature(id) => Some(json!({"type": "feature", "id": id})),
-                TimelineItem::Group(_) => None,
-            })
-            .collect();
+        // A folded folder inside the range brings the features it holds, as a range in the bottom
+        // History does. As the range's last row it stands alone: they come after it.
+        let mut ids = Vec::new();
+        for (index, entry) in range.iter().enumerate() {
+            match entry {
+                TimelineItem::Feature(id) => ids.push(*id),
+                TimelineItem::Group(group) if index + 1 < range.len() && !crate::timeline_folders::is_open(app, *group, true) => {
+                    let doc = &app.session.doc;
+                    let shown = |id: &u64| {
+                        app.tree.history_show_hidden || doc.feature(*id).is_some_and(|feature| !doc.component_history_hidden(feature.component))
+                    };
+                    ids.extend(folder_features(app, &[*group]).into_iter().filter(shown));
+                }
+                TimelineItem::Group(_) => {}
+            }
+        }
+        let items: Vec<_> = ids.into_iter().map(|id| json!({"type": "feature", "id": id})).collect();
         if items.is_empty() && !(modifiers.command || modifiers.ctrl) {
             let _ = app.run("select.clear", json!({}));
         } else if !items.is_empty() {
@@ -1578,6 +1588,31 @@ mod tests {
         harness.step(&json!({"drag": [{"handle": "timeline-folder:Pair"}, [third.x, third.y + 15.0]]})).unwrap();
         let names: Vec<_> = harness.app.session.doc.features.iter().map(|feature| feature.name.as_str()).collect();
         assert_eq!(names, vec!["Third", "First", "Second"]);
+    }
+
+    /// A picked folder lets go when something else is clicked, so Delete takes what was picked
+    /// last.
+    #[test]
+    fn delete_after_a_folder_pick_takes_what_was_picked_since() {
+        let mut harness = Harness::new();
+        harness.app.run("view.history_layout", json!({"dock":"left"})).unwrap();
+        harness.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "name": "Grouped"})).unwrap();
+        harness
+            .app
+            .run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [20, 0, 0], "operation": "new_body", "name": "Loose"}))
+            .unwrap();
+        let group = harness.app.run("timeline.group", json!({"name": "Folder", "features": ["Grouped"]})).unwrap().folder();
+        harness.frames(4);
+
+        harness.step(&json!({"click": {"handle": "timeline-folder:Folder"}})).unwrap();
+        assert_eq!(harness.app.tree.picked_timeline_groups, vec![group]);
+        let body = harness.app.session.world_state().unwrap().bodies[1].name.clone();
+        crate::viewport::select(&mut harness.app, Some(solidcraft_engine::Sel::Body { name: body.clone() }), false, false);
+        assert!(harness.app.tree.picked_timeline_groups.is_empty(), "a click on the model lets the folder go");
+        harness.step(&json!({"key": "Delete"})).unwrap();
+        harness.settle();
+        assert_eq!(harness.app.session.doc.timeline_groups.len(), 1, "the folder stays");
+        assert!(harness.app.session.world_state().unwrap().body(&body).is_none(), "the body picked last is removed");
     }
 
     #[test]
