@@ -23,6 +23,7 @@ const STEPS: usize = 40;
 const PLAIN: [(f64, f64); 5] = [(0.0580, 361.400), (0.1260, 51.640), (0.2025, 15.957), (0.2900, 6.643), (0.3910, 3.230)];
 
 /// The reflexed camber lines, with the ratio k2/k1 of the rear to the front. Digits 2 to 5.
+#[allow(clippy::approx_constant)] // 0.318 is a chord position from the published table, not 1/π
 const REFLEXED: [(f64, f64, f64); 4] = [(0.1300, 51.990, 0.000764), (0.2170, 15.793, 0.00677), (0.3180, 6.520, 0.0303), (0.4410, 3.191, 0.1355)];
 
 /// A camber line in chord units.
