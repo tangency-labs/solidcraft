@@ -151,6 +151,11 @@ pub(crate) mod hole_callout {
     mod tests;
 }
 #[path = "."]
+pub(crate) mod hole_access {
+    #[path = "hole_access_tests.rs"]
+    mod tests;
+}
+#[path = "."]
 pub(crate) mod hole_stacks {
     #[path = "hole_stacks_tests.rs"]
     mod tests;

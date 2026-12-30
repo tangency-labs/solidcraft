@@ -8323,3 +8323,190 @@ fn snap_of_torus_face_gives_circle_center_at_torus_centre_and_axis() {
     assert!(snap.z.dist(Vec3::Z) < 1e-6, "z={:?}", snap.z);
     assert!(snap.param.get("circle").is_some(), "param={:?}", snap.param);
 }
+
+const HOLE_ACCESS_SCREEN: egui::Rect = egui::Rect { min: egui::Pos2::ZERO, max: egui::pos2(1600.0, 1000.0) };
+
+fn hole_access_frame(app: &mut SolveApp, ctx: &egui::Context) {
+    let raw = egui::RawInput { screen_rect: Some(HOLE_ACCESS_SCREEN), ..Default::default() };
+    let mut out = ctx.run_ui(raw, |ui| crate::dialogs::show(app, ui.ctx()));
+    out.textures_delta.clear();
+}
+
+fn hole_access_form(app: &mut SolveApp) -> &mut super::hole_access::HoleAccessForm {
+    match app.dialog.as_mut().map(|d| &mut d.kind) {
+        Some(Kind::Assembly(Asm::HoleAccess(f))) => f,
+        _ => panic!("the dialog stays open"),
+    }
+}
+
+/// The dialog's check run to its end: the reply, and how many shapes are drawn for it.
+fn hole_access_answer(app: &mut SolveApp, ctx: &egui::Context) -> (Value, usize) {
+    let mut f = hole_access_form(app).clone();
+    super::hole_access::start(app, &mut f, app.dialog.as_ref().map_or(&[][..], |d| &d.inputs[..]));
+    *hole_access_form(app) = f;
+    for _ in 0..3000 {
+        hole_access_frame(app, ctx);
+        let f = hole_access_form(app);
+        match (&f.result, &f.check) {
+            (Some(r), None) => return (r.clone(), f.shown.len()),
+            _ => std::thread::sleep(std::time::Duration::from_millis(10)),
+        }
+    }
+    panic!("the check never came back");
+}
+
+/// Hole Access (#44143) from the command search, which lists it though it has no ribbon button:
+/// a disc drilled 4 mm, and a clamp's rib 7 mm from the axis, 10 to 15 mm above it. The dialog
+/// sends what the picks and sizes say, compares before and after the rib goes in, and drops the
+/// result with its shapes when a size or the design changes.
+#[test]
+fn hole_access_compares_before_and_after_the_rib_goes_in() {
+    use super::hole_access::COMMAND;
+    let mut s = solidcraft_engine_app::session();
+    s.execute("solid.cylinder", &json!({"radius": 4, "height": 4, "body_name": "Disc"})).unwrap();
+    s.execute("solid.hole", &json!({"position": [0, 0, 4], "diameter": 4, "name": "Bore"})).unwrap();
+    s.execute("solid.box", &json!({"corner": [7, -5, 14], "length": 3, "width": 10, "height": 5, "operation": "new", "body_name": "Rib"})).unwrap();
+    let mut app = SolveApp::new(s, Services::default());
+    app.apply_off_thread = Some(std::time::Duration::ZERO);
+    let spec = solidcraft_engine_app::find_command(COMMAND).expect("the command");
+    assert!(crate::workspace::destination(spec).is_none(), "no ribbon button");
+    assert!(crate::shortcut_box::listed(&app, spec) && !crate::shortcut_box::hidden_now(&app).contains(COMMAND));
+    let design = app.session.doc.clone();
+    let ctx = crate::fonts::test_context();
+    let screen = HOLE_ACCESS_SCREEN;
+    let frame = |app: &mut SolveApp| hole_access_frame(app, &ctx);
+    let check = |app: &mut SolveApp| hole_access_answer(app, &ctx);
+    app.start(COMMAND);
+    assert!(check(&mut app).0["error"].as_str().is_some_and(|e| e.contains("Pick the rim")));
+    let inputs = &mut app.dialog.as_mut().expect("the dialog").inputs;
+    inputs[0].items = vec![Sel::Edge { body: "Disc".into(), index: 0, point: Vec3::new(2.0, 0.0, 4.0) }];
+    // Without a tool: the free space, and no word on whether a tool fits.
+    let (free, shown) = check(&mut app);
+    assert_eq!((&free["clear"], &free["free"]["clear_length_mm"], shown), (&Value::Null, &json!(16.0), 1), "{free}");
+    // Its heights count from the hole's start, which reads 0.00 and not -0.00.
+    let raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+    let mut out = ctx.run_ui(raw, |ui| crate::dialogs::show(&mut app, ui.ctx()));
+    out.textures_delta.clear();
+    let drawn: Vec<String> = out
+        .shapes
+        .iter()
+        .filter_map(|c| if let egui::Shape::Text(t) = &c.shape { Some(t.galley.text().to_string()) } else { None })
+        .filter(|t| t.starts_with("Height "))
+        .collect();
+    assert_eq!(drawn[..2], ["Height -4.00 mm to 0.00 mm", "Height 0.00 mm to 10.00 mm"], "{drawn:?}");
+    // A tool needs its sizes; the empty ones take the hole's and the cutter's.
+    hole_access_form(&mut app).sizes.with_tool = true;
+    frame(&mut app);
+    assert!(hole_access_form(&mut app).result.is_none() && hole_access_form(&mut app).shown.is_empty(), "the free space is no answer for a tool");
+    assert!(check(&mut app).0["error"].as_str().is_some_and(|e| e.contains("stickout")));
+    let s = &mut hole_access_form(&mut app).sizes;
+    (s.cutter_length, s.shank_diameter, s.stickout) = ("6".into(), "12 mm".into(), "12".into());
+    s.holder_diameter = "18".into();
+    assert!(check(&mut app).0["error"].as_str().is_some_and(|e| e.contains("neither")), "half a holder");
+    hole_access_form(&mut app).sizes.holder_length = "40".into();
+    if let Some(input) = app.dialog.as_mut().and_then(|d| d.inputs.get_mut(1)) {
+        input.items = vec![Sel::Body { name: "Rib".into() }];
+    }
+    let (hit, shown) = check(&mut app);
+    let first = &hit["collisions"][0];
+    assert_eq!((&first["body"], &first["section"], &first["phase"]), (&json!("Rib"), &json!("holder"), &json!("approach")), "{hit}");
+    let steps: Vec<_> = hit["sequence"].as_array().into_iter().flatten().map(|s| s["clear"].as_bool()).collect();
+    assert_eq!((steps, shown), (vec![Some(true), Some(false)], 2), "the tool, and the rib's part of its way: {hit}");
+    // From below nothing is in the way.
+    hole_access_form(&mut app).sizes.flip = true;
+    let (below, shown) = check(&mut app);
+    assert_eq!((&below["clear"], &below["hole"]["towards_spindle"], shown), (&json!(true), &json!([0.0, 0.0, -1.0]), 1), "{below}");
+    assert!(std::sync::Arc::ptr_eq(&design, &app.session.doc), "the design is not touched");
+    // A change of the design drops it.
+    app.run("solid.box", json!({"corner": [-9, -5, -20], "length": 3, "width": 10, "height": 5, "operation": "new", "body_name": "Foot"})).unwrap();
+    frame(&mut app);
+    assert!(hole_access_form(&mut app).result.is_none() && hole_access_form(&mut app).shown.is_empty());
+}
+
+/// Hole Access answers for the parts where they show, draws what is in the way there, and keeps
+/// neither once they show elsewhere, though nothing in the design changed: an exploded view with
+/// the clamp 50 mm away, and a drag that has it 1 mm further out.
+#[test]
+fn hole_access_reads_and_draws_the_parts_where_they_show() {
+    use super::hole_access::COMMAND;
+    let mut s = solidcraft_engine_app::session();
+    for (component, id, p) in [
+        ("Part", "solid.cylinder", json!({"radius": 4, "height": 4, "body_name": "Disc"})),
+        ("Clamp", "solid.box", json!({"corner": [7, -5, 14], "length": 3, "width": 10, "height": 5, "body_name": "Rib"})),
+    ] {
+        s.execute("component.create", &json!({"name": component})).unwrap();
+        s.execute(id, &p).unwrap();
+        if component == "Part" {
+            s.execute("solid.hole", &json!({"position": [0, 0, 4], "diameter": 4, "name": "Bore"})).unwrap();
+        }
+        s.execute("component.activate", &json!({"component": "root"})).unwrap();
+    }
+    let view = s.execute("explode.create", &json!({"moves": [{"occurrence": "Clamp", "translate": [50, 0, 0]}]})).unwrap()["view"].clone();
+    s.execute("explode.show", &json!({"view": null})).unwrap();
+    let clamp = s.doc.occurrences.iter().find(|o| o.name.starts_with("Clamp")).unwrap().clone();
+    let mut app = SolveApp::new(s, Services::default());
+    app.apply_off_thread = Some(std::time::Duration::ZERO);
+    let design = app.session.doc.clone();
+    let ctx = crate::fonts::test_context();
+    app.start(COMMAND);
+    app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::Edge { body: "Disc".into(), index: 0, point: Vec3::new(2.0, 0.0, 4.0) }];
+    let sizes = &mut hole_access_form(&mut app).sizes;
+    sizes.with_tool = true;
+    (sizes.cutter_length, sizes.stickout) = ("6".into(), "12".into());
+    (sizes.holder_diameter, sizes.holder_length) = ("18".into(), "40".into());
+    // How far from the axis the red part of the rib begins.
+    let near_side = |app: &mut SolveApp| hole_access_form(app).shown[1].positions.iter().map(|p| p.x).fold(f64::INFINITY, f64::min);
+
+    let (hit, shown) = hole_access_answer(&mut app, &ctx);
+    assert_eq!((&hit["clear"], shown), (&json!(false), 2), "{hit}");
+    assert!((near_side(&mut app) - 7.0).abs() < 1e-4);
+    // Exploded: the answer and its red part go, and the next one is for the parts as they show.
+    app.session.execute("explode.show", &json!({"view": view})).unwrap();
+    hole_access_frame(&mut app, &ctx);
+    assert!(hole_access_form(&mut app).result.is_none() && hole_access_form(&mut app).shown.is_empty(), "the clamp shows elsewhere");
+    let (apart, shown) = hole_access_answer(&mut app, &ctx);
+    assert_eq!((&apart["clear"], shown), (&json!(true), 1), "{apart}");
+    app.session.execute("explode.show", &json!({"view": null})).unwrap();
+    hole_access_frame(&mut app, &ctx);
+    assert!(hole_access_form(&mut app).result.is_none(), "the clamp is back");
+    // Dragged 1 mm out, the text and the red part are both of the rib from 8 mm on.
+    let mut moved = clamp.transform;
+    moved[3][0] += 1.0;
+    app.session.drag_preview = Some(solidcraft_engine::DragPreview { design: design.clone(), moves: [(clamp.id, moved)].into_iter().collect() });
+    let (dragged, shown) = hole_access_answer(&mut app, &ctx);
+    assert_eq!((&dragged["clear"], shown), (&json!(false), 2), "{dragged}");
+    let volume = |r: &Value| r["collisions"][0]["volume_mm3"].as_f64().unwrap_or(f64::NAN);
+    assert!(volume(&dragged) < 0.7 * volume(&hit), "{dragged} {hit}");
+    assert!((near_side(&mut app) - 8.0).abs() < 1e-4);
+    assert!(std::sync::Arc::ptr_eq(&design, &app.session.doc), "the design is not touched");
+}
+
+/// The tool Hole Access shows has the drill point it was checked with: the hole's own without an
+/// angle, 3 / tan 59° = 1.803 mm long on 6 mm, and 3 mm with 90° given.
+#[test]
+fn hole_access_draws_the_tools_point() {
+    let mut s = solidcraft_engine_app::session();
+    s.execute("solid.box", &json!({"corner": [-20, -20, 0], "length": 40, "width": 40, "height": 20, "body_name": "Block"})).unwrap();
+    let hole = json!({"position": [0, 0, 20], "diameter": 6, "depth": 12, "type": "drilled", "tip_angle": "118 deg", "name": "Pointed"});
+    s.execute("solid.hole", &hole).unwrap();
+    let mut app = SolveApp::new(s, Services::default());
+    app.apply_off_thread = Some(std::time::Duration::ZERO);
+    let ctx = crate::fonts::test_context();
+    app.start(super::hole_access::COMMAND);
+    app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::Edge { body: "Block".into(), index: 0, point: Vec3::new(3.0, 0.0, 20.0) }];
+    let sizes = &mut hole_access_form(&mut app).sizes;
+    sizes.with_tool = true;
+    (sizes.cutter_length, sizes.stickout) = ("15".into(), "30".into());
+    for (angle, point) in [("", 1.8026), ("90 deg", 3.0)] {
+        hole_access_form(&mut app).sizes.point_angle = angle.into();
+        let (r, _) = hole_access_answer(&mut app, &ctx);
+        assert_eq!(r["clear"], true, "{r}");
+        let tool = &hole_access_form(&mut app).shown[0];
+        let lowest = |from: f64| {
+            let out = tool.positions.iter().filter(|p| p.x.det_hypot(p.y) >= from);
+            out.map(|p| p.z).fold(f64::INFINITY, f64::min)
+        };
+        let (tip, full) = (lowest(0.0), lowest(2.99));
+        assert!((tip - (8.0 - 1.8026)).abs() < 1e-3 && (full - tip - point).abs() < 1e-3, "{angle}: {tip} {full}");
+    }
+}

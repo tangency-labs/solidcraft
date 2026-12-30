@@ -444,6 +444,7 @@ pub(crate) fn fields<'a>(doc: &Document, kind: &'a mut crate::dialogs::Kind) -> 
             Asm::Cam(f) => vec![&mut f.radius],
             Asm::Interference { clearance, .. } => vec![clearance],
             Asm::SocketReach { diameter, length, .. } => vec![diameter, length],
+            Asm::HoleAccess(f) => f.length_fields(),
             Asm::Trace(f) => f.length_fields(doc),
             _ => vec![],
         },

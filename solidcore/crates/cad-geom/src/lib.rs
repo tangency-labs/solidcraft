@@ -158,6 +158,7 @@ pub mod split_curve;
 pub mod spread;
 pub mod stepped_lines;
 pub mod stock_surf;
+pub mod straight_tool;
 pub mod strip;
 pub mod surf;
 pub mod symmetry;
