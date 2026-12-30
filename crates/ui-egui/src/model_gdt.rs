@@ -370,6 +370,14 @@ pub(crate) fn open_standard(app: &mut SolveApp, component: u64) {
         let _ = app.run("select.clear", json!({}));
     }
     app.start(FRAME);
+    // Annotate mode can be on another component's plane, which would make the frame that one's.
+    let foreign = |plane| app.session.doc.annotations.plane(plane).is_none_or(|p| p.component != component);
+    let foreign =
+        matches!(app.dialog.as_ref().map(|d| &d.kind), Some(DialogKind::ModelGdt(k)) if matches!(k.on, Some(On::Plane(plane)) if foreign(plane)));
+    if foreign && let Some(DialogKind::ModelGdt(k)) = app.dialog.as_mut().map(|d| &mut d.kind) {
+        k.on = None;
+        k.component = component;
+    }
 }
 
 /// Delete placed frame or datum `id`, one undo step. A datum's frames stay, and need attention.
@@ -1213,6 +1221,31 @@ mod tests {
         h.frames(2);
         assert_eq!(h.app.session.doc.annotations.standard_in_use(0, "mm"), Standard::AsmeY14_5_2018, "the root's standard is untouched");
     }
+
+    /// The Standard field of the active component, which has no frame or datum yet, is that
+    /// component's, also in Annotate mode on another component's plane.
+    #[test]
+    fn a_components_standard_field_opens_on_that_component() {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"})).unwrap();
+        let root_plane = h.app.run("annotation.plane.add", json!({"on": {"view": "front"}})).unwrap()["plane"].as_u64().unwrap();
+        h.app.run("annotation.datum.add", json!({"plane": root_plane, "controls": {"face": [40, 0, 15]}, "at": [0, -10]})).unwrap();
+        let plate = h.app.run("component.create", json!({"name": "Plate"})).unwrap()["component"].as_u64().unwrap();
+        h.app.run("solid.box", json!({"corner": [100, 0, 0], "length": 40, "width": 20, "height": 10, "body_name": "Plate"})).unwrap();
+        h.app.run("component.activate", json!({"component": plate})).unwrap();
+        h.app.run("annotation.standard", json!({"component": plate, "standard": "asme"})).unwrap();
+        h.app.run("annotation.begin", json!({"plane": root_plane})).unwrap();
+        assert_eq!((h.app.session.active_component, h.app.session.annotation_plane_active()), (plate, Some(root_plane)));
+
+        open_standard(&mut h.app, plate);
+        for _ in 0..2 {
+            let d = h.app.dialog.as_ref().unwrap();
+            let DialogKind::ModelGdt(k) = &d.kind else { panic!("the frame tool opens") };
+            assert_eq!((k.component, component(&h.app, k, &d.inputs)), (plate, plate));
+            h.frames(2);
+        }
+    }
+
     /// Annotation Plane: a view's plane chosen is made and annotated on, one undo step; a plane the
     /// component has is made active again, never doubled; a planar face picked makes a plane that
     /// follows the face.
