@@ -1292,6 +1292,7 @@ fn boxes(app: &SolveApp, ui: &mut egui::Ui, proj: &Proj, t: &mut Tool) -> Option
                             t.square = true;
                         }
                     }
+                    crate::ui_kit::note_typed_expression(&r, &b.value);
                     // Leaving a cleared box returns it to following the cursor, except for a
                     // construction Length where empty means infinite (#17052, #28157).
                     if r.lost_focus() && b.locked && b.value.trim().is_empty() && !(construction && b.label == "Length") {

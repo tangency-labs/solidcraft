@@ -170,6 +170,7 @@ impl Presenter<'_> {
                 self.post(&node.id, Act::Set(set), Phase::Commit);
             }
         } else if lost {
+            crate::refuse_typed(ui.ctx(), "");
             self.post(&node.id, Act::Set(original), Phase::Cancel);
         }
     }

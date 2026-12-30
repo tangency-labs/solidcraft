@@ -450,6 +450,7 @@ mod rule_editor;
 mod rule_editor_tests;
 pub mod safe_graphics;
 pub mod save_job;
+mod save_typed;
 mod scale_bar;
 pub mod scenario;
 pub(crate) mod scene_palette;
@@ -1269,6 +1270,8 @@ pub struct SolveApp {
     /// Dimension values whose change computes off the window thread, their boxes waiting for the
     /// outcome ([`dim_view::Waiting`], #29138).
     pub(crate) dim_waiting: Vec<dim_view::Waiting>,
+    /// A save asked for from inside a text box, until the box's value is in ([`save_typed`]).
+    pub(crate) save_typed: Option<save_typed::SaveTyped>,
     /// Links being broken off the window thread, or waiting their turn ([`break_links`], #37964).
     pub(crate) breaking_links: Vec<break_links::BreakLinks>,
     /// Pastes whose copies compute off the window thread, or wait their turn ([`paste_job`], #35940).
@@ -1855,6 +1858,7 @@ impl SolveApp {
             deferred_queue: Vec::new(),
             landed_with: Vec::new(),
             dim_waiting: Vec::new(),
+            save_typed: None,
             breaking_links: Vec::new(),
             pastes: Vec::new(),
             released: None,

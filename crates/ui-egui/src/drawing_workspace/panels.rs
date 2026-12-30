@@ -1940,6 +1940,9 @@ fn sheet_scale_field(app: &mut SolveApp, ui: &mut egui::Ui, sheet: &Sheet) {
         {
             change_sheet(app, sheet.id, "scale", json!(scale));
         }
+        if !typed.is_empty() && typed_scale(typed).is_none() {
+            ui_kit::refuse_typed(&context, "");
+        }
         context.data_mut(|data| data.remove::<String>(id));
     } else if response.changed() {
         context.data_mut(|data| data.insert_temp(id, text));
@@ -2022,6 +2025,9 @@ fn sheet_fields(app: &mut SolveApp, ui: &mut egui::Ui, sheet: &Sheet, owner: (u6
             && value != sheet.dpi
         {
             change_sheet(app, sheet.id, "dpi", json!(value));
+        }
+        if picture_dpi(&dpi).is_none() {
+            ui_kit::refuse_typed(&context, "");
         }
         context.data_mut(|data| data.remove::<String>(dpi_id));
     } else if response.changed() {

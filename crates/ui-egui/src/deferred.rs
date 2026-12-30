@@ -648,6 +648,8 @@ impl SolveApp {
         crate::drawing_check_job::cancel(self);
         self.deferred = None;
         self.deferred_queue.clear();
+        // A save waiting for a value that is dropped here would write the old one.
+        self.save_typed = None;
         self.redefine_after_finish = None;
         self.delete_check = None;
         if let Some(d) = self.params.as_mut() {

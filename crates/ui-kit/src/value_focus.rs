@@ -42,6 +42,9 @@ pub(crate) fn add_number<'a>(
     let id = ui.next_auto_id();
     let key = id.with("sc_number_shown");
     let (shown_ctx, parse_ctx) = (ui.ctx().clone(), ui.ctx().clone());
+    // Whether the text was last read as no number: egui then keeps the old value.
+    let unread = std::rc::Rc::new(std::cell::Cell::new(false));
+    let reads = unread.clone();
     let drag = drag
         .custom_formatter(move |value, decimals| {
             let text = format(value, decimals);
@@ -58,7 +61,7 @@ pub(crate) fn add_number<'a>(
         })
         .custom_parser(move |text| {
             let shown = parse_ctx.data(|data| data.get_temp::<Shown>(key));
-            match shown {
+            let read = match shown {
                 Some(shown) if shown.text.trim() == text.trim() => Some(shown.value),
                 Some(shown) => {
                     let typed = parse(text);
@@ -66,9 +69,14 @@ pub(crate) fn add_number<'a>(
                     typed
                 }
                 None => parse(text),
-            }
+            };
+            reads.set(read.is_none() && !text.trim().is_empty());
+            read
         });
     let response = ui.add(drag);
+    if unread.get() && response.lost_focus() {
+        crate::refuse_typed(ui.ctx(), "");
+    }
     note_value_focus(ui.ctx(), &response);
     let (pass, focus) = (ui.ctx().cumulative_pass_nr(), ui.memory(|memory| memory.has_focus(id)));
     ui.data_mut(|data| {

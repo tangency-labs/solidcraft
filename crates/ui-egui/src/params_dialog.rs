@@ -1525,6 +1525,9 @@ fn apply_grid(app: &mut SolveApp, ctx: &egui::Context, d: &mut ParamsDialog, row
             }
         }
     }
+    if let Some(error) = &held_error {
+        ui_kit::refuse_typed(ctx, error);
+    }
     let applied: Vec<String> = changes.keys().cloned().collect();
     // Expressions by their names as they are now, so they go before the renames.
     let mut all: Vec<(&str, Value)> = Vec::new();
@@ -2041,6 +2044,12 @@ fn add_row(app: &mut SolveApp, ui: &mut egui::Ui, table: &mut ui_kit::Table<'_>,
         && !(egui::Popup::is_any_open(ui.ctx()) || crate::ui_kit::Menu::any_open(ui.ctx()))
         && (clicked_outside || (left && !ui.memory(|m| row_ids.iter().any(|id| m.has_focus(*id))) && !clicked.is_some_and(inside_row)));
     let abandoned = d.new_name.trim().is_empty() && clicked_outside;
+    if left_row
+        && !blank
+        && let Err(error) = &live
+    {
+        ui_kit::refuse_typed(ui.ctx(), error);
+    }
     if discard || abandoned {
         d.clear_add();
     } else if submit || (left_row && valid) {
@@ -2073,6 +2082,7 @@ fn add_row(app: &mut SolveApp, ui: &mut egui::Ui, table: &mut ui_kit::Table<'_>,
                 d.focus_new = submit;
             }
             Err(error) => {
+                ui_kit::refuse_typed(ui.ctx(), &error);
                 refuse_add(app, d, error);
                 // Enter stays in the field that was submitted. A click into another cell
                 // has to keep that cell, or an invalid name cannot be corrected (#3965).

@@ -730,8 +730,9 @@ fn edit_box(app: &mut SolveApp, ui: &egui::Ui, feature: u64) {
                     if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                         close = true;
                     } else if r.lost_focus() {
-                        // Enter applies; focus going elsewhere (a click outside) leaves it as it was.
-                        apply = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        // Enter and a save apply; focus going elsewhere (a click outside) leaves it
+                        // as it was.
+                        apply = ui.input(|i| i.key_pressed(egui::Key::Enter)) || crate::ui_kit::typed_left(ui.ctx());
                         close = true;
                     }
                 });
