@@ -1438,7 +1438,7 @@ impl PluginHost for SolidCraftHost {
                 let own = solidcraft_io::vfs::PathScope::of_agent([], written).and_read_only(read).without_hidden();
                 let scope = match solidcraft_io::vfs::current_scope() {
                     Some(caller) => own.intersect(&caller),
-                    None => own,
+                    None => own.for_plugin(),
                 };
                 (scope, Some(resolved))
             }
