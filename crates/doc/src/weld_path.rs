@@ -213,6 +213,7 @@ mod tests {
 
     /// A kernel that sweeps along lines and arcs (the probe's box stands for what it sweeps) but takes
     /// no body in the neutral model. The one of its two calls named `stops` is stopped by the user.
+    #[derive(Debug)]
     struct Sweeps {
         stops: Option<&'static str>,
     }
