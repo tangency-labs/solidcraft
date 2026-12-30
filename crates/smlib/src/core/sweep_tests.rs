@@ -501,7 +501,7 @@ fn command_normal_plane_groove(radius: f64, hand: f64) {
     use solidcore_ops::{CheckLevel, session};
     use solidcore_record::{Plane, Vec2, Vec3};
 
-    session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied()).unwrap();
+    session::set_thread_fixes(super::UpstreamFixes::NAMES.iter().copied()).unwrap();
     let import = |body: Body| {
         let record = native(&to_arrays(&body).unwrap()).unwrap().0;
         let shaft = crate::Brep::from_round_shaft_record(&record, true, &[]).unwrap();
