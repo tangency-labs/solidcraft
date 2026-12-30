@@ -1095,6 +1095,10 @@ pub struct Dialog {
     pub(crate) had_keyboard_focus: bool,
     /// A viewport press or click returns the keyboard after selection and canvas updates.
     pub(crate) restore_value_focus: bool,
+    /// Another control than the pick fields held the keyboard when the pick rows were last drawn
+    /// ([`keyboard_elsewhere`]), so none of them looks active. A click in the view that only
+    /// borrows the keyboard (`restore_value_focus`) leaves it as it is.
+    pub(crate) picks_idle: bool,
     /// A pick field was clicked into and waits for its pick: a click in the view that picks
     /// nothing leaves the keyboard with it instead of giving it to the first value (#10428).
     pub(crate) awaiting_pick: bool,
@@ -1677,6 +1681,7 @@ impl Dialog {
             value_focus: None,
             had_keyboard_focus: false,
             restore_value_focus: false,
+            picks_idle: false,
             awaiting_pick: false,
             pick_refused: None,
             confirm: false,
@@ -3451,6 +3456,9 @@ impl Dialog {
     /// lies on that face (a circle's centre) is taken at the point, as a points input picks it.
     pub(crate) fn candidate_on(&self, s: &Session, h: &Hit, snap: Option<&FaceSnap>) -> Option<Sel> {
         if let Kind::Section { placement, .. } = &self.kind {
+            if !section::takes_picks(s, self) {
+                return None;
+            }
             let item = self.active_input()?.accepts(h, s.active_sketch, |_, _| false)?;
             let r = section::reference(s, &item)?;
             return (placement.target == 0 || matches!(r, section::Reference::Point(_))).then_some(item);
@@ -4191,7 +4199,7 @@ impl Dialog {
     pub fn take_box(&mut self, s: &Session, sels: Vec<Sel>, add: bool) {
         self.drag_undo.picked();
         if let Kind::Section { placement, .. } = &self.kind {
-            if placement.target != 0 {
+            if placement.target != 0 || !section::takes_picks(s, self) {
                 return;
             }
             let mut items = if add { self.items() } else { Vec::new() };
@@ -4996,7 +5004,7 @@ pub(crate) fn sketch_path_curves(s: &Session, id: u64) -> Vec<Sel> {
 }
 
 /// The Profiles picks a whole sketch `id` stands for (`drawn_profiles`); none when it is no sketch.
-fn sketch_profiles(s: &Session, id: u64) -> Vec<Sel> {
+pub(crate) fn sketch_profiles(s: &Session, id: u64) -> Vec<Sel> {
     if !s.doc.feature(id).is_some_and(|f| matches!(f.kind, FeatureKind::Sketch { .. })) {
         return Vec::new();
     }
@@ -7326,6 +7334,9 @@ pub(crate) fn input_rows_range(d: &mut Dialog, ui: &mut egui::Ui, s: &Session, n
     }
     if surrender {
         surrender_keyboard_focus(ui);
+    }
+    if !d.restore_value_focus {
+        d.picks_idle = keyboard_focus && !surrender;
     }
     if apply_pick_events(d, s, events) {
         ui.ctx().request_repaint();
@@ -9772,7 +9783,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     }
     // A required pick still missing: neither a pick nor a click in the view (which asks for the
     // field the click took the keyboard from) gives it to a value field yet (#25925).
-    if d.awaits_required_pick() {
+    if d.awaits_required_pick() || (d.restore_value_focus && section::awaits_plane(&app.session, &d)) {
         d.restore_value_focus = false;
     }
     // The editor loses the keyboard while the click is still being handled, possibly in a later
@@ -12410,6 +12421,7 @@ fn commands_for_apply(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(
         crate::sketch_tools::projection_policy(app, command, params);
         crate::sketch_palette::construction_policy(app, command, params);
     }
+    crate::follow_sketch::apply(d, &mut cmds);
     exact_regions(d, &mut cmds);
     crate::op_auto::scope_targets(app, d, &mut cmds)?;
     if crate::hole_folder::active(d) {
@@ -12480,6 +12492,7 @@ fn commands_for_apply(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(
             if let Some((sketch, original)) = original_default
                 && !along_curves
                 && !d.profile_selection_changed
+                && !crate::follow_sketch::unticked(d)
                 && let Some(ss) = crate::open_meshing::session_world(&app.session).sketch(sketch.0)
             {
                 let mut ss = ss.clone();
