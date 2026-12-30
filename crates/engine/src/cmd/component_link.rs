@@ -6216,7 +6216,7 @@ fn apply_evaluated_link(
     let unmoved = |old: usize, new: usize| {
         let was = built.as_ref().and_then(|(state, slots)| state.bodies.get(*slots.get(&old)?));
         let now = import.as_ref().and_then(|import| import.bodies.get(new));
-        was.zip(now).is_some_and(|(was, now)| same_box(&was.body, &now.body))
+        was.zip(now).is_some_and(|(was, now)| extract::same_solid(&was.body, &now.body).unwrap_or(false))
     };
     let one_part = !ctx.s.doc.components.iter().any(|c| c.parent == comp);
     if let Some(f) = ctx.s.doc_mut().feature_mut(link.feature) {
@@ -6259,8 +6259,8 @@ fn apply_evaluated_link(
                 // A newer file of one part often names it otherwise, and its bodies take the part's
                 // name: they keep the names they have here, which what is built on them goes by.
                 let renamed_part = ctx.replaced && one_part && out.matched_count == 0 && old_names.len() == eval.body_names.len();
-                // Where the file still names some of them as before, the others keep theirs when they
-                // are where they were: a name alone could be a deleted body's or a new one's.
+                // Where the file still names some of them as before, one that is the same solid in the
+                // same place keeps its name too: a name alone could be a deleted body's or a new one's.
                 if ctx.replaced && one_part && out.matched_count > 0 {
                     keep_unmoved_bodies(&mut out, &old_names, &link.inherited, &unmoved);
                 }
@@ -7785,15 +7785,6 @@ fn built_link_bodies(s: &Session, feature: u64) -> Option<(std::sync::Arc<solidc
 /// is still about where it was. No, when either has no exact box.
 fn same_place(was: &solidcraft_kernel::Body, now: &solidcraft_kernel::Body) -> bool {
     matches!((was.exact_bounds(), now.exact_bounds()), (Ok(a), Ok(b)) if a.meets(&b))
-}
-
-/// Whether two versions of a linked body have the same exact box, to 1e-6 mm. No, when either has
-/// no exact box.
-fn same_box(was: &solidcraft_kernel::Body, now: &solidcraft_kernel::Body) -> bool {
-    let near = |a: solidcraft_kernel::api::record::Vec3, b: solidcraft_kernel::api::record::Vec3| {
-        (a.x - b.x).abs() < 1e-6 && (a.y - b.y).abs() < 1e-6 && (a.z - b.z).abs() < 1e-6
-    };
-    matches!((was.exact_bounds(), now.exact_bounds()), (Ok(a), Ok(b)) if near(a.min, b.min) && near(a.max, b.max))
 }
 
 /// Give each body that no name matched the name and baseline (`old_names`, `old_inherited`) of the

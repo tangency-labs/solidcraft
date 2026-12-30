@@ -2711,46 +2711,51 @@ fn relinking_a_step_component_reads_the_new_file_and_keeps_what_is_built_on_it()
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// #17044: a newer file of one part names the part and one of its two bodies otherwise. The body
-/// is where it was, so it keeps its name and the material it was given here; with another box it is
-/// a new body.
+/// #17044: a newer file of one part names the part and one of its two bodies otherwise. The body is
+/// the same solid where it was, so it keeps its name and the material it was given here. Another
+/// solid is a new body, also one in exactly the old one's box.
 #[test]
-fn relinking_a_step_part_keeps_a_renamed_body_that_did_not_move() {
-    use solidcraft_kernel::{ExportBody, ExportProduct, StepHeader};
+fn relinking_a_step_part_keeps_a_renamed_body_that_did_not_change() {
+    use solidcraft_kernel::{ExportBody, ExportProduct, StepHeader, box_solid};
     let dir = temp_dir("relink-step-renamed-body");
-    let file = |name: &str, second: &str, height: f64| {
-        let bodies = [
-            solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap(),
-            solidcraft_kernel::box_solid(Vec3::new(20.0, 0.0, 0.0), Vec3::new(30.0, 10.0, height)).unwrap(),
-        ];
-        let label = |name: &str, body| ExportBody { name: name.into(), body, color: None };
+    let block = box_solid(Vec3::new(20.0, 0.0, 0.0), Vec3::new(30.0, 10.0, 10.0)).unwrap();
+    // As wide, deep and high as the block, in its place, with a corner cut out along its height.
+    let corner = box_solid(Vec3::new(25.0, 5.0, -1.0), Vec3::new(31.0, 11.0, 11.0)).unwrap();
+    let angle = solidcraft_kernel::boolean(&block, &corner, solidcraft_kernel::BoolOp::Cut).unwrap().unwrap();
+    let (was, now) = (block.exact_bounds().unwrap(), angle.exact_bounds().unwrap());
+    assert!(was.min.dist(now.min) < 1e-9 && was.max.dist(now.max) < 1e-9, "one box");
+    let file = |name: &str, second: &str, body: &solidcraft_kernel::Body| {
+        let first = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
         let part = ExportProduct {
             part_number: String::new(),
             revision: String::new(),
             name: name.into(),
-            bodies: vec![label("Boss-Extrude1", &bodies[0]), label(second, &bodies[1])],
+            bodies: vec![
+                ExportBody { name: "Boss-Extrude1".into(), body: &first, color: None },
+                ExportBody { name: second.into(), body, color: None },
+            ],
             children: Vec::new(),
         };
-        let path = dir.join(format!("{name}-{second}-{height}.step")).to_string_lossy().to_string();
+        let path = dir.join(format!("{name}.step")).to_string_lossy().to_string();
         std::fs::write(&path, solidcraft_kernel::step_export_products(&[part], 0, &StepHeader::default()).unwrap()).unwrap();
         path
     };
     let mut s = Session::default();
-    let component = run(&mut s, "file.insert_step", json!({"path": file("Bracket", "Boss-Extrude2", 10.0)}))["component"].clone();
+    let component = run(&mut s, "file.insert_step", json!({"path": file("Bracket", "Boss-Extrude2", &block)}))["component"].clone();
     let names = body_names(&s);
     assert_eq!(names.len(), 2);
     run(&mut s, "material.assign", json!({"material": "Brass", "bodies": [names[1]]}));
     let given = s.doc.materials.clone();
 
-    let reply = run(&mut s, "component.relink", json!({"component": component, "path": file("BracketRevB", "Fillet1", 10.0)}));
+    let reply = run(&mut s, "component.relink", json!({"component": component, "path": file("BracketRevB", "Fillet1", &block)}));
     assert_eq!(body_names(&s), names, "{reply}");
     assert_eq!(s.doc.materials, given, "{reply}");
     assert_eq!(reply["warnings"], json!([]), "{reply}");
 
-    // As high again, it could as well be another body in the place of one that was deleted.
-    let reply = run(&mut s, "component.relink", json!({"component": component, "path": file("BracketRevC", "Fillet2", 20.0)}));
+    let reply = run(&mut s, "component.relink", json!({"component": component, "path": file("BracketRevC", "Fillet2", &angle)}));
     assert_eq!(body_names(&s)[0], names[0], "{reply}");
     assert_ne!(body_names(&s)[1], names[1], "{reply}");
+    assert_ne!(s.doc.materials, given, "{reply}");
     let _ = std::fs::remove_dir_all(dir);
 }
 

@@ -124,7 +124,7 @@ impl Solid {
 }
 
 /// Whether two solids are the same (see [`Solid::same`]).
-fn same_solid(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> Result<bool> {
+pub(in crate::cmd) fn same_solid(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> Result<bool> {
     Ok(Solid::of(a)?.same(&Solid::of(b)?))
 }
 
