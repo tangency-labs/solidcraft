@@ -29,9 +29,11 @@ impl InRun<'_> {
     }
 }
 
-/// A saved setting the run has no use for: whether an OpenUSD export would hold it.
+/// A saved setting the run has no use for: whether an OpenUSD export would hold it. One of a
+/// suppressed joint is in neither.
 fn unused(j: &Joint, index: usize, setting: JointSetting) -> SettingRole {
-    if index == 0 && usd_joint_values(j).iter().any(|v| v.setting == setting) { SettingRole::ExportOnly } else { SettingRole::NotUsed }
+    let exported = !j.suppressed && usd_joint_values(j).iter().any(|v| v.index == index && v.setting == setting);
+    if exported { SettingRole::ExportOnly } else { SettingRole::NotUsed }
 }
 
 impl Consumer for InRun<'_> {

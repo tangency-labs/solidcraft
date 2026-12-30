@@ -245,7 +245,10 @@ pub(crate) fn write(model: &ExportModel, target_format: Target, options: &Export
     let joints = built
         .joints
         .into_iter()
-        .filter_map(|(joint, feature, limits_from)| Some(usd_joints::WrittenJoint { joint, limits_from, file: in_file.remove(&feature)? }))
+        .filter_map(|w| {
+            let file = in_file.remove(&w.feature)?;
+            Some(crate::WrittenJoint { joint: w.joint, limits_from: w.limits_from, linked: w.linked, file })
+        })
         .collect();
     Ok(Exported { bytes: out, warnings, joints })
 }

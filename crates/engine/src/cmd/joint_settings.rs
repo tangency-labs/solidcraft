@@ -3,7 +3,7 @@
 //! sides and settings, and asks a [`Consumer`] (the run, `motion_simulate_settings.rs`, or the
 //! exported file, [`InFile`]) what it did with each. It only reads.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use solidcraft_doc::joints::{self, Joint, JointKind};
 use solidcraft_doc::{Document, Mat, ModelState, Occurrence, mat_mul};
@@ -33,8 +33,9 @@ const MAX_MERGED: usize = 16;
 /// How closely a number read from a file agrees with the one written (OpenUSD's `float` has 24
 /// bits), of the larger of the two.
 const READ_TOLERANCE: f64 = 1e-6;
-/// How closely the frames of a joint read from a file agree with the ones written: mm of its
-/// origin and 1 of its axes (`point3f`, `quatf`), for each mm the origin is from the world's.
+/// How closely the frames of a joint read from a file agree with the ones written (`point3f`,
+/// `quatf`): its axes, which are of length 1, wherever it is, and its origin in mm for each mm that is
+/// from the world's.
 const FRAME_TOLERANCE: f64 = 1e-5;
 
 /// What a run or a file made of one setting.
@@ -312,14 +313,30 @@ pub(crate) struct InFile<'a> {
     doc: &'a Document,
     written: HashMap<u64, (&'a WrittenJoint, Option<&'a FileJoint>)>,
     read: bool,
-    floating_base: bool,
+    /// The occurrences that stay put in the file, the world (0) among them.
+    fixed: HashSet<u64>,
 }
 
 impl<'a> InFile<'a> {
     /// `read`: for each of `written`, the joint the file read again holds.
     pub(crate) fn new(doc: &'a Document, written: &'a [WrittenJoint], read: Option<&'a [Option<FileJoint>]>, floating_base: bool) -> InFile<'a> {
         let written_by_id = written.iter().enumerate().map(|(k, w)| (w.joint, (w, read.and_then(|r| r.get(k)).and_then(Option::as_ref)))).collect();
-        InFile { doc, written: written_by_id, read: read.is_some(), floating_base }
+        let mut file = InFile { doc, written: written_by_id, read: read.is_some(), fixed: HashSet::from([0]) };
+        if !floating_base {
+            file.fixed.extend(doc.occurrences.iter().filter(|o| o.grounded).map(|o| o.id));
+        }
+        // What a rigid joint that is written, a rigid group's too, holds to a part that stays put stays
+        // put too.
+        let mut held: HashMap<u64, Vec<u64>> = HashMap::new();
+        for j in doc.joints_with_rigid_groups().iter().filter(|j| j.kind == JointKind::Rigid && file.written.contains_key(&j.id)) {
+            held.entry(j.a.occurrence).or_default().push(j.b.occurrence);
+            held.entry(j.b.occurrence).or_default().push(j.a.occurrence);
+        }
+        let mut next: Vec<u64> = file.fixed.iter().copied().collect();
+        while let Some(at) = next.pop() {
+            next.extend(held.remove(&at).into_iter().flatten().filter(|o| file.fixed.insert(*o)));
+        }
+        file
     }
 
     /// An attribute as written and, with the file read again, as found.
@@ -338,8 +355,10 @@ impl<'a> InFile<'a> {
 /// in one place.
 fn same_side(a: Option<&FileSide>, b: Option<&FileSide>) -> bool {
     let (Some(a), Some(b)) = (a, b) else { return false };
-    let reach = a.frame[3].iter().fold(1.0_f64, |m, c| m.max(c.abs()));
-    a.part == b.part && a.frame.iter().flatten().zip(b.frame.iter().flatten()).all(|(x, y)| (x - y).abs() <= FRAME_TOLERANCE * reach)
+    let near = |a: &[[f64; 4]], b: &[[f64; 4]], tolerance: f64| a.iter().flatten().zip(b.iter().flatten()).all(|(x, y)| (x - y).abs() <= tolerance);
+    let ((axes, origin), (other_axes, other_origin)) = (a.frame.split_at(3), b.frame.split_at(3));
+    let reach = origin.iter().flatten().fold(1.0_f64, |m, c| m.max(c.abs()));
+    a.part == b.part && near(axes, other_axes, FRAME_TOLERANCE) && near(origin, other_origin, FRAME_TOLERANCE * reach)
 }
 
 impl Consumer for InFile<'_> {
@@ -363,7 +382,7 @@ impl Consumer for InFile<'_> {
     }
 
     fn fixed(&self, occurrence: u64) -> bool {
-        occurrence == 0 || (!self.floating_base && self.doc.occurrences.iter().any(|o| o.id == occurrence && o.grounded))
+        self.fixed.contains(&occurrence)
     }
 
     fn merged(&self, _occurrence: u64) -> Vec<u64> {
@@ -376,7 +395,7 @@ impl Consumer for InFile<'_> {
         if index == 0 && self.written.get(&j.id).is_some_and(|(w, _)| drives(w)) {
             out.push(ValueInput::PositionDrive);
         }
-        if self.doc.assembly.links.iter().any(|l| l.b == j.id && l.ib == index) {
+        if index == 0 && self.written.get(&j.id).is_some_and(|(w, _)| w.linked) {
             out.push(ValueInput::MotionLink);
         }
         out
@@ -384,9 +403,7 @@ impl Consumer for InFile<'_> {
 
     fn fate(&self, j: &Joint, index: usize, setting: JointSetting, saved: Option<f64>) -> Option<Fate> {
         let (written, found) = self.written.get(&j.id).map_or((None, None), |(w, f)| (Some(*w), *f));
-        // Only joints of one value hold settings in OpenUSD.
-        let held: Vec<&FileValue> =
-            written.filter(|_| index == 0).into_iter().flat_map(|w| &w.file.values).filter(|v| v.setting == setting).collect();
+        let held: Vec<&FileValue> = written.into_iter().flat_map(|w| &w.file.values).filter(|v| v.index == index && v.setting == setting).collect();
         let Some(first) = held.first() else {
             saved?;
             let note = match (written, setting) {
@@ -427,15 +444,22 @@ impl Consumer for InFile<'_> {
         } else {
             SidesRead::Different
         };
-        // The part of a side the design fixes, found by its name in the file's own order.
-        let (pa, pb) = (self.fixed(j.a.occurrence), self.fixed(j.b.occurrence));
-        let fixed = if sides == SidesRead::Swapped { [pb, pa] } else { [pa, pb] };
+        // Whether each side as the file has it stays put, by the part it is on, wherever its frame is;
+        // unknown for another part, or where two parts of one name differ in it.
+        let ours = [(a, self.fixed(j.a.occurrence)), (b, self.fixed(j.b.occurrence))];
+        let stays = |side: &Option<FileSide>| {
+            let part = &side.as_ref()?.part;
+            let mut of = ours.iter().filter(|(ours, _)| ours.as_ref().is_some_and(|s| s.part == *part)).map(|(_, fixed)| *fixed);
+            let first = of.next()?;
+            of.all(|fixed| fixed == first).then_some(first)
+        };
+        let fixed = stays(fa).zip(stays(fb)).map(|(a, b)| [a, b]);
         let one_value = matches!(found.kind, Some(JointKind::Revolute | JointKind::Slider));
         Some(JointReadBack {
             prim: Some(found.name.clone()),
             parts: found.sides.iter().map(|s| s.as_ref().and_then(|s| s.part.clone()).unwrap_or_default()).collect(),
             sides,
-            positive: found.kind.filter(|_| one_value).zip(fa.as_ref()).and_then(|(kind, a)| positive(kind, 0, &a.frame, fixed)),
+            positive: found.kind.filter(|_| one_value).zip(fa.as_ref()).zip(fixed).and_then(|((kind, a), fixed)| positive(kind, 0, &a.frame, fixed)),
         })
     }
 }

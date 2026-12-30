@@ -76,10 +76,20 @@ pub(crate) struct Physics {
     /// Solver settings: the mimic constraints, each as PhysX's and, between joints of one kind, as
     /// Newton's with MuJoCo's equality parameters.
     pub settings: Vec<SolverSettings>,
-    /// The design's joints written: each one's id and feature, and the joint its limits come from
-    /// through a motion link when it saves none.
-    pub written: Vec<(u64, FeatureId, Option<u64>)>,
+    /// The design's joints written.
+    pub written: Vec<Written>,
     pub warnings: Vec<String>,
+}
+
+/// A joint of the design that was written.
+pub(crate) struct Written {
+    /// The design's joint.
+    pub joint: u64,
+    pub feature: FeatureId,
+    /// The joint its limits come from through a motion link, when it saves none.
+    pub limits_from: Option<u64>,
+    /// A motion link that was written, as a mimic or a coupling joint, drives it.
+    pub linked: bool,
 }
 
 /// An id of this design's model, as [`crate::export_build`] makes them.
@@ -351,7 +361,7 @@ pub(crate) fn build(
         written.insert(j.id, (joint.id.clone(), j.kind));
         let own_limits = e.joint.limits.first().copied().flatten().is_some();
         let leader = mimics.iter().find(|m| m.follower == j.id && m.limits.is_some() && !own_limits).map(|m| m.leader);
-        out.written.push((j.id, joint.id.clone(), leader));
+        out.written.push(Written { joint: j.id, feature: joint.id.clone(), limits_from: leader, linked: false });
         out.joints.push(joint);
         edge_of.insert(j.id, edges.len());
         edges.push((a, b, j.name.clone()));
@@ -425,6 +435,8 @@ pub(crate) fn build(
     // beside them instead, where it has one.
     let articulation_of = |joint: u64| edge_of.get(&joint).and_then(|&k| roots.get(k)).cloned().flatten();
     let mut apart: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    // The joints a link that is written drives.
+    let mut linked: std::collections::HashSet<u64> = std::collections::HashSet::new();
     for m in &mimics {
         let (Some((follower, _)), Some((leader, _))) = (written.get(&m.follower), written.get(&m.leader)) else {
             out.warnings.push(format!("the motion link to `{}`: its joints are not both written: left out of the physics", m.name));
@@ -442,6 +454,7 @@ pub(crate) fn build(
             (Some(f), Some(l)) if f == l => {
                 let settings = m.settings(out.settings.len(), follower, leader)?;
                 out.settings.extend(settings);
+                linked.insert(m.follower);
             }
             _ => {
                 out.warnings.push(format!(
@@ -494,6 +507,10 @@ pub(crate) fn build(
         let kind = DesignKind::Coupling { coupling: coupled, joints: selection };
         let joint = feature(out.joints.len(), root, format!("{}_{}", name(link.a), name(link.b)), kind, [a, b])?;
         out.joints.push(joint);
+        linked.insert(link.b);
+    }
+    for w in &mut out.written {
+        w.linked = linked.contains(&w.joint);
     }
     if let Some(on) = simulation.self_collision {
         for (k, a) in out.articulations.iter().enumerate() {
@@ -857,8 +874,9 @@ fn design_kind(j: &Joint, warnings: &mut Vec<String>) -> Option<DesignKind> {
         limit(i).and_then(|l| bounds(l, Length::new)).map(|limits| AxisLimits::Translation { axis: FrameAxis::Z, limits: Some(limits), rest: None })
     };
     let limited = j.limits.iter().any(Option::is_some);
-    let mut unlimited = |kind: &str| {
-        if limited {
+    // What a joint of more than one value loses: its dynamics, and its limits unless the form `holds_limits`.
+    let mut loses = |kind: &str, holds_limits: bool| {
+        if limited && !holds_limits {
             warnings.push(format!("joint `{}`: OpenUSD writes a {kind} joint without limits: its limits are left out", j.name));
         }
         if j.dynamics.iter().flatten().any(|d| *d != JointDynamics::default()) {
@@ -882,15 +900,15 @@ fn design_kind(j: &Joint, warnings: &mut Vec<String>) -> Option<DesignKind> {
             DesignKind::Motion { motion, axes: None, offset: JointOffset { x: None, y: None, z: None, angle: None }, limits, drives }
         }
         JointKind::Cylindrical => {
-            unlimited("cylindrical");
+            loses("cylindrical", true);
             motion(JointMotion::Cylindrical { axis: FrameAxis::Z }, rotation(0).into_iter().chain(translation(1)).collect())
         }
         JointKind::Planar => {
-            unlimited("planar");
+            loses("planar", false);
             motion(JointMotion::Planar { axis: FrameAxis::Z }, Vec::new())
         }
         JointKind::Ball => {
-            unlimited("ball");
+            loses("ball", false);
             motion(JointMotion::Ball, Vec::new())
         }
         other => {

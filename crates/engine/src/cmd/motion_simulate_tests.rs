@@ -1338,6 +1338,31 @@ fn settings_nothing_takes_are_named_one_by_one() {
     }
     assert!(joint_report(&r, "Test joint")["values"][0].get("positive").is_none(), "a ball joint's angles have no axis of their own");
 
+    // A suppressed joint is in no run and in no export: nothing uses its settings.
+    let mut s = Session::default();
+    hinged_box(&mut s, false);
+    run(&mut s, "joint.edit", json!({"joint": "Hinge", "suppressed": true}));
+    let r = run(&mut s, "motion.simulate", json!({"duration": 0.002, "gravity": [0, 0, 0]}));
+    assert!(joint_report(&r, "Hinge")["reason"].as_str().unwrap().contains("suppressed"), "{r}");
+    for name in ["damping", "friction", "armature", "speed_limit", "effort_limit"] {
+        assert_eq!(setting(&r, "Hinge", 0, name)["role"], "not_used", "{name}");
+    }
+
+    // One whose parts both stay put is not simulated, and its two ranges still travel with an export.
+    let mut s = Session::default();
+    hinged_box(&mut s, false);
+    part(&mut s, "Sleeve", true, [10.0; 3], [200.0, 0.0, 0.0]);
+    let side = |o: &str| json!({"occurrence": o, "point": [0, 0, 0], "z": [0, 0, 1], "x": [1, 0, 0]});
+    run(&mut s, "joint.create", json!({"type": "cylindrical", "name": "Rod", "flip": true, "a": side("Support"), "b": side("Sleeve")}));
+    for (index, min, max) in [(0, -30, 60), (1, -5, 20)] {
+        run(&mut s, "joint.limits", json!({"joint": "Rod", "index": index, "min": min, "max": max}));
+    }
+    let r = run(&mut s, "motion.simulate", json!({"duration": 0.002, "gravity": [0, 0, 0]}));
+    assert_eq!(joint_report(&r, "Rod")["state"], "left_out", "{r}");
+    for index in [0, 1] {
+        assert_eq!(setting(&r, "Rod", index, "upper_limit")["role"], "export_only", "{index}");
+    }
+
     let mut s = Session::default();
     hinged_box(&mut s, false);
     if let Some(d) = s.doc_mut().assembly.joints[0].dynamics[0].as_mut() {

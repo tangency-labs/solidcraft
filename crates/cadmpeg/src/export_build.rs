@@ -149,7 +149,7 @@ impl Writes {
 pub(crate) struct Built {
     pub ir: CadIr,
     /// The design's joints in it ([`crate::export_physics::Physics::written`]).
-    pub joints: Vec<(u64, cadmpeg_ir::design::ids::FeatureId, Option<u64>)>,
+    pub joints: Vec<crate::export_physics::Written>,
     pub warnings: Vec<String>,
 }
 
@@ -265,7 +265,7 @@ struct Builder<'a> {
     /// Joints, grounding and mass written ([`crate::export_physics`]).
     physics: bool,
     /// The design's joints written ([`Built::joints`]).
-    written_joints: Vec<(u64, cadmpeg_ir::design::ids::FeatureId, Option<u64>)>,
+    written_joints: Vec<crate::export_physics::Written>,
     /// Each component's bodies' masses in its frame, when [`Self::physics`].
     masses: HashMap<u64, Vec<BodyMass>>,
     /// The image textures a render setup gives bodies ([`crate::export_textures`]).

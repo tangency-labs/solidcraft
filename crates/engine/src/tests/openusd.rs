@@ -871,6 +871,13 @@ fn a_screw_with_an_unlimited_driver_is_a_rack_and_pinion_joint() {
     let rack = text.find("def PhysxPhysicsRackAndPinionJoint").unwrap();
     let want = std::f64::consts::TAU / 2.0 * 1000.0 * 180.0 / std::f64::consts::PI;
     assert!((value_after(&text, rack, "float physics:ratio = ")[0].abs() - want).abs() < 1e-3 * want, "{text}");
+    // The breakdown says the link drives the slider, as the file holds it; with coupling joints asked for
+    // the file has no form of a screw, and nothing drives it there.
+    assert_eq!(joint_report(&reply, "Feed")["values"][0]["inputs"], json!(["motion_link"]), "{reply}");
+    let reply = run(&mut s, "file.export", json!({"path": path.to_string_lossy(), "physics": true, "couplings": "joints"}));
+    assert!(reply["warnings"].to_string().contains("a screw has no OpenUSD physics form"), "{reply}");
+    let feed = joint_report(&reply, "Feed");
+    assert!(feed["state"] == "written" && feed["values"][0].get("inputs").is_none(), "{feed}");
 }
 
 /// A chain of links stops at its farthest written driver: with K1 suppressed, T2 follows T1 (the
@@ -1234,22 +1241,32 @@ fn a_changed_physics_file_names_each_missing_and_different_value() {
     let block = prim_block(&text, "PhysicsRevoluteJoint", "Hinge");
     let line = |name: &str| block.lines().find(|l| l.contains(name)).unwrap_or_else(|| panic!("no {name}:\n{block}"));
 
+    // Every attribute the saved settings are held in, each with `other` or, of those not in it, `rest`.
+    let every = |other: &[(&str, &str)], rest: &str| -> std::collections::BTreeMap<String, String> {
+        [
+            "newton:armature",
+            "newton:damping",
+            "newton:friction",
+            "newton:velocityLimit",
+            "physxJoint:armature",
+            "physxJoint:maxJointVelocity",
+            "physxJointAxis:angular:dynamicFrictionEffort",
+            "physxJointAxis:angular:staticFrictionEffort",
+        ]
+        .into_iter()
+        .map(|name| (name.to_string(), other.iter().find(|(of, _)| *of == name).map_or(rest, |(_, state)| *state).to_string()))
+        .collect()
+    };
+
     let changed =
         block.replace(line("newton:damping"), "").replace(line("physxJoint:maxJointVelocity"), "float physxJoint:maxJointVelocity = 57.29578");
     let reply = report(&text.replace(block, &changed));
     let hinge = joint_report(&reply, "Hinge");
-    for (name, state) in states(&hinge) {
-        let want = match name.as_str() {
-            "newton:damping" => "missing",
-            "physxJoint:maxJointVelocity" => "different",
-            _ => "same",
-        };
-        assert_eq!(state, want, "{name}: {hinge}");
-    }
+    assert_eq!(states(&hinge), every(&[("newton:damping", "missing"), ("physxJoint:maxJointVelocity", "different")], "same"), "{hinge}");
     let speed = joint_setting(&hinge, "speed_limit");
     let found = speed["attributes"].as_array().unwrap().iter().find(|a| a["read_back"] == "different").unwrap()["found"].as_f64().unwrap();
     assert!((found - 1.0).abs() < 1e-6, "57.29578 deg/s is 1 rad/s: {speed}");
-    assert!(states(&joint_report(&reply, "Turned")).values().all(|s| s == "same"), "{reply}");
+    assert_eq!(states(&joint_report(&reply, "Turned")), every(&[], "same"), "{reply}");
 
     let mut swapped = block.to_string();
     for name in ["body", "localPos", "localRot"] {
@@ -1263,16 +1280,142 @@ fn a_changed_physics_file_names_each_missing_and_different_value() {
         (Some(-1.0), Some("parent")),
         "{hinge}"
     );
+    // One of the frames turned about its own axis as well: neither the same nor only swapped, and the
+    // support, now body1, is still what stays put.
+    let twisted = swapped
+        .replace(swapped.lines().find(|l| l.contains("physics:localRot1")).unwrap(), "quatf physics:localRot1 = (0.70710678, 0, 0, 0.70710678)");
+    let hinge = joint_report(&report(&text.replace(block, &twisted)), "Hinge");
+    let read = &hinge["read_back"];
+    assert_eq!((read["sides"].as_str(), read["parts"].clone()), (Some("different"), json!(["Box:1", "Support:1"])), "{hinge}");
+    assert_eq!((read["positive"]["axis"][2].as_f64(), read["positive"]["moves"].as_str()), (Some(-1.0), Some("parent")), "{hinge}");
+    // On a part the design's joint is not on, what stays put is not known, and nothing is said of it.
+    let body = line("physics:body1");
+    let elsewhere = block.replace(body, &body.replace("Box_1", "Box_2"));
+    assert_ne!(elsewhere, block);
+    let hinge = joint_report(&report(&text.replace(block, &elsewhere)), "Hinge");
+    let read = &hinge["read_back"];
+    assert_eq!((read["sides"].as_str(), read["parts"].clone()), (Some("different"), json!(["Support:1", "Box:2"])), "{hinge}");
+    assert!(read.get("positive").is_none(), "{hinge}");
 
     let reply = report(&text.replace(block, ""));
     let hinge = joint_report(&reply, "Hinge");
     assert_eq!(hinge["read_back"], json!({"sides": "missing"}), "{hinge}");
-    assert!(states(&hinge).values().all(|s| s == "missing"), "{hinge}");
+    assert_eq!(states(&hinge), every(&[], "missing"), "{hinge}");
+}
+
+/// A joint 100 m from the design's origin whose axis the file has another way is not the same: how far
+/// it is away loosens the comparison of its place, not of its direction.
+#[test]
+fn a_turned_axis_far_from_the_origin_is_another_one() {
+    let s = hinged_boxes(false);
+    let (state, world) = (s.model.state(), s.world_state().unwrap());
+    let options = solidcraft_io::CadmpegOptions { physics: true, ..Default::default() };
+    let mut written =
+        solidcraft_io::cadmpeg_export(&s.doc, &state, &world, &[], &options, "boxes.usda", Default::default(), solidcraft_io::Format::USD).unwrap();
+    for side in written.joints.iter_mut().flat_map(|j| &mut j.file.sides) {
+        side.as_mut().unwrap().frame[3][0] += 100_000.0;
+    }
+    let sides = |change: &dyn Fn(&mut solidcraft_doc::Mat)| {
+        let mut read: Vec<_> = written.joints.iter().map(|j| Some(j.file.clone())).collect();
+        change(&mut read[0].as_mut().unwrap().sides[1].as_mut().unwrap().frame);
+        let file = crate::cmd::joint_settings::InFile::new(&s.doc, &written.joints, Some(&read), false);
+        let report = json!({"joint_settings": crate::cmd::joint_settings::report(&s.doc, &state, &file)});
+        joint_report(&report, "Hinge")["read_back"]["sides"].as_str().unwrap().to_string()
+    };
+    assert_eq!(sides(&|_| {}), "same");
+    // As far as single precision may put a place 100 m away: within 1 mm.
+    assert_eq!(sides(&|frame| frame[3][1] += 0.01), "same");
+    assert_eq!(sides(&|frame| frame[3][1] += 10.0), "different");
+    // x to y and y to -x: a quarter turn about z.
+    assert_eq!(sides(&|frame| (frame[0], frame[1]) = (frame[1], frame[0].map(|c| -c))), "different");
+}
+
+/// A cylindrical joint's file holds the range of its turn and of its slide, each on its own value,
+/// and the export says no more that they are left out; its dynamics are.
+#[test]
+fn a_cylindrical_joints_two_ranges_are_in_the_file() {
+    let dir = temp_dir("cylindrical-limits");
+    let mut s = Session::default();
+    for (name, grounded, x) in [("Base", true, 0.0), ("Rod", false, 20.0)] {
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "component.create", json!({"name": name, "grounded": grounded}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0]}));
+    }
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let at = |o: &str| json!({"occurrence": o, "point": [15.0, 5.0, 5.0], "z": [0.0, 1.0, 0.0]});
+    run(&mut s, "joint.create", json!({"type": "cylindrical", "a": at("Base"), "b": at("Rod"), "flip": true, "name": "J_Rod"}));
+    run(&mut s, "joint.limits", json!({"joint": "J_Rod", "index": 0, "min": -30, "max": 60}));
+    run(&mut s, "joint.limits", json!({"joint": "J_Rod", "index": 1, "min": -5, "max": 20}));
+    run(&mut s, "joint.dynamics", json!({"joint": "J_Rod", "index": 0, "damping": 0.5}));
+    let path = dir.join("rod.usda");
+    let reply = run(&mut s, "file.export", json!({"path": path.to_string_lossy(), "physics": true, "read_back": true}));
+    let rod = joint_report(&reply, "J_Rod");
+    assert_eq!(rod["read_back"]["sides"], "same", "{rod}");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let block = prim_block(&text, "PhysicsJoint", "J_Rod");
+    // The file is in metres and degrees.
+    for (index, setting, attribute, want, unit, in_file) in [
+        (0, "lower_limit", "limit:rotZ:physics:low", -30.0, "deg", -30.0),
+        (0, "upper_limit", "limit:rotZ:physics:high", 60.0, "deg", 60.0),
+        (1, "lower_limit", "limit:transZ:physics:low", -5.0, "mm", -0.005),
+        (1, "upper_limit", "limit:transZ:physics:high", 20.0, "mm", 0.02),
+    ] {
+        let settings = rod["values"][index]["settings"].as_array().unwrap();
+        let got = settings.iter().find(|s| s["setting"] == setting).unwrap_or_else(|| panic!("no {setting} of {index}: {rod}"));
+        assert_eq!(
+            (got["role"].as_str(), got["source"].as_str(), got["unit"].as_str()),
+            (Some("written"), Some("joint_limits"), Some(unit)),
+            "{got}"
+        );
+        assert!((got["effective"].as_f64().unwrap() - want).abs() < 1e-9, "{got}");
+        let attributes = got["attributes"].as_array().unwrap();
+        assert_eq!(attributes.len(), 1, "{got}");
+        assert_eq!((attributes[0]["name"].as_str(), attributes[0]["read_back"].as_str()), (Some(attribute), Some("same")), "{got}");
+        let held = value_after(block, 0, &format!("float {attribute} = "))[0];
+        assert!((held - in_file).abs() < 1e-6, "{attribute} = {held}:\n{block}");
+    }
+    let damping = rod["values"][0]["settings"].as_array().unwrap().iter().find(|s| s["setting"] == "damping").unwrap();
+    assert_eq!(damping["role"], "left_out", "{damping}");
+    let warnings = reply["warnings"].to_string();
+    assert!(warnings.contains("`J_Rod`") && warnings.contains("without dynamics") && !warnings.contains("limits are left out"), "{warnings}");
+}
+
+/// What a rigid joint in the file holds to the grounded support stays put with it. With a floating base,
+/// or with that joint left out, nothing holds it.
+#[test]
+fn a_part_held_to_a_grounded_one_stays_put_in_the_file() {
+    let dir = temp_dir("held-to-ground");
+    let mut s = Session::default();
+    for (name, grounded, x) in [("Support", true, 0.0), ("Bracket", false, 20.0), ("Arm", false, 40.0)] {
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "component.create", json!({"name": name, "grounded": grounded}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0]}));
+    }
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    for (kind, name, a, b, x) in [("rigid", "Held", "Bracket", "Support", 15.0), ("revolute", "Hinge", "Bracket", "Arm", 35.0)] {
+        let at = |o: &str| json!({"occurrence": o, "point": [x, 5.0, 5.0], "z": [0.0, 1.0, 0.0]});
+        run(&mut s, "joint.create", json!({"type": kind, "a": at(a), "b": at(b), "flip": true, "name": name}));
+    }
+    let path = dir.join("held.usda");
+    let hinge = |s: &mut Session, floating: bool| {
+        let options = json!({"path": path.to_string_lossy(), "physics": true, "read_back": true, "floating_base": floating});
+        let hinge = joint_report(&run(s, "file.export", options), "Hinge");
+        let moves = hinge["values"][0]["positive"]["moves"].as_str().unwrap().to_string();
+        assert_eq!(hinge["read_back"]["positive"]["moves"], moves.as_str(), "{hinge}");
+        (hinge["parent"]["fixed"].as_bool().unwrap(), hinge["child"]["fixed"].as_bool().unwrap(), moves)
+    };
+    assert_eq!(hinge(&mut s, false), (true, false, "child".to_string()));
+    assert_eq!(hinge(&mut s, true), (false, false, "child_against_parent".to_string()));
+    run(&mut s, "joint.edit", json!({"joint": "Held", "suppressed": true}));
+    assert_eq!(hinge(&mut s, false), (false, false, "child_against_parent".to_string()));
+    // A rigid group holds them as that joint did.
+    run(&mut s, "joint.rigid_group", json!({"occurrences": ["Support", "Bracket"]}));
+    assert_eq!(hinge(&mut s, false), (true, false, "child".to_string()));
 }
 
 /// A follower that saves no limits takes its leader's range through the coupling (K1's −30..60
 /// turned about by equal external gears is −60..30 for T1): the limits are written, and are said to
-/// come from the motion link and not from the joint. A cylindrical joint's settings are left out.
+/// come from the motion link and not from the joint.
 #[test]
 fn limits_taken_from_a_leader_are_said_to_be() {
     let dir = temp_dir("follower-settings");
