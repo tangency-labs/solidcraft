@@ -197,6 +197,7 @@ const SAMPLES: u32 = 16;
 
 /// What a solver rolls over with: its filleted edge, the face of each rail's edge use, each
 /// rail's signed offset and the tangency tolerance.
+#[allow(clippy::struct_excessive_bools)] // independent facts about one round
 pub(super) struct Inputs {
     pub(super) edge: EdgeId,
     pub(super) faces: [FaceId; 2],
