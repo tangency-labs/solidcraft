@@ -5,6 +5,12 @@
 
 pub use solidcraft_kernel_solidcore::splitface::*;
 
+/// The router's own of the module's operations, in place of the adapter's.
+pub use crate::{
+    face_split_extended, face_split_if_on_face, split_at_facing_side, split_body, split_body_by_faces, split_body_by_sheet_where_it_cuts,
+    split_faces, split_faces_where_crossed, split_faces_with_map,
+};
+
 use solidcraft_kernel_api::OpKind;
 use solidcraft_kernel_api::record::Plane;
 

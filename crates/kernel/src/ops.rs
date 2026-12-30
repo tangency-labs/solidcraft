@@ -8,6 +8,16 @@
 
 pub use solidcraft_kernel_solidcore::ops::*;
 
+/// The router's own of the module's operations, in place of the adapter's.
+pub use crate::{
+    behind_planes, boolean, cut_in_turn, half_space, half_space_body_sized, half_space_part, intersect_prism, place_matrix, split_by_plane,
+    transform_matrix, union_all,
+};
+
+/// Not given out: the router has no facade for these, and the app needs none.
+#[allow(unused_imports)]
+use solidcraft_kernel_solidcore::ops::{behind_planes_with, half_space_body_sized_with, half_space_part_with, half_space_with, union_apart_with};
+
 use solidcraft_kernel_api::record::Vec3;
 
 use crate::{Body, Result};

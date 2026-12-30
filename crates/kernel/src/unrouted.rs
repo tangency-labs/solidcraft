@@ -813,3 +813,44 @@ mod tests {
         }
     }
 }
+
+/// [`solidcraft_kernel_solidcore::bridge`]: a body made from nothing, as [`sew`].
+pub fn bridge(a: &[Frame], b: &[Frame], orders: [Continuity; 2], crown: [f64; 2]) -> Result<Body> {
+    crate::held_kernel::only_solidcore(&[], "bridge")?;
+    solidcraft_kernel_solidcore::bridge(a, b, orders, crown)
+}
+
+/// [`solidcraft_kernel_solidcore::revolve_about_axis`]: none in work that runs on another kernel,
+/// as for a profile that makes nothing.
+#[must_use]
+pub fn revolve_about_axis(at: Vec3, dir: Vec3, pts: &[[f64; 2]]) -> Vec<Body> {
+    if crate::held_kernel::only_solidcore(&[], OpKind::Revolve.name()).is_err() {
+        return Vec::new();
+    }
+    solidcraft_kernel_solidcore::revolve_about_axis(at, dir, pts)
+}
+
+/// [`solidcraft_kernel_solidcore::seam_ends_set_apart`], refused on a body another kernel holds.
+pub fn seam_ends_set_apart(sewn: &Body) -> Result<Option<SeamEndsSetApart>> {
+    crate::held_kernel::only_solidcore(&[sewn], "seam ends")?;
+    solidcraft_kernel_solidcore::seam_ends_set_apart(sewn)
+}
+
+/// [`solidcraft_kernel_solidcore::split_by_plane`]; a body another kernel holds is parted by that
+/// kernel, each side by [`half_space_part`].
+pub fn split_by_plane(body: &Body, plane: &Plane) -> Result<Vec<Body>> {
+    if body.held_body().is_none() {
+        return solidcraft_kernel_solidcore::split_by_plane(body, plane);
+    }
+    let mut out = Vec::new();
+    for positive in [true, false] {
+        out.extend(half_space_part(body, plane, positive)?);
+    }
+    Ok(out)
+}
+
+/// [`solidcraft_kernel_solidcore::reduce_mesh_with_cleanup`], as [`reduce_mesh`].
+pub fn reduce_mesh_with_cleanup(body: &Body, target: usize) -> Result<(Body, usize, usize)> {
+    crate::held_kernel::only_solidcore(&[body], OpKind::Exchange.name())?;
+    solidcraft_kernel_solidcore::reduce_mesh_with_cleanup(body, target)
+}

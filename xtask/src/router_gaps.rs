@@ -24,7 +24,13 @@ const ROUTER: &str = "crates/kernel/src";
 const ADAPTER_IDENT: &str = "solidcraft_kernel_solidcore";
 
 /// The makers the router may pass on as they are: the path the app would call them by, and why.
-pub const ALLOWED: &[(&str, &str)] = &[];
+pub const ALLOWED: &[(&str, &str)] = &[
+    ("encoded_identity", "a body's weak identity, which holds no body"),
+    ("mesh_body_with_fan_diagonals", "a mesh is no kernel's body: every design takes one in"),
+    ("mesh_body_with_normals", "a mesh is no kernel's body: every design takes one in"),
+    ("place_matrix", "asks the kernel that holds the body itself, as `transform_matrix`"),
+    ("transform_matrix", "asks the kernel that holds the body itself"),
+];
 
 /// One file of a crate: its module path (`""` for the root) and its parsed items.
 struct Module {
@@ -211,6 +217,8 @@ fn passed_on(router: &[Module], adapter: &Adapter) -> BTreeSet<String> {
                     for (path, name) in found {
                         match path.strip_prefix(ADAPTER_IDENT) {
                             Some(rest) if is_pub(&u.vis) => from_adapter.push((rest.trim_start_matches("::").to_owned(), name)),
+                            // Named without `pub`, it hides the glob's: the app cannot reach it.
+                            Some(_) if name != "*" => _ = own.insert(name),
                             Some(_) => {}
                             None => _ = own.insert(name),
                         }
@@ -297,20 +305,23 @@ mod tests {
 
     /// Seen: a maker re-exported at the adapter's root, one that gives a struct holding a body, one
     /// in a public module, and one the router names itself. Not seen: a question, a private
-    /// function, a test's, and a maker the router has a facade for.
+    /// function, a test's, a maker the router has a facade for and one it names without `pub`.
     #[test]
     fn a_maker_past_the_router_is_found() {
         let adapter = src(&[
-            ("lib.rs", "mod sew; pub use sew::{sew, area, Sewn, sewn as made, guarded}; pub mod prism; #[cfg(test)] mod sew_tests; pub struct Body;"),
+            (
+                "lib.rs",
+                "mod sew; pub use sew::{sew, area, Sewn, sewn as made, guarded, hidden}; pub mod prism; #[cfg(test)] mod sew_tests; pub struct Body;",
+            ),
             (
                 "sew.rs",
                 "pub struct Sewn { pub body: Option<Body> } pub fn sew() -> Result<Body> {} pub fn sewn() -> Sewn {} pub fn area(b: &Body) -> f64 {}
-                 pub fn guarded() -> Vec<Body> {} fn hidden() -> Body {}",
+                 pub fn guarded() -> Vec<Body> {} pub fn hidden() -> Body {} fn private() -> Body {}",
             ),
             ("sew_tests.rs", "pub fn block() -> Body {}"),
             ("prism.rs", "pub fn prism() -> Body {} pub fn planes() -> usize {}"),
         ]);
-        let lib = "pub use solidcraft_kernel_solidcore::*; mod unrouted; pub use unrouted::guarded; pub mod named;";
+        let lib = "pub use solidcraft_kernel_solidcore::*; mod unrouted; pub use unrouted::guarded; pub mod named; use solidcraft_kernel_solidcore::hidden;";
         let router = src(&[
             ("lib.rs", lib),
             ("unrouted.rs", "use solidcraft_kernel_solidcore::*; pub fn guarded() -> Vec<Body> {}"),

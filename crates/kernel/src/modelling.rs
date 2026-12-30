@@ -592,6 +592,7 @@ pub fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Result<(Body
 /// # Errors
 /// The kernel's refusal (walls that cannot be offset that far).
 pub fn shell_outward(b: &Body, open: &[Vec3], thickness: f64) -> Result<Option<(Body, Vec<ThickWall>)>> {
+    crate::held_kernel::only_solidcore(&[b], OpKind::Shell.name())?;
     match which(OpKind::Shell) {
         Which::Solidcore => crate::held_kernel::reran(OpKind::Shell.name(), || Solidcore.shell_outward(b, open, thickness)),
     }
