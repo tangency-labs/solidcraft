@@ -1218,7 +1218,7 @@ fn a_revolve_up_to_another_part_keeps_its_size_when_it_or_their_assembly_moves()
     run(&mut s, "solid.revolve", json!({"sketch": "Sketch1", "axis": "Y", "to": [0, 15, 20], "operation": "new", "body_name": "Case"}));
     run(&mut s, "component.activate", json!({"component": 0}));
     let quarter_turn = std::f64::consts::FRAC_PI_4 * 40.0 * 40.0 * 30.0;
-    let mut check = |s: &mut Session, what: &str| {
+    let check = |s: &mut Session, what: &str| {
         let m = run(s, "inspect.measure", json!({"bodies": ["Case"]}));
         let v = m["total"]["volume_mm3"].as_f64().unwrap();
         assert!(rel(v, quarter_turn) < 1e-9, "{what}: {v}");
