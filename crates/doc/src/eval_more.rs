@@ -154,6 +154,7 @@ pub(super) fn eval(
             // nothing. Join and Cut are monotone: the material added (or removed) is
             // their exact boolean difference, even when the result rebuilds the old faces.
             let before: Vec<Body> = st.bodies.iter().map(|b| b.body.clone()).collect();
+            let (names, plane): (Vec<String>, _) = (st.bodies.iter().map(|b| b.name.clone()).collect(), ss.plane);
             let named: Vec<(String, Body)> = if *deboss { st.bodies.iter().map(|b| (b.name.clone(), b.body.clone())).collect() } else { Vec::new() };
             // Each tool's caps: the floor at its far end, and the near one, which stays only where the
             // sketch lies inside the material (a ceiling: the cut is closed there, not through).
@@ -185,6 +186,20 @@ pub(super) fn eval(
                     warning,
                     format!("the {what} changed nothing; check where its profile lies, which side of the face the sketch is on, and the depth"),
                 );
+            } else if !*deboss {
+                // Raised flat where it runs off the flat face over a round beside it (#21420).
+                for (old, name) in before.iter().zip(&names) {
+                    let untouched = st.body(name).is_some_and(|b| old.same(&b.body));
+                    // Only a note: a body it cannot be read from gets none.
+                    if !untouched && solidcraft_feature_plastic::emboss::stands_off_round(old, &plane, &regions).unwrap_or(false) {
+                        append_warning(
+                            warning,
+                            format!(
+                                "part of the emboss stands off `{name}`: its profile runs past the edge of the flat face, over the round beside it"
+                            ),
+                        );
+                    }
+                }
             } else if let Some(floors) = floors {
                 for (name, old) in &named {
                     if st.body(name).is_some_and(|b| old.same(&b.body)) {
