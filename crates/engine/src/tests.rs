@@ -8738,7 +8738,7 @@ fn a_pipe_s_section_may_be_a_square_or_a_triangle() {
         ("square", Value::Null, 36.0, -3.0, 3.0),
         ("square", json!(1), 36.0 - 16.0, -3.0, 3.0),
         ("triangle", Value::Null, 9.0 * 3.0_f64.sqrt(), -inner, 2.0 * inner),
-        ("triangle", json!("0.5 mm"), 3.0 * 3.0_f64.sqrt() * (inner.powi(2) - (inner - 0.5).powi(2)), -inner, 2.0 * inner),
+        ("triangle", json!("0.5 mm"), 3.0 * 3.0_f64.sqrt() * (inner.det_powi(2) - (inner - 0.5).det_powi(2)), -inner, 2.0 * inner),
     ] {
         let made = run(&mut s, "solid.pipe", path(section, wall.clone()));
         let v = volume(&mut s);
