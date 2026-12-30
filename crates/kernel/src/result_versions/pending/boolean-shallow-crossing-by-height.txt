@@ -1,0 +1,1 @@
+boolean: a curve that crosses a surface at a very shallow angle is cut at crossings that were missed before, as where a rod runs into a half ring of its own radius (#10966)
