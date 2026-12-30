@@ -291,6 +291,12 @@ fn step(app: &mut SolveApp, back: bool) -> bool {
     {
         return true;
     }
+    // The marks drawn on the view for the Assistant (`agent_chat::markup`) go back one at a time.
+    // With none left the design stays as it is: it is only being pointed at.
+    if let Kind::Markup(markup) = &mut d.kind {
+        markup.step(back);
+        return true;
+    }
     settle(d);
     let track = &mut d.drag_undo;
     if track.pressed.is_some() {

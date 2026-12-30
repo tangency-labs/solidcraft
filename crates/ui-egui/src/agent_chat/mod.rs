@@ -36,6 +36,7 @@ pub mod gate;
 mod hole_review;
 mod markdown;
 mod markdown_view;
+pub(crate) mod markup;
 pub(crate) mod overview;
 mod panel;
 #[cfg(not(target_arch = "wasm32"))]
@@ -3952,6 +3953,11 @@ fn attach_by_path(app: &mut SolveApp, path: &str) -> std::result::Result<String,
 /// Add a picture from the clipboard (RGBA rows, as the system gives them) to the next message. It
 /// goes with the message, to a coding agent too: there is no path to point it to.
 pub fn attach_rgba(app: &mut SolveApp, width: usize, height: usize, rgba: &[u8]) -> std::result::Result<String, String> {
+    attach_picture_of(app, "pasted picture", width, height, rgba)
+}
+
+/// [`attach_rgba`] for a picture that is `what` ("marked view"): its name is that and a number.
+fn attach_picture_of(app: &mut SolveApp, what: &str, width: usize, height: usize, rgba: &[u8]) -> std::result::Result<String, String> {
     let max = if takes_paths(app) { attach::MAX_ON_MESSAGE } else { attach::MAX_FILES };
     if app.agent_chat.files() >= max {
         return Err(tr!("ui.agent_chat_files_max", max = &max.to_string()));
@@ -3960,7 +3966,7 @@ pub fn attach_rgba(app: &mut SolveApp, width: usize, height: usize, rgba: &[u8])
         return Err(tr!("ui.agent_chat_paste_past_max", max = &attach::MAX_FILES.to_string()));
     }
     let n = app.agent_chat.pasted + 1;
-    let name = format!("pasted picture {n}.png");
+    let name = format!("{what} {n}.png");
     app.agent_chat.pasted = n;
     // Encoded off the window thread, as a decoded picture is.
     #[cfg(not(target_arch = "wasm32"))]

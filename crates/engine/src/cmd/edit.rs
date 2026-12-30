@@ -34,6 +34,14 @@ use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, PickMode, Result, Sel, Session, Snapshot};
 
 pub static COMMANDS: &[CommandSpec] = &[
+    CommandSpec::new("assistant.markup", "Draw on the View", crate::checked!("assistant.markup", assistant_markup))
+        .any_part()
+        .icon("sketch")
+        .noundo()
+        .doc_only()
+        .contract(&ASSISTANT_MARKUP_CONTRACT)
+        .output(crate::schema::output_schema_for::<crate::schema::edit::MarkupResult>)
+        .params("{marks: [{kind: pen | arrow | rectangle | ellipse, points: [[x, y], …]}]}, places as fractions of the view from its top left corner. Puts a picture of the view with the marks on the Assistant's next message and returns its name. The app only: a headless call is refused. The design is not changed"),
     CommandSpec::new("ui.assistant", "Toggle Assistant", crate::checked!("ui.assistant", assistant))
         .any_part()
         .icon("assistant")
@@ -481,6 +489,14 @@ const ASSISTANT_CONTRACT: crate::schema::TypedContract<crate::schema::edit::Assi
 
 fn assistant(_s: &mut Session, _p: &Value) -> Result<Value> {
     Err(EngineError::Other("ui.assistant shows or hides Assistant in the app; no assistant panel exists in a headless session".into()))
+}
+
+const ASSISTANT_MARKUP_CONTRACT: crate::schema::TypedContract<crate::schema::edit::MarkupParams> = crate::schema::TypedContract::new();
+
+/// `assistant.markup`: the app draws the picture (`agent_chat::markup` in `ui-egui`).
+fn assistant_markup(_s: &mut Session, p: &Value) -> Result<Value> {
+    crate::schema::edit::markup_params(p).map_err(|e| bad("assistant.markup", e))?;
+    Err(EngineError::Other("assistant.markup draws on the view in the app; no view or Assistant exists in a headless session".into()))
 }
 
 const APP_BAR_RESET_CONTRACT: crate::schema::TypedContract<crate::schema::edit::AppBarResetParams> = crate::schema::TypedContract::new();
