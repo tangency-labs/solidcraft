@@ -2936,7 +2936,7 @@ fn a_round_refused_past_a_dipping_wall_saved_by_0_69_0_now_builds() {
 fn a_chamfer_0_69_0_refused_under_a_post_stays_refused_when_opened() {
     let (mut s, saved) = refused_bevel_opened("chamfer-under-a-post-refused-0.69.0.sc", 2000.45);
     let said = s.settle_recheck(true).join(" ");
-    assert!(!said.contains("came out differently"), "{said}");
+    assert!(!said.contains("came out differently") && !said.contains("shown as rebuilt"), "{said}");
     run(&mut s, "parameters.change", json!({"name": "bevel", "expression": "1.9 mm"}));
     let e = feature_error(&s, "Front bevel");
     assert!(e.as_deref().is_some_and(|e| e.contains("larger than the faces beside its edges")), "still refused: {e:?}");
@@ -2944,15 +2944,15 @@ fn a_chamfer_0_69_0_refused_under_a_post_stays_refused_when_opened() {
 }
 
 /// The one before the slot is built now, up to the slot and not past it
-/// (tangency-labs/solidcore#3497). The block is kept as 0.69.0 saved it, the rebuild says it came
-/// out differently, and Undo shows the chamfer built, at 2 and then at 1.9.
+/// (tangency-labs/solidcore#3497). The rebuild says so and shows the chamfer built, Undo shows the
+/// block as 0.69.0 saved it, and Redo the chamfer again, at 2 and then at 1.9.
 #[test]
 fn a_chamfer_0_69_0_refused_before_a_slot_now_builds_up_to_it() {
     let (mut s, saved) = refused_bevel_opened("chamfer-across-a-slot-refused-0.69.0.sc", 2985.0);
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("came out differently"), "{said}");
-    assert!(rel(volume(&mut s), saved) < 1e-9, "kept as saved: {}", volume(&mut s));
-    run(&mut s, "edit.undo", json!({}));
+    crate::tests::rebuilt_then_undone(&mut s, &said, "Block");
+    assert!(rel(volume(&mut s), saved) < 1e-9, "undone, as saved: {}", volume(&mut s));
+    run(&mut s, "edit.redo", json!({}));
     assert_eq!(feature_error(&s, "Front bevel"), None);
     let want = saved - taken_past_two_chamfers(2.0, 0.8, 20.0);
     assert!(rel(volume(&mut s), want) < 1e-9, "{} vs {want}", volume(&mut s));
