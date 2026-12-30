@@ -140,6 +140,7 @@ pub mod split_curve;
 pub mod spread;
 pub mod stepped_lines;
 pub mod strip;
+pub mod strip_frame;
 pub mod surf;
 pub mod symmetry;
 pub mod tangent_draft;

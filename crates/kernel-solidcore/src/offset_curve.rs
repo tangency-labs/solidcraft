@@ -22,6 +22,7 @@
 
 use solidcore_ops::curve::OffsetSide;
 use solidcore_ops::eval_curve::ExactCurve;
+use solidcore_ops::eval_surface::ExactSurface;
 use solidcore_record::Vec3;
 use solidcore_record::brep;
 
@@ -70,11 +71,7 @@ pub fn offset_on_face_to(
     tolerance: f64,
     flip: bool,
 ) -> Result<FaceOffset> {
-    if flip && matches!(from, OffsetFrom::Edge(_)) {
-        return Err(KernelError::Invalid(
-            "offset curve: from an edge of the face the curve always goes into the face; Flip is for a curve lying on the face".into(),
-        ));
-    }
+    flips(&from, flip)?;
     if !(distance.is_finite() && distance > 0.0) {
         return Err(KernelError::Invalid("offset curve: the distance must be a positive number".into()));
     }
@@ -86,6 +83,74 @@ pub fn offset_on_face_to(
     let size = body.size().max(1e-9);
     let accept = size * 1e-6 + 1e-6;
     let on = OnFace { trims: &trims, accept, strays: accept, eps: trims.widths(size * 1e-6 + 1e-7) };
+    let Sources { sources, edge_at, side } = sources(&on, &sheet, body, face, from, distance, toward.into(), flip)?;
+    let mut out = offset_sources(&on, &sheet, sources, distance, tolerance)?;
+    out.edge_at = edge_at;
+    out.side = side;
+    if out.curves.is_empty() {
+        return Err(KernelError::Invalid(format!("offset curve: at {distance} mm the offset runs off the face everywhere; use a smaller distance")));
+    }
+    Ok(out)
+}
+
+/// Where a handle for an offset's distance stands: the middle of what is offset (of its middle
+/// piece), and the unit way the offset goes there, square to it along the face. The side is the one
+/// [`offset_on_face_to`] offsets to.
+///
+/// # Errors
+/// [`KernelError::Invalid`] for what [`offset_on_face_to`] refuses to offset.
+pub fn offset_on_face_way(body: &Body, face: usize, from: OffsetFrom<'_>, toward: impl Into<OffsetToward>, flip: bool) -> Result<(Vec3, Vec3)> {
+    flips(&from, flip)?;
+    let trims = FaceTrims::new(body, face)?;
+    let sheet = crate::surfaces::face_sheet(body, face)?;
+    let size = body.size().max(1e-9);
+    let accept = size * 1e-6 + 1e-6;
+    let on = OnFace { trims: &trims, accept, strays: accept, eps: trims.widths(size * 1e-6 + 1e-7) };
+    let Sources { sources, .. } = sources(&on, &sheet, body, face, from, size, toward.into(), flip)?;
+    let unread = || KernelError::Failed("offset curve: the curve does not evaluate".into());
+    let source = sources.get(sources.len() / 2).ok_or_else(unread)?;
+    let curve = ExactCurve::read(&source.curve).map_err(|_| unread())?;
+    let middle = source.range[0].midpoint(source.range[1]);
+    let (at, along) = (curve.point(middle).ok_or_else(unread)?, curve.jet(middle).ok_or_else(unread)?.tangent);
+    let surface = sheet.record().faces.first().and_then(|f| ExactSurface::new(f.parameters()).ok()).ok_or_else(unread)?;
+    let [u, v] = surface.project(at, None, f64::INFINITY).ok_or_else(unread)?;
+    let (_, su, sv) = surface.derivs(u, v).ok_or_else(unread)?;
+    let left = cad_geom::strip_frame::left_on_surface(along, su, sv).ok_or_else(unread)?;
+    Ok((at, if source.side == OffsetSide::Left { left } else { left * -1.0 }))
+}
+
+/// Flip is refused for an offset of a face's edge.
+fn flips(from: &OffsetFrom<'_>, flip: bool) -> Result<()> {
+    if flip && matches!(from, OffsetFrom::Edge(_)) {
+        return Err(KernelError::Invalid(
+            "offset curve: from an edge of the face the curve always goes into the face; Flip is for a curve lying on the face".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// The curves [`offset_on_face_to`] offsets, with what it reports of them.
+struct Sources {
+    sources: Vec<Source>,
+    /// The edge's point nearest the one asked ([`FaceOffset::edge_at`]).
+    edge_at: Option<Vec3>,
+    /// The side asked for, before any flip ([`FaceOffset::side`]).
+    side: Option<CurveSide>,
+}
+
+/// `from` read on the face `on`, each curve with the side it is offset to by `distance`.
+#[allow(clippy::too_many_arguments)]
+fn sources(
+    on: &OnFace<'_>,
+    sheet: &Body,
+    body: &Body,
+    face: usize,
+    from: OffsetFrom<'_>,
+    distance: f64,
+    toward: OffsetToward,
+    flip: bool,
+) -> Result<Sources> {
+    let size = body.size().max(1e-9);
     let mut edge_at = None;
     let mut picked = None;
     let sources = match from {
@@ -99,7 +164,6 @@ pub fn offset_on_face_to(
             if curves.is_empty() {
                 return Err(KernelError::Invalid("offset curve: no curve to offset".into()));
             }
-            let toward = toward.into();
             let mut out = Vec::new();
             let mut sides = Vec::new();
             for (curve, range) in curves {
@@ -119,13 +183,7 @@ pub fn offset_on_face_to(
             out
         }
     };
-    let mut out = offset_sources(&on, &sheet, sources, distance, tolerance)?;
-    out.edge_at = edge_at;
-    out.side = picked;
-    if out.curves.is_empty() {
-        return Err(KernelError::Invalid(format!("offset curve: at {distance} mm the offset runs off the face everywhere; use a smaller distance")));
-    }
-    Ok(out)
+    Ok(Sources { sources, edge_at, side: picked })
 }
 
 /// The offset of the edge `edge` of face `face` of `body` into the face by `distance` (mm, > 0)

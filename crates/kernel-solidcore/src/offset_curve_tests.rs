@@ -253,6 +253,25 @@ fn a_flipped_offset_of_a_curve_goes_to_the_other_side_of_the_side_point() {
     assert!(e.to_string().contains("always goes into the face"), "{e}");
 }
 
+/// Where a handle on the distance stands: the middle of the source, square to it along the face, to
+/// the side the offset itself goes to. From an edge that is into the face, and there is no Flip.
+#[test]
+fn the_way_an_offset_goes_starts_at_the_sources_middle() {
+    let body = plane_strip();
+    let near = |a: Vec3, b: Vec3| a.dist(b) < 1e-9;
+    let (at, way) = offset_on_face_way(&body, 0, OffsetFrom::Edge(Vec3::new(0.0, 0.0, 4.0)), Vec3::ZERO, false).unwrap();
+    assert!(near(at, Vec3::new(0.0, 0.0, 15.0)) && near(way, Vec3::X), "{at:?} {way:?}");
+    assert!(offset_on_face_way(&body, 0, OffsetFrom::Edge(Vec3::new(0.0, 0.0, 4.0)), Vec3::ZERO, true).is_err());
+    let line = (brep::Curve::Line { start: [20.0, 0.0, 0.0], end: [20.0, 0.0, 30.0] }, [0.0, 1.0]);
+    for (toward, flip, x) in [(35.0, false, 1.0), (35.0, true, -1.0), (5.0, false, -1.0), (5.0, true, 1.0)] {
+        let toward = Vec3::new(toward, 0.0, 15.0);
+        let (at, way) = offset_on_face_way(&body, 0, OffsetFrom::Curves(std::slice::from_ref(&line)), toward, flip).unwrap();
+        assert!(near(at, Vec3::new(20.0, 0.0, 15.0)) && near(way, Vec3::X * x), "{toward:?} {flip}: {at:?} {way:?}");
+        let r = offset_on_face_to(&body, 0, OffsetFrom::Curves(std::slice::from_ref(&line)), 5.0, toward, TOL, flip).unwrap();
+        assert!(points(&r.curves[0], 4).iter().all(|p| (p.x - 20.0 - 5.0 * x).abs() < 1e-9), "{toward:?} {flip}: {r:?}");
+    }
+}
+
 /// The side a point picks comes back named by the curve's direction, and asked for by that name
 /// the offset stays on it wherever the curve goes (#37146): the line x = 20 up z on the sheet
 /// y = 0, 5 toward x = 25, is x = 25; the line x = 30, past that point, 5 to the same side is

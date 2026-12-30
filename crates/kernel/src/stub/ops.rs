@@ -893,6 +893,15 @@ pub fn canonical_revolve_axis(_plane: &Plane, _region: &Region2, _axis_origin: V
     refused("canonical revolve axis")
 }
 
+/// The axis a chain of curves turns about, pointed so that a positive angle follows the sketch
+/// normal.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn revolve_sheet_axis(_plane: &Plane, _chain: &[Seg2], _axis_origin: Vec2, _axis_dir: Vec2) -> Result<Vec3> {
+    refused("canonical revolve axis")
+}
+
 /// Where the line along `sketch`'s normal through `point` meets `plane`, as a level along that
 /// normal (`solidcore_ops::prism::level_on_plane`).
 ///
@@ -2058,6 +2067,26 @@ pub fn ruled_surface_noted(
     refused("ruled surface")
 }
 
+/// How a ruled surface leaves the first picked edge, for a handle.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn ruling_frame(
+    _body: &Body,
+    _at: &[Vec3],
+    _r: &solidcraft_kernel_api::op_values::Ruled,
+) -> Result<solidcraft_kernel_api::op_values::RulingFrame> {
+    refused("ruled surface")
+}
+
+/// How an extension leaves the picked edge, for a handle.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn extension_frame(_body: &Body, _at: Vec3, _angle: Option<f64>) -> Result<solidcraft_kernel_api::op_values::RulingFrame> {
+    refused("extend surface")
+}
+
 /// How far an extension goes, over the stub's body.
 pub type ExtendLimit<'a> = solidcraft_kernel_api::op_values::ExtendLimit<'a, Body>;
 /// What an extension of a surface does, over the stub's body.
@@ -2155,6 +2184,20 @@ pub fn offset_on_face_to(
     _tolerance: f64,
     _flip: bool,
 ) -> Result<solidcraft_kernel_api::op_values::FaceOffset> {
+    refused("offset on face")
+}
+
+/// Where [`offset_on_face_to`] offsets to, for a handle.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn offset_on_face_way(
+    _body: &Body,
+    _face: usize,
+    _from: solidcraft_kernel_api::op_values::OffsetFrom<'_>,
+    _toward: impl Into<solidcraft_kernel_api::op_values::OffsetToward>,
+    _flip: bool,
+) -> Result<(Vec3, Vec3)> {
     refused("offset on face")
 }
 

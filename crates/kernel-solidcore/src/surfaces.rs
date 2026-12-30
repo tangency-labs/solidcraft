@@ -17,6 +17,7 @@
 
 use cad_geom::det::DetMath;
 use cad_geom::near_points::NearPoints;
+use cad_geom::strip_frame::{line_on_plane, turning_axis};
 use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -4037,6 +4038,17 @@ pub(crate) fn revolved_record(plane: &Plane, segs: &[Seg2], origin: Vec3, axis: 
     imp::revolved(&imp::curves(plane, &chain)?, origin, axis, angle)
 }
 
+/// The axis `chain` turns about in [`revolve_sheet`], pointed so that a positive angle turns it
+/// toward the sketch normal.
+///
+/// # Errors
+/// [`KernelError::Invalid`] for an axis with no direction and a chain that lies on it.
+pub fn revolve_sheet_axis(plane: &Plane, chain: &[Seg2], axis_origin: Vec2, axis_dir: Vec2) -> Result<Vec3> {
+    let (d, axis) = line_on_plane(plane, axis_dir).ok_or_else(|| invalid("revolve axis has no direction"))?;
+    let points: Vec<Vec2> = chain.iter().flat_map(|s| s.polyline(1e-3)).collect();
+    turning_axis(plane, &points, axis_origin, d, axis).ok_or_else(|| invalid("the curves lie on the revolve axis"))
+}
+
 /// A surface revolved from chains of sketch segments on `plane` about the sketch line through
 /// `axis_origin` along `axis_dir`: each chain turned from `start` through `sweep` radians (a full
 /// turn at most), positive angles carrying it toward the sketch normal. A chain end on the axis
@@ -4088,7 +4100,7 @@ fn revolved_sheet(
     let d = axis_dir.normalized().ok_or_else(|| invalid("revolve axis has no direction"))?;
     let side = |p: Vec2| d.cross(p - axis_origin);
     let on_axis = |p: Vec2| side(p).abs() < 1e-7;
-    let (origin, n) = (plane.to_world(axis_origin), plane.normal());
+    let origin = plane.to_world(axis_origin);
     let axis = plane.dir_to_world(d).normalized().ok_or_else(|| invalid("revolve frame has no axis"))?;
     let mut pieces = Vec::with_capacity(chains.len());
     for chain in numbered(chains) {
@@ -4097,9 +4109,7 @@ fn revolved_sheet(
         if pts.iter().any(|p| side(*p) < -1e-7) && pts.iter().any(|p| side(*p) > 1e-7) {
             return Err(invalid("the curves cross the revolve axis"));
         }
-        let far = pts.iter().copied().max_by(|a, c| side(*a).abs().total_cmp(&side(*c).abs())).filter(|p| !on_axis(*p));
-        let Some(far) = far else { return Err(invalid("the curves lie on the revolve axis")) };
-        let a = if axis.cross(plane.to_world(far) - origin).dot(n) < 0.0 { axis * -1.0 } else { axis };
+        let a = turning_axis(plane, &pts, axis_origin, d, axis).ok_or_else(|| invalid("the curves lie on the revolve axis"))?;
         let (Some((first, _)), Some((last, _))) = (chain.first(), chain.last()) else { return Err(invalid("an empty curve chain")) };
         if first.start().dist(last.end()) <= 1e-6 && pts.iter().any(|p| on_axis(*p)) {
             return Err(invalid("not supported yet: a closed curve touching the revolve axis"));
@@ -8077,6 +8087,25 @@ mod tests {
         assert!(rel(sheet_m.area, want_area) < 1e-5, "{} vs {want_area}", sheet_m.area);
         let bottom = 400.0 - 16.0 * PI;
         assert!(rel(sheet_m.area, solid_m.area - bottom) < 1e-6, "{} vs {}", sheet_m.area, solid_m.area - bottom);
+    }
+
+    /// The axis a handle on the angle turns about is the one the sheet turns about: a curve on
+    /// either side of it, with the axis picked either way, rises from the sketch by a positive angle.
+    #[test]
+    fn a_revolved_sheet_turns_about_its_own_axis_toward_the_sketch_normal() {
+        let turn = 1.0f64;
+        for x in [3.0, -3.0] {
+            for up in [1.0, -1.0] {
+                let chain = vec![Seg2::Line { a: Vec2::new(x, 0.0), b: Vec2::new(x, 4.0) }];
+                let dir = Vec2::new(0.0, 2.0 * up);
+                let axis = revolve_sheet_axis(&Plane::XY, &chain, Vec2::ZERO, dir).unwrap();
+                assert!(axis.dist(Vec3::Y * if x > 0.0 { -1.0 } else { 1.0 }) < 1e-12, "{x} {up}: {axis:?}");
+                let bb = measure(&revolve_sheet(&Plane::XY, &[chain], Vec2::ZERO, dir, 0.0, turn).unwrap()).unwrap().bbox;
+                assert!(bb.min.z > -1e-9 && (bb.max.z - 3.0 * turn.det_sin()).abs() < 1e-6, "{x} {up}: {bb:?}");
+            }
+        }
+        let on = vec![Seg2::Line { a: Vec2::ZERO, b: Vec2::new(0.0, 4.0) }];
+        assert!(revolve_sheet_axis(&Plane::XY, &on, Vec2::ZERO, Vec2::new(0.0, 1.0)).is_err());
     }
 
     /// Sheets revolved about the sketch's y axis, against their analytic areas: a cylinder (and a

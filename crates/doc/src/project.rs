@@ -2030,12 +2030,37 @@ fn reversed(c: &WireCurve) -> Option<WireCurve> {
     Some(WireCurve { curve, interval })
 }
 
-/// The offset a [`LinkSource::FaceOffset`] gives in `st` ([`crate::kernel::offset_on_face_to`]):
-/// the source as found again (the face's point moved onto it, the body named), the size of the
-/// face's body, and the kernel's result: its curves, how far they may be from the true offset,
-/// whether they are exact and whether the face's boundary cut them.
-pub fn face_offset(st: &ModelState, src: &LinkSource) -> Result<(LinkSource, f64, crate::kernel::FaceOffset)> {
-    let LinkSource::FaceOffset { body, at, from, distance, tolerance, flip, side } = src else {
+/// What a [`LinkSource::FaceOffset`] offsets, as found in a model.
+struct FoundOffset<'a> {
+    target: &'a crate::ModelBody,
+    face: usize,
+    /// The face's point, moved onto it.
+    at: Vec3,
+    /// The size of the face's body.
+    size: f64,
+    from: OffsetPieces,
+    /// The side given, for curves lying on the face.
+    toward: OffsetToward,
+}
+
+/// An edge of the face, by the point it was picked at, or the exact pieces of a sketch curve.
+enum OffsetPieces {
+    Edge(Vec3),
+    Curves(Vec<(solidcraft_kernel::api::record::brep::Curve, [f64; 2])>),
+}
+
+impl FoundOffset<'_> {
+    fn from(&self) -> crate::kernel::OffsetFrom<'_> {
+        match &self.from {
+            OffsetPieces::Edge(at) => crate::kernel::OffsetFrom::Edge(*at),
+            OffsetPieces::Curves(curves) => crate::kernel::OffsetFrom::Curves(curves),
+        }
+    }
+}
+
+/// The face of `src`, a [`LinkSource::FaceOffset`], what is offset along it and to which side.
+fn found_offset<'a>(st: &'a ModelState, src: &LinkSource) -> Result<FoundOffset<'a>> {
+    let LinkSource::FaceOffset { body, at, from, side, .. } = src else {
         return Err(DocError::Invalid("not an offset curve".into()));
     };
     let lost = |what: &str| DocError::Invalid(format!("{what} no longer exists"));
@@ -2051,16 +2076,12 @@ pub fn face_offset(st: &ModelState, src: &LinkSource) -> Result<(LinkSource, f64
         .filter(|b| !b.body.is_mesh())
         .ok_or_else(|| DocError::Invalid("an offset curve needs a face of a solid or surface body, not a mesh".into()))?;
     let face = usize::try_from(f).map_err(|_| DocError::Invalid("face index exceeds platform limit".into()))?;
-    let tol = tolerance.unwrap_or(solidcraft_sketch::FACE_OFFSET_TOLERANCE);
-    let (from, offset) = match from.as_ref() {
+    let (from, toward) = match from.as_ref() {
         LinkSource::Edge { body: of, at: e } => {
             if !of.is_empty() && *of != target.name {
                 return Err(DocError::Invalid(format!("the edge must be an edge of the face, on {}, not of {of}", target.name)));
             }
-            let r = crate::kernel::offset_on_face_to(&target.body, face, crate::kernel::OffsetFrom::Edge(*e), *distance, q, tol, *flip)?;
-            // The edge's point moved onto it, as an edge link's is: the link follows the edge.
-            let at = r.edge_at.unwrap_or(*e);
-            (LinkSource::Edge { body: target.name.clone(), at }, r)
+            (OffsetPieces::Edge(*e), OffsetToward::Point(q))
         }
         LinkSource::SketchCurve { sketch, curve } => {
             let ss = st.sketch(*sketch).ok_or_else(|| lost(&format!("sketch {sketch}")))?;
@@ -2077,7 +2098,6 @@ pub fn face_offset(st: &ModelState, src: &LinkSource) -> Result<(LinkSource, f64
             if pieces.is_empty() {
                 return Err(DocError::Invalid(format!("sketch curve {curve} has no exact form to offset")));
             }
-            let curves: Vec<(solidcraft_kernel::api::record::brep::Curve, [f64; 2])> = pieces.into_iter().map(|w| (w.curve, w.interval)).collect();
             // The side kept from when the point was picked (the link's point, or a new one that
             // lands on it); without one, or with another point, the side the point is on now.
             let same = |p: Vec3| cad_geom::loop_flatten::within(p, *at, size * 1e-6) || cad_geom::loop_flatten::within(p, q, size * 1e-6);
@@ -2086,28 +2106,57 @@ pub fn face_offset(st: &ModelState, src: &LinkSource) -> Result<(LinkSource, f64
                 Some(FaceOffsetSide::Right) => OffsetToward::Side(CurveSide::Right),
                 None => OffsetToward::Point(q),
             };
-            let r = crate::kernel::offset_on_face_to(&target.body, face, crate::kernel::OffsetFrom::Curves(&curves), *distance, toward, tol, *flip)?;
-            (from.as_ref().clone(), r)
+            (OffsetPieces::Curves(pieces.into_iter().map(|w| (w.curve, w.interval)).collect()), toward)
         }
         _ => return Err(DocError::Invalid("an offset curve is taken from an edge of the face or a curve of another sketch lying on it".into())),
+    };
+    Ok(FoundOffset { target, face, at: q, size, from, toward })
+}
+
+/// The offset a [`LinkSource::FaceOffset`] gives in `st` ([`crate::kernel::offset_on_face_to`]):
+/// the source as found again (the face's point moved onto it, the body named), the size of the
+/// face's body, and the kernel's result: its curves, how far they may be from the true offset,
+/// whether they are exact and whether the face's boundary cut them.
+pub fn face_offset(st: &ModelState, src: &LinkSource) -> Result<(LinkSource, f64, crate::kernel::FaceOffset)> {
+    let found = found_offset(st, src)?;
+    let LinkSource::FaceOffset { from, distance, tolerance, flip, .. } = src else {
+        return Err(DocError::Invalid("not an offset curve".into()));
+    };
+    let tol = tolerance.unwrap_or(solidcraft_sketch::FACE_OFFSET_TOLERANCE);
+    let offset = crate::kernel::offset_on_face_to(&found.target.body, found.face, found.from(), *distance, found.toward, tol, *flip)?;
+    let from = match &found.from {
+        // The edge's point moved onto it, as an edge link's is: the link follows the edge.
+        OffsetPieces::Edge(e) => LinkSource::Edge { body: found.target.name.clone(), at: offset.edge_at.unwrap_or(*e) },
+        OffsetPieces::Curves(_) => from.as_ref().clone(),
     };
     let side = offset.side.map(|side| PickedSide {
         side: match side {
             CurveSide::Left => FaceOffsetSide::Left,
             CurveSide::Right => FaceOffsetSide::Right,
         },
-        at: q,
+        at: found.at,
     });
-    let found = LinkSource::FaceOffset {
-        body: target.name.clone(),
-        at: q,
+    let again = LinkSource::FaceOffset {
+        body: found.target.name.clone(),
+        at: found.at,
         from: Box::new(from),
         distance: *distance,
         tolerance: *tolerance,
         flip: *flip,
         side,
     };
-    Ok((found, size, offset))
+    Ok((again, found.size, offset))
+}
+
+/// Where a handle for the distance of [`face_offset`] stands in `st`: the middle of what is offset,
+/// and the unit way the offset goes from there along the face, whatever the distance is.
+///
+/// # Errors
+/// Those of [`face_offset`] for a face or a source that is gone or cannot be offset.
+pub fn face_offset_way(st: &ModelState, src: &LinkSource) -> Result<(Vec3, Vec3)> {
+    let found = found_offset(st, src)?;
+    let flip = matches!(src, LinkSource::FaceOffset { flip: true, .. });
+    Ok(crate::kernel::offset_on_face_way(&found.target.body, found.face, found.from(), found.toward, flip)?)
 }
 
 /// Give `src`, the new values of the offset curve `old`, the side `old` keeps, when both are taken

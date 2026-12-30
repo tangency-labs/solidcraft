@@ -1305,14 +1305,8 @@ pub(super) fn eval(
                 },
             )?;
             let a = val(vals, angle, Kind::Angle)?;
-            let (start, sweep) = match (angle2, symmetric) {
-                (Some(a2), _) => {
-                    let a2 = val(vals, a2, Kind::Angle)?;
-                    (-a2, a + a2)
-                }
-                (None, true) => (-a / 2.0, a),
-                (None, false) => (0.0, a),
-            };
+            let a2 = angle2.as_ref().map(|a2| val(vals, a2, Kind::Angle)).transpose()?;
+            let (start, sweep) = sheet_turn(a, a2, *symmetric);
             let chains = sheet_chains(&ss, profiles.as_ref(), curves, *omit_construction)?;
             let body = if *faced && *whole_curves {
                 let one = one_curve(&ss);
@@ -4188,6 +4182,45 @@ fn sheet_chains(ss: &SolvedSketch, profiles: Option<&ProfileSel>, curves: &[Stri
         return Err(no_surface_curves(&pick));
     }
     Ok(chains)
+}
+
+/// Where a revolved surface starts and how far it turns, by its angles.
+fn sheet_turn(angle: f64, angle2: Option<f64>, symmetric: bool) -> (f64, f64) {
+    match angle2 {
+        Some(other) => (-other, angle + other),
+        None if symmetric => (-angle / 2.0, angle),
+        None => (0.0, angle),
+    }
+}
+
+/// How a handle on the angle of a surface revolved from `profiles` or `curves` of `ss` turns about
+/// `axis` (its origin and direction): as the first of its chains does, whatever the angle is.
+///
+/// # Errors
+/// Those of the picks, and of a chain that lies on the axis.
+pub fn surface_revolve_extent_for_handle(
+    ss: &SolvedSketch,
+    profiles: Option<&ProfileSel>,
+    curves: &[String],
+    (origin, axis): (Vec3, Vec3),
+    (angle, angle2): (f64, Option<f64>),
+    symmetric: bool,
+) -> Result<crate::eval::RevolveExtent> {
+    let chains = sheet_chains(ss, profiles, curves, false)?;
+    let chain = chains.first().ok_or_else(|| DocError::Invalid("no curves selected".into()))?;
+    let dir = ss.plane.to_local(origin + axis) - ss.plane.to_local(origin);
+    let rotation_axis = kernel::revolve_sheet_axis(&ss.plane, chain, ss.plane.to_local(origin), dir)?;
+    let (start, sweep) = sheet_turn(angle, angle2, symmetric);
+    Ok(crate::eval::RevolveExtent { start, sweep, rotation_axis, display_start: start, curved_to: false })
+}
+
+/// What a handle on the taper of a surface extruded from `profiles` and `curves` of `ss` leans: the
+/// profiles and closed loops the walls stand on.
+///
+/// # Errors
+/// Those of the picks, and of curves that do not close into a loop, which take no taper.
+pub fn surface_extrude_taper_regions(ss: &SolvedSketch, profiles: Option<&ProfileSel>, curves: &[String]) -> Result<Vec<Region2>> {
+    tapered_sheet_regions(ss, profiles, curves, true)
 }
 
 /// The refusal `e` of a sketch whose profiles a surface builder was to take. Where the sketch has

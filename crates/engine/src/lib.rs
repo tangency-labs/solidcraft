@@ -1675,6 +1675,13 @@ impl ComputedCommands {
         }
     }
 
+    /// Why a feature one of the commands made or edited does not build any more once the ones after
+    /// it ran: a parameter changed last, which is accepted with the features that fail by it.
+    pub fn broken_later(&self) -> Option<String> {
+        let made = |step: &ComputedCommand| step.reply.get("feature").and_then(Value::as_u64);
+        self.steps.iter().filter_map(made).find_map(|id| self.computed.model.result(id)?.error.clone())
+    }
+
     /// Whether the source design and authoring context still match this result.
     pub fn is_current(&self, session: &Session) -> bool {
         let source = &self.source;

@@ -101,6 +101,7 @@ use crate::body::Body;
 use crate::history::{Change, EdgeOrigin, FaceOrigin, FaceProv};
 use crate::native::{body_from_smlib_ordered, smlib_body_ordered, smlib_operand_ordered};
 use crate::splitface::{FarPoints, far_points};
+use crate::surface_ruled::RulingFrame;
 use crate::surface_trim::TrimKeep;
 use crate::surfaces::{Followed, Parts, nearest_rim_edge, sewn_following, sheet_of_following};
 use crate::{KernelError, Result, SplitTool, record};
@@ -3556,6 +3557,23 @@ fn law_rulings(angle: f64, distance: f64) -> Result<crate::surface_ruled::Ruled>
     Ok(Ruled { distance, mode, flip: false, corners: RuledCorners::Mitre, face: None })
 }
 
+/// Where a handle for an extension's distance or angle stands: the middle of the edge `at` lies on,
+/// and the way the extension leaves it there. Without an angle it goes on in the plane that touches
+/// the face there; a law extension's angle (radians) turns from that to the side the face's normal
+/// points to.
+///
+/// # Errors
+/// [`KernelError::Invalid`] for a point on no edge and an angle no law extension takes.
+pub fn extension_frame(body: &Body, at: Vec3, angle: Option<f64>) -> Result<RulingFrame> {
+    use crate::surface_ruled::{Ruled, RuledCorners, RuledMode};
+    let r = match angle {
+        Some(angle) => law_rulings(angle, 1.0)?,
+        None => Ruled { distance: 1.0, mode: RuledMode::Tangent, flip: false, corners: RuledCorners::Mitre, face: None },
+    };
+    let found = crate::surface_ruled::ruling_frame(body, &[at], &r)?;
+    Ok(RulingFrame { turn: found.turn.map(|turn| turn.from_quarter()), ..found })
+}
+
 /// The law strip alone on the edges `at` pick (one chain), as its own surface body whose history
 /// is over `[body]`; a strip that would fold over itself is refused. Where the rulings turn
 /// freely along an edge, the far edge is a fair curve of the ruled surface, refined until it
@@ -6804,6 +6822,30 @@ mod tests {
             assert!((bb.max.z.max(0.0) + bb.min.z.min(0.0) - z).abs() < 1e-9 && (bb.max.z - bb.min.z - 2.5).abs() < 1e-9, "{deg}: {bb:?}");
             assert_eq!(out.face_count(), 2);
         }
+    }
+
+    /// Where a handle on an extension stands: the middle of the picked edge, out in the plane that
+    /// touches the face there; an angle turns up to the side the face's normal points to. On the
+    /// quarter cylinder's top arc that is straight up, and out from the axis at 45°.
+    #[test]
+    fn an_extension_frame_leaves_the_face_at_the_edges_middle() {
+        let near = |a: Vec3, b: Vec3| a.dist(b) < 1e-9;
+        let s = square();
+        let f = extension_frame(&s, Vec3::new(10.0, 2.0, 0.0), None).unwrap();
+        assert!(near(f.at, Vec3::new(10.0, 5.0, 0.0)) && near(f.way, Vec3::X) && f.turn.is_none(), "{f:?}");
+        for deg in [30.0f64, -30.0] {
+            let f = extension_frame(&s, Vec3::new(10.0, 2.0, 0.0), Some(deg.to_radians())).unwrap();
+            let turn = f.turn.unwrap();
+            assert!(near(turn.zero, Vec3::X) && near(turn.quarter, Vec3::Z), "{deg}: {f:?}");
+            let (sin, cos) = (deg.to_radians().det_sin(), deg.to_radians().det_cos());
+            assert!(near(f.way, Vec3::new(cos, 0.0, sin)) && near(f.way, turn.at(deg.to_radians())), "{deg}: {f:?}");
+        }
+        assert!(extension_frame(&s, Vec3::new(10.0, 2.0, 0.0), Some(2.0)).is_err());
+        let c = cylinder_strip(FRAC_PI_2);
+        let q = std::f64::consts::FRAC_1_SQRT_2;
+        let f = extension_frame(&c, Vec3::new(10.0 * q, 10.0 * q, 20.0), Some(0.0)).unwrap();
+        assert!(near(f.at, Vec3::new(10.0 * q, 10.0 * q, 20.0)) && near(f.way, Vec3::Z), "{f:?}");
+        assert!(near(f.turn.unwrap().quarter, Vec3::new(q, q, 0.0)), "{f:?}");
     }
 
     /// The quarter cylinder strip (radius 10, heights 0…20, area 100π), its top arc extended 5:

@@ -136,6 +136,18 @@ pub struct Ruled {
     pub face: Option<Vec3>,
 }
 
+/// How a strip leaves an edge at its middle, for a handle on its distance or its angle
+/// (`ruling_frame`, `extension_frame`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RulingFrame {
+    /// The middle of the edge.
+    pub at: Vec3,
+    /// The unit way the strip leaves it there.
+    pub way: Vec3,
+    /// The directions a strip at an angle turns between; `None` for one that takes no angle.
+    pub turn: Option<cad_geom::strip_frame::StripTurn>,
+}
+
 /// How a surface continues past its edge.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ExtendMode {
