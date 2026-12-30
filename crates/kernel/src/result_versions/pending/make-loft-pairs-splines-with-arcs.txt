@@ -1,0 +1,1 @@
+make: A loft along a centre line or guide rails builds where a curved spline meets an arc, which was refused. Sections with the same weights count once in the common denominator, so a loft through several circles can get a lower degree, and its skin can move very slightly (#43402)
