@@ -25674,6 +25674,179 @@ fn three_walls_a_hair_off_each_other_are_joined_at_once() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// The three bodies of tangency-labs/solidcraft#43110, each 60 long in y: a box A with its side on
+/// x = 0, a box B on the other side of it turned about the Y axis by `degrees`, and a wall W that
+/// stands on z = 0 over the side they share. All moved by `place` where there is one.
+#[allow(clippy::disallowed_methods)] // the test's operands and closed form, not ops computing geometry
+fn boxes_turned_about_their_shared_side(
+    degrees: f64,
+    place: Option<&[[f64; 4]; 4]>,
+) -> solidcore_ops::Result<[Body; 3]> {
+    let (s, c) = det::sin_cos(degrees.to_radians());
+    let a = make_box([-50.0, 0.0, -2.0], [50.0, 60.0, 4.0])?;
+    let b = make_box([0.0, 0.0, -2.0], [50.0, 60.0, 4.0])?;
+    b.transform(&[
+        [c, 0.0, -s, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [s, 0.0, c, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ])?;
+    let wall = make_box([-1.5, 0.0, 0.0], [3.0, 60.0, 22.0])?;
+    if let Some(place) = place {
+        for body in [&a, &b, &wall] {
+            body.transform(place)?;
+        }
+    }
+    Ok([a, b, wall])
+}
+
+/// `a` and `b` joined as the application does: done again another way where the first answer is
+/// refused or the full check finds something in it.
+fn joined_as_the_app_does(a: &Body, b: &Body) -> solidcore_ops::Result<Option<Body>> {
+    let stands = |made: &solidcore_ops::Result<Option<Body>>| match made {
+        Ok(Some(body)) => {
+            body.check(CheckLevel::All).is_ok_and(|r| r.is_valid()) && body.to_record().is_ok()
+        }
+        Ok(None) => true,
+        Err(_) => false,
+    };
+    session::settling_splits(
+        || boolean(a.copy()?, b.copy()?, BooleanOp::Union),
+        stands,
+        |_| true,
+    )
+}
+
+/// How far the volume of a join of [`boxes_turned_about_their_shared_side`] may be from the closed
+/// form. The two long faces on the side where the boxes overlap cross over a strip 2 sin wide
+/// (`w`), and at its edges they are 2 (1 - cos) apart (`g`, to second order). Where `g` is under
+/// the tolerance of intersection, 2e-5, the strip can be one patch, on either face's plane, and
+/// the outline of the union follows the one face up to the crossing and the other past it. Either
+/// plane is off that outline by a triangle of `w / 2` by `g`, 60 long: 15 w g. Twice that leaves
+/// room for the strip's edges, which can be either body's: 2.6e-6 at 0.2 degrees. A wider gap
+/// keeps the crossing as an edge, and the result is exact but for rounding.
+#[allow(clippy::disallowed_methods)] // the test's operands and closed form, not ops computing geometry
+fn slack_of_a_turned_join(degrees: f64) -> f64 {
+    let (s, c) = det::sin_cos(degrees.to_radians());
+    let (w, g) = (2.0 * s.abs(), 2.0 * (1.0 - c));
+    1e-6 + if g < 2e-5 { 30.0 * w * g } else { 0.0 }
+}
+
+/// What is wrong with `made`, which is to be one solid of volume `want` within `slack`.
+fn not_one_solid_of(
+    made: &solidcore_ops::Result<Option<Body>>,
+    want: f64,
+    slack: f64,
+) -> Option<String> {
+    let body = match made {
+        Ok(Some(body)) => body,
+        other => return Some(format!("{other:?}")),
+    };
+    let report = body.check(CheckLevel::All).unwrap();
+    let (n, v) = (body.solid_count().unwrap(), body.volume(1e-11).unwrap());
+    let right = report.is_valid() && n == 1 && (v - want).abs() <= slack;
+    (!right).then(|| format!("{n} solids of {v}, not {want}: {}", report.text))
+}
+
+/// A turn and a move off the axes: the rows are the images of x, y and z, and the move.
+const OFF_THE_AXES: [[f64; 4]; 4] = [
+    [2.0 / 3.0, 1.0 / 3.0, 2.0 / 3.0, 0.0],
+    [-2.0 / 3.0, 2.0 / 3.0, 1.0 / 3.0, 0.0],
+    [-1.0 / 3.0, -2.0 / 3.0, 2.0 / 3.0, 0.0],
+    [110.0, -70.0, 30.0, 1.0],
+];
+
+/// tangency-labs/solidcraft#43110: two boxes of 50 x 60 x 4 share a side, one of them turned by a
+/// tiny angle t about the middle line of that side. At 0.2 degrees the join was refused ("no
+/// radial sector lies between the faces"); at 0.007 and 0.3 it built.
+///
+/// On one half of the side the boxes part, on the other they overlap: with h = 2 the half height,
+/// in the kite (0, 0), (0, -h), (-h tan(t/2), -h), (-h sin t, -h cos t), two right triangles of
+/// sides h and h tan(t/2), so h^2 tan(t/2) in all. The union holds
+/// 2 x 50 x 60 x 4 - 60 x 4 tan(t/2) = 24000 - 240 tan(t/2).
+///
+/// The edges of the overlap's strip lie 2 (1 - cos t) off the other face: 3.0e-6 at 0.1 degrees,
+/// 6.9e-6 at 0.15, 1.2e-5 at 0.2, 1.9e-5 at 0.25 and 2.7e-5 at 0.3. Its corners are matched up to
+/// 2e-5, but the lines across the faces came only from curves read within a smaller tolerance.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's operands and closed form, not ops computing geometry
+fn a_box_turned_a_hair_about_the_side_it_shares_is_joined() {
+    all_fixes();
+    let mut wrong = Vec::new();
+    for size in [0.1, 0.15, 0.18, 0.2, 0.22, 0.25, 0.3] {
+        let want = 24_000.0 - 240.0 * det::tan(f64::to_radians(size) / 2.0);
+        for degrees in [size, -size] {
+            for (at, place) in [("upright", None), ("off the axes", Some(&OFF_THE_AXES))] {
+                let [a, b, _] = boxes_turned_about_their_shared_side(degrees, place).unwrap();
+                for (order, first, second) in [("A + B", &a, &b), ("B + A", &b, &a)] {
+                    let made = joined_as_the_app_does(first, second);
+                    let slack = slack_of_a_turned_join(degrees);
+                    if let Some(what) = not_one_solid_of(&made, want, slack) {
+                        wrong.push(format!("{degrees} degrees, {at}, {order}: {what}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} wrong:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+/// tangency-labs/solidcraft#43110 with a wall of 3 x 60 x 22 standing on the shared side, the three
+/// joined two at a time in every order.
+///
+/// The sections, by inclusion and exclusion: A and B are 200 each and W is 66. A and W share
+/// 1.5 x 2 = 3. With s and c the signed sine and cosine of the angle, B's top is at
+/// z = (2 - 1.5 s) / c = r over W's side x = 1.5, so B and W share the quadrilateral (0, 0),
+/// (1.5, 0), (1.5, r), (2 s, 2 c), which is (1.5 r + 3 c - 2 s r) / 2. A and B share 4 tan(t/2)
+/// (see [`a_box_turned_a_hair_about_the_side_it_shares_is_joined`]). Turned one way (t > 0) that is
+/// below z = 0, where W is not. Turned the other way it lies wholly in W, so what all three share
+/// gives it back. The union is 60 (466 - 3 - (1.5 r + 3 c - 2 s r) / 2 - 4 tan(t/2)), the last
+/// only for t > 0.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's operands and closed form, not ops computing geometry
+fn a_box_turned_a_hair_and_a_wall_over_the_shared_side_join_in_every_order() {
+    all_fixes();
+    let mut wrong = Vec::new();
+    for degrees in [0.15, 0.2, -0.15, -0.2] {
+        let t = f64::to_radians(degrees);
+        let (s, c) = det::sin_cos(t);
+        let r = (2.0 - 1.5 * s) / c;
+        let in_wall = (1.5 * r + 3.0 * c - 2.0 * s * r) / 2.0;
+        let overlap = 4.0 * det::tan(t.max(0.0) / 2.0);
+        let want = 60.0 * (466.0 - 3.0 - in_wall - overlap);
+        let bodies = boxes_turned_about_their_shared_side(degrees, None).unwrap();
+        for [i, j, l] in [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ] {
+            let order = [i, j, l].map(|n| ["A", "B", "W"][n]).join(" + ");
+            let made = match joined_as_the_app_does(&bodies[i], &bodies[j]) {
+                Ok(Some(pair)) => joined_as_the_app_does(&pair, &bodies[l]),
+                other => other,
+            };
+            let slack = slack_of_a_turned_join(degrees);
+            if let Some(what) = not_one_solid_of(&made, want, slack) {
+                wrong.push(format!("{degrees} degrees, {order}: {what}"));
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} wrong:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
 /// The upper half of a turned disc's outline, rim to axis, as `(r, z)`: the control points of a
 /// cubic on the knots 0, 0, 0, 0, 1, 2, 3, 4, 4, 4, 4. Its rim is at r = 25, z = 0, where it
 /// runs straight up.

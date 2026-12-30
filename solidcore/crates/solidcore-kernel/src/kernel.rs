@@ -285,11 +285,13 @@ enum Note {
     WallsOwnCurve = 1 << 25,
     /// A piece of a thin band was read by its proof ([`ContactReadings::by_sectors`]).
     BandPiece = 1 << 26,
+    /// A thin strip of two flat faces lacked edges ([`ContactReadings::with_strip_edges`], #43110).
+    StripEdges = 1 << 27,
 }
 
 impl Note {
     /// Every note, for the check below: a new one is listed here too.
-    const ALL: [Self; 27] = [
+    const ALL: [Self; 28] = [
         Self::Coincident,
         Self::Touching,
         Self::Exact,
@@ -317,6 +319,7 @@ impl Note {
         Self::LineBeside,
         Self::WallsOwnCurve,
         Self::BandPiece,
+        Self::StripEdges,
     ];
 }
 
@@ -466,6 +469,8 @@ pub struct ContactReadings {
     edges_whole: bool,
     /// Whether two flat faces that touch along a thin strip are one patch ([`Self::one_patch`]).
     one_patch: bool,
+    /// Whether such a strip gets the edges it lacks ([`Self::with_strip_edges`]).
+    strip_edges: bool,
     crossings: AddedCrossings,
     /// Whether an end beside a corner is read as a crossing ([`Self::with_corner_ends`]).
     corner_ends: CornerEnds,
@@ -1218,6 +1223,33 @@ impl ContactReadings {
     #[must_use]
     pub fn touched_along_a_strip(&self) -> bool {
         self.has(Note::ThinStrip)
+    }
+
+    /// These readings with two flat faces along a thin strip as one patch ([`Self::one_patch`]),
+    /// and with the edges of such a strip that no curve of the faces beside it gives
+    /// (`boolean::topology_intersector::coincident_strip::missing_strip_edges`,
+    /// tangency-labs/solidcraft#43110). They note into the same record.
+    #[must_use]
+    pub fn with_strip_edges(&self) -> Self {
+        Self {
+            strip_edges: true,
+            ..self.one_patch()
+        }
+    }
+
+    /// Whether a strip gets such edges ([`Self::with_strip_edges`]). Notes that one lacked them,
+    /// where it does not.
+    pub(crate) fn takes_strip_edges(&self) -> bool {
+        if !self.strip_edges {
+            self.keep(Note::StripEdges);
+        }
+        self.strip_edges
+    }
+
+    /// Whether there was a strip without edges that [`Self::with_strip_edges`] would have given it.
+    #[must_use]
+    pub fn lacked_strip_edges(&self) -> bool {
+        self.has(Note::StripEdges)
     }
 }
 
@@ -5467,10 +5499,11 @@ mod tests {
                     readings.along_in_part(),
                     readings.had_line_beside(),
                     readings.took_a_walls_own_curve(),
+                    readings.lacked_strip_edges(),
                 ],
             )
         };
-        let none = [false; 8];
+        let none = [false; 9];
         assert_eq!(read(|_| ()), (vec![], none));
         assert_eq!(
             read(|r| r.note(true)),
@@ -5482,7 +5515,11 @@ mod tests {
         );
         let one_patch = ContactReadings::default().one_patch();
         assert!(one_patch.takes_one_patch() && !one_patch.touched_along_a_strip());
-        let taken: [Take; 8] = [
+        let with_edges = ContactReadings::default().with_strip_edges();
+        assert!(with_edges.takes_one_patch() && with_edges.takes_strip_edges());
+        assert!(!with_edges.touched_along_a_strip() && !with_edges.lacked_strip_edges());
+        assert!(!one_patch.takes_strip_edges());
+        let taken: [Take; 9] = [
             ContactReadings::note_exact,
             ContactReadings::note_pair_turned,
             ContactReadings::note_hook_in_doubt,
@@ -5494,6 +5531,7 @@ mod tests {
             },
             ContactReadings::note_line_beside,
             ContactReadings::note_walls_own_curve,
+            |r| assert!(!r.takes_strip_edges()),
         ];
         for (at, take) in taken.into_iter().enumerate() {
             let mut alone = none;
