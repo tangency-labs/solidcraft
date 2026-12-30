@@ -1947,6 +1947,61 @@ fn taper_angle_2_starts_from_the_first_sides_taper() {
     assert_eq!(extent(&h).taper2.as_deref(), Some("5 deg"));
 }
 
+/// Profile Offset (#36512) is typed in the Extrude window, moves every wall of the part by it, and
+/// is there again when the part is edited: kept by an OK that changes nothing else, and as drawn
+/// again once cleared. A thin wall shows no such field and is sent none, whatever was typed.
+#[test]
+fn profile_offset_is_typed_kept_and_cleared_in_the_window() {
+    let mut h = make(json!({}));
+    let bounds = |h: &Harness| h.app.session.world_state().unwrap().body("Main").unwrap().mesh().bounds();
+    let field = "dialog:ui.profile_offset";
+    let set = |h: &mut Harness, text: &str| {
+        h.step(&json!({"click":{"handle":field}})).unwrap();
+        h.step(&json!({"key":"A","cmd":true})).unwrap();
+        h.step(&json!({"key":"Backspace"})).unwrap();
+        if !text.is_empty() {
+            h.step(&json!({"text":text})).unwrap();
+        }
+    };
+    let ok = |h: &mut Harness| {
+        h.step(&json!({"widget":"OK"})).unwrap();
+        assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+    };
+    let grown = |h: &Harness, d: f64| {
+        let b = bounds(h);
+        for (got, want) in [(b.min.x, -d), (b.min.y, -d), (b.max.x, 10.0 + d), (b.max.y, 10.0 + d), (b.min.z, 0.0), (b.max.z, 10.0)] {
+            assert!((got - want).abs() < 1e-6, "moved by {d}: {b:?}");
+        }
+    };
+    assert_eq!(extent(&h).profile_offset, None);
+    open(&mut h);
+    h.step(&json!({"click":{"handle":"dialog:section:Advanced"}})).unwrap();
+    set(&mut h, "0.2 mm");
+    ok(&mut h);
+    assert_eq!(extent(&h).profile_offset.as_deref(), Some("0.2 mm"));
+    grown(&h, 0.2);
+    // A saved offset opens Advanced, and an OK that changes nothing keeps it.
+    open(&mut h);
+    assert!(crate::scenario::handle_at(field).is_some(), "shown at once");
+    ok(&mut h);
+    assert_eq!(extent(&h).profile_offset.as_deref(), Some("0.2 mm"));
+    grown(&h, 0.2);
+    // Thin Extrude hides the field and leaves its text out.
+    open(&mut h);
+    h.step(&json!({"click":{"handle":"dialog:Thin Extrude"}})).unwrap();
+    h.frames(4);
+    assert!(crate::scenario::handle_at(field).is_none(), "not offered for a thin wall");
+    let commands = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(commands[0].1["params"]["thin"], json!(true), "{:?}", commands[0]);
+    assert!(commands[0].1["params"].get("profile_offset").is_none(), "{:?}", commands[0]);
+    h.step(&json!({"click":{"handle":"dialog:Thin Extrude"}})).unwrap();
+    h.frames(4);
+    set(&mut h, "");
+    ok(&mut h);
+    assert_eq!(extent(&h).profile_offset, None);
+    grown(&h, 0.0);
+}
+
 /// Surface Extrude's Extent Type takes To Object (#16537): the window adds Extrude's To Object
 /// input, OK makes the surface end at the face picked there, and editing it again shows the
 /// same extent and pick.
@@ -3368,6 +3423,47 @@ fn the_view_box_follows_the_taper_handle_and_back_to_the_arrow() {
     let texts = view_box_texts(&h);
     assert!(texts.iter().any(|t| t == "Distance") && !texts.iter().any(|t| t == "Taper angle"), "{texts:?}");
     assert_eq!(taper(&h).as_deref(), Some("3 deg"), "the angle typed stays");
+}
+
+#[test]
+fn rib_depth_handle_preserves_width_sketch_and_cancel() {
+    for command in ["solid.rib", "solid.web"] {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"corner":[0,0,0],"length":40,"width":20,"height":3,"body_name":"Base"})).unwrap();
+        // Both midpoint rays hit, but only the plate below supports the entire path.
+        h.app.run("solid.box", json!({"corner":[19,8,18],"length":2,"width":4,"height":2,"body_name":"Top"})).unwrap();
+        h.app.run("sketch.create", json!({"plane":"XY","offset":15,"name":"Route"})).unwrap();
+        h.app.run("sketch.line", json!({"points":[[5,10],[35,10]],"ids":["line"]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.frames(4);
+        let before = h.app.session.doc.to_json();
+        let sketch = h.app.session.doc.features.last().unwrap().id;
+        for cancel in [true, false] {
+            h.app.session.selection = vec![solidcraft_engine::Sel::SketchCurve { id: "line".into(), sketch: Some(sketch) }];
+            h.app.start(command);
+            let crate::dialogs::Kind::Rib { direction, depth, .. } = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("{command}") };
+            *direction = 1;
+            *depth = "8 mm".into();
+            h.frames(6);
+            assert!(crate::scenario::handle_at("thickness").is_some());
+            h.step(&json!({"drag":[{"handle":"depth"},{"world":[20,10,3]}]})).unwrap();
+            let d = h.app.dialog.as_ref().unwrap();
+            let crate::dialogs::Kind::Rib { thickness, depth, .. } = &d.kind else { panic!("{command}") };
+            let mm = |v: &str| crate::length_input::eval(&h.app.session.doc, v, solidcraft_engine::doc::expr::Kind::Length).unwrap();
+            assert_eq!((mm(thickness), mm(depth)), (2., 12.), "{command}");
+            assert_eq!(h.app.session.doc.to_json(), before);
+            if cancel {
+                h.step(&json!({"key":"Escape"})).unwrap();
+            } else {
+                h.step(&json!({"widget":"OK"})).unwrap();
+                assert!((volume(&h, "Base") - (40. * 20. * 3. + 30. * 2. * 12.)).abs() < 1e-6);
+                h.app.run("edit.undo", json!({})).unwrap();
+            }
+            assert!(h.app.dialog.is_none());
+            assert_eq!(h.app.session.doc.to_json(), before);
+        }
+    }
 }
 
 /// #31409: Rib and Web take a name as they are made, from a sketch curve selected before the

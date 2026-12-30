@@ -2022,8 +2022,8 @@ fn design_in(units: &str) -> Session {
 
 /// The size of the design's first body, along x, y and z.
 fn size(s: &Session) -> [f64; 3] {
-    let b = s.model.state().bodies[0].body.exact_bounds().unwrap();
-    [b.max.x - b.min.x, b.max.y - b.min.y, b.max.z - b.min.z]
+    let size = s.model.state().bodies[0].body.exact_bounds().unwrap().size();
+    [size.x, size.y, size.z]
 }
 
 fn near(got: [f64; 3], want: [f64; 3]) -> bool {
@@ -2042,6 +2042,8 @@ fn a_feature_copied_to_a_design_with_other_units_keeps_its_size() {
         ("in", "in", ["1/4", "0.5", "1 in"], [6.35, 12.7, 25.4]),
         ("mm", "in", ["10/2", "3", "=1+1"], [5.0, 3.0, 2.0]),
         ("in", "mm", ["w+1", "2*w", "w/2"], [35.4, 20.0, 5.0]),
+        // A number that is a length inside a product, a function or a branch.
+        ("in", "mm", ["w + 2*3", "max(w, 1)", "if(gt(w, 1), w, 2)"], [162.4, 25.4, 50.8]),
     ] {
         let mut source = design_in(from);
         let [length, width, height] = typed;
@@ -2063,6 +2065,42 @@ fn a_feature_copied_to_a_design_with_other_units_keeps_its_size() {
             assert!(target.doc.features.is_empty(), "one undo step");
         }
     }
+}
+
+/// #43131: a length that no unit can be written into is added as it is, and the reply names it: here one that rounds
+/// a length to the design's unit.
+#[test]
+fn a_length_that_cannot_keep_its_size_is_named_in_the_reply() {
+    let mut source = design_in("in");
+    run(&mut source, "solid.box", json!({"length": "round(3*w)", "width": "1/4", "height": "1 in", "name": "Box", "body_name": "B"}));
+    let feature = run(&mut source, "timeline.inspect", json!({"feature": "Box"}));
+    let mut target = design_in("mm");
+    let r = run(&mut target, "timeline.add", json!({"feature": feature}));
+    assert_eq!(r["error"], Value::Null, "{r}");
+    assert!(
+        r["warning"].as_str().is_some_and(|w| w.starts_with("`round(3*w)` was typed in a design whose unit is in, and is read in mm here")),
+        "{r}"
+    );
+    assert!(near(size(&target), [30.0, 6.35, 25.4]), "the other lengths keep their size: {:?}", size(&target));
+    // In the same units there is nothing to say.
+    let mut target = design_in("in");
+    let r = run(&mut target, "timeline.add", json!({"feature": feature}));
+    assert_eq!((&r["error"], &r["warning"]), (&Value::Null, &Value::Null), "{r}");
+}
+
+/// #43131: a length nested as deeply as an expression may be keeps its size, with no parentheses written around it.
+#[test]
+fn a_length_nested_to_the_limit_keeps_its_size() {
+    let nested = |n: usize| format!("{}1/4{}", "(".repeat(n), ")".repeat(n));
+    let none = |name: &str| Err(solidcraft_doc::DocError::Expr(format!("unknown parameter {name}")));
+    let deepest = (1..200).take_while(|n| solidcraft_doc::expr::eval_with(&nested(*n), &none).is_ok()).last().unwrap();
+    let mut source = design_in("in");
+    run(&mut source, "solid.box", json!({"length": nested(deepest), "width": "1 in", "height": "1 in", "name": "Box", "body_name": "B"}));
+    let feature = run(&mut source, "timeline.inspect", json!({"feature": "Box"}));
+    let mut target = design_in("mm");
+    let r = run(&mut target, "timeline.add", json!({"feature": feature}));
+    assert_eq!((&r["error"], &r["warning"]), (&Value::Null, &Value::Null), "{r}");
+    assert!(near(size(&target), [6.35, 25.4, 25.4]), "{:?}", size(&target));
 }
 
 /// #43131: only lengths keep their unit: a count and an angle typed as arithmetic are the same in every design.
