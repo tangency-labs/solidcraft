@@ -69,10 +69,10 @@ const NOT_ON_FACE: &str = "a profile does not lie on the cylindrical face it is 
 /// only as boxes round such curves, and a profile reaches one.
 const REACHES_CURVED_CUT: &str =
     "a profile reaches a curved cut on the wall that cannot be wrapped yet (only edges along the axis, round it and a plane's cut across it can)";
-/// Why a profile that ends on an end face of a wall with a cut in it is refused where the cut
-/// lies inside the profile: its solid, cut from the body or joined to it whole, would bridge the cut.
-const CUT_INSIDE_AT_END: &str =
-    "a profile that reaches an end face of the cylindrical wall has a cut in the wall inside it; keep the profile clear of the cut";
+/// Why profiles of which one ends on an end face of a wall with a cut in it are refused where the
+/// cut lies inside any of them: each one's solid is then cut from the body or joined to it whole,
+/// and would bridge the cut.
+const CUT_INSIDE_AT_END: &str = "a profile has a cut in the wall inside it, and that profile or another reaches an end face of the cylindrical wall; keep the profiles clear of the cut";
 const NOT_FITTING: &str = "the sketch is not fitting the selected target face. Either scale the face up or the sketch down";
 /// Why a wrap is refused where the sketch plane is square to the axis and the profiles lie apart
 /// in the direction that then moves nothing along the wall (#37064).
@@ -1266,11 +1266,15 @@ fn emboss_impl(body: &Body, anchor: Option<Vec3>, plane: &Plane, regions: &[Regi
                 if inside {
                     return Err(fail(REACHES_CURVED_CUT));
                 }
-                // A profile that ends on an end face meets no edge of a cut, so each such edge is
-                // inside it whole or outside it whole, and one point of the edge says which.
-                if region_opens && edges.iter().flat_map(|l| &l.edges).any(|e| !e.is_end(lo, hi, tol) && scan::region_contains(region, e.start())) {
-                    return Err(fail(CUT_INSIDE_AT_END));
-                }
+            }
+        }
+        // With one profile open to an end face every one is swept whole. None meets an edge of a
+        // cut, so each such edge is inside a profile whole or outside it whole, and one point of
+        // the edge says which.
+        if opens && let Some(edges) = &outline {
+            let cut = |e: &WallEdge| !e.is_end(lo, hi, tol) && unoriented.iter().any(|region| scan::region_contains(region, e.start()));
+            if edges.iter().flat_map(|l| &l.edges).any(cut) {
+                return Err(fail(CUT_INSIDE_AT_END));
             }
         }
         // A loop of one closed curve (a circle) is split in two, so each wall has two corners.
@@ -5001,7 +5005,16 @@ mod tests {
             let e = refused(&window, rect(0., 20., 25., 50.), depth);
             assert!(e.contains(crosses), "across the window, depth {depth}: {e}");
             let e = refused(&window, rect(-15., 15., 15., 50.), depth);
-            assert!(e.contains("has a cut in the wall inside it; keep the profile clear of the cut"), "round the window, depth {depth}: {e}");
+            assert!(e.contains(CUT_INSIDE_AT_END), "round the window, depth {depth}: {e}");
+            // So with the cut inside one profile, short of the end, and another to the end: every
+            // profile is then swept whole, and a raised one would cover the window.
+            let mut two = [rect(-15., 15., 15., 45.), rect(20., 40., 32., 50.)];
+            for order in ["first", "last"] {
+                let e = emboss_cylinder(&window, &sketch, &two, depth)
+                    .map_or_else(|e| e.to_string(), |b| format!("built {}", volume(&b) - volume(&window)));
+                assert!(e.contains(CUT_INSIDE_AT_END), "the one round the window {order}, depth {depth}: {e}");
+                two.reverse();
+            }
             // Across the mouth of the notch, and round the notch: the profile meets its sides.
             for low in [45., 35.] {
                 let e = refused(&notched, rect(-15., 15., low, 50.), depth);
