@@ -129,6 +129,7 @@ pub(super) fn eval(
     match &f.kind {
         FeatureKind::Patch { sketch, profiles, profiles_3d, loops_3d, spatial_loops, body, edges, crown, continuity, points, shown_pick } => {
             let mut made = Vec::new();
+            let mut tangent_corners = 0;
             if let Some(sk) = sketch {
                 let ss = super::require_sketch(doc, st, sk.0, "sketch")?;
                 // An empty index list means the caller asked only for 3D loops (#741).
@@ -182,6 +183,8 @@ pub(super) fn eval(
                     let bodies: Vec<&kernel::Body> = std::iter::once(&b.body).chain(others).collect();
                     Ok(kernel::patch_edges_across(&bodies, &edges, &spec)?)
                 })?;
+                tangent_corners = report.tangent_corners;
+                say_tangent_corners(tangent_corners, warning);
                 note_past_loop(warning, "patch", &report);
                 made.push(patch);
             }
@@ -190,7 +193,9 @@ pub(super) fn eval(
             }
             for (k, b) in made.into_iter().enumerate() {
                 let name = new_name(st, f, k);
-                st.bodies.push(ModelBody::traced_new(name, numbered(b), f.id));
+                let mut body = ModelBody::traced_new(name, numbered(b), f.id);
+                body.tangent_corners = tangent_corners;
+                st.bodies.push(body);
             }
             Ok(())
         }
@@ -1834,6 +1839,7 @@ pub(super) fn eval(
             stitch,
             remove_original,
             tolerance,
+            bridge_root_fillets,
             faces_one_way,
         } => {
             use crate::midsurface as mid;
@@ -1879,22 +1885,22 @@ pub(super) fn eval(
                 mid_tolerance,
                 ..defaults
             };
-            let analysis = mid::analyze(&mb.body, &opts)?;
-            let chosen = mid::pairs_at(&mb.body, &analysis, &points)?;
             let build = mid::Build { carry_holes: *carry_holes, suppress_holes_below: below };
-            let (sheets, bodies) = mid::sheets_and_bodies(&mb.body, &chosen, &build, *stitch, *faces_one_way)?;
-            let notes = mid::report_chosen(&analysis, &chosen, &sheets);
-            mid::something_built(&sheets, &notes)?;
+            let mid::Built { bodies, notes, numbers } =
+                mid::build_at(&mb.body, &opts, &points, &build, *stitch, *faces_one_way, *bridge_root_fillets)?;
             // The sheets are read in the solid's own frame: a placement the solid has (a body
             // offset) goes with them, as a reduced mesh's does, unless the new body has its own.
             let source_offset = doc.model_body_offset(&mb).copied();
-            for (k, made) in bodies?.into_iter().enumerate() {
+            for (k, made) in bodies.into_iter().enumerate() {
                 let name = new_name(st, f, k);
                 let made = match source_offset.filter(|_| !doc.body_offsets.contains_key(&name)) {
                     Some(offset) => kernel::transform_matrix(&made, offset)?,
                     None => made,
                 };
-                let made = Traced::step(made, &[&mb.traced()]);
+                let made = match &numbers {
+                    Some(n) => crate::lineage::numbered_rebuilt_as(made, f.id, &n.iter().map(|k| format!("face:{k}")).collect::<Vec<_>>()),
+                    None => Traced::step(made, &[&mb.traced()]),
+                };
                 st.bodies.push(ModelBody::traced_new(name, made, f.id));
             }
             if *remove_original {
@@ -3990,6 +3996,20 @@ fn all_joined(trimmed: &[Traced]) -> Result<bool> {
         }
     }
     Ok(reached.iter().all(|r| *r))
+}
+
+/// Adds to `warning` that a patch is only tangent near `corners` of its corners where curvature
+/// was asked ([`kernel::PatchReport::tangent_corners`]): never silent.
+fn say_tangent_corners(corners: usize, warning: &mut Option<String>) {
+    if corners > 0 {
+        let plural = if corners == 1 { "corner" } else { "corners" };
+        append_warning(
+            warning,
+            format!(
+                "Curvature (G2) can't be met at {corners} {plural} where an edge asked only for position (G0) curves differently from the face beside it; the patch is tangent (G1) there."
+            ),
+        );
+    }
 }
 
 /// Builds a new sheet from the model its picks were made in: with `shown_pick`, the bodies where
