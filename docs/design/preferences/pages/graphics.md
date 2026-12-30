@@ -35,7 +35,7 @@ Four toggle tiles (155.6 wide). These are the view toggles that also sit in the 
 | Ground shadow | Toggle tile | `app.ui.ground_shadow` | per session | none | `view-shadow` | |
 | Perspective | Toggle tile | `app.ui.perspective` | per session | none | `view-perspective` | |
 | Ambient occlusion | Toggle tile (moves here from Edges and shading) | `Prefs.ambient_occlusion` | `false` | none | `ao-on` | |
-| Visual style | Dropdown (240 x 30) with the style icon: "Shaded with edges" | `app.ui.visual_style` (0..3: shaded with edges, shaded, wireframe, hidden edges) | 0 | none | `style-shaded-edges` (icon shape; use the app's `style_shaded_edges`, `style_shaded`, `style_wireframe`, `style_hidden_edges`) | aria-label "Visual style". |
+| Visual style | Dropdown (240 x 30) with the style icon: "Shaded with edges" | `app.ui.visual_style` (0..5: shaded with edges, shaded, wireframe, hidden edges, sharp edges, faint tangents) | 0 | none | `style-shaded-edges` (icon shape; use the app's `style_shaded_edges`, `style_shaded`, `style_wireframe`, `style_hidden_edges`, `style_sharp_edges`, `style_faint_tangents`) | aria-label "Visual style". |
 | Field of view | Slider with "34 degrees" readout (44 px column) | `Prefs.perspective_fov` in radians (accepted 15 to 90 degrees) | `0.6` rad (34.4 degrees) | none | none | aria-label "Field of view". |
 
 ## In the view
