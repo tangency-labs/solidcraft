@@ -4707,8 +4707,8 @@ impl FilletSession<'_> {
                     let mut end_wall = None;
                     for &be in blended_edges {
                         let walls = curved_end_walls(k, self.objects.target, be)?;
-                        end_wall =
-                            end_wall.or(walls.into_iter().find(|&(g, _)| g == f).map(|(_, w)| w));
+                        end_wall = end_wall
+                            .or_else(|| walls.into_iter().find(|&(g, _)| g == f).map(|(_, w)| w));
                     }
                     if let Some(wall) = end_wall {
                         let continued = if runs_along_an_unpicked_edge(

@@ -6543,7 +6543,7 @@ fn a_blend_ending_on_a_shallow_leaning_notch_ends_as_on_a_deep_one() {
                     let (foot, head) = (radius - taper * depth, radius + 2.0 * taper);
                     make_cone(low, foot, head, depth + 2.0).unwrap()
                 };
-                let len = (x * x + y * y + 1.0_f64).sqrt();
+                let len = det::sqrt(x * x + y * y + 1.0);
                 let notch = placed(notch, [40.0, centre, 17.5], [x / len, y / len, 1.0 / len]);
                 let bar = make_box([0.0; 3], [57.5, 17.5, 17.5]).unwrap();
                 let b = with_tool(bar, notch, BooleanOp::Subtract);
