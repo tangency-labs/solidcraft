@@ -7031,7 +7031,7 @@ struct PickEvents {
     /// A row of the saved picks that no longer exist ([`Dialog::remove_missing`]).
     remove_missing: Option<usize>,
     chain_set: Option<(PickAt, bool)>,
-    /// A Path row's own turn set (`dialogs_frame::set_row_turn`): its item and the turn in degrees.
+    /// A Path or Member Ends row's own turn set (`dialogs_frame::set_row_turn`): its item and the turn in degrees.
     turn: Option<(PickAt, Sel, f64)>,
 }
 
@@ -7265,6 +7265,7 @@ pub(crate) fn input_rows_range(d: &mut Dialog, ui: &mut egui::Ui, s: &Session, n
                 missing: gone,
                 lit,
                 turn: Some(&turn_at),
+                flip: matches!(d.kind, Kind::EndPlate(_)),
                 rows: None,
             }),
             colour: None,
@@ -7301,6 +7302,8 @@ struct PickSlot {
     list_tone: Box<dyn Fn(usize) -> solidcraft_ui_intent::form::PickTone>,
     /// Each listed row's own turn, where it has one (`dialogs_frame::row_turn`).
     list_turn: Box<dyn Fn(usize) -> Option<f64>>,
+    /// The rows' turn button flips them (`PickList::flip`).
+    flip: bool,
 }
 
 impl PickSlot {
@@ -7323,6 +7326,7 @@ impl PickSlot {
                 missing: 0,
                 lit: None,
                 turn: Some(&*self.list_turn),
+                flip: self.flip,
                 rows: None,
             }),
             colour: None,
@@ -7411,6 +7415,7 @@ impl PickSlots {
                 chain: inp.chain,
                 single: if inp.multi { None } else { inp.items.first().cloned() },
                 list_turn: Box::new(move |row| turns.get(row).copied().flatten()),
+                flip: matches!(d.kind, Kind::EndPlate(_)),
                 listed,
                 list_label: Box::new(move |row| labels.get(row).cloned().unwrap_or_default()),
                 list_detail: Box::new(move |row| details.get(row).cloned().flatten()),
@@ -8472,7 +8477,11 @@ fn selection_row_parts(
             };
             (name.clone(), detail, tone)
         }
-        _ => (selection_label(s, names, d, inp, item), None, PickTone::Normal),
+        _ => {
+            let label = selection_label(s, names, d, inp, item);
+            let label = if let Kind::EndPlate(k) = &d.kind { crate::dialogs_end_plate::row_label(k, &inp.items, item, label) } else { label };
+            (label, None, PickTone::Normal)
+        }
     }
 }
 

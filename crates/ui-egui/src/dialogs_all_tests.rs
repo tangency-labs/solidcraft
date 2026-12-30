@@ -4741,6 +4741,7 @@ fn picked_geometry_list_resolves_only_visible_labels() {
                     missing: 0,
                     lit: None,
                     turn: None,
+                    flip: false,
                     rows: None,
                 }),
                 colour: None,
