@@ -709,6 +709,168 @@ mod tests {
         assert_eq!((left.record(), left.history()), (ours.record(), ours.history()), "and solidcore makes it");
     }
 
+    /// The flat sheet on XY over x, y from `lo` to `hi`, less the rectangle `hole`.
+    #[cfg(feature = "backend-loopback")]
+    fn flat_sheet(lo: [f64; 2], hi: [f64; 2], hole: Option<[[f64; 2]; 2]>) -> Body {
+        let at = solidcraft_kernel_api::record::Vec2::new;
+        let rectangle = |a: [f64; 2], b: [f64; 2]| Loop2::polygon(&[at(a[0], a[1]), at(b[0], a[1]), at(b[0], b[1]), at(a[0], b[1])]);
+        patch_region(&Plane::XY, &Region2 { outer: rectangle(lo, hi), holes: hole.iter().map(|[a, b]| rectangle(*a, *b)).collect() })
+            .expect("a flat sheet")
+    }
+
+    /// With the loopback registered, a Thicken whose thickness varies is made by it and held by it,
+    /// on a sheet it holds (reading no record of it) and on one it imports, with solidcore's
+    /// history. The volume is the thickness's integral over the 20 by 20 sheet. From 1 at x = 0 to 3
+    /// at x = 20 it is 1 + x/10, 2 on average: 800, along the normal, against it and half each way.
+    /// From corner to corner it is 1 + (x + y)/20, again 2 on average. A hole over x, y from 5 to 10
+    /// takes 25 · 1.75 = 43.75. The front skin is the sheet's offset, the one behind the sheet.
+    #[cfg(feature = "backend-loopback")]
+    #[test]
+    fn a_registered_kernel_makes_the_tapered_thicken() {
+        use solidcraft_kernel_api::history::FaceOrigin;
+        use solidcraft_kernel_solidcore::loopback::{LoopbackKernel, NAME, hold};
+        let v = solidcraft_kernel_api::record::Vec3::new;
+        let square = flat_sheet([0.0, 0.0], [20.0, 20.0], None);
+        let holed = flat_sheet([0.0, 0.0], [20.0, 20.0], Some([[5.0, 5.0], [10.0, 10.0]]));
+        let (side, corner) = (v(20.0, 0.0, 0.0), v(20.0, 20.0, 0.0));
+        // (what, sheet, the thicknesses, where the second is, symmetric, volume, z, faces)
+        let cases = [
+            ("along the normal", &square, [1.0, 3.0], side, false, 800.0, [0.0, 3.0], 6),
+            ("against it", &square, [-1.0, -3.0], side, false, 800.0, [-3.0, 0.0], 6),
+            ("half each way", &square, [1.0, 3.0], side, true, 800.0, [-1.5, 1.5], 6),
+            ("round a hole", &holed, [1.0, 3.0], side, false, 756.25, [0.0, 3.0], 10),
+            ("corner to corner", &square, [1.0, 3.0], corner, false, 800.0, [0.0, 3.0], 6),
+        ];
+        for (what, sheet, [from, to], end, symmetric, volume, z, faces) in cases {
+            let make = |b: &Body| thicken_tapered(b, Vec3::ZERO, from, end, to, symmetric).expect("a wedge");
+            let (want, held) = (make(sheet), hold(sheet.clone()));
+            let [of_held, of_imported] = crate::held_kernel::with(std::sync::Arc::new(LoopbackKernel), || [make(&held), make(sheet)]);
+            for (body, by_loopback) in [(&want, false), (&of_held, true), (&of_imported, true)] {
+                assert_eq!(body.held_body().is_some_and(|b| b.backend().0 == NAME), by_loopback, "{what}: who holds it");
+                let got = crate::measure::measure_mass(body).expect("measured").volume;
+                assert!((got - volume).abs() < 1e-9 * volume, "{what}: {got}, by hand {volume}");
+                let b = body.exact_bounds().expect("a box");
+                assert!((b.min.z - z[0]).abs() < 1e-9 && (b.max.z - z[1]).abs() < 1e-9, "{what}: {b:?}");
+                assert_eq!((body.is_surface(), body.face_count()), (false, faces), "{what}");
+                assert_eq!(body.edge_count(), want.edge_count(), "{what}");
+                assert_eq!(body.history(), want.history(), "{what}: solidcore's history, renumbered");
+                let history = &body.history().expect("a history").faces;
+                let from = |origin: FaceOrigin| history.iter().filter(|f| f.origins == [origin.clone()]).count();
+                let skins = (from(FaceOrigin::Offset { operand: 0, face: 0 }), from(FaceOrigin::Face { operand: 0, face: 0 }));
+                assert_eq!(skins, (1, 1), "{what}: one skin the sheet's offset, one the sheet");
+            }
+            // Its reach along an axis is its kernel's own box; along a slanted line solidcore measures it.
+            let read = held.held_record_reads().is_some_and(|(made, _)| made);
+            assert!(!read || what == "corner to corner", "{what}: {:?}", crate::record_reads().sites);
+        }
+    }
+
+    /// A kernel that takes a body from its record and thickens a sheet by one thickness, with how
+    /// often it did either.
+    #[cfg(feature = "backend-loopback")]
+    #[derive(Debug, Default)]
+    struct OneThickness {
+        imported: std::sync::atomic::AtomicU32,
+        thickened: std::sync::atomic::AtomicU32,
+    }
+
+    #[cfg(feature = "backend-loopback")]
+    impl solidcraft_kernel_api::HeldKernel for OneThickness {
+        fn backend(&self) -> solidcraft_kernel_api::BackendId {
+            solidcraft_kernel_api::BackendId(solidcraft_kernel_solidcore::loopback::NAME)
+        }
+
+        fn import(
+            &self,
+            exported: &solidcraft_kernel_api::Exported,
+        ) -> Option<std::result::Result<solidcraft_kernel_api::Imported, solidcraft_kernel_api::BackendError>> {
+            self.imported.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            solidcraft_kernel_solidcore::loopback::LoopbackKernel.import(exported)
+        }
+
+        fn thicken(
+            &self,
+            body: &dyn solidcraft_kernel_api::HeldBody,
+            thickness: f64,
+            symmetric: bool,
+        ) -> Option<std::result::Result<std::sync::Arc<dyn solidcraft_kernel_api::HeldBody>, solidcraft_kernel_api::BackendError>> {
+            self.thickened.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            solidcraft_kernel_solidcore::loopback::LoopbackKernel.thicken(body, thickness, symmetric)
+        }
+    }
+
+    #[cfg(feature = "backend-loopback")]
+    impl OneThickness {
+        /// What `run` gives with this kernel asked first, and how often it imported and thickened.
+        fn asked<T>(run: impl FnOnce() -> T) -> (T, [u32; 2]) {
+            let kernel = std::sync::Arc::new(OneThickness::default());
+            let made = crate::held_kernel::with(kernel.clone(), run);
+            (made, [&kernel.imported, &kernel.thickened].map(|n| n.load(std::sync::atomic::Ordering::Relaxed)))
+        }
+    }
+
+    /// A thickness the same all over the sheet is the plain Thicken, asked of the kernel as that:
+    /// two equal thicknesses, and a ramp square to the sheet (2 on it, 7 at 10 above). A 20 by 20
+    /// sheet thickened by 2 holds 800. One that varies is not asked as a plain Thicken: a kernel
+    /// that takes only that one leaves it to solidcore.
+    #[cfg(feature = "backend-loopback")]
+    #[test]
+    fn a_registered_kernel_is_asked_for_an_even_thickness_as_a_thicken() {
+        let v = solidcraft_kernel_api::record::Vec3::new;
+        for (what, end, to, asked_as) in [
+            ("equal", v(20.0, 0.0, 0.0), 2.0, [1, 1]),
+            ("square to the sheet", v(0.0, 0.0, 10.0), 7.0, [1, 1]),
+            ("varying", v(20.0, 0.0, 0.0), 2.5, [1, 0]),
+        ] {
+            let sheet = flat_sheet([0.0, 0.0], [20.0, 20.0], None);
+            let (made, asked) = OneThickness::asked(|| thicken_tapered(&sheet, Vec3::ZERO, 2.0, end, to, false).expect("a wall"));
+            assert_eq!(asked, asked_as, "{what}");
+            assert_eq!(made.held_body().is_some(), asked_as[1] == 1, "{what}: who holds it");
+            // 2 to 2.5 is 2.25 on average.
+            let volume = if what == "varying" { 900.0 } else { 800.0 };
+            let got = crate::measure::measure_mass(&made).expect("measured").volume;
+            assert!((got - volume).abs() < 1e-9 * volume, "{what}: {got}, by hand {volume}");
+        }
+    }
+
+    /// Inputs of a tapered Thicken that solidcore refuses are refused in the same words before a
+    /// registered kernel is asked, or handed the sheet: a ramp with no line, a thickness that
+    /// changes sign or reaches zero at the sheet's edge, a solid, a mesh, a curved sheet, faces on
+    /// two planes, and faces turned opposite ways.
+    #[cfg(feature = "backend-loopback")]
+    #[test]
+    fn a_registered_kernel_is_asked_only_for_tapered_thickens_solidcore_takes() {
+        let v = solidcraft_kernel_api::record::Vec3::new;
+        let at = solidcraft_kernel_api::record::Vec2::new;
+        let square = flat_sheet([0.0, 0.0], [20.0, 20.0], None);
+        let solid = crate::box_solid(Vec3::ZERO, v(20.0, 20.0, 20.0)).expect("a box");
+        let shell = crate::as_surface(&solid).expect("its faces");
+        let corners = [v(0.0, 0.0, 0.0), v(20.0, 0.0, 0.0), v(0.0, 20.0, 0.0), v(0.0, 0.0, 20.0)];
+        let mesh = mesh_body(&corners, &[[0, 2, 1], [0, 1, 3], [1, 2, 3], [0, 3, 2]]).expect("a mesh");
+        let arc = Seg2::Arc { center: at(10.0, 0.0), radius: 10.0, start: 0.0, sweep: std::f64::consts::PI };
+        let bowed = crate::extrude_sheet(&Plane::XY, &[vec![arc]], 0.0, 10.0).expect("half a tube");
+        let beside = flat_sheet([20.0, 0.0], [40.0, 20.0], None);
+        let pair = crate::stitch(&[&square, &beside], 1e-6).expect("two faces, one sheet");
+        let turned = crate::reverse_faces(&pair, &[v(30.0, 10.0, 0.0)]).expect("one turned over");
+        let end = v(20.0, 0.0, 0.0);
+        for (words, body, end, [from, to]) in [
+            ("two different points", &square, Vec3::ZERO, [1.0, 3.0]),
+            ("finite thicknesses", &square, end, [1.0, f64::NAN]),
+            ("one side of zero", &square, end, [-1.0, 3.0]),
+            ("one side of zero", &square, end, [0.0, 3.0]),
+            ("a closed sheet", &solid, end, [1.0, 3.0]),
+            ("needs a solid body", &mesh, end, [1.0, 3.0]),
+            ("a curved face", &bowed, end, [1.0, 3.0]),
+            ("faces on different planes", &shell, end, [1.0, 3.0]),
+            ("faces turned opposite ways", &turned, end, [1.0, 3.0]),
+        ] {
+            let run = || thicken_tapered(body, Vec3::ZERO, from, end, to, false).map(drop).map_err(|e| e.to_string());
+            let ours = run();
+            assert!(ours.as_ref().is_err_and(|e| e.contains(words)), "{words}: {ours:?}");
+            assert_eq!(OneThickness::asked(run), (ours, [0, 0]), "{words}: refused alike, the kernel not asked");
+        }
+    }
+
     /// The offset of faces picked by index marks the offset family whichever entry is called
     /// (#33587: Frame Trim's cope offsets a surface body's faces through [`offset_surface`]), and
     /// gives what solidcore's own gives: the six faces of a 10 mm cube moved 1 out apart (each a
