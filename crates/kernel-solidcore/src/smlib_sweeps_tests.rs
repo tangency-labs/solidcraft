@@ -1381,8 +1381,8 @@ fn a_torus_without_a_hole_is_the_revolve_of_its_outer_arc() {
         let apple = crate::torus(center, major, minor).unwrap();
         assert_eq!(apple.validity(), Vec::<String>::new());
         let sin = (1.0 - (major / minor) * (major / minor)).sqrt();
-        let e = (-major / minor).acos();
-        let volume = 2.0 * PI * (major * minor * minor * (e + sin * major / minor) + 2.0 / 3.0 * (minor * sin).powi(3));
+        let e = (-major / minor).det_acos();
+        let volume = 2.0 * PI * (major * minor * minor * (e + sin * major / minor) + 2.0 / 3.0 * (minor * sin).det_powi(3));
         let measured = crate::measure(&apple).unwrap();
         close(measured.volume, volume, 1e-8, "volume");
         assert!(measured.centroid.dist(center) < 1e-6);
