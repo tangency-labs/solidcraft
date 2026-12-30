@@ -809,6 +809,11 @@ mesh_convert
     Tolerance = mesh_convert.tolerance (Length)
   expressions: mesh_convert.tolerance
 mesh_reduce
+mesh_cut
+  inputs:
+    Angle = mesh_cut.angle (Angle)
+    Offset = mesh_cut.offset (Length)
+  expressions: mesh_cut.angle, mesh_cut.offset, 0, 0, 0
 mesh_import
 repair
   inputs:
