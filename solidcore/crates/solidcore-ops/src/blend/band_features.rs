@@ -82,6 +82,12 @@ pub fn with_bores_unread<T>(f: impl FnOnce() -> T) -> T {
     f()
 }
 
+/// `f`, with every hole and boss kept in the bands of the concave rounds it makes, or the round
+/// refused. For a caller whose round was refused over them (solidcraft#40807).
+pub fn with_features_kept<T>(f: impl FnOnce() -> T) -> T {
+    with_features_kept_in_fills(f)
+}
+
 /// Whether [`with_bores_unread`] is running on this thread.
 pub(super) fn bores_unread() -> bool {
     BORES_UNREAD.with(Cell::get)

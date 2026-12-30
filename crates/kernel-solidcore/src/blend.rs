@@ -834,6 +834,13 @@ fn carried_on_failure((what, why, cause): FailedStep) -> KernelError {
     }
 }
 
+/// The failure of a round over a hole that cuts the end of a low wall or a short floor, at the step `what`, for `why`.
+fn over_bites_failure((what, why, _): FailedStep) -> KernelError {
+    KernelError::Failed(format!(
+        "the round rolls over the end of a face too short for it, where a hole is in the way, and building it open over that hole failed {what}: {why}"
+    ))
+}
+
 /// Whether `rounded` (the blend of `carried`, which extended `c_face` past its outline) built by
 /// rolling off `e`'s other face (`other`) onto a sharp edge of `other`: `other` has no surviving
 /// face in `rounded` and the blend face meets `other`'s far edge (parallel to `along`) at an
@@ -888,6 +895,31 @@ fn rolled_off_other_face(body: &Body, rec: &Faces, e: usize, c_face: usize, carr
     };
     solidcore_ops::rolled_off_other_face(&bform.0, &bform.1, other, &rform.0, &rform.1, &candidates, along)
         .map_err(|err| crate::body::ops_failure("checking the rolled face", err))
+}
+
+/// The round of [`carried_on_round`] made on the body as it is, with the holes and bosses it covers
+/// kept in it. The kernel rolls a round on past the end of a short flat face by itself, over its far
+/// edge or onto the rounded one there, and refuses it only for a hole or a boss standing on that face.
+/// Carrying the face on instead ends the round where the face's outline does, which leaves a ledge
+/// along that edge (solidcraft#40807), so this is tried before that. `Ok(None)` where neither face of
+/// the edge has a hole or a boss on it, and where the round is refused this way too or loses one.
+fn round_with_features_kept(steps: &CarryOn<'_>, blend: impl Fn(&Traced) -> Result<Traced>) -> Result<Option<Body>> {
+    let Some((rec, e)) = steps.faces else { return Ok(None) };
+    let holed = |f: u32| rec.rec.faces.get(f as usize).is_some_and(|f| f.loops.len() > 1);
+    if !rec.faces_of(e).into_iter().any(holed) {
+        return Ok(None);
+    }
+    let made = solidcore_ops::with_features_kept(|| blend(&Traced::asked(steps.body))).and_then(|b| solidcore_ops::CarryOnOps::closed(steps, b));
+    if cancelled() {
+        return Err(crate::watch::cancelled_error("blend"));
+    }
+    // Deliberate: a round this way refuses is made on the face carried on, as before.
+    let Ok(made) = made else { return Ok(None) };
+    let kept = solidcore_ops::CarryOnOps::keeps_features(steps, &made)?;
+    if let Some(beside) = &steps.beside {
+        beside.lost.set(None);
+    }
+    Ok(kept.then_some(made.body))
 }
 
 /// How many times [`straight_over_mouths`] carries a face on for one blend: once for each of its
@@ -1036,6 +1068,28 @@ fn carried_on_round(
         let lost = std::cell::Cell::new(None);
         let bosses = (beside != Beside::Unread).then_some(BossesBeside { edge: e, reach, lost: &lost });
         let steps = CarryOn { body, faces: Some((&rec, e)), beside: bosses };
+        // A wall lower than its round whose top edge a hole cuts, or a floor as short with a hole
+        // where it runs into a rounded front edge: the round as it is without the hole, open over
+        // it (solidcraft#41110, solidcraft#39988). Where that round builds but can't be opened over
+        // the hole, none is made with the wall carried on instead: it would end in a ledge along
+        // the wall's top.
+        if let Ok(bites) = solidcore_ops::bites_ordered(ops, order, e, reach)
+            && !bites.is_empty()
+        {
+            match solidcore_ops::blend_over_bites(&steps, &Traced::asked(body), &bites, &blend) {
+                Ok(solidcore_ops::OverBites::Built(joined)) => {
+                    let union = joined.body.history().cloned();
+                    return Ok(Some(over_body_alone(joined.body, union, body, &[e])));
+                }
+                Ok(solidcore_ops::OverBites::No) => {}
+                Ok(solidcore_ops::OverBites::Refused) => {
+                    return lost.take().map_or(Ok(None), |lost| Err(feature_lost(lost)));
+                }
+                Err(f) => return Err(over_bites_failure(failed_step(f))),
+            }
+        }
+        // A face that ends before the round does, with a hole in it or beside it: the round as it
+        // is without the hole, less the hole (solidcraft#39498).
         match solidcore_ops::blend_over_holes(&steps, &Traced::asked(body), &found, body.size(), &blend) {
             Ok(solidcore_ops::OverHoles::Built(c)) => {
                 return Ok(Some(carried_over_body(c, body, e)));
@@ -1043,6 +1097,14 @@ fn carried_on_round(
             Ok(solidcore_ops::OverHoles::Refused) => return lost.take().map_or(Ok(None), |lost| Err(feature_lost(lost))),
             Ok(solidcore_ops::OverHoles::No) => {}
             Err(f) => return Err(carried_on_failure(failed_step(f))),
+        }
+    }
+    // A pin or a boss standing in the way: the round on the body as it is, over what it covers.
+    if beside == Beside::Read {
+        let lost = std::cell::Cell::new(None);
+        let steps = CarryOn { body, faces: Some((&rec, e)), beside: Some(BossesBeside { edge: e, reach, lost: &lost }) };
+        if let Some(kept) = attempts::run_opt("app.carried_on.features_kept", || round_with_features_kept(&steps, blend))? {
+            return Ok(Some(kept));
         }
     }
     carried_on_found(body, (&found, &rec, e), (reach, past_turn, beside), blend)
@@ -4535,6 +4597,163 @@ mod tests {
         let body = crate::boolean(&plate, &boss, crate::BoolOp::Union).unwrap().unwrap();
         let cut = crate::box_solid(Vec3::new(-1.0, -11.0, -64.0), Vec3::new(26.796894836538296, 1.0, -24.0)).unwrap();
         crate::boolean(&body, &cut, crate::BoolOp::Cut).unwrap().unwrap()
+    }
+
+    /// The foot of a wall over a floor too short for the round, so the round goes on over the floor's
+    /// far edge, with a hole or a boss in the floor under it (#40807: a floor of 6 at a wall leaning
+    /// over it by 10 in 30, 40 long, rounded 6, and a hole of 0.2 in it). The round's circle touches the
+    /// wall `s` up it and passes through the edge at `f`, so its centre `s w + r n` (`w` up the wall,
+    /// `n` out of it) is `r` from the edge: `s = f w_x + sqrt(f^2 w_x^2 - f^2 + 2 f r w_y)`. It adds
+    /// the triangle of the corner, the edge and that point less the circle's segment over their
+    /// chord, and over a hole's or a boss's foot nothing up to the round (a boss only up to its top).
+    /// The floor is all under the round and one face takes its place, so the bare part keeps its 8
+    /// faces; a hole adds its wall, a boss its side and top. It was built with a ledge along the
+    /// edge, the hole's part 97.69 too large.
+    #[test]
+    fn a_round_over_the_end_of_a_short_floor_keeps_the_holes_and_bosses_in_it() {
+        use solidcore_record::{Loop2, Plane, Region2, Vec2};
+        let (r, h, len) = (6.0_f64, 30.0_f64, 40.0_f64);
+        let across = |a: Vec3, b: Vec3| Vec3::new(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x);
+        let turned = (Vec3::new(130.0, -70.0, 40.0), Vec3::new(0.6, 0.8, 0.0), Vec3::new(-0.8 * 0.8, 0.6 * 0.8, 0.6));
+        for (o, x, y) in [(Vec3::ZERO, Vec3::X, Vec3::Z), turned] {
+            let n = across(x, y);
+            let at = |u: f64, up: f64, along: f64| o + x * u + y * up + n * along;
+            // the wall's lean and the floor's length; the hole or boss: its middle from the wall and
+            // radius, the bottom of the hole, and the height of the boss
+            for (tx, f, mid, q, hole, boss, faces) in [
+                (10.0, 6.0, 3.0, 0.2, Some(-60.0), 0.0, 9),
+                (0.0, 4.0, 2.0, 0.5, Some(-60.0), 0.0, 9),
+                (0.0, 4.0, 2.0, 0.5, Some(-3.0), 0.0, 10),
+                (0.0, 4.0, 2.0, 0.5, None, 9.0, 10),
+                (0.0, 4.0, 2.2, 0.8, Some(-60.0), 0.2, 9),
+            ] {
+                let what = format!("turned {}, wall {tx}, floor {f}, hole {hole:?}, boss {boss}", o != Vec3::ZERO);
+                let solid =
+                    |plane: Plane, outer: Loop2, to: f64| crate::extrude(&plane, &[Region2 { outer, holes: vec![] }], 0.0, to).unwrap().remove(0);
+                let section = [[-20.0, -20.0], [f, -20.0], [f, 0.0], [0.0, 0.0], [tx, h], [-20.0, h]].map(|[u, v]| Vec2::new(u, v));
+                let mut body = solid(Plane { origin: o, x, y }, Loop2::polygon(&section), len);
+                let wide = if hole.is_some() && boss > 0.0 { q / 2.0 } else { q };
+                let mut pin = |from: f64, to: f64, radius: f64, op: crate::BoolOp| {
+                    let tool = solid(Plane { origin: at(mid, from, 20.0), x: n, y: x }, Loop2::circle(Vec2::new(0.0, 0.0), radius), to - from);
+                    body = crate::boolean(&body, &tool, op).unwrap().unwrap();
+                };
+                if boss > 0.0 {
+                    pin(-10.0, boss, q, crate::BoolOp::Union);
+                }
+                if let Some(from) = hole {
+                    pin(from, 2.5, wide, crate::BoolOp::Cut);
+                }
+                let w = [tx / tx.det_hypot(h), h / tx.det_hypot(h)];
+                let s = f * w[0] + (f * f * w[0] * w[0] - f * f + 2.0 * f * r * w[1]).sqrt();
+                let (cx, cy) = (s * w[0] + r * w[1], s * w[1] - r * w[0]);
+                let turn = 2.0 * ((f - s * w[0]).det_hypot(s * w[1]) / (2.0 * r)).det_asin();
+                let area = 0.5 * f * s * w[1] - 0.5 * r * r * (turn - turn.det_sin());
+                // what stands on a circle of `radius` in the floor, up to the round and to `most`
+                let column = |radius: f64, most: f64| -> f64 {
+                    let steps = 20_000_u32;
+                    (0..steps)
+                        .map(|i| {
+                            let a = std::f64::consts::PI * (f64::from(i) + 0.5) / f64::from(steps);
+                            let u = mid + radius * a.det_cos() - cx;
+                            let half = radius * a.det_sin();
+                            (cy - (r * r - u * u).sqrt()).min(most) * 2.0 * half * half * std::f64::consts::PI / f64::from(steps)
+                        })
+                        .sum()
+                };
+                // (a hole in a boss is out of the boss's top already)
+                let over_hole = if hole.is_some() { column(wide, f64::INFINITY) } else { 0.0 };
+                let over_boss = if boss > 0.0 { column(q, boss) - if hole.is_some() { column(wide, boss) } else { 0.0 } } else { 0.0 };
+                let want = len * area - over_hole - over_boss;
+                let before = crate::measure(&body).unwrap().volume;
+                let (made, _) = fillet_removing(&body, &[at(0.0, 0.0, 3.0)], r, FilletTurn::Mitre).unwrap_or_else(|e| panic!("{what}: {e}"));
+                let m = crate::measure(&made).unwrap();
+                let added = m.volume - before;
+                assert!((added - want).abs() < 1e-5 * want, "{what}: added {added} for {want}");
+                assert_eq!((m.shells, made.face_count()), (1, faces), "{what}");
+                assert!(crate::validity(&made).ok(), "{what}");
+            }
+        }
+    }
+
+    /// The foot of an upright wall over a floor that runs on into a rounded front edge, too short for
+    /// the round, with a hole where the round comes down on that edge (#39988: a floor of 5.91 with a
+    /// front edge rounded 3.02, 27.3 long, rounded 4.14, and a hole of 0.54 at 3.31 from the wall, over
+    /// the line between the flat floor and its rounded edge). The round's circle touches the wall and,
+    /// from outside, the edge's circle, whose centre is `g = f - e` out of the wall and `e` down: its
+    /// centre is `r` out and `sqrt((r + e)^2 - (r - g)^2) - e` up, and they touch `g + e (r - g) / (r + e)`
+    /// out. It adds what lies between the two up to there, less that over the holes. Each hole adds
+    /// its wall to the 9 faces of the part without one. It was built with a ledge, #39988's part 8.28
+    /// too large.
+    #[test]
+    fn a_round_over_a_short_floor_with_a_rounded_end_keeps_the_holes_across_that_end() {
+        use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
+        let (r, h, f, e, len) = (4.14_f64, 22.0_f64, 5.91_f64, 3.02_f64, 27.3_f64);
+        let across = |a: Vec3, b: Vec3| Vec3::new(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x);
+        let turned = (Vec3::new(130.0, -70.0, 40.0), Vec3::new(0.6, 0.8, 0.0), Vec3::new(-0.8 * 0.8, 0.6 * 0.8, 0.6));
+        let g = f - e;
+        let up = ((r + e) * (r + e) - (r - g) * (r - g)).sqrt() - e;
+        let touch = g + e * (r - g) / (r + e);
+        // the area under a circle of `radius` from its middle to `u` beside it
+        let under = |u: f64, radius: f64| 0.5 * (u * (radius * radius - u * u).sqrt() + radius * radius * (u / radius).det_asin());
+        let area = up * touch - (under(r, r) - under(r - touch, r)) + e * (touch - g) - under(touch - g, e);
+        let high = |u: f64| {
+            let floor = if u > g { (e * e - (u - g) * (u - g)).sqrt() - e } else { 0.0 };
+            if u < touch { up - (r * r - (r - u) * (r - u)).sqrt() - floor } else { 0.0 }
+        };
+        // what stands on a hole of radius `q`, `mid` out of the wall
+        let column = |mid: f64, q: f64| -> f64 {
+            let steps = 20_000_u32;
+            (0..steps)
+                .map(|i| {
+                    let a = std::f64::consts::PI * (f64::from(i) + 0.5) / f64::from(steps);
+                    let half = q * a.det_sin();
+                    high(mid + q * a.det_cos()) * 2.0 * half * half * std::f64::consts::PI / f64::from(steps)
+                })
+                .sum()
+        };
+        for (o, x, y) in [(Vec3::ZERO, Vec3::X, Vec3::Z), turned] {
+            let n = across(x, y);
+            let at = |u: f64, up: f64, along: f64| o + x * u + y * up + n * along;
+            // the holes: how far out of the wall, how far along it, and the radius
+            for holes in [
+                // over the line, as in the issue
+                &[(3.31, 13.65, 0.54)][..],
+                // in the rounded edge alone
+                &[(3.15, 13.65, 0.15)],
+                // over the line, and in the flat floor
+                &[(3.31, 18.0, 0.54), (1.4, 6.0, 0.4)],
+            ] {
+                let what = format!("turned {}, holes {holes:?}", o != Vec3::ZERO);
+                let solid =
+                    |plane: Plane, outer: Loop2, to: f64| crate::extrude(&plane, &[Region2 { outer, holes: vec![] }], 0.0, to).unwrap().remove(0);
+                let line = |a: [f64; 2], b: [f64; 2]| Seg2::Line { a: Vec2::new(a[0], a[1]), b: Vec2::new(b[0], b[1]) };
+                let quarter = std::f64::consts::FRAC_PI_2;
+                let section = Loop2 {
+                    segs: vec![
+                        line([-20.0, -20.0], [f, -20.0]),
+                        line([f, -20.0], [f, -e]),
+                        Seg2::Arc { center: Vec2::new(g, -e), radius: e, start: 0.0, sweep: quarter },
+                        line([g, 0.0], [0.0, 0.0]),
+                        line([0.0, 0.0], [0.0, h]),
+                        line([0.0, h], [-20.0, h]),
+                        line([-20.0, h], [-20.0, -20.0]),
+                    ],
+                };
+                let mut body = solid(Plane { origin: o, x, y }, section, len);
+                for &(mid, along, q) in holes {
+                    let tool = solid(Plane { origin: at(mid, -40.0, along), x: n, y: x }, Loop2::circle(Vec2::new(0.0, 0.0), q), 45.0);
+                    body = crate::boolean(&body, &tool, crate::BoolOp::Cut).unwrap().unwrap();
+                }
+                let want = len * area - holes.iter().map(|&(mid, _, q)| column(mid, q)).sum::<f64>();
+                let before = crate::measure(&body).unwrap().volume;
+                let (made, _) = fillet_removing(&body, &[at(0.0, 0.0, 1.0)], r, FilletTurn::Mitre).unwrap_or_else(|e| panic!("{what}: {e}"));
+                let m = crate::measure(&made).unwrap();
+                let added = m.volume - before;
+                assert!((added - want).abs() < 1e-6 * want, "{what}: added {added} for {want}");
+                assert_eq!((m.shells, made.face_count()), (1, 9 + holes.len()), "{what}");
+                assert!(crate::validity(&made).ok(), "{what}");
+            }
+        }
     }
 
     /// The boss's concave base edge on the rounded plate: rounded 5 (its contact line on the

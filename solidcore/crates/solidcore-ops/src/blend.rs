@@ -151,6 +151,7 @@ mod exact_round;
 mod fill_past_flat;
 mod fill_to_mitre;
 mod flared_mouths;
+mod over_bites;
 mod past_opening;
 mod past_voids;
 mod recess_rim;
@@ -163,13 +164,14 @@ mod sized_cut;
 mod strip_under_round;
 mod taken_whole;
 mod wall_carried_down;
-pub use band_features::{lost_beside, with_bores_unread, BandFeatureKind};
+pub use band_features::{lost_beside, with_bores_unread, with_features_kept, BandFeatureKind};
 pub use bore_cone::chamfer_size_estimate;
 pub use carry_on::{
     blend_over_holes, carry_on, carry_on_loop, fill_past_rim, Carried, CarryOnBool, CarryOnOps,
     Lids, OverHoles, PastTurn, StepCause, StepFailure,
 };
 pub use flared_mouths::{chamfer_reaches, flares_run_on, may_have_cones};
+pub use over_bites::{bites_ordered, blend_over_bites, Bites, OverBites, PrismOf};
 pub use past_voids::with_voids_kept;
 pub use resize::{
     remove_blends, resize_blend, NotABlendWhy, RemovedBlends, ResizeRefusal, Resized,
