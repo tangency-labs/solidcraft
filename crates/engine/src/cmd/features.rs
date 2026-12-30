@@ -1885,6 +1885,8 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     let section_face_order = matches!(kind, FeatureKind::FrameMember { .. });
     // ... and makes one wall of each smooth run of free-form section segments (#33294).
     let section_whole_sides = section_face_order;
+    // ... and keeps the same of two equal pieces whichever way its line is drawn (#44401).
+    let equal_piece_by_place = section_face_order;
     let continuous_pipe_seat = matches!(&kind, FeatureKind::FrameTrim { to, .. }
         if to.iter().filter(|t| matches!(t, solidcraft_doc::frame::TrimTarget::Member { side: None, .. })).nth(1).is_some());
     // A Tab and Slot made now keeps its plates' face history (#26957).
@@ -1899,6 +1901,7 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     if let Some(f) = s.doc_mut().feature_mut(id) {
         f.section_face_order = section_face_order;
         f.section_whole_sides = section_whole_sides;
+        f.equal_piece_by_place = equal_piece_by_place;
         f.continuous_pipe_seat = continuous_pipe_seat;
         f.sheet_walls = sheet_walls;
         f.plate_face_history = plate_face_history;

@@ -366,6 +366,7 @@ fn a_rebuilt_history_that_cannot_be_inserted_falls_back_to_solids() {
         name_kept_by: None,
         section_face_order: false,
         section_whole_sides: false,
+        equal_piece_by_place: false,
         sheet_walls: Vec::new(),
         continuous_pipe_seat: false,
         plate_face_history: false,

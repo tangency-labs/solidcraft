@@ -1537,6 +1537,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         name_kept_by,
         section_face_order,
         section_whole_sides,
+        equal_piece_by_place,
         continuous_pipe_seat,
         plate_face_history,
         network_face_history,
@@ -1586,6 +1587,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         && *name_kept_by == b.name_kept_by
         && *section_face_order == b.section_face_order
         && *section_whole_sides == b.section_whole_sides
+        && *equal_piece_by_place == b.equal_piece_by_place
         && *continuous_pipe_seat == b.continuous_pipe_seat
         && *plate_face_history == b.plate_face_history
         && *network_face_history == b.network_face_history

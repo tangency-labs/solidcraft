@@ -280,7 +280,7 @@ fn built(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &mut M
     // Only an Auto frame builds by Auto's rules; an Auto override elsewhere is the frame's own type (corner_ends).
     // The cut ends each member is built with ([`frame_ends`] gives the same), for the tools of tubes that overlap others.
     let (mut cut, dropped, ends) = if let Some(plan) = plan {
-        auto_members(&segments, &regions, (&placed, &unreversed), plan, (sketch_x, &drawn), (coped, Faces::of(f)), gap)?
+        auto_members(&segments, &regions, (&placed, &unreversed), plan, (sketch_x, &drawn), (coped, Faces::of(f)), (gap, f.equal_piece_by_place))?
     } else if corner.is_none() && corners.is_empty() {
         // A frame with no corners to finish is built exactly as it always was.
         (Vec::new(), Vec::new(), Vec::new())
@@ -290,7 +290,7 @@ fn built(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &mut M
         let ((ends, copes), fits) = corner_ends(&segments, &regions, &placed, (*corner, *flip, gap), overrides, tie, crossing.as_ref(), coped)?;
         let mut cut = cut_members(&segments, &regions, (&placed, &|_, _| None), &ends, copes, Faces::of(f))?;
         let mut dropped = vec![false; segments.len()];
-        fit_members(&segments, &regions, &placed, &ends, &fits, (&mut cut, &crossed, &mut dropped), (coped, gap))?;
+        fit_members(&segments, &regions, &placed, &ends, &fits, (&mut cut, &crossed, &mut dropped), (coped, gap, f.equal_piece_by_place))?;
         (cut, dropped, ends)
     };
     // Each member's body; `None` for a piece left wholly inside the tubes it is fitted to.
@@ -366,7 +366,7 @@ fn built(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &mut M
         (&middle, &|m, p| placed(m, p).to_world(centre), 2.0 * section_reach(&regions, centre)),
         (&extend, own_open, fitting_open.as_slice()),
         &crossed,
-        gap,
+        (gap, f.equal_piece_by_place),
     )?;
     let finished = finished_ends(segments.len(), &ends, &refitted);
     let mut split = if resolving {
@@ -2007,7 +2007,8 @@ fn auto_ends(
 /// [`frame_layout::plan`], over `segments` [`pieced`] by it. A piece of a line cut where tubes cross keeps what lies
 /// past the tubes it is fitted to ([`frame_multi_trim::fit_piece_end`], ruling C4): with nothing left it is dropped, as
 /// the second list says (`true`: no body). The third: each member's cut ends, as it was built with them. `coped`: the
-/// frame copes ([`copes`]); `faces`: how its tube faces are built and named ([`Faces`]); `gap`: its weld gap.
+/// frame copes ([`copes`]); `faces`: how its tube faces are built and named ([`Faces`]); `gap`: its weld gap;
+/// `by_place`: which of two equal pieces a fit keeps ([`frame_multi_trim::fit_end`]).
 pub(crate) fn auto_members(
     segments: &[(String, Vec3, Vec3)],
     regions: &[Region2],
@@ -2015,13 +2016,13 @@ pub(crate) fn auto_members(
     plan: Plan,
     tie: Tie,
     (coped, faces): (bool, Faces),
-    gap: f64,
+    (gap, by_place): (f64, bool),
 ) -> Result<AutoBuilt> {
     let crossed = cut_pieces(&plan);
     let mut dropped = vec![false; segments.len()];
     let ((ends, copes), fits) = auto_ends(segments, regions, placed, plan, tie, coped, gap)?;
     let mut out = cut_members(segments, regions, (placed, unreversed), &ends, copes, faces)?;
-    fit_members(segments, regions, placed, &ends, &fits, (&mut out, &crossed, &mut dropped), (coped, gap))?;
+    fit_members(segments, regions, placed, &ends, &fits, (&mut out, &crossed, &mut dropped), (coped, gap, by_place))?;
     Ok((out, dropped, ends))
 }
 
@@ -2042,7 +2043,7 @@ fn fit_members(
     ends: &[[Option<CutEnd>; 2]],
     fits: &[Fit],
     (out, crossed, dropped): (&mut [Option<Traced>], &[bool], &mut [bool]),
-    (coped, gap): (bool, f64),
+    (coped, gap, by_place): (bool, f64, bool),
 ) -> Result<()> {
     let no_member = |m: usize| DocError::Invalid(format!("no member {m}"));
     // Each member's tool for each gap, by the gap's bits, and for each Coped.
@@ -2095,7 +2096,7 @@ fn fit_members(
             let member = body.take().ok_or_else(|| (i, no_member(m)))?;
             let crossing = crossed.get(m) == Some(&true);
             let fit = || {
-                let fitted = frame_multi_trim::fit_corner_end(&member, end, toward, middle, &against, gap_of(f), id)?;
+                let fitted = frame_multi_trim::fit_corner_end(&member, end, toward, middle, &against, (gap_of(f), by_place), id)?;
                 // Only a piece cut where tubes cross may have nothing left.
                 if fitted.is_none() && !crossing { Err(frame_multi_trim::gone(id)) } else { Ok(fitted) }
             };
@@ -2321,7 +2322,8 @@ struct Own<'a> {
 /// (`crossed`, [`cut_pieces`]) is fitted as [`frame_multi_trim::fit_piece_end`] fits it, and has no body (`None` in `made`)
 /// when nothing of it is left. A free end is first built on by `extend` (an open section at an angle, or a closed one
 /// into an open member); a closed one (not `own_open`; `open`: which `earlier` tools are open sections) is fitted as drawn unless
-/// its end as drawn meets an open one and the end built on fits differently. The ends it cut (each (member, at_start)).
+/// its end as drawn meets an open one and the end built on fits differently. `fitting`: the weld gap and which
+/// of two equal pieces is kept ([`frame_multi_trim::fit_end`]). The ends it cut (each (member, at_start)).
 fn fit_to_earlier(
     made: &mut [Option<Traced>],
     segments: &[(String, Vec3, Vec3)],
@@ -2331,7 +2333,7 @@ fn fit_to_earlier(
     (middle, centre, room): (&(dyn Fn(usize) -> Vec3 + Sync), &(dyn Fn(usize, Vec3) -> Vec3 + Sync), f64),
     (extend, own_open, open): (&(dyn Fn(usize, bool, &Traced) -> Result<Traced> + Sync), bool, &[bool]),
     crossed: &[bool],
-    gap: f64,
+    fitting: (f64, bool),
 ) -> Result<Vec<(usize, bool)>> {
     let closed = (!own_open).then_some(open);
     let named = |role: &str, name: &str, body: &kernel::Body| {
@@ -2447,9 +2449,9 @@ fn fit_to_earlier(
             let against: Vec<&Traced> = against.iter().collect();
             let fit = |member: &Traced, against: &[&Traced]| -> Result<Option<Traced>> {
                 if crossed.get(m) == Some(&true) {
-                    frame_multi_trim::fit_piece_end(member, end, toward, middle(m), against, gap, id)
+                    frame_multi_trim::fit_piece_end(member, end, toward, middle(m), against, fitting, id)
                 } else {
-                    frame_multi_trim::fit_end(member, end, toward, middle(m), against, gap, id).map(Some)
+                    frame_multi_trim::fit_end(member, end, toward, middle(m), against, fitting, id).map(Some)
                 }
             };
             // A free end fitted to an earlier member reaches its far side first (an open section at an angle, or a

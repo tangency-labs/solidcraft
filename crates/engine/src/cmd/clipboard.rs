@@ -989,6 +989,7 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             // picked on the original's is found on the copy's.
             nf.section_face_order = f.section_face_order;
             nf.section_whole_sides = f.section_whole_sides;
+            nf.equal_piece_by_place = f.equal_piece_by_place;
             // It keeps the original's record of which piece keeps a body's name (a cut's, #29302, a
             // join's, #37253, a split's, #39553), or none if it has none, so its pieces are named as
             // the original's: a body pasted with it is made by the copy of its feature. A cut's

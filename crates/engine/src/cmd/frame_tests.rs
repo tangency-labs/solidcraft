@@ -2716,6 +2716,34 @@ fn a_later_tube_deeper_than_the_one_it_runs_through_keeps_both_its_ends() {
     assert!(overlap_all(&mut s) < 1e-3, "{made:?}");
 }
 
+/// #44401: a tube deeper than the one it ends at, on a line too short to leave it, is left in two equal pieces, one above
+/// that tube and one below. The upper one is kept whichever way the line is drawn; a member saved before keeps the piece
+/// rounding gave it, which the line's direction decided.
+#[test]
+fn of_two_equal_pieces_a_fitted_end_keeps_the_upper_one_whichever_way_its_line_runs() {
+    let square = |size: f64| json!({"kind": "rect_tube", "width": size, "height": size, "wall": 3, "outer_radius": 0});
+    for (points, before) in [([[0, 0], [20, 20]], [-30.0, -20.0]), ([[20, 20], [0, 0]], [20.0, 30.0])] {
+        let mut s = Session::default();
+        for (name, line) in [("F", [[0, 0], [400, 0]]), ("G", points)] {
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": name}));
+            run(&mut s, "sketch.line", json!({"points": line}));
+            run(&mut s, "sketch.finish", json!({}));
+        }
+        run(&mut s, "frame.member", json!({"sketch": "F", "profile": square(40.0), "corner": "auto"}));
+        let later = json!({"sketch": "G", "profile": square(60.0), "corner": "auto", "fit_ends": true});
+        let fid = run(&mut s, "frame.member", later)["feature"].as_u64().unwrap();
+        let heights = |s: &mut Session| feature_boxes(s, fid).values().map(|b| [b.0[2], b.1[2]]).collect::<Vec<_>>();
+        let is = |made: &[[f64; 2]], want: [f64; 2]| matches!(made, [z] if (z[0] - want[0]).abs() < 1e-3 && (z[1] - want[1]).abs() < 1e-3);
+        let made = heights(&mut s);
+        assert!(is(&made, [20.0, 30.0]), "{points:?}: {made:?}");
+        // As an older build saved it.
+        s.doc_mut().feature_mut(fid).unwrap().equal_piece_by_place = false;
+        s.refresh();
+        let made = heights(&mut s);
+        assert!(is(&made, before), "{points:?}, saved before: {made:?}");
+    }
+}
+
 /// A removed pair's id is never given again: not by an Edit Feature that names a lower
 /// `next_pair`, not by a new Frame Member that names ids, and `timeline.edit` can't lower it.
 #[test]
