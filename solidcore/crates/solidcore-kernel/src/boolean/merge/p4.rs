@@ -77,9 +77,12 @@ use crate::math::det;
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 
 use super::p1::{self, MergeOptions};
-use crate::boolean::wall_strips::{is_cylinder_wall, outside_sliver, strip_witness};
+use crate::boolean::band_pieces::{piece_region, Operand};
+use crate::boolean::wall_strips::{
+    is_cylinder_wall, outside_sliver, strip_witness, touching_strip,
+};
 use crate::error::boolean::{BooleanFailure, BooleanStage};
-use crate::error::{Failure, Result, SolidError};
+use crate::error::{ignored, Failure, Result, SolidError};
 use crate::geom::a_object::BooleanOperation;
 use crate::geom::attribute::{
     ids, Attribute, AttributeStore, Behavior, MergeRegionData, ObjectKey,
@@ -107,7 +110,11 @@ use crate::EntityRef;
 mod arena_pair;
 mod kernel_adapter;
 mod notification_keys;
+pub(crate) use kernel_adapter::MatedRegions;
 pub use kernel_adapter::{adopt_namespace_owners, entity_of_notification_key, notification_key};
+pub(crate) use kernel_adapter::{
+    adopt_namespace_owners_preserving, snapshot_caller_namespace_keys,
+};
 pub use kernel_adapter::{KernelManifoldIntersector, ManifoldKernelAdapter};
 pub use notification_keys::ManifoldNotificationKeys;
 
@@ -336,6 +343,10 @@ pub trait ManifoldIntersector {
     fn edge_mate(&self, edge: EdgeId) -> Option<EdgeId>;
     /// `GetOtherMate` for a primary face.
     fn face_mate(&self, face: FaceId) -> Option<FaceId>;
+    /// Primary-operand mate of an other-operand edge, if related.
+    fn other_edge_mate(&self, _edge: EdgeId) -> Option<EdgeId> {
+        None
+    }
     /// Primary-operand mate of an other-operand face, if related.
     fn other_face_mate(&self, _face: FaceId) -> Option<FaceId> {
         None
@@ -395,6 +406,11 @@ pub trait ManifoldIntersector {
     ) -> Result<Option<RegionId>> {
         let _ = required_void;
         self.find_region_of_other_face(k, primary, other, faceuse)
+    }
+    /// Not upstream (#42255): whether [`Self::find_region_of_other_face_with_void`] gave a face
+    /// another region than [`Self::find_region_of_other_face`] gives it.
+    fn placed_by_rule(&self) -> bool {
+        false
     }
     /// Record whether the intersection loop closed across common vertices so wrong-void
     /// region recovery does not override an open-loop face before its refusal runs (#23570).
@@ -552,14 +568,6 @@ fn linked<T>(value: Option<T>, stage: BooleanStage, why: &'static str) -> Result
 fn operand(slot: &mut Option<Brep>) -> Result<&mut Brep> {
     slot.as_mut()
         .ok_or_else(|| SolidError::boolean(OP, BooleanFailure::MergeWithoutOperands))
-}
-
-fn ignored<T>(result: Result<T>) -> Result<Option<T>> {
-    match result {
-        Ok(value) => Ok(Some(value)),
-        Err(error) if error.is_unported_or_cancelled() => Err(error),
-        Err(_) => Ok(None),
-    }
 }
 
 fn pairs<A>(a: &[A], b: &[A]) -> Result<()> {
@@ -1968,6 +1976,65 @@ fn classify_edge_faces(
         {
             continue;
         }
+        // Not upstream (#40612): the sector at an edge that stands off the other face's plane can
+        // put each of two faces that touch along a strip thinner than the intersection tolerance
+        // (`touching_strip`) on the wrong side of the other. It can also be right, where the
+        // planes cross, so such a pair is noted, and an operation that fails is done again with
+        // the two decided here together, as coincident (`ContactReadings::one_patch`).
+        if !source_marked
+            && matches!(
+                operation,
+                BooleanOperation::Union
+                    | BooleanOperation::Difference
+                    | BooleanOperation::Intersection
+            )
+        {
+            let pair = if reverse {
+                let mated = |e| intersector.other_edge_mate(e);
+                touching_strip(kernels.other(), other, source_face, primary, edge_id, mated)?
+                    .map(|(pf, same)| (pf, source_face, same))
+            } else {
+                let mated = |e| intersector.edge_mate(e);
+                touching_strip(
+                    kernels.primary,
+                    primary,
+                    source_face,
+                    other,
+                    other_edge,
+                    mated,
+                )?
+                .map(|(of, same)| (source_face, of, same))
+            };
+            let undecided = |&(pf, of, _): &(FaceId, FaceId, bool)| {
+                let (pf, of) = (Entity::Face(pf), Entity::Face(of));
+                !state.primary_marks.is_marked(kernels.primary, pf, marks.0)
+                    && !state.other_marks.is_marked(kernels.other(), of, marks.1)
+            };
+            let pair = pair
+                .filter(undecided)
+                .filter(|_| kernels.primary.contact_readings().takes_one_patch());
+            if let Some((pf, of, same_side)) = pair {
+                intersector.relate_faces(primary, pf, other, of)?;
+                state
+                    .primary_marks
+                    .mark(kernels.primary, Entity::Face(pf), marks.0);
+                state
+                    .other_marks
+                    .mark(kernels.other(), Entity::Face(of), marks.1);
+                match coincident_keep(operation, same_side, false, None) {
+                    Some(true) => {
+                        faces.keep.push(pf);
+                        faces.other_keep.push(of);
+                    }
+                    Some(false) => {
+                        faces.delete.push(pf);
+                        faces.other_delete.push(of);
+                    }
+                    None => {}
+                }
+                continue;
+            }
+        }
         // Not upstream (#18235): a strip of a wall crossing a parallel wall of the other
         // operand by a hair past the contact tolerance meets it at this edge at an angle
         // of about the strip's width over the radius, and the radial sector, stepped off the
@@ -1981,6 +2048,7 @@ fn classify_edge_faces(
                 other,
                 source_face,
                 primary,
+                [&state.other_edges, &state.edges],
             )?
         } else {
             strip_region(
@@ -1989,6 +2057,7 @@ fn classify_edge_faces(
                 primary,
                 source_face,
                 other,
+                [&state.edges, &state.other_edges],
             )?
         };
         if let Some(r) = strip {
@@ -2856,7 +2925,7 @@ fn leaving_nothing<T>(
 /// How far from the other operand's boundary a point has to lie to show that a piece was put on
 /// the wrong side of a cut whose intersection loop is closed. A sliver thinner than this, left on
 /// one side or the other, is within what a boolean's tolerances leave open, and is no fault.
-const LOST_PIECE_DEPTH: f64 = 5e-4;
+pub const LOST_PIECE_DEPTH: f64 = 5e-4;
 
 /// A class the clear edges of a face set refute ([`clear_edges_disagree`]).
 struct Refuted {
@@ -3307,20 +3376,33 @@ fn witness(
 /// the region of the point just inside that wall, read from the wall's face where the proof names
 /// it, else classified with the boundary solve. `None`
 /// where `f` is no such strip, or the point finds no region. A band between the two circles two
-/// coaxial surfaces of revolution cross in is read the same way (#29896, #34750).
+/// coaxial surfaces of revolution cross in is read the same way (#29896, #34750), and so is
+/// a piece of one, split by a wall's own seam circle or by the walls' seams ([`piece_region`],
+/// #31836); `common` is the common edges of `source` and of `opposite`.
 ///
 /// # Errors
 ///
-/// Those of [`strip_witness`]; a cancellation or an unported step of the classification.
+/// Those of [`strip_witness`] and [`piece_region`]; a cancellation or an unported step of the
+/// classification.
 fn strip_region(
     source_k: &Kernel,
     opposite_k: &Kernel,
     source: &Brep,
     f: FaceId,
     opposite: &mut Brep,
+    common: [&[EdgeId]; 2],
 ) -> Result<Option<RegionId>> {
     let Some(witness) = strip_witness(source_k, source, f, opposite)? else {
-        return Ok(None);
+        let [own, others] = common;
+        let source = Operand {
+            brep: source,
+            common: own,
+        };
+        let opposite = Operand {
+            brep: opposite,
+            common: others,
+        };
+        return piece_region(source_k, source, f, opposite);
     };
     if witness.region.is_some() {
         return Ok(witness.region);
@@ -3751,7 +3833,7 @@ fn classify_remaining(
 ) -> Result<[Vec<FaceId>; 2]> {
     let mut candidates: [Vec<FaceId>; 2] = Default::default();
     for (pending, reverse) in candidates.iter_mut().zip([false, true]) {
-        let (source, opposite, source_marks, source_k, opposite_k, mark) = if reverse {
+        let (source, opposite, source_marks, source_k, opposite_k, mark, common) = if reverse {
             (
                 &*other,
                 &mut *primary,
@@ -3759,6 +3841,7 @@ fn classify_remaining(
                 kernels.other(),
                 &*kernels.primary,
                 marks.1,
+                [&state.other_edges[..], &state.edges[..]],
             )
         } else {
             (
@@ -3768,6 +3851,7 @@ fn classify_remaining(
                 &*kernels.primary,
                 kernels.other(),
                 marks.0,
+                [&state.edges[..], &state.other_edges[..]],
             )
         };
         // The pass only reads `opposite`, so one query (and its cache) serves every face;
@@ -3821,7 +3905,7 @@ fn classify_remaining(
             // `opposite`'s boundary, which says nothing of its side; where its distance from
             // that wall is proved within the tolerance it takes the class of the material just
             // inside the wall (`strip_region`), before any edge point is tried.
-            let mut region = strip_region(source_k, opposite_k, source, f, opposite)?;
+            let mut region = strip_region(source_k, opposite_k, source, f, opposite, common)?;
             for &edge_id in &edges {
                 if region.is_some() {
                     break;
@@ -5071,6 +5155,120 @@ fn void_sided_cone(k: &mut Kernel, b: &mut Brep, f: FaceId) -> Result<bool> {
         && pc.object() == without.infinite_region().map(EntityRef::Region))
 }
 
+/// Not upstream (tangency-labs/solidcraft#41755): the solids of `b` that hold no material, each as
+/// its region and its faces: one face (the front) and faces folded back on it.
+/// Every edge of the front with another face is a fold onto a face that lies on the front's
+/// surface within a tenth of the smaller face tolerance ([`edge::folds_onto`]), and no edge of
+/// them meets another face. The two sides then cover the same part of that surface, so the solid
+/// is nowhere thicker than that: a rod's round end cut by a cylinder a billionth of a millimetre
+/// thinner stands out of it in such a lens, 3e-4 wide. The clean-up took the two sides for one
+/// face.
+///
+/// # Errors
+///
+/// Those of the topology walks, of the trial copy and of the fold test.
+fn hairline_solids(k: &Kernel, b: &Brep) -> Result<Vec<(RegionId, Vec<FaceId>)>> {
+    let mut solids = BTreeMap::new();
+    for r in bp::regions(b, None)? {
+        if Some(r) != b.infinite_region() && void(b, r)? == 0 {
+            solids.insert(r, BTreeSet::new());
+        }
+    }
+    // the faces of each solid; one with a face that has another solid, or itself, on its far
+    // side is no lens
+    let mut thick = BTreeSet::new();
+    for f in bp::faces(b, None)? {
+        let Some(fu) = face::faceuses(b, f)?.0 else {
+            continue;
+        };
+        let (r1, r2) = region_pair(b, fu)?;
+        match (solids.contains_key(&r1), solids.contains_key(&r2)) {
+            (true, true) => thick.extend([r1, r2]),
+            (true, false) => {
+                solids.entry(r1).or_default().insert(f);
+            }
+            (false, true) => {
+                solids.entry(r2).or_default().insert(f);
+            }
+            (false, false) => {}
+        }
+    }
+    let mut trial = None;
+    let mut found = Vec::new();
+    for (region, faces) in solids {
+        k.check_cancelled(OP)?;
+        if faces.len() < 2 || thick.contains(&region) {
+            continue;
+        }
+        let Some(folds) = front_and_folds(b, &faces)? else {
+            continue;
+        };
+        let mut thin = true;
+        for e in folds {
+            // Tried on a copy: the test expands the surfaces it compares, and the next edge of
+            // the same faces would be answered by the expanded one. A solid that fails is asked
+            // no more, so its copy serves the next solid.
+            let copy = match trial.as_mut() {
+                Some(copy) => copy,
+                None => trial.insert(b.clone_for_trial_keeping_definitions()?),
+            };
+            if ignored(edge::folds_onto(k, copy, e))? != Some(true) {
+                thin = false;
+                break;
+            }
+            trial = None;
+        }
+        if thin {
+            found.push((region, faces.into_iter().collect()));
+        }
+    }
+    Ok(found)
+}
+
+/// The edges that join one of `faces`, the whole boundary of a solid, to the others, where every
+/// other face has such an edge and each edge of the boundary has two faces, both among `faces`,
+/// or one on both its sides; `None` where no face is such a front.
+fn front_and_folds(b: &Brep, faces: &BTreeSet<FaceId>) -> Result<Option<Vec<EdgeId>>> {
+    // the edges of `f` with another face, and those faces; `None` where the boundary goes on
+    // past `faces` or meets itself along an edge
+    let around = |f: FaceId| -> Result<Option<(Vec<EdgeId>, BTreeSet<FaceId>)>> {
+        let (mut edges, mut beside) = (Vec::new(), BTreeSet::new());
+        for e in traverser::face_edges(b, f)? {
+            match edge::faces(b, e, None)?.as_slice() {
+                [_] => {}
+                [f0, f1] if faces.contains(f0) && faces.contains(f1) => {
+                    edges.push(e);
+                    beside.insert(if *f0 == f { *f1 } else { *f0 });
+                }
+                _ => return Ok(None),
+            }
+        }
+        Ok(Some((edges, beside)))
+    };
+    // the front is any face of them or one beside it
+    let Some(&any) = faces.first() else {
+        return Ok(None);
+    };
+    let Some((_, beside)) = around(any)? else {
+        return Ok(None);
+    };
+    for front in std::iter::once(any).chain(beside) {
+        let Some((edges, beside)) = around(front)? else {
+            return Ok(None);
+        };
+        if beside.len() + 1 != faces.len() {
+            continue;
+        }
+        for &f in &beside {
+            if around(f)?.is_none() {
+                return Ok(None);
+            }
+        }
+        return Ok(Some(edges));
+    }
+    Ok(None)
+}
+
 // true means imprint-only or imprint/classify: preserve normal topology and exit.
 fn editing_stages(
     kernels: &mut BooleanKernels<'_>,
@@ -5411,6 +5609,18 @@ fn editing_stages(
             intersector.delete_faces(kernels, primary, attributes, &sheets, Some(&keep_wires))?;
         }
     }
+    if solid_operands
+        && matches!(
+            operation,
+            BooleanOperation::Union | BooleanOperation::Difference | BooleanOperation::Intersection
+        )
+    {
+        for (region, faces) in hairline_solids(kernels.primary, primary)? {
+            // both sides are outside once the faces are gone, whichever region stays
+            primary.region_mut(region)?.set_is_void(1);
+            intersector.delete_faces(kernels, primary, attributes, &faces, Some(&keep_wires))?;
+        }
+    }
     if options.boolean_post_process
         && matches!(
             operation,
@@ -5425,9 +5635,14 @@ fn editing_stages(
     }
     for leak in &leaks {
         if !leak_stays_solid(primary, leak)? {
-            return Err(
-                Failure::new(OP, BooleanFailure::SolidLeaks { face: leak.face }).into_error(),
-            );
+            return Err(Failure::new(
+                OP,
+                BooleanFailure::SolidLeaks {
+                    face: leak.face,
+                    by_rule: intersector.placed_by_rule(),
+                },
+            )
+            .into_error());
         }
     }
     // With the loop closed the finished result is asked.

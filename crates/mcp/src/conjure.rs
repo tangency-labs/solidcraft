@@ -48,21 +48,26 @@ const ROUNDTRIP_BBOX_TOL_MM: f64 = 0.1;
 /// Default maximum STEP file size accepted by `finalize_part` (50 MB, matching CADGenBench's ceiling).
 pub(crate) const DEFAULT_MAX_STEP_BYTES: usize = 50_000_000;
 
-/// Per-session named checkpoint registry (`name -> (document_id, engine checkpoint id)`).
+/// Per-session named checkpoint registry (`(document_id, name) -> engine checkpoint id`): each
+/// design has its own names.
 #[derive(Clone, Debug, Default)]
 pub struct CheckpointStore {
-    inner: Arc<Mutex<BTreeMap<String, (Option<String>, u64)>>>,
+    inner: Arc<Mutex<BTreeMap<(Option<String>, String), u64>>>,
 }
 
 impl CheckpointStore {
     pub fn insert(&self, name: String, doc_id: Option<String>, id: u64) {
         if let Ok(mut map) = self.inner.lock() {
-            map.insert(name, (doc_id, id));
+            map.insert((doc_id, name), id);
         }
     }
 
-    pub fn get(&self, name: &str) -> Option<(Option<String>, u64)> {
-        self.inner.lock().ok().and_then(|map| map.get(name).cloned())
+    /// The checkpoint `name` of design `doc_id`, else one of that name from another design, with
+    /// the design it belongs to.
+    pub fn get(&self, name: &str, doc_id: Option<&str>) -> Option<(Option<String>, u64)> {
+        let map = self.inner.lock().ok()?;
+        let own = map.iter().find(|((d, n), _)| n == name && d.as_deref() == doc_id);
+        own.or_else(|| map.iter().find(|((_, n), _)| n == name)).map(|((d, _), id)| (d.clone(), *id))
     }
 
     pub fn list_for_doc(&self, doc_id: Option<&str>) -> Vec<(String, u64)> {
@@ -71,8 +76,8 @@ impl CheckpointStore {
             .ok()
             .map(|map| {
                 map.iter()
-                    .filter(|(_, (d, _))| d.as_deref() == doc_id || d.is_none() || doc_id.is_none())
-                    .map(|(k, (_, cid))| (k.clone(), *cid))
+                    .filter(|((d, _), _)| d.as_deref() == doc_id || d.is_none() || doc_id.is_none())
+                    .map(|((_, name), cid)| (name.clone(), *cid))
                     .collect()
             })
             .unwrap_or_default()
@@ -81,14 +86,14 @@ impl CheckpointStore {
     /// Drop any named checkpoint on `doc_id` with id >= `id` when a non-`keep` restore consumed them.
     pub fn prune_from(&self, doc_id: Option<&str>, id: u64) {
         if let Ok(mut map) = self.inner.lock() {
-            map.retain(|_, (d, cid)| d.as_deref() != doc_id || *cid < id);
+            map.retain(|(d, _), cid| d.as_deref() != doc_id || *cid < id);
         }
     }
 
     /// Remove a specific checkpoint id on `doc_id` if present.
     pub fn remove_id(&self, doc_id: Option<&str>, id: u64) {
         if let Ok(mut map) = self.inner.lock() {
-            map.retain(|_, (d, cid)| d.as_deref() != doc_id || *cid != id);
+            map.retain(|(d, _), cid| d.as_deref() != doc_id || *cid != id);
         }
     }
 }
@@ -797,7 +802,7 @@ pub(crate) fn restore_checkpoint_tool(b: &mut dyn Backend, a: &Map<String, Value
             (Some(_), Some(_)) => {
                 return solidcraft_mcp_server::text_result("restore_checkpoint: give either `name` or `checkpoint`, not both", true);
             }
-            (Some(name), None) => match store.get(name) {
+            (Some(name), None) => match store.get(name, doc_id.as_deref()) {
                 Some((saved_doc, id)) => {
                     if let (Some(saved), Some(curr)) = (saved_doc.as_deref(), doc_id.as_deref())
                         && saved != curr
