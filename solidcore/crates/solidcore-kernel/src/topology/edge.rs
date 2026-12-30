@@ -57,6 +57,11 @@
 //! - **UB-290** (unconditional, the fork's tangency-labs/smlib@8d0fbff): [`is_topological`]
 //!   refuses an edge with one face on both sides whose primary edge use and its radial
 //!   are in two loop uses, which `SmBrep::DeleteEdge` would merge into itself.
+//! - **A taken-in seam beside the seam** (not upstream, tangency-labs/solidcraft#40674).
+//!   [`is_topological_unless_on_seam`] keeps an edge whose trims run along a seam only where
+//!   its curve lies on that seam, for the edges of a face merged into a face on another
+//!   surface whose seam test finds a near miss: `IsTopological` reads the trims alone, which
+//!   are made on the seam for an edge within the tolerance of it.
 //! - **A plane on either side** (not upstream, tangency-labs/solidcore#3540).
 //!   `SmEdge::IsTopological` covers "within a much tighter tolerance" where a face is a plane,
 //!   "for cases where there are small polygons", but tests only the face of the edge's first
@@ -74,7 +79,10 @@
 //!   the tolerance beside the edge and cross again, the stepped reading is the side beyond that
 //!   crossing (`query::edge::radial_sector_classify_stepped`). It is the answer unless another of
 //!   the ten points shows the faces more than the tolerance apart on the side they leave the edge
-//!   on, which faces that only touch never are. Where a
+//!   on, which faces that only touch never are, and no such point gives the first answer. Faces
+//!   that cross in a hairpin leave the edge on one side all along it. A blend face follows its
+//!   edge only within the tolerance and weaves across the face beside it, so its points part on
+//!   either side in turn and tell nothing (solidcraft#39766). Where a
 //!   cylinder of radius 4.5 leaves a plane at 0.0061 degrees along its axis, the middle of their
 //!   crossing line can lie 0.013 mm from its other branch, the two within 2e-5 between them: read
 //!   there, the cylinder's outside wall was taken for the inside one, and an Intersect kept the
@@ -142,7 +150,7 @@
 
 pub mod edge_form;
 
-use crate::curve::curve::Curve;
+use crate::curve::curve::{Curve, CurveKind};
 use crate::error::topology::TopologyFailure;
 use crate::error::{ignore_status, EntityRef, Failure, Result, SolidError};
 use crate::geom::a_object;
@@ -151,7 +159,7 @@ use crate::geom::context::Context;
 use crate::geom::extent1d::{Extent1d, ExtentPointType};
 use crate::geom::extent2d::Extent2d;
 use crate::geom::object::{NotifyOperation, ObjectRef};
-use crate::geom::tol::{are_same_to_tol, scaled_zero2};
+use crate::geom::tol::{are_same_to_tol, scaled_zero2, seam_near_miss_floor};
 use crate::heal::gap::{EdgeEdgeGap, EdgeFaceGap, VertexEdgeGap};
 use crate::kernel::Kernel;
 use crate::math::det;
@@ -171,14 +179,15 @@ use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::edgeuse::p2 as eu2;
 use crate::topology::edgeuse::p3 as eu3;
 use crate::topology::face::p2 as face2;
+use crate::topology::face::p4 as face4;
 use crate::topology::proto_topology::p1::owning_topology;
 #[cfg(test)]
 use crate::topology::topology::Topology;
 use crate::topology::topology::{self as topo};
 use crate::topology::vertexuse as vu1;
 use crate::topology::{
-    Brep, Edge, EdgeId, EdgeuseId, FaceId, FaceuseId, LoopuseId, RegionId, ShellId, VertexId,
-    VertexuseId,
+    Brep, BrepEdit, Edge, EdgeId, EdgeuseId, FaceId, FaceuseId, LoopuseId, RegionId, ShellId,
+    VertexId, VertexuseId,
 };
 
 pub use crate::topology::edgeuse::p1::{
@@ -692,7 +701,17 @@ pub(crate) fn create_trimmed_nurbs_curve_in_interval(
     };
     let mut copy = Curve::from(base);
     let status = copy.trim(k, &mut ivl, TrimMode::Notify);
-    trimmed_nurbs_result(status, copy)
+    let trimmed = trimmed_nurbs_result(status, copy)?;
+    let (CurveKind::Line(line), Some(cut)) = (c.kind(), &trimmed) else {
+        return Ok(trimmed);
+    };
+    // Not upstream (tangency-labs/solidcraft#41741): a line's piece takes its ends from the line's
+    // own point and direction. The B-spline of an unbounded line ends `INFINITE_PARAMETER` lengths
+    // away on either side, and the piece cut out of that lies beside the line by the rounding of
+    // those far points: up to 4e-9 mm for an edge of 50 mm.
+    let mut line = line.clone();
+    line.trim(&cut.natural_interval(), TrimMode::Notify)?;
+    Ok(Some(Curve::from(line.base_with_nurb()?.into_owned())))
 }
 
 /// A failed trim has no curve; control errors leave before the copy is selected.
@@ -885,9 +904,11 @@ pub fn find_radial_sector_between(
     }
 
     // for 10 points along the edge until one classifies uniquely; (not upstream) an answer read
-    // past a crossing back is kept in `beyond`, and gives way only to one read where the faces
-    // have parted on the side they leave the edge on
-    let mut beyond = None;
+    // past a crossing back is kept in `beyond`, and gives way only to `parted`, one read where
+    // the faces have parted on the side they leave the edge on, and only if no such point gives
+    // the answer of `beyond`
+    let mut beyond: Option<RadialSector> = None;
+    let mut parted = None;
     for ii in 0u32..10 {
         let param = if ii == 0 { 0.5 } else { f64::from(ii) / 11.0 };
 
@@ -917,17 +938,25 @@ pub fn find_radial_sector_between(
             let Some(sector) = sector_of_class(b, e, eu, class)? else {
                 continue;
             };
-            if beyond.is_none() && side == SideRead::CrossedBack {
-                beyond = Some(sector);
-            } else if beyond.is_none() || side == SideRead::Parted {
-                return Ok(sector);
+            match beyond {
+                None if side == SideRead::CrossedBack => beyond = Some(sector),
+                None => return Ok(sector),
+                Some(kept) if side == SideRead::Parted => {
+                    if sector == kept {
+                        return Ok(kept);
+                    }
+                    parted = parted.or(Some(sector));
+                }
+                Some(_) => {}
             }
             break;
         }
     }
 
     // No valid answers found is a valid case.
-    beyond.ok_or_else(|| SolidError::topology(OP, TopologyFailure::NoRadialSectorBetween))
+    parted
+        .or(beyond)
+        .ok_or_else(|| SolidError::topology(OP, TopologyFailure::NoRadialSectorBetween))
 }
 
 /// The answer of [`find_radial_sector_between`] where the candidate `eu` of the edge `e`
@@ -998,11 +1027,11 @@ fn sector_at_edge(
         for &eu in cands {
             match radial_sector_classify_at_edge(
                 k,
-                b,
+                (&mut *b).into(),
                 e,
                 param,
                 eu,
-                other.as_deref_mut(),
+                other.as_deref_mut().map(BrepEdit::new),
                 classify_eu,
             ) {
                 Ok(Some(RadialSectorClass::Inside)) => {
@@ -1079,20 +1108,20 @@ pub fn lamina_side_at_edge(
 /// without a shell.
 pub fn find_radial_sector_at_edge(
     k: &Kernel,
-    b: &mut Brep,
+    mut b: BrepEdit<'_>,
     e: EdgeId,
-    mut other: Option<&mut Brep>,
+    mut other: Option<BrepEdit<'_>>,
     classify_eu: EdgeuseId,
     required_orientation: OrientType,
 ) -> Result<Option<EdgeuseId>> {
     let mut cands = Vec::new();
-    for eu in edgeuses(b, e, None, None)? {
-        eu1::shell(b, eu)?.ok_or_else(|| null("FindRadialSector: edge use without shell"))?;
-        if eu1::orientation(b, eu)? == required_orientation {
+    for eu in edgeuses(&b, e, None, None)? {
+        eu1::shell(&b, eu)?.ok_or_else(|| null("FindRadialSector: edge use without shell"))?;
+        if eu1::orientation(&b, eu)? == required_orientation {
             cands.push(eu);
         }
     }
-    if cands.is_empty() || (cands.len() == 1 && is_wire(b, e)?) {
+    if cands.is_empty() || (cands.len() == 1 && is_wire(&b, e)?) {
         return Ok(None);
     }
     // unlike `sector_at_edge`, which stops at the first edge use that reads `Inside`, every
@@ -1105,11 +1134,11 @@ pub fn find_radial_sector_at_edge(
         for &eu in &cands {
             match radial_sector_classify_at_edge(
                 k,
-                b,
+                b.reborrow(),
                 e,
                 param,
                 eu,
-                other.as_deref_mut(),
+                other.as_mut().map(BrepEdit::reborrow),
                 classify_eu,
             ) {
                 Ok(Some(RadialSectorClass::Inside)) => inside.push(eu),
@@ -2151,7 +2180,13 @@ pub fn is_topological(
     e: EdgeId,
     approx_tol_3d_gain: f64,
 ) -> Result<Topological> {
-    is_topological_with(k, b, e, CoverTolerance::Gain(approx_tol_3d_gain))
+    is_topological_with(
+        k,
+        b,
+        e,
+        CoverTolerance::Gain(approx_tol_3d_gain),
+        AlongSeam::Trims,
+    )
 }
 
 /// Not upstream (#15418): [`is_topological`] where two faces on different surfaces merge only
@@ -2167,7 +2202,131 @@ pub fn is_topological(
 ///
 /// Those of [`is_topological`].
 pub fn is_topological_without_growth(k: &Kernel, b: &mut Brep, e: EdgeId) -> Result<Topological> {
-    is_topological_with(k, b, e, CoverTolerance::NoGrowth)
+    is_topological_with(k, b, e, CoverTolerance::NoGrowth, AlongSeam::Trims)
+}
+
+/// Not upstream (tangency-labs/solidcraft#40674): [`is_topological_without_growth`] for an
+/// edge of a face that has given up its surface to the face it was merged into, where the
+/// merged face's seam test finds a near miss (`SmFace::Test #36`, "Face Near missing Seam":
+/// `has_near_misses`, which the caller asks). A seam edge of that face is a seam of the merged
+/// face only where it lies on the kept surface's seam; elsewhere it is an operand edge left
+/// inside the face (a slit) like any other, to be removed, and the seam completed in its
+/// place. `IsTopological` cannot tell the two apart: it finds an edge "along a seam" from its
+/// UV trims alone, and the trims of an edge within the tolerance of a seam are made on the
+/// seam. So here the edge's curve says: it is kept where its two ends and points along it
+/// are on a seam ([`curve_lies_on_seam`]), whatever its trims, by the floor that test
+/// holds a vertex to (`seam_near_miss_floor`, which grows with the distance from the origin).
+/// Both read that distance where the body lies in the model while a boolean has it moved
+/// about the origin (`Kernel::size_in_model`); the offset construction moves its bodies
+/// itself and both read it at the moved place there. The caller asks only where the seam
+/// test of its merge reports a near miss, so an edge that test passes is not looked at
+/// here. Two cylinders of one radius stacked with their axes 1e-7 apart are one cylinder (the
+/// cover of #15418); the upper one's seam was kept as the merged face's, 1e-7 beside its
+/// seam, and the seam test refused the union.
+///
+/// # Errors
+///
+/// Those of [`is_topological`] and of the edge's evaluation.
+pub fn is_topological_unless_on_seam(k: &Kernel, b: &mut Brep, e: EdgeId) -> Result<Topological> {
+    is_topological_with(k, b, e, CoverTolerance::NoGrowth, AlongSeam::Curve)
+}
+
+/// Which edges the seam test of [`is_topological_with`] (its cheap test 4) keeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AlongSeam {
+    /// Upstream's: an edge whose UV trims run along a seam.
+    Trims,
+    /// [`is_topological_unless_on_seam`]: an edge whose curve lies on a seam, whatever its
+    /// trims.
+    Curve,
+}
+
+/// Not upstream (tangency-labs/solidcraft#40674): whether the edge of `eu` lies on a seam of
+/// `surface`: each end of its curve and each point of it at the normalised parameters
+/// `samples` drops onto a seam of the surface
+/// and lies beside it by less than the near miss the face's seam test holds a vertex there to
+/// (`has_near_misses`): `seam_near_miss_floor` at the point's size in the model, bounded by
+/// the vertex's own tolerance at an end and by `vertex_tol`, the larger of the two, between
+/// them. An end is read on the curve, not at its vertex, which can stand beside the seam by up
+/// to its tolerance where the curve runs on it: that edge is the seam, and removed it left the
+/// rest of the seam open (a 0.0015 mm piece of a torus's seam, its vertex 3e-5 off its end).
+/// The ends are read besides the samples, each at its own size: an edge leaning away from the
+/// seam is farthest off it at one end, and on a long edge the floor at the end nearer the
+/// origin is the smaller one. Beside the seam is
+/// across it within the surface: the part of the point's distance from its drop that is not
+/// along the surface's normal there. A point off the surface along that normal is on the seam
+/// still (the edge then has a gap to the face, which its tolerance covers, and no sliver
+/// beside the seam). The drop alone does not say: on the domain's far side of the seam it
+/// ends on the seam, not at the point's foot a hair inside the other end of the period. A
+/// point that cannot be evaluated, or whose drop, surface point or normal there fails, proves
+/// nothing and counts as on the seam, so the edge stays, as upstream; an unported callee and
+/// a cancellation propagate.
+fn curve_lies_on_seam(
+    k: &Kernel,
+    b: &mut Brep,
+    eu: EdgeuseId,
+    surface: &Surface,
+    samples: &[f64],
+) -> Result<bool> {
+    use crate::surface::surface::p4::NoObject;
+    use crate::surface::surface::p5::DropPointOptions;
+    let domain = surface.natural_uv_domain_with_nurb(k)?;
+    // (the parameter runs along `eu`, from its own vertex to its mate's)
+    let mut places = Vec::new();
+    let mut vertex_tol: f64 = 0.0;
+    for (t, end) in [(0.0, eu), (1.0, mate_deref(b, eu)?)] {
+        if let Some(v) = eu_vertex(b, end)? {
+            let tolerance = crate::topology::vertex::tolerance(b, v)?;
+            vertex_tol = vertex_tol.max(tolerance);
+            places.push((t, tolerance));
+        }
+    }
+    places.extend(samples.iter().map(|&t| (t, vertex_tol)));
+    for (t, tolerance) in places {
+        let point = eu3::normalized_evaluate(k, b, eu, t, false, false, true).map(|at| at.point);
+        let beside = point.and_then(|point| -> Result<Option<(bool, Vec3, f64)>> {
+            let near_miss = seam_near_miss_floor(k.size_in_model(point), || Ok(tolerance))?;
+            let dropped =
+                surface.drop_point::<NoObject>(k, point, &domain, &DropPointOptions::default())?;
+            if !dropped.success {
+                return Ok(None);
+            }
+            let uv = dropped.result_uv;
+            let on_seam = surface.is_on_seam(k, uv, Some(near_miss))?.on_seam;
+            let off = point - surface.evaluate_point(k, uv)?;
+            let normal = surface.evaluate_normal(k, uv, Side::Right, Side::Right)?;
+            Ok(Some((on_seam, off - normal * off.dot(normal), near_miss)))
+        });
+        let (on_seam, across, near_miss) = match beside {
+            Ok(Some(found)) => found,
+            Ok(None) => continue,
+            Err(err) => {
+                failed(err)?;
+                continue;
+            }
+        };
+        if !on_seam {
+            return Ok(false);
+        }
+        // Written to keep: a NaN distance proves nothing.
+        if across.length() >= near_miss {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Not upstream (tangency-labs/solidcraft#41755): whether the two faces of this manifold edge
+/// fold back on each other at it, both running off to the same side of the edge, and lie on one
+/// surface as [`is_topological_without_growth`] asks of two faces side by side: the two sides of
+/// a sliver no thicker than a tenth of the smaller face tolerance. As that test, it may expand
+/// the covering face's surface in place: ask on a trial copy.
+///
+/// # Errors
+///
+/// Those of [`is_topological`] and of the binormals.
+pub fn folds_onto(k: &Kernel, b: &mut Brep, e: EdgeId) -> Result<bool> {
+    Ok(is_topological_with(k, b, e, CoverTolerance::Folded, AlongSeam::Trims)?.is_topological)
 }
 
 /// How [`is_topological_with`] sizes its cover tolerance from half the smaller face tolerance.
@@ -2179,6 +2338,8 @@ enum CoverTolerance {
     /// [`is_topological_without_growth`]: a tenth of the smaller face tolerance (gain 0.2), and
     /// for a plane upstream's gain of 10 over 10000.
     NoGrowth,
+    /// [`folds_onto`]: as [`Self::NoGrowth`], for two faces folded back on each other.
+    Folded,
 }
 
 impl CoverTolerance {
@@ -2187,7 +2348,7 @@ impl CoverTolerance {
     fn approx(self, half_min: f64) -> f64 {
         match self {
             Self::Gain(g) => g * half_min,
-            Self::NoGrowth => 0.2 * half_min,
+            Self::NoGrowth | Self::Folded => 0.2 * half_min,
         }
     }
 
@@ -2195,7 +2356,7 @@ impl CoverTolerance {
     fn plane(self, half_min: f64) -> f64 {
         match self {
             Self::Gain(g) => g * half_min / 10000.0,
-            Self::NoGrowth => 10.0 * half_min / 10000.0,
+            Self::NoGrowth | Self::Folded => 10.0 * half_min / 10000.0,
         }
     }
 }
@@ -2205,6 +2366,7 @@ fn is_topological_with(
     b: &mut Brep,
     e: EdgeId,
     gain: CoverTolerance,
+    along_seam: AlongSeam,
 ) -> Result<Topological> {
     let mut out = Topological {
         is_topological: false,
@@ -2327,7 +2489,25 @@ fn is_topological_with(
         }
     }
 
+    // Not upstream (tangency-labs/solidcraft#41755): two faces that fold back on each other at
+    // the edge are the two sides of a sliver. Merged, they are the one face less the other: right
+    // for a narrow tongue lying on a larger face, but two that cover each other have nothing
+    // left of their boundary, and a hairline crescent of a ball became the whole ball.
+    let folded = match gain {
+        CoverTolerance::Gain(_) => false,
+        CoverTolerance::Folded => folds_back(k, b, e, [eu_a, eu_c])?,
+        CoverTolerance::NoGrowth => {
+            !same_surf
+                && only_meet_each_other(b, [face1, face2_])?
+                && folds_back(k, b, e, [eu_a, eu_c])?
+        }
+    };
+    if folded != matches!(gain, CoverTolerance::Folded) || (folded && same_surf) {
+        return Ok(out);
+    }
+
     // Cheap test 4 - eliminate candidate edges running along seams
+    // (not asked of a fold: nothing is merged across it, so a seam there is no hindrance)
     let mut closed_u = [false; 2];
     let mut closed_v = [false; 2];
     for i in 0..2 {
@@ -2342,7 +2522,22 @@ fn is_topological_with(
         }
     }
 
-    if closed_u.iter().chain(closed_v.iter()).any(|&c| c) {
+    if along_seam == AlongSeam::Curve {
+        // (#40674: the edge's curve says whether it runs along a seam, not its trims)
+        for ii in 0..2usize {
+            if ii == 1 && same_surf {
+                continue;
+            }
+            let closed = closed_u.get(ii).copied().unwrap_or(false)
+                || closed_v.get(ii).copied().unwrap_or(false);
+            if let (true, Some(&eu), Some(surface)) = (closed, [eu_a, eu_c].get(ii), surfs.get(ii))
+            {
+                if curve_lies_on_seam(k, b, eu, surface, &samples)? {
+                    return Ok(out);
+                }
+            }
+        }
+    } else if !folded && closed_u.iter().chain(closed_v.iter()).any(|&c| c) {
         for ii in 0..2usize {
             // skip testing the same surface twice
             if ii == 1 && same_surf {
@@ -2439,7 +2634,7 @@ fn is_topological_with(
         let refit = k
             .caches
             .refit_raising_trims
-            .replace(matches!(gain, CoverTolerance::NoGrowth));
+            .replace(!matches!(gain, CoverTolerance::Gain(_)));
         // the faces whose sweep was a whole turn before the cover (`whole_turn_seam`)
         let whole_before = [face1, face2_].map(|f| {
             b.face(f)
@@ -2474,6 +2669,46 @@ fn is_topological_with(
 
     out.is_topological = true;
     Ok(out)
+}
+
+/// Whether every edge of these two faces lies between them, or has one of them on both its sides:
+/// merged into one face, they keep no boundary.
+///
+/// # Errors
+///
+/// Those of the topology walks.
+fn only_meet_each_other(b: &Brep, pair: [FaceId; 2]) -> Result<bool> {
+    for f in pair {
+        for e in face4::edges(b, f, None, false, None)? {
+            if faces(b, e, None)?.iter().any(|g| !pair.contains(g)) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Whether the faces of the two edge uses of `e` run off to the same side of it at its middle:
+/// their binormals, each pointing into its face, lie within a quarter turn. `false` where one
+/// cannot be read.
+///
+/// # Errors
+///
+/// Those of the edge, and cancellations and unported callees of the binormals.
+fn folds_back(k: &Kernel, b: &mut Brep, e: EdgeId, uses: [EdgeuseId; 2]) -> Result<bool> {
+    let at = b.edge(e)?.interval.mid();
+    let mut into = [Vec3::new(0.0, 0.0, 0.0); 2];
+    for (into, eu) in into.iter_mut().zip(uses) {
+        match eu3::evaluate_binormal(k, b, eu, at, false, &eu3::BinormalOptions::default()) {
+            Ok(read) => *into = read.binormal,
+            Err(err) => {
+                failed(err)?;
+                return Ok(false);
+            }
+        }
+    }
+    let [first, second] = into;
+    Ok(first.dot(second) > 0.0)
 }
 
 /// Not upstream (#23441): where the cover makes the kept face's sweep a whole turn (two faces
@@ -3329,7 +3564,7 @@ fn set_curve_with_identity(
 
     // update the value
     b.edge_mut(e)?.curve = new_curve;
-    b.geometry_owner_keys.insert(EntityRef::Edge(e), this);
+    b.set_geometry_owner_key(EntityRef::Edge(e), Some(this));
 
     // side effect: Add to spatial cache.
     if options.call_notify && has_brep {
@@ -3525,7 +3760,7 @@ fn blend_edgeuse_unless(
         // `SE`: a failing step-off keeps what it wrote into the same locals
         for (eu, ev) in [(cur0, &mut ev0), (cur1, &mut ev1)] {
             shell_step_off_status(eu2::evaluate_binormal_step_off_into(
-                k, b, eu, test_param, step_off, &opts, ev,
+                k, &mut *b, eu, test_param, step_off, &opts, ev,
             ))?;
         }
         let (pnt, fu_normal) = (ev0.point, ev0.face_normal);
@@ -3638,6 +3873,82 @@ pub mod notification_test_support {
 mod tests {
 
     use super::*;
+
+    /// #40977: the sector two blocks meet in along an edge is read without writing to either, so
+    /// a check that lends them copy on write copies neither. Where a UV trim curve is missing the
+    /// reading builds it: that block alone is saved first and put back as it came, and the
+    /// sector is the same one.
+    #[test]
+    fn a_sector_read_saves_a_body_only_where_it_builds_a_trim_curve() {
+        let mut k = Kernel::default();
+        let mut block = |at: f64| {
+            let mut b = crate::primitive::api_primitives::create_box(
+                &mut k,
+                Vec3::new(at, at, 0.0),
+                2.0,
+                2.0,
+                2.0,
+            )
+            .unwrap();
+            let faces: Vec<FaceId> = b.faces().iter().map(|(f, _)| f).collect();
+            for f in faces {
+                crate::topology::trimming_tools::create_uv_trim_curves(&k, &mut b, f).unwrap();
+            }
+            b
+        };
+        let (mut one, mut two) = (block(0.0), block(2.0));
+        // the edge both have at x = y = 2
+        let shared = |b: &Brep| {
+            b.edges()
+                .iter()
+                .find(|(_, e)| {
+                    let c = e.curve.as_ref().unwrap();
+                    [e.interval.min(), e.interval.max()].iter().all(|&t| {
+                        let p = c.evaluate_point(&k, t).unwrap();
+                        (p.x - 2.0).abs() < 1e-12 && (p.y - 2.0).abs() < 1e-12
+                    })
+                })
+                .unwrap()
+                .0
+        };
+        let (e, of) = (shared(&one), shared(&two));
+        let wall = edgeuses(&two, of, None, None).unwrap()[0];
+        let value = |b: &Brep| format!("{:?}", b.snapshot().unwrap());
+        // the sector, and whether each block was written to
+        let read = |one: &mut Brep, two: &mut Brep| {
+            one.with_rollback_on_write(
+                |mut one| {
+                    two.with_rollback_on_write(
+                        |mut two| {
+                            let sector = find_radial_sector_at_edge(
+                                &k,
+                                one.reborrow(),
+                                e,
+                                Some(two.reborrow()),
+                                wall,
+                                OrientType::Same,
+                            )?;
+                            Ok((sector, one.wrote(), two.wrote()))
+                        },
+                        |_| false,
+                    )
+                },
+                |_| false,
+            )
+            .unwrap()
+        };
+        let (sector, wrote_one, wrote_two) = read(&mut one, &mut two);
+        assert!(sector.is_some());
+        assert_eq!((wrote_one, wrote_two), (false, false));
+
+        let faces: Vec<FaceId> = two.faces().iter().map(|(f, _)| f).collect();
+        for f in faces {
+            crate::topology::face::p1::remove_uv_trim_curves(&mut two, f).unwrap();
+        }
+        let before = (value(&one), value(&two));
+        assert_eq!(read(&mut one, &mut two), (sector, false, true));
+        assert_eq!((value(&one), value(&two)), before);
+    }
 
     #[test]
     fn cancellation_status_trimmed_curve_handler_preserves_control_errors() {
@@ -4283,5 +4594,31 @@ mod tests {
         let q1 = Point3::new(8.5, 2.0, 3.0);
         assert!(sub.evaluate_point(&k, sub_ivl.min()).unwrap().distance(q0) < 1e-12);
         assert!(sub.evaluate_point(&k, sub_ivl.max()).unwrap().distance(q1) < 1e-12);
+    }
+
+    /// tangency-labs/solidcraft#41741: the trimmed copy of an edge on an unbounded line, as every
+    /// line read from a record is, ends where the line does. Cut out of the far-reaching line's
+    /// B-spline it lay 1.8e-9 off here. Its ends are a point plus at most 40 along a unit vector: a
+    /// few roundings of numbers under 64, each within 2^-48.
+    #[test]
+    fn a_trimmed_copy_of_an_unbounded_line_lies_on_it() {
+        use crate::curve::line::Line;
+
+        let k = Kernel::default();
+        let (sin, cos) = (det::sin(37.0 * PI / 180.0), det::cos(37.0 * PI / 180.0));
+        let from = Point3::new(30.0 * cos, -30.0 * sin, -30.0);
+        let to = Point3::new(60.0 * cos, -60.0 * sin, -30.0);
+        let (mut b, e, _, _) = wire();
+        b.edge_mut(e).unwrap().curve = Some(C::from(Line::create_canonical(from, to - from)));
+        for (lo, hi) in [(0.0, 1.0), (0.25, 0.75), (-0.25, 1.0)] {
+            b.edge_mut(e).unwrap().interval = Extent1d::from_min_max(lo, hi);
+            let cut = create_trimmed_nurbs_curve(&k, &b, e).unwrap().unwrap();
+            let over = cut.natural_interval();
+            for (t, at) in [(over.min(), lo), (over.max(), hi)] {
+                let off = cut.evaluate_point(&k, t).unwrap();
+                let off = off.distance(from + (to - from) * at);
+                assert!(off < 1e-13, "{lo} to {hi}: {off} off at {at}");
+            }
+        }
     }
 }

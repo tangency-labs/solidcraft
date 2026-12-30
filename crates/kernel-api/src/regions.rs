@@ -71,8 +71,10 @@ pub struct ParallelFaces {
 /// bound the kernel proves on its measuring of the region as [`Regions::plane_section_regions`]
 /// reads it. A section curve within the tolerance of a line is read as that line, and what that
 /// moves is in no bound.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SectionRegion {
+    /// The region itself, in the plane's coordinates.
+    pub region: Region2,
     /// Its area, its holes taken away (mm²).
     pub area: f64,
     /// The bound on [`SectionRegion::area`].
@@ -126,6 +128,18 @@ pub trait Regions: Backend {
     /// to end within `tolerance` and holes placed. An error for a mesh body, a section that is not
     /// read exactly, does not close or whose loops' places are not decided.
     fn plane_section_regions(&self, body: &Self::Form, plane: &Plane, tolerance: f64) -> Result<Vec<Region2>, Self::Error>;
+
+    /// [`Regions::plane_section_regions`], kept to what every one of `half_spaces` keeps: each is a
+    /// point of its own plane and that plane's normal, which points away from what is kept. A
+    /// half-space whose plane is `plane` keeps the whole section. Errors as there, and for a
+    /// half-space whose point is not finite or whose normal has no direction.
+    fn plane_section_regions_within(
+        &self,
+        body: &Self::Form,
+        plane: &Plane,
+        half_spaces: &[(Vec3, Vec3)],
+        tolerance: f64,
+    ) -> Result<Vec<Region2>, Self::Error>;
 
     /// `body`'s faces seen along `plane`'s normal: every planar face parallel to the plane read
     /// exactly as regions in the plane's coordinates, with its level along the normal and whether
