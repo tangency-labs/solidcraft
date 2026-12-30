@@ -1,0 +1,42 @@
+{
+  "en": {
+    "appearance.library_apply_tip": "Double-click to apply",
+    "appearance.library_select_first": "Select bodies or faces first, then double-click the look."
+  },
+  "ar": {
+    "appearance.library_apply_tip": "انقر نقرًا مزدوجًا للتطبيق",
+    "appearance.library_select_first": "حدّد أجسامًا أو أوجهًا أولًا، ثم انقر المظهر نقرًا مزدوجًا."
+  },
+  "de": {
+    "appearance.library_apply_tip": "Doppelklick zum Anwenden",
+    "appearance.library_select_first": "Wähle zuerst Körper oder Flächen und doppelklicke dann auf das Erscheinungsbild."
+  },
+  "es": {
+    "appearance.library_apply_tip": "Doble clic para aplicar",
+    "appearance.library_select_first": "Selecciona primero cuerpos o caras y luego haz doble clic en la apariencia."
+  },
+  "fr": {
+    "appearance.library_apply_tip": "Double-cliquez pour appliquer",
+    "appearance.library_select_first": "Sélectionnez d’abord des corps ou des faces, puis double-cliquez sur l’apparence."
+  },
+  "he": {
+    "appearance.library_apply_tip": "לחצו לחיצה כפולה להחלה",
+    "appearance.library_select_first": "בחרו תחילה גופים או פאות, ואז לחצו לחיצה כפולה על המראה."
+  },
+  "ja": {
+    "appearance.library_apply_tip": "ダブルクリックで適用",
+    "appearance.library_select_first": "先にボディまたは面を選択してから、外観をダブルクリックしてください。"
+  },
+  "ko": {
+    "appearance.library_apply_tip": "두 번 클릭하여 적용",
+    "appearance.library_select_first": "먼저 바디나 면을 선택한 다음 외관을 두 번 클릭하세요."
+  },
+  "vi": {
+    "appearance.library_apply_tip": "Nhấp đúp để áp dụng",
+    "appearance.library_select_first": "Hãy chọn vật thể hoặc mặt trước, rồi nhấp đúp vào kiểu bề ngoài."
+  },
+  "zh": {
+    "appearance.library_apply_tip": "双击即可应用",
+    "appearance.library_select_first": "请先选择实体或面，然后双击该外观。"
+  }
+}

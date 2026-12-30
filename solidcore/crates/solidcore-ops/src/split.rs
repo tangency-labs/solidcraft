@@ -16,7 +16,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use solidcore::boolean::api_brep::boolean_with_options;
+use solidcore::boolean::api_brep::{boolean_with_options, glue_touching_edges};
 use solidcore::boolean::merge::MergeOptions;
 use solidcore::geom::a_object::BooleanOperation;
 use solidcore::geom::extent2d::Extent2d;
@@ -398,7 +398,7 @@ struct Sliced {
 /// A copy of `body` sliced by `sheet` (the slice reads the side from the surfaces, not the
 /// faces' uses). `None` when nothing is left.
 fn slice(k: &mut Kernel, body: &Body, sheet: Brep) -> solidcore::Result<Result<Option<Sliced>>> {
-    let (a, own, copies) = {
+    let (mut a, own, copies) = {
         let g = body.lock();
         let own = brep_p1::faces(&g, None)?;
         let (a, map) = brep_copy_mapped(k, &g)?;
@@ -410,6 +410,9 @@ fn slice(k: &mut Kernel, body: &Body, sheet: Brep) -> solidcore::Result<Result<O
         };
         (a, own, copies)
     };
+    // a line the body touches itself along is one edge, not a copy for each pair of its faces: the
+    // sheet can part the solid there (#41061)
+    glue_touching_edges(k, &mut a)?;
     let (shells, solids) = (joined_faces(&a)?, solid_faces(&a)?);
     let options = MergeOptions::new(false, false, false, false, false);
     let part = match boolean_with_options(k, a, sheet, BooleanOperation::Slice, options) {

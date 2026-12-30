@@ -345,7 +345,7 @@ static CABLES: std::sync::Mutex<crate::end_plate::Recent<CableKey, (kernel::Body
 const SAME_PLACE: f64 = 1e-9;
 
 /// What a cable's body is made from, in the frame of its first anchor's part: the route's own
-/// numbers exactly, and its anchors where they sit in that frame. With the kernel's rigor and
+/// numbers exactly, and its anchors where they sit in that frame. With the kernel, its rigor and
 /// healing, as the end plates key theirs, and in tests the thread.
 struct CableKey {
     bits: Vec<u64>,
@@ -353,6 +353,7 @@ struct CableKey {
     local: Vec<(Vec3, Option<Vec3>)>,
     /// Where the frame is now: not compared, it says where to move the cable to.
     frame: Rigid3,
+    made_by: crate::kernel_stamp::KernelKey,
     rigor: kernel::rigor::Rigor,
     heals: bool,
     #[cfg(test)]
@@ -378,6 +379,7 @@ impl CableKey {
             bits,
             local,
             frame,
+            made_by: crate::kernel_stamp::KernelKey::here(),
             rigor: kernel::rigor::rigor(),
             heals: kernel::heals_tolerance_defects(),
             #[cfg(test)]
@@ -392,6 +394,7 @@ impl CableKey {
             return false;
         }
         self.bits == other.bits
+            && self.made_by == other.made_by
             && self.rigor == other.rigor
             && self.heals == other.heals
             && self.local.len() == other.local.len()
@@ -528,6 +531,8 @@ mod tests {
         let body = |f: Rigid3| swept_cable_body(1.5, &solved(&route, &placed(f), &lengths, None, Some(f)).unwrap()).unwrap();
         let key = |f: Rigid3, at: &[(Vec3, Option<Vec3>)]| CableKey::of(&route, 1.5, None, at, f);
         assert!(key(home, &placed(home)).matches(&key(turn, &placed(turn))));
+        let probe = kernel::held_kernel::WorkKernel::only(std::sync::Arc::new(solidcraft_kernel_probe::ProbeKernel));
+        assert!(!key(home, &placed(home)).matches(&probe.run(|| key(home, &placed(home)))), "another kernel's cable");
         let mut nudged = placed(turn);
         nudged[2].0 += v(0.0, 0.0, 1e-6);
         assert!(!key(home, &placed(home)).matches(&key(turn, &nudged)), "a micron off is another cable");

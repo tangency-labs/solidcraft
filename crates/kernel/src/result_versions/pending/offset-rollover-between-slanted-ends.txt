@@ -1,1 +1,0 @@
-offset: a round or chamfer put back after a face move on an outside edge beside a narrow strip rolls onto the face behind the strip when the part's ends are slanted, instead of cutting into it or being refused (#42950)
