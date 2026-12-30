@@ -8829,9 +8829,14 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
             &mut self.pseudo,
             &mut context,
         )?;
-        // of several, a run clear into the material first, then one into the material, and
-        // the least size
-        let rank = |clear: bool, into_material: bool| u8::from(into_material) * 2 + u8::from(clear);
+        // of several, a run clear into the material first, one that no End across two faces
+        // takes before one that it does (only the first overflows), then one into the material,
+        // and the least size
+        let rank = |clear: bool, into_material: bool, ends_on_next_face: bool| {
+            u8::from(clear && into_material && !ends_on_next_face) * 4
+                + u8::from(into_material) * 2
+                + u8::from(clear)
+        };
         let mut found: Option<EndRun<FilletObject>> = None;
         for run in runs {
             let fit = fit_size::size_reaching(k, self.target, solver, run.face, run.past)?.map(
@@ -8849,8 +8854,8 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
             let size = |fit: &Option<FaceFit<FilletObject>>| fit.map_or(f64::INFINITY, |f| f.size);
             let better = found.as_ref().is_none_or(|best| {
                 let (mine, theirs) = (
-                    rank(run.clear, run.into_material),
-                    rank(best.clear, best.into_material),
+                    rank(run.clear, run.into_material, run.ends_on_next_face),
+                    rank(best.clear, best.into_material, best.ends_on_next_face),
                 );
                 mine > theirs || (mine == theirs && size(&fit) < size(&best.fit))
             });
@@ -8858,6 +8863,7 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
                 found = Some(EndRun {
                     clear: run.clear,
                     into_material: run.into_material,
+                    ends_on_next_face: run.ends_on_next_face,
                     fit,
                 });
             }

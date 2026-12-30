@@ -344,12 +344,12 @@ fn rail_end_on(
 
 /// The End of the blend of `solver` at `vertex` across its end face and the next one (module
 /// docs), where all of it is proved: the blend is a constant round of one radius, or a constant
-/// chamfer of one size, between two planes along a straight edge; both side edges are straight and lie on one planar face G; exactly one
-/// contact line runs past its side edge, where G runs on smoothly into H across a straight edge
-/// T; H is a circular cylinder along T; the blend crosses T's line once, at S; and that contact
-/// line ends inside F's edge on H. `None` for every other corner: a plane H is G itself, so an
-/// End there needs no second face, and an end that runs on over more than one smooth edge is not
-/// built.
+/// chamfer of one size, between two planes along a straight edge; both side edges are straight
+/// and lie on one planar face G; exactly one contact line runs past its side edge, where G runs
+/// on smoothly into H across a straight edge T; H is a circular cylinder along T; the blend
+/// crosses T's line once, at S; and that contact line ends inside F's edge on H. `None` for
+/// every other corner: a plane H is G itself, so an End there needs no second face, and an end
+/// that runs on over more than one smooth edge is not built.
 ///
 /// # Errors
 /// Those of the topology walks, the closed form's evaluations and drops, and the tangency test.
@@ -540,6 +540,7 @@ pub(crate) fn place_rail_end(
     let found = record.is_processed()
         && record.point_class() == PointClassType::Edgeuse
         && record.point_class_object() == on_n
+        && record.end_face_run_on() == Some(across.next_use)
         && pseudo.vertex_point(fv)?.distance(across.rail_end) <= corner.approx_tol_3d;
     if found {
         return Ok(());
@@ -566,7 +567,9 @@ pub(crate) fn place_rail_end(
     }
     section.curve_parameter = across.rail_end_param;
     section.point_type = IntersectionPointType::Crossing;
-    pseudo.fillet_vertexuse_mut(vu)?.set_tsect_pnt(&section);
+    let end = pseudo.fillet_vertexuse_mut(vu)?;
+    end.set_tsect_pnt(&section);
+    end.set_side_edgeuse(Some((across.next_use, 1)));
     set_vertex_point(pseudo.brep_mut(), fv, across.rail_end)?;
     let record = pseudo.fillet_vertex_mut(fv)?;
     record.set_point_class(PointClassType::Edgeuse, on_n);
