@@ -7837,6 +7837,40 @@ fn a_moved_or_mirrored_rounded_tip_keeps_its_rounds_for_a_later_round() {
     }
 }
 
+/// #11335: a 100 x 60 x 20 plate, its top rim rounded and then its bottom rim, 10 mm each. The
+/// rounds use up the height, so at a corner only the two mitres are left to pick, one above the
+/// other: with nothing running into that corner, they take a round of their own, as they do where
+/// both rims were rounded at once or the plate was moved. At 9.9 mm the upright edge is left, and a
+/// mitre picked without it is refused: the message names that edge.
+///
+/// What a ball of radius r takes off there, worked out apart from the kernel: its centre runs along
+/// the quarter ellipse where the two rounds' cylinders, 10 - r in radius, meet. The area between
+/// the mitre and the ball's envelope in horizontal sections, integrated over the height
+/// (Gauss-Legendre, 60 and 120 points alike to 1e-13) and carried to ever finer sections, is
+/// 10.942129 for r = 2 and 230.496000 for r = 9.
+#[test]
+fn mitres_of_rounds_that_use_up_the_height_take_a_round_of_their_own() {
+    let block = box_solid(Vec3::ZERO, Vec3::new(100.0, 60.0, 20.0)).unwrap();
+    let rim = |z: f64| [Vec3::new(50.0, 0.0, z), Vec3::new(100.0, 30.0, z), Vec3::new(50.0, 60.0, z), Vec3::new(0.0, 30.0, z)];
+    let rims = |radius: f64| fillet(&fillet(&block, &rim(20.0), radius).unwrap(), &rim(0.0), radius).unwrap();
+    // On the two mitres of the corner at the origin.
+    let seams = |radius: f64| {
+        let in_from_the_sides = radius * (1.0 - 0.5f64.sqrt());
+        [20.0 - in_from_the_sides, in_from_the_sides].map(|z| Vec3::new(in_from_the_sides, in_from_the_sides, z))
+    };
+    let plate = rims(10.0);
+    let volume = |b: &Body| measure(b).unwrap().volume;
+    for (radius, want) in [(2.0, 10.942129), (9.0, 230.496000)] {
+        let out = fillet(&plate, &seams(10.0), radius).unwrap_or_else(|e| panic!("{radius} mm: {e}"));
+        assert!(out.validity().is_empty(), "{radius} mm: {:?}", out.validity());
+        let taken = volume(&plate) - volume(&out);
+        assert!((taken - want).abs() < 2e-5, "{radius} mm: {taken} vs {want}");
+    }
+    let left = rims(9.9);
+    let refused = fillet(&left, &seams(9.9), 2.0).expect_err("the upright edge between the mitres is there to pick");
+    assert!(refused.to_string().contains("where earlier rounds meet (a mitre)"), "{refused}");
+}
+
 /// #34474 review: two mirrored prisms with a 60° corner whose upright edge takes its round with the
 /// copy's own rounds alone, where blending it again with the carried ones fails (the kernel's "Corner
 /// Edge Computation Failure", and a result that is no closed solid). What a ball of radius r rolled
@@ -8463,6 +8497,33 @@ fn boxes_whose_edges_cross_by_a_hair_combine_in_every_turn() {
                 });
                 assert!((v - whole).abs() <= 1e-9 * 2000.0, "{row}: {v} for {whole}");
             }
+        }
+    }
+}
+
+/// #29806: two boxes whose edges cross deeper than the tolerance (1e-5) join to one body, whichever
+/// way the scene is turned. From 1.16e-5 to 1.41e-5 the first reading, of the short lines between
+/// the crossings as running along the edges, makes two valid bodies that touch at a point. Up to
+/// the tolerance the edges do only touch.
+#[test]
+fn boxes_whose_edges_cross_by_a_hair_join_to_one_body() {
+    let h = 0.5f64.sqrt();
+    let quarter = [[0.0, 1.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    for (depth, pieces) in [(9e-6, 2), (1.01e-5, 1), (1.1e-5, 1), (1.2e-5, 1), (1.3e-5, 1), (1.41e-5, 1), (1.45e-5, 1), (3e-5, 1)] {
+        let mut a = box_solid(Vec3::new(-5.0, -10.0, -10.0), Vec3::new(5.0, 0.0, 0.0)).unwrap();
+        let b = box_solid(Vec3::new(0.0, 0.0, -10.0), Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        let s = -depth * h;
+        // turned 45 degrees about z, then about x: its edge runs along (0, -1, 1), `depth` inside a
+        let mut b = transform_matrix(&b, [[h, 0.5, 0.5, 0.0], [-h, 0.5, 0.5, 0.0], [0.0, -h, h, 0.0], [0.0, s, s, 1.0]]).unwrap();
+        for quarters in 0..4 {
+            let row = format!("depth {depth:e}, {quarters} quarter turns");
+            for (way, made) in [("boolean", boolean(&a, &b, BoolOp::Union).map(Option::unwrap)), ("union_all", union_all(&[&a, &b]))] {
+                let made = made.map_err(|e| format!("{row}, {way}: {e}")).unwrap();
+                assert!(made.validity().is_empty(), "{row}, {way}: {:?}", made.validity());
+                assert_eq!(made.material_region_count(), pieces, "{row}, {way}");
+                assert!((measure(&made).unwrap().volume - 3000.0).abs() <= 3e-6, "{row}, {way}");
+            }
+            (a, b) = (transform_matrix(&a, quarter).unwrap(), transform_matrix(&b, quarter).unwrap());
         }
     }
 }

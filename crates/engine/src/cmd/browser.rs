@@ -1399,6 +1399,33 @@ fn flag(p: &Value, key: &str, cmd: &str) -> Result<bool> {
     }
 }
 
+/// The browser groups that hold bodies, or components and so the bodies in them.
+fn body_groups(doc: &crate::doc::Document) -> HashSet<ObjectId> {
+    doc.browser_groups.iter().filter(|g| g.folder == "bodies" || g.folder == "components").map(|g| g.id).collect()
+}
+
+/// Whether the browser folder or group `key` holds bodies in the placement at `path` or in one inside it: its Bodies
+/// folder, or one of `groups` ([`body_groups`]).
+fn holds_bodies_in(key: &str, path: &[u64], groups: &HashSet<ObjectId>) -> bool {
+    let Some((scope, folder)) = key.strip_prefix("o:").and_then(|key| key.rsplit_once('/')) else { return false };
+    let group = || folder.strip_prefix('g').and_then(|id| id.parse().ok()).is_some_and(|id: u64| groups.contains(&ObjectId::numbered(id)));
+    let mut ids = scope.split('/').map(|id| id.parse::<u64>().ok());
+    path.iter().all(|id| ids.next() == Some(Some(*id))) && (folder == "bodies" || group())
+}
+
+/// Whether something in the placement at `path` is hidden that `browser.visibility` with `folder: bodies` and that path
+/// brings back: a body, a placement in it or itself, or a Bodies folder or group there. The hides of the placements
+/// around it do not count.
+pub fn bodies_hidden_in(s: &Session, path: &[u64]) -> bool {
+    let v = &s.visibility;
+    if v.hidden_occurrences.iter().any(|hidden| hidden.starts_with(path)) {
+        return true;
+    }
+    let groups = body_groups(&s.doc);
+    v.hidden_folders.iter().any(|key| holds_bodies_in(key, path, &groups))
+        || (!v.hidden_bodies.is_empty() && s.occurrence_bodies(path, true).is_ok_and(|bodies| bodies.iter().any(|b| v.hidden_bodies.contains(b))))
+}
+
 fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "browser.visibility";
     let visible = bool_(p, "visible").ok_or_else(|| bad(cmd, "`visible` must be true or false"))?;
@@ -1475,8 +1502,14 @@ fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
         return reply(cmd, BrowserVisibilityResult { visible, changed, isolated: None, hidden_by_folder, visibility, param_warnings: Vec::new() });
     }
     if let Some(value) = p.get("paths") {
-        if ["items", "folder", "features", "joints", "routes"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null())) {
+        let every_body = str_(p, "folder") == Some("bodies");
+        if ["items", "features", "joints", "routes"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null()))
+            || (!every_body && p.get("folder").is_some_and(|v| !v.is_null()))
+        {
             return Err(bad(cmd, "give `paths`, `items`, `folder`, `features`, `joints` or `routes`, not several"));
+        }
+        if every_body && (!visible || isolate) {
+            return Err(bad(cmd, "`folder: bodies` goes with `paths` only to show every body in them"));
         }
         let paths = placement_paths(s, value, cmd)?;
         if isolate {
@@ -1534,7 +1567,8 @@ fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
         // only the hidden occurrences, so such a body stayed hidden under a shown component.
         // A placement that is hidden itself is different (#42537): showing it takes back that hide
         // alone, so hiding and showing leaves each body as it was. Unless every body under it is
-        // hidden one by one: then nothing would appear, and they show too.
+        // hidden one by one: then nothing would appear, and they show too. Asked for every body in
+        // them (#42087), they all show.
         // Every shown path's bodies are expanded before anything changes, as the folder keys
         // above are: an invalid path or an expansion over the limit leaves the state as it was.
         let shown = if visible && !s.visibility.hidden_bodies.is_empty() {
@@ -1542,7 +1576,7 @@ fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
             let hidden: HashSet<&String> = s.visibility.hidden_bodies.iter().collect();
             for path in &paths {
                 let bodies = s.occurrence_bodies(path, true)?;
-                if !s.visibility.hidden_occurrences.contains(path) || bodies.iter().all(|name| hidden.contains(name)) {
+                if every_body || !s.visibility.hidden_occurrences.contains(path) || bodies.iter().all(|name| hidden.contains(name)) {
                     shown.extend(bodies);
                 }
             }
@@ -1557,6 +1591,12 @@ fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         s.visibility.hidden_bodies.retain(|n| !shown.contains(n));
+        // Every body in them (#42087): also in the placements inside, in Bodies folders and in groups.
+        if every_body {
+            let groups = body_groups(&s.doc);
+            s.visibility.hidden_occurrences.retain(|hidden| !paths.iter().any(|path| hidden.starts_with(path)));
+            s.visibility.hidden_folders.retain(|key| !paths.iter().any(|path| holds_bodies_in(key, path, &groups)));
+        }
         let changed = Some(before.changed(&s.visibility));
         s.refresh_display();
         let visibility = VisibilityState::from(&s.visibility);
@@ -4315,6 +4355,9 @@ fn apply_feature_body_renames(
     }
     // Later features refer to bodies by name.
     let mut renamed_copies: Vec<(String, String)> = Vec::new();
+    // The same renames with the feature that made each body: what kept measurements are found by.
+    let maker = |old: &str| st.body(old).map_or(fid, |b| b.feature);
+    let mut measured: Vec<(u64, String, String)> = pairs.iter().map(|(old, new)| (maker(old), old.clone(), new.clone())).collect();
     let mut remapped_inactive: Vec<u64> = Vec::new();
     for (i, f) in d.features.iter_mut().enumerate().filter(|(_, f)| f.id != fid) {
         let mut piece_renames: BTreeMap<String, String> = BTreeMap::new();
@@ -4361,6 +4404,7 @@ fn apply_feature_body_renames(
             for (orig, final_name) in before.iter().zip(&f.body_names) {
                 if orig != final_name {
                     renamed_copies.push((orig.clone(), final_name.clone()));
+                    measured.push((f.id, orig.clone(), final_name.clone()));
                     piece_renames.entry(orig.clone()).or_insert_with(|| final_name.clone());
                 }
             }
@@ -4401,6 +4445,7 @@ fn apply_feature_body_renames(
     }
     d.rename_body_keys_batch(pairs);
     d.rename_body_keys_batch(&renamed_copies);
+    d.rename_measured_bodies(&measured);
     if !d.canvases.is_empty() {
         d.rename_canvas_bodies_batch(pairs, st);
     }
@@ -4481,8 +4526,7 @@ pub(super) fn rename_one(s: &mut Session, cmd: &str, given: &str, name: &str, mo
 /// on an import feature `fid`: validates each `(old, _slot, target)` via [`validate_body_rename`]
 /// (a taken `target` gives a numbered name), records per-body warnings, applies all accepted
 /// renames in a single pass via [`apply_feature_body_renames`], records body-rename history, and
-/// refreshes once. Returns `true` when at least one body was renamed. `timeline.redefine` renames
-/// the bodies of the feature it edits with it, too.
+/// refreshes once. Returns `true` when at least one body was renamed.
 pub(super) fn rename_import_bodies_batch(
     s: &mut Session,
     cmd: &str,
@@ -4691,6 +4735,46 @@ pub(super) fn rename_import_bodies_batch(
         }
     }
 
+    true
+}
+
+/// Rename bodies feature `fid` makes, `(old, new)` all at once, for `timeline.redefine`: also those a
+/// later feature takes away, which goes on doing so by the new name (#43075). What is kept under the
+/// names of `gone`, bodies the edit takes away, goes when another body takes the name. The caller
+/// has seen that no other body has any of the names. False, with nothing changed, when a feature
+/// can't follow.
+pub(super) fn rename_made_bodies(s: &mut Session, fid: u64, pairs: &[(String, String)], gone: &BTreeSet<String>) -> bool {
+    if pairs.is_empty() {
+        return true;
+    }
+    let Some(made) = s.model.result(fid).map(|r| r.state.clone()) else { return false };
+    // Each body is there in the model shown, or else in what the feature made.
+    let shown = s.model.state();
+    let st = if pairs.iter().all(|(old, _)| shown.body(old).is_some()) { shown } else { made };
+    let before = s.doc.clone();
+    let placed = s.doc.body_frames_with_source(&st);
+    let renames: BTreeMap<String, String> = pairs.iter().cloned().collect();
+    let taken: BTreeSet<String> = pairs.iter().map(|(_, new)| new).filter(|new| gone.contains(*new)).cloned().collect();
+    if !taken.is_empty() {
+        s.doc_mut().forget_bodies(&taken);
+    }
+    if apply_feature_body_renames(s, "timeline.redefine", fid, pairs, &renames, &st).is_err() {
+        s.doc = before;
+        return false;
+    }
+    // Nor is the body that takes the name hidden, locked, see-through or selected for the one that is gone.
+    let copies = placed.iter().filter(|(_, own, ..)| taken.contains(own)).map(|(shown, ..)| shown.clone());
+    let shown: BTreeSet<String> = copies.chain(taken.iter().cloned()).collect();
+    s.selection.retain(|item| item.body_name().is_none_or(|name| !shown.contains(name)));
+    s.forget_display_of(&shown);
+    s.follow_body_renames_batch(&before, &st, &renames);
+    s.refresh();
+    if !placed.is_empty() {
+        let state = s.model.state();
+        if super::sketch_project::follow_placed_renames_batch_session(s, &state, &placed, &renames) {
+            s.refresh();
+        }
+    }
     true
 }
 

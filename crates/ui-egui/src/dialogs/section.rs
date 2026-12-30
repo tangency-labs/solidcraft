@@ -35,6 +35,11 @@ pub struct Placement {
 }
 
 impl Placement {
+    /// Follow reference, or the pivot's Pick choice, asked for the next pick itself.
+    pub(crate) fn waits_for_pick(&self) -> bool {
+        self.reattach || self.target != 0
+    }
+
     pub(super) fn coordinates(&self, s: &Session) -> Result<Option<Vec2>, String> {
         let Some([x, y]) = &self.xy else { return Ok(None) };
         let read = |v: &str| crate::length_input::eval(&s.doc, v, ValueKind::Length).map_err(|e| e.to_string());
@@ -164,7 +169,11 @@ fn resolve(s: &Session, items: &[Sel], placement: &Placement) -> Result<Option<P
 }
 
 pub(super) fn base(s: &Session, d: &Dialog, preview: bool) -> Result<Plane, String> {
-    let Kind::Section { placement, .. } = &d.kind else { return Err(tr!("section.refs_tip").into()) };
+    let Kind::Section { placement, to_box, .. } = &d.kind else { return Err(tr!("section.refs_tip").into()) };
+    if to_box.on() {
+        // Its picks are the box's parts: there is no plane to show or turn.
+        return Err(tr!("section.refs_tip").into());
+    }
     if let Some(frame) = placement.frame {
         return Ok(frame);
     }
@@ -189,6 +198,32 @@ pub(super) fn base(s: &Session, d: &Dialog, preview: bool) -> Result<Plane, Stri
             tr!("section.refs_points").into()
         }),
     }
+}
+
+/// Whether a Section Analysis still needs picks to have a plane: Plane stays the active field.
+pub(super) fn awaits_plane(s: &Session, d: &Dialog) -> bool {
+    super::section_box::by_plane(&d.kind) && base(s, d, false).is_err()
+}
+
+/// Whether the view offers picks for this dialog's active input. A Section Analysis offers them
+/// only while Plane is the active field, or while Follow reference or the pivot waits for a pick
+/// (#44065); one cut to a box, whose picks are its parts, and every other dialog offer them all along.
+pub(crate) fn offers_picks(d: &Dialog) -> bool {
+    match &d.kind {
+        Kind::Section { placement, to_box, .. } if !to_box.on() => placement.waits_for_pick() || !d.picks_idle,
+        _ => true,
+    }
+}
+
+/// Whether the pivot's Pick choice waits for a point.
+pub(crate) fn picks_pivot(d: &Dialog) -> bool {
+    matches!(&d.kind, Kind::Section { placement, to_box, .. } if !to_box.on() && placement.target != 0)
+}
+
+/// Whether a click or a marquee in the view picks for this Section Analysis: while the view offers
+/// picks, and until there is a plane. Otherwise the plane would change with nothing to show it first.
+pub(crate) fn takes_picks(s: &Session, d: &Dialog) -> bool {
+    offers_picks(d) || awaits_plane(s, d)
 }
 
 pub(super) fn remove(s: &Session, d: &mut Dialog, row: usize) {
@@ -312,6 +347,10 @@ pub(super) fn accept(s: &Session, d: &mut Dialog, items: Vec<Sel>) {
 /// afterwards leave the side as it is. Seen edge-on, the plane keeps its own side. Whether the
 /// kept side changed.
 pub(super) fn face_view(app: &SolveApp, d: &mut Dialog) -> bool {
+    // A box has no side to turn. The plane it stands in for stays the one already turned.
+    if super::section_box::on(&d.kind) {
+        return false;
+    }
     let on = app.preferences.section_faces_view;
     let Kind::Section { add, edit, offset, placement, .. } = &d.kind else { return false };
     let faced = placement.faced;
@@ -364,7 +403,7 @@ pub(super) fn keep_on(s: &Session, d: &mut Dialog, p: Vec3) {
 /// A ghost is deliberately separate from the clipping state. Clipping a bore on
 /// hover could remove the very rim under the pointer before the click arrives.
 pub(crate) fn hover(app: &SolveApp, d: &Dialog) -> Option<Sel> {
-    if d.list_hover.is_some() {
+    if d.list_hover.is_some() || !offers_picks(d) {
         return None;
     }
     d.candidate(&app.session, app.viewport.hover.as_ref()?)

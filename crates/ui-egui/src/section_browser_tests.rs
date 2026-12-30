@@ -2624,6 +2624,299 @@ fn section_pivot_fields_move_the_handle_in_cut_coordinates_without_clipping_agai
     assert!((moved - origin).dot(normal).abs() < 1e-8);
 }
 
+/// The box of the open Section Analysis window: whether it cuts to it, and its sides as typed.
+fn box_form(h: &Harness) -> (bool, [[String; 2]; 3]) {
+    let kind = h.app.dialog.as_ref().map(|d| &d.kind);
+    let Some(crate::dialogs::Kind::Section { to_box, .. }) = kind else { panic!("not the section dialog: {kind:?}") };
+    (to_box.on(), to_box.sides.clone())
+}
+
+/// The corners of the open window's box in mm, once the parts are measured.
+fn box_corners(h: &mut Harness) -> [[f64; 2]; 3] {
+    let read = |h: &Harness| match h.app.dialog.as_ref().map(|d| &d.kind) {
+        Some(crate::dialogs::Kind::Section { to_box, .. }) => to_box.bounds(&h.app.session),
+        _ => Err("no section window".into()),
+    };
+    for _ in 0..400 {
+        h.frames(1);
+        if read(h).is_ok() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let b = read(h).unwrap();
+    [[b.min.x, b.max.x], [b.min.y, b.max.y], [b.min.z, b.max.z]].map(|side| side.map(|v| (v * 1e6).round() / 1e6))
+}
+
+/// A 60 × 40 × 30 mm block with a 5 mm cube beside it, and the Section Analysis window cutting to
+/// a box around whatever `selected` names.
+fn box_window(selected: &[&str]) -> Harness {
+    let mut h = harness();
+    h.app.run("solid.box", json!({"length":60,"width":40,"height":30})).unwrap();
+    h.app.run("solid.box", json!({"corner":[100,0,0],"length":5,"width":5,"height":5,"operation":"new"})).unwrap();
+    h.app.cam = solidcraft_engine::view::home_camera(&h.app.session).unwrap();
+    h.app.session.selection = selected.iter().map(|name| solidcraft_engine::Sel::Body { name: (*name).into() }).collect();
+    h.app.start("inspect.section");
+    h.frames(3);
+    assert!(!box_form(&h).0, "a new section starts by a plane");
+    h.step(&json!({"widget":"Box"})).unwrap();
+    h.frames(2);
+    assert!(box_form(&h).0, "the window cuts to a box");
+    h
+}
+
+/// Type `text` into the window's field `name`.
+fn type_into(h: &mut Harness, name: &str, text: &str) {
+    h.step(&json!({"click":{"handle":format!("dialog:{name}")}})).unwrap();
+    h.step(&json!({"key":"A","cmd":true})).unwrap();
+    h.step(&json!({"text":text})).unwrap();
+    h.frames(2);
+}
+
+/// The window cuts to a box in one step: it starts around the whole design, its sides are typed,
+/// Save keeps it as one undo step and as one saved section, and it opens as a box again.
+#[test]
+fn a_section_box_is_set_saved_and_opened_again_in_the_window() {
+    let mut h = box_window(&[]);
+    assert_eq!(box_corners(&mut h), [[-5.0, 110.0], [-5.0, 45.0], [-5.0, 35.0]], "5 mm off the whole design");
+    for (name, text) in [("X from", "20"), ("X to", "40"), ("Y from", "15"), ("Y to", "25"), ("Z from", "10"), ("Z to", "20")] {
+        type_into(&mut h, name, text);
+    }
+    let sides = [[20.0, 40.0], [15.0, 25.0], [10.0, 20.0]];
+    assert_eq!(box_corners(&mut h), sides);
+    assert_eq!(crate::viewport::section_planes(&h.app).len(), 6, "the preview cuts on every side");
+    assert!(h.app.session.section.is_empty(), "nothing changes before Save");
+    ok(&mut h);
+    let b = h.app.session.section_box().expect("the section is a box");
+    assert!(
+        (b.min - cad_values::Vec3::new(20.0, 15.0, 10.0)).len() < 1e-9 && (b.max - cad_values::Vec3::new(40.0, 25.0, 20.0)).len() < 1e-9,
+        "{b:?}"
+    );
+    assert_eq!(h.app.session.doc.saved_sections.len(), 1);
+
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert!(h.app.session.section.is_empty() && h.app.session.doc.saved_sections.is_empty(), "one Undo takes it back");
+    h.app.run("edit.redo", json!({})).unwrap();
+
+    // Opened by its name while it is on show, and while another section is.
+    crate::dialogs::edit_saved_section(&mut h.app, "Section 1");
+    h.frames(2);
+    assert_eq!((box_form(&h).0, box_corners(&mut h)), (true, sides));
+    crate::dialogs::cancel(&mut h.app);
+    h.app.run("inspect.section", json!({"plane":"XY","at":15,"slice":10})).unwrap();
+    crate::dialogs::edit_saved_section(&mut h.app, "Section 1");
+    h.frames(2);
+    assert_eq!((box_form(&h).0, box_corners(&mut h)), (true, sides), "not the one slice the two share");
+}
+
+#[test]
+fn editing_one_saved_slice_of_a_shown_box_keeps_only_that_slice() {
+    let mut h = box_in_view();
+    h.app.run("inspect.section", json!({"box":{"min":[0,0,0],"max":[40,30,20]}})).unwrap();
+    h.app.run("inspect.section.save", json!({"name":"Slab","plane":1})).unwrap();
+    crate::dialogs::edit_saved_section(&mut h.app, "Slab");
+    h.frames(2);
+    assert!(!box_form(&h).0);
+    let Some(crate::dialogs::Kind::Section { slice: true, thickness, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) else {
+        panic!("expected a slice");
+    };
+    *thickness = "12 mm".into();
+    ok(&mut h);
+    let saved = &h.app.session.doc.saved_sections;
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].name, "Slab");
+    assert_eq!(saved[0].planes.len(), 1);
+    assert_eq!(saved[0].planes[0].slice, Some(12.0));
+    let sizes = h.app.session.section_box().unwrap().size();
+    assert_eq!(sizes, cad_values::Vec3::new(12.0, 30.0, 20.0));
+}
+
+/// The box goes around the parts selected before, keeps to their exact size, and the space moves
+/// every side while a side changed by itself keeps its own place.
+#[test]
+fn a_section_box_goes_around_the_parts_picked() {
+    let mut h = box_window(&["Body2"]);
+    assert_eq!(box_corners(&mut h), [[95.0, 110.0], [-5.0, 10.0], [-5.0, 10.0]]);
+    type_into(&mut h, "Z to", "4 mm");
+    type_into(&mut h, "section.box_space", "2 mm");
+    assert_eq!(box_corners(&mut h), [[98.0, 107.0], [-2.0, 7.0], [-2.0, 1.0]], "every side moves in by 3 mm");
+    // By a plane and back: the box is as it was, and the plane takes no body.
+    h.step(&json!({"widget":"Plane"})).unwrap();
+    h.frames(2);
+    assert!(section_dialog(&h).2.is_empty(), "the plane has no reference yet");
+    h.step(&json!({"widget":"Box"})).unwrap();
+    assert_eq!(box_corners(&mut h), [[98.0, 107.0], [-2.0, 7.0], [-2.0, 1.0]]);
+    assert_eq!(section_dialog(&h).2, vec![solidcraft_engine::Sel::Body { name: "Body2".into() }]);
+}
+
+/// Face the View (#30096) turns the kept side of a plane: a box has none, so it is not offered.
+#[test]
+fn a_section_box_does_not_offer_face_the_view() {
+    let mut h = box_window(&[]);
+    assert!(h.widget("Face the View").is_none());
+    h.step(&json!({"widget":"Plane"})).unwrap();
+    h.frames(2);
+    assert!(h.widget("Face the View").is_some());
+}
+
+/// With Face the View on, the side chosen by hand for a plane stands after a look at the box.
+#[test]
+fn a_section_box_leaves_the_side_chosen_for_the_plane() {
+    use crate::dialogs::Kind;
+    let mut h = harness();
+    h.app.run("solid.box", json!({"length":60,"width":40,"height":30})).unwrap();
+    h.app.preferences.section_faces_view = true;
+    h.call("ui.view", json!({"view":"bottom"}));
+    h.app.cam = h.app.settled_cam();
+    h.app.start("inspect.section");
+    h.frames(3);
+    let flipped = |h: &Harness| match h.app.dialog.as_ref().map(|d| &d.kind) {
+        Some(Kind::Section { flip, .. }) => *flip,
+        _ => panic!("no section window"),
+    };
+    let d = h.app.dialog.as_mut().unwrap();
+    d.pick(&h.app.session, solidcraft_engine::Sel::Plane { name: "XY".into(), feature: None });
+    h.frames(2);
+    assert!(flipped(&h), "seen from below, the lower side is cut away");
+    if let Some(Kind::Section { flip, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        *flip = false;
+    }
+    h.frames(2);
+    for (name, boxed) in [("Box", true), ("Plane", false)] {
+        h.step(&json!({"widget":name})).unwrap();
+        h.frames(3);
+        assert_eq!(box_form(&h).0, boxed, "{name}");
+        assert!(!flipped(&h), "{name}: the side chosen by hand stands");
+    }
+}
+
+#[test]
+fn a_section_box_starts_five_millimetres_from_the_part_in_an_inch_design() {
+    let mut h = harness();
+    h.app.run("solid.box", json!({"length":60,"width":40,"height":30})).unwrap();
+    h.app.run("document.units", json!({"units":"in"})).unwrap();
+    h.app.start("inspect.section");
+    h.frames(3);
+    h.step(&json!({"widget":"Box"})).unwrap();
+    assert_eq!(box_corners(&mut h), [[-5.0, 65.0], [-5.0, 45.0], [-5.0, 35.0]]);
+}
+
+#[test]
+fn a_section_box_rejects_a_shrink_that_would_cross_the_opposite_side() {
+    let mut h = box_window(&["Body2"]);
+    box_corners(&mut h);
+    type_into(&mut h, "Z to", "4 mm");
+    let before = box_corners(&mut h);
+    type_into(&mut h, "section.box_space", "0 mm");
+    assert!(h.widget("Each side must stay at least 0.01 mm before the opposite one.").is_some());
+    assert_eq!(box_corners(&mut h), before);
+    type_into(&mut h, "section.box_space", "5 mm");
+    assert_eq!(box_corners(&mut h), before);
+    type_into(&mut h, "section.box_space", "2 mm");
+    assert_eq!(box_corners(&mut h), [[98.0, 107.0], [-2.0, 7.0], [-2.0, 1.0]]);
+}
+
+/// An arrow moves its side alone, and stops 0.01 mm before the opposite one.
+#[test]
+fn a_section_box_side_is_dragged_and_stops_before_the_opposite_one() {
+    let mut h = box_window(&["Body1"]);
+    let before = box_corners(&mut h);
+    let to = |h: &mut Harness, x: f64| {
+        h.frames(2);
+        h.step(&json!({"drag":[{"handle":"section_box_X_to"},{"world":[x,20,15]}]})).unwrap();
+        h.frames(2);
+    };
+    to(&mut h, 40.0);
+    let after = box_corners(&mut h);
+    assert!(after[0][1] < before[0][1] - 5.0 && after[0][1] > before[0][0], "the side follows the pointer: {after:?}");
+    assert_eq!((after[0][0], after[1], after[2]), (before[0][0], before[1], before[2]), "the other sides stay");
+    // The drag leaves the keyboard where it was: a number typed next is not the space.
+    h.step(&json!({"text":"9"})).unwrap();
+    h.frames(2);
+    assert_eq!(box_corners(&mut h), after);
+    to(&mut h, -300.0);
+    let stopped = box_corners(&mut h);
+    assert_eq!(stopped[0], [-5.0, -4.99], "it stops before the opposite side");
+}
+
+/// What keeps a box from being saved or from showing anything is said in the window.
+#[test]
+fn a_section_box_says_what_is_wrong_with_it() {
+    let said = |h: &mut Harness, text: &str| {
+        for _ in 0..200 {
+            if h.widget(text).is_some() {
+                return true;
+            }
+            h.frames(1);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        false
+    };
+    let mut h = box_window(&["Body2"]);
+    box_corners(&mut h);
+    // Off every part: the view is empty, and Fit to all brings the box back around the design.
+    type_into(&mut h, "Z from", "50 mm");
+    type_into(&mut h, "Z to", "60 mm");
+    assert!(said(&mut h, "The box contains no part."));
+    h.step(&json!({"widget":"Fit to all"})).unwrap();
+    h.frames(2);
+    wait(&mut h, "the box around the design", |h| box_form(h).1[0][1].starts_with("110"));
+    assert_eq!(box_corners(&mut h), [[-5.0, 110.0], [-5.0, 45.0], [-5.0, 35.0]]);
+    type_into(&mut h, "X from", "200 mm");
+    assert!(said(&mut h, "Each side must stay at least 0.01 mm before the opposite one."));
+    type_into(&mut h, "section.box_space", "-1 mm");
+    assert!(said(&mut h, "Space must be a length of 0 or more."));
+    crate::dialogs::cancel(&mut h.app);
+
+    // A plane on show leaves no room for a box beside it.
+    h.app.run("inspect.section", json!({"plane":"XY","at":15})).unwrap();
+    h.app.start_section_edit();
+    h.frames(2);
+    h.step(&json!({"widget":"Box"})).unwrap();
+    assert!(said(&mut h, "A box uses all 6 cut planes. Remove the other cuts first."));
+}
+
+/// Section View on a face still starts from the face's plane while the section on show is a box,
+/// whose own window opens with parts to pick.
+#[test]
+fn section_view_with_a_box_on_show_takes_the_face_as_its_plane() {
+    let mut h = box_in_view();
+    h.app.run("inspect.section", json!({"box":{"min":[-5,-5,-5],"max":[45,35,25]}})).unwrap();
+    h.frames(3);
+    menu_at(&mut h, [20.0, 15.0, 20.0]);
+    pick(&mut h, "Section View");
+    assert!(!box_form(&h).0, "it starts by a plane");
+    assert!(matches!(section_dialog(&h).2[..], [solidcraft_engine::Sel::Face { .. }]), "{:?}", section_dialog(&h).2);
+    crate::dialogs::cancel(&mut h.app);
+    h.frames(2);
+    menu(&mut h, 2, "Edit Section Analysis");
+    assert!(box_form(&h).0, "a plane of the box opens the box");
+    assert_eq!(box_corners(&mut h), [[-5.0, 45.0], [-5.0, 35.0], [-5.0, 25.0]]);
+}
+
+/// Three slices that follow references leave a box too, but open as planes, on show or saved: a
+/// box follows nothing, and Save would let go of what they follow.
+#[test]
+fn slices_that_follow_references_do_not_open_as_a_box() {
+    let mut h = harness();
+    h.app.run("solid.box", json!({"length":60,"width":40,"height":30})).unwrap();
+    for (name, base) in [("Across", "YZ"), ("Along", "XZ"), ("Level", "XY")] {
+        h.app.run("construct.plane.offset", json!({"base":base,"name":name,"offset":10})).unwrap();
+        h.app.run("inspect.section", json!({"plane":name,"follow":true,"slice":8,"add":true,"save":name})).unwrap();
+    }
+    assert!(h.app.session.section_box().is_some() && h.app.session.section_sources.len() == 3);
+    crate::dialogs::edit_section(&mut h.app);
+    h.frames(2);
+    assert!(!box_form(&h).0, "on show");
+    crate::dialogs::cancel(&mut h.app);
+    h.app.run("inspect.section.save", json!({"name":"All"})).unwrap();
+    h.app.run("inspect.section", json!({"clear":true})).unwrap();
+    crate::dialogs::edit_saved_section(&mut h.app, "All");
+    h.frames(2);
+    assert!(!box_form(&h).0, "saved");
+    assert_eq!(h.app.session.doc.saved_sections.last().unwrap().planes.iter().filter(|p| p.attachment.is_some()).count(), 3);
+}
+
 #[test]
 fn section_follow_keeps_draft_angles_and_refuses_a_moved_support() {
     use crate::dialogs;
@@ -2826,4 +3119,233 @@ fn section_follow_binds_a_multi_reference_cut_to_the_picked_occurrence() {
     assert_eq!(a.support.path, [part["occurrence"].as_u64().unwrap()]);
     assert!((only_cut(&h).0.z - 18.).abs() < 1e-8);
     assert_eq!(h.app.session.doc.occurrences, poses);
+}
+
+/// A bored block, the camera on its x = 60 end and y = 0 side, and Section Analysis open on the
+/// XY plane at height `z`: what is above it is cut away.
+fn bore_block_cut_at(z: f64) -> Harness {
+    let mut h = bore_block();
+    h.app.preferences.snap_points = true;
+    h.call("ui.camera", json!({"yaw":-1.05,"pitch":0.36,"distance":125,"target":[30,18,15]}));
+    h.app.session.selection = vec![solidcraft_engine::Sel::Plane { name: "XY".into(), feature: None }];
+    h.app.start("inspect.section");
+    if let crate::dialogs::Kind::Section { offset, .. } = &mut h.app.dialog.as_mut().unwrap().kind {
+        *offset = format!("{} mm", -z);
+    }
+    h.frames(5);
+    let [cut] = crate::viewport::section_planes(&h.app)[..] else { panic!("one cut") };
+    assert!((cut.origin.z - z).abs() < 1e-9 && cut.normal.z > 0.99, "{cut:?}");
+    h
+}
+
+/// Clicks into the Plane field.
+fn click_plane(h: &mut Harness) {
+    let at = crate::scenario::rect_of("dialog:field:Plane").expect("the Plane field is drawn").center();
+    h.step(&json!({"click": [at.x, at.y]})).unwrap();
+    h.frames(3);
+}
+
+/// Moves the pointer over the world point `at`, coming from off the part.
+fn point_at(h: &mut Harness, at: [f64; 3]) {
+    h.step(&json!({"move":{"world":[60, -40, 0]}})).unwrap();
+    h.frames(2);
+    h.step(&json!({"move":{"world":at}})).unwrap();
+    h.frames(3);
+}
+
+/// What the view offers for the Plane field: the snap points on show, and whether it draws the
+/// plane a click would give.
+fn offered(h: &Harness) -> (Vec<cad_values::Vec3>, bool) {
+    use crate::dialogs::section;
+    let points = crate::snap_wake::shown(&h.app).into_iter().map(|(at, _)| at).collect();
+    let d = h.app.dialog.as_ref().unwrap();
+    (points, section::hover(&h.app, d).and_then(|item| section::ghost(&h.app.session, d, &item)).is_some())
+}
+
+/// The point on the lower half of the y = 10 bore's rim, and on the face around it.
+const RIM: [f64; 3] = [60., 10., 6.];
+const FACE: [f64; 3] = [60., 25., 5.];
+
+/// While a value has the keyboard, the view offers nothing for Plane: no snap points and no other
+/// plane. The handles stay, and a click on Plane brings the offers back (#44065).
+#[test]
+fn section_offers_picks_only_while_plane_is_the_active_field() {
+    let mut h = bore_block_cut_at(15.);
+    h.step(&json!({"click":{"handle":"dialog:Distance"}})).unwrap();
+    h.frames(3);
+    for at in [RIM, FACE] {
+        point_at(&mut h, at);
+        assert_eq!(offered(&h), (vec![], false), "Distance is the active field, over {at:?}");
+    }
+    let d = h.app.dialog.as_ref().unwrap();
+    assert!(crate::dialogs::section_triad(&h.app, d).is_some(), "the angle rings stay");
+    assert!(crate::canvas::anchor(&h.app, d).is_some_and(|(_, dir)| dir.is_some()), "the distance arrow stays");
+    assert_eq!(d.inputs[0].items.len(), 1, "the picked reference stays");
+
+    // The press takes the keyboard from Distance until the button is up: still nothing new shows.
+    let [x, y] = h.at(&json!({"world": [60, -40, 0]})).unwrap();
+    h.call("ui.click", json!({"x": x, "y": y}));
+    h.frames(3);
+    point_at(&mut h, RIM);
+    assert_eq!(offered(&h), (vec![], false), "a click beside the part leaves Distance the active field");
+
+    click_plane(&mut h);
+    point_at(&mut h, FACE);
+    assert!(offered(&h).1, "Plane is active: the face's plane is offered");
+    point_at(&mut h, RIM);
+    let points = offered(&h).0;
+    assert!(points.iter().any(|p| p.dist(cad_values::Vec3::new(60., 10., 10.)) < 1e-8), "the bore's centre is offered: {points:?}");
+}
+
+/// A click or a marquee in the view while a value has the keyboard leaves the plane as it is, as
+/// nothing showed what it would become; with Plane active the same click picks (#44065).
+#[test]
+fn section_plane_stays_while_a_value_is_the_active_field() {
+    use solidcraft_engine::Sel;
+    let mut h = bore_block_cut_at(15.);
+    h.step(&json!({"click":{"handle":"dialog:Distance"}})).unwrap();
+    h.frames(3);
+    let before = section_dialog(&h);
+    for at in [FACE, RIM] {
+        h.step(&json!({"click":{"world":at}})).unwrap();
+        h.frames(5);
+        assert_eq!(section_dialog(&h), before, "Distance is the active field, a click at {at:?}");
+        assert!(h.ctx.memory(|m| m.focused()).is_some(), "the keyboard stays with the value");
+    }
+    let face = crate::dialogs::face_sel(&h.app.session, cad_values::Vec3::from(FACE)).unwrap();
+    let mut d = h.app.dialog.take().unwrap();
+    d.take_box(&h.app.session, vec![face], false);
+    h.app.dialog = Some(d);
+    assert_eq!(section_dialog(&h), before, "a marquee");
+
+    click_plane(&mut h);
+    h.step(&json!({"click":{"world":FACE}})).unwrap();
+    h.frames(5);
+    assert!(matches!(&section_dialog(&h).2[..], [Sel::Face { .. }]), "{:?}", section_dialog(&h).2);
+}
+
+/// With Plane active, only what the section leaves is offered: a partly cut rim's centre and a
+/// cut edge's middle and far end lie in the removed half (#44065).
+#[test]
+fn section_offers_no_points_in_the_removed_half() {
+    use cad_values::Vec3;
+    let mut h = bore_block_cut_at(9.);
+    click_plane(&mut h);
+    for (at, gone) in [(RIM, vec![Vec3::new(60., 10., 10.)]), ([60., 0., 4.], vec![Vec3::new(60., 0., 15.), Vec3::new(60., 0., 30.)])] {
+        point_at(&mut h, at);
+        let woken: Vec<Vec3> = h.app.viewport.woken.points.iter().map(|p| p.at).collect();
+        assert!(gone.iter().all(|g| woken.iter().any(|p| p.dist(*g) < 1e-8)), "over {at:?}: {woken:?}");
+        let (points, _) = offered(&h);
+        assert!(points.iter().all(|p| p.z <= 9. + 1e-6), "over {at:?}: {points:?}");
+        let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+        for g in gone {
+            let there = crate::snap_wake::hits(&h.app, &proj, proj.to_screen(g).unwrap());
+            assert!(there.iter().all(|(_, hit, _)| !matches!(hit, crate::viewport::Hit::Vertex { point, .. } if point.dist(g) < 1e-8)), "{there:?}");
+        }
+    }
+    let (points, _) = offered(&h);
+    assert!(points.iter().any(|p| p.dist(Vec3::new(60., 0., 0.)) < 1e-8), "the end that is left is offered: {points:?}");
+
+    // Select Other lists a partly cut rim's own point, not the centre above the cut.
+    let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+    let at = proj.to_screen(Vec3::from(RIM)).unwrap();
+    let rows = crate::select_other::rows(&h.app, &proj, at);
+    let points: Vec<Vec3> =
+        rows.iter().filter_map(|r| if let solidcraft_engine::Sel::Vertex { point, .. } = r.sel { Some(point) } else { None }).collect();
+    assert!(!points.is_empty() && points.iter().all(|p| p.z <= 9. + 1e-6), "{points:?}");
+}
+
+/// The dashed axis of a reference ends where the section cuts, and one wholly in the removed half
+/// is not drawn (#44065).
+#[test]
+fn section_draws_no_axis_in_the_removed_half() {
+    use cad_values::Vec3;
+    let h = bore_block_cut_at(9.);
+    let d = h.app.dialog.as_ref().unwrap();
+    let axis = |at: Vec3, dir: Vec3| crate::canvas::section_axis(&h.app, d, (at, dir));
+    assert_eq!(axis(Vec3::new(0., 10., 10.), Vec3::X), None, "the bore's axis, above the cut");
+    let (a, b) = axis(Vec3::new(0., 10., 5.), Vec3::X).expect("below the cut");
+    assert!(a.x < 0. && b.x > 60., "whole: {a:?} {b:?}");
+    for dir in [Vec3::Z, -Vec3::Z] {
+        let (a, b) = axis(Vec3::ZERO, dir).expect("through the cut");
+        assert!((a.z.max(b.z) - 9.).abs() < 1e-9 && a.z.min(b.z) < 0., "cut off at 9 mm: {a:?} {b:?}");
+    }
+}
+
+/// Opened without a plane, Plane is the active field until the picks make one, with and without
+/// value boxes in the view, and the first pick works from what the view offers (#44065).
+#[test]
+fn section_opens_with_plane_active_until_it_has_a_plane() {
+    for boxes in [true, false] {
+        let mut h = bore_block();
+        h.app.preferences.snap_points = true;
+        h.app.preferences.value_boxes_in_view = boxes;
+        h.call("ui.camera", json!({"yaw":-1.05,"pitch":0.36,"distance":125,"target":[30,18,15]}));
+        h.app.start("inspect.section");
+        h.frames(5);
+        point_at(&mut h, FACE);
+        assert!(offered(&h).1, "boxes {boxes}: the first plane is offered");
+        point_at(&mut h, RIM);
+        assert!(!offered(&h).0.is_empty(), "boxes {boxes}: the first point is offered");
+        // One bore's axis is no plane yet: the next pick is still asked for.
+        h.step(&json!({"click":{"world":RIM}})).unwrap();
+        h.frames(3);
+        assert_eq!(section_dialog(&h).2.len(), 1);
+        point_at(&mut h, [60., 26., 16.]);
+        let points = offered(&h).0;
+        assert!(points.iter().any(|p| p.dist(cad_values::Vec3::new(60., 26., 20.)) < 1e-8), "boxes {boxes}: {points:?}");
+        h.step(&json!({"click":{"world":[60, 26, 16]}})).unwrap();
+        h.frames(5);
+        assert_eq!(section_dialog(&h).2.len(), 2);
+        // The plane is made: the keyboard goes to Distance, and the offers go.
+        assert!(h.ctx.memory(|m| m.focused()).is_some(), "boxes {boxes}");
+        point_at(&mut h, [60., 32., 5.]);
+        assert_eq!(offered(&h), (vec![], false), "boxes {boxes}");
+    }
+}
+
+/// Follow reference and the pivot's picks ask for a pick of their own: what they take is offered
+/// while they wait for it, whichever field has the keyboard, and no longer (#44065).
+#[test]
+fn section_follow_and_pivot_offer_their_picks_while_they_wait() {
+    use crate::dialogs::Kind;
+    // Follow a construction plane at 15 mm, then ask for another support.
+    let mut h = bore_block_cut_at(15.);
+    h.app.run("construct.plane.offset", json!({"base":"XY","name":"Datum","offset":15})).unwrap();
+    let datum = h.app.session.doc.find_feature("Datum").unwrap().id;
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs[0].items = vec![solidcraft_engine::Sel::Plane { name: "Datum".into(), feature: Some(datum) }];
+    if let Kind::Section { offset, .. } = &mut d.kind {
+        *offset = "0 mm".into();
+    }
+    h.frames(3);
+    click(&mut h, "section:follow");
+    h.frames(3);
+    click(&mut h, "dialog:action:section_reattach");
+    h.step(&json!({"click":{"handle":"dialog:Distance"}})).unwrap();
+    h.frames(3);
+    let waits = |h: &Harness| matches!(&h.app.dialog.as_ref().unwrap().kind, Kind::Section { placement, .. } if placement.waits_for_pick());
+    assert!(waits(&h));
+    point_at(&mut h, FACE);
+    assert!(offered(&h).1, "the support's plane is offered");
+    point_at(&mut h, RIM);
+    assert!(!offered(&h).0.is_empty());
+
+    for target in [1, 2] {
+        let mut h = bore_block_cut_at(15.);
+        h.step(&json!({"click":{"handle":"dialog:Distance"}})).unwrap();
+        h.frames(3);
+        if let Kind::Section { placement, .. } = &mut h.app.dialog.as_mut().unwrap().kind {
+            placement.target = target;
+        }
+        point_at(&mut h, RIM);
+        assert!(waits(&h) && !offered(&h).0.is_empty(), "target {target}: the points to pick are offered");
+        point_at(&mut h, [60., 10., 10.]);
+        assert!(offered(&h).1, "target {target}: the moved plane is offered");
+        h.step(&json!({"click":{"world":[60, 10, 10]}})).unwrap();
+        h.frames(5);
+        assert!(!waits(&h) && h.app.dialog.as_ref().unwrap().extra.contains_key("pivot"), "target {target}: picked");
+        point_at(&mut h, FACE);
+        assert_eq!(offered(&h), (vec![], false), "target {target}: nothing waits any more");
+    }
 }
