@@ -74,6 +74,8 @@ pub struct HomeState {
     queued: Vec<String>,
     #[cfg(not(target_arch = "wasm32"))]
     rx: Option<std::sync::mpsc::Receiver<Made>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    starter: crate::worker::Starter,
     /// Building a selected sample must not wait for a cold recent file.
     #[cfg(not(target_arch = "wasm32"))]
     sample_rx: Option<std::sync::mpsc::Receiver<Made>>,
@@ -1056,12 +1058,14 @@ fn start_jobs(h: &mut HomeState) {
     let keys = std::mem::take(&mut h.queued);
     let (tx, rx) = std::sync::mpsc::channel();
     let (stop, budget) = (h.stop.clone(), h.cold.clone());
-    let spawned = solidcraft_engine::kernel::kernel_thread("thumbnails").spawn(move || {
+    let started = h.starter.start("thumbnails", keys, move |keys| {
         let Some(cold) = read_then_sweep(keys, &tx, clean_old_pictures) else { return };
         build_cold(cold, &tx, &stop, &budget);
     });
-    if spawned.is_ok() {
-        h.rx = Some(rx);
+    match started {
+        Ok(()) => h.rx = Some(rx),
+        // Asked for again once the starter has waited.
+        Err(keys) => h.queued = keys,
     }
 }
 
@@ -1212,6 +1216,8 @@ fn poll(app: &mut SolveApp, ctx: &egui::Context) {
         done.append(&mut remembered);
         if app.home.rx.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        } else if let Some(wait) = app.home.starter.wait() {
+            ctx.request_repaint_after(wait);
         }
     }
     #[cfg(target_arch = "wasm32")]
@@ -2519,6 +2525,23 @@ mod tests {
         assert!(picture.is_some() && rebuilt.is_none());
         assert!(cached(&key).is_none(), "the portable picture did not rebuild the design");
         std::fs::remove_file(path).unwrap();
+    }
+
+    /// Cards whose picture thread did not start stay asked for and get their answer at a later try (#44490).
+    #[test]
+    fn pictures_whose_thread_did_not_start_are_asked_for_again() {
+        let mut h = HomeState::default();
+        want(&mut h, "samplepic:0");
+        crate::worker::refused(|| start_jobs(&mut h));
+        assert!(h.rx.is_none());
+        start_jobs(&mut h);
+        assert!(h.rx.is_none(), "it waits before it tries again");
+        assert_eq!(h.queued, ["samplepic:0"]);
+        h.starter.waited();
+        start_jobs(&mut h);
+        assert!(h.queued.is_empty());
+        let (key, ..) = h.rx.take().unwrap().recv_timeout(std::time::Duration::from_secs(60)).unwrap();
+        assert_eq!(key, "sample:0");
     }
 
     /// Closing the app with cold recent files still being imported for their pictures stops

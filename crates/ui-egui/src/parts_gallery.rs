@@ -64,6 +64,8 @@ pub struct Gallery {
     /// The pictures the drawing thread sends as it finishes them.
     #[cfg(not(target_arch = "wasm32"))]
     drawing: Option<std::sync::mpsc::Receiver<(String, Option<ui_kit::PreviewImage>)>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    starter: crate::worker::Starter,
     /// The resource a card's picture was handed to the dialog under, while that dialog is open:
     /// freed again once it closes (`show`), so a closed dialog holds no picture of its own.
     handed: Option<String>,
@@ -121,11 +123,9 @@ impl Gallery {
             return;
         }
         let queued = std::mem::take(&mut self.queued);
-        for (key, _) in &queued {
-            self.pictures.insert(key.clone(), None);
-        }
+        let keys: Vec<String> = queued.iter().map(|(key, _)| key.clone()).collect();
         let (tx, rx) = std::sync::mpsc::channel();
-        let spawned = solidcraft_engine::kernel::kernel_thread("part pictures").spawn(move || {
+        let started = self.starter.start("part pictures", queued, move |queued| {
             for (key, recipe) in queued {
                 let image = std::panic::catch_unwind(|| picture(&recipe)).ok().flatten();
                 if tx.send((key, image)).is_err() {
@@ -133,8 +133,13 @@ impl Gallery {
                 }
             }
         });
-        if spawned.is_ok() {
-            self.drawing = Some(rx);
+        match started {
+            Ok(()) => {
+                self.pictures.extend(keys.into_iter().map(|key| (key, None)));
+                self.drawing = Some(rx);
+            }
+            // Asked for again once the starter has waited.
+            Err(queued) => self.queued = queued,
         }
     }
 
@@ -485,6 +490,22 @@ mod tests {
             {"family": "bearing", "name": "Deep groove ball bearing (envelope)", "standard": "ISO 15 (6000/6200/600 series)",
              "sizes": [{"size": "608"}], "lengths": null}
         ]}))
+    }
+
+    /// Pictures whose thread did not start stay queued and are drawn at a later try (#44490).
+    #[test]
+    fn pictures_whose_thread_did_not_start_are_asked_for_again() {
+        let mut gallery = Gallery { queued: vec![("nut".into(), json!({})), ("bolt".into(), json!({}))], ..Gallery::default() };
+        crate::worker::refused(|| gallery.start_drawing());
+        assert!(!gallery.drawing() && gallery.pictures.is_empty());
+        gallery.start_drawing();
+        assert!(!gallery.drawing(), "it waits before it tries again");
+        assert_eq!(gallery.queued.iter().map(|(key, _)| key.as_str()).collect::<Vec<_>>(), ["nut", "bolt"]);
+        gallery.starter.waited();
+        gallery.start_drawing();
+        assert!(gallery.drawing() && gallery.queued.is_empty());
+        let answered: Vec<String> = gallery.drawing.take().unwrap().into_iter().map(|(key, _)| key).collect();
+        assert_eq!(answered, ["nut", "bolt"]);
     }
 
     /// A material the search names opens the dialog on it and does not hide the card (#24215).
