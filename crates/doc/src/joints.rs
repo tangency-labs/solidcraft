@@ -1273,13 +1273,16 @@ thread_local! {
     /// origin lookup reads of the design besides the model ([`lookup_digest`]).
     static FAILURE_SCOPE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
     /// Whether an origin resolved on this thread looked for a face on every body of the model, as
-    /// it does for a name the side's own component lacks (`face::named_face`).
-    static LOOKED_EVERYWHERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// How many origins resolved on this thread were found on a body only because their solve keeps the
-    /// side's part still ([`kept_still`]) and the body's part stands where that one does: another solve
-    /// can keep another part or find them apart, so such a frame is not kept, and a layout made with one
-    /// reads where the parts stand ([`KeptLayout`]).
-    static FOUND_FOR_THIS_SOLVE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// it does for a name the side's own component lacks (`face::named_face`), and the components of the
+    /// bodies it was found on then: where they stand decides the origin's place.
+    static LOOKED_EVERYWHERE: std::cell::RefCell<Option<Vec<u64>>> = const { std::cell::RefCell::new(None) };
+    /// Whether an origin resolved on this thread was found on a body only because this solve keeps the
+    /// side's part still ([`kept_still`]): another solve can keep another part, so it is not kept.
+    static FOUND_FOR_THIS_SOLVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// How many origins resolved on this thread were found on another component's body, whose place in
+    /// the design then gives theirs ([`face::seen_from`]), looked for or kept from when they were: a
+    /// layout made with one reads where the parts stand ([`KeptLayout`]).
+    static FOUND_ON_ANOTHER_PART: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// While a solve runs: the occurrences it keeps still though they aren't grounded ([`kept_still`]),
     /// once they were asked for.
     static KEPT_STILL: std::cell::RefCell<Option<Option<std::rc::Rc<BTreeSet<u64>>>>> = const { std::cell::RefCell::new(None) };
@@ -2164,6 +2167,18 @@ fn axis_ref(doc: &Document, st: &ModelState, occurrence: u64, side: (u64, &[u64]
             }
         }
         AxisRef::Target(AxisTarget::Geo { geo }) => {
+            // An edge or a face is picked in the part's own coordinates, where a body of another
+            // part can have one at the same place: it is looked for on the part's own bodies first.
+            let own = matches!(geo, crate::construct::GeoRef::Edge { .. } | crate::construct::GeoRef::Face { .. }).then(|| {
+                let mut own = ModelState::default();
+                own.bodies = component_bodies(doc, st, comp).into_iter().cloned().collect();
+                own
+            });
+            let on_own = |own: &&ModelState| {
+                let ctx = crate::construct::Ctx { doc, vals: params.values(), st: own, depth: 0, component: comp };
+                crate::construct::line(&ctx, geo).is_ok()
+            };
+            let st = own.as_ref().filter(on_own).unwrap_or(st);
             let ctx = crate::construct::Ctx { doc, vals: params.values(), st, depth: 0, component: comp };
             let (origin, dir) = crate::construct::line(&ctx, geo)?;
             let offset = match geo {
@@ -2286,21 +2301,25 @@ fn resolve_on_part_with<'a, B: IntoIterator<Item = &'a crate::ModelBody>>(
     // Geometry snaps search the component's bodies, but their frames do not depend on the
     // joint's values: kept for as long as the component's bodies are the same. A face on none of
     // them (its body was made a part since) is looked for on every body: such a frame is kept for
-    // as long as all of them are the same (#41805).
+    // as long as all of them are the same (#41805) and the components they are in stand where they did (#41827).
     if o.snap.uses_body_only_cache() {
         let kept = origin_key(doc, o, bodies_for);
         // Whether a joint can move the part decides whether a face on them counts (`face::held_in_place`).
-        let everywhere = || {
+        let everywhere = |owners: &[u64]| {
             let (mut key, bodies) = origin_key(doc, o, &|_| &st.bodies)?;
             key.2.push(u64::from(face::held_in_place(doc, key.1)));
+            for owner in owners {
+                key.2.extend(face::seen_from(doc, key.1, *owner)?.iter().flatten().map(|v| v.to_bits()));
+            }
             Some((key, bodies))
         };
         match kept.as_ref().and_then(|(key, bodies)| st.origin_frames.get(key, bodies)) {
-            Some(Some(found)) => return Ok(found),
-            Some(None) => {
-                if let Some((key, bodies)) = everywhere()
-                    && let Some(Some(found)) = st.origin_frames.get(&key, &bodies)
+            Some(Ok(found)) => return Ok(found),
+            Some(Err(owners)) => {
+                if let Some((key, bodies)) = everywhere(&owners)
+                    && let Some(Ok(found)) = st.origin_frames.get(&key, &bodies)
                 {
+                    FOUND_ON_ANOTHER_PART.set(FOUND_ON_ANOTHER_PART.get() + owners.len());
                     return Ok(found);
                 }
             }
@@ -2314,8 +2333,8 @@ fn resolve_on_part_with<'a, B: IntoIterator<Item = &'a crate::ModelBody>>(
         {
             return Err(failed);
         }
-        LOOKED_EVERYWHERE.set(false);
-        let found_before = FOUND_FOR_THIS_SOLVE.get();
+        LOOKED_EVERYWHERE.set(None);
+        FOUND_FOR_THIS_SOLVE.set(false);
         let made = match resolve_snap(doc, st, o, side, params, false) {
             Ok(made) => made,
             Err(e) => {
@@ -2331,15 +2350,15 @@ fn resolve_on_part_with<'a, B: IntoIterator<Item = &'a crate::ModelBody>>(
         };
         st.origin_frames.note_resolved();
         if let Some((key, bodies)) = kept {
-            if LOOKED_EVERYWHERE.get() {
-                st.origin_frames.put(key, None, bodies);
-                if FOUND_FOR_THIS_SOLVE.get() == found_before
-                    && let Some((key, bodies)) = everywhere()
+            if let Some(owners) = LOOKED_EVERYWHERE.take() {
+                if !FOUND_FOR_THIS_SOLVE.get()
+                    && let Some((key, bodies)) = everywhere(&owners)
                 {
-                    st.origin_frames.put(key, Some(made), bodies);
+                    st.origin_frames.put(key, Ok(made), bodies);
                 }
+                st.origin_frames.put(key, Err(owners), bodies);
             } else {
-                st.origin_frames.put(key, Some(made), bodies);
+                st.origin_frames.put(key, Ok(made), bodies);
             }
         }
         return Ok(made);
@@ -5000,7 +5019,11 @@ pub fn solve_holding_with_analysis(doc: &Document, st: &ModelState, held: &Held,
             let _kept = KeptStillScope::new(Some(BTreeSet::new()));
             expanded.fold(doc, solve_as_given(doc, &expanded.assembly, st, held, analysis, expanded.start()))
         }
-        None => placed::kept_dof(doc, solve_as_given(doc, &doc.assembly, st, held, analysis, Start::default()), None),
+        None => {
+            let carried = carried::assembly(doc, st);
+            let asm = carried.as_ref().unwrap_or(&doc.assembly);
+            placed::kept_dof(doc, solve_as_given(doc, asm, st, held, analysis, Start::default()), None)
+        }
     }
 }
 
@@ -5029,7 +5052,14 @@ pub fn solve_holding_on(doc: &Document, st: &ModelState, held: &Held, analysis: 
             let _kept = KeptStillScope::new(Some(BTreeSet::new()));
             expanded.fold(doc, solve_as_given(doc, &expanded.assembly, st, held, analysis, expanded.start()))
         }
-        None => placed::kept_dof(doc, solve_as_given_on(doc, &doc.assembly, st, held, analysis, Start::default(), Some(layout)), None),
+        None => {
+            // A layout is the design's own joints': not those with a side put on the part that carries its body.
+            let sol = match carried::assembly(doc, st) {
+                Some(carried) => solve_as_given(doc, &carried, st, held, analysis, Start::default()),
+                None => solve_as_given_on(doc, &doc.assembly, st, held, analysis, Start::default(), Some(layout)),
+            };
+            placed::kept_dof(doc, sol, None)
+        }
     }
 }
 
@@ -5285,7 +5315,8 @@ impl<'a> Prepared<'a> {
     /// active, flexible occurrences of linked subassemblies, component-pattern copies or
     /// associative mirror images placed from their sources, two joints of one id, two occurrences
     /// that more than one joint joins (the solve may take them as one rigid joint,
-    /// [`rigid_pairs`]), or a stored value that is not finite. Such a design is solved as before.
+    /// [`rigid_pairs`]), a joint to a body in a part that joints move ([`carried`]), or a stored
+    /// value that is not finite. Such a design is solved as before.
     pub fn new(doc: &'a Document, st: &'a ModelState, held_contents: &'a [Joint]) -> Option<Self> {
         Self::new_on(doc, st, held_contents, None)
     }
@@ -5294,6 +5325,9 @@ impl<'a> Prepared<'a> {
     /// kept for this step when it serves the design, else laid out and kept.
     pub fn new_on(doc: &'a Document, st: &'a ModelState, held_contents: &'a [Joint], layout: Option<&mut SharedLayout>) -> Option<Self> {
         if !matches!(doc.active_assembly(), std::borrow::Cow::Borrowed(_)) || placed::expand(doc, st).is_some() {
+            return None;
+        }
+        if carried::assembly(doc, st).is_some() {
             return None;
         }
         let asm = &doc.assembly;
@@ -5425,9 +5459,9 @@ fn finite(vals: &Values) -> bool {
 /// - the placements it read: the fixed occurrences' (the grounded, and the one each joined group
 ///   nothing fixed reaches is held by) as the design places them now; and every occurrence's,
 ///   where an origin reads one ([`reads_placements`]: a datum plane or axis mapped into its part, a
-///   construction plane not evaluated, an origin inside a subassembly), an origin was found on a
-///   body that used its part's own up only while the two parts stand in one place
-///   ([`FOUND_FOR_THIS_SOLVE`]), or a joint's origin could not be found (a rigid one then holds
+///   construction plane not evaluated, an origin inside a subassembly), an origin was found on
+///   another component's body, where the design has that from its own part
+///   ([`FOUND_ON_ANOTHER_PART`]), or a joint's origin could not be found (a rigid one then holds
 ///   its parts as they stand);
 /// - the joint values only through whether each step along the tree could be taken: a layout is
 ///   kept only where every value was finite and every step tried was taken, and served only for
@@ -5440,8 +5474,9 @@ fn finite(vals: &Values) -> bool {
 /// the mirrors that follow them and, working expressions and couplings out again, joint offsets,
 /// angles, limits and link ratios, which the comparisons above take in. A design whose solve is
 /// more than its own joints laid out once (another assembly active, flexible occurrences of linked
-/// subassemblies, two joints of one id, two occurrences joined twice, component-pattern copies or
-/// associative mirror images) is laid out at every use, as before.
+/// subassemblies, two joints of one id, two occurrences joined twice, a joint to a body in a part
+/// that joints move ([`carried`]), component-pattern copies or associative mirror images) is laid
+/// out at every use, as before.
 pub struct SharedLayout<'s> {
     st: &'s ModelState,
     /// The state as it is shared, where the layout may be carried on with it ([`SharedLayout::carried`]).
@@ -5516,9 +5551,9 @@ impl<'s> SharedLayout<'s> {
                 };
             }
         }
-        let (before, found_before) = (sol.errors.len(), FOUND_FOR_THIS_SOLVE.get());
+        let (before, found_before) = (sol.errors.len(), FOUND_ON_ANOTHER_PART.get());
         let mut built = build(doc, asm, st, held_contents, vals, sol, Start::default());
-        let found_for_this_solve = FOUND_FOR_THIS_SOLVE.get() != found_before;
+        let found_on_another_part = FOUND_ON_ANOTHER_PART.get() != found_before;
         self.laid += 1;
         if shared && built.stepped && !built.patterns {
             // The loops' groups, worked out once for the layout: they read only the tree, the
@@ -5528,7 +5563,7 @@ impl<'s> SharedLayout<'s> {
                 built.groups = Some(Arc::new(loop_groups(&built.tree, &built.closing, asm, &set_values(asm))));
             }
             let errors = sol.errors.get(before..).unwrap_or_default();
-            self.kept = Some(Box::new(KeptLayout::of(doc, st, held_contents, &built, errors, &sol.fixed, found_for_this_solve)));
+            self.kept = Some(Box::new(KeptLayout::of(doc, st, held_contents, &built, errors, &sol.fixed, found_on_another_part)));
         }
         built
     }
@@ -5574,14 +5609,14 @@ impl KeptLayout {
         built: &Built,
         errors: &[(u64, String, String)],
         fixed_ids: &[u64],
-        found_for_this_solve: bool,
+        found_on_another_part: bool,
     ) -> KeptLayout {
         let asm = &doc.assembly;
         let joints: Vec<Joint> = asm.joints.iter().chain(held_contents).map(|j| Joint { values: Vec::new(), ..j.clone() }).collect();
         // A joint left out reads where its parts stand when it is rigid (and an error can come of
         // a placement read); an origin can read placements too ([`reads_placements`]), and so did
-        // one found only because two parts stand in one place (`found_for_this_solve`).
-        let reads = found_for_this_solve
+        // one found on another part's body (`found_on_another_part`).
+        let reads = found_on_another_part
             || !errors.is_empty()
             || joints.iter().filter(|j| !j.suppressed).any(|j| reads_placements(st, &j.a) || reads_placements(st, &j.b));
         KeptLayout {
@@ -6523,6 +6558,8 @@ pub use relations::relation_values;
 #[path = "joints_rigid_groups.rs"]
 mod rigid_groups;
 pub use rigid_groups::RigidGroup;
+#[path = "joints_carried.rs"]
+mod carried;
 #[path = "joints_rigid_pairs.rs"]
 mod rigid_pairs;
 #[path = "joints_welded.rs"]
@@ -8749,6 +8786,105 @@ mod tests {
         assert_eq!(errors, [0, 0, 0, 1], "the face is found until the result's part has moved");
         // The first solve moves the other part onto the face, the third turns the result's part.
         assert_eq!(layout.counts(), (3, 1), "laid out again once a part moved, served where none did");
+    }
+
+    /// `Goal` has the post, whose face at x 0 the joint of `Cap` names on another part. Joint 1 turns `Arm`
+    /// on the design. Joint 2 joins `Cap` to that face on `Arm` where `Goal` is grounded, 30 mm away; else
+    /// joint 1 turns `Goal` in place of `Arm` and joint 2 has the face on the design itself. Gives the
+    /// occurrence of `Cap`.
+    fn on_a_post_in_another_part(goal_grounded: bool) -> (Document, Arc<ModelState>, u64) {
+        let mut doc = Document::default();
+        let [goal, arm, cap] = ["Goal", "Arm", "Cap"].map(|name| doc.add_component(Some(name), 0).unwrap());
+        for o in &mut doc.occurrences {
+            o.grounded = goal_grounded && o.component == goal;
+            if o.component == goal {
+                o.transform = shift(30.0, 0.0, 0.0);
+            }
+        }
+        let [length, width, height] = ["10"; 3].map(Into::into);
+        let corner = crate::point_expr(Vec3::ZERO);
+        let kind = FeatureKind::Box { corner, length, width, height, operation: crate::Operation::NewBody, centred: false, turn: None };
+        doc.add_feature_in(kind, None, goal).unwrap();
+        let mut model = crate::Model::new();
+        model.evaluate(&doc);
+        let st = model.state();
+        let pick = Vec3::new(0.0, 5.0, 5.0);
+        let face = face_name_at(&doc, &st, goal, pick, false);
+        assert!(face.is_some(), "the post's face has a name");
+
+        let [goal, arm, cap] = [goal, arm, cap].map(|c| doc.occurrences.iter().find(|o| o.component == c).unwrap().id);
+        let at = |occurrence, x: f64| JointOrigin::new(occurrence, Snap::Point { point: Vec3::new(x, 0.0, 0.0), z: None, x: None });
+        let (turned, side) = if goal_grounded { (arm, arm) } else { (goal, 0) };
+        let ends =
+            [(at(0, 0.0), at(turned, 0.0)), (JointOrigin::new(side, Snap::FaceCenter { pick, face, x: None, mesh_centre: false }), at(cap, 0.0))];
+        let mut asm = chain(2, 0.5);
+        asm.links.clear();
+        for (j, (a, b)) in asm.joints.iter_mut().zip(ends) {
+            // Flipped: at 0 the part turned stands where it was made.
+            (j.a, j.b, j.values, j.limits, j.flip) = (a, b, vec![0.0], vec![None], true);
+        }
+        doc.assembly = asm;
+        (doc, st, cap)
+    }
+
+    /// A joint's face is on a body in another component, which is grounded: the origin is where the design
+    /// has that body from the joint's own part. Once another joint moved that part, the design is laid out
+    /// again, and each solve is the one a fresh layout gives, whether the origin was looked for or kept from
+    /// an earlier solve when the layout was made.
+    #[test]
+    fn a_layout_is_laid_out_again_where_a_face_on_another_part_is_seen_from_elsewhere() {
+        for kept_before in [false, true] {
+            let (mut doc, st, cap) = on_a_post_in_another_part(true);
+            let mut layout = SharedLayout::new(&st);
+            let mut caps = Vec::new();
+            for turn in [0.0, 0.4] {
+                doc.assembly.joints[0].values = vec![turn];
+                // Twice: the first solve moves the arm, the second finds it moved.
+                for k in 0..2 {
+                    let fresh = || solve_holding_with_analysis(&doc, &st, &Held::new(), Analysis::Placement);
+                    let before = kept_before.then(fresh);
+                    let shared = solve_holding_on(&doc, &st, &Held::new(), Analysis::Placement, &mut layout);
+                    assert!(shared.errors.is_empty(), "{:?}", shared.errors);
+                    same_solve(&shared, &before.unwrap_or_else(fresh), &format!("kept before {kept_before}, turned {turn}, solve {k}"));
+                    caps.push(format!("{:?}", shared.world.get(&cap)));
+                    doc.apply_joint_solution(&shared);
+                }
+            }
+            assert_ne!(caps[2], caps[3], "the face is seen from where the arm stands");
+            // The first solve moves the cap onto the face, the third turns the arm.
+            assert_eq!(layout.counts(), (3, 1), "kept before {kept_before}: laid out again once a part moved, served where none did");
+        }
+    }
+
+    /// A joint's face is on a body in another component that a joint moves ([`carried`]): the solve takes that
+    /// side on the part that carries the body, which is not the layout of the design's own joints. Solves and
+    /// reaches given a layout are those without one, and none is laid out through it.
+    #[test]
+    fn a_joint_on_a_body_that_joints_carry_is_not_served_from_a_layout() {
+        let (mut doc, st, cap) = on_a_post_in_another_part(false);
+        let mut layout = SharedLayout::new(&st);
+        for turn in [0.0, 0.4, 0.9] {
+            doc.assembly.joints[0].values = vec![turn];
+            for analysis in [Analysis::Placement, Analysis::DegreesOfFreedom, Analysis::PairFreedom] {
+                let shared = solve_holding_on(&doc, &st, &Held::new(), analysis, &mut layout);
+                same_solve(&shared, &solve_holding_with_analysis(&doc, &st, &Held::new(), analysis), &format!("turned {turn}, {analysis:?}"));
+            }
+            let (point, to) = (Vec3::new(5.0, 0.0, 0.0), Vec3::new(20.0, 25.0, 5.0));
+            let r = Reach { occurrence: cap, point, to, axis: None, joints: None, path: Vec::new(), scope: ReachScope::Chain };
+            let found = reach_on(&doc, &st, &r, &mut layout);
+            assert!(found.as_ref().is_ok_and(|x| x.values.contains_key(&1)), "the cap goes with the post's part: {found:?}");
+            same_reach(&found, &reach(&doc, &st, &r), &format!("turned {turn}, reach"));
+            let (mut carry, mut own) = (FrameCarry::default(), FrameCarry::default());
+            same_reach(
+                &reach_frame_on(&doc, &st, &r, &mut carry, &mut layout),
+                &reach_frame(&doc, &st, &r, &mut own),
+                &format!("turned {turn}, frame"),
+            );
+            assert!(Prepared::new_on(&doc, &st, &[], Some(&mut layout)).is_none(), "turned {turn}");
+            let moved = solve_holding_on(&doc, &st, &Held::new(), Analysis::Placement, &mut layout);
+            doc.apply_joint_solution(&moved);
+        }
+        assert_eq!(layout.counts(), (0, 0), "nothing laid out through the layout");
     }
 
     /// A layout carried from each step to the next on one model state serves the next step's

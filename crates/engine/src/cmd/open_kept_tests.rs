@@ -1100,6 +1100,13 @@ fn an_edit_that_names_the_body_leaves_one_body_and_says_so() {
         // 20 mm more of the 40 x 10 section.
         assert!((volume(&s, "Slab") - (15079.545 + 8000.0)).abs() < 1e-2, "{:?}", volumes(&s));
     }
+    // Rolled back to before the feature, which makes no body then.
+    let mut s = Session::default();
+    s.execute("doc.open", &json!({"path": path})).unwrap();
+    s.execute("timeline.rollback", &json!({"position": 0})).unwrap();
+    s.execute("timeline.redefine", &plate(70.0, "Plate")).unwrap();
+    s.execute("timeline.rollback", &json!({"position": "end"})).unwrap();
+    one(&s, "Plate");
     // The reply of the command itself says it.
     let mut s = Session::default();
     s.execute("doc.open", &json!({"path": path})).unwrap();

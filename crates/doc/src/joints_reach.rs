@@ -182,6 +182,8 @@ pub struct ReachDesign<'d> {
     asked: u64,
     r: Reach,
     expanded: Option<super::placed::Expanded>,
+    /// The joints with each side on a body that joints carry in another part put on that part.
+    carried_sides: Option<Assembly>,
     held_contents: Vec<Joint>,
     collapsed: Option<super::rigid_pairs::Collapsed>,
 }
@@ -202,24 +204,25 @@ impl<'d> ReachDesign<'d> {
             Reach { occurrence, point: crate::apply_point(&carried, r.point), axis, path: Vec::new(), ..r.clone() }
         };
         let held_contents = active.held_joints(st);
+        let carried_sides = if expanded.is_none() { super::carried::assembly(&active, st) } else { None };
         // As the solve takes them: two occurrences several joints lock together are one rigid joint,
         // which adds no values to the chain or its loops.
-        let asm = expanded.as_ref().map_or(&active.assembly, |x| &x.assembly);
+        let asm = expanded.as_ref().map(|x| &x.assembly).or(carried_sides.as_ref()).unwrap_or(&active.assembly);
         let collapsed = super::rigid_pairs::collapse(&active, asm, st, &Held::new(), &held_contents);
-        ReachDesign { active, st, asked, r, expanded, held_contents, collapsed }
+        ReachDesign { active, st, asked, r, expanded, carried_sides, held_contents, collapsed }
     }
 
     /// The reaches on it, its joint graph laid out by `layout` where that is given and serves the
     /// design. An error says why nothing can move, whichever joints are given.
     pub fn reaches(&self, layout: Option<&mut SharedLayout>) -> Result<Reaches<'_>, String> {
-        let ReachDesign { active, st, r, expanded, held_contents, collapsed, .. } = self;
+        let ReachDesign { active, st, r, expanded, carried_sides, held_contents, collapsed, .. } = self;
         let doc = &**active;
-        let asm = expanded.as_ref().map_or(&doc.assembly, |x| &x.assembly);
+        let asm = expanded.as_ref().map(|x| &x.assembly).or(carried_sides.as_ref()).unwrap_or(&doc.assembly);
         let asm = collapsed.as_ref().map_or(asm, |c| &c.assembly);
         let vals = joint_values(asm);
         // A layout is kept for the design's own assembly only: `asm` is that where nothing was
-        // expanded or collapsed.
-        let own = matches!(active, Cow::Borrowed(_)) && expanded.is_none() && collapsed.is_none();
+        // expanded, carried or collapsed.
+        let own = matches!(active, Cow::Borrowed(_)) && expanded.is_none() && carried_sides.is_none() && collapsed.is_none();
         let built = match layout.filter(|_| own) {
             Some(layout) => layout.built(doc, st, held_contents, &vals, &mut Solution::default()),
             None => {
