@@ -776,7 +776,10 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
         return;
     }
     draw_normal_arrows(app, painter, proj, &d);
-    if let Kind::Measure { result, show, labels, dual_units, .. } = &mut d.kind {
+    if let Kind::Measure { result, show, labels, dual_units, holes, .. } = &mut d.kind {
+        if !d.collapsed && app.deferred.is_none() {
+            crate::hole_stacks::overlay(holes, &app.session, painter, proj);
+        }
         labels.start_frame();
         if !ui.input(|i| i.pointer.primary_down()) {
             labels.grab = None;

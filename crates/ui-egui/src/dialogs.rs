@@ -656,6 +656,7 @@ crate::dialog_descriptor::dialog_descriptors! {
             /// Measure one or two picked items (vertices, edges, faces), the spacing of several round
             /// ones or the area inside several edges: the result of the last measurement and the items it was for.
             Measure {
+                holes: Box<crate::hole_stacks::Draft>,
                 /// Show an additional metric or inch readout without changing design units.
                 dual_units: bool,
                 /// Show signed offsets along the axes of the part that owns both faces.
@@ -2067,6 +2068,7 @@ impl Dialog {
             ),
             "inspect.measure" => Dialog::new(
                 Kind::Measure {
+                    holes: Box::new(crate::hole_stacks::Draft::new(s)),
                     dual_units: false,
                     part_axes: false,
                     spacing: false,

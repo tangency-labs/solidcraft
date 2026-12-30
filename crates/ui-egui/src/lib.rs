@@ -175,6 +175,7 @@ pub mod hole_presets;
 pub(crate) mod hole_refs;
 #[cfg(test)]
 mod hole_refs_ui_tests;
+mod hole_stacks;
 pub mod home;
 pub mod i18n;
 #[cfg(test)]

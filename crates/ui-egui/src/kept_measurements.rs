@@ -27,7 +27,7 @@ use crate::dialogs::{Dialog, Kind, measured_design};
 /// What a list was measured in: the design ([`measured_design`]) with its parts where they showed,
 /// as the results above the list are measured (an exploded view, a motion being previewed).
 #[derive(Clone, PartialEq)]
-struct Design {
+pub(crate) struct Design {
     model: (String, usize, u64),
     moves: BTreeMap<u64, Mat>,
     dragged: BTreeMap<u64, Mat>,
@@ -35,7 +35,7 @@ struct Design {
 }
 
 impl Design {
-    fn shown(s: &Session) -> Self {
+    pub(crate) fn shown(s: &Session) -> Self {
         Design { model: measured_design(s), moves: s.pending_moves.clone(), dragged: s.drag_moves().clone(), poses: s.pending_poses.clone() }
     }
 }

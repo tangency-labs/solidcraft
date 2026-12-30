@@ -1447,3 +1447,85 @@ fn measure_area_option_gives_the_area_inside_an_opening() {
     h.frames(3);
     assert!(matches!(&h.app.dialog.as_ref().unwrap().kind, Kind::Measure { spacing: true, enclosed: false, .. }));
 }
+
+#[cfg(feature = "solidcore")]
+fn bore_draft(h: &Harness) -> &crate::hole_stacks::Draft {
+    let Kind::Measure { holes, .. } = &h.app.dialog.as_ref().unwrap().kind else { panic!("Measure closed") };
+    holes
+}
+
+#[cfg(feature = "solidcore")]
+fn check_bores(h: &mut Harness) {
+    press(h, "bores:check");
+    while bore_draft(h).busy() {
+        std::thread::yield_now();
+        h.frames(1);
+    }
+    h.frames(2);
+}
+
+#[cfg(feature = "solidcore")]
+fn open_bores(h: &mut Harness) {
+    h.call("ui.resize", json!({"width":1280,"height":1200}));
+    h.app.start("inspect.measure");
+    h.frames(3);
+    press(h, "dialog:section:Hole stacks");
+    check_bores(h);
+}
+
+/// A bore entering the 80 by 40 by 30 block along Y runs for 40 mm.
+/// The table must keep the original selection, even after lighting a row.
+#[cfg(feature = "solidcore")]
+#[test]
+fn bore_table_reads_a_selected_body_and_returns_the_selection() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length":80,"width":40,"height":30,"body_name":"Block"})).unwrap();
+    h.app.run("solid.hole", json!({"position":[40,0,15],"direction":[0,1,0],"diameter":12,"depth":"","targets":["Block"]})).unwrap();
+    let holes = h.app.run("inspect.holes", json!({"body":"Block"})).unwrap();
+    assert_eq!(holes["holes"][0]["depth"].as_f64(), Some(40.0));
+    let before = h.app.session.doc.to_json();
+    let selected = vec![Sel::Body { name: "Block".into() }];
+    h.app.session.selection = selected.clone();
+    open_bores(&mut h);
+    press(&mut h, "dialog:list:bore_0_0");
+    assert_eq!(bore_draft(&h).lit_layers(&h.app.session), 1);
+    assert!(h.app.session.selection.is_empty());
+    crate::dialogs::cancel(&mut h.app);
+    assert_eq!(h.app.session.selection, selected);
+    assert!(h.app.dialog.is_none());
+    assert_eq!(h.app.session.doc.to_json(), before);
+}
+
+/// A pending placement is already visible. The old two-layer highlight must
+/// disappear before the next check, even though no history entry has changed.
+#[cfg(feature = "solidcore")]
+#[test]
+fn bore_table_invalidates_a_stack_when_a_plate_moves() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    for (id, params) in [
+        ("solid.box", json!({"length":40,"width":30,"height":10,"body_name":"Base"})),
+        ("solid.hole", json!({"position":[20,15,10],"direction":[0,0,-1],"diameter":6,"depth":"","targets":["Base"]})),
+        ("component.create", json!({"name":"Cover","grounded":false})),
+        ("solid.box", json!({"corner":[0,0,10],"length":40,"width":30,"height":10,"operation":"new_body","body_name":"Lid"})),
+        ("solid.hole", json!({"position":[20,15,20],"direction":[0,0,-1],"diameter":6,"depth":"","targets":["Lid"]})),
+        ("component.activate", json!({"component":"root"})),
+    ] {
+        h.app.run(id, params).unwrap();
+    }
+    h.app.session.selection.clear();
+    open_bores(&mut h);
+    press(&mut h, "dialog:list:bore_0_0");
+    assert_eq!(bore_draft(&h).lit_layers(&h.app.session), 2);
+    let (id, mut pose) = h.app.session.doc.occurrences.first().map(|o| (o.id, o.transform)).unwrap();
+    pose[3][0] += 0.20;
+    h.app.session.drag_preview = Some(solidcraft_engine::DragPreview { design: h.app.session.doc.clone(), moves: [(id, pose)].into() });
+    assert_eq!(bore_draft(&h).lit_layers(&h.app.session), 0);
+    h.frames(3);
+    assert!(crate::scenario::handle_at("dialog:list:bore_0_0").is_none());
+    check_bores(&mut h);
+    assert!(crate::scenario::handle_at("dialog:list:bore_1_0").is_some());
+    press(&mut h, "dialog:list:bore_0_0");
+    assert_eq!(bore_draft(&h).lit_layers(&h.app.session), 1);
+}
