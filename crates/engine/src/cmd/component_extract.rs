@@ -5986,8 +5986,8 @@ mod tests {
     }
 
     /// Where a round hole's seam lies is no part of the solid: the same holes drawn in a sketch
-    /// turned a quarter turn, or drilled from the other side, are the same, and a hole 2 mm off is
-    /// told apart whatever its seam.
+    /// turned a quarter turn, or drilled from the other side, are the same, and so is the plate turned
+    /// half round onto itself; a hole 2 mm off is told apart whatever its seam.
     #[test]
     fn the_seam_of_a_hole_is_no_part_of_the_solid() {
         use crate::cmd::open_saved_model::difference;
@@ -6010,10 +6010,17 @@ mod tests {
         let plain = drawn(&holes, false);
         let model = |b: &solidcraft_kernel::Body| ModelBody::new("Plate".into(), b.clone(), 0);
         let same = |other: &solidcraft_kernel::Body| (same_solid(&plain, other).unwrap(), same_solid(other, &plain).unwrap());
-        // Where the seam lies is the kernel's: from the sketch's start, or always on the same side.
-        let others = [("a quarter turn", drawn(&holes, true)), ("from the other side", from_below)];
-        assert!(others.iter().any(|(_, other)| difference(&model(&plain), Some(&model(other))).is_some()), "a seam lies elsewhere in one of them");
-        for (what, other) in others {
+        // Where a hole's seam starts is the kernel's: from the sketch's start, or always on the same
+        // side. Half a turn about its middle puts the plate on itself, each hole in the other's
+        // place, with the seams on the opposite side whatever the kernel.
+        let turned = {
+            let mut s = Session::default();
+            plate_drawn_turned(&mut s, "Plate", &holes, false);
+            run(&mut s, "solid.move", json!({"bodies": ["Plate"], "origin": [50, 30, 0], "axis": [0, 0, 1], "angle": 180}));
+            body(&s)
+        };
+        assert!(difference(&model(&plain), Some(&model(&turned))).is_some(), "half a turn: its seams lie elsewhere");
+        for (what, other) in [("a quarter turn", drawn(&holes, true)), ("from the other side", from_below), ("half a turn", turned)] {
             assert_eq!(same(&other), (true, true), "{what}");
         }
         let off = [("2 mm", [[22.0, 15.0], [80.0, 45.0]]), ("evenly", [[30.0, 15.0], [70.0, 45.0]]), ("mirrored", [[80.0, 15.0], [20.0, 45.0]])];
