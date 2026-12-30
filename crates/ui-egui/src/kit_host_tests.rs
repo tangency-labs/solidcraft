@@ -178,6 +178,7 @@ mod fields {
     #[test]
     fn dropdown_popups_own_escape_and_return_focus_without_canceling_the_window() {
         use std::cell::Cell;
+        crate::test_support::host_data();
         let previous = solidcraft_theme::is_dark();
         for dark in [false, true] {
             solidcraft_theme::set_dark(dark);
@@ -199,12 +200,8 @@ mod fields {
                                     dropdown(ui, "units", &mut 0, &["mm", "in"]);
                                 });
                                 row(ui, "Visual style", |ui| {
-                                    let options = crate::navigation_slots::VISUAL_STYLES.map(|(_, label)| label);
-                                    let icons = crate::navigation_slots::VISUAL_STYLES
-                                        .iter()
-                                        .enumerate()
-                                        .map(|(index, (_, label))| (*label, crate::navigation_slots::visual_style_icon(index as u8)))
-                                        .collect::<Vec<_>>();
+                                    let icons = crate::navigation_slots::visual_style_options();
+                                    let options = icons.map(|(label, _)| label);
                                     let mut choice = selected.get();
                                     let choices = |ui: &mut Ui| {
                                         for (index, option) in options.iter().enumerate() {
@@ -354,6 +351,7 @@ mod fields {
     #[test]
     fn navigation_dropdown_popups_own_escape_and_return_focus_without_canceling_the_window() {
         use std::cell::Cell;
+        crate::test_support::host_data();
         let previous = solidcraft_theme::is_dark();
         for dark in [false, true] {
             solidcraft_theme::set_dark(dark);
@@ -375,7 +373,7 @@ mod fields {
                                     dropdown(ui, "units", &mut 0, &["mm", "in"]);
                                 });
                                 row(ui, "Visual style", |ui| {
-                                    let options = crate::navigation_slots::VISUAL_STYLES.map(|(_, label)| label);
+                                    let options = crate::navigation_slots::visual_style_options().map(|(label, _)| label);
                                     let mut choice = selected.get();
                                     let choices = |ui: &mut Ui| {
                                         for (index, option) in options.iter().enumerate() {
