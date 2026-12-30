@@ -195,6 +195,7 @@ pub(crate) fn is_refused_export(req: &ControlRequest, scope: Option<&solidcraft_
 /// ([`solidcraft_engine::control_pending::command_reads_only`]) left on the window thread is
 /// listed with why in `copy_read_audit_tests`: a new one is classed there or here.
 const READ_ON_A_COPY: &[&str] = &[
+    "annotation.graphics.read",
     "drawing.scene",
     "drawing.view.snapshot",
     "model.mesh",
@@ -421,8 +422,9 @@ fn whole_request(session: &solidcraft_engine::Session, req: &ControlRequest) -> 
         return None;
     }
     let (command, _) = executed(&req.params)?;
-    // A paste is computed ahead, as other commands are ([`begin_ahead`]).
-    let id = spec_id(command).filter(|id| crate::deferred::computes_whole(id) && !crate::paste_job::runs(id))?;
+    // An agent's paste and Auto Constrain are computed ahead, as other commands are ([`begin_ahead`]).
+    let id =
+        spec_id(command).filter(|id| crate::deferred::computes_whole(id) && !crate::paste_job::runs(id) && !crate::deferred::auto_constrains(id))?;
     let params = crate::control_params::parse::<crate::control_params::Execute>(&req.params).ok()?.params();
     if id != crate::sketch_from_section::CMD {
         return Some((id, params));
@@ -619,6 +621,7 @@ const READ_ONLY_COMMANDS: &[&str] = &[
     "doc.info",
     "engine.commands",
     "engine.describe",
+    "annotation.graphics.read",
     "body.list",
     "body.topology",
     "browser.find",
@@ -5835,10 +5838,17 @@ mod tests {
         }
         h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
         assert!(whole_request(&h.app.session, &request(json!({"section": second})).0).is_none());
-        // An agent's paste, whole on a worker when it is asked for in the window, stays computed ahead.
-        for command in [crate::paste_job::HERE, crate::paste_job::FROM_DESIGN] {
-            let paste = ControlRequest::new("engine.execute", json!({"command": command, "params": {}})).0;
-            assert!(crate::deferred::computes_whole(command) && whole_request(&h.app.session, &paste).is_none(), "{command}");
+        // An agent's paste and Auto Constrain, whole on a worker when they are asked for in the
+        // window, go the way of other commands.
+        for command in [
+            crate::paste_job::HERE,
+            crate::paste_job::FROM_DESIGN,
+            "sketch.auto_constrain",
+            "sketch.auto_constrain_from_datum",
+            "sketch.finish_auto_constrain",
+        ] {
+            let request = ControlRequest::new("engine.execute", json!({"command": command, "params": {}})).0;
+            assert!(crate::deferred::computes_whole(command) && whole_request(&h.app.session, &request).is_none(), "{command}");
         }
     }
 

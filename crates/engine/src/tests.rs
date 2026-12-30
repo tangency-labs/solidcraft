@@ -3541,6 +3541,7 @@ mod round_over_two_holes_saved;
 mod round_past_slanted_wall_saved;
 mod round_under_taller_wall_saved;
 mod rounded_boxes_join;
+mod rounded_end_shell_saved;
 mod rounded_loft_face;
 mod rounds_at_chamfer_size_saved;
 mod rounds_in_turns_left_sharp_saved;
@@ -15852,8 +15853,9 @@ fn a_shell_outward_saved_without_a_wall_by_0_74_0_says_so_when_opened() {
 
 /// #42230: `shell-opening-0.75.0.sc`, saved by SolidCraft 0.75.0, holds two Shells to the outside: a
 /// slotted block whose slot wall was opened, cut 30 mm high where the slot's floor has its wall, and a
-/// block whose rounded edge was opened, which the walls closed. Both open and stay as saved, and say so:
-/// the first comes out differently now, the second is refused. Undo shows the first with the whole wall.
+/// block whose rounded edge was opened, which the walls closed. Both open and stay as saved, and say that
+/// they come out differently now. Undo shows them as built again: the first with the whole wall, the
+/// second open at its round (#42675).
 #[test]
 fn shells_with_an_opening_saved_by_0_75_0_open_as_saved_and_say_so() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/shell-opening-0.75.0.sc");
@@ -15868,7 +15870,7 @@ fn shells_with_an_opening_saved_by_0_75_0_open_as_saved_and_say_so() {
         assert!(rel(got, saved) < 1e-6, "{name} as saved: {got}");
     }
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("Slot came out differently") && said.contains("Round Shell can't be rebuilt"), "{said}");
+    assert!(said.contains("Slot came out differently") && said.contains("Round came out differently"), "{said}");
     for (name, saved) in [("Slot", 132_732.0), ("Round", 59_341.671_894)] {
         let got = volume(&mut s, name);
         assert!(rel(got, saved) < 1e-6, "{name} kept: {got}");
@@ -23003,6 +23005,7 @@ fn repeating_a_setting_command_with_the_same_values_adds_no_undo_step() {
         ("body.print_face", json!({"body": "Block", "point": [5, 5, 10]})),
         ("contact.enable_sets", json!({"enabled": false})),
         ("component.rename", json!({"component": "Part", "name": "Part"})),
+        ("occurrence.rename", json!({"occurrence": "Part:1", "name": "Part:1"})),
         ("joint.drive", json!({"joint": "Hinge", "value": 90})),
         ("joint.limits", json!({"joint": "Hinge", "min": 10, "max": 200})),
         ("joint.edit", json!({"joint": "Hinge", "flip": false})),

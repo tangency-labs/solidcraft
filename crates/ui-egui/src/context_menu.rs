@@ -445,6 +445,8 @@ pub enum RenameWhat {
     Bodies(Vec<String>),
     Feature(u64),
     Component(u64),
+    /// One placement, whose row shows a name of its own (#33891).
+    Occurrence(u64),
     Group(solidcraft_engine::doc::ids::ObjectId),
     TimelineGroup(solidcraft_engine::doc::ids::ObjectId),
     Canvas(solidcraft_engine::doc::ids::ObjectId),
@@ -2536,6 +2538,17 @@ fn occurrence_items(app: &SolveApp, path: &[u64]) -> Vec<Item> {
     if app.session.selection.iter().any(|s| matches!(s, Sel::Occurrence { path: p } if p.as_slice() == path)) {
         delete_selected(app, &mut entries);
     }
+    // Rename edits the name this row shows. Where that is the placement's own, the component's name
+    // shows nowhere in the row, so it has a row of the menu to itself (#33891).
+    if app.session.occurrence_has_own_name(placement.occurrence) {
+        each_item(&mut entries, &mut |item: &mut Item| {
+            if let Some(i) = item.children.iter().position(|c| c.id == "ui.rename") {
+                item.children[i].params = Some(json!({ "occurrence": placement.occurrence }));
+                let component = act("ui.rename", solidcraft_ui_text::tr_command("component.rename", "Rename Component"), "rename");
+                item.children.insert(i + 1, component.with(json!({ "component": placement.component })));
+            }
+        });
+    }
     if let Some(entry) = entries.iter_mut().find(|item| item.id == "ui.opacity") {
         *entry = crate::opacity_menu::menu(app, &crate::opacity_menu::Targets::paths(crate::browser::selected_occurrence_paths(app, path)));
     }
@@ -3938,7 +3951,7 @@ pub fn rename_selection(app: &mut SolveApp, at: Pos2) -> bool {
         ),
         ([Sel::Feature { id }], [], []) => RenameWhat::Feature(*id),
         ([Sel::Occurrence { path }], [], []) => match app.session.occurrence_placement(path) {
-            Ok(p) => RenameWhat::Component(p.component),
+            Ok(p) => placement_rename(app, p.component, p.occurrence),
             Err(_) => return false,
         },
         ([Sel::Plane { name, feature } | Sel::Axis { name, feature } | Sel::ConstructionPoint { name, feature }], [], []) => {
@@ -3955,6 +3968,13 @@ pub fn rename_selection(app: &mut SolveApp, at: Pos2) -> bool {
     true
 }
 
+/// What renaming the row of placement `occurrence` of `component` changes: the name the row
+/// shows. That is the placement's own where it has one, as an import gives it, and otherwise the
+/// component's, which `Block:2` follows (#33891).
+pub(crate) fn placement_rename(app: &SolveApp, component: u64, occurrence: u64) -> RenameWhat {
+    if app.session.occurrence_has_own_name(occurrence) { RenameWhat::Occurrence(occurrence) } else { RenameWhat::Component(component) }
+}
+
 pub fn start_rename(app: &mut SolveApp, what: RenameWhat, at: Pos2) {
     let doc = &app.session.doc;
     let text = match &what {
@@ -3963,6 +3983,7 @@ pub fn start_rename(app: &mut SolveApp, what: RenameWhat, at: Pos2) {
         RenameWhat::Feature(f) => doc.feature(*f).map(|f| f.name.clone()).unwrap_or_default(),
         RenameWhat::Component(0) => doc.name.clone(),
         RenameWhat::Component(c) => doc.components.iter().find(|x| x.id == *c).map(|x| x.name.clone()).unwrap_or_default(),
+        RenameWhat::Occurrence(o) => doc.occurrences.iter().find(|x| x.id == *o).map(|x| x.name.clone()).unwrap_or_default(),
         RenameWhat::Group(g) => crate::browser::group_name(app, *g).unwrap_or_default(),
         RenameWhat::TimelineGroup(g) => doc.timeline_groups.iter().find(|group| group.id == *g).map(|group| group.name.clone()).unwrap_or_default(),
         RenameWhat::Canvas(c) => doc.canvases.iter().find(|x| x.id == *c).map(|x| x.name.clone()).unwrap_or_default(),
@@ -4004,6 +4025,7 @@ pub(crate) fn commit_rename(app: &mut SolveApp, r: &Rename) -> Result<(), String
             let name = if taken(&name) { solidcraft_engine::doc::copy_name(&name, taken) } else { name };
             app.run("component.rename", json!({ "component": c, "name": name })).map(|_| ())
         }
+        RenameWhat::Occurrence(o) => app.run("occurrence.rename", json!({ "occurrence": o, "name": name })).map(|_| ()),
         RenameWhat::Group(g) => app.run("browser.rename_group", json!({ "group": g, "name": name })).map(|_| ()),
         RenameWhat::TimelineGroup(g) => app.run("timeline.rename_group", json!({ "group": g, "name": name })).map(|_| ()),
         RenameWhat::Canvas(c) => app.run("canvas.edit", json!({ "canvas": c, "name": name })).map(|_| ()),
