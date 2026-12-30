@@ -2976,6 +2976,25 @@ fn is_built_on(doc: &solidcraft_doc::Document, from: u64, on: u64) -> bool {
     false
 }
 
+/// The construction plane, axis or point built on the feature `on` that `params` names, if any.
+fn named_built_on(doc: &solidcraft_doc::Document, params: &Value, on: u64) -> Option<String> {
+    let mut next = vec![params];
+    while let Some(value) = next.pop() {
+        match value {
+            Value::String(text) if !["X", "Y", "Z"].contains(&text.as_str()) => {
+                let named = doc.features.iter().find(|f| f.name == *text && f.id != on);
+                if let Some(f) = named.filter(|f| is_built_on(doc, f.id, on)) {
+                    return Some(f.name.clone());
+                }
+            }
+            Value::Array(items) => next.extend(items),
+            Value::Object(fields) => next.extend(fields.values()),
+            _ => {}
+        }
+    }
+    None
+}
+
 fn built_on_itself(cmd: &str, name: &str, used: &str) -> EngineError {
     bad(cmd, format!("{used} is built on {name}, so {name} can't be built on {used}: pick another plane, axis, point or face"))
 }
@@ -7392,19 +7411,17 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     // The plane being edited is not built in the trial: asking for it as its own base fails there
     // before the check below is reached (#3567).
     let r = r.map_err(|e| {
+        // Geometry built on the edited plane has nothing to stand on in the trial, and each kind
+        // says so in its own words: name it instead.
+        if is_construction(&old.kind)
+            && let Some(used) = named_built_on(&s.doc, &params, id)
+        {
+            return built_on_itself(cmd, &old.name, &used);
+        }
         if matches!(old.kind, FeatureKind::ConstructionPlane { .. })
             && e.to_string().contains(&format!("construction plane `{}` is on a face", old.name))
         {
             return bad(cmd, format!("{} can't be built on itself: pick another plane or face", old.name));
-        }
-        // An axis built on the edited plane has nothing to stand on in the trial either.
-        if is_construction(&old.kind) {
-            let text = e.to_string();
-            if let Some(used) =
-                s.doc.features.iter().find(|f| is_built_on(&s.doc, f.id, id) && text.contains(&format!("`{}` has no geometry", f.name)))
-            {
-                return built_on_itself(cmd, &old.name, &used.name);
-            }
         }
         e
     })?;
