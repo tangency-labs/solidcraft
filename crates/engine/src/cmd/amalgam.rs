@@ -46,7 +46,7 @@ fn amalgam_tag(s: &mut Session, p: &Value) -> Result<Value> {
         Some(v) => {
             let (frame, _) = super::features_more::frame_param(s, &v, cmd, "seat", false)?;
             seat_on_component(s, &frame, s.active_component, cmd)?;
-            frame.resolve(&s.doc, &s.model.state()).map_err(|e| bad(cmd, format!("`seat`: {e}")))?;
+            frame.placement(&s.doc, &s.model.state()).map_err(|e| bad(cmd, format!("`seat`: {e}")))?;
             Some(frame)
         }
     };
@@ -94,12 +94,12 @@ fn amalgamate(s: &mut Session, p: &Value) -> Result<Value> {
     for (i, v) in args.seeds.iter().enumerate() {
         let at = format!("seeds[{i}]");
         let seed = if let Some(named) = s.doc.assembly.origins.iter().find(|o| v.as_u64() == Some(o.id) || v.as_str() == Some(o.name.as_str())) {
-            AmalgamSeed::SavedOrigin { origin: named.id }
+            AmalgamSeed::SavedOrigin { origin: named.id, name: String::new() }
         } else if v.is_u64() || v.is_string() {
             return Err(bad(cmd, format!("`{at}`: no joint origin {v}; pick a sketch point, a circle centre or a saved joint origin")));
         } else {
             let (frame, _) = super::features_more::frame_param(s, v, cmd, &at, true)?;
-            AmalgamSeed::Frame { frame }
+            AmalgamSeed::Frame { frame, name: String::new() }
         };
         let key = seed.key().map_err(|e| bad(cmd, format!("`{at}`: {e}")))?;
         if keys.contains(&key) {
@@ -204,6 +204,15 @@ fn read_tool(s: &Session, p: &Value, given: &str, tag: Option<&str>, cmd: &str) 
 pub(super) fn edit_parameters(s: &Session, feature: &solidcraft_doc::Feature, set: &mut Value, cmd: &str) -> Result<bool> {
     let FeatureKind::Amalgamate { tool, .. } = &feature.kind else { return Ok(false) };
     let Some(fields) = set.as_object_mut() else { return Ok(false) };
+    // A stored field may be spelled with dots at any level: the two that end in the whole map.
+    for (outer, inner) in [("tool.source", "parameters"), ("tool", "source.parameters")] {
+        let Some(map) = fields.get_mut(outer).and_then(Value::as_object_mut).filter(|map| map.len() == 1) else { continue };
+        let Some(value) = map.remove(inner) else { continue };
+        fields.remove(outer);
+        if fields.insert("tool.source.parameters".into(), value).is_some() {
+            return Err(bad(cmd, "give tool parameters once"));
+        }
+    }
     let mut supplied = fields.remove("parameters");
     if let Some(value) = fields.remove("tool.source.parameters") {
         if supplied.is_some() {

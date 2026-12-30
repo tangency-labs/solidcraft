@@ -90,7 +90,8 @@ pub fn check_tag(doc: &Document, st: &ModelState, remove: &[BodyName], add: &[Bo
         }
     }
     if let Some(seat) = seat {
-        seat.resolve(doc, st).map_err(|e| DocError::Invalid(format!("the Amalgam Tag's seat: {e}")))?;
+        // The whole frame, as placing the tool reads it, so a seat it cannot use is refused here.
+        seat.placement(doc, st).map_err(|e| DocError::Invalid(format!("the Amalgam Tag's seat: {e}")))?;
     }
     Ok(())
 }
@@ -103,8 +104,8 @@ pub const MAX_SEEDS: usize = 256;
 /// Where a tool design was read from, so it can be read again (Update Links).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct AmalgamSource {
-    /// The tool design's file: relative to this design's folder once this design is saved, else
-    /// as given (`/` separates folders).
+    /// The tool design's file: whole while the design is open, and relative to the design's
+    /// folder in its file (`/` separates folders), as a linked design's path is.
     pub path: String,
     /// The tool design's configuration row, by stable id. Without one, its saved state.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -200,16 +201,27 @@ pub fn check_placement(tool: &AmalgamTool, seeds: usize, turns: u32, remove_from
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AmalgamSeed {
-    Frame { frame: AlignFrame },
-    SavedOrigin { origin: u64 },
+    Frame {
+        frame: AlignFrame,
+        /// The name the copy's faces go on carrying after what the seed is found by took another
+        /// id, as it does when a component is copied ([`AmalgamSeed::copy_name`]). Empty: the key.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        name: String,
+    },
+    SavedOrigin {
+        origin: u64,
+        /// As a frame's `name`.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        name: String,
+    },
 }
 
 impl AmalgamSeed {
     /// The saved or inline frame, with a saved origin looked up again on every rebuild.
     pub fn frame(&self, doc: &Document) -> Result<AlignFrame> {
         match self {
-            Self::Frame { frame } => Ok(frame.clone()),
-            Self::SavedOrigin { origin } => doc
+            Self::Frame { frame, .. } => Ok(frame.clone()),
+            Self::SavedOrigin { origin, .. } => doc
                 .assembly
                 .origins
                 .iter()
@@ -219,13 +231,44 @@ impl AmalgamSeed {
         }
     }
 
-    /// A copy is named by its seed's identity, never by its position in the seed list.
+    /// What the seed is found by: two seeds with one key are at the same place.
     pub fn key(&self) -> Result<String> {
         match self {
-            Self::Frame { frame } => seed_key(frame),
-            Self::SavedOrigin { origin } if *origin != 0 => Ok(format!("origin:{origin}")),
+            Self::Frame { frame, .. } => seed_key(frame),
+            Self::SavedOrigin { origin, .. } if *origin != 0 => Ok(format!("origin:{origin}")),
             Self::SavedOrigin { .. } => Err(DocError::Invalid("an Amalgamate seed needs a saved joint origin's id".into())),
         }
+    }
+
+    fn name(&self) -> &str {
+        match self {
+            Self::Frame { name, .. } | Self::SavedOrigin { name, .. } => name,
+        }
+    }
+
+    fn set_name(&mut self, to: String) {
+        match self {
+            Self::Frame { name, .. } | Self::SavedOrigin { name, .. } => *name = to,
+        }
+    }
+
+    /// What the faces of the copy placed here are named after: the seed's identity, never its
+    /// position in the seed list.
+    pub fn copy_name(&self) -> Result<String> {
+        if self.name().is_empty() { self.key() } else { Ok(self.name().to_owned()) }
+    }
+
+    /// `change` gives the ids in this seed's reference other values. The faces of its copy keep
+    /// the names they have, so what was put on them still finds them.
+    pub fn renumber<R>(&mut self, change: impl FnOnce(&mut Self) -> R) -> R {
+        let before = self.copy_name();
+        let done = change(self);
+        if let Ok(before) = before
+            && self.copy_name().ok().as_ref() != Some(&before)
+        {
+            self.set_name(before);
+        }
+        done
     }
 
     /// Resolve through Align's existing frame path and carry its result into design coordinates.
@@ -233,7 +276,7 @@ impl AmalgamSeed {
     pub fn placement(&self, doc: &Document, st: &ModelState) -> Result<crate::Mat> {
         self.key()?;
         let frame = self.frame(doc)?;
-        if let Self::Frame { frame: AlignFrame::SketchCurve { sketch, curve } } = self {
+        if let Self::Frame { frame: AlignFrame::SketchCurve { sketch, curve }, .. } = self {
             let ss = st.sketch(sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {sketch}")))?;
             let kind = ss.sketch.curve_index(curve).and_then(|i| ss.sketch.curves.get(i)).map(|c| &c.kind);
             if !matches!(kind, Some(solidcraft_sketch::CurveKind::Circle { .. } | solidcraft_sketch::CurveKind::Arc { .. })) {
@@ -251,6 +294,24 @@ impl AmalgamSeed {
             }
         };
         Ok(crate::mat_mul(&world, &local))
+    }
+}
+
+/// The seeds of an edited Amalgamate, `seeds`, take the names the copies at the same places had
+/// among `old`. A new place whose key another copy's faces are named after gets a name of its own.
+pub fn keep_copy_names(old: &[AmalgamSeed], seeds: &mut [AmalgamSeed]) {
+    for seed in seeds.iter_mut() {
+        let Ok(key) = seed.key() else { continue };
+        let kept = old.iter().find(|o| o.key().is_ok_and(|k| k == key)).map(|o| o.name().to_owned());
+        seed.set_name(kept.unwrap_or_default());
+    }
+    for i in 0..seeds.len() {
+        let Some(key) = seeds.get(i).filter(|seed| seed.name().is_empty()).and_then(|seed| seed.key().ok()) else { continue };
+        let taken = |name: &str| seeds.iter().any(|seed| seed.name() == name);
+        let free = if taken(&key) { (2_u32..).map(|n| format!("{key}#{n}")).find(|name| !taken(name)) } else { None };
+        if let (Some(free), Some(seed)) = (free, seeds.get_mut(i)) {
+            seed.set_name(free);
+        }
     }
 }
 

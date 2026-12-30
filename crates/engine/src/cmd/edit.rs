@@ -2987,6 +2987,13 @@ fn follow_moved_input_names(s: &mut Session, old: &[String], new: &[String]) -> 
     Ok(())
 }
 
+/// An edited Amalgamate's copies keep the names their faces have, at the places it still has.
+fn keep_amalgam_copy_names(old: &FeatureKind, new: &mut FeatureKind) {
+    if let (FeatureKind::Amalgamate { seeds: old, .. }, FeatureKind::Amalgamate { seeds, .. }) = (old, new) {
+        solidcraft_doc::amalgam::keep_copy_names(old, seeds);
+    }
+}
+
 fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "timeline.edit";
     let id = feature_id(s, p.get("feature"), cmd)?;
@@ -3086,6 +3093,10 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     let set = &set;
     let mut v = before.clone();
     merge(&mut v, set, 0);
+    // A tool read again is taken whole: merged, it kept the parameters the edit took away.
+    if reread_amalgam && let (Some(fields), Some(tool)) = (v.as_object_mut(), set.get("tool")) {
+        fields.insert("tool".into(), tool.clone());
+    }
     // A saved hole that is given another direction takes it as given, as `timeline.redefine` does.
     if let FeatureKind::Hole { mirror_outward: true, direction: stored, .. } = &f.kind
         && set.get("mirror_outward").is_none()
@@ -3097,6 +3108,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     resolve_feature_names(&mut v, &s.doc, f.component, cmd)?;
     let mut nf: Feature = serde_json::from_value(v.clone()).map_err(|e| bad(cmd, invalid_feature_message(&before, set, &e)))?;
     nf.id = f.id;
+    keep_amalgam_copy_names(&f.kind, &mut nf.kind);
     // A Coil's sizing record (#31021) says how the dialog sized it. It stays only while it still
     // gives the coil this edit leaves: the record's centre-line height equal to turns times pitch.
     // An edit of either given input (or of the section or diameter an overall height reads)
@@ -7405,6 +7417,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         None => bad(cmd, format!("`{cid}` did not make a feature")),
     })?;
     let mut new = trial.doc.feature(made).cloned().ok_or_else(|| bad(cmd, format!("`{cid}` did not make a feature")))?;
+    keep_amalgam_copy_names(&old.kind, &mut new.kind);
     // A support edit keeps the local frame unless the caller explicitly replaces or clears it.
     if params.get("attachment").is_none()
         && let (

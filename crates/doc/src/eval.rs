@@ -5923,7 +5923,7 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
     // deleting it must rebuild the placement even when the timeline prefix is unchanged.
     if let FeatureKind::Amalgamate { seeds, .. } = &f.kind {
         for seed in seeds {
-            if let crate::amalgam::AmalgamSeed::SavedOrigin { origin } = seed {
+            if let crate::amalgam::AmalgamSeed::SavedOrigin { origin, .. } = seed {
                 origin.hash(&mut h);
                 match seed.frame(doc) {
                     Ok(frame) => serde_json::to_string(&frame).unwrap_or_default().hash(&mut h),
@@ -13192,6 +13192,16 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
             hash_placement(&crate::mat_mul(&inverse, &doc.component_transform(*c)), &mut h);
         }
     }
+    // A copy on a joint origin follows the very placement the origin is on, which need not be its
+    // component's first.
+    if let FeatureKind::Amalgamate { seeds, .. } = &f.kind {
+        for frame in seeds.iter().filter_map(|seed| seed.frame(doc).ok()) {
+            let crate::AlignFrame::Origin { origin } = &frame else { continue };
+            for id in origin.occurrences() {
+                hash_placement(&crate::mat_mul(&inverse, &crate::joints::occurrence_world_as_designed(doc, id)), &mut h);
+            }
+        }
+    }
     for path in &reads.paths {
         path.hash(&mut h);
         match path_frame(doc, path) {
@@ -19772,6 +19782,7 @@ fn eval_amalgamate(
     let author = crate::mat_inverse(&doc.component_transform(f.component))
         .ok_or_else(|| DocError::Invalid("the Amalgamate's component has no invertible frame".into()))?;
     let mut placed: Vec<(crate::Mat, String)> = Vec::with_capacity(seeds.len());
+    let mut places = std::collections::BTreeSet::new();
     // Select the requested quarter turn; the frame matcher does the geometry.
     let angle = match turns {
         0 => 0.0,
@@ -19781,12 +19792,14 @@ fn eval_amalgamate(
     };
     for seed in seeds {
         let key = seed.key()?;
-        if placed.iter().any(|(_, kept)| kept == &key) {
+        let name = seed.copy_name()?;
+        if places.contains(&key) || placed.iter().any(|(_, kept)| kept == &name) {
             return Err(DocError::Invalid(format!("two seeds name the same place ({key})")));
         }
+        places.insert(key);
         let local = crate::mat_mul(&author, &seed.placement(doc, st)?);
         let frame = crate::AlignFrame::motion(&crate::IDENTITY, &local, !flip, angle, [true; 6])?;
-        placed.push((frame, key));
+        placed.push((frame, name));
     }
     let copies = |role: Role| -> Result<Vec<Traced>> {
         let mut out = Vec::new();
@@ -19796,9 +19809,9 @@ fn eval_amalgamate(
             }
             let body = read.body.clone().with_import_certificate(&digest, f.id)?;
             let carried = tool.faces.get(index).map_or(&[][..], Vec::as_slice);
-            for (frame, key) in &placed {
+            for (frame, seed) in &placed {
                 let copy = kernel::transform_matrix(&body, *frame)?;
-                let roles = copy_roles(key, &read.name, carried, copy.face_count());
+                let roles = copy_roles(seed, &read.name, carried, copy.face_count());
                 out.push(Traced::made(copy, Some(roles)));
             }
         }
@@ -19810,6 +19823,8 @@ fn eval_amalgamate(
     }
     let added = copies(Role::Add)?;
     if !added.is_empty() {
+        // The pieces the cut made are targets now too, each where its component is placed.
+        let _frames = ToolFrames::install(doc, f, st);
         apply_traced(doc, st, f, added, Operation::Join, &crate::plain::<String, _>(add_to))?;
     }
     Ok(())

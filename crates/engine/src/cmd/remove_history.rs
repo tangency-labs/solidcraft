@@ -581,7 +581,8 @@ fn trial(
             .iter()
             .filter(|f| matches!(f.kind, FeatureKind::Sketch { .. }) && !gone.contains(&f.id))
             .filter(|sketch| {
-                let users: Vec<u64> = doc.features.iter().filter(|f| f.kind.input_sketches().contains(&sketch.id)).map(|f| f.id).collect();
+                let users: Vec<u64> =
+                    doc.features.iter().filter(|f| doc.feature_input_sketches(&f.kind).contains(&sketch.id)).map(|f| f.id).collect();
                 !users.is_empty() && users.iter().all(|u| gone.contains(u))
             })
             .map(|f| f.id)

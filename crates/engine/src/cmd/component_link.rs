@@ -2551,7 +2551,7 @@ pub(super) fn open_amalgam_tool(s: &Session, p: &Value, given: &str, cmd: &str) 
     Ok((
         part,
         solidcraft_doc::amalgam::AmalgamSource {
-            path: stored(s.path.as_deref(), &file),
+            path: file.to_string_lossy().into_owned(),
             configuration: configuration.and_then(|c| c.row),
             configuration_identity: configuration.and_then(|c| c.identity),
             file_sha256: Some(DesignLink::file_digest(&bytes)),

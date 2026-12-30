@@ -6554,7 +6554,7 @@ mod tests {
         let replacement = loaded.allocate_id().unwrap();
         assert_ne!(replacement, id, "deletion never makes an origin's id available again");
         loaded.assembly.origins.push(NamedOrigin { id: replacement, name: "Seat".into(), origin, export_frame: false });
-        assert!(crate::amalgam::AmalgamSeed::SavedOrigin { origin: id }.frame(&loaded).is_err());
+        assert!(crate::amalgam::AmalgamSeed::SavedOrigin { origin: id, name: String::new() }.frame(&loaded).is_err());
     }
 
     #[test]
@@ -6589,7 +6589,22 @@ mod tests {
         let reverse = joint(Snap::BetweenFaces { a: wall("F2:right"), b: wall("F2:left"), snap: Some(Box::new(sketch)) });
         assert_eq!(seed_key(&forward).unwrap(), seed_key(&reverse).unwrap());
         assert!(seed_key(&joint(Snap::Point { slot_faces: None, point: Vec3::ZERO, z: None, x: None })).is_err());
-        assert_ne!(AmalgamSeed::SavedOrigin { origin: 27 }.key().unwrap(), AmalgamSeed::SavedOrigin { origin: 28 }.key().unwrap());
+        assert_ne!(
+            AmalgamSeed::SavedOrigin { origin: 27, name: String::new() }.key().unwrap(),
+            AmalgamSeed::SavedOrigin { origin: 28, name: String::new() }.key().unwrap()
+        );
+    }
+
+    /// A seat on a face a pattern (feature 5) copied depends on the pattern as well as on the
+    /// feature that made the face.
+    #[test]
+    fn a_seat_on_a_copied_face_depends_on_the_pattern_that_copied_it() {
+        let wall = |face: &str| FacePick { face: face.into(), pick: Vec3::ZERO };
+        let snap = Snap::BetweenFaces { a: wall("F2:top@F5.1"), b: wall("F3:top"), snap: None };
+        let seat = Some(crate::AlignFrame::Origin { origin: Box::new(JointOrigin::new(0, snap)) });
+        let kind = FeatureKind::AmalgamTag { remove: vec![crate::BodyName("Plate".into())], add: Vec::new(), new: Vec::new(), seat };
+        let read = kind.referenced_features();
+        assert!([2, 3, 5].iter().all(|id| read.contains(id)), "{read:?}");
     }
 
     #[test]

@@ -553,7 +553,8 @@ pub(crate) fn profile_sketch_tip(app: &SolveApp, sketch: u64) -> Option<String> 
 /// Read from the features' inputs, with no evaluation, so it is quick on a long history; unlike
 /// Dependents, it doesn't say what else would fail without the sketch.
 pub(crate) fn sketch_users(app: &SolveApp, sketch: u64) -> Vec<u64> {
-    app.session.doc.features.iter().filter(|f| f.id != sketch && f.kind.input_sketches().contains(&sketch)).map(|f| f.id).collect()
+    let doc = &app.session.doc;
+    doc.features.iter().filter(|f| f.id != sketch && doc.feature_input_sketches(&f.kind).contains(&sketch)).map(|f| f.id).collect()
 }
 
 /// An Edit Profile Sketch entry that names its sketch on hover. A reason the entry is off, set

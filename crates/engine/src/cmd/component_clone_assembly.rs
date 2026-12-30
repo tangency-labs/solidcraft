@@ -507,11 +507,13 @@ pub(super) fn clone_assembly_with_joint_ids(
     for feature in doc.features.iter_mut().filter(|f| copied_features.contains(&f.id)) {
         if let solidcraft_doc::FeatureKind::Amalgamate { seeds, .. } = &mut feature.kind {
             for seed in seeds {
-                if let solidcraft_doc::amalgam::AmalgamSeed::SavedOrigin { origin } = seed
-                    && let Some(mapped) = origin_ids.get(origin)
-                {
-                    *origin = *mapped;
-                }
+                seed.renumber(|seed| {
+                    if let solidcraft_doc::amalgam::AmalgamSeed::SavedOrigin { origin, .. } = seed
+                        && let Some(mapped) = origin_ids.get(origin)
+                    {
+                        *origin = *mapped;
+                    }
+                });
             }
         }
     }

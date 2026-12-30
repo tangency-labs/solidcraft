@@ -51,7 +51,11 @@ fn amalgam_frame_dependencies(frame: &crate::AlignFrame) -> (Vec<u64>, Vec<u64>)
     let (mut sketches, mut features) = (Vec::new(), Vec::new());
     let crate::AlignFrame::Origin { origin } = frame else { return (sketches, features) };
     for name in origin.snap.face_names() {
-        features.extend(crate::persistent_name::made_by(name));
+        // With the pattern that copied the face and the features a piece of it is told apart by.
+        match crate::persistent_name::FaceName::parse(name) {
+            Ok(name) => features.extend(name.features().into_iter().map(|id| id.0)),
+            Err(_) => features.extend(crate::persistent_name::made_by(name)),
+        }
     }
     let mut snap = &origin.snap;
     loop {
@@ -374,7 +378,7 @@ impl FeatureKind {
             FeatureKind::Amalgamate { seeds, .. } => seeds
                 .iter()
                 .filter_map(|seed| match seed {
-                    crate::amalgam::AmalgamSeed::Frame { frame } => Some(frame),
+                    crate::amalgam::AmalgamSeed::Frame { frame, .. } => Some(frame),
                     crate::amalgam::AmalgamSeed::SavedOrigin { .. } => None,
                 })
                 .collect(),
@@ -678,9 +682,11 @@ impl FeatureKind {
             FeatureKind::AmalgamTag { seat: Some(frame), .. } => remap_amalgam_frame(frame, ids),
             FeatureKind::Amalgamate { seeds, .. } => {
                 for seed in seeds {
-                    if let crate::amalgam::AmalgamSeed::Frame { frame } = seed {
-                        remap_amalgam_frame(frame, ids);
-                    }
+                    seed.renumber(|seed| {
+                        if let crate::amalgam::AmalgamSeed::Frame { frame, .. } = seed {
+                            remap_amalgam_frame(frame, ids);
+                        }
+                    });
                 }
             }
             _ => {}

@@ -771,5 +771,6 @@ fn a_copied_amalgamate_follows_the_copied_saved_origin() {
     let origin = destination.assembly.origins.last().unwrap().id;
     assert_ne!(origin, 71);
     let solidcraft_doc::FeatureKind::Amalgamate { seeds, .. } = &destination.feature(placed).unwrap().kind else { panic!("Amalgamate") };
-    assert_eq!(seeds, &[solidcraft_doc::amalgam::AmalgamSeed::SavedOrigin { origin }]);
+    // The copy's faces keep the names the copied steps after it know them by.
+    assert_eq!(seeds, &[solidcraft_doc::amalgam::AmalgamSeed::SavedOrigin { origin, name: "origin:71".into() }]);
 }

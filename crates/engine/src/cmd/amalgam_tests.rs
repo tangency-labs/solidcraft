@@ -719,6 +719,7 @@ fn inserting_an_earlier_seed_keeps_a_later_fillet_on_the_second_copy() {
         0,
         solidcraft_doc::amalgam::AmalgamSeed::Frame {
             frame: AlignFrame::SketchPoint { sketch: solidcraft_doc::SketchId(sketch), point: "a".into() },
+            name: String::new(),
         },
     );
     run(&mut s, "timeline.edit", json!({"feature": id, "set": {"seeds": places}}));
@@ -854,4 +855,193 @@ fn editing_amalgamate_parameters_rereads_the_tool_and_refuses_a_missing_file() {
     assert!(!error.is_empty() && error.contains("tool.sc"), "{error}");
     assert_eq!(s.doc.to_json(), before);
     assert!((volume(&s, "Plate") - (100_000.0 - 90.0)).abs() < 1e-6);
+}
+
+/// Taking a parameter out of the map gives the tool's own value back, also where the map is
+/// named with dots: 7*5*4=140 mm³ at 4 mm, 7*5*5=175 at 5 mm, and 7*5*3=105 at the tool's own 3 mm.
+#[test]
+fn a_parameter_taken_out_of_an_amalgamate_goes_back_to_the_tools_own_value() {
+    let dir = crate::tests::Folder::new("amalgamate-clear-size");
+    let file = dir.path("tool.sc");
+    sized_amalgam_tool(&file);
+    let mut s = target();
+    let id = run(&mut s, "solid.amalgamate", json!({"path": file, "parameters": {"Depth": "4 mm"}, "seeds": [seed("a")], "remove_from": "Plate"}))["feature"].as_u64().unwrap();
+    for set in [json!({"parameters": {}}), json!({"tool.source": {"parameters": {}}}), json!({"tool": {"source.parameters": {}}})] {
+        run(&mut s, "timeline.edit", json!({"feature": id, "set": {"tool.source": {"parameters": {"Depth": "5 mm"}}}}));
+        assert!((volume(&s, "Plate") - (100_000.0 - 175.0)).abs() < 1e-6);
+        run(&mut s, "timeline.edit", json!({"feature": id, "set": set}));
+        assert!(saved_amalgam_parameters(&s, id).is_empty(), "{set}");
+        assert!((volume(&s, "Plate") - (100_000.0 - 105.0)).abs() < 1e-6, "{set}");
+    }
+}
+
+/// The tool's file is found from wherever the design is saved to next: 7*5*4=140 mm³ removed,
+/// then 175 after an edit in the design saved into another folder.
+#[test]
+fn an_amalgamate_finds_its_tool_after_the_design_is_saved_elsewhere() {
+    let (dir, elsewhere) = (crate::tests::Folder::new("amalgamate-save-as"), crate::tests::Folder::new("amalgamate-save-as-elsewhere"));
+    let file = dir.path("tool.sc");
+    sized_amalgam_tool(&file);
+    let mut s = target();
+    run(&mut s, "file.save", json!({"path": dir.path("part.sc")}));
+    let id = run(&mut s, "solid.amalgamate", json!({"path": file, "parameters": {"Depth": "4 mm"}, "seeds": [seed("a")], "remove_from": "Plate"}))["feature"].as_u64().unwrap();
+    run(&mut s, "file.save", json!({"path": elsewhere.path("part.sc")}));
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"parameters": {"Depth": "5 mm"}}}));
+    assert!((volume(&s, "Plate") - (100_000.0 - 175.0)).abs() < 1e-6);
+}
+
+/// A seat whose x runs along its z gives no frame to place the tool in, so the tag refuses it.
+#[test]
+fn a_tag_refuses_a_seat_whose_axes_run_together() {
+    let mut s = tool();
+    let id = run(&mut s, "solid.amalgam_tag", json!({"remove": "Pocket"}))["feature"].as_u64().unwrap();
+    let z = Some(cad_values::Vec3::Z);
+    let snap = solidcraft_doc::joints::Snap::Point { slot_faces: None, point: cad_values::Vec3::ZERO, z, x: z };
+    let seat = AlignFrame::Origin { origin: Box::new(solidcraft_doc::joints::JointOrigin::new(0, snap)) };
+    let before = s.doc.to_json();
+    let error = s.execute("timeline.edit", &json!({"feature": id, "set": {"seat": seat}})).unwrap_err().to_string();
+    assert!(error.contains("seat"), "{error}");
+    assert_eq!(s.doc.to_json(), before);
+}
+
+/// `Part`, moved 100 mm along x, holds a 40 x 10 x 10 bar, x 100..140 where it is shown. A slot
+/// 4 mm wide at x 118..122 cuts it in two (4*10*10 = 400 mm³), and a 4 x 4 x 5 lug (80 mm³) stands
+/// on each side of the slot: each half becomes 18*10*10 + 80 = 1,880 mm³, in one piece.
+#[test]
+fn an_amalgamate_joins_both_halves_of_a_moved_body_it_cuts_in_two() {
+    let dir = crate::tests::Folder::new("amalgamate-split-moved");
+    let file = dir.path("tool.sc");
+    let mut t = Session::default();
+    run(&mut t, "solid.box", json!({"length": 4, "width": 30, "height": 30, "corner": [-2, -15, -15], "body_name": "Slot"}));
+    for (name, x) in [("Left", -6), ("Right", 2)] {
+        run(&mut t, "solid.box", json!({"length": 4, "width": 4, "height": 5, "corner": [x, -2, 0], "operation": "new", "body_name": name}));
+    }
+    run(&mut t, "solid.amalgam_tag", json!({"remove": "Slot", "add": ["Left", "Right"], "name": "Lugs"}));
+    run(&mut t, "file.save", json!({"path": file}));
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 10, "height": 10, "body_name": "Bar"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [100, 0, 0]}));
+    run(&mut s, "component.capture_position", json!({}));
+    seeds(&mut s, &[("a", 120.0, 5.0)]);
+    let id =
+        run(&mut s, "solid.amalgamate", json!({"path": file, "seeds": [seed("a")], "remove_from": "*", "add_to": "*"}))["feature"].as_u64().unwrap();
+    assert!(s.model.result(id).unwrap().error.is_none(), "{:?}", s.model.result(id).unwrap());
+    assert_eq!(bodies(&s).len(), 2, "{:?}", bodies(&s));
+    for body in &s.model.state().bodies {
+        assert_eq!(body.body.shell_count(), 1, "{}", body.name);
+        assert!((volume(&s, &body.name) - 1_880.0).abs() < 1e-6, "{}: {}", body.name, volume(&s, &body.name));
+    }
+}
+
+/// A seed on the second placement of a part follows that placement: 13 mm further along x, the
+/// 4 mm notch it cuts (64 mm³) goes with it, though the part's first placement stays.
+#[test]
+fn an_amalgamate_follows_the_second_placement_its_seed_is_on() {
+    let dir = crate::tests::Folder::new("amalgamate-second-placement");
+    let file = dir.path("tool.sc");
+    tool_design(&file);
+    let mut s = target();
+    let part = run(&mut s, "component.create", json!({"name": "Locator", "grounded": false}))["component"].as_u64().unwrap();
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let second = run(&mut s, "occurrence.copy", json!({"component": part, "translate": [25, 25, 10]}))["occurrence"].as_u64().unwrap();
+    let origin =
+        run(&mut s, "joint.origin", json!({"name": "Spot", "occurrence": second, "point": [25, 25, 10], "z": [0, 0, 1], "x": [1, 0, 0]}))["id"]
+            .as_u64()
+            .unwrap();
+    assert_eq!(s.doc.assembly.origins.iter().find(|o| o.id == origin).unwrap().origin.occurrence, second);
+    run(&mut s, "solid.amalgamate", json!({"path": file, "tag": "Notch", "seeds": [origin], "remove_from": "Plate"}));
+    let notch = |s: &Session| {
+        let state = s.model.state();
+        let plate = state.body("Plate").unwrap();
+        let faces = solidcraft_doc::naming::face_names(plate);
+        let cut = plate.body.faces(1e-4).unwrap().into_iter().filter(|face| faces[face.index].contains(":at:"));
+        cut.map(|face| face.centroid.x).fold(f64::INFINITY, f64::min)
+    };
+    let before = notch(&s);
+    s.doc_mut().occurrences.iter_mut().find(|o| o.id == second).unwrap().transform[3][0] += 13.0;
+    s.refresh();
+    assert!((notch(&s) - before - 13.0).abs() < 1e-6, "{} -> {}", before, notch(&s));
+    assert!((volume(&s, "Plate") - 99_936.0).abs() < 1e-6);
+}
+
+/// An independent copy of a part keeps what was made on its placed tool: the 1 mm round on an
+/// edge of the 4 mm notch, so both plates measure 100000 - 64 + (4 - pi) mm³. The copy's seat is
+/// on the copy, and a place added to it with the original's key gets a name of its own.
+#[test]
+fn a_copied_part_keeps_the_round_on_its_placed_tool() {
+    let dir = crate::tests::Folder::new("amalgamate-copied-part");
+    let file = dir.path("tool.sc");
+    tool_design(&file);
+    let mut s = Session::default();
+    let part = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}))["component"].as_u64().unwrap();
+    let original = s.doc.occurrences.last().unwrap().id;
+    run(&mut s, "solid.box", json!({"length": 100, "width": 100, "height": 10, "body_name": "Plate"}));
+    seeds(&mut s, &[("a", 25.0, 25.0), ("b", 75.0, 75.0)]);
+    let placed = run(&mut s, "solid.amalgamate", json!({"path": file, "tag": "Notch", "seeds": [seed("b")], "remove_from": "Plate"}))["feature"]
+        .as_u64()
+        .unwrap();
+    run(&mut s, "solid.fillet", json!({"body": "Plate", "edges": [[85, 73, 8]], "radius": 1}));
+    run(&mut s, "solid.amalgam_tag", json!({"add": "Plate", "seat": {"face": [5, 50, 10]}}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let copied = run(&mut s, "component.paste_new", json!({"component": part, "translate": [0, 200, 0]}));
+    let (new, occurrence) = (copied["component"].as_u64().unwrap(), copied["occurrence"].as_u64().unwrap());
+    assert_ne!(occurrence, original);
+    let want = 100_000.0 - 64.0 + 4.0 - PI;
+    let check = |s: &Session| {
+        for f in &s.doc.features {
+            assert!(s.model.result(f.id).is_none_or(|r| r.error.is_none()), "{}: {:?}", f.name, s.model.result(f.id));
+        }
+        for body in &s.model.state().bodies {
+            assert!((volume(s, &body.name) - want).abs() < 1e-3, "{}: {}", body.name, volume(s, &body.name));
+        }
+        assert_eq!(bodies(s).len(), 2);
+    };
+    check(&s);
+    check(&Session::opened(solidcraft_io::read_design(&solidcraft_io::write_design(&s.doc).unwrap()).unwrap(), None));
+    let seat = s.doc.features.iter().filter(|f| f.component == new).find_map(|f| match &f.kind {
+        FeatureKind::AmalgamTag { seat: Some(AlignFrame::Origin { origin }), .. } => Some(origin.occurrence),
+        _ => None,
+    });
+    assert_eq!(seat, Some(occurrence));
+    let of = |s: &Session, component: u64| {
+        let f = s.doc.features.iter().find(|f| f.component == component && matches!(f.kind, FeatureKind::Amalgamate { .. })).unwrap();
+        let FeatureKind::Amalgamate { seeds, .. } = &f.kind else { panic!("not an Amalgamate") };
+        (f.id, seeds.clone())
+    };
+    let (theirs, ours) = (of(&s, part), of(&s, new));
+    assert_eq!(theirs.0, placed);
+    assert_ne!(theirs.1[0].key().unwrap(), ours.1[0].key().unwrap());
+    assert_eq!(theirs.1[0].copy_name().unwrap(), ours.1[0].copy_name().unwrap());
+    let mut both = [theirs.1[0].clone(), ours.1[0].clone()];
+    solidcraft_doc::amalgam::keep_copy_names(&ours.1, &mut both);
+    assert_eq!(both[1], ours.1[0]);
+    assert_ne!(both[0].copy_name().unwrap(), both[1].copy_name().unwrap());
+}
+
+/// Removing a body's history keeps the sketch a suppressed Amalgamate finds its place in: turned
+/// on again, it still cuts its 64 mm³ from the 20 x 20 x 10 block.
+#[test]
+fn removing_history_keeps_the_sketch_a_suppressed_amalgamate_is_placed_by() {
+    let dir = crate::tests::Folder::new("amalgamate-shared-sketch");
+    let file = dir.path("tool.sc");
+    tool_design(&file);
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Seeds"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [100, 0], "p1": [120, 20]}));
+    run(&mut s, "sketch.point", json!({"point": [25, 25], "id": "a"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Seeds", "distance": 5, "operation": "new", "body_name": "Pad"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [30, 15, -10], "operation": "new", "body_name": "Block"}));
+    let spot = run(&mut s, "joint.origin", json!({"sketch": "Seeds", "point": "a", "name": "Spot"}))["id"].as_u64().unwrap();
+    let id =
+        run(&mut s, "solid.amalgamate", json!({"path": file, "tag": "Notch", "seeds": [spot], "remove_from": "Block"}))["feature"].as_u64().unwrap();
+    assert!((volume(&s, "Block") - 3_936.0).abs() < 1e-6);
+    run(&mut s, "timeline.suppress", json!({"feature": id, "suppressed": true}));
+    run(&mut s, "body.remove_history", json!({"body": "Pad"}));
+    assert!(s.doc.features.iter().any(|f| f.name == "Seeds"));
+    run(&mut s, "timeline.suppress", json!({"feature": id, "suppressed": false}));
+    assert!(s.model.result(id).unwrap().error.is_none(), "{:?}", s.model.result(id).unwrap());
+    assert!((volume(&s, "Block") - 3_936.0).abs() < 1e-6);
 }

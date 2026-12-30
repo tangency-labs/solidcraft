@@ -798,6 +798,22 @@ impl crate::Document {
     }
 }
 
+/// A copied seat's or seed's joint origin is on the copy's placements, where it was on ones that
+/// were copied with it. In the same design, one on a part outside the copy stays there.
+fn remap_origin_placements(frame: &mut crate::AlignFrame, placements: PlacementRemap<'_>) -> crate::Result<()> {
+    let (crate::AlignFrame::Origin { origin }, PlacementRemap::Clone(Some(clone))) = (frame, placements) else { return Ok(()) };
+    let copied = |id: &u64| if clone.source_roots.contains(id) { clone.root_path.last().copied() } else { clone.occurrences.get(id).copied() };
+    if let Some(occurrence) = copied(&origin.occurrence)
+        && let Some(inside) = origin.inside.iter().map(copied).collect::<Option<Vec<_>>>()
+    {
+        origin.occurrence = occurrence;
+        origin.inside = inside;
+    } else if !clone.same_document && origin.occurrence != 0 {
+        return Err(crate::DocError::Invalid("the copied reference names a placement outside the copied tree".into()));
+    }
+    Ok(())
+}
+
 /// Frames stored by Align and Amalgam Tag keep the same named geometry when copied.
 fn remap_frame_refs(
     frame: &mut crate::AlignFrame,
@@ -1191,19 +1207,23 @@ impl crate::Feature {
                     remap_frame_refs(fr, ids, bodies, frozen_faces, true)?;
                 }
             }
-            K::AmalgamTag { seat: Some(seat), .. } => remap_frame_refs(seat, ids, bodies, frozen_faces, false)?,
+            K::AmalgamTag { seat: Some(seat), .. } => {
+                remap_frame_refs(seat, ids, bodies, frozen_faces, false)?;
+                remap_origin_placements(seat, placements)?;
+            }
             K::Amalgamate { seeds, .. } => {
                 for seed in seeds {
-                    match seed {
-                        crate::amalgam::AmalgamSeed::Frame { frame } => remap_frame_refs(frame, ids, bodies, frozen_faces, false)?,
+                    seed.renumber(|seed| match seed {
+                        crate::amalgam::AmalgamSeed::Frame { frame, .. } => {
+                            remap_frame_refs(frame, ids, bodies, frozen_faces, false)?;
+                            remap_origin_placements(frame, placements)
+                        }
                         crate::amalgam::AmalgamSeed::SavedOrigin { .. } if matches!(placements, PlacementRemap::Clone(Some(clone)) if !clone.same_document) =>
                         {
-                            return Err(crate::DocError::Invalid(
-                                "copying an Amalgamate with a saved joint origin into another design needs that origin".into(),
-                            ));
+                            Err(crate::DocError::Invalid("copying an Amalgamate with a saved joint origin into another design needs that origin".into()))
                         }
-                        crate::amalgam::AmalgamSeed::SavedOrigin { .. } => {}
-                    }
+                        crate::amalgam::AmalgamSeed::SavedOrigin { .. } => Ok(()),
+                    })?;
                 }
             }
             K::CapturePosition { moves, .. } => {
