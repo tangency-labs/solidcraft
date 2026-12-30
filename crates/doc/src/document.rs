@@ -3415,8 +3415,14 @@ pub enum FeatureKind {
     TabSlot {
         /// The plates that get tabs.
         tab_plates: Vec<PlatePick>,
+        /// Upstream features whose live created bodies are dynamically resolved as tab plates.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        tab_plate_features: Vec<FeatureId>,
         /// The plates that get slots.
         slot_plates: Vec<PlatePick>,
+        /// Upstream features whose live created bodies are dynamically resolved as slot plates.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        slot_plate_features: Vec<FeatureId>,
         /// The sheet metal route's inputs (not built yet; see [`SheetPick`]). The plate route
         /// takes `tab_plates` and `slot_plates`; a pair with a sheet metal plate also goes to the
         /// sheet metal route.
@@ -4684,6 +4690,11 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[walk(length = "Tolerance")]
         tolerance: Option<Expr>,
+        /// Walls joined by a root fillet are carried to the sharp corner behind it, where their
+        /// sheets meet (#34068). New midsurfaces save it; in designs saved before it each wall ends
+        /// at its fillet, as it always did, so the steps made from its sheets keep them.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        bridge_root_fillets: bool,
         /// Two sheets that run on into each other across a seam a third ends on are joined there
         /// where the order they are picked in left them facing opposite ways (#38412). Written for
         /// every Midsurface made since. Missing in older designs, whose sheets are sewn as they were,
@@ -4979,9 +4990,12 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         faces: Vec<FacePick>,
         base: BodyName,
+        // The two reference faces are picked (and named), so the morph follows them (#38548).
+        #[walk(picks_faces)]
         #[serde(default, skip_serializing_if = "Option::is_none")]
         base_face: Option<Position>,
         control: BodyName,
+        #[walk(picks_faces)]
         #[serde(default, skip_serializing_if = "Option::is_none")]
         control_face: Option<Position>,
         #[serde(default)]
@@ -7490,6 +7504,7 @@ impl FeatureKind {
             | FeatureKind::BoundingSolid { body_features, .. }
             | FeatureKind::Stitch { body_features, .. } => !body_features.is_empty(),
             FeatureKind::Thicken { body_features, target_features, .. } => !body_features.is_empty() || !target_features.is_empty(),
+            FeatureKind::TabSlot { tab_plate_features, slot_plate_features, .. } => !tab_plate_features.is_empty() || !slot_plate_features.is_empty(),
             FeatureKind::Extrude { target_features, .. }
             | FeatureKind::Revolve { target_features, .. }
             | FeatureKind::Loft { target_features, .. }
@@ -7538,6 +7553,15 @@ impl FeatureKind {
             FeatureKind::Thicken { body_features, target_features, .. } => {
                 let mut ids = body_features.clone();
                 for id in target_features {
+                    if !ids.contains(id) {
+                        ids.push(*id);
+                    }
+                }
+                ids
+            }
+            FeatureKind::TabSlot { tab_plate_features, slot_plate_features, .. } => {
+                let mut ids = tab_plate_features.clone();
+                for id in slot_plate_features {
                     if !ids.contains(id) {
                         ids.push(*id);
                     }
@@ -12667,8 +12691,9 @@ impl Document {
         moved_from: Option<&Sketch>,
         analysis: solidcraft_sketch::Analysis,
     ) -> Result<solidcraft_sketch::SolveReport> {
+        let readings = solidcraft_sketch::DrivenReadings::of(sk);
         let report = self.solve_sketch_once(vals, sk, stored, moved_from, analysis)?;
-        self.settle_own_driven(vals, sk, report, analysis)
+        self.settle_own_driven(vals, sk, &readings, report, analysis)
     }
 
     /// One solve of [`Self::solve_sketch_with_analysis`], with the values in `vals`.
@@ -12698,6 +12723,7 @@ impl Document {
             sk.points.iter().zip(&from.points).any(|(p, q)| (p.fixed || p.link.is_some()) && p.id == q.id && p.pos != q.pos)
                 || sk.curves.iter().zip(&from.curves).any(|(c, s)| c.link.is_some() && c.id == s.id && linked_radius(c) != linked_radius(s))
         });
+        let mut readings = solidcraft_sketch::DrivenReadings::of(sk);
         let before = offsets.then(|| sk.clone());
         let mut report = solidcraft_sketch::solve_after_edit_with_analysis(sk, stored, was(sk).as_deref(), first_analysis);
         // Links that moved far (a large change of a size upstream): when the jump fails, or
@@ -12725,8 +12751,12 @@ impl Document {
             }
         }
         if offsets {
+            // The solve so far is not published: what the driven angles read there says nothing
+            // about how the next one reads them. The refresh may renumber the curves they name.
+            readings.restore_angles(sk);
             // Source dimensions may have moved curves during the solve.
             sk.refresh_offsets()?;
+            readings.take(sk);
             report = if report.ok() {
                 // This solve starts from the first one's result and compares nothing with the
                 // stored state: a smooth joint the first one doubled back is still a refusal
@@ -12752,11 +12782,13 @@ impl Document {
             };
             // An attachment to the old offset can prevent the source from moving at all.
             // Retry from a source-only seed, adopting it only if every constraint still holds.
-            if !report.ok()
-                && report.oversized.is_none()
-                && let Some(retried) = sk.solve_after_offset_edit(stored, was(sk).as_deref(), analysis)
-            {
-                report = retried;
+            if !report.ok() && report.oversized.is_none() {
+                let mut retry = sk.clone();
+                readings.restore_angles(&mut retry);
+                if let Some(retried) = retry.solve_after_offset_edit(stored, was(sk).as_deref(), analysis) {
+                    *sk = retry;
+                    report = retried;
+                }
             }
         }
         // The 3D constraints (#10608), reported apart: the planar report is the planar sketch's,

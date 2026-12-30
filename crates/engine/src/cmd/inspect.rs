@@ -27,8 +27,8 @@ use crate::schema::inspect::{
     MaterialListResult, MeasureParams, MeasureResult, MeasureTotal, Measured, MeasuredBodies, MeasuredBody, MeasuredSummary, ModelBodyFeatures,
     ModelEdge, ModelEdges, ModelFace, ModelFaces, ModelThread, ModelThreads, ModelThreadsParams, PointFixedBy, ProfilePiece, RevisionResult,
     SketchConstraint, SketchCurve, SketchInspectParams, SketchInspected, SketchPoint, SketchProfile, SketchWire, SplineTangentHandle, SummaryBody,
-    SummaryBodyFailure, SummaryBodyFigures, SummaryBodyOutcome, SummaryTotal, SurfaceType, SurfaceTypesParams, SurfaceTypesResult, TimelineEntry,
-    TimelineSummary, WireArcInfo, WireControlInfo,
+    SummaryBodyFailure, SummaryBodyFigures, SummaryBodyOutcome, SummaryTotal, SurfaceCurvature, SurfaceType, SurfaceTypesParams, SurfaceTypesResult,
+    SurfaceValue, TimelineEntry, TimelineSummary, ValueAtParams, ValueAtResult, WireArcInfo, WireControlInfo,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -36,6 +36,7 @@ use crate::{EngineError, Result, Session};
 const CLASSIFY_POINTS_CONTRACT: TypedContract<ClassifyPointsParams> = TypedContract::new();
 const DISTANCE_TO_BODY_CONTRACT: TypedContract<DistanceToBodyParams> = TypedContract::new();
 const IDENTIFICATION_COLOR_CONTRACT: TypedContract<IdentificationColorParams> = TypedContract::new();
+const VALUE_AT_CONTRACT: TypedContract<ValueAtParams> = TypedContract::new();
 const COLORED_COMPONENTS_CONTRACT: TypedContract<ColoredComponentsParams> = TypedContract::new();
 const SURFACE_TYPES_CONTRACT: TypedContract<SurfaceTypesParams> = TypedContract::new();
 const FACE_KERNEL_INFO_CONTRACT: TypedContract<FaceKernelInfoParams> = TypedContract::new();
@@ -82,6 +83,19 @@ pub static COMMANDS: &[CommandSpec] = &[
             "body: name of a closed exact body; points: 1–256 world-space [x,y,z] in mm → results in input order: \
              {distance_mm (negative inside material, zero on the boundary at modelling tolerance, positive outside), \
              closest (world-space point on the trimmed surface), face (persistent name from model.faces)}",
+        ),
+    CommandSpec::new("inspect.value_at", "Value at Point", crate::checked!("inspect.value_at", value_at))
+        .icon("inspect")
+        .noundo().read_only()
+        .contract(&VALUE_AT_CONTRACT)
+        .output(output_schema_for::<ValueAtResult>)
+        .params(
+            "body: name; at: [x,y,z] a world-space point on the body in mm (it may lie on the display mesh: it is moved to the nearest \
+             point of the exact faces; one farther off than 1 mm, or than 0.3 % of a large body's size, is refused); values: [draft, curvature] \
+             (at least one); pull?: X, Y, Z or [x,y,z] direction for draft (default +Z) → face (model.faces index), at (the point on the exact \
+             face), normal (outward), draft_deg? (90° less the angle between normal and pull: positive where the face looks along the pull), \
+             curvature? {max_per_mm, min_per_mm (positive round the material), min_radius_mm (null: flat)}, exact, note? (why a value asked for \
+             is left out: the tip of a cone has no normal). Mesh bodies refused",
         ),
     CommandSpec::new("inspect.face_kernel_info", "Face Kernel Info", crate::checked!("inspect.face_kernel_info", face_kernel_info))
         .icon("inspect")
@@ -223,7 +237,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         "bodies?: [names]; faces?: [[x,y,z] on faces] (body?: which body, default the nearest); components?: [names or ids, or occurrence names]; \
              appearance?: library name or stable starter.* ID (appearance.library), or in the app a look's name or entry ID in the kept local library (a name several looks share is refused) | color: \"#rrggbb\" or [r, g, b] (0–255), opacity? (0–1, default 1); \
              entry?: a library appearance entry's id (library.entry.list), in place of the look keys: its look, copied with its receipt (library.entry.status); \
-             name?: inert copied look label (requires color, mutually exclusive with appearance); pbr?: {metallic:0..1, roughness:0.045..1, dielectric_ior:1..3} (all three required; requires color/appearance and opacity 1); a starter ID or registered starter name resolves its recipe before color overrides; omitted pbr retains that response and pbr: null explicitly clears it. Unavailable glass recipes refuse through either selector. Other custom labels with an explicit color retain legacy scalar behavior. Neither appearance nor color (or color: null): clear, so the face follows its body, the body its component, the component its material; a clear at the exact point a face look is stored at (appearance.list) takes it away even where a rebuild left that point on no face",
+             name?: inert copied look label (requires color, mutually exclusive with appearance); pbr?: {metallic:0..1, roughness:0.045..1, dielectric_ior:1..3} (all three required; requires color/appearance and opacity 1); a starter ID or registered starter name resolves its recipe before color overrides; omitted pbr retains that response and pbr: null explicitly clears it. Unavailable glass recipes refuse through either selector. Other custom labels with an explicit color retain legacy scalar behavior. emissive?: {color, strength: 0 (off) to 10000} (requires color/appearance): the glow of a lit surface such as an LED, saved with the look and written to GLB; the views do not draw it yet; left out, the look has no glow. Neither appearance nor color (or color: null): clear, so the face follows its body, the body its component, the component its material; a clear at the exact point a face look is stored at (appearance.list) takes it away even where a rebuild left that point on no face",
     ),
     CommandSpec::new("appearance.copy", "Copy Look", crate::checked!("appearance.copy", appearance_gestures::copy)).icon("copy").noundo().key("Ctrl+Alt+C")
         .contract(&COPY_CONTRACT).output(crate::schema::output_schema_for::<AppearanceCopyResult>)
@@ -1322,6 +1336,71 @@ fn distance_to_body(s: &mut Session, p: &Value) -> Result<Value> {
     reply(cmd, DistanceToBodyResult { body: b.name.clone(), results, param_warnings: Vec::new() })
 }
 
+/// How far from a body's faces a point is still read as one on them, at least (mm).
+const VALUE_REACH: f64 = 1.0;
+
+/// `inspect.value_at`: the draft and the curvature of a body's surface at one point, from the
+/// exact face nearest it.
+fn value_at(s: &mut Session, p: &Value) -> Result<Value> {
+    use solidcraft_doc::display_quality::DisplayQuality;
+    use solidcraft_kernel::{KernelError, Members, angle_between_deg, point_closest};
+
+    let cmd = "inspect.value_at";
+    let args: ValueAtParams = crate::schema::read(cmd, p)?;
+    if args.body.is_empty() || args.body.len() > 512 {
+        return Err(bad(cmd, "`body` must be a name of 1 to 512 bytes"));
+    }
+    if args.values.is_empty() {
+        return Err(bad(cmd, "`values` must name at least one of draft and curvature"));
+    }
+    let st = s.world_state()?;
+    let b = st.body(&args.body).ok_or_else(|| bad(cmd, format!("no body `{}`", args.body)))?;
+    let body = &b.body;
+    if body.is_mesh() {
+        return Err(bad(cmd, format!("`{}` is a mesh body: it has no exact faces to read a value from", b.name)));
+    }
+    let unread = || bad(cmd, format!("could not find the exact face of `{}` nearest the point", b.name));
+    // A point of the display mesh lies within the mesh's chord of its face, at any display quality.
+    let reach = DisplayQuality::Coarse.chord(body.size()).max(VALUE_REACH);
+    let far = |distance: String| bad(cmd, format!("the point is {distance} mm from `{}`; give a point on it, at most {reach:.3} mm off", b.name));
+    let Some((_, face)) = body.nearest_face(args.at.0) else {
+        // The nearest face is looked for within 100 times the body's size: past it, its box tells.
+        let gap = body.exact_bounds()?.distance_to(args.at.0);
+        return Err(if gap > reach { far(format!("at least {gap:.0}")) } else { unread() });
+    };
+    let hit = point_closest(args.at.0, body, Members::Faces(&[face]))?;
+    let hit = hit.filter(|hit| hit.to.is_finite() && hit.distance.is_finite()).ok_or_else(unread)?;
+    if hit.distance > reach {
+        return Err(far(format!("{:.3}", hit.distance)));
+    }
+    // Where the face has no direction (the tip of a cone) the kernel says so, and no value is made up.
+    let (normal, mut note) = match body.face_normal_at(face, hit.to) {
+        Ok(normal) => (Some(normal.ok_or_else(unread)?), None),
+        Err(KernelError::Invalid(why)) => (None, Some(why)),
+        Err(e) => return Err(e.into()),
+    };
+    let wants = |value| args.values.contains(&value);
+    let pull = args.pull.map_or(Vec3::Z, |direction| direction.0);
+    let draft_deg = normal.filter(|_| wants(SurfaceValue::Draft)).map(|n| 90.0 - angle_between_deg(n.into(), pull.into()));
+    let curvature = if normal.is_some() && wants(SurfaceValue::Curvature) {
+        let read = body.face_principal_curvatures_at(face, hit.to)?;
+        if read.is_none() {
+            note = Some("the face has no curvature at that point".into());
+        }
+        read
+    } else {
+        None
+    };
+    let curvature = curvature.map(|[max, min]| {
+        let tightest = max.abs().max(min.abs());
+        // `+ 0.0` turns a negative zero into a plain zero, here and in the normal.
+        SurfaceCurvature { max_per_mm: max + 0.0, min_per_mm: min + 0.0, min_radius_mm: (tightest > 1e-12).then(|| 1.0 / tightest) }
+    });
+    let normal = normal.map(|n| <[f64; 3]>::from(n).map(|c| c + 0.0));
+    let at = hit.to.into();
+    reply(cmd, ValueAtResult { body: b.name.clone(), face, at, normal, draft_deg, curvature, exact: true, note, param_warnings: Vec::new() })
+}
+
 fn model_faces(s: &mut Session, p: &Value) -> Result<Value> {
     let st = s.world_state()?;
     let b = body_of(&st, p, "model.faces")?;
@@ -1857,8 +1936,15 @@ fn appearance_look_kept(cmd: &str, p: &Value, kept: Option<&str>) -> Result<Opti
             l.name = name.clone();
         }
         attach_pbr(cmd, p, l)?;
-    } else if p.get("pbr").is_some_and(|v| !v.is_null()) {
-        return Err(bad(cmd, "`pbr` requires a color or appearance"));
+        if let Some(value) = p.get("emissive") {
+            l.emissive = if value.is_null() { None } else { emissive_param(value).map_err(|e| bad(cmd, e))? };
+        }
+    } else {
+        for key in ["pbr", "emissive"] {
+            if p.get(key).is_some_and(|v| !v.is_null()) {
+                return Err(bad(cmd, format!("`{key}` requires a color or appearance")));
+            }
+        }
     }
     Ok(look)
 }
@@ -1931,7 +2017,21 @@ pub(super) fn look_json(l: &solidcraft_doc::appearance::Look) -> Value {
     if let Some(pbr) = l.pbr {
         value["pbr"] = json!(pbr);
     }
+    if let Some(glow) = l.emissive {
+        value["emissive"] = json!({"color": solidcraft_color::hex::format(glow.color()), "strength": glow.strength()});
+    }
     value
+}
+
+/// A glow as the appearance commands take it, exactly `color` and `strength`: `None` for strength 0.
+pub(crate) fn emissive_param(value: &Value) -> std::result::Result<Option<solidcraft_doc::emissive::Emissive>, String> {
+    let object = value
+        .as_object()
+        .filter(|o| o.len() == 2 && o.keys().all(|k| matches!(k.as_str(), "color" | "strength")))
+        .ok_or("`emissive` requires exactly color and strength")?;
+    let color = object.get("color").and_then(color_param).ok_or("`emissive.color` must be \"#rrggbb\" or [r, g, b] with values 0–255")?;
+    let strength = object.get("strength").and_then(Value::as_f64).ok_or("`emissive.strength` must be a finite number")?;
+    solidcraft_doc::emissive::Emissive::new(color, strength)
 }
 
 pub(super) fn attach_pbr(cmd: &str, params: &Value, look: &mut solidcraft_doc::appearance::Look) -> Result<()> {
@@ -1970,7 +2070,8 @@ fn appearance_library(_s: &mut Session, _p: &Value) -> Result<Value> {
     let mut list: Vec<LibraryAppearance> = solidcraft_doc::appearance::LIBRARY
         .iter()
         .map(|(n, c, o)| {
-            let look = LookReply { name: n.to_string(), color: format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2]), opacity: *o, pbr: None };
+            let look =
+                LookReply { name: n.to_string(), color: format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2]), opacity: *o, pbr: None, emissive: None };
             LibraryAppearance::Plain(PlainAppearance { look, category: category(n) })
         })
         .collect();
@@ -2020,7 +2121,7 @@ fn appearance_list(s: &mut Session, p: &Value) -> Result<Value> {
     let include_body = |name: &str| !active_only || live_bodies.contains(name);
     let include_component = |id: u64| !active_only || live_components.contains(&id);
     // "In this design": each look the design shows, with where and from what (#14856). One entry
-    // per whole look (name, colour, opacity, PBR), found through its colour: the dialog asks
+    // per whole look (name, colour, opacity, PBR, glow), found through its colour: the dialog asks
     // for this list as it draws.
     #[derive(Default)]
     struct Used {

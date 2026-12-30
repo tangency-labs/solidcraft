@@ -6,8 +6,8 @@ use serde_json::{Value, json};
 use solidcraft_doc::{FeatureKind, PlaneRef, ProfileSel, expr::Kind};
 use solidcraft_geom::prelude::*;
 use solidcraft_sketch::{
-    Analysis, Budget, ConstraintKind, CurveKind, Hold, LinearAxis, PointExprs, Sketch, SolveReport, TwoCircles, axis_supports, line_on_support,
-    mirror_target, seed_distance, solve, solve_with,
+    Analysis, Budget, ConstraintKind, CurveKind, DrivenReadings, Hold, LinearAxis, PointExprs, Sketch, SolveReport, TwoCircles, axis_supports,
+    line_on_support, mirror_target, seed_distance, solve, solve_with,
 };
 
 use super::drawing_dimension::tolerance_in;
@@ -482,6 +482,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<DimensionTextResult>)
         .params(concat!("dimension: constraint id or parameter name; at: [x,y] text centre (sketch coordinates) | reset: true (default place)", sketch_target_doc!())),
     CommandSpec::new("sketch.dimension_tolerance", "Dimension Tolerance", crate::checked!("sketch.dimension_tolerance", dimension_tolerance))
+        .in_sketch_part()
         .icon("edit")
         .doc_only()
         .contract(&DIMENSION_TOLERANCE_CONTRACT)
@@ -762,8 +763,11 @@ impl EditSteps {
                 sk.refresh_offsets()?;
                 let solve = |sk: &mut Sketch| -> Result<SolveReport> {
                     let first_analysis = if offsets { Analysis::StatusOnly } else { analysis };
+                    let readings = DrivenReadings::of(sk);
                     let mut rep = counted_solve(sk, &Hold::default(), Some(&last.pos), first_analysis, None);
                     if offsets {
+                        // Only the last of the two solves is kept, and what the driven angles read there.
+                        readings.restore_angles(sk);
                         sk.refresh_offsets()?;
                         rep = counted_solve(sk, &Hold::default(), Some(&last.pos), analysis, None);
                     }
@@ -7718,6 +7722,15 @@ pub(super) fn exact_curve_length(sk: &Sketch, ci: usize) -> Option<f64> {
     (length.is_finite() && length > 0.0).then_some(length)
 }
 
+/// Free-form sketch curve `ci` in space, as its exact pieces in order: what Measure finds its
+/// distance to another item on. `None` for a curve with no exact form.
+pub(super) fn exact_curve_path(sk: &Sketch, ci: usize, plane: &cad_values::Plane) -> Option<Vec<solidcraft_kernel::PathSeg>> {
+    match sk.exact_segs(ci) {
+        Some(segs) => Some(segs.iter().map(|seg| solidcraft_kernel::PathSeg::of_sketch(plane, seg)).collect()),
+        None => solidcraft_kernel::curve_path(&super::sketch_rational::record_in_space(sk, ci, plane)?, [0.0, 1.0]).ok(),
+    }
+}
+
 /// Compute the model-space detach offset along the exact curve `ci` starting at endpoint `pi`,
 /// capped at half the curve's real arc length via `solidcraft_kernel::curves`.
 fn real_curve_detach_offset(sk: &Sketch, ci: usize, pi: usize, target_mm: f64) -> Option<Vec2> {
@@ -8060,7 +8073,14 @@ fn move_points(s: &mut Session, p: &Value) -> Result<Value> {
         };
         picked.into_iter().map(moved).collect()
     };
-    let (moved, rep) = edit_solved_reading(s, id, false, Analysis::Freedom, picks, moved)?;
+    let (mut moved, rep) = edit_solved_reading(s, id, false, Analysis::Freedom, picks, moved)?;
+    // A point of a rebuilt offset that the offset no longer needs is gone from the sketch.
+    let kept = sketch_store::read(&s.doc, id)?;
+    for row in &mut moved {
+        if row.point.as_deref().is_some_and(|point| kept.point_index(point).is_none()) {
+            *row = MovedPoint { point: None, to: row.to, at: None, reached: false };
+        }
+    }
     reply(cmd, MovePointsResult { moved, sketch: rep.as_ref().map(solve_info), param_warnings: Vec::new() })
 }
 

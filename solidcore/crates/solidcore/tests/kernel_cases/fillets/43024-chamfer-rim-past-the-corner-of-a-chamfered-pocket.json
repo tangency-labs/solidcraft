@@ -1,0 +1,410 @@
+{
+ "area": "fillets",
+ "bodies": {
+  "b12": {
+   "keeping_splines": false,
+   "trusted": true
+  },
+  "b15": {
+   "keeping_splines": false,
+   "trusted": true
+  },
+  "b17": {
+   "keeping_splines": false,
+   "trusted": true
+  },
+  "b2": {
+   "keeping_splines": false,
+   "trusted": true
+  },
+  "b4": {
+   "keeping_splines": false,
+   "trusted": true
+  },
+  "b6": {
+   "keeping_splines": false,
+   "trusted": true
+  }
+ },
+ "calls": [
+  {
+   "inputs": [],
+   "op": "extrude",
+   "outputs": [
+    "b1"
+   ],
+   "params": {
+    "cap": true,
+    "corner": "curvature",
+    "direction": [
+     0.0,
+     0.0,
+     1.0
+    ],
+    "distance": 10.0,
+    "draft": 0.0,
+    "profile": [
+     {
+      "line": {
+       "end": [
+        30.0,
+        -20.0,
+        0.0
+       ],
+       "start": [
+        -30.0,
+        -20.0,
+        0.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        30.0,
+        20.0,
+        0.0
+       ],
+       "start": [
+        30.0,
+        -20.0,
+        0.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        -30.0,
+        20.0,
+        0.0
+       ],
+       "start": [
+        30.0,
+        20.0,
+        0.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        -30.0,
+        -20.0,
+        0.0
+       ],
+       "start": [
+        -30.0,
+        20.0,
+        0.0
+       ]
+      }
+     }
+    ]
+   }
+  },
+  {
+   "inputs": [],
+   "op": "extrude",
+   "outputs": [
+    "b3"
+   ],
+   "params": {
+    "cap": true,
+    "corner": "curvature",
+    "direction": [
+     0.0,
+     0.0,
+     1.0
+    ],
+    "distance": 5.0,
+    "draft": 0.0,
+    "profile": [
+     {
+      "line": {
+       "end": [
+        8.0,
+        -5.0,
+        5.0
+       ],
+       "start": [
+        -8.0,
+        -5.0,
+        5.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        8.0,
+        5.0,
+        5.0
+       ],
+       "start": [
+        8.0,
+        -5.0,
+        5.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        -8.0,
+        5.0,
+        5.0
+       ],
+       "start": [
+        8.0,
+        5.0,
+        5.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        -8.0,
+        -5.0,
+        5.0
+       ],
+       "start": [
+        -8.0,
+        5.0,
+        5.0
+       ]
+      }
+     }
+    ]
+   }
+  },
+  {
+   "inputs": [
+    "b2",
+    "b4"
+   ],
+   "op": "boolean_tagged",
+   "outputs": [
+    "b5"
+   ],
+   "params": {
+    "op": "subtract"
+   }
+  },
+  {
+   "inputs": [
+    "b6"
+   ],
+   "op": "tagged",
+   "outputs": [
+    "b8"
+   ],
+   "params": {
+    "operand": 0
+   }
+  },
+  {
+   "inputs": [
+    "b8"
+   ],
+   "op": "blend_dropping",
+   "outputs": [
+    "b11"
+   ],
+   "params": {
+    "edges": {
+     "kind": "edge",
+     "picked": [
+      {
+       "at": [],
+       "index": 4
+      },
+      {
+       "at": [],
+       "index": 6
+      },
+      {
+       "at": [],
+       "index": 5
+      },
+      {
+       "at": [],
+       "index": 7
+      }
+     ]
+    },
+    "kind": "chamfer",
+    "sizes": [
+     1.0,
+     1.0,
+     1.0,
+     1.0
+    ],
+    "turn": "mitre"
+   }
+  },
+  {
+   "inputs": [],
+   "op": "extrude",
+   "outputs": [
+    "b14"
+   ],
+   "params": {
+    "cap": true,
+    "corner": "curvature",
+    "direction": [
+     0.0,
+     0.0,
+     1.0
+    ],
+    "distance": 2.0,
+    "draft": 0.0,
+    "profile": [
+     {
+      "arc": {
+       "axis": [
+        0.0,
+        0.0,
+        1.0
+       ],
+       "center": [
+        11.0,
+        -3.5,
+        9.1
+       ],
+       "end": 6.896285307179586,
+       "radius": 3.0,
+       "reference": [
+        1.0,
+        0.0,
+        0.0
+       ],
+       "start": 0.6131
+      }
+     }
+    ]
+   }
+  },
+  {
+   "inputs": [
+    "b12",
+    "b15"
+   ],
+   "op": "boolean_tagged",
+   "outputs": [
+    "b16"
+   ],
+   "params": {
+    "op": "subtract"
+   }
+  },
+  {
+   "inputs": [
+    "b17"
+   ],
+   "op": "tagged",
+   "outputs": [
+    "b19"
+   ],
+   "params": {
+    "operand": 0
+   }
+  },
+  {
+   "inputs": [
+    "b19"
+   ],
+   "op": "blend_dropping",
+   "outputs": [
+    "b22"
+   ],
+   "params": {
+    "edges": {
+     "kind": "edge",
+     "picked": [
+      {
+       "at": [],
+       "index": 14
+      },
+      {
+       "at": [],
+       "index": 17
+      }
+     ]
+    },
+    "kind": "chamfer",
+    "sizes": [
+     0.7,
+     0.7
+    ],
+    "turn": "mitre"
+   }
+  }
+ ],
+ "case": "43024-chamfer-rim-past-the-corner-of-a-chamfered-pocket",
+ "expected": {
+  "body_count": 1,
+  "faces": 18,
+  "method": "V = 60*40*10 less the integral over the depth u in [0, 1] of the plan area cut there, less 16*10*4 below. The plan area is the pocket's rectangle, half sides 8 + w and 5 + w with w = 1 - u, joined for u < 0.9 with the disc of radius R(u) = 3 + max(0, 0.7 - u) about (11, -3.5). The disc's part inside the rectangle is the integral of its chords, clipped at y = -(5 + w), up to x = 8 + w, in closed form by the antiderivative of sqrt(R^2 - x^2). Gauss quadrature in u on [0, 0.7], [0.7, 0.9] and [0.9, 1] with 2000 and with 20000 steps agrees to 1e-11: V = 23144.725003. Faces: the plate's 6, the pocket's 5, its 4 chamfers, the recess's floor and wall, the chamfer = 18.",
+  "source": "analytic",
+  "sources": [
+   "tangency-labs/solidcraft#43024"
+  ],
+  "tolerance": {
+   "rel": 1e-08
+  },
+  "volume_mm3": 23144.725003,
+  "what": "a 0.7 mm chamfer on the rim of a round recess that runs out over the corner of a pocket whose rim is chamfered by 1 mm goes on to the second pocket chamfer, with no wedge left at the corner"
+ },
+ "expressible": false,
+ "operation_expressible": true,
+ "outcome": {
+  "ran": true,
+  "raw_counts": {
+   "edges": 46,
+   "faces": 20,
+   "vertices": 29
+  }
+ },
+ "records": "43024-chamfer-rim-past-the-corner-of-a-chamfered-pocket.bodies.json.gz",
+ "result": [
+  {
+   "body": "P",
+   "made": "b22"
+  }
+ ],
+ "rig": {
+  "error": null,
+  "known_failing": null,
+  "measured": {
+   "area_mm2": 7037.68580239923,
+   "body_count": 1,
+   "edges": 41,
+   "faces": 18,
+   "vertices": 26,
+   "volume_mm3": 23144.725003032618
+  },
+  "refused_with": null,
+  "status": "pass"
+ },
+ "sources": [
+  "tangency-labs/solidcraft#43024"
+ ],
+ "traced_ops": [
+  "extrude",
+  "extrude",
+  "boolean_tagged",
+  "tagged",
+  "blend_dropping",
+  "extrude",
+  "boolean_tagged",
+  "tagged",
+  "blend_dropping"
+ ],
+ "ungraded": [
+  "faces: graded merged across analytic surfaces (18), the records have 20"
+ ],
+ "what": "a 0.7 mm chamfer on the rim of a round recess that runs out over the corner of a pocket whose rim is chamfered by 1 mm goes on to the second pocket chamfer, with no wedge left at the corner",
+ "why_not": []
+}

@@ -4,7 +4,7 @@ use crate::ui_kit::{Status, StatusTip};
 use egui::{Rect, pos2};
 use serde_json::{Value, json};
 use solidcraft_engine::doc::{
-    FeatureKind, FeatureResult, PlaneRef, SketchId,
+    FeatureKind, FeatureResult, PlaneRef, SketchId, SketchPoints,
     construct::{AxisDef, PointDef},
     kernel::{ImportReport, IssueKind},
 };
@@ -498,6 +498,8 @@ impl TimelineKind {
             // An edge flange made from a profile sketch (#3516): the sketch is where its outline
             // is edited, so its menus offer Edit Profile Sketch as an extrude's do.
             FeatureKind::SheetFlange { profile: Some(sketch), .. } => Self::Profile(*sketch),
+            // A Hole at sketch points: the sketch is where its positions are edited (#43037).
+            FeatureKind::Hole { points: Some(SketchPoints { sketch, .. }), .. } => Self::Profile(*sketch),
             _ => Self::Other,
         }
     }
@@ -3597,6 +3599,25 @@ mod tests {
             names.contains(&"timeline:RightBox".to_string()) && !names.contains(&"timeline:LeftBox".to_string()),
             "the picked one only: {names:?}"
         );
+    }
+
+    #[test]
+    fn the_all_components_button_reads_in_the_users_language() {
+        let mut h = Harness::new();
+        h.app.preferences.language = "de".into();
+        h.app.run("component.create", json!({"name": "Left"})).unwrap();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "name": "LeftBox"})).unwrap();
+        h.app.run("component.activate", json!({"component": 0})).unwrap();
+        h.frames(4);
+        let drawn: Vec<&str> = h
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(text) => Some(text.galley.job.text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(drawn.contains(&"Alle Komponenten") && !drawn.contains(&"All components"), "{drawn:?}");
     }
 
     /// A design opened or made afresh in the tab shows the edited or picked component's
