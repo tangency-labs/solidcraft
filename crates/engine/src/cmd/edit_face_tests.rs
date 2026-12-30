@@ -1510,13 +1510,12 @@ fn an_open_triangle_edit_saved_by_0_72_0_rebuilds_with_its_upright_edge() {
     assert!((length - 39.0).abs() <= 1e-9, "{length}");
 }
 
-/// SolidCraft 0.69.0 saved `edit-face-flat-wall-refused-0.69.0.sc` from a flat 10 by 20 loft with
-/// an Edit Face raising its net point (1, 1) by 1, the loft then redefined with its sections the
-/// other way round, where that release refused the Edit Face (vertices out of canonical order)
-/// and left the wall flat, area 200. This build makes the edit: point (1, 1) is now the corner
-/// (0, 0, 0), so the left side is 19 long and the right 20, 10 apart: area 195. Opened, the
-/// design is shown as saved, its recheck says the wall came out differently, and Undo shows it
-/// rebuilt.
+/// SolidCraft 0.69.0 saved `edit-face-flat-wall-refused-0.69.0.sc` from a flat 10 by 20 loft with an
+/// Edit Face raising its net point (1, 1) by 1, the loft then redefined with its sections the other way
+/// round, where that release refused the Edit Face (vertices out of canonical order) and left the wall
+/// flat, area 200. This build makes the edit: point (1, 1) is now the corner (0, 0, 0), so the left
+/// side is 19 long and the right 20, 10 apart: area 195. Opened, the design is shown as saved; the
+/// recheck shows the wall rebuilt, naming the edit that builds now, and Undo shows it as saved.
 #[test]
 fn a_refused_wall_edit_saved_by_0_69_0_says_it_came_out_differently() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/edit-face-flat-wall-refused-0.69.0.sc");
@@ -1525,13 +1524,13 @@ fn a_refused_wall_edit_saved_by_0_69_0_says_it_came_out_differently() {
     let saved = face_area(&mut opened, "Wall", "F4:side:l1");
     assert!((saved - 200.0).abs() <= 1e-6, "shown as 0.69.0 saved it at first: {saved}");
     let said = opened.settle_recheck(true).join(" ");
-    assert!(said.contains("Wall came out differently"), "{said}");
+    crate::tests::rebuilt_then_undone(&mut opened, &said, "Wall");
     // Kept as saved, the wall is a base feature's body, whose one face has that feature's name.
     let faces = run(&mut opened, "model.faces", json!({"body": "Wall"}));
     assert_eq!(faces["faces"].as_array().map(Vec::len), Some(1), "{faces}");
     let kept = faces["faces"][0]["area"].as_f64().unwrap();
     assert!((kept - 200.0).abs() <= 1e-6, "kept as saved: {kept}");
-    run(&mut opened, "edit.undo", json!({}));
+    run(&mut opened, "edit.redo", json!({}));
     let rebuilt = face_area(&mut opened, "Wall", "F4:side:l1");
     assert!((rebuilt - 195.0).abs() <= 1e-6, "rebuilt with the edit: {rebuilt}");
 }
@@ -2264,5 +2263,88 @@ fn a_falloff_stops_at_a_locked_side_and_a_wrong_one_is_refused() {
         [json!({}), json!({"radius": -1}), json!({"radius": 4097}), json!({"radius": 1, "shape": "sharp"}), json!({"radius": 1, "x": 1}), json!(2)]
     {
         assert!(refused(&mut s, lift(wrong.clone())).contains("`moves` must list"), "{wrong}");
+    }
+}
+
+/// #42539: the quadratic net's corners are its corner control points. Adding (5,0,0)
+/// and (-5,0,0) gives (5,0,0) and (15,20,0). For the large patch the middle control
+/// point is (500,500,0.4); its Bernstein weight at the centre is 1/2 × 1/2,
+/// hence a 0.1 mm bump. Organising features must preserve every world control point.
+#[test]
+fn move_features_keeps_edit_face_world_control_points() {
+    let cases = [
+        ([0, 0, 1], 90, false, true),
+        ([0, 0, 1], -90, false, true),
+        // The single-corner neighbour used to be refused instead of silently changing shape.
+        ([0, 0, 1], 90, false, false),
+        ([1, 0, 0], 90, true, false),
+        ([1, 0, 0], -90, true, false),
+    ];
+    for (axis, angle, bump, opposite) in cases {
+        for moving in [vec!["Net"], vec!["Edit"], vec!["Net", "Edit"]] {
+            for expressions in [false, true] {
+                let what = format!("{axis:?} {angle}, {moving:?}, bump {bump}, expressions {expressions}");
+                let mut s = Session::default();
+                let span = if bump { 1000.0 } else { 20.0 };
+                let amount = if bump { 0.4 } else { 5.0 };
+                let points: Vec<Vec<[f64; 3]>> =
+                    (0..3).map(|i| (0..3).map(|j| [f64::from(i) * span / 2.0, f64::from(j) * span / 2.0, 0.0]).collect()).collect();
+                run(
+                    &mut s,
+                    "surface.from_net",
+                    json!({"net": {"degree": {"u": 2, "v": 2}, "control_points": points}, "body_name": "P", "name": "Net"}),
+                );
+                if expressions {
+                    run(&mut s, "parameters.add", json!({"name": "lift", "expression": format!("{amount} mm")}));
+                }
+                let distance = if expressions { json!("lift") } else { json!(amount) };
+                let mut moves =
+                    if bump { vec![json!({"at": [1, 1], "by": [0, 0, distance]})] } else { vec![json!({"at": [0, 0], "by": [distance, 0, 0]})] };
+                if opposite {
+                    let negative = if expressions { json!("-lift") } else { json!(-amount) };
+                    moves.push(json!({"at": [2, 2], "by": [negative, 0, 0]}));
+                }
+                run(&mut s, "surface.edit_face", json!({"face": [span / 4.0, span / 4.0, 0], "body": "P", "moves": moves, "name": "Edit"}));
+                let check = |s: &mut Session, amount: f64| {
+                    let reply = run(s, "model.control_net", json!({"body": "P", "face": {"index": 0}}));
+                    let got: Vec<Vec<[f64; 3]>> = serde_json::from_value(reply["control_points"].clone()).unwrap();
+                    let mut want = points.clone();
+                    if bump {
+                        want[1][1][2] = amount;
+                    } else {
+                        want[0][0][0] = amount;
+                        if opposite {
+                            want[2][2][0] -= amount;
+                        }
+                    }
+                    assert_eq!(got.len(), want.len(), "{what}: {reply}");
+                    for (row, expected) in got.iter().zip(&want) {
+                        assert_eq!(row.len(), expected.len(), "{what}: {reply}");
+                        assert!(row.iter().zip(expected).all(|(&p, &w)| near(p, w)), "{what}: {got:?}, want {want:?}");
+                    }
+                };
+                check(&mut s, amount);
+                let part = run(&mut s, "component.create", json!({"name": "Part", "activate": false, "grounded": false}));
+                run(
+                    &mut s,
+                    "occurrence.move",
+                    json!({"occurrence": part["occurrence"], "space": "world", "axis": axis, "angle": format!("{angle} deg"), "origin": [0, 0, 0]}),
+                );
+                let result = s.execute("component.move_features", &json!({"features": moving, "component": part["component"]}));
+                assert!(result.is_ok(), "{what}: {result:?}");
+                check(&mut s, amount);
+                run(&mut s, "edit.undo", json!({}));
+                check(&mut s, amount);
+                run(&mut s, "edit.redo", json!({}));
+                check(&mut s, amount);
+                let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+                reopened.refresh();
+                check(&mut reopened, amount);
+                if expressions {
+                    set_lift(&mut reopened, if bump { "0.8 mm" } else { "6 mm" });
+                    check(&mut reopened, if bump { 0.8 } else { 6.0 });
+                }
+            }
+        }
     }
 }
