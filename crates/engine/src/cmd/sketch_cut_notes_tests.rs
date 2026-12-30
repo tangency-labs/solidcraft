@@ -106,7 +106,7 @@ fn face(s: &Session, name: &str, point: [f64; 3], normal: [f64; 3]) -> Value {
     let [at, n] = [point, normal].map(|v| cad_values::Vec3::new(v[0], v[1], v[2]));
     let st = s.model.state();
     let b = &st.body(name).unwrap().body;
-    let on = |i: &usize| b.planar_face(*i).is_some_and(|p| p.normal().dot(n) > 0.999 && (p.origin - at).dot(n).abs() < 1e-6);
+    let on = |i: &usize| b.planar_face(*i).is_some_and(|p| p.matches_oriented_face(at, n, 0.999, 1e-6));
     json!({"body": name, "index": (0..b.face_count()).find(on).unwrap(), "face": point})
 }
 
