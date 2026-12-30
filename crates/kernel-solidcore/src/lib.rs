@@ -86,6 +86,8 @@ mod continuity_order;
 mod coplanar_tests;
 mod corner_g2;
 mod crossing;
+#[cfg(test)]
+mod crossing_tests;
 mod curvature_comb;
 mod cylinder_clear;
 #[cfg(test)]
@@ -204,7 +206,6 @@ mod offset_curve_tests;
 pub mod ops;
 #[cfg(test)]
 mod outline_tests;
-#[cfg_attr(not(test), expect(dead_code, reason = "for the record read from a neutral model"))]
 mod own_order;
 mod par;
 mod pull_side;
@@ -480,6 +481,9 @@ pub use distance::first_overlap;
 pub use distance::interiors_disjoint;
 pub use distance::overlap_out_of_bounds;
 pub use distance::overlap_witness;
+pub use distance::path_closest;
+pub use distance::path_point_closest;
+pub use distance::paths_closest;
 pub use distance::penetration_at;
 pub use distance::pieces_overlap;
 pub use distance::point_closest;
@@ -818,6 +822,7 @@ pub use step_in::step_import_shared_with_workers;
 pub use step_in::step_import_shared_with_workers_mode;
 pub use step_in::step_import_unchecked;
 pub use step_in::step_orientation_errors;
+pub use step_in::step_read_callout_text;
 pub use step_in::step_read_pmi;
 pub use step_in::step_validate;
 pub use step_in::wait_for_kept_imports;

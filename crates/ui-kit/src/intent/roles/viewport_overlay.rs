@@ -4,6 +4,27 @@ use egui::{Align2, Context, FontId, Painter, Rect, Ui, pos2};
 use solidcraft_theme::Tokens;
 use solidcraft_ui_intent::{Node, NodeKind};
 
+/// Keep the swap cue at the edges, even when a face fills the entire view. Paint only,
+/// so picking and navigation still reach the model underneath.
+pub fn swapped_visibility(painter: &Painter, rect: Rect) {
+    let t = Tokens::view();
+    let inner = rect.shrink(t.space_6);
+    if !inner.is_finite() || !inner.is_positive() {
+        return;
+    }
+    let bands = [
+        Rect::from_min_max(rect.min, pos2(rect.right(), inner.top())),
+        Rect::from_min_max(pos2(rect.left(), inner.bottom()), rect.max),
+        Rect::from_min_max(pos2(rect.left(), inner.top()), inner.left_bottom()),
+        Rect::from_min_max(inner.right_top(), pos2(rect.right(), inner.bottom())),
+    ];
+    let stroke = egui::Stroke::new(1.5, t.accent);
+    for band in bands {
+        painter.rect_filled(band, 0.0, t.panel.gamma_multiply(0.85));
+        crate::dash::hatch(painter, band, stroke);
+    }
+}
+
 pub fn note(painter: &Painter, rect: Rect, node: &Node) {
     let NodeKind::Text { text, .. } = &node.kind else { return };
     let t = Tokens::get();
