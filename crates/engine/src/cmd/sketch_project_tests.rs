@@ -3416,11 +3416,7 @@ fn spun_profile_of_a_tilted_coil_reaches_its_upper_contact() {
     use solidcraft_sketch::Shape;
 
     let mut s = Session::default();
-    run(
-        &mut s,
-        "solid.coil",
-        json!({"diameter": 30, "revolutions": 8, "pitch": 8, "section_size": 4, "body_name": "Spring"}),
-    );
+    run(&mut s, "solid.coil", json!({"diameter": 30, "revolutions": 8, "pitch": 8, "section_size": 4, "body_name": "Spring"}));
     run(&mut s, "solid.move", json!({"bodies": ["Spring"], "axis": [0, 1, 0], "origin": [0, 0, 0], "angle": "30 deg"}));
     run(&mut s, "sketch.create", json!({"plane": "XZ"}));
     run(&mut s, "sketch.spun_profile", json!({"body": "Spring", "axis": "Z"}));

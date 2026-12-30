@@ -1577,6 +1577,41 @@ mod tests {
     }
 
     #[test]
+    fn a_cylindrical_band_within_axial_tolerance_uses_one_section() {
+        use crate::geom::axis2_placement::Axis2Placement;
+
+        let tolerance = 2e-5;
+        for (angle, parallel) in [(1e-7, true), (1e-3, false)] {
+            let (s, c) = det::sin_cos(angle);
+            let frame = Axis2Placement::new(Point3::X, Vec3::new(c, 0.0, -s), Vec3::Y);
+            let mut k = Kernel::default();
+            let body =
+                crate::primitive::api_primitives::create_cylinder_on(&mut k, &frame, 1.0, 10.0)
+                    .unwrap();
+            let wall = brep1::faces(&body, None)
+                .unwrap()
+                .into_iter()
+                .find(|&f| {
+                    matches!(
+                        face2::surface(&body, f).unwrap().unwrap().kind(),
+                        SurfaceKind::Cone(_)
+                    )
+                })
+                .unwrap();
+            let bounds =
+                crate::query::api_queries::face_bounding_box(&k, &body, wall, true).unwrap();
+            // The wall and seam drift by height*sin(angle) and each rim spans
+            // 2*radius*sin(angle) in Z. Only the first band fits the tolerance.
+            assert_eq!(
+                parallel_profile_span(&body, wall, [bounds.min().z, bounds.max().z], tolerance)
+                    .unwrap(),
+                (parallel, None),
+                "tilt {angle} rad"
+            );
+        }
+    }
+
+    #[test]
     fn radial_profile_reaches_both_tips_of_tilted_rounds() {
         let origin = Point3::new(3.0, 0.0, 2.0);
         let mut errors = Vec::new();
