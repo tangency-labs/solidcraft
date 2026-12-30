@@ -53546,20 +53546,29 @@ fn a_shell_whose_end_wall_holds_the_last_piece_of_a_round_builds() {
 /// A radius that turns so near the round's end that the middle of the ball's touch circle there
 /// reaches a few thousandths of a millimetre past the end's plane, while its two ends lie under it:
 /// the shell's end wall still holds the round's last piece (#41522). With the turn near either
-/// end, one or two turns, open below and closed, as made, and turned and far from the origin.
+/// end, one or two turns, open below and closed, as made, and turned and far from the origin. The
+/// thicker the wall and the steeper the radius, the more the radius where the end wall's offset
+/// cuts the round differs from the one at the turn: 0.0008 with the wall 0.621, 0.13 at most here.
 ///
-/// The volumes are the solid's less the cavity's. The section of a round of radius `r` takes
-/// `(1 - pi / 4) r^2` off the corner, and a radius that runs straight from `a` to `b` has the mean
-/// square `(a^2 + a b + b^2) / 3`.
+/// The volumes are the solid's less the cavity's. The balls of a radius that runs straight along
+/// the edge with slope `s` envelop a cone. Cut across the edge where the radius is 1, from the
+/// corner's walls, and with `u` out of the corner between them and `v` across, it is the ellipse
+/// `(1 + s^2) v^2 = (s^2 - 1) u^2 + 2 sqrt(2) s u - s^2` for lengths in units of the distance to
+/// the cone's tip, touching the walls at `u = s / sqrt(2)`. What it takes off the corner is the
+/// triangle `s^2 / 2` to those touches less the ellipse's part before them, `1 - pi / 4` of the
+/// squared radius for `s = 0`. A radius from `a` to `b` has the mean square
+/// `(a^2 + a b + b^2) / 3`, and the cavity's round the same slope.
 #[test]
 fn a_shell_holds_a_last_piece_whose_middle_reaches_past_the_end() {
     all_fixes();
     let [lx, ly, lz] = [48.388, 16.649, 20.681];
     let radius = 2.507;
     let near_both: &[(f64, f64)] = &[(0.0096, 2.5062), (0.9896, 2.4773)];
+    let steep_first: &[(f64, f64)] = &[(0.0104, 2.4773), (0.4, 3.5)];
+    let steep_last: &[(f64, f64)] = &[(0.6, 3.5), (0.9896, 2.4773)];
     // where the radius is given and what it is, the wall, open below or closed
     #[allow(clippy::type_complexity)]
-    let cases: [(&[(f64, f64)], f64, bool); 7] = [
+    let cases: [(&[(f64, f64)], f64, bool); 11] = [
         (near_both, 0.4, true),
         (near_both, 0.6, true),
         (near_both, 0.621, true),
@@ -53567,7 +53576,25 @@ fn a_shell_holds_a_last_piece_whose_middle_reaches_past_the_end() {
         (&[(0.9896, 2.4773)], 0.621, true),
         (&[(0.0104, 2.4773)], 0.621, true),
         (&[(0.0104, 2.4773)], 0.4, false),
+        (&[(0.9896, 2.4773)], 0.65, false),
+        (&[(0.0104, 2.4773)], 1.5, true),
+        (steep_first, 0.621, true),
+        (steep_last, 1.0, false),
     ];
+    let taken_by_unit = |slope: f64| -> f64 {
+        let s2 = slope * slope;
+        if s2 == 0.0 {
+            return 1.0 - PI / 4.0;
+        }
+        let bend = (1.0 - s2) / (1.0 + s2);
+        let middle = 2.0_f64.sqrt() * slope.abs() / (1.0 - s2);
+        let half = (middle * middle - s2 / (1.0 - s2)).sqrt();
+        let touch = slope.abs() / 2.0_f64.sqrt() - middle;
+        let before = bend.sqrt()
+            * (touch * (half * half - touch * touch).sqrt()
+                + half * half * (det::asin(touch / half) + PI / 2.0));
+        (s2 / 2.0 - before) / s2
+    };
     let mut failures = Vec::new();
     let each = cases.iter().flat_map(|&case| [(case, false), (case, true)]);
     for ((turns, wall, opened), far) in each {
@@ -53587,7 +53614,8 @@ fn a_shell_holds_a_last_piece_whose_middle_reaches_past_the_end() {
                     }
                     let at = |y: f64| r0 + (r1 - r0) * (y / ly - t0) / (t1 - t0) - less;
                     let (a, b) = (at(from), at(to));
-                    (1.0 - PI / 4.0) * (to - from) * (a * a + a * b + b * b) / 3.0
+                    let slope = (r1 - r0) / ((t1 - t0) * ly);
+                    taken_by_unit(slope) * (to - from) * (a * a + a * b + b * b) / 3.0
                 })
                 .sum()
         };

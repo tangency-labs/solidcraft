@@ -27,7 +27,9 @@
 //!
 //! **What is built.** S and the zone join the executive's collapsed faces and get no offset. R'
 //! and E' are mated across them, and the edges of the two walls along S, which close to the points
-//! where those meet R' and E', are squeezed out as the ends of an eliminated strip are.
+//! where those meet R' and E', are squeezed out as the ends of an eliminated strip are. The new edge
+//! ends where E' meets the edges of R' along the round, at the radius the round has there; the
+//! corner of the radius, which E' has passed, gives no end of it.
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
 

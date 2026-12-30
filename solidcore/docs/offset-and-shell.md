@@ -622,7 +622,9 @@ side of E is kept, also where all its corners lie on E
 lie past E by a hair, because the ball's touch circle leans. The rule is linear in n·e between the
 zone's edges and the depth is greatest at the piece's inner edge, so it is read along the edges of
 both faces, with a margin of ten tolerances. The faces get no offset, the piece before them is mated
-to E across them, and the walls' edges along the piece are squeezed out as a strip's ends are
+to E across them, and the walls' edges along the piece are squeezed out as a strip's ends are.
+The new edge ends where E' cuts the round's edges on the walls, at the radius the round has there,
+not at the corner of the radius that E' has passed
 (`a_shell_whose_end_wall_holds_the_last_piece_of_a_round_builds`). A piece whose corners touch a
 further face is refused. So is a corner that stands on E' itself where the merge closes only the
 sliver of the zone that E' cuts off

@@ -7857,7 +7857,18 @@ impl OffsetGeometryCreation {
             // their corner, which the validity check refuses as a cusp. A sheet's free edges
             // at the vertex change none of this (#23139: a cut of a lofted sheet that ends on
             // the sheet's border): they bound one face each and end at the image themselves.
-            let vertex_image = !tan_eus.is_empty()
+            // Not at the end of a round that an inset's end wall passes (`round_end`): the curve
+            // is the piece before's meeting with the wall's offset, and the wall does not hold the
+            // vertex, so the image is not on it. The round's tangent edge is, where it meets the
+            // wall's offset, with the radius the round has there and not the one at the vertex.
+            let to_end_wall = match brep.edgeuse_radial(base_edgeuse)? {
+                Some(radial) => brep
+                    .edgeuse_face(radial)?
+                    .is_some_and(|face| executive.in_round_end(face)),
+                None => false,
+            };
+            let vertex_image = !to_end_wall
+                && !tan_eus.is_empty()
                 && (brep.edge_is_lamina(base_edge)?
                     || Self::runs_on_between_planes(
                         brep,
