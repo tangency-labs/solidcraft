@@ -3407,13 +3407,18 @@ impl Recheck {
             let opened =
                 solidcraft_doc::progress::watch(watched.clone(), || Session::opened_validating((*design).clone(), kept.as_ref(), validation));
             let mut opened = opened;
+            // An import's parts are checked, and healed where the check fails them, after it is read. The
+            // window takes what is healed as soon as the check ends, so the comparison is made with it: made
+            // before, a shape could change later without a word (#12457).
+            let healed =
+                solidcraft_doc::progress::watch(watched.clone(), || super::file::settle_opened_imports(&mut opened, &solidcraft_kernel::Stop::new()));
             // The pieces a join split a body into, named as the saved design has them.
             let to_check = solidcraft_doc::progress::watch(watched.clone(), || super::piece_names::settle(&mut opened, named.as_deref()));
             let realigned = (*opened.doc != *design).then(|| opened.doc.clone());
             let design = opened.doc;
             let model = opened.model;
             // A cancelled rebuild may have been cut short: it is never taken.
-            let rebuilt = (!watched.is_cancelled()).then(|| {
+            let rebuilt = (healed && !watched.is_cancelled()).then(|| {
                 let state = model.state();
                 let built = against.as_ref().map(|saved| saved.built_features()).unwrap_or_default();
                 let refused = refused_ids(&model.results, &built);
