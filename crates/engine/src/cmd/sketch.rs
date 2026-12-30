@@ -186,7 +186,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .enabled(in_sketch)
         .contract(&RECT_ROUNDED_CONTRACT)
         .output(output_schema_for::<RoundedRectResult>)
-        .params(concat!("p0, p1: opposite corners [x,y] (a coordinate may be an expression over the design's parameters and the sketch's other points (\"p1.x\"): the corner is fixed and follows them, as in `sketch.rectangle.two_point`; text naming no parameter, such as \"5\", is just that number, in the design's length unit (a JSON number is mm), and does not itself fix the corner); radius: expr (the corner radius, less than half the shorter side); equal?: bool (default false; use the larger corner extent to place a square before checking the radius, and keep adjacent straight sides equal after rounding); construction?. A 2-point rectangle whose four corners are filleted alike: one radius dimension (`param`), the other arcs equal to it. Returns sides {bottom, right, top, left} (line ids) and arcs (the corner arcs: bottom-left, bottom-right, top-right, top-left), diagonal (construction, between the bottom-left and top-right arc centres) and centre (the point held at its midpoint)", sketch_target_doc!(), connect_doc!(), created_doc!())),
+        .params(concat!("p0, p1: opposite corners [x,y] (a coordinate may be an expression over the design's parameters and the sketch's other points (\"p1.x\"): the corner is fixed and follows them, as in `sketch.rectangle.two_point`; text naming no parameter, such as \"5\", is just that number, in the design's length unit (a JSON number is mm), and does not itself fix the corner); radius: expr (the corner radius, less than half the shorter side; a JSON number is mm, text with no unit is in the design's length unit); equal?: bool (default false; use the larger corner extent to place a square before checking the radius, and keep adjacent straight sides equal after rounding); construction?. A 2-point rectangle whose four corners are filleted alike: one radius dimension (`param`), the other arcs equal to it. Returns sides {bottom, right, top, left} (line ids) and arcs (the corner arcs: bottom-left, bottom-right, top-right, top-left), diagonal (construction, between the bottom-left and top-right arc centres) and centre (the point held at its midpoint)", sketch_target_doc!(), connect_doc!(), created_doc!())),
     CommandSpec::new("sketch.rectangle.center", "Center Rectangle", crate::checked!("sketch.rectangle.center", rect_center))
         .in_sketch_part()
         .at("SKETCH", "CREATE")
@@ -1583,6 +1583,13 @@ fn point_number_in(
             Ok((x, None))
         }
         Value::String(e) if !e.trim().is_empty() && e.len() <= 4096 => {
+            // Text that names nothing is the length it comes to, a bare number in it in the
+            // design's unit: `1/4` is what `0.25` is (#43711).
+            if !paper && solidcraft_doc::expr::references(e).is_empty() && solidcraft_doc::expr::point_members(e).is_empty() {
+                let x = rebuilt_value(doc, &doc.with_design_unit(e.trim(), Kind::Length), Kind::Length, paper)
+                    .map_err(|error| bad(cmd, format!("{key}: {error}")))?;
+                return Ok((crate::params::finite(x).ok_or_else(|| bad(cmd, must))?, None));
+            }
             let e = if paper { e.trim().to_string() } else { doc.with_design_unit(e.trim(), Kind::Length) };
             match crate::cmd::features::typed(&e).and_then(|()| doc.eval_point_expr(sk, &e)) {
                 Ok(x) => {
@@ -2931,7 +2938,7 @@ fn rect_rounded(s: &mut Session, p: &Value) -> Result<Value> {
     let sk = sketch_store::read_for_command(s, p, cmd)?;
     let ((a, _), (b, _)) = (corner_arg(&s.doc, &sk, p, "p0", cmd, s.sheet_sketching())?, corner_arg(&s.doc, &sk, p, "p1", cmd, s.sheet_sketching())?);
     let b = if equal { square_corner(a, b, false, cmd)? } else { b };
-    let r_expr = req_expr(cmd, p, "radius")?;
+    let r_expr = fillet_radius(&s.doc, p, cmd, s.sheet_sketching())?;
     let r = drawn_value(&s.doc, &r_expr, Kind::Length, s.sheet_sketching()).map_err(|e| bad(cmd, format!("radius: {e}")))?;
     if !(r > 1e-9 && r < 1e8) {
         return Err(bad(cmd, "radius must be positive"));
@@ -2963,7 +2970,8 @@ fn rect_rounded(s: &mut Session, p: &Value) -> Result<Value> {
             {"a": right, "b": top},
             {"a": top, "b": left},
         ],
-        "radius": r_expr,
+        // As it was given: `sketch.fillet` reads text and a number as this command does.
+        "radius": p.get("radius"),
     });
     if let Some(sketch) = p.get("sketch") {
         fillet["sketch"] = sketch.clone();
@@ -3284,9 +3292,11 @@ fn circle_size(s: &Session, p: &Value, cmd: &str) -> Result<(f64, Option<(String
     Ok((r, e.map(|e| (e, key == "diameter"))))
 }
 
-/// What `e` comes to as the sketch reads it when the design is rebuilt: a bare number beside a
-/// parameter is in the design's units (`1 - w` in an inch design is 1 in less `w`, #9015), where
-/// [`solidcraft_doc::Document::eval`] reads it as mm. A drawing sheet (`paper`) reads its own
+/// What `e` comes to as the sketch reads it when the design is rebuilt: a bare number in a formula
+/// is in the design's units (`1 - w` in an inch design is 1 in less `w`, #9015, and `1/4` is a
+/// quarter of an inch, #43711), where [`solidcraft_doc::Document::eval`] reads it as mm. A value
+/// that is only a number is in mm, as a JSON number is: text gets the design's unit before it comes
+/// here ([`solidcraft_doc::Document::with_design_unit`]). A drawing sheet (`paper`) reads its own
 /// expressions in mm.
 /// For a length kept in a parameter [`drawn_unit`] makes (a radius, a slot's width, an offset, a
 /// fillet): a bare area or volume follows the design's length too, as that parameter reads it
@@ -3294,33 +3304,51 @@ fn circle_size(s: &Session, p: &Value, cmd: &str) -> Result<(f64, Option<(String
 pub(super) fn drawn_value(doc: &solidcraft_doc::Document, e: &str, kind: Kind, paper: bool) -> solidcraft_doc::Result<f64> {
     use solidcraft_doc::expr;
     crate::cmd::features::typed(e)?;
-    if paper || kind != Kind::Length || expr::references(e).is_empty() {
+    if paper || kind != Kind::Length || expr::is_literal(e) {
         return rebuilt_value(doc, e, kind, paper);
     }
     let scale = expr::unit_info(doc.units.trim()).map_or(1.0, |(_, scale)| scale);
     let defaults = expr::Defaults::for_unit(&drawn_unit(doc, e), scale);
-    let (values, _) = doc.param_values();
+    let values = if expr::references(e).is_empty() { Default::default() } else { doc.param_values().0 };
     let look = |name: &str| values.get(name).copied().ok_or_else(|| solidcraft_doc::DocError::Expr(format!("unknown parameter `{name}`")));
     expr::eval_with_defaults(e, &look, defaults)?.to_kind_in(kind, defaults)
 }
 
 /// What `e` comes to as the rebuild reads a value kept on the sketch itself rather than in a
 /// parameter (a text's position, height, angle and spacing, read again by the document's
-/// `apply_text_values`): a bare number beside a parameter is in the design's units, and a bare
-/// area or volume stays in mm² or mm³ ([`solidcraft_doc::Document::eval_as_features`]). A
-/// drawing sheet (`paper`) reads its own expressions in mm.
+/// `apply_text_values`): a bare number in a formula is in the design's units, and a bare
+/// area or volume stays in mm² or mm³ ([`solidcraft_doc::Document::eval_as_features`]). A value
+/// that is only a number is in mm, and so is every bare number on a drawing sheet (`paper`).
 pub(super) fn rebuilt_value(doc: &solidcraft_doc::Document, e: &str, kind: Kind, paper: bool) -> solidcraft_doc::Result<f64> {
+    use solidcraft_doc::expr;
     crate::cmd::features::typed(e)?;
-    if paper || solidcraft_doc::expr::references(e).is_empty() {
+    let names_none = expr::references(e).is_empty();
+    if paper || expr::is_literal(e) || names_none && kind != Kind::Length {
         return doc.eval(e, kind);
+    }
+    if names_none {
+        // As `eval_as_features` reads it, without working out parameters it does not name.
+        let scale = expr::unit_info(expr::length_unit_or_mm(&doc.units)).map_or(1.0, |(_, scale)| scale);
+        let defaults = expr::Defaults { len: scale, ..expr::Defaults::default() };
+        let look = |name: &str| Err(solidcraft_doc::DocError::Expr(format!("unknown parameter `{name}`")));
+        return expr::eval_with_defaults(e, &look, defaults)?.to_kind_in(kind, defaults);
     }
     solidcraft_doc::Document::eval_as_features(&doc.evaluation_values(), e, kind)
 }
 
-/// The unit of the parameter that holds a typed radius or offset: the design's, when the
-/// expression names a parameter, so that a rebuild reads `1 - w` as the command did; else mm.
+/// The unit of the parameter that holds a typed radius or offset: the design's for a formula, so
+/// that a rebuild reads `1 - w` or `1/4` as the command did; mm for a value that is only a number.
 pub(super) fn drawn_unit(doc: &solidcraft_doc::Document, e: &str) -> String {
-    if solidcraft_doc::expr::references(e).is_empty() { "mm".into() } else { solidcraft_doc::expr::length_unit_or_mm(&doc.units).to_string() }
+    if solidcraft_doc::expr::is_literal(e) { "mm".into() } else { solidcraft_doc::expr::length_unit_or_mm(&doc.units).to_string() }
+}
+
+/// A fillet's `radius` as its dimension keeps it: text that is only a number is in the design's
+/// unit, as in the other sketch commands (#43711); a JSON number is in mm. A drawing sheet
+/// (`paper`) keeps the text as it was typed.
+pub(super) fn fillet_radius(doc: &solidcraft_doc::Document, p: &Value, cmd: &str, paper: bool) -> Result<String> {
+    let given = req_expr(cmd, p, "radius")?;
+    let in_design_unit = !paper && p.get("radius").is_some_and(Value::is_string);
+    Ok(if in_design_unit { doc.with_design_unit(given.as_str(), Kind::Length) } else { given.into_string() })
 }
 
 /// A length `key` typed as an expression over the design's parameters: what it comes to, and

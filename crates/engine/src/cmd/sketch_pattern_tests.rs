@@ -1085,20 +1085,23 @@ fn malformed_rectangular_distance_types_roll_back() {
     }
 }
 
-/// #23878 (review): a row's bare number is millimetres whichever values the caller has, so an
-/// inch design's extent `pitch + 1` comes to the same gap from the command, a parameter edit and
-/// the feature evaluation's values; and a row's gap is among the values a parameter edit is
-/// checked by.
+/// #23878 (review): the bare number of a saved row is millimetres whichever values the caller has,
+/// so an inch design's extent `pitch + 1` comes to the same gap from the command, a parameter edit
+/// and the feature evaluation's values; and a row's gap is among the values a parameter edit is
+/// checked by. The command writes the unit into a row it is given (#44106).
 #[test]
 fn rectangular_row_lengths_read_alike_everywhere_and_row_values_are_snapshotted() {
     let mut s = new_sketch();
     run(&mut s, "document.units", json!({"units":"in"}));
     run(&mut s, "parameters.add", json!({"name":"pitch","expression":"25.4","unit":"mm"}));
     run(&mut s, "sketch.circle.center", json!({"id":"seed","center":[5,5],"radius":1}));
-    let out = run(&mut s, "sketch.pattern.rectangular", json!({"entities":["seed"],"count":2,"distance1":"count_extent","extent1":"pitch + 1"}));
+    let out = run(&mut s, "sketch.pattern.rectangular", json!({"entities":["seed"],"count":2,"distance1":"count_extent","extent1":"pitch + 1 mm"}));
     let copy = ids(&out["curves"])[0].clone();
     assert!(point(&sketch(&s), &format!("{copy}.center")).dist(Vec2::new(31.4, 5.)) < 1e-6);
-    let pattern = sketch(&s).patterns[0].clone();
+    let mut pattern = sketch(&s).patterns[0].clone();
+    for extent in pattern.kind.row_expressions_mut() {
+        *extent = "pitch + 1".into();
+    }
     for vals in [s.doc.evaluation_values(), s.doc.param_values().0] {
         let mut kind = pattern.kind.clone();
         solidcraft_doc::resolve_sketch_pattern_rows(&vals, &mut kind, &pattern.expressions).unwrap();
@@ -1114,6 +1117,133 @@ fn rectangular_row_lengths_read_alike_everywhere_and_row_values_are_snapshotted(
     let after = &state.sketch(1).unwrap().sketch;
     assert!(point(after, &format!("{copy}.center")).dist(Vec2::new(56.8, 5.)) < 1e-6);
     assert_ne!(crate::own_values(after), before);
+}
+
+/// An inch design with a parameter `p` of 1 in and a circle `seed` at the origin, being sketched.
+fn inch_seed() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "document.units", json!({"units":"in"}));
+    run(&mut s, "parameters.add", json!({"name":"p","expression":"1"}));
+    run(&mut s, "sketch.create", json!({"plane":"XY"}));
+    run(&mut s, "sketch.circle.center", json!({"id":"seed","center":[0,0],"radius":1}));
+    s
+}
+
+/// The design of `s` saved and opened again, with its first pattern's copies as they stand there.
+fn opened(s: &Session) -> (Session, Vec<Vec2>) {
+    let s = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let at = copy_centres(&s.world_state().unwrap().sketch(1).unwrap().sketch);
+    (s, at)
+}
+
+fn assert_at(got: &[Vec2], expected: &[[f64; 2]], what: &str) {
+    let same = got.len() == expected.len() && got.iter().zip(expected).all(|(at, [x, y])| at.dist(Vec2::new(*x, *y)) < 1e-6);
+    assert!(same, "{what}: {got:?} is not {expected:?}");
+}
+
+/// #44106: in an inch design a sketch pattern reads a spacing, an extent or a list of gaps given as
+/// text without a unit in inches, as the solid pattern does. It read them in millimetres, so the
+/// copies lay on top of each other. Each stays that long when the design is opened again, when the
+/// parameter changes and when the design's units do.
+#[test]
+fn a_rectangular_patterns_lengths_are_in_the_designs_unit() {
+    let spaced = |v: &str| json!({"entities":["seed"],"count":2,"spacing":v});
+    let second = |v: &str| json!({"entities":["seed"],"count":1,"spacing":"5 mm","count2":2,"spacing2":v,"dir2":[1,0]});
+    let extent = |v: &str| json!({"entities":["seed"],"count":2,"distance1":"count_extent","extent1":v});
+    let list = |v: &str| json!({"entities":["seed"],"count":2,"distance1":"count_list","spacing_list1":[v]});
+    let within = |v: &str| json!({"entities":["seed"],"spacing":v,"distance1":"spacing_extent","extent1":v});
+    let forms: [(&str, &dyn Fn(&str) -> Value); 5] =
+        [("spacing", &spaced), ("spacing2", &second), ("extent1", &extent), ("spacing_list1", &list), ("spacing and extent", &within)];
+    // The text, and the gap with `p` at 1 in, then at 2 in.
+    for (text, first, then) in
+        [("0.25", 6.35, 6.35), ("1/4", 6.35, 6.35), ("p + 1/8", 28.575, 53.975), ("p / 4", 6.35, 12.7), ("0.25 in", 6.35, 6.35), ("3 mm", 3.0, 3.0)]
+    {
+        for (name, form) in forms {
+            let what = format!("{name} {text}");
+            let mut s = inch_seed();
+            run(&mut s, "sketch.pattern.rectangular", form(text));
+            assert_at(&copy_centres(&sketch(&s)), &[[first, 0.0]], &what);
+            // Editing something else reads it again.
+            let id = sketch(&s).patterns[0].id.clone();
+            run(&mut s, "sketch.pattern.rectangular", json!({"pattern":id,"reversed":false}));
+            assert_at(&copy_centres(&sketch(&s)), &[[first, 0.0]], &format!("{what}, edited"));
+            run(&mut s, "sketch.finish", json!({}));
+            let (mut s, at) = opened(&s);
+            assert_at(&at, &[[first, 0.0]], &format!("{what}, opened again"));
+            run(&mut s, "document.units", json!({"units":"mm"}));
+            run(&mut s, "parameters.change", json!({"name":"p","expression":"50.8 mm"}));
+            assert_at(&opened(&s).1, &[[then, 0.0]], &format!("{what}, p at 2 in in a millimetre design"));
+        }
+    }
+    // A number and a millimetre design read as before.
+    let mut s = inch_seed();
+    run(&mut s, "sketch.pattern.rectangular", json!({"entities":["seed"],"count":2,"spacing":7}));
+    assert_at(&copy_centres(&sketch(&s)), &[[7.0, 0.0]], "a JSON number");
+    let mut s = new_sketch();
+    run(&mut s, "sketch.circle.center", json!({"id":"seed","center":[0,0],"radius":1}));
+    run(&mut s, "sketch.pattern.rectangular", spaced("21/4"));
+    assert_at(&copy_centres(&sketch(&s)), &[[5.25, 0.0]], "a millimetre design");
+    // A text that defines a parameter defines it at that length.
+    let mut s = inch_seed();
+    run(&mut s, "sketch.pattern.rectangular", extent("gap = 1/4"));
+    assert!(close(s.doc.eval("gap", solidcraft_doc::expr::Kind::Length).unwrap(), 6.35), "{:?}", s.doc.param("gap"));
+    assert_at(&copy_centres(&sketch(&s)), &[[6.35, 0.0]], "gap = 1/4");
+    // No place for the unit: refused, and nothing changes.
+    let before = s.doc.to_json();
+    let e = s.execute("sketch.pattern.rectangular", &spaced("max(p, 1/4)")).unwrap_err().to_string();
+    assert!(e.contains("`spacing`: write the unit of each length"), "{e}");
+    assert_eq!(s.doc.to_json(), before);
+    // A spacing the extent works out is not read, so it is not refused either.
+    let unused = json!({"entities":["seed"],"count":2,"distance1":"count_extent","extent1":"1/4","spacing":"max(p, 1/4)"});
+    run(&mut s, "sketch.pattern.rectangular", unused);
+    let made = sketch(&s).patterns.last().unwrap().clone();
+    assert!(matches!(made.kind, solidcraft_sketch::SketchPatternKind::Rectangular { spacing, .. } if close(spacing, 6.35)), "{:?}", made.kind);
+}
+
+/// #44106: a circular pattern has no lengths: its count and angle are read as before.
+#[test]
+fn a_circular_patterns_count_and_angle_take_no_unit_in_an_inch_design() {
+    let mut s = inch_seed();
+    let circular = json!({"entities":["seed"],"center":[-10,0],"count":"4 / 2","angle":"180 / 2"});
+    run(&mut s, "sketch.pattern.circular", circular);
+    assert_at(&copy_centres(&sketch(&s)), &[[-10.0, 10.0]], "a quarter turn");
+    let pattern = sketch(&s).patterns[0].clone();
+    assert_eq!((pattern.count_expression.as_deref(), pattern.expressions["angle"].as_str()), (Some("4 / 2"), "180 / 2"));
+}
+
+/// #44106: a pattern saved with a length without a unit (0.77.0 kept `1/4` and `p + 1/8` so) stays
+/// where it is: opened again, with another count, with a new second spacing, and when the same text is
+/// given again. Its text is shown with the unit it is read in.
+#[test]
+fn a_pattern_saved_without_units_stays_in_millimetres() {
+    for (text, shown, gap) in [("1/4", "(1/4) * 1 mm", 0.25), ("p + 1/8", "p + 1/8 mm", 25.525), ("0.25", "0.25 mm", 0.25)] {
+        let mut s = inch_seed();
+        run(&mut s, "sketch.pattern.rectangular", json!({"entities":["seed"],"count":2,"spacing":"9 mm"}));
+        let id = sketch(&s).patterns[0].id.clone();
+        let param = sketch(&s)
+            .constraints
+            .iter()
+            .find_map(|c| if matches!(c.kind, ConstraintKind::PatternSpacing { .. }) { c.param.clone() } else { None })
+            .unwrap();
+        s.doc_mut().params.iter_mut().find(|p| p.name == param).unwrap().expr = text.into();
+        run(&mut s, "sketch.finish", json!({}));
+        let (mut s, at) = opened(&s);
+        assert_at(&at, &[[gap, 0.0]], text);
+        assert_eq!(s.kept_length_text(text, "mm"), shown);
+        run(&mut s, "sketch.edit", json!({"sketch":"Sketch1"}));
+        run(&mut s, "sketch.pattern.rectangular", json!({"pattern":id,"count":3}));
+        assert_at(&copy_centres(&sketch(&s)), &[[gap, 0.0], [2.0 * gap, 0.0]], &format!("{text}, one more"));
+        run(&mut s, "sketch.pattern.rectangular", json!({"pattern":id,"count":2,"spacing":text}));
+        assert_at(&copy_centres(&sketch(&s)), &[[gap, 0.0]], &format!("{text}, given again"));
+        run(&mut s, "sketch.pattern.rectangular", json!({"pattern":id,"spacing":shown}));
+        assert_at(&copy_centres(&sketch(&s)), &[[gap, 0.0]], &format!("{text}, as it is shown"));
+        // A new spacing the other way is in inches; the first keeps its size.
+        run(&mut s, "sketch.pattern.rectangular", json!({"pattern":id,"count":1,"count2":2,"spacing2":"1/4","dir2":[0,1]}));
+        run(&mut s, "sketch.pattern.rectangular", json!({"pattern":id,"count":2}));
+        let mut at = copy_centres(&sketch(&s));
+        at.sort_by_key(|at| ((at.y * 1e3).round() as i64, (at.x * 1e3).round() as i64));
+        assert_at(&at, &[[gap, 0.0], [0.0, 6.35], [gap, 6.35]], &format!("{text}, with a second spacing"));
+    }
 }
 
 /// A fixed circle of radius 2 round (0, `y`) patterned 4 times along x, `spacing` apart, and a

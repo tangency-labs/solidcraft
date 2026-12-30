@@ -573,7 +573,8 @@ pub struct FilletParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Point2")]
     pub at: Option<Vec2>,
-    /// The radius: a number in mm or a length expression, above 0.
+    /// The radius: a number in mm or a length expression, above 0. Text with no unit is in the
+    /// design's length unit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "LengthExpr")]
     pub radius: Option<Expr>,
@@ -1550,7 +1551,9 @@ fn pattern_row(p: &Value, k: &str) -> Read<(Option<String>, Option<String>, Opti
 }
 
 fn spacing_schema(_: &mut SchemaGenerator) -> Schema {
-    number_or_expression("A distance in mm: a number or a length expression. Negative reverses the direction.")
+    number_or_expression(
+        "A distance: a number in mm or a length expression, in which a number with no unit is in the design's length unit. Negative reverses the direction.",
+    )
 }
 
 fn rectangular_required(schema: &mut Schema) {
