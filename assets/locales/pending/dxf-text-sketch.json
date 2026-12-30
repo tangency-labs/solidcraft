@@ -4,8 +4,8 @@
     "ui.insert_text_sketch_tip": "Puts the drawing's text in a separate sketch named Text, on the same plane, and leaves the lines and points in theirs. With Keep Z the text comes in flat, at each label's X and Y."
   },
   "ar": {
-    "ui.insert_text_sketch": "النص في رسم تخطيطي مستقل",
-    "ui.insert_text_sketch_tip": "يضع نص الرسم في رسم تخطيطي منفصل باسم Text على المستوى نفسه، ويُبقي الخطوط والنقاط في رسمها التخطيطي. مع خيار الاحتفاظ بـ Z يأتي النص مسطحًا عند X وY لكل تسمية."
+    "ui.insert_text_sketch": "النص في رسم مستقل",
+    "ui.insert_text_sketch_tip": "يضع نصوص الملف في رسم منفصل باسم Text على المستوى نفسه، ويُبقي الخطوط والنقاط في رسمها. مع «الاحتفاظ بالإحداثي Z (رسم ثلاثي الأبعاد)» يأتي النص مسطحًا عند X وY لكل تسمية."
   },
   "de": {
     "ui.insert_text_sketch": "Text in eigener Skizze",

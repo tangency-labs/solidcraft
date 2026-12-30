@@ -5,7 +5,7 @@
   },
   "ar": {
     "ui.drawing_panel.show_units": "إظهار الوحدة بعد كل طول",
-    "ui.drawing_settings.show_units_help": "مثل 80 mm أو 3 1/8 in، بوحدة الرسم. تحتفظ الزوايا بعلامة الدرجة."
+    "ui.drawing_settings.show_units_help": "مثل ‎80 mm‎ أو ‎3 1/8 in‎، بوحدة اللوحة. تحتفظ الزوايا بعلامة الدرجة."
   },
   "de": {
     "ui.drawing_panel.show_units": "Einheit nach jeder Länge anzeigen",

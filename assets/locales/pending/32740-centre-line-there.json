@@ -8,7 +8,7 @@
   "ar": {
     "ui.drawing_centre_line_tool.already": "خط المركز هذا موجود بالفعل في هذا المسقط.",
     "ui.drawing_centre_line_tool.holes_or_edges": "ثقوب أو حواف",
-    "ui.drawing_centre_line_tool.not_a_length": "اكتب طولًا من 0 فأكثر، مثل 2 مم.",
+    "ui.drawing_centre_line_tool.not_a_length": "اكتب طولًا من 0 فأكثر، مثل ‎2 mm‎.",
     "ui.drawing_centre_line_tool.start": "اختر ثقوبًا لوصلها،\nأو أحد جانبي ثقب لمحوره،\nأو حافتين للخط بينهما."
   },
   "he": {

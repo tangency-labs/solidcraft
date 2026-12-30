@@ -42,7 +42,7 @@
     "ui.drawing_settings.layer_visible": "الحواف المرئية",
     "ui.drawing_settings.line_weight_hint": "{width} (مجموعة الخطوط)",
     "ui.drawing_settings.line_weights": "سُمك الخطوط",
-    "ui.drawing_settings.line_weights_help": "عرض لكل نوع من الخطوط، بالمليمتر أو بالبوصة (0.014 in)، يُرسم على الورقة وفي كل تصدير. اتركه فارغًا لاستخدام عرض مجموعة الخطوط. لا تُرسم حدود القطع إلا بعرض خاص بها. يحتفظ القالب بها."
+    "ui.drawing_settings.line_weights_help": "عرض لكل نوع من الخطوط، بالمليمتر أو بالبوصة (‎0.014 in‎)، يُرسم على الورقة وفي كل تصدير. اتركه فارغًا لاستخدام عرض مجموعة الخطوط. لا تُرسم حدود القطع إلا بعرض خاص بها. يحتفظ القالب بها."
   },
   "he": {
     "cmd.drawing_sketch_line_weight": "עובי קווי סקיצה",
