@@ -181,8 +181,8 @@ fn unfolded(
     Ok(None)
 }
 
-/// The knots of a net, each written as often as it is repeated, and which of its knot spans the
-/// face enters.
+/// The knots of a net as they are, none taken together with one near it, and which of its knot spans
+/// the face enters.
 struct Spans {
     knots: [Vec<f64>; 2],
     unique: [Vec<f64>; 2],
@@ -195,19 +195,16 @@ impl Spans {
     /// boxed piece by piece, and those of the pieces the trims part the rest into that a point of
     /// it lies in. `None` where a trim has no certified box.
     fn of(k: &Kernel, b: &mut Brep, f: FaceId, net: &BSplineSurface) -> Result<Option<Self>> {
-        let mut knots = [Vec::new(), Vec::new()];
-        let mut unique = [Vec::new(), Vec::new()];
-        for ((all, one), direction) in knots
-            .iter_mut()
-            .zip(&mut unique)
-            .zip([SurfParamType::U, SurfParamType::V])
-        {
-            let (values, times) = net.knots(direction, None)?;
-            for (&x, &n) in values.iter().zip(&times) {
-                all.extend(std::iter::repeat_n(x, n));
-            }
-            *one = values;
-        }
+        let Some(nurb) = net.gw_nurb() else {
+            return Ok(None);
+        };
+        // (a control point between two knots nearer each other than the knot tolerance shapes what
+        // is between them, however narrow)
+        let knots = [nurb.u_knots().to_vec(), nurb.v_knots().to_vec()];
+        let unique = knots.clone().map(|mut one| {
+            one.dedup();
+            one
+        });
         let mut entered = BTreeSet::new();
         for lu in face4::upward_loopuses(b, f, false, None)? {
             for edgeuse in eu::loopuse_edgeuses(b, lu)? {
@@ -354,24 +351,31 @@ struct Joint {
     at: f64,
 }
 
-/// The joints of the net's lines that lie straight to within `tolerance`.
+/// The joints of the net's lines that lie straight to within `tolerance`. Knots nearer each other
+/// than the knot tolerance are one knot here: the net turns between them as at a joint.
+///
+/// # Errors
+///
+/// Those of the net's knots.
 fn straight_joints(
     net: &BSplineSurface,
-    spans: &Spans,
     points: &[Vec3],
     (nu, nv): (usize, usize),
     tolerance: f64,
-) -> Vec<Joint> {
+) -> Result<Vec<Joint>> {
     let mut joints = Vec::new();
-    for (along_u, param, knots) in [
-        (true, SurfParamType::U, &spans.knots[0]),
-        (false, SurfParamType::V, &spans.knots[1]),
-    ] {
+    for (along_u, param) in [(true, SurfParamType::U), (false, SurfParamType::V)] {
         let degree = net.degree(param);
         // (of degree 1 every knot is a corner of the net, not a joint)
         if degree < 2 {
             continue;
         }
+        let (values, times) = net.knots(param, None)?;
+        let knots: Vec<f64> = values
+            .iter()
+            .zip(&times)
+            .flat_map(|(&x, &n)| std::iter::repeat_n(x, n))
+            .collect();
         let (count, lines, step) = if along_u { (nu, nv, nv) } else { (nv, nu, 1) };
         for i in 1..count.saturating_sub(1) {
             if knots.get(i + 1) != knots.get(i + degree) {
@@ -395,7 +399,7 @@ fn straight_joints(
             }
         }
     }
-    joints
+    Ok(joints)
 }
 
 /// `net` with its free control points where its control net bends least, the others and every weight
@@ -434,7 +438,7 @@ fn laid_out(
     }
     let held = known.clone();
     // a point beside a joint whose other two are known is where they say
-    let joints = straight_joints(net, spans, &points, (nu, nv), tolerance);
+    let joints = straight_joints(net, &points, (nu, nv), tolerance)?;
     loop {
         k.check_cancelled(OP)?;
         let mut more = false;
@@ -487,7 +491,9 @@ fn laid_out(
 }
 
 /// Every control point as a [`Sum`]: a known one fixed, one on a joint by the two beside it, any
-/// other one looked for, numbered line after line along the net's shorter way.
+/// other one looked for, numbered line after line along the net's shorter way. One on two joints is
+/// put on the one along u. Joints that wait for each other in a ring cannot all be kept so: a point
+/// of the ring is looked for too.
 fn sums(known: &[Option<Vec3>], joints: &[Joint], (nu, nv): (usize, usize)) -> Option<Vec<Sum>> {
     let mut on: Vec<[Option<&Joint>; 2]> = vec![[None, None]; known.len()];
     for joint in joints {
@@ -511,28 +517,62 @@ fn sums(known: &[Option<Vec3>], joints: &[Joint], (nu, nv): (usize, usize)) -> O
             Some(n.checked_rem(nu)? * nv + n.checked_div(nu)?)
         }
     };
+    // each joint after those the two beside its point are on
+    let mut settled: Vec<bool> = on.iter().map(|on| on.iter().all(Option::is_none)).collect();
+    let mut sought: Vec<bool> = known
+        .iter()
+        .zip(&settled)
+        .map(|(known, settled)| known.is_none() && *settled)
+        .collect();
+    let mut waiting: Vec<(usize, [Option<&Joint>; 2])> = on
+        .into_iter()
+        .enumerate()
+        .filter(|(at, _)| settled.get(*at) == Some(&false))
+        .collect();
+    let mut order: Vec<(usize, &Joint)> = Vec::new();
+    while !waiting.is_empty() {
+        let ready = |joint: &&Joint, settled: &[bool]| {
+            let [a, _, b] = joint.places;
+            settled.get(a) == Some(&true) && settled.get(b) == Some(&true)
+        };
+        let before = waiting.len();
+        // (the one along v of a point on two only where the one along u waits for ever)
+        for second in [false, true] {
+            waiting.retain(|&(at, [along_u, along_v])| {
+                let joint = if second { along_v } else { along_u.or(along_v) };
+                let Some(joint) = joint.filter(|joint| ready(joint, &settled)) else {
+                    return true;
+                };
+                order.push((at, joint));
+                if let Some(slot) = settled.get_mut(at) {
+                    *slot = true;
+                }
+                false
+            });
+            if waiting.len() < before {
+                break;
+            }
+        }
+        if waiting.len() == before {
+            let (at, _) = waiting.pop()?;
+            *settled.get_mut(at)? = true;
+            *sought.get_mut(at)? = true;
+        }
+    }
     let mut count = 0;
     for n in 0..known.len() {
         let at = place(n)?;
-        if known.get(at)?.is_none() && on.get(at)?.iter().all(Option::is_none) {
+        if *sought.get(at)? {
             sums.get_mut(at)?.of.push((count, 1.0));
             count += 1;
         }
     }
-    // first those on a joint along v alone, then those on one along u, whose two are then made
-    for along_u in [false, true] {
-        for (at, on) in on.iter().enumerate() {
-            let joint = match on {
-                [None, Some(joint)] if !along_u => joint,
-                [Some(joint), _] if along_u => joint,
-                _ => continue,
-            };
-            let [a, _, b] = joint.places;
-            let mut sum = Sum::default();
-            sum.add(sums.get(a)?, 1.0 - joint.at);
-            sum.add(sums.get(b)?, joint.at);
-            *sums.get_mut(at)? = sum;
-        }
+    for (at, joint) in order {
+        let [a, _, b] = joint.places;
+        let mut sum = Sum::default();
+        sum.add(sums.get(a)?, 1.0 - joint.at);
+        sum.add(sums.get(b)?, joint.at);
+        *sums.get_mut(at)? = sum;
     }
     Some(sums)
 }
@@ -900,6 +940,79 @@ mod tests {
                 );
                 assert!((x - y).length() <= b.tolerance(), "{uv:?}: {x:?}, {y:?}");
             }
+        }
+    }
+
+    /// A control point whose knots are all nearer each other than the knot tolerance shapes the strip
+    /// between them: where the face covers it, the point is not free. Past the face points are.
+    #[test]
+    fn a_point_between_close_knots_is_held_where_the_face_covers_them() {
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, crate::math::Point3::ZERO, 4.0, 3.0, 2.0).unwrap();
+        let f = bp1::faces(&b, None).unwrap()[0];
+        face3::create_uv_trim_curves(&k, &mut b, f, false, None).unwrap();
+        let on = b.face(f).unwrap().uv_domain;
+        let (u0, w) = (on.u_min(), on.u_max() - on.u_min());
+        for gap in [1e-14, 1e-8] {
+            let c = u0 + 0.3 * w;
+            let (d, far, end) = (c + gap, u0 + 1.5 * w, u0 + 2.0 * w);
+            assert!(d > c);
+            let u = vec![u0, u0, u0, c, c, d, d, far, end, end, end];
+            let v = vec![on.v_min(), on.v_min(), on.v_max(), on.v_max()];
+            let net = (0..8)
+                .map(|i| {
+                    [0.0, 1.0]
+                        .map(|y| CPoint::new(f64::from(i), y, 0.0, NOW))
+                        .to_vec()
+                })
+                .collect();
+            let net = BSplineSurface::keeping_knots(&Nurb::new(net, 2, 1, u, v).unwrap());
+            let spans = Spans::of(&k, &mut b, f, &net).unwrap().unwrap();
+            let free = [0, 1, 2, 3, 4, 5, 6, 7].map(|i| spans.free((i, 0), (2, 1)));
+            let past = [false, false, false, false, false, false, false, true];
+            assert_eq!(free, past, "{gap:e}");
+        }
+    }
+
+    /// A joint's point is where the two beside it say, whichever of them is on a joint itself, and
+    /// joints in a ring leave no point without a place: on a net of 7 by 7, a point on a joint along
+    /// v beside one on a joint along u, that beside another along v, and two joints that each have the
+    /// other's point beside theirs.
+    #[test]
+    fn a_joint_goes_by_the_joints_beside_it() {
+        let joint = |i: usize, j: usize, along_u: bool, at: f64| {
+            let (m, step) = (i * 7 + j, if along_u { 7 } else { 1 });
+            Joint {
+                places: [m - step, m, m + step],
+                at,
+            }
+        };
+        let terms = |sum: &Sum, by: f64, all: &mut std::collections::BTreeMap<usize, f64>| {
+            for &(id, x) in &sum.of {
+                *all.entry(id).or_insert(0.0) += x * by;
+            }
+        };
+        let known = vec![None; 49];
+        let chain = [
+            joint(4, 4, false, 0.5),
+            joint(4, 3, true, 0.25),
+            joint(3, 3, false, 0.75),
+        ];
+        let ring = [joint(2, 2, false, 0.5), joint(2, 3, false, 0.25)];
+        for (joints, kept) in [(chain.as_slice(), 3), (ring.as_slice(), 1)] {
+            let sums = sums(&known, joints, (7, 7)).unwrap();
+            assert!(sums.iter().all(|sum| !sum.of.is_empty()));
+            let ids: BTreeSet<usize> = sums.iter().flat_map(|s| &s.of).map(|&(id, _)| id).collect();
+            assert_eq!(ids.len(), 49 - kept);
+            let straight = joints.iter().filter(|joint| {
+                let mut off = std::collections::BTreeMap::new();
+                let [a, m, b] = joint.places.map(|at| &sums[at]);
+                terms(m, 1.0, &mut off);
+                terms(a, joint.at - 1.0, &mut off);
+                terms(b, -joint.at, &mut off);
+                off.values().all(|x| x.abs() < 1e-15)
+            });
+            assert_eq!(straight.count(), kept);
         }
     }
 

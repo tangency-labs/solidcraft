@@ -2379,7 +2379,9 @@ fn on_target(k: &Kernel, b: &Brep, f: FaceId, targets: &[Surface], tol: f64) -> 
 /// of the net, so within `tol` plus that bound of `target`; it is not shown to be
 /// `target`'s base continued, which a decision to a tolerance does not need (a plane is
 /// taken for its target the same way, by its distance). A net built with "Certify geometry" off
-/// is held to [`UNCERTIFIED_CEILING`] times its sampled bound where that is more. A surface
+/// can be farther than `tol` from its own definition, by up to [`UNCERTIFIED_CEILING`] times its
+/// sampled bound. One off `target` by no more than that is on it where its definition is: where the
+/// surface it was offset from is proved within `tol` of `S` ([`lies_on_extension`]). A surface
 /// that is no such net, whose domain does not meet `S`'s in
 /// a box, or whose patches do not refine `S`'s there (each breakpoint of `S` inside the box
 /// one of the net's, as a net certified on `S` has them) is not on `target`.
@@ -2408,13 +2410,6 @@ fn lies_on_offset(k: &Kernel, s: &Surface, target: &OffsetSurface, tol: f64) -> 
         .filter(|definition| definition.distance().to_bits() == d.to_bits())
     else {
         return Ok(false);
-    };
-    // a net built with "Certify geometry" off states a sampled bound: it is held here to what its
-    // own proof holds it to (`OffsetDefinition::prove_in_place`), not refused as never moved
-    let limit = if definition.is_uncertified() {
-        tol.max(UNCERTIFIED_CEILING * definition.bound())
-    } else {
-        tol
     };
     let (Some(base), Some(form)) = (as_b_spline(k, target.base_surface())?, as_b_spline(k, s)?)
     else {
@@ -2470,11 +2465,22 @@ fn lies_on_offset(k: &Kernel, s: &Surface, target: &OffsetSurface, tol: f64) -> 
     }
     let (part, moved) = part_from_joints(net, Rectangle { ul, ur, vb, vt })?;
     let part = crate::nurbs::b_spline_surface::p1::BSplineSurface::keeping_knots(&part);
-    let mut bound = sheet_bound(k, target.base_surface(), &part, d)?;
-    if moved > 0.0 {
-        bound = crate::geom::certified::next_up(bound + moved);
+    let bound = sheet_bound(k, target.base_surface(), &part, d)?;
+    let bound = crate::geom::certified::next_up(bound + moved);
+    if bound <= tol {
+        return Ok(true);
     }
-    Ok(bound <= limit)
+    // a net built with "Certify geometry" off states a sampled bound, and is held to what its own
+    // proof holds it to (`OffsetDefinition::prove_in_place`), not refused as never moved
+    if !definition.is_uncertified() || bound > UNCERTIFIED_CEILING * definition.bound() {
+        return Ok(false);
+    }
+    let domain = s.natural_uv_domain_with_nurb(k)?;
+    let (own, distance) = definition.base_at_net(k, &domain, false)?;
+    Ok(
+        distance.to_bits() == d.to_bits()
+            && lies_on_extension(k, &own, target.base_surface(), tol)?,
+    )
 }
 
 /// The part of `net` over `rect` ([`extract_patch_unsnapped`]), and how far at most it is from
@@ -2484,7 +2490,7 @@ fn lies_on_offset(k: &Kernel, s: &Surface, target: &OffsetSurface, tol: f64) -> 
 /// too narrow for a certificate, or no patch and more knots than one has. The net is then cut at the
 /// joint, and the patch that begins there runs from the side in its place: each point is the net's
 /// at a parameter no farther off than the joint was, so it moves by at most that times how fast the
-/// net runs ([`net_speed`]). 0 where nothing moves.
+/// net runs ([`net_speed`]). The rounding of the cut is in it too ([`cut_rounding`]).
 ///
 /// # Errors
 ///
@@ -2524,13 +2530,39 @@ fn part_from_joints(net: &Nurb, rect: Rectangle) -> Result<(Nurb, f64)> {
     };
     let off_u = to_side(part.u_knots_mut(), [ul, ur], [rect.ul, rect.ur]);
     let off_v = to_side(part.v_knots_mut(), [vb, vt], [rect.vb, rect.vt]);
-    let mut moved = 0.0;
+    let mut moved = cut_rounding(net);
     for (off, along) in [(off_u, Direction::U), (off_v, Direction::V)] {
         if off > 0.0 {
             moved += off * net_speed(net, along);
         }
     }
     Ok((part, moved * (1.0 + gamma(4))))
+}
+
+/// How far at most a part cut out of `net` is from it by rounding. A cut at each of the four sides
+/// makes new control points in at most as many rounds as the degree across it, each point `a P + b Q`
+/// of two before it, `a` a ratio of differences of knots between 0 and 1 and `b = 1 - a`: with `a` off
+/// by `gamma(3)`, `b` by `gamma(4)` and the sum by `gamma(2)`, a round moves a point by at most
+/// `gamma(10)` of the farthest one's length, and later rounds, being means, move it no more. So it is
+/// for the points' homogeneous form `(A, w)`, and `A / w` is off by what `A` is and `w` times the
+/// farthest point is, over the least weight. Infinite where a weight is not positive.
+fn cut_rounding(net: &Nurb) -> f64 {
+    let weight = |c: &CPoint| if c.w == NOW { 1.0 } else { c.w };
+    let length = |c: &CPoint| crate::math::Vec3::new(c.x, c.y, c.z).length();
+    let rows = net.cpts();
+    let most = |of: &dyn Fn(&CPoint) -> f64| rows.iter().flatten().map(of).fold(0.0, f64::max);
+    let least = rows
+        .iter()
+        .flatten()
+        .map(weight)
+        .fold(f64::INFINITY, f64::min);
+    if least.is_nan() || least <= 0.0 {
+        return f64::INFINITY;
+    }
+    let (p, q) = net.degrees();
+    let off = gamma(20 * (p + q) + 20);
+    let reach = most(&|c| length(c) / weight(c));
+    off * (most(&length) + most(&weight) * reach) / least * (1.0 + 2.0 * off)
 }
 
 /// An upper bound on the length of the partial of `net` `along` a parameter, everywhere on it. Of
@@ -9252,7 +9284,10 @@ mod tests {
             let mut net = insert_knots(&made.surface, &joints, Direction::V).unwrap();
             assert!((net_speed(&net, Direction::V) - 20.0).abs() < 1e-5);
             let (part, moved) = part_from_joints(&net, side).unwrap();
-            assert!(moved >= 20.0 * off && moved < 20.1 * off.max(f64::EPSILON));
+            let rounding = cut_rounding(&net);
+            assert!(rounding > 0.0 && rounding < 1e-11, "{rounding:e}");
+            assert!(moved >= 20.0 * off + rounding);
+            assert!(moved < 20.1 * off.max(f64::EPSILON) + 1.1 * rounding);
             let v = part.v_knots();
             assert!(v[..4] == [0.0; 4] && v[4] > 1e-3 && v[v.len() - 4..] == [1.0; 4]);
             assert!(v[v.len() - 5] < 0.999, "{v:?}");
@@ -9269,6 +9304,46 @@ mod tests {
             let on = lies_on_offset(&k, &sheet(&net).unwrap(), &target, tol).unwrap();
             assert!(!on, "{off:e}, moved");
         }
+    }
+
+    /// A sheet built with "Certify geometry" off, 3e-6 off the target at a tolerance of 1e-6 and a
+    /// sampled bound of 9e-7, is on it where it was offset from the target's own base run on, and is
+    /// not where that base is itself 3e-6 away, nor 1e-4 off the target, nor where its bound is a
+    /// proved one.
+    #[test]
+    fn a_sampled_sheet_off_its_target_is_on_it_by_its_base_alone() {
+        use crate::nurbs::b_spline_surface::p1::BSplineSurface;
+        use crate::offset::construction::sheets::certified_offset;
+        use crate::surface::offset_definition::{certified_sheet_surface, sampled_sheet_surface};
+        use crate::surface::offset_surface::SS_UNKNOWN;
+        let k = Kernel::default();
+        let (d, tol, bound) = (1.0, 1e-6, 9e-7);
+        let over = |a: f64, b: f64, off: f64| {
+            let net = [(-10.0, 0.0), (0.0, 10.0), (10.0, 0.0)].map(|(x, y)| {
+                [a, b]
+                    .map(|v| CPoint::new(x, y + off, 20.0 * v, NOW))
+                    .to_vec()
+            });
+            let u = vec![0., 0., 0., 1., 1., 1.];
+            Nurb::new(net.to_vec(), 2, 1, u, vec![a, a, b, b]).unwrap()
+        };
+        let surface = |s: &Nurb| Surface::from(BSplineSurface::from_nurb(s.clone(), false));
+        let base = surface(&over(0.0, 1.0, 0.0));
+        let target = OffsetSurface::new(&k, d, base, true, SS_UNKNOWN).unwrap();
+        let net = |off: f64| {
+            let made = certified_offset(&k, &over(-1.0, 2.0, off), d, 1e-7).unwrap();
+            made.surface
+        };
+        let own = |off: f64| surface(&over(-1.0, 2.0, off));
+        let on = |s: &Surface| lies_on_offset(&k, s, &target, tol).unwrap();
+        let sampled = |off, base| sampled_sheet_surface(net(off), own(base), d, bound).unwrap();
+        assert!(on(&sampled(0.0, 0.0)));
+        assert!(on(&sampled(3e-6, 0.0)));
+        assert!(!on(&sampled(3e-6, 3e-6)));
+        assert!(!on(&sampled(1e-4, 0.0)));
+        assert!(!on(
+            &certified_sheet_surface(net(3e-6), own(0.0), d, bound).unwrap()
+        ));
     }
 
     /// [`net_speed`] of a weighted net is not below its speed: a quarter of the circle of radius 10,
