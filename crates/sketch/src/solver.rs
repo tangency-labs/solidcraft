@@ -44,6 +44,8 @@ pub use cursor::{move_line_towards, move_point_towards};
 #[path = "lm_memo.rs"]
 mod lm_memo;
 
+#[path = "reach.rs"]
+mod reach;
 #[path = "redundancy.rs"]
 mod redundancy;
 pub use redundancy::{CONSISTENT, constraint_residual, determined_by, kind_residual};
@@ -2416,7 +2418,8 @@ const POLISH_RESOLUTION: f64 = 64.0 * f64::EPSILON;
 /// it, so a residual left there is an angle (a line held perpendicular to an exact one stayed
 /// 1e-10 rad off), and a group member left out of the solve ([`carried`]) is off by its axis'
 /// error times how far it reaches. Its work counts against `budget` as LM's does. Returns the
-/// largest residual left.
+/// largest residual left, and whether it falls so slowly that the constraints may only just be
+/// met there ([`reach`]).
 fn polish(
     sk: &Sketch,
     lay: &Layout,
@@ -2426,22 +2429,23 @@ fn polish(
     col: &[usize],
     residual: f64,
     budget: &mut Budget,
-) -> f64 {
+) -> (f64, bool) {
     let size = vars.iter().filter_map(|v| x.get(*v)).fold(1.0_f64, |s, v| s.max(v.abs()));
     let tol = size * POLISH_RESOLUTION;
     if !(residual >= tol) {
-        return residual;
+        return (residual, residual >= reach::LANDED);
     }
+    let done = |out: Option<(usize, f64)>| out.map_or((residual, false), |(_, r)| (r, reach::crawls(residual, r)));
     // The variables LM was given are counted once, at the solve this one finishes.
     #[cfg(test)]
     let _quiet = lm_vars::Quiet::new();
     if !budget.counts_numeric() {
-        return lm_compute(sk, lay, blocks, vars, x, col, POLISH_ITERS, None, false, tol).map_or(residual, |(_, r)| r);
+        return done(lm_compute(sk, lay, blocks, vars, x, col, POLISH_ITERS, None, false, tol));
     }
     let mut meter = Budget::new(if budget.numeric_stops() { budget.numeric_left().unwrap_or(0) } else { usize::MAX });
     let out = lm_compute(sk, lay, blocks, vars, x, col, POLISH_ITERS, Some(&mut meter), false, tol);
     budget.charge_numeric(meter.spent());
-    out.map_or(residual, |(_, r)| r)
+    done(out)
 }
 
 /// [`lm_run`]'s iteration, until every residual is below `tol`.
@@ -5700,6 +5704,9 @@ fn solve_inner(
         let sub = blocks_of(&mut bis.iter().copied());
         let start: Vec<f64> = vars.iter().filter_map(|v| x.get(*v).copied()).collect();
         let mut residual = max_abs(&system(sk, &lay, &sub, &mut x, false).0);
+        // Whether the solve ended as beside a place its constraints can only just be met at, and
+        // what it solved there while the seed's values stayed (`None`: the whole component).
+        let (mut crawled, mut solved_part) = (false, None);
         // Already solved (by the seed, or before): nothing to iterate.
         if !(residual < TOL) {
             columns(&mut col, vars, vars);
@@ -5718,7 +5725,9 @@ fn solve_inner(
                     residual = r;
                     solved = residual < ACCEPT;
                     if solved && !rest.is_empty() {
-                        residual = residual.min(polish(sk, &lay, &rest_blocks, &rest, &mut x, &col, residual, budget));
+                        let (left, slow) = polish(sk, &lay, &rest_blocks, &rest, &mut x, &col, residual, budget);
+                        residual = residual.min(left);
+                        crawled = slow;
                     }
                     if !solved {
                         // The rest cannot be solved with the pinned values: the whole component is.
@@ -5730,6 +5739,7 @@ fn solve_inner(
                         columns(&mut col, vars, vars);
                         pinned_failed = true;
                     }
+                    solved_part = solved.then_some((rest_blocks, rest));
                 }
             }
             // A seeded start can leave LM stuck where the plain start solves (a partly
@@ -5763,7 +5773,9 @@ fn solve_inner(
             // pins.
             if residual < ACCEPT && !solved {
                 columns(&mut col, vars, vars);
-                residual = residual.min(polish(sk, &lay, &sub, vars, &mut x, &col, residual, budget));
+                let (left, slow) = polish(sk, &lay, &sub, vars, &mut x, &col, residual, budget);
+                residual = residual.min(left);
+                crawled = slow;
             }
         }
         // Continuation (below) solves the whole component: the pinned values belong to the new
@@ -5800,6 +5812,8 @@ fn solve_inner(
                 if done {
                     x = from;
                     residual = 0.0;
+                    crawled = max_abs(&system(sk, &lay, &sub, &mut x, false).0) >= reach::LANDED;
+                    solved_part = None;
                 }
             }
             report_flips = true;
@@ -5808,6 +5822,16 @@ fn solve_inner(
         iterations += its;
         if let Some(r) = kept {
             residual = r;
+            crawled = r >= reach::LANDED;
+            solved_part = None;
+        }
+        if crawled && residual < ACCEPT {
+            let (blocks, part) = solved_part.as_ref().map_or((&sub, vars), |(blocks, part)| (blocks, part));
+            columns(&mut col, part, vars);
+            reach::settle(sk, &lay, blocks, part, &mut x, &col, &mut |work| {
+                budget.charge_numeric(work);
+                !(budget.numeric_stops() && budget.numeric_exhausted())
+            });
         }
         if report_flips
             && residual < ACCEPT

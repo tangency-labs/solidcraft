@@ -2,7 +2,7 @@
 //! retract to the constraint manifold. Mouse error never competes with design residuals.
 use super::{
     ACCEPT, Hold, Layout, State, TOL, build_blocks, columns, initial_x, layout, lm_capped_with_budget, local_system, max_abs, points_on_curves,
-    residual_work, system, within_budget,
+    reach, residual_work, system, within_budget,
 };
 use crate::{
     Budget, CurveKind, Sketch,
@@ -257,6 +257,20 @@ fn move_cursor_towards(
         x = next;
         best = candidate;
         gain = next_gain;
+    }
+    // Constraints that can only just be met leave their geometry one place, and the correction
+    // stops beside it as LM does.
+    let landed = max_abs(&system(&problem, &lay, &sub, &mut x, false).0);
+    if (reach::LANDED..ACCEPT).contains(&landed) && within_budget(&mut budget, setup_work.saturating_mul(4)) {
+        let mut settled = x.clone();
+        if reach::settle(&problem, &lay, &sub, &vars, &mut settled, &col, &mut |work| within_budget(&mut budget, work)) {
+            let mut candidate = best.clone();
+            apply(&mut candidate, &lay, &settled);
+            if in_range(&candidate) && valid(&best, &candidate) {
+                x = settled;
+                best = candidate;
+            }
+        }
     }
     // Full constraint validation includes constant blocks and disconnected components.
     if max_abs(&system(&best, &lay, &blocks, &mut x, false).0) >= ACCEPT {

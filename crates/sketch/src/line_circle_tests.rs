@@ -1,7 +1,8 @@
 //! The distance from a line to the edge of a circle or arc (#1803): solved numerically and by
 //! construction, measured, kept on its side of the line through edits, and refused on other
-//! kinds of curve.
+//! kinds of curve. And distances to lines, points and circles that can only just be kept (#44849).
 
+use cad_geom::det::DetMath;
 use cad_values::Vec2;
 use solidcraft_geom::prelude::*;
 
@@ -188,4 +189,183 @@ fn a_line_to_the_far_edge_of_a_circle_places_the_circle() {
     assert!((sk.points[ci].pos.y - 25.0).abs() < 1e-7, "{:?}", sk.points[ci].pos);
     let Some(DimFrame::Linear { p0, p1, .. }) = dim_frame(&sk, &kind_at(&sk, k)) else { panic!("no frame") };
     assert!((p0.y).abs() < 1e-7 && (p1.y - 30.0).abs() < 1e-7, "{p0:?} {p1:?}");
+}
+
+/// How a sketch lies in its plane: turned, mirrored and moved.
+#[derive(Clone, Copy, Debug)]
+struct Laid {
+    degrees: f64,
+    mirrored: bool,
+    moved: Vec2,
+}
+
+impl Laid {
+    fn at(self, x: f64, y: f64) -> Vec2 {
+        let (s, c) = self.degrees.to_radians().det_sin_cos();
+        let y = if self.mirrored { -y } else { y };
+        self.moved + Vec2::new(c * x - s * y, s * x + c * y)
+    }
+
+    fn all() -> impl Iterator<Item = Laid> {
+        [0.0, 30.0, 90.0, 123.4, 200.0].into_iter().flat_map(|degrees| {
+            [false, true]
+                .into_iter()
+                .flat_map(move |mirrored| [Vec2::ZERO, Vec2::new(-37.3, 12.9)].into_iter().map(move |moved| Laid { degrees, mirrored, moved }))
+        })
+    }
+}
+
+/// A sketch in which only one place is left, to second order, for its last point, and where.
+struct AtItsReach {
+    name: &'static str,
+    sk: Sketch,
+    points: Vec<(usize, Vec2)>,
+}
+
+fn at_their_reach(laid: Laid, start: f64) -> Vec<AtItsReach> {
+    let fixed = |sk: &mut Sketch, x: f64, y: f64| {
+        let p = sk.add_point(laid.at(x, y), None).unwrap();
+        sk.points[p].fixed = true;
+        p
+    };
+    let wall = |sk: &mut Sketch, x: f64| {
+        let (a, b) = (fixed(sk, x, -50.0), fixed(sk, x, 50.0));
+        sk.add_line_pts(a, b, None).unwrap()
+    };
+    let mut out = Vec::new();
+
+    // The shortest way from the origin to the line x = 10 is 10 mm: the foot is all that is left.
+    let mut sk = Sketch::new();
+    let (o, l) = (fixed(&mut sk, 0.0, 0.0), wall(&mut sk, 10.0));
+    let p = sk.add_point(laid.at(10.0, start), None).unwrap();
+    sk.add_constraint(ConstraintKind::PointOnCurve { p, c: l }, None).unwrap();
+    sk.add_constraint(ConstraintKind::Distance { p: o, q: p, value: 10.0 }, None).unwrap();
+    out.push(AtItsReach { name: "a point on a line", sk, points: vec![(p, laid.at(10.0, 0.0))] });
+
+    // 5 mm from the origin and 7 mm from the line x = 12.
+    let mut sk = Sketch::new();
+    let (o, l) = (fixed(&mut sk, 0.0, 0.0), wall(&mut sk, 12.0));
+    let p = sk.add_point(laid.at(4.0, start), None).unwrap();
+    sk.add_constraint(ConstraintKind::Distance { p: o, q: p, value: 5.0 }, None).unwrap();
+    sk.add_constraint(ConstraintKind::PointLineDistance { p, l, value: 7.0 }, None).unwrap();
+    out.push(AtItsReach { name: "a distance to a line", sk, points: vec![(p, laid.at(5.0, 0.0))] });
+
+    // A circle of radius 4 with its centre on the line x = 10 touches one of radius 6 at the origin.
+    let mut sk = Sketch::new();
+    let l = wall(&mut sk, 10.0);
+    let [big, small] = [(laid.at(0.0, 0.0), 6.0), (laid.at(10.0, start), 4.0)].map(|(at, r)| {
+        let c = sk.add_circle(at, r, None, None).unwrap();
+        sk.add_constraint(ConstraintKind::Radius { c, value: r }, None).unwrap();
+        c
+    });
+    let centre = |c: usize| {
+        let CurveKind::Circle { c, .. } = sk.curves[c].kind else { panic!("not a circle") };
+        c
+    };
+    let (o, p) = (centre(big), centre(small));
+    sk.points[o].fixed = true;
+    sk.add_constraint(ConstraintKind::PointOnCurve { p, c: l }, None).unwrap();
+    sk.add_constraint(ConstraintKind::Tangent { a: big, b: small }, None).unwrap();
+    out.push(AtItsReach { name: "touching circles", sk, points: vec![(p, laid.at(10.0, 0.0))] });
+
+    // Links of 10, 6 and 8 mm between points 24 mm apart lie stretched along one line.
+    let mut sk = Sketch::new();
+    let (a, b) = (fixed(&mut sk, 0.0, 0.0), fixed(&mut sk, 24.0, 0.0));
+    let (p, q) = (sk.add_point(laid.at(9.0, start), None).unwrap(), sk.add_point(laid.at(15.0, -0.4 * start), None).unwrap());
+    for (p, q, value) in [(a, p, 10.0), (p, q, 6.0), (q, b, 8.0)] {
+        sk.add_constraint(ConstraintKind::Distance { p, q, value }, None).unwrap();
+    }
+    out.push(AtItsReach { name: "stretched links", sk, points: vec![(p, laid.at(10.0, 0.0)), (q, laid.at(16.0, 0.0))] });
+    out
+}
+
+/// How far the points are from their places.
+fn beside(sk: &Sketch, points: &[(usize, Vec2)]) -> f64 {
+    points.iter().map(|(p, at)| sk.points[*p].pos.dist(*at)).fold(0.0, f64::max)
+}
+
+/// Its own values, each `times` as large.
+fn scale_values(sk: &mut Sketch, times: f64) {
+    for c in &mut sk.constraints {
+        if let Some(value) = c.kind.value() {
+            c.kind.set_value(value * times);
+        }
+    }
+}
+
+/// A distance that can only just be kept leaves one place for the point, and the solve ends there
+/// and not beside it (#44849): off that place the distance changes with the square of the way, so
+/// a residual of 1e-9 mm is still 1.4e-4 mm away.
+#[test]
+fn a_distance_that_can_only_just_be_kept_is_met_at_its_one_place() {
+    for laid in Laid::all() {
+        for start in [3.0, -0.7] {
+            for AtItsReach { name, mut sk, points } in at_their_reach(laid, start) {
+                let rep = solve(&mut sk);
+                assert!(rep.ok(), "{name} {laid:?}: {rep:?}");
+                let off = beside(&sk, &points);
+                assert!(off < 1e-9, "{name} {laid:?} from {start}: {off:e}");
+                assert_eq!((rep.dof, rep.redundant.len()), (0, 0), "{name} {laid:?}: {rep:?}");
+                assert!(points.iter().all(|(p, _)| rep.point_determined[*p]), "{name} {laid:?}: {rep:?}");
+            }
+        }
+    }
+}
+
+/// So does the solve after the values are typed, and a point that is dragged there and let go.
+#[test]
+fn a_distance_edited_or_dragged_to_the_end_of_its_reach_is_met_there() {
+    for laid in Laid::all() {
+        for AtItsReach { name, mut sk, points } in at_their_reach(laid, 3.0) {
+            // The others can't be kept with every value larger.
+            if !["a point on a line", "stretched links"].contains(&name) {
+                continue;
+            }
+            scale_values(&mut sk, 1.2);
+            let rep = solve(&mut sk);
+            assert!(rep.ok() && beside(&sk, &points) > 1.0, "{name} {laid:?}: {rep:?}");
+            let old = sk.driving_values();
+            scale_values(&mut sk, 1.0 / 1.2);
+            let rep = solve_after_value_edit(&mut sk, &old);
+            let off = beside(&sk, &points);
+            assert!(rep.ok() && off < 1e-9, "{name} {laid:?} edited: {off:e} {rep:?}");
+
+            for to in [Vec2::new(2.0, 1.5), Vec2::new(-0.3, -1.0)] {
+                let (p, at) = points[0];
+                move_point_towards(&mut sk, p, at + to, 5.0, Some(&mut Budget::frame()), |_, _| true);
+                let off = beside(&sk, &points);
+                assert!(off < 1e-9, "{name} {laid:?} dragged by {to:?}: {off:e}");
+                assert!(solve(&mut sk).ok());
+                let off = beside(&sk, &points);
+                assert!(off < 1e-9, "{name} {laid:?} released from {to:?}: {off:e}");
+            }
+        }
+    }
+}
+
+/// A distance a little longer than the shortest is kept beside that place, on the side the point
+/// was on, and one that is too short is still refused with the same constraints.
+#[test]
+fn a_distance_a_little_off_the_end_of_its_reach_is_not_taken_there() {
+    let laid = Laid { degrees: 30.0, mirrored: false, moved: v(-37.3, 12.9) };
+    for start in [3.0, -3.0] {
+        for by in [5e-10, 1e-8, 1e-6, 1e-3, 0.05] {
+            let AtItsReach { mut sk, points, .. } = at_their_reach(laid, start).swap_remove(0);
+            let k = sk.constraints.iter().position(|c| c.kind.value().is_some()).unwrap();
+            sk.constraints[k].kind.set_value(10.0 + by);
+            let rep = solve(&mut sk);
+            assert!(rep.ok() && rep.dof == 0, "{by:e}: {rep:?}");
+            // The distance's residual of up to 1e-9 mm lets the point end nearer.
+            let across = ((10.0 + by) * (10.0 + by) - 100.0).sqrt();
+            let off = sk.points[points[0].0].pos.dist(laid.at(10.0, across.copysign(start)));
+            assert!(off <= 1e-9 * 10.0 / across + 1e-9, "{by:e}: {off:e} from a place {across:e} beside");
+        }
+        let AtItsReach { mut sk, .. } = at_their_reach(laid, start).swap_remove(0);
+        let k = sk.constraints.iter().position(|c| c.kind.value().is_some()).unwrap();
+        sk.constraints[k].kind.set_value(9.9);
+        let rep = solve(&mut sk);
+        let ids: Vec<String> = sk.constraints.iter().map(|c| c.id.clone()).collect();
+        assert!(!rep.ok() && rep.dof == 1, "{rep:?}");
+        assert_eq!((&rep.failing, &rep.redundant), (&ids, &vec![ids[k].clone()]));
+    }
 }
