@@ -660,6 +660,18 @@ pub struct Hit {
     pub on_edge: bool,
 }
 
+/// Every object of `objects` under `point_mm`: what [`hit`] finds first, then what it finds with
+/// that one out of the way, and so on, each object once.
+pub fn hits(objects: &[SheetObject], point_mm: Vec2, band_mm: f64) -> Vec<Hit> {
+    let mut left = objects.to_vec();
+    let mut found = Vec::new();
+    while let Some(next) = hit(&left, point_mm, band_mm) {
+        left.retain(|object| object.object != next.object);
+        found.push(next);
+    }
+    found
+}
+
 /// The object of `objects`, in paint order, under `point_mm` on paper: of those whose box holds the
 /// point within `band_mm`, the smallest, then the topmost. A view's box is its boundary, so one that
 /// can't be drawn is still there; a dimension's is round its lines. The sheet's border is never hit.
