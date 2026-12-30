@@ -27,8 +27,9 @@ use super::measured_body::Timeline;
 use crate::params::bad;
 use crate::schema::inspect::MeasuredItems;
 use crate::schema::measurements::{
-    MeasurementAddParams, MeasurementDeleteParams, MeasurementDeleted, MeasurementEditParams, MeasurementItem, MeasurementItemKind, MeasurementList,
-    MeasurementListParams, MeasurementPick, MeasurementRow, MeasurementState as State, MeasurementValue as Measure,
+    MeasurementAddParams, MeasurementCallout, MeasurementCalloutParams, MeasurementDeleteParams, MeasurementDeleted, MeasurementEditParams,
+    MeasurementItem, MeasurementItemKind, MeasurementList, MeasurementListParams, MeasurementPick, MeasurementRow, MeasurementState as State,
+    MeasurementValue as Measure,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Sel, Session};
@@ -36,6 +37,7 @@ use crate::{EngineError, Result, Sel, Session};
 const ADD: TypedContract<MeasurementAddParams> = TypedContract::new();
 const LIST: TypedContract<MeasurementListParams> = TypedContract::new();
 const EDIT: TypedContract<MeasurementEditParams> = TypedContract::new();
+const CALLOUT: TypedContract<MeasurementCalloutParams> = TypedContract::new();
 const DELETE: TypedContract<MeasurementDeleteParams> = TypedContract::new();
 
 pub static COMMANDS: &[CommandSpec] = &[
@@ -50,12 +52,18 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<MeasurementList>)
         .noundo()
         .read_only()
-        .params("→ measurements: [{id, name, value, state: ok|not_now|lost|unchecked, mm? or deg? or mm2? or mm3?, exact?, from?, to?, why?, items: [{type, body, index?, at?, name?, occurrence?, state}]}], measured in the design as it is shown now"),
+        .params("→ measurements: [{id, name, value, state: ok|not_now|lost|unchecked, show_callout?, callout_position?, mm? or deg? or mm2? or mm3?, exact?, from?, to?, why?, items: [{type, body, index?, at?, name?, occurrence?, state}]}], measured in the design as it is shown now"),
     CommandSpec::new("measurement.edit", "Edit Kept Measurement", crate::checked!("measurement.edit", edit))
         .icon("edit")
         .contract(&EDIT)
         .output(output_schema_for::<MeasurementRow>)
         .params("measurement: id; name?: the new name; items?: what to measure from now on, as in measurement.add → the measurement, as measurement.list gives it"),
+    CommandSpec::new("measurement.callout", "Set Measurement Callout", crate::checked!("measurement.callout", callout))
+        .icon("measure")
+        .contract(&CALLOUT)
+        .output(output_schema_for::<MeasurementCallout>)
+        .doc_only()
+        .params("measurement: id; visible: bool; position?: [x,y] in view fractions (0 to 1) → measurement, visible, position?"),
     CommandSpec::new("measurement.delete", "Delete Kept Measurement", crate::checked!("measurement.delete", delete))
         .icon("delete")
         .contract(&DELETE)
@@ -319,6 +327,8 @@ fn row(s: &Session, scene: &Scene, kept: &KeptMeasurement) -> Result<Measurement
     let mut row = MeasurementRow {
         id: kept.id,
         name: kept.name.clone(),
+        show_callout: kept.show_callout,
+        callout_position: kept.callout_position,
         value: kept.value.clone(),
         state: State::Ok,
         mm: None,
@@ -700,7 +710,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     let scene = Scene::new(s)?;
     let items = capture(s, &scene, &given.items, CMD)?;
     let value = serde_json::to_value(given.value).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
-    let mut kept = KeptMeasurement { id: ObjectId::numbered(0), name, value, items };
+    let mut kept = KeptMeasurement { id: ObjectId::numbered(0), name, value, items, show_callout: false, callout_position: None };
     let mut row = measured(s, &scene, &kept, CMD)?;
     let d = s.doc_mut();
     kept.id = d.new_object_id()?;
@@ -757,6 +767,22 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         *slot = kept;
     }
     reply(row, CMD)
+}
+
+// A display change works even for a missing reference. Never resolve geometry on a drag.
+fn callout(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "measurement.callout";
+    let given: MeasurementCalloutParams = read(p, CMD)?;
+    let i = index_of(s, given.measurement, CMD)?;
+    if given.position.is_some_and(|xy| xy.iter().any(|v| !(0.0..=1.0).contains(v))) {
+        return Err(bad(CMD, "both coordinates of the callout position must be between 0 and 1"));
+    }
+    let kept = s.doc_mut().measurements.get_mut(i).ok_or_else(|| bad(CMD, "no such measurement"))?;
+    kept.show_callout = given.visible;
+    if given.position.is_some() {
+        kept.callout_position = given.position;
+    }
+    reply(MeasurementCallout { measurement: kept.id, visible: kept.show_callout, position: kept.callout_position }, CMD)
 }
 
 fn delete(s: &mut Session, p: &Value) -> Result<Value> {

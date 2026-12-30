@@ -1190,6 +1190,133 @@ fn keep_is_off_and_says_why_for_what_a_design_cant_keep() {
     }
 }
 
+/// #39287: the callout survives closing Measure. A drag edits the presentation
+/// once, and neither hiding nor reopening the saved record discards its position.
+#[test]
+fn kept_callout_placement_is_one_undo_and_saves_no_number() {
+    let mut h = plate_pin_and_stop();
+    keep_the_three(&mut h);
+    let id = h.app.session.doc.measurements[0].id;
+    let key = format!("measure:callout:{id}");
+    let old = serde_json::to_value(&h.app.session.doc.measurements[0]).unwrap();
+    assert!(old.get("show_callout").is_none() && old.get("callout_position").is_none());
+    assert!(crate::scenario::rect_of(&key).is_none());
+    press(&mut h, &format!("dialog:list:kept_{id}"));
+    press(&mut h, "measure:kept_callout");
+    assert!(h.app.session.doc.measurements[0].show_callout);
+    press(&mut h, "measure:kept_callout");
+    assert!(!h.app.session.doc.measurements[0].show_callout);
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.app.dialog = None;
+    crate::kept_measurements::settle(&mut h);
+    assert_painted(&mut h, &["Pin gap · 0.100 mm"], &["Stop gap"]);
+    let from = crate::scenario::rect_of(&key).unwrap().center();
+    let undo = h.app.session.undo.len();
+    let before = h.call("ui.selection", json!({}))["result"].clone();
+    h.call("ui.drag", json!({"x0": from.x, "y0": from.y, "x1": from.x - 100.0, "y1": from.y + 75.0, "steps": 6}));
+    h.frames(2);
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+    assert_eq!(h.call("ui.selection", json!({}))["result"], before);
+    assert!(h.app.viewport.boxsel.is_none());
+    let after = crate::scenario::rect_of(&key).unwrap().center();
+    assert!((after - from - egui::vec2(-100.0, 75.0)).length() < 1.0);
+    let kept = &h.app.session.doc.measurements[0];
+    let position = kept.callout_position.unwrap();
+    let saved = serde_json::to_value(kept).unwrap();
+    assert!(saved.get("mm").is_none() && saved.get("exact").is_none());
+    let original: solidcraft_engine::doc::measurements::KeptMeasurement = serde_json::from_value(old).unwrap();
+    assert!(!original.show_callout && original.callout_position.is_none());
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert!(h.app.session.doc.measurements[0].callout_position.is_none());
+    h.app.run("edit.redo", json!({})).unwrap();
+    h.app.run("measurement.callout", json!({"measurement":id, "visible":false})).unwrap();
+    assert_eq!(h.app.session.doc.measurements[0].callout_position, Some(position));
+    assert_painted(&mut h, &[], &["Pin gap"]);
+    assert!(h.app.run("measurement.callout", json!({"measurement":id, "visible":true, "position":[1.1,0]})).is_err());
+    assert!(!h.app.session.doc.measurements[0].show_callout);
+    h.app.run("measurement.callout", json!({"measurement":id, "visible":true})).unwrap();
+    let path = h.dir.join("kept.sc");
+    h.app.run("file.save_as", json!({"path":path})).unwrap();
+    h.app.run("file.new", json!({})).unwrap();
+    h.app.run("doc.open", json!({"path":path})).unwrap();
+    crate::kept_measurements::settle(&mut h);
+    let reopened = &h.app.session.doc.measurements[0];
+    assert_eq!((reopened.id, reopened.show_callout, reopened.callout_position), (id, true, Some(position)));
+    assert_painted(&mut h, &["Pin gap · 0.100 mm"], &["Updating"]);
+}
+
+/// The table and callouts cannot leak the last numbers while a replacement
+/// measurement is in flight, even when the list is no longer on the screen.
+#[test]
+fn kept_readings_follow_the_pin_with_measure_closed() {
+    let mut h = plate_pin_and_stop();
+    keep_the_three(&mut h);
+    let ids: Vec<_> = h.app.session.doc.measurements.iter().map(|m| m.id).collect();
+    for id in &ids {
+        h.app.run("measurement.callout", json!({"measurement":id, "visible":true})).unwrap();
+    }
+    crate::kept_measurements::settle(&mut h);
+    press(&mut h, "measure:kept_copy");
+    assert!(h.app.status.as_ref().is_some_and(|(text, ..)| text == "Kept measurements copied"));
+    h.app.dialog = None;
+    let held = crate::kept_measurements::hold(&h);
+    {
+        let _wait = held.lock().unwrap();
+        h.app.run("timeline.edit", json!({"feature":"Pin","set":{"radius":"4.8"}})).unwrap();
+        h.frames(3);
+        assert!(crate::kept_measurements::table(&h.app).is_none());
+        assert_painted(&mut h, &["Pin gap · Updating"], &["0.100 mm", "9.800 mm"]);
+    }
+    crate::kept_measurements::settle(&mut h);
+    assert_painted(&mut h, &["Pin gap · 0.200 mm", "Stop gap · 0.300 mm", "Pin diameter · 9.600 mm"], &["0.100 mm"]);
+    let table = crate::kept_measurements::table(&h.app).unwrap();
+    assert_eq!(table.lines().count(), 4);
+    assert!(table.contains(&format!("{}\tPin gap\t0.200 mm", ids[0])));
+    for suppressed in [true, false] {
+        h.app.run("timeline.suppress", json!({"features":["Pin"],"suppressed":suppressed})).unwrap();
+        crate::kept_measurements::settle(&mut h);
+        if suppressed {
+            assert_painted(&mut h, &["Pin gap · Not now", "Stop gap · 0.300 mm"], &["0.200 mm", "9.600 mm"]);
+            assert!(!crate::kept_measurements::table(&h.app).unwrap().contains("0.200 mm"));
+        } else {
+            assert_painted(&mut h, &["Pin gap · 0.200 mm"], &["Not now"]);
+        }
+    }
+    h.app.run("timeline.delete", json!({"features":["Pin"]})).unwrap();
+    crate::kept_measurements::settle(&mut h);
+    assert_painted(&mut h, &["Pin gap · Lost"], &["0.200 mm", "9.600 mm"]);
+    h.app.run("file.new", json!({})).unwrap();
+    h.frames(2);
+    assert_painted(&mut h, &[], &["Pin gap", "Stop gap"]);
+    assert!(crate::kept_measurements::table(&h.app).is_none());
+}
+
+#[test]
+fn fifty_kept_values_share_one_snapshot_and_stop_on_document_switch() {
+    let mut h = plate_pin_and_stop();
+    h.app.dialog = None;
+    let items = json!([{"type":"face","body":"Pin","at":[24.9,20,5]}]);
+    for i in 0..50 {
+        let row = h.app.run("measurement.add", json!({"name":format!("D{i}"),"value":"diameter","items":items})).unwrap();
+        h.app.run("measurement.callout", json!({"measurement":row["id"],"visible":true})).unwrap();
+    }
+    crate::kept_measurements::settle(&mut h);
+    assert_eq!(crate::kept_measurements::table(&h.app).unwrap().matches("9.800 mm").count(), 50);
+    let held = crate::kept_measurements::hold(&h);
+    let _wait = held.lock().unwrap();
+    h.call("ui.view", json!({"view":"front"}));
+    h.frames(4);
+    assert!(!crate::kept_measurements::measuring(&h));
+    h.app.run("timeline.edit", json!({"feature":"Pin","set":{"radius":"4.8"}})).unwrap();
+    h.frames(3);
+    assert!(crate::kept_measurements::measuring(&h));
+    assert!(crate::kept_measurements::table(&h.app).is_none());
+    h.app.run("file.new", json!({})).unwrap();
+    h.frames(2);
+    assert!(!crate::kept_measurements::measuring(&h));
+    assert_painted(&mut h, &[], &["9.800 mm", "9.600 mm"]);
+}
+
 /// The list measures the design as it is, beside the window's thread: until a number is in, the
 /// row says it is updating, and one that can't be measured says why. An old number never shows.
 #[test]
@@ -1237,6 +1364,7 @@ fn the_kept_list_measures_again_beside_the_window_and_shows_no_old_number() {
     h.app.run("measurement.add", json!({"name": "Across the stop", "value": "max_distance", "items": items})).unwrap();
     crate::kept_measurements::settle(&mut h);
     assert_painted(&mut h, &["KEPT (5)", "Across the stop", "About 42.498 mm"], &[]);
+    assert!(crate::kept_measurements::table(&h.app).unwrap().contains("Across the stop\tAbout 42.498 mm"));
 }
 
 /// A part that shows away from where the design has it (an exploded view, a motion being previewed)
@@ -1336,6 +1464,7 @@ fn a_kept_measurement_is_lit_renamed_picked_again_and_deleted_from_its_list() {
     crate::kept_measurements::settle(&mut h);
     press(&mut h, &format!("dialog:list:kept_{}", ids[1]));
     press(&mut h, &format!("dialog:list:kept_{}", ids[0]));
+    press(&mut h, "measure:kept_callout");
     press(&mut h, "measure:kept_pick_again");
     assert_eq!(measure_picks(&h), 1, "the plate's wall is still there");
     let undo = h.app.session.undo.len();
@@ -1350,7 +1479,7 @@ fn a_kept_measurement_is_lit_renamed_picked_again_and_deleted_from_its_list() {
     let number = list["measurements"][0]["mm"].as_f64().unwrap();
     // From the hole's wall at x = 25 to the stop's side at x = 60.3.
     assert!((number - 35.3).abs() < 1e-6, "{}", list["measurements"][0]);
-    assert_painted(&mut h, &["Pin gap", "35.300 mm"], &[]);
+    assert_painted(&mut h, &["Pin gap", "35.300 mm", "Pin gap · 35.300 mm"], &["Pin gap · Lost"]);
 
     // Delete, and undo. A double-click deletes the one it is on, not the next one as well.
     press(&mut h, &format!("dialog:list:kept_{}", ids[0]));
