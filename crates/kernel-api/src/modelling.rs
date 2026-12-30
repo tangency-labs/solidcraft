@@ -54,7 +54,8 @@ pub enum FilletOverflow {
     RollPast,
     /// As [`FilletOverflow::KeepEdges`], and a round filling an inner corner whose contact line
     /// leaves its face partway across a sharp edge and comes back across it rolls on that edge
-    /// between the two crossings. Only to build again a round that was refused (#16948).
+    /// between the two crossings, or up to the point where its face closes at the end of the
+    /// picked edges. Only to build again a round that was refused (#16948).
     RideEdges,
 }
 

@@ -43,7 +43,7 @@ mod recovery;
 mod end_sections_fit;
 
 #[path = "p5/edge_ride.rs"]
-mod edge_ride;
+pub(in crate::blend) mod edge_ride;
 pub use end_sections_fit::MixedEndRun;
 
 #[path = "p5/rails_fit.rs"]

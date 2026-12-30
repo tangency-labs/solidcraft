@@ -31,7 +31,7 @@ use crate::surface::cone::Cone;
 use crate::surface::offset_surface::{OffsetSurface, SS_UNKNOWN};
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
-use crate::surface::surface::Surface;
+use crate::surface::surface::{Surface, SurfaceKind};
 use crate::surface::torus::{Torus, TorusOptions};
 use crate::topology::edge as topology_edge;
 use crate::topology::{Brep, EdgeId, EdgeuseId, FaceId};
@@ -558,6 +558,30 @@ pub(crate) fn edge_pipe_between(
         }
     }
     Ok(Some(support))
+}
+
+/// The parameters over `domain` of the ball's `centre` on `support`, an edge's pipe moved in onto
+/// the edge ([`EdgeSupport`]): its foot on the pipe, which the centre lies on. The two share their
+/// parameters. `None` where `support` is no moved pipe or the centre has no foot on it.
+///
+/// # Errors
+/// Those of the drop.
+pub(crate) fn pipe_foot(
+    k: &Kernel,
+    support: &Surface,
+    domain: &Extent2d,
+    centre: Point3,
+) -> Result<Option<Point2>> {
+    let SurfaceKind::OffsetSurface(moved) = support.kind() else {
+        return Ok(None);
+    };
+    let foot = moved.base_surface().drop_point::<NoObject>(
+        k,
+        centre,
+        domain,
+        &DropPointOptions::default(),
+    )?;
+    Ok(foot.success.then_some(foot.result_uv))
 }
 
 /// The share of the body's tolerance the sweep is asked to keep a pipe about a sharp edge's
