@@ -58,20 +58,34 @@ Other cases that come up:
 | A typed reason for a refusal, with the size that fits where one is known | The sentence the user reads, and its translation |
 
 ## Rule 2 (with scx): use the scx crate directly, or go through `kernel-api`?
-**The test: does the call take, give or read a body, or a face or edge of one?** If it does, it goes through the kernel interface.
+**The test: does the call take, give or read a body, or a face or edge of one?** If it does, it goes through the kernel interface. Reading and writing files is the one exception: it has an interface of its own (see below). If it doesn't, it is a library call and stays out of `kernel-api`.
 
 | Kind of scx crate | Examples | Who may depend on it |
 |---|---|---|
 | **Base:** crates without bodies: numbers, curves, surfaces, profiles, the sketch solver, tables of sizes. Most are listed under `[base]` in scx's `layers.txt`; the rest are being checked for it | `scx-num`, `scx-curve`, `scx-planar`, `scx-sketch` | Any SolidCraft crate, directly |
-| **Kernel:** anything with bodies | `scx-brep`, `scx-boolean`, `scx-blend` | Only scx's adapter in SolidCraft. Everything else calls `kernel-api` |
+| **Kernel:** bodies, and operations on them | `scx-brep`, `scx-boolean`, `scx-blend` | Only scx's adapter in SolidCraft. Everything else calls `kernel-api` |
+| **Files:** formats that hold bodies | `scx-step` | Only a small binding crate for that format in SolidCraft. Everything else calls the format's own interface, not `kernel-api` |
 | **Feature:** a feature's calculation and steps, over its own small interface | `scx-gears` | SolidCraft's code for that feature, directly. It joins the feature's interface to `kernel-api`, so the feature runs on the kernel the design uses |
 | **Ready binding:** a feature joined to scx's kernel | `scx-gears-scx` | Nothing in SolidCraft. scx tests its features with it, and programs without a kernel interface of their own can use it |
 
 Hidden lines and display triangles are worked out in scx, but the crates that do it (`scx-hlr`, `scx-tess`, `scx-mesh`) read bodies. So they count as kernel crates and are reached through `kernel-api`.
 
+**Files aren't the kernel's job.** Reading STEP is not a geometry operation, and a kernel needn't know about files. So STEP gets a small interface of its own beside `kernel-api`, and SolidCraft picks the reader that fits the design's kernel. On scx that is a binding that calls `scx-step` as a library. `scx-step` builds scx's own bodies, so they go into the design as they are. Designs on solidcore keep solidcore's reader for as long as solidcore is here. IGES comes in through the neutral model and needs no reader of its own.
+
 A body that crosses from one kernel to another goes through the neutral model, `scx-cadir-model` ([#42711](https://github.com/tangency-labs/solidcraft/pull/42711)).
 
-`kernel-api` grows by general operations that several features need, or that any kernel could offer, never by "make a gear". That is why SolidCraft joins each feature to `kernel-api` itself: the interface doesn't grow with every feature, one join serves every kernel behind it, and the timeline can see a feature's steps. The cost is that this join needs tests of its own.
+`kernel-api` grows by general operations on bodies that several features need, or that any kernel could offer, never by "make a gear". That is why SolidCraft joins each feature to `kernel-api` itself: the interface doesn't grow with every feature, one join serves every kernel behind it, and the timeline can see a feature's steps. The cost is that this join needs tests of its own.
+
+**What doesn't go into `kernel-api`.** A new method goes in only if it takes, gives or reads a body, or a face or edge of one. Tables of standard sizes, file formats without bodies such as DXF, and maths on points, lines, curves and planes are called as libraries. Some of that is in `kernel-api` today:
+
+| Family in `kernel-api` | What it is |
+|---|---|
+| `Threads` | Standard sizes, tap drills, how a size is written |
+| `Dxf` | Converting, placing and checking the shapes of DXF files |
+| `Hatching`, `Planar`, `Lines`, `Curves`, `Affine`, `Sections`, `Developables`, `Tessellate` | Maths on points, curves, planes and triangles |
+| Most of `Datums` and `Projections` | The same. The few methods that do read a body stay |
+
+None of this gets a counterpart in `HeldKernel`, the interface scx is joined through: another kernel shouldn't have to know tap drills. **While SolidCraft has both kernels, these families stay as they are.** Nothing is moved before scx is the default.
 
 If the kernel can't do an operation, the feature says so by name. It doesn't fall back to another kernel.
 
@@ -104,7 +118,7 @@ If the kernel can't do an operation, the feature says so by name. It doesn't fal
 
 ## How it will be checked
 - **Today:** unchanged.
-- **With scx:** `cargo xtask layers` learns rule 2, with a list of agreed exceptions and their reasons. scx's own check keeps its base crates free of kernel crates, and its features apart from each other.
+- **With scx:** `cargo xtask layers` learns rule 2, the file bindings included, with a list of agreed exceptions and their reasons. Whether a new `kernel-api` method takes, gives or reads a body is for review. scx's own check keeps its base crates free of kernel crates, and its features apart from each other.
 - **Rule 1** is mostly for review.
 
 When the rules start, CONTRIBUTING.md, AGENTS.md and the `solidcraft-layers` skill change with them. Until then, those three are right where they differ from this page.
