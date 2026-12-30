@@ -2603,6 +2603,40 @@ fn section_reattach_previews_local_settings_cancels_and_can_keep_world_position(
     assert!(h.app.session.doc.saved_sections[0].planes[0].attachment.is_none());
 }
 
+/// In an inch design an offset saved without a unit is in mm (0.76.0 kept `1/4` so). Edit shows it
+/// with the unit, and Save leaves the cut where it was. One typed there is in inches, and is refused
+/// where its unit has no place.
+#[test]
+fn a_followed_offset_saved_without_a_unit_stays_where_it_was_through_edit() {
+    use crate::dialogs;
+    let mut h = harness();
+    h.app.run("document.units", json!({"units":"in"})).unwrap();
+    h.app.run("parameters.add", json!({"name":"p","expression":"1/8"})).unwrap();
+    h.app.run("solid.box", json!({"length":"4","width":"2","height":"1"})).unwrap();
+    h.app.run("construct.plane.offset", json!({"base":"XY","name":"Mid","offset":"0.5"})).unwrap();
+    for (offset, below) in [("1/4", 0.25), ("p + 1/8", 3.3), ("max(p, 21/4)", 5.25)] {
+        h.app.run("inspect.section", json!({"clear":true})).unwrap();
+        h.app.run("inspect.section", json!({"plane":"Mid","follow":true,"save":"Inside","offset":"0 mm"})).unwrap();
+        h.app.session.doc_mut().saved_sections[0].planes[0].attachment.as_mut().unwrap().offset = offset.into();
+        // Another change reads it again.
+        h.app.run("construct.plane.offset", json!({"base":"XY","offset":"1"})).unwrap();
+        assert!((only_cut(&h).0.z - (12.7 - below)).abs() < 1e-9, "{offset}: {:?}", only_cut(&h));
+        dialogs::edit_saved_section(&mut h.app, "Inside");
+        h.frames(3);
+        assert!(section_dialog(&h).0.contains("mm"), "{offset}: {}", section_dialog(&h).0);
+        ok(&mut h);
+        assert!((only_cut(&h).0.z - (12.7 - below)).abs() < 1e-9, "{offset} saved again: {:?}", only_cut(&h));
+        dialogs::edit_saved_section(&mut h.app, "Inside");
+        h.frames(3);
+        set_offset(&mut h, "max(p, 1/4)");
+        let e = dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap_err();
+        assert!(e.contains("write the unit of each length in `max(p, 1/4)`"), "{e}");
+        set_offset(&mut h, "p + 1/8");
+        ok(&mut h);
+        assert!((only_cut(&h).0.z - 6.35).abs() < 1e-9, "typed in the window: {:?}", only_cut(&h));
+    }
+}
+
 /// An exploded view shows the part, and the cut that follows it, elsewhere. Edit works on the cut
 /// as shown, on show already or not, and the design keeps it where it places the part.
 #[test]

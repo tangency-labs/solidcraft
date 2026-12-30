@@ -44,7 +44,70 @@ fn topology(body: &ModelBody, geometry: &Geometry) -> Option<Plane> {
     }
 }
 
+/// `e` with `unit` (`scale` mm) written after its bare lengths, so that every reader gives it the
+/// same length whatever unit the design is in: `1/4` is `(1/4) * 1 in` and `p + 1/8` is
+/// `p + 1/8 in`. `None` where a bare number has no place for the unit (`max(p, 1/4)`), whatever
+/// the parameters are now.
+fn with_unit(doc: &Document, e: &str, unit: &str, scale: f64) -> Option<String> {
+    use solidcraft_doc::expr;
+    let e = expr::without_formula_marker(expr::definition(e).map_or(e, |(_, rhs)| rhs)).trim();
+    if expr::is_literal(e) {
+        return Some(if expr::is_bare_number(e) { format!("{e} {unit}") } else { e.to_string() });
+    }
+    let values = doc.evaluation_values();
+    let look = |name: &str| values.get(name).copied().ok_or_else(|| solidcraft_doc::DocError::Expr(format!("unknown parameter `{name}`")));
+    let text = if expr::eval_with(e, &look).ok()?.unitless() {
+        format!("({e}) * 1 {unit}")
+    } else {
+        expr::with_unit_on_added_numbers(e, unit, scale, &look).unwrap_or_else(|| e.to_string())
+    };
+    (text.len() <= 4096 && expr::length_needs_no_unit(&text, &look)).then_some(text)
+}
+
+/// The length `e` typed in this design, with the design's unit written in where that is not mm: a
+/// text that is kept is read again with its bare numbers in mm. `None`: the unit can't be written
+/// ([`with_unit`]).
+fn kept_length(doc: &Document, e: &str) -> Option<String> {
+    use solidcraft_doc::expr;
+    let typed = doc.with_design_unit(e, Kind::Length);
+    let unit = expr::length_unit_or_mm(&doc.units);
+    let scale = expr::unit_info(unit).map_or(1.0, |(_, scale)| scale);
+    if scale == 1.0 { Some(typed) } else { with_unit(doc, &typed, unit, scale) }
+}
+
 impl Session {
+    /// A length kept as text, such as a followed section's offset, to be typed again: one saved without
+    /// a unit is in `unit` (mm, or the unit of the parameter that holds it), which a design in
+    /// another unit has to be told. Where the unit has no place in the formula, its lengths are
+    /// written as numbers of that unit instead ([`solidcraft_doc::expr::in_numbers_of`]).
+    pub fn kept_length_text(&self, kept: &str, unit: &str) -> String {
+        use solidcraft_doc::expr;
+        let unit = expr::length_unit_or_mm(unit);
+        if expr::length_unit_or_mm(&self.doc.units) == unit {
+            return kept.to_string();
+        }
+        let scale = expr::unit_info(unit).map_or(1.0, |(_, scale)| scale);
+        let values = self.doc.evaluation_values();
+        let look = |name: &str| values.get(name).copied().ok_or_else(|| solidcraft_doc::DocError::Expr(format!("unknown parameter `{name}`")));
+        with_unit(&self.doc, kept, unit, scale)
+            .or_else(|| expr::in_numbers_of(expr::without_formula_marker(kept).trim(), unit, scale, &look))
+            .unwrap_or_else(|| kept.to_string())
+    }
+
+    /// A length typed in a window for a command that reads its bare numbers in mm, with the design's
+    /// unit written in: `p + 1/8` is `p + 1/8 in` in an inch design. A text that defines a parameter
+    /// (`gap = 1/4`) still does. `None` where the unit has no place; a text that can't be read is
+    /// left for the command to report.
+    pub fn typed_length_text(&self, typed: &str) -> Option<String> {
+        use solidcraft_doc::expr;
+        let (name, length) = expr::definition(typed).map_or((None, typed), |(name, rhs)| (Some(name), rhs));
+        if Document::eval_as_features(&self.doc.evaluation_values(), length, Kind::Length).is_err() {
+            return Some(typed.to_string());
+        }
+        let kept = kept_length(&self.doc, length)?;
+        Some(name.map_or_else(|| kept.clone(), |name| format!("{name} = {kept}")))
+    }
+
     pub fn saved_section_plane(&self, saved: u64, plane: u64) -> Option<&SavedSectionPlane> {
         if saved == 0 {
             return None;

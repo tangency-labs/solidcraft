@@ -4284,6 +4284,7 @@ fn match_surface_dialog_defaults_picks_and_edit_values() {
         edges: vec![Position(point)],
         order: Continuity::G3,
         turned_side: true,
+        keep_other_faces: true,
     };
     let (kind, inputs, extra) = crate::dialogs_surface::for_feature(&app, &feature, &IDENTITY, &[]).unwrap();
     let cmds = if let Kind::Surface(k) = kind {
@@ -4533,6 +4534,7 @@ fn fair_and_match_picks_reopen_on_their_saved_bodies() {
         edges: vec![edge],
         order: Continuity::G2,
         turned_side: true,
+        keep_other_faces: true,
     };
     let (_, inputs, _) = crate::dialogs_surface::for_feature(&app, &matched, &IDENTITY, &[]).unwrap();
     assert!(matches!(inputs[0].items.as_slice(), [Sel::Face { body, .. }] if body == "Target"), "{:?}", inputs[0].items);
@@ -7466,6 +7468,52 @@ fn delete_face_dialog_marks_and_names_the_floor_a_blind_holes_wall_takes() {
     let after = h.app.session.model.state();
     let plate = &after.body("Plate").unwrap().body;
     assert_eq!(plate.face_count(), 6, "the plate is whole again");
+}
+
+/// #36916: Delete Face with Tangent Chain on takes a pocket's flat and round walls from a click on
+/// one of them, and Apply keeps the dialog open, with the switch on, for the next pocket.
+#[test]
+fn delete_face_takes_tangent_walls_in_one_click_and_stays_open_for_the_next() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length": 80, "width": 40, "height": 10, "body_name": "Plate"})).unwrap();
+    let volume =
+        |h: &crate::scenario::Harness| solidcraft_engine::kernel::measure(&h.app.session.model.state().body("Plate").unwrap().body).unwrap().volume;
+    let whole = volume(&h);
+    for (name, x) in [("One", 10.0), ("Two", 50.0)] {
+        h.app.run("solid.box", json!({"corner": [x, 10, -5], "length": 20, "width": 20, "height": 20, "body_name": name})).unwrap();
+        let corners: Vec<_> = [(0.0, 10.0), (20.0, 10.0), (0.0, 30.0), (20.0, 30.0)].map(|(dx, y)| json!([x + dx, y, 5])).into();
+        h.app.run("solid.fillet", json!({"body": name, "edges": corners, "radius": 4})).unwrap();
+        h.app.run("solid.combine", json!({"target": "Plate", "tools": [name], "operation": "cut"})).unwrap();
+    }
+    let wall = |h: &crate::scenario::Harness, x: f64| crate::dialogs::face_sel(&h.app.session, Vec3::new(x, 20.0, 5.0)).expect("a pocket's wall");
+    let picks = |h: &crate::scenario::Harness| h.app.dialog.as_ref().unwrap().inputs[0].items.clone();
+
+    h.app.start("face.delete");
+    h.frames(2);
+    let first = wall(&h, 10.0);
+    h.app.dialog.as_mut().unwrap().pick(&h.app.session, first.clone());
+    h.frames(1);
+    assert_eq!(picks(&h), vec![first.clone()], "Tangent Chain is off to begin with");
+    h.step(&json!({"click": {"handle": "dialog:Tangent Chain"}})).unwrap();
+    assert_eq!(picks(&h).len(), 8, "four flat walls and four round corners");
+    h.step(&json!({"click": {"handle": "dialog:Tangent Chain"}})).unwrap();
+    assert_eq!(picks(&h), vec![first], "unticked, the face picked by hand is left");
+    h.step(&json!({"click": {"handle": "dialog:Tangent Chain"}})).unwrap();
+
+    h.frames_after_preview(2);
+    h.step(&json!({"widget": "Apply"})).unwrap();
+    h.frames_after_preview(2);
+    assert!(picks(&h).is_empty(), "open for the next pocket: {:?}", h.app.dialog.as_ref().unwrap().error);
+    assert!((volume(&h) - whole).abs() > 100.0, "the second pocket is still there");
+
+    let second = wall(&h, 50.0);
+    h.app.dialog.as_mut().unwrap().pick(&h.app.session, second);
+    h.frames_after_preview(2);
+    assert_eq!(picks(&h).len(), 8, "the switch stayed on");
+    h.step(&json!({"key": "Enter"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+    assert!((volume(&h) - whole).abs() < 1e-6, "the plate is whole again");
+    assert_eq!(h.app.session.doc.features.iter().filter(|f| matches!(f.kind, solidcraft_engine::doc::FeatureKind::DeleteFace { .. })).count(), 2);
 }
 
 /// #2494: two planes selected first, Axis Through Two Planes takes both and makes the axis
