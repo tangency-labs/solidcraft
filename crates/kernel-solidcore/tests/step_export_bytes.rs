@@ -15,8 +15,9 @@
 //! The written file is then read again: the same bodies, each with the same face count and its
 //! volume within 1e-6 (relative) of the first read.
 //!
-//! The merge queue runs this test, and so does a pull request that touches STEP code or one of
-//! these files (`step_export_paths` in `.github/workflows/ci.yml`).
+//! The merge queue runs this test, and so does a pull request that touches STEP code, the kernel's
+//! curve and surface evaluation or one of these files (`step_export_paths` in
+//! `.github/workflows/ci.yml`).
 //!
 //! `STEP_EXPORT_BYTES_PRINT=1` prints the table instead of checking it.
 
