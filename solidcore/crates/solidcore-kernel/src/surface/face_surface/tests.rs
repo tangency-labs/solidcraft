@@ -506,6 +506,39 @@ fn a_plane_goes_back_on_its_axes_with_its_scales() {
     );
 }
 
+/// A plane whose axes are skew is its spline at the record's own parameters, so its pcurves stay
+/// as they are, however long its axes: the surface's point at a pcurve's point times the scales
+/// is the record's point there. The same for a plane through three points.
+#[test]
+fn a_skew_planes_pcurves_are_not_scaled() {
+    let k = k();
+    let (o, du, dv) = ([1.0, 2.0, 3.0], [1.6, 0.6, 0.0], [-1.2, 0.8, 0.5]);
+    let add = |a: [f64; 3], b: [f64; 3]| [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+    let labels = [
+        Record::Plane {
+            origin: o,
+            u_axis: du,
+            v_axis: dv,
+        },
+        Record::PlaneThrough {
+            origin: o,
+            u_point: add(o, du),
+            v_point: add(o, dv),
+        },
+    ];
+    for label in labels {
+        let f = face_surface(&k, &label, None, [[0.0, 20.0], [0.0, 4.0]], &[]).unwrap();
+        assert!(f.trims);
+        for (u, v) in [(0.0, 0.0), (20.0, 4.0), (7.0, 3.0)] {
+            let at = Point2::new(u * f.scale[0], v * f.scale[1]);
+            let p = f.surface.evaluate_point(&k, at).unwrap();
+            let want = [0, 1, 2].map(|i| o[i] + u * du[i] + v * dv[i]);
+            let off = det::hypot(det::hypot(p.x - want[0], p.y - want[1]), p.z - want[2]);
+            assert!(off < 1e-12, "({u}, {v}): {p:?}, not {want:?}");
+        }
+    }
+}
+
 /// A plane whose placement keeps its axes off square by 1e-13 (under the 1e-12 a placement
 /// allows), far from the origin and with scales other than 1, goes to the record with its axes
 /// square to the reader's rounding and opens again on the same points (solidcore#3377: the
@@ -1510,4 +1543,124 @@ fn a_spline_whose_crease_has_a_second_knot_beside_it_is_kept_whole() {
         start.distance(Point3::new(1.0, 0.0, 0.0)) <= 1e-15,
         "{start:?}"
     );
+}
+
+/// SolidCraft #40739: a shallow 40 mm arc rising 0.0001 mm is a cylinder of radius about
+/// 2e6 mm. Its exported form and label agree, but the fitted generator's height datum was
+/// 6.5790994e-5 mm off after carrying the label onto the form. A point drop must follow the
+/// cylinder's own axial parameter, not the displaced line's.
+#[test]
+fn shallow_cylinder_label_drops_points_at_their_true_height() {
+    use crate::geom::assert_array::{AssertArray, ObjectKey};
+    use crate::geom::axis2_placement::Axis2Placement;
+    use crate::surface::implicit::AnalyticSupport;
+    use crate::surface::surface::p4::NoObject;
+    use crate::surface::surface::p5::DropPointOptions;
+
+    let k = Kernel::default();
+    let width = 40.000000001244516;
+    let label = Record::Cylinder {
+        frame: Frame {
+            origin: [20.0, 20.0, -1999989.9999546614],
+            x_axis: [0.000009999999999738034, 0.0, 0.99999999995],
+            y_axis: [-0.99999999995, 0.0, 0.000009999999999738034],
+        },
+        radius: 2000000.0000546614,
+    };
+    let net = Record::RationalSpline {
+        u_knots: vec![0.0, 0.0, 0.0, width, width, width],
+        v_knots: vec![0.0, 0.0, 20.0, 20.0],
+        homogeneous: vec![
+            vec![
+                [40.00000000002268, 20.0, 10.0, 1.0],
+                [40.00000000002268, 0.0, 10.0, 1.0],
+            ],
+            vec![
+                [
+                    19.99999999890042,
+                    19.999999999,
+                    10.000199999490471,
+                    0.99999999995,
+                ],
+                [19.99999999890042, 0.0, 10.000199999490471, 0.99999999995],
+            ],
+            vec![
+                [-2.2183854753166088e-10, 20.0, 9.999999999980973, 1.0],
+                [-2.2183854753166088e-10, 0.0, 9.999999999980973, 1.0],
+            ],
+        ],
+    };
+    let box_uv = [[0.0, width], [0.0, 20.0]];
+    let (form, _) = spline(&k, &net, box_uv).unwrap();
+    let mut f = face_surface(&k, &label, Some(&net), box_uv, &[]).unwrap();
+    f.surface.set_owner_zone_tol_3d(Some(2e-5));
+    let SurfaceKind::Cone(cylinder) = f.surface.kind() else {
+        panic!("the exact form must retain its cylinder label");
+    };
+    assert!(cylinder.is_cylinder() && f.trims);
+    let mut report = AssertArray::new();
+    assert!(
+        f.surface
+            .assert_valid(&k, Some(&mut report), 2, ObjectKey(1))
+            .unwrap(),
+        "{report:?}"
+    );
+    let placement = cylinder.rev().position();
+    let x = placement.x_axis();
+    let y = placement.y_axis();
+    let (ct, st) = (det::cos(1e-3_f64), det::sin(1e-3_f64));
+    let turned = AnalyticSupport::Cylinder {
+        placement: Axis2Placement::new(placement.origin(), x * ct + y * st, -x * st + y * ct),
+        radius: cylinder.base_radius(),
+    };
+    assert!(
+        turned.build(&k, form.copy()).is_err(),
+        "#2588: turned shallow cylinder must be refused"
+    );
+    let surface = &f.surface;
+    let domain = &f.uv_domain;
+    // Both circular rims and both axial rulings, including endpoints, with a previous foot
+    // as the next guess in the same way the edge/face gap sampling uses one.
+    for side in 0..4 {
+        let mut guess = None;
+        for i in 0..=100 {
+            let t = f64::from(i) / 100.0;
+            let uv = match side {
+                0 => Point2::new(t * width, 20.0),
+                1 => Point2::new(0.0, t * 20.0),
+                2 => Point2::new(width, t * 20.0),
+                _ => Point2::new(t * width, 0.0),
+            };
+            let p = form.evaluate_point(uv).unwrap();
+            let d = surface
+                .drop_point::<NoObject>(
+                    &k,
+                    p,
+                    domain,
+                    &DropPointOptions {
+                        guess_uv: guess,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            assert!(d.success && d.gap < 1e-8, "side {side}, {i}: {d:?}");
+            assert!(surface.evaluate_point(&k, d.result_uv).unwrap().distance(p) < 1e-8);
+            guess = Some(d.result_uv);
+        }
+    }
+    let frame = cylinder.rev().position();
+    let mid = form.evaluate_point(Point2::new(width / 2.0, 10.0)).unwrap();
+    let d = mid - frame.origin();
+    let radial = (d - frame.z_axis() * d.dot(frame.z_axis()))
+        .unitize()
+        .unwrap();
+    let end = form.evaluate_point(Point2::new(width / 2.0, 20.0)).unwrap();
+    // Genuine gaps past the tolerance must remain gaps, radially and beyond the bounded
+    // cylinder's height. Neither the tolerance nor the surface domain was changed.
+    for p in [mid + radial * 1e-4, end + frame.z_axis() * 1e-4] {
+        let d = surface
+            .drop_point::<NoObject>(&k, p, domain, &DropPointOptions::default())
+            .unwrap();
+        assert!(d.success && (d.gap - 1e-4).abs() < 1e-7, "{d:?}");
+    }
 }

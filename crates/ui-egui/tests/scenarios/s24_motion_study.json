@@ -164,7 +164,7 @@
   "widget": "Revolute"
  },
  {
-  "widget": "OK"
+  "widget": "Done"
  },
  {
   "call": "ui.resize",
