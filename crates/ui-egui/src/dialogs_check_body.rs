@@ -335,7 +335,7 @@ fn begin(app: &SolveApp, of: &[Sel], text: &str, tiny: f64) -> Report {
     let model = app.session.model.state();
     let shared = Arc::new(Shared::default());
     let progress = Arc::new(Progress::default());
-    let copy = crate::control_job::copy_session_for_read(&app.session, COMMAND);
+    let copy = crate::control_job::copy_session_for_read(&app.session, COMMAND, &serde_json::Value::Null);
     let page = off_thread(app, copy, &names, tiny, &shared, &progress);
     Report {
         of: of.to_vec(),

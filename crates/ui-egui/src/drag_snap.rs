@@ -58,9 +58,9 @@ impl Snap {
 }
 
 /// Snap distances, in screen pixels.
-const POINT_PX: f64 = 8.0;
+pub(crate) const POINT_PX: f64 = 8.0;
 const CURVE_PX: f64 = 6.0;
-const ALIGN_PX: f64 = 6.0;
+pub(crate) const ALIGN_PX: f64 = 6.0;
 /// Maximum distance from the mouse cursor for a drag snap candidate to activate.
 const CURSOR_PX: f64 = 24.0;
 

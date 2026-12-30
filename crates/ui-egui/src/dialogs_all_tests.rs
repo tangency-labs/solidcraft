@@ -1856,6 +1856,13 @@ fn scale_about_a_base_point_or_the_bodies_centre() {
     let (_, params) = apply_commands(&h.app, &d).unwrap().into_iter().next().unwrap();
     assert_eq!(params["params"]["about"]["type"], json!("vertex"), "{params}");
     assert!(params["params"].get("origin").is_none_or(serde_json::Value::is_null), "{params}");
+    // Its Base point shows that corner, and OK without a change leaves the box where it is (#44231).
+    assert!(matches!(&d.inputs[1].items[..], [Sel::Vertex { point, .. }] if near(*point, Vec3::new(10.0, 0.0, 0.0))), "{:?}", d.inputs[1].items);
+    // Its cross takes the point away: the Scale is about the box's centre.
+    let mut cleared = d;
+    cleared.inputs[1].items.clear();
+    let (_, params) = apply_commands(&h.app, &cleared).unwrap().into_iter().next().unwrap();
+    assert_eq!(params["params"]["about"], json!("centre"), "{params}");
 
     // About the design origin: the box doubles and moves away from it.
     let (h, _) = scaled(Some(Vec3::ZERO), false);
@@ -1879,6 +1886,14 @@ fn scale_about_a_base_point_or_the_bodies_centre() {
     }
     let b = bounds(&h);
     assert!(near(b.min, Vec3::new(5.0, -5.0, -10.0)) && near(b.max, Vec3::new(25.0, 15.0, 10.0)), "{b:?}");
+    let id = h.app.session.doc.features.last().unwrap().id;
+    let d = crate::dialogs::for_feature(&h.app, id, None).unwrap();
+    assert_eq!(d.inputs[1].items.len(), 1, "the face it scales about is named");
+    for (command, params) in apply_commands(&h.app, &d).unwrap() {
+        h.app.run(&command, params).unwrap();
+    }
+    let again = bounds(&h);
+    assert!(near(again.min, b.min) && near(again.max, b.max), "{again:?}");
 
     // A shaft's side face stands for the centre of its nearer round end: picked near the bottom
     // of a cylinder standing on (10,0,0), that end's centre is the base point.
@@ -1898,6 +1913,32 @@ fn scale_about_a_base_point_or_the_bodies_centre() {
     }
     let b = bounds(&h);
     assert!((b.min.z - 0.0).abs() < 1e-6 && (b.max.z - 20.0).abs() < 1e-6, "the bottom end stays: {b:?}");
+}
+
+/// In a component moved after the Scale, Base point still knows its saved corner or face: OK without
+/// a change sends the saved reference, and the field's cross takes it away (#44231).
+#[test]
+fn a_saved_base_point_is_known_in_a_moved_component() {
+    for on_face in [false, true] {
+        let mut h = Harness::new();
+        h.app.run("component.create", json!({"name": "A"})).unwrap();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [10, 0, 0], "body_name": "Cube"})).unwrap();
+        let about = if on_face { json!({"face": [15, 5, 10]}) } else { json!({"vertex": [10, 0, 0]}) };
+        h.app.run("solid.scale", json!({"bodies": ["Cube"], "factor": "2", "about": about})).unwrap();
+        let id = h.app.session.doc.features.last().unwrap().id;
+        h.app.run("component.activate", json!({"component": 0})).unwrap();
+        h.app.run("occurrence.move", json!({"occurrence": "A:1", "translate": [100, 0, 0], "move_grounded": true})).unwrap();
+        h.app.run("component.capture_position", json!({})).unwrap();
+
+        let mut d = crate::dialogs::for_feature(&h.app, id, None).unwrap();
+        assert_eq!(d.inputs[1].items.len(), 1, "on_face {on_face}");
+        let (_, params) = apply_commands(&h.app, &d).unwrap().into_iter().next().unwrap();
+        let kind = if on_face { "face" } else { "vertex" };
+        assert_eq!(params["params"]["about"]["type"], json!(kind), "{params}");
+        d.inputs[1].items.clear();
+        let (_, params) = apply_commands(&h.app, &d).unwrap().into_iter().next().unwrap();
+        assert_eq!(params["params"]["about"], json!("centre"), "on_face {on_face}: {params}");
+    }
 }
 
 /// What a Scale grows its bodies about follows the features before it: the bodies' centre and a
