@@ -1915,7 +1915,7 @@ mod tests {
         h.step(&json!({"click":{"handle":"dialog:apply"}})).unwrap();
         h.frames(2);
         assert!(waiting(&h.app));
-        assert_eq!(tx(&h.app).values[HEIGHT..], ["H", "Turn", "Gap", "Lines"]);
+        assert_eq!(tx(&h.app).values[HEIGHT..=LINE_SPACING], ["H", "Turn", "Gap", "Lines"]);
         // The text with `H` and `Turn`, then `Lines`, then `Gap`.
         for _ in 0..3 {
             h.app.run("edit.undo", json!({})).unwrap();
@@ -1925,7 +1925,7 @@ mod tests {
 
         h.step(&json!({"click":{"sketch":[-5,-5]}})).unwrap();
         h.frames(2);
-        assert_eq!(tx(&h.app).values[HEIGHT..], ["4 mm", "30 deg", "1 mm", "1.5"]);
+        assert_eq!(tx(&h.app).values[HEIGHT..=LINE_SPACING], ["4 mm", "30 deg", "1 mm", "1.5"]);
         h.step(&json!({"text":"3"})).unwrap();
         h.frames(2);
         let check = |h: &Harness| match texts(h).as_slice() {
