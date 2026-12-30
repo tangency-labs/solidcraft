@@ -540,8 +540,9 @@ pub fn move_with_edge_rounds(
                         &offset
                     }
                 };
-                surfaces
-                    .push(transformed_face_surface(k, b, face, motion)?.ok_or_else(cannot_follow)?);
+                let onto =
+                    transformed_face_surface(k, b, face, motion)?.ok_or_else(cannot_follow)?;
+                surfaces.push(onto.surface);
             }
             let mut checks = Vec::new();
             for (round, ledges) in rounds {
