@@ -6279,12 +6279,25 @@ pub fn face_at(body: &Body, p: [f64; 3]) -> Option<usize> {
 /// A point on no face, or two faces that are no pair of the analysis (the design changed so that
 /// they no longer face each other within the limits).
 pub fn pairs_at(body: &Body, analysis: &Analysis, points: &[[[f64; 3]; 2]]) -> Result<Vec<Pair>> {
-    let face_at = |p: [f64; 3]| face_at(body, p);
+    pairs_of(analysis, points, &walls_at(body, points)?)
+}
+
+/// The two faces of `body` at each pair of `points`, in the order of its points.
+///
+/// # Errors
+/// A point on no face.
+fn walls_at(body: &Body, points: &[[[f64; 3]; 2]]) -> Result<Vec<[usize; 2]>> {
+    let faces = |[a, b]: &[[f64; 3]; 2]| match (face_at(body, *a), face_at(body, *b)) {
+        (Some(fa), Some(fb)) => Ok([fa, fb]),
+        _ => Err(DocError::Invalid(format!("midsurface: no face of the body at {a:?} or {b:?}"))),
+    };
+    points.iter().map(faces).collect()
+}
+
+/// [`pairs_at`], the faces at `points` known (`walls`).
+fn pairs_of(analysis: &Analysis, points: &[[[f64; 3]; 2]], walls: &[[usize; 2]]) -> Result<Vec<Pair>> {
     let mut out: Vec<Pair> = Vec::new();
-    for [a, b] in points {
-        let (Some(fa), Some(fb)) = (face_at(*a), face_at(*b)) else {
-            return Err(DocError::Invalid(format!("midsurface: no face of the body at {a:?} or {b:?}")));
-        };
+    for ([a, b], &[fa, fb]) in points.iter().zip(walls) {
         let found = analysis.pairs.iter().find(|p| p.faces.contains(&fa) && p.faces.contains(&fb) && fa != fb);
         let Some(found) = found else {
             return Err(DocError::Invalid(format!(
@@ -6849,10 +6862,22 @@ pub struct Built {
 /// As [`analyze`], [`pairs_at`], [`sheets_with`] and [`surface_bodies`]; [`DocError::Invalid`] when there
 /// is no sheet to build ([`something_built`]).
 pub fn build_at(body: &Body, opts: &Options, points: &[[[f64; 3]; 2]], build: &Build, sew: bool, one_way: bool, bridge: bool) -> Result<Built> {
-    build_from(body, opts, &analyze_with(body, opts, bridge)?, points, build, sew, one_way)
+    Ok(build_from(body, opts, &analyze_with(body, opts, bridge)?, points, build, sew, one_way)?.0)
 }
 
-/// [`build_at`], from the `analysis` of `body` with `opts` that is already at hand.
+/// What the sheets of a [`Built`] were made of.
+#[derive(Clone)]
+pub struct Made {
+    /// The two faces of the solid at each pair asked for, in the order of its points.
+    asked: Vec<[usize; 2]>,
+    /// The patches the bodies were sewn from, or one for each body.
+    patches: Vec<Patch>,
+    /// The two faces each sheet is halfway between, by the sheet's number ([`Patch::sheet`]).
+    walls: Vec<[usize; 2]>,
+}
+
+/// [`build_at`], from the `analysis` of `body` with `opts` that is already at hand, and what the sheets
+/// were made of.
 ///
 /// # Errors
 /// As [`build_at`].
@@ -6864,34 +6889,36 @@ pub fn build_from(
     build: &Build,
     sew: bool,
     one_way: bool,
-) -> Result<Built> {
-    let made = |analysis: &Analysis| -> Result<(Built, Vec<Patch>)> {
-        let chosen = pairs_at(body, analysis, points)?;
+) -> Result<(Built, Made)> {
+    let asked = walls_at(body, points)?;
+    let made = |analysis: &Analysis| -> Result<(Built, Made)> {
+        let chosen = pairs_of(analysis, points, &asked)?;
         let (sheets, bodies) = sheets_and_bodies(body, &chosen, build, sew, one_way)?;
         let notes = report_chosen(analysis, &chosen, &sheets);
         something_built(&sheets, &notes)?;
         let (bodies, patches) = bodies?;
-        Ok((Built { bodies, notes, numbers: None }, patches))
+        let walls = sheets.iter().map(|s| s.faces).collect();
+        Ok((Built { bodies, notes, numbers: None }, Made { asked: asked.clone(), patches, walls }))
     };
     let fillets: Vec<usize> = analysis.leftovers.iter().filter(|l| matches!(l.reason, Reason::RootFillet { .. })).map(|l| l.face).collect();
     if fillets.is_empty() {
-        return Ok(made(analysis)?.0);
+        return made(analysis);
     }
     // The kernel's check of the sewn sheets is what refuses such a joint. An evaluation leaves it to
     // the end of the feature, past the choice made here, so it runs with the sewing.
-    let (built, patches) = match solidcraft_kernel::validating(solidcraft_kernel::Validation::EachStep, || made(analysis)).0 {
+    let (built, sheets) = match solidcraft_kernel::validating(solidcraft_kernel::Validation::EachStep, || made(analysis)).0 {
         Ok(made) => made,
         Err(e @ DocError::Kernel(KernelError::Stopped(_))) => return Err(e),
         Err(_) => {
-            let (mut built, patches) = made(&analyze_with(body, opts, false)?)?;
+            let (mut built, sheets) = made(&analyze_with(body, opts, false)?)?;
             built.notes.push(format!(
                 "{} root fillet faces {fillets:?} were not bridged: the sheets extended to the sharp corners could not be joined",
                 fillets.len()
             ));
-            (built, patches)
+            (built, sheets)
         }
     };
-    by_wall(built, &patches)
+    Ok((by_wall(built, &sheets.patches)?, sheets))
 }
 
 /// One sheet's patch of a surface body, before it is sewn.
@@ -7045,6 +7072,11 @@ impl SheetSide {
         }
     }
 
+    /// Whether it names a face.
+    fn is_said(self) -> bool {
+        matches!(self, SheetSide::First | SheetSide::Second)
+    }
+
     fn other(self) -> SheetSide {
         match self {
             SheetSide::First => SheetSide::Second,
@@ -7064,8 +7096,8 @@ pub(crate) fn read_sides<'de, D: serde::Deserializer<'de>>(d: D) -> std::result:
     })
 }
 
-/// A face of a sheet body: a point inside it, and the wall it is halfway through (its place in the
-/// list asked with) with the wall's face it faces, where one is.
+/// A face of a sheet body: a point inside it, and the pair it was made for (its place among those asked
+/// for) with the face of the pair it faces, where the kernel tells.
 struct SheetFace {
     at: Vec3,
     of: Option<(usize, SheetSide)>,
@@ -7082,83 +7114,108 @@ fn known<T>(answer: std::result::Result<Option<T>, KernelError>) -> Result<Optio
     }
 }
 
-/// What each face of `sheet` is of, in its face order: the wall of `walls` (two faces of `solid` each)
-/// whose faces lie on either side of a point of it, the nearest such, and which of the two it faces.
-/// `None` where the kernel names no point or normal of the face.
-///
-/// # Errors
-/// Stopped work.
-fn sheet_faces(solid: &Body, walls: &[Option<[usize; 2]>], sheet: &Body) -> Result<Vec<Option<SheetFace>>> {
-    let boxes = solid.face_boxes().unwrap_or_default();
-    (0..sheet.face_count())
-        .map(|f| {
-            let Some(at) = known(sheet.point_inside_face(f).map(Some))? else { return Ok(None) };
-            let Some(normal) = known(sheet.face_normal_at(f, at))? else { return Ok(None) };
-            // No face is nearer than its box: a wall farther off than the one found is not measured.
-            let no_nearer = |face: usize| boxes.get(face).map_or(0.0, |b| b.distance_to(at));
-            let mut nearest: Option<(f64, usize, SheetSide)> = None;
-            for (k, wall) in walls.iter().enumerate() {
-                let Some([a, b]) = *wall else { continue };
-                if nearest.is_some_and(|(gap, ..)| no_nearer(a) + no_nearer(b) >= gap) {
-                    continue;
-                }
-                let to = |face: usize| known(solid.closest_to_point(&[face], &[], array(at)));
-                let (Some(a), Some(b)) = (to(a)?, to(b)?) else { continue };
-                let gap = a.distance + b.distance;
-                let ahead = |p: [f64; 3]| distance_along(p, array(at), array(normal));
-                let side = match (ahead(a.to), ahead(b.to)) {
-                    (a, b) if a > 0.0 && b < 0.0 => SheetSide::First,
-                    (a, b) if a < 0.0 && b > 0.0 => SheetSide::Second,
-                    _ => continue,
-                };
-                if nearest.is_none_or(|(least, ..)| gap < least) {
-                    nearest = Some((gap, k, side));
-                }
-            }
-            Ok(Some(SheetFace { at, of: nearest.map(|(_, k, side)| (k, side)) }))
-        })
-        .collect()
-}
+impl Made {
+    /// What each face of the body at `place` in `bodies`, the bodies built, is of. `None` where its sheets
+    /// can't be told apart ([`sewn_sheets`]).
+    ///
+    /// # Errors
+    /// Stopped work.
+    fn faces(&self, solid: &Body, bodies: &[Body], place: usize) -> Result<Option<Vec<SheetFace>>> {
+        let Some(body) = bodies.get(place) else { return Ok(None) };
+        let patches = if bodies.len() == 1 { Some(self.patches.as_slice()) } else { self.patches.get(place..=place) };
+        let Some(sheets) = sewn_sheets(body, patches.unwrap_or_default())? else { return Ok(None) };
+        let mut faces = Vec::with_capacity(sheets.len());
+        for (f, sheet) in sheets.into_iter().enumerate() {
+            let same = |pair: &[usize; 2]| self.walls.get(sheet.sheet).is_some_and(|wall| pair == wall || *pair == [wall[1], wall[0]]);
+            let of = match self.asked.iter().position(same) {
+                Some(pair) => side_faced(solid, self.asked.get(pair), body, f, sheet.at)?.map(|side| (pair, side)),
+                None => None,
+            };
+            faces.push(SheetFace { at: sheet.at, of });
+        }
+        Ok(Some(faces))
+    }
 
-/// The two faces of `body` at each pair of `points`, `None` where one is on none.
-fn walls_at(body: &Body, points: &[[[f64; 3]; 2]]) -> Vec<Option<[usize; 2]>> {
-    points.iter().map(|[a, b]| Some([face_at(body, *a)?, face_at(body, *b)?])).collect()
-}
-
-/// Which face of its pair the sheet of each pair of `points` faces in `sheets`, a Midsurface of `solid`:
-/// what a design saves. [`SheetSide::Unknown`] for a pair with no sheet, or whose pieces face apart.
-///
-/// # Errors
-/// Stopped work.
-pub fn sides_shown(solid: &Body, points: &[[[f64; 3]; 2]], sheets: &[Body]) -> Result<Vec<SheetSide>> {
-    let walls = walls_at(solid, points);
-    let mut sides: Vec<Option<SheetSide>> = vec![None; points.len()];
-    for sheet in sheets {
-        for (wall, side) in sheet_faces(solid, &walls, sheet)?.into_iter().flatten().filter_map(|face| face.of) {
-            if let Some(slot) = sides.get_mut(wall) {
-                *slot = Some(if slot.is_none_or(|had| had == side) { side } else { SheetSide::Unknown });
+    /// Which face of its pair each sheet of `bodies`, the bodies built, faces, for each pair asked for:
+    /// what a design saves. [`SheetSide::Unknown`] for a pair with no sheet, or whose pieces face apart.
+    ///
+    /// # Errors
+    /// Stopped work.
+    fn sides(&self, solid: &Body, bodies: &[Body]) -> Result<Vec<SheetSide>> {
+        let mut sides: Vec<Option<SheetSide>> = vec![None; self.asked.len()];
+        for place in 0..bodies.len() {
+            for (pair, side) in self.faces(solid, bodies, place)?.into_iter().flatten().filter_map(|face| face.of) {
+                if let Some(slot) = sides.get_mut(pair) {
+                    *slot = Some(if slot.is_none_or(|had| had == side) { side } else { SheetSide::Unknown });
+                }
             }
         }
+        Ok(sides.into_iter().map(|side| side.unwrap_or(SheetSide::Unknown)).collect())
     }
-    Ok(sides.into_iter().map(|side| side.unwrap_or(SheetSide::Unknown)).collect())
+}
+
+/// Which face of the pair `wall` of `solid` face `f` of `sheet` faces at its point `at`: the two lie on
+/// either side of it.
+///
+/// # Errors
+/// Stopped work.
+fn side_faced(solid: &Body, wall: Option<&[usize; 2]>, sheet: &Body, f: usize, at: Vec3) -> Result<Option<SheetSide>> {
+    let (Some(&[first, second]), Some(normal)) = (wall, known(sheet.face_normal_at(f, at))?) else { return Ok(None) };
+    let ahead = |face: usize| {
+        let nearest = known(solid.closest_to_point(&[face], &[], array(at)))?;
+        Ok::<_, DocError>(nearest.map(|nearest| distance_along(nearest.to, array(at), array(normal))))
+    };
+    Ok(match (ahead(first)?, ahead(second)?) {
+        (Some(first), Some(second)) if first > 0.0 && second < 0.0 => Some(SheetSide::First),
+        (Some(first), Some(second)) if first < 0.0 && second > 0.0 => Some(SheetSide::Second),
+        _ => None,
+    })
 }
 
 /// `sides` of the pairs of `points` on `body`, for the pairs of `now`: a pair of the same two faces has
 /// the same side, whichever of the two comes first. [`SheetSide::Unknown`] for any other pair.
 #[must_use]
 pub fn sides_of_same_walls(body: &Body, points: &[[[f64; 3]; 2]], sides: &[SheetSide], now: &[[[f64; 3]; 2]]) -> Vec<SheetSide> {
-    let had: HashMap<[usize; 2], SheetSide> = walls_at(body, points).into_iter().zip(sides).filter_map(|(wall, side)| Some((wall?, *side))).collect();
-    walls_at(body, now)
-        .into_iter()
-        .map(|wall| {
-            let Some([a, b]) = wall else { return SheetSide::Unknown };
+    let faces = |[a, b]: &[[f64; 3]; 2]| Some([face_at(body, *a)?, face_at(body, *b)?]);
+    let had: HashMap<[usize; 2], SheetSide> = points.iter().zip(sides).filter_map(|(pair, side)| Some((faces(pair)?, *side))).collect();
+    now.iter()
+        .map(|pair| {
+            let Some([a, b]) = faces(pair) else { return SheetSide::Unknown };
             let same = had.get(&[a, b]).copied().or_else(|| had.get(&[b, a]).map(|side| side.other()));
             same.unwrap_or(SheetSide::Unknown)
         })
         .collect()
 }
 
-/// `built`, the sheets of the pairs `points` of `solid`, facing as the design saved them (`sides`, one a
+/// The sides a Midsurface of `body` saves, built as [`build_from`] builds it: those `kept`, one a pair or none,
+/// and for a pair with none the side its sheet faces beside them. A side kept that the sheets joined to it
+/// overrule is kept all the same: it holds again once they are apart.
+///
+/// # Errors
+/// As [`build_from`].
+#[allow(clippy::too_many_arguments)]
+pub fn sides_to_save(
+    body: &Body,
+    opts: &Options,
+    analysis: &Analysis,
+    points: &[[[f64; 3]; 2]],
+    build: &Build,
+    sew: bool,
+    one_way: bool,
+    kept: &[SheetSide],
+) -> Result<Vec<SheetSide>> {
+    let (mut built, made) = build_from(body, opts, analysis, points, build, sew, one_way)?;
+    if !kept.is_empty() {
+        built = facing_as_saved(body, kept, built, &made)?;
+    }
+    let mut sides = made.sides(body, &built.bodies)?;
+    for (side, kept) in sides.iter_mut().zip(kept).filter(|(_, kept)| kept.is_said()) {
+        *side = *kept;
+    }
+    Ok(sides)
+}
+
+/// `built`, the sheets of `solid` made as `made` says, facing as the design saved them (`sides`, one a
 /// pair). Sheets joined two to an edge face one way and are turned together, the way most of them were
 /// saved, or the first of them where as many were saved each way. A sheet nothing was saved of goes with
 /// those it is joined to. The faces of a closed body face out of it, so it stays as it is. Sheets that
@@ -7166,9 +7223,9 @@ pub fn sides_of_same_walls(body: &Body, points: &[[[f64; 3]; 2]], sides: &[Sheet
 ///
 /// # Errors
 /// Stopped work.
-pub fn facing_as_saved(solid: &Body, points: &[[[f64; 3]; 2]], sides: &[SheetSide], mut built: Built) -> Result<Built> {
-    if sides.len() != points.len() {
-        let (pairs, said) = (points.len(), sides.len());
+pub fn facing_as_saved(solid: &Body, sides: &[SheetSide], mut built: Built, made: &Made) -> Result<Built> {
+    if sides.len() != made.asked.len() {
+        let (pairs, said) = (made.asked.len(), sides.len());
         built
             .notes
             .push(format!("the sides saved for its sheets do not fit its pairs of faces ({said} for {pairs}): check which way the sheets face"));
@@ -7178,31 +7235,40 @@ pub fn facing_as_saved(solid: &Body, points: &[[[f64; 3]; 2]], sides: &[SheetSid
     if unread > 0 {
         built.notes.push(format!("the side saved for {unread} of its {} sheets could not be read: check which way they face", sides.len()));
     }
-    let walls = walls_at(solid, points);
     let mut against: Vec<[usize; 2]> = Vec::new();
+    let mut unturned = false;
     for place in 0..built.bodies.len() {
         let Some(body) = built.bodies.get(place).filter(|b| b.is_surface()) else { continue };
-        let faces = sheet_faces(solid, &walls, body)?;
+        let Some(faces) = made.faces(solid, &built.bodies, place)? else {
+            unturned |= sides.iter().any(|side| side.is_said());
+            continue;
+        };
         // Whether face `f` faces the other way than saved, and the pair it is of.
         let over = |f: &usize| {
-            let (wall, side) = faces.get(*f)?.as_ref()?.of?;
-            let saved = sides.get(wall).filter(|saved| matches!(saved, SheetSide::First | SheetSide::Second))?;
-            Some((wall, *saved != side))
+            let (pair, side) = faces.get(*f)?.of?;
+            let saved = sides.get(pair).filter(|saved| saved.is_said())?;
+            Some((pair, *saved != side))
         };
         let mut turn: Vec<Vec3> = Vec::new();
+        let mut overruled: Vec<[usize; 2]> = Vec::new();
         for group in facing_together(body) {
             let said: Vec<(usize, bool)> = group.iter().filter_map(over).collect();
             let others = said.iter().filter(|(_, over)| *over).count();
-            let first = said.iter().min_by_key(|(wall, _)| *wall).is_some_and(|(_, over)| *over);
+            let first = said.iter().min_by_key(|(pair, _)| *pair).is_some_and(|(_, over)| *over);
             let turning = 2 * others > said.len() || (2 * others == said.len() && first);
-            against.extend(said.iter().filter(|(_, over)| *over != turning).filter_map(|(wall, _)| *walls.get(*wall)?));
+            overruled.extend(said.iter().filter(|(_, over)| *over != turning).filter_map(|(pair, _)| made.asked.get(*pair)));
             if turning {
-                turn.extend(group.iter().filter_map(|f| Some(faces.get(*f)?.as_ref()?.at)));
+                turn.extend(group.iter().filter_map(|f| faces.get(*f)).map(|face| face.at));
             }
         }
-        if !turn.is_empty() {
-            built = turned_at(built, place, &turn)?;
+        if !turn.is_empty() && !turn_at(&mut built, place, &turn)? {
+            unturned = true;
+            continue;
         }
+        against.extend(overruled);
+    }
+    if unturned {
+        built.notes.push("its sheets could not all be turned to the sides saved: check which way they face".into());
     }
     if !against.is_empty() {
         against.sort_unstable();
@@ -7212,40 +7278,35 @@ pub fn facing_as_saved(solid: &Body, points: &[[[f64; 3]; 2]], sides: &[SheetSid
     Ok(built)
 }
 
-/// `built` with the faces of its body at `place` turned over that hold the points `turn`. Every face keeps
-/// its number: later steps keep a sheet by it. Where the kernel can't turn them the body stays, with a note.
+/// Turn over the faces of the body of `built` at `place` that hold the points `turn`. Every face keeps its
+/// number: later steps keep a sheet by it. False, and the body stays, where the kernel can't turn them or
+/// one can't be found again.
 ///
 /// # Errors
 /// Stopped work.
-fn turned_at(mut built: Built, place: usize, turn: &[Vec3]) -> Result<Built> {
-    let Some(body) = built.bodies.get(place) else { return Ok(built) };
-    let faces = body.face_count();
-    let mut made = known(reverse_faces(body, turn).map(Some))?;
+fn turn_at(built: &mut Built, place: usize, turn: &[Vec3]) -> Result<bool> {
+    let alone = built.bodies.len() == 1;
+    let most = built.bodies.iter().map(Body::face_count).max().unwrap_or(0);
+    let Some(body) = built.bodies.get_mut(place) else { return Ok(false) };
+    let Some(turned) = known(reverse_faces(body, turn).map(Some))? else { return Ok(false) };
     // The place in `body` of each face of the turned one: the kernel may list them in another order.
-    let mut places: Vec<usize> = Vec::with_capacity(faces);
-    if let Some(turned) = &made {
-        for f in 0..turned.face_count() {
-            let at = known(turned.point_inside_face(f).map(Some))?;
-            places.extend(at.and_then(|at| face_at(body, array(at))));
-        }
+    let mut places: Vec<usize> = Vec::with_capacity(turned.face_count());
+    for f in 0..turned.face_count() {
+        let at = known(turned.point_inside_face(f).map(Some))?;
+        places.extend(at.and_then(|at| face_at(body, array(at))));
     }
     let mut once = places.clone();
     once.sort_unstable();
-    if !once.into_iter().eq(0..faces) {
-        made = None;
-    }
-    let (Some(turned), Some(slot)) = (made, built.bodies.get_mut(place)) else {
-        built.notes.push("its sheets could not be turned to the sides saved: check which way they face".into());
-        return Ok(built);
-    };
-    *slot = turned;
-    // The turned body's history is of the sheets alone, so its faces are numbered here, as they were. The
-    // bodies share one list: the sewn body's, or for each sheet of its own its faces by place.
-    let most = built.bodies.iter().map(Body::face_count).max().unwrap_or(0);
-    let had = built.numbers.take().unwrap_or_else(|| (0..most).collect());
     let moved = places.iter().enumerate().any(|(f, was)| f != *was);
+    // Several bodies share one list of numbers, each its faces by place.
+    if !once.into_iter().eq(0..body.face_count()) || (moved && !alone) {
+        return Ok(false);
+    }
+    *body = turned;
+    // The turned body's history is of the sheets alone, so its faces are numbered here, as they were.
+    let had = built.numbers.take().unwrap_or_else(|| (0..most).collect());
     built.numbers = Some(if moved { places.iter().filter_map(|was| had.get(*was).copied()).collect() } else { had });
-    Ok(built)
+    Ok(true)
 }
 
 /// The planar patches of the flat or curved `sheet`, its straight outline through `corners`: one,

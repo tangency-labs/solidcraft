@@ -1257,14 +1257,10 @@ fn midsurface(s: &mut Session, p: &Value) -> Result<Value> {
     let build = mid::Build { carry_holes, suppress_holes_below: below };
     // The sides the sheets face as they are built today, saved for every rebuild after. A build
     // that fails says why as the feature is made, below.
-    let sides = mid::build_from(&input.body, &opts, &analysis, &points, &build, stitch, faces_one_way).and_then(|built| {
-        let old = s.redefining.and_then(|id| s.doc.feature(id));
-        let kept = old.map(|old| kept_sides(old, &s.model.state(), &input.name, &points)).unwrap_or_default();
-        let built = if kept.is_empty() { built } else { mid::facing_as_saved(&input.body, &points, &kept, built)? };
-        mid::sides_shown(&input.body, &points, &built.bodies)
-    });
-    let sheet_sides = match sides {
-        Err(e @ solidcraft_doc::DocError::Kernel(solidcraft_kernel::KernelError::Stopped(_))) => return Err(bad(cmd, e.to_string())),
+    let old = s.redefining.and_then(|id| s.doc.feature(id));
+    let kept = old.map(|old| kept_sides(old, &s.model.state(), &input.name, &points)).unwrap_or_default();
+    let sheet_sides = match mid::sides_to_save(&input.body, &opts, &analysis, &points, &build, stitch, faces_one_way, &kept) {
+        Err(e @ solidcraft_doc::DocError::Kernel(solidcraft_kernel::KernelError::Stopped(_))) => return Err(e.into()),
         sides => sides.unwrap_or_default(),
     };
     let kind = FeatureKind::SurfaceMidsurface {

@@ -302,6 +302,28 @@ fn midsurface_asked(vals: &BTreeMap<String, Value>, kind: &FeatureKind) -> Resul
 
 type MidsurfaceAsked = (crate::midsurface::Options, crate::midsurface::Build, Vec<[[f64; 3]; 2]>);
 
+/// The sides the Midsurface `f` saves, built on the state `before` it: those `kept`, one a pair or none, and
+/// for the other pairs the side their sheets face ([`crate::midsurface::sides_to_save`]).
+///
+/// # Errors
+/// As the feature's evaluation.
+pub fn midsurface_sides(
+    doc: &Document,
+    before: &ModelState,
+    f: &Feature,
+    kept: &[crate::midsurface::SheetSide],
+) -> Result<Vec<crate::midsurface::SheetSide>> {
+    let (vals, _) = doc.param_values();
+    let named = super::with_named_face_points(doc, &vals, before, f)?;
+    let kind = named.as_ref().map_or(&f.kind, |(f, _)| &f.kind);
+    let (opts, build, points) = midsurface_asked(&vals, kind)?;
+    let FeatureKind::SurfaceMidsurface { body, faces, stitch, bridge_root_fillets, faces_one_way, .. } = kind else { return Ok(Vec::new()) };
+    let i = body_at(before, body, &crate::plain(faces))?;
+    let solid = &before.bodies.get(i).ok_or_else(|| DocError::Invalid("body".into()))?.body;
+    let analysis = crate::midsurface::analyze_with(solid, &opts, *bridge_root_fillets)?;
+    crate::midsurface::sides_to_save(solid, &opts, &analysis, &points, &build, *stitch, *faces_one_way, kept)
+}
+
 pub(super) fn eval(
     doc: &Document,
     vals: &BTreeMap<String, Value>,
@@ -2023,11 +2045,13 @@ pub(super) fn eval(
             if doc.model_body_component(&mb) != f.component {
                 return Err(DocError::Invalid("Midsurface: activate the solid's component before building its midsurface".into()));
             }
-            let mut built = mid::build_at(&mb.body, &opts, &points, &build, *stitch, *faces_one_way, *bridge_root_fillets)?;
-            if !sheet_sides.is_empty() {
-                built = mid::facing_as_saved(&mb.body, &points, sheet_sides, built)?;
-            }
-            let mid::Built { bodies, notes, numbers } = built;
+            let mid::Built { bodies, notes, numbers } = if sheet_sides.is_empty() {
+                mid::build_at(&mb.body, &opts, &points, &build, *stitch, *faces_one_way, *bridge_root_fillets)?
+            } else {
+                let analysis = mid::analyze_with(&mb.body, &opts, *bridge_root_fillets)?;
+                let (built, made) = mid::build_from(&mb.body, &opts, &analysis, &points, &build, *stitch, *faces_one_way)?;
+                mid::facing_as_saved(&mb.body, sheet_sides, built, &made)?
+            };
             // The sheets are read in the solid's own frame: a placement the solid has (a body
             // offset) goes with them, as a reduced mesh's does, unless the new body has its own.
             let source_offset = doc.model_body_offset(&mb).copied();
@@ -2038,7 +2062,10 @@ pub(super) fn eval(
                     None => made,
                 };
                 let made = match &numbers {
-                    Some(n) => crate::lineage::numbered_rebuilt_as(made, f.id, &n.iter().map(|k| format!("face:{k}")).collect::<Vec<_>>()),
+                    Some(n) => {
+                        let roles: Vec<String> = n.iter().take(made.face_count()).map(|k| format!("face:{k}")).collect();
+                        crate::lineage::numbered_rebuilt_as(made, f.id, &roles)
+                    }
                     None => Traced::step(made, &[&mb.traced()]),
                 };
                 st.bodies.push(ModelBody::traced_new(name, made, f.id));

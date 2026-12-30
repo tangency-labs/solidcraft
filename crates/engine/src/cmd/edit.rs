@@ -2460,7 +2460,7 @@ fn command_profiles(s: &mut Session, set: &Value, before: &Value, cmd: &str) -> 
 /// Fields of a stored feature left out of its definition: bookkeeping timeline.edit recomputes, and
 /// the name and suppression, which timeline.rename and timeline.suppress change.
 const NOT_EDITABLE: &[&str] =
-    &["id", "type", "name", "suppressed", "param_names", "edge_refs", "edge_names", "face_names", "sheet_walls", "added_by_open"];
+    &["id", "type", "name", "suppressed", "param_names", "edge_refs", "edge_names", "face_names", "sheet_walls", "sheet_sides", "added_by_open"];
 
 /// A construction reference given in part (`{"name": "B"}`, from `axis.name`) takes the `type` of
 /// the stored one at the same place, so [`resolve_feature_names`] reads its name (#28953).
@@ -3810,16 +3810,27 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
     }
-    // The sides a Midsurface's sheets face are saved one a pair: other pairs given alone take theirs along.
-    if let (FeatureKind::SurfaceMidsurface { faces: was, .. }, FeatureKind::SurfaceMidsurface { body: Some(body), faces, sheet_sides, .. }) =
-        (&f.kind, &mut nf.kind)
-        && !sheet_sides.is_empty()
-        && was != faces
-        && set.get("sheet_sides").is_none()
+    if matches!(f.kind, FeatureKind::SurfaceMidsurface { .. }) && set.get("sheet_sides").is_some() {
+        return Err(bad(cmd, "`sheet_sides` can't be set: a Midsurface saves the side each sheet faces as it is made"));
+    }
+    // A Midsurface saves the side of each sheet, one a pair: an edit that gives other pairs, or another
+    // solid, keeps the sides of those that stay and saves the others' as they build. One that fails has
+    // none to save, and says why when it is built below.
+    if let (
+        FeatureKind::SurfaceMidsurface { body: was_on, faces: was, sheet_sides: saved, .. },
+        FeatureKind::SurfaceMidsurface { body: on, faces, .. },
+    ) = (&f.kind, &nf.kind)
+        && !saved.is_empty()
+        && (was, was_on) != (faces, on)
     {
         s.flush_deferred_edits();
+        let before = s.model.state_before(id);
         let points: Vec<[[f64; 3]; 2]> = faces.as_chunks::<2>().0.iter().map(|[a, b]| [a, b].map(|at| [at.0.x, at.0.y, at.0.z])).collect();
-        *sheet_sides = super::surface::kept_sides(&f, &s.model.state_before(id), body, &points);
+        let kept = on.as_ref().map(|on| super::surface::kept_sides(&f, &before, on, &points)).unwrap_or_default();
+        let sides = solidcraft_doc::midsurface_sides(&s.doc, &before, &nf, &kept).unwrap_or_default();
+        if let FeatureKind::SurfaceMidsurface { sheet_sides, .. } = &mut nf.kind {
+            *sheet_sides = sides;
+        }
     }
     if set.get("param_names").is_none() {
         // Allocate before replacing the feature so even a name removed in this edit is still taken.
