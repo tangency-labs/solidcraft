@@ -507,7 +507,8 @@ pub(crate) struct AssistantStop {
 
 /// `assistant.reset {document?, agent?}` (#24085): stop any running turn, clear the tab's
 /// conversation to a fresh zero-context session (leaving the person's unsent composer text and
-/// the design geometry untouched), and optionally switch the tab's agent profile.
+/// the design geometry untouched, except for a script or batch stopped halfway), and optionally
+/// switch the tab's agent profile.
 #[derive(Deserialize)]
 pub(crate) struct AssistantReset {
     pub document: Option<IdOrName>,

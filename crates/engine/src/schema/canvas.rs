@@ -1,6 +1,6 @@
 //! Contracts and result types for the commands in `cmd/sketch_canvas.rs`: `canvas.insert`,
 //! `canvas.decal`, `canvas.edit`, `canvas.calibrate`, `canvas.straighten`, `canvas.delete` and
-//! `canvas.frame_sketch`, and for `canvas.to_sketch` in `cmd/canvas_sketch.rs`.
+//! `canvas.frame_sketch`, `canvas.check_dimensions`, and for `canvas.to_sketch` in `cmd/canvas_sketch.rs`.
 //!
 //! The handlers read their parameters from the raw JSON, so each key here reads as its handler
 //! reads it and fails with the handler's message. Whether an image can be read, a canvas exists
@@ -229,6 +229,45 @@ pub struct CanvasFrameSketchParams {
     /// frame`.
     #[serde(default)]
     pub name: Option<String>,
+}
+
+/// A length the reviewer read between two traced lines. No length is inferred from pixels.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TracedLength {
+    /// Sketch line ids in station order.
+    pub from: String,
+    pub to: String,
+    /// Position of the value in the upright source image, from the top left, before canvas flips.
+    pub pixel: [u32; 2],
+    /// Positive length in millimetres.
+    pub mm: f64,
+    /// Must be true for each reading, including the overall length.
+    pub confirmed: bool,
+}
+
+/// Compare consecutive readings with the overall reading on the same image.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TracedDimensions {
+    /// Numeric id returned by canvas.insert.
+    pub canvas: u64,
+    /// Id of the model sketch on the canvas plane.
+    pub sketch: u64,
+    /// Two to 256 readings, with each starting on the preceding one's end line.
+    pub chain: Vec<TracedLength>,
+    /// From the first line to the last.
+    pub overall: TracedLength,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct DimensionCheck {
+    /// The original readings and sources, ready to check again.
+    pub readings: TracedDimensions,
+    pub sum_mm: f64,
+    /// Only present when the sum disagrees with the overall length.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mismatch: Option<String>,
 }
 
 /// Scale a canvas so that two points on it are a known distance apart: the image is scaled about
