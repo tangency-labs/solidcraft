@@ -27864,21 +27864,23 @@ fn a_foot_not_clicked_takes_nothing_off_the_one_clicked_w516() {
     }
 }
 
-/// The bracket of W516 with 3 mm of plate before the foot at x 80 to 120, both feet clicked: the one with room keeps its 500 mm3, and
-/// the other is no foot left bare without a word. A leg on the plate is at most 3 there: from 4.5 x 40 = 180 mm3 (both legs 3, less
-/// the 2 % a toe stays off an edge) to 7.5 x 40 = 300 mm3 (the leg on the wall whole), and its size is told.
+/// The bracket of W516 with 3 mm of plate before the foot at x 80 to 120: that foot clicked, with the other or alone, has a bead too.
+/// One weld has one size, the largest that fits the feet clicked: both legs 3 at most (2 % less keeps a toe off the plate's edge), so
+/// 4.5 x 40 = 180 mm3 on each, down to 180 x 0.96, and the size is told.
 #[test]
-fn both_feet_clicked_are_welded_where_one_has_little_plate() {
+fn a_foot_clicked_with_little_plate_before_it_is_welded_smaller() {
     let bracket = block_less([0.0; 3], [120.0, 8.0, 50.0], [40.0, -1.0, -1.0], [80.0, 9.0, 20.0]);
     let plate = block_less([-40.0, -60.0, -10.0], [160.0, 60.0, 0.0], [75.0, -61.0, -11.0], [125.0, -3.0, 1.0]);
-    let line = [20.0, 100.0].map(|x| face_pick_at(&bracket, "bracket", [x, 0.0, 40.0])).to_vec();
-    let s = saved("fillet", &[("z", 5.0)], vec![("line", line)], |s| (s.face, s.size_by_leg) = ("flat".into(), true));
-    let got = build_weld(&s, &[("plate", &plate), ("bracket", &bracket)]).unwrap_or_else(|e| panic!("{e}"));
-    let (volume, along) = (volume_of(&got.bodies), reach_along(&got.bodies, 0));
-    assert!(along[0].abs() < 1e-6 && (along[1] - 120.0).abs() < 1e-6, "{along:?}: {:?}", got.notices);
-    assert!((500.0 + 180.0 * 0.96..=800.0 + 1e-3).contains(&volume), "{volume}: {:?}", got.notices);
-    let smaller = |n: &WeldNotice| matches!(n, WeldNotice::SizeReduced { .. } | WeldNotice::LegCapped { .. });
-    assert!(got.notices.iter().any(smaller), "{:?}", got.notices);
+    for (at, from, feet) in [(&[20.0, 100.0][..], 0.0, 2.0), (&[100.0][..], 80.0, 1.0)] {
+        let line = at.iter().map(|&x| face_pick_at(&bracket, "bracket", [x, 0.0, 40.0])).collect();
+        let s = saved("fillet", &[("z", 5.0)], vec![("line", line)], |s| (s.face, s.size_by_leg) = ("flat".into(), true));
+        let got = build_weld(&s, &[("plate", &plate), ("bracket", &bracket)]).unwrap_or_else(|e| panic!("{at:?}: {e}"));
+        let (volume, along) = (volume_of(&got.bodies), reach_along(&got.bodies, 0));
+        assert!((along[0] - from).abs() < 1e-6 && (along[1] - 120.0).abs() < 1e-6, "{at:?}: {along:?}, {:?}", got.notices);
+        assert!((feet * 180.0 * 0.96..=feet * 180.0 + 1e-3).contains(&volume), "{at:?}: {volume}, {:?}", got.notices);
+        let smaller = |n: &WeldNotice| matches!(n, WeldNotice::SizeReduced { .. } | WeldNotice::LegCapped { .. });
+        assert!(got.notices.iter().any(smaller), "{at:?}: {:?}", got.notices);
+    }
 }
 
 /// W557: the same bracket, legs 3, convex 1 mm as by default, 1.5 mm of plate before the foot not clicked. A crown on

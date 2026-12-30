@@ -21,7 +21,7 @@ use std::collections::BTreeSet;
 use solidcraft_kernel::bead::JointRead;
 use solidcraft_kernel::{Body, EdgeCurveKind, PointClass, affine};
 
-use super::edge_stack::{not_picked, not_picked_long, tells_not_picked};
+use super::edge_stack::{not_picked, not_picked_long};
 use super::meant::covered;
 use super::{
     BuiltWeld, GAP_SLACK, NEIGHBOUR_REACH, NO_BEAD_ON, Picked, Result, TOUCH, WeldBuildRefusal, WeldNotice, apart_legs, arr, bends, bends_for_face,
@@ -214,36 +214,25 @@ pub(super) fn freed(s: &WeldSettings, parts: &[(&str, &Body)], laid: Result<(Bui
     let said = laid.as_ref().map_or(usize::MAX, |(built, _)| remarks(&built.notices));
     // (across a gap a foot clicked may be missing in it)
     let short = !on_whole_joint(s) && laid.is_ok() && missed(s, parts);
-    // (or the bead was made on the foot it fits alone, and nothing says that the joint goes on; the other, clicked too, gets what fits there)
-    let bare = said == 0 && laid.as_ref().is_ok_and(|(built, _)| foot_untold(s, parts, built));
-    if on_whole_joint(s) || (said == 0 && !short && !bare) {
+    if on_whole_joint(s) || (said == 0 && !short) {
         return laid;
     }
-    match alone(s, parts, short || bare).or_else(|| if short { lifted(s, parts) } else { None }) {
-        Some(own) if short || laid.is_err() || ((bare || remarks(&own.notices) < said) && !own.notices.iter().any(cut_down)) => Ok((own, None)),
+    match alone(s, parts, short).or_else(|| if short { lifted(s, parts) } else { None }) {
+        Some(own) if short || laid.is_err() || (remarks(&own.notices) < said && !own.notices.iter().any(cut_down)) => Ok((own, None)),
         _ => laid,
     }
 }
 
-/// Whether the fillet `s`, laid as `built`, has a bead on some feet of a joint and none on another, and says nothing of it: where an
-/// opening leaves no room for the leg before one foot, the straight bead is made on the others alone ([`super::between_openings`]).
-fn foot_untold(s: &WeldSettings, parts: &[(&str, &Body)], built: &BuiltWeld) -> bool {
-    let told = |n: &WeldNotice| tells_not_picked(n) || matches!(n, WeldNotice::Fillet(FilletNotice::StopsAtGap { .. }));
-    if on_whole_joint(s) || s.contact.is_some() || built.notices.iter().any(told) {
+/// Whether `bead`, laid along the joint `pick`, lies on some feet of its wall and not on another: an opening leaves no room for the leg
+/// before that one ([`super::between_openings`]), and nothing would say so.
+pub(super) fn leaves_a_foot(pick: &FilletPick, parts: &[(&str, &Body)], bead: &Body) -> bool {
+    let Some(named) = joint_faces(pick, parts) else { return false };
+    // (most walls have one foot: told by their own edges, before contacts are looked for)
+    if named.1[0].0 == named.1[1].0 || own_feet(&named, parts).len() < 2 {
         return false;
     }
-    let Ok(line) = picked(s, "line", parts) else { return false };
-    let behind = s.side == "other" && !s.both_sides;
-    fillet_joints(&line, parts).0.iter().any(|pick| {
-        let pick = if behind { far_pick(pick, parts) } else { Some(*pick) };
-        let Some(named) = pick.and_then(|pick| joint_faces(&pick, parts)) else { return false };
-        // (most walls have one foot: told by their own edges, before contacts are looked for)
-        if named.1[0].0 == named.1[1].0 || own_feet(&named, parts).len() < 2 {
-            return false;
-        }
-        let beaded = |foot: &Foot| foot.iter().any(|&path| covered(path, &built.bodies));
-        feet(&named, parts).iter().any(|line| line.iter().any(beaded) && !line.iter().all(beaded))
-    })
+    let beaded = |foot: &Foot| foot.iter().any(|&path| covered(path, std::slice::from_ref(bead)));
+    feet(&named, parts).iter().any(|line| line.iter().any(beaded) && !line.iter().all(beaded))
 }
 
 /// How high the edges stand over the floor of the joint `named` that its wall's side ends in at the bottom, within a fillet's reach.
@@ -483,7 +472,7 @@ pub(super) fn only_clicked(s: &WeldSettings, parts: &[(&str, &Body)], built: &mu
     let in_feet = |named: &Named| uneven(named, parts) || round::feet(named, parts).is_some();
     let off_the_floor = |pick: &FilletPick| stand_apart(pick, parts) || joint_faces(pick, parts).is_some_and(|named| in_feet(&named));
     let gapped = || built.notices.iter().any(of_the_gap) || picks.iter().any(off_the_floor);
-    if pieces.iter().map(Vec::len).sum::<usize>() < 2 && !gapped() && !foot_untold(s, parts, built) {
+    if pieces.iter().map(Vec::len).sum::<usize>() < 2 && !gapped() {
         return Ok(());
     }
     let far = s.both_sides || s.side == "other";

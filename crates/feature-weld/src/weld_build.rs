@@ -8828,9 +8828,11 @@ fn fillet_side_built(
                 if let Some(body) = quick_fillet(pick, parts, size, face, run_out) {
                     return Some((body, 1.0));
                 }
-                // (an opening at the joint's end, or beside another one under a toe: up to where the legs lie)
+                // (an opening at the joint's end, or beside another one under a toe: up to where the legs lie; not where that
+                // leaves a foot of the wall bare: smaller on all of them, and one clicked alone by itself after, W516)
                 if run_out.is_none()
                     && let Some(body) = between_openings::laid(pick, parts, size, face)
+                    && !one_foot::leaves_a_foot(pick, parts, &body)
                 {
                     return Some((body, 1.0));
                 }

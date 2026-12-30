@@ -622,10 +622,16 @@ fn clicked(parts: &[(&str, &Body)], p: &Picked) -> Option<[[f64; 3]; 2]> {
 /// at a part too far under the edge to be welded.
 pub(super) fn told(s: &WeldSettings, parts: &[(&str, &Body)], built: &mut BuiltWeld) {
     let stops = |n: &WeldNotice| matches!(n, WeldNotice::Fillet(FilletNotice::StopsAtGap { .. }));
-    if s.all_around || row_of(s, 0.0, false).is_some() || built.notices.iter().any(stops) {
+    if s.all_around || row_of(s, 0.0, false).is_some() {
         return;
     }
     let Ok(line) = picked(s, "line", parts) else { return };
+    // (each piece of the face under one edge told as a joint that stops at the slit: here they are one, W556)
+    let piece = |n: &WeldNotice| matches!(n, WeldNotice::Fillet(FilletNotice::StopsAtGap { stretches: 1, .. }));
+    let one = line.len() == 1 || picked_as_saved(s, "line", parts).is_ok_and(|saved| saved.len() == 1);
+    if built.notices.iter().any(|n| stops(n) && !(one && piece(n))) {
+        return;
+    }
     let limit = max_gap(s, None);
     let bridged = |gap: f64| gap <= TOUCH || limit.is_none_or(|limit| gap <= limit.mm + GAP_SLACK);
     for (k, p) in line.iter().enumerate() {
@@ -644,7 +650,10 @@ pub(super) fn told(s: &WeldSettings, parts: &[(&str, &Body)], built: &mut BuiltW
         let short = laid.len() < all.len();
         let runs = merged(laid);
         let slit = runs.iter().zip(runs.iter().skip(1)).any(|(a, b)| b[0] - a[1] > TOUCH);
-        if !runs.is_empty() && (short || slit) {
+        if runs.len() > 1 {
+            built.notices.retain(|n| !piece(n));
+        }
+        if !runs.is_empty() && (short || slit) && !built.notices.iter().any(stops) {
             let length = runs.iter().map(|[a, b]| b - a).sum();
             built.notices.push(WeldNotice::Fillet(FilletNotice::StopsAtGap { joint: k + 1, stretches: runs.len(), length }));
             // (its lengths are laid along one path over slits this narrow: the length it has)
