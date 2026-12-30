@@ -841,7 +841,7 @@ fn one_hole(
     let widest = [entry_r, countersink.as_ref().map_or(0.0, |c| c.diameter * 0.5), counterbore.as_ref().map_or(0.0, |c| c.diameter * 0.5)]
         .into_iter()
         .fold(0.0, f64::max);
-    let deviation = host_deviation(b, faces, entry, into, widest);
+    let deviation = host_deviation(b, faces, &sources.walls, entry, into, widest);
     let profile = Profile::of(
         b,
         faces,
@@ -1037,7 +1037,28 @@ fn countersink_at(b: &ModelBody, faces: &BodyFaces, entry: Vec3, into: Vec3, rad
 /// The angle in degrees between a hole entered at `entry` going `into` the material and the
 /// inward normal of the plane face it starts on: among the plane faces that face the hole and
 /// lie within its radius of the entry, the nearest. `None` when there is none (a curved face).
-fn host_deviation(b: &ModelBody, faces: &BodyFaces, entry: Vec3, into: Vec3, radius: f64) -> Option<f64> {
+/// The floor of the hole's own counterbore is not that face (#44744): the hole starts on the face
+/// around it, looked for as far as the counterbore's wall. The floor counts when none is there.
+fn host_deviation(b: &ModelBody, faces: &BodyFaces, walls: &OnceCell<RoundWalls>, entry: Vec3, into: Vec3, radius: f64) -> Option<f64> {
+    let floor = |p: &PlaneFace| {
+        let square = cosine(into, p.normal) <= -PARALLEL;
+        square.then(|| walls.get_or_init(|| RoundWalls::of(&b.body)).around_floor(p, entry, into)).flatten()
+    };
+    let mut near = near_planes(b, faces, entry, into, radius);
+    // A counterbore whose wall is no full circle leaves the hole starting on the floor, with the
+    // bore's own radius: the face around it is further out.
+    let out = near.iter().filter_map(|(p, _)| floor(p)).fold(radius, f64::max);
+    if out > radius + COAXIAL_MM {
+        near = near_planes(b, faces, entry, into, out);
+    }
+    let (face, _) = near.iter().find(|(p, _)| floor(p).is_none()).or(near.first())?;
+    let inward = -face.normal;
+    Some(solidcraft_kernel::angle_between_deg(arr(into), arr(inward)))
+}
+
+/// The plane faces a hole of `radius` entered at `entry` going `into` the material can start on,
+/// each with its distance from the entry, the nearest first.
+fn near_planes<'a>(b: &ModelBody, faces: &'a BodyFaces, entry: Vec3, into: Vec3, radius: f64) -> Vec<(&'a PlaneFace, f64)> {
     let reach = radius * 1.001 + 1e-6;
     let exact = |p: &PlaneFace| {
         #[cfg(test)]
@@ -1052,16 +1073,69 @@ fn host_deviation(b: &ModelBody, faces: &BodyFaces, entry: Vec3, into: Vec3, rad
     };
     // The face must be the hole's own: its plane within the radius, and the face itself (trimmed)
     // not far from the entry, so a plane that merely passes by does not count.
-    let (face, _) = faces
+    let mut out: Vec<(&PlaneFace, f64)> = faces
         .planes
         .iter()
         .filter(|p| cosine(into, p.normal) < -1e-9 && along(p.point, p.normal, entry).abs() <= reach)
         .filter(near)
         .map(|p| (p, exact(p)))
         .filter(|(_, d)| *d <= reach * 2.0)
-        .min_by(|(_, a), (_, c)| a.total_cmp(c))?;
-    let inward = -face.normal;
-    Some(solidcraft_kernel::angle_between_deg(arr(into), arr(inward)))
+        .collect();
+    out.sort_by(|(_, a), (_, c)| a.total_cmp(c));
+    out
+}
+
+/// A cylinder face of a body, with the depths along its axis its edges lie between.
+struct RoundWall {
+    origin: Vec3,
+    axis: Vec3,
+    radius: f64,
+    span: [f64; 2],
+}
+
+/// The cylinder faces of a body that share an edge with a plane face, by that plane face.
+#[derive(Default)]
+struct RoundWalls(HashMap<usize, Vec<Arc<RoundWall>>>);
+
+impl RoundWalls {
+    fn of(body: &Body) -> Self {
+        let edges = body.edge_faces_and_points();
+        let mut walls: HashMap<usize, RoundWall> = HashMap::new();
+        for face in edges.iter().flat_map(|(faces, _)| faces).map(|f| *f as usize).collect::<BTreeSet<usize>>() {
+            if let Some(FaceSurface::Cylinder { origin, axis, radius }) = solidcraft_kernel::face_surface(body, face) {
+                walls.insert(face, RoundWall { origin, axis: axis.vec(), radius, span: [f64::INFINITY, f64::NEG_INFINITY] });
+            }
+        }
+        for (faces, points) in &edges {
+            for face in faces {
+                let Some(wall) = walls.get_mut(&(*face as usize)) else { continue };
+                for p in points {
+                    let at = along(wall.origin, wall.axis, *p);
+                    wall.span = [wall.span[0].min(at), wall.span[1].max(at)];
+                }
+            }
+        }
+        let walls: HashMap<usize, Arc<RoundWall>> = walls.into_iter().map(|(face, wall)| (face, Arc::new(wall))).collect();
+        let mut out = RoundWalls::default();
+        for (faces, _) in &edges {
+            for face in faces.iter().map(|f| *f as usize).filter(|f| !walls.contains_key(f)) {
+                out.0.entry(face).or_default().extend(faces.iter().filter_map(|f| walls.get(&(*f as usize)).cloned()));
+            }
+        }
+        out
+    }
+
+    /// The radius of the wall that stands around `floor`, a plane face square to the hole entered
+    /// at `entry` going `into` the material: a cylinder on the hole's axis that shares an edge with
+    /// it and lies on the side the hole opens to. The wall of a boss with the hole in its top lies
+    /// on the other side, and so does the hole's own bore. `None` when there is none.
+    fn around_floor(&self, floor: &PlaneFace, entry: Vec3, into: Vec3) -> Option<f64> {
+        let stands = |w: &&Arc<RoundWall>| {
+            let middle = w.origin + w.axis * ((w.span[0] + w.span[1]) * 0.5);
+            cosine(w.axis, into).abs() >= PARALLEL && off_line(entry, into, w.origin) <= COAXIAL_MM && along(floor.point, into, middle) < -ON_FACE_MM
+        };
+        self.0.get(&floor.face)?.iter().filter(stands).map(|w| w.radius).reduce(f64::max)
+    }
 }
 
 // The exact distances `host_deviation` asks the kernel for, to prove its cost in tests.
@@ -1082,6 +1156,8 @@ struct Sources<'a> {
     starts: Option<&'a BoreStarts<'a>>,
     names: Option<Arc<Vec<String>>>,
     values: Option<BTreeMap<String, solidcraft_doc::expr::Value>>,
+    /// For [`host_deviation`]: read at the first plane face square to a hole.
+    walls: OnceCell<RoundWalls>,
 }
 
 /// What a hole feature keeps of the standard it was made to (#36051): the bolt a clearance hole was
@@ -1407,12 +1483,12 @@ mod backing_face_tests {
         let (mut old, mut new) = (0, 0);
         for b in &st.bodies {
             let found = body_holes(&s.doc, None, b, &[], DEFAULT_ANGLE_TOLERANCE_DEG).unwrap();
-            let faces = BodyFaces::of(&b.body);
+            let (faces, walls) = (BodyFaces::of(&b.body), OnceCell::new());
             for (entry, into, r) in probes(b, &found) {
                 calls();
                 let want = old_host_deviation(b, &faces, entry, into, r);
                 old += calls();
-                let got = host_deviation(b, &faces, entry, into, r);
+                let got = host_deviation(b, &faces, &walls, entry, into, r);
                 new += calls();
                 assert_eq!(got.map(f64::to_bits), want.map(f64::to_bits), "{} {entry:?} {into:?} {r}", b.name);
             }

@@ -769,6 +769,66 @@ fn a_hole_leaning_off_its_faces_normal_is_flagged_with_the_deviation() {
     assert!(s.execute("inspect.holes", &json!({"angle_tolerance_deg": "wide"})).is_err());
 }
 
+/// A block 20 mm thick whose face along the X axis rises 1 in 3, 18.43° off square to Y.
+fn slanted_block() -> Session {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [60, 20], [60, 60], [0, 60]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 20, "body_name": "Part"}));
+    s
+}
+
+/// The one hole of the session's part, its lean and whether it is off the normal.
+fn lean_of_the_hole(s: &mut Session) -> (f64, bool) {
+    let r = run(s, "inspect.holes", json!({}));
+    let [hole] = holes(&r).try_into().unwrap_or_else(|h: Vec<Value>| panic!("{} holes: {r}", h.len()));
+    (hole["normal_deviation_deg"].as_f64().unwrap_or_else(|| panic!("no lean: {hole}")), hole["off_normal"] == true)
+}
+
+/// A counterbore's own floor is square to the hole and can be nearer to its entry than the face
+/// the hole is in: the lean is that face's at every depth (#44744). A shallow counterbore in a
+/// slanted face has a wall that is no full circle, and the hole is told to start on the floor.
+#[test]
+fn a_counterbore_in_a_slanted_face_leans_as_the_face_does_at_every_depth() {
+    // The angle whose tangent is 1/3.
+    let slope = 18.434949;
+    // On the slope at x = 30; a counterbore Ø8 is cut all round from 1.33 mm deep on.
+    let widths = [(8.0, vec![0.5, 1.0, 1.3, 1.5, 2.0, 3.0, 6.0]), (6.0, vec![0.9, 2.0]), (10.0, vec![1.2, 2.5])];
+    for (width, depths) in widths {
+        for depth in depths {
+            let mut s = slanted_block();
+            let hole = json!({"position": [30, 10, 10], "direction": [0, 1, 0], "diameter": 4, "depth": 20,
+                "type": "counterbore", "cb_diameter": width, "cb_depth": depth});
+            run(&mut s, "solid.hole", hole);
+            let (lean, off) = lean_of_the_hole(&mut s);
+            assert!((lean - slope).abs() < 1e-3 && off, "Ø{width} x {depth}: {lean}");
+        }
+    }
+}
+
+/// What looks like a counterbore's floor and is the face the hole starts on: the top of a round
+/// boss in the hole's line, a counterbore in the block's square face, and one in a round bar,
+/// whose floor is the only plane face there.
+#[test]
+fn a_hole_that_starts_square_stays_square_beside_a_slanted_face() {
+    let mut s = slanted_block();
+    run(&mut s, "solid.cylinder", json!({"base": [30, 7.5, 10], "axis": [0, 1, 0], "radius": 4, "height": 10, "operation": "join"}));
+    run(&mut s, "solid.hole", json!({"position": [30, 7.5, 10], "direction": [0, 1, 0], "diameter": 4, "depth": 20}));
+    let boss = lean_of_the_hole(&mut s);
+    let bored = |at: [f64; 3], way: [f64; 3]| json!({"position": at, "direction": way, "diameter": 4, "depth": 12, "type": "counterbore", "cb_diameter": 8, "cb_depth": 1.5});
+    let mut s = slanted_block();
+    run(&mut s, "solid.hole", bored([30.0, 60.0, 10.0], [0.0, -1.0, 0.0]));
+    let square = lean_of_the_hole(&mut s);
+    let mut s = crate::session();
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "axis": [0, 0, 1], "radius": 20, "height": 40}));
+    run(&mut s, "solid.hole", bored([20.0, 0.0, 20.0], [-1.0, 0.0, 0.0]));
+    let bar = lean_of_the_hole(&mut s);
+    for (what, (lean, off)) in [("boss", boss), ("square face", square), ("bar", bar)] {
+        assert!(lean < 1e-3 && !off, "{what}: {lean}");
+    }
+}
+
 #[test]
 fn a_counterbore_and_a_countersink_are_reported_with_their_dimensions() {
     let mut s = crate::session();
