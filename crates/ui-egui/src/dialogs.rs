@@ -16768,6 +16768,20 @@ fn refill_plane_input(s: &Session, d: &mut Dialog, component: u64, base: &PlaneR
             };
             Some(Sel::Plane { name: if path.is_empty() { name.clone() } else { solidcraft_engine::origins::key(&path, item) }, feature: None })
         }
+        // Its origin is expressions, which lie on no pick: sent back as written, the plane goes
+        // on following its parameters.
+        PlaneRef::Placed { .. } => {
+            let frame = feature_frame(s, component);
+            let mut placed = base.clone();
+            if !solidcraft_engine::doc::is_identity(&frame) {
+                solidcraft_engine::doc::map_plane_ref(&frame, &mut placed);
+            }
+            if let PlaneRef::Placed { origin, x_dir, y_dir } = placed {
+                let origin: Vec<&str> = origin.iter().map(|e| &**e).collect();
+                d.extra.insert(extra_key.into(), json!({"origin": origin, "x_dir": pt(x_dir), "y_dir": pt(y_dir)}));
+            }
+            None
+        }
         PlaneRef::Datum { datum } => {
             d.extra.insert(extra_key.into(), json!(datum.key()));
             Some(Sel::Plane { name: datum.key(), feature: None })

@@ -8920,3 +8920,38 @@ fn command_registry_requires_classified_tool_modes_and_inputs() {
         eprintln!("Viewport registration: {note}");
     }
 }
+
+/// A plane given with a parameter lies on no pick, so Edit Feature left the plane's slot empty
+/// and OK stayed waiting for it: no edit of such a feature could be saved.
+#[test]
+fn edit_ok_keeps_a_plane_given_with_a_parameter() {
+    for moved in [false, true] {
+        let mut h = Harness::new();
+        if moved {
+            h.app.run("component.create", json!({"name":"C", "activate":true})).unwrap();
+        }
+        h.app.run("parameters.add", json!({"name":"s","expression":"15 mm"})).unwrap();
+        h.app.run("solid.box", json!({"length":200,"width":80,"height":10,"corner":[0,0,0]})).unwrap();
+        h.app.run("solid.hole", json!({"position":[10,20,10],"diameter":4,"depth":6,"name":"H"})).unwrap();
+        let plane = json!({"origin":["s",0,0],"normal":[1,0,0]});
+        let id = h.app.run("solid.mirror", json!({"features":["H"],"plane":plane})).unwrap()["feature"].as_u64().unwrap();
+        if moved {
+            let occurrence = h.app.session.doc.occurrences[0].id;
+            h.app.run("component.activate", json!({"component":0})).unwrap();
+            h.app.run("occurrence.ground", json!({"occurrence":occurrence,"grounded":false})).unwrap();
+            h.app.run("occurrence.move", json!({"occurrence":occurrence,"translate":[30,0,0],"capture":false})).unwrap();
+        }
+        let volume = |h: &mut Harness| h.app.run("inspect.measure", json!({})).unwrap()["total"]["volume_mm3"].as_f64().unwrap();
+        let before = volume(&mut h);
+        h.app.edit_feature(id);
+        h.frames(6);
+        h.step(&json!({"widget":"OK"})).unwrap();
+        h.frames(6);
+        assert!(h.app.dialog.is_none(), "moved {moved}: OK closes the window");
+        assert!((volume(&mut h) - before).abs() < 1e-6, "moved {moved}: nothing was changed");
+        // The plane goes on following the parameter: at x = 5 it mirrors the hole onto itself.
+        h.app.run("parameters.change", json!({"name":"s","expression":"10 mm"})).unwrap();
+        let one_hole = 160000.0 - std::f64::consts::PI * 4.0 * 6.0;
+        assert!((volume(&mut h) - one_hole).abs() < 1e-3, "moved {moved}: {}", volume(&mut h));
+    }
+}
